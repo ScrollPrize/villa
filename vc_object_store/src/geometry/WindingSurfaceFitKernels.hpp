@@ -1,15 +1,18 @@
 #pragma once
 // The fit of a grid of points to a level set of a winding field (geometry/WindingSlab.hpp, evenWindingSurface with a
 // field), as kernels for the backends of geometry/WindingFieldKernels.hpp: one energy of all the points, lowered
-// by Newton steps that are solved for all of them together by conjugate gradients. The energy's curvature along a
-// direction is taken from its slope a little way along it, so a step needs the slope alone. Its parts:
+// by Newton steps that are solved for all of them together by conjugate gradients, to a tenth of the slope: the
+// energy is not smooth where the field's cells meet, so a closer solve does not save steps. The preconditioner is each
+// point's own curvature on the grid and on ever coarser ones (every second row and column) together, so the broad
+// shifts along the sheet settle as fast as the fine ones. Its parts:
 //  - the cells' symmetric Dirichlet energy against squares of side `step`: without bound where a cell collapses;
 //  - `bend` times the squared second difference of the points along the rows and along the columns, in steps: the
 //    cell energy is of each cell's shape alone, so a grid creased or folded on itself has none;
 //  - `pull` times the squared distance of each point from the level set, in steps: the field's difference to the
 //    level there, windings `spacing` apart. A point where the field has no nodes has none: it goes with the
 //    points beside it.
-// No point moves farther than a quarter of the step in one Newton step.
+// In one Newton step no point moves farther than a cell of the field, and none farther than a quarter of the step
+// against the next point of its row or column.
 #include "geometry/WindingFieldKernels.hpp"
 
 namespace vc::geometry::winding_field {
@@ -22,9 +25,10 @@ struct SurfaceFit {
 struct SurfaceFitOutcome { int64_t steps = 0, iterations = 0; double energy = 0; };
 
 // The cells' and the bending energy of point i of the points x, as its share of the whole, and the whole's slope by it.
+// Both to arrays: summed, a kernel runs many points on one thread.
 struct ShapeSlope {
-    int64_t rows, m; double perStep, bend; const double* x; double* slope;
-    VC_WINDING_FIELD_FN double operator()(int64_t i) const {
+    int64_t rows, m; double perStep, bend; const double* x; double* slope; double* share;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         const int64_t r0 = i / m, c0 = i % m;
         double energy = 0, g[3] = {0, 0, 0};
         for (int64_t r = r0 - 1; r <= r0; ++r) for (int64_t c = c0 - 1; c <= c0; ++c) {
@@ -63,42 +67,149 @@ struct ShapeSlope {
             }
         }
         for (int e = 0; e < 3; ++e) slope[3*i + e] = g[e];
-        return energy;
+        share[i] = energy;
     }
 };
 // The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
 struct PullSlope {
-    Lattice lattice; const double* values; const uint8_t* active; double level, near, pull; const double* x; double* slope; double* rise;
-    VC_WINDING_FIELD_FN double operator()(int64_t i) const {
+    Lattice lattice; const double* values; const uint8_t* active; double level, near, pull; const double* x; double* slope; double* rise; double* share;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         double value, gradient[3];
         const bool in = sampleField(lattice, values, active, x + 3*i, value, gradient);
         const double far = in ? (value - level) * near : 0.;
         for (int e = 0; e < 3; ++e) { rise[3*i + e] = in ? gradient[e] : 0.; slope[3*i + e] = in ? 2 * pull * far * near * gradient[e] : 0.; }
-        return pull * far * far;
+        share[i] = pull * far * far;
     }
+};
+// The sum of two arrays' entries i.
+struct Both {
+    const double* a; const double* b;
+    VC_WINDING_FIELD_FN double operator()(int64_t i) const { return a[i] + b[i]; }
 };
 // Minus the squared length of point i of v: the least of them is the longest.
 struct Shortness {
     const double* v;
     VC_WINDING_FIELD_FN double operator()(int64_t i) const { return -(v[3*i]*v[3*i] + v[3*i + 1]*v[3*i + 1] + v[3*i + 2]*v[3*i + 2]); }
 };
-// The energy's curvature times v at point i: the cells' and the bending part from the slope `probed` a `little` way
-// along v, the pulling part from the field's slope (its own curvature left out), and a little of v itself.
+// The energy's curvature times v at point i: the cells' and the bending part as ShapeSlope's slope
+// changes along v, the pulling part from the field's slope (its own curvature left out), and `damping` of v itself.
 struct Curved {
-    const double* probed; const double* slope; const double* rise; const double* v; double little, stiff, damping; double* out;
+    int64_t rows, m; double perStep, bend; const double* x; const double* rise; const double* v; double stiff, damping; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const int64_t r0 = i / m, c0 = i % m;
+        double g[3] = {0, 0, 0};
+        for (int64_t r = r0 - 1; r <= r0; ++r) for (int64_t c = c0 - 1; c <= c0; ++c) {
+            if (r < 0 || c < 0 || r + 1 >= rows || c + 1 >= m) continue;
+            for (int j = 0; j < 2; ++j) for (int n = 0; n < 2; ++n) {
+                const int64_t corner = (r + j)*m + c + n, first = (r + j)*m + c + 1 - n, second = (r + 1 - j)*m + c + n;
+                if (i != corner && i != first && i != second) continue;
+                double u[3], w[3], du[3], dw[3];
+                for (int e = 0; e < 3; ++e) {
+                    u[e] = x[3*first + e] - x[3*corner + e]; w[e] = x[3*second + e] - x[3*corner + e];
+                    du[e] = v[3*first + e] - v[3*corner + e]; dw[e] = v[3*second + e] - v[3*corner + e];
+                }
+                const double a = (u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * perStep, b = (u[0]*w[0] + u[1]*w[1] + u[2]*w[2]) * perStep,
+                             d = (w[0]*w[0] + w[1]*w[1] + w[2]*w[2]) * perStep, area = a * d - b * b;
+                if (!(area > 1e-12)) continue;
+                const double da = 2 * (u[0]*du[0] + u[1]*du[1] + u[2]*du[2]) * perStep, dd = 2 * (w[0]*dw[0] + w[1]*dw[1] + w[2]*dw[2]) * perStep,
+                             db = (u[0]*dw[0] + u[1]*dw[1] + u[2]*dw[2] + w[0]*du[0] + w[1]*du[1] + w[2]*du[2]) * perStep, dArea = da * d + a * dd - 2 * b * db;
+                const double flat = 1 + 1 / area, steep = (a + d) / (area * area), dFlat = -dArea / (area * area),
+                             dSteep = (da + dd) / (area * area) - 2 * (a + d) * dArea / (area * area * area);
+                for (int e = 0; e < 3; ++e) {
+                    const double byU = 2 * perStep * ((dFlat - dSteep * d - steep * dd) * u[e] + (flat - steep * d) * du[e] + (dSteep * b + steep * db) * w[e] + steep * b * dw[e]),
+                                 byV = 2 * perStep * ((dFlat - dSteep * a - steep * da) * w[e] + (flat - steep * a) * dw[e] + (dSteep * b + steep * db) * u[e] + steep * b * du[e]);
+                    g[e] += i == corner ? -byU - byV : i == first ? byU : byV;
+                }
+            }
+        }
+        for (int line = 0; line < 2; ++line) {
+            const int64_t dr = line, dc = 1 - line;
+            for (int at = -1; at <= 1; ++at) {
+                const int64_t r = r0 + at * dr, c = c0 + at * dc;
+                if (r - dr < 0 || c - dc < 0 || r + dr >= rows || c + dc >= m) continue;
+                for (int e = 0; e < 3; ++e)
+                    g[e] += (at ? 2. : -4.) * bend * perStep * (v[3*((r - dr)*m + c - dc) + e] - 2 * v[3*(r*m + c) + e] + v[3*((r + dr)*m + c + dc) + e]);
+            }
+        }
         const double along = rise[3*i]*v[3*i] + rise[3*i + 1]*v[3*i + 1] + rise[3*i + 2]*v[3*i + 2];
-        for (int e = 0; e < 3; ++e) out[3*i + e] = (probed[3*i + e] - slope[3*i + e]) / little + stiff * along * rise[3*i + e] + damping * v[3*i + e];
+        for (int e = 0; e < 3; ++e) out[3*i + e] = g[e] + stiff * along * rise[3*i + e] + damping * v[3*i + e];
     }
 };
-// Each point's own part of the curvature, inverted: `flat` for the cells and the bending, and the pulling part along
-// the field's slope.
-struct Precondition {
-    const double* rise; const double* v; double flat, stiff; double* out;
+// Minus the squared most that point i of v moves against the next point of its row and of its column.
+struct Strain {
+    int64_t rows, m; const double* v;
+    VC_WINDING_FIELD_FN double operator()(int64_t i) const {
+        double most = 0;
+        for (int line = 0; line < 2; ++line) {
+            const int64_t next = line ? (i / m + 1 < rows ? i + m : i) : (i % m + 1 < m ? i + 1 : i);
+            double squared = 0;
+            for (int e = 0; e < 3; ++e) squared += (v[3*next + e] - v[3*i + e]) * (v[3*next + e] - v[3*i + e]);
+            if (squared > most) most = squared;
+        }
+        return -most;
+    }
+};
+// The step and what is left of the slope after `far` along the direction.
+struct Advance {
+    const double* along; const double* curved; double far; double* move; double* residual;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { move[n] += far * along[n]; residual[n] -= far * curved[n]; }
+};
+// The next direction.
+struct Veer {
+    const double* scaled; double ratio; double* along;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { along[n] = scaled[n] + ratio * along[n]; }
+};
+// The grids of the preconditioner: each has every second row and column of the one before, and a point of the finer
+// grid is its coarser point or midway between the two beside it (the last of an even count: its one). `share` is
+// the part of the finer point `fine` that the coarser point `coarse` of `coarser` has.
+VC_WINDING_FIELD_FN double share(int64_t fine, int64_t coarse, int64_t coarser)
+{
+    if (fine % 2 == 0) return fine / 2 == coarse ? 1. : 0.;
+    if (fine / 2 + 1 >= coarser) return fine / 2 == coarse ? 1. : 0.;
+    return fine / 2 == coarse || fine / 2 + 1 == coarse ? .5 : 0.;
+}
+// The products of the field's slope at point i with itself: the pulling part of the point's own curvature.
+struct Steepness {
+    const double* rise; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
-        const double along = rise[3*i]*v[3*i] + rise[3*i + 1]*v[3*i + 1] + rise[3*i + 2]*v[3*i + 2],
-                     steep = rise[3*i]*rise[3*i] + rise[3*i + 1]*rise[3*i + 1] + rise[3*i + 2]*rise[3*i + 2];
-        for (int e = 0; e < 3; ++e) out[3*i + e] = v[3*i + e] / flat - stiff * along / (flat * (flat + stiff * steep)) * rise[3*i + e];
+        const double* g = rise + 3*i;
+        out[6*i] = g[0]*g[0]; out[6*i + 1] = g[1]*g[1]; out[6*i + 2] = g[2]*g[2]; out[6*i + 3] = g[0]*g[1]; out[6*i + 4] = g[0]*g[2]; out[6*i + 5] = g[1]*g[2];
+    }
+};
+// Point j of the coarser grid from the finer grid's points it has a share of: their `parts` numbers by the shares
+// (by the squared shares: a point's own curvature).
+struct Coarser {
+    int64_t rows, m, rowsCoarse, mCoarse; int parts; bool squared; const double* fine; double* coarse;
+    VC_WINDING_FIELD_FN void operator()(int64_t j) const {
+        const int64_t r = j / mCoarse, c = j % mCoarse;
+        double sum[6] = {0, 0, 0, 0, 0, 0};
+        for (int64_t fr = 2*r - 1; fr <= 2*r + 1; ++fr) for (int64_t fc = 2*c - 1; fc <= 2*c + 1; ++fc) {
+            if (fr < 0 || fc < 0 || fr >= rows || fc >= m) continue;
+            double weight = share(fr, r, rowsCoarse) * share(fc, c, mCoarse);
+            if (squared) weight *= weight;
+            for (int e = 0; e < parts; ++e) sum[e] += weight * fine[parts*(fr*m + fc) + e];
+        }
+        for (int e = 0; e < parts; ++e) coarse[parts*j + e] = sum[e];
+    }
+};
+// The preconditioner on one grid: point i's own part of the curvature (`flat` for the cells and the bending, `stiff`
+// times `steep` for the pull) inverted on `v`, and the same of the coarser grid `under` (if any) spread to the point.
+struct Precondition {
+    int64_t rows, m, rowsCoarse, mCoarse; const double* steep; const double* v; const double* under; double flat, stiff; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const double* s = steep + 6*i; const double* b = v + 3*i;
+        const double xx = flat + stiff*s[0], yy = flat + stiff*s[1], zz = flat + stiff*s[2], xy = stiff*s[3], xz = stiff*s[4], yz = stiff*s[5];
+        const double cxx = yy*zz - yz*yz, cxy = xz*yz - xy*zz, cxz = xy*yz - xz*yy, cyy = xx*zz - xz*xz, cyz = xy*xz - xx*yz, czz = xx*yy - xy*xy;
+        const double det = xx*cxx + xy*cxy + xz*cxz;
+        double z[3] = {(cxx*b[0] + cxy*b[1] + cxz*b[2]) / det, (cxy*b[0] + cyy*b[1] + cyz*b[2]) / det, (cxz*b[0] + cyz*b[1] + czz*b[2]) / det};
+        if (under) {
+            const int64_t r = i / m, c = i % m;
+            for (int64_t cr = r / 2; cr <= r / 2 + 1 && cr < rowsCoarse; ++cr) for (int64_t cc = c / 2; cc <= c / 2 + 1 && cc < mCoarse; ++cc) {
+                const double weight = share(r, cr, rowsCoarse) * share(c, cc, mCoarse);
+                if (weight != 0) for (int e = 0; e < 3; ++e) z[e] += weight * under[3*(cr*mCoarse + cc) + e];
+            }
+        }
+        for (int e = 0; e < 3; ++e) out[3*i + e] = z[e];
     }
 };
 
@@ -108,65 +219,92 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const Lattice& lattic
 {
     const int64_t count = fit.rows * fit.columns, numbers = 3 * count;
     const double perStep = 1 / (fit.step * fit.step), near = fit.spacing / fit.step, stiff = 2 * fit.pull * near * near;
-    const double damping = 1e-3 * 16 * perStep, flat = 16 * perStep + 12 * fit.bend * perStep + damping;
+    const double damping = 1e-3 * 16 * perStep;  // a little of the step itself in the curvature
     const auto values = backend.upload(fieldValues);
     const auto active = backend.upload(fieldActive);
     auto at = backend.upload(xyz);
     auto slopeShape = backend.template array<double>(numbers), slopePull = backend.template array<double>(numbers), rise = backend.template array<double>(numbers),
          slope = backend.template array<double>(numbers), move = backend.template array<double>(numbers), residual = backend.template array<double>(numbers),
          scaled = backend.template array<double>(numbers), along = backend.template array<double>(numbers), curved = backend.template array<double>(numbers),
-         probe = backend.template array<double>(numbers), probed = backend.template array<double>(numbers), trial = backend.template array<double>(numbers),
-         unused = backend.template array<double>(numbers), unusedRise = backend.template array<double>(numbers);
-    const auto shape = [&](const double* x, double* to) { return backend.sum(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, x, to}); };
-    const auto pulled = [&](const double* x, double* to, double* rising) {
-        return backend.sum(count, PullSlope{lattice, values.data(), active.data(), fit.level, near, fit.pull, x, to, rising});
+         trial = backend.template array<double>(numbers),
+         trialShape = backend.template array<double>(numbers), trialPull = backend.template array<double>(numbers), trialRise = backend.template array<double>(numbers);
+    auto shareShape = backend.template array<double>(count), sharePull = backend.template array<double>(count);
+    // The energy at x, its slope's two parts and the field's slope there.
+    const auto energy = [&](const double* x, double* toShape, double* toPull, double* rising) {
+        backend.each(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, x, toShape, shareShape.data()});
+        backend.each(count, PullSlope{lattice, values.data(), active.data(), fit.level, near, fit.pull, x, toPull, rising, sharePull.data()});
+        return backend.sum(count, Both{shareShape.data(), sharePull.data()});
     };
     const auto inner = [&](const double* a, const double* b) { return backend.sum(numbers, Dot{a, b}); };
     const auto longest = [&](const double* v) { return std::sqrt(-backend.least(count, Shortness{v})); };
+    // The preconditioner's grids, the points' own curvature on each (a coarser point's is that of its shares of the
+    // finer ones: about 2/3 of the cells' along each line, the bending's less by the points between, the damping's more).
+    struct Grid { int64_t rows, m; double flat, damped; };
+    std::vector<Grid> grids{{fit.rows, fit.columns, 16 * perStep + 12 * fit.bend * perStep, 1.}};
+    for (double wide = 2; grids.back().rows > 2 && grids.back().m > 2; wide *= 2)
+        grids.push_back({(grids.back().rows + 1) / 2, (grids.back().m + 1) / 2, 16 * perStep * 2 / 3 + 12 * fit.bend * perStep * 2 / (3 * wide), 4. / 9 * wide * wide});
+    std::vector<decltype(slope)> steep, left, right;
+    for (const auto& grid : grids) {
+        steep.push_back(backend.template array<double>(6 * grid.rows * grid.m));
+        left.push_back(backend.template array<double>(3 * grid.rows * grid.m));
+        right.push_back(backend.template array<double>(3 * grid.rows * grid.m));
+    }
+    const auto coarser = [&](size_t g, int parts, const double* fine, double* coarse) {
+        backend.each(grids[g + 1].rows * grids[g + 1].m, Coarser{grids[g].rows, grids[g].m, grids[g + 1].rows, grids[g + 1].m, parts, parts == 6, fine, coarse});
+    };
+    const auto steepen = [&] {
+        backend.each(count, Steepness{rise.data(), steep[0].data()});
+        for (size_t g = 0; g + 1 < grids.size(); ++g) coarser(g, 6, steep[g].data(), steep[g + 1].data());
+    };
+    const auto precondition = [&](const double* v, double* out) {
+        for (size_t g = 0; g + 1 < grids.size(); ++g) coarser(g, 3, g ? left[g].data() : v, left[g + 1].data());
+        for (size_t g = grids.size(); g-- > 0;) {
+            const bool last = g + 1 == grids.size();
+            backend.each(grids[g].rows * grids[g].m, Precondition{grids[g].rows, grids[g].m, last ? 0 : grids[g + 1].rows, last ? 0 : grids[g + 1].m, steep[g].data(),
+                                                                 g ? left[g].data() : v, last ? nullptr : right[g + 1].data(), grids[g].flat + damping * grids[g].damped, stiff, g ? right[g].data() : out});
+        }
+    };
     SurfaceFitOutcome outcome;
-    double now = shape(at.data(), slopeShape.data()) + pulled(at.data(), slopePull.data(), rise.data());
+    double now = energy(at.data(), slopeShape.data(), slopePull.data(), rise.data());
     if (!std::isfinite(now)) throw std::runtime_error("the winding surface to fit has a collapsed cell");
     for (;; ++outcome.steps) {
         backend.each(numbers, Combine{slopeShape.data(), 1., slopePull.data(), slope.data()});
         // The Newton step: conjugate gradients on the curvature times the step = minus the slope.
         backend.each(numbers, Fill{move.data(), 0.});
         backend.each(numbers, Combine{move.data(), -1., slope.data(), residual.data()});
-        backend.each(count, Precondition{rise.data(), residual.data(), flat, stiff, scaled.data()});
+        steepen();
+        precondition(residual.data(), scaled.data());
         backend.each(numbers, Copy{scaled.data(), along.data()});
         double sharp = inner(residual.data(), scaled.data());
         const double first = sharp;
-        for (int64_t iteration = 0; iteration < 200 && sharp > 1e-4 * first && sharp > 0; ++iteration, ++outcome.iterations) {
-            const double reach = longest(along.data());
-            if (!(reach > 0)) break;
-            const double little = 1e-4 * fit.step / reach;
-            backend.each(numbers, Combine{at.data(), little, along.data(), probe.data()});
-            shape(probe.data(), probed.data());
-            backend.each(count, Curved{probed.data(), slopeShape.data(), rise.data(), along.data(), little, stiff, damping, curved.data()});
+        for (int64_t iteration = 0; iteration < 200 && sharp > .1 * first && sharp > 0; ++iteration, ++outcome.iterations) {
+            backend.each(count, Curved{fit.rows, fit.columns, perStep, fit.bend, at.data(), rise.data(), along.data(), stiff, damping, curved.data()});
             const double bowl = inner(along.data(), curved.data());
             // The energy does not curve up along this direction: the step so far (the first: down the slope).
             if (!(bowl > 0)) { if (!iteration) backend.each(numbers, Copy{along.data(), move.data()}); break; }
-            const double far = sharp / bowl;
-            backend.each(numbers, Combine{move.data(), far, along.data(), move.data()});
-            backend.each(numbers, Combine{residual.data(), -far, curved.data(), residual.data()});
-            backend.each(count, Precondition{rise.data(), residual.data(), flat, stiff, scaled.data()});
+            backend.each(numbers, Advance{along.data(), curved.data(), sharp / bowl, move.data(), residual.data()});
+            precondition(residual.data(), scaled.data());
             const double next = inner(residual.data(), scaled.data());
-            backend.each(numbers, Combine{scaled.data(), next / sharp, along.data(), along.data()});
+            backend.each(numbers, Veer{scaled.data(), next / sharp, along.data()});
             sharp = next;
         }
-        // The longest part of the step that lowers the energy; no point farther than a quarter of the grid's step.
-        const double reach = longest(move.data());
-        double length = reach > .25 * fit.step ? .25 * fit.step / reach : 1.;
+        // The longest part of the step that lowers the energy: no point farther than a cell of the field, none farther
+        // than a quarter of the grid's step against the next point.
+        const double reach = longest(move.data()), strain = std::sqrt(-backend.least(count, Strain{fit.rows, fit.columns, move.data()}));
+        double length = std::min(1., std::min(reach > lattice.cell ? lattice.cell / reach : 1., strain > .25 * fit.step ? .25 * fit.step / strain : 1.));
+        const double before = now;
+        int halvings = 0;
         bool stepped = false;
-        for (int halving = 0; halving < 30; ++halving, length *= .5) {
+        for (; halvings < 30 && !stepped; length *= .5) {
             backend.each(numbers, Combine{at.data(), length, move.data(), trial.data()});
-            if (shape(trial.data(), probed.data()) + pulled(trial.data(), unused.data(), unusedRise.data()) < now) { stepped = true; break; }
+            const double there = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
+            if (there < now) { now = there; stepped = true; break; }
+            ++halvings;
         }
         const double far = stepped ? length * reach : 0.;
-        if (stepped) {
-            std::swap(at, trial);
-            now = shape(at.data(), slopeShape.data()) + pulled(at.data(), slopePull.data(), rise.data());
-        }
-        if (far < 1e-3 * fit.step) break;
+        if (stepped) { std::swap(at, trial); std::swap(slopeShape, trialShape); std::swap(slopePull, trialPull); std::swap(rise, trialRise); }
+        // Settled: no point moved by a thousandth of the step, or a whole Newton step gained a ten-thousandth of the energy.
+        if (far < 1e-3 * fit.step || (length == 1 && before - now < 1e-4 * now)) break;
         if (outcome.steps + 1 == fit.most)
             throw std::runtime_error("the winding surface's fit to the field has not settled in " + std::to_string(fit.most) + " Newton steps: the last moved a point by " +
                                      std::to_string(far) + " voxels");
