@@ -922,7 +922,9 @@ def _load_native_model(payload, config, args) -> NativeModelBundle:
     return NativeModelBundle(
         model=model,
         device=device,
-        amp_dtype=resolve_amp_dtype(args.amp_dtype, payload, args.checkpoint),
+        amp_dtype=resolve_amp_dtype(
+            args.amp_dtype, payload, args.checkpoint, device=device
+        ),
     )
 
 
