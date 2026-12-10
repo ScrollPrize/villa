@@ -108,7 +108,15 @@ def load_frozen_dino_backbone(
     """Reconstruct the Dinovol teacher backbone from its training checkpoint."""
 
     source = Path(checkpoint_path)
-    payload = load_checkpoint(source)
+    # Dinovol training checkpoints store np.random.get_state() in rng_state.
+    numpy_rng_state = [
+        np._core.multiarray._reconstruct,
+        np.ndarray,
+        np.dtype,
+        np.dtypes.UInt32DType,
+    ]
+    with torch.serialization.safe_globals(numpy_rng_state):
+        payload = load_checkpoint(source)
     if not isinstance(payload, Mapping):
         raise ValueError(f"DINO checkpoint {source} must contain a mapping")
     config = payload.get("config")

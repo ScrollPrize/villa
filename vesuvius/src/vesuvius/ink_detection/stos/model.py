@@ -10,6 +10,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from vesuvius.ink_detection.models.checkpoint import torch_load_checkpoint
+
 STAGES = 6
 KINDS = ("residual", "plain")
 BLOCKS = {"residual": (1, 3, 4, 6, 6, 6), "plain": (2, 2, 2, 2, 2, 2)}
@@ -484,7 +486,7 @@ def load_checkpoint(
     weights: str = "teacher",
     device: str | torch.device = "cpu",
 ) -> tuple[stos, dict[str, Any]]:
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    checkpoint = torch_load_checkpoint(path)
     if "settings" not in checkpoint:
         raise ValueError(f"checkpoint {path} is missing 'settings'")
     if weights not in checkpoint:
