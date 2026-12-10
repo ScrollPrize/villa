@@ -617,35 +617,45 @@ struct TraceData {
     vcr::Array* raw_volume = nullptr;
 };
 
-class ReferenceClearanceCost {
+// Clearance from the reference surface: residual weight * (min_clearance - d) while
+// d < min_clearance, where d is the distance from the vertex to the nearest point of
+// the reference, looked up again at every evaluation. A target point fixed when the
+// loss is created can be escaped by sliding along the surface: the vertex keeps
+// min_clearance from that one point while it ends on the reference elsewhere.
+// The gradient of d is the unit vector from the nearest point to the vertex.
+class ReferenceClearanceCost : public ceres::SizedCostFunction<1, 3> {
 public:
-    ReferenceClearanceCost(const cv::Vec3d& target,
+    ReferenceClearanceCost(const InterpolatedSurfaceIndex* index,
                            double min_clearance,
                            double weight)
-        : target_(target),
+        : index_(index),
           min_clearance_(min_clearance),
           weight_(weight) {}
 
-    bool operator()(const double* candidate, double* residual) const {
-        if (weight_ <= 0.0 || min_clearance_ <= 0.0) {
+    bool Evaluate(double const* const* parameters, double* residual, double** jacobians) const override {
+        const double* x = parameters[0];
+        const auto hit = index_->nearest(cv::Vec3f(x[0], x[1], x[2]), static_cast<float>(min_clearance_));
+        if (!hit || hit->distance >= min_clearance_) {
             residual[0] = 0.0;
+            if (jacobians && jacobians[0])
+                jacobians[0][0] = jacobians[0][1] = jacobians[0][2] = 0.0;
             return true;
         }
-
-        const cv::Vec3d diff{candidate[0] - target_[0],
-                             candidate[1] - target_[1],
-                             candidate[2] - target_[2]};
-        const double dist = cv::norm(diff);
-        if (dist >= min_clearance_) {
-            residual[0] = 0.0;
-        } else {
-            residual[0] = weight_ * (min_clearance_ - dist);
+        const double d = hit->distance;
+        residual[0] = weight_ * (min_clearance_ - d);
+        if (jacobians && jacobians[0]) {
+            if (d > 1e-9) {
+                for (int i = 0; i < 3; ++i)
+                    jacobians[0][i] = -weight_ * (x[i] - hit->point[i]) / d;
+            } else {
+                jacobians[0][0] = jacobians[0][1] = jacobians[0][2] = 0.0;
+            }
         }
         return true;
     }
 
 private:
-    cv::Vec3d target_;
+    const InterpolatedSurfaceIndex* index_;
     double min_clearance_;
     double weight_;
 };
@@ -1073,20 +1083,17 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
     // The nearest point of the reference as coord() samples it (#1914). On main,
     // pointTo() from the reference's centre returned the first local minimum it
     // reached, often on another part of a folded or multi-wrap reference. The
-    // cutoff is applied to the distance to the very point used as the target.
+    // cutoff and the clearance residual use the same nearest-point lookup.
     const float max_distance = static_cast<float>(settings.reference_raycast.max_distance);
-    const auto hit = settings.reference_raycast.index->nearest(candidate_f, max_distance);
-    if (!hit)
+    if (!settings.reference_raycast.index->nearest(candidate_f, max_distance))
         return 0;
-    const cv::Vec3d target{hit->point[0], hit->point[1], hit->point[2]};
 
     if (settings.reference_raycast.clearance_weight > 0.0 &&
         settings.reference_raycast.min_clearance > 0.0) {
-        auto* clearance_functor = new ReferenceClearanceCost(target,
-                                                             settings.reference_raycast.min_clearance,
-                                                             settings.reference_raycast.clearance_weight * static_cast<double>(w));
-        auto* clearance_cost = new ceres::NumericDiffCostFunction<ReferenceClearanceCost, ceres::CENTRAL, 1, 3>(clearance_functor);
-        problem.AddResidualBlock(clearance_cost, nullptr, &params.dpoints(p)[0]);
+        problem.AddResidualBlock(new ReferenceClearanceCost(settings.reference_raycast.index.get(),
+                                                            settings.reference_raycast.min_clearance,
+                                                            settings.reference_raycast.clearance_weight * static_cast<double>(w)),
+                                 nullptr, &params.dpoints(p)[0]);
     }
 
     return 1;
@@ -1392,7 +1399,11 @@ static int add_losses(ceres::Problem &problem, const cv::Vec2i &p, TraceParamete
         count += gen_sdirichlet_loss(problem, p + cv::Vec2i( 0,-1), params, settings, 1e-8, 1e-2);
     }
 
-    count += gen_reference_ray_loss(problem, p, params, trace_data, settings);
+    // Only together with the data terms. The placement solve of a new vertex starts
+    // it at its neighbour's position and has only distance and straightness terms,
+    // so the clearance alone would decide which way the vertex leaves the reference.
+    if (flags & LOSS_NORMALSNAP)
+        count += gen_reference_ray_loss(problem, p, params, trace_data, settings);
 
     return count;
 }
