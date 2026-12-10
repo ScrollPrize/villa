@@ -107,9 +107,9 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
                                     std::vector<LevelOutcome>& outcomes, int device)
 {
     // The levels with few nodes cost more to run on the device than to solve on one thread.
-    constexpr int64_t hostNodes = 2000;
+    constexpr int64_t hostNodes = 200;
     size_t small = 0;
-    while (small < inputs.size() && int64_t(inputs[small].dense.size()) <= hostNodes) ++small;
+    while (small < inputs.size() && inputs[small].nodes <= hostNodes) ++small;
     HostBackend host{1};
     std::vector<std::unique_ptr<Rung<HostBackend>>> coarse;
     auto values = solveLevels(host, inputs, 0, small, options, outcomes, coarse);
@@ -127,20 +127,20 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
 }
 
 
-SurfaceFitOutcome fitSurfaceCuda(const Lattice& lattice, const std::vector<double>& fieldValues, const std::vector<uint8_t>& fieldActive,
-                                 const SurfaceFit& fit, std::vector<double>& xyz, int device)
+SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz, int device)
 {
     check(cudaSetDevice(device), "cudaSetDevice");
     CudaBackend backend;
     // The layers' heights, where the lattice has them, on the device as the rest.
-    Lattice there = lattice;
+    FieldNodes there = field;
+    const Lattice& lattice = field.lattice;
     Buffer<double> heights;
     if (lattice.heights) {
         heights = Buffer<double>(size_t(lattice.shape[2]));
         check(cudaMemcpy(heights.data(), lattice.heights, size_t(lattice.shape[2]) * sizeof(double), cudaMemcpyHostToDevice), "upload");
-        there.heights = heights.data();
+        there.lattice.heights = heights.data();
     }
-    const auto outcome = fitSurface(backend, there, fieldValues, fieldActive, fit, xyz);
+    const auto outcome = fitSurface(backend, there, fit, xyz);
     check(cudaGetLastError(), "winding surface fit kernels");
     return outcome;
 }

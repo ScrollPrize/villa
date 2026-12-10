@@ -135,6 +135,59 @@ void fieldOnASlab(int device, bool graded)
     }
 }
 
+// The field in a band around one surface carried through two stages: around a start that is off the target
+// cylinder, then, at half the cell, around the surface fitted to the first field.
+void fieldInABand(int device)
+{
+    const Point low{radius - 400, -400, -400}, high{radius + 400, 400, 400};
+    const auto data = cylinders(4, 12000, low, high);
+    const std::vector<double> weight(data.label.size(), 1.);
+    // Columns run around the axis, rows along it; the start is up to 15 voxels off the cylinder.
+    WindingSurface surface;
+    surface.rows = surface.columns = 15;
+    double step = 40;
+    for (int64_t r = 0; r < surface.rows; ++r) for (int64_t c = 0; c < surface.columns; ++c) {
+        const double z = step * double(r - 7), angle = step * double(c - 7) / radius, at = radius + 15 * std::sin(z / 150) * std::cos(angle * radius / 200);
+        surface.xyz.insert(surface.xyz.end(), {at * std::cos(angle), at * std::sin(angle), z});
+        surface.valid.push_back(1);
+    }
+    WindingField field;
+    for (int stage = 0; stage < 2; ++stage) {
+        WindingFieldOptions options;
+        options.cell = stage ? 20 : 40; options.spacing = pitch; options.levels = 2; options.workers = 4; options.focus = 0;
+        options.iterations = 2000; options.device = device; options.coarse = false;
+        options.bendChange = 3e-4; options.twist = .1; options.tolerance = .1;
+        options.start = &surface;
+        if (!stage) options.band = 160; else options.bandCells = 4;
+        const auto before = std::move(field);
+        if (stage) options.before = &before;
+        field = solveWindingField(data.xyz, data.label, weight, {}, {}, {}, {}, data.xyz, data.normal, weight, low, high, options);
+        for (const auto& level : field.levels) require(level.residual <= options.tolerance, "a band level did not converge");
+        if (!stage) { surface = refineWindingSurface(surface, 2); step /= 2; }
+        std::vector<uint8_t> onSheet;
+        surface = evenWindingSurface(surface, step, 4, &field, 0, pitch, .3, 1, 10, options.cell, &onSheet, device);
+        require(windingSurfaceSelfIntersections(surface, 4) == 0, "the band's surface passes through itself");
+        // Where the field is: it does not reach the edge of the surface it is solved around.
+        for (int64_t r = 8; r + 8 < surface.rows; ++r) for (int64_t c = 8; c + 8 < surface.columns; ++c) {
+            const size_t n = size_t(r * surface.columns + c);
+            require(surface.valid[n] && onSheet[n], "a band surface point is not on the field's sheet");
+            require(std::abs(std::hypot(surface.xyz[3*n], surface.xyz[3*n+1]) - radius) < .05 * pitch, "a band surface point is off the sheet");
+        }
+    }
+    // The field around the sheet: the windings of the sheets beside it.
+    const Point probeLow{radius - 60, -200, -200}, probeHigh{radius + 60, 200, 200};
+    const auto probe = cylinders(5, 2000, probeLow, probeHigh);
+    int inside = 0, close = 0;
+    for (size_t i = 0; i < probe.label.size(); ++i) {
+        double value; Point gradient;
+        if (!field.sample({probe.xyz[3*i], probe.xyz[3*i+1], probe.xyz[3*i+2]}, value, gradient)) continue;
+        ++inside;
+        close += std::abs(value - probe.label[i]) < .05;
+    }
+    require(inside > 1000, "the band does not cover the probes");
+    require(close > .95 * inside, "the band's field misses the sheets between samples");
+}
+
 // A spiral in the winding direction (handedness +1): the radius grows by `pitch` per turn; fibers are
 // short arcs of it. The seam is at angle 0, so arcs around a whole turn cross it.
 void regionAcrossTheSeam()
@@ -193,6 +246,7 @@ int main(int argc, char** argv)
         regionAcrossTheSeam();
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
         for (const bool graded : {false, true}) fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1, graded);
+        fieldInABand(argc > 1 ? std::atoi(argv[1]) : -1);
     } catch (const std::exception& error) {
         std::cerr << "test_winding_field: " << error.what() << '\n';
         return 1;

@@ -120,7 +120,7 @@ struct WindingFieldOptions {
     double band = 0;           // > 0: that distance, level-0 voxels, on every level; all those nodes are solved
     double bandUnder = 0;      // > 0 with `band`: the distance on the side of falling windings, where it is another
     double bandCells = 0;      // > 0: a level solves the nodes within this many of its cells of the start sheet, and has
-                               // those within two cells more, which keep the coarser level's field
+                               // those within four cells more, which keep the coarser level's field
     int risingAxis = -1;       // >= 0: every node's guide is this grid axis, so the field rises along it everywhere
     double barrierReach = 3;     // the barrier acts on a node only while its rise along the guide is within this many
                                  // times the least rise above the least: a field well inside its limits is not bent
@@ -174,9 +174,14 @@ struct WindingFieldLevelReport {
 struct WindingField {
     std::array<double,3> origin{};  // level-0 XYZ of node (0,0,0)
     double cell = 0;
-    std::array<int64_t,3> shape{};  // nodes along X, Y, Z; node (i,j,k) is values[(k*shape[1]+j)*shape[0]+i]
+    std::array<int64_t,3> shape{};  // places for nodes along X, Y, Z
+    // The nodes with a field, numbered in no stated order: the value of each, then one 0. Where they are: the places
+    // are cut into blocks of 8 a side, `blocks` of them along X, Y, Z; `block[(K*blocks[1]+J)*blocks[0]+I]` is the number
+    // of a block with a node (else -1), and `slot[512 * that + ((k&7)<<6 | (j&7)<<3 | (i&7))]` the node at place
+    // (i,j,k) of it (else the number of nodes).
     std::vector<double> values;
-    std::vector<uint8_t> active;
+    std::vector<int32_t> block, slot;
+    std::array<int64_t,3> blocks{};
     std::vector<double> heights;    // with graded layers: Z of layer k, in place of origin[2] + cell * k
     std::vector<WindingFieldLevelReport> levels;
     // The field and its gradient at p by trilinear interpolation; false outside the active nodes.

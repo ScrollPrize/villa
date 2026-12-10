@@ -384,10 +384,10 @@ WindingSurface closed(WindingSurface start)
 }
 
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, size_t workers, const WindingField* field, double level, double spacing, double pull,
-                                  double bend, std::vector<uint8_t>* onSheet, int device)
+                                  double bend, double fold, double reach, std::vector<uint8_t>* onSheet, int device)
 {
     if (!(step > 0) || !workers) throw std::invalid_argument("an even winding surface needs a step and workers");
-    if (field && (!(spacing > 0) || !(pull > 0) || !(bend >= 0))) throw std::invalid_argument("a winding surface fitted to a field needs the spacing and the weights");
+    if (field && (!(spacing > 0) || !(pull > 0) || !(bend >= 0) || !(fold >= 0) || !(reach >= 0))) throw std::invalid_argument("a winding surface fitted to a field needs the spacing and the weights");
     // The sheet between and beyond the start points.
     const auto sheet = continued(closed(start));
     const int64_t rows = start.rows, m = start.columns;
@@ -478,20 +478,18 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
         // Evened, smooth and on the field's level set at once: geometry/WindingSurfaceFitKernels.hpp.
         std::vector<double> xyz(3 * at.size());
         for (size_t i = 0; i < at.size(); ++i) std::copy(at[i].begin(), at[i].end(), xyz.begin() + 3*i);
-        winding_field::Lattice lattice{};
-        std::copy(field->origin.begin(), field->origin.end(), lattice.origin); std::copy(field->shape.begin(), field->shape.end(), lattice.shape);
-        lattice.cell = field->cell; lattice.heights = field->heights.empty() ? nullptr : field->heights.data();
+        const auto nodes = winding_field::fieldNodes(*field);
         winding_field::SurfaceFit fit;
-        fit.rows = rows; fit.columns = m; fit.step = step; fit.level = level; fit.spacing = spacing; fit.pull = pull; fit.bend = bend;
+        fit.rows = rows; fit.columns = m; fit.step = step; fit.level = level; fit.spacing = spacing; fit.pull = pull; fit.bend = bend; fit.fold = fold; fit.reach = reach;
         if (device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-            winding_field::fitSurfaceCuda(lattice, field->values, field->active, fit, xyz, device);
+            winding_field::fitSurfaceCuda(nodes, fit, xyz, device);
 #else
             throw std::runtime_error("this build has no CUDA winding surface fit (VC_OBJECT_STORE_WITH_CUDA)");
 #endif
         } else {
             winding_field::HostBackend host{workers};
-            winding_field::fitSurface(host, lattice, field->values, field->active, fit, xyz);
+            winding_field::fitSurface(host, nodes, fit, xyz);
         }
         for (size_t i = 0; i < at.size(); ++i) std::copy(xyz.begin() + 3*i, xyz.begin() + 3*i + 3, at[i].begin());
         if (onSheet) {

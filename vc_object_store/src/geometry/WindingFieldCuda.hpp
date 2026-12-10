@@ -15,7 +15,6 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
                                     std::vector<LevelOutcome>& outcomes, int device);
 
 // fitSurface (geometry/WindingSurfaceFitKernels.hpp) on `device`.
-SurfaceFitOutcome fitSurfaceCuda(const Lattice& lattice, const std::vector<double>& fieldValues, const std::vector<uint8_t>& fieldActive,
-                                 const SurfaceFit& fit, std::vector<double>& xyz, int device);
+SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz, int device);
 
 }

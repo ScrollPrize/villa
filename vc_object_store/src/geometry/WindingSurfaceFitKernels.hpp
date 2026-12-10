@@ -8,9 +8,15 @@
 //  - the cells' symmetric Dirichlet energy against squares of side `step`: without bound where a cell collapses;
 //  - `bend` times the squared second difference of the points along the rows and along the columns, in steps: the
 //    cell energy is of each cell's shape alone, so a grid creased or folded on itself has none;
+//  - `fold` times the folding of every two quads beside each other (foldSlope): next to none for a turn up to a
+//    right angle, without bound where a quad lies folded over on the next, whatever the quads' size: a sharp
+//    crease is free, a surface folded onto itself is not (its curvature: from the slope's change along the direction);
 //  - `pull` times the squared distance of each point from the level set, in steps: the field's difference to the
 //    level there, windings `spacing` apart. A point where the field has no nodes has none: it goes with the
-//    points beside it.
+//    points beside it. With `reach` (voxels) the pull lets go of a point far from the level set:
+//    reach^2 log(1 + distance^2 / reach^2) for the squared distance, the same while near and ever less of a pull
+//    past the reach. Where the level set has a shape the grid cannot take without tearing or folding, the points
+//    there are left to the grid's shape; everywhere else they are on it.
 // In one Newton step no point moves farther than a cell of the field, and none farther than a quarter of the step
 // against the next point of its row or column.
 #include "geometry/WindingFieldKernels.hpp"
@@ -20,14 +26,61 @@ namespace vc::geometry::winding_field {
 struct SurfaceFit {
     int64_t rows = 0, columns = 0;
     double step = 0, level = 0, spacing = 0, pull = 0, bend = 0;
+    double fold = 0, reach = 0;
     int64_t most = 2000;  // Newton steps
 };
 struct SurfaceFitOutcome { int64_t steps = 0, iterations = 0; double energy = 0; };
 
+// The points x, or x and `by` of v.
+struct Shifted {
+    const double* x; const double* v; double by;
+    VC_WINDING_FIELD_FN double operator()(int64_t k, int e) const { return v ? x[3*k + e] + by * v[3*k + e] : x[3*k + e]; }
+};
+// The quad with the first corner (r, c): its diagonals and their cross product, the normal by the area.
+VC_WINDING_FIELD_FN void quadFacing(const Shifted& at, int64_t r, int64_t c, int64_t m, double a[3], double b[3], double n[3])
+{
+    const int64_t i = r*m + c;
+    for (int e = 0; e < 3; ++e) { a[e] = at(i + m + 1, e) - at(i, e); b[e] = at(i + m, e) - at(i + 1, e); }
+    n[0] = a[1]*b[2] - a[2]*b[1]; n[1] = a[2]*b[0] - a[0]*b[2]; n[2] = a[0]*b[1] - a[1]*b[0];
+}
+// The folding energy's slope by point i, added to g: `fold` times -log(1 - u^3) of every two quads beside each
+// other, u = (1 - cos of the turn between them) / 2: next to none up to a right angle (0.13 there), without bound
+// where one quad lies folded on the other, and the same whatever the quads' size.
+// `energy`, if given, has point i's share added: of the quad it is the first corner of with the next of its row and column.
+VC_WINDING_FIELD_FN void foldSlope(int64_t rows, int64_t m, int64_t i, double fold, const Shifted& at, double g[3], double* energy)
+{
+    const int64_t r0 = i / m, c0 = i % m;
+    for (int64_t r = r0 - 1; r <= r0; ++r) for (int64_t c = c0 - 1; c <= c0; ++c) {
+        if (r < 0 || c < 0 || r + 1 >= rows || c + 1 >= m) continue;
+        double a[3], b[3], n[3], a2[3], b2[3], n2[3];
+        quadFacing(at, r, c, m, a, b, n);
+        const double size = sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+        if (!(size > 0)) continue;
+        for (int side = 0; side < 4; ++side) {
+            const int64_t nr = r + (side == 0 ? -1 : side == 1 ? 1 : 0), nc = c + (side == 2 ? -1 : side == 3 ? 1 : 0);
+            if (nr < 0 || nc < 0 || nr + 1 >= rows || nc + 1 >= m) continue;
+            quadFacing(at, nr, nc, m, a2, b2, n2);
+            const double size2 = sqrt(n2[0]*n2[0] + n2[1]*n2[1] + n2[2]*n2[2]);
+            if (!(size2 > 0)) continue;
+            const double turn = (n[0]*n2[0] + n[1]*n2[1] + n[2]*n2[2]) / (size * size2), u = .5 * (1 - turn), left = 1 - u*u*u;
+            const bool own = energy && r == r0 && c == c0 && (side == 1 || side == 3);
+            if (!(left > 1e-9)) { if (own) *energy = HUGE_VAL; continue; }
+            if (own) *energy += -fold * log(left);
+            // The turn by this quad's normal, then by its diagonals.
+            double t[3];
+            for (int e = 0; e < 3; ++e) t[e] = (n2[e] / size2 - turn * n[e] / size) / size;
+            const double byA[3] = {b[1]*t[2] - b[2]*t[1], b[2]*t[0] - b[0]*t[2], b[0]*t[1] - b[1]*t[0]},
+                         byB[3] = {t[1]*a[2] - t[2]*a[1], t[2]*a[0] - t[0]*a[2], t[0]*a[1] - t[1]*a[0]};
+            const double rise = -.5 * fold * 3 * u*u / left;
+            const int64_t q = r*m + c;
+            for (int e = 0; e < 3; ++e) g[e] += rise * (i == q ? -byA[e] : i == q + m + 1 ? byA[e] : i == q + m ? byB[e] : -byB[e]);
+        }
+    }
+}
 // The cells' and the bending energy of point i of the points x, as its share of the whole, and the whole's slope by it.
 // Both to arrays: summed, a kernel runs many points on one thread.
 struct ShapeSlope {
-    int64_t rows, m; double perStep, bend; const double* x; double* slope; double* share;
+    int64_t rows, m; double perStep, bend, fold; const double* x; double* slope; double* share;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         const int64_t r0 = i / m, c0 = i % m;
         double energy = 0, g[3] = {0, 0, 0};
@@ -66,19 +119,23 @@ struct ShapeSlope {
                 if (!at) energy += bend * perStep * squared;
             }
         }
+        if (fold > 0) foldSlope(rows, m, i, fold, Shifted{x, nullptr, 0.}, g, &energy);
         for (int e = 0; e < 3; ++e) slope[3*i + e] = g[e];
         share[i] = energy;
     }
 };
 // The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
 struct PullSlope {
-    Lattice lattice; const double* values; const uint8_t* active; double level, near, pull; const double* x; double* slope; double* rise; double* share;
+    Lattice lattice; Places places; const double* values; double level, near, pull, reach; const double* x; double* slope; double* rise; double* share;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         double value, gradient[3];
-        const bool in = sampleField(lattice, values, active, x + 3*i, value, gradient);
+        const bool in = sampleField(lattice, places, values, x + 3*i, value, gradient);
         const double far = in ? (value - level) * near : 0.;
-        for (int e = 0; e < 3; ++e) { rise[3*i + e] = in ? gradient[e] : 0.; slope[3*i + e] = in ? 2 * pull * far * near * gradient[e] : 0.; }
-        share[i] = pull * far * far;
+        // `reach` in steps. What is left of the pull there; the field's slope carries its root, so that the
+        // pull's curvature (the slope's products) has it too.
+        const double held = reach > 0 ? 1 / (1 + far * far / (reach * reach)) : 1.;
+        for (int e = 0; e < 3; ++e) { rise[3*i + e] = in ? sqrt(held) * gradient[e] : 0.; slope[3*i + e] = in ? 2 * pull * held * far * near * gradient[e] : 0.; }
+        share[i] = reach > 0 ? pull * reach * reach * log(1 + far * far / (reach * reach)) : pull * far * far;
     }
 };
 // The sum of two arrays' entries i.
@@ -94,7 +151,7 @@ struct Shortness {
 // The energy's curvature times v at point i: the cells' and the bending part as ShapeSlope's slope
 // changes along v, the pulling part from the field's slope (its own curvature left out), and `damping` of v itself.
 struct Curved {
-    int64_t rows, m; double perStep, bend; const double* x; const double* rise; const double* v; double stiff, damping; double* out;
+    int64_t rows, m; double perStep, bend, fold, nudge; const double* x; const double* rise; const double* v; double stiff, damping; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         const int64_t r0 = i / m, c0 = i % m;
         double g[3] = {0, 0, 0};
@@ -130,6 +187,12 @@ struct Curved {
                 for (int e = 0; e < 3; ++e)
                     g[e] += (at ? 2. : -4.) * bend * perStep * (v[3*((r - dr)*m + c - dc) + e] - 2 * v[3*(r*m + c) + e] + v[3*((r + dr)*m + c + dc) + e]);
             }
+        }
+        if (fold > 0 && nudge > 0) {
+            double ahead[3] = {0, 0, 0}, behind[3] = {0, 0, 0};
+            foldSlope(rows, m, i, fold, Shifted{x, v, nudge}, ahead, nullptr);
+            foldSlope(rows, m, i, fold, Shifted{x, v, -nudge}, behind, nullptr);
+            for (int e = 0; e < 3; ++e) g[e] += (ahead[e] - behind[e]) / (2 * nudge);
         }
         const double along = rise[3*i]*v[3*i] + rise[3*i + 1]*v[3*i + 1] + rise[3*i + 2]*v[3*i + 2];
         for (int e = 0; e < 3; ++e) out[3*i + e] = g[e] + stiff * along * rise[3*i + e] + damping * v[3*i + e];
@@ -214,14 +277,16 @@ struct Precondition {
 };
 
 // Moves the points `xyz` (rows x columns x 3) to the least of the energy.
-template<class B> SurfaceFitOutcome fitSurface(B& backend, const Lattice& lattice, const std::vector<double>& fieldValues, const std::vector<uint8_t>& fieldActive,
-                                               const SurfaceFit& fit, std::vector<double>& xyz)
+template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz)
 {
+    const Lattice& lattice = field.lattice;
     const int64_t count = fit.rows * fit.columns, numbers = 3 * count;
     const double perStep = 1 / (fit.step * fit.step), near = fit.spacing / fit.step, stiff = 2 * fit.pull * near * near;
     const double damping = 1e-3 * 16 * perStep;  // a little of the step itself in the curvature
-    const auto values = backend.upload(fieldValues);
-    const auto active = backend.upload(fieldActive);
+    const auto values = backend.upload(*field.values);
+    const auto block = backend.upload(*field.block), slot = backend.upload(*field.slot);
+    Places places = field.places();
+    places.block = block.data(); places.slot = slot.data();
     auto at = backend.upload(xyz);
     auto slopeShape = backend.template array<double>(numbers), slopePull = backend.template array<double>(numbers), rise = backend.template array<double>(numbers),
          slope = backend.template array<double>(numbers), move = backend.template array<double>(numbers), residual = backend.template array<double>(numbers),
@@ -231,8 +296,8 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const Lattice& lattic
     auto shareShape = backend.template array<double>(count), sharePull = backend.template array<double>(count);
     // The energy at x, its slope's two parts and the field's slope there.
     const auto energy = [&](const double* x, double* toShape, double* toPull, double* rising) {
-        backend.each(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, x, toShape, shareShape.data()});
-        backend.each(count, PullSlope{lattice, values.data(), active.data(), fit.level, near, fit.pull, x, toPull, rising, sharePull.data()});
+        backend.each(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, fit.fold, x, toShape, shareShape.data()});
+        backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, x, toPull, rising, sharePull.data()});
         return backend.sum(count, Both{shareShape.data(), sharePull.data()});
     };
     const auto inner = [&](const double* a, const double* b) { return backend.sum(numbers, Dot{a, b}); };
@@ -278,7 +343,9 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const Lattice& lattic
         double sharp = inner(residual.data(), scaled.data());
         const double first = sharp;
         for (int64_t iteration = 0; iteration < 200 && sharp > .1 * first && sharp > 0; ++iteration, ++outcome.iterations) {
-            backend.each(count, Curved{fit.rows, fit.columns, perStep, fit.bend, at.data(), rise.data(), along.data(), stiff, damping, curved.data()});
+            // The folding's curvature: from the slopes a thousandth of a voxel either way for the point that goes farthest.
+            const double going = fit.fold > 0 ? longest(along.data()) : 0.;
+            backend.each(count, Curved{fit.rows, fit.columns, perStep, fit.bend, fit.fold, going > 0 ? 1e-3 / going : 0., at.data(), rise.data(), along.data(), stiff, damping, curved.data()});
             const double bowl = inner(along.data(), curved.data());
             // The energy does not curve up along this direction: the step so far (the first: down the slope).
             if (!(bowl > 0)) { if (!iteration) backend.each(numbers, Copy{along.data(), move.data()}); break; }

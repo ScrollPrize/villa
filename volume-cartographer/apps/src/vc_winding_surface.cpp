@@ -31,6 +31,18 @@
 //                  to 128) is solved over it and then over its own seed sheet, spread evenly; that one's seed sheet is
 //                  the base of `field`, the solve in a slab reaching `thick` voxels (default 300) to either side. The
 //                  surface is its seed sheet over the base nodes between the seed sheet's samples
+//   band           optional {stages, levels, cells, border, tolerance, bend_change, twist, pull, bend, fold, reach}:
+//                  instead of `slab`, the field is solved on the volume's own grid in a band around one surface
+//                  that is carried from coarse to fine: a section of the cylinder around the scroll axis first,
+//                  then, per stage, the field's own sheet. `stages` (default 4) stages, each with half the cell
+//                  of the one before down to `field.cell`, of `levels` (2) levels; the band is `cells` (4) cells
+//                  of each level around the surface, around the cylinder as far as the samples reach and
+//                  `border` (300) voxels. After each stage the surface gets twice the points and is fitted to
+//                  the field's sheet (vc_object_store/geometry/WindingSlab.hpp, evenWindingSurface): its cells
+//                  square (weight 1), `pull` (0.3) to the sheet, `bend` (1) against bending, `fold` (10) against
+//                  quads folding onto each other; the pull lets go past `reach` (1) cells from the sheet. The
+//                  pull is the least of them: a crease takes its surface from the whole grid, not from quads
+//                  stretched at it. A fitted surface that passes through itself is an error.
 //   surface        optional {step, relax_sweeps}
 //   render         optional {volume, cache_dir, level}: also writes render.tif, one page per layer
 //                  (image editors show them as layers), at one pixel per voxel of pyramid level
@@ -645,7 +657,8 @@ int run(const std::string& configPath)
             // its points on the field's sheet, both at once.
             const double stepAfter = surfaceOptions.step * double(1 << std::max(next, 0));
             // A surface that folds over or passes through itself is an error at the step that made it.
-            const auto whole = [&](const vc::geometry::WindingSurface& made, const char* step) {
+            // (`must` not: the refined surface is the fit's start only, and swings through itself past a sharp crease.)
+            const auto whole = [&](const vc::geometry::WindingSurface& made, const char* step, bool must) {
                 std::array<std::int64_t,2> first{0, 0};
                 const auto folded = foldedQuads(made, &first);
                 const auto through = vc::geometry::windingSurfaceSelfIntersections(made, workers);
@@ -690,7 +703,7 @@ int run(const std::string& configPath)
                 }
                 // A sheet with a sharp crease turns more than 90 degrees from one quad to the next without being broken:
                 // those are reported, as for the surface at the end. A surface through itself is an error.
-                if (!through) return;
+                if (!through || !must) return;
                 const std::filesystem::path broken = std::filesystem::path(cfg.at("output").get<std::string>()) / "obj" / "broken_surface.obj";
                 std::filesystem::create_directories(broken.parent_path());
                 writeSurfaceObj(broken, made);
@@ -698,11 +711,11 @@ int run(const std::string& configPath)
                                              " folded quads (the first at row " + std::to_string(first[0]) + ", column " + std::to_string(first[1]) + " of " + std::to_string(made.rows) + " x " +
                                              std::to_string(made.columns) + "), " + std::to_string(through) + " pairs of triangles through each other; written to " + broken.string());
             };
-            if (next >= 0 && next != stage) { reference = vc::geometry::refineWindingSurface(reference, 2); whole(reference, "after its refinement"); }
-            reference = vc::geometry::evenWindingSurface(reference, stepAfter, workers, &field, 0, fieldOptions.spacing, bandCfg.value("pull", 10.), bandCfg.value("bend", 1.), &onSheet, fieldOptions.device);
+            if (next >= 0 && next != stage) { reference = vc::geometry::refineWindingSurface(reference, 2); whole(reference, "after its refinement", false); }
+            reference = vc::geometry::evenWindingSurface(reference, stepAfter, workers, &field, 0, fieldOptions.spacing, bandCfg.value("pull", .3), bandCfg.value("bend", 1.), bandCfg.value("fold", 10.), bandCfg.value("reach", 1.) * options.cell, &onSheet, fieldOptions.device);
             std::cerr << "band stage, " << options.cell << "-voxel cell: " << std::count(onSheet.begin(), onSheet.end(), 1) << " of the surface's " << onSheet.size() << " points are on the sheet, "
                       << std::count(reference.valid.begin(), reference.valid.end(), 1) << " in the field" << std::endl;
-            whole(reference, "after its fit to the field");
+            whole(reference, "after its fit to the field", true);
             // How even its grid is and how far from the sheet its points are.
             std::vector<double> edges, off;
             for (std::int64_t r = 0; r < reference.rows; ++r) for (std::int64_t c = 0; c < reference.columns; ++c) {
