@@ -408,7 +408,8 @@ struct ServerState {
 
     ServerState(const std::filesystem::path& path, ServerOptions o)
         : options(std::move(o)), store(openWithLinking(path, options)),
-          staging(stagingDirectory(path, options), options.maxStagedBytes, options.stagingLifetime), acceptor(io)
+          staging(stagingDirectory(path, options), options.maxStagedBytes, options.stagingLifetime),
+          acceptor(net::make_strand(io))
     {
         const tcp::endpoint endpoint(net::ip::make_address(options.listenAddress), options.port);
         acceptor.open(endpoint.protocol());
@@ -1294,7 +1295,12 @@ private:
 void ServerState::accept()
 {
     acceptor.async_accept(net::make_strand(io), [this](beast::error_code ec, tcp::socket socket) {
-        if (ec) return; // acceptor closed
+        if (ec) {
+            if (ec == net::error::operation_aborted || !acceptor.is_open()) return;
+            // Out of descriptors, say: retrying at once would spin until connections close.
+            auto retry = std::make_shared<net::steady_timer>(acceptor.get_executor(), std::chrono::milliseconds(100));
+            return retry->async_wait([this, retry](beast::error_code) { accept(); });
+        }
         if (connections.load() >= options.maxConnections) {
             beast::error_code ignored;
             socket.close(ignored);
