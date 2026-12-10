@@ -2168,13 +2168,19 @@ class FitContext:
                 flat['total'],
                 lambda lo, hi, points=flat['zyxs']: points[lo:hi])
             starts = flat['starts_cpu'].numpy()
+            # One register_edges call for all strips: it filters row by row
+            # and appends, so the edges are the same as one call per strip,
+            # without a device round trip per strip (~180k strips on PHerc0332).
+            strip_edges = []
             for strip_idx, strip in enumerate(self.unattached_pcl_strips):
                 node_ids = start + np.arange(
                     starts[strip_idx], starts[strip_idx + 1], dtype=np.int64)
                 strip['_theta_node_ids'] = node_ids
                 if len(node_ids) > 1:
-                    crossing_map.register_edges(
+                    strip_edges.append(
                         np.stack([node_ids[:-1], node_ids[1:]], axis=1))
+            if strip_edges:
+                crossing_map.register_edges(np.concatenate(strip_edges))
             for edges in self.unattached_component_edges:
                 junctions = []
                 for strip_a, pos_a, strip_b, pos_b in edges:
