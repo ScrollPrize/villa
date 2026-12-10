@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pickle
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -29,6 +30,36 @@ def resolve_checkpoint_path(
     return expanded
 
 
+TRUST_CHECKPOINTS_ENV = "VESUVIUS_TRUST_CHECKPOINTS"
+
+
+def torch_load_checkpoint(path: str | Path) -> Any:
+    """``torch.load`` on CPU that refuses to run code stored in the file.
+
+    Checkpoints are unpickled with ``weights_only=True``: tensors, numbers,
+    strings and plain containers load; anything that would import and call
+    other Python objects is refused. Set ``VESUVIUS_TRUST_CHECKPOINTS=1`` to
+    load a file you trust that needs more.
+    """
+
+    if os.environ.get(TRUST_CHECKPOINTS_ENV) == "1":
+        return torch.load(str(path), map_location="cpu", weights_only=False)
+    try:
+        return torch.load(str(path), map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError as error:
+        lines = str(error).splitlines()
+        reason = next(
+            (line.strip() for line in lines if "Unsupported global" in line),
+            lines[0] if lines else "",
+        )
+        raise pickle.UnpicklingError(
+            f"Checkpoint {str(path)!r} holds Python objects beyond tensors and "
+            "plain containers, so it was not loaded: unpickling it could run "
+            f"code. If you trust its source, set {TRUST_CHECKPOINTS_ENV}=1 and "
+            f"retry. ({reason})"
+        ) from error
+
+
 def load_checkpoint(
     checkpoint_path: str | Path,
 ) -> Any:
@@ -37,7 +68,7 @@ def load_checkpoint(
     resolved = resolve_checkpoint_path(checkpoint_path)
     if resolved is None or not resolved.exists():
         raise FileNotFoundError(f"Checkpoint not found: {resolved}")
-    return torch.load(str(resolved), map_location="cpu", weights_only=False)
+    return torch_load_checkpoint(resolved)
 
 
 def load_model_state(

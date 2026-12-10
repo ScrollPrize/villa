@@ -350,3 +350,65 @@ def test_inference_ema_preference_and_fallback_are_explicit():
     )
     assert selected_name == "model"
     assert selected_state is model_state
+
+
+class _RunsOnUnpickle:
+    """A payload that would call ``marker.touch()`` if it were ever unpickled."""
+
+    def __init__(self, marker):
+        self.marker = marker
+
+    def __reduce__(self):
+        return (_touch, (str(self.marker),))
+
+
+def _touch(path):
+    from pathlib import Path
+
+    Path(path).touch()
+    return "ran"
+
+
+def test_training_payloads_load_without_unpickling_code(tmp_path, monkeypatch):
+    monkeypatch.delenv("VESUVIUS_TRUST_CHECKPOINTS", raising=False)
+    model = nn.Linear(2, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    model(torch.ones(1, 2)).sum().backward()
+    optimizer.step()
+    payload = {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "config": {"name": "x", "crop_size": (16, 64, 64), "lr": 1e-3},
+        "step": 3,
+    }
+    path = tmp_path / "ckpt.pth"
+    torch.save(payload, path)
+
+    loaded = load_checkpoint(path)
+
+    torch.testing.assert_close(loaded["model"]["weight"], model.weight.detach())
+    assert loaded["config"]["crop_size"] == (16, 64, 64)
+    assert loaded["step"] == 3
+
+
+def test_checkpoint_that_would_run_code_is_refused(tmp_path, monkeypatch):
+    import pickle
+
+    monkeypatch.delenv("VESUVIUS_TRUST_CHECKPOINTS", raising=False)
+    marker = tmp_path / "ran"
+    path = tmp_path / "ckpt.pth"
+    torch.save({"model": {}, "config": _RunsOnUnpickle(marker)}, path)
+
+    with pytest.raises(pickle.UnpicklingError, match="VESUVIUS_TRUST_CHECKPOINTS"):
+        load_checkpoint(path)
+    assert not marker.exists()
+
+
+def test_trusted_checkpoint_can_opt_in_to_full_unpickling(tmp_path, monkeypatch):
+    marker = tmp_path / "ran"
+    path = tmp_path / "ckpt.pth"
+    torch.save({"model": {}, "config": _RunsOnUnpickle(marker)}, path)
+    monkeypatch.setenv("VESUVIUS_TRUST_CHECKPOINTS", "1")
+
+    assert load_checkpoint(path)["config"] == "ran"
+    assert marker.exists()
