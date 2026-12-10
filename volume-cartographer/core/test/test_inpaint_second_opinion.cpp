@@ -4,6 +4,7 @@
 #include "vc/core/util/InpaintSecondOpinion.hpp"
 
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 // Expected values come from the Python tools (lab.py, inpaint_second_opinion.py,
@@ -60,6 +61,62 @@ struct DriftCase {
             }
     }
 };
+
+// A volume with nothing in it: every sample 0 (an empty array, or reads outside it).
+class ZeroVolume : public so::VolumeSampler {
+public:
+    void sample(const std::vector<cv::Vec3d>& xyz, std::vector<float>& out) override { out.assign(xyz.size(), 0.0f); }
+};
+
+// The same value everywhere: inside the scan mask, but no structure.
+class ConstantVolume : public so::VolumeSampler {
+public:
+    explicit ConstantVolume(float v) : _v(v) {}
+    void sample(const std::vector<cv::Vec3d>& xyz, std::vector<float>& out) override { out.assign(xyz.size(), _v); }
+private:
+    float _v;
+};
+
+// StackedSheets inside a ball (xyz centre, radius in voxels), 0 outside it.
+class SheetsInBall : public so::VolumeSampler {
+public:
+    SheetsInBall(cv::Vec3d c, double r) : _c(c), _r(r) {}
+    void sample(const std::vector<cv::Vec3d>& xyz, std::vector<float>& out) override
+    {
+        _sheets.sample(xyz, out);
+        for (size_t i = 0; i < xyz.size(); ++i)
+            if (cv::norm(xyz[i] - _c) > _r) out[i] = 0.0f;
+    }
+private:
+    StackedSheets _sheets;
+    cv::Vec3d _c;
+    double _r;
+};
+
+// A volume whose every read fails (lost connection, missing chunk).
+class FailingVolume : public so::VolumeSampler {
+public:
+    void sample(const std::vector<cv::Vec3d>&, std::vector<float>&) override { throw std::runtime_error("chunk read failed"); }
+};
+
+// The reviewer's probe: a 7 x 7 hole (49 cells) in a trace on z = 500, filled one sheet
+// spacing up (z = 512): a Z step at the hole's edge.
+struct StepProbe {
+    static constexpr int N = 21;
+    cv::Mat_<cv::Vec3f> surface = cv::Mat_<cv::Vec3f>(N, N);
+    cv::Mat_<uint8_t> filled = cv::Mat_<uint8_t>(N, N, uint8_t(0));
+    explicit StepProbe(float step = 12.0f)
+    {
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                const bool in = std::abs(y - 10) <= 3 && std::abs(x - 10) <= 3;
+                filled(y, x) = in;
+                surface(y, x) = cv::Vec3f(100.0f + 6.0f * x, 100.0f + 6.0f * y, 500.0f + (in ? step : 0.0f));
+            }
+    }
+};
+
+int countStatus(const so::DriftResult& d, uint8_t st) { return cv::countNonZero(d.status == st); }
 
 } // namespace
 
@@ -256,4 +313,176 @@ TEST_CASE("second opinion refills a hole on a synthetic sheet like the Python to
     const so::Result edge = so::secondOpinion(inpainted, filled, support, sheet, {}, options);
     CHECK(edge.trusted == r.trusted);
     CHECK(edge.doNotRead == r.doNotRead);
+}
+
+// ---- Missing scan signal is reported as "not measured", never as a drift value ----
+
+TEST_CASE("drift check: both volumes zero, planted Z-step: not measured, nothing flagged or moved")
+{
+    const StepProbe probe;
+    ZeroVolume ct, prediction;
+    const so::DriftResult d = so::fillDrift(probe.surface, probe.filled, ct, prediction);
+    CHECK(cv::countNonZero(probe.filled) == 49);
+    CHECK(d.holes == 1);
+    CHECK(d.checked == 0);  // before the fix: 49 checked, centre 12 vx, all 49 drifted
+    CHECK(d.drifted == 0);
+    CHECK(d.notMeasured == 49);
+    CHECK(countStatus(d, so::DriftNoRimSignal) == 49);
+    for (int y = 0; y < StepProbe::N; ++y)
+        for (int x = 0; x < StepProbe::N; ++x) CHECK(std::isnan(d.drift(y, x)));
+    REQUIRE(d.holeReports.size() == 1);
+    CHECK(d.holeReports[0].status == "not measured");
+    CHECK(d.holeReports[0].rimMeasured == 0);
+    CHECK(!d.holeReports[0].reason.empty());
+    cv::Mat_<uint8_t> classes = probe.filled.clone();
+    CHECK(so::applyDriftVeto(classes, d.drift) == 0);
+
+    // through the second opinion's result: counts say "not measured", classes unchanged
+    so::Result r;
+    r.trust = probe.filled.clone();
+    r.filled = r.trusted = 49;
+    so::applyDriftVeto(r, d);
+    CHECK(r.trusted == 49);
+    CHECK(r.driftChecked == 0);
+    CHECK(r.drifted == 0);
+    CHECK(r.driftNotMeasured == 49);
+    CHECK(r.driftUnmeasuredByClass[1] == 49);
+    const nlohmann::json rep = so::trustReport(r, probe.surface, "prediction.zarr");
+    CHECK(rep.at("drift").at("checked_cells") == 0);
+    CHECK(rep.at("drift").at("not_measured_cells") == 49);
+    CHECK(rep.at("drift").at("unmeasured_trusted") == 49);
+}
+
+TEST_CASE("drift check: the same Z-step with real sheets is measured and flagged")
+{
+    // control for the case above: the probe itself is a real 12 vx climb
+    const StepProbe probe;
+    StackedSheets ct, prediction;
+    const so::DriftResult d = so::fillDrift(probe.surface, probe.filled, ct, prediction);
+    CHECK(d.checked == 49);
+    CHECK(d.notMeasured == 0);
+    CHECK(d.drifted == 49);
+    CHECK(countStatus(d, so::DriftMeasuredBoth) == 49);
+    CHECK(std::abs(d.drift(10, 10) - 12.0) < 0.5);
+}
+
+TEST_CASE("drift check: empty volumes do not clear a fill (no zero drift on missing signal)")
+{
+    const DriftCase flat(false);
+    ZeroVolume ct, prediction;
+    const so::DriftResult d = so::fillDrift(flat.surface, flat.filled, ct, prediction);
+    CHECK(d.holes == 1);
+    CHECK(d.checked == 0); // before the fix: 81 "checked" with drift 0
+    CHECK(d.notMeasured == 81);
+    CHECK(d.drifted == 0);
+    CHECK(countStatus(d, so::DriftNotFilled) == DriftCase::N * DriftCase::N - 81);
+}
+
+TEST_CASE("drift check: a zero prediction tensor carries no direction; CT alone measures")
+{
+    const DriftCase jump(true);
+    StackedSheets ct;
+    ZeroVolume prediction;
+    const so::DriftResult d = so::fillDrift(jump.surface, jump.filled, ct, prediction);
+    CHECK(d.checked == 81);
+    CHECK(countStatus(d, so::DriftMeasuredCt) == 81);
+    CHECK(std::abs(d.drift(10, 10) - 12.0) < 0.5);
+    CHECK(d.drift(10, 15) < 1.0);
+    REQUIRE(d.holeReports.size() == 1);
+    CHECK(d.holeReports[0].rimCells > 0);
+    CHECK(d.holeReports[0].rimBySource[1] == d.holeReports[0].rimCells); // rim measured from the CT alone
+    CHECK(d.holeReports[0].bySource[1] == 81);
+
+    // and with the CT empty and the prediction present, the prediction alone measures
+    ZeroVolume noCt;
+    StackedSheets pred;
+    const so::DriftResult p = so::fillDrift(jump.surface, jump.filled, noCt, pred);
+    CHECK(p.checked == 81);
+    CHECK(countStatus(p, so::DriftMeasuredPrediction) == 81);
+    CHECK(std::abs(p.drift(10, 10) - 12.0) < 0.5);
+
+    // a constant CT (inside the scan mask, no structure) with no prediction: nothing to measure
+    ConstantVolume flatCt(120.0f);
+    const so::DriftResult c = so::fillDrift(jump.surface, jump.filled, flatCt, prediction);
+    CHECK(c.checked == 0);
+    CHECK(c.notMeasured == 81);
+    CHECK(c.drifted == 0);
+}
+
+TEST_CASE("drift check: signal disconnected from the trace is not a measurement")
+{
+    // Sheets only far away from the trace (out of the filters' reach): no signal anywhere near.
+    {
+        const StepProbe probe;
+        SheetsInBall far(cv::Vec3d(2000.0, 2000.0, 2000.0), 50.0);
+        const so::DriftResult d = so::fillDrift(probe.surface, probe.filled, far, far);
+        CHECK(d.checked == 0);
+        CHECK(d.drifted == 0);
+        CHECK(d.notMeasured == 49);
+    }
+    // Sheets only inside the hole, not on its traced rim: nothing ties the fill to the trace.
+    {
+        const StepProbe probe;
+        SheetsInBall inner(cv::Vec3d(160.0, 160.0, 512.0), 6.0);
+        const so::DriftResult d = so::fillDrift(probe.surface, probe.filled, inner, inner);
+        CHECK(d.checked == 0);
+        CHECK(d.drifted == 0);
+        CHECK(d.notMeasured == 49);
+        CHECK(countStatus(d, so::DriftNoRimSignal) == 49);
+        REQUIRE(d.holeReports.size() == 1);
+        CHECK(d.holeReports[0].status == "not measured");
+    }
+    // Signal on one side only: cells joined to a measured rim are measured, the rest are not.
+    // (Values near the ball's edge are not checked: a volume that stops abruptly has an edge
+    // the tensor sees; that is signal, not missing signal.)
+    {
+        const DriftCase flat(false);
+        // ball around the hole's left edge (cell x = 5 -> 130 vx), radius 40 vx
+        SheetsInBall left(cv::Vec3d(118.0, 160.0, 500.0), 40.0);
+        const so::DriftResult d = so::fillDrift(flat.surface, flat.filled, left, left);
+        CHECK(d.checked > 0);
+        CHECK(d.notMeasured > 0);
+        CHECK(d.checked + d.notMeasured == 81);
+        CHECK(countStatus(d, so::DriftNoSignal) + countStatus(d, so::DriftDisconnected) == d.notMeasured);
+        for (int y = 0; y < DriftCase::N; ++y)
+            for (int x = 0; x < DriftCase::N; ++x)
+                if (so::driftMeasured(d.status(y, x))) CHECK(std::isfinite(d.drift(y, x)));
+                else CHECK(std::isnan(d.drift(y, x)));
+        CHECK(std::isnan(d.drift(10, 15))); // right rim of the hole: far from any signal
+        REQUIRE(d.holeReports.size() == 1);
+        CHECK(d.holeReports[0].status == "partly measured");
+        CHECK(d.holeReports[0].measured == d.checked);
+    }
+}
+
+TEST_CASE("drift check: a hole whose reads fail keeps its diagnostics")
+{
+    const DriftCase jump(true);
+    FailingVolume ct;
+    StackedSheets prediction;
+    const so::DriftResult d = so::fillDrift(jump.surface, jump.filled, ct, prediction);
+    CHECK(d.holes == 1);
+    CHECK(d.holesSkipped == 1);
+    CHECK(d.checked == 0);
+    CHECK(d.notMeasured == 81);
+    CHECK(countStatus(d, so::DriftReadFailed) == 81);
+    REQUIRE(d.holeReports.size() == 1);
+    CHECK(d.holeReports[0].status == "failed");
+    CHECK(d.holeReports[0].reason.find("chunk read failed") != std::string::npos);
+    REQUIRE(d.log.size() == 1);
+}
+
+TEST_CASE("drift check: holes too large are reported as not checked")
+{
+    const DriftCase jump(true);
+    StackedSheets ct, prediction;
+    so::DriftOptions o;
+    o.maxHoleCells = 50;
+    const so::DriftResult d = so::fillDrift(jump.surface, jump.filled, ct, prediction, o);
+    CHECK(d.holes == 0);
+    CHECK(d.checked == 0);
+    CHECK(d.notChecked == 81);
+    CHECK(countStatus(d, so::DriftHoleTooLarge) == 81);
+    REQUIRE(d.holeReports.size() == 1);
+    CHECK(d.holeReports[0].status == "not checked");
 }

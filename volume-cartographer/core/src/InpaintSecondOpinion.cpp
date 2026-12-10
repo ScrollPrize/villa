@@ -691,7 +691,8 @@ constexpr double kHuberDelta = 1.0;
 
 struct SheetNormal {
     cv::Vec3d n{0.0, 0.0, 0.0}; // xyz, zero where the tensor is not usable
-    double anisotropy{0.0};      // 1 - l2 / l3
+    double anisotropy{0.0};      // 1 - l2 / l3; 0 where not usable
+    bool usable{false};          // the volume has signal with a direction here
 };
 
 // A dense box of a volume, [lo, lo + shape) in zyx voxels; below voxel 1 reads as 0.
@@ -730,8 +731,10 @@ double trilinear(const float* f, const std::array<int, 3>& shape, const double q
 }
 
 // Structure-tensor sheet normals of a volume at xyz points, computed blockwise.
-// useMask: anisotropy 0 where under half of the smoothed neighbourhood is nonzero.
-std::vector<SheetNormal> sheetNormalsAt(VolumeSampler& vol, const std::vector<cv::Vec3d>& pts, bool useMask)
+// useMask: anisotropy 0 (not usable) where under half of the smoothed neighbourhood is nonzero.
+// A tensor with trace below minEnergy (no signal: empty, zero or constant volume, or signal
+// beyond the filter's reach) has no direction: not usable, normal and anisotropy 0.
+std::vector<SheetNormal> sheetNormalsAt(VolumeSampler& vol, const std::vector<cv::Vec3d>& pts, bool useMask, double minEnergy)
 {
     namespace tr = vcr::transforms;
     std::vector<SheetNormal> out(pts.size());
@@ -803,6 +806,7 @@ std::vector<SheetNormal> sheetNormalsAt(VolumeSampler& vol, const std::vector<cv
                     finite = finite && std::isfinite(c[k]);
                 }
                 if (!finite) continue;
+                if (!(c[0] + c[3] + c[5] >= minEnergy)) continue; // no signal: no direction
                 Eigen::Matrix3d m; // xyz order
                 m << c[5], c[4], c[2],
                      c[4], c[3], c[1],
@@ -814,7 +818,8 @@ std::vector<SheetNormal> sheetNormalsAt(VolumeSampler& vol, const std::vector<cv
                 s.n = {top[0], top[1], top[2]};
                 s.anisotropy = 1.0 - w[1] / (w[2] + 1e-9);
                 if (!std::isfinite(s.anisotropy) || !std::isfinite(top[0])) { s = {}; continue; }
-                if (useMask && trilinear(inside.data(), shape, q) < 0.5) s.anisotropy = 0.0;
+                s.usable = true;
+                if (useMask && trilinear(inside.data(), shape, q) < 0.5) { s.anisotropy = 0.0; s.usable = false; }
             }
         } catch (const std::exception& e) {
 #pragma omp critical(vc_inpaint_drift_failure)
@@ -927,6 +932,7 @@ DriftResult runDrift(const Mask& v, const Field& T, const Mask& tv, VolumeSample
     const int H = v.H, W = v.W;
     DriftResult res;
     res.drift = cv::Mat_<double>(H, W, kNaN);
+    res.status = cv::Mat_<uint8_t>(H, W, uint8_t(DriftNotFilled));
     std::vector<int> lab;
     const int nh = labelComponents(fillHoles(v), lab);
     std::vector<std::vector<int>> members(nh + 1);
@@ -934,11 +940,25 @@ DriftResult runDrift(const Mask& v, const Field& T, const Mask& tv, VolumeSample
     for (int k = 1; k <= nh; ++k) {
         const auto& cells = members[k];
         const int size = int(cells.size());
-        if (size < 1 || size > options.maxHoleCells) continue;
-        if (!std::all_of(cells.begin(), cells.end(), [&](int i) { return tv.m[i] != 0; })) continue;
+        if (size < 1) continue;
+        HoleDrift hd;
+        hd.id = k;
+        hd.cells = size;
+        hd.y0 = H; hd.x0 = W; hd.y1 = 0; hd.x1 = 0;
+        for (int i : cells) { hd.y0 = std::min(hd.y0, i / W); hd.y1 = std::max(hd.y1, i / W); hd.x0 = std::min(hd.x0, i % W); hd.x1 = std::max(hd.x1, i % W); }
+        const auto notChecked = [&](uint8_t why, const std::string& reason) {
+            int filledCells = 0;
+            for (int i : cells) if (tv.m[i]) { res.status(i / W, i % W) = why; ++filledCells; }
+            res.notChecked += filledCells;
+            hd.notMeasured = filledCells;
+            hd.status = "not checked";
+            hd.reason = reason;
+            res.holeReports.push_back(hd);
+        };
+        if (size > options.maxHoleCells) { notChecked(DriftHoleTooLarge, "hole has " + std::to_string(size) + " cells, over " + std::to_string(options.maxHoleCells)); continue; }
+        if (!std::all_of(cells.begin(), cells.end(), [&](int i) { return tv.m[i] != 0; })) { notChecked(DriftHoleNotFilled, "hole not completely filled"); continue; }
         ++res.holes;
-        int ymin = H, ymax = 0, xmin = W, xmax = 0;
-        for (int i : cells) { ymin = std::min(ymin, i / W); ymax = std::max(ymax, i / W); xmin = std::min(xmin, i % W); xmax = std::max(xmax, i % W); }
+        const int ymin = hd.y0, ymax = hd.y1, xmin = hd.x0, xmax = hd.x1;
         const int sy0 = std::max(ymin - 4, 0), sy1 = std::min(ymax + 5, H), sx0 = std::max(xmin - 4, 0), sx1 = std::min(xmax + 5, W);
         const int h = sy1 - sy0, w = sx1 - sx0;
         Mask mm(h, w);
@@ -963,15 +983,20 @@ DriftResult runDrift(const Mask& v, const Field& T, const Mask& tv, VolumeSample
         const Mask use = mm | rim;
         const Field Ts = T.crop(sy0, sy1, sx0, sx1);
         const Field nf = completedNormals(Ts, use);
+        for (size_t i = 0; i < rim.m.size(); ++i) hd.rimCells += rim.m[i] ? 1 : 0;
 
         std::vector<cv::Vec3d> pts;
         std::vector<int> where;
         for (int i = 0; i < h * w; ++i)
             if (use.m[i]) { pts.emplace_back(Ts.a[3 * size_t(i)], Ts.a[3 * size_t(i) + 1], Ts.a[3 * size_t(i) + 2]); where.push_back(i); }
         std::vector<double> drift;
+        std::vector<uint8_t> source(size_t(h) * w, 0); // 0 none, else DriftMeasured*
+        Mask cellsM(h, w), rimM(h, w);
         try {
-            const std::vector<SheetNormal> nc = sheetNormalsAt(ct, pts, true), np = sheetNormalsAt(pr, pts, false);
+            const std::vector<SheetNormal> nc = sheetNormalsAt(ct, pts, true, options.minTensorEnergy),
+                                           np = sheetNormalsAt(pr, pts, false, options.minTensorEnergy);
             Field N(h, w, 3, 0.0), Wt(h, w, 1, 0.0);
+            Mask ok(h, w);
             for (size_t j = 0; j < pts.size(); ++j) {
                 const int y = where[j] / w, x = where[j] % w;
                 const auto aligned = [&](const SheetNormal& s) {
@@ -982,22 +1007,86 @@ DriftResult runDrift(const Mask& v, const Field& T, const Mask& tv, VolumeSample
                 const double norm = std::sqrt(mix.dot(mix)) + 1e-9;
                 for (int c = 0; c < 3; ++c) N(y, x, c) = mix[c] / norm;
                 Wt(y, x) = 0.5 * nc[j].anisotropy + 0.5 * np[j].anisotropy;
+                source[size_t(where[j])] = nc[j].usable && np[j].usable ? DriftMeasuredBoth
+                                         : nc[j].usable ? DriftMeasuredCt
+                                         : np[j].usable ? DriftMeasuredPrediction : 0;
+                ok(y, x) = source[size_t(where[j])] != 0;
             }
-            drift = integrateDrift(Ts, mm, rim, N, Wt);
+            // Measured: usable signal and joined to a measured rim cell through measured cells
+            // (along the integration's 8 neighbour steps). Drift is integrated over those only.
+            std::vector<int> queue;
+            for (int i = 0; i < h * w; ++i)
+                if (rim.m[i] && ok.m[i]) {
+                    rimM.m[i] = 1;
+                    queue.push_back(i);
+                    ++hd.rimBySource[size_t(source[size_t(i)] - DriftMeasuredBoth)];
+                }
+            hd.rimMeasured = int(queue.size());
+            for (size_t q = 0; q < queue.size(); ++q) {
+                const int y = queue[q] / w, x = queue[q] % w;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int yy = y + dy, xx = x + dx;
+                        if ((dy == 0 && dx == 0) || yy < 0 || yy >= h || xx < 0 || xx >= w) continue;
+                        if (!mm(yy, xx) || !ok(yy, xx) || cellsM(yy, xx)) continue;
+                        cellsM(yy, xx) = 1;
+                        queue.push_back(yy * w + xx);
+                    }
+            }
+            if (cellsM.any())
+                drift = integrateDrift(Ts, cellsM, rimM, N, Wt);
         } catch (const std::exception& e) {
             res.log.push_back("hole " + std::to_string(k) + " drift check failed: " + e.what());
             ++res.holesSkipped;
+            for (int i : cells) res.status(i / W, i % W) = DriftReadFailed;
+            res.notMeasured += size;
+            hd.notMeasured = size;
+            hd.status = "failed";
+            hd.reason = std::string("drift check failed: ") + e.what();
+            res.holeReports.push_back(hd);
             continue;
         }
         int j = 0;
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
                 if (!mm(y, x)) continue;
+                const int gy = sy0 + y, gx = sx0 + x;
+                if (!cellsM(y, x)) {
+                    res.status(gy, gx) = hd.rimMeasured == 0 ? DriftNoRimSignal
+                                       : source[size_t(y) * w + x] == 0 ? DriftNoSignal : DriftDisconnected;
+                    ++res.notMeasured;
+                    ++hd.notMeasured;
+                    continue;
+                }
+                const uint8_t src = source[size_t(y) * w + x];
+                res.status(gy, gx) = src;
+                ++hd.bySource[size_t(src - DriftMeasuredBoth)];
                 const double d = std::abs(drift[j++]);
-                res.drift(sy0 + y, sx0 + x) = d;
+                res.drift(gy, gx) = d;
                 ++res.checked;
-                if (d > options.threshold) ++res.drifted;
+                ++hd.measured;
+                hd.maxDrift = std::isnan(hd.maxDrift) ? d : std::max(hd.maxDrift, d);
+                if (d > options.threshold) { ++res.drifted; ++hd.drifted; }
             }
+        if (hd.notMeasured == 0) hd.status = "measured";
+        else {
+            hd.status = hd.measured ? "partly measured" : "not measured";
+            if (hd.rimMeasured == 0)
+                hd.reason = "no usable CT or prediction signal on the traced rim (" + std::to_string(hd.rimCells) + " rim cells)";
+            else {
+                int noSignal = 0, disconnected = 0;
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                        if (mm(y, x)) {
+                            const uint8_t st = res.status(sy0 + y, sx0 + x);
+                            noSignal += st == DriftNoSignal;
+                            disconnected += st == DriftDisconnected;
+                        }
+                hd.reason = std::to_string(noSignal) + " cells without usable CT or prediction signal, " +
+                            std::to_string(disconnected) + " cells not joined to the traced rim through measured cells";
+            }
+        }
+        res.holeReports.push_back(hd);
     }
     return res;
 }
@@ -1081,6 +1170,28 @@ DriftResult fillDrift(const cv::Mat_<cv::Vec3f>& inpainted, const cv::Mat_<uint8
     return runDrift(v, T, tv, ct, prediction, options);
 }
 
+bool driftMeasured(uint8_t status)
+{
+    return status == DriftMeasuredBoth || status == DriftMeasuredCt || status == DriftMeasuredPrediction;
+}
+
+const char* driftStatusName(uint8_t status)
+{
+    switch (status) {
+    case DriftNotFilled: return "not filled";
+    case DriftMeasuredBoth: return "measured (CT and prediction)";
+    case DriftMeasuredCt: return "measured (CT only)";
+    case DriftMeasuredPrediction: return "measured (prediction only)";
+    case DriftNoSignal: return "not measured: no usable CT or prediction signal at the cell";
+    case DriftDisconnected: return "not measured: not joined to the traced rim through measured cells";
+    case DriftNoRimSignal: return "not measured: no usable signal on the hole's traced rim";
+    case DriftReadFailed: return "not measured: the hole's drift check failed";
+    case DriftHoleTooLarge: return "not checked: hole too large";
+    case DriftHoleNotFilled: return "not checked: hole not completely filled";
+    default: return "unknown";
+    }
+}
+
 int applyDriftVeto(cv::Mat_<uint8_t>& classes, const cv::Mat_<double>& drift, double threshold)
 {
     if (classes.size() != drift.size()) throw std::invalid_argument("drift veto: classes and drift differ in size");
@@ -1107,6 +1218,16 @@ void applyDriftVeto(Result& result, const DriftResult& drift, const DriftOptions
             if (c == 1) { c = 2; ++result.driftTrustedToCheck; --result.trusted; ++result.check; }
             else if (c == 2) { c = 3; ++result.driftCheckToDoNotRead; --result.check; ++result.doNotRead; }
         }
+    // Filled cells without a drift measurement keep the regular score's class; count them by class.
+    result.driftNotMeasured = drift.notMeasured;
+    result.driftNotChecked = drift.notChecked;
+    result.driftUnmeasuredByClass = {0, 0, 0, 0};
+    if (drift.status.size() == result.trust.size())
+        for (int y = 0; y < result.trust.rows; ++y)
+            for (int x = 0; x < result.trust.cols; ++x) {
+                const uint8_t st = drift.status(y, x), c = result.trust(y, x);
+                if (c != 0 && st != DriftNotFilled && !driftMeasured(st)) ++result.driftUnmeasuredByClass[std::min<size_t>(c, 3)];
+            }
 }
 
 nlohmann::json trustReport(const Result& r, const cv::Mat_<cv::Vec3f>& inpainted, const std::string& prediction, const Model& model)
@@ -1135,7 +1256,13 @@ nlohmann::json trustReport(const Result& r, const cv::Mat_<cv::Vec3f>& inpainted
                            {"checked_cells", r.driftChecked},
                            {"drifted_cells", r.drifted},
                            {"trusted_to_check", r.driftTrustedToCheck},
-                           {"check_to_do_not_read", r.driftCheckToDoNotRead}};
+                           {"check_to_do_not_read", r.driftCheckToDoNotRead},
+                           // regular score only, no drift measurement (missing / disconnected signal, failed or unchecked holes)
+                           {"not_measured_cells", r.driftNotMeasured},
+                           {"not_checked_cells", r.driftNotChecked},
+                           {"unmeasured_trusted", r.driftUnmeasuredByClass[1]},
+                           {"unmeasured_check", r.driftUnmeasuredByClass[2]},
+                           {"unmeasured_do_not_read", r.driftUnmeasuredByClass[3]}};
     return report;
 }
 

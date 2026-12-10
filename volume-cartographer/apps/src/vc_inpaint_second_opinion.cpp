@@ -5,7 +5,14 @@
 //   second_opinion.json  counts, alignment, fingerprint; the same block as "inpaint_trust" in meta.json
 // With --ct it also runs the drift check (has the fill climbed onto a neighbouring sheet?),
 // moves every drifted cell down one trust class and writes
-//   inpaint_drift.tif    float32, drift in voxels per checked filled cell, -1 elsewhere
+//   inpaint_drift.tif    float32, drift in voxels per measured filled cell, -2 on a filled cell the
+//                        drift check could not measure or did not check, -1 elsewhere
+//   inpaint_drift_status.tif  uint8 DriftStatus per cell (1-3 measured and from which volume;
+//                        10-13 not measured and why; 14-15 hole not checked; 0 not filled)
+// and per-hole drift diagnostics in second_opinion.json. A cell without usable scan signal is
+// never moved by the veto and is reported as not measured, not as zero drift.
+// The report also says whether the tracer's support flags were used, and if not, why
+// (e.g. growth_scale fills, where the tracer withholds them).
 // The surface itself is not changed.
 
 #include "vc/core/util/InpaintSecondOpinion.hpp"
@@ -35,7 +42,9 @@ void usage()
                  "                                 [--alignment <value>] [--alignment-samples <n>] [--alignment-only]\n"
                  "  --prediction  the surface-prediction volume (local path or s3:// / https:// zarr; level 0 is read)\n"
                  "  --ct          the CT volume of the same scan: also run the drift check and move a filled cell that\n"
-                 "                drifted more than 2.5 voxels across the sheets down one class\n"
+                 "                drifted more than 2.5 voxels across the sheets down one class. Cells where neither\n"
+                 "                volume has usable signal (or not joined to the traced rim) are reported as not\n"
+                 "                measured (inpaint_drift_status.tif, second_opinion.json) and keep their class\n"
                  "  --original    the surface before Inpaint; else filled cells are where inpaint_support > 0\n"
                  "  --alignment   use this alignment value instead of measuring it\n"
                  "  --alignment-samples  traced cells sampled for the alignment check (default 1000)\n"
@@ -84,9 +93,29 @@ int main(int argc, char** argv)
         // The tracer's own flags (kept as inpaint_support_tracer when the Python tool's --overlay replaced them).
         const std::string supportName = has("inpaint_support_tracer") ? "inpaint_support_tracer" : "inpaint_support";
         cv::Mat_<uint8_t> support;
+        nlohmann::json meta = nlohmann::json::object();
+        if (std::ifstream in(inpainted / "meta.json"); in) meta = nlohmann::json::parse(in);
+        // Whether the tracer's support flags (the model's "sup" feature) are available, and why not.
+        nlohmann::json supportInfo = {{"channel", supportName}};
         if (has(supportName)) {
             const cv::Mat s = surface->channel(supportName, SURF_CHANNEL_NORESIZE);
-            if (s.type() == CV_8UC1 && s.size() == points.size()) support = s;
+            if (s.type() == CV_8UC1 && s.size() == points.size()) {
+                support = s;
+                supportInfo["status"] = "used";
+            } else {
+                supportInfo["status"] = "unusable";
+                supportInfo["reason"] = "channel " + supportName + " is " + std::to_string(s.cols) + "x" + std::to_string(s.rows) +
+                                        " type " + std::to_string(s.type()) + ", surface is " + std::to_string(points.cols) + "x" +
+                                        std::to_string(points.rows) + " (needs uint8, same size)";
+            }
+        } else {
+            supportInfo["status"] = "missing";
+            const auto m = meta.find("inpaint_support");
+            if (m != meta.end() && m->is_object() && m->value("status", "") == "not_scored")
+                supportInfo["reason"] = "tracer withheld its support flags: " + m->value("reason", std::string("no reason given"));
+            else
+                supportInfo["reason"] = "no " + supportName + " channel and no tracer note in meta.json (tracer run without normal grids, or not a tracer Inpaint output)";
+            if (meta.contains("growth_scale_factor")) supportInfo["growth_scale_factor"] = meta["growth_scale_factor"];
         }
         so::ZarrSampler sampler(prediction);
         if (alignmentOnly) {
@@ -111,17 +140,42 @@ int main(int argc, char** argv)
                     filled(y, x) = traced(y, x)[0] == -1.0f && points(y, x)[0] != -1.0f;
             result = so::secondOpinion(traced, points, support, sampler, {}, options);
         } else {
-            if (support.empty()) throw std::runtime_error("no inpaint_support channel: pass --original");
+            if (support.empty())
+                throw std::runtime_error("tracer support flags " + supportInfo["status"].get<std::string>() + " (" +
+                                         supportInfo["reason"].get<std::string>() + "): pass --original to find the filled cells");
             filled = support > 0;
             result = so::secondOpinion(points, filled, support, sampler, {}, options);
         }
         for (const auto& line : result.log) std::cout << line << "\n";
+        if (support.empty()) {
+            std::cout << "WARNING: tracer support flags " << supportInfo["status"].get<std::string>() << ": "
+                      << supportInfo["reason"].get<std::string>()
+                      << ". The model's support feature is set to 3 (unsupported) for every filled cell; the classes are"
+                         " not comparable with runs that had the flags.\n";
+            supportInfo["sup_feature"] = "3 (unsupported) for every filled cell";
+        } else {
+            int unflagged = 0;
+            for (int y = 0; y < points.rows; ++y)
+                for (int x = 0; x < points.cols; ++x) unflagged += filled(y, x) && support(y, x) == 0;
+            supportInfo["filled_cells_without_flag"] = unflagged;
+            if (unflagged)
+                std::cout << "WARNING: " << unflagged << " filled cells have no tracer support flag; they count as unsupported (3).\n";
+        }
         so::DriftResult drift;
         if (!ct.empty()) {
             so::ZarrSampler ctSampler(ct, std::size_t(1) << 30);
             drift = so::fillDrift(points, filled, ctSampler, sampler);
             for (const auto& line : drift.log) std::cout << line << "\n";
+            for (const auto& hd : drift.holeReports)
+                if (hd.status != "measured")
+                    std::cout << "drift: hole " << hd.id << " (" << hd.cells << " cells, rows " << hd.y0 << "-" << hd.y1 << ", cols "
+                              << hd.x0 << "-" << hd.x1 << ") " << hd.status << ": " << hd.reason << "\n";
             so::applyDriftVeto(result, drift);
+            if (result.driftNotMeasured + result.driftNotChecked > 0)
+                std::cout << "WARNING: drift not measured on " << result.driftNotMeasured << " and not checked on "
+                          << result.driftNotChecked << " filled cells (" << result.driftUnmeasuredByClass[1] << " trusted, "
+                          << result.driftUnmeasuredByClass[2] << " check, " << result.driftUnmeasuredByClass[3]
+                          << " do not read): their class is the regular score's alone.\n";
         }
         if (result.alignment < options.minAlignment)
             std::cout << "WARNING: this trace does not sit on this prediction volume (alignment " << result.alignment
@@ -133,29 +187,59 @@ int main(int argc, char** argv)
         if (!ct.empty()) {
             cv::Mat_<float> driftImage(points.rows, points.cols, -1.0f);
             for (int y = 0; y < points.rows; ++y)
-                for (int x = 0; x < points.cols; ++x)
+                for (int x = 0; x < points.cols; ++x) {
+                    const uint8_t st = drift.status(y, x);
                     if (std::isfinite(drift.drift(y, x))) driftImage(y, x) = float(drift.drift(y, x));
-            if (!cv::imwrite((inpainted / "inpaint_drift.tif").string(), driftImage))
-                throw std::runtime_error("cannot write the drift image");
+                    else if (st != so::DriftNotFilled && !so::driftMeasured(st)) driftImage(y, x) = -2.0f;
+                }
+            if (!cv::imwrite((inpainted / "inpaint_drift.tif").string(), driftImage) ||
+                !cv::imwrite((inpainted / "inpaint_drift_status.tif").string(), drift.status))
+                throw std::runtime_error("cannot write the drift images");
         }
         nlohmann::json report = so::trustReport(result, points, prediction);
+        report["tracer_support"] = supportInfo;
         if (!ct.empty()) report["drift"]["ct"] = ct;
         nlohmann::json full = report;
         full["holes"] = result.holes;
         full["holes_skipped"] = result.holesSkipped;
-        if (!ct.empty()) full["drift"]["holes_skipped"] = drift.holesSkipped;
+        full["log"] = result.log;
+        if (!ct.empty()) {
+            full["drift"]["holes_skipped"] = drift.holesSkipped;
+            full["drift"]["log"] = drift.log;
+            nlohmann::json counts = nlohmann::json::object();
+            for (int y = 0; y < points.rows; ++y)
+                for (int x = 0; x < points.cols; ++x)
+                    if (drift.status(y, x) != so::DriftNotFilled) {
+                        auto& c = counts[so::driftStatusName(drift.status(y, x))];
+                        c = c.is_null() ? 1 : c.get<int>() + 1;
+                    }
+            full["drift"]["cells_by_status"] = counts;
+            nlohmann::json holes = nlohmann::json::array();
+            for (const auto& hd : drift.holeReports) {
+                nlohmann::json h = {{"id", hd.id}, {"cells", hd.cells}, {"rows", {hd.y0, hd.y1}}, {"cols", {hd.x0, hd.x1}},
+                                    {"status", hd.status}, {"rim_cells", hd.rimCells}, {"rim_measured", hd.rimMeasured},
+                                    {"measured", hd.measured}, {"not_measured", hd.notMeasured}, {"drifted", hd.drifted},
+                                    {"measured_ct_and_prediction", hd.bySource[0]}, {"measured_ct_only", hd.bySource[1]},
+                                    {"measured_prediction_only", hd.bySource[2]},
+                                    {"rim_ct_and_prediction", hd.rimBySource[0]}, {"rim_ct_only", hd.rimBySource[1]},
+                                    {"rim_prediction_only", hd.rimBySource[2]}};
+                if (std::isfinite(hd.maxDrift)) h["max_drift"] = hd.maxDrift;
+                if (!hd.reason.empty()) h["reason"] = hd.reason;
+                holes.push_back(h);
+            }
+            full["drift"]["holes"] = holes;
+        }
         writeJson(inpainted / "second_opinion.json", full);
-        nlohmann::json meta = nlohmann::json::object();
-        if (std::ifstream in(inpainted / "meta.json"); in) meta = nlohmann::json::parse(in);
         meta["inpaint_trust"] = report;
         writeJson(inpainted / "meta.json", meta);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::cout << "alignment " << result.alignment << ", " << result.filled << " filled cells: " << result.trusted << " trusted, "
                   << result.check << " check, " << result.doNotRead << " do not read";
         if (!ct.empty())
-            std::cout << "; drift check: " << result.drifted << " of " << result.driftChecked << " cells over "
+            std::cout << "; drift check: " << result.drifted << " of " << result.driftChecked << " measured cells over "
                       << result.driftThreshold << " vx, " << result.driftTrustedToCheck << " trusted -> check, "
-                      << result.driftCheckToDoNotRead << " check -> do not read";
+                      << result.driftCheckToDoNotRead << " check -> do not read, " << result.driftNotMeasured
+                      << " not measured, " << result.driftNotChecked << " not checked";
         std::cout << " (" << secs << " s)\n";
     } catch (const std::exception& e) {
         std::cerr << "vc_inpaint_second_opinion: " << e.what() << "\n";

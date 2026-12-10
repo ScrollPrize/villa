@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -94,6 +95,11 @@ struct Result {
     // Set by applyDriftVeto(Result&, ...): cells checked for drift, cells over the
     // threshold, and how many of those left "trusted" / left "check". -1: not run.
     int driftChecked{-1}, drifted{0}, driftTrustedToCheck{0}, driftCheckToDoNotRead{0};
+    // Filled cells the drift check could not measure (missing or disconnected scan signal,
+    // failed reads) or did not check (hole too large / not filled), and their final classes:
+    // their class comes from the regular score alone.
+    int driftNotMeasured{0}, driftNotChecked{0};
+    std::array<int, 4> driftUnmeasuredByClass{0, 0, 0, 0};
     double driftThreshold{0.0};
 };
 
@@ -134,16 +140,62 @@ Result secondOpinion(const cv::Mat_<cv::Vec3f>& original,
 // truncated at 3 sigma): one of the CT, one of the surface prediction, both
 // sign-aligned to the fill normal. CT counts 0 where under half of its (sigma 2)
 // neighbourhood is inside the scan mask.
+//
+// Missing scan signal is never read as a measurement. A source (CT or prediction) is
+// usable at a cell only where its structure tensor has energy (trace >= minTensorEnergy;
+// an empty, zero or constant volume has none, and a zero tensor has no direction) and,
+// for the CT, the cell is inside the scan mask. A cell is measured only if at least one
+// source is usable there and it is joined to a measured traced-rim cell through measured
+// cells; drift is integrated over measured cells only. Every other filled cell is "not
+// measured" (status below, NaN drift): the veto never moves it, and it is never counted
+// as checked. A hole whose rim has no usable signal is not measured at all.
 struct DriftOptions {
     int maxHoleCells{2500};
     // Rule: a filled cell with more drift than this (voxels) is "drifted".
     double threshold{2.5};
+    // Structure-tensor trace (squared grey values per voxel, Gaussian-weighted) below
+    // which a volume carries no sheet direction at a cell.
+    double minTensorEnergy{1.0};
+};
+
+// Per filled cell: was drift measured there, from which source, or why not.
+enum DriftStatus : uint8_t {
+    DriftNotFilled = 0,           // not a filled cell (traced, invalid, or outside every hole)
+    DriftMeasuredBoth = 1,        // measured: CT and prediction both usable
+    DriftMeasuredCt = 2,          // measured: CT only (prediction has no signal here)
+    DriftMeasuredPrediction = 3,  // measured: prediction only (CT outside the scan mask or flat)
+    DriftNoSignal = 10,           // not measured: neither volume has usable signal at the cell
+    DriftDisconnected = 11,       // not measured: not joined to the traced rim through measured cells
+    DriftNoRimSignal = 12,        // not measured: no usable signal on the hole's traced rim
+    DriftReadFailed = 13,         // not measured: reading or solving this hole failed (see the hole's reason)
+    DriftHoleTooLarge = 14,       // not checked: hole over maxHoleCells
+    DriftHoleNotFilled = 15,      // not checked: hole not completely filled
+};
+bool driftMeasured(uint8_t status);
+const char* driftStatusName(uint8_t status);
+
+// What happened in one hole (connected component of untraced cells).
+struct HoleDrift {
+    int id{0};
+    int cells{0};                 // cells in the hole
+    int y0{0}, x0{0}, y1{0}, x1{0}; // bounding box, inclusive
+    int rimCells{0}, rimMeasured{0};
+    std::array<int, 3> rimBySource{0, 0, 0}; // rim cells: both, CT only, prediction only
+    int measured{0}, notMeasured{0}, drifted{0};
+    std::array<int, 3> bySource{0, 0, 0}; // both, CT only, prediction only
+    double maxDrift{std::numeric_limits<double>::quiet_NaN()};
+    std::string status; // "measured", "partly measured", "not measured", "failed", "not checked"
+    std::string reason; // empty when fully measured
 };
 
 struct DriftResult {
-    cv::Mat_<double> drift; // |drift| in voxels per checked filled cell, NaN elsewhere
+    cv::Mat_<double> drift;   // |drift| in voxels per measured filled cell, NaN elsewhere
+    cv::Mat_<uint8_t> status; // DriftStatus per cell
     int holes{0}, holesSkipped{0};
-    int checked{0}, drifted{0};
+    int checked{0}, drifted{0}; // checked: measured cells
+    int notMeasured{0};         // filled cells in checked holes without a measurement
+    int notChecked{0};          // filled cells in holes that were not checked (too large, not filled)
+    std::vector<HoleDrift> holeReports;
     std::vector<std::string> log;
 };
 
