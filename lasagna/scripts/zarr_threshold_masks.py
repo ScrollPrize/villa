@@ -524,8 +524,9 @@ def _build_mask(
                 fy1 = by0 + int(y_idx[-1]) + 1
                 fx0 = bx0 + int(x_idx[0])
                 fx1 = bx0 + int(x_idx[-1]) + 1
-            del buf_a, buf_b
+            del buf_a, buf_b, src_sub, cur_sub, tmp_sub, m_sub
         del frontier
+    del m3, low3
 
     mask = _uint8_dilate_aniso(
         mask,
