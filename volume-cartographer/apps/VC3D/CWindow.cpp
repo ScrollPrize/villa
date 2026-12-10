@@ -786,8 +786,12 @@ CWindow::CWindow(size_t cacheSizeGB) :
     workspaceLayout->setSpacing(0);
     _persistentCacheWarningBanner = new QFrame(workspaceContainer);
     _persistentCacheWarningBanner->setObjectName(QStringLiteral("persistentCacheWarningBanner"));
+    // The banner keeps its light background in the dark theme too, so the text colour is also
+    // set on its label and button: they do not inherit `color` from their parent's rule and
+    // would otherwise draw with the dark palette's white text.
     _persistentCacheWarningBanner->setStyleSheet(
-        QStringLiteral("QFrame#persistentCacheWarningBanner { background: #fff3cd; color: #664d03; border-bottom: 1px solid #ffda6a; }"));
+        QStringLiteral("QFrame#persistentCacheWarningBanner { background: #fff3cd; color: #664d03; border-bottom: 1px solid #ffda6a; }"
+                       "#persistentCacheWarningBanner QLabel, #persistentCacheWarningBanner QPushButton { color: #664d03; }"));
     auto* warningLayout = new QHBoxLayout(_persistentCacheWarningBanner);
     warningLayout->setContentsMargins(10, 5, 8, 5);
     _persistentCacheWarningText = new QLabel(_persistentCacheWarningBanner);
