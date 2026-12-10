@@ -106,10 +106,20 @@ def _has_byte_limit(index: Path) -> bool:
     Without a limit nothing reads it, and the first open with a limit rebuilds it
     from the files, so only a stored limit could be left with stale accounting.
     """
+    wal = index.with_name(index.name + '-wal')
     try:
-        with closing(sqlite3.connect(f'{index.as_uri()}?mode=ro', uri=True)) as db:
-            row = db.execute('SELECT max_bytes FROM budget WHERE id=1').fetchone()
-    except sqlite3.Error:
+        with tempfile.TemporaryDirectory() as scratch:
+            if wal.exists():
+                # Reading a WAL writes its -shm, so read a copy: dry runs write nothing.
+                copy = Path(scratch) / index.name
+                shutil.copyfile(index, copy)
+                shutil.copyfile(wal, copy.with_name(wal.name))
+                uri = copy.as_uri()
+            else:
+                uri = f'{index.as_uri()}?immutable=1'
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                row = db.execute('SELECT max_bytes FROM budget WHERE id=1').fetchone()
+    except (sqlite3.Error, OSError):
         return True
     return row is None or row[0] != 2**63 - 1
 

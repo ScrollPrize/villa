@@ -133,12 +133,17 @@ class CacheConversionTests(unittest.TestCase):
         self.root.mkdir(parents=True)
         path, meta, raw, chunk, marker = self.array()
         self.root = cache
-        self.assertEqual(disk_budget(str(cache), None).max_bytes, 2**63 - 1)
+        stage = path.parent / '.array.delta3d-x'
+        stage.mkdir()
+        (stage / '.zarray').write_text(json.dumps(meta))
+        (stage / '0.0.0').write_bytes(raw.tobytes())
+        disk_budget(str(cache), 1 << 30)  # a limit lifted in this process stays reconciled
+        self.assertEqual(disk_budget(str(cache), 2**63 - 1).max_bytes, 2**63 - 1)
         result = conversion.convert_array(path, progress=None)
         self.assertEqual(result['status'], 'converted')
         with open_zarr(str(path), threads=1) as reader:
             np.testing.assert_array_equal(reader[:2], raw)
-        # A later limit rebuilds the accounting from the converted files.
+        # A later limit charges the converted files, and never staging.
         disk_budget(str(cache), 1 << 30)
         with sqlite3.connect(cache / '.vc_reader_cache.sqlite3') as db:
             total, = db.execute('select total from budget where id=1').fetchone()
