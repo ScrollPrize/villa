@@ -379,9 +379,11 @@ vc_render_tifxyz -v "$URL" -s out/auto_grown_* \
 This writes `render/00.tif` (360×360 pixels for the segment above, about
 17 MiB fetched). Things to know:
 
-- `-v` takes the URL itself, and nothing is written under a local directory.
+- `-v` takes the URL itself, and no local copy of the volume is needed.
   Since #1657 the renderer opens the remote volume the same way the
-  tracer does, so the chunks it fetches persist in the shared remote cache root; `--cache-gb` (default 16, or half the memory
+  tracer does, so the chunks it fetches persist in the shared remote cache root
+  (`vc_cache_root` prints it: a configured root, else `/volpkgs/remote_cache` or
+  `/ephemeral/remote_cache` if that mount exists, else `~/.VC3D/remote_cache`); `--cache-gb` (default 16, or half the memory
   available to the process if that is less) sizes the process's decoded-chunk
   memory cache. The renderer fetches only the chunks its samples
   read, in parallel.
@@ -408,6 +410,15 @@ This writes `render/00.tif` (360×360 pixels for the segment above, about
   scale (45×45 pixels, about 4 MiB fetched). A level the remote pyramid does
   not have fails immediately with
   `Error opening remote zarr: group index 6: ...`.
+- With `--tif-output` and neither `--accum` nor compositing
+  (`--composite-collapse`, or `--accum-type` `alpha` or `beerlambert`), `-n N`
+  renders N layers along the surface normal, one TIFF each (`00.tif`,
+  `01.tif`, ...), centred on the surface: for an odd N the middle layer is
+  the `-n 1` render. `--slice-step` is the distance between neighbouring
+  layers in voxels of the rendered level, so its physical size follows `-g`.
+  In a pyramid that halves each level, a step of 1 at `-g 3` is 8 level-0
+  voxels, and `-g 3 -n 3 --slice-step 4` samples the same three depths as
+  layers `00`, `04` and `08` of `-g 0 -n 9 --slice-step 8`.
 - The `#vc-base-scale=N` selector described above applies to the tracer as
   well: with `#vc-base-scale=2` it reports
   `zarr dataset size for scale group 0 [1017, 566, 566]` and
