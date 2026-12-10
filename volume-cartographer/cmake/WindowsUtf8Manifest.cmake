@@ -7,10 +7,8 @@ function(vc_embed_utf8_manifest directory)
     foreach(target IN LISTS targets)
         get_target_property(type ${target} TYPE)
         if(type STREQUAL "EXECUTABLE")
-            target_sources(${target} PRIVATE "${VC_UTF8_MANIFEST_RC}")
-            # windres writes no depfile; source properties are per directory.
-            set_property(SOURCE "${VC_UTF8_MANIFEST_RC}" TARGET_DIRECTORY ${target}
-                         PROPERTY OBJECT_DEPENDS "${VC_UTF8_MANIFEST}")
+            target_sources(${target} PRIVATE "${VC_UTF8_MANIFEST_RC}.obj")
+            add_dependencies(${target} vc_utf8_manifest)
         endif()
     endforeach()
     get_property(subdirectories DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
@@ -30,5 +28,8 @@ if(MINGW)
     set(VC_UTF8_MANIFEST_RC "${CMAKE_BINARY_DIR}/vc_utf8_manifest.rc")
     configure_file("${CMAKE_SOURCE_DIR}/cmake/windows/utf8_manifest.rc.in"
                    "${VC_UTF8_MANIFEST_RC}" COPYONLY)
+    # The resource is the same for every executable: compile it once.
+    vc_mingw_compile_resource("${VC_UTF8_MANIFEST_RC}" "${VC_UTF8_MANIFEST}")
+    add_custom_target(vc_utf8_manifest DEPENDS "${VC_UTF8_MANIFEST_RC}.obj")
     vc_embed_utf8_manifest("${CMAKE_SOURCE_DIR}")
 endif()

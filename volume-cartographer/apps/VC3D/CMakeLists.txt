@@ -405,7 +405,15 @@ if(WIN32)
     # GUI subsystem so double-click launch doesn't open a console window.
     set_target_properties(VC3D PROPERTIES WIN32_EXECUTABLE ON)
     # Embed the app icon (windres compiles the .rc).
-    target_sources(VC3D PRIVATE VC3D.rc)
+    if(MINGW)
+        # From copies in the build tree (see cmake/MingwResource.cmake).
+        configure_file(VC3D.rc VC3D.rc COPYONLY)
+        configure_file(logo.ico logo.ico COPYONLY)
+        vc_mingw_compile_resource("${CMAKE_CURRENT_BINARY_DIR}/VC3D.rc" "${CMAKE_CURRENT_BINARY_DIR}/logo.ico")
+        target_sources(VC3D PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/VC3D.rc.obj")
+    else()
+        target_sources(VC3D PRIVATE VC3D.rc)
+    endif()
 endif()
 
 target_include_directories(vc3d_app

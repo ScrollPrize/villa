@@ -683,6 +683,7 @@ if(_san)
 endif()
 
 include(cmake/ObjectStore.cmake)
+include(cmake/MingwResource.cmake)
 
 add_subdirectory(core)
 add_subdirectory(apps)
