@@ -65,10 +65,11 @@ if(VC_OBJECT_STORE_BUILD_LINKING)
     if(NOT VC_OBJECT_STORE_BUILD_ADAPTERS)
         message(FATAL_ERROR "Relationship detectors require adapters")
     endif()
-    if(APPLE AND VC_OBJECT_STORE_BUILD_PYTHON)
+    if((APPLE OR WIN32) AND VC_OBJECT_STORE_BUILD_PYTHON)
         # The Python module is imported next to torch, whose macOS wheels load
-        # their own libomp.dylib; linking Homebrew's libomp into it would put a
-        # second OpenMP runtime in the process (OMP Error #15 at import). So the
+        # their own libomp.dylib (Windows wheels libiomp5md.dll); linking
+        # Homebrew's or LLVM's libomp into it would put a second OpenMP runtime
+        # in the process (OMP Error #15 at import). So the
         # module links a serial copy of the detectors (TrackCrossings.cpp has a
         # serial path; see src/CMakeLists.txt), and the native tools and the
         # server keep OpenMP when it is found. Apple's clang finds it with a

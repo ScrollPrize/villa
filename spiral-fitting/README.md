@@ -1125,21 +1125,22 @@ Visual Studio x64 developer prompt, with LLVM's `bin` on `PATH` and native
 dependencies from vcpkg (`sqlite3[core,json1,rtree,math] openssl
 nlohmann-json pkgconf zstd curl zlib boost-beast boost-asio opencv4
 concurrentqueue blosc blosc2 lz4 tiff libpng libjpeg-turbo`, triplet
-`x64-windows`):
+`x64-windows`, with `VCPKG_ROOT` set to the vcpkg root):
 
 ```bat
 set CC=clang-cl
 set CXX=clang-cl
 set CMAKE_GENERATOR=Ninja
 set CMAKE_ARGS=-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link ^
-  -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows ^
+  "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT:\=/%/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows ^
   -DVC_OBJECT_STORE_BUILD_SERVER=OFF -DVC_READER_ENABLE_CUDA=OFF ^
-  -DPKG_CONFIG_EXECUTABLE=%VCPKG_ROOT%/installed/x64-windows/tools/pkgconf/pkgconf.exe
+  "-DPKG_CONFIG_EXECUTABLE=%VCPKG_ROOT:\=/%/installed/x64-windows/tools/pkgconf/pkgconf.exe"
 uv sync
 ```
 
-SQLite needs the `rtree` feature, or ingest fails with `no such module:
-rtree`. Delete stale `vc_reader/build` and `vc_object_store/build`
+`CMAKE_ARGS` is split like a POSIX shell line, so the paths use forward
+slashes and quotes. SQLite needs the `rtree` feature, or ingest fails with
+`no such module: rtree`. Delete stale `vc_reader/build` and `vc_object_store/build`
 directories when you switch compilers. Python does not search `PATH` for the
 DLLs of extension modules, so register the vcpkg `bin` directory and the
 venv's `Lib/site-packages/bin` (which holds `vc_reader_sftp.dll`), for
@@ -1151,6 +1152,11 @@ import os; os.add_dll_directory(r"C:\vcpkg\installed\x64-windows\bin"); os.add_d
 
 Track stores on a hard disk ingest at about 17 tracks/s; on an NVMe SSD,
 about 170/s. Put the object store and a packed band of tracks on an SSD.
+
+This builds only the Python packages, and there is no Windows recipe for the
+standalone tools. Ingest the dataset with `vc_object_ingest` from a Linux or
+macOS build (see **One-time dataset ingest**) and fit from the prepared
+`.vcobj`.
 
 or with conda/pip, install `torch` for your CUDA version and then
 `pip install -e . --group cuda` from `spiral-fitting/` (pip 25.1 or newer).

@@ -137,7 +137,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 VC_OBJECT_STORE_BUILD_PYTHON_PATH=build/python 
   /path/to/python -m pytest vc_object_store/tests/python -q
 ```
 
-On macOS the Python module is built without OpenMP, so from Python
+On macOS and Windows the Python module is built without OpenMP, so from Python
 `link_tracks_to_tracks(workers=...)` runs on one worker there. `vc_object_links` and
 `vc_object_server` built beside it keep OpenMP when CMake finds it (Apple's clang
 needs `-DOpenMP_ROOT=$(brew --prefix libomp)`), so `--track-workers` and hosted
