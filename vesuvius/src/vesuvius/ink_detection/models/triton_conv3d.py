@@ -171,6 +171,10 @@ class TritonConv3d(nn.Conv3d):
     load with either backend.
     """
 
+    # The Triton path runs only on ROCm, so on MPS this layer takes the same
+    # MPS convolution as a plain ``nn.Conv3d``.
+    swap_for_mps = True
+
     def _uses_triton(self, input: torch.Tensor) -> bool:
         if triton is None or not torch.version.hip or not input.is_cuda:
             return False

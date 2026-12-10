@@ -9,7 +9,9 @@ from torch import nn
 from vesuvius.ink_detection.config import InkConfig
 from vesuvius.ink_detection.models.model import make_model
 from vesuvius.ink_detection.models import triton_conv3d
+from vesuvius.ink_detection.models.hybrid_3d2d import LocalDepthFusionStem
 from vesuvius.ink_detection.models.triton_conv3d import TritonConv3d, triton
+from vesuvius.models.utilities.mps_conv3d import MPSConv3d, speed_up_3d_convs
 
 from .helpers import config_mapping
 
@@ -99,3 +101,13 @@ def test_triton_conv_matches_torch_forward_and_backward_on_rocm():
         conv.weight.grad.flatten(), reference.weight.grad.flatten(), dim=0
     )
     assert cosine > 0.9999
+
+
+def test_mps_speedup_converts_the_triton_stem_like_the_torch_stem():
+    swapped = {}
+    for backend in ("torch", "triton"):
+        stem = LocalDepthFusionStem(conv_backend=backend)
+        swapped[backend] = speed_up_3d_convs(stem)
+        assert type(stem.features[3]) is MPSConv3d
+
+    assert swapped["triton"] == swapped["torch"] == 3
