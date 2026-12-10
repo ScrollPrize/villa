@@ -237,12 +237,16 @@ A chunk that another reader in the process is already loading is joined, as befo
 The group's remaining misses from one shard are then requested together: adjacent
 inner chunks share one HTTP Range request of up to 512 KiB. Unrequested gaps are
 never bridged, and an HTTP 416 on a merged range falls back to individual
-inner-chunk ranges. The read sends its last request to a shard only after every
-group has looked up that shard's chunks, so that request's revision check comes after
-every cache hit the read takes from that shard; a group may therefore leave one of its
-misses to the shard's last group. A read waits for chunks that other readers are
-loading only after all its groups have sent their requests. A joined load that fails
-fails the read, as a single-chunk read does, even when the chunk has since been cached.
+inner-chunk ranges. A read with a cache sends its requests to a shard only after
+the cache lookups they follow: a group waits for the groups that are looking that
+shard up at the time, and for the groups that have not started, one miss of the shard
+is left to the shard's last group, which requests it after its own misses. That
+request's revision check then comes after every cache hit the read takes from that
+shard. The left miss is not claimed while it waits, so another reader that needs it
+loads it, and no chunk is requested together with another group's chunks. A read
+waits for chunks that other readers are loading only after all its groups have sent
+their requests. A joined load that fails fails the read, as a single-chunk read does,
+even when the chunk has since been cached.
 Cancelable, cache-only, streaming and selective-channel reads keep the per-chunk path.
 
 Every payload a read fetches from a shard is conditional on the index revision

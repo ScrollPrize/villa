@@ -516,10 +516,9 @@ class V3RemoteTests(RemoteFixtureCase):
 
     def test_batched_read_splits_requests_only_at_shard_boundaries(self):
         """32 chunks across three 16-chunk shards: chunks 8-15 of shard 0, all of shard 1 and 0-7
-        of shard 2, in two groups of 16 that share shard 1. Whichever group looks shard 1 up last
-        reads the chunk the other group left to it, so it requests 17 chunks; it still sends one
-        range per shard, and the read sends four payload ranges, as with one range per shard and
-        group."""
+        of shard 2, in two groups of 16 that share shard 1. The reader has no cache, so no group
+        leaves a chunk to the other: each sends one range per shard, and the read sends four
+        payload ranges, one per shard and group."""
         name = 'straddle'
         data = np.arange(48 * 4, dtype=np.uint8).reshape(48, 1, 4)
         write_custom_shard_array(self.root / name, data, (1, 1, 4), (16, 1, 4))
@@ -1103,10 +1102,9 @@ class V3RemoteTests(RemoteFixtureCase):
 
     def test_full_read_revision_consistency_across_windows_and_ranges(self):
         # 1. Cross-plan (2 windows) two-shard interleaved replacement fails fast instead of mixing revisions.
-        #    Each window holds two chunks of shard 0. The window that looks shard 0 up first reads one
-        #    of its two at once and leaves the other to the later window, so shard 0 is read in both
-        #    windows whichever window settles first. Its first range is answered from revision 1, the
-        #    shard is then replaced, and its later ranges are held until the replacement.
+        #    Each window holds two chunks of shard 0 and requests them itself, so shard 0 is read in
+        #    both windows. Its first range is answered from revision 1, the shard is then replaced,
+        #    and its later ranges are held until the replacement.
         with self.subTest(case='cross_plan_two_shard_interleaved'):
             name = 'rev-cross-plan-interleaved'
             v1_data = np.arange(20 * 2 * 4, dtype=np.uint8).reshape(20, 2, 4)
@@ -1139,9 +1137,7 @@ class V3RemoteTests(RemoteFixtureCase):
             self.assertTrue(replaced)
 
         # 2. Cross-plan single-shard retained replacement must fail the later range after the first commits.
-        #    Chunks 1-18 are read in two ranges, split between the windows according to which settles
-        #    first: chunks 1-15 and 16-18, or chunks 1-17 and 18. The second window holds two chunks so
-        #    that it keeps a range of its own when it settles first.
+        #    Chunks 1-18 are read in two ranges, one per window: chunks 1-16 and 17-18.
         with self.subTest(case='cross_plan_single_shard_retained'):
             name = 'rev-cross-plan-retained'
             v1_data = np.arange(20 * 4, dtype=np.uint8).reshape(20, 4)
@@ -3999,6 +3995,52 @@ class V3RemoteTests(RemoteFixtureCase):
                         self.assertEqual(state['target'], 0 if before else 1)  # only the other reader's
                     finally:
                         release.set()
+                        self.server.request_hook = None
+
+    def test_batched_read_never_makes_another_reader_wait_for_a_held_group(self):
+        """17 chunks of one shard on one worker: the payload ranges that start below the 17th
+        chunk are held, and another reader sharing the cache then reads the 17th chunk. A
+        per-chunk read requests that chunk on its own, so the other reader gets it while the
+        held ranges wait. The batched read does too, whichever group settles first: the 17th
+        chunk is never requested with, or claimed behind, a held range."""
+        target = 16
+        for kind in ('memory', 'slab', 'mmap'):
+            for run in range(3):
+                with self.subTest(kind=kind, run=run):
+                    name = f'held-group-{kind}-{run}'
+                    data = self._one_shard(name, target + 1)
+                    url = self.url + '/' + name
+                    held, release = threading.Event(), threading.Event()
+
+                    def hook(handler):
+                        start = self._range_start(handler)
+                        if (handler.path == f'/{name}/c/0/0/0' and start is not None and start < 64 * target
+                                and not release.is_set()):
+                            held.set()
+                            release.wait(timeout=20)
+                        return False
+
+                    self.server.request_hook = hook
+                    memory = MemoryCache(64 << 20) if kind == 'memory' else None
+                    chunk = np.s_[:, :, 4 * target:4 * target + 4]
+                    selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                    other_read = ThreadPoolExecutor(max_workers=1)
+                    try:
+                        with self._open_cached(url, kind, self.cache / name, memory, 1) as reader, \
+                             self._open_cached(url, kind, self.cache / name, memory, 2) as other, \
+                             ThreadPoolExecutor(max_workers=1) as pool:
+                            read = pool.submit(reader.read_many, selections)
+                            self.assertTrue(held.wait(timeout=10))
+                            try:
+                                value = other_read.submit(lambda: other[chunk]).result(timeout=5)
+                            finally:
+                                release.set()
+                            np.testing.assert_array_equal(value, data[chunk])
+                            for i, values in enumerate(read.result(timeout=10)):
+                                np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
+                    finally:
+                        release.set()
+                        other_read.shutdown(wait=True)
                         self.server.request_hook = None
 
     def test_batched_read_reports_activity_meter(self):
