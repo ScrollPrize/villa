@@ -29,7 +29,7 @@ template<class Call> struct KernelJob {
     bool compatible(const KernelJob& other) const { return threads==other.threads && stream==other.stream; }
     static void run(const std::vector<const KernelJob*>& jobs);
 };
-#if CUDART_VERSION >= 11070
+#if CUDART_VERSION >= 11070 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
 #define VCR_GRID_CONSTANT __grid_constant__
 #else
 #define VCR_GRID_CONSTANT
