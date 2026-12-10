@@ -113,8 +113,16 @@ std::optional<DeclaredFrame> declaredFrame(const vcr::zarr::Group& group)
     if (datasets.empty() || datasets[0].value("coordinateTransformations", nlohmann::json::array()).empty())
         return std::nullopt;
     const auto& path = datasets[0].at("path");
+    // OME 0.4 applies the multiscale-wide transformations to every level after the dataset's own: place by the composition.
+    auto dataset = datasets[0];
+    for (const auto& transform : ms.at(0).value("coordinateTransformations", nlohmann::json::array()))
+        dataset["coordinateTransformations"].push_back(transform);
+    nlohmann::json series{{"datasets", nlohmann::json::array({dataset})}};
+    if (ms.at(0).contains("axes"))
+        series["axes"] = ms.at(0).at("axes");
     DeclaredFrame frame;
-    frame.placement = vcr::zarr::declaredPlacement(group.attributes(), path.is_string() ? path.get<std::string>() : path.dump());
+    frame.placement = vcr::zarr::declaredPlacement(nlohmann::json{{"multiscales", nlohmann::json::array({series})}},
+                                                   path.is_string() ? path.get<std::string>() : path.dump());
     std::vector<std::string> units;
     for (const auto& axis : ms.at(0).value("axes", nlohmann::json::array())) {
         const auto name = axis.is_string() ? axis.get<std::string>() : axis.value("name", std::string());

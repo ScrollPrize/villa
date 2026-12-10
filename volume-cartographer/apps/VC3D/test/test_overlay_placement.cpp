@@ -105,6 +105,45 @@ private slots:
         QCOMPARE(at1[2], 3.0);
     }
 
+    void multiscaleTransformsComposeAfterTheDatasets()
+    {
+        QTemporaryDir directory;
+        const std::filesystem::path root = directory.path().toStdString();
+        vc3d::test::VolumeSpec spec;
+        spec.numLevels = 2;
+        auto base = vc3d::test::createVolume(root / "ct.zarr", spec);
+        writeMultiscales(root / "ct.zarr", 2, 1.0, 0.0);
+        const auto withShared = [&](const std::string& name, double s, double t, const nlohmann::json& shared) {
+            auto volume = vc3d::test::createVolume(root / name, spec);
+            writeMultiscales(root / name, 2, s, t);
+            auto attributes = nlohmann::json::parse(std::ifstream(root / name / ".zattrs"));
+            attributes["multiscales"][0]["coordinateTransformations"] = shared;
+            std::ofstream(root / name / ".zattrs") << attributes.dump();
+            return volume;
+        };
+
+        OpenedVolumes opened;
+        // Dataset scale 4 then multiscale scale 0.25 is the CT's identity: CT index 80 reads overlay index 80.
+        const auto cancelling = withShared("cancel.zarr", 4.0, 0.0, {{{"type", "scale"}, {"scale", {0.25, 0.25, 0.25}}}});
+        const auto same = vc3d::openOverlayLevels(opened, *cancelling, *base);
+        const auto at80 = overlayIndex(same.levels[0], {80, 80, 80});
+        QCOMPARE(at80[0], 80.0);
+        QCOMPARE(at80[1], 80.0);
+        QCOMPARE(at80[2], 80.0);
+        QCOMPARE(same.levels[0].working.scale, vc3d::openViewerLevels(opened, *cancelling).levels[0].working.scale);
+
+        // Dataset (scale 2, translation 1) then multiscale (scale 2, translation 0.5): voxel j centred at 4j + 2.5
+        // (the reverse order would give 4j + 2).
+        const auto ordered = withShared("ordered.zarr", 2.0, 1.0,
+                                        {{{"type", "scale"}, {"scale", {2.0, 2.0, 2.0}}},
+                                         {{"type", "translation"}, {"translation", {0.5, 0.5, 0.5}}}});
+        const auto placed = vc3d::openOverlayLevels(opened, *ordered, *base);
+        const auto at = overlayIndex(placed.levels[0], {4 * 5 + 2.5, 4 * 6 + 2.5, 4 * 7 + 2.5});
+        QCOMPARE(at[0], 5.0);
+        QCOMPARE(at[1], 6.0);
+        QCOMPARE(at[2], 7.0);
+    }
+
     void overlayWithoutOrWithSameMetadataIsUnchanged()
     {
         QTemporaryDir directory;
