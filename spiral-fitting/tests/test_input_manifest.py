@@ -235,6 +235,41 @@ def test_the_cli_fit_refuses_store_objects_of_another_volume(tmp_path, monkeypat
     context(VOLUME).load_host_inputs()
 
 
+@pytest.mark.parametrize('selection', [
+    {}, {'object_store_pcl_tags': ['walks']},
+    {'input_use_pcl_absolute': False, 'input_use_pcl_relative': False,
+     'input_use_pcl_same_winding': False}])
+def test_the_cli_fit_names_the_command_declaring_its_manifest_volume(
+        tmp_path, monkeypatch, selection):
+    # A store no selected object of which declares a volume is refused naming
+    # fit_volume_uuid and, when the fit selects every point collection, the
+    # command creating a store whose collection declares the manifest's volume.
+    pytest.importorskip('vc_object_store')
+    from vc_object_store import ObjectStore
+    import object_store_inputs as osi
+    import object_store_reference as reference
+    from object_store_fixture import VOLUME
+    from config import FitConfig
+    from fit_spiral import FitContext
+    monkeypatch.setenv('FIT_SPIRAL_DEVICE', 'cpu')
+    store = str(tmp_path / 'empty.vcobj')
+    ObjectStore.create(store, author='ingest', hostname='host').close()
+    umbilicus = str(tmp_path / 'umbilicus.json')
+    reference.write_umbilicus(umbilicus)
+    context = FitContext(
+        FitConfig({**reference.fit_config(), 'object_store_location': store,
+                   'object_store_author': 'cli', **selection}),
+        scroll=reference.scroll_spec(),
+        paths=SpiralInputPaths(volume_uuid=VOLUME, umbilicus=umbilicus),
+        cache_dir=str(tmp_path / 'cache'), out_base_dir=str(tmp_path / 'out'),
+        input_log=lambda line: None)
+    with pytest.raises(osi.ObjectStoreInputError) as error:
+        context.load_host_inputs()
+    assert f'configure fit_volume_uuid: set it to {VOLUME}' in str(error.value)
+    assert (osi.declare_volume_command(VOLUME) in str(error.value)) == (not selection)
+    assert ('would not help' in str(error.value)) == bool(selection)
+
+
 def test_the_cli_reports_every_missing_input_before_fitting(tmp_path):
     manifest = write_manifest(tmp_path / 'inputs', fiber_directions='absent.npz')
     result = subprocess.run(

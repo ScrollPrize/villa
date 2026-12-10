@@ -1715,7 +1715,9 @@ class FitContext:
     def _load_object_store_inputs(self):
         """Refresh and freeze this fit's object-store inputs
         (object_store_inputs.load_fit_inputs) and report them."""
-        from object_store_inputs import load_fit_inputs
+        from object_store_inputs import (
+            ObjectStoreInputError, load_fit_inputs, request_from_config,
+            undeclared_volume_problem)
         # The link refresh reads the normals pack: one that may be built is
         # built first.
         source = self.lasagna_source
@@ -1727,11 +1729,22 @@ class FitContext:
         progress_or_null(self.progress).begin(
             'loading', 'Reading object-store inputs',
             detail=os.path.basename(str(self.config['object_store_location'])))
-        return load_fit_inputs(
-            self.config, lasagna=self._lasagna_normal_inputs(),
-            external_frames=self._external_input_frames(), dist=self.dist,
-            cache_directory=self.cache_path, log=self.input_log,
-            pins=self._resume_input_pins())
+        try:
+            return load_fit_inputs(
+                self.config, lasagna=self._lasagna_normal_inputs(),
+                external_frames=self._external_input_frames(), dist=self.dist,
+                cache_directory=self.cache_path, log=self.input_log,
+                pins=self._resume_input_pins())
+        except ObjectStoreInputError as error:
+            # Name the input manifest's volume, and drop the store command when
+            # this selection would not read the store's point collection.
+            # Under torchrun a problem may carry a 'rank N: ' prefix.
+            volume, undeclared = getattr(self.paths, 'volume_uuid', None), undeclared_volume_problem()
+            if not volume or not any(undeclared in problem for problem in error.problems):
+                raise
+            every_pcl = request_from_config(self.config).selector('point_collection').is_default
+            raise type(error)([problem.replace(undeclared, undeclared_volume_problem(volume, every_pcl))
+                               for problem in error.problems]) from None
 
     def _resume_input_pins(self):
         """The pins (object_store_inputs.InputPins) the resumed checkpoint's
