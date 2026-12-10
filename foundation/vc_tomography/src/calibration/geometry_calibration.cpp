@@ -1148,7 +1148,7 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
     return out;
 }
 
-std::vector<Comparison> measure(Session& session, const Acquisition& acq, const std::vector<Planned>& planned, Device device, int patch, std::vector<int>* kept) {
+std::vector<Comparison> measure(Session& session, const Acquisition& acq, const std::vector<Planned>& planned, Device device, int patch, std::vector<int>* kept, const Log* progress) {
     session.set_detector_map(DetectorMap{});  // the frames as stored: the map is the model's
     // the blocks in the order of their frames (neighbours read the same part of the files), those whose patches
     // start from the block apart
@@ -1165,6 +1165,22 @@ std::vector<Comparison> measure(Session& session, const Acquisition& acq, const 
     std::vector<Comparison> out;
     if (kept) kept->clear();
     const auto stretch = [&](int scan, int a) -> const StretchLayout& { return acq.scans.at(static_cast<std::size_t>(scan)).stretches.at(static_cast<std::size_t>(a)); };
+    // a line about once a minute (progress given): how far the blocks are, and what the reading has cost
+    const auto started = std::chrono::steady_clock::now();
+    auto last_said = started;
+    const RemoteCounts read_before = remote_counts();
+    const auto tell = [&](std::size_t done) {
+        if (!progress || !*progress) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (done < order.size() && now - last_said < std::chrono::seconds(60)) return;
+        last_said = now;
+        const RemoteCounts c = remote_counts();
+        std::string read;
+        if (c.requests > read_before.requests)
+            read = fmt(", %.1f GB read in %llu requests", static_cast<double>(c.bytes - read_before.bytes) * 1e-9, static_cast<unsigned long long>(c.requests - read_before.requests));
+        (*progress)(fmt("    ... %zu of %zu blocks measured, %zu patches accepted%s, %.0f s", done, order.size(), out.size(), read.c_str(),
+                        std::chrono::duration<double>(now - started).count()));
+    };
     for (std::size_t i0 = 0; i0 < order.size();) {
         std::size_t i1 = i0;
         while (i1 < order.size() && i1 - i0 < 400 && planned[order[i1]].from_block == planned[order[i0]].from_block) ++i1;
@@ -1194,6 +1210,7 @@ std::vector<Comparison> measure(Session& session, const Acquisition& acq, const 
             if (kept) kept->push_back(static_cast<int>(index));
         }
         i0 = i1;
+        if (i0 < order.size()) tell(i0);
     }
     return out;
 }
@@ -1336,7 +1353,7 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
     found.blocks = planned.size();
     measure_timing(true);
     const auto t = std::chrono::steady_clock::now();
-    const std::vector<Comparison> between = measure(session, acq, planned, options.device, patch);
+    const std::vector<Comparison> between = measure(session, acq, planned, options.device, patch, nullptr, &log);
     const MeasureTiming spent = measure_timing();
     std::size_t equal = 0;
     for (const Comparison& c : between) equal += c.kind == "tiles";
@@ -1463,7 +1480,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     if (options.patch < 32) throw Error("geometry calibration: patches of at least 32 x 32");
     const int patch = std::max(32, options.patch / reduced_by);
     measure_timing(true);
-    std::vector<Comparison> comparisons = measure(session, acq, planned, options.device, patch);
+    std::vector<Comparison> comparisons = measure(session, acq, planned, options.device, patch, nullptr, &log);
     const MeasureTiming spent = measure_timing();
     std::map<std::string, long long> accepted;
     for (const Comparison& c : comparisons) ++accepted[c.kind];

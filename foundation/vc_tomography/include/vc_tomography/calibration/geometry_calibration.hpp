@@ -386,9 +386,10 @@ Comparison comparison_of(const Acquisition& acq, const std::string& kind, int sc
 // The plan's blocks cut into patches of patch x patch (0: each block as one) and registered once, on the frames as
 // stored (the map is the model's). Returns the accepted ones as comparisons: registered inside the search window with a correlation above
 // 0.3, and no row of either block among those that hold the mount. kept (optional): per comparison, the index of
-// its block in `planned`.
+// its block in `planned`. progress (optional): told a line about once a minute while the blocks are measured (blocks done of
+// those planned, patches accepted, what was read from a remote location), so a long phase is not silent.
 std::vector<Comparison> measure(Session& session, const Acquisition& acq, const std::vector<Planned>& planned, Device device, int patch = 128,
-                                std::vector<int>* kept = nullptr);
+                                std::vector<int>* kept = nullptr, const Log* progress = nullptr);
 
 // Two scans' reconstructions of one place of the sample, registered in 3D: where scan b's volume has the piece
 // against where scan a's has it (the model's note on the volume, above).
