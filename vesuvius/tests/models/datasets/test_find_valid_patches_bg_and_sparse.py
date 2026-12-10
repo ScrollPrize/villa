@@ -531,3 +531,45 @@ def test_multichannel_selector_matches_check_patch_chunk(selector):
         ignore_labels=[9.0],
     )
     assert _pos_list(got["fg_patches"]) == ref
+
+
+def test_symlinked_chunk_dir_is_not_skipped(tmp_path):
+    data = np.zeros((32, 32, 32), dtype=np.uint8)
+    data[16:32] = 1
+    array_dir = _write_raw_zarr_v2_array(
+        tmp_path / "a.zarr", data, (16, 16, 16), dimension_separator="/"
+    )
+    (array_dir / "1").rename(tmp_path / "moved")
+    (array_dir / "1").symlink_to(tmp_path / "moved", target_is_directory=True)
+
+    res = find_valid_patches(
+        label_arrays=[zarr.open_array(str(array_dir), mode="r")],
+        label_names=["linked"],
+        patch_size=(16, 16, 16),
+        bbox_threshold=0.5,
+        label_threshold=0.1,
+        num_workers=1,
+        valid_patch_find_resolution=0,
+    )
+    assert len(res["fg_patches"]) == 4
+
+
+def test_bg_patches_multichannel_use_foreground_scan_rule():
+    data = np.zeros((4, 4, 2), dtype=np.uint8)
+    data[0, 0] = [2, 1]
+    common = dict(
+        label_names=["mc"],
+        patch_size=(4, 4),
+        bbox_threshold=0.5,
+        label_threshold=0.1,
+        num_workers=1,
+        valid_patch_find_resolution=0,
+        ignore_labels=[2],
+        collect_bg_only=True,
+    )
+    res = find_valid_patches(label_arrays=[data], valid_patch_values=[1], **common)
+    assert res["bg_patches"] == []
+
+    data[0, 0] = [2, 2]
+    res = find_valid_patches(label_arrays=[data], **common)
+    assert _pos_list(res["bg_patches"]) == [(0, 0)]

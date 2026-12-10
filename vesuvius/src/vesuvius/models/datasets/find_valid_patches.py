@@ -380,23 +380,32 @@ def _build_zero_fill_chunk_occupancy(
 
     bitmap = np.zeros(grid_shape, dtype=bool)
     prefix_len = len(array_dir.rstrip("/\\")) + 1
-    for dirpath, dirnames, filenames in os.walk(array_dir):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        rel_dir = dirpath[prefix_len:] if len(dirpath) >= prefix_len else ""
-        dir_parts = [p for p in rel_dir.replace("\\", "/").split("/") if p]
-        for fn in filenames:
-            if fn.startswith(".") or fn == "zarr.json":
-                continue
-            parts = dir_parts + [fn]
-            if len(parts) == 1 and "." in parts[0]:
-                parts = parts[0].split(".")
-            if has_zarr_json and parts and parts[0] == "c":
-                parts = parts[1:]
-            if len(parts) != ndim or not all(p.isdigit() for p in parts):
+
+    def _raise(err):
+        raise err
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(array_dir, onerror=_raise, followlinks=True):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            rel_dir = dirpath[prefix_len:] if len(dirpath) >= prefix_len else ""
+            dir_parts = [p for p in rel_dir.replace("\\", "/").split("/") if p]
+            if dirnames and len(dir_parts) >= ndim:
                 return None
-            coords = tuple(int(parts[i]) for i in range(spatial_ndim))
-            if all(0 <= coords[i] < grid_shape[i] for i in range(spatial_ndim)):
-                bitmap[coords] = True
+            for fn in filenames:
+                if fn.startswith(".") or fn == "zarr.json":
+                    continue
+                parts = dir_parts + [fn]
+                if len(parts) == 1 and "." in parts[0]:
+                    parts = parts[0].split(".")
+                if has_zarr_json and parts and parts[0] == "c":
+                    parts = parts[1:]
+                if len(parts) != ndim or not all(p.isdigit() for p in parts):
+                    return None
+                coords = tuple(int(parts[i]) for i in range(spatial_ndim))
+                if all(0 <= coords[i] < grid_shape[i] for i in range(spatial_ndim)):
+                    bitmap[coords] = True
+    except OSError:
+        return None
     return bitmap, spatial_chunks
 
 
@@ -432,14 +441,13 @@ def _find_bg_patch_indices(
     grid_lens: Tuple[int, ...],
     patch_dims: Tuple[int, ...],
     ignore_label: Union[int, float],
-    valid_patch_value: Optional[Union[int, float]],
+    fg_mask: np.ndarray,
     precomputed_ignore_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Identify per-patch BG-only indices inside a spatial block.
 
     A patch qualifies as BG-only when it contains background (0) and ignore_label
-    voxels, and zero foreground voxels (matching ``valid_patch_value`` when set,
-    otherwise any value that is neither 0 nor ``ignore_label``).
+    voxels, and no voxel of ``fg_mask``, the foreground scan's mask for the block.
     """
     is_bg = np.asarray(block_scalar == 0)
     if not np.any(is_bg):
@@ -451,26 +459,23 @@ def _find_bg_patch_indices(
     )
     if not np.any(is_ignore):
         return np.empty((0, len(grid_lens)), dtype=np.int64)
-    if valid_patch_value is not None:
-        is_fg = _value_matches_label(block_scalar, valid_patch_value)
-    else:
-        is_fg = (~is_bg) & (~is_ignore)
-
-    is_bg_c = np.ascontiguousarray(is_bg)
-    is_ign_c = np.ascontiguousarray(is_ignore)
-    is_fg_c = np.ascontiguousarray(is_fg)
 
     ndim = len(grid_lens)
     view_shape = grid_lens + patch_dims
     patch_axes = tuple(range(ndim, 2 * ndim))
+    full_shape = tuple(g * p for g, p in zip(grid_lens, patch_dims))
 
-    def _patch_any(mask_c: np.ndarray) -> np.ndarray:
+    def _patch_any(mask: np.ndarray) -> np.ndarray:
+        # Zarr clips reads at the array edge when a scan bound lies beyond it.
+        if mask.shape != full_shape:
+            mask = np.pad(mask, [(0, f - s) for f, s in zip(full_shape, mask.shape)])
+        mask_c = np.ascontiguousarray(mask)
         st = mask_c.strides
         outer_st = tuple(st[i] * patch_dims[i] for i in range(ndim))
         view = as_strided(mask_c, shape=view_shape, strides=outer_st + st, writeable=False)
         return view.any(axis=patch_axes)
 
-    bg_mask = _patch_any(is_bg_c) & _patch_any(is_ign_c) & (~_patch_any(is_fg_c))
+    bg_mask = _patch_any(is_bg) & _patch_any(is_ignore) & (~_patch_any(fg_mask))
     if not np.any(bg_mask):
         return np.empty((0, ndim), dtype=np.int64)
     return np.argwhere(bg_mask)
@@ -1223,18 +1228,6 @@ def find_valid_patches(
                         if np.any(nonzero_mask_pre):
                             block_is_ignore_only = bool(np.all(nonzero_mask_pre == ignore_mask_pre))
 
-                    if should_collect_bg and block_scalar_pre is not None:
-                        bg_idx = _find_bg_patch_indices(
-                            block_scalar_pre,
-                            grid_lens=(len(y_group), len(x_group)),
-                            patch_dims=(dpY, dpX),
-                            ignore_label=ignore_label,
-                            valid_patch_value=valid_patch_value,
-                            precomputed_ignore_mask=ignore_mask_pre,
-                        )
-                        for (yy, xx) in bg_idx:
-                            slab_bg.append((y_group[yy], x_group[xx]))
-
                     if single_scalar_fastpath:
                         if ignore_label is not None and ignore_mask_pre is not None and np.any(ignore_mask_pre):
                             block_clean = block_scalar_pre.copy()
@@ -1253,6 +1246,21 @@ def find_valid_patches(
                         block_mask = _value_matches_label(block_clean, valid_patch_value)
                     else:
                         block_mask = np.asarray(block_clean != 0)
+
+                    if should_collect_bg and block_scalar_pre is not None:
+                        bg_ignore_mask = ignore_mask_pre
+                        if not single_scalar_fastpath:
+                            bg_ignore_mask = _value_matches_label(block, ignore_label).any(axis=tuple(range(2, block.ndim)))
+                        bg_idx = _find_bg_patch_indices(
+                            block_scalar_pre,
+                            grid_lens=(len(y_group), len(x_group)),
+                            patch_dims=(dpY, dpX),
+                            ignore_label=ignore_label,
+                            fg_mask=block_mask,
+                            precomputed_ignore_mask=bg_ignore_mask,
+                        )
+                        for (yy, xx) in bg_idx:
+                            slab_bg.append((y_group[yy], x_group[xx]))
 
                     if not np.any(block_mask):
                         if (
@@ -1483,18 +1491,6 @@ def find_valid_patches(
                             if np.any(nonzero_mask_pre):
                                 block_is_ignore_only = bool(np.all(nonzero_mask_pre == ignore_mask_pre))
 
-                        if should_collect_bg and block_scalar_pre is not None:
-                            bg_idx = _find_bg_patch_indices(
-                                block_scalar_pre,
-                                grid_lens=(len(z_group), len(y_group), len(x_group)),
-                                patch_dims=(dpZ, dpY, dpX),
-                                ignore_label=ignore_label,
-                                valid_patch_value=valid_patch_value,
-                                precomputed_ignore_mask=ignore_mask_pre,
-                            )
-                            for (zz, yy, xx) in bg_idx:
-                                slab_bg.append((z_group[zz], y_group[yy], x_group[xx]))
-
                         if single_scalar_fastpath:
                             if ignore_label is not None and ignore_mask_pre is not None and np.any(ignore_mask_pre):
                                 block_clean = block_scalar_pre.copy()
@@ -1513,6 +1509,21 @@ def find_valid_patches(
                             block_mask = _value_matches_label(block_clean, valid_patch_value)
                         else:
                             block_mask = np.asarray(block_clean != 0)
+
+                        if should_collect_bg and block_scalar_pre is not None:
+                            bg_ignore_mask = ignore_mask_pre
+                            if not single_scalar_fastpath:
+                                bg_ignore_mask = _value_matches_label(block, ignore_label).any(axis=tuple(range(3, block.ndim)))
+                            bg_idx = _find_bg_patch_indices(
+                                block_scalar_pre,
+                                grid_lens=(len(z_group), len(y_group), len(x_group)),
+                                patch_dims=(dpZ, dpY, dpX),
+                                ignore_label=ignore_label,
+                                fg_mask=block_mask,
+                                precomputed_ignore_mask=bg_ignore_mask,
+                            )
+                            for (zz, yy, xx) in bg_idx:
+                                slab_bg.append((z_group[zz], y_group[yy], x_group[xx]))
 
                         if not np.any(block_mask):
                             if (
