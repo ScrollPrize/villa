@@ -13,7 +13,10 @@
 namespace vcr::http {
 
 struct Options {
-    int connections = 4;            // concurrent requests (and kept-alive connections)
+    // Concurrent requests; also how many idle connections to an origin the
+    // process keeps for this session's returning handles (vc_reader's pool is
+    // process-wide, so other clients' requests use connections of their own).
+    int connections = 4;
     long connectTimeoutMs = 10000;
     long stallTimeoutS = 30;        // abort an attempt after this long without receiving data
     int retries = 5;
