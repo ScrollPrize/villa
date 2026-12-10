@@ -220,6 +220,59 @@ TEST_CASE("GrowPatch respects per-axis OME placements of matching guide and conf
     CHECK_THROWS(vc::loadDirectionFields(parameters(config), ct));
 }
 
+TEST_CASE("GrowPatch checks declared OME grids across direction components and confidence")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    const auto guides = root / "guides", confidence = root / "confidence";
+    writeDirections(guides, 0, {{{0, 0, 0}, {255, 128, 128}}});
+    auto weights = vcr::zarr::Writer::create(confidence / "0", arrayOptions(0));
+    const std::uint8_t full = 255;
+    weights.writeChunk({0, 0, 0}, &full, 1);
+    auto config = fieldConfig(guides, "normal", 0);
+    config["weight_zarr"] = confidence.string();
+
+    const auto writeGrid = [](const fs::path& path, const char* unit, double spacing, double origin) {
+        json axes = json::array();
+        for (auto name : {"z", "y", "x"})
+            axes.push_back({{"name", name}, {"type", "space"}, {"unit", unit}});
+        const json dataset{{"path", "0"}, {"coordinateTransformations", json::array({
+            {{"type", "scale"}, {"scale", {spacing, spacing, spacing}}},
+            {{"type", "translation"}, {"translation", {0, 0, origin}}}
+        })}};
+        const json attrs{{"multiscales", json::array({{{"axes", axes}, {"datasets", json::array({dataset})}}})}};
+        REQUIRE((std::ofstream(path / ".zattrs") << attrs).good());
+    };
+    const double origin = 1e12;
+    for (const auto& path : {guides / "x", guides / "y", guides / "z", confidence})
+        writeGrid(path, "micrometer", 2.0, origin);
+    // The same physical grid can be expressed in different units.
+    writeGrid(confidence, "nanometer", 2000.0, origin * 1000);
+    const auto fields = vc::loadDirectionFields(parameters(config));
+    cv::Vec3d direction;
+    double weight = 0.0;
+    REQUIRE(fields.at(0).sample({0, 0, 0}, direction, weight));
+    CHECK(direction == cv::Vec3d(1, 0, 0));
+    CHECK(weight == 1.0);
+
+    // Each grid's placement relative to its own first dataset is still identity.
+    writeGrid(confidence, "micrometer", 2.0, origin + 2);
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config)));
+    writeGrid(confidence, "micrometer", 3.0, origin);
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config)));
+    writeGrid(confidence, "micrometer", 2.0, origin);
+    writeGrid(guides / "y", "micrometer", 2.0, origin + 2);
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config)));
+
+    // If X is implicit, the remaining declarations must still agree with each other.
+    REQUIRE((std::ofstream(guides / "x" / ".zattrs") << "{}").good());
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config)));
+    for (const auto& path : {guides / "y", guides / "z", confidence})
+        writeGrid(path, "pixel", 1.0, 0.0);
+    CHECK_NOTHROW(vc::loadDirectionFields(parameters(config)));
+}
+
 TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
 {
     CHECK(vc::loadDirectionFields(json::object()).empty());

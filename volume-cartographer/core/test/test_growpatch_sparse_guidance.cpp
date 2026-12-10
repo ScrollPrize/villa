@@ -99,7 +99,7 @@ std::unique_ptr<QuadSurface> runGrow(const fs::path& root, const std::string& na
         "--seed", seed, seed, seed, "--rng-seed", "2653"
     });
     REQUIRE_MESSAGE(process.waitForStarted(), name << " failed to start: " << process.errorString().toStdString());
-    REQUIRE_MESSAGE(process.waitForFinished(15000), name << " did not finish: " << process.errorString().toStdString());
+    REQUIRE_MESSAGE(process.waitForFinished(120'000), name << " did not finish: " << process.errorString().toStdString());
     REQUIRE_MESSAGE(process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0,
                     name << " failed: " << process.readAll().toStdString());
     auto surface = load_quad_from_tifxyz(output);

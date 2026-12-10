@@ -392,11 +392,13 @@ guide level. Encode a unit-vector component `v` as `round(128 + 127*v)`.
 For alignment, the grower scales decoded vectors longer than one back to unit
 length. Shorter vectors retain their magnitude.
 
-GrowPatch maps each CT voxel center through level-0 coordinates into the guide
-grid, then samples the nearest voxel for both direction and confidence. This
-also applies to CT opened with `#vc-base-scale=N`. The component and confidence
-grids must share the same placement. OME scales and translations are relative
-to the first declared dataset in each pyramid. For numbered levels without OME metadata,
+The CT and guide pyramids must share a level-0 coordinate frame. GrowPatch
+maps each CT voxel center through that frame into the guide
+grid, then samples the nearest voxel for both direction and confidence. A position
+exactly halfway between two guide voxels selects the higher index (1409.5 selects
+1410). This also applies to CT opened with `#vc-base-scale=N`. The component and
+confidence grids must share the same placement, including their declared OME
+origins and spacing when provided. For numbered levels without OME metadata,
 a guide voxel at index `i` is centered at `2^scale * i + (2^scale - 1) / 2`
 in level-0 coordinates. For example, level-0 CT positions X=8 through X=11
 all sample X=2 in a level-2 guide.

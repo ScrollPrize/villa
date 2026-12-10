@@ -1,6 +1,7 @@
 #pragma once
 
 #include <vc_reader/array.hpp>
+#include <vc_reader/source_reader.hpp>
 #include <vc_reader/zarr.hpp>
 
 #include <nlohmann/json.hpp>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -70,6 +72,58 @@ private:
     };
 
     DirectionField() = default;
+
+    static bool samePlacement(const vcr::zarr::LevelPlacement& reference,
+                              const vcr::zarr::LevelPlacement& other)
+    {
+        // Compare in voxels so a large world origin cannot hide a one-voxel shift.
+        const auto delta = reference.indexMapFrom(other);
+        for (int i = 0; i < 3; ++i)
+            if (!(std::abs(delta.scale[i] - 1.0) <= 1e-10 && std::abs(delta.offset[i]) <= 1e-10))
+                return false;
+        return true;
+    }
+
+    struct DeclaredGrid {
+        vcr::zarr::LevelPlacement placement;
+        std::array<std::string, 3> units;
+    };
+
+    // Unlike Group::placement, this preserves the origin shared by separate stores.
+    static std::optional<DeclaredGrid> declaredGrid(vcr::zarr::Group& group, const std::string& key)
+    {
+        const auto multiscales = group.multiscales();
+        if (multiscales.empty())
+            return {};
+        const auto levels = group.levels();
+        const auto it = std::find(levels.begin(), levels.end(), key);
+        if (it == levels.end())
+            throw std::invalid_argument("OME metadata omits guide level " + key + " at " + group.location());
+
+        const auto& series = multiscales.front();
+        const auto& datasets = series.at("datasets");
+        const auto transforms = vcr::sources::blockReducedTransforms(
+            datasets.at(it - levels.begin()).value("coordinateTransformations", nlohmann::json::array()),
+            datasets.front().value("coordinateTransformations", nlohmann::json::array()));
+        const auto storage = vcr::sources::storageTransform({"z", "y", "x"}, {},
+            {transforms, series.value("coordinateTransformations", nlohmann::json::array())});
+        if (!storage.transform)
+            return {};
+        const auto axes = series.value("axes", nlohmann::json::array());
+        const auto& frame = storage.transform->forward;
+        DeclaredGrid grid;
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (i < axes.size() && axes[i].is_object() && axes[i].contains("unit") && !axes[i]["unit"].is_null())
+                grid.units[i] = axes[i].at("unit").get<std::string>();
+            const auto um = vcr::sources::micrometersPer(grid.units[i]);
+            if (um)
+                grid.units[i] = "micrometer";
+            const int xyz = 2 - static_cast<int>(i);
+            grid.placement.scale[i] = frame(xyz, xyz) * um.value_or(1.0);
+            grid.placement.offset[i] = frame(xyz, 3) * um.value_or(1.0);
+        }
+        return grid;
+    }
 
     bool samplePoint(const cv::Vec3d& xyz, cv::Vec3d& direction, double& localWeight) const
     {
@@ -191,6 +245,7 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
 
             vcr::Index shape;
             vcr::zarr::LevelPlacement guidePlacement;
+            std::optional<DirectionField::DeclaredGrid> declaredGuide;
             const auto open = [&](const std::string& location) {
                 if (vcr::zarr::isRemote(location))
                     throw std::invalid_argument("direction field stores must be local paths");
@@ -200,10 +255,14 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
                 // reader supplies its block-centered placement when OME metadata is absent.
                 const auto key = std::to_string(levelNumber);
                 auto group = vcr::zarr::Group::open(location, options);
-                if (!group.multiscales().empty()) {
-                    const auto levels = group.levels();
-                    if (std::find(levels.begin(), levels.end(), key) == levels.end())
-                        throw std::invalid_argument("OME metadata omits guide level " + key + " at " + location);
+                const auto declared = DirectionField::declaredGrid(group, key);
+                if (declared) {
+                    if (declaredGuide &&
+                        (declared->units != declaredGuide->units ||
+                         !DirectionField::samePlacement(declaredGuide->placement, declared->placement)))
+                        throw std::invalid_argument("declared OME grid differs between direction field arrays at " + location);
+                    if (!declaredGuide)
+                        declaredGuide = declared;
                 }
                 auto opened = group.array(key);
                 const auto& meta = opened.meta;
@@ -221,7 +280,7 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
                     }
                 } else if (shape != meta.shape) {
                     throw std::invalid_argument("array shape differs from x component at " + opened.location);
-                } else if (opened.placement.scale != guidePlacement.scale || opened.placement.offset != guidePlacement.offset) {
+                } else if (!DirectionField::samePlacement(guidePlacement, opened.placement)) {
                     throw std::invalid_argument("array placement differs from x component at " + opened.location);
                 }
                 return std::move(opened.array);
