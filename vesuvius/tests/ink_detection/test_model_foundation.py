@@ -133,6 +133,17 @@ def test_typed_spacing_is_forwarded_in_model_axis_order(
     assert observed == [expected_spacing]
 
 
+@pytest.mark.parametrize("depth,height", [(1, 8), (5, 65), (4, 128)])
+@torch.inference_mode()
+def test_tiled_depth_fusion_matches_full_stem_at_boundaries(depth, height):
+    generator = torch.Generator().manual_seed(42)
+    image = torch.randn(2, 1, depth, height, 17, generator=generator)
+    stem = LocalDepthFusionStem(channels=3).eval()
+    expected = stem(image)
+    stem.tile_convolutions = True
+    torch.testing.assert_close(stem(image), expected, rtol=1e-5, atol=1e-6)
+
+
 def test_depth_fusion_is_uniform_attention_weighted_sum_followed_by_maximum():
     stem = LocalDepthFusionStem(channels=1)
     stem.features = nn.Identity()
