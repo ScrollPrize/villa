@@ -141,7 +141,8 @@ config — left to the host by default here.
 ### Headless servers and containers
 
 The CLI tools need the host libraries listed above even when no display is
-configured. On Debian/Ubuntu, install those runtime prerequisites with:
+configured. If any are missing, `AppRun` names them and prints the install command
+below instead of starting the tool (exit code 127). On Debian/Ubuntu, install those runtime prerequisites with:
 
 ```bash
 sudo apt-get update
