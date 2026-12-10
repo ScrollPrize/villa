@@ -152,6 +152,95 @@ static void scaleCheck()
         CHECK(gap.measured.cols && std::abs(*gap.measured.cols - 2) < 1e-9 && std::abs(*gap.deviation[1]) < 1e-9);
     }
 
+    // Periodic gaps against every lattice step: rows 3 apart and columns 2 apart, the scale claims 2 along both,
+    // so rows are +50 % off. Valid rows repeat with period 4 (rows 1-2, or shifted to 2-3) or 3 (rows 2 and 3,
+    // so row pairs start only on rows = 2 mod 3), each alone and with every 2nd, 3rd or 4th column removed at
+    // every phase. The budget is varied so the lattice step runs from 1 to about 6. Whatever the step, a lattice
+    // with a fixed start offset steps over all valid row pairs for some of these masks; every one must still
+    // report the row deviation, and columns where column pairs exist.
+    {
+        const int gr = 240, gc = 360;
+        struct RowMask { const char* name; int period; int first, second; };
+        const RowMask rowMasks[] = {{"rows 1-2 of 4", 4, 1, 2}, {"rows 2-3 of 4", 4, 2, 3}, {"rows 2-3 of 3", 3, 2, 0}};
+        struct ColGap { int period, removed; };  // period 0: no columns removed
+        std::vector<ColGap> colGaps{{0, 0}};
+        for (const int period : {2, 3, 4})
+            for (int removed = 0; removed < period; ++removed) colGaps.push_back({period, removed});
+        int cases = 0;
+        for (const auto& mask : rowMasks)
+            for (const auto& gap : colGaps) {
+                std::vector<float> grid(std::size_t(gr) * gc * 3, -1.0f);
+                for (int r = 0; r < gr; ++r) {
+                    if (r % mask.period != mask.first && r % mask.period != mask.second) continue;
+                    for (int c = 0; c < gc; ++c) {
+                        if (gap.period && c % gap.period == gap.removed) continue;
+                        float* p = &grid[(std::size_t(r) * gc + std::size_t(c)) * 3];
+                        p[0] = float(c) * 2, p[1] = float(r) * 3, p[2] = 5;
+                    }
+                }
+                const bool colPairs = gap.period != 2;  // removing every 2nd column leaves no neighbouring columns
+                for (const std::int64_t divisor : {1, 3, 5, 8, 12, 18, 26, 36}) {
+                    tifxyz::SpacingOptions o;
+                    o.invalidMarker = -1.0f;
+                    o.maxPairs = std::max<std::int64_t>(1, std::int64_t(gr) * gc / 4 / divisor);
+                    const auto check = tifxyz::checkScale(grid.data(), gr, gc, {0.5, 0.5}, o);
+                    const bool rowsOk = check.measured.rows && std::abs(*check.measured.rows - 3) < 1e-9 &&
+                                        check.deviation[0] && std::abs(*check.deviation[0] - 0.5) < 1e-9;
+                    const bool colsOk = colPairs ? check.measured.cols && std::abs(*check.measured.cols - 2) < 1e-9
+                                                 : !check.measured.cols;
+                    if (!rowsOk || !colsOk)
+                        std::fprintf(stderr, "periodic gaps: %s, column gap %d/%d, maxPairs %lld: rows %s, columns %s\n",
+                                     mask.name, gap.removed, gap.period, static_cast<long long>(o.maxPairs),
+                                     check.measured.rows ? std::to_string(*check.measured.rows).c_str() : "unmeasured",
+                                     check.measured.cols ? std::to_string(*check.measured.cols).c_str() : "unmeasured");
+                    CHECK(rowsOk);
+                    CHECK(colsOk);
+                    ++cases;
+                }
+            }
+        CHECK(cases == 3 * 10 * 8);
+    }
+
+    // A lattice that meets no valid pair falls back to every q-th valid pair: one valid row pair (rows r0 and
+    // r0 + 1) in a 400 x 1000 grid, budget 10, so the lattice step is 10 and misses some of the r0 tried here.
+    // Every axis with valid pairs is measured, on no more pairs than the lattice reserves.
+    {
+        const int fr = 400, fc = 1000;
+        for (int r0 = 0; r0 + 1 < 60; ++r0) {
+            std::vector<float> one(std::size_t(fr) * fc * 3, -1.0f);
+            for (const int r : {r0, r0 + 1})
+                for (int c = 0; c < fc; ++c) {
+                    float* p = &one[(std::size_t(r) * fc + std::size_t(c)) * 3];
+                    p[0] = float(c) * 2, p[1] = float(r) * 3, p[2] = 5;
+                }
+            tifxyz::SpacingOptions o;
+            o.invalidMarker = -1.0f;
+            o.maxPairs = 10;
+            const auto fallback = tifxyz::measureSpacing(one.data(), fr, fc, o);
+            if (!fallback.rows) std::fprintf(stderr, "fallback: rows %d-%d unmeasured\n", r0, r0 + 1);
+            CHECK(fallback.rows && std::abs(*fallback.rows - 3) < 1e-9 && fallback.rowPairs > 0 && fallback.rowPairs <= 1000);
+            CHECK(fallback.cols && std::abs(*fallback.cols - 2) < 1e-9);
+        }
+    }
+
+    // The sampling budget: a fully valid grid larger than maxPairs is measured on about maxPairs pairs per axis
+    // (one per lattice cell), not a multiple of it.
+    {
+        const int br = 1000, bc = 1500;
+        std::vector<float> full(std::size_t(br) * bc * 3);
+        for (int r = 0; r < br; ++r)
+            for (int c = 0; c < bc; ++c) {
+                float* p = &full[(std::size_t(r) * bc + std::size_t(c)) * 3];
+                p[0] = float(c) * 2, p[1] = float(r) * 3, p[2] = 5;
+            }
+        tifxyz::SpacingOptions o;
+        o.maxPairs = 50000;
+        const auto budget = tifxyz::measureSpacing(full.data(), br, bc, o);
+        CHECK(budget.rowPairs > 0 && budget.rowPairs <= o.maxPairs && budget.colPairs > 0 && budget.colPairs <= o.maxPairs);
+        CHECK(budget.rowPairs * 2 > o.maxPairs && budget.colPairs * 2 > o.maxPairs);
+        CHECK(std::abs(*budget.rows - 3) < 1e-9 && std::abs(*budget.cols - 2) < 1e-9);
+    }
+
     // A single row has no spacing along rows; an empty grid has none at all.
     const auto row = tifxyz::checkScale(xyz, 1, 50, {1.0 / 3, 0.5});
     CHECK(!row.measured.rows && !row.deviation[0] && row.measured.cols);

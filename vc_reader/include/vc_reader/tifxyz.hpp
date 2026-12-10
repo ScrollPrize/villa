@@ -50,6 +50,7 @@ struct Metadata {
 // in the units of the coordinates (full-resolution voxels). An axis without such a pair has none.
 struct GridSpacing {
     std::optional<double> rows, cols, both;
+    std::int64_t rowPairs = 0, colPairs = 0;  // distances measured along rows and along columns
 };
 // Which medians measureSpacing computes; the others stay empty. All pairs share one buffer, so asking for the
 // median over both axes costs no extra memory.
@@ -60,8 +61,9 @@ struct SpacingOptions {
     std::optional<float> invalidMarker;
     bool requireFinite = true;
     std::size_t rowStride = 0;            // floats from one row to the next; 0 means cols * 3
-    std::int64_t maxPairs = 0;            // > 0: each axis on a regular lattice of about this many valid pairs,
-                                          // visited from even and odd start rows/columns when its step is > 1
+    std::int64_t maxPairs = 0;            // > 0: each axis on a lattice of about this many valid pairs (one per
+                                          // cell, start rows/columns offset by the golden ratio so periodic gaps
+                                          // are not stepped over); if it meets no valid pair, every q-th one
     unsigned medians = kSpacingAll;       // SpacingMedian bits
 };
 [[nodiscard]] GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t cols, const SpacingOptions& options = {});
