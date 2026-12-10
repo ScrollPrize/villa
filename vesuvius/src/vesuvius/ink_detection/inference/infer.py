@@ -231,7 +231,12 @@ def select_layer_indices(
 
     A requested window that is empty after clamping falls back to the full
     source depth, which is logged as a warning so the run is not silently
-    equivalent to an unwindowed one.
+    equivalent to an unwindowed one. A window that is only partly outside the
+    source depth is clamped, which is logged as a warning too (saying whether it
+    starts before layer 0 or extends past the depth): the model then reads
+    different layers than requested. A requested window with fewer layers than
+    the model's input depth is zero-padded around the center (see
+    `FlatPatchReader.read`), which is logged as well, clamped or not.
     """
 
     depth = int(depth)
@@ -241,24 +246,65 @@ def select_layer_indices(
         start += depth
     if stop < 0:
         stop += depth
+    requested = (start, stop)
     start = max(0, start)
     stop = min(depth, stop)
-    if stop <= start:
-        if layer_start is not None or layer_end is not None:
-            LOGGER.warning(
-                "Requested source-Z window [%s, %s) is empty after clamping to "
-                "depth=%d; falling back to the full depth [0, %d). This run is "
-                "therefore identical to one with no window requested.",
-                layer_start,
-                layer_end,
-                depth,
-                depth,
-            )
+    clamped = stop > start and (start, stop) != requested
+    fell_back = stop <= start
+    if fell_back:
         start, stop = 0, depth
     indices = center_crop_layer_indices(
         np.arange(start, stop, dtype=np.int64),
         output_depth=output_depth,
     )
+    padding = int(output_depth) - indices.size
+    padding_note = (
+        f" Only {indices.size} real layers fill the model's "
+        f"{int(output_depth)}-layer input; the other {padding} are "
+        f"zeros, {padding // 2} before and {padding - padding // 2} "
+        "after the real layers."
+        if padding > 0
+        else ""
+    )
+    if fell_back:
+        if layer_start is not None or layer_end is not None:
+            # The padding note describes the fallback layers [0, depth), which
+            # are what the model receives, not the discarded window.
+            LOGGER.warning(
+                "Requested source-Z window [%s, %s) is empty after clamping to "
+                "depth=%d; falling back to the full depth [0, %d). This run is "
+                "therefore identical to one with no window requested.%s",
+                layer_start,
+                layer_end,
+                depth,
+                depth,
+                padding_note.replace(" Only ", " In the fallback, only ", 1),
+            )
+    elif clamped:
+        reasons = []
+        if requested[0] < 0:
+            reasons.append("starts before layer 0")
+        if requested[1] > depth:
+            reasons.append(f"extends past depth={depth}")
+        LOGGER.warning(
+            "Requested source-Z window [%s, %s) %s and was clamped to [%d, %d).%s",
+            layer_start,
+            layer_end,
+            " and ".join(reasons),
+            start,
+            stop,
+            padding_note,
+        )
+    elif padding_note and (layer_start is not None or layer_end is not None):
+        # A short window inside the source depth is not clamped, but the model
+        # still gets zeros in place of the missing layers.
+        LOGGER.warning(
+            "Requested source-Z window [%s, %s) holds %d layers.%s",
+            layer_start,
+            layer_end,
+            indices.size,
+            padding_note,
+        )
     if direction == "reverse":
         indices = indices[::-1]
     return indices
@@ -591,17 +637,37 @@ class FlatPatchReader:
             block = array[y0:y1, x0:x1, self.layer_indices]
         return np.asarray(block)
 
+    def source_slices(
+        self, y0: int, x0: int, out_h: int, out_w: int
+    ) -> tuple[slice, slice, slice] | None:
+        """H/W/Z slices of `read`'s output that hold source voxels, or None.
+
+        Everything outside them is zero padding (spatial overhang or a
+        short-depth window centred in the model's input depth).
+        """
+
+        source_y0, source_x0 = max(0, y0), max(0, x0)
+        source_y1 = min(self.height, y0 + out_h)
+        source_x1 = min(self.width, x0 + out_w)
+        if source_y1 <= source_y0 or source_x1 <= source_x0:
+            return None
+        depth_start = self.output_depth_start
+        return (
+            slice(source_y0 - y0, source_y1 - y0),
+            slice(source_x0 - x0, source_x1 - x0),
+            slice(depth_start, depth_start + self.layer_indices.size),
+        )
+
     def read(self, y0: int, x0: int, out_h: int, out_w: int) -> np.ndarray:
         """Read one padded H/W/Z patch with centered short-depth placement."""
 
-        y1, x1 = y0 + out_h, x0 + out_w
-        source_y0, source_x0 = max(0, y0), max(0, x0)
-        source_y1, source_x1 = min(self.height, y1), min(self.width, x1)
         dtype = np.float32 if self.preprocessing == "tifxyz_robust" else np.uint8
         output = np.zeros((out_h, out_w, self.output_depth), dtype=dtype)
-        if source_y1 <= source_y0 or source_x1 <= source_x0:
+        placed = self.source_slices(y0, x0, out_h, out_w)  # one placement for reading and normalization
+        if placed is None:
             return output
-        block = self._read_raw(source_y0, source_y1, source_x0, source_x1)
+        y_sl, x_sl, z_sl = placed
+        block = self._read_raw(y0 + y_sl.start, y0 + y_sl.stop, x0 + x_sl.start, x0 + x_sl.stop)
         if self.preprocessing == "tifxyz_robust":
             block = np.asarray(block, dtype=np.float32)
         elif self.preprocessing == "divide_255":
@@ -614,12 +680,7 @@ class FlatPatchReader:
             block = np.ascontiguousarray(block)
         else:
             raise ValueError(f"Unsupported flat preprocessing {self.preprocessing!r}")
-        depth_start = self.output_depth_start
-        output[
-            source_y0 - y0 : source_y1 - y0,
-            source_x0 - x0 : source_x1 - x0,
-            depth_start : depth_start + self.layer_indices.size,
-        ] = block
+        output[y_sl, x_sl, z_sl] = block
         return output
 
 
@@ -654,7 +715,25 @@ class FlatBlockDataset(Dataset):
         # maps an all-zero patch to nonzero values.
         nonempty = int(patch_HWZ.any())
         patch_ZYX = np.moveaxis(patch_HWZ, -1, 0)
-        patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
+        source = self.reader.source_slices(
+            block.y0, block.x0, self.patch_size, self.patch_size
+        )
+        padded = source is not None and any(
+            (sl.stop - sl.start) != size
+            for sl, size in zip(source, patch_HWZ.shape)
+        )
+        if self.preprocessing == "tifxyz_robust" and padded:
+            # Robust statistics only over source voxels, padding stays zero,
+            # as in training (data/dataset.py normalizes image_valid_slices).
+            y_sl, x_sl, z_sl = source
+            normalized = np.zeros(patch_ZYX.shape, dtype=np.float32)
+            normalized[z_sl, y_sl, x_sl] = normalize_flat_patch(
+                np.ascontiguousarray(patch_ZYX[z_sl, y_sl, x_sl]),
+                self.preprocessing,
+            )
+            patch_ZYX = normalized
+        else:
+            patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
         image_CZYX = torch.from_numpy(patch_ZYX).unsqueeze(0)
         metadata = torch.tensor(
             [block.y0, block.x0, block.valid_h, block.valid_w, nonempty],
