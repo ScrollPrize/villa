@@ -62,37 +62,52 @@ namespace { // Anonymous namespace for local helpers
 
 std::optional<uint32_t> environment_seed()
 {
-    static const std::optional<uint32_t> cached = []() -> std::optional<uint32_t> {
-        const char* env = std::getenv("VC_GROWPATCH_RNG_SEED");
-        if (!env || *env == '\0') {
-            return std::nullopt;
-        }
+    const char* env = std::getenv("VC_GROWPATCH_RNG_SEED");
+    if (!env || *env == '\0') {
+        return std::nullopt;
+    }
 
-        char* end = nullptr;
-        const unsigned long long value = std::strtoull(env, &end, 10);
-        if (!end || *end != '\0' || value > std::numeric_limits<uint32_t>::max()) {
-            return std::nullopt;
-        }
-        return static_cast<uint32_t>(value);
-    }();
-
-    return cached;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(env, &end, 10);
+    if (!end || *end != '\0' || value > std::numeric_limits<uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(value);
 }
+
+std::atomic<uint64_t> g_rng_epoch{0};
+std::atomic<uint32_t> g_rng_seed_value{0};
+std::atomic<bool> g_rng_seed_active{false};
 
 std::mt19937& thread_rng()
 {
+    static thread_local uint64_t local_epoch = 0;
     static thread_local std::mt19937 rng = [] {
         if (const auto seed = environment_seed()) {
             return std::mt19937(*seed);
         }
         return std::mt19937(std::random_device{}());
     }();
+    const uint64_t current_epoch = g_rng_epoch.load(std::memory_order_acquire);
+    if (local_epoch != current_epoch) {
+        local_epoch = current_epoch;
+        if (g_rng_seed_active.load(std::memory_order_relaxed)) {
+            uint32_t tid = 0;
+#ifdef _OPENMP
+            tid = static_cast<uint32_t>(omp_get_thread_num());
+#endif
+            rng.seed(g_rng_seed_value.load(std::memory_order_relaxed) + tid);
+        }
+    }
     return rng;
 }
 
 [[maybe_unused]] void set_random_perturbation_seed(uint32_t seed)
 {
-    thread_rng().seed(seed);
+    g_rng_seed_value.store(seed, std::memory_order_relaxed);
+    g_rng_seed_active.store(true, std::memory_order_relaxed);
+    g_rng_epoch.fetch_add(1, std::memory_order_release);
+    thread_rng();
 }
 
 cv::Vec3d random_perturbation(double max_abs_offset = 0.05) {
@@ -1436,14 +1451,15 @@ static int gen_normal_loss(ceres::Problem &problem, const cv::Vec2i &p, TracePar
             const double ml_snap_range = settings.merger_lock.effective_snap_range();
             const double ml_turn_cos = settings.merger_lock.snap_seg_turn_cos();
             const bool ml_coast = settings.merger_lock.enable;
+            const double ml_snap_trig = ml_coast ? std::min(4.0, 0.5 * ml_snap_range) : 4.0;
             // Loss with p as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pA, pB1, pB2, pC);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast, ml_snap_trig), nullptr, pA, pB1, pB2, pC);
             // Loss with p_br as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pC, pB2, pB1, pA);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast, ml_snap_trig), nullptr, pC, pB2, pB1, pA);
             // Loss with p_tr as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pB1, pC, pA, pB2);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast, ml_snap_trig), nullptr, pB1, pC, pA, pB2);
             // Loss with p_bl as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pB2, pA, pC, pB1);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast, ml_snap_trig), nullptr, pB2, pA, pC, pB1);
             count += 4;
         }
     }
@@ -2057,6 +2073,21 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
+    {
+        std::optional<uint32_t> run_seed;
+        if (params.contains("rng_seed") && params["rng_seed"].is_number_integer()) {
+            const auto raw = params["rng_seed"].get<int64_t>();
+            if (raw >= 0 && raw <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                run_seed = static_cast<uint32_t>(raw);
+            }
+        }
+        if (!run_seed) {
+            run_seed = environment_seed();
+        }
+        if (run_seed) {
+            set_random_perturbation_seed(*run_seed);
+        }
+    }
     const auto growthMethod = params.value("growth_method", std::string("default"));
     if (growthMethod != "default") {
         if (growthMethod != "projection" && growthMethod != "streamline")
@@ -2162,6 +2193,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             params.value("disable_grid_expansion", false));
     };
 
+    LossSettings loss_settings;
+    loss_settings.applyJsonWeights(params, resume_surf != nullptr);
+    if (loss_settings.merger_lock.enable && params.contains("neural_socket") &&
+        params["neural_socket"].is_string() && !params["neural_socket"].get<std::string>().empty()) {
+        throw std::invalid_argument(
+            "merger_lock_enable is not supported with neural_socket (neural placement bypasses sheet-lock gates)");
+    }
+
     std::unique_ptr<NeuralTracerConnection> neural_tracer;
     int pre_neural_gens = 0, neural_batch_size = 1;
     if (params.contains("neural_socket")) {
@@ -2201,9 +2240,6 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 throw std::runtime_error("resume seed anchor identity changed");
         }
     }
-    LossSettings loss_settings;
-    loss_settings.applyJsonWeights(params, resume_surf != nullptr);
-
     std::unique_ptr<QuadSurface> reference_surface;
     if (params.contains("reference_surface")) {
         const nlohmann::json& ref_cfg = params["reference_surface"];
@@ -3129,11 +3165,13 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             }
         }
 
-        // Populate surface_normals for imported resume points and rebuild fringe
+        // Populate surface_normals for imported resume points (only when merger lock is enabled) and rebuild fringe
         for (int j = used_area.y; j < used_area.br().y; ++j) {
             for (int i = used_area.x; i < used_area.br().x; ++i) {
                 if (trace_params.state(j, i) & STATE_LOC_VALID) {
-                    update_surface_normal({j, i}, trace_params.dpoints, trace_params.state, surface_normals);
+                    if (loss_settings.merger_lock.enable) {
+                        update_surface_normal({j, i}, trace_params.dpoints, trace_params.state, surface_normals);
+                    }
                     fringe.push_back({j, i});
                 }
             }
@@ -3842,8 +3880,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                         const bool nj_within_smooth = (cv::norm(n_ref) > 0.5 && has_extrap &&
                                                        std::abs((p_final - p_extrap).dot(n_ref)) <= 1.0);
                         if (!reject && !nj_within_smooth && gen_loss.merger_lock.ct_gap_enable && trace_data.raw_volume) {
-                            const cv::Vec3d p0 = trace_params.dpoints(best_l);
-                            constexpr int kSamples = 9;
+                            const cv::Vec3d p0 = saved_dpoints(best_l[0] - snap_y0, best_l[1] - snap_x0);
+                            constexpr int kSamples = 17;
                             double zyx[kSamples * 3];
                             float vals[kSamples];
                             for (int si = 0; si < kSamples; ++si) {

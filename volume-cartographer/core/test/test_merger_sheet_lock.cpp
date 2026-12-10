@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 
 #include "vc/tracer/Tracer.hpp"
+#include "vc/tracer/CostFunctions.hpp"
 #include "vc/core/types/Volume.hpp"
 #include "vc/core/util/CudaSampling.hpp"
 #include "vc/core/util/GridStore.hpp"
@@ -359,8 +360,8 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
         }
     }
 
-    auto run_case = [&](bool enable_ml) -> std::unique_ptr<QuadSurface> {
-        set_env_var("VC_GROWPATCH_RNG_SEED", "42");
+    auto run_case = [&](bool enable_ml, int rng_seed = 42) -> std::unique_ptr<QuadSurface> {
+        set_env_var("VC_GROWPATCH_RNG_SEED", std::to_string(rng_seed).c_str());
         QuadSurface seed_copy(seed_pts.clone(), {1.0f / 16.0f, 1.0f / 16.0f});
         nlohmann::json params = {
             {"normal_grid_path", ng_dir.string()},
@@ -391,19 +392,116 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
             tracer(arr_ref, 1.0f, cv::Vec3f(60, 128, 60), params, 9.362f, &seed_copy));
     };
 
+    // Order 1: locked first from fresh RNG state (previously jumped onto sheet B on macOS/Ubuntu)
+    auto m1_first_surf = run_case(true);
+    YJunctionStats m1_first = eval_y_junction(m1_first_surf.get());
+    REQUIRE(m1_first_surf->meta.contains("merger_lock_stats"));
+    CHECK(m1_first_surf->meta["merger_lock_stats"]["warmup_gens"].get<int>() == 0);
+    REQUIRE(m1_first.past_merger >= 10);
+    CHECK(static_cast<double>(m1_first.on_sheet_a) / static_cast<double>(m1_first.past_merger) >= 0.98);
+    CHECK(m1_first.on_sheet_b == 0);
+    CHECK(std::abs(m1_first.mean_z_past - 60.0) < 1.0);
+
+    // Order 2: baseline first, then locked from identical re-seeded RNG state
     auto b0_surf = run_case(false);
     YJunctionStats b0 = eval_y_junction(b0_surf.get());
     CHECK_FALSE(b0_surf->meta.contains("merger_lock_stats"));
     CHECK(b0.on_sheet_b > 0);
 
-    auto m1_surf = run_case(true);
-    YJunctionStats m1 = eval_y_junction(m1_surf.get());
-    REQUIRE(m1_surf->meta.contains("merger_lock_stats"));
-    CHECK(m1_surf->meta["merger_lock_stats"]["warmup_gens"].get<int>() == 0);
-    REQUIRE(m1.past_merger >= 10);
-    CHECK(static_cast<double>(m1.on_sheet_a) / static_cast<double>(m1.past_merger) >= 0.98);
-    CHECK(m1.on_sheet_b == 0);
-    CHECK(std::abs(m1.mean_z_past - 60.0) < 1.0);
+    auto m1_after_b0_surf = run_case(true);
+    YJunctionStats m1_after_b0 = eval_y_junction(m1_after_b0_surf.get());
+    REQUIRE(m1_after_b0_surf->meta.contains("merger_lock_stats"));
+    CHECK(m1_after_b0.past_merger == m1_first.past_merger);
+    CHECK(m1_after_b0.on_sheet_a == m1_first.on_sheet_a);
+    CHECK(m1_after_b0.on_sheet_b == 0);
+    CHECK(std::abs(m1_after_b0.mean_z_past - m1_first.mean_z_past) < 1e-6);
+
+    // Regression across additional seeds that previously triggered sheet jumps
+    for (int extra_seed : {0, 2, 10, 69}) {
+        auto ms = run_case(true, extra_seed);
+        YJunctionStats st = eval_y_junction(ms.get());
+        REQUIRE(st.past_merger >= 10);
+        CHECK(static_cast<double>(st.on_sheet_a) / static_cast<double>(st.past_merger) >= 0.98);
+        CHECK(st.on_sheet_b == 0);
+        CHECK(std::abs(st.mean_z_past - 60.0) < 1.0);
+    }
+    set_env_var("VC_GROWPATCH_RNG_SEED", "42");
+}
+
+TEST_CASE("cached snap rechecks turn limit across cached hits and misses")
+{
+    TempDirGuard tmp("vc_test_snap_cache_turn");
+    fs::path ng_dir = tmp.path / "normal_grids";
+    fs::create_directories(ng_dir / "xy");
+    fs::create_directories(ng_dir / "xz");
+    fs::create_directories(ng_dir / "yz");
+    write_ng_metadata(ng_dir, 64, 64, 64, 20.0);
+
+    vc::core::util::GridStore gs(cv::Rect(0, 0, 64, 64), 32);
+    gs.add(std::vector<cv::Point>{{0, 20}, {20, 20}, {40, 20}});
+    for (int z = 0; z < 64; ++z) {
+        gs.save((ng_dir / "xy" / pad6_grid(z)).string(), {.verify_reload = false});
+    }
+
+    vc::core::util::NormalGridVolume ngv(ng_dir.string(), 0);
+    const double cos_22 = std::cos(22.0 * kPi / 180.0);
+
+    auto eval_snap = [&](const NormalConstraintPlane& cost, double x1, double y1) -> double {
+        // Plane 0 (XY, z=10): quad with pA=(x1,y1,10), pC=(24,16.1,10), pB1/pB2 straddling z=10
+        // so plane intersection pE equals pC=(24,16.1,10), giving edge pA->pE = (x1,y1)->(24,16.1).
+        // With angle_weight = 0.5 * (1 - nz^2) = 0.5 (vertical quad normal in XY), residual = 0.5 * snap.
+        const double pA[3]  = {x1,   y1,   10.0};
+        const double pB1[3] = {24.0, 16.1, 20.0};
+        const double pB2[3] = {x1,   y1,   0.0};
+        const double pC[3]  = {24.0, 16.1, 10.0};
+        double residual = -1.0;
+        REQUIRE(cost(pA, pB1, pB2, pC, &residual));
+        return residual;
+    };
+
+    // 1) Cached hit -> turn-limit violation (21.53 deg -> 22.73 deg within cache_radius_snap_=1.0)
+    //    and cached miss -> valid angle (22.73 deg -> 21.53 deg) on the SAME evaluator.
+    NormalConstraintPlane reused(ngv, /*plane_idx=*/0, /*w_normal=*/0.0, /*w_snap=*/1.0,
+                                 /*direction_aware=*/false, /*z_min=*/-1, /*z_max=*/-1,
+                                 /*invert_dir=*/false, /*snap_search_range=*/4.0,
+                                 /*max_snap_seg_turn_cos=*/cos_22, /*coast_on_no_snap=*/true);
+    const double r_valid_1 = eval_snap(reused, 6.0, 23.20);   // 21.53 deg (< 22 deg) -> snap active
+    const double r_over    = eval_snap(reused, 6.0, 23.64);   // 22.73 deg (> 22 deg) -> must reject (0.0)
+    const double r_valid_2 = eval_snap(reused, 6.0, 23.20);   // back to 21.53 deg -> must re-enable snap
+
+    NormalConstraintPlane fresh_over(ngv, 0, 0.0, 1.0, false, -1, -1, false, 4.0, cos_22, true);
+    const double r_fresh_over = eval_snap(fresh_over, 6.0, 23.64);
+    const double r_fresh_back = eval_snap(fresh_over, 6.0, 23.20);
+
+    // angle_weight = 0.5 for a vertical quad in XY; raw snapping_loss at (6,23.20)->(24,16.1) is 0.99500
+    CHECK(std::abs(r_valid_1 - 0.5 * 0.995) < 1e-4);
+    CHECK(r_over == doctest::Approx(0.0));
+    CHECK(r_fresh_over == doctest::Approx(0.0));
+    CHECK(std::abs(r_valid_2 - r_valid_1) < 1e-9);
+    CHECK(std::abs(r_fresh_back - r_valid_1) < 1e-9);
+}
+
+TEST_CASE("merger_lock_enable explicitly rejects neural_socket")
+{
+    TempDirGuard tmp("vc_test_merger_neural_reject");
+    fs::path zarr_dir = tmp.path / "ct.zarr";
+    std::vector<uint8_t> buf(32 * 32 * 32, 128);
+    write_uint8_zarr(zarr_dir, 32, 32, 32, buf);
+
+    vcr::cache::configureProcessCaches({.memoryBytes = size_t(64ULL * 1024 * 1024)});
+    auto volume = Volume::New(zarr_dir);
+    auto level0 = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(0));
+    (void)vc::cuda::toolReader(*level0);
+    vcr::Array& arr_ref = *level0->array;
+
+    nlohmann::json params = {
+        {"merger_lock_enable", true},
+        {"neural_socket", (tmp.path / "unused_neural.sock").string()},
+        {"generations", 2}
+    };
+    CHECK_THROWS_AS(
+        tracer(arr_ref, 1.0f, cv::Vec3f(16, 16, 16), params, 9.362f, nullptr),
+        std::invalid_argument);
 }
 
 TEST_CASE("merger_warmup_gens allows pure single-point seed on tilted sheet")

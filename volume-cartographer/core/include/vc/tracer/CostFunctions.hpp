@@ -165,10 +165,14 @@ struct NormalOffsetPriorLoss {
         T dz = p[2] - T(_p[2]);
         T signed_n = dx * T(_n[0]) + dy * T(_n[1]) + dz * T(_n[2]);
         T abs_n = ceres::abs(signed_n);
+        // Keep a small inner restoring slope inside the deadzone so slight in-plane
+        // compression in DIST cannot buckle a flat candidate out of plane from RNG jitter.
+        const T inner = T(0.1 * _w) * signed_n;
         if (abs_n <= T(_deadzone)) {
-            residual[0] = T(0.0);
+            residual[0] = inner;
         } else {
-            residual[0] = T(_w) * (abs_n - T(_deadzone));
+            const T sign = (signed_n >= T(0.0)) ? T(1.0) : T(-1.0);
+            residual[0] = inner + sign * T(_w) * (abs_n - T(_deadzone));
         }
         return true;
     }
@@ -386,7 +390,7 @@ struct NormalConstraintPlane {
      const float cache_radius_snap_ = 1.0f;
      const float roi_radius_ = 64.0f;
      const float query_radius_ = roi_radius_ + 16.0f;
-     const double snap_trig_th_ = 4.0;
+     const double snap_trig_th_;
      const double snap_search_range_;
      const double max_snap_seg_turn_cos_;
      const bool coast_on_no_snap_;
@@ -401,7 +405,8 @@ struct NormalConstraintPlane {
                            bool invert_dir = false,
                            double snap_search_range = 16.0,
                            double max_snap_seg_turn_cos = -1.0,
-                           bool coast_on_no_snap = false)
+                           bool coast_on_no_snap = false,
+                           double snap_trig_th = 4.0)
          : normal_grid_volume(normal_grid_volume),
            plane_idx(plane_idx),
            w_normal(w_normal),
@@ -409,6 +414,7 @@ struct NormalConstraintPlane {
            z_min(z_min),
            z_max(z_max),
            invert_dir(invert_dir),
+           snap_trig_th_(snap_trig_th),
            snap_search_range_(snap_search_range),
            max_snap_seg_turn_cos_(max_snap_seg_turn_cos),
            coast_on_no_snap_(coast_on_no_snap),
@@ -711,8 +717,11 @@ struct NormalConstraintPlane {
         if (w_snap == 0.0)
             return T(w_normal)*normal_loss;
 
+        // Bypass snap-selection cache when turn-angle filtering is active so neither
+        // cached hits nor cached misses can reuse stale edge-angle eligibility.
+        const bool bypass_snap_cache = (max_snap_seg_turn_cos_ > -0.99);
         auto& snap_cache = snap_loss_caches_[grid_idx];
-        if (!snap_cache.valid(p1_cv, p2_cv, cache_radius_snap_, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation)) {
+        if (bypass_snap_cache || !snap_cache.valid(p1_cv, p2_cv, cache_radius_snap_, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation)) {
             SnapLossPayload payload;
             float closest_dist_norm = std::numeric_limits<float>::max();
  
@@ -834,10 +843,11 @@ struct NormalConstraintPlane {
                                        bool invert_dir = false,
                                        double snap_search_range = 16.0,
                                        double max_snap_seg_turn_cos = -1.0,
-                                       bool coast_on_no_snap = false) {
+                                       bool coast_on_no_snap = false,
+                                       double snap_trig_th = 4.0) {
         return new ceres::AutoDiffCostFunction<NormalConstraintPlane, 1, 3, 3, 3, 3>(
             new NormalConstraintPlane(normal_grid_volume, plane_idx, w_normal, w_snap, direction_aware, z_min, z_max, invert_dir,
-                                      snap_search_range, max_snap_seg_turn_cos, coast_on_no_snap)
+                                      snap_search_range, max_snap_seg_turn_cos, coast_on_no_snap, snap_trig_th)
         );
     }
 
