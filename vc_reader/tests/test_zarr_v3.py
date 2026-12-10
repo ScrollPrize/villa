@@ -4031,10 +4031,12 @@ class V3RemoteTests(RemoteFixtureCase):
                              ThreadPoolExecutor(max_workers=1) as pool:
                             read = pool.submit(reader.read_many, selections)
                             self.assertTrue(held.wait(timeout=10))
+                            answer = other_read.submit(lambda: other[chunk])
                             try:
-                                value = other_read.submit(lambda: other[chunk]).result(timeout=5)
+                                value = answer.result(timeout=5)
                             finally:
                                 release.set()
+                                answer.exception(timeout=30)  # the other read ends before its reader closes
                             np.testing.assert_array_equal(value, data[chunk])
                             for i, values in enumerate(read.result(timeout=10)):
                                 np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
