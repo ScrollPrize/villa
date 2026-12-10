@@ -7,13 +7,12 @@
 #include <opencv2/imgproc.hpp>
 
 
-#include "vc/core/util/CudaSampling.hpp"
 #include "vc/core/util/Geometry.hpp"
 #include "vc/core/util/OpenCvCompat.hpp"
 #include "vc/core/util/GrowthMask.hpp"
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
-#include "vc/core/util/SurfaceQuerySet.hpp"
+#include "vc/core/util/InterpolatedSurfaceIndex.hpp"
 #include "vc/tracer/SurfaceModeling.hpp"
 #include "vc/core/util/SurfaceArea.hpp"
 #include "vc/core/util/OMPThreadPointCollection.hpp"
@@ -470,9 +469,6 @@ static void score_inpaint_support(QuadSurface& output, const cv::Mat_<uint8_t>& 
               << counts[INPAINT_UNSUPPORTED] << " unsupported" << std::endl;
 }
 
-// The tracing volume's elements as numbers; the tracer reads uint8 CT.
-const vcr::ElementType kVolumeType{'u', 1, false};
-
 class PointCorrection {
 public:
     struct CorrectionCollection {
@@ -654,115 +650,6 @@ private:
     double weight_;
 };
 
-class ReferenceRayOcclusionCost {
-public:
-    ReferenceRayOcclusionCost(vcr::Array* volume,
-                              const cv::Vec3d& target,
-                              double threshold,
-                              double weight,
-                              double step,
-                              double max_distance) :
-        volume_(volume),
-        target_(target),
-        threshold_(threshold),
-        weight_(weight),
-        step_(step > 0.0 ? step : 1.0),
-        max_distance_(max_distance)
-    {}
-
-    bool operator()(const double* candidate, double* residual) const {
-        if (!volume_ || weight_ <= 0.0) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        const cv::Vec3d start{candidate[0], candidate[1], candidate[2]};
-        const double distance = cv::norm(target_ - start);
-        if (distance <= 1e-6) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        if (max_distance_ > 0.0 && distance > max_distance_) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        const int steps = std::max(1, static_cast<int>(std::ceil(distance / step_)));
-        const cv::Vec3d delta = (target_ - start) / static_cast<double>(steps + 1);
-
-        double max_value = std::numeric_limits<double>::lowest();
-        bool hit_threshold = false;
-        cv::Vec3d current = start;
-
-        const double start_value = sample(start);
-        int begin_step = 1;
-        if (std::isfinite(start_value) && start_value >= threshold_) {
-            bool exited_material = false;
-            for (; begin_step <= steps; ++begin_step) {
-                current += delta;
-                const double value = sample(current);
-                if (!std::isfinite(value)) {
-                    continue;
-                }
-                if (value < threshold_) {
-                    exited_material = true;
-                    ++begin_step;  // start checking one step beyond the exit.
-                    break;
-                }
-            }
-            if (!exited_material) {
-                residual[0] = 0.0;
-                return true;
-            }
-        } else {
-            current = start;
-        }
-
-        for (int i = begin_step; i <= steps; ++i) {
-            current += delta;
-            const double value = sample(current);
-            if (!std::isfinite(value)) {
-                continue;
-            }
-
-            max_value = std::max(max_value, value);
-            if (value >= threshold_) {
-                hit_threshold = true;
-                break;
-            }
-        }
-
-        if (!hit_threshold) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        if (!std::isfinite(max_value) || max_value < 0.0) {
-            max_value = 0.0;
-        }
-
-        const double diff = std::max(0.0, threshold_ - max_value);
-        residual[0] = weight_ * diff;
-        return true;
-    }
-
-private:
-    double sample(const cv::Vec3d& xyz) const {
-        const double zyx[3] = {xyz[2], xyz[1], xyz[0]};
-        float value = 0.0f;
-        vc::cuda::sampleLinear(*volume_, kVolumeType, vc::cuda::toolReaderOf(*volume_), zyx, 1, &value);
-        return value;
-    }
-
-    vcr::Array* volume_;
-    cv::Vec3d target_;
-    double threshold_;
-    double weight_;
-    double step_;
-    double max_distance_;
-};
-
 struct TraceParameters {
     cv::Mat_<uint8_t> state;
     cv::Mat_<cv::Vec3d> dpoints;
@@ -796,13 +683,9 @@ struct LossSettings {
 
     struct ReferenceRaycastSettings {
         QuadSurface* surface = nullptr;
-        // Exact nearest-point index over `surface`, built once per grow.
-        std::shared_ptr<QuadSurface> indexed_surface;
-        std::shared_ptr<const SurfaceQuerySet> index;
-        // Largest lookup radius when max_distance <= 0 (the reference's bounding-box diagonal).
-        float search_limit = 0.0f;
-        double voxel_threshold = 1.0;
-        double sample_step = 1.0;
+        // Nearest-point index over `surface` as coord() samples it, built once per grow.
+        std::shared_ptr<const InterpolatedSurfaceIndex> index;
+        // Lookups farther than this get no clearance target; <= 0: no cutoff (as on main).
         double max_distance = 250.0;
         double min_clearance = 4.0;
         double clearance_weight = 1.0;
@@ -1163,39 +1046,6 @@ static int gen_dist_loss(ceres::Problem &problem, const cv::Vec2i &p, const cv::
     return 1;
 }
 
-// Nearest point of the reference surface to `tgt`, within max_distance.
-// QuadSurface::pointTo() from the reference's centre returns the first local
-// minimum it reaches, which on a folded or multi-wrap reference can be a
-// different part of the sheet (#1914). The index gives the exact nearest
-// point. The radius starts small and doubles: a hit within a radius is the
-// global nearest point, so near candidates (the common case) stay cheap.
-// Returns the distance and sets `ptr`, or -1 if nothing is within the limit.
-static float reference_nearest(const LossSettings::ReferenceRaycastSettings& ref, const cv::Vec3f& tgt, cv::Vec3f& ptr)
-{
-    if (!ref.index)
-        return -1.0f;
-    const float limit = ref.max_distance > 0.0 ? static_cast<float>(ref.max_distance) : ref.search_limit;
-    SurfaceQuerySet::PointQuery query;
-    query.worldPoint = tgt;
-    query.surfaces.only = ref.indexed_surface;
-    for (float tolerance = std::min(8.0f, limit);; tolerance = std::min(2.0f * tolerance, limit)) {
-        query.tolerance = tolerance;
-        if (const auto hit = ref.index->locate(query)) {
-            // A hit on the far edge of its quad can read the neighbouring,
-            // invalid quad when sampled; step back into the hit quad.
-            for (const cv::Vec3f nudge : {cv::Vec3f(0, 0, 0), cv::Vec3f(1e-3f, 0, 0),
-                                          cv::Vec3f(0, 1e-3f, 0), cv::Vec3f(1e-3f, 1e-3f, 0)}) {
-                ptr = hit->ptr - nudge;
-                if (ref.surface->coord(ptr)[0] != -1.0f)
-                    return hit->distance;
-            }
-            return -1.0f;
-        }
-        if (!(tolerance < limit))
-            return -1.0f;
-    }
-}
-
 static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
                                   TraceParameters &params, const TraceData &trace_data, const LossSettings &settings)
 {
@@ -1214,27 +1064,21 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
     if (candidate[0] == -1.0 && candidate[1] == -1.0 && candidate[2] == -1.0)
         return 0;
 
-    cv::Vec3f ptr(0, 0, 0);
+    if (!settings.reference_raycast.index)
+        return 0;
     const cv::Vec3f candidate_f(static_cast<float>(candidate[0]),
                                 static_cast<float>(candidate[1]),
                                 static_cast<float>(candidate[2]));
 
-    float dist = reference_nearest(settings.reference_raycast, candidate_f, ptr);
-    if (dist < 0.0f)
+    // The nearest point of the reference as coord() samples it (#1914). On main,
+    // pointTo() from the reference's centre returned the first local minimum it
+    // reached, often on another part of a folded or multi-wrap reference. The
+    // cutoff is applied to the distance to the very point used as the target.
+    const float max_distance = static_cast<float>(settings.reference_raycast.max_distance);
+    const auto hit = settings.reference_raycast.index->nearest(candidate_f, max_distance);
+    if (!hit)
         return 0;
-    if (settings.reference_raycast.max_distance > 0.0 && dist > settings.reference_raycast.max_distance)
-        return 0;
-
-    const cv::Vec3f nearest = settings.reference_raycast.surface->coord(ptr);
-    const cv::Vec3d target{nearest[0], nearest[1], nearest[2]};
-
-    // ReferenceRayOcclusionCost is not added (#1914): its residual is
-    // weight * max(0, threshold - max_value) and it only reaches that line
-    // after a sample with max_value >= threshold, so it is zero on every path
-    // while still marching up to max_distance / sample_step samples seven
-    // times per evaluation (central differences). Adding it changed nothing
-    // but the solve time. Re-add it once a residual that charges papyrus met
-    // on the way to the reference is chosen.
+    const cv::Vec3d target{hit->point[0], hit->point[1], hit->point[2]};
 
     if (settings.reference_raycast.clearance_weight > 0.0 &&
         settings.reference_raycast.min_clearance > 0.0) {
@@ -2211,19 +2055,18 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 std::cerr << "reference_surface." << key << " must be numeric" << std::endl;
                 return current;
             };
-            loss_settings.reference_raycast.voxel_threshold = read_double("voxel_threshold", loss_settings.reference_raycast.voxel_threshold);
             // Keep JSON key the same, but store it into the REFERENCE_RAY loss weight exclusively.
             // (This is effectively the same knob as reference_ray_weight.)
             loss_settings.w[LossType::REFERENCE_RAY] = static_cast<float>(read_double("penalty_weight", static_cast<double>(loss_settings.w[LossType::REFERENCE_RAY])));
-            loss_settings.reference_raycast.sample_step     = read_double("sample_step",     loss_settings.reference_raycast.sample_step);
+            for (const char* key : {"voxel_threshold", "sample_step"}) {
+                if (ref_cfg.contains(key))
+                    std::cout << "reference_surface." << key << " is ignored (no occlusion term)" << std::endl;
+            }
             loss_settings.reference_raycast.max_distance    = read_double("max_distance",    loss_settings.reference_raycast.max_distance);
             loss_settings.reference_raycast.min_clearance   = read_double("min_clearance",   loss_settings.reference_raycast.min_clearance);
             loss_settings.reference_raycast.clearance_weight = read_double("clearance_weight", loss_settings.reference_raycast.clearance_weight);
-            loss_settings.reference_raycast.voxel_threshold = std::clamp(loss_settings.reference_raycast.voxel_threshold, 0.0, 255.0);
             if (loss_settings.w[LossType::REFERENCE_RAY] < 0.0f)
                 loss_settings.w[LossType::REFERENCE_RAY] = 0.0f;
-            if (loss_settings.reference_raycast.sample_step <= 0.0)
-                loss_settings.reference_raycast.sample_step = 1.0;
             if (loss_settings.reference_raycast.min_clearance < 0.0)
                 loss_settings.reference_raycast.min_clearance = 0.0;
             if (loss_settings.reference_raycast.clearance_weight < 0.0)
@@ -2232,22 +2075,15 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
         if (loss_settings.reference_raycast_enabled()) {
             auto& ref = loss_settings.reference_raycast;
-            ref.indexed_surface = std::shared_ptr<QuadSurface>(ref.surface, [](QuadSurface*) {});
-            auto index = std::make_shared<SurfaceQuerySet>();
-            index->rebuild({ref.indexed_surface});
-            ref.index = index;
-            const Rect3D box = ref.surface->bbox();
-            ref.search_limit = static_cast<float>(cv::norm(box.high - box.low)) + 1.0f;
-            std::cout << "Reference raycast penalty enabled (threshold="
-                      << loss_settings.reference_raycast.voxel_threshold
-                      << ", weight=" << loss_settings.w[LossType::REFERENCE_RAY]
-                      << ", step=" << loss_settings.reference_raycast.sample_step
-                      << ", min_clearance=" << loss_settings.reference_raycast.min_clearance
-                      << " (clear_w=" << loss_settings.reference_raycast.clearance_weight << ")";
-            if (loss_settings.reference_raycast.max_distance > 0.0) {
-                std::cout << ", max_distance=" << loss_settings.reference_raycast.max_distance;
-            }
-            std::cout << ")" << std::endl;
+            ref.index = std::make_shared<const InterpolatedSurfaceIndex>(*ref.surface);
+            std::cout << "Reference surface clearance enabled (weight=" << loss_settings.w[LossType::REFERENCE_RAY]
+                      << ", min_clearance=" << ref.min_clearance
+                      << ", clearance_weight=" << ref.clearance_weight << ", max_distance=";
+            if (ref.max_distance > 0.0)
+                std::cout << ref.max_distance;
+            else
+                std::cout << "none";
+            std::cout << ", " << ref.index->patchCount() << " patches)" << std::endl;
         }
     }
     TraceParameters trace_params;
