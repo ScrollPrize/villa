@@ -203,6 +203,15 @@ public:
                                                 std::vector<cv::Vec3f>& guess,
                                                 unsigned workers,
                                                 vcr::Array* volume);
+    using GridPointLookupFn = std::function<std::optional<cv::Vec3f>(int row, int col)>;
+    // Map extension fill vertices to grid cells and reject any FoldBridge-traced
+    // vertex (and its downstream tail) that would tear against an existing surface
+    // neighbor or an adjacent traced strip in the same round.
+    static void guardFoldBridgeFillJoins(const SheetWalk& walk,
+                                         const std::vector<SegmentationEditManager::GridKey>& fill,
+                                         const GridPointLookupFn& existingPoint,
+                                         std::vector<cv::Vec3f>& guess,
+                                         std::vector<bool>& untraced);
     bool applySheetWalk(std::uint64_t extensionId,
                         std::vector<cv::Vec3f> guess,
                         std::string* status = nullptr,

@@ -2,7 +2,6 @@
 
 #include "segmentation/SurfaceGridEdit.hpp"
 
-#include "vc/core/util/FoldBridgeWalk.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 
 #include <algorithm>
@@ -124,11 +123,6 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
             // grid joins that would stretch a face against already-saved neighbors.
             auto* points = surface.rawPointsPtr();
             if (walk->options.mode == ManualAddTool::SheetWalkMode::FoldBridge) {
-                std::vector<vc::sheet::FoldBridgeGridCell> gridCells;
-                gridCells.reserve(fill.size());
-                for (const auto& key : fill) {
-                    gridCells.push_back(vc::sheet::FoldBridgeGridCell{key.row, key.col});
-                }
                 const auto existing = [&](int row, int col) -> std::optional<cv::Vec3f> {
                     if (row < 0 || row >= points->rows || col < 0 || col >= points->cols) {
                         return std::nullopt;
@@ -139,7 +133,7 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                     }
                     return pt;
                 };
-                vc::sheet::guardFoldBridgeGridJoins(*walk, gridCells, existing, guess, untraced);
+                ManualAddTool::guardFoldBridgeFillJoins(*walk, fill, existing, guess, untraced);
             }
             std::vector<cv::Point> cells;
             cells.reserve(fill.size());
@@ -161,8 +155,10 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
 
             step.lines = static_cast<int>(walk->origins.size());
             step.added = static_cast<int>(cells.size());
-            step.stepsWithoutNormal = missing.load() + static_cast<int>(fill.size() - cells.size());
+            step.stepsWithoutNormal = missing.load();
+            step.rejectedVertices = static_cast<int>(fill.size() - cells.size());
             result.added += step.added;
+            result.rejectedVertices += step.rejectedVertices;
             result.steps.push_back(step);
         }
     }

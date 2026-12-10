@@ -674,3 +674,255 @@ TEST_CASE("FoldBridge grid join guard blocks torn cross-round and cross-strip fa
         CHECK(!cUntraced[static_cast<std::size_t>(2 * compound.cells + k)]);
     }
 }
+
+TEST_CASE("FoldBridge rejects out-of-volume origins before calibration while tracing in-bounds lines")
+{
+    // 1. Repro: 512x512 crop of three reconstruction slices (valid local Z indices 0..2)
+    //    with test edges at Z = 20, 25, and 30 (10 lines x 10 cells each = 300 vertices).
+    //    All 300 proposed vertices must be rejected (untraced) without clamping or reading slabs.
+    {
+        const std::array<std::int64_t, 3> cropShape{3, 512, 512};
+        std::atomic<std::size_t> slabCalls{0};
+        const FoldBridgeSlabReader cropReader =
+            [&](const auto& starts, const auto& sizes, const auto& outs) {
+                ++slabCalls;
+                for (std::size_t r = 0; r < starts.size(); ++r) {
+                    const auto& st = starts[r];
+                    const auto& sz = sizes[r];
+                    std::uint8_t* dst = outs[r];
+                    std::size_t outIdx = 0;
+                    for (std::int64_t z = st[0]; z < st[0] + sz[0]; ++z) {
+                        for (std::int64_t y = st[1]; y < st[1] + sz[1]; ++y) {
+                            for (std::int64_t x = st[2]; x < st[2] + sz[2]; ++x) {
+                                const float sdL1 = 0.5f * (static_cast<float>(y) - 256.0f);
+                                const float val = 255.0f * std::exp(-0.5f * (sdL1 / 1.1f) * (sdL1 / 1.1f));
+                                dst[outIdx++] = static_cast<std::uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+                            }
+                        }
+                    }
+                }
+            };
+
+        std::size_t acceptedTotal = 0;
+        std::size_t progressTotal = 0;
+        for (float zEdge : {20.0f, 25.0f, 30.0f}) {
+            SheetWalk oob;
+            oob.cells = 10;
+            oob.options.mode = SheetWalkMode::FoldBridge;
+            oob.options.foldBridgePreset = FoldBridgePreset::Auto;
+            for (int i = 0; i < 10; ++i) {
+                oob.origins.emplace_back(120.0f, 256.0f, zEdge + 0.1f * static_cast<float>(i));
+                oob.steps.emplace_back(16.0f, 0.0f, 0.0f);
+            }
+            std::vector<cv::Vec3f> out(oob.origins.size() * static_cast<std::size_t>(oob.cells));
+            const auto untraced = walkSheetStripFoldBridgeWithSampler(
+                oob, cropShape, cropReader, out, 4, [&] { ++progressTotal; });
+            CHECK(untraced == std::vector<bool>(out.size(), true));
+            for (std::size_t i = 0; i < oob.origins.size(); ++i) {
+                for (int k = 0; k < oob.cells; ++k) {
+                    const std::size_t idx = i * static_cast<std::size_t>(oob.cells) + static_cast<std::size_t>(k);
+                    if (!untraced[idx]) {
+                        ++acceptedTotal;
+                    }
+                    const cv::Vec3f straight = oob.origins[i] + oob.steps[i] * static_cast<float>(k + 1);
+                    CHECK(cv::norm(out[idx] - straight) < 1e-4f);
+                }
+            }
+        }
+        CHECK(acceptedTotal == 0);
+        CHECK(progressTotal == 300);
+        CHECK(slabCalls.load() == 0);
+
+        // Half-integer / boundary Z coordinates outside valid [0..2] indices (e.g., -0.1, 2.5, 3.0)
+        // must also be rejected, while valid Z = 0, 1, 2 still trace cleanly.
+        SheetWalk boundaryOob;
+        boundaryOob.cells = 4;
+        boundaryOob.options.mode = SheetWalkMode::FoldBridge;
+        boundaryOob.origins = {
+            {120.0f, 256.0f, -1.0f},
+            {120.0f, 256.0f, -0.1f},
+            {120.0f, 256.0f, 2.5f},
+            {120.0f, 256.0f, 3.0f},
+        };
+        boundaryOob.steps.assign(boundaryOob.origins.size(), cv::Vec3f(16.0f, 0.0f, 0.0f));
+        std::vector<cv::Vec3f> bOut(boundaryOob.origins.size() * static_cast<std::size_t>(boundaryOob.cells));
+        CHECK(walkSheetStripFoldBridgeWithSampler(boundaryOob, cropShape, cropReader, bOut, 2) ==
+              std::vector<bool>(bOut.size(), true));
+        CHECK(slabCalls.load() == 0);
+
+        SheetWalk inBoundsCrop;
+        inBoundsCrop.cells = 4;
+        inBoundsCrop.options.mode = SheetWalkMode::FoldBridge;
+        inBoundsCrop.origins = {
+            {120.0f, 256.0f, 0.0f},
+            {120.0f, 256.0f, 1.0f},
+            {120.0f, 256.0f, 2.0f},
+        };
+        inBoundsCrop.steps.assign(3, cv::Vec3f(16.0f, 0.0f, 0.0f));
+        std::vector<cv::Vec3f> ibOut(12);
+        CHECK(walkSheetStripFoldBridgeWithSampler(inBoundsCrop, cropShape, cropReader, ibOut, 2) ==
+              std::vector<bool>(12, false));
+        CHECK(slabCalls.load() > 0);
+    }
+
+    // 2. Repro: curved-fold fixture with all 9 origins beyond its 160-slice depth -> 0/63 accepted.
+    const auto vol = buildSyntheticAxialFold(/*sparseM7=*/false);
+    {
+        SheetWalk pastDepth;
+        pastDepth.cells = 7;
+        pastDepth.options.mode = SheetWalkMode::FoldBridge;
+        pastDepth.options.foldBridgePreset = FoldBridgePreset::Auto;
+        constexpr int kLines = 9;
+        constexpr float kSpacing = 20.0f;
+        for (int i = 0; i < kLines; ++i) {
+            pastDepth.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, 160.0f + 12.5f * static_cast<float>(i));
+            pastDepth.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+        }
+        std::atomic<std::size_t> slabCalls{0};
+        const auto baseReader = vol.makeReader();
+        const FoldBridgeSlabReader countingReader =
+            [&](const auto& starts, const auto& sizes, const auto& outs) {
+                ++slabCalls;
+                baseReader(starts, sizes, outs);
+            };
+        std::vector<cv::Vec3f> out(kLines * pastDepth.cells);
+        std::atomic<std::size_t> progress{0};
+        const auto untraced = walkSheetStripFoldBridgeWithSampler(
+            pastDepth, vol.shapeZyx, countingReader, out, 4, [&] { ++progress; });
+        CHECK(slabCalls.load() == 0);
+        CHECK(progress.load() == static_cast<std::size_t>(kLines * pastDepth.cells));
+        CHECK(untraced == std::vector<bool>(out.size(), true));
+    }
+
+    // 3. Mixed-strip regression: combine out-of-bounds origins (Z < 0, Z >= depth, and
+    //    in-plane X >= width) with in-bounds lines in the same strip. Out-of-bounds lines
+    //    must be excluded before shared calibration and marked untraced, while in-bounds
+    //    lines trace bitwise identically to an in-bounds-only strip.
+    {
+        constexpr int kInLines = 9;
+        constexpr float kSpacing = 20.0f;
+        SheetWalk inOnly;
+        inOnly.cells = 7;
+        inOnly.options.mode = SheetWalkMode::FoldBridge;
+        inOnly.options.foldBridgePreset = FoldBridgePreset::Auto;
+        for (int i = 0; i < kInLines; ++i) {
+            const float z = 30.0f + 12.5f * static_cast<float>(i);
+            inOnly.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, z);
+            inOnly.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+        }
+        std::vector<cv::Vec3f> refOut(kInLines * inOnly.cells);
+        const auto refUntraced = walkSheetStripFoldBridgeWithSampler(
+            inOnly, vol.shapeZyx, vol.makeReader(), refOut, 4);
+        CHECK(refUntraced == std::vector<bool>(refOut.size(), false));
+
+        SheetWalk mixed;
+        mixed.cells = inOnly.cells;
+        mixed.options = inOnly.options;
+        // Line 0: out-of-bounds negative Z.
+        mixed.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, -15.0f);
+        mixed.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+        // Lines 1..9: valid in-bounds curved-fold lines (Z = 30..130).
+        for (int i = 0; i < kInLines; ++i) {
+            mixed.origins.push_back(inOnly.origins[static_cast<std::size_t>(i)]);
+            mixed.steps.push_back(inOnly.steps[static_cast<std::size_t>(i)]);
+        }
+        // Line 10: out-of-bounds Z right at volume depth (160).
+        mixed.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, 160.0f);
+        mixed.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+        // Line 11: out-of-bounds Z well beyond depth (185).
+        mixed.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, 185.0f);
+        mixed.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+        // Line 12: out-of-bounds in-plane X beyond width (560 >= 520).
+        mixed.origins.emplace_back(560.0f, vol.anchorYL0, 80.0f);
+        mixed.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+
+        bool allRequestedSlicesInRange = true;
+        const auto baseReader = vol.makeReader();
+        const FoldBridgeSlabReader guardedReader =
+            [&](const auto& starts, const auto& sizes, const auto& outs) {
+                for (const auto& st : starts) {
+                    // Valid in-bounds lines sit at Z = 30..130 (axial +/-2 neighbors in [28, 132]).
+                    // A clamped boundary read at Z = 0 or Z = 159 would fail this check.
+                    if (st[0] < 28 || st[0] > 132) {
+                        allRequestedSlicesInRange = false;
+                    }
+                }
+                baseReader(starts, sizes, outs);
+            };
+
+        std::vector<cv::Vec3f> mixedOut1(mixed.origins.size() * static_cast<std::size_t>(mixed.cells));
+        std::vector<cv::Vec3f> mixedOut4(mixed.origins.size() * static_cast<std::size_t>(mixed.cells));
+        const auto mixedUntraced1 = walkSheetStripFoldBridgeWithSampler(
+            mixed, vol.shapeZyx, guardedReader, mixedOut1, 1);
+        const auto mixedUntraced4 = walkSheetStripFoldBridgeWithSampler(
+            mixed, vol.shapeZyx, guardedReader, mixedOut4, 4);
+
+        CHECK(allRequestedSlicesInRange);
+        CHECK(mixedUntraced1 == mixedUntraced4);
+        CHECK(mixedOut1 == mixedOut4);
+
+        const std::size_t cells = static_cast<std::size_t>(mixed.cells);
+        for (std::size_t oobLine : {std::size_t{0}, std::size_t{10}, std::size_t{11}, std::size_t{12}}) {
+            for (int k = 0; k < mixed.cells; ++k) {
+                const std::size_t idx = oobLine * cells + static_cast<std::size_t>(k);
+                CHECK(mixedUntraced1[idx]);
+                const cv::Vec3f straight = mixed.origins[oobLine] + mixed.steps[oobLine] * static_cast<float>(k + 1);
+                CHECK(cv::norm(mixedOut1[idx] - straight) < 1e-4f);
+            }
+        }
+        for (int i = 0; i < kInLines; ++i) {
+            for (int k = 0; k < mixed.cells; ++k) {
+                const std::size_t mIdx = static_cast<std::size_t>(i + 1) * cells + static_cast<std::size_t>(k);
+                const std::size_t rIdx = static_cast<std::size_t>(i) * cells + static_cast<std::size_t>(k);
+                CHECK(!mixedUntraced1[mIdx]);
+                CHECK(mixedOut1[mIdx] == refOut[rIdx]);
+                CHECK(curveErrorL0(vol, mixedOut1[mIdx]) < 7.0f);
+            }
+        }
+    }
+
+    // 4. Multi-chunk mixed strip (> 48 lines): lines 0..47 in-bounds, lines 48..55 past Z depth.
+    //    The second chunk (all out-of-volume core lines with in-bounds halo) must mark lines
+    //    48..55 untraced without reading slabs past depth or perturbing lines 0..47.
+    {
+        constexpr int kIn = 48;
+        constexpr int kOob = 8;
+        constexpr float kSpacing = 20.0f;
+        SheetWalk inChunk;
+        inChunk.cells = 5;
+        inChunk.options.mode = SheetWalkMode::FoldBridge;
+        inChunk.options.foldBridgePreset = FoldBridgePreset::Auto;
+        for (int i = 0; i < kIn; ++i) {
+            inChunk.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, 20.0f + 2.5f * static_cast<float>(i));
+            inChunk.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+        }
+        std::vector<cv::Vec3f> inChunkOut(kIn * inChunk.cells);
+        const auto inChunkUntraced = walkSheetStripFoldBridgeWithSampler(
+            inChunk, vol.shapeZyx, vol.makeReader(), inChunkOut, 4);
+        CHECK(inChunkUntraced == std::vector<bool>(inChunkOut.size(), false));
+
+        SheetWalk twoChunk = inChunk;
+        for (int i = 0; i < kOob; ++i) {
+            twoChunk.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, 165.0f + 5.0f * static_cast<float>(i));
+            twoChunk.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
+        }
+        std::vector<cv::Vec3f> twoOut(twoChunk.origins.size() * static_cast<std::size_t>(twoChunk.cells));
+        const auto twoUntraced = walkSheetStripFoldBridgeWithSampler(
+            twoChunk, vol.shapeZyx, vol.makeReader(), twoOut, 4);
+
+        const std::size_t cells = static_cast<std::size_t>(twoChunk.cells);
+        for (int i = 0; i < kIn; ++i) {
+            for (int k = 0; k < twoChunk.cells; ++k) {
+                const std::size_t idx = static_cast<std::size_t>(i) * cells + static_cast<std::size_t>(k);
+                CHECK(!twoUntraced[idx]);
+                CHECK(twoOut[idx] == inChunkOut[idx]);
+            }
+        }
+        for (int i = kIn; i < kIn + kOob; ++i) {
+            for (int k = 0; k < twoChunk.cells; ++k) {
+                const std::size_t idx = static_cast<std::size_t>(i) * cells + static_cast<std::size_t>(k);
+                CHECK(twoUntraced[idx]);
+            }
+        }
+    }
+}

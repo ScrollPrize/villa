@@ -40,10 +40,12 @@ struct AutoExtendStep
     int round{0};
     int lines{0};
     int added{0};
-    // Normal queries with no usable normal (includes RK stages and derivatives),
-    // or for FoldBridge, vertices dropped because they were extrapolated rather than traced.
+    // Normal queries with no usable normal (includes RK stages and derivatives).
     // Kept under the legacy steps_without_normal report key.
     int stepsWithoutNormal{0};
+    // Proposed vertices dropped because tracing or grid-join coherence checks
+    // rejected them (e.g. FoldBridge).
+    int rejectedVertices{0};
     // Set when the side had no edge to extend this round.
     std::string skipped;
 };
@@ -52,6 +54,7 @@ struct AutoExtendResult
 {
     std::vector<AutoExtendStep> steps;
     int added{0};
+    int rejectedVertices{0};
 };
 
 std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,

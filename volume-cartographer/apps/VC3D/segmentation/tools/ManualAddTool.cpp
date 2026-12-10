@@ -1372,6 +1372,20 @@ std::vector<bool> ManualAddTool::walkSheetExtension(const SheetWalk& walk,
     return untraced;
 }
 
+void ManualAddTool::guardFoldBridgeFillJoins(const SheetWalk& walk,
+                                             const std::vector<SegmentationEditManager::GridKey>& fill,
+                                             const GridPointLookupFn& existingPoint,
+                                             std::vector<cv::Vec3f>& guess,
+                                             std::vector<bool>& untraced)
+{
+    std::vector<vc::sheet::FoldBridgeGridCell> gridCells;
+    gridCells.reserve(fill.size());
+    for (const auto& key : fill) {
+        gridCells.push_back(vc::sheet::FoldBridgeGridCell{key.row, key.col});
+    }
+    vc::sheet::guardFoldBridgeGridJoins(walk, gridCells, existingPoint, guess, untraced);
+}
+
 bool ManualAddTool::applySheetWalk(std::uint64_t extensionId,
                                    std::vector<cv::Vec3f> guess,
                                    std::string* status,
@@ -1416,18 +1430,13 @@ bool ManualAddTool::setExtensionGuess(std::vector<cv::Vec3f> guess,
             untracedBool[i] = (*untraced)[i] != 0;
         }
         if (const auto walk = sheetWalk()) {
-            std::vector<vc::sheet::FoldBridgeGridCell> gridCells;
-            gridCells.reserve(_fillVertices.size());
-            for (const auto& key : _fillVertices) {
-                gridCells.push_back(vc::sheet::FoldBridgeGridCell{key.row, key.col});
-            }
             const auto existing = [&](int row, int col) -> std::optional<cv::Vec3f> {
                 if (!isValid(row, col)) {
                     return std::nullopt;
                 }
                 return _entrySnapshotPoints(row, col);
             };
-            vc::sheet::guardFoldBridgeGridJoins(*walk, gridCells, existing, guess, untracedBool);
+            guardFoldBridgeFillJoins(*walk, _fillVertices, existing, guess, untracedBool);
         }
         _extension->untraced.resize(untracedBool.size());
         for (std::size_t i = 0; i < untracedBool.size(); ++i) {

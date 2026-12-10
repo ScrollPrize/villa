@@ -193,6 +193,7 @@ int main(int argc, char** argv)
         report["grid_after"].push_back(after.height);
         report["grid_after"].push_back(after.width);
         report["added"] = result->added;
+        report["rejected_vertices"] = result->rejectedVertices;
         report["seconds"] = seconds;
         auto steps = nlohmann::json::array();
         for (const auto& step : result->steps) {
@@ -202,6 +203,7 @@ int main(int argc, char** argv)
             s["lines"] = step.lines;
             s["added"] = step.added;
             s["steps_without_normal"] = step.stepsWithoutNormal;
+            s["rejected_vertices"] = step.rejectedVertices;
             if (!step.skipped.empty()) {
                 s["skipped"] = step.skipped;
             }
@@ -219,10 +221,12 @@ int main(int argc, char** argv)
             std::cout << "round " << step.round << ' ' << segmentation::extendSideName(step.side) << ": ";
             if (!step.skipped.empty()) {
                 std::cout << "skipped (" << step.skipped << ")\n";
+            } else if (mode == "foldbridge") {
+                std::cout << step.added << " vertices on " << step.lines << " lines, " << step.rejectedVertices
+                          << " rejected vertices dropped\n";
             } else {
                 std::cout << step.added << " vertices on " << step.lines << " lines, " << step.stepsWithoutNormal
-                          << (mode == "foldbridge" ? " untraced vertices dropped\n"
-                                                   : " normal queries without a usable normal\n");
+                          << " normal queries without a usable normal\n";
             }
         }
         std::cout << "grid " << before.height << "x" << before.width << " -> " << after.height << "x"
