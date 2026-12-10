@@ -1,8 +1,10 @@
 // Second opinion on a tracer-Inpaint fill, without Python: the C++ port of
-// inpaint_second_opinion.py. Writes next to the inpainted tifxyz, as the Python tool does:
+// inpaint_second_opinion.py. Writes into an output folder beside the inpainted tifxyz
+// (<surface>_second_opinion, or --out), never into the surface: a .tif inside a tifxyz is
+// loaded as a surface channel by VC3D and would then have to follow every edit and regrowth.
 //   inpaint_trust.tif    uint8, 0 not filled, 1 trusted, 2 check, 3 do not read ink here
 //   inpaint_risk.tif     uint8, 0 not filled, else round(254 p) + 1
-//   second_opinion.json  counts, alignment, fingerprint; the same block as "inpaint_trust" in meta.json
+//   second_opinion.json  counts, alignment, fingerprint of the scored cells, tracer-support and drift diagnostics
 // With --ct it also runs the drift check (has the fill climbed onto a neighbouring sheet?),
 // moves every drifted cell down one trust class and writes
 //   inpaint_drift.tif    float32, drift in voxels per measured filled cell, -2 on a filled cell the
@@ -13,7 +15,7 @@
 // never moved by the veto and is reported as not measured, not as zero drift.
 // The report also says whether the tracer's support flags were used, and if not, why
 // (e.g. growth_scale fills, where the tracer withholds them).
-// The surface itself is not changed.
+// The surface itself (points, channels, meta.json) is not changed.
 
 #include "vc/core/util/InpaintSecondOpinion.hpp"
 #include "vc/core/util/QuadSurface.hpp"
@@ -40,6 +42,7 @@ void usage()
     std::cerr << "usage: vc_inpaint_second_opinion <inpainted.tifxyz> --prediction <zarr location>\n"
                  "                                 [--ct <zarr location>] [--original <before-inpaint.tifxyz>]\n"
                  "                                 [--alignment <value>] [--alignment-samples <n>] [--alignment-only]\n"
+                 "                                 [--out <folder>]\n"
                  "  --prediction  the surface-prediction volume (local path or s3:// / https:// zarr; level 0 is read)\n"
                  "  --ct          the CT volume of the same scan: also run the drift check and move a filled cell that\n"
                  "                drifted more than 2.5 voxels across the sheets down one class. Cells where neither\n"
@@ -48,7 +51,9 @@ void usage()
                  "  --original    the surface before Inpaint; else filled cells are where inpaint_support > 0\n"
                  "  --alignment   use this alignment value instead of measuring it\n"
                  "  --alignment-samples  traced cells sampled for the alignment check (default 1000)\n"
-                 "  --alignment-only     print the alignment of the trace with the prediction volume and stop\n";
+                 "  --alignment-only     print the alignment of the trace with the prediction volume and stop\n"
+                 "  --out         output folder (default: <inpainted>_second_opinion beside the surface); must not be\n"
+                 "                the surface folder\n";
 }
 
 void writeJson(const fs::path& path, const nlohmann::json& body)
@@ -66,7 +71,7 @@ void writeJson(const fs::path& path, const nlohmann::json& body)
 
 int main(int argc, char** argv)
 {
-    fs::path inpainted, original;
+    fs::path inpainted, original, outDir;
     std::string prediction, ct;
     so::Options options;
     bool alignmentOnly = false;
@@ -78,11 +83,14 @@ int main(int argc, char** argv)
         else if (a == "--alignment" && i + 1 < argc) options.alignmentOverride = std::stod(argv[++i]);
         else if (a == "--alignment-samples" && i + 1 < argc) options.alignmentSamples = std::stoi(argv[++i]);
         else if (a == "--alignment-only") alignmentOnly = true;
+        else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (inpainted.empty() && !a.empty() && a[0] != '-') inpainted = a;
         else { usage(); return 2; }
     }
     if (inpainted.empty() || prediction.empty()) { usage(); return 2; }
+    while (inpainted.has_parent_path() && inpainted.filename().empty()) inpainted = inpainted.parent_path(); // trailing '/'
+    if (outDir.empty()) outDir = inpainted.parent_path() / (inpainted.filename().string() + "_second_opinion");
 
     try {
         const auto t0 = std::chrono::steady_clock::now();
@@ -128,6 +136,10 @@ int main(int argc, char** argv)
                       << options.minAlignment << ")\n";
             return 0;
         }
+        std::error_code ec;
+        if (fs::exists(outDir) && fs::equivalent(outDir, inpainted, ec))
+            throw std::runtime_error("--out must not be the surface folder");
+        fs::create_directories(outDir);
         so::Result result;
         cv::Mat_<uint8_t> filled;
         if (!original.empty()) {
@@ -181,8 +193,8 @@ int main(int argc, char** argv)
             std::cout << "WARNING: this trace does not sit on this prediction volume (alignment " << result.alignment
                       << "); every fill is marked \"do not read\".\n";
 
-        if (!cv::imwrite((inpainted / "inpaint_trust.tif").string(), result.trust) ||
-            !cv::imwrite((inpainted / "inpaint_risk.tif").string(), result.riskU8))
+        if (!cv::imwrite((outDir / "inpaint_trust.tif").string(), result.trust) ||
+            !cv::imwrite((outDir / "inpaint_risk.tif").string(), result.riskU8))
             throw std::runtime_error("cannot write the trust images");
         if (!ct.empty()) {
             cv::Mat_<float> driftImage(points.rows, points.cols, -1.0f);
@@ -192,8 +204,8 @@ int main(int argc, char** argv)
                     if (std::isfinite(drift.drift(y, x))) driftImage(y, x) = float(drift.drift(y, x));
                     else if (st != so::DriftNotFilled && !so::driftMeasured(st)) driftImage(y, x) = -2.0f;
                 }
-            if (!cv::imwrite((inpainted / "inpaint_drift.tif").string(), driftImage) ||
-                !cv::imwrite((inpainted / "inpaint_drift_status.tif").string(), drift.status))
+            if (!cv::imwrite((outDir / "inpaint_drift.tif").string(), driftImage) ||
+                !cv::imwrite((outDir / "inpaint_drift_status.tif").string(), drift.status))
                 throw std::runtime_error("cannot write the drift images");
         }
         nlohmann::json report = so::trustReport(result, points, prediction);
@@ -229,9 +241,9 @@ int main(int argc, char** argv)
             }
             full["drift"]["holes"] = holes;
         }
-        writeJson(inpainted / "second_opinion.json", full);
-        meta["inpaint_trust"] = report;
-        writeJson(inpainted / "meta.json", meta);
+        full["surface"] = fs::absolute(inpainted).string();
+        if (!original.empty()) full["original"] = fs::absolute(original).string();
+        writeJson(outDir / "second_opinion.json", full);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::cout << "alignment " << result.alignment << ", " << result.filled << " filled cells: " << result.trusted << " trusted, "
                   << result.check << " check, " << result.doNotRead << " do not read";
@@ -240,7 +252,7 @@ int main(int argc, char** argv)
                       << result.driftThreshold << " vx, " << result.driftTrustedToCheck << " trusted -> check, "
                       << result.driftCheckToDoNotRead << " check -> do not read, " << result.driftNotMeasured
                       << " not measured, " << result.driftNotChecked << " not checked";
-        std::cout << " (" << secs << " s)\n";
+        std::cout << " (" << secs << " s)\nwrote " << outDir.string() << "\n";
     } catch (const std::exception& e) {
         std::cerr << "vc_inpaint_second_opinion: " << e.what() << "\n";
         return 1;

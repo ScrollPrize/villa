@@ -217,10 +217,10 @@ int applyDriftVeto(cv::Mat_<uint8_t>& classes, const cv::Mat_<double>& drift, do
 // drift summary is kept for trustReport.
 void applyDriftVeto(Result& result, const DriftResult& drift, const DriftOptions& options = {});
 
-// The summary a viewer checks the trust map against (as the Python tool writes it into
-// second_opinion.json and the tifxyz meta.json "inpaint_trust"): counts, alignment,
-// thresholds, the prediction volume and a fingerprint of the scored cells (grid size,
-// number of scored cells, sum of their float32 coordinates) of `inpainted`.
+// The summary written to second_opinion.json (as the Python tool writes it): counts,
+// alignment, thresholds, the prediction volume and a fingerprint of the scored cells (grid
+// size, number of scored cells, sum of their float32 coordinates) of `inpainted`, so a reader
+// can tell whether the trust map still belongs to the surface it is shown on.
 nlohmann::json trustReport(const Result& result, const cv::Mat_<cv::Vec3f>& inpainted,
                            const std::string& prediction, const Model& model = {});
 
