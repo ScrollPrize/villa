@@ -69,6 +69,40 @@ def test_s3_bulk_upload_uses_configured_rclone_params(
     assert file_list == "a\nnested/b\n"
 
 
+def test_s3_bulk_upload_file_list_readable_by_child_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    observed: list[tuple[Path, bytes]] = []
+    real_run = subprocess.run
+
+    def child_read_run(command, *, check):
+        file_list = Path(command[command.index("--files-from-raw") + 1])
+        proc = real_run(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib, sys; sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())",
+                str(file_list),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        observed.append((file_list, proc.stdout))
+
+    monkeypatch.setattr("lasagna.manager.open_data.subprocess.run", child_read_run)
+    store = S3ObjectStore("stage")
+    store.put_files("root/inference/run", bundle, ("a", "nested/b"))
+    assert len(observed) == 1
+    file_list_path, raw_bytes = observed[0]
+    assert raw_bytes == b"a\nnested/b\n"
+    assert not file_list_path.exists()
+
+
 def _snapshot_record(path: Path, sha256: str) -> SnapshotRecord:
     return SnapshotRecord(
         backend="fiber3d", run="s1_128_20260801_084232", checkpoint="best.pt",
