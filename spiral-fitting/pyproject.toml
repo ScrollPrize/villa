@@ -15,7 +15,7 @@ dependencies = [
     "libigl>=2.6.3",
     "matplotlib>=3.11.0",
     "networkx>=3.6.1",
-    "numba>=0.67.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "numba>=0.67.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "numcodecs>=0.16.0",
     "numpy>=2.5.0",
     "opencv-python-headless>=4.13.0.92",
@@ -52,13 +52,14 @@ cpu = ["kimimaro[all]>=5.8.1"]
 
 [dependency-groups]
 dev = ["pytest>=9.1.1"]
-# NVIDIA-only GPU backend of extract_surface_tracks.py. Installed by a plain
+# NVIDIA-only GPU backend of extract_surface_tracks.py (Linux x86-64 and aarch64; aarch64
+# tested on DGX Spark, where Kimimaro stays installed as well). Installed by a plain
 # `uv sync` (see default-groups). `--no-group cuda` skips it, but torch still comes from
 # the cu128 index in [tool.uv.sources]; on ROCm use the README recipe ("Creating the Spiral Python environment").
 cuda = [
-    "brook-cu12>=0.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "cucim-cu12>=26.8.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "cupy-cuda12x>=14.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "brook-cu12>=0.1.1; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "cucim-cu12>=26.8.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "cupy-cuda12x>=14.2.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
 [tool.uv]
