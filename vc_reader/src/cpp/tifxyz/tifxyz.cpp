@@ -374,20 +374,20 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
             for (std::int64_t c = 0; c + dc < cols; ++c) n += ok(r, c) && ok(r + dr, c + dc);
         return n;
     };
-    struct Lattice { std::int64_t step = 1; std::size_t reserve = 0; };
+    struct Lattice { std::int64_t step = 1, valid = 0; std::size_t reserve = 0; };
     const auto latticeOf = [&](std::int64_t dr, std::int64_t dc) {
         Lattice l;
         if (rows - dr <= 0 || cols - dc <= 0) return l;
         const std::int64_t pairs = (rows - dr) * (cols - dc);
-        std::int64_t valid = pairs;
+        l.valid = pairs;
         if (options.maxPairs > 0 && pairs > options.maxPairs) {
-            valid = validPairs(dr, dc);
-            if (valid > options.maxPairs)
-                l.step = std::int64_t(std::ceil(std::sqrt(double(valid) / double(options.maxPairs))));
+            l.valid = validPairs(dr, dc);
+            if (l.valid > options.maxPairs)
+                l.step = std::int64_t(std::ceil(std::sqrt(double(l.valid) / double(options.maxPairs))));
         }
         // At most one distance per lattice pair and per valid pair, so the buffer never reallocates.
         const std::int64_t lattice = ((rows - dr + l.step - 1) / l.step) * ((cols - dc + l.step - 1) / l.step);
-        l.reserve = std::size_t(std::min(lattice, valid));
+        l.reserve = std::size_t(std::min(lattice, l.valid));
         return l;
     };
     const unsigned want = options.medians;
@@ -397,27 +397,61 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
     // All distances go into one buffer: those along rows first, then those along columns.
     std::vector<double> d;
     d.reserve(rowLattice.reserve + colLattice.reserve);
-    const auto axis = [&](std::int64_t dr, std::int64_t dc, std::int64_t step) {
+    // 0 for a pair that gives no spacing (coincident or not finite).
+    const auto distance = [&](std::int64_t r, std::int64_t c, std::int64_t dr, std::int64_t dc) {
+        const float* a = at(r, c);
+        const float* b = at(r + dr, c + dc);
+        // Float differences, squares summed in double: the same arithmetic as cv::norm(b - a) on Vec3f, so
+        // callers that used it get identical values.
+        const float x = b[0] - a[0], y = b[1] - a[1], z = b[2] - a[2];
+        double s = 0;
+        s += double(x) * double(x);
+        s += double(y) * double(y);
+        s += double(z) * double(z);
+        const double v = std::sqrt(s);
+        return std::isfinite(v) ? v : 0.0;
+    };
+    // With a step above 1, lattice row k starts at k * step plus an offset in [0, step) that follows the golden
+    // ratio (k * 0.618... mod 1, times step), and lattice column m likewise, independently. A fixed offset (0 on
+    // main) steps over every valid pair when the valid rows or columns repeat with a period that shares a factor
+    // with the step, e.g. rows 1 and 2 of every four at step 2 or 4; the golden-ratio offsets spread the start
+    // rows and columns over every residue of such short periods while keeping one sample per lattice cell, so
+    // the count stays that of the fixed lattice. Integer arithmetic (Fibonacci hashing), so every platform
+    // visits the same pairs.
+    const auto start = [](std::int64_t k, std::int64_t step) {
+        if (step <= 1) return k;
+        const std::uint64_t frac = std::uint64_t(k) * 0x9E3779B97F4A7C15ull;  // 2^64 / golden ratio
+        return k * step + std::int64_t(((frac >> 32) * std::uint64_t(step)) >> 32);
+    };
+    const auto axis = [&](std::int64_t dr, std::int64_t dc, const Lattice& l) {
         if (rows - dr <= 0 || cols - dc <= 0) return;
-        for (std::int64_t r = 0; r + dr < rows; r += step)
-            for (std::int64_t c = 0; c + dc < cols; c += step) {
+        const std::size_t before = d.size();
+        for (std::int64_t k = 0;; ++k) {
+            const std::int64_t r = start(k, l.step);
+            if (r + dr >= rows) break;
+            for (std::int64_t m = 0;; ++m) {
+                const std::int64_t c = start(m, l.step);
+                if (c + dc >= cols) break;
                 if (!ok(r, c) || !ok(r + dr, c + dc)) continue;
-                const float* a = at(r, c);
-                const float* b = at(r + dr, c + dc);
-                // Float differences, squares summed in double: the same arithmetic as cv::norm(b - a) on Vec3f, so
-                // callers that used it get identical values.
-                const float x = b[0] - a[0], y = b[1] - a[1], z = b[2] - a[2];
-                double s = 0;
-                s += double(x) * double(x);
-                s += double(y) * double(y);
-                s += double(z) * double(z);
-                const double v = std::sqrt(s);
-                if (std::isfinite(v) && v > 0) d.push_back(v);
+                if (const double v = distance(r, c, dr, dc); v > 0) d.push_back(v);
+            }
+        }
+        // A lattice that measures nothing falls back to every q-th measurable pair in grid order, no more than
+        // the reserved count, so an axis without a measurement is one that has no measurable pairs at all.
+        if (l.step <= 1 || l.valid <= 0 || d.size() != before) return;
+        const std::int64_t q = (l.valid + std::int64_t(l.reserve) - 1) / std::int64_t(l.reserve);
+        std::int64_t n = 0;
+        for (std::int64_t r = 0; r + dr < rows; ++r)
+            for (std::int64_t c = 0; c + dc < cols; ++c) {
+                if (!ok(r, c) || !ok(r + dr, c + dc)) continue;
+                if (const double v = distance(r, c, dr, dc); v > 0 && n++ % q == 0) d.push_back(v);
             }
     };
-    if (needRows) axis(1, 0, rowLattice.step);
+    if (needRows) axis(1, 0, rowLattice);
     const std::size_t nRows = d.size();
-    if (needCols) axis(0, 1, colLattice.step);
+    if (needCols) axis(0, 1, colLattice);
+    out.rowPairs = std::int64_t(nRows);
+    out.colPairs = std::int64_t(d.size() - nRows);
     // The per-axis medians reorder only their own part, so the median of the whole buffer is unaffected.
     if (want & kSpacingRows) out.rows = median(d.begin(), d.begin() + std::ptrdiff_t(nRows));
     if (want & kSpacingCols) out.cols = median(d.begin() + std::ptrdiff_t(nRows), d.end());
