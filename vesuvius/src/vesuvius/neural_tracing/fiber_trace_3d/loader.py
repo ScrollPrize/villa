@@ -42,6 +42,7 @@ from vesuvius.neural_tracing.fiber_trace_2d.sampling import (
 )
 from vc_reader.reader import ZarrReader
 import vc_reader.transforms as A
+from vc_reader import cuda as vc_cuda
 from vesuvius.neural_tracing.fiber_trace_2d.strip_geometry import (
     control_point_line_index,
 )
@@ -1455,14 +1456,15 @@ def _normalize_image(volume: torch.Tensor, valid_mask: torch.Tensor, mode: str) 
     if mode_l not in {"zscore", "minmax"}:
         raise ValueError(f"unsupported image_normalization {mode!r}")
     device = volume.device
-    if device.type == "mps":
-        # vc_reader runs masked normalization on CPU or CUDA.
+    # vc_reader runs masked normalization on CPU, or on CUDA only when built with it.
+    stage_on_cpu = device.type == "mps" or (device.type == "cuda" and not vc_cuda.is_available())
+    if stage_on_cpu:
         volume = volume.cpu()
         valid = valid.cpu()
     normalized = _MASKED_NORMALIZE[mode_l](
         {"image": volume[None], "valid": valid[None]}, targets=_MASKED_TARGETS
     )["image"][0]
-    return normalized.to(device) if device.type == "mps" else normalized
+    return normalized.to(device) if stage_on_cpu else normalized
 
 def _gaussian_kernel1d(sigma: float, *, device: torch.device) -> torch.Tensor:
     """Retained shared 1D kernel helper for trace-to-control-point smoothing."""
