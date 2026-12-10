@@ -99,6 +99,10 @@ struct WindingFieldOptions {
     double twist = 0;          // weight of the double bending of the sheets: the squared product of a sheet's two bendings
                                // (times the squared slope of the field), from the field's own slope and second derivatives
                                // at each node. Paper bends one way at a place
+    double twistFree = 0;      // > 0: the double bending past which that cost stops growing (limit^2 log(1 + g^2 / limit^2)
+                               // for g^2), as the product of two curvatures in 1 / `spacing`: 1 is a sheet bent to a
+                               // radius of one spacing both ways. Below it the term is as without; a ridge or dome
+                               // that the samples ask for is past it and stays. 0: the cost grows without end
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
     double straight = 0;       // > 0: every node has a direction of its own in the X-Y plane, and this factor on the squared second
                                // derivative of the field along it, on top of the curvature above. The directions are unknowns of

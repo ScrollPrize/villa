@@ -219,6 +219,7 @@ struct SolveOptions {
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
     double change = 0;            // weight of the change of the curvature
     double twist = 0;             // weight of the double bending of the sheets
+    double twistFree = 0;         // > 0: the double bending, of sheets `spacing` apart, past which its cost stops growing
     double straight = 0;          // the factor on the squared second derivative along each node's own direction of the X-Y plane
     double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
     double smooth = 0;            // voxels over which the directions are held alike
@@ -774,25 +775,32 @@ VC_WINDING_FIELD_FN double twistDiagonal(const Net& near, int64_t n, const Bendi
     }
     return 2 * bend.twisted * total;
 }
+// The cost of a double bending g: its square, or with `limit` > 0 limit^2 log(1 + g^2 / limit^2): the square for a
+// small one, and next to no more for one past the limit, which the samples then decide. twistHeld is what of the
+// square a Newton step keeps, with the double bending as it was: that step's cost is never under the true one.
+VC_WINDING_FIELD_FN double twistCost(double g, double limit) { return limit > 0 ? limit * limit * log(1 + g * g / (limit * limit)) : g * g; }
+VC_WINDING_FIELD_FN double twistHeld(double g, double limit) { return limit > 0 ? 1 / (1 + g * g / (limit * limit)) : 1.; }
 // The change of a node's double bending energy over `length` of the step, less what the Newton step's system has of it.
 struct TwistChange {
-    Net near; const double* x; const double* step; double length, twisted;
+    Net near; const double* x; const double* step; double length, twisted, limit;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
         double was[twistNumbers], now[twistNumbers];
         if (!twistAt(near, x, nullptr, 0, n, was)) return 0.;
         const double linear = was[6] + length * twistSum(step, near, n, was);
         const double whole = twistAt(near, x, step, length, n, now) ? now[6] : 0.;
-        return twisted * (whole * whole - linear * linear);
+        return twisted * (twistCost(whole, limit) - twistCost(was[6], limit) - twistHeld(was[6], limit) * (linear * linear - was[6] * was[6]));
     }
 };
 // The numbers of the double bending at a node, from the field as it is.
 struct Twist {
-    Net near; const double* x; float* twist;
+    Net near; const double* x; double limit; float* twist;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         float* of = twist + twistNumbers * n;
         double numbers[twistNumbers];
         const bool has = twistAt(near, x, nullptr, 0, n, numbers);
-        for (int a = 0; a < twistNumbers; ++a) of[a] = has ? float(numbers[a]) : 0;
+        // What the step keeps of the square is on the numbers as its root.
+        const double kept = has ? sqrt(twistHeld(numbers[6], limit)) : 0.;
+        for (int a = 0; a < twistNumbers; ++a) of[a] = has ? float(kept * numbers[a]) : 0;
     }
 };
 // Their squared size, for the mean over the nodes.
@@ -1847,7 +1855,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         }
         for (; outcome.rounds < options.rounds; ++outcome.rounds) {
             if (span > 0 && outcome.rounds) turn(2);
-            if (options.twist > 0) backend.each(actives, all(Twist{near, x.data(), rung.twist.data()}));
+            if (options.twist > 0) backend.each(actives, all(Twist{near, x.data(), options.twistFree * edge * edge * edge * edge, rung.twist.data()}));
             outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
             backend.each(rung.cells, CellSetup{cellSplit.data(), cellStart.data() + 1, cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),
@@ -1915,10 +1923,11 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             for (; halvings < 40; ++halvings, length *= .5) {
                 const double change = -length * (descent - push) + .5 * length * length * curvature +
                                       weight * backend.sum(rimmed, around(BarrierChange{guard, x.data(), step.data(), length, options.reach})) +
-                                      (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), step.data(), length, rung.bend.twisted})) : 0.);
+                                      (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), step.data(), length, rung.bend.twisted, options.twistFree * edge * edge * edge * edge})) : 0.);
                 if (change <= -1e-4 * length * descent) break;
             }
-            if (halvings == 40) break;
+            // No part of the step lowers the energy: solved if next to nothing is left to gain, failed otherwise.
+            if (halvings == 40) { outcome.converged = weight == last && outcome.left <= 10 * options.settle; break; }
             backend.each(free, on(Combine{x.data(), length, step.data(), x.data()}));
             const bool settled = length * descent <= options.settle * reference;
             if (options.progress) options.progress("winding field " + std::to_string(int64_t(since(began))) + " s: " + std::to_string(int64_t(cell)) +

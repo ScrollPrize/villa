@@ -57,10 +57,17 @@ struct WindingSlab {
 WindingSurface cylinderSection(std::span<const double> xyz, const std::function<std::array<double,2>(const Point&)>& relative,
                                const Point& seed, double step, int64_t rowRadius, int64_t columnRadius);
 
+// The weights of a fitted surface's cells: `shape` on what keeps them square (less lets them shear, which a sheet
+// bent two ways at a place needs to be covered), and of their sizes: `soft` on the squared logarithm of a cell's area over the step's,
+// `firm` more on what of it is past that of a cell with sides `band` of the step longer.
+struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1; };
+
 // `start` with its points moved within it until its cells are squares of side `step`, as nearly as the sheet's
 // shape lets them (the least symmetric Dirichlet energy). Its unplaced points are continued from the placed ones.
 // With `field` instead: the points move freely in space, all together, to the least of one energy (Newton steps
-// solved for all points at once): the cells' symmetric Dirichlet energy against squares of side `step`, `pull`
+// solved for all points at once): the cells' cost against squares of side `step` (`cells`: each cell holds its
+// square shape firmly, and its size softly up to `band` of the step and firmly past it, so the surface a place of
+// the sheet needs comes from many cells around, each a little, not from a few stretched ones), `pull`
 // times the squared distance of each point from the level set `level` of the field (in steps: the field's difference
 // to the level there, windings `spacing` apart), `bend` times the squared second differences of the points along
 // the rows and columns (in steps), and `fold` times the folding of the quads beside each other: next to none for a
@@ -72,7 +79,8 @@ WindingSurface cylinderSection(std::span<const double> xyz, const std::function<
 // `device` >= 0: that fit runs on the CUDA device.
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, std::size_t workers,
                                   const WindingField* field = nullptr, double level = 0, double spacing = 0, double pull = 0,
-                                  double bend = 0, double fold = 0, double reach = 0, std::vector<std::uint8_t>* onSheet = nullptr, int device = -1);
+                                  double bend = 0, double fold = 0, double reach = 0, const WindingSurfaceCells& cells = {},
+                                  std::vector<std::uint8_t>* onSheet = nullptr, int device = -1);
 
 // `start` with `factor` points per cell, on the smooth (Catmull-Rom) surface through its points; its holes are
 // closed and its unplaced points continued first.

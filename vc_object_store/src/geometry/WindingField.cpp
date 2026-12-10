@@ -369,6 +369,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         throw std::invalid_argument("invalid winding field options");
     if (!(options.band >= 0) || !(options.bandCells >= 0) || !(options.bandUnder >= 0) || (options.bandUnder > 0 && !(options.band > 0)) || (options.band > 0 && options.bandCells > 0)) throw std::invalid_argument("the winding field band is negative, or given both as a distance and in cells");
     if (!(options.twist >= 0)) throw std::invalid_argument("the weight of the winding field's double bending is negative");
+    if (!(options.twistFree >= 0)) throw std::invalid_argument("the winding field's free double bending is negative");
     if (!(options.bendChange >= 0)) throw std::invalid_argument("the weight of the change of the winding field's curvature is negative");
     if (!(options.straight >= 0) || !(options.straightReach > 0) || !(options.straightSmooth >= 0))
         throw std::invalid_argument("the winding field's straight factor or smoothing is negative, or its reach not positive");
@@ -769,7 +770,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         solve.spacing = options.spacing; solve.bend = options.bend;
         std::copy(options.stiff.begin(), options.stiff.end(), solve.stiff);
         solve.rising = options.risingAxis;
-        solve.twist = options.twist;
+        solve.twist = options.twist; solve.twistFree = options.twistFree;
         solve.change = options.bendChange; solve.straight = options.straight; solve.span = options.straightReach; solve.smooth = options.straightSmooth;
         solve.least = options.minGradient / options.spacing; solve.focus = options.focus; solve.floor = options.barrierFloor; solve.settle = options.settle; solve.reach = options.barrierReach; solve.start = options.barrierStart;
         solve.iterations = options.iterations; solve.progress = options.progress; solve.coarse = options.coarse; solve.rounds = options.rounds; solve.tolerance = options.tolerance;

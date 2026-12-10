@@ -27,6 +27,7 @@ struct SurfaceFit {
     int64_t rows = 0, columns = 0;
     double step = 0, level = 0, spacing = 0, pull = 0, bend = 0;
     double fold = 0, reach = 0;
+    double sizeShape = 1, sizeSoft = .2, sizeFirm = 20, sizeBand = .1;  // the cells' size: see cellCost
     int64_t most = 2000;  // Newton steps
 };
 struct SurfaceFitOutcome { int64_t steps = 0, iterations = 0; double energy = 0; };
@@ -77,10 +78,36 @@ VC_WINDING_FIELD_FN void foldSlope(int64_t rows, int64_t m, int64_t i, double fo
         }
     }
 }
+// The cost of a cell corner with the sides u and v, of a = |u|^2, b = u.v, d = |v|^2 in units of the step and
+// area = a d - b^2 (the squared area), and its first and second derivatives by a, b and d. Two parts. The shape:
+// `shape` times 2 ((a + d) / sqrt(area) - 2), zero for a square corner of any size, without bound where the cell collapses to a
+// line. The size, of t = the logarithm of the area over the step's: soft t^2, and firm (|t| - limit)^2 more past
+// the limit, the area of a cell with sides `band` longer than the step. So a cell keeps its shape but gives in
+// size, cheaply up to the band: the sheet's surface comes from many cells, each a little.
+struct CellWeights { double shape, soft, firm, limit; };
+struct CellCost { double e, a, b, d, aa, ab, ad, bb, bd, dd; };
+VC_WINDING_FIELD_FN CellCost cellCost(double a, double b, double d, double area, CellWeights w) {
+    const double q = sqrt(area), q3 = q * area, q5 = q3 * area, sum = a + d;
+    CellCost c;
+    const double k = 2 * w.shape;
+    c.e = k * (sum / q - 2);
+    c.a = k * (1 / q - .5 * sum * d / q3); c.d = k * (1 / q - .5 * sum * a / q3); c.b = k * sum * b / q3;
+    c.aa = k * (-d / q3 + .75 * sum * d * d / q5); c.dd = k * (-a / q3 + .75 * sum * a * a / q5); c.ad = k * (-sum / q3 + .75 * sum * a * d / q5);
+    c.ab = k * (b / q3 - 1.5 * sum * d * b / q5); c.bd = k * (b / q3 - 1.5 * sum * a * b / q5); c.bb = k * (sum / q3 + 3 * sum * b * b / q5);
+    const double t = .5 * log(area), over = fabs(t) - w.limit, past = over > 0 ? over : 0.;
+    const double first = 2 * w.soft * t + 2 * w.firm * (t > 0 ? past : -past), second = 2 * w.soft + (over > 0 ? 2 * w.firm : 0.);
+    const double ta = .5 * d / area, tb = -b / area, td = .5 * a / area, area2 = area * area;
+    c.e += w.soft * t * t + w.firm * past * past;
+    c.a += first * ta; c.b += first * tb; c.d += first * td;
+    c.aa += second * ta * ta - first * .5 * d * d / area2; c.ab += second * ta * tb + first * d * b / area2;
+    c.ad += second * ta * td + first * (.5 / area - .5 * a * d / area2); c.bb += second * tb * tb - first * (1 / area + 2 * b * b / area2);
+    c.bd += second * tb * td + first * a * b / area2; c.dd += second * td * td - first * .5 * a * a / area2;
+    return c;
+}
 // The cells' and the bending energy of point i of the points x, as its share of the whole, and the whole's slope by it.
 // Both to arrays: summed, a kernel runs many points on one thread.
 struct ShapeSlope {
-    int64_t rows, m; double perStep, bend, fold; const double* x; double* slope; double* share;
+    int64_t rows, m; double perStep, bend, fold; CellWeights cells; const double* x; double* slope; double* share;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         const int64_t r0 = i / m, c0 = i % m;
         double energy = 0, g[3] = {0, 0, 0};
@@ -95,13 +122,12 @@ struct ShapeSlope {
                 const double a = (u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * perStep, b = (u[0]*v[0] + u[1]*v[1] + u[2]*v[2]) * perStep,
                              d = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]) * perStep, area = a * d - b * b;
                 if (!(area > 1e-12)) { energy = HUGE_VAL; continue; }
-                // a + d + (a + d) / area - 4 by u and by v.
-                const double flat = 1 + 1 / area, steep = (a + d) / (area * area);
+                const CellCost cost = cellCost(a, b, d, area, cells);
                 for (int e = 0; e < 3; ++e) {
-                    const double byU = 2 * perStep * ((flat - steep * d) * u[e] + steep * b * v[e]), byV = 2 * perStep * ((flat - steep * a) * v[e] + steep * b * u[e]);
+                    const double byU = 2 * perStep * (cost.a * u[e] + .5 * cost.b * v[e]), byV = 2 * perStep * (cost.d * v[e] + .5 * cost.b * u[e]);
                     g[e] += i == corner ? -byU - byV : i == first ? byU : byV;
                 }
-                if (i == corner) energy += a + d + (a + d) / area - 4;
+                if (i == corner) energy += cost.e;
             }
         }
         // The second differences the point is in: its own and those of the points beside it, along both lines.
@@ -124,12 +150,20 @@ struct ShapeSlope {
         share[i] = energy;
     }
 };
-// The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
-struct PullSlope {
-    Lattice lattice; Places places; const double* values; double level, near, pull, reach; const double* x; double* slope; double* rise; double* share;
+// Whether point i is in the field.
+struct InField {
+    Lattice lattice; Places places; const double* values; const double* x; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         double value, gradient[3];
-        const bool in = sampleField(lattice, places, values, x + 3*i, value, gradient);
+        out[i] = sampleField(lattice, places, values, x + 3*i, value, gradient) ? 1. : 0.;
+    }
+};
+// The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
+struct PullSlope {
+    Lattice lattice; Places places; const double* values; double level, near, pull, reach; const double* pulled; const double* x; double* slope; double* rise; double* share;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        double value, gradient[3];
+        const bool in = pulled[i] > 0 && sampleField(lattice, places, values, x + 3*i, value, gradient);
         const double far = in ? (value - level) * near : 0.;
         // `reach` in steps. What is left of the pull there; the field's slope carries its root, so that the
         // pull's curvature (the slope's products) has it too.
@@ -151,7 +185,7 @@ struct Shortness {
 // The energy's curvature times v at point i: the cells' and the bending part as ShapeSlope's slope
 // changes along v, the pulling part from the field's slope (its own curvature left out), and `damping` of v itself.
 struct Curved {
-    int64_t rows, m; double perStep, bend, fold, nudge; const double* x; const double* rise; const double* v; double stiff, damping; double* out;
+    int64_t rows, m; double perStep, bend, fold, nudge; CellWeights cells; const double* x; const double* rise; const double* v; double stiff, damping; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         const int64_t r0 = i / m, c0 = i % m;
         double g[3] = {0, 0, 0};
@@ -169,12 +203,12 @@ struct Curved {
                              d = (w[0]*w[0] + w[1]*w[1] + w[2]*w[2]) * perStep, area = a * d - b * b;
                 if (!(area > 1e-12)) continue;
                 const double da = 2 * (u[0]*du[0] + u[1]*du[1] + u[2]*du[2]) * perStep, dd = 2 * (w[0]*dw[0] + w[1]*dw[1] + w[2]*dw[2]) * perStep,
-                             db = (u[0]*dw[0] + u[1]*dw[1] + u[2]*dw[2] + w[0]*du[0] + w[1]*du[1] + w[2]*du[2]) * perStep, dArea = da * d + a * dd - 2 * b * db;
-                const double flat = 1 + 1 / area, steep = (a + d) / (area * area), dFlat = -dArea / (area * area),
-                             dSteep = (da + dd) / (area * area) - 2 * (a + d) * dArea / (area * area * area);
+                             db = (u[0]*dw[0] + u[1]*dw[1] + u[2]*dw[2] + w[0]*du[0] + w[1]*du[1] + w[2]*du[2]) * perStep;
+                const CellCost cost = cellCost(a, b, d, area, cells);
+                const double byA = cost.aa * da + cost.ab * db + cost.ad * dd, byB = cost.ab * da + cost.bb * db + cost.bd * dd, byD = cost.ad * da + cost.bd * db + cost.dd * dd;
                 for (int e = 0; e < 3; ++e) {
-                    const double byU = 2 * perStep * ((dFlat - dSteep * d - steep * dd) * u[e] + (flat - steep * d) * du[e] + (dSteep * b + steep * db) * w[e] + steep * b * dw[e]),
-                                 byV = 2 * perStep * ((dFlat - dSteep * a - steep * da) * w[e] + (flat - steep * a) * dw[e] + (dSteep * b + steep * db) * u[e] + steep * b * du[e]);
+                    const double byU = 2 * perStep * (byA * u[e] + cost.a * du[e] + .5 * byB * w[e] + .5 * cost.b * dw[e]),
+                                 byV = 2 * perStep * (byD * w[e] + cost.d * dw[e] + .5 * byB * u[e] + .5 * cost.b * du[e]);
                     g[e] += i == corner ? -byU - byV : i == first ? byU : byV;
                 }
             }
@@ -282,6 +316,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     const Lattice& lattice = field.lattice;
     const int64_t count = fit.rows * fit.columns, numbers = 3 * count;
     const double perStep = 1 / (fit.step * fit.step), near = fit.spacing / fit.step, stiff = 2 * fit.pull * near * near;
+    const CellWeights cells{fit.sizeShape, fit.sizeSoft, fit.sizeFirm, 2 * std::log(1 + fit.sizeBand)};
     const double damping = 1e-3 * 16 * perStep;  // a little of the step itself in the curvature
     const auto values = backend.upload(*field.values);
     const auto block = backend.upload(*field.block), slot = backend.upload(*field.slot);
@@ -295,9 +330,13 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
          trialShape = backend.template array<double>(numbers), trialPull = backend.template array<double>(numbers), trialRise = backend.template array<double>(numbers);
     auto shareShape = backend.template array<double>(count), sharePull = backend.template array<double>(count);
     // The energy at x, its slope's two parts and the field's slope there.
+    // The points the field pulls: those in it at the start. One that came into the field on the way would bring its whole
+    // pull with it at once, a step up in the energy that no line search passes.
+    auto pulled = backend.template array<double>(count);
+    backend.each(count, InField{lattice, places, values.data(), at.data(), pulled.data()});
     const auto energy = [&](const double* x, double* toShape, double* toPull, double* rising) {
-        backend.each(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, fit.fold, x, toShape, shareShape.data()});
-        backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, x, toPull, rising, sharePull.data()});
+        backend.each(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, fit.fold, cells, x, toShape, shareShape.data()});
+        backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, pulled.data(), x, toPull, rising, sharePull.data()});
         return backend.sum(count, Both{shareShape.data(), sharePull.data()});
     };
     const auto inner = [&](const double* a, const double* b) { return backend.sum(numbers, Dot{a, b}); };
@@ -345,7 +384,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
         for (int64_t iteration = 0; iteration < 200 && sharp > .1 * first && sharp > 0; ++iteration, ++outcome.iterations) {
             // The folding's curvature: from the slopes a thousandth of a voxel either way for the point that goes farthest.
             const double going = fit.fold > 0 ? longest(along.data()) : 0.;
-            backend.each(count, Curved{fit.rows, fit.columns, perStep, fit.bend, fit.fold, going > 0 ? 1e-3 / going : 0., at.data(), rise.data(), along.data(), stiff, damping, curved.data()});
+            backend.each(count, Curved{fit.rows, fit.columns, perStep, fit.bend, fit.fold, going > 0 ? 1e-3 / going : 0., cells, at.data(), rise.data(), along.data(), stiff, damping, curved.data()});
             const double bowl = inner(along.data(), curved.data());
             // The energy does not curve up along this direction: the step so far (the first: down the slope).
             if (!(bowl > 0)) { if (!iteration) backend.each(numbers, Copy{along.data(), move.data()}); break; }

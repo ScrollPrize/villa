@@ -31,18 +31,20 @@
 //                  to 128) is solved over it and then over its own seed sheet, spread evenly; that one's seed sheet is
 //                  the base of `field`, the solve in a slab reaching `thick` voxels (default 300) to either side. The
 //                  surface is its seed sheet over the base nodes between the seed sheet's samples
-//   band           optional {stages, levels, cells, border, tolerance, bend_change, twist, pull, bend, fold, reach}:
+//   band           optional {stages, levels, cells, border, tolerance, bend_change, twist, twist_free, pull, bend, fold, reach,
+//                  shape, size_soft, size_firm, size_band}:
 //                  instead of `slab`, the field is solved on the volume's own grid in a band around one surface
 //                  that is carried from coarse to fine: a section of the cylinder around the scroll axis first,
 //                  then, per stage, the field's own sheet. `stages` (default 4) stages, each with half the cell
 //                  of the one before down to `field.cell`, of `levels` (2) levels; the band is `cells` (4) cells
 //                  of each level around the surface, around the cylinder as far as the samples reach and
-//                  `border` (300) voxels. After each stage the surface gets twice the points and is fitted to
+//                  `border` (300) voxels. `twist_free` > 0: the sheets' double bending (WindingFieldOptions::twistFree) past
+//                  which `twist` costs no more, so ridges and domes the samples ask for stay. After each stage the surface gets twice the points and is fitted to
 //                  the field's sheet (vc_object_store/geometry/WindingSlab.hpp, evenWindingSurface): its cells
-//                  square (weight 1), `pull` (0.3) to the sheet, `bend` (1) against bending, `fold` (10) against
-//                  quads folding onto each other; the pull lets go past `reach` (1) cells from the sheet. The
-//                  pull is the least of them: a crease takes its surface from the whole grid, not from quads
-//                  stretched at it. A fitted surface that passes through itself is an error.
+//                  square (weight `shape`, 1), their size held softly (`size_soft` 0.2) up to `size_band` (0.1) of the step longer or
+//                  shorter and firmly (`size_firm` 20) past it, `pull` (0.3) to the sheet, `bend` (1) against bending, `fold` (10) against
+//                  quads folding onto each other; the pull lets go past `reach` (1) cells from the sheet. A
+//                  crease takes its surface from the whole grid, not from quads stretched at it. A fitted surface that passes through itself is an error.
 //   surface        optional {step, relax_sweeps}
 //   render         optional {volume, cache_dir, level}: also writes render.tif, one page per layer
 //                  (image editors show them as layers), at one pixel per voxel of pyramid level
@@ -61,7 +63,13 @@
 //                  "ct", the field's distance from the seed winding, its level sets, the seed's sheet, the H fibers as dots where they
 //                  cross the plane and the V fibers within `profile_slab` voxels of it (default 40)
 //   samples_table  true: also writes samples.txt, a line per sample: x y z, family (0 H, 1 V), its winding from
-//                  the seed's, weight, whether the field reaches it, the field there and its slope per voxel
+//                  the seed's, weight, whether the field reaches it, the field there and its slope per voxel;
+//                  samples_fibers.txt, per sample its fiber's UUID and its index on the fiber (a `fiber` / `sample` seed); and
+//                  surface_field.txt, a line per surface point: x y z, whether the field reaches it, the field there
+//                  its slope per voxel and its gradient; and
+//                  stages/stage_<cell>_{surface_before_fit,surface_after_fit,samples}.txt, the same of each band
+//                  stage's field at its surface before and after the fit and at the samples (x y z, in the field,
+//                  value, gradient)
 //   workers        CPU threads (default 32)
 //   output         directory: surface/ (tifxyz), report.json, render.tif, profile*.tif, and obj/:
 //                  surface.obj (quads) and fibers_{h_seed,h_other,v_plus,v_minus,v_other}.obj
@@ -640,6 +648,7 @@ int run(const std::string& configPath)
             // The terms of the slab's field: the change of the curvature and the double bending of the sheets.
             options.bendChange = bandCfg.value("bend_change", 3e-4);
             options.twist = bandCfg.value("twist", .1);
+            options.twistFree = bandCfg.value("twist_free", 0.);
             options.tolerance = bandCfg.value("tolerance", .1);
             options.start = turn ? &reference : &wide;
             // Around the cylinder the band holds all the samples; around a sheet of the field it is a few cells of each level.
@@ -713,9 +722,28 @@ int run(const std::string& configPath)
                                              std::to_string(made.columns) + "), " + std::to_string(through) + " pairs of triangles through each other; written to " + broken.string());
             };
             if (next >= 0 && next != stage) { reference = vc::geometry::refineWindingSurface(reference, 2); whole(reference, "after its refinement", false); }
-            reference = vc::geometry::evenWindingSurface(reference, stepAfter, workers, &field, 0, fieldOptions.spacing, bandCfg.value("pull", .3), bandCfg.value("bend", 1.), bandCfg.value("fold", 10.), bandCfg.value("reach", 1.) * options.cell, &onSheet, fieldOptions.device);
+            // With `samples_table`: this stage's field at the surface's points before and after the fit and at the samples.
+            const auto fieldAt = [&](const char* name, const std::vector<double>& xyz) {
+                if (!cfg.value("samples_table", false)) return;
+                const std::filesystem::path folder = std::filesystem::path(cfg.at("output").get<std::string>()) / "stages";
+                std::filesystem::create_directories(folder);
+                std::ofstream out(folder / ("stage_" + std::to_string(int(options.cell)) + "_" + name + ".txt"));
+                out.precision(9);
+                for (std::size_t i = 0; 3*i < xyz.size(); ++i) {
+                    double value = 0; Point gradient{};
+                    const bool inside = field.sample({xyz[3*i], xyz[3*i+1], xyz[3*i+2]}, value, gradient);
+                    out << xyz[3*i] << ' ' << xyz[3*i+1] << ' ' << xyz[3*i+2] << ' ' << inside << ' ' << (inside ? value : 0.) << ' ' << (inside ? gradient[0] : 0.) << ' '
+                        << (inside ? gradient[1] : 0.) << ' ' << (inside ? gradient[2] : 0.) << '\n';
+                }
+            };
+            fieldAt("surface_before_fit", reference.xyz);
+            fieldAt("samples", region.xyz);
+            const vc::geometry::WindingSurfaceCells cellDefaults;
+            reference = vc::geometry::evenWindingSurface(reference, stepAfter, workers, &field, 0, fieldOptions.spacing, bandCfg.value("pull", .3), bandCfg.value("bend", 1.), bandCfg.value("fold", 10.), bandCfg.value("reach", 1.) * options.cell,
+                                                           vc::geometry::WindingSurfaceCells{bandCfg.value("shape", cellDefaults.shape), bandCfg.value("size_soft", cellDefaults.soft), bandCfg.value("size_firm", cellDefaults.firm), bandCfg.value("size_band", cellDefaults.band)}, &onSheet, fieldOptions.device);
             std::cerr << "band stage, " << options.cell << "-voxel cell: " << std::count(onSheet.begin(), onSheet.end(), 1) << " of the surface's " << onSheet.size() << " points are on the sheet, "
                       << std::count(reference.valid.begin(), reference.valid.end(), 1) << " in the field" << std::endl;
+            fieldAt("surface_after_fit", reference.xyz);
             whole(reference, "after its fit to the field", true);
             // How even its grid is and how far from the sheet its points are.
             std::vector<double> edges, off;
@@ -1342,6 +1370,22 @@ int run(const std::string& configPath)
     writeOptions.overwrite = true;
     vcr::tifxyz::write(output / "surface", grid, writeOptions);
     if (tabled) std::ofstream(output / "samples.txt") << table.str();
+    if (tabled) {
+        std::ofstream which(output / "samples_fibers.txt");
+        for (std::size_t i = 0; i < samples; ++i)
+            which << vc::objects::fiberGraphUuid(ids[region.fiber[i]]) << ' ' << region.point[i] - offsets[region.fiber[i]] << '\n';
+    }
+    if (tabled) {
+        std::ofstream points(output / "surface_field.txt");
+        points.precision(9);
+        for (std::int64_t n = 0; n < surface.rows * surface.columns; ++n) {
+            double value = 0; Point gradient{};
+            const bool inside = surface.valid[n] && windingAt({surface.xyz[3*n], surface.xyz[3*n+1], surface.xyz[3*n+2]}, value, gradient);
+            points << surface.xyz[3*n] << ' ' << surface.xyz[3*n+1] << ' ' << surface.xyz[3*n+2] << ' ' << inside << ' ' << (inside ? value : 0.) << ' '
+                   << (inside ? std::sqrt(gradient[0]*gradient[0] + gradient[1]*gradient[1] + gradient[2]*gradient[2]) : 0.) << ' '
+                   << (inside ? gradient[0] : 0.) << ' ' << (inside ? gradient[1] : 0.) << ' ' << (inside ? gradient[2] : 0.) << '\n';
+        }
+    }
     std::ofstream(output / "report.json") << report.dump(1) << '\n';
     std::cout << report.dump(1) << '\n';
     // Everything is written for looking at it; the surface is not one to use.

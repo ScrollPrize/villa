@@ -165,7 +165,7 @@ void fieldInABand(int device)
         for (const auto& level : field.levels) require(level.residual <= options.tolerance, "a band level did not converge");
         if (!stage) { surface = refineWindingSurface(surface, 2); step /= 2; }
         std::vector<uint8_t> onSheet;
-        surface = evenWindingSurface(surface, step, 4, &field, 0, pitch, .3, 1, 10, options.cell, &onSheet, device);
+        surface = evenWindingSurface(surface, step, 4, &field, 0, pitch, .3, 1, 10, options.cell, {}, &onSheet, device);
         require(windingSurfaceSelfIntersections(surface, 4) == 0, "the band's surface passes through itself");
         // Where the field is: it does not reach the edge of the surface it is solved around.
         for (int64_t r = 8; r + 8 < surface.rows; ++r) for (int64_t c = 8; c + 8 < surface.columns; ++c) {

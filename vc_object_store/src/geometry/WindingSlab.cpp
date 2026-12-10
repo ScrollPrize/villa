@@ -384,10 +384,10 @@ WindingSurface closed(WindingSurface start)
 }
 
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, size_t workers, const WindingField* field, double level, double spacing, double pull,
-                                  double bend, double fold, double reach, std::vector<uint8_t>* onSheet, int device)
+                                  double bend, double fold, double reach, const WindingSurfaceCells& sizes, std::vector<uint8_t>* onSheet, int device)
 {
     if (!(step > 0) || !workers) throw std::invalid_argument("an even winding surface needs a step and workers");
-    if (field && (!(spacing > 0) || !(pull > 0) || !(bend >= 0) || !(fold >= 0) || !(reach >= 0))) throw std::invalid_argument("a winding surface fitted to a field needs the spacing and the weights");
+    if (field && (!(spacing > 0) || !(pull > 0) || !(bend >= 0) || !(fold >= 0) || !(reach >= 0) || !(sizes.shape > 0) || !(sizes.soft >= 0) || !(sizes.firm >= 0) || !(sizes.band >= 0))) throw std::invalid_argument("a winding surface fitted to a field needs the spacing and the weights");
     // The sheet between and beyond the start points.
     const auto sheet = continued(closed(start));
     const int64_t rows = start.rows, m = start.columns;
@@ -481,6 +481,7 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
         const auto nodes = winding_field::fieldNodes(*field);
         winding_field::SurfaceFit fit;
         fit.rows = rows; fit.columns = m; fit.step = step; fit.level = level; fit.spacing = spacing; fit.pull = pull; fit.bend = bend; fit.fold = fold; fit.reach = reach;
+        fit.sizeShape = sizes.shape; fit.sizeSoft = sizes.soft; fit.sizeFirm = sizes.firm; fit.sizeBand = sizes.band;
         if (device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
             winding_field::fitSurfaceCuda(nodes, fit, xyz, device);
