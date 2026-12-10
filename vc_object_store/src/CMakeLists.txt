@@ -198,9 +198,9 @@ function(vc_object_store_detectors suffix use_openmp)
 endfunction()
 # The copy the native tools, the server and the installed package use.
 vc_object_store_detectors("" ${VC_OBJECT_STORE_DETECTORS_OPENMP})
-# On macOS the Python module must not link OpenMP (see the top-level
+# On macOS and Windows the Python module must not link OpenMP (see the top-level
 # CMakeLists.txt), so when the native copy does, the module gets a serial one.
-if(APPLE AND VC_OBJECT_STORE_BUILD_PYTHON AND VC_OBJECT_STORE_DETECTORS_OPENMP)
+if((APPLE OR WIN32) AND VC_OBJECT_STORE_BUILD_PYTHON AND VC_OBJECT_STORE_DETECTORS_OPENMP)
     vc_object_store_detectors(_serial OFF)
 endif()
 
