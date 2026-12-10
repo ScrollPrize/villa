@@ -84,6 +84,7 @@
 #include <vc_object_store/ParallelFor.hpp>
 
 #include <opencv2/imgproc.hpp>
+#include <vc_object_store/geometry/TriangleDistance.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -875,6 +876,11 @@ int run(const std::string& configPath)
     // step. A surface that the fibers pull and push bends across them, not along. `signed`: across, toward the
     // side of the grid's normal (columns x rows) positive.
     std::vector<double> alongFiber, acrossFiber, acrossSigned;
+    // And how far those samples are from the surface: from the nearest of its triangles (each quad is two, split
+    // from its first point). `sheetOff`: the samples past the surface's edge, which are not measured: their nearest
+    // grid point is on its border, or none is within 6 grid steps.
+    std::vector<double> sheetToSurface;
+    std::int64_t sheetOff = 0;
     {
         const double box = 2 * surfaceOptions.step;
         const auto key = [&](const double* p, int dx, int dy, int dz) {
@@ -883,12 +889,10 @@ int run(const std::string& configPath)
         };
         std::unordered_map<std::int64_t, std::vector<std::int64_t>> boxes;
         for (std::int64_t n = 0; n < surface.rows * surface.columns; ++n) if (surface.valid[n]) boxes[key(&surface.xyz[3*n], 0, 0, 0)].push_back(n);
-        for (std::size_t i = 1; i + 1 < samples; ++i) {
-            if (region.value[i] != 0 || family[region.fiber[i]] != 0) continue;
-            if (region.fiber[i-1] != region.fiber[i] || region.fiber[i+1] != region.fiber[i] || region.point[i-1] + 1 != region.point[i] || region.point[i+1] != region.point[i] + 1) continue;
-            const double* p = &region.xyz[3*i];
-            std::int64_t nearest = -1; double best = surfaceOptions.step * surfaceOptions.step;
-            for (int dz = -1; dz <= 1; ++dz) for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+        // The surface's point nearest to p among those within `reach`, in the boxes up to `ring` from p's.
+        const auto nearestPoint = [&](const double* p, int ring, double reach) {
+            std::int64_t nearest = -1; double best = reach * reach;
+            for (int dz = -ring; dz <= ring; ++dz) for (int dy = -ring; dy <= ring; ++dy) for (int dx = -ring; dx <= ring; ++dx) {
                 const auto found = boxes.find(key(p, dx, dy, dz));
                 if (found == boxes.end()) continue;
                 for (const auto n : found->second) {
@@ -897,6 +901,32 @@ int run(const std::string& configPath)
                     if (d < best) { best = d; nearest = n; }
                 }
             }
+            return nearest;
+        };
+        for (std::size_t i = 0; i < samples; ++i) {
+            if (region.value[i] != 0 || family[region.fiber[i]] != 0 || held[i] || distanceToSeed(i) > halfSize) continue;
+            const double* p = &region.xyz[3*i];
+            std::int64_t nearest = nearestPoint(p, 1, 2 * surfaceOptions.step);
+            if (nearest < 0) nearest = nearestPoint(p, 3, 6 * surfaceOptions.step);
+            const std::int64_t r0 = nearest < 0 ? 0 : nearest / surface.columns, c0 = nearest < 0 ? 0 : nearest % surface.columns;
+            if (nearest < 0 || r0 == 0 || c0 == 0 || r0 + 1 == surface.rows || c0 + 1 == surface.columns) { ++sheetOff; continue; }
+            const auto at = [&](std::int64_t n) { return cv::Vec3d(surface.xyz[3*n], surface.xyz[3*n + 1], surface.xyz[3*n + 2]); };
+            const cv::Vec3d from(p[0], p[1], p[2]);
+            const cv::Vec3d off = from - at(nearest);
+            double least = off.dot(off);
+            for (std::int64_t r = r0 - 1; r <= r0; ++r) for (std::int64_t c = c0 - 1; c <= c0; ++c) {
+                const std::int64_t q = r*surface.columns + c, right = q + 1, below = q + surface.columns, across = below + 1;
+                if (!surface.valid[q] || !surface.valid[right] || !surface.valid[below] || !surface.valid[across]) continue;
+                least = std::min({least, vc::objects::detail::closestPointOnTriangle(from, at(q), at(right), at(across)).distSq,
+                                  vc::objects::detail::closestPointOnTriangle(from, at(q), at(across), at(below)).distSq});
+            }
+            sheetToSurface.push_back(std::sqrt(least));
+        }
+        for (std::size_t i = 1; i + 1 < samples; ++i) {
+            if (region.value[i] != 0 || family[region.fiber[i]] != 0) continue;
+            if (region.fiber[i-1] != region.fiber[i] || region.fiber[i+1] != region.fiber[i] || region.point[i-1] + 1 != region.point[i] || region.point[i+1] != region.point[i] + 1) continue;
+            const double* p = &region.xyz[3*i];
+            const std::int64_t nearest = nearestPoint(p, 1, surfaceOptions.step);
             Forms f;
             if (nearest < 0 || !forms(surface, nearest / surface.columns, nearest % surface.columns, 1, f)) continue;
             double t[3];
@@ -955,8 +985,12 @@ int run(const std::string& configPath)
         {"spacing_voxels", percentiles(spacing)},
         {"wrong_side", wrongSide},
         {"reversed_gradient", {{"samples", measured}, {"reversed", reversed}}},
-        {"seed_sheet_distance_voxels", percentiles(sheetDistance)},
-        {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
+        // The seed sheet's H samples against the surface itself; then the field's own estimate at them (its value by
+        // its slope: too far where the field is flat).
+        {"seed_sheet_distance_voxels", percentiles(sheetToSurface)},
+        {"seed_sheet_within_voxels", {{"5", within(sheetToSurface, 5)}, {"10", within(sheetToSurface, 10)}, {"20", within(sheetToSurface, 20)}, {"35", within(sheetToSurface, 35)}}},
+        {"seed_sheet_samples_past_the_surface_edge", sheetOff},
+        {"seed_sheet_field_estimate_voxels", percentiles(sheetDistance)},
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns},
                      {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}, {"no_slab_base", surface.rejected[3]}}}, {"step", surfaceOptions.step}, {"folded_quads", folded}, {"self_intersecting_triangle_pairs", throughItself},
                      {"edge_length_voxels", percentiles(edges)}, {"off_neighbour_middle_voxels", percentiles(bends)},
