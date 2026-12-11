@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from scipy import ndimage as nd
 from scipy.spatial import cKDTree
 from torch.utils.data import Dataset
@@ -24,7 +25,9 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids impor
     MIN_SHEET_INTERIOR_QUADS,
     SIDE,
     compute_z_cut,
+    draw_sheet_contours_on_ax,
     extract_valid_quads_zyx,
+    rasterize_sheet_slice_masks,
     sample_area_weighted_quad_points,
 )
 
@@ -658,10 +661,19 @@ def build_v9_crop_targets(
                 corridor_48 |= mask_p.reshape(g4, g4, g4)
 
         if corridor_48.any():
-            # Erode by 1 coarse voxel (6-connected) before nearest-upsampling to 192^3
+            # Erode by 1 coarse voxel (6-connected) and smoothly trilinear-upsample to full resolution
+            # with a conservative >= 0.55 threshold (eliminates 4x4x4 stair-stepping without expanding).
             corridor_eroded = nd.binary_erosion(corridor_48, structure=nd.generate_binary_structure(3, 1))
             if corridor_eroded.any():
-                corridor_192 = corridor_eroded.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2)
+                corridor_192 = (
+                    F.interpolate(
+                        torch.from_numpy(corridor_eroded.astype(np.float32))[None, None],
+                        size=(side, side, side),
+                        mode="trilinear",
+                        align_corners=False,
+                    )[0, 0].numpy()
+                    >= 0.55
+                )
                 cav_neg = corridor_192 & (d1_full > CAVITY_MIN_DIST) & (d1_full <= CAVITY_MAX_DIST)
                 code[cav_neg] = 3
                 target_band[cav_neg] = 0
@@ -1220,3 +1232,120 @@ def collate_v9_batch(items: list[dict]) -> dict:
         "low_xyz": low_xyz,
         "val_source": [it["val_source"] for it in items],
     }
+
+
+def save_dataset_target_audit_figure(
+    out_path: Path,
+    item: dict,
+    quads_by_sheet: list[np.ndarray],
+    sheet_wrap_ids: list[int],
+    *,
+    title: str | None = None,
+    z_slice: int | None = None,
+    y_slice: int | None = None,
+) -> None:
+    """Save a crisp 2x3 human-verifiable dataset target audit figure (non-blobby):
+      [0,0] Raw CT ONLY (XY slice) — count wraps directly with your eyes
+      [0,1] Raw CT + continuous thin GT sheet centerlines colored by certified `k` + badges
+      [0,2] Raw CT + smooth translucent `code=3` cavity outline (red) & `code=2` sep (yellow)
+      [1,0] Exact native-quad `target_band` (0..1) + smooth dashed cyan `code=3` outline
+      [1,1] Thin sign-invariant `|target_normal|` RGB (ZYX) on `target_band > 0.33` ribbons
+      [1,2] Orthogonal XZ slice (`Y=y_sl`) + certified `k` badges + smooth `code=3` outline (3D check)
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ct = item["ct"].numpy() if torch.is_tensor(item["ct"]) else np.asarray(item["ct"])
+    tb = item["target_band"].numpy() if torch.is_tensor(item["target_band"]) else np.asarray(item["target_band"])
+    code = item["code"].numpy() if torch.is_tensor(item["code"]) else np.asarray(item["code"])
+    tn = item["target_normal"].numpy() if torch.is_tensor(item["target_normal"]) else np.asarray(item["target_normal"])
+    side = int(ct.shape[0])
+
+    cav_mask = (code == 3) & (ct > 0)
+    if z_slice is None:
+        cav_z = cav_mask.sum(axis=(1, 2))
+        z_sl = int(np.argmax(cav_z)) if int(cav_z.max()) > 50 else side // 2
+    else:
+        z_sl = int(z_slice)
+    if y_slice is None:
+        cav_y = cav_mask.sum(axis=(0, 2))
+        y_sl = int(np.argmax(cav_y)) if int(cav_y.max()) > 50 else side // 2
+    else:
+        y_sl = int(y_slice)
+
+    masks_xy = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=0, slice_idx=z_sl, side=side)
+    masks_xz = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=1, slice_idx=y_sl, side=side)
+
+    vmin, vmax = float(np.percentile(ct, 2)), float(np.percentile(ct, 98))
+    fig, axes = plt.subplots(2, 3, figsize=(20.0, 12.8))
+
+    # [0, 0] Raw untouched CT
+    axes[0, 0].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    axes[0, 0].set_title(f"1. Raw CT ONLY (XY Z={z_sl}) — count wraps with your eyes", fontsize=10)
+    axes[0, 0].axis("off")
+
+    # [0, 1] Raw CT + thin continuous GT sheet curves & certified k badges
+    axes[0, 1].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    draw_sheet_contours_on_ax(axes[0, 1], masks_xy, sheet_wrap_ids, lw=1.6, add_labels=True)
+    axes[0, 1].set_title("2. Target Sheet Winding IDs (solid=certified k, dashed=unc)", fontsize=10)
+    axes[0, 1].axis("off")
+
+    # [0, 2] Raw CT + smooth translucent code=3 cavity outline (red) & code=2 sep (yellow)
+    axes[0, 2].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    c3_xy = ((code[z_sl] == 3) & (ct[z_sl] > 0)).astype(np.float32)
+    c2_xy = (code[z_sl] == 2).astype(np.float32)
+    if c3_xy.any():
+        axes[0, 2].contourf(c3_xy, levels=[0.5, 1.5], colors=[(1.0, 0.12, 0.12, 0.20)])
+        axes[0, 2].contour(c3_xy, levels=[0.5], colors=["red"], linewidths=1.8)
+    if c2_xy.any():
+        axes[0, 2].contour(c2_xy, levels=[0.5], colors=["yellow"], linewidths=1.1)
+    draw_sheet_contours_on_ax(axes[0, 2], masks_xy, sheet_wrap_ids, lw=1.1, add_labels=False)
+    axes[0, 2].set_title(
+        f"3. Raw CT + smooth code=3 cavity ({int(cav_mask.sum()) // 1000}k vox, red) & sep (yel)",
+        fontsize=10,
+    )
+    axes[0, 2].axis("off")
+
+    # [1, 0] Exact native-quad target_band (0..1) + smooth cyan code=3 outline
+    tb_xy = tb[z_sl].astype(np.float32) / 255.0
+    axes[1, 0].imshow(tb_xy, cmap="magma", vmin=0.0, vmax=1.0)
+    if c3_xy.any():
+        axes[1, 0].contour(c3_xy, levels=[0.5], colors=["cyan"], linewidths=1.3, linestyles="dashed")
+    axes[1, 0].set_title("4. Exact native-quad target_band (0..1) + code=3 outline (cyan)", fontsize=10)
+    axes[1, 0].axis("off")
+
+    # [1, 1] Thin sign-invariant |target_normal| RGB (ZYX) only on d1 <= 2.0 ribbons
+    n_rgb = np.abs(np.transpose(tn[:, z_sl].astype(np.float32) / 127.0, (1, 2, 0)))
+    n_rgb = np.clip(n_rgb, 0.0, 1.0)
+    thin_m = tb_xy > 0.33  # d1 < 2.0 vx -> crisp thin sheet ribbon
+    bg_gray = np.clip((ct[z_sl].astype(np.float32) - vmin) / max(vmax - vmin, 1.0), 0.0, 1.0) * 0.35
+    vis_n = np.stack([bg_gray, bg_gray, bg_gray], axis=-1)
+    vis_n[thin_m] = n_rgb[thin_m]
+    axes[1, 1].imshow(vis_n)
+    axes[1, 1].set_title("5. |target_normal| RGB (ZYX) on thin sheet ribbons (d1 < 2 vx)", fontsize=10)
+    axes[1, 1].axis("off")
+
+    # [1, 2] Orthogonal XZ slice (Y=y_sl) with continuous k badges + smooth code=3 outline
+    axes[1, 2].imshow(ct[:, y_sl, :], cmap="gray", vmin=vmin, vmax=vmax)
+    c3_xz = ((code[:, y_sl, :] == 3) & (ct[:, y_sl, :] > 0)).astype(np.float32)
+    if c3_xz.any():
+        axes[1, 2].contourf(c3_xz, levels=[0.5, 1.5], colors=[(1.0, 0.12, 0.12, 0.20)])
+        axes[1, 2].contour(c3_xz, levels=[0.5], colors=["red"], linewidths=1.6)
+    draw_sheet_contours_on_ax(axes[1, 2], masks_xz, sheet_wrap_ids, lw=1.4, add_labels=True)
+    axes[1, 2].set_title(f"6. Orthogonal XZ slice (Y={y_sl}) — 3D winding continuity check", fontsize=10)
+    axes[1, 2].axis("off")
+
+    if title is None:
+        cert_ks = sorted({int(w) for w in sheet_wrap_ids if int(w) >= 0})
+        scr = item.get("scroll", "scroll")
+        low_xyz = item["low_xyz"].tolist() if torch.is_tensor(item["low_xyz"]) else list(item["low_xyz"])
+        title = (
+            f"Dataset Target Audit | {scr} {tuple(low_xyz)} | XY Z={z_sl}, XZ Y={y_sl} | "
+            f"certified k={cert_ks} ({sum(w >= 0 for w in sheet_wrap_ids)}/{len(sheet_wrap_ids)} sheets)"
+        )
+    fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=135)
+    plt.close(fig)

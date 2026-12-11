@@ -804,6 +804,43 @@ def test_tiled_z2_sign_sync_offset_sync_and_umbilicus_branch_cut():
     assert stitched_cut["offset_stats"]["edge_residual_median_abs"] < 1e-4
 
 
+def test_audit_figure_helpers_smoke(tmp_path):
+    """Verify both built-in human-verifiable audit figure helpers render cleanly without errors."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
+        save_certification_diagnostic_figure,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
+        build_v9_crop_targets,
+        save_dataset_target_audit_figure,
+    )
+
+    side = 64
+    ct = np.full((side, side, side), 120, dtype=np.uint8)
+    p0 = _make_plane_patch_record(16.0, 4.0, 60.0, 4.0, 60.0, step=4.0, wrap_id=0)
+    p1 = _make_plane_patch_record(44.0, 4.0, 60.0, 4.0, 60.0, step=4.0, wrap_id=1)
+    built = build_v9_crop_targets(ct, [p0, p1], points_per_sheet=32, rng=np.random.default_rng(1))
+    item = {**built, "ct": ct, "scroll": "Synthetic", "low_xyz": [0, 0, 0]}
+
+    ds_png = tmp_path / "ds_audit.png"
+    save_dataset_target_audit_figure(ds_png, item, [p0["quads_zyx"], p1["quads_zyx"]], [0, 1])
+    assert ds_png.exists() and ds_png.stat().st_size > 1000
+
+    bp = built["target_band"].astype(np.float32) / 255.0
+    pdata = {
+        0: {"pts_zyx": built["sheet_pts_zyx"][0], "quads_local_zyx": p0["quads_zyx"]},
+        1: {"pts_zyx": built["sheet_pts_zyx"][1], "quads_local_zyx": p1["quads_zyx"]},
+    }
+    ray_pts = np.stack([np.linspace(16.0, 44.0, 57), np.full(57, 32.0), np.full(57, 32.0)], axis=-1).astype(np.float32)
+    paths = [{
+        "p_a": 0, "p_b": 1, "c_strict": 1, "c_loose": 1, "length_vx": 28.0, "min_bp": 0.0,
+        "pts_zyx": ray_pts, "bp_profile": np.exp(-0.5 * ((np.linspace(0, 28, 57) - 0) / 1.5) ** 2) + np.exp(-0.5 * ((np.linspace(0, 28, 57) - 28) / 1.5) ** 2),
+    }]
+    cert_png = tmp_path / "cert_audit.png"
+    save_certification_diagnostic_figure(cert_png, ct, bp, pdata, paths, {0: 0, 1: 1}, "Smoke cert")
+    assert cert_png.exists() and cert_png.stat().st_size > 1000
+
+
+
 
 
 

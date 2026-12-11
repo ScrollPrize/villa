@@ -1088,6 +1088,128 @@ def assign_window_wrap_ids(
 # ---------------------------------------------------------------------------
 
 
+def rasterize_sheet_slice_masks(
+    quads_by_sheet: list[np.ndarray],
+    slice_axis: int,
+    slice_idx: int,
+    side: int,
+    *,
+    sub: int = 6,
+    slab_half: float = 0.75,
+) -> list[np.ndarray]:
+    """Rasterize thin 1-voxel-wide continuous 2D sheet masks on slice `slice_axis == slice_idx`
+    directly from native cube-local `(Q, 4, 3)` ZYX quads (for crisp human-verifiable overlays)."""
+    from scipy import ndimage as nd
+
+    t = (np.arange(sub, dtype=np.float32) + 0.5) / float(sub)
+    u, v = (w.ravel()[None, :, None] for w in np.meshgrid(t, t, indexing="ij"))
+    w00 = (1.0 - u) * (1.0 - v)
+    w10 = u * (1.0 - v)
+    w01 = (1.0 - u) * v
+    w11 = u * v
+    if slice_axis == 0:  # XY (rows=Y=1, cols=X=2)
+        ax_r, ax_c = 1, 2
+    elif slice_axis == 1:  # XZ (rows=Z=0, cols=X=2)
+        ax_r, ax_c = 0, 2
+    else:  # YZ (rows=Z=0, cols=Y=1)
+        ax_r, ax_c = 0, 1
+
+    masks: list[np.ndarray] = []
+    for ql in quads_by_sheet:
+        m2d = np.zeros((side, side), dtype=bool)
+        if ql.shape[0] > 0:
+            pts = (ql[:, 0:1] * w00 + ql[:, 1:2] * w10 + ql[:, 2:3] * w01 + ql[:, 3:4] * w11).reshape(-1, 3)
+            in_sl = np.abs(pts[:, slice_axis] - float(slice_idx)) <= float(slab_half)
+            if in_sl.any():
+                ri = np.clip(np.rint(pts[in_sl, ax_r]).astype(np.int32), 0, side - 1)
+                ci = np.clip(np.rint(pts[in_sl, ax_c]).astype(np.int32), 0, side - 1)
+                m2d[ri, ci] = True
+                m2d = nd.binary_closing(m2d, structure=np.ones((3, 3), dtype=bool))
+        masks.append(m2d)
+    return masks
+
+
+def draw_sheet_contours_on_ax(
+    ax,
+    sheet_masks_2d: list[np.ndarray],
+    wrap_ids: list[int],
+    *,
+    lw: float = 1.6,
+    add_labels: bool = True,
+    fontsize: float = 9.0,
+) -> None:
+    """Draw crisp thin continuous sheet curves colored sequentially by certified `k` (`turbo`)
+    with high-contrast `k=...` badges (dashed gray `unc` for `-1`)."""
+    import matplotlib.patheffects as pe
+    import matplotlib.pyplot as plt
+
+    cmap = plt.get_cmap("turbo")
+    cert_ks = sorted({int(w) for w in wrap_ids if int(w) >= 0})
+    k_lo = min(cert_ks) if cert_ks else 0
+    k_hi = max(cert_ks) if cert_ks else 1
+    span = max(k_hi - k_lo, 1)
+
+    for mask2d, wid in zip(sheet_masks_2d, wrap_ids):
+        if not mask2d.any():
+            continue
+        iw = int(wid)
+        if iw >= 0:
+            col = cmap(0.08 + 0.84 * (iw - k_lo) / span)
+            ls = "solid"
+        else:
+            col = (0.85, 0.85, 0.85, 0.85)
+            ls = "dashed"
+        ax.contour(mask2d.astype(np.float32), levels=[0.5], colors=[col], linewidths=lw, linestyles=ls)
+        if add_labels:
+            ys, xs = np.nonzero(mask2d)
+            mid_i = len(ys) // 2
+            lbl = f"k={iw}" if iw >= 0 else "unc"
+            ax.text(
+                float(xs[mid_i]),
+                float(ys[mid_i]),
+                lbl,
+                color="white",
+                fontsize=fontsize,
+                fontweight="bold",
+                ha="center",
+                va="center",
+                path_effects=[pe.withStroke(linewidth=2.4, foreground="black")],
+                bbox=dict(
+                    boxstyle="round,pad=0.14",
+                    facecolor=col if iw >= 0 else "dimgray",
+                    edgecolor="black",
+                    alpha=0.88,
+                    lw=0.6,
+                ),
+            )
+
+
+def _find_hysteresis_peak_indices(
+    profile: np.ndarray, peak_hi: float = 0.55, valley_lo: float = 0.25, trim_steps: int = 4
+) -> list[int]:
+    """Return local-maximum step indices of strictly intermediate wrap peaks along a streamline
+    (excluding the arrival ramp onto target sheet B so `len(peaks) == dk - 1`)."""
+    n = int(profile.shape[0])
+    if n <= 2 * trim_steps + 2:
+        return []
+    in_peak = True
+    peaks: list[int] = []
+    for ti in range(trim_steps, n - trim_steps):
+        val = float(profile[ti])
+        if in_peak:
+            if val < valley_lo:
+                in_peak = False
+        else:
+            if val > peak_hi:
+                in_peak = True
+                hi_t = min(n - trim_steps, ti + 8)
+                pmax = ti + int(np.argmax(profile[ti:hi_t]))
+                # Only keep strictly intermediate peaks (must drop back below 0.40 before reaching target B)
+                if pmax + 2 < n - trim_steps and float(profile[pmax + 1 : n - trim_steps + 1].min()) < 0.40:
+                    peaks.append(pmax)
+    return peaks
+
+
 def save_certification_diagnostic_figure(
     out_path: Path,
     ct_np: np.ndarray,
@@ -1096,84 +1218,128 @@ def save_certification_diagnostic_figure(
     paths: list[dict],
     patch_wrap_ids: dict[int, int],
     title: str,
+    *,
+    z_slice: int | None = None,
 ) -> None:
-    """Save a 2x3 visual audit figure showing CT, AtlasMiniH band_p, ballistic streamlines,
-    certified wrap IDs, and 1D band_p profiles across gaps/cavities."""
+    """Save a crisp 2x3 human-verifiable certification audit figure:
+      [0,0] Raw untouched CT (count wraps directly with your eyes)
+      [0,1] Raw CT + continuous thin GT sheet centerlines colored by certified `k` + high-contrast badges
+      [0,2] Raw CT + representative ballistic streamlines with cyan dots on every counted wrap peak + `dk`
+      [1,0] AtlasMiniH `band_p` + thin GT sheet curves & `k` badges (oracle cross-check)
+      [1,1] 1D `band_p` profile: longest agreed multi-wrap ray with counted peaks & thresholds
+      [1,2] 1D `band_p` profile: deepest cavity-coasting agreed ray (lowest `min_bp`) with thresholds
+    """
     import matplotlib
     matplotlib.use("Agg")
+    import matplotlib.patheffects as pe
     import matplotlib.pyplot as plt
 
-    mid = ct_np.shape[0] // 2
+    side = int(ct_np.shape[0])
+    pids_sorted = sorted(patches_data.keys())
+    wids_sorted = [int(patch_wrap_ids.get(pid, -1)) for pid in pids_sorted]
+
+    # Pick a Z slice maximizing visible certified sheets if not explicitly provided
+    if z_slice is None:
+        best_z, best_cnt = side // 2, -1
+        for zc in range(16, side - 16, 4):
+            cnt = 0
+            for pid, wid in zip(pids_sorted, wids_sorted):
+                if wid < 0:
+                    continue
+                pts = patches_data[pid]["pts_zyx"]
+                if int((np.abs(pts[:, 0] - zc) <= 1.5).sum()) >= 8:
+                    cnt += 1
+            if cnt > best_cnt:
+                best_cnt, best_z = cnt, zc
+        z_sl = best_z
+    else:
+        z_sl = int(z_slice)
+
+    # Build crisp continuous 2D sheet masks from native quads when available, else dense points
+    quads_list = [patches_data[pid].get("quads_local_zyx") for pid in pids_sorted]
+    if all(q is not None for q in quads_list):
+        sheet_masks = rasterize_sheet_slice_masks(quads_list, slice_axis=0, slice_idx=z_sl, side=side)
+    else:
+        from scipy import ndimage as nd
+        sheet_masks = []
+        for pid in pids_sorted:
+            m2d = np.zeros((side, side), dtype=bool)
+            pts = patches_data[pid]["pts_zyx"]
+            m = np.abs(pts[:, 0] - float(z_sl)) <= 1.5
+            if m.any():
+                yi = np.clip(np.rint(pts[m, 1]).astype(np.int32), 0, side - 1)
+                xi = np.clip(np.rint(pts[m, 2]).astype(np.int32), 0, side - 1)
+                m2d[yi, xi] = True
+                m2d = nd.binary_closing(m2d, structure=np.ones((3, 3), dtype=bool))
+            sheet_masks.append(m2d)
+
     vmin, vmax = float(np.percentile(ct_np, 2)), float(np.percentile(ct_np, 98))
-    cmap = plt.get_cmap("tab20")
+    fig, axes = plt.subplots(2, 3, figsize=(20.0, 12.8))
 
-    fig, axes = plt.subplots(2, 3, figsize=(18.0, 11.0))
-
-    # [0, 0] XY CT + GT patches colored by certified wrap_id (gray if uncertified)
-    axes[0, 0].imshow(ct_np[mid], cmap="gray", vmin=vmin, vmax=vmax)
-    for idx_p, pid in enumerate(sorted(patches_data.keys())):
-        pts = patches_data[pid]["pts_zyx"]
-        m = np.abs(pts[:, 0] - mid) <= 1.5
-        if not m.any():
-            continue
-        wid = patch_wrap_ids.get(pid, -1)
-        col = cmap(wid % 20) if wid >= 0 else "gray"
-        axes[0, 0].scatter(pts[m, 2], pts[m, 1], s=4.0, color=col, alpha=0.9, linewidths=0)
-        cx, cy = float(np.median(pts[m, 2])), float(np.median(pts[m, 1]))
-        lbl = f"k={wid}" if wid >= 0 else "uncert"
-        axes[0, 0].text(cx, cy, lbl, color="yellow" if wid >= 0 else "white", fontsize=8, fontweight="bold")
-    axes[0, 0].set_title(f"XY CT (Z={mid}) + GT patches & certified k", fontsize=10)
+    # [0, 0] Untouched Raw CT
+    axes[0, 0].imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    axes[0, 0].set_title(f"1. Raw CT ONLY (Z={z_sl}) — count wraps with your eyes", fontsize=10)
     axes[0, 0].axis("off")
 
-    # [0, 1] AtlasMiniH band_p + traced ballistic streamlines near Z=mid
-    axes[0, 1].imshow(band_p[mid], cmap="inferno", vmin=0.0, vmax=1.0)
-    n_plotted = 0
-    for tr in paths:
-        pts = tr["pts_zyx"]
-        if abs(float(pts[0, 0]) - mid) > 8.0:
-            continue
-        agree = (tr["c_strict"] == tr["c_loose"]) and tr["c_strict"] >= 1
-        col = "lime" if agree else "orange"
-        axes[0, 1].plot(pts[:, 2], pts[:, 1], color=col, linewidth=0.9, alpha=0.75)
-        n_plotted += 1
-        if n_plotted >= 80:
-            break
-    axes[0, 1].set_title(f"AtlasMiniH band_p + ballistic rays (green=agree, orange=abstain)", fontsize=10)
+    # [0, 1] Raw CT + crisp continuous GT sheet centerlines colored by certified k
+    axes[0, 1].imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    draw_sheet_contours_on_ax(axes[0, 1], sheet_masks, wids_sorted, lw=1.6, add_labels=True)
+    axes[0, 1].set_title("2. Certified Winding IDs (solid=certified k, dashed=unc)", fontsize=10)
     axes[0, 1].axis("off")
 
-    # [0, 2] XZ slice + patches + rays near Y=mid
-    axes[0, 2].imshow(ct_np[:, mid, :], cmap="gray", vmin=vmin, vmax=vmax)
-    for pid in sorted(patches_data.keys()):
-        pts = patches_data[pid]["pts_zyx"]
-        m = np.abs(pts[:, 1] - mid) <= 1.5
-        if not m.any():
-            continue
-        wid = patch_wrap_ids.get(pid, -1)
-        col = cmap(wid % 20) if wid >= 0 else "gray"
-        axes[0, 2].scatter(pts[m, 2], pts[m, 0], s=4.0, color=col, alpha=0.9, linewidths=0)
-    n_plotted = 0
-    for tr in paths:
-        pts = tr["pts_zyx"]
-        if abs(float(pts[0, 1]) - mid) > 8.0:
-            continue
-        agree = (tr["c_strict"] == tr["c_loose"]) and tr["c_strict"] >= 1
-        axes[0, 2].plot(pts[:, 2], pts[:, 0], color=("lime" if agree else "orange"), linewidth=0.8, alpha=0.65)
-        n_plotted += 1
-        if n_plotted >= 60:
+    # [0, 2] Raw CT + clean representative rays (1 per distinct certified pair) with cyan peak dots
+    axes[0, 2].imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    draw_sheet_contours_on_ax(axes[0, 2], sheet_masks, wids_sorted, lw=1.0, add_labels=False)
+    cert_rays = [
+        r for r in paths
+        if r["c_strict"] == r["c_loose"] and r["c_strict"] >= 1
+        and r["p_a"] in patch_wrap_ids and r["p_b"] in patch_wrap_ids
+        and abs(float(r["pts_zyx"][0, 0]) - z_sl) <= 8.0
+        and abs(float(r["pts_zyx"][-1, 0]) - z_sl) <= 8.0
+    ]
+    shown_rays: list[dict] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    for r in sorted(cert_rays, key=lambda x: abs(float(x["pts_zyx"][:, 0].mean()) - z_sl)):
+        pk = (min(r["p_a"], r["p_b"]), max(r["p_a"], r["p_b"]))
+        if pk not in seen_pairs:
+            seen_pairs.add(pk)
+            shown_rays.append(r)
+        if len(shown_rays) >= 6:
             break
-    axes[0, 2].set_title(f"XZ CT (Y={mid}) + patches & ballistic rays", fontsize=10)
+    for r in shown_rays:
+        pts = r["pts_zyx"]
+        prof = r["bp_profile"]
+        axes[0, 2].plot(pts[:, 2], pts[:, 1], color="lime", linewidth=2.0, alpha=0.92)
+        for tmax in _find_hysteresis_peak_indices(prof):
+            axes[0, 2].scatter(pts[tmax, 2], pts[tmax, 1], s=42, color="cyan", edgecolors="black", zorder=8)
+        mid_p = pts[len(pts) // 2]
+        ka, kb = patch_wrap_ids[r["p_a"]], patch_wrap_ids[r["p_b"]]
+        axes[0, 2].text(
+            float(mid_p[2]),
+            float(mid_p[1]),
+            f"dk={r['c_strict']} (|{kb}-{ka}|)",
+            color="yellow",
+            fontsize=8.5,
+            fontweight="bold",
+            path_effects=[pe.withStroke(linewidth=2.4, foreground="black")],
+        )
+    axes[0, 2].set_title(f"3. Ballistic Rays + Counted Peaks ({len(shown_rays)} cert pairs)", fontsize=10)
     axes[0, 2].axis("off")
 
-    # Row 1: 3 representative 1D band_p profiles (longest agreed, cavity/low-min_bp agreed, and any abstained)
+    # [1, 0] AtlasMiniH band_p + GT curves (oracle cross-check)
+    axes[1, 0].imshow(band_p[z_sl], cmap="inferno", vmin=0.0, vmax=1.0)
+    draw_sheet_contours_on_ax(axes[1, 0], sheet_masks, wids_sorted, lw=1.2, add_labels=True)
+    axes[1, 0].set_title("4. AtlasMiniH band_p + GT curves (oracle check)", fontsize=10)
+    axes[1, 0].axis("off")
+
+    # [1, 1] & [1, 2]: Two clean 1D band_p profiles (longest multi-wrap agreed & deepest cavity agreed)
     agreed = [p for p in paths if p["c_strict"] == p["c_loose"] and p["c_strict"] >= 1]
-    disagreed = [p for p in paths if not (p["c_strict"] == p["c_loose"] and p["c_strict"] >= 1)]
     examples: list[tuple[str, dict | None]] = [
-        ("Agreed ray (multi-wrap / longest)", max(agreed, key=lambda x: (x["c_strict"], x["length_vx"])) if agreed else None),
-        ("Agreed ray (lowest min band_p / cavity)", min(agreed, key=lambda x: (x["min_bp"], -x["length_vx"])) if agreed else None),
-        ("Abstained / disagreed ray", max(disagreed, key=lambda x: x["length_vx"]) if disagreed else None),
+        ("5. Longest agreed multi-wrap ray", max(agreed, key=lambda x: (x["c_strict"], x["length_vx"])) if agreed else None),
+        ("6. Deepest cavity-coasting agreed ray", min(agreed, key=lambda x: (x["min_bp"], -x["length_vx"])) if agreed else None),
     ]
     for ci, (etitle, ex) in enumerate(examples):
-        ax = axes[1, ci]
+        ax = axes[1, ci + 1]
         if ex is None:
             ax.text(0.5, 0.5, "None in this cube", ha="center", va="center")
             ax.set_title(etitle, fontsize=10)
@@ -1181,27 +1347,33 @@ def save_certification_diagnostic_figure(
             continue
         prof = ex["bp_profile"]
         xs = np.arange(len(prof)) * 0.5
-        ax.plot(xs, prof, color="navy", linewidth=1.6)
+        ax.plot(xs, prof, color="navy", linewidth=1.8)
+        pk_idx = _find_hysteresis_peak_indices(prof)
+        if pk_idx:
+            ax.scatter(xs[pk_idx], prof[pk_idx], s=48, color="cyan", edgecolors="black", zorder=6, label="counted peaks")
         ax.axhline(0.60, color="green", linestyle="--", linewidth=0.9, label="strict hi=0.60")
         ax.axhline(0.20, color="green", linestyle=":", linewidth=0.9, label="strict lo=0.20")
         ax.axhline(0.50, color="orange", linestyle="--", linewidth=0.9, label="loose hi=0.50")
         ax.axhline(0.35, color="orange", linestyle=":", linewidth=0.9, label="loose lo=0.35")
         ax.axhline(0.25, color="red", linestyle="-.", linewidth=0.8, label="coast <0.25")
-        ax.set_ylim(-0.02, 1.04)
+        ax.set_ylim(-0.02, 1.05)
         ax.set_xlabel("Arc length (vx)")
         ax.set_ylabel("AtlasMiniH band_p")
+        ka = patch_wrap_ids.get(ex["p_a"], -1)
+        kb = patch_wrap_ids.get(ex["p_b"], -1)
+        k_str = f" (k={ka}->k={kb})" if (ka >= 0 and kb >= 0) else ""
         ax.set_title(
-            f"{etitle}\np{ex['p_a']}->p{ex['p_b']} len={ex['length_vx']:.1f}vx "
-            f"strict={ex['c_strict']} loose={ex['c_loose']} min_bp={ex['min_bp']:.2f}",
-            fontsize=9,
+            f"{etitle}{k_str}\np{ex['p_a']}->p{ex['p_b']} len={ex['length_vx']:.1f}vx "
+            f"dk={ex['c_strict']} (strict==loose) min_bp={ex['min_bp']:.2f}",
+            fontsize=9.5,
         )
         if ci == 0:
-            ax.legend(fontsize=7, loc="lower right")
+            ax.legend(fontsize=7.5, loc="lower right")
 
     fig.suptitle(title, fontsize=12)
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=125)
+    fig.savefig(out_path, dpi=135)
     plt.close(fig)
 
 
@@ -1266,6 +1438,7 @@ def _build_cube_patches_data(
             "normals_zyx": nrms_dense,
             "seed_pts": seed_pts,
             "seed_nrms": seed_nrms,
+            "quads_local_zyx": q_local.astype(np.float32),
         }
     return out
 
@@ -1500,21 +1673,22 @@ def run_certification(args: argparse.Namespace) -> None:
                 "patches": sorted(it["patches_data"].keys()),
             })
             if want_vis and len(obs) >= 16:
-                # Solve local cube graph preview for visual inspection
+                # Solve local cube graph preview and only save figures with >= 2 certified wraps!
                 local_assign, local_diag = solve_scroll_patch_graph(obs, min_rays=12, min_consensus=0.85)
                 local_wids = {p: k for p, (_cid, _o, k) in local_assign.items()}
-                lx, ly, lz = it["low_xyz"]
-                save_certification_diagnostic_figure(
-                    vis_dir / f"cert_cube{vis_done:02d}_{it['scroll']}_z{lz}.png",
-                    ct_np,
-                    band_p_b[bi],
-                    it["patches_data"],
-                    paths,
-                    local_wids,
-                    f"Step 2.3 Ballistic Cert | {sk} {it['scroll']} ({lx},{ly},{lz}) | "
-                    f"rays={len(obs)} cert_edges={local_diag['n_final_edges']} cert_patches={len(local_wids)}/{len(it['patches_data'])}",
-                )
-                vis_done += 1
+                if len(set(local_wids.values())) >= 2:
+                    lx, ly, lz = it["low_xyz"]
+                    save_certification_diagnostic_figure(
+                        vis_dir / f"cert_cube{vis_done:02d}_{it['scroll']}_z{lz}.png",
+                        ct_np,
+                        band_p_b[bi],
+                        it["patches_data"],
+                        paths,
+                        local_wids,
+                        f"Step 2.3 Ballistic Cert | {sk} {it['scroll']} ({lx},{ly},{lz}) | "
+                        f"rays={len(obs)} cert_edges={local_diag['n_final_edges']} cert_patches={len(local_wids)}/{len(it['patches_data'])}",
+                    )
+                    vis_done += 1
             n_done += 1
 
         if n_done % 200 < len(batch):

@@ -266,14 +266,19 @@ def save_v9_val_figure(
     axes[2, 1].set_title(f"delta_phi_96 (rms={float(np.sqrt(np.mean(dp96_np**2))):.3f})", fontsize=9)
     axes[2, 1].axis("off")
 
-    rgb_c = np.stack([np.clip((ct_np[mid] - vmin) / max(vmax - vmin, 1.0), 0.0, 1.0)] * 3, axis=-1)
+    axes[2, 2].imshow(ct_np[mid], cmap="gray", vmin=vmin, vmax=vmax)
     c_sl = code_np[mid]
-    rgb_c[c_sl == 1] = 0.4 * rgb_c[c_sl == 1] + 0.6 * np.array([0.0, 1.0, 0.2])
-    rgb_c[c_sl == 2] = 0.3 * rgb_c[c_sl == 2] + 0.7 * np.array([1.0, 1.0, 0.0])
-    rgb_c[(c_sl == 3) & (ct_np[mid] > 0)] = 0.35 * rgb_c[(c_sl == 3) & (ct_np[mid] > 0)] + 0.65 * np.array([1.0, 0.15, 0.15])
-    rgb_c[(c_sl == 3) & (ct_np[mid] == 0)] = np.array([0.0, 0.7, 0.9])
-    axes[2, 2].imshow(rgb_c)
-    axes[2, 2].set_title("GT code (1=grn, 2=yel, 3_cav=red)", fontsize=9)
+    c3_cav = ((c_sl == 3) & (ct_np[mid] > 0)).astype(np.float32)
+    c2_sep = (c_sl == 2).astype(np.float32)
+    c1_bnd = (c_sl == 1).astype(np.float32)
+    if c3_cav.any():
+        axes[2, 2].contourf(c3_cav, levels=[0.5, 1.5], colors=[(1.0, 0.12, 0.12, 0.22)])
+        axes[2, 2].contour(c3_cav, levels=[0.5], colors=["red"], linewidths=1.5)
+    if c2_sep.any():
+        axes[2, 2].contour(c2_sep, levels=[0.5], colors=["yellow"], linewidths=1.1)
+    if c1_bnd.any():
+        axes[2, 2].contour(c1_bnd, levels=[0.5], colors=["lime"], linewidths=0.9)
+    axes[2, 2].set_title("GT code outlines (1=grn, 2=yel, 3_cav=red)", fontsize=9)
     axes[2, 2].axis("off")
 
     gz, gy, gx = np.gradient(phi_al_np)
