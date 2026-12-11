@@ -315,10 +315,10 @@ service runs: a `ct_volume`, `normal_x_volume`/`normal_y_volume` or
 client-local path fails the request as an unreadable source; nothing is
 uploaded). The strip cache is the service's own
 (`vc_object_server --strip-cache`), and a request naming a `cache_directory`
-is refused. The reply comes when the detection is done, so two timeouts are
-set together: the service's `--request-deadline` and the client's link
-timeout (`HostedStoreOptions::linkTimeoutS`, Python `link_timeout_s`; both
-default to 300 s) must exceed the longest link. A client that gives up
+is refused. The reply comes when the detection is done, so the client's
+link timeout (`HostedStoreOptions::linkTimeoutS`, Python `link_timeout_s`;
+default 300 s) must exceed the longest link; the service applies no
+deadline while it works on the request. A client that gives up
 earlier retries with the same request UUID; the service keeps every link
 request in flight by its UUID, so the retry waits for the detection already
 running (or replays its receipt) instead of starting another, and a
