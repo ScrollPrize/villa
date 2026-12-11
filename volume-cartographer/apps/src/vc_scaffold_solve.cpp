@@ -238,7 +238,7 @@ ScaffoldMeasuredOptions measuredOptionsFrom(const Json& cfg)
     options.perpendicularOffset = section.value("perpendicular_offset", options.perpendicularOffset);
     options.windingScale = section.value("winding_scale", options.windingScale);
     options.enclosures = section.value("enclosures", options.enclosures);
-    // calibration: {"v_outside": {"scale": s, "offset": o}, "h_outside": {...}}.
+    // calibration: {"v_outside": {"scale": s, "offset": o}, "h_outside": {...}, "farther_only": false}.
     const auto calibration = section.value("calibration", Json::object());
     const auto calibrationOf = [&](const char* name, vc::geometry::WindingDistanceCalibration& into) {
         const auto entry = calibration.value(name, Json::object());
@@ -247,6 +247,7 @@ ScaffoldMeasuredOptions measuredOptionsFrom(const Json& cfg)
     };
     calibrationOf("v_outside", options.calibrationVOutside);
     calibrationOf("h_outside", options.calibrationHOutside);
+    options.calibrateFartherOnly = calibration.value("farther_only", options.calibrateFartherOnly);
     options.fartherApartFactor = section.value("farther_apart_factor", options.fartherApartFactor);
     // step_cost_table: a JSON file {bin_width, bins, step_min, steps, weights} (WindingStepCostTable).
     if (section.contains("step_cost_table")) {

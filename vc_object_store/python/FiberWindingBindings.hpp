@@ -269,7 +269,7 @@ void bindFiberWinding(nb::module_& module){
             std::optional<WindingF64> crossingAlternative,std::optional<WindingFlag> farther,
             double scale,double offset,double parallelWeight,double perpendicularWeight,
             double dotWeightPower,bool dampByWindingDistance,double signWeight,bool enclosures,bool eventTargets,
-            std::array<double,4> calibration,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
+            std::array<double,4> calibration,bool calibrateFartherOnly,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
             size_t constraintBatch,size_t readBatch,size_t workers,bool progress){
             if(normalA.shape(1)!=3||normalB.shape(1)!=3||connector.shape(1)!=3)
                 throw std::invalid_argument("winding graph normals require XYZ triples");
@@ -295,7 +295,7 @@ void bindFiberWinding(nb::module_& module){
             options.signWeight=signWeight;options.enclosures=enclosures;
             options.constraintBatch=constraintBatch;options.readBatch=readBatch;options.workers=workers;
             options.eventTargets=eventTargets;
-            options.calibrationVOutside={calibration[0],calibration[1]};options.calibrationHOutside={calibration[2],calibration[3]};
+            options.calibrationVOutside={calibration[0],calibration[1]};options.calibrationHOutside={calibration[2],calibration[3]};options.calibrateFartherOnly=calibrateFartherOnly;
             if(!(fartherApartFactor>0)||fartherApartFactor>1)throw std::invalid_argument("farther_apart_factor must be in (0, 1]");
             if(fartherApartFactor<1&&!(signWeight>0))throw std::invalid_argument("farther_apart_factor needs a sign weight");
             options.fartherApartFactor=fartherApartFactor;
@@ -367,7 +367,7 @@ void bindFiberWinding(nb::module_& module){
           "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),"farther"_a=nb::none(),
           "lasagna_winding_scale"_a=1.,"perpendicular_offset"_a=.5,"parallel_weight"_a=1.,"perpendicular_weight"_a=1.,
           "dot_weight_power"_a=0.,"damp_by_winding_distance"_a=false,"sign_weight"_a=0.,
-          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)
+          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"calibrate_farther_only"_a=false,"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)
         .def("surface_winding_arcs",[](const PyPackedWindingGeometry& self,WindingI64 rows,WindingI64 columns,
             nb::ndarray<const float,nb::ndim<1>,nb::c_contig,nb::device::cpu> points,
             nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> valid,

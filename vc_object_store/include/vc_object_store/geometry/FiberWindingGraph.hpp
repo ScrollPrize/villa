@@ -71,6 +71,9 @@ struct WindingConstraintOptions {
     // and the H fiber outside the V fiber. A crossing whose normals state no
     // order has no class and keeps its measurement.
     WindingDistanceCalibration calibrationVOutside,calibrationHOutside;
+    // Calibrate only the crossings classed "farther" (WindingEvent::farther): in a classifier solve the
+    // measured separations they keep, not the classifier's own distances of the other classes.
+    bool calibrateFartherOnly=false;
     // Experiment: a measured separation as mostly a lower bound. Placing the
     // two fibers of a signed perpendicular crossing farther apart than
     // measured costs this share of the crossing's weight, placing them closer
@@ -331,7 +334,7 @@ inline WindingEventConstraints windingEventConstraints(const PackedFiberGeometry
                 *(options.dampByWindingDistance?fiberCrossingDistanceFactor(event.distance):1.);
     out.weight=(event.parallel?options.parallelWeight:options.perpendicularWeight)*out.evidence;
     event.weight=out.weight;
-    if(!event.parallel&&std::isfinite(event.distance)){
+    if(!event.parallel&&std::isfinite(event.distance)&&(!options.calibrateFartherOnly||event.farther)){
         const int order=int(fiberSignedOrder(event.connector,
             Point{event.normalA[0]*double(event.signA),event.normalA[1]*double(event.signA),event.normalA[2]*double(event.signA)},
             Point{event.normalB[0]*double(event.signB),event.normalB[1]*double(event.signB),event.normalB[2]*double(event.signB)}));

@@ -509,6 +509,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
             damp_by_winding_distance=settings['winding_distance_weight']=='inverse_square',
             sign_weight=weights['sign'],enclosures=weights['enclosure']>0,
             calibration=[float(config.get('distance_calibration',{}).get(c,{}).get(k,d)) for c in ('v_outside','h_outside') for k,d in (('scale',1.),('offset',0.))],
+            calibrate_farther_only=bool(config.get('distance_calibration',{}).get('farther_only',False)),
             farther_apart_factor=float(config.get('farther_apart_factor',1.)),
             **_step_cost_table(config),
             constraint_batch=int(config.get('constraint_batch',500000)),

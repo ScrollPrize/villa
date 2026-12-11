@@ -253,6 +253,7 @@ struct ScaffoldMeasuredOptions {
     std::shared_ptr<const geometry::WindingStepCostTable> stepCosts;
     // Experiment: scale and offset of the measured separation per class.
     geometry::WindingDistanceCalibration calibrationVOutside, calibrationHOutside;
+    bool calibrateFartherOnly = false;  // geometry::WindingConstraintOptions::calibrateFartherOnly
     // Experiment: WindingConstraintOptions::fartherApartFactor; under Split only.
     double fartherApartFactor = 1.0;
     ScaffoldSeparationMode separations = ScaffoldSeparationMode::Split;

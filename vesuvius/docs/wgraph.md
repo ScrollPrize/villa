@@ -135,6 +135,15 @@ or a winding classifier's. Every stage and input that uses a distance follows th
   beyond the adjacent one on its side, i.e. from the H fiber V outside at least 2, V inside at least 3, parallel
   at least 2 (`minimumStep`; the override's `farther` column, or `predicted == 2` of a classifier result).
   Crossings the classifier does not classify (anchors too close) get no distance and a plain sign constraint.
+- `distance_calibration` (`{"v_outside": {"scale", "offset"}, "h_outside": {...}, "farther_only": false}`): a
+  measured perpendicular separation d is read as scale * d + offset (never below 0) per signed class, before it
+  becomes a step; the evidence damping keeps d. With `farther_only` only the crossings classed "farther" are
+  calibrated (their measured distance), not the classifier's own distances. The same keys are the scaffold
+  solve's `constraints.calibration`. PHercParis4 (2026-12-11, 1,800 crossings balanced over true step 0-5 and
+  head, robust fit against a classifier-only free solve): Lasagna fitted on far crossings only (true step >= 2)
+  is v_outside 0.739 d + 1.340, h_outside 0.702 d + 1.316, and reads 40 % of held-out far steps right (raw: 36 %);
+  fitted on all steps it is 1.053 d + 0.054 / 1.053 d - 0.186 (an H-to-V gap of about 0.38 turns instead of 0.5)
+  and gains nothing overall. A far-only calibration is valid on far crossings only (0 % right at step 0).
 - Measured distances are in turns: a perpendicular separation includes the half turn between the families
   (direct about 0.5), a parallel one does not (same about 0); the assembly takes the half turn off perpendicular
   ones only (`integerTarget`). The classifier's distances follow the same convention.

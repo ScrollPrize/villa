@@ -272,3 +272,18 @@ def test_farther_floors_the_measured_separation_at_its_class():
     # And always away from the other fiber: the same direction as the plain target lies from the measured one.
     direction=np.sign(farther_target-unclamped)
     assert np.all(direction[np.abs(moved)>0]*moved[np.abs(moved)>0]>0)
+
+
+def test_farther_only_calibration_leaves_the_other_rows_as_stated():
+    """With calibrate_farther_only a calibration moves only the rows classed "farther"; without it, every signed
+    perpendicular row."""
+    paths,native,data,mapping,family,signs=fixture()
+    arguments=(data.i,data.j,mapping,family,signs,data.arc_a,data.arc_b,data.distance,data.parallel,
+               data.normal_a,data.normal_b,data.connector,data.valid_a,data.valid_b,data.valid_connector)
+    farther=np.zeros(len(data.i),bool);farther[::3]=True
+    run=lambda **kw:native.prepare_winding_graph(*arguments,workers=1,event_targets=True,farther=farther,**kw)
+    at=lambda r:dict(zip(np.asarray(r['event_row']).tolist(),np.asarray(r['event_target']).tolist()))
+    plain=at(run());shifted=at(run(calibration=(1.,3.,1.,3.),calibrate_farther_only=True));every=at(run(calibration=(1.,3.,1.,3.)))
+    changed=[r for r in plain if plain[r]!=shifted[r]]
+    assert changed and all(farther[r] for r in changed)
+    assert len([r for r in plain if plain[r]!=every[r]])>len(changed)

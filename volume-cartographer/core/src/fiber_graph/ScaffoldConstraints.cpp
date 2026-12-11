@@ -728,6 +728,7 @@ geometry::WindingConstraintOptions sharedConstraintOptions(const ScaffoldMeasure
     shared.fartherApartFactor = options.separations == ScaffoldSeparationMode::Split ? options.fartherApartFactor : 1.0;
     shared.calibrationVOutside = options.calibrationVOutside;
     shared.calibrationHOutside = options.calibrationHOutside;
+    shared.calibrateFartherOnly = options.calibrateFartherOnly;
     shared.enclosures = options.enclosures && options.enclosureWeight > 0;
     // The crossing's evidence, exactly as the sign stage weights it.
     shared.dotWeightPower = options.crossingConfidence ? options.confidence.dotWeightPower : 0.;
