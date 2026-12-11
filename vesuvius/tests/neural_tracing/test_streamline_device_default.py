@@ -109,3 +109,87 @@ def test_amp_disabled_stays_fp32_on_mps():
     with torch.inference_mode():
         out = streamline._run_model_once(model, x, False, torch.float16)["velocity_dir"]
     assert out.dtype == torch.float32
+
+
+def _spy_compile(monkeypatch):
+    calls = []
+
+    def fake_compile(model):
+        calls.append(model)
+        return model
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    return calls
+
+
+@pytest.mark.parametrize("compile_model", [True, False])
+def test_mps_swaps_conv3d_and_skips_compile(monkeypatch, compile_model):
+    from vesuvius.models.utilities.mps_conv3d import MPSConv3d
+
+    monkeypatch.delenv("VESUVIUS_MPS_NATIVE_CONV3D", raising=False)
+    calls = _spy_compile(monkeypatch)
+    monkeypatch.setattr(torch.nn.Module, "to", lambda self, *a, **k: self)
+    model = _Conv()
+    with pytest.warns(UserWarning, match="Skipping torch.compile") if compile_model else _no_warning():
+        prepared = streamline._prepare_model(model, "mps", compile_model)
+    assert prepared is model
+    assert type(model.conv) is MPSConv3d
+    assert calls == []
+
+
+@pytest.mark.parametrize("device, env", [("cpu", None), ("cuda", None), ("mps", "1")])
+def test_native_conv3d_compiles_as_before(monkeypatch, device, env):
+    if env is None:
+        monkeypatch.delenv("VESUVIUS_MPS_NATIVE_CONV3D", raising=False)
+    else:
+        monkeypatch.setenv("VESUVIUS_MPS_NATIVE_CONV3D", env)
+    calls = _spy_compile(monkeypatch)
+    monkeypatch.setattr(torch.nn.Module, "to", lambda self, *a, **k: self)
+    model = _Conv()
+    streamline._prepare_model(model, device, True)
+    assert type(model.conv) is torch.nn.Conv3d
+    assert calls == [model]
+
+
+def test_swapped_conv_matches_native_on_cpu():
+    # The swapped class runs the same convolution; on CPU its forward matches Conv3d.
+    torch.manual_seed(0)
+    native = _Conv().eval()
+    swapped = _Conv().eval()
+    swapped.load_state_dict(native.state_dict())
+    from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs
+
+    assert speed_up_3d_convs(swapped) == 1
+    x = torch.rand(1, 2, 6, 10, 10)
+    with torch.inference_mode():
+        a = native(x)["velocity_dir"]
+        b = swapped(x)["velocity_dir"]
+    assert torch.allclose(a, b, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not _HAS_MPS, reason="needs an Apple GPU")
+def test_prepared_model_matches_cpu_on_mps(monkeypatch):
+    monkeypatch.delenv("VESUVIUS_MPS_NATIVE_CONV3D", raising=False)
+    torch.manual_seed(0)
+    ref_model = _Conv().eval()
+    model = _Conv().eval()
+    model.load_state_dict(ref_model.state_dict())
+    with pytest.warns(UserWarning):
+        model = streamline._prepare_model(model, "mps", True)
+    x = torch.rand(1, 2, 6, 10, 10)
+    with torch.inference_mode():
+        out = model(x.to("mps"))["velocity_dir"].cpu()
+        ref = ref_model(x)["velocity_dir"]
+    assert torch.allclose(out, ref, atol=1e-4, rtol=1e-4)
+
+
+class _no_warning:
+    def __enter__(self):
+        import warnings
+
+        self._ctx = warnings.catch_warnings()
+        self._ctx.__enter__()
+        warnings.simplefilter("error")
+
+    def __exit__(self, *exc):
+        return self._ctx.__exit__(*exc)

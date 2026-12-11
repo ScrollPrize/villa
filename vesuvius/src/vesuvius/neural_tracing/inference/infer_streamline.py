@@ -10,6 +10,7 @@ import hashlib
 import re
 import shutil
 import time
+import warnings
 
 import numpy as np
 import torch
@@ -28,6 +29,7 @@ from vesuvius.neural_tracing.datasets.common import (
 from vesuvius.neural_tracing.datasets.growth_direction import make_growth_direction_tensor
 from vesuvius.neural_tracing.heatmap_single_point.tifxyz import save_tifxyz
 from vesuvius.neural_tracing.inference.napari_helpers import show_streamline_geometry_napari
+from vesuvius.models.utilities.mps_conv3d import ENV_KEEP_NATIVE, speed_up_3d_convs_on_mps
 from vesuvius.neural_tracing.nets.models import load_checkpoint
 from vc_reader import tifxyz
 
@@ -151,6 +153,26 @@ def _autocast_device_type(device):
     """
     device_type = torch.device(str(device)).type
     return device_type if device_type in ("cuda", "mps", "cpu", "xpu") else "cpu"
+
+
+def _prepare_model(model, device, compile_model):
+    """*model* on *device*, with its 3D convolutions on #2634's 2D kernels on MPS, compiled when asked.
+
+    Native Conv3d is slow on MPS. With torch 2.12.1, Inductor's Metal kernel for the norm after a swapped
+    convolution references an out-of-scope variable, and this CLI has no eager retry, so a swapped model
+    runs eagerly; VESUVIUS_MPS_NATIVE_CONV3D=1 keeps native Conv3d and compile.
+    """
+    model.to(device)
+    swapped = speed_up_3d_convs_on_mps(model, device)
+    if compile_model and swapped:
+        warnings.warn(
+            f"Skipping torch.compile for the 2D-kernel 3D convolutions on MPS ({ENV_KEEP_NATIVE}=1 keeps native conv3d "
+            "and compile).",
+            stacklevel=2,
+        )
+    elif compile_model:
+        model = torch.compile(model)
+    return model
 
 
 def _distributed_device_for_args(args_device, context):
@@ -2931,9 +2953,7 @@ def run_from_args(args):
             _write_json(run_output_dir / "resolved_config.json", model_config)
             _write_json(run_output_dir / "summary.json", summary)
 
-        model.to(DEVICE)
-        if COMPILE_MODEL:
-            model = torch.compile(model)
+        model = _prepare_model(model, DEVICE, COMPILE_MODEL)
         volume_array = _open_volume_array(VOLUME_PATH, VOLUME_SCALE)
         if distributed_context.is_rank0:
             summary["volume_shape"] = list(getattr(volume_array, "shape", ()))
