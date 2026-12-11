@@ -91,12 +91,8 @@ std::mt19937& thread_rng()
     const uint64_t current_epoch = g_rng_epoch.load(std::memory_order_acquire);
     if (local_epoch != current_epoch) {
         local_epoch = current_epoch;
-        if (g_rng_seed_active.load(std::memory_order_relaxed)) {
-            uint32_t tid = 0;
-#ifdef _OPENMP
-            tid = static_cast<uint32_t>(omp_get_thread_num());
-#endif
-            rng.seed(g_rng_seed_value.load(std::memory_order_relaxed) + tid);
+        if (g_rng_seed_active.load(std::memory_order_acquire)) {
+            rng.seed(g_rng_seed_value.load(std::memory_order_relaxed));
         }
     }
     return rng;
@@ -2086,12 +2082,18 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
         if (run_seed) {
             set_random_perturbation_seed(*run_seed);
+        } else {
+            g_rng_seed_active.store(false, std::memory_order_release);
         }
     }
     const auto growthMethod = params.value("growth_method", std::string("default"));
     if (growthMethod != "default") {
         if (growthMethod != "projection" && growthMethod != "streamline")
             throw std::invalid_argument("growth_method must be default, projection or streamline");
+        if (params.value("merger_lock_enable", false))
+            throw std::invalid_argument(
+                "merger_lock_enable is not supported with growth_method=" + growthMethod +
+                " (projection/streamline bypasses sheet-lock gates)");
         if (resume_surf || scale != 1.0f || allowed_growth_mask ||
             params.value("growth_scale", 0) != 0 || params.contains("neural_socket") ||
             params.contains("seed_anchor_xyz") || params.value("cell_reopt_mode", false) ||

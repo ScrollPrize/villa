@@ -481,9 +481,9 @@ TEST_CASE("cached snap rechecks turn limit across cached hits and misses")
     CHECK(std::abs(r_fresh_back - r_valid_1) < 1e-9);
 }
 
-TEST_CASE("merger_lock_enable explicitly rejects neural_socket")
+TEST_CASE("merger_lock_enable explicitly rejects neural_socket, projection, and streamline")
 {
-    TempDirGuard tmp("vc_test_merger_neural_reject");
+    TempDirGuard tmp("vc_test_merger_unsupported_reject");
     fs::path zarr_dir = tmp.path / "ct.zarr";
     std::vector<uint8_t> buf(32 * 32 * 32, 128);
     write_uint8_zarr(zarr_dir, 32, 32, 32, buf);
@@ -494,14 +494,36 @@ TEST_CASE("merger_lock_enable explicitly rejects neural_socket")
     (void)vc::cuda::toolReader(*level0);
     vcr::Array& arr_ref = *level0->array;
 
-    nlohmann::json params = {
+    auto expect_merger_lock_reject = [&](const nlohmann::json& params, const std::string& expected_substr) {
+        bool threw = false;
+        try {
+            (void)tracer(arr_ref, 1.0f, cv::Vec3f(16, 16, 16), params, 9.362f, nullptr);
+        } catch (const std::invalid_argument& e) {
+            threw = true;
+            const std::string msg = e.what();
+            CHECK(msg.find("merger_lock_enable") != std::string::npos);
+            CHECK(msg.find(expected_substr) != std::string::npos);
+        }
+        CHECK(threw);
+    };
+
+    expect_merger_lock_reject({
         {"merger_lock_enable", true},
         {"neural_socket", (tmp.path / "unused_neural.sock").string()},
         {"generations", 2}
-    };
-    CHECK_THROWS_AS(
-        tracer(arr_ref, 1.0f, cv::Vec3f(16, 16, 16), params, 9.362f, nullptr),
-        std::invalid_argument);
+    }, "neural_socket");
+
+    expect_merger_lock_reject({
+        {"merger_lock_enable", true},
+        {"growth_method", "projection"},
+        {"generations", 2}
+    }, "projection");
+
+    expect_merger_lock_reject({
+        {"merger_lock_enable", true},
+        {"growth_method", "streamline"},
+        {"generations", 2}
+    }, "streamline");
 }
 
 TEST_CASE("merger_warmup_gens allows pure single-point seed on tilted sheet")
