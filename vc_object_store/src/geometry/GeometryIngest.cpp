@@ -5,6 +5,7 @@
 #include "vc_object_store/objects/StoreReader.hpp"
 #include "vc_object_store/objects/TransactionJson.hpp"
 #include "vc_object_store/PackedTrackStore.hpp"
+#include "vc_object_store/ParallelFor.hpp"
 #include "vc_object_store/Uuid.hpp"
 #include "formats/GeometryInput.hpp"
 #include "formats/TrackInput.hpp"
@@ -13,7 +14,9 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <limits>
 #include <set>
+#include <utility>
 
 namespace vc::objects {
 namespace {
@@ -228,6 +231,35 @@ template <class Step> auto fromSource(Step&& step)
     catch (const std::exception& error) { throw GeometrySourceRejected(error.what()); }
 }
 
+// Rows of the packed store to ingest, in store order: all of them, or those
+// whose z span (stored ZYX coordinates) intersects [first, second).
+std::vector<size_t> selectTrackRows(const PackedTrackStore& store,
+    const std::optional<std::pair<int64_t, int64_t>>& range, unsigned threads)
+{
+    const size_t tracks = store.sourceIds().size();
+    std::vector<size_t> rows;
+    if (!range) {
+        rows.resize(tracks);
+        for (size_t i = 0; i < tracks; ++i) rows[i] = i;
+        return rows;
+    }
+    if (range->first >= range->second) throw GeometrySourceRejected("track z range is empty");
+    std::vector<char> keep(tracks, 0);
+    const auto offsets = store.offsets();
+    const auto coordinates = store.coordinates();
+    parallelFor(tracks, threads, [&](size_t row) {
+        if (offsets[row] == offsets[row + 1]) return;
+        int64_t lo = std::numeric_limits<int64_t>::max(), hi = std::numeric_limits<int64_t>::min();
+        for (auto i = offsets[row]; i < offsets[row + 1]; ++i) {
+            const int64_t z = coordinates[3 * size_t(i)];
+            lo = std::min(lo, z); hi = std::max(hi, z);
+        }
+        keep[row] = lo < range->second && hi >= range->first;
+    });
+    for (size_t i = 0; i < tracks; ++i) if (keep[i]) rows.push_back(i);
+    return rows;
+}
+
 void commitBatch(const IngestTarget& target, std::vector<Prepared> batch, GeometryIngestReport& report,
     const std::string& coordinateContext)
 {
@@ -288,28 +320,75 @@ try {
             });
             if (refs.size() > 1) throw GeometrySourceRejected("track dataset registered under multiple aliases");
             const auto ref = refs.empty() ? packed.string() : *refs.begin();
-            size_t row = 0;
-            for (; row < store->sourceIds().size() && !target.cancelled(); ++row) {
+            const auto threads = std::max(1u, options.trackThreads);
+            const auto rows = selectTrackRows(*store, options.trackZRange, threads);
+            // Read once: every track of the store carries the same source metadata.
+            const auto metadata = fromSource([&] {
+                return fs::exists(packed / "metadata.json") ? std::optional<Json>(readJson(packed / "metadata.json"))
+                                                            : std::nullopt;
+            });
+            auto record = [&](size_t row) {
                 const auto key = std::to_string(store->sourceIds()[row]);
-                util::reportProgress(progress, "ingesting tracks", row, store->sourceIds().size(), key);
-                try {
-                    ObjectRecord object;
-                    if (existing.contains(key)) object = existing.at(key);
-                    else {
-                        object.uuid = util::newUuid(); object.kind = "track"; object.name = key;
-                        object.storageKind = "dataset"; object.storageRef = ref;
-                        object.track = TrackDetail{}; object.track->datasetRef = ref; object.track->externalKey = key;
+                if (const auto found = existing.find(key); found != existing.end()) return found->second;
+                ObjectRecord object;
+                object.uuid = util::newUuid(); object.kind = "track"; object.name = key;
+                object.storageKind = "dataset"; object.storageRef = ref;
+                object.track = TrackDetail{}; object.track->datasetRef = ref; object.track->externalKey = key;
+                return object;
+            };
+            auto decode = [&](size_t row, ObjectRecord object) {
+                auto p = track(*store, row, std::move(object));
+                if (metadata) p.source = *metadata;
+                addTags(p, tags);
+                return p;
+            };
+            const size_t batchSize = std::max<size_t>(1, options.trackBatchSize);
+            size_t done = 0;
+            for (; done < rows.size() && !target.cancelled(); ) {
+                const auto count = std::min(batchSize, rows.size() - done);
+                util::reportProgress(progress, "ingesting tracks", done, rows.size(),
+                                     std::to_string(store->sourceIds()[rows[done]]));
+                // Identities are drawn in row order on this thread; decoding runs in parallel.
+                std::vector<ObjectRecord> objects;
+                objects.reserve(count);
+                for (size_t i = 0; i < count; ++i) objects.push_back(record(rows[done + i]));
+                std::vector<std::optional<Prepared>> prepared(count);
+                std::vector<std::string> errors(count);
+                parallelFor(count, threads, [&](size_t i) {
+                    try { prepared[i] = decode(rows[done + i], objects[i]); }
+                    catch (const std::exception& error) { errors[i] = error.what(); }
+                });
+                std::vector<Prepared> batch;
+                std::vector<size_t> members;
+                for (size_t i = 0; i < count; ++i) {
+                    if (!prepared[i]) {
+                        failed(report, options, std::to_string(store->sourceIds()[rows[done + i]]),
+                               GeometrySourceRejected(errors[i]));
+                        continue;
                     }
-                    auto prepared = fromSource([&] {
-                        auto p = track(*store, row, object);
-                        if (fs::exists(packed / "metadata.json")) p.source = readJson(packed / "metadata.json");
-                        return p;
-                    });
-                    addTags(prepared, tags);
-                    one(std::move(prepared));
-                } catch (const std::exception& error) { failed(report, options, key, error); }
+                    batch.push_back(std::move(*prepared[i])); members.push_back(i);
+                }
+                auto keyOf = [&](size_t i) { return std::to_string(store->sourceIds()[rows[done + i]]); };
+                if (batch.size() == 1) {
+                    try { one(std::move(batch.front())); }
+                    catch (const std::exception& error) { failed(report, options, keyOf(members.front()), error); }
+                } else if (batch.size() > 1) {
+                    // One transaction for the batch. If the store rejects it, retry track by
+                    // track, so each track is committed or reported on its own as before.
+                    try { commitBatch(target, std::move(batch), report, coordinateContext); }
+                    catch (const GeometrySourceRejected&) {
+                        for (const auto i : members) {
+                            try { one(decode(rows[done + i], objects[i])); }
+                            catch (const std::exception& error) { failed(report, options, keyOf(i), error); }
+                        }
+                    } catch (const std::exception& error) {
+                        for (const auto i : members) failed(report, options, keyOf(i), error);
+                    }
+                }
+                done += count;
             }
-            report.cancelled = row < store->sourceIds().size();
+            report.cancelled = done < rows.size();
+            util::reportProgress(progress, "ingesting tracks", done, rows.size());
         } else if (kind == "surface") {
             // Surfaces have no native relationships among themselves: each commits on its own.
             const auto directories = fromSource([&] { return surfaceDirectories(source); });

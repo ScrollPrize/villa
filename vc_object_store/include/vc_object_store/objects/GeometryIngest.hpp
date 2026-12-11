@@ -5,6 +5,7 @@
 #include <atomic>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace vc::objects {
 class ObjectStoreSession;
@@ -42,6 +43,15 @@ struct SourceIngestOptions {
     // commit, an unexpected exception) and report it as fatalError, instead of
     // listing it among the problems and continuing.
     bool stopOnInfrastructureError = false;
+    // Tracks only: ingest just the tracks whose z span (in the source's stored
+    // coordinates) intersects the half-open range [first, second). That keeps every
+    // track a fit window inside the range can use or cross. Empty tracks are skipped.
+    std::optional<std::pair<int64_t, int64_t>> trackZRange;
+    // Tracks only: commit this many tracks per transaction. A batch the store refuses
+    // is retried one track at a time, so every track is still reported on its own.
+    size_t trackBatchSize = 1;
+    // Tracks only: threads that select and decode tracks; commits stay sequential.
+    unsigned trackThreads = 1;
 };
 
 // A source the store cannot admit as given: invalid source data, a coordinate

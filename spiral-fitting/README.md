@@ -50,6 +50,9 @@ those from a matching native object-store build.
 1. Ingest geometry once as described under **One-time dataset ingest**. For
    tracks, first run `python convert_track_store.py /data/scroll/tracks/input.dbm`,
    then ingest that DBM with its packed mirror using `vc_object_ingest --tracks`.
+   For a fit of one z window, `--track-z-range BEGIN END` (stored track
+   coordinates) ingests only the tracks whose z span intersects it, a superset
+   of the tracks the fit keeps; a whole scroll can hold over ten million tracks.
    Existing stores need only the track ingest, not another import of their
    patches/PCLs/fibers. Frames declare stored coordinates per reference-volume
    voxel; use the real scale for each source. Fits do not read DBMs,
