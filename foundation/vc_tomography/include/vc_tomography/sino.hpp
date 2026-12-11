@@ -205,15 +205,23 @@ void angular_fir(const float* in, float* out, int n_proj, int n_cols, const floa
 // band-limited upsampling of rows (FFT zero padding to upsample_fft_length(n), Nyquist bin split):
 // out (n_rows, n * os), out[r, i] = row r at position i / os
 int upsample_fft_length(int n);
+// The transposes (adjoints) of both: upsample_rows_adjoint takes (n_rows, n * os) to (n_rows, n) (the transform of the
+// rows zero-padded to upsample_fft_length(n) * os, its first upsample_fft_length(n) / 2 + 1 bins transformed back at
+// upsample_fft_length(n), / upsample_fft_length(n), cropped); bspline_prefilter_adjoint takes the coefficients'
+// gradient to the samples' (in may equal out).
 namespace cpu {
 void upsample_rows(const float* in, float* out, int n_rows, int n, int os);
+void upsample_rows_adjoint(const float* in, float* out, int n_rows, int n, int os);
 // rows -> B-spline coefficients (degree 3 or 5; in may equal out)
 void bspline_prefilter(const float* in, float* out, int n_rows, int n, int degree);
+void bspline_prefilter_adjoint(const float* in, float* out, int n_rows, int n, int degree);
 }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
 void upsample_rows(const float* in, float* out, int n_rows, int n, int os, void* stream = nullptr);
+void upsample_rows_adjoint(const float* in, float* out, int n_rows, int n, int os, void* stream = nullptr);
 void bspline_prefilter(const float* in, float* out, int n_rows, int n, int degree, void* stream = nullptr);
+void bspline_prefilter_adjoint(const float* in, float* out, int n_rows, int n, int degree, void* stream = nullptr);
 }
 #endif
 

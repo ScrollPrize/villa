@@ -1137,6 +1137,19 @@ NB_MODULE(_core, m) {
           "<backproject(rows), slice> = <rows, backproject_adjoint(slice)> to rounding. With interp bspline3/5 it is the "
           "transpose for B-spline coefficients (follow it by bspline_prefilter_adjoint). CUDA: sums in 64-bit fixed "
           "point, the same on every run; the slice's values must be finite");
+    m.def("upsample_rows_adjoint",
+          [](HostIn rows, int n, int os, const std::string& device) {
+              require(rows.ndim() == 2, "rows must be (n_rows, n * os)");
+              require(os >= 1 && n >= 1 && rows.shape(1) == static_cast<std::size_t>(n) * os, "rows must be (n_rows, n * os)");
+              const int nr = static_cast<int>(rows.shape(0));
+              HostOut out = new_array({static_cast<std::size_t>(nr), static_cast<std::size_t>(n)});
+              nb::gil_scoped_release nogil;
+              const Device dev = parse_device(device);
+              staged(dev, [&](const float* i, float* o) { VC_TOMOGRAPHY_ON(dev, upsample_rows_adjoint, i, o, nr, n, os); },
+                     to_device(rows.data(), rows.size()), from_device(data(out), out.size()));
+              return out;
+          },
+          "rows"_a, "n"_a, "os"_a, "device"_a = "cpu", "the transpose of upsample_rows: (n_rows, n * os) -> (n_rows, n)");
     m.def("upsample_rows",
           [](HostIn rows, int os, const std::string& device) {
               require(rows.ndim() == 2, "rows must be (n_rows, n)");
@@ -1254,6 +1267,19 @@ NB_MODULE(_core, m) {
               return out;
           },
           "rows"_a, "degree"_a, "device"_a = "cpu", "rows -> B-spline coefficients (degree 3 or 5, zero-extended rows)");
+    m.def("bspline_prefilter_adjoint",
+          [](HostIn rows, int degree, const std::string& device) {
+              require(rows.ndim() == 2, "rows must be (n_rows, n)");
+              require(degree == 3 || degree == 5, "degree must be 3 or 5");
+              const int nr = static_cast<int>(rows.shape(0)), n = static_cast<int>(rows.shape(1));
+              HostOut out = new_array({static_cast<std::size_t>(nr), static_cast<std::size_t>(n)});
+              nb::gil_scoped_release nogil;
+              const Device dev = parse_device(device);
+              staged(dev, [&](const float* i, float* o) { VC_TOMOGRAPHY_ON(dev, bspline_prefilter_adjoint, i, o, nr, n, degree); },
+                     to_device(rows.data(), rows.size()), from_device(data(out), out.size()));
+              return out;
+          },
+          "rows"_a, "degree"_a, "device"_a = "cpu", "the transpose of bspline_prefilter: the coefficients' gradient -> the samples'");
 
     nb::class_<PyFourierFilter>(m, "FourierFilter",
         "Padded real FFT filter: pad -> rfft (2D, or 1D per row) -> * filter -> irfft -> crop")

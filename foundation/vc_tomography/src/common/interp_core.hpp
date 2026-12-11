@@ -129,6 +129,28 @@ HR_HD void bspline_prefilter_row(float* c, int n, int degree) {
     }
 }
 
+// The transpose of bspline_prefilter_row, in place: coefficients' gradient -> samples' gradient (the forward's steps
+// transposed, in the reverse order).
+HR_HD void bspline_prefilter_row_adjoint(float* g, int n, int degree) {
+    if (n < 2) return;
+    const float z3[1] = {-0.267949192431123f};
+    const float z5[2] = {-0.430575347099973f, -0.0430962882032647f};
+    const float* zs = degree == 5 ? z5 : z3;
+    const int np = degree == 5 ? 2 : 1;
+    const float gain = degree == 5 ? 120.f : 6.f;
+    for (int q = np - 1; q >= 0; --q) {
+        const float z = zs[q];
+        for (int i = 0; i < n - 1; ++i) {                                    // anticausal pass, transposed
+            const float t = g[i];
+            g[i] = -z * t;
+            g[i + 1] += z * t;
+        }
+        g[n - 1] = z / (z * z - 1.f) * g[n - 1];
+        for (int i = n - 1; i >= 1; --i) g[i - 1] += z * g[i];               // causal pass, transposed
+    }
+    for (int i = 0; i < n; ++i) g[i] *= gain;
+}
+
 // taps of kernel K: row[i0 + tap_lo<K>() + t], t = 0 .. tap_count<K>() - 1, i0 = floor(u)
 template <int K>
 HR_HD int tap_count() { return K == Linear ? 2 : ((K == Cubic || K == BSpline3) ? 4 : 6); }

@@ -1,8 +1,10 @@
-"""backproject_adjoint: the transpose of backproject."""
+"""The transposes of the exact backprojector's chain (upsample_rows -> bspline_prefilter -> backproject):
+backproject_adjoint, bspline_prefilter_adjoint, upsample_rows_adjoint."""
 import numpy as np
 import pytest
 
 import vc_tomography
+from vc_tomography import _core
 
 from helpers import cuda_only
 
@@ -98,3 +100,39 @@ def test_backproject_adjoint_zero_slice_and_bad_values(device):
         bad[3, 4] = np.nan
         with pytest.raises(Exception, match="not finite"):
             vc_tomography.backproject_adjoint(bad, angles, 30, rot_center=15.0, device=device)
+
+
+@pytest.mark.parametrize("n", [37, 100, 5040])
+@pytest.mark.parametrize("os_", [2, 3])
+def test_upsample_rows_adjoint(device, n, os_):
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal((4, n)).astype(np.float32)
+    y = rng.standard_normal((4, n * os_)).astype(np.float32)
+    lhs = dot(_core.upsample_rows(x, os_, device), y)
+    rhs = dot(x, _core.upsample_rows_adjoint(y, n, os_, device))
+    assert abs(lhs - rhs) <= 1e-5 * np.sqrt(dot(x, x) * dot(y, y))
+
+
+@pytest.mark.parametrize("degree", [3, 5])
+def test_bspline_prefilter_adjoint(device, degree):
+    rng = np.random.default_rng(8)
+    n = 61
+    x = rng.standard_normal((3, n)).astype(np.float32)
+    y = rng.standard_normal((3, n)).astype(np.float32)
+    # the matrix, column by column: its transpose equals the adjoint
+    A = np.stack([_core.bspline_prefilter(np.eye(n, dtype=np.float32)[k][None], degree, device)[0] for k in range(n)], 1)
+    np.testing.assert_allclose(_core.bspline_prefilter_adjoint(y, degree, device), (A.T @ y.T).T, rtol=0, atol=1e-4)
+    assert abs(dot(_core.bspline_prefilter(x, degree, device), y) - dot(x, _core.bspline_prefilter_adjoint(y, degree, device))) < 1e-3
+
+
+def test_whole_exact_chain_adjoint(device):
+    """rows -> upsample_rows(2) -> bspline_prefilter(3) -> backproject(bspline3, u_scale 2, fan), and back."""
+    rng = np.random.default_rng(9)
+    n_angles, n, N = 120, 150, 128
+    angles = np.sort(rng.uniform(0, 2 * np.pi, n_angles)).astype(np.float32)
+    kw = dict(rot_center=80.6, scale=0.5, interp=3, u_scale=2.0, fan=fan_of(n, 2e-4), device=device)
+    q = rng.standard_normal((n_angles, n)).astype(np.float32)
+    g = rng.standard_normal((N, N)).astype(np.float32)
+    fwd = vc_tomography.backproject(_core.bspline_prefilter(_core.upsample_rows(q, 2, device), 3, device), angles, N, N, **kw)
+    adj = _core.upsample_rows_adjoint(_core.bspline_prefilter_adjoint(vc_tomography.backproject_adjoint(g, angles, 2 * n, **kw), 3, device), n, 2, device)
+    assert abs(dot(fwd, g) - dot(q, adj)) <= 1e-5 * np.sqrt(dot(fwd, fwd) * dot(g, g))
