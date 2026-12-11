@@ -107,6 +107,21 @@ nlohmann::json objectOrEmpty(const nlohmann::json& obj, const char* key)
     return value && value->is_object() ? *value : nlohmann::json::object();
 }
 
+// The parsed catalog that entity records point into (CatalogJson), so none is copied.
+using Document = std::shared_ptr<const nlohmann::json>;
+
+const nlohmann::json& objectRef(const nlohmann::json& obj, const char* key)
+{
+    static const nlohmann::json empty = nlohmann::json::object();
+    const auto* value = member(obj, key);
+    return value && value->is_object() ? *value : empty;
+}
+
+CatalogJson objectView(const Document& doc, const nlohmann::json& node)
+{
+    return node.is_object() ? CatalogJson(doc, node) : CatalogJson();
+}
+
 std::optional<OpenDataBounds> boundsValue(const nlohmann::json& obj, const char* key)
 {
     const auto* value = member(obj, key);
@@ -143,7 +158,7 @@ std::optional<Affine> matrixValue(const nlohmann::json& obj, const char* key)
     catch (const std::invalid_argument&) { return std::nullopt; }
 }
 
-std::vector<OpenDataVolumeTransformGroup> parseVolumeTransforms(const nlohmann::json& propertiesJson)
+std::vector<OpenDataVolumeTransformGroup> parseVolumeTransforms(const Document& doc, const nlohmann::json& propertiesJson)
 {
     std::vector<OpenDataVolumeTransformGroup> groups;
     const auto* groupsJson = member(propertiesJson, "volume_transforms");
@@ -152,7 +167,7 @@ std::vector<OpenDataVolumeTransformGroup> parseVolumeTransforms(const nlohmann::
     for (const auto& groupJson : *groupsJson) {
         if (!groupJson.is_object()) continue;
         OpenDataVolumeTransformGroup group;
-        group.raw = groupJson;
+        group.raw = CatalogJson(doc, groupJson);
         group.fromVolumeId = stringValue(groupJson, "from_volume_id").value_or("");
         const auto* transformsJson = member(groupJson, "transforms");
         if (group.fromVolumeId.empty() || !transformsJson || !transformsJson->is_array()) continue;
@@ -161,7 +176,7 @@ std::vector<OpenDataVolumeTransformGroup> parseVolumeTransforms(const nlohmann::
             auto matrix = matrixValue(transformJson, "matrix");
             if (!matrix) continue;
             OpenDataVolumeTransform transform;
-            transform.raw = transformJson;
+            transform.raw = CatalogJson(doc, transformJson);
             transform.toVolumeId = stringValue(transformJson, "to_volume_id").value_or("");
             transform.derivationPath = stringValue(transformJson, "derivation_path").value_or("");
             transform.matrix = *matrix;
@@ -177,7 +192,7 @@ bool startsWith(std::string_view value, std::string_view prefix)
     return value.size() >= prefix.size() && value.substr(0, prefix.size()) == prefix;
 }
 
-std::vector<OpenDataAccessRoot> parseAccessRoots(const nlohmann::json& rootsJson)
+std::vector<OpenDataAccessRoot> parseAccessRoots(const Document& doc, const nlohmann::json& rootsJson)
 {
     std::vector<OpenDataAccessRoot> roots;
     if (!rootsJson.is_array()) return roots;
@@ -185,7 +200,7 @@ std::vector<OpenDataAccessRoot> parseAccessRoots(const nlohmann::json& rootsJson
     for (const auto& rootJson : rootsJson) {
         if (!rootJson.is_object()) continue;
         OpenDataAccessRoot root;
-        root.raw = rootJson;
+        root.raw = CatalogJson(doc, rootJson);
         root.properties = objectOrEmpty(rootJson, "properties");
         root.type = stringValue(rootJson, "type").value_or("");
         root.url = stringValue(rootJson, "url").value_or("");
@@ -195,7 +210,7 @@ std::vector<OpenDataAccessRoot> parseAccessRoots(const nlohmann::json& rootsJson
     return roots;
 }
 
-std::vector<OpenDataOrigin> parseOrigins(const nlohmann::json& originsJson)
+std::vector<OpenDataOrigin> parseOrigins(const Document& doc, const nlohmann::json& originsJson)
 {
     std::vector<OpenDataOrigin> origins;
     if (!originsJson.is_array()) return origins;
@@ -203,11 +218,11 @@ std::vector<OpenDataOrigin> parseOrigins(const nlohmann::json& originsJson)
     for (const auto& originJson : originsJson) {
         if (!originJson.is_object()) continue;
         OpenDataOrigin origin;
-        origin.raw = originJson;
+        origin.raw = CatalogJson(doc, originJson);
         origin.properties = objectOrEmpty(originJson, "properties");
         origin.path = stringValue(originJson, "path").value_or("");
         origin.copySourcePath = stringValue(objectOrEmpty(originJson, "copy_info"), "source_path").value_or("");
-        if (const auto* roots = member(originJson, "access_roots")) origin.accessRoots = parseAccessRoots(*roots);
+        if (const auto* roots = member(originJson, "access_roots")) origin.accessRoots = parseAccessRoots(doc, *roots);
         origins.push_back(std::move(origin));
     }
     return origins;
@@ -232,7 +247,7 @@ void selectPreferredOrigin(OpenDataArtifact& artifact)
     }
 }
 
-std::vector<OpenDataArtifact> parseArtifacts(const nlohmann::json& ownerJson)
+std::vector<OpenDataArtifact> parseArtifacts(const Document& doc, const nlohmann::json& ownerJson)
 {
     const auto* dataJson = member(ownerJson, "data");
     if (!dataJson || !dataJson->is_array()) return {};
@@ -241,16 +256,16 @@ std::vector<OpenDataArtifact> parseArtifacts(const nlohmann::json& ownerJson)
     for (const auto& itemJson : *dataJson) {
         if (!itemJson.is_object()) continue;
         OpenDataArtifact artifact;
-        artifact.raw = itemJson;
+        artifact.raw = CatalogJson(doc, itemJson);
         artifact.id = stringValue(itemJson, "id");
         artifact.parameters = objectOrEmpty(itemJson, "parameters");
         artifact.properties = objectOrEmpty(itemJson, "properties");
-        artifact.creationInfo = objectOrEmpty(itemJson, "creation_info");
+        artifact.creationInfo = objectView(doc, objectRef(itemJson, "creation_info"));
         artifact.type = stringValue(itemJson, "type").value_or("");
         artifact.modelId = stringValue(artifact.parameters, "model_id");
-        artifact.lasagnaVersionPresent = artifact.creationInfo.contains("lasagna_version");
+        artifact.lasagnaVersionPresent = artifact.creationInfo->contains("lasagna_version");
         artifact.lasagnaVersion = intValue(artifact.creationInfo, "lasagna_version");
-        artifact.sourceToBasePresent = artifact.creationInfo.contains("source_to_base");
+        artifact.sourceToBasePresent = artifact.creationInfo->contains("source_to_base");
         artifact.sourceToBase = numberValue(artifact.creationInfo, "source_to_base");
         if (artifact.sourceToBase &&
             (!std::isfinite(*artifact.sourceToBase) || *artifact.sourceToBase <= 0.0)) {
@@ -285,7 +300,7 @@ std::vector<OpenDataArtifact> parseArtifacts(const nlohmann::json& ownerJson)
         artifact.annotatedOn = stringValue(artifact.properties, "annotated_on").value_or("");
         artifact.mappingCoverage = numberValue(artifact.properties, "mapping_coverage");
         artifact.creation = parseCreation(artifact.creationInfo);
-        if (const auto* origins = member(itemJson, "origins")) artifact.origins = parseOrigins(*origins);
+        if (const auto* origins = member(itemJson, "origins")) artifact.origins = parseOrigins(doc, *origins);
         selectPreferredOrigin(artifact);
         if (const auto at = ("/" + artifact.sourcePath).find("/predictions/"); at != std::string::npos) {
             const auto type = artifact.sourcePath.substr(at + 12);
@@ -296,7 +311,7 @@ std::vector<OpenDataArtifact> parseArtifacts(const nlohmann::json& ownerJson)
     return artifacts;
 }
 
-OpenDataScan parseScan(std::string id, const nlohmann::json& scanJson)
+OpenDataScan parseScan(const Document& doc, std::string id, const nlohmann::json& scanJson)
 {
     OpenDataScan scan;
     scan.id = stringValue(scanJson, "id").value_or(std::move(id));
@@ -313,12 +328,12 @@ OpenDataScan parseScan(std::string id, const nlohmann::json& scanJson)
     scan.location = stringValue(metadata, "location").value_or("");
     const auto acquisition = objectOrEmpty(objectOrEmpty(objectOrEmpty(metadata, "metadata"), "tomo"), "acquisition");
     scan.name = stringValue(acquisition, "scanRadix").value_or(stringValue(metadata, "scan_name").value_or(""));
-    scan.artifacts = parseArtifacts(scanJson);
-    scan.raw = scanJson.is_object() ? scanJson : nlohmann::json::object();
+    scan.artifacts = parseArtifacts(doc, scanJson);
+    scan.raw = objectView(doc, scanJson);
     return scan;
 }
 
-OpenDataVolume parseVolume(std::string id, const nlohmann::json& volumeJson)
+OpenDataVolume parseVolume(const Document& doc, std::string id, const nlohmann::json& volumeJson)
 {
     OpenDataVolume volume;
     volume.id = stringValue(volumeJson, "id").value_or(std::move(id));
@@ -347,12 +362,12 @@ OpenDataVolume parseVolume(std::string id, const nlohmann::json& volumeJson)
     const auto metadata = objectOrEmpty(creationJson, "metadata");
     volume.windowU16Min = numberValue(metadata, "window_u16_min");
     volume.windowU16Max = numberValue(metadata, "window_u16_max");
-    volume.artifacts = parseArtifacts(volumeJson);
-    volume.raw = volumeJson.is_object() ? volumeJson : nlohmann::json::object();
+    volume.artifacts = parseArtifacts(doc, volumeJson);
+    volume.raw = objectView(doc, volumeJson);
     return volume;
 }
 
-OpenDataSegment parseSegment(std::string id, const nlohmann::json& segmentJson)
+OpenDataSegment parseSegment(const Document& doc, std::string id, const nlohmann::json& segmentJson)
 {
     OpenDataSegment segment;
     segment.id = stringValue(segmentJson, "id").value_or(id);
@@ -390,8 +405,8 @@ OpenDataSegment parseSegment(std::string id, const nlohmann::json& segmentJson)
             segment.originalTifxyz = info;
         }
     }
-    segment.artifacts = parseArtifacts(segmentJson);
-    segment.raw = segmentJson.is_object() ? segmentJson : nlohmann::json::object();
+    segment.artifacts = parseArtifacts(doc, segmentJson);
+    segment.raw = objectView(doc, segmentJson);
     return segment;
 }
 
@@ -409,19 +424,19 @@ auto parseObjectMap(const nlohmann::json& ownerJson, const char* key, ParseFn pa
     return values;
 }
 
-OpenDataSample parseSample(std::string id, const nlohmann::json& sampleJson)
+OpenDataSample parseSample(const Document& doc, std::string id, const nlohmann::json& sampleJson)
 {
     OpenDataSample sample;
-    const auto record = objectOrEmpty(sampleJson, "sample");
+    const auto& record = objectRef(sampleJson, "sample");
     sample.id = stringValue(record, "id").value_or(std::move(id));
     sample.description = stringValue(record, "description").value_or("");
     sample.properties = objectOrEmpty(record, "properties");
     sample.type = stringValue(sample.properties, "type").value_or("");
     if (const auto* mappings = member(sample.properties, "public_access_mappings")) sample.publicAccessMappings = *mappings;
-    sample.volumeTransforms = parseVolumeTransforms(sample.properties);
-    sample.artifacts = parseArtifacts(record);
-    sample.scans = parseObjectMap(sampleJson, "scans", parseScan);
-    sample.volumes = parseObjectMap(sampleJson, "volumes", parseVolume);
+    sample.volumeTransforms = parseVolumeTransforms(doc, objectRef(record, "properties"));
+    sample.artifacts = parseArtifacts(doc, record);
+    sample.scans = parseObjectMap(sampleJson, "scans", [&](std::string id, const nlohmann::json& j) { return parseScan(doc, std::move(id), j); });
+    sample.volumes = parseObjectMap(sampleJson, "volumes", [&](std::string id, const nlohmann::json& j) { return parseVolume(doc, std::move(id), j); });
     for (auto& volume : sample.volumes) {
         if (volume.pixelSizeUm && *volume.pixelSizeUm > 0.0) {
             continue;
@@ -439,12 +454,12 @@ OpenDataSample parseSample(std::string id, const nlohmann::json& sampleJson)
             volume.pixelSizeUm = scanIt->pixelSizeUm;
         }
     }
-    sample.segments = parseObjectMap(sampleJson, "segments", parseSegment);
-    sample.raw = sampleJson.is_object() ? sampleJson : nlohmann::json::object();
+    sample.segments = parseObjectMap(sampleJson, "segments", [&](std::string id, const nlohmann::json& j) { return parseSegment(doc, std::move(id), j); });
+    sample.raw = objectView(doc, sampleJson);
     return sample;
 }
 
-std::vector<OpenDataSample> parseSamples(const nlohmann::json& metadataJson)
+std::vector<OpenDataSample> parseSamples(const Document& doc, const nlohmann::json& metadataJson)
 {
     std::vector<OpenDataSample> samples;
     const auto* items = member(metadataJson, "samples");
@@ -452,13 +467,13 @@ std::vector<OpenDataSample> parseSamples(const nlohmann::json& metadataJson)
     samples.reserve(items->size());
     for (auto it = items->begin(); it != items->end(); ++it) {
         if (it.value().is_object()) {
-            samples.push_back(parseSample(it.key(), it.value()));
+            samples.push_back(parseSample(doc, it.key(), it.value()));
         }
     }
     return samples;
 }
 
-std::vector<OpenDataModel> parseModels(const nlohmann::json& metadataJson)
+std::vector<OpenDataModel> parseModels(const Document& doc, const nlohmann::json& metadataJson)
 {
     std::vector<OpenDataModel> models;
     const auto* items = member(metadataJson, "models");
@@ -466,7 +481,7 @@ std::vector<OpenDataModel> parseModels(const nlohmann::json& metadataJson)
     models.reserve(items->size());
     for (auto it = items->begin(); it != items->end(); ++it) {
         OpenDataModel model;
-        model.raw = it.value().is_object() ? it.value() : nlohmann::json::object();
+        model.raw = objectView(doc, it.value());
         model.id = stringValue(model.raw, "id").value_or(it.key());
         model.longId = stringValue(model.raw, "long_id").value_or("");
         model.suffix = stringValue(model.raw, "suffix").value_or("");
@@ -483,7 +498,8 @@ std::vector<OpenDataModel> parseModels(const nlohmann::json& metadataJson)
 
 std::vector<OpenDataArtifact> parseCatalogArtifacts(const nlohmann::json& entries)
 {
-    return parseArtifacts({{"data", entries}});
+    const auto doc = std::make_shared<const nlohmann::json>(nlohmann::json{{"data", entries}});
+    return parseArtifacts(doc, *doc);
 }
 
 bool OpenDataArtifact::hasResolvedUrl() const noexcept
@@ -842,16 +858,17 @@ std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::pa
 
 OpenDataManifest parseOpenDataManifest(std::string_view jsonText, std::string manifestUrl)
 {
-    auto root = nlohmann::json::parse(jsonText);
+    const auto doc = std::make_shared<const nlohmann::json>(nlohmann::json::parse(jsonText));
+    const auto& root = *doc;
     if (!root.is_object()) {
         throw std::runtime_error("Open-data manifest root must be a JSON object");
     }
 
     OpenDataManifest manifest;
     manifest.manifestUrl = std::move(manifestUrl);
-    manifest.samples = parseSamples(root);
-    manifest.models = parseModels(root);
-    manifest.raw = std::move(root);
+    manifest.samples = parseSamples(doc, root);
+    manifest.models = parseModels(doc, root);
+    manifest.raw = CatalogJson(doc, root);
     return manifest;
 }
 
