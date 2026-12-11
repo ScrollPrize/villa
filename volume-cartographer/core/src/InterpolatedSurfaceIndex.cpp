@@ -22,6 +22,11 @@ constexpr double kLeafSize = 0.05;
 // coordinates of 15,000) farther than the nearest one.
 constexpr double kTolerance = 0.02;
 constexpr int kMaxNodesPerPatch = 4096;
+// A winner this close to an edge of its cell (in cell units) may read the neighbour.
+constexpr double kBorder = 1.0 / 64.0;
+// Pointer steps into the cell before the insets that double, and grid floats per step.
+constexpr int kSampleSteps = 64;
+constexpr int kStepFloats = 1 << 12;
 
 void bernstein(double t, double b[4], double db[4])
 {
@@ -330,16 +335,71 @@ std::optional<InterpolatedSurfaceIndex::Hit> InterpolatedSurfaceIndex::nearest(c
     if (search.patch < 0) return std::nullopt;
 
     // The point the caller will use is coord(ptr); measure the distance to it.
-    const Patch& patch = patches_[search.patch];
-    for (const double inset : {0.0, 1.0 / 1024.0}) {
-        const double u = std::clamp(search.uv[0], inset, 1.0 - inset);
-        const double w = std::clamp(search.uv[1], inset, 1.0 - inset);
-        const cv::Vec3f ptr = surface_->gridToPtr({static_cast<float>(patch.col + u), static_cast<float>(patch.row + w)});
+    const auto hit = sample(patches_[search.patch], search.uv, q);
+    if (!hit || (limited && hit->distance > max_distance)) return std::nullopt;
+    return hit;
+}
+
+std::optional<InterpolatedSurfaceIndex::Hit> InterpolatedSurfaceIndex::sample(const Patch& patch, const cv::Vec2d& uv,
+                                                                              const cv::Vec3d& q) const
+{
+    const auto measure = [&](const cv::Vec2f& grid) -> std::optional<Hit> {
+        const cv::Vec3f ptr = surface_->gridToPtr(grid);
         const cv::Vec3f point = surface_->coord(ptr);
-        if (point == cv::Vec3f(-1, -1, -1)) continue;  // an edge of the cell read the next, invalid one
-        const float distance = static_cast<float>(cv::norm(cv::Vec3d(point) - q));
-        if (limited && distance > max_distance) return std::nullopt;
-        return Hit{ptr, point, distance};
+        if (point == cv::Vec3f(-1, -1, -1)) return std::nullopt;
+        return Hit{ptr, point, static_cast<float>(cv::norm(cv::Vec3d(point) - q))};
+    };
+    const cv::Vec2f wanted(static_cast<float>(patch.col + uv[0]), static_cast<float>(patch.row + uv[1]));
+    if (auto hit = measure(wanted)) return hit;
+
+    // The sample read a cell other than the patch's: on an edge or a corner of the cell,
+    // coord() (after its float round trip through the pointer) reads the neighbouring
+    // cell, and that one is a hole. Step the position into the cell, one float at a time
+    // along each axis that lies on the cell's border, and stop at the first position that
+    // coord() can sample. Only the sample decides: a position that is inside the cell in
+    // grid terms can still read the hole once coord() has rounded it. Each step tries the
+    // axes alone and together and keeps the nearest valid sample, so the point moves no
+    // further from the winner than coord() needs (an axis that needs fewer steps than the
+    // other moves with it, by a few floats at most).
+    const int lower[2] = {patch.col, patch.row};
+    const cv::Vec2f centre(float(patch.col) + 0.5f, float(patch.row) + 0.5f);
+    bool border[2];
+    for (int a = 0; a < 2; ++a) border[a] = uv[a] < kBorder || uv[a] > 1.0 - kBorder;
+    if (!border[0] && !border[1]) return std::nullopt;  // an interior sample of a valid patch is valid
+    // The nearest valid sample among: only the first axis moved to `next`, only the
+    // second, both.
+    const auto nearestOf = [&](const cv::Vec2f& next) {
+        std::optional<Hit> best;
+        for (const cv::Vec2f& grid : {cv::Vec2f(next[0], wanted[1]), cv::Vec2f(wanted[0], next[1]), next}) {
+            if (grid == wanted) continue;
+            if (auto hit = measure(grid); hit && (!best || hit->distance < best->distance)) best = hit;
+        }
+        return best;
+    };
+    // One step moves the pointer, not just the grid position, by one float: where the
+    // pointer is larger than the grid position, several grid floats share one pointer.
+    const auto advance = [&](cv::Vec2f grid, int a) {
+        const float from = surface_->gridToPtr(grid)[a];
+        for (int k = 0; k < kStepFloats && grid[a] != centre[a]; ++k) {
+            grid[a] = std::nextafter(grid[a], centre[a]);
+            if (surface_->gridToPtr(grid)[a] != from) break;
+        }
+        return grid[a];
+    };
+    cv::Vec2f next = wanted;
+    for (int k = 0; k < kSampleSteps; ++k) {
+        const cv::Vec2f previous = next;
+        for (int a = 0; a < 2; ++a)
+            if (border[a]) next[a] = advance(next, a);
+        if (next == previous) break;
+        if (auto hit = nearestOf(next)) return hit;
     }
-    return std::nullopt;
+    // Not reached in practice: insets that double, each one still checked by sampling.
+    for (double inset = 1.0 / (1 << 20); inset < 0.5; inset *= 2.0) {
+        next = wanted;
+        for (int a = 0; a < 2; ++a)
+            if (border[a]) next[a] = float(lower[a] + std::clamp(uv[a], inset, 1.0 - inset));
+        if (auto hit = nearestOf(next)) return hit;
+    }
+    return measure(centre);
 }

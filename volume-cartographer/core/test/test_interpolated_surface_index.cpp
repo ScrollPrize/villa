@@ -5,6 +5,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/core/util/SurfaceQuerySet.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -164,5 +165,116 @@ TEST_CASE("bilinear surfaces are searched the same way")
         REQUIRE(hit);
         checkConsistent(*surface, *hit, q);
         CHECK(hit->distance <= bruteForce(*surface, q).distance + 0.05f);
+    }
+}
+
+namespace {
+
+cv::Mat_<cv::Vec3f> planarGrid(int rows, int cols, float spacing)
+{
+    cv::Mat_<cv::Vec3f> points(rows, cols);
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) points(r, c) = {spacing * c, spacing * r, 100.f};
+    return points;
+}
+
+// The nearest point of a plane z = 100 restricted to the closed union of the valid cells
+// (the supremum coord() approaches; at a hole's edge it is approached, not reached).
+float planarTruth(const cv::Mat_<cv::Vec3f>& points, float spacing, const cv::Vec3f& q)
+{
+    float best = std::numeric_limits<float>::infinity();
+    const auto valid = [&](int r, int c) { return points(r, c) != cv::Vec3f(-1, -1, -1); };
+    for (int r = 0; r + 1 < points.rows; ++r)
+        for (int c = 0; c + 1 < points.cols; ++c) {
+            if (!valid(r, c) || !valid(r, c + 1) || !valid(r + 1, c) || !valid(r + 1, c + 1)) continue;
+            const float x = std::clamp(q[0], spacing * c, spacing * (c + 1));
+            const float y = std::clamp(q[1], spacing * r, spacing * (r + 1));
+            best = std::min(best, static_cast<float>(cv::norm(cv::Vec3f(x, y, 100.f) - q)));
+        }
+    return best;
+}
+
+}  // namespace
+
+TEST_CASE("a planar 3x3 grid with one missing corner: hits at the hole's corner and edges")
+{
+    // coord() reads the cell at floor(position): at the far edge or corner of a cell, that
+    // is the neighbour. Where the neighbour is the hole, the returned point must still be
+    // one coord() samples, and as near as coord() can get to the limit point.
+    constexpr float spacing = 20.f;
+    for (const cv::Point missing : {cv::Point(0, 0), cv::Point(2, 0), cv::Point(0, 2), cv::Point(2, 2)}) {
+        CAPTURE(missing);
+        auto points = planarGrid(3, 3, spacing);
+        points(missing.y, missing.x) = {-1.f, -1.f, -1.f};
+        QuadSurface surface(points, {1, 1});
+        InterpolatedSurfaceIndex index(surface);
+        REQUIRE(index.patchCount() == 3);
+        // Above every vertex, at heights up to just under the cutoff, and beside the hole.
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                for (const cv::Vec3f offset : {cv::Vec3f(0, 0, 0.01f), cv::Vec3f(0, 0, 1.f), cv::Vec3f(0, 0, 3.99f),
+                                               cv::Vec3f(1.5f, 1.5f, 0.5f), cv::Vec3f(-1.5f, 1.5f, 0.5f),
+                                               cv::Vec3f(1.5f, -1.5f, 0.5f), cv::Vec3f(2.5f, 2.5f, 0.8f)}) {
+                    const cv::Vec3f q = cv::Vec3f(spacing * c, spacing * r, 100.f) + offset;
+                    CAPTURE(q);
+                    const float truth = planarTruth(points, spacing, q);
+                    const auto hit = index.nearest(q, 4.0f);
+                    if (truth > 3.995f) continue;
+                    REQUIRE(hit);
+                    checkConsistent(surface, *hit, q);
+                    CHECK(hit->distance <= truth + 1e-3f);
+                    CHECK(hit->distance >= truth - 1e-3f);
+                }
+    }
+}
+
+TEST_CASE("a stretched cell's corner beside a hole stays within the cutoff")
+{
+    // As on PHerc1447 z_dbg_gen_00320 near (5110.5, 3127.4, 11286.7): the corner vertex is
+    // part of one valid cell only, and that cell is hundreds of voxels wide, so any fixed
+    // inset from the corner moves the sample by voxels.
+    for (const float spacing : {400.f, 20.f}) {
+        CAPTURE(spacing);
+        auto points = planarGrid(3, 3, spacing);
+        points(0, 2) = points(2, 0) = points(2, 2) = {-1.f, -1.f, -1.f};
+        QuadSurface surface(points, {1, 1});
+        InterpolatedSurfaceIndex index(surface);
+        REQUIRE(index.patchCount() == 1);
+        const cv::Vec3f corner(spacing, spacing, 100.f);
+        const cv::Vec3f q = corner + cv::Vec3f(2.5f, 2.5f, 0.8f);
+        const float truth = static_cast<float>(cv::norm(q - corner));  // 3.625
+        const auto hit = index.nearest(q, 4.0f);
+        REQUIRE(hit);
+        checkConsistent(surface, *hit, q);
+        CHECK(hit->distance <= truth + 1e-3f);
+    }
+}
+
+TEST_CASE("pointers far from the grid's origin: the retry checks the sample, not the grid position")
+{
+    // gridToPtr() subtracts the grid's centre; with many columns the pointer of a cell
+    // near column 0 is large, and grid positions a few floats inside a cell round back to
+    // its edge in coord(). A retry that stops where the position looks inside the cell
+    // reads the hole there.
+    constexpr float spacing = 20.f;
+    auto points = planarGrid(4, 4000, spacing);
+    for (int r = 2; r < 4; ++r)
+        for (int c = 6; c < 9; ++c) points(r, c) = {-1.f, -1.f, -1.f};
+    QuadSurface surface(points, {1, 1});
+    InterpolatedSurfaceIndex index(surface);
+    std::vector<cv::Vec3f> queries;
+    for (const float d : {0.f, 0.25f, 1.f, 2.f}) {
+        for (const float y : {25.f, 30.f, 40.6f, 50.f}) queries.push_back({spacing * 5 + d, y, 100.5f});
+        for (const float x : {110.f, 130.f, 150.f, 170.f}) queries.push_back({x, spacing + d, 100.5f});
+    }
+    for (const cv::Vec3f& q : queries) {
+        CAPTURE(q);
+        const float truth = planarTruth(points, spacing, q);
+        REQUIRE(truth < 3.0f);
+        const auto hit = index.nearest(q, 4.0f);
+        REQUIRE(hit);
+        checkConsistent(surface, *hit, q);
+        // the pointer's own resolution here: ~1e-4 of a cell, 2e-3 voxels
+        CHECK(hit->distance <= truth + 1e-2f);
     }
 }

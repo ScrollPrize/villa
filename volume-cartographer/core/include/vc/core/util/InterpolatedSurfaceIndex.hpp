@@ -58,6 +58,9 @@ private:
     };
     bool controlNet(int col, int row, Net& net) const;
     void searchPatch(const Patch& patch, int patchIndex, const cv::Vec3d& query, Search& search) const;
+    // coord() at the patch position uv, or at the nearest position inward that coord()
+    // can sample; distance measured to query.
+    std::optional<Hit> sample(const Patch& patch, const cv::Vec2d& uv, const cv::Vec3d& query) const;
 
     const QuadSurface* surface_;
     std::shared_ptr<const vcr::grid::Surface> grid_;
