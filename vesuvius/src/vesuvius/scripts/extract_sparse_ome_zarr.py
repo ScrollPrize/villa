@@ -299,18 +299,8 @@ def copy_sparse_chunks(
     return copied_counts
 
 
-def _calibrated_multiscales(pitch_um, num_levels):
-    """Physical ZYX grid, relative to the centre of source voxel (0, 0, 0)."""
-    image = ome_multiscales(name="volume", levels=num_levels - 1,
-                            unit="micrometer", scale=(pitch_um,) * 3)
-    # The writer supplies the VC block-centre transform. The filter used to
-    # produce the source pixels is unknown to this exporter.
-    image.pop("metadata", None)
-    return image
-
-
 def _acquisition_calibration(source, base, num_levels):
-    """Recognize the unitless dyadic ZYX CT profile or our own calibrated export."""
+    """The multiscales and level-0 pitch of the unitless dyadic ZYX CT profile."""
     if getattr(source, "version", None) != 2 or len(base.shape) != 3:
         return None
     attrs = source.attrs
@@ -328,19 +318,11 @@ def _acquisition_calibration(source, base, num_levels):
     pitch = source.voxel_size
     if pitch is None or not np.isfinite(pitch) or pitch <= 0:
         return None
-    axes = [{"name": axis, "type": "space"} for axis in "zyx"]
-    if image.get("axes") == axes:
-        for level, dataset in enumerate(datasets):
-            scale = {"type": "scale", "scale": [2 ** level] * 3}
-            if dataset != {"path": str(level), "coordinateTransformations": [scale]}:
-                return None
-    else:
-        # Only re-extract our own calibrated output. Other dimensional inputs
-        # retain the exporter's original policy.
-        sidecar = source.metadata.documents.get("metadata.json")
-        if not isinstance(sidecar, dict) or sidecar.get("vesuvius_sparse_ct_version") != 1:
-            return None
-        if image != _calibrated_multiscales(pitch, len(datasets)):
+    if image.get("axes") != [{"name": axis, "type": "space"} for axis in "zyx"]:
+        return None
+    for level, dataset in enumerate(datasets):
+        scale = {"type": "scale", "scale": [2 ** level] * 3}
+        if dataset != {"path": str(level), "coordinateTransformations": [scale]}:
             return None
     for level in range(num_levels):
         factor = 2 ** level
@@ -364,13 +346,7 @@ def _acquisition_calibration(source, base, num_levels):
         transforms = local.get("coordinateTransformations")
         if transforms and transforms != datasets[level]["coordinateTransformations"]:
             return None
-    calibrated = _calibrated_multiscales(pitch, num_levels)
-    for dataset in calibrated["datasets"]:
-        for transform in dataset["coordinateTransformations"]:
-            # The native JSON writer can encode an overflowing component as null.
-            if not all(v is not None and np.isfinite(v) for v in transform[transform["type"]]):
-                return None
-    return calibrated, pitch
+    return dict(image, datasets=datasets[:num_levels]), pitch
 
 
 def extract_sparse_ome_zarr(
@@ -458,9 +434,10 @@ def extract_sparse_ome_zarr(
     if calibration is None:
         root.attrs["multiscales"] = [ome_multiscales(name="volume", levels=num_levels - 1, unit="micrometer")]
     else:
+        # Keep the source's unitless voxel grid: VC3D then places label overlays on it, as on the source.
         image, pitch = calibration
         root.attrs["multiscales"] = [image]
-        (output_zarr / "metadata.json").write_text(json.dumps({"voxel_size_um": pitch, "vesuvius_sparse_ct_version": 1}), encoding="utf-8")
+        (output_zarr / "metadata.json").write_text(json.dumps({"voxel_size_um": pitch}), encoding="utf-8")
     logger.info("Wrote OME-Zarr metadata")
 
     # Copy chunks
