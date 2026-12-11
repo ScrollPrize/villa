@@ -33,9 +33,15 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
+from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
+    draw_sheet_contours_on_ax,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     AtlasV9Dataset,
     collate_v9_batch,
+    pick_best_audit_slices,
+    rasterize_sheet_slice_masks_from_targets,
+    save_dataset_target_audit_figure,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     band_and_orient_loss,
@@ -48,6 +54,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     AtlasV9Model,
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
+    invert_oh_to_vol,
 )
 from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
 
@@ -157,25 +164,59 @@ def save_v9_val_figure(
     out_path: Path,
     ct_np: np.ndarray,
     code_np: np.ndarray,
+    target_band_np: np.ndarray,
+    target_normal_np: np.ndarray,
     band_p_np: np.ndarray,
     Q_t: torch.Tensor,
     phi_al_np: np.ndarray,
     dp48_np: np.ndarray,
     dp96_np: np.ndarray,
     sheet_pts_np: np.ndarray,
+    sheet_nrm_np: np.ndarray,
     sheet_val_np: np.ndarray,
     sheet_wid_np: np.ndarray,
     title: str,
-) -> None:
-    """Save 3x4 v9 diagnostic figure: CT+contours, band_p, sin(2pi phi), Q eigenvector RGB + aniso,
-    pyramid residuals (delta_phi_48, delta_phi_96), code map, and |grad_vx phi_96|."""
+    *,
+    z_slice: int | None = None,
+    y_slice: int | None = None,
+    save_targets_path: Path | None = None,
+    targets_title: str | None = None,
+) -> tuple[int, int]:
+    """Save crisp `clear_audits`-grade Prediction-vs-Target figure (3x4) and optionally its
+    paired 2x3 Target Audit figure (`save_targets_path`) at the exact same `(z_sl, y_sl)`.
+
+    Row 0: [0] Raw untouched CT | [1] XY CT + pred phi=k + GT k badges | [2] XZ CT + pred phi=k + GT k badges | [3] Pred band_p + phi=k + GT code=3 cavity outline
+    Row 1: [0] Pred |eigvec(Q)| RGB ribbons (band_p > 0.25) | [1] GT |target_normal| RGB ribbons (d1 < 2 vx) | [2] sin(2 pi phi) | [3] |grad_vx phi|
+    Row 2: [0] Aligned phase phi (turbo) | [1] Q anisotropy | [2] delta_phi_48 | [3] delta_phi_96
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    mid = ct_np.shape[0] // 2
-    vmin, vmax = np.percentile(ct_np, [2, 98])
+    auto_z, auto_y = pick_best_audit_slices(ct_np, code_np, sheet_pts_np, sheet_val_np, sheet_wid_np)
+    z_sl = int(z_slice) if z_slice is not None else auto_z
+    y_sl = int(y_slice) if y_slice is not None else auto_y
 
+    if save_targets_path is not None:
+        save_dataset_target_audit_figure(
+            save_targets_path,
+            {
+                "ct": ct_np,
+                "target_band": target_band_np,
+                "code": code_np,
+                "target_normal": target_normal_np,
+                "sheet_pts_zyx": sheet_pts_np,
+                "sheet_normals": sheet_nrm_np,
+                "sheet_valid": sheet_val_np,
+                "sheet_wrap_id": sheet_wid_np,
+            },
+            quads_by_sheet=None,
+            title=targets_title,
+            z_slice=z_sl,
+            y_slice=y_sl,
+        )
+
+    vmin, vmax = np.percentile(ct_np, [2, 98])
     fg = ct_np > 0
     pf_fg = phi_al_np[fg]
     pf_fg = pf_fg[np.isfinite(pf_fg)]
@@ -189,110 +230,294 @@ def save_v9_val_figure(
         levels = list(range(k_lo, k_hi + 1)) if k_hi >= k_lo else []
     else:
         levels = []
-    cmap_tab = plt.get_cmap("tab20")
-    level_colors = [cmap_tab(i % 20) for i in range(len(levels))]
-
-    fig, axes = plt.subplots(3, 4, figsize=(20.0, 14.5))
-
-    # Row 0: XY, XZ, YZ CT + phi_aligned=k contours + GT sheet clouds; band_p + contours
-    slice_specs = [
-        (0, ct_np[mid, :, :], phi_al_np[mid, :, :], 0, 2, 1, f"XY (Z={mid}) phi=k"),
-        (1, ct_np[:, mid, :], phi_al_np[:, mid, :], 1, 2, 0, f"XZ (Y={mid}) phi=k"),
-        (2, ct_np[:, :, mid], phi_al_np[:, :, mid], 2, 1, 0, f"YZ (X={mid}) phi=k"),
+    cmap_turbo = plt.get_cmap("turbo")
+    level_colors = [
+        cmap_turbo(0.08 + 0.84 * i / max(len(levels) - 1, 1)) for i in range(len(levels))
     ]
-    for col, ct_sl, phi_sl, ax_s, ax_h, ax_v, stitle in slice_specs:
-        ax = axes[0, col]
-        ax.imshow(ct_sl, cmap="gray", vmin=vmin, vmax=vmax)
-        if levels:
-            try:
-                ax.contour(np.ma.masked_where(ct_sl == 0, phi_sl), levels=levels, colors=level_colors, linewidths=1.8, alpha=0.95)
-            except ValueError:
-                pass
-        for si in range(sheet_pts_np.shape[0]):
-            gp = sheet_pts_np[si][sheet_val_np[si]]
-            m = np.abs(gp[:, ax_s] - mid) <= 1.5
-            if m.any():
-                ec = "yellow" if int(sheet_wid_np[si]) >= 0 else "white"
-                ax.scatter(gp[m, ax_h], gp[m, ax_v], s=10, facecolors="none", edgecolors=ec, linewidths=0.8, zorder=5)
-        ax.set_title(stitle, fontsize=9)
-        ax.axis("off")
 
-    axes[0, 3].imshow(band_p_np[mid], cmap="magma", vmin=0.0, vmax=1.0)
+    # Reconstruct crisp thin GT sheet masks directly from the exact batch tensors
+    masks_xy = rasterize_sheet_slice_masks_from_targets(
+        target_band_np, sheet_pts_np, sheet_nrm_np, sheet_val_np, slice_axis=0, slice_idx=z_sl
+    )
+    masks_xz = rasterize_sheet_slice_masks_from_targets(
+        target_band_np, sheet_pts_np, sheet_nrm_np, sheet_val_np, slice_axis=1, slice_idx=y_sl
+    )
+    wids_list = [int(v) for v in sheet_wid_np.tolist()]
+
+    fig, axes = plt.subplots(3, 4, figsize=(22.0, 15.6))
+
+    # Row 0: Untouched CT | XY CT + pred phi=k + GT k badges | XZ CT + pred phi=k + GT k badges | Pred band_p + code=3 outline
+    axes[0, 0].imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    axes[0, 0].set_title(f"1. Raw CT ONLY (XY Z={z_sl}) — reference", fontsize=10)
+    axes[0, 0].axis("off")
+
+    axes[0, 1].imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
     if levels:
         try:
-            axes[0, 3].contour(np.ma.masked_where(ct_np[mid] == 0, phi_al_np[mid]), levels=levels, colors="cyan", linewidths=1.2, alpha=0.9)
+            axes[0, 1].contour(
+                np.ma.masked_where(ct_np[z_sl] == 0, phi_al_np[z_sl]),
+                levels=levels, colors=level_colors, linewidths=1.8, alpha=0.95,
+            )
         except ValueError:
             pass
-    axes[0, 3].set_title(f"band_p + phi=k (Z={mid})", fontsize=9)
+    draw_sheet_contours_on_ax(axes[0, 1], masks_xy, wids_list, lw=0.9, add_labels=True, fontsize=8.0)
+    axes[0, 1].set_title(f"2. XY (Z={z_sl}): Pred phi=k + GT k badges", fontsize=10)
+    axes[0, 1].axis("off")
+
+    axes[0, 2].imshow(ct_np[:, y_sl, :], cmap="gray", vmin=vmin, vmax=vmax)
+    if levels:
+        try:
+            axes[0, 2].contour(
+                np.ma.masked_where(ct_np[:, y_sl, :] == 0, phi_al_np[:, y_sl, :]),
+                levels=levels, colors=level_colors, linewidths=1.8, alpha=0.95,
+            )
+        except ValueError:
+            pass
+    draw_sheet_contours_on_ax(axes[0, 2], masks_xz, wids_list, lw=0.9, add_labels=True, fontsize=8.0)
+    axes[0, 2].set_title(f"3. XZ (Y={y_sl}): Pred phi=k + GT k badges (3D)", fontsize=10)
+    axes[0, 2].axis("off")
+
+    axes[0, 3].imshow(band_p_np[z_sl], cmap="magma", vmin=0.0, vmax=1.0)
+    if levels:
+        try:
+            axes[0, 3].contour(
+                np.ma.masked_where(ct_np[z_sl] == 0, phi_al_np[z_sl]),
+                levels=levels, colors="cyan", linewidths=1.1, alpha=0.9,
+            )
+        except ValueError:
+            pass
+    c3_xy = ((code_np[z_sl] == 3) & (ct_np[z_sl] > 0)).astype(np.float32)
+    if c3_xy.any():
+        axes[0, 3].contour(c3_xy, levels=[0.5], colors=["lime"], linewidths=1.3, linestyles="dashed")
+    axes[0, 3].set_title("4. Pred band_p + phi=k (cyan) + GT code=3 (lime)", fontsize=10)
     axes[0, 3].axis("off")
 
-    # Row 1: sin(2pi phi), Q principal eigenvector RGB + quiver, raw phi_aligned, anisotropy (lam1-lam2)
-    axes[1, 0].imshow(np.sin(2.0 * np.pi * phi_al_np[mid]), cmap="RdBu_r", vmin=-1.0, vmax=1.0)
-    axes[1, 0].set_title(f"sin(2 pi phi_aligned) @ Z={mid}", fontsize=9)
+    # Row 1: Pred |eigvec(Q)| ribbons vs GT |target_normal| ribbons (side-by-side!), sin(2pi phi), |grad_vx phi|
+    bg_gray = np.clip((ct_np[z_sl].astype(np.float32) - vmin) / max(vmax - vmin, 1.0), 0.0, 1.0) * 0.35
+    with torch.no_grad():
+        Q_sl = Q_t[:, z_sl].float().cpu()  # (5, H, W)
+        n_sl, aniso_sl, _, _ = eigendecomp_Q_3x3(Q_sl, channel_dim=0)
+        n_sl_np = np.clip(np.abs(np.transpose(n_sl.numpy(), (1, 2, 0))), 0.0, 1.0)
+        aniso_np = aniso_sl.numpy()
+    vis_q = np.stack([bg_gray, bg_gray, bg_gray], axis=-1)
+    q_ribbon = band_p_np[z_sl] > 0.25
+    vis_q[q_ribbon] = n_sl_np[q_ribbon]
+    axes[1, 0].imshow(vis_q)
+    axes[1, 0].set_title("5. Pred |eigvec(Q)| RGB (ZYX) on band_p > 0.25", fontsize=10)
     axes[1, 0].axis("off")
 
-    with torch.no_grad():
-        Q_sl = Q_t[:, mid].float().cpu()  # (5, H, W)
-        n_sl, aniso_sl, _, _ = eigendecomp_Q_3x3(Q_sl, channel_dim=0)
-        n_sl_np = n_sl.numpy()  # (3, H, W) in (z, y, x)
-        aniso_np = aniso_sl.numpy()
-    # Display |n| RGB (sign-invariant visualization matching RP^2!)
-    axes[1, 1].imshow(np.clip(np.abs(np.transpose(n_sl_np, (1, 2, 0))), 0.0, 1.0))
-    axes[1, 1].set_title(f"|eigvec(Q+I/3)| RGB (ZYX) @ Z={mid}", fontsize=9)
+    tb_xy = target_band_np[z_sl].astype(np.float32) / 255.0
+    gt_n_rgb = np.clip(np.abs(np.transpose(target_normal_np[:, z_sl].astype(np.float32) / 127.0, (1, 2, 0))), 0.0, 1.0)
+    vis_gtn = np.stack([bg_gray, bg_gray, bg_gray], axis=-1)
+    vis_gtn[tb_xy > 0.33] = gt_n_rgb[tb_xy > 0.33]
+    axes[1, 1].imshow(vis_gtn)
+    axes[1, 1].set_title("6. GT |target_normal| RGB (ZYX) on d1 < 2 vx", fontsize=10)
     axes[1, 1].axis("off")
 
-    im_ph = axes[1, 2].imshow(phi_al_np[mid], cmap="turbo")
-    fig.colorbar(im_ph, ax=axes[1, 2], fraction=0.046)
-    axes[1, 2].set_title(f"Aligned phase phi @ Z={mid}", fontsize=9)
+    axes[1, 2].imshow(np.sin(2.0 * np.pi * phi_al_np[z_sl]), cmap="RdBu_r", vmin=-1.0, vmax=1.0)
+    axes[1, 2].set_title(f"7. sin(2 pi phi_aligned) @ Z={z_sl}", fontsize=10)
     axes[1, 2].axis("off")
-
-    im_an = axes[1, 3].imshow(aniso_np, cmap="viridis", vmin=0.0, vmax=1.0)
-    fig.colorbar(im_an, ax=axes[1, 3], fraction=0.046)
-    axes[1, 3].set_title(f"Q anisotropy (lam1 - lam2) @ Z={mid}", fontsize=9)
-    axes[1, 3].axis("off")
-
-    # Row 2: delta_phi_48, delta_phi_96, code map, |grad_vx phi|
-    m48 = dp48_np.shape[0] // 2
-    lim48 = max(0.05, float(np.percentile(np.abs(dp48_np), 99.5)))
-    im_48 = axes[2, 0].imshow(dp48_np[m48], cmap="RdBu_r", vmin=-lim48, vmax=lim48)
-    fig.colorbar(im_48, ax=axes[2, 0], fraction=0.046)
-    axes[2, 0].set_title(f"delta_phi_48 (rms={float(np.sqrt(np.mean(dp48_np**2))):.3f})", fontsize=9)
-    axes[2, 0].axis("off")
-
-    m96 = dp96_np.shape[0] // 2
-    lim96 = max(0.05, float(np.percentile(np.abs(dp96_np), 99.5)))
-    im_96 = axes[2, 1].imshow(dp96_np[m96], cmap="RdBu_r", vmin=-lim96, vmax=lim96)
-    fig.colorbar(im_96, ax=axes[2, 1], fraction=0.046)
-    axes[2, 1].set_title(f"delta_phi_96 (rms={float(np.sqrt(np.mean(dp96_np**2))):.3f})", fontsize=9)
-    axes[2, 1].axis("off")
-
-    axes[2, 2].imshow(ct_np[mid], cmap="gray", vmin=vmin, vmax=vmax)
-    c_sl = code_np[mid]
-    c3_cav = ((c_sl == 3) & (ct_np[mid] > 0)).astype(np.float32)
-    c2_sep = (c_sl == 2).astype(np.float32)
-    c1_bnd = (c_sl == 1).astype(np.float32)
-    if c3_cav.any():
-        axes[2, 2].contourf(c3_cav, levels=[0.5, 1.5], colors=[(1.0, 0.12, 0.12, 0.22)])
-        axes[2, 2].contour(c3_cav, levels=[0.5], colors=["red"], linewidths=1.5)
-    if c2_sep.any():
-        axes[2, 2].contour(c2_sep, levels=[0.5], colors=["yellow"], linewidths=1.1)
-    if c1_bnd.any():
-        axes[2, 2].contour(c1_bnd, levels=[0.5], colors=["lime"], linewidths=0.9)
-    axes[2, 2].set_title("GT code outlines (1=grn, 2=yel, 3_cav=red)", fontsize=9)
-    axes[2, 2].axis("off")
 
     gz, gy, gx = np.gradient(phi_al_np)
     gmag = np.sqrt(gz * gz + gy * gy + gx * gx)
-    im_gm = axes[2, 3].imshow(gmag[mid], cmap="plasma", vmin=0.0, vmax=0.20)
-    fig.colorbar(im_gm, ax=axes[2, 3], fraction=0.046)
-    axes[2, 3].set_title(f"|grad_vx phi| @ Z={mid} (stall <0.025)", fontsize=9)
+    im_gm = axes[1, 3].imshow(gmag[z_sl], cmap="plasma", vmin=0.0, vmax=0.20)
+    fig.colorbar(im_gm, ax=axes[1, 3], fraction=0.046)
+    axes[1, 3].set_title(f"8. |grad_vx phi| @ Z={z_sl} (stall <0.025)", fontsize=10)
+    axes[1, 3].axis("off")
+
+    # Row 2: Aligned phase phi, Q anisotropy, delta_phi_48, delta_phi_96
+    im_ph = axes[2, 0].imshow(phi_al_np[z_sl], cmap="turbo")
+    fig.colorbar(im_ph, ax=axes[2, 0], fraction=0.046)
+    axes[2, 0].set_title(f"9. Aligned phase phi @ Z={z_sl} (monotonicity check)", fontsize=10)
+    axes[2, 0].axis("off")
+
+    im_an = axes[2, 1].imshow(aniso_np, cmap="viridis", vmin=0.0, vmax=1.0)
+    fig.colorbar(im_an, ax=axes[2, 1], fraction=0.046)
+    axes[2, 1].set_title(f"10. Q anisotropy (lam1 - lam2) @ Z={z_sl}", fontsize=10)
+    axes[2, 1].axis("off")
+
+    z48 = min(dp48_np.shape[0] - 1, max(0, int(round(z_sl * dp48_np.shape[0] / max(ct_np.shape[0], 1)))))
+    lim48 = max(0.05, float(np.percentile(np.abs(dp48_np), 99.5)))
+    im_48 = axes[2, 2].imshow(dp48_np[z48], cmap="RdBu_r", vmin=-lim48, vmax=lim48)
+    fig.colorbar(im_48, ax=axes[2, 2], fraction=0.046)
+    axes[2, 2].set_title(f"11. delta_phi_48 (rms={float(np.sqrt(np.mean(dp48_np**2))):.3f})", fontsize=10)
+    axes[2, 2].axis("off")
+
+    z96 = min(dp96_np.shape[0] - 1, max(0, int(round(z_sl * dp96_np.shape[0] / max(ct_np.shape[0], 1)))))
+    lim96 = max(0.05, float(np.percentile(np.abs(dp96_np), 99.5)))
+    im_96 = axes[2, 3].imshow(dp96_np[z96], cmap="RdBu_r", vmin=-lim96, vmax=lim96)
+    fig.colorbar(im_96, ax=axes[2, 3], fraction=0.046)
+    axes[2, 3].set_title(f"12. delta_phi_96 (rms={float(np.sqrt(np.mean(dp96_np**2))):.3f})", fontsize=10)
     axes[2, 3].axis("off")
+
+    fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+    return z_sl, y_sl
+
+
+def save_v9_multiview_audit_figure(
+    out_path: Path,
+    ct1_np: np.ndarray,
+    ct2_np: np.ndarray,
+    phi1_96_t: torch.Tensor,
+    phi2_96_t: torch.Tensor,
+    shift_zyx: torch.Tensor,
+    flips2: torch.Tensor,
+    perm2: torch.Tensor,
+    title: str,
+) -> None:
+    """Save a crisp 1x4 multiview geometry & phase-consistency audit on a training pair:
+      [0] View 1 CT on overlap | [1] View 2 invert_oh(CT) on overlap |
+      [2] |CT1 - invert_oh(CT2)| (must be CT-aug-only, zero edge shift!) |
+      [3] |phi1 - align(phi2)| error map on overlap
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    flips_t = tuple(bool(x) for x in flips2.tolist())
+    perm_t = tuple(int(x) for x in perm2.tolist())
+    sz, sy, sx = (int(x) for x in shift_zyx.tolist())
+
+    ct2_al = invert_oh_to_vol(torch.from_numpy(ct2_np), flips_t, perm_t).numpy()
+    s = int(ct1_np.shape[0])
+    s1_z, s2_z = slice(max(0, sz), min(s, s + sz)), slice(max(0, -sz), min(s, s - sz))
+    s1_y, s2_y = slice(max(0, sy), min(s, s + sy)), slice(max(0, -sy), min(s, s - sy))
+    s1_x, s2_x = slice(max(0, sx), min(s, s + sx)), slice(max(0, -sx), min(s, s - sx))
+
+    c1_ov = ct1_np[s1_z, s1_y, s1_x]
+    c2_ov = ct2_al[s2_z, s2_y, s2_x]
+    if min(c1_ov.shape) < 8:
+        return
+
+    # Align phi2_96 into view-1 overlap and compute best sign + offset residual
+    p1 = phi1_96_t[0, 0].detach().float().cpu()
+    p2 = invert_oh_to_vol(phi2_96_t[0, 0].detach().float().cpu(), flips_t, perm_t)
+    s96 = int(p1.shape[0])
+    hz, hy, hx = sz // 2, sy // 2, sx // 2
+    p1_ov = p1[max(0, hz) : min(s96, s96 + hz), max(0, hy) : min(s96, s96 + hy), max(0, hx) : min(s96, s96 + hx)].numpy()
+    p2_ov = p2[max(0, -hz) : min(s96, s96 - hz), max(0, -hy) : min(s96, s96 - hy), max(0, -hx) : min(s96, s96 - hx)].numpy()
+    if p1_ov.shape != p2_ov.shape or p1_ov.size == 0:
+        return
+    d_pos = p1_ov - p2_ov
+    d_neg = p1_ov + p2_ov
+    r_pos = np.abs(d_pos - np.median(d_pos))
+    r_neg = np.abs(d_neg - np.median(d_neg))
+    err_phi = r_pos if float(r_pos.mean()) <= float(r_neg.mean()) else r_neg
+
+    z_c = c1_ov.shape[0] // 2
+    z_p = err_phi.shape[0] // 2
+    vmin, vmax = np.percentile(c1_ov, [2, 98])
+    ct_diff = np.abs(c1_ov[z_c].astype(np.float32) - c2_ov[z_c].astype(np.float32))
+
+    fig, axes = plt.subplots(1, 4, figsize=(21.0, 5.2))
+    axes[0].imshow(c1_ov[z_c], cmap="gray", vmin=vmin, vmax=vmax)
+    axes[0].set_title(f"1. View 1 CT overlap (Z={z_c}, shift={sz,sy,sx})", fontsize=9.5)
+    axes[0].axis("off")
+
+    axes[1].imshow(c2_ov[z_c], cmap="gray", vmin=vmin, vmax=vmax)
+    axes[1].set_title(f"2. View 2 inv_oh(CT) (flips={flips_t}, perm={perm_t})", fontsize=9.5)
+    axes[1].axis("off")
+
+    im_d = axes[2].imshow(ct_diff, cmap="inferno", vmin=0.0, vmax=max(40.0, float(np.percentile(ct_diff, 98))))
+    fig.colorbar(im_d, ax=axes[2], fraction=0.046)
+    axes[2].set_title(f"3. |CT1 - inv_oh(CT2)| (mean={float(ct_diff.mean()):.1f}, zero edge shift!)", fontsize=9.5)
+    axes[2].axis("off")
+
+    im_e = axes[3].imshow(err_phi[z_p], cmap="plasma", vmin=0.0, vmax=0.5)
+    fig.colorbar(im_e, ax=axes[3], fraction=0.046)
+    axes[3].set_title(f"4. |phi1 - align(phi2)| (mae={float(err_phi.mean()):.3f} wraps)", fontsize=9.5)
+    axes[3].axis("off")
 
     fig.suptitle(title, fontsize=11)
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=120)
+    fig.savefig(out_path, dpi=130)
     plt.close(fig)
+
+
+@torch.no_grad()
+def _log_train_batch_audit(
+    model: nn.Module,
+    ema_model: nn.Module,
+    batch: dict,
+    device: torch.device,
+    vis_dir: Path,
+    step: int,
+    *,
+    multiview_only: bool = False,
+) -> None:
+    """Save crisp human-verifiable TRAINING batch target + prediction (+ multiview) audits on rank 0."""
+    b_size = int(batch["ct"].shape[0])
+    # Pick the batch item with the most certified wraps (fallback to 0)
+    best_ci, best_nc = 0, -1
+    for ci in range(b_size):
+        sel_c = batch["sheet_cube_idx"] == ci
+        wids = batch["sheet_wrap_id"][sel_c].tolist()
+        nc = len({int(v) for v in wids if int(v) >= 0})
+        if nc > best_nc:
+            best_nc, best_ci = nc, ci
+    if multiview_only and bool(batch["mv_has_pair"].item()):
+        best_ci = int(batch["mv_cube_idx"].item())
+
+    ct_pick = batch["ct"][best_ci : best_ci + 1].to(device, non_blocking=True)
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        out = model(ct_pick)
+    bp_i = out["band"][0, 0].sigmoid().detach().float().cpu().numpy()
+    d, h, w = (int(v) for v in ct_pick.shape[1:])
+    phi_192 = trilinear_upsample_3d(out["phi_96"][0:1].float(), (d, h, w))
+    phi_al, _, _ = align_phase_circular_3d(phi_192, out["band"][0:1].sigmoid(), band_thresh=0.50)
+
+    scr = str(batch["scroll"][best_ci])
+    lx, ly, lz = batch["low_xyz"][best_ci].tolist()
+    sel = batch["sheet_cube_idx"] == best_ci
+    s_wid_np = batch["sheet_wrap_id"][sel].numpy()
+    cert_ks = sorted({int(v) for v in s_wid_np.tolist() if int(v) >= 0})
+
+    if not multiview_only:
+        save_v9_val_figure(
+            vis_dir / f"train_{step:06d}_{scr}_z{lz}_preds.png",
+            batch["ct"][best_ci].numpy(),
+            batch["code"][best_ci].numpy(),
+            batch["target_band"][best_ci].numpy(),
+            batch["target_normal"][best_ci].numpy(),
+            bp_i,
+            out["Q"][0].detach().float(),
+            phi_al[0, 0].detach().float().cpu().numpy(),
+            out["delta_phi_48"][0, 0].detach().float().cpu().numpy(),
+            out["delta_phi_96"][0, 0].detach().float().cpu().numpy(),
+            batch["sheet_pts_zyx"][sel].numpy(),
+            batch["sheet_normals"][sel].numpy(),
+            batch["sheet_valid"][sel].numpy(),
+            s_wid_np,
+            f"TRAIN Step {step} Preds vs Aug Targets | {scr} ({lx},{ly},{lz}) | certified k={cert_ks}",
+            save_targets_path=vis_dir / f"train_{step:06d}_{scr}_z{lz}_targets.png",
+            targets_title=f"TRAIN Step {step} Augmented Target Audit (O_h + CT aug) | {scr} ({lx},{ly},{lz}) | k={cert_ks}",
+        )
+
+    if bool(batch["mv_has_pair"].item()):
+        mv_ci = int(batch["mv_cube_idx"].item())
+        ct1_t = batch["ct"][mv_ci : mv_ci + 1].to(device, non_blocking=True)
+        mv_ct_t = batch["mv_ct_pair"].to(device, non_blocking=True)
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            p1_96 = out["phi_96"][0:1] if mv_ci == best_ci else model(ct1_t)["phi_96"]
+            p2_96 = ema_model(mv_ct_t)["phi_96"]
+        mv_scr = str(batch["scroll"][mv_ci])
+        mlx, mly, mlz = batch["low_xyz"][mv_ci].tolist()
+        save_v9_multiview_audit_figure(
+            vis_dir / f"train_{step:06d}_{mv_scr}_z{mlz}_multiview.png",
+            batch["ct"][mv_ci].numpy(),
+            batch["mv_ct_pair"][0].numpy(),
+            p1_96,
+            p2_96,
+            batch["mv_shift_zyx"],
+            batch["mv_flips2"],
+            batch["mv_perm2"],
+            f"TRAIN Step {step} Multiview Alignment & Phase Audit | {mv_scr} ({mlx},{mly},{mlz})",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +654,9 @@ def run_validation(
     sums: dict[str, float] = {}
     counts: dict[str, int] = {}
     dice_num, dice_den = 0.0, 0.0
+    vis_dir = out_dir / "vis_val"
     vis_done = 0
+    fallback_vis_items: list[dict] = []
     seen_cubes: set[tuple[str, tuple[int, int, int]]] = set()
 
     for b_idx, batch in enumerate(val_loader):
@@ -490,28 +717,82 @@ def run_validation(
                     sums[ek] = sums.get(ek, 0.0) + ev
                     counts[ek] = counts.get(ek, 0) + 1
 
+            # Prioritize saving human-verifiable visual audits on rich multi-wrap certified cubes!
             if vis_done < int(n_vis_cubes):
+                s_wid_np = batch["sheet_wrap_id"][sel].numpy()
+                n_cert_k = len({int(v) for v in s_wid_np.tolist() if int(v) >= 0})
                 d, h, w = (int(v) for v in ct_i.shape)
-                phi_192 = trilinear_upsample_3d(out["phi_96"][out_i : out_i + 1].float(), (d, h, w))
-                phi_al, _, _ = align_phase_circular_3d(phi_192, bp_i[None], band_thresh=0.50)
-                lx, ly, lz = batch["low_xyz"][ci].tolist()
-                save_v9_val_figure(
-                    out_dir / f"val_{step:06d}_cube{vis_done}.png",
-                    batch["ct"][ci].numpy(),
-                    batch["code"][ci].numpy(),
-                    bp_i[0].detach().float().cpu().numpy(),
-                    out["Q"][out_i].detach().float(),
-                    phi_al[0, 0].detach().float().cpu().numpy(),
-                    out["delta_phi_48"][out_i, 0].detach().float().cpu().numpy(),
-                    out["delta_phi_96"][out_i, 0].detach().float().cpu().numpy(),
-                    batch["sheet_pts_zyx"][sel].numpy(),
-                    batch["sheet_valid"][sel].numpy(),
-                    batch["sheet_wrap_id"][sel].numpy(),
-                    f"v9 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) [{batch['val_source'][ci]}] | "
-                    f"cert={cube_m['err_true_cert']:.2f}vx wc_acc={cube_m['wrap_count_exact_acc']:.2f} "
-                    f"iso_p={cube_m['iso_precision_near']:.2f} deg={cube_m['orient_deg_err']:.1f}",
-                )
-                vis_done += 1
+                if n_cert_k >= 2:
+                    phi_192 = trilinear_upsample_3d(out["phi_96"][out_i : out_i + 1].float(), (d, h, w))
+                    phi_al, _, _ = align_phase_circular_3d(phi_192, bp_i[None], band_thresh=0.50)
+                    lx, ly, lz = batch["low_xyz"][ci].tolist()
+                    scr = str(batch["scroll"][ci])
+                    tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
+                    save_v9_val_figure(
+                        vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
+                        batch["ct"][ci].numpy(),
+                        batch["code"][ci].numpy(),
+                        batch["target_band"][ci].numpy(),
+                        batch["target_normal"][ci].numpy(),
+                        bp_i[0].detach().float().cpu().numpy(),
+                        out["Q"][out_i].detach().float(),
+                        phi_al[0, 0].detach().float().cpu().numpy(),
+                        out["delta_phi_48"][out_i, 0].detach().float().cpu().numpy(),
+                        out["delta_phi_96"][out_i, 0].detach().float().cpu().numpy(),
+                        batch["sheet_pts_zyx"][sel].numpy(),
+                        batch["sheet_normals"][sel].numpy(),
+                        batch["sheet_valid"][sel].numpy(),
+                        s_wid_np,
+                        f"VAL Step {step} Preds vs Targets | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}] | "
+                        f"cert={cube_m['err_true_cert']:.2f}vx wc_acc={cube_m['wrap_count_exact_acc']:.2f} "
+                        f"iso_p={cube_m['iso_precision_near']:.2f} deg={cube_m['orient_deg_err']:.1f}",
+                        save_targets_path=(None if tgt_path.exists() else tgt_path),
+                        targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}] | certified k={sorted({int(v) for v in s_wid_np.tolist() if int(v) >= 0})}",
+                    )
+                    vis_done += 1
+                elif len(fallback_vis_items) < int(n_vis_cubes):
+                    phi_192 = trilinear_upsample_3d(out["phi_96"][out_i : out_i + 1].float(), (d, h, w))
+                    phi_al, _, _ = align_phase_circular_3d(phi_192, bp_i[None], band_thresh=0.50)
+                    fallback_vis_items.append({
+                        "ct": batch["ct"][ci].numpy(),
+                        "code": batch["code"][ci].numpy(),
+                        "target_band": batch["target_band"][ci].numpy(),
+                        "target_normal": batch["target_normal"][ci].numpy(),
+                        "band_p": bp_i[0].detach().float().cpu().numpy(),
+                        "Q": out["Q"][out_i].detach().float().cpu(),
+                        "phi_al": phi_al[0, 0].detach().float().cpu().numpy(),
+                        "dp48": out["delta_phi_48"][out_i, 0].detach().float().cpu().numpy(),
+                        "dp96": out["delta_phi_96"][out_i, 0].detach().float().cpu().numpy(),
+                        "s_pts": batch["sheet_pts_zyx"][sel].numpy(),
+                        "s_nrm": batch["sheet_normals"][sel].numpy(),
+                        "s_val": batch["sheet_valid"][sel].numpy(),
+                        "s_wid": s_wid_np,
+                        "scroll": str(batch["scroll"][ci]),
+                        "low_xyz": batch["low_xyz"][ci].tolist(),
+                        "val_source": str(batch["val_source"][ci]),
+                        "cube_m": dict(cube_m),
+                    })
+
+    # Top up remaining vis slots with fallback cubes if val set had fewer than n_vis_cubes certified cubes
+    for fb in fallback_vis_items:
+        if vis_done >= int(n_vis_cubes):
+            break
+        lx, ly, lz = fb["low_xyz"]
+        scr = fb["scroll"]
+        cm = fb["cube_m"]
+        tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
+        save_v9_val_figure(
+            vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
+            fb["ct"], fb["code"], fb["target_band"], fb["target_normal"],
+            fb["band_p"], fb["Q"], fb["phi_al"], fb["dp48"], fb["dp96"],
+            fb["s_pts"], fb["s_nrm"], fb["s_val"], fb["s_wid"],
+            f"VAL Step {step} Preds vs Targets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}] | "
+            f"cert={cm['err_true_cert']:.2f}vx wc_acc={cm['wrap_count_exact_acc']:.2f} "
+            f"iso_p={cm['iso_precision_near']:.2f} deg={cm['orient_deg_err']:.1f}",
+            save_targets_path=(None if tgt_path.exists() else tgt_path),
+            targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
+        )
+        vis_done += 1
 
     res = {k: sums[k] / max(counts[k], 1) for k in sums}
     res["band_dice"] = dice_num / max(dice_den, 1.0)
@@ -777,6 +1058,7 @@ def main() -> None:
     acc_n = 0
     total_steps = int(cfg["steps"])
     inv_accum = 1.0 / float(accum)
+    logged_first_mv = False
 
     model.train()
     for step in range(start_step + 1, total_steps + 1):
@@ -851,6 +1133,19 @@ def main() -> None:
         )
         acc_loss += step_loss
         acc_n += 1
+
+        # Log crisp human-verifiable TRAINING batch target + prediction (+ multiview) audits on rank 0
+        if is_main:
+            is_train_vis = (step == start_step + 1) or (step % int(cfg["val_every"]) == 0) or (step == total_steps)
+            if is_train_vis:
+                _log_train_batch_audit(model, ema_model, batch, device, out_dir / "vis_train", step)
+                if bool(batch["mv_has_pair"].item()):
+                    logged_first_mv = True
+            elif (not logged_first_mv) and bool(batch["mv_has_pair"].item()):
+                _log_train_batch_audit(
+                    model, ema_model, batch, device, out_dir / "vis_train", step, multiview_only=True
+                )
+                logged_first_mv = True
 
         if step % int(cfg["log_every"]) == 0:
             if is_main:

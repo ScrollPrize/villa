@@ -1234,11 +1234,144 @@ def collate_v9_batch(items: list[dict]) -> dict:
     }
 
 
+def rasterize_sheet_slice_masks_from_targets(
+    target_band: np.ndarray,
+    sheet_pts_zyx: np.ndarray,
+    sheet_normals: np.ndarray,
+    sheet_valid: np.ndarray,
+    slice_axis: int,
+    slice_idx: int,
+    *,
+    band_thresh: float = 0.65,
+) -> list[np.ndarray]:
+    """Reconstruct crisp 1-voxel-thin per-sheet 2D masks on `slice_axis == slice_idx` directly
+    from collated dataset target tensors (`target_band`, `sheet_pts_zyx`, `sheet_normals`, `sheet_valid`).
+
+    Uses plane-aligned Mahalanobis surfel distance `64 * ((p - q) . n)^2 + ||p - q||^2` so tightly
+    packed parallel sheets (even 2.5 vx apart) never bleed into each other, and works identically
+    on both raw val cubes and randomly `O_h`-augmented training crops.
+    """
+    side = int(target_band.shape[0])
+    m_sheets = int(sheet_pts_zyx.shape[0])
+    if m_sheets == 0:
+        return []
+
+    tb_f = target_band.astype(np.float32) / 255.0 if target_band.dtype == np.uint8 else target_band.astype(np.float32)
+    if slice_axis == 0:
+        sl_tb = tb_f[slice_idx, :, :]
+        ax_r, ax_c = 1, 2
+    elif slice_axis == 1:
+        sl_tb = tb_f[:, slice_idx, :]
+        ax_r, ax_c = 0, 2
+    else:
+        sl_tb = tb_f[:, :, slice_idx]
+        ax_r, ax_c = 0, 1
+
+    rr, cc = np.nonzero(sl_tb >= float(band_thresh))
+    masks = [np.zeros((side, side), dtype=bool) for _ in range(m_sheets)]
+
+    # Gather valid surfels near the requested slice (within +-28 vx along slice_axis)
+    q_list, n_list, s_list = [], [], []
+    for si in range(m_sheets):
+        v = sheet_valid[si].astype(bool)
+        if not v.any():
+            continue
+        pts_s = sheet_pts_zyx[si, v].astype(np.float32)
+        nrm_s = sheet_normals[si, v].astype(np.float32)
+        near_sl = np.abs(pts_s[:, slice_axis] - float(slice_idx)) <= 28.0
+        if not near_sl.any():
+            continue
+        q_list.append(pts_s[near_sl])
+        n_list.append(nrm_s[near_sl])
+        s_list.append(np.full((int(near_sl.sum()),), si, dtype=np.int32))
+
+    if rr.size > 0 and q_list:
+        q_all = np.concatenate(q_list, axis=0)  # (K, 3)
+        n_all = np.concatenate(n_list, axis=0)  # (K, 3)
+        n_len = np.linalg.norm(n_all, axis=-1, keepdims=True)
+        n_all = n_all / np.maximum(n_len, 1e-6)
+        s_all = np.concatenate(s_list, axis=0)  # (K,)
+
+        pix_zyx = np.empty((rr.size, 3), dtype=np.float32)
+        pix_zyx[:, slice_axis] = float(slice_idx)
+        pix_zyx[:, ax_r] = rr.astype(np.float32)
+        pix_zyx[:, ax_c] = cc.astype(np.float32)
+
+        owner = np.full((rr.size,), -1, dtype=np.int32)
+        chunk = 512
+        for st in range(0, rr.size, chunk):
+            p = pix_zyx[st : st + chunk]  # (C, 3)
+            diff = p[:, None, :] - q_all[None, :, :]  # (C, K, 3)
+            d_perp = (diff * n_all[None, :, :]).sum(axis=-1)
+            d_sq = (diff * diff).sum(axis=-1)
+            score = 64.0 * (d_perp * d_perp) + d_sq
+            best_k = np.argmin(score, axis=1)
+            best_sc = score[np.arange(p.shape[0]), best_k]
+            # Only assign if reasonably close to a surfel (avoids claiming distant unlabeled artifacts)
+            ok = best_sc < (36.0 * 36.0)
+            owner[st : st + chunk] = np.where(ok, s_all[best_k], -1)
+
+        for si in range(m_sheets):
+            sel = owner == si
+            if sel.any():
+                masks[si][rr[sel], cc[sel]] = True
+
+    # Ensure thin continuous ribbons for crisp contour drawing
+    st3 = np.ones((3, 3), dtype=bool)
+    for si in range(m_sheets):
+        if masks[si].any():
+            masks[si] = nd.binary_closing(masks[si], structure=st3)
+    return masks
+
+
+def pick_best_audit_slices(
+    ct: np.ndarray,
+    code: np.ndarray,
+    sheet_pts_zyx: np.ndarray | None = None,
+    sheet_valid: np.ndarray | None = None,
+    sheet_wrap_id: np.ndarray | None = None,
+) -> tuple[int, int]:
+    """Deterministically pick `(z_sl, y_sl)` maximizing visible certified sheets + `code=3` cavities."""
+    side = int(ct.shape[0])
+    cav_mask = (code == 3) & (ct > 0)
+    margin = min(16, side // 6)
+
+    def _pick_axis(axis: int) -> int:
+        reduce_axes = tuple(i for i in range(3) if i != axis)
+        cav_cnt = cav_mask.sum(axis=reduce_axes).astype(np.float32)
+        score = np.sqrt(np.maximum(cav_cnt, 0.0))
+        if (
+            sheet_pts_zyx is not None
+            and sheet_valid is not None
+            and sheet_wrap_id is not None
+            and sheet_pts_zyx.shape[0] > 0
+        ):
+            for c_idx in range(margin, side - margin):
+                n_cert_vis = 0
+                n_any_vis = 0
+                for si in range(sheet_pts_zyx.shape[0]):
+                    v = sheet_valid[si].astype(bool)
+                    if not v.any():
+                        continue
+                    pts_s = sheet_pts_zyx[si, v]
+                    if int((np.abs(pts_s[:, axis] - float(c_idx)) <= 3.0).sum()) >= 3:
+                        n_any_vis += 1
+                        if int(sheet_wrap_id[si]) >= 0:
+                            n_cert_vis += 1
+                score[c_idx] += 25.0 * n_cert_vis + 5.0 * n_any_vis
+        sub = score[margin : side - margin]
+        if sub.size > 0 and float(sub.max()) > 0.0:
+            return int(margin + int(np.argmax(sub)))
+        return side // 2
+
+    return _pick_axis(0), _pick_axis(1)
+
+
 def save_dataset_target_audit_figure(
     out_path: Path,
     item: dict,
-    quads_by_sheet: list[np.ndarray],
-    sheet_wrap_ids: list[int],
+    quads_by_sheet: list[np.ndarray] | None = None,
+    sheet_wrap_ids: list[int] | None = None,
     *,
     title: str | None = None,
     z_slice: int | None = None,
@@ -1251,6 +1384,11 @@ def save_dataset_target_audit_figure(
       [1,0] Exact native-quad `target_band` (0..1) + smooth dashed cyan `code=3` outline
       [1,1] Thin sign-invariant `|target_normal|` RGB (ZYX) on `target_band > 0.33` ribbons
       [1,2] Orthogonal XZ slice (`Y=y_sl`) + certified `k` badges + smooth `code=3` outline (3D check)
+
+    When `quads_by_sheet` is `None` (e.g. directly inside `train.py` on collated training or val
+    batches), continuous per-sheet curves are reconstructed directly from the batch's `target_band`,
+    `sheet_pts_zyx`, `sheet_normals`, `sheet_valid`, and `sheet_wrap_id` tensors (automatically
+    reflecting random `O_h` augmentations!).
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -1260,22 +1398,36 @@ def save_dataset_target_audit_figure(
     tb = item["target_band"].numpy() if torch.is_tensor(item["target_band"]) else np.asarray(item["target_band"])
     code = item["code"].numpy() if torch.is_tensor(item["code"]) else np.asarray(item["code"])
     tn = item["target_normal"].numpy() if torch.is_tensor(item["target_normal"]) else np.asarray(item["target_normal"])
+    s_pts = item.get("sheet_pts_zyx")
+    s_nrm = item.get("sheet_normals")
+    s_val = item.get("sheet_valid")
+    s_wid = item.get("sheet_wrap_id")
+    if s_pts is not None and torch.is_tensor(s_pts):
+        s_pts = s_pts.detach().cpu().numpy()
+    if s_nrm is not None and torch.is_tensor(s_nrm):
+        s_nrm = s_nrm.detach().cpu().numpy()
+    if s_val is not None and torch.is_tensor(s_val):
+        s_val = s_val.detach().cpu().numpy()
+    if s_wid is not None and torch.is_tensor(s_wid):
+        s_wid = s_wid.detach().cpu().numpy()
+
+    if sheet_wrap_ids is None:
+        sheet_wrap_ids = [int(v) for v in s_wid.tolist()] if s_wid is not None else []
+
     side = int(ct.shape[0])
-
     cav_mask = (code == 3) & (ct > 0)
-    if z_slice is None:
-        cav_z = cav_mask.sum(axis=(1, 2))
-        z_sl = int(np.argmax(cav_z)) if int(cav_z.max()) > 50 else side // 2
-    else:
-        z_sl = int(z_slice)
-    if y_slice is None:
-        cav_y = cav_mask.sum(axis=(0, 2))
-        y_sl = int(np.argmax(cav_y)) if int(cav_y.max()) > 50 else side // 2
-    else:
-        y_sl = int(y_slice)
+    auto_z, auto_y = pick_best_audit_slices(ct, code, s_pts, s_val, s_wid)
+    z_sl = int(z_slice) if z_slice is not None else auto_z
+    y_sl = int(y_slice) if y_slice is not None else auto_y
 
-    masks_xy = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=0, slice_idx=z_sl, side=side)
-    masks_xz = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=1, slice_idx=y_sl, side=side)
+    if quads_by_sheet is not None:
+        masks_xy = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=0, slice_idx=z_sl, side=side)
+        masks_xz = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=1, slice_idx=y_sl, side=side)
+    elif s_pts is not None and s_nrm is not None and s_val is not None:
+        masks_xy = rasterize_sheet_slice_masks_from_targets(tb, s_pts, s_nrm, s_val, slice_axis=0, slice_idx=z_sl)
+        masks_xz = rasterize_sheet_slice_masks_from_targets(tb, s_pts, s_nrm, s_val, slice_axis=1, slice_idx=y_sl)
+    else:
+        masks_xy, masks_xz = [], []
 
     vmin, vmax = float(np.percentile(ct, 2)), float(np.percentile(ct, 98))
     fig, axes = plt.subplots(2, 3, figsize=(20.0, 12.8))
@@ -1285,24 +1437,34 @@ def save_dataset_target_audit_figure(
     axes[0, 0].set_title(f"1. Raw CT ONLY (XY Z={z_sl}) — count wraps with your eyes", fontsize=10)
     axes[0, 0].axis("off")
 
-    # [0, 1] Raw CT + thin continuous GT sheet curves & certified k badges
+    # [0, 1] Raw CT + thin continuous GT sheet curves & certified k badges + sampled cloud dots
     axes[0, 1].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
     draw_sheet_contours_on_ax(axes[0, 1], masks_xy, sheet_wrap_ids, lw=1.6, add_labels=True)
-    axes[0, 1].set_title("2. Target Sheet Winding IDs (solid=certified k, dashed=unc)", fontsize=10)
+    if s_pts is not None and s_val is not None and s_pts.shape[0] > 0:
+        for si in range(s_pts.shape[0]):
+            gp = s_pts[si, s_val[si].astype(bool)]
+            m_sl = np.abs(gp[:, 0] - float(z_sl)) <= 1.5
+            if m_sl.any():
+                axes[0, 1].scatter(gp[m_sl, 2], gp[m_sl, 1], s=14, color="cyan", edgecolors="black", linewidths=0.4, zorder=7)
+    axes[0, 1].set_title("2. Target Sheet Winding IDs (solid=k, dashed=unc, dots=sheet_pts)", fontsize=10)
     axes[0, 1].axis("off")
 
-    # [0, 2] Raw CT + smooth translucent code=3 cavity outline (red) & code=2 sep (yellow)
+    # [0, 2] Raw CT + smooth translucent code=3 cavity outline (red), padding (cyan), & code=2 sep (yellow)
     axes[0, 2].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
     c3_xy = ((code[z_sl] == 3) & (ct[z_sl] > 0)).astype(np.float32)
+    c3_pad_xy = ((code[z_sl] == 3) & (ct[z_sl] == 0)).astype(np.float32)
     c2_xy = (code[z_sl] == 2).astype(np.float32)
     if c3_xy.any():
         axes[0, 2].contourf(c3_xy, levels=[0.5, 1.5], colors=[(1.0, 0.12, 0.12, 0.20)])
         axes[0, 2].contour(c3_xy, levels=[0.5], colors=["red"], linewidths=1.8)
+    if c3_pad_xy.any():
+        axes[0, 2].contourf(c3_pad_xy, levels=[0.5, 1.5], colors=[(0.0, 0.8, 1.0, 0.22)])
+        axes[0, 2].contour(c3_pad_xy, levels=[0.5], colors=["cyan"], linewidths=1.2)
     if c2_xy.any():
         axes[0, 2].contour(c2_xy, levels=[0.5], colors=["yellow"], linewidths=1.1)
     draw_sheet_contours_on_ax(axes[0, 2], masks_xy, sheet_wrap_ids, lw=1.1, add_labels=False)
     axes[0, 2].set_title(
-        f"3. Raw CT + smooth code=3 cavity ({int(cav_mask.sum()) // 1000}k vox, red) & sep (yel)",
+        f"3. Raw CT + code=3 cavity ({int(cav_mask.sum()) // 1000}k vox, red) & sep (yel)",
         fontsize=10,
     )
     axes[0, 2].axis("off")
@@ -1323,7 +1485,7 @@ def save_dataset_target_audit_figure(
     vis_n = np.stack([bg_gray, bg_gray, bg_gray], axis=-1)
     vis_n[thin_m] = n_rgb[thin_m]
     axes[1, 1].imshow(vis_n)
-    axes[1, 1].set_title("5. |target_normal| RGB (ZYX) on thin sheet ribbons (d1 < 2 vx)", fontsize=10)
+    axes[1, 1].set_title("5. |target_normal| RGB (R=|nz| G=|ny| B=|nx|, d1 < 2 vx)", fontsize=10)
     axes[1, 1].axis("off")
 
     # [1, 2] Orthogonal XZ slice (Y=y_sl) with continuous k badges + smooth code=3 outline
@@ -1339,7 +1501,8 @@ def save_dataset_target_audit_figure(
     if title is None:
         cert_ks = sorted({int(w) for w in sheet_wrap_ids if int(w) >= 0})
         scr = item.get("scroll", "scroll")
-        low_xyz = item["low_xyz"].tolist() if torch.is_tensor(item["low_xyz"]) else list(item["low_xyz"])
+        raw_low = item.get("low_xyz", [0, 0, 0])
+        low_xyz = raw_low.tolist() if torch.is_tensor(raw_low) else list(raw_low)
         title = (
             f"Dataset Target Audit | {scr} {tuple(low_xyz)} | XY Z={z_sl}, XZ Y={y_sl} | "
             f"certified k={cert_ks} ({sum(w >= 0 for w in sheet_wrap_ids)}/{len(sheet_wrap_ids)} sheets)"

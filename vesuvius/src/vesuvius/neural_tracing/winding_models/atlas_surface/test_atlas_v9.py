@@ -805,13 +805,18 @@ def test_tiled_z2_sign_sync_offset_sync_and_umbilicus_branch_cut():
 
 
 def test_audit_figure_helpers_smoke(tmp_path):
-    """Verify both built-in human-verifiable audit figure helpers render cleanly without errors."""
+    """Verify all built-in human-verifiable audit figure helpers (cert, dataset, train/val, multiview) render cleanly."""
+    import torch
     from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
         save_certification_diagnostic_figure,
     )
     from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
         build_v9_crop_targets,
         save_dataset_target_audit_figure,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.train import (
+        save_v9_multiview_audit_figure,
+        save_v9_val_figure,
     )
 
     side = 64
@@ -821,10 +826,15 @@ def test_audit_figure_helpers_smoke(tmp_path):
     built = build_v9_crop_targets(ct, [p0, p1], points_per_sheet=32, rng=np.random.default_rng(1))
     item = {**built, "ct": ct, "scroll": "Synthetic", "low_xyz": [0, 0, 0]}
 
+    # 1) Dataset target audit (explicit quads AND batch-tensor-only reconstruction quads_by_sheet=None)
     ds_png = tmp_path / "ds_audit.png"
     save_dataset_target_audit_figure(ds_png, item, [p0["quads_zyx"], p1["quads_zyx"]], [0, 1])
     assert ds_png.exists() and ds_png.stat().st_size > 1000
+    ds_batch_png = tmp_path / "ds_audit_batch.png"
+    save_dataset_target_audit_figure(ds_batch_png, item, quads_by_sheet=None)
+    assert ds_batch_png.exists() and ds_batch_png.stat().st_size > 1000
 
+    # 2) Certification diagnostic figure
     bp = built["target_band"].astype(np.float32) / 255.0
     pdata = {
         0: {"pts_zyx": built["sheet_pts_zyx"][0], "quads_local_zyx": p0["quads_zyx"]},
@@ -838,6 +848,51 @@ def test_audit_figure_helpers_smoke(tmp_path):
     cert_png = tmp_path / "cert_audit.png"
     save_certification_diagnostic_figure(cert_png, ct, bp, pdata, paths, {0: 0, 1: 1}, "Smoke cert")
     assert cert_png.exists() and cert_png.stat().st_size > 1000
+
+    # 3) Train/Val Preds-vs-Targets figure + paired Targets audit
+    pred_png = tmp_path / "val_preds.png"
+    tgt_png = tmp_path / "val_targets.png"
+    Q_t = torch.zeros((5, side, side, side), dtype=torch.float32)
+    Q_t[0] = 2.0 / 3.0
+    Q_t[1] = -1.0 / 3.0
+    phi_al = np.linspace(0.0, 2.0, side, dtype=np.float32)[:, None, None].repeat(side, axis=1).repeat(side, axis=2)
+    save_v9_val_figure(
+        pred_png,
+        ct,
+        built["code"],
+        built["target_band"],
+        built["target_normal"],
+        bp,
+        Q_t,
+        phi_al,
+        np.zeros((side // 4, side // 4, side // 4), dtype=np.float32),
+        np.zeros((side // 2, side // 2, side // 2), dtype=np.float32),
+        built["sheet_pts_zyx"],
+        built["sheet_normals"],
+        built["sheet_valid"],
+        built["sheet_wrap_id"],
+        "Smoke val preds",
+        save_targets_path=tgt_png,
+    )
+    assert pred_png.exists() and pred_png.stat().st_size > 1000
+    assert tgt_png.exists() and tgt_png.stat().st_size > 1000
+
+    # 4) Multiview audit figure
+    mv_png = tmp_path / "train_mv.png"
+    p96 = torch.from_numpy(phi_al[::2, ::2, ::2])[None, None]
+    save_v9_multiview_audit_figure(
+        mv_png,
+        ct,
+        ct,
+        p96,
+        p96 + 0.5,
+        torch.tensor([4, -4, 0], dtype=torch.long),
+        torch.tensor([False, False, False], dtype=torch.bool),
+        torch.tensor([0, 1, 2], dtype=torch.long),
+        "Smoke multiview",
+    )
+    assert mv_png.exists() and mv_png.stat().st_size > 1000
+
 
 
 
