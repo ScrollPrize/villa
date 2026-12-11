@@ -121,12 +121,19 @@ def test_pyramid_auto_workers_progress_resume_and_exact_output(tmp_path, monkeyp
         modified = published.stat().st_mtime_ns
         output.build_pyramids(workers=workers)
         assert published.stat().st_mtime_ns == modified
+        if workers == 0:
+            dest = ZarrWriter.open(root / "sd0/1")
+            dest.remove_chunk((0, 1, 1, 1))
+            output.build_pyramids(workers=workers)
+            np.testing.assert_array_equal(open_zarr(root / "sd0/1")[:], results[-1][0])
+            assert published.stat().st_mtime_ns == modified
     for serial, parallel in zip(*results):
         np.testing.assert_array_equal(serial, parallel)
     log = capsys.readouterr().out
-    assert '[pyramid sd0 L1] workers=2' in log
+    assert log.count('[pyramid sd0 L1] workers=2') == 1
     assert '8/8 (100.0%)' in log
     assert 'skip_existing=8' in log
+    assert 'skip_existing=7' in log
     assert 'eta ' in log
 
 
