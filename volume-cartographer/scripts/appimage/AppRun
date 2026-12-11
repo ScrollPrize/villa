@@ -53,12 +53,14 @@ report_missing_host_libs() { # newline-separated sonames
 $BIN: cannot start, this system lacks shared libraries that the AppImage
 expects the host to provide:
 $(printf '%s\n' "$1" | sed 's/^/  /')
-The command-line tools need them too, even without a display. On Debian/Ubuntu:
-  sudo apt-get install -y --no-install-recommends \\
+The command-line tools need them too, even without a display. On Debian/Ubuntu,
+as root (or with sudo):
+  apt-get update && apt-get install -y --no-install-recommends \\
     libglvnd0 libegl1 libglx0 libopengl0 libgl1 \\
     libx11-6 libx11-xcb1 libxcb1 libice6 libsm6 \\
     libfontconfig1 libfreetype6 libharfbuzz0b \\
-    libexpat1 zlib1g libuuid1 libcom-err2 libgmp10 libgpg-error0
+    libexpat1 zlib1g libuuid1 libcom-err2 libgmp10 libgpg-error0 \\
+    ca-certificates
 Other distributions: see "Prerequisites" in
 https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/scripts/appimage/README.md
 EOF
