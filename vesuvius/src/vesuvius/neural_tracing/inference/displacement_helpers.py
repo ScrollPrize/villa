@@ -119,13 +119,24 @@ def _forward_recording_widest_map(model_obj, inputs):
     return output, widest
 
 
+def _is_mps_out_of_memory(exc):
+    """torch raises a plain RuntimeError when the MPS allocator passes its watermark; ours keep it as the cause."""
+    while exc is not None:
+        if "MPS backend out of memory" in str(exc):
+            return True
+        exc = exc.__cause__
+    return False
+
+
 def _displacement_on_mps_in_parts(model_obj, inputs, model_state):
     """Copy's forward on MPS, split along the batch so no feature map passes ``MPS_MAX_MAP_ELEMENTS``.
 
     The first forward for an input shape runs one sample and measures its widest map; later forwards take as many
-    samples as fit. The samples are independent in eval, so the parts give the same displacement as one forward.
+    samples as fit. A part that runs out of MPS memory is retried at half the size, and that size is kept for the
+    shape. The samples are independent in eval, so the parts give the same displacement as one forward.
     """
     widest_by_shape = model_state.setdefault("mps_widest_map_per_sample", {})
+    samples_by_shape = model_state.setdefault("mps_samples_per_forward", {})
     key = tuple(inputs.shape[1:])
     parts = []
     start = 0
@@ -133,8 +144,7 @@ def _displacement_on_mps_in_parts(model_obj, inputs, model_state):
         try:
             output, widest = _forward_recording_widest_map(model_obj, inputs[:1])
         except RuntimeError as exc:
-            # torch raises a plain RuntimeError when the MPS allocator passes its watermark.
-            if "MPS backend out of memory" not in str(exc):
+            if not _is_mps_out_of_memory(exc):
                 raise
             raise RuntimeError(
                 f"One {list(inputs.shape[2:])} crop does not fit in this GPU's memory; pass a smaller "
@@ -149,14 +159,56 @@ def _displacement_on_mps_in_parts(model_obj, inputs, model_state):
         parts.append(output.get("displacement", None))
         start = 1
     step = max(1, MPS_MAX_MAP_ELEMENTS // widest_by_shape[key])
-    for i in range(start, int(inputs.shape[0]), step):
-        parts.append(model_obj(inputs[i:i + step]).get("displacement", None))
+    step = min(step, samples_by_shape.get(key, step))
+    i = start
+    n = int(inputs.shape[0])
+    while i < n:
+        out_of_memory = False
+        try:
+            output = model_obj(inputs[i:i + step])
+        except RuntimeError as exc:
+            if step == 1 or not _is_mps_out_of_memory(exc):
+                raise
+            out_of_memory = True
+        if out_of_memory:
+            # Outside the handler, so the failed forward's buffers are no longer referenced by the traceback.
+            step = max(1, min(step, n - i) // 2)
+            samples_by_shape[key] = step
+            torch.mps.empty_cache()
+            continue
+        parts.append(output.get("displacement", None))
+        output = None
+        i += step
     if any(p is None for p in parts):
         return None
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
 def predict_displacement(args, model_state, model_inputs, use_tta=None, profiler=None):
+    """Copy's displacement for ``model_inputs``; an automatic MPS run that runs out of memory continues on the CPU.
+
+    With ``args.device_auto`` (``--device`` omitted), an MPS allocator failure that remains after the forward parts
+    shrink to one sample, or one in the TTA merge, reloads the model on the CPU in ``model_state``, sets
+    ``args.device`` to ``"cpu"`` for later batches and repeats this batch there. An explicit ``--device`` is never
+    changed.
+    """
+    if not getattr(args, "device_auto", False) or not str(args.device).startswith("mps"):
+        return _predict_displacement_on(args, model_state, model_inputs, use_tta, profiler)
+    try:
+        return _predict_displacement_on(args, model_state, model_inputs, use_tta, profiler)
+    except RuntimeError as exc:
+        if not _is_mps_out_of_memory(exc):
+            raise
+    _reload_on_cpu(
+        args,
+        model_state,
+        f"Copy ran out of GPU memory on a batch of {int(model_inputs.shape[0])} {list(model_inputs.shape[2:])} "
+        "crops; continuing on the CPU. Pass --device mps with a smaller --batch-size or --crop-size to use the GPU.",
+    )
+    return _predict_displacement_on(args, model_state, model_inputs.cpu(), use_tta, profiler)
+
+
+def _predict_displacement_on(args, model_state, model_inputs, use_tta=None, profiler=None):
     model = model_state["model"]
     amp_enabled = model_state["amp_enabled"]
     amp_dtype = model_state["amp_dtype"]
@@ -204,7 +256,19 @@ def load_model(args):
         raise RuntimeError("checkpoint_path not set; provide a trained rowcol_cond checkpoint.")
 
     model, model_config = load_checkpoint(checkpoint_path)
-    model.to(args.device)
+    moved = False
+    try:
+        model.to(args.device)
+        moved = True
+    except RuntimeError as exc:
+        if not (getattr(args, "device_auto", False) and str(args.device).startswith("mps")
+                and _is_mps_out_of_memory(exc)):
+            raise
+    if not moved:
+        model.to("cpu")
+        torch.mps.empty_cache()
+        warnings.warn("Copy's model does not fit in this GPU's memory; running Copy on the CPU.", stacklevel=2)
+        args.device = "cpu"
     model.eval()
     swapped = speed_up_3d_convs_on_mps(model, args.device)
     compile_requested = bool(getattr(args, "compile_model", False))
@@ -256,9 +320,10 @@ def fall_back_to_cpu_unless_one_crop_fits(args, model_state, crop_size):
     """Keep an automatic MPS choice only if one ``crop_size`` forward runs there; otherwise reload on the CPU.
 
     ``args.device_auto`` is set when ``--device`` was omitted (the CLI and VC3D's Copy preset). The check runs one
-    zero sample through the loaded model before any batch: activation memory depends on the shape only, and the eager
-    MPS path never runs more samples at once than fit under the map limit measured here (it records that measurement,
-    so the first batch skips its own). An explicit ``--device`` is never changed.
+    zero sample through the loaded model before any batch, since activation memory depends on the shape only, and
+    records its widest map so the first batch skips its own measurement. A full batch can still need more memory than
+    one sample; ``predict_displacement`` handles that by shrinking the forward parts and then continuing on the CPU.
+    An explicit ``--device`` is never changed.
     """
     if not getattr(args, "device_auto", False) or not str(args.device).startswith("mps"):
         return model_state
@@ -274,8 +339,7 @@ def fall_back_to_cpu_unless_one_crop_fits(args, model_state, crop_size):
             else:
                 _, widest = _forward_recording_widest_map(model, probe)
     except RuntimeError as exc:
-        # torch raises a plain RuntimeError when the MPS allocator passes its watermark.
-        if "MPS backend out of memory" not in str(exc):
+        if not _is_mps_out_of_memory(exc):
             raise
         reason = "does not fit in this GPU's memory"
     else:
@@ -286,15 +350,25 @@ def fall_back_to_cpu_unless_one_crop_fits(args, model_state, crop_size):
     if reason is None:
         return model_state
     probe = model = None
-    model_state.clear()
-    torch.mps.empty_cache()
-    warnings.warn(
+    return _reload_on_cpu(
+        args,
+        model_state,
         f"One {list(crop_size)} crop {reason}; running Copy on the CPU. Pass --device mps with a smaller "
         "--crop-size to use the GPU.",
-        stacklevel=2,
     )
+
+
+def _reload_on_cpu(args, model_state, message):
+    """Release the MPS model, warn with ``message`` and load the model on the CPU into the same ``model_state``.
+
+    The dict is updated in place because the Copy runner keeps its reference for the remaining batches.
+    """
+    model_state.clear()
+    torch.mps.empty_cache()
+    warnings.warn(message, stacklevel=3)
     args.device = "cpu"
-    return load_model(args)
+    model_state.update(load_model(args))
+    return model_state
 
 
 def load_checkpoint_config(checkpoint_path):

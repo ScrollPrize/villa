@@ -120,3 +120,58 @@ def test_mps_forward_goes_through_parts_unless_compiled(monkeypatch, compiled):
         ref = WideNet().to("mps").eval()(x)["displacement"]
     assert model.batches == ([7] if compiled else [1, 3, 3])
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+
+
+class FitsSamples(WideNet):
+    """Raises the MPS allocator error for any forward of more than ``fits`` samples."""
+
+    def __init__(self, fits):
+        super().__init__()
+        self.fits = fits
+
+    def forward(self, x):
+        if int(x.shape[0]) > self.fits:
+            self.batches.append(-int(x.shape[0]))
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 15.00 GiB, other allocations: 1.00 GiB)")
+        return super().forward(x)
+
+
+def test_part_out_of_memory_halves_the_part_and_keeps_that_size(monkeypatch):
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
+    monkeypatch.setattr(displacement_helpers, "MPS_MAX_MAP_ELEMENTS", 2**31 - 1)
+    x = _inputs(8)
+    with torch.inference_mode():
+        ref = WideNet().eval()(x)["displacement"]
+    model = FitsSamples(fits=2).eval()
+    state = {}
+    with torch.inference_mode():
+        out = _displacement_on_mps_in_parts(model, x, state)
+        again = _displacement_on_mps_in_parts(model, x, state)
+    # One measuring sample, then a part of 7 and its half (3) run out of memory; the rest go one at a time.
+    assert model.batches[:4] == [1, -7, -3, 1]
+    assert state["mps_samples_per_forward"] == {tuple(x.shape[1:]): 1}
+    assert model.batches[4:] == [1] * 6 + [1] * 8
+    torch.testing.assert_close(out, ref, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(again, ref, rtol=1e-6, atol=1e-6)
+
+
+def test_part_out_of_memory_keeps_the_largest_size_that_fits(monkeypatch):
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
+    monkeypatch.setattr(displacement_helpers, "MPS_MAX_MAP_ELEMENTS", 2**31 - 1)
+    x = _inputs(13)
+    model = FitsSamples(fits=6).eval()
+    state = {}
+    with torch.inference_mode():
+        _displacement_on_mps_in_parts(model, x, state)
+        model.batches.clear()
+        _displacement_on_mps_in_parts(model, x, state)
+    assert state["mps_samples_per_forward"] == {tuple(x.shape[1:]): 6}
+    assert model.batches == [6, 6, 1]
+
+
+def test_out_of_memory_of_one_sample_after_measuring_passes_through(monkeypatch):
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
+    x = _inputs(3)
+    state = {"mps_widest_map_per_sample": {tuple(x.shape[1:]): 6 * 4 * 5 * 6}}
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="^MPS backend out of memory"):
+        _displacement_on_mps_in_parts(FitsSamples(fits=0).eval(), x, state)

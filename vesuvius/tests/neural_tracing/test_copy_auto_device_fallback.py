@@ -1,4 +1,5 @@
-"""An automatic MPS choice for Copy falls back to the CPU when one crop does not fit; explicit devices stay."""
+"""An automatic MPS choice for Copy falls back to the CPU when the model, one crop or a batch does not fit there;
+explicit devices stay."""
 from types import SimpleNamespace
 
 import pytest
@@ -6,7 +7,11 @@ import torch
 from torch import nn
 
 from vesuvius.neural_tracing.inference import displacement_helpers
-from vesuvius.neural_tracing.inference.displacement_helpers import fall_back_to_cpu_unless_one_crop_fits
+from vesuvius.neural_tracing.inference.displacement_helpers import (
+    fall_back_to_cpu_unless_one_crop_fits,
+    load_model,
+    predict_displacement,
+)
 
 
 class WideNet(nn.Module):
@@ -64,8 +69,9 @@ def test_automatic_mps_out_of_memory_reloads_on_cpu_with_a_warning(reloads):
     state = _state(OutOfMemory())
     with pytest.warns(UserWarning, match=r"does not fit in this GPU's memory; running Copy on the CPU"):
         out = fall_back_to_cpu_unless_one_crop_fits(args, state, CROP)
-    assert args.device == "cpu" and reloads == ["cpu"] and out == {"reloaded_on": "cpu"}
-    assert state == {}  # the MPS model is released before the reload
+    assert args.device == "cpu" and reloads == ["cpu"]
+    # The MPS model is released and the CPU model loaded into the same dict, which the Copy runner keeps.
+    assert out is state and state == {"reloaded_on": "cpu"}
 
 
 def test_automatic_mps_past_the_map_limit_reloads_on_cpu(reloads, monkeypatch):
@@ -116,3 +122,123 @@ def test_real_mps_probe_keeps_a_small_crop_on_the_gpu(monkeypatch):
     state = _state(WideNet().to("mps").eval())
     assert fall_back_to_cpu_unless_one_crop_fits(args, state, CROP) is state
     assert state["mps_widest_map_per_sample"] == {(2, *CROP): 6 * 4 * 5 * 6}
+
+
+class OutOfMemoryAbove(nn.Module):
+    """Raises the MPS allocator error for a forward of more than ``fits`` samples (``fits=0``: every forward)."""
+
+    def __init__(self, fits=0):
+        super().__init__()
+        self.fits = fits
+        self.batches = []
+
+    def forward(self, x):
+        self.batches.append(int(x.shape[0]))
+        if int(x.shape[0]) > self.fits:
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 15.00 GiB, other allocations: 1.00 GiB)")
+        return {"displacement": x[:, :3] * 2.0}
+
+
+def _run_state(model):
+    return {"model": model, "amp_enabled": False, "amp_dtype": torch.float16, "compiled": False, "model_config": {}}
+
+
+@pytest.fixture
+def cpu_reloads(monkeypatch):
+    """Batches run on the CPU in place of MPS; a reload returns a working CPU model."""
+    calls = []
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
+
+    def fake_load_model(args):
+        calls.append(args.device)
+        return _run_state(OutOfMemoryAbove(fits=10**9))
+
+    monkeypatch.setattr(displacement_helpers, "load_model", fake_load_model)
+    return calls
+
+
+def _batch(b=4):
+    torch.manual_seed(0)
+    return torch.randn(b, 3, *CROP)
+
+
+@pytest.mark.parametrize("tta", [False, True])
+def test_automatic_mps_batch_out_of_memory_continues_on_cpu(cpu_reloads, tta):
+    args = SimpleNamespace(device="mps", device_auto=True, tta=tta, tta_transform="mirror", tta_batch_size=2)
+    state = _run_state(OutOfMemoryAbove(fits=0))
+    x = _batch()
+    with pytest.warns(UserWarning, match=r"out of GPU memory on a batch of 4 \[4, 5, 6\] crops; continuing on the CPU"):
+        out = predict_displacement(args, state, x, use_tta=tta)
+    assert args.device == "cpu" and cpu_reloads == ["cpu"]
+    assert state["model"].batches and out.shape == (4, 3, *CROP)
+    if not tta:
+        torch.testing.assert_close(out, x[:, :3] * 2.0)
+    # Later batches use the CPU model directly.
+    predict_displacement(args, state, x, use_tta=tta)
+    assert cpu_reloads == ["cpu"]
+
+
+def test_wrapped_first_sample_error_also_continues_on_cpu(cpu_reloads, monkeypatch):
+    def first_sample_does_not_fit(model_obj, inputs, model_state):
+        try:
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 15.00 GiB)")
+        except RuntimeError as exc:
+            raise RuntimeError("One [4, 5, 6] crop does not fit in this GPU's memory; pass a smaller") from exc
+
+    # Route the CPU test batch through the MPS part splitter, as an MPS tensor would be.
+    real = displacement_helpers._predict_displacement_on
+
+    def as_if_on_mps(args, model_state, model_inputs, use_tta=None, profiler=None):
+        if args.device == "mps":
+            return first_sample_does_not_fit(model_state["model"], model_inputs, model_state)
+        return real(args, model_state, model_inputs, use_tta, profiler)
+
+    monkeypatch.setattr(displacement_helpers, "_predict_displacement_on", as_if_on_mps)
+    args = SimpleNamespace(device="mps", device_auto=True, tta=False)
+    with pytest.warns(UserWarning, match="continuing on the CPU"):
+        out = predict_displacement(args, _run_state(OutOfMemoryAbove(fits=0)), _batch(), use_tta=False)
+    assert args.device == "cpu" and cpu_reloads == ["cpu"] and out.shape == (4, 3, *CROP)
+
+
+@pytest.mark.parametrize("device, auto", [("mps", False), ("cpu", True), ("cuda", True)])
+def test_explicit_or_non_mps_batch_errors_pass_through(cpu_reloads, device, auto):
+    args = SimpleNamespace(device=device, device_auto=auto, tta=False)
+    with pytest.raises(RuntimeError, match="^MPS backend out of memory"):
+        predict_displacement(args, _run_state(OutOfMemoryAbove(fits=0)), _batch(), use_tta=False)
+    assert args.device == device and cpu_reloads == []
+
+
+def test_other_batch_errors_pass_through(cpu_reloads):
+    class Broken(nn.Module):
+        def forward(self, x):
+            raise RuntimeError("shape mismatch")
+
+    args = SimpleNamespace(device="mps", device_auto=True, tta=False)
+    with pytest.raises(RuntimeError, match="^shape mismatch$"):
+        predict_displacement(args, _run_state(Broken()), _batch(), use_tta=False)
+    assert args.device == "mps" and cpu_reloads == []
+
+
+class RefusesMps(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv3d(2, 3, 1)
+
+    def to(self, *args, **kwargs):
+        if args and str(args[0]).startswith("mps"):
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 15.00 GiB)")
+        return super().to(*args, **kwargs)
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_model_that_does_not_fit_on_mps_loads_on_cpu_only_when_automatic(monkeypatch, auto):
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
+    monkeypatch.setattr(displacement_helpers, "load_checkpoint", lambda path: (RefusesMps(), {}))
+    args = SimpleNamespace(checkpoint_path="copy.pth", device="mps", device_auto=auto)
+    if not auto:
+        with pytest.raises(RuntimeError, match="^MPS backend out of memory"):
+            load_model(args)
+        return
+    with pytest.warns(UserWarning, match="model does not fit in this GPU's memory; running Copy on the CPU"):
+        state = load_model(args)
+    assert args.device == "cpu" and next(state["model"].parameters()).device.type == "cpu"
