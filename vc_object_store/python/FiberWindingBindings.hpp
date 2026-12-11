@@ -4,6 +4,7 @@
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
 #include "vc_object_store/geometry/FiberWindingFlow.hpp"
 #include "vc_object_store/geometry/FiberCrossingStream.hpp"
+#include "vc_object_store/geometry/FiberCrossingExport.hpp"
 #include "vc_object_store/geometry/FiberCrossingSampler.hpp"
 #include "vc_object_store/geometry/SurfaceWinding.hpp"
 #include "FiberUvEventBindings.hpp"
@@ -332,6 +333,11 @@ void bindFiberWinding(nb::module_& module){
                 result["event_transport"]=uvOwnedColumn(std::move(output.eventTransport),output.events);
                 // Flat: xyz on input a, then on input b, per event.
                 result["event_anchors"]=uvOwnedColumn(std::move(output.eventAnchors),output.events*6);
+                // Input order: the catalog fibers of a and b, their arcs (flat a, b) and signed order (+1: a inside).
+                result["event_fiber_a"]=uvOwnedColumn(std::move(output.eventFiberA),output.events);
+                result["event_fiber_b"]=uvOwnedColumn(std::move(output.eventFiberB),output.events);
+                result["event_arcs"]=uvOwnedColumn(std::move(output.eventArcs),output.events*2);
+                result["event_sign"]=uvOwnedColumn(std::move(output.eventSign),output.events);
             }
             if(enclosures){
                 result["enclosure_a"]=uvOwnedColumn(std::move(output.enclosureA),output.enclosureArcs);
@@ -448,6 +454,37 @@ void bindFiberWinding(nb::module_& module){
             });}
         return uvOwnedColumn(std::move(output),n);
     },"connector"_a,"inward_a"_a,"inward_b"_a,"cosine_min"_a=.1,"workers"_a=1);
+    module.def("fiber_crossing_export",[](WindingI64 row,WindingI64 fiberA,WindingI64 fiberB,WindingI64 transport,
+            WindingF64 arcs,WindingF64 anchors,WindingF64 distance,nb::ndarray<const int8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> sign,
+            WindingI64 family,std::optional<WindingI64> winding,std::optional<WindingFlag> main,
+            WindingI64 offset,WindingXYZ xyz,WindingF64 arc,bool parallel,size_t workers){
+        if(xyz.shape(1)!=3)throw std::invalid_argument("expected packed XYZ triples");
+        vc::geometry::FiberCrossingExportInput input{windingSpan(row),windingSpan(fiberA),windingSpan(fiberB),
+            windingSpan(transport),windingSpan(arcs),windingSpan(anchors),windingSpan(distance),
+            std::span(sign.data(),sign.shape(0)),windingSpan(family),{},{},windingSpan(offset),
+            std::span(xyz.data(),xyz.shape(0)*3),windingSpan(arc)};
+        if(winding)input.winding=windingSpan(*winding);
+        if(main)input.main=windingSpan(*main);
+        auto values=std::make_unique<vc::geometry::FiberCrossingExport>();
+        {nb::gil_scoped_release release;*values=vc::geometry::fiberCrossingExport(input,parallel,workers);}
+        auto* raw=values.get();auto owner=windingOwner(values);nb::dict result;
+        const size_t m=raw->row.size(),points=raw->fiberArc.size();
+        result["row"]=windingColumn(raw->row,owner);result["inner"]=windingColumn(raw->inner,owner);
+        result["outer"]=windingColumn(raw->outer,owner);result["head"]=windingColumn(raw->head,owner);
+        if(winding){result["label"]=windingColumn(raw->label,owner);result["separation"]=windingColumn(raw->separation,owner);}
+        result["arc_inner"]=windingColumn(raw->arcInner,owner);result["arc_outer"]=windingColumn(raw->arcOuter,owner);
+        result["anchor_inner"]=nb::ndarray<const double,nb::numpy,nb::ndim<2>>(raw->anchorInner.data(),{m,size_t(3)},owner);
+        result["anchor_outer"]=nb::ndarray<const double,nb::numpy,nb::ndim<2>>(raw->anchorOuter.data(),{m,size_t(3)},owner);
+        result["measured_separation"]=windingColumn(raw->measuredSeparation,owner);
+        result["fibers"]=windingColumn(raw->fibers,owner);result["fiber_offset"]=windingColumn(raw->fiberOffset,owner);
+        result["fiber_xyz"]=nb::ndarray<const float,nb::numpy,nb::ndim<2>>(raw->fiberXyz.data(),{points,size_t(3)},owner);
+        result["fiber_arc"]=windingColumn(raw->fiberArc,owner);
+        return result;
+    },"row"_a,"fiber_a"_a,"fiber_b"_a,"transport"_a,"arcs"_a,"anchors"_a,"distance"_a,"sign"_a,"family"_a,
+      "winding"_a=nb::none(),"main"_a=nb::none(),"offset"_a,"xyz"_a,"arc"_a,"parallel"_a,"workers"_a=32,
+      "The winding classifier's crossing set from the winding graph's events (geometry/FiberCrossingExport.hpp): "
+      "inner fiber first by `winding` (per catalog fiber, with `main` its largest component) or by the events' signed "
+      "order, fibers as positions in the returned fiber table (`fibers`: catalog index per entry).");
     module.def("winding_min_cost_flow_available",&vc::geometry::windingMinCostFlowAvailable,
         "True when the native library was built with LEMON (VC_OBJECT_STORE_WITH_LEMON).");
     module.def("solve_winding_min_cost_flow",[](int64_t nodes,WindingI64 a,WindingI64 b,WindingI64 target,WindingF64 weight,

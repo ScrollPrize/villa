@@ -37,8 +37,11 @@ def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=3
     Per crossing also: the constraint row of ``graph`` it came from, the
     whole-fiber transport of the a->b step in that row's order (graph.i ->
     graph.j), so the step a solve realized there is ``w_j - w_i - transport``,
-    and the two anchors' xyz (row order). ``graph`` and ``paths`` are the
-    constraint graph and fiber geometry they were read from.
+    and the two anchors' xyz (row order); in row order too the two fibers'
+    catalog indices (``fiber_a``, ``fiber_b``: into ``ids``), their arcs
+    (flat, a then b) and the signed order of the two (``order``: +1 puts a
+    inside, 0 unordered). ``graph`` and ``paths`` are the constraint graph and
+    fiber geometry they were read from.
     """
     from vc_object_store import CollectionReader
     from . import fiber_wgraph_geometry as adapter
@@ -47,36 +50,32 @@ def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=3
         pinned = source.source
     graph, paths, ids, family, normal_sign, _ = adapter._read_winding_inputs(
         config, pinned, adapter._input_lineage(config, settings=settings), stage='winding', modes=settings)
-    distance = np.asarray(graph.distance, float)
-    measured = (np.asarray(graph.parallel) == parallel) & np.isfinite(distance)
-    if distance_cut is not None:
-        measured &= np.abs(np.round(distance)) <= distance_cut
-    keep = np.flatnonzero(measured)
-    findings = {}
-    if crossing_filter:
-        if not graph.has_crossing_findings:
-            raise ValueError('crossing_filter needs an extraction with crossing_findings')
-        findings = dict(crossing_findings=np.ascontiguousarray(np.asarray(graph.crossing_findings)[keep], dtype=np.uint8),
-                        crossing_alternative=np.ascontiguousarray(np.asarray(graph.crossing_alternative)[keep], dtype=np.float64))
+    # The graph's own columns go to the native preparation as they are: it skips the rows of the other kind (their
+    # weight is zero) and those without a measured distance, so nothing is gathered here.
+    if crossing_filter and not graph.has_crossing_findings:
+        raise ValueError('crossing_filter needs an extraction with crossing_findings')
+    findings = dict(crossing_findings=graph.crossing_findings, crossing_alternative=graph.crossing_alternative) \
+        if crossing_filter else {}
     prepared = _geometry(paths).prepare_winding_graph(
-        np.ascontiguousarray(graph.i[keep]), np.ascontiguousarray(graph.j[keep]),
-        np.ascontiguousarray(paths.graph_index, dtype=np.int64), family, normal_sign,
-        np.ascontiguousarray(graph.arc_a[keep]), np.ascontiguousarray(graph.arc_b[keep]),
-        np.ascontiguousarray(distance[keep]), np.ascontiguousarray(graph.parallel[keep]),
-        np.ascontiguousarray(graph.normal_a[keep]), np.ascontiguousarray(graph.normal_b[keep]),
-        np.ascontiguousarray(graph.connector[keep]), np.ascontiguousarray(graph.valid_a[keep]),
-        np.ascontiguousarray(graph.valid_b[keep]), np.ascontiguousarray(graph.valid_connector[keep]),
+        graph.i, graph.j, np.ascontiguousarray(paths.graph_index, dtype=np.int64), family, normal_sign,
+        graph.arc_a, graph.arc_b, graph.distance, graph.parallel, graph.normal_a, graph.normal_b, graph.connector,
+        graph.valid_a, graph.valid_b, graph.valid_connector,
         **findings, parallel_weight=float(parallel), perpendicular_weight=float(not parallel), event_targets=True,
         workers=workers, progress=True)
-    return dict(ids=np.array([str(u) for u in ids]), family=np.asarray(family, np.int64),
-                sign=np.asarray(normal_sign, np.int64), graph=graph, paths=paths,
-                a=np.asarray(prepared['event_a'], np.int64), b=np.asarray(prepared['event_b'], np.int64),
-                target=np.asarray(prepared['event_measured'], float),
-                distance=np.asarray(prepared['event_distance'], float),
-                weight=np.asarray(prepared['event_weight'], float),
-                row=keep[np.asarray(prepared['event_row'], np.int64)],
-                transport=np.asarray(prepared['event_transport'], np.int64),
-                anchors=np.asarray(prepared['event_anchors'], float).reshape(-1, 2, 3))
+    events = dict(ids=np.asarray(ids, dtype="U36"), family=np.asarray(family, np.int64),
+                  sign=np.asarray(normal_sign, np.int64), graph=graph, paths=paths,
+                  a=prepared['event_a'], b=prepared['event_b'], target=prepared['event_measured'],
+                  distance=prepared['event_distance'], weight=prepared['event_weight'], row=prepared['event_row'],
+                  transport=prepared['event_transport'], anchors=prepared['event_anchors'].reshape(-1, 2, 3),
+                  fiber_a=prepared['event_fiber_a'], fiber_b=prepared['event_fiber_b'],
+                  arcs=prepared['event_arcs'], order=prepared['event_sign'])
+    if distance_cut is not None:
+        within = np.abs(np.round(events['distance'])) <= distance_cut
+        for key in ('a', 'b', 'target', 'distance', 'weight', 'row', 'transport', 'anchors', 'fiber_a', 'fiber_b',
+                    'order'):
+            events[key] = events[key][within]
+        events['arcs'] = events['arcs'].reshape(-1, 2)[within].reshape(-1)
+    return events
 
 
 def metrics(step, target):

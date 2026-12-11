@@ -193,10 +193,12 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
     report("resolved",readRows.load(),parts.size());
     parallelFor(data.size(),workers,[&](size_t n){auto& p=data[n];p.edges.reset();p.arena.reset();p.states.clear();p.states.rehash(0);});
     report("indexes_released",readRows.load(),parts.size());
-    size_t total=0;for(const auto& p:data)total+=p.rows.size();std::vector<CompactFiberConstraint> result;result.reserve(total);
-    for(auto& p:data){result.insert(result.end(),std::make_move_iterator(p.rows.begin()),std::make_move_iterator(p.rows.end()));std::vector<CompactFiberConstraint>().swap(p.rows);}
-    std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.uuid<b.uuid;});
-    for(size_t i=0;i<result.size();++i){if(i&&result[i-1].uuid==result[i].uuid)throw std::invalid_argument("duplicate compact edge UUID");result[i].runtimeIndex=i;}
+    std::vector<std::vector<CompactFiberConstraint>*> rows;for(auto& p:data)rows.push_back(&p.rows);
+    auto result=parallelSortedConcat(std::move(rows),[](const auto& a,const auto& b){return a.uuid<b.uuid;},workers);
+    report("sorted",result.size(),parts.size());
+    parallelFor((result.size()+65535)/65536,workers,[&](size_t task){
+        for(size_t i=task*65536;i<std::min(result.size(),(task+1)*65536);++i){
+            if(i&&result[i-1].uuid==result[i].uuid)throw std::invalid_argument("duplicate compact edge UUID");result[i].runtimeIndex=i;}});
     report("complete",result.size(),parts.size());return result;
 }
 std::vector<CompactFiberConstraint> readCompactFiberConstraintGraph(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
