@@ -7,8 +7,10 @@
 // (slots = nodes + 1, the last being `none`). The terms:
 // - rows: every point is pulled onto the canonical spiral sheet of its winding (least squares), linearised at every
 //   Newton step (Gauss-Newton), on the 8 corners x 3 components of the point's cell;
-// - a barrier on the determinant of the map's Jacobian at 27 check points of every cell with points: the map does
-//   not fold; no step takes a determinant below the floor;
+// - a barrier on the determinant of the map's Jacobian in every cell, on its 27 Bernstein coefficients (the
+//   determinant is at least the least of them everywhere in the cell): the map does not fold anywhere; no step
+//   takes a coefficient to the floor. The barrier is logarithmic in the coefficient and only acts within a factor
+//   (soft / floor) of the floor, so windings may come close;
 // - the curvature of every component (the winding field's), and a weak pull toward the start, so that what the
 //   points leave free (the canonical height) stays as it starts.
 // The rows and the barrier are per cell, 24 x 24 matrices set up at every step; the rest is applied per entry.
@@ -20,7 +22,7 @@
 namespace vc::geometry::winding_field {
 
 constexpr int mapEntries = 3 * corners;     // a cell's corners, per component
-constexpr int mapChecks = 27;               // check points of the determinant per cell
+constexpr int mapChecks = 27;               // Bernstein coefficients of the determinant per cell
 
 // The canonical spiral: sheet spacing, and the seam the winding phase is counted from (around the canonical Z axis).
 struct MapShape { double pitch; double seamAngle; int handedness; };
@@ -36,10 +38,21 @@ VC_WINDING_FIELD_FN void cornerWeights(const double f[3], double w[corners], dou
         d[c][0] = du[0] * u[1] * u[2]; d[c][1] = u[0] * du[1] * u[2]; d[c][2] = u[0] * u[1] * du[2];
     }
 }
-// The check point k of a cell, as a fraction of it.
+// Point k of a cell's 3 x 3 x 3 points at fractions 0, 1/2 and 1.
 VC_WINDING_FIELD_FN void checkFraction(int k, double f[3])
 {
-    f[0] = (2 * (k % 3) + 1) / 6.; f[1] = (2 * (k / 3 % 3) + 1) / 6.; f[2] = (2 * (k / 9) + 1) / 6.;
+    f[0] = .5 * (k % 3); f[1] = .5 * (k / 3 % 3); f[2] = .5 * (k / 9);
+}
+// The determinant of a trilinear map's Jacobian is of degree 2 along each axis. Its Bernstein coefficient k from its
+// values at the points: weight of point p (per axis, the middle coefficient is 2 p(1/2) - (p(0) + p(1)) / 2).
+VC_WINDING_FIELD_FN double bernsteinWeight(int k, int p)
+{
+    double w = 1;
+    for (int a = 0, step = 1; a < 3; ++a, step *= 3) {
+        const int ka = k / step % 3, pa = p / step % 3;
+        w *= ka == 1 ? (pa == 1 ? 2. : -.5) : (ka == pa ? 1. : 0.);
+    }
+    return w;
 }
 
 // How far canonical point q is from the sheet a point belongs to: `target` its spiral coordinate (sheet plus phase),
@@ -56,12 +69,20 @@ VC_WINDING_FIELD_FN double sheetResidual(const MapShape& s, const double q[3], d
     return r / s.pitch - target - (d - rint(d));
 }
 
-// The truncated logarithmic barrier on slack s below `soft`: 0 at and above it, growing without end toward 0.
-VC_WINDING_FIELD_FN void detBarrier(double s, double soft, double& value, double& slope, double& curve)
+// The barrier on a determinant bound b above `floor`: the truncated logarithmic barrier on the slack in log scale,
+// s = log(b / floor), below s0 = log(soft / floor): 0 from soft up, growing without end toward the floor. Its
+// value, and its slope and (Gauss-Newton, the positive part) curvature by b.
+VC_WINDING_FIELD_FN void detBarrier(double b, double floor, double soft, double& value, double& slope, double& curve)
 {
-    if (s >= soft) { value = slope = curve = 0; return; }
-    value = s / soft - 1 - log(s / soft); slope = 1 / soft - 1 / s; curve = 1 / (s * s);
+    if (b >= soft) { value = slope = curve = 0; return; }
+    const double s = log(b / floor), s0 = log(soft / floor);
+    const double ds = 1 / s0 - 1 / s;  // d value / d s, negative
+    value = s / s0 - 1 - log(s / s0);
+    slope = ds / b;
+    curve = (1 / (s * s) - ds) / (b * b);
 }
+// The 27 Bernstein coefficients of the determinant over a cell (values v), and their gradients by v when given.
+VC_WINDING_FIELD_FN void cellBounds(const double* v, double cell, double bound[mapChecks], double* gradient);
 
 // The determinant of the map's Jacobian at fraction f of a cell (values v: 24 entries, component-major) and its
 // gradient by those values.
@@ -80,6 +101,26 @@ VC_WINDING_FIELD_FN double cellDeterminant(const double* v, const double f[3], d
             for (int k = 0; k < corners; ++k)
                 gradient[c * corners + k] = (cof[3 * c] * d[k][0] + cof[3 * c + 1] * d[k][1] + cof[3 * c + 2] * d[k][2]) / cell;
     return j[0] * cof[0] + j[1] * cof[1] + j[2] * cof[2];
+}
+VC_WINDING_FIELD_FN void cellBounds(const double* v, double cell, double bound[mapChecks], double* gradient)
+{
+    double value[mapChecks], g[mapChecks * mapEntries];
+    for (int p = 0; p < mapChecks; ++p) {
+        double f[3];
+        checkFraction(p, f);
+        value[p] = cellDeterminant(v, f, cell, gradient ? g + p * mapEntries : nullptr);
+    }
+    for (int k = 0; k < mapChecks; ++k) {
+        double total = 0;
+        if (gradient) for (int i = 0; i < mapEntries; ++i) gradient[k * mapEntries + i] = 0;
+        for (int p = 0; p < mapChecks; ++p) {
+            const double w = bernsteinWeight(k, p);
+            if (w == 0) continue;
+            total += w * value[p];
+            if (gradient) for (int i = 0; i < mapEntries; ++i) gradient[k * mapEntries + i] += w * g[p * mapEntries + i];
+        }
+        bound[k] = total;
+    }
 }
 
 // The rows (sorted by cell) and the cells' checks, with their weights at one Newton step.
@@ -180,14 +221,14 @@ struct MapCellAssemble {
             m[(a * corners + l) * mapEntries + bb * corners + k] = value;
             m[(bb * corners + k) * mapEntries + a * corners + l] = value;
         }
-        double v[mapEntries], row[mapEntries];
+        double v[mapEntries], bound[mapChecks], gradient[mapChecks * mapEntries];
         cells.load(x, c, v);
+        cellBounds(v, cells.cell, bound, gradient);
         for (int k = 0; k < mapChecks; ++k) {
-            double f[3], value, slope, curve;
-            checkFraction(k, f);
-            const double det = cellDeterminant(v, f, cells.cell, row);
-            detBarrier(det - cells.floor, cells.soft - cells.floor, value, slope, curve);
+            double value, slope, curve;
+            detBarrier(bound[k], cells.floor, cells.soft, value, slope, curve);
             if (!(curve > 0)) continue;
+            const double* row = gradient + k * mapEntries;
             double now = 0;
             for (int i = 0; i < mapEntries; ++i) now += row[i] * v[i];
             const double weight = cells.barrierWeight * curve, want = now - slope / curve;
@@ -204,28 +245,40 @@ struct MapCellBarrier {
     VC_WINDING_FIELD_FN double operator()(int64_t c) const {
         double v[mapEntries], total = 0;
         cells.load(x, c, v);
+        double bound[mapChecks];
+        cellBounds(v, cells.cell, bound, nullptr);
         for (int k = 0; k < mapChecks; ++k) {
-            double f[3], value, slope, curve;
-            checkFraction(k, f);
-            const double s = cellDeterminant(v, f, cells.cell, nullptr) - cells.floor;
-            if (!(s > 0)) return HUGE_VAL;
-            detBarrier(s, cells.soft - cells.floor, value, slope, curve);
+            double value, slope, curve;
+            if (!(bound[k] > cells.floor)) return HUGE_VAL;
+            detBarrier(bound[k], cells.floor, cells.soft, value, slope, curve);
             total += cells.barrierWeight * value;
         }
         return total;
     }
 };
-// The least determinant at a cell's check points.
+// The least Bernstein coefficient of a cell's determinant: a bound below it over the whole cell.
 struct MapCellLeast {
     MapCells cells; const double* x;
     VC_WINDING_FIELD_FN double operator()(int64_t c) const {
         double v[mapEntries], least = HUGE_VAL;
         cells.load(x, c, v);
-        for (int k = 0; k < mapChecks; ++k) {
-            double f[3];
-            checkFraction(k, f);
-            least = fmin(least, cellDeterminant(v, f, cells.cell, nullptr));
-        }
+        double bound[mapChecks];
+        cellBounds(v, cells.cell, bound, nullptr);
+        for (int k = 0; k < mapChecks; ++k) least = fmin(least, bound[k]);
+        return least;
+    }
+};
+// The least, over a cell's Bernstein coefficients, of how much of its distance to the floor a step from x to `to`
+// keeps (the fraction to the boundary: a step must keep some of every one).
+struct MapCellKept {
+    MapCells cells; const double* x; const double* to;
+    VC_WINDING_FIELD_FN double operator()(int64_t c) const {
+        double v[mapEntries], from[mapChecks], next[mapChecks], least = HUGE_VAL;
+        cells.load(x, c, v);
+        cellBounds(v, cells.cell, from, nullptr);
+        cells.load(to, c, v);
+        cellBounds(v, cells.cell, next, nullptr);
+        for (int k = 0; k < mapChecks; ++k) least = fmin(least, (next[k] - cells.floor) / (from[k] - cells.floor));
         return least;
     }
 };
@@ -239,12 +292,18 @@ struct MapRowSum {
 };
 
 // The curvature of each component, plus `anchor` times the entry: entry e = c * slots + n.
+// With `damping` (per entry, or none), plus that times the entry.
 struct MapCurve {
-    Net near; Bending bend; int64_t slots; double anchor; const double* in; double* out;
+    Net near; Bending bend; int64_t slots; double anchor; const double* in; double* out; const double* damping = nullptr;
     VC_WINDING_FIELD_FN void operator()(int64_t e) const {
         const int64_t c = e / slots, n = e % slots;
-        out[e] = bendApply(in + c * slots, near, n, bend) + anchor * in[e];
+        out[e] = bendApply(in + c * slots, near, n, bend) + (anchor + (damping ? damping[e] : 0.)) * in[e];
     }
+};
+// The damping of a trust region step: lambda times the diagonal, added to it.
+struct MapDamp {
+    double lambda; double* diagonal; double* damping;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { damping[e] = lambda * diagonal[e]; diagonal[e] += damping[e]; }
 };
 // Their diagonal, and the anchor's right-hand side.
 struct MapDiagonal {
@@ -294,7 +353,9 @@ template<class B> struct MapRung {
     std::unique_ptr<LevelState<B>> state;
     Array<Index> mark, list, cellNode, touchedNode, touchedStart, entrySlot;
     Array<Index> children;  // the coarser rung's cells x 8: its cells inside them (MapGalerkin)
-    Array<double> matrix, right, value, inverse, rhs, sol, applied, dir, mode, share;
+    Array<double> matrix, right, value, inverse, rhs, sol, applied, dir, mode, share, damping;
+    double lambda = 0;     // the trust region's damping: lambda times the diagonal (MapDamp)
+    bool damped = false;   // whether it is applied
     double largest = 0, scale = 1, solvedScale = -1;
     bool warm = false;
     std::vector<double> plain, walled;  // dense on the host when coarsest (walled stays zero: the barrier is in the cells)
@@ -304,7 +365,7 @@ template<class B> struct MapRung {
 };
 template<class B> void applyRung(B& backend, MapRung<B>& rung, const double* in, double* to, bool)
 {
-    backend.each(rung.free, rung.on(MapCurve{rung.near(), rung.bend, rung.slots, rung.anchor, in, to}));
+    backend.each(rung.free, rung.on(MapCurve{rung.near(), rung.bend, rung.slots, rung.anchor, in, to, rung.damped ? rung.damping.data() : nullptr}));
     backend.each(rung.cells, CellsForward<double, mapEntries>{in, rung.cellNode.data(), rung.matrix.data(), rung.value.data()});
     backend.each(rung.touched, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                          rung.value.data(), to});
@@ -368,6 +429,11 @@ template<class B> void prepareMapRung(B& backend, MapRung<B>& rung, const double
     backend.each(rung.free, rung.on(MapDiagonal{rung.near(), rung.bend, rung.slots, rung.anchor, start, rung.inverse.data(), b}));
     backend.each(rung.touched, TouchedSetup<mapEntries>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                                         rung.matrix.data(), rung.right.data(), b, rung.inverse.data()});
+    rung.damped = rung.lambda > 0;
+    if (rung.damped) {
+        if (rung.damping.size() != rung.inverse.size()) rung.damping = backend.template array<double>(int64_t(rung.inverse.size()));
+        backend.each(rung.free, rung.on(MapDamp{rung.lambda, rung.inverse.data(), rung.damping.data()}));
+    }
     if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding map entry has no equation");
     boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(MapNoise{rung.state->places(), rung.slots, rung.mode.data()})); });
 }
@@ -389,14 +455,16 @@ struct MapSolveOptions {
     MapShape shape{};
     double bend = 0, anchor = 0;            // per entry, as applied
     double rowWeight = 0, barrierWeight = 0;  // per row, per check point at full barrier weight
-    double floor = 0, soft = 0;
-    double barrierStart = 1, barrierEnd = 1;  // the barrier weight's factor over the rounds
-    int rounds = 0, iterations = 0;         // CG iterations per step at most: a step whose system is not solved by then fails
+    double floor = 0, soft = 0;             // this level's
+    double converge = 0;                    // converged when a step's predicted drop is below this part of the energy
+    int maxRounds = 0;                      // Newton steps per level at most (the level is reported unconverged then)
+    int iterations = 0;                     // CG iterations per step at most: a step whose system is not solved by then counts as unsolved
     double tolerance = 0;
     std::function<void(const std::string&)> progress;
 };
 struct MapOutcome {
     int rounds = 0, iterations = 0, unsolved = 0;  // unsolved: steps whose CG stopped above the tolerance
+    bool converged = false;
     double energy = 0, leastDet = 0;
     double startSeconds = 0, solveSeconds = 0;
 };
@@ -466,13 +534,14 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     const auto project = [&] {
         for (size_t at = ladder.size() - 1; at-- > 0;) {
             auto& other = *ladder[at];
+            other.lambda = rung.lambda;
             backend.each(other.cells * mapEntries * mapEntries, MapGalerkin{ladder[at + 1]->children.data(), ladder[at + 1]->matrix.data(), other.matrix.data()});
             // (its anchor's right-hand side and its cells' right-hand sides only go to scratch)
             prepareMapRung(backend, other, other.applied.data(), other.applied.data());
         }
     };
     MapCells shape{rung.cellNode.data(), rowCell.data(), fraction.data(), target.data(), phase.data(), o.shape, in.lattice.cell,
-                   o.rowWeight, o.floor, o.soft, o.barrierWeight * o.barrierStart};
+                   o.rowWeight, o.floor, o.soft, o.barrierWeight};
     const auto apply = [&](const double* from, double* to) { applyRung(backend, rung, from, to, true); };
     const auto energy = [&](const double* at, const MapCells& with) {
         backend.each(count, on(MapCurve{near, rung.bend, slots, 0., at, ap.data()}));
@@ -486,25 +555,33 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         correct(backend, ladder, ladder.size() - 1, true);
     };
     outcome.leastDet = backend.least(cells, MapCellLeast{shape, x.data()});
-    if (!(outcome.leastDet > o.floor)) throw std::runtime_error("the winding map starts with a determinant at or below its floor");
+    if (!(outcome.leastDet > o.floor)) throw std::runtime_error("the winding map starts with a determinant bound at or below its floor");
     outcome.startSeconds = since(started);
     if (o.progress)
-        o.progress(level + ": " + std::to_string(nodes) + " nodes, " + std::to_string(cells) + " cells with points, " + std::to_string(rows) +
+        o.progress(level + ": " + std::to_string(nodes) + " nodes, " + std::to_string(cells) + " cells, " + std::to_string(rows) +
                    " rows in " + std::to_string(chunks) + " chunks; on the device,  in " + fixed(outcome.startSeconds, 2) + " s");
     const auto solving = Clock::now();
-    for (; outcome.rounds < o.rounds; ++outcome.rounds) {
-        const double t = o.rounds > 1 ? double(outcome.rounds) / double(o.rounds - 1) : 1.;
-        shape.barrierWeight = o.barrierWeight * o.barrierStart * std::pow(o.barrierEnd / o.barrierStart, t);
+    // Trust region Newton steps: the system damped by lambda times its diagonal. A step that would take a Bernstein
+    // coefficient below a hundredth of its distance to the floor is shortened until it does not (bisection); it is
+    // taken when it lowers the energy by a part of what its model predicts. lambda falls after good steps and rises
+    // after poor ones. Converged when a step's predicted drop is below `converge` of the energy, at the level's floor.
+    double lambda = 0;
+    constexpr double keep = .01, lambdaLeast = 1e-3, lambdaMost = 1e8;
+    for (; outcome.rounds < o.maxRounds; ++outcome.rounds) {
         auto stage = Clock::now();
         backend.each(rows, MapRows{shape, x.data(), residual.data(), coefficients.data()});
         backend.each(chunks * mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()});
         backend.each(cells * mapPacked, MapCellSum{cellChunk.data(), partial.data(), packed.data()});
         backend.each(cells, MapCellAssemble{shape, x.data(), packed.data(), rung.matrix.data(), rung.right.data()});
+        rung.lambda = lambda;
         prepareMapRung(backend, rung, start.data(), b.data());
         project();
+        // Minus the energy's gradient, undamped, into r and b.
+        const bool damped = rung.damped;
+        rung.damped = false;
         apply(x.data(), ap.data());
+        rung.damped = damped;
         backend.each(count, on(Difference{b.data(), ap.data(), r.data()}));
-        // The descent along the step: minus the energy's gradient (r at the start) times the step.
         backend.each(count, on(Copy{r.data(), b.data()}));
         backend.sum(count, on(Dot{b.data(), b.data()}));
         const double setupSeconds = since(stage);
@@ -513,35 +590,64 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
                                            o.iterations, o.tolerance, [](int, double) {});
         const double cgSeconds = since(stage);
         outcome.iterations += cg.iterations;
-        if (!cg.started) break;
+        if (!cg.started) { outcome.converged = true; break; }
         const bool solved = cg.residual <= o.tolerance;
         outcome.unsolved += !solved;
+        // The model's predicted drop along the step at length t: t descent - t^2 step . H step / 2, H undamped.
         const double descent = backend.sum(count, on(Dot{b.data(), step.data()}));
-        if (!(descent > 0)) break;
+        rung.damped = false;
+        apply(step.data(), ap.data());
+        rung.damped = damped;
+        const double curvature = backend.sum(count, on(Dot{step.data(), ap.data()}));
+        const auto predict = [&](double t) { return t * descent - .5 * t * t * curvature; };
+        if (!(predict(1.) > 0)) { outcome.converged = true; break; }
         stage = Clock::now();
         const double now = energy(x.data(), shape);
-        double length = 1, next = now;
-        int halvings = 0;
-        for (; halvings < 30; ++halvings, length *= .5) {
-            backend.each(count, on(Combine{x.data(), length, step.data(), trial.data()}));
-            if (!(backend.least(cells, MapCellLeast{shape, trial.data()}) > o.floor)) continue;
-            next = energy(trial.data(), shape);
-            if (next <= now - 1e-4 * length * descent) break;
+        const auto kept = [&](double t) {
+            backend.each(count, on(Combine{x.data(), t, step.data(), trial.data()}));
+            return backend.least(cells, MapCellKept{shape, x.data(), trial.data()});
+        };
+        double length = 1;
+        if (kept(1.) < keep) {
+            double good = 0, bad = 1;
+            for (int k = 0; k < 12; ++k) { const double mid = .5 * (good + bad); (kept(mid) >= keep ? good : bad) = mid; }
+            length = good;
         }
+        double next = now, ratio = 0;
+        const double predicted = predict(length);
+        if (length > 0) {
+            backend.each(count, on(Combine{x.data(), length, step.data(), trial.data()}));
+            next = energy(trial.data(), shape);
+            ratio = (now - next) / predicted;
+        }
+        const bool taken = length > 0 && ratio > 1e-4;
         const double searchSeconds = since(stage);
-        if (halvings == 30) break;
-        backend.each(count, on(Copy{trial.data(), x.data()}));
-        outcome.energy = next;
-        outcome.leastDet = backend.least(cells, MapCellLeast{shape, x.data()});
-        // The residuals are the trial's, now x's.
-        const double within = backend.sum(rows, MapRowSum{residual.data(), 0., 2}) / double(rows),
-                     mean = backend.sum(rows, MapRowSum{residual.data(), 0., 1}) / double(rows);
-        if (o.progress)
-            o.progress(level + ", round " + std::to_string(outcome.rounds + 1) + ": setup " + fixed(setupSeconds, 3) + " s, CG " +
-                       fixed(cgSeconds, 3) + " s (" + std::to_string(cg.iterations) + " iterations, residual " + fixed(cg.residual, 5) +
-                       (solved ? "" : ", NOT SOLVED") + "), line search " + fixed(searchSeconds, 3) + " s (step " + fixed(length, 4) + "); energy " +
-                       fixed(now, 4) + " -> " + fixed(next, 4) + ", least determinant " + fixed(outcome.leastDet, 3) + "; " + fixed(100. * within, 2) +
-                       " % of the points within half a winding of their sheet, mean |residual| " + fixed(mean, 3) + " windings");
+        const double usedLambda = lambda;
+        if (taken) {
+            backend.each(count, on(Copy{trial.data(), x.data()}));
+            outcome.energy = next;
+            outcome.leastDet = backend.least(cells, MapCellLeast{shape, x.data()});
+            if (ratio > .75) lambda = lambda / 3 < lambdaLeast ? 0. : lambda / 3;
+            else if (ratio < .25) lambda = std::max(lambdaLeast, 4 * lambda);
+        } else
+            lambda = std::max(lambdaLeast, 4 * lambda);
+        if (o.progress) {
+            std::string fit;
+            if (taken) {
+                // The residuals are the trial's, now x's.
+                const double within = backend.sum(rows, MapRowSum{residual.data(), 0., 2}) / double(rows),
+                             mean = backend.sum(rows, MapRowSum{residual.data(), 0., 1}) / double(rows);
+                fit = "; " + fixed(100. * within, 2) + " % of the points within half a winding of their sheet, mean |residual| " + fixed(mean, 3) + " windings";
+            }
+            o.progress(level + ", round " + std::to_string(outcome.rounds + 1) + " (floor " + fixed(shape.floor, 4) + ", damping " + fixed(usedLambda, 4) +
+                       "): setup " + fixed(setupSeconds, 3) + " s, CG " + fixed(cgSeconds, 3) + " s (" + std::to_string(cg.iterations) +
+                       " iterations, residual " + fixed(cg.residual, 5) + (solved ? "" : ", NOT SOLVED") + "), check " + fixed(searchSeconds, 3) +
+                       " s; " + (taken ? "taken" : "REFUSED") + " at length " + fixed(length, 4) + " (actual / predicted drop " + fixed(ratio, 3) +
+                       "); energy " + fixed(now, 4) + " -> " + fixed(next, 4) + " (predicted drop " + fixed(predicted, 5) + "), least determinant bound " +
+                       fixed(outcome.leastDet, 4) + fit);
+        }
+        if (lambda > lambdaMost) break;
+        if (taken && length == 1 && predicted < o.converge * std::abs(now)) { outcome.converged = true; ++outcome.rounds; break; }
     }
     backend.download(x, values);
     outcome.solveSeconds = since(solving);

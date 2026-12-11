@@ -149,10 +149,40 @@ bool WindingMap::volume(const Point& q, Point& x, bool guessed) const
     return now <= 1e-3 && canonical(x, unused);
 }
 
-WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_t workers) const
+std::vector<std::pair<Point, double>> WindingMap::leastBoundCells(std::size_t count, std::size_t workers) const
+{
+    const int64_t cells = (shape[0] - 1) * (shape[1] - 1) * (shape[2] - 1);
+    std::vector<double> bound(static_cast<std::size_t>(cells));
+    objects::parallelFor(std::size_t(cells), std::max<std::size_t>(1, workers), [&](std::size_t c) {
+        const int64_t i = int64_t(c) % (shape[0] - 1), j = int64_t(c) / (shape[0] - 1) % (shape[1] - 1), k = int64_t(c) / ((shape[0] - 1) * (shape[1] - 1));
+        double v[winding_field::mapEntries], b[winding_field::mapChecks];
+        for (int comp = 0; comp < 3; ++comp)
+            for (int corner = 0; corner < winding_field::corners; ++corner)
+                v[comp * winding_field::corners + corner] =
+                    values[std::size_t(comp)][std::size_t(((k + (corner >> 2 & 1)) * shape[1] + j + (corner >> 1 & 1)) * shape[0] + i + (corner & 1))];
+        winding_field::cellBounds(v, cell, b, nullptr);
+        bound[c] = *std::min_element(b, b + winding_field::mapChecks);
+    });
+    std::vector<std::size_t> order(bound.size());
+    for (std::size_t c = 0; c < order.size(); ++c) order[c] = c;
+    count = std::min(count, order.size());
+    std::partial_sort(order.begin(), order.begin() + std::ptrdiff_t(count), order.end(), [&](std::size_t a, std::size_t b) { return bound[a] < bound[b]; });
+    std::vector<std::pair<Point, double>> out;
+    for (std::size_t n = 0; n < count; ++n) {
+        const auto c = int64_t(order[n]);
+        const int64_t i = c % (shape[0] - 1), j = c / (shape[0] - 1) % (shape[1] - 1), k = c / ((shape[0] - 1) * (shape[1] - 1));
+        out.push_back({Point{origin[0] + (double(i) + .5) * cell, origin[1] + (double(j) + .5) * cell, origin[2] + (double(k) + .5) * cell}, bound[order[n]]});
+    }
+    return out;
+}
+
+WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_t workers, double heightLow, double heightHigh) const
 {
     SheetGrid grid;
-    const auto [low, high] = std::minmax_element(values[2].begin(), values[2].end());
+    const auto [lowest, highest] = std::minmax_element(values[2].begin(), values[2].end());
+    const double lowValue = std::isnan(heightLow) ? *lowest : heightLow, highValue = std::isnan(heightHigh) ? *highest : heightHigh;
+    const double* low = &lowValue;
+    const double* high = &highValue;
     grid.rows = int64_t(std::ceil((*high - *low) / spacing)) + 1;
     grid.columns = std::max<int64_t>(16, int64_t(std::ceil(6.283185307179586 * pitch * (sheet + .5) / spacing))) + 1;
     grid.vertices.assign(std::size_t(grid.rows * grid.columns), Point{NAN, NAN, NAN});
@@ -196,8 +226,12 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
 {
     const std::size_t count = winding.size();
     if (xyz.size() != 3 * count || phase.size() != count) throw std::invalid_argument("winding map: point columns differ in length");
-    if (o.cells.empty() || !(o.floor > 0.) || !(o.soft > o.floor) || o.rounds < 1)
+    if (o.cells.empty() || o.floors.empty() || (o.floors.size() != 1 && o.floors.size() != o.cells.size()) ||
+        !(o.soft > 1.) || o.maxRounds < 1)
         throw std::invalid_argument("winding map: invalid options");
+    for (std::size_t level = 0; level < o.floors.size(); ++level)
+        if (!(o.floors[level] > 0.) || (level && o.floors[level] > o.floors[level - 1]))
+            throw std::invalid_argument("winding map: the floors must be positive and never higher at a finer level");
     const auto started = Clock::now();
     const std::size_t workers = std::max<std::size_t>(1, o.workers);
     Json out = Json::object();
@@ -322,9 +356,11 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             }
             pointCell[r] = (base[2] * next.shape[1] + base[1]) * next.shape[0] + base[0];
         });
-        std::vector<int64_t> cellKeys(pointCell);
-        std::sort(cellKeys.begin(), cellKeys.end());
-        cellKeys.erase(std::unique(cellKeys.begin(), cellKeys.end()), cellKeys.end());
+        // Every cell of the lattice: the barrier holds in all of them, the rows in those with points.
+        std::vector<int64_t> cellKeys;
+        for (int64_t k = 0; k + 1 < next.shape[2]; ++k)
+            for (int64_t j = 0; j + 1 < next.shape[1]; ++j)
+                for (int64_t i = 0; i + 1 < next.shape[0]; ++i) cellKeys.push_back((k * next.shape[1] + j) * next.shape[0] + i);
         const auto cells = cellKeys.size();
         std::vector<std::size_t> cellOf(kept.size()), cellStart(cells + 1, 0);
         objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
@@ -392,9 +428,8 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         solve.anchor = o.anchor / (p2 * double(nodes));
         solve.rowWeight = 1. / double(kept.size());
         solve.barrierWeight = o.barrier / double(winding_field::mapChecks * cells);
-        solve.floor = o.floor; solve.soft = o.soft;
-        solve.barrierStart = o.barrierStart; solve.barrierEnd = o.barrierEnd;
-        solve.rounds = o.rounds; solve.iterations = o.iterations; solve.tolerance = o.tolerance;
+        solve.floor = o.floors[std::min(level, o.floors.size() - 1)]; solve.soft = o.soft * solve.floor;
+        solve.maxRounds = o.maxRounds; solve.converge = o.converge; solve.iterations = o.iterations; solve.tolerance = o.tolerance;
         solve.progress = o.progress;
         std::vector<double> values;
         const auto outcome = solveLevel(in, solve, values);
@@ -412,8 +447,8 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         });
         std::size_t within = 0;
         for (const double r : residual) within += r < .5;
-        out["levels"].push_back({{"cell", cell}, {"shape", map.shape}, {"cells_with_points", cells}, {"rounds", outcome.rounds},
-                                 {"cg_iterations", outcome.iterations}, {"unsolved_steps", outcome.unsolved}, {"energy", outcome.energy}, {"least_determinant", outcome.leastDet},
+        out["levels"].push_back({{"cell", cell}, {"shape", map.shape}, {"cells", cells}, {"rounds", outcome.rounds}, {"converged", outcome.converged},
+                                 {"cg_iterations", outcome.iterations}, {"unsolved_steps", outcome.unsolved}, {"energy", outcome.energy}, {"least_determinant_bound", outcome.leastDet}, {"floor", solve.floor},
                                  {"residual_windings", percentiles(residual)}, {"within_half_winding", double(within) / double(kept.size())},
                                  {"start_seconds", outcome.startSeconds}, {"solve_seconds", outcome.solveSeconds}, {"seconds", seconds(levelStarted)}});
         tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level done in " + std::to_string(seconds(levelStarted)) + " s (residuals " +

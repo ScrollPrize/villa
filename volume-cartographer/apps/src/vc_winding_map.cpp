@@ -4,9 +4,12 @@
 // Keys: cache (fiber cache file), out (directory). The umbilicus and the handedness are the cache's own (its key and
 // provenance). Points: every `h_stride` (128) th H point, every `v_stride` (128) th V point lifted onto the H layer
 // of its winding (V points without a lift are left out). Solve keys as WindingMapOptions: cells, axis_smooth,
-// near_axis, bend, anchor, floor, soft, barrier, barrier_start, barrier_end, rounds,
+// near_axis, bend, anchor, floors, soft, barrier, max_rounds, converge,
 // iterations, tolerance, workers, device.
-// Output: points.f64 (the sampled points: x, y, z, winding, winding phase, float64); map.json; field.f32 + field.json (the spiral coordinate on a grid `field_cell` (64) voxels apart over the
+// `box` ([[x, y, z], [x, y, z]], optional): only the points inside it, here and in the residuals.
+// `cut` ({half: 100, spacing: 40}, optional): cut/winding_<w>.obj, every winding's sheet within `half` voxels of canonical
+// height around the cell with the least determinant bound, `spacing` voxels apart, and cut/cut.json (that cell).
+// Output: map.json; field.f32 + field.json (the spiral coordinate on a grid `field_cell` (64) voxels apart over the
 // map's lattice); slice_z<z>.jpg at `slices` (3) heights, `slice_scale` (8) voxels per pixel: the map's sheets in
 // white, H points green within half a winding of their sheet and red beyond, lifted V points cyan and magenta;
 // report.json (also printed), with the residuals of every point of the cache.
@@ -39,6 +42,11 @@ double seconds(Clock::time_point since) { return std::chrono::duration<double>(C
 
 // A cache point as the map takes it: where it is (a V point lifted onto its H layer), its winding and winding phase.
 struct MapPoint { Point x; double winding, phase; };
+// The points kept: inside the box.
+struct Box {
+    Point low{-1e300, -1e300, -1e300}, high{1e300, 1e300, 1e300};
+    bool has(const Point& p) const { for (int a = 0; a < 3; ++a) if (p[a] < low[a] || p[a] > high[a]) return false; return true; }
+};
 std::optional<MapPoint> mapPoint(const FiberCacheView& v, const vc::geometry::WindingSeam& seam, const vc::geometry::FiberCacheBlock& block,
                                  bool vertical, int64_t i)
 {
@@ -60,7 +68,7 @@ std::optional<MapPoint> mapPoint(const FiberCacheView& v, const vc::geometry::Wi
 }
 
 // |residual| of every cache point: percentiles and the fraction within half a winding, per family.
-Json residuals(const WindingMap& map, const FiberCacheView& v, const vc::geometry::WindingSeam& seam, std::size_t workers)
+Json residuals(const WindingMap& map, const FiberCacheView& v, const vc::geometry::WindingSeam& seam, const Box& box, std::size_t workers)
 {
     constexpr std::size_t bins = 2001;  // 1/100 windings, to 20
     std::vector<std::array<std::vector<uint64_t>, 2>> parts(workers);
@@ -74,7 +82,7 @@ Json residuals(const WindingMap& map, const FiberCacheView& v, const vc::geometr
                 const int64_t first = vertical ? block.vFirst : block.hFirst, count = vertical ? block.vCount : block.hCount;
                 for (int64_t i = first; i < first + count; ++i) {
                     const auto point = mapPoint(v, seam, block, vertical, i);
-                    if (!point) continue;
+                    if (!point || !box.has(point->x)) continue;
                     Point q;
                     if (!map.canonical(point->x, q)) { ++outside[w][std::size_t(vertical)]; continue; }
                     const double r = std::abs(map.residual(point->x, point->winding, point->phase));
@@ -166,14 +174,15 @@ void writeSlice(const WindingMap& map, const FiberCacheView& v, const vc::geomet
 
 // One OBJ per canonical sheet the points reach (named by input winding), with mesh stats: edge lengths, triangle
 // areas, and folded triangles (their normal against the direction in which the spiral coordinate rises).
-Json writeSheets(const WindingMap& map, double lowest, double highest, const std::filesystem::path& dir, double spacing, std::size_t workers)
+Json writeSheets(const WindingMap& map, double lowest, double highest, const std::filesystem::path& dir, double spacing, std::size_t workers,
+                double heightLow = NAN, double heightHigh = NAN)
 {
     std::filesystem::create_directories(dir);
     Json out = Json::array();
     std::vector<double> edges, areas;
     uint64_t folded = 0, triangles = 0;
     for (int64_t k = std::max<int64_t>(0, int64_t(std::floor(lowest))); k <= int64_t(std::floor(highest)); ++k) {
-        const auto grid = map.sheet(double(k), spacing, workers);
+        const auto grid = map.sheet(double(k), spacing, workers, heightLow, heightHigh);
         const auto at = [&](int64_t r, int64_t c) { return grid.vertices[std::size_t(r * grid.columns + c)]; };
         const auto good = [&](const Point& p) { return std::isfinite(p[0]); };
         std::ofstream obj(dir / ("winding_" + std::to_string(k - map.offset) + ".obj"));
@@ -244,12 +253,11 @@ int run(const Json& cfg)
     o.nearAxis = cfg.value("near_axis", o.nearAxis);
     o.bend = cfg.value("bend", o.bend);
     o.anchor = cfg.value("anchor", o.anchor);
-    o.floor = cfg.value("floor", o.floor);
+    o.floors = cfg.value("floors", o.floors);
     o.soft = cfg.value("soft", o.soft);
     o.barrier = cfg.value("barrier", o.barrier);
-    o.barrierStart = cfg.value("barrier_start", o.barrierStart);
-    o.barrierEnd = cfg.value("barrier_end", o.barrierEnd);
-    o.rounds = cfg.value("rounds", o.rounds);
+    o.maxRounds = cfg.value("max_rounds", o.maxRounds);
+    o.converge = cfg.value("converge", o.converge);
     o.iterations = cfg.value("iterations", o.iterations);
     o.tolerance = cfg.value("tolerance", o.tolerance);
     o.workers = cfg.value("workers", o.workers);
@@ -263,6 +271,8 @@ int run(const Json& cfg)
     const auto v = host.view();
     o.progress("cache loaded");
 
+    Box box;
+    if (cfg.contains("box")) { box.low = cfg.at("box").at(0).get<Point>(); box.high = cfg.at("box").at(1).get<Point>(); }
     std::vector<double> xyz, winding, phase;
     const auto hStride = cfg.value("h_stride", int64_t(128)), vStride = cfg.value("v_stride", int64_t(128));
     for (int vertical = 0; vertical < 2; ++vertical)
@@ -272,27 +282,19 @@ int run(const Json& cfg)
             const int64_t stride = vertical ? vStride : hStride;
             for (int64_t i = first + (stride - first % stride) % stride; i < first + count; i += stride) {
                 const auto point = mapPoint(v, seam, block, vertical, i);
-                if (!point) continue;
+                if (!point || !box.has(point->x)) continue;
                 xyz.insert(xyz.end(), point->x.begin(), point->x.end());
                 winding.push_back(point->winding);
                 phase.push_back(point->phase);
             }
         }
-    {
-        // The sampled points: x, y, z, winding, winding phase, float64 each.
-        std::ofstream points(out / "points.f64", std::ios::binary);
-        for (std::size_t i = 0; i < winding.size(); ++i) {
-            const double row[5] = {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2], winding[i], phase[i]};
-            points.write(reinterpret_cast<const char*>(row), sizeof row);
-        }
-    }
     Json report{{"cache", cachePath}, {"points", winding.size()}, {"h_stride", hStride}, {"v_stride", vStride}};
     Json fit;
     const auto map = vc::geometry::solveWindingMap(xyz, winding, phase, seam, o, &fit);
     report["fit"] = fit;
     std::ofstream(out / "map.json") << map.json().dump();
     auto at = Clock::now();
-    report["residuals_all_points"] = residuals(map, v, seam, o.workers);
+    report["residuals_all_points"] = residuals(map, v, seam, box, o.workers);
     report["residuals_seconds"] = seconds(at);
     o.progress("residuals of all points");
     report["field"] = writeField(map, out, cfg.value("field_cell", 64.), o.workers);
@@ -302,6 +304,19 @@ int run(const Json& cfg)
         report["sheets"] = writeSheets(map, *least + double(map.offset), *most + double(map.offset), out / "sheets",
                                        cfg.value("sheet_spacing", map.cell), o.workers);
         report["sheets_seconds"] = seconds(at);
+        // The cells nearest a fold; with `cut`, every winding's sheet in a band around the height of the worst.
+        Json nearFold = Json::array();
+        for (const auto& [centre, bound] : map.leastBoundCells(10, o.workers)) nearFold.push_back({{"centre", centre}, {"bound", bound}});
+        report["least_bound_cells"] = nearFold;
+        if (cfg.contains("cut")) {
+            const Point centre = nearFold.at(0).at("centre").get<Point>();
+            const double half = cfg.at("cut").value("half", 100.);
+            report["cut"] = writeSheets(map, *least + double(map.offset), *most + double(map.offset), out / "cut", cfg.at("cut").value("spacing", 40.),
+                                        o.workers, centre[2] - half, centre[2] + half);
+            report["cut"]["centre"] = centre;
+            report["cut"].erase("per_winding");
+            std::ofstream(out / "cut" / "cut.json") << Json{{"centre", centre}, {"half", half}, {"bound", nearFold.at(0).at("bound")}}.dump(1);
+        }
         o.progress("sheets written: " + std::to_string(report["sheets"]["triangles"].get<uint64_t>()) + " triangles, " +
                    std::to_string(report["sheets"]["folded_triangles"].get<uint64_t>()) + " folded");
     }

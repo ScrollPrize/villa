@@ -9,14 +9,15 @@
 // psi is given at the nodes of a lattice and trilinear between them. It is solved coarse to fine with the winding
 // field's machinery (WindingMapKernels.hpp), on CPU threads or a CUDA device: every point is pulled onto the sheet of
 // its winding (least squares, every point alike), each component's curvature is held low, and a
-// barrier keeps the Jacobian's determinant above a floor at check points in every cell with points, so the map does
-// not fold however far it bends the scroll. The coarsest level starts as the umbilicus taken out (each height shifted
+// barrier keeps the Jacobian's determinant above a floor everywhere (on its Bernstein bounds in every cell), so the
+// map does not fold however far it bends the scroll. The coarsest level starts as the umbilicus taken out (each height shifted
 // onto the axis, by a smoothed umbilicus); each finer level starts as the coarser one's map.
 #include "vc_object_store/geometry/FiberWinding.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -50,11 +51,15 @@ struct WindingMap {
     // The volume point x with psi(x) = q, by damped Newton from x (from the node whose value is nearest q unless
     // `guessed`). False if it does not converge within the lattice.
     bool volume(const Point& q, Point& x, bool guessed) const;
-    // Canonical sheet `sheet` as a grid of volume points, rows along the canonical height (over the lattice's), columns
+    // Canonical sheet `sheet` as a grid of volume points, rows along the canonical height (over the lattice's, or
+    // [heightLow, heightHigh] when given), columns
     // along the turn from the seam (seam to seam, at least 16 per turn), about `spacing` voxels apart in canonical space; NaN where the
     // map has no point. Vertex (row, column) at row * columns + column.
     struct SheetGrid { int64_t rows = 0, columns = 0; std::vector<Point> vertices; };
-    SheetGrid sheet(double sheet, double spacing, std::size_t workers) const;
+    SheetGrid sheet(double sheet, double spacing, std::size_t workers, double heightLow = NAN, double heightHigh = NAN) const;
+    // The `count` cells whose bound on the Jacobian's determinant (the least Bernstein coefficient) is least: each
+    // cell's centre and bound, least first.
+    std::vector<std::pair<Point, double>> leastBoundCells(std::size_t count, std::size_t workers) const;
 
     nlohmann::json json() const;
     static WindingMap fromJson(const nlohmann::json&);
@@ -66,10 +71,15 @@ struct WindingMapOptions {
     double nearAxis = 200.;                   // points nearer the umbilicus are left out, voxels
     double bend = .1;                         // weight of the curvature, in pitches, per node (relative to the mean row)
     double anchor = 1e-6;                     // weight of the pull toward the start, in pitches, per node
-    double floor = .05, soft = .3;            // the determinant's floor, and where the barrier starts above it
-    double barrier = 1.;                      // the barrier's weight per check point (relative to the mean row)
-    double barrierStart = 1., barrierEnd = 1e-2;  // its factor over a level's rounds
-    int rounds = 12;                          // Newton steps per level
+    // The bound on the determinant (canonical over scan volume: below 1, windings lie farther apart in the scan than
+    // the pitch; at 0 the map folds) that no step goes below, per level, coarse to fine (one value: every level).
+    // Never higher at a finer level, so that each level starts above its floor (Bernstein bounds only rise when a
+    // cell is cut into finer ones).
+    std::vector<double> floors{.05};
+    double soft = 10.;                        // the barrier acts below this times the floor (it is logarithmic)
+    double barrier = 1.;                      // the barrier's weight per Bernstein coefficient (relative to the mean row)
+    double converge = 1e-4;                   // converged when a step's predicted drop is below this part of the energy
+    int maxRounds = 100;                      // Newton steps per level at most (else reported unconverged)
     int iterations = 1000;                    // conjugate gradient iterations per step at most (a step's system not solved by
                                               // then counts as unsolved in the report; the coarser levels precondition)
     double tolerance = 1e-3;                  // relative preconditioned residual at which a step's system counts as solved
