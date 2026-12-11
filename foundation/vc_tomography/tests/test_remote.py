@@ -289,9 +289,10 @@ def test_http_range_coalescing_reduces_requests(tmp_path, no_stream_directory):
         assert n_added <= 4, f"expected range coalescing (<= 4 requests for 16 adjacent frames), got {n_added}"
 
 
-def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
+def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory, device):
     """MosaicReconstruction works over remote HTTP URLs (no std::filesystem::path mangling) and with angle_subset
-    (including odd measured-view counts and synchronized angle_grid_phase across tiles)."""
+    (including odd measured-view counts and synchronized angle_grid_phase across tiles), and one reconstruction
+    asked for slices again after its tiles have let go of the device."""
     import json
     from vc_tomography import mosaic
 
@@ -406,21 +407,21 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         })
 
     local_cal = make_cal([str(m0), str(m1)])
-    local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device="cpu", taper=4, log=None)
+    local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device=device, taper=4, log=None)
     lo, hi = local_rec.doable
     mid = (lo + hi) // 2
     local_slice = local_rec.reconstruct(mid, mid + 1)
 
     with s3_server(tmp_path / "bucket") as url:
         remote_cal = make_cal([f"{url}/mosaic/tile_A/tile_A_0001/tile_A_0001.h5", f"{url}/mosaic/tile_B/tile_B_0001/tile_B_0001.h5"])
-        remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, log=None)
+        remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device=device, taper=4, log=None)
         assert remote_rec.doable == local_rec.doable
         remote_slice = remote_rec.reconstruct(mid, mid + 1)
         np.testing.assert_allclose(remote_slice, local_slice, atol=1e-6)
 
         # angle_subset="0/2" on 62 angles/turn -> 31 measured angles, with synchronized phases across both tiles
         progress_logs: list[str] = []
-        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
+        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device=device, taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
         sub_info = json.loads(sub_rec.info())
         assert sub_info["n_angles"] == 31
         progress_logs.clear()
@@ -433,7 +434,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
 
         # Explicit preview margin override on MosaicReconstruction (measured_only=True) must not throw
         marg_rec = mosaic.canvas_reconstruction(
-            f"{url}/mosaic", remote_cal, device="cpu", taper=4,
+            f"{url}/mosaic", remote_cal, device=device, taper=4,
             params={"angle_subset": "0/2", "filters": "paganin(delta_beta=1000)+unsharp(sigma=1.2,coeff=4)", "margin": 4},
             log=None,
         )
@@ -442,7 +443,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
 
         # 2x2x2 pre-binning (bin=2 spatial + angle_bin=2 temporal) + multi-slice chunking invariance
         bin_rec = mosaic.canvas_reconstruction(
-            f"{url}/mosaic", remote_cal, device="cpu", taper=4, bin=2,
+            f"{url}/mosaic", remote_cal, device=device, taper=4, bin=2,
             params={"angle_bin": 2},
             log=None,
         )
@@ -468,12 +469,12 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
     if tool is not None:
         cal_path = tmp_path / "local_mosaic_geometry.json"
         cal_path.write_text(local_cal)
-        local_bin = mosaic.canvas_reconstruction(str(bucket), str(cal_path), device="cpu", taper=4, bin=2, params={"angle_bin": 2}, log=None)
+        local_bin = mosaic.canvas_reconstruction(str(bucket), str(cal_path), device=device, taper=4, bin=2, params={"angle_bin": 2}, log=None)
         blo, bhi = local_bin.doable
         out_root = tmp_path / "mosaic_zarr_out"
         cmd = [
             str(tool), str(bucket),
-            "--device", "cpu",
+            "--device", device,
             "--bin", "2",
             "--set", f"geometry={cal_path}",
             "--set", "tile_taper=4",
