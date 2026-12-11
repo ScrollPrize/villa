@@ -89,6 +89,46 @@ def band_normal_loss(
     return total, {"band_loss": loss_band.detach(), "normal_loss": loss_norm.detach()}
 
 
+def _pair_is_tangential_fragment(
+    xa: torch.Tensor,
+    xb: torch.Tensor,
+    normal_zyx_3d: torch.Tensor | None,
+    *,
+    max_dist: float = 25.0,
+    min_normal_cos: float = 0.45,
+) -> tuple[bool, float]:
+    """Return (is_likely_same_wrap_tangential_fragment, median_dist) using nearest-point normal alignment."""
+    d_ab = torch.cdist(xa, xb)
+    median_dist = min(
+        float(d_ab.min(dim=1).values.median().item()),
+        float(d_ab.min(dim=0).values.median().item()),
+    )
+    if normal_zyx_3d is None:
+        return False, median_dist
+    flat_idx = int(torch.argmin(d_ab).item())
+    ia = flat_idx // xb.shape[0]
+    ib = flat_idx % xb.shape[0]
+    vec = xb[ib] - xa[ia]
+    dist_min = float(vec.norm().item())
+    if dist_min >= max_dist:
+        return False, median_dist
+    if dist_min < 2.0:
+        return True, median_dist
+    d, h, w = normal_zyx_3d.shape[1:]
+    za = int(round(float(xa[ia, 0].item())))
+    ya = int(round(float(xa[ia, 1].item())))
+    xa_i = int(round(float(xa[ia, 2].item())))
+    za = max(0, min(d - 1, za))
+    ya = max(0, min(h - 1, ya))
+    xa_i = max(0, min(w - 1, xa_i))
+    na = normal_zyx_3d[:, za, ya, xa_i].float()
+    na_n = float(na.norm().item())
+    if na_n < 0.25:
+        return False, median_dist
+    cos_n = abs(float((vec * (na / na_n)).sum().item())) / max(dist_min, 1e-4)
+    return (cos_n < min_normal_cos), median_dist
+
+
 def contrastive_embedding_loss(
     embedding: torch.Tensor,
     pts_zyx: torch.Tensor,
@@ -99,6 +139,7 @@ def contrastive_embedding_loss(
     adj_sigma: float = 16.0,
     adj_boost: float = 4.0,
     coord_shape: tuple[int, int, int] | None = None,
+    normal_zyx_det: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Same-wrap cosine pull + spatially-weighted adjacent-wrap orthogonality margin (bounded Huber)."""
     feats = F.normalize(sample_volume_points(embedding, pts_zyx, coord_shape=coord_shape), dim=-1, eps=1e-6)
@@ -119,6 +160,18 @@ def contrastive_embedding_loss(
         eye = torch.eye(m, device=f.device, dtype=torch.bool)
         same = (sid[:, None] == sid[None, :]) & (~eye)
         diff = sid[:, None] != sid[None, :]
+        if normal_zyx_det is not None and bool(diff.any()):
+            n_i = normal_zyx_det[i].detach()
+            u_sids = torch.unique(sid)
+            if u_sids.numel() >= 2:
+                diff = diff.clone()
+                sid_masks = [sid == s for s in u_sids]
+                for ai in range(len(sid_masks)):
+                    for bi in range(ai + 1, len(sid_masks)):
+                        is_tan, _ = _pair_is_tangential_fragment(pos[sid_masks[ai]], pos[sid_masks[bi]], n_i)
+                        if is_tan:
+                            diff[sid_masks[ai][:, None] & sid_masks[bi][None, :]] = False
+                            diff[sid_masks[bi][:, None] & sid_masks[ai][None, :]] = False
 
         if same.any():
             pos_err = (1.0 - sim[same]).clamp_min(0.0)
@@ -242,6 +295,96 @@ def integer_phase_loss(
     }
 
 
+@torch.no_grad()
+def extract_band_centerline_mask(
+    band_p_det: torch.Tensor,
+    normal_zyx_det: torch.Tensor,
+    ct: torch.Tensor,
+    *,
+    band_thresh: float = 0.55,
+) -> torch.Tensor:
+    """Extract 1-voxel-thin directional NMS centerline along predicted normal (zero CT heuristics, zero slab bias)."""
+    bp = band_p_det[:, 0].detach().float()
+    nm = F.normalize(normal_zyx_det.detach().float(), dim=1, eps=1e-6)
+    b, d, h, w = bp.shape
+    if min(d, h, w) < 5:
+        return torch.zeros((b, d, h, w), dtype=torch.bool, device=bp.device)
+    ct_fg = (ct[:, 0] > 0) if ct.ndim == 5 else (ct > 0)
+    fg_in = torch.zeros_like(ct_fg)
+    fg_in[:, 2:-2, 2:-2, 2:-2] = (
+        ct_fg[:, 2:-2, 2:-2, 2:-2]
+        & ct_fg[:, 3:-1, 2:-2, 2:-2] & ct_fg[:, 1:-3, 2:-2, 2:-2]
+        & ct_fg[:, 2:-2, 3:-1, 2:-2] & ct_fg[:, 2:-2, 1:-3, 2:-2]
+        & ct_fg[:, 2:-2, 2:-2, 3:-1] & ct_fg[:, 2:-2, 2:-2, 1:-3]
+    )
+    cand = fg_in & (bp > float(band_thresh))
+    if not bool(cand.any()):
+        return cand
+    idx = cand.nonzero(as_tuple=False)
+    bi, zi, yi, xi = idx[:, 0], idx[:, 1], idx[:, 2], idx[:, 3]
+    dn = torch.round(nm[bi, :, zi, yi, xi]).long()
+    bp_c = bp[bi, zi, yi, xi]
+    bp_p = bp[bi, zi + dn[:, 0], yi + dn[:, 1], xi + dn[:, 2]]
+    bp_m = bp[bi, zi - dn[:, 0], yi - dn[:, 1], xi - dn[:, 2]]
+    is_peak = (bp_c >= bp_p) & (bp_c >= bp_m) & ((bp_c > bp_p) | (bp_c > bp_m))
+    out = torch.zeros_like(cand)
+    if bool(is_peak.any()):
+        pk = idx[is_peak]
+        out[pk[:, 0], pk[:, 1], pk[:, 2], pk[:, 3]] = True
+    return out
+
+
+def band_centerline_integer_loss(
+    phase_vol: torch.Tensor,
+    band_p_det: torch.Tensor,
+    normal_zyx_det: torch.Tensor,
+    ct: torch.Tensor,
+    *,
+    band_thresh: float = 0.55,
+    cube_weights: torch.Tensor | None = None,
+    saddle_gate: bool = True,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Gentle label-free integer lock sin^2(pi*phi) on 1-voxel-thin predicted band_p centerlines.
+
+    Couples the human-supervised band_p head to integer crossings phi = k across ALL wraps (including
+    unlabeled hairpins/cavities). Uses 1-voxel NMS peaks + soft half-integer saddle gating so it
+    avoids slab-thickness staircasing and never tears wraps near k + 0.5.
+    """
+    phi = phase_vol[:, 0].float()
+    bp = band_p_det[:, 0].detach().float()
+    peaks = extract_band_centerline_mask(band_p_det, normal_zyx_det, ct, band_thresh=band_thresh)
+    b = phi.shape[0]
+    losses, w_list, maes = [], [], []
+    for i in range(b):
+        mk = peaks[i]
+        if int(mk.sum().item()) < 16:
+            continue
+        p_pk = phi[i][mk]
+        bp_pk = bp[i][mk]
+        frac = (p_pk.detach() - p_pk.detach().round()).abs()
+        maes.append(frac.mean())
+        w_i = float(cube_weights[i].item()) if cube_weights is not None else 1.0
+        if w_i <= 0.0:
+            continue
+        w_v = bp_pk.square()
+        if saddle_gate:
+            w_conf = ((0.42 - frac) / 0.12).clamp(0.0, 1.0)
+            w_v = w_v * w_conf
+        w_sum = w_v.sum()
+        if float(w_sum.item()) > 1e-4:
+            losses.append(((torch.sin(math.pi * p_pk).square() * w_v).sum() / w_sum) * w_i)
+            w_list.append(w_i)
+    zero = phase_vol.new_zeros(())
+    if losses:
+        loss_b = torch.stack(losses).sum() / max(sum(w_list), 1e-6)
+    else:
+        loss_b = phi.sum() * 0.0
+    return loss_b, {
+        "band_int_loss": loss_b.detach(),
+        "band_int_mae": torch.stack(maes).mean() if maes else zero,
+    }
+
+
 def phase_smoothness_loss(
     phase_vol: torch.Tensor,
     normal_zyx_det: torch.Tensor,
@@ -336,6 +479,7 @@ def winding_count_and_teacher_loss(
     pts_valid: torch.Tensor,
     *,
     pts_wrap_id: torch.Tensor | None = None,
+    normal_zyx_det: torch.Tensor | None = None,
     dense_weight: float = 0.25,
     pair_weight: float = 1.0,
     min_wrap_thickness_vx: float = 2.8,
@@ -433,13 +577,10 @@ def winding_count_and_teacher_loss(
                     pair_losses.append(F.smooth_l1_loss(delta_pred, tgt_k, beta=0.35))
                     cert_maes.append((delta_pred.detach() - tgt_k).abs())
                 else:
+                    n_i = normal_zyx_det[i].detach() if normal_zyx_det is not None else None
+                    is_tan, median_dist = _pair_is_tangential_fragment(xa, xb, n_i)
                     abs_d = (delta_pred.square() + 1e-6).sqrt()
-                    hinge_lo = F.relu(1.0 - abs_d)
-                    d_ab = torch.cdist(xa, xb)
-                    median_dist = min(
-                        float(d_ab.min(dim=1).values.median().item()),
-                        float(d_ab.min(dim=0).values.median().item()),
-                    )
+                    hinge_lo = delta_pred.new_zeros(()) if is_tan else F.relu(1.0 - abs_d)
                     max_wraps = max(1.5, median_dist / min_wrap_thickness_vx)
                     hinge_hi = F.relu(abs_d - max_wraps)
                     pair_losses.append(0.5 * hinge_lo + 0.5 * hinge_hi)

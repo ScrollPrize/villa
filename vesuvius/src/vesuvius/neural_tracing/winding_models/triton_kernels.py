@@ -535,10 +535,17 @@ class ConvGNSiLU3d(nn.Sequential):
 class ConvGNSiLUConv3d(nn.Sequential):
     """nn.Sequential(Conv3d, GroupNorm, SiLU, Conv3d) with identical state_dict keys and fused NDHWC Triton GN+SiLU."""
 
+    def __init__(self, *args, fp32_out: bool = False):
+        super().__init__(*args)
+        self.fp32_out = bool(fp32_out)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self[0](x)
         gn = self[1]
         y = group_norm_3d(y, gn.num_groups, gn.weight, gn.bias, gn.eps, apply_silu=True)
+        if self.fp32_out:
+            with torch.amp.autocast(device_type=y.device.type, enabled=False):
+                return self[3](y.float())
         return self[3](y)
 
 

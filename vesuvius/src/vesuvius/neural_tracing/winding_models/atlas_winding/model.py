@@ -134,6 +134,7 @@ class AtlasWindingModel(nn.Module):
                 nn.GroupNorm(8, 32),
                 nn.SiLU(),
                 nn.Conv3d(32, 1, 1),
+                fp32_out=True,
             )
         else:
             head_in = (c1 + 32) if self.half_res_winding_heads else (c0 + 32)
@@ -247,10 +248,12 @@ class AtlasWindingModel(nn.Module):
                 fused_half = torch.cat((y_half, ctx_half.to(y_half.dtype)), dim=1)
                 if use_ckpt:
                     emb_half = F.normalize(checkpoint(self.embed_head, fused_half, use_reentrant=False).float(), dim=1, eps=1e-6)
-                    phase_half = checkpoint(self.phase_head, fused_half, use_reentrant=False).float()
+                    ph_feat = checkpoint(self.phase_head[:-1], fused_half, use_reentrant=False)
                 else:
                     emb_half = F.normalize(self.embed_head(fused_half).float(), dim=1, eps=1e-6)
-                    phase_half = self.phase_head(fused_half).float()
+                    ph_feat = self.phase_head[:-1](fused_half)
+                with torch.amp.autocast(device_type=ph_feat.device.type, enabled=False):
+                    phase_half = self.phase_head[-1](ph_feat.float())
                 embedding = emb_half
                 phase = trilinear_upsample_3d(phase_half, (d, h, w))
             else:
@@ -258,10 +261,12 @@ class AtlasWindingModel(nn.Module):
                 fused = torch.cat((feat, ctx.to(feat.dtype)), dim=1)
                 if use_ckpt:
                     embedding = F.normalize(checkpoint(self.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)
-                    phase = checkpoint(self.phase_head, fused, use_reentrant=False).float()
+                    ph_feat = checkpoint(self.phase_head[:-1], fused, use_reentrant=False)
                 else:
                     embedding = F.normalize(self.embed_head(fused).float(), dim=1, eps=1e-6)
-                    phase = self.phase_head(fused).float()
+                    ph_feat = self.phase_head[:-1](fused)
+                with torch.amp.autocast(device_type=ph_feat.device.type, enabled=False):
+                    phase = self.phase_head[-1](ph_feat.float())
                 emb_half = None
                 phase_half = None
 

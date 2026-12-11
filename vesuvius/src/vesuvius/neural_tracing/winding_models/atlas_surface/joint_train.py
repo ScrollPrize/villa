@@ -32,6 +32,7 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.dataset import (
     load_scroll_sources,
 )
 from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
+    band_centerline_integer_loss,
     band_normal_loss,
     contrastive_embedding_loss,
     integer_phase_loss,
@@ -116,9 +117,10 @@ def run_joint_validation(
     tangent_weight: float = 0.25,
     reg_weight: float = 0.20,
     fold_cos_thresh: float = 0.5,
-    implicit_mono_weight: float = 10.0,
+    implicit_mono_weight: float = 12.0,
     implicit_delta_tv_weight: float = 0.15,
     implicit_delta_mag_weight: float = 0.05,
+    implicit_band_int_weight: float = 0.30,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -126,6 +128,7 @@ def run_joint_validation(
     dice_num, dice_den = 0.0, 0.0
     vis_done = 0
     total_discovered = 0
+    eval_cubes_done = 0
     seen_val_cubes: set[tuple[str, tuple[int, int, int]]] = set()
 
     for b_idx, batch in enumerate(val_loader):
@@ -168,13 +171,16 @@ def run_joint_validation(
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 imp_val = model.refine_implicit_phase(enc)
         _, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
-        _, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape)
+        _, m_emb = contrastive_embedding_loss(
+            enc["embedding"], pts_zyx, pts_sid, pts_valid,
+            coord_shape=c_shape, normal_zyx_det=enc["normal_zyx"].detach(),
+        )
         _, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
         ph_for_int = imp_val["phase_aligned"] if imp_val is not None else enc["phase"]
         _, m_int = integer_phase_loss(ph_for_int, pts_zyx, pts_sid, pts_valid)
         _, m_wc = winding_count_and_teacher_loss(
             enc["phase"], None, None, ct, pts_zyx, pts_sid, pts_valid,
-            pts_wrap_id=pts_wrap_id, dense_weight=0.0,
+            pts_wrap_id=pts_wrap_id, normal_zyx_det=enc["normal_zyx"].detach(), dense_weight=0.0,
         )
 
         metric_dicts = [m_bn, m_emb, m_iso, m_int, m_wc]
@@ -186,6 +192,7 @@ def run_joint_validation(
                 mono_weight=implicit_mono_weight,
                 delta_tv_weight=implicit_delta_tv_weight,
                 delta_mag_weight=implicit_delta_mag_weight,
+                band_int_weight=implicit_band_int_weight,
             )
             m_s["surf_loss"] = l_s.detach()
             metric_dicts.append(m_s)
@@ -225,14 +232,16 @@ def run_joint_validation(
                     counts[k] = counts.get(k, 0) + 1
 
         for ci in range(ct.shape[0]):
-            if vis_done >= n_vis_cubes:
-                break
+            ckey_ci = (str(batch["scroll"][ci]), tuple(int(v) for v in batch["low_xyz"][ci].tolist()))
+            if ct.shape[0] > 1:
+                if ckey_ci in seen_val_cubes:
+                    continue
+                seen_val_cubes.add(ckey_ci)
             sel = (batch["cube_idx"] == ci).numpy()
             sel_idx = np.where(sel)[0]
-            gt_p = [batch["gt_pts_33"][k].numpy() for k in sel_idx]
-            gt_v = [batch["gt_valid_33"][k].numpy() for k in sel_idx]
             lx, ly, lz = batch["low_xyz"][ci].tolist()
             if is_implicit and imp_val is not None:
+                # Run fast exact extraction audit on EVERY validation cube (not just n_vis_cubes!)
                 ext_m = evaluate_implicit_cube(
                     imp_val,
                     enc,
@@ -241,10 +250,15 @@ def run_joint_validation(
                     batch_idx=ci,
                 )
                 total_discovered += int(round(ext_m["cube_windings"]))
+                eval_cubes_done += 1
                 for ek, ev in ext_m.items():
                     if math.isfinite(ev):
                         sums[ek] = sums.get(ek, 0.0) + ev
                         counts[ek] = counts.get(ek, 0) + 1
+                if vis_done >= n_vis_cubes:
+                    continue
+                gt_p = [batch["gt_pts_33"][k].numpy() for k in sel_idx]
+                gt_v = [batch["gt_valid_33"][k].numpy() for k in sel_idx]
                 _save_implicit_cube_figure(
                     out_dir / f"val_{step:06d}_cube{vis_done}.png",
                     batch["ct"][ci].numpy(),
@@ -254,14 +268,19 @@ def run_joint_validation(
                     gt_v,
                     f"Implicit v8 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) | "
                     f"{int(round(ext_m['cube_windings']))}w cov={ext_m['band_coverage']:.2f} "
-                    f"gt_rec={ext_m['gt_recall']:.2f} circR={float(imp_val['circ_R'][ci].item()):.2f}",
+                    f"gt_rec={ext_m['gt_recall']:.2f} true={ext_m['err_true']:.2f}vx circR={float(imp_val['circ_R'][ci].item()):.2f}",
                     batch_idx=ci,
                 )
                 inf = None
             else:
+                if vis_done >= n_vis_cubes:
+                    break
+                gt_p = [batch["gt_pts_33"][k].numpy() for k in sel_idx]
+                gt_v = [batch["gt_valid_33"][k].numpy() for k in sel_idx]
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     inf = model.infer_cube_all_windings(ct[ci], residual_pass=residual_val_pass)
                 total_discovered += len(inf["windings"])
+                eval_cubes_done += 1
                 ext_m = evaluate_cube_extraction(
                     inf,
                     [batch["gt_pts_33"][k] for k in sel_idx],
@@ -337,7 +356,7 @@ def run_joint_validation(
     model.train()
     out = {k: sums[k] / max(counts[k], 1) for k in sums}
     out["band_dice"] = dice_num / max(dice_den, 1.0)
-    out["avg_windings_cube"] = total_discovered / max(vis_done, 1)
+    out["avg_windings_cube"] = total_discovered / max(eval_cubes_done, 1)
     return out
 
 
@@ -372,9 +391,12 @@ def _load_config(cfg_path: Path | None) -> dict:
         "tps_reg": 0.05,
         "tps_clip_res_vx": 4.0,
         "implicit_phase_cap": 0.45,
-        "implicit_mono_weight": 10.0,
+        "implicit_mono_weight": 12.0,
         "implicit_delta_tv_weight": 0.15,
         "implicit_delta_mag_weight": 0.05,
+        "implicit_band_int_weight": 0.30,
+        "band_int_phase_weight": 0.25,
+        "pseudo_taubin_weight": 0.25,
         "detach_physical_heads_for_surface": True,
         "use_local_refine_frame": True,
         "use_pooled_kv_deformable": True,
@@ -507,7 +529,8 @@ class _JointDDPModule(nn.Module):
                 band_pos_weight=float(cfg.get("band_pos_weight", 1.20)),
             )
             l_emb, m_emb = contrastive_embedding_loss(
-                enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape
+                enc["embedding"], pts_zyx, pts_sid, pts_valid,
+                coord_shape=c_shape, normal_zyx_det=enc["normal_zyx"].detach(),
             )
             l_iso, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
             ph_for_int = imp_out["phase_aligned"] if imp_out is not None else enc["phase"]
@@ -517,6 +540,14 @@ class _JointDDPModule(nn.Module):
                 else None
             )
             l_int, m_int = integer_phase_loss(ph_for_int, pts_zyx, pts_sid, pts_valid, cube_weights=int_cw)
+            bint_enc_w = 0.0 if winding_warmup else float(cfg.get("band_int_phase_weight", 0.0))
+            if bint_enc_w > 0.0:
+                l_bint_e, m_bint_e = band_centerline_integer_loss(
+                    ph_for_int, enc["band_p"].detach(), enc["normal_zyx"].detach(), ct
+                )
+            else:
+                l_bint_e = ph_for_int.float().sum() * 0.0
+                m_bint_e = {}
             l_sm, m_sm = phase_smoothness_loss(
                 enc["phase_64"], enc["normal_64"].detach(), enc["band_64"].detach(), ct
             )
@@ -529,6 +560,7 @@ class _JointDDPModule(nn.Module):
                 pts_sid,
                 pts_valid,
                 pts_wrap_id=pts_wrap_id,
+                normal_zyx_det=enc["normal_zyx"].detach(),
                 dense_weight=0.0,
             )
             bn_w = 0.0 if winding_warmup else float(cfg.get("band_loss_weight", 1.5))
@@ -537,8 +569,11 @@ class _JointDDPModule(nn.Module):
             int_w = 0.0 if winding_warmup else float(cfg.get("int_phase_weight", 0.0))
             sm_w = float(cfg.get("phase_smooth_weight", 0.0))
             wc_w = float(cfg.get("wc_loss_weight", 0.5))
-            l_wind = bn_w * l_bn + emb_w * l_emb + iso_w * l_iso + int_w * l_int + sm_w * l_sm + wc_w * l_wc
-            for md in (m_bn, m_emb, m_iso, m_int, m_sm, m_wc):
+            l_wind = (
+                bn_w * l_bn + emb_w * l_emb + iso_w * l_iso
+                + int_w * l_int + bint_enc_w * l_bint_e + sm_w * l_sm + wc_w * l_wc
+            )
+            for md in (m_bn, m_emb, m_iso, m_int, m_bint_e, m_sm, m_wc):
                 m_all.update(md)
             loss = loss + float(cfg["winding_loss_weight"]) * l_wind
 
@@ -563,9 +598,11 @@ class _JointDDPModule(nn.Module):
                 spacing=float(cfg["spacing"]),
                 curvature_weight_alpha=float(cfg.get("curvature_weight_alpha", 1.5)),
                 sheet_is_pseudo=sheet_is_pseudo,
-                mono_weight=float(cfg.get("implicit_mono_weight", 10.0)),
+                pseudo_taubin_weight=float(cfg.get("pseudo_taubin_weight", 0.25)),
+                mono_weight=float(cfg.get("implicit_mono_weight", 12.0)),
                 delta_tv_weight=float(cfg.get("implicit_delta_tv_weight", 0.15)),
                 delta_mag_weight=float(cfg.get("implicit_delta_mag_weight", 0.05)),
+                band_int_weight=float(cfg.get("implicit_band_int_weight", 0.30)),
             )
             loss = loss + float(cfg["surface_loss_weight"]) * l_surf
             m_all.update(m_surf)
@@ -898,19 +935,24 @@ def main() -> None:
             tangent_weight=float(cfg.get("tangent_weight", 0.25)),
             reg_weight=float(cfg.get("reg_weight", 0.20)),
             fold_cos_thresh=float(cfg.get("fold_cos_thresh", 0.5)),
-            implicit_mono_weight=float(cfg.get("implicit_mono_weight", 10.0)),
+            implicit_mono_weight=float(cfg.get("implicit_mono_weight", 12.0)),
             implicit_delta_tv_weight=float(cfg.get("implicit_delta_tv_weight", 0.15)),
             implicit_delta_mag_weight=float(cfg.get("implicit_delta_mag_weight", 0.05)),
+            implicit_band_int_weight=float(cfg.get("implicit_band_int_weight", 0.30)),
         )
         ema.restore(model, backup)
+        ext_tag = (
+            f"true={vm.get('err_true',0):.2f} kcol={vm.get('k_coll_rate',0):.3f} circR={vm.get('imp_circ_R',0):.2f} "
+            if model.surface_decoder_mode == "implicit_phase"
+            else ""
+        )
         print(
             f"[VAL {start_step:06d} start] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
             f"iso={vm.get('isophase_mae',0):.3f} int={vm.get('int_phase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
-            f"err_n={vm.get('err_n',0):.2f} pf={vm.get('err_n_pf',0):.2f} p50={vm.get('err_n_p50',0):.2f} "
+            f"err_n={vm.get('err_n',0):.2f} {ext_tag}p50={vm.get('err_n_p50',0):.2f} "
             f"p90={vm.get('err_n_p90',0):.2f} reg={vm.get('reg_loss',0):.3f} | "
             f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
-            f"pwc={vm.get('per_winding_cov',0):.3f} dups={vm.get('same_wrap_dups',0):.1f} "
-            f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
+            f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f}",
             flush=True,
         )
         with open(out_dir / "log.jsonl", "a") as lf:
@@ -1075,34 +1117,49 @@ def main() -> None:
                         tangent_weight=float(cfg.get("tangent_weight", 0.25)),
                         reg_weight=float(cfg.get("reg_weight", 0.20)),
                         fold_cos_thresh=float(cfg.get("fold_cos_thresh", 0.5)),
+                        implicit_mono_weight=float(cfg.get("implicit_mono_weight", 12.0)),
+                        implicit_delta_tv_weight=float(cfg.get("implicit_delta_tv_weight", 0.15)),
+                        implicit_delta_mag_weight=float(cfg.get("implicit_delta_mag_weight", 0.05)),
+                        implicit_band_int_weight=float(cfg.get("implicit_band_int_weight", 0.30)),
                     )
                     ema.restore(model, backup)
+                    ext_tag = (
+                        f"true={vm.get('err_true',0):.2f} kcol={vm.get('k_coll_rate',0):.3f} circR={vm.get('imp_circ_R',0):.2f} "
+                        if model.surface_decoder_mode == "implicit_phase"
+                        else ""
+                    )
                     print(
                         f"[VAL {step:6d}] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
                         f"iso={vm.get('isophase_mae',0):.3f} int={vm.get('int_phase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
-                        f"err_n={vm.get('err_n',0):.2f} pf={vm.get('err_n_pf',0):.2f} p50={vm.get('err_n_p50',0):.2f} "
+                        f"err_n={vm.get('err_n',0):.2f} {ext_tag}p50={vm.get('err_n_p50',0):.2f} "
                         f"p90={vm.get('err_n_p90',0):.2f} reg={vm.get('reg_loss',0):.3f} | "
                         f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
-                        f"pwc={vm.get('per_winding_cov',0):.3f} dups={vm.get('same_wrap_dups',0):.1f} "
-                        f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
+                        f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f}",
                         flush=True,
                     )
                     with open(out_dir / "log.jsonl", "a") as lf:
                         lf.write(json.dumps({"kind": "val", "step": step, **vm}) + "\n")
+                    sel_metric = (
+                        vm.get("err_true", vm.get("err_n", 999.0))
+                        if model.surface_decoder_mode == "implicit_phase"
+                        else vm.get("err_n", 999.0)
+                    )
+                    if not math.isfinite(sel_metric):
+                        sel_metric = 999.0
                     payload = {
                         "step": step,
                         "model": model.state_dict(),
                         "ema": {k: v.cpu() for k, v in ema.shadow.items()},
                         "opt": opt_sd,
-                        "best_err_n": min(best_err_n, vm.get("err_n", 999.0)),
+                        "best_err_n": min(best_err_n, sel_metric),
                         "val": vm,
                         "cfg": cfg,
                     }
                     tmp = out_dir / "last.tmp.pt"
                     torch.save(payload, tmp)
                     tmp.rename(out_dir / "last.pt")
-                    if vm.get("err_n", 999.0) < best_err_n:
-                        best_err_n = vm["err_n"]
+                    if sel_metric < best_err_n:
+                        best_err_n = sel_metric
                         torch.save(payload, out_dir / "best.pt")
                     if step % int(cfg["ckpt_every"]) == 0:
                         torch.save(payload, out_dir / f"ckpt_{step:06d}.pt")

@@ -399,7 +399,9 @@ class _ImplicitPhaseRefiner(nn.Module):
 
     def forward(self, x_full: torch.Tensor) -> torch.Tensor:
         d, h, w = x_full.shape[2:]
-        raw_half = self.stem_half(x_full).float()
+        h_half = self.stem_half[:-1](x_full)
+        with torch.amp.autocast(device_type=h_half.device.type, enabled=False):
+            raw_half = self.stem_half[-1](h_half.float())
         delta_half = self.cap * torch.tanh(raw_half)
         return trilinear_upsample_3d(delta_half, (d, h, w)).float()
 

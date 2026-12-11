@@ -1696,9 +1696,51 @@ def test_v8_implicit_phase_decoder(tmp_path):
         ref_up = torch.nn.functional.interpolate(ph_hi, size=(32, 32, 32), mode="trilinear", align_corners=False)
         assert float((up_eager - ref_up).abs().max().item()) < 1e-4
 
-    # 5) evaluate_implicit_cube & _save_implicit_cube_figure work cleanly (unclipped, zero band_p masking)
+    # 5) evaluate_implicit_cube (incl. uncheatable 1D ray-root err_true) & _save_implicit_cube_figure
     ext_m = evaluate_implicit_cube(imp_syn, enc_syn, [gt_pts[0]], [gt_val[0]], batch_idx=0)
     assert ext_m["cube_windings"] >= 2.0 and math.isfinite(ext_m["gt_recall"])
+    assert abs(ext_m["err_true"] - 2.0) < 0.08, f"Expected true ray-root distance ~2.0, got {ext_m['err_true']}"
+
+    # 5b) 1-voxel band_p centerline NMS + band_centerline_integer_loss + tangential fragment guard
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
+        band_centerline_integer_loss,
+        extract_band_centerline_mask,
+        winding_count_and_teacher_loss,
+    )
+    n_x_3d = torch.zeros((1, 3, D, D, D))
+    n_x_3d[:, 2] = 1.0  # normal along +X
+    pk_m = extract_band_centerline_mask(band_p, n_x_3d, ct, band_thresh=0.55)
+    assert bool(pk_m[0, 16, 16, 16].item()) and not bool(pk_m[0, 16, 16, 15].item())
+    l_bi0, _ = band_centerline_integer_loss(true_phi, band_p, n_x_3d, ct)
+    l_bi_sh, _ = band_centerline_integer_loss(true_phi + 0.25, band_p, n_x_3d, ct)
+    assert float(l_bi0.item()) < 1e-4 and float(l_bi_sh.item()) > 0.45
+
+    # Tangential same-wrap fragments (separated along Y, normal along X) are NOT pushed apart
+    ph_flat = torch.zeros((1, 1, D, D, D), requires_grad=True)
+    pts_tan = torch.tensor([[[16.0, 8.0, 16.0]] * 6 + [[16.0, 20.0, 16.0]] * 6])
+    sid_tan = torch.tensor([[0] * 6 + [1] * 6], dtype=torch.long)
+    val_tan = torch.ones((1, 12), dtype=torch.bool)
+    l_tan_wc, _ = winding_count_and_teacher_loss(
+        ph_flat, None, None, ct, pts_tan, sid_tan, val_tan, normal_zyx_det=n_x_3d, dense_weight=0.0
+    )
+    assert float(l_tan_wc.item()) < 1e-4, f"Tangential fragments pushed apart: {l_tan_wc.item()}"
+    # Stacked wraps (separated along normal X) ARE pushed apart
+    pts_stk = torch.tensor([[[16.0, 16.0, 10.0]] * 6 + [[16.0, 16.0, 20.0]] * 6])
+    l_stk_wc, _ = winding_count_and_teacher_loss(
+        ph_flat, None, None, ct, pts_stk, sid_tan, val_tan, normal_zyx_det=n_x_3d, dense_weight=0.0
+    )
+    assert float(l_stk_wc.item()) > 0.4
+
+    # 5c) FP32 phase_head output under CUDA BF16 autocast (no BF16 quantization)
+    if torch.cuda.is_available():
+        m_fp = m_v8.to("cuda")
+        ct_cu = ct.to("cuda")
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            w_cu = m_fp.winding.forward_with_features(ct_cu, allow_grad=False)
+        assert w_cu["phase_half"].dtype == torch.float32 and w_cu["phase"].dtype == torch.float32
+        assert bool((w_cu["phase_half"] != w_cu["phase_half"].bfloat16().float()).any().item())
+        m_v8.to("cpu")
+
     fig_path = tmp_path / "val_v8_test.png"
     _save_implicit_cube_figure(
         fig_path,
