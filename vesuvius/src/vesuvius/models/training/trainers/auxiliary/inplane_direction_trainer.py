@@ -23,6 +23,17 @@ class InplaneDirectionTrainer(BaseAuxTrainer):
         if source_np.ndim < 3:
             return None
 
+        if aux_name in self._active_aux_targets:
+            source_name = target_cfg["source_target"]
+            ignore = self._resolve_target_ignore_value(source_name)
+            if (ignore is not None and float(ignore) != 0
+                    and self._make_ignore_mask(source_tensor[0], ignore).any()):
+                # Unknown geometry can also change the direction at neighboring voxels.
+                raise ValueError(
+                    f"Cannot generate '{aux_name}' from '{source_name}': the source contains "
+                    f"its ignore label {ignore}. In-plane directions require known geometry."
+                )
+
         binary_mask = (source_np[0] > 0).astype(np.uint8)
         is_2d = source_np.ndim == 3
         aux_np = compute_inplane_direction(
