@@ -172,6 +172,23 @@ in float64, since float32 angles move the outer nodes by up to half a voxel.
 Where `float_hi()` is float32 they are built on the CPU and only the node
 positions are copied to the device.
 
+### What to expect on a CPU-only machine
+
+One measured run: PHerc0358, band z 7222-7522 (300 slices), level-2 Lasagna
+inputs, on a 4 vCPU / 15 GB Linux machine with no GPU, at villa `ee9198c85`:
+
+| stage | result |
+|---|---|
+| `pack_resident_pools.py --what normals,grad_mag` | seconds (9,430 chunks per array) |
+| `FIT_SPIRAL_DEVICE=cpu` fit | about 0.55 s per step; 5,000 steps in 55 min; peak RSS about 1.7 GB |
+| source-surface export | about 11 s |
+
+- With the default 130 windings, windings 79-130 of this band had under 90% of
+  their points on non-zero CT voxels (62% at winding 130). Set `num_windings`
+  for the scroll (see "Input manifest").
+- `flatten_spiral_checkpoint --device cpu` still runs its Lasagna stage on CUDA
+  (#2697); until that lands, render from the exported source surface.
+
 ## Opt-in flow-field switches
 
 Both are off by default and do not change the math.
