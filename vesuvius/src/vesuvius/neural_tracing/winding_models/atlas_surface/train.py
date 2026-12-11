@@ -56,6 +56,9 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     eigendecomp_Q_3x3,
     invert_oh_to_vol,
 )
+from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+    save_v9_sheets_3d_figure,
+)
 from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
 
 
@@ -731,7 +734,7 @@ def run_validation(
                     lx, ly, lz = batch["low_xyz"][ci].tolist()
                     scr = str(batch["scroll"][ci])
                     tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
-                    save_v9_val_figure(
+                    z_sl, _ = save_v9_val_figure(
                         vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
                         batch["ct"][ci].numpy(),
                         batch["code"][ci].numpy(),
@@ -752,6 +755,15 @@ def run_validation(
                         save_targets_path=(None if tgt_path.exists() else tgt_path),
                         targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}] | certified k={sorted({int(v) for v in s_wid_np.tolist() if int(v) >= 0})}",
                     )
+                    save_v9_sheets_3d_figure(
+                        vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets3d.png",
+                        batch["ct"][ci].numpy(),
+                        bp_i,
+                        out["Q"][out_i],
+                        out["phi_96"][out_i],
+                        f"VAL Step {step} 3D Sheets | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}]",
+                        z_slice=z_sl,
+                    )
                     vis_done += 1
                 elif len(fallback_vis_items) < int(n_vis_cubes):
                     phi_192 = trilinear_upsample_3d(out["phi_96"][out_i : out_i + 1].float(), (d, h, w))
@@ -764,6 +776,7 @@ def run_validation(
                         "band_p": bp_i[0].detach().float().cpu().numpy(),
                         "Q": out["Q"][out_i].detach().float().cpu(),
                         "phi_al": phi_al[0, 0].detach().float().cpu().numpy(),
+                        "phi_96": out["phi_96"][out_i].detach().float().cpu(),
                         "dp48": out["delta_phi_48"][out_i, 0].detach().float().cpu().numpy(),
                         "dp96": out["delta_phi_96"][out_i, 0].detach().float().cpu().numpy(),
                         "s_pts": batch["sheet_pts_zyx"][sel].numpy(),
@@ -784,7 +797,7 @@ def run_validation(
         scr = fb["scroll"]
         cm = fb["cube_m"]
         tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
-        save_v9_val_figure(
+        z_sl, _ = save_v9_val_figure(
             vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
             fb["ct"], fb["code"], fb["target_band"], fb["target_normal"],
             fb["band_p"], fb["Q"], fb["phi_al"], fb["dp48"], fb["dp96"],
@@ -794,6 +807,15 @@ def run_validation(
             f"iso_p={cm['iso_precision_near']:.2f} deg={cm['orient_deg_err']:.1f}",
             save_targets_path=(None if tgt_path.exists() else tgt_path),
             targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
+        )
+        save_v9_sheets_3d_figure(
+            vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets3d.png",
+            fb["ct"],
+            torch.from_numpy(fb["band_p"]),
+            fb["Q"],
+            fb["phi_96"],
+            f"VAL Step {step} 3D Sheets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
+            z_slice=z_sl,
         )
         vis_done += 1
 

@@ -620,3 +620,155 @@ def stitch_tiles_volume(
         "z2_stats": z2_stats,
         "offset_stats": off_stats,
     }
+
+
+@torch.no_grad()
+def save_v9_sheets_3d_figure(
+    out_path,
+    ct_np: np.ndarray,
+    band_p_t: torch.Tensor,
+    Q_t: torch.Tensor,
+    phi_96_t: torch.Tensor,
+    title: str,
+    *,
+    z_slice: int | None = None,
+    band_mask_thresh: float = 0.45,
+    max_faces_total: int = 16000,
+) -> int:
+    """Extract all integer `phi = k` wraps via `infer_cube_all_windings` (at 96^3 for fast,
+    smooth 3D meshing, scaled into 192^3 voxel coords) and render a crisp 1x3 3D sheets figure:
+      [0] 3D lit isometric view (elev=26, azim=-55) colored sequentially by wrap `k`
+      [1] 3D lit side-stack view (elev=10, azim=25) showing wrap spacing & non-intersection
+      [2] XY Raw CT (`Z=z_sl`) + extracted ridge-snapped sheet cross-sections colored by `k`
+    Returns the number of extracted windings.
+    """
+    from pathlib import Path
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    out_p = Path(out_path)
+    side = int(ct_np.shape[0])
+    z_sl = int(z_slice) if z_slice is not None else side // 2
+
+    # Run extraction cleanly at 96^3 (matches phi_96 native resolution -> fast ~0.15s & smooth faces)
+    bp_4d = band_p_t.detach().float().cpu()
+    if bp_4d.ndim == 3:
+        bp_4d = bp_4d[None, None]
+    elif bp_4d.ndim == 4:
+        bp_4d = bp_4d[None]
+    Q_5d = Q_t.detach().float().cpu()
+    if Q_5d.ndim == 4:
+        Q_5d = Q_5d[None]
+    p96_5d = phi_96_t.detach().float().cpu()
+    if p96_5d.ndim == 3:
+        p96_5d = p96_5d[None, None]
+    elif p96_5d.ndim == 4:
+        p96_5d = p96_5d[None]
+
+    s96 = int(p96_5d.shape[2])
+    scale = float(side) / float(s96)
+    bp_96 = F.avg_pool3d(bp_4d, kernel_size=2, stride=2) if int(bp_4d.shape[2]) == 2 * s96 else bp_4d
+    Q_96 = F.avg_pool3d(Q_5d, kernel_size=2, stride=2) if int(Q_5d.shape[2]) == 2 * s96 else Q_5d
+
+    ext = infer_cube_all_windings(
+        bp_96,
+        Q_96,
+        p96_5d,
+        band_mask_thresh=float(band_mask_thresh),
+        align_band_thresh=0.50,
+        snap_ridge=True,
+        snap_band_thresh=0.45,
+        max_snap_vx=1.0,
+        min_verts=24,
+    )
+    windings = ext["windings"]
+
+    fig = plt.figure(figsize=(20.5, 6.8))
+    ax1 = fig.add_subplot(1, 3, 1, projection="3d")
+    ax2 = fig.add_subplot(1, 3, 2, projection="3d")
+    ax3 = fig.add_subplot(1, 3, 3)
+
+    vmin, vmax = float(np.percentile(ct_np, 2)), float(np.percentile(ct_np, 98))
+    ax3.imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+
+    if windings:
+        ks = [int(w["k"]) for w in windings]
+        k_lo, k_hi = min(ks), max(ks)
+        k_span = max(k_hi - k_lo, 1)
+        cmap = plt.get_cmap("turbo")
+
+        total_faces = sum(int(w["faces"].shape[0]) for w in windings)
+        stride = max(1, int(math.ceil(float(total_faces) / float(max(max_faces_total, 1)))))
+
+        light_dir = np.array([0.38, -0.48, 0.79], dtype=np.float32)
+        light_dir /= np.linalg.norm(light_dir)
+
+        all_tris = []
+        all_rgba = []
+        for w in windings:
+            verts_zyx = np.asarray(w["verts_zyx"], dtype=np.float32) * scale
+            faces = np.asarray(w["faces"], dtype=np.int32)
+            col_rgb = np.array(cmap(0.08 + 0.84 * (int(w["k"]) - k_lo) / k_span)[:3], dtype=np.float32)
+
+            # Panel 3: cross-section of extracted 3D sheet vertices near Z = z_sl
+            near_sl = np.abs(verts_zyx[:, 0] - float(z_sl)) <= 2.0
+            if near_sl.any():
+                ax3.scatter(
+                    verts_zyx[near_sl, 2],
+                    verts_zyx[near_sl, 1],
+                    s=5.0,
+                    color=col_rgb,
+                    alpha=0.92,
+                    linewidths=0,
+                )
+
+            if faces.shape[0] == 0:
+                continue
+            f_sub = faces[::stride]
+            # Plot in (X, Y, Z) display coordinates so Z points up cleanly
+            verts_xyz = verts_zyx[:, [2, 1, 0]]
+            tris = verts_xyz[f_sub]  # (F, 3, 3)
+            e1 = tris[:, 1] - tris[:, 0]
+            e2 = tris[:, 2] - tris[:, 0]
+            fn = np.cross(e1, e2)
+            fn_len = np.linalg.norm(fn, axis=-1, keepdims=True)
+            fn_u = fn / np.maximum(fn_len, 1e-6)
+            shade = 0.38 + 0.62 * np.abs((fn_u * light_dir[None, :]).sum(axis=-1))
+            rgb = np.clip(col_rgb[None, :] * shade[:, None], 0.0, 1.0)
+            rgba = np.concatenate([rgb, np.full((tris.shape[0], 1), 0.92, dtype=np.float32)], axis=-1)
+            all_tris.append(tris)
+            all_rgba.append(rgba)
+
+        if all_tris:
+            tris_cat = np.concatenate(all_tris, axis=0)
+            rgba_cat = np.concatenate(all_rgba, axis=0)
+            for ax3d, elev, azim, vtitle in (
+                (ax1, 26, -55, f"1. 3D Extracted Sheets ({len(windings)} wraps, k={k_lo}..{k_hi}) — Iso"),
+                (ax2, 10, 28, f"2. 3D Extracted Sheets (side stack view)"),
+            ):
+                poly = Poly3DCollection(tris_cat, facecolors=rgba_cat, edgecolors="none", antialiased=False)
+                ax3d.add_collection3d(poly)
+                ax3d.set_xlim(0, side)
+                ax3d.set_ylim(0, side)
+                ax3d.set_zlim(0, side)
+                ax3d.set_xlabel("X", fontsize=8)
+                ax3d.set_ylabel("Y", fontsize=8)
+                ax3d.set_zlabel("Z", fontsize=8)
+                ax3d.view_init(elev=elev, azim=azim)
+                ax3d.set_title(vtitle, fontsize=10)
+    else:
+        for ax3d in (ax1, ax2):
+            ax3d.text2D(0.5, 0.5, "No windings extracted above band_p > 0.45", ha="center", va="center", transform=ax3d.transAxes)
+            ax3d.set_title("3D Extracted Sheets (none)", fontsize=10)
+
+    ax3.set_title(f"3. XY CT (Z={z_sl}) + Extracted 3D Sheet Cross-Sections", fontsize=10)
+    ax3.axis("off")
+
+    fig.suptitle(f"{title} | extracted={len(windings)} wraps (circ_R={ext['circ_R']:.2f})", fontsize=11.5)
+    fig.tight_layout()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_p, dpi=130)
+    plt.close(fig)
+    return len(windings)
