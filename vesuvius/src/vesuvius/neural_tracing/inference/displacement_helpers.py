@@ -94,6 +94,59 @@ def resolve_displacement_scale(displacement_scale, model_config, inference_voxel
     return 1.0, "default"
 
 
+# MPS copies a strided tensor with a 32-bit element count (gatherViewTensor in torch 2.12.1's View.mm), so a feature
+# map past 2**32 elements comes out mostly unwritten, and int32 indexing elsewhere stops at 2**31. Copy's default
+# forward (4 crops x 2 TTA variants of 128 x 384 x 384) reaches 9.7e9 elements in the full-resolution decoder concat.
+MPS_MAX_MAP_ELEMENTS = 2**31 - 1
+
+
+def _forward_recording_widest_map(model_obj, inputs):
+    """``model_obj(inputs)`` and the largest number of elements any module received or returned."""
+    widest = inputs.numel()
+
+    def record(_module, args, output):
+        nonlocal widest
+        for t in (*args, output):
+            if torch.is_tensor(t):
+                widest = max(widest, t.numel())
+
+    handles = [m.register_forward_hook(record) for m in model_obj.modules()]
+    try:
+        output = model_obj(inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return output, widest
+
+
+def _displacement_on_mps_in_parts(model_obj, inputs, model_state):
+    """Copy's forward on MPS, split along the batch so no feature map passes ``MPS_MAX_MAP_ELEMENTS``.
+
+    The first forward for an input shape runs one sample and measures its widest map; later forwards take as many
+    samples as fit. The samples are independent in eval, so the parts give the same displacement as one forward.
+    """
+    widest_by_shape = model_state.setdefault("mps_widest_map_per_sample", {})
+    key = tuple(inputs.shape[1:])
+    parts = []
+    start = 0
+    if key not in widest_by_shape:
+        output, widest = _forward_recording_widest_map(model_obj, inputs[:1])
+        if widest > MPS_MAX_MAP_ELEMENTS:
+            raise RuntimeError(
+                f"One {list(inputs.shape[2:])} crop needs a {widest}-element feature map, past the "
+                f"{MPS_MAX_MAP_ELEMENTS} that MPS copies correctly; pass a smaller --crop-size or --device cpu."
+            )
+        widest_by_shape[key] = widest
+        parts.append(output.get("displacement", None))
+        start = 1
+    step = max(1, MPS_MAX_MAP_ELEMENTS // widest_by_shape[key])
+    for i in range(start, int(inputs.shape[0]), step):
+        parts.append(model_obj(inputs[i:i + step]).get("displacement", None))
+    if any(p is None for p in parts):
+        return None
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+
 def predict_displacement(args, model_state, model_inputs, use_tta=None, profiler=None):
     model = model_state["model"]
     amp_enabled = model_state["amp_enabled"]
@@ -103,6 +156,8 @@ def predict_displacement(args, model_state, model_inputs, use_tta=None, profiler
 
     def run_single_model_pass(model_obj, model_inputs_batch, amp_enabled_flag, amp_dtype_flag):
         with torch.inference_mode():
+            if model_inputs_batch.device.type == "mps" and not model_state.get("compiled", False):
+                return _displacement_on_mps_in_parts(model_obj, model_inputs_batch, model_state)
             if amp_enabled_flag:
                 with torch.autocast(device_type="cuda", dtype=amp_dtype_flag):
                     output = model_obj(model_inputs_batch)
