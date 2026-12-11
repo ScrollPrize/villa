@@ -12,6 +12,7 @@ vertical only reaches the bracket with its tail, beyond its last control point
 (not linked: tails are never used).
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -277,6 +278,64 @@ def test_a_store_without_history_gets_its_links_too(dataset):
     fibers, edges, applicable, _ = _state(path)
     assert len(edges) == 2 == len(applicable) and min(i for i in fibers[H]['ids'] if i >= bsl.ID_BAND) == bsl.ID_BAND
     assert _run(dataset, path, apply=True)['equal'] == 2
+    # A deleted ID is not given out again without history either.
+    assert _rewrite_as_a_sync_update_does(path, V0) == [bsl.ID_BAND]
+    assert len(_run(dataset, path, apply=True)['add']) == 1
+    assert [i for i in _state(path)[0][V0]['ids'] if i >= bsl.ID_BAND] == [bsl.ID_BAND + 1]
+
+
+def test_an_output_path_that_is_the_store_or_an_input_is_refused_before_anything_is_written(dataset):
+    path = _ingest(dataset)
+    umbilicus = str(dataset / 'umbilicus.json')
+    link = str(dataset / 'link.vcobj')
+    os.symlink(path, link)
+    digest = lambda name: hashlib.sha256(open(name, 'rb').read()).hexdigest()
+    before = digest(path), digest(umbilicus), _state(path)
+    for target in (path, link, path + '-wal', path + '.artifacts/report.json', umbilicus, str(dataset)):
+        for apply in (False, True):
+            with pytest.raises(bsl.BracketStoreError):
+                _run(dataset, path, apply=apply, report_path=target)
+            with pytest.raises(bsl.BracketStoreError):
+                _run(dataset, path, apply=apply, remove_legacy=True, legacy_report=umbilicus, legacy_author='test',
+                     legacy_through=THROUGH, manifest=target)
+    with pytest.raises(bsl.BracketStoreError):
+        _run(dataset, path, remove_legacy=True, legacy_report=umbilicus, legacy_author='test', legacy_through=THROUGH,
+             manifest=str(dataset / 'same.json'), report_path=str(dataset / 'same.json'))
+    # The hosted snapshot is a store too: its database, journal files and artifacts.
+    hosted = _ingest(dataset, 'hosted.vcobj')
+    for target in (hosted, hosted + '-wal', hosted + '.artifacts/blob'):
+        for name in ('manifest', 'report_path'):
+            with pytest.raises(bsl.BracketStoreError):
+                _run(dataset, path, remove_legacy=True, legacy_report=umbilicus, legacy_author='test', legacy_through=THROUGH,
+                     hosted=hosted, **{name: target})
+    # Another name of the store's file (a store with one cannot be opened for writing at all).
+    os.link(path, str(dataset / 'hard.vcobj'))
+    with pytest.raises(bsl.BracketStoreError):
+        _run(dataset, path, report_path=str(dataset / 'hard.vcobj'))
+    assert (digest(path), digest(umbilicus), _state(path)) == before and not os.path.exists(dataset / 'same.json')
+
+
+def test_a_report_is_published_whole_or_not_at_all(dataset, monkeypatch):
+    path = _ingest(dataset)
+    target = dataset / 'report.json'
+    report = _run(dataset, path, report_path=str(target))
+    bsl.write_json(str(target), report)
+    assert json.loads(target.read_text()) == report
+    earlier = target.read_text()
+
+    def fail(*args, **kwargs):
+        raise OSError('disk full')
+    monkeypatch.setattr(bsl.json, 'dump', fail)
+    with pytest.raises(OSError):
+        bsl.write_json(str(target), report)
+    monkeypatch.undo()
+    # A failure after the bytes are out (the sync, or the rename) leaves the earlier file too.
+    for name in ('fsync', 'replace'):
+        monkeypatch.setattr(bsl.os, name, fail)
+        with pytest.raises(OSError):
+            bsl.write_json(str(target), dict(report, changed=True))
+        monkeypatch.undo()
+    assert target.read_text() == earlier and sorted(p.name for p in dataset.iterdir() if p.name.endswith('.tmp')) == []
 
 
 def _branch(db, a, b, fibers, *, adjacent=False):
@@ -417,7 +476,7 @@ def _rewrite_as_a_sync_update_does(path, key):
         return [int(ids[k]) for k in own]
 
 
-def test_a_rewritten_fiber_gets_its_links_again_with_ids_never_used_before(dataset, monkeypatch):
+def test_a_rewritten_fiber_gets_its_links_again_with_ids_never_used_before(dataset):
     path = _ingest(dataset)
     _run(dataset, path, apply=True)
     fibers1, edges1, _, _ = _state(path)
@@ -433,11 +492,7 @@ def test_a_rewritten_fiber_gets_its_links_again_with_ids_never_used_before(datas
     assert edges2[other] == edges1[other] and len(edges2) == 2 == len(applicable2)
     # The horizontal already had the control point the link needs.
     assert fibers2[H]['ids'] == fibers1[H]['ids']
-
-    # Used IDs the history does not show (stood in for by an allocator that does not look):
-    # the store rejects each, nothing is written by a rejected attempt, and the search goes
-    # on to the first ID the fiber never held, however many were used before it.
-    monkeypatch.setattr(bsl, 'next_point_id', lambda store, item: bsl.ID_BAND)
+    # The store's allocator never hands out an ID the fiber held, however often it is rewritten.
     for cycle in range(2, 5):
         assert _rewrite_as_a_sync_update_does(path, V0) == [bsl.ID_BAND + cycle - 1]
         before = _state(path)[3]

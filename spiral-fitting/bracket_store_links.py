@@ -25,7 +25,7 @@ Links it makes are ``fiber_branch`` relationships, pending, with
 ``meta.detector.name == "fiber-bracket"``. Each anchor names a control point by
 its stable ID, so a control point is inserted at an anchor that has none: at
 the line point's exact coordinates, with a new ID from this tool's own band
-(at least ``2**48`` and above every ID the fiber's geometry history holds)
+(at least ``2**48``, and the store's next free ID once that is higher)
 and the span descriptor of the span it splits. Nothing else of a fiber is changed, no relationship is edited in
 place (a link that must change is removed and a new one added), and a bracket
 link a person approved or rejected is never touched.
@@ -75,14 +75,6 @@ LEGACY_META = {'adjacent': False, 'source_import': 'object-source'}
 
 class BracketStoreError(RuntimeError):
     pass
-
-
-class UsedPointId(Exception):
-    """The store rejected a proposed control-point ID: the fiber held it once."""
-
-    def __init__(self, key: str, point_id: int):
-        super().__init__(f'fiber {key}: point ID {point_id} was used before')
-        self.key, self.point_id = key, point_id
 
 
 @dataclass
@@ -375,27 +367,16 @@ def split_annotation(previous: dict | None) -> dict:
 
 
 def next_point_id(store, item: StoreFiber) -> int:
-    """An ID for a new control point: in this tool's band and above every ID
-    any revision of the fiber's geometry held, since a deleted ID cannot be
-    given to a new point. The store's own allocator
-    (``nextGeometryPointId``) has no Python binding; where the history does
-    not show a used ID the store rejects the edit, nothing is written, and
-    apply_horizontal tries again without that ID."""
-    largest = int(item.ids.max()) if len(item.ids) else -1
-    # A store without history shows only the current IDs; the rejection covers the rest.
-    for revision in store.geometry_history(item.uuid) if store.status()['history_enabled'] else []:
-        info = next((a for a in revision['arrays'] if a['name'] == 'control_point_ids'), None)
-        if info is not None and info['shape'][0]:
-            ids = np.frombuffer(store.read_geometry_array(revision['uuid'], 'control_point_ids'), '<i8')
-            largest = max(largest, int(ids.max()))
-    return max(ID_BAND, largest + 1)
+    """An ID for a new control point: the store's next free ID for the fiber
+    (above every ID its geometry ever held, deleted ones included), and in
+    this tool's band."""
+    return max(ID_BAND, store.next_geometry_point_id(item.uuid, 'control_points'))
 
 
-def insert_control_points(store, tx, item: StoreFiber, line_indices, used=frozenset()) -> dict:
+def insert_control_points(store, tx, item: StoreFiber, line_indices) -> dict:
     """Insert a control point at each line index that has none; returns
     {line index: stable point ID} for all of them. Existing points keep their
-    IDs, coordinates and annotations. ``used`` holds IDs the store is known to
-    reject for this fiber; a further rejection raises UsedPointId."""
+    IDs, coordinates and annotations."""
     result, missing = {}, []
     for line_index in sorted(set(line_indices)):
         control = control_of_line_index(item, line_index)
@@ -408,13 +389,12 @@ def insert_control_points(store, tx, item: StoreFiber, line_indices, used=frozen
     indices = item.fiber.control_line_indices
     span = (int(indices[0]), int(indices[-1]))
     annotations = control_annotations(store, item)
+    # Read before this transaction's first edit; the IDs after it follow on.
     next_id = next_point_id(store, item)
     # Highest first, so the positions of the earlier insertions stay valid.
     for k, line_index in enumerate(sorted(missing, reverse=True)):
         if not span[0] < line_index < span[1]:
             raise BracketStoreError(f'fiber {item.key}: line index {line_index} is outside the control span {span}')
-        while next_id in used:
-            next_id += 1
         point_id, next_id = next_id, next_id + 1
         if point_id >= ID_LIMIT:
             raise BracketStoreError(f'fiber {item.key}: control-point IDs exhausted')
@@ -424,13 +404,8 @@ def insert_control_points(store, tx, item: StoreFiber, line_indices, used=frozen
         if annotations is not None:
             annotations = annotations[:position] + [split_annotation(annotations[position - 1])] + annotations[position:]
             edit['transformed_annotations'] = annotations
-        try:
-            # A transaction moves the object one version on, with its first edit.
-            tx.edit_geometry_sequence(item.uuid, edit, item.version if k == 0 else item.version + 1)
-        except RuntimeError as error:
-            if 'point ID already used' in str(error):
-                raise UsedPointId(item.key, point_id) from error
-            raise
+        # A transaction moves the object one version on, with its first edit.
+        tx.edit_geometry_sequence(item.uuid, edit, item.version if k == 0 else item.version + 1)
         result[line_index] = point_id
     # The record's summary follows the points, and a structural edit resets
     # the fiber's approval: state both as they should be.
@@ -471,32 +446,23 @@ def apply_horizontal(store, fibers, rule, horizontal: str, add, remove, sequence
         needs[link.vertical].add(link.vertical_line_index)
         needs[link.horizontal].add(link.horizontal_line_index)
     removed = {edge['uuid'] for _, edge in remove}
-    used = defaultdict(set)
-    while True:
-        created, point_ids = [], {}
-        try:
-            with store.write(expected_versions={fibers[key].uuid: fibers[key].reference for key in sorted(ends)},
-                             expected_commit_sequence=sequence) as tx:
-                # Geometry first: an edit names the version it applies to, and the
-                # relationship changes below revise their endpoints.
-                for key in touched:
-                    point_ids[key] = insert_control_points(store, tx, fibers[key], needs[key], used[key])
-                for uuid in sorted(removed):
-                    tx.remove_edge(uuid)
-                for link in add:
-                    h, v = fibers[link.horizontal], fibers[link.vertical]
-                    created.append(tx.add_edge({
-                        'kind': 'fiber_branch', 'a': h.uuid, 'b': v.uuid,
-                        'a_anchor': anchor_for(h, link.horizontal_line_index, point_ids[h.key][link.horizontal_line_index]),
-                        'b_anchor': anchor_for(v, link.vertical_line_index, point_ids[v.key][link.vertical_line_index]),
-                        'meta': link_meta(rule[1]), 'tags': []}))
-            committed = tx.receipt['commit_sequence']
-            break
-        except UsedPointId as rejected:
-            # An ID the fiber once held that its history does not show. Nothing was
-            # written; the same plan is tried again without that ID. Each rejection
-            # rules out one used ID, so the search ends at the first free one.
-            used[rejected.key].add(rejected.point_id)
+    created, point_ids = [], {}
+    with store.write(expected_versions={fibers[key].uuid: fibers[key].reference for key in sorted(ends)},
+                     expected_commit_sequence=sequence) as tx:
+        # Geometry first: an edit names the version it applies to, and the
+        # relationship changes below revise their endpoints.
+        for key in touched:
+            point_ids[key] = insert_control_points(store, tx, fibers[key], needs[key])
+        for uuid in sorted(removed):
+            tx.remove_edge(uuid)
+        for link in add:
+            h, v = fibers[link.horizontal], fibers[link.vertical]
+            created.append(tx.add_edge({
+                'kind': 'fiber_branch', 'a': h.uuid, 'b': v.uuid,
+                'a_anchor': anchor_for(h, link.horizontal_line_index, point_ids[h.key][link.horizontal_line_index]),
+                'b_anchor': anchor_for(v, link.vertical_line_index, point_ids[v.key][link.vertical_line_index]),
+                'meta': link_meta(rule[1]), 'tags': []}))
+    committed = tx.receipt['commit_sequence']
     after = incident_state(store, [fibers[key].uuid for key in ends])
     # Links that stay must be exactly as they were, and still apply if they did.
     for uuid, (version, applicable) in before.items():
@@ -631,9 +597,53 @@ def check_expected(fibers, wanted, manifest: dict) -> list[str]:
 # Command
 # ---------------------------------------------------------------------------
 
+def check_outputs(stores: dict, outputs: dict, inputs: dict):
+    """Refuse an output file that belongs to one of the open ``stores`` (a
+    backing database, a journal or lock file, or anything in its artifacts),
+    or is an input file, a directory or another output. All three are
+    {option: store or path, or None}."""
+    def same(a, b):
+        return os.path.realpath(a) == os.path.realpath(b) or (os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b))
+
+    outputs = {name: path for name, path in outputs.items() if path}
+    for name, path in outputs.items():
+        if os.path.isdir(path):
+            raise BracketStoreError(f'{name} {path} is a directory')
+        for other, store in stores.items():
+            try:
+                store.validate_export_destination(os.path.abspath(path))
+            except RuntimeError as error:
+                raise BracketStoreError(f'{name} {path} would overwrite the {other} store: {error}') from error
+        for other, input_path in inputs.items():
+            if input_path and same(path, input_path):
+                raise BracketStoreError(f'{name} {path} would overwrite the {other} input')
+        for other, output_path in outputs.items():
+            if other != name and same(path, output_path):
+                raise BracketStoreError(f'{name} and {other} name the same file: {path}')
+
+
+def write_json(path, value):
+    """Publish a JSON file whole: written beside its destination and renamed
+    onto it, so a failure leaves any earlier file there as it was."""
+    path = os.path.abspath(path)
+    temporary = os.path.join(os.path.dirname(path), f'.{os.path.basename(path)}.{os.getpid()}.tmp')
+    with open(temporary, 'xt') as fp:  # never an existing file
+        try:
+            json.dump(value, fp, indent=1)
+            fp.flush()
+            os.fsync(fp.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            os.unlink(temporary)
+            raise
+
+
 def run(store_path, umbilicus_path, volume, *, apply=False, remove_legacy=False, legacy_report=None, legacy_author=None,
-        legacy_through=None, hosted=None, manifest=None, expect=None, parameters=None, author='bracket_store_links', log=print) -> dict:
-    """The command as a function; returns the report."""
+        legacy_through=None, hosted=None, manifest=None, expect=None, parameters=None, author='bracket_store_links',
+        report_path=None, log=print) -> dict:
+    """The command as a function; returns the report. ``report_path`` is where
+    the caller will write it: it and ``manifest`` are checked before the store
+    is read or anything is written."""
     from vc_object_store import ObjectStore
 
     parameters = dict(PARAMETERS, **(parameters or {}))
@@ -644,6 +654,12 @@ def run(store_path, umbilicus_path, volume, *, apply=False, remove_legacy=False,
               'umbilicus': {'path': os.path.abspath(umbilicus_path), 'sha256': umbilicus_digest},
               'applied': bool(apply), 'problems': []}
     with ObjectStore.open(store_path, author=author, read_only=not apply) as store:
+        outputs = {'--report': report_path, '--manifest': manifest}
+        check_outputs({'object': store}, outputs,
+                      {'--umbilicus': umbilicus_path, '--legacy-report': legacy_report, '--expect': expect})
+        if hosted:
+            with ObjectStore.open(hosted, read_only=True) as snapshot:
+                check_outputs({'--hosted': snapshot}, outputs, {})
         sequence = store.status()['commit_sequence']
         fibers, coordinate_scale = load_fibers(store, umbilicus, parameters, volume)
         rule = (umbilicus, parameters, coordinate_scale)
@@ -669,8 +685,7 @@ def run(store_path, umbilicus_path, volume, *, apply=False, remove_legacy=False,
                    'links': [link_row(l, e['uuid']) for l, e in found],
                    'fibers': {key: span_digest(fibers[key]) for key in sorted(keys)}}
             if manifest:
-                with open(manifest, 'wt') as fp:
-                    json.dump(out, fp, indent=1)
+                write_json(manifest, out)
             if apply:
                 groups = defaultdict(list)
                 for link, edge in found:
@@ -742,10 +757,10 @@ def main(store, umbilicus, volume, report, apply, remove_legacy, legacy_report, 
     if remove_legacy and expect:
         raise click.UsageError('--expect does not go with --remove-legacy')
     result = run(store, umbilicus, volume, apply=apply, remove_legacy=remove_legacy, legacy_report=legacy_report,
-                 legacy_author=legacy_author, legacy_through=legacy_through, hosted=hosted, manifest=manifest, expect=expect, author=author)
+                 legacy_author=legacy_author, legacy_through=legacy_through, hosted=hosted, manifest=manifest, expect=expect,
+                 author=author, report_path=report)
     if report:
-        with open(report, 'wt') as fp:
-            json.dump(result, fp, indent=1)
+        write_json(report, result)
     if result['problems'] or result.get('legacy_ambiguous'):
         sys.exit(1)
 
