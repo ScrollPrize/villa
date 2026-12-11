@@ -1,4 +1,4 @@
-"""The 2D UNet CLIs (tiled_infer, batch_unet_tiled_infer, review_tiffs) pick cuda, else mps, else cpu."""
+"""The 2D UNet CLIs (tiled_infer, batch_unet_tiled_infer, review_tiffs, preprocess_cos_omezarr) pick cuda, else mps, else cpu."""
 import os
 import sys
 
@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 from vc_reader import images
+from vc_reader.reader import ZarrWriter, open_zarr
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -13,6 +14,7 @@ if ROOT not in sys.path:
 
 import batch_unet_tiled_infer  # noqa: E402
 import common  # noqa: E402
+import preprocess_cos_omezarr  # noqa: E402
 import tiled_infer  # noqa: E402
 
 HAS_MPS = torch.backends.mps.is_available()
@@ -92,4 +94,41 @@ def test_explicit_cpu_still_wins(tmp_path, monkeypatch):
     tiled_infer.tiled_unet_infer(
         image_path=str(img), out_dir=str(tmp_path / "o"), unet_checkpoint=ckpt, device="cpu", tile_size=128, overlap=32
     )
+    assert seen == ["cpu"]
+
+
+def _volume(tmp_path):
+    rng = np.random.default_rng(1)
+    path = tmp_path / "vol.zarr"
+    ZarrWriter.create(str(path), shape=(4, 80, 100), chunks=(4, 64, 64), dtype="uint8", overwrite=True)[:] = (
+        rng.integers(0, 255, (4, 80, 100), dtype=np.uint8)
+    )
+    return str(path)
+
+
+def _preprocess(ckpt, vol, out, device):
+    preprocess_cos_omezarr.run_preprocess(
+        input_path=vol, output_path=str(out), unet_checkpoint=ckpt, device=device, crop_xyzwhd=None,
+        tile_size=64, overlap=16, border=4, scaledown=2, chunk_z=4, chunk_yx=32,
+    )
+    return np.asarray(open_zarr(str(out))[:])
+
+
+@pytest.mark.skipif(not HAS_MPS, reason="needs an Apple GPU")
+def test_preprocess_defaults_to_mps_and_matches_cpu(tmp_path, monkeypatch):
+    ckpt, vol = _checkpoint(tmp_path), _volume(tmp_path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    seen = _record_devices(monkeypatch, preprocess_cos_omezarr)
+    got = _preprocess(ckpt, vol, tmp_path / "auto.zarr", None)
+    want = _preprocess(ckpt, vol, tmp_path / "cpu.zarr", "cpu")
+    assert seen == ["mps", "cpu"]
+    assert got.shape == want.shape == (5, 2, 40, 50)
+    # mps autocasts to fp16, the cpu run to bf16; outputs are uint8
+    assert np.abs(got.astype(np.int16) - want.astype(np.int16)).max() <= 3
+
+
+def test_preprocess_explicit_cpu_still_wins(tmp_path, monkeypatch):
+    ckpt, vol = _checkpoint(tmp_path), _volume(tmp_path)
+    seen = _record_devices(monkeypatch, preprocess_cos_omezarr)
+    _preprocess(ckpt, vol, tmp_path / "o.zarr", "cpu")
     assert seen == ["cpu"]
