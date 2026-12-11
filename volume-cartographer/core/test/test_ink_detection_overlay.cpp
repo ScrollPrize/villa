@@ -5,6 +5,7 @@
 #include "CState.hpp"
 #include "vc/ui/VCCollection.hpp"
 #include "SurfaceCatalog.hpp"
+#include "VolumePointWrites.hpp"
 #include "overlays/InkDetectionOverlayController.hpp"
 #include "vc/core/types/Volume.hpp"
 #include <nlohmann/json.hpp>
@@ -491,6 +492,45 @@ TEST_CASE("ink detection overlay flips the displayed image")
     CHECK(qRed(overlay.selectedImageForTesting().pixel(2, 1)) == 30);
 }
 
+TEST_CASE("a local ink image is listed and drawn on the segment it was shown on")
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    const fs::path root = tempRoot("local");
+    const fs::path image = root / "plugin-result.png";
+    writeGrayImage(image);
+
+    CState state;
+    // A segment opened from a store: an id, no catalog files.
+    auto segment = makeSurface("0d4f8a52-5b1c-4c56-9a3e-2f1d7a6b9c10");
+    state.setSurface("segmentation", segment, false, false);
+    InkDetectionOverlayController overlay(&state);
+    REQUIRE(overlay.options().empty());
+
+    CHECK_FALSE(overlay.showLocalImage(root / "missing.png", "missing"));
+    CHECK(overlay.options().empty());
+    REQUIRE(overlay.showLocalImage(image, "Plugin: plugin-result.png"));
+    REQUIRE(overlay.options().size() == 1);
+    CHECK(overlay.options().front().local);
+    CHECK(overlay.options().front().label == QStringLiteral("Plugin: plugin-result.png"));
+    CHECK(overlay.selectedPath() == image);
+    CHECK(overlay.hasLoadedSelection());
+    // Drawn on the segment it belongs to, and on no other.
+    CHECK(overlay.drawsOnForTesting(*segment));
+    auto other = makeSurface("other");
+    CHECK_FALSE(overlay.drawsOnForTesting(*other));
+
+    // Another segment does not list it; coming back selects it again.
+    state.setSurface("segmentation", other, false, false);
+    CHECK(overlay.options().empty());
+    CHECK(overlay.selectedPath().empty());
+    state.setSurface("segmentation", segment, false, false);
+    REQUIRE(overlay.options().size() == 1);
+    CHECK(overlay.selectedPath() == image);
+    CHECK(overlay.drawsOnForTesting(*segment));
+    fs::remove_all(root);
+}
+
 TEST_CASE("Project stores are peers with independent persistent per-kind selections")
 {
     const auto project = vc::test::createTestProject();
@@ -574,6 +614,97 @@ TEST_CASE("A failed point-collection save prevents switching its store")
     CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
     CHECK_THROWS(state.savePointCollections()); // Still pending, not silently dropped.
     CHECK_THROWS(state.closeAll());
+    CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
+}
+
+TEST_CASE("Point tools refuse new-volume points while the previous volume's edits wait to be written")
+{
+    // Analyze Paths and Add to point collection write through these helpers.
+    // After a switch whose outgoing write failed, the collections in memory
+    // are the previous volume's and their pending edits are retried under
+    // it, so points in the new volume's voxels must not reach them.
+    const auto project = vc::test::createTestProject();
+    CState state;
+    state.setVpkg(project.open());
+    const auto store = state.storeFor("point_collection");
+    REQUIRE(store);
+    const auto makeVolume = [](const std::string& name) {
+        const std::filesystem::path root = vc::test::testProjectDirectory() / name;
+        const vcr::zarr::CreateOptions levelZero{.shape = {4, 4, 4}, .chunks = {4, 4, 4}, .compressor = "", .overwrite = true};
+        vcr::zarr::Writer::create(root / "0", levelZero);
+        std::ofstream(root / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", name}, {"name", name}, {"format", "zarr"}, {"width", 4}, {"height", 4}, {"slices", 4}, {"voxelsize", 1.0}}.dump();
+        return Volume::New(root);
+    };
+    const auto first = makeVolume("point-tools-first");
+    const auto second = makeVolume("point-tools-second");
+    auto& points = *state.pointCollection();
+
+    state.setCurrentVolume(first);
+    REQUIRE(state.pointCollectionsCurrent());
+    REQUIRE(vc3d::replaceVolumePoints(state, points, "seeding_peaks", {{1, 1, 1}}));
+    state.objectStoreSession()->detach(*store);
+    state.setCurrentVolume(second);
+    REQUIRE_FALSE(state.pointCollectionsCurrent());
+    const auto collectionsBefore = points.getAllCollections().size();
+
+    // Analyze Paths in the second volume leaves the first volume's peaks as they were.
+    QString error;
+    CHECK_FALSE(vc3d::replaceVolumePoints(state, points, "seeding_peaks", {{3, 3, 3}, {2, 2, 2}}, &error));
+    CHECK(error == vc3d::previousVolumePointsPendingMessage());
+    const auto peaks = points.getPoints("seeding_peaks");
+    REQUIRE(peaks.size() == 1);
+    CHECK(peaks.front().p == cv::Vec3f(1, 1, 1));
+
+    // Add to point collection adds nothing to the first volume's collections.
+    error.clear();
+    CollectionMetadata meta;
+    meta.absolute_winding_number = false;
+    CHECK_FALSE(vc3d::addVolumePointCollection(state, points, "fiber", meta, {{3, 3, 3}}, &error).has_value());
+    CHECK_FALSE(error.isEmpty());
+    CHECK(points.getAllCollections().size() == collectionsBefore);
+
+    // Once the collections are the open volume's again, both write.
+    state.setCurrentVolume(first);
+    REQUIRE(state.pointCollectionsCurrent());
+    CHECK(vc3d::replaceVolumePoints(state, points, "seeding_peaks", {{2, 2, 2}, {3, 3, 3}}));
+    CHECK(points.getPoints("seeding_peaks").size() == 2);
+    const auto added = vc3d::addVolumePointCollection(state, points, "fiber", meta, {{3, 3, 3}});
+    REQUIRE(added.has_value());
+    CHECK(points.getAllCollections().at(*added).points.size() == 1);
+    CHECK_FALSE(points.getAllCollections().at(*added).metadata.absolute_winding_number);
+}
+
+TEST_CASE("A failed point write on a volume switch keeps the old volume's points apart from the new view")
+{
+    const auto project = vc::test::createTestProject();
+    CState state;
+    state.setVpkg(project.open());
+    const auto store = state.storeFor("point_collection");
+    REQUIRE(store);
+    const auto makeVolume = [](const std::string& name) {
+        const std::filesystem::path root = vc::test::testProjectDirectory() / name;
+        const vcr::zarr::CreateOptions levelZero{.shape = {4, 4, 4}, .chunks = {4, 4, 4}, .compressor = "", .overwrite = true};
+        vcr::zarr::Writer::create(root / "0", levelZero);
+        std::ofstream(root / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", name}, {"name", name}, {"format", "zarr"}, {"width", 4}, {"height", 4}, {"slices", 4}, {"voxelsize", 1.0}}.dump();
+        return Volume::New(root);
+    };
+    const auto first = makeVolume("point-switch-first");
+    const auto second = makeVolume("point-switch-second");
+    state.setCurrentVolume(first);
+    CHECK(state.pointCollectionsCurrent());
+    state.pointCollection()->addPoint("unsaved", {1, 2, 3});
+    // The store goes away with the edit pending, so the switch cannot write it.
+    state.objectStoreSession()->detach(*store);
+    state.setCurrentVolume(second);
+    // The first volume's points stay loaded for the retry, and are not
+    // reported as the open volume's: tools adding points in the second
+    // volume's voxels, the recovery record and plugin imports check this.
+    CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
+    CHECK_FALSE(state.pointCollectionsCurrent());
+    CHECK(state.loadedPointCollectionStore() == store);
+    // Back in the first volume, they are the open volume's again.
+    state.setCurrentVolume(first);
+    CHECK(state.pointCollectionsCurrent());
     CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
 }
 

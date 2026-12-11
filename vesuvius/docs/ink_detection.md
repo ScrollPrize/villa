@@ -64,6 +64,41 @@ Required label basenames are `<segment>_inklabels.zarr` and
 assets use `_v<N>` before the extension. Without `label_version`, each label
 kind independently selects its greatest numeric version. With an explicit
 `label_version`, ink and supervision assets must both exist at that version.
+A `label_version` in a `datasets` entry applies to that dataset and overrides
+the top-level one; entries without it use the top-level setting.
+
+Label Zarrs converted from a VC3D label store record which save they came
+from and which masks that save has. Before converting anything,
+`create_label_zarrs` decides once what each segment version's label images
+are: one VC3D save, read from its sidecar (`<segment>_inklabels[_vN].json`,
+which VC3D writes last and which names every mask with its SHA-256), or a
+plain set of the images the scan found. Workers convert what was decided and
+never read a sidecar on their own. A store is refused while a `.json.saving`
+record shows a save in progress, or when its sidecar has no file list.
+
+Each mask of a VC3D save is copied aside and decoded only if the copy's hash
+is the one the sidecar names, so a save made during conversion fails the run
+instead of mixing masks. The save's masks are converted even when the scan
+missed one, are published together or not at all, and the command reports
+success only when every mask of the save has a Zarr from it, outputs it
+skipped included. A mask of a VC3D save is written as
+`<segment>_<kind>[_vN].zarr`, the name discovery selects, whatever the case
+of its TIFF's name. A plain set is also published together, and only if no
+sidecar or `.saving` record, in any spelling of the prefix, has appeared:
+a first VC3D save made during the run fails the set. A label image beside a
+save that the sidecar does not name (a `.tiff` or `.TIFF` validation mask
+added by hand) joins the set as it is; it is matched as the scan matches, in
+any letter case. When two images would write one Zarr (`seg_inklabels.png`
+beside `seg_inklabels.tif`), the mask a VC3D save names is converted, or
+else the image a serial conversion would leave there: the first in scan
+order, or the last with `--overwrite`. If that image cannot be decoded, it
+is reported and the next one is converted in its place, so the segment's
+other masks are still exported. With `--overwrite`, the images not
+exported are still decoded, as each was converted in turn before, and any
+that cannot be is reported; they are decoded in memory and nothing is
+written for them. The others are reported as skipped.
+Discovery refuses Zarrs that mix saves, versions, or plain and VC3D
+conversions, and a VC3D set missing one of its masks.
 
 ## Volume paths and disk cache
 
@@ -197,7 +232,34 @@ uv run --extra models python -m vesuvius.ink_detection.preprocessing.download_re
 
 `validate_segments` checks label binary encodings and TIFF/Zarr spatial shape;
 `clean_labels` rewrites matching label images as `{0,255}` TIFFs after optional
-component and hole cleanup; `merge_predictions` aggregates directional
+component and hole cleanup. Each image is cleaned under VC3D's lock on its
+folder and segment (`<segment>_inklabels.lock`, spelled as VC3D spells it:
+after the store folder, which VC3D names after the segment), held once per
+segment across its versions. A lock in any other spelling of that name
+stops cleanup, whether it is there when cleanup starts or appears before a
+file is replaced (a check made at those moments: in a folder that is not
+named after its segment, a writer locking another spelling between a check
+and the replacement that follows is not seen; in VC3D's own layout both
+take the same lock file, so this cannot happen), so cleanup refuses while VC3D has the labels open and
+VC3D opens them read-only while cleanup runs. A lock file that is there
+already is never removed by cleanup; VC3D replaces a stale one when it
+next opens the labels. An image whose bytes change while it is cleaned is
+kept. Masks of a VC3D save are cleaned the way a VC3D save replaces them:
+with a `.saving` record, a `.tif.prev` copy of each replaced file, and a
+sidecar recording the new hashes with a `curated` entry naming the save
+they came from and the hash cleanup wrote for each mask, so
+`create_label_zarrs` still converts them. Until the sidecar is written, a
+failure puts the masks back; wherever cleanup stops, the `.saving` record
+stays until the masks match a sidecar again, so VC3D can finish or undo an
+interrupted cleanup. A mask is skipped as already cleaned when its bytes
+are the ones the sidecar names and the sidecar records that cleanup wrote
+them, not because `label_backup` has a copy (a backup that is there
+already is kept unless `--overwrite`). A save in
+progress, or masks that no longer match their sidecar, stop cleanup with
+nothing changed. A legacy image whose cleaned
+output would be a mask the sidecar names (`seg_inklabels.png` beside
+`seg_inklabels.tif`) is left alone, and the TIFF is cleaned instead.
+`merge_predictions` aggregates directional
 prediction files; and `composite_from_zarr` writes max or mean TIFF projections.
 The downloader uses tifxyz patch geometry to copy only source chunks required
 by selected label patches. Use `--dry-run` to inspect its plan before writing.
@@ -329,7 +391,7 @@ Data, patch, and augmentation controls:
 | `patch_finding_type` | `default` or `subtiling`. Subtiling requires `patch_finding_filter_empty_tile: true`. |
 | `patch_finding_scale`, `patch_finding_tile_size`, `patch_finding_stride` | Optional subtiling/scan controls. |
 | `unlabeled_patch_min_data_coverage` | Rejected: unlabeled discovery uses a fixed `0.25` nonempty-coverage threshold. |
-| `label_version` | Optional explicit `v<N>` label version. |
+| `label_version` | Optional explicit `v<N>` label version; a `datasets` entry may set its own. |
 | `patch_cache_filename` | Optional patch-index JSON path; otherwise the cache is under `out_dir`. |
 | `volume_auth_json` | Optional HTTPS Basic-Auth JSON with `username` and `password`. Public Vesuvius S3 is opened anonymously. |
 | `volume_cache_dir`, `volume_cache_max_gb` | Optional Zarr-3 compressed-chunk cache root and per-volume decimal-GB budget. |

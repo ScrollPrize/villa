@@ -81,6 +81,12 @@ public:
 
     PointCollections() = default;
     virtual ~PointCollections() = default;
+    // The virtual destructor would otherwise leave copies only: a subset or
+    // recovery copy returned by value moves.
+    PointCollections(const PointCollections&) = default;
+    PointCollections(PointCollections&&) noexcept = default;
+    PointCollections& operator=(const PointCollections&) = default;
+    PointCollections& operator=(PointCollections&&) noexcept = default;
 
     uint64_t addCollection(const std::string& name);
     ColPoint addPoint(const std::string& collectionName, const cv::Vec3f& point);
@@ -110,6 +116,10 @@ public:
     WindingFillMode getAutoFillMode(uint64_t collectionId) const;
     float computeAutoFillValue(uint64_t collectionId) const;
 
+   // A copy with only the collections `keep` accepts (same ids, same next-id
+   // floors); the others are never copied.
+   [[nodiscard]] PointCollections subset(const std::function<bool(const Collection&)>& keep) const;
+
    bool saveToJSON(const std::string& filename) const;
    bool loadFromJSON(const std::string& filename);
 
@@ -125,6 +135,27 @@ public:
    // Parses every collection before installing any; anchored ones are skipped.
    // Returns false (changing nothing) on malformed input.
    bool replaceUnanchoredCollections(const std::vector<nlohmann::json>& collections);
+
+   struct MergeOutcome
+   {
+       bool ok = false;
+       std::string error;
+       // Collections added, and those left out as equal to one in memory.
+       int added = 0;
+       int unchanged = 0;
+       // Added under another name (as "<name> (recovered)"): name in the file
+       // to name in memory.
+       std::vector<std::pair<std::string, std::string>> renamed;
+   };
+   // Add the collections without anchor2d from a saveToJSON file to those in
+   // memory, keeping everything loaded. Positions are multiplied by `scale`
+   // (the file's voxels to the voxels in memory). A collection equal to the
+   // one in memory with its uuid is left out; one whose uuid is in memory
+   // with other content, or whose name is taken, is added under a free
+   // "<name> (recovered)" name. Added collections and their points get new
+   // ids and uuids; point links and linked windings follow them. The whole
+   // file is parsed first, so a malformed one changes nothing.
+   MergeOutcome mergeUnanchoredFromJSON(const std::string& filename, double scale = 1.0);
 
    // Store-backed callers provide the retained allocation floor, not just the
    // maximum ID visible in a restored/current collection.
