@@ -10,6 +10,7 @@ add_library(vc_core
         src/SheetSeed.cpp
         src/SheetWalk.cpp
         src/SheetFront.cpp
+        src/FoldBridgeWalk.cpp
         src/SheetNormalField.cpp
         src/PolylineObj.cpp
         src/OutputDirectory.cpp

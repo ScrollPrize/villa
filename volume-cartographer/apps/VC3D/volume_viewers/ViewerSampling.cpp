@@ -9,6 +9,12 @@
 #include <cmath>
 #include <limits>
 #include <exception>
+#include <format>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace vc3d {
 
@@ -68,6 +74,120 @@ ViewerLevels openViewerLevels(OpenedVolumes& opened, const Volume& volume)
         } catch (const std::exception& error) {
             Logger()->warn("viewer: level {} of {} unavailable: {}", level, volume.id(), error.what());
         }
+    }
+    return result;
+}
+
+std::optional<vcr::zarr::LevelPlacement> overlayFrame(const vcr::zarr::LevelPlacement& baseDeclared,
+                                                      const vcr::zarr::LevelPlacement& baseWorking,
+                                                      const vcr::zarr::LevelPlacement& overlayDeclared)
+{
+    if (baseDeclared.scale == overlayDeclared.scale && baseDeclared.offset == overlayDeclared.offset)
+        return std::nullopt;
+    vcr::zarr::LevelPlacement frame;
+    for (int k = 0; k < 3; ++k) {
+        if (!(overlayDeclared.scale[k] > 0) || !(baseDeclared.scale[k] > 0) || !std::isfinite(overlayDeclared.offset[k]) ||
+            !std::isfinite(baseDeclared.offset[k]))
+            return std::nullopt;
+        // base working point -> base level 0 -> physical -> overlay level 0
+        frame.scale[k] = baseDeclared.scale[k] * baseWorking.scale[k] / overlayDeclared.scale[k];
+        frame.offset[k] = (baseDeclared.scale[k] * baseWorking.offset[k] + baseDeclared.offset[k] - overlayDeclared.offset[k]) /
+                          overlayDeclared.scale[k];
+    }
+    return frame;
+}
+
+namespace {
+
+// The first dataset's declared transform (the level-0 frame) and its ZYX units; nullopt when it declares none.
+struct DeclaredFrame {
+    vcr::zarr::LevelPlacement placement;
+    std::array<std::string, 3> units;
+};
+std::optional<DeclaredFrame> declaredFrame(const vcr::zarr::Group& group)
+{
+    const auto ms = group.multiscales();
+    if (ms.empty())
+        return std::nullopt;
+    const auto datasets = ms.at(0).value("datasets", nlohmann::json::array());
+    if (datasets.empty() || datasets[0].value("coordinateTransformations", nlohmann::json::array()).empty())
+        return std::nullopt;
+    const auto& path = datasets[0].at("path");
+    // OME 0.4 applies the multiscale-wide transformations to every level after the dataset's own: place by the composition.
+    auto dataset = datasets[0];
+    for (const auto& transform : ms.at(0).value("coordinateTransformations", nlohmann::json::array()))
+        dataset["coordinateTransformations"].push_back(transform);
+    nlohmann::json series{{"datasets", nlohmann::json::array({dataset})}};
+    if (ms.at(0).contains("axes"))
+        series["axes"] = ms.at(0).at("axes");
+    DeclaredFrame frame;
+    frame.placement = vcr::zarr::declaredPlacement(nlohmann::json{{"multiscales", nlohmann::json::array({series})}},
+                                                   path.is_string() ? path.get<std::string>() : path.dump());
+    std::vector<std::string> units;
+    for (const auto& axis : ms.at(0).value("axes", nlohmann::json::array())) {
+        const auto name = axis.is_string() ? axis.get<std::string>() : axis.value("name", std::string());
+        const auto type = axis.is_object() ? axis.value("type", std::string()) : std::string();
+        if (type == "space" || (type.empty() && (name == "z" || name == "y" || name == "x")))
+            units.push_back(axis.is_object() ? axis.value("unit", std::string()) : std::string());
+    }
+    std::copy(units.begin(), units.end(), frame.units.end() - std::ptrdiff_t(units.size()));
+    return frame;
+}
+
+// A volume's IDs can hold a tokenized URL's query: log the last segment of its source without it.
+std::string loggedName(const Volume& volume)
+{
+    auto location = volume.sourceLocation();
+    location.erase(std::min(location.find_first_of("?#"), location.size()));
+    while (location.size() > 1 && location.back() == '/')
+        location.pop_back();
+    return location.substr(location.rfind('/') + 1);
+}
+
+// True the first time `key` is seen in this process (thread-safe).
+bool logOnce(const std::string& key)
+{
+    static std::mutex mutex;
+    static std::set<std::string> seen;
+    std::lock_guard lock(mutex);
+    return seen.insert(key).second;
+}
+
+}  // namespace
+
+ViewerLevels openOverlayLevels(OpenedVolumes& opened, const Volume& overlay, const Volume& base)
+{
+    auto result = openViewerLevels(opened, overlay);
+    try {
+        const auto baseDeclared = declaredFrame(vcr::zarr::Group::open(base.sourceLocation(), base.sourceOpenOptions()));
+        const auto overlayDeclared = declaredFrame(vcr::zarr::Group::open(overlay.sourceLocation(), overlay.sourceOpenOptions()));
+        if (!baseDeclared || !overlayDeclared)
+            return result;
+        const auto& basePlacement = baseDeclared->placement;
+        const auto& overlayPlacement = overlayDeclared->placement;
+        if (baseDeclared->units != overlayDeclared->units) {
+            if ((basePlacement.scale != overlayPlacement.scale || basePlacement.offset != overlayPlacement.offset) &&
+                logOnce("units\n" + overlay.id() + "\n" + base.id()))
+                Logger()->warn("overlay {}: OME units differ from {}; placed on the base's voxel grid", loggedName(overlay), loggedName(base));
+            return result;
+        }
+        // A working base of 0 is level 0's frame, which need not be stored (compact pyramids start at /2).
+        const auto baseWorking = base.baseScaleLevel() == 0 ? vcr::zarr::LevelPlacement{} : opened.level(base, 0).working;
+        const auto frame = overlayFrame(basePlacement, baseWorking, overlayPlacement);
+        if (!frame)
+            return result;
+        for (auto& level : result.levels)
+            if (level.array)
+                level.working = *frame;
+        // Every viewer opens the overlay: say it once per overlay, base and placement.
+        const auto message = std::format("overlay {} placed by its OME transforms: overlay level-0 index = ({}, {}, {}) * point + ({}, {}, {}) (ZYX)",
+                                         loggedName(overlay), frame->scale[0], frame->scale[1], frame->scale[2], frame->offset[0],
+                                         frame->offset[1], frame->offset[2]);
+        if (logOnce(overlay.id() + "\n" + base.id() + "\n" + message))
+            Logger()->info("{}", message);
+    } catch (const std::exception&) {
+        // The error can name the source URL with its credentials.
+        Logger()->warn("overlay {}: OME transforms not usable; placed on the base's voxel grid", loggedName(overlay));
     }
     return result;
 }
