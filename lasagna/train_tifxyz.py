@@ -2083,6 +2083,8 @@ def train(
         full_dataset_aug.scale_aug_active = True
         train_dataset_aug = Subset(full_dataset_aug, train_indices)
 
+    # DataLoader accepts a timeout only with worker processes.
+    loader_timeout = 120 if num_workers > 0 else 0
     if is_dist:
         train_sampler = DistributedSampler(
             train_dataset, num_replicas=world_size, rank=rank,
@@ -2094,7 +2096,7 @@ def train(
         )
         train_loader = DataLoader(
             train_dataset, batch_size=batch_size, sampler=train_sampler,
-            num_workers=num_workers, pin_memory=True, timeout=120,
+            num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
         if train_dataset_aug is not None:
@@ -2105,30 +2107,30 @@ def train(
             train_loader_aug = DataLoader(
                 train_dataset_aug, batch_size=batch_size,
                 sampler=train_sampler_aug,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         val_loader = DataLoader(
             val_dataset, batch_size=1, sampler=val_sampler,
-            num_workers=num_workers, timeout=120,
+            num_workers=num_workers, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
     else:
         train_sampler = None
         train_loader = DataLoader(
             train_dataset, batch_size=batch_size, shuffle=True,
-            num_workers=num_workers, pin_memory=True, timeout=120,
+            num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
         if train_dataset_aug is not None:
             train_loader_aug = DataLoader(
                 train_dataset_aug, batch_size=batch_size, shuffle=True,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         val_loader = DataLoader(
             val_dataset, batch_size=1, shuffle=False,
-            num_workers=num_workers, timeout=120,
+            num_workers=num_workers, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
     # Multi-scale loaders for refinement chains
@@ -2144,14 +2146,14 @@ def train(
             train_loader_m1 = DataLoader(
                 train_m1, batch_size=max(1, batch_size // 2),
                 sampler=sampler_m1,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         else:
             train_loader_m1 = DataLoader(
                 train_m1, batch_size=max(1, batch_size // 2),
                 shuffle=True,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
     if refine and dataset_p1 is not None:
@@ -2164,14 +2166,14 @@ def train(
             train_loader_p1 = DataLoader(
                 train_p1, batch_size=max(1, batch_size // 2),
                 sampler=sampler_p1,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         else:
             train_loader_p1 = DataLoader(
                 train_p1, batch_size=max(1, batch_size // 2),
                 shuffle=True,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
 
