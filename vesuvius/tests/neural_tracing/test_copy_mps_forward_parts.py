@@ -69,6 +69,25 @@ def test_one_sample_past_limit_raises_before_any_output(monkeypatch):
         _displacement_on_mps_in_parts(model, x, {})
 
 
+def test_out_of_memory_on_the_first_sample_names_the_way_out():
+    class OutOfMemory(nn.Module):
+        def forward(self, x):
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 15.00 GiB, ...)")
+
+    with pytest.raises(RuntimeError, match=r"does not fit in this GPU's memory; pass a smaller --crop-size") as info:
+        _displacement_on_mps_in_parts(OutOfMemory(), _inputs(4), {})
+    assert "MPS backend out of memory" in str(info.value.__cause__)
+
+
+def test_other_errors_on_the_first_sample_pass_through():
+    class Broken(nn.Module):
+        def forward(self, x):
+            raise RuntimeError("shape mismatch")
+
+    with pytest.raises(RuntimeError, match="^shape mismatch$"):
+        _displacement_on_mps_in_parts(Broken(), _inputs(4), {})
+
+
 def test_hooks_are_removed_after_measuring():
     model = WideNet().eval()
     with torch.inference_mode():

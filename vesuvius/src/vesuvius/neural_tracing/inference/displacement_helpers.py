@@ -130,7 +130,16 @@ def _displacement_on_mps_in_parts(model_obj, inputs, model_state):
     parts = []
     start = 0
     if key not in widest_by_shape:
-        output, widest = _forward_recording_widest_map(model_obj, inputs[:1])
+        try:
+            output, widest = _forward_recording_widest_map(model_obj, inputs[:1])
+        except RuntimeError as exc:
+            # torch raises a plain RuntimeError when the MPS allocator passes its watermark.
+            if "MPS backend out of memory" not in str(exc):
+                raise
+            raise RuntimeError(
+                f"One {list(inputs.shape[2:])} crop does not fit in this GPU's memory; pass a smaller "
+                f"--crop-size or --device cpu."
+            ) from exc
         if widest > MPS_MAX_MAP_ELEMENTS:
             raise RuntimeError(
                 f"One {list(inputs.shape[2:])} crop needs a {widest}-element feature map, past the "
