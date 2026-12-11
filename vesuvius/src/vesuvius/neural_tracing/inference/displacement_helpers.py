@@ -8,7 +8,7 @@ import torch
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.neural_tracing.inference.displacement_tta import run_model_tta
 from vesuvius.neural_tracing.nets.models import load_checkpoint, resolve_checkpoint_path
-from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
+from vesuvius.models.utilities.mps_conv3d import ENV_KEEP_NATIVE, speed_up_3d_convs_on_mps
 
 
 def _positive_finite_float_or_none(value):
@@ -142,11 +142,20 @@ def load_model(args):
     model, model_config = load_checkpoint(checkpoint_path)
     model.to(args.device)
     model.eval()
-    speed_up_3d_convs_on_mps(model, args.device)
+    swapped = speed_up_3d_convs_on_mps(model, args.device)
     compile_requested = bool(getattr(args, "compile_model", False))
     compile_mode = str(getattr(args, "compile_mode", "default"))
     compiled = False
-    if compile_requested and str(args.device).startswith("cuda") and not has_triton():
+    if compile_requested and swapped:
+        # With torch 2.12.1, Inductor generates a Metal kernel for the instance norm after a swapped convolution that
+        # references an out-of-scope variable, and Copy has no eager retry. vesuvius.predict and ink inference (#2775)
+        # do not compile the 2D-kernel model on MPS either.
+        warnings.warn(
+            f"Skipping torch.compile for the 2D-kernel 3D convolutions on MPS ({ENV_KEEP_NATIVE}=1 keeps native conv3d "
+            "and compile).",
+            stacklevel=2,
+        )
+    elif compile_requested and str(args.device).startswith("cuda") and not has_triton():
         # Inductor needs Triton for CUDA (absent on native Windows) and would only fail at the first forward.
         warnings.warn("Triton is not installed; running the CUDA model without torch.compile.", stacklevel=2)
     elif compile_requested:
