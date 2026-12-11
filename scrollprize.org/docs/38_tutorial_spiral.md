@@ -185,7 +185,7 @@ aws s3 ls --no-sign-request \
     s3://vesuvius-challenge-open-data/PHercParis4/representations/predictions/fibers/20260411134726-fibers-20260801084232-L1/
 ```
 
-Pass the manifest's HTTPS URL to `fiber_direction_samples.py`, from `villa/spiral-fitting`. It downloads only the chunks that intersect the z range and writes the samples to the file you name (then name that file as `fiber_directions` in the [input manifest](#the-inputs)):
+Pass the manifest's HTTPS URL to `fiber_direction_samples.py`, from `villa/spiral-fitting`. It downloads only the chunks that intersect the z range, 16 at a time (`--workers` sets how many), and writes the samples to the file you name (then name that file as `fiber_directions` in the [input manifest](#the-inputs)):
 
 ```bash
 .venv/bin/python fiber_direction_samples.py \
