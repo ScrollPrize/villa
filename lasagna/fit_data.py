@@ -407,6 +407,7 @@ class FitData3D:
 	origin_fullres: tuple[float, float, float]  # (x0, y0, z0) in fullres voxels
 	spacing: tuple[float, float, float]          # (sx, sy, sz) voxel size in fullres units (cos channel)
 	atlas_lines: AtlasLines3D | None = None
+	normal_valid: torch.Tensor | None = None  # (1, 1, Z, Y, X) uint8: 255 = source normal present (optional channel)
 	channel_spacing: dict[str, tuple[float, float, float]] | None = None  # per-channel override
 	source_to_base: float = 1.0                  # source-to-base factor for tifxyz coord conversion
 	winding_min: float | None = None     # min valid winding value (from zarr metadata)
@@ -563,6 +564,7 @@ class FitData3D:
 			nx=_gs(self.nx, lambda t: (t - 128.0) / 127.0, "nx"),
 			ny=_gs(self.ny, lambda t: (t - 128.0) / 127.0, "ny"),
 			pred_dt=_gs(self.pred_dt, lambda t: t, "pred_dt"),
+			normal_valid=_gs(self.normal_valid, lambda t: t / 255.0, "normal_valid"),
 			corr_points=self.corr_points,
 			winding_volume=self.winding_volume,
 			origin_fullres=self.origin_fullres,
@@ -687,6 +689,9 @@ class FitData3D:
 		if ny_t is not None:
 			ny_t = (ny_t - 128.0) / 127.0
 		pred_dt_t = raw.get("pred_dt")
+		nvalid_t = raw.get("normal_valid")
+		if nvalid_t is not None:
+			nvalid_t = nvalid_t / 255.0
 
 		return FitData3D(
 			cos=cos_t,
@@ -694,6 +699,7 @@ class FitData3D:
 			nx=nx_t,
 			ny=ny_t,
 			pred_dt=pred_dt_t,
+			normal_valid=nvalid_t,
 			corr_points=self.corr_points,
 			winding_volume=self.winding_volume,
 			origin_fullres=self.origin_fullres,
@@ -744,6 +750,7 @@ class FitData3D:
 			nx=_gs(self.nx, lambda t: (t - 128.0) / 127.0, "nx"),
 			ny=_gs(self.ny, lambda t: (t - 128.0) / 127.0, "ny"),
 			pred_dt=_gs(self.pred_dt, lambda t: t, "pred_dt"),
+			normal_valid=_gs(self.normal_valid, lambda t: t / 255.0, "normal_valid"),
 			corr_points=self.corr_points,
 			winding_volume=self.winding_volume,
 			origin_fullres=self.origin_fullres,
@@ -1275,6 +1282,7 @@ def load_3d(
 	nx_t = _read_channel("nx")
 	ny_t = _read_channel("ny")
 	pred_dt_t = None if ("pred_dt" in _skip or "pred_dt" not in all_ch) else _read_channel("pred_dt")
+	nvalid_t = None if ("normal_valid" in _skip or "normal_valid" not in all_ch) else _read_channel("normal_valid")
 
 	# Build per-channel spacing in base (VC3D) coordinates.
 	# spacing = channel_scaledown * source_to_base  (base voxels per zarr voxel)
@@ -1291,6 +1299,7 @@ def load_3d(
 			("nx", nx_t),
 			("ny", ny_t),
 			("pred_dt", pred_dt_t),
+			("normal_valid", nvalid_t),
 		]
 		if tensor is not None
 	]
@@ -1322,6 +1331,7 @@ def load_3d(
 		nx=nx_t,
 		ny=ny_t,
 		pred_dt=pred_dt_t,
+		normal_valid=nvalid_t,
 		corr_points=None,
 		winding_volume=None,
 		origin_fullres=origin_fullres,

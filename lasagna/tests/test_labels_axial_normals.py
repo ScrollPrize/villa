@@ -1,9 +1,10 @@
-"""A missing normal and a valid z-axis normal must behave differently under `--normal-mask-zero 1`.
+"""`--normal-mask-zero 1` must drop missing normals and keep valid ones, through sampling.
 
 vc_ngrids writes (128, 128, 128) where it has no normal; a valid normal along z
-is (128, 128, 255) or (128, 128, 1). run_batch.sh fits label data with
-`--normal-mask-zero 1`, which drops vertices whose stored (nx, ny) is (128, 128).
-Before, both kinds stored as (128, 128), so valid z-axis constraints were dropped.
+is (128, 128, 255) or (128, 128, 1). Both store as (nx, ny) = (128, 128), so the
+converter records validity in its own `normal_valid` channel while all three
+components are still known, and the direction loss reads that channel. These
+tests sample through FitData3D's dense sampler, so interpolation is included.
 """
 
 from __future__ import annotations
@@ -26,74 +27,103 @@ import opt_loss_dir
 from labels_to_lasagna_normals import _hemisphere_encode
 
 
-def _decode(nx_u8: np.ndarray, ny_u8: np.ndarray) -> torch.Tensor:
-	"""Stored uint8 (nx, ny) -> unit normals, as fit_data's sampler and FitData3D.normal_3d do."""
-	dec = lambda a: (torch.from_numpy(a.astype(np.float32)) - 128.0) / 127.0
-	data = types.SimpleNamespace(nx=dec(nx_u8)[None, None], ny=dec(ny_u8)[None, None])
-	return fit_data.FitData3D.normal_3d.fget(data)
+Z, Y, X = 6, 6, 6
 
 
-def _tilted_result(gt_normal: torch.Tensor) -> types.SimpleNamespace:
-	"""A tilted 3x4 sheet (12 vertices), positive density everywhere."""
-	h, w = 3, 4
-	ys, xs = torch.meshgrid(torch.arange(h, dtype=torch.float32), torch.arange(w, dtype=torch.float32), indexing="ij")
-	xyz = torch.stack([xs, ys, 0.5 * xs], dim=-1).unsqueeze(0)
-	return types.SimpleNamespace(xyz_lr=xyz, gt_normal_lr=gt_normal, mask_lr=torch.ones(1, 1, h, w))
+def _volume(nx_u8: np.ndarray, ny_u8: np.ndarray, valid: np.ndarray | None) -> fit_data.FitData3D:
+	t = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.uint8))[None, None]
+	return fit_data.FitData3D(
+		cos=None,
+		grad_mag=t(np.full((Z, Y, X), 128)),
+		nx=t(nx_u8),
+		ny=t(ny_u8),
+		pred_dt=None,
+		corr_points=None,
+		winding_volume=None,
+		origin_fullres=(0.0, 0.0, 0.0),
+		spacing=(1.0, 1.0, 1.0),
+		grad_mag_scale=128.0,
+		cuda_gridsample=False,
+		normal_valid=None if valid is None else t(np.where(valid, 255, 0)),
+	)
 
 
-class AxialNormalTest(unittest.TestCase):
+def _tilted_mesh() -> torch.Tensor:
+	"""A tilted 3x4 sheet (12 vertices), x at voxel MIDPOINTS (0.5, 1.5, ...)."""
+	ys, xs = torch.meshgrid(torch.arange(3, dtype=torch.float32) + 1.0,
+							torch.arange(4, dtype=torch.float32) + 0.5, indexing="ij")
+	return torch.stack([xs, ys, 1.0 + 0.5 * xs], dim=-1).unsqueeze(0)  # (1, 3, 4, 3) as (D, H, W, xyz)
+
+
+def _loss(vol: fit_data.FitData3D) -> tuple[float, float, float]:
+	xyz = _tilted_mesh().requires_grad_(True)
+	s = vol.grid_sample_fullres(xyz.detach(), channels={"grad_mag", "nx", "ny", "normal_valid"})
+	nv = s.normal_valid
+	res = types.SimpleNamespace(
+		xyz_lr=xyz,
+		gt_normal_lr=s.normal_3d,
+		mask_lr=(s.grad_mag.squeeze(0).squeeze(0) > 0.0).float().unsqueeze(1),
+		normal_valid_lr=None if nv is None else nv.squeeze(0).squeeze(0).unsqueeze(1),
+	)
+	opt_loss_dir.set_mask_zero_normals(True)
+	loss, _, (mask,) = opt_loss_dir.normal_loss(res=res)
+	loss.backward()
+	return float(mask.sum()), float(loss.detach()), float(xyz.grad.abs().max())
+
+
+def _encode(nx, ny, nz):
+	return _hemisphere_encode(np.asarray(nx, np.uint8), np.asarray(ny, np.uint8), np.asarray(nz, np.uint8))
+
+
+class NormalValidityTest(unittest.TestCase):
 	def tearDown(self) -> None:
 		opt_loss_dir.set_mask_zero_normals(False)
 
-	def test_encoding_keeps_missing_and_axial_apart(self) -> None:
-		# missing, +z, -z, and a tilted normal
-		nx = np.array([128, 128, 128, 218], dtype=np.uint8)
-		ny = np.array([128, 128, 128, 128], dtype=np.uint8)
-		nz = np.array([128, 255, 1, 218], dtype=np.uint8)
-		sx, sy, n_flipped, n_axial = _hemisphere_encode(nx, ny, nz)
-		self.assertEqual((int(sx[0]), int(sy[0])), (128, 128))
-		self.assertEqual((int(sx[1]), int(sy[1])), (128, 129))
-		self.assertEqual((int(sx[2]), int(sy[2])), (128, 129))
-		self.assertEqual((int(sx[3]), int(sy[3])), (218, 128))
-		self.assertEqual((n_flipped, n_axial), (1, 2))
-		n = _decode(sx, sy)
-		self.assertGreater(float(n[1, 2]), 0.9999)           # still z within one encoding step
+	def test_valid_normals_keep_their_exact_encoding(self) -> None:
+		# missing, +z, -z, tilted
+		sx, sy, n_flipped, valid = _encode([128, 128, 128, 218], [128, 128, 128, 128], [128, 255, 1, 218])
+		self.assertEqual([(int(a), int(b)) for a, b in zip(sx, sy)], [(128, 128), (128, 128), (128, 128), (218, 128)])
+		self.assertEqual(valid.tolist(), [False, True, True, True])
+		self.assertEqual(n_flipped, 1)
 
-	def _gt_all(self, nz_value: int) -> torch.Tensor:
-		shape = (1, 3, 4)
-		sx, sy, _, _ = _hemisphere_encode(
-			np.full(shape, 128, np.uint8), np.full(shape, 128, np.uint8), np.full(shape, nz_value, np.uint8))
-		return _decode(sx, sy)
+	def _cancelling(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+		"""Valid normals (+0.6, 0, 0.8) and (-0.6, 0, 0.8) in alternating x columns: their x cancels halfway."""
+		col = np.where(np.arange(X) % 2 == 0, 204, 52)               # 128 +- round(0.6 * 127)
+		nx = np.broadcast_to(col, (Z, Y, X))
+		sx, sy, _, valid = _encode(nx, np.full((Z, Y, X), 128), np.full((Z, Y, X), 230))
+		return sx, sy, valid
 
-	def test_valid_axial_targets_still_constrain_the_tilted_sheet(self) -> None:
-		opt_loss_dir.set_mask_zero_normals(True)
-		res = _tilted_result(self._gt_all(255))
-		res.xyz_lr.requires_grad_(True)
-		loss, _, (mask,) = opt_loss_dir.normal_loss(res=res)
-		loss.backward()
-		self.assertEqual(float(mask.sum()), 12.0)
-		self.assertGreater(float(loss.detach()), 0.1)
-		self.assertGreater(float(res.xyz_lr.grad.abs().max()), 0.0)
+	def test_midpoint_between_valid_normals_that_cancel_is_kept(self) -> None:
+		sx, sy, valid = self._cancelling()
+		self.assertTrue(valid.all())
+		n, loss, grad = _loss(_volume(sx, sy, valid))
+		self.assertEqual(n, 12.0)          # sampled pair is (0, 0) at every vertex, but all sources are valid
+		self.assertGreater(loss, 0.1)
+		self.assertGreater(grad, 0.0)
 
-	def test_missing_normals_are_still_dropped(self) -> None:
-		opt_loss_dir.set_mask_zero_normals(True)
-		res = _tilted_result(self._gt_all(128))
-		res.xyz_lr.requires_grad_(True)
-		loss, _, (mask,) = opt_loss_dir.normal_loss(res=res)
-		loss.backward()
-		self.assertEqual(float(mask.sum()), 0.0)
-		self.assertEqual(float(loss.detach()), 0.0)
-		self.assertEqual(float(res.xyz_lr.grad.abs().max()), 0.0)
+	def test_all_missing_neighbourhood_is_dropped(self) -> None:
+		m = np.full((Z, Y, X), 128)
+		sx, sy, _, valid = _encode(m, m, m)
+		self.assertFalse(valid.any())
+		n, loss, grad = _loss(_volume(sx, sy, valid))
+		self.assertEqual((n, loss, grad), (0.0, 0.0, 0.0))
 
-	def test_mixed_window_drops_only_the_missing_vertex(self) -> None:
-		shape = (1, 3, 4)
-		nz = np.full(shape, 255, np.uint8)
-		nz[0, 1, 2] = 128
-		sx, sy, _, _ = _hemisphere_encode(np.full(shape, 128, np.uint8), np.full(shape, 128, np.uint8), nz)
-		opt_loss_dir.set_mask_zero_normals(True)
-		_, mask = opt_loss_dir.normal_loss_maps(res=_tilted_result(_decode(sx, sy)))
-		self.assertEqual(float(mask.sum()), 11.0)
-		self.assertEqual(float(mask[0, 0, 1, 2]), 0.0)
+	def test_valid_z_axis_normals_are_kept(self) -> None:
+		m = np.full((Z, Y, X), 128)
+		sx, sy, _, valid = _encode(m, m, np.full((Z, Y, X), 255))
+		n, loss, grad = _loss(_volume(sx, sy, valid))
+		self.assertEqual(n, 12.0)
+		self.assertGreater(loss, 0.1)
+		self.assertGreater(grad, 0.0)
+
+	def test_a_missing_voxel_drops_only_the_vertices_it_touches(self) -> None:
+		sx, sy, valid = self._cancelling()
+		valid = valid.copy()
+		valid[:, 2, 3] = False             # voxels at y = 2, x = 3 (every z) have no normal
+		# mesh rows sit exactly on y = 1, 2, 3, so only the y = 2 row samples them, and only the
+		# two vertices whose x (2.5, 3.5) interpolates from x = 3
+		n, _, _ = _loss(_volume(sx, sy, valid))
+		self.assertEqual(n, 10.0)
 
 
 if __name__ == "__main__":

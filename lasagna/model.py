@@ -264,6 +264,7 @@ class FitResult3D:
 	sign_conn: torch.Tensor | None     # (D, 1, Hm, Wm, 2) — ray param sign [prev, next]
 	params: ModelParams3D
 	gt_normal_lr: torch.Tensor | None = None  # (D, Hm, Wm, 3) GT unit normals at LR mesh positions
+	normal_valid_lr: torch.Tensor | None = None  # (D, 1, Hm, Wm) share of the sample backed by source normals
 	ext_conn: list | None = None
 	ext_surfaces: list | None = None  # per surface: (xyz, corner_valid, normals, quad_valid, offset), detached
 	cyl_xyz: torch.Tensor | None = None      # (N*D, Hm, Wm, 3) analytic cylinder samples
@@ -4249,6 +4250,7 @@ class Model3D(nn.Module):
 				nx=_first_channel("nx"),
 				ny=_first_channel("ny"),
 				pred_dt=_first_channel("pred_dt"),
+				normal_valid=_first_channel("normal_valid"),
 			)
 
 		def _sample_channels(
@@ -4317,10 +4319,13 @@ class Model3D(nn.Module):
 				target_mod = torch.zeros(D, 1, He, We, device=xyz_lr.device)
 
 		# Masking via grad_mag > 0 + GT normals at LR positions, only when requested.
+		lr_channels = needs.lr_data_channels
+		if "nx" in lr_channels and data.has_channel("normal_valid"):
+			lr_channels = lr_channels | {"normal_valid"}
 		data_lr = (
 			_sample_channels(
 				xyz_lr,
-				channels=needs.lr_data_channels,
+				channels=lr_channels,
 				grad_channels=needs.lr_data_grad_channels,
 			)
 			if needs.lr_data_channels else None
@@ -4334,6 +4339,10 @@ class Model3D(nn.Module):
 		else:
 			mask_lr = None
 		gt_normal_lr = data_lr.normal_3d if data_lr is not None else None  # (D, Hm, Wm, 3) or None
+		normal_valid_lr = (
+			data_lr.normal_valid.squeeze(0).squeeze(0).unsqueeze(1)
+			if data_lr is not None and data_lr.normal_valid is not None else None
+		)
 
 		# External surface intersections
 		ext_conn = self._intersect_ext_surfaces(xyz_lr, data) if needs.ext_conn else None
@@ -4391,6 +4400,7 @@ class Model3D(nn.Module):
 			sign_conn=sign_conn,
 			params=self.params,
 			gt_normal_lr=gt_normal_lr,
+			normal_valid_lr=normal_valid_lr,
 			ext_conn=ext_conn,
 			ext_surfaces=ext_surfaces,
 			cyl_xyz=cyl_xyz,

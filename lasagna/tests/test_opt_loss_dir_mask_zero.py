@@ -6,8 +6,9 @@ the 2D fitter that do not exist in the 3D module, so every fit with a non-zero
 `normal` weight stopped with a NameError on its first loss evaluation.
 
 `FitData3D.normal_3d` decodes the stored (nx, ny) with nz >= 0, so a stored
-(128, 128) arrives as (0, 0, 1), never as zero. `labels_to_lasagna_normals.py`
-writes (128, 128) only for missing normals (see test_labels_axial_normals.py).
+(128, 128) arrives as (0, 0, 1), never as zero. These results carry no
+normal_valid channel, so they exercise the fallback rule for older volumes;
+test_labels_axial_normals.py covers the channel.
 """
 
 from __future__ import annotations
