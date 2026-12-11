@@ -9,6 +9,7 @@
 #include "vc_reader/native/reader_types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <future>
 #include <chrono>
@@ -19,7 +20,14 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using vcr::zarr::Json;
@@ -29,6 +37,20 @@ void require(bool condition, const std::string& message)
 {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+// Whether a file that is open can be replaced and removed: not on every Windows file system (exFAT, FAT32).
+bool replacesOpenFiles([[maybe_unused]] const fs::path& directory)
+{
+#ifdef _WIN32
+    wchar_t volume[MAX_PATH];
+    DWORD flags = 0;
+    require(::GetVolumePathNameW(directory.c_str(), volume, MAX_PATH) &&
+                ::GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0), "volume information");
+    return flags & 0x400;  // FILE_SUPPORTS_POSIX_UNLINK_RENAME
+#else
+    return true;
+#endif
 }
 
 template <class F>
@@ -401,7 +423,9 @@ void shardEditing(const fs::path& root)
         vcr::zarr::atomicWrite(file, valid);
         for (int z = 0; z < 3; ++z) for (int y = 0; y < 3; ++y) for (int x = 0; x < 3; ++x)
             w.removeChunk({z, y, x});
-        require(!fs::exists(file), "last chunk removal deletes shard");
+        require(replacesOpenFiles(path) ? !fs::exists(file) : fs::file_size(file) == layout.indexBytes,
+                "last chunk removal deletes shard, or leaves only its index");
+        require(!w.chunkExists({0, 0, 1}) && w.storedChunks(true).empty(), "no chunk is stored after the last removal");
         require(read(w.reader(), {0, 0, 0}, o.shape, 1) == std::vector<uint8_t>(expected.size(), 3), "all removed shards read fill");
         for (const auto& entry : fs::recursive_directory_iterator(path))
             require(entry.path().filename().string().find(".tmp.") == std::string::npos, "no temporary shard files left");
@@ -425,9 +449,10 @@ void concurrentShards(const fs::path& root)
     o.compressor = "gzip";
     auto w = vcr::zarr::Writer::create(root / "concurrent", o);
     std::barrier ready(8);
+    const auto relative = fs::relative(w.path());  // empty from another drive
     std::vector<std::future<void>> workers;
     for (int t = 0; t < 8; ++t) workers.push_back(std::async(std::launch::async, [&, t] {
-        auto writer = vcr::zarr::Writer::open(t % 2 ? fs::relative(w.path()) : w.path());
+        auto writer = vcr::zarr::Writer::open(t % 2 && !relative.empty() ? relative : w.path());
         const vcr::Index key{t / 4, (t / 2) % 2, t % 2};
         std::vector<uint8_t> chunk(8);
         ready.arrive_and_wait();
@@ -442,6 +467,76 @@ void concurrentShards(const fs::path& root)
         require(w.reader().read_chunk({t / 4, (t / 2) % 2, t % 2}, chunk.data(), chunk.size()) &&
                 chunk == std::vector<uint8_t>(8, uint8_t(1 + t + 8 * 19)), "concurrent distinct chunks retain every update");
     }
+}
+
+// A shard is rewritten and removed while readers have it open. They keep what they opened.
+void shardsWhileRead(const fs::path& root)
+{
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "none";
+    auto w = vcr::zarr::Writer::create(root / "while-read", o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    const vcr::Index key{0, 0, 0}, neighbor{1, 1, 1};
+    const auto file = w.chunkPath(key);
+    const std::vector<uint8_t> ones(8, 1), twos(8, 2);
+    std::vector<uint8_t> body;
+    w.writeChunk(key, ones.data(), ones.size());
+
+    if (!replacesOpenFiles(w.path())) {
+        {
+            vcr::LocalShard open(file, layout);
+            must_fail([&] { w.writeChunk(key, twos.data(), twos.size()); }, "an open shard is not rewritten");
+            must_fail([&] { w.removeChunk(key); }, "an open shard is not removed");
+            require(open.readEntry(0, body) && body == ones, "an open shard keeps its chunk");
+        }
+        require(read(w.reader(), key, o.chunks, 1) == ones, "a refused change leaves the shard as it was");
+        require(w.removeChunk(key) && !w.chunkExists(key), "a shard can be removed once it is closed");
+        w.writeChunk(key, twos.data(), twos.size());
+        require(read(w.reader(), key, o.chunks, 1) == twos, "a removed chunk can be written again at once");
+        return;
+    }
+
+    vcr::LocalShard before(file, layout);
+    w.writeChunk(key, twos.data(), twos.size());
+    require(before.readEntry(0, body) && body == ones, "an open shard keeps its chunk when the shard is rewritten");
+    vcr::LocalShard after(file, layout);
+    require(w.removeChunk(key) && !fs::exists(file), "an open shard can be removed");
+    require(after.readEntry(0, body) && body == twos, "an open shard keeps its chunk when the shard is removed");
+    w.writeChunk(key, ones.data(), ones.size());
+    require(w.chunkExists(key), "a removed shard's name is free at once");
+
+    std::atomic<int> failedReads = 0;
+    {
+        std::jthread reader([&, opened = w.openReader()](std::stop_token stop) {
+            while (!stop.stop_requested()) try {
+                failedReads += read(*opened.array, key, {2, 2, 2}, 1) != ones;
+            } catch (const std::exception&) {
+                ++failedReads;
+            }
+        });
+        for (int i = 0; i < 400; ++i)
+            w.writeChunk(neighbor, (i % 2 ? ones : twos).data(), 8);
+    }
+    require(failedReads == 0, "reads during 400 rewrites of a shard");
+
+#ifdef _WIN32
+    // What a rewrite rarely shows: the shard without its name for a moment. A read waits for the new one.
+    const auto opened = w.openReader();
+    const auto nameless = fs::path(file) += ".nameless";
+    std::future<std::vector<uint8_t>> overlapping;
+    {
+        const vcr::platform::RenameLock lock(file, true);
+        fs::rename(file, nameless);
+        overlapping = std::async(std::launch::async, [&] { return read(*opened.array, key, {2, 2, 2}, 1); });
+        overlapping.wait_for(std::chrono::milliseconds(200));
+        fs::rename(nameless, file);
+    }
+    require(overlapping.get() == ones, "a read while the shard is being replaced");
+    fs::remove(file);
+    require(read(*opened.array, key, {2, 2, 2}, 1) == std::vector<uint8_t>(8, 0), "an absent shard reads fill");
+#endif
 }
 void pyramids(const fs::path& root)
 {
@@ -645,7 +740,7 @@ static void packbitsFilter(const fs::path& root)
                 writer.writeRegion({0, 0, 0}, {2, 5, 3}, data.data());
                 require(read(writer.reader(), {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits round trip");
                 vcr::zarr::OpenOptions open;
-                auto opened = vcr::zarr::openArray(path, open);
+                auto opened = vcr::zarr::openArray(path.string(), open);
                 require(read(*opened.array, {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits read through a new array");
                 auto like = vcr::zarr::createOptionsLike(writer.meta());
                 require(like.packbits, "createOptionsLike keeps packbits");
@@ -859,6 +954,7 @@ int main()
         mutableChunks(root / "sharded-mutable", 3, true);
         shardEditing(root);
         concurrentShards(root);
+        shardsWhileRead(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {

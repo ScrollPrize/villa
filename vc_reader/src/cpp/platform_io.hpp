@@ -40,6 +40,23 @@ struct FileStat {
 
 #ifdef _WIN32
 
+// Windows replaces a file in two steps, and in between, rarely but then for up to a second, its
+// name opens nothing. replace_file holds this lock meanwhile, and open_file tries again under it.
+class RenameLock {
+public:
+    RenameLock(const std::filesystem::path& file, bool replaces);
+    ~RenameLock();
+    RenameLock(const RenameLock&) = delete;
+    RenameLock& operator=(const RenameLock&) = delete;
+
+    // Whether any process of this computer has replaced files, as far as is known.
+    bool found() const { return found_; }
+
+private:
+    void* mutex_ = nullptr;  // named, so shared between processes
+    bool found_ = false, locked_ = false;
+};
+
 // open(2). The descriptor is binary and not inherited, and the file is shared for
 // read, write and delete, so it can be renamed over or removed while open, as on POSIX.
 int open_file(const std::filesystem::path& path, int flags, int mode = 0644);
@@ -51,8 +68,12 @@ int reopen_read(int fd);
 int fsync(int fd);
 // No-op: NTFS journals the rename itself.
 void sync_directory(const std::filesystem::path& directory, const std::string& what);
-// MoveFileEx(MOVEFILE_REPLACE_EXISTING); `durable` also waits for the move to reach the disk.
+// Renames `from` over `to`. On NTFS `to` may be open through open_file, unless `durable`,
+// which also waits for the move to reach the disk.
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable);
+// unlink(2): the name is free at once, and a file open through open_file stays readable.
+// False where that cannot be done: not NTFS, or open in a program that does not share it.
+bool unlink_file(const std::filesystem::path& path);
 int fstat(int fd, FileStat& out);
 const std::uint8_t* map_read(int fd, std::size_t size);
 void unmap(const std::uint8_t* data, std::size_t size);
@@ -106,6 +127,13 @@ inline void sync_directory(const std::filesystem::path& directory, const std::st
 inline void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool /*durable*/)
 {
     std::filesystem::rename(from, to);
+}
+
+// Removes the file, true; throws std::filesystem::filesystem_error.
+inline bool unlink_file(const std::filesystem::path& path)
+{
+    std::filesystem::remove(path);
+    return true;
 }
 
 inline int fstat(int fd, FileStat& out)

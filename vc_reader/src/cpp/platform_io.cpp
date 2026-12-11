@@ -15,7 +15,10 @@
 #include <process.h>
 
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <random>
+#include <vector>
 
 #ifndef O_ACCMODE  // not in the Microsoft <fcntl.h>
 #define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
@@ -74,6 +77,29 @@ int adopt(HANDLE handle, int flags)
 }
 }  // namespace
 
+RenameLock::RenameLock(const std::filesystem::path& file, bool replaces)
+{
+    // One of 64, by the file's name alone: a reader may spell the path differently. "Global"
+    // because it may run in another session.
+    unsigned which = 0;
+    for (const wchar_t c : file.filename().native()) which = (31 * which + c) % 64;
+    const auto name = L"Global\\vc_reader.rename." + std::to_wstring(which);
+    // Once created, it stays until the process ends: where no process replaces files, a reader
+    // of a missing file finds no lock and need not look twice.
+    static std::once_flag created[64];
+    if (replaces) std::call_once(created[which], [&] { ::CreateMutexW(nullptr, FALSE, name.c_str()); });
+    mutex_ = ::OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, name.c_str());
+    found_ = mutex_ || ::GetLastError() != ERROR_FILE_NOT_FOUND;
+    const DWORD waited = mutex_ ? ::WaitForSingleObject(mutex_, 10000) : WAIT_FAILED;
+    locked_ = waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
+}
+
+RenameLock::~RenameLock()
+{
+    if (locked_) ::ReleaseMutex(mutex_);
+    if (mutex_) ::CloseHandle(mutex_);
+}
+
 int open_file(const std::filesystem::path& path, int flags, int /*mode*/)
 {
     DWORD access = GENERIC_READ;
@@ -84,9 +110,18 @@ int open_file(const std::filesystem::path& path, int flags, int /*mode*/)
     else if ((flags & O_CREAT) && (flags & O_TRUNC)) disposition = CREATE_ALWAYS;
     else if (flags & O_CREAT) disposition = OPEN_ALWAYS;
     else if (flags & O_TRUNC) disposition = TRUNCATE_EXISTING;
-    const HANDLE handle = ::CreateFileW(path.c_str(), access, kShareAll, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto open = [&] { return ::CreateFileW(path.c_str(), access, kShareAll, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr); };
+    HANDLE handle = open();
+    DWORD error = ::GetLastError();
+    if (handle == INVALID_HANDLE_VALUE && (error == ERROR_FILE_NOT_FOUND || error == ERROR_ACCESS_DENIED)) {
+        const RenameLock lock(path, false);
+        if (lock.found()) {  // it may be in the middle of being replaced
+            handle = open();
+            error = ::GetLastError();
+        }
+    }
     if (handle == INVALID_HANDLE_VALUE) {
-        errno = errno_from(::GetLastError());
+        errno = errno_from(error);
         return -1;
     }
     return adopt(handle, flags & (O_ACCMODE | O_APPEND));
@@ -122,13 +157,45 @@ int fsync(int fd) { return ::_commit(fd); }
 
 void sync_directory(const std::filesystem::path&, const std::string&) {}
 
+namespace {
+// SetFileInformationByHandle, for a rename or a removal.
+bool set_file_information(const std::filesystem::path& path, FILE_INFO_BY_HANDLE_CLASS kind, void* info, std::size_t size)
+{
+    const HANDLE file = ::CreateFileW(path.c_str(), DELETE, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool done = ::SetFileInformationByHandle(file, kind, info, static_cast<DWORD>(size));
+    ::CloseHandle(file);
+    return done;
+}
+
+// rename(2), on NTFS: `to` may be open through open_file, which keeps reading the old file.
+bool posix_rename(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    const DWORD bytes = static_cast<DWORD>(to.native().size() * sizeof(wchar_t));
+    std::vector<FILE_RENAME_INFO> buffer(1 + bytes / sizeof(FILE_RENAME_INFO) + 1);
+    buffer[0].Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    buffer[0].FileNameLength = bytes;
+    std::memcpy(buffer[0].FileName, to.c_str(), bytes);
+    return set_file_information(from, FileRenameInfoEx, buffer.data(), buffer.size() * sizeof(FILE_RENAME_INFO));
+}
+}  // namespace
+
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable)
 {
-    const DWORD flags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0);
-    if (!::MoveFileExW(from.c_str(), to.c_str(), flags)) {
-        const std::error_code error(static_cast<int>(::GetLastError()), std::system_category());
+    const DWORD flags = durable ? MOVEFILE_WRITE_THROUGH : 0;
+    if (::MoveFileExW(from.c_str(), to.c_str(), flags)) return;  // nothing to replace
+    const RenameLock lock(to, true);
+    if (::MoveFileExW(from.c_str(), to.c_str(), flags | MOVEFILE_REPLACE_EXISTING)) return;
+    const std::error_code error(static_cast<int>(::GetLastError()), std::system_category());
+    // MoveFileEx does not replace a file that is open.
+    if (durable || !posix_rename(from, to))
         throw std::filesystem::filesystem_error("cannot replace file", from, to, error);
-    }
+}
+
+bool unlink_file(const std::filesystem::path& path)
+{
+    FILE_DISPOSITION_INFO_EX info{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS};
+    return set_file_information(path, FileDispositionInfoEx, &info, sizeof info);
 }
 
 int fstat(int fd, FileStat& out)

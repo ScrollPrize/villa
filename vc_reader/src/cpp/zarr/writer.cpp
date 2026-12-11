@@ -319,10 +319,8 @@ struct Writer::Impl {
             }
         }
         if (!stores && !existed) return false;
-        if (!remaining) {
-            fs::remove(file);
-            return true;
-        }
+        // Where an open file cannot be unlinked, an index without chunks replaces the shard.
+        if (!remaining && platform::unlink_file(file)) return true;
         detail::atomicWriteFile(file, [&](std::ostream& out) {
             std::vector<std::uint8_t> index(layout.indexBytes, 255), buffer;
             if (!layout.indexEnd)
@@ -346,6 +344,7 @@ struct Writer::Impl {
                 putLittle(index.data() + index.size() - 4, crc32c(index.data(), index.size() - 4), 4);
             if (!layout.indexEnd) out.seekp(0);
             out.write(reinterpret_cast<const char*>(index.data()), std::streamsize(index.size()));
+            previous.close();  // before the new file replaces it: not every Windows volume can replace an open file
         });
         return existed;
     }
