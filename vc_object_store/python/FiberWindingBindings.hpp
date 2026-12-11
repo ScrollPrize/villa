@@ -1,4 +1,5 @@
 #pragma once
+#include "vc_object_store/ParallelFor.hpp"
 #include "vc_object_store/geometry/FiberWinding.hpp"
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
@@ -77,6 +78,28 @@ template<class Label>nb::dict windingTargets(const PyPackedWindingGeometry& self
     return result;
 }
 
+// `count` values of `data` into `out` on `workers` threads: the inputs are often memory-mapped, so the reads overlap.
+template<class T>void parallelCopy(std::vector<T>& out,const T* data,size_t count,size_t workers){
+    out.resize(count);
+    constexpr size_t chunk=size_t(1)<<20;
+    vc::objects::parallelFor((count+chunk-1)/chunk,std::max<size_t>(1,workers),[&](size_t c){
+        const size_t begin=c*chunk,end=std::min(count,begin+chunk);
+        std::copy(data+begin,data+end,out.data()+begin);
+    });
+}
+// A crossing set's columns, copied in parallel (GIL released).
+template<class I64,class XYZ,class F32>vc::geometry::FiberCrossingSet copiedCrossingSet(const I64& fiberOffset,const F32& fiberXyz,
+    const I64& inner,const I64& outer,const XYZ& anchorInner,const XYZ& anchorOuter,size_t workers){
+    vc::geometry::FiberCrossingSet set;
+    nb::gil_scoped_release release;
+    parallelCopy(set.fiberOffset,fiberOffset.data(),size_t(fiberOffset.shape(0)),workers);
+    parallelCopy(set.fiberXyz,fiberXyz.data(),size_t(fiberXyz.shape(0))*3,workers);
+    parallelCopy(set.inner,inner.data(),size_t(inner.shape(0)),workers);
+    parallelCopy(set.outer,outer.data(),size_t(outer.shape(0)),workers);
+    parallelCopy(set.anchorInner,anchorInner.data(),size_t(anchorInner.shape(0))*3,workers);
+    parallelCopy(set.anchorOuter,anchorOuter.data(),size_t(anchorOuter.shape(0))*3,workers);
+    return set;
+}
 void bindFiberWinding(nb::module_& module){
     using namespace nb::literals;
     const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
@@ -96,13 +119,7 @@ void bindFiberWinding(nb::module_& module){
                                double levelScale,double levelOffset,size_t workers,size_t readerThreads,double memoryFraction){
                 if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
                     throw std::invalid_argument("expected XYZ triples");
-                vc::geometry::FiberCrossingSet set;
-                set.fiberOffset.assign(fiberOffset.data(),fiberOffset.data()+fiberOffset.shape(0));
-                set.fiberXyz.assign(fiberXyz.data(),fiberXyz.data()+fiberXyz.shape(0)*3);
-                set.inner.assign(inner.data(),inner.data()+inner.shape(0));
-                set.outer.assign(outer.data(),outer.data()+outer.shape(0));
-                set.anchorInner.assign(anchorInner.data(),anchorInner.data()+anchorInner.shape(0)*3);
-                set.anchorOuter.assign(anchorOuter.data(),anchorOuter.data()+anchorOuter.shape(0)*3);
+                auto set=copiedCrossingSet(fiberOffset,fiberXyz,inner,outer,anchorInner,anchorOuter,workers);
                 nb::gil_scoped_release release;
                 new(self) Sampler(embedding,std::move(set),levelScale,levelOffset,workers,readerThreads,memoryFraction);
             },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
@@ -143,13 +160,9 @@ void bindFiberWinding(nb::module_& module){
                     throw std::invalid_argument("expected XYZ triples");
                 if(masks.has_value()==crop.has_value())
                     throw std::invalid_argument("give either masks (pools) or crop (token crops)");
-                vc::geometry::FiberCrossingSet set;
-                set.fiberOffset.assign(fiberOffset.data(),fiberOffset.data()+fiberOffset.shape(0));
-                set.fiberXyz.assign(fiberXyz.data(),fiberXyz.data()+fiberXyz.shape(0)*3);
-                set.inner.assign(inner.data(),inner.data()+inner.shape(0));
-                set.outer.assign(outer.data(),outer.data()+outer.shape(0));
-                set.anchorInner.assign(anchorInner.data(),anchorInner.data()+anchorInner.shape(0)*3);
-                set.anchorOuter.assign(anchorOuter.data(),anchorOuter.data()+anchorOuter.shape(0)*3);
+                auto set=copiedCrossingSet(fiberOffset,fiberXyz,inner,outer,anchorInner,anchorOuter,workers);
+                std::vector<int64_t> streamed;
+                {nb::gil_scoped_release release;parallelCopy(streamed,crossings.data(),size_t(crossings.shape(0)),workers);}
                 std::variant<vc::geometry::FiberTokenPools,vc::geometry::FiberTokenCrops> features;
                 if(masks){
                     vc::geometry::FiberTokenPools pools;pools.window=window;pools.reach=reach;
@@ -165,7 +178,6 @@ void bindFiberWinding(nb::module_& module){
                 vc::geometry::FiberCrossingStreamOptions options;
                 options.levelScale=levelScale;options.levelOffset=levelOffset;options.workers=workers;
                 options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;options.cudaDevice=cudaDevice;
-                std::vector<int64_t> streamed(crossings.data(),crossings.data()+crossings.shape(0));
                 nb::gil_scoped_release release;
                 new(self) Stream(embedding,std::move(set),std::move(streamed),std::move(features),options);
             },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
