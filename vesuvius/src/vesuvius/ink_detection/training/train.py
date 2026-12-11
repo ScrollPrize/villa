@@ -45,6 +45,7 @@ from vesuvius.ink_detection.training.visualization import (
     central_full_3d_preview,
 )
 from vesuvius.utils.cli import HyphenUnderscoreParser
+from vesuvius.utils.dataloader_workers import keep_worker_descriptors_private
 
 
 @dataclass(frozen=True)
@@ -510,6 +511,7 @@ def _run_training(request: TrainingRequest) -> int:
                 "multiprocessing_context": "spawn",
                 "persistent_workers": True,
                 "prefetch_factor": config.prefetch_factor,
+                "worker_init_fn": keep_worker_descriptors_private,
             }
         )
     if config.extra_patches.enabled:
