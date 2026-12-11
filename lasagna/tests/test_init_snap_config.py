@@ -170,6 +170,46 @@ class InitSnapModelInitOverrideTest(unittest.TestCase):
 		cfg = self._write_cfg({"model-init": "ext", "init-mode": "shell-dir-crop", "tifxyz-init": "surf_tifxyz"})
 		self.assertIn(self.INIT_MODE_ERROR, self._main_error([str(cfg)]))
 
+	def _write_named_cfg(self, name: str, args: dict) -> Path:
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		path = Path(tmp.name) / name
+		path.write_text(json.dumps({"args": args}), encoding="utf-8")
+		return path
+
+	def test_layered_json_ext_source_gets_past_the_init_mode_check(self) -> None:
+		override = self._write_named_cfg("override.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
+		msg = self._main_error([str(CONFIG), str(override)])
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn(".lasagna.json", msg)
+
+	def test_layered_json_model_source_gets_past_the_init_mode_check(self) -> None:
+		override = self._write_named_cfg("override.json", {"model-init": "model", "model-input": "model.pt"})
+		msg = self._main_error([str(CONFIG), str(override)])
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn(".lasagna.json", msg)
+
+	def test_layered_json_override_keeps_seed_start_working(self) -> None:
+		override = self._write_named_cfg("override.json", {"mesh-step": 25.0})
+		self.assertIn(".lasagna.json", self._main_error([str(CONFIG), str(override)]))
+
+	def test_layered_json_that_sets_ext_and_shell_dir_crop_together_still_fails(self) -> None:
+		override = self._write_named_cfg(
+			"override.json",
+			{"model-init": "ext", "init-mode": "shell-dir-crop", "tifxyz-init": "surf_tifxyz"},
+		)
+		self.assertIn(self.INIT_MODE_ERROR, self._main_error([str(CONFIG), str(override)]))
+
+	def test_layered_json_that_sets_shell_dir_crop_after_the_source_still_fails(self) -> None:
+		source = self._write_named_cfg("source.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
+		crop = self._write_named_cfg("crop.json", {"init-mode": "shell-dir-crop"})
+		self.assertIn(self.INIT_MODE_ERROR, self._main_error([str(CONFIG), str(source), str(crop)]))
+
+	def test_layered_json_source_override_with_cli_shell_dir_crop_still_fails(self) -> None:
+		override = self._write_named_cfg("override.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
+		argv = [str(CONFIG), str(override), "--init-mode", "shell-dir-crop"]
+		self.assertIn(self.INIT_MODE_ERROR, self._main_error(argv))
+
 
 if __name__ == "__main__":
 	unittest.main()

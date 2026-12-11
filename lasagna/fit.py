@@ -1541,6 +1541,58 @@ def _run_flatten_mode(
 	return 0
 
 
+def _normalize_arg_key(key: object) -> str:
+	return str(key).lstrip("-").replace("_", "-")
+
+
+def _drop_inherited_init_mode(cfg_paths: list[str], cfg: dict) -> dict:
+	"""Let a later config's ``model-init`` override replace an earlier config's seed-only ``init-mode``.
+
+	JSON configs merge left to right, so ``init_snap.json`` followed by a config
+	that sets ``model-init`` to ``ext`` or ``model`` leaves the preset's
+	``init-mode: shell-dir-crop`` in the merged args, and ``init-mode=shell-dir-crop
+	requires args.model-init=seed`` stops the run before the volume is read. That
+	is the same override ``--model-init`` already gets from ``_parse_args_with_cfg``.
+
+	The inherited ``init-mode`` is dropped only when the last config to set
+	``model-init`` comes after the last config to set ``init-mode``. A single config that
+	pairs ``init-mode: shell-dir-crop`` with a non-seed ``model-init``, or a later
+	config that sets ``init-mode`` itself, still reaches the validation error.
+	"""
+	args_cfg = cfg.get("args")
+	if len(cfg_paths) < 2 or not isinstance(args_cfg, dict):
+		return cfg
+	by_name: dict[str, list[object]] = {}
+	for key in args_cfg:
+		by_name.setdefault(_normalize_arg_key(key), []).append(key)
+	if "init-mode" not in by_name or "model-init" not in by_name:
+		return cfg
+	model_init = str(args_cfg[by_name["model-init"][-1]]).strip().lower()
+	init_mode = str(args_cfg[by_name["init-mode"][-1]]).strip().lower()
+	if model_init == "seed" or init_mode != "shell-dir-crop":
+		return cfg
+	last_layer = {"model-init": -1, "init-mode": -1}
+	for index, path in enumerate(cfg_paths):
+		layer_args = cli_json.merge_cfgs([path]).get("args")
+		if not isinstance(layer_args, dict):
+			continue
+		for key in layer_args:
+			name = _normalize_arg_key(key)
+			if name in last_layer:
+				last_layer[name] = index
+	if last_layer["init-mode"] >= last_layer["model-init"]:
+		return cfg
+	print(
+		f"[fit] model-init={model_init}: ignoring the earlier config's init-mode=shell-dir-crop "
+		"(it applies only to model-init=seed)",
+		flush=True,
+	)
+	cfg = copy.deepcopy(cfg)
+	for key in by_name["init-mode"]:
+		del cfg["args"][key]
+	return cfg
+
+
 def _parse_args_with_cfg(
 	parser: argparse.ArgumentParser,
 	cfg: dict,
@@ -1592,6 +1644,7 @@ def main(argv: list[str] | None = None, *, lifecycle_fn=None,
 	cfg_paths, argv_rest = cli_json.split_cfg_argv(argv, parser)
 	cfg_paths = [str(x) for x in cfg_paths]
 	cfg = cli_json.merge_cfgs(cfg_paths)
+	cfg = _drop_inherited_init_mode(cfg_paths, cfg)
 	fit_config = copy.deepcopy(cfg)
 	args = _parse_args_with_cfg(parser, cfg, argv_rest)
 
