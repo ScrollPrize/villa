@@ -300,7 +300,7 @@ int run(const Json& cfg)
         at = Clock::now();
         const auto [least, most] = std::minmax_element(winding.begin(), winding.end());
         report["sheets"] = writeSheets(map, *least + double(map.offset), *most + double(map.offset), out / "sheets",
-                                       cfg.value("sheet_spacing", 200.), o.workers);
+                                       cfg.value("sheet_spacing", map.cell), o.workers);
         report["sheets_seconds"] = seconds(at);
         o.progress("sheets written: " + std::to_string(report["sheets"]["triangles"].get<uint64_t>()) + " triangles, " +
                    std::to_string(report["sheets"]["folded_triangles"].get<uint64_t>()) + " folded");

@@ -51,7 +51,7 @@ struct WindingMap {
     // `guessed`). False if it does not converge within the lattice.
     bool volume(const Point& q, Point& x, bool guessed) const;
     // Canonical sheet `sheet` as a grid of volume points, rows along the canonical height (over the lattice's), columns
-    // along the turn from the seam (seam to seam), about `spacing` voxels apart in canonical space; NaN where the
+    // along the turn from the seam (seam to seam, at least 16 per turn), about `spacing` voxels apart in canonical space; NaN where the
     // map has no point. Vertex (row, column) at row * columns + column.
     struct SheetGrid { int64_t rows = 0, columns = 0; std::vector<Point> vertices; };
     SheetGrid sheet(double sheet, double spacing, std::size_t workers) const;

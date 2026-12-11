@@ -154,7 +154,7 @@ WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_
     SheetGrid grid;
     const auto [low, high] = std::minmax_element(values[2].begin(), values[2].end());
     grid.rows = int64_t(std::ceil((*high - *low) / spacing)) + 1;
-    grid.columns = std::max<int64_t>(8, int64_t(std::ceil(6.283185307179586 * pitch * (sheet + .5) / spacing))) + 1;
+    grid.columns = std::max<int64_t>(16, int64_t(std::ceil(6.283185307179586 * pitch * (sheet + .5) / spacing))) + 1;
     grid.vertices.assign(std::size_t(grid.rows * grid.columns), Point{NAN, NAN, NAN});
     objects::parallelFor(std::size_t(grid.rows), std::max<std::size_t>(1, workers), [&](std::size_t row) {
         const double z = *low + double(row) * (*high - *low) / double(std::max<int64_t>(1, grid.rows - 1));
