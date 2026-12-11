@@ -15,7 +15,10 @@ def add_args(p: argparse.ArgumentParser) -> None:
 	g = p.add_argument_group("opt")
 	g.add_argument("--snapshot-interval", type=int, default=1000)
 	g.add_argument("--normal-mask-zero", type=int, default=0,
-		help="Mask out zero-normal voxels (nx=ny=0) from normal loss. Use with label-derived data.")
+		help="Drop vertices whose stored normal pair is (nx, ny) = (128, 128) from the normal loss. "
+			"labels_to_lasagna_normals.py stores missing normals that way and valid z-axis normals as "
+			"(128, 129), so with its output this drops missing normals only. Other zarrs may store "
+			"valid z-axis normals as (128, 128); do not use it with those.")
 	# device arg is provided by data part for now
 
 

@@ -108,6 +108,34 @@ def _compute_pred_dt(binary: np.ndarray, step: int) -> np.ndarray:
     return dt_u8
 
 
+def _hemisphere_encode(
+    nx_vol: np.ndarray, ny_vol: np.ndarray, nz_vol: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """vc_ngrids uint8 (nx, ny, nz) -> stored uint8 (nx, ny) with nz >= 0.
+
+    vc_ngrids writes (128, 128, 128) where it has no normal. That stores as
+    (nx, ny) = (128, 128), the same pair a valid normal along z would get, and
+    `--normal-mask-zero 1` drops every vertex whose stored pair is (128, 128).
+    So (128, 128) is kept for missing normals only: a valid normal that rounds
+    to it is stored one step off, as (128, 129), i.e. within the 8-bit encoding
+    step (0.45 degrees) of z.
+
+    Returns (nx_u8, ny_u8, n_flipped, n_axial_moved).
+    """
+    missing = (nx_vol == 128) & (ny_vol == 128) & (nz_vol == 128)
+    nx_f = (nx_vol.astype(np.float32) - 128.0) / 127.0
+    ny_f = (ny_vol.astype(np.float32) - 128.0) / 127.0
+    nz_f = (nz_vol.astype(np.float32) - 128.0) / 127.0
+    flip = np.where(nz_f < 0, np.float32(-1.0), np.float32(1.0))
+    nx_f *= flip
+    ny_f *= flip
+    nx_u8 = np.clip(np.round(nx_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    ny_u8 = np.clip(np.round(ny_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    axial = (nx_u8 == 128) & (ny_u8 == 128) & ~missing
+    ny_u8[axial] = 129
+    return nx_u8, ny_u8, int((flip < 0).sum()), int(axial.sum())
+
+
 def _write_lasagna_zarr(
     ngrids_zarr: Path,
     binary: np.ndarray,
@@ -127,17 +155,10 @@ def _write_lasagna_zarr(
     # Apply +z hemisphere encoding: flip (nx, ny) where nz < 0
     # vc_ngrids stores raw aligned normals; the optimizer expects hemisphere-encoded
     # (nx, ny) with nz = sqrt(1 - nx² - ny²) >= 0.
-    nx_f = (nx_vol.astype(np.float32) - 128.0) / 127.0
-    ny_f = (ny_vol.astype(np.float32) - 128.0) / 127.0
-    nz_f = (nz_vol.astype(np.float32) - 128.0) / 127.0
-    flip = np.where(nz_f < 0, np.float32(-1.0), np.float32(1.0))
-    nx_f *= flip
-    ny_f *= flip
-    n_flipped = int((flip < 0).sum())
-    print(f"{TAG} hemisphere encoding: flipped {n_flipped}/{flip.size} normals "
-          f"({100.0*n_flipped/max(1,flip.size):.1f}%)", flush=True)
-    nx_vol = np.clip(np.round(nx_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
-    ny_vol = np.clip(np.round(ny_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    nx_vol, ny_vol, n_flipped, n_axial = _hemisphere_encode(nx_vol, ny_vol, nz_vol)
+    print(f"{TAG} hemisphere encoding: flipped {n_flipped}/{nx_vol.size} normals "
+          f"({100.0*n_flipped/max(1,nx_vol.size):.1f}%); {n_axial} valid z-axis normals "
+          f"stored as (128, 129) to stay distinct from missing (128, 128)", flush=True)
 
     # Downsample binary prediction to step resolution
     pred_ds = _downsample_any(binary, step)

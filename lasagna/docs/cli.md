@@ -28,7 +28,7 @@ Each part provides `add_args(parser)` + `from_args(args)`:
 - **opt**: [`cli_opt.py`](../cli_opt.py)
   - `--snapshot-interval` save model snapshots every N steps
   - `--corr-snap` correction point snap mode
-  - `--normal-mask-zero` mask zero-normal vertices in direction loss
+  - `--normal-mask-zero` drop vertices with stored normal (128, 128) from the direction loss; meant for `labels_to_lasagna_normals.py` output, where only missing normals are stored that way
 
 ## fit.py-specific arguments
 

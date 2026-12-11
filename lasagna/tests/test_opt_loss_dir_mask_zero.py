@@ -1,12 +1,13 @@
-"""`--normal-mask-zero 1` must mask vertices whose stored normal (nx, ny) is zero.
+"""`--normal-mask-zero 1` must mask vertices whose stored normal pair is (128, 128).
 
 `fit.py` passes `opt_cfg.normal_mask_zero` to `opt_loss_dir.set_mask_zero_normals`.
 With it on, `normal_loss_maps` read `data_nx` / `data_ny`, names left over from
 the 2D fitter that do not exist in the 3D module, so every fit with a non-zero
 `normal` weight stopped with a NameError on its first loss evaluation.
 
-`FitData3D.normal_3d` decodes the stored (nx, ny) with nz >= 0, so a vertex
-with no normal data (nx == ny == 0) arrives as (0, 0, 1), never as zero.
+`FitData3D.normal_3d` decodes the stored (nx, ny) with nz >= 0, so a stored
+(128, 128) arrives as (0, 0, 1), never as zero. `labels_to_lasagna_normals.py`
+writes (128, 128) only for missing normals (see test_labels_axial_normals.py).
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ class NormalMaskZeroTest(unittest.TestCase):
 	def _gt(self) -> torch.Tensor:
 		gt = torch.zeros(1, 3, 4, 3)
 		gt[..., 1] = 1.0                                  # stored normal along y ...
-		gt[0, 1, 2] = torch.tensor([0.0, 0.0, 1.0])       # ... one vertex with nx == ny == 0, as normal_3d decodes it
+		gt[0, 1, 2] = torch.tensor([0.0, 0.0, 1.0])       # ... one vertex stored as (128, 128), as normal_3d decodes it
 		return gt
 
 	def test_default_keeps_every_vertex_with_grad_mag(self) -> None:
