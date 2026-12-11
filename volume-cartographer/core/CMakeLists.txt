@@ -222,11 +222,12 @@ add_library(vc_fiber_graph_solve
     src/fiber_graph/CrossingPlanes.cpp
     src/fiber_graph/ScaffoldCycles.cpp
     src/fiber_graph/ScaffoldSolveRuns.cpp
+    src/fiber_graph/FiberCacheBuild.cpp
 )
 target_include_directories(vc_fiber_graph_solve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vc_fiber_graph_solve PUBLIC cxx_std_20)
 target_link_libraries(vc_fiber_graph_solve PUBLIC vc_core vc_fiber_tracer vc_object_store::vc_geometry
-    PRIVATE nlohmann_json::nlohmann_json Eigen3::Eigen)
+    PRIVATE nlohmann_json::nlohmann_json Eigen3::Eigen vc_reader::catalog)
 set_target_properties(vc_fiber_graph_solve PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Optional backend; CPU builds do not need a CUDA toolkit.

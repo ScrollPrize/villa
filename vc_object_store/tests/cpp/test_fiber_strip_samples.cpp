@@ -142,6 +142,18 @@ void tables()
             }
         }
     }
+    // The whole run, serial and parallel: each fiber as one piece, in ordinal order.
+    for (const size_t workers : {size_t(1), size_t(4)}) {
+        const auto pieces = StripSampleReader(collection, txn, runUuid).all(workers);
+        require(pieces.size() == source.size(), "all() returns one piece per fiber");
+        for (size_t k = 0; k < pieces.size(); ++k) {
+            require(pieces[k].ordinal == k && pieces[k].first == 0, "all() pieces are whole fibers in ordinal order");
+            const auto& fiber = *std::find_if(source.begin(), source.end(),
+                [&](const auto& f) { return f.fiber == pieces[k].samples.fiber; });
+            require(*reader.ordinal(fiber.fiber) == k, "a piece names its fiber");
+            same(fiber, pieces[k].samples);
+        }
+    }
     // Morton keys round trip.
     for (const auto& c : {std::array<int64_t, 3>{0, 0, 0}, {-5, 7, 1000}, {1048575, -1048576, 3}}) {
         const std::array<double, 3> point{(double(c[0]) + .5) * cellSize, (double(c[1]) + .5) * cellSize, (double(c[2]) + .5) * cellSize};

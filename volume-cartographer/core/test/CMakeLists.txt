@@ -288,6 +288,7 @@ vc_add_test(NAME test_fiber_neighbour_normals LIBS doctest::doctest vc_fiber_tra
 vc_add_test(NAME test_scaffold_winding_solve LIBS doctest::doctest vc_fiber_graph_solve)
 vc_add_test(NAME test_scaffold_constraints LIBS doctest::doctest vc_fiber_graph_solve)
 vc_add_test(NAME test_crossing_planes LIBS doctest::doctest vc_fiber_graph_solve)
+vc_add_test(NAME test_fiber_cache LIBS doctest::doctest vc_fiber_graph_solve)
 
 # The native constraint-store regression shares the app's import adapter.
 # Register it after the common test-target helpers are available.

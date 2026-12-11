@@ -85,12 +85,19 @@ public:
     // The samples in every cell within `radius` of one of `points` (a cell-level
     // superset of the region), as pieces in (ordinal, first) order.
     [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius) const;
+    // The whole run as region() reads it: every fiber whole, one piece each. With several workers, read by
+    // ranges of cells on that many connections of a second read-only open at this reader's position.
+    [[nodiscard]] std::vector<StripPiece> all(std::size_t workers = 1) const;
+    // all() splits the cells within this many voxels of the origin evenly; cells beyond are read too, unsplit.
+    static constexpr double kWholeExtent = 131072.;
     // Ordinals (ascending) of every fiber with a sample in those cells.
     [[nodiscard]] std::vector<uint32_t> fibersNear(std::span<const std::array<double, 3>> points, double radius) const;
     // After preload(): every occupied cell with the ordinals of the fibers in it.
     [[nodiscard]] const std::unordered_map<int64_t, std::vector<uint32_t>>& cells() const;
 
 private:
+    // The samples in the cell-key ranges, as pieces in (ordinal, first) order.
+    std::vector<StripPiece> pieces(std::span<const std::pair<int64_t, int64_t>> ranges) const;
     std::vector<std::pair<int64_t, int64_t>> cellRanges(std::span<const std::array<double, 3>> points, double radius) const;
     const ObjectCollection& store_;
     const CollectionTxn& txn_;

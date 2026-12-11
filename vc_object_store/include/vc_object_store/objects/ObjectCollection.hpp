@@ -81,6 +81,9 @@ public:
     ObjectCollection(ObjectCollection&&) noexcept;
     ~ObjectCollection();
     CollectionTxn read();
+    // A second, read-only open of this collection pinned at `txn`'s position, with connections for `workers`
+    // parallel readers: each worker begins its own read() on it (a transaction belongs to its thread's connection).
+    ObjectCollection openReaders(const CollectionTxn& txn, size_t workers) const;
     CollectionTxn write();
     std::string uuid(const CollectionTxn&) const;
     StoreProvisioning provisioning(const CollectionTxn&) const;

@@ -509,4 +509,9 @@ struct CatalogLoadResult {
 };
 CatalogLoadResult loadCatalog(const std::string& source = std::string(kDefaultManifestUrl),
                               const CatalogLoadOptions& options = {});
+// The winding direction the catalog's orientation of volume `volume` states,
+// with who states it ("catalog <sample>/<volume>"). Throws std::runtime_error
+// when the catalog lists the volume under no or several samples, or does not
+// orient it.
+std::pair<int, std::string> catalogVolumeWindingHandedness(const std::string& volume);
 } // namespace vcr::catalog

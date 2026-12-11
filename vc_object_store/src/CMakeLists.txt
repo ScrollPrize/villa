@@ -21,7 +21,8 @@ endif()
 # Shared owned geometry and operations; no SQLite, OpenCV or application types.
 add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geometry/PointMap.cpp geometry/FiberWindingFlow.cpp
     geometry/WindingField.cpp
-    geometry/WindingSlab.cpp)
+    geometry/WindingSlab.cpp
+    geometry/FiberCache.cpp)
 target_include_directories(vc_geometry PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(vc_geometry PUBLIC nlohmann_json::nlohmann_json PRIVATE vc_reader::catalog)
@@ -37,12 +38,13 @@ if(VC_OBJECT_STORE_WITH_LEMON)
 endif()
 
 if(VC_OBJECT_STORE_WITH_CUDA)
-    # The CUDA solve of the local winding field (geometry/WindingField.hpp).
-    add_library(vc_winding_field_cuda STATIC geometry/WindingFieldCuda.cu geometry/WindingFieldSelect.cu)
+    # The CUDA solve of the local winding field (geometry/WindingField.hpp) and the fiber cache's device copy.
+    add_library(vc_winding_field_cuda STATIC geometry/WindingFieldCuda.cu geometry/WindingFieldSelect.cu geometry/FiberCacheCuda.cu)
     set_target_properties(vc_winding_field_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
     target_include_directories(vc_winding_field_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include")
     target_link_libraries(vc_winding_field_cuda PRIVATE CUDA::cudart)
-    target_link_libraries(vc_geometry PRIVATE vc_winding_field_cuda)
+    # Whole archive: the fiber cache's device loader is called only from outside vc_geometry.
+    target_link_libraries(vc_geometry PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,vc_winding_field_cuda>")
     target_compile_definitions(vc_geometry PRIVATE VC_OBJECT_STORE_HAS_CUDA=1)
 endif()
 

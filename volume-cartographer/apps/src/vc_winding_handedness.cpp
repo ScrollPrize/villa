@@ -36,30 +36,6 @@ std::string declaredVolume(const vc::objects::ObjectRecord& record)
     return coordinates->value("volume_uuid", std::string{});
 }
 
-// The catalog's direction for a volume id, with the catalog's name of the volume.
-std::pair<int, std::string> catalogHandedness(const std::string& volume)
-{
-    const auto loaded = vcr::catalog::loadCatalog();
-    const vcr::catalog::OpenDataSample* sample = nullptr;
-    const vcr::catalog::OpenDataVolume* found = nullptr;
-    for (const auto& candidate : loaded.manifest.samples)
-        if (const auto* entry = candidate.findVolume(volume)) {
-            if (found) throw std::runtime_error("the catalog lists volume " + volume + " under several samples");
-            sample = &candidate;
-            found = entry;
-        }
-    if (!found) throw std::runtime_error("the open-data catalog lists no volume " + volume);
-    const auto handedness = vcr::catalog::windingHandedness(found->orientation);
-    if (!handedness) {
-        std::string missing;
-        if (!found->orientation.zTopToBottom) missing += " z_direction_is_top_to_bottom";
-        if (!found->orientation.leftHandedCoordinates) missing += " left_handed_coordinates";
-        throw std::runtime_error("the open-data catalog does not orient volume " + sample->id + "/" + volume +
-                                 " (unset:" + missing + "); state the direction by hand with --set +1 or --set -1");
-    }
-    return {*handedness, "catalog " + sample->id + "/" + volume};
-}
-
 int run(const std::vector<std::string>& args)
 {
     std::string path, volume, set;
@@ -101,7 +77,7 @@ int run(const std::vector<std::string>& args)
         std::string source = "manual";
         if (set == "catalog") {
             if (volume.empty()) throw std::runtime_error("the umbilicus declares no volume: name it with --volume");
-            std::tie(handedness, source) = catalogHandedness(volume);
+            std::tie(handedness, source) = vcr::catalog::catalogVolumeWindingHandedness(volume);
         } else {
             handedness = set == "-1" ? -1 : 1;
         }
