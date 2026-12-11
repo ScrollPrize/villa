@@ -318,6 +318,23 @@ def test_stable_ids_annotations_splice_and_coordinates(db):
     assert db.read_geometry_array(third, 'points')[24:48] == struct.pack('<3d', 10, 11, 12)
 
 
+def test_next_point_id_counts_deleted_ids_and_reports_are_kept_off_the_store(db, db_path, tmp_path):
+    uid = db.upsert_object(dict(kind='point_collection'))
+    db.put_geometry(uid, PointCollection([10, 20], [[1, 2, 3], [4, 5, 6]]))
+    assert db.next_geometry_point_id(uid, 'points') == 21
+    expected = versions(db, uid)
+    with db.write(expected_versions=db.select_expected_versions(expected)) as tx:
+        tx.edit_geometry_sequence(uid, dict(array='points', start=1, erase_count=1, parts=[]), expected[uid])
+    # The deleted 20 stays allocated.
+    assert db.read_geometry_array(db.current_geometry(uid)['uuid'], 'point_ids') == struct.pack('<q', 10)
+    assert db.next_geometry_point_id(uid, 'points') == 21
+
+    db.validate_export_destination(str(tmp_path / 'report.json'))
+    for target in (db_path, db_path + '-wal', db_path + '.artifacts/report.json', str(tmp_path)):
+        with pytest.raises(RuntimeError):
+            db.validate_export_destination(target)
+
+
 @pytest.mark.parametrize('damage', ['payload', 'manifest', 'missing_chunk'])
 def test_reads_detect_corruption_after_success(db, damage):
     _, revision = put(db, Track([[1, 2, 3]]))

@@ -89,6 +89,7 @@ add_library(vc_objects ${_vc_store_library_type}
     SurfaceTileCache.cpp
     spatial/SurfaceTiles.cpp
     ObjectCopy.cpp
+    ObjectSync.cpp
     VolumeUmbilicus.cpp
     UmbilicusFile.cpp
     ToolObjects.cpp

@@ -35,16 +35,25 @@ ObjectCopy readObjectCopy(const StoreReader& reader, const std::string& objectUu
         copy.geometry = reader.readGeometryData(*geometry, std::numeric_limits<uint64_t>::max());
         // Per-point annotations are consumed from meta.source when the geometry is put.
         auto source = meta.value("source", nlohmann::json::object());
-        for (const auto& array : copy.geometry->arrays) {
-            if (copy.geometry->kind == "surface" ||
-                (array.name != "points" && array.name != "control_points" && array.name != "line_points")) continue;
-            const auto key = copy.geometry->kind == "point_collection" ? std::string("point_attributes") : array.name + "_attributes";
-            source[key] = reader.geometryPointAnnotations(*geometry, array.name);
-        }
+        for (const auto& annotation : sequenceAnnotations(reader, *geometry, *copy.geometry))
+            source[annotation.metaKey] = nlohmann::json::parse(annotation.json);
         if (!source.empty()) meta["source"] = std::move(source);
     }
     record.meta = meta.dump();
     return copy;
+}
+
+std::vector<SequenceAnnotation> sequenceAnnotations(const StoreReader& reader, const std::string& revisionUuid,
+                                                    const GeometryData& geometry)
+{
+    std::vector<SequenceAnnotation> result;
+    if (geometry.kind == "surface") return result;
+    for (const auto& array : geometry.arrays) {
+        if (array.name != "points" && array.name != "control_points" && array.name != "line_points") continue;
+        const auto key = geometry.kind == "point_collection" ? std::string("point_attributes") : array.name + "_attributes";
+        result.push_back({array.name, key, reader.geometryPointAnnotations(revisionUuid, array.name).dump()});
+    }
+    return result;
 }
 
 std::vector<TransactionOperation> objectCopyOperations(const ObjectCopy& copy)

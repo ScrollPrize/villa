@@ -22,7 +22,10 @@ is **no authentication** — keep the default loopback listen address behind an
 SSH tunnel, or listen (`--listen`) only on a trusted private network.
 `--read-workers`, `--max-payload-mib`, `--max-staged-mib`, and `--staging-dir`
 bound its queues and staged uploads; a full queue answers 503 with
-`Retry-After`, which clients retry. A `link_objects` request
+`Retry-After`, which clients retry. `--max-command-mib` (default 16) bounds
+one transaction or command body; a larger one answers 413 with the limit in
+bytes. A link refresh over many objects, which sends every object's expected
+version in one request, may need more. A `link_objects` request
 ([graph edges](graph-edges.md#linking-as-a-checked-request-link_objects))
 runs its detectors on a read worker and queues only their commit to the
 writer; it answers when the detection is done, so `--request-deadline`
