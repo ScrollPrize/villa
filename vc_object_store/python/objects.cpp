@@ -1372,6 +1372,16 @@ NB_MODULE(_native, m)
              nb::arg("revision_uuid"))
         .def("geometry_history", readMethod<&vo::ObjectStore::geometryHistory>(),
              nb::arg("object_uuid"))
+        .def("next_geometry_point_id", readMethod<&vo::ObjectStore::nextGeometryPointId>(),
+             nb::arg("object_uuid"), nb::arg("array_name"),
+             "The next stable point ID free for a new point of this array (ObjectStore::nextGeometryPointId): above "
+             "every ID the object's geometry ever held, deleted ones included. A proposal, not a reservation: "
+             "submit it under the expected object version.")
+        .def("validate_export_destination", [](PyObjectStore& self, const std::filesystem::path& destination) {
+            self.withRead([&](vo::ObjectStore& db, const vo::Txn& txn) { db.validateExportDestination(txn, destination); return 0; });
+        }, nb::arg("destination"),
+           "Raise unless `destination` is safe to write a report or export to: not a backing database of this "
+           "store, one of its journal or lock files, or anything in its artifacts.")
         .def("read_geometry_array", readMethod<&vo::ObjectStore::readGeometryArray, true>(), nb::arg("revision_uuid"), nb::arg("array_name"),
              nb::arg("byte_offset") = 0, nb::arg("byte_count") = std::nullopt)
         .def("read_geometry_arrays", [](PyObjectStore& self, const std::vector<std::string>& revisions,
