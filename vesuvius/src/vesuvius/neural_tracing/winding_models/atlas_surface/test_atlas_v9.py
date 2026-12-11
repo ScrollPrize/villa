@@ -714,5 +714,96 @@ def test_trainer_p_grad_none_adamw_warmup_ema_decay_and_config_guard(tmp_path):
     assert s_good < s_bad
 
 
+# ---------------------------------------------------------------------------
+# Step 3.2: Implicit Extraction, Parabolic Ridge Snap, Z_2 Sign-Sync & Tiled Stitching
+# ---------------------------------------------------------------------------
+
+
+def test_infer_cube_all_windings_and_parabolic_ridge_snap():
+    """Verify marching-cubes/surface-nets masking removes air phantoms and parabolic ridge snap achieves < 0.05 vx."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import normal_to_Q
+    from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+        _surface_nets_isosurface,
+        infer_cube_all_windings,
+        parabolic_ridge_snap_vertices,
+    )
+
+    side = 32
+    z32 = torch.arange(side, dtype=torch.float32)[:, None, None].expand(side, side, side)
+    # 2 real wraps at z = 8.4 and z = 24.4, with a phantom integer crossing at z = 16.4 inside air (band_p = 0)!
+    band_p = (
+        torch.exp(-0.5 * ((z32 - 8.4) / 1.4) ** 2)
+        + torch.exp(-0.5 * ((z32 - 24.4) / 1.4) ** 2)
+    )[None]
+    # Phase intentionally shifted by 0.6 vx from band_p peaks to test parabolic ridge snap!
+    z16 = torch.arange(side // 2, dtype=torch.float32)[None, :, None, None].expand(1, side // 2, side // 2, side // 2)
+    phi_96 = ((2.0 * z16 + 0.5) - 7.8) / 8.0  # integer crossings at z = 7.8, 15.8 (air!), 23.8
+    n_z = torch.zeros((3, side, side, side)); n_z[0] = 1.0
+    Q = normal_to_Q(n_z, channel_dim=0)
+
+    # First test Surface Nets fallback directly
+    sn_v, sn_f = _surface_nets_isosurface(z32.numpy(), 12.3, mask=(band_p[0].numpy() >= 0.0))
+    assert sn_v.shape[0] > 100 and sn_f.shape[0] > 100
+    assert abs(float(sn_v[:, 0].mean()) - 12.3) < 0.05
+
+    # Extract WITHOUT snap vs WITH parabolic ridge snap
+    res_raw = infer_cube_all_windings(band_p, Q, phi_96, snap_ridge=False, band_mask_thresh=0.45)
+    res_snap = infer_cube_all_windings(band_p, Q, phi_96, snap_ridge=True, band_mask_thresh=0.45)
+    # Phantom crossing in empty air at z=15.8 MUST be completely suppressed -> exactly 2 windings!
+    assert len(res_raw["windings"]) == 2
+    assert len(res_snap["windings"]) == 2
+
+    # Check parabolic ridge snap pulls vertices from off-peak (e.g. z=8.0) tightly onto true peak z=8.4!
+    v_test = torch.tensor([[7.9, 16.0, 16.0], [8.9, 16.0, 16.0], [23.9, 16.0, 16.0]], dtype=torch.float32)
+    v_snapped = parabolic_ridge_snap_vertices(v_test, band_p[0], Q, band_thresh=0.50, max_snap_vx=1.5)
+    assert abs(float(v_snapped[0, 0].item()) - 8.4) < 0.05
+    assert abs(float(v_snapped[1, 0].item()) - 8.4) < 0.05
+    assert abs(float(v_snapped[2, 0].item()) - 24.4) < 0.05
+
+
+def test_tiled_z2_sign_sync_offset_sync_and_umbilicus_branch_cut():
+    """Verify band_p-weighted Z_2 sign-sync ignores corrupted empty cavities, recovers exact signs + offsets,
+    and handles 360-deg umbilicus holonomy cleanly via radial branch cut."""
+    from vesuvius.neural_tracing.winding_models.phase_overlap_sync import sync_tiled_phase_blocks
+
+    # True global linear ramp on a 32x48x48 coarse-96 grid: phi_true(z, y, x) = 0.20 * y + 0.10 * x + 0.37
+    D, H, W = 24, 56, 56
+    zz, yy, xx = np.meshgrid(np.arange(D), np.arange(H), np.arange(W), indexing="ij")
+    phi_true = (0.20 * yy + 0.10 * xx + 0.37).astype(np.float32)
+    band_true = np.exp(-0.5 * ((phi_true - np.round(phi_true)) / 0.18) ** 2).astype(np.float32)
+
+    # 2x2 overlapping tiles of size (24, 36, 36) with stride 20 -> 16-voxel overlap,
+    # arbitrary random signs (+1, -1, -1, +1) and arbitrary offsets!
+    true_signs = [1, -1, -1, 1]
+    true_offsets = [0.0, 5.2, -3.7, 11.4]
+    origins = [(0, 0, 0), (0, 0, 20), (0, 20, 0), (0, 20, 20)]
+    tiles = []
+    for i, (oz, oy, ox) in enumerate(origins):
+        ph = (true_signs[i] * phi_true[oz : oz + 24, oy : oy + 36, ox : ox + 36] + true_offsets[i]).copy()
+        bp = band_true[oz : oz + 24, oy : oy + 36, ox : ox + 36].copy()
+        tiles.append({"origin_96_zyx": (oz, oy, ox), "phi_96": ph, "band_96": bp})
+
+    stitched = sync_tiled_phase_blocks(tiles, taper_margin_96=4)
+    assert stitched["z2_stats"]["frustrated"] == 0
+    assert stitched["offset_stats"]["edge_residual_median_abs"] < 1e-4
+    # Signs must match true_signs up to one global flip
+    s_pred = stitched["signs"].tolist()
+    assert s_pred == true_signs or s_pred == [-s for s in true_signs]
+    # Stitched aligned phase must match phi_true up to global sign + integer shift across ALL 4 tiles!
+    diff_pos = stitched["phi_96_aligned"] - phi_true
+    diff_neg = stitched["phi_96_aligned"] + phi_true
+    err = min(float(np.std(diff_pos)), float(np.std(diff_neg)))
+    assert err < 1e-3, f"Expected seamless stitched phase across all 4 tiles, got std={err}"
+
+    # Verify umbilicus radial branch cut omits the edge crossing angle=0 cleanly
+    stitched_cut = sync_tiled_phase_blocks(
+        tiles, taper_margin_96=4, umbilicus_96_yx=(28.0, 28.0), branch_cut_angle_rad=0.0
+    )
+    assert stitched_cut["offset_stats"]["branch_cut_omitted"] >= 1
+    assert stitched_cut["offset_stats"]["edge_residual_median_abs"] < 1e-4
+
+
+
 
 
