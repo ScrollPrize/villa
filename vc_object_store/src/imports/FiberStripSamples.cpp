@@ -1,5 +1,7 @@
 #include "vc_object_store/objects/FiberStripSamples.hpp"
 #include "vc_object_store/objects/ObjectCollection.hpp"
+#include "vc_object_store/ParallelFor.hpp"
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -129,6 +131,12 @@ std::array<int64_t, 3> stripCellIndices(int64_t key)
     return {int64_t(gather(k >> 2)) - kCellOffset, int64_t(gather(k >> 1)) - kCellOffset, int64_t(gather(k)) - kCellOffset};
 }
 
+struct StripStretch {
+    uint32_t ordinal = 0, first = 0;
+    std::vector<StripSample> samples;
+    std::vector<float> weights;
+};
+
 namespace {
 constexpr size_t kStretchBytes = 12;  // cell int64, first uint32
 
@@ -154,15 +162,11 @@ ExtensionRow stretchRow(const ExtensionValue& run, int64_t cell, uint32_t ordina
             weights.empty() ? ExtensionValue{} : ExtensionValue{bytes(std::vector<float>(weights.begin(), weights.end()))}};
 }
 
-struct Stretch {
-    uint32_t ordinal = 0, first = 0;
-    std::vector<StripSample> samples;
-    std::vector<float> weights;
-};
-Stretch decodeStretch(const ExtensionRow& row)
+
+StripStretch decodeStretch(const ExtensionRow& row)
 {
     if (row.size() != 10) throw std::invalid_argument("strip samples: row has the wrong column count");
-    Stretch out;
+    StripStretch out;
     out.ordinal = uint32_t(std::get<int64_t>(row[2]));
     out.first = uint32_t(std::get<int64_t>(row[3]));
     const auto n = size_t(std::get<int64_t>(row[4]));
@@ -183,7 +187,7 @@ Stretch decodeStretch(const ExtensionRow& row)
 }
 
 // Stretches of one fiber in `first` order -> its samples; they must tile it.
-StripFiberSamples assemble(const StripFiberUuid& fiber, double spacing, size_t count, std::vector<Stretch> stretches)
+StripFiberSamples assemble(const StripFiberUuid& fiber, double spacing, size_t count, std::vector<StripStretch> stretches)
 {
     std::sort(stretches.begin(), stretches.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     StripFiberSamples out;
@@ -382,7 +386,7 @@ std::optional<StripFiberSamples> StripSampleReader::samples(uint32_t ordinal) co
     if (!rows_.empty()) {
         if (ordinal >= rows_.size()) throw std::invalid_argument("strip samples: ordinal out of range");
         if (rows_[ordinal].empty()) return std::nullopt;
-        std::vector<Stretch> stretches;
+        std::vector<StripStretch> stretches;
         size_t count = 0;
         for (const auto& row : rows_[ordinal]) {
             stretches.push_back(decodeStretch(row));
@@ -421,7 +425,7 @@ std::vector<std::optional<StripFiberSamples>> StripSampleReader::samples(std::sp
             prefixes.push_back({extensionUuid(run_), cell, int64_t(ordinals[k]), int64_t(first)});
             owner.push_back(k);
         }
-    std::vector<std::vector<Stretch>> stretches(rows.size());
+    std::vector<std::vector<StripStretch>> stretches(rows.size());
     store_.lookupExtensionRows(txn_, fiberGraphSolveTable(FiberGraphTable::Strips).name, prefixes,
         [&](size_t p, const ExtensionRow& row) {
             stretches[owner[p]].push_back(decodeStretch(row));
@@ -463,13 +467,51 @@ std::vector<std::pair<int64_t, int64_t>> StripSampleReader::cellRanges(std::span
 std::vector<StripPiece> StripSampleReader::region(std::span<const std::array<double, 3>> points, double radius) const
 {
     const auto ranges = cellRanges(points, radius);
-    std::vector<Stretch> stretches;
+    std::vector<StripStretch> stretches;
     const std::vector<ExtensionValue> prefix{extensionUuid(run_)};
     store_.scanExtensionRanges(txn_, fiberGraphSolveTable(FiberGraphTable::Strips).name, prefix, ranges,
         [&](const ExtensionRow& row) {
             stretches.push_back(decodeStretch(row));
             return true;
         });
+    return pieces(std::move(stretches));
+}
+
+std::vector<StripPiece> StripSampleReader::region(std::span<const std::array<double, 3>> points, double radius,
+                                                  const std::filesystem::path& store, size_t workers) const
+{
+    const auto ranges = cellRanges(points, radius);
+    workers = std::max<size_t>(1, std::min(workers, ranges.size()));
+    // Contiguous shares of the ranges, several per worker so a dense part of the volume does not hold one up.
+    const size_t shares = std::min(ranges.size(), workers * 8);
+    std::vector<std::vector<StripStretch>> found(shares);
+    std::atomic<size_t> next{0};
+    const std::vector<ExtensionValue> prefix{extensionUuid(run_)};
+    const auto table = fiberGraphSolveTable(FiberGraphTable::Strips).name;
+    parallelFor(workers, workers, [&](size_t) {
+        OpenOptions options;
+        options.readOnly = true;
+        auto collection = ObjectCollection::open(store, options);
+        const auto txn = collection.read();
+        for (size_t share; (share = next.fetch_add(1)) < shares;) {
+            const auto first = ranges.size() * share / shares, last = ranges.size() * (share + 1) / shares;
+            collection.scanExtensionRanges(txn, table, prefix,
+                std::span(ranges).subspan(first, last - first), [&](const ExtensionRow& row) {
+                    found[share].push_back(decodeStretch(row));
+                    return true;
+                });
+        }
+    });
+    std::vector<StripStretch> stretches;
+    for (auto& part : found) {
+        stretches.insert(stretches.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
+        part = {};
+    }
+    return pieces(std::move(stretches));
+}
+
+std::vector<StripPiece> StripSampleReader::pieces(std::vector<StripStretch> stretches) const
+{
     std::sort(stretches.begin(), stretches.end(),
               [](const auto& a, const auto& b) { return std::tie(a.ordinal, a.first) < std::tie(b.ordinal, b.first); });
     std::vector<uint32_t> ordinals;

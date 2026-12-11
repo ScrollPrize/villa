@@ -1,5 +1,6 @@
 #pragma once
 #include "vc_object_store/objects/FiberGraphSolveExtension.hpp"
+#include <filesystem>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -66,6 +67,7 @@ StripRows stripRows(const std::string& runUuid, double cellSize, std::span<const
 int64_t stripCellKey(const std::array<double, 3>& point, double cellSize);
 std::array<int64_t, 3> stripCellIndices(int64_t key);
 
+struct StripStretch;  // one stored stretch of samples (FiberStripSamples.cpp)
 class StripSampleReader {
 public:
     StripSampleReader(const ObjectCollection&, const CollectionTxn&, const std::string& runUuid);
@@ -85,12 +87,17 @@ public:
     // The samples in every cell within `radius` of one of `points` (a cell-level
     // superset of the region), as pieces in (ordinal, first) order.
     [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius) const;
+    // The same on `workers` threads: the cell ranges are split between them, each scanning its share through its
+    // own read-only connection to `store` (the path this reader's collection was opened from).
+    [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius,
+                                                 const std::filesystem::path& store, size_t workers) const;
     // Ordinals (ascending) of every fiber with a sample in those cells.
     [[nodiscard]] std::vector<uint32_t> fibersNear(std::span<const std::array<double, 3>> points, double radius) const;
     // After preload(): every occupied cell with the ordinals of the fibers in it.
     [[nodiscard]] const std::unordered_map<int64_t, std::vector<uint32_t>>& cells() const;
 
 private:
+    std::vector<StripPiece> pieces(std::vector<StripStretch> stretches) const;
     std::vector<std::pair<int64_t, int64_t>> cellRanges(std::span<const std::array<double, 3>> points, double radius) const;
     const ObjectCollection& store_;
     const CollectionTxn& txn_;
