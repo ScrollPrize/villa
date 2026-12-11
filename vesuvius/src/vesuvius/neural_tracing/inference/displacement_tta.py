@@ -192,6 +192,13 @@ def _merge_tta_vector_medoid(disp_stack):
     return _unflatten_tta_disp_vectors(merged_vec, disp_shape, disp_stack.dtype)
 
 
+def _weiszfeld_step(vec32, x, eps):
+    """One Weiszfeld update of the per-location estimates ``x`` [N, C] from TTA vectors ``vec32`` [T, N, C]."""
+    dist = torch.linalg.norm(vec32 - x.unsqueeze(0), dim=-1).clamp_min(eps)
+    w = 1.0 / dist
+    return (w.unsqueeze(-1) * vec32).sum(dim=0) / w.sum(dim=0).clamp_min(eps).unsqueeze(-1)
+
+
 def _merge_tta_vector_geomedian(disp_stack, max_iters=8, eps=1e-6, tol=1e-4):
     # Robust vector-consistent merge via Weiszfeld iterations.
     vec, disp_shape = _flatten_tta_disp_vectors(disp_stack)
@@ -199,9 +206,7 @@ def _merge_tta_vector_geomedian(disp_stack, max_iters=8, eps=1e-6, tol=1e-4):
     x = torch.median(vec32, dim=0).values
 
     for _ in range(int(max_iters)):
-        dist = torch.linalg.norm(vec32 - x.unsqueeze(0), dim=-1).clamp_min(eps)
-        w = 1.0 / dist
-        x_new = (w.unsqueeze(-1) * vec32).sum(dim=0) / w.sum(dim=0).clamp_min(eps).unsqueeze(-1)
+        x_new = _weiszfeld_step(vec32, x, eps)
         step = torch.linalg.norm(x_new - x, dim=-1).mean()
         x = x_new
         if float(step.item()) < tol:
@@ -210,17 +215,23 @@ def _merge_tta_vector_geomedian(disp_stack, max_iters=8, eps=1e-6, tol=1e-4):
     return _unflatten_tta_disp_vectors(x, disp_shape, disp_stack.dtype)
 
 
+def _median_over_variants(disp_stack):
+    # MPS sorts at most 4-D tensors (torch 2.12.1 aborts the process on the 6-D stack); medians and sorts along
+    # the variant dimension are per element, so a 2-D view gives the same values on every device.
+    return torch.median(disp_stack.flatten(1), dim=0).values.view(disp_stack.shape[1:])
+
+
 def _merge_tta_displacements(disp_stack, merge_method):
     method = _validate_tta_merge_method(merge_method)
 
     if method == "mean":
         return disp_stack.mean(dim=0)
     if method == "median":
-        return torch.median(disp_stack, dim=0).values
+        return _median_over_variants(disp_stack)
     if method == "trimmed_mean":
         if disp_stack.shape[0] <= 2:
             return disp_stack.mean(dim=0)
-        sorted_disp, _ = torch.sort(disp_stack, dim=0)
+        sorted_disp = torch.sort(disp_stack.flatten(1), dim=0).values.view(disp_stack.shape)
         return sorted_disp[1:-1].mean(dim=0)
     if method == "vector_medoid":
         return _merge_tta_vector_medoid(disp_stack)
@@ -246,12 +257,24 @@ def _drop_tta_outlier_variants(disp_stack, thresh, min_keep=4):
     if n_tta <= 2:
         return disp_stack
 
-    min_keep = max(1, min(int(min_keep), n_tta))
+    scores = _tta_variant_distances(disp_stack).mean(dim=(1, 2, 3, 4))
+    keep_mask = _tta_outlier_keep_mask(scores, thresh, min_keep)
+    if keep_mask is None:
+        return disp_stack
+    return disp_stack[keep_mask]
 
-    center = torch.median(disp_stack, dim=0).values
+
+def _tta_variant_distances(disp_stack):
+    """Per-voxel vector distance [T, B, D, H, W] of each TTA variant from the per-voxel median."""
+    center = _median_over_variants(disp_stack)
     diff = disp_stack.float() - center.unsqueeze(0).float()
-    l2 = torch.linalg.norm(diff, dim=2)
-    scores = l2.mean(dim=(1, 2, 3, 4))
+    return torch.linalg.norm(diff, dim=2)
+
+
+def _tta_outlier_keep_mask(scores, thresh, min_keep):
+    """Variants to keep, from their mean distances ``scores`` [T]; None keeps them all."""
+    n_tta = int(scores.shape[0])
+    min_keep = max(1, min(int(min_keep), n_tta))
 
     med = torch.median(scores)
     mad = torch.median(torch.abs(scores - med))
@@ -260,7 +283,7 @@ def _drop_tta_outlier_variants(disp_stack, thresh, min_keep=4):
     if float(spread.item()) <= 1e-12:
         spread = scores.std(unbiased=False)
     if float(spread.item()) <= 1e-12:
-        return disp_stack
+        return None
 
     cutoff = med + thresh * spread
     keep_mask = scores <= cutoff
@@ -271,8 +294,76 @@ def _drop_tta_outlier_variants(disp_stack, thresh, min_keep=4):
         keep_mask[keep_idx] = True
 
     if bool(keep_mask.all()):
-        return disp_stack
-    return disp_stack[keep_mask]
+        return None
+    return keep_mask
+
+
+# A stacked merge holds every aligned TTA prediction twice (the list and the stack) and builds full-size
+# temporaries for outlier scoring and the merge. Copy's default request (4 crops x 8 mirror variants of
+# 6 x 128 x 384 x 384) needs 27 GiB at the stack alone, and one MPS reduction over it dispatches more than
+# 2**31 threads. Past this many stacked elements, devices other than CUDA score and merge in depth slabs of
+# at most this many elements instead, with the same per-voxel math (sums differ only in float order).
+TTA_SLAB_MERGE_ELEMENTS = 2**25
+
+
+def _tta_depth_slabs(n_variants, disp_shape, limit):
+    batch, channels, depth, height, width = disp_shape
+    per_plane = n_variants * batch * channels * height * width
+    step = max(1, int(limit) // max(1, per_plane))
+    return [(z, min(z + step, depth)) for z in range(0, depth, step)]
+
+
+def _tta_slab_stack(displacements, z0, z1, device):
+    return torch.stack([d[:, :, z0:z1].to(device) for d in displacements], dim=0)
+
+
+def _kept_tta_variants_in_slabs(displacements, slabs, device, thresh, min_keep):
+    """``_drop_tta_outlier_variants`` over depth slabs: scores still average each variant over the whole batch."""
+    if thresh is None or float(thresh) <= 0 or len(displacements) <= 2:
+        return displacements
+    sums = torch.zeros(len(displacements), dtype=torch.float64)
+    for z0, z1 in slabs:
+        l2 = _tta_variant_distances(_tta_slab_stack(displacements, z0, z1, device))
+        sums += l2.sum(dim=(1, 2, 3, 4)).cpu().double()
+    first = displacements[0]
+    count = first.numel() // int(first.shape[1])
+    keep_mask = _tta_outlier_keep_mask((sums / count).float(), float(thresh), min_keep)
+    if keep_mask is None:
+        return displacements
+    return [d for d, keep in zip(displacements, keep_mask.tolist()) if keep]
+
+
+def _merge_tta_in_slabs(displacements, slabs, device, merge_method, max_iters=8, eps=1e-6, tol=1e-4):
+    """``_merge_tta_displacements`` over depth slabs, written into one tensor beside the predictions."""
+    method = _validate_tta_merge_method(merge_method)
+    first = displacements[0]
+    out = torch.empty(first.shape, dtype=first.dtype, device=first.device)
+    if method != "vector_geomedian":
+        for z0, z1 in slabs:
+            merged = _merge_tta_displacements(_tta_slab_stack(displacements, z0, z1, device), method)
+            out[:, :, z0:z1] = merged.to(out.device)
+        return out
+
+    # Weiszfeld iterations stop on the mean step over every voxel, so each iteration visits all slabs.
+    estimates = []
+    for z0, z1 in slabs:
+        vec, _ = _flatten_tta_disp_vectors(_tta_slab_stack(displacements, z0, z1, device))
+        estimates.append(torch.median(vec.float(), dim=0).values.to(out.device))
+    n_locations = sum(int(x.shape[0]) for x in estimates)
+    for _ in range(int(max_iters)):
+        step_sum = 0.0
+        for i, (z0, z1) in enumerate(slabs):
+            vec, _ = _flatten_tta_disp_vectors(_tta_slab_stack(displacements, z0, z1, device))
+            x = estimates[i].to(device)
+            x_new = _weiszfeld_step(vec.float(), x, eps)
+            step_sum += float(torch.linalg.norm(x_new - x, dim=-1).sum().item())
+            estimates[i] = x_new.to(out.device)
+        if step_sum / n_locations < tol:
+            break
+    batch, channels, _, height, width = first.shape
+    for (z0, z1), x in zip(slabs, estimates):
+        out[:, :, z0:z1] = _unflatten_tta_disp_vectors(x, (batch, channels, z1 - z0, height, width), out.dtype)
+    return out
 
 
 def _transform_input_vector_channels(
@@ -313,7 +404,11 @@ def run_model_tta(
     profiler=None,
     input_vector_channel_starts=(),
 ):
-    """Run TTA on a batch, returning merged displacement."""
+    """Run TTA on a batch, returning merged displacement.
+
+    Requests whose stacked predictions pass ``TTA_SLAB_MERGE_ELEMENTS`` merge in depth slabs off CUDA; on MPS
+    their predictions and the merged displacement are kept on the CPU.
+    """
     if inputs.ndim != 5:
         raise RuntimeError(f"Expected inputs with shape [B, C, D, H, W], got {tuple(inputs.shape)}")
     _validate_tta_merge_method(merge_method)
@@ -332,6 +427,7 @@ def run_model_tta(
     tta_batch_size = min(tta_batch_size, n_tta)
 
     aligned_displacements = []
+    slab_merge = None
 
     for chunk_start in range(0, n_tta, tta_batch_size):
         with _profile_section(profiler, "iter_tta_build_variants"):
@@ -384,9 +480,25 @@ def run_model_tta(
                     disp = disp.permute(0, 1, 2 + inv_perm[0], 2 + inv_perm[1], 2 + inv_perm[2])
                     disp = _reorder_rotated_displacement_channels(disp, inv_perm)
 
+                if slab_merge is None:
+                    slab_merge = (
+                        inputs.device.type != "cuda"
+                        and n_tta * disp.numel() > TTA_SLAB_MERGE_ELEMENTS
+                    )
+                if slab_merge and disp.device.type == "mps":
+                    disp = disp.cpu()
                 aligned_displacements.append(disp)
+            del disp_all, disp
 
     with _profile_section(profiler, "iter_tta_merge"):
+        if slab_merge:
+            slabs = _tta_depth_slabs(
+                len(aligned_displacements), tuple(aligned_displacements[0].shape), TTA_SLAB_MERGE_ELEMENTS
+            )
+            kept = _kept_tta_variants_in_slabs(
+                aligned_displacements, slabs, inputs.device, outlier_drop_thresh, outlier_drop_min_keep
+            )
+            return _merge_tta_in_slabs(kept, slabs, inputs.device, merge_method)
         disp_stack = torch.stack(aligned_displacements, dim=0)
         disp_stack = _drop_tta_outlier_variants(
             disp_stack,
