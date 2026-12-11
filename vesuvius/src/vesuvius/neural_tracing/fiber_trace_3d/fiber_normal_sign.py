@@ -111,8 +111,9 @@ def prepare(config, *, graph=None, return_arrays=False, prior=None, signs=None):
     started = time.monotonic()
     db_path, prior_path = Path(config['database']), Path(config['priors'])
     filtering = bool(config.get('crossing_filter'))
-    signature = dict(version=6, database_sha256=store_digest(db_path), priors_sha256=sha256_file(prior_path),
-                     crossing_filter=list(config.get('crossing_filter_first_pass', CROSSING_FIRST_PASS)) if filtering else None)
+    signature = dict(version=7, database_sha256=store_digest(db_path), priors_sha256=sha256_file(prior_path),
+                     crossing_filter=list(config.get('crossing_filter_first_pass', CROSSING_FIRST_PASS)) if filtering else None,
+                     distance_override=sha256_file(Path(config['distance_override'])) if config.get('distance_override') else None)
     cache = Path(config.get('tensor_cache',Path(config.get('output_root','.'))/'tensors.npz'))
     stamp = cache.with_suffix('.json')
     if signs is not None and not return_arrays:
@@ -153,9 +154,11 @@ def prepare(config, *, graph=None, return_arrays=False, prior=None, signs=None):
     if not np.isfinite(dot).all() or np.any(abs(dot)>1.000001):
         raise ValueError('Invalid normal dot products')
     dot=np.clip(dot,-1,1)
-    # Measured winding distance per event (NaN when the extractor measured none);
-    # the solve can weight events by it and the strict metric selects on it.
-    distance=np.asarray(graph.distance[valid],dtype=np.float32)
+    # Winding distance per event (NaN when there is none): the measured one, or only a
+    # distance_override's (constraint_distances); the solve can weight events by it and the
+    # strict metric selects on it.
+    from .fiber_wgraph_geometry import constraint_distances
+    distance=np.asarray(constraint_distances(config,graph)[valid],dtype=np.float32)
     data=dict(ids=ids,lengths=graph.lengths.copy() if return_arrays else graph.lengths,
               prior=a,i=indices[:,0],j=indices[:,1],dot=dot,distance=distance,event_ids=event_ids)
     degree=np.bincount(indices.ravel(),minlength=len(ids))

@@ -104,6 +104,7 @@ The store chain is `import → extract → hvb → sign → winding → uv`. `wi
 | `fixed_object.windings` | path, optional | A previous solve's windings JSON (`ids`, `selected_winding`, `component`). Each of its components with two or more fibers in this store is contracted into one node, so the solve may move the group but never its members against each other. |
 | `weights.sign` | `>= 0`, default profile 3 | One-sided sign constraints: every signed perpendicular crossing states on its own that the V fiber lies outside the H fiber there, or inside, which bounds the pair's H->V step from one side (the bound an enclosure needs from both). It costs only when the solve breaks it, needs no winding separation, and is scaled by the crossing's evidence like the equations. Both backends take it (IRLS as a one-sided term, LEMON as a one-directional arc). |
 | `weights.manual` | `>= 0`, default 0 | The scaffold's `fiber_branch` links read from the resolved geometry store. Ordinary links assert the same winding at their anchors; adjacent links assert the V fiber one winding inside the H fiber (`W_V = W_H - 1`, from the stored tags only). Same-family adjacent links, links to disabled fibers and links outside the selected approval states are skipped and counted. |
+| `distance_override` | path, optional | An `.npz` with `row` (rows of the constraint graph) and `distance` (turns) that replace the measured winding distances completely, e.g. a classifier's; see [Distances: measured or classifier, never both](#distances-measured-or-classifier-never-both). The sign stage takes the same setting. |
 | `scaffold_reference` | object | A separately solved scaffold takes part as one fixed object, without a union graph: `constraints` is the cross-constraint dump `vc_scaffold_solve` writes for `field_comparison` (with its `.json`), `windings` that run's `windings_output`. Only the scaffold's largest component is used. Each cross crossing ties its volume fiber to one extra node at the scaffold fiber's own winding, as an equation or a one-sided sign constraint, re-weighted with this stage's `weights` (`file_weights` states the weights the dump was written with, default perpendicular 1, sign 100). The volume fibers connected to it are numbered in the scaffold's own windings. `pieces` (optional) lets the scaffold float in pieces, each one node of the solve, rigid in itself and placed by its own cross constraints: a windings JSON of the same fibers whose `component` groups them (the scaffold solved on its links alone: each link region one piece, every other fiber its own), or `"fibers"` for every scaffold fiber as an ordinary fiber. The largest piece is the origin of the numbering; `scaffold_windings.json` in the work directory states where the solve put each piece. Not together with `fixed_object`. |
 | `surfaces` | object | Stored surfaces (tifxyz patches) as winding nodes after the fibers ([Surfaces as winding objects](#surfaces-as-winding-objects)). `contacts` names the output of `vc_fiber_surface_contacts`; `weights.contact` (default 1) is the weight of one fiber/surface pair, `weights.overlap` (default 1) of one pair of overlapping surfaces. |
 | `manual_links.approval_states` | list, default `["approved"]` | Approval states of links to use. |
@@ -117,6 +118,26 @@ The store chain is `import → extract → hvb → sign → winding → uv`. `wi
 The scaffold solve (`vc_scaffold_solve`, volume-cartographer `docs/fiber_map_scaffold_solve.md`) builds its constraints from the same native function (`windingEventConstraints` in vc_object_store `geometry/FiberWindingGraph.hpp`): the per-crossing weight, the equation arcs, the enclosure bound and the sign constraint mean the same in both. Its defaults are perpendicular 1, sign 3, parallel and enclosure 0, with the same crossing evidence (power 2, inverse-square damping) and crossing filter on.
 
 Extraction with `winding_distances: false` (no winding manifest, see [fiber workflows](fiber_workflows.md)) yields measurements without distances: they contribute no parallel/perpendicular arcs (counted as `without_distance`) but still witness enclosures and feed the sign stage, where an unmeasured distance counts as within one winding.
+
+### Distances: measured or classifier, never both
+
+A solve takes its winding distances from exactly one source: the measured (lasagna) separations of the extraction,
+or a winding classifier's. Every stage and input that uses a distance follows the same rule.
+
+- `distance_override` (sign and winding stages; `constraints.distance_override` and
+  `field_comparison.distance_override` in `vc_scaffold_solve`) replaces the measured distances completely: a
+  crossing it does not name, or names with NaN, keeps no distance. It still gives its sign constraint, and its
+  weight is not damped by a distance (`inverse_square` damps only crossings that have one). There is no fallback
+  to the measured distance.
+- A classifier states a distance for the classes that fix one: perpendicular direct 0.5 turns and one over 1.5;
+  parallel same 0 and one over 1. A crossing classed "farther" gets no distance (NaN): its sign constraint only.
+  Crossings the classifier does not classify (anchors too close) get none either.
+- The crossings a classifier reads are chosen and ordered without measured distances
+  (`fiber_winding_labels --order sign`, `crossing_events(measured=False)`): every crossing of the kind that the
+  crossing filter keeps, inner fiber first by the signed normals.
+- A classifier solve overrides every distance it uses: perpendicular and parallel crossings of the traced
+  volume, the scaffold's own crossings, and the scaffold x traced crossings of the field comparison. The signs
+  that order crossings and weight evidence come from a sign stage run with the same distances.
 
 ### Surfaces as winding objects
 

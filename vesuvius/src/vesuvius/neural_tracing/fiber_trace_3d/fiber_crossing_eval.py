@@ -28,12 +28,16 @@ DISTANCE_CUTS = (0, 1, 2)
 
 
 def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=32, crossing_filter=False,
-                    parallel=False):
+                    parallel=False, measured=True):
     """Every perpendicular crossing (or with `parallel` every parallel constraint) within `distance_cut`
     windings (None: all), as measured.
 
     `crossing_filter` drops what the solve's crossing filter drops (the
     extraction's crossing findings, as ``crossing_filter: true`` applies them).
+    Without `measured` the crossings are chosen without their measured
+    distances: every crossing of the kind, each with a placeholder distance of
+    0 (``distance`` then states nothing), for listing crossings a classifier
+    gives the distances of.
     Per crossing also: the constraint row of ``graph`` it came from, the
     whole-fiber transport of the a->b step in that row's order (graph.i ->
     graph.j), so the step a solve realized there is ``w_j - w_i - transport``,
@@ -47,11 +51,11 @@ def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=3
         pinned = source.source
     graph, paths, ids, family, normal_sign, _ = adapter._read_winding_inputs(
         config, pinned, adapter._input_lineage(config, settings=settings), stage='winding', modes=settings)
-    distance = np.asarray(graph.distance, float)
-    measured = (np.asarray(graph.parallel) == parallel) & np.isfinite(distance)
+    distance = np.asarray(graph.distance, float) if measured else np.zeros(len(graph.distance))
+    chosen = (np.asarray(graph.parallel) == parallel) & np.isfinite(distance)
     if distance_cut is not None:
-        measured &= np.abs(np.round(distance)) <= distance_cut
-    keep = np.flatnonzero(measured)
+        chosen &= np.abs(np.round(distance)) <= distance_cut
+    keep = np.flatnonzero(chosen)
     findings = {}
     if crossing_filter:
         if not graph.has_crossing_findings:

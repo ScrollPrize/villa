@@ -82,6 +82,23 @@ def winding_settings(config):
 SCAFFOLD_REFERENCE_KINDS=dict(perpendicular=1,parallel=2,sign_at_least=4,sign_at_most=5)
 
 
+def constraint_distances(config,graph,counts=None):
+    """The winding distance per constraint-graph row the stage uses: the measured one, or with
+    ``distance_override`` (an .npz of ``row`` and ``distance`` in turns, e.g. a classifier's) only the
+    overriding ones. A row the override does not name, or names with NaN (a classifier's "farther":
+    its sign only), keeps no distance, so a stage never mixes two sources of distances. Shared by the
+    sign and winding stages."""
+    if not config.get('distance_override'):return graph.distance
+    override=np.load(config['distance_override'])
+    rows=np.asarray(override['row'],np.int64);values=np.asarray(override['distance'],np.float64)
+    if len(rows)!=len(values) or (len(rows) and (rows.min()<0 or rows.max()>=len(graph.distance))):
+        raise ValueError('distance_override rows must index the constraint graph')
+    if (np.isinf(values)|(values<0)).any():raise ValueError('distance_override distances must be NaN or finite and >= 0')
+    distance=np.full(len(graph.distance),np.nan);distance[rows]=values
+    if counts is not None:counts['distance_override']=dict(rows=int(len(rows)),with_distance=int(np.isfinite(values).sum()))
+    return distance
+
+
 def scaffold_reference_settings(config):
     """``scaffold_reference``: a separately solved scaffold that takes part as one fixed object, through
     the crossings between its fibers and the volume's (no union graph).
@@ -448,19 +465,10 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
     equals the target, +1 that it is at least the target, -1 at most (the one-sided sign
     constraints).
 
-    ``distance_override`` (optional): an .npz with ``row`` (rows of the constraint graph) and
-    ``distance`` (turns) that replace those rows' measured winding distances, e.g. a classifier's."""
+    ``distance_override`` (optional): the distances of ``constraint_distances``."""
     from .fiber_packed_priors import _geometry
     weights=settings['weights'];parts=[];counts={}
-    distance=None if graph is None else graph.distance  # no graph: manual links alone
-    if config.get('distance_override'):
-        override=np.load(config['distance_override'])
-        rows=np.asarray(override['row'],np.int64);values=np.asarray(override['distance'],np.float64)
-        if len(rows)!=len(values) or (len(rows) and (rows.min()<0 or rows.max()>=len(distance))):
-            raise ValueError('distance_override rows must index the constraint graph')
-        if not np.isfinite(values).all() or (values<0).any():raise ValueError('distance_override distances must be finite and >= 0')
-        distance=np.array(distance,np.float64,copy=True);distance[rows]=values
-        counts['distance_override']=int(len(rows))
+    distance=None if graph is None else constraint_distances(config,graph,counts)  # no graph: manual links alone
     def part(a,b,target,weight,side=None):
         a=np.asarray(a,np.int64)
         parts.append(dict(a=a,b=np.asarray(b,np.int64),target=np.asarray(target,np.int64),weight=np.asarray(weight,np.float64),

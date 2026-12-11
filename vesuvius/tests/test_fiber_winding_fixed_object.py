@@ -130,3 +130,19 @@ def test_scaffold_reference_states_cross_constraints_against_one_extra_node(tmp_
     assert report['piece'] == [1, 0, 0] and list(arcs['a']) == [3, 2, 2] and list(arcs['b']) == [1, 0, 1]
     with pytest.raises(ValueError, match='use one'):
         scaffold_reference_settings(dict(scaffold_reference=dict(constraints='a', windings='b'), fixed_object=dict(windings='c')))
+
+
+def test_a_distance_override_replaces_every_measured_distance(tmp_path):
+    # Rows it names take its distance (NaN: none, a classifier's "farther"); rows it does not name keep none.
+    from types import SimpleNamespace
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_geometry import constraint_distances
+    graph = SimpleNamespace(distance=np.array([0.4, 1.2, 2.6, 3.1]))
+    assert constraint_distances({}, graph) is graph.distance
+    np.savez(tmp_path / 'o.npz', row=np.array([0, 2]), distance=np.array([1.5, np.nan]))
+    counts = {}
+    got = constraint_distances(dict(distance_override=str(tmp_path / 'o.npz')), graph, counts)
+    assert got[0] == 1.5 and np.isnan(got[1]) and np.isnan(got[2]) and np.isnan(got[3])
+    assert counts['distance_override'] == dict(rows=2, with_distance=1)
+    np.savez(tmp_path / 'bad.npz', row=np.array([1]), distance=np.array([-1.0]))
+    with pytest.raises(ValueError, match='NaN or finite'):
+        constraint_distances(dict(distance_override=str(tmp_path / 'bad.npz')), graph)
