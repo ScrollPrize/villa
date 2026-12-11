@@ -66,7 +66,8 @@ def split(path, labels, heads, pools):
 def trained_heads(saved, device):
     """The pools a ``heads.pt`` was trained on and its per-head models (eval, on `device`), by head name."""
     s = saved['settings']
-    used = saved['pools'] or list(np.load(Path(s['features']) / 'test.npz')['pools'])
+    features = s['features'][0] if isinstance(s['features'], list) else s['features']  # re-saved weights list them
+    used = saved['pools'] or list(np.load(Path(features) / 'test.npz')['pools'])
     state = next(iter(saved['heads'].values()))
     embed = int(state['0.weight'].shape[0]) // len(used) if s.get('model', 'mlp') == 'mlp' else int(state['norm.weight'].shape[0])
     models = {}

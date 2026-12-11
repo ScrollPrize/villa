@@ -49,7 +49,8 @@ class Classifier:
             if tuple(saved['classes']) != tuple(classes):
                 raise SystemExit(f'{run}: classes {saved["classes"]} differ from the crossings\' {classes}')
             self.masks, self.models = trained_heads(saved, device)
-            features = json.loads((Path(saved['settings']['features']) / 'settings.json').read_text())
+            stated = saved['settings']['features']  # re-saved weights list their feature directories
+            features = json.loads((Path(stated[0] if isinstance(stated, list) else stated) / 'settings.json').read_text())
             self.kind, self.window, self.embedding = 'pools', features['window'], features['embedding']
         else:
             from dinovol_2.winding.train_stream import trained_model
