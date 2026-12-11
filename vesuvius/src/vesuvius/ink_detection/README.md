@@ -33,6 +33,11 @@ Runtime code is layout-agnostic: JSON supplies the segment and volume paths,
 and label assets are discovered beside each segment. Sampling identifiers are
 free strings and do not encode paths.
 
+When a segment directory holds its own `<segment>.zarr` surface, training
+refuses label zarrs whose level-0 height and width differ from that surface.
+A segment whose surface is a remote or separately configured volume is not
+checked, so confirm its label grid with `preprocessing/validate_segments.py`.
+
 Paste volume paths in their correct local, `s3://`, or `https://` form; the
 package does not rewrite URLs. The optional compressed-chunk disk cache requires
 Zarr 3; uncached reads support Zarr 2.18.7 and Zarr 3. Its budget is per volume:
