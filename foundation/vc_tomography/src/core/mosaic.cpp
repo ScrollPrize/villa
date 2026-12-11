@@ -18,7 +18,6 @@
 #include <thread>
 
 #include "common/interp_core.hpp"
-#include "core/parallel_rebin.hpp"
 #include "io/json.hpp"
 #include "io/source.hpp"
 #include "vc_tomography/accumulate.hpp"
@@ -105,76 +104,6 @@ const Json& member(const Json& j, const char* key) {
 }
 
 }  // namespace
-
-// Periodic bracketing shared by native FBP and mosaic angular rebinning.
-static std::vector<int> angular_lookup(std::vector<CanvasView>& views, int turn) {
-    std::sort(views.begin() + 1, views.end() - 1, [](CanvasView a, CanvasView b) {
-        return a.bin < b.bin || (a.bin == b.bin && a.row < b.row);
-    });
-    views.front() = {views[turn].bin - turn, views[turn].row};
-    views.back() = {views[1].bin + turn, views[1].row};
-    std::vector<int> lower(turn);
-    int k = 0;
-    for (int r = 0; r < turn; ++r) {
-        while (views[k + 1].bin <= r) ++k;
-        lower[r] = k;
-    }
-    return lower;
-}
-
-struct ParallelRebin::Impl {
-    explicit Impl(Device d) : device(d), views(d), lower(d), fan(d) {}
-    Device device;
-    Array<CanvasView> views;
-    Array<int> lower;
-    Array<double> fan;
-};
-
-ParallelRebin::ParallelRebin(Device d) : impl_(std::make_unique<Impl>(d)) {}
-ParallelRebin::~ParallelRebin() = default;
-
-void ParallelRebin::apply(float* signal, float* weight, float* second_weight, float* scratch, int turn, int rows,
-                          int cols, const float* angles, double phase, const BackprojectParams& camera) {
-    const double step = -2 * M_PI / turn;
-    const auto wrap = [turn](double n) {
-        n = std::fmod(n, static_cast<double>(turn));
-        if (n < 0) n += turn;
-        return n < turn ? n : 0.;
-    };
-    const std::size_t count = static_cast<std::size_t>(turn) * cols;
-    auto& p = *impl_;
-    std::vector<CanvasView> views(turn + 2);
-    std::vector<double> fan(cols);
-    for (int first = 0; first < rows; first += turn) {
-        if (first == 0 || (camera.fan_group_rows && first % camera.fan_group_rows == 0)) {
-            const float* local = camera.fan + (camera.fan_group_rows ? std::size_t(first / camera.fan_group_rows) * cols : 0);
-            for (int c = 0; c < cols; ++c) fan[c] = wrap(local[c] / step);
-            p.fan.put(fan.data(), cols);
-        }
-        for (int r = 0; r < turn; ++r) views[r + 1] = {wrap((angles[first + r] - phase) / step), r};
-        const auto lower = angular_lookup(views, turn);
-        p.views.put(views.data(), views.size());
-        p.lower.put(lower.data(), turn);
-        const CanvasRebin grid{p.views.data(), p.lower.data(), p.fan.data(), nullptr};
-        const auto gather = [&](float* s, float* w) {
-            float* dst = s ? scratch : nullptr;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-            if (p.device == Device::CUDA) {
-                cuda::rebin_tile_rows(grid, s, w, nullptr, turn, cols, cols, dst, scratch + count);
-                if (s) VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(s, dst, count * sizeof(float), cudaMemcpyDeviceToDevice));
-                VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(w, scratch + count, count * sizeof(float), cudaMemcpyDeviceToDevice));
-                return;
-            }
-#endif
-            cpu::rebin_tile_rows(grid, s, w, nullptr, turn, cols, cols, dst, scratch + count);
-            if (s) std::copy_n(dst, count, s);
-            std::copy_n(scratch + count, count, w);
-        };
-        const std::size_t base = static_cast<std::size_t>(first) * cols;
-        gather(signal + base, weight + base);
-        if (second_weight) gather(nullptr, second_weight + base);
-    }
-}
 
 // ---------------------------------------------------------------- the canvas
 
@@ -365,7 +294,17 @@ CanvasRebin MosaicCanvas::Impl::plan_rebin(const CanvasTile& t, const float* ang
         views[r + 1] = {bin, r};
         slice.spread = std::max(slice.spread, std::fabs(std::remainder(bin - (native ? bin_of(slice.mean_angles[r], r) : r), static_cast<double>(NG))));
     }
-    const auto lower = angular_lookup(views, NG);
+    std::sort(views.begin() + 1, views.end() - 1, [](CanvasView a, CanvasView b) {
+        return a.bin < b.bin || (a.bin == b.bin && a.row < b.row);
+    });
+    views.front() = {views[NG].bin - NG, views[NG].row};
+    views.back() = {views[1].bin + NG, views[1].row};
+    std::vector<int> lower(NG);
+    int k = 0;
+    for (int r = 0; r < NG; ++r) {
+        while (views[k + 1].bin <= r) ++k;
+        lower[r] = k;
+    }
     CanvasRebin grid{};
     const bool gather = cfg.rebin_kernel != "two_pass";
     if (gather || !t.fan.empty()) {
@@ -1175,30 +1114,16 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     I.canvas = std::make_unique<MosaicCanvas>(c, std::move(on_canvas));
     I.collector->canvas = I.canvas.get();
     for (const Impl::Tile& t : I.tiles) I.listing.push_back(t.pub);
-    // Size the per-batch slice count from available device VRAM and host RAM so multi-slice chunks
-    // amortize filter margins without OOMing either GPU or host memory.
+    // Size the per-batch slice count so multi-slice chunks amortize filter margins without taking all of either
+    // memory. The host's batch budget is min(16 GiB, MemAvailable / 3) (or VC_TOMOGRAPHY_MOSAIC_BATCH_BYTES). A
+    // discrete GPU's batch uses at most half its free memory. A GPU that allocates from system RAM (integrated, e.g.
+    // GB10) has no memory of its own: its working set is taken from the host's budget with the host arrays, and its
+    // reported free memory (which counts the page cache as used) is not consulted.
     {
         const std::size_t size = static_cast<std::size_t>(I.canvas->size());
         const std::size_t ng = static_cast<std::size_t>(I.n_angles);
         const std::size_t sino_bytes = sizeof(float) * ng * size;
         const std::size_t gpu_per_slice = 2 * sino_bytes;  // G + W accumulators
-        std::size_t gpu_limit = 64;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (I.options.device == Device::CUDA) {
-            std::size_t free_vram = 0, total_vram = 0;
-            if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > 0) {
-                const RampGeometry rg = ramp_geometry(static_cast<int>(size), I.n_angles, static_cast<float>(I.canvas->half()), 1, false, measured_angles);
-                const std::size_t pad_bytes = sizeof(float) * ng * static_cast<std::size_t>(rg.npad);
-                const std::size_t up_bytes = sino_bytes * static_cast<std::size_t>(std::max(1, c.bp_oversample));
-                const std::size_t img_bytes = sizeof(float) * size * size;
-                std::size_t fixed_vram = pad_bytes + sino_bytes + up_bytes + img_bytes;
-                if (I.canvas->exposure_weighted()) fixed_vram += 2 * sino_bytes + img_bytes / 2;
-                const std::size_t headroom = std::min<std::size_t>(std::size_t{4} << 30, free_vram / 4);
-                const std::size_t avail = free_vram > fixed_vram + headroom ? free_vram - fixed_vram - headroom : 0;
-                gpu_limit = std::max<std::size_t>(1, avail / std::max<std::size_t>(1, gpu_per_slice));
-            }
-        }
-#endif
         std::size_t host_budget = std::size_t{8} << 30;
         if (const char* env = std::getenv("VC_TOMOGRAPHY_MOSAIC_BATCH_BYTES"); env && *env) {
             char* end = nullptr;
@@ -1220,8 +1145,33 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         const std::size_t kept_arrays = I.canvas->exposure_weighted() ? 2
             : ((!I.options.rebin_angles || (I.options.levels && I.tiles.size() > 1)) ? 1 : 0);
         std::size_t host_per_slice = kept_arrays * sizeof(float) * ng * I.tiles.size() * static_cast<std::size_t>(shift_row_stride(I.cols));
+        std::size_t host_fixed = 0;
+        std::size_t gpu_limit = 64;
         if (I.options.device == Device::CPU) host_per_slice += gpu_per_slice;
-        const std::size_t host_limit = host_per_slice ? std::max<std::size_t>(1, host_budget / host_per_slice) : 64;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+        if (I.options.device == Device::CUDA) {
+            const RampGeometry rg = ramp_geometry(static_cast<int>(size), I.n_angles, static_cast<float>(I.canvas->half()), 1, false, measured_angles);
+            const std::size_t pad_bytes = sizeof(float) * ng * static_cast<std::size_t>(rg.npad);
+            const std::size_t up_bytes = sino_bytes * static_cast<std::size_t>(std::max(1, c.bp_oversample));
+            const std::size_t img_bytes = sizeof(float) * size * size;
+            std::size_t fixed_vram = pad_bytes + sino_bytes + up_bytes + img_bytes;
+            if (I.canvas->exposure_weighted()) fixed_vram += 2 * sino_bytes + img_bytes / 2;
+            int dev = 0, integrated = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && integrated) {
+                host_per_slice += gpu_per_slice;
+                host_fixed = fixed_vram;
+            } else {
+                std::size_t free_vram = 0, total_vram = 0;
+                if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > 0) {
+                    const std::size_t half = free_vram / 2;
+                    const std::size_t avail = half > fixed_vram ? half - fixed_vram : 0;
+                    gpu_limit = std::max<std::size_t>(1, avail / std::max<std::size_t>(1, gpu_per_slice));
+                }
+            }
+        }
+#endif
+        const std::size_t host_avail = host_budget > host_fixed ? host_budget - host_fixed : 0;
+        const std::size_t host_limit = host_per_slice ? std::max<std::size_t>(1, host_avail / host_per_slice) : 64;
         I.max_chunk_slices = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>({gpu_limit, host_limit, 64})));
     }
 }

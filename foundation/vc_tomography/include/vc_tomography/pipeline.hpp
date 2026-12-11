@@ -77,9 +77,9 @@ struct ReconConfig {
     // or a turn at rest and the helix) are not averaged at their mean angle but each filtered and backprojected at
     // its own, with its share of the weight (sino.hpp rebalance_turns). They differ in angle by the turn's excess
     // over a whole number of steps and, with a rolling shutter, by the rows between them. The sinogram then has as
-    // many rows as the chunk's measured views require. Scans with differing angles have separate rows,
-    // with overlap weights shared across scans. The physical span is limited to 16 turns per chunk.
-    // It needs the exact backprojector (fbp, bands): the others use nearest. The exposure arc is not deconvolved with it.
+    // many rows as bins the chunk's projections span (at most 16 turns), and gridding, filters and backprojection
+    // cost in proportion. It needs the exact backprojector (fbp, bands): the others use nearest. The exposure arc
+    // (exposure_arc below) is not deconvolved with it.
     std::string angle_interp = "nearest";
     // continuous rotation: fraction of the angular step between projections swept during one exposure (0: none, or
     // step scans). > 0: that box blur along the angle is deconvolved in every sinogram (sino.hpp angular_fir).
@@ -99,9 +99,12 @@ struct ReconConfig {
     bool rolling_shutter_from_middle = false;
     // The beam's divergence (a source at a finite distance) [rad per detector column, signed]: the ray a scan records
     // at its column c is the parallel beam's at the projection's angle + fan_per_column x (c - the middle column).
-    // Native FBP, including bands and divergence-aware iterative starts, gathers each column onto uniform
-    // parallel directions before redundancy weighting and ramp filtering. Independent view groups retain
-    // their own detector fan. Angularly merged rows use the column-weighted mean fan. This models in-plane divergence. 0: a parallel beam. Not with ghbp (its own: axis_source_meters), the whole-slice methods or the legacy
+    // Two things follow, both taken by the exact backprojector (fbp, bands) as one table of the merged columns
+    // (BackprojectParams::fan): a scan that stands elsewhere across the beam sees the sample turned by the fan of
+    // the columns between, and within a frame a point nearer the source is recorded further from the axis. Where
+    // scans share a merged column (the blend between two columns of a grid) the table holds the mean of their
+    // fans by their weights. The filter stays the parallel beam's; the divergence along the axis (rows) is not
+    // taken. 0: a parallel beam. Not with ghbp (its own: axis_source_meters), the whole-slice methods or the legacy
     // reference mode: SliceReconstructor::fan_per_column() tells what is in use.
     double fan_per_column = 0;
     // Split reconstructions: with angle_subsets > 1 only subset number angle_subset of that many interleaved subsets
@@ -174,7 +177,7 @@ struct ReconConfig {
 struct ChunkDebug {
     bool keep = false;
     // n_rows: the rows of the chunk's sinogram: n_grid, or with a row per view (angle_interp "views") the bins its
-    // projections require, at least n_grid (row r belongs to grid bin (first_bin + r) modulo n_grid; angles gives the direction used for backprojection)
+    // projections span, at least n_grid (row r: bin first_bin + r, at the grid angle of that bin modulo n_grid)
     int n_rows = 0;
     long first_bin = 0;
     std::vector<float> sino;      // (n_rows, DY, NX) -log sinogram before rebalance

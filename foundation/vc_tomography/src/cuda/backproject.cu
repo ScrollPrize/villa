@@ -110,7 +110,7 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
                                    float* __restrict__ slice, int n_angles, int n_det, int ny, int nx,
                                    float scale, float c, int x0, int y0, bool clip,
                                    float r2, float us, const int32_t* __restrict__ tiles, int ntx, int tx0, int ty0,
-                                   const float* __restrict__ fan, int n_fan, int group_rows, int G, int W) {
+                                   const float* __restrict__ fan, int n_fan, int G, int W) {
     constexpr bool poly = K == interp_core::BSpline3;
     constexpr int E = poly ? 4 : 1;     // floats staged per bin
     // (2, G) AngleHead; a fan: (2, G) FanHead, (G, kFanBins) the fan's windows; (G, W) the rows' windows
@@ -191,8 +191,7 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
                 const int k = i / kFanBins;
                 if (s_head[cur + k].first == kNoWindow) continue;
                 const int col = s_fhead[cur + k].col0 + (i - k * kFanBins);
-                const size_t base = group_rows ? static_cast<size_t>((a0 + k) / group_rows) * n_fan : 0;
-                s_fwin[i] = fan[base + min(max(col, 0), n_fan - 1)] * us;
+                s_fwin[i] = fan[col < 0 ? 0 : (col >= n_fan ? n_fan - 1 : col)] * us;
             }
         }
         __syncthreads();
@@ -277,8 +276,8 @@ void backproject(const float* sino, const float* angles_host, float* slice, int 
     thread_local ThreadScratch scratch(d_cs, d_tiles, d_fan);
     if (p.fan && p.n_fan < 1) throw Error("backproject: a fan without columns");
     if (p.fan) {
-        d_fan.ensure(p.fan_values(n_angles));
-        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_fan.data(), p.fan, p.fan_values(n_angles) * sizeof(float), cudaMemcpyHostToDevice, s));
+        d_fan.ensure(static_cast<size_t>(p.n_fan));
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_fan.data(), p.fan, p.n_fan * sizeof(float), cudaMemcpyHostToDevice, s));
     }
     const BackprojectTiles all(ny, nx, p.x0, p.y0);
     const int ntx = all.ntx, nty = all.nty;
@@ -301,7 +300,7 @@ void backproject(const float* sino, const float* angles_host, float* slice, int 
     double far = 0, fan_max = 0;
     for (int q = 0; q < 4; ++q)
         far = std::max(far, std::hypot(static_cast<double>((all.tx0 + (q & 1 ? ntx : 0)) * kSide) - c, static_cast<double>((all.ty0 + (q & 2 ? nty : 0)) * kSide) - c));
-    for (size_t i = 0; i < (p.fan ? p.fan_values(n_angles) : 0); ++i) fan_max = std::max(fan_max, std::fabs(static_cast<double>(p.fan[i])));
+    for (int i = 0; i < (p.fan ? p.n_fan : 0); ++i) fan_max = std::max(fan_max, std::fabs(static_cast<double>(p.fan[i])));
     const double reach = (far + std::fabs(static_cast<double>(p.rot_center)) + fan_max * far) * p.u_scale;
     const float guard = static_cast<float>(fan_max * far * p.u_scale + 16 * 1.2e-7 * reach + 0.01);
     if (!(p.u_scale > 0.f) || !std::isfinite(guard)) throw Error("backproject: a row scale that is not positive, or a fan that is not finite");
@@ -318,7 +317,7 @@ void backproject(const float* sino, const float* angles_host, float* slice, int 
                               static_cast<size_t>(G) * (per_angle - kHeadBytes<FAN>); \
         backproject_kernel<K, FAN><<<grid, block, shared, s>>>(sino, d_cs.data(), slice, n_angles, n_det, ny, nx, \
                                            p.scale, c, p.x0, p.y0, p.clip_outer_circle, r * r, p.u_scale, \
-                                           tiles, ntx, all.tx0, all.ty0, p.fan ? d_fan.data() : nullptr, p.n_fan, p.fan_group_rows, G, W); \
+                                           tiles, ntx, all.tx0, all.ty0, p.fan ? d_fan.data() : nullptr, p.n_fan, G, W); \
     } while (0)
 #define VC_TOMOGRAPHY_BP(K) \
     do { \

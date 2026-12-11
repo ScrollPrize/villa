@@ -125,7 +125,9 @@ def test_subsets_sample_the_same_calibrated_height(tmp_path, device, sense):
     raw = np.broadcast_to(signal[:, :, None], (len(frames), 32, 24))
     scan = raw_scan(tmp_path / "ramp.h5", raw, frames * 360. / 32, travel * .01,
                     row_offset=(-(sense + 1) * travel).tolist())
-    target = -sense * 40
+    # The doable heights are bounded by the recorded travel (not the calibrated row offsets), so slice numbering does
+    # not move with the calibration; with sense 1 the calibrated motion runs against the travel and only 0..23 are doable.
+    target = 40 if sense < 0 else 12
     for subset in range(4):
         r = recon(scan, device, n_grid=0, backprojector="fbp", angle_subsets=4, angle_subset=subset, z_interp="linear")
         lo, hi = r.info["doable"]

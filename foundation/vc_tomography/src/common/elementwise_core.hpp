@@ -42,10 +42,6 @@ struct AddInto {            // r += a
     float* r; const float* a;
     HR_HD void operator()(std::size_t i) const { r[i] = hd::add(r[i], a[i]); }
 };
-struct FillUnweighted {  // neighbouring detector data used only as filter context
-    float* r; const float *w, *context;
-    HR_HD void operator()(std::size_t i) const { if (w[i] == 0.f) r[i] = context[i]; }
-};
 struct Divide {             // r /= rw where rw > 0, else 0
     float* r; const float* rw;
     HR_HD void operator()(std::size_t i) const { r[i] = rw[i] > 0 ? hd::div(r[i], rw[i]) : 0.f; }

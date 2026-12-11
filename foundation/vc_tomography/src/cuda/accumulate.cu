@@ -95,14 +95,14 @@ __global__ void lum_sums_kernel(const float* R, const float* RW, int L, int H, i
 }
 
 __global__ void lum_apply_kernel(float* R, const float* RW, const float* Wp, const float* Aha, const float* Bha,
-                                 const float* Atot, const float* Btot, int LH, int NX, float rep, bool require_pair) {
+                                 const float* Atot, const float* Btot, int LH, int NX, float rep) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int q = blockIdx.y + 65535 * blockIdx.z;  // rows of (L * H) may exceed gridDim.y's limit
     if (x >= NX || q >= LH) return;
-    const float d = luminosity_diff(Aha[q], Bha[q], Atot[q], Btot[q], require_pair);
+    const float d = luminosity_diff(Aha[q], Bha[q], Atot[q], Btot[q]);
     const float dfin = __fdiv_rn(__fmul_rn(d, __fadd_rn(rep, 100.0f)), 200.0f);
     const size_t o = static_cast<size_t>(q) * NX + x;
-    R[o] = __fadd_rn(R[o], __fsub_rn(__fmul_rn(d, Wp ? Wp[o] : 0.f), __fmul_rn(dfin, RW[o])));
+    R[o] = __fadd_rn(R[o], __fsub_rn(__fmul_rn(d, Wp[o]), __fmul_rn(dfin, RW[o])));
 }
 
 __global__ void mend_kernel(float* R, const float* RW, int LH, int NX, float thr, int x0, int x1) {
@@ -263,15 +263,14 @@ void luminosity_sums(const float* R, const float* RW, int L, int H, int NX, int 
 }
 
 void luminosity_apply(float* R, const float* RW, const float* W_prev, const float* A_ha, const float* B_ha,
-                      const float* A_tot, const float* B_tot, int L, int H, int NX, float rep, void* stream, bool require_pair) {
+                      const float* A_tot, const float* B_tot, int L, int H, int NX, float rep, void* stream) {
     const int LH = L * H;
     dim3 grid((NX + 255) / 256, std::min(LH, 65535), (LH + 65534) / 65535);
-    lum_apply_kernel<<<grid, 256, 0, as_stream(stream)>>>(R, RW, W_prev, A_ha, B_ha, A_tot, B_tot, L * H, NX, rep, require_pair);
+    lum_apply_kernel<<<grid, 256, 0, as_stream(stream)>>>(R, RW, W_prev, A_ha, B_ha, A_tot, B_tot, L * H, NX, rep);
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
 }
 
 void add_into(float* R, const float* A, std::size_t n, void* stream) { each(n, elementwise::AddInto{R, A}, as_stream(stream)); }
-void fill_unweighted(float* R, const float* W, const float* context, std::size_t n, void* stream) { each(n, elementwise::FillUnweighted{R, W, context}, as_stream(stream)); }
 void divide(float* R, const float* RW, std::size_t n, void* stream) { each(n, elementwise::Divide{R, RW}, as_stream(stream)); }
 
 void mend_null_weights(float* R, const float* RW, int L, int H, int NX, float thr, int x0, int x1, void* stream) {

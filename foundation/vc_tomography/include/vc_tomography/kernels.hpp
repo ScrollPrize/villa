@@ -88,12 +88,6 @@ struct BackprojectParams {
     // is left out, as is the fan's square. (n_fan) host; null: a parallel beam.
     const float* fan = nullptr;
     int n_fan = 0;
-    // Successive groups of this many angular rows use successive n_fan-column tables.
-    // Zero selects the same table for every row.
-    int fan_group_rows = 0;
-    std::size_t fan_values(int angles) const {
-        return static_cast<std::size_t>(n_fan) * (fan_group_rows > 0 && angles > 0 ? 1 + (angles - 1) / fan_group_rows : 1);
-    }
 };
 // interpolation name <-> BackprojectParams::interp
 int interp_from_name(const std::string& name);

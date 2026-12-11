@@ -227,9 +227,9 @@ changed with `--set paganin.delta_beta=500`.
 | `geometry` | `geometry.json` in the cache | the geometry calibration file to use |
 | `row_time_us` | measured | the camera's row time, used only when the geometry calibration is made |
 | `sld` | none | correction for the scintillator's long-range glare, e.g. `fraction=0.43,length=170,outside=lit`, or `json=FILE` for a BM18 calibration file. The values must be measured for the detector (`evaluation/calibrate_sld.py`). |
-| `beam_divergence` | `true` | With a calibrated source distance, native FBP interpolates each column onto parallel-ray angles before opposite-view weighting and ramp filtering |
+| `beam_divergence` | `true` | FBP follows the beam's divergence within the slice, when the calibration knows the source distance |
 | `sharpness_weighting` | `auto` | weight the recordings of a ray by the detector's local sharpness at high frequencies. Uses about 5.6 GB more GPU memory per 32-slice chunk; `off` disables it. |
-| `angle_interp` | `views` | `views`: each scan contributes at its own measured angles. Overlapping scans share the reconstruction weight per detector column. `nearest`: projections binned to one turn. |
+| `angle_interp` | `views` | `views`: every projection backprojected at its own measured angle. `nearest`: projections binned to one turn. |
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
 | `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Requires `angle_interp=nearest`. |
@@ -300,6 +300,10 @@ travel for fine detail. The blend happens in the ramp-filtered detector rows bef
   outside every tile's disc are 0.
 - `--keep_tiles` keeps every tile's reconstructor between chunks. It avoids setting each tile up again and needs
   device memory for all of them at once: use it for reduced frames.
+- Slices are reconstructed in batches of at most `max_chunk` (the tool: at most `--chunk`). The batch is sized to a
+  host budget of min(16 GiB, MemAvailable / 3) (`VC_TOMOGRAPHY_MOSAIC_BATCH_BYTES` sets it in bytes) and, on a
+  discrete GPU, half its free memory. A GPU that allocates from system RAM (integrated, e.g. GB10) takes its
+  working set from the host budget.
 - `--set tile_taper=N` sets the stored columns at either end of a tile's rows over which its weight falls to
   nothing (default 200). `--set tile_levels=false` turns off the level solved per tile and slice from the rays two
   tiles share.

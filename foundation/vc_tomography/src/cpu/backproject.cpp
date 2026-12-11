@@ -23,15 +23,10 @@ void backproject_k(const float* sino, const std::vector<float>& cs, const std::v
         float acc = 0.f;
         if (p.clip_outer_circle && x * x + y * y > r * r) {
         } else if (p.fan) {   // a diverging beam (BackprojectParams::fan)
-            const int stride = p.fan_group_rows > 0 ? p.fan_group_rows : n_angles;
-            for (int first = 0; first < n_angles; first += stride) {
-                const float* fan = p.fan + static_cast<std::size_t>(first / stride) * p.n_fan;
-                const int end = std::min(first + stride, n_angles);
-                for (int a = first; a < end; ++a) {
-                    const float t = x * cs[a] + y * sn[a] + p.rot_center;
-                    const float g = fan[interp_core::fan_column(t, p.n_fan)];
-                    acc += interp_core::sample_row<K>(sino + static_cast<std::size_t>(a) * n_det, n_det, (t + g * (x * sn[a] - y * cs[a])) * p.u_scale);
-                }
+            for (int a = 0; a < n_angles; ++a) {
+                const float t = x * cs[a] + y * sn[a] + p.rot_center;
+                const float g = p.fan[interp_core::fan_column(t, p.n_fan)];
+                acc += interp_core::sample_row<K>(sino + static_cast<std::size_t>(a) * n_det, n_det, (t + g * (x * sn[a] - y * cs[a])) * p.u_scale);
             }
         } else {
             for (int a = 0; a < n_angles; ++a)

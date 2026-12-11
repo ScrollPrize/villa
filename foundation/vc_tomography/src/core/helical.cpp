@@ -32,20 +32,19 @@ SpanInfo make_span_info(const ScanTrajectory& t, double tol_steps, double z_orig
     s.integer_shift_v.resize(n);
     s.fract_complement.resize(n);
     const double zp0 = z_origin_m / t.pixel_size_m;
-    float zmin = 0.f, zmax = 0.f;
     for (int i = 0; i < n; ++i) {
         s.z_pix_per_proj[i] = static_cast<float>((t.z_translation_m[i] / t.pixel_size_m - zp0) * t.z_translation_scale);
         const double lat = t.lateral_correction_m.empty() ? 0.0 : t.lateral_correction_m[i] / t.pixel_size_m;
         s.x_pix_per_proj[i] = static_cast<float>(lat) + t.x_readjustment;
         const float trans_v = s.z_pix_per_proj[i] + t.z_readjustment + (t.row_offset.empty() ? 0.f : t.row_offset[i]);
-        zmin = std::min(zmin, trans_v);
-        zmax = std::max(zmax, trans_v);
         const int c = static_cast<int>(std::ceil(trans_v));
         s.integer_shift_v[i] = c;
         s.fract_complement[i] = static_cast<float>(c) - trans_v;
     }
-    const int top = t.det_rows + static_cast<int>(std::ceil(zmax));
-    const int bottom = static_cast<int>(std::floor(zmin));
+    const float zmax = *std::max_element(s.z_pix_per_proj.begin(), s.z_pix_per_proj.end());
+    const float zmin = *std::min_element(s.z_pix_per_proj.begin(), s.z_pix_per_proj.end());
+    const int top = std::max(t.det_rows, static_cast<int>(std::ceil(static_cast<float>(t.det_rows) + zmax + t.z_readjustment)));
+    const int bottom = std::min(0, static_cast<int>(std::floor(0.0f + zmin + t.z_readjustment)));
     s.h_first = bottom;
     const int nh = top - bottom + 1;
     s.sunshine_start.assign(nh, -1);

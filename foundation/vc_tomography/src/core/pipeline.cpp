@@ -2,7 +2,6 @@
 
 #include "common/interp_core.hpp"
 #include "common/output_core.hpp"
-#include "core/parallel_rebin.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -49,7 +48,7 @@ std::pair<int, int> weight_vanishing_margins(const std::vector<float>& w, int ro
 }
 
 // angle_interp "views": the most turns the projections that see a chunk may span (the rows of its sinogram; the
-// limit is on the physical scan span; separate measurements can occupy more sinogram rows)
+// recordings of a line, two per turn, are then at most the rebalance's table: sino.hpp)
 constexpr int kMaxViewTurns = 16;
 
 // rows of the merged frame gridded at once (grid angles x rows of the stack): see Impl::run
@@ -205,23 +204,13 @@ struct SliceReconstructor::Impl {
     std::vector<float> slice_fbp_angles;
     // The beam's divergence as the exact backprojector takes it (ReconConfig::fan_per_column): the fan [rad] of
     // every merged column; empty: a parallel beam.
-    std::vector<float> fan, view_fans;
-    std::unique_ptr<ParallelRebin> parallel_rebin;
-    std::vector<float> parallel_angles;
-    double parallel_phase = 0;
-    const float* projected_angles(int y) const { return parallel_rebin ? parallel_angles.data() : fbp_angles_of(y); }
-    BackprojectParams projected_params() const {
-        auto p = bp;
-        if (parallel_rebin) p.fan = nullptr;
-        return p;
-    }
+    std::vector<float> fan;
     // One row per view (angle_interp "views": nearest-bin gridding without the wrap to one turn). The chunk's sinogram
-    // has chunk_rows >= n_grid rows, with row r at grid bin (row_base + r) modulo n_grid, so that views
+    // has chunk_rows >= n_grid rows, row r holding the projections of the (unwrapped) bin row_base + r, so that views
     // a turn apart, which share a grid angle but were not recorded at the same angle, stay apart and are each
     // backprojected at their own. chunk_rows = n_grid otherwise. slice_opposite (DY, chunk_rows): the row whose
     // mirrored values pad each row for the ramp filter, the opposite view that weighs most in the slice.
     bool views = false;
-    bool separate_scan_views = false;  // independent of the height window used to reconstruct a slice
     int chunk_rows = 0;
     long row_base = 0;
     std::vector<int32_t> slice_opposite;
@@ -229,9 +218,8 @@ struct SliceReconstructor::Impl {
         return nearest ? slice_fbp_angles.data() + static_cast<std::size_t>(y) * chunk_rows : fbp_angles.data();
     }
     ChunkScan chunk_geometry(std::size_t s, int lo, int hi, int margin);
-    std::pair<int, int> layout_views(std::vector<ScanChunk>& chunks, std::vector<int>& offsets);
     void set_filled_angles(const TurnHoles& holes);
-    void set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m, const std::vector<int>& offsets = {}, int group_rows = 0);
+    void set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m);
     // exposure arc: taps of its inverse along the angle (empty: none), and the arc in grid angles
     std::vector<float> arc_taps;
     double arc_bins = 0;
@@ -341,7 +329,6 @@ struct SliceReconstructor::Impl {
     }
     cuda::DeviceBuffer<float> R, RW, Wp, Aha, Bha, Atot, Btot, S, W, row, wrow, pad, slice, arc_d;
     cuda::DeviceBuffer<float> R2, RW2, Wp2, Aha2, Bha2, Atot2, Btot2, W2, w2row, brow;   // (band-dependent weights)
-    cuda::DeviceBuffer<float> view_layers;  // gridding block for separately measured scans
     cuda::DeviceBuffer<float> Rr, RWr, R2r, RW2r;   // one row of scans' sums (rows of scans with the luminosity step)
     cuda::PinnedBuffer<float> slice_host;   // staging of the slices' download
     cuda::DeviceBuffer<std::uint8_t> slice_u8, slice_mask;
@@ -366,15 +353,15 @@ struct SliceReconstructor::Impl {
     // grid angles [g0, g0 + L) of every scan into b.R / b.RW (and the second weighting's), the luminosity step, the
     // division, mending and the band combination. accumulate(s, R, RW, R2, RW2): scan s's projections added;
     // done(s): after scan s (skipped or added); ready(): after the sums are cleared, before any scan
-    template <class Ops, class Accumulate, class Done, class Ready, class Emit, class Tick>
+    template <class Ops, class Accumulate, class Done, class Ready, class Tick>
     void grid_block(int L, int H, const std::vector<ScanChunk>& chunks, const GridBuffers& b, bool sharp, bool by_row,
-                    const AccumParams& ap, bool filter_context, float* layers, Accumulate&& accumulate, Done&& done, Ready&& ready, Emit&& emit, Tick&& tick);
+                    const AccumParams& ap, bool filter_context, Accumulate&& accumulate, Done&& done, Ready&& ready, Tick&& tick);
     // the block's intensity filters, -log, the log filters
     template <class Ops, class Tick>
     void filter_block(const FilterPipeline& P, float* R, int L, int H, int fm, const AccumParams& ap, Tick&& tick);
     // the chunk's sinogram (NR, DY, NX) and weights balanced: holes filled, opposite views weighted
     template <class Ops>
-    void balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only, bool parallel_grid = false);
+    void balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only);
     struct SliceBuffers {   // (NR, NX) rows of one slice, the padded rows, scratch
         float *row, *wrow, *w2row, *brow, *pad, *arc, *start, *start_w;
         const int32_t* opposite;   // slice_opposite in the backend's memory (views)
@@ -427,7 +414,9 @@ struct SliceReconstructor::Impl {
     cuda::DeviceBuffer<float> d_z_lut;
     cuda::DeviceBuffer<int32_t> d_opposite;   // slice_opposite
     void ensure_device() {
-        if (cfg.device != Device::CUDA || !dev.empty()) return;
+        if (cfg.device != Device::CUDA) return;
+        if (!copy) copy = std::make_unique<cuda::Stream>();   // (release_device lets go of it with the rest)
+        if (!dev.empty()) return;
         for (const auto& s : scans) {
             DevScan d;
             d.dark.upload(s.dark.data(), s.dark.size());
@@ -467,7 +456,6 @@ struct SliceReconstructor::Impl {
         R.reset(); RW.reset(); Wp.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
         row.reset(); wrow.reset(); pad.reset(); slice.reset(); arc_d.reset();
         R2.reset(); RW2.reset(); Wp2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
-        view_layers.reset();
         Rr.reset(); RWr.reset(); R2r.reset(); RW2r.reset();
         slice_host.reset(); slice_u8.reset(); slice_mask.reset(); slice_u8_host.reset();
         ghbp.reset();
@@ -751,13 +739,6 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
             }
             I.row_weight.push_back(std::move(prof));
         }
-        if (I.views && I.scans.size() > 1) {
-            const auto& anchor_bins = I.bins.front().bin;
-            I.separate_scan_views = I.cfg.rolling_shutter != 0 || I.cfg.angle_bin > 1 ||
-                std::adjacent_find(anchor_bins.begin(), anchor_bins.end()) != anchor_bins.end();
-            for (std::size_t s = 1; !I.separate_scan_views && s < I.scans.size(); ++s)
-                I.separate_scan_views = I.scans[s].traj.angles_deg != I.scans[0].traj.angles_deg;
-        }
     }
     if (I.cfg.exposure_arc != 0) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode has no exposure arc correction");
@@ -823,14 +804,6 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
                 wsum[x] += w;
             }
         }
-        if (I.views && I.scans.size() > 1) {
-            const auto optical_axis = [](const ScanData& s) {
-                return s.traj.shift_x - static_cast<double>(s.traj.x_readjustment) + 0.5 * (s.traj.det_cols - 1);
-            };
-            for (const auto& scan : I.scans)
-                if (optical_axis(scan) != optical_axis(I.scans.front())) I.separate_scan_views = true;
-        }
-        if (I.cfg.backprojector == "fbp" || I.fbp_start == 2) I.parallel_rebin = std::make_unique<ParallelRebin>(I.cfg.device);
         I.fan.resize(I.NX);
         for (int x = 0; x < I.NX; ++x) {
             double from_middle = 0;
@@ -1102,7 +1075,7 @@ std::vector<float> SliceReconstructor::nearest_view_angles(int lo, int hi) {
 // With a row per view (views) the rows are the unwrapped bins row_base + r: the same per row, the angle taken modulo
 // the turn, and for each row the opposite row for the ramp's padding (slice_opposite): of the rows an odd number of
 // half turns away, the one that weighs most in the slice (the nearest, if several or none do).
-void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m, const std::vector<int>& offsets, int group_rows) {
+void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m) {
     const int NG = n_grid, NR = chunk_rows;
     // (bins per detector row: the scan's signed angular step, in bins, over the frame's rows)
     slice_fbp_angles.resize(static_cast<std::size_t>(DY) * NR);
@@ -1122,10 +1095,9 @@ void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& c
                 if (r < 0 || r > rows - 1 || (a > 0 && r + 1 > rows - 1)) continue;
                 const double w = ((1 - a) * prof[r] + (a > 0 ? a * prof[r + 1] : 0.0)) * c.weight_factor[k];
                 if (!(w > 0)) continue;
-                const int b = c.j0[k] + (offsets.empty() ? 0 : offsets[s]);
-                sw[b] += w;
+                sw[c.j0[k]] += w;
                 const double from_middle = r + a - 0.5 * (rows - 1);
-                sd[b] += w * (bins[s].residual[c.p0 + k] + (rows > 1 ? shutter_bins * (cfg.rolling_shutter_from_middle ? std::fabs(from_middle) : from_middle) / (rows - 1) : 0.0));
+                sd[c.j0[k]] += w * (bins[s].residual[c.p0 + k] + (rows > 1 ? shutter_bins * (cfg.rolling_shutter_from_middle ? std::fabs(from_middle) : from_middle) / (rows - 1) : 0.0));
             }
         }
         int first = -1;
@@ -1153,15 +1125,6 @@ void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& c
             int best = -1;
             for (int c = b % NG >= half ? b % NG - half : b % NG + half; c < NR; c += NG) {
                 if (best < 0) { best = c; continue; }
-                // Pad from the same scan's opposite exposure when it covers this slice.
-                if (group_rows && group_rows < NR) {
-                    const bool local = c / group_rows == b / group_rows && sw[c] > 0;
-                    const bool best_local = best / group_rows == b / group_rows && sw[best] > 0;
-                    if (local != best_local) {
-                        if (local) best = c;
-                        continue;
-                    }
-                }
                 const int db = std::abs(best - b), dc = std::abs(c - b);
                 if (sw[c] > sw[best] || (sw[c] == sw[best] && dc < db)) best = c;
             }
@@ -1443,8 +1406,9 @@ namespace {
     static decltype(auto) name(A&&... a) { return ns::name(std::forward<A>(a)...); }
 #define VC_TOMOGRAPHY_BACKEND_OPS(ns)                                                                              \
     VC_TOMOGRAPHY_FORWARD(ns, add_into) VC_TOMOGRAPHY_FORWARD(ns, luminosity_sums)                                 \
-    VC_TOMOGRAPHY_FORWARD(ns, divide) VC_TOMOGRAPHY_FORWARD(ns, extend_filter_context)     \
-    VC_TOMOGRAPHY_FORWARD(ns, fill_unweighted) VC_TOMOGRAPHY_FORWARD(ns, prepare_measured) VC_TOMOGRAPHY_FORWARD(ns, mend_null_weights)                       \
+    VC_TOMOGRAPHY_FORWARD(ns, luminosity_apply) VC_TOMOGRAPHY_FORWARD(ns, divide)                                  \
+    VC_TOMOGRAPHY_FORWARD(ns, extend_filter_context) VC_TOMOGRAPHY_FORWARD(ns, prepare_measured)                \
+    VC_TOMOGRAPHY_FORWARD(ns, mend_null_weights)                                                               \
     VC_TOMOGRAPHY_FORWARD(ns, add_scaled) VC_TOMOGRAPHY_FORWARD(ns, minus_log) VC_TOMOGRAPHY_FORWARD(ns, multiply) \
     VC_TOMOGRAPHY_FORWARD(ns, multiply_add) VC_TOMOGRAPHY_FORWARD(ns, weight_difference)                           \
     VC_TOMOGRAPHY_FORWARD(ns, angular_fir) VC_TOMOGRAPHY_FORWARD(ns, ramp_crop) VC_TOMOGRAPHY_FORWARD(ns, rebalance) \
@@ -1456,7 +1420,6 @@ namespace {
 // run()'s array operations on host memory
 struct CpuOps {
     VC_TOMOGRAPHY_BACKEND_OPS(cpu)
-    template <class... A> static void luminosity_apply(bool require_pair, A... args) { cpu::luminosity_apply(args..., require_pair); }
     static void zero(float* p, std::size_t n) { std::fill(p, p + n, 0.f); }
     static void copy(float* dst, const float* src, std::size_t n) { std::memcpy(dst, src, n * sizeof(float)); }
     static void to_host(float* dst, const float* src, std::size_t n) { copy(dst, src, n); }
@@ -1476,7 +1439,6 @@ struct CpuOps {
 // the same on the device (the default stream)
 struct CudaOps {
     VC_TOMOGRAPHY_BACKEND_OPS(cuda)
-    template <class... A> static void luminosity_apply(bool require_pair, A... args) { cuda::luminosity_apply(args..., nullptr, require_pair); }
     static void zero(float* p, std::size_t n) { VC_TOMOGRAPHY_CUDA_CHECK(cudaMemsetAsync(p, 0, n * sizeof(float))); }
     static void copy(float* dst, const float* src, std::size_t n) {
         VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -1499,10 +1461,10 @@ struct CudaOps {
 
 }  // namespace
 
-template <class Ops, class Accumulate, class Done, class Ready, class Emit, class Tick>
+template <class Ops, class Accumulate, class Done, class Ready, class Tick>
 void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanChunk>& chunks, const GridBuffers& b, bool sharp, bool by_row,
-                                          const AccumParams& ap, bool filter_context, float* layers, Accumulate&& accumulate, Done&& done, Ready&& ready,
-                                          Emit&& emit, Tick&& tick) {
+                                          const AccumParams& ap, bool filter_context, Accumulate&& accumulate, Done&& done, Ready&& ready,
+                                          Tick&& tick) {
     const std::size_t n_el = static_cast<std::size_t>(L) * H * NX;
     if (sharp) {
         Ops::zero(b.R2, n_el);
@@ -1520,8 +1482,6 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
     // Each scan that has an earlier scan at its height is taken to the luminosity of the scans before it at its seam
     // with them: the sums there before and after it is added.
     const bool luminosity = cfg.luminosity_repartition != 0.f && chunks.size() >= 2;
-    struct Layer { float *r, *w, *r2, *w2; std::size_t scan; };
-    std::vector<Layer> views_in_block;
     bool before = false;   // a scan of this chunk (of this row of scans) has been added
     int row_now = -1;
     const auto add_row = [&] {
@@ -1551,71 +1511,36 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
             }
             tick("luminosity");
         }
-        if (layers) {
-            float* const base = layers + views_in_block.size() * (sharp ? 4 : 2) * n_el;
-            Layer v{base, base + n_el, sharp ? base + 2 * n_el : nullptr, sharp ? base + 3 * n_el : nullptr, s};
-            Ops::zero(base, (sharp ? 4 : 2) * n_el);
-            accumulate(s, v.r, v.w, v.r2, v.w2);
-            Ops::add_into(aR, v.r, n_el);
-            Ops::add_into(aRW, v.w, n_el);
-            if (sharp) Ops::add_into(aR2, v.r2, n_el), Ops::add_into(aRW2, v.w2, n_el);
-            views_in_block.push_back(v);
-        } else accumulate(s, aR, aRW, sharp ? aR2 : nullptr, sharp ? aRW2 : nullptr);
+        accumulate(s, aR, aRW, sharp ? aR2 : nullptr, sharp ? aRW2 : nullptr);
         done(s);
         tick("accumulate");
         if (joins) {
             Ops::luminosity_sums(aR, aRW, L, H, NX, seam[s], this->lum, b.Atot, b.Btot);
-            Ops::luminosity_apply(layers != nullptr, aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
+            Ops::luminosity_apply(aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
         }
         if (sharp && joins) {
             Ops::luminosity_sums(aR2, aRW2, L, H, NX, seam[s], this->lum, b.Atot2, b.Btot2);
-            Ops::luminosity_apply(layers != nullptr, aR2, aRW2, b.Wp2, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
-        }
-        // Apply the same seam offset to each retained measurement, by its share of
-        // the weights before and after the join. The last scan has no previous weight.
-        if (joins) {
-            for (const auto& v : views_in_block) {
-                if (by_row && scan_row[v.scan] != row_now) continue;
-                const bool previous = v.scan != s;
-                if (previous && cfg.luminosity_repartition == 100.f) continue;
-                Ops::luminosity_apply(true, v.r, v.w, previous ? v.w : nullptr, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
-                if (sharp) Ops::luminosity_apply(true, v.r2, v.w2, previous ? v.w2 : nullptr, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
-            }
+            Ops::luminosity_apply(aR2, aRW2, b.Wp2, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
         }
         tick("luminosity");
         before = true;
     }
     if (by_row && row_now >= 0) add_row();
-    const auto normalize = [&](float* r, float* w) {
-        Ops::divide(r, w, n_el);
-        if (ap.measured_only)
-            Ops::prepare_measured(r, w, L, H, NX, cfg.mend_threshold, filter_context, ap.log_values ? 0.f : 1.f);
-        else {
-            if (cfg.mend_threshold > 0) Ops::mend_null_weights(r, w, L, H, NX, cfg.mend_threshold, mend_x0, mend_x1);
-            // Extend intensities for vertical filtering while keeping the missing samples at zero weight.
-            if (!cfg.legacy_reference && (filter_context || sharp)) Ops::extend_filter_context(r, w, L, H, NX, 1.f, false);
-        }
-    };
-    const auto finish = [&](int group, float* r, float* w, float* r2, float* w2) {
-        if (sharp) {
-            Ops::add_scaled(r2, r, -1.f, n_el);
-            band2d->apply(r2, r2, L);
-            Ops::add_scaled(r, r2, 1.f, n_el);
-        }
-        emit(group, r, w, w2);
-    };
-    normalize(b.R, b.RW);
-    if (sharp) normalize(b.R2, b.RW2);
-    if (!layers) finish(0, b.R, b.RW, b.R2, b.RW2);
-    for (std::size_t i = 0; i < views_in_block.size(); ++i) {
-        const auto& v = views_in_block[i];
-        normalize(v.r, v.w);
-        Ops::fill_unweighted(v.r, v.w, b.R, n_el);
-        if (sharp) {
-            normalize(v.r2, v.w2);
-            Ops::fill_unweighted(v.r2, v.w2, b.R2, n_el);
-        }
-        finish(static_cast<int>(i), v.r, v.w, v.r2, v.w2);
+    Ops::divide(b.R, b.RW, n_el);
+    if (ap.measured_only)
+        Ops::prepare_measured(b.R, b.RW, L, H, NX, cfg.mend_threshold, filter_context, ap.log_values ? 0.f : 1.f);
+    else {
+        if (cfg.mend_threshold > 0) Ops::mend_null_weights(b.R, b.RW, L, H, NX, cfg.mend_threshold, mend_x0, mend_x1);
+        // Extend intensities for vertical filtering while keeping the missing samples at zero weight.
+        if (!cfg.legacy_reference && (filter_context || sharp)) Ops::extend_filter_context(b.R, b.RW, L, H, NX, 1.f, false);
+    }
+    if (sharp) {   // the two weightings' intensities, combined by band: R + HP (R2 - R)
+        Ops::divide(b.R2, b.RW2, n_el);
+        if (cfg.mend_threshold > 0) Ops::mend_null_weights(b.R2, b.RW2, L, H, NX, cfg.mend_threshold, mend_x0, mend_x1);
+        if (!ap.measured_only && !cfg.legacy_reference) Ops::extend_filter_context(b.R2, b.RW2, L, H, NX, 1.f, false);
+        Ops::add_scaled(b.R2, b.R, -1.f, n_el);
+        band2d->apply(b.R2, b.R2, L);
+        Ops::add_scaled(b.R, b.R2, 1.f, n_el);
     }
     tick("divide_mend");
 }
@@ -1630,12 +1555,11 @@ void SliceReconstructor::Impl::filter_block(const FilterPipeline& P, float* R, i
 }
 
 template <class Ops>
-void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only, bool parallel_grid) {
-    if (parallel_rebin && !raw_rows && !parallel_grid) return;  // Balance each slice after angular rebinning.
+void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only) {
     if (views) {
         TurnHoles holes;
         Ops::rebalance_turns(S, W, NR, DY, NX, n_grid, cfg.rot_center, holes);
-        if (!parallel_grid) set_filled_angles(holes);
+        set_filled_angles(holes);
     } else if (!measured_only) Ops::rebalance(S, W, NR, DY, NX, cfg.rot_center, cfg.legacy_reference);
     if (!sharp) return;
     // the balanced weights of the second set (the sinogram's holes are filled already)
@@ -1663,7 +1587,7 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
     if (keep_filtered) {
         keep_filtered->angles.resize(static_cast<std::size_t>(DY) * NR);
         for (int y = 0; y < DY; ++y)
-            for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -(raw_rows ? fbp_angles_of(y) : projected_angles(y))[i];
+            for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -fbp_angles_of(y)[i];
     }
     for (int y = 0; y < DY; ++y) {
         Ops::gather(b.row, S, y, NR, DY, NX);
@@ -1676,16 +1600,6 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
             tick("arc");
         }
         if (!raw_rows) {
-            if (parallel_rebin) {
-                parallel_rebin->apply(b.row, b.wrow, sharp ? b.w2row : nullptr, b.pad, n_grid, NR, NX, fbp_angles_of(y), parallel_phase, bp);
-                balance<Ops>(b.row, b.wrow, b.w2row, NR, 1, NX, sharp, false, true);
-                if (keep_filtered) {
-                    std::vector<float> weights(rown);
-                    Ops::to_host(weights.data(), b.wrow, rown);
-                    for (int r = 0; r < NR; ++r)
-                        std::copy_n(weights.data() + std::size_t(r) * NX, NX, keep_filtered->wbal.data() + (std::size_t(r) * DY + y) * NX);
-                }
-            }
             Ops::ramp_pad(b.row, b.pad, rg, views ? b.opposite + static_cast<std::size_t>(y) * NR : nullptr);
             ramp_filter->apply(b.pad, b.pad, NR);
             Ops::ramp_crop(b.pad, b.row, rg);
@@ -1702,7 +1616,6 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
             Ops::copy(b.start, b.row, rown);
             Ops::copy(b.start_w, b.wrow, rown);
             if (cfg.mend_threshold > 0) Ops::mend_null_weights(b.start, b.start_w, NR, 1, NX, cfg.mend_threshold, mend_x0, mend_x1);
-            if (parallel_rebin) parallel_rebin->apply(b.start, b.start_w, nullptr, b.pad, n_grid, NR, NX, fbp_angles_of(y), parallel_phase, bp);
             Ops::rebalance(b.start, b.start_w, NR, 1, NX, cfg.rot_center, false);
             Ops::ramp_pad(b.start, b.pad, rg, nullptr);
             ramp_filter->apply(b.pad, b.pad, NR);
@@ -1715,81 +1628,6 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
         start_rows = nullptr;
         tick("backproject");
     }
-}
-
-// Number the output rows by scan and unwrapped bin. Offsets are whole turns so the
-// redundancy weights can find every recording of the same (or opposite) detector line.
-std::pair<int, int> SliceReconstructor::Impl::layout_views(std::vector<ScanChunk>& chunks, std::vector<int>& offsets) {
-    const int NG = n_grid;
-    std::vector<long> shift(chunks.size());
-    std::vector<std::size_t> active;
-    long origin = 0, lo = 0, hi = -1;
-    for (std::size_t s = 0; s < chunks.size(); ++s) {
-        const auto& c = chunks[s].cs;
-        if (c.p0 == c.p1) continue;
-        const auto first = bins[s].bin.begin() + c.p0, last = bins[s].bin.begin() + c.p1;
-        const auto bounds = std::minmax_element(first, last);
-        if (active.empty()) origin = lo = *bounds.first;
-        else if (separate_scan_views) {
-            // Whole turns only. Keep corresponding views together for the luminosity comparison
-            // even when encoder origins differ by turns or the scans run in opposite directions.
-            shift[s] = NG * std::lround(static_cast<double>(*bounds.first - origin) / NG);
-        }
-        lo = std::min(lo, *bounds.first - shift[s]);
-        const long top = *bounds.second - shift[s];
-        hi = active.empty() ? top : std::max(hi, top);
-        active.push_back(s);
-    }
-    if (parallel_rebin) lo -= ((lo % NG) + NG) % NG;
-    long span = std::max<long>(hi - lo + 1, NG);
-    if (span > static_cast<long>(kMaxViewTurns) * NG)
-        throw Error("angle_interp views: the projections that see these slices span more than " + std::to_string(kMaxViewTurns) +
-                    " turns (use angle_interp nearest)");
-    row_base = lo;
-    if (span > std::numeric_limits<int>::max()) throw Error("too many measured views");
-    const int physical_rows = static_cast<int>(span);
-    for (auto s : active) {
-        auto& c = chunks[s].cs;
-        std::vector<bool> occupied(physical_rows);
-        std::vector<long> next_turn(NG);
-        for (int b = 0; b < NG; ++b) next_turn[b] = b + ((physical_rows - 1 - b) / NG + 1L) * NG;
-        for (int k = 0; k < c.p1 - c.p0; ++k) {
-            const int bin = static_cast<int>(bins[s].bin[c.p0 + k] - shift[s] - lo);
-            long slot = bin;
-            // Two recorded frames can round to the same unwrapped bin. Keep the extra
-            // exposure at its own angle unless the caller explicitly requested angle binning.
-            if (cfg.angle_bin == 1 && occupied[bin]) {
-                slot = next_turn[bin % NG];
-                next_turn[bin % NG] += NG;
-                if (slot >= std::numeric_limits<int>::max()) throw Error("too many measured views");
-                span = std::max(span, slot + 1);
-            }
-            occupied[bin] = true;
-            c.j0[k] = static_cast<int32_t>(slot);
-            c.alpha[k] = 0.f;
-        }
-    }
-    if (parallel_rebin) span = ((span + NG - 1) / NG) * NG;
-    if (span > std::numeric_limits<int>::max()) throw Error("too many measured views");
-    int grid_rows = static_cast<int>(span), groups = 1;
-    if (separate_scan_views && active.size() > 1) {
-        groups = static_cast<int>(active.size());
-        const long stride = ((span + NG - 1) / NG) * NG;
-        if (stride > std::numeric_limits<int>::max() / groups) throw Error("too many measured views");
-        grid_rows = static_cast<int>(stride);
-        for (int i = 0; i < groups; ++i) offsets[active[i]] = i * grid_rows;
-    }
-    if (separate_scan_views && !fan.empty() && !active.empty()) {
-        view_fans.resize(active.size() * NX);
-        for (std::size_t i = 0; i < active.size(); ++i) {
-            const auto& t = scans[active[i]].traj;
-            const double center = t.shift_x - static_cast<double>(t.x_readjustment) + 0.5 * (t.det_cols - 1);
-            for (int x = 0; x < NX; ++x) view_fans[i * NX + x] = static_cast<float>(cfg.fan_per_column * (x - center));
-        }
-        bp.fan = view_fans.data();
-        bp.fan_group_rows = groups > 1 ? grid_rows : 0;
-    }
-    return {grid_rows, groups};
 }
 
 void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const std::vector<const FilterPipeline*>& sets,
@@ -1834,9 +1672,32 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         }
     }
     // the rows of the chunk's sinogram: the grid angles, or (views) the unwrapped bins of its projections
-    std::vector<int> offsets(chunks.size(), 0);
-    const auto [grid_rows, view_groups] = I.views ? layout_views(chunks, offsets) : std::make_pair(NG, 1);
-    I.chunk_rows = grid_rows * view_groups;
+    I.chunk_rows = NG;
+    if (I.views) {   // every projection whole in the row of its own bin
+        long lo = 0, hi = -1;
+        for (std::size_t s = 0; s < I.scans.size(); ++s) {
+            const auto& c = chunks[s].cs;
+            for (int k = c.p0; k < c.p1; ++k) {
+                const long b = I.bins[s].bin[k];
+                if (hi < lo) lo = hi = b;
+                lo = std::min(lo, b);
+                hi = std::max(hi, b);
+            }
+        }
+        const long span = std::max<long>(hi - lo + 1, NG);
+        if (span > static_cast<long>(kMaxViewTurns) * NG)
+            throw Error("angle_interp views: the projections that see these slices span more than " + std::to_string(kMaxViewTurns) +
+                        " turns (use angle_interp nearest)");
+        I.row_base = lo;
+        I.chunk_rows = static_cast<int>(span);
+        for (std::size_t s = 0; s < I.scans.size(); ++s) {
+            auto& c = chunks[s].cs;
+            for (int k = 0; k < c.p1 - c.p0; ++k) {
+                c.j0[k] = static_cast<int32_t>(I.bins[s].bin[c.p0 + k] - lo);
+                c.alpha[k] = 0.f;
+            }
+        }
+    }
     const int NR = I.chunk_rows;
     const bool views = I.views;
     RampGeometry rg = I.rg;   // (the chunk's rows)
@@ -1844,12 +1705,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     if (I.nearest) {
         std::vector<ChunkScan*> cs;
         for (auto& ch : chunks) cs.push_back(&ch.cs);
-        set_slice_angles(cs, DY, m, offsets, grid_rows);
-    }
-    if (parallel_rebin) {
-        parallel_phase = -2 * M_PI * ((views ? row_base % NG : 0) + (nearest ? grid_phase : 0.)) / NG;
-        parallel_angles.resize(NR);
-        for (int r = 0; r < NR; ++r) parallel_angles[r] = static_cast<float>(parallel_phase - (2 * M_PI / NG) * (r % NG));
+        set_slice_angles(cs, DY, m);
     }
     if (dbg) {
         dbg->n_rows = NR;
@@ -1865,8 +1721,6 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     }
 
     AccumParams ap;
-    // The full merged detector supplies lateral filter context for separate measured views.
-    if (view_groups > 1) ap.border = 0;
     ap.H = H;
     ap.NX = NX;
     ap.measured_only = measured_only;
@@ -1891,14 +1745,11 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     // arrays of block angles x H rows x NX, with the raw windows and the rows' cache) stay about kBlockRows rows of
     // the merged frame whatever the chunk. (Measured on an RTX 5090, 102 rows of 3372 columns: 250 angles a block
     // take the time of 500 and 3.2 GB less of the device; 125 take 2.5 % longer.)
-    const int block_limit = std::max(16, kBlockRows / H) / view_groups;
-    const int BL = std::max(1, std::min({cfg.block_angles, grid_rows, block_limit}));
+    const int BL = std::max(1, std::min(cfg.block_angles, std::max(16, kBlockRows / std::max(1, H))));
     const std::size_t blk = static_cast<std::size_t>(BL) * H * NX;
     const std::size_t sino_n = static_cast<std::size_t>(NR) * DY * NX;
 
-    const std::size_t layer_elements = view_groups > 1 ? blk * view_groups * (sharp ? 4 : 2) : 0;
     if (!gpu) {
-        std::vector<float> layers(layer_elements);
         // ============================================================ CPU
         for (std::size_t s = 0; s < I.scans.size(); ++s) {
             const auto& sd = I.scans[s];
@@ -1920,13 +1771,13 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         std::vector<float> Rr(by_row ? blk : 0), RWr(by_row ? blk : 0), R2r(by_row && sharp ? blk : 0), RW2r(by_row && sharp ? blk : 0);
         const GridBuffers gb{R.data(), RW.data(), R2.data(), RW2.data(), Rr.data(), RWr.data(), R2r.data(), RW2r.data(), Wp.data(), Wp2.data(),
                              Aha.data(), Bha.data(), Atot.data(), Btot.data(), Aha2.data(), Bha2.data(), Atot2.data(), Btot2.data()};
-        for (int g0 = 0; g0 < grid_rows; g0 += BL) {
-            const int g1 = std::min(grid_rows, g0 + BL), L = g1 - g0;
+        for (int g0 = 0; g0 < NR; g0 += BL) {
+            const int g1 = std::min(NR, g0 + BL), L = g1 - g0;
             const auto accumulate = [&](std::size_t s, float* aR, float* aRW, float* aR2, float* aRW2) {
                 const auto& sd = I.scans[s];
                 const auto& ch = chunks[s];
                 const auto& c = ch.cs;
-                const auto contrib = make_contributors(c.j0.data(), c.p1 - c.p0, grid_rows, g0, g1, !I.nearest);
+                const auto contrib = make_contributors(c.j0.data(), c.p1 - c.p0, NR, g0, g1, !I.nearest);
                 auto view = make_view(sd, ch, ch.raw.data(), sd.dark.data(), sd.flats.data(), sd.weight.data(),
                                       c.row0.data(), c.fract_v.data(), c.alpha.data(), c.current_div.data(),
                                       c.weight_factor.data(), c.flat_frac.data(), c.flat_i0.data(), c.flat_i1.data(),
@@ -1942,16 +1793,12 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                               cg[s].rows, cg[s].row0.empty() ? nullptr : cg[s].row0.data());
                 cpu::accumulate(view, contrib, ap, aR, aRW, aR2 ? I.weight2[s].data() : nullptr, aR2, aRW2);
             };
-            const auto emit = [&](int group, float* values, float* weights, float* weights2) {
-                const int out = g0 + group * grid_rows;
-                filter_block<CpuOps>(*sets[0], values, L, H, fm, ap, tick);
-                CpuOps::crop(S.data(), values, out, L, H, DY, m, NX);
-                CpuOps::crop(Wc.data(), weights, out, L, H, DY, m, NX);
-                if (sharp) CpuOps::crop(Wc2.data(), weights2, out, L, H, DY, m, NX);
-                tick("sino_crop");
-            };
-            grid_block<CpuOps>(L, H, chunks, gb, sharp, by_row, ap, filter_context, layer_elements ? layers.data() : nullptr,
-                               accumulate, [](std::size_t) {}, [] {}, emit, tick);
+            grid_block<CpuOps>(L, H, chunks, gb, sharp, by_row, ap, filter_context, accumulate, [](std::size_t) {}, [] {}, tick);
+            filter_block<CpuOps>(*sets[0], R.data(), L, H, fm, ap, tick);
+            CpuOps::crop(S.data(), R.data(), g0, L, H, DY, m, NX);
+            CpuOps::crop(Wc.data(), RW.data(), g0, L, H, DY, m, NX);
+            if (sharp) CpuOps::crop(Wc2.data(), RW2.data(), g0, L, H, DY, m, NX);
+            tick("sino_crop");
         }
         for (auto& ch : chunks) std::vector<uint16_t>().swap(ch.raw);
         if (dbg && dbg->keep) { dbg->sino = S; dbg->weights = Wc; }
@@ -2028,14 +1875,14 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     };
     std::vector<BlockPlan> plans;
     std::vector<std::size_t> max_count(nsc, 0);
-    for (int g0 = 0; g0 < grid_rows; g0 += BL) {
+    for (int g0 = 0; g0 < NR; g0 += BL) {
         BlockPlan bpl;
         bpl.g0 = g0;
-        bpl.g1 = std::min(grid_rows, g0 + BL);
+        bpl.g1 = std::min(NR, g0 + BL);
         for (std::size_t s = 0; s < nsc; ++s) {
             const auto& c = chunks[s].cs;
             const int n = c.p1 - c.p0;
-            bpl.contrib.push_back(make_contributors(c.j0.data(), n, grid_rows, bpl.g0, bpl.g1, !I.nearest));
+            bpl.contrib.push_back(make_contributors(c.j0.data(), n, NR, bpl.g0, bpl.g1, !I.nearest));
             std::vector<char> used(n, 0);
             for (int32_t k : bpl.contrib.back().proj) used[k] = 1;
             std::vector<std::pair<int, int>> rg_;
@@ -2173,7 +2020,6 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     } else if (K > 1) {
         Icache.ensure(static_cast<std::size_t>(NR) * H * NX);
     }
-    view_layers.ensure(layer_elements);
     issue_upload(0);
     for (std::size_t b = 0; b < plans.size(); ++b) {
         const int r = static_cast<int>(b & 1);
@@ -2207,25 +2053,21 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamWaitEvent(nullptr, ev_up[r], 0));
             tick("upload_wait");
         };
-        const auto emit = [&](int group, float* values, float* weights, float* weights2) {
-            const int out = g0 + group * grid_rows;
-            if (spectral) {  // sweep: keep the spectra of the padded intensity; filter / inverse / log / crop per chain below
-                fwd = fft_for(0, sets[0]->step_spec(0, H, NX, fm));
-                fwd->forward(values, Icache.data() + static_cast<std::size_t>(out) * fwd->spectrum_floats(), L);
-                tick("filters");
-            } else if (K > 1) {  // sweep: keep the intensity; the whole chain runs per chain below
-                VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(Icache.data() + static_cast<std::size_t>(out) * H * NX, values,
-                                                   n_el * sizeof(float), cudaMemcpyDeviceToDevice));
-            } else {
-                filter_block<CudaOps>(*sets[0], values, L, H, fm, ap, tick);
-                CudaOps::crop(S.data(), values, out, L, H, DY, m, NX);   // rows [m, m + DY) of each grid angle -> the sinogram
-            }
-            CudaOps::crop(W.data(), weights, out, L, H, DY, m, NX);
-            if (sharp) CudaOps::crop(W2.data(), weights2, out, L, H, DY, m, NX);
-            tick("sino_crop");
-        };
-        grid_block<CudaOps>(L, H, chunks, gb, sharp, by_row, ap, filter_context, layer_elements ? view_layers.data() : nullptr,
-                            accumulate, done, ready, emit, tick);
+        grid_block<CudaOps>(L, H, chunks, gb, sharp, by_row, ap, filter_context, accumulate, done, ready, tick);
+        if (spectral) {  // sweep: keep the spectra of the padded intensity; filter / inverse / log / crop per chain below
+            fwd = fft_for(0, sets[0]->step_spec(0, H, NX, fm));
+            fwd->forward(R.data(), Icache.data() + static_cast<std::size_t>(g0) * fwd->spectrum_floats(), L);
+            tick("filters");
+        } else if (K > 1) {  // sweep: keep the intensity; the whole chain runs per chain below
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(Icache.data() + static_cast<std::size_t>(g0) * H * NX, R.data(),
+                                               n_el * sizeof(float), cudaMemcpyDeviceToDevice));
+        } else {
+            filter_block<CudaOps>(*sets[0], R.data(), L, H, fm, ap, tick);
+            CudaOps::crop(S.data(), R.data(), g0, L, H, DY, m, NX);   // rows [m, m + DY) of each grid angle -> the sinogram
+        }
+        CudaOps::crop(W.data(), RW.data(), g0, L, H, DY, m, NX);
+        if (sharp) CudaOps::crop(W2.data(), RW2.data(), g0, L, H, DY, m, NX);
+        tick("sino_crop");
     }
     if (!prefetched) {
         raw_read.wait(plans.size());
@@ -2271,8 +2113,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     std::vector<std::pair<int, int>> holes;
     TurnHoles tholes;
     bool all_empty = false;
-    // Fan-corrected slices need the original weights for each chain.
-    if (!parallel_rebin && !cfg.legacy_reference) {
+    if (!cfg.legacy_reference) {
         const auto balance_set = [&](float* weight) {
             cuda::fill_turn_holes(weight, tholes, DY, NX);
             if (views) cuda::balance_weights_turns(weight, NR, DY, NX, NG, cfg.rot_center);
@@ -2285,7 +2126,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             balance_set(W.data());
             if (sharp) balance_set(W2.data());
         }
-    } else if (cfg.legacy_reference) {
+    } else {
         holes = cuda::rebalance_holes(W.data(), NR, DY, NX);
         all_empty = !holes.empty() && holes.front().first < 0;
         if (!all_empty) {
@@ -2318,10 +2159,10 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                                                  static_cast<std::size_t>(DY) * NX * sizeof(float), L, cudaMemcpyDeviceToDevice));
             tick("log");
         }
-        if (!parallel_rebin && !all_empty && !cfg.legacy_reference) {
+        if (!all_empty && !cfg.legacy_reference) {
             cuda::fill_turn_holes(S.data(), tholes, DY, NX);
             if (views) cuda::fill_from_turns(S.data(), W.data(), NR, DY, NX, NG);
-        } else if (!all_empty && cfg.legacy_reference) {
+        } else if (!all_empty) {
             cuda::fill_holes(S.data(), holes, NR, DY, NX);
         }
         tick("rebalance");
@@ -2483,8 +2324,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
     }
     BackprojectParams bp = I.bp;
     const auto use_chunk_fan = [&] {
-        bp.fan = I.projected_params().fan;
-        bp.fan_group_rows = I.bp.fan_group_rows;
+        bp.fan = I.bp.fan;
     };
     bp.x0 = computed.x0;
     bp.y0 = computed.y0;
@@ -2547,18 +2387,18 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
     };
     auto give_start = [&](int y, Start& held) {
         if (!I.start_rows) return;
-        BackprojectParams sp = I.projected_params();
+        BackprojectParams sp = I.bp;   // (the whole grid; its fan table is there where the start carries the divergence)
         sp.scale = 1.f;
         const float* image = nullptr;
         if (I.cfg.device == Device::CPU) {
             I.start_img_h.resize(N2);
-            cpu::backproject(I.fbp_rows(I.start_rows), I.projected_angles(y), I.start_img_h.data(), I.chunk_rows, nd, N, N, sp);
+            cpu::backproject(I.fbp_rows(I.start_rows), I.fbp_angles_of(y), I.start_img_h.data(), I.chunk_rows, nd, N, N, sp);
             image = I.start_img_h.data();
         }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         else {
             I.start_img_d.ensure(N2);
-            cuda::backproject(I.fbp_rows(I.start_rows), I.projected_angles(y), I.start_img_d.data(), I.chunk_rows, nd, N, N, sp);
+            cuda::backproject(I.fbp_rows(I.start_rows), I.fbp_angles_of(y), I.start_img_d.data(), I.chunk_rows, nd, N, N, sp);
             image = I.start_img_d.data();
         }
 #endif
@@ -2581,7 +2421,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
                         std::memcpy(dst + static_cast<std::size_t>(r) * bw,
                                     full.data() + static_cast<std::size_t>(computed.y0 + r) * N + computed.x0, bw * sizeof(float));
                 } else if (set_tiles(y)) {
-                    cpu::backproject(I.fbp_rows(row), I.projected_angles(y), dst, I.chunk_rows, nd, bh, bw, bp);
+                    cpu::backproject(I.fbp_rows(row), I.fbp_angles_of(y), dst, I.chunk_rows, nd, bh, bw, bp);
                 } else {
                     std::fill(dst, dst + block_plane, 0.f);
                 }
@@ -2615,7 +2455,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
             dev += static_cast<std::size_t>(computed.y0) * N + computed.x0;
             pitch = static_cast<std::size_t>(N);
         } else if (set_tiles(y)) {
-            cuda::backproject(I.fbp_rows(row), I.projected_angles(y), I.slice.data(), I.chunk_rows, nd, bh, bw, bp);
+            cuda::backproject(I.fbp_rows(row), I.fbp_angles_of(y), I.slice.data(), I.chunk_rows, nd, bh, bw, bp);
         } else {   // nothing kept: an empty slice
             if (out.u8) clear_outside(u8_of(y), ry, rx, Block{});
             to_sinks(y, nullptr, nullptr);
@@ -2686,7 +2526,7 @@ void SliceReconstructor::reconstruct_band(int h_lo, int h_hi, BandSampler& band,
         for (const auto& h : held) fm = std::max(fm, h->margin_rows());
     }
     I.run(h_lo, h_hi, dbg, sets, sw ? sweep_margin(*sweep) : I.margin, fm, [&](int k, int y, float* row, float*) {
-        band.slice(h_lo + y, I.fbp_rows(row), I.chunk_rows, nd, I.projected_angles(y), I.projected_params(), k);
+        band.slice(h_lo + y, I.fbp_rows(row), I.chunk_rows, nd, I.fbp_angles_of(y), I.bp, k);
     }, next_lo, next_hi);
 }
 

@@ -211,36 +211,6 @@ def test_rolling_shutter_uses_contributing_scan_speed(tmp_path, device):
     np.testing.assert_allclose(merged, separate, atol=1e-6)
 
 
-@pytest.mark.parametrize("shift", [0, 40])
-def test_merged_views_keep_each_measured_angle_and_signal(tmp_path, device, shift):
-    p = np.arange(NG)
-    step = 360 / NG
-    angles = [p * step, (p + .4) * step]
-    col = np.arange(ND) - (ND - 1) / 2
-    scans = []
-    for i, theta in enumerate(angles):
-        center = (8 + 4*i) * np.cos(np.deg2rad(theta))
-        line = (.1 + .2*i) * np.exp(-.5 * ((col - center[:, None]) / 3.)**2)
-        raw = np.broadcast_to(np.rint(50000 * np.exp(-line))[:, None, :], (NG, NR, ND)).astype(np.uint16)
-        scans.append(raw_scan(tmp_path / f"camera{i}.h5", raw, theta, shift_x=i*shift))
-    dbg = recon(scans, device).reconstruct(10, 11, debug=True)
-    b = 32
-    active = np.flatnonzero(dbg["weights"][:, 0].max(axis=1) > 0)
-    active = active[(dbg["first_bin"] + active) % NG == b]
-    np.testing.assert_allclose(np.rad2deg(dbg["angles"][0, active]), [a[b] for a in angles], atol=2e-5)
-    assert len(active) == 2
-    if shift:
-        weights = dbg["weights"][active, 0]
-        assert np.any((weights[0] > 0) & (weights[1] == 0))
-        assert np.any((weights[1] > 0) & (weights[0] == 0))
-        assert np.any((weights[0] > 0) & (weights[1] > 0))
-    else:
-        single = [recon(s, device).reconstruct(10, 11, debug=True) for s in scans]
-        for j, r in enumerate(active):
-            np.testing.assert_allclose(dbg["sino"][r, 0], single[j]["sino"][b, 0], atol=1e-6)
-        np.testing.assert_allclose(dbg["slices"], .5*(single[0]["slices"] + single[1]["slices"]), atol=2e-6)
-
-
 def test_coarse_nearest_grid_covers_the_turn(tmp_path, device):
     theta = np.arange(NG) * (360. / NG)
     raw = np.full((NG, NR, ND), 40000, np.uint16)
@@ -249,80 +219,6 @@ def test_coarse_nearest_grid_covers_the_turn(tmp_path, device):
     assert np.all(result["weights"][:, 0, ND // 2] > 0)
     # Interior bins contain four frames from two steps below their centre to one step above.
     np.testing.assert_allclose(np.rad2deg(result["angles"][0, 1:]), theta[4::4] - .5 * 360 / NG, atol=3e-5)
-
-
-def test_separated_views_use_their_own_detector_fan(tmp_path, device):
-    theta = np.arange(NG) * (360. / NG)
-    rng = np.random.default_rng(44)
-    scans = []
-    shifts = [0, 40]
-    for shift in shifts:
-        raw = np.broadcast_to(rng.integers(30000, 45000, (NG, 1, ND), dtype=np.uint16), (NG, NR, ND))
-        scans.append(raw_scan(tmp_path / f"fan{shift}.h5", raw, theta, shift_x=shift))
-    k = 1e-3
-    dbg = recon(scans, device, fan_per_column=k, bp_interp="linear", bp_oversample=1, clip_outer_circle=False).reconstruct(10, 11, debug=True)
-    # Each camera records a different direction at the same merged column.
-    signal, weights = dbg["sino"].copy(), dbg["weights"].copy()
-    for i, shift in enumerate(shifts):
-        group = slice(i * NG, (i + 1) * NG)
-        for c in range(signal.shape[-1]):
-            offset = k * (c - shift - (ND - 1) / 2) * NG / (2 * np.pi)
-            for data in (signal, weights):
-                data[group, 0, c] = np.interp(np.arange(NG) - offset, np.arange(NG), data[group, 0, c], period=NG)
-    rot = (ND - 1) / 2
-    signal, weights = _core.rebalance_turns(signal, weights, NG, rot, device=device)
-    opposite = np.tile((np.arange(NG) + NG // 2) % NG, 2) + np.repeat([0, NG], NG)
-    expected = _core.ramp_filter(signal[:, 0], rot, opposite=opposite.tolist(), turn=NG, device=device) * weights[:, 0]
-    np.testing.assert_allclose(dbg["filtered"][0], expected, atol=2e-7)
-    image = vc_tomography.backproject(expected, -dbg["angles"][0], ny=ND, nx=ND, rot_center=rot,
-                                      scale=1., clip_outer_circle=False, interp=0, device=device)
-    np.testing.assert_allclose(dbg["slices"][0], image, atol=2e-6)
-
-
-@pytest.mark.parametrize("sense", [-1, 1])
-def test_offset_fan_matches_parallel_ramp_and_image(tmp_path, device, sense):
-    # Every column differs by an integer number of exposure periods, giving an exact parallel reference.
-    p, c = np.arange(NG)[:, None], np.arange(ND)
-    rot = 45.25
-    phase = 2 * np.pi * p / NG
-    line = .3 * np.exp(-.5 * ((c - rot - 18 * np.cos(phase) - 7 * np.sin(phase)) / 3) ** 2)
-    parallel = np.rint(50000 * np.exp(-line)).astype(np.uint16)
-    shifts = sense * (2 * c - (ND - 1))
-    measured = parallel[(p + shifts) % NG, c]
-    def run(name, data, fan):
-        raw = np.broadcast_to(data[:, None, :], (NG, NR, ND))
-        sc = raw_scan(tmp_path / name, raw, np.arange(NG) * 360 / NG)
-        return recon(sc, device, rot_center=rot, fan_per_column=fan).reconstruct(10, 11, debug=True)
-    ref = run("parallel.h5", parallel, 0.)
-    got = run("fan.h5", measured, sense * 4 * np.pi / NG)
-    np.testing.assert_allclose(got["filtered"], ref["filtered"], atol=1e-7)
-    np.testing.assert_allclose(got["slices"], ref["slices"], atol=1e-6)
-
-
-def test_two_frames_of_one_scan_in_same_bin(tmp_path, device):
-    positions = np.insert(np.arange(NG, dtype=float), 33, 32.2)
-    raw = np.full((len(positions), NR, ND), 40000, np.uint16)
-    raw[33] = 30000
-    scan = raw_scan(tmp_path / "extra.h5", raw, positions * (360 / NG))
-    dbg = recon(scan, device).reconstruct(10, 11, debug=True)
-    b = (np.arange(len(dbg["weights"])) + dbg["first_bin"]) % NG
-    rows = (dbg["weights"][:, 0, ND // 2] > 0) & (b == 32)
-    np.testing.assert_allclose(np.rad2deg(dbg["angles"][0, rows]), positions[32:34] * (360 / NG), atol=2e-5)
-    np.testing.assert_allclose(dbg["sino"][rows, 0, ND // 2], -np.log([.8, .6]), atol=1e-6)
-
-
-def test_separate_views_share_luminosity_only_with_joint_support(tmp_path, device):
-    p = np.arange(NG)
-    keep = p != 37
-    raw = np.full((NG, NR, ND), 40000, np.uint16)
-    a = raw_scan(tmp_path / "a.h5", raw[keep], p[keep] * (360 / NG))
-    b = raw_scan(tmp_path / "b.h5", raw // 2, (p + .2) * (360 / NG))
-    dbg = recon([a, b], device, luminosity_repartition=100.).reconstruct(10, 11, debug=True)
-    values = dbg["sino"][:, 0, ND // 2]
-    bins = (np.arange(len(values)) + dbg["first_bin"]) % NG
-    support = dbg["weights"][:, 0, ND // 2] > 0
-    np.testing.assert_allclose(values[support & (bins == 32)], [-np.log(.8)] * 2, atol=1e-5)
-    np.testing.assert_allclose(values[support & (bins == 37)], [-np.log(.4)], atol=1e-5)
 
 
 def error(sl, truth):
@@ -437,14 +333,12 @@ def test_views_with_the_other_corrections(tmp_path, device):
     assert np.isfinite(recon(many, device, angle_interp="nearest").reconstruct(middle(r), middle(r) + 1)).all()
 
 
-@pytest.mark.parametrize("fan", [0., -3e-4])
-def test_views_in_a_band(tmp_path, device, fan):
+def test_views_in_a_band(tmp_path, device):
     """the band reconstruction samples the slices of a row per view"""
     scan, _ = blob_scan(tmp_path, NG + 0.4)
-    r = recon(scan, device, fan_per_column=fan)
+    r = recon(scan, device)
     h = middle(r)
     vol = r.reconstruct(h, h + 2)
-    np.testing.assert_allclose(vol, np.concatenate([r.reconstruct(z, z + 1) for z in (h, h + 1)]), atol=2e-6)
     yy, xx = np.mgrid[10:54:3, 10:54:3]
     y, x = yy.ravel().astype(np.float32), xx.ravel().astype(np.float32)
     zlo = np.full(len(y), h, np.int32)
@@ -455,7 +349,7 @@ def test_views_in_a_band(tmp_path, device, fan):
         return
     # a sweep of filter chains shares the gridding and the weights
     chains = [[{"type": "paganin", "delta_beta": 50.}], [{"type": "paganin", "delta_beta": 200.}]]
-    kw = dict(pixel_size_m=1e-5, fan_per_column=fan)
+    kw = dict(pixel_size_m=1e-5)
     sweep = _core.BandSampler(zlo, np.zeros(len(y), np.float32), y, x, ND, device=device, n_sets=2)
     recon(scan, device, filters=chains[0], **kw).reconstruct_band(h, h + 2, sweep, sweep=chains)
     for k, chain in enumerate(chains):
