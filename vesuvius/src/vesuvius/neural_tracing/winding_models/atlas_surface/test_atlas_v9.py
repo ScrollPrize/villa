@@ -117,6 +117,24 @@ def test_hysteresis_and_ballistic_cavity_coasting():
     assert abs(k30 - k20) == 1
     assert abs(k30 - k10) == 2
 
+    # Verify GPU-accelerated ballistic streamline tracer matches CPU identically!
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
+        trace_ballistic_streamlines_cube_gpu,
+    )
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    field_4ch = torch.cat([
+        torch.from_numpy(band_p)[None, None],
+        torch.from_numpy(normal_zyx)[None],
+    ], dim=1).to(dev)
+    ct_t = torch.from_numpy(ct).to(dev)
+    obs_g, _ = trace_ballistic_streamlines_cube_gpu(
+        field_4ch, ct_t, patches_data, seeds_per_patch=64, max_steps=160, rng=np.random.default_rng(7)
+    )
+    assert len(obs_g) == len(obs)
+    key_fn = lambda o: (o["p_a"], o["p_b"], o["dir_a"], o["dir_b"], o["c_strict"], o["c_loose"])
+    assert sorted(key_fn(o) for o in obs_g) == sorted(key_fn(o) for o in obs)
+
 
 def test_scroll_graph_cycle_consistency_rejects_bad_edge():
     """Verify inconsistent cycle k_AC != k_AB + k_BC drops the bad edge and preserves clean ones."""

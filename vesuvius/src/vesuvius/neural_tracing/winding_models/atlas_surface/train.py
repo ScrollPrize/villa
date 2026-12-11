@@ -528,9 +528,12 @@ def _log_train_batch_audit(
 class _V9TrainStepModule(nn.Module):
     """Single-forward DDP wrapper computing the 5 orthogonal v9 losses."""
 
-    def __init__(self, model: AtlasV9Model):
+    def __init__(self, model: AtlasV9Model, *, compile_loss: bool = False):
         super().__init__()
         self.model = model
+        self._band_orient_fn = (
+            torch.compile(band_and_orient_loss) if compile_loss else band_and_orient_loss
+        )
 
     def forward(
         self,
@@ -559,7 +562,7 @@ class _V9TrainStepModule(nn.Module):
         band_p = out["band"].sigmoid()
 
         # 1 & 2) Band BCE + Orientation Tensor Q Frobenius MSE
-        l_band, l_orient, m_bo = band_and_orient_loss(
+        l_band, l_orient, m_bo = self._band_orient_fn(
             out["band"],
             out["Q"],
             t_band,
@@ -949,11 +952,13 @@ def main() -> None:
         ema_model.load_state_dict(esd, strict=True)
         resumed_ema_sd = None
 
-    if bool(cfg.get("compile_model", False)) and device.type == "cuda":
+    use_compile = bool(cfg.get("compile_model", False)) and device.type == "cuda"
+    if use_compile:
         model = torch.compile(model)
         ema_model = torch.compile(ema_model)
 
     base_model = model._orig_mod if hasattr(model, "_orig_mod") else model
+    ema_base = ema_model._orig_mod if hasattr(ema_model, "_orig_mod") else ema_model
     groups = base_model.parameter_groups(
         down_projection_lr=float(cfg["down_projection_lr"]),
         backbone_lr=float(cfg["backbone_lr"]),
@@ -966,9 +971,15 @@ def main() -> None:
         opt.load_state_dict(resumed_opt_sd)
         resumed_opt_sd = None
 
-    wrapper = _V9TrainStepModule(model)
+    wrapper = _V9TrainStepModule(model, compile_loss=use_compile)
     ddp_runner = (
-        DDP(wrapper, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)
+        DDP(
+            wrapper,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            broadcast_buffers=False,
+            gradient_as_bucket_view=True,
+        )
         if is_ddp
         else wrapper
     )
@@ -1031,7 +1042,7 @@ def main() -> None:
     log_path = out_dir / "log.jsonl"
     if is_main and bool(cfg.get("val_on_start", True)) and not _has_logged_val_step(log_path, start_step):
         vm = run_validation(
-            ema_model, val_loader, device, out_dir, start_step,
+            ema_base, val_loader, device, out_dir, start_step,
             max_batches=int(cfg["val_batches"]),
             n_vis_cubes=int(cfg.get("n_vis_cubes", 4)),
         )
@@ -1053,8 +1064,8 @@ def main() -> None:
     stream = iter(train_loader)
     t_log = time.time()
     data_t = 0.0
-    acc_loss = 0.0
-    acc_m: dict[str, list[float]] = {}
+    acc_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+    acc_m_t: dict[str, list[torch.Tensor]] = {}
     acc_n = 0
     total_steps = int(cfg["steps"])
     inv_accum = 1.0 / float(accum)
@@ -1082,7 +1093,6 @@ def main() -> None:
         )
 
         opt.zero_grad(set_to_none=True)
-        step_loss = 0.0
         for micro_i in range(accum):
             sync_ctx = (
                 ddp_runner.no_sync()
@@ -1105,45 +1115,40 @@ def main() -> None:
                     ema_model=ema_model,
                 )
                 (loss * inv_accum).backward()
-            step_loss += float(loss.detach().item()) * inv_accum
+            # Keep metric accumulation on GPU -> zero per-step .item() CUDA sync stalls!
+            acc_loss_t = acc_loss_t + loss.detach().float() * inv_accum
             for k, v in m_all.items():
-                fv = float(v.detach().item())
-                if math.isfinite(fv):
-                    acc_m.setdefault(k, []).append(fv)
+                acc_m_t.setdefault(k, []).append(v.detach().float())
 
         # Keep AdamW step=0 & zero weight decay on delayed backbone/down_projection groups!
         zero_delayed_backbone_grads(opt)
 
-        # Clip and log per-group grad norms
-        gnorms: dict[str, float] = {}
+        # Clip and accumulate per-group grad norms on GPU (zero per-step .item() sync!)
         for pg in opt.param_groups:
             if float(pg["lr"]) > 0.0:
                 gn = torch.nn.utils.clip_grad_norm_(pg["params"], 1.0)
-                gnorms[f"gn_{pg['name'][:3]}"] = float(gn.item())
-        for k, v in gnorms.items():
-            if math.isfinite(v):
-                acc_m.setdefault(k, []).append(v)
+                acc_m_t.setdefault(f"gn_{pg['name'][:3]}", []).append(gn.detach().float())
 
         opt.step()
         update_ema_model(
-            ema_model._orig_mod if hasattr(ema_model, "_orig_mod") else ema_model,
+            ema_base,
             base_model,
             step=step,
             max_decay=float(cfg["ema"]),
         )
-        acc_loss += step_loss
         acc_n += 1
 
         # Log crisp human-verifiable TRAINING batch target + prediction (+ multiview) audits on rank 0
+        # Use eager `base_model` / `ema_base` so B=1 audit never triggers torch.compile recompilation!
         if is_main:
             is_train_vis = (step == start_step + 1) or (step % int(cfg["val_every"]) == 0) or (step == total_steps)
             if is_train_vis:
-                _log_train_batch_audit(model, ema_model, batch, device, out_dir / "vis_train", step)
+                _log_train_batch_audit(base_model, ema_base, batch, device, out_dir / "vis_train", step)
                 if bool(batch["mv_has_pair"].item()):
                     logged_first_mv = True
             elif (not logged_first_mv) and bool(batch["mv_has_pair"].item()):
                 _log_train_batch_audit(
-                    model, ema_model, batch, device, out_dir / "vis_train", step, multiview_only=True
+                    base_model, ema_base, batch, device, out_dir / "vis_train", step, multiview_only=True
                 )
                 logged_first_mv = True
 
@@ -1152,9 +1157,17 @@ def main() -> None:
                 dt = max(time.time() - t_log, 1e-3)
                 crops_s = (acc_n * batch_size * accum * world_size) / dt
                 vram_g = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else 0.0
-                avg = {k: (sum(vs) / len(vs)) for k, vs in acc_m.items() if vs}
+                avg: dict[str, float] = {}
+                for k, vs in acc_m_t.items():
+                    if not vs:
+                        continue
+                    stk = torch.stack(vs)
+                    fin = torch.isfinite(stk)
+                    if bool(fin.any()):
+                        avg[k] = float(stk[fin].mean().item())
+                loss_avg = float(acc_loss_t.item()) / max(acc_n, 1)
                 print(
-                    f"[IT {step:6d}] loss={acc_loss/max(acc_n,1):.3f} band={avg.get('band_loss',0):.3f} "
+                    f"[IT {step:6d}] loss={loss_avg:.3f} band={avg.get('band_loss',0):.3f} "
                     f"Q={avg.get('orient_loss',0):.3f} pgt={avg.get('phase_gt_loss',0):.3f} "
                     f"a_mae={avg.get('phase_case_a_mae',0):.3f} d2={avg.get('phase_d2_loss',0):.4f} "
                     f"tan={avg.get('phase_tan_loss',0):.4f} gf={avg.get('phase_gfloor_loss',0):.3f} "
@@ -1165,14 +1178,14 @@ def main() -> None:
                 )
             t_log = time.time()
             data_t = 0.0
-            acc_loss = 0.0
-            acc_m.clear()
+            acc_loss_t.zero_()
+            acc_m_t.clear()
             acc_n = 0
 
         if step % int(cfg["val_every"]) == 0 or step == total_steps:
             if is_main:
                 vm = run_validation(
-                    ema_model, val_loader, device, out_dir, step,
+                    ema_base, val_loader, device, out_dir, step,
                     max_batches=int(cfg["val_batches"]),
                     n_vis_cubes=int(cfg.get("n_vis_cubes", 4)),
                 )

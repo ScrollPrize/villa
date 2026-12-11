@@ -54,7 +54,7 @@ def band_and_orient_loss(
         device=band_logits.device,
         dtype=torch.float32,
     )
-    w = weights[code.long()]
+    w = weights[code.to(torch.int32)]
     pw = (
         torch.tensor(float(band_pos_weight), device=band_logits.device, dtype=torch.float32)
         if float(band_pos_weight) != 1.0
@@ -68,23 +68,20 @@ def band_and_orient_loss(
     )
     l_band = (bce * w).sum() / w.sum().clamp_min(1.0)
 
-    # Convert CPU int8 target_normal (B, 3, Z, Y, X) -> exact rank-1 Q_gt on GPU
-    tgt_n = target_normal_zyx.float() / 127.0
-    known = tgt_n.square().sum(dim=1) > 0.25
-    if bool(known.any()):
-        Q_gt = normal_to_Q(tgt_n, channel_dim=1)
-        dq = Q_pred.float() - Q_gt
-        dq_zz, dq_yy, dq_zy, dq_zx, dq_yx = dq.unbind(dim=1)
-        # Exact Frobenius squared norm: ||dQ||_F^2 = dzz^2 + dyy^2 + (dzz+dyy)^2 + 2*(dzy^2 + dzx^2 + dyx^2)
-        frob_sq = (
-            dq_zz.square()
-            + dq_yy.square()
-            + (dq_zz + dq_yy).square()
-            + 2.0 * (dq_zy.square() + dq_zx.square() + dq_yx.square())
-        )
-        l_orient = frob_sq[known].mean()
-    else:
-        l_orient = Q_pred.float().sum() * 0.0
+    # Convert CPU int8 target_normal (B, 3, Z, Y, X) -> exact rank-1 Q_gt on GPU (branchless, zero host sync!)
+    tgt_n = target_normal_zyx.float() * (1.0 / 127.0)
+    known_f = (tgt_n.square().sum(dim=1) > 0.25).to(torch.float32)
+    Q_gt = normal_to_Q(tgt_n, channel_dim=1)
+    dq = Q_pred.float() - Q_gt
+    dq_zz, dq_yy, dq_zy, dq_zx, dq_yx = dq.unbind(dim=1)
+    # Exact Frobenius squared norm: ||dQ||_F^2 = dzz^2 + dyy^2 + (dzz+dyy)^2 + 2*(dzy^2 + dzx^2 + dyx^2)
+    frob_sq = (
+        dq_zz.square()
+        + dq_yy.square()
+        + (dq_zz + dq_yy).square()
+        + 2.0 * (dq_zy.square() + dq_zx.square() + dq_yx.square())
+    )
+    l_orient = (frob_sq * known_f).sum() / known_f.sum().clamp_min(1.0)
 
     return l_band, l_orient, {
         "band_loss": l_band.detach(),
@@ -226,8 +223,17 @@ def phase_gt_loss(
     case_a_losses, case_a_maes, p24_losses = [], [], []
     case_b_iso_losses, case_b_bound_losses = [], []
 
+    # One bulk CPU pull of tiny (M,) sheet metadata instead of ~40 per-sheet CUDA .item() syncs
+    cidx_list = sheet_cube_idx.detach().cpu().tolist()
+    wid_list = sheet_wrap_id.detach().cpu().tolist()
+    v_cnt_list = sheet_valid.sum(dim=1).detach().cpu().tolist()
+    sheets_by_cube: list[list[int]] = [[] for _ in range(b)]
+    for si, ci_val in enumerate(cidx_list):
+        if 0 <= ci_val < b and v_cnt_list[si] >= 8:
+            sheets_by_cube[ci_val].append(si)
+
     for ci in range(b):
-        s_indices = torch.nonzero(sheet_cube_idx == ci, as_tuple=False)[:, 0].tolist()
+        s_indices = sheets_by_cube[ci]
         if not s_indices:
             continue
 
@@ -240,13 +246,11 @@ def phase_gt_loss(
 
         for si in s_indices:
             vm = sheet_valid[si]
-            if int(vm.sum().item()) < 8:
-                continue
             p96_s = p96_all[si, vm]
             p24_s = p24_all[si, vm]
             pts_s = sheet_pts_zyx[si, vm]
             nrm_s = sheet_normals[si, vm]
-            wid = int(sheet_wrap_id[si].item())
+            wid = int(wid_list[si])
             if wid >= 0:
                 cert_96.append(p96_s)
                 cert_24.append(p24_s)
@@ -259,10 +263,10 @@ def phase_gt_loss(
         if has_case_a:
             l_pos, c_pos = _eval_case_a_loss(cert_96, cert_ks, +1.0, beta=beta)
             l_neg, c_neg = _eval_case_a_loss(cert_96, cert_ks, -1.0, beta=beta)
-            if float(l_pos.detach().item()) <= float(l_neg.detach().item()):
-                sigma, l_a, c_a = +1.0, l_pos, c_pos
-            else:
-                sigma, l_a, c_a = -1.0, l_neg, c_neg
+            use_pos = l_pos.detach() <= l_neg.detach()
+            l_a = torch.where(use_pos, l_pos, l_neg)
+            c_a = torch.where(use_pos, c_pos, c_neg)
+            sigma = torch.where(use_pos, l_pos.new_tensor(1.0), l_pos.new_tensor(-1.0))
             case_a_losses.append(l_a)
             with torch.no_grad():
                 mae_a = torch.stack(
@@ -376,19 +380,18 @@ def phase_geom_reg_loss(
             & ct_fg[:, 1:-1, 1:-1, 2:] & ct_fg[:, 1:-1, 1:-1, :-2]
         )
 
-    # 1) Voxel-unit second derivative d2_vx = d2_96 / h^2 (Huber beta = 0.01)
+    # 1) Voxel-unit second derivative d2_vx = d2_96 / h^2 (Huber beta = 0.01, branchless!)
     c0 = phi[:, 1:-1, 1:-1, 1:-1]
     d2z = (phi[:, 2:, 1:-1, 1:-1] - 2.0 * c0 + phi[:, :-2, 1:-1, 1:-1]) * inv_h2
     d2y = (phi[:, 1:-1, 2:, 1:-1] - 2.0 * c0 + phi[:, 1:-1, :-2, 1:-1]) * inv_h2
     d2x = (phi[:, 1:-1, 1:-1, 2:] - 2.0 * c0 + phi[:, 1:-1, 1:-1, :-2]) * inv_h2
-    if bool(fg_in.any()):
-        l_d2 = (
-            F.smooth_l1_loss(d2z[fg_in], torch.zeros_like(d2z[fg_in]), beta=0.01)
-            + F.smooth_l1_loss(d2y[fg_in], torch.zeros_like(d2y[fg_in]), beta=0.01)
-            + F.smooth_l1_loss(d2x[fg_in], torch.zeros_like(d2x[fg_in]), beta=0.01)
-        ) / 3.0
-    else:
-        l_d2 = phi.sum() * 0.0
+    fg_f = fg_in.to(phi.dtype)
+    fg_den = fg_f.sum().clamp_min(1.0)
+    l_d2 = (
+        (F.smooth_l1_loss(d2z, torch.zeros_like(d2z), beta=0.01, reduction="none") * fg_f).sum()
+        + (F.smooth_l1_loss(d2y, torch.zeros_like(d2y), beta=0.01, reduction="none") * fg_f).sum()
+        + (F.smooth_l1_loss(d2x, torch.zeros_like(d2x), beta=0.01, reduction="none") * fg_f).sum()
+    ) / (3.0 * fg_den)
 
     # 2) Band-guided eigenvector tangential alignment + normalized anti-stall floor
     eff_tan_w = float(tan_weight) * float(band_guided_scale)
@@ -425,10 +428,10 @@ def phase_geom_reg_loss(
         else:
             l_tan = phi.sum() * 0.0
 
-        if eff_gf_w > 0.0 and bool(stall_mask.any()):
-            g_st = torch.stack((gz[stall_mask], gy[stall_mask], gx[stall_mask]), dim=-1)
-            g_mag = (g_st.square().sum(dim=-1) + 1e-8).sqrt()
-            l_gfloor = F.relu(1.0 - g_mag / float(gfloor_thresh_vx)).square().mean()
+        if eff_gf_w > 0.0:
+            st_f = stall_mask.to(phi.dtype)
+            g_mag = (gz.square() + gy.square() + gx.square() + 1e-8).sqrt()
+            l_gfloor = (F.relu(1.0 - g_mag / float(gfloor_thresh_vx)).square() * st_f).sum() / st_f.sum().clamp_min(1.0)
         else:
             l_gfloor = phi.sum() * 0.0
     else:
@@ -529,31 +532,31 @@ def multiview_consistency_loss(
         w_ov = taper2[s2] * (fg1[s1] & fg2[s2]).float()
         w_sum = w_ov.sum()
 
-    if float(w_sum.item()) < 16.0:
-        return zero_g, {"mv_loss": zero_g.detach(), "mv_mae": phi1_96.new_full((), float("nan"))}
-
+    w_valid = w_sum >= 16.0
+    w_den = w_sum.clamp_min(1.0)
     p1_ov = phi1_96[0, 0][s1].float()
     p2_ov = phi2_inv[s2]
 
     def _mv_eval(sign: float) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             diff_d = sign * p1_ov.detach() - p2_ov
-            c = (w_ov * diff_d).sum() / w_sum
+            c = (w_ov * diff_d).sum() / w_den
             # 3-step IRLS Huber offset for robustness
             for _ in range(3):
                 r = (diff_d - c).abs()
                 rw = w_ov * torch.where(r <= float(beta), torch.ones_like(r), float(beta) / r.clamp_min(1e-8))
                 c = (rw * diff_d).sum() / rw.sum().clamp_min(1e-8)
         res = sign * p1_ov - p2_ov - c
-        loss_s = (w_ov * F.smooth_l1_loss(res, torch.zeros_like(res), beta=float(beta), reduction="none")).sum() / w_sum
-        mae_s = (w_ov * res.detach().abs()).sum() / w_sum
+        loss_s = (w_ov * F.smooth_l1_loss(res, torch.zeros_like(res), beta=float(beta), reduction="none")).sum() / w_den
+        mae_s = (w_ov * res.detach().abs()).sum() / w_den
         return loss_s, mae_s
 
     l_pos, m_pos = _mv_eval(+1.0)
     l_neg, m_neg = _mv_eval(-1.0)
-    if float(l_pos.detach().item()) <= float(l_neg.detach().item()):
-        return l_pos, {"mv_loss": l_pos.detach(), "mv_mae": m_pos}
-    return l_neg, {"mv_loss": l_neg.detach(), "mv_mae": m_neg}
+    use_pos = l_pos.detach() <= l_neg.detach()
+    l_best = torch.where(w_valid, torch.where(use_pos, l_pos, l_neg), zero_g)
+    m_best = torch.where(w_valid, torch.where(use_pos, m_pos, m_neg), phi1_96.new_full((), float("nan")))
+    return l_best, {"mv_loss": l_best.detach(), "mv_mae": m_best}
 
 
 # ---------------------------------------------------------------------------

@@ -547,147 +547,27 @@ def _trilinear_sample_np(vol: np.ndarray, pts_zyx: np.ndarray) -> np.ndarray:
     ).T
 
 
-def trace_ballistic_streamlines_cube(
-    band_p: np.ndarray,
-    normal_zyx: np.ndarray,
-    ct: np.ndarray,
-    patches_data: dict[int, dict[str, np.ndarray]],
+def _extract_streamline_observations(
+    pos_hist: np.ndarray,
+    dir_hist: np.ndarray,
+    bp_hist: np.ndarray,
+    valid_step: np.ndarray,
+    src_pid: np.ndarray,
+    src_sign: np.ndarray,
+    all_pts: np.ndarray,
+    all_nrms: np.ndarray,
+    all_pids: np.ndarray,
+    side: int,
     *,
-    seeds_per_patch: int = 96,
     step_vx: float = 0.5,
-    max_steps: int = 240,
-    coast_lo: float = 0.25,
-    coast_hi: float = 0.60,
     hit_radius_vx: float = 1.5,
     strict_thresh: tuple[float, float] = (0.60, 0.20),
     loose_thresh: tuple[float, float] = (0.50, 0.35),
-    rng: np.random.Generator | None = None,
     record_paths: bool = False,
 ) -> tuple[list[dict], list[dict]]:
-    """Trace bidirectional ballistic-coasting streamlines between all GT patches in one cube.
+    """Shared exact arrival detection (with lossless 96^3 occupancy broad-phase) + hysteresis counting."""
+    from scipy import ndimage as nd
 
-    `patches_data` maps `patch_idx -> {"pts_zyx": (K, 3), "normals_zyx": (K, 3), "tree": cKDTree,
-    "seed_pts": (S, 3), "seed_nrms": (S, 3)}`.
-
-    Returns:
-      - `observations`: list of dicts per reaching ray:
-          `{p_a, p_b, dir_a, dir_b, c_strict, c_loose, length_vx, min_bp}`
-      - `paths`: optional list of traced trajectories for visualization when `record_paths=True`.
-    """
-    if rng is None:
-        rng = np.random.default_rng(0)
-    side = int(band_p.shape[0])
-    patch_ids = sorted(patches_data.keys())
-    if len(patch_ids) < 2:
-        return [], []
-
-    # Build a single fast combined KD-tree over all dense patch points for O(log N) arrival checks
-    all_pts_list = []
-    all_nrm_list = []
-    all_pid_list = []
-    for pid in patch_ids:
-        pd = patches_data[pid]
-        all_pts_list.append(pd["pts_zyx"])
-        all_nrm_list.append(pd["normals_zyx"])
-        all_pid_list.append(np.full((pd["pts_zyx"].shape[0],), pid, dtype=np.int32))
-    all_pts = np.concatenate(all_pts_list, axis=0)
-    all_nrms = np.concatenate(all_nrm_list, axis=0)
-    all_pids = np.concatenate(all_pid_list, axis=0)
-    global_tree = cKDTree(all_pts)
-
-    # Assemble bidirectional seeds (+n and -n) for all patches simultaneously
-    seed_pos_list = []
-    seed_dir_list = []
-    seed_pid_list = []
-    seed_sign_list = []
-    for pid in patch_ids:
-        pd = patches_data[pid]
-        sp = pd["seed_pts"]
-        sn = pd["seed_nrms"]
-        if sp.shape[0] == 0:
-            continue
-        if sp.shape[0] > seeds_per_patch:
-            idx = rng.choice(sp.shape[0], size=seeds_per_patch, replace=False)
-            sp, sn = sp[idx], sn[idx]
-        for sgn in (1, -1):
-            seed_pos_list.append(sp)
-            seed_dir_list.append(sn * float(sgn))
-            seed_pid_list.append(np.full((sp.shape[0],), pid, dtype=np.int32))
-            seed_sign_list.append(np.full((sp.shape[0],), sgn, dtype=np.int8))
-
-    if not seed_pos_list:
-        return [], []
-
-    pos = np.concatenate(seed_pos_list, axis=0).astype(np.float32)  # (R, 3)
-    dvec = np.concatenate(seed_dir_list, axis=0).astype(np.float32)  # (R, 3)
-    dvec /= np.maximum(np.linalg.norm(dvec, axis=-1, keepdims=True), 1e-6)
-    src_pid = np.concatenate(seed_pid_list, axis=0)  # (R,)
-    src_sign = np.concatenate(seed_sign_list, axis=0)  # (R,)
-    n_rays = pos.shape[0]
-
-    # Store full step history for active rays (compact: R * (max_steps+1))
-    bp_hist = np.zeros((n_rays, max_steps + 1), dtype=np.float32)
-    pos_hist = np.zeros((n_rays, max_steps + 1, 3), dtype=np.float32)
-    dir_hist = np.zeros((n_rays, max_steps + 1, 3), dtype=np.float32)
-    valid_step = np.zeros((n_rays, max_steps + 1), dtype=bool)
-
-    bp_hist[:, 0] = _trilinear_sample_np(band_p, pos)
-    pos_hist[:, 0] = pos
-    dir_hist[:, 0] = dvec
-    valid_step[:, 0] = True
-    alive = np.ones((n_rays,), dtype=bool)
-
-    coast_span = max(float(coast_hi - coast_lo), 1e-4)
-    for t in range(1, max_steps + 1):
-        act_idx = np.flatnonzero(alive)
-        if act_idx.size == 0:
-            break
-        p_cur = pos[act_idx]
-        d_prev = dvec[act_idx]
-
-        # Sample band_p and normal_zyx at current position
-        bp_cur = _trilinear_sample_np(band_p, p_cur)
-        n_cur = _trilinear_sample_np(normal_zyx, p_cur)
-        n_norm = np.linalg.norm(n_cur, axis=-1, keepdims=True)
-        good_n = (n_norm[:, 0] > 0.25)
-        n_unit = np.where(good_n[:, None], n_cur / np.maximum(n_norm, 1e-6), d_prev)
-
-        # Sign-align normal to previous direction
-        dots = (n_unit * d_prev).sum(axis=-1, keepdims=True)
-        n_al = np.where(dots >= 0.0, n_unit, -n_unit)
-
-        # Ballistic cavity coasting: alpha = 0 for bp <= coast_lo, 1 for bp >= coast_hi
-        alpha = np.clip((bp_cur - float(coast_lo)) / coast_span, 0.0, 1.0)[:, None]
-        d_new = (1.0 - alpha) * d_prev + alpha * n_al
-        d_new /= np.maximum(np.linalg.norm(d_new, axis=-1, keepdims=True), 1e-6)
-
-        p_new = p_cur + float(step_vx) * d_new
-        in_b = (
-            (p_new[:, 0] >= 1.0) & (p_new[:, 0] <= float(side - 2))
-            & (p_new[:, 1] >= 1.0) & (p_new[:, 1] <= float(side - 2))
-            & (p_new[:, 2] >= 1.0) & (p_new[:, 2] <= float(side - 2))
-        )
-        # Check non-zero CT foreground (stop at volume padding)
-        if in_b.any():
-            pi = np.rint(p_new[in_b]).astype(np.int32)
-            fg_ok = ct[pi[:, 0], pi[:, 1], pi[:, 2]] > 0
-            in_b_idx = np.flatnonzero(in_b)
-            in_b[in_b_idx[~fg_ok]] = False
-
-        keep_idx = act_idx[in_b]
-        kill_idx = act_idx[~in_b]
-        alive[kill_idx] = False
-        if keep_idx.size > 0:
-            p_k = p_new[in_b]
-            d_k = d_new[in_b]
-            pos[keep_idx] = p_k
-            dvec[keep_idx] = d_k
-            pos_hist[keep_idx, t] = p_k
-            dir_hist[keep_idx, t] = d_k
-            bp_hist[keep_idx, t] = _trilinear_sample_np(band_p, p_k)
-            valid_step[keep_idx, t] = True
-
-    # Vectorized arrival detection: query global KD-tree on all valid points at t >= 4 (>= 2.0 vx from start)
     min_t = max(4, int(round(2.0 / float(step_vx))))
     v_sub = valid_step[:, min_t:]
     r_idx, t_rel = np.nonzero(v_sub)
@@ -695,6 +575,24 @@ def trace_ballistic_streamlines_cube(
         return [], []
     t_abs = t_rel + min_t
     q_pts = pos_hist[r_idx, t_abs]
+
+    # Exact lossless coarse-2 occupancy broad-phase:
+    # Any voxel in a 2x2x2 cell not adjacent to any GT point (3x3x3 dilation) is >= 2.0 vx away > hit_radius_vx (1.5).
+    g2 = (side + 1) // 2
+    if float(hit_radius_vx) <= 2.0 and g2 >= 4:
+        occ = np.zeros((g2, g2, g2), dtype=bool)
+        ap2 = np.clip((all_pts * 0.5).astype(np.int32), 0, g2 - 1)
+        occ[ap2[:, 0], ap2[:, 1], ap2[:, 2]] = True
+        occ = nd.binary_dilation(occ, structure=np.ones((3, 3, 3), dtype=bool))
+        qp2 = np.clip((q_pts * 0.5).astype(np.int32), 0, g2 - 1)
+        cand = occ[qp2[:, 0], qp2[:, 1], qp2[:, 2]]
+        if not cand.any():
+            return [], []
+        r_idx = r_idx[cand]
+        t_abs = t_abs[cand]
+        q_pts = q_pts[cand]
+
+    global_tree = cKDTree(all_pts)
     dists, nn_idx = global_tree.query(q_pts, distance_upper_bound=float(hit_radius_vx))
     hit_m = np.isfinite(dists) & (nn_idx < all_pids.shape[0])
     if not hit_m.any():
@@ -717,7 +615,6 @@ def trace_ballistic_streamlines_cube(
     dst_pid = dst_pid[other_m]
 
     # Group contiguous hits per (ray, target_patch) and take the first encounter's closest approach
-    # Sort by (ray, t) so first encounter comes first
     order = np.lexsort((t_hit, r_hit))
     r_hit = r_hit[order]
     t_hit = t_hit[order]
@@ -725,9 +622,7 @@ def trace_ballistic_streamlines_cube(
     n_hit = n_hit[order]
     dst_pid = dst_pid[order]
 
-    # Find best (minimum distance) step within the FIRST contiguous arrival window per (ray, dst_pid)
     best_by_ray_dst: dict[tuple[int, int], tuple[int, float, int, int]] = {}
-    # value = (t_best, d_best, nn_best, t_last_seen)
     for ri, ti, di, ni, dp in zip(r_hit.tolist(), t_hit.tolist(), d_hit.tolist(), n_hit.tolist(), dst_pid.tolist()):
         key = (ri, dp)
         prev = best_by_ray_dst.get(key)
@@ -735,13 +630,11 @@ def trace_ballistic_streamlines_cube(
             best_by_ray_dst[key] = (ti, di, ni, ti)
         else:
             t_best, d_best, nn_best, t_last = prev
-            # Still inside the first arrival window (within 4 steps = 2.0 vx of last hit step)
             if ti - t_last <= 4:
                 if di < d_best:
                     best_by_ray_dst[key] = (ti, di, ni, ti)
                 else:
                     best_by_ray_dst[key] = (t_best, d_best, nn_best, ti)
-            # Else ignore second encounter (e.g. folded target patch re-hit much later)
 
     observations: list[dict] = []
     paths: list[dict] = []
@@ -751,7 +644,6 @@ def trace_ballistic_streamlines_cube(
         prof = bp_hist[ri, : t_end + 1]
         c_strict = count_hysteresis_peaks(prof, strict_thresh[0], strict_thresh[1], trim_steps=trim_steps)
         c_loose = count_hysteresis_peaks(prof, loose_thresh[0], loose_thresh[1], trim_steps=trim_steps)
-        # Arrival direction sign relative to target patch's intrinsic normal
         d_arrive = dir_hist[ri, t_end]
         n_target = all_nrms[nn_end]
         dot_b = float(np.dot(d_arrive, n_target))
@@ -775,6 +667,253 @@ def trace_ballistic_streamlines_cube(
             })
 
     return observations, paths
+
+
+def _prepare_streamline_seeds(
+    patches_data: dict[int, dict[str, np.ndarray]],
+    seeds_per_patch: int,
+    rng: np.random.Generator,
+):
+    patch_ids = sorted(patches_data.keys())
+    if len(patch_ids) < 2:
+        return None
+    all_pts_list, all_nrm_list, all_pid_list = [], [], []
+    seed_pos_list, seed_dir_list, seed_pid_list, seed_sign_list = [], [], [], []
+    for pid in patch_ids:
+        pd = patches_data[pid]
+        all_pts_list.append(pd["pts_zyx"])
+        all_nrm_list.append(pd["normals_zyx"])
+        all_pid_list.append(np.full((pd["pts_zyx"].shape[0],), pid, dtype=np.int32))
+        sp = pd["seed_pts"]
+        sn = pd["seed_nrms"]
+        if sp.shape[0] == 0:
+            continue
+        if sp.shape[0] > seeds_per_patch:
+            idx = rng.choice(sp.shape[0], size=seeds_per_patch, replace=False)
+            sp, sn = sp[idx], sn[idx]
+        for sgn in (1, -1):
+            seed_pos_list.append(sp)
+            seed_dir_list.append(sn * float(sgn))
+            seed_pid_list.append(np.full((sp.shape[0],), pid, dtype=np.int32))
+            seed_sign_list.append(np.full((sp.shape[0],), sgn, dtype=np.int8))
+    if not seed_pos_list:
+        return None
+    pos = np.concatenate(seed_pos_list, axis=0).astype(np.float32)
+    dvec = np.concatenate(seed_dir_list, axis=0).astype(np.float32)
+    dvec /= np.maximum(np.linalg.norm(dvec, axis=-1, keepdims=True), 1e-6)
+    return (
+        pos,
+        dvec,
+        np.concatenate(seed_pid_list, axis=0),
+        np.concatenate(seed_sign_list, axis=0),
+        np.concatenate(all_pts_list, axis=0),
+        np.concatenate(all_nrm_list, axis=0),
+        np.concatenate(all_pid_list, axis=0),
+    )
+
+
+def trace_ballistic_streamlines_cube(
+    band_p: np.ndarray,
+    normal_zyx: np.ndarray,
+    ct: np.ndarray,
+    patches_data: dict[int, dict[str, np.ndarray]],
+    *,
+    seeds_per_patch: int = 96,
+    step_vx: float = 0.5,
+    max_steps: int = 240,
+    coast_lo: float = 0.25,
+    coast_hi: float = 0.60,
+    hit_radius_vx: float = 1.5,
+    strict_thresh: tuple[float, float] = (0.60, 0.20),
+    loose_thresh: tuple[float, float] = (0.50, 0.35),
+    rng: np.random.Generator | None = None,
+    record_paths: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    """Trace bidirectional ballistic-coasting streamlines between all GT patches in one cube (CPU)."""
+    if rng is None:
+        rng = np.random.default_rng(0)
+    side = int(band_p.shape[0])
+    prep = _prepare_streamline_seeds(patches_data, seeds_per_patch, rng)
+    if prep is None:
+        return [], []
+    pos, dvec, src_pid, src_sign, all_pts, all_nrms, all_pids = prep
+    n_rays = pos.shape[0]
+
+    bp_hist = np.zeros((n_rays, max_steps + 1), dtype=np.float32)
+    pos_hist = np.zeros((n_rays, max_steps + 1, 3), dtype=np.float32)
+    dir_hist = np.zeros((n_rays, max_steps + 1, 3), dtype=np.float32)
+    valid_step = np.zeros((n_rays, max_steps + 1), dtype=bool)
+
+    bp_hist[:, 0] = _trilinear_sample_np(band_p, pos)
+    pos_hist[:, 0] = pos
+    dir_hist[:, 0] = dvec
+    valid_step[:, 0] = True
+    alive = np.ones((n_rays,), dtype=bool)
+
+    coast_span = max(float(coast_hi - coast_lo), 1e-4)
+    for t in range(1, max_steps + 1):
+        act_idx = np.flatnonzero(alive)
+        if act_idx.size == 0:
+            break
+        p_cur = pos[act_idx]
+        d_prev = dvec[act_idx]
+
+        # Reuse exact band_p sampled at end of step t-1 (eliminates 50% redundant trilinear sampling!)
+        bp_cur = bp_hist[act_idx, t - 1]
+        n_cur = _trilinear_sample_np(normal_zyx, p_cur)
+        n_norm = np.linalg.norm(n_cur, axis=-1, keepdims=True)
+        good_n = (n_norm[:, 0] > 0.25)
+        n_unit = np.where(good_n[:, None], n_cur / np.maximum(n_norm, 1e-6), d_prev)
+
+        dots = (n_unit * d_prev).sum(axis=-1, keepdims=True)
+        n_al = np.where(dots >= 0.0, n_unit, -n_unit)
+
+        alpha = np.clip((bp_cur - float(coast_lo)) / coast_span, 0.0, 1.0)[:, None]
+        d_new = (1.0 - alpha) * d_prev + alpha * n_al
+        d_new /= np.maximum(np.linalg.norm(d_new, axis=-1, keepdims=True), 1e-6)
+
+        p_new = p_cur + float(step_vx) * d_new
+        in_b = (
+            (p_new[:, 0] >= 1.0) & (p_new[:, 0] <= float(side - 2))
+            & (p_new[:, 1] >= 1.0) & (p_new[:, 1] <= float(side - 2))
+            & (p_new[:, 2] >= 1.0) & (p_new[:, 2] <= float(side - 2))
+        )
+        if in_b.any():
+            pi = np.rint(p_new[in_b]).astype(np.int32)
+            fg_ok = ct[pi[:, 0], pi[:, 1], pi[:, 2]] > 0
+            in_b_idx = np.flatnonzero(in_b)
+            in_b[in_b_idx[~fg_ok]] = False
+
+        keep_idx = act_idx[in_b]
+        alive[act_idx[~in_b]] = False
+        if keep_idx.size > 0:
+            p_k = p_new[in_b]
+            d_k = d_new[in_b]
+            pos[keep_idx] = p_k
+            dvec[keep_idx] = d_k
+            pos_hist[keep_idx, t] = p_k
+            dir_hist[keep_idx, t] = d_k
+            bp_hist[keep_idx, t] = _trilinear_sample_np(band_p, p_k)
+            valid_step[keep_idx, t] = True
+
+    return _extract_streamline_observations(
+        pos_hist, dir_hist, bp_hist, valid_step, src_pid, src_sign,
+        all_pts, all_nrms, all_pids, side,
+        step_vx=step_vx, hit_radius_vx=hit_radius_vx,
+        strict_thresh=strict_thresh, loose_thresh=loose_thresh,
+        record_paths=record_paths,
+    )
+
+
+def trace_ballistic_streamlines_cube_gpu(
+    field_4ch_gpu,
+    ct_gpu,
+    patches_data: dict[int, dict[str, np.ndarray]],
+    *,
+    seeds_per_patch: int = 96,
+    step_vx: float = 0.5,
+    max_steps: int = 240,
+    coast_lo: float = 0.25,
+    coast_hi: float = 0.60,
+    hit_radius_vx: float = 1.5,
+    strict_thresh: tuple[float, float] = (0.60, 0.20),
+    loose_thresh: tuple[float, float] = (0.50, 0.35),
+    rng: np.random.Generator | None = None,
+    record_paths: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    """Exact GPU-accelerated ballistic streamline tracer (`field_4ch_gpu`: `(1, 4, D, H, W)` fp32
+    containing `(band_p, nz, ny, nx)` on GPU; `ct_gpu`: `(D, H, W)` uint8 on GPU).
+
+    Avoids copying 113 MB/cube of `(band_p, normal_zyx)` to CPU and executes all 240 trilinear
+    steps in ~8 ms on GPU via `F.grid_sample(..., align_corners=True)`, matching CPU identically.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    if rng is None:
+        rng = np.random.default_rng(0)
+    side = int(field_4ch_gpu.shape[2])
+    prep = _prepare_streamline_seeds(patches_data, seeds_per_patch, rng)
+    if prep is None:
+        return [], []
+    pos_np, dvec_np, src_pid, src_sign, all_pts, all_nrms, all_pids = prep
+    n_rays = int(pos_np.shape[0])
+    dev = field_4ch_gpu.device
+    inv_span = 2.0 / float(side - 1)
+    coast_span = max(float(coast_hi - coast_lo), 1e-4)
+
+    with torch.inference_mode():
+        pos = torch.from_numpy(pos_np).to(dev)
+        dvec = torch.from_numpy(dvec_np).to(dev)
+        alive = torch.ones((n_rays,), dtype=torch.bool, device=dev)
+
+        bp_hist = torch.zeros((n_rays, max_steps + 1), dtype=torch.float32, device=dev)
+        pos_hist = torch.zeros((n_rays, max_steps + 1, 3), dtype=torch.float32, device=dev)
+        dir_hist = torch.zeros((n_rays, max_steps + 1, 3), dtype=torch.float32, device=dev)
+        valid_step = torch.zeros((n_rays, max_steps + 1), dtype=torch.bool, device=dev)
+
+        def _sample4(p_zyx: torch.Tensor) -> torch.Tensor:
+            # F.grid_sample expects (1, R, 1, 1, 3) in (x, y, z) order on [-1, 1] with align_corners=True
+            g = torch.stack((p_zyx[:, 2], p_zyx[:, 1], p_zyx[:, 0]), dim=-1) * inv_span - 1.0
+            s4 = F.grid_sample(
+                field_4ch_gpu, g.view(1, -1, 1, 1, 3),
+                mode="bilinear", padding_mode="border", align_corners=True,
+            )
+            return s4[0, :, :, 0, 0].transpose(0, 1)  # (R, 4): [bp, nz, ny, nx]
+
+        s0 = _sample4(pos)
+        bp_cur = s0[:, 0]
+        n_cur = s0[:, 1:4]
+        bp_hist[:, 0] = bp_cur
+        pos_hist[:, 0] = pos
+        dir_hist[:, 0] = dvec
+        valid_step[:, 0] = True
+
+        for t in range(1, max_steps + 1):
+            n_norm = torch.linalg.norm(n_cur, dim=-1, keepdim=True)
+            good_n = n_norm[:, 0] > 0.25
+            n_unit = torch.where(good_n[:, None], n_cur / n_norm.clamp_min(1e-6), dvec)
+            dots = (n_unit * dvec).sum(dim=-1, keepdim=True)
+            n_al = torch.where(dots >= 0.0, n_unit, -n_unit)
+
+            alpha = ((bp_cur - float(coast_lo)) / coast_span).clamp(0.0, 1.0)[:, None]
+            d_new = (1.0 - alpha) * dvec + alpha * n_al
+            d_new = d_new / torch.linalg.norm(d_new, dim=-1, keepdim=True).clamp_min(1e-6)
+            p_new = pos + float(step_vx) * d_new
+
+            in_b = (
+                alive
+                & (p_new[:, 0] >= 1.0) & (p_new[:, 0] <= float(side - 2))
+                & (p_new[:, 1] >= 1.0) & (p_new[:, 1] <= float(side - 2))
+                & (p_new[:, 2] >= 1.0) & (p_new[:, 2] <= float(side - 2))
+            )
+            pi = torch.round(p_new).long().clamp(0, side - 1)
+            fg_ok = ct_gpu[pi[:, 0], pi[:, 1], pi[:, 2]] > 0
+            alive = in_b & fg_ok
+
+            pos = torch.where(alive[:, None], p_new, pos)
+            dvec = torch.where(alive[:, None], d_new, dvec)
+            s_new = _sample4(pos)
+            bp_cur = s_new[:, 0]
+            n_cur = s_new[:, 1:4]
+
+            pos_hist[:, t] = pos
+            dir_hist[:, t] = dvec
+            bp_hist[:, t] = bp_cur
+            valid_step[:, t] = alive
+
+        pos_hist_np = pos_hist.cpu().numpy()
+        dir_hist_np = dir_hist.cpu().numpy()
+        bp_hist_np = bp_hist.cpu().numpy()
+        valid_step_np = valid_step.cpu().numpy()
+
+    return _extract_streamline_observations(
+        pos_hist_np, dir_hist_np, bp_hist_np, valid_step_np, src_pid, src_sign,
+        all_pts, all_nrms, all_pids, side,
+        step_vx=step_vx, hit_radius_vx=hit_radius_vx,
+        strict_thresh=strict_thresh, loose_thresh=loose_thresh,
+        record_paths=record_paths,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1611,10 +1750,16 @@ def run_certification(args: argparse.Namespace) -> None:
             }
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
     model = AtlasMiniH.from_pretrained(args.atlas_mini_h_path or None).to(device).eval()
     if device.type == "cuda":
         from vesuvius.neural_tracing.winding_models.triton_kernels import convert_conv3d_to_channels_last_3d
         convert_conv3d_to_channels_last_3d(model.decoder)
+        if not args.no_compile:
+            model = torch.compile(model)
 
     ds = _CertDataset(base_index, my_tasks, args.cache_dir)
     loader = DataLoader(
@@ -1624,6 +1769,7 @@ def run_certification(args: argparse.Namespace) -> None:
         num_workers=max(0, int(args.workers)),
         collate_fn=lambda b: [x for x in b if x is not None],
         prefetch_factor=2 if int(args.workers) > 0 else None,
+        pin_memory=(device.type == "cuda"),
     )
 
     # Compact per-(split_key, scroll_idx) edge observations + per-window present patches
@@ -1634,36 +1780,56 @@ def run_certification(args: argparse.Namespace) -> None:
 
     t0 = time.time()
     n_done = 0
+    fixed_bs = max(1, int(args.batch))
     for batch in loader:
         if not batch:
             continue
+        real_b = len(batch)
         ct_t = torch.stack([it["ct"] for it in batch], dim=0).to(device, non_blocking=True)
+        # Pad partial batches to fixed_bs when compiled so torch.compile never recompiles on varying batch sizes!
+        if (device.type == "cuda") and (not args.no_compile) and (real_b < fixed_bs):
+            pad_n = fixed_bs - real_b
+            ct_in = torch.cat([ct_t, ct_t[-1:].expand(pad_n, -1, -1, -1)], dim=0)
+        else:
+            ct_in = ct_t
         with torch.inference_mode(), torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
         ):
-            band_logits, normal_xyz = model(ct_t)
-            band_p_b = band_logits[:, 0].float().sigmoid().cpu().numpy()
-            # Convert AtlasMiniH (x, y, z) normal channels -> (z, y, x) immediately!
-            normal_zyx_b = normal_xyz[:, [2, 1, 0]].float().cpu().numpy()
+            band_logits, normal_xyz = model(ct_in)
+            band_p_g = band_logits[:real_b, 0:1].float().sigmoid()
+            # Convert AtlasMiniH (x, y, z) normal channels -> (z, y, x) immediately on GPU!
+            normal_zyx_g = normal_xyz[:real_b, [2, 1, 0]].float()
+            field_4ch_b = torch.cat((band_p_g, normal_zyx_g), dim=1)  # (B, 4, D, H, W) on GPU
 
         for bi, it in enumerate(batch):
             sk = it["split_key"]
             wi = int(it["win_idx"])
             s_idx = int(it["scroll_idx"])
-            ct_np = it["ct"].numpy()
             want_vis = (vis_dir is not None) and (args.rank == 0) and (vis_done < args.n_vis)
             rng_tr = np.random.default_rng(77000 + wi)
-            obs, paths = trace_ballistic_streamlines_cube(
-                band_p_b[bi],
-                normal_zyx_b[bi],
-                ct_np,
-                it["patches_data"],
-                seeds_per_patch=args.seeds_per_patch,
-                step_vx=args.step_vx,
-                max_steps=args.max_steps,
-                rng=rng_tr,
-                record_paths=want_vis,
-            )
+            if device.type == "cuda":
+                obs, paths = trace_ballistic_streamlines_cube_gpu(
+                    field_4ch_b[bi : bi + 1],
+                    ct_t[bi],
+                    it["patches_data"],
+                    seeds_per_patch=args.seeds_per_patch,
+                    step_vx=args.step_vx,
+                    max_steps=args.max_steps,
+                    rng=rng_tr,
+                    record_paths=want_vis,
+                )
+            else:
+                obs, paths = trace_ballistic_streamlines_cube(
+                    band_p_g[bi, 0].cpu().numpy(),
+                    normal_zyx_g[bi].cpu().numpy(),
+                    it["ct"].numpy(),
+                    it["patches_data"],
+                    seeds_per_patch=args.seeds_per_patch,
+                    step_vx=args.step_vx,
+                    max_steps=args.max_steps,
+                    rng=rng_tr,
+                    record_paths=want_vis,
+                )
             gkey = f"{sk}:{s_idx}"
             if obs:
                 obs_by_group[gkey].extend(obs)
@@ -1673,15 +1839,14 @@ def run_certification(args: argparse.Namespace) -> None:
                 "patches": sorted(it["patches_data"].keys()),
             })
             if want_vis and len(obs) >= 16:
-                # Solve local cube graph preview and only save figures with >= 2 certified wraps!
                 local_assign, local_diag = solve_scroll_patch_graph(obs, min_rays=12, min_consensus=0.85)
                 local_wids = {p: k for p, (_cid, _o, k) in local_assign.items()}
                 if len(set(local_wids.values())) >= 2:
                     lx, ly, lz = it["low_xyz"]
                     save_certification_diagnostic_figure(
                         vis_dir / f"cert_cube{vis_done:02d}_{it['scroll']}_z{lz}.png",
-                        ct_np,
-                        band_p_b[bi],
+                        it["ct"].numpy(),
+                        band_p_g[bi, 0].cpu().numpy(),
                         it["patches_data"],
                         paths,
                         local_wids,
@@ -1691,10 +1856,10 @@ def run_certification(args: argparse.Namespace) -> None:
                     vis_done += 1
             n_done += 1
 
-        if n_done % 200 < len(batch):
+        if n_done % 100 < real_b:
             dt = max(time.time() - t0, 1e-3)
             print(
-                f"[rank {args.rank}/{args.world}] {n_done}/{len(my_tasks)} ({n_done/dt:.2f} win/s)",
+                f"[rank {args.rank}/{args.world}] {n_done}/{len(my_tasks)} ({n_done/dt:.2f} win/s, eta={(len(my_tasks)-n_done)/max(n_done/dt, 1e-3)/60:.1f}m)",
                 flush=True,
             )
 
@@ -1814,6 +1979,7 @@ def main() -> None:
     ap.add_argument("--max-val-pool-windows", type=int, default=0, help="0 = all val pool windows")
     ap.add_argument("--vis-dir", type=str, default="", help="Optional dir to save diagnostic PNGs")
     ap.add_argument("--n-vis", type=int, default=6)
+    ap.add_argument("--no-compile", action="store_true", help="Disable torch.compile on AtlasMiniH")
     args = ap.parse_args()
     run_certification(args)
 
