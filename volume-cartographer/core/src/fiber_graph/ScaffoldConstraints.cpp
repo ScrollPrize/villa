@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -1010,11 +1011,11 @@ std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent> events,
         if (!std::isfinite(distance) || distance < 0)
             throw std::invalid_argument("scaffold constraints: an overriding distance must be finite and >= 0");
     std::size_t replaced = 0;
-    for (auto& event : events)
-        if (const auto found = distances.find(event.crossing); found != distances.end()) {
-            event.distance = found->second;
-            ++replaced;
-        }
+    for (auto& event : events) {
+        const auto found = distances.find(event.crossing);
+        event.distance = found != distances.end() ? found->second : std::numeric_limits<double>::quiet_NaN();
+        replaced += found != distances.end();
+    }
     return replaced;
 }
 

@@ -1,8 +1,11 @@
 #include "vc/fiber_graph/ScaffoldFieldComparison.hpp"
+#include "vc_object_store/Uuid.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 
 namespace vc::fiber_graph {
@@ -71,7 +74,31 @@ ScaffoldFieldComparison compareScaffoldWithField(const ScaffoldGraph& graph, con
         if (!(length > 0)) return std::nullopt;
         return geometry::Point{normal[0] / length, normal[1] / length, normal[2] / length};
     };
-    const auto events = scaffoldEvents(combined, geometry, normals, eventOptions, distances, out.events);
+    auto events = scaffoldEvents(combined, geometry, normals, eventOptions, distances, out.events);
+    // A cross crossing is found anew in every run: its identity names its fibers and arcs.
+    for (auto& event : events) {
+        char arcs[64];
+        std::snprintf(arcs, sizeof arcs, ":%.3f:%.3f", event.arcA, event.arcB);
+        event.crossing = objects::util::nameUuid("scaffold-field-crossing:" + combined.fibers[std::size_t(event.a)].uuid +
+                                                 ":" + combined.fibers[std::size_t(event.b)].uuid + arcs);
+    }
+    // The search can find one crossing twice (the same fibers at the same arcs): it is one crossing.
+    {
+        std::vector<std::size_t> order(events.size());
+        std::iota(order.begin(), order.end(), std::size_t(0));
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t x, std::size_t y) { return events[x].crossing < events[y].crossing; });
+        std::vector<char> keep(events.size(), 1);
+        for (std::size_t k = 1; k < order.size(); ++k)
+            if (events[order[k]].crossing == events[order[k - 1]].crossing) keep[order[k]] = 0;
+        std::vector<ScaffoldEvent> unique;
+        unique.reserve(events.size());
+        for (std::size_t i = 0; i < events.size(); ++i)
+            if (keep[i]) unique.push_back(std::move(events[i]));
+        out.duplicateCrossings = std::int64_t(events.size() - unique.size());
+        events = std::move(unique);
+    }
+    if (options.distanceOverride)
+        out.distanceOverrides = std::int64_t(overrideScaffoldEventDistances(events, *options.distanceOverride));
 
     // The scaffold's solved signs; the volume's normals are signed already.
     std::vector<std::int64_t> signs(combined.fibers.size(), 1);
@@ -79,6 +106,12 @@ ScaffoldFieldComparison compareScaffoldWithField(const ScaffoldGraph& graph, con
     auto measuredOptions = options.measured;
     measuredOptions.separations = ScaffoldSeparationMode::Rounded;
     const auto constraints = scaffoldMeasuredConstraints(combined, geometry, events, signs, measuredOptions, out.measured);
+    out.readouts = scaffoldEventReadouts(combined, geometry, events, signs, measuredOptions);
+    out.fibers.reserve(combined.fibers.size());
+    for (const auto& fiber : combined.fibers) {
+        out.fibers.push_back(fiber.uuid);
+        out.families.push_back(fiber.family == ScaffoldFamily::Horizontal ? 0 : 1);
+    }
 
     out.constraints.reserve(constraints.size());
     for (const auto& constraint : constraints) {
@@ -132,6 +165,7 @@ ScaffoldFieldComparison compareScaffoldWithField(const ScaffoldGraph& graph, con
         const int s = side(row.kind);
         row.residual = s == 0 ? std::abs(difference) : std::max(-double(s) * difference, 0.);
     }
+    out.crossings = std::move(events);
     return out;
 }
 

@@ -377,11 +377,13 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph&, co
                                                         std::span<const std::int64_t> normalSign,
                                                         const ScaffoldMeasuredOptions&);
 
-// Replaces the measured separation (turns) of the crossings `distances` names
-// by their identity, e.g. with a classifier's distances: what the traced
-// volume's distance_override does for the rows of its constraint graph. The
-// fiber outside still comes from the normals. Returns the crossings replaced;
-// throws std::invalid_argument for a distance that is not finite and >= 0.
+// Replaces the measured separations (turns) by the ones `distances` names by
+// crossing identity, e.g. a classifier's: what the traced volume's
+// distance_override does for the rows of its constraint graph. A crossing it
+// does not name keeps no separation (NaN: no distance constraint, its sign
+// still counts), so a solve never mixes two sources of separations. The fiber
+// outside still comes from the normals. Returns the crossings replaced; throws
+// std::invalid_argument for a distance that is not finite and >= 0.
 std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent>,
                                            const std::unordered_map<std::string, double>& distances);
 

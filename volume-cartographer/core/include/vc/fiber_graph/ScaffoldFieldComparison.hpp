@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vc::fiber_graph {
@@ -43,6 +44,11 @@ struct ScaffoldFieldComparisonOptions {
     // options. Separations are rounded here whatever they say, so that every
     // crossing is one statement to score.
     ScaffoldMeasuredOptions measured;
+    // Separations by crossing identity that replace the measured ones (and
+    // leave none on a crossing they do not name): overrideScaffoldEventDistances.
+    // A cross crossing's identity is a name UUID of its two fibers and arcs, the
+    // same in every run on the same inputs.
+    const std::unordered_map<std::string, double>* distanceOverride = nullptr;
 };
 
 // One constraint between a scaffold fiber and a fiber of the volume, with both
@@ -81,6 +87,14 @@ struct ScaffoldFieldComparison {
     std::int64_t fieldFibers = 0;
     std::vector<ScaffoldFieldConstraint> constraints;
     std::vector<ScaffoldFieldOffset> offsets;
+    // The cross crossings as found (fiber indices: the scaffold's, then the
+    // volume's at `fibers`), with their readouts, for a listing of them.
+    std::vector<ScaffoldEvent> crossings;
+    std::vector<ScaffoldEventReadout> readouts;
+    std::vector<std::string> fibers;
+    std::vector<int> families;  // 0 horizontal, 1 vertical, per entry of `fibers`
+    std::int64_t distanceOverrides = 0;
+    std::int64_t duplicateCrossings = 0;  // found twice: same fibers at the same arcs, kept once
 };
 
 // `sign`, `winding` and `component` are the scaffold run's per-fiber results.

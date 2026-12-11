@@ -133,11 +133,11 @@ inline StripRegion stripRegion(std::span<const double> xyz, double radius)
 // sample within the radius keeps its neighbours, which its tangent is taken from.
 inline constexpr double kStripRegionMargin = 64.;
 
-// `region` set: only the samples in the region's cells (a few key-range scans);
-// unset: the whole volume in one scan.
+// `region` set: only the samples in the region's cells (key-range scans, split across `workers` read-only
+// connections); unset: the whole volume in one scan.
 inline SignedStripField readSignedStripField(const std::filesystem::path& signStore,
     const std::optional<std::string>& signRun = std::nullopt, const std::optional<std::string>& extractionRun = std::nullopt,
-    const StripRegion* region = nullptr)
+    const StripRegion* region = nullptr, std::size_t workers = 1)
 {
     vc::objects::OpenOptions options;
     options.readOnly = true;
@@ -161,7 +161,7 @@ inline SignedStripField readSignedStripField(const std::filesystem::path& signSt
         out.samples.push_back(std::move(signedSamples));
     };
     if (region) {
-        const auto pieces = reader.region(region->points, region->radius + kStripRegionMargin);
+        const auto pieces = reader.region(region->points, region->radius + kStripRegionMargin, signStore, workers);
         std::vector<vc::objects::StripFiberUuid> fibers;
         for (const auto& piece : pieces)
             if (fibers.empty() || fibers.back() != piece.samples.fiber) fibers.push_back(piece.samples.fiber);

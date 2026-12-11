@@ -15,6 +15,7 @@
 // enclosures only.
 #include "vc/fiber_tracer/FiberStripStore.hpp"
 #include "vc/fiber_graph/ScaffoldCache.hpp"
+#include <vc_object_store/objects/FieldCrossingStore.hpp>
 #include "vc/fiber_graph/ScaffoldConstraints.hpp"
 #include <future>
 #include <mutex>
@@ -49,6 +50,7 @@
 #include <tuple>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -66,6 +68,49 @@ Json readJson(const std::string& path)
     Json value;
     stream >> value;
     return value;
+}
+
+// A distance_override file, {"crossing": [...], "distance": [...]}: separations in turns by crossing identity.
+std::unordered_map<std::string, double> readDistanceOverride(const std::string& path, const std::string& key)
+{
+    const auto file = readJson(path);
+    const auto names = file.at("crossing").get<std::vector<std::string>>();
+    const auto values = file.at("distance").get<std::vector<double>>();
+    if (names.size() != values.size()) throw std::invalid_argument(key + ": crossing and distance differ in length");
+    std::unordered_map<std::string, double> stated;
+    for (std::size_t i = 0; i < names.size(); ++i) stated.emplace(names[i], values[i]);
+    return stated;
+}
+
+// One crossing of a crossings_output: its event index, identity, fibers (UUID and family), arcs, anchor points,
+// separation as measured (or overridden), signed order and transport, and whether the crossing filter took it out.
+Json crossingRow(std::size_t index, const ScaffoldEvent& event, const ScaffoldEventReadout& readout,
+                 const std::string& a, int familyA, const std::string& b, int familyB)
+{
+    return {{"event", index}, {"crossing", event.crossing}, {"a", a}, {"b", b}, {"family_a", familyA},
+            {"family_b", familyB}, {"arc_a", event.arcA}, {"arc_b", event.arcB}, {"point_a", event.pointA},
+            {"point_b", event.pointB}, {"distance", std::isfinite(event.distance) ? Json(event.distance) : Json()},
+            {"closest_distance", event.closestDistance}, {"parallel", event.parallel}, {"sign", readout.sign},
+            {"family_delta", readout.familyDelta}, {"transport", readout.hasTransport ? Json(readout.transport) : Json()},
+            {"evidence", readout.evidence}, {"filtered", readout.filtered}};
+}
+
+// The scaffold's fibers as crossings_output states them: each resampled line with the arcs it runs along.
+Json scaffoldFiberLines(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry)
+{
+    Json fibers = Json::array();
+    const auto& packed = geometry.packed();
+    for (std::size_t fiber = 0; fiber < graph.fibers.size(); ++fiber) {
+        const auto [first, last] = packed.pointRange(std::int64_t(fiber));
+        Json points = Json::array(), arcs = Json::array();
+        for (auto point = first; point < last; ++point) {
+            points.push_back(packed.point(point));
+            arcs.push_back(geometry.arcs()[std::size_t(point)]);
+        }
+        fibers.push_back({{"id", graph.fibers[fiber].uuid}, {"family", int(graph.fibers[fiber].family)},
+                          {"points", std::move(points)}, {"arcs", std::move(arcs)}});
+    }
+    return fibers;
 }
 
 void writeJson(const std::string& path, const Json& value)
@@ -120,14 +165,14 @@ std::string normalSourceFrom(const Json& cfg)
 // store beside the scaffold store under the name the dock looks for.
 // Only the fibers within `radius` of the scaffold's lines are read.
 vc::fiber_tracer::SignedStripField signedStripsFrom(const Json& section, const std::string& fallbackStore,
-                                                    const ScaffoldGraph& graph, double radius)
+                                                    const ScaffoldGraph& graph, double radius, std::size_t workers)
 {
     const auto store = section.contains("sign_store") ? section.at("sign_store").get<std::string>() : fallbackStore;
     if (store.empty()) throw std::invalid_argument("signed strips: name sign_store");
     const auto region = vc::fiber_tracer::stripRegion(graph.linePoints, radius);
     return vc::fiber_tracer::readSignedStripField(store,
         section.contains("sign_run") ? std::optional<std::string>(section.at("sign_run").get<std::string>()) : std::nullopt,
-        std::nullopt, &region);
+        std::nullopt, &region, workers);
 }
 
 ScaffoldNormalOptions normalOptionsFrom(const Json& cfg)
@@ -564,7 +609,7 @@ int run(const std::string& configPath)
             neighbour.open = [&, section, store, radius = neighbour.variant.radius]() -> const vc::fiber_tracer::FiberNeighbourField* {
                 std::call_once(neighbourOnce, [&] {
                     const auto started = Clock::now();
-                    auto strips = signedStripsFrom(section, store, graph, radius);
+                    auto strips = signedStripsFrom(section, store, graph, radius, cfg.value("workers", std::size_t{1}));
                     neighbourSource = vc::fiber_graph::makeScaffoldNeighbourSource(std::move(strips.samples),
                         vc::fiber_graph::scaffoldNeighbourIdentity(strips.signRun, strips.stripRun), strips.volume,
                         strips.coordinateSpace, radius);
@@ -584,13 +629,8 @@ int run(const std::string& configPath)
         // constraints.distance_override: {"crossing": [...], "distance": [...]} - separations in turns that
         // replace those crossings' measured ones, as the traced volume's distance_override does for its rows.
         if (const auto section = cfg.value("constraints", Json::object()); section.contains("distance_override")) {
-            const auto file = readJson(section.at("distance_override").get<std::string>());
-            const auto names = file.at("crossing").get<std::vector<std::string>>();
-            const auto values = file.at("distance").get<std::vector<double>>();
-            if (names.size() != values.size())
-                throw std::invalid_argument("constraints.distance_override: crossing and distance differ in length");
-            std::unordered_map<std::string, double> stated;
-            for (std::size_t i = 0; i < names.size(); ++i) stated.emplace(names[i], values[i]);
+            const auto stated = readDistanceOverride(section.at("distance_override").get<std::string>(),
+                                                     "constraints.distance_override");
             distanceOverrides = std::int64_t(overrideScaffoldEventDistances(events, stated));
         }
         eventSeconds = seconds(started);
@@ -618,7 +658,14 @@ int run(const std::string& configPath)
     //   output        the constraints as doubles, 11 per row: scaffold fiber, volume fiber, kind,
     //                 target, weight, winding distance, placed, step, residual, arc on the scaffold
     //                 fiber, arc on the volume fiber; `<output>.json` names the fibers
+    //   distance_override  optional separations of the cross crossings by identity (as
+    //                 constraints.distance_override; a crossing it does not name keeps none)
+    //   crossings_store    optional: a new store of the cross crossings (FieldCrossingStore.hpp),
+    //                 with an inputs statement of this scaffold snapshot, the volume's sign store and the
+    //                 search; refused when it exists
     Json fieldComparison;
+    std::int64_t storedCrossings = 0;
+    double storeSeconds = 0;
     if (cfg.contains("field_comparison")) {
         if (!measure || !normals)
             throw std::invalid_argument("field_comparison needs constraints.enabled: it uses the run's normals and signs");
@@ -626,7 +673,7 @@ int run(const std::string& configPath)
         const auto started = Clock::now();
         // Only the volume's samples that can cross a scaffold fiber: a crossing lies within
         // the event distance of both lines.
-        auto file = signedStripsFrom(section, {}, graph, eventOptions->maximumDistance);
+        auto file = signedStripsFrom(section, {}, graph, eventOptions->maximumDistance, cfg.value("workers", std::size_t{1}));
         vc::objects::OpenOptions storeOptions;
         storeOptions.readOnly = true;
         auto store = vc::objects::ObjectCollection::open(section.at("winding_store").get<std::string>(), storeOptions);
@@ -666,6 +713,12 @@ int run(const std::string& configPath)
         // (a links-only solve has no measured weights): the measured defaults, perpendicular 1 and
         // sign 3, or field_comparison.weights; the crossing evidence and filter are the run's.
         comparisonOptions.measured = *measuredOptions;
+        std::unordered_map<std::string, double> fieldOverride;
+        if (section.contains("distance_override")) {
+            fieldOverride = readDistanceOverride(section.at("distance_override").get<std::string>(),
+                                                 "field_comparison.distance_override");
+            comparisonOptions.distanceOverride = &fieldOverride;
+        }
         {
             const ScaffoldMeasuredOptions defaults;
             const auto weights = section.value("weights", Json::object());
@@ -676,6 +729,55 @@ int run(const std::string& configPath)
         }
         const auto comparison = compareScaffoldWithField(graph, *normals, signs.sign, result.winding, result.component,
                                                          volume, comparisonOptions, distances);
+        if (section.contains("crossings_store")) {
+            const std::filesystem::path destination = section.at("crossings_store").get<std::string>();
+            if (std::filesystem::exists(destination))
+                throw std::invalid_argument("field_comparison.crossings_store exists: " + destination.string());
+            const auto storeStarted = Clock::now();
+            // What decides these crossings: this scaffold snapshot (its fibers, normals and signs), the
+            // volume's signed strip samples and the search options.
+            vc::objects::FieldCrossingStoreInfo info;
+            info.inputs = Json{{"scaffold", {{"store", graph.source.storeUuid}, {"generation", graph.source.generation},
+                                             {"commit_sequence", graph.source.commitSequence}}},
+                               {"traced_sign_store", section.at("sign_store")},
+                               {"traced_sign_run", section.value("sign_run", Json())},
+                               {"maximum_distance", eventOptions->maximumDistance}}.dump();
+            const auto scaffoldFibers = graph.fibers.size();
+            std::vector<vc::objects::FieldCrossingRow> stored;
+            for (std::size_t i = 0; i < comparison.crossings.size(); ++i) {
+                const auto& event = comparison.crossings[i];
+                const auto& readout = comparison.readouts[i];
+                if (!readout.states) continue;
+                // The scaffold fiber is side "scaffold": swap a crossing stated from the volume's side.
+                const bool swap = std::size_t(event.a) >= scaffoldFibers;
+                const auto s = std::size_t(swap ? event.b : event.a), t = std::size_t(swap ? event.a : event.b);
+                if (s >= scaffoldFibers || t < scaffoldFibers)
+                    throw std::logic_error("field comparison: a crossing does not join the scaffold and the volume");
+                vc::objects::FieldCrossingRow row;
+                row.crossing = event.crossing;
+                row.scaffoldFiber = comparison.fibers[s];
+                row.tracedFiber = comparison.fibers[t];
+                row.scaffoldVersion = graph.fibers[s].version.value_or(0);
+                row.scaffoldFamily = comparison.families[s];
+                row.tracedFamily = comparison.families[t];
+                row.arcScaffold = swap ? event.arcB : event.arcA;
+                row.arcTraced = swap ? event.arcA : event.arcB;
+                row.pointScaffold = swap ? event.pointB : event.pointA;
+                row.pointTraced = swap ? event.pointA : event.pointB;
+                row.sign = swap ? -readout.sign : readout.sign;
+                row.hasTransport = readout.hasTransport;
+                row.transport = swap ? -readout.transport : readout.transport;
+                row.filtered = readout.filtered;
+                row.parallel = event.parallel;
+                row.distance = event.distance;
+                row.closestDistance = event.closestDistance;
+                stored.push_back(row);
+            }
+            vc::objects::writeFieldCrossingStore(destination, stored, info,
+                                                 std::clamp<std::size_t>(cfg.value("workers", std::size_t{1}), 1, 32));
+            storedCrossings = std::int64_t(stored.size());
+            storeSeconds = seconds(storeStarted);
+        }
         const std::string output = section.at("output").get<std::string>();
         std::vector<double> rows;
         rows.reserve(comparison.constraints.size() * 11);
@@ -712,6 +814,8 @@ int run(const std::string& configPath)
                                {"crossings", comparison.events.events}, {"perpendicular", comparison.events.perpendicular},
                                {"parallel", comparison.events.parallel}, {"crossing_filtered", comparison.measured.crossingFiltered},
                                {"constraints", std::int64_t(comparison.constraints.size())}, {"kinds", kinds},
+                               {"distance_overrides", comparison.distanceOverrides},
+                               {"stored_crossings", storedCrossings}, {"duplicate_crossings", comparison.duplicateCrossings}, {"crossings_store_seconds", storeSeconds},
                                {"offsets", offsets}, {"output", output}, {"columns", 11},
                                {"seconds", seconds(started)}};
         Json names{{"scaffold", Json::array()}, {"volume", volume.uuids}, {"summary", fieldComparison}};
@@ -1157,18 +1261,12 @@ int run(const std::string& configPath)
     if (cfg.contains("crossings_output") && measure) {
         const auto readouts = scaffoldEventReadouts(graph, geometry, events, signs.sign, *measuredOptions);
         Json rows = Json::array();
+        const auto family = [&](std::int64_t f) { return graph.fibers[std::size_t(f)].family == ScaffoldFamily::Horizontal ? 0 : 1; };
         for (std::size_t i = 0; i < events.size(); ++i) {
             const auto& event = events[i];
-            const auto& readout = readouts[i];
-            if (!readout.states) continue;
-            rows.push_back({{"event", i}, {"crossing", event.crossing}, {"a", graph.fibers[std::size_t(event.a)].uuid},
-                            {"b", graph.fibers[std::size_t(event.b)].uuid}, {"arc_a", event.arcA}, {"arc_b", event.arcB},
-                            {"point_a", event.pointA}, {"point_b", event.pointB},
-                            {"distance", std::isfinite(event.distance) ? Json(event.distance) : Json()},
-                            {"closest_distance", event.closestDistance}, {"parallel", event.parallel},
-                            {"sign", readout.sign}, {"family_delta", readout.familyDelta},
-                            {"transport", readout.hasTransport ? Json(readout.transport) : Json()},
-                            {"evidence", readout.evidence}, {"filtered", readout.filtered}});
+            if (!readouts[i].states) continue;
+            rows.push_back(crossingRow(i, event, readouts[i], graph.fibers[std::size_t(event.a)].uuid, family(event.a),
+                                       graph.fibers[std::size_t(event.b)].uuid, family(event.b)));
         }
         Json constraints = Json::array();
         for (const auto& constraint : result.constraints)
@@ -1177,22 +1275,9 @@ int run(const std::string& configPath)
                                    {"b", graph.fibers[std::size_t(constraint.b)].uuid}, {"target", constraint.target},
                                    {"step", constraint.step}, {"weight", constraint.weight}, {"event", constraint.event},
                                    {"link", constraint.link}});
-        Json fibers = Json::array();
-        const auto& packed = geometry.packed();
-        for (std::size_t fiber = 0; fiber < graph.fibers.size(); ++fiber) {
-            const auto [first, last] = packed.pointRange(std::int64_t(fiber));
-            Json points = Json::array(), arcs = Json::array();
-            for (auto point = first; point < last; ++point) {
-                points.push_back(packed.point(point));
-                arcs.push_back(geometry.arcs()[std::size_t(point)]);
-            }
-            fibers.push_back({{"id", graph.fibers[fiber].uuid},
-                              {"family", int(graph.fibers[fiber].family)},
-                              {"points", std::move(points)}, {"arcs", std::move(arcs)}});
-        }
         writeJson(cfg.at("crossings_output").get<std::string>(),
                   Json{{"crossings", std::move(rows)}, {"constraints", std::move(constraints)},
-                       {"fibers", std::move(fibers)}});
+                       {"fibers", scaffoldFiberLines(graph, geometry)}});
     }
     if (cfg.contains("windings_output")) {
         Json windings{{"ids", Json::array()}, {"family", Json::array()}, {"selected_winding", Json::array()},
