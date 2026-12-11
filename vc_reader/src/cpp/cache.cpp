@@ -23,8 +23,16 @@ struct ProcessCaches {
 
 ProcessCaches& processCaches()
 {
+#ifdef _WIN32
+    // Never destroyed on Windows, like the scratch service (decoder-scratch.md): this DLL's
+    // static destructors run during DLL detach, after ExitProcess has ended the memory
+    // cache's maintenance threads, and joining them there never returns.
+    static auto* state = new ProcessCaches;
+    return *state;
+#else
     static ProcessCaches state;
     return state;
+#endif
 }
 
 } // namespace
