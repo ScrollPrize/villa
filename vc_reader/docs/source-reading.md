@@ -221,8 +221,51 @@ A strong ETag binds payload ranges to the index version. Missing inner chunks
 retain the normal fill/cache behavior. Decoded inner chunks use the existing
 v2 disk-cache representation, including offline reads and shared budgets.
 
-Index working storage is limited to 64 MiB. One remote index of at most 8 MiB
-can be retained per array; larger indexes are reread within the working limit.
+Index working storage is limited to 64 MiB. The remote reader retains shard indexes
+across visits within an 8 MiB budget that also counts their bookkeeping. One index
+of at most 8 MiB is always retained, alone and with its bookkeeping, as before.
+Larger indexes are reread within the working limit. A retained index is reused only
+for present entries under a strong ETag; a missing or invalid entry, or a weak or
+absent ETag, is revalidated first.
+
+For remote whole-chunk reads of sharded arrays, the chunks of one read are resolved
+in groups of 16, in read order. Groups run concurrently on the reader's threads, as
+single chunks do. Each chunk is looked up exactly as a single-chunk read looks it up:
+memory cache, queued writes, partial raw `slab` and `mmap` reads and decoded disk
+layers, with the same trust, and no later than a single-chunk read would look it up.
+A chunk that another reader in the process is already loading is joined, as before.
+The group's remaining misses from one shard are then requested together: adjacent
+inner chunks share one HTTP Range request of up to 512 KiB. Unrequested gaps are
+never bridged, and an HTTP 416 on a merged range falls back to individual
+inner-chunk ranges. A read with a cache sends its requests to a shard only after
+the cache lookups they follow: a group waits for the groups that are looking that
+shard up at the time, and for the groups that have not started, one miss of the shard
+is left to the shard's last group, which requests it after its own misses. That
+request's revision check then comes after every cache hit the read takes from that
+shard. The left miss is not claimed while it waits, so another reader that needs it
+loads it, and no chunk is requested together with another group's chunks. A read
+waits for chunks that other readers are loading only after all its groups have sent
+their requests. A joined load that fails fails the read, as a single-chunk read does,
+even when the chunk has since been cached.
+Cancelable, cache-only, streaming and selective-channel reads keep the per-chunk path.
+
+Every payload a read fetches from a shard is conditional on the index revision
+(`If-Match` with a strong ETag, and the response's `Content-Range` and ETag are
+checked), and all payloads a read fetches from one shard come from one revision.
+A payload that the read joins from another reader's in-flight HTTP fetch carries
+that fetch's shard revision and is held to the same rule: a joined payload from
+another revision fails the read instead of being mixed into it. A joined load that
+the other reader served from a cache carries no revision and is used as before.
+A retained index may be refreshed once per shard and read, and only before the
+read has used a chunk of that shard; a shard that changes after that fails the
+read. Ranges already sent with the index that the refresh replaced are read
+again with the refreshed index. A read that a shard change fails leaves its
+reader on the index it used: the reader's later reads of that shard fail as
+well, until the reader looks up another shard. A new reader reads the shard's
+new index. Cache entries are trusted as before: these checks cover the payloads a read
+fetches or joins, not chunks that other processes or readers cache while it runs,
+so a read is not a consistent snapshot of a shared cache that is being filled
+meanwhile.
 Encoded payloads are capped at twice the decoded inner-chunk size plus 1 MiB.
 Arrays requiring larger indexes or unusual oversized encoded payloads raise.
 These limits never materialize an entire shard. Source chunk sizes and worker

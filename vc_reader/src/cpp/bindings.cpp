@@ -1162,6 +1162,8 @@ NB_MODULE(_reader, m)
             d["last_corrupt_chunk"] = a.last_corrupt_chunk();
             d["offline_misses"] = s.offline_misses.load();
             d["dropped_writes"] = s.dropped_writes.load();
+            d["shard_index_bytes"] = a.shard_index_bytes();
+            d["peak_shard_index_bytes"] = a.peak_shard_index_bytes();
             return d;
         })
         .def("offline_misses", &vcr::Array::offline_misses,
