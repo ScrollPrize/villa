@@ -25,7 +25,8 @@ from vesuvius.ink_detection.stos.data import (
     try_open_raw_zarr,
 )
 from vesuvius.ink_detection.stos.infer import infer_bbox
-from vesuvius.ink_detection.stos.model import load_checkpoint
+from vesuvius.ink_detection.stos.model import default_device, load_checkpoint
+from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 from vesuvius.ink_detection.volume_io import open_volume, read_bbox_with_padding
 
 SMOOTHING_SIGMA = 1.0
@@ -571,8 +572,9 @@ def main(argv: list[str] | None = None) -> None:
                     all_dist.append(z["dist_Y"])
                     all_level.append(z["level_Y"])
     else:
-        device = torch.device(args.device) if args.device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device(args.device) if args.device else default_device()
         model, _ = load_checkpoint(args.checkpoint, weights=args.weights, device=device)
+        speed_up_3d_convs_on_mps(model, device)
         model.eval()
         step = model.config.view_side // 2 if args.step is None else int(args.step)
         use_autocast = device.type == "cuda" and args.precision == "bfloat16"
