@@ -572,8 +572,10 @@ class RegionEmbedder:
         accumulated = {"tokens" if name == "tokens_unit" else name for name in self.outputs}
         self.specs = [OutputSpec(name, patch if name == "tokens" else (dense_stride,) * 3, channels[name])
                       for name in OUTPUT_NAMES if name in accumulated]
-        self.pipeline = A.Pipeline(transforms, targets={"image": A.Image(valid=None)}, backend="cuda",
-                                   compact=False)
+        # vc_reader batches on CUDA only; on other devices (CPU, Apple GPU) each column runs the
+        # same plan on the CPU backend and is then moved to the device.
+        self.pipeline = A.Pipeline(transforms, targets={"image": A.Image(valid=None)},
+                                   backend="cuda" if self.device.type == "cuda" else "cpu", compact=False)
         _configure_backbone_for_spatial_shape(self.backbone, tuple(lat.tile for lat in self.lattice))
         self.backbone.return_embed_skips = any(spec.name != "tokens" for spec in self.specs)
         if transformer_precision == "fp8":
@@ -813,6 +815,12 @@ class RegionEmbedder:
         return acc, valid
 
     def _normalize_column(self, raw):
+        if self.device.type != "cuda":
+            image = raw.cpu()
+            if image.dtype not in (torch.uint8, torch.float32):
+                image = image.float()
+            out = self.pipeline({"image": image[None]}, seed=0)["image"]
+            return torch.as_tensor(out)[0].to(self.device)
         batch = {"image": raw[None, None]}
         try:
             return self.pipeline.batch(batch, seeds=[0], device=self.device)["image"][0, 0]
@@ -1108,8 +1116,8 @@ def parse_args(argv=None):
     parser.add_argument("--torch-threads", type=int, default=None,
                         help="PyTorch CPU threads (default: PyTorch's environment setting)")
     parser.add_argument("--writer-workers", type=int, default=8, help="compression/write worker threads")
-    parser.add_argument("--strip-device", choices=("cpu", "cuda"), default="cpu",
-                        help="store row-overlap buffers on CPU or GPU (cuda uses more VRAM)")
+    parser.add_argument("--strip-device", choices=("cpu", "cuda", "mps"), default="cpu",
+                        help="store row-overlap buffers on CPU or GPU (cuda/mps use more GPU memory)")
     parser.add_argument("--column-block-size", type=int, default=16,
                         help="maximum output columns per pass, bounding row-strip memory "
                              "(default: 16; 0 processes the full width)")
