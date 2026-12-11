@@ -282,6 +282,11 @@ struct MapCellKept {
         return least;
     }
 };
+// Whether a step from x to `to` takes the cell nearer the floor than `keep` of its distance to it (1 or 0).
+struct MapCellBlocked {
+    MapCellKept kept; double keep;
+    VC_WINDING_FIELD_FN double operator()(int64_t c) const { return kept(c) < keep ? 1. : 0.; }
+};
 // Of the rows' residuals: half the weighted square, |residual|, or whether within half a winding.
 struct MapRowSum {
     const double* residual; double weight; int what;
@@ -300,10 +305,30 @@ struct MapCurve {
         out[e] = bendApply(in + c * slots, near, n, bend) + (anchor + (damping ? damping[e] : 0.)) * in[e];
     }
 };
-// The damping of a trust region step: lambda times the diagonal, added to it.
+// The damping of a trust region step: lambda plus the entry's own (`local`, or none) times the diagonal, added to it.
 struct MapDamp {
-    double lambda; double* diagonal; double* damping;
-    VC_WINDING_FIELD_FN void operator()(int64_t e) const { damping[e] = lambda * diagonal[e]; diagonal[e] += damping[e]; }
+    double lambda; const double* local; double* diagonal; double* damping;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const {
+        damping[e] = (lambda + (local ? local[e] : 0.)) * diagonal[e];
+        diagonal[e] += damping[e];
+    }
+};
+// The local trust region: every entry's own damping halved (0 below `least`) into `next`, ...
+struct MapLocalDecay {
+    const double* local; double* next; double least;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { const double h = .5 * local[e]; next[e] = h < least ? 0. : h; }
+};
+// ... and raised tenfold (to at least 1) on the entries of the cells a step from x to `to` takes nearer the floor
+// than `keep` of their distance to it (every writer of an entry writes the same value).
+struct MapLocalRaise {
+    MapCellKept kept; double keep; const double* local; double* next;
+    VC_WINDING_FIELD_FN void operator()(int64_t c) const {
+        if (kept(c) >= keep) return;
+        for (int k = 0; k < mapEntries; ++k) {
+            const Index e = kept.cells.cellNode[c * mapEntries + k];
+            next[e] = fmax(1., 10 * local[e]);
+        }
+    }
 };
 // Their diagonal, and the anchor's right-hand side.
 struct MapDiagonal {
@@ -355,6 +380,7 @@ template<class B> struct MapRung {
     Array<Index> children;  // the coarser rung's cells x 8: its cells inside them (MapGalerkin)
     Array<double> matrix, right, value, inverse, rhs, sol, applied, dir, mode, share, damping;
     double lambda = 0;     // the trust region's damping: lambda times the diagonal (MapDamp)
+    const double* local = nullptr;  // and each entry's own on top (the level solved only)
     bool damped = false;   // whether it is applied
     double largest = 0, scale = 1, solvedScale = -1;
     bool warm = false;
@@ -429,10 +455,10 @@ template<class B> void prepareMapRung(B& backend, MapRung<B>& rung, const double
     backend.each(rung.free, rung.on(MapDiagonal{rung.near(), rung.bend, rung.slots, rung.anchor, start, rung.inverse.data(), b}));
     backend.each(rung.touched, TouchedSetup<mapEntries>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                                         rung.matrix.data(), rung.right.data(), b, rung.inverse.data()});
-    rung.damped = rung.lambda > 0;
+    rung.damped = rung.lambda > 0 || rung.local;
     if (rung.damped) {
         if (rung.damping.size() != rung.inverse.size()) rung.damping = backend.template array<double>(int64_t(rung.inverse.size()));
-        backend.each(rung.free, rung.on(MapDamp{rung.lambda, rung.inverse.data(), rung.damping.data()}));
+        backend.each(rung.free, rung.on(MapDamp{rung.lambda, rung.local, rung.inverse.data(), rung.damping.data()}));
     }
     if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding map entry has no equation");
     boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(MapNoise{rung.state->places(), rung.slots, rung.mode.data()})); });
@@ -535,6 +561,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         for (size_t at = ladder.size() - 1; at-- > 0;) {
             auto& other = *ladder[at];
             other.lambda = rung.lambda;
+            other.local = nullptr;
             backend.each(other.cells * mapEntries * mapEntries, MapGalerkin{ladder[at + 1]->children.data(), ladder[at + 1]->matrix.data(), other.matrix.data()});
             // (its anchor's right-hand side and its cells' right-hand sides only go to scratch)
             prepareMapRung(backend, other, other.applied.data(), other.applied.data());
@@ -561,12 +588,18 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         o.progress(level + ": " + std::to_string(nodes) + " nodes, " + std::to_string(cells) + " cells, " + std::to_string(rows) +
                    " rows in " + std::to_string(chunks) + " chunks; on the device,  in " + fixed(outcome.startSeconds, 2) + " s");
     const auto solving = Clock::now();
-    // Trust region Newton steps: the system damped by lambda times its diagonal. A step that would take a Bernstein
-    // coefficient below a hundredth of its distance to the floor is shortened until it does not (bisection); it is
-    // taken when it lowers the energy by a part of what its model predicts. lambda falls after good steps and rises
-    // after poor ones. Converged when a step's predicted drop is below `converge` of the energy, at the level's floor.
+    // Trust region Newton steps: the system damped by lambda times its diagonal, plus a local trust region: the
+    // entries of the cells a full step takes too near the floor are damped on their own (tenfold each time, halved
+    // when not), so that the cells at the floor move in small steps and the rest of the map in full ones. A step
+    // that would still take a Bernstein coefficient below a hundredth of its distance to the floor is shortened
+    // until it does not (bisection); it is taken when it lowers the energy by a part of what its model predicts.
+    // lambda falls after good steps and rises after poor ones. Converged when a full step's predicted drop is below
+    // `converge` of the energy.
     double lambda = 0;
     constexpr double keep = .01, lambdaLeast = 1e-3, lambdaMost = 1e8;
+    auto local = backend.template array<double>(entries), nextLocal = backend.template array<double>(entries);
+    backend.each(entries, Fill{local.data(), 0.});
+    rung.local = local.data();
     for (; outcome.rounds < o.maxRounds; ++outcome.rounds) {
         auto stage = Clock::now();
         backend.each(rows, MapRows{shape, x.data(), residual.data(), coefficients.data()});
@@ -608,7 +641,13 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
             return backend.least(cells, MapCellKept{shape, x.data(), trial.data()});
         };
         double length = 1;
-        if (kept(1.) < keep) {
+        const double full = kept(1.);
+        // (trial is the full step)
+        backend.each(entries, MapLocalDecay{local.data(), nextLocal.data(), lambdaLeast});
+        backend.each(cells, MapLocalRaise{MapCellKept{shape, x.data(), trial.data()}, keep, local.data(), nextLocal.data()});
+        const int64_t blocked = full < keep ? int64_t(backend.sum(cells, MapCellBlocked{MapCellKept{shape, x.data(), trial.data()}, keep})) : 0;
+        backend.each(entries, Copy{nextLocal.data(), local.data()});
+        if (full < keep) {
             double good = 0, bad = 1;
             for (int k = 0; k < 12; ++k) { const double mid = .5 * (good + bad); (kept(mid) >= keep ? good : bad) = mid; }
             length = good;
@@ -644,11 +683,12 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
                        " iterations, residual " + fixed(cg.residual, 5) + (solved ? "" : ", NOT SOLVED") + "), check " + fixed(searchSeconds, 3) +
                        " s; " + (taken ? "taken" : "REFUSED") + " at length " + fixed(length, 4) + " (actual / predicted drop " + fixed(ratio, 3) +
                        "); energy " + fixed(now, 4) + " -> " + fixed(next, 4) + " (predicted drop " + fixed(predicted, 5) + "), least determinant bound " +
-                       fixed(outcome.leastDet, 4) + fit);
+                       fixed(outcome.leastDet, 4) + ", " + std::to_string(blocked) + " cells blocking a full step" + fit);
         }
         if (lambda > lambdaMost) break;
         if (taken && length == 1 && predicted < o.converge * std::abs(now)) { outcome.converged = true; ++outcome.rounds; break; }
     }
+    rung.local = nullptr;  // (the array goes with this solve)
     backend.download(x, values);
     outcome.solveSeconds = since(solving);
     return outcome;
