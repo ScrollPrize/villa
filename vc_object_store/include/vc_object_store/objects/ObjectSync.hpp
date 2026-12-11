@@ -31,13 +31,16 @@ struct ObjectSyncOptions {
     std::size_t batch = 256;
     // Plan and report, write nothing.
     bool dryRun = false;
+    // Leave a destination fibre as it is when it is the source's fibre plus
+    // control points the destination added (docs/sync.md "Kept").
+    bool keepAddedControlPoints = false;
     // Called before each destination transaction is submitted (progress
     // reporting; tests use it to make a concurrent edit).
     std::function<void()> beforeWrite;
 };
 
 struct ObjectSyncEntry {
-    // Objects: create, mark, update, restore, retire, unchanged.
+    // Objects: create, mark, update, restore, retire, unchanged, kept.
     // Relationships: link-add, link-readd, link-remove, link-unchanged.
     // Problems: refused, skipped, failed (refused and failed make the run unclean).
     std::string action;

@@ -8,6 +8,7 @@
 #include "vc_object_store/Uuid.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <set>
@@ -133,6 +134,79 @@ bool sameArrays(const GeometryData& a, const GeometryData& b)
         const auto found = arrays.find(array.name);
         return found != arrays.end() && found->second->shape == array.shape && found->second->bytes == array.bytes;
     });
+}
+
+// Whether `destination` is the fibre `source` with control points of its own
+// added (docs/sync.md "Kept"): the source's control-point IDs are a subsequence
+// of the destination's, in order, each with the same coordinates and
+// annotation, and everything else compares equal. The record's control-point
+// count follows the points, so it is not compared. `sourceNextId` is the
+// source's next free control-point ID: a destination row with a smaller ID may
+// be a point the source had and deleted, which is the source's change, not an
+// addition of the destination's.
+bool addedControlPointsOnly(const Side& source, const Side& destination, int64_t sourceNextId)
+{
+    if (!source.geometry || !destination.geometry || source.geometry->kind != "fiber") return false;
+    auto record = [](Json j) {
+        if (j.contains("fiber") && j.at("fiber").is_object()) j.at("fiber").erase("control_point_count");
+        return j;
+    };
+    if (source.meta != destination.meta || record(source.record) != record(destination.record)) return false;
+    if (!layoutDifference(*source.geometry, *destination.geometry).empty()) return false;
+    std::map<std::string, const GeometryArray*> there;
+    for (const auto& array : destination.geometry->arrays) there[array.name] = &array;
+    const GeometryArray* ids = nullptr;
+    const GeometryArray* points = nullptr;
+    for (const auto& array : source.geometry->arrays) {
+        if (array.name == "control_point_ids") ids = &array;
+        else if (array.name == "control_points") points = &array;
+        else if (there.at(array.name)->shape != array.shape || there.at(array.name)->bytes != array.bytes) return false;
+    }
+    if (!ids || !points) return false;
+    const auto& ids2 = *there.at("control_point_ids");
+    const auto& points2 = *there.at("control_points");
+    constexpr size_t kId = sizeof(int64_t), kPoint = 3 * sizeof(double);
+    auto rows = [&](const GeometryArray& idArray, const GeometryArray& pointArray) -> std::optional<size_t> {
+        if (idArray.dtype != "<i8" || pointArray.dtype != "<f8" || idArray.shape.size() != 1 || pointArray.shape.size() != 2 ||
+            pointArray.shape[1] != 3 || pointArray.shape[0] != idArray.shape[0])
+            return std::nullopt;
+        const auto count = size_t(idArray.shape[0]);
+        if (idArray.bytes.size() != count * kId || pointArray.bytes.size() != count * kPoint) return std::nullopt;
+        return count;
+    };
+    const auto count = rows(*ids, *points), count2 = rows(ids2, points2);
+    if (!count || !count2 || *count2 <= *count) return false;
+    // Per-point annotations: the other arrays' equal, the control points' row by row.
+    auto others = [](std::map<std::string, Json> annotations) { annotations.erase("control_points"); return annotations; };
+    if (others(source.annotations) != others(destination.annotations)) return false;
+    // A side that stores no annotation for a row has an empty one there; where
+    // both store one, the two are compared as stored.
+    auto annotation = [](const Side& side, size_t row) -> std::optional<Json> {
+        const auto found = side.annotations.find("control_points");
+        if (found == side.annotations.end() || !found->second.is_array() || row >= found->second.size()) return std::nullopt;
+        return std::optional<Json>(std::in_place, found->second.at(row));
+    };
+    auto sameAnnotation = [](const std::optional<Json>& a, const std::optional<Json>& b) {
+        if (a && b) return *a == *b;
+        const auto& stored = a ? a : b;
+        return !stored || stored->is_null() || (stored->is_object() && stored->empty());
+    };
+    auto added = [&](size_t row2) {
+        int64_t id;
+        std::memcpy(&id, ids2.bytes.data() + row2 * kId, kId);
+        return id >= sourceNextId;
+    };
+    size_t row2 = 0;
+    for (size_t row = 0; row < *count; ++row, ++row2) {
+        for (; row2 < *count2 && std::memcmp(ids2.bytes.data() + row2 * kId, ids->bytes.data() + row * kId, kId) != 0; ++row2)
+            if (!added(row2)) return false;
+        if (row2 == *count2) return false;
+        if (std::memcmp(points2.bytes.data() + row2 * kPoint, points->bytes.data() + row * kPoint, kPoint) != 0) return false;
+        if (!sameAnnotation(annotation(source, row), annotation(destination, row2))) return false;
+    }
+    for (; row2 < *count2; ++row2)
+        if (!added(row2)) return false;
+    return true;
 }
 
 // A relationship's comparable projection, oriented so that `a` is `first`.
@@ -264,6 +338,9 @@ private:
         if (action == "refused" || action == "failed") problems_.insert(uuid);
     }
     std::string sourceKind(const std::string& uuid) const { return source_.objects.at(uuid).record.kind; }
+    // Nothing to write, and the source's relationships can be added at it: equal
+    // to the source, or kept with the control points the destination added.
+    static bool isInSync(const std::string& action) { return action == "unchanged" || action == "kept"; }
 
     // Whether a destination relationship belongs to the source (docs/sync.md
     // "Ownership"). Automatic relationships never do, whichever copy says so.
@@ -299,6 +376,21 @@ private:
         return source_.lookup(uuids);
     }
 
+    // Whether every relationship the source has at this fibre anchors it by
+    // stable control-point IDs alone. Such an anchor names the same point on a
+    // fibre with added control points; a positional or whole-geometry one does not.
+    bool anchoredByControlPointIds(const StoreReader& source, const std::string& uuid) const
+    {
+        auto stable = [](const Anchor& anchor) {
+            return !anchor.wholeGeometry && anchor.channels.empty() && !anchor.points.empty() &&
+                   std::all_of(anchor.points.begin(), anchor.points.end(),
+                               [](const PointReference& point) { return point.array == "control_point_ids"; });
+        };
+        for (const auto& edge : incident(source, uuid))
+            if ((edge.aUuid == uuid && !stable(edge.aAnchor)) || (edge.bUuid == uuid && !stable(edge.bAnchor))) return false;
+        return true;
+    }
+
     ObjectPlan classify(const StoreReader& reader, const std::string& uuid)
     {
         ObjectPlan plan;
@@ -330,6 +422,15 @@ private:
                           side.head.record.approvalState == head->record.approvalState;
         if (same) {
             plan.action = owned && includesAll(current.tags, addTags_) ? "unchanged" : "mark";
+            return plan;
+        }
+        // The source's fibre with control points the destination added (docs/sync.md
+        // "Kept"): nothing to write, and nothing of the destination's is lost.
+        if (options_.keepAddedControlPoints && owned && side.head.record.approvalState == head->record.approvalState &&
+            includesAll(current.tags, side.tags) && includesAll(current.tags, addTags_) &&
+            side.geometry && side.geometry->kind == "fiber" && anchoredByControlPointIds(source_.reader, uuid) &&
+            addedControlPointsOnly(side, current, source_.reader.nextGeometryPointId(uuid, "control_points"))) {
+            plan.action = "kept";
             return plan;
         }
         std::vector<std::string> kept;
@@ -565,7 +666,7 @@ private:
                 for (const auto& peer : plan.peers) {
                     if (group.contains(peer) || guarded.contains(peer)) continue;
                     const auto peerPlan = source_.objects.contains(peer) ? classify(reader, peer) : ObjectPlan{};
-                    if (peerPlan.action != "unchanged") {
+                    if (!isInSync(peerPlan.action)) {
                         refusal = "linked object " + peer + " is not in sync, so its link would be lost";
                         return;
                     }
@@ -649,7 +750,7 @@ void Sync::objectPhase()
     for (const auto& [uuid, p] : plans) {
         if (problems_.contains(uuid)) continue;
         if (p.action == "refused") objectEntry("refused", sourceKind(uuid), uuid, p.detail);
-        else if (p.action == "unchanged") { if (!reported_.contains(uuid)) objectEntry("unchanged", sourceKind(uuid), uuid); }
+        else if (isInSync(p.action)) { if (!reported_.contains(uuid)) objectEntry(p.action, sourceKind(uuid), uuid); }
         else objectEntry("skipped", sourceKind(uuid), uuid, "still plans " + p.action + "; run the sync again");
     }
 }
@@ -759,7 +860,7 @@ void Sync::relationshipPhase()
         std::map<std::string, ObjectRevision> inSync;
         for (const auto& [uuid, revision] : source_.objects) {
             const auto plan = classify(reader, uuid);
-            if (plan.action == "unchanged") inSync.emplace(uuid, *plan.head);
+            if (isInSync(plan.action)) inSync.emplace(uuid, *plan.head);
         }
         return inSync;
     };
@@ -772,7 +873,7 @@ void Sync::relationshipPhase()
         std::set<std::string> planned;
         for (const auto& entry : report_.entries)
             if (entry.action == "create" || entry.action == "mark" || entry.action == "update" ||
-                entry.action == "restore" || entry.action == "unchanged")
+                entry.action == "restore" || isInSync(entry.action))
                 planned.insert(entry.uuid);
         session_.readStore(destination_, [&](const StoreReader& reader, const auto&) {
             for (const auto& plan : planLinks(reader, [&](const std::string& uuid) { return planned.contains(uuid); }))

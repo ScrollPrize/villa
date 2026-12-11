@@ -11,6 +11,7 @@ int usage()
 {
     std::cerr << "usage: vc_object_sync SOURCE.vcobj DEST.vcobj --kind fiber|point_collection [--kind ...]\n"
                  "                      --author NAME [--source-tag TAG] [--add-tag TAG ...] [--batch N] [--dry-run]\n"
+                 "                      [--keep-added-control-points]\n"
                  "Makes the destination's copies of the source's objects equal to the source's: absent ones are\n"
                  "created, changed ones become new versions, ones the source retired or deleted are retired.\n"
                  "Objects whose change would lose destination data are refused and listed. Exit 1 when anything\n"
@@ -29,6 +30,7 @@ int main(int argc, char** argv)
             const std::string flag = argv[i];
             if (flag == "--help" || flag == "-h") return usage();
             if (flag == "--dry-run") { options.dryRun = true; continue; }
+            if (flag == "--keep-added-control-points") { options.keepAddedControlPoints = true; continue; }
             if (!flag.starts_with("--")) { positional.push_back(flag); continue; }
             if (i + 1 >= argc) throw std::invalid_argument(flag + " needs a value");
             const std::string value = argv[++i];

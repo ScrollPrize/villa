@@ -51,6 +51,12 @@ the desired ones using sparse deltas — surface arrays are compared in 1 MiB
 windows, so surfaces of any size update without reading the whole revision —
 sequences keep their stable point identities, auxiliary channels are
 preserved exactly, and optional replacement per-point annotations ride along.
+A desired point ID the object held in an earlier revision and no longer holds
+is restored from the revision that last held it (the historical slice the
+stable-ID rules below ask for) and then given its desired values; without
+supplied annotations it keeps the one it had. An ID the object never held is
+a new row. An ID it held that no readable revision shows (a store without
+history) fails, as a new row under a used ID does.
 Every affected relationship is decided one way: `affected="retain"` or
 `affected="keep_recorded"`. A failure rolls back all of its arrays and blocks
 the enclosing commit. Grid/channel schema changes keep their dedicated APIs

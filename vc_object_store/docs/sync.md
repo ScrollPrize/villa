@@ -72,6 +72,7 @@ metadata without the marker and approval state agree.
 | different | **update** (below) |
 | retired, owned | **restore**, then as above |
 | retired, not owned | refused |
+| the source's fibre plus control points the destination added, with `--keep-added-control-points` | **kept** (below) |
 
 An **update** writes the source's record (keeping the destination's own extra
 tags) and geometry as a new version of the object, keeping stable point IDs,
@@ -84,10 +85,47 @@ destination, or an automatic one a person approved or rejected), when the
 geometry layout differs (kind, format, coordinate system, attributes or the
 set of arrays), or when a linked object will not be in sync (its link would
 be lost). Updates of objects joined by the source's links are one
-transaction, so if one fails (an update that would bring back a point ID the
-destination deleted fails) none of them is written and their shared links
-stay. An object a restore brought back that then cannot be updated is
+transaction, so if one fails none of them is written and their shared links
+stay. A source point whose ID the destination once held and deleted is
+restored from the destination's own history with the source's values
+(`updateGeometryArrays`, [editing](editing.md)); in a destination that keeps
+no history that update fails. An object a restore brought back that then cannot be updated is
 reported refused.
+
+### Kept
+
+A destination that anchors links of its own on synced fibres adds control
+points to them, and every run would write those fibres back to the source's
+state. With `--keep-added-control-points`
+(`ObjectSyncOptions::keepAddedControlPoints`) a destination fibre is **kept**,
+and nothing is written to it, when it is the source's fibre plus control
+points of its own:
+
+- it is owned (an object without the marker is never kept);
+- its approval state, metadata and record are the source's and its tags
+  include the source's, as in the comparison above; the record's control-point
+  count follows the points and is not compared;
+- the geometry layout is the source's and every array other than
+  `control_points` and `control_point_ids` has the source's bytes;
+- the source's control-point IDs are a subsequence of the destination's, in
+  the same order, each with the source's coordinates and per-point annotation;
+- every other control point of the destination has an ID the source never
+  allocated (at or above its next free ID), so a point the source had and
+  deleted is not taken for an addition;
+- every relationship the source has at the fibre anchors it by stable
+  control-point IDs alone (`control_point_ids` points, no whole-geometry
+  anchor, no channels): a positional anchor would name another row on a
+  fibre with added points;
+- it already carries every `--add-tag` tag.
+
+Any other difference is an update or a refusal as without the option: the
+update removes the fibre's pending automatic relationships and writes the
+source's points, so the added ones go, and a relationship made in the
+destination still refuses it. A kept fibre counts as in sync for
+relationships: the source's relationships at it are added, compared and
+removed as at an unchanged one (every point ID a source anchor names exists
+there with the source's coordinates), and an update of a linked object
+relinks to it. Point collections are never kept.
 
 An owned object the source **retired or deleted** is retired (never deleted),
 unless that would lose relationships the destination made; then it is
@@ -96,7 +134,7 @@ refused. A `--source-tag` filter never retires anything.
 ## Relationships
 
 After the objects, each source relationship whose endpoints are both in sync
-(live, owned and equal to the source) is added with the source's UUID,
+(live, owned and equal to the source or [kept](#kept)) is added with the source's UUID,
 anchors and approval, or removed and added again when it differs, is not
 applicable to the destination's geometry, or is not yet owned. A source
 relationship that does not apply to the source's own geometry is skipped; one

@@ -13,6 +13,7 @@
 #include "vc_object_store/objects/GeometryIngest.hpp"
 #endif
 #include <nlohmann/json.hpp>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 
@@ -159,7 +160,7 @@ void print(const ObjectSyncReport& report)
 bool idle(const ObjectSyncReport& report)
 {
     return std::all_of(report.entries.begin(), report.entries.end(), [](const auto& e) {
-        return e.action == "unchanged" || e.action == "link-unchanged";
+        return e.action == "unchanged" || e.action == "kept" || e.action == "link-unchanged";
     });
 }
 ObjectSyncOptions fibres(std::vector<std::string> addTags = {})
@@ -353,7 +354,9 @@ void layoutAndDivergence()
     report = syncObjects(sourcePath, destinationPath, "syncer", fibres());
     print(report);
     require(reported(report, "refused", a), "different attributes refused");
-    require(reported(report, "failed", b), "deleted point ID cannot be restored");
+    // The ID comes back from the destination's own history, with the source's point.
+    require(reported(report, "mark", b) || reported(report, "update", b), "a point ID the destination deleted is restored");
+    require(sameGeometry(geometry(destination, b), geometry(source, b)), "b is the source's again");
     require(reported(report, "create", c), "the others proceed");
     require(object(destination, c).has_value(), "c created");
 }
@@ -471,7 +474,8 @@ void linkedFailure()
     TemporaryDirectory dir;
     const auto sourcePath = dir.path / "source.vcobj", destinationPath = dir.path / "destination.vcobj";
     auto source = create(sourcePath);
-    { auto destination = create(destinationPath); }
+    // A destination without history cannot restore a point ID it deleted.
+    { auto destination = create(destinationPath, HistoryMode::Off); }
     const auto a = util::newUuid(), b = util::newUuid();
     addFiber(source, a, 0, "a");
     addFiber(source, b, 100, "b");
@@ -479,7 +483,7 @@ void linkedFailure()
     require(syncObjects(sourcePath, destinationPath, "syncer", fibres()).clean(), "initial sync");
     {
         // The destination drops b's middle point; the link stays (it names points 1 and 3).
-        auto destination = ObjectStore::open(destinationPath, options());
+        auto destination = ObjectStore::open(destinationPath, options(HistoryMode::Off));
         storeAct(destination, heads(destination, {a, b}), [&](auto& db, auto& txn) {
             const auto edgeRecord = *db.edgeByUuid(txn, ab);
             updateGeometryArrays(db, txn, b, fiberGeometry(100, {1, 3}), db.currentGeometry(txn, b)->uuid, {},
@@ -504,7 +508,7 @@ void linkedFailure()
     const auto report = syncObjects(sourcePath, destinationPath, "syncer", fibres());
     print(report);
     require(reported(report, "failed", a) && reported(report, "failed", b), "linked updates fail together");
-    auto destination = ObjectStore::open(destinationPath, options());
+    auto destination = ObjectStore::open(destinationPath, options(HistoryMode::Off));
     require(edge(destination, ab).has_value(), "their link is not lost");
     require(object(destination, a)->name == "a", "a unchanged");
 }
@@ -605,6 +609,517 @@ void pointCollectionsAndDeletion()
     require(reported(report, "retire", f), "deleted in the source: retired");
     auto destination = ObjectStore::open(destinationPath, options());
     require(object(destination, f)->retired, "retired, not deleted");
+}
+
+// Inserts a control point with a new stable ID after the first one (what a
+// destination-side tool does to anchor a link of its own).
+void insertControl(ObjectStore& store, const std::string& uuid, int64_t id)
+{
+    VersionSelection expected;
+    {
+        auto txn = store.read();
+        expected[uuid] = store.currentVersion(txn, uuid);
+    }
+    storeAct(store, expected, [&](auto& db, auto& txn) {
+        GeometrySequenceEdit edit;
+        edit.array = "control_points";
+        edit.start = 1;
+        GeometrySequencePart part;
+        part.count = 1;
+        part.ids = {id};
+        const double xyz[3] = {1.5, 2.5, 5};
+        part.bytes.resize(sizeof xyz);
+        std::memcpy(part.bytes.data(), xyz, sizeof xyz);
+        edit.parts.push_back(part);
+        db.editGeometrySequence(txn, uuid, edit, db.currentGeometry(txn, uuid)->uuid);
+    });
+}
+// Changes the destination's copy of a source control point: moves its first
+// coordinate, or (erase) removes the row.
+void disturbControl(ObjectStore& store, const std::string& uuid, bool erase)
+{
+    VersionSelection expected;
+    {
+        auto txn = store.read();
+        expected[uuid] = store.currentVersion(txn, uuid);
+    }
+    storeAct(store, expected, [&](auto& db, auto& txn) {
+        const auto head = db.currentGeometry(txn, uuid)->uuid;
+        if (erase) {
+            GeometrySequenceEdit edit;
+            edit.array = "control_points";
+            edit.start = 2;
+            edit.eraseCount = 1;
+            db.editGeometrySequence(txn, uuid, edit, head);
+            return;
+        }
+        GeometryArrayEdit edit;
+        edit.array = "control_points";
+        const double x = 77.25;
+        edit.bytes.resize(sizeof x);
+        std::memcpy(edit.bytes.data(), &x, sizeof x);
+        db.editGeometry(txn, uuid, {edit}, head);
+    });
+}
+size_t controls(ObjectStore& store, const std::string& uuid)
+{
+    for (const auto& array : geometry(store, uuid).arrays)
+        if (array.name == "control_point_ids") return array.shape.at(0);
+    return 0;
+}
+
+// Replaces a fibre's arrays (and, when given, per-point annotations) with no link at it.
+void setArrays(ObjectStore& store, const std::string& uuid, const GeometryData& data,
+               const std::map<std::string, std::string>& annotations = {})
+{
+    VersionSelection expected;
+    {
+        auto txn = store.read();
+        expected[uuid] = store.currentVersion(txn, uuid);
+    }
+    storeAct(store, expected, [&](auto& db, auto& txn) {
+        updateGeometryArrays(db, txn, uuid, data, db.currentGeometry(txn, uuid)->uuid, annotations);
+    });
+}
+
+// --keep-added-control-points (docs/sync.md "Kept"): the source's fibre with
+// control points the destination added is left as the destination has it.
+void keptAddedControlPoints()
+{
+    TemporaryDirectory dir;
+    const auto sourcePath = dir.path / "source.vcobj", destinationPath = dir.path / "destination.vcobj";
+    auto source = create(sourcePath);
+    { auto destination = create(destinationPath); }
+    const auto a = util::newUuid(), b = util::newUuid(), c = util::newUuid();
+    addFiber(source, a, 0, "a");
+    addFiber(source, b, 100, "b");
+    addFiber(source, c, 200, "c");
+    const auto ab = addLink(source, a, b);
+    auto keep = fibres({"manual-fibre"});
+    keep.keepAddedControlPoints = true;
+    require(syncObjects(sourcePath, destinationPath, "syncer", keep).clean(), "initial sync");
+
+    // The destination anchors an automatic link of its own on a new control point of a.
+    std::string automaticHere;
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        insertControl(destination, a, 9);
+        automaticHere = addLink(destination, a, c, R"({"detector":{"name":"here","version":1}})", "pending");
+        require(controls(destination, a) == 4, "control point inserted");
+    }
+    auto plain = fibres({"manual-fibre"});
+    plain.dryRun = true;
+    auto report = syncObjects(sourcePath, destinationPath, "syncer", plain);
+    require(reported(report, "update", a), "without the option the destination's change is an update");
+
+    auto dry = keep;
+    dry.dryRun = true;
+    report = syncObjects(sourcePath, destinationPath, "syncer", dry);
+    print(report);
+    require(report.clean() && reported(report, "kept", a) && reported(report, "link-unchanged", ab),
+            "dry run: kept, and the source's link at it is unchanged");
+    const auto before = commits(destinationPath);
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "kept", a) && count(report, "fiber kept") == 1, "a is kept");
+    require(reported(report, "link-unchanged", ab), "the source's link at a kept fibre is unchanged");
+    require(commits(destinationPath) == before, "a kept object writes nothing");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(controls(destination, a) == 4 && edge(destination, automaticHere), "the destination's point and link stay");
+    }
+
+    // A hand-made destination link does not disturb a kept fibre, and still
+    // refuses the update once the source changes it.
+    std::string handHere;
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        handHere = addLink(destination, a, c, "{}", "pending");
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    require(report.clean() && reported(report, "kept", a), "a hand-made destination link does not disturb a kept fibre");
+    rename(source, a, "a2");
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(reported(report, "refused", a), "a source change of a fibre with a hand-made destination link is refused");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(edge(destination, handHere) && edge(destination, automaticHere) && controls(destination, a) == 4,
+                "the refusal leaves everything in place");
+        auto txn = destination.write();
+        destination.removeEdge(txn, handHere);
+        txn.commit();
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "update", a), "the source's change is an update");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(object(destination, a)->name == "a2" && sameGeometry(geometry(destination, a), geometry(source, a)),
+                "the update writes the source's record and points");
+        require(!edge(destination, automaticHere), "its pending automatic link is removed");
+        require(edge(destination, ab).has_value(), "the source's link is back");
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    require(report.clean() && idle(report), "converged after the update");
+
+    // A relationship added or removed in the source revises its fibres there
+    // without changing them: they stay kept and the link follows.
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        insertControl(destination, b, 9);
+        insertControl(destination, a, 10);
+    }
+    const auto bc = addLink(source, b, c);
+    const auto ac = addLink(source, a, c);
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "kept", a) && reported(report, "kept", b) && reported(report, "link-add", bc) &&
+            reported(report, "link-add", ac), "a new source link is added at a kept fibre");
+    {
+        auto txn = source.write();
+        source.removeEdge(txn, ac);
+        txn.commit();
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "kept", a) && reported(report, "kept", b) && reported(report, "link-remove", ac),
+            "a source link removed at a kept fibre is removed");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(!edge(destination, ac) && edge(destination, bc) && edge(destination, ab) && controls(destination, a) == 4 &&
+                controls(destination, b) == 4, "only that link went");
+    }
+
+    // An update relinks the source's links to a kept fibre.
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        insertControl(destination, c, 9);
+    }
+    rename(source, b, "b2");
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "update", b) && reported(report, "kept", c), "an update beside a kept fibre");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(edge(destination, bc) && edge(destination, ab) && controls(destination, c) == 4,
+                "the links to the kept fibre are back and its own point stays");
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "kept", c) && reported(report, "link-unchanged", bc),
+            "converged with a kept fibre");
+
+    // Approval is the source's: a copy whose approval the source changed is not kept.
+    {
+        auto txn = source.write();
+        source.setApproval(txn, c, "approved");
+        txn.commit();
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "update", c) && !reported(report, "kept", c), "an approval change in the source is not kept away");
+
+    // Anything but added control points is not kept: a moved or removed source point.
+    for (const bool erase : {false, true}) {
+        const auto e = util::newUuid();
+        addFiber(source, e, erase ? 500 : 400, "e");
+        require(syncObjects(sourcePath, destinationPath, "syncer", keep).clean(), "created");
+        {
+            auto destination = ObjectStore::open(destinationPath, options());
+            insertControl(destination, e, 9);
+        }
+        report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+        require(report.clean() && reported(report, "kept", e), "kept with an added point");
+        {
+            auto destination = ObjectStore::open(destinationPath, options());
+            disturbControl(destination, e, erase);
+        }
+        report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+        print(report);
+        require(!reported(report, "kept", e), erase ? "a removed source point is not kept" : "a moved source point is not kept");
+        // The removed point's ID comes back from the destination's own history.
+        require(report.clean() && reported(report, "update", e), "a moved or removed source point is written back");
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(sameGeometry(geometry(destination, e), geometry(source, e)) && controls(destination, e) == 3,
+                "and the fibre is the source's again");
+    }
+
+    // A destination whose own point IDs the source later allocates (a store ingested with
+    // ordinal IDs): they go with the first update, and the source's next ID is one of them.
+    const auto f = util::newUuid();
+    addFiber(source, f, 600, "f");
+    require(syncObjects(sourcePath, destinationPath, "syncer", keep).clean(), "created");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        insertControl(destination, f, 4);
+    }
+    rename(source, f, "f again");
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    require(report.clean() && reported(report, "update", f), "the destination's point goes with the update");
+    {
+        auto txn = source.read();
+        require(source.nextGeometryPointId(txn, f, "control_points") == 4, "the source's next ID is the one the destination deleted");
+    }
+    insertControl(source, f, 4);
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "update", f), "a source ID the destination once deleted is restored, not refused");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(sameGeometry(geometry(destination, f), geometry(source, f)) && controls(destination, f) == 4, "with the source's point");
+    }
+    require(idle(syncObjects(sourcePath, destinationPath, "syncer", keep)), "and the next run has nothing to do");
+
+    // A source relationship that anchors the fibre by position, not by point ID, would name
+    // another point on a fibre with added control points: such a fibre is not kept.
+    const auto g = util::newUuid(), h = util::newUuid();
+    addFiber(source, g, 700, "g");
+    addFiber(source, h, 800, "h");
+    require(syncObjects(sourcePath, destinationPath, "syncer", keep).clean(), "created");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        insertControl(destination, g, 9);
+        insertControl(destination, h, 9);
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    require(report.clean() && reported(report, "kept", g) && reported(report, "kept", h), "both kept");
+    {
+        auto txn = source.write();
+        EdgeRecord edge;
+        edge.kind = "declared_reference";
+        edge.aUuid = g;
+        edge.bUuid = c;
+        edge.aAnchor.points = {{"control_points", {1}}};
+        edge.bAnchor.points = {{"control_point_ids", {1}}};
+        source.addEdge(txn, edge);
+        txn.commit();
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "update", g) && !reported(report, "kept", g) && reported(report, "kept", h),
+            "a positional source anchor ends the keeping of its fibre only");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(controls(destination, g) == 3 && controls(destination, h) == 4, "its added point is gone, the other fibre's stays");
+    }
+
+    // Tags asked for with --add-tag are written: a kept fibre that lacks one is updated.
+    auto tagged = fibres({"manual-fibre", "extra"});
+    tagged.keepAddedControlPoints = true;
+    report = syncObjects(sourcePath, destinationPath, "syncer", tagged);
+    require(reported(report, "update", h) && !reported(report, "kept", h), "a missing added tag ends the keeping");
+
+    // A control point the source deleted is the source's change, also on a fibre the
+    // destination added points to: the first one (which trims the fibre's span), an inner one,
+    // and the one with the largest ID (the source's ledger still holds it).
+    for (const int64_t gone : {1, 2, 3}) {
+        const double at = 800.0 + 100.0 * double(gone);
+        const auto t = util::newUuid();
+        addFiber(source, t, at, "t");
+        require(syncObjects(sourcePath, destinationPath, "syncer", keep).clean(), "created");
+        {
+            auto destination = ObjectStore::open(destinationPath, options());
+            insertControl(destination, t, 9);
+        }
+        report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+        require(report.clean() && reported(report, "kept", t), "kept with an added point");
+        {
+            auto fiber = vc::geometry::Fiber{};
+            for (const int64_t id : {1, 2, 3}) {
+                if (id == gone) continue;
+                fiber.controlPointIds.push_back(id);
+                fiber.controlPoints.push_back({at + 10.0 * double(id - 1), at, 5});
+            }
+            storeAct(source, heads(source, {t}), [&](auto& db, auto& txn) {
+                updateGeometryArrays(db, txn, t, vc::geometry::encode(fiber), db.currentGeometry(txn, t)->uuid);
+            });
+        }
+        report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+        print(report);
+        require(report.clean() && reported(report, "update", t) && !reported(report, "kept", t), "a control point the source deleted is not kept");
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(sameGeometry(geometry(destination, t), geometry(source, t)) && controls(destination, t) == 2, "and the fibre is the source's");
+    }
+
+    // Every other change of the source's ends the keeping: metadata, a tag, another array,
+    // a point's annotation (also an empty one against none), the order of the points.
+    for (const std::string what : {"meta", "tag", "line", "label", "null label", "order"}) {
+        const auto t = util::newUuid();
+        addFiber(source, t, 2000, what);
+        require(syncObjects(sourcePath, destinationPath, "syncer", keep).clean(), "created");
+        {
+            auto destination = ObjectStore::open(destinationPath, options());
+            insertControl(destination, t, 9);
+        }
+        report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+        require(report.clean() && reported(report, "kept", t), ("kept with an added point: " + what).c_str());
+        if (what == "meta" || what == "tag") {
+            auto txn = source.write();
+            auto record = *source.objectByUuid(txn, t);
+            if (what == "meta") {
+                auto meta = Json::parse(record.meta);
+                meta["note"] = "y";
+                record.meta = meta.dump();
+            } else {
+                record.tags.push_back("seen");
+            }
+            source.upsertObject(txn, record);
+            txn.commit();
+        } else if (what == "line") {
+            vc::geometry::Fiber fiber;
+            for (size_t i = 0; i < 3; ++i) fiber.controlPoints.push_back({2000 + 10.0 * double(i), 2000, 5});
+            fiber.controlPointIds = {1, 2, 3};
+            fiber.linePoints = {{2000, 2000, 5}, {2020, 2000, 5}};
+            setArrays(source, t, vc::geometry::encode(fiber));
+        } else if (what == "label") {
+            setArrays(source, t, fiberGeometry(2000), {{"control_points", R"([{"label":"a"},{},{"label":"z"}])"}});
+        } else if (what == "null label") {
+            setArrays(source, t, fiberGeometry(2000), {{"control_points", R"([{"label":"a"},null,{"label":"c"}])"}});
+        } else {
+            vc::geometry::Fiber fiber;
+            for (const size_t i : {0, 2, 1}) fiber.controlPoints.push_back({2000 + 10.0 * double(i), 2000, 5});
+            fiber.controlPointIds = {1, 3, 2};
+            setArrays(source, t, vc::geometry::encode(fiber));
+        }
+        report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+        print(report);
+        require(report.clean() && reported(report, "update", t) && !reported(report, "kept", t), ("not kept after a source change: " + what).c_str());
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(sameGeometry(geometry(destination, t), geometry(source, t)) && controls(destination, t) == 3, ("the fibre is the source's: " + what).c_str());
+    }
+
+    // A changed point collection is updated as ever; the option concerns fibres only.
+    {
+        const auto p = util::newUuid();
+        auto points = [](double offset) {
+            vc::geometry::PointCollection collection;
+            collection.ids = {7, 9};
+            collection.points = {{offset, 2, 3}, {offset + 1, 2, 3}};
+            return vc::geometry::encode(collection);
+        };
+        {
+            auto txn = source.write();
+            ObjectRecord record;
+            record.uuid = p;
+            record.kind = "point_collection";
+            record.name = "points";
+            source.upsertObject(txn, record);
+            source.putGeometry(txn, p, points(0));
+            txn.commit();
+        }
+        auto all = keep;
+        all.kinds = {"fiber", "point_collection"};
+        require(syncObjects(sourcePath, destinationPath, "syncer", all).clean(), "point collection created");
+        setArrays(source, p, points(10));
+        report = syncObjects(sourcePath, destinationPath, "syncer", all);
+        print(report);
+        require(report.clean() && reported(report, "update", p), "a changed point collection is updated with the option on");
+    }
+
+    // An object without the marker is never kept, even the source's plus a point.
+    const auto d = util::newUuid();
+    addFiber(source, d, 300, "d");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        addFiber(destination, d, 300, "d");
+        insertControl(destination, d, 9);
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "update", d) && !reported(report, "kept", d), "an unowned fibre is updated, not kept");
+}
+
+// updateGeometryArrays restores a point ID the object held and deleted from the
+// revision that last held it; an ID never used is a new row; a store without
+// history cannot restore.
+// updateGeometryArrays restores a point ID the object held before from the
+// revision that last held it (docs/editing.md).
+void restoredPointIds()
+{
+    TemporaryDirectory dir;
+    // `linked`: the other end of the object's relationship, which a change it affects must expect too.
+    auto update = [](ObjectStore& store, const std::string& uuid, const GeometryData& data,
+                     const std::map<std::string, std::string>& annotations = {}, const std::string& linked = {}) {
+        storeAct(store, heads(store, linked.empty() ? std::vector<std::string>{uuid} : std::vector<std::string>{uuid, linked}),
+                 [&](auto& db, auto& txn) {
+            updateGeometryArrays(db, txn, uuid, data, db.currentGeometry(txn, uuid)->uuid, annotations,
+                [&](const std::vector<EdgeRecord>& edges) {
+                    std::vector<GeometryEdgeEdit> edits;
+                    for (const auto& e : edges) {
+                        GeometryEdgeEdit edit;
+                        edit.edgeUuid = e.uuid;
+                        edit.action = "retain";
+                        edit.expectedVersion = e.version.value_or(0);
+                        edit.aRevision = db.currentGeometry(txn, e.aUuid)->uuid;
+                        edit.bRevision = db.currentGeometry(txn, e.bUuid)->uuid;
+                        edits.push_back(edit);
+                    }
+                    return edits;
+                });
+        });
+    };
+    auto labels = [](ObjectStore& store, const std::string& uuid, const std::string& array) {
+        auto txn = store.read();
+        return store.geometryPointAnnotations(txn, store.currentGeometry(txn, uuid)->uuid, array);
+    };
+    for (const auto history : {HistoryMode::On, HistoryMode::Off}) {
+        const bool on = history == HistoryMode::On;
+        auto store = create(dir.path / (on ? "on.vcobj" : "off.vcobj"), history);
+        const auto a = util::newUuid(), b = util::newUuid();
+        addFiber(store, a, 0, "a");
+        addFiber(store, b, 100, "b");
+        const auto ab = addLink(store, a, b); // names a's point 1 and b's point 3
+        // An ID never used is a new row, below the largest ID too, with or without history.
+        update(store, a, fiberGeometry(0, {1, 2, 3, 7}));
+        update(store, a, fiberGeometry(0, {1, 2, 3, 5, 7}));
+        require(sameGeometry(geometry(store, a), fiberGeometry(0, {1, 2, 3, 5, 7})), "an unused ID below the largest is a new row");
+        // Point 3 (labelled "c") goes and comes back at other coordinates.
+        update(store, a, fiberGeometry(0, {1, 2}));
+        bool failed = false;
+        try { update(store, a, fiberGeometry(50, {1, 2, 3}), {}, b); } catch (const std::exception&) { failed = true; }
+        if (!on) {
+            require(failed && sameGeometry(geometry(store, a), fiberGeometry(0, {1, 2})),
+                    "without history a deleted ID cannot come back, and the failed update changes nothing");
+            continue;
+        }
+        require(!failed && sameGeometry(geometry(store, a), fiberGeometry(50, {1, 2, 3})), "a deleted ID is restored with the desired coordinates");
+        require(labels(store, a, "control_points") == Json::parse(R"([{"label":"a"},{},{"label":"c"}])"),
+                "without supplied annotations the restored point has the one it had");
+        require(edge(store, ab).has_value(), "a relationship at another point of the fibre stays through the restoration");
+        // Supplied annotations replace the restored point's.
+        update(store, a, fiberGeometry(50, {1, 2}));
+        update(store, a, fiberGeometry(60, {1, 2, 3}), {{"control_points", R"([{"label":"a"},{},{"label":"new"}])"}}, b);
+        require(labels(store, a, "control_points").at(2) == Json::parse(R"({"label":"new"})") &&
+                sameGeometry(geometry(store, a), fiberGeometry(60, {1, 2, 3})), "supplied annotations replace the restored one");
+        // The annotation that comes back is the one the point last had, not an older one.
+        update(store, a, fiberGeometry(60, {1, 2}));
+        update(store, a, fiberGeometry(70, {1, 2, 3}), {}, b);
+        require(labels(store, a, "control_points").at(2) == Json::parse(R"({"label":"new"})"), "the restored point has its last annotation");
+        // The restored ID is the fibre's point again: a relationship can name it.
+        require(edge(store, addLink(store, b, a)).has_value(), "a relationship anchors at the restored ID");
+        // The same for a point collection.
+        const auto p = util::newUuid();
+        auto points = [](std::vector<vc::geometry::PointId> ids, double offset) {
+            vc::geometry::PointCollection collection;
+            collection.ids = ids;
+            for (size_t i = 0; i < ids.size(); ++i) collection.points.push_back({offset + double(i), 2, 3});
+            return vc::geometry::encode(collection);
+        };
+        {
+            auto txn = store.write();
+            ObjectRecord record;
+            record.uuid = p;
+            record.kind = "point_collection";
+            record.name = "points";
+            store.upsertObject(txn, record);
+            store.putGeometry(txn, p, points({7, 9}, 0));
+            txn.commit();
+        }
+        update(store, p, points({7}, 0));
+        update(store, p, points({7, 9}, 10));
+        require(sameGeometry(geometry(store, p), points({7, 9}, 10)), "a point collection's deleted ID is restored");
+    }
 }
 
 // Round-2 regressions: failed relinking, owned conflicts, restore then refuse.
@@ -1150,6 +1665,8 @@ try {
     detectorCopiesBothSides();
     coordinatesMove();
     coordinatesMetadata();
+    keptAddedControlPoints();
+    restoredPointIds();
 #ifdef VC_TEST_NATIVE_EXPORT
     exportIngestRoundTrip();
 #endif
