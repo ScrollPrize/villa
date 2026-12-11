@@ -219,6 +219,24 @@ def _resolve_inference_device(device: str | None) -> torch.device:
     return torch.device(requested)
 
 
+def _resolve_auto_inference_devices(
+    *,
+    device: str | None,
+    devices: str | tuple[str, ...] | None,
+    inference_precision: str,
+) -> tuple[torch.device, ...]:
+    """Resolve --device/--devices; without CUDA, auto picks MPS before CPU.
+
+    MPS runs fp32 only (bf16/fp16 autocast is CPU/CUDA-only here), so an explicit
+    --inference-precision bf16 or fp16 keeps the previous cuda-else-cpu order. A
+    bf16 checkpoint policy with --inference-precision auto runs fp32 on MPS.
+    """
+    explicit_low_precision = str(inference_precision).strip().lower() in {"bf16", "fp16"}
+    return resolve_inference_devices(
+        device=device, devices=devices, auto_mps=not explicit_low_precision,
+    )
+
+
 def _checkpoint_mixed_precision_policy(checkpoint: str | Path | None) -> Any:
     if checkpoint is None:
         return None
@@ -544,7 +562,9 @@ def run_fiber_trace_3d_inference(
     z0, z1, y0, y1, x0, x1 = crop_slices
     oz0, oy0, ox0, oz1, oy1, ox1 = output_region
 
-    resolved_devices = resolve_inference_devices(device=device, devices=devices)
+    resolved_devices = _resolve_auto_inference_devices(
+        device=device, devices=devices, inference_precision=inference_precision,
+    )
     torch_device = resolved_devices[0]
 
     from lasagna.cooperative_inference import enabled as cooperative_enabled
@@ -885,7 +905,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--device",
         default=None,
-        help='Device: "auto" selects CUDA when available, otherwise CPU.',
+        help='Device: "auto" selects CUDA when available, otherwise MPS (fp32) on Apple '
+        'silicon, otherwise CPU. An explicit --inference-precision bf16/fp16 skips MPS.',
     )
     parser.add_argument(
         "--devices",

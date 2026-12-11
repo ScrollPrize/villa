@@ -79,6 +79,12 @@ def _config_from_checkpoint(
     if checkpoint_config is not None:
         effective = dict(config)
         effective.update(checkpoint_config)
+        # Checkpoint training metadata must not undo resolved inference precision.
+        runtime_training = config.get("training", {})
+        if "mixed_precision" in runtime_training:
+            training = dict(effective.get("training", {}))
+            training["mixed_precision"] = runtime_training["mixed_precision"]
+            effective["training"] = training
         effective.setdefault("_config_dir", config.get("_config_dir"))
         if not _conditioned_decoder_enabled(effective):
             inference_cfg = dict(effective.get("inference", {}))
@@ -387,6 +393,10 @@ class FiberTrace3DPredictAdapter:
                 map_location=device,
             )
         model.eval()
+        # No-op off MPS: route eligible Conv3d/ConvTranspose3d through #2634's 2-D kernels.
+        from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
+
+        speed_up_3d_convs_on_mps(model, device)
         return model
 
     @torch.no_grad()
