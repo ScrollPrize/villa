@@ -4053,6 +4053,13 @@ class V3RemoteTests(RemoteFixtureCase):
         data = self._one_shard(name, 18)
         url = self.url + '/' + name
         meter = _reader.ActivityMeter()
+        shard_requests, lock = [], threading.Lock()
+
+        def record(handler):
+            if handler.path == f'/{name}/c/0/0/0':
+                with lock:
+                    shard_requests.append(handler.headers.get('Range') or '')
+            return False
 
         def open_metered():
             base = ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None, read_mode='slab', threads=2)
@@ -4062,22 +4069,41 @@ class V3RemoteTests(RemoteFixtureCase):
             return ZarrReader(settings, cache, opened=_reader.open_array(settings['location'], options))
 
         sels = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(18)]
-        with open_metered() as cold:
-            np.testing.assert_array_equal(np.concatenate(cold.read_many(sels), axis=2), data)
-            cold.flush()
-            stats, snap = cold.stats(), meter.snapshot()
-        self.assertEqual((snap['network_active'], snap['disk_active']), (0, 0))
-        self.assertEqual(snap['network_started'], stats['remote_fetches'])
-        self.assertGreaterEqual(stats['remote_fetches'], 2)  # an index and at least one range
-        self.assertLessEqual(stats['remote_fetches'], 3)  # one range per 16-chunk group
-        with open_metered() as warm:
-            np.testing.assert_array_equal(np.concatenate(warm.read_many(sels), axis=2), data)
-            warm_stats, warm_snap = warm.stats(), meter.snapshot()
-        self.assertEqual(warm_stats['remote_fetches'], 0)
-        self.assertEqual(warm_stats['disk_hits'], 18)
-        self.assertEqual(warm_snap['network_started'], snap['network_started'])
-        self.assertEqual(warm_snap['disk_completed'] - snap['disk_completed'], 18)
-        self.assertEqual((warm_snap['network_active'], warm_snap['disk_active']), (0, 0))
+        self.server.request_hook = record
+        try:
+            with open_metered() as cold:
+                np.testing.assert_array_equal(np.concatenate(cold.read_many(sels), axis=2), data)
+                cold.flush()
+                stats, snap = cold.stats(), meter.snapshot()
+            with lock:
+                cold_requests = list(shard_requests)
+                del shard_requests[:]
+            index_requests = [r for r in cold_requests if r.startswith('bytes=-')]
+            payload_requests = [r for r in cold_requests if r.startswith('bytes=') and not r.startswith('bytes=-')]
+            self.assertEqual(len(index_requests) + len(payload_requests), len(cold_requests))
+            self.assertEqual(index_requests, ['bytes=-292'])
+            self.assertEqual(stats['remote_fetches'], len(cold_requests))
+            self.assertEqual(stats['remote_bytes'], 1444)
+            # Normal: chunks 0-15 and 16-17. Deferred tail: chunks 0-14, 16-17, and chunk 15 (bytes=960-1023).
+            self.assertIn(
+                sorted(payload_requests, key=lambda r: tuple(int(v) for v in r.removeprefix('bytes=').split('-'))),
+                (['bytes=0-1023', 'bytes=1024-1151'], ['bytes=0-959', 'bytes=960-1023', 'bytes=1024-1151']),
+            )
+            self.assertEqual((snap['network_active'], snap['disk_active']), (0, 0))
+            self.assertEqual(snap['network_started'], stats['remote_fetches'])
+            with open_metered() as warm:
+                np.testing.assert_array_equal(np.concatenate(warm.read_many(sels), axis=2), data)
+                warm_stats, warm_snap = warm.stats(), meter.snapshot()
+            with lock:
+                warm_requests = list(shard_requests)
+            self.assertEqual(warm_requests, [])
+            self.assertEqual(warm_stats['remote_fetches'], 0)
+            self.assertEqual(warm_stats['disk_hits'], 18)
+            self.assertEqual(warm_snap['network_started'], snap['network_started'])
+            self.assertEqual(warm_snap['disk_completed'] - snap['disk_completed'], 18)
+            self.assertEqual((warm_snap['network_active'], warm_snap['disk_active']), (0, 0))
+        finally:
+            self.server.request_hook = None
 
     def test_unlimited_and_budgeted_cache_dir_routing_preserved(self):
         """Opening an unlimited cache in A must not create an index or redirect [A, B] writes from B."""
