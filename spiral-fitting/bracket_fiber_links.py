@@ -77,6 +77,10 @@ class Fiber:
     r: np.ndarray = field(default=None)
     theta_u: np.ndarray = field(default=None)  # unwrapped theta over the span
     duplicate_of: str | None = None  # basename of the canonical copy, if this is a duplicate
+    # Ordinals of the control points whose span to the next control point is a
+    # `gap` span, when the caller supplies them (fibers not read from a JSON
+    # document); None reads the span tags from ``data``.
+    gap_segments: frozenset | None = None
 
     @property
     def basename(self) -> str:
@@ -99,14 +103,18 @@ def _control_positions(data: dict) -> np.ndarray:
     return np.asarray(controls, dtype=np.float64)
 
 
-def load_fiber(path: str, umbilicus, *, coordinate_scale: float,
-               min_z_fraction: float, min_auto_certainty: float) -> Fiber | None:
-    with open(path, 'rt') as fp:
-        data = json.load(fp)
-    if data.get('type') != 'vc3d_fiber':
-        return None
-    line_xyz = np.asarray(data.get('line_points') or [], dtype=np.float64)
-    controls = _control_positions(data)
+def fiber_from_arrays(path: str, data: dict, line_xyz, controls, hv_classification, umbilicus, *,
+                      coordinate_scale: float, min_z_fraction: float,
+                      min_auto_certainty: float, gap_segments=None) -> Fiber | None:
+    """A Fiber from its polyline and control points (file coordinates, x y z).
+
+    ``path`` names the fiber (its basename is the key links use) and ``data``
+    is its JSON document, or ``{}`` for a fiber that has none. Returns None for
+    a fiber detection cannot use: fewer than 3 line points or 2 control points,
+    or control points that are not an ordered subset of the line points.
+    """
+    line_xyz = np.asarray(line_xyz, dtype=np.float64)
+    controls = np.asarray(controls, dtype=np.float64).reshape(-1, 3)
     if line_xyz.ndim != 2 or len(line_xyz) < 3 or len(controls) < 2:
         return None
     squared = ((line_xyz[None, :, :] - controls[:, None, :]) ** 2).sum(axis=-1)
@@ -118,16 +126,29 @@ def load_fiber(path: str, umbilicus, *, coordinate_scale: float,
     span = (int(control_line_indices[0]), int(control_line_indices[-1]))
     zyx = line_xyz[:, ::-1] * coordinate_scale
     tag = classify_fiber_hv(
-        data.get('hv_classification'), zyx[span[0]:span[1] + 1],
+        hv_classification, zyx[span[0]:span[1] + 1],
         min_z_fraction=min_z_fraction, min_auto_certainty=min_auto_certainty)
     fiber = Fiber(path=path, data=data, line_xyz=line_xyz, zyx=zyx,
-                  control_line_indices=control_line_indices, tag=tag, span=span)
+                  control_line_indices=control_line_indices, tag=tag, span=span,
+                  gap_segments=None if gap_segments is None else frozenset(gap_segments))
     seg = zyx[span[0]:span[1] + 1]
     fiber.z = seg[:, 0]
     yx = seg[:, 1:] - umbilicus(seg[:, 0])
     fiber.r = np.linalg.norm(yx, axis=1)
     fiber.theta_u = np.unwrap(np.arctan2(yx[:, 0], yx[:, 1]))
     return fiber
+
+
+def load_fiber(path: str, umbilicus, *, coordinate_scale: float,
+               min_z_fraction: float, min_auto_certainty: float) -> Fiber | None:
+    with open(path, 'rt') as fp:
+        data = json.load(fp)
+    if data.get('type') != 'vc3d_fiber':
+        return None
+    return fiber_from_arrays(
+        path, data, data.get('line_points') or [], _control_positions(data),
+        data.get('hv_classification'), umbilicus, coordinate_scale=coordinate_scale,
+        min_z_fraction=min_z_fraction, min_auto_certainty=min_auto_certainty)
 
 
 def load_fibers(fibers_dir: str, umbilicus, **kwargs) -> dict[str, Fiber]:
@@ -281,11 +302,28 @@ def drop_duplicate_copies(fibers: dict[str, Fiber]) -> dict[str, str]:
     return dropped
 
 
-def drop_already_linked(links: list[PlannedLink], fibers: dict[str, Fiber]) -> list[PlannedLink]:
-    existing = set()
-    for fiber in fibers.values():
-        existing |= fiber.branch_pairs()
+def drop_already_linked(links: list[PlannedLink], fibers: dict[str, Fiber],
+                        existing=None) -> list[PlannedLink]:
+    """Drop planned links whose two fibers already share a link. ``existing``
+    is the set of linked pairs (each a sorted tuple of basenames); by default
+    it is read from the ``branches`` of the fibers' JSON documents."""
+    if existing is None:
+        existing = set()
+        for fiber in fibers.values():
+            existing |= fiber.branch_pairs()
     return [l for l in links if tuple(sorted((l.vertical, l.horizontal))) not in existing]
+
+
+def best_link_per_pair(links: list[PlannedLink]) -> list[PlannedLink]:
+    """One link per (vertical, horizontal) pair, the one with the widest
+    clearance (the first found on a tie), sorted by pair."""
+    best = {}
+    for link in links:
+        key = (link.vertical, link.horizontal)
+        if key not in best or min(link.behind_by, link.in_front_of_outer_by) > \
+                min(best[key].behind_by, best[key].in_front_of_outer_by):
+            best[key] = link
+    return sorted(best.values(), key=lambda l: (l.vertical, l.horizontal))
 
 
 def line_index_inside_gap_span(fiber: Fiber, line_index: int) -> bool:
@@ -293,10 +331,13 @@ def line_index_inside_gap_span(fiber: Fiber, line_index: int) -> bool:
     carries VC3D's `gap` span tag (format version 4: the papyrus is missing
     there and VC3D refuses to place a control point inside it). Promoting a
     point there would split the gap into two spans that are gaps no more."""
+    indices = fiber.control_line_indices.tolist()
+    if fiber.gap_segments is not None:
+        return any(indices[k] < line_index < indices[k + 1]
+                   for k in fiber.gap_segments if k + 1 < len(indices))
     controls = fiber.data.get('control_points') or []
     if fiber.data.get('version', 1) < 4 or not controls or not isinstance(controls[0], dict):
         return False
-    indices = fiber.control_line_indices.tolist()
     for k in range(min(len(indices), len(controls)) - 1):
         if not (indices[k] < line_index < indices[k + 1]):
             continue
@@ -373,7 +414,7 @@ def promote_control_points(data: dict, control_line_indices: np.ndarray,
     return new_controls, index_map, line_to_control
 
 
-def _unit_tangent(line_xyz: np.ndarray, index: int) -> list[float]:
+def unit_tangent(line_xyz: np.ndarray, index: int) -> list[float]:
     """VC3D's endpoint tangent: forward difference to the next line point
     (backward at the last point), normalized. VC3D re-derives this on load and
     rejects a branch whose stored direction differs beyond 1e-5, so the formula
@@ -397,10 +438,10 @@ def fix_branch_directions(fibers: dict[str, Fiber]) -> dict[str, dict]:
         for br in d.get('branches') or []:
             target = fibers.get(os.path.basename(br.get('branch_file') or ''))
             local_index = int(fiber.control_line_indices[int(br['control_point_index'])])
-            expected = [(_unit_tangent(fiber.line_xyz, local_index), 'control_point_direction')]
+            expected = [(unit_tangent(fiber.line_xyz, local_index), 'control_point_direction')]
             if target is not None and 0 <= int(br['branch_control_point_index']) < len(target.control_line_indices):
                 t_index = int(target.control_line_indices[int(br['branch_control_point_index'])])
-                expected.append((_unit_tangent(target.line_xyz, t_index), 'branch_control_point_direction'))
+                expected.append((unit_tangent(target.line_xyz, t_index), 'branch_control_point_direction'))
             for vec, key in expected:
                 stored = np.asarray(br.get(key) or [0, 0, 0], dtype=np.float64)
                 sn = np.linalg.norm(stored)
@@ -420,8 +461,8 @@ def build_branch(local: Fiber, local_index: int, target: Fiber, target_index: in
         'control_point_index': int(local_control),
         'target_uuid': target.data['uuid'],
         'branch_control_point_index': int(target_control),
-        'control_point_direction': _unit_tangent(local.line_xyz, local_index),
-        'branch_control_point_direction': _unit_tangent(target.line_xyz, target_index),
+        'control_point_direction': unit_tangent(local.line_xyz, local_index),
+        'branch_control_point_direction': unit_tangent(target.line_xyz, target_index),
         'control_point_position': [float(x) for x in local.line_xyz[local_index]],
         'branch_control_point_position': [float(x) for x in target.line_xyz[target_index]],
         'branch_file': target.basename,
@@ -614,13 +655,7 @@ def main(fibers_dir, umbilicus_path, coordinate_scale, theta_bin, z_tolerance, m
         print(f'  inside a gap span (skipped): {len(links) - len(kept)}')
     links = kept
     # One link per (vertical, horizontal) pair: keep the one with the widest clearance.
-    best = {}
-    for link in links:
-        key = (link.vertical, link.horizontal)
-        if key not in best or min(link.behind_by, link.in_front_of_outer_by) > \
-                min(best[key].behind_by, best[key].in_front_of_outer_by):
-            best[key] = link
-    links = sorted(best.values(), key=lambda l: (l.vertical, l.horizontal))
+    links = best_link_per_pair(links)
     print(f'planned new links: {len(links)} '
           f'({len({l.vertical for l in links})} verticals, {len({l.horizontal for l in links})} horizontals)')
     for link in links:
