@@ -22,6 +22,7 @@ endif()
 add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geometry/PointMap.cpp geometry/FiberWindingFlow.cpp
     geometry/WindingField.cpp
     geometry/WindingSlab.cpp
+    geometry/WindingMap.cpp
     geometry/FiberCache.cpp)
 target_include_directories(vc_geometry PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

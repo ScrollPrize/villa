@@ -515,7 +515,7 @@ Json ensureFiberCache(const std::filesystem::path& cache, const FiberCacheSource
 
     const auto umbilicus = objects::readUmbilicusFile(source.umbilicus);
     if (!umbilicus.metadataErrors.empty()) throw std::runtime_error("fiber cache: umbilicus metadata: " + umbilicus.metadataErrors.front());
-    const geometry::WindingSeam seam(umbilicus.points, -std::numbers::pi / 2, handedness);
+    const geometry::WindingSeam seam(umbilicus.points, kFiberCacheSeamAngle, handedness);
 
     Json build;
     auto arrays = buildFiberCacheArrays(fibers, seam, options, &build);

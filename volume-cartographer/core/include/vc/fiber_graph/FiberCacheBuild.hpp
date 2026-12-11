@@ -14,12 +14,16 @@
 
 #include <array>
 #include <filesystem>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace vc::fiber_graph {
+
+// The seam ray's angle around the umbilicus that cache windings are counted at.
+inline constexpr double kFiberCacheSeamAngle = -std::numbers::pi / 2;
 
 struct FiberCacheBuildOptions {
     double interval = 16.;      // resampling arc interval, voxels

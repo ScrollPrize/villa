@@ -126,6 +126,14 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
     return values;
 }
 
+MapOutcome solveMapLevelCuda(const MapLevelInput& input, const MapSolveOptions& options, std::vector<double>& values, int device)
+{
+    check(cudaSetDevice(device), "cudaSetDevice");
+    CudaBackend backend;
+    const auto outcome = solveMapLevel(backend, input, options, values);
+    check(cudaGetLastError(), "winding map kernels");
+    return outcome;
+}
 
 SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz, int device)
 {

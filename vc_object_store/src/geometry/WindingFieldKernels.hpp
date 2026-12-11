@@ -1199,8 +1199,8 @@ struct CellSetup {
         for (int k = 0; k < corners; ++k) right[cell * corners + k] = b[k];
     }
 };
-// Adds the cells to the right-hand side and the diagonal, one touched solved node at a time.
-struct TouchedSetup {
+// Adds the cells (K entries each) to the right-hand side and the diagonal, one touched solved node at a time.
+template<int K = corners> struct TouchedSetup {
     const Index* solved; const Index* touchedNode; const Index* touchedStart; const Index* entrySlot;
     const double* matrix; const double* right;
     double* b; double* diagonal;
@@ -1208,8 +1208,8 @@ struct TouchedSetup {
         if (!solved[touchedNode[t]]) return;
         double total = 0, square = 0;
         for (Index e = touchedStart[t]; e < touchedStart[t+1]; ++e) {
-            const int64_t slot = entrySlot[e], corner = slot % corners;
-            total += right[slot]; square += matrix[(slot - corner) * corners + corner * (corners + 1)];
+            const int64_t slot = entrySlot[e], corner = slot % K;
+            total += right[slot]; square += matrix[(slot - corner) * K + corner * (K + 1)];
         }
         b[touchedNode[t]] += total; diagonal[touchedNode[t]] += square;
     }
@@ -1239,16 +1239,16 @@ struct Residual {
     const double* b; const double* applied; Walls walls; double* r;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { r[n] = b[n] - applied[n] + wallPush(walls, n); }
 };
-// value[cell x corners] = the cell's matrix times `in` at its corners.
-template<class T> struct CellsForward {
+// value[cell x K] = the cell's matrix times `in` at its K entries (the corners; with a vector per node, its components there).
+template<class T, int K = corners> struct CellsForward {
     const T* in; const Index* cellNode; const T* matrix; T* value;
     VC_WINDING_FIELD_FN void operator()(int64_t cell) const {
-        T at[corners];
-        for (int c = 0; c < corners; ++c) at[c] = in[cellNode[cell*corners + c]];
-        for (int i = 0; i < corners; ++i) {
+        T at[K];
+        for (int c = 0; c < K; ++c) at[c] = in[cellNode[cell*K + c]];
+        for (int i = 0; i < K; ++i) {
             T v = 0;
-            for (int j = 0; j < corners; ++j) v += matrix[(cell*corners + i)*corners + j] * at[j];
-            value[cell*corners + i] = v;
+            for (int j = 0; j < K; ++j) v += matrix[(cell*K + i)*K + j] * at[j];
+            value[cell*K + i] = v;
         }
     }
 };
@@ -1489,7 +1489,7 @@ template<class B> void invertRung(B& backend, Rung<B>& rung)
 template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b, bool own = false)
 {
     backend.each(rung.free, rung.on(NodeSetup{rung.near(), rung.bend, rung.walls(), b, rung.inverse.data(), own}));
-    backend.each(rung.touched, TouchedSetup{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
+    backend.each(rung.touched, TouchedSetup<>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                             rung.cellMatrix.data(), rung.cellRight.data(), b, rung.inverse.data()});
     if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
     // Power iterations, from the last estimate when there is one.
@@ -1600,6 +1600,40 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     to->plain = from.plain; to->walled = from.walled;
     to->rhs = backend.upload(from.rhs); to->sol = backend.upload(from.sol); to->applied = backend.upload(from.applied); to->dir = backend.upload(from.dir); to->mode = backend.upload(from.mode);
     return to;
+}
+
+// Preconditioned conjugate gradients for `step` on the `count` entries that `on` lists: `r` holds the right-hand
+// side and is left as the residual, `step` starts at zero, `precondition` sets `z` from `r`, `apply(in, to)` is the
+// system. `tell(iteration, residual)` hears of every iteration. Not started when the right-hand side is zero.
+struct ConjugateOutcome { int iterations = 0; double residual = 0; bool started = false; };
+template<class B, class On, class Apply, class Precondition, class Tell>
+ConjugateOutcome conjugateGradients(B& backend, int64_t count, const On& on, const Apply& apply, const Precondition& precondition,
+                                    double* r, const double* z, double* p, double* ap, double* step, int iterations, double tolerance,
+                                    const Tell& tell)
+{
+    ConjugateOutcome out;
+    backend.each(count, on(Fill{step, 0.}));
+    precondition();
+    backend.each(count, on(Copy{z, p}));
+    double rz = backend.sum(count, on(Dot{r, z}));
+    const double scale = rz;
+    if (!(scale > 0)) return out;
+    out.started = true;
+    for (; out.iterations < iterations && rz > tolerance * tolerance * scale; ++out.iterations) {
+        apply(p, ap);
+        const double pap = backend.sum(count, on(Dot{p, ap}));
+        if (!(pap > 0)) throw std::runtime_error("the winding field system is not positive definite");
+        const double alpha = rz / pap;
+        backend.each(count, on(Combine{step, alpha, p, step}));
+        backend.each(count, on(Combine{r, -alpha, ap, r}));
+        precondition();
+        const double next = backend.sum(count, on(Dot{r, z}));
+        backend.each(count, on(Combine{z, next / rz, p, p}));
+        rz = next;
+        tell(out.iterations + 1, std::sqrt(std::fabs(rz) / scale));
+    }
+    out.residual = std::sqrt(std::fabs(rz) / scale);
+    return out;
 }
 
 // The levels [first, end) of `inputs` (coarsest first), on top of the `ladder` of the levels before
@@ -1836,7 +1870,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             options.progress("winding field " + std::to_string(int64_t(since(began))) + " s: " + std::to_string(int64_t(cell)) + "-voxel level (" +
                 std::to_string(level + 1) + " of " + std::to_string(inputs.size()) + "), " + std::to_string(free) + " nodes, Newton step " +
                 std::to_string(outcome.rounds + 1) + " of at most " + std::to_string(options.rounds) + ", iteration " + std::to_string(iteration) +
-                " (" + std::to_string(outcome.iterations) + " on this level), relative residual " + std::to_string(residual) +
+                " (" + std::to_string(outcome.iterations + iteration) + " on this level), relative residual " + std::to_string(residual) +
                 ", last step could lower " + std::to_string(outcome.left) + " of the first");
         };
         // The directions are unknowns beside the field: one sum, of the squared second derivatives along them and of
@@ -1888,28 +1922,12 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             apply(x.data(), ap.data(), false);
             backend.each(free, on(Residual{b.data(), ap.data(), rung.walls(), r.data()}));
             backend.each(free, on(Copy{r.data(), b.data()}));
-            backend.each(free, on(Fill{step.data(), 0.}));
-            precondition();
-            backend.each(free, on(Copy{z, p.data()}));
-            double rz = backend.sum(free, on(Dot{r.data(), z}));
-            const double scale = rz;
-            if (!(scale > 0)) { outcome.converged = true; break; }
-            const int before = outcome.iterations;
-            for (int iteration = 0; iteration < options.iterations && rz > options.tolerance * options.tolerance * scale; ++iteration, ++outcome.iterations) {
-                apply(p.data(), ap.data(), true);
-                const double pap = backend.sum(free, on(Dot{p.data(), ap.data()}));
-                if (!(pap > 0)) throw std::runtime_error("the winding field system is not positive definite");
-                const double alpha = rz / pap;
-                backend.each(free, on(Combine{step.data(), alpha, p.data(), step.data()}));
-                backend.each(free, on(Combine{r.data(), -alpha, ap.data(), r.data()}));
-                precondition();
-                const double next = backend.sum(free, on(Dot{r.data(), z}));
-                backend.each(free, on(Combine{z, next / rz, p.data(), p.data()}));
-                rz = next;
-                tell(iteration + 1, std::sqrt(std::fabs(rz) / scale));
-            }
-            outcome.residual = std::sqrt(std::fabs(rz) / scale);
-            const int stepIterations = outcome.iterations - before;
+            const auto cg = conjugateGradients(backend, free, on, [&](const double* in, double* to) { apply(in, to, true); }, precondition,
+                                               r.data(), z, p.data(), ap.data(), step.data(), options.iterations, options.tolerance, tell);
+            if (!cg.started) { outcome.converged = true; break; }
+            outcome.iterations += cg.iterations;
+            outcome.residual = cg.residual;
+            const int stepIterations = cg.iterations;
             // How far along the step: short of the nearest limit, and where rows, curvature and barrier together have fallen.
             const double descent = backend.sum(free, on(Dot{b.data(), step.data()}));
             if (!(descent > 0)) { outcome.converged = true; break; }

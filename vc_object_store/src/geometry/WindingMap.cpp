@@ -1,0 +1,393 @@
+#include "vc_object_store/geometry/WindingMap.hpp"
+#include "vc_object_store/ParallelFor.hpp"
+#include "geometry/WindingMapKernels.hpp"
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+#include "geometry/WindingFieldCuda.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+
+namespace vc::geometry {
+
+namespace {
+
+using Json = nlohmann::json;
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
+
+winding_field::MapShape shapeOf(const WindingMap& map) { return {map.pitch, map.seamAngle, map.handedness}; }
+
+// The umbilicus smoothed along Z: X and Y every `step` voxels from `z0`.
+struct SmoothAxis {
+    double z0 = 0., step = 16.;
+    std::vector<std::array<double, 2>> xy;
+    SmoothAxis(const WindingSeam& seam, double sigma)
+    {
+        const auto& knots = seam.axis();
+        z0 = knots.front()[2];
+        const auto count = std::size_t(std::floor((knots.back()[2] - z0) / step)) + 1;
+        if (count < 2) throw std::invalid_argument("winding map: the umbilicus spans less than two steps");
+        std::vector<std::array<double, 2>> raw(count);
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto r = seam.relative({0., 0., z0 + double(k) * step});
+            raw[k] = {-r[0], -r[1]};
+        }
+        const auto reach = int64_t(std::ceil(3. * sigma / step));
+        xy.resize(count);
+        for (std::size_t k = 0; k < count; ++k) {
+            double sum[2] = {0., 0.}, total = 0.;
+            for (int64_t d = -reach; d <= reach; ++d) {
+                const int64_t at = int64_t(k) + d;
+                if (at < 0 || at >= int64_t(count)) continue;
+                const double w = std::exp(-.5 * std::pow(double(d) * step / sigma, 2));
+                sum[0] += w * raw[std::size_t(at)][0]; sum[1] += w * raw[std::size_t(at)][1]; total += w;
+            }
+            xy[k] = {sum[0] / total, sum[1] / total};
+        }
+    }
+    // The point with the axis at its height taken out.
+    Point straightened(const Point& p) const
+    {
+        const double u = std::clamp((p[2] - z0) / step, 0., double(xy.size() - 1));
+        const auto k = std::min<std::size_t>(std::size_t(u), xy.size() - 2);
+        const double t = u - double(k);
+        return {p[0] - (xy[k][0] + t * (xy[k + 1][0] - xy[k][0])), p[1] - (xy[k][1] + t * (xy[k + 1][1] - xy[k][1])), p[2]};
+    }
+};
+
+Json percentiles(std::vector<double> v)
+{
+    if (v.empty()) return nullptr;
+    std::sort(v.begin(), v.end());
+    const auto at = [&](double f) { return v[std::min(v.size() - 1, std::size_t(f * double(v.size())))]; };
+    return {{"p50", at(.5)}, {"p90", at(.9)}, {"p99", at(.99)}, {"max", v.back()}};
+}
+
+}  // namespace
+
+bool WindingMap::canonical(const Point& x, Point& q, double* jacobian) const
+{
+    int64_t base[3];
+    double f[3];
+    bool inside = true;
+    for (int a = 0; a < 3; ++a) {
+        const double g = (x[a] - origin[a]) / cell;
+        base[a] = std::clamp<int64_t>(int64_t(std::floor(g)), 0, shape[a] - 2);
+        f[a] = g - double(base[a]);
+        inside = inside && g >= 0. && g <= double(shape[a] - 1);
+    }
+    double w[winding_field::corners], d[winding_field::corners][3];
+    winding_field::cornerWeights(f, w, d);
+    q = {0., 0., 0.};
+    if (jacobian) std::fill(jacobian, jacobian + 9, 0.);
+    for (int k = 0; k < winding_field::corners; ++k) {
+        const auto n = std::size_t(((base[2] + (k >> 2 & 1)) * shape[1] + base[1] + (k >> 1 & 1)) * shape[0] + base[0] + (k & 1));
+        for (int c = 0; c < 3; ++c) {
+            q[std::size_t(c)] += w[k] * values[std::size_t(c)][n];
+            if (jacobian) for (int a = 0; a < 3; ++a) jacobian[3 * c + a] += d[k][a] * values[std::size_t(c)][n] / cell;
+        }
+    }
+    return inside;
+}
+
+double WindingMap::phase(const Point& q) const { return windingTurnPhase(q[0], q[1], seamAngle, handedness); }
+
+double WindingMap::coil(const Point& q) const { return std::hypot(q[0], q[1]) / pitch; }
+
+double WindingMap::residual(const Point& x, double winding, double volumePhase) const
+{
+    Point q;
+    canonical(x, q);
+    double g[3];
+    return winding_field::sheetResidual(shapeOf(*this), q.data(), winding + double(offset) + volumePhase, volumePhase, g);
+}
+
+bool WindingMap::volume(const Point& q, Point& x, bool guessed) const
+{
+    if (!guessed) {
+        double best = HUGE_VAL;
+        const int64_t nodes = shape[0] * shape[1] * shape[2];
+        for (int64_t n = 0; n < nodes; ++n) {
+            double d = 0.;
+            for (int c = 0; c < 3; ++c) d += std::pow(values[std::size_t(c)][std::size_t(n)] - q[std::size_t(c)], 2);
+            if (d < best) {
+                best = d;
+                x = {origin[0] + double(n % shape[0]) * cell, origin[1] + double(n / shape[0] % shape[1]) * cell,
+                     origin[2] + double(n / (shape[0] * shape[1])) * cell};
+            }
+        }
+    }
+    const auto miss = [&](const Point& at, Point& p, double* j) {
+        canonical(at, p, j);
+        return std::sqrt(std::pow(p[0] - q[0], 2) + std::pow(p[1] - q[1], 2) + std::pow(p[2] - q[2], 2));
+    };
+    Point p;
+    double j[9], now = miss(x, p, j);
+    for (int iteration = 0; iteration < 60 && now > 1e-3; ++iteration) {
+        const double e[3] = {p[0] - q[0], p[1] - q[1], p[2] - q[2]};
+        const double cof[9] = {j[4] * j[8] - j[5] * j[7], j[2] * j[7] - j[1] * j[8], j[1] * j[5] - j[2] * j[4],
+                               j[5] * j[6] - j[3] * j[8], j[0] * j[8] - j[2] * j[6], j[2] * j[3] - j[0] * j[5],
+                               j[3] * j[7] - j[4] * j[6], j[1] * j[6] - j[0] * j[7], j[0] * j[4] - j[1] * j[3]};
+        const double det = j[0] * cof[0] + j[1] * cof[3] + j[2] * cof[6];
+        if (!(std::abs(det) > 1e-12)) return false;
+        Point d;
+        for (int r = 0; r < 3; ++r) d[std::size_t(r)] = (cof[3 * r] * e[0] + cof[3 * r + 1] * e[1] + cof[3 * r + 2] * e[2]) / det;
+        double length = 1.;
+        for (int halving = 0;; ++halving, length *= .5) {
+            if (halving == 20) return false;
+            const Point trial{x[0] - length * d[0], x[1] - length * d[1], x[2] - length * d[2]};
+            Point tp;
+            double tj[9];
+            const double next = miss(trial, tp, tj);
+            if (next < now) { x = trial; p = tp; std::copy(tj, tj + 9, j); now = next; break; }
+        }
+    }
+    Point unused;
+    return now <= 1e-3 && canonical(x, unused);
+}
+
+WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_t workers) const
+{
+    SheetGrid grid;
+    const auto [low, high] = std::minmax_element(values[2].begin(), values[2].end());
+    grid.rows = int64_t(std::ceil((*high - *low) / spacing)) + 1;
+    grid.columns = std::max<int64_t>(8, int64_t(std::ceil(6.283185307179586 * pitch * (sheet + .5) / spacing))) + 1;
+    grid.vertices.assign(std::size_t(grid.rows * grid.columns), Point{NAN, NAN, NAN});
+    objects::parallelFor(std::size_t(grid.rows), std::max<std::size_t>(1, workers), [&](std::size_t row) {
+        const double z = *low + double(row) * (*high - *low) / double(std::max<int64_t>(1, grid.rows - 1));
+        Point x;
+        bool guessed = false;
+        for (int64_t column = 0; column < grid.columns; ++column) {
+            const double t = double(column) / double(grid.columns - 1), turn = handedness > 0 ? t : 1. - t;
+            const double angle = seamAngle + 6.283185307179586 * turn, r = pitch * (sheet + t);
+            const Point q{r * std::cos(angle), r * std::sin(angle), z};
+            Point at = x;
+            guessed = guessed && volume(q, at, true);
+            if (!guessed) { at = x; guessed = volume(q, at, false); }
+            if (guessed) { x = at; grid.vertices[row * std::size_t(grid.columns) + std::size_t(column)] = at; }
+        }
+    });
+    return grid;
+}
+
+Json WindingMap::json() const
+{
+    return {{"format", "vc_winding_map"}, {"version", 1}, {"origin", origin}, {"cell", cell}, {"shape", shape}, {"values", values},
+            {"pitch", pitch}, {"offset", offset}, {"seam_angle", seamAngle}, {"handedness", handedness}};
+}
+
+WindingMap WindingMap::fromJson(const Json& j)
+{
+    if (j.at("format") != "vc_winding_map" || j.at("version") != 1) throw std::invalid_argument("not a vc_winding_map, version 1");
+    WindingMap m;
+    m.origin = j.at("origin"); m.cell = j.at("cell"); m.shape = j.at("shape");
+    m.values = j.at("values").get<std::array<std::vector<double>, 3>>();
+    m.pitch = j.at("pitch"); m.offset = j.at("offset"); m.seamAngle = j.at("seam_angle"); m.handedness = j.at("handedness");
+    for (const auto& v : m.values)
+        if (v.size() != std::size_t(m.shape[0] * m.shape[1] * m.shape[2])) throw std::invalid_argument("vc_winding_map: values do not match the lattice");
+    return m;
+}
+
+WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> winding, std::span<const double> phase,
+                           const WindingSeam& seam, const WindingMapOptions& o, Json* report)
+{
+    const std::size_t count = winding.size();
+    if (xyz.size() != 3 * count || phase.size() != count) throw std::invalid_argument("winding map: point columns differ in length");
+    if (o.cells.empty() || !(o.floor > 0.) || !(o.soft > o.floor) || o.rounds < 1)
+        throw std::invalid_argument("winding map: invalid options");
+    const auto started = Clock::now();
+    const std::size_t workers = std::max<std::size_t>(1, o.workers);
+    Json out = Json::object();
+    const auto tell = [&](const std::string& what) { if (o.progress) o.progress(what); };
+
+    // The start: the umbilicus taken out; the points away from it.
+    const SmoothAxis axis(seam, o.axisSmooth);
+    std::vector<std::size_t> kept;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
+        if (std::hypot(q[0], q[1]) >= o.nearAxis) kept.push_back(i);
+    }
+    if (kept.size() < 100) throw std::runtime_error("winding map: too few points away from the umbilicus");
+
+    // Pitch and winding offset: radius = pitch * (winding + phase + offset), least squares on the start.
+    WindingMap map;
+    map.seamAngle = seam.angle();
+    map.handedness = seam.handedness();
+    {
+        double s[5] = {0., 0., 0., 0., 0.};  // n, sum c, sum c^2, sum r, sum r c
+        for (const auto i : kept) {
+            const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
+            const double r = std::hypot(q[0], q[1]), c = winding[i] + phase[i];
+            s[0] += 1.; s[1] += c; s[2] += c * c; s[3] += r; s[4] += r * c;
+        }
+        const double det = s[0] * s[2] - s[1] * s[1];
+        const double slope = (s[0] * s[4] - s[1] * s[3]) / det, intercept = (s[2] * s[3] - s[1] * s[4]) / det;
+        if (!(slope > 0.)) throw std::runtime_error("winding map: the windings do not rise away from the umbilicus");
+        map.offset = std::llround(intercept / slope);
+        double num = 0., den = 0.;
+        std::size_t inside = 0;
+        for (const auto i : kept) {
+            const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
+            const double c = winding[i] + phase[i] + double(map.offset);
+            num += std::hypot(q[0], q[1]) * c; den += c * c;
+            inside += c <= 0.;
+        }
+        map.pitch = num / den;
+        out["start"] = {{"points", count}, {"points_used", kept.size()}, {"pitch", map.pitch}, {"offset", map.offset},
+                        {"radius_slope_per_winding", slope}, {"radius_intercept", intercept}, {"points_at_or_inside_coil_0", inside}};
+    }
+    // The points' distances from their sheets at the start.
+    {
+        std::vector<double> residual(kept.size());
+        const auto shape = shapeOf(map);
+        objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
+            const auto i = kept[r];
+            const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
+            double g[3];
+            residual[r] = std::abs(winding_field::sheetResidual(shape, q.data(), winding[i] + double(map.offset) + phase[i], phase[i], g));
+        });
+        std::size_t within = 0;
+        for (const double r : residual) within += r < .5;
+        out["start"]["residual_windings"] = percentiles(std::move(residual));
+        out["start"]["within_half_winding"] = double(within) / double(kept.size());
+    }
+    tell("winding map: " + std::to_string(kept.size()) + " points, pitch " + std::to_string(map.pitch) + " voxels, winding offset " +
+         std::to_string(map.offset) + ", start: " + out["start"]["residual_windings"].dump() + " windings off");
+    Point low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
+    for (const auto i : kept)
+        for (int a = 0; a < 3; ++a) { low[a] = std::min(low[a], xyz[3 * i + a]); high[a] = std::max(high[a], xyz[3 * i + a]); }
+
+    out["levels"] = Json::array();
+    for (std::size_t level = 0; level < o.cells.size(); ++level) {
+        const auto levelStarted = Clock::now();
+        const double cell = o.cells[level];
+        winding_field::MapLevelInput in;
+        WindingMap next = map;
+        next.cell = cell;
+        for (int a = 0; a < 3; ++a) {
+            next.origin[std::size_t(a)] = low[a] - .5 * cell;
+            next.shape[std::size_t(a)] = std::max<int64_t>(2, int64_t(std::ceil((high[a] - next.origin[std::size_t(a)]) / cell)) + 1);
+        }
+        const int64_t nodes = next.shape[0] * next.shape[1] * next.shape[2], slots = nodes + 1;
+        {
+            std::vector<winding_field::Index> dense(static_cast<std::size_t>(nodes));
+            for (int64_t n = 0; n < nodes; ++n) dense[std::size_t(n)] = winding_field::Index(n);
+            const int64_t box[3] = {next.shape[0], next.shape[1], next.shape[2]};
+            in.place(box, dense);
+        }
+        in.lattice.cell = cell;
+        for (int a = 0; a < 3; ++a) { in.lattice.origin[a] = next.origin[std::size_t(a)]; in.lattice.shape[a] = next.shape[std::size_t(a)]; }
+        // The start: the umbilicus taken out on the first level, the coarser map after it.
+        in.start.assign(std::size_t(3 * slots), 0.);
+        objects::parallelFor(std::size_t(nodes), workers, [&](std::size_t n) {
+            const int64_t i = int64_t(n) % next.shape[0], j = int64_t(n) / next.shape[0] % next.shape[1], k = int64_t(n) / (next.shape[0] * next.shape[1]);
+            const Point p{next.origin[0] + double(i) * cell, next.origin[1] + double(j) * cell, next.origin[2] + double(k) * cell};
+            Point q;
+            if (level == 0) q = axis.straightened(p);
+            else map.canonical(p, q);
+            for (int c = 0; c < 3; ++c) in.start[std::size_t(c * slots) + n] = q[std::size_t(c)];
+        });
+        // The points by cell.
+        std::vector<int64_t> pointCell(kept.size());
+        in.fraction.resize(3 * kept.size());
+        for (std::size_t r = 0; r < kept.size(); ++r) {
+            int64_t base[3];
+            for (int a = 0; a < 3; ++a) {
+                const double g = (xyz[3 * kept[r] + a] - next.origin[std::size_t(a)]) / cell;
+                base[a] = std::clamp<int64_t>(int64_t(std::floor(g)), 0, next.shape[std::size_t(a)] - 2);
+                in.fraction[3 * r + std::size_t(a)] = g - double(base[a]);
+            }
+            pointCell[r] = (base[2] * next.shape[1] + base[1]) * next.shape[0] + base[0];
+        }
+        std::vector<int64_t> cellKeys(pointCell);
+        std::sort(cellKeys.begin(), cellKeys.end());
+        cellKeys.erase(std::unique(cellKeys.begin(), cellKeys.end()), cellKeys.end());
+        const auto cells = cellKeys.size();
+        in.cellStart.assign(cells + 1, 0);
+        std::vector<std::size_t> cellOf(kept.size());
+        for (std::size_t r = 0; r < kept.size(); ++r) {
+            cellOf[r] = std::size_t(std::lower_bound(cellKeys.begin(), cellKeys.end(), pointCell[r]) - cellKeys.begin());
+            ++in.cellStart[cellOf[r] + 1];
+        }
+        for (std::size_t c = 0; c < cells; ++c) in.cellStart[c + 1] += in.cellStart[c];
+        in.cellRow.resize(kept.size());
+        {
+            auto cursor = in.cellStart;
+            for (std::size_t r = 0; r < kept.size(); ++r) in.cellRow[std::size_t(cursor[cellOf[r]]++)] = winding_field::Index(r);
+        }
+        in.target.resize(kept.size()); in.phase.resize(kept.size());
+        for (std::size_t r = 0; r < kept.size(); ++r) {
+            in.target[r] = winding[kept[r]] + double(map.offset) + phase[kept[r]];
+            in.phase[r] = phase[kept[r]];
+        }
+        // The cells' entries, and transposed.
+        in.cellNode.resize(cells * winding_field::mapEntries);
+        std::vector<std::vector<winding_field::Index>> slotsOf(std::size_t(3 * slots));
+        for (std::size_t c = 0; c < cells; ++c) {
+            const int64_t key = cellKeys[c], i = key % next.shape[0], j = key / next.shape[0] % next.shape[1], k = key / (next.shape[0] * next.shape[1]);
+            for (int comp = 0; comp < 3; ++comp)
+                for (int corner = 0; corner < winding_field::corners; ++corner) {
+                    const int64_t node = ((k + (corner >> 2 & 1)) * next.shape[1] + j + (corner >> 1 & 1)) * next.shape[0] + i + (corner & 1);
+                    const auto entry = winding_field::Index(comp * slots + node), slot = winding_field::Index(c * winding_field::mapEntries + std::size_t(comp * winding_field::corners + corner));
+                    in.cellNode[std::size_t(slot)] = entry;
+                    slotsOf[std::size_t(entry)].push_back(slot);
+                }
+        }
+        in.touchedStart.push_back(0);
+        for (std::size_t e = 0; e < slotsOf.size(); ++e) {
+            if (slotsOf[e].empty()) continue;
+            in.touchedNode.push_back(winding_field::Index(e));
+            in.entrySlot.insert(in.entrySlot.end(), slotsOf[e].begin(), slotsOf[e].end());
+            in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
+        }
+
+        winding_field::MapSolveOptions solve;
+        solve.shape = shapeOf(map);
+        const double p2 = map.pitch * map.pitch;
+        solve.bend = o.bend / (p2 * double(nodes));
+        solve.anchor = o.anchor / (p2 * double(nodes));
+        solve.rowWeight = 1. / double(kept.size());
+        solve.barrierWeight = o.barrier / double(winding_field::mapChecks * cells);
+        solve.floor = o.floor; solve.soft = o.soft;
+        solve.barrierStart = o.barrierStart; solve.barrierEnd = o.barrierEnd;
+        solve.rounds = o.rounds; solve.iterations = o.iterations; solve.tolerance = o.tolerance;
+        solve.progress = o.progress;
+        std::vector<double> values;
+        winding_field::MapOutcome outcome;
+        if (o.device >= 0) {
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+            outcome = winding_field::solveMapLevelCuda(in, solve, values, o.device);
+#else
+            throw std::runtime_error("this build has no CUDA winding map solve (VC_OBJECT_STORE_WITH_CUDA)");
+#endif
+        } else {
+            winding_field::HostBackend backend{workers};
+            outcome = solveMapLevel(backend, in, solve, values);
+        }
+        for (int c = 0; c < 3; ++c)
+            next.values[std::size_t(c)].assign(values.begin() + c * slots, values.begin() + c * slots + nodes);
+        map = std::move(next);
+        // The points' distances from their sheets.
+        std::vector<double> residual(kept.size());
+        objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
+            const auto i = kept[r];
+            residual[r] = std::abs(map.residual({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]}, winding[i], phase[i]));
+        });
+        std::size_t within = 0;
+        for (const double r : residual) within += r < .5;
+        out["levels"].push_back({{"cell", cell}, {"shape", map.shape}, {"cells_with_points", cells}, {"rounds", outcome.rounds},
+                                 {"cg_iterations", outcome.iterations}, {"energy", outcome.energy}, {"least_determinant", outcome.leastDet},
+                                 {"residual_windings", percentiles(residual)}, {"within_half_winding", double(within) / double(kept.size())},
+                                 {"start_seconds", outcome.startSeconds}, {"solve_seconds", outcome.solveSeconds}, {"seconds", seconds(levelStarted)}});
+        tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level done in " + std::to_string(seconds(levelStarted)) + " s, " +
+             std::to_string(100. * double(within) / double(kept.size())) + " % of the points within half a winding of their sheet");
+    }
+    out["seconds"] = seconds(started);
+    if (report) *report = out;
+    return map;
+}
+
+}  // namespace vc::geometry
