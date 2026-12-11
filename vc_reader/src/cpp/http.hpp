@@ -16,6 +16,7 @@
 #include <process.h>
 #else
 #include <csignal>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -188,7 +189,7 @@ public:
 
     CurlHandles()
     {
-        idle_.reserve(kMaxIdle);
+        idle_.reserve(idleLimit_);
         share_ = curl_share_init();
         if (share_) {
             curl_share_setopt(share_, CURLSHOPT_LOCKFUNC, &CurlHandles::lock_share);
@@ -202,7 +203,8 @@ public:
     // The handle of `origin` idle for the shortest time, or a new one.
     CURL* acquire(const std::string& origin)
     {
-        if (!origin.empty()) {
+        CURL* closing = nullptr;
+        {
             std::lock_guard lock(mutex_);
             for (auto it = idle_.rbegin(); it != idle_.rend(); ++it)
                 if (it->origin == origin) {
@@ -210,7 +212,11 @@ public:
                     idle_.erase(std::next(it).base());
                     return h;
                 }
+            // Free descriptors before opening a connection to a new origin.
+            closing = evictIfFull();
         }
+        if (closing)
+            curl_easy_cleanup(closing);
         CURL* h = curl_easy_init();
         if (!h)
             throw std::runtime_error("curl_easy_init failed");
@@ -224,13 +230,8 @@ public:
         CURL* closing = h;
         if (!origin.empty()) {
             std::lock_guard lock(mutex_);
-            if (count(origin) < keep) {
-                if (idle_.size() < kMaxIdle) {
-                    closing = nullptr;
-                } else {
-                    closing = idle_.front().handle;  // idle longest
-                    idle_.erase(idle_.begin());
-                }
+            if (idleLimit_ && count(origin) < keep) {
+                closing = evictIfFull();  // other requests may have filled the pool
                 idle_.push_back({h, std::move(origin)});  // never allocates: capacity reserved up front
             }
         }
@@ -271,6 +272,29 @@ private:
     CURLSH* share_ = nullptr;
     std::mutex share_locks_[kShareLocks];
 
+    static std::size_t idleLimit() noexcept
+    {
+#ifndef _WIN32
+        // Budget one connection and a wakeup socket pair per idle handle.
+        // Leave at least half the soft limit for active requests and other files.
+        struct rlimit limit{};
+        if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY)
+            return std::min<rlim_t>(kMaxIdle, limit.rlim_cur / 6);
+#endif
+        return kMaxIdle;
+    }
+
+    // Caller holds mutex_ and closes the evicted handle after unlocking.
+    CURL* evictIfFull() noexcept
+    {
+        if (idle_.empty() || idle_.size() < idleLimit_)
+            return nullptr;
+        CURL* oldest = idle_.front().handle;
+        idle_.erase(idle_.begin());
+        return oldest;
+    }
+
+    const std::size_t idleLimit_ = idleLimit();
     struct Idle {
         CURL* handle;
         std::string origin;
