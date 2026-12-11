@@ -922,6 +922,31 @@ def test_audit_figure_helpers_smoke(tmp_path):
     assert n_w >= 1 and sh_png.exists() and sh_png.stat().st_size > 1000
 
 
+def test_native_cpp_quad_sdf_matches_numpy_fallback():
+    """Verify the portable C++17 quad SDF matches the pure-NumPy analytical fallback."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface import dataset as ds_mod
+    from vesuvius.neural_tracing.winding_models.atlas_surface._exact_quad_sdf import _load_native_lib
+
+    if _load_native_lib() is None:
+        return
+    side = 48
+    ct = np.full((side, side, side), 120, dtype=np.uint8)
+    p0 = _make_plane_patch_record(14.3, 4.0, 44.0, 4.0, 44.0, step=3.0, wrap_id=0)
+    p1 = _make_plane_patch_record(20.1, 4.0, 44.0, 4.0, 44.0, step=3.0, wrap_id=1)  # close enough for sep gap!
+    p2 = _make_plane_patch_record(36.7, 4.0, 44.0, 4.0, 44.0, step=3.0, wrap_id=2)  # wide enough for code=3!
+    out_native = ds_mod.build_v9_crop_targets(ct, [p0, p1, p2], points_per_sheet=32, rng=np.random.default_rng(7))
+    orig_fn = ds_mod.compute_exact_quad_sdf_native
+    try:
+        ds_mod.compute_exact_quad_sdf_native = lambda *a, **kw: None
+        out_np = ds_mod.build_v9_crop_targets(ct, [p0, p1, p2], points_per_sheet=32, rng=np.random.default_rng(7))
+    finally:
+        ds_mod.compute_exact_quad_sdf_native = orig_fn
+    assert np.array_equal(out_native["target_band"], out_np["target_band"])
+    assert np.array_equal(out_native["target_normal"], out_np["target_normal"])
+    assert float((out_native["code"] != out_np["code"]).mean()) < 1e-4
+
+
+
 
 
 

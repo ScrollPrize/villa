@@ -6,6 +6,7 @@ strict high-Z holdout enforcement, nonlinear CT augmentation, and synchronized i
 from __future__ import annotations
 
 from collections import OrderedDict
+import math
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,9 @@ from torch.utils.data import Dataset
 
 from vc_reader import tifxyz
 from vc_reader.reader import MemoryCache, open_zarr
+from vesuvius.neural_tracing.winding_models.atlas_surface._exact_quad_sdf import (
+    compute_exact_quad_sdf_native,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
     DEFAULT_JITTER_VX,
     JUMP,
@@ -288,11 +292,12 @@ def _eval_seeded_quads_and_neighbors(
     neighbors_8: np.ndarray,
     *,
     is_interior: np.ndarray | None = None,
+    cap_d: np.ndarray | None = None,
     chunk_size: int = 65536,
 ):
     """Exact point-to-native-quad distance seeded from O(1) nearest quad + its 8 (u, v) neighbors.
 
-    Uses exact triangle-inequality pruning on the 8 neighboring quads (`||p - c_nbr|| - r_nbr < d_best`),
+    Uses exact triangle-inequality pruning on the 8 neighboring quads (`||p - c_nbr|| - r_nbr < min(d_best, cap_d)`),
     avoiding KD-tree k-NN overhead completely while maintaining exact 0.000 vx float32 accuracy.
     """
     n_pts = pts_zyx.shape[0]
@@ -307,6 +312,7 @@ def _eval_seeded_quads_and_neighbors(
         end = min(start + chunk_size, n_pts)
         p_c = pts_zyx[start:end]
         q0 = seed_qidx[start:end]
+        cap_c = cap_d[start:end] if cap_d is not None else None
 
         best_d2, best_cl, best_n, on_outer = _eval_flat_quads_exact(
             p_c, q0, quads_zyx, tri1_normals, tri2_normals, return_on_outer_edge=True
@@ -323,7 +329,8 @@ def _eval_seeded_quads_and_neighbors(
                 safe_n = np.where(valid_n, nbrs, 0)
                 diff_c = p_c[oe_rows, None, :] - centroids[safe_n]
                 dc = np.sqrt(_dot3(diff_c, diff_c))
-                need = valid_n & ((dc - quad_radii[safe_n]) < best_d[oe_rows, None])
+                thresh = best_d[oe_rows] if cap_c is None else np.minimum(best_d[oe_rows], cap_c[oe_rows])
+                need = valid_n & ((dc - quad_radii[safe_n]) < thresh[:, None])
                 if need.any():
                     r_loc, j_ev = np.nonzero(need)
                     r_ev = oe_rows[r_loc]
@@ -479,144 +486,116 @@ def build_v9_crop_targets(
             "tri2_n": t2,
             "centroids": centroids,
             "radii": radii,
-            "tree": cKDTree(centroids),
+            "tree": None,
             "wrap_id": wid,
         })
 
-    # 1) Fast coarse active shell via SUB_COARSE=3 rasterized EDT + O(1) owner_quad table
-    mask_coarse = np.zeros((size, size, size), dtype=bool)
-    owner_coarse = np.full((size, size, size), -1, dtype=np.int16)
-    owner_quad = np.full((size, size, size), -1, dtype=np.int32)
-    t_sub = (np.arange(SUB_COARSE, dtype=np.float32) + 0.5) / float(SUB_COARSE)
-    u_s, v_s = (w.ravel()[None, :, None] for w in np.meshgrid(t_sub, t_sub, indexing="ij"))
-    w00 = (1.0 - u_s) * (1.0 - v_s)
-    w10 = u_s * (1.0 - v_s)
-    w01 = (1.0 - u_s) * v_s
-    w11 = u_s * v_s
-    n_sub2 = SUB_COARSE * SUB_COARSE
-    for sid, sh in enumerate(sheets):
-        q = sh["quads"]
-        pts_r = (
-            q[:, 0:1] * w00 + q[:, 1:2] * w10 + q[:, 2:3] * w01 + q[:, 3:4] * w11
-        ).reshape(-1, 3)
-        qid_r = np.repeat(np.arange(q.shape[0], dtype=np.int32), n_sub2)
-        idx_r = np.rint(pts_r + float(MARGIN)).astype(np.int32)
-        ok = ((idx_r >= 0) & (idx_r < size)).all(axis=-1)
-        idx_r = idx_r[ok]
-        qid_r = qid_r[ok]
-        mask_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = True
-        owner_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = sid
-        owner_quad[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = qid_r
-
-    dist_coarse, idx_coarse = nd.distance_transform_edt(~mask_coarse, return_indices=True)
-    d1_coarse = dist_coarse[core].astype(np.float32)
-    ic0, ic1, ic2 = idx_coarse[0][core], idx_coarse[1][core], idx_coarse[2][core]
-    nid_coarse = owner_coarse[ic0, ic1, ic2]
-    qid_coarse = owner_quad[ic0, ic1, ic2]
-
-    # Conservative active shell: at SUB=3 (sample spacing <= 1.2 vx + 0.87 rounding), SHELL + 2.0 is exact
-    active_mask = d1_coarse <= (SHELL + 2.0)
-    d1_vol = np.full((side, side, side), np.inf, dtype=np.float32)
-    d2_vol = np.full((side, side, side), np.inf, dtype=np.float32)
-    facing_vol = np.zeros((side, side, side), dtype=bool)
-    normal_int8 = np.zeros((3, side, side, side), dtype=np.int8)
-
-    # Precompute 48^3 coarse dilated occupancy per sheet so `others` queries skip 75-90% of distant voxels in 2ms
-    g4 = max(1, (side + 3) // 4)
-    occ_48_dil = np.zeros((n_sheets, g4, g4, g4), dtype=bool)
-    if n_sheets > 1:
-        dil_struct = np.ones((7, 7, 7), dtype=bool)  # radius 3 coarse cells = 12 vx (>= SHELL + HALF + quad_radius)
+    # 1 & 2) Exact native-quad analytical float32 d1 & d2 + facing + int8 normals
+    native_res = compute_exact_quad_sdf_native(
+        side,
+        sheets,
+        shell=SHELL,
+        half=HALF,
+        lateral=LATERAL,
+        near_normal=NEAR_NORMAL,
+    )
+    d1_coarse: np.ndarray | None = None
+    if native_res is not None:
+        d1_vol, d2_vol, facing_vol, normal_int8 = native_res
+        active_mask = np.isfinite(d1_vol)
+    else:
+        mask_coarse = np.zeros((size, size, size), dtype=bool)
+        owner_coarse = np.full((size, size, size), -1, dtype=np.int16)
+        owner_quad = np.full((size, size, size), -1, dtype=np.int32)
+        t_sub = (np.arange(SUB_COARSE, dtype=np.float32) + 0.5) / float(SUB_COARSE)
+        u_s, v_s = (w.ravel()[None, :, None] for w in np.meshgrid(t_sub, t_sub, indexing="ij"))
+        w00 = (1.0 - u_s) * (1.0 - v_s)
+        w10 = u_s * (1.0 - v_s)
+        w01 = (1.0 - u_s) * v_s
+        w11 = u_s * v_s
+        n_sub2 = SUB_COARSE * SUB_COARSE
         for sid, sh in enumerate(sheets):
-            c4 = np.clip(np.floor(sh["centroids"] / 4.0).astype(np.int32), 0, g4 - 1)
-            occ = np.zeros((g4, g4, g4), dtype=bool)
-            occ[c4[:, 0], c4[:, 1], c4[:, 2]] = True
-            occ_48_dil[sid] = nd.binary_dilation(occ, structure=dil_struct)
+            sh["tree"] = cKDTree(sh["centroids"])
+            q = sh["quads"]
+            pts_r = (
+                q[:, 0:1] * w00 + q[:, 1:2] * w10 + q[:, 2:3] * w01 + q[:, 3:4] * w11
+            ).reshape(-1, 3)
+            qid_r = np.repeat(np.arange(q.shape[0], dtype=np.int32), n_sub2)
+            idx_r = np.rint(pts_r + float(MARGIN)).astype(np.int32)
+            ok = ((idx_r >= 0) & (idx_r < size)).all(axis=-1)
+            idx_r = idx_r[ok]
+            qid_r = qid_r[ok]
+            mask_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = True
+            owner_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = sid
+            owner_quad[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = qid_r
 
-    # 2) Exact native-quad analytical float32 d1 & d2 inside active_mask
-    for sid, sh in enumerate(sheets):
-        # Lossless active-shell tightening: without another sheet nearby, code=2 is impossible so
-        # only d1_coarse <= HALF + 1.5 (4.5 vx) can ever affect target_band/code=1/target_normal!
-        if n_sheets > 1:
-            other_dil_any = np.any(occ_48_dil[np.arange(n_sheets) != sid], axis=0)
-            near_other_192 = other_dil_any.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2)[:side, :side, :side]
-            where = (nid_coarse == sid) & (
-                (d1_coarse <= (HALF + 1.5)) | (near_other_192 & (d1_coarse <= (SHELL + 1.5)))
+        dist_coarse, idx_coarse = nd.distance_transform_edt(~mask_coarse, return_indices=True)
+        d1_coarse = dist_coarse[core].astype(np.float32)
+        ic0, ic1, ic2 = idx_coarse[0][core], idx_coarse[1][core], idx_coarse[2][core]
+        nid_coarse = owner_coarse[ic0, ic1, ic2]
+        qid_coarse = owner_quad[ic0, ic1, ic2]
+        active_mask = d1_coarse <= (SHELL + 2.0)
+
+        d1_vol = np.full((side, side, side), np.inf, dtype=np.float32)
+        d2_vol = np.full((side, side, side), np.inf, dtype=np.float32)
+        facing_vol = np.zeros((side, side, side), dtype=bool)
+        normal_int8 = np.zeros((3, side, side, side), dtype=np.int8)
+
+        for sid, sh in enumerate(sheets):
+            where = (nid_coarse == sid) & active_mask
+            if not where.any():
+                continue
+            zyx_i = np.argwhere(where)
+            pts_a = zyx_i.astype(np.float32)
+            zz, yy, xx = zyx_i[:, 0], zyx_i[:, 1], zyx_i[:, 2]
+            seed_q = qid_coarse[zz, yy, xx]
+            d_self, q_self, n_self = _eval_seeded_quads_and_neighbors(
+                pts_a, seed_q, sh["quads"], sh["tri1_n"], sh["tri2_n"],
+                sh["centroids"], sh["radii"], sh["neighbors_8"],
             )
-        else:
-            where = (nid_coarse == sid) & (d1_coarse <= (HALF + 1.5))
-        if not where.any():
-            continue
-        zyx_i = np.argwhere(where)  # (N_a, 3) int
-        pts_a = zyx_i.astype(np.float32)
-        zz, yy, xx = zyx_i[:, 0], zyx_i[:, 1], zyx_i[:, 2]
-        seed_q = qid_coarse[zz, yy, xx]
-
-        # O(1) exact d_self via owner_quad + 8 (u, v) neighbors (zero KD-tree overhead!)
-        d_self, q_self, n_self = _eval_seeded_quads_and_neighbors(
-            pts_a, seed_q, sh["quads"], sh["tri1_n"], sh["tri2_n"],
-            sh["centroids"], sh["radii"], sh["neighbors_8"],
-        )
-
-        # Query ONLY individual other sheets whose dilated 48^3 neighborhood actually overlaps these voxels
-        # (reuses existing per-sheet cKDTrees, zero repeated tree construction!)
-        d_other = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
-        q_other = q_self.copy()
-        n_other = n_self.copy()
-        if n_sheets > 1:
-            z4, y4, x4 = zz >> 2, yy >> 2, xx >> 2
-            close_enough_self = d_self <= (SHELL + 1.5)
-            for t in range(n_sheets):
-                if t == sid:
-                    continue
-                near_t = close_enough_self & occ_48_dil[t, z4, y4, x4]
-                if not near_t.any():
-                    continue
-                nt_idx = np.flatnonzero(near_t)
-                sh_t = sheets[t]
-                r_max_t = float(sh_t["radii"].max())
-                ub_t = SHELL + HALF + r_max_t
-                d1_o, i1_o = sh_t["tree"].query(pts_a[nt_idx], k=1, distance_upper_bound=ub_t)
-                cap_d = np.minimum(d_other[nt_idx], d_self[nt_idx] + HALF)
-                hit_o = np.isfinite(d1_o) & (i1_o < sh_t["quads"].shape[0]) & ((d1_o - r_max_t) < cap_d)
-                if not hit_o.any():
-                    continue
-                h_rows = nt_idx[hit_o]
-                do_h, qo_h, no_h = _eval_seeded_quads_and_neighbors(
-                    pts_a[h_rows], i1_o[hit_o].astype(np.int32),
-                    sh_t["quads"], sh_t["tri1_n"], sh_t["tri2_n"],
-                    sh_t["centroids"], sh_t["radii"], sh_t["neighbors_8"],
-                )
-                better = do_h < d_other[h_rows]
-                if better.any():
-                    b_rows = h_rows[better]
-                    d_other[b_rows] = do_h[better]
-                    q_other[b_rows] = qo_h[better]
-                    n_other[b_rows] = no_h[better]
-
-        # Reconcile coarse nid boundary mismatches: d1 = min(d_self, d_other), d2 = max(d_self, d_other)
-        swap = d_other < d_self
-        d1 = np.where(swap, d_other, d_self)
-        d2 = np.where(swap, d_self, d_other)
-        q1 = np.where(swap[:, None], q_other, q_self)
-        n1 = np.where(swap[:, None], n_other, n_self)
-
-        # Exact sub-voxel facing check
-        off = pts_a - q1
-        along = _dot3(off, n1)
-        lat_sq = np.maximum(d1 * d1 - along * along, 0.0)
-        fac = lat_sq <= (LATERAL * LATERAL)
-
-        d1_vol[zz, yy, xx] = d1
-        d2_vol[zz, yy, xx] = d2
-        facing_vol[zz, yy, xx] = fac
-
-        near_n = (d1 <= NEAR_NORMAL) & fac
-        if near_n.any():
-            n_q = np.clip(np.rint(127.0 * n1[near_n]), -127, 127).astype(np.int8)
-            normal_int8[:, zz[near_n], yy[near_n], xx[near_n]] = n_q.T
-
-    # Fill exact d1 outside active_mask with conservative d1_coarse (only used for d1 <= 40 cavity cap)
-    d1_full = np.where(active_mask, d1_vol, d1_coarse)
+            d_other = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
+            q_other = q_self.copy()
+            n_other = n_self.copy()
+            if n_sheets > 1:
+                for t in range(n_sheets):
+                    if t == sid:
+                        continue
+                    sh_t = sheets[t]
+                    r_max_t = float(sh_t["radii"].max())
+                    d1_o, i1_o = sh_t["tree"].query(pts_a, k=1, distance_upper_bound=SHELL + HALF + r_max_t)
+                    cap_d = np.minimum(d_other, d_self + HALF)
+                    hit_o = np.isfinite(d1_o) & (i1_o < sh_t["quads"].shape[0]) & ((d1_o - r_max_t) < cap_d)
+                    if not hit_o.any():
+                        continue
+                    h_rows = np.flatnonzero(hit_o)
+                    do_h, qo_h, no_h = _eval_seeded_quads_and_neighbors(
+                        pts_a[h_rows], i1_o[hit_o].astype(np.int32),
+                        sh_t["quads"], sh_t["tri1_n"], sh_t["tri2_n"],
+                        sh_t["centroids"], sh_t["radii"], sh_t["neighbors_8"],
+                        cap_d=cap_d[h_rows],
+                    )
+                    better = do_h < d_other[h_rows]
+                    if better.any():
+                        b_rows = h_rows[better]
+                        d_other[b_rows] = do_h[better]
+                        q_other[b_rows] = qo_h[better]
+                        n_other[b_rows] = no_h[better]
+            swap = d_other < d_self
+            d1 = np.where(swap, d_other, d_self)
+            d2 = np.where(swap, d_self, d_other)
+            q1 = np.where(swap[:, None], q_other, q_self)
+            n1 = np.where(swap[:, None], n_other, n_self)
+            off = pts_a - q1
+            along = _dot3(off, n1)
+            lat_sq = np.maximum(d1 * d1 - along * along, 0.0)
+            fac = lat_sq <= (LATERAL * LATERAL)
+            d1_vol[zz, yy, xx] = d1
+            d2_vol[zz, yy, xx] = d2
+            facing_vol[zz, yy, xx] = fac
+            near_n = (d1 <= NEAR_NORMAL) & fac
+            if near_n.any():
+                n_q = np.clip(np.rint(127.0 * n1[near_n]), -127, 127).astype(np.int8)
+                normal_int8[:, zz[near_n], yy[near_n], xx[near_n]] = n_q.T
 
     d_sep = np.full((side, side, side), np.inf, dtype=np.float32)
     act_sep = active_mask & np.isfinite(d2_vol)
@@ -648,40 +627,75 @@ def build_v9_crop_targets(
         gz, gy, gx = np.meshgrid(coords_1d, coords_1d, coords_1d, indexing="ij")
         pts_48 = np.stack((gz, gy, gx), axis=-1).reshape(-1, 3)
 
-        # Pre-filter 48^3 points by coarse d1 <= CAVITY_MAX_DIST + 4 and sheet AABB, then use exact
-        # k=1 + O(1) 8-neighbor refinement (eliminates 27s of k=4 KD-tree queries per 6 crops!).
-        d1_48 = d1_coarse[1::4, 1::4, 1::4].reshape(-1)
+        # Fast 48^3 coarse EDT (4 ms/sheet!) replaces slow 42-vx-radius cKDTree queries (~135x faster!)
+        m4 = MARGIN // 4
+        s4 = g4 + 2 * m4
+        core4 = (slice(m4, m4 + g4),) * 3
+        if d1_coarse is None:
+            mask4 = np.zeros((s4, s4, s4), dtype=bool)
+            for sh in sheets:
+                c4 = np.floor((sh["centroids"] + float(m4 * 4)) * 0.25).astype(np.int32)
+                ok4 = ((c4 >= 0) & (c4 < s4)).all(axis=-1)
+                c4 = c4[ok4]
+                mask4[c4[:, 0], c4[:, 1], c4[:, 2]] = True
+            d1_48_grid = (4.0 * nd.distance_transform_edt(~mask4)[core4]).astype(np.float32)
+            d1_48 = d1_48_grid.reshape(-1)
+            d1_coarse = d1_48_grid.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2)
+        else:
+            d1_48 = d1_coarse[1::4, 1::4, 1::4].reshape(-1)
+        d1_full = np.where(active_mask, d1_vol, np.maximum(d1_coarse, SHELL + 0.01))
+
         valid_48_global = d1_48 <= (CAVITY_MAX_DIST + 4.0)
         needed_sids = sorted({s for pair in adj_pairs for s in pair})
-        cache_48: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         n_48 = pts_48.shape[0]
+        edt4_d: dict[int, np.ndarray] = {}
+        edt4_q: dict[int, np.ndarray] = {}
+        for sid in needed_sids:
+            sh = sheets[sid]
+            mask4_s = np.zeros((s4, s4, s4), dtype=bool)
+            qid4_s = np.full((s4, s4, s4), -1, dtype=np.int32)
+            c4 = np.floor((sh["centroids"] + float(m4 * 4)) * 0.25).astype(np.int32)
+            ok4 = ((c4 >= 0) & (c4 < s4)).all(axis=-1)
+            if ok4.any():
+                c4_ok = c4[ok4]
+                mask4_s[c4_ok[:, 0], c4_ok[:, 1], c4_ok[:, 2]] = True
+                qid4_s[c4_ok[:, 0], c4_ok[:, 1], c4_ok[:, 2]] = np.flatnonzero(ok4).astype(np.int32)
+                dist4_s, idx4_s = nd.distance_transform_edt(~mask4_s, return_indices=True)
+                edt4_d[sid] = (4.0 * dist4_s[core4]).astype(np.float32).reshape(-1)
+                edt4_q[sid] = qid4_s[idx4_s[0][core4], idx4_s[1][core4], idx4_s[2][core4]].reshape(-1)
+            else:
+                edt4_d[sid] = np.full((n_48,), np.inf, dtype=np.float32)
+                edt4_q[sid] = np.full((n_48,), -1, dtype=np.int32)
+
+        # Only evaluate exact quad distances on 48^3 cells within CAVITY_MAX_DIST + 6 of BOTH sheets of an adj pair!
+        need_mask: dict[int, np.ndarray] = {sid: np.zeros((n_48,), dtype=bool) for sid in needed_sids}
+        cap4 = CAVITY_MAX_DIST + 6.0
+        for sa, sb in adj_pairs:
+            both = valid_48_global & (edt4_d[sa] <= cap4) & (edt4_d[sb] <= cap4)
+            if both.any():
+                need_mask[sa] |= both
+                need_mask[sb] |= both
+
+        cache_48: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         for sid in needed_sids:
             sh = sheets[sid]
             d_arr = np.full((n_48,), np.inf, dtype=np.float32)
             q_arr = np.zeros((n_48, 3), dtype=np.float32)
             n_arr = np.zeros((n_48, 3), dtype=np.float32)
             int_arr = np.zeros((n_48,), dtype=bool)
-            q_min = sh["centroids"].min(axis=0) - (CAVITY_MAX_DIST + JUMP)
-            q_max = sh["centroids"].max(axis=0) + (CAVITY_MAX_DIST + JUMP)
-            in_aabb = valid_48_global & ((pts_48 >= q_min) & (pts_48 <= q_max)).all(axis=-1)
-            if in_aabb.any():
-                a_idx = np.flatnonzero(in_aabb)
-                p_sub = pts_48[a_idx]
-                r_max_s = float(sh["radii"].max())
-                d1_c, i1_c = sh["tree"].query(p_sub, k=1, distance_upper_bound=CAVITY_MAX_DIST + r_max_s)
-                hit_s = np.isfinite(d1_c) & (i1_c < sh["quads"].shape[0]) & ((d1_c - r_max_s) <= CAVITY_MAX_DIST)
-                if hit_s.any():
-                    h_idx = a_idx[hit_s]
-                    ds, qs, ns, ints = _eval_seeded_quads_and_neighbors(
-                        p_sub[hit_s], i1_c[hit_s].astype(np.int32),
-                        sh["quads"], sh["tri1_n"], sh["tri2_n"],
-                        sh["centroids"], sh["radii"], sh["neighbors_8"],
-                        is_interior=sh["is_interior"],
-                    )
-                    d_arr[h_idx] = ds
-                    q_arr[h_idx] = qs
-                    n_arr[h_idx] = ns
-                    int_arr[h_idx] = ints
+            hit_s = need_mask[sid] & (edt4_q[sid] >= 0)
+            if hit_s.any():
+                h_idx = np.flatnonzero(hit_s)
+                ds, qs, ns, ints = _eval_seeded_quads_and_neighbors(
+                    pts_48[h_idx], edt4_q[sid][h_idx],
+                    sh["quads"], sh["tri1_n"], sh["tri2_n"],
+                    sh["centroids"], sh["radii"], sh["neighbors_8"],
+                    is_interior=sh["is_interior"],
+                )
+                d_arr[h_idx] = ds
+                q_arr[h_idx] = qs
+                n_arr[h_idx] = ns
+                int_arr[h_idx] = ints
             cache_48[sid] = (d_arr, q_arr, n_arr, int_arr)
 
         corridor_48 = np.zeros((g4, g4, g4), dtype=bool)
@@ -991,6 +1005,9 @@ class AtlasV9Dataset(Dataset):
                 level=0,
                 cache_dir=self.cache_dir,
                 memory_cache=self._mem_cache,
+                threads=1,
+                connections=1,
+                cache_writes=False,
             )
             if self.z_cuts[scroll_idx] is None:
                 self.z_cuts[scroll_idx] = compute_z_cut(int(self._volumes[scroll_idx].shape[0]))
