@@ -127,6 +127,19 @@ def zero_delayed_backbone_grads(opt: torch.optim.Optimizer) -> None:
                 p.grad = None
 
 
+def _disable_thp() -> None:
+    """Avoid synchronous huge-page compaction in this Linux rank and its child workers."""
+    if sys.platform != "linux":
+        return
+    import ctypes
+
+    # PR_SET_THP_DISABLE is inherited across fork and exec. No host settings change.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(41, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"PR_SET_THP_DISABLE failed: {os.strerror(err)}")
+
+
 @torch.no_grad()
 def _v9_worker_init_fn(_worker_id: int) -> None:
     """Pin DataLoader worker intra-op threads to 1 so many workers never oversubscribe CPU/OpenMP."""
@@ -991,6 +1004,8 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         "workers": 12,
         "prefetch_factor": 4,
         "worker_cache_mb": 256,
+        "surface_cache_mb": 256,
+        "disable_thp": False,
         "val_workers": 4,
         "val_batches": 64,
         "n_vis_cubes": 4,
@@ -1069,6 +1084,8 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = load_v9_config(args.config, resume=args.resume)
+    if cfg["disable_thp"]:
+        _disable_thp()
 
     sys.stdout.reconfigure(line_buffering=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1187,6 +1204,7 @@ def main() -> None:
         "train",
         cache_dir=str(cfg["cache_dir"]),
         worker_cache_mb=int(cfg["worker_cache_mb"]),
+        surface_cache_mb=int(cfg["surface_cache_mb"]),
         side=int(cfg["side"]),
         jitter_vx=int(cfg["jitter_vx"]),
         points_per_sheet=int(cfg["points_per_sheet"]),
@@ -1218,6 +1236,7 @@ def main() -> None:
         "val",
         cache_dir=str(cfg["cache_dir"]),
         worker_cache_mb=min(int(cfg["worker_cache_mb"]), 512),
+        surface_cache_mb=int(cfg["surface_cache_mb"]),
         side=int(cfg["side"]),
         points_per_sheet=int(cfg["points_per_sheet"]),
         base_seed=int(cfg["seed"]),
@@ -1341,7 +1360,10 @@ def main() -> None:
             except StopIteration:
                 stream = iter(train_loader)
                 batch = next(stream)
-            data_t += time.time() - t0
+            waited = time.time() - t0
+            if waited > 5.0:
+                print(f"[DATA rank={rank} step={step}] waited {waited:.2f}s for a batch", flush=True)
+            data_t += waited
 
             with sync_ctx:
                 loss, m_all = ddp_runner(
@@ -1394,6 +1416,10 @@ def main() -> None:
                 logged_first_mv = True
 
         if step % int(cfg["log_every"]) == 0:
+            # A slow input queue on another rank appears as a collective wait on rank 0.
+            max_wait = torch.tensor(data_t, device=device)
+            if is_ddp:
+                dist.all_reduce(max_wait, op=dist.ReduceOp.MAX)
             if is_main:
                 dt = max(time.time() - t_log, 1e-3)
                 crops_s = (acc_n * batch_size * accum * world_size) / dt
@@ -1417,7 +1443,7 @@ def main() -> None:
                     f"tan={avg.get('phase_tan_loss',0):.4f} gf={avg.get('phase_gfloor_loss',0):.3f} "
                     f"mv={avg.get('mv_mae',0):.3f} | gn(dec={avg.get('gn_dec',0):.2f},hd={avg.get('gn_hea',0):.2f},"
                     f"dp={avg.get('gn_dow',0):.2f},bb={avg.get('gn_bac',0):.2f}) | "
-                    f"{crops_s:.2f} crops/s data={data_t/dt:.2f} vram={vram_g:.1f}G",
+                    f"{crops_s:.2f} crops/s data_max={max_wait.item()/dt:.2f} vram={vram_g:.1f}G",
                     flush=True,
                 )
             t_log = time.time()

@@ -1348,3 +1348,23 @@ def test_selection_version_and_resume_guard(tmp_path):
         train.load_v9_config(tmp_path / "missing.json")
     with pytest.raises(FileNotFoundError):
         train.load_v9_config(None, resume=str(tmp_path / "missing.pt"))
+
+
+def test_surface_cache_byte_limit_and_lru(monkeypatch):
+    from types import SimpleNamespace
+    from vesuvius.neural_tracing.winding_models.atlas_surface import dataset
+
+    def read(path):
+        n = 400 if path == "large" else 192
+        return SimpleNamespace(xyz=np.zeros((n, n, 3), np.float32), valid=np.ones((n, n), bool))
+
+    monkeypatch.setattr(dataset.tifxyz, "read", read)
+    ds = dataset.AtlasV9Dataset({"scrolls": [], "train_windows": []}, "train", surface_cache_mb=1)
+    first = ds._get_surface("first")
+    ds._get_surface("second")
+    assert ds._get_surface("first") is first
+    ds._get_surface("third")
+    assert list(ds._surf_cache) == ["first", "third"]
+    assert ds._get_surface("large")[0].shape == (400, 400, 3)
+    assert list(ds._surf_cache) == ["first", "third"]
+    assert ds._surf_cache_bytes == 2 * 192 * 192 * 13

@@ -1032,6 +1032,7 @@ class AtlasV9Dataset(Dataset):
         *,
         cache_dir: str = "/scratch/sean/volume_cache",
         worker_cache_mb: int = 256,
+        surface_cache_mb: int = 256,
         side: int | None = None,
         jitter_vx: int = DEFAULT_JITTER_VX,
         points_per_sheet: int = 256,
@@ -1093,6 +1094,9 @@ class AtlasV9Dataset(Dataset):
         # Lazily initialized per DataLoader worker
         self._mem_cache = None
         self._volumes: dict[int, object] = {}
+        # Each persistent worker owns a separate LRU. Patch sizes vary widely.
+        self._surf_cache_limit = max(0, int(surface_cache_mb)) << 20
+        self._surf_cache_bytes = 0
         self._surf_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
 
     @staticmethod
@@ -1132,9 +1136,16 @@ class AtlasV9Dataset(Dataset):
             return self._surf_cache[path]
         surf = tifxyz.read(path)
         item = (np.asarray(surf.xyz, dtype=np.float32), np.asarray(surf.valid, dtype=bool))
+        size = item[0].nbytes + item[1].nbytes
+        if size > self._surf_cache_limit or not self._surf_cache_limit:
+            return item
+        while self._surf_cache and (
+            self._surf_cache_bytes + size > self._surf_cache_limit or len(self._surf_cache) >= 4096
+        ):
+            _, (xyz, valid) = self._surf_cache.popitem(last=False)
+            self._surf_cache_bytes -= xyz.nbytes + valid.nbytes
         self._surf_cache[path] = item
-        if len(self._surf_cache) > 4096:
-            self._surf_cache.popitem(last=False)
+        self._surf_cache_bytes += size
         return item
 
     def _read_ct(self, vol, scroll_idx: int, low_zyx: np.ndarray) -> np.ndarray | None:
