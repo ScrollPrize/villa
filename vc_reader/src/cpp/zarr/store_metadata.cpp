@@ -262,7 +262,7 @@ std::shared_ptr<const catalog::OpenDataManifest> catalogManifest(bool offline)
     try {
         if (!offline) {
             static std::once_flag loaded;
-            std::call_once(loaded, [&] { (void)catalog::loadCatalog(source, {file, false, 3600, 15}); });
+            std::call_once(loaded, [&] { catalog::loadCatalogIntoCache(source, {file, false, 3600, 15}); });
         }
         return catalog::cachedManifest(file);
     } catch (const std::exception&) {

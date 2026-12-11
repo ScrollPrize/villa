@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -138,6 +139,21 @@ int main()
         } else {
             std::cout << "skipping the read-only cache directory as root\n";
         }
+
+        // loadCatalogIntoCache hands the manifest it read from the cache file to cachedManifest.
+        // Other bytes behind the same file version are not read; a changed file is parsed again.
+        const auto primed = root / "primed" / "metadata.json";
+        loadCatalogIntoCache(url, {primed, true});
+        require(names(cachedManifest(primed).get(), "Live"), "a download is read from the cache file");
+        const auto shared = root / "shared" / "metadata.json";
+        (void)loadCatalog(url, {shared, true});
+        loadCatalogIntoCache(url, {shared});
+        const auto version = fs::last_write_time(shared);
+        std::ofstream(shared, std::ios::trunc) << manifestNaming("Lave");
+        fs::last_write_time(shared, version);
+        require(names(cachedManifest(shared).get(), "Live"), "the loader's manifest is not parsed again");
+        fs::last_write_time(shared, version + std::chrono::seconds(1));
+        require(names(cachedManifest(shared).get(), "Lave"), "a changed cache file is parsed again");
 
         // When the source cannot be reached, the cached catalog it falls back to is on disk.
         server.reset();
