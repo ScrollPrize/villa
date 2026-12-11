@@ -17,7 +17,7 @@ struct RawHeader {
     uint32_t reserved = 0;
     double interval = 0., liftUnit = 0.;
     int64_t blockCount = 0, hCount = 0, vCount = 0;
-    uint64_t offsets[9] = {};
+    uint64_t offsets[kFiberCacheArrayCount + 1] = {};
     uint64_t payloadOffset = 0, keyBytes = 0, provenanceBytes = 0;
 };
 

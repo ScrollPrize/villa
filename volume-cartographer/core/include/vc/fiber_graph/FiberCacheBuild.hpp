@@ -1,9 +1,10 @@
 #pragma once
 // Builds the fiber cache (vc_object_store geometry/FiberCache.hpp) from a
 // winding solve: the fibers it placed in its largest component, their strip
-// samples with the normals signed inward, resampled at a fixed interval, with
-// an integer winding per point, the lift of V points onto the H layer of their
-// winding, sorted into blocks with seam blocks split per side and umbilicus
+// samples with the normals signed inward and an integer winding per sample, the
+// lift of V samples onto the H layer of their winding (from all samples), then
+// the samples nearest every `spacing` voxels of arc (centred on each fiber's
+// middle; a shorter fiber keeps its middle sample) kept, sorted into blocks with seam blocks split per side and umbilicus
 // blocks dropped.
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 
@@ -22,12 +23,9 @@
 
 namespace vc::fiber_graph {
 
-// The seam ray's angle around the umbilicus that cache windings are counted at.
-inline constexpr double kFiberCacheSeamAngle = -std::numbers::pi / 2;
-
 struct FiberCacheBuildOptions {
-    double interval = 16.;      // resampling arc interval, voxels
-    double maxGap = 48.;        // stored samples further apart than this are not bridged
+    double spacing = 16.;       // arc between kept samples, voxels (centred on each fiber's middle; a shorter fiber keeps its middle sample)
+    double maxGap = 48.;        // samples further apart than this are not bridged
     double liftReach = 75.;     // how far along a V normal an H crossing is looked for (ribbon half height)
     double liftUnit = 1. / 128.;  // voxels per stored lift unit
     // Only points with z in [first, second): a slab for development runs.

@@ -2,7 +2,7 @@
 // A whole scroll as a map onto a straight spiral.
 //
 // The map psi takes a volume point to a canonical space in which the scroll is the ideal Archimedean spiral around
-// the Z axis: the sheet of canonical winding k is where radius / pitch = k + the winding phase around that axis. The
+// the Z axis, hollow inside the data's innermost windings: the sheet of canonical winding k is where radius / pitch = k + the winding phase around that axis. The
 // spiral coordinate of a volume point (sheet plus phase) is radius(psi(x)) / pitch, so the map is the winding field
 // too; its other components are coordinates along the sheets.
 //
@@ -36,6 +36,10 @@ struct WindingMap {
     int64_t offset = 0;     // added to the input windings: canonical sheet = winding + offset
     double seamAngle = 0.;  // the canonical seam ray around +Z
     int handedness = 1;
+    // The hollow core: at volume height z the map holds no sheets below coil coreCoil(z) (the innermost data winding
+    // there, less WindingMapOptions::coreMargin); per height from coreZ0, every coreStep voxels (linear between).
+    double coreZ0 = 0., coreStep = 1.;
+    std::vector<double> core;
 
     // psi(x) (trilinear; beyond the lattice continued linearly from its border cells), with its Jacobian
     // (row-major, d psi_r / d x_c) when `jacobian` is given. False outside the lattice.
@@ -44,6 +48,9 @@ struct WindingMap {
     double phase(const Point& q) const;
     // Spiral coordinate of a canonical point: radius / pitch.
     double coil(const Point& q) const;
+    // The coil below which the map is hollow at volume height z, and whether volume point x (canonical q) is in it.
+    double coreCoil(double z) const;
+    bool hollow(const Point& x, const Point& q) const { return coil(q) < coreCoil(x[2]); }
     // How far from the sheet of `winding` (an input winding, offset not added) a volume point with winding phase
     // `volumePhase` is, in windings (positive: outside).
     double residual(const Point& x, double winding, double volumePhase) const;
@@ -54,7 +61,7 @@ struct WindingMap {
     // Canonical sheet `sheet` as a grid of volume points, rows along the canonical height (over the lattice's, or
     // [heightLow, heightHigh] when given), columns
     // along the turn from the seam (seam to seam, at least 16 per turn), about `spacing` voxels apart in canonical space; NaN where the
-    // map has no point. Vertex (row, column) at row * columns + column.
+    // map has no point or is hollow. Vertex (row, column) at row * columns + column.
     struct SheetGrid { int64_t rows = 0, columns = 0; std::vector<Point> vertices; };
     SheetGrid sheet(double sheet, double spacing, std::size_t workers, double heightLow = NAN, double heightHigh = NAN) const;
     // The `count` cells whose bound on the Jacobian's determinant (the least Bernstein coefficient) is least: each
@@ -79,8 +86,28 @@ struct WindingMapOptions {
     std::vector<double> floors{.4};
     double soft = 10.;                        // the barrier acts below this times the floor (it is logarithmic)
     double barrier = 1.;                      // the barrier's weight per Bernstein coefficient (relative to the mean row)
+    double huber = 1.;                        // the points' loss: Huber's beyond this many windings (0: least squares), the
+                                              // rows' total weight kept as in least squares (normalised each round)
     double converge = 1e-3;                   // converged when a step's predicted drop is below this part of the energy
     int maxRounds = 100;                      // Newton steps per level at most (else reported unconverged)
+    int coarse = 2;                           // two-level Schwarz on the levels solved in regions: their global steps solved on
+                                              // the level this many coarser only (prolonged), the regions the fine part;
+                                              // 0: global steps on the level itself. Such a level ends when the
+                                              // points' energy falls by under 0.5 % over 5 cycles
+    // The fibers weighted by how far they contradict the map, from the level of cell fiberFrom voxels on (0: never), before
+    // every round (every cycle with `coarse`): its contradiction d = the largest |rolling mean| of its signed residual
+    // over its points, the rolling mean at a point over the points of its fiber within fiberWindow voxels of it (so a
+    // fiber wrong over part of its length counts, a single stray point does not); sigma = 1.4826 x the median d of all fibers (the
+    // level's own scale); its weight moves halfway to 1 / (1 + (d / (fiberWidth sigma))^2) each time, and multiplies
+    // its rows'.
+    double fiberFrom = 2000., fiberWidth = 3., fiberWindow = 192.;
+    // The hollow core. Per height bin of coreHeight voxels the innermost data winding is the coil of its coreRank-th
+    // lowest point (bins without points take their nearest's); the winding offset puts the lowest of these at
+    // coreMargin, and in every level the cells whose corners all lie below the innermost data winding at their
+    // height less coreMargin (in the level's start map) are hollow: no barrier there, so the map does not have to
+    // hold sheets inside the data's innermost windings.
+    double coreMargin = 2., coreHeight = 500.;
+    int coreRank = 20;
     double seconds = 0;                       // the fit's time limit (0: none): no round starts after it; the level then
                                               // is reported unconverged, and finer ones are not fitted
     int iterations = 1000;                    // conjugate gradient iterations per step at most (a step's system not solved by
@@ -89,12 +116,20 @@ struct WindingMapOptions {
     std::size_t workers = 32;
     int device = -1;                          // CUDA device; -1 solves on CPU threads
     std::function<void(const std::string&)> progress;
+    // After each level: its map, its lattice cell, and per point (as given) its fiber's weight (empty without fiberFrom
+    // or before it; 1 for the points not used).
+    std::function<void(const WindingMap&, double cell, std::span<const double> weight)> levelDone;
 };
 
-// The map of the points: `xyz` (points x 3), each with `winding` (its sheet, in the input's numbering) and `phase` (its
-// winding phase around `seam`, the umbilicus); `seam`'s angle and handedness are the canonical seam's. `report`
+// The points (`xyz`, points x 3) a map is fitted to, as indices: those at least nearAxis from the umbilicus (smoothed
+// by axisSmooth). solveWindingMap takes these and no others; a caller reporting on the fit selects with this alone.
+std::vector<std::size_t> windingMapPoints(std::span<const double> xyz, const WindingSeam& seam, const WindingMapOptions& options);
+
+// The map of the points (windingMapPoints keeps all of them); pitch: the slope of radius over winding, offset: from
+// the core (coreMargin): `xyz` (points x 3), each with `winding` (its sheet, in the input's numbering), `phase` (its
+// winding phase around `seam`, the umbilicus) and `fiber` (any id, the same for the points of one fiber; needed with fiberFrom); `seam`'s angle and handedness are the canonical seam's. `report`
 // receives the start (pitch, offset) and per level its size, rounds, least determinant, the points' residuals and timings.
 WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> winding, std::span<const double> phase,
-                           const WindingSeam& seam, const WindingMapOptions& options, nlohmann::json* report = nullptr);
+                           std::span<const int64_t> fiber, const WindingSeam& seam, const WindingMapOptions& options, nlohmann::json* report = nullptr);
 
 }  // namespace vc::geometry

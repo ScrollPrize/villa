@@ -51,7 +51,7 @@ FiberCacheDevice::FiberCacheDevice(const std::filesystem::path& path, int device
 
     auto at = std::chrono::steady_clock::now();
     check(cudaSetDevice(device), "cudaSetDevice");
-    const std::size_t bytes = info_.offsets[8];
+    const std::size_t bytes = info_.offsets[kFiberCacheArrayCount];
     check(cudaMalloc(&memory_, std::max<std::size_t>(bytes, 1)), "cudaMalloc");
     Staging staging;
     check(cudaStreamCreateWithFlags(&staging.stream, cudaStreamNonBlocking), "cudaStreamCreate");

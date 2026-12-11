@@ -19,8 +19,8 @@ if(VC_BUILD_FIBERLETS OR VC_BUILD_APPS OR VC_BUILD_PYTHON)
     add_executable(vc_fiber_cache src/vc_fiber_cache.cpp)
     target_link_libraries(vc_fiber_cache PRIVATE vc_fiber_graph_solve nlohmann_json::nlohmann_json)
     add_executable(vc_winding_map src/vc_winding_map.cpp)
-    target_link_libraries(vc_winding_map PRIVATE vc_fiber_graph_solve vc_object_store::vc_objects vc_object_store::vc_geometry
-        nlohmann_json::nlohmann_json opencv_core opencv_imgcodecs)
+    target_link_libraries(vc_winding_map PRIVATE vc_object_store::vc_objects vc_object_store::vc_geometry
+        vc_reader::reader nlohmann_json::nlohmann_json opencv_core opencv_imgcodecs opencv_imgproc)
     add_executable(vc_fiber_surface_contacts src/vc_fiber_surface_contacts.cpp)
     target_link_libraries(vc_fiber_surface_contacts PRIVATE vc_fiber_tracer vc_lasagna vc_object_store::vc_objects
         vc_object_store::vc_resident_geometry nlohmann_json::nlohmann_json)

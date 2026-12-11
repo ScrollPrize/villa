@@ -2,13 +2,14 @@
 #include "vc_object_store/ParallelFor.hpp"
 #include "geometry/WindingMapKernels.hpp"
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-#include "geometry/WindingFieldCuda.hpp"
+#include "geometry/WindingMapCuda.hpp"
 #endif
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace vc::geometry {
 
@@ -96,6 +97,14 @@ bool WindingMap::canonical(const Point& x, Point& q, double* jacobian) const
 double WindingMap::phase(const Point& q) const { return windingTurnPhase(q[0], q[1], seamAngle, handedness); }
 
 double WindingMap::coil(const Point& q) const { return std::hypot(q[0], q[1]) / pitch; }
+
+double WindingMap::coreCoil(double z) const
+{
+    if (core.empty()) return -HUGE_VAL;
+    const double u = std::clamp((z - coreZ0) / coreStep, 0., double(core.size() - 1));
+    const auto k = std::min<std::size_t>(std::size_t(u), core.size() - 1);
+    return k + 1 < core.size() ? core[k] + (u - double(k)) * (core[k + 1] - core[k]) : core[k];
+}
 
 double WindingMap::residual(const Point& x, double winding, double volumePhase) const
 {
@@ -197,7 +206,7 @@ WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_
             Point at = x;
             guessed = guessed && volume(q, at, true);
             if (!guessed) { at = x; guessed = volume(q, at, false); }
-            if (guessed) { x = at; grid.vertices[row * std::size_t(grid.columns) + std::size_t(column)] = at; }
+            if (guessed) { x = at; if (!hollow(at, q)) grid.vertices[row * std::size_t(grid.columns) + std::size_t(column)] = at; }
         }
     });
     return grid;
@@ -205,29 +214,43 @@ WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_
 
 Json WindingMap::json() const
 {
-    return {{"format", "vc_winding_map"}, {"version", 1}, {"origin", origin}, {"cell", cell}, {"shape", shape}, {"values", values},
-            {"pitch", pitch}, {"offset", offset}, {"seam_angle", seamAngle}, {"handedness", handedness}};
+    return {{"format", "vc_winding_map"}, {"version", 2}, {"origin", origin}, {"cell", cell}, {"shape", shape}, {"values", values},
+            {"pitch", pitch}, {"offset", offset}, {"seam_angle", seamAngle}, {"handedness", handedness},
+            {"core", {{"z0", coreZ0}, {"step", coreStep}, {"coil", core}}}};
 }
 
 WindingMap WindingMap::fromJson(const Json& j)
 {
-    if (j.at("format") != "vc_winding_map" || j.at("version") != 1) throw std::invalid_argument("not a vc_winding_map, version 1");
+    if (j.at("format") != "vc_winding_map" || j.at("version") != 2) throw std::invalid_argument("not a vc_winding_map, version 2");
     WindingMap m;
     m.origin = j.at("origin"); m.cell = j.at("cell"); m.shape = j.at("shape");
     m.values = j.at("values").get<std::array<std::vector<double>, 3>>();
     m.pitch = j.at("pitch"); m.offset = j.at("offset"); m.seamAngle = j.at("seam_angle"); m.handedness = j.at("handedness");
+    m.coreZ0 = j.at("core").at("z0"); m.coreStep = j.at("core").at("step"); m.core = j.at("core").at("coil").get<std::vector<double>>();
     for (const auto& v : m.values)
         if (v.size() != std::size_t(m.shape[0] * m.shape[1] * m.shape[2])) throw std::invalid_argument("vc_winding_map: values do not match the lattice");
     return m;
 }
 
+std::vector<std::size_t> windingMapPoints(std::span<const double> xyz, const WindingSeam& seam, const WindingMapOptions& o)
+{
+    const SmoothAxis axis(seam, o.axisSmooth);
+    std::vector<std::size_t> kept;
+    for (std::size_t i = 0; 3 * i + 2 < xyz.size(); ++i) {
+        const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
+        if (std::hypot(q[0], q[1]) >= o.nearAxis) kept.push_back(i);
+    }
+    return kept;
+}
+
 WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> winding, std::span<const double> phase,
-                           const WindingSeam& seam, const WindingMapOptions& o, Json* report)
+                           std::span<const int64_t> fiber, const WindingSeam& seam, const WindingMapOptions& o, Json* report)
 {
     const std::size_t count = winding.size();
     if (xyz.size() != 3 * count || phase.size() != count) throw std::invalid_argument("winding map: point columns differ in length");
     if (o.cells.empty() || o.floors.empty() || (o.floors.size() != 1 && o.floors.size() != o.cells.size()) ||
-        !(o.soft > 1.) || o.maxRounds < 1)
+        !(o.soft > 1.) || o.maxRounds < 1 || o.coarse < 0 || o.fiberFrom < 0. || !(o.coreMargin >= 0.) || !(o.coreHeight > 0.) || o.coreRank < 1 ||
+        (o.fiberFrom > 0. && (fiber.size() != count || !(o.fiberWidth > 0.) || !(o.fiberWindow >= 0.))))
         throw std::invalid_argument("winding map: invalid options");
     for (std::size_t level = 0; level < o.floors.size(); ++level)
         if (!(o.floors[level] > 0.) || (level && !(o.floors[level] < o.floors[level - 1])))
@@ -237,41 +260,60 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
     Json out = Json::object();
     const auto tell = [&](const std::string& what) { if (o.progress) o.progress(what); };
 
-    // The start: the umbilicus taken out; the points away from it.
+    // The start: the umbilicus taken out. The points are windingMapPoints' (one selection for the fit and its reports).
     const SmoothAxis axis(seam, o.axisSmooth);
-    std::vector<std::size_t> kept;
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
-        if (std::hypot(q[0], q[1]) >= o.nearAxis) kept.push_back(i);
-    }
+    const auto kept = windingMapPoints(xyz, seam, o);
+    if (kept.size() != count) throw std::invalid_argument("winding map: points near the umbilicus given (select with windingMapPoints)");
     if (kept.size() < 100) throw std::runtime_error("winding map: too few points away from the umbilicus");
 
-    // Pitch and winding offset: radius = pitch * (winding + phase + offset), least squares on the start.
+    // Pitch: the slope of radius over winding (least squares on the start). Offset: the core's. Per height bin the
+    // innermost data winding (the coreRank-th lowest winding + phase), the lowest of them put at coreMargin.
     WindingMap map;
     map.seamAngle = seam.angle();
     map.handedness = seam.handedness();
+    std::vector<double> innermost;
     {
         double s[5] = {0., 0., 0., 0., 0.};  // n, sum c, sum c^2, sum r, sum r c
+        double zLow = HUGE_VAL, zHigh = -HUGE_VAL;
         for (const auto i : kept) {
             const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
             const double r = std::hypot(q[0], q[1]), c = winding[i] + phase[i];
             s[0] += 1.; s[1] += c; s[2] += c * c; s[3] += r; s[4] += r * c;
+            zLow = std::min(zLow, xyz[3 * i + 2]); zHigh = std::max(zHigh, xyz[3 * i + 2]);
         }
         const double det = s[0] * s[2] - s[1] * s[1];
         const double slope = (s[0] * s[4] - s[1] * s[3]) / det, intercept = (s[2] * s[3] - s[1] * s[4]) / det;
         if (!(slope > 0.)) throw std::runtime_error("winding map: the windings do not rise away from the umbilicus");
-        map.offset = std::llround(intercept / slope);
-        double num = 0., den = 0.;
-        std::size_t inside = 0;
+        map.pitch = slope;
+        const auto binsZ = std::size_t(std::floor((zHigh - zLow) / o.coreHeight)) + 1;
+        std::vector<std::vector<double>> lowest(binsZ);
         for (const auto i : kept) {
-            const auto q = axis.straightened({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
-            const double c = winding[i] + phase[i] + double(map.offset);
-            num += std::hypot(q[0], q[1]) * c; den += c * c;
-            inside += c <= 0.;
+            auto& l = lowest[std::min(binsZ - 1, std::size_t((xyz[3 * i + 2] - zLow) / o.coreHeight))];
+            l.push_back(winding[i] + phase[i]);
+            std::push_heap(l.begin(), l.end());
+            if (l.size() > std::size_t(o.coreRank)) { std::pop_heap(l.begin(), l.end()); l.pop_back(); }
         }
-        map.pitch = num / den;
+        innermost.assign(binsZ, NAN);
+        for (std::size_t b = 0; b < binsZ; ++b)
+            if (!lowest[b].empty()) innermost[b] = *std::max_element(lowest[b].begin(), lowest[b].end());
+        for (std::size_t b = 0; b < binsZ; ++b)
+            if (std::isnan(innermost[b]))
+                for (std::size_t d = 1; d < binsZ; ++d) {
+                    if (b >= d && !std::isnan(innermost[b - d]) && !lowest[b - d].empty()) { innermost[b] = innermost[b - d]; break; }
+                    if (b + d < binsZ && !lowest[b + d].empty()) { innermost[b] = innermost[b + d]; break; }
+                }
+        const double least = *std::min_element(innermost.begin(), innermost.end());
+        map.offset = std::llround(o.coreMargin - least);
+        // The core per bin centre: the innermost data winding (canonical) less the margin.
+        map.coreZ0 = zLow + .5 * o.coreHeight;
+        map.coreStep = o.coreHeight;
+        map.core.resize(binsZ);
+        for (std::size_t b = 0; b < binsZ; ++b) map.core[b] = innermost[b] + double(map.offset) - o.coreMargin;
+        std::size_t inside = 0;
+        for (const auto i : kept) inside += winding[i] + phase[i] + double(map.offset) <= 0.;
         out["start"] = {{"points", count}, {"points_used", kept.size()}, {"pitch", map.pitch}, {"offset", map.offset},
-                        {"radius_slope_per_winding", slope}, {"radius_intercept", intercept}, {"points_at_or_inside_coil_0", inside}};
+                        {"radius_slope_per_winding", slope}, {"radius_intercept", intercept}, {"points_at_or_inside_coil_0", inside},
+                        {"core_coil", map.core}, {"core_z0", map.coreZ0}, {"core_step", map.coreStep}};
     }
     // The points' distances from their sheets at the start.
     {
@@ -289,7 +331,8 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         out["start"]["within_half_winding"] = double(within) / double(kept.size());
     }
     tell("winding map: " + std::to_string(kept.size()) + " points, pitch " + std::to_string(map.pitch) + " voxels, winding offset " +
-         std::to_string(map.offset) + ", start: " + out["start"]["residual_windings"].dump() + " windings off");
+         std::to_string(map.offset) + ", hollow core below coil " + out["start"]["core_coil"].dump() + " (per " + std::to_string(int64_t(o.coreHeight)) +
+         " voxels of height), start: " + out["start"]["residual_windings"].dump() + " windings off");
     Point low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
     for (const auto i : kept)
         for (int a = 0; a < 3; ++a) { low[a] = std::min(low[a], xyz[3 * i + a]); high[a] = std::max(high[a], xyz[3 * i + a]); }
@@ -312,6 +355,30 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
     // The levels' lattices nest: one origin, each cell half the one before.
     for (std::size_t level = 1; level < o.cells.size(); ++level)
         if (o.cells[level - 1] != 2. * o.cells[level]) throw std::invalid_argument("winding map: each level's cell must be half the one before");
+    // The fibers (fiberFrom): per kept point its fiber, per fiber its weight; per kept point the kept points of its
+    // fiber within fiberWindow (itself included), packed.
+    std::vector<std::size_t> fiberOf, windowStart, window;
+    std::vector<double> fiberWeight;
+    if (o.fiberFrom > 0.) {
+        std::unordered_map<int64_t, std::size_t> index;
+        fiberOf.resize(kept.size());
+        for (std::size_t r = 0; r < kept.size(); ++r) fiberOf[r] = index.try_emplace(fiber[kept[r]], index.size()).first->second;
+        const std::size_t fibers = index.size();
+        fiberWeight.assign(fibers, 1.);
+        out["fibers"] = fibers;
+        std::vector<std::vector<std::size_t>> members(fibers);
+        for (std::size_t r = 0; r < kept.size(); ++r) members[fiberOf[r]].push_back(r);
+        std::vector<std::vector<std::size_t>> near(kept.size());
+        objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
+            for (const auto m : members[fiberOf[r]]) {
+                double d = 0.;
+                for (int a = 0; a < 3; ++a) d += std::pow(xyz[3 * kept[r] + a] - xyz[3 * kept[m] + a], 2);
+                if (d <= o.fiberWindow * o.fiberWindow) near[r].push_back(m);
+            }
+        });
+        windowStart.assign(1, 0);
+        for (const auto& n : near) { window.insert(window.end(), n.begin(), n.end()); windowStart.push_back(window.size()); }
+    }
     std::vector<int64_t> previousKeys;
     std::array<int64_t, 3> previousShape{};
     out["levels"] = Json::array();
@@ -375,10 +442,12 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         for (std::size_t r = 0; r < kept.size(); ++r) ++cellStart[cellOf[r] + 1];
         for (std::size_t c = 0; c < cells; ++c) cellStart[c + 1] += cellStart[c];
         in.rowCell.resize(kept.size()); in.fraction.resize(3 * kept.size()); in.target.resize(kept.size()); in.phase.resize(kept.size());
+        std::vector<std::size_t> rowPoint(kept.size());
         {
             auto cursor = cellStart;
             for (std::size_t r = 0; r < kept.size(); ++r) {
                 const std::size_t row = cursor[cellOf[r]]++;
+                rowPoint[row] = r;
                 in.rowCell[row] = winding_field::Index(cellOf[r]);
                 for (int a = 0; a < 3; ++a) in.fraction[3 * row + std::size_t(a)] = pointFraction[3 * r + std::size_t(a)];
                 in.target[row] = winding[kept[r]] + double(map.offset) + phase[kept[r]];
@@ -426,6 +495,23 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
         }
 
+        // The hollow core: the cells whose corners all lie, in the start map, below the core coil at their height.
+        std::size_t hollow = 0;
+        {
+            in.hollow.assign(cells, 0);
+            objects::parallelFor(cells, workers, [&](std::size_t c) {
+                const int64_t key = cellKeys[c], i = key % next.shape[0], j = key / next.shape[0] % next.shape[1], k = key / (next.shape[0] * next.shape[1]);
+                const double limit = map.coreCoil(next.origin[2] + (double(k) + .5) * cell);
+                bool all = true;
+                for (int corner = 0; corner < winding_field::corners && all; ++corner) {
+                    const int64_t node = ((k + (corner >> 2 & 1)) * next.shape[1] + j + (corner >> 1 & 1)) * next.shape[0] + i + (corner & 1);
+                    all = std::hypot(in.start[std::size_t(node)], in.start[std::size_t(slots + node)]) / map.pitch < limit;
+                }
+                in.hollow[c] = all;
+            });
+            for (const auto h : in.hollow) hollow += h;
+            tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level: " + std::to_string(hollow) + " of " + std::to_string(cells) + " cells in the hollow core");
+        }
         tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level: built on the host in " + std::to_string(seconds(levelStarted)) + " s");
         winding_field::MapSolveOptions solve;
         solve.shape = shapeOf(map);
@@ -434,9 +520,51 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         solve.anchor = o.anchor / (p2 * double(nodes));
         solve.rowWeight = 1. / double(kept.size());
         solve.barrierWeight = o.barrier / double(winding_field::mapChecks * cells);
+        solve.huber = o.huber;
         solve.floor = o.floors.size() == 1 ? std::ldexp(o.floors[0], -int(level)) : o.floors[level]; solve.soft = o.soft * solve.floor;
-        solve.maxRounds = o.maxRounds; solve.converge = o.converge; solve.iterations = o.iterations; solve.tolerance = o.tolerance;
+        solve.maxRounds = o.maxRounds; solve.coarse = o.coarse; solve.converge = o.converge; solve.iterations = o.iterations; solve.tolerance = o.tolerance;
         solve.progress = o.progress;
+        Json weighed;
+        if (o.fiberFrom > 0. && cell <= o.fiberFrom)
+            solve.reweigh = [&](const std::vector<double>& residual, std::vector<double>& factor) {
+                const std::size_t fibers = fiberWeight.size(), rows = residual.size();
+                std::vector<double> number(fibers, 0.), away(fibers, 0.), pointResidual(rows);
+                for (std::size_t row = 0; row < rows; ++row) {
+                    number[fiberOf[rowPoint[row]]] += 1.;
+                    pointResidual[rowPoint[row]] = residual[row];
+                }
+                const auto median = [](std::vector<double>& v) {
+                    if (v.empty()) return 0.;
+                    const auto mid = v.begin() + std::ptrdiff_t(v.size() / 2);
+                    std::nth_element(v.begin(), mid, v.end());
+                    return *mid;
+                };
+                for (std::size_t r = 0; r < rows; ++r) {
+                    double rolling = 0.;
+                    for (std::size_t k = windowStart[r]; k < windowStart[r + 1]; ++k) rolling += pointResidual[window[k]];
+                    rolling /= double(windowStart[r + 1] - windowStart[r]);
+                    away[fiberOf[r]] = std::max(away[fiberOf[r]], std::abs(rolling));
+                }
+                std::vector<double> spread;
+                for (std::size_t f = 0; f < fibers; ++f) if (number[f] > 0.) spread.push_back(away[f]);
+                const double sigma = std::max(1e-6, 1.4826 * median(spread));
+                std::size_t below = 0, belowTenth = 0;
+                double lowPoints = 0.;
+                for (std::size_t f = 0; f < fibers; ++f) {
+                    if (!(number[f] > 0.)) continue;
+                    const double z = away[f] / (o.fiberWidth * sigma);
+                    fiberWeight[f] = .5 * (fiberWeight[f] + 1. / (1. + z * z));
+                    below += fiberWeight[f] < .5; belowTenth += fiberWeight[f] < .1;
+                    if (fiberWeight[f] < .5) lowPoints += number[f];
+                }
+                factor.resize(rows);
+                for (std::size_t row = 0; row < rows; ++row) factor[row] = fiberWeight[fiberOf[rowPoint[row]]];
+                weighed = {{"sigma_windings", sigma}, {"fibers_below_half", below}, {"fibers_below_tenth", belowTenth},
+                           {"points_below_half", lowPoints / double(rows)}};
+                tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level, fiber weights: sigma " + std::to_string(sigma) + " windings; " +
+                     std::to_string(100. * double(below) / double(fibers)) + " % of the fibers below 1/2 (" + std::to_string(100. * lowPoints / double(rows)) +
+                     " % of the points), " + std::to_string(100. * double(belowTenth) / double(fibers)) + " % below 1/10");
+            };
         // (the fit's remaining time, from the start of this level's solve)
         solve.seconds = o.seconds > 0 ? std::max(1e-9, o.seconds - seconds(started)) : 0.;
         std::vector<double> values;
@@ -455,16 +583,24 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         });
         std::size_t within = 0;
         for (const double r : residual) within += r < .5;
-        out["levels"].push_back({{"cell", cell}, {"shape", map.shape}, {"cells", cells}, {"rounds", outcome.rounds}, {"converged", outcome.converged},
+        out["levels"].push_back({{"cell", cell}, {"shape", map.shape}, {"cells", cells}, {"hollow_cells", hollow}, {"rounds", outcome.rounds}, {"converged", outcome.converged},
                                  {"cg_iterations", outcome.iterations}, {"unsolved_steps", outcome.unsolved}, {"energy", outcome.energy}, {"least_determinant_bound", outcome.leastDet}, {"floor", solve.floor},
                                  {"residual_windings", percentiles(residual)}, {"within_half_winding", double(within) / double(kept.size())},
-                                 {"start_seconds", outcome.startSeconds}, {"solve_seconds", outcome.solveSeconds}, {"seconds", seconds(levelStarted)}});
+                                 {"fiber_weights", weighed}, {"start_seconds", outcome.startSeconds}, {"solve_seconds", outcome.solveSeconds}, {"seconds", seconds(levelStarted)}});
         const Json error = percentiles(residual);
         tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level " + (outcome.converged ? "converged" : "NOT converged") + " in " +
-             std::to_string(outcome.rounds) + " rounds, " + std::to_string(seconds(levelStarted)) + " s (residuals " + std::to_string(seconds(measured)) +
+             std::to_string(outcome.rounds) + " rounds and " + std::to_string(outcome.passes) + " region passes, " + std::to_string(seconds(levelStarted)) + " s (residuals " + std::to_string(seconds(measured)) +
              " s); |residual| in windings: median " + std::to_string(error["p50"].get<double>()) + ", p90 " + std::to_string(error["p90"].get<double>()) +
              ", p99 " + std::to_string(error["p99"].get<double>()) + ", max " + std::to_string(error["max"].get<double>()) + "; " +
              std::to_string(100. * double(within) / double(kept.size())) + " % within half a winding of their sheet");
+        if (o.levelDone) {
+            std::vector<double> pointWeight;
+            if (o.fiberFrom > 0. && cell <= o.fiberFrom) {
+                pointWeight.assign(count, 1.);
+                for (std::size_t r = 0; r < kept.size(); ++r) pointWeight[kept[r]] = fiberWeight[fiberOf[r]];
+            }
+            o.levelDone(map, cell, pointWeight);
+        }
     }
     out["seconds"] = seconds(started);
     if (report) *report = out;

@@ -41,44 +41,36 @@ void progress(const char* stage, double stageSeconds)
 
 geometry::Point pointOf(const cv::Vec3d& p) { return {p[0], p[1], p[2]}; }
 
-// A fiber resampled at the fixed interval: the samples (arc, point, normal) and the integer winding of each.
-struct Resampled {
-    std::vector<FiberStripSample> samples;
+// A fiber's integer winding at each of its samples (counted from its first sample across seam crossings), and which
+// samples the cache keeps: targets every `spacing` voxels of arc, centred on the fiber's middle, each taking the sample
+// nearest it (none when that is more than half `max_gap` away: the target lies in a gap). A fiber shorter than
+// `spacing` keeps the one sample nearest its middle.
+struct Placed {
     std::vector<int64_t> winding;
+    std::vector<uint8_t> kept;
 };
 
-Resampled resample(const FiberCacheFiber& fiber, const geometry::WindingSeam& seam, const FiberCacheBuildOptions& options)
+Placed place(const FiberCacheFiber& fiber, const geometry::WindingSeam& seam, const FiberCacheBuildOptions& options)
 {
-    Resampled out;
+    Placed out;
     const auto& in = fiber.samples;
+    out.winding.resize(in.size());
+    out.kept.assign(in.size(), 0);
     if (in.empty()) return out;
-    const double first = in.front().arc, last = in.back().arc;
     int64_t turn = 0;
-    geometry::Point previous{};
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        if (i) turn += seam.transport(pointOf(in[i - 1].point), pointOf(in[i].point));
+        out.winding[i] = fiber.winding + turn;
+    }
+    const double middle = .5 * (in.front().arc + in.back().arc);
+    const double reach = std::floor((middle - in.front().arc) / options.spacing);
     std::size_t j = 0;
-    for (int64_t k = 0;; ++k) {
-        const double arc = first + double(k) * options.interval;
-        if (arc > last) break;
-        while (j + 1 < in.size() && in[j + 1].arc < arc) ++j;
-        FiberStripSample s;
-        if (j + 1 < in.size() && arc > in[j].arc) {
-            const double gap = in[j + 1].arc - in[j].arc;
-            if (gap > options.maxGap) continue;
-            const double t = (arc - in[j].arc) / gap;
-            s.point = in[j].point + t * (in[j + 1].point - in[j].point);
-            const cv::Vec3d n = in[j].normal + t * (in[j + 1].normal - in[j].normal);
-            const double length = cv::norm(n);
-            s.normal = length > 1e-6 ? n / length : in[j].normal;
-        } else {
-            s.point = in[j].point;
-            s.normal = in[j].normal;
-        }
-        s.arc = arc;
-        const auto p = pointOf(s.point);
-        if (!out.samples.empty()) turn += seam.transport(previous, p);
-        previous = p;
-        out.samples.push_back(s);
-        out.winding.push_back(fiber.winding + turn);
+    for (double k = -reach; k <= reach; ++k) {
+        const double target = middle + k * options.spacing;
+        while (j + 1 < in.size() && in[j + 1].arc <= target) ++j;
+        std::size_t nearest = j;
+        if (j + 1 < in.size() && in[j + 1].arc - target < target - in[j].arc) nearest = j + 1;
+        if (std::abs(in[nearest].arc - target) <= .5 * options.maxGap) out.kept[nearest] = 1;
     }
     return out;
 }
@@ -152,23 +144,23 @@ int16_t encodeChecked(int64_t value, const char* what)
 geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber> fibers, const geometry::WindingSeam& seam,
                                                  const FiberCacheBuildOptions& options, Json* report)
 {
-    if (!(options.interval > 0.) || !(options.maxGap >= options.interval) || !(options.liftReach > 0.) || !(options.liftUnit > 0.))
-        throw std::invalid_argument("fiber cache: interval > 0, max_gap >= interval, lift_reach > 0 and lift_unit > 0 required");
+    if (!(options.spacing > 0.) || !(options.maxGap > 0.) || !(options.liftReach > 0.) || !(options.liftUnit > 0.))
+        throw std::invalid_argument("fiber cache: spacing > 0, max_gap > 0, lift_reach > 0 and lift_unit > 0 required");
     for (const auto& f : fibers) if (f.family != 0 && f.family != 1) throw std::invalid_argument("fiber cache: family must be 0 (H) or 1 (V)");
     const std::size_t n = fibers.size(), workers = std::max<std::size_t>(1, options.workers);
     Json timings = Json::object();
 
-    // Resampled fibers with their windings.
+    // Windings of every sample, and the samples kept.
     auto started = Clock::now();
-    std::vector<Resampled> rs(n);
-    objects::parallelFor(n, workers, [&](std::size_t f) { rs[f] = resample(fibers[f], seam, options); });
-    timings["resample"] = seconds(started);
-    progress("resample", timings["resample"].get<double>());
+    std::vector<Placed> placed(n);
+    objects::parallelFor(n, workers, [&](std::size_t f) { placed[f] = place(fibers[f], seam, options); });
+    timings["windings"] = seconds(started);
+    progress("windings", timings["windings"].get<double>());
     const auto inRange = [&](const FiberStripSample& s, double reach) {
         return !options.zRange || (s.point[2] >= (*options.zRange)[0] - reach && s.point[2] < (*options.zRange)[1] + reach);
     };
 
-    // Lift of each V point: where H fibers of its winding cross its ribbon (the surface along its normals), the
+    // Lift of each V sample (all of them, before any are left out): where H fibers of its winding cross its ribbon (the surface along its normals), the
     // distance along the normal; interpolated along the fiber between crossings, held beyond the last; NaN without.
     started = Clock::now();
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -179,9 +171,9 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
         std::vector<std::vector<FiberStripSample>> strips(n);
         std::vector<std::vector<uint32_t>> index(n);
         objects::parallelFor(n, workers, [&](std::size_t f) {
-            for (std::size_t i = 0; i < rs[f].samples.size(); ++i) {
-                if (!inRange(rs[f].samples[i], options.liftReach + options.maxGap)) continue;
-                auto s = rs[f].samples[i];
+            for (std::size_t i = 0; i < fibers[f].samples.size(); ++i) {
+                if (!inRange(fibers[f].samples[i], options.liftReach + options.maxGap)) continue;
+                auto s = fibers[f].samples[i];
                 if (fibers[f].family == 0) s.normal = {0., 0., 0.};
                 strips[f].push_back(s);
                 index[f].push_back(uint32_t(i));
@@ -189,7 +181,7 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
         });
         fiber_tracer::FiberRibbonOptions ribbon;
         ribbon.halfHeight = options.liftReach;
-        ribbon.maxSegmentLength = std::max(64., 2. * options.interval);
+        ribbon.maxSegmentLength = options.maxGap;
         ribbon.threads = unsigned(workers);
         const auto crossings = fiber_tracer::fiberRibbonCrossings(strips, ribbon);
         crossingCount = crossings.size();
@@ -202,8 +194,7 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
             return std::size_t(index[std::size_t(f)][at]);
         };
         const auto coil = [&](int64_t f, std::size_t i) {
-            const auto& r = rs[std::size_t(f)];
-            return double(r.winding[i]) + seam.windingPhase(pointOf(r.samples[i].point));
+            return double(placed[std::size_t(f)].winding[i]) + seam.windingPhase(pointOf(fibers[std::size_t(f)].samples[i].point));
         };
         std::vector<std::vector<std::pair<double, double>>> knots(n);
         for (const auto& c : crossings) {
@@ -218,10 +209,10 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
             auto& knot = knots[f];
             std::sort(knot.begin(), knot.end());
             auto& out = lift[f];
-            out.assign(rs[f].samples.size(), nan);
+            out.assign(fibers[f].samples.size(), nan);
             if (knot.empty()) return;
             for (std::size_t i = 0; i < out.size(); ++i) {
-                const double arc = rs[f].samples[i].arc;
+                const double arc = fibers[f].samples[i].arc;
                 const auto after = std::lower_bound(knot.begin(), knot.end(), arc, [](const auto& k, double v) { return k.first < v; });
                 if (after == knot.begin()) out[i] = knot.front().second;
                 else if (after == knot.end()) out[i] = knot.back().second;
@@ -237,12 +228,13 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
     timings["lift"] = seconds(started);
     progress("lift", timings["lift"].get<double>());
 
-    // Blocks: every block a kept point lies in, classified once.
+    // Blocks: every block a kept point lies in, classified once. A kept sample in the range.
+    const auto keeps = [&](std::size_t f, std::size_t i) { return placed[f].kept[i] && inRange(fibers[f].samples[i], 0.); };
     started = Clock::now();
     std::vector<std::vector<uint64_t>> fiberBlocks(n);
     objects::parallelFor(n, workers, [&](std::size_t f) {
         auto& keys = fiberBlocks[f];
-        for (const auto& s : rs[f].samples) if (inRange(s, 0.)) keys.push_back(blockKeyOf(s.point));
+        for (std::size_t i = 0; i < fibers[f].samples.size(); ++i) if (keeps(f, i)) keys.push_back(blockKeyOf(fibers[f].samples[i].point));
         std::sort(keys.begin(), keys.end());
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     });
@@ -257,8 +249,9 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
     };
 
     // Entries: (block, side); a point's entry, or none (outside the range, or in an umbilicus block).
-    const auto entryKeyOf = [&](const FiberStripSample& s) -> std::optional<uint64_t> {
-        if (!inRange(s, 0.)) return std::nullopt;
+    const auto entryKeyOf = [&](std::size_t f, std::size_t i) -> std::optional<uint64_t> {
+        if (!keeps(f, i)) return std::nullopt;
+        const auto& s = fibers[f].samples[i];
         const auto key = blockKeyOf(s.point);
         const auto kind = classOf(key);
         if (kind == BlockClass::Umbilicus) return std::nullopt;
@@ -269,7 +262,7 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
     std::vector<std::vector<uint64_t>> fiberEntries(n);
     objects::parallelFor(n, workers, [&](std::size_t f) {
         auto& keys = fiberEntries[f];
-        for (const auto& s : rs[f].samples) if (const auto e = entryKeyOf(s)) keys.push_back(*e);
+        for (std::size_t i = 0; i < fibers[f].samples.size(); ++i) if (const auto e = entryKeyOf(f, i)) keys.push_back(*e);
         std::sort(keys.begin(), keys.end());
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     });
@@ -283,9 +276,9 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
     if (E >= std::size_t(std::numeric_limits<int32_t>::max())) throw std::runtime_error("fiber cache: too many blocks");
     objects::parallelFor(n, workers, [&](std::size_t f) {
         auto& out = entryOf[f];
-        out.resize(rs[f].samples.size());
+        out.resize(fibers[f].samples.size());
         for (std::size_t i = 0; i < out.size(); ++i) {
-            const auto e = entryKeyOf(rs[f].samples[i]);
+            const auto e = entryKeyOf(f, i);
             out[i] = e ? int32_t(std::lower_bound(entries.begin(), entries.end(), *e) - entries.begin()) : -1;
         }
     });
@@ -323,6 +316,7 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
     out.hXyz.resize(3 * std::size_t(total[0])); out.hNormal.resize(3 * std::size_t(total[0])); out.hWinding.resize(std::size_t(total[0]));
     out.vXyz.resize(3 * std::size_t(total[1])); out.vNormal.resize(3 * std::size_t(total[1])); out.vWinding.resize(std::size_t(total[1]));
     out.vLift.resize(std::size_t(total[1]));
+    out.hFiber.resize(std::size_t(total[0])); out.vFiber.resize(std::size_t(total[1]));
     std::atomic<std::size_t> withLift{0};
     objects::parallelFor(chunks, workers, [&](std::size_t c) {
         std::size_t lifted = 0;
@@ -332,18 +326,20 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
             uint16_t* xyz = family ? out.vXyz.data() : out.hXyz.data();
             int16_t* normal = family ? out.vNormal.data() : out.hNormal.data();
             int16_t* winding = family ? out.vWinding.data() : out.hWinding.data();
+            int32_t* fiber = family ? out.vFiber.data() : out.hFiber.data();
             for (std::size_t i = 0; i < entryOf[f].size(); ++i) {
                 const auto e = entryOf[f][i];
                 if (e < 0) continue;
                 const auto& block = out.blocks[std::size_t(e)];
                 const auto at = std::size_t(next[std::size_t(e)]++);
-                const auto& s = rs[f].samples[i];
+                const auto& s = fibers[f].samples[i];
                 const int origin[3] = {block.ix * kFiberCacheBlockSize, block.iy * kFiberCacheBlockSize, block.iz * kFiberCacheBlockSize};
                 for (int a = 0; a < 3; ++a) {
                     xyz[3 * at + a] = uint16_t(std::clamp<long>(std::lround((s.point[a] - origin[a]) * kFiberCachePositionScale), 0L, 65535L));
                     normal[3 * at + a] = int16_t(std::clamp<long>(std::lround(s.normal[a] * 32767.), -32767L, 32767L));
                 }
-                winding[at] = encodeChecked(rs[f].winding[i], "winding");
+                winding[at] = encodeChecked(placed[f].winding[i], "winding");
+                fiber[at] = int32_t(f);
                 if (family) {
                     const double l = lift[f][i];
                     out.vLift[at] = std::isfinite(l) ? int16_t(std::clamp<long>(std::lround(l / options.liftUnit), -32767L, 32767L))
@@ -358,12 +354,15 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
     progress("place", timings["place"].get<double>());
 
     if (report) {
-        std::size_t fibersOf[2] = {0, 0}, resampled[2] = {0, 0}, outside[2] = {0, 0}, umbilicus[2] = {0, 0};
+        std::size_t fibersOf[2] = {0, 0}, samples[2] = {0, 0}, kept[2] = {0, 0}, outside[2] = {0, 0}, umbilicus[2] = {0, 0};
         for (std::size_t f = 0; f < n; ++f) {
             const int family = fibers[f].family;
             ++fibersOf[family];
-            resampled[family] += rs[f].samples.size();
-            for (const auto& s : rs[f].samples) {
+            samples[family] += fibers[f].samples.size();
+            for (std::size_t i = 0; i < fibers[f].samples.size(); ++i) {
+                if (!placed[f].kept[i]) continue;
+                ++kept[family];
+                const auto& s = fibers[f].samples[i];
                 if (!inRange(s, 0.)) ++outside[family];
                 else if (classOf(blockKeyOf(s.point)) == BlockClass::Umbilicus) ++umbilicus[family];
             }
@@ -372,7 +371,8 @@ geometry::FiberCacheArrays buildFiberCacheArrays(std::span<const FiberCacheFiber
         for (const auto kind : blockClass) { seamBlocks += kind == BlockClass::Seam; umbilicusBlocks += kind == BlockClass::Umbilicus; }
         *report = Json{
             {"fibers", {{"h", fibersOf[0]}, {"v", fibersOf[1]}}},
-            {"resampled_points", {{"h", resampled[0]}, {"v", resampled[1]}}},
+            {"samples", {{"h", samples[0]}, {"v", samples[1]}}},
+            {"kept_samples", {{"h", kept[0]}, {"v", kept[1]}}},
             {"points", {{"h", total[0]}, {"v", total[1]}}},
             {"points_outside_z_range", {{"h", outside[0]}, {"v", outside[1]}}},
             {"points_in_umbilicus_blocks", {{"h", umbilicus[0]}, {"v", umbilicus[1]}}},
@@ -426,7 +426,7 @@ Json ensureFiberCache(const std::filesystem::path& cache, const FiberCacheSource
              {"winding_run", source.windingRun ? Json(*source.windingRun) : Json()},
              {"strip_run", source.stripRun ? Json(*source.stripRun) : Json()},
              {"sign_run", source.signRun ? Json(*source.signRun) : Json()},
-             {"interval", options.interval}, {"max_gap", options.maxGap}, {"lift_reach", options.liftReach},
+             {"spacing", options.spacing}, {"max_gap", options.maxGap}, {"lift_reach", options.liftReach},
              {"lift_unit", options.liftUnit},
              {"z_range", options.zRange ? Json(*options.zRange) : Json()}};
     const auto keyText = key.dump();
@@ -515,7 +515,7 @@ Json ensureFiberCache(const std::filesystem::path& cache, const FiberCacheSource
 
     const auto umbilicus = objects::readUmbilicusFile(source.umbilicus);
     if (!umbilicus.metadataErrors.empty()) throw std::runtime_error("fiber cache: umbilicus metadata: " + umbilicus.metadataErrors.front());
-    const geometry::WindingSeam seam(umbilicus.points, kFiberCacheSeamAngle, handedness);
+    const geometry::WindingSeam seam(umbilicus.points, geometry::kFiberCacheSeamAngle, handedness);
 
     Json build;
     auto arrays = buildFiberCacheArrays(fibers, seam, options, &build);
@@ -528,7 +528,7 @@ Json ensureFiberCache(const std::filesystem::path& cache, const FiberCacheSource
                       {"fibers_read", readFibers}, {"fibers_without_strips", missing}, {"strip_samples", sampleCount}};
     provenance.update(build);
     for (const auto& [name, value] : timings.items()) provenance["timings"][name] = value;
-    geometry::writeFiberCache(cache, arrays, options.interval, options.liftUnit, keyText, provenance.dump());
+    geometry::writeFiberCache(cache, arrays, options.spacing, options.liftUnit, keyText, provenance.dump());
     provenance["timings"]["write"] = seconds(at);
     progress("write", provenance["timings"]["write"].get<double>());
     return {{"cached", false}, {"key", key}, {"build", provenance}, {"seconds", seconds(started)}};

@@ -3,7 +3,7 @@
 // (vc/fiber_graph/FiberCacheBuild.hpp), then optionally measures loading it.
 //
 // Keys: winding_store, umbilicus, cache (output file); optional winding_run,
-// strip_run, sign_run, interval (16), max_gap (48), lift_reach (75), lift_unit (1/128),
+// strip_run, sign_run, spacing (16), max_gap (48), lift_reach (75), lift_unit (1/128),
 // z_range [z0, z1], workers (32).
 // Loading: device (CUDA device to load onto), load_repeats (3), cold (drop the
 // file from the page cache before each load). obj: an OBJ of the points of the
@@ -90,7 +90,7 @@ int run(const Json& cfg)
     if (cfg.contains("strip_run")) source.stripRun = cfg.at("strip_run").get<std::string>();
     if (cfg.contains("sign_run")) source.signRun = cfg.at("sign_run").get<std::string>();
     vc::fiber_graph::FiberCacheBuildOptions options;
-    options.interval = cfg.value("interval", options.interval);
+    options.spacing = cfg.value("spacing", options.spacing);
     options.maxGap = cfg.value("max_gap", options.maxGap);
     options.liftReach = cfg.value("lift_reach", options.liftReach);
     options.liftUnit = cfg.value("lift_unit", options.liftUnit);

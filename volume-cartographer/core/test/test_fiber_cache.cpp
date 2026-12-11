@@ -91,6 +91,7 @@ FiberCacheView view(const vc::geometry::FiberCacheArrays& a)
     v.hXyz = a.hXyz.data(); v.hNormal = a.hNormal.data(); v.hWinding = a.hWinding.data(); v.hCount = int64_t(a.hWinding.size());
     v.vXyz = a.vXyz.data(); v.vNormal = a.vNormal.data(); v.vWinding = a.vWinding.data(); v.vLift = a.vLift.data();
     v.vCount = int64_t(a.vWinding.size());
+    v.hFiber = a.hFiber.data(); v.vFiber = a.vFiber.data();
     return v;
 }
 
@@ -100,7 +101,7 @@ TEST_CASE("windings, seam sides, umbilicus blocks, lift and precision")
 {
     const auto fibers = scroll();
     FiberCacheBuildOptions options;
-    options.interval = 8.;
+    options.spacing = 8.;
     options.liftReach = 20.;
     options.workers = 4;
     nlohmann::json report;
@@ -140,7 +141,7 @@ TEST_CASE("windings, seam sides, umbilicus blocks, lift and precision")
     }
     CHECK(seamEntries > 0);
     CHECK(checked > (v.hCount + v.vCount) * 9 / 10);
-    // Resampling between samples 8 voxels apart turns the normal by under a degree here; the encoding adds 1e-4.
+    // The samples' own normals; the encoding adds 1e-4.
     CHECK(worstNormal < 0.02);
 
     // V points lie kVOffset outside their sheet: where an H fiber of their winding crosses the ribbon, the lift
@@ -163,7 +164,7 @@ TEST_CASE("positions round-trip to 1/512 voxel")
         f.samples.push_back({t * std::sqrt(1.25), {1300. + t, 1700. + 0.5 * t, 523.37}, {0., 0., 1.}, {0., 0., 0.}});
     }
     FiberCacheBuildOptions options;
-    options.interval = 3.;
+    options.spacing = 3.;
     options.workers = 2;
     const std::vector<FiberCacheFiber> fibers{f};
     const auto arrays = buildFiberCacheArrays(fibers, seam(), options);
@@ -179,11 +180,69 @@ TEST_CASE("positions round-trip to 1/512 voxel")
         }
 }
 
+TEST_CASE("spacing keeps the samples nearest arc targets centred on the middle")
+{
+    // A straight H fiber, samples every 4 voxels over 400, and one of 40 voxels.
+    const auto line = [](double length) {
+        FiberCacheFiber f;
+        f.family = 0;
+        for (double t = 0.; t <= length + 1e-9; t += 4.) f.samples.push_back({t, {1300. + t, 1700., 523.}, {0., 1., 0.}, {0., 0., 0.}});
+        return f;
+    };
+    FiberCacheBuildOptions options;
+    options.spacing = 64.;
+    options.workers = 2;
+    const auto positions = [&](const FiberCacheFiber& f) {
+        const auto arrays = buildFiberCacheArrays(std::vector<FiberCacheFiber>{f}, seam(), options);
+        const auto v = view(arrays);
+        std::vector<double> x;
+        for (int64_t b = 0; b < v.blockCount; ++b)
+            for (int64_t i = v.blocks[b].hFirst; i < v.blocks[b].hFirst + v.blocks[b].hCount; ++i) {
+                float p[3];
+                FiberCacheView::position(v.blocks[b], v.hXyz, i, p);
+                x.push_back(p[0] - 1300.);
+            }
+        std::sort(x.begin(), x.end());
+        return x;
+    };
+    // Middle 200; targets 200 + 64 k within [0, 400]: 8 .. 392, nearest samples 8, 72, ..., 392.
+    const auto x = positions(line(400.));
+    REQUIRE(x.size() == 7);
+    for (std::size_t k = 0; k < x.size(); ++k) CHECK(std::abs(x[k] - (8. + 64. * double(k))) < 1e-2);
+    // Shorter than the spacing: the middle sample alone.
+    const auto y = positions(line(40.));
+    REQUIRE(y.size() == 1);
+    CHECK(std::abs(y[0] - 20.) < 1e-2);
+}
+
+TEST_CASE("every point carries its fiber's index")
+{
+    const auto fibers = scroll();
+    FiberCacheBuildOptions options;
+    options.spacing = 8.;
+    options.liftReach = 20.;
+    options.workers = 2;
+    const auto arrays = buildFiberCacheArrays(fibers, seam(), options);
+    const auto v = view(arrays);
+    REQUIRE(v.hCount > 0);
+    for (int vertical = 0; vertical < 2; ++vertical)
+        for (int64_t b = 0; b < v.blockCount; ++b) {
+            const auto& block = v.blocks[b];
+            const int64_t first = vertical ? block.vFirst : block.hFirst, count = vertical ? block.vCount : block.hCount;
+            for (int64_t i = first; i < first + count; ++i) {
+                const int32_t f = (vertical ? v.vFiber : v.hFiber)[i];
+                REQUIRE(f >= 0);
+                REQUIRE(std::size_t(f) < fibers.size());
+                CHECK(fibers[std::size_t(f)].family == vertical);
+            }
+        }
+}
+
 TEST_CASE("z range keeps only the slab")
 {
     const auto fibers = scroll();
     FiberCacheBuildOptions options;
-    options.interval = 8.;
+    options.spacing = 8.;
     options.liftReach = 20.;
     options.zRange = std::array<double, 2>{250., 350.};
     options.workers = 4;
@@ -204,12 +263,12 @@ TEST_CASE("file round trip, and the device copy")
 {
     const auto fibers = scroll();
     FiberCacheBuildOptions options;
-    options.interval = 8.;
+    options.spacing = 8.;
     options.liftReach = 20.;
     options.workers = 4;
     const auto arrays = buildFiberCacheArrays(fibers, seam(), options);
     const auto path = std::filesystem::temp_directory_path() / ("test_fiber_cache_" + std::to_string(::getpid()) + ".vcfc");
-    vc::geometry::writeFiberCache(path, arrays, options.interval, options.liftUnit, "key text", "{}");
+    vc::geometry::writeFiberCache(path, arrays, options.spacing, options.liftUnit, "key text", "{}");
     const auto info = vc::geometry::readFiberCacheInfo(path);
     REQUIRE(info);
     CHECK(info->key == "key text");

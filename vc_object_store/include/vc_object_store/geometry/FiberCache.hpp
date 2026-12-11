@@ -13,9 +13,11 @@
 //   winding  int16       integer winding of the sheet the point is on
 //   lift     int16       V only: distance along the normal to the H layer of its winding,
 //                        liftUnit voxels per unit; kFiberCacheNoLift where none was measured
-// Points are resampled at a fixed arc interval (every point stands for the same
-// arc, so none carries a weight) and kept in fiber order within an entry: every
-// nth point of an entry approximates every nth point along the fibers.
+//   fiber    int32       the point's fiber: its index in the build (one per fiber, in every block)
+// Points are a fiber's samples nearest every `interval` voxels of arc, centred on
+// its middle (a fiber shorter than that keeps its middle sample alone), so each
+// stands for about the same arc and none carries a weight; within an entry they
+// are in fiber order.
 //
 // File: a fixed header page (magic, version, counts, array offsets, then the
 // key and provenance texts), and from kFiberCachePayloadAlign on the payload:
@@ -26,6 +28,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <vector>
@@ -41,7 +44,11 @@ namespace vc::geometry {
 inline constexpr int32_t kFiberCacheBlockSize = 256;
 inline constexpr int32_t kFiberCachePositionScale = 256;
 inline constexpr int16_t kFiberCacheNoLift = std::numeric_limits<int16_t>::min();
-inline constexpr uint32_t kFiberCacheVersion = 1;
+// The seam ray's angle around the umbilicus that cache windings are counted at.
+inline constexpr double kFiberCacheSeamAngle = -std::numbers::pi / 2;
+inline constexpr uint32_t kFiberCacheVersion = 2;
+// The payload's arrays: blocks, hXyz, hNormal, hWinding, vXyz, vNormal, vWinding, vLift, hFiber, vFiber.
+inline constexpr std::size_t kFiberCacheArrayCount = 10;
 inline constexpr std::size_t kFiberCachePayloadAlign = 4096, kFiberCacheArrayAlign = 256;
 
 // Which part of a block an entry holds: the whole block, or one side of the
@@ -70,6 +77,8 @@ struct FiberCacheView {
     const int16_t* vWinding = nullptr;
     const int16_t* vLift = nullptr;
     int64_t vCount = 0;
+    const int32_t* hFiber = nullptr;
+    const int32_t* vFiber = nullptr;
     float liftUnit = 0.f;
 
     // Volume position of point i (xyz of the family's array) of `block`.
@@ -89,7 +98,7 @@ struct FiberCacheView {
 
 // What a cache file states besides its arrays.
 struct FiberCacheInfo {
-    double interval = 0.;   // resampling arc interval, voxels
+    double interval = 0.;   // arc between a fiber's points, voxels (the build's spacing)
     double liftUnit = 0.;   // voxels per lift unit
     int64_t blockCount = 0, hCount = 0, vCount = 0;
     // The inputs and parameters the cache was built from, as compared to decide reuse.
@@ -97,7 +106,7 @@ struct FiberCacheInfo {
     // What the build found (runs read, handedness, counts, timings): for reports only.
     std::string provenance;
     // Payload layout: byte offsets from the payload start, and its size.
-    std::array<uint64_t, 9> offsets{};  // blocks, hXyz, hNormal, hWinding, vXyz, vNormal, vWinding, vLift, end
+    std::array<uint64_t, kFiberCacheArrayCount + 1> offsets{};  // the arrays' (kFiberCacheArrayCount), then the end
     uint64_t payloadOffset = 0;         // in the file
 };
 
@@ -108,6 +117,7 @@ struct FiberCacheArrays {
     std::vector<int16_t> hNormal, hWinding;
     std::vector<uint16_t> vXyz;
     std::vector<int16_t> vNormal, vWinding, vLift;
+    std::vector<int32_t> hFiber, vFiber;
 };
 
 // Writes atomically (a temporary file renamed into place).

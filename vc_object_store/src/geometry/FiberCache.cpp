@@ -74,6 +74,8 @@ FiberCacheView view(const FiberCacheInfo& info, const std::byte* payload)
     v.vWinding = reinterpret_cast<const int16_t*>(at(6));
     v.vLift = reinterpret_cast<const int16_t*>(at(7));
     v.vCount = info.vCount;
+    v.hFiber = reinterpret_cast<const int32_t*>(at(8));
+    v.vFiber = reinterpret_cast<const int32_t*>(at(9));
     v.liftUnit = float(info.liftUnit);
     return v;
 }
@@ -87,20 +89,21 @@ void writeFiberCache(const std::filesystem::path& path, const FiberCacheArrays& 
 {
     const auto h = int64_t(a.hWinding.size()), v = int64_t(a.vWinding.size());
     if (a.hXyz.size() != 3 * std::size_t(h) || a.hNormal.size() != 3 * std::size_t(h) || a.vXyz.size() != 3 * std::size_t(v)
-        || a.vNormal.size() != 3 * std::size_t(v) || a.vLift.size() != std::size_t(v))
+        || a.vNormal.size() != 3 * std::size_t(v) || a.vLift.size() != std::size_t(v) || a.hFiber.size() != std::size_t(h)
+        || a.vFiber.size() != std::size_t(v))
         throw std::invalid_argument("fiber cache: array sizes disagree");
-    const std::array<std::pair<const void*, std::size_t>, 8> arrays{{
+    const std::array<std::pair<const void*, std::size_t>, kFiberCacheArrayCount> arrays{{
         {a.blocks.data(), a.blocks.size() * sizeof(FiberCacheBlock)},
         {a.hXyz.data(), a.hXyz.size() * 2}, {a.hNormal.data(), a.hNormal.size() * 2}, {a.hWinding.data(), a.hWinding.size() * 2},
         {a.vXyz.data(), a.vXyz.size() * 2}, {a.vNormal.data(), a.vNormal.size() * 2}, {a.vWinding.data(), a.vWinding.size() * 2},
-        {a.vLift.data(), a.vLift.size() * 2}}};
+        {a.vLift.data(), a.vLift.size() * 2}, {a.hFiber.data(), a.hFiber.size() * 4}, {a.vFiber.data(), a.vFiber.size() * 4}}};
     RawHeader raw;
     std::memcpy(raw.magic, kMagic, sizeof raw.magic);
     raw.interval = interval; raw.liftUnit = liftUnit;
     raw.blockCount = int64_t(a.blocks.size()); raw.hCount = h; raw.vCount = v;
     uint64_t at = 0;
     for (std::size_t k = 0; k < arrays.size(); ++k) { raw.offsets[k] = at; at = align(at + arrays[k].second, kFiberCacheArrayAlign); }
-    raw.offsets[8] = at;
+    raw.offsets[kFiberCacheArrayCount] = at;
     raw.keyBytes = key.size(); raw.provenanceBytes = provenance.size();
     raw.payloadOffset = align(sizeof raw + key.size() + provenance.size(), kFiberCachePayloadAlign);
 
@@ -120,7 +123,7 @@ void writeFiberCache(const std::filesystem::path& path, const FiberCacheArrays& 
             out.write(static_cast<const char*>(arrays[k].first), std::streamsize(arrays[k].second));
             written = raw.offsets[k] + arrays[k].second;
         }
-        out.write(zeros.data(), std::streamsize(raw.offsets[8] - written));
+        out.write(zeros.data(), std::streamsize(raw.offsets[kFiberCacheArrayCount] - written));
         if (!out.flush()) throw std::runtime_error("fiber cache: cannot write " + temporary.string());
     }
     std::filesystem::rename(temporary, path);
@@ -139,7 +142,7 @@ FiberCacheHost readFiberCache(const std::filesystem::path& path, std::size_t wor
     auto info = readInfo(file);
     if (!info) throw std::runtime_error("fiber cache: not a fiber cache of version " + std::to_string(kFiberCacheVersion) + ": " + path.string());
     FiberCacheHost out;
-    out.payload.resize(info->offsets[8]);
+    out.payload.resize(info->offsets[kFiberCacheArrayCount]);
     file.readParallel(out.payload.data(), out.payload.size(), info->payloadOffset, workers);
     out.info = std::move(*info);
     return out;

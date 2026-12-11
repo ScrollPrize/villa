@@ -134,10 +134,29 @@ struct MapCells {
     double floor, soft;         // the determinant's floor, and where the barrier starts above it
     double barrierWeight;       // per check point
     const double* local = nullptr;  // per entry, or none: the local trust region's damping of the cells' diagonals
+    double huber = 0;           // the rows' loss: Huber's beyond this many windings (mapRowLoss); 0: squares
+    const double* rowFactor = nullptr;  // per row, or none: its weight on top of rowWeight (the fibers' weights)
+    const Index* hollow = nullptr;      // per cell, or none: 1 in the hollow core (no barrier: no floor, no bound on steps)
+    VC_WINDING_FIELD_FN double factor(int64_t r) const { return rowFactor ? rowFactor[r] : 1.; }
+    VC_WINDING_FIELD_FN bool open(int64_t c) const { return hollow && hollow[c]; }
     VC_WINDING_FIELD_FN void load(const double* x, int64_t c, double v[mapEntries]) const {
         for (int k = 0; k < mapEntries; ++k) v[k] = x[cellNode[c * mapEntries + k]];
     }
 };
+
+// A row's loss at residual e: half its square, or with `huber` > 0 Huber's (linear beyond huber windings, so a
+// point on a wrong winding pulls with a bounded force); and the square root of its weight in the Gauss-Newton
+// system (iteratively reweighted: the loss's slope over e), which scales its linearisation.
+VC_WINDING_FIELD_FN double mapRowLoss(double e, double huber)
+{
+    const double a = fabs(e);
+    return huber > 0 && a > huber ? huber * a - .5 * huber * huber : .5 * e * e;
+}
+VC_WINDING_FIELD_FN double mapRowScale(double e, double huber)
+{
+    const double a = fabs(e);
+    return huber > 0 && a > huber ? sqrt(huber / a) : 1.;
+}
 
 // The cells' systems are set up in three passes, so that the work spreads evenly however many rows a cell has:
 // per row its residual and coefficients; per chunk of rows (mapChunk, never across cells) and per entry of the
@@ -174,8 +193,9 @@ struct MapRows {
         double now = 0;
         for (int a = 0; a < 3; ++a) for (int k = 0; k < corners; ++k) now += w[k] * g[a] * v[a * corners + k];
         double* c = coefficients + mapRowCoefficients * r;
-        c[0] = now - value;
-        for (int a = 0; a < 3; ++a) c[1 + a] = g[a];
+        const double scale = mapRowScale(value, cells.huber) * sqrt(cells.factor(r));
+        c[0] = scale * (now - value);
+        for (int a = 0; a < 3; ++a) c[1 + a] = scale * g[a];
         for (int k = 0; k < corners; ++k) c[4 + k] = w[k];
     }
 };
@@ -224,8 +244,8 @@ struct MapCellAssemble {
         }
         double v[mapEntries], bound[mapChecks], gradient[mapChecks * mapEntries];
         cells.load(x, c, v);
-        cellBounds(v, cells.cell, bound, gradient);
-        for (int k = 0; k < mapChecks; ++k) {
+        if (!cells.open(c)) cellBounds(v, cells.cell, bound, gradient);
+        for (int k = 0; k < (cells.open(c) ? 0 : mapChecks); ++k) {
             double value, slope, curve;
             detBarrier(bound[k], cells.floor, cells.soft, value, slope, curve);
             if (!(curve > 0)) continue;
@@ -254,6 +274,7 @@ struct MapCellBarrier {
     MapCells cells; const double* x;
     VC_WINDING_FIELD_FN double operator()(int64_t c) const {
         double v[mapEntries], total = 0;
+        if (cells.open(c)) return 0;
         cells.load(x, c, v);
         double bound[mapChecks];
         cellBounds(v, cells.cell, bound, nullptr);
@@ -271,6 +292,7 @@ struct MapCellLeast {
     MapCells cells; const double* x;
     VC_WINDING_FIELD_FN double operator()(int64_t c) const {
         double v[mapEntries], least = HUGE_VAL;
+        if (cells.open(c)) return least;
         cells.load(x, c, v);
         double bound[mapChecks];
         cellBounds(v, cells.cell, bound, nullptr);
@@ -284,6 +306,7 @@ struct MapCellKept {
     MapCells cells; const double* x; const double* to;
     VC_WINDING_FIELD_FN double operator()(int64_t c) const {
         double v[mapEntries], from[mapChecks], next[mapChecks], least = HUGE_VAL;
+        if (cells.open(c)) return least;
         cells.load(x, c, v);
         cellBounds(v, cells.cell, from, nullptr);
         cells.load(to, c, v);
@@ -297,12 +320,14 @@ struct MapCellBlocked {
     MapCellKept kept; double keep;
     VC_WINDING_FIELD_FN double operator()(int64_t c) const { return kept(c) < keep ? 1. : 0.; }
 };
-// Of the rows' residuals: half the weighted square, |residual|, or whether within half a winding.
+// Of the rows' residuals: the weighted loss (mapRowLoss), |residual|, whether within half a winding, or the
+// row's weight in the reweighted system (mapRowScale squared).
 struct MapRowSum {
-    const double* residual; double weight; int what;
+    const double* residual; double weight; int what; double huber = 0; const double* factor = nullptr;
     VC_WINDING_FIELD_FN double operator()(int64_t r) const {
         const double e = residual[r];
-        return what == 0 ? .5 * weight * e * e : what == 1 ? fabs(e) : double(fabs(e) < .5);
+        if (what == 3) { const double scale = mapRowScale(e, huber); return scale * scale; }
+        return what == 0 ? weight * (factor ? factor[r] : 1.) * mapRowLoss(e, huber) : what == 1 ? fabs(e) : double(fabs(e) < .5);
     }
 };
 
@@ -315,10 +340,10 @@ struct MapCurve {
         out[e] = bendApply(in + c * slots, near, n, bend) + (anchor + (damping ? damping[e] : 0.)) * in[e];
     }
 };
-// The damping of a trust region step: lambda times the diagonal, added to it.
+// The damping of a trust region step: lambda (or the entry's own, `each`) times the diagonal, added to it.
 struct MapDamp {
-    double lambda; double* diagonal; double* damping;
-    VC_WINDING_FIELD_FN void operator()(int64_t e) const { damping[e] = lambda * diagonal[e]; diagonal[e] += damping[e]; }
+    double lambda; double* diagonal; double* damping; const double* each = nullptr;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { damping[e] = (each ? each[e] : lambda) * diagonal[e]; diagonal[e] += damping[e]; }
 };
 // The local trust region: every entry's own damping times 0.8 (0 below `least`) into `next`, ...
 struct MapLocalDecay {
@@ -392,14 +417,31 @@ template<class B> struct MapRung {
     bool warm = false;
     std::vector<double> plain, walled;  // dense on the host when coarsest (walled stays zero: the barrier is in the cells)
     Array<double> solved;
+    // Solving some regions only (MapRegions): their entries listed in `region` (free of them), the cells and touched
+    // entries around them in `regionCells` and `regionTouched`, and each entry's own damping; else every entry.
+    bool regional = false;
+    Array<Index> region, regionCells, regionTouched;
+    int64_t all = 0, listedCells = 0, listedTouched = 0;
+    Array<double> entryLambda;
     Net near() const { return state->near(); }
-    template<class F> Listed<F> on(F f) const { return {list.data(), f}; }
+    template<class F> Listed<F> on(F f) const { return {regional ? region.data() : list.data(), f}; }
 };
+// Over the rung's cells and touched entries, or the listed ones when regional.
+template<class B, class F> void eachCell(B& backend, const MapRung<B>& rung, const F& f)
+{
+    if (rung.regional) backend.each(rung.listedCells, Listed<F>{rung.regionCells.data(), f});
+    else backend.each(rung.cells, f);
+}
+template<class B, class F> void eachTouched(B& backend, const MapRung<B>& rung, const F& f)
+{
+    if (rung.regional) backend.each(rung.listedTouched, Listed<F>{rung.regionTouched.data(), f});
+    else backend.each(rung.touched, f);
+}
 template<class B> void applyRung(B& backend, MapRung<B>& rung, const double* in, double* to, bool)
 {
     backend.each(rung.free, rung.on(MapCurve{rung.near(), rung.bend, rung.slots, rung.anchor, in, to, rung.damped ? rung.damping.data() : nullptr}));
-    backend.each(rung.cells, CellsForward<double, mapEntries>{in, rung.cellNode.data(), rung.matrix.data(), rung.value.data()});
-    backend.each(rung.touched, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
+    eachCell(backend, rung, CellsForward<double, mapEntries>{in, rung.cellNode.data(), rung.matrix.data(), rung.value.data()});
+    eachTouched(backend, rung, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                          rung.value.data(), to});
 }
 // Restriction and prolongation per component (the levels' lattices nest: every coarse node is a fine one).
@@ -410,11 +452,20 @@ template<class B> void restrictRung(B& backend, MapRung<B>& rung, MapRung<B>& co
                                             rung.share.data(), rung.rhs.data() + c * rung.slots, rung.applied.data() + c * rung.slots,
                                             coarse.rhs.data() + c * coarse.slots});
 }
+// (on the solved entries only: the others stay zero)
+struct MapProlongAdd {
+    Lattice fine; Places fineAt; Lattice coarse; Places coarseAt;
+    const double* from; int64_t coarseSlots; const double* share; double* out; int64_t slots;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const {
+        const int64_t c = e / slots, n = e % slots;
+        double total;
+        out[e] += share[n] * coarseSum(fine, fineAt, coarse, coarseAt, from + c * coarseSlots, n, total);
+    }
+};
 template<class B> void prolongRung(B& backend, MapRung<B>& rung, MapRung<B>& coarse)
 {
-    for (int c = 0; c < 3; ++c)
-        backend.each(rung.nodes, ProlongAdd{rung.lattice, rung.state->places(), coarse.lattice, coarse.state->places(), coarse.sol.data() + c * coarse.slots,
-                                            rung.share.data(), rung.sol.data() + c * rung.slots});
+    backend.each(rung.free, rung.on(MapProlongAdd{rung.lattice, rung.state->places(), coarse.lattice, coarse.state->places(), coarse.sol.data(),
+                                                  coarse.slots, rung.share.data(), rung.sol.data(), rung.slots}));
 }
 // The coarser rung's cell blocks as the finer one's projected onto it (P^T A P, P the trilinear interpolation of the
 // coarse corners): entry (cell, i, j) of the coarse blocks from the up to 8 finer cells inside the cell (`children`,
@@ -454,21 +505,201 @@ struct MapGalerkin {
 };
 // The inverse of the rung's diagonal (b takes the right-hand side, as scratch) and the bound on its eigenvalues.
 // The bound comes from fresh power iterations every time: the barrier changes the system from step to step, and a
-// bound below its largest eigenvalue makes the sweeps' polynomial, so the preconditioner, indefinite.
-template<class B> void prepareMapRung(B& backend, MapRung<B>& rung, const double* start, double* b)
+// bound below its largest eigenvalue makes the sweeps' polynomial, so the preconditioner, indefinite. (Without
+// `bound` none: the region passes' Jacobi conjugate gradients need none.)
+template<class B> void prepareMapRung(B& backend, MapRung<B>& rung, const double* start, double* b, bool bound = true)
 {
     rung.warm = false;
     backend.each(rung.free, rung.on(MapDiagonal{rung.near(), rung.bend, rung.slots, rung.anchor, start, rung.inverse.data(), b}));
-    backend.each(rung.touched, TouchedSetup<mapEntries>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
+    eachTouched(backend, rung, TouchedSetup<mapEntries>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                                         rung.matrix.data(), rung.right.data(), b, rung.inverse.data()});
     rung.damped = rung.lambda > 0;
     if (rung.damped) {
         if (rung.damping.size() != rung.inverse.size()) rung.damping = backend.template array<double>(int64_t(rung.inverse.size()));
-        backend.each(rung.free, rung.on(MapDamp{rung.lambda, rung.inverse.data(), rung.damping.data()}));
+        backend.each(rung.free, rung.on(MapDamp{rung.lambda, rung.inverse.data(), rung.damping.data(), rung.regional ? rung.entryLambda.data() : nullptr}));
     }
     if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding map entry has no equation");
-    boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(MapNoise{rung.state->places(), rung.slots, rung.mode.data()})); });
+    if (bound) boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(MapNoise{rung.state->places(), rung.slots, rung.mode.data()})); });
 }
+
+// Regions: the level's 8 x 8 x 8-node blocks (Places), solved on their own in passes, one colour (block coordinates
+// mod 2) at a time: regions of one colour share no cell, so each takes its own step length and is judged on its own,
+// its neighbours fixed. In a pass, per listed entry (rung.region) its region among the pass's (`entryRegion`); per
+// region its entries [entryStart[r], entryStart[r + 1]) of that list and its cells [cellStart[r], cellStart[r + 1])
+// of rung.regionCells (the cells touching its nodes).
+struct MapMarkClear {
+    Index* mark;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { mark[e] = 0; }
+};
+struct MapMarkSet {
+    Index* mark;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { mark[e] = 1; }
+};
+// trial = x + the entry's region's length t times the step, on the listed entries.
+struct MapRegionTrial {
+    const Index* list; const Index* entryRegion; const double* x; const double* step; const double* t; double* trial;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { const Index e = list[i]; trial[e] = x[e] + t[entryRegion[i]] * step[e]; }
+};
+// Every listed entry's damping, its region's.
+struct MapRegionLambda {
+    const Index* list; const Index* entryRegion; const double* lambda; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[list[i]] = lambda[entryRegion[i]]; }
+};
+// x = trial on the entries of the regions whose step is taken.
+struct MapRegionTake {
+    const Index* list; const Index* entryRegion; const double* verdict; const double* trial; double* x;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { if (verdict[2 * entryRegion[i]] > 0) x[list[i]] = trial[list[i]]; }
+};
+// Per listed cell: MapCellKept, and its energy (rows and barrier) at x.
+struct MapListedKept {
+    MapCellKept kept; const Index* cellList; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[i] = kept(cellList[i]); }
+};
+struct MapListedEnergy {
+    MapCells cells; const double* x; const Index* chunkStart; const Index* cellChunk; double* residual; const Index* cellList; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const Index c = cellList[i];
+        double total = 0;
+        for (Index r = chunkStart[cellChunk[c]]; r < chunkStart[cellChunk[c + 1]]; ++r) {
+            MapRows{cells, x, residual, nullptr}(r);
+            total += cells.rowWeight * cells.factor(r) * mapRowLoss(residual[r], cells.huber);
+        }
+        out[i] = total + MapCellBarrier{cells, x}(c);
+    }
+};
+// Per region: the least of its cells' MapCellKept.
+struct MapRegionLeast {
+    const Index* cellStart; const double* kept; double* least;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
+        double m = HUGE_VAL;
+        for (Index i = cellStart[r]; i < cellStart[r + 1]; ++i) m = fmin(m, kept[i]);
+        least[r] = m;
+    }
+};
+// Per region, the bisection for the longest length (of 1) that keeps `keep` of every cell's distance to the floor:
+// started from the full step's `least`, then one halving per call, `t` the next length to try; good holds the answer.
+struct MapRegionBisectStart {
+    const double* least; double keep; double* good; double* bad; double* t;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
+        if (least[r] >= keep) { good[r] = bad[r] = t[r] = 1; return; }
+        good[r] = 0; bad[r] = 1; t[r] = .5;
+    }
+};
+struct MapRegionBisect {
+    const double* least; double keep; double* good; double* bad; double* t;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
+        if (!(good[r] < bad[r])) return;
+        (least[r] >= keep ? good : bad)[r] = t[r];
+        t[r] = .5 * (good[r] + bad[r]);
+    }
+};
+struct MapRegionLength {
+    const double* good; double* t;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const { t[r] = good[r]; }
+};
+// Per region, 4 sums: the energy's change by its step at its length (cells: now -> next; per entry the curvature
+// from `bentX` = curvature times x and `bentStep` = curvature times the step, and the anchor), its energy now, and
+// the model's descent (b . step) and curvature (step . H step, H undamped: `curved`).
+struct MapRegionSums {
+    const Index* entryStart; const Index* list; const Index* cellStart; const double* cellNow; const double* cellNext;
+    const double* x; const double* step; const double* start; const double* b; const double* curved; const double* bentX; const double* bentStep;
+    double anchor; const double* t; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
+        const double length = t[r];
+        double change = 0, energy = 0, descent = 0, curvature = 0;
+        for (Index i = cellStart[r]; i < cellStart[r + 1]; ++i) { change += cellNext[i] - cellNow[i]; energy += cellNow[i]; }
+        for (Index i = entryStart[r]; i < entryStart[r + 1]; ++i) {
+            const Index e = list[i];
+            const double s = step[e], away = x[e] - start[e], moved = away + length * s;
+            change += length * s * bentX[e] + .5 * length * length * s * bentStep[e] + .5 * anchor * (moved * moved - away * away);
+            energy += .5 * x[e] * bentX[e] + .5 * anchor * away * away;
+            descent += b[e] * s;
+            curvature += s * curved[e];
+        }
+        out[4 * r] = change; out[4 * r + 1] = energy; out[4 * r + 2] = descent; out[4 * r + 3] = curvature;
+    }
+};
+// The setup on the listed chunks and cells only: f over blocks of `width` consecutive indices, one per listed item.
+template<class F> struct ListedBlocks {
+    const Index* list; int64_t width; F f;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { f(int64_t(list[e / width]) * width + e % width); }
+};
+// Per listed chunk: MapRows on its rows.
+struct MapChunkRows {
+    MapRows rows; const Index* chunkStart; const Index* chunks;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { for (Index r = chunkStart[chunks[i]]; r < chunkStart[chunks[i] + 1]; ++r) rows(r); }
+};
+// Conjugate gradients per region, all regions of a pass at once and without the host: per region its own step
+// sizes, Jacobi preconditioned (the inverse of the damped diagonal), stopped on its own. Per region 5 values in
+// `state`: r . z, its start, alpha, beta, whether it goes on. Its dot products in regionParts parts first.
+constexpr int64_t regionParts = 32;
+struct MapRegionPartDot {
+    const Index* entryStart; const Index* list; const double* a; const double* b; double* part;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const {
+        const int64_t q = e / regionParts;
+        double total = 0;
+        for (Index i = entryStart[q] + Index(e % regionParts); i < entryStart[q + 1]; i += Index(regionParts)) total += a[list[i]] * b[list[i]];
+        part[e] = total;
+    }
+};
+VC_WINDING_FIELD_FN double regionTotal(const double* part, int64_t q)
+{
+    double total = 0;
+    for (int64_t k = 0; k < regionParts; ++k) total += part[q * regionParts + k];
+    return total;
+}
+struct MapRegionCgStart {
+    const double* part; double* state;
+    VC_WINDING_FIELD_FN void operator()(int64_t q) const {
+        double* s = state + 5 * q;
+        s[0] = s[1] = regionTotal(part, q); s[2] = s[3] = 0; s[4] = s[0] > 0 ? 1. : 0.;
+    }
+};
+struct MapRegionAlpha {
+    const double* part; double* state;
+    VC_WINDING_FIELD_FN void operator()(int64_t q) const {
+        double* s = state + 5 * q;
+        const double pap = regionTotal(part, q);
+        if (!(pap > 0)) s[4] = 0;
+        s[2] = s[4] > 0 ? s[0] / pap : 0.;
+    }
+};
+// step += alpha p, r -= alpha ap, z = the inverse diagonal times r.
+struct MapRegionUpdate {
+    const Index* list; const Index* entryRegion; const double* state; const double* p; const double* ap; const double* inverse;
+    double* step; double* r; double* z;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const Index e = list[i];
+        const double alpha = state[5 * entryRegion[i] + 2];
+        if (alpha != 0) { step[e] += alpha * p[e]; r[e] -= alpha * ap[e]; }
+        z[e] = inverse[e] * r[e];
+    }
+};
+struct MapRegionBeta {
+    const double* part; double tolerance; double* state;
+    VC_WINDING_FIELD_FN void operator()(int64_t q) const {
+        double* s = state + 5 * q;
+        if (!(s[4] > 0)) { s[3] = 0; return; }
+        const double next = regionTotal(part, q);
+        s[3] = next / s[0]; s[0] = next;
+        if (!(next > tolerance * tolerance * s[1])) s[4] = 0;
+    }
+};
+// p = z + beta p
+struct MapRegionDirection {
+    const Index* list; const Index* entryRegion; const double* state; const double* z; double* p;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { const Index e = list[i]; p[e] = z[e] + state[5 * entryRegion[i] + 3] * p[e]; }
+};
+// Per region: whether its step is taken (it lowers the energy by a part of what its model predicts), and that ratio.
+struct MapRegionJudge {
+    const double* sums; const double* t; double* verdict;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
+        const double length = t[r], change = sums[4 * r], predicted = length * sums[4 * r + 2] - .5 * length * length * sums[4 * r + 3];
+        const double ratio = predicted > 0 ? -change / predicted : 0.;
+        verdict[2 * r] = length > 0 && predicted > 0 && change < HUGE_VAL && ratio > 1e-4 ? 1. : 0.;
+        verdict[2 * r + 1] = ratio;
+    }
+};
 
 // One level as the host states it: every node of its box, with its start.
 struct MapLevelInput : PlacedNodes {
@@ -482,14 +713,19 @@ struct MapLevelInput : PlacedNodes {
     std::vector<Index> cellChunk;           // cells + 1: their chunks
     std::vector<Index> touchedNode, touchedStart, entrySlot;  // the cells transposed: per entry, its slots (cell x 24 + k)
     std::vector<Index> children;            // the coarser level's cells x 8: the cells here inside them (-1 none); empty first
+    std::vector<Index> hollow;              // cells: 1 in the hollow core (MapCells::hollow), or empty: none
 };
 struct MapSolveOptions {
     MapShape shape{};
     double bend = 0, anchor = 0;            // per entry, as applied
     double rowWeight = 0, barrierWeight = 0;  // per row, per check point at full barrier weight
+    double huber = 0;                       // the rows' Huber threshold, windings (0: least squares)
     double floor = 0, soft = 0;             // this level's
     double converge = 0;                    // converged when a step's predicted drop is below this part of the energy
     int maxRounds = 0;                      // Newton steps per level at most (the level is reported unconverged then)
+    int coarse = 0;                         // WindingMapOptions::coarse
+    // Before every round (with schwarz: every cycle): the rows' signed residuals at x in, their weights out (MapCells::rowFactor).
+    std::function<void(const std::vector<double>& residual, std::vector<double>& factor)> reweigh;
     double seconds = 0;                     // no round starts after this long (0: no limit; reported unconverged)
     int iterations = 0;                     // CG iterations per step at most: a step whose system is not solved by then counts as unsolved
     double tolerance = 0;
@@ -497,9 +733,90 @@ struct MapSolveOptions {
 };
 struct MapOutcome {
     int rounds = 0, iterations = 0, unsolved = 0;  // unsolved: steps whose CG stopped above the tolerance
+    int passes = 0;                         // region passes (between the rounds)
     bool converged = false;
     double energy = 0, leastDet = 0;
     double startSeconds = 0, solveSeconds = 0;
+};
+
+// The regions of a level (its 8 x 8 x 8-node blocks), on the host: per region its nodes, the cells touching them,
+// and its touched entries; whether it exists (it or a region next to it has points) and is active.
+struct MapRegions {
+    struct Csr { std::vector<Index> start, items; };
+    int64_t grid[3] = {0, 0, 0}, regions = 0, existing = 0;
+    std::vector<int64_t> nodeRegion;
+    Csr nodes, cells, touched;
+    std::vector<char> exists, active;
+    MapRegions(const MapLevelInput& in, int64_t slots) {
+        for (int a = 0; a < 3; ++a) grid[a] = in.blocks[a];
+        regions = grid[0] * grid[1] * grid[2];
+        const int64_t nodeCount = in.nodes, cellCount = int64_t(in.cellChunk.size()) - 1;
+        const uint64_t mask = (uint64_t(1) << spotBits) - 1;
+        nodeRegion.resize(size_t(nodeCount));
+        for (int64_t n = 0; n < nodeCount; ++n) {
+            const uint64_t at = in.spot[size_t(n)];
+            const int64_t i = int64_t(at & mask) >> 3, j = int64_t((at >> spotBits) & mask) >> 3, k = int64_t(at >> (2 * spotBits)) >> 3;
+            nodeRegion[size_t(n)] = (k * grid[1] + j) * grid[0] + i;
+        }
+        std::vector<std::pair<int64_t, int64_t>> pairs;
+        for (int64_t n = 0; n < nodeCount; ++n) pairs.emplace_back(n, nodeRegion[size_t(n)]);
+        nodes = build(pairs);
+        pairs.clear();
+        std::vector<char> pointed(size_t(regions), 0);
+        for (int64_t c = 0; c < cellCount; ++c) {
+            int64_t found[corners];
+            const int count = cellRegions(in, c, found);
+            const bool rowed = in.cellChunk[size_t(c + 1)] != in.cellChunk[size_t(c)];
+            for (int k = 0; k < count; ++k) { pairs.emplace_back(c, found[k]); if (rowed) pointed[size_t(found[k])] = 1; }
+        }
+        cells = build(pairs);
+        pairs.clear();
+        for (size_t t = 0; t < in.touchedNode.size(); ++t) {
+            const int64_t n = int64_t(in.touchedNode[t]) % slots;
+            if (n < nodeCount) pairs.emplace_back(int64_t(t), nodeRegion[size_t(n)]);
+        }
+        touched = build(pairs);
+        exists.assign(size_t(regions), 0);
+        for (int64_t q = 0; q < regions; ++q) {
+            if (nodes.start[size_t(q + 1)] == nodes.start[size_t(q)]) continue;
+            for (const int64_t other : around(q)) if (pointed[size_t(other)]) exists[size_t(q)] = 1;
+            existing += exists[size_t(q)];
+        }
+        active = exists;
+    }
+    Csr build(const std::vector<std::pair<int64_t, int64_t>>& pairs) const {
+        Csr out;
+        out.start.assign(size_t(regions + 1), 0);
+        for (const auto& [item, region] : pairs) ++out.start[size_t(region + 1)];
+        for (int64_t q = 0; q < regions; ++q) out.start[size_t(q + 1)] += out.start[size_t(q)];
+        out.items.resize(size_t(out.start[size_t(regions)]));
+        auto fill = out.start;
+        for (const auto& [item, region] : pairs) out.items[size_t(fill[size_t(region)]++)] = Index(item);
+        return out;
+    }
+    // The regions of a cell's corners, once each.
+    int cellRegions(const MapLevelInput& in, int64_t c, int64_t found[corners]) const {
+        int count = 0;
+        for (int k = 0; k < corners; ++k) {
+            const int64_t region = nodeRegion[size_t(in.cellNode[size_t(c * mapEntries + k)])];
+            if (std::find(found, found + count, region) == found + count) found[count++] = region;
+        }
+        return count;
+    }
+    // The region and the up to 26 next to it.
+    std::vector<int64_t> around(int64_t region) const {
+        const int64_t i = region % grid[0], j = region / grid[0] % grid[1], k = region / (grid[0] * grid[1]);
+        std::vector<int64_t> out;
+        for (int64_t dk = -1; dk <= 1; ++dk) for (int64_t dj = -1; dj <= 1; ++dj) for (int64_t di = -1; di <= 1; ++di) {
+            const int64_t a = i + di, b = j + dj, c = k + dk;
+            if (a >= 0 && b >= 0 && c >= 0 && a < grid[0] && b < grid[1] && c < grid[2]) out.push_back((c * grid[1] + b) * grid[0] + a);
+        }
+        return out;
+    }
+    int colour(int64_t region) const {
+        return int(region % grid[0] & 1) | int(region / grid[0] % grid[1] & 1) << 1 | int(region / (grid[0] * grid[1]) & 1) << 2;
+    }
+    void wake(int64_t region) { for (const int64_t other : around(region)) if (exists[size_t(other)]) active[size_t(other)] = 1; }
 };
 
 // One level, on top of the `ladder` of the coarser ones (coarsest first), which it joins.
@@ -575,12 +892,15 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     };
     MapCells shape{rung.cellNode.data(), rowCell.data(), fraction.data(), target.data(), phase.data(), o.shape, in.lattice.cell,
                    o.rowWeight, o.floor, o.soft, o.barrierWeight};
+    shape.huber = o.huber;
+    const auto hollow = backend.upload(in.hollow);
+    if (!in.hollow.empty()) shape.hollow = hollow.data();
     const auto apply = [&](const double* from, double* to) { applyRung(backend, rung, from, to, true); };
     const auto energy = [&](const double* at, const MapCells& with) {
         backend.each(count, on(MapCurve{near, rung.bend, slots, 0., at, ap.data()}));
         backend.each(rows, MapRows{with, at, residual.data(), nullptr});
         return .5 * backend.sum(count, on(Dot{at, ap.data()})) + backend.sum(count, on(MapAnchor{o.anchor, at, start.data()})) +
-               backend.sum(rows, MapRowSum{residual.data(), with.rowWeight, 0}) + backend.sum(cells, MapCellBarrier{with, at});
+               backend.sum(rows, MapRowSum{residual.data(), with.rowWeight, 0, with.huber, with.rowFactor}) + backend.sum(cells, MapCellBarrier{with, at});
     };
     // z = a V-cycle down the ladder for r (the first level alone: the dense inverse when small, else sweeps),
     // recorded each round once its rungs are prepared, replayed by every CG iteration.
@@ -607,19 +927,248 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     auto local = backend.template array<double>(entries), nextLocal = backend.template array<double>(entries);
     backend.each(entries, Fill{local.data(), 0.});
     shape.local = local.data();
-    for (; outcome.rounds < o.maxRounds && !(o.seconds > 0 && since(started) >= o.seconds); ++outcome.rounds) {
+    // Regions (MapRegionTrial and on): one exists where it or a region next to it has points; only levels with many
+    // of them solve them on their own (regionsFrom), between global rounds.
+    constexpr int64_t regionsFrom = 64;
+    constexpr int sweepsPerGlobal = 4;
+    MapRegions plan(in, slots);
+    const int64_t regions = plan.regions, existing = plan.existing;
+    auto& active = plan.active;
+    const auto& exists = plan.exists;
+    const bool useRegions = existing >= regionsFrom;
+    // Two-level Schwarz (o.coarse): the regions solve the fine part, the global steps only the part the rung
+    // o.coarse below represents (the level's gradient restricted there, solved by CG on its Galerkin system with
+    // the V-cycle below it, prolonged back); after every global step all regions are active again.
+    const bool schwarz = useRegions && o.coarse > 0 && ladder.size() > 1;
+    const size_t coarseAt = ladder.size() - 1 - std::min(size_t(o.coarse), ladder.size() - 1);
+    const auto activateAll = [&] { active = exists; };
+    std::vector<double> regionLambda(size_t(regions), lambdaLeast);
+    auto bentX = backend.template array<double>(entries), bentStep = backend.template array<double>(entries);
+    int passes = 0;
+    double levelEnergy = 0;  // at the last global round
+    // Back to every entry solved.
+    const auto setGlobal = [&] {
+        if (!rung.regional) return;
+        rung.regional = false;
+        rung.free = count;
+        backend.each(entries, MapMark{slots, rung.mark.data()});
+    };
+    // One pass: the active regions of one colour, each its own step (length, verdict, damping).
+    const auto regionPass = [&](int colour) {
+        std::vector<int64_t> chosen;
+        for (int64_t q = 0; q < regions; ++q) if (active[size_t(q)] && exists[size_t(q)] && plan.colour(q) == colour) chosen.push_back(q);
+        if (chosen.empty()) return;
+        const auto began = Clock::now();
+        std::vector<Index> list, entryRegion, entryStart{0}, cellList, cellStart{0}, touchedList, chunkList;
+        for (size_t q = 0; q < chosen.size(); ++q) {
+            const size_t region = size_t(chosen[q]);
+            for (int64_t c = 0; c < 3; ++c)
+                for (Index i = plan.nodes.start[region]; i < plan.nodes.start[region + 1]; ++i) {
+                    list.push_back(Index(c * slots + plan.nodes.items[size_t(i)]));
+                    entryRegion.push_back(Index(q));
+                }
+            entryStart.push_back(Index(list.size()));
+            cellList.insert(cellList.end(), plan.cells.items.begin() + plan.cells.start[region], plan.cells.items.begin() + plan.cells.start[region + 1]);
+            cellStart.push_back(Index(cellList.size()));
+            touchedList.insert(touchedList.end(), plan.touched.items.begin() + plan.touched.start[region], plan.touched.items.begin() + plan.touched.start[region + 1]);
+        }
+        for (const Index c : cellList)
+            for (Index chunk = in.cellChunk[size_t(c)]; chunk < in.cellChunk[size_t(c) + 1]; ++chunk) chunkList.push_back(chunk);
+        const int64_t chosenCount = int64_t(chosen.size()), listed = int64_t(list.size()), listedCells = int64_t(cellList.size()),
+                      listedChunks = int64_t(chunkList.size());
+        rung.region = backend.upload(list); rung.regionCells = backend.upload(cellList); rung.regionTouched = backend.upload(touchedList);
+        rung.listedCells = listedCells; rung.listedTouched = int64_t(touchedList.size());
+        const auto onEntry = backend.upload(entryRegion), entryFrom = backend.upload(entryStart), cellFrom = backend.upload(cellStart),
+                   chunkOf = backend.upload(chunkList);
+        std::vector<double> lambdas(chosen.size());
+        for (size_t q = 0; q < chosen.size(); ++q) lambdas[q] = regionLambda[size_t(chosen[q])];
+        const auto lambdaOf = backend.upload(lambdas);
+        auto least = backend.template array<double>(chosenCount), good = backend.template array<double>(chosenCount),
+             bad = backend.template array<double>(chosenCount), t = backend.template array<double>(chosenCount),
+             sums = backend.template array<double>(4 * chosenCount), verdict = backend.template array<double>(2 * chosenCount),
+             keptOf = backend.template array<double>(listedCells), cellNow = backend.template array<double>(listedCells),
+             cellNext = backend.template array<double>(listedCells), parts = backend.template array<double>(regionParts * chosenCount),
+             cgState = backend.template array<double>(5 * chosenCount);
+        // Every other entry fixed: its mark off, and nothing in the vectors the system is applied to there.
+        backend.each(entries, MapMarkClear{rung.mark.data()});
+        backend.each(listed, Listed<MapMarkSet>{rung.region.data(), MapMarkSet{rung.mark.data()}});
+        for (auto* v : {&p, &step}) backend.each(entries, Fill{v->data(), 0.});
+        rung.regional = true;
+        rung.free = listed;
+        if (rung.entryLambda.size() != size_t(entries)) rung.entryLambda = backend.template array<double>(entries);
+        backend.each(listed, MapRegionLambda{rung.region.data(), onEntry.data(), lambdaOf.data(), rung.entryLambda.data()});
+        // The rows and cells of the listed cells only.
+        backend.each(listedChunks, MapChunkRows{MapRows{shape, x.data(), residual.data(), coefficients.data()}, chunkStart.data(), chunkOf.data()});
+        backend.each(listedChunks * mapPacked, ListedBlocks<MapChunkSum>{chunkOf.data(), mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()}});
+        backend.each(listedCells * mapPacked, ListedBlocks<MapCellSum>{rung.regionCells.data(), mapPacked, MapCellSum{cellChunk.data(), partial.data(), packed.data()}});
+        backend.each(listedCells, Listed<MapCellAssemble>{rung.regionCells.data(), MapCellAssemble{shape, x.data(), packed.data(), rung.matrix.data(), rung.right.data()}});
+        rung.lambda = lambdaLeast;  // (damped: each entry by its region's, entryLambda)
+        prepareMapRung(backend, rung, start.data(), b.data(), false);
+        const bool damped = rung.damped;
+        rung.damped = false;
+        apply(x.data(), ap.data());
+        rung.damped = damped;
+        backend.each(listed, on(Difference{b.data(), ap.data(), r.data()}));
+        backend.each(listed, on(Copy{r.data(), b.data()}));
+        const double setupSeconds = since(began);
+        const auto solving = Clock::now();
+        // Conjugate gradients per region (MapRegionPartDot and on), one recorded iteration replayed; the host looks
+        // every `between` iterations whether a region goes on.
+        double* z = rung.sol.data();
+        const auto partDot = [&](const double* a, const double* c) {
+            backend.each(regionParts * chosenCount, MapRegionPartDot{entryFrom.data(), rung.region.data(), a, c, parts.data()});
+        };
+        backend.each(listed, on(Multiply{rung.inverse.data(), r.data(), z}));
+        backend.each(listed, on(Copy{z, p.data()}));
+        partDot(r.data(), z);
+        backend.each(chosenCount, MapRegionCgStart{parts.data(), cgState.data()});
+        typename B::Recorded iteration;
+        backend.record(iteration, [&] {
+            apply(p.data(), ap.data());
+            partDot(p.data(), ap.data());
+            backend.each(chosenCount, MapRegionAlpha{parts.data(), cgState.data()});
+            backend.each(listed, MapRegionUpdate{rung.region.data(), onEntry.data(), cgState.data(), p.data(), ap.data(), rung.inverse.data(), step.data(),
+                                                 r.data(), z});
+            partDot(r.data(), z);
+            backend.each(chosenCount, MapRegionBeta{parts.data(), o.tolerance, cgState.data()});
+            backend.each(listed, MapRegionDirection{rung.region.data(), onEntry.data(), cgState.data(), z, p.data()});
+        });
+        constexpr int between = 8;
+        int iterations = 0;
+        int64_t unsolved = chosenCount;
+        std::vector<double> stateHost;
+        while (iterations < o.iterations && unsolved > 0) {
+            for (int k = 0; k < between; ++k) backend.replay(iteration);
+            iterations += between;
+            backend.download(cgState, stateHost);
+            unsolved = 0;
+            for (int64_t q = 0; q < chosenCount; ++q) unsolved += stateHost[size_t(5 * q + 4)] > 0;
+        }
+        const double cgSeconds = since(solving);
+        outcome.iterations += iterations;
+        ++passes;
+        const auto checking = Clock::now();
+        rung.damped = false;
+        apply(step.data(), ap.data());
+        rung.damped = damped;
+        backend.each(listed, on(MapCurve{near, rung.bend, slots, 0., x.data(), bentX.data()}));
+        backend.each(listed, on(MapCurve{near, rung.bend, slots, 0., step.data(), bentStep.data()}));
+        const auto tryLengths = [&] {
+            backend.each(listed, MapRegionTrial{rung.region.data(), onEntry.data(), x.data(), step.data(), t.data(), trial.data()});
+            backend.each(listedCells, MapListedKept{MapCellKept{shape, x.data(), trial.data()}, rung.regionCells.data(), keptOf.data()});
+            backend.each(chosenCount, MapRegionLeast{cellFrom.data(), keptOf.data(), least.data()});
+        };
+        // The full step; the cells it takes too near the floor get their local damping raised.
+        backend.each(entries, Copy{x.data(), trial.data()});
+        backend.each(chosenCount, Fill{t.data(), 1.});
+        tryLengths();
+        backend.each(listed, on(MapLocalDecay{local.data(), nextLocal.data(), lambdaLeast}));
+        eachCell(backend, rung, MapLocalRaise{MapCellKept{shape, x.data(), trial.data()}, keep, local.data(), nextLocal.data()});
+        backend.each(listed, on(Copy{nextLocal.data(), local.data()}));
+        backend.each(chosenCount, MapRegionBisectStart{least.data(), keep, good.data(), bad.data(), t.data()});
+        for (int k = 0; k < 12; ++k) {
+            tryLengths();
+            backend.each(chosenCount, MapRegionBisect{least.data(), keep, good.data(), bad.data(), t.data()});
+        }
+        backend.each(chosenCount, MapRegionLength{good.data(), t.data()});
+        backend.each(listed, MapRegionTrial{rung.region.data(), onEntry.data(), x.data(), step.data(), t.data(), trial.data()});
+        backend.each(listedCells, MapListedEnergy{shape, x.data(), chunkStart.data(), cellChunk.data(), residual.data(), rung.regionCells.data(), cellNow.data()});
+        backend.each(listedCells, MapListedEnergy{shape, trial.data(), chunkStart.data(), cellChunk.data(), residual.data(), rung.regionCells.data(), cellNext.data()});
+        backend.each(chosenCount, MapRegionSums{entryFrom.data(), rung.region.data(), cellFrom.data(), cellNow.data(), cellNext.data(), x.data(), step.data(),
+                                                start.data(), b.data(), ap.data(), bentX.data(), bentStep.data(), o.anchor, t.data(), sums.data()});
+        backend.each(chosenCount, MapRegionJudge{sums.data(), t.data(), verdict.data()});
+        backend.each(listed, MapRegionTake{rung.region.data(), onEntry.data(), verdict.data(), trial.data(), x.data()});
+        std::vector<double> sumsHost, lengthsHost, verdictHost;
+        backend.download(sums, sumsHost); backend.download(t, lengthsHost); backend.download(verdict, verdictHost);
+        // Per region: its damping as lambda's, done when its full step's predicted drop is below its share of what
+        // ends the level (`converge` of the level's energy over the regions); a region that moved by more wakes its
+        // neighbours.
+        const double enough = o.converge * std::abs(levelEnergy) / double(existing);
+        int64_t taken = 0, settled = 0;
+        double drop = 0, lengthSum = 0;
+        for (size_t q = 0; q < chosen.size(); ++q) {
+            const size_t region = size_t(chosen[q]);
+            const bool ok = verdictHost[2 * q] > 0;
+            const double ratio = verdictHost[2 * q + 1], full = sumsHost[4 * q + 2] - .5 * sumsHost[4 * q + 3];
+            double& own = regionLambda[region];
+            if (ok) {
+                ++taken; drop -= sumsHost[4 * q]; lengthSum += lengthsHost[q];
+                if (ratio > .75) own = std::max(lambdaLeast, own / 3);
+                else if (ratio < .25) own = 4 * own;
+                if (-sumsHost[4 * q] > enough) plan.wake(int64_t(region));
+            } else
+                own = 4 * own;
+            const bool done = (ok && full < enough) || own > lambdaMost;
+            active[region] = !done;
+            settled += done;
+        }
+        const double checkSeconds = since(checking);
+        int64_t stillActive = 0;
+        for (int64_t q = 0; q < regions; ++q) stillActive += active[size_t(q)] && exists[size_t(q)];
+        if (o.progress)
+            o.progress(level + ", pass " + std::to_string(passes) + " (colour " + std::to_string(colour) + "): " + std::to_string(chosenCount) + " regions, " +
+                       std::to_string(listed / 3) + " nodes; setup " + fixed(setupSeconds, 3) + " s, CG " + fixed(cgSeconds, 3) + " s (" +
+                       std::to_string(iterations) + " iterations, " + std::to_string(unsolved) + " regions unsolved), check " + fixed(checkSeconds, 3) + " s; " + std::to_string(taken) +
+                       " taken (mean length " + fixed(taken ? lengthSum / double(taken) : 0., 3) + "), " + std::to_string(settled) + " settled, energy drop " +
+                       fixed(drop, 5) + "; " + std::to_string(stillActive) + " of " + std::to_string(existing) + " regions active");
+        setGlobal();
+    };
+    const auto timeUp = [&] { return o.seconds > 0 && since(started) >= o.seconds; };
+    const auto anyActive = [&] { for (int64_t q = 0; q < regions; ++q) if (active[size_t(q)] && exists[size_t(q)]) return true; return false; };
+    // The Schwarz global step (schwarz): r, the level's right-hand side, restricted down to rung coarseAt (each
+    // rung's rhs - applied, applied zero), CG there for its system (cr: its right-hand side, then residual), the
+    // solution prolonged back up into step.
+    typename B::Recorded coarseCycle;
+    auto& low = *ladder[coarseAt];
+    const int64_t lowEntries = 3 * low.slots;
+    typename B::template Array<double> cr, cp, cap, cstep;
+    if (schwarz) for (auto* column : {&cr, &cp, &cap, &cstep}) *column = backend.template array<double>(lowEntries);
+    const auto coarseStep = [&] {
+        backend.each(count, on(Copy{r.data(), rung.rhs.data()}));
+        for (size_t k = ladder.size() - 1; k > coarseAt; --k) {
+            backend.each(3 * ladder[k]->slots, Fill{ladder[k]->applied.data(), 0.});
+            restrictRung(backend, *ladder[k], *ladder[k - 1]);
+        }
+        backend.each(lowEntries, Copy{low.rhs.data(), cr.data()});
+        backend.record(coarseCycle, [&] {
+            backend.each(low.free, low.on(Copy{cr.data(), low.rhs.data()}));
+            correct(backend, ladder, coarseAt, true);
+        });
+        const auto cg = conjugateGradients(backend, low.free, [&](auto f) { return low.on(f); },
+                                           [&](const double* from, double* to) { applyRung(backend, low, from, to, true); },
+                                           [&] { backend.replay(coarseCycle); }, cr.data(), low.sol.data(), cp.data(), cap.data(), cstep.data(),
+                                           o.iterations, o.tolerance, [](int, double) {});
+        backend.each(lowEntries, Copy{cstep.data(), low.sol.data()});
+        for (size_t k = coarseAt + 1; k < ladder.size(); ++k) {
+            backend.each(3 * ladder[k]->slots, Fill{ladder[k]->sol.data(), 0.});
+            prolongRung(backend, *ladder[k], *ladder[k - 1]);
+        }
+        backend.each(count, on(Copy{rung.sol.data(), step.data()}));
+        return cg;
+    };
+    // A global round: every entry; false to go on.
+    const auto globalRound = [&]() -> bool {
+        setGlobal();
         auto stage = Clock::now();
+        // With Huber's loss the rows keep the weight they have in least squares together: each round (and the region
+        // passes after it) divides it by the rows' mean weight in the reweighted system at x, so the curvature,
+        // anchor and barrier keep their part against the data however many points are beyond the threshold.
+        if (o.huber > 0) {
+            backend.each(rows, MapRows{shape, x.data(), residual.data(), nullptr});
+            shape.rowWeight = o.rowWeight * double(rows) / backend.sum(rows, MapRowSum{residual.data(), 0., 3, o.huber});
+        }
         backend.each(rows, MapRows{shape, x.data(), residual.data(), coefficients.data()});
         backend.each(chunks * mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()});
         backend.each(cells * mapPacked, MapCellSum{cellChunk.data(), partial.data(), packed.data()});
         backend.each(cells, MapCellAssemble{shape, x.data(), packed.data(), rung.matrix.data(), rung.right.data()});
         rung.lambda = lambda;
-        prepareMapRung(backend, rung, start.data(), b.data());
+        prepareMapRung(backend, rung, start.data(), b.data(), !schwarz);
         project();
-        backend.record(vcycle, [&] {
-            backend.each(count, on(Copy{r.data(), rung.rhs.data()}));
-            correct(backend, ladder, ladder.size() - 1, true);
-        });
+        if (!schwarz)
+            backend.record(vcycle, [&] {
+                backend.each(count, on(Copy{r.data(), rung.rhs.data()}));
+                correct(backend, ladder, ladder.size() - 1, true);
+            });
         // Minus the energy's gradient, undamped, into r and b.
         const bool damped = rung.damped;
         rung.damped = false;
@@ -630,21 +1179,34 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         backend.sum(count, on(Dot{b.data(), b.data()}));
         const double setupSeconds = since(stage);
         stage = Clock::now();
-        const auto cg = conjugateGradients(backend, count, on, apply, precondition, r.data(), rung.sol.data(), p.data(), ap.data(), step.data(),
-                                           o.iterations, o.tolerance, [](int, double) {});
+        const auto cg = schwarz ? coarseStep() : conjugateGradients(backend, count, on, apply, precondition, r.data(), rung.sol.data(), p.data(),
+                                                                    ap.data(), step.data(), o.iterations, o.tolerance, [](int, double) {});
         const double cgSeconds = since(stage);
+        const double largest = (schwarz ? *ladder[coarseAt] : rung).largest;
         outcome.iterations += cg.iterations;
-        if (!cg.started) { outcome.converged = true; break; }
+        if (!cg.started) { outcome.converged = true; return true; }
         const bool solved = cg.residual <= o.tolerance;
         outcome.unsolved += !solved;
         // The model's predicted drop along the step at length t: t descent - t^2 step . H step / 2, H undamped.
-        const double descent = backend.sum(count, on(Dot{b.data(), step.data()}));
+        double descent = backend.sum(count, on(Dot{b.data(), step.data()}));
         rung.damped = false;
         apply(step.data(), ap.data());
         rung.damped = damped;
-        const double curvature = backend.sum(count, on(Dot{step.data(), ap.data()}));
+        double curvature = backend.sum(count, on(Dot{step.data(), ap.data()}));
+        // The coarse rung's system is the level's only in part (its bending and anchor its own): its step shortened
+        // to the model's least along it where that is nearer.
+        if (schwarz && descent > 0 && curvature > descent) {
+            const double s = descent / curvature;
+            backend.each(count, on(Combine{step.data(), s - 1, step.data(), step.data()}));
+            descent *= s; curvature *= s * s;
+        }
         const auto predict = [&](double t) { return t * descent - .5 * t * t * curvature; };
-        if (!(predict(1.) > 0)) { outcome.converged = true; break; }
+        if (!(predict(1.) > 0)) {
+            levelEnergy = energy(x.data(), shape);
+            if (o.progress) o.progress(level + ", round " + std::to_string(outcome.rounds + 1) + ": no descent (" + fixed(descent, 6) + ")");
+            outcome.converged = true;
+            return true;
+        }
         stage = Clock::now();
         const double now = energy(x.data(), shape);
         const auto kept = [&](double t) {
@@ -671,6 +1233,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
             ratio = (now - next) / predicted;
         }
         const bool taken = length > 0 && ratio > 1e-4;
+        levelEnergy = taken ? next : now;
         const double searchSeconds = since(stage);
         const double usedLambda = lambda;
         if (taken) {
@@ -690,16 +1253,63 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
                 fit = "; " + fixed(100. * within, 2) + " % of the points within half a winding of their sheet, mean |residual| " + fixed(mean, 3) + " windings";
             }
             o.progress(level + ", round " + std::to_string(outcome.rounds + 1) + " (floor " + fixed(shape.floor, 4) + ", damping " + fixed(usedLambda, 4) +
-                       "): setup " + fixed(setupSeconds, 3) + " s, CG " + fixed(cgSeconds, 3) + " s (" + std::to_string(cg.iterations) +
-                       " iterations, largest eigenvalue over the diagonal " + fixed(rung.largest / 1.2, 1) + ", residual " + fixed(cg.residual, 5) + (solved ? "" : ", NOT SOLVED") + "), check " + fixed(searchSeconds, 3) +
+                       "): setup " + fixed(setupSeconds, 3) + " s, CG " +
+                       (schwarz ? "on the " + std::to_string(int64_t(ladder[coarseAt]->lattice.cell)) + "-voxel rung " : std::string()) +
+                       fixed(cgSeconds, 3) + " s (" + std::to_string(cg.iterations) +
+                       " iterations, largest eigenvalue over the diagonal " + fixed(largest / 1.2, 1) + ", residual " + fixed(cg.residual, 5) + (solved ? "" : ", NOT SOLVED") + "), check " + fixed(searchSeconds, 3) +
                        " s; " + (taken ? "taken" : "REFUSED") + " at length " + fixed(length, 4) + " (actual / predicted drop " + fixed(ratio, 3) +
                        "); energy " + fixed(now, 4) + " -> " + fixed(next, 4) + " (predicted drop " + fixed(predicted, 5) + "), least determinant bound " +
                        fixed(outcome.leastDet, 4) + ", " + std::to_string(blocked) + " cells blocking a full step" + fit);
         }
-        if (lambda > lambdaMost) break;
+        if (lambda > lambdaMost) return true;
         // (the full step's predicted drop: a step shortened for a few cells at the floor still measures the rest)
-        if (taken && predict(1.) < o.converge * std::abs(now)) { outcome.converged = true; ++outcome.rounds; break; }
+        if (taken && predict(1.) < o.converge * std::abs(now)) { outcome.converged = true; return true; }
+        return false;
+    };
+    // Global rounds; between them, while regions are active, sweeps of region passes (sweepsPerGlobal at most).
+    // Only a global round ends the level; when no region is left active it measures whether the level is done.
+    // With schwarz the global step measures the coarse part only, and the total energy keeps falling (bending,
+    // barrier) long after the points stop moving: the level is converged when the points' part of the energy fell
+    // by less than stallDrop of it over the last stallCycles cycles (a cycle: the global step and the sweeps before it).
+    constexpr int stallCycles = 5;
+    constexpr double stallDrop = .005;
+    std::vector<double> dataEnergy;
+    typename B::template Array<double> rowFactor;
+    std::vector<double> residualHost, factorHost;
+    while (outcome.rounds < o.maxRounds && !timeUp()) {
+        if (o.reweigh) {
+            backend.each(rows, MapRows{shape, x.data(), residual.data(), nullptr});
+            backend.download(residual, residualHost);
+            o.reweigh(residualHost, factorHost);
+            rowFactor = backend.upload(factorHost);
+            shape.rowFactor = rowFactor.data();
+        }
+        const bool stop = globalRound();
+        ++outcome.rounds;
+        if (stop) {
+            if (!schwarz || !outcome.converged) break;
+            outcome.converged = false;
+        }
+        if (schwarz) {
+            backend.each(rows, MapRows{shape, x.data(), residual.data(), nullptr});
+            dataEnergy.push_back(backend.sum(rows, MapRowSum{residual.data(), shape.rowWeight, 0, shape.huber, shape.rowFactor}));
+            const size_t k = dataEnergy.size() - 1;
+            const bool stalled = k >= size_t(stallCycles) && dataEnergy[k - stallCycles] - dataEnergy[k] < stallDrop * dataEnergy[k];
+            if (o.progress)
+                o.progress(level + ", cycle " + std::to_string(outcome.rounds) + ": the points' energy " + fixed(dataEnergy[k], 5) +
+                           (k >= size_t(stallCycles) ? ", " + fixed(100. * (dataEnergy[k - stallCycles] - dataEnergy[k]) / dataEnergy[k], 3) +
+                                                           " % lower than " + std::to_string(stallCycles) + " cycles ago" : std::string()));
+            if (stalled) { outcome.converged = true; break; }
+        }
+        if (!useRegions) continue;
+        for (int sweep = 0; sweep < sweepsPerGlobal && anyActive() && !timeUp(); ++sweep)
+            for (int colour = 0; colour < 8 && !timeUp(); ++colour) regionPass(colour);
+        if (!anyActive() || schwarz) activateAll();
     }
+    setGlobal();
+    outcome.energy = energy(x.data(), shape);
+    outcome.leastDet = backend.least(cells, MapCellLeast{shape, x.data()});
+    outcome.passes = passes;
     backend.download(x, values);
     outcome.solveSeconds = since(solving);
     return outcome;

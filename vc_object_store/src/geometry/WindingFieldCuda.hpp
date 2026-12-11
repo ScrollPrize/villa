@@ -2,7 +2,6 @@
 // The winding field levels (geometry/WindingFieldKernels.hpp) solved, and a surface fitted to a field
 // (geometry/WindingSurfaceFitKernels.hpp), on a CUDA device.
 #include "geometry/WindingSurfaceFitKernels.hpp"
-#include "geometry/WindingMapKernels.hpp"
 
 namespace vc::geometry::winding_field {
 
@@ -17,16 +16,6 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
 
 // The levels of the winding map (geometry/WindingMapKernels.hpp) on `device`, coarsest first, each on the ladder of
 // those before it.
-class MapLevelsCuda {
-public:
-    explicit MapLevelsCuda(int device);
-    ~MapLevelsCuda();
-    MapOutcome solve(const MapLevelInput& input, const MapSolveOptions& options, std::vector<double>& values);
-private:
-    struct State;
-    std::unique_ptr<State> state_;
-};
-
 // fitSurface (geometry/WindingSurfaceFitKernels.hpp) on `device`.
 SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz, int device);
 
