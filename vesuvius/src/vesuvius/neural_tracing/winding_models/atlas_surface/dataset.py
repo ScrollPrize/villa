@@ -367,14 +367,12 @@ def _merge_overlapping_patches_quads(
     dist_thresh: float = 1.5,
     min_normal_cos: float = 0.80,
     min_overlap_area_vx2: float = 64.0,
-    min_overlap_frac: float = 0.25,
+    min_overlap_frac: float = 0.15,
 ) -> list[int]:
     """Union-find merging physically overlapping patches into physical sheet IDs.
 
-    Measures exact point-to-triangle distance across continuous quad triangles with local
-    normal compatibility (`|n_a . n_b| >= min_normal_cos`) and meaningful area overlap, making
-    merging invariant to mesh grid shifts and remeshing. Never merges components that carry
-    contradictory certified wrap IDs (`wid >= 0`).
+    Require reciprocal contact over a meaningful fraction of the smaller
+    patch. A narrow contact strip alone is insufficient to transfer an ID.
     """
     n = len(patch_quads_list)
     if n <= 1:
@@ -432,6 +430,20 @@ def _merge_overlapping_patches_quads(
 
     dist_t = float(dist_thresh)
     cos_t = float(min_normal_cos)
+
+    def _matched_area(src, dst):
+        # Sample across the mesh rather than repeatedly hitting one column of a regular grid.
+        count = len(src["centroids"])
+        sample = np.linspace(0, count - 1, min(count, 1024), dtype=np.intp)
+        distances, _, normals, _ = _query_exact_quads_chunked(
+            src["centroids"][sample], dst["quads"], dst["tri1_n"], dst["tri2_n"],
+            dst["is_int"], dst["radii"], dst["tree"], k=QUAD_KNN,
+            dist_upper=dist_t + dst["r_max"] + 1e-4,
+        )
+        matched = (distances <= dist_t) & (np.abs(_dot3(src["q_nrm"][sample], normals)) >= cos_t)
+        areas = src["areas"][sample]
+        return src["total_area"] * float(areas[matched].sum()) / max(float(areas.sum()), 1e-6)
+
     for i in range(n):
         gi = geom[i]
         if gi["tree"] is None:
@@ -452,32 +464,9 @@ def _merge_overlapping_patches_quads(
             ).any():
                 continue
 
-            small_g, big_g = (gi, gj) if gi["quads"].shape[0] <= gj["quads"].shape[0] else (gj, gi)
-            n_sq = small_g["quads"].shape[0]
-            stride = max(1, n_sq // 512)
-            q_pts = small_g["centroids"][::stride]
-            q_nrm = small_g["q_nrm"][::stride]
-            q_areas = small_g["areas"][::stride]
-            d_m, _, n_m, _ = _query_exact_quads_chunked(
-                q_pts,
-                big_g["quads"],
-                big_g["tri1_n"],
-                big_g["tri2_n"],
-                big_g["is_int"],
-                big_g["radii"],
-                big_g["tree"],
-                k=min(8, big_g["quads"].shape[0]),
-                dist_upper=dist_t + big_g["r_max"] + 1e-4,
-            )
-            matched = (d_m <= dist_t) & (np.abs(_dot3(q_nrm, n_m)) >= cos_t)
-            if not matched.any():
-                continue
-            sampled_total_area = float(q_areas.sum())
-            scale = small_g["total_area"] / max(sampled_total_area, 1e-6)
-            matched_area = float(q_areas[matched].sum()) * scale
             min_area = min(gi["total_area"], gj["total_area"])
-            req_area = min(float(min_overlap_area_vx2), float(min_overlap_frac) * min_area)
-            if matched_area >= max(req_area, 1e-3):
+            req_area = max(float(min_overlap_area_vx2), float(min_overlap_frac) * min_area)
+            if _matched_area(gi, gj) >= req_area and _matched_area(gj, gi) >= req_area:
                 root[ri] = rj
                 comp_wids[rj] |= comp_wids[ri]
 
@@ -865,6 +854,7 @@ def build_v9_crop_targets(
     code[in_sep] = 2
     if ambiguous_overlap.any():
         code[ambiguous_overlap] = 0
+        normal_int8[:, ambiguous_overlap] = 0
 
     # 4) Unified uncapped exact float32 area-weighted sheet point cloud (N_pts = 256 per sheet)
     pts_list: list[np.ndarray] = []

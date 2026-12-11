@@ -1026,6 +1026,14 @@ def test_audit_overlap_merge_and_zero_ct_precedence():
     assert int(out_conf["code"][16, 24, 24]) == 0
     assert int(out_conf["code"][17, 24, 24]) == 0
 
+    assert not out_conf["target_normal"][:, 16:18, 24, 24].any()
+
+    # A 1.4 vx contact at one edge cannot propagate a winding ID.
+    qa = p_fine["quads_zyx"]
+    qb = qa.copy()
+    qb[..., 0] += np.clip(1.4 + (qb[..., 1] - 6.) * 0.5, 1.4, 10.)
+    assert len(set(_merge_overlapping_patches_quads([qa, qb], patch_wrap_ids=[0, -1]))) == 2
+
     # Transitive join guard: A(wid=0) -- B(wid=-1) -- C(wid=1) must not merge A and C
     p_mid = _make_plane_patch_record(16.5, 4.0, 40.0, 4.0, 40.0, step=4.0, wrap_id=-1)
     sids_trans = _merge_overlapping_patches_quads(
@@ -1116,6 +1124,13 @@ def test_audit_a3_curved_fold_and_fractional_phase_lock():
     assert abs(dist_120 - R * math.sqrt(3.0)) < 0.2
     assert is_tan_120 is True
 
+    # An obtuse hairpin with parallel unoriented normals has only tip support.
+    a = torch.linspace(-0.08, 0., 32)
+    b = math.radians(160) - a
+    na = torch.stack([torch.zeros_like(a), a.sin(), a.cos()], dim=1)
+    nb = torch.stack([torch.zeros_like(b), b.sin(), b.cos()], dim=1)
+    assert midpoint_normal_a3_test(R * na, na, R * nb, nb)[0]
+
     # 90-deg bend (|dot_ab| == 0 <= 0.3) -> must also be unconstrained (is_tan == True)
     pts_90 = torch.stack([torch.zeros(32), torch.linspace(10.0, 20.0, 32), torch.zeros(32)], dim=-1)
     nrm_90 = torch.tensor([[0.0, 0.0, 1.0]]).expand(32, 3)
@@ -1143,7 +1158,11 @@ def test_audit_a3_curved_fold_and_fractional_phase_lock():
     phi_10 = ((z_phys - 15.5) * (1.0 / 16.0)).clone().detach().requires_grad_(True)
     l_14, _ = phase_gt_loss(phi_14, phi_24, pts, nrms, val, cidx, wid, coord_shape=(side, side, side))
     l_10, _ = phase_gt_loss(phi_10, phi_24, pts, nrms, val, cidx, wid, coord_shape=(side, side, side))
-    assert float(l_14.item()) > 0.10
+    # Each sheet lies 0.2 turns from the shared fractional phase.
+    assert l_14.item() == pytest.approx(0.25 * (0.2 - 0.05), abs=1e-5)
+    l_14.backward()
+    assert phi_14.grad[0, 0, 15].sum() > 0
+    assert phi_14.grad[0, 0, 7].sum() < 0
     assert float(l_10.item()) < 1e-4
 
     # Gap 0.4 < 1.0 must push sheets APART (never collapse toward 0!)
@@ -1217,11 +1236,115 @@ def test_audit_extraction_aware_checkpoint_score():
     assert s_good < s_over
     assert s_good < s_bias
 
+    m_flat, _ = _eval_and_score(band_good, torch.zeros_like(phi_good))
+    assert m_flat["extract_recall"] == 0
+    assert m_flat["extract_miss_rate"] == 1
+    assert m_flat["masked_cert_err"] == 12
+    assert m_good["masked_cert_err"] < 0.01
+    assert m_empty["masked_cert_err"] == 12
+    assert m_empty["err_true_cert"] < 0.01
+    assert m_good["fine_gain_vx"] == pytest.approx(0., abs=1e-6)
+
+    # No predicted band leaves the offset unchanged. Medians -0.4 and +0.4
+    # round to the same level although their difference rounds to one.
+    m_collision, _ = _eval_and_score(band_empty, 0.8 * phi_good + 0.4)
+    assert m_collision["wrap_count_exact_acc"] == 0
+    assert m_collision["gt_k_coll_rate"] == 1
+
+    # Reverse the order on a small part of the first sheet, preserving both medians.
+    reversed_patch = phi_good.clone()
+    reversed_patch[:, 6:10, :, :10] += 2
+    m_local, _ = _eval_and_score(band_good, reversed_patch)
+    assert m_local["wrap_count_exact_acc"] == 1
+    assert 0 < m_local["gt_order_viol"] < 0.5
+
+    # A correct fine correction on a flat coarse field recovers every hit.
+    m_recovered = evaluate_implicit_cube(
+        band_good, Q, phi_good, torch.zeros(1, 16, 16, 16), phi_good,
+        ct, code, tb, tn, pts, nrms, val, wid,
+    )
+    assert m_recovered["fine_gain_vx"] > 11.9
+    assert m_recovered["fine_recall_gain"] > 0.99
 
 
+def test_compressed_sheet_separation_weight():
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        band_and_orient_loss, supervised_band_positive,
+    )
+
+    logits = torch.zeros(1, 1, 1, 1, 3, requires_grad=True)
+    code = torch.tensor([1, 2, 2]).view(1, 1, 1, 3)
+    target = torch.tensor([255, 255, 0]).view_as(code)
+    assert supervised_band_positive(code, target).flatten().tolist() == [True, True, False]
+    band, _, _ = band_and_orient_loss(logits, torch.zeros(1, 5, 1, 1, 3), target, code,
+                                      torch.zeros(1, 3, 1, 1, 3))
+    band.backward()
+    torch.testing.assert_close(logits.grad.flatten(), torch.tensor([-1., -1., 10.]) / 24)
 
 
+def test_shared_fraction_and_localization_gradient():
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import phase_gt_loss
+
+    shape = (96, 16, 16)
+    pts = torch.zeros(2, 8, 3)
+    pts[:, :, 0] = torch.tensor([15.5, 79.5])[:, None]
+    pts[:, :, 1] = torch.arange(4., 12.)
+    pts[:, :, 2] = 8.
+    normals = torch.zeros_like(pts)
+    normals[..., 0] = 1.
+    valid = torch.ones((2, 8), dtype=torch.bool)
+    idx = torch.zeros(2, dtype=torch.long)
+    z = torch.arange(48.) * 2 + 0.5
+    phi = ((z - 15.5) * (3.4 / 64))[:, None, None].expand(48, 8, 8)[None, None].requires_grad_()
+    fine = torch.zeros_like(phi, requires_grad=True)
+    args = (phi + fine, phi[:, :, ::4, ::4, ::4], pts, normals, valid, idx)
+    # Too far apart for a pairwise hinge. Unknown sheets still share one phase.
+    loss, metrics = phase_gt_loss(*args, idx - 1, coord_shape=shape)
+    assert metrics["phase_case_b_bounds"] == 0
+    assert loss.item() == pytest.approx(0.0375, abs=1e-5)
+    # Certified fragments of one winding must agree, even with no other ID.
+    same, _ = phase_gt_loss(*args, idx, coord_shape=shape)
+    assert same > 1.5
+    ids = torch.tensor([0, 3])
+    base, _ = phase_gt_loss(*args, ids, coord_shape=shape)
+    loc, metrics = phase_gt_loss(*args, ids, coord_shape=shape, localization_weight=0.05, fine_residual=fine)
+    assert metrics["phase_localization_loss"] > 0
+    coarse_grad, fine_grad = torch.autograd.grad(loc - base, (phi, fine))
+    torch.testing.assert_close(coarse_grad, torch.zeros_like(phi), atol=1e-6, rtol=0)
+    assert fine_grad[0, 0, 15:,:,:].sum() > 0
 
 
+def test_ddp_weighted_means_with_uneven_supervision(monkeypatch):
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface import losses
+
+    monkeypatch.setattr(losses.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(losses.dist, "get_world_size", lambda: 2)
+    other = torch.tensor([[6., 0.], [3., 0.]])
+    monkeypatch.setattr(losses.dist, "all_reduce", lambda stats: stats.add_(other))
+    x = torch.tensor(4., requires_grad=True)
+    means = losses.ddp_weighted_means(torch.stack([x, x * 0]), torch.tensor([1., 0.]))
+    torch.testing.assert_close(means, torch.tensor([2.5, 0.]))
+    means.sum().backward()
+    assert x.grad.item() / 2 == pytest.approx(0.25)
 
 
+def test_selection_version_and_resume_guard(tmp_path):
+    import json
+    from vesuvius.neural_tracing.winding_models.atlas_surface import train
+
+    old = {"kind": "val", "step": 3000, "best_score": 3.408}
+    log = tmp_path / "log.jsonl"
+    log.write_text(json.dumps(old))
+    assert train._resume_selection(old) == (float("inf"), True)
+    assert not train._has_logged_val_step(log, 3000)
+    current = dict(old, selection_version=train.SELECTION_VERSION, best_score=12.)
+    log.write_text(json.dumps(current))
+    assert train._has_logged_val_step(log, 3000)
+    assert train._resume_selection(current) == (12., False)
+    with pytest.raises(FileNotFoundError):
+        train.load_v9_config(tmp_path / "missing.json")
+    with pytest.raises(FileNotFoundError):
+        train.load_v9_config(None, resume=str(tmp_path / "missing.pt"))

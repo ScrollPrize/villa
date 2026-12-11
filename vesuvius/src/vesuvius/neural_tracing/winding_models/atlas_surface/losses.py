@@ -1,25 +1,10 @@
-"""Clean 5-term scale-verified orthogonal loss and uncheatable validation metrics for AtlasV9Model.
-
-5 Orthogonal Loss Terms (all in exact physical 192^3 voxel units, zero circularity):
-  1. `l_band`     (w=1.5): Weighted BCE (`code=1: 1.0`, `code=2: 10.0`, `code=3: 0.15`, `code=0: 0.0`, `pos_weight=1.0`).
-  2. `l_orient`   (w=2.0): Exact O(3)-equivariant Frobenius MSE on traceless symmetric `Q = n n^T - I/3`.
-  3. `l_phase_gt` (w=2.0): Pure phase-space Huber (`beta=0.10`) on uncapped GT sheet clouds:
-       - Case A (>= 2 certified sheets): sheet-balanced 3-step no_grad() IRLS `(sigma, c)` on `phi_96`
-         + `0.25x` deep supervision on zero-centered `phi_24_c` (exact Envelope-Theorem zero DC grad).
-       - Case B (uncertified sheets): intra-sheet isophase Huber + curvature-exact midpoint-normal A3
-         physical bounds `1 <= |Delta phi| <= max(1.5, dist / 2.8)` strictly on `dist < 50 vx`.
-  4. `l_geom`: Physical 192^3 voxel-unit (`h = 2.0`) regularizers:
-       - `0.15 * l_d2` (`beta=0.01`, active step 0) + `0.02 * (delta_phi_48^2 + delta_phi_96^2)` (step 0)
-       - Ramped `0.5 * l_tan` (`beta=0.025`, eigenvector `n_96` weighted by `lam1 - lam2`)
-       - Ramped `0.3 * g_floor` (`mean(relu(1 - |grad_vx phi| / 0.035)^2)` on `band_96 > 0.45`)
-  5. `l_mv`       (w=0.5, ramped): Synchronized 1-pair/batch frozen `ema_model` independent-O_h + even-shift
-     consistency weighted by `interior_taper(ct_pair)` (zero weight within 16 vx of `ct_pair`'s faces).
-"""
+"""Surface, winding phase and multiview objectives and extraction diagnostics."""
 from __future__ import annotations
 
 import math
 
 import torch
+import torch.distributed as dist
 from torch.nn import functional as F
 
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
@@ -37,7 +22,21 @@ from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsa
 # ---------------------------------------------------------------------------
 
 
-def band_and_orient_loss(
+def supervised_band_positive(code: torch.Tensor, target_band: torch.Tensor) -> torch.Tensor:
+    return ((code == 1) | (code == 2)) & (target_band >= 128)
+
+
+def ddp_weighted_means(sums: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+    """Global weighted means with gradients scaled for DDP's rank averaging."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return sums / torch.where(counts > 0, counts, 1)
+    stats = torch.stack([sums.detach(), counts.detach()])
+    dist.all_reduce(stats)
+    # Each rank sees the same forward value, but only its local samples carry gradients.
+    return (stats[0] + (sums - sums.detach()) * dist.get_world_size()) / torch.where(stats[1] > 0, stats[1], 1)
+
+
+def band_and_orient_sums(
     band_logits: torch.Tensor,
     Q_pred: torch.Tensor,
     target_band: torch.Tensor,
@@ -47,14 +46,17 @@ def band_and_orient_loss(
     separation_weight: float = 10.0,
     background_weight: float = 0.15,
     band_pos_weight: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute `(l_band, l_orient, metrics)` in 100% `(z, y, x)` channel order."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Local numerators and weights. Compile only the dense voxel operations."""
     weights = torch.tensor(
         [0.0, 1.0, float(separation_weight), float(background_weight)],
         device=band_logits.device,
         dtype=torch.float32,
     )
-    w = weights[code.to(torch.int32)]
+    target = target_band.float() / 255.0
+    # Code 2 includes positive centers on compressed sheets. Emphasize the valley.
+    w = torch.where(code == 2, 1 + (separation_weight - 1) * (1 - target).square(),
+                    weights[code.to(torch.int32)])
     pw = (
         torch.tensor(float(band_pos_weight), device=band_logits.device, dtype=torch.float32)
         if float(band_pos_weight) != 1.0
@@ -62,11 +64,11 @@ def band_and_orient_loss(
     )
     bce = F.binary_cross_entropy_with_logits(
         band_logits[:, 0].float(),
-        target_band.float() / 255.0,
+        target,
         reduction="none",
         pos_weight=pw,
     )
-    l_band = (bce * w).sum() / w.sum().clamp_min(1.0)
+    band_sum = (bce * w).sum()
 
     # Convert CPU int8 target_normal (B, 3, Z, Y, X) -> exact rank-1 Q_gt on GPU (branchless, zero host sync!)
     tgt_n = target_normal_zyx.float() * (1.0 / 127.0)
@@ -81,8 +83,30 @@ def band_and_orient_loss(
         + (dq_zz + dq_yy).square()
         + 2.0 * (dq_zy.square() + dq_zx.square() + dq_yx.square())
     )
-    l_orient = (frob_sq * known_f).sum() / known_f.sum().clamp_min(1.0)
+    return (
+        torch.stack([band_sum, (frob_sq * known_f).sum()]),
+        torch.stack([w.sum(), known_f.sum()]),
+    )
 
+
+def band_and_orient_loss(
+    band_logits: torch.Tensor,
+    Q_pred: torch.Tensor,
+    target_band: torch.Tensor,
+    code: torch.Tensor,
+    target_normal_zyx: torch.Tensor,
+    *,
+    separation_weight: float = 10.0,
+    background_weight: float = 0.15,
+    band_pos_weight: float = 1.0,
+    sums_fn=band_and_orient_sums,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+    sums, counts = sums_fn(
+        band_logits, Q_pred, target_band, code, target_normal_zyx,
+        separation_weight=separation_weight, background_weight=background_weight,
+        band_pos_weight=band_pos_weight,
+    )
+    l_band, l_orient = ddp_weighted_means(sums, counts).unbind()
     return l_band, l_orient, {
         "band_loss": l_band.detach(),
         "orient_loss": l_orient.detach(),
@@ -90,7 +114,7 @@ def band_and_orient_loss(
 
 
 # ---------------------------------------------------------------------------
-# 3) Pure Phase-Space (sigma, c) GT Supervision (3-step no_grad() IRLS + A3 Case B)
+# 3) Pure Phase-Space (sigma, c) GT Supervision (Huber bisection + A3 Case B)
 # ---------------------------------------------------------------------------
 
 
@@ -151,20 +175,10 @@ def midpoint_normal_a3_test(
     min_parallel_cos: float = 0.75,
     k_pairs: int = 8,
 ) -> tuple[bool, float]:
-    """Curvature-exact midpoint-normal A3 tangential-fragment test over closest correspondences.
+    """Heuristic for unknown pairs. Require parallel, spatially supported contact.
 
-    On any circular arc with locally parallel normals, chord `p_b - p_a` is orthogonal to
-    `normalize(n_a + n_b)`, giving projection `0.000`. Non-parallel or obtuse-arc pairs
-    (`|n_a . n_b| < min_parallel_cos`) are treated as ambiguous and left unconstrained so a
-    curved or folded single sheet is never split by a lower-bound penalty.
-
-    Returns `(is_tangential_or_unconstrained, min_dist_vx)`:
-      - `min_dist_vx >= max_dist_vx` (50 vx): returns `(True, min_dist)` (unconstrained).
-      - `min_dist_vx < 2.0`: physical overlap -> returns `(True, min_dist)`.
-      - `median |n_a . n_b| < min_parallel_cos`: ambiguous fold/corner -> returns `(True, min_dist)`.
-      - Else sign-aligns `n_b` to `n_a`, computes `n_mid = normalize(n_a + n_b_aligned)` across
-        the closest local correspondences, and classifies as tangential same-wrap fragment if
-        `median |(p_b - p_a) . n_mid| < max(2.5, 0.12 * median_dist)`.
+    A closest pair confined to the tips of a fold is ambiguous, even if the
+    unoriented normals are parallel. Never use this test to override known IDs.
     """
     d_mat = torch.cdist(pts_a, pts_b)
     flat = d_mat.reshape(-1)
@@ -194,8 +208,45 @@ def midpoint_normal_a3_test(
     normal_sep = (vecs * n_mid).sum(dim=-1).abs()
     med_sep = float(normal_sep.median().item())
     med_dist = float(top_d.median().item())
-    is_tan = med_sep < max(2.5, 0.12 * med_dist)
-    return is_tan, min_dist
+    # Require support away from the closest tip on BOTH patches. A sign flip of
+    # either normal alone cannot distinguish a hairpin bend from two windings.
+    span_a = (pts_a[ia] - pts_a[ia[0]]).norm(dim=-1).max()
+    span_b = (pts_b[ib] - pts_b[ib[0]]).norm(dim=-1).max()
+    ambiguous = torch.minimum(span_a, span_b) < min(2.0, 0.04 * min_dist)
+    return med_sep < max(2.5, 0.12 * med_dist) or bool(ambiguous), min_dist
+
+
+def phase_refinement(delta48: torch.Tensor, delta96: torch.Tensor) -> torch.Tensor:
+    """Combined change to the centered 96³ phase from the two residual heads."""
+    correction = trilinear_upsample_3d(delta48, delta96.shape[2:]) + delta96
+    return correction - correction.mean(dim=(2, 3, 4), keepdim=True)
+
+
+def _fine_localization(
+    phi: torch.Tensor,
+    residual: torch.Tensor,
+    pts: torch.Tensor,
+    normals: torch.Tensor,
+    cube_idx: torch.Tensor,
+    shape: tuple[int, int, int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample final phase with gradients only through the two refinement heads.
+
+    Use the detached normal slope to convert small phase errors to voxels.
+    Ignore near-boundary probes and slopes that reverse across the surface.
+    """
+    with torch.no_grad():
+        shift = 2.0 * F.normalize(normals.float(), dim=-1)
+        probes = torch.cat((pts - shift, pts, pts + shift), dim=1)
+        sampled = sample_grouped_3d(phi, cube_idx, probes, coord_shape=shape)[..., 0]
+        left, center, right = sampled.chunk(3, dim=1)
+        slope = ((right - left).abs() / 4.0).clamp(0.03, 0.20)
+        lo = pts - shift.abs()
+        hi = pts + shift.abs()
+        inside = ((lo >= 0.5) & (hi <= pts.new_tensor(shape) - 1.5)).all(dim=-1)
+        reliable = inside & ((right - center) * (center - left) > 0)
+    correction = sample_grouped_3d(residual, cube_idx, pts, coord_shape=shape)[..., 0]
+    return center + (correction - correction.detach()), slope, reliable
 
 
 def phase_gt_loss(
@@ -210,21 +261,19 @@ def phase_gt_loss(
     coord_shape: tuple[int, int, int] = (192, 192, 192),
     beta: float = 0.10,
     deep_sup_weight: float = 0.25,
+    fine_residual: torch.Tensor | None = None,
+    localization_weight: float = 0.0,
+    fractional_weight: float = 0.25,
     min_wrap_thickness_vx: float = 2.8,
     max_uncert_pair_dist_vx: float = 50.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Pure phase-space GT supervision on uncapped exact float32 sheet clouds (no 1/|grad phi|, no sin^2)."""
+    """Sheet-balanced count, shared fractional phase and optional fine localization."""
     zero_g = phi_96.float().sum() * 0.0 + phi_24_c.float().sum() * 0.0
-    nan_t = phi_96.new_full((), float("nan"))
-    if sheet_pts_zyx.shape[0] == 0:
-        return zero_g, {
-            "phase_gt_loss": zero_g.detach(),
-            "phase_case_a_loss": nan_t,
-            "phase_case_a_mae": nan_t,
-            "phase_24_loss": nan_t,
-            "phase_case_b_iso": nan_t,
-            "phase_case_b_bounds": nan_t,
-        }
+    fine = None
+    if localization_weight > 0:
+        if fine_residual is None:
+            raise ValueError("fine_residual is required for localization")
+        fine = _fine_localization(phi_96, fine_residual, sheet_pts_zyx, sheet_normals, sheet_cube_idx, coord_shape)
 
     # Sparse exact sampling at 96^3 and 24^3 (align_corners=False, never materializes 192^3 phase!)
     p96_all = sample_grouped_3d(phi_96, sheet_cube_idx, sheet_pts_zyx, coord_shape=coord_shape)[..., 0]
@@ -233,6 +282,7 @@ def phase_gt_loss(
     b = int(phi_96.shape[0])
     case_a_losses, case_a_maes, p24_losses = [], [], []
     case_b_iso_losses, case_b_bound_losses = [], []
+    fractional_losses, localization_losses = [], []
 
     # One bulk CPU pull of tiny (M,) sheet metadata instead of ~40 per-sheet CUDA .item() syncs
     cidx_list = sheet_cube_idx.detach().cpu().tolist()
@@ -269,8 +319,8 @@ def phase_gt_loss(
                 cert_ids.append(si)
             all_sheets.append((si, wid >= 0, p96_s, pts_s, nrm_s))
 
-        # Case A requires >= 2 certified sheets with >= 2 distinct wrap_ids
-        has_case_a = len(set(cert_ks)) >= 2
+        # Repeated IDs still enforce equality when jitter removes other wraps.
+        has_case_a = len(cert_ks) >= 2
         if has_case_a:
             l_pos, c_pos = _eval_case_a_loss(cert_96, cert_ks, +1.0, beta=beta)
             l_neg, c_neg = _eval_case_a_loss(cert_96, cert_ks, -1.0, beta=beta)
@@ -288,13 +338,43 @@ def phase_gt_loss(
             l_24, _ = _eval_case_a_loss(cert_24, cert_ks, sigma, beta=beta)
             p24_losses.append(l_24)
 
-        # Case B: strictly uncertified sheets (or all sheets when cube has < 2 distinct certified wraps)
+        # All sheets share one fractional phase, even when >50 vx apart. With
+        # no certified anchor use the circular mean of sheet medians, abstaining
+        # on near-cancellation. Do not choose an integer independently per point.
+        with torch.no_grad():
+            if has_case_a:
+                offset = sigma * c_a
+                confidence = offset.new_ones(())
+            elif cert_96:
+                offset = cert_96[0].median()
+                confidence = offset.new_ones(())
+            else:
+                angles = 2 * math.pi * torch.stack([sh[2].median() for sh in all_sheets])
+                sin_m, cos_m = angles.sin().mean(), angles.cos().mean()
+                offset = torch.atan2(sin_m, cos_m) / (2 * math.pi)
+                confidence = (torch.hypot(sin_m, cos_m) >= 0.1).float()
+
         cert_set = set(cert_ids) if has_case_a else set()
-        for si, _is_c, p96_s, _pts_s, _nrm_s in all_sheets:
-            if si in cert_set:
-                continue
-            res = p96_s - p96_s.mean()
-            case_b_iso_losses.append(F.smooth_l1_loss(res, torch.zeros_like(res), beta=float(beta)))
+        iso, bounds, frac, loc = [], [], [], []
+        for si, is_cert, phase, _, _ in all_sheets:
+            if si not in cert_set:
+                res = phase - phase.mean()
+                iso.append(F.smooth_l1_loss(res, torch.zeros_like(res), beta=beta))
+            if not is_cert and len(all_sheets) > 1 and fractional_weight > 0:
+                target = offset + (phase.detach().median() - offset).round()
+                frac.append(confidence * F.smooth_l1_loss(phase, target.expand_as(phase), beta=beta))
+            if fine is not None:
+                values, slope, reliable = fine
+                vm = sheet_valid[si] & reliable[si]
+                # Certified points use the known gap. For uncertain sheets teach
+                # only intra-sheet shape, never a guessed number of windings.
+                if si in cert_set:
+                    target = sigma * (c_a + wid_list[si])
+                else:
+                    target = (values[si] * vm).sum() / vm.sum().clamp_min(1)
+                err = (values[si] - target) / slope[si]
+                costs = F.smooth_l1_loss(err, torch.zeros_like(err), beta=1.0, reduction="none")
+                loc.append((costs * vm).sum() / vm.sum().clamp_min(1))
 
         # Uncertified pairwise physical bounds: (cert, uncert) and (uncert, uncert) pairs with dist < 50 vx
         n_sh = len(all_sheets)
@@ -314,29 +394,31 @@ def phase_gt_loss(
                 hinge_lo = delta.new_zeros(()) if is_tan_or_far else F.relu(1.0 - abs_d)
                 max_wraps = max(1.5, min_dist / float(min_wrap_thickness_vx))
                 hinge_hi = F.relu(abs_d - max_wraps)
-                # C^1 collapse-proof fractional phase lock: zero for |Delta| <= 1.0 (never fights
-                # hinge_lo) and max slope 0.15*pi = 0.471 < 0.50 (never traps above max_wraps),
-                # driving non-tangential uncertified and cert-uncert gaps to exact integers.
-                frac_pen = (
-                    delta.new_zeros(())
-                    if is_tan_or_far
-                    else torch.where(abs_d > 1.0, torch.sin(math.pi * abs_d).square(), delta.new_zeros(()))
-                )
-                case_b_bound_losses.append(0.5 * hinge_lo + 0.5 * hinge_hi + 0.15 * frac_pen)
+                bounds.append(0.5 * (hinge_lo + hinge_hi))
 
-    l_case_a = torch.stack(case_a_losses).mean() if case_a_losses else zero_g
-    l_p24 = torch.stack(p24_losses).mean() if p24_losses else zero_g
-    l_b_iso = torch.stack(case_b_iso_losses).mean() if case_b_iso_losses else zero_g
-    l_b_bnd = torch.stack(case_b_bound_losses).mean() if case_b_bound_losses else zero_g
+        for terms, cubes in ((iso, case_b_iso_losses), (bounds, case_b_bound_losses),
+                             (frac, fractional_losses), (loc, localization_losses)):
+            if terms:
+                cubes.append(torch.stack(terms).mean())
 
-    total = l_case_a + float(deep_sup_weight) * l_p24 + l_b_iso + l_b_bnd
+    # Always participate, including ranks with no certified examples.
+    groups = (case_a_losses, p24_losses, case_b_iso_losses, case_b_bound_losses,
+              fractional_losses, localization_losses, case_a_maes)
+    sums = torch.stack([torch.stack(g).sum() if g else zero_g for g in groups])
+    counts = sums.new_tensor([len(g) for g in groups])
+    means = ddp_weighted_means(sums, counts)
+    l_case_a, l_p24, l_b_iso, l_b_bnd, l_frac, l_loc, mae = means.unbind()
+    total = (l_case_a + deep_sup_weight * l_p24 + l_b_iso + l_b_bnd
+             + fractional_weight * l_frac + localization_weight * l_loc)
     return total, {
         "phase_gt_loss": total.detach(),
-        "phase_case_a_loss": l_case_a.detach() if case_a_losses else nan_t,
-        "phase_case_a_mae": torch.stack(case_a_maes).mean() if case_a_maes else nan_t,
-        "phase_24_loss": l_p24.detach() if p24_losses else nan_t,
-        "phase_case_b_iso": l_b_iso.detach() if case_b_iso_losses else nan_t,
-        "phase_case_b_bounds": l_b_bnd.detach() if case_b_bound_losses else nan_t,
+        "phase_case_a_loss": l_case_a.detach(),
+        "phase_case_a_mae": mae.detach(),
+        "phase_24_loss": l_p24.detach(),
+        "phase_case_b_iso": l_b_iso.detach(),
+        "phase_case_b_bounds": l_b_bnd.detach(),
+        "phase_fractional_loss": l_frac.detach(),
+        "phase_localization_loss": l_loc.detach(),
     }
 
 
@@ -405,16 +487,17 @@ def phase_geom_reg_loss(
     d2y = (phi[:, 1:-1, 2:, 1:-1] - 2.0 * c0 + phi[:, 1:-1, :-2, 1:-1]) * inv_h2
     d2x = (phi[:, 1:-1, 1:-1, 2:] - 2.0 * c0 + phi[:, 1:-1, 1:-1, :-2]) * inv_h2
     fg_f = fg_in.to(phi.dtype)
-    fg_den = fg_f.sum().clamp_min(1.0)
-    l_d2 = (
+    d2_sum = (
         (F.smooth_l1_loss(d2z, torch.zeros_like(d2z), beta=0.01, reduction="none") * fg_f).sum()
         + (F.smooth_l1_loss(d2y, torch.zeros_like(d2y), beta=0.01, reduction="none") * fg_f).sum()
         + (F.smooth_l1_loss(d2x, torch.zeros_like(d2x), beta=0.01, reduction="none") * fg_f).sum()
-    ) / (3.0 * fg_den)
+    )
 
     # 2) Band-guided eigenvector tangential alignment + normalized anti-stall floor
     eff_tan_w = float(tan_weight) * float(band_guided_scale)
     eff_gf_w = float(gfloor_weight) * float(band_guided_scale)
+    tan_count = floor_count = phi.new_zeros(())
+    tan_sum = floor_sum = phi.sum() * 0.0
     if eff_tan_w > 0.0 or eff_gf_w > 0.0:
         with torch.no_grad():
             bp_det = band_p.detach().float()
@@ -443,20 +526,20 @@ def phase_geom_reg_loss(
             g_sq = g_act.square().sum(dim=-1)
             g_dot_n = (g_act * n_hat).sum(dim=-1)
             g_tan_mag = ((g_sq - g_dot_n.square()).clamp_min(0.0) + 1e-8).sqrt()
-            l_tan = (c_aniso * F.smooth_l1_loss(g_tan_mag, torch.zeros_like(g_tan_mag), beta=0.025, reduction="none")).mean()
-        else:
-            l_tan = phi.sum() * 0.0
+            tan_cost = F.smooth_l1_loss(g_tan_mag, torch.zeros_like(g_tan_mag), beta=0.025, reduction="none")
+            tan_sum = (c_aniso * tan_cost).sum()
+            tan_count = tan_mask.sum(dtype=phi.dtype)
 
         if eff_gf_w > 0.0:
             st_f = stall_mask.to(phi.dtype)
             g_mag = (gz.square() + gy.square() + gx.square() + 1e-8).sqrt()
-            l_gfloor = (F.relu(1.0 - g_mag / float(gfloor_thresh_vx)).square() * st_f).sum() / st_f.sum().clamp_min(1.0)
-        else:
-            l_gfloor = phi.sum() * 0.0
-    else:
-        l_tan = phi.sum() * 0.0
-        l_gfloor = phi.sum() * 0.0
+            floor_sum = (F.relu(1.0 - g_mag / float(gfloor_thresh_vx)).square() * st_f).sum()
+            floor_count = st_f.sum()
 
+    l_d2, l_tan, l_gfloor = ddp_weighted_means(
+        torch.stack([d2_sum, tan_sum, floor_sum]),
+        torch.stack([3.0 * fg_f.sum(), tan_count, floor_count]),
+    ).unbind()
     total = (
         float(d2_weight) * l_d2
         + float(pyr_res_weight) * l_pyr
@@ -650,7 +733,11 @@ def _trace_gt_normal_ray_dists(
     vals = vals.reshape(pts_zyx.shape[0], n_steps) - float(target_k)
     r0 = vals[:, :-1]
     r1 = vals[:, 1:]
-    cross = (r0 * r1) <= 0.0
+    # Match the half-open level convention used by the edge detector.
+    # Border replication can otherwise invent crossings along a cube face.
+    limits = ray_pts.new_tensor([d - 1, h - 1, w - 1])
+    inside = ((ray_pts >= 0) & (ray_pts <= limits)).all(dim=-1)
+    cross = ((r0 < 0) != (r1 < 0)) & inside[:, :-1] & inside[:, 1:]
     frac = r0.abs() / (r0.abs() + r1.abs()).clamp_min(1e-6)
     if band_p_192 is not None:
         bp_vals = sample_grouped_3d(
@@ -685,7 +772,7 @@ def evaluate_implicit_cube(
     max_ray_vx: float = 12.0,
     ray_step_vx: float = 0.5,
 ) -> dict[str, float]:
-    """Uncheatable Step 3.1 full-cube validation audit (zero placeholder metrics).
+    """Full-cube diagnostics. Ray distances approximate extraction and are capped at max_ray_vx.
 
     All inputs are single-cube tensors (`band_p_single: (1, 192, 192, 192)`, `Q_single: (5, 192, 192, 192)`,
     `phi_96_single: (1, 96, 96, 96)`, `sheet_*: (M, N_pts, ...)`).
@@ -699,6 +786,12 @@ def evaluate_implicit_cube(
     phi_192_raw = trilinear_upsample_3d(phi_96_single[None].float(), (d, h, w))
     phi_al_b, _c_cube, circ_r = align_phase_circular_3d(phi_192_raw, bp[None, None], band_thresh=band_thresh)
     phi_al = phi_al_b[0, 0]  # (D, H, W)
+
+    # Compare against the same model with both fine corrections removed.
+    # Hold the band fixed, then repeat circular alignment and sheet assignment.
+    residual = phase_refinement(delta_phi_48_single[None], delta_phi_96_single[None])
+    coarse = trilinear_upsample_3d(phi_96_single[None] - residual, (d, h, w))
+    coarse = align_phase_circular_3d(coarse, bp[None, None], band_thresh=band_thresh)[0][0, 0]
 
     # 1) Pyramid residual RMS diagnostics
     dp48_rms = float(delta_phi_48_single.float().square().mean().sqrt().item())
@@ -735,7 +828,7 @@ def evaluate_implicit_cube(
     sup_region = (code_single == 1) | (code_single == 2) | ((code_single == 3) & ct_fg)
     iso_in_sup = iso_mask & sup_region
     if bool(iso_in_sup.any()):
-        true_gt_band = (code_single == 1) & (target_band_single >= 128)
+        true_gt_band = supervised_band_positive(code_single, target_band_single)
         iso_precision_sup = float(true_gt_band[iso_in_sup].float().mean().item())
     else:
         iso_precision_sup = float("nan")
@@ -761,6 +854,7 @@ def evaluate_implicit_cube(
     sheet_info = []
     true_dists = []
     extract_dists = []
+    coarse_dists = []
 
     for si in range(m):
         vm = sheet_valid[si]
@@ -794,6 +888,11 @@ def evaluate_implicit_cube(
             band_p_192=bp,
             band_mask_thresh=extract_band_thresh,
         )
+        coarse_phase = sample_grouped_3d(coarse[None, None], c0, pts[None], coord_shape=(d, h, w))
+        coarse_dists.append(_trace_gt_normal_ray_dists(
+            coarse, pts, nrm, round(coarse_phase.median().item()), max_ray_vx=max_ray_vx,
+            ray_step_vx=ray_step_vx, band_p_192=bp, band_mask_thresh=extract_band_thresh,
+        ))
         true_dists.append(td)
         extract_dists.append(ed)
 
@@ -804,11 +903,15 @@ def evaluate_implicit_cube(
         err_true_p50 = float(td_all.median().item())
         err_true_p90 = float(torch.quantile(td_all, 0.90).item())
         gt_recall = float((td_all <= float(hit_thresh_vx)).float().mean().item())
+        extract_miss = float((ed_all >= max_ray_vx).float().mean().item())
         extract_err = float(ed_all.mean().item())
+        coarse_all = torch.cat(coarse_dists)
+        coarse_err = float(coarse_all.mean().item())
+        coarse_recall = float((coarse_all <= hit_thresh_vx).float().mean().item())
         extract_recall = float((ed_all <= float(hit_thresh_vx)).float().mean().item())
     else:
         err_true = err_true_p50 = err_true_p90 = gt_recall = float("nan")
-        extract_err = extract_recall = float("nan")
+        coarse_err = coarse_recall = extract_miss = extract_err = extract_recall = float("nan")
 
     # Crack-safe gt_k_coll_rate using certified IDs when available, else midpoint-normal A3 test
     n_dist_pairs = 0
@@ -840,26 +943,35 @@ def evaluate_implicit_cube(
         sigma, c_star = (+1.0, c_p) if float(l_p.item()) <= float(l_n.item()) else (-1.0, c_n)
         phi_cert_solved = sigma * phi_al - c_star
 
+        # A single integer translation preserves the inference alignment and the
+        # relative winding identities. The continuous refit is an oracle diagnostic.
+        shift = round(float(c_star.item()))
         cert_dists = []
+        masked_cert_dists = []
         for pts, nrm, _, _, _, wid in cert_items:
+            masked_cert_dists.append(_trace_gt_normal_ray_dists(
+                phi_al, pts, nrm, sigma * (wid + shift), max_ray_vx=max_ray_vx,
+                ray_step_vx=ray_step_vx, band_p_192=bp, band_mask_thresh=extract_band_thresh,
+            ))
             cert_dists.append(
                 _trace_gt_normal_ray_dists(
                     phi_cert_solved, pts, nrm, float(wid), max_ray_vx=max_ray_vx, ray_step_vx=ray_step_vx
                 )
             )
+        masked_cert_err = float(torch.cat(masked_cert_dists).mean().item())
         err_true_cert = float(torch.cat(cert_dists, dim=0).mean().item())
 
         exact_hits, wc_errs = [], []
         n_ord_pairs, n_ord_viol = 0, 0
         for ia in range(len(cert_items)):
-            pts_a, nrm_a, _, med_a, _, wa = cert_items[ia]
+            pts_a, nrm_a, phases_a, med_a, ka, wa = cert_items[ia]
             for ib in range(ia + 1, len(cert_items)):
-                pts_b, nrm_b, _, med_b, _, wb = cert_items[ib]
+                pts_b, nrm_b, phases_b, med_b, kb, wb = cert_items[ib]
                 if wa == wb:
                     continue
                 true_dk = abs(wb - wa)
                 pred_dk = abs(sigma * (med_b - med_a))
-                exact_hits.append(1.0 if int(round(pred_dk)) == true_dk else 0.0)
+                exact_hits.append(1.0 if abs(kb - ka) == true_dk else 0.0)
                 wc_errs.append(abs(pred_dk - float(true_dk)))
 
                 # Local-normal-cylinder ordering check (lateral dist <= 3.0 vx from normal ray of a to b)
@@ -867,17 +979,16 @@ def evaluate_implicit_cube(
                 na_u = F.normalize(nrm_a, dim=-1, eps=1e-6)
                 proj = (diff_ab * na_u[:, None, :]).sum(dim=-1)  # (Na, Nb)
                 lat_sq = (diff_ab.square().sum(dim=-1) - proj.square()).clamp_min(0.0)
-                if bool((lat_sq <= 9.0).any()):
-                    n_ord_pairs += 1
-                    signed_pred = sigma * (med_b - med_a)
-                    if signed_pred * float(wb - wa) <= 0.0:
-                        n_ord_viol += 1
+                local = lat_sq <= 9.0
+                signed_pred = sigma * (phases_b[None, :] - phases_a[:, None])
+                n_ord_pairs += int(local.sum().item())
+                n_ord_viol += int((local & (signed_pred * (wb - wa) <= 0)).sum().item())
 
         wrap_count_exact_acc = float(sum(exact_hits) / len(exact_hits)) if exact_hits else float("nan")
         wrap_count_mae = float(sum(wc_errs) / len(wc_errs)) if wc_errs else float("nan")
         gt_order_viol = float(n_ord_viol) / float(n_ord_pairs) if n_ord_pairs > 0 else float("nan")
     else:
-        err_true_cert = float("nan")
+        masked_cert_err = err_true_cert = float("nan")
         wrap_count_exact_acc = float("nan")
         wrap_count_mae = float("nan")
         gt_order_viol = float("nan")
@@ -887,6 +998,12 @@ def evaluate_implicit_cube(
         "gt_recall": gt_recall,
         "extract_recall": extract_recall,
         "extract_err": extract_err,
+        "extract_miss_rate": extract_miss,
+        "coarse_extract_err": coarse_err,
+        "coarse_extract_recall": coarse_recall,
+        "fine_gain_vx": coarse_err - extract_err,
+        "fine_recall_gain": extract_recall - coarse_recall,
+        "masked_cert_err": masked_cert_err,
         "err_true": err_true,
         "err_true_p50": err_true_p50,
         "err_true_p90": err_true_p90,

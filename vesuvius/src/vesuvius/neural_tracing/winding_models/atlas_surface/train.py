@@ -9,8 +9,7 @@ Key design invariants:
   - Dedicated frozen `ema_model` eval copy with EMA decay warmup `min(ema, (1+step)/(10+step))`
     used directly for both synchronized 1-pair/batch independent-O_h multiview (`l_mv`) and val.
   - Logs returned gradient norms per group, deduplicates val cubes before forward pass,
-    skips duplicate `val_on_start` JSONL rows on resume, and selects `best.pt` on uncheatable
-    certified + topological precision metrics.
+    skips duplicate validation rows on resume and versions the extraction score for `best.pt`.
 """
 from __future__ import annotations
 
@@ -45,10 +44,14 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     band_and_orient_loss,
+    band_and_orient_sums,
+    ddp_weighted_means,
     evaluate_implicit_cube,
     multiview_consistency_loss,
     phase_geom_reg_loss,
     phase_gt_loss,
+    phase_refinement,
+    supervised_band_positive,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     AtlasV9Model,
@@ -177,6 +180,22 @@ def broadcast_model_state_ddp(model: nn.Module, src: int = 0) -> None:
             dist.broadcast(b.data, src=src)
 
 
+# Bump whenever target semantics or the checkpoint selection rule changes.
+SELECTION_VERSION = 2
+
+
+def _resume_selection(ck: dict) -> tuple[float, bool]:
+    if ck.get("selection_version") != SELECTION_VERSION:
+        return math.inf, True
+    return float(ck["best_score"]), False
+
+
+def _save_checkpoint(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(".tmp.pt")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
 def compute_best_selection_score(vm: dict[str, float]) -> float:
     """Lower-is-better extraction-aware `best.pt` selection score.
 
@@ -184,7 +203,7 @@ def compute_best_selection_score(vm: dict[str, float]) -> float:
     band Dice, supervised & near-band crossing precision, wrap count MAE, and collision rate.
     Undefined `iso_precision_near` (e.g. empty band prediction) is penalized as 0.0, not 1.0.
     """
-    err_cert = vm.get("err_true_cert", float("nan"))
+    err_cert = vm.get("masked_cert_err", vm.get("err_true_cert", float("nan")))
     ext_err = vm.get("extract_err", float("nan"))
     err_true = vm.get("err_true", float("nan"))
     has_cert = math.isfinite(err_cert)
@@ -606,13 +625,13 @@ def _log_train_batch_audit(
 
 
 class _V9TrainStepModule(nn.Module):
-    """Single-forward DDP wrapper computing the 5 orthogonal v9 losses."""
+    """Single-forward DDP wrapper computing the v9 objectives."""
 
     def __init__(self, model: AtlasV9Model, *, compile_loss: bool = False):
         super().__init__()
         self.model = model
-        self._band_orient_fn = (
-            torch.compile(band_and_orient_loss) if compile_loss else band_and_orient_loss
+        self._band_orient_sums = (
+            torch.compile(band_and_orient_sums) if compile_loss else band_and_orient_sums
         )
 
     def forward(
@@ -623,6 +642,7 @@ class _V9TrainStepModule(nn.Module):
         *,
         band_guided_scale: float,
         mv_scale: float,
+        fine_scale: float = 1.0,
         ema_model: AtlasV9Model | None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         ct = batch["ct"].to(device, non_blocking=True)
@@ -642,18 +662,23 @@ class _V9TrainStepModule(nn.Module):
         band_p = out["band"].sigmoid()
 
         # 1 & 2) Band BCE + Orientation Tensor Q Frobenius MSE
-        l_band, l_orient, m_bo = self._band_orient_fn(
+        l_band, l_orient, m_bo = band_and_orient_loss(
             out["band"],
             out["Q"],
             t_band,
             code,
             t_norm,
+            sums_fn=self._band_orient_sums,
             separation_weight=float(cfg.get("band_sep_weight", 10.0)),
             background_weight=float(cfg.get("band_bg_weight", 0.15)),
             band_pos_weight=float(cfg.get("band_pos_weight", 1.0)),
         )
 
-        # 3) Pure phase-space GT supervision (Case A 3-step IRLS + 0.25x phi_24_c + Case B A3 bounds)
+        # Auxiliary localization sees the final phase value but routes gradients
+        # only through the fine corrections. No extra decoder or dense 192³ phase.
+        fine_residual = phase_refinement(out["delta_phi_48"], out["delta_phi_96"])
+        coarse_weight = (1 - fine_scale) * cfg["phase_deep_sup_weight"] + fine_scale * cfg["phase_deep_sup_final"]
+
         l_phase_gt, m_pgt = phase_gt_loss(
             out["phi_96"],
             out["phi_24_c"],
@@ -664,7 +689,10 @@ class _V9TrainStepModule(nn.Module):
             s_wid,
             coord_shape=c_shape,
             beta=0.10,
-            deep_sup_weight=float(cfg.get("phase_deep_sup_weight", 0.25)),
+            deep_sup_weight=coarse_weight,
+            fine_residual=fine_residual,
+            localization_weight=fine_scale * cfg["phase_localization_weight"],
+            fractional_weight=fine_scale * cfg["phase_fractional_weight"],
         )
 
         # 4) Geometric phase regularizers in physical 192^3 voxel units (h = 2.0)
@@ -676,7 +704,7 @@ class _V9TrainStepModule(nn.Module):
             band_p,
             ct,
             d2_weight=float(cfg.get("phase_d2_weight", 0.15)),
-            pyr_res_weight=float(cfg.get("phase_pyr_res_weight", 0.02)),
+            pyr_res_weight=(1 - fine_scale) * cfg["phase_pyr_res_weight"] + fine_scale * cfg["phase_pyr_res_final"],
             tan_weight=float(cfg.get("phase_tan_weight", 0.50)),
             gfloor_weight=float(cfg.get("phase_gfloor_weight", 0.30)),
             band_guided_scale=band_guided_scale,
@@ -706,6 +734,10 @@ class _V9TrainStepModule(nn.Module):
             l_mv = out["phi_96"].sum() * 0.0
             m_mv = {"mv_loss": l_mv.detach(), "mv_mae": out["phi_96"].new_full((), float("nan"))}
 
+        if eff_mv_w > 0:
+            valid_mv = torch.isfinite(m_mv["mv_mae"]).float()
+            l_mv = ddp_weighted_means(l_mv, valid_mv)
+
         total = (
             float(cfg.get("band_loss_weight", 1.5)) * l_band
             + float(cfg.get("orient_loss_weight", 2.0)) * l_orient
@@ -718,6 +750,7 @@ class _V9TrainStepModule(nn.Module):
         m_all: dict[str, torch.Tensor] = {}
         for md in (m_bo, m_pgt, m_geom, m_mv):
             m_all.update(md)
+        m_all["fine_rms"] = fine_residual.detach().square().mean().sqrt()
         return total, m_all
 
 
@@ -781,7 +814,7 @@ def run_validation(
 
             sup = (code == 1) | (code == 2)
             pred_pos = (bp_i[0] > 0.5) & sup
-            gt_pos = (t_band >= 128) & sup
+            gt_pos = supervised_band_positive(code, t_band)
             dn_i = float((2.0 * (pred_pos & gt_pos).sum()).item())
             dd_i = float((pred_pos.sum() + gt_pos.sum()).item())
 
@@ -806,6 +839,10 @@ def run_validation(
                 s_val,
                 s_wid,
             )
+            source = batch["val_source"][ci]
+            for key in ("extract_recall", "extract_err", "wrap_count_exact_acc"):
+                cube_m[f"{source}_{key}"] = cube_m[key]
+            cube_m[f"{source}_cubes"] = 1.0
             local_records.append((keep_keys[out_i], dn_i, dd_i, dict(cube_m)))
 
             # Prioritize saving human-verifiable visual audits on rich multi-wrap certified cubes (rank 0)!
@@ -927,15 +964,18 @@ def run_validation(
 
     res = {k: sums[k] / max(counts[k], 1) for k in sums}
     res["band_dice"] = dice_num / max(dice_den, 1.0)
+    for key in counts:
+        if key.endswith("_cubes"):
+            res[key] = float(counts[key])
     res["n_val_cubes"] = float(len(global_seen))
     res["n_cert_cubes"] = float(counts.get("err_true_cert", 0))
     res["n_extract_cubes"] = float(counts.get("extract_recall", 0))
     return res
 
 
-def load_v9_config(cfg_path: Path | None) -> dict:
+def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
     defaults = {
-        "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v9",
+        "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v9_1",
         "resume": "",
         "init_backbone": "dinovol",
         "index_path": "/scratch/sean/winding_atlas/window_index_192_v9_highz_cert.json",
@@ -973,6 +1013,12 @@ def load_v9_config(cfg_path: Path | None) -> dict:
         "orient_loss_weight": 2.0,
         "phase_gt_loss_weight": 2.0,
         "phase_deep_sup_weight": 0.25,
+        "phase_deep_sup_final": 0.025,
+        "phase_pyr_res_final": 0.002,
+        "phase_fine_start_step": 3000,
+        "phase_fine_ramp_steps": 1000,
+        "phase_localization_weight": 0.05,
+        "phase_fractional_weight": 0.25,
         "phase_d2_weight": 0.15,
         "phase_pyr_res_weight": 0.02,
         "phase_tan_weight": 0.50,
@@ -989,12 +1035,16 @@ def load_v9_config(cfg_path: Path | None) -> dict:
         "ckpt_every": 1000,
         "val_on_start": True,
     }
-    if cfg_path and cfg_path.is_file():
+    if cfg_path is not None:
         user_cfg = json.loads(cfg_path.read_text())
         unknown = sorted(set(user_cfg.keys()) - set(defaults.keys()))
         if unknown:
             raise ValueError(f"Unknown / inert config keys in {cfg_path}: {unknown}")
         defaults.update(user_cfg)
+    if resume:
+        defaults["resume"] = resume
+    if defaults["resume"] and not Path(defaults["resume"]).is_file():
+        raise FileNotFoundError(f"Resume checkpoint does not exist: {defaults['resume']}")
     return defaults
 
 
@@ -1004,7 +1054,8 @@ def _has_logged_val_step(log_path: Path, step: int) -> bool:
     for line in log_path.read_text().splitlines():
         try:
             rec = json.loads(line)
-            if rec.get("kind") == "val" and int(rec.get("step", -1)) == int(step):
+            if (rec.get("kind") == "val" and rec.get("selection_version") == SELECTION_VERSION
+                    and int(rec.get("step", -1)) == int(step)):
                 return True
         except Exception:
             continue
@@ -1017,9 +1068,7 @@ def main() -> None:
     ap.add_argument("--resume", default="")
     args = ap.parse_args()
 
-    cfg = load_v9_config(args.config)
-    if args.resume:
-        cfg["resume"] = args.resume
+    cfg = load_v9_config(args.config, resume=args.resume)
 
     sys.stdout.reconfigure(line_buffering=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1041,7 +1090,6 @@ def main() -> None:
     out_dir = Path(cfg["out"])
     if is_main:
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "resolved_config.json").write_text(json.dumps(cfg, indent=2))
     if is_ddp:
         dist.barrier()
 
@@ -1053,7 +1101,8 @@ def main() -> None:
             flush=True,
         )
 
-    has_resume = bool(cfg.get("resume") and Path(cfg["resume"]).is_file())
+    has_resume = bool(cfg["resume"])
+    rebaseline = False
     model = AtlasV9Model(
         init_backbone=("none" if has_resume else str(cfg["init_backbone"])),
         grad_checkpointing=bool(cfg["grad_checkpointing"]),
@@ -1070,11 +1119,16 @@ def main() -> None:
         sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["model"].items()}
         model.load_state_dict(sd, strict=True)
         start_step = int(ck.get("step", 0))
-        best_score = float(ck.get("best_score", 999.0))
+        best_score, rebaseline = _resume_selection(ck)
+        if rebaseline and any((out_dir / name).exists() for name in ("best.pt", "last.pt")):
+            raise FileExistsError(f"Selection changed. Use a new output directory or resume its last.pt: {out_dir}")
         resumed_opt_sd = ck.get("opt")
         resumed_ema_sd = ck.get("ema_model")
         if is_main:
             print(f"Resumed v9 model from {cfg['resume']} at step {start_step} (best_score={best_score:.3f})", flush=True)
+
+    if is_main:
+        (out_dir / "resolved_config.json").write_text(json.dumps(cfg, indent=2))
 
     # Synchronize fresh rank-seeded weights from rank 0 BEFORE copying EMA so all ranks
     # share identical initial student and teacher weights at initial validation.
@@ -1201,7 +1255,7 @@ def main() -> None:
     val_compiled_bs = (1, batch_size) if use_compile else ()
 
     log_path = out_dir / "log.jsonl"
-    run_start_val = bool(cfg.get("val_on_start", True)) and not _has_logged_val_step(log_path, start_step)
+    run_start_val = rebaseline or (cfg["val_on_start"] and not _has_logged_val_step(log_path, start_step))
     if is_ddp:
         flag_t = torch.tensor([1 if (is_main and run_start_val) else 0], device=device)
         dist.broadcast(flag_t, src=0)
@@ -1218,10 +1272,20 @@ def main() -> None:
         )
         if is_main:
             sel_s = compute_best_selection_score(vm)
+            if rebaseline:
+                # This continuation starts a new comparison series at the resumed
+                # EMA. Preserve the original checkpoint in its source directory.
+                best_score = sel_s
+                baseline = dict(ck, selection_version=SELECTION_VERSION, best_score=sel_s, val=vm, cfg=cfg)
+                _save_checkpoint(out_dir / "best.pt", baseline)
+                _save_checkpoint(out_dir / "last.pt", baseline)
+                print(f"Rebased selection v{SELECTION_VERSION} at {start_step}: {sel_s:.3f}", flush=True)
             print(
                 f"[VAL {start_step:06d} start] dice={vm.get('band_dice',0):.3f} deg={vm.get('orient_deg_err',0):.1f} | "
                 f"ext_rec={vm.get('extract_recall',0):.2f} ext_err={vm.get('extract_err',0):.2f}vx "
-                f"cert={vm.get('err_true_cert',0):.2f}vx true={vm.get('err_true',0):.2f}vx "
+                f"masked_cert={vm.get('masked_cert_err',float('nan')):.2f}vx "
+                f"oracle={vm.get('err_true_cert',float('nan')):.2f}vx true={vm.get('err_true',0):.2f}vx "
+                f"fine_gain={vm.get('fine_gain_vx',0):+.4f}vx "
                 f"wc_acc={vm.get('wrap_count_exact_acc',0):.2f} wc_mae={vm.get('wrap_count_mae',0):.2f} | "
                 f"iso_sup={vm.get('iso_precision_sup',0):.2f} iso_nr={vm.get('iso_precision_near',0):.2f} "
                 f"stall={vm.get('band_stall_frac',0):.3f} dp48={vm.get('delta_phi_48_rms',0):.3f} dp96={vm.get('delta_phi_96_rms',0):.3f} "
@@ -1229,7 +1293,7 @@ def main() -> None:
                 flush=True,
             )
             with open(log_path, "a") as lf:
-                lf.write(json.dumps({"kind": "val", "step": start_step, "sel_score": sel_s, **vm}) + "\n")
+                lf.write(json.dumps({"kind": "val", "selection_version": SELECTION_VERSION, "step": start_step, "sel_score": sel_s, **vm}) + "\n")
     if is_ddp:
         dist.barrier()
 
@@ -1284,6 +1348,7 @@ def main() -> None:
                     batch, device, cfg,
                     band_guided_scale=bg_scale,
                     mv_scale=mv_scale,
+                    fine_scale=compute_ramp_scale(step, cfg["phase_fine_start_step"], cfg["phase_fine_ramp_steps"]),
                     ema_model=ema_model,
                 )
                 (loss * inv_accum).backward()
@@ -1301,6 +1366,10 @@ def main() -> None:
                 gn = torch.nn.utils.clip_grad_norm_(pg["params"], 1.0)
                 acc_m_t.setdefault(f"gn_{pg['name'][:3]}", []).append(gn.detach().float())
 
+        for name in ("phi_24", "delta_phi_48", "delta_phi_96"):
+            grad = base_model.heads[name].weight.grad
+            if grad is not None:
+                acc_m_t.setdefault(f"gn_{name}", []).append(grad.detach().float().norm())
         opt.step()
         update_ema_model(
             ema_base,
@@ -1342,6 +1411,9 @@ def main() -> None:
                     f"[IT {step:6d}] loss={loss_avg:.3f} band={avg.get('band_loss',0):.3f} "
                     f"Q={avg.get('orient_loss',0):.3f} pgt={avg.get('phase_gt_loss',0):.3f} "
                     f"a_mae={avg.get('phase_case_a_mae',0):.3f} d2={avg.get('phase_d2_loss',0):.4f} "
+                    f"loc={avg.get('phase_localization_loss',0):.3f} frac={avg.get('phase_fractional_loss',0):.3f} "
+                    f"fine_rms={avg.get('fine_rms',0):.5f} "
+                    f"phase_grad(24/48/96)={avg.get('gn_phi_24',0):.4g}/{avg.get('gn_delta_phi_48',0):.4g}/{avg.get('gn_delta_phi_96',0):.4g} "
                     f"tan={avg.get('phase_tan_loss',0):.4f} gf={avg.get('phase_gfloor_loss',0):.3f} "
                     f"mv={avg.get('mv_mae',0):.3f} | gn(dec={avg.get('gn_dec',0):.2f},hd={avg.get('gn_hea',0):.2f},"
                     f"dp={avg.get('gn_dow',0):.2f},bb={avg.get('gn_bac',0):.2f}) | "
@@ -1369,7 +1441,9 @@ def main() -> None:
                 print(
                     f"[VAL {step:06d}] dice={vm.get('band_dice',0):.3f} deg={vm.get('orient_deg_err',0):.1f} | "
                     f"ext_rec={vm.get('extract_recall',0):.2f} ext_err={vm.get('extract_err',0):.2f}vx "
-                    f"cert={vm.get('err_true_cert',0):.2f}vx true={vm.get('err_true',0):.2f}vx "
+                    f"masked_cert={vm.get('masked_cert_err',float('nan')):.2f}vx "
+                    f"oracle={vm.get('err_true_cert',float('nan')):.2f}vx true={vm.get('err_true',0):.2f}vx "
+                    f"fine_gain={vm.get('fine_gain_vx',0):+.4f}vx "
                     f"wc_acc={vm.get('wrap_count_exact_acc',0):.2f} wc_mae={vm.get('wrap_count_mae',0):.2f} | "
                     f"iso_sup={vm.get('iso_precision_sup',0):.2f} iso_nr={vm.get('iso_precision_near',0):.2f} "
                     f"kcol={vm.get('gt_k_coll_rate',0):.3f} stall={vm.get('band_stall_frac',0):.3f} "
@@ -1377,25 +1451,24 @@ def main() -> None:
                     flush=True,
                 )
                 with open(log_path, "a") as lf:
-                    lf.write(json.dumps({"kind": "val", "step": step, "sel_score": sel_s, **vm}) + "\n")
+                    lf.write(json.dumps({"kind": "val", "selection_version": SELECTION_VERSION, "step": step, "sel_score": sel_s, **vm}) + "\n")
                 ema_base = ema_model._orig_mod if hasattr(ema_model, "_orig_mod") else ema_model
                 payload = {
                     "step": step,
                     "model": base_model.state_dict(),
                     "ema_model": ema_base.state_dict(),
                     "opt": opt.state_dict(),
+                    "selection_version": SELECTION_VERSION,
                     "best_score": min(best_score, sel_s),
                     "val": vm,
                     "cfg": cfg,
                 }
-                tmp = out_dir / "last.tmp.pt"
-                torch.save(payload, tmp)
-                os.replace(tmp, out_dir / "last.pt")
+                _save_checkpoint(out_dir / "last.pt", payload)
                 if sel_s < best_score:
                     best_score = sel_s
-                    torch.save(payload, out_dir / "best.pt")
+                    _save_checkpoint(out_dir / "best.pt", payload)
                 if step % int(cfg["ckpt_every"]) == 0:
-                    torch.save(payload, out_dir / f"ckpt_{step:06d}.pt")
+                    _save_checkpoint(out_dir / f"ckpt_{step:06d}.pt", payload)
             if is_ddp:
                 dist.barrier()
             # Reset step timer after validation+checkpoint so next [IT] log reflects pure train throughput
