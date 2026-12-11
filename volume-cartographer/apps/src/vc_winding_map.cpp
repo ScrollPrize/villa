@@ -4,7 +4,7 @@
 // Keys: cache (fiber cache file), out (directory). The umbilicus and the handedness are the cache's own (its key and
 // provenance). Points: every `h_stride` (128) th H point, every `v_stride` (128) th V point lifted onto the H layer
 // of its winding (V points without a lift are left out). Solve keys as WindingMapOptions: cells, axis_smooth,
-// near_axis, bend, anchor, floors, soft, barrier, max_rounds, converge,
+// near_axis, bend, anchor, floors, soft, barrier, max_rounds, time_limit, converge,
 // iterations, tolerance, workers, device.
 // `box` ([[x, y, z], [x, y, z]], optional): only the points inside it, here and in the residuals.
 // `cut` ({half: 100, spacing: 40}, optional): cut/winding_<w>.obj, every winding's sheet within `half` voxels of canonical
@@ -264,6 +264,7 @@ int run(const Json& cfg)
     o.soft = cfg.value("soft", o.soft);
     o.barrier = cfg.value("barrier", o.barrier);
     o.maxRounds = cfg.value("max_rounds", o.maxRounds);
+    o.seconds = cfg.value("time_limit", o.seconds);
     o.converge = cfg.value("converge", o.converge);
     o.iterations = cfg.value("iterations", o.iterations);
     o.tolerance = cfg.value("tolerance", o.tolerance);

@@ -72,14 +72,17 @@ struct WindingMapOptions {
     double bend = .1;                         // weight of the curvature, in pitches, per node (relative to the mean row)
     double anchor = 1e-6;                     // weight of the pull toward the start, in pitches, per node
     // The bound on the determinant (canonical over scan volume: below 1, windings lie farther apart in the scan than
-    // the pitch; at 0 the map folds) that no step goes below, per level, coarse to fine (one value: every level).
-    // Never higher at a finer level, so that each level starts above its floor (Bernstein bounds only rise when a
-    // cell is cut into finer ones).
-    std::vector<double> floors{.05};
+    // the pitch; at 0 the map folds) that no step goes below, per level, coarse to fine; one value: the coarsest
+    // level's, halved at each finer one. Lower at every finer level: a level starts where the coarser one ended
+    // (Bernstein bounds only rise when a cell is cut into finer ones), so above its own floor, with room for the
+    // windings to come closer where the finer level's data says so.
+    std::vector<double> floors{.4};
     double soft = 10.;                        // the barrier acts below this times the floor (it is logarithmic)
     double barrier = 1.;                      // the barrier's weight per Bernstein coefficient (relative to the mean row)
     double converge = 1e-3;                   // converged when a step's predicted drop is below this part of the energy
     int maxRounds = 100;                      // Newton steps per level at most (else reported unconverged)
+    double seconds = 0;                       // the fit's time limit (0: none): no round starts after it; the level then
+                                              // is reported unconverged, and finer ones are not fitted
     int iterations = 1000;                    // conjugate gradient iterations per step at most (a step's system not solved by
                                               // then counts as unsolved in the report; the coarser levels precondition)
     double tolerance = 1e-3;                  // relative preconditioned residual at which a step's system counts as solved

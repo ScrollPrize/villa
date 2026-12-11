@@ -490,6 +490,7 @@ struct MapSolveOptions {
     double floor = 0, soft = 0;             // this level's
     double converge = 0;                    // converged when a step's predicted drop is below this part of the energy
     int maxRounds = 0;                      // Newton steps per level at most (the level is reported unconverged then)
+    double seconds = 0;                     // no round starts after this long (0: no limit; reported unconverged)
     int iterations = 0;                     // CG iterations per step at most: a step whose system is not solved by then counts as unsolved
     double tolerance = 0;
     std::function<void(const std::string&)> progress;
@@ -606,7 +607,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     auto local = backend.template array<double>(entries), nextLocal = backend.template array<double>(entries);
     backend.each(entries, Fill{local.data(), 0.});
     shape.local = local.data();
-    for (; outcome.rounds < o.maxRounds; ++outcome.rounds) {
+    for (; outcome.rounds < o.maxRounds && !(o.seconds > 0 && since(started) >= o.seconds); ++outcome.rounds) {
         auto stage = Clock::now();
         backend.each(rows, MapRows{shape, x.data(), residual.data(), coefficients.data()});
         backend.each(chunks * mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()});

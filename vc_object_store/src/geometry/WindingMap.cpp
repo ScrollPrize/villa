@@ -230,8 +230,8 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         !(o.soft > 1.) || o.maxRounds < 1)
         throw std::invalid_argument("winding map: invalid options");
     for (std::size_t level = 0; level < o.floors.size(); ++level)
-        if (!(o.floors[level] > 0.) || (level && o.floors[level] > o.floors[level - 1]))
-            throw std::invalid_argument("winding map: the floors must be positive and never higher at a finer level");
+        if (!(o.floors[level] > 0.) || (level && !(o.floors[level] < o.floors[level - 1])))
+            throw std::invalid_argument("winding map: the floors must be positive and lower at every finer level");
     const auto started = Clock::now();
     const std::size_t workers = std::max<std::size_t>(1, o.workers);
     Json out = Json::object();
@@ -316,6 +316,12 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
     std::array<int64_t, 3> previousShape{};
     out["levels"] = Json::array();
     for (std::size_t level = 0; level < o.cells.size(); ++level) {
+        if (o.seconds > 0 && seconds(started) >= o.seconds) {
+            out["stopped_at_time_limit"] = true;
+            tell("winding map: the time limit (" + std::to_string(o.seconds) + " s) is up; the levels from " + std::to_string(int64_t(o.cells[level])) +
+                 " voxels are not fitted");
+            break;
+        }
         const auto levelStarted = Clock::now();
         const double cell = o.cells[level];
         winding_field::MapLevelInput in;
@@ -428,9 +434,11 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         solve.anchor = o.anchor / (p2 * double(nodes));
         solve.rowWeight = 1. / double(kept.size());
         solve.barrierWeight = o.barrier / double(winding_field::mapChecks * cells);
-        solve.floor = o.floors[std::min(level, o.floors.size() - 1)]; solve.soft = o.soft * solve.floor;
+        solve.floor = o.floors.size() == 1 ? std::ldexp(o.floors[0], -int(level)) : o.floors[level]; solve.soft = o.soft * solve.floor;
         solve.maxRounds = o.maxRounds; solve.converge = o.converge; solve.iterations = o.iterations; solve.tolerance = o.tolerance;
         solve.progress = o.progress;
+        // (the fit's remaining time, from the start of this level's solve)
+        solve.seconds = o.seconds > 0 ? std::max(1e-9, o.seconds - seconds(started)) : 0.;
         std::vector<double> values;
         const auto outcome = solveLevel(in, solve, values);
         for (int c = 0; c < 3; ++c)
@@ -451,9 +459,12 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
                                  {"cg_iterations", outcome.iterations}, {"unsolved_steps", outcome.unsolved}, {"energy", outcome.energy}, {"least_determinant_bound", outcome.leastDet}, {"floor", solve.floor},
                                  {"residual_windings", percentiles(residual)}, {"within_half_winding", double(within) / double(kept.size())},
                                  {"start_seconds", outcome.startSeconds}, {"solve_seconds", outcome.solveSeconds}, {"seconds", seconds(levelStarted)}});
-        tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level done in " + std::to_string(seconds(levelStarted)) + " s (residuals " +
-             std::to_string(seconds(measured)) + " s), " +
-             std::to_string(100. * double(within) / double(kept.size())) + " % of the points within half a winding of their sheet");
+        const Json error = percentiles(residual);
+        tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level " + (outcome.converged ? "converged" : "NOT converged") + " in " +
+             std::to_string(outcome.rounds) + " rounds, " + std::to_string(seconds(levelStarted)) + " s (residuals " + std::to_string(seconds(measured)) +
+             " s); |residual| in windings: median " + std::to_string(error["p50"].get<double>()) + ", p90 " + std::to_string(error["p90"].get<double>()) +
+             ", p99 " + std::to_string(error["p99"].get<double>()) + ", max " + std::to_string(error["max"].get<double>()) + "; " +
+             std::to_string(100. * double(within) / double(kept.size())) + " % within half a winding of their sheet");
     }
     out["seconds"] = seconds(started);
     if (report) *report = out;
