@@ -31,7 +31,7 @@ import torch
 from torch import nn
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
     draw_sheet_contours_on_ax,
@@ -125,6 +125,15 @@ def zero_delayed_backbone_grads(opt: torch.optim.Optimizer) -> None:
 
 
 @torch.no_grad()
+def _v9_worker_init_fn(_worker_id: int) -> None:
+    """Pin DataLoader worker intra-op threads to 1 so many workers never oversubscribe CPU/OpenMP."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
+
+
 def update_ema_model(
     ema_model: nn.Module,
     src_model: nn.Module,
@@ -133,10 +142,27 @@ def update_ema_model(
 ) -> float:
     """Update frozen `ema_model` in-place with EMA decay warmup `min(max_decay, (1+step)/(10+step))`."""
     decay = min(float(max_decay), float(1 + int(step)) / float(10 + int(step)))
+    weight = 1.0 - decay
+    ema_same: list[torch.Tensor] = []
+    src_same: list[torch.Tensor] = []
     for p_ema, p_src in zip(ema_model.parameters(), src_model.parameters()):
-        p_ema.data.lerp_(p_src.data.to(dtype=p_ema.dtype), 1.0 - decay)
+        if p_ema.dtype == p_src.dtype and p_ema.device == p_src.device:
+            ema_same.append(p_ema.data)
+            src_same.append(p_src.data)
+        else:
+            p_ema.data.lerp_(p_src.data.to(device=p_ema.device, dtype=p_ema.dtype), weight)
+    if ema_same:
+        torch._foreach_lerp_(ema_same, src_same, weight)
+    buf_ema: list[torch.Tensor] = []
+    buf_src: list[torch.Tensor] = []
     for b_ema, b_src in zip(ema_model.buffers(), src_model.buffers()):
-        b_ema.data.copy_(b_src.data)
+        if b_ema.dtype == b_src.dtype and b_ema.device == b_src.device:
+            buf_ema.append(b_ema.data)
+            buf_src.append(b_src.data)
+        else:
+            b_ema.data.copy_(b_src.data)
+    if buf_ema:
+        torch._foreach_copy_(buf_ema, buf_src)
     return decay
 
 
@@ -654,16 +680,20 @@ def run_validation(
     *,
     max_batches: int = 64,
     n_vis_cubes: int = 4,
+    ema_compiled: nn.Module | None = None,
+    compiled_batch_sizes: tuple[int, ...] = (),
+    is_ddp: bool = False,
+    is_main: bool = True,
 ) -> dict[str, float]:
-    """Run deduplicated uncheatable validation on frozen `ema_model` and save visual figures."""
+    """Run deduplicated uncheatable validation on frozen `ema_model` (optionally DDP-sharded) and save visual figures."""
     ema_model.eval()
-    sums: dict[str, float] = {}
-    counts: dict[str, int] = {}
-    dice_num, dice_den = 0.0, 0.0
+    if ema_compiled is not None:
+        ema_compiled.eval()
     vis_dir = out_dir / "vis_val"
     vis_done = 0
     fallback_vis_items: list[dict] = []
     seen_cubes: set[tuple[str, tuple[int, int, int]]] = set()
+    local_records: list[tuple[tuple[str, tuple[int, int, int]], float, float, dict[str, float]]] = []
 
     for b_idx, batch in enumerate(val_loader):
         if b_idx >= int(max_batches):
@@ -671,17 +701,24 @@ def run_validation(
         # Deduplicate fallback val cubes BEFORE forward pass!
         b_size = int(batch["ct"].shape[0])
         keep_ci: list[int] = []
+        keep_keys: list[tuple[str, tuple[int, int, int]]] = []
         for ci in range(b_size):
             ckey = (str(batch["scroll"][ci]), tuple(int(v) for v in batch["low_xyz"][ci].tolist()))
             if ckey not in seen_cubes:
                 seen_cubes.add(ckey)
                 keep_ci.append(ci)
+                keep_keys.append(ckey)
         if not keep_ci:
             continue
 
         ct_all = batch["ct"][keep_ci].to(device, non_blocking=True)
+        infer_mod = (
+            ema_compiled
+            if (ema_compiled is not None and len(keep_ci) in compiled_batch_sizes)
+            else ema_model
+        )
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-            out = ema_model(ct_all)
+            out = infer_mod(ct_all)
         band_p_all = out["band"].sigmoid()
 
         for out_i, ci in enumerate(keep_ci):
@@ -694,8 +731,8 @@ def run_validation(
             sup = (code == 1) | (code == 2)
             pred_pos = (bp_i[0] > 0.5) & sup
             gt_pos = (t_band >= 128) & sup
-            dice_num += float((2.0 * (pred_pos & gt_pos).sum()).item())
-            dice_den += float((pred_pos.sum() + gt_pos.sum()).item())
+            dn_i = float((2.0 * (pred_pos & gt_pos).sum()).item())
+            dd_i = float((pred_pos.sum() + gt_pos.sum()).item())
 
             sel = batch["sheet_cube_idx"] == ci
             s_pts = batch["sheet_pts_zyx"][sel].to(device, non_blocking=True)
@@ -718,13 +755,10 @@ def run_validation(
                 s_val,
                 s_wid,
             )
-            for ek, ev in cube_m.items():
-                if math.isfinite(ev):
-                    sums[ek] = sums.get(ek, 0.0) + ev
-                    counts[ek] = counts.get(ek, 0) + 1
+            local_records.append((keep_keys[out_i], dn_i, dd_i, dict(cube_m)))
 
-            # Prioritize saving human-verifiable visual audits on rich multi-wrap certified cubes!
-            if vis_done < int(n_vis_cubes):
+            # Prioritize saving human-verifiable visual audits on rich multi-wrap certified cubes (rank 0)!
+            if is_main and vis_done < int(n_vis_cubes):
                 s_wid_np = batch["sheet_wrap_id"][sel].numpy()
                 n_cert_k = len({int(v) for v in s_wid_np.tolist() if int(v) >= 0})
                 d, h, w = (int(v) for v in ct_i.shape)
@@ -789,37 +823,60 @@ def run_validation(
                     })
 
     # Top up remaining vis slots with fallback cubes if val set had fewer than n_vis_cubes certified cubes
-    for fb in fallback_vis_items:
-        if vis_done >= int(n_vis_cubes):
-            break
-        lx, ly, lz = fb["low_xyz"]
-        scr = fb["scroll"]
-        cm = fb["cube_m"]
-        tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
-        z_sl, _ = save_v9_val_figure(
-            vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
-            fb["ct"], fb["code"], fb["target_band"], fb["target_normal"],
-            fb["band_p"], fb["Q"], fb["phi_al"], fb["dp48"], fb["dp96"],
-            fb["s_pts"], fb["s_nrm"], fb["s_val"], fb["s_wid"],
-            f"VAL Step {step} Preds vs Targets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}] | "
-            f"cert={cm['err_true_cert']:.2f}vx wc_acc={cm['wrap_count_exact_acc']:.2f} "
-            f"iso_p={cm['iso_precision_near']:.2f} deg={cm['orient_deg_err']:.1f}",
-            save_targets_path=(None if tgt_path.exists() else tgt_path),
-            targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
-        )
-        save_v9_flattened_sheets_figure(
-            vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets.png",
-            fb["ct"],
-            fb["phi_al"],
-            f"VAL Step {step} Flattened Sheets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
-            band_p_np=fb["band_p"],
-            z_slice=z_sl,
-        )
-        vis_done += 1
+    if is_main:
+        for fb in fallback_vis_items:
+            if vis_done >= int(n_vis_cubes):
+                break
+            lx, ly, lz = fb["low_xyz"]
+            scr = fb["scroll"]
+            cm = fb["cube_m"]
+            tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
+            z_sl, _ = save_v9_val_figure(
+                vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
+                fb["ct"], fb["code"], fb["target_band"], fb["target_normal"],
+                fb["band_p"], fb["Q"], fb["phi_al"], fb["dp48"], fb["dp96"],
+                fb["s_pts"], fb["s_nrm"], fb["s_val"], fb["s_wid"],
+                f"VAL Step {step} Preds vs Targets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}] | "
+                f"cert={cm['err_true_cert']:.2f}vx wc_acc={cm['wrap_count_exact_acc']:.2f} "
+                f"iso_p={cm['iso_precision_near']:.2f} deg={cm['orient_deg_err']:.1f}",
+                save_targets_path=(None if tgt_path.exists() else tgt_path),
+                targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
+            )
+            save_v9_flattened_sheets_figure(
+                vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets.png",
+                fb["ct"],
+                fb["phi_al"],
+                f"VAL Step {step} Flattened Sheets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
+                band_p_np=fb["band_p"],
+                z_slice=z_sl,
+            )
+            vis_done += 1
+
+    if is_ddp:
+        gathered: list[list] = [None] * dist.get_world_size()  # type: ignore[list-item]
+        dist.all_gather_object(gathered, local_records)
+        all_records = [rec for rank_recs in gathered for rec in rank_recs]
+    else:
+        all_records = local_records
+
+    sums: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    dice_num, dice_den = 0.0, 0.0
+    global_seen: set[tuple[str, tuple[int, int, int]]] = set()
+    for ckey, dn_i, dd_i, cube_m in all_records:
+        if ckey in global_seen:
+            continue
+        global_seen.add(ckey)
+        dice_num += dn_i
+        dice_den += dd_i
+        for ek, ev in cube_m.items():
+            if math.isfinite(ev):
+                sums[ek] = sums.get(ek, 0.0) + ev
+                counts[ek] = counts.get(ek, 0) + 1
 
     res = {k: sums[k] / max(counts[k], 1) for k in sums}
     res["band_dice"] = dice_num / max(dice_den, 1.0)
-    res["n_val_cubes"] = float(len(seen_cubes))
+    res["n_val_cubes"] = float(len(global_seen))
     return res
 
 
@@ -839,7 +896,9 @@ def load_v9_config(cfg_path: Path | None) -> dict:
         "batch": 2,
         "accum": 1,
         "workers": 12,
-        "val_workers": 8,
+        "prefetch_factor": 4,
+        "worker_cache_mb": 256,
+        "val_workers": 4,
         "val_batches": 64,
         "n_vis_cubes": 4,
         "multiview_every_n_batches": 1,
@@ -1015,6 +1074,7 @@ def main() -> None:
         index_data,
         "train",
         cache_dir=str(cfg["cache_dir"]),
+        worker_cache_mb=int(cfg["worker_cache_mb"]),
         side=int(cfg["side"]),
         jitter_vx=int(cfg["jitter_vx"]),
         points_per_sheet=int(cfg["points_per_sheet"]),
@@ -1027,6 +1087,7 @@ def main() -> None:
         rank=rank,
         sample_offset=sample_offset,
     )
+    train_pf = int(cfg.get("prefetch_factor", 4)) if int(cfg["workers"]) > 0 else None
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
@@ -1036,48 +1097,80 @@ def main() -> None:
         drop_last=True,
         collate_fn=collate_v9_batch,
         persistent_workers=int(cfg["workers"]) > 0,
-        prefetch_factor=2 if int(cfg["workers"]) > 0 else None,
+        prefetch_factor=train_pf,
+        worker_init_fn=_v9_worker_init_fn if int(cfg["workers"]) > 0 else None,
     )
 
-    val_loader = None
-    if is_main:
-        val_ds = AtlasV9Dataset(
-            index_data,
-            "val",
-            cache_dir=str(cfg["cache_dir"]),
-            side=int(cfg["side"]),
-            points_per_sheet=int(cfg["points_per_sheet"]),
-            base_seed=int(cfg["seed"]),
-        )
-        val_loader = DataLoader(
-            val_ds,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=int(cfg["val_workers"]),
-            pin_memory=(device.type == "cuda"),
-            collate_fn=collate_v9_batch,
-            persistent_workers=int(cfg["val_workers"]) > 0,
-        )
+    val_ds_full = AtlasV9Dataset(
+        index_data,
+        "val",
+        cache_dir=str(cfg["cache_dir"]),
+        worker_cache_mb=min(int(cfg["worker_cache_mb"]), 512),
+        side=int(cfg["side"]),
+        points_per_sheet=int(cfg["points_per_sheet"]),
+        base_seed=int(cfg["seed"]),
+    )
+    max_val_cubes = min(len(val_ds_full), int(cfg["val_batches"]) * batch_size)
+    if is_ddp:
+        # Contiguous shards so rank 0 owns [0..n0) and renders the exact same cube0..cube3 visual audits!
+        base_n, rem = divmod(max_val_cubes, world_size)
+        v_start = rank * base_n + min(rank, rem)
+        v_end = v_start + base_n + (1 if rank < rem else 0)
+        val_ds_local: torch.utils.data.Dataset = Subset(val_ds_full, list(range(v_start, v_end)))
+    else:
+        val_ds_local = Subset(val_ds_full, list(range(max_val_cubes)))
+    val_nw = int(cfg["val_workers"])
+    val_loader = DataLoader(
+        val_ds_local,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=val_nw,
+        pin_memory=False,
+        collate_fn=collate_v9_batch,
+        persistent_workers=False,
+        prefetch_factor=2 if val_nw > 0 else None,
+        worker_init_fn=_v9_worker_init_fn if val_nw > 0 else None,
+    )
+    # Materialize deterministic val shard into CPU RAM on first val (~1.8 GB/rank) so subsequent vals have 0ms data load!
+    val_cached_batches: list[dict] | None = None
+
+    def _get_val_batches() -> list[dict]:
+        nonlocal val_cached_batches
+        if val_cached_batches is None:
+            val_cached_batches = list(val_loader)
+        return val_cached_batches
+
+    val_compiled_bs = (1, batch_size) if use_compile else ()
 
     log_path = out_dir / "log.jsonl"
-    if is_main and bool(cfg.get("val_on_start", True)) and not _has_logged_val_step(log_path, start_step):
+    run_start_val = bool(cfg.get("val_on_start", True)) and not _has_logged_val_step(log_path, start_step)
+    if is_ddp:
+        flag_t = torch.tensor([1 if (is_main and run_start_val) else 0], device=device)
+        dist.broadcast(flag_t, src=0)
+        run_start_val = bool(flag_t.item())
+    if run_start_val:
         vm = run_validation(
-            ema_base, val_loader, device, out_dir, start_step,
+            ema_base, _get_val_batches(), device, out_dir, start_step,
             max_batches=int(cfg["val_batches"]),
             n_vis_cubes=int(cfg.get("n_vis_cubes", 4)),
+            ema_compiled=(ema_model if use_compile else None),
+            compiled_batch_sizes=val_compiled_bs,
+            is_ddp=is_ddp,
+            is_main=is_main,
         )
-        sel_s = compute_best_selection_score(vm)
-        print(
-            f"[VAL {start_step:06d} start] dice={vm.get('band_dice',0):.3f} deg={vm.get('orient_deg_err',0):.1f} | "
-            f"cert={vm.get('err_true_cert',0):.2f}vx true={vm.get('err_true',0):.2f}vx "
-            f"wc_acc={vm.get('wrap_count_exact_acc',0):.2f} wc_mae={vm.get('wrap_count_mae',0):.2f} | "
-            f"iso_sup={vm.get('iso_precision_sup',0):.2f} iso_nr={vm.get('iso_precision_near',0):.2f} "
-            f"stall={vm.get('band_stall_frac',0):.3f} dp48={vm.get('delta_phi_48_rms',0):.3f} dp96={vm.get('delta_phi_96_rms',0):.3f} "
-            f"sel={sel_s:.3f}",
-            flush=True,
-        )
-        with open(log_path, "a") as lf:
-            lf.write(json.dumps({"kind": "val", "step": start_step, "sel_score": sel_s, **vm}) + "\n")
+        if is_main:
+            sel_s = compute_best_selection_score(vm)
+            print(
+                f"[VAL {start_step:06d} start] dice={vm.get('band_dice',0):.3f} deg={vm.get('orient_deg_err',0):.1f} | "
+                f"cert={vm.get('err_true_cert',0):.2f}vx true={vm.get('err_true',0):.2f}vx "
+                f"wc_acc={vm.get('wrap_count_exact_acc',0):.2f} wc_mae={vm.get('wrap_count_mae',0):.2f} | "
+                f"iso_sup={vm.get('iso_precision_sup',0):.2f} iso_nr={vm.get('iso_precision_near',0):.2f} "
+                f"stall={vm.get('band_stall_frac',0):.3f} dp48={vm.get('delta_phi_48_rms',0):.3f} dp96={vm.get('delta_phi_96_rms',0):.3f} "
+                f"sel={sel_s:.3f}",
+                flush=True,
+            )
+            with open(log_path, "a") as lf:
+                lf.write(json.dumps({"kind": "val", "step": start_step, "sel_score": sel_s, **vm}) + "\n")
     if is_ddp:
         dist.barrier()
 
@@ -1203,12 +1296,16 @@ def main() -> None:
             acc_n = 0
 
         if step % int(cfg["val_every"]) == 0 or step == total_steps:
+            vm = run_validation(
+                ema_base, _get_val_batches(), device, out_dir, step,
+                max_batches=int(cfg["val_batches"]),
+                n_vis_cubes=int(cfg.get("n_vis_cubes", 4)),
+                ema_compiled=(ema_model if use_compile else None),
+                compiled_batch_sizes=val_compiled_bs,
+                is_ddp=is_ddp,
+                is_main=is_main,
+            )
             if is_main:
-                vm = run_validation(
-                    ema_base, val_loader, device, out_dir, step,
-                    max_batches=int(cfg["val_batches"]),
-                    n_vis_cubes=int(cfg.get("n_vis_cubes", 4)),
-                )
                 sel_s = compute_best_selection_score(vm)
                 print(
                     f"[VAL {step:06d}] dice={vm.get('band_dice',0):.3f} deg={vm.get('orient_deg_err',0):.1f} | "
@@ -1241,6 +1338,9 @@ def main() -> None:
                     torch.save(payload, out_dir / f"ckpt_{step:06d}.pt")
             if is_ddp:
                 dist.barrier()
+            # Reset step timer after validation+checkpoint so next [IT] log reflects pure train throughput
+            t_log = time.time()
+            data_t = 0.0
 
     if is_ddp:
         dist.destroy_process_group()

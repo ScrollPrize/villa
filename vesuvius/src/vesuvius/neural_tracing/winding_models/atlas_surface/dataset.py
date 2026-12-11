@@ -1003,7 +1003,7 @@ class AtlasV9Dataset(Dataset):
         surf = tifxyz.read(path)
         item = (np.asarray(surf.xyz, dtype=np.float32), np.asarray(surf.valid, dtype=bool))
         self._surf_cache[path] = item
-        if len(self._surf_cache) > 256:
+        if len(self._surf_cache) > 4096:
             self._surf_cache.popitem(last=False)
         return item
 
