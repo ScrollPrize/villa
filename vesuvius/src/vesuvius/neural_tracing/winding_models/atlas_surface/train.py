@@ -57,7 +57,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     invert_oh_to_vol,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
-    save_v9_sheets_3d_figure,
+    save_v9_flattened_sheets_figure,
 )
 from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
 
@@ -755,13 +755,12 @@ def run_validation(
                         save_targets_path=(None if tgt_path.exists() else tgt_path),
                         targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}] | certified k={sorted({int(v) for v in s_wid_np.tolist() if int(v) >= 0})}",
                     )
-                    save_v9_sheets_3d_figure(
-                        vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets3d.png",
+                    save_v9_flattened_sheets_figure(
+                        vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets.png",
                         batch["ct"][ci].numpy(),
-                        bp_i,
-                        out["Q"][out_i],
-                        out["phi_96"][out_i],
-                        f"VAL Step {step} 3D Sheets | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}]",
+                        phi_al[0, 0].detach().float().cpu().numpy(),
+                        f"VAL Step {step} Flattened Sheets | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}]",
+                        band_p_np=bp_i[0].detach().float().cpu().numpy(),
                         z_slice=z_sl,
                     )
                     vis_done += 1
@@ -808,13 +807,12 @@ def run_validation(
             save_targets_path=(None if tgt_path.exists() else tgt_path),
             targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
         )
-        save_v9_sheets_3d_figure(
-            vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets3d.png",
+        save_v9_flattened_sheets_figure(
+            vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets.png",
             fb["ct"],
-            torch.from_numpy(fb["band_p"]),
-            fb["Q"],
-            fb["phi_96"],
-            f"VAL Step {step} 3D Sheets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
+            fb["phi_al"],
+            f"VAL Step {step} Flattened Sheets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
+            band_p_np=fb["band_p"],
             z_slice=z_sl,
         )
         vis_done += 1

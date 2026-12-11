@@ -237,7 +237,7 @@ def infer_cube_all_windings(
     *,
     band_mask_thresh: float = 0.45,
     align_band_thresh: float = 0.50,
-    snap_ridge: bool = True,
+    snap_ridge: bool = False,
     snap_band_thresh: float = 0.50,
     max_snap_vx: float = 1.5,
     min_verts: int = 32,
@@ -622,153 +622,286 @@ def stitch_tiles_volume(
     }
 
 
-@torch.no_grad()
-def save_v9_sheets_3d_figure(
+def _trilinear_sample_2d_slice(img2d: np.ndarray, rr: np.ndarray, cc: np.ndarray) -> np.ndarray:
+    """Fast vectorized bilinear sampling of a `(H, W)` float32/uint8 image at float `(rr, cc)`."""
+    h, w = img2d.shape
+    r = np.clip(rr, 0.0, float(h - 1) - 1e-4)
+    c = np.clip(cc, 0.0, float(w - 1) - 1e-4)
+    r0 = np.floor(r).astype(np.int32)
+    c0 = np.floor(c).astype(np.int32)
+    r1 = r0 + 1
+    c1 = c0 + 1
+    dr = r - r0
+    dc = c - c0
+    return (
+        img2d[r0, c0].astype(np.float32) * (1.0 - dr) * (1.0 - dc)
+        + img2d[r0, c1].astype(np.float32) * (1.0 - dr) * dc
+        + img2d[r1, c0].astype(np.float32) * dr * (1.0 - dc)
+        + img2d[r1, c1].astype(np.float32) * dr * dc
+    )
+
+
+def flatten_winding_sheet_ct(
+    ct_np: np.ndarray,
+    phi_al_np: np.ndarray,
+    k_val: float,
+    *,
+    band_p_np: np.ndarray | None = None,
+    slice_axis: int | None = None,
+) -> dict[str, object] | None:
+    """Intersect the raw integer phase surface `phi_al == k_val` (ZERO ridge snapping!) directly
+    with the CT volume and arc-length flatten it into a 2D textured papyrus sheet image.
+
+    Slices along `slice_axis` (auto-selected as the axis most parallel to the sheet, typically Z=0
+    in Herculaneum scrolls), extracts exact sub-voxel 2D `phi == k_val` marching-squares polylines
+    via `contourpy`, resamples each row at exact 1-voxel arc length (`ds = 1.0 vx`), aligns row
+    anchors across consecutive slices to prevent shear, and samples raw CT directly on the surface.
+
+    Returns dict with:
+      - `image`: `(H, W)` float32 raw CT texture (`NaN` where the sheet does not exist on a row)
+      - `band_mean`: float mean `band_p` on the raw `phi == k_val` surface (if `band_p_np` given)
+      - `slice_axis`: int slicing axis used (`0=Z, 1=Y, 2=X`)
+      - `n_rows`: int number of valid rows
+      - `n_cols`: int width in arc-length voxels
+    or `None` if the surface is too small (`< 16` rows or `< 16` vx median width).
+    """
+    import contourpy
+
+    side = int(ct_np.shape[0])
+    if slice_axis is None:
+        # Pick the axis most parallel to the sheet (smallest |mean(grad_axis phi)| on foreground)
+        gz, gy, gx = np.gradient(phi_al_np[::2, ::2, ::2])
+        fg2 = ct_np[::2, ::2, ::2] > 0
+        if fg2.any():
+            means = [float(np.abs(gz[fg2]).mean()), float(np.abs(gy[fg2]).mean()), float(np.abs(gx[fg2]).mean())]
+        else:
+            means = [float(np.abs(gz).mean()), float(np.abs(gy).mean()), float(np.abs(gx).mean())]
+        # Prefer Z (axis 0) whenever it is reasonably parallel (within 1.35x of min) for natural scroll view
+        ax_min = int(np.argmin(means))
+        slice_ax = 0 if means[0] <= 1.35 * max(means[ax_min], 1e-6) else ax_min
+    else:
+        slice_ax = int(slice_axis)
+
+    # Move slice_ax to axis 0 -> working volume is (S, H, W)
+    ct_v = np.moveaxis(ct_np, slice_ax, 0)
+    phi_v = np.moveaxis(phi_al_np, slice_ax, 0)
+    bp_v = np.moveaxis(band_p_np, slice_ax, 0) if band_p_np is not None else None
+
+    rows_ct: dict[int, tuple[np.ndarray, int]] = {}  # r -> (vals_1d, anchor_idx)
+    bp_samples: list[np.ndarray] = []
+    prev_poly: np.ndarray | None = None
+    prev_anchor_pt: np.ndarray | None = None
+
+    for r in range(side):
+        sl_phi = phi_v[r]
+        if float(sl_phi.min()) > float(k_val) or float(sl_phi.max()) < float(k_val):
+            continue
+        cg = contourpy.contour_generator(z=sl_phi)
+        lines = cg.lines(float(k_val))
+        if not lines:
+            continue
+
+        # Pick the longest continuous polyline (contourpy returns (N, 2) in (x=col, y=row) order)
+        poly = max(lines, key=lambda arr: arr.shape[0]).astype(np.float32)
+        if poly.shape[0] < 8:
+            continue
+
+        # Keep consistent tangent orientation across consecutive slices
+        if prev_poly is not None:
+            v_prev = prev_poly[-1] - prev_poly[0]
+            v_cur = poly[-1] - poly[0]
+            if float(np.dot(v_prev, v_cur)) < 0.0:
+                poly = poly[::-1].copy()
+
+        # Resample at exact 1-voxel arc-length spacing ds = 1.0 vx
+        diffs = np.diff(poly, axis=0)
+        seg_len = np.sqrt((diffs * diffs).sum(axis=1))
+        cum_s = np.concatenate([[0.0], np.cumsum(seg_len)])
+        total_len = float(cum_s[-1])
+        if total_len < 12.0:
+            continue
+
+        n_s = int(np.floor(total_len)) + 1
+        s_grid = np.linspace(0.0, total_len, n_s, dtype=np.float32)
+        cols = np.interp(s_grid, cum_s, poly[:, 0]).astype(np.float32)
+        rows2d = np.interp(s_grid, cum_s, poly[:, 1]).astype(np.float32)
+        pts2d = np.stack((cols, rows2d), axis=-1)
+
+        # Anchor horizontal alignment to nearest point to previous slice's anchor (zero shear!)
+        if prev_anchor_pt is None:
+            anc_i = n_s // 2
+        else:
+            d2 = ((pts2d - prev_anchor_pt[None, :]) ** 2).sum(axis=1)
+            anc_i = int(np.argmin(d2))
+        prev_anchor_pt = pts2d[anc_i]
+        prev_poly = poly
+
+        # Sample raw CT directly on the exact phi == k_val surface (no snapping!)
+        ct_vals = _trilinear_sample_2d_slice(ct_v[r], rows2d, cols)
+        # Mask out exact ct == 0 out-of-volume padding
+        in_fg = _trilinear_sample_2d_slice((ct_v[r] > 0).astype(np.float32), rows2d, cols) > 0.5
+        ct_vals = np.where(in_fg, ct_vals, np.nan)
+        rows_ct[r] = (ct_vals, anc_i)
+
+        if bp_v is not None:
+            bp_vals = _trilinear_sample_2d_slice(bp_v[r], rows2d, cols)
+            if in_fg.any():
+                bp_samples.append(bp_vals[in_fg])
+
+    if len(rows_ct) < 16:
+        return None
+
+    # Pack aligned rows into a tight 2D flattened image `(H_span, W_span)`
+    r_lo = min(rows_ct.keys())
+    r_hi = max(rows_ct.keys())
+    max_left = max(anc_i for _, anc_i in rows_ct.values())
+    max_right = max(len(vals) - anc_i for vals, anc_i in rows_ct.values())
+    h_img = r_hi - r_lo + 1
+    w_img = max_left + max_right
+    if w_img < 16:
+        return None
+
+    img = np.full((h_img, w_img), np.nan, dtype=np.float32)
+    for r, (vals, anc_i) in rows_ct.items():
+        c0 = max_left - anc_i
+        img[r - r_lo, c0 : c0 + len(vals)] = vals
+
+    # Trim columns that are completely NaN
+    col_valid = np.isfinite(img).any(axis=0)
+    if not col_valid.any():
+        return None
+    c_idx = np.flatnonzero(col_valid)
+    img = img[:, int(c_idx[0]) : int(c_idx[-1]) + 1]
+
+    band_mean = float(np.concatenate(bp_samples).mean()) if bp_samples else float("nan")
+    return {
+        "image": img,
+        "band_mean": band_mean,
+        "slice_axis": slice_ax,
+        "n_rows": int(img.shape[0]),
+        "n_cols": int(img.shape[1]),
+    }
+
+
+def save_v9_flattened_sheets_figure(
     out_path,
     ct_np: np.ndarray,
-    band_p_t: torch.Tensor,
-    Q_t: torch.Tensor,
-    phi_96_t: torch.Tensor,
+    phi_al_np: np.ndarray,
     title: str,
     *,
+    band_p_np: np.ndarray | None = None,
     z_slice: int | None = None,
-    band_mask_thresh: float = 0.45,
-    max_faces_total: int = 16000,
+    max_sheets: int = 7,
 ) -> int:
-    """Extract all integer `phi = k` wraps via `infer_cube_all_windings` (at 96^3 for fast,
-    smooth 3D meshing, scaled into 192^3 voxel coords) and render a crisp 1x3 3D sheets figure:
-      [0] 3D lit isometric view (elev=26, azim=-55) colored sequentially by wrap `k`
-      [1] 3D lit side-stack view (elev=10, azim=25) showing wrap spacing & non-intersection
-      [2] XY Raw CT (`Z=z_sl`) + extracted ridge-snapped sheet cross-sections colored by `k`
-    Returns the number of extracted windings.
+    """Render a crisp 2x4 contact sheet of **2D flattened raw-CT textured papyrus sheets**
+    sampled directly on the raw `phi_aligned == k` isosurfaces (ZERO ridge snapping!):
+      - Panel 0: Raw XY CT slice (`Z=z_sl`) with the exact rendered `phi = k` contours overlaid & labeled
+      - Panels 1..7: 2D flattened CT texture images for up to 7 individual wraps `k` (1:1 voxel arc-length)
+    Returns the number of rendered flattened sheets.
     """
     from pathlib import Path
     import matplotlib
     matplotlib.use("Agg")
+    import matplotlib.patheffects as pe
     import matplotlib.pyplot as plt
-    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
     out_p = Path(out_path)
     side = int(ct_np.shape[0])
     z_sl = int(z_slice) if z_slice is not None else side // 2
 
-    # Run extraction cleanly at 96^3 (matches phi_96 native resolution -> fast ~0.15s & smooth faces)
-    bp_4d = band_p_t.detach().float().cpu()
-    if bp_4d.ndim == 3:
-        bp_4d = bp_4d[None, None]
-    elif bp_4d.ndim == 4:
-        bp_4d = bp_4d[None]
-    Q_5d = Q_t.detach().float().cpu()
-    if Q_5d.ndim == 4:
-        Q_5d = Q_5d[None]
-    p96_5d = phi_96_t.detach().float().cpu()
-    if p96_5d.ndim == 3:
-        p96_5d = p96_5d[None, None]
-    elif p96_5d.ndim == 4:
-        p96_5d = p96_5d[None]
+    fg = ct_np > 0
+    pf_fg = phi_al_np[fg]
+    pf_fg = pf_fg[np.isfinite(pf_fg)]
+    if pf_fg.size == 0:
+        return 0
 
-    s96 = int(p96_5d.shape[2])
-    scale = float(side) / float(s96)
-    bp_96 = F.avg_pool3d(bp_4d, kernel_size=2, stride=2) if int(bp_4d.shape[2]) == 2 * s96 else bp_4d
-    Q_96 = F.avg_pool3d(Q_5d, kernel_size=2, stride=2) if int(Q_5d.shape[2]) == 2 * s96 else Q_5d
+    k_lo = int(math.ceil(float(np.percentile(pf_fg, 1.0))))
+    k_hi = int(math.floor(float(np.percentile(pf_fg, 99.0))))
+    cand_ks = list(range(k_lo, k_hi + 1))
 
-    ext = infer_cube_all_windings(
-        bp_96,
-        Q_96,
-        p96_5d,
-        band_mask_thresh=float(band_mask_thresh),
-        align_band_thresh=0.50,
-        snap_ridge=True,
-        snap_band_thresh=0.45,
-        max_snap_vx=1.0,
-        min_verts=24,
-    )
-    windings = ext["windings"]
+    # Flatten every candidate integer wrap and keep valid substantial sheets
+    rendered: list[tuple[int, dict]] = []
+    for k in cand_ks:
+        res = flatten_winding_sheet_ct(ct_np, phi_al_np, float(k), band_p_np=band_p_np)
+        if res is not None and int(np.isfinite(res["image"]).sum()) >= 2000:
+            rendered.append((k, res))
 
-    fig = plt.figure(figsize=(20.5, 6.8))
-    ax1 = fig.add_subplot(1, 3, 1, projection="3d")
-    ax2 = fig.add_subplot(1, 3, 2, projection="3d")
-    ax3 = fig.add_subplot(1, 3, 3)
+    # If more than max_sheets, pick evenly spaced wraps across the cube so all regions are visible
+    if len(rendered) > int(max_sheets):
+        pick_idx = np.linspace(0, len(rendered) - 1, int(max_sheets), dtype=int)
+        rendered = [rendered[int(i)] for i in pick_idx]
 
-    vmin, vmax = float(np.percentile(ct_np, 2)), float(np.percentile(ct_np, 98))
-    ax3.imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    vmin, vmax = float(np.percentile(ct_np[fg], 2)), float(np.percentile(ct_np[fg], 98))
+    cmap_turbo = plt.get_cmap("turbo")
+    ax_names = ("Z", "Y", "X")
 
-    if windings:
-        ks = [int(w["k"]) for w in windings]
-        k_lo, k_hi = min(ks), max(ks)
-        k_span = max(k_hi - k_lo, 1)
-        cmap = plt.get_cmap("turbo")
+    fig, axes = plt.subplots(2, 4, figsize=(21.0, 10.8))
+    axes_flat = axes.ravel()
 
-        total_faces = sum(int(w["faces"].shape[0]) for w in windings)
-        stride = max(1, int(math.ceil(float(total_faces) / float(max(max_faces_total, 1)))))
-
-        light_dir = np.array([0.38, -0.48, 0.79], dtype=np.float32)
-        light_dir /= np.linalg.norm(light_dir)
-
-        all_tris = []
-        all_rgba = []
-        for w in windings:
-            verts_zyx = np.asarray(w["verts_zyx"], dtype=np.float32) * scale
-            faces = np.asarray(w["faces"], dtype=np.int32)
-            col_rgb = np.array(cmap(0.08 + 0.84 * (int(w["k"]) - k_lo) / k_span)[:3], dtype=np.float32)
-
-            # Panel 3: cross-section of extracted 3D sheet vertices near Z = z_sl
-            near_sl = np.abs(verts_zyx[:, 0] - float(z_sl)) <= 2.0
-            if near_sl.any():
-                ax3.scatter(
-                    verts_zyx[near_sl, 2],
-                    verts_zyx[near_sl, 1],
-                    s=5.0,
-                    color=col_rgb,
-                    alpha=0.92,
-                    linewidths=0,
+    # Panel 0: XY CT slice with exact rendered phi = k contours colored & labeled to match Panels 1..7
+    ax0 = axes_flat[0]
+    ax0.imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    colors_k = [
+        cmap_turbo(0.08 + 0.84 * i / max(len(rendered) - 1, 1)) for i in range(len(rendered))
+    ]
+    for (k, _res), col in zip(rendered, colors_k):
+        try:
+            cs = ax0.contour(
+                np.ma.masked_where(ct_np[z_sl] == 0, phi_al_np[z_sl]),
+                levels=[float(k)],
+                colors=[col],
+                linewidths=2.0,
+            )
+            segs = [s for s in (cs.allsegs[0] if getattr(cs, "allsegs", None) else []) if len(s) > 0]
+            if segs:
+                longest = max(segs, key=lambda s: len(s))
+                mid_pt = longest[len(longest) // 2]
+                ax0.text(
+                    float(mid_pt[0]),
+                    float(mid_pt[1]),
+                    f"k={k}",
+                    color="white",
+                    fontsize=8.5,
+                    fontweight="bold",
+                    ha="center",
+                    va="center",
+                    path_effects=[pe.withStroke(linewidth=2.2, foreground="black")],
+                    bbox=dict(boxstyle="round,pad=0.12", facecolor=col, edgecolor="black", alpha=0.88, lw=0.6),
                 )
+        except ValueError:
+            pass
+    ax0.set_title(f"Reference CT (Z={z_sl}) + raw phi=k (no snap)", fontsize=9.5)
+    ax0.axis("off")
 
-            if faces.shape[0] == 0:
-                continue
-            f_sub = faces[::stride]
-            # Plot in (X, Y, Z) display coordinates so Z points up cleanly
-            verts_xyz = verts_zyx[:, [2, 1, 0]]
-            tris = verts_xyz[f_sub]  # (F, 3, 3)
-            e1 = tris[:, 1] - tris[:, 0]
-            e2 = tris[:, 2] - tris[:, 0]
-            fn = np.cross(e1, e2)
-            fn_len = np.linalg.norm(fn, axis=-1, keepdims=True)
-            fn_u = fn / np.maximum(fn_len, 1e-6)
-            shade = 0.38 + 0.62 * np.abs((fn_u * light_dir[None, :]).sum(axis=-1))
-            rgb = np.clip(col_rgb[None, :] * shade[:, None], 0.0, 1.0)
-            rgba = np.concatenate([rgb, np.full((tris.shape[0], 1), 0.92, dtype=np.float32)], axis=-1)
-            all_tris.append(tris)
-            all_rgba.append(rgba)
+    # Panels 1..7: Flattened 2D raw-CT textured papyrus sheets
+    for slot in range(1, 8):
+        ax = axes_flat[slot]
+        if slot - 1 >= len(rendered):
+            ax.axis("off")
+            continue
+        k, res = rendered[slot - 1]
+        col = colors_k[slot - 1]
+        img = res["image"]
+        # Use a dark background for NaN (where sheet exited cube) so sheet shape is clear
+        cmap_gray = plt.get_cmap("gray").copy()
+        cmap_gray.set_bad(color=(0.08, 0.08, 0.14))
+        ax.imshow(img, cmap=cmap_gray, vmin=vmin, vmax=vmax, aspect="equal")
+        bm_str = f" | bp={res['band_mean']:.2f}" if math.isfinite(res["band_mean"]) else ""
+        ax.set_title(
+            f"Wrap k={k} ({res['n_rows']}x{res['n_cols']} vx, ax={ax_names[res['slice_axis']]}){bm_str}",
+            fontsize=9.5,
+            color="black",
+            bbox=dict(boxstyle="round,pad=0.18", facecolor=col, edgecolor="black", alpha=0.30, lw=0.7),
+        )
+        ax.set_xticks([])
+        ax.set_yticks([])
 
-        if all_tris:
-            tris_cat = np.concatenate(all_tris, axis=0)
-            rgba_cat = np.concatenate(all_rgba, axis=0)
-            for ax3d, elev, azim, vtitle in (
-                (ax1, 26, -55, f"1. 3D Extracted Sheets ({len(windings)} wraps, k={k_lo}..{k_hi}) — Iso"),
-                (ax2, 10, 28, f"2. 3D Extracted Sheets (side stack view)"),
-            ):
-                poly = Poly3DCollection(tris_cat, facecolors=rgba_cat, edgecolors="none", antialiased=False)
-                ax3d.add_collection3d(poly)
-                ax3d.set_xlim(0, side)
-                ax3d.set_ylim(0, side)
-                ax3d.set_zlim(0, side)
-                ax3d.set_xlabel("X", fontsize=8)
-                ax3d.set_ylabel("Y", fontsize=8)
-                ax3d.set_zlabel("Z", fontsize=8)
-                ax3d.view_init(elev=elev, azim=azim)
-                ax3d.set_title(vtitle, fontsize=10)
-    else:
-        for ax3d in (ax1, ax2):
-            ax3d.text2D(0.5, 0.5, "No windings extracted above band_p > 0.45", ha="center", va="center", transform=ax3d.transAxes)
-            ax3d.set_title("3D Extracted Sheets (none)", fontsize=10)
-
-    ax3.set_title(f"3. XY CT (Z={z_sl}) + Extracted 3D Sheet Cross-Sections", fontsize=10)
-    ax3.axis("off")
-
-    fig.suptitle(f"{title} | extracted={len(windings)} wraps (circ_R={ext['circ_R']:.2f})", fontsize=11.5)
+    fig.suptitle(
+        f"{title} | {len(rendered)} raw phi=k flattened CT sheets (ZERO ridge snapping)",
+        fontsize=12,
+    )
     fig.tight_layout()
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_p, dpi=130)
+    fig.savefig(out_p, dpi=135)
     plt.close(fig)
-    return len(windings)
+    return len(rendered)

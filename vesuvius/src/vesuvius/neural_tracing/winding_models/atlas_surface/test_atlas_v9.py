@@ -911,11 +911,15 @@ def test_audit_figure_helpers_smoke(tmp_path):
     )
     assert mv_png.exists() and mv_png.stat().st_size > 1000
 
-    # 5) 3D extracted sheets figure
-    from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import save_v9_sheets_3d_figure
-    s3d_png = tmp_path / "val_sheets3d.png"
-    n_w = save_v9_sheets_3d_figure(s3d_png, ct, torch.from_numpy(bp), Q_t, p96[0], "Smoke 3D sheets")
-    assert n_w >= 1 and s3d_png.exists() and s3d_png.stat().st_size > 1000
+    # 5) 2D flattened raw-CT sheets contact sheet (zero ridge snapping!)
+    from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+        save_v9_flattened_sheets_figure,
+    )
+    sh_png = tmp_path / "val_sheets.png"
+    n_w = save_v9_flattened_sheets_figure(
+        sh_png, ct, phi_al, "Smoke flattened sheets", band_p_np=bp
+    )
+    assert n_w >= 1 and sh_png.exists() and sh_png.stat().st_size > 1000
 
 
 
