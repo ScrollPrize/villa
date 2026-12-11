@@ -1304,6 +1304,45 @@ def test_places_from_the_motors_under_the_eight_orientations():
         G.places_from_motors(unnamed, start)
 
 
+def test_the_motors_plane_is_told_by_the_tiles_it_places_apart():
+    """The orientation of the motors' plane from a trial of the eight: the patches each of the anchor's edges
+    accepted under each. ESRF's 2026 mosaics put three tiles on a ring about the anchor, two of them along one motor
+    (u = 0): (v, -u) and (v, u) place those two alike and differ in the third alone. Those two edges accept as many
+    under both, so the totals are close (57 against 38); the edge they place apart, 19 against nothing, tells them."""
+    f = np.arange(2 * PER_TURN)
+    stretch = lambda: dict(name="helix", helix=True, angle_deg=f * 360.0 / PER_TURN, rows=-f * 300.0 / PER_TURN)
+    motors = [(0.0, 0.0), (0.0, 1746.0), (-1512.0, 873.0), (0.0, -1746.0)]           # test2's T0-01, T1-01, T1-02, T1-04 [px]
+    scans = [dict(name=f"T{k}", axis=301.3, on_stage=list(m), moved_on_stage=k > 0, stretches=[stretch()]) for k, m in enumerate(motors)]
+    acq = G.acquisition(dict(rows=ROWS, cols=COLS, per_turn=PER_TURN, scans=scans))
+    start = dict(scans=[dict(axis=300.0) for _ in motors])
+    edges = [(0, 1), (0, 2), (0, 3)]
+    def trial(o0, o1):
+        return [o0, o1] + [[0, 0, 0]] * 6
+    got = G.choose_motor_orientation(acq, start, edges, trial([20, 19, 18], [20, 0, 18]))
+    assert got == dict(orientation=0, clear=True, most=57, against=1, apart=19, rival=0)
+    # the edge they place apart registers under both: nothing tells them apart
+    got = G.choose_motor_orientation(acq, start, edges, trial([20, 19, 18], [20, 19, 18]))
+    assert not got["clear"] and (got["against"], got["apart"], got["rival"]) == (1, 19, 19)
+    # ... or too little under either
+    assert not G.choose_motor_orientation(acq, start, edges, trial([20, 5, 18], [20, 0, 18]))["clear"]
+    # the other, where the record is mirrored
+    got = G.choose_motor_orientation(acq, start, edges, trial([20, 0, 18], [20, 19, 18]))
+    assert got["orientation"] == 1 and got["clear"] and got["against"] == 0
+    # nothing much at all
+    assert not G.choose_motor_orientation(acq, start, edges, trial([5, 4, 3], [5, 0, 3]))["clear"]
+    # the tile they place apart is in none of the edges tried: the trial cannot tell
+    got = G.choose_motor_orientation(acq, start, [(0, 1), (0, 3)], [[20, 18], [20, 18]] + [[0, 0]] * 6)
+    assert not got["clear"] and got["against"] == 1
+    # tiles in a line along one motor: (v, -u) and (v, u) are the same orientation for them
+    line = G.acquisition(dict(rows=ROWS, cols=COLS, per_turn=PER_TURN, scans=[scans[0], scans[1], scans[3]]))
+    got = G.choose_motor_orientation(line, dict(scans=[dict(axis=300.0)] * 3), [(0, 1), (0, 2)], [[20, 18], [20, 18]] + [[0, 0]] * 6)
+    assert got["clear"] and got["orientation"] == 0 and got["against"] >= 2 and got["rival"] == 0
+    with pytest.raises(ValueError, match="one count per orientation"):
+        G.choose_motor_orientation(acq, start, edges, trial([20, 19, 18], [20, 0, 18])[:7])
+    with pytest.raises(ValueError, match="one count per edge"):
+        G.choose_motor_orientation(acq, start, edges, trial([20, 19], [20, 0, 18]))
+
+
 def test_a_mosaics_tiles_are_placed_from_the_motors_in_three_solves():
     """Three tiles whose images differ in scale across the beam, the record's motors off their true places by a few
     pixels. What the geometry step does for a mosaic: each tile's own views solved, the places taken from the

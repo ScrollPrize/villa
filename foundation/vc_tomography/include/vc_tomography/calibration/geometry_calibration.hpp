@@ -533,6 +533,20 @@ inline GeometrySolution solve_geometry(const Acquisition& acq, const std::vector
 // are planned from (plan_tiles), not the places themselves. An error if the record names no such motors.
 constexpr int kMotorOrientations = 8;
 Parameters places_from_motors(const Acquisition& acq, const Parameters& p, int orientation = 0);
+// Which of the eight the motors' plane is, from a trial: accepted[o][e], the patches edges[e] accepted with the tiles
+// placed under orientation o (places_from_motors(acq, p, o)). Taken: the orientation with the most, at least 16. It
+// is told from each other one on the edges the two place apart (a tile of the edge more than a pixel elsewhere)
+// alone: there it needs at least 8 and twice the other's. Two that place every tile of the edges alike are the same
+// (tiles in a line along one motor lie alike under two orientations; the ring of a mosaic about its anchor, those
+// along a motor, alike under two that differ only in the other's sense): what those edges accepted tells them apart
+// in neither. clear: whether it is told from every other; against: the other it is told from least well
+// (-1: none), and on the edges the two place apart, what it accepted (`apart`) and the other (`rival`).
+struct MotorOrientation {
+    int orientation = 0, against = -1;
+    std::size_t most = 0, apart = 0, rival = 0;
+    bool clear = false;
+};
+MotorOrientation choose_motor_orientation(const Acquisition& acq, const Parameters& p, const std::vector<std::array<int, 2>>& edges, const std::vector<std::vector<std::size_t>>& accepted);
 
 // A mosaic's tiles placed against each other: the solve of each tile's own views (`own`) with the tiles'
 // comparisons with each other (`between`: plan_tiles, measured), from `places` (each tile's own parameters with

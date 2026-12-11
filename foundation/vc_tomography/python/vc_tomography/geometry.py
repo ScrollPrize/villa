@@ -315,6 +315,19 @@ def places_from_motors(acquisition_, parameters, orientation=0):
     return json.loads(_core.geometry_places_from_motors(acquisition(acquisition_), _parameters_text(parameters), int(orientation)))
 
 
+def choose_motor_orientation(acquisition_, parameters, edges, accepted):
+    """Which of the eight orientations (places_from_motors) the motors' plane is, from a trial: accepted[o][e], the
+    patches edges[e] accepted with the tiles placed under orientation o. The one with the most (at least 16), told
+    from each other on the edges the two place apart alone: there at least 8 and twice the other's. A dict:
+    orientation, clear (told from every other), most, against (the other told apart least well, -1: none), apart
+    and rival (what the two accepted on the edges they place apart).
+    (vc_tomography::calibration::geometry_calibration::choose_motor_orientation)"""
+    from . import _core
+    o, clear, most, against, apart, rival = _core.geometry_choose_motor_orientation(
+        acquisition(acquisition_), _parameters_text(parameters), [tuple(int(k) for k in e) for e in edges], [[int(v) for v in per] for per in accepted])
+    return dict(orientation=o, clear=clear, most=most, against=against, apart=apart, rival=rival)
+
+
 def solve_tiles(acquisition_, own, between, places, radial_map=True):
     """A mosaic's tiles placed against each other: each tile's own views (`own`) and the tiles' comparisons with
     each other (`between`: measure_tiles), from `places` (the tiles' own parameters with the places the comparisons

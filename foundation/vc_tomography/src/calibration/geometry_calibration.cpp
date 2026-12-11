@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <set>
 
 #include "calibration/util.hpp"
@@ -1341,9 +1342,26 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
     few.tile_positions = options.fast ? 6 : 8, few.tile_bands = 1, few.tile_windows = 1;
     static const char* const kNamed[kMotorOrientations] = {"(v, -u)", "(v, u)", "(-v, u)", "(-v, -u)", "(u, v)", "(u, -v)", "(-u, v)", "(-u, -v)"};
     bool fast_accepted = false;
+    // the patches each edge of the trial accepts with the tiles placed under orientation o
+    std::vector<std::vector<std::size_t>> accepted(kMotorOrientations, std::vector<std::size_t>(trial.size(), 0));
+    const auto try_orientation = [&](int o) {
+        const std::vector<Planned> plan = plan_tiles(acq, placed(o), trial, few);
+        std::vector<int> kept;
+        measure(session, acq, plan, options.device, patch, &kept);
+        std::vector<std::size_t>& per = accepted[static_cast<std::size_t>(o)];
+        for (int i : kept) {
+            const Planned& b = plan[static_cast<std::size_t>(i)];
+            for (std::size_t e = 0; e < trial.size(); ++e)
+                if ((trial[e][0] == b.scan_a && trial[e][1] == b.scan_b) || (trial[e][0] == b.scan_b && trial[e][1] == b.scan_a)) {
+                    ++per[e];
+                    break;
+                }
+        }
+        return kept.size();
+    };
     if (options.fast) {
         found.scores.assign(kMotorOrientations, 0);
-        found.scores[0] = measure(session, acq, plan_tiles(acq, placed(0), trial, few), options.device, patch).size();
+        found.scores[0] = try_orientation(0);
         if (found.scores[0] >= 32) {
             found.orientation = 0;
             fast_accepted = true;
@@ -1355,31 +1373,24 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
         if (options.fast) {
             said = fmt("%zu", found.scores[0]);
             for (int o = 1; o < kMotorOrientations; ++o) {
-                found.scores[static_cast<std::size_t>(o)] = measure(session, acq, plan_tiles(acq, placed(o), trial, few), options.device, patch).size();
+                found.scores[static_cast<std::size_t>(o)] = try_orientation(o);
                 said += fmt(", %zu", found.scores[static_cast<std::size_t>(o)]);
             }
         } else {
             for (int o = 0; o < kMotorOrientations; ++o) {
-                const Parameters p = placed(o);
-                found.scores.push_back(measure(session, acq, plan_tiles(acq, p, trial, few), options.device, patch).size());
+                found.scores.push_back(try_orientation(o));
                 said += fmt("%s%zu", o ? ", " : "", found.scores.back());
             }
         }
-        found.orientation = static_cast<int>(std::max_element(found.scores.begin(), found.scores.end()) - found.scores.begin());
-        // the next best that puts a tile elsewhere (tiles in one line along a motor lie the same under two orientations)
-        const Parameters best_check = placed(found.orientation);
-        std::size_t next = 0;
-        for (int o = 0; o < kMotorOrientations; ++o) {
-            const Parameters p = placed(o);
-            double apart = 0;
-            for (std::size_t k = 0; k < n; ++k) apart = std::max(apart, std::hypot(p.scans[k].d[0] - best_check.scans[k].d[0], p.scans[k].d[1] - best_check.scans[k].d[1]));
-            if (apart > 1.0) next = std::max(next, found.scores[static_cast<std::size_t>(o)]);
-        }
-        say(log, fmt("  the motors' plane in the model's: of the eight orientations the patches accepted between the anchor and its neighbours are %s; taken: d = %s of the motors' (u, v)", said.c_str(),
-                     kNamed[found.orientation]));
-        const std::size_t most = found.scores[static_cast<std::size_t>(found.orientation)];
-        if (most < 16 || most < 2 * next)
-            throw Error("geometry calibration: the tiles do not register with their neighbours where the record's motors put them under any orientation of the motors' plane (accepted patches: " + said + ")");
+        const MotorOrientation chosen = choose_motor_orientation(acq, first.parameters, trial, accepted);
+        found.orientation = chosen.orientation;
+        const std::string versus = chosen.against < 0 ? std::string("no other places a tile elsewhere")
+                                                      : fmt("against %s, on the pairs the two place apart %zu to %zu", kNamed[chosen.against], chosen.apart, chosen.rival);
+        say(log, fmt("  the motors' plane in the model's: of the eight orientations the patches accepted between the anchor and its neighbours are %s; taken: d = %s of the motors' (u, v) (%s)",
+                     said.c_str(), kNamed[found.orientation], versus.c_str()));
+        if (!chosen.clear)
+            throw Error("geometry calibration: the tiles do not register with their neighbours where the record's motors put them under any orientation of the motors' plane (accepted patches: " + said +
+                        "; " + versus + ")");
     }
     const Parameters places = placed(found.orientation);
     const PlanCounts tile_plan_counts = options.fast ? PlanCounts::fast() : PlanCounts{};
@@ -1426,6 +1437,57 @@ Parameters places_from_motors(const Acquisition& acq, const Parameters& p, int o
         out.scans[k].height = 0;
     }
     return out;
+}
+
+MotorOrientation choose_motor_orientation(const Acquisition& acq, const Parameters& p, const std::vector<std::array<int, 2>>& edges, const std::vector<std::vector<std::size_t>>& accepted) {
+    if (accepted.size() != static_cast<std::size_t>(kMotorOrientations)) throw Error("geometry calibration: the trial of the motors' plane has one count per orientation, eight");
+    for (const auto& per : accepted)
+        if (per.size() != edges.size()) throw Error("geometry calibration: the trial of the motors' plane has one count per edge of each orientation");
+    const int n = static_cast<int>(acq.scans.size());
+    for (const auto& e : edges)
+        if (e[0] < 0 || e[0] >= n || e[1] < 0 || e[1] >= n) throw Error("geometry calibration: an edge of the trial names a scan the acquisition does not hold");
+    const auto total = [&](int o) {
+        std::size_t s = 0;
+        for (std::size_t v : accepted[static_cast<std::size_t>(o)]) s += v;
+        return s;
+    };
+    MotorOrientation got;
+    for (int o = 1; o < kMotorOrientations; ++o)
+        if (total(o) > total(got.orientation)) got.orientation = o;
+    got.most = total(got.orientation);
+    std::vector<Parameters> placed;
+    for (int o = 0; o < kMotorOrientations; ++o) placed.push_back(places_from_motors(acq, p, o));
+    const Parameters& best = placed[static_cast<std::size_t>(got.orientation)];
+    bool told = true;
+    double worst = -std::numeric_limits<double>::infinity();
+    for (int o = 0; o < kMotorOrientations; ++o) {
+        if (o == got.orientation) continue;
+        const Parameters& other = placed[static_cast<std::size_t>(o)];
+        const auto elsewhere = [&](int k) {
+            const ScanParameters &a = best.scans[static_cast<std::size_t>(k)], &b = other.scans[static_cast<std::size_t>(k)];
+            return std::hypot(a.d[0] - b.d[0], a.d[1] - b.d[1]) > 1.0;
+        };
+        std::size_t apart = 0, rival = 0;
+        bool any = false;
+        for (std::size_t e = 0; e < edges.size(); ++e) {
+            if (!elsewhere(edges[e][0]) && !elsewhere(edges[e][1])) continue;
+            any = true;
+            apart += accepted[static_cast<std::size_t>(got.orientation)][e], rival += accepted[static_cast<std::size_t>(o)][e];
+        }
+        double margin = 2.0 * static_cast<double>(rival) - static_cast<double>(apart);
+        if (!any) {
+            bool moved = false;
+            for (int k = 0; k < n; ++k) moved = moved || elsewhere(k);
+            if (!moved) continue;   // (the same places: the same orientation)
+            told = false;           // (a tile outside the edges placed apart: the trial cannot tell the two apart)
+            margin = std::numeric_limits<double>::infinity();
+        } else {
+            told = told && apart >= 8 && apart >= 2 * rival;
+        }
+        if (margin > worst) worst = margin, got.against = o, got.apart = apart, got.rival = rival;
+    }
+    got.clear = got.most >= 16 && told;
+    return got;
 }
 
 GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Comparison>& own, const std::vector<Comparison>& between, const Parameters& places, bool radial_map,

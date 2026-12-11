@@ -3,6 +3,7 @@
 // turns them into the dicts its callers know).
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -354,6 +355,15 @@ void bind_geometry_calibration(nb::module_& m) {
         "acquisition"_a, "parameters"_a, "orientation"_a = 0,
         "The parameters with every scan's place from the record's motors, under one of the eight orientations of the motors'\n"
         "plane, as JSON text. (vc_tomography::calibration::geometry_calibration::places_from_motors)");
+    m.def(
+        "geometry_choose_motor_orientation",
+        [](const gc::Acquisition& acq, const std::string& parameters, const std::vector<std::array<int, 2>>& edges, const std::vector<std::vector<std::size_t>>& accepted) {
+            const gc::MotorOrientation o = gc::choose_motor_orientation(acq, parameters_of(acq, parameters), edges, accepted);
+            return nb::make_tuple(o.orientation, o.clear, o.most, o.against, o.apart, o.rival);
+        },
+        "acquisition"_a, "parameters"_a, "edges"_a, "accepted"_a,
+        "Which of the eight the motors' plane is, from the patches each edge accepted under each orientation: (orientation,\n"
+        "clear, most, against, apart, rival). (vc_tomography::calibration::geometry_calibration::choose_motor_orientation)");
     m.def(
         "geometry_solve_tiles",
         [](const gc::Acquisition& acq, const std::vector<std::string>& kinds, Table a, Table b, const std::vector<bool>& opposite, std::size_t n_own, const std::string& places, bool radial_map) {
