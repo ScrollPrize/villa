@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -89,6 +90,85 @@ class InitSnapConfigTest(unittest.TestCase):
 		init_mode = _fit_init_mode(args)
 		cfg.pop("args", None)
 		self.assertTrue(optimizer.load_stages_cfg(cfg, init_mode=init_mode))
+
+
+@unittest.skipUnless(
+	HAS_OPTIMIZER_DEPS,
+	"needs torch and the compiled vc_reader extension to import fit",
+)
+class InitSnapModelInitOverrideTest(unittest.TestCase):
+	"""`init_snap.json`'s shell-dir-crop default applies only to `model-init=seed`.
+
+	`fit.py` rejects `init-mode=shell-dir-crop` with any other `model-init`. The
+	preset's shell-crop default must therefore not stop `--model-init ext` or
+	`--model-init model` runs, which reach the volume read on main. These tests go
+	through `fit._build_parser()` and `fit.main`, the production argument path.
+	"""
+
+	INIT_MODE_ERROR = "init-mode=shell-dir-crop requires args.model-init=seed"
+
+	@classmethod
+	def setUpClass(cls) -> None:
+		try:
+			import fit
+		except ImportError as exc:
+			raise unittest.SkipTest(f"importing fit needs a full villa install: {exc}")
+		cls.fit = fit
+
+	def _parse(self, cfg_path: Path, extra: list[str]):
+		fit = self.fit
+		return fit._parse_args_with_cfg(
+			fit._build_parser(), fit.cli_json.merge_cfgs([str(cfg_path)]), extra
+		)
+
+	def _main_error(self, argv: list[str]) -> str:
+		# The manifest does not exist, so a run that gets past the init-mode check
+		# stops at the volume read, which names the missing `.lasagna.json`.
+		with self.assertRaises(ValueError) as ctx:
+			self.fit.main([*argv, "--input", "missing.json", "--device", "cpu"])
+		return str(ctx.exception)
+
+	def _write_cfg(self, args: dict) -> Path:
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		path = Path(tmp.name) / "cfg.json"
+		path.write_text(json.dumps({"args": args}), encoding="utf-8")
+		return path
+
+	def test_default_preset_is_seed_with_shell_dir_crop(self) -> None:
+		args = self._parse(CONFIG, [])
+		self.assertEqual(args.model_init, "seed")
+		self.assertEqual(args.init_mode, "shell-dir-crop")
+		self.assertIn(".lasagna.json", self._main_error([str(CONFIG)]))
+
+	def test_model_init_ext_gets_past_the_init_mode_check(self) -> None:
+		argv = ["--model-init", "ext", "--tifxyz-init", "surf_tifxyz"]
+		args = self._parse(CONFIG, argv)
+		self.assertEqual(args.model_init, "ext")
+		self.assertEqual(args.tifxyz_init, "surf_tifxyz")
+		self.assertEqual(args.init_mode, "cylinder_seed")
+		msg = self._main_error([str(CONFIG), *argv])
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn(".lasagna.json", msg)
+
+	def test_model_init_model_gets_past_the_init_mode_check(self) -> None:
+		argv = ["--model-init", "model", "--model-input", "model.pt"]
+		args = self._parse(CONFIG, argv)
+		self.assertEqual(args.model_init, "model")
+		self.assertEqual(args.model_input, "model.pt")
+		self.assertEqual(args.init_mode, "cylinder_seed")
+		msg = self._main_error([str(CONFIG), *argv])
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn(".lasagna.json", msg)
+
+	def test_explicit_cli_init_mode_still_requires_seed(self) -> None:
+		argv = ["--model-init", "ext", "--tifxyz-init", "surf_tifxyz", "--init-mode", "shell-dir-crop"]
+		self.assertEqual(self._parse(CONFIG, argv).init_mode, "shell-dir-crop")
+		self.assertIn(self.INIT_MODE_ERROR, self._main_error([str(CONFIG), *argv]))
+
+	def test_config_that_sets_both_model_init_ext_and_shell_dir_crop_still_fails(self) -> None:
+		cfg = self._write_cfg({"model-init": "ext", "init-mode": "shell-dir-crop", "tifxyz-init": "surf_tifxyz"})
+		self.assertIn(self.INIT_MODE_ERROR, self._main_error([str(cfg)]))
 
 
 if __name__ == "__main__":

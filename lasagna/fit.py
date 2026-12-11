@@ -1541,6 +1541,43 @@ def _run_flatten_mode(
 	return 0
 
 
+def _parse_args_with_cfg(
+	parser: argparse.ArgumentParser,
+	cfg: dict,
+	argv_rest: list[str] | None,
+) -> argparse.Namespace:
+	"""Parse the CLI on top of the config's ``args`` defaults.
+
+	A config can default ``init-mode`` to ``shell-dir-crop`` next to
+	``model-init: seed`` (``init.json``, ``init_snap.json``). That default is only
+	meaningful when the model starts from a seed. If the CLI moves ``--model-init``
+	to ``ext`` or ``model``, the config's ``init-mode`` default is dropped back to
+	the parser's own default instead of failing the
+	``init-mode=shell-dir-crop requires args.model-init=seed`` check.
+
+	An ``--init-mode`` given on the CLI, or a config that itself sets a non-seed
+	``model-init``, is left alone and still hits that check.
+	"""
+	cli_only = parser.parse_args(argv_rest or [])
+	stock_init_mode = parser.get_default("init_mode")
+	cli_json.apply_defaults_from_cfg_args(parser, cfg)
+	cfg_model_init = str(parser.get_default("model_init")).strip().lower()
+	args = parser.parse_args(argv_rest or [])
+	if (
+		str(args.model_init).strip().lower() != "seed"
+		and cfg_model_init == "seed"
+		and str(args.init_mode).strip().lower() == "shell-dir-crop"
+		and str(cli_only.init_mode).strip().lower() != "shell-dir-crop"
+	):
+		print(
+			f"[fit] model-init={args.model_init}: ignoring the config default init-mode=shell-dir-crop "
+			"(it applies only to model-init=seed)",
+			flush=True,
+		)
+		args.init_mode = stock_init_mode
+	return args
+
+
 def main(argv: list[str] | None = None, *, lifecycle_fn=None,
 		 state_sink: dict | None = None) -> int:
 	# state_sink: optional dict that receives the flatten checkpoint state as
@@ -1556,8 +1593,7 @@ def main(argv: list[str] | None = None, *, lifecycle_fn=None,
 	cfg_paths = [str(x) for x in cfg_paths]
 	cfg = cli_json.merge_cfgs(cfg_paths)
 	fit_config = copy.deepcopy(cfg)
-	cli_json.apply_defaults_from_cfg_args(parser, cfg)
-	args = parser.parse_args(argv_rest or [])
+	args = _parse_args_with_cfg(parser, cfg, argv_rest)
 
 	model_cfg = cli_model.from_args(args)
 	requested_model_depth = int(model_cfg.depth)
