@@ -23,7 +23,8 @@ namespace vc::objects {
 struct ObjectSyncOptions {
     // Object kinds to sync: "fiber" and/or "point_collection" (required).
     std::vector<std::string> kinds;
-    // Only source objects with this tag. It never causes a retirement.
+    // Only source objects with this tag. Such a sync retires nothing and touches
+    // no relationship that has an end outside the selection.
     std::optional<std::string> sourceTag;
     // Tags added to every synced destination object.
     std::vector<std::string> addTags;

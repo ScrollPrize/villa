@@ -137,7 +137,8 @@ relinks to it. Point collections are never kept.
 
 An owned object the source **retired or deleted** is retired (never deleted),
 unless that would lose relationships the destination made; then it is
-refused. A `--source-tag` filter never retires anything.
+refused. A sync with `--source-tag` retires nothing: a retired or deleted
+source object is not in its selection. Run without the filter to retire.
 
 ## Relationships
 
@@ -148,13 +149,20 @@ applicable to the destination's geometry, or is not yet owned. A source
 relationship that does not apply to the source's own geometry is skipped; one
 whose endpoint is not in sync is skipped until that object syncs. An owned
 destination relationship the source no longer has (or that no longer applies
-there) is removed; that is looked up in the source by UUID, so a `--source-tag`
-filter never removes one. A destination relationship with the same UUID but
+there) is removed; that is looked up in the source by UUID. A destination relationship with the same UUID but
 another kind or other endpoints, or one that is automatic, is refused and left
 as it is, whether or not the source's relationship applies there. A source
 relationship to an object outside the selection (another kind, or without
 `--source-tag`) is reported skipped. The command line lists every refusal and
 failure and the first 50 skips.
+
+A sync with `--source-tag` touches only relationships between two selected
+objects (live in the source, with the tag). A synced relationship with an end
+outside the selection is neither removed nor changed, whatever the source did
+with it since. The update of a selected object that has any relationship to
+an object outside the selection, a pending automatic one included, is refused,
+because the update would remove it. Run without the filter to bring those in
+line.
 
 ## Transactions
 

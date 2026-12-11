@@ -1599,6 +1599,96 @@ void conflictsAndExclusions()
             "excluded endpoint reported");
 }
 
+// A tag filter touches nothing outside its selection: it retires no object and
+// removes no relationship that has an end outside it.
+void tagFilterScope()
+{
+    TemporaryDirectory dir;
+    const auto sourcePath = dir.path / "source.vcobj", destinationPath = dir.path / "destination.vcobj";
+    auto source = create(sourcePath);
+    { auto destination = create(destinationPath); }
+    const auto a = util::newUuid(), b = util::newUuid(), c = util::newUuid(), d = util::newUuid(), e = util::newUuid(),
+               f = util::newUuid(), g = util::newUuid();
+    double offset = 0;
+    for (const auto& uuid : {a, b, c, d, e, f, g}) addFiber(source, uuid, offset += 100);
+    {
+        auto txn = source.write();
+        for (const auto& uuid : {a, b, e, f}) {
+            auto record = *source.objectByUuid(txn, uuid);
+            record.tags.push_back("selected");
+            source.upsertObject(txn, record);
+        }
+        txn.commit();
+    }
+    const auto ab = addLink(source, a, b), bc = addLink(source, b, c), cd = addLink(source, c, d);
+    require(syncObjects(sourcePath, destinationPath, "syncer", fibres()).clean(), "everything synced without a filter");
+    // The destination's own pending detector link from a selected fibre to an unselected one.
+    std::string detected;
+    int64_t bcVersion = 0, cdVersion = 0, detectedVersion = 0;
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        detected = addLink(destination, f, g, R"({"detector":{"name":"t","version":1}})", "pending");
+        bcVersion = *edge(destination, bc)->version;
+        cdVersion = *edge(destination, cd)->version;
+        detectedVersion = *edge(destination, detected)->version;
+    }
+
+    // The source drops all three links and retires an unselected and a selected fibre.
+    {
+        auto txn = source.write();
+        for (const auto& uuid : {ab, bc, cd}) source.removeEdge(txn, uuid);
+        txn.commit();
+    }
+    retire(source, d);
+    retire(source, e);
+    auto only = fibres();
+    only.sourceTag = "selected";
+    for (const bool dryRun : {true, false}) {
+        only.dryRun = dryRun;
+        const auto report = syncObjects(sourcePath, destinationPath, "syncer", only);
+        print(report);
+        require(report.clean() && count(report, "fiber retire") == 0, "a filtered sync retires nothing");
+        require(reported(report, "link-remove", ab), "the link between two selected fibres follows the source");
+        require(!reported(report, "link-remove", bc) && !reported(report, "link-remove", cd),
+                "links with an end outside the filter are not removed");
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(!object(destination, d)->retired && !object(destination, e)->retired, "both fibres stay live");
+        require(edge(destination, bc) && edge(destination, cd), "links outside the selection kept");
+        require(edge(destination, bc)->version == bcVersion && edge(destination, cd)->version == cdVersion, "and not rewritten");
+        require(edge(destination, ab).has_value() == dryRun, "a-b removed by the real run only");
+    }
+    only.dryRun = false;
+    require(idle(syncObjects(sourcePath, destinationPath, "syncer", only)), "the filtered sync converged");
+
+    // A selected fibre's update would take its link to an unselected fibre with it: refused.
+    // So would the update of one with a pending detector link to an unselected fibre.
+    rename(source, b, "changed");
+    rename(source, f, "changed");
+    auto report = syncObjects(sourcePath, destinationPath, "syncer", only);
+    print(report);
+    require(reported(report, "refused", b), "the update would remove a link outside the filter");
+    require(reported(report, "refused", f), "the update would remove a detector link outside the filter");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(object(destination, b)->name != "changed" && edge(destination, bc)->version == bcVersion, "b and its link untouched");
+        require(object(destination, f)->name != "changed" && edge(destination, detected)->version == detectedVersion,
+                "f and its detector link untouched");
+        require(edge(destination, cd)->version == cdVersion, "c-d untouched");
+    }
+
+    // Without the filter the same source retires and removes them.
+    report = syncObjects(sourcePath, destinationPath, "syncer", fibres());
+    print(report);
+    require(report.clean() && reported(report, "retire", d) && reported(report, "retire", e), "the unfiltered sync retires both");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(object(destination, d)->retired && object(destination, e)->retired, "retired");
+        require(object(destination, b)->name == "changed" && !edge(destination, bc), "b updated, its link removed");
+        require(object(destination, f)->name == "changed" && !edge(destination, detected), "f updated, its pending detector link removed");
+    }
+    require(idle(syncObjects(sourcePath, destinationPath, "syncer", fibres())), "converged");
+}
+
 void detectorCopiesBothSides()
 {
     TemporaryDirectory dir;
@@ -1817,6 +1907,7 @@ try {
     relationshipStates();
     detectorsAndRefusals();
     conflictsAndExclusions();
+    tagFilterScope();
     detectorCopiesBothSides();
     coordinatesMove();
     coordinatesMetadata();

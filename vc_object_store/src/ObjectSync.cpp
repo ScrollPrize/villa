@@ -484,7 +484,10 @@ private:
         auto edges = incident(reader, uuid);
         const auto there = sourceCopies(edges);
         for (auto& edge : edges) {
-            if (removableAutomatic(edge, there)) plan.remove.push_back(std::move(edge));
+            // Under a tag filter nothing that reaches outside the selection is removed,
+            // not even a pending detector link.
+            if (outsideFilter(edge)) kept.push_back(describe(edge) + " (to an object outside the tag filter)");
+            else if (removableAutomatic(edge, there)) plan.remove.push_back(std::move(edge));
             else if (sourceKnown(edge, there)) {
                 if (const auto found = there.find(edge.uuid); found != there.end() && found->second.second) {
                     plan.peers.insert(edge.otherEndpoint(uuid));
@@ -498,17 +501,28 @@ private:
         return plan;
     }
 
-    // Destination objects the source retired or deleted (only those synced from it).
+    // With a tag filter the selection is the source's live objects with the tag:
+    // nothing else is retired, and no relationship to anything else is touched.
+    bool filtered() const { return options_.sourceTag.has_value(); }
+    bool outsideFilter(const EdgeRecord& edge) const
+    {
+        return filtered() && !(source_.objects.contains(edge.aUuid) && source_.objects.contains(edge.bUuid));
+    }
+
+    // Destination objects the source retired or deleted (only those synced from
+    // it). None under a tag filter: a retired or deleted source object is not in
+    // the selection, and whether it had the tag is not always known.
     std::map<std::string, ObjectPlan> planRetirements(const StoreReader& reader)
     {
         std::map<std::string, ObjectPlan> plans;
+        if (filtered()) return plans;
         for (const auto& kind : options_.kinds) {
             ObjectSelection selection;
             selection.kind = kind;
             for (const auto& record : reader.selectObjects(selection)) {
                 if (source_.objects.contains(record.uuid) || !ownedBy(record.meta, source_.status.storeUuid)) continue;
                 const auto there = source_.reader.currentObject(record.uuid, true);
-                if (!there || !(there->deleted || there->record.retired)) continue; // tag-excluded or unknown: left alone
+                if (!there || !(there->deleted || there->record.retired)) continue; // unknown to the source: left alone
                 ObjectPlan plan;
                 plan.head = reader.currentObject(record.uuid);
                 const auto edges = incident(reader, record.uuid);
@@ -834,6 +848,9 @@ std::vector<Sync::LinkPlan> Sync::planLinks(const StoreReader& reader, const std
         } else if (plan.existing && (plan.existing->kind != edge.kind || !sameEndpoints(*plan.existing, edge))) {
             plan.action = "refused";
             plan.detail = "the destination relationship has another kind or other endpoints";
+        } else if (filtered() && !excluded.empty()) {
+            plan.action = "skipped";
+            plan.detail = "endpoint " + excluded + " is not selected (kind or source tag)";
         } else if (!source_.applicable.contains(uuid)) {
             if (plan.existing && owned(*plan.existing)) {
                 plan.action = "link-remove";
@@ -859,7 +876,8 @@ std::vector<Sync::LinkPlan> Sync::planLinks(const StoreReader& reader, const std
         plans.emplace(uuid, std::move(plan));
     }
     // Relationships synced earlier that the source no longer has, or that no
-    // longer apply there: looked up in the source by UUID, whatever the selection.
+    // longer apply there: looked up in the source by UUID. Under a tag filter
+    // only those between two selected objects.
     std::vector<std::string> ends;
     for (const auto& kind : options_.kinds) {
         ObjectSelection selection;
@@ -871,7 +889,7 @@ std::vector<Sync::LinkPlan> Sync::planLinks(const StoreReader& reader, const std
         selection.endpointUuids = ends;
         std::vector<EdgeRecord> synced;
         for (auto& edge : reader.selectEdges(selection))
-            if (owned(edge) && !plans.contains(edge.uuid)) synced.push_back(std::move(edge));
+            if (owned(edge) && !plans.contains(edge.uuid) && !outsideFilter(edge)) synced.push_back(std::move(edge));
         const auto there = sourceCopies(synced);
         for (const auto& edge : synced) {
             const auto found = there.find(edge.uuid);
