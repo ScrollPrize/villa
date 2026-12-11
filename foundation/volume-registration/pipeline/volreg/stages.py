@@ -387,17 +387,23 @@ def run_blind(pipeline, params):
                 ranked.append((spread, patch_id))
         ranked.sort(key=lambda item: (-item[0], item[1]))
         before = len(grown["items"])
+        drawn = []
         for spread, patch_id in ranked[:params["count"] - before]:
             index = len(grown["items"])
             # Each item's order from the seed, the round and its place, so an item added
             # later is shuffled as it would have been in the first draw.
             rng = np.random.default_rng([params["seed"], int(grown["id"][1:]), index])
             options = [[candidates[i]] for i in rng.permutation(len(candidates))]
-            digests = render.blind_item(session, pipeline.work("images", "blind", grown["id"], str(index)),
-                                        session.patch(patch_id), options,
-                                        display_anchors(pipeline, session))
+            drawn.append(render.blind_item(session, session.patch(patch_id), options,
+                                           display_anchors(pipeline, session)))
             grown["items"].append({"patch": patch_id, "spread": round(spread, 4), "options": options,
-                                   "choice": None, "image_sha256": digests})
+                                   "choice": None})
+        # Written only once every item is drawn: a round drawn again keeps its id, and a read
+        # failing part-way must leave the pictures of the round on the record untouched.
+        for index, pictures in enumerate(drawn, before):
+            out = pipeline.work("images", "blind", grown["id"], str(index))
+            grown["items"][index]["image_sha256"] = {
+                name: render.write(out / f"{name}.png", data) for name, data in pictures.items()}
     pipeline.record.refresh_final(rounds)
     pipeline.record.log("blind-round", round=grown["id"], candidates=candidates,
                         items=len(grown["items"]), added=len(grown["items"]) - before,
