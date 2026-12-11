@@ -141,7 +141,8 @@ void walkSheetLine(const SheetWalk& walk,
         guess.size() < (line + 1) * static_cast<std::size_t>(walk.cells)) {
         return;
     }
-    if (walk.options.maxStep > 0 || walk.options.mode == SheetWalkMode::Streamline) {
+    if (walk.options.mode != SheetWalkMode::FoldBridge &&
+        (walk.options.maxStep > 0 || walk.options.mode == SheetWalkMode::Streamline)) {
         walkSheetSubsteps(walk, line, normal, guess, vertexCompleted);
         return;
     }

@@ -473,6 +473,11 @@ geometry::Surface TransformedGeometryView::canonicalSurface(const geometry::Surf
     if (!desired.coordinatePresence.empty()) desired.validateDraft();
     auto result=desired;result.scale=stored.scale;
     result.coordinatePresence.clear();
+    // A same-shape surface without validity, presence or retained coordinates keeps the
+    // stored mask: untouched masked vertices keep their hidden coordinates, filled ones unmask.
+    const bool inheritedValidity=desired.rows==stored.rows&&desired.columns==stored.columns&&
+        desired.validity.empty()&&desired.coordinatePresence.empty()&&retainedCoordinates.empty()&&!stored.validity.empty();
+    if(inheritedValidity)result.validity=stored.validity;
     const auto inverse=mapping_.inverse();
     for(int64_t r=0;r<desired.rows;++r)for(int64_t c=0;c<desired.columns;++c) {
         const auto i=r*desired.columns+c;
@@ -481,7 +486,10 @@ geometry::Surface TransformedGeometryView::canonicalSurface(const geometry::Surf
             ? ((!desired.validity.empty() && desired.validity[i]) || (!retainedCoordinates.empty() && retainedCoordinates[i]))
             : desired.coordinatePresence[i] != 0;
         result.points[i]=inverseSurfacePoint(desired.points[i],exists?std::optional(stored.points[r*stored.columns+c]):std::nullopt,
-            exists&&stored.valid(r,c),mapping_,inverse,explicitCoordinate,false);
+            exists&&stored.valid(r,c),mapping_,inverse,explicitCoordinate,inheritedValidity);
+        if(inheritedValidity&&!result.validity[i]&&geometry::validSurfacePoint(desired.points[i])&&
+           geometry::validSurfacePoint(result.points[i]))
+            result.validity[i]=255;
     }
     result.validate();return result;
 }
@@ -514,10 +522,13 @@ std::vector<GeometryArrayEdit> TransformedGeometryView::surfaceEdits(int64_t row
         const bool explicitCoordinate = retained || (validity && stored.validity[i]);
         const auto point=inverseSurfacePoint(desired[i],stored.points[i],stored.valid(r,c),mapping_,inverse,
             explicitCoordinate,!clearHidden);
-        if(point==stored.points[i])continue;
-        edits.push_back({"points",offset*3,detail::scalarBytes<float>(point)});
-        if(!validity&&!retained&&!stored.validity.empty()&&!stored.validity[i]&&geometry::validSurfacePoint(point))
-            edits.push_back({"valid",offset,{255}});
+        const bool pointChanged=point!=stored.points[i];
+        // Filling a masked vertex unmasks it even when its hidden coordinates already match.
+        const bool unmask=!validity&&!retained&&!stored.validity.empty()&&!stored.validity[i]&&
+            geometry::validSurfacePoint(desired[i])&&geometry::validSurfacePoint(point);
+        if(!pointChanged&&!unmask)continue;
+        if(pointChanged)edits.push_back({"points",offset*3,detail::scalarBytes<float>(point)});
+        if(unmask)edits.push_back({"valid",offset,{255}});
     }
     return edits;
 }

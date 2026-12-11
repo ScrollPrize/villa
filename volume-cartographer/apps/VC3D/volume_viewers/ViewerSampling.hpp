@@ -46,6 +46,21 @@ struct ViewerLevels {
 // Opens every present working level of `volume`. Levels that fail to open are absent.
 ViewerLevels openViewerLevels(OpenedVolumes& opened, const Volume& volume);
 
+// Where an overlay's level 0 lies for the base volume's working points, from the
+// absolute OME scale and translation that both declare for their first dataset
+// (vcr::zarr::declaredPlacement): overlay level-0 index = scale * point + offset (ZYX).
+// `baseWorking` is the base's working placement (its #vc-base-scale level). Returns
+// nothing when both declare the same transform (the overlay then keeps sharing the
+// base's working level-0 grid, as before) or when the declarations cannot be compared.
+std::optional<vcr::zarr::LevelPlacement> overlayFrame(const vcr::zarr::LevelPlacement& baseDeclared,
+                                                      const vcr::zarr::LevelPlacement& baseWorking,
+                                                      const vcr::zarr::LevelPlacement& overlayDeclared);
+
+// The overlay's working levels, placed over `base` by overlayFrame when both volumes'
+// OME metadata declare comparable transforms (same spatial units); otherwise exactly
+// openViewerLevels(opened, overlay).
+ViewerLevels openOverlayLevels(OpenedVolumes& opened, const Volume& overlay, const Volume& base);
+
 // Pixels per working voxel of a flattened view: vcr::grid::pixelsPerVoxel from the
 // surface's tangents (UV units need not span one voxel), else `nominalPixelsPerVoxel`.
 float surfacePixelsPerVoxel(const QuadSurface& surface, const vcr::grid::Raster& viewport,

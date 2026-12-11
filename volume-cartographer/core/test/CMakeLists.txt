@@ -632,5 +632,6 @@ vc_add_test(NAME test_seed_anchor LIBS doctest::doctest Ceres::ceres
     INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/../include")
 
 vc_add_test(NAME test_sheet_seed)
+vc_add_test(NAME test_foldbridge_walk)
 
 vc_add_test(NAME test_merger_sheet_lock LIBS doctest::doctest vc_tracer)
