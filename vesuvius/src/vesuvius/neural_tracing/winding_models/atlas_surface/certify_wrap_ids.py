@@ -342,7 +342,22 @@ def extract_valid_quads_zyx(
             "normals_zyx": np.zeros((0, 3), dtype=np.float32),
             "areas": np.zeros((0,), dtype=np.float32),
             "is_interior": np.zeros((0,), dtype=bool),
+            "neighbors_8": np.zeros((0, 8), dtype=np.int32),
         }
+
+    # Map each kept quad's (u, v) grid cell to its flat index [0..Q-1] to build exact O(1) 8-neighbor table
+    uv_rows, uv_cols = np.nonzero(in_box)
+    n_q = int(uv_rows.shape[0])
+    q_grid_id = np.full((gh, gw), -1, dtype=np.int32)
+    q_grid_id[uv_rows, uv_cols] = np.arange(n_q, dtype=np.int32)
+    neighbors_8 = np.full((n_q, 8), -1, dtype=np.int32)
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    for ni, (dr, dc) in enumerate(offsets):
+        nr = uv_rows + dr
+        nc = uv_cols + dc
+        ok_n = (nr >= 0) & (nr < gh) & (nc >= 0) & (nc < gw)
+        if ok_n.any():
+            neighbors_8[ok_n, ni] = q_grid_id[nr[ok_n], nc[ok_n]]
 
     qa, qb, qc, qd = a[in_box], b[in_box], c[in_box], d[in_box]
     quads = np.stack((qa, qb, qc, qd), axis=1)  # (Q, 4, 3)
@@ -362,6 +377,7 @@ def extract_valid_quads_zyx(
         "normals_zyx": normals,
         "areas": areas,
         "is_interior": interior_grid[in_box].astype(bool),
+        "neighbors_8": neighbors_8,
     }
 
 
