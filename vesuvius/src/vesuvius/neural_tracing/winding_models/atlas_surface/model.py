@@ -369,12 +369,13 @@ class _Stack3dUNetRefiner(nn.Module):
 
 
 class _ImplicitPhaseRefiner(nn.Module):
-    """Lightweight multi-scale (96^3 context + 192^3 1x1x1 fuse) sub-voxel phase residual refiner.
+    """Smooth /2 (96^3) multi-wrap sub-voxel phase residual refiner with FP32 trilinear upsampling.
 
-    Takes `[feat(32), ct_norm(1), band_p(1), sin(2pi phi_aligned)(1), cos(2pi phi_aligned)(1), |grad phi|(1)]`
-    (37 ch) at 192^3 and predicts a bounded residual `delta = cap * tanh(raw)` so every integer level set
-    `phi_fine = phi_aligned + delta = k` snaps sub-voxel dead-center onto papyrus ridges across arbitrary
-    150-360 deg hairpins, cavities, and cracks — with zero heightfield limit and guaranteed non-crossing.
+    Reads full-res 192^3 `[feat(32), ct_norm(1), band_p(1), sin(2pi phi_aligned)(1), cos(2pi phi_aligned)(1),
+    |grad phi|(1)]` (37 ch) via a strided-2 3x3x3 conv (preserving sub-voxel localization while removing the
+    1x1x1 full-res sawtooth shortcut), refines smoothly at 96^3 across ~20 vx receptive field, and upsamples
+    `delta = cap * tanh(raw_half)` in FP32 to 192^3 so every integer level set `phi_fine = k` snaps onto
+    papyrus ridges across 150-360 deg hairpins without staircasing or closed-loop bubbles.
     """
 
     def __init__(self, in_ch: int = 37, cap: float = 0.45):
@@ -382,32 +383,25 @@ class _ImplicitPhaseRefiner(nn.Module):
         self.in_ch = int(in_ch)
         self.cap = float(cap)
         self.stem_half = nn.Sequential(
-            nn.Conv3d(self.in_ch, 48, 3, padding=1, bias=False),
+            nn.Conv3d(self.in_ch, 48, 3, stride=2, padding=1, bias=False),
             nn.GroupNorm(8, 48),
             nn.SiLU(),
+            _Res3dStackBlock(48),
             _Res3dStackBlock(48),
             nn.Conv3d(48, 32, 3, padding=1, bias=False),
             nn.GroupNorm(8, 32),
             nn.SiLU(),
-        )
-        self.fuse_head = nn.Sequential(
-            nn.Conv3d(self.in_ch + 32, 48, 1, bias=False),
-            nn.GroupNorm(8, 48),
-            nn.SiLU(),
-            nn.Conv3d(48, 1, 1),
+            nn.Conv3d(32, 1, 1),
         )
         # Zero-init final conv so step 0 starts identically at phi_fine == phi_aligned
-        nn.init.zeros_(self.fuse_head[-1].weight)
-        nn.init.zeros_(self.fuse_head[-1].bias)
+        nn.init.zeros_(self.stem_half[-1].weight)
+        nn.init.zeros_(self.stem_half[-1].bias)
 
     def forward(self, x_full: torch.Tensor) -> torch.Tensor:
         d, h, w = x_full.shape[2:]
-        x_half = F.avg_pool3d(x_full, kernel_size=2, stride=2)
-        ctx_half = self.stem_half(x_half)
-        ctx_full = trilinear_upsample_3d(ctx_half, (d, h, w))
-        fused = torch.cat((x_full, ctx_full.to(dtype=x_full.dtype)), dim=1)
-        raw = self.fuse_head(fused).float()
-        return self.cap * torch.tanh(raw)
+        raw_half = self.stem_half(x_full).float()
+        delta_half = self.cap * torch.tanh(raw_half)
+        return trilinear_upsample_3d(delta_half, (d, h, w)).float()
 
 
 def align_phase_circular_3d(

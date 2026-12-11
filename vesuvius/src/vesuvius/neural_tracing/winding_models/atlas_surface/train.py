@@ -544,8 +544,8 @@ def _save_implicit_cube_figure(
                 ax.set_yticks([])
             else:
                 ax.set_visible(False)
-        fig_r.suptitle(f"{title} — ALL {len(renders)} 2D surface renders", fontsize=12)
-        fig_r.tight_layout()
+        fig_r.suptitle(f"{title} — ALL {len(renders)} 2D surface renders", fontsize=12, y=0.992)
+        fig_r.tight_layout(rect=[0.0, 0.0, 1.0, 0.965])
         renders_path = out_path.with_name(f"{out_path.stem}_renders{out_path.suffix}")
         fig_r.savefig(renders_path, dpi=120)
         plt.close(fig_r)

@@ -22,7 +22,7 @@
   "discovery_mode": "integer_phase",
   "surface_decoder_mode": "implicit_phase",
   "implicit_phase_cap": 0.45,
-  "implicit_mono_weight": 10.0,
+  "implicit_mono_weight": 12.0,
   "implicit_delta_tv_weight": 0.15,
   "implicit_delta_mag_weight": 0.05,
   "detach_physical_heads_for_surface": true,

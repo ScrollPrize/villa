@@ -1668,6 +1668,12 @@ def test_v8_implicit_phase_decoder(tmp_path):
     _, m_nyq = implicit_surface_loss(imp_nyq, enc_syn, cidx, gt_pts, gt_val, frm, ct)
     assert float(m_nyq["imp_mono_loss"].item()) > 0.05 and float(m_nyq["imp_mono_ok"].item()) < 0.5
 
+    # Sheet-plateau staircase cheat (flattening slope on band voxels via -A*sin(2*pi*phi)) MUST incur heavy slope loss
+    delta_stair = (-0.14 * torch.sin((2.0 * math.pi) * true_phi)).requires_grad_(True)
+    imp_stair = {**imp_syn, "phase_fine": true_phi + delta_stair, "delta_phase": delta_stair}
+    _, m_stair = implicit_surface_loss(imp_stair, enc_syn, cidx, gt_pts, gt_val, frm, ct)
+    assert float(m_stair["imp_mono_loss"].item()) > 0.50, f"Staircase penalty too weak: {m_stair['imp_mono_loss'].item()}"
+
     # Empty-GT batch returns NaN (not 0.0) for err_n so it never zero-dilutes validation averages
     _, m_empty = implicit_surface_loss(imp_syn, enc_syn, cidx[:0], gt_pts[:0], gt_val[:0], frm[:0], ct)
     assert math.isnan(float(m_empty["err_n"].item()))

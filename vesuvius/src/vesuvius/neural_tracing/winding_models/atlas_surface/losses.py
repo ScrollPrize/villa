@@ -927,8 +927,9 @@ def implicit_surface_loss(
     spacing: float = 5.0,
     curvature_weight_alpha: float = 1.5,
     sheet_is_pseudo: torch.Tensor | None = None,
-    mono_weight: float = 10.0,
-    mono_min_ratio: float = 0.45,
+    mono_weight: float = 12.0,
+    mono_min_ratio: float = 0.75,
+    mono_max_ratio: float = 1.40,
     delta_tv_weight: float = 0.15,
     delta_mag_weight: float = 0.05,
     beta_vx: float = 0.50,
@@ -1024,7 +1025,9 @@ def implicit_surface_loss(
     else:
         l_taubin = phi_fine.sum() * 0.0
 
-    # 2) Strict 1-voxel forward & backward directional monotonicity along smooth grad(phi_aligned)
+    # 2) Band-concentrated 1-voxel normal-slope preservation along smooth grad(phi_aligned)
+    # Keeps directional slope ratio r = (grad_+- phi_fine . u_hat) / |grad phi_aligned| in [0.75, 1.40],
+    # forbidding flat sheet-plateau staircasing and closed-loop bubbles while allowing zero-penalty clean shifts.
     with torch.no_grad():
         ct_fg = (ct[:, 0] > 0) if ct.ndim == 5 else (ct > 0)
         fg_in = (
@@ -1035,7 +1038,9 @@ def implicit_surface_loss(
         )
         u_hat = g_al[:, :, 1:-1, 1:-1, 1:-1] / g_al_mag[:, :, 1:-1, 1:-1, 1:-1].clamp_min(1e-4)
         g_ref = g_al_mag[:, 0, 1:-1, 1:-1, 1:-1]
-        active_grad = fg_in & (g_ref > 0.02)
+        active_grad = fg_in & (g_ref > 0.025)
+        bp_in = enc["band_p"].detach().float()[:, 0, 1:-1, 1:-1, 1:-1]
+        band_act = active_grad & (bp_in > 0.35)
 
     pf0 = phi_fine[:, 0]
     p_ctr = pf0[:, 1:-1, 1:-1, 1:-1]
@@ -1050,15 +1055,32 @@ def implicit_surface_loss(
         + (p_ctr - pf0[:, 1:-1, 1:-1, :-2]) * u_hat[:, 2]
     )
     if bool(active_grad.any()):
-        thr = float(mono_min_ratio) * g_ref[active_grad]
-        vf = F.relu(thr - gf_fwd[active_grad])
-        vb = F.relu(thr - gf_bwd[active_grad])
-        el_m = 0.5 * (
-            F.smooth_l1_loss(vf, torch.zeros_like(vf), beta=0.02, reduction="none")
-            + F.smooth_l1_loss(vb, torch.zeros_like(vb), beta=0.02, reduction="none")
+        g_den = g_ref[active_grad].clamp_min(0.03)
+        r_f = gf_fwd[active_grad] / g_den
+        r_b = gf_bwd[active_grad] / g_den
+        viol_lo = 0.5 * (
+            F.relu(float(mono_min_ratio) - r_f).square()
+            + F.relu(float(mono_min_ratio) - r_b).square()
         )
-        n_viol = ((vf > 0.0) | (vb > 0.0)).float().sum().clamp_min(4096.0)
-        l_mono = el_m.mean() + 0.5 * (el_m.sum() / n_viol)
+        viol_hi = 0.5 * (
+            F.relu(r_f - float(mono_max_ratio)).square()
+            + F.relu(r_b - float(mono_max_ratio)).square()
+        )
+        n_viol = ((r_f < float(mono_min_ratio)) | (r_b < float(mono_min_ratio))).float().sum().clamp_min(4096.0)
+        l_mono = viol_lo.mean() + 0.5 * viol_hi.mean() + 0.5 * (viol_lo.sum() / n_viol)
+        if bool(band_act.any()):
+            g_den_b = g_ref[band_act].clamp_min(0.03)
+            rf_b = gf_fwd[band_act] / g_den_b
+            rb_b = gf_bwd[band_act] / g_den_b
+            vlo_b = 0.5 * (
+                F.relu(float(mono_min_ratio) - rf_b).square()
+                + F.relu(float(mono_min_ratio) - rb_b).square()
+            )
+            vhi_b = 0.5 * (
+                F.relu(rf_b - float(mono_max_ratio)).square()
+                + F.relu(rb_b - float(mono_max_ratio)).square()
+            )
+            l_mono = l_mono + 2.0 * (vlo_b.mean() + 0.5 * vhi_b.mean())
         mono_ok = ((gf_fwd[active_grad].detach() > 0.0) & (gf_bwd[active_grad].detach() > 0.0)).float().mean()
     else:
         l_mono = phi_fine.sum() * 0.0
