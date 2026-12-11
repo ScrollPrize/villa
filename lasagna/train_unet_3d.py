@@ -38,6 +38,7 @@ if _VESUVIUS_SRC.is_dir() and str(_VESUVIUS_SRC) not in sys.path:
     sys.path.insert(0, str(_VESUVIUS_SRC))
 
 from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +481,15 @@ def infer_model_patch_size(state_dict: dict[str, torch.Tensor]) -> Optional[int]
     return 4 * (2 ** (num_stages - 1))
 
 
+def default_device() -> str:
+    """Device when ``--device`` is not given: cuda, else Apple's mps, else cpu."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def build_model(
     patch_size: int,
     device: str,
@@ -720,6 +730,9 @@ def train(
         upsample_mode=upsample_mode, output_sigmoid=output_sigmoid,
         batch_size=batch_size,
     )
+    # On Apple GPUs, run the 3D convolutions through MPS's faster 2D kernels
+    # (no-op elsewhere, or with VESUVIUS_MPS_NATIVE_CONV3D=1).
+    speed_up_3d_convs_on_mps(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
     # LR warmup + cosine decay
     warmup_steps = 200
@@ -732,7 +745,7 @@ def train(
 
     # Precision config
     if precision == "bf16":
-        assert device == "cpu" or torch.cuda.is_bf16_supported(), \
+        assert torch.device(device).type != "cuda" or torch.cuda.is_bf16_supported(), \
             "bf16 requested but not supported on this GPU"
         amp_dtype = torch.bfloat16
         use_autocast = True
@@ -740,7 +753,7 @@ def train(
     elif precision == "fp16":
         amp_dtype = torch.float16
         use_autocast = True
-        scaler = torch.amp.GradScaler(enabled=(device != "cpu"))
+        scaler = torch.amp.GradScaler(torch.device(device).type, enabled=(device != "cpu"))
     else:  # fp32
         amp_dtype = torch.float32
         use_autocast = False
@@ -984,7 +997,7 @@ def main() -> None:
                         help="Apply sigmoid to model output (default: off, use raw output + clamp).")
     args = parser.parse_args()
 
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = args.device or default_device()
     train(
         images_dir=args.images_dir,
         label_dir=args.label_dir,
