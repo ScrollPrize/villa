@@ -215,17 +215,23 @@ def _merge_tta_vector_geomedian(disp_stack, max_iters=8, eps=1e-6, tol=1e-4):
     return _unflatten_tta_disp_vectors(x, disp_shape, disp_stack.dtype)
 
 
+def _median_over_variants(disp_stack):
+    # MPS sorts at most 4-D tensors (torch 2.12.1 aborts the process on the 6-D stack); medians and sorts along
+    # the variant dimension are per element, so a 2-D view gives the same values on every device.
+    return torch.median(disp_stack.flatten(1), dim=0).values.view(disp_stack.shape[1:])
+
+
 def _merge_tta_displacements(disp_stack, merge_method):
     method = _validate_tta_merge_method(merge_method)
 
     if method == "mean":
         return disp_stack.mean(dim=0)
     if method == "median":
-        return torch.median(disp_stack, dim=0).values
+        return _median_over_variants(disp_stack)
     if method == "trimmed_mean":
         if disp_stack.shape[0] <= 2:
             return disp_stack.mean(dim=0)
-        sorted_disp, _ = torch.sort(disp_stack, dim=0)
+        sorted_disp = torch.sort(disp_stack.flatten(1), dim=0).values.view(disp_stack.shape)
         return sorted_disp[1:-1].mean(dim=0)
     if method == "vector_medoid":
         return _merge_tta_vector_medoid(disp_stack)
@@ -260,7 +266,7 @@ def _drop_tta_outlier_variants(disp_stack, thresh, min_keep=4):
 
 def _tta_variant_distances(disp_stack):
     """Per-voxel vector distance [T, B, D, H, W] of each TTA variant from the per-voxel median."""
-    center = torch.median(disp_stack, dim=0).values
+    center = _median_over_variants(disp_stack)
     diff = disp_stack.float() - center.unsqueeze(0).float()
     return torch.linalg.norm(diff, dim=2)
 

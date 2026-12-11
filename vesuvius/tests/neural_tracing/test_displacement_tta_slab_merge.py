@@ -147,3 +147,14 @@ def test_small_requests_keep_the_stacked_merge(monkeypatch):
     assert calls == []
     _run(monkeypatch, 1, "vector_geomedian", "mirror", None)
     assert calls == [1]
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+@pytest.mark.parametrize("method", TTA_MERGE_METHODS)
+@pytest.mark.parametrize("limit", [STACKED, 8 * 2 * 6 * 6 * 5])
+def test_every_merge_runs_on_mps(monkeypatch, method, limit):
+    # torch 2.12.1's MPS sort aborts the process on a 6-D tensor; the outlier center, median and trimmed mean
+    # sort a 2-D view instead, on both the stacked and the slab path.
+    expected, _ = _run(monkeypatch, STACKED, method, "mirror", 2)
+    got, _ = _run(monkeypatch, limit, method, "mirror", 2, device="mps")
+    torch.testing.assert_close(got.cpu(), expected, rtol=1e-5, atol=1e-5)
