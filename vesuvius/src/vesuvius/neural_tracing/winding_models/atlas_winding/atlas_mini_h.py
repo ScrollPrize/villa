@@ -16,6 +16,7 @@ from torch.nn import functional as F
 
 from dinovol_2.model.backbone import build_backbone
 from dinovol_2.training.checkpoint import backbone_state
+from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     ConvGNSiLU3d,
     ConvGNSiLUConv3d,
@@ -224,11 +225,17 @@ class AtlasMiniH(nn.Module):
 
 @torch.inference_mode()
 def predict(model: AtlasMiniH, ct: np.ndarray):
-    """Band probability (Z, Y, X) and normal (3, Z, Y, X) for a uint8 CT block (z, y, x)."""
+    """Band probability (Z, Y, X) and normal (3, Z, Y, X) for a uint8 CT block (z, y, x).
+
+    On CUDA the forward runs under bfloat16 autocast; on any other device in float32. On an Apple GPU (MPS) the
+    model's 3D convolutions are first switched, in place, to the 2D kernels of
+    ``vesuvius.models.utilities.mps_conv3d`` (same parameters and state_dict, PyTorch's own kernels elsewhere).
+    """
     shape = ct.shape
     padded = np.pad(ct, [(0, (-s) % STRIDE) for s in shape], mode="edge")
     device = next(model.decoder.parameters()).device
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    speed_up_3d_convs_on_mps(model, device)
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
         band, normal = model(torch.from_numpy(np.ascontiguousarray(padded))[None].to(device))
     inside = tuple(slice(0, s) for s in shape)
     return (
