@@ -128,9 +128,12 @@ struct FiberWindingL1Columns {
     // node pair in arc order and the measured target in turns, unexpanded and
     // unaggregated; the input row, the a->b transport in input order
     // (WindingEventRelation::transport) and the two anchors (xyz of input a,
-    // then of input b; 6 values per event).
-    std::unique_ptr<int64_t[]> eventA,eventB,eventRow,eventTransport;
-    std::unique_ptr<double[]> eventTarget,eventMeasured,eventDistance,eventWeight,eventAnchors;
+    // then of input b; 6 values per event); the catalog fibers of input a and
+    // b, their arcs (a, then b) and the signed order of the two (+1 puts input
+    // a inside, 0 unordered; fiberSignedOrder of the signed normals).
+    std::unique_ptr<int64_t[]> eventA,eventB,eventRow,eventTransport,eventFiberA,eventFiberB;
+    std::unique_ptr<double[]> eventTarget,eventMeasured,eventDistance,eventWeight,eventAnchors,eventArcs;
+    std::unique_ptr<int8_t[]> eventSign;
     size_t events{};
 };
 
@@ -453,8 +456,9 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
     // The input carries findings exactly when the build filters by them.
     WindingConstraintOptions shared=options;shared.crossingFilter=!in.crossingFindings.empty();
     struct Job {std::vector<Arc> arcs;std::vector<EnclosureBound> enclosures;std::vector<WindingSignConstraint> signs;
-                std::vector<int64_t> eventA,eventB,eventRow,eventTransport;
-                std::vector<double> eventTarget,eventMeasured,eventDistance,eventWeight,eventAnchors;
+                std::vector<int64_t> eventA,eventB,eventRow,eventTransport,eventFiberA,eventFiberB;
+                std::vector<double> eventTarget,eventMeasured,eventDistance,eventWeight,eventAnchors,eventArcs;
+                std::vector<int8_t> eventSign;
                 size_t used{},expanded{},withoutDistance{},crossingFiltered{};};
     const size_t jobs=(m+options.constraintBatch-1)/options.constraintBatch;
     std::vector<Job> parts(jobs);std::atomic<size_t> done{0};
@@ -497,6 +501,9 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
                     part.eventRow.push_back(int64_t(k));part.eventTransport.push_back(relation.transport);
                     part.eventAnchors.insert(part.eventAnchors.end(),relation.anchorA.begin(),relation.anchorA.end());
                     part.eventAnchors.insert(part.eventAnchors.end(),relation.anchorB.begin(),relation.anchorB.end());
+                    part.eventFiberA.push_back(a);part.eventFiberB.push_back(b);
+                    part.eventArcs.push_back(event.arcA);part.eventArcs.push_back(event.arcB);
+                    part.eventSign.push_back(int8_t(relation.sign));
                 }
                 ++part.used;
             }
@@ -556,6 +563,10 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
         out.eventRow=std::make_unique_for_overwrite<int64_t[]>(out.events);
         out.eventTransport=std::make_unique_for_overwrite<int64_t[]>(out.events);
         out.eventAnchors=std::make_unique_for_overwrite<double[]>(out.events*6);
+        out.eventFiberA=std::make_unique_for_overwrite<int64_t[]>(out.events);
+        out.eventFiberB=std::make_unique_for_overwrite<int64_t[]>(out.events);
+        out.eventArcs=std::make_unique_for_overwrite<double[]>(out.events*2);
+        out.eventSign=std::make_unique_for_overwrite<int8_t[]>(out.events);
         size_t at=0;
         for(auto& part:parts){
             for(size_t i=0;i<part.eventA.size();++i,++at){
@@ -565,6 +576,9 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
                 out.eventWeight[at]=part.eventWeight[i];
                 out.eventRow[at]=part.eventRow[i];out.eventTransport[at]=part.eventTransport[i];
                 std::copy_n(part.eventAnchors.begin()+6*i,6,out.eventAnchors.get()+6*at);
+                out.eventFiberA[at]=part.eventFiberA[i];out.eventFiberB[at]=part.eventFiberB[i];
+                out.eventArcs[2*at]=part.eventArcs[2*i];out.eventArcs[2*at+1]=part.eventArcs[2*i+1];
+                out.eventSign[at]=part.eventSign[i];
             }
             std::vector<int64_t>().swap(part.eventA);std::vector<int64_t>().swap(part.eventB);
             std::vector<double>().swap(part.eventTarget);std::vector<double>().swap(part.eventMeasured);
@@ -572,6 +586,8 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
             std::vector<double>().swap(part.eventWeight);
             std::vector<int64_t>().swap(part.eventRow);std::vector<int64_t>().swap(part.eventTransport);
             std::vector<double>().swap(part.eventAnchors);
+            std::vector<int64_t>().swap(part.eventFiberA);std::vector<int64_t>().swap(part.eventFiberB);
+            std::vector<double>().swap(part.eventArcs);std::vector<int8_t>().swap(part.eventSign);
         }
     }
     if(!out.used&&!out.enclosureArcs&&!out.signArcs)throw std::invalid_argument("no usable winding constraints");
