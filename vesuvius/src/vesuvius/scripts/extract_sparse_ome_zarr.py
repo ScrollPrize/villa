@@ -299,6 +299,80 @@ def copy_sparse_chunks(
     return copied_counts
 
 
+def _calibrated_multiscales(pitch_um, num_levels):
+    """Physical ZYX grid, relative to the centre of source voxel (0, 0, 0)."""
+    image = ome_multiscales(name="volume", levels=num_levels - 1,
+                            unit="micrometer", scale=(pitch_um,) * 3)
+    # The writer supplies the VC block-centre transform. The filter used to
+    # produce the source pixels is unknown to this exporter.
+    image.pop("metadata", None)
+    return image
+
+
+def _acquisition_calibration(source, base, num_levels):
+    """Recognize the unitless dyadic ZYX CT profile or our own calibrated export."""
+    if getattr(source, "version", None) != 2 or len(base.shape) != 3:
+        return None
+    attrs = source.attrs
+    if set(attrs) != {"multiscales"}:
+        return None
+    images = attrs["multiscales"]
+    if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict):
+        return None
+    image = images[0]
+    if image.get("version") != "0.4" or image.keys() - {"name", "version", "axes", "datasets"}:
+        return None
+    datasets = image.get("datasets")
+    if not isinstance(datasets, list) or not 1 <= num_levels <= len(datasets):
+        return None
+    pitch = source.voxel_size
+    if pitch is None or not np.isfinite(pitch) or pitch <= 0:
+        return None
+    axes = [{"name": axis, "type": "space"} for axis in "zyx"]
+    if image.get("axes") == axes:
+        for level, dataset in enumerate(datasets):
+            scale = {"type": "scale", "scale": [2 ** level] * 3}
+            if dataset != {"path": str(level), "coordinateTransformations": [scale]}:
+                return None
+    else:
+        # Only re-extract our own calibrated output. Other dimensional inputs
+        # retain the exporter's original policy.
+        sidecar = source.metadata.documents.get("metadata.json")
+        if not isinstance(sidecar, dict) or sidecar.get("vesuvius_sparse_ct_version") != 1:
+            return None
+        if image != _calibrated_multiscales(pitch, len(datasets)):
+            return None
+    for level in range(num_levels):
+        factor = 2 ** level
+        shape = tuple((s + factor - 1) // factor for s in base.shape)
+        array = base if level == 0 else source.get(str(level))
+        if getattr(array, "shape", None) != shape or array.dtype != base.dtype:
+            return None
+        if any(min(c, n) != min(b, n) for c, b, n in zip(array.chunks, base.chunks, shape)):
+            return None
+        # Array declarations can override the group coordinate system in Source.open.
+        try:
+            local = array.attrs
+        except (OSError, LookupError, RuntimeError, ValueError) as error:
+            logger.debug("Could not verify level %s attributes: %s", level, error)
+            return None
+        if not isinstance(local, dict) or local.get("coordinateSystem") is not None:
+            return None
+        local_axes = local.get("axes") or local.get("_ARRAY_DIMENSIONS")
+        if local_axes and local_axes not in (list("zyx"), image["axes"]):
+            return None
+        transforms = local.get("coordinateTransformations")
+        if transforms and transforms != datasets[level]["coordinateTransformations"]:
+            return None
+    calibrated = _calibrated_multiscales(pitch, num_levels)
+    for dataset in calibrated["datasets"]:
+        for transform in dataset["coordinateTransformations"]:
+            # The native JSON writer can encode an overflowing component as null.
+            if not all(v is not None and np.isfinite(v) for v in transform[transform["type"]]):
+                return None
+    return calibrated, pitch
+
+
 def extract_sparse_ome_zarr(
     source_zarr: str,
     output_zarr: Path,
@@ -341,6 +415,7 @@ def extract_sparse_ome_zarr(
     volume_shape = src_arr.shape
     chunk_size = src_arr.chunks
     dtype = src_arr.dtype
+    calibration = _acquisition_calibration(source, src_arr, num_levels)
 
     logger.info(f"Source volume: shape={volume_shape}, chunks={chunk_size}, dtype={dtype}")
 
@@ -380,7 +455,12 @@ def extract_sparse_ome_zarr(
         logger.info(f"Created level {level}: shape={level_shape}")
 
     # Write OME-Zarr metadata
-    root.attrs["multiscales"] = [ome_multiscales(name="volume", levels=num_levels - 1, unit="micrometer")]
+    if calibration is None:
+        root.attrs["multiscales"] = [ome_multiscales(name="volume", levels=num_levels - 1, unit="micrometer")]
+    else:
+        image, pitch = calibration
+        root.attrs["multiscales"] = [image]
+        (output_zarr / "metadata.json").write_text(json.dumps({"voxel_size_um": pitch, "vesuvius_sparse_ct_version": 1}), encoding="utf-8")
     logger.info("Wrote OME-Zarr metadata")
 
     # Copy chunks
