@@ -170,6 +170,42 @@ HostOut backproject_py(HostIn sino, HostIn angles, int ny, int nx, float rot_cen
     return out;
 }
 
+HostOut backproject_adjoint_py(HostIn slice, HostIn angles, int n_det, float rot_center, float scale,
+                               float center, int x0, int y0, bool clip_outer_circle, float clip_radius,
+                               const std::string& device, int interp, float u_scale, std::optional<std::vector<std::int32_t>> tiles,
+                               std::optional<std::vector<float>> fan) {
+    require(slice.ndim() == 2, "slice must be (ny, nx)");
+    require(n_det > 0, "n_det must be positive");
+    const int ny = static_cast<int>(slice.shape(0)), nx = static_cast<int>(slice.shape(1));
+    const int n_angles = static_cast<int>(angles.size());
+    HostOut out = new_array({static_cast<std::size_t>(n_angles), static_cast<std::size_t>(n_det)});
+    BackprojectParams p;
+    p.rot_center = rot_center; p.scale = scale; p.center = center; p.x0 = x0; p.y0 = y0;
+    p.clip_outer_circle = clip_outer_circle; p.clip_radius = clip_radius;
+    p.interp = interp; p.u_scale = u_scale;
+    if (fan) {
+        require(!fan->empty(), "fan: the fan [rad] of every column, at least one");
+        p.fan = fan->data();
+        p.n_fan = static_cast<int>(fan->size());
+    }
+    if (tiles) {
+        const int n_tiles = BackprojectTiles(ny, nx, x0, y0).count();
+        std::vector<char> seen(static_cast<std::size_t>(std::max(n_tiles, 0)), 0);
+        for (std::int32_t t : *tiles) {
+            require(t >= 0 && t < n_tiles && !seen[t], "tiles: indices of the slice's tiles, each once");
+            seen[t] = 1;
+        }
+        static const std::int32_t none = 0;
+        p.tiles = tiles->empty() ? &none : tiles->data();
+        p.n_tiles = static_cast<int>(tiles->size());
+    }
+    const Device dev = parse_device(device);
+    nb::gil_scoped_release nogil;
+    staged(dev, [&](const float* sl, float* o) { VC_TOMOGRAPHY_ON(dev, backproject_adjoint, sl, angles.data(), o, n_angles, n_det, ny, nx, p); },
+           to_device(slice.data(), slice.size()), from_device(data(out), static_cast<std::size_t>(n_angles) * n_det));
+    return out;
+}
+
 // Python-facing FourierFilter: owns a CPU or CUDA implementation.
 class PyFourierFilter {
   public:
@@ -1093,6 +1129,14 @@ NB_MODULE(_core, m) {
           "sampled u_scale times per bin. tiles: only these 32 x 32 pixel tiles are computed, the others are 0; the tiles are the "
           "grid's, cut from its pixel (0, 0), and are numbered ty * ntx + tx from the one that holds the slice's first "
           "pixel (x0, y0), ntx of them along x (kernels.hpp, BackprojectTiles)");
+    m.def("backproject_adjoint", &backproject_adjoint_py, "slice"_a, "angles"_a, "n_det"_a, "rot_center"_a,
+          "scale"_a = 1.f, "center"_a = -1.f, "x0"_a = 0, "y0"_a = 0, "clip_outer_circle"_a = false,
+          "clip_radius"_a = -1.f, "device"_a = "cpu", "interp"_a = 0, "u_scale"_a = 1.f, "tiles"_a = nb::none(), "fan"_a = nb::none(),
+          "The transpose (adjoint) of backproject with the same arguments: a slice (ny, nx) -> rows (n_angles, n_det), "
+          "every pixel backproject computes spread onto the taps it reads there, by their weights, at the same positions; "
+          "<backproject(rows), slice> = <rows, backproject_adjoint(slice)> to rounding. With interp bspline3/5 it is the "
+          "transpose for B-spline coefficients (follow it by bspline_prefilter_adjoint). CUDA: sums in 64-bit fixed "
+          "point, the same on every run; the slice's values must be finite");
     m.def("upsample_rows",
           [](HostIn rows, int os, const std::string& device) {
               require(rows.ndim() == 2, "rows must be (n_rows, n)");
