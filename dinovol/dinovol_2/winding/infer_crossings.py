@@ -177,7 +177,8 @@ def main(argv=None):
                           classified=int(done), predicted={c: int((predicted == k).sum()) for k, c in enumerate(CLASSES)},
                           seconds_open=round(opened - started, 1), seconds_stream=round(seconds, 1),
                           crossings_per_second=round(done / max(seconds, 1e-9)),
-                          seconds_waiting_for_features=round(waiting, 1), seconds_classifying=round(gpu, 1))), flush=True)
+                          seconds_waiting_for_features=round(waiting, 1), seconds_classifying=round(gpu, 1),
+                          stream_device_seconds=[round(x, 1) for x in getattr(stream, "device_seconds", ())])), flush=True)
 
 
 if __name__ == '__main__':
