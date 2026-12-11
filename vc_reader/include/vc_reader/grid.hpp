@@ -154,6 +154,9 @@ struct Level {
     // Packed chunks remain shared in the array cache; no extracted volume is made.
     // A CUDA reader must select this same array/channel.
     std::optional<std::int64_t> channel;
+    // With `channel`: the array is ZYXC (channels interleaved per voxel) rather than CZYX.
+    // Sampled on the CPU only; CUDA readers select CZYX channels.
+    bool channelLast = false;
 };
 
 // A level placed by a row-major 3x4 map, index (ZYX) = linear * p (XYZ) + offset: the

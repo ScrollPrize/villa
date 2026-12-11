@@ -1,4 +1,5 @@
 """Analytic surface geometry, exact projection and CPU/CUDA parity."""
+import json
 import pickle
 import tempfile
 import unittest
@@ -380,6 +381,44 @@ class SurfaceTests(unittest.TestCase):
             with open_sample(self.reference,backend='cuda') as reader:
                 with self.assertRaisesRegex(TypeError,'uint8'):
                     reader.render_surface(self.surface,(1,1),(1,1))
+
+    def test_render_whole_channel_volumes(self):
+        # Each channel of a ZYXC or CZYX array renders as the same ZYX volume would, at
+        # any channel and spatial chunking; validity is one per pixel.
+        reg=self.reference.registration
+        channels=np.stack([self.image+1000*c for c in range(3)])
+        signed=np.stack([(self.image%100-50+c).astype(np.int8) for c in range(3)])
+        targets,expected={},{}
+        for axes in (('z','y','x','c'),('c','z','y','x')):
+            for chunk in (3,2,1):
+                name=''.join(axes)+str(chunk)
+                data=channels if axes[0]=='c' else np.moveaxis(channels,0,-1)
+                targets[name]=self.chunked(name,data,tuple(chunk if a=='c' else 5 for a in axes),axes,reg)
+                expected[name]=channels
+        targets['int8']=self.chunked('int8',np.moveaxis(signed,0,-1),(5,5,5,2),('z','y','x','c'),reg)
+        expected['int8']=signed.astype(np.float32)
+        for backend in self.backends():
+            with self.subTest(backend=backend),open_sample(self.reference,targets,backend=backend) as reader:
+                for interpolation in ('linear','bicubic'):
+                    result=reader.render_surface(self.surface,(1,2),(3,4),offsets_um=(-1,0,2),interpolation=interpolation)
+                    for name,data in expected.items():
+                        want=np.stack([data[:,z,3:6,5:9] for z in (4,5,7)],axis=1)
+                        np.testing.assert_allclose(host(result[name].data),want,err_msg=name)
+                        valid=host(result[name].valid)
+                        self.assertEqual(valid.shape,(1,3,3,4))
+                        self.assertTrue(valid.all())
+
+    def chunked(self,name,data,chunks,axes,registration):
+        path=self.root/(name+'.zarr');path.mkdir()
+        (path/'.zarray').write_text(json.dumps(dict(zarr_format=2,shape=data.shape,chunks=chunks,dtype=data.dtype.str,
+            compressor=None,filters=None,fill_value=0,order='C')))
+        (path/'.zattrs').write_text(json.dumps({'_ARRAY_DIMENSIONS':axes}))
+        for index in np.ndindex(*(-(-n//c) for n,c in zip(data.shape,chunks))):
+            block=np.zeros(chunks,data.dtype)
+            part=data[tuple(slice(i*c,(i+1)*c) for i,c in zip(index,chunks))]
+            block[tuple(slice(0,n) for n in part.shape)]=part
+            (path/'.'.join(map(str,index))).write_bytes(block.tobytes())
+        return Source(name,Storage(str(path),'zarr'),role='image',axes=axes,registration=registration)
 
     def test_render_cuda_matches_cpu_on_uint8_volumes(self):
         if not is_available():
