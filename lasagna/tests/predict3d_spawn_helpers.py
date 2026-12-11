@@ -54,12 +54,19 @@ class SpawnHardExitAdapter(SpawnIdentityAdapter):
 class SpawnFileOutputAdapter:
 	"""Spawn-safe output adapter whose writes are observable by the parent."""
 
-	def __init__(self, root: str, *, wait_for_marker: str | None = None, fail: bool = False, hard_exit: bool = False, delay_s: float = 0.0):
+	def __init__(self, root: str, *, wait_for_marker: str | None = None, fail: bool = False, hard_exit: bool = False, delay_s: float = 0.0, rendezvous_workers: int = 0):
 		self.root = str(root)
 		self.wait_for_marker = wait_for_marker
 		self.fail = bool(fail)
 		self.hard_exit = bool(hard_exit)
 		self.delay_s = float(delay_s)
+		# When > 0, every write blocks until that many distinct processes have
+		# entered write_product_chunk. A worker holding a chunk cannot take the
+		# next one, so the remaining queued chunks must go to the other workers.
+		# This makes "N workers each flushed a chunk" independent of how fast
+		# the spawned workers start (a fixed delay_s is not: under CPU load one
+		# worker can start a second or more after the other has drained the queue).
+		self.rendezvous_workers = int(rendezvous_workers)
 
 	def _path(self, origin) -> Path:
 		return Path(self.root) / ("chunk_" + "_".join(str(int(v)) for v in origin) + ".npy")
@@ -67,11 +74,29 @@ class SpawnFileOutputAdapter:
 	def product_chunk_complete(self, product, *, chunk_origin_zyx):
 		return self._path(chunk_origin_zyx).exists()
 
+	def _rendezvous(self, timeout_s: float = 120.0) -> None:
+		root = Path(self.root)
+		root.mkdir(parents=True, exist_ok=True)
+		(root / f"flush_worker_{os.getpid()}.arrived").touch()
+		deadline = time.monotonic() + timeout_s
+		while True:
+			arrived = len(list(root.glob("flush_worker_*.arrived")))
+			if arrived >= self.rendezvous_workers:
+				return
+			if time.monotonic() >= deadline:
+				raise TimeoutError(
+					f"only {arrived} of {self.rendezvous_workers} flush processes took a chunk "
+					f"within {timeout_s:.0f} s"
+				)
+			time.sleep(0.01)
+
 	def write_product_chunk(self, product, *, chunk_origin_zyx, data):
 		if self.hard_exit:
 			os._exit(24)
 		if self.fail:
 			raise OSError("forced process flush failure")
+		if self.rendezvous_workers > 0:
+			self._rendezvous()
 		if self.delay_s > 0.0:
 			time.sleep(self.delay_s)
 		if self.wait_for_marker is not None and int(chunk_origin_zyx[0]) == 0:
