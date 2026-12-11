@@ -16,8 +16,10 @@ embedding and prepares the mask geometry, ahead of the GPU. One line a minute re
 
 Output ``--out`` (npz), per classified crossing: ``row`` (the constraint-graph row), ``head``, ``probability``
 (3 classes), ``predicted`` and ``distance`` - the winding stage's ``distance_override``: the nearest class's
-separation (perpendicular ``direct`` 0.5 turns, parallel ``same`` 0), one turn more for one over, and for farther the
-larger of two turns more and the measured separation; a JSON summary with the timing is printed.
+separation (perpendicular ``direct`` 0.5 turns, parallel ``same`` 0), one turn more for one over, and NaN for farther:
+a crossing classed farther keeps its sign constraint only, no distance. No measured (lasagna) distance enters; a
+solve with these distances uses no other source of distances (``constraint_distances``). A JSON summary with the
+timing is printed.
 """
 import argparse
 import json
@@ -32,7 +34,7 @@ import torch
 from dinovol_2.winding.crossings import Crossings
 from dinovol_2.winding.dense_features import crossing_stream, level_placement
 
-NEAREST_DISTANCE = dict(direct=0.5, same=0.0)  # turns of class 0; class 1 is one more, farther at least two more
+NEAREST_DISTANCE = dict(direct=0.5, same=0.0)  # turns of class 0; class 1 is one more; farther: no distance
 
 
 class Classifier:
@@ -165,9 +167,8 @@ def main(argv=None):
     seconds = time.monotonic() - opened
 
     predicted = probability[index].argmax(1)
-    measured = crossings.labels['measured_separation'][index]
     nearest = NEAREST_DISTANCE[str(CLASSES[0])]
-    distance = np.where(predicted < 2, nearest + predicted, np.maximum(nearest + 2, measured))
+    distance = np.where(predicted < 2, nearest + predicted, np.nan)
     np.savez(args.out, row=crossings.labels['row'][index], head=crossings.labels['head'][index],
              probability=probability[index], predicted=predicted, distance=distance, crossing=index,
              classes=np.array(CLASSES), run=np.array(str(args.run)))
