@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from scipy import ndimage as nd
 from scipy.spatial import cKDTree
 from torch.utils.data import Dataset
@@ -261,6 +260,23 @@ def _query_exact_quads_chunked(
     return d_out, q_out, n_out, int_out
 
 
+def _trilinear_upsample_4x_np(vol_48: np.ndarray) -> np.ndarray:
+    """Exact pure-NumPy `align_corners=False` 4x trilinear upsample (zero PyTorch OpenMP contention in workers)."""
+    g = int(vol_48.shape[0])
+    s = g * 4
+    c = np.clip((np.arange(s, dtype=np.float32) + 0.5) * 0.25 - 0.5, 0.0, float(g - 1))
+    i0 = np.floor(c).astype(np.int32)
+    i1 = np.minimum(i0 + 1, g - 1)
+    w1 = (c - i0).astype(np.float32)
+    w0 = 1.0 - w1
+    # Separable 1D linear interpolation along Z, Y, X
+    v = vol_48.astype(np.float32, copy=False)
+    v = v[i0, :, :] * w0[:, None, None] + v[i1, :, :] * w1[:, None, None]
+    v = v[:, i0, :] * w0[None, :, None] + v[:, i1, :] * w1[None, :, None]
+    v = v[:, :, i0] * w0[None, None, :] + v[:, :, i1] * w1[None, None, :]
+    return v
+
+
 def _eval_seeded_quads_and_neighbors(
     pts_zyx: np.ndarray,
     seed_qidx: np.ndarray,
@@ -271,8 +287,9 @@ def _eval_seeded_quads_and_neighbors(
     quad_radii: np.ndarray,
     neighbors_8: np.ndarray,
     *,
+    is_interior: np.ndarray | None = None,
     chunk_size: int = 65536,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+):
     """Exact point-to-native-quad distance seeded from O(1) nearest quad + its 8 (u, v) neighbors.
 
     Uses exact triangle-inequality pruning on the 8 neighboring quads (`||p - c_nbr|| - r_nbr < d_best`),
@@ -282,8 +299,9 @@ def _eval_seeded_quads_and_neighbors(
     d_out = np.full((n_pts,), np.inf, dtype=np.float32)
     q_out = np.zeros((n_pts, 3), dtype=np.float32)
     n_out = np.zeros((n_pts, 3), dtype=np.float32)
+    int_out = np.zeros((n_pts,), dtype=bool) if is_interior is not None else None
     if n_pts == 0 or quads_zyx.shape[0] == 0:
-        return d_out, q_out, n_out
+        return (d_out, q_out, n_out, int_out) if is_interior is not None else (d_out, q_out, n_out)
 
     for start in range(0, n_pts, chunk_size):
         end = min(start + chunk_size, n_pts)
@@ -293,6 +311,7 @@ def _eval_seeded_quads_and_neighbors(
         best_d2, best_cl, best_n, on_outer = _eval_flat_quads_exact(
             p_c, q0, quads_zyx, tri1_normals, tri2_normals, return_on_outer_edge=True
         )
+        best_q = q0.copy()
         best_d = np.sqrt(np.maximum(best_d2, 0.0)).astype(np.float32)
 
         # Only check (u, v) neighbors where closest point landed on an outer edge/corner of q0 (~15% of voxels!)
@@ -321,13 +340,16 @@ def _eval_seeded_quads_and_neighbors(
                         best_d2[r_b] = d2_b[ord_desc]
                         best_cl[r_b] = cl_ev[better][ord_desc]
                         best_n[r_b] = n_ev[better][ord_desc]
+                        best_q[r_b] = q_ev[better][ord_desc]
                         best_d[r_b] = np.sqrt(np.maximum(d2_b[ord_desc], 0.0)).astype(np.float32)
 
         d_out[start:end] = best_d
         q_out[start:end] = best_cl
         n_out[start:end] = best_n
+        if int_out is not None:
+            int_out[start:end] = is_interior[best_q]
 
-    return d_out, q_out, n_out
+    return (d_out, q_out, n_out, int_out) if is_interior is not None else (d_out, q_out, n_out)
 
 
 def _merge_overlapping_patches_quads(
@@ -512,7 +534,16 @@ def build_v9_crop_targets(
 
     # 2) Exact native-quad analytical float32 d1 & d2 inside active_mask
     for sid, sh in enumerate(sheets):
-        where = active_mask & (nid_coarse == sid)
+        # Lossless active-shell tightening: without another sheet nearby, code=2 is impossible so
+        # only d1_coarse <= HALF + 1.5 (4.5 vx) can ever affect target_band/code=1/target_normal!
+        if n_sheets > 1:
+            other_dil_any = np.any(occ_48_dil[np.arange(n_sheets) != sid], axis=0)
+            near_other_192 = other_dil_any.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2)[:side, :side, :side]
+            where = (nid_coarse == sid) & (
+                (d1_coarse <= (HALF + 1.5)) | (near_other_192 & (d1_coarse <= (SHELL + 1.5)))
+            )
+        else:
+            where = (nid_coarse == sid) & (d1_coarse <= (HALF + 1.5))
         if not where.any():
             continue
         zyx_i = np.argwhere(where)  # (N_a, 3) int
@@ -526,44 +557,41 @@ def build_v9_crop_targets(
             sh["centroids"], sh["radii"], sh["neighbors_8"],
         )
 
-        # Query others ONLY on voxels inside any other sheet's dilated 48^3 bounding neighborhood!
+        # Query ONLY individual other sheets whose dilated 48^3 neighborhood actually overlaps these voxels
+        # (reuses existing per-sheet cKDTrees, zero repeated tree construction!)
         d_other = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
         q_other = q_self.copy()
         n_other = n_self.copy()
         if n_sheets > 1:
-            other_dil = np.any(occ_48_dil[np.arange(n_sheets) != sid], axis=0)
-            near_other = other_dil[zz >> 2, yy >> 2, xx >> 2]
-            if near_other.any():
-                no_idx = np.flatnonzero(near_other)
-                o_quads = np.concatenate([sheets[t]["quads"] for t in range(n_sheets) if t != sid], axis=0)
-                o_t1 = np.concatenate([sheets[t]["tri1_n"] for t in range(n_sheets) if t != sid], axis=0)
-                o_t2 = np.concatenate([sheets[t]["tri2_n"] for t in range(n_sheets) if t != sid], axis=0)
-                o_rad = np.concatenate([sheets[t]["radii"] for t in range(n_sheets) if t != sid], axis=0)
-                o_ctr = np.concatenate([sheets[t]["centroids"] for t in range(n_sheets) if t != sid], axis=0)
-                # Offset neighbor tables across concatenated other sheets
-                o_nbr_chunks = []
-                oq_off = 0
-                for t in range(n_sheets):
-                    if t == sid:
-                        continue
-                    nb_t = sheets[t]["neighbors_8"]
-                    o_nbr_chunks.append(np.where(nb_t >= 0, nb_t + oq_off, -1).astype(np.int32))
-                    oq_off += sheets[t]["quads"].shape[0]
-                o_nbrs = np.concatenate(o_nbr_chunks, axis=0)
-                o_tree = cKDTree(o_ctr)
-                pts_no = pts_a[no_idx]
-                ub_other = SHELL + HALF + float(o_rad.max())
-                d1_o, i1_o = o_tree.query(pts_no, k=1, distance_upper_bound=ub_other)
-                hit_o = np.isfinite(d1_o) & (i1_o < o_quads.shape[0]) & ((d1_o - float(o_rad.max())) < (d_self[no_idx] + HALF))
-                if hit_o.any():
-                    h_rows = no_idx[hit_o]
-                    do_h, qo_h, no_h = _eval_seeded_quads_and_neighbors(
-                        pts_a[h_rows], i1_o[hit_o].astype(np.int32),
-                        o_quads, o_t1, o_t2, o_ctr, o_rad, o_nbrs,
-                    )
-                    d_other[h_rows] = do_h
-                    q_other[h_rows] = qo_h
-                    n_other[h_rows] = no_h
+            z4, y4, x4 = zz >> 2, yy >> 2, xx >> 2
+            close_enough_self = d_self <= (SHELL + 1.5)
+            for t in range(n_sheets):
+                if t == sid:
+                    continue
+                near_t = close_enough_self & occ_48_dil[t, z4, y4, x4]
+                if not near_t.any():
+                    continue
+                nt_idx = np.flatnonzero(near_t)
+                sh_t = sheets[t]
+                r_max_t = float(sh_t["radii"].max())
+                ub_t = SHELL + HALF + r_max_t
+                d1_o, i1_o = sh_t["tree"].query(pts_a[nt_idx], k=1, distance_upper_bound=ub_t)
+                cap_d = np.minimum(d_other[nt_idx], d_self[nt_idx] + HALF)
+                hit_o = np.isfinite(d1_o) & (i1_o < sh_t["quads"].shape[0]) & ((d1_o - r_max_t) < cap_d)
+                if not hit_o.any():
+                    continue
+                h_rows = nt_idx[hit_o]
+                do_h, qo_h, no_h = _eval_seeded_quads_and_neighbors(
+                    pts_a[h_rows], i1_o[hit_o].astype(np.int32),
+                    sh_t["quads"], sh_t["tri1_n"], sh_t["tri2_n"],
+                    sh_t["centroids"], sh_t["radii"], sh_t["neighbors_8"],
+                )
+                better = do_h < d_other[h_rows]
+                if better.any():
+                    b_rows = h_rows[better]
+                    d_other[b_rows] = do_h[better]
+                    q_other[b_rows] = qo_h[better]
+                    n_other[b_rows] = no_h[better]
 
         # Reconcile coarse nid boundary mismatches: d1 = min(d_self, d_other), d2 = max(d_self, d_other)
         swap = d_other < d_self
@@ -620,15 +648,41 @@ def build_v9_crop_targets(
         gz, gy, gx = np.meshgrid(coords_1d, coords_1d, coords_1d, indexing="ij")
         pts_48 = np.stack((gz, gy, gx), axis=-1).reshape(-1, 3)
 
-        # Cache per-sheet 48^3 exact closest-point queries for participating sheets
+        # Pre-filter 48^3 points by coarse d1 <= CAVITY_MAX_DIST + 4 and sheet AABB, then use exact
+        # k=1 + O(1) 8-neighbor refinement (eliminates 27s of k=4 KD-tree queries per 6 crops!).
+        d1_48 = d1_coarse[1::4, 1::4, 1::4].reshape(-1)
+        valid_48_global = d1_48 <= (CAVITY_MAX_DIST + 4.0)
         needed_sids = sorted({s for pair in adj_pairs for s in pair})
         cache_48: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        n_48 = pts_48.shape[0]
         for sid in needed_sids:
             sh = sheets[sid]
-            cache_48[sid] = _query_exact_quads_chunked(
-                pts_48, sh["quads"], sh["tri1_n"], sh["tri2_n"], sh["is_interior"], sh["radii"],
-                sh["tree"], k=4, dist_upper=CAVITY_MAX_DIST + JUMP, chunk_size=65536,
-            )
+            d_arr = np.full((n_48,), np.inf, dtype=np.float32)
+            q_arr = np.zeros((n_48, 3), dtype=np.float32)
+            n_arr = np.zeros((n_48, 3), dtype=np.float32)
+            int_arr = np.zeros((n_48,), dtype=bool)
+            q_min = sh["centroids"].min(axis=0) - (CAVITY_MAX_DIST + JUMP)
+            q_max = sh["centroids"].max(axis=0) + (CAVITY_MAX_DIST + JUMP)
+            in_aabb = valid_48_global & ((pts_48 >= q_min) & (pts_48 <= q_max)).all(axis=-1)
+            if in_aabb.any():
+                a_idx = np.flatnonzero(in_aabb)
+                p_sub = pts_48[a_idx]
+                r_max_s = float(sh["radii"].max())
+                d1_c, i1_c = sh["tree"].query(p_sub, k=1, distance_upper_bound=CAVITY_MAX_DIST + r_max_s)
+                hit_s = np.isfinite(d1_c) & (i1_c < sh["quads"].shape[0]) & ((d1_c - r_max_s) <= CAVITY_MAX_DIST)
+                if hit_s.any():
+                    h_idx = a_idx[hit_s]
+                    ds, qs, ns, ints = _eval_seeded_quads_and_neighbors(
+                        p_sub[hit_s], i1_c[hit_s].astype(np.int32),
+                        sh["quads"], sh["tri1_n"], sh["tri2_n"],
+                        sh["centroids"], sh["radii"], sh["neighbors_8"],
+                        is_interior=sh["is_interior"],
+                    )
+                    d_arr[h_idx] = ds
+                    q_arr[h_idx] = qs
+                    n_arr[h_idx] = ns
+                    int_arr[h_idx] = ints
+            cache_48[sid] = (d_arr, q_arr, n_arr, int_arr)
 
         corridor_48 = np.zeros((g4, g4, g4), dtype=bool)
         for sa, sb in adj_pairs:
@@ -646,8 +700,6 @@ def build_v9_crop_targets(
             # Condition 1: x lies strictly between q_a and q_b
             between = _dot3(va, vb) < 0.0
             # Condition 2: perpendicular normal alignment to BOTH interior patches (|cos| > 0.92).
-            # Combined with 1-cell (u,v)-eroded interior quads `int_a & int_b`, this blocks 100% of
-            # open-boundary diagonal corridors while avoiding shared-interior-edge holes on curved sheets.
             na_c = na[cand]
             nb_c = nb[cand]
             cos_a = np.abs(_dot3(va, na_c)) / np.maximum(da[cand], 1e-5)
@@ -661,19 +713,11 @@ def build_v9_crop_targets(
                 corridor_48 |= mask_p.reshape(g4, g4, g4)
 
         if corridor_48.any():
-            # Erode by 1 coarse voxel (6-connected) and smoothly trilinear-upsample to full resolution
-            # with a conservative >= 0.55 threshold (eliminates 4x4x4 stair-stepping without expanding).
+            # Erode by 1 coarse voxel (6-connected) and smoothly trilinear-upsample in pure NumPy
+            # (exact align_corners=False math, zero PyTorch OpenMP thread contention inside workers!).
             corridor_eroded = nd.binary_erosion(corridor_48, structure=nd.generate_binary_structure(3, 1))
             if corridor_eroded.any():
-                corridor_192 = (
-                    F.interpolate(
-                        torch.from_numpy(corridor_eroded.astype(np.float32))[None, None],
-                        size=(side, side, side),
-                        mode="trilinear",
-                        align_corners=False,
-                    )[0, 0].numpy()
-                    >= 0.55
-                )
+                corridor_192 = _trilinear_upsample_4x_np(corridor_eroded) >= 0.55
                 cav_neg = corridor_192 & (d1_full > CAVITY_MIN_DIST) & (d1_full <= CAVITY_MAX_DIST)
                 code[cav_neg] = 3
                 target_band[cav_neg] = 0
