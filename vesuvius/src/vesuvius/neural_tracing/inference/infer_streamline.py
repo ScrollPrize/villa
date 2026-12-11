@@ -155,12 +155,16 @@ def _autocast_device_type(device):
     return device_type if device_type in ("cuda", "mps", "cpu", "xpu") else "cpu"
 
 
-def _prepare_model(model, device, compile_model):
+def _prepare_model(model, device, compile_model, amp_enabled=False):
     """*model* on *device*, with its 3D convolutions on #2634's 2D kernels on MPS, compiled when asked.
 
     Native Conv3d is slow on MPS. With torch 2.12.1, Inductor's Metal kernel for the norm after a swapped
     convolution references an out-of-scope variable, and this CLI has no eager retry, so a swapped model
     runs eagerly; VESUVIUS_MPS_NATIVE_CONV3D=1 keeps native Conv3d and compile.
+
+    Under mixed precision on MPS, eager autocast keeps ConvTranspose3d in fp32, but the compiled graph casts
+    it to the autocast dtype, which MPS rejects ("ConvTranspose 3D with BF16 or FP16 types is not supported
+    on MPS"), so such a model also runs eagerly there.
     """
     model.to(device)
     swapped = speed_up_3d_convs_on_mps(model, device)
@@ -168,6 +172,17 @@ def _prepare_model(model, device, compile_model):
         warnings.warn(
             f"Skipping torch.compile for the 2D-kernel 3D convolutions on MPS ({ENV_KEEP_NATIVE}=1 keeps native conv3d "
             "and compile).",
+            stacklevel=2,
+        )
+    elif (
+        compile_model
+        and amp_enabled
+        and torch.device(str(device)).type == "mps"
+        and any(isinstance(m, torch.nn.ConvTranspose3d) for m in model.modules())
+    ):
+        warnings.warn(
+            "Skipping torch.compile on MPS under mixed precision: the compiled ConvTranspose3d runs in the autocast "
+            "dtype, which MPS does not support.",
             stacklevel=2,
         )
     elif compile_model:
@@ -2953,7 +2968,7 @@ def run_from_args(args):
             _write_json(run_output_dir / "resolved_config.json", model_config)
             _write_json(run_output_dir / "summary.json", summary)
 
-        model = _prepare_model(model, DEVICE, COMPILE_MODEL)
+        model = _prepare_model(model, DEVICE, COMPILE_MODEL, amp_enabled=_model_amp_settings(model_config)[0])
         volume_array = _open_volume_array(VOLUME_PATH, VOLUME_SCALE)
         if distributed_context.is_rank0:
             summary["volume_shape"] = list(getattr(volume_array, "shape", ()))

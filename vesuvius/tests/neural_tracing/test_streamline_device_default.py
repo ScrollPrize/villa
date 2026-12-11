@@ -193,3 +193,51 @@ class _no_warning:
 
     def __exit__(self, *exc):
         return self._ctx.__exit__(*exc)
+
+
+class _ConvUp(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv3d(2, 4, 3, padding=1)
+        self.up = torch.nn.ConvTranspose3d(4, 3, 2, stride=2)
+
+    def forward(self, x):
+        return {"velocity_dir": self.up(self.conv(x))}
+
+
+@pytest.mark.parametrize(
+    "device, amp_enabled, model_cls, compiles",
+    [
+        ("mps", True, _ConvUp, False),
+        ("mps", False, _ConvUp, True),
+        ("mps", True, _Conv, True),
+        ("cpu", True, _ConvUp, True),
+        ("cuda", True, _ConvUp, True),
+    ],
+)
+def test_native_mps_amp_skips_compile_only_with_conv_transpose3d(monkeypatch, device, amp_enabled, model_cls, compiles):
+    monkeypatch.setenv("VESUVIUS_MPS_NATIVE_CONV3D", "1")
+    calls = _spy_compile(monkeypatch)
+    monkeypatch.setattr(torch.nn.Module, "to", lambda self, *a, **k: self)
+    model = model_cls()
+    with _no_warning() if compiles else pytest.warns(UserWarning, match="mixed precision"):
+        streamline._prepare_model(model, device, True, amp_enabled=amp_enabled)
+    assert calls == ([model] if compiles else [])
+
+
+@pytest.mark.skipif(not _HAS_MPS, reason="needs an Apple GPU")
+def test_native_mps_bf16_with_compile_runs(monkeypatch):
+    # Compiled, this model fails on MPS under bf16 autocast:
+    # "ConvTranspose 3D with BF16 or FP16 types is not supported on MPS".
+    monkeypatch.setenv("VESUVIUS_MPS_NATIVE_CONV3D", "1")
+    torch.manual_seed(0)
+    ref_model = _ConvUp().eval()
+    model = _ConvUp().eval()
+    model.load_state_dict(ref_model.state_dict())
+    with pytest.warns(UserWarning, match="mixed precision"):
+        model = streamline._prepare_model(model, "mps", True, amp_enabled=True)
+    x = torch.rand(1, 2, 4, 8, 8)
+    with torch.inference_mode():
+        out = streamline._run_model_once(model, x.to("mps"), True, torch.bfloat16)["velocity_dir"].float().cpu()
+        ref = ref_model(x)["velocity_dir"]
+    assert torch.allclose(out, ref, atol=5e-2, rtol=5e-2)
