@@ -101,15 +101,23 @@ private:
             throw std::invalid_argument("OME metadata omits guide level " + key + " at " + group.location());
 
         const auto& series = multiscales.front();
+        const std::vector<std::string> zyx{"z", "y", "x"};
+        const auto axes = series.value("axes", nlohmann::json::array());
+        if (!axes.empty()) {
+            std::vector<std::string> names;
+            for (const auto& axis : axes)
+                names.push_back(axis.is_object() ? axis.value("name", "") : axis.get<std::string>());
+            if (!axes.is_array() || names != zyx)
+                throw std::invalid_argument("expected OME axes in Z,Y,X order at " + group.location());
+        }
         const auto& datasets = series.at("datasets");
         const auto transforms = vcr::sources::blockReducedTransforms(
             datasets.at(it - levels.begin()).value("coordinateTransformations", nlohmann::json::array()),
             datasets.front().value("coordinateTransformations", nlohmann::json::array()));
-        const auto storage = vcr::sources::storageTransform({"z", "y", "x"}, {},
+        const auto storage = vcr::sources::storageTransform(zyx, {},
             {transforms, series.value("coordinateTransformations", nlohmann::json::array())});
         if (!storage.transform)
             return {};
-        const auto axes = series.value("axes", nlohmann::json::array());
         const auto& frame = storage.transform->forward;
         DeclaredGrid grid;
         for (std::size_t i = 0; i < 3; ++i) {

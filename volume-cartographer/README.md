@@ -398,7 +398,8 @@ grid, then samples the nearest voxel for both direction and confidence. A positi
 exactly halfway between two guide voxels selects the higher index (1409.5 selects
 1410). This also applies to CT opened with `#vc-base-scale=N`. The component and
 confidence grids must share the same placement, including their declared OME
-origins and spacing when provided. For numbered levels without OME metadata,
+origins and spacing when provided. If a grid declares OME axis names, they
+must be `z`, `y`, `x` in storage order. For numbered levels without OME metadata,
 a guide voxel at index `i` is centered at `2^scale * i + (2^scale - 1) / 2`
 in level-0 coordinates. For example, level-0 CT positions X=8 through X=11
 all sample X=2 in a level-2 guide.

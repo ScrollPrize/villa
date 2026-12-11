@@ -273,6 +273,50 @@ TEST_CASE("GrowPatch checks declared OME grids across direction components and c
     CHECK_NOTHROW(vc::loadDirectionFields(parameters(config)));
 }
 
+TEST_CASE("GrowPatch requires ZYX storage when guide axes are declared")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    const auto guides = root / "guides", confidence = root / "confidence";
+    // Both sites have a direction. Only the confidence byte distinguishes X from Z.
+    writeDirections(guides, 0, {{{1, 0, 0}, {255, 128, 128}}, {{0, 0, 1}, {255, 128, 128}}});
+    auto weights = vcr::zarr::Writer::create(confidence / "0", arrayOptions(0));
+    const std::uint8_t full = 255;
+    weights.writeChunk({1, 0, 0}, &full, 1);
+    auto config = fieldConfig(guides, "normal", 0);
+    config["weight_zarr"] = confidence.string();
+
+    const auto writeAxes = [](const fs::path& path, const json& axes) {
+        json series{{"datasets", json::array({{{"path", "0"}}})}};
+        if (!axes.is_null())
+            series["axes"] = axes;
+        REQUIRE((std::ofstream(path / ".zattrs") << json{{"multiscales", json::array({series})}}).good());
+    };
+    const json zyx = {"z", "y", "x"};
+    for (const auto& path : {guides / "x", guides / "y", guides / "z", confidence})
+        writeAxes(path, zyx);
+    const auto checkSamples = [&] {
+        const auto fields = vc::loadDirectionFields(parameters(config));
+        cv::Vec3d direction;
+        double weight = 0.0;
+        CHECK(fields.at(0).sample({0, 0, 1}, direction, weight));
+        CHECK_FALSE(fields.at(0).sample({1, 0, 0}, direction, weight));
+    };
+    checkSamples();
+
+    writeAxes(confidence, json::array({{{"name", "x"}}, {{"name", "y"}}, {{"name", "z"}}}));
+    CHECK_THROWS_AS(vc::loadDirectionFields(parameters(config)), std::invalid_argument);
+    writeAxes(confidence, nullptr);
+    checkSamples();
+    for (const auto& path : {guides / "x", guides / "y", guides / "z"}) {
+        CAPTURE(path.string());
+        writeAxes(path, {"x", "y", "z"});
+        CHECK_THROWS_AS(vc::loadDirectionFields(parameters(config)), std::invalid_argument);
+        writeAxes(path, zyx);
+    }
+}
+
 TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
 {
     CHECK(vc::loadDirectionFields(json::object()).empty());
