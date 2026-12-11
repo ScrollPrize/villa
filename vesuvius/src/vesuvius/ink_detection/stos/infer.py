@@ -8,8 +8,9 @@ import torch
 from torch.nn import functional as F
 
 from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity, try_open_raw_zarr
-from vesuvius.ink_detection.stos.model import ink_logits, load_checkpoint, sample_field
+from vesuvius.ink_detection.stos.model import default_device, ink_logits, load_checkpoint, sample_field
 from vesuvius.ink_detection.volume_io import open_volume, read_bboxes_with_padding
+from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -393,8 +394,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if (args.bbox is None) == (args.tifxyz is None):
         raise ValueError("pass exactly one of --bbox or --tifxyz")
-    device = torch.device(args.device) if args.device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(args.device) if args.device else default_device()
     model, _ = load_checkpoint(args.checkpoint, weights=args.weights, device=device)
+    speed_up_3d_convs_on_mps(model, device)
     model.eval()
     step = model.config.view_side // 2 if args.step is None else int(args.step)
     use_autocast = device.type == "cuda" and args.precision == "bfloat16"

@@ -480,6 +480,15 @@ def save_checkpoint(
     partial.replace(path)
 
 
+def default_device() -> torch.device:
+    """CUDA if available, else Apple's MPS, else the CPU: the device ``stos infer`` and ``stos grow`` use without ``--device``."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 def load_checkpoint(
     path: str | Path,
     *,
