@@ -306,3 +306,413 @@ def test_atlas_v9_model_architecture_fp32_pyramid_and_param_groups():
     assert float(circ_r.item()) > 0.90
     assert float((phi_al - phi_true).abs().max().item()) < 0.01
 
+
+# ---------------------------------------------------------------------------
+# Step 2.1: Native-Quad Analytical d1/d2, Safe 48^3 code=3, High-Z Guard, CT Aug
+# ---------------------------------------------------------------------------
+
+
+def _make_plane_patch_record(
+    z_plane: float, y0: float, y1: float, x0: float, x1: float, step: float = 4.0, wrap_id: int = -1
+) -> dict:
+    """Create a synthetic planar patch record in cube-local (z, y, x) coordinates."""
+    ys = np.arange(y0, y1 + 0.1, step, dtype=np.float32)
+    xs = np.arange(x0, x1 + 0.1, step, dtype=np.float32)
+    yy, xx = np.meshgrid(ys, xs, indexing="ij")
+    xyz = np.stack([xx, yy, np.full_like(xx, z_plane)], axis=-1)  # (H, W, 3) in (x, y, z)
+    valid = np.ones(yy.shape, dtype=bool)
+    q = extract_valid_quads_zyx(xyz, valid, np.array([-10.0, -10.0, -10.0]), np.array([200.0, 200.0, 200.0]))
+    return {**q, "wrap_id": int(wrap_id)}
+
+
+def test_native_quad_exact_d1_d2_and_safe_48_code3_corridor():
+    """Verify exact float32 analytical d1/d2, no quad-edge holes in code=3, and diagonal-corridor safety."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
+        HALF,
+        build_v9_crop_targets,
+        closest_points_on_triangles,
+    )
+
+    # 1) Direct analytical point-to-triangle precision test (0.000 vx error on tilted plane)
+    a = np.array([[[0.0, 0.0, 0.0]]], dtype=np.float32)
+    b = np.array([[[0.0, 10.0, 0.0]]], dtype=np.float32)
+    c = np.array([[[0.0, 0.0, 10.0]]], dtype=np.float32)
+    p_in = np.array([[[3.25, 2.0, 3.0]]], dtype=np.float32)
+    d2, cl = closest_points_on_triangles(p_in, a, b, c)
+    assert abs(float(np.sqrt(d2[0, 0])) - 3.25) < 1e-5
+    assert np.allclose(cl[0, 0], [0.0, 2.0, 3.0], atol=1e-5)
+
+    # 2) Two certified adjacent parallel sheets (k=0 at z=16.3, k=1 at z=44.3 -> 28 vx cavity!)
+    #    Sheet A covers y in [4, 60], x in [4, 60].
+    #    Sheet B covers y in [4, 60], x in [32, 60] (ONLY overlaps on right half x >= 32!).
+    #    Diagonal corridor on left half (x < 32) MUST NOT be marked code=3!
+    side = 64
+    ct = np.full((side, side, side), 120, dtype=np.uint8)
+    ct[:4, :, :] = 0  # exact out-of-volume zero padding
+    p0 = _make_plane_patch_record(16.3, 4.0, 60.0, 4.0, 60.0, step=4.0, wrap_id=0)
+    p1 = _make_plane_patch_record(44.3, 4.0, 60.0, 32.0, 60.0, step=4.0, wrap_id=1)
+
+    built = build_v9_crop_targets(ct, [p0, p1], points_per_sheet=64, rng=np.random.default_rng(42))
+    tb = built["target_band"]
+    code = built["code"]
+    tn = built["target_normal"]
+
+    # Sub-voxel analytical accuracy at z=16 (true d1 = 0.3 vx -> target_band = 1 - 0.3/3.0 = 0.90)
+    # and z=17 (true d1 = 0.7 vx -> target_band = 1 - 0.7/3.0 = 0.7667)
+    assert abs(float(tb[16, 30, 44]) / 255.0 - (1.0 - 0.3 / HALF)) < 0.01
+    assert abs(float(tb[17, 30, 44]) / 255.0 - (1.0 - 0.7 / HALF)) < 0.01
+    # ZYX normal channel 0 (nz) should be +-127 on the Z-plane
+    assert abs(int(tn[0, 16, 30, 44])) == 127
+    assert int(tn[1, 16, 30, 44]) == 0 and int(tn[2, 16, 30, 44]) == 0
+
+    # Padding ct == 0 must be code = 3 with target_band = 0
+    assert (code[:4] == 3).all()
+    assert (tb[:4] == 0).all()
+
+    # Inside the overlapping interior corridor (z=28..32, y=24..40, x=42..50): MUST be solid code = 3 (no Swiss-cheese holes!)
+    interior_cav = code[26:35, 24:40, 42:50]
+    assert float((interior_cav == 3).mean()) > 0.95
+    assert (tb[26:35, 24:40, 42:50] == 0).all()
+
+    # Outside overlap on left half (z=26..35, y=24..40, x=8..24): MUST stay code = 0 (unlabeled), ZERO false negatives!
+    non_overlap = code[26:35, 24:40, 8:24]
+    assert int((non_overlap == 3).sum()) == 0
+
+    # Uncapped sheet cloud returns both sheets with exact wrap_ids
+    assert built["sheet_pts_zyx"].shape == (2, 64, 3)
+    assert set(built["sheet_wrap_id"].tolist()) == {0, 1}
+
+
+def test_nonlinear_ct_aug_preserves_zero_padding_and_oh_crop_consistency():
+    """Verify nonlinear CT aug preserves ct==0 strictly and O_h crop transform matches invert_oh_to_vol."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
+        apply_nonlinear_ct_aug,
+        apply_oh_np_crop,
+        apply_oh_np_vol,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import invert_oh_to_vol
+
+    rng = np.random.default_rng(7)
+    ct = rng.integers(1, 256, size=(32, 32, 32), dtype=np.uint8)
+    ct[:5, :, :] = 0
+    ct[:, -3:, :] = 0
+    aug = apply_nonlinear_ct_aug(ct, rng)
+    assert (aug[ct == 0] == 0).all()
+    assert (aug[ct > 0] >= 1).all()
+    assert (aug[ct > 0] <= 255).all()
+
+    # Verify independent-O_h + even-shift alignment between ct and ct_pair
+    vol = rng.integers(10, 250, size=(64, 64, 64), dtype=np.uint8)
+    low = np.array([16, 16, 16])
+    shift_raw = (4, -6, 8)
+    ct1_raw = vol[16:48, 16:48, 16:48]
+    ct2_raw = vol[16 + shift_raw[0] : 48 + shift_raw[0], 16 + shift_raw[1] : 48 + shift_raw[1], 16 + shift_raw[2] : 48 + shift_raw[2]]
+    dummy_tb = np.zeros_like(ct1_raw)
+    dummy_code = np.zeros_like(ct1_raw)
+    dummy_n = np.zeros((3, 32, 32, 32), dtype=np.int8)
+    dummy_pts = np.array([[[5.0, 7.0, 9.0]]], dtype=np.float32)
+    dummy_sn = np.array([[[1.0, 0.0, 0.0]]], dtype=np.float32)
+    dummy_val = np.array([[True]], dtype=bool)
+
+    flips1, perm1 = (True, False, True), (2, 0, 1)
+    flips2, perm2 = (False, True, True), (1, 2, 0)
+    ct1, _, _, _, _, _, ct2_v1, shift_v1 = apply_oh_np_crop(
+        ct1_raw, dummy_tb, dummy_code, dummy_n, dummy_pts, dummy_sn, dummy_val,
+        flips1, perm1, ct_pair_raw=ct2_raw, shift_zyx=shift_raw,
+    )
+    ct2 = apply_oh_np_vol(ct2_v1, flips2, perm2)
+    # Invert independent O_h (flips2, perm2) on ct2 and verify exact voxel-for-voxel match in overlap!
+    ct2_inv = invert_oh_to_vol(torch.from_numpy(ct2), flips2, perm2).numpy()
+    sz, sy, sx = shift_v1
+    assert sz % 2 == 0 and sy % 2 == 0 and sx % 2 == 0
+    s1_z = slice(max(0, sz), min(32, 32 + sz))
+    s1_y = slice(max(0, sy), min(32, 32 + sy))
+    s1_x = slice(max(0, sx), min(32, 32 + sx))
+    s2_z = slice(max(0, -sz), min(32, 32 - sz))
+    s2_y = slice(max(0, -sy), min(32, 32 - sy))
+    s2_x = slice(max(0, -sx), min(32, 32 - sx))
+    assert np.array_equal(ct1[s1_z, s1_y, s1_x], ct2_inv[s2_z, s2_y, s2_x])
+
+
+def test_dataset_highz_runtime_guard_and_ddp_deterministic_rng():
+    """Verify _read_ct raises RuntimeError if train ever touches z0 + side > z_cut, and RNG is rank-deterministic."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import AtlasV9Dataset
+
+    idx_data = {
+        "side": 32,
+        "scrolls": [{"scroll": "S0", "volume": "dummy", "vol_shape_zyx": [90, 64, 64], "z_cut": 60, "patches": []}],
+        "train_windows": [{"scroll_idx": 0, "low_xyz": [0, 0, 10], "n_patches": 2}],
+        "val_windows": [{"scroll_idx": 0, "low_xyz": [0, 0, 64], "n_patches": 2}],
+    }
+    ds_r0 = AtlasV9Dataset(idx_data, "train", side=32, rank=0, base_seed=99, sample_offset=100)
+    ds_r0_dup = AtlasV9Dataset(idx_data, "train", side=32, rank=0, base_seed=99, sample_offset=100)
+    ds_r1 = AtlasV9Dataset(idx_data, "train", side=32, rank=1, base_seed=99, sample_offset=100)
+
+    # Identical rank+offset gives identical RNG stream; different ranks give distinct streams
+    assert np.array_equal(ds_r0._sample_rng(5).random(8), ds_r0_dup._sample_rng(5).random(8))
+    assert not np.array_equal(ds_r0._sample_rng(5).random(8), ds_r1._sample_rng(5).random(8))
+
+    # Runtime high-Z guard must raise if z0 + side > z_cut (29 + 32 = 61 > 60)
+    vol = np.full((90, 64, 64), 100, dtype=np.uint8)
+    assert ds_r0._read_ct(vol, 0, np.array([28, 0, 0])) is not None  # 28 + 32 == 60 OK
+    with pytest.raises(RuntimeError, match="High-Z leakage guard"):
+        ds_r0._read_ct(vol, 0, np.array([29, 0, 0]))
+
+
+# ---------------------------------------------------------------------------
+# Step 2.2 & 3.1: 5-Term Orthogonal Loss, Zero DC Grad, Curvature-Exact A3, Val
+# ---------------------------------------------------------------------------
+
+
+def test_band_orient_Q_loss_and_phase_gt_irls_zero_dc_grad():
+    """Verify Q Frobenius MSE and Envelope-Theorem zero DC grad on 3-step no_grad() IRLS."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        band_and_orient_loss,
+        phase_gt_loss,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import normal_to_Q
+
+    # 1) Exact Q Frobenius loss == 0 when Q_pred matches int8 target_normal (sign-invariant!)
+    n_gt = torch.zeros((1, 3, 16, 16, 16), dtype=torch.int8)
+    n_gt[0, 0] = 127  # +Z
+    Q_gt = normal_to_Q(n_gt.float() / 127.0, channel_dim=1)
+    band_logits = torch.full((1, 1, 16, 16, 16), 5.0)
+    tb = torch.full((1, 16, 16, 16), 255, dtype=torch.uint8)
+    code = torch.ones((1, 16, 16, 16), dtype=torch.uint8)
+    l_b, l_o, _ = band_and_orient_loss(band_logits, Q_gt, tb, code, n_gt)
+    assert float(l_o.item()) < 1e-6
+    assert float(l_b.item()) < 0.02
+    # Flip sign of target_normal -> identical Q_gt -> still 0 loss!
+    _, l_o_neg, _ = band_and_orient_loss(band_logits, Q_gt, tb, code, -n_gt)
+    assert float(l_o_neg.item()) < 1e-6
+
+    # 2) Pure phase-space Case A IRLS: exact zero DC grad and exact sign invariance!
+    z96 = torch.arange(16, dtype=torch.float32)[None, None, :, None, None].expand(1, 1, 16, 16, 16)
+    # Inverted ramp (-z / 4 + 2.3) so argmin MUST choose sigma = -1
+    phi_96 = (-0.25 * z96 + 2.3).clone().detach().requires_grad_(True)
+    phi_24 = (-1.0 * torch.arange(4, dtype=torch.float32)[None, None, :, None, None].expand(1, 1, 4, 4, 4)).clone().detach().requires_grad_(True)
+    # Two certified sheets at z_32 = 8.0 and z_32 = 24.0 (diff = 16 vx -> 2 wraps at slope 0.125/vx)
+    pts = torch.zeros((2, 32, 3), dtype=torch.float32)
+    pts[0, :, 0] = 8.0; pts[0, :, 1] = torch.linspace(4, 28, 32); pts[0, :, 2] = 16.0
+    pts[1, :, 0] = 24.0; pts[1, :, 1] = torch.linspace(4, 28, 32); pts[1, :, 2] = 16.0
+    nrms = torch.zeros_like(pts); nrms[..., 0] = 1.0
+    val = torch.ones((2, 32), dtype=torch.bool)
+    cidx = torch.tensor([0, 0], dtype=torch.long)
+    wid = torch.tensor([0, 2], dtype=torch.long)
+
+    # Perturb phi_96 slightly so loss > 0 and gradients are non-trivial
+    with torch.no_grad():
+        phi_96[0, 0, :8] += 0.04
+    l_gt, m_gt = phase_gt_loss(
+        phi_96, phi_24, pts, nrms, val, cidx, wid, coord_shape=(32, 32, 32), beta=0.10
+    )
+    l_gt.backward()
+    # By the Envelope Theorem at exact Huber IRLS c*, sum of gradients (DC component) == 0!
+    dc_grad = abs(float(phi_96.grad.sum().item()))
+    grad_l1 = float(phi_96.grad.abs().sum().item())
+    assert grad_l1 > 1e-4
+    assert dc_grad / grad_l1 < 1e-3, f"Expected near-zero DC grad, got ratio {dc_grad / grad_l1}"
+
+
+def test_curvature_exact_a3_circular_arc_and_far_pairs():
+    """On a circular arc (same wrap!), midpoint-normal A3 classifies separated fragments as tangential;
+    on concentric wraps, classifies as distinct; for dist >= 50 vx, leaves unconstrained."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import midpoint_normal_a3_test
+
+    R = 30.0
+    # Two fragments on the SAME circle of radius 30 separated by a 35-deg gap (chord ~ 18 vx!)
+    th_a = torch.linspace(0.0, 0.35, 32)
+    th_b = torch.linspace(0.95, 1.30, 32)
+    pts_a = torch.stack([torch.zeros_like(th_a), R * torch.sin(th_a), R * torch.cos(th_a)], dim=-1)
+    nrm_a = torch.stack([torch.zeros_like(th_a), torch.sin(th_a), torch.cos(th_a)], dim=-1)
+    pts_b = torch.stack([torch.zeros_like(th_b), R * torch.sin(th_b), R * torch.cos(th_b)], dim=-1)
+    nrm_b = torch.stack([torch.zeros_like(th_b), torch.sin(th_b), torch.cos(th_b)], dim=-1)
+    # Flip nrm_b sign to verify sign-alignment invariance too!
+    is_tan, dist = midpoint_normal_a3_test(pts_a, nrm_a, pts_b, -nrm_b)
+    assert dist < 50.0
+    assert is_tan is True, f"Circular-arc same-wrap fragments must be tangential (dist={dist})"
+
+    # Two concentric distinct wraps (R=30 vs R=38 -> 8 vx apart along radial normal!)
+    pts_c = torch.stack([torch.zeros_like(th_a), (R + 8.0) * torch.sin(th_a), (R + 8.0) * torch.cos(th_a)], dim=-1)
+    is_tan_c, dist_c = midpoint_normal_a3_test(pts_a, nrm_a, pts_c, nrm_a)
+    assert abs(dist_c - 8.0) < 0.1
+    assert is_tan_c is False
+
+    # Distant pair >= 50 vx -> left unconstrained (is_tan=True)
+    pts_far = pts_a.clone(); pts_far[:, 0] += 55.0
+    nrm_z = torch.zeros_like(pts_a); nrm_z[:, 0] = 1.0
+    is_tan_f, dist_f = midpoint_normal_a3_test(pts_a, nrm_z, pts_far, nrm_z)
+    assert dist_f >= 50.0 and is_tan_f is True
+
+
+def test_geom_reg_zero_normal_shrinkage_gfloor_and_multiview_taper():
+    """Verify voxel-unit d2, zero-normal-shrinkage l_tan, normalized g_floor, and independent-O_h l_mv."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        multiview_consistency_loss,
+        phase_geom_reg_loss,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import apply_oh_to_vol, normal_to_Q
+
+    # 1) Linear ramp along Z with slope 0.10 wraps/vx (10 vx spacing) -> h=2.0 means dphi/di = 0.20 at 96^3
+    z_idx = torch.arange(16, dtype=torch.float32)[None, None, :, None, None].expand(1, 1, 16, 16, 16)
+    phi_lin = (0.20 * z_idx).clone().detach().requires_grad_(True)
+    d48 = torch.zeros((1, 1, 8, 8, 8), requires_grad=True)
+    d96 = torch.zeros((1, 1, 16, 16, 16), requires_grad=True)
+    n_z = torch.zeros((1, 3, 32, 32, 32)); n_z[:, 0] = 1.0
+    # Attenuated Q (0.5 * Q_rank1 -> lam1 < 1) MUST STILL give l_tan == 0 (zero normal shrinkage!)
+    Q_atten = 0.5 * normal_to_Q(n_z, channel_dim=1)
+    band_p = torch.full((1, 1, 32, 32, 32), 0.9)
+    ct = torch.full((1, 32, 32, 32), 120, dtype=torch.uint8)
+
+    tot, m = phase_geom_reg_loss(phi_lin, d48, d96, Q_atten, band_p, ct, h_vx=2.0)
+    assert float(m["phase_d2_loss"].item()) < 1e-6
+    assert float(m["phase_tan_loss"].item()) < 2e-4  # ~sqrt(1e-8) floor only!
+    assert float(m["phase_gfloor_loss"].item()) == 0.0  # 0.10 >= 0.035
+
+    # Stalled constant phi -> normalized g_floor MUST evaluate to ~1.0 (not 0.035^2 = 1.2e-3!)
+    phi_flat = torch.zeros_like(phi_lin, requires_grad=True)
+    _, m_flat = phase_geom_reg_loss(phi_flat, d48, d96, Q_atten, band_p, ct, h_vx=2.0)
+    assert float(m_flat["phase_gfloor_loss"].item()) > 0.95
+
+    # 2) Independent-O_h + even-shift multiview consistency on 64^3 (32^3 phase)
+    z_full = torch.arange(48, dtype=torch.float32)[:, None, None].expand(48, 48, 48)
+    y_full = torch.arange(48, dtype=torch.float32)[None, :, None].expand(48, 48, 48)
+    phi_world = 0.12 * z_full + 0.05 * y_full
+    # View 1: [0:32]^3; View 2: shifted by (4, 2, -4) in 32^3 coords = (8, 4, -8) in 64^3 coords, flipped & permuted!
+    phi1 = phi_world[8:40, 8:40, 8:40][None, None].clone().requires_grad_(True)
+    phi2_aligned = -phi_world[12:44, 10:42, 4:36][None, None] + 3.7  # inverted sign + offset!
+    fl2, pm2 = (True, False, True), (2, 0, 1)
+    phi2_oh = apply_oh_to_vol(phi2_aligned, fl2, pm2)
+    ct1 = torch.full((1, 64, 64, 64), 100, dtype=torch.uint8)
+    ct2 = torch.full((1, 64, 64, 64), 100, dtype=torch.uint8)
+    l_mv, m_mv = multiview_consistency_loss(phi1, phi2_oh, ct1, ct2, (8, 4, -8), fl2, pm2)
+    assert float(l_mv.item()) < 1e-5
+    assert float(m_mv["mv_mae"].item()) < 1e-4
+
+
+def test_uncheatable_edge_crossing_precision_and_evaluate_implicit_cube():
+    """Verify exact edge-crossing precision catches phantom wraps in cavities and evaluate_implicit_cube works."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_implicit_cube
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import normal_to_Q
+
+    # 32^3 cube with 2 GT wraps at z=8 and z=24 (16 vx apart), phase slope 0.125/vx -> phantom wrap at z=16!
+    side = 32
+    z16 = torch.arange(side // 2, dtype=torch.float32)[None, :, None, None].expand(1, side // 2, side // 2, side // 2)
+    # 2x too steep: crossings at z=8 (k=1), z=16 (k=2, PHANTOM!), z=24 (k=3) -> true wrap diff = 1, pred diff = 2!
+    phi_96 = (0.25 * (z16 + 0.5)) - 2.0  # zero-centered
+    z32 = torch.arange(side, dtype=torch.float32)[:, None, None].expand(side, side, side)
+    band_p = (torch.exp(-0.5 * ((z32 - 8.0) / 1.2) ** 2) + torch.exp(-0.5 * ((z32 - 24.0) / 1.2) ** 2))[None]
+    n_z = torch.zeros((3, side, side, side)); n_z[0] = 1.0
+    Q = normal_to_Q(n_z, channel_dim=0)
+    ct = torch.full((side, side, side), 120, dtype=torch.uint8)
+    code = torch.zeros((side, side, side), dtype=torch.uint8)
+    code[6:11] = 1; code[22:27] = 1; code[13:19] = 3  # cavity at z=13..18 where phantom wrap sits!
+    tb = torch.zeros((side, side, side), dtype=torch.uint8)
+    tb[7:10] = 255; tb[23:26] = 255
+    tn = torch.zeros((3, side, side, side), dtype=torch.int8); tn[0, 6:11] = 127; tn[0, 22:27] = 127
+
+    pts = torch.zeros((2, 32, 3), dtype=torch.float32)
+    pts[0, :, 0] = 8.0; pts[0, :, 1] = torch.linspace(4, 28, 32); pts[0, :, 2] = 16.0
+    pts[1, :, 0] = 24.0; pts[1, :, 1] = torch.linspace(4, 28, 32); pts[1, :, 2] = 16.0
+    nrms = torch.zeros_like(pts); nrms[..., 0] = 1.0
+    val = torch.ones((2, 32), dtype=torch.bool)
+    wid = torch.tensor([0, 1], dtype=torch.long)  # certified adjacent!
+
+    res = evaluate_implicit_cube(
+        band_p, Q, phi_96, torch.zeros((1, 8, 8, 8)), torch.zeros((1, 16, 16, 16)),
+        ct, code, tb, tn, pts, nrms, val, wid,
+    )
+    # Phantom wrap at z=16 inside code=3 drops iso_precision_sup to ~2/3 (~0.67) and wrap_count_exact_acc to 0.0!
+    assert res["iso_precision_sup"] < 0.75
+    assert res["wrap_count_exact_acc"] == 0.0
+    assert abs(res["wrap_count_mae"] - 1.0) < 0.15
+    assert res["orient_deg_err"] < 0.5
+    assert res["band_stall_frac"] == 0.0
+    assert "cube_overlap" not in res and "same_wrap_dups" not in res
+
+
+# ---------------------------------------------------------------------------
+# Step 6: Trainer Warmup Delay (p.grad = None), EMA Warmup, Config Guard
+# ---------------------------------------------------------------------------
+
+
+def test_trainer_p_grad_none_adamw_warmup_ema_decay_and_config_guard(tmp_path):
+    """Verify p.grad=None keeps AdamW state['step']==0 + zero weight decay during delay, EMA decay warmup,
+    and load_v9_config rejects inert v1-v8 keys."""
+    import json
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model
+    from vesuvius.neural_tracing.winding_models.atlas_surface.train import (
+        compute_best_selection_score,
+        compute_lr_scales,
+        compute_ramp_scale,
+        load_v9_config,
+        update_ema_model,
+        zero_delayed_backbone_grads,
+    )
+
+    # 1) LR schedule & ramp checks
+    dh0, bb0 = compute_lr_scales(1, 15000, warmup=200, backbone_delay=300, backbone_ramp=500)
+    assert dh0 > 0.0 and bb0 == 0.0
+    _, bb300 = compute_lr_scales(300, 15000, warmup=200, backbone_delay=300, backbone_ramp=500)
+    _, bb301 = compute_lr_scales(301, 15000, warmup=200, backbone_delay=300, backbone_ramp=500)
+    _, bb800 = compute_lr_scales(800, 15000, warmup=200, backbone_delay=300, backbone_ramp=500)
+    assert bb300 == 0.0 and abs(bb301 - 1.0 / 500.0) < 1e-6 and abs(bb800 - 1.0) < 1e-6
+    assert compute_ramp_scale(500, 500, 500) == 0.0
+    assert abs(compute_ramp_scale(750, 500, 500) - 0.5) < 1e-6
+    assert compute_ramp_scale(1000, 500, 500) == 1.0
+
+    # 2) Verify p.grad = None leaves AdamW state completely untouched (no step increment, zero weight decay!)
+    model = AtlasV9Model(init_backbone="none", grad_checkpointing=False)
+    groups = model.parameter_groups(down_projection_lr=0.0, backbone_lr=0.0, decoder_lr=1e-3, head_lr=1e-3)
+    opt = torch.optim.AdamW(groups, weight_decay=0.1)  # huge weight decay to catch any accidental decay!
+    dp_p0 = groups[0]["params"][0].detach().clone()
+    bb_p0 = groups[1]["params"][0].detach().clone()
+    dec_p0 = groups[2]["params"][0].detach().clone()
+
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        for g in groups:
+            for p in g["params"]:
+                p.grad = torch.ones_like(p)
+        zero_delayed_backbone_grads(opt)
+        opt.step()
+
+    # Delayed groups: BIT-IDENTICAL weights and ZERO AdamW state!
+    assert torch.equal(groups[0]["params"][0].detach(), dp_p0)
+    assert torch.equal(groups[1]["params"][0].detach(), bb_p0)
+    assert len(opt.state[groups[0]["params"][0]]) == 0
+    assert len(opt.state[groups[1]["params"][0]]) == 0
+    # Active decoder group updated cleanly
+    assert not torch.equal(groups[2]["params"][0].detach(), dec_p0)
+    assert int(opt.state[groups[2]["params"][0]]["step"].item()) == 3
+
+    # 3) EMA decay warmup: fast early forgetting, approaches max_decay smoothly
+    import copy
+    ema_m = copy.deepcopy(model).eval()
+    ema_m.requires_grad_(False)
+    d1 = update_ema_model(ema_m, model, step=1, max_decay=0.999)
+    d1000 = update_ema_model(ema_m, model, step=1000, max_decay=0.999)
+    assert abs(d1 - 2.0 / 11.0) < 1e-6
+    assert d1000 > 0.99 and d1000 <= 0.999
+    assert not any(p.requires_grad for p in ema_m.parameters())
+
+    # 4) Inert v1-v8 config keys must be rejected
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text(json.dumps({"embed_dim": 32}))
+    with pytest.raises(ValueError, match="Unknown / inert config keys"):
+        load_v9_config(bad_cfg)
+
+    # 5) Best selection score prefers accurate certified model over hallucinating one
+    s_good = compute_best_selection_score({"err_true_cert": 0.6, "wrap_count_mae": 0.05, "iso_precision_near": 0.95, "gt_k_coll_rate": 0.0})
+    s_bad = compute_best_selection_score({"err_true_cert": 0.6, "wrap_count_mae": 0.50, "iso_precision_near": 0.60, "gt_k_coll_rate": 0.15})
+    assert s_good < s_bad
+
+
+
+
