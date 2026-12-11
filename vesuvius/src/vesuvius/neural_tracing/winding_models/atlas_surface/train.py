@@ -188,6 +188,173 @@ def _save_all_windings_figure(
     plt.close(fig)
 
 
+def _bilinear_sample_2d_np(img: np.ndarray, vv: np.ndarray, uu: np.ndarray) -> np.ndarray:
+    """Fast vectorized bilinear interpolation of 2D array `img[v, u]`."""
+    h, w = img.shape
+    v = np.clip(vv, 0.0, max(h - 1.0, 0.0))
+    u = np.clip(uu, 0.0, max(w - 1.0, 0.0))
+    v0 = np.floor(v).astype(np.int32)
+    u0 = np.floor(u).astype(np.int32)
+    v1 = np.minimum(v0 + 1, h - 1)
+    u1 = np.minimum(u0 + 1, w - 1)
+    dv = v - v0
+    du = u - u0
+    return (
+        img[v0, u0] * (1.0 - dv) * (1.0 - du)
+        + img[v0, u1] * (1.0 - dv) * du
+        + img[v1, u0] * dv * (1.0 - du)
+        + img[v1, u1] * dv * du
+    )
+
+
+def _render_implicit_level_set_2d(
+    ct_np: np.ndarray,
+    phi_fine: np.ndarray,
+    level_k: float,
+    grad_phi: tuple[np.ndarray, np.ndarray, np.ndarray],
+    *,
+    min_verts_per_slice: int = 4,
+    min_valid_slices: int = 8,
+    max_width: int = 320,
+) -> tuple[np.ndarray, str, int] | None:
+    """Unfold an arbitrary 3D isosurface `phi_fine == level_k` into a 2D flat CT image by arclength.
+
+    Automatically selects the spine axis (Z, Y, or X) most parallel to the sheet (smallest mean
+    |d phi / d axis|) so vertical sheets, horizontal sheets, and >90-degree hairpins all unfold
+    into clean distortion-free 2D papyrus renders without any heightfield limitation.
+    """
+    import contourpy
+
+    near = (ct_np > 0) & (np.abs(phi_fine - level_k) <= 0.55)
+    if int(near.sum()) < 32:
+        return None
+    gz, gy, gx = grad_phi
+    means = (
+        float(np.abs(gz[near]).mean()),
+        float(np.abs(gy[near]).mean()),
+        float(np.abs(gx[near]).mean()),
+    )
+    a_spine = int(np.argmin(means))
+    axis_name = ("Z", "Y", "X")[a_spine]
+
+    # Reorient volumes so axis 0 is the spine axis (S, V, U)
+    if a_spine == 0:
+        ct_s, ph_s, gv_s, gu_s = ct_np, phi_fine, gy, gx
+    elif a_spine == 1:
+        ct_s = np.transpose(ct_np, (1, 0, 2))
+        ph_s = np.transpose(phi_fine, (1, 0, 2))
+        gv_s = np.transpose(gz, (1, 0, 2))
+        gu_s = np.transpose(gx, (1, 0, 2))
+    else:
+        ct_s = np.transpose(ct_np, (2, 0, 1))
+        ph_s = np.transpose(phi_fine, (2, 0, 1))
+        gv_s = np.transpose(gz, (2, 0, 1))
+        gu_s = np.transpose(gy, (2, 0, 1))
+
+    n_s, h_v, w_u = ct_s.shape
+    curves: list[np.ndarray | None] = [None] * n_s
+    arclens: list[np.ndarray | None] = [None] * n_s
+    lengths = np.zeros(n_s, dtype=np.float32)
+
+    for t in range(n_s):
+        ph_sl = ph_s[t]
+        if float(ph_sl.min()) > level_k or float(ph_sl.max()) < level_k:
+            continue
+        # Contour unmasked smooth phase so isolated dark interior air/cracks never shatter a wrap
+        segs = contourpy.contour_generator(z=ph_sl).lines(float(level_k))
+        if not segs:
+            continue
+        best = max(segs, key=lambda arr: arr.shape[0])
+        if best.shape[0] < min_verts_per_slice:
+            continue
+        pts = np.asarray(best, dtype=np.float32)  # (N, 2) in (u, v) = (col, row)
+        # Require at least some foreground CT along the contour so pure-padding slices are skipped
+        ui = np.clip(np.round(pts[:, 0]).astype(np.int32), 0, w_u - 1)
+        vi = np.clip(np.round(pts[:, 1]).astype(np.int32), 0, h_v - 1)
+        if int((ct_s[t, vi, ui] > 0).sum()) < min_verts_per_slice:
+            continue
+        # Consistent global orientation via 2D sheet gradient (tangent 90 deg CCW from grad phi)
+        du = np.diff(pts[:, 0])
+        dv = np.diff(pts[:, 1])
+        gu_m = 0.5 * (gu_s[t, vi[:-1], ui[:-1]] + gu_s[t, vi[1:], ui[1:]])
+        gv_m = 0.5 * (gv_s[t, vi[:-1], ui[:-1]] + gv_s[t, vi[1:], ui[1:]])
+        if float(np.sum(du * gv_m - dv * gu_m)) < 0.0:
+            pts = pts[::-1].copy()
+        ds = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+        s_raw = np.concatenate(([0.0], np.cumsum(ds))).astype(np.float32)
+        if float(s_raw[-1]) < 2.0:
+            continue
+        curves[t] = pts
+        arclens[t] = s_raw
+        lengths[t] = float(s_raw[-1])
+
+    valid_ts = np.where(lengths > 0.0)[0]
+    if valid_ts.size < min_valid_slices:
+        return None
+
+    # Propagate consistent arclength origin s=0 outward from the longest slice
+    t_ref = int(np.argmax(lengths))
+    s_off = np.full(n_s, np.nan, dtype=np.float32)
+    s_off[t_ref] = -0.5 * float(arclens[t_ref][-1])
+
+    def _align_to_prev(t_cur: int, t_prev: int) -> float:
+        p_cur = curves[t_cur]
+        s_cur = arclens[t_cur]
+        p_prv = curves[t_prev]
+        s_prv = arclens[t_prev] + s_off[t_prev]
+        idx_q = np.linspace(0, p_cur.shape[0] - 1, min(33, p_cur.shape[0])).astype(np.int32)
+        q = p_cur[idx_q]  # (Q, 2)
+        d2 = ((q[:, None, :] - p_prv[None, :, :]) ** 2).sum(axis=-1)
+        nn = np.argmin(d2, axis=1)
+        min_d2 = d2[np.arange(q.shape[0]), nn]
+        max_r = max(9.0, 2.5 * float(abs(t_cur - t_prev)))
+        near_m = min_d2 <= (max_r * max_r)
+        interior_m = near_m & (nn > 0) & (nn < p_prv.shape[0] - 1)
+        if int(interior_m.sum()) >= 2:
+            use_m = interior_m
+        elif int(near_m.sum()) >= 1:
+            use_m = near_m
+        else:
+            return float(s_off[t_prev]) + 0.5 * (float(arclens[t_prev][-1]) - float(s_cur[-1]))
+        return float(np.median(s_prv[nn[use_m]] - s_cur[idx_q[use_m]]))
+
+    last_t = t_ref
+    for t in range(t_ref + 1, n_s):
+        if curves[t] is not None:
+            s_off[t] = _align_to_prev(t, last_t)
+            last_t = t
+    last_t = t_ref
+    for t in range(t_ref - 1, -1, -1):
+        if curves[t] is not None:
+            s_off[t] = _align_to_prev(t, last_t)
+            last_t = t
+
+    s_lo = min(float(arclens[t][0] + s_off[t]) for t in valid_ts)
+    s_hi = max(float(arclens[t][-1] + s_off[t]) for t in valid_ts)
+    if (s_hi - s_lo) > max_width:
+        mid_s = 0.5 * (s_lo + s_hi)
+        s_lo, s_hi = mid_s - 0.5 * max_width, mid_s + 0.5 * max_width
+    w_out = max(16, int(math.ceil(s_hi - s_lo)) + 1)
+    s_grid = np.linspace(s_lo, s_hi, w_out, dtype=np.float32)
+
+    img = np.zeros((n_s, w_out), dtype=np.float32)
+    n_valid = 0
+    for t in valid_ts:
+        s_al = arclens[t] + s_off[t]
+        in_rng = (s_grid >= float(s_al[0])) & (s_grid <= float(s_al[-1]))
+        if not in_rng.any():
+            continue
+        sq = s_grid[in_rng]
+        uq = np.interp(sq, s_al, curves[t][:, 0])
+        vq = np.interp(sq, s_al, curves[t][:, 1])
+        img[t, in_rng] = _bilinear_sample_2d_np(ct_s[t].astype(np.float32), vq, uq)
+        n_valid += int(in_rng.sum())
+
+    if n_valid < 64:
+        return None
+    return img, axis_name, n_valid
+
+
 def _save_implicit_cube_figure(
     out_path: Path,
     ct_np: np.ndarray,
@@ -198,7 +365,9 @@ def _save_implicit_cube_figure(
     title: str,
     batch_idx: int = 0,
 ) -> None:
-    """Visualize unclipped integer level sets φ_fine = k across 3 orthogonal slices (zero band_p clipping)."""
+    """Visualize unclipped integer level sets φ_fine = k across 3 orthogonal slices (zero band_p clipping)
+    plus a companion figure `<stem>_renders.png` containing ALL 2D arclength-unfolded CT surface renders.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -209,11 +378,18 @@ def _save_implicit_cube_figure(
     phi_aligned = imp_out["phase_aligned"][batch_idx, 0].detach().float().cpu().numpy()
     delta_phi = imp_out["delta_phase"][batch_idx, 0].detach().float().cpu().numpy()
     band_vol = enc["band_p"][batch_idx, 0].detach().float().cpu().numpy()
+    max_dp = float(np.abs(delta_phi).max())
 
     valid_fg = ct_np > 0
-    if valid_fg.any():
-        k_lo = int(math.ceil(float(np.percentile(phi_fine[valid_fg], 0.2))))
-        k_hi = int(math.floor(float(np.percentile(phi_fine[valid_fg], 99.8))))
+    pf_fg = phi_fine[valid_fg]
+    pf_fg = pf_fg[np.isfinite(pf_fg)]
+    if pf_fg.size > 0:
+        k_lo = int(math.ceil(float(np.percentile(pf_fg, 0.2))))
+        k_hi = int(math.floor(float(np.percentile(pf_fg, 99.8))))
+        if k_hi - k_lo + 1 > 48:
+            k_med = int(round(float(np.median(pf_fg))))
+            k_lo = max(k_lo, k_med - 24)
+            k_hi = min(k_hi, k_lo + 47)
     else:
         k_lo, k_hi = 0, -1
     levels = list(range(k_lo, k_hi + 1)) if k_hi >= k_lo else []
@@ -233,7 +409,7 @@ def _save_implicit_cube_figure(
         phi_masked = np.ma.masked_where(ct_sl == 0, phi_sl)
         if levels:
             try:
-                ax.contour(phi_masked, levels=levels, colors=level_colors, linewidths=1.35, alpha=0.92)
+                ax.contour(phi_masked, levels=levels, colors=level_colors, linewidths=2.0, alpha=0.95)
             except ValueError:
                 pass
         for g_p, g_v in zip(gt_pts_list, gt_valid_list):
@@ -255,7 +431,7 @@ def _save_implicit_cube_figure(
     phi_xy_m = np.ma.masked_where(ct_np[mid] == 0, phi_fine[mid])
     if levels:
         try:
-            axes[0, 3].contour(phi_xy_m, levels=levels, colors="cyan", linewidths=1.15, alpha=0.85)
+            axes[0, 3].contour(phi_xy_m, levels=levels, colors="cyan", linewidths=1.35, alpha=0.90)
         except ValueError:
             pass
     axes[0, 3].set_title(f"Recto band + unclipped phi_fine=k (Z={mid})", fontsize=9)
@@ -291,9 +467,10 @@ def _save_implicit_cube_figure(
     axes[1, 2].set_title(f"Aligned+refined phi_fine @ Z={mid}", fontsize=9)
     axes[1, 2].axis("off")
 
-    im_dp = axes[1, 3].imshow(delta_phi[mid], cmap="RdBu_r", vmin=-0.45, vmax=0.45)
+    dp_lim = max(0.05, min(0.45, max_dp * 1.15)) if max_dp > 1e-4 else 0.45
+    im_dp = axes[1, 3].imshow(delta_phi[mid], cmap="RdBu_r", vmin=-dp_lim, vmax=dp_lim)
     fig.colorbar(im_dp, ax=axes[1, 3], fraction=0.046)
-    axes[1, 3].set_title(f"Sub-voxel residual delta_phi @ Z={mid}", fontsize=9)
+    axes[1, 3].set_title(f"delta_phi @ Z={mid} (max={max_dp:.3f})", fontsize=9)
     axes[1, 3].axis("off")
 
     # Row 2: XZ curvature view + delta_phi XZ + embedding PCA + monotonicity ratio
@@ -301,9 +478,9 @@ def _save_implicit_cube_figure(
     axes[2, 0].set_title(f"sin(2 pi phi_fine) @ Y={mid} (XZ)", fontsize=9)
     axes[2, 0].axis("off")
 
-    im_dpxz = axes[2, 1].imshow(delta_phi[:, mid, :], cmap="RdBu_r", vmin=-0.45, vmax=0.45)
+    im_dpxz = axes[2, 1].imshow(delta_phi[:, mid, :], cmap="RdBu_r", vmin=-dp_lim, vmax=dp_lim)
     fig.colorbar(im_dpxz, ax=axes[2, 1], fraction=0.046)
-    axes[2, 1].set_title(f"delta_phi @ Y={mid} (XZ)", fontsize=9)
+    axes[2, 1].set_title(f"delta_phi @ Y={mid} (XZ, max={max_dp:.3f})", fontsize=9)
     axes[2, 1].axis("off")
 
     emb_vol = enc["embedding"][batch_idx].detach().float()
@@ -335,6 +512,43 @@ def _save_implicit_cube_figure(
     fig.tight_layout()
     fig.savefig(out_path, dpi=125)
     plt.close(fig)
+
+    # Companion sheet: ALL 2D arclength-unfolded CT surface renders for every integer wrap k
+    grad_phi = (gf_z, gf_y, gf_x)
+    renders: list[tuple[int, tuple, np.ndarray, str, int]] = []
+    for idx_k, k_val in enumerate(levels):
+        res = _render_implicit_level_set_2d(ct_np, phi_fine, float(k_val), grad_phi)
+        if res is not None:
+            img2d, ax_name, n_px = res
+            renders.append((k_val, level_colors[idx_k], img2d, ax_name, n_px))
+
+    if renders:
+        n_cols = 4
+        n_rows = int(math.ceil(len(renders) / float(n_cols)))
+        fig_r, axes_r = plt.subplots(n_rows, n_cols, figsize=(4.4 * n_cols, 4.2 * n_rows), squeeze=False)
+        for idx_r in range(n_rows * n_cols):
+            ax = axes_r[idx_r // n_cols, idx_r % n_cols]
+            if idx_r < len(renders):
+                k_val, col_rgb, img2d, ax_name, n_px = renders[idx_r]
+                ax.imshow(img2d, cmap="gray", vmin=vmin, vmax=vmax, aspect="auto")
+                ax.set_title(
+                    f"wrap k={k_val} (spine={ax_name}, {img2d.shape[0]}x{img2d.shape[1]}, {n_px}px)",
+                    fontsize=9,
+                    color=col_rgb,
+                    fontweight="bold",
+                )
+                for sp in ax.spines.values():
+                    sp.set_edgecolor(col_rgb)
+                    sp.set_linewidth(2.2)
+                ax.set_xticks([])
+                ax.set_yticks([])
+            else:
+                ax.set_visible(False)
+        fig_r.suptitle(f"{title} — ALL {len(renders)} 2D surface renders", fontsize=12)
+        fig_r.tight_layout()
+        renders_path = out_path.with_name(f"{out_path.stem}_renders{out_path.suffix}")
+        fig_r.savefig(renders_path, dpi=120)
+        plt.close(fig_r)
 
 
 @torch.no_grad()

@@ -926,8 +926,9 @@ def implicit_surface_loss(
     *,
     spacing: float = 5.0,
     curvature_weight_alpha: float = 1.5,
-    mono_weight: float = 4.0,
-    mono_min_ratio: float = 0.35,
+    sheet_is_pseudo: torch.Tensor | None = None,
+    mono_weight: float = 10.0,
+    mono_min_ratio: float = 0.45,
     delta_tv_weight: float = 0.15,
     delta_mag_weight: float = 0.05,
     beta_vx: float = 0.50,
@@ -935,11 +936,11 @@ def implicit_surface_loss(
     """Sub-voxel implicit level-set surface loss on `phi_fine = phi_aligned + delta_phase`.
 
     1. Taubin normal distance `d_vx = (phi_fine(p_gt) - k_s) / |grad phi_aligned(p_gt)|` on all
-       valid GT sheet vertices (`gt_pts_33`), directly minimizing perpendicular voxel error of the
-       zero-crossing isosurface `phi_fine = k_s`.
-    2. Strict directional monotonicity hinge `relu(mono_min_ratio * |grad phi_aligned| - grad(phi_fine) . u_hat)`
-       over all foreground voxels (`ct > 0`), mathematically preventing off-sheet sawtooth ripples
-       or duplicate crossings.
+       valid GT sheet vertices (`gt_pts_33`), with per-cube duplicate `k_s` collision guard and
+       soft half-integer confidence weighting (metrics remain ungated).
+    2. Strict 1-voxel forward & backward directional monotonicity hinge along `u_hat` (no Nyquist
+       central-difference blind spot, plus undiluted active-violation mean) over all `ct > 0`
+       foreground voxels, mathematically preventing off-sheet sawtooth ripples or ghost crossings.
     3. Gentle 3D TV + magnitude regularization on `delta_phase` so sub-voxel corrections smoothly
        bridge cracks/holes without shifting systematic bias off `phi_smooth`.
     """
@@ -949,10 +950,10 @@ def implicit_surface_loss(
     delta_p = imp["delta_phase"].float()          # (B, 1, D, H, W)
     g_al = imp["grad_aligned"].detach().float()   # (B, 3, D, H, W)
     g_al_mag = imp["grad_aligned_mag"].detach().float()  # (B, 1, D, H, W)
-    device = phi_fine.device
 
     # 1) Dense GT sheet Taubin sub-voxel distance loss
     taubin_losses: list[torch.Tensor] = []
+    taubin_weights: list[float] = []
     err_abs_all: list[torch.Tensor] = []
     int_errs: list[torch.Tensor] = []
 
@@ -976,25 +977,54 @@ def implicit_surface_loss(
         pa_s = _sample_grouped_3d(phi_aligned.detach(), cube_idx, p_flat, padding_mode="border")[..., 0]
         gm_s = _sample_grouped_3d(g_al_mag, cube_idx, p_flat, padding_mode="border")[..., 0].clamp(0.03, 0.45)
 
+        # Precompute sheet medians & resolve any same-cube duplicate k_s collision (keep sheet closer to k_s)
+        sheet_meta: list[tuple[int, torch.Tensor, float, int, float]] = []
+        best_for_ck: dict[tuple[int, int], tuple[int, float]] = {}
         for si in range(m):
             mk = in_box[si]
             if int(mk.sum().item()) < 8:
                 continue
-            k_s = pa_s[si, mk].median().round()
+            med_v = float(pa_s[si, mk].median().item())
+            k_int = int(round(med_v))
+            frac_err = abs(med_v - float(k_int))
+            ci_v = int(cube_idx[si].item())
+            sheet_meta.append((si, mk, med_v, k_int, frac_err))
+            ck = (ci_v, k_int)
+            if ck not in best_for_ck or frac_err < best_for_ck[ck][1]:
+                best_for_ck[ck] = (si, frac_err)
+
+        for si, mk, _med_v, k_int, frac_err in sheet_meta:
+            k_s = float(k_int)
             r_phi = pf_s[si, mk] - k_s
             d_vx = r_phi / gm_s[si, mk]
-            el = F.smooth_l1_loss(d_vx, torch.zeros_like(d_vx), beta=float(beta_vx), reduction="none")
-            if vw_f is not None:
-                ws = vw_f[si].reshape(-1)[mk].float()
-                taubin_losses.append((el * ws).sum() / ws.sum().clamp_min(1.0))
-            else:
-                taubin_losses.append(el.mean())
+            # Always record ungated evaluation metrics (no cherry-picking)
             err_abs_all.append(d_vx.detach().abs().clamp(max=15.0))
-            int_errs.append((pf_s[si, mk].detach() - pf_s[si, mk].detach().round()).abs().mean())
+            int_errs.append((pf_s[si, mk].detach() - k_s).abs().mean())
 
-    l_taubin = torch.stack(taubin_losses).mean() if taubin_losses else (phi_fine.sum() * 0.0)
+            # Skip colliding duplicate-k_s sheets and downweight sheets sitting near half-integer ambiguity
+            ci_v = int(cube_idx[si].item())
+            if best_for_ck[(ci_v, k_int)][0] != si:
+                continue
+            w_conf = max(0.0, min(1.0, (0.42 - frac_err) / 0.12))
+            if w_conf <= 0.0:
+                continue
 
-    # 2) Strict directional monotonicity on phi_fine along smooth grad(phi_aligned)
+            el = F.smooth_l1_loss(d_vx, torch.zeros_like(d_vx), beta=float(beta_vx), reduction="none")
+            is_ps = bool(sheet_is_pseudo[si].item()) if sheet_is_pseudo is not None else False
+            if vw_f is not None and not is_ps:
+                ws = vw_f[si].reshape(-1)[mk].float()
+                sheet_loss = (el * ws).sum() / ws.sum().clamp_min(1.0)
+            else:
+                sheet_loss = el.mean()
+            taubin_losses.append(sheet_loss * w_conf)
+            taubin_weights.append(w_conf)
+
+    if taubin_losses:
+        l_taubin = torch.stack(taubin_losses).sum() / max(sum(taubin_weights), 1e-6)
+    else:
+        l_taubin = phi_fine.sum() * 0.0
+
+    # 2) Strict 1-voxel forward & backward directional monotonicity along smooth grad(phi_aligned)
     with torch.no_grad():
         ct_fg = (ct[:, 0] > 0) if ct.ndim == 5 else (ct > 0)
         fg_in = (
@@ -1008,14 +1038,28 @@ def implicit_surface_loss(
         active_grad = fg_in & (g_ref > 0.02)
 
     pf0 = phi_fine[:, 0]
-    gf_z = 0.5 * (pf0[:, 2:, 1:-1, 1:-1] - pf0[:, :-2, 1:-1, 1:-1])
-    gf_y = 0.5 * (pf0[:, 1:-1, 2:, 1:-1] - pf0[:, 1:-1, :-2, 1:-1])
-    gf_x = 0.5 * (pf0[:, 1:-1, 1:-1, 2:] - pf0[:, 1:-1, 1:-1, :-2])
-    g_along = gf_z * u_hat[:, 0] + gf_y * u_hat[:, 1] + gf_x * u_hat[:, 2]
+    p_ctr = pf0[:, 1:-1, 1:-1, 1:-1]
+    gf_fwd = (
+        (pf0[:, 2:, 1:-1, 1:-1] - p_ctr) * u_hat[:, 0]
+        + (pf0[:, 1:-1, 2:, 1:-1] - p_ctr) * u_hat[:, 1]
+        + (pf0[:, 1:-1, 1:-1, 2:] - p_ctr) * u_hat[:, 2]
+    )
+    gf_bwd = (
+        (p_ctr - pf0[:, :-2, 1:-1, 1:-1]) * u_hat[:, 0]
+        + (p_ctr - pf0[:, 1:-1, :-2, 1:-1]) * u_hat[:, 1]
+        + (p_ctr - pf0[:, 1:-1, 1:-1, :-2]) * u_hat[:, 2]
+    )
     if bool(active_grad.any()):
-        mono_viol = F.relu(float(mono_min_ratio) * g_ref[active_grad] - g_along[active_grad])
-        l_mono = F.smooth_l1_loss(mono_viol, torch.zeros_like(mono_viol), beta=0.02)
-        mono_ok = (g_along[active_grad].detach() > 0.0).float().mean()
+        thr = float(mono_min_ratio) * g_ref[active_grad]
+        vf = F.relu(thr - gf_fwd[active_grad])
+        vb = F.relu(thr - gf_bwd[active_grad])
+        el_m = 0.5 * (
+            F.smooth_l1_loss(vf, torch.zeros_like(vf), beta=0.02, reduction="none")
+            + F.smooth_l1_loss(vb, torch.zeros_like(vb), beta=0.02, reduction="none")
+        )
+        n_viol = ((vf > 0.0) | (vb > 0.0)).float().sum().clamp_min(4096.0)
+        l_mono = el_m.mean() + 0.5 * (el_m.sum() / n_viol)
+        mono_ok = ((gf_fwd[active_grad].detach() > 0.0) & (gf_bwd[active_grad].detach() > 0.0)).float().mean()
     else:
         l_mono = phi_fine.sum() * 0.0
         mono_ok = phi_fine.new_ones(())
@@ -1040,7 +1084,7 @@ def implicit_surface_loss(
         + float(delta_mag_weight) * l_dmag
     )
 
-    zero = phi_fine.new_zeros(())
+    nan_t = phi_fine.new_full((), float("nan"))
     if err_abs_all:
         ea = torch.cat(err_abs_all, dim=0)
         en_mean = ea.mean()
@@ -1048,16 +1092,19 @@ def implicit_surface_loss(
         en_p90 = torch.quantile(ea, 0.90)
         en_p95 = torch.quantile(ea, 0.95)
     else:
-        en_mean = en_p50 = en_p90 = en_p95 = zero
+        en_mean = en_p50 = en_p90 = en_p95 = nan_t
 
-    # Circular lock metric of refined phi_fine on band_p > 0.5
+    # Per-cube circular lock metric of refined phi_fine on band_p > 0.5
     with torch.no_grad():
-        bp_m = enc["band_p"].detach().float() > 0.50
-        if bool(bp_m.any()):
-            ang_f = (2.0 * 3.141592653589793) * phi_fine.detach()[bp_m]
-            circ_r_fine = torch.hypot(torch.sin(ang_f).mean(), torch.cos(ang_f).mean())
-        else:
-            circ_r_fine = zero
+        bp_det = enc["band_p"].detach().float()[:, 0]
+        pf_det = phi_fine.detach()[:, 0]
+        r_cubes = []
+        for bi in range(pf_det.shape[0]):
+            bm_i = bp_det[bi] > 0.50
+            if bool(bm_i.any()):
+                ang_f = (2.0 * 3.141592653589793) * pf_det[bi][bm_i]
+                r_cubes.append(torch.hypot(torch.sin(ang_f).mean(), torch.cos(ang_f).mean()))
+        circ_r_fine = torch.stack(r_cubes).mean() if r_cubes else phi_fine.new_zeros(())
 
     return total, {
         "err_n": en_mean,
@@ -1071,7 +1118,7 @@ def implicit_surface_loss(
         "imp_mono_ok": mono_ok.detach(),
         "imp_circ_R": circ_r_fine.detach(),
         "imp_delta_mae": delta_p.detach().abs().mean(),
-        "imp_int_mae": torch.stack(int_errs).mean() if int_errs else zero,
+        "imp_int_mae": torch.stack(int_errs).mean() if int_errs else nan_t,
     }
 
 
@@ -1088,35 +1135,59 @@ def evaluate_implicit_cube(
 ) -> dict[str, float]:
     """Unclipped full-cube extraction audit for `implicit_phase` (`phi_fine = k`) isosurfaces."""
     pf = imp["phase_fine"][batch_idx, 0].float()
+    pa = imp["phase_aligned"][batch_idx, 0].float()
     bp = enc["band_p"][batch_idx, 0].float()
+    g_al = imp["grad_aligned"][batch_idx].float()
+    gmag = imp["grad_aligned_mag"][batch_idx, 0].float().clamp(0.03, 0.50)
     d, h, w = pf.shape
     device = pf.device
 
-    gz = torch.zeros_like(pf); gz[1:-1] = 0.5 * (pf[2:] - pf[:-2])
-    gy = torch.zeros_like(pf); gy[:, 1:-1] = 0.5 * (pf[:, 2:] - pf[:, :-2])
-    gx = torch.zeros_like(pf); gx[:, :, 1:-1] = 0.5 * (pf[:, :, 2:] - pf[:, :, :-2])
-    gmag = torch.sqrt(gz * gz + gy * gy + gx * gx).clamp(0.03, 0.50)
-
-    # Exact first-order voxel distance from every voxel to the nearest phi_fine = k isosurface
+    # First-order voxel distance using smooth |grad phi_aligned| (consistent with implicit_surface_loss)
     d_iso_vx = (pf - pf.round()).abs() / gmag
     b_mask = bp > float(band_thresh)
     if bool(b_mask.any()):
         band_cov = float((d_iso_vx[b_mask] <= float(hit_thresh_vx)).float().mean().item())
-        k_lo = int(torch.floor(pf[b_mask].min()).item())
-        k_hi = int(torch.ceil(pf[b_mask].max()).item())
+        k_lo = int(torch.ceil(pf[b_mask].min()).item())
+        k_hi = int(torch.floor(pf[b_mask].max()).item())
         n_w = float(max(k_hi - k_lo + 1, 0))
     else:
         band_cov = 0.0
         n_w = 0.0
 
+    # Actual 1-voxel directional monotonicity failure rate (0.0 = strictly monotonic everywhere)
+    u_hat = g_al[:, 1:-1, 1:-1, 1:-1] / gmag[1:-1, 1:-1, 1:-1].clamp_min(1e-4)[None]
+    p_c = pf[1:-1, 1:-1, 1:-1]
+    gf_f = (
+        (pf[2:, 1:-1, 1:-1] - p_c) * u_hat[0]
+        + (pf[1:-1, 2:, 1:-1] - p_c) * u_hat[1]
+        + (pf[1:-1, 1:-1, 2:] - p_c) * u_hat[2]
+    )
+    gf_b = (
+        (p_c - pf[:-2, 1:-1, 1:-1]) * u_hat[0]
+        + (p_c - pf[1:-1, :-2, 1:-1]) * u_hat[1]
+        + (p_c - pf[1:-1, 1:-1, :-2]) * u_hat[2]
+    )
+    act_m = gmag[1:-1, 1:-1, 1:-1] > 0.03
+    mono_fail = float((~((gf_f[act_m] > 0.0) & (gf_b[act_m] > 0.0))).float().mean().item()) if bool(act_m.any()) else 0.0
+
     gt_hits = []
     for gp, gv in zip(gt_pts_list, gt_valid_list):
         if bool(gv.any()):
             pts = gp[gv].to(device=device, dtype=torch.float32)
+            in_b = (
+                (pts[:, 0] >= 1.0) & (pts[:, 0] <= float(d - 2))
+                & (pts[:, 1] >= 1.0) & (pts[:, 1] <= float(h - 2))
+                & (pts[:, 2] >= 1.0) & (pts[:, 2] <= float(w - 2))
+            )
+            pts = pts[in_b]
+            if pts.shape[0] < 4:
+                continue
             c0 = torch.zeros(1, dtype=torch.long, device=device)
             p_s = _sample_grouped_3d(pf[None, None], c0, pts[None])[0, :, 0]
+            pa_s = _sample_grouped_3d(pa[None, None], c0, pts[None])[0, :, 0]
             g_s = _sample_grouped_3d(gmag[None, None], c0, pts[None])[0, :, 0].clamp(0.03, 0.50)
-            gt_hits.append(((p_s - p_s.round()).abs() / g_s <= float(hit_thresh_vx)).float())
+            k_s = pa_s.median().round()
+            gt_hits.append(((p_s - k_s).abs() / g_s <= float(hit_thresh_vx)).float())
     gt_rec = float(torch.cat(gt_hits, dim=0).mean().item()) if gt_hits else float("nan")
 
     return {
@@ -1124,7 +1195,7 @@ def evaluate_implicit_cube(
         "phase_gap_med": 1.0,
         "band_coverage": band_cov,
         "gt_recall": gt_rec,
-        "cube_overlap": 0.0,
+        "cube_overlap": mono_fail,
         "same_wrap_dups": 0.0,
         "per_winding_cov": band_cov,
     }

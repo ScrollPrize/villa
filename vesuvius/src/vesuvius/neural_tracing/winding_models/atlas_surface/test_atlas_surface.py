@@ -1662,14 +1662,78 @@ def test_v8_implicit_phase_decoder(tmp_path):
     _, m_saw = implicit_surface_loss(imp_saw, enc_syn, cidx, gt_pts, gt_val, frm, ct)
     assert float(m_saw["imp_mono_loss"].item()) > 0.02
 
+    # 1-voxel Nyquist alternating bump (blind to central differences) MUST trigger 1-voxel forward/backward mono hinge
+    delta_nyq = (0.30 * ((xx.long() % 2).float() * 2.0 - 1.0)).requires_grad_(True)
+    imp_nyq = {**imp_syn, "phase_fine": true_phi + delta_nyq, "delta_phase": delta_nyq}
+    _, m_nyq = implicit_surface_loss(imp_nyq, enc_syn, cidx, gt_pts, gt_val, frm, ct)
+    assert float(m_nyq["imp_mono_loss"].item()) > 0.05 and float(m_nyq["imp_mono_ok"].item()) < 0.5
+
+    # Empty-GT batch returns NaN (not 0.0) for err_n so it never zero-dilutes validation averages
+    _, m_empty = implicit_surface_loss(imp_syn, enc_syn, cidx[:0], gt_pts[:0], gt_val[:0], frm[:0], ct)
+    assert math.isnan(float(m_empty["err_n"].item()))
+
+    # decode_windings explicitly raises NotImplementedError on implicit_phase models
+    try:
+        m_v8.decode_windings(enc, cidx, torch.full((1, 3), 16.0), frm)
+        assert False, "Expected NotImplementedError"
+    except NotImplementedError:
+        pass
+
+    # trilinear_upsample_3d preserves FP32 phase accuracy under BF16 CUDA autocast (no staircase quantization)
+    if torch.cuda.is_available():
+        from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+        ph_hi = (torch.linspace(20.0, 45.0, 16, device="cuda", dtype=torch.float32)[None, None, None, None, :]
+                 .expand(1, 1, 16, 16, 16).contiguous())
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            up_eager = trilinear_upsample_3d(ph_hi, (32, 32, 32))
+        assert up_eager.dtype == torch.float32
+        ref_up = torch.nn.functional.interpolate(ph_hi, size=(32, 32, 32), mode="trilinear", align_corners=False)
+        assert float((up_eager - ref_up).abs().max().item()) < 1e-4
+
     # 5) evaluate_implicit_cube & _save_implicit_cube_figure work cleanly (unclipped, zero band_p masking)
     ext_m = evaluate_implicit_cube(imp_syn, enc_syn, [gt_pts[0]], [gt_val[0]], batch_idx=0)
     assert ext_m["cube_windings"] >= 2.0 and math.isfinite(ext_m["gt_recall"])
     fig_path = tmp_path / "val_v8_test.png"
-    _save_implicit_cube_figure(fig_path, ct[0].numpy(), enc, imp, [gt_pts[0].numpy()], [gt_val[0].numpy()], "v8 test")
+    _save_implicit_cube_figure(
+        fig_path,
+        ct[0].numpy(),
+        {**enc, "band_p": band_p},
+        imp_syn,
+        [gt_pts[0].numpy()],
+        [gt_val[0].numpy()],
+        "v8 test",
+    )
     assert fig_path.is_file() and fig_path.stat().st_size > 5000
+    renders_path = tmp_path / "val_v8_test_renders.png"
+    assert renders_path.is_file() and renders_path.stat().st_size > 5000
 
-    # 6) _JointDDPModule forward + backward runs cleanly with implicit_phase
+    # 6) _JointDDPModule forward + backward runs cleanly with implicit_phase, and detach_physical_heads_for_surface
+    # strictly blocks implicit_surface_loss gradients from leaking into winding.phase_head
+    m_v8_det = AtlasSurfaceModel(
+        winding_ckpt=None,
+        coarse_grid=5,
+        fine_grid=9,
+        spacing=4.0,
+        winding_head_mode="half_res_fuse",
+        token_refine_dilations=(),
+        surface_decoder_mode="implicit_phase",
+        detach_physical_heads_for_surface=True,
+        implicit_phase_cap=0.45,
+        pretrained_atlas=False,
+        freeze_encoder=False,
+    )
+    m_v8_det.zero_grad(set_to_none=True)
+    enc_det = m_v8_det.encode_cube(ct)
+    imp_det = m_v8_det.refine_implicit_phase(enc_det)
+    l_det, _ = implicit_surface_loss(imp_det, enc_det, cidx, gt_pts, gt_val, frm, ct)
+    l_det.backward()
+    g_wind = max((float(p.grad.abs().max().item()) for p in m_v8_det.winding.parameters() if p.grad is not None), default=0.0)
+    assert g_wind == 0.0, f"implicit_surface_loss leaked grad={g_wind} into winding encoder"
+    assert any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for p in m_v8_det.implicit_phase_refiner.parameters()
+    )
+
     m_v8.zero_grad(set_to_none=True)
     ddp_mod = _JointDDPModule(m_v8)
     batch_fake = {

@@ -947,12 +947,18 @@ class AtlasSurfaceModel(nn.Module):
         # Smooth 3D gradient of phase_aligned (detached) for local wrap-spacing scale & monotonicity reference
         with torch.no_grad():
             pa = phase_aligned.detach().float()
-            gz = torch.zeros_like(pa)
-            gy = torch.zeros_like(pa)
-            gx = torch.zeros_like(pa)
+            gz = torch.empty_like(pa)
+            gy = torch.empty_like(pa)
+            gx = torch.empty_like(pa)
             gz[:, :, 1:-1] = 0.5 * (pa[:, :, 2:] - pa[:, :, :-2])
+            gz[:, :, 0] = pa[:, :, 1] - pa[:, :, 0]
+            gz[:, :, -1] = pa[:, :, -1] - pa[:, :, -2]
             gy[:, :, :, 1:-1] = 0.5 * (pa[:, :, :, 2:] - pa[:, :, :, :-2])
+            gy[:, :, :, 0] = pa[:, :, :, 1] - pa[:, :, :, 0]
+            gy[:, :, :, -1] = pa[:, :, :, -1] - pa[:, :, :, -2]
             gx[:, :, :, :, 1:-1] = 0.5 * (pa[:, :, :, :, 2:] - pa[:, :, :, :, :-2])
+            gx[:, :, :, :, 0] = pa[:, :, :, :, 1] - pa[:, :, :, :, 0]
+            gx[:, :, :, :, -1] = pa[:, :, :, :, -1] - pa[:, :, :, :, -2]
             grad_aligned = torch.cat((gz, gy, gx), dim=1)  # (B, 3, D, H, W)
             gmag = (grad_aligned.square().sum(dim=1, keepdim=True) + 1e-8).sqrt()
             gmag_in = (gmag.clamp(0.02, 0.50) * 10.0)
@@ -988,7 +994,8 @@ class AtlasSurfaceModel(nn.Module):
         if self._channels_last_3d and x_in.is_cuda:
             x_in = x_in.contiguous(memory_format=torch.channels_last_3d)
         delta_phase = self.implicit_phase_refiner(x_in)
-        phase_fine = phase_aligned + delta_phase
+        pa_base = phase_aligned.detach() if det else phase_aligned
+        phase_fine = pa_base + delta_phase
         return {
             "phase_aligned": phase_aligned,
             "phase_fine": phase_fine,
@@ -1165,6 +1172,10 @@ class AtlasSurfaceModel(nn.Module):
         gf = self.fine_grid
         tu, tv, nn_m = frame_zyx[:, 0], frame_zyx[:, 1], frame_zyx[:, 2]
 
+        if self.surface_decoder_mode == "implicit_phase":
+            raise NotImplementedError(
+                "decode_windings is not used for surface_decoder_mode='implicit_phase'; call refine_implicit_phase(enc)."
+            )
         if self.surface_decoder_mode == "tps_stack3d":
             return self._decode_windings_stack3d(
                 enc, cube_idx, anchor_zyx, phi_m, phi_aff, emb_m, augment_stack_context=augment_stack_context
@@ -1630,6 +1641,10 @@ class AtlasSurfaceModel(nn.Module):
         or small corner wraps), trims residual vertices within `residual_trim_vx` of already-decoded
         surfaces to keep inter-sheet overlap near zero, and appends patches adding >= `residual_min_new_verts`.
         """
+        if self.surface_decoder_mode == "implicit_phase":
+            raise NotImplementedError(
+                "infer_cube_all_windings is not used for surface_decoder_mode='implicit_phase'; call encode_cube + refine_implicit_phase."
+            )
         ct_b = ct_single[None] if ct_single.ndim == 3 else ct_single
         enc = self.encode_cube(ct_b)
         band_3d = enc["band_p"][0, 0]

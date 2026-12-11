@@ -116,6 +116,9 @@ def run_joint_validation(
     tangent_weight: float = 0.25,
     reg_weight: float = 0.20,
     fold_cos_thresh: float = 0.5,
+    implicit_mono_weight: float = 10.0,
+    implicit_delta_tv_weight: float = 0.15,
+    implicit_delta_mag_weight: float = 0.05,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -167,7 +170,7 @@ def run_joint_validation(
         _, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
         _, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape)
         _, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
-        ph_for_int = imp_val["phase_fine"] if imp_val is not None else enc["phase"]
+        ph_for_int = imp_val["phase_aligned"] if imp_val is not None else enc["phase"]
         _, m_int = integer_phase_loss(ph_for_int, pts_zyx, pts_sid, pts_valid)
         _, m_wc = winding_count_and_teacher_loss(
             enc["phase"], None, None, ct, pts_zyx, pts_sid, pts_valid,
@@ -180,6 +183,9 @@ def run_joint_validation(
                 imp_val, enc, cube_idx, gt_pts, gt_valid, frame_zyx, ct,
                 spacing=spacing,
                 curvature_weight_alpha=0.0,
+                mono_weight=implicit_mono_weight,
+                delta_tv_weight=implicit_delta_tv_weight,
+                delta_mag_weight=implicit_delta_mag_weight,
             )
             m_s["surf_loss"] = l_s.detach()
             metric_dicts.append(m_s)
@@ -366,7 +372,7 @@ def _load_config(cfg_path: Path | None) -> dict:
         "tps_reg": 0.05,
         "tps_clip_res_vx": 4.0,
         "implicit_phase_cap": 0.45,
-        "implicit_mono_weight": 4.0,
+        "implicit_mono_weight": 10.0,
         "implicit_delta_tv_weight": 0.15,
         "implicit_delta_mag_weight": 0.05,
         "detach_physical_heads_for_surface": True,
@@ -505,7 +511,12 @@ class _JointDDPModule(nn.Module):
             )
             l_iso, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
             ph_for_int = imp_out["phase_aligned"] if imp_out is not None else enc["phase"]
-            l_int, m_int = integer_phase_loss(ph_for_int, pts_zyx, pts_sid, pts_valid)
+            int_cw = (
+                (imp_out["circ_R"].detach() > 0.25).float()
+                if imp_out is not None
+                else None
+            )
+            l_int, m_int = integer_phase_loss(ph_for_int, pts_zyx, pts_sid, pts_valid, cube_weights=int_cw)
             l_sm, m_sm = phase_smoothness_loss(
                 enc["phase_64"], enc["normal_64"].detach(), enc["band_64"].detach(), ct
             )
@@ -538,17 +549,21 @@ class _JointDDPModule(nn.Module):
         pred_gt = None
         if is_implicit and imp_out is not None and float(cfg["surface_loss_weight"]) > 0.0:
             scrolls_b = batch.get("scroll", ())
-            is_pseudo_b = bool(scrolls_b) and all(str(s).startswith("pseudo:") for s in scrolls_b)
-            curv_a = (
-                float(cfg.get("pseudo_curvature_weight_alpha", 0.0))
-                if is_pseudo_b
-                else float(cfg.get("curvature_weight_alpha", 1.5))
+            sheet_is_pseudo = (
+                torch.tensor(
+                    [str(scrolls_b[int(ci)]).startswith("pseudo:") for ci in cube_idx.tolist()],
+                    device=device,
+                    dtype=torch.bool,
+                )
+                if (scrolls_b and cube_idx.numel() > 0)
+                else None
             )
             l_surf, m_surf = implicit_surface_loss(
                 imp_out, enc, cube_idx, gt_pts, gt_valid, frame_zyx, ct,
                 spacing=float(cfg["spacing"]),
-                curvature_weight_alpha=curv_a,
-                mono_weight=float(cfg.get("implicit_mono_weight", 4.0)),
+                curvature_weight_alpha=float(cfg.get("curvature_weight_alpha", 1.5)),
+                sheet_is_pseudo=sheet_is_pseudo,
+                mono_weight=float(cfg.get("implicit_mono_weight", 10.0)),
                 delta_tv_weight=float(cfg.get("implicit_delta_tv_weight", 0.15)),
                 delta_mag_weight=float(cfg.get("implicit_delta_mag_weight", 0.05)),
             )
@@ -883,6 +898,9 @@ def main() -> None:
             tangent_weight=float(cfg.get("tangent_weight", 0.25)),
             reg_weight=float(cfg.get("reg_weight", 0.20)),
             fold_cos_thresh=float(cfg.get("fold_cos_thresh", 0.5)),
+            implicit_mono_weight=float(cfg.get("implicit_mono_weight", 10.0)),
+            implicit_delta_tv_weight=float(cfg.get("implicit_delta_tv_weight", 0.15)),
+            implicit_delta_mag_weight=float(cfg.get("implicit_delta_mag_weight", 0.05)),
         )
         ema.restore(model, backup)
         print(
@@ -915,6 +933,7 @@ def main() -> None:
     t_log = time.time()
     data_t = 0.0
     acc_m_t: dict[str, torch.Tensor] = {}
+    acc_c_t: dict[str, torch.Tensor] = {}
     acc_loss_t = torch.zeros((), device=device, dtype=torch.float32)
     acc_n = 0
 
@@ -984,10 +1003,15 @@ def main() -> None:
                 acc_loss_t.add_(loss.detach().float(), alpha=inv_accum)
                 for k, v in m_all.items():
                     vf = v.detach().float()
+                    fin = torch.isfinite(vf)
+                    v_safe = torch.where(fin, vf, torch.zeros_like(vf))
+                    w_safe = torch.where(fin, vf.new_full((), inv_accum), torch.zeros_like(vf))
                     if k in acc_m_t:
-                        acc_m_t[k].add_(vf, alpha=inv_accum)
+                        acc_m_t[k].add_(v_safe, alpha=inv_accum)
+                        acc_c_t[k].add_(w_safe)
                     else:
-                        acc_m_t[k] = vf * inv_accum
+                        acc_m_t[k] = v_safe * inv_accum
+                        acc_c_t[k] = w_safe
 
             if enc_params:
                 torch.nn.utils.clip_grad_norm_(enc_params, 1.0)
@@ -1005,7 +1029,12 @@ def main() -> None:
                     crops_s = (acc_n * int(cfg["batch"]) * accum * world_size) / dt
                     vram_g = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
                     avg_loss = float(acc_loss_t.item()) / max(acc_n, 1)
-                    avg = {k: float(v.item()) / max(acc_n, 1) for k, v in acc_m_t.items()}
+                    avg = {
+                        k: (float(v.item()) / max(float(acc_c_t[k].item()), 1e-6))
+                        if float(acc_c_t[k].item()) > 0.0
+                        else 0.0
+                        for k, v in acc_m_t.items()
+                    }
                     print(
                         f"[IT {step:6d}] loss={avg_loss:.3f} gap={avg.get('sep_gap',0):.3f} "
                         f"iso={avg.get('isophase_mae',0):.3f} int={avg.get('int_phase_mae',0):.3f} cert={avg.get('pair_mae_cert',0):.3f} | "
@@ -1017,6 +1046,7 @@ def main() -> None:
                 t_log = time.time()
                 data_t = 0.0
                 acc_m_t.clear()
+                acc_c_t.clear()
                 acc_loss_t.zero_()
                 acc_n = 0
 

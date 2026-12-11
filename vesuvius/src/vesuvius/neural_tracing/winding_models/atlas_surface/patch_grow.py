@@ -1191,6 +1191,8 @@ def discover_seed_in_cube(
     pick_rank: int = 0,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Discover windings unprompted in a single CT cube and return (seed_zyx, seed_frame) for one."""
+    if getattr(model, "surface_decoder_mode", "transformer") == "implicit_phase":
+        raise NotImplementedError("discover_seed_in_cube does not yet support surface_decoder_mode='implicit_phase'")
     dev = torch.device(device)
     side = int(cube_side if cube_side is not None else getattr(model, "cube_side", 128))
     cube = _read_ct_cube(volume, np.asarray(cube_center_zyx, dtype=np.float32), side)
@@ -1222,6 +1224,8 @@ def grow_surface_from_seed(
     device: str | torch.device = "cuda",
 ) -> GrowResult:
     """Grow a large tifxyz surface by blending overlapping AtlasSurfaceModel predictions."""
+    if getattr(model, "surface_decoder_mode", "transformer") == "implicit_phase":
+        raise NotImplementedError("grow_surface_from_seed does not yet support surface_decoder_mode='implicit_phase'")
     t_start = time.time()
     cfg = config or GrowConfig()
     dev = torch.device(device)

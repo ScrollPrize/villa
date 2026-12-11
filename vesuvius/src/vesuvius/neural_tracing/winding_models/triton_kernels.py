@@ -89,18 +89,21 @@ def _separable_trilinear_fwd(x: torch.Tensor, size: tuple[int, int, int]) -> tor
     if not is_cl:
         return F.interpolate(x, size=(d_out, h_out, w_out), mode="trilinear", align_corners=False)
     # Separable NDHWC forward: (B, D, H, W, C) -> keeps pure channels_last_3d with zero layout copies!
+    # Disable autocast around matmul so float32 inputs (e.g. phase_half in eager val/infer) never
+    # suffer silent bfloat16 staircase quantization while bf16 inputs still run at full bf16 speed.
     dev_s = str(x.device)
-    wz = _trilinear_1d_weights(d_in, d_out, dev_s, x.dtype)
-    wy = _trilinear_1d_weights(h_in, h_out, dev_s, x.dtype)
-    wx = _trilinear_1d_weights(w_in, w_out, dev_s, x.dtype)
-    # x_ndhwc is a zero-copy view of channels_last_3d tensor
-    t = x.permute(0, 2, 3, 4, 1)  # (B, Di, Hi, Wi, C) contiguous
-    # Z: (B, Do, Hi, Wi, C)
-    t = torch.matmul(wz.t(), t.reshape(b, d_in, h_in * w_in * c)).reshape(b, d_out, h_in, w_in, c)
-    # Y: (B, Do, Ho, Wi, C)
-    t = torch.matmul(wy.t(), t.reshape(b * d_out, h_in, w_in * c)).reshape(b, d_out, h_out, w_in, c)
-    # X: (B, Do, Ho, Wo, C)
-    t = torch.matmul(wx.t(), t.reshape(b * d_out * h_out, w_in, c)).reshape(b, d_out, h_out, w_out, c)
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        wz = _trilinear_1d_weights(d_in, d_out, dev_s, x.dtype)
+        wy = _trilinear_1d_weights(h_in, h_out, dev_s, x.dtype)
+        wx = _trilinear_1d_weights(w_in, w_out, dev_s, x.dtype)
+        # x_ndhwc is a zero-copy view of channels_last_3d tensor
+        t = x.permute(0, 2, 3, 4, 1)  # (B, Di, Hi, Wi, C) contiguous
+        # Z: (B, Do, Hi, Wi, C)
+        t = torch.matmul(wz.t(), t.reshape(b, d_in, h_in * w_in * c)).reshape(b, d_out, h_in, w_in, c)
+        # Y: (B, Do, Ho, Wi, C)
+        t = torch.matmul(wy.t(), t.reshape(b * d_out, h_in, w_in * c)).reshape(b, d_out, h_out, w_in, c)
+        # X: (B, Do, Ho, Wo, C)
+        t = torch.matmul(wx.t(), t.reshape(b * d_out * h_out, w_in, c)).reshape(b, d_out, h_out, w_out, c)
     return t.permute(0, 4, 1, 2, 3)  # exact channels_last_3d view, zero copy!
 
 
@@ -111,23 +114,24 @@ def _separable_trilinear_bwd(
     d_in, h_in, w_in = int(in_shape[0]), int(in_shape[1]), int(in_shape[2])
     b, c, d_out, h_out, w_out = grad_out.shape
     dev_s = str(grad_out.device)
-    wz = _trilinear_1d_weights(d_in, d_out, dev_s, grad_out.dtype)
-    wy = _trilinear_1d_weights(h_in, h_out, dev_s, grad_out.dtype)
-    wx = _trilinear_1d_weights(w_in, w_out, dev_s, grad_out.dtype)
+    with torch.amp.autocast(device_type=grad_out.device.type, enabled=False):
+        wz = _trilinear_1d_weights(d_in, d_out, dev_s, grad_out.dtype)
+        wy = _trilinear_1d_weights(h_in, h_out, dev_s, grad_out.dtype)
+        wx = _trilinear_1d_weights(w_in, w_out, dev_s, grad_out.dtype)
 
-    if grad_out.is_contiguous(memory_format=torch.channels_last_3d):
-        # Pure NDHWC zero-copy path: reduce X -> Y -> Z
-        t = grad_out.permute(0, 2, 3, 4, 1)  # (B, Do, Ho, Wo, C) contiguous
-        t = torch.matmul(wx, t.reshape(b * d_out * h_out, w_out, c)).reshape(b, d_out, h_out, w_in, c)
-        t = torch.matmul(wy, t.reshape(b * d_out, h_out, w_in * c)).reshape(b, d_out, h_in, w_in, c)
-        t = torch.matmul(wz, t.reshape(b, d_out, h_in * w_in * c)).reshape(b, d_in, h_in, w_in, c)
-        return t.permute(0, 4, 1, 2, 3)
+        if grad_out.is_contiguous(memory_format=torch.channels_last_3d):
+            # Pure NDHWC zero-copy path: reduce X -> Y -> Z
+            t = grad_out.permute(0, 2, 3, 4, 1)  # (B, Do, Ho, Wo, C) contiguous
+            t = torch.matmul(wx, t.reshape(b * d_out * h_out, w_out, c)).reshape(b, d_out, h_out, w_in, c)
+            t = torch.matmul(wy, t.reshape(b * d_out, h_out, w_in * c)).reshape(b, d_out, h_in, w_in, c)
+            t = torch.matmul(wz, t.reshape(b, d_out, h_in * w_in * c)).reshape(b, d_in, h_in, w_in, c)
+            return t.permute(0, 4, 1, 2, 3)
 
-    go = grad_out.contiguous()
-    t1 = torch.matmul(go, wx.t())  # (B, C, Do, Ho, Wi)
-    t2 = torch.matmul(wy, t1)  # (B, C, Do, Hi, Wi)
-    t3 = torch.matmul(wz, t2.reshape(b * c, d_out, h_in * w_in)).reshape(b, c, d_in, h_in, w_in)
-    return t3
+        go = grad_out.contiguous()
+        t1 = torch.matmul(go, wx.t())  # (B, C, Do, Ho, Wi)
+        t2 = torch.matmul(wy, t1)  # (B, C, Do, Hi, Wi)
+        t3 = torch.matmul(wz, t2.reshape(b * c, d_out, h_in * w_in)).reshape(b, c, d_in, h_in, w_in)
+        return t3
 
 
 @torch.library.custom_op("winding_atlas::trilinear_upsample_3d", mutates_args=())

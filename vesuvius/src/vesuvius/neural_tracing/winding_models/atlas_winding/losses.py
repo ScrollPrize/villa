@@ -201,6 +201,8 @@ def integer_phase_loss(
     pts_zyx: torch.Tensor,
     pts_sid: torch.Tensor,
     pts_valid: torch.Tensor,
+    *,
+    cube_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Snap papyrus wrap phases onto the integer lattice Z via sin^2(pi * phi) on GT sheet points.
 
@@ -210,12 +212,13 @@ def integer_phase_loss(
     """
     phi_pts = sample_volume_points(phase, pts_zyx)[..., 0]
     b = phase.shape[0]
-    losses, maes = [], []
+    losses, weights_l, maes = [], [], []
 
     for i in range(b):
         valid = pts_valid[i]
         if int(valid.sum()) < 4:
             continue
+        w_i = float(cube_weights[i].item()) if cube_weights is not None else 1.0
         p = phi_pts[i, valid]
         sid = pts_sid[i, valid]
         for s in torch.unique(sid):
@@ -223,11 +226,16 @@ def integer_phase_loss(
             if int(mask.sum()) < 4:
                 continue
             ps = p[mask]
-            losses.append(torch.sin(math.pi * ps).square().mean())
             maes.append((ps.detach() - ps.detach().round()).abs().mean())
+            if w_i > 0.0:
+                losses.append(torch.sin(math.pi * ps).square().mean() * w_i)
+                weights_l.append(w_i)
 
     zero = phase.new_zeros(())
-    loss_int = torch.stack(losses).mean() if losses else (phase.float().sum() * 0.0)
+    if losses:
+        loss_int = torch.stack(losses).sum() / max(sum(weights_l), 1e-6)
+    else:
+        loss_int = phase.float().sum() * 0.0
     return loss_int, {
         "int_phase_loss": loss_int.detach(),
         "int_phase_mae": torch.stack(maes).mean() if maes else zero,
