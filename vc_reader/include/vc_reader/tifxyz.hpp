@@ -198,7 +198,11 @@ struct WriteOptions {
     std::optional<double> pixelUm;  // the TIFFs' resolution tags (micrometres per pixel); none without
 };
 // Writes the directory through a temporary beside it. An existing `path` raises unless
-// `overwrite`, which publishes new files with rollback while retaining sibling artifacts. Metadata carries the extent of the valid
+// `overwrite`, which publishes new files with rollback while retaining sibling artifacts.
+// A `path` that did not exist when the save began is published whole, with or without
+// `overwrite`, and the save fails if anything appeared there meanwhile. Where the atomic
+// no-replace rename is refused (NFS, exFAT), the name is first reserved with an empty
+// directory, which the staged one then replaces. Metadata carries the extent of the valid
 // vertices (zeros without any). A surface without a UUID gets one, kept on `surface`.
 void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options = {});
 
