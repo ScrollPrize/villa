@@ -184,18 +184,23 @@ def _displacement_on_mps_in_parts(model_obj, inputs, model_state):
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
-def predict_displacement(args, model_state, model_inputs, use_tta=None, profiler=None):
+def predict_displacement(args, model_state, model_inputs, use_tta=None, profiler=None, non_blocking=False):
     """Copy's displacement for ``model_inputs``; an automatic MPS run that runs out of memory continues on the CPU.
 
-    With ``args.device_auto`` (``--device`` omitted), an MPS allocator failure that remains after the forward parts
-    shrink to one sample, or one in the TTA merge, reloads the model on the CPU in ``model_state``, sets
-    ``args.device`` to ``"cpu"`` for later batches and repeats this batch there. An explicit ``--device`` is never
-    changed.
+    ``model_inputs`` may be on the CPU: they are moved to ``args.device`` here (``non_blocking`` for pinned CUDA
+    input), inside the recovery below. With ``args.device_auto`` (``--device`` omitted), an MPS allocator failure in
+    that upload, one that remains after the forward parts shrink to one sample, or one in the TTA merge reloads the
+    model on the CPU in ``model_state``, sets ``args.device`` to ``"cpu"`` for later batches and repeats this batch
+    there. An explicit ``--device`` is never changed. Without ``args.device`` the inputs are used where they are.
     """
+    if getattr(args, "device", None) is None:
+        return _predict_displacement_on(args, model_state, model_inputs, use_tta, profiler)
     if not getattr(args, "device_auto", False) or not str(args.device).startswith("mps"):
-        return _predict_displacement_on(args, model_state, model_inputs, use_tta, profiler)
+        return _predict_displacement_on(
+            args, model_state, model_inputs.to(args.device, non_blocking=non_blocking), use_tta, profiler
+        )
     try:
-        return _predict_displacement_on(args, model_state, model_inputs, use_tta, profiler)
+        return _predict_displacement_on(args, model_state, model_inputs.to(args.device), use_tta, profiler)
     except RuntimeError as exc:
         if not _is_mps_out_of_memory(exc):
             raise

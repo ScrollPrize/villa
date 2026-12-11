@@ -143,8 +143,32 @@ def _run_state(model):
     return {"model": model, "amp_enabled": False, "amp_dtype": torch.float16, "compiled": False, "model_config": {}}
 
 
+def _target_device(args, kwargs):
+    device = kwargs.get("device", args[0] if args else None)
+    return str(device) if isinstance(device, (str, torch.device)) else None
+
+
 @pytest.fixture
-def cpu_reloads(monkeypatch):
+def uploads(monkeypatch):
+    """Uploads to MPS or CUDA keep the tensor on the CPU and are recorded; ``fail_on`` makes them raise MPS OOM."""
+    real_to = torch.Tensor.to
+    record = SimpleNamespace(devices=[], fail_on=())
+
+    def to(self, *args, **kwargs):
+        device = _target_device(args, kwargs)
+        if device is None or not device.startswith(("mps", "cuda")):
+            return real_to(self, *args, **kwargs)
+        record.devices.append(device)
+        if device.startswith(record.fail_on):
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 15.00 GiB, other allocations: 1.00 GiB)")
+        return self
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    return record
+
+
+@pytest.fixture
+def cpu_reloads(monkeypatch, uploads):
     """Batches run on the CPU in place of MPS; a reload returns a working CPU model."""
     calls = []
     monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
@@ -198,6 +222,45 @@ def test_wrapped_first_sample_error_also_continues_on_cpu(cpu_reloads, monkeypat
     with pytest.warns(UserWarning, match="continuing on the CPU"):
         out = predict_displacement(args, _run_state(OutOfMemoryAbove(fits=0)), _batch(), use_tta=False)
     assert args.device == "cpu" and cpu_reloads == ["cpu"] and out.shape == (4, 3, *CROP)
+
+
+@pytest.mark.parametrize("tta", [False, True])
+def test_automatic_mps_upload_out_of_memory_continues_on_cpu(cpu_reloads, uploads, tta):
+    """The runner hands predict_displacement its CPU batch; an MPS upload that does not fit continues on the CPU."""
+    uploads.fail_on = ("mps",)
+    args = SimpleNamespace(device="mps", device_auto=True, tta=tta, tta_transform="mirror", tta_batch_size=2)
+    mps_model = OutOfMemoryAbove(fits=10**9)
+    x = _batch()
+    with pytest.warns(UserWarning, match=r"out of GPU memory on a batch of 4 \[4, 5, 6\] crops; continuing on the CPU"):
+        out = predict_displacement(args, _run_state(mps_model), x, use_tta=tta)
+    assert uploads.devices == ["mps"] and mps_model.batches == []
+    assert args.device == "cpu" and cpu_reloads == ["cpu"] and out.shape == (4, 3, *CROP)
+    if not tta:
+        torch.testing.assert_close(out, x[:, :3] * 2.0)
+
+
+def test_explicit_mps_upload_out_of_memory_passes_through(cpu_reloads, uploads):
+    uploads.fail_on = ("mps",)
+    args = SimpleNamespace(device="mps", device_auto=False, tta=False)
+    with pytest.raises(RuntimeError, match="^MPS backend out of memory"):
+        predict_displacement(args, _run_state(OutOfMemoryAbove(fits=10**9)), _batch(), use_tta=False)
+    assert args.device == "mps" and cpu_reloads == []
+
+
+def test_cuda_upload_keeps_non_blocking(monkeypatch):
+    seen = []
+    real_to = torch.Tensor.to
+
+    def to(self, *args, **kwargs):
+        if _target_device(args, kwargs) == "cuda":
+            seen.append(kwargs.get("non_blocking"))
+            return self
+        return real_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    args = SimpleNamespace(device="cuda", device_auto=True, tta=False)
+    predict_displacement(args, _run_state(OutOfMemoryAbove(fits=10**9)), _batch(), use_tta=False, non_blocking=True)
+    assert seen == [True]
 
 
 @pytest.mark.parametrize("device, auto", [("mps", False), ("cpu", True), ("cuda", True)])

@@ -1827,8 +1827,10 @@ def _run_triplet_inference(
             if infer_batch_size > real_batch_size:
                 batch_np[real_batch_size:] = 0.0
 
-            model_inputs = batch_cpu.to(args.device, non_blocking=use_pinned_input)
-            disp_pred = predict_displacement(args, model_state, model_inputs, use_tta=bool(args.tta), profiler=None)
+            # predict_displacement uploads the batch, so an automatic MPS run whose upload fails continues on the CPU.
+            disp_pred = predict_displacement(
+                args, model_state, batch_cpu, use_tta=bool(args.tta), profiler=None, non_blocking=use_pinned_input
+            )
             if disp_pred is None:
                 raise RuntimeError("Model output did not contain 'displacement'.")
             disp_pred_np = (
@@ -1840,7 +1842,6 @@ def _run_triplet_inference(
             merger.accumulate_batch_async(disp_pred_np[:, :6], items)
 
             del batch_cpu
-            del model_inputs
             del disp_pred
             del disp_pred_np
 
