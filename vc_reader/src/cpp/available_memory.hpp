@@ -13,6 +13,12 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#ifdef _WIN32
+// Declared here because <windows.h> macros (near, far, ...) would reach every
+// caller of the public reader headers. Matches the Windows SDK declaration.
+struct _MEMORYSTATUSEX;
+extern "C" __declspec(dllimport) int __stdcall GlobalMemoryStatusEx(_MEMORYSTATUSEX*);
+#endif
 
 namespace vcr::memory {
 inline std::optional<std::uint64_t> number(const std::filesystem::path& path)
@@ -128,8 +134,19 @@ inline std::uint64_t available_bytes()
         throw std::runtime_error("cannot query available memory for auto cache");
     // Conservative reclaimable estimate; do not count compressed/swap memory.
     return (std::uint64_t(stats.free_count) + stats.inactive_count) * page;
+#elif defined(_WIN32)
+    // Free plus standby pages, without the paging file (swap is not counted
+    // on Linux or macOS either).
+    struct {
+        std::uint32_t length, load;
+        std::uint64_t total_phys, avail_phys, total_page, avail_page, total_virtual, avail_virtual, avail_extended;
+    } status{};
+    status.length = sizeof(status);
+    if (!GlobalMemoryStatusEx(reinterpret_cast<_MEMORYSTATUSEX*>(&status)))
+        throw std::runtime_error("cannot query available memory for auto cache");
+    return status.avail_phys;
 #else
-    throw std::runtime_error("auto memory cache is supported on Linux and macOS");
+    throw std::runtime_error("auto memory cache is supported on Linux, macOS and Windows");
 #endif
 }
 } // namespace vcr::memory
