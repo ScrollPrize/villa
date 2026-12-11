@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity
+from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity, try_open_raw_zarr
 from vesuvius.ink_detection.stos.infer import (
     _read_aligned_windows,
     dense_window_logits,
@@ -247,3 +248,34 @@ def test_infer_bbox_output_stride_matches_single_window_shifted_logits() -> None
         output_stride=4,
     )
     assert odd_prob_DHW.shape == (16, 15, 13)
+
+
+def test_raw_zarr_volume_reads_binary_chunks_cross_platform(tmp_path: Path) -> None:
+    zarr_dir = tmp_path / "vol.zarr"
+    level = zarr_dir / "0"
+    (level / "0" / "0").mkdir(parents=True)
+    meta = {
+        "zarr_format": 2,
+        "shape": [16, 16, 16],
+        "chunks": [16, 16, 16],
+        "dtype": "|u1",
+        "compressor": None,
+        "filters": None,
+        "order": "C",
+        "dimension_separator": "/",
+        "fill_value": 0,
+    }
+    (level / ".zarray").write_text(json.dumps(meta), encoding="utf-8")
+    # 0x1A, 0x0D and 0x0A would be altered by a text-mode read on Windows.
+    arr = np.arange(16 * 16 * 16, dtype=np.uint8).reshape(16, 16, 16)
+    arr[0, 0, 0] = 0x1A
+    arr[0, 0, 1] = 0x0D
+    arr[0, 0, 2] = 0x0A
+    (level / "0" / "0" / "0").write_bytes(arr.tobytes())
+
+    vol = try_open_raw_zarr(zarr_dir, 0)
+    assert vol is not None
+    np.testing.assert_array_equal(vol[0:8, 0:8, 0:8], arr[0:8, 0:8, 0:8])
+    assert vol.tiles_nonzero(np.array([0, 7]), np.array([0, 8]), np.array([0, 8])).tolist() == [True, True]
+    got = vol.read_voxels(np.array([0, 0, 0, 5]), np.array([0, 0, 0, 6]), np.array([0, 1, 2, 7]))
+    np.testing.assert_array_equal(got, np.array([0x1A, 0x0D, 0x0A, arr[5, 6, 7]], dtype=np.uint8))
