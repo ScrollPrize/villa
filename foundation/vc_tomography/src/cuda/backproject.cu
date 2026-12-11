@@ -262,6 +262,19 @@ std::vector<AngleConst> angle_consts(const float* angles, int n_angles, const Ba
     }
     return out;
 }
+
+// How far a pixel's position may lie from where the parallel beam's exact arithmetic puts it, in bins: the fan's term
+// (the largest fan x the farthest pixel of the slice's tiles from the axis), and the rounding of the position where it
+// is not computed operation by operation as the tile's corners are. (backproject and backproject_adjoint: the windows
+// and the bins the positions are counted from depend on it)
+float position_guard(const BackprojectParams& p, const BackprojectTiles& all, float c) {
+    double far = 0, fan_max = 0;
+    for (int q = 0; q < 4; ++q)
+        far = std::max(far, std::hypot(static_cast<double>((all.tx0 + (q & 1 ? all.ntx : 0)) * kSide) - c, static_cast<double>((all.ty0 + (q & 2 ? all.nty : 0)) * kSide) - c));
+    for (int i = 0; i < (p.fan ? p.n_fan : 0); ++i) fan_max = std::max(fan_max, std::fabs(static_cast<double>(p.fan[i])));
+    const double reach = (far + std::fabs(static_cast<double>(p.rot_center)) + fan_max * far) * p.u_scale;
+    return static_cast<float>(fan_max * far * p.u_scale + 16 * 1.2e-7 * reach + 0.01);
+}
 }  // namespace
 
 void backproject(const float* sino, const float* angles_host, float* slice, int n_angles,
@@ -294,15 +307,7 @@ void backproject(const float* sino, const float* angles_host, float* slice, int 
         tiles = d_tiles.data();
         grid = dim3(p.n_tiles, 1);
     }
-    // How far a pixel's position may lie from where the parallel beam's exact arithmetic puts it, in bins: the
-    // fan's term (the largest fan x the farthest pixel of the slice's tiles from the axis), and the rounding of the position where it is
-    // not computed operation by operation as the tile's corners are.
-    double far = 0, fan_max = 0;
-    for (int q = 0; q < 4; ++q)
-        far = std::max(far, std::hypot(static_cast<double>((all.tx0 + (q & 1 ? ntx : 0)) * kSide) - c, static_cast<double>((all.ty0 + (q & 2 ? nty : 0)) * kSide) - c));
-    for (int i = 0; i < (p.fan ? p.n_fan : 0); ++i) fan_max = std::max(fan_max, std::fabs(static_cast<double>(p.fan[i])));
-    const double reach = (far + std::fabs(static_cast<double>(p.rot_center)) + fan_max * far) * p.u_scale;
-    const float guard = static_cast<float>(fan_max * far * p.u_scale + 16 * 1.2e-7 * reach + 0.01);
+    const float guard = position_guard(p, all, c);
     if (!(p.u_scale > 0.f) || !std::isfinite(guard)) throw Error("backproject: a row scale that is not positive, or a fan that is not finite");
     const std::vector<AngleConst> consts = angle_consts(angles_host, n_angles, p, c, guard);
     d_cs.ensure(consts.size());
