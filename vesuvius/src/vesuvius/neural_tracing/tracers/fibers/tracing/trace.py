@@ -202,11 +202,14 @@ class ModelTracer:
             n = min(len(state['heads']), limit)
             if not n:
                 continue
-            heads = torch.from_numpy(np.stack(state['heads'][-n:])).to(self.device)
-            relative[j, :n], age[j, :n] = relative_pose(
-                heads, torch.tensor(state['travelled'][-n:], device=self.device, dtype=torch.float64),
-                torch.from_numpy(pos[j]).to(self.device), torch.from_numpy(frames[j]).to(self.device),
-                torch.tensor(float(length[i]), device=self.device, dtype=torch.float64))
+            # relative_pose works in float64, which MPS lacks: on an Apple GPU the poses are computed on the CPU.
+            at = 'cpu' if self.device.startswith('mps') else self.device
+            heads = torch.from_numpy(np.stack(state['heads'][-n:])).to(at)
+            pose, ages = relative_pose(
+                heads, torch.tensor(state['travelled'][-n:], device=at, dtype=torch.float64),
+                torch.from_numpy(pos[j]).to(at), torch.from_numpy(frames[j]).to(at),
+                torch.tensor(float(length[i]), device=at, dtype=torch.float64))
+            relative[j, :n], age[j, :n] = pose.to(self.device), ages.to(self.device)
             states[j, :, :n] = torch.stack([torch.stack(layer[-n:]) for layer in state['layers']])
             padding[j, :n] = False
         x.update(sequence_states=states, sequence_relative=relative, sequence_age=age, sequence_padding=padding)
@@ -430,7 +433,7 @@ class ModelTracer:
             if getattr(self.model.cfg, 'flow_samples', 0):
                 x['flow_noise_keys'] = tensor(np.asarray([decision_noise_key(pp.seed, seeds_xyz[i], decisions[i])
                                                           for i in idx], np.int64))
-            out = self.forward(x, tensor(hist).float(), tensor(hm), sampling)
+            out = self.forward(x, tensor(hist.astype(np.float32)), tensor(hm), sampling)
             decisions[idx] += 1
             commits, allowed = commit_count(out['points'], out['confidence'], pp.confidence, pp.n_commit,
                                             self.model.cfg.max_recovery_distance, pp.gate, gate_horizon(self.model.cfg))
