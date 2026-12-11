@@ -154,3 +154,67 @@ def test_seam_handedness_negates_transport_and_rejects_other_values():
     np.testing.assert_array_equal(np.asarray(minus),-np.asarray(plus))
     assert int(np.asarray(plus)[-1])==2
 
+
+
+def _surface_grid(xs, y, zs):
+    """A flat grid at constant y: rows along z, columns along x."""
+    return np.array([[[x, y, z] for x in xs] for z in zs], np.float32)
+
+
+def test_surface_winding_arcs_follow_turns_across_the_seam():
+    axis=np.array([[0.,0.,-10.],[0.,0.,200.]])
+    seam=NativeWindingSeam(axis)
+    # One fiber that never meets the seam; two surfaces across it, the second one shifted so that
+    # its reference vertex (the grid centre) lies on the other side.
+    xyz=np.array([[100.,10.,0.],[100.,10.,100.]])
+    offsets=np.array([0,2]);turns=np.zeros(2,np.int64);arcs=np.array([0.,100.])
+    geometry=PackedWindingGeometry(offsets,arcs,xyz,turns,axis,-np.pi/2)
+    zs=[40.,50.,60.]
+    first=_surface_grid([-50.,-10.,30.],-150.,zs);second=_surface_grid([-10.,30.,70.],-150.,zs)
+    grids=[first,second]
+    rows=np.array([g.shape[0] for g in grids],np.int64);columns=np.array([g.shape[1] for g in grids],np.int64)
+    points=np.ascontiguousarray(np.concatenate([g.reshape(-1) for g in grids]))
+    valid=np.ones(int((rows*columns).sum()),np.uint8)
+    across=int(seam.segments(np.array([[-10.,-150.,50.]]),np.array([[30.,-150.,50.]]))[0])
+    assert across!=0
+    # Two samples of the fiber in front of the first surface: at its column 2 (across the seam from
+    # its reference vertex) and at its column 0.
+    fiber_point=np.array([[100.,10.,50.]])
+    hits=np.array([[30.,-150.,50.],[-50.,-150.,50.]])
+    distance=np.array([2.3,2.9])
+    values=[distance[k]+int(seam.segments(fiber_point,hits[k:k+1])[0])-(across if k==0 else 0) for k in range(2)]
+    expected=float(np.median(values))
+    result=geometry.surface_winding_arcs(rows,columns,points,valid,
+        np.array([0,0]),np.array([0,0]),np.array([50.,50.]),np.array([2.,0.]),np.array([1.,1.]),hits,
+        np.array([1,1]),distance,
+        np.array([0]),np.array([1]),np.array([2.]),np.array([1.]),np.array([1.]),np.array([1.]),
+        np.array([[30.,-150.,50.]]),np.array([0]),surface_node=1,contact_weight=2.,overlap_weight=3.)
+    assert result['counts']['pairs']==1 and result['counts']['overlap_pairs']==1
+    assert np.isclose(result['pair_target'][0],expected)
+    contact=result['b']==1
+    floor=np.floor(expected)
+    assert sorted(result['target'][contact].tolist())==[int(floor),int(floor)+1]
+    assert np.isclose(result['weight'][contact].sum(),2.)
+    assert np.isclose(result['weight'][contact][result['target'][contact]==int(floor)][0],2.*(1-(expected-floor)))
+    # W_second - W_first = turn on the first - turn on the second at the shared point.
+    overlap=(result['a']==1)&(result['b']==2)
+    assert result['target'][overlap].tolist()==[across] and result['weight'][overlap].tolist()==[3.]
+    with pytest.raises(ValueError):
+        geometry.surface_winding_arcs(rows,columns,points,valid,np.array([0]),np.array([2]),np.array([0.]),
+            np.array([0.]),np.array([0.]),hits[:1],np.array([1]),np.array([1.]),np.array([],np.int64),
+            np.array([],np.int64),np.array([]),np.array([]),np.array([]),np.array([]),np.zeros((0,3)),np.array([0]),surface_node=1)
+
+
+def test_surface_contacts_of_a_v_fiber_state_the_offset_and_damp_by_distance():
+    axis=np.array([[0.,0.,-10.],[0.,0.,200.]])
+    geometry=PackedWindingGeometry(np.array([0,2]),np.array([0.,100.]),np.array([[100.,10.,0.],[100.,10.,100.]]),
+                                   np.zeros(2,np.int64),axis,-np.pi/2)
+    grid=_surface_grid([90.,100.,110.],60.,[40.,50.,60.])
+    rows=np.array([3]);columns=np.array([3]);points=np.ascontiguousarray(grid.reshape(-1));valid=np.ones(9,np.uint8)
+    def arcs(family,damp):
+        return geometry.surface_winding_arcs(rows,columns,points,valid,np.array([0]),np.array([0]),np.array([50.]),
+            np.array([1.]),np.array([1.]),np.array([[100.,60.,50.]]),np.array([1]),np.array([2.]),
+            np.array([],np.int64),np.array([],np.int64),np.array([]),np.array([]),np.array([]),np.array([]),
+            np.zeros((0,3)),np.array([family]),surface_node=1,vertical_offset=.4,damp_by_winding_distance=damp)
+    assert np.isclose(arcs(0,False)['pair_target'][0],2.) and np.isclose(arcs(1,False)['pair_target'][0],2.4)
+    assert np.isclose(arcs(1,True)['weight'].sum(),.25)

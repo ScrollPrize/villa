@@ -14,6 +14,9 @@ vc_wgraph import settings.json -i input.afv -o fibers.vcobj
 vc_wgraph extract settings.json -i fibers.vcobj -o constraints.vcobj
 vc_wgraph hvb settings.json -i constraints.vcobj -o classes.vcobj
 vc_wgraph sign settings.json -i classes.vcobj -o signs.vcobj
+# Optional neighbour normals: extract with strip_samples above, then
+#   vc_wgraph neighbours settings.json -i signs.vcobj -o neighbours.vcobj
+# and extract, hvb and sign again with neighbour_normals: neighbours.vcobj.
 vc_wgraph winding settings.json -i signs.vcobj -o windings.vcobj
 vc_wgraph uv settings.json -i windings.vcobj -o uv.vcobj
 ```
@@ -24,6 +27,7 @@ vc_wgraph uv settings.json -i windings.vcobj -o uv.vcobj
 | `extract` | Finds/refines parallel and perpendicular candidates, samples prediction data, and stitches piece-local normal orientations. | Standard measured constraints and outward-normal prior report. |
 | `hvb` | Classifies fibers as horizontal, vertical, or broken using wrapped IRLS. | Per-fiber classification and relation-consistency metrics. |
 | `sign` | Aligns whole-fiber normal signs with classification fixed, using wrapped IRLS. | Per-fiber signs and disagreement metrics. |
+| `neighbours` | Infers each signed fiber's normal along its strip samples from the signed normals of other fibers nearby (optional; the extraction must store `strip_samples`). A second extraction reads them as `neighbour_normals`. | Inferred signed normals as strip samples of a `neighbours` run. |
 | `winding` | Solves the weighted integer L1 graph (automatic, enclosure and manual-link arcs) with GPU IRLS/CG or the exact CPU LEMON min-cost-flow backend. | Winding potentials or exact integers, integer readout, components, and residual metrics. |
 | `uv` | Fixes winding assignments and fits straight, fixed-length fiber layouts and winding widths using Gauss–Newton/CG. | Sampled UV positions, fitted widths, assignments, and meeting-error metrics. |
 

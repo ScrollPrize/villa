@@ -28,7 +28,7 @@ The winding command consumes extracted measurements with saved classification/si
 | `extract` | `fibers` | `database` | `output` report, default `<output-stem>.extraction.json`; `normal_prior_output`, default `<output-stem>.outward-priors.json` |
 | `hvb`, `sign`, `winding`, `uv` | `database` | `result_store` | Stage work artifacts under `output_root` |
 
-If not configured, `output_root` is `<output-store>.work`. Native stages reuse the existing workflow supervisor for frozen configurations, progress logs and run timing. Import/extraction JSON retains its normal native settings, including source provenance/coordinate binding and prediction locations. The CLI does not invent these dataset-specific values. If an umbilicus file is configured without its checksum, the native-stage adapter computes the checksum using the existing shared helper.
+If not configured, `output_root` is `<output-store>.work`. Native stages reuse the existing workflow supervisor for frozen configurations, progress logs and run timing. Stages that would otherwise be silent report themselves on the log: the native graph build prints `winding_graph_constraints` (constraint rows done of all) once a minute, and Python stages wrapped in `stage_progress` print a line when they start, one a minute while they run and one with their duration. Import/extraction JSON retains its normal native settings, including source provenance/coordinate binding and prediction locations. The CLI does not invent these dataset-specific values. If an umbilicus file is configured without its checksum, the native-stage adapter computes the checksum using the existing shared helper.
 
 ## Profiles
 
@@ -104,7 +104,8 @@ The store chain is `import → extract → hvb → sign → winding → uv`. `wi
 | `fixed_object.windings` | path, optional | A previous solve's windings JSON (`ids`, `selected_winding`, `component`). Each of its components with two or more fibers in this store is contracted into one node, so the solve may move the group but never its members against each other. |
 | `weights.sign` | `>= 0`, default profile 3 | One-sided sign constraints: every signed perpendicular crossing states on its own that the V fiber lies outside the H fiber there, or inside, which bounds the pair's H->V step from one side (the bound an enclosure needs from both). It costs only when the solve breaks it, needs no winding separation, and is scaled by the crossing's evidence like the equations. Both backends take it (IRLS as a one-sided term, LEMON as a one-directional arc). |
 | `weights.manual` | `>= 0`, default 0 | The scaffold's `fiber_branch` links read from the resolved geometry store. Ordinary links assert the same winding at their anchors; adjacent links assert the V fiber one winding inside the H fiber (`W_V = W_H - 1`, from the stored tags only). Same-family adjacent links, links to disabled fibers and links outside the selected approval states are skipped and counted. |
-| `scaffold_reference` | object | A separately solved scaffold takes part as one fixed object, without a union graph: `constraints` is the cross-constraint dump `vc_scaffold_solve` writes for `field_comparison` (with its `.json`), `windings` that run's `windings_output`. Only the scaffold's largest component is used. Each cross crossing ties its volume fiber to one extra node at the scaffold fiber's own winding, as an equation or a one-sided sign constraint, re-weighted with this stage's `weights` (`file_weights` states the weights the dump was written with, default perpendicular 1, sign 100). The volume fibers connected to it are numbered in the scaffold's own windings. Not together with `fixed_object`. |
+| `scaffold_reference` | object | A separately solved scaffold takes part as one fixed object, without a union graph: `constraints` is the cross-constraint dump `vc_scaffold_solve` writes for `field_comparison` (with its `.json`), `windings` that run's `windings_output`. Only the scaffold's largest component is used. Each cross crossing ties its volume fiber to one extra node at the scaffold fiber's own winding, as an equation or a one-sided sign constraint, re-weighted with this stage's `weights` (`file_weights` states the weights the dump was written with, default perpendicular 1, sign 100). The volume fibers connected to it are numbered in the scaffold's own windings. `pieces` (optional) lets the scaffold float in pieces, each one node of the solve, rigid in itself and placed by its own cross constraints: a windings JSON of the same fibers whose `component` groups them (the scaffold solved on its links alone: each link region one piece, every other fiber its own), or `"fibers"` for every scaffold fiber as an ordinary fiber. The largest piece is the origin of the numbering; `scaffold_windings.json` in the work directory states where the solve put each piece. Not together with `fixed_object`. |
+| `surfaces` | object | Stored surfaces (tifxyz patches) as winding nodes after the fibers ([Surfaces as winding objects](#surfaces-as-winding-objects)). `contacts` names the output of `vc_fiber_surface_contacts`; `weights.contact` (default 1) is the weight of one fiber/surface pair, `weights.overlap` (default 1) of one pair of overlapping surfaces. |
 | `manual_links.approval_states` | list, default `["approved"]` | Approval states of links to use. |
 | `manual_links.include_auto` | bool, default false | Also use pending automatic (`meta.auto`) links. |
 | `manual_links.max_anchor_distance` | voxels, default 5 | Anchors farther from their fiber polyline fail the run (coordinate-frame guard). |
@@ -116,6 +117,39 @@ The store chain is `import → extract → hvb → sign → winding → uv`. `wi
 The scaffold solve (`vc_scaffold_solve`, volume-cartographer `docs/fiber_map_scaffold_solve.md`) builds its constraints from the same native function (`windingEventConstraints` in vc_object_store `geometry/FiberWindingGraph.hpp`): the per-crossing weight, the equation arcs, the enclosure bound and the sign constraint mean the same in both. Its defaults are perpendicular 1, sign 3, parallel and enclosure 0, with the same crossing evidence (power 2, inverse-square damping) and crossing filter on.
 
 Extraction with `winding_distances: false` (no winding manifest, see [fiber workflows](fiber_workflows.md)) yields measurements without distances: they contribute no parallel/perpendicular arcs (counted as `without_distance`) but still witness enclosures and feed the sign stage, where an unmeasured distance counts as within one winding.
+
+### Surfaces as winding objects
+
+Stored `surface` objects, such as the band-seed patches of `spiral-fitting/grow_track_graph.py`, take part in the
+winding solve as one node each, numbered after the fibers. A surface is one sheet and lies on the H layer of its
+sheet; it takes part in no sign constraint.
+
+1. Import the patches into a surface store bound to the volume (`vc_object_ingest --surface DIR --volume-uuid ID
+   --scale-factor S`; tifxyz written at 9.6 µm for a 2.4 µm volume has `S = 0.25`).
+2. Link overlapping surfaces: `vc_object_links --link-surface-overlaps` writes `same-surface` edges. In a store that
+   holds other surfaces too (strips, other patch sets), `--surface-tag TAG` restricts the search to the tagged ones.
+3. Measure the contacts: `vc_fiber_surface_contacts config.json` reads the fibers' signed strip samples (the
+   sign store the solve uses, `sign_store` and optional `sign_run`: its extraction run's strip samples, signed by its
+   normal-sign run), the surface store (only the surfaces
+   tagged `surface_tag`, when given) and the Lasagna winding density. Every `sample_step` voxels of arc (default 64) a fiber sample takes the nearest point of every surface
+   within `radius` (default 128, the extraction's maximum distance) whose connector runs along the fiber's signed
+   normal (`|cos| >= min_cosine`, default 0.1); the Lasagna winding distance along the connector (step 8 voxels)
+   and the side (outward or inward of the fiber) are stored; contacts beyond `maximum_winding_distance` (1.5, as the
+   extraction) are dropped. For every `same-surface` edge, vertices of one surface located on the other within
+   `overlap_tolerance` voxels are stored as shared points. Outputs: contact rows, `.overlaps` rows and a `.json`
+   with fiber and surface UUIDs, the samples' statement and the counts.
+4. Name the contacts in the winding stage's `surfaces.contacts`. The stage refuses contacts measured with another
+   sign run's normals.
+
+Every point of a surface has the surface's winding plus its turn count: the seam crossings along the surface grid
+from the vertex nearest the grid centre. One contact states the step from the fiber to the surface as side ×
+distance plus the seam transport from the fiber point to the hit, the fiber's turn at the arc minus the surface's
+turn at the hit, and for a V fiber the stage's `perpendicular_offset`. All contacts of one fiber/surface pair form
+one relation, their median, expanded into the two neighbouring integers by its fraction as the crossings' targets
+are; its weight is `weights.contact`, damped by `winding_distance_weight` of the pair's median distance as the
+crossings are. Each overlapping pair is one equation between the two surface nodes from the turns at their shared
+points (`weights.overlap`). Native code: `vc_object_store/geometry/SurfaceWinding.hpp`. The surfaces' windings are
+written to `surface_windings.json` in the run's work directory; the result rows stay fibers only.
 
 ### Sign stage weights
 

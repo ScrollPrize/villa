@@ -17,6 +17,20 @@ std::string canonicalObjectJson(const std::string& text)
     if(text.empty()||text=="{}"||text=="null"||text=="\"\"")return "{}";
     return parseObjectJson(text).dump();
 }
+std::string storedObjectJson(std::string text)
+{
+    if(text.empty()||text=="null"||text=="\"\"")return "{}";
+    return text;
+}
+nlohmann::json parseObjectCoordinates(const std::string& text)
+{
+    if(text.empty()||text=="{}"||text=="null"||text=="\"\"")return nlohmann::json::object();
+    auto out=nlohmann::json::parse(text,[](int depth,nlohmann::json::parse_event_t event,nlohmann::json& parsed){
+        return depth!=1||event!=nlohmann::json::parse_event_t::key||parsed=="coordinates";
+    });
+    if(!out.is_object())throw std::invalid_argument("object metadata must be a JSON object");
+    return out;
+}
 const nlohmann::json& jsonArray(const nlohmann::json& value, const char* context)
 {
     if (!value.is_array()) throw std::invalid_argument(std::string(context) + " must be an array");

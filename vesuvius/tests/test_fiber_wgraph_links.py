@@ -228,6 +228,21 @@ def test_winding_handedness_resolution_precedence_and_error(tmp_path,monkeypatch
         gs.winding_handedness({},store,'testvol')
 
 
+def test_catalog_handedness_reads_the_volume_record(monkeypatch):
+    import types,vc_reader
+    from vesuvius.neural_tracing.fiber_trace_3d import fiber_graph_store as gs
+    records={'flat':(False,False),'mirrored':(True,False),'unoriented':(None,False)}
+    def get(id):
+        top,left=records[id]
+        return types.SimpleNamespace(record=types.SimpleNamespace(z_direction_is_top_to_bottom=top,left_handed_coordinates=left))
+    catalog=types.SimpleNamespace(samples=types.SimpleNamespace(volumes=types.SimpleNamespace(get=get)))
+    monkeypatch.setattr(vc_reader.Catalog,'load',staticmethod(lambda:catalog))
+    assert gs.catalog_handedness('flat')==1
+    assert gs.catalog_handedness('mirrored')==-1
+    assert gs.catalog_handedness('unoriented') is None
+    assert gs.catalog_handedness('missing') is None
+
+
 def test_tag_store_handedness_writes_the_umbilicus_meta(tmp_path):
     from vc_object_store import ObjectStore,Umbilicus
     from vesuvius.neural_tracing.fiber_trace_3d import fiber_graph_store as gs

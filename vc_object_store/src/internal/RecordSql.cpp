@@ -204,7 +204,7 @@ ObjectRecord readObjectRow(sqlite3* db, const Statement& s, bool details,
     rec.version=s.i64(19);
     rec.versionGeneration=readObjectVersionGeneration(db,s,22,initialGeneration);
     rec.dataChecksum = s.optText(20);
-    rec.meta = canonicalObjectJson(s.text(21));
+    rec.meta = storedObjectJson(s.text(21));
     if (lifecycle) readLifecycle(db, id, rec);
 
     if (!details) return rec;

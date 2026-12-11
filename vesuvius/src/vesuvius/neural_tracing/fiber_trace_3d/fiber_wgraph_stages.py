@@ -3,8 +3,10 @@
 The selected solver arrays are work products, not a second graph format. Only
 typed result rows are persisted; geometry and measurements remain referenced.
 """
+import contextlib
 import json
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -12,6 +14,23 @@ import numpy as np
 from vc_object_store import CollectionReader
 
 from .fiber_graph_store import FiberGraph, PREFIX
+
+
+@contextlib.contextmanager
+def stage_progress(name, interval=60.):
+    """Reports a stage that prints nothing itself: a line when it starts, one every `interval` seconds while it
+    runs (whenever the interpreter gets to it) and one with its duration when it ends."""
+    started = time.monotonic(); done = threading.Event()
+    line = lambda state: print(json.dumps(dict(stage=name, state=state, seconds=round(time.monotonic() - started, 1))), flush=True)
+    def beat():
+        while not done.wait(interval):
+            line('running')
+    line('started')
+    thread = threading.Thread(target=beat, daemon=True); thread.start()
+    try:
+        yield
+    finally:
+        done.set(); thread.join(); line('ended')
 
 
 def _uuid(value):

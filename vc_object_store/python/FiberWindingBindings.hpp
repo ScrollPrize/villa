@@ -3,14 +3,21 @@
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
 #include "vc_object_store/geometry/FiberWindingFlow.hpp"
-#include "vc_object_store/geometry/FiberTokenPooling.hpp"
+#include "vc_object_store/geometry/FiberCrossingStream.hpp"
 #include "vc_object_store/geometry/FiberCrossingSampler.hpp"
+#include "vc_object_store/geometry/SurfaceWinding.hpp"
 #include "FiberUvEventBindings.hpp"
+#include <nanobind/stl/array.h>
+#include <array>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/string.h>
+#include <chrono>
+#include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace {
@@ -71,14 +78,14 @@ template<class Label>nb::dict windingTargets(const PyPackedWindingGeometry& self
 
 void bindFiberWinding(nb::module_& module){
     using namespace nb::literals;
+    const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
+        using T=typename std::decay_t<decltype(values)>::value_type;
+        auto held=std::make_unique<std::vector<T>>(std::move(values));T* data=held->data();
+        nb::capsule owner(held.release(),[](void* p)noexcept{delete static_cast<std::vector<T>*>(p);});
+        return nb::ndarray<nb::numpy,T>(data,shape.size(),shape.begin(),owner);
+    };
     {
         using Sampler=vc::geometry::FiberCrossingSampler;
-        const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
-            using T=typename std::decay_t<decltype(values)>::value_type;
-            auto held=std::make_unique<std::vector<T>>(std::move(values));T* data=held->data();
-            nb::capsule owner(held.release(),[](void* p)noexcept{delete static_cast<std::vector<T>*>(p);});
-            return nb::ndarray<nb::numpy,T>(data,shape.size(),shape.begin(),owner);
-        };
         nb::class_<Sampler>(module,"FiberCrossingSampler",
             "Training samples of fiber crossings streamed from a dinovol embedding "
             "(vc_object_store/geometry/FiberCrossingSampler.hpp).")
@@ -116,43 +123,74 @@ void bindFiberWinding(nb::module_& module){
             },"crossings"_a,"samples"_a=48,"from"_a=-.5,"to"_a=1.5)
             .def("__len__",&Sampler::size);
     }
-    module.def("pool_fiber_tokens",[](const std::string& embedding,WindingI64 fiberOffset,
-                                      nb::ndarray<const float,nb::ndim<2>,nb::c_contig,nb::device::cpu> fiberXyz,
-                                      WindingI64 inner,WindingI64 outer,WindingXYZ anchorInner,WindingXYZ anchorOuter,
-                                      double levelScale,double levelOffset,int64_t window,
-                                      const std::vector<std::tuple<std::string,double,double>>& masks,double reach,
-                                      size_t workers,size_t readerThreads,size_t slabChunkRows){
-        if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
-            throw std::invalid_argument("expected XYZ triples");
-        vc::geometry::FiberTokenPoolingInput input{
-            {fiberOffset.data(),fiberOffset.shape(0)},{fiberXyz.data(),fiberXyz.shape(0)*3},
-            {inner.data(),inner.shape(0)},{outer.data(),outer.shape(0)},
-            {anchorInner.data(),anchorInner.shape(0)*3},{anchorOuter.data(),anchorOuter.shape(0)*3}};
-        vc::geometry::FiberTokenPoolingOptions options;
-        options.levelScale=levelScale;options.levelOffset=levelOffset;options.window=window;
-        using Kind=vc::geometry::FiberTokenMask::Kind;
-        options.masks.clear();
-        for(const auto& [kind,sigma,t]:masks){
-            const Kind k=kind=="inner"?Kind::Inner:kind=="outer"?Kind::Outer:kind=="connector"?Kind::Connector:
-                         kind=="connector_point"?Kind::ConnectorPoint:
-                         throw std::invalid_argument("mask kind must be inner, outer, connector or connector_point");
-            options.masks.push_back({k,sigma,t});
-        }
-        options.reach=reach;options.workers=workers;
-        options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;
-        vc::geometry::FiberTokenPoolingResult result;
-        {nb::gil_scoped_release release;result=vc::geometry::poolFiberTokens(embedding,input,options);}
-        const size_t n=inner.shape(0),channels=size_t(result.channels),pools=options.masks.size();
-        auto owned=std::make_unique<std::vector<float>>(std::move(result.features));
-        float* data=owned->data();
-        nb::capsule owner(owned.release(),[](void* p)noexcept{delete static_cast<std::vector<float>*>(p);});
-        return nb::ndarray<nb::numpy,float,nb::ndim<3>>(data,{n,pools,channels},owner);
-    },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
-      "level_scale"_a,"level_offset"_a,"window"_a,"masks"_a,"reach"_a=4.,"workers"_a=32,
-      "reader_threads"_a=32,"slab_chunk_rows"_a=8,
-      "Pooled token features of fiber crossings from a dinovol embedding (vc_object_store/geometry/FiberTokenPooling.hpp): "
-      "crossings x masks x channels, float32. masks: (kind, sigma in tokens, t) with kind inner, outer, "
-      "connector or connector_point (at fraction t from the inner to the outer anchor).");
+    {
+        using Stream=vc::geometry::FiberCrossingStream;
+        using Out64=nb::ndarray<int64_t,nb::ndim<1>,nb::c_contig,nb::device::cpu>;
+        using OutF=nb::ndarray<float,nb::c_contig,nb::device::cpu>;
+        using OutI8=nb::ndarray<int8_t,nb::c_contig,nb::device::cpu>;
+        nb::class_<Stream>(module,"FiberCrossingStream",
+            "Every crossing of a set once, with its pooled token features or token crops, read from a dinovol "
+            "embedding in z slabs into caller buffers (vc_object_store/geometry/FiberCrossingStream.hpp).")
+            .def("__init__",[](Stream* self,const std::string& embedding,WindingI64 fiberOffset,
+                               nb::ndarray<const float,nb::ndim<2>,nb::c_contig,nb::device::cpu> fiberXyz,
+                               WindingI64 inner,WindingI64 outer,WindingXYZ anchorInner,WindingXYZ anchorOuter,
+                               WindingI64 crossings,double levelScale,double levelOffset,
+                               std::optional<std::vector<std::tuple<std::string,double,double>>> masks,
+                               int64_t window,double reach,std::optional<int64_t> crop,double sigmaTokens,
+                               size_t workers,size_t readerThreads,size_t slabChunkRows,int cudaDevice){
+                if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
+                    throw std::invalid_argument("expected XYZ triples");
+                if(masks.has_value()==crop.has_value())
+                    throw std::invalid_argument("give either masks (pools) or crop (token crops)");
+                vc::geometry::FiberCrossingSet set;
+                set.fiberOffset.assign(fiberOffset.data(),fiberOffset.data()+fiberOffset.shape(0));
+                set.fiberXyz.assign(fiberXyz.data(),fiberXyz.data()+fiberXyz.shape(0)*3);
+                set.inner.assign(inner.data(),inner.data()+inner.shape(0));
+                set.outer.assign(outer.data(),outer.data()+outer.shape(0));
+                set.anchorInner.assign(anchorInner.data(),anchorInner.data()+anchorInner.shape(0)*3);
+                set.anchorOuter.assign(anchorOuter.data(),anchorOuter.data()+anchorOuter.shape(0)*3);
+                std::variant<vc::geometry::FiberTokenPools,vc::geometry::FiberTokenCrops> features;
+                if(masks){
+                    vc::geometry::FiberTokenPools pools;pools.window=window;pools.reach=reach;
+                    using Kind=vc::geometry::FiberTokenMask::Kind;
+                    for(const auto& [kind,sigma,t]:*masks){
+                        const Kind k=kind=="inner"?Kind::Inner:kind=="outer"?Kind::Outer:kind=="connector"?Kind::Connector:
+                                     kind=="connector_point"?Kind::ConnectorPoint:
+                                     throw std::invalid_argument("mask kind must be inner, outer, connector or connector_point");
+                        pools.masks.push_back({k,sigma,t});
+                    }
+                    features=std::move(pools);
+                }else features=vc::geometry::FiberTokenCrops{*crop,sigmaTokens};
+                vc::geometry::FiberCrossingStreamOptions options;
+                options.levelScale=levelScale;options.levelOffset=levelOffset;options.workers=workers;
+                options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;options.cudaDevice=cudaDevice;
+                std::vector<int64_t> streamed(crossings.data(),crossings.data()+crossings.shape(0));
+                nb::gil_scoped_release release;
+                new(self) Stream(embedding,std::move(set),std::move(streamed),std::move(features),options);
+            },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
+              "crossings"_a,"level_scale"_a,"level_offset"_a,"masks"_a=nb::none(),"window"_a=32,"reach"_a=4.,
+              "crop"_a=nb::none(),"sigma_tokens"_a=1.,"workers"_a=24,"reader_threads"_a=8,"slab_chunk_rows"_a=8,"cuda_device"_a=-1,
+              "masks: (kind, sigma in tokens, t) with kind inner, outer, connector or connector_point (at fraction t "
+              "from the inner to the outer anchor); or crop (tokens per side) and sigma_tokens. cuda_device: pool on "
+              "that GPU (a CUDA build), -1 on the CPU.")
+            .def("next_pools",[](Stream& self,Out64 crossing,OutF pools){
+                nb::gil_scoped_release release;
+                return self.nextPools({crossing.data(),crossing.shape(0)},{pools.data(),pools.size()});
+            },"crossing"_a,"pools"_a,"Fills the next crossings' indices and pooled vectors (crossings x masks x channels); "
+              "returns their count, 0 at the end.")
+            .def("next_crops",[](Stream& self,Out64 crossing,OutI8 tokens,OutF scale,OutF geometry){
+                nb::gil_scoped_release release;
+                return self.nextCrops({crossing.data(),crossing.shape(0)},{tokens.data(),tokens.size()},
+                                      {scale.data(),scale.size()},{geometry.data(),geometry.size()});
+            },"crossing"_a,"tokens"_a,"scale"_a,"geometry"_a,"Fills the next crossings' indices, token crops "
+              "(crossings x crop^3 x channels), scales and geometry (crossings x crop^3 x 6); returns their count, 0 at the end.")
+            .def_prop_ro("channels",&Stream::channels)
+            .def("__len__",&Stream::size)
+            .def_prop_ro("remaining",&Stream::remaining)
+            .def_prop_ro("device_seconds",&Stream::deviceSeconds,"With cuda_device: seconds so far of the producer "
+                         "for bricks (slab reads, copies) and for batch geometry, of the device (uploads, kernels, "
+                         "downloads), and of the device waiting for the producer.");
+    }
     using Seam=vc::geometry::WindingSeam;
     module.def("pack_winding_geometry",[](WindingI64 offsets,WindingXYZ xyz,WindingXYZ axis,
                                          double angle,int handedness,int64_t firstOwner,size_t workers){
@@ -218,7 +256,8 @@ void bindFiberWinding(nb::module_& module){
             std::optional<WindingF64> crossingAlternative,
             double scale,double offset,double parallelWeight,double perpendicularWeight,
             double dotWeightPower,bool dampByWindingDistance,double signWeight,bool enclosures,bool eventTargets,
-            size_t constraintBatch,size_t readBatch,size_t workers){
+            std::array<double,4> calibration,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
+            size_t constraintBatch,size_t readBatch,size_t workers,bool progress){
             if(normalA.shape(1)!=3||normalB.shape(1)!=3||connector.shape(1)!=3)
                 throw std::invalid_argument("winding graph normals require XYZ triples");
             vc::geometry::FiberWindingGraphInput input{
@@ -242,6 +281,27 @@ void bindFiberWinding(nb::module_& module){
             options.signWeight=signWeight;options.enclosures=enclosures;
             options.constraintBatch=constraintBatch;options.readBatch=readBatch;options.workers=workers;
             options.eventTargets=eventTargets;
+            options.calibrationVOutside={calibration[0],calibration[1]};options.calibrationHOutside={calibration[2],calibration[3]};
+            if(!(fartherApartFactor>0)||fartherApartFactor>1)throw std::invalid_argument("farther_apart_factor must be in (0, 1]");
+            if(fartherApartFactor<1&&!(signWeight>0))throw std::invalid_argument("farther_apart_factor needs a sign weight");
+            options.fartherApartFactor=fartherApartFactor;
+            if(stepCostWeights){
+                auto table=std::make_shared<vc::geometry::WindingStepCostTable>();
+                table->binWidth=stepCostBinWidth;table->bins=stepCostBins;table->stepMin=stepCostMin;table->steps=stepCostSteps;
+                table->weights.assign(stepCostWeights->data(),stepCostWeights->data()+stepCostWeights->shape(0));
+                if(!(table->binWidth>0)||table->bins<=0||table->steps<=0||table->weights.size()!=size_t(2*table->bins*table->steps))
+                    throw std::invalid_argument("inconsistent step cost table");
+                options.stepCosts=std::move(table);
+            }
+            // One line a minute, and the last batch.
+            std::mutex gate;const auto started=std::chrono::steady_clock::now();auto next=started+std::chrono::seconds(60);
+            if(progress)options.progress=[&](size_t rows,size_t total){
+                std::lock_guard lock(gate);const auto now=std::chrono::steady_clock::now();
+                if(now<next&&rows<total)return;
+                next=now+std::chrono::seconds(60);
+                std::clog<<"{\"stage\":\"winding_graph_constraints\",\"rows\":"<<rows<<",\"of\":"<<total
+                         <<",\"seconds\":"<<std::chrono::duration<double>(now-started).count()<<"}\n"<<std::flush;
+            };
             vc::geometry::FiberWindingL1Columns output;
             {nb::gil_scoped_release release;output=vc::geometry::prepareFiberWindingGraph(self.geometry,input,options);}
             nb::dict result;
@@ -288,7 +348,69 @@ void bindFiberWinding(nb::module_& module){
           "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),
           "lasagna_winding_scale"_a=1.,"perpendicular_offset"_a=.5,"parallel_weight"_a=1.,"perpendicular_weight"_a=1.,
           "dot_weight_power"_a=0.,"damp_by_winding_distance"_a=false,"sign_weight"_a=0.,
-          "enclosures"_a=false,"event_targets"_a=false,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32);
+          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)
+        .def("surface_winding_arcs",[](const PyPackedWindingGeometry& self,WindingI64 rows,WindingI64 columns,
+            nb::ndarray<const float,nb::ndim<1>,nb::c_contig,nb::device::cpu> points,
+            nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> valid,
+            WindingI64 fiber,WindingI64 surface,WindingF64 arc,WindingF64 column,WindingF64 row,WindingXYZ hit,
+            WindingI64 side,WindingF64 distance,
+            WindingI64 first,WindingI64 second,WindingF64 firstColumn,WindingF64 firstRow,
+            WindingF64 secondColumn,WindingF64 secondRow,WindingXYZ point,WindingI64 family,
+            int64_t surfaceNode,double contactWeight,double overlapWeight,double verticalOffset,bool damp){
+            // Surfaces as one packed grid column: surface s has rows[s] x columns[s] vertices.
+            const size_t surfaces=rows.shape(0),contacts=fiber.shape(0),overlaps=first.shape(0);
+            if(columns.shape(0)!=surfaces)throw std::invalid_argument("surface rows and columns differ in length");
+            for(const size_t n:{surface.shape(0),arc.shape(0),column.shape(0),row.shape(0),hit.shape(0),side.shape(0),distance.shape(0)})
+                if(n!=contacts)throw std::invalid_argument("surface contact columns differ in length");
+            for(const size_t n:{second.shape(0),firstColumn.shape(0),firstRow.shape(0),secondColumn.shape(0),secondRow.shape(0),point.shape(0)})
+                if(n!=overlaps)throw std::invalid_argument("surface overlap columns differ in length");
+            if(hit.shape(1)!=3||point.shape(1)!=3)throw std::invalid_argument("expected XYZ columns");
+            auto values=std::make_unique<vc::geometry::SurfaceArcs>();
+            int64_t validVertices=0,reachedVertices=0;
+            {nb::gil_scoped_release release;
+                std::vector<vc::geometry::SurfaceTurns> turns(surfaces);
+                size_t vertex=0;
+                for(size_t s=0;s<surfaces;++s){
+                    const auto count=size_t(rows.data()[s]*columns.data()[s]);
+                    if(vertex+count>valid.shape(0)||3*(vertex+count)>points.shape(0))
+                        throw std::invalid_argument("surface grids are shorter than their rows and columns state");
+                    turns[s]=vc::geometry::surfaceGridTurns(rows.data()[s],columns.data()[s],
+                        std::span(points.data()+3*vertex,3*count),std::span(valid.data()+vertex,count),self.geometry.seam());
+                    vertex+=count;
+                }
+                if(vertex!=valid.shape(0)||3*vertex!=points.shape(0))
+                    throw std::invalid_argument("surface grids are longer than their rows and columns state");
+                std::vector<vc::geometry::SurfaceContact> contactRows(contacts);
+                for(size_t i=0;i<contacts;++i)
+                    contactRows[i]={fiber.data()[i],surface.data()[i],arc.data()[i],column.data()[i],row.data()[i],
+                                    windingPoint(hit,i),int(side.data()[i]),distance.data()[i]};
+                std::vector<vc::geometry::SurfaceOverlapPoint> overlapRows(overlaps);
+                for(size_t i=0;i<overlaps;++i)
+                    overlapRows[i]={first.data()[i],second.data()[i],firstColumn.data()[i],firstRow.data()[i],
+                                    secondColumn.data()[i],secondRow.data()[i],windingPoint(point,i)};
+                vc::geometry::SurfaceContactOptions options;
+                options.verticalOffset=verticalOffset;options.weight=contactWeight;options.dampByWindingDistance=damp;
+                *values=vc::geometry::surfaceWindingArcs(self.geometry,turns,contactRows,overlapRows,surfaceNode,
+                                                         windingSpan(family),options,overlapWeight);
+                for(const auto& t:turns){validVertices+=t.validVertices;reachedVertices+=t.reachedVertices;}
+            }
+            auto* raw=values.get();auto owner=windingOwner(values);nb::dict result;
+            result["a"]=windingColumn(raw->a,owner);result["b"]=windingColumn(raw->b,owner);
+            result["target"]=windingColumn(raw->target,owner);result["weight"]=windingColumn(raw->weight,owner);
+            result["pair_fiber"]=windingColumn(raw->pairFiber,owner);result["pair_surface"]=windingColumn(raw->pairSurface,owner);
+            result["pair_samples"]=windingColumn(raw->pairSamples,owner);result["pair_target"]=windingColumn(raw->pairTarget,owner);
+            nb::dict counts;
+            counts["contacts"]=raw->contacts;counts["contacts_without_turn"]=raw->contactsWithoutTurn;counts["pairs"]=raw->pairs;
+            counts["overlap_points"]=raw->overlapPoints;counts["overlap_points_without_turn"]=raw->overlapPointsWithoutTurn;
+            counts["overlap_pairs"]=raw->overlapPairs;counts["overlap_pairs_disagreeing"]=raw->overlapPairsDisagreeing;
+            counts["valid_vertices"]=validVertices;counts["reached_vertices"]=reachedVertices;
+            result["counts"]=counts;
+            return result;
+        },"rows"_a,"columns"_a,"points"_a,"valid"_a,"fiber"_a,"surface"_a,"arc"_a,"column"_a,"row"_a,"hit"_a,"side"_a,
+          "distance"_a,"first"_a,"second"_a,"first_column"_a,"first_row"_a,"second_column"_a,"second_row"_a,"point"_a,"family"_a,
+          "surface_node"_a,"contact_weight"_a=1.,"overlap_weight"_a=1.,"vertical_offset"_a=.5,"damp_by_winding_distance"_a=false,
+          "Arcs from fibers to surfaces (nodes surface_node + index) and between overlapping surfaces "
+          "(geometry/SurfaceWinding.hpp); surfaces are packed grids, rows[s] x columns[s] vertices each.");
     module.def("fiber_crossing_use",[](nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> findings,
                                        WindingF64 alternative,WindingF64 dot,WindingI64 signProduct,int unsignedDrop){
         const size_t n=findings.shape(0);

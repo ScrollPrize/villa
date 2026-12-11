@@ -161,11 +161,12 @@ library states those exactly as the automatic pipeline does
 - **normals** (`ScaffoldNormals.hpp`). Each fiber gets a strip normal from its
   own geometry (`solveFiberStripNormals`), which is an axis without a sign.
   One convention holds for every signed normal, here and in the whole-volume
-  pipeline: it points outward, away from the umbilicus. The winding relations
-  order two fibers by the direction the winding falls in, which is the
-  outward one where the scroll's winding falls outward (handedness -1) and
-  the inward one otherwise; `scaffoldFallingWindingSign` is that single
-  conversion. A fiber whose geometry carries no normal (fewer than three
+  pipeline (the stored `normal_sign`): it points inward, toward the umbilicus.
+  One convention holds for the winding number, the fiber map's: it rises
+  outward, in every scroll. The winding relations order two fibers by the
+  direction the winding falls in, which is therefore the signed normal itself.
+  The handedness has no part in this: it states only which way around the
+  umbilicus the winding rises along a sheet. A fiber whose geometry carries no normal (fewer than three
   distinct points) fails the run: a solve has a normal for every fiber.
   The annotation fixes the normal where it states one, as an **axis**: the
   annotator approves the cross-section they see and cannot know which of its
@@ -184,11 +185,9 @@ library states those exactly as the automatic pipeline does
   an approval nothing says how far it reaches.
   Between held nodes the strip solve runs as everywhere else, and it faces the
   held nodes by continuity along the fiber, so a fiber has one facing. That
-  facing is resolved like any other fiber's: by an adjacent link, whose two
-  anchors give the direction of falling winding (the V fiber lies one winding
-  below the H fiber) and with it the outward normal of both fibers; by the
-  neighbour normals; or by the sign solve. A link that lands on a held node
-  keeps the annotated axis and only says which way it faces.
+  facing is resolved like any other fiber's: by the neighbour normals (the
+  volume's signed normals), or by the sign solve. No link states a facing: a
+  link, adjacent or not, is a relation between windings only.
   A stretch or normal point that no longer matches its line points (the line
   moved) is not used. The run counts those
   (`normal_approvals_stale`) and the dock's summary names them: approve the
@@ -217,8 +216,7 @@ library states those exactly as the automatic pipeline does
   each connector comes from a Lasagna normal volume's `grad_mag` density
   through a sampler the caller supplies; without one every relation keeps a
   NaN separation, which asserts no arc but still witnesses an enclosure.
-- **signs**. The fibers neither an adjacent link nor the neighbour normals
-  faced are decided by the perpendicular crossings, with the native sign solve
+- **signs**. The fibers the neighbour normals did not face are decided by the perpendicular crossings, with the native sign solve
   (`vc/fiber_tracer/FiberNormalSign.hpp`, `irls` or `ceres`), from the radial
   prior of each fiber's own normals. A faced fiber's sign is held. An approved
   or manual normal fixes an axis and never a sign. The run records how many signs each source
@@ -284,16 +282,15 @@ fiber (strip solve, sign stage). A scaffold fiber lies among those fibers, so
 its normal can be read off them instead of being solved from its own geometry
 and signed by the scaffold's few crossings:
 
-1. The full-volume extraction writes its solved normals at a regular arc
-   spacing (`strip_samples_output`, vesuvius `docs/fiber_workflows.md`).
-2. `vc_fiber_constraints` with `signed_strip_samples_output` multiplies every
-   sample by its fiber's sign of a sign store's normal-sign run (`strip_samples`,
-   `sign_store`, optional `sign_run`) and writes the signed samples with a
-   statement next to them (`<output>.json`: `coordinate_space`, `volume_uuid` -
-   the volume the points are voxels of, as the scaffold store names it - the
-   sign store and run, the counts).
-3. A run with `normals.source: neighbours` opens that file
-   (`openScaffoldNeighbourSource`) and asks the field every 16 voxels along
+1. The full-volume extraction stores its solved normals at a regular arc
+   spacing as its run's strip samples (`strip_samples`, vesuvius
+   `docs/fiber_workflows.md`); the sign stage's store references it.
+2. A sign store and its normal-sign run state each fiber's sign; the reader
+   (`vc/fiber_tracer/FiberStripStore.hpp`, `readSignedStripField`) multiplies
+   every sample by it and takes the frame (`coordinate_space`, the volume the
+   points are voxels of) from the extraction.
+3. A run with `normals.source: neighbours` opens that store
+   (`makeScaffoldNeighbourSource` over the signed samples) and asks the field every 16 voxels along
    each fiber's annotated line (`FiberNeighbourField::infer`, the full-volume
    pipeline's own fiber frame: crossing scales 128 / 32 / 128, parallel scales
    192 / 192 / 64, radius 384; a parallel contact is measured in the frame of
@@ -319,8 +316,7 @@ and signed by the scaffold's few crossings:
    prediction.
 
 Annotated normals still hold the nodes they fix, and those nodes' signed
-targets still vote on the fiber's facing. A fiber no adjacent link faces
-whose chain nodes got a target on at least a quarter of its length is faced by
+targets still vote on the fiber's facing. A fiber whose chain nodes got a target on at least a quarter of its length is faced by
 the field (`ScaffoldSignSource::Neighbours`) and held in the sign solve like an
 anchored one; a fiber the field does not cover is left to the crossings. The
 field must be in the run's frame: a run in another volume or at another scale
@@ -533,12 +529,12 @@ vc_scaffold_solve config.json
 | `weights.reviewed` | `10` | weight of a separation a reviewer stated |
 | `weights.crossing_confidence` | `true` | scale a crossing's perpendicular, parallel and sign weight by the sign stage's term, dot² × min(1, 1/d²) |
 | `constraints.crossing_filter` | `true` | follow every perpendicular crossing through its two fibers' normal surfaces and apply the shared crossing rule (vc_object_store `geometry/FiberCrossingFilter.hpp`, the one the traced volume's sign and winding stages use): the sign solve drops crossings with nothing left or mixed relations, the constraints drop crossings with nothing left and those that disagree under the solved signs but have an agreeing crossing in the same encounter |
+| `constraints.distance_override` | — | a JSON file `{"crossing": [...], "distance": [...]}`: separations in turns that replace the measured ones of the crossings it names by identity, e.g. a classifier's. The same input as the traced volume's `distance_override`; which fiber lies outside still comes from the normals. The summary's `measured.distance_overrides` counts the crossings replaced |
 | `winding.manifest` | — | the Lasagna normal dataset the separations are measured on; opened when the first separation has to be measured, so a run whose crossings are all cached does not open it |
 | `normals.twist_weight`, `.lateral_weight`, `.smoothing_sigma`, `.resample_spacing` | `300`, `1`, `64`, `64` | the strip solve, at the whole-volume pipeline's settings |
 | `normals.manual_display_normals`, `.approved_pieces` | `true` | which annotated normals are held as axes |
-| `normals.adjacent_links` | `true` | whether adjacent links fix a fiber's facing |
 | `normals.source` | `neighbours` | `geometry` (variant A), `fused` (variant B) or `neighbours` |
-| `neighbours.samples` | `<store>.neighbour_normals.vcstrip` | the signed strip samples a `neighbours` run reads; by default the file beside the store that the dock reads too. A missing file fails the run |
+| `neighbours.sign_store`, `.sign_run` | `<store>.neighbour_signs.vcobj` | the volume's sign store a `neighbours` run reads its signed strip normals from (`sign_run` selects one of several runs); by default the store (or a link to it) beside the scaffold store that the dock reads too. A missing store fails the run |
 | `neighbours.weight`, `.sigma`, `.minimum_coverage` | `300`, `32`, `0.25` | the signed target's weight, its arc sigma, and the share of a fiber the field must cover to face it |
 | `normals.axis_weight`, `.presence_floor`, `.presence_full` | `100`, `0`, `128` | the fused axis term and its presence mapping |
 | `prediction.manifest` | — | the fiber-inference dataset a fused run reads |
@@ -554,6 +550,8 @@ vc_scaffold_solve config.json
 | `output`, `windings_output` | — | JSON summary / per-fiber windings |
 | `approvals` | `true` | `false` solves as if nothing had been approved, marked broken or reviewed |
 | `constraints_output` | — | the relations the solve was asked to satisfy, as columns: the two fibers (indices into `ids`), their arcs, kind, step, weight, measured separation, the point of each fiber there |
+| `crossings_output` | — | every measured crossing as measured, before any calibration: event index, identity (`crossing`), the two fibers, arcs and anchor points, separation, signed order (`sign`, +1: fiber a inside), transport, whether the crossing filter took it out; every constraint of the solve; and each fiber's resampled line with its arc lengths. What a separation calibration is fitted on and what `fiber_winding_labels --scaffold-crossings` turns into a classifier's input |
+| `strips_output` (`directory`, `width_vx` 24, `step_vx` 16, `normal_length_vx` 160, `normal_spacing_vx` 64, `tifxyz` false) | — | every fiber as its own OBJ (`<family>_w<winding>_<uuid>.obj`): a thin strip lying in the sheet, the signed (inward) normal as vertex normal and as the side the faces front; beside it `<...>_normals.obj`, the same normals as spikes standing on the fiber. The strip has texture coordinates and names `<...>.jpg` as its texture (`<...>.mtl`); `tifxyz: true` also writes it as a tifxyz surface `<...>.tifxyz`, which `vc_render_tifxyz` renders into that texture |
 | `crossing_planes.output` (with `sigma_vx`, `spacing_vx`, `direction_scale_vx`, `iterations`, `tolerance_vx`) | — | every crossing of two perpendicular fibers located again by a plane per fiber, as columns in the order of `constraints_output`: arcs, points, plane normals, sheet normal, gap, plane angle, residuals |
 | `uv_layout` | `false` | with `persist_run`: the saved run also states its UV layout (the fibers' lines as position rows of the final layer, the windings' widths as width rows), solved at the Fiber Map's options (`scaffoldUvLayoutOptions`). The Fiber Map draws a run that has one on it; the solver dock's "UV layout" box does the same |
 | `uv` | — | lay the largest component out on the unrolled sheet at the windings just solved (`FiberUvSolve.hpp`, `ScaffoldUv.hpp`): every fiber a segment of its own length, H along U and V along height, one width per winding. `uv.output` takes the anchors, the fibers as laid out (`line_u_vx`, `line_v_vx`), the widths and every crossing's mismatch; `scripts/plot_scaffold_uv.py` draws it |
@@ -778,9 +776,9 @@ Three docks (`FiberMapScaffoldSolve.hpp`, with the Qt-free ranking in
   geometry. The run is saved in the store, and its one-line report lands in
   the map's status line.
   *Full-volume neighbours* is the first choice of the normals combo. It
-  reads `<fiber store>.neighbour_normals.vcstrip` (and its `.json` statement)
-  from the fiber store's directory - a fixed name for now - once, and keeps
-  it for later runs until the file changes. Without the file the run is
+  reads the volume's sign store `<fiber store>.neighbour_signs.vcobj` (or a
+  link to it) from the fiber store's directory - a fixed name for now - once,
+  and keeps it for later runs until the store changes. Without it the run is
   refused and names the path it looked for.
 - **Solves.** Every run saved in the store, newest first, with its method,
   fibers, components, arcs, weighted L1, violated constraints, largest
@@ -1024,7 +1022,7 @@ dock is for.
 
 | Key | Meaning |
 |---|---|
-| `field_comparison.samples` | the volume's signed strip samples: its fibers as polylines with their signed normals |
+| `field_comparison.sign_store`, `.sign_run` | the volume's sign store: its extraction run's strip samples signed by its normal-sign run, the fibers as polylines with their signed normals |
 | `field_comparison.winding_store` | the volume's winding result store (families and solved windings); `winding_run` selects a run when it holds several |
 | `field_comparison.weights` | optional `perpendicular` / `parallel` / `sign` weights of the cross constraints (default 1 / 0 / 3), independent of the scaffold solve's own weights, so a links-only solve can be compared too |
 | `field_comparison.output` | the cross constraints as doubles, 11 per row (scaffold fiber, volume fiber, kind, target, weight, winding distance, scored, step, residual, the two arcs), and `<output>.json` with the fiber ids and the summary |

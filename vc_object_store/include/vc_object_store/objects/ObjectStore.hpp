@@ -346,6 +346,9 @@ struct ObjectSelection {
     std::string orderBy = "uuid"; // or "length_desc", UUID tie break
     std::optional<std::string> afterUuid;
     std::optional<double> afterLength; // paired with afterUuid for length_desc
+    // UUIDs in [first, before): a key range of the object index, which parallel
+    // readers split the store's objects into without listing them first.
+    std::optional<std::array<std::string, 2>> uuidRange;
     bool includeRetired = false;
     // Exact declared coordinate system (JSON volume_uuid/scale_factor).
     // Missing declarations compare as null; absent filter matches all frames.
@@ -411,6 +414,8 @@ struct PackedGeometryArray {
     std::vector<int64_t> shape{0};
     std::vector<uint64_t> offsets{0};
     std::vector<uint8_t> data;
+    // Read mapped to a volume: per object, stored coordinates -> volume voxels.
+    std::vector<VolumeAffine> toVolume;
 };
 // Conservative bounds from one snapshot. start/shape index vertices, excluding XYZ;
 // adjacent tiles/blocks share boundary vertices. Empty arrayName/start/shape means
@@ -523,6 +528,17 @@ public:
     void scanExtensionRows(const Txn&, const std::string& table,
         const std::function<bool(const ExtensionRow&)>&, std::span<const ExtensionValue> keyPrefix = {},
         const ExtensionKeyFilter& keyFilter = {}) const;
+    // The rows under each of many equality prefixes of the primary key (all of one
+    // length), prefix by prefix in the given order, each in primary-key order; the
+    // visitor gets the prefix index. One prepared statement per source serves the
+    // whole batch: use it instead of a scan per key for sparse reads.
+    void lookupExtensionRows(const Txn&, const std::string& table, std::span<const std::vector<ExtensionValue>> prefixes,
+        const std::function<bool(size_t, const ExtensionRow&)>&) const;
+    // The rows of an immutable table under an equality prefix of its key whose next
+    // key column (INTEGER) lies in one of `ranges` (inclusive), range by range, each
+    // in primary-key order: a spatial region keyed by Morton cells is a few such ranges.
+    void scanExtensionRanges(const Txn&, const std::string& table, std::span<const ExtensionValue> prefix,
+        std::span<const std::pair<int64_t, int64_t>> ranges, const std::function<bool(const ExtensionRow&)>&) const;
     void replaceExtensionRows(WriteTxn&, const std::string& table, const std::string& ownerUuid, std::span<const ExtensionRow>);
     void scanExtensionRowsAtVersion(const Txn&, const std::string& table, const ObjectVersion&,
         const std::function<bool(const ExtensionRow&)>&) const;
@@ -736,6 +752,9 @@ public:
     // exist in the selection. Selection ordering must be UUID ascending.
     std::string selectedReferenceDigest(const Txn&, const ObjectSelection&,
                                         const std::string& domain) const;
+    // The current visible references of a selection (UUID, version, owner) in UUID
+    // order: an object listing that reads no record fields and no metadata.
+    std::vector<ObjectVersion> selectObjectReferences(const Txn&, const ObjectSelection&) const;
 
     // One packed buffer, caller revision order (including duplicates).
     // Dtype and trailing dimensions must match. All chunks remain verified.

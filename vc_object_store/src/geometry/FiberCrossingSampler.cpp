@@ -23,12 +23,6 @@ struct FiberCrossingSampler::Impl {
     std::size_t workers = 1;
     vcr::zarr::OpenedArray tokens, scales;
     std::optional<vcr::zarr::OpenedArray> dense;
-
-    // Level-0 XYZ -> level voxel XYZ.
-    std::array<double, 3> level(const double* xyz) const
-    {
-        return {(xyz[0] - o) / s, (xyz[1] - o) / s, (xyz[2] - o) / s};
-    }
 };
 
 FiberCrossingSampler::FiberCrossingSampler(const std::string& embedding, FiberCrossingSet set, double levelScale,
@@ -91,67 +85,19 @@ TokenCropBatch FiberCrossingSampler::tokenCrops(std::span<const int64_t> crossin
     out.tokens.resize(crossings.size() * cells * std::size_t(channels));
     out.scale.resize(crossings.size() * cells);
     out.geometry.resize(crossings.size() * cells * 6);
-    const double sigma = sigmaTokens * P, half = (P - 1) / 2.0;
+    const Placement at{im.s, im.o};
     vc::objects::parallelFor(crossings.size(), im.workers, [&](std::size_t b) {
         const auto i = std::size_t(crossings[b]);
-        const double* A = &im.set.anchorInner[3 * i];
-        const double* B = &im.set.anchorOuter[3 * i];
-        const auto a = im.level(A), bb = im.level(B);
-        std::array<double, 3> mid{};  // level voxel XYZ
-        for (int k = 0; k < 3; ++k) mid[k] = (a[k] + bb[k]) / 2;
-        std::array<int64_t, 3> first{};  // ZYX tokens
-        for (int k = 0; k < 3; ++k)
-            first[k] = std::clamp<int64_t>(int64_t(std::floor(mid[2 - k] / P)) - crop / 2, 0, shape[k] - crop);
+        auto mid = at.level(&im.set.anchorInner[3 * i]);
+        const auto outer = at.level(&im.set.anchorOuter[3 * i]);
+        for (int k = 0; k < 3; ++k) mid[k] = (mid[k] + outer[k]) / 2;
+        const auto first = windowStart(mid, P, crop, shape);
         im.tokens.array->read_many({vcr::Index{first[0], first[1], first[2], 0}}, {vcr::Index{crop, crop, crop, channels}},
                                    {reinterpret_cast<std::uint8_t*>(out.tokens.data() + b * cells * std::size_t(channels))});
         im.scales.array->read_many_float({vcr::Index{first[0], first[1], first[2]}}, {vcr::Index{crop, crop, crop}},
                                          {reinterpret_cast<std::uint8_t*>(out.scale.data() + b * cells)},
                                          im.scales.meta.type, false);
-        // Window ZYX voxels (relative to the crop's first token).
-        const auto local = [&](const double* xyz) {
-            const auto v = im.level(xyz);
-            return Vec{v[2] - double(first[0] * P), v[1] - double(first[1] * P), v[0] - double(first[2] * P)};
-        };
-        const double size = double(crop * P), ball = size * std::sqrt(3.0) / 2 + 8;
-        const Vec centre{size / 2, size / 2, size / 2};
-        const std::array<std::vector<Segment>, 3> lines{
-            windowPolyline(im.set.fiberOffset, im.set.fiberXyz, im.set.inner[i], local, centre, ball),
-            windowPolyline(im.set.fiberOffset, im.set.fiberXyz, im.set.outer[i], local, centre, ball),
-            std::vector<Segment>{{local(A), local(B)}}};
-        // Crossing frame (window ZYX): z along the connector, x along the inner fiber at its anchor.
-        const Vec la = local(A), lb = local(B);
-        Vec ez{lb[0] - la[0], lb[1] - la[1], lb[2] - la[2]};
-        const double nz = std::sqrt(ez[0] * ez[0] + ez[1] * ez[1] + ez[2] * ez[2]);
-        if (!(nz > 1e-9)) throw std::runtime_error("crossing " + std::to_string(i) + ": anchors coincide");
-        for (auto& v : ez) v /= nz;
-        const Segment* nearest = nullptr;
-        double best = std::numeric_limits<double>::infinity();
-        for (const auto& seg : lines[0])
-            if (const double d2 = distance2(la, seg); d2 < best) {best = d2; nearest = &seg;}
-        if (!nearest) throw std::runtime_error("crossing " + std::to_string(i) + ": inner fiber outside its crop");
-        Vec ex{nearest->b[0] - nearest->a[0], nearest->b[1] - nearest->a[1], nearest->b[2] - nearest->a[2]};
-        const double along = ex[0] * ez[0] + ex[1] * ez[1] + ex[2] * ez[2];
-        for (int k = 0; k < 3; ++k) ex[k] -= along * ez[k];
-        const double nx = std::sqrt(ex[0] * ex[0] + ex[1] * ex[1] + ex[2] * ex[2]);
-        if (!(nx > 1e-9)) throw std::runtime_error("crossing " + std::to_string(i) + ": inner fiber along the connector");
-        for (auto& v : ex) v /= nx;
-        const Vec ey{ez[1] * ex[2] - ez[2] * ex[1], ez[2] * ex[0] - ez[0] * ex[2], ez[0] * ex[1] - ez[1] * ex[0]};
-        const Vec m{(la[0] + lb[0]) / 2, (la[1] + lb[1]) / 2, (la[2] + lb[2]) / 2};
-        float* g = out.geometry.data() + b * cells * 6;
-        for (int64_t z = 0; z < crop; ++z)
-            for (int64_t y = 0; y < crop; ++y)
-                for (int64_t x = 0; x < crop; ++x, g += 6) {
-                    const Vec p{z * P + half, y * P + half, x * P + half};
-                    for (int l = 0; l < 3; ++l) {
-                        double d2 = std::numeric_limits<double>::infinity();
-                        for (const auto& seg : lines[l]) d2 = std::min(d2, distance2(p, seg));
-                        g[l] = float(std::exp(-d2 / (2 * sigma * sigma)));
-                    }
-                    const Vec r{p[0] - m[0], p[1] - m[1], p[2] - m[2]};
-                    g[3] = float((r[0] * ex[0] + r[1] * ex[1] + r[2] * ex[2]) / P);
-                    g[4] = float((r[0] * ey[0] + r[1] * ey[1] + r[2] * ey[2]) / P);
-                    g[5] = float((r[0] * ez[0] + r[1] * ez[1] + r[2] * ez[2]) / P);
-                }
+        cropGeometry(im.set, i, first, crop, P, sigmaTokens, at, out.geometry.data() + b * cells * 6);
     });
     return out;
 }
@@ -171,7 +117,8 @@ DenseRayBatch FiberCrossingSampler::denseRays(std::span<const int64_t> crossings
     out.values.resize(crossings.size() * std::size_t(samples * channels));
     vc::objects::parallelFor(crossings.size(), im.workers, [&](std::size_t b) {
         const auto i = std::size_t(crossings[b]);
-        const auto a = im.level(&im.set.anchorInner[3 * i]), bb = im.level(&im.set.anchorOuter[3 * i]);
+        const Placement at{im.s, im.o};
+        const auto a = at.level(&im.set.anchorInner[3 * i]), bb = at.level(&im.set.anchorOuter[3 * i]);
         std::vector<int64_t> coords(std::size_t(samples * channels * 4));
         for (int64_t k = 0; k < samples; ++k) {
             const double t = from + (to - from) * double(k) / double(samples - 1);

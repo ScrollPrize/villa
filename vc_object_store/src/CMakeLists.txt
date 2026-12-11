@@ -38,8 +38,6 @@ endif()
 
 if(VC_OBJECT_STORE_WITH_CUDA)
     # The CUDA solve of the local winding field (geometry/WindingField.hpp).
-    enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
     add_library(vc_winding_field_cuda STATIC geometry/WindingFieldCuda.cu geometry/WindingFieldSelect.cu)
     set_target_properties(vc_winding_field_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
     target_include_directories(vc_winding_field_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include")
@@ -87,6 +85,7 @@ add_library(vc_objects ${_vc_store_library_type}
     imports/FiberImportExtension.cpp
     imports/FiberConstraintGraph.cpp
     imports/FiberGraphSolveExtension.cpp
+    imports/FiberStripSamples.cpp
     imports/FiberConstraintApprovalExtension.cpp
     imports/FiberScaffoldCacheExtension.cpp
     imports/FiberContent.cpp
@@ -206,11 +205,16 @@ endif()
 # The detectors. Only TrackCrossings.cpp uses OpenMP, so the rest is compiled
 # once, and each copy of vc_object_links below is built from these objects.
 add_library(vc_object_links_objects OBJECT
-    CtSheetNormal.cpp geometry/FiberTokenPooling.cpp geometry/FiberCrossingSampler.cpp
+    CtSheetNormal.cpp geometry/FiberCrossingStream.cpp geometry/FiberCrossingSampler.cpp
     linking/LinkCandidates.cpp linking/SurfaceOverlap.cpp linking/FiberSurface.cpp
     linking/TrackTrack.cpp linking/StoredGeometry.cpp linking/LineSurface.cpp
     linking/TrackSurface.cpp linking/PointCollectionSurface.cpp linking/LinkObjects.cpp)
 target_include_directories(vc_object_links_objects PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+if(VC_OBJECT_STORE_WITH_CUDA)
+    target_sources(vc_object_links_objects PRIVATE geometry/FiberCrossingPools.cu)
+    target_compile_definitions(vc_object_links_objects PRIVATE VC_OBJECT_STORE_HAS_CUDA=1)
+    set_target_properties(vc_object_links_objects PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+endif()
 target_link_libraries(vc_object_links_objects PRIVATE vc_objects vc_object_formats vc_resident_geometry vc_reader::reader opencv_core nlohmann_json::nlohmann_json)
 # vc_track_crossings<suffix> and vc_object_links<suffix>, with or without OpenMP.
 function(vc_object_store_detectors suffix use_openmp)
@@ -222,6 +226,9 @@ function(vc_object_store_detectors suffix use_openmp)
     target_compile_features(vc_track_crossings${suffix} PUBLIC cxx_std_20)
     add_library(vc_object_links${suffix} STATIC $<TARGET_OBJECTS:vc_object_links_objects>)
     target_link_libraries(vc_object_links${suffix} PUBLIC vc_objects PRIVATE vc_track_crossings${suffix} vc_object_formats vc_resident_geometry vc_reader::reader opencv_core nlohmann_json::nlohmann_json)
+    if(VC_OBJECT_STORE_WITH_CUDA)
+        target_link_libraries(vc_object_links${suffix} PRIVATE CUDA::cudart)
+    endif()
 endfunction()
 # The copy the native tools, the server and the installed package use.
 vc_object_store_detectors("" ${VC_OBJECT_STORE_DETECTORS_OPENMP})

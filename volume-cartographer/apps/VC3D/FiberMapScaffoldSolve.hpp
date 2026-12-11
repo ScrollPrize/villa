@@ -200,18 +200,6 @@ public:
     using AxisSamplerResolver = std::function<AxisSamplerOpener()>;
     void setAxisSampler(AxisSamplerResolver);
 
-    // The signed strip samples a neighbours run reads: a file of this name
-    // next to the fiber store (`vc_fiber_constraints`,
-    // `signed_strip_samples_output`). Fixed for now; the run is refused when
-    // the file is missing.
-    // The opened file, kept between runs and re-read when it changed.
-    struct NeighbourNormals {
-        std::mutex mutex;
-        std::filesystem::path path;
-        std::filesystem::file_time_type written{};
-        vc::fiber_graph::ScaffoldNeighbourSource source;
-    };
-
     // What earlier runs read from the fiber store, kept for the next one: the
     // fibers (a version is read once) and the derived rows (read once, then
     // added to by what each run computes and saves). For one store; another
@@ -299,7 +287,6 @@ private:
     QFutureWatcher<void>* _watcher = nullptr;
     WindingSamplerResolver _windingSampler;
     AxisSamplerResolver _axisSampler;
-    std::shared_ptr<NeighbourNormals> _neighbours;
     std::shared_ptr<KeptReads> _kept;
 };
 

@@ -123,18 +123,3 @@ TEST_CASE("inferred normals become signed chain targets")
     CHECK(targets.front().signedWeight == doctest::Approx(300.));
     CHECK(targets.back().signedWeight == 0.);
 }
-
-TEST_CASE("a strip samples file keeps its fibers and leaves out the empty ones")
-{
-    const auto path = std::filesystem::temp_directory_path() / "vc_test_strip_samples.bin";
-    const std::vector<FiberStripUuid> ids{FiberStripUuid{1}, FiberStripUuid{2}, FiberStripUuid{3}};
-    const std::vector<std::vector<FiberStripSample>> samples{straight(0., 0., {0., 0., 1.}, 32.), {}, straight(8., 0., {0., 1., 0.}, 16.)};
-    writeFiberStripSampleFile(path, ids, samples);
-    const auto file = readFiberStripSampleFile(path);
-    std::filesystem::remove(path);
-    REQUIRE(file.ids.size() == 2);
-    CHECK(file.ids[1] == ids[2]);
-    CHECK(file.samples[0].size() == 3);
-    CHECK(file.samples[1][1].point[0] == 16.);
-    CHECK(file.samples[1][0].normal[1] == 1.);
-}

@@ -24,6 +24,7 @@
 #include "vc/fiber_tracer/FiberNormalSign.hpp"
 #include "vc/fiber_tracer/FiberRibbonCrossings.hpp"
 #include "vc/fiber_tracer/FiberTraceConstraints.hpp"
+#include "vc_object_store/geometry/FiberWindingGraph.hpp"
 #include "vc_object_store/objects/FiberConstraintApprovalExtension.hpp"
 
 #include <cstdint>
@@ -31,6 +32,8 @@
 #include <optional>
 #include <limits>
 #include <span>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vc::fiber_graph {
@@ -166,8 +169,8 @@ struct ScaffoldSignOptions {
 struct ScaffoldSignResult {
     // Crossings the shared crossing rule left out of the sign solve.
     std::int64_t crossingFiltered = 0;
-    // Per fiber: the multiplier that turns its gauge normal into the outward
-    // one, as the winding assembly's `normalSign` column.
+    // Per fiber: the multiplier that turns its gauge normal into the inward
+    // one, the winding assembly's `normalSign` column.
     std::vector<std::int64_t> sign;
     // Per fiber: what decided that sign.
     std::vector<ScaffoldSignSource> source;
@@ -241,6 +244,14 @@ enum class ScaffoldSeparationMode {
 };
 
 struct ScaffoldMeasuredOptions {
+    // Experiment: the learned cost of a perpendicular crossing's steps
+    // (vc_object_store geometry/FiberWindingGraph.hpp), stated with all its
+    // terms under either separation mode. A reviewed crossing does not use it.
+    std::shared_ptr<const geometry::WindingStepCostTable> stepCosts;
+    // Experiment: scale and offset of the measured separation per class.
+    geometry::WindingDistanceCalibration calibrationVOutside, calibrationHOutside;
+    // Experiment: WindingConstraintOptions::fartherApartFactor; under Split only.
+    double fartherApartFactor = 1.0;
     ScaffoldSeparationMode separations = ScaffoldSeparationMode::Split;
     // Per-type weights, the names the automatic winding stage uses. A zero
     // weight omits that type's arcs; enclosures are derived from the signed
@@ -349,6 +360,30 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
                                                            const ScaffoldMeasuredOptions&, ScaffoldMeasuredReport&,
                                                            std::span<const ScaffoldNeighbour> stated = {},
                                                            std::vector<ScaffoldCrossing>* crossings = nullptr);
+
+// What one crossing states before any calibration, for a readout that fits
+// one: whether it states a relation at all, whether the crossing rule took it
+// out, the signed order of its two fibers (a -> b, 0 when the normals state
+// none), familyB - familyA, the whole-fiber transport of the a -> b step
+// (target = anchor step + transport) and the evidence its weights carry.
+struct ScaffoldEventReadout {
+    bool states = false, filtered = false, hasTransport = false;
+    int sign = 0, familyDelta = 0;
+    std::int64_t transport = 0;
+    double evidence = 0;
+};
+std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph&, const ScaffoldGeometry&,
+                                                        std::span<const ScaffoldEvent>,
+                                                        std::span<const std::int64_t> normalSign,
+                                                        const ScaffoldMeasuredOptions&);
+
+// Replaces the measured separation (turns) of the crossings `distances` names
+// by their identity, e.g. with a classifier's distances: what the traced
+// volume's distance_override does for the rows of its constraint graph. The
+// fiber outside still comes from the normals. Returns the crossings replaced;
+// throws std::invalid_argument for a distance that is not finite and >= 0.
+std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent>,
+                                           const std::unordered_map<std::string, double>& distances);
 
 struct ScaffoldApprovalReport {
     std::int64_t rows = 0, live = 0, approved = 0;

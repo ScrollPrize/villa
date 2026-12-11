@@ -47,7 +47,7 @@ std::string scaffoldNormalInputs(const ScaffoldNormalOptions& options, const std
         s.number("presence_floor", options.presenceFloor);
         s.number("presence_full", options.presenceFull);
     }
-    if (options.neighbours.field) {
+    if (options.neighbours.enabled()) {
         const auto& n = options.neighbours;
         s.words("neighbours", n.identity);
         s.number("neighbour_weight", n.weight);

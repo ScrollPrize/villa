@@ -53,49 +53,23 @@ double radialAgreementOf(const ScaffoldGraph& graph, const ScaffoldGeometry& geo
 cv::Vec3d vectorOf(const geometry::Point& point) { return {point[0], point[1], point[2]}; }
 geometry::Point pointOf(const cv::Vec3d& value) { return {value[0], value[1], value[2]}; }
 
-// The H and V fiber of an adjacent link, or nullopt when the pair is not one
-// of each (an annotation error that fixes no normal).
-std::optional<std::pair<std::int64_t, std::int64_t>> adjacentPair(const ScaffoldGraph& graph, const ScaffoldLink& link)
-{
-    if (link.a < 0 || link.b < 0 || link.a == link.b) return std::nullopt;
-    const auto a = graph.fibers[std::size_t(link.a)].family, b = graph.fibers[std::size_t(link.b)].family;
-    if (a == ScaffoldFamily::Horizontal && b == ScaffoldFamily::Vertical) return std::pair{link.a, link.b};
-    if (a == ScaffoldFamily::Vertical && b == ScaffoldFamily::Horizontal) return std::pair{link.b, link.a};
-    return std::nullopt;
-}
-
 } // namespace
 
-ScaffoldNeighbourSource openScaffoldNeighbourSource(const std::filesystem::path& signedSamples, const double radius)
+ScaffoldNeighbourSource makeScaffoldNeighbourSource(std::vector<std::vector<fiber_tracer::FiberStripSample>> signedSamples,
+                                                    std::string identity, std::string volume, std::string coordinateSpace,
+                                                    const double radius)
 {
-    // The statement written next to the file says what it is; a strip samples
-    // file without one is unsigned as far as anyone can tell.
-    const auto statementPath = signedSamples.string() + ".json";
-    std::ifstream in(statementPath);
-    if (!in) throw std::runtime_error("neighbour normals: no statement " + statementPath);
-    const auto statement = nlohmann::json::parse(in, nullptr, false);
-    if (!statement.is_object() || statement.value("format", std::string{}) != "signed_strip_samples")
-        throw std::runtime_error("neighbour normals: " + statementPath + " does not state signed strip samples");
-    auto file = fiber_tracer::readFiberStripSampleFile(signedSamples);
-    std::vector<int> signs(file.samples.size(), 1);
+    if (volume.empty()) throw std::runtime_error("neighbour normals: the signed strips name no volume");
     ScaffoldNeighbourSource source;
-    source.coordinateSpace = statement.value("coordinate_space", std::string{});
-    source.volume = statement.value("volume_uuid", std::string{});
-    if (source.volume.empty())
-        throw std::runtime_error("neighbour normals: " + statementPath + " names no volume_uuid");
-    auto field = std::make_shared<fiber_tracer::FiberNeighbourField>(std::move(file.samples), std::move(signs), radius);
-    source.identity = "sign_run " + statement.value("sign_run", std::string{}) + " store " +
-                      statement.value("sign_store", std::string{}) + " samples " + std::to_string(field->sampleCount());
+    std::vector<int> signs(signedSamples.size(), 1);
+    auto field = std::make_shared<fiber_tracer::FiberNeighbourField>(std::move(signedSamples), std::move(signs), radius);
+    source.identity = std::move(identity);
+    source.volume = std::move(volume);
+    source.coordinateSpace = std::move(coordinateSpace);
     source.field = std::move(field);
     return source;
 }
 
-double scaffoldFallingWindingSign(const ScaffoldGraph& graph)
-{
-    if (graph.handedness != 1 && graph.handedness != -1)
-        throw std::invalid_argument("scaffold normals: the scroll's winding handedness is not stated");
-    return graph.handedness > 0 ? -1. : 1.;
-}
 
 const char* scaffoldSignSourceName(ScaffoldSignSource source)
 {
@@ -103,7 +77,6 @@ const char* scaffoldSignSourceName(ScaffoldSignSource source)
         case ScaffoldSignSource::None: return "none";
         case ScaffoldSignSource::Manual: return "manual";
         case ScaffoldSignSource::ApprovedPiece: return "approved_piece";
-        case ScaffoldSignSource::AdjacentLink: return "adjacent_link";
         case ScaffoldSignSource::Neighbours: return "neighbours";
         case ScaffoldSignSource::Crossings: return "crossings";
     }
@@ -152,8 +125,8 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
                 ScaffoldNormalAnchor anchor;
                 anchor.fiber = std::int64_t(i);
                 anchor.arc = geometry.controlArc(i, control);
-                // An axis: which of its two directions is outward is not stated.
-                anchor.outward = pointOf(*normal);
+                // An axis: which of its two directions is inward is not stated.
+                anchor.axis = pointOf(*normal);
                 anchor.source = ScaffoldSignSource::Manual;
                 anchor.control = std::int64_t(control);
                 anchor.weight = options.anchorWeight;
@@ -162,48 +135,6 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
             }
         }
     }
-    if (options.adjacentLinkAnchors) {
-        for (std::size_t index = 0; index < graph.links.size(); ++index) {
-            const auto& link = graph.links[index];
-            if (!link.adjacent) continue;
-            if (std::find(options.linkApprovalStates.begin(), options.linkApprovalStates.end(), link.approvalState) ==
-                options.linkApprovalStates.end()) {
-                ++report_.skippedLinks;
-                continue;
-            }
-            if (link.autoLink && !options.includeAutoLinks) { ++report_.skippedLinks; continue; }
-            if (!link.anchorA || !link.anchorB) { ++report_.skippedLinks; continue; }
-            const auto pair = adjacentPair(graph, link);
-            if (!pair) { ++report_.skippedLinks; continue; }
-            const auto [horizontal, vertical] = *pair;
-            const auto& anchorH = horizontal == link.a ? *link.anchorA : *link.anchorB;
-            const auto& anchorV = vertical == link.a ? *link.anchorA : *link.anchorB;
-            const auto arcH = geometry.project(std::size_t(horizontal), anchorH).arc;
-            const auto arcV = geometry.project(std::size_t(vertical), anchorV).arc;
-            const auto pointH = geometry.packed().sample(horizontal, arcH).point;
-            const auto pointV = geometry.packed().sample(vertical, arcV).point;
-            // The V fiber lies one winding below the H fiber, so the direction
-            // from the H anchor to the V anchor is the one of falling winding:
-            // outward in a scroll whose winding falls outward (handedness -1),
-            // inward otherwise. The anchor states the outward normal. Both
-            // normals point from the H anchor towards the V anchor.
-            const auto falling = fiber_tracer::displayUnit(vectorOf(pointV) - vectorOf(pointH));
-            if (!falling) { ++report_.degenerateAnchors; continue; }
-            const auto outward = *falling * scaffoldFallingWindingSign(graph);
-            for (const auto [fiber, arc] : {std::pair{horizontal, arcH}, std::pair{vertical, arcV}}) {
-                ScaffoldNormalAnchor anchor;
-                anchor.fiber = fiber;
-                anchor.arc = arc;
-                anchor.outward = pointOf(outward);
-                anchor.source = ScaffoldSignSource::AdjacentLink;
-                anchor.link = std::int64_t(index);
-                anchor.weight = options.anchorWeight;
-                anchors_.push_back(anchor);
-                ++report_.adjacentLinkAnchors;
-            }
-        }
-    }
-
     // The strip solve, per fiber, with the anchors as fixed targets on the
     // chain point nearest each anchor arc. A chain point already claimed by a
     // stronger anchor keeps it.
@@ -336,24 +267,12 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
     std::vector<char> cacheable(fibers, 1);
     for (std::size_t i = 0; i < fibers; ++i)
         if (!graph.fibers[i].version || (fused && options.predictionIdentity.empty()) ||
-            (options.neighbours.field && options.neighbours.identity.empty()))
+            (options.neighbours.enabled() && options.neighbours.identity.empty()))
             cacheable[i] = 0;
     for (const auto& anchor : anchors_) {
         const auto fiber = std::size_t(anchor.fiber);
-        if (anchor.link >= 0) {
-            const auto& link = graph.links[std::size_t(anchor.link)];
-            const auto peer = link.a == anchor.fiber ? link.b : link.a;
-            const auto peerVersion = peer >= 0 ? graph.fibers[std::size_t(peer)].version : std::nullopt;
-            if (!link.version || !peerVersion) {
-                cacheable[fiber] = 0;
-                continue;
-            }
-            anchoredBy[fiber].push_back("link " + link.uuid + "@" + std::to_string(*link.version) + " peer " +
-                                        graph.fibers[std::size_t(peer)].uuid + "@" + std::to_string(*peerVersion));
-        } else {
-            anchoredBy[fiber].push_back("control " + std::to_string(anchor.control) + " " +
-                                        scaffoldSignSourceName(anchor.source) + " axis");
-        }
+        anchoredBy[fiber].push_back("control " + std::to_string(anchor.control) + " " +
+                                    scaffoldSignSourceName(anchor.source) + " axis");
     }
     // An approval layer is not part of the fiber's version: the generation
     // whose normals a fiber is solved from is named.
@@ -382,7 +301,11 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
     // this gauge does (the side an ordinary link's V fiber lies on), so they
     // are taken as given.
     std::vector<char> neighbourCovered(fibers, 0);
-    if (const auto* field = options.neighbours.field) {
+    // Opened only when a fiber misses the cache.
+    const auto* field = options.neighbours.enabled() && std::count(cachedAhead.begin(), cachedAhead.end(), char(0)) > 0
+                            ? options.neighbours.resolve()
+                            : nullptr;
+    if (field) {
         const auto neighbourStarted = std::chrono::steady_clock::now();
         const auto& neighbour = options.neighbours;
         if (neighbour.volume != graph.volume || graph.scale != 1.)
@@ -536,33 +459,16 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
         if (arcs.empty()) continue;
         const auto at = nearestNode(arcs, anchor.arc);
         auto& target = targets[fiber][at];
-        if (anchor.source != ScaffoldSignSource::AdjacentLink) {
-            // An axis: an approved stretch's node keeps what was approved.
-            if (claimed[fiber][at]) continue;
-            claimed[fiber][at] = 2;
-            target.axis = vectorOf(anchor.outward);
-            target.weight = anchor.weight;
-            target.fixed = true;
-            target.axisOnly = true;
-            continue;
-        }
-        if (claimed[fiber][at] == 1) continue;
-        if (claimed[fiber][at] == 2) {
-            // The annotated axis stays; the link says which way it faces.
-            const double side = target.axis.dot(vectorOf(anchor.outward));
-            if (side == 0.) continue;
-            if (side < 0.) target.axis = -target.axis;
-        } else {
-            target.axis = vectorOf(anchor.outward);
-            target.weight = anchor.weight;
-            target.fixed = true;
-        }
-        target.axisOnly = false;
-        claimed[fiber][at] = 1;
-        signSources_[fiber] = ScaffoldSignSource::AdjacentLink;
+        // An axis: an approved stretch's node keeps what was approved.
+        if (claimed[fiber][at]) continue;
+        claimed[fiber][at] = 2;
+        target.axis = vectorOf(anchor.axis);
+        target.weight = anchor.weight;
+        target.fixed = true;
+        target.axisOnly = true;
     }
-    // A fiber no anchor fixed takes its facing from the neighbour normals
-    // where they cover it: the strip solve faces the fiber by the majority of
+    // A fiber takes its facing from the neighbour normals where they cover
+    // it: the strip solve faces the fiber by the majority of
     // its signed targets.
     for (std::size_t i = 0; i < fibers; ++i)
         if (signSources_[i] == ScaffoldSignSource::None && neighbourCovered[i] != 0) {
@@ -705,8 +611,8 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
                                  " fibers have no strip normal (too few distinct line points): " + names +
                                  "; fix or remove them, or leave them out of the run's scope");
     }
-    // An anchored fiber's gauge is the outward one by construction; the
-    // others are decided by the sign solve.
+    // A faced fiber's gauge is the inward one by construction; the others
+    // are decided by the sign solve.
     for (std::size_t i = 0; i < fibers; ++i) {
         if (signSources_[i] == ScaffoldSignSource::None) ++report_.unanchoredFibers;
         else ++report_.anchoredFibers;

@@ -12,9 +12,11 @@ namespace vc::geometry {
 
 // Half-surface from a piecewise-linear umbilicus toward a fixed XY ray.
 // Transport belongs to the positive-angle side; axis intersections are invalid.
-// handedness (+1/-1) is the scroll's winding direction: +1 when the winding
-// index grows with increasing atan2 around the axis, -1 when it grows the
-// other way. It is a property of the scroll and must be stated, never guessed.
+// handedness (+1/-1) is the direction the scroll is rolled in: +1 when the
+// winding index grows with increasing atan2 around the axis, -1 when it grows
+// the other way. It is a property of the scroll and must be stated, never
+// guessed. It says nothing about the direction across the sheets: there the
+// winding index rises outward, away from the axis, in every scroll.
 class WindingSeam {
 public:
     explicit WindingSeam(std::span<const Point> axis,double angle=-std::numbers::pi/2,int handedness=1)

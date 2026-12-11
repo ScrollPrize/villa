@@ -105,6 +105,12 @@ public:
         const std::optional<std::string>& volume=std::nullopt,
         const std::optional<StoreStatus>& expectedPosition=std::nullopt,std::size_t workers=32,bool profile=false,
         bool trustedImmutable=false,bool includeTails=false) const;
+    // The same for every object of `kind`, without a list of UUIDs: the workers
+    // split the object index into key ranges and read each range directly.
+    GeometryArrayColumns readAllGeometryArrayColumns(const CollectionTxn&, const std::string& kind,
+        const std::string& arrayName,const std::optional<std::string>& volume=std::nullopt,
+        const std::optional<StoreStatus>& expectedPosition=std::nullopt,std::size_t workers=32,bool profile=false,
+        bool trustedImmutable=false,bool includeTails=false) const;
     void createExtensionTable(CollectionTxn&, const ExtensionTable&);
     void replaceExtensionRows(CollectionTxn&, const std::string&, const ObjectKey&,
                               std::span<const ExtensionRow>);
@@ -117,6 +123,12 @@ public:
     void scanExtensionRows(const CollectionTxn&, const std::string&,
         const std::function<bool(const ExtensionRow&)>&, std::span<const ExtensionValue> keyPrefix = {},
         const ExtensionKeyFilter& keyFilter = {}) const;
+    // ObjectStore::lookupExtensionRows: the rows under many key prefixes in one batch.
+    void lookupExtensionRows(const CollectionTxn&, const std::string&, std::span<const std::vector<ExtensionValue>> prefixes,
+        const std::function<bool(size_t, const ExtensionRow&)>&) const;
+    // ObjectStore::scanExtensionRanges: key-range scans under an equality prefix.
+    void scanExtensionRanges(const CollectionTxn&, const std::string&, std::span<const ExtensionValue> prefix,
+        std::span<const std::pair<int64_t, int64_t>> ranges, const std::function<bool(const ExtensionRow&)>&) const;
     // Exact version references retain their meaning across overlays. No
     // substitution of a newer local owner or dependency version is allowed.
     std::optional<ObjectRevision> objectAtVersion(const CollectionTxn&, const ObjectVersion&) const;
@@ -137,6 +149,8 @@ public:
     // reserved range as permission to allocate that ID in another partition.
     std::optional<CollectionObject> objectById(const CollectionTxn&, const std::string& owner, int64_t id) const;
     void scanObjects(const CollectionTxn&, const std::function<bool(const CollectionObject&)>&, const std::optional<std::string>& kind = {}) const;
+    // ObjectStore::selectObjectReferences: a listing without record fields or metadata.
+    std::vector<ObjectVersion> selectObjectReferences(const CollectionTxn&, const ObjectSelection&) const;
     std::optional<GeometryRevision> currentGeometry(const CollectionTxn&, const ObjectKey&) const;
     std::vector<uint8_t> readGeometryArray(const CollectionTxn&, const ObjectKey&, const std::string& array) const;
     std::optional<uint64_t> artifactLength(const CollectionTxn&,const std::string& hash) const;
@@ -186,6 +200,12 @@ private:
     friend struct detail::InitialCollectionAccess;
     struct Impl;
     explicit ObjectCollection(std::unique_ptr<Impl>);
+    // The bulk geometry read over blocks of explicit UUIDs (all must be found) or
+    // of key ranges, in block order.
+    GeometryArrayColumns readGeometryArrayBlocks(const CollectionTxn&, std::span<const ObjectSelection> blocks,
+        bool explicitKeys, const std::string& arrayName, const std::optional<std::string>& kind,
+        const std::optional<std::string>& volume, const std::optional<StoreStatus>& expectedPosition, std::size_t workers,
+        bool profile, bool trustedImmutable, bool includeTails) const;
     std::unique_ptr<Impl> impl_;
 };
 // Resolve a recorded complete store position to an independently openable root

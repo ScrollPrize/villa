@@ -3,6 +3,7 @@
 // reads never wait on this index.
 #pragma once
 
+#include "vc_reader/sqlite_runtime.hpp"
 #include "vc_reader/file_ownership.hpp"
 #include "chunk_io.hpp"
 #include "http.hpp"
@@ -33,6 +34,7 @@ public:
             throw std::invalid_argument("invalid cache_max_bytes");
         std::filesystem::create_directories(root_);
         const auto path = utf8String(root_ / ".vc_reader_cache.sqlite3");  // SQLite takes UTF-8
+        applySqliteRuntimeDefaults();
         if (sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
                             SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
             const std::string error = db_ ? sqlite3_errmsg(db_) : "cannot open disk cache index";

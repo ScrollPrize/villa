@@ -24,6 +24,7 @@
 #include "internal/ExtensionHistory.hpp"
 #include "internal/DatabaseCopy.hpp"
 #include "internal/HistoricalSnapshot.hpp"
+#include <cstdio>
 #include <variant>
 #include <limits>
 #include <numeric>
@@ -772,6 +773,47 @@ ObjectCollection::GeometryArrayColumns ObjectCollection::readGeometryArrayColumn
     const std::optional<std::string>& kind,const std::optional<std::string>& volume,
     const std::optional<StoreStatus>& expected,size_t workers,bool profile,bool trustedImmutable,bool includeTails)const
 {
+    std::vector<std::array<unsigned char,16>> uuids(requested.begin(),requested.end());
+    std::sort(uuids.begin(),uuids.end());
+    uuids.erase(std::unique(uuids.begin(),uuids.end()),uuids.end());
+    // Explicit requested keys must all be returned or fail.
+    constexpr size_t blockRows=4096;
+    std::vector<ObjectSelection> blocks;
+    for(size_t begin=0;begin<uuids.size();begin+=blockRows){
+        ObjectSelection selection;selection.kind=kind;
+        for(size_t i=begin;i<std::min(uuids.size(),begin+blockRows);++i)selection.uuids.push_back(formatUuid(uuids[i]));
+        blocks.push_back(std::move(selection));
+    }
+    return readGeometryArrayBlocks(txn,blocks,true,name,kind,volume,expected,workers,profile,trustedImmutable,includeTails);
+}
+
+ObjectCollection::GeometryArrayColumns ObjectCollection::readAllGeometryArrayColumns(const CollectionTxn& txn,
+    const std::string& kind,const std::string& name,const std::optional<std::string>& volume,
+    const std::optional<StoreStatus>& expected,size_t workers,bool profile,bool trustedImmutable,bool includeTails)const
+{
+    // 4096 key ranges by the UUID's first 12 bits: each worker reads its ranges
+    // straight from the object index, nothing is listed first. The last range
+    // ends before the all-ones UUID, which is no valid UUID (version and variant).
+    std::vector<ObjectSelection> blocks;
+    const auto bound=[](uint32_t prefix){
+        char hex[4];std::snprintf(hex,sizeof hex,"%03x",prefix);
+        return std::string(hex)+"00000-0000-0000-0000-000000000000";
+    };
+    for(uint32_t prefix=0;prefix<4096;++prefix){
+        ObjectSelection selection;selection.kind=kind;
+        selection.uuidRange=std::array<std::string,2>{bound(prefix),
+            prefix+1<4096?bound(prefix+1):std::string("ffffffff-ffff-ffff-ffff-ffffffffffff")};
+        blocks.push_back(std::move(selection));
+    }
+    return readGeometryArrayBlocks(txn,blocks,false,name,kind,volume,expected,workers,profile,trustedImmutable,includeTails);
+}
+
+ObjectCollection::GeometryArrayColumns ObjectCollection::readGeometryArrayBlocks(const CollectionTxn& txn,
+    std::span<const ObjectSelection> selections,bool explicitKeys,const std::string& name,
+    const std::optional<std::string>& kind,const std::optional<std::string>& volume,
+    const std::optional<StoreStatus>& expected,size_t workers,bool profile,bool trustedImmutable,bool includeTails)const
+{
+    (void)kind;
     using Clock=std::chrono::steady_clock;
     const auto stamp=[&]{return profile?Clock::now():Clock::time_point{};};
     const auto seconds=[&](Clock::time_point begin){return profile?std::chrono::duration<double>(Clock::now()-begin).count():0.;};
@@ -799,41 +841,34 @@ ObjectCollection::GeometryArrayColumns ObjectCollection::readGeometryArrayColumn
     if(workers>1&&!rootPolicy.sealed&&rootPolicy.history!=HistoryMode::On)
         throw std::invalid_argument("parallel geometry reads require a sealed store or history-enabled snapshot; use one worker otherwise");
     if(profile)result.timings["snapshot_validation_seconds"]=seconds(phase);
-    phase=stamp();
-    result.objectUuids.assign(requested.begin(),requested.end());
-    std::sort(result.objectUuids.begin(),result.objectUuids.end());
-    result.objectUuids.erase(std::unique(result.objectUuids.begin(),result.objectUuids.end()),result.objectUuids.end());
-    if(profile)result.timings["uuid_sort_seconds"]=seconds(phase);
-    if(result.objectUuids.empty()){
+    const auto blocks=selections.size();
+    if(!blocks){
         if(volume&&name=="line_points"){result.geometry.dtype="<f8";result.geometry.shape={0,3};}
         if(profile)result.timings["total_seconds"]=seconds(started);
         return result;
     }
-    constexpr size_t blockRows=4096;
-    const auto blocks=result.objectUuids.size()/blockRows+(result.objectUuids.size()%blockRows!=0);
     std::vector<PackedGeometryArray> values(blocks);
+    std::vector<std::vector<std::array<unsigned char,16>>> blockUuids(blocks);
     std::vector<double> selectionTimes(profile?blocks:0),payloadTimes(profile?blocks:0);
     const auto readBlock=[&](const ObjectCollection& collection,const CollectionTxn& snapshot,size_t block){
         auto phase=stamp();
-        const auto begin=block*blockRows,end=std::min(result.objectUuids.size(),begin+blockRows);
-        ObjectSelection selection;selection.kind=kind;
-        // Explicit requested keys must all be returned or fail. In the trusted
-        // batch path, the mapped array read immediately below already checks
-        // the target frame, so do not parse every metadata record twice.
+        auto selection=selections[block];
+        // In the trusted batch path, the mapped array read immediately below
+        // already checks the target frame, so do not parse every metadata record twice.
         if(!trustedImmutable)selection.volume=volume;
-        selection.uuids.reserve(end-begin);
-        for(size_t i=begin;i<end;++i)selection.uuids.push_back(formatUuid(result.objectUuids[i]));
         const auto& store=*collection.impl_->nodes[0].store;
         const auto& read=collection.impl_->txn(snapshot,0);
         const auto view=trustedImmutable?
             ObjectStoreImplAccess::trustedCurrentGeometryRead(store,read,selection,result.source):
             store.geometryReadView(read,selection,result.source);
-        if(view.objectUuids!=selection.uuids)
+        if(explicitKeys&&view.objectUuids!=selection.uuids)
             throw std::invalid_argument("geometry array read: unknown, ineligible or deleted requested object");
         if(!view.selectedObjects)throw std::logic_error("geometry array read lost its selected metadata");
+        blockUuids[block].reserve(view.objectUuids.size());
+        for(const auto& id:view.objectUuids)blockUuids[block].push_back(parseUuid(id));
         if(profile)selectionTimes[block]=seconds(phase);
         phase=stamp();
-        values[block]=trustedImmutable?
+        values[block]=view.objectUuids.empty()?PackedGeometryArray{}:trustedImmutable?
             ObjectStoreImplAccess::trustedCurrentGeometryArrays(store,read,*view.selectedObjects,name,volume,includeTails):
             store.readSelectedGeometryArrays(read,*view.selectedObjects,name,volume,includeTails);
         if(profile)payloadTimes[block]=seconds(phase);
@@ -848,7 +883,7 @@ ObjectCollection::GeometryArrayColumns ObjectCollection::readGeometryArrayColumn
     }else{
         if(count>=size_t(std::numeric_limits<int>::max()))
             throw std::invalid_argument("geometry array worker count is too large");
-        // Open once, not per UUID block. All workers share immutable routing
+        // Open once, not per block. All workers share immutable routing
         // metadata and each owns its transaction/leased SQLite connections.
         auto options=readonlyOptions(impl_->options);options.readerPoolSize=int(count+1);
         auto collection=ObjectCollection::open(root.path(),options);
@@ -871,22 +906,35 @@ ObjectCollection::GeometryArrayColumns ObjectCollection::readGeometryArrayColumn
     }
     if(profile&&workers>1)result.timings["collection_close_seconds"]=seconds(closing);
     phase=stamp();
+    size_t objects=0;
+    for(const auto& ids:blockUuids)objects+=ids.size();
+    result.objectUuids.reserve(objects);
+    for(const auto& ids:blockUuids)result.objectUuids.insert(result.objectUuids.end(),ids.begin(),ids.end());
     auto& out=result.geometry;
-    out.dtype=values.front().dtype;out.shape=values.front().shape;out.shape[0]=0;
-    out.offsets.resize(result.objectUuids.size()+1);
-    std::vector<size_t> byteOffsets(blocks);size_t bytes=0;
+    size_t first=0;while(first<blocks&&blockUuids[first].empty())++first;
+    if(first==blocks){
+        if(volume&&name=="line_points"){out.dtype="<f8";out.shape={0,3};}
+        if(profile)result.timings["total_seconds"]=seconds(started);
+        return result;
+    }
+    out.dtype=values[first].dtype;out.shape=values[first].shape;out.shape[0]=0;
+    out.offsets.resize(objects+1);
+    if(volume)out.toVolume.reserve(objects);
+    std::vector<size_t> byteOffsets(blocks);size_t bytes=0,at=0;
     for(size_t block=0;block<blocks;++block){
+        if(blockUuids[block].empty())continue;
         const auto& value=values[block];
-        const auto begin=block*blockRows,end=std::min(result.objectUuids.size(),begin+blockRows);
         if(value.dtype!=out.dtype||value.shape.size()!=out.shape.size()||value.shape.empty()||
-           !std::equal(value.shape.begin()+1,value.shape.end(),out.shape.begin()+1)||value.offsets.size()!=end-begin+1)
+           !std::equal(value.shape.begin()+1,value.shape.end(),out.shape.begin()+1)||value.offsets.size()!=blockUuids[block].size()+1)
             throw std::invalid_argument("geometry: packed arrays require matching dtype and trailing dimensions");
         if(value.shape[0]<0||value.shape[0]>std::numeric_limits<int64_t>::max()-out.shape[0]||
            value.data.size()>out.data.max_size()-bytes)
             throw std::overflow_error("geometry: packed array size overflow");
         byteOffsets[block]=bytes;bytes+=value.data.size();
-        for(size_t i=0;i+1<value.offsets.size();++i)out.offsets[begin+i]=uint64_t(out.shape[0])+value.offsets[i];
+        for(size_t i=0;i+1<value.offsets.size();++i)out.offsets[at+i]=uint64_t(out.shape[0])+value.offsets[i];
+        at+=blockUuids[block].size();
         out.shape[0]+=value.shape[0];
+        out.toVolume.insert(out.toVolume.end(),value.toVolume.begin(),value.toVolume.end());
     }
     out.offsets.back()=uint64_t(out.shape[0]);out.data.resize(bytes);
     if(profile)result.timings["assembly_allocation_seconds"]=seconds(phase);
@@ -904,7 +952,7 @@ ObjectCollection::GeometryArrayColumns ObjectCollection::readGeometryArrayColumn
         result.timings["worker_snapshot_seconds_sum"]=std::accumulate(snapshotTimes.begin(),snapshotTimes.end(),0.);
         result.timings["total_seconds"]=seconds(started);
         result.timings["workers"]=double(count);result.timings["blocks"]=double(blocks);
-        result.timings["objects"]=double(result.objectUuids.size());result.timings["bytes"]=double(bytes);
+        result.timings["objects"]=double(objects);result.timings["bytes"]=double(bytes);
     }
     return result;
 }
@@ -929,6 +977,15 @@ void ObjectCollection::scanExtensionRows(const CollectionTxn& t,const std::strin
     const std::function<bool(const ExtensionRow&)>& visitor,std::span<const ExtensionValue> prefix,
     const ExtensionKeyFilter& filter)const{
     impl_->nodes[0].store->scanExtensionRows(impl_->txn(t,0),name,visitor,prefix,filter);
+}
+void ObjectCollection::lookupExtensionRows(const CollectionTxn& t,const std::string& name,
+    std::span<const std::vector<ExtensionValue>> prefixes,const std::function<bool(size_t,const ExtensionRow&)>& visitor)const{
+    impl_->nodes[0].store->lookupExtensionRows(impl_->txn(t,0),name,prefixes,visitor);
+}
+void ObjectCollection::scanExtensionRanges(const CollectionTxn& t,const std::string& name,
+    std::span<const ExtensionValue> prefix,std::span<const std::pair<int64_t,int64_t>> ranges,
+    const std::function<bool(const ExtensionRow&)>& visitor)const{
+    impl_->nodes[0].store->scanExtensionRanges(impl_->txn(t,0),name,prefix,ranges,visitor);
 }
 std::vector<CollectionMember> ObjectCollection::members()const{std::vector<CollectionMember> r;for(const auto& n:impl_->nodes)r.push_back(n.member);return r;}
 
@@ -1050,6 +1107,9 @@ std::optional<CollectionObject> ObjectCollection::objectById(const CollectionTxn
         Statement s(impl_->db(t,n),"SELECT uuid FROM objects WHERE id=?",id);if(s.row()){
             if(found)throw std::runtime_error("collection: ambiguous numeric key");found=impl_->decode(t,n,formatUuid(s.blob16(0)));}}
     return found?object(t,*found):std::nullopt;
+}
+std::vector<ObjectVersion> ObjectCollection::selectObjectReferences(const CollectionTxn& t,const ObjectSelection& selection)const{
+    return impl_->nodes[0].store->selectObjectReferences(impl_->txn(t,0),selection);
 }
 void ObjectCollection::scanObjects(const CollectionTxn& t,const std::function<bool(const CollectionObject&)>& visit,const std::optional<std::string>& kind)const{
     ObjectSelection selection;selection.kind=kind;

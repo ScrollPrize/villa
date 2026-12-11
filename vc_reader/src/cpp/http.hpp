@@ -15,6 +15,7 @@
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <csignal>
 #include <unistd.h>
 #endif
 
@@ -40,6 +41,20 @@
 #include <vector>
 
 namespace vcr {
+
+// Process-wide libcurl setup. Every handle sets CURLOPT_NOSIGNAL, so libcurl
+// does not guard its socket writes: a write on a connection the server closed
+// would raise SIGPIPE and kill the process. Ignore it; the write fails instead.
+inline void initCurl()
+{
+    static std::once_flag init;
+    std::call_once(init, [] {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+#ifndef _WIN32
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
+    });
+}
 
 struct HttpOptions {
     int connections = 16;          // concurrent requests of one client
@@ -205,8 +220,7 @@ class HttpClient {
 public:
     explicit HttpClient(HttpOptions options) : options_(options)
     {
-        static std::once_flag init;
-        std::call_once(init, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+        initCurl();
         if (options_.connections < 1)
             options_.connections = 1;
         auth_ = std::make_shared<const Auth>(options_.auth);
