@@ -773,7 +773,7 @@ std::optional<ResolvedObjectVersion> detail::resolveObjectVersion(sqlite3* db,co
 {
     const auto store=formatUuid(parseUuid(reference.storeUuid)),generation=formatUuid(parseUuid(reference.generation));
     std::optional<ResolvedObjectVersion> result;
-    resolveReference(db,[&](sqlite3* source){
+    resolveObjectReference(db,reference.objectUuid,[&](sqlite3* source){
         if(storeUuidText(source)!=store)return false;
         if(!historyEnabled(source)){
             Statement row(source,std::string("SELECT ")+kObjectCols+",state FROM objects WHERE uuid=?",parseUuid(reference.objectUuid));
@@ -843,7 +843,7 @@ std::optional<ObjectRevision> ObjectStore::objectAtGeometry(const Txn& txn,const
     const auto current=currentObjectRevision(txn,geometry->objectUuid);
     if(current&&current->geometryRevision==geometry->uuid)return current;
     std::optional<ObjectRevision> result;
-    resolveReference(static_cast<sqlite3*>(connection(txn)),[&](sqlite3* source){
+    resolveObjectReference(static_cast<sqlite3*>(connection(txn)),geometry->objectUuid,[&](sqlite3* source){
         if(historyEnabled(source)){
             Statement row(source,"SELECT uuid FROM object_revisions WHERE object_uuid=? AND geometry_uuid=? "
                 "AND metadata_complete=1 AND deleted=0 ORDER BY seq DESC LIMIT 1",parseUuid(geometry->objectUuid),parseUuid(geometry->uuid));
