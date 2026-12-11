@@ -22,6 +22,7 @@ from vesuvius.ink_detection.stos.data import (
     SharedChunkStore,
     SharedVolumeSpec,
     collate_crops,
+    crop_spacing_V,
     load_labels,
     load_manifest,
     preload_volume_chunks,
@@ -389,7 +390,7 @@ def main(argv: list[str] | None = None) -> None:
                     ct_VDHW = batch["ct_VDHW"]
                     valid_VDHW = batch["valid_VDHW"]
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
-                        field_VCDHW = train_module(ct_VDHW, valid_VDHW)
+                        field_VCDHW = train_module(ct_VDHW, valid_VDHW, crop_spacing_V(specs, batch["scroll_idxs"], device))
                         features_VQC = sample_field_batch(field_VCDHW, batch["voxel_VQ3"], config.field_stride)
                         loss = (
                             ink_loss(
