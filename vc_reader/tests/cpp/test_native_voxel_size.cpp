@@ -6,6 +6,7 @@
 
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/zarr_metadata.hpp"
+#include "vc_reader/native/reader_types.hpp"
 
 #include <cmath>
 #include <functional>
@@ -391,8 +392,42 @@ TEST_CASE("storeVoxelSizeUm: a local store")
     std::filesystem::remove_all(d);
 }
 
+// Local Windows paths, on every system: the last argument says which rules apply.
+void windowsPaths()
+{
+    const struct { std::string path, store; } levels[] = {
+        {R"(C:\scans\v.zarr\5)", R"(C:\scans\v.zarr)"}, {R"(C:\scans/v.zarr\5\\)", R"(C:\scans/v.zarr)"},
+        {R"(C:/scans/v.zarr/5/)", "C:/scans/v.zarr"},   {R"(v.zarr\5)", "v.zarr"},
+        {R"(\\server\share\v.zarr\5)", R"(\\server\share\v.zarr)"},
+        {R"(\\?\C:\scans\v.zarr\5)", R"(\\?\C:\scans\v.zarr)"},
+        // The drive's root keeps its slash: "C:" is the drive's current folder.
+        {R"(C:\5)", R"(C:\)"}, {"C:/5", "C:/"}, {R"(\\?\C:\5)", R"(\\?\C:\)"},
+    };
+    for (const auto& [path, store] : levels) {
+        const auto level = vcr::levelOf(vcr::withoutTrailingSlashes(path, true, true), true);
+        require(level == std::pair{store, std::string("5")}, "the store of " + path);
+        require(vcr::parentLocation(path, true) == store, "the parent of " + path);
+    }
+    // The key of an array listed in the consolidated metadata of a group above it.
+    const struct { std::string path, group, key; } nodes[] = {
+        {"C:/5", "C:/", "5"}, {R"(C:\5)", R"(C:\)", "5"}, {R"(\\?\C:\5)", R"(\\?\C:\)", "5"}, {"/5", "", "5"},
+        {R"(C:\v.zarr\a\5)", R"(C:\v.zarr)", "a/5"}, {"C:/v.zarr//5", "C:/v.zarr/", "5"}, {R"(s3://b/v.zarr\5)", "s3://b", R"(v.zarr\5)"},
+    };
+    for (const auto& [path, group, key] : nodes)
+        require(vcr::keyBelow(path, group, true) == key, "the key of " + path);
+    require(!vcr::keyBelow("C:/v.zarr/5", "C:/v", true) && !vcr::keyBelow("C:/", "C:/", true), "not below");
+    require(vcr::keyBelow(R"(/v.zarr/a\5)", "/v.zarr", false) == R"(a\5)" && !vcr::keyBelow(R"(/v.zarr\5)", "/v.zarr", false), "POSIX key");
+    for (const std::string root : {R"(C:\)", "C:/", "C:", "/"})
+        require(vcr::withoutTrailingSlashes(root, true, true) == root, "a root stays: " + root);
+    require(!vcr::levelOf(R"(C:\scans\v.zarr\5a)", true) && !vcr::levelOf("C:5", true), "not a level");
+    // Elsewhere a backslash is part of a name.
+    require(!vcr::levelOf(R"(/scans/v.zarr\5)", false) && vcr::parentLocation(R"(/scans/v.zarr\5)", false) == "/scans", "POSIX path");
+    require(!vcr::levelOf(R"(s3://b/v.zarr\5)", true) && vcr::parentLocation(R"(s3://b/v.zarr\5)", true) == "s3://b", "URL");
+}
+
 int main()
 {
+    windowsPaths();
     for (const auto& [name, run] : cases()) {
         try {
             run();
@@ -401,11 +436,19 @@ int main()
             return 1;
         }
     }
-    // A numbered level finds its store's documents.
+    // A numbered level finds its group and its store's documents.
     const auto store = tmpDir("level");
     std::filesystem::create_directories(store / "3");
+    writeTextFile(store / ".zgroup", R"({"zarr_format": 2})");
     writeTextFile(store / "meta.json", R"({"voxelsize": 7.91})");
+    require(vcr::zarr::levelGroupLocation((store / "3").string()) == store.string(), "a level's group");
     require(vcr::zarr::storeVoxelSizeUm((store / "3").string()) == 7.91, "a level reads its store's documents");
+    // A level listed only in its store's consolidated metadata opens by its own path, however that is spelled.
+    writeTextFile(store / ".zmetadata", R"({"metadata": {"5/.zarray": {"zarr_format": 2, "shape": [1, 2, 3], "chunks": [1, 2, 3],
+        "dtype": "|u1", "compressor": null, "fill_value": 0, "order": "C", "filters": null}}})");
+    for (const auto& level : {store / "5", store / "5" / ""})
+        for (const auto& location : {level.string(), level.generic_string()})
+            require(vcr::zarr::openArray(location, {}).meta.shape == vcr::Index{1, 2, 3}, "a level listed in its store: " + location);
     std::filesystem::remove_all(store);
     std::cout << cases().size() << " voxel size cases passed\n";
 }

@@ -161,14 +161,10 @@ std::optional<std::string> levelGroupLocation(const std::string& location)
 {
     const bool url = location.find("://") != std::string::npos;
     auto path = location.substr(0, url ? location.find_first_of("?#") : std::string::npos);
-    path = withoutTrailingSlashes(std::move(path), true);
-    const auto slash = path.rfind('/');
-    if (slash == std::string::npos || slash + 1 == path.size())
+    const auto level = levelOf(withoutTrailingSlashes(std::move(path), true));
+    if (!level)
         return std::nullopt;
-    const auto leaf = path.substr(slash + 1);
-    if (!isLevelName(leaf))
-        return std::nullopt;
-    const auto parentPath = path.substr(0, slash);
+    const auto& parentPath = level->first;
     const bool group = parentPath.ends_with(".zarr") || (!url && isLocalZarrNode(utf8Path(parentPath)));
     if (!group)
         return std::nullopt;

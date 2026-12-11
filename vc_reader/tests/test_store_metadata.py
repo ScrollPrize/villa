@@ -10,6 +10,7 @@ import numpy as np
 from test_source_storage import RemoteFixtureCase
 from vc_reader import _reader
 from vc_reader.reader import ZarrReader, open_group
+from vc_reader.reader.zarr_reader import _make_settings
 
 
 def write_array(path: Path) -> None:
@@ -55,6 +56,10 @@ class StoreMetadataTests(unittest.TestCase):
             # Read at open: a worker's copy does not read it again.
             (store / "metadata.json").unlink()
             self.assertAlmostEqual(pickle.loads(pickle.dumps(level1)).voxel_size, 2 * 2.399)
+
+    def test_level_of_a_drive_root(self):
+        # The store is the root "C:/": "C:" would be the drive's current folder.
+        self.assertEqual(_make_settings("C:/", level=5)[0]["group"], "C:/")
 
     def test_declared_level_scales_and_groups(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -366,12 +366,10 @@ std::shared_ptr<Volume> Volume::Open(const std::string& location)
 
 vcr::zarr::OpenedArray Volume::OpenLevel(const std::string& levelLocation)
 {
-    const auto location = vcr::withoutTrailingSlashes(levelLocation, true);
-    const auto slash = location.rfind('/');
-    const auto name = slash == std::string::npos ? location : location.substr(slash + 1);
-    if (slash == std::string::npos || !vcr::isLevelName(name))
+    const auto level = vcr::levelOf(vcr::withoutTrailingSlashes(levelLocation, true));
+    if (!level)
         throw std::invalid_argument("not the location of a volume level (volume/<level>): " + levelLocation);
-    return Open(location.substr(0, slash))->openPhysicalLevel(std::stoi(name));
+    return Open(level->first)->openPhysicalLevel(std::stoi(level->second));
 }
 
 std::shared_ptr<Volume> Volume::New(std::filesystem::path path)

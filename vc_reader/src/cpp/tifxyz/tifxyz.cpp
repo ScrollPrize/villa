@@ -444,8 +444,9 @@ Metadata parseMetadata(const json& document, const std::string& location)
         scale[0].get<double>() <= 0 || scale[1].get<double>() <= 0)
         bad("tifxyz scale must contain two positive finite UV scales");
     out.scale = {scale[1].get<double>(), scale[0].get<double>()};  // the file's order is x, y
-    const auto slash = trimmed(location).find_last_of('/');
-    const auto name = slash == std::string::npos ? trimmed(location) : trimmed(location).substr(slash + 1);
+    const auto path = trimmed(location);
+    const auto split = splitLocation(path);
+    const auto name = split ? split->second : path;
     out.uuid = document.contains("uuid") && document["uuid"].is_string() ? document["uuid"].get<std::string>() : name;
     if (document.contains("bbox") && document["bbox"].is_array() && document["bbox"].size() == 2) {
         const auto& low = document["bbox"][0];
