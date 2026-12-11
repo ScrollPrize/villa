@@ -13,7 +13,7 @@ from vc_reader import images as image_files
 import numpy as np
 import kornia.augmentation as K
 from gen_post_data import compute_label_supervision
-from common import UNet, load_unet
+from common import UNet, default_inference_device, load_unet
 
 
 class TiffLayerDataset(Dataset):
@@ -581,10 +581,11 @@ def train(
     w_mag: float = 1.0,
     w_dir: float = 1.0,
     num_workers: int = 16,
-    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    device: Union[str, torch.device, None] = None,
     bench: bool = False,
     weights: Optional[str] = None,
 ) -> None:
+    device = torch.device(device) if device is not None else default_inference_device()
     images_dir = Path(images_dir)
     labels_dir = Path(labels_dir)
     base_log_dir = Path(log_dir)
@@ -641,7 +642,7 @@ def train(
     )
     eval_dataset = Subset(eval_base_dataset, test_indices)
 
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=device.type == "cuda")
     eval_loader = DataLoader(eval_dataset, batch_size=1, shuffle=False, num_workers=num_workers)
  
  
@@ -1050,7 +1051,7 @@ def train(
                 window_time += elapsed
                 now = time.perf_counter()
                 if now - last_report_t >= 1.0 and window_time > 0.0:
-                    if isinstance(device, str) and device.startswith("cuda"):
+                    if device.type == "cuda":
                         torch.cuda.synchronize()
                     inst_throughput = (window_pixels / 1e6) / window_time
                     avg_throughput = (total_pixels / 1e6) / total_time if total_time > 0.0 else 0.0
@@ -1129,12 +1130,12 @@ def main() -> None:
     parser.add_argument("--w-mag", type=float, default=100.0, help="Weight for gradient-magnitude loss term.")
     parser.add_argument("--w-dir", type=float, default=1.0, help="Weight for gradient-direction loss term.")
     parser.add_argument("--num-workers", type=int, default=16)
-    parser.add_argument("--device", type=str, default=None, help='Device string, e.g. "cuda" or "cpu".')
+    parser.add_argument("--device", type=str, default=None, help='Device string, e.g. "cuda", "mps" or "cpu" (default: cuda, else mps, else cpu).')
     parser.add_argument("--bench", action="store_true", help="If set, run data-loading benchmark instead of training.")
     parser.add_argument("--weights", type=str, default=None, help="Path to checkpoint file to load before training.")
  
     args = parser.parse_args()
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = args.device or default_inference_device()
 
     train(
         images_dir=args.images_dir,

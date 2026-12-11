@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import cv2
 
-from common import load_unet, unet_infer_tiled
+from common import default_inference_device, load_unet, unet_infer_tiled
 
 
 def _load_tiff_layer_uint8_norm(path: Path, layer: Optional[int], device: torch.device) -> torch.Tensor:
@@ -135,9 +135,7 @@ def tiled_unet_infer(
     (where applicable).
     """
     img_path = Path(image_path)
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    torch_device = torch.device(device)
+    torch_device = default_inference_device() if device is None else torch.device(device)
 
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
@@ -231,7 +229,7 @@ def main() -> None:
         "--device",
         type=str,
         default=None,
-        help='Device string for inference, e.g. "cuda" or "cpu". Defaults to CUDA if available.',
+        help='Device string for inference, e.g. "cuda", "mps" or "cpu". Defaults to CUDA, else MPS, else CPU.',
     )
     parser.add_argument(
         "--layer",

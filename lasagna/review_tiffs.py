@@ -7,7 +7,7 @@ from vc_reader import images
 import torch
 from PIL import Image
 
-from common import load_unet
+from common import default_inference_device, load_unet
 
 
 def _list_tiff_files(in_dir: Path) -> List[Path]:
@@ -124,9 +124,7 @@ def review_tiffs(
 
 	files = _list_tiff_files(in_dir)
 
-	if device_str is None:
-		device_str = "cuda" if torch.cuda.is_available() else "cpu"
-	device = torch.device(device_str)
+	device = default_inference_device() if device_str is None else torch.device(device_str)
 
 	model: Optional[torch.nn.Module] = None
 	if checkpoint is not None:
@@ -134,7 +132,7 @@ def review_tiffs(
 		if not ckpt_path.is_file():
 			raise ValueError(f"Checkpoint not found: {ckpt_path}")
 		model = load_unet(
-			device=device_str,
+			device=device,
 			weights=str(ckpt_path),
 			in_channels=1,
 			out_channels=3,
@@ -203,7 +201,7 @@ def main() -> None:
 		"--device",
 		type=str,
 		default=None,
-		help='Device string for inference, e.g. "cuda" or "cpu". Defaults to CUDA if available.',
+		help='Device string for inference, e.g. "cuda", "mps" or "cpu". Defaults to CUDA, else MPS, else CPU.',
 	)
 
 	args = parser.parse_args()
