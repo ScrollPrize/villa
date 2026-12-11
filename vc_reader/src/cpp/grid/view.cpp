@@ -79,9 +79,9 @@ int fallbackLevels(const std::vector<Level>& levels, int start, int width, int h
         // A representative chunk edge in working voxels: the mean over the axes.
         const auto extent = voxelExtent(L);
         const auto& chunks = L.array->spec().chunks;
-        const std::size_t first = L.channel ? 1 : 0;
-        if (chunks.size() != first + 3)
-            throw std::invalid_argument("view levels must be ZYX arrays or selected CZYX channels");
+        const std::size_t first = L.channel && !L.channelLast ? 1 : 0;
+        if (chunks.size() != (L.channel ? 4 : 3))
+            throw std::invalid_argument("view levels must be ZYX arrays or selected CZYX or ZYXC channels");
         double chunkExtent = 0.0;
         for (std::size_t axis = 0; axis < 3; ++axis)
             chunkExtent += double(chunks[first + axis]) * extent[axis];
