@@ -256,7 +256,7 @@ zarr::OpenOptions EncodedFiles::resolve(const std::string& location, std::vector
         std::string path = dir;
         if (path.starts_with("~/"))
             if (const char* home = std::getenv("HOME")) path = std::string(home) + path.substr(1);
-        roots.push_back(fs::weakly_canonical(utf8Path(path)));
+        roots.push_back(cacheRootPath(utf8Path(path)));
     }
     return options;
 }
@@ -517,7 +517,10 @@ EncodedFiles::Opened EncodedFiles::open(const std::string& location)
         limit = limit.value_or(std::int64_t{1} << 30);
         std::lock_guard guard(mutex_);
         if (temporary_.empty()) {
-            temporary_ = platform::make_temp_directory(utf8String(fs::temp_directory_path() / "vc-reader-images-XXXXXX"));
+            // Spelled as its disk budget spells it (macOS: /var is /private/var), so entries
+            // built from it stay inside the budget's root.
+            temporary_ = utf8String(cacheRootPath(utf8Path(
+                platform::make_temp_directory(utf8String(fs::temp_directory_path() / "vc-reader-images-XXXXXX")))));
         }
         root = utf8Path(temporary_);
     }
