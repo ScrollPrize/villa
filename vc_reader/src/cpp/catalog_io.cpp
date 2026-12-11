@@ -73,11 +73,13 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
         info=nlohmann::json::parse(readCatalogFile(utf8Path(infoPath)));
         if(info.value("source",std::string{})==source)cached=loadOpenDataManifestFile(options.cacheFile,source);
     }catch(const std::exception&){}
-    if(cached&&!options.refresh&&now-info.value("checked_at",0.)<options.maxAgeSeconds)return {*cached,true,true,{}};
+    if(cached&&!options.refresh&&now-info.value("checked_at",0.)<options.maxAgeSeconds)return {std::move(*cached),true,true,{}};
     try {
         auto [body,response]=request(source,cached?info.value("etag",std::string{}):std::string{},options.timeoutSeconds);
         if(response.status==304&&!cached)throw std::runtime_error("catalog returned 304 without cached content");
-        auto manifest=response.status==304?*cached:parseOpenDataManifest(body,source);
+        // A 304 keeps `cached`, moved into the result only when it is returned.
+        std::optional<OpenDataManifest> downloaded;
+        if(response.status!=304)downloaded=parseOpenDataManifest(body,source);
         std::string warning;
         // A 304 confirms the body already in the cache file.
         bool onDisk=response.status==304;
@@ -91,7 +93,7 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
             const auto infoText = nlohmann::json{{"source",source},{"checked_at",now},{"etag",response.etag.empty()?info.value("etag",std::string{}):response.etag}}.dump();
             atomic_write(infoPath, reinterpret_cast<const std::uint8_t*>(infoText.data()), infoText.size());
         }catch(const std::exception& e){if(cached&&!onDisk)throw;warning=std::string("catalog not cached: ")+e.what();}
-        return {std::move(manifest),response.status==304,onDisk,std::move(warning)};
-    }catch(const std::exception& e){if(cached)return {*cached,true,true,e.what()};throw;}
+        return {std::move(response.status==304?*cached:*downloaded),response.status==304,onDisk,std::move(warning)};
+    }catch(const std::exception& e){if(cached)return {std::move(*cached),true,true,e.what()};throw;}
 }
 }
