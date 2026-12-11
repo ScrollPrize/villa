@@ -36,6 +36,7 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
     contrastive_embedding_loss,
     integer_phase_loss,
     isophase_and_stability_loss,
+    phase_smoothness_loss,
     winding_count_and_teacher_loss,
 )
 from vesuvius.neural_tracing.winding_models.atlas_winding.train import save_val_figure as save_winding_val_figure
@@ -50,11 +51,17 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
 from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     compute_surface_valid_mask,
     evaluate_cube_extraction,
+    evaluate_implicit_cube,
+    implicit_surface_loss,
     parameterization_invariant_err_n,
     surface_decoder_loss,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel, _sample_grouped_3d
-from vesuvius.neural_tracing.winding_models.atlas_surface.train import _EMA, _save_all_windings_figure
+from vesuvius.neural_tracing.winding_models.atlas_surface.train import (
+    _EMA,
+    _save_all_windings_figure,
+    _save_implicit_cube_figure,
+)
 
 
 @torch.no_grad()
@@ -152,17 +159,31 @@ def run_joint_validation(
         dice_den += float((pred_pos.sum() + gt_pos.sum()).item())
 
         c_shape = tuple(int(v) for v in enc["band"].shape[2:])
+        is_implicit = model.surface_decoder_mode == "implicit_phase"
+        imp_val = None
+        if is_implicit:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                imp_val = model.refine_implicit_phase(enc)
         _, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
         _, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape)
         _, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
-        _, m_int = integer_phase_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
+        ph_for_int = imp_val["phase_fine"] if imp_val is not None else enc["phase"]
+        _, m_int = integer_phase_loss(ph_for_int, pts_zyx, pts_sid, pts_valid)
         _, m_wc = winding_count_and_teacher_loss(
             enc["phase"], None, None, ct, pts_zyx, pts_sid, pts_valid,
             pts_wrap_id=pts_wrap_id, dense_weight=0.0,
         )
 
         metric_dicts = [m_bn, m_emb, m_iso, m_int, m_wc]
-        if cube_idx.numel() > 0:
+        if is_implicit and imp_val is not None:
+            l_s, m_s = implicit_surface_loss(
+                imp_val, enc, cube_idx, gt_pts, gt_valid, frame_zyx, ct,
+                spacing=spacing,
+                curvature_weight_alpha=0.0,
+            )
+            m_s["surf_loss"] = l_s.detach()
+            metric_dicts.append(m_s)
+        elif cube_idx.numel() > 0:
             val_phi_m, val_emb_m = _sample_sheet_winding_identity(enc, cube_idx, gt_pts, gt_valid, anchor_zyx)
             use_stack_ctx = model.surface_decoder_mode == "tps_stack3d"
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -200,33 +221,60 @@ def run_joint_validation(
         for ci in range(ct.shape[0]):
             if vis_done >= n_vis_cubes:
                 break
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                inf = model.infer_cube_all_windings(ct[ci], residual_pass=residual_val_pass)
-            total_discovered += len(inf["windings"])
             sel = (batch["cube_idx"] == ci).numpy()
             sel_idx = np.where(sel)[0]
             gt_p = [batch["gt_pts_33"][k].numpy() for k in sel_idx]
             gt_v = [batch["gt_valid_33"][k].numpy() for k in sel_idx]
-            ext_m = evaluate_cube_extraction(
-                inf,
-                [batch["gt_pts_33"][k] for k in sel_idx],
-                [batch["gt_valid_33"][k] for k in sel_idx],
-                spacing=spacing,
-            )
-            for ek, ev in ext_m.items():
-                if math.isfinite(ev):
-                    sums[ek] = sums.get(ek, 0.0) + ev
-                    counts[ek] = counts.get(ek, 0) + 1
             lx, ly, lz = batch["low_xyz"][ci].tolist()
-            _save_all_windings_figure(
-                out_dir / f"val_{step:06d}_cube{vis_done}.png",
-                batch["ct"][ci].numpy(),
-                inf,
-                gt_p,
-                gt_v,
-                f"Joint 192^3 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) | "
-                f"{len(inf['windings'])}w cov={ext_m['band_coverage']:.2f} ov={ext_m['cube_overlap']:.3f}",
-            )
+            if is_implicit and imp_val is not None:
+                ext_m = evaluate_implicit_cube(
+                    imp_val,
+                    enc,
+                    [batch["gt_pts_33"][k] for k in sel_idx],
+                    [batch["gt_valid_33"][k] for k in sel_idx],
+                    batch_idx=ci,
+                )
+                total_discovered += int(round(ext_m["cube_windings"]))
+                for ek, ev in ext_m.items():
+                    if math.isfinite(ev):
+                        sums[ek] = sums.get(ek, 0.0) + ev
+                        counts[ek] = counts.get(ek, 0) + 1
+                _save_implicit_cube_figure(
+                    out_dir / f"val_{step:06d}_cube{vis_done}.png",
+                    batch["ct"][ci].numpy(),
+                    enc,
+                    imp_val,
+                    gt_p,
+                    gt_v,
+                    f"Implicit v8 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) | "
+                    f"{int(round(ext_m['cube_windings']))}w cov={ext_m['band_coverage']:.2f} "
+                    f"gt_rec={ext_m['gt_recall']:.2f} circR={float(imp_val['circ_R'][ci].item()):.2f}",
+                    batch_idx=ci,
+                )
+                inf = None
+            else:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    inf = model.infer_cube_all_windings(ct[ci], residual_pass=residual_val_pass)
+                total_discovered += len(inf["windings"])
+                ext_m = evaluate_cube_extraction(
+                    inf,
+                    [batch["gt_pts_33"][k] for k in sel_idx],
+                    [batch["gt_valid_33"][k] for k in sel_idx],
+                    spacing=spacing,
+                )
+                for ek, ev in ext_m.items():
+                    if math.isfinite(ev):
+                        sums[ek] = sums.get(ek, 0.0) + ev
+                        counts[ek] = counts.get(ek, 0) + 1
+                _save_all_windings_figure(
+                    out_dir / f"val_{step:06d}_cube{vis_done}.png",
+                    batch["ct"][ci].numpy(),
+                    inf,
+                    gt_p,
+                    gt_v,
+                    f"Joint 192^3 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) | "
+                    f"{len(inf['windings'])}w cov={ext_m['band_coverage']:.2f} ov={ext_m['cube_overlap']:.3f}",
+                )
             if vis_done == 0:
                 if int(batch["pts_valid"][ci].sum().item()) >= 4:
                     emb_vis = enc["embedding"][ci : ci + 1].detach().float()
@@ -238,13 +286,18 @@ def run_joint_validation(
                             dim=1,
                             eps=1e-6,
                         )
+                    ph_vis = (
+                        imp_val["phase_fine"][ci : ci + 1].detach().cpu()
+                        if (is_implicit and imp_val is not None)
+                        else enc["phase"][ci : ci + 1].detach().cpu()
+                    )
                     save_winding_val_figure(
                         out_dir / f"val_{step:06d}_winding.png",
                         batch["ct"][ci].numpy(),
                         {
                             "band": enc["band"][ci : ci + 1].detach().cpu(),
                             "normal": enc["normal"][ci : ci + 1].detach().cpu(),
-                            "phase": enc["phase"][ci : ci + 1].detach().cpu(),
+                            "phase": ph_vis,
                             "embedding": emb_vis.cpu(),
                         },
                         batch["pts_zyx"][ci].numpy(),
@@ -253,7 +306,7 @@ def run_joint_validation(
                         step,
                         target_normal=batch["target_normal"][ci].numpy(),
                     )
-                if inf["pred"] is not None:
+                if inf is not None and inf["pred"] is not None:
                     tdir = out_dir / "val_tifxyz" / f"step_{step:06d}"
                     tdir.mkdir(parents=True, exist_ok=True)
                     p_f = inf["pred"]["pts_33"].detach().float().cpu().numpy()
@@ -312,6 +365,10 @@ def _load_config(cfg_path: Path | None) -> dict:
         "tps_n_ctrl": 256,
         "tps_reg": 0.05,
         "tps_clip_res_vx": 4.0,
+        "implicit_phase_cap": 0.45,
+        "implicit_mono_weight": 4.0,
+        "implicit_delta_tv_weight": 0.15,
+        "implicit_delta_mag_weight": 0.05,
         "detach_physical_heads_for_surface": True,
         "use_local_refine_frame": True,
         "use_pooled_kv_deformable": True,
@@ -369,6 +426,7 @@ def _load_config(cfg_path: Path | None) -> dict:
         "emb_loss_weight": 3.0,
         "iso_loss_weight": 4.0,
         "int_phase_weight": 0.0,
+        "phase_smooth_weight": 0.0,
         "wc_loss_weight": 0.5,
         "surface_loss_weight": 0.5,
         "surface_lr": 8.0e-5,
@@ -430,6 +488,12 @@ class _JointDDPModule(nn.Module):
         loss = ct.new_zeros((), dtype=torch.float32)
         c_shape = tuple(int(v) for v in enc["band"].shape[2:])
 
+        is_implicit = self.model.surface_decoder_mode == "implicit_phase"
+        imp_out = None
+        if is_implicit and not winding_warmup:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                imp_out = self.model.refine_implicit_phase(enc)
+
         if not frozen_enc and float(cfg["winding_loss_weight"]) > 0.0:
             l_bn, m_bn = band_normal_loss(
                 enc["band"], enc["normal"], t_band, code, t_norm,
@@ -440,7 +504,11 @@ class _JointDDPModule(nn.Module):
                 enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape
             )
             l_iso, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
-            l_int, m_int = integer_phase_loss(enc["phase"], pts_zyx, pts_sid, pts_valid)
+            ph_for_int = imp_out["phase_aligned"] if imp_out is not None else enc["phase"]
+            l_int, m_int = integer_phase_loss(ph_for_int, pts_zyx, pts_sid, pts_valid)
+            l_sm, m_sm = phase_smoothness_loss(
+                enc["phase_64"], enc["normal_64"].detach(), enc["band_64"].detach(), ct
+            )
             l_wc, m_wc = winding_count_and_teacher_loss(
                 enc["phase"],
                 None,
@@ -455,10 +523,11 @@ class _JointDDPModule(nn.Module):
             bn_w = 0.0 if winding_warmup else float(cfg.get("band_loss_weight", 1.5))
             emb_w = float(cfg.get("emb_loss_weight", 3.0))
             iso_w = float(cfg.get("iso_loss_weight", 4.0))
-            int_w = float(cfg.get("int_phase_weight", 0.0))
+            int_w = 0.0 if winding_warmup else float(cfg.get("int_phase_weight", 0.0))
+            sm_w = float(cfg.get("phase_smooth_weight", 0.0))
             wc_w = float(cfg.get("wc_loss_weight", 0.5))
-            l_wind = bn_w * l_bn + emb_w * l_emb + iso_w * l_iso + int_w * l_int + wc_w * l_wc
-            for md in (m_bn, m_emb, m_iso, m_int, m_wc):
+            l_wind = bn_w * l_bn + emb_w * l_emb + iso_w * l_iso + int_w * l_int + sm_w * l_sm + wc_w * l_wc
+            for md in (m_bn, m_emb, m_iso, m_int, m_sm, m_wc):
                 m_all.update(md)
             loss = loss + float(cfg["winding_loss_weight"]) * l_wind
 
@@ -467,7 +536,25 @@ class _JointDDPModule(nn.Module):
             return loss, m_all
 
         pred_gt = None
-        if cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0:
+        if is_implicit and imp_out is not None and float(cfg["surface_loss_weight"]) > 0.0:
+            scrolls_b = batch.get("scroll", ())
+            is_pseudo_b = bool(scrolls_b) and all(str(s).startswith("pseudo:") for s in scrolls_b)
+            curv_a = (
+                float(cfg.get("pseudo_curvature_weight_alpha", 0.0))
+                if is_pseudo_b
+                else float(cfg.get("curvature_weight_alpha", 1.5))
+            )
+            l_surf, m_surf = implicit_surface_loss(
+                imp_out, enc, cube_idx, gt_pts, gt_valid, frame_zyx, ct,
+                spacing=float(cfg["spacing"]),
+                curvature_weight_alpha=curv_a,
+                mono_weight=float(cfg.get("implicit_mono_weight", 4.0)),
+                delta_tv_weight=float(cfg.get("implicit_delta_tv_weight", 0.15)),
+                delta_mag_weight=float(cfg.get("implicit_delta_mag_weight", 0.05)),
+            )
+            loss = loss + float(cfg["surface_loss_weight"]) * l_surf
+            m_all.update(m_surf)
+        elif cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0:
             gt_phi_m, gt_emb_m = _sample_sheet_winding_identity(enc, cube_idx, gt_pts, gt_valid, anchor_zyx)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pred_gt = self.model.decode_windings(
@@ -501,14 +588,18 @@ class _JointDDPModule(nn.Module):
 
         # Lightweight zero-cost DDP guard touching output heads
         if not frozen_enc:
-            loss = loss + 0.0 * (
+            enc_guard = (
                 enc["band"].sum()
                 + enc["normal"].sum()
                 + enc["embedding"].sum()
                 + enc["phase"].sum()
-                + enc["tok_proj"].sum()
             )
-        if pred_gt is not None:
+            if enc.get("tok_proj") is not None:
+                enc_guard = enc_guard + enc["tok_proj"].sum()
+            loss = loss + 0.0 * enc_guard
+        if imp_out is not None:
+            loss = loss + 0.0 * imp_out["phase_fine"].sum()
+        elif pred_gt is not None:
             head_guard = pred_gt["pts_17"].sum()
             for t_a in pred_gt.get("pts_17_aux", ()):
                 head_guard = head_guard + t_a.sum()
@@ -628,9 +719,11 @@ def main() -> None:
             persistent_workers=int(cfg["val_workers"]) > 0,
         )
 
+    has_resume = bool(cfg.get("resume") and Path(cfg["resume"]).is_file())
     freeze_init = int(cfg["freeze_encoder_steps"]) > 0
     model = AtlasSurfaceModel(
-        winding_ckpt=cfg["winding_ckpt"],
+        winding_ckpt=(None if has_resume else cfg["winding_ckpt"]),
+        pretrained_atlas=(not has_resume),
         dim=int(cfg["surface_dim"]),
         heads=int(cfg["surface_heads"]),
         num_layers=int(cfg["surface_layers"]),
@@ -668,9 +761,9 @@ def main() -> None:
         tps_n_ctrl=int(cfg.get("tps_n_ctrl", 256)),
         tps_reg=float(cfg.get("tps_reg", 0.05)),
         tps_clip_res_vx=float(cfg.get("tps_clip_res_vx", 4.0)),
+        implicit_phase_cap=float(cfg.get("implicit_phase_cap", 0.45)),
     ).to(device)
 
-    has_resume = bool(cfg.get("resume") and Path(cfg["resume"]).is_file())
     if cfg.get("surface_head_ckpt") and Path(cfg["surface_head_ckpt"]).is_file() and not has_resume:
         n_loaded = model.load_surface_head_checkpoint(cfg["surface_head_ckpt"])
         if is_main:
@@ -701,15 +794,13 @@ def main() -> None:
     model.winding.set_trainable_blocks(int(cfg["trainable_blocks"]))
     if device.type == "cuda" and bool(cfg.get("channels_last_3d", True)):
         model.enable_channels_last_3d()
-    ema = _EMA(model, decay=float(cfg["ema"]))
+    ema = _EMA(model, decay=float(cfg["ema"]), num_updates=start_step)
     if resumed_ema_state is not None:
         for k, v in resumed_ema_state.items():
             if k in ema.shadow and ema.shadow[k].shape == v.shape:
                 ema.shadow[k].copy_(v.to(device=device, dtype=torch.float32))
         resumed_ema_state = None
 
-    if bool(cfg.get("compile_encoder", False)):
-        model.enable_encoder_compile()
     if bool(cfg.get("compile_decoder", False)):
         model.enable_decoder_compile()
 
@@ -756,6 +847,10 @@ def main() -> None:
                 backbone_lr=float(cfg["backbone_lr"]),
                 token_refine_lr=float(cfg["token_refine_lr"]) if cfg.get("token_refine_lr") is not None else None,
             )
+        if bool(cfg.get("compile_encoder", False)):
+            if hasattr(torch, "_dynamo"):
+                torch._dynamo.reset()
+            model.enable_encoder_compile()
         wrapper = _JointDDPModule(model)
         ddp_runner = (
             DDP(wrapper, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)

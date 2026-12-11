@@ -427,8 +427,8 @@ def discover_windings_in_cube(
     large_cube = min(d, h, w) >= 160
     b_thr = 0.50 if band_thresh is None else float(band_thresh)
     brd = 0 if border is None else int(border)
-    m_vox = (80 if large_cube else 100) if min_vox is None else int(min_vox)
-    m_wind = (40 if large_cube else 24) if max_windings is None else int(max_windings)
+    m_vox = (250 if large_cube else 100) if min_vox is None else int(min_vox)
+    m_wind = (24 if large_cube else 16) if max_windings is None else int(max_windings)
     m_cand = (48000 if large_cube else 16000) if max_candidates is None else int(max_candidates)
 
     inner = torch.zeros_like(band_p, dtype=torch.bool)
@@ -582,8 +582,8 @@ def discover_windings_from_integer_phase(
     large_cube = min(d, h, w) >= 160
     b_thr = 0.50 if band_thresh is None else float(band_thresh)
     brd = 0 if border is None else int(border)
-    m_vox = (80 if large_cube else 100) if min_vox is None else int(min_vox)
-    m_wind = (40 if large_cube else 24) if max_windings is None else int(max_windings)
+    m_vox = (250 if large_cube else 100) if min_vox is None else int(min_vox)
+    m_wind = (24 if large_cube else 16) if max_windings is None else int(max_windings)
     m_cand = (48000 if large_cube else 16000) if max_candidates is None else int(max_candidates)
     cs = max(1, int(cc_stride))
 
@@ -789,26 +789,25 @@ def certify_two_view_wrap_ids(
                 if v not in visited_global:
                     visited_global.add(v)
                     q.append(v)
-        # Root BFS at highest-degree node in component
+        # Root BFS at highest-degree node in component; reject the entire component if ANY cycle conflicts
         root = max(comp, key=lambda n: (len(adj[n]), -n))
         assign: dict[int, int] = {root: 0}
-        bad: set[int] = set()
+        conflict = False
         bfs = [root]
-        while bfs:
+        while bfs and not conflict:
             u = bfs.pop(0)
-            if u in bad:
-                continue
             ku = assign[u]
             for v, dk in adj[u]:
-                if v in bad:
-                    continue
                 cand_kv = ku + dk
                 if v not in assign:
                     assign[v] = cand_kv
                     bfs.append(v)
                 elif assign[v] != cand_kv:
-                    bad.add(v)
-        clean = {u: k for u, k in assign.items() if u not in bad}
+                    conflict = True
+                    break
+        if conflict:
+            continue
+        clean = assign
         # Reject any duplicate wrap IDs inside the same component
         by_k: dict[int, list[int]] = {}
         for u, k in clean.items():
@@ -880,6 +879,109 @@ def compute_cube_shared_frame(
     return fr, n_cube
 
 
+def parallel_transport_frame_torch(frame_ref: torch.Tensor, n_target: torch.Tensor) -> torch.Tensor:
+    """Minimally rotate right-handed orthonormal frame (3, 3) from n_ref -> n_target with zero in-plane twist.
+
+    Closed-form exact Rodrigues transport for vectors orthogonal to n_ref:
+      u_new = u - (dot(n_tgt, u) / (1 + c)) * (n_ref + n_tgt),  c = dot(n_ref, n_tgt) >= 0.
+    """
+    n0 = F.normalize(frame_ref[2].float(), dim=0, eps=1e-6)
+    n1 = F.normalize(n_target.float(), dim=0, eps=1e-6)
+    if float((n0 * n1).sum().item()) < 0.0:
+        n1 = -n1
+    c = float((n0 * n1).sum().clamp(0.0, 1.0).item())
+    denom = 1.0 + c
+    nsum = n0 + n1
+    tu0 = frame_ref[0].float()
+    tv0 = frame_ref[1].float()
+    tu1 = F.normalize(tu0 - ((n1 * tu0).sum() / denom) * nsum, dim=0, eps=1e-6)
+    tv1 = F.normalize(tv0 - ((n1 * tv0).sum() / denom) * nsum, dim=0, eps=1e-6)
+    # Re-orthogonalize tv1 slightly against tu1/n1 to prevent any FP32 drift over long chains
+    tv1 = F.normalize(torch.cross(n1, tu1, dim=0), dim=0, eps=1e-6)
+    return torch.stack((tu1, tv1, n1), dim=0)
+
+
+@torch.no_grad()
+def compute_stack_transported_frames(
+    frame_cube: torch.Tensor,
+    n_cube: torch.Tensor,
+    band_p_3d: torch.Tensor,
+    normal_zyx_3d: torch.Tensor,
+    phase_3d: torch.Tensor,
+    phi_s: torch.Tensor,
+    *,
+    band_thresh: float = 0.50,
+    phase_tol: float = 0.38,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute twist-free parallel-transported per-wrap frames (S, 3, 3) and normals (S, 3).
+
+    For parallel wraps, returns frame_cube identically. For strongly curved cubes (up to 90+ deg
+    bends across the cube), smoothly tilts each wrap's normal along the sorted stack k = 0..S-1
+    with zero in-plane twist so every wrap stays a clean low-tilt heightfield while adjacent wraps
+    (k-1, k, k+1) maintain aligned (u, v) grids.
+    """
+    s_tot = int(phi_s.shape[0])
+    device = frame_cube.device
+    if s_tot == 0:
+        return frame_cube.new_zeros((0, 3, 3)), n_cube.new_zeros((0, 3))
+    if s_tot == 1:
+        return frame_cube[None], n_cube[None]
+
+    bp = band_p_3d.detach().float()
+    nm = normal_zyx_3d.detach().float()
+    ph = phase_3d.detach().float()
+    b_mask = bp > float(band_thresh)
+    if int(b_mask.sum().item()) < 32:
+        return frame_cube[None].expand(s_tot, -1, -1).clone(), n_cube[None].expand(s_tot, -1).clone()
+
+    coords = torch.nonzero(b_mask, as_tuple=False)
+    if coords.shape[0] > 48000:
+        coords = coords[:: max(1, coords.shape[0] // 48000)]
+    cz, cy, cx = coords[:, 0], coords[:, 1], coords[:, 2]
+    c_phi = ph[cz, cy, cx]
+    c_bp = bp[cz, cy, cx].clamp_min(1e-3)
+    c_nm = F.normalize(nm[:, cz, cy, cx].t(), dim=-1, eps=1e-6)
+
+    n_list: list[torch.Tensor] = []
+    align_dots: list[float] = []
+    with torch.autocast(device_type=device.type, enabled=False):
+        for k in range(s_tot):
+            mk = (c_phi - float(phi_s[k].item())).abs() <= float(phase_tol)
+            if int(mk.sum().item()) >= 32:
+                nk_vox = c_nm[mk].float()
+                wk = c_bp[mk].float()
+                wk = wk / wk.sum()
+                cov = (nk_vox * wk[:, None]).t() @ nk_vox
+                _, evecs = torch.linalg.eigh(cov)
+                nk = F.normalize(evecs[:, 2], dim=0, eps=1e-6)
+            else:
+                nk = n_cube.float()
+            n_list.append(nk)
+            align_dots.append(abs(float((nk * n_cube.float()).sum().item())))
+
+    # Anchor sign & frame at the wrap best aligned with n_cube, then sequentially transport outward
+    k_ref = int(max(range(s_tot), key=lambda i: align_dots[i]))
+    if float((n_list[k_ref] * n_cube.float()).sum().item()) < 0.0:
+        n_list[k_ref] = -n_list[k_ref]
+    for k in range(k_ref + 1, s_tot):
+        if float((n_list[k] * n_list[k - 1]).sum().item()) < 0.0:
+            n_list[k] = -n_list[k]
+    for k in range(k_ref - 1, -1, -1):
+        if float((n_list[k] * n_list[k + 1]).sum().item()) < 0.0:
+            n_list[k] = -n_list[k]
+
+    frames: list[torch.Tensor | None] = [None] * s_tot
+    frames[k_ref] = parallel_transport_frame_torch(frame_cube, n_list[k_ref])
+    for k in range(k_ref + 1, s_tot):
+        frames[k] = parallel_transport_frame_torch(frames[k - 1], n_list[k])  # type: ignore[arg-type]
+    for k in range(k_ref - 1, -1, -1):
+        frames[k] = parallel_transport_frame_torch(frames[k + 1], n_list[k])  # type: ignore[arg-type]
+
+    frame_s = torch.stack([f for f in frames if f is not None], dim=0)
+    n_s = frame_s[:, 2, :]
+    return frame_s, n_s
+
+
 def _solve_tps_2d_batched(
     uv_c: torch.Tensor,
     h_c: torch.Tensor,
@@ -903,19 +1005,24 @@ def _solve_tps_2d_batched(
         a_mat = torch.zeros((b, c + 3, c + 3), device=device, dtype=torch.float32)
         a_mat[:, :c, :c] = k_mat
         diag_i = torch.arange(c, device=device)
-        a_mat[:, diag_i, diag_i] += float(reg) / w_f.clamp_min(1e-4)
+        a_mat[:, diag_i, diag_i] += float(reg) / w_f.clamp_min(1e-6)
         a_mat[:, :c, c:] = p_mat
         a_mat[:, c:, :c] = p_mat.transpose(1, 2)
+        # Tiny negative ridge on the 3x3 polynomial block keeps the Schur complement strictly negative
+        # definite even for collinear/degenerate (u, v) slivers, preventing singular solves & CUDA NaNs.
+        poly_i = torch.arange(c, c + 3, device=device)
+        a_mat[:, poly_i, poly_i] -= 1e-6
         rhs = torch.zeros((b, c + 3, 1), device=device, dtype=torch.float32)
         rhs[:, :c] = h_f
         try:
             sol = torch.linalg.solve(a_mat, rhs)
         except RuntimeError:
-            sol = torch.linalg.lstsq(a_mat, rhs).solution
+            sol = torch.linalg.pinv(a_mat) @ rhs
         r2_q = torch.cdist(uv_qf, uv_f).square().clamp_min(1e-8)
         k_q = 0.5 * r2_q * torch.log(r2_q)
         p_q = torch.cat([torch.ones((b, uv_qf.shape[1], 1), device=device, dtype=torch.float32), uv_qf], dim=-1)
-        return (k_q @ sol[:, :c] + p_q @ sol[:, c:])[..., 0]
+        out_h = (k_q @ sol[:, :c] + p_q @ sol[:, c:])[..., 0]
+        return torch.nan_to_num(out_h, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 @torch.no_grad()
@@ -1078,8 +1185,8 @@ def fit_tps_grid_from_level_set(
                 # Pad short sheets to c_lim with negligible weight so all sheets solve in one GPU batch
                 pad_n = c_lim - n_pts
                 uv_pad = torch.zeros((pad_n, 2), device=device, dtype=torch.float32)
-                h_pad = torch.zeros((pad_n, 1), device=device, dtype=torch.float32)
-                w_pad = torch.full((pad_n,), 1e-4, device=device, dtype=torch.float32)
+                h_pad = torch.full((pad_n, 1), float(h.mean().item()), device=device, dtype=torch.float32)
+                w_pad = torch.full((pad_n,), 1e-6, device=device, dtype=torch.float32)
                 uv_c = torch.cat((torch.stack((u, v), dim=-1), uv_pad), dim=0)
                 h_c = torch.cat((h[:, None], h_pad), dim=0)
                 w_c = torch.cat((w_m.clamp_min(0.1), w_pad), dim=0)
@@ -1098,9 +1205,10 @@ def fit_tps_grid_from_level_set(
     if float(clip_res_vx) > 0.0:
         h_fit = _solve_tps_2d_batched(uv_b, h_b, w_b, uv_b, reg=reg)
         ok = (h_fit - h_b[:, :, 0]).abs() <= float(clip_res_vx)
-        # Keep original weights if too many points would be clipped
-        enough = (ok & (w_b > 1e-3)).sum(dim=1, keepdim=True) >= 12
-        w_b = torch.where(enough & (~ok), torch.full_like(w_b, 1e-4), w_b)
+        # Keep original weights if too many points would be clipped; NEVER amplify padded dummy weights!
+        real_pt = w_b > 1e-3
+        enough = (ok & real_pt).sum(dim=1, keepdim=True) >= 12
+        w_b = torch.where(enough & real_pt & (~ok), torch.full_like(w_b, 1e-4), w_b)
 
     uv_gb = uv_g[None].expand(len(valid_sids), -1, -1)
     h_g = _solve_tps_2d_batched(uv_b, h_b, w_b, uv_gb, reg=reg).reshape(len(valid_sids), g, g)

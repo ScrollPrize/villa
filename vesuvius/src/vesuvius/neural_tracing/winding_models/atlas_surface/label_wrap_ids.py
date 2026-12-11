@@ -26,7 +26,7 @@ from torch.utils.data import DataLoader, Dataset
 from vc_reader import tifxyz
 from vc_reader.reader import MemoryCache, open_zarr
 from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import certify_two_view_wrap_ids
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
+from vesuvius.neural_tracing.winding_models.atlas_winding.model import AtlasWindingModel
 from vesuvius.neural_tracing.winding_models.atlas_winding.dataset import (
     MARGIN,
     _draw_surface_in_box,
@@ -62,50 +62,41 @@ def _apply_3d_sym_pts_torch(
 def _load_winding_encoder(ckpt_path: Path, device: torch.device, *, compile_encoder: bool = True):
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ck.get("cfg", {})
-    model = AtlasSurfaceModel(
-        winding_ckpt=None,
-        pretrained_atlas=False,
-        dim=int(cfg.get("surface_dim", 384)),
-        heads=int(cfg.get("surface_heads", 12)),
-        num_layers=int(cfg.get("surface_layers", 6)),
-        coarse_grid=int(cfg.get("coarse_grid", 25)),
-        fine_grid=int(cfg.get("fine_grid", 49)),
-        spacing=float(cfg.get("spacing", 5.0)),
-        refine_radii=tuple(
-            tuple(r)
-            for r in cfg.get(
-                "refine_radii",
-                (
-                    (-16.0, -10.0, -5.0, 0.0, 5.0, 10.0, 16.0),
-                    (-6.0, -3.0, -1.5, 0.0, 1.5, 3.0, 6.0),
-                    (-3.0, -1.5, -0.75, 0.0, 0.75, 1.5, 3.0),
-                ),
-            )
-        ),
-        refine_caps=tuple(float(c) for c in cfg.get("refine_caps", (24.0, 8.0, 3.0))),
-        refine_channels=int(cfg.get("refine_channels", 160)),
-        refine_dilations=tuple(int(d) for d in cfg.get("refine_dilations", (1, 2, 4, 1))),
-        use_local_normal_input=bool(cfg.get("use_local_normal_input", True)),
-        use_local_refine_frame=bool(cfg.get("use_local_refine_frame", False)),
-        use_pooled_kv_deformable=bool(cfg.get("use_pooled_kv_deformable", False)),
-        use_cross_sheet_attn=False,
-        coarse_span_scale=float(cfg.get("coarse_span_scale", 1.0)),
+    raw_sd = {k.replace("_orig_mod.", ""): v for k, v in ck["model"].items()}
+    has_pref = any(k.startswith("winding.") for k in raw_sd)
+    w_sd = {k[len("winding.") :]: v for k, v in raw_sd.items() if k.startswith("winding.")} if has_pref else raw_sd
+    winding_head_mode = cfg.get("winding_head_mode")
+    if winding_head_mode is None and any(k.startswith("winding_stem.") for k in w_sd):
+        winding_head_mode = "half_res_fuse"
+    tok_dils = tuple(int(d) for d in cfg.get("token_refine_dilations", ()))
+    if not any(k.startswith("token_refine.") for k in w_sd):
+        tok_dils = ()
+    winding = AtlasWindingModel(
         embed_dim=int(cfg.get("embed_dim", 32)),
+        trainable_blocks=0,
+        pretrained=False,
+        token_refine_dilations=tok_dils,
         half_res_winding_heads=bool(cfg.get("half_res_winding_heads", False)),
-        winding_head_mode=cfg.get("winding_head_mode"),
-        token_refine_dilations=tuple(int(d) for d in cfg.get("token_refine_dilations", ())),
-        freeze_encoder=True,
+        winding_head_mode=winding_head_mode,
     )
-    model.load_joint_resume_state_dict(ck["model"])
+    missing, unexpected = winding.load_state_dict(w_sd, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Incompatible winding encoder in {ckpt_path}: missing={missing[:8]}, unexpected={unexpected[:8]}"
+        )
     if "ema" in ck:
-        pmap = dict(model.named_parameters())
+        pmap = dict(winding.named_parameters())
         for k, v in ck["ema"].items():
             kc = k.replace("_orig_mod.", "")
+            if has_pref:
+                if not kc.startswith("winding."):
+                    continue
+                kc = kc[len("winding.") :]
             if kc in pmap and pmap[kc].shape == v.shape:
                 pmap[kc].data.copy_(v)
-    winding = model.winding.to(device).eval()
-    winding.enable_channels_last_3d()
-    del model
+    winding = winding.to(device).eval()
+    if device.type == "cuda":
+        winding.enable_channels_last_3d()
     fwd_fn = (
         torch.compile(lambda x: winding.forward_with_features(x, allow_grad=False)["phase"])
         if compile_encoder and device.type == "cuda"
@@ -210,7 +201,7 @@ def _run_pseudo_mode(args: argparse.Namespace, device: torch.device, fwd_fn) -> 
             views.append(it["v1"])
             views.append(it["v2"])
         ct_t = torch.stack(views, dim=0).to(device, non_blocking=True)
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             ph_all = fwd_fn(ct_t).float()
 
         for bi, it in enumerate(batch):
@@ -486,7 +477,7 @@ def _run_human_mode(args: argparse.Namespace, device: torch.device, fwd_fn) -> N
             views.append(it["v1"])
             views.append(it["v2"])
         ct_t = torch.stack(views, dim=0).to(device, non_blocking=True)
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             ph_all = fwd_fn(ct_t).float()
 
         for bi, it in enumerate(batch):

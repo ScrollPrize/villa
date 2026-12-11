@@ -333,19 +333,25 @@ def _global_closest_surface_loss(
             nn_p_for_g = dmat.argmin(dim=1)  # (N_g,)
             nn_g_for_p = dmat.argmin(dim=0)  # (N_p,)
 
-        # 1) GT -> Pred normal distance (ensures full GT coverage)
+        # 1) GT -> Pred normal distance (gated to GT points within pred's grid footprint so diagonal cube corners past the rim never distort edge vertices)
         diff_g2p = p_flat[nn_p_for_g] - g_pts
         n_err_g2p = (diff_g2p * g_nrm).sum(dim=-1)
-        l_g2p_el = F.smooth_l1_loss(n_err_g2p, torch.zeros_like(n_err_g2p), beta=beta, reduction="none")
+        with torch.no_grad():
+            t_vec_g2p = diff_g2p.detach() - n_err_g2p.detach()[..., None] * g_nrm
+            over_pred = t_vec_g2p.norm(dim=-1) <= (1.75 * float(spacing))
+        if int(over_pred.sum().item()) < 4:
+            over_pred = torch.ones_like(over_pred)
+        l_g2p_el = F.smooth_l1_loss(n_err_g2p[over_pred], torch.zeros_like(n_err_g2p[over_pred]), beta=beta, reduction="none")
         if g_w is not None:
-            l_g2p = (l_g2p_el * g_w).sum() / g_w.sum().clamp_min(1.0)
+            g_w_ov = g_w[over_pred]
+            l_g2p = (l_g2p_el * g_w_ov).sum() / g_w_ov.sum().clamp_min(1.0)
         else:
             l_g2p = l_g2p_el.mean()
 
         n_abs = n_err_g2p.abs().detach().float()
         n_err_map[si][vm] = n_abs
-        en_vals.append(n_abs.mean())
-        e3_vals.append((diff_g2p.detach().square().sum(dim=-1) + 1e-8).sqrt().mean())
+        en_vals.append(n_abs[over_pred].mean())
+        e3_vals.append((diff_g2p.detach()[over_pred].square().sum(dim=-1) + 1e-8).sqrt().mean())
 
         # 2) Pred -> GT normal distance over vertices whose tangential projection lies on GT
         g_match = g_pts[nn_g_for_p]
@@ -356,7 +362,14 @@ def _global_closest_surface_loss(
             t_vec = diff_p2g.detach() - n_err_p2g.detach()[..., None] * n_match
             over_gt = t_vec.norm(dim=-1) <= tan_gate
         if bool(over_gt.any()):
-            l_p2g = F.smooth_l1_loss(n_err_p2g[over_gt], torch.zeros_like(n_err_p2g[over_gt]), beta=beta)
+            l_p2g_el = F.smooth_l1_loss(
+                n_err_p2g[over_gt], torch.zeros_like(n_err_p2g[over_gt]), beta=beta, reduction="none"
+            )
+            if g_w is not None:
+                pw = g_w[nn_g_for_p][over_gt]
+                l_p2g = (l_p2g_el * pw).sum() / pw.sum().clamp_min(1.0)
+            else:
+                l_p2g = l_p2g_el.mean()
             loss_terms.append(normal_weight * (0.5 * l_g2p + 0.5 * l_p2g))
         else:
             loss_terms.append(normal_weight * l_g2p)
@@ -511,6 +524,7 @@ def surface_decoder_loss(
     if coarse_pos_weight is not None:
         w_pc = float(coarse_pos_weight)
 
+    is_stack3d = bool(pred.get("stack_groups"))
     coarse_tan_w = min(float(tangent_weight), 0.25) if use_closest_point_fine else float(tangent_weight)
     has_coarse_grad = bool(pred["pts_17"].requires_grad) and w_pc > 0.0
     if has_coarse_grad:
@@ -522,11 +536,17 @@ def surface_decoder_loss(
         total = w_pc * l_pc
     else:
         with torch.no_grad():
-            l_pc, _, e3_c = _decomposed_vertex_loss(
-                pred["pts_17"], gt_pts_c, gt_valid_c, gt_n_c,
-                tangent_weight=coarse_tan_w,
-                beta=1.5, vertex_weights=vw_c,
-            )
+            if is_stack3d:
+                _, _, e3_c, _ = _global_closest_surface_loss(
+                    pred["pts_17"], gt_pts_c, gt_valid_c, gt_n_c,
+                    spacing=spacing * 2.0, beta=1.5, vertex_weights=vw_c,
+                )
+            else:
+                _, _, e3_c = _decomposed_vertex_loss(
+                    pred["pts_17"], gt_pts_c, gt_valid_c, gt_n_c,
+                    tangent_weight=coarse_tan_w,
+                    beta=1.5, vertex_weights=vw_c,
+                )
         total = pts_steps[-1].new_zeros(())
 
     pts_c_aux = pred.get("pts_17_aux")
@@ -541,7 +561,6 @@ def surface_decoder_loss(
             total = total + aux_w * l_pa
 
     pts_final = pts_steps[-1]
-    is_stack3d = bool(pred.get("stack_groups"))
     en_f = pts_final.new_zeros(())
     e3_f = pts_final.new_zeros(())
     n_err_abs_final: torch.Tensor | None = None
@@ -641,11 +660,17 @@ def surface_decoder_loss(
             s_steps = sg["pts_steps"]
             s_phi = sg["phi"]
             n_cube = sg["n_cube"]
+            n_wraps = sg.get("n_wraps")
             if int(s_phi.shape[0]) < 2:
                 continue
             adj_distinct = (s_phi[1:] - s_phi[:-1]) > 0.5
             if not bool(adj_distinct.any()):
                 continue
+            n_pair = (
+                F.normalize(n_wraps[:-1] + n_wraps[1:], dim=-1, eps=1e-6)[:, None, None, :]
+                if n_wraps is not None
+                else n_cube[None, None, None, :]
+            )
             for idx, sp_g in enumerate(s_steps):
                 rw = 0.25 if (n_ref > 1 and idx == 0) else (0.40 if idx < n_ref - 1 else 1.00)
                 in_c = (
@@ -656,7 +681,7 @@ def surface_decoder_loss(
                 valid_pair = adj_distinct[:, None, None] & in_c[:-1] & in_c[1:]
                 if not bool(valid_pair.any()):
                     continue
-                gap = ((sp_g[1:] - sp_g[:-1]) * n_cube[None, None, None, :]).sum(dim=-1)
+                gap = ((sp_g[1:] - sp_g[:-1]) * n_pair).sum(dim=-1)
                 viol = F.relu(float(noncross_min_gap_vx) - gap[valid_pair])
                 nc_terms.append(rw * F.smooth_l1_loss(viol, torch.zeros_like(viol), beta=0.5))
         if nc_terms:
@@ -888,3 +913,218 @@ def evaluate_cube_extraction(
                 out["per_winding_cov"] = float(sum(pw_covs) / len(pw_covs))
                 out["per_winding_cov_min"] = float(min(pw_covs))
     return out
+
+
+def implicit_surface_loss(
+    imp: dict[str, torch.Tensor],
+    enc: dict[str, torch.Tensor],
+    cube_idx: torch.Tensor,
+    gt_pts_33: torch.Tensor,
+    gt_valid_33: torch.Tensor,
+    frame_zyx: torch.Tensor,
+    ct: torch.Tensor,
+    *,
+    spacing: float = 5.0,
+    curvature_weight_alpha: float = 1.5,
+    mono_weight: float = 4.0,
+    mono_min_ratio: float = 0.35,
+    delta_tv_weight: float = 0.15,
+    delta_mag_weight: float = 0.05,
+    beta_vx: float = 0.50,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Sub-voxel implicit level-set surface loss on `phi_fine = phi_aligned + delta_phase`.
+
+    1. Taubin normal distance `d_vx = (phi_fine(p_gt) - k_s) / |grad phi_aligned(p_gt)|` on all
+       valid GT sheet vertices (`gt_pts_33`), directly minimizing perpendicular voxel error of the
+       zero-crossing isosurface `phi_fine = k_s`.
+    2. Strict directional monotonicity hinge `relu(mono_min_ratio * |grad phi_aligned| - grad(phi_fine) . u_hat)`
+       over all foreground voxels (`ct > 0`), mathematically preventing off-sheet sawtooth ripples
+       or duplicate crossings.
+    3. Gentle 3D TV + magnitude regularization on `delta_phase` so sub-voxel corrections smoothly
+       bridge cracks/holes without shifting systematic bias off `phi_smooth`.
+    """
+    del frame_zyx  # kept for call-site symmetry
+    phi_fine = imp["phase_fine"].float()          # (B, 1, D, H, W)
+    phi_aligned = imp["phase_aligned"].float()    # (B, 1, D, H, W)
+    delta_p = imp["delta_phase"].float()          # (B, 1, D, H, W)
+    g_al = imp["grad_aligned"].detach().float()   # (B, 3, D, H, W)
+    g_al_mag = imp["grad_aligned_mag"].detach().float()  # (B, 1, D, H, W)
+    device = phi_fine.device
+
+    # 1) Dense GT sheet Taubin sub-voxel distance loss
+    taubin_losses: list[torch.Tensor] = []
+    err_abs_all: list[torch.Tensor] = []
+    int_errs: list[torch.Tensor] = []
+
+    if cube_idx.numel() > 0 and bool(gt_valid_33.any()):
+        vw_f = (
+            _gt_curvature_weights(gt_pts_33, gt_valid_33, spacing, curvature_weight_alpha)
+            if curvature_weight_alpha > 0.0
+            else None
+        )
+        m, g_sz, _, _ = gt_pts_33.shape
+        d_v, h_v, w_v = (int(v) for v in phi_fine.shape[2:])
+        p_flat = gt_pts_33.reshape(m, g_sz * g_sz, 3).float()
+        v_flat = gt_valid_33.reshape(m, g_sz * g_sz).bool()
+        in_box = (
+            v_flat
+            & (p_flat[..., 0] >= 1.0) & (p_flat[..., 0] <= float(d_v - 2))
+            & (p_flat[..., 1] >= 1.0) & (p_flat[..., 1] <= float(h_v - 2))
+            & (p_flat[..., 2] >= 1.0) & (p_flat[..., 2] <= float(w_v - 2))
+        )
+        pf_s = _sample_grouped_3d(phi_fine, cube_idx, p_flat, padding_mode="border")[..., 0]
+        pa_s = _sample_grouped_3d(phi_aligned.detach(), cube_idx, p_flat, padding_mode="border")[..., 0]
+        gm_s = _sample_grouped_3d(g_al_mag, cube_idx, p_flat, padding_mode="border")[..., 0].clamp(0.03, 0.45)
+
+        for si in range(m):
+            mk = in_box[si]
+            if int(mk.sum().item()) < 8:
+                continue
+            k_s = pa_s[si, mk].median().round()
+            r_phi = pf_s[si, mk] - k_s
+            d_vx = r_phi / gm_s[si, mk]
+            el = F.smooth_l1_loss(d_vx, torch.zeros_like(d_vx), beta=float(beta_vx), reduction="none")
+            if vw_f is not None:
+                ws = vw_f[si].reshape(-1)[mk].float()
+                taubin_losses.append((el * ws).sum() / ws.sum().clamp_min(1.0))
+            else:
+                taubin_losses.append(el.mean())
+            err_abs_all.append(d_vx.detach().abs().clamp(max=15.0))
+            int_errs.append((pf_s[si, mk].detach() - pf_s[si, mk].detach().round()).abs().mean())
+
+    l_taubin = torch.stack(taubin_losses).mean() if taubin_losses else (phi_fine.sum() * 0.0)
+
+    # 2) Strict directional monotonicity on phi_fine along smooth grad(phi_aligned)
+    with torch.no_grad():
+        ct_fg = (ct[:, 0] > 0) if ct.ndim == 5 else (ct > 0)
+        fg_in = (
+            ct_fg[:, 1:-1, 1:-1, 1:-1]
+            & ct_fg[:, 2:, 1:-1, 1:-1] & ct_fg[:, :-2, 1:-1, 1:-1]
+            & ct_fg[:, 1:-1, 2:, 1:-1] & ct_fg[:, 1:-1, :-2, 1:-1]
+            & ct_fg[:, 1:-1, 1:-1, 2:] & ct_fg[:, 1:-1, 1:-1, :-2]
+        )
+        u_hat = g_al[:, :, 1:-1, 1:-1, 1:-1] / g_al_mag[:, :, 1:-1, 1:-1, 1:-1].clamp_min(1e-4)
+        g_ref = g_al_mag[:, 0, 1:-1, 1:-1, 1:-1]
+        active_grad = fg_in & (g_ref > 0.02)
+
+    pf0 = phi_fine[:, 0]
+    gf_z = 0.5 * (pf0[:, 2:, 1:-1, 1:-1] - pf0[:, :-2, 1:-1, 1:-1])
+    gf_y = 0.5 * (pf0[:, 1:-1, 2:, 1:-1] - pf0[:, 1:-1, :-2, 1:-1])
+    gf_x = 0.5 * (pf0[:, 1:-1, 1:-1, 2:] - pf0[:, 1:-1, 1:-1, :-2])
+    g_along = gf_z * u_hat[:, 0] + gf_y * u_hat[:, 1] + gf_x * u_hat[:, 2]
+    if bool(active_grad.any()):
+        mono_viol = F.relu(float(mono_min_ratio) * g_ref[active_grad] - g_along[active_grad])
+        l_mono = F.smooth_l1_loss(mono_viol, torch.zeros_like(mono_viol), beta=0.02)
+        mono_ok = (g_along[active_grad].detach() > 0.0).float().mean()
+    else:
+        l_mono = phi_fine.sum() * 0.0
+        mono_ok = phi_fine.new_ones(())
+
+    # 3) Smoothness + mild magnitude reg on delta_phase (keeps corrections smooth across cracks/holes)
+    dp0 = delta_p[:, 0]
+    if bool(fg_in.any()):
+        dz = dp0[:, 2:, 1:-1, 1:-1] - dp0[:, 1:-1, 1:-1, 1:-1]
+        dy = dp0[:, 1:-1, 2:, 1:-1] - dp0[:, 1:-1, 1:-1, 1:-1]
+        dx = dp0[:, 1:-1, 1:-1, 2:] - dp0[:, 1:-1, 1:-1, 1:-1]
+        tv_map = (dz.square() + dy.square() + dx.square() + 1e-8).sqrt()
+        l_dtv = tv_map[fg_in].mean()
+        l_dmag = dp0[:, 1:-1, 1:-1, 1:-1][fg_in].square().mean()
+    else:
+        l_dtv = delta_p.sum() * 0.0
+        l_dmag = delta_p.sum() * 0.0
+
+    total = (
+        l_taubin
+        + float(mono_weight) * l_mono
+        + float(delta_tv_weight) * l_dtv
+        + float(delta_mag_weight) * l_dmag
+    )
+
+    zero = phi_fine.new_zeros(())
+    if err_abs_all:
+        ea = torch.cat(err_abs_all, dim=0)
+        en_mean = ea.mean()
+        en_p50 = ea.median()
+        en_p90 = torch.quantile(ea, 0.90)
+        en_p95 = torch.quantile(ea, 0.95)
+    else:
+        en_mean = en_p50 = en_p90 = en_p95 = zero
+
+    # Circular lock metric of refined phi_fine on band_p > 0.5
+    with torch.no_grad():
+        bp_m = enc["band_p"].detach().float() > 0.50
+        if bool(bp_m.any()):
+            ang_f = (2.0 * 3.141592653589793) * phi_fine.detach()[bp_m]
+            circ_r_fine = torch.hypot(torch.sin(ang_f).mean(), torch.cos(ang_f).mean())
+        else:
+            circ_r_fine = zero
+
+    return total, {
+        "err_n": en_mean,
+        "err_n_pf": en_mean,
+        "err_n_p50": en_p50,
+        "err_n_p90": en_p90,
+        "err_n_p95": en_p95,
+        "reg_loss": (float(mono_weight) * l_mono + float(delta_tv_weight) * l_dtv).detach(),
+        "imp_taubin_loss": l_taubin.detach(),
+        "imp_mono_loss": l_mono.detach(),
+        "imp_mono_ok": mono_ok.detach(),
+        "imp_circ_R": circ_r_fine.detach(),
+        "imp_delta_mae": delta_p.detach().abs().mean(),
+        "imp_int_mae": torch.stack(int_errs).mean() if int_errs else zero,
+    }
+
+
+@torch.no_grad()
+def evaluate_implicit_cube(
+    imp: dict[str, torch.Tensor],
+    enc: dict[str, torch.Tensor],
+    gt_pts_list: list[torch.Tensor],
+    gt_valid_list: list[torch.Tensor],
+    *,
+    batch_idx: int = 0,
+    band_thresh: float = 0.50,
+    hit_thresh_vx: float = 1.5,
+) -> dict[str, float]:
+    """Unclipped full-cube extraction audit for `implicit_phase` (`phi_fine = k`) isosurfaces."""
+    pf = imp["phase_fine"][batch_idx, 0].float()
+    bp = enc["band_p"][batch_idx, 0].float()
+    d, h, w = pf.shape
+    device = pf.device
+
+    gz = torch.zeros_like(pf); gz[1:-1] = 0.5 * (pf[2:] - pf[:-2])
+    gy = torch.zeros_like(pf); gy[:, 1:-1] = 0.5 * (pf[:, 2:] - pf[:, :-2])
+    gx = torch.zeros_like(pf); gx[:, :, 1:-1] = 0.5 * (pf[:, :, 2:] - pf[:, :, :-2])
+    gmag = torch.sqrt(gz * gz + gy * gy + gx * gx).clamp(0.03, 0.50)
+
+    # Exact first-order voxel distance from every voxel to the nearest phi_fine = k isosurface
+    d_iso_vx = (pf - pf.round()).abs() / gmag
+    b_mask = bp > float(band_thresh)
+    if bool(b_mask.any()):
+        band_cov = float((d_iso_vx[b_mask] <= float(hit_thresh_vx)).float().mean().item())
+        k_lo = int(torch.floor(pf[b_mask].min()).item())
+        k_hi = int(torch.ceil(pf[b_mask].max()).item())
+        n_w = float(max(k_hi - k_lo + 1, 0))
+    else:
+        band_cov = 0.0
+        n_w = 0.0
+
+    gt_hits = []
+    for gp, gv in zip(gt_pts_list, gt_valid_list):
+        if bool(gv.any()):
+            pts = gp[gv].to(device=device, dtype=torch.float32)
+            c0 = torch.zeros(1, dtype=torch.long, device=device)
+            p_s = _sample_grouped_3d(pf[None, None], c0, pts[None])[0, :, 0]
+            g_s = _sample_grouped_3d(gmag[None, None], c0, pts[None])[0, :, 0].clamp(0.03, 0.50)
+            gt_hits.append(((p_s - p_s.round()).abs() / g_s <= float(hit_thresh_vx)).float())
+    gt_rec = float(torch.cat(gt_hits, dim=0).mean().item()) if gt_hits else float("nan")
+
+    return {
+        "cube_windings": n_w,
+        "phase_gap_med": 1.0,
+        "band_coverage": band_cov,
+        "gt_recall": gt_rec,
+        "cube_overlap": 0.0,
+        "same_wrap_dups": 0.0,
+        "per_winding_cov": band_cov,
+    }

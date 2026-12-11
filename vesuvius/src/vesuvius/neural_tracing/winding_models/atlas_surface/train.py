@@ -188,6 +188,155 @@ def _save_all_windings_figure(
     plt.close(fig)
 
 
+def _save_implicit_cube_figure(
+    out_path: Path,
+    ct_np: np.ndarray,
+    enc: dict[str, torch.Tensor],
+    imp_out: dict[str, torch.Tensor],
+    gt_pts_list: list[np.ndarray],
+    gt_valid_list: list[np.ndarray],
+    title: str,
+    batch_idx: int = 0,
+) -> None:
+    """Visualize unclipped integer level sets φ_fine = k across 3 orthogonal slices (zero band_p clipping)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    mid = ct_np.shape[0] // 2
+    vmin, vmax = np.percentile(ct_np, [2, 98])
+    phi_fine = imp_out["phase_fine"][batch_idx, 0].detach().float().cpu().numpy()
+    phi_aligned = imp_out["phase_aligned"][batch_idx, 0].detach().float().cpu().numpy()
+    delta_phi = imp_out["delta_phase"][batch_idx, 0].detach().float().cpu().numpy()
+    band_vol = enc["band_p"][batch_idx, 0].detach().float().cpu().numpy()
+
+    valid_fg = ct_np > 0
+    if valid_fg.any():
+        k_lo = int(math.ceil(float(np.percentile(phi_fine[valid_fg], 0.2))))
+        k_hi = int(math.floor(float(np.percentile(phi_fine[valid_fg], 99.8))))
+    else:
+        k_lo, k_hi = 0, -1
+    levels = list(range(k_lo, k_hi + 1)) if k_hi >= k_lo else []
+    cmap_tab = plt.get_cmap("tab20")
+    level_colors = [cmap_tab(i % 20) for i in range(len(levels))]
+
+    fig, axes = plt.subplots(3, 4, figsize=(20, 14))
+
+    slice_specs = [
+        (0, ct_np[mid, :, :], phi_fine[mid, :, :], 0, 2, 1, f"XY slice (Z={mid}) — phi_fine=k (unclipped)"),
+        (1, ct_np[:, mid, :], phi_fine[:, mid, :], 1, 2, 0, f"XZ slice (Y={mid}) — phi_fine=k (unclipped)"),
+        (2, ct_np[:, :, mid], phi_fine[:, :, mid], 2, 1, 0, f"YZ slice (X={mid}) — phi_fine=k (unclipped)"),
+    ]
+    for col, ct_sl, phi_sl, ax_slice, ax_h, ax_v, stitle in slice_specs:
+        ax = axes[0, col]
+        ax.imshow(ct_sl, cmap="gray", vmin=vmin, vmax=vmax)
+        phi_masked = np.ma.masked_where(ct_sl == 0, phi_sl)
+        if levels:
+            try:
+                ax.contour(phi_masked, levels=levels, colors=level_colors, linewidths=1.35, alpha=0.92)
+            except ValueError:
+                pass
+        for g_p, g_v in zip(gt_pts_list, gt_valid_list):
+            g_flat = g_p[g_v]
+            if g_flat.shape[0] == 0:
+                continue
+            m = np.abs(g_flat[:, ax_slice] - mid) <= 1.25
+            if m.any():
+                ax.scatter(
+                    g_flat[m, ax_h], g_flat[m, ax_v], s=14,
+                    facecolors="none", edgecolors="white", linewidths=0.9, zorder=5,
+                )
+        ax.set_title(stitle, fontsize=9)
+        ax.axis("off")
+
+    # [0, 3]: Recto band_p vs unclipped phi_fine = k contours
+    band_sl = band_vol[mid]
+    axes[0, 3].imshow(band_sl, cmap="magma", vmin=0.0, vmax=1.0)
+    phi_xy_m = np.ma.masked_where(ct_np[mid] == 0, phi_fine[mid])
+    if levels:
+        try:
+            axes[0, 3].contour(phi_xy_m, levels=levels, colors="cyan", linewidths=1.15, alpha=0.85)
+        except ValueError:
+            pass
+    axes[0, 3].set_title(f"Recto band + unclipped phi_fine=k (Z={mid})", fontsize=9)
+    axes[0, 3].axis("off")
+
+    # Row 1: Implicit phase + encoder diagnostics @ Z=mid
+    axes[1, 0].imshow(np.sin(2.0 * np.pi * phi_fine[mid]), cmap="RdBu_r", vmin=-1, vmax=1)
+    axes[1, 0].set_title(f"sin(2 pi phi_fine) @ Z={mid}", fontsize=9)
+    axes[1, 0].axis("off")
+
+    nrm_key = "normal" if "normal" in enc else "normal_zyx"
+    norm_sl = enc[nrm_key][batch_idx, :, mid].detach().float().cpu().numpy()
+    if nrm_key == "normal_zyx":
+        norm_sl = norm_sl[::-1]
+    norm_sl = norm_sl / np.maximum(np.linalg.norm(norm_sl, axis=0, keepdims=True), 1e-6)
+    norm_rgb = np.clip(0.5 * (np.transpose(norm_sl, (1, 2, 0)) + 1.0), 0.0, 1.0)
+    axes[1, 1].imshow(norm_rgb)
+    h_sl, w_sl = band_sl.shape
+    qs = max(6, min(h_sl, w_sl) // 20)
+    ys, xs = np.mgrid[qs // 2 : h_sl : qs, qs // 2 : w_sl : qs]
+    qm = band_sl[ys, xs] > 0.45
+    if qm.any():
+        axes[1, 1].quiver(
+            xs[qm], ys[qm], norm_sl[0, ys[qm], xs[qm]], norm_sl[1, ys[qm], xs[qm]],
+            angles="xy", scale_units="xy", scale=1.0 / (qs * 0.75),
+            color="black", width=0.004, headwidth=3.5, headlength=4.0, alpha=0.85,
+        )
+    axes[1, 1].set_title(f"Pred normal RGB (XYZ) + quiver @ Z={mid}", fontsize=9)
+    axes[1, 1].axis("off")
+
+    im_ph = axes[1, 2].imshow(phi_fine[mid], cmap="turbo")
+    fig.colorbar(im_ph, ax=axes[1, 2], fraction=0.046)
+    axes[1, 2].set_title(f"Aligned+refined phi_fine @ Z={mid}", fontsize=9)
+    axes[1, 2].axis("off")
+
+    im_dp = axes[1, 3].imshow(delta_phi[mid], cmap="RdBu_r", vmin=-0.45, vmax=0.45)
+    fig.colorbar(im_dp, ax=axes[1, 3], fraction=0.046)
+    axes[1, 3].set_title(f"Sub-voxel residual delta_phi @ Z={mid}", fontsize=9)
+    axes[1, 3].axis("off")
+
+    # Row 2: XZ curvature view + delta_phi XZ + embedding PCA + monotonicity ratio
+    axes[2, 0].imshow(np.sin(2.0 * np.pi * phi_fine[:, mid, :]), cmap="RdBu_r", vmin=-1, vmax=1)
+    axes[2, 0].set_title(f"sin(2 pi phi_fine) @ Y={mid} (XZ)", fontsize=9)
+    axes[2, 0].axis("off")
+
+    im_dpxz = axes[2, 1].imshow(delta_phi[:, mid, :], cmap="RdBu_r", vmin=-0.45, vmax=0.45)
+    fig.colorbar(im_dpxz, ax=axes[2, 1], fraction=0.046)
+    axes[2, 1].set_title(f"delta_phi @ Y={mid} (XZ)", fontsize=9)
+    axes[2, 1].axis("off")
+
+    emb_vol = enc["embedding"][batch_idx].detach().float()
+    ed, eh, ew = emb_vol.shape[1:]
+    mid_e = min(int(round(mid * ed / max(ct_np.shape[0], 1))), ed - 1)
+    emb_sl = emb_vol[:, mid_e].cpu().numpy()
+    flat_e = emb_sl.reshape(emb_sl.shape[0], -1).T
+    flat_c = flat_e - flat_e.mean(axis=0, keepdims=True)
+    _, _, vt = np.linalg.svd(flat_c[:: max(1, flat_c.shape[0] // 2048)], full_matrices=False)
+    pca_rgb = (flat_c @ vt[:3].T).reshape(eh, ew, 3)
+    p_lo, p_hi = np.percentile(pca_rgb, 2), np.percentile(pca_rgb, 98)
+    pca_rgb = np.clip((pca_rgb - p_lo) / max(p_hi - p_lo, 1e-5), 0.0, 1.0)
+    axes[2, 2].imshow(pca_rgb)
+    axes[2, 2].set_title(f"Encoder embedding PCA @ Z={mid}", fontsize=9)
+    axes[2, 2].axis("off")
+
+    # Monotonicity ratio: (grad phi_fine . grad phi_aligned) / |grad phi_aligned|^2 @ Z=mid
+    ga_z, ga_y, ga_x = np.gradient(phi_aligned)
+    gf_z, gf_y, gf_x = np.gradient(phi_fine)
+    ga_n2 = ga_z[mid] ** 2 + ga_y[mid] ** 2 + ga_x[mid] ** 2
+    dot_sl = ga_z[mid] * gf_z[mid] + ga_y[mid] * gf_y[mid] + ga_x[mid] * gf_x[mid]
+    mono_ratio = np.where(ga_n2 > 1e-6, dot_sl / np.maximum(ga_n2, 1e-6), 1.0)
+    im_mr = axes[2, 3].imshow(mono_ratio, cmap="RdYlGn", vmin=0.0, vmax=1.5)
+    fig.colorbar(im_mr, ax=axes[2, 3], fraction=0.046)
+    axes[2, 3].set_title(f"Monotonicity ratio @ Z={mid}", fontsize=9)
+    axes[2, 3].axis("off")
+
+    fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=125)
+    plt.close(fig)
+
+
 @torch.no_grad()
 def run_validation(
     model: AtlasSurfaceModel,
@@ -278,8 +427,9 @@ def run_validation(
 
 
 class _EMA:
-    def __init__(self, model: nn.Module, decay: float = 0.999):
-        self.decay = decay
+    def __init__(self, model: nn.Module, decay: float = 0.999, num_updates: int = 0):
+        self.decay = float(decay)
+        self.num_updates = max(0, int(num_updates))
         self.shadow = {
             k: v.detach().clone().float()
             for k, v in model.named_parameters()
@@ -288,7 +438,8 @@ class _EMA:
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
-        d = self.decay
+        self.num_updates += 1
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
         sh_fp32: list[torch.Tensor] = []
         pr_fp32: list[torch.Tensor] = []
         for k, v in model.named_parameters():

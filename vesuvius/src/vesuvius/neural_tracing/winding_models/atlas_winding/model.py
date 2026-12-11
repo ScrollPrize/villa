@@ -114,8 +114,11 @@ class AtlasWindingModel(nn.Module):
         )
         self.winding_stem: nn.Module | None = None
         if self.winding_head_mode == "half_res_fuse":
-            # Shared heavy 3x3x3 conv stem at /2 (96^3), trilinearly upsampled & fused with full-res
-            # decoder `feat` (32 ch) via lightweight 1x1x1 MLPs at full 192^3 resolution.
+            # Shared heavy 3x3x3 conv stem at /2 (96^3):
+            # - embed_head fuses stem_full with full-res `feat` via a lightweight 1x1x1 MLP at 192^3
+            #   for 1-voxel sharp touching-wrap boundaries.
+            # - phase_head predicts smooth phase at /2 (96^3) from stem_half alone and trilinearly
+            #   upsamples to 192^3 so sharp band-ridge ripples in `feat` never induce sawtooth phase.
             self.winding_stem = nn.Sequential(
                 Block(c1 + 32, 48),
                 Block(48, 32),
@@ -127,10 +130,10 @@ class AtlasWindingModel(nn.Module):
                 nn.Conv3d(48, self.embed_dim, 1),
             )
             self.phase_head = ConvGNSiLUConv3d(
-                nn.Conv3d(c0 + 32, 48, 1, bias=False),
-                nn.GroupNorm(8, 48),
+                nn.Conv3d(32, 32, 3, padding=1, bias=False),
+                nn.GroupNorm(8, 32),
                 nn.SiLU(),
-                nn.Conv3d(48, 1, 1),
+                nn.Conv3d(32, 1, 1),
             )
         else:
             head_in = (c1 + 32) if self.half_res_winding_heads else (c0 + 32)
@@ -233,12 +236,12 @@ class AtlasWindingModel(nn.Module):
                 fused = torch.cat((feat, stem_full.to(feat.dtype)), dim=1)
                 if use_ckpt:
                     embedding = F.normalize(checkpoint(self.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)
-                    phase = checkpoint(self.phase_head, fused, use_reentrant=False).float()
+                    phase_half = checkpoint(self.phase_head, stem_half, use_reentrant=False).float()
                 else:
                     embedding = F.normalize(self.embed_head(fused).float(), dim=1, eps=1e-6)
-                    phase = self.phase_head(fused).float()
+                    phase_half = self.phase_head(stem_half).float()
+                phase = trilinear_upsample_3d(phase_half, (d, h, w))
                 emb_half = None
-                phase_half = None
             elif self.half_res_winding_heads:
                 ctx_half = trilinear_upsample_3d(self.token_ctx(tokens), (d // 2, h // 2, w // 2))
                 fused_half = torch.cat((y_half, ctx_half.to(y_half.dtype)), dim=1)

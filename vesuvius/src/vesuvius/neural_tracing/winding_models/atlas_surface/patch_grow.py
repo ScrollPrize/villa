@@ -198,8 +198,11 @@ def load_surface_model(
         meta.update(ckpt["cfg"])
 
     surface_decoder_mode = meta.get("surface_decoder_mode")
-    if surface_decoder_mode is None and any(k.startswith("stack3d_unet_refiner.") for k in raw_sd):
-        surface_decoder_mode = "tps_stack3d"
+    if surface_decoder_mode is None:
+        if any(k.startswith("implicit_phase_refiner.") for k in raw_sd):
+            surface_decoder_mode = "implicit_phase"
+        elif any(k.startswith("stack3d_unet_refiner.") for k in raw_sd):
+            surface_decoder_mode = "tps_stack3d"
     surface_decoder_mode = str(surface_decoder_mode or "transformer")
 
     uv_q = raw_sd.get("uv_query")
@@ -260,6 +263,8 @@ def load_surface_model(
         "use_cross_sheet_attn": bool(meta.get("use_cross_sheet_attn", False)),
         "cross_sheet_pool_grid": int(meta.get("cross_sheet_pool_grid", 5)),
         "coarse_span_scale": float(meta.get("coarse_span_scale", 1.0)),
+        "refine_final_dphi_scale": float(meta.get("refine_final_dphi_scale", 1.0)),
+        "coarse_dphi_sigma": float(meta.get("coarse_dphi_sigma", 0.35)),
         "embed_dim": int(meta.get("embed_dim", 32)),
         "half_res_winding_heads": bool(meta.get("half_res_winding_heads", False)),
         "winding_head_mode": winding_head_mode,
@@ -270,6 +275,7 @@ def load_surface_model(
         "tps_n_ctrl": int(meta.get("tps_n_ctrl", 256)),
         "tps_reg": float(meta.get("tps_reg", 0.05)),
         "tps_clip_res_vx": float(meta.get("tps_clip_res_vx", 4.0)),
+        "implicit_phase_cap": float(meta.get("implicit_phase_cap", 0.45)),
         "token_refine_dilations": token_refine_dilations,
         "freeze_encoder": True,
         "pretrained_atlas": False,
@@ -866,9 +872,9 @@ def _bilinear_eval_and_jac(
     u: np.ndarray,
     v: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    G = grid.shape[0]
-    uc = np.clip(u, 0.0, G - 1.0001)
-    vc = np.clip(v, 0.0, G - 1.0001)
+    H, W = grid.shape[0], grid.shape[1]
+    uc = np.clip(u, 0.0, H - 1.0001)
+    vc = np.clip(v, 0.0, W - 1.0001)
     u0 = np.floor(uc).astype(np.int64)
     v0 = np.floor(vc).astype(np.int64)
     fu = (uc - u0)[:, None]
@@ -886,9 +892,9 @@ def _bilinear_eval_and_jac(
 
 
 def _bilinear_sample_2d(arr: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
-    G = arr.shape[0]
-    uc = np.clip(u, 0.0, G - 1.0001)
-    vc = np.clip(v, 0.0, G - 1.0001)
+    H, W = arr.shape[0], arr.shape[1]
+    uc = np.clip(u, 0.0, H - 1.0001)
+    vc = np.clip(v, 0.0, W - 1.0001)
     u0 = np.floor(uc).astype(np.int64)
     v0 = np.floor(vc).astype(np.int64)
     fu = (uc - u0).astype(np.float32)
@@ -901,6 +907,82 @@ def _bilinear_sample_2d(arr: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.nda
     p01 = arr[u0, v0 + 1]
     p11 = arr[u0 + 1, v0 + 1]
     return (1.0 - fu) * (1.0 - fv) * p00 + fu * (1.0 - fv) * p10 + (1.0 - fu) * fv * p01 + fu * fv * p11
+
+
+def _reparameterize_mesh_to_frame(
+    pts_mesh: np.ndarray,
+    anc_loc: np.ndarray,
+    frame_zyx: np.ndarray,
+    spacing: float,
+    *,
+    n_iters: int = 5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Resample a cube-frame (G, G, 3) surface mesh onto the canvas-aligned (anc_loc, frame_zyx) grid.
+
+    Uses local Jacobian initialization + damped 2D Newton inversion on the bilinear surface so
+    `(p(rr, cc) - anc_loc) . tu == u_q` and `(p(rr, cc) - anc_loc) . tv == v_q`.
+    Returns `(pts_out, valid_out, rr_map, cc_map)`.
+    """
+    G = int(pts_mesh.shape[0])
+    half_idx = 0.5 * (G - 1)
+    half_vx = half_idx * float(spacing)
+    pts64 = pts_mesh.astype(np.float64)
+    anc64 = anc_loc.astype(np.float64)
+    tu = frame_zyx[0].astype(np.float64)
+    tv = frame_zyx[1].astype(np.float64)
+
+    # Locate closest mesh vertex to anc_loc and estimate local Jacobian [dp/dr, dp/dc]
+    d2_anc = np.sum((pts64 - anc64[None, None, :]) ** 2, axis=-1)
+    r0, c0 = np.unravel_index(int(np.argmin(d2_anc)), (G, G))
+    r_lo, r_hi = max(0, r0 - 1), min(G - 1, r0 + 1)
+    c_lo, c_hi = max(0, c0 - 1), min(G - 1, c0 + 1)
+    dr = (pts64[r_hi, c0] - pts64[r_lo, c0]) / max(r_hi - r_lo, 1)
+    dc = (pts64[r0, c_hi] - pts64[r0, c_lo]) / max(c_hi - c_lo, 1)
+
+    J2 = np.array([[np.dot(tu, dr), np.dot(tu, dc)], [np.dot(tv, dr), np.dot(tv, dc)]], dtype=np.float64)
+    det_j = float(J2[0, 0] * J2[1, 1] - J2[0, 1] * J2[1, 0])
+    if abs(det_j) < 1e-6:
+        uu_i, vv_i = np.meshgrid(np.arange(G, dtype=np.float32), np.arange(G, dtype=np.float32), indexing="ij")
+        return pts_mesh.astype(np.float32), np.zeros((G, G), dtype=bool), uu_i, vv_i
+    J2_inv = np.linalg.inv(J2)
+
+    offs = np.linspace(-half_vx, half_vx, G, dtype=np.float64)
+    u_q, v_q = np.meshgrid(offs, offs, indexing="ij")
+    rel0 = pts64[r0, c0] - anc64
+    du0 = u_q - float(np.dot(rel0, tu))
+    dv0 = v_q - float(np.dot(rel0, tv))
+    rr = (float(r0) + J2_inv[0, 0] * du0 + J2_inv[0, 1] * dv0).reshape(-1)
+    cc = (float(c0) + J2_inv[1, 0] * du0 + J2_inv[1, 1] * dv0).reshape(-1)
+    uq_f = u_q.reshape(-1)
+    vq_f = v_q.reshape(-1)
+
+    for _ in range(n_iters):
+        p, dpr, dpc = _bilinear_eval_and_jac(pts64, rr, cc)
+        rel = p - anc64[None, :]
+        eu = uq_f - (rel @ tu)
+        ev = vq_f - (rel @ tv)
+        a00 = dpr @ tu
+        a01 = dpc @ tu
+        a10 = dpr @ tv
+        a11 = dpc @ tv
+        det = a00 * a11 - a01 * a10
+        ok = np.abs(det) > 1e-6
+        inv_det = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+        sr = np.clip((a11 * eu - a01 * ev) * inv_det, -2.0, 2.0)
+        sc = np.clip((-a10 * eu + a00 * ev) * inv_det, -2.0, 2.0)
+        rr = np.clip(rr + sr, 0.0, G - 1.0001)
+        cc = np.clip(cc + sc, 0.0, G - 1.0001)
+
+    p_fin, _, _ = _bilinear_eval_and_jac(pts64, rr, cc)
+    rel_fin = p_fin - anc64[None, :]
+    err_uv = np.hypot(uq_f - (rel_fin @ tu), vq_f - (rel_fin @ tv))
+    in_b = (rr > 0.01) & (rr < G - 1.01) & (cc > 0.01) & (cc < G - 1.01) & (err_uv <= 0.5 * float(spacing))
+    return (
+        p_fin.reshape(G, G, 3).astype(np.float32),
+        in_b.reshape(G, G),
+        rr.reshape(G, G).astype(np.float32),
+        cc.reshape(G, G).astype(np.float32),
+    )
 
 
 def align_patch_uv_to_overlap(
@@ -1033,9 +1115,12 @@ def _estimate_winding_from_overlap(
     pts_t = torch.from_numpy(pts_in[None].astype(np.float32)).to(device)
     ci = torch.zeros(1, dtype=torch.long, device=device)
 
+    c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
     bp = _sample_grouped_3d(enc["band_p"], ci, pts_t)[0, :, 0].float().cpu().numpy()
     ph = _sample_grouped_3d(enc["phase"], ci, pts_t)[0, :, 0].float().cpu().numpy()
-    em = F.normalize(_sample_grouped_3d(enc["embedding"], ci, pts_t)[0].float(), dim=-1, eps=1e-6).cpu().numpy()
+    em = F.normalize(
+        _sample_grouped_3d(enc["embedding"], ci, pts_t, coord_shape=c_shape)[0].float(), dim=-1, eps=1e-6
+    ).cpu().numpy()
 
     w_spatial = np.exp(-0.5 * d2_in / (float(sigma_cells) ** 2))
     w = np.maximum(bp, 0.02) * w_spatial
@@ -1079,9 +1164,10 @@ def _snap_anchor_to_same_winding(
     pts_t = torch.from_numpy(pts[None]).to(device)
     ci = torch.zeros(1, dtype=torch.long, device=device)
 
+    c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
     bp = _sample_grouped_3d(enc["band_p"], ci, pts_t)[0, :, 0].float()
     ph = _sample_grouped_3d(enc["phase"], ci, pts_t)[0, :, 0].float()
-    em = F.normalize(_sample_grouped_3d(enc["embedding"], ci, pts_t)[0].float(), dim=-1, eps=1e-6)
+    em = F.normalize(_sample_grouped_3d(enc["embedding"], ci, pts_t, coord_shape=c_shape)[0].float(), dim=-1, eps=1e-6)
     cos = (em @ emb_m[0].float())
     dphi = (ph - phi_m[0].float()).abs()
     score = bp * torch.sigmoid((cos - 0.60) * 8.0) * torch.exp(-0.5 * (dphi / 0.25).square())
@@ -1272,7 +1358,12 @@ def grow_surface_from_seed(
                         ci_ov = torch.zeros(1, dtype=torch.long, device=dev)
                         bp_ov = _sample_grouped_3d(enc["band_p"], ci_ov, ov_t)[0, :, 0].float().cpu().numpy()
                         ph_ov = _sample_grouped_3d(enc["phase"], ci_ov, ov_t)[0, :, 0].float().cpu().numpy()
-                        em_ov = F.normalize(_sample_grouped_3d(enc["embedding"], ci_ov, ov_t)[0].float(), dim=-1, eps=1e-6)
+                        c_shape_ov = tuple(int(v) for v in enc["band_p"].shape[2:])
+                        em_ov = F.normalize(
+                            _sample_grouped_3d(enc["embedding"], ci_ov, ov_t, coord_shape=c_shape_ov)[0].float(),
+                            dim=-1,
+                            eps=1e-6,
+                        )
                         cos_ov = (em_ov @ emb_m[0].float()).cpu().numpy()
                         dphi_ov = np.abs(ph_ov - float(phi_m[0].item()))
                         bad_w = (bp_ov >= 0.25) & (dphi_ov >= 0.65) & (cos_ov <= 0.35)
@@ -1294,7 +1385,12 @@ def grow_surface_from_seed(
                 align_ok = bp_a >= 0.35
                 if align_ok and phi_m is not None and emb_m is not None:
                     ph_a = float(_sample_grouped_3d(enc["phase"], ci_a, pt_a)[0, 0, 0].item())
-                    em_a = F.normalize(_sample_grouped_3d(enc["embedding"], ci_a, pt_a)[0, 0].float(), dim=-1, eps=1e-6)
+                    c_shape_a = tuple(int(v) for v in enc["band_p"].shape[2:])
+                    em_a = F.normalize(
+                        _sample_grouped_3d(enc["embedding"], ci_a, pt_a, coord_shape=c_shape_a)[0, 0].float(),
+                        dim=-1,
+                        eps=1e-6,
+                    )
                     cos_a = float((em_a * emb_m[0].float()).sum().item())
                     align_ok = (cos_a >= 0.55) and (abs(ph_a - float(phi_m[0].item())) <= 0.35)
                 if align_ok:
@@ -1316,22 +1412,40 @@ def grow_surface_from_seed(
             )
 
         p_loc = pred["pts_33"][0].float().cpu().numpy()
-        if "valid_mask" in pred:
+        reparam_rc: tuple[np.ndarray, np.ndarray] | None = None
+        v_reparam: np.ndarray | None = None
+        if model.surface_decoder_mode == "tps_stack3d":
+            p_loc, v_reparam, rr_m, cc_m = _reparameterize_mesh_to_frame(
+                p_loc, anc_loc, frame_zyx, float(model.spacing)
+            )
+            reparam_rc = (rr_m, cc_m)
+            pts_eval_t = torch.from_numpy(p_loc[None]).to(dev)
+        else:
+            pts_eval_t = pred["pts_33"].detach().float()
+
+        if "valid_mask" in pred and reparam_rc is None:
             v_prob = pred["valid_mask"][0].float().cpu().numpy()
-        elif "valid_33" in pred:
+        elif "valid_33" in pred and reparam_rc is None:
             v_prob = pred["valid_33"][0].float().sigmoid().cpu().numpy()
         else:
             from vesuvius.neural_tracing.winding_models.atlas_surface.losses import compute_surface_valid_mask
 
-            v_prob = compute_surface_valid_mask(pred["pts_33"], enc, ci, spacing=float(model.spacing))[0].float().cpu().numpy()
+            v_prob = compute_surface_valid_mask(pts_eval_t, enc, ci, spacing=float(model.spacing))[0].float().cpu().numpy()
+        if v_reparam is not None:
+            v_prob = np.where(v_reparam, v_prob, 0.0).astype(np.float32)
         phi_used = pred["phi_m"][0]
         emb_used = pred["emb_m"][0]
 
         # Sample encoder fields at predicted vertices AND quad centers for wrap-ramp & air-bridge cutting
-        pts_flat = pred["pts_33"].detach().float().reshape(1, G * G, 3)
+        pts_flat = pts_eval_t.reshape(1, G * G, 3)
         bp_s = _sample_grouped_3d(enc["band_p"], ci, pts_flat)[0, :, 0].float().cpu().numpy().reshape(G, G)
         ph_s = _sample_grouped_3d(enc["phase"], ci, pts_flat)[0, :, 0].float().cpu().numpy().reshape(G, G)
-        em_s = F.normalize(_sample_grouped_3d(enc["embedding"], ci, pts_flat)[0].float(), dim=-1, eps=1e-6)
+        c_shape_s = tuple(int(v) for v in enc["band_p"].shape[2:])
+        em_s = F.normalize(
+            _sample_grouped_3d(enc["embedding"], ci, pts_flat, coord_shape=c_shape_s)[0].float(),
+            dim=-1,
+            eps=1e-6,
+        )
         cos_s = (em_s @ emb_used.float()).cpu().numpy().reshape(G, G)
         dphi_s = np.abs(ph_s - float(phi_used.item()))
 
@@ -1342,10 +1456,10 @@ def grow_surface_from_seed(
             n_enc_s = n_enc_t.cpu().numpy().reshape(G, G, 3)
             if cfg.min_quad_band_p > 0.0:
                 q_mid = 0.25 * (
-                    pred["pts_33"][:, :-1, :-1]
-                    + pred["pts_33"][:, 1:, :-1]
-                    + pred["pts_33"][:, :-1, 1:]
-                    + pred["pts_33"][:, 1:, 1:]
+                    pts_eval_t[:, :-1, :-1]
+                    + pts_eval_t[:, 1:, :-1]
+                    + pts_eval_t[:, :-1, 1:]
+                    + pts_eval_t[:, 1:, 1:]
                 ).detach().float().reshape(1, (G - 1) * (G - 1), 3)
                 q_band_s = _sample_grouped_3d(enc["band_p"], ci, q_mid)[0, :, 0].float().cpu().numpy().reshape(G - 1, G - 1)
 
@@ -1408,6 +1522,8 @@ def grow_surface_from_seed(
             refine_steps = pred.get("pts_refine_steps")
             if isinstance(refine_steps, list) and len(refine_steps) >= 2:
                 step_d = (refine_steps[-1][0].float() - refine_steps[-2][0].float()).norm(dim=-1).cpu().numpy()
+                if reparam_rc is not None:
+                    step_d = _bilinear_sample_2d(step_d, reparam_rc[0], reparam_rc[1])
                 w_stab = np.exp(-0.5 * (step_d / 1.5) ** 2)
             else:
                 w_stab = 1.0
@@ -1570,7 +1686,12 @@ def grow_surface_from_seed(
                     ref_t = torch.from_numpy(ref_loc[in_ref][None].astype(np.float32)).to(dev)
                     bp_r = _sample_grouped_3d(enc["band_p"], ci, ref_t)[0, :, 0].float().cpu().numpy()
                     ph_r = _sample_grouped_3d(enc["phase"], ci, ref_t)[0, :, 0].float().cpu().numpy()
-                    em_r = F.normalize(_sample_grouped_3d(enc["embedding"], ci, ref_t)[0].float(), dim=-1, eps=1e-6)
+                    c_shape_r = tuple(int(v) for v in enc["band_p"].shape[2:])
+                    em_r = F.normalize(
+                        _sample_grouped_3d(enc["embedding"], ci, ref_t, coord_shape=c_shape_r)[0].float(),
+                        dim=-1,
+                        eps=1e-6,
+                    )
                     cos_r = (em_r @ emb_used.float()).cpu().numpy()
                     dphi_r = np.abs(ph_r - float(phi_used.item()))
                     same_wrap_cert = (bp_r >= 0.35) & (dphi_r < 0.25) & (cos_r > 0.75)

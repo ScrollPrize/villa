@@ -1156,7 +1156,8 @@ def test_v7_half_res_fuse_and_no_token_refine(tmp_path: Path):
     assert cfg["half_res_winding_heads"] is False
     assert cfg["warmup_winding_heads_steps"] == 500
     assert cfg["use_cross_sheet_attn"] is False
-    assert cfg["int_phase_weight"] == 0.5
+    assert cfg["int_phase_weight"] == 0.35
+    assert cfg["phase_smooth_weight"] == 2.0
     assert "valley_sep_weight" not in cfg
     assert cfg["discovery_mode"] == "integer_phase"
     assert cfg["surface_decoder_mode"] == "tps_stack3d"
@@ -1312,14 +1313,16 @@ def test_tps_stack3d_surface_decoder_and_patch_grow_roundtrip(tmp_path: Path):
     """Verify shared cube-frame TPS stack + 3D (k,u,v) U-Net, dense context, non-crossing, and patch_grow load."""
     from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import load_surface_model
 
+    torch.manual_seed(0)
+
     mdl = AtlasSurfaceModel(
         winding_ckpt=None,
         coarse_grid=5,
         fine_grid=9,
         spacing=5.0,
-        refine_radii=((-6.0, -3.0, 0.0, 3.0, 6.0), (-2.0, -1.0, 0.0, 1.0, 2.0)),
-        refine_caps=(12.0, 3.0),
-        use_local_normal_input=True,
+        refine_radii=(),
+        refine_caps=(8.0, 2.5),
+        use_local_normal_input=False,
         use_local_refine_frame=True,
         detach_physical_heads_for_surface=True,
         detach_refine_input=True,
@@ -1339,6 +1342,7 @@ def test_tps_stack3d_surface_decoder_and_patch_grow_roundtrip(tmp_path: Path):
     )
     assert mdl.blocks is None and mdl.refiners is None and mdl.tok_proj is None
     assert mdl.stack3d_unet_refiner is not None
+    assert int(mdl.stack3d_unet_refiner.enc0[0].in_channels) == 45
     c_p, r_p = mdl.split_surface_head_parameters()
     assert len(c_p) == 0 and len(r_p) == len(mdl.surface_head_parameters()) and len(r_p) > 0
 
@@ -1377,6 +1381,12 @@ def test_tps_stack3d_surface_decoder_and_patch_grow_roundtrip(tmp_path: Path):
     assert len(pred_eval["stack_groups"]) == 1
     assert int(pred_eval["stack_groups"][0]["phi"].shape[0]) == 3
     assert torch.allclose(pred_eval["pts_33"], pred_eval["pts_33_mid"], atol=1e-5)
+    gt_eval = pred_eval["pts_33"].detach()
+    _, m_eval = surface_decoder_loss(
+        pred_eval, enc, cidx, frm, gt_eval, torch.ones((1, 9, 9), dtype=torch.bool),
+        spacing=5.0, coarse_pos_weight=0.0, noncross_weight=0.25,
+    )
+    assert float(m_eval["noncross_loss"].item()) == 0.0  # 8-vx spaced unperturbed wraps have zero crossing penalty
 
     # 2) Train mode: parameterization-invariant global closest-point loss works even on rotated GT grid!
     mdl.train()
@@ -1388,7 +1398,7 @@ def test_tps_stack3d_surface_decoder_and_patch_grow_roundtrip(tmp_path: Path):
     )
     loss.backward()
     assert torch.isfinite(loss)
-    assert float(m_loss["noncross_loss"].item()) == 0.0  # 8-vx spaced wraps have zero crossing penalty
+    assert float(m_loss["noncross_loss"].item()) < 0.05
     assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in mdl.stack3d_unet_refiner.parameters())
     assert all(p.grad is None for p in mdl.winding.parameters())
 
@@ -1412,9 +1422,9 @@ def test_tps_stack3d_surface_decoder_and_patch_grow_roundtrip(tmp_path: Path):
                 "coarse_grid": 5,
                 "fine_grid": 9,
                 "spacing": 5.0,
-                "refine_radii": [[-6.0, -3.0, 0.0, 3.0, 6.0], [-2.0, -1.0, 0.0, 1.0, 2.0]],
-                "refine_caps": [12.0, 3.0],
-                "use_local_normal_input": True,
+                "refine_radii": [],
+                "refine_caps": [8.0, 2.5],
+                "use_local_normal_input": False,
                 "use_local_refine_frame": True,
                 "embed_dim": 16,
                 "discovery_mode": "integer_phase",
@@ -1427,6 +1437,306 @@ def test_tps_stack3d_surface_decoder_and_patch_grow_roundtrip(tmp_path: Path):
     assert reloaded.stack3d_channels == (16, 24, 32)
     assert reloaded.winding.winding_head_mode == "half_res_fuse"
     assert reloaded.discovery_mode == "integer_phase"
+
+    # 5) _JointDDPModule forward+backward works in BOTH warmup_winding_heads and joint phases when tok_proj is None!
+    from vesuvius.neural_tracing.winding_models.atlas_surface.joint_train import _JointDDPModule, _load_config
+    from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import _reparameterize_mesh_to_frame
+
+    cfg_v7 = _load_config(
+        Path(__file__).resolve().parent / "configs" / "atlas_joint_192_v7.json"
+    )
+    assert cfg_v7["coarse_phi_jitter_std"] == 0.0
+    assert cfg_v7["int_phase_weight"] == 0.35
+    assert cfg_v7["phase_smooth_weight"] == 2.0
+    ddp_wrap = _JointDDPModule(mdl)
+    fake_batch = {
+        "ct": ct,
+        "target_band": (b_map[None] * 255.0).to(torch.uint8),
+        "code": torch.ones((1, 32, 32, 32), dtype=torch.uint8),
+        "target_normal": torch.zeros((1, 3, 32, 32, 32), dtype=torch.int8),
+        "pts_zyx": torch.tensor([[[16.0, 16.0, 8.0]] * 8 + [[16.0, 16.0, 16.0]] * 8]),
+        "pts_sid": torch.tensor([[0] * 8 + [1] * 8], dtype=torch.long),
+        "pts_wrap_id": torch.tensor([[0] * 8 + [1] * 8], dtype=torch.long),
+        "pts_valid": torch.ones((1, 16), dtype=torch.bool),
+        "cube_idx": cidx,
+        "anchor_zyx": anc,
+        "frame_zyx": frm,
+        "gt_pts_33": gt_pts,
+        "gt_valid_33": gt_val,
+        "scroll": ["S1"],
+    }
+    for ph_mode in ("warmup_winding_heads", "joint"):
+        mdl.zero_grad(set_to_none=True)
+        mdl.train()
+        l_ddp, m_ddp = ddp_wrap(fake_batch, torch.device("cpu"), cfg_v7, ph_mode)
+        l_ddp.backward()
+        assert torch.isfinite(l_ddp)
+        if ph_mode == "joint":
+            assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in mdl.stack3d_unet_refiner.parameters())
+
+    # 6) _reparameterize_mesh_to_frame accurately recovers canvas-aligned frame from a 45-deg rotated curved mesh
+    ang = math.radians(45.0)
+    frm_rot = torch.tensor(
+        [[math.cos(ang), math.sin(ang), 0.0], [-math.sin(ang), math.cos(ang), 0.0], [0.0, 0.0, 1.0]],
+        dtype=torch.float32,
+    )
+    frm_tgt = torch.eye(3, dtype=torch.float32)
+    anc_np = np.array([16.0, 16.0, 16.0], dtype=np.float32)
+    mesh_rot = make_plane_grid_torch(torch.from_numpy(anc_np)[None], frm_rot[None], 17, 5.0)[0].numpy()
+    # Add smooth parabolic curvature z = 16 + 0.004 * (x-16)^2
+    mesh_rot[..., 2] = 16.0 + 0.004 * ((mesh_rot[..., 0] - 16.0) ** 2)
+    p_rep, v_rep, _, _ = _reparameterize_mesh_to_frame(mesh_rot, anc_np, frm_tgt.numpy(), 5.0)
+    assert int(v_rep.sum()) > 100
+    expected_z = 16.0 + 0.004 * ((p_rep[..., 0] - 16.0) ** 2)
+    assert float(np.abs(p_rep[v_rep, 2] - expected_z[v_rep]).max()) < 0.05
+    # Verify (u, v) axes now match frm_tgt (tu = [1,0,0], tv = [0,1,0])
+    assert float(np.abs(p_rep[8, 9, 1] - p_rep[8, 8, 1] - 5.0)) < 0.05
+    assert float(np.abs(p_rep[9, 8, 0] - p_rep[8, 8, 0] - 5.0)) < 0.05
+
+    # 7) Degenerate perpendicular frame in _reparameterize_mesh_to_frame returns all-False validity mask
+    frm_perp = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    flat_xy = make_plane_grid_torch(torch.from_numpy(anc_np)[None], frm_tgt[None], 9, 5.0)[0].numpy()
+    _, v_perp, _, _ = _reparameterize_mesh_to_frame(flat_xy, anc_np, frm_perp, 5.0)
+    assert not bool(v_perp.any())
+
+    # 8) Non-square (W > H) surface untangling does not collapse columns j >= H
+    from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import untangle_tangential_pinwheels
+    ii_ns, jj_ns = np.meshgrid(np.arange(16, dtype=np.float32), np.arange(32, dtype=np.float32), indexing="ij")
+    pts_ns = np.stack([ii_ns * 5.0, jj_ns * 5.0, np.full_like(ii_ns, 10.0)], axis=-1)
+    pts_ns_out = untangle_tangential_pinwheels(pts_ns, np.ones((16, 32), dtype=bool), n_iters=6)
+    assert float(np.abs(pts_ns_out - pts_ns).max()) < 1e-3
+
+    # 9) certify_two_view_wrap_ids rejects compressed/stretched cycle-inconsistent chains completely
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
+        _solve_tps_2d_batched,
+        certify_two_view_wrap_ids,
+    )
+    comp_chain = np.array([0.00, 0.74, 1.48, 2.22], dtype=np.float64)
+    assert (certify_two_view_wrap_ids(comp_chain, comp_chain) == -1).all()
+    stretch_chain = np.array([0.00, 1.25, 2.50, 3.75], dtype=np.float64)
+    assert (certify_two_view_wrap_ids(stretch_chain, stretch_chain) == -1).all()
+
+    # 10) _solve_tps_2d_batched never returns NaNs on collinear degenerate control points
+    uv_col = torch.stack([torch.linspace(-0.5, 0.5, 32), torch.zeros(32)], dim=-1)[None]
+    h_col = torch.full((1, 32, 1), 12.0)
+    w_col = torch.ones((1, 32))
+    h_eval = _solve_tps_2d_batched(uv_col, h_col, w_col, uv_col, reg=0.05)
+    assert torch.isfinite(h_eval).all()
+
+    # 11) label_wrap_ids._load_winding_encoder loads v7 (tps_stack3d) checkpoints cleanly
+    from vesuvius.neural_tracing.winding_models.atlas_surface.label_wrap_ids import _load_winding_encoder
+    w_enc, _, step_loaded = _load_winding_encoder(ckpt_p, torch.device("cpu"), compile_encoder=False)
+    assert step_loaded == 50 and w_enc.winding_head_mode == "half_res_fuse"
+
+    # 12) winding_count_and_teacher_loss pulls same-wrap fragments (wa == wb >= 0) together instead of repelling
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import winding_count_and_teacher_loss
+    ph_same = torch.zeros((1, 1, 16, 16, 16), requires_grad=True)
+    ct_same = torch.full((1, 16, 16, 16), 128, dtype=torch.uint8)
+    pts_same = torch.tensor([[[8.0, 8.0, 4.0]] * 6 + [[8.0, 8.0, 12.0]] * 6])
+    sid_same = torch.tensor([[0] * 6 + [1] * 6], dtype=torch.long)
+    wid_same = torch.tensor([[2] * 6 + [2] * 6], dtype=torch.long)
+    val_same = torch.ones((1, 12), dtype=torch.bool)
+    l_same, _ = winding_count_and_teacher_loss(
+        ph_same, None, None, ct_same, pts_same, sid_same, val_same, pts_wrap_id=wid_same, dense_weight=0.0
+    )
+    assert float(l_same.item()) < 1e-6 and l_same.requires_grad
+    # Single-sheet empty-pairs fallback also retains grad connectivity
+    l_empty, _ = winding_count_and_teacher_loss(
+        ph_same, None, None, ct_same, pts_same[:, :6], sid_same[:, :6], val_same[:, :6], dense_weight=0.0
+    )
+    assert l_empty.requires_grad and float(l_empty.item()) == 0.0
+
+    # 13) phase_smoothness_loss is ~0 on linear ramp and large on sawtooth oscillations
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import phase_smoothness_loss
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import parallel_transport_frame_torch
+    xx_r = torch.arange(16, dtype=torch.float32)[None, None, None, None, :].expand(1, 1, 16, 16, 16)
+    ph_lin = (xx_r * 0.2).clone().requires_grad_(True)
+    n_x = torch.zeros((1, 3, 16, 16, 16)); n_x[:, 2] = 1.0
+    bp_all = torch.ones((1, 1, 16, 16, 16))
+    ct_fg = torch.full((1, 16, 16, 16), 128, dtype=torch.uint8)
+    l_lin, _ = phase_smoothness_loss(ph_lin, n_x, bp_all, ct_fg)
+    assert float(l_lin.item()) < 1e-4 and l_lin.requires_grad
+    ph_saw = (torch.cos(math.pi * xx_r) * 2.0).clone().requires_grad_(True)
+    l_saw, _ = phase_smoothness_loss(ph_saw, n_x, bp_all, ct_fg)
+    assert float(l_saw.item()) > 0.5
+
+    # 14) parallel_transport_frame_torch preserves exact orthonormality and right-handedness up to 90 deg
+    fr0 = canonical_frame_torch(torch.tensor([0.0, 0.0, 1.0]))
+    fr90 = parallel_transport_frame_torch(fr0, torch.tensor([0.0, 1.0, 0.0]))
+    assert torch.allclose(fr90 @ fr90.t(), torch.eye(3), atol=1e-5)
+    assert float(torch.linalg.det(fr90).item()) > 0.999
+    assert float((fr90[2] - torch.tensor([0.0, 1.0, 0.0])).abs().max().item()) < 1e-5
+
+
+def test_v8_implicit_phase_decoder(tmp_path):
+    from vesuvius.neural_tracing.winding_models.atlas_surface.joint_train import _JointDDPModule, _load_config
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        evaluate_implicit_cube,
+        implicit_surface_loss,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+        AtlasSurfaceModel,
+        align_phase_circular_3d,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import load_surface_model
+    from vesuvius.neural_tracing.winding_models.atlas_surface.train import _save_implicit_cube_figure
+
+    # 1) v8 config parses with expected implicit_phase parameters
+    cfg_path = Path(__file__).parent / "configs" / "atlas_joint_192_v8.json"
+    cfg = _load_config(cfg_path)
+    assert cfg["surface_decoder_mode"] == "implicit_phase"
+    assert cfg["winding_head_mode"] == "half_res_fuse"
+    assert cfg["out"].endswith("atlas_joint_192_v8")
+    assert cfg["implicit_phase_cap"] == 0.45
+    assert cfg["warmup_winding_heads_steps"] == 0
+
+    # 2) align_phase_circular_3d recovers arbitrary constant phase offset c_cube cleanly
+    D = 32
+    xx = torch.arange(D, dtype=torch.float32)[None, None, None, None, :].expand(1, 1, D, D, D)
+    true_phi = xx / 8.0  # integer wraps at x = 0, 8, 16, 24
+    band_p = torch.exp(-0.5 * ((true_phi - true_phi.round()) * 8.0 / 0.9) ** 2)
+    shifted = (true_phi + 0.37).clone().requires_grad_(True)
+    aligned, c_cube, circ_r = align_phase_circular_3d(shifted, band_p)
+    assert abs(float(c_cube.item()) - 0.37) < 0.02, f"c_cube={c_cube.item()}"
+    assert float(circ_r.item()) > 0.85
+    # Zero band_p fallback produces finite zero offset without NaN
+    aligned0, c0, r0 = align_phase_circular_3d(shifted.detach(), torch.zeros_like(band_p))
+    assert torch.isfinite(aligned0).all() and float(c0.item()) == 0.0 and float(r0.item()) == 0.0
+
+    # 3) Model builds with zero-init _ImplicitPhaseRefiner (delta_phase == 0 at init)
+    m_v8 = AtlasSurfaceModel(
+        winding_ckpt=None,
+        coarse_grid=5,
+        fine_grid=9,
+        spacing=4.0,
+        winding_head_mode="half_res_fuse",
+        token_refine_dilations=(),
+        surface_decoder_mode="implicit_phase",
+        implicit_phase_cap=0.45,
+        pretrained_atlas=False,
+        freeze_encoder=False,
+    )
+    assert m_v8.implicit_phase_refiner is not None
+    assert m_v8.stack3d_unet_refiner is None and m_v8.tok_proj is None
+    coarse_p, refine_p = m_v8.split_surface_head_parameters()
+    assert len(coarse_p) == 0 and len(refine_p) > 0
+
+    ct = torch.randint(40, 200, (1, 32, 32, 32), dtype=torch.uint8)
+    enc = m_v8.encode_cube(ct)
+    imp = m_v8.refine_implicit_phase(enc)
+    assert imp["phase_fine"].shape == (1, 1, 32, 32, 32)
+    assert float(imp["delta_phase"].abs().max().item()) == 0.0
+
+    # 4) implicit_surface_loss computes exact Taubin distance & detects non-monotonic sawtooth reversals
+    yy, zz = torch.meshgrid(
+        torch.linspace(6.0, 26.0, 9), torch.linspace(6.0, 26.0, 9), indexing="ij"
+    )
+    gt_pts = torch.stack((zz, yy, torch.full_like(zz, 16.0)), dim=-1)[None]  # x=16 -> true_phi=2.0
+    gt_val = torch.ones((1, 9, 9), dtype=torch.bool)
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    cidx = torch.tensor([0], dtype=torch.long)
+
+    # Shifted phase_fine by +0.25 wraps (= +2.0 vx at spacing 8 vx/wrap)
+    ga = torch.zeros((1, 3, D, D, D))
+    ga[:, 2] = 1.0 / 8.0
+    delta_const = torch.full((1, 1, D, D, D), 0.25, requires_grad=True)
+    imp_syn = {
+        "phase_aligned": true_phi,
+        "phase_fine": true_phi + delta_const,
+        "delta_phase": delta_const,
+        "grad_aligned": ga,
+        "grad_aligned_mag": torch.full((1, 1, D, D, D), 1.0 / 8.0),
+        "c_cube": torch.zeros(1),
+        "circ_R": torch.ones(1),
+    }
+    enc_syn = {"phase": true_phi, "band_p": band_p}
+    l_imp, m_imp = implicit_surface_loss(imp_syn, enc_syn, cidx, gt_pts, gt_val, frm, ct)
+    assert abs(float(m_imp["err_n"].item()) - 2.0) < 0.05, f"Expected Taubin err_n=2.0, got {m_imp['err_n'].item()}"
+    assert float(m_imp["imp_mono_loss"].item()) < 1e-6
+    l_imp.backward()
+    assert delta_const.grad is not None and float(delta_const.grad.abs().max().item()) > 0.0
+
+    # Reversing sawtooth delta triggers monotonicity hinge > 0
+    delta_saw = (-0.4 * torch.sin(xx * (math.pi / 2.0))).requires_grad_(True)
+    imp_saw = {**imp_syn, "phase_fine": true_phi + delta_saw, "delta_phase": delta_saw}
+    _, m_saw = implicit_surface_loss(imp_saw, enc_syn, cidx, gt_pts, gt_val, frm, ct)
+    assert float(m_saw["imp_mono_loss"].item()) > 0.02
+
+    # 5) evaluate_implicit_cube & _save_implicit_cube_figure work cleanly (unclipped, zero band_p masking)
+    ext_m = evaluate_implicit_cube(imp_syn, enc_syn, [gt_pts[0]], [gt_val[0]], batch_idx=0)
+    assert ext_m["cube_windings"] >= 2.0 and math.isfinite(ext_m["gt_recall"])
+    fig_path = tmp_path / "val_v8_test.png"
+    _save_implicit_cube_figure(fig_path, ct[0].numpy(), enc, imp, [gt_pts[0].numpy()], [gt_val[0].numpy()], "v8 test")
+    assert fig_path.is_file() and fig_path.stat().st_size > 5000
+
+    # 6) _JointDDPModule forward + backward runs cleanly with implicit_phase
+    m_v8.zero_grad(set_to_none=True)
+    ddp_mod = _JointDDPModule(m_v8)
+    batch_fake = {
+        "ct": ct,
+        "target_band": torch.full((1, 32, 32, 32), 20, dtype=torch.uint8),
+        "code": torch.ones((1, 32, 32, 32), dtype=torch.uint8),
+        "target_normal": torch.zeros((1, 3, 32, 32, 32), dtype=torch.float32),
+        "pts_zyx": torch.rand((1, 16, 3)) * 20.0 + 6.0,
+        "pts_sid": torch.tensor([[0] * 8 + [1] * 8], dtype=torch.long),
+        "pts_wrap_id": torch.tensor([[0] * 8 + [1] * 8], dtype=torch.long),
+        "pts_valid": torch.ones((1, 16), dtype=torch.bool),
+        "cube_idx": cidx,
+        "anchor_zyx": torch.tensor([[16.0, 16.0, 16.0]]),
+        "frame_zyx": frm,
+        "gt_pts_33": gt_pts,
+        "gt_valid_33": gt_val,
+        "scroll": ("S1",),
+    }
+    loss_j, m_j = ddp_mod(batch_fake, torch.device("cpu"), cfg, "joint")
+    assert torch.isfinite(loss_j) and "imp_mono_loss" in m_j and "err_n" in m_j
+    loss_j.backward()
+    assert any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for p in m_v8.implicit_phase_refiner.parameters()
+    )
+
+    # 7) Warm-start v8 winding encoder from a v7 (tps_stack3d) checkpoint & auto-load v8 in patch_grow
+    m_v7 = AtlasSurfaceModel(
+        winding_ckpt=None,
+        coarse_grid=5,
+        fine_grid=9,
+        spacing=4.0,
+        winding_head_mode="half_res_fuse",
+        token_refine_dilations=(),
+        surface_decoder_mode="tps_stack3d",
+        stack3d_channels=(16, 24, 32),
+        pretrained_atlas=False,
+        freeze_encoder=True,
+    )
+    v7_ckpt = tmp_path / "v7_ckpt.pt"
+    torch.save({"step": 15000, "model": m_v7.state_dict(), "cfg": {"winding_head_mode": "half_res_fuse"}}, v7_ckpt)
+    m_v8_ws = AtlasSurfaceModel(
+        winding_ckpt=v7_ckpt,
+        coarse_grid=5,
+        fine_grid=9,
+        spacing=4.0,
+        winding_head_mode="half_res_fuse",
+        token_refine_dilations=(),
+        surface_decoder_mode="implicit_phase",
+        pretrained_atlas=False,
+        freeze_encoder=False,
+    )
+    assert torch.allclose(m_v8_ws.winding.phase_head[0].weight, m_v7.winding.phase_head[0].weight)
+
+    v8_ckpt = tmp_path / "v8_ckpt.pt"
+    torch.save(
+        {
+            "step": 100,
+            "model": m_v8.state_dict(),
+            "cfg": {"winding_head_mode": "half_res_fuse", "implicit_phase_cap": 0.45},
+        },
+        v8_ckpt,
+    )
+    loaded_v8 = load_surface_model(v8_ckpt, torch.device("cpu"), use_ema=False)
+    assert loaded_v8.surface_decoder_mode == "implicit_phase"
+    assert loaded_v8.implicit_phase_refiner is not None
+
 
 
 

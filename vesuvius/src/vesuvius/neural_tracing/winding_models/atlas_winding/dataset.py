@@ -237,6 +237,23 @@ def _build_crop_targets(
     size = side + 2 * MARGIN
     core = (slice(MARGIN, -MARGIN),) * 3
     ids = _merge_physical_sheets(drawn)
+    # Also unify drawn fragments that share an identical certified wrap_id >= 0 (e.g. when crop-shift
+    # jitter moves the overlap region of two same-sheet patches just outside the crop).
+    if drawn_wrap_ids is not None and len(drawn_wrap_ids) == len(drawn):
+        wid_to_first_sid: dict[int, int] = {}
+        sid_remap: dict[int, int] = {}
+        for k_i, wid_val in enumerate(drawn_wrap_ids):
+            w_int = int(wid_val)
+            if w_int >= 0:
+                cur_sid = ids[k_i]
+                if w_int in wid_to_first_sid:
+                    sid_remap[cur_sid] = wid_to_first_sid[w_int]
+                else:
+                    wid_to_first_sid[w_int] = cur_sid
+        if sid_remap:
+            merged_raw = [sid_remap.get(s, s) for s in ids]
+            compact = {old: idx for idx, old in enumerate(sorted(set(merged_raw)))}
+            ids = [compact[s] for s in merged_raw]
 
     mask = np.zeros((size,) * 3, bool)
     owner = np.full((size,) * 3, -1, np.int16)

@@ -725,14 +725,15 @@ class JointAtlasDataset(Dataset):
         rng = np.random.default_rng() if self.augment else np.random.default_rng(10000 + idx)
         if self.augment:
             u_draw = float(rng.random())
-            if self.pseudo_items and self.pseudo_fraction > 0.0 and u_draw < self.pseudo_fraction:
+            eff_pseudo = self.pseudo_fraction if self.pseudo_items else 0.0
+            if eff_pseudo > 0.0 and u_draw < eff_pseudo:
                 ps = self._sample_pseudo(rng)
                 if ps is not None:
                     return ps
             elif (
                 self.unlabeled_paths
                 and self.unlabeled_fraction > 0.0
-                and u_draw < (self.pseudo_fraction + self.unlabeled_fraction)
+                and u_draw < (eff_pseudo + self.unlabeled_fraction)
             ):
                 return self._sample_unlabeled(rng)
 

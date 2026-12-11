@@ -234,6 +234,90 @@ def integer_phase_loss(
     }
 
 
+def phase_smoothness_loss(
+    phase_vol: torch.Tensor,
+    normal_zyx_det: torch.Tensor,
+    band_p_det: torch.Tensor,
+    ct: torch.Tensor,
+    *,
+    tan_weight: float = 0.25,
+    band_thresh: float = 0.35,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Purely geometric 3D phase smoothness: directional 2nd-derivative + tangential-gradient Huber.
+
+    1. 3D directional 2nd derivatives (d2z, d2y, d2x) are identically 0 for any linear wrap ramp
+       phi(x) = a . x + b, while strongly suppressing off-sheet sawtooth ripples in gaps and flanks.
+    2. Tangential gradient ||grad(phi) - (grad(phi) . n) n|| on predicted band voxels is sign-invariant
+       in both n and phi, keeping unlabeled wraps cleanly isophase without any CT-intensity heuristics.
+    """
+    phi = phase_vol[:, 0].float()  # (B, D, H, W)
+    b, d, h, w = phi.shape
+    if min(d, h, w) < 3:
+        z_g = phi.sum() * 0.0
+        z = phi.new_zeros(())
+        return z_g, {"phase_d2_loss": z, "phase_tan_loss": z, "phase_smooth_loss": z}
+
+    with torch.no_grad():
+        ct_fg = (ct[:, 0] > 0) if ct.ndim == 5 else (ct > 0)
+        if ct_fg.shape[1:] != (d, h, w):
+            ct_fg = F.max_pool3d(ct_fg[:, None].float(), kernel_size=2, stride=2)[:, 0] > 0.5
+        if ct_fg.shape[1:] != (d, h, w):
+            ct_fg = F.interpolate(ct_fg[:, None].float(), size=(d, h, w), mode="nearest")[:, 0] > 0.5
+        # Erode foreground mask by 1 voxel so finite differences never straddle volume padding edges
+        fg_in = (
+            ct_fg[:, 1:-1, 1:-1, 1:-1]
+            & ct_fg[:, 2:, 1:-1, 1:-1] & ct_fg[:, :-2, 1:-1, 1:-1]
+            & ct_fg[:, 1:-1, 2:, 1:-1] & ct_fg[:, 1:-1, :-2, 1:-1]
+            & ct_fg[:, 1:-1, 1:-1, 2:] & ct_fg[:, 1:-1, 1:-1, :-2]
+        )
+
+    c0 = phi[:, 1:-1, 1:-1, 1:-1]
+    d2z = phi[:, 2:, 1:-1, 1:-1] - 2.0 * c0 + phi[:, :-2, 1:-1, 1:-1]
+    d2y = phi[:, 1:-1, 2:, 1:-1] - 2.0 * c0 + phi[:, 1:-1, :-2, 1:-1]
+    d2x = phi[:, 1:-1, 1:-1, 2:] - 2.0 * c0 + phi[:, 1:-1, 1:-1, :-2]
+    d2_e = (
+        F.smooth_l1_loss(d2z, torch.zeros_like(d2z), beta=0.02, reduction="none")
+        + F.smooth_l1_loss(d2y, torch.zeros_like(d2y), beta=0.02, reduction="none")
+        + F.smooth_l1_loss(d2x, torch.zeros_like(d2x), beta=0.02, reduction="none")
+    ) / 3.0
+    if bool(fg_in.any()):
+        l_d2 = d2_e[fg_in].mean()
+    else:
+        l_d2 = phi.sum() * 0.0
+
+    # Tangential phase gradient on predicted band voxels (zero when grad(phi) || n_pred)
+    with torch.no_grad():
+        bp = band_p_det[:, 0].detach().float()
+        nm = normal_zyx_det.detach().float()
+        if bp.shape[1:] != (d, h, w):
+            bp = F.avg_pool3d(bp[:, None], kernel_size=2, stride=2)[:, 0]
+            nm = F.normalize(F.avg_pool3d(nm, kernel_size=2, stride=2), dim=1, eps=1e-6)
+        if bp.shape[1:] != (d, h, w):
+            bp = F.interpolate(bp[:, None], size=(d, h, w), mode="trilinear", align_corners=False)[:, 0]
+            nm = F.normalize(F.interpolate(nm, size=(d, h, w), mode="trilinear", align_corners=False), dim=1, eps=1e-6)
+        band_in = fg_in & (bp[:, 1:-1, 1:-1, 1:-1] > float(band_thresh))
+        n_in = F.normalize(nm[:, :, 1:-1, 1:-1, 1:-1], dim=1, eps=1e-6)  # (B, 3, D-2, H-2, W-2)
+
+    if bool(band_in.any()) and float(tan_weight) > 0.0:
+        gz = 0.5 * (phi[:, 2:, 1:-1, 1:-1] - phi[:, :-2, 1:-1, 1:-1])
+        gy = 0.5 * (phi[:, 1:-1, 2:, 1:-1] - phi[:, 1:-1, :-2, 1:-1])
+        gx = 0.5 * (phi[:, 1:-1, 1:-1, 2:] - phi[:, 1:-1, 1:-1, :-2])
+        g_zyx = torch.stack((gz, gy, gx), dim=1)  # (B, 3, D-2, H-2, W-2)
+        g_dot_n = (g_zyx * n_in).sum(dim=1, keepdim=True)
+        g_tan = g_zyx - g_dot_n * n_in
+        g_tan_mag = (g_tan.square().sum(dim=1) + 1e-8).sqrt()
+        l_tan = F.smooth_l1_loss(g_tan_mag[band_in], torch.zeros_like(g_tan_mag[band_in]), beta=0.05)
+    else:
+        l_tan = phi.sum() * 0.0
+
+    total = l_d2 + float(tan_weight) * l_tan
+    return total, {
+        "phase_d2_loss": l_d2.detach(),
+        "phase_tan_loss": l_tan.detach(),
+        "phase_smooth_loss": total.detach(),
+    }
+
+
 def winding_count_and_teacher_loss(
     phase: torch.Tensor,
     teacher_phase: torch.Tensor | None,
@@ -332,8 +416,8 @@ def winding_count_and_teacher_loss(
                     tgt_val = float(k_round)
                 else:
                     delta_pred = pb - pa
-                    certified = wa >= 0 and wb >= 0 and wa != wb
-                    tgt_val = sign * float(wb - wa)
+                    certified = wa >= 0 and wb >= 0
+                    tgt_val = sign * float(wb - wa) if wa != wb else 0.0
 
                 if certified:
                     n_pairs_cert += 1
@@ -343,14 +427,19 @@ def winding_count_and_teacher_loss(
                 else:
                     abs_d = (delta_pred.square() + 1e-6).sqrt()
                     hinge_lo = F.relu(1.0 - abs_d)
-                    median_dist = float(torch.cdist(xa, xb).min(dim=1).values.median().item())
+                    d_ab = torch.cdist(xa, xb)
+                    median_dist = min(
+                        float(d_ab.min(dim=1).values.median().item()),
+                        float(d_ab.min(dim=0).values.median().item()),
+                    )
                     max_wraps = max(1.5, median_dist / min_wrap_thickness_vx)
                     hinge_hi = F.relu(abs_d - max_wraps)
                     pair_losses.append(0.5 * hinge_lo + 0.5 * hinge_hi)
 
     zero = phase.new_zeros(())
-    loss_dense = torch.stack(dense_losses).mean() if dense_losses else zero
-    loss_pair = torch.stack(pair_losses).mean() if pair_losses else zero
+    zero_grad = phase.float().sum() * 0.0
+    loss_dense = torch.stack(dense_losses).mean() if dense_losses else zero_grad
+    loss_pair = torch.stack(pair_losses).mean() if pair_losses else zero_grad
     total = dense_weight * loss_dense + pair_weight * loss_pair
     cert_frac = phase.new_tensor(n_pairs_cert / max(n_pairs_total, 1))
     return total, {
