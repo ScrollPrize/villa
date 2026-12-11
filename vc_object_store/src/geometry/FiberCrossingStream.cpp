@@ -27,7 +27,17 @@ using namespace token_detail;
 
 namespace {
 struct Slab {int64_t z0 = 0, z1 = 0; std::size_t begin = 0, end = 0;};  // token rows; positions in stream order
-struct Buffer {std::vector<int8_t> values; std::vector<float> scale;};
+// Allocates without value-initialising: a slab buffer is fully overwritten by its copy and read (missing chunks
+// read as the fill value), so zero-filling tens of gigabytes first on one thread would be wasted; the pages are
+// first touched by the reader threads instead.
+template<class T>struct Uninitialised : std::allocator<T> {
+    template<class U>struct rebind {using other = Uninitialised<U>;};
+    Uninitialised() = default;
+    template<class U>Uninitialised(const Uninitialised<U>&) noexcept {}
+    template<class U>void construct(U* p) noexcept {::new (static_cast<void*>(p)) U;}
+    template<class U, class... A>void construct(U* p, A&&... a) {::new (static_cast<void*>(p)) U(std::forward<A>(a)...);}
+};
+struct Buffer {std::vector<int8_t, Uninitialised<int8_t>> values; std::vector<float, Uninitialised<float>> scale;};
 struct BrickRange {std::array<int64_t, 3> origin{}, extent{}; std::size_t begin = 0, end = 0;};  // stream positions
 }  // namespace
 
