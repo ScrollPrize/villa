@@ -5,6 +5,7 @@
 #include "vc_object_store/objects/StoreReader.hpp"
 #include "vc_object_store/objects/TransactionJson.hpp"
 #include "vc_object_store/PackedTrackStore.hpp"
+#include "vc_object_store/ParallelFor.hpp"
 #include "vc_object_store/Uuid.hpp"
 #include "formats/GeometryInput.hpp"
 #include "formats/TrackInput.hpp"
@@ -15,7 +16,6 @@
 #include <map>
 #include <limits>
 #include <set>
-#include <thread>
 #include <utility>
 
 namespace vc::objects {
@@ -231,20 +231,6 @@ template <class Step> auto fromSource(Step&& step)
     catch (const std::exception& error) { throw GeometrySourceRejected(error.what()); }
 }
 
-// Runs fn(0..count-1) on up to `threads` threads, in contiguous blocks.
-template <class Fn> void parallelFor(size_t count, unsigned threads, Fn&& fn)
-{
-    const size_t workers = std::min<size_t>(std::max(1u, threads), count);
-    if (workers <= 1) { for (size_t i = 0; i < count; ++i) fn(i); return; }
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-    for (size_t w = 0; w < workers; ++w)
-        pool.emplace_back([&, w] {
-            for (size_t i = count * w / workers; i < count * (w + 1) / workers; ++i) fn(i);
-        });
-    for (auto& thread : pool) thread.join();
-}
-
 // Rows of the packed store to ingest, in store order: all of them, or those
 // whose z span (stored ZYX coordinates) intersects [first, second).
 std::vector<size_t> selectTrackRows(const PackedTrackStore& store,
@@ -257,7 +243,7 @@ std::vector<size_t> selectTrackRows(const PackedTrackStore& store,
         for (size_t i = 0; i < tracks; ++i) rows[i] = i;
         return rows;
     }
-    if (range->first >= range->second) throw std::invalid_argument("track z range is empty");
+    if (range->first >= range->second) throw GeometrySourceRejected("track z range is empty");
     std::vector<char> keep(tracks, 0);
     const auto offsets = store.offsets();
     const auto coordinates = store.coordinates();
@@ -335,7 +321,7 @@ try {
             if (refs.size() > 1) throw GeometrySourceRejected("track dataset registered under multiple aliases");
             const auto ref = refs.empty() ? packed.string() : *refs.begin();
             const auto threads = std::max(1u, options.trackThreads);
-            const auto rows = fromSource([&] { return selectTrackRows(*store, options.trackZRange, threads); });
+            const auto rows = selectTrackRows(*store, options.trackZRange, threads);
             // Read once: every track of the store carries the same source metadata.
             const auto metadata = fromSource([&] {
                 return fs::exists(packed / "metadata.json") ? std::optional<Json>(readJson(packed / "metadata.json"))
@@ -387,14 +373,16 @@ try {
                     try { one(std::move(batch.front())); }
                     catch (const std::exception& error) { failed(report, options, keyOf(members.front()), error); }
                 } else if (batch.size() > 1) {
-                    // One transaction for the batch. If the store refuses it, retry track by
+                    // One transaction for the batch. If the store rejects it, retry track by
                     // track, so each track is committed or reported on its own as before.
-                    bool committed = true;
                     try { commitBatch(target, std::move(batch), report, coordinateContext); }
-                    catch (const std::exception&) { committed = false; }
-                    for (size_t n = 0; !committed && n < members.size(); ++n) {
-                        try { one(decode(rows[done + members[n]], objects[members[n]])); }
-                        catch (const std::exception& error) { failed(report, options, keyOf(members[n]), error); }
+                    catch (const GeometrySourceRejected&) {
+                        for (const auto i : members) {
+                            try { one(decode(rows[done + i], objects[i])); }
+                            catch (const std::exception& error) { failed(report, options, keyOf(i), error); }
+                        }
+                    } catch (const std::exception& error) {
+                        for (const auto i : members) failed(report, options, keyOf(i), error);
                     }
                 }
                 done += count;
