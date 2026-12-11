@@ -101,29 +101,25 @@ def solve_sheet_balanced_huber_offset_irls(
     sign: float,
     *,
     beta: float = 0.10,
-    n_steps: int = 3,
+    n_steps: int = 24,
 ) -> torch.Tensor:
-    """Solve exact sheet-balanced Huber offset `c*(sign)` via 3-step `torch.no_grad()` IRLS.
+    """Solve exact sheet-balanced Huber offset `c*(sign)` via bracketed bisection.
 
-    Minimizes `sum_s mean_p Huber(sign * phi(p) - c - k_s, beta=beta)`.
-    By the Envelope Theorem, at the exact minimizer `dL/dc = 0`, detaching `c*(sign)` yields
-    the exact same gradient and exact zero DC gradient with zero autograd overhead.
+    Minimizes `sum_s mean_p Huber(sign * phi(p) - c - k_s, beta=beta)` by solving the strictly
+    monotone stationarity equation `mean_s mean_p clip((v_sp - c) / beta, -1, 1) = 0`.
+    By the Envelope Theorem, at the stationary minimizer `dL/dc = 0`, detaching `c*(sign)` yields
+    exact gradients and exact zero DC gradient even with outliers or unequal sheet sizes.
     """
-    # Sheet-balanced initial estimate: mean of per-sheet means
     vals = [sign * p.detach().float() - float(k) for p, k in zip(sheet_phases, sheet_targets)]
-    c = torch.stack([v.mean() for v in vals]).mean()
-    beta_f = float(beta)
+    lo = torch.stack([v.min() for v in vals]).min()
+    hi = torch.stack([v.max() for v in vals]).max()
+    inv_beta = 1.0 / max(float(beta), 1e-8)
     for _ in range(int(n_steps)):
-        num = c.new_zeros(())
-        den = c.new_zeros(())
-        for v in vals:
-            r = (v - c).abs()
-            # Exact Huber IRLS weight: 1.0 if |r| <= beta else beta / |r|
-            w = torch.where(r <= beta_f, torch.ones_like(r), beta_f / r.clamp_min(1e-8))
-            num = num + (w * v).mean()
-            den = den + w.mean()
-        c = num / den.clamp_min(1e-8)
-    return c
+        mid = 0.5 * (lo + hi)
+        g = torch.stack([((v - mid) * inv_beta).clamp(-1.0, 1.0).mean() for v in vals]).mean()
+        lo = torch.where(g > 0.0, mid, lo)
+        hi = torch.where(g > 0.0, hi, mid)
+    return 0.5 * (lo + hi)
 
 
 def _eval_case_a_loss(
@@ -132,7 +128,7 @@ def _eval_case_a_loss(
     sign: float,
     *,
     beta: float = 0.10,
-    irls_steps: int = 3,
+    irls_steps: int = 24,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     c_star = solve_sheet_balanced_huber_offset_irls(
         sheet_phases, sheet_targets, sign, beta=beta, n_steps=irls_steps
@@ -152,39 +148,54 @@ def midpoint_normal_a3_test(
     nrm_b: torch.Tensor,
     *,
     max_dist_vx: float = 50.0,
+    min_parallel_cos: float = 0.75,
+    k_pairs: int = 8,
 ) -> tuple[bool, float]:
-    """Curvature-exact midpoint-normal A3 tangential-fragment test at closest point pair `(p_a, p_b)`.
+    """Curvature-exact midpoint-normal A3 tangential-fragment test over closest correspondences.
 
-    On any circular arc of arbitrary curvature, chord `p_b - p_a` is identically orthogonal to
-    `normalize(n_a + n_b)`, giving projection `0.000` regardless of arc length.
+    On any circular arc with locally parallel normals, chord `p_b - p_a` is orthogonal to
+    `normalize(n_a + n_b)`, giving projection `0.000`. Non-parallel or obtuse-arc pairs
+    (`|n_a . n_b| < min_parallel_cos`) are treated as ambiguous and left unconstrained so a
+    curved or folded single sheet is never split by a lower-bound penalty.
 
     Returns `(is_tangential_or_unconstrained, min_dist_vx)`:
-      - `min_dist_vx >= max_dist_vx` (50 vx): returns `(True, min_dist)` so torn fragments across
-        wide gaps are left unconstrained on the lower bound.
+      - `min_dist_vx >= max_dist_vx` (50 vx): returns `(True, min_dist)` (unconstrained).
       - `min_dist_vx < 2.0`: physical overlap -> returns `(True, min_dist)`.
-      - Else sign-aligns `n_b` to `n_a` (requiring `|n_a . n_b| > 0.3`), computes
-        `n_mid = normalize(n_a + n_b_aligned)`, and classifies as tangential same-wrap fragment if
-        `|(p_b - p_a) . n_mid| < max(2.5, 0.12 * dist)`.
+      - `median |n_a . n_b| < min_parallel_cos`: ambiguous fold/corner -> returns `(True, min_dist)`.
+      - Else sign-aligns `n_b` to `n_a`, computes `n_mid = normalize(n_a + n_b_aligned)` across
+        the closest local correspondences, and classifies as tangential same-wrap fragment if
+        `median |(p_b - p_a) . n_mid| < max(2.5, 0.12 * median_dist)`.
     """
     d_mat = torch.cdist(pts_a, pts_b)
-    flat_idx = int(torch.argmin(d_mat).item())
-    ia = flat_idx // pts_b.shape[0]
-    ib = flat_idx % pts_b.shape[0]
-    vec = pts_b[ib] - pts_a[ia]
-    dist = float(vec.norm().item())
-    if dist >= float(max_dist_vx) or dist < 2.0:
-        return True, dist
+    flat = d_mat.reshape(-1)
+    k_eff = min(int(k_pairs), int(flat.numel()))
+    top_d, top_idx = torch.topk(flat, k=k_eff, largest=False)
+    min_dist = float(top_d[0].item())
+    if min_dist >= float(max_dist_vx) or min_dist < 2.0:
+        return True, min_dist
 
-    na = F.normalize(nrm_a[ia].float(), dim=0, eps=1e-6)
-    nb = F.normalize(nrm_b[ib].float(), dim=0, eps=1e-6)
-    dot_ab = float((na * nb).sum().item())
-    if abs(dot_ab) <= 0.3:
-        return False, dist
-    nb_al = nb if dot_ab >= 0.0 else -nb
-    n_mid = F.normalize(na + nb_al, dim=0, eps=1e-6)
-    normal_sep = abs(float((vec * n_mid).sum().item()))
-    is_tan = normal_sep < max(2.5, 0.12 * dist)
-    return is_tan, dist
+    # Keep local correspondences near the closest contact (within +4 vx of min_dist)
+    keep = top_d <= (min_dist + 4.0)
+    top_d = top_d[keep]
+    top_idx = top_idx[keep]
+    nb_pts = int(pts_b.shape[0])
+    ia = top_idx // nb_pts
+    ib = top_idx % nb_pts
+
+    vecs = pts_b[ib] - pts_a[ia]
+    na = F.normalize(nrm_a[ia].float(), dim=-1, eps=1e-6)
+    nb = F.normalize(nrm_b[ib].float(), dim=-1, eps=1e-6)
+    dot_ab = (na * nb).sum(dim=-1)
+    if float(dot_ab.abs().median().item()) < float(min_parallel_cos):
+        # Ambiguous / non-parallel fold or obtuse arc: leave lower bound unconstrained!
+        return True, min_dist
+    nb_al = torch.where(dot_ab[:, None] >= 0.0, nb, -nb)
+    n_mid = F.normalize(na + nb_al, dim=-1, eps=1e-6)
+    normal_sep = (vecs * n_mid).sum(dim=-1).abs()
+    med_sep = float(normal_sep.median().item())
+    med_dist = float(top_d.median().item())
+    is_tan = med_sep < max(2.5, 0.12 * med_dist)
+    return is_tan, min_dist
 
 
 def phase_gt_loss(
@@ -303,7 +314,15 @@ def phase_gt_loss(
                 hinge_lo = delta.new_zeros(()) if is_tan_or_far else F.relu(1.0 - abs_d)
                 max_wraps = max(1.5, min_dist / float(min_wrap_thickness_vx))
                 hinge_hi = F.relu(abs_d - max_wraps)
-                case_b_bound_losses.append(0.5 * hinge_lo + 0.5 * hinge_hi)
+                # C^1 collapse-proof fractional phase lock: zero for |Delta| <= 1.0 (never fights
+                # hinge_lo) and max slope 0.15*pi = 0.471 < 0.50 (never traps above max_wraps),
+                # driving non-tangential uncertified and cert-uncert gaps to exact integers.
+                frac_pen = (
+                    delta.new_zeros(())
+                    if is_tan_or_far
+                    else torch.where(abs_d > 1.0, torch.sin(math.pi * abs_d).square(), delta.new_zeros(()))
+                )
+                case_b_bound_losses.append(0.5 * hinge_lo + 0.5 * hinge_hi + 0.15 * frac_pen)
 
     l_case_a = torch.stack(case_a_losses).mean() if case_a_losses else zero_g
     l_p24 = torch.stack(p24_losses).mean() if p24_losses else zero_g
@@ -540,12 +559,16 @@ def multiview_consistency_loss(
     def _mv_eval(sign: float) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             diff_d = sign * p1_ov.detach() - p2_ov
-            c = (w_ov * diff_d).sum() / w_den
-            # 3-step IRLS Huber offset for robustness
-            for _ in range(3):
-                r = (diff_d - c).abs()
-                rw = w_ov * torch.where(r <= float(beta), torch.ones_like(r), float(beta) / r.clamp_min(1e-8))
-                c = (rw * diff_d).sum() / rw.sum().clamp_min(1e-8)
+            # Exact zero-sync weighted bracketed bisection on monotone Huber stationarity
+            lo = diff_d.min()
+            hi = diff_d.max()
+            inv_beta = 1.0 / max(float(beta), 1e-8)
+            for _ in range(20):
+                mid = 0.5 * (lo + hi)
+                g = (w_ov * ((diff_d - mid) * inv_beta).clamp(-1.0, 1.0)).sum()
+                lo = torch.where(g > 0.0, mid, lo)
+                hi = torch.where(g > 0.0, hi, mid)
+            c = 0.5 * (lo + hi)
         res = sign * p1_ov - p2_ov - c
         loss_s = (w_ov * F.smooth_l1_loss(res, torch.zeros_like(res), beta=float(beta), reduction="none")).sum() / w_den
         mae_s = (w_ov * res.detach().abs()).sum() / w_den
@@ -604,8 +627,14 @@ def _trace_gt_normal_ray_dists(
     *,
     max_ray_vx: float = 12.0,
     ray_step_vx: float = 0.5,
+    band_p_192: torch.Tensor | None = None,
+    band_mask_thresh: float = 0.45,
 ) -> torch.Tensor:
-    """Exact 1D normal-ray zero-crossing distance from `pts_zyx` along GT normals `nrm_zyx` to `phi_192 == target_k`."""
+    """Exact 1D normal-ray zero-crossing distance from `pts_zyx` along GT normals `nrm_zyx` to `phi_192 == target_k`.
+
+    When `band_p_192` is provided, only crossings where the interpolated `band_p` exceeds
+    `band_mask_thresh` (matching `infer_cube_all_windings` extraction masking) are counted.
+    """
     d, h, w = (int(v) for v in phi_192.shape)
     device = phi_192.device
     n_steps = int(round(2.0 * float(max_ray_vx) / float(ray_step_vx))) + 1
@@ -614,14 +643,21 @@ def _trace_gt_normal_ray_dists(
     ray_pts = pts_zyx[:, None, :] + t_grid[None, :, None] * u[:, None, :]  # (N, S, 3)
 
     c0 = torch.zeros(1, dtype=torch.long, device=device)
+    flat_rays = ray_pts.reshape(1, -1, 3)
     vals = sample_grouped_3d(
-        phi_192[None, None], c0, ray_pts.reshape(1, -1, 3), coord_shape=(d, h, w), padding_mode="border"
+        phi_192[None, None], c0, flat_rays, coord_shape=(d, h, w), padding_mode="border"
     )[0, :, 0]
     vals = vals.reshape(pts_zyx.shape[0], n_steps) - float(target_k)
     r0 = vals[:, :-1]
     r1 = vals[:, 1:]
     cross = (r0 * r1) <= 0.0
     frac = r0.abs() / (r0.abs() + r1.abs()).clamp_min(1e-6)
+    if band_p_192 is not None:
+        bp_vals = sample_grouped_3d(
+            band_p_192[None, None], c0, flat_rays, coord_shape=(d, h, w), padding_mode="border"
+        )[0, :, 0].reshape(pts_zyx.shape[0], n_steps)
+        bp_cross = (1.0 - frac) * bp_vals[:, :-1] + frac * bp_vals[:, 1:]
+        cross = cross & (bp_cross > float(band_mask_thresh))
     t_root = (t_grid[:-1][None, :] + float(ray_step_vx) * frac).abs()
     t_cand = torch.where(cross, t_root, torch.full_like(t_root, float(max_ray_vx)))
     return t_cand.min(dim=1).values
@@ -644,6 +680,7 @@ def evaluate_implicit_cube(
     sheet_wrap_id: torch.Tensor,
     *,
     band_thresh: float = 0.50,
+    extract_band_thresh: float = 0.45,
     hit_thresh_vx: float = 1.5,
     max_ray_vx: float = 12.0,
     ray_step_vx: float = 0.5,
@@ -717,12 +754,13 @@ def evaluate_implicit_cube(
     b_fg = (bp > float(band_thresh)) & ct_fg
     band_coverage = float(iso_near_15[b_fg].float().mean().item()) if bool(b_fg.any()) else 0.0
 
-    # 5) Sheet-level metrics along exact GT normals: err_true, err_true_cert, wrap_count_exact_acc/mae,
-    #    crack-safe gt_k_coll_rate, local-normal-cylinder gt_order_viol
+    # 5) Sheet-level metrics along exact GT normals: err_true, extract_err/recall (band-masked),
+    #    err_true_cert, wrap_count_exact_acc/mae, crack-safe gt_k_coll_rate, gt_order_viol
     m = int(sheet_pts_zyx.shape[0])
     c0 = torch.zeros(1, dtype=torch.long, device=device)
     sheet_info = []
     true_dists = []
+    extract_dists = []
 
     for si in range(m):
         vm = sheet_valid[si]
@@ -746,27 +784,46 @@ def evaluate_implicit_cube(
         td = _trace_gt_normal_ray_dists(
             phi_al, pts, nrm, float(k_round), max_ray_vx=max_ray_vx, ray_step_vx=ray_step_vx
         )
+        ed = _trace_gt_normal_ray_dists(
+            phi_al,
+            pts,
+            nrm,
+            float(k_round),
+            max_ray_vx=max_ray_vx,
+            ray_step_vx=ray_step_vx,
+            band_p_192=bp,
+            band_mask_thresh=extract_band_thresh,
+        )
         true_dists.append(td)
+        extract_dists.append(ed)
 
     if true_dists:
         td_all = torch.cat(true_dists, dim=0)
+        ed_all = torch.cat(extract_dists, dim=0)
         err_true = float(td_all.mean().item())
         err_true_p50 = float(td_all.median().item())
         err_true_p90 = float(torch.quantile(td_all, 0.90).item())
         gt_recall = float((td_all <= float(hit_thresh_vx)).float().mean().item())
+        extract_err = float(ed_all.mean().item())
+        extract_recall = float((ed_all <= float(hit_thresh_vx)).float().mean().item())
     else:
         err_true = err_true_p50 = err_true_p90 = gt_recall = float("nan")
+        extract_err = extract_recall = float("nan")
 
-    # Crack-safe gt_k_coll_rate using midpoint-normal A3 test
+    # Crack-safe gt_k_coll_rate using certified IDs when available, else midpoint-normal A3 test
     n_dist_pairs = 0
     n_coll_pairs = 0
     for ia in range(len(sheet_info)):
-        pts_a, nrm_a, _, _, ka, _ = sheet_info[ia]
+        pts_a, nrm_a, _, _, ka, wa = sheet_info[ia]
         for ib in range(ia + 1, len(sheet_info)):
-            pts_b, nrm_b, _, _, kb, _ = sheet_info[ib]
-            is_tan_or_far, _ = midpoint_normal_a3_test(pts_a, nrm_a, pts_b, nrm_b, max_dist_vx=50.0)
-            if is_tan_or_far:
-                continue
+            pts_b, nrm_b, _, _, kb, wb = sheet_info[ib]
+            if wa >= 0 and wb >= 0:
+                if wa == wb:
+                    continue
+            else:
+                is_tan_or_far, _ = midpoint_normal_a3_test(pts_a, nrm_a, pts_b, nrm_b, max_dist_vx=50.0)
+                if is_tan_or_far:
+                    continue
             n_dist_pairs += 1
             if ka == kb:
                 n_coll_pairs += 1
@@ -828,6 +885,8 @@ def evaluate_implicit_cube(
     return {
         "band_coverage": band_coverage,
         "gt_recall": gt_recall,
+        "extract_recall": extract_recall,
+        "extract_err": extract_err,
         "err_true": err_true,
         "err_true_p50": err_true_p50,
         "err_true_p90": err_true_p90,

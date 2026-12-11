@@ -361,13 +361,30 @@ def _eval_seeded_quads_and_neighbors(
 
 def _merge_overlapping_patches_quads(
     patch_quads_list: list[np.ndarray],
+    *,
+    patch_wrap_ids: list[int] | None = None,
+    patch_areas_list: list[np.ndarray] | None = None,
+    dist_thresh: float = 1.5,
+    min_normal_cos: float = 0.80,
+    min_overlap_area_vx2: float = 64.0,
+    min_overlap_frac: float = 0.25,
 ) -> list[int]:
-    """Union-find merging physically overlapping patches (< 1.5 vx) into physical sheet IDs.
+    """Union-find merging physically overlapping patches into physical sheet IDs.
 
-    Never merges distinct patches blindly by wrap_id; only genuine physical 3D overlap merges.
+    Measures exact point-to-triangle distance across continuous quad triangles with local
+    normal compatibility (`|n_a . n_b| >= min_normal_cos`) and meaningful area overlap, making
+    merging invariant to mesh grid shifts and remeshing. Never merges components that carry
+    contradictory certified wrap IDs (`wid >= 0`).
     """
     n = len(patch_quads_list)
+    if n <= 1:
+        return list(range(n))
+
     root = list(range(n))
+    comp_wids: list[set[int]] = [
+        ({int(patch_wrap_ids[i])} if (patch_wrap_ids is not None and int(patch_wrap_ids[i]) >= 0) else set())
+        for i in range(n)
+    ]
 
     def _find(i: int) -> int:
         while root[i] != i:
@@ -375,18 +392,94 @@ def _merge_overlapping_patches_quads(
             i = root[i]
         return i
 
-    # Represent each patch by its quad centroids + corners (fast, exact 3D overlap test)
-    clouds = [q.reshape(-1, 3)[::2] for q in patch_quads_list]
-    trees = [cKDTree(c) for c in clouds]
+    geom = []
+    for idx, q in enumerate(patch_quads_list):
+        qa, qb, qc, qd = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        c1 = np.cross(qb - qa, qd - qa)
+        c2 = np.cross(qd - qa, qc - qa)
+        l1 = np.linalg.norm(c1, axis=-1, keepdims=True)
+        l2 = np.linalg.norm(c2, axis=-1, keepdims=True)
+        t1 = (c1 / np.maximum(l1, 1e-6)).astype(np.float32)
+        t2 = (c2 / np.maximum(l2, 1e-6)).astype(np.float32)
+        centroids = (0.25 * (qa + qb + qc + qd)).astype(np.float32)
+        radii = np.sqrt(
+            np.max(((q - centroids[:, None, :]) ** 2).sum(axis=-1), axis=-1)
+        ).astype(np.float32)
+        areas = (
+            np.asarray(patch_areas_list[idx], dtype=np.float32)
+            if patch_areas_list is not None
+            else (0.5 * (l1[:, 0] + l2[:, 0])).astype(np.float32)
+        )
+        n_avg = t1 + t2
+        n_avg_len = np.linalg.norm(n_avg, axis=-1, keepdims=True)
+        q_nrm = np.where(n_avg_len > 1e-5, n_avg / np.maximum(n_avg_len, 1e-6), t1).astype(np.float32)
+        pts_flat = q.reshape(-1, 3)
+        geom.append({
+            "quads": q,
+            "tri1_n": t1,
+            "tri2_n": t2,
+            "q_nrm": q_nrm,
+            "centroids": centroids,
+            "radii": radii,
+            "r_max": float(radii.max()) if radii.size > 0 else 0.0,
+            "areas": areas,
+            "total_area": float(areas.sum()),
+            "is_int": np.ones((q.shape[0],), dtype=bool),
+            "aabb_min": pts_flat.min(axis=0),
+            "aabb_max": pts_flat.max(axis=0),
+            "tree": cKDTree(centroids) if centroids.shape[0] > 0 else None,
+        })
+
+    dist_t = float(dist_thresh)
+    cos_t = float(min_normal_cos)
     for i in range(n):
+        gi = geom[i]
+        if gi["tree"] is None:
+            continue
         for j in range(i + 1, n):
+            gj = geom[j]
+            if gj["tree"] is None:
+                continue
             ri, rj = _find(i), _find(j)
             if ri == rj:
                 continue
-            small, big = (i, j) if len(clouds[i]) <= len(clouds[j]) else (j, i)
-            dists = trees[big].query(clouds[small][::2], distance_upper_bound=1.5)[0]
-            if int(np.isfinite(dists).sum()) >= 16:
+            # Never merge components carrying contradictory certified wrap IDs (including transitively).
+            if len(comp_wids[ri] | comp_wids[rj]) > 1:
+                continue
+            # Fast AABB rejection
+            if ((gi["aabb_max"] + dist_t) < gj["aabb_min"]).any() or (
+                (gj["aabb_max"] + dist_t) < gi["aabb_min"]
+            ).any():
+                continue
+
+            small_g, big_g = (gi, gj) if gi["quads"].shape[0] <= gj["quads"].shape[0] else (gj, gi)
+            n_sq = small_g["quads"].shape[0]
+            stride = max(1, n_sq // 512)
+            q_pts = small_g["centroids"][::stride]
+            q_nrm = small_g["q_nrm"][::stride]
+            q_areas = small_g["areas"][::stride]
+            d_m, _, n_m, _ = _query_exact_quads_chunked(
+                q_pts,
+                big_g["quads"],
+                big_g["tri1_n"],
+                big_g["tri2_n"],
+                big_g["is_int"],
+                big_g["radii"],
+                big_g["tree"],
+                k=min(8, big_g["quads"].shape[0]),
+                dist_upper=dist_t + big_g["r_max"] + 1e-4,
+            )
+            matched = (d_m <= dist_t) & (np.abs(_dot3(q_nrm, n_m)) >= cos_t)
+            if not matched.any():
+                continue
+            sampled_total_area = float(q_areas.sum())
+            scale = small_g["total_area"] / max(sampled_total_area, 1e-6)
+            matched_area = float(q_areas[matched].sum()) * scale
+            min_area = min(gi["total_area"], gj["total_area"])
+            req_area = min(float(min_overlap_area_vx2), float(min_overlap_frac) * min_area)
+            if matched_area >= max(req_area, 1e-3):
                 root[ri] = rj
+                comp_wids[rj] |= comp_wids[ri]
 
     raw = [_find(i) for i in range(n)]
     remap = {old: idx for idx, old in enumerate(sorted(set(raw)))}
@@ -439,8 +532,12 @@ def build_v9_crop_targets(
             "sheet_wrap_id": np.zeros((0,), dtype=np.int64),
         }
 
-    # Merge distinct patches ONLY via physical 3D overlap (< 1.5 vx)
-    sheet_ids = _merge_overlapping_patches_quads([r["quads_zyx"] for r in patch_records])
+    # Merge distinct patches ONLY via continuous-triangle physical overlap with normal & certified-ID safety
+    sheet_ids = _merge_overlapping_patches_quads(
+        [r["quads_zyx"] for r in patch_records],
+        patch_wrap_ids=[int(r["wrap_id"]) for r in patch_records],
+        patch_areas_list=[r["areas"] for r in patch_records],
+    )
     n_sheets = max(sheet_ids) + 1
 
     # Aggregate quads, triangle normals, areas, interior flags, 8-neighbors, and wrap_id per physical sheet
@@ -548,12 +645,19 @@ def build_v9_crop_targets(
             zyx_i = np.argwhere(where)
             pts_a = zyx_i.astype(np.float32)
             zz, yy, xx = zyx_i[:, 0], zyx_i[:, 1], zyx_i[:, 2]
-            seed_q = qid_coarse[zz, yy, xx]
-            d_self, q_self, n_self = _eval_seeded_quads_and_neighbors(
-                pts_a, seed_q, sh["quads"], sh["tri1_n"], sh["tri2_n"],
-                sh["centroids"], sh["radii"], sh["neighbors_8"],
+            d_self, q_self, n_self, _ = _query_exact_quads_chunked(
+                pts_a,
+                sh["quads"],
+                sh["tri1_n"],
+                sh["tri2_n"],
+                sh["is_interior"],
+                sh["radii"],
+                sh["tree"],
+                k=QUAD_KNN,
+                dist_upper=SHELL + 2.0 + float(sh["radii"].max()),
             )
             d_other = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
+            d_other2 = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
             q_other = q_self.copy()
             n_other = n_self.copy()
             if n_sheets > 1:
@@ -562,27 +666,32 @@ def build_v9_crop_targets(
                         continue
                     sh_t = sheets[t]
                     r_max_t = float(sh_t["radii"].max())
-                    d1_o, i1_o = sh_t["tree"].query(pts_a, k=1, distance_upper_bound=SHELL + HALF + r_max_t)
-                    cap_d = np.minimum(d_other, d_self + HALF)
-                    hit_o = np.isfinite(d1_o) & (i1_o < sh_t["quads"].shape[0]) & ((d1_o - r_max_t) < cap_d)
-                    if not hit_o.any():
-                        continue
-                    h_rows = np.flatnonzero(hit_o)
-                    do_h, qo_h, no_h = _eval_seeded_quads_and_neighbors(
-                        pts_a[h_rows], i1_o[hit_o].astype(np.int32),
-                        sh_t["quads"], sh_t["tri1_n"], sh_t["tri2_n"],
-                        sh_t["centroids"], sh_t["radii"], sh_t["neighbors_8"],
-                        cap_d=cap_d[h_rows],
+                    # Bound needed to find BOTH closest and 2nd-closest distinct sheet even if d_other < d_self
+                    cap_d = np.minimum(d_other2, np.minimum(d_self, d_other) + HALF)
+                    do_t, qo_t, no_t, _ = _query_exact_quads_chunked(
+                        pts_a,
+                        sh_t["quads"],
+                        sh_t["tri1_n"],
+                        sh_t["tri2_n"],
+                        sh_t["is_interior"],
+                        sh_t["radii"],
+                        sh_t["tree"],
+                        k=QUAD_KNN,
+                        dist_upper=SHELL + HALF + r_max_t,
+                        max_needed_dist=cap_d,
                     )
-                    better = do_h < d_other[h_rows]
-                    if better.any():
-                        b_rows = h_rows[better]
-                        d_other[b_rows] = do_h[better]
-                        q_other[b_rows] = qo_h[better]
-                        n_other[b_rows] = no_h[better]
+                    better1 = do_t < d_other
+                    better2 = (~better1) & (do_t < d_other2)
+                    if better1.any():
+                        d_other2[better1] = np.minimum(d_other2[better1], d_other[better1])
+                        d_other[better1] = do_t[better1]
+                        q_other[better1] = qo_t[better1]
+                        n_other[better1] = no_t[better1]
+                    if better2.any():
+                        d_other2[better2] = do_t[better2]
             swap = d_other < d_self
             d1 = np.where(swap, d_other, d_self)
-            d2 = np.where(swap, d_self, d_other)
+            d2 = np.where(swap, np.minimum(d_self, d_other2), d_other)
             q1 = np.where(swap[:, None], q_other, q_self)
             n1 = np.where(swap[:, None], n_other, n_self)
             off = pts_a - q1
@@ -606,12 +715,21 @@ def build_v9_crop_targets(
     )
     target_band = np.rint(255.0 * target_f).astype(np.uint8)
 
+    # Resolve band/separation/ambiguous-overlap masks BEFORE writing code=3 negatives so dark
+    # voxels (ct == 0) inside a GT sheet retain their true target_band instead of becoming
+    # contradictory code=1 / target_band=0 labels, and unmerged overlapping sheets (< 1.8 vx
+    # total distance) are excluded (code=0) instead of receiving 10x separation negatives.
+    in_band = active_mask & (d1_vol <= HALF) & facing_vol
+    in_sep = active_mask & (d1_vol <= SHELL) & facing_vol & (d_sep < HALF)
+    ambiguous_overlap = act_sep & ((d1_vol + d2_vol) < 1.8)
+    sheet_sup_mask = in_band | in_sep
+
     # 3) False-negative-safe geometric code = 3 negatives (padding + certified adjacent 48^3 corridors)
     code = np.zeros((side, side, side), dtype=np.uint8)
-    # Out-of-volume exact zero padding (computed BEFORE nonlinear CT intensity aug!)
-    pad_mask = ct == 0
-    code[pad_mask] = 3
-    target_band[pad_mask] = 0
+    # Out-of-volume exact zero padding outside sheet supervision (computed BEFORE nonlinear CT aug!)
+    pad_neg = (ct == 0) & (~sheet_sup_mask)
+    code[pad_neg] = 3
+    target_band[pad_neg] = 0
 
     # Certified adjacent |k_b - k_a| == 1 interior-quad normal-facing corridors at 48^3 (stride 4)
     cert_sheets = [(sid, sh["wrap_id"]) for sid, sh in enumerate(sheets) if sh["wrap_id"] >= 0]
@@ -732,16 +850,21 @@ def build_v9_crop_targets(
             corridor_eroded = nd.binary_erosion(corridor_48, structure=nd.generate_binary_structure(3, 1))
             if corridor_eroded.any():
                 corridor_192 = _trilinear_upsample_4x_np(corridor_eroded) >= 0.55
-                cav_neg = corridor_192 & (d1_full > CAVITY_MIN_DIST) & (d1_full <= CAVITY_MAX_DIST)
+                cav_neg = (
+                    corridor_192
+                    & (d1_full > CAVITY_MIN_DIST)
+                    & (d1_full <= CAVITY_MAX_DIST)
+                    & (~sheet_sup_mask)
+                )
                 code[cav_neg] = 3
                 target_band[cav_neg] = 0
 
-    # Apply code = 1 (in_band) and code = 2 (in_sep) AFTER code = 3 so dark voxels inside a GT sheet
-    # never override true sheet supervision!
-    in_band = active_mask & (d1_vol <= HALF) & facing_vol
-    in_sep = active_mask & (d1_vol <= SHELL) & facing_vol & (d_sep < HALF)
+    # Apply code = 1 (in_band) and code = 2 (in_sep) AFTER code = 3, then exclude ambiguous
+    # unmerged overlap regions (< 1.8 vx combined distance) from supervision.
     code[in_band] = 1
     code[in_sep] = 2
+    if ambiguous_overlap.any():
+        code[ambiguous_overlap] = 0
 
     # 4) Unified uncapped exact float32 area-weighted sheet point cloud (N_pts = 256 per sheet)
     pts_list: list[np.ndarray] = []

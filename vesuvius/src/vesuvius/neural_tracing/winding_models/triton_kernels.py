@@ -107,6 +107,37 @@ def _separable_trilinear_fwd(x: torch.Tensor, size: tuple[int, int, int]) -> tor
     return t.permute(0, 4, 1, 2, 3)  # exact channels_last_3d view, zero copy!
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _copy_split_grad_kernel(src, dst, N, C: tl.constexpr, TILE: tl.constexpr):
+        # The decoder splits a channels-last cat gradient down the middle.
+        # Transpose a tile of spatial rows at once instead of striding through
+        # a full 192³ volume for each channel.
+        b = tl.program_id(1)
+        row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+        col = tl.arange(0, C)
+        x = tl.load(src + (b * N + row[:, None]) * (2 * C) + col[None, :])
+        tl.store(dst + (b * C + col[:, None]) * N + row[None, :], tl.trans(x))
+
+
+def _contiguous_upsample_grad(grad: torch.Tensor) -> torch.Tensor:
+    """Pack a split NDHWC gradient into the same NCDHW layout as contiguous()."""
+    b, c, d, h, w = grad.shape
+    n = d * h * w
+    tile = 128
+    if (
+        HAS_TRITON and grad.is_cuda and grad.dtype == torch.bfloat16
+        and b <= 65535 and c in (32, 64, 128) and n % tile == 0 and 0 < b * n * 2 * c < 2**31
+        and grad.stride() == (n * 2 * c, 1, h * w * 2 * c, w * 2 * c, 2 * c)
+    ):
+        out = torch.empty_like(grad, memory_format=torch.contiguous_format)
+        with torch.cuda.device(grad.device):
+            _copy_split_grad_kernel[(n // tile, b)](grad, out, n, c, tile)
+        return out
+    return grad.contiguous()
+
+
 def _separable_trilinear_bwd(
     grad_out: torch.Tensor, in_shape: tuple[int, int, int]
 ) -> torch.Tensor:
@@ -127,7 +158,7 @@ def _separable_trilinear_bwd(
             t = torch.matmul(wz, t.reshape(b, d_out, h_in * w_in * c)).reshape(b, d_in, h_in, w_in, c)
             return t.permute(0, 4, 1, 2, 3)
 
-        go = grad_out.contiguous()
+        go = _contiguous_upsample_grad(grad_out)
         t1 = torch.matmul(go, wx.t())  # (B, C, Do, Ho, Wi)
         t2 = torch.matmul(wy, t1)  # (B, C, Do, Hi, Wi)
         t3 = torch.matmul(wz, t2.reshape(b * c, d_out, h_in * w_in)).reshape(b, c, d_in, h_in, w_in)

@@ -501,12 +501,20 @@ def solve_tile_phase_offsets(
             pj = float(signs[j]) * np.asarray(tiles[j]["phi_96"][sl_j], dtype=np.float64)
             # We want (pi + c_i) == (pj + c_j) => c_j - c_i == pi - pj
             diff = pi - pj
-            # Weighted 3-step Huber offset estimate
-            c_ij = float((w * diff).sum() / w_sum)
-            for _ in range(3):
-                r = np.abs(diff - c_ij)
-                rw = w * np.where(r <= 0.15, 1.0, 0.15 / np.maximum(r, 1e-8))
-                c_ij = float((rw * diff).sum() / max(float(rw.sum()), 1e-8))
+            # Exact weighted Huber offset via bracketed bisection on monotone stationarity
+            w_pos = w > 0.0
+            d_act = diff[w_pos]
+            w_act = w[w_pos].astype(np.float64)
+            lo_c = float(d_act.min())
+            hi_c = float(d_act.max())
+            inv_b = 1.0 / 0.15
+            for _ in range(24):
+                mid_c = 0.5 * (lo_c + hi_c)
+                if float((w_act * np.clip((d_act - mid_c) * inv_b, -1.0, 1.0)).sum()) > 0.0:
+                    lo_c = mid_c
+                else:
+                    hi_c = mid_c
+            c_ij = 0.5 * (lo_c + hi_c)
             edge_u.append(i)
             edge_v.append(j)
             edge_delta.append(c_ij)

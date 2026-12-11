@@ -248,6 +248,30 @@ def test_Q_tensor_closed_form_eigen_and_oh_equivariance():
             assert torch.allclose(Q_actual, Q_expected, atol=1e-5)
 
 
+def test_split_upsample_gradient_layout():
+    """Decoder cat gradients have twice the spatial stride of dense NDHWC."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.triton_kernels import (
+        _contiguous_upsample_grad, _separable_trilinear_bwd,
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    for channels, side in ((32, 16), (64, 8), (128, 8), (32, 6)):
+        shape = (2, side, side, side, 2 * channels)
+        cat = torch.arange(np.prod(shape), device=device, dtype=torch.int32).reshape(shape)
+        cat = (cat % 251).to(torch.bfloat16).permute(0, 4, 1, 2, 3)
+        for split in cat.chunk(2, dim=1):
+            packed = _contiguous_upsample_grad(split)
+            assert packed.is_contiguous()
+            assert torch.equal(packed, split)
+            if device == "cuda":
+                size = (side // 2,) * 3
+                assert torch.equal(
+                    _separable_trilinear_bwd(split, size),
+                    _separable_trilinear_bwd(split.contiguous(), size),
+                )
+
+
 def test_atlas_v9_model_architecture_fp32_pyramid_and_param_groups():
     """Verify base-DINOvol auto-norm init, no ConvTranspose3d, 4 param groups, FP32 zero-centered pyramid."""
     import torch
@@ -304,6 +328,24 @@ def test_atlas_v9_model_architecture_fp32_pyramid_and_param_groups():
     assert float(out["delta_phi_96"].abs().max().item()) == 0.0
     assert float(out["phi_24_c"].mean(dim=(2, 3, 4)).abs().max().item()) < 1e-5
     assert float(out["phi_96"].mean(dim=(2, 3, 4)).abs().max().item()) < 1e-5
+
+    # The frozen multiview teacher uses all three trained phase heads but no 192³ stage.
+    with torch.no_grad(), torch.amp.autocast(
+        device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
+    ):
+        model.eval()
+        model.heads["delta_phi_48"].weight.fill_(0.001)
+        model.heads["delta_phi_96"].weight.fill_(-0.002)
+        expected = model(ct)["phi_96"]
+        calls = []
+        hook = model.decoder.proj_96.register_forward_hook(lambda *_: calls.append(True))
+        try:
+            phase = model(ct, phase_only=True)
+        finally:
+            hook.remove()
+        assert not calls
+        assert set(phase) == {"phi_96"}
+        assert torch.equal(phase["phi_96"], expected)
 
     # Verify align_corners=False sample_volume_points matches trilinear_upsample_3d identically
     phi_up = trilinear_upsample_3d(out["phi_96"], (32, 32, 32))
@@ -944,6 +986,237 @@ def test_native_cpp_quad_sdf_matches_numpy_fallback():
     assert np.array_equal(out_native["target_band"], out_np["target_band"])
     assert np.array_equal(out_native["target_normal"], out_np["target_normal"])
     assert float((out_native["code"] != out_np["code"]).mean()) < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# Audit 1 Regression Tests (overlap merge, ct==0 precedence, Huber stationarity,
+# A3 curved folds, fractional phase lock, extraction-aware checkpoint score)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_overlap_merge_and_zero_ct_precedence():
+    """Verify triangle-based overlap merge, certified-ID conflict guard, and ct==0 target precedence."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
+        _merge_overlapping_patches_quads,
+        build_v9_crop_targets,
+    )
+
+    side = 48
+    ct = np.full((side, side, side), 120, dtype=np.uint8)
+
+    # 1) Coincident planes on 4-vx grids shifted by (2, 2) in-plane MUST merge (remesh/shift invariant)
+    p_a = _make_plane_patch_record(16.0, 4.0, 40.0, 4.0, 40.0, step=4.0, wrap_id=0)
+    p_b = _make_plane_patch_record(16.0, 6.0, 42.0, 6.0, 42.0, step=4.0, wrap_id=0)
+    out_dup = build_v9_crop_targets(ct, [p_a, p_b], points_per_sheet=32, rng=np.random.default_rng(1))
+    assert out_dup["sheet_pts_zyx"].shape[0] == 1
+    assert int(out_dup["target_band"][16, 24, 24]) == 255
+    assert int(out_dup["code"][16, 24, 24]) == 1
+
+    # 2) Remeshed coincident planes (step=2 vs step=5) MUST merge
+    p_fine = _make_plane_patch_record(16.0, 4.0, 40.0, 4.0, 40.0, step=2.0, wrap_id=-1)
+    p_coarse = _make_plane_patch_record(16.0, 4.0, 40.0, 4.0, 40.0, step=5.0, wrap_id=-1)
+    assert len(set(_merge_overlapping_patches_quads([p_fine["quads_zyx"], p_coarse["quads_zyx"]]))) == 1
+
+    # 3) Conflicting certified IDs at z=16 (wid=0) and z=17 (wid=1) MUST NOT merge into -1,
+    #    and their ambiguous <1.8 vx overlap zone MUST be excluded (code=0), not code=2 (10x neg)
+    p_c0 = _make_plane_patch_record(16.0, 4.0, 40.0, 4.0, 40.0, step=4.0, wrap_id=0)
+    p_c1 = _make_plane_patch_record(17.0, 4.0, 40.0, 4.0, 40.0, step=4.0, wrap_id=1)
+    out_conf = build_v9_crop_targets(ct, [p_c0, p_c1], points_per_sheet=32, rng=np.random.default_rng(1))
+    assert set(out_conf["sheet_wrap_id"].tolist()) == {0, 1}
+    assert int(out_conf["code"][16, 24, 24]) == 0
+    assert int(out_conf["code"][17, 24, 24]) == 0
+
+    # Transitive join guard: A(wid=0) -- B(wid=-1) -- C(wid=1) must not merge A and C
+    p_mid = _make_plane_patch_record(16.5, 4.0, 40.0, 4.0, 40.0, step=4.0, wrap_id=-1)
+    sids_trans = _merge_overlapping_patches_quads(
+        [p_c0["quads_zyx"], p_mid["quads_zyx"], p_c1["quads_zyx"]],
+        patch_wrap_ids=[0, -1, 1],
+    )
+    assert sids_trans[0] != sids_trans[2]
+
+    # 4) Orthogonal crossing planes MUST NOT merge (normal compatibility check)
+    ys = np.arange(4.0, 40.1, 4.0, dtype=np.float32)
+    zs = np.arange(4.0, 40.1, 4.0, dtype=np.float32)
+    zz_g, xx_g = np.meshgrid(zs, ys, indexing="ij")
+    xyz_yplane = np.stack([xx_g, np.full_like(xx_g, 24.0), zz_g], axis=-1)
+    q_yplane = extract_valid_quads_zyx(
+        xyz_yplane, np.ones(zz_g.shape, dtype=bool), np.array([-10.0] * 3), np.array([100.0] * 3)
+    )
+    assert len(set(_merge_overlapping_patches_quads([p_a["quads_zyx"], q_yplane["quads_zyx"]]))) == 2
+
+    # 5) Zero CT intensity on a GT sheet voxel must preserve target_band (consistent with code=1)
+    ct_dark = ct.copy()
+    ct_dark[16, 24, 24] = 0  # dark voxel directly on sheet
+    ct_dark[2, 24, 24] = 0   # out-of-sheet padding voxel
+    out_dark = build_v9_crop_targets(ct_dark, [p_a], points_per_sheet=32, rng=np.random.default_rng(1))
+    assert int(out_dark["code"][16, 24, 24]) == 1
+    assert int(out_dark["target_band"][16, 24, 24]) == 255
+    assert int(out_dark["code"][2, 24, 24]) == 3
+    assert int(out_dark["target_band"][2, 24, 24]) == 0
+
+
+def test_audit_exact_huber_bisection_stationarity_and_multiview():
+    """Verify bracketed bisection reaches exact Huber stationarity even with outliers & unequal sheets."""
+    import torch
+    from torch.nn import functional as F
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        multiview_consistency_loss,
+        solve_sheet_balanced_huber_offset_irls,
+    )
+
+    # Exact audit counterexample: phases [0, 1, 4], IDs [0, 1, 2], beta=0.1 -> exact c* = 0.05
+    p_list = [torch.tensor([v], dtype=torch.float32, requires_grad=True) for v in (0.0, 1.0, 4.0)]
+    ks = [0.0, 1.0, 2.0]
+    c_star = solve_sheet_balanced_huber_offset_irls(p_list, ks, +1.0, beta=0.10)
+    assert abs(float(c_star.item()) - 0.05) < 1e-5
+    loss = torch.stack([F.smooth_l1_loss(p - c_star - k, torch.zeros_like(p), beta=0.10) for p, k in zip(p_list, ks)]).mean()
+    loss.backward()
+    grad_sum = sum(float(p.grad.sum().item()) for p in p_list)
+    assert abs(grad_sum) < 1e-4
+
+    # Unequal sheet sizes with severe outlier -> exact Envelope-Theorem zero DC grad & finite-diff match
+    s0 = torch.tensor([0.0, 0.01, -0.02, 0.01], requires_grad=True)
+    s1 = torch.tensor([1.0, 0.98], requires_grad=True)
+    s2 = torch.tensor([5.0, 4.9, 5.1, 5.0, 5.0, 5.0], requires_grad=True)
+    c_u = solve_sheet_balanced_huber_offset_irls([s0, s1, s2], ks, +1.0, beta=0.10)
+    lu = torch.stack([F.smooth_l1_loss(p - c_u - k, torch.zeros_like(p), beta=0.10) for p, k in zip([s0, s1, s2], ks)]).mean()
+    lu.backward()
+    assert abs(float(s0.grad.sum() + s1.grad.sum() + s2.grad.sum())) < 1e-4
+
+    # Multiview weighted Huber offset with strong localized outlier block -> stationary zero DC grad
+    phi1 = torch.zeros((1, 1, 32, 32, 32), dtype=torch.float32, requires_grad=True)
+    phi2 = torch.zeros((1, 1, 32, 32, 32), dtype=torch.float32)
+    phi2[:, :, :16] = 3.5  # large outlier block
+    ct = torch.full((1, 64, 64, 64), 100, dtype=torch.uint8)
+    l_mv, _ = multiview_consistency_loss(phi1, phi2, ct, ct, (0, 0, 0), (False, False, False), (0, 1, 2), beta=0.10)
+    l_mv.backward()
+    grad_l1 = float(phi1.grad.abs().sum().item())
+    assert grad_l1 > 1e-4
+    assert abs(float(phi1.grad.sum().item())) / grad_l1 < 1e-3
+
+
+def test_audit_a3_curved_fold_and_fractional_phase_lock():
+    """Verify A3 does not split 120-deg/90-deg folds and Case B penalizes fractional phase gaps without collapse."""
+    import math
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        midpoint_normal_a3_test,
+        phase_gt_loss,
+    )
+
+    # 1) Audit 120-deg circular arc counterexample (R=10, chord ~ 17.32) -> must NOT enforce lower bound
+    R = 10.0
+    th_a = torch.linspace(-0.15, 0.0, 32)
+    th_b = torch.linspace(2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0 + 0.15, 32)
+    pts_a = torch.stack([torch.zeros_like(th_a), R * torch.sin(th_a), R * torch.cos(th_a)], dim=-1)
+    nrm_a = torch.stack([torch.zeros_like(th_a), torch.sin(th_a), torch.cos(th_a)], dim=-1)
+    pts_b = torch.stack([torch.zeros_like(th_b), R * torch.sin(th_b), R * torch.cos(th_b)], dim=-1)
+    nrm_b = torch.stack([torch.zeros_like(th_b), torch.sin(th_b), torch.cos(th_b)], dim=-1)
+    is_tan_120, dist_120 = midpoint_normal_a3_test(pts_a, nrm_a, pts_b, nrm_b)
+    assert abs(dist_120 - R * math.sqrt(3.0)) < 0.2
+    assert is_tan_120 is True
+
+    # 90-deg bend (|dot_ab| == 0 <= 0.3) -> must also be unconstrained (is_tan == True)
+    pts_90 = torch.stack([torch.zeros(32), torch.linspace(10.0, 20.0, 32), torch.zeros(32)], dim=-1)
+    nrm_90 = torch.tensor([[0.0, 0.0, 1.0]]).expand(32, 3)
+    pts_90b = torch.stack([torch.zeros(32), torch.zeros(32), torch.linspace(10.0, 20.0, 32)], dim=-1)
+    nrm_90b = torch.tensor([[0.0, 1.0, 0.0]]).expand(32, 3)
+    is_tan_90, _ = midpoint_normal_a3_test(pts_90, nrm_90, pts_90b, nrm_90b)
+    assert is_tan_90 is True
+
+    # 2) Audit fractional phase-gap counterexample: 2 uncertified planes at z=15.5, 31.5 with slope 1.4/16
+    side = 64
+    z32 = torch.arange(side // 2, dtype=torch.float32)[None, None, :, None, None].expand(1, 1, side // 2, side // 2, side // 2)
+    z_phys = 2.0 * z32 + 0.5
+    phi_24 = torch.zeros((1, 1, side // 8, side // 8, side // 8))
+    pts = torch.zeros((2, 64, 3), dtype=torch.float32)
+    nrms = torch.zeros_like(pts); nrms[..., 0] = 1.0
+    yy, xx = torch.meshgrid(torch.linspace(12.0, 52.0, 8), torch.linspace(12.0, 52.0, 8), indexing="ij")
+    pts[0, :, 0] = 15.5; pts[0, :, 1] = yy.reshape(-1); pts[0, :, 2] = xx.reshape(-1)
+    pts[1, :, 0] = 31.5; pts[1, :, 1] = yy.reshape(-1); pts[1, :, 2] = xx.reshape(-1)
+    val = torch.ones((2, 64), dtype=torch.bool)
+    cidx = torch.zeros((2,), dtype=torch.long)
+    wid = torch.tensor([-1, -1], dtype=torch.long)
+
+    # Gap 1.4 must incur strong positive fractional penalty (previously ~1e-13!) while gap 1.0 has ~0 loss
+    phi_14 = ((z_phys - 15.5) * (1.4 / 16.0)).clone().detach().requires_grad_(True)
+    phi_10 = ((z_phys - 15.5) * (1.0 / 16.0)).clone().detach().requires_grad_(True)
+    l_14, _ = phase_gt_loss(phi_14, phi_24, pts, nrms, val, cidx, wid, coord_shape=(side, side, side))
+    l_10, _ = phase_gt_loss(phi_10, phi_24, pts, nrms, val, cidx, wid, coord_shape=(side, side, side))
+    assert float(l_14.item()) > 0.10
+    assert float(l_10.item()) < 1e-4
+
+    # Gap 0.4 < 1.0 must push sheets APART (never collapse toward 0!)
+    phi_04 = ((z_phys - 15.5) * (0.4 / 16.0)).clone().detach().requires_grad_(True)
+    l_04, _ = phase_gt_loss(phi_04, phi_24, pts, nrms, val, cidx, wid, coord_shape=(side, side, side))
+    l_04.backward()
+    # Sheet 1 is at higher phase (z=31.5, idx ~15); gradient must be negative there to increase phi_1 - phi_0!
+    assert float(phi_04.grad[0, 0, 15].sum().item()) < -1e-4
+    assert float(phi_04.grad[0, 0, 7].sum().item()) > 1e-4
+
+
+def test_audit_extraction_aware_checkpoint_score():
+    """Verify empty, overfilled, and offset-biased predictions score strictly worse than clean extraction."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_implicit_cube
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import normal_to_Q
+    from vesuvius.neural_tracing.winding_models.atlas_surface.train import compute_best_selection_score
+
+    side = 64
+    z32 = torch.arange(side // 2, dtype=torch.float32)[None, :, None, None].expand(1, side // 2, side // 2, side // 2)
+    z64 = torch.arange(side, dtype=torch.float32)[:, None, None].expand(side, side, side)
+    phi_good = ((2.0 * z32 + 0.5) - 15.5) / 16.0  # exact integer crossings at z=15.5 (k=0) and z=31.5 (k=1)
+    phi_good = phi_good - phi_good.mean()
+    band_good = (
+        torch.exp(-0.5 * ((z64 - 15.5) / 1.5) ** 2) + torch.exp(-0.5 * ((z64 - 31.5) / 1.5) ** 2)
+    ).clamp(0.0, 1.0)[None]
+    band_empty = torch.zeros_like(band_good)
+    band_overfill = torch.ones_like(band_good)
+
+    n_z = torch.zeros((3, side, side, side)); n_z[0] = 1.0
+    Q = normal_to_Q(n_z, channel_dim=0)
+    ct = torch.full((side, side, side), 120, dtype=torch.uint8)
+    code = torch.zeros((side, side, side), dtype=torch.uint8)
+    code[13:19] = 1; code[29:35] = 1; code[21:27] = 3
+    tb = (band_good[0] * 255.0).round().to(torch.uint8)
+    tn = torch.zeros((3, side, side, side), dtype=torch.int8); tn[0, 13:19] = 127; tn[0, 29:35] = 127
+
+    pts = torch.zeros((2, 64, 3), dtype=torch.float32)
+    nrms = torch.zeros_like(pts); nrms[..., 0] = 1.0
+    yy, xx = torch.meshgrid(torch.linspace(12.0, 52.0, 8), torch.linspace(12.0, 52.0, 8), indexing="ij")
+    pts[0, :, 0] = 15.5; pts[0, :, 1] = yy.reshape(-1); pts[0, :, 2] = xx.reshape(-1)
+    pts[1, :, 0] = 31.5; pts[1, :, 1] = yy.reshape(-1); pts[1, :, 2] = xx.reshape(-1)
+    val = torch.ones((2, 64), dtype=torch.bool)
+    wid = torch.tensor([0, 1], dtype=torch.long)
+
+    def _eval_and_score(bp, p96):
+        m = evaluate_implicit_cube(
+            bp, Q, p96, torch.zeros((1, 16, 16, 16)), torch.zeros((1, 32, 32, 32)),
+            ct, code, tb, tn, pts, nrms, val, wid,
+        )
+        sup = (code == 1) | (code == 2)
+        pred_pos = (bp[0] > 0.5) & sup
+        gt_pos = (tb >= 128) & sup
+        m["band_dice"] = float((2.0 * (pred_pos & gt_pos).sum()).item()) / max(float((pred_pos.sum() + gt_pos.sum()).item()), 1.0)
+        return m, compute_best_selection_score(m)
+
+    m_good, s_good = _eval_and_score(band_good, phi_good)
+    m_empty, s_empty = _eval_and_score(band_empty, phi_good)
+    m_over, s_over = _eval_and_score(band_overfill, phi_good)
+    # Offset-biased: band_p shifted by 6 vx so circular alignment puts integer crossings off the true sheets!
+    band_shifted = (
+        torch.exp(-0.5 * ((z64 - 21.5) / 1.5) ** 2) + torch.exp(-0.5 * ((z64 - 37.5) / 1.5) ** 2)
+    ).clamp(0.0, 1.0)[None]
+    m_bias, s_bias = _eval_and_score(band_shifted, phi_good)
+
+    assert m_good["extract_recall"] > 0.99
+    assert m_empty["extract_recall"] == 0.0
+    assert m_empty["extract_err"] >= 11.9
+    assert s_good < 0.5
+    assert s_empty > 10.0  # Empty extraction MUST be heavily penalized!
+    assert s_good < s_over
+    assert s_good < s_bias
+
 
 
 

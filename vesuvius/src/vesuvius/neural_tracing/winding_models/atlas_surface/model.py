@@ -350,7 +350,8 @@ class CleanTrilinearDecoder(nn.Module):
         skips: list[torch.Tensor],
         *,
         use_ckpt: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        phase_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         _, _, d, h, w = ct_std.shape
         y_24 = self.bottom2(self.bottom1(self.tokens_proj(tokens)))
 
@@ -369,9 +370,14 @@ class CleanTrilinearDecoder(nn.Module):
 
         if use_ckpt:
             y_96 = checkpoint(_stage_96, y_48, skips[1], use_reentrant=False)
-            feat = checkpoint(_stage_192, y_96, skips[0], ct_std, use_reentrant=False)
         else:
             y_96 = _stage_96(y_48, skips[1])
+        # The EMA multiview target ends at 96³. Its 192³ features are never consumed.
+        if phase_only:
+            return y_24, y_48, y_96, None
+        if use_ckpt:
+            feat = checkpoint(_stage_192, y_96, skips[0], ct_std, use_reentrant=False)
+        else:
             feat = _stage_192(y_96, skips[0], ct_std)
 
         return y_24, y_48, y_96, feat
@@ -485,10 +491,10 @@ class AtlasV9Model(nn.Module):
             {"name": "heads", "params": head_params, "lr": float(head_lr)},
         ]
 
-    def forward(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, ct: torch.Tensor, *, phase_only: bool = False) -> dict[str, torch.Tensor]:
         """Forward pass on `ct: (B, Z, Y, X)` or `(B, 1, Z, Y, X)` (sides divisible by 8).
 
-        Never materializes dense 192^3 phase during training.
+        With phase_only=True, return just phi_96 and skip the full-resolution decoder and heads.
         """
         x = standardise(ct)
         b, _, d, h, w = x.shape
@@ -504,13 +510,19 @@ class AtlasV9Model(nn.Module):
         x_dec = x
         if self._channels_last_3d and x.is_cuda:
             tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
-            skips = [s.contiguous(memory_format=torch.channels_last_3d) for s in skips]
+            skips = [
+                s if phase_only and i == 0 else s.contiguous(memory_format=torch.channels_last_3d)
+                for i, s in enumerate(skips)
+            ]
             x_dec = x.contiguous(memory_format=torch.channels_last_3d)
 
-        y_24, y_48, y_96, feat = self.decoder(x_dec, tokens, skips, use_ckpt=use_ckpt)
+        y_24, y_48, y_96, feat = self.decoder(
+            x_dec, tokens, skips, use_ckpt=use_ckpt, phase_only=phase_only
+        )
 
-        band = self.heads["band"](feat).float()
-        Q = self.heads["Q"](feat).float()
+        if feat is not None:
+            band = self.heads["band"](feat).float()
+            Q = self.heads["Q"](feat).float()
 
         # Explicit FP32 coarse-to-fine residual phase pyramid (autocast disabled on heads & upsamples)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
@@ -524,6 +536,8 @@ class AtlasV9Model(nn.Module):
             phi_96_raw = trilinear_upsample_3d(phi_48, (d // 2, h // 2, w // 2)) + delta_phi_96
             phi_96 = phi_96_raw - phi_96_raw.mean(dim=(2, 3, 4), keepdim=True)
 
+        if feat is None:
+            return {"phi_96": phi_96}
         return {
             "band": band,
             "Q": Q,

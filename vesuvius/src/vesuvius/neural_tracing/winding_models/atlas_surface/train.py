@@ -166,22 +166,73 @@ def update_ema_model(
     return decay
 
 
+def broadcast_model_state_ddp(model: nn.Module, src: int = 0) -> None:
+    """Broadcast all parameters and buffers of `model` from `src` so student and EMA start identical across ranks."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    with torch.no_grad():
+        for p in model.parameters():
+            dist.broadcast(p.data, src=src)
+        for b in model.buffers():
+            dist.broadcast(b.data, src=src)
+
+
 def compute_best_selection_score(vm: dict[str, float]) -> float:
-    """Lower-is-better uncheatable `best.pt` selection score combining certified accuracy & precision."""
+    """Lower-is-better extraction-aware `best.pt` selection score.
+
+    Combines certified accuracy, band-masked extraction error & recall (without GT offset refit),
+    band Dice, supervised & near-band crossing precision, wrap count MAE, and collision rate.
+    Undefined `iso_precision_near` (e.g. empty band prediction) is penalized as 0.0, not 1.0.
+    """
     err_cert = vm.get("err_true_cert", float("nan"))
-    base_err = err_cert if math.isfinite(err_cert) else vm.get("err_true", 999.0)
-    if not math.isfinite(base_err):
+    ext_err = vm.get("extract_err", float("nan"))
+    err_true = vm.get("err_true", float("nan"))
+    has_cert = math.isfinite(err_cert)
+    has_ext = math.isfinite(ext_err)
+    if has_cert and has_ext:
+        base_err = 0.5 * err_cert + 0.5 * ext_err
+    elif has_ext:
+        base_err = ext_err
+    elif has_cert:
+        base_err = err_cert
+    elif math.isfinite(err_true):
+        base_err = err_true
+    else:
         return 999.0
+
+    score = float(base_err)
+
+    has_full_val = ("extract_recall" in vm) or ("extract_err" in vm) or ("band_dice" in vm)
+    if ("extract_recall" in vm) or ("extract_err" in vm):
+        ext_rec = vm.get("extract_recall", float("nan"))
+        if not math.isfinite(ext_rec):
+            ext_rec = 0.0
+        score += 4.0 * max(0.0, 1.0 - float(ext_rec))
+
+    band_dice = vm.get("band_dice", float("nan"))
+    if math.isfinite(band_dice):
+        score += 2.0 * max(0.0, 1.0 - float(band_dice))
+
+    iso_sup = vm.get("iso_precision_sup", float("nan"))
+    if math.isfinite(iso_sup):
+        score += 2.0 * max(0.0, 1.0 - float(iso_sup))
+
+    if "iso_precision_near" in vm:
+        iso_near = vm["iso_precision_near"]
+        if not math.isfinite(iso_near):
+            iso_near = 0.0
+    else:
+        iso_near = 0.0 if has_full_val else 1.0
+    score += 2.0 * max(0.0, 1.0 - float(iso_near))
+
     wc_mae = vm.get("wrap_count_mae", 0.0)
     if not math.isfinite(wc_mae):
         wc_mae = 0.0
-    iso_near = vm.get("iso_precision_near", 1.0)
-    if not math.isfinite(iso_near):
-        iso_near = 1.0
     k_coll = vm.get("gt_k_coll_rate", 0.0)
     if not math.isfinite(k_coll):
         k_coll = 0.0
-    return float(base_err + 2.0 * wc_mae + 2.0 * max(0.0, 1.0 - iso_near) + 2.0 * k_coll)
+    score += 2.0 * float(wc_mae) + 2.0 * float(k_coll)
+    return float(score)
 
 
 # ---------------------------------------------------------------------------
@@ -532,8 +583,8 @@ def _log_train_batch_audit(
         ct1_t = batch["ct"][mv_ci : mv_ci + 1].to(device, non_blocking=True)
         mv_ct_t = batch["mv_ct_pair"].to(device, non_blocking=True)
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-            p1_96 = out["phi_96"][0:1] if mv_ci == best_ci else model(ct1_t)["phi_96"]
-            p2_96 = ema_model(mv_ct_t)["phi_96"]
+            p1_96 = out["phi_96"][0:1] if mv_ci == best_ci else model(ct1_t, phase_only=True)["phi_96"]
+            p2_96 = ema_model(mv_ct_t, phase_only=True)["phi_96"]
         mv_scr = str(batch["scroll"][mv_ci])
         mlx, mly, mlz = batch["low_xyz"][mv_ci].tolist()
         save_v9_multiview_audit_figure(
@@ -640,7 +691,7 @@ class _V9TrainStepModule(nn.Module):
             with torch.no_grad(), torch.amp.autocast(
                 device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
             ):
-                phi2_96 = ema_model(mv_ct)["phi_96"].detach()
+                phi2_96 = ema_model(mv_ct, phase_only=True)["phi_96"].detach()
             l_mv, m_mv = multiview_consistency_loss(
                 out["phi_96"][mv_ci : mv_ci + 1],
                 phi2_96,
@@ -877,6 +928,8 @@ def run_validation(
     res = {k: sums[k] / max(counts[k], 1) for k in sums}
     res["band_dice"] = dice_num / max(dice_den, 1.0)
     res["n_val_cubes"] = float(len(global_seen))
+    res["n_cert_cubes"] = float(counts.get("err_true_cert", 0))
+    res["n_extract_cubes"] = float(counts.get("extract_recall", 0))
     return res
 
 
@@ -1023,6 +1076,11 @@ def main() -> None:
         if is_main:
             print(f"Resumed v9 model from {cfg['resume']} at step {start_step} (best_score={best_score:.3f})", flush=True)
 
+    # Synchronize fresh rank-seeded weights from rank 0 BEFORE copying EMA so all ranks
+    # share identical initial student and teacher weights at initial validation.
+    if is_ddp and not has_resume:
+        broadcast_model_state_ddp(model, src=0)
+
     # Dedicated frozen EMA eval copy (never mutate live model via apply_to inside DDP!)
     ema_model = copy.deepcopy(model).eval()
     ema_model.requires_grad_(False)
@@ -1162,6 +1220,7 @@ def main() -> None:
             sel_s = compute_best_selection_score(vm)
             print(
                 f"[VAL {start_step:06d} start] dice={vm.get('band_dice',0):.3f} deg={vm.get('orient_deg_err',0):.1f} | "
+                f"ext_rec={vm.get('extract_recall',0):.2f} ext_err={vm.get('extract_err',0):.2f}vx "
                 f"cert={vm.get('err_true_cert',0):.2f}vx true={vm.get('err_true',0):.2f}vx "
                 f"wc_acc={vm.get('wrap_count_exact_acc',0):.2f} wc_mae={vm.get('wrap_count_mae',0):.2f} | "
                 f"iso_sup={vm.get('iso_precision_sup',0):.2f} iso_nr={vm.get('iso_precision_near',0):.2f} "
@@ -1309,6 +1368,7 @@ def main() -> None:
                 sel_s = compute_best_selection_score(vm)
                 print(
                     f"[VAL {step:06d}] dice={vm.get('band_dice',0):.3f} deg={vm.get('orient_deg_err',0):.1f} | "
+                    f"ext_rec={vm.get('extract_recall',0):.2f} ext_err={vm.get('extract_err',0):.2f}vx "
                     f"cert={vm.get('err_true_cert',0):.2f}vx true={vm.get('err_true',0):.2f}vx "
                     f"wc_acc={vm.get('wrap_count_exact_acc',0):.2f} wc_mae={vm.get('wrap_count_mae',0):.2f} | "
                     f"iso_sup={vm.get('iso_precision_sup',0):.2f} iso_nr={vm.get('iso_precision_near',0):.2f} "
