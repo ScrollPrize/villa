@@ -94,6 +94,15 @@ def _init_distributed():
     return rank, local_rank, world_size, is_dist
 
 
+def default_device() -> str:
+    """Device when ``--device`` is not given: cuda, else Apple's mps, else cpu."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def _allreduce_max(value: int, world_size: int, device) -> int:
     if world_size <= 1:
         return value
@@ -115,6 +124,7 @@ if _LASAGNA_DIR not in sys.path:
     sys.path.insert(0, _LASAGNA_DIR)
 
 from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 
 from tifxyz_labels import (
     compute_patch_labels,
@@ -1396,7 +1406,7 @@ def _cage_deform_inner_loop(
         w8 = _flat_wgt[valid_flat_pos].contiguous()     # (N_valid, K)
         idx8 = _flat_idx[valid_flat_pos].contiguous()   # (N_valid, K)
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast(device.type, enabled=False):
             for it in range(n_iters):
                 frac_it = it / max(n_iters - 1, 1)
                 lr_now = 10 ** (lr_log_start + frac_it * (lr_log_end - lr_log_start))
@@ -1774,7 +1784,7 @@ def run_refine_chain(
     P = patch_size
 
     with torch.no_grad(), torch.amp.autocast(
-        device_type="cuda", dtype=amp_dtype, enabled=True,
+        device_type=torch.device(device).type, dtype=amp_dtype, enabled=True,
     ):
         for offset, has_prior in scale_seq:
             # CT + GT at this scale
@@ -1900,7 +1910,7 @@ def train(
     # cuda:{local_rank} always refers to a device the process owns.
     if is_dist:
         device = f"cuda:{local_rank}"
-    device_type = "cuda" if str(device).startswith("cuda") else "cpu"
+    device_type = torch.device(device).type  # "cuda", "mps" or "cpu" for autocast
 
     # Rank 0 picks the run_dir name, then broadcasts it so every rank
     # resolves the same path (timestamps would otherwise drift across
@@ -2083,6 +2093,8 @@ def train(
         full_dataset_aug.scale_aug_active = True
         train_dataset_aug = Subset(full_dataset_aug, train_indices)
 
+    # DataLoader accepts a timeout only with worker processes.
+    loader_timeout = 120 if num_workers > 0 else 0
     if is_dist:
         train_sampler = DistributedSampler(
             train_dataset, num_replicas=world_size, rank=rank,
@@ -2094,7 +2106,7 @@ def train(
         )
         train_loader = DataLoader(
             train_dataset, batch_size=batch_size, sampler=train_sampler,
-            num_workers=num_workers, pin_memory=True, timeout=120,
+            num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
         if train_dataset_aug is not None:
@@ -2105,30 +2117,30 @@ def train(
             train_loader_aug = DataLoader(
                 train_dataset_aug, batch_size=batch_size,
                 sampler=train_sampler_aug,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         val_loader = DataLoader(
             val_dataset, batch_size=1, sampler=val_sampler,
-            num_workers=num_workers, timeout=120,
+            num_workers=num_workers, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
     else:
         train_sampler = None
         train_loader = DataLoader(
             train_dataset, batch_size=batch_size, shuffle=True,
-            num_workers=num_workers, pin_memory=True, timeout=120,
+            num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
         if train_dataset_aug is not None:
             train_loader_aug = DataLoader(
                 train_dataset_aug, batch_size=batch_size, shuffle=True,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         val_loader = DataLoader(
             val_dataset, batch_size=1, shuffle=False,
-            num_workers=num_workers, timeout=120,
+            num_workers=num_workers, timeout=loader_timeout,
             collate_fn=collate_variable_surfaces,
         )
     # Multi-scale loaders for refinement chains
@@ -2144,14 +2156,14 @@ def train(
             train_loader_m1 = DataLoader(
                 train_m1, batch_size=max(1, batch_size // 2),
                 sampler=sampler_m1,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         else:
             train_loader_m1 = DataLoader(
                 train_m1, batch_size=max(1, batch_size // 2),
                 shuffle=True,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
     if refine and dataset_p1 is not None:
@@ -2164,14 +2176,14 @@ def train(
             train_loader_p1 = DataLoader(
                 train_p1, batch_size=max(1, batch_size // 2),
                 sampler=sampler_p1,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
         else:
             train_loader_p1 = DataLoader(
                 train_p1, batch_size=max(1, batch_size // 2),
                 shuffle=True,
-                num_workers=num_workers, pin_memory=True, timeout=120,
+                num_workers=num_workers, pin_memory=True, timeout=loader_timeout,
                 collate_fn=collate_variable_surfaces,
             )
 
@@ -2198,6 +2210,9 @@ def train(
         reinit_decoder_scales=reinit_decoder_scales,
         refine=refine,
     )
+    # On Apple GPUs, run the 3D convolutions through MPS's faster 2D kernels
+    # (no-op elsewhere, or with VESUVIUS_MPS_NATIVE_CONV3D=1).
+    speed_up_3d_convs_on_mps(model, device)
     if is_dist:
         # DDP broadcasts module state from rank 0 on init, so
         # checkpoint loads on rank 0 (or random init from rank 0)
@@ -2233,7 +2248,7 @@ def train(
     elif precision == "fp16":
         amp_dtype = torch.float16
         use_autocast = True
-        scaler = torch.amp.GradScaler(enabled=(device != "cpu"))
+        scaler = torch.amp.GradScaler(device_type, enabled=(device_type != "cpu"))
     else:
         amp_dtype = torch.float32
         use_autocast = False
@@ -2258,8 +2273,11 @@ def train(
                 if isinstance(v, torch.Tensor):
                     s[k] = v.cpu()
         gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.ipc_collect()
+        if device_type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        elif device_type == "mps":
+            torch.mps.empty_cache()
 
     def _gpu_reload():
         model.to(device)
@@ -3625,7 +3643,7 @@ def main() -> None:
                              "scale/chain configurations.")
     args = parser.parse_args()
 
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = args.device or default_device()
     train(
         config_path=args.config,
         log_dir=args.log_dir,
