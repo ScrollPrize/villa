@@ -51,6 +51,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -70,15 +71,21 @@ Json readJson(const std::string& path)
     return value;
 }
 
-// A distance_override file, {"crossing": [...], "distance": [...]}: separations in turns by crossing identity.
-std::unordered_map<std::string, double> readDistanceOverride(const std::string& path, const std::string& key)
+// A distance_override file, {"crossing": [...], "distance": [...], "farther": [...]}: separations in turns by
+// crossing identity, and the crossings classed farther (they keep their measured separation, floored at their class).
+struct DistanceOverride {
+    std::unordered_map<std::string, double> distances;
+    std::unordered_set<std::string> farther;
+};
+DistanceOverride readDistanceOverride(const std::string& path, const std::string& key)
 {
     const auto file = readJson(path);
     const auto names = file.at("crossing").get<std::vector<std::string>>();
     const auto values = file.at("distance").get<std::vector<double>>();
     if (names.size() != values.size()) throw std::invalid_argument(key + ": crossing and distance differ in length");
-    std::unordered_map<std::string, double> stated;
-    for (std::size_t i = 0; i < names.size(); ++i) stated.emplace(names[i], values[i]);
+    DistanceOverride stated;
+    for (std::size_t i = 0; i < names.size(); ++i) stated.distances.emplace(names[i], values[i]);
+    for (const auto& name : file.value("farther", std::vector<std::string>{})) stated.farther.insert(name);
     return stated;
 }
 
@@ -321,6 +328,7 @@ ScaffoldSolveOptions solveOptionsFrom(const Json& cfg)
         options.links.approvalStates = links.at("approval_states").get<std::vector<std::string>>();
     options.links.useLinks = links.value("use_links", options.links.useLinks);
     options.links.includeAuto = links.value("include_auto", options.links.includeAuto);
+    options.links.includeManual = links.value("include_manual", options.links.includeManual);
     options.links.maxAnchorDistance = links.value("max_anchor_distance", options.links.maxAnchorDistance);
     options.links.refineMaximumDistance = links.value("refine_maximum_distance", options.links.refineMaximumDistance);
     options.links.deduplicateArc = links.value("deduplicate_arc", options.links.deduplicateArc);
@@ -354,7 +362,7 @@ Json linkReportJson(const ScaffoldLinkReport& report)
                 {"ordinary", report.ordinary},
                 {"adjacent", report.adjacent},
                 {"skipped_approval_state", report.skippedApprovalState},
-                {"skipped_automatic", report.skippedAutomatic},
+                {"skipped_automatic", report.skippedAutomatic}, {"skipped_manual", report.skippedManual},
                 {"skipped_endpoint", report.skippedEndpoint},
                 {"skipped_self_link", report.skippedSelfLink},
                 {"skipped_adjacent_same_family", report.skippedAdjacentSameFamily},
@@ -464,7 +472,7 @@ int run(const std::string& configPath)
     std::optional<ScaffoldSignOptions> signOptions;
     std::optional<ScaffoldNormals> normals;
     std::vector<ScaffoldEvent> events;
-    std::int64_t distanceOverrides = 0;
+    std::int64_t distanceOverrides = 0, fartherOverrides = 0;
     ScaffoldEventReport eventReport;
     ScaffoldMeasuredReport measuredReport;
     ScaffoldSignResult signs;
@@ -631,7 +639,8 @@ int run(const std::string& configPath)
         if (const auto section = cfg.value("constraints", Json::object()); section.contains("distance_override")) {
             const auto stated = readDistanceOverride(section.at("distance_override").get<std::string>(),
                                                      "constraints.distance_override");
-            distanceOverrides = std::int64_t(overrideScaffoldEventDistances(events, stated));
+            distanceOverrides = std::int64_t(overrideScaffoldEventDistances(events, stated.distances, stated.farther));
+            fartherOverrides = std::int64_t(stated.farther.size());
         }
         eventSeconds = seconds(started);
         started = Clock::now();
@@ -713,11 +722,12 @@ int run(const std::string& configPath)
         // (a links-only solve has no measured weights): the measured defaults, perpendicular 1 and
         // sign 3, or field_comparison.weights; the crossing evidence and filter are the run's.
         comparisonOptions.measured = *measuredOptions;
-        std::unordered_map<std::string, double> fieldOverride;
+        DistanceOverride fieldOverride;
         if (section.contains("distance_override")) {
             fieldOverride = readDistanceOverride(section.at("distance_override").get<std::string>(),
                                                  "field_comparison.distance_override");
-            comparisonOptions.distanceOverride = &fieldOverride;
+            comparisonOptions.distanceOverride = &fieldOverride.distances;
+            comparisonOptions.farther = &fieldOverride.farther;
         }
         {
             const ScaffoldMeasuredOptions defaults;
@@ -875,6 +885,7 @@ int run(const std::string& configPath)
                        {"arcs", std::int64_t(result.arcs.size())},
                        {"components", result.components},
                        {"isolated_fibers", result.isolatedFibers},
+                       {"detached_sign_arcs", std::int64_t(result.detachedSignArcs)},
                        {"continuation_links", result.continuationLinks},
                        {"continuation_links_broken", result.brokenContinuations},
                        {"weighted_l1_turns", result.objective},
@@ -943,7 +954,7 @@ int run(const std::string& configPath)
                          {"measured_seconds", measuredSeconds},
                          {"solve_seconds", result.seconds}}},
         {"settings", Json{{"approval_states", options.links.approvalStates},
-                          {"include_auto", options.links.includeAuto},
+                          {"include_auto", options.links.includeAuto}, {"include_manual", options.links.includeManual},
                           {"max_anchor_distance", options.links.maxAnchorDistance},
                           {"manual_weight", options.links.weight},
                           {"lemon_backend", vc::geometry::windingFlowBackendName(options.flow.backend)},
@@ -1039,6 +1050,7 @@ int run(const std::string& configPath)
                                    {"enclosure_contradictory", measuredReport.enclosureContradictory},
                                    {"enclosure_nonunique", measuredReport.enclosureNonunique}};
         summary["measured"]["distance_overrides"] = distanceOverrides;
+        summary["measured"]["farther_overrides"] = fartherOverrides;
         summary["constraint_approvals"] = Json{{"rows", approvalReport.rows},
                                                {"live", approvalReport.live},
                                                {"approved", approvalReport.approved},

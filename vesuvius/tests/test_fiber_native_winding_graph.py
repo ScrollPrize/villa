@@ -248,3 +248,27 @@ def test_events_without_winding_distance_witness_enclosures_but_emit_no_arcs():
         bad=np.array([-1.,np.nan,np.nan])
         native.prepare_winding_graph(data.i,data.j,mapping,family,signs,data.arc_a,data.arc_b,bad,data.parallel,
             data.normal_a,data.normal_b,data.connector,data.valid_a,data.valid_b,data.valid_connector,workers=1)
+
+
+def test_farther_floors_the_measured_separation_at_its_class():
+    """A classifier's "farther" keeps the measured separation, floored two steps beyond the adjacent step on
+    its side: from the H fiber V outside at least 2, V inside at least 3, a parallel pair at least 2."""
+    paths,native,data,mapping,family,signs=fixture()
+    arguments=(data.i,data.j,mapping,family,signs,data.arc_a,data.arc_b,data.distance,data.parallel,
+               data.normal_a,data.normal_b,data.connector,data.valid_a,data.valid_b,data.valid_connector)
+    plain=native.prepare_winding_graph(*arguments,workers=1,event_targets=True)
+    farther=native.prepare_winding_graph(*arguments,workers=1,event_targets=True,farther=np.ones(len(data.i),bool))
+    at=lambda result:{int(r):k for k,r in enumerate(result['event_row'])}
+    pa,fa=at(plain),at(farther);rows=np.array(sorted(set(pa)&set(fa)),np.int64)
+    pick=lambda result,at,key:np.asarray(result[key])[[at[r] for r in rows]]
+    plain_target,farther_target=pick(plain,pa,'event_target'),pick(farther,fa,'event_target')
+    unclamped=pick(plain,pa,'event_measured')  # the measured step before any floor
+    moved=farther_target-plain_target
+    # The floor moves a step by at most two steps; a step the plain floor already raised moves by exactly two.
+    assert np.all(np.abs(moved)<=2+1e-9)
+    clamped=np.abs(unclamped-plain_target)>1e-9
+    np.testing.assert_allclose(np.abs(moved[clamped]),2.)
+    assert clamped.sum()>=1 and (np.abs(moved)>0).sum()>clamped.sum()
+    # And always away from the other fiber: the same direction as the plain target lies from the measured one.
+    direction=np.sign(farther_target-unclamped)
+    assert np.all(direction[np.abs(moved)>0]*moved[np.abs(moved)>0]>0)

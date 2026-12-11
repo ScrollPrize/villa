@@ -131,6 +131,51 @@ void controlRange(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry, 
 }
 } // namespace
 
+// The groups a solve can place relative to each other. Two-sided arcs
+// (equations) join their nodes. A one-sided arc (a sign constraint) only
+// bounds the step from one side: a group joined to the others by such arcs
+// is placed with them when it is bounded from both sides, and otherwise
+// nothing fixes it, so it stays a component of its own - as do groups joined
+// only through it. Returns the arcs within the resulting components;
+// `detached` counts the one-sided arcs between components, which are left out.
+std::vector<WindingArc> placeableWindingArcs(std::size_t nodes, const std::vector<WindingArc>& arcs, std::size_t& detached)
+{
+    UnionFind sets(nodes);
+    for (const auto& arc : arcs)
+        if (arc.side == 0) sets.join(arc.a, arc.b);
+    for (bool changed = true; changed;) {
+        changed = false;
+        // Per group: bounded from below / from above by a one-sided arc to another group. b - a >= target
+        // bounds b from below and a from above; b - a <= target the other way round.
+        std::vector<char> below(nodes, 0), above(nodes, 0);
+        for (const auto& arc : arcs) {
+            if (arc.side == 0) continue;
+            const auto ra = sets.find(arc.a), rb = sets.find(arc.b);
+            if (ra == rb) continue;
+            (arc.side > 0 ? below : above)[std::size_t(rb)] = 1;
+            (arc.side > 0 ? above : below)[std::size_t(ra)] = 1;
+        }
+        const auto bounded = [&](std::int64_t root) { return below[std::size_t(root)] && above[std::size_t(root)]; };
+        for (const auto& arc : arcs) {
+            if (arc.side == 0) continue;
+            const auto ra = sets.find(arc.a), rb = sets.find(arc.b);
+            if (ra != rb && bounded(ra) && bounded(rb)) {
+                sets.join(ra, rb);
+                changed = true;
+            }
+        }
+    }
+    std::vector<WindingArc> kept;
+    kept.reserve(arcs.size());
+    detached = 0;
+    for (const auto& arc : arcs) {
+        if (sets.find(arc.a) == sets.find(arc.b)) kept.push_back(arc);
+        else ++detached;
+    }
+    return kept;
+}
+
+
 void scaffoldPieceControls(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry, ScaffoldPiece& piece)
 {
     const auto& fiber = graph.fibers.at(std::size_t(piece.fiber));
@@ -552,6 +597,7 @@ std::vector<ScaffoldConstraint> scaffoldLinkConstraints(const ScaffoldGraph& gra
             continue;
         }
         if (link.autoLink && !options.includeAuto) { ++report.skippedAutomatic; continue; }
+        if (!link.autoLink && !options.includeManual) { ++report.skippedManual; continue; }
         if (link.a < 0 || link.b < 0) { ++report.skippedEndpoint; continue; }
         if (link.a == link.b) { ++report.skippedSelfLink; continue; }
         const auto& fiberA = graph.fibers[std::size_t(link.a)];
@@ -858,8 +904,9 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
                 ? WindingArc{constraint.a, constraint.b, constraint.target, constraint.weight, side}
                 : WindingArc{constraint.b, constraint.a, -constraint.target, constraint.weight, -side});
         }
-    result.arcs = aggregateWindingArcs(arcs);
-    if (result.arcs.empty()) throw std::invalid_argument("scaffold winding: no usable winding constraints");
+    const auto aggregated = aggregateWindingArcs(arcs);
+    if (aggregated.empty()) throw std::invalid_argument("scaffold winding: no usable winding constraints");
+    result.arcs = placeableWindingArcs(nodes, aggregated, result.detachedSignArcs);
 
     result.winding =
         solveComponents(nodes, result.arcs, options.flow, &result.quantization, options.monitor);

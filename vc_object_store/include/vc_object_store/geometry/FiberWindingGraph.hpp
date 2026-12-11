@@ -40,6 +40,8 @@ struct FiberWindingGraphInput {
     // (WindingConstraintOptions::crossingFilter is set from their presence).
     std::span<const uint8_t> crossingFindings;
     std::span<const double> crossingAlternative;
+    // A classifier's "farther" per row (WindingEvent::farther); empty: none.
+    std::span<const bool> farther;
 };
 // Per-type constraint weights. A zero weight omits that type's arcs; the
 // enclosure pass derives exact H->V relations from signed perpendicular
@@ -161,9 +163,14 @@ inline bool enclosureBefore(const EnclosureBound& x,const EnclosureBound& y){
     if(x.sign!=y.sign)return x.sign<y.sign;
     return x.bound<y.bound;
 }
-inline int64_t integerTarget(double distance,int sign,int familyDelta,bool parallel,double offset){
+// The least step a relation states on its side: an H -> V crossing with the V fiber inside is at least one
+// step (the half turn between the families), and a classifier's "farther" two steps more.
+inline double minimumStep(bool parallel,int sideTimesDelta,bool farther){
+    return (!parallel&&sideTimesDelta<0?1.:0.)+(farther?2.:0.);
+}
+inline int64_t integerTarget(double distance,int sign,int familyDelta,bool parallel,double offset,bool farther=false){
     const double outward=distance-sign*(parallel?0.:offset*familyDelta);
-    const double minimum=!parallel&&sign*familyDelta<0?1.:0.;
+    const double minimum=minimumStep(parallel,sign*familyDelta,farther);
     const double value=sign*std::max(std::ceil(outward-.5),minimum);
     constexpr double safe=double(std::numeric_limits<int64_t>::max()/4);
     if(!std::isfinite(value)||value>safe||value<-safe)throw std::invalid_argument("winding target outside supported integer range");
@@ -192,6 +199,11 @@ struct WindingEvent {
     // for none recorded.
     uint8_t crossingFindings=0;
     double crossingAlternative=0;
+    // A classifier's "farther": the two fibers are at least two steps beyond
+    // the adjacent step on their side. The separation is the measured one,
+    // floored there in steps: V outside at least 2, V inside at least 3 (from
+    // the H fiber), parallel at least 2.
+    bool farther=false;
 };
 // What one event contributes: its signed order, the arcs of the fractional
 // target expansion in node order (a < b) and its enclosure bound.
@@ -239,8 +251,8 @@ inline WindingEventRelation windingEventRelation(const PackedFiberGeometry& geom
     const bool hasDistance=!std::isnan(distance);
     if(hasDistance&&(!std::isfinite(distance)||distance<0))throw std::invalid_argument("invalid measured winding separation");
     out.withoutDistance=!hasDistance&&weight>0;
-    const auto plus=hasDistance?integerTarget(distance,1,delta,parallel,event.perpendicularOffset):0;
-    const auto minus=hasDistance?integerTarget(distance,-1,delta,parallel,event.perpendicularOffset):0;
+    const auto plus=hasDistance?integerTarget(distance,1,delta,parallel,event.perpendicularOffset,event.farther):0;
+    const auto minus=hasDistance?integerTarget(distance,-1,delta,parallel,event.perpendicularOffset,event.farther):0;
     const bool usable=hasDistance&&weight>0&&!(out.sign==0&&plus!=minus);
     if(!usable&&!enclosure)return out;
     const auto start=geometry.sample(a,event.arcA),finish=geometry.sample(b,event.arcB);
@@ -259,7 +271,7 @@ inline WindingEventRelation windingEventRelation(const PackedFiberGeometry& geom
     }
     if(!usable)return out;
     const double outward=distance-out.sign*(parallel?0.:event.perpendicularOffset*delta);
-    const double minimum=!parallel&&out.sign*delta<0?1.:0.;
+    const double minimum=minimumStep(parallel,out.sign*delta,event.farther);
     const double measured=out.sign==0?double(plus):out.sign*std::max(outward,minimum);
     const double corrected=((measured+double(c))-double(finish.turn))+double(start.turn);
     const double floor=std::floor(corrected),fraction=corrected-floor;
@@ -423,7 +435,8 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
        in.parallel.size()!=m||in.validA.size()!=m||in.validB.size()!=m||in.validConnector.size()!=m||
        in.normalA.size()!=m*3||in.normalB.size()!=m*3||in.connector.size()!=m*3||in.normalSign.size()!=n||
        in.a.stride<1||in.b.stride<1||in.arcA.stride<1||in.arcB.stride<1||in.distance.stride<1||
-       (!in.crossingFindings.empty()&&in.crossingFindings.size()!=m)||in.crossingAlternative.size()!=in.crossingFindings.size())
+       (!in.crossingFindings.empty()&&in.crossingFindings.size()!=m)||in.crossingAlternative.size()!=in.crossingFindings.size()||
+       (!in.farther.empty()&&in.farther.size()!=m))
         throw std::invalid_argument("winding graph input columns differ");
     vc::objects::parallelFor((n+4095)/4096,options.workers,[&](size_t block){
         for(size_t i=block*4096;i<std::min(n,(block+1)*4096);++i)
@@ -464,6 +477,7 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
                 event.connector=point(in.connector,k);
                 event.normalA=point(in.normalA,k);event.normalB=point(in.normalB,k);
                 if(!in.crossingFindings.empty()){event.crossingFindings=in.crossingFindings[k];event.crossingAlternative=in.crossingAlternative[k];}
+                event.farther=!in.farther.empty()&&in.farther[k];
                 const auto constraints=windingEventConstraints(geometry,event,shared);
                 if(constraints.filtered){++part.crossingFiltered;continue;}
                 const auto& relation=constraints.relation;

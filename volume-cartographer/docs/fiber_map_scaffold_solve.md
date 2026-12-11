@@ -275,6 +275,26 @@ constraints), against the links-only solution (216 fibers comparable):
 | 10 | 4 | 424 | 2 |
 | 100 | 2 | 437 | 1 |
 
+### Default distances: the classifier, "farther" floored
+
+The default setup of a scaffold solve (user, 2026-12-11) takes its separations
+from the winding classifier, as `constraints.distance_override` built by vesuvius
+`scaffold_distance_override`:
+
+| classifier class | separation |
+|---|---|
+| direct, one over | the classifier's (0.5 / 1.5 turns perpendicular, 0 / 1 parallel) |
+| farther | the measured (Lasagna) separation, floored in whole steps at the class: from the H fiber, V outside at least 2, V inside at least 3, parallel at least 2 (`minimumStep` in `geometry/FiberWindingGraph.hpp`) |
+| not classified (anchors too close) | none; the sign constraint still counts |
+
+The sign constraints are the plain ones of every crossing, damped by the
+separation as usual. Links default to the manual ones. On PHercParis4 this setup
+places 99 % of the largest component's fibers the same on the old and the
+updated scaffold, and the same with manual, manual and automatic, automatic or
+no links (677 or more of 679). A one-sided bound in place of the floored
+separation (a "farther" sign two steps out) placed only 55 % the same between the
+two scaffolds, so it is not used.
+
 ### Neighbour normals
 
 The whole-volume pipeline resolves the normal and its sign for every automatic
@@ -508,6 +528,7 @@ vc_scaffold_solve config.json
 | `family_source` | `any` | `any`, `manual` or `automatic` record families |
 | `links.approval_states` | `["approved", "pending"]` | link record states to use |
 | `links.include_auto` | `false` | also use `meta.auto` links |
+| `links.include_manual` | `true` | use the manual links; `false` with `include_auto`: the automatic links alone |
 | `links.max_anchor_distance` | `5` | voxels, a hard guard |
 | `links.refine_maximum_distance` | `512` | voxels between a link's two refined points |
 | `links.deduplicate_arc` | `64` | voxels of arc within which a measured relation of two parallel fibers is the link's own encounter |
@@ -529,7 +550,8 @@ vc_scaffold_solve config.json
 | `weights.reviewed` | `10` | weight of a separation a reviewer stated |
 | `weights.crossing_confidence` | `true` | scale a crossing's perpendicular, parallel and sign weight by the sign stage's term, dot² × min(1, 1/d²) |
 | `constraints.crossing_filter` | `true` | follow every perpendicular crossing through its two fibers' normal surfaces and apply the shared crossing rule (vc_object_store `geometry/FiberCrossingFilter.hpp`, the one the traced volume's sign and winding stages use): the sign solve drops crossings with nothing left or mixed relations, the constraints drop crossings with nothing left and those that disagree under the solved signs but have an agreeing crossing in the same encounter |
-| `constraints.distance_override` | — | a JSON file `{"crossing": [...], "distance": [...]}`: separations in turns that replace the measured ones by crossing identity, e.g. a classifier's. A crossing it does not name keeps no separation (no distance constraint; its sign still counts), so a solve never mixes two sources of separations (vesuvius `docs/wgraph.md`, "Distances: measured or classifier, never both"). The same input as the traced volume's `distance_override`; which fiber lies outside still comes from the normals. The summary's `measured.distance_overrides` counts the crossings replaced |
+| `constraints.distance_override` | — | a JSON file `{"crossing": [...], "distance": [...], "farther": [...]}`: separations in turns that replace the measured ones by crossing identity, and the crossings classed farther (they keep their measured separation, floored at their class: two steps beyond the adjacent one), e.g. a classifier's. A crossing it does not name keeps no separation (no distance constraint; its sign still counts), so a solve never mixes two sources of separations (vesuvius `docs/wgraph.md`, "Distances: measured or classifier, never both"). The same input as the traced volume's `distance_override`; which fiber lies outside still comes from the normals. The summary's `measured.distance_overrides` counts the crossings replaced |
+| (components) | — | A group of fibers held together by two-sided constraints (links, separations) that is tied to the others only by sign constraints from one side is not placed by them: it solves as a component of its own, like an unlinked part of the scaffold. Tied by sign constraints from both sides, it is placed with them. The summary's `solve.detached_sign_arcs` counts the sign constraints left out between components |
 | `winding.manifest` | — | the Lasagna normal dataset the separations are measured on; opened when the first separation has to be measured, so a run whose crossings are all cached does not open it |
 | `normals.twist_weight`, `.lateral_weight`, `.smoothing_sigma`, `.resample_spacing` | `300`, `1`, `64`, `64` | the strip solve, at the whole-volume pipeline's settings |
 | `normals.manual_display_normals`, `.approved_pieces` | `true` | which annotated normals are held as axes |

@@ -43,6 +43,12 @@ struct WindingArc {
     int side = 0;
 };
 
+// The arcs of `nodes` nodes a solve can place relative to each other: two-sided arcs join their nodes, and a
+// group tied to the others only by one-sided (sign) arcs joins them when it is bounded from both sides; bounded
+// from one side only it stays a component of its own. The one-sided arcs between components are left out and
+// counted in `detached`.
+std::vector<WindingArc> placeableWindingArcs(std::size_t nodes, const std::vector<WindingArc>& arcs, std::size_t& detached);
+
 // Perpendicular and Parallel: one encounter of two fibers, the geometry's own
 // verdict - a measured crossing with its rounded winding separation, or an
 // annotation link refined onto the same encounter (`ScaffoldConstraint::link`
@@ -94,6 +100,8 @@ struct ScaffoldLinkArcOptions {
     // nobody reviewed yet, and most of a scaffold's links are: it counts.
     std::vector<std::string> approvalStates{"approved", "pending"};
     bool includeAuto = false;
+    // Use the manual (not automatic) links; off with includeAuto: the automatic links alone.
+    bool includeManual = true;
     // Anchors farther than this from their fiber polyline fail the run: a
     // coordinate-frame guard, not a tolerance to widen silently.
     double maxAnchorDistance = 5.0;
@@ -155,7 +163,7 @@ struct ScaffoldEncounterReport {
 };
 
 struct ScaffoldLinkReport {
-    std::int64_t links = 0, used = 0, ordinary = 0, adjacent = 0, skippedApprovalState = 0, skippedAutomatic = 0,
+    std::int64_t links = 0, used = 0, ordinary = 0, adjacent = 0, skippedApprovalState = 0, skippedAutomatic = 0, skippedManual = 0,
                  skippedEndpoint = 0, skippedSelfLink = 0, skippedAdjacentSameFamily = 0, skippedMissingAnchor = 0,
                  skippedUntagged = 0;
     double maxAnchorDistance = 0;
@@ -401,6 +409,9 @@ struct ScaffoldSolveResult {
     std::vector<WindingArc> arcs; // aggregated, as solved
     std::vector<std::int64_t> winding, component; // per fiber; unconstrained fibers get their own component
     std::int64_t components = 0, isolatedFibers = 0;
+    // One-sided (sign) arcs left out between components: a group tied to the others only by sign constraints
+    // from one side is not placed by them and solves as a component of its own (placeableArcs).
+    std::size_t detachedSignArcs = 0;
     // A fiber is solved as its parts: the stretches of arc between its
     // broken geometry and its continuation links, each with a winding of its
     // own. `winding` and `component` hold the longest part; the parts of

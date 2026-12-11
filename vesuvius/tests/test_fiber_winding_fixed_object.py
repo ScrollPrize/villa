@@ -142,7 +142,13 @@ def test_a_distance_override_replaces_every_measured_distance(tmp_path):
     counts = {}
     got = constraint_distances(dict(distance_override=str(tmp_path / 'o.npz')), graph, counts)
     assert got[0] == 1.5 and np.isnan(got[1]) and np.isnan(got[2]) and np.isnan(got[3])
-    assert counts['distance_override'] == dict(rows=2, with_distance=1)
+    assert counts['distance_override'] == dict(rows=2, with_distance=1, farther=0)
+    # A classifier's "farther" rows: the override's farther column (or predicted == 2).
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_geometry import override_columns
+    np.savez(tmp_path / 'f.npz', row=np.array([0, 2]), distance=np.array([0.5, np.nan]), predicted=np.array([0, 2]))
+    distance, farther = override_columns(dict(distance_override=str(tmp_path / 'f.npz')), graph)
+    assert farther.tolist() == [False, False, True, False]
+    assert distance[2] == 2.6 and distance[0] == 0.5 and np.isnan(distance[1])  # farther keeps the measured one
     np.savez(tmp_path / 'bad.npz', row=np.array([1]), distance=np.array([-1.0]))
     with pytest.raises(ValueError, match='NaN or finite'):
         constraint_distances(dict(distance_override=str(tmp_path / 'bad.npz')), graph)

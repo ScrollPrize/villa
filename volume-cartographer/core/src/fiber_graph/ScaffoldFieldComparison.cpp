@@ -98,7 +98,8 @@ ScaffoldFieldComparison compareScaffoldWithField(const ScaffoldGraph& graph, con
         events = std::move(unique);
     }
     if (options.distanceOverride)
-        out.distanceOverrides = std::int64_t(overrideScaffoldEventDistances(events, *options.distanceOverride));
+        out.distanceOverrides = std::int64_t(overrideScaffoldEventDistances(
+            events, *options.distanceOverride, options.farther ? *options.farther : std::unordered_set<std::string>{}));
 
     // The scaffold's solved signs; the volume's normals are signed already.
     std::vector<std::int64_t> signs(combined.fibers.size(), 1);

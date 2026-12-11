@@ -168,6 +168,22 @@ TEST_CASE("a consistent scaffold is solved exactly")
     CHECK(result.winding[other] == 1);
 }
 
+TEST_CASE("a group tied by sign constraints from one side only is a component of its own")
+{
+    using vc::fiber_graph::WindingArc;
+    // 0-1 one group (an equation). 2 is bounded from below and from above by it: placed with it.
+    // 3 is bounded from below only, and 4 only from above: nothing fixes them.
+    const std::vector<WindingArc> arcs{{0, 1, 1, 1., 0},
+                                       {0, 2, 1, 1., 1},  {1, 2, 3, 1., -1},
+                                       {1, 3, 2, 1., 1},
+                                       {0, 4, -2, 1., -1}};
+    std::size_t detached = 0;
+    const auto kept = vc::fiber_graph::placeableWindingArcs(5, arcs, detached);
+    CHECK(kept.size() == 3);
+    CHECK(detached == 2);
+    for (const auto& arc : kept) CHECK((arc.b == 1 || arc.b == 2));
+}
+
 TEST_CASE("a fiber without links keeps its own component and gauge")
 {
     Builder builder;
@@ -552,7 +568,7 @@ TEST_CASE("a sign constraint bounds the step from one side and costs only when b
         CHECK(result.objective == doctest::Approx(2.));
     }
     {
-        // A bound alone, broken by nothing, still joins the two fibers.
+        // A bound alone fixes nothing: the two fibers stay apart, each its own component.
         ScaffoldConstraint oneSided;
         oneSided.kind = ScaffoldConstraintKind::SignAtMost;
         oneSided.a = std::int64_t(a);
@@ -561,9 +577,9 @@ TEST_CASE("a sign constraint bounds the step from one side and costs only when b
         oneSided.weight = 10.;
         const std::vector<ScaffoldConstraint> constraints{oneSided};
         const auto result = solveScaffoldWinding(builder.graph, geometry, options, constraints);
-        CHECK(result.components == 1);
-        CHECK(result.violatedConstraints == 0);
-        CHECK(result.winding[b] - result.winding[a] <= 4);
+        CHECK(result.components == 2);
+        CHECK(result.detachedSignArcs == 1);
+        CHECK(result.component[a] != result.component[b]);
     }
 }
 

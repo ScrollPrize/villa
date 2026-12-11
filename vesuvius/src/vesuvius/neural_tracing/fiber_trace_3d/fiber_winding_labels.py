@@ -189,12 +189,13 @@ def scaffold_sign_ordered_crossings(path):
                      arc=np.concatenate([g[1] for g in geometry]) if points else np.zeros(0, np.float32))
 
 
-def field_sign_ordered_crossings(store, scaffold_store, traced_fibers):
+def field_sign_ordered_crossings(store, scaffold_store, traced_fibers, traced_store):
     """The scaffold x traced crossings of a field crossing store (a scaffold solve's
     ``field_comparison.crossings_store``) that are perpendicular, have a signed order and pass the crossing
     filter, inner fiber first (``sign`` +1: the scaffold fiber inside); and the packed geometry of their fibers:
     the scaffold's lines from `scaffold_store`, the traced ones from `traced_fibers` (the ``.fibers.npz`` of the
-    traced volume's sign-ordered crossings)."""
+    traced volume's sign-ordered crossings) and, for a traced fiber without crossings of its own there, from
+    `traced_store` (the traced fibers' store)."""
     import uuid as uuidlib
     from vc_object_store import CollectionReader, read_field_crossing_columns
     c = read_field_crossing_columns(str(store))
@@ -215,18 +216,24 @@ def field_sign_ordered_crossings(store, scaffold_store, traced_fibers):
                                                  crossing=text(c['crossing'][use])), measured=False)
     out.update(classes=np.array(CLASSES['perpendicular']), heads=np.array(HEADS['perpendicular']), inputs=np.array(inputs))
     ids = np.union1d(out['inner'], out['outer'])
-    volume = np.load(traced_fibers)
+    # The traced lines: each array of the .npz read once, the fibers found by one vectorized search.
+    with np.load(traced_fibers) as volume:
+        traced_ids, offset, xyz, arc = volume['ids'], volume['offset'], volume['xyz'], volume['arc']
+    names = ids[~np.isin(ids, list(lines))]
+    at = np.minimum(np.searchsorted(traced_ids, names), len(traced_ids) - 1)
+    present = traced_ids[at] == names
+    found = dict(zip(names[present].tolist(), at[present].tolist()))
+    with CollectionReader(str(traced_store)) as reader:
+        for entry in reader.geometry_arrays(names[~present].tolist(), 'line_points', None):
+            lines[entry['uuid']] = np.frombuffer(entry['data'], entry['dtype']).reshape(entry['shape']).astype(np.float32)
     points, arcs = [], []
     for name in ids:
         if name in lines:
             line = lines[name]
             points.append(line); arcs.append(np.r_[0, np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))].astype(np.float32))
             continue
-        at = np.searchsorted(volume['ids'], name)
-        if at >= len(volume['ids']) or volume['ids'][at] != name:
-            raise ValueError(f'{name}: no line in the traced fibers')
-        lo, hi = volume['offset'][at], volume['offset'][at + 1]
-        points.append(volume['xyz'][lo:hi]); arcs.append(volume['arc'][lo:hi])
+        lo, hi = offset[found[name]], offset[found[name] + 1]
+        points.append(xyz[lo:hi]); arcs.append(arc[lo:hi])
     return out, dict(ids=ids, offset=np.r_[0, np.cumsum([len(p) for p in points])].astype(np.int64),
                      xyz=np.concatenate(points), arc=np.concatenate(arcs))
 
@@ -234,13 +241,16 @@ def field_sign_ordered_crossings(store, scaffold_store, traced_fibers):
 def scaffold_distance_override(crossings, inferred):
     """A classifier's distances (``infer_crossings`` result, by ``row``) for scaffold crossings, as the scaffold
     solve's ``constraints.distance_override`` (or ``field_comparison.distance_override``): the crossings'
-    identities and their distances in turns. A crossing without a distance (classed "farther": its sign only) is
-    left out, so the solve keeps none for it."""
+    identities and their distances in turns. A crossing without a distance is left out, so the solve keeps none
+    for it; those classed "farther" are listed (``farther``): they keep their measured separation, floored at
+    their class (two steps beyond the adjacent one)."""
     crossings, inferred = np.load(crossings), np.load(inferred)
     at = _positions(crossings['row'], inferred['row'])
     distance = np.asarray(inferred['distance'], float)
     stated = np.isfinite(distance)
-    return dict(crossing=crossings['crossing'][at][stated].tolist(), distance=distance[stated].tolist())
+    farther = np.asarray(inferred['predicted']) == 2
+    names = crossings['crossing'][at]
+    return dict(crossing=names[stated].tolist(), distance=distance[stated].tolist(), farther=names[farther].tolist())
 
 
 def _positions(ids, names):
@@ -287,9 +297,11 @@ def main(argv=None):
     parser.add_argument('--config', help="the solve's stage config (.vcobj.work/config.json)")
     parser.add_argument('--root', help="directory the config's relative paths resolve against")
     parser.add_argument('--scaffold-crossings', help="a scaffold solve's crossings_output: its crossings instead")
-    parser.add_argument('--field-crossings', nargs=3, metavar=('CROSSINGS_STORE', 'SCAFFOLD_STORE', 'TRACED_FIBERS'),
+    parser.add_argument('--field-crossings', nargs=4,
+                        metavar=('CROSSINGS_STORE', 'SCAFFOLD_STORE', 'TRACED_FIBERS', 'TRACED_STORE'),
                         help="a field crossing store (field_comparison.crossings_store), the scaffold store for the "
-                             "scaffold lines and the .fibers.npz of the traced sign-ordered crossings for the traced lines")
+                             "scaffold lines, the .fibers.npz of the traced sign-ordered crossings for the traced lines "
+                             "and the traced fibers' store for the lines of traced fibers not in it")
     parser.add_argument('--scaffold-override', nargs=2, metavar=('CROSSINGS', 'INFERRED'),
                         help="write the scaffold solve's distance_override (JSON) from the --scaffold-crossings "
                              "result and a classifier's result for it (also for a field comparison's crossings)")

@@ -253,7 +253,7 @@ void bindFiberWinding(nb::module_& module){
             WindingArc distance,WindingFlag parallel,WindingXYZ normalA,WindingXYZ normalB,WindingXYZ connector,
             WindingFlag validA,WindingFlag validB,WindingFlag validConnector,
             std::optional<nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu>> crossingFindings,
-            std::optional<WindingF64> crossingAlternative,
+            std::optional<WindingF64> crossingAlternative,std::optional<WindingFlag> farther,
             double scale,double offset,double parallelWeight,double perpendicularWeight,
             double dotWeightPower,bool dampByWindingDistance,double signWeight,bool enclosures,bool eventTargets,
             std::array<double,4> calibration,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
@@ -274,6 +274,7 @@ void bindFiberWinding(nb::module_& module){
                 input.crossingFindings=std::span(crossingFindings->data(),crossingFindings->shape(0));
                 input.crossingAlternative=windingSpan(*crossingAlternative);
             }
+            if(farther)input.farther=windingSpan(*farther);
             vc::geometry::FiberWindingGraphOptions options;
             options.windingScale=scale;options.perpendicularOffset=offset;
             options.perpendicularWeight=perpendicularWeight;options.parallelWeight=parallelWeight;
@@ -345,7 +346,7 @@ void bindFiberWinding(nb::module_& module){
         },"i"_a,"j"_a,"graph_to_catalog"_a,"family"_a,"normal_sign"_a,"arc_a"_a,"arc_b"_a,
           "distance"_a,"parallel"_a,"normal_a"_a,"normal_b"_a,"connector"_a,
           "valid_a"_a,"valid_b"_a,"valid_connector"_a,
-          "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),
+          "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),"farther"_a=nb::none(),
           "lasagna_winding_scale"_a=1.,"perpendicular_offset"_a=.5,"parallel_weight"_a=1.,"perpendicular_weight"_a=1.,
           "dot_weight_power"_a=0.,"damp_by_winding_distance"_a=false,"sign_weight"_a=0.,
           "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)

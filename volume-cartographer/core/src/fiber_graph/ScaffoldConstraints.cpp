@@ -778,6 +778,7 @@ geometry::WindingEventConstraints eventConstraints(const ScaffoldGraph& graph, c
     input.normalB = event.normalB;
     input.crossingFindings = event.crossingFindings;
     input.crossingAlternative = event.crossingAlternative;
+    input.farther = event.farther;
     return geometry::windingEventConstraints(geometry.packed(), input, shared);
 }
 
@@ -1005,7 +1006,8 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph& gra
 }
 
 std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent> events,
-                                           const std::unordered_map<std::string, double>& distances)
+                                           const std::unordered_map<std::string, double>& distances,
+                                           const std::unordered_set<std::string>& farther)
 {
     for (const auto& [crossing, distance] : distances)
         if (!std::isfinite(distance) || distance < 0)
@@ -1013,7 +1015,10 @@ std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent> events,
     std::size_t replaced = 0;
     for (auto& event : events) {
         const auto found = distances.find(event.crossing);
-        event.distance = found != distances.end() ? found->second : std::numeric_limits<double>::quiet_NaN();
+        // "Farther" keeps its measured separation, floored at its class (geometry::WindingEvent::farther).
+        event.farther = found == distances.end() && farther.contains(event.crossing);
+        if (!event.farther)
+            event.distance = found != distances.end() ? found->second : std::numeric_limits<double>::quiet_NaN();
         replaced += found != distances.end();
     }
     return replaced;

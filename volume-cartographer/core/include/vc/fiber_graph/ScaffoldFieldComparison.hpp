@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vc::fiber_graph {
@@ -49,6 +50,7 @@ struct ScaffoldFieldComparisonOptions {
     // A cross crossing's identity is a name UUID of its two fibers and arcs, the
     // same in every run on the same inputs.
     const std::unordered_map<std::string, double>* distanceOverride = nullptr;
+    const std::unordered_set<std::string>* farther = nullptr;  // the override's "farther" crossings
 };
 
 // One constraint between a scaffold fiber and a fiber of the volume, with both

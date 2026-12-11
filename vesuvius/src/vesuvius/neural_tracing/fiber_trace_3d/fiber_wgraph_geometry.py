@@ -85,18 +85,32 @@ SCAFFOLD_REFERENCE_KINDS=dict(perpendicular=1,parallel=2,sign_at_least=4,sign_at
 def constraint_distances(config,graph,counts=None):
     """The winding distance per constraint-graph row the stage uses: the measured one, or with
     ``distance_override`` (an .npz of ``row`` and ``distance`` in turns, e.g. a classifier's) only the
-    overriding ones. A row the override does not name, or names with NaN (a classifier's "farther":
-    its sign only), keeps no distance, so a stage never mixes two sources of distances. Shared by the
-    sign and winding stages."""
+    overriding ones. A row the override does not name, or names with NaN, keeps no distance - except a
+    row classed "farther", which keeps its measured distance (``override_columns``). Shared by the sign
+    and winding stages."""
     if not config.get('distance_override'):return graph.distance
+    return override_columns(config,graph,counts)[0]
+
+
+def override_columns(config,graph,counts=None):
+    """``constraint_distances`` and, per row, whether the override classes it "farther" (its ``farther``
+    column, or ``predicted == 2`` of a classifier result): those keep their measured distance, which the
+    native assembly floors at the class (two steps beyond the adjacent one). None without an override."""
+    if not config.get('distance_override'):return graph.distance,None
     override=np.load(config['distance_override'])
     rows=np.asarray(override['row'],np.int64);values=np.asarray(override['distance'],np.float64)
     if len(rows)!=len(values) or (len(rows) and (rows.min()<0 or rows.max()>=len(graph.distance))):
         raise ValueError('distance_override rows must index the constraint graph')
     if (np.isinf(values)|(values<0)).any():raise ValueError('distance_override distances must be NaN or finite and >= 0')
     distance=np.full(len(graph.distance),np.nan);distance[rows]=values
-    if counts is not None:counts['distance_override']=dict(rows=int(len(rows)),with_distance=int(np.isfinite(values).sum()))
-    return distance
+    farther=np.zeros(len(graph.distance),bool)
+    if 'farther' in override.files:farther[rows]=np.asarray(override['farther'],bool)
+    elif 'predicted' in override.files:farther[rows]=np.asarray(override['predicted'])==2
+    # "Farther" keeps its measured distance, floored at its class by the native assembly (the approved use).
+    distance[farther]=np.asarray(graph.distance,np.float64)[farther]
+    if counts is not None:counts['distance_override']=dict(rows=int(len(rows)),with_distance=int(np.isfinite(values).sum()),
+                                                            farther=int(farther.sum()))
+    return distance,farther
 
 
 def scaffold_reference_settings(config):
@@ -468,7 +482,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
     ``distance_override`` (optional): the distances of ``constraint_distances``."""
     from .fiber_packed_priors import _geometry
     weights=settings['weights'];parts=[];counts={}
-    distance=None if graph is None else constraint_distances(config,graph,counts)  # no graph: manual links alone
+    distance,farther=(None,None) if graph is None else override_columns(config,graph,counts)  # no graph: manual links alone
     def part(a,b,target,weight,side=None):
         a=np.asarray(a,np.int64)
         parts.append(dict(a=a,b=np.asarray(b,np.int64),target=np.asarray(target,np.int64),weight=np.asarray(weight,np.float64),
@@ -487,6 +501,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
             graph.arc_a,graph.arc_b,distance,graph.parallel,
             graph.normal_a,graph.normal_b,graph.connector,graph.valid_a,graph.valid_b,graph.valid_connector,
             crossing_findings=findings,crossing_alternative=alternative,
+            farther=None if farther is None else np.ascontiguousarray(farther),
             lasagna_winding_scale=float(config.get('lasagna_winding_scale',1.)),
             perpendicular_offset=float(config.get('perpendicular_offset',.5)),
             parallel_weight=weights['parallel'],perpendicular_weight=weights['perpendicular'],

@@ -1548,6 +1548,12 @@ TEST_CASE("a distance override replaces the separations, and the crossings it do
     CHECK(events[0].distance == 1.5);
     CHECK(events[1].distance == 0.5);
     CHECK(std::isnan(events[2].distance));
+    CHECK(!events[2].farther);
+    events[2].distance = 2.2;
+    CHECK(vc::fiber_graph::overrideScaffoldEventDistances(events, {{"first", 1.5}}, {"third"}) == 1);
+    CHECK(events[2].farther);
+    CHECK(events[2].distance == 2.2);  // a farther crossing keeps its measured separation
+    CHECK(std::isnan(events[1].distance) && !events[1].farther);
     CHECK_THROWS_AS(vc::fiber_graph::overrideScaffoldEventDistances(events, {{"first", -1.0}}), std::invalid_argument);
     CHECK(events[0].distance == 1.5);
 }

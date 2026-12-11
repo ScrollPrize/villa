@@ -130,8 +130,14 @@ or a winding classifier's. Every stage and input that uses a distance follows th
   weight is not damped by a distance (`inverse_square` damps only crossings that have one). There is no fallback
   to the measured distance.
 - A classifier states a distance for the classes that fix one: perpendicular direct 0.5 turns and one over 1.5;
-  parallel same 0 and one over 1. A crossing classed "farther" gets no distance (NaN): its sign constraint only.
-  Crossings the classifier does not classify (anchors too close) get none either.
+  parallel same 0 and one over 1. A crossing classed "farther" keeps its measured (lasagna) distance - the one
+  approved use of it besides sign-stage weighting (user, 2026-12-11) - floored in steps at its class: two steps
+  beyond the adjacent one on its side, i.e. from the H fiber V outside at least 2, V inside at least 3, parallel
+  at least 2 (`minimumStep`; the override's `farther` column, or `predicted == 2` of a classifier result).
+  Crossings the classifier does not classify (anchors too close) get no distance and a plain sign constraint.
+- Measured distances are in turns: a perpendicular separation includes the half turn between the families
+  (direct about 0.5), a parallel one does not (same about 0); the assembly takes the half turn off perpendicular
+  ones only (`integerTarget`). The classifier's distances follow the same convention.
 - The crossings a classifier reads are chosen and ordered without measured distances
   (`fiber_winding_labels --order sign`, `crossing_events(measured=False)`): every crossing of the kind that the
   crossing filter keeps, inner fiber first by the signed normals.
