@@ -129,8 +129,8 @@ def _copy_block(start: tuple[int, int, int], stop: tuple[int, int, int]) -> tupl
     lo = tuple(max(0, a - halo) for a in start)
     hi = tuple(min(n, b + halo) for b, n in zip(stop, shape))
     data = _src.read(_lead + tuple(slice(a, b) for a, b in zip(lo, hi)))
-    if (data == _fill).all():
-        return 0, 0  # nothing to store: every voxel is the fill value (skip_empty drops such chunks)
+    if (_plateau is None or _plateau[0] != _fill) and (data == _fill).all():
+        return 0, 0  # nothing to store or clear: every voxel is the fill value (skip_empty drops such chunks)
     cleared = 0
     if _plateau is not None:
         inner = tuple(slice(a - l, b - l) for a, b, l in zip(start, stop, lo))

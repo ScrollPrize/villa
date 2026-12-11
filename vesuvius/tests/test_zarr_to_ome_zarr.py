@@ -43,3 +43,11 @@ def test_zero_block_with_nonzero_fill_value(tmp_path):
     out = tmp_path / "out.ome.zarr"
     _convert(tmp_path / "in.zarr", out, "--levels", "1")
     np.testing.assert_array_equal(open_zarr(str(out), level="0")[...], data)
+
+
+def test_clear_plateau_of_fill_value(tmp_path):
+    _input(tmp_path / "in.zarr", np.full((16, 16, 16), 127, dtype=np.uint8), 127)
+    out = tmp_path / "out.ome.zarr"
+    _convert(tmp_path / "in.zarr", out, "--levels", "2", "--clear-plateau", "127")
+    for level in ("0", "1"):
+        assert not open_zarr(str(out), level=level)[...].any()
