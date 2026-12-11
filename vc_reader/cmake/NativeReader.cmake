@@ -45,6 +45,7 @@ target_sources(vc_reader_native PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/decoder_context.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/cache.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/projection/mask.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/projection/surface_locate.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/projection/transfer.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/sampling/resident.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/display/display.cpp"
@@ -81,9 +82,12 @@ set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/../src/cpp/display/displa
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/display/slab.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/composite/reduce.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/projection/mask.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/projection/surface_locate.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/projection/transfer.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/grid/grid.cpp" PROPERTIES
     COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>")
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/projection/surface_locate.cpp"
+    APPEND PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/fp:precise>")
 add_library(vc_reader::reader ALIAS vc_reader_native)
 set_target_properties(vc_reader_native PROPERTIES POSITION_INDEPENDENT_CODE ON EXPORT_NAME reader)
 target_compile_features(vc_reader_native PUBLIC cxx_std_20)
