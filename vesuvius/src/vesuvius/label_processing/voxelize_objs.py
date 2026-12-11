@@ -189,7 +189,9 @@ def _get_downsample_datasets():
     if datasets is None:
         # The process pool already reads chunks in parallel.
         parent_ds = open_zarr(state["parent_dataset_path"], threads=1)
-        target_ds = ZarrWriter.open(state["target_dataset_path"], auth=None)
+        # Like level 0 (_write_sparse_slice), a chunk that downsamples to all
+        # background is not stored; it reads back as the fill value, 0.
+        target_ds = ZarrWriter.open(state["target_dataset_path"], skip_empty=True, auth=None)
         datasets = (parent_ds, target_ds)
         _DOWNSAMPLE_DATASETS["datasets"] = datasets
     return datasets

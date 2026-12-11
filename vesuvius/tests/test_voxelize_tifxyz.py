@@ -1,10 +1,11 @@
 """Bicubic tifxyz voxelization, including the existing output formats."""
 import sys
+from itertools import product
 
 import numpy as np
 import pytest
 from vc_reader import tifxyz
-from vc_reader.reader import open_zarr
+from vc_reader.reader import ZarrWriter, open_zarr
 
 from vesuvius.label_processing import voxelize_objs as voxelizer
 
@@ -124,6 +125,28 @@ def test_cli_outputs(tmp_path, monkeypatch, workers, fmt):
         np.testing.assert_array_equal(n[expected != 0], np.tile([0, 0, 1], (25, 1)))
         np.testing.assert_array_equal(f[expected != 0], np.tile(np.eye(3), (25, 1, 1)))
         assert not np.any(n[expected == 0])
+
+
+@pytest.mark.parametrize('workers', [1, 2])
+def test_downsampled_levels_store_only_chunks_with_labels(tmp_path, monkeypatch, workers):
+    # A small surface in a larger volume: most pyramid chunks are background.
+    write_surface(tmp_path / 'surfaces' / 'a')
+    output = tmp_path / 'labels'
+    monkeypatch.setattr(sys, 'argv', [
+        'voxelize_objs', str(tmp_path / 'surfaces'), '--spatial-shape', '8', '32', '32',
+        '--output_path', str(output), '--chunk_size', '4', '--num_workers', str(workers)])
+    voxelizer.main()
+    expected = np.zeros((8, 32, 32), np.uint16)
+    expected[2, 2:7, 2:7] = 1
+    for level in range(1, voxelizer.PYRAMID_LEVELS):
+        step = 2**level
+        want = expected[::step, ::step, ::step]
+        np.testing.assert_array_equal(open_zarr(output / str(level))[:], want)
+        stored = ZarrWriter.open(output / str(level), auth=None)
+        grid = [range(-(-n // c)) for n, c in zip(stored.shape, stored.chunks)]
+        for chunk in product(*grid):
+            region = tuple(slice(i * c, (i + 1) * c) for i, c in zip(chunk, stored.chunks))
+            assert stored.chunk_exists(chunk) == bool(want[region].any()), (level, chunk)
 
 
 def test_label_overflow_is_rejected_before_sampling(tmp_path, monkeypatch):
