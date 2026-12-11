@@ -3,14 +3,14 @@
 C++ core with CPU and CUDA kernels; this package exposes them through nanobind.
 """
 from . import _core
-from ._core import (cuda_available, built_with_cuda, release_pinned_memory, release_device_scratch, flatfield, backproject, backproject_adjoint, FourierFilter, ghbp, ghbp_plan_info,
+from ._core import (cuda_available, built_with_cuda, release_pinned_memory, release_device_scratch, flatfield, backproject, FourierFilter, ghbp, ghbp_plan_info,
                     filter_types, filter_margin, filter_describe, apply_filters, roundfft, minus_log, rebalance, ramp_filter, ramp_geometry,
                     RawReader, ScanData, make_scan_data, SliceReconstructor, span_info, ProgressBar, OutputMask, ReferenceMask,
                     BlockCorrelator, RegisteredVolume, resample_affine, zarr_levels, zarr_read,
                     is_remote, set_stream_directory, stream_directory, remote_counts, hide_remote_files)
 from .omezarr import to_uint8
 
-__all__ = ["cuda_available", "built_with_cuda", "release_pinned_memory", "release_device_scratch", "flatfield", "backproject", "backproject_adjoint", "FourierFilter", "ghbp", "ghbp_plan_info", "filter_types", "filter_margin", "filter_describe", "apply_filters",
+__all__ = ["cuda_available", "built_with_cuda", "release_pinned_memory", "release_device_scratch", "flatfield", "backproject", "FourierFilter", "ghbp", "ghbp_plan_info", "filter_types", "filter_margin", "filter_describe", "apply_filters",
            "roundfft", "minus_log", "rebalance", "ramp_filter", "ramp_geometry", "RawReader", "ScanData", "make_scan_data",
            "SliceReconstructor", "ProgressBar", "OutputMask", "ReferenceMask", "BlockCorrelator", "RegisteredVolume",
            "resample_affine", "zarr_levels", "zarr_read", "to_uint8", "devices",

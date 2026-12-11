@@ -37,7 +37,7 @@ def test_backproject_adjoint_is_the_matrix_transpose(device, interp, fan):
         cols.append(vc_tomography.backproject(e.reshape(n_angles, n_det), angles, ny, nx, **kw).ravel())
     A = np.stack(cols, 1).astype(np.float64)          # (pixels, rows' entries)
     g = rng.standard_normal((ny, nx)).astype(np.float32)
-    got = vc_tomography.backproject_adjoint(g, angles, n_det, **kw)
+    got = _core.backproject_adjoint(g, angles, n_det, **kw)
     want = (A.T @ g.ravel().astype(np.float64)).reshape(n_angles, n_det)
     assert np.abs(want).max() > 0
     np.testing.assert_allclose(got, want, rtol=0, atol=2e-6 * np.abs(want).max())
@@ -53,7 +53,7 @@ def test_backproject_adjoint_dot_product_larger(device, interp):
     q = rng.standard_normal((n_angles, n_det)).astype(np.float32)
     g = rng.standard_normal((N, N)).astype(np.float32)
     lhs = dot(vc_tomography.backproject(q, angles, N, N, **kw), g)
-    rhs = dot(q, vc_tomography.backproject_adjoint(g, angles, n_det, **kw))
+    rhs = dot(q, _core.backproject_adjoint(g, angles, n_det, **kw))
     assert abs(lhs - rhs) <= 1e-4 * np.sqrt(dot(q, q) * dot(g, g)) * 1e-2
 
 
@@ -68,8 +68,8 @@ def test_backproject_adjoint_of_listed_tiles(device):
     ones = np.ones((n_angles, n_det), np.float32)
     for tiles in ([], [5, 2, 11]):
         mask = vc_tomography.backproject(ones, angles, ny, nx, tiles=tiles, **kw) != 0   # the computed pixels
-        got = vc_tomography.backproject_adjoint(g, angles, n_det, tiles=tiles, **kw)
-        want = vc_tomography.backproject_adjoint(np.where(mask, g, 0).astype(np.float32), angles, n_det, **kw)
+        got = _core.backproject_adjoint(g, angles, n_det, tiles=tiles, **kw)
+        want = _core.backproject_adjoint(np.where(mask, g, 0).astype(np.float32), angles, n_det, **kw)
         np.testing.assert_allclose(got, want, rtol=0, atol=1e-6 * max(np.abs(want).max(), 1))
         if not tiles:
             assert not got.any()
@@ -84,22 +84,22 @@ def test_backproject_adjoint_cuda_repeats_and_matches_cpu():
     # round a pixel's column differently where it picks between two of the fan's entries, as backproject's do)
     kw = dict(rot_center=240.4, scale=1.3, interp=3, u_scale=2.0, fan=fan_of(250, 5e-8))
     g = rng.standard_normal((N, N)).astype(np.float32)
-    a = vc_tomography.backproject_adjoint(g, angles, n_det, device="cuda", **kw)
-    b = vc_tomography.backproject_adjoint(g, angles, n_det, device="cuda", **kw)
-    c = vc_tomography.backproject_adjoint(g, angles, n_det, device="cpu", **kw)
+    a = _core.backproject_adjoint(g, angles, n_det, device="cuda", **kw)
+    b = _core.backproject_adjoint(g, angles, n_det, device="cuda", **kw)
+    c = _core.backproject_adjoint(g, angles, n_det, device="cpu", **kw)
     assert np.array_equal(a, b)    # fixed-point sums: the same on every run
     np.testing.assert_allclose(a, c, rtol=0, atol=1e-4 * np.abs(c).max())
 
 
 def test_backproject_adjoint_zero_slice_and_bad_values(device):
     angles = np.linspace(0, 3, 10).astype(np.float32)
-    out = vc_tomography.backproject_adjoint(np.zeros((20, 20), np.float32), angles, 30, rot_center=15.0, device=device)
+    out = _core.backproject_adjoint(np.zeros((20, 20), np.float32), angles, 30, rot_center=15.0, device=device)
     assert out.shape == (10, 30) and not out.any()
     if device == "cuda":
         bad = np.zeros((20, 20), np.float32)
         bad[3, 4] = np.nan
         with pytest.raises(Exception, match="not finite"):
-            vc_tomography.backproject_adjoint(bad, angles, 30, rot_center=15.0, device=device)
+            _core.backproject_adjoint(bad, angles, 30, rot_center=15.0, device=device)
 
 
 @pytest.mark.parametrize("n", [37, 100, 5040])
@@ -134,5 +134,5 @@ def test_whole_exact_chain_adjoint(device):
     q = rng.standard_normal((n_angles, n)).astype(np.float32)
     g = rng.standard_normal((N, N)).astype(np.float32)
     fwd = vc_tomography.backproject(_core.bspline_prefilter(_core.upsample_rows(q, 2, device), 3, device), angles, N, N, **kw)
-    adj = _core.upsample_rows_adjoint(_core.bspline_prefilter_adjoint(vc_tomography.backproject_adjoint(g, angles, 2 * n, **kw), 3, device), n, 2, device)
+    adj = _core.upsample_rows_adjoint(_core.bspline_prefilter_adjoint(_core.backproject_adjoint(g, angles, 2 * n, **kw), 3, device), n, 2, device)
     assert abs(dot(fwd, g) - dot(q, adj)) <= 1e-5 * np.sqrt(dot(fwd, fwd) * dot(g, g))
