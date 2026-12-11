@@ -1,4 +1,6 @@
-"""The 2D UNet CLIs (tiled_infer, batch_unet_tiled_infer, review_tiffs, preprocess_cos_omezarr) pick cuda, else mps, else cpu."""
+"""The 2D UNet CLIs (tiled_infer, batch_unet_tiled_infer, review_tiffs, preprocess_cos_omezarr, train_unet) pick cuda, else mps, else cpu."""
+import copy
+import inspect
 import os
 import sys
 
@@ -132,3 +134,57 @@ def test_preprocess_explicit_cpu_still_wins(tmp_path, monkeypatch):
     seen = _record_devices(monkeypatch, preprocess_cos_omezarr)
     _preprocess(ckpt, vol, tmp_path / "o.zarr", "cpu")
     assert seen == ["cpu"]
+
+
+def _train_unet():
+    for module in ("monotone_norm", "kornia", "tensorboard"):
+        pytest.importorskip(module, reason=f"train_unet needs {module}")
+    import train_unet
+
+    return train_unet
+
+
+def test_train_unet_defaults_to_mps(monkeypatch):
+    train_unet = _train_unet()
+    assert inspect.signature(train_unet.train).parameters["device"].default is None
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    seen = []
+    monkeypatch.setattr(train_unet, "train", lambda **kwargs: seen.append(str(kwargs["device"])))
+    argv = ["train_unet.py", "--images-dir", "i", "--labels-dir", "l", "--run-name", "r"]
+    monkeypatch.setattr(sys, "argv", argv)
+    train_unet.main()
+    monkeypatch.setattr(sys, "argv", argv + ["--device", "cpu"])
+    train_unet.main()
+    assert seen == ["mps", "cpu"]
+
+
+@pytest.mark.skipif(not HAS_MPS, reason="needs an Apple GPU")
+def test_train_unet_step_on_mps_matches_cpu():
+    train_unet = _train_unet()
+    n, size = 2, 64
+    rows = torch.arange(size, dtype=torch.float32).view(1, size, 1).expand(n, size, size)
+    mono = (rows % 16) / 15
+    frac = rows / size
+    outer = torch.zeros(n, size, size, dtype=torch.uint8)
+    outer[:, 4:-4, 4:-4] = 1
+    images = torch.rand(n, 1, size, size, generator=torch.Generator().manual_seed(0))
+    torch.manual_seed(0)
+    reference = common.load_unet(device="cpu", in_channels=1, out_channels=4, base_channels=8, num_levels=4, max_channels=64)
+
+    def step(device):
+        model = copy.deepcopy(reference).to(device)
+        cos_gt, frac_norm, frac_mask = train_unet.compute_geom_targets(frac.to(device), outer.to(device), mono.to(device))
+        mse = torch.nn.MSELoss()
+        loss, *_ = train_unet.compute_geom_losses(
+            model(images.to(device)), cos_gt, frac_norm, frac_mask, outer.to(device),
+            train_unet.ScaleSpaceLoss(mse, num_scales=3), train_unet.ScaleSpaceLoss(mse, num_scales=6), 1.0, 100.0, 1.0,
+        )
+        loss.backward()
+        return loss.item(), torch.cat([p.grad.flatten().cpu() for p in model.parameters() if p.grad is not None])
+
+    loss_cpu, grad_cpu = step("cpu")
+    loss_mps, grad_mps = step("mps")
+    assert loss_cpu > 0
+    assert abs(loss_mps - loss_cpu) <= 1e-4 * loss_cpu
+    assert (grad_mps - grad_cpu).norm() <= 1e-3 * grad_cpu.norm()

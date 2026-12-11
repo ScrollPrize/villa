@@ -133,7 +133,7 @@ class UNet(nn.Module):
 
 
 def default_inference_device() -> torch.device:
-	"""Device for 2D UNet inference when none is given: cuda, else Apple's mps, else cpu."""
+	"""Device for the 2D UNet CLIs and train_unet when none is given: cuda, else Apple's mps, else cpu."""
 	if torch.cuda.is_available():
 		return torch.device("cuda")
 	if torch.backends.mps.is_available():
