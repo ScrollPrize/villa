@@ -1331,6 +1331,10 @@ template<class B> struct LevelState {
 struct HostBackend {
     template<class T> using Array = std::vector<T>;
     size_t workers;
+    // A recorded sequence of `each` passes, replayed as one (on the host: run again).
+    struct Recorded { std::function<void()> body; };
+    template<class F> void record(Recorded& to, F body) const { to.body = body; }
+    void replay(const Recorded& what) const { what.body(); }
     template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
     template<class T> Array<T> upload(const std::vector<T>& host) const { return host; }
     void download(const Array<double>& from, std::vector<double>& to) const { to = from; }

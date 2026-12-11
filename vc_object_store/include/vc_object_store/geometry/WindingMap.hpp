@@ -78,7 +78,7 @@ struct WindingMapOptions {
     std::vector<double> floors{.05};
     double soft = 10.;                        // the barrier acts below this times the floor (it is logarithmic)
     double barrier = 1.;                      // the barrier's weight per Bernstein coefficient (relative to the mean row)
-    double converge = 1e-4;                   // converged when a step's predicted drop is below this part of the energy
+    double converge = 1e-3;                   // converged when a step's predicted drop is below this part of the energy
     int maxRounds = 100;                      // Newton steps per level at most (else reported unconverged)
     int iterations = 1000;                    // conjugate gradient iterations per step at most (a step's system not solved by
                                               // then counts as unsolved in the report; the coarser levels precondition)

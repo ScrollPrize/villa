@@ -320,10 +320,10 @@ struct MapDamp {
     double lambda; double* diagonal; double* damping;
     VC_WINDING_FIELD_FN void operator()(int64_t e) const { damping[e] = lambda * diagonal[e]; diagonal[e] += damping[e]; }
 };
-// The local trust region: every entry's own damping halved (0 below `least`) into `next`, ...
+// The local trust region: every entry's own damping times 0.8 (0 below `least`) into `next`, ...
 struct MapLocalDecay {
     const double* local; double* next; double least;
-    VC_WINDING_FIELD_FN void operator()(int64_t e) const { const double h = .5 * local[e]; next[e] = h < least ? 0. : h; }
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { const double h = .8 * local[e]; next[e] = h < least ? 0. : h; }
 };
 // ... and raised tenfold (to at least 1) on the entries of the cells a step from x to `to` takes nearer the floor
 // than `keep` of their distance to it (every writer of an entry writes the same value).
@@ -581,11 +581,10 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         return .5 * backend.sum(count, on(Dot{at, ap.data()})) + backend.sum(count, on(MapAnchor{o.anchor, at, start.data()})) +
                backend.sum(rows, MapRowSum{residual.data(), with.rowWeight, 0}) + backend.sum(cells, MapCellBarrier{with, at});
     };
-    // z = a V-cycle down the ladder for r (the first level alone: the dense inverse when small, else sweeps).
-    const auto precondition = [&] {
-        backend.each(count, on(Copy{r.data(), rung.rhs.data()}));
-        correct(backend, ladder, ladder.size() - 1, true);
-    };
+    // z = a V-cycle down the ladder for r (the first level alone: the dense inverse when small, else sweeps),
+    // recorded each round once its rungs are prepared, replayed by every CG iteration.
+    typename B::Recorded vcycle;
+    const auto precondition = [&] { backend.replay(vcycle); };
     outcome.leastDet = backend.least(cells, MapCellLeast{shape, x.data()});
     if (!(outcome.leastDet > o.floor)) throw std::runtime_error("the winding map starts with a determinant bound at or below its floor");
     outcome.startSeconds = since(started);
@@ -598,8 +597,8 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     // when not), so that the cells at the floor move in small steps and the rest of the map in full ones. A step
     // that would still take a Bernstein coefficient below a hundredth of its distance to the floor is shortened
     // until it does not (bisection); it is taken when it lowers the energy by a part of what its model predicts.
-    // lambda falls after good steps (to lambdaLeast) and rises after poor ones. Converged when a full step's predicted drop is below
-    // `converge` of the energy.
+    // lambda falls after good steps (to lambdaLeast) and rises after poor ones. Converged when a step is taken and
+    // the full step's predicted drop is below `converge` of the energy.
     // lambda never falls below lambdaLeast: undamped, the directions the data barely holds (bending and anchor only)
     // take CG five times the iterations.
     constexpr double keep = .01, lambdaLeast = 1e-3, lambdaMost = 1e8;
@@ -616,6 +615,10 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         rung.lambda = lambda;
         prepareMapRung(backend, rung, start.data(), b.data());
         project();
+        backend.record(vcycle, [&] {
+            backend.each(count, on(Copy{r.data(), rung.rhs.data()}));
+            correct(backend, ladder, ladder.size() - 1, true);
+        });
         // Minus the energy's gradient, undamped, into r and b.
         const bool damped = rung.damped;
         rung.damped = false;
@@ -693,7 +696,8 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
                        fixed(outcome.leastDet, 4) + ", " + std::to_string(blocked) + " cells blocking a full step" + fit);
         }
         if (lambda > lambdaMost) break;
-        if (taken && length == 1 && predicted < o.converge * std::abs(now)) { outcome.converged = true; ++outcome.rounds; break; }
+        // (the full step's predicted drop: a step shortened for a few cells at the floor still measures the rest)
+        if (taken && predict(1.) < o.converge * std::abs(now)) { outcome.converged = true; ++outcome.rounds; break; }
     }
     backend.download(x, values);
     outcome.solveSeconds = since(solving);

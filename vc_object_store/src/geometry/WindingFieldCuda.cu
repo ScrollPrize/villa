@@ -28,6 +28,19 @@ private:
     size_t count_ = 0;
 };
 
+// A CUDA graph, instantiated.
+class Graph {
+public:
+    Graph() = default;
+    Graph(Graph&& other) noexcept : exec_(std::exchange(other.exec_, nullptr)) {}
+    Graph& operator=(Graph&& other) noexcept { std::swap(exec_, other.exec_); return *this; }
+    ~Graph() { if (exec_) cudaGraphExecDestroy(exec_); }
+    cudaGraphExec_t exec_ = nullptr;
+};
+
+// Every kernel goes to the per-thread stream (copies on the legacy stream wait for it), which, unlike the legacy
+// one, can be recorded into a graph.
+const cudaStream_t stream = cudaStreamPerThread;
 constexpr int threads = 256;
 // Elements reduced by one thread, and of those results again by one thread; what is left is combined on the host, in order.
 constexpr int64_t fine = 32, grain = 256;
@@ -71,14 +84,28 @@ struct CudaBackend {
         if (selectMarked(mark.data(), count, list.data()) != listed) throw std::runtime_error("winding field node selection");
     }
     template<class F> void each(int64_t count, const F& f) const {
-        if (count > 0) eachKernel<<<blocks(count), threads>>>(f, count);
+        if (count > 0) eachKernel<<<blocks(count), threads, 0, stream>>>(f, count);
     }
+    // A recorded sequence of `each` passes (no copies, no reductions), replayed as one graph: one launch instead of
+    // one per pass. Record again whenever a pass's arguments change.
+    using Recorded = Graph;
+    template<class F> void record(Recorded& to, F body) const {
+        to = Graph{};
+        cudaGraph_t graph;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "graph capture");
+        body();
+        check(cudaStreamEndCapture(stream, &graph), "graph capture");
+        const auto made = cudaGraphInstantiate(&to.exec_, graph, 0);
+        cudaGraphDestroy(graph);
+        check(made, "graph instantiation");
+    }
+    void replay(const Recorded& what) const { check(cudaGraphLaunch(what.exec_, stream), "graph launch"); }
     template<class F> std::vector<double>& reduce(int64_t count, const F& f, bool least) {
         const size_t firsts = size_t((count + fine - 1) / fine), partials = (firsts + size_t(grain) - 1) / size_t(grain);
         if (partial.size() < firsts) partial = Buffer<double>(firsts);
         if (combined.size() < partials) combined = Buffer<double>(partials);
-        reduceKernel<<<blocks(int64_t(firsts)), threads>>>(f, count, fine, partial.data(), least);
-        reduceKernel<<<blocks(int64_t(partials)), threads>>>(Value{partial.data()}, int64_t(firsts), grain, combined.data(), least);
+        reduceKernel<<<blocks(int64_t(firsts)), threads, 0, stream>>>(f, count, fine, partial.data(), least);
+        reduceKernel<<<blocks(int64_t(partials)), threads, 0, stream>>>(Value{partial.data()}, int64_t(firsts), grain, combined.data(), least);
         hostPartial.resize(partials);
         check(cudaMemcpy(hostPartial.data(), combined.data(), partials * sizeof(double), cudaMemcpyDeviceToHost), "winding field kernels");
         return hostPartial;
