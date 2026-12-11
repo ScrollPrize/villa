@@ -15,6 +15,18 @@ from dinovol_2.eval.napari_visualizer import LoadedBackbone
 from dinovol_2.model import build_backbone
 from dinovol_2.model.model import PointDenseHead
 
+# CUDA when present; otherwise the same tests run on the CPU (vc_reader then normalizes per image).
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def normalize(transforms, image):
+    """Normalize a (1, 1, D, H, W) image with vc_reader on DEVICE, as RegionEmbedder does."""
+    if DEVICE.type == "cuda":
+        pipeline = A.Pipeline(transforms, targets={"image": A.Image(valid=None)}, backend="cuda", compact=False)
+        return pipeline.batch({"image": image.cuda()}, seeds=[0], device=DEVICE)["image"]
+    pipeline = A.Pipeline(transforms, targets={"image": A.Image(valid=None)}, backend="cpu", compact=False)
+    return torch.as_tensor(pipeline({"image": image[0].cpu()}, seed=0)["image"])[None].to(DEVICE)
+
 
 class ArrayReader:
     """In-memory stand-in for a vc_reader ZarrReader (zero outside the array)."""
@@ -64,12 +76,10 @@ class LatticeTests(unittest.TestCase):
             AxisLattice(192, 20, 24).validate(step=8, name="z")
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "vc_reader batches run on CUDA")
 class NormalizationTests(unittest.TestCase):
     @staticmethod
     def apply(transforms, image):
-        pipeline = A.Pipeline(transforms, targets={"image": A.Image(valid=None)}, backend="cuda", compact=False)
-        return pipeline.batch({"image": image.cuda()}, seeds=[0], device="cuda")["image"].cpu()
+        return normalize(transforms, image).cpu()
 
     def test_histogram_statistics_reproduce_vc_reader_robust(self):
         rng = np.random.default_rng(3)
@@ -127,7 +137,6 @@ class WriterTests(unittest.TestCase):
             self.assertEqual(ZarrGroupWriter(path, attrs=None).codecs["ink"], "vc-delta3d")
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "tiled embedding runs on CUDA")
 class RegionEmbedderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -137,11 +146,11 @@ class RegionEmbedderTests(unittest.TestCase):
                       deeper_embed_stage_channels=[4, 8, 8, 16], deeper_embed_stage_strides=[1, 2, 2, 2],
                       deeper_embed_depth_per_level=[1, 1, 1, 1], deeper_embed_stem_channels=4,
                       drop_path_rate=0.0, num_reg_tokens=1)
-        backbone = build_backbone(config).cuda().eval()
+        backbone = build_backbone(config).to(DEVICE).eval()
         head = PointDenseHead(token_dim=48, skip_channels=tuple(backbone.down_projection.skip_channels),
-                              hidden_dim=16, out_dim=8, ink_dim=4).cuda().eval()
+                              hidden_dim=16, out_dim=8, ink_dim=4).to(DEVICE).eval()
         cls.loaded = LoadedBackbone(checkpoint_path=Path("."), backbone=backbone, source_branch="teacher",
-                                    device=torch.device("cuda"), patch_size=(8, 8, 8), input_channels=1,
+                                    device=DEVICE, patch_size=(8, 8, 8), input_channels=1,
                                     normalization_scheme="robust", intensity_properties=None,
                                     embedding_type="deeper", global_input_size=(48, 48, 48), dense_head=head)
         rng = np.random.default_rng(1)
@@ -244,12 +253,10 @@ class RegionEmbedderTests(unittest.TestCase):
         lattice = AxisLattice(48, 8, 8)
         z0, z1 = z_range
         shape = self.volume.shape
-        pipeline = A.Pipeline(self.transforms, targets={"image": A.Image(valid=None)}, backend="cuda",
-                              compact=False)
         token_shape = ((z1 - z0) // 8, -(-shape[1] // 8), -(-shape[2] // 8))
         point_shape = ((z1 - z0) // step, -(-shape[1] // step), -(-shape[2] // step))
-        tokens = torch.zeros((*token_shape, 48), device="cuda")
-        points = torch.zeros((*point_shape, 12), device="cuda")
+        tokens = torch.zeros((*token_shape, 48), device=DEVICE)
+        points = torch.zeros((*point_shape, 12), device=DEVICE)
         weight_of = lambda c, a: lattice.weights(c - a)
         backbone, head = self.loaded.backbone, self.loaded.dense_head
         backbone.return_embed_skips = True
@@ -257,27 +264,27 @@ class RegionEmbedderTests(unittest.TestCase):
             for ky in lattice.tiles(0, shape[1]):
                 for kx in lattice.tiles(0, shape[2]):
                     origin = [lattice.origin(k) for k in (kz, ky, kx)]
-                    raw = torch.from_numpy(self.reader.read_region(origin, (48,) * 3)).cuda()[None, None]
-                    image = pipeline.batch({"image": raw}, seeds=[0], device="cuda")["image"]
-                    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    raw = torch.from_numpy(self.reader.read_region(origin, (48,) * 3))[None, None]
+                    image = normalize(self.transforms, raw)
+                    with torch.inference_mode(), torch.autocast(DEVICE.type, dtype=torch.bfloat16):
                         out = backbone.forward_features(image, masks=None, view_kind="global")
                         grid = out["x_norm_patchtokens"].reshape(1, 6, 6, 6, -1)
-                        idx = torch.stack(torch.meshgrid(*[torch.arange(48 // step, device="cuda")] * 3,
+                        idx = torch.stack(torch.meshgrid(*[torch.arange(48 // step, device=DEVICE)] * 3,
                                                          indexing="ij"), -1).reshape(-1, 3)
                         coords = (idx * step + (step - 1) / 2).float()
                         heads = head.forward_points(grid, out["embed_skips"], coords[None], (48,) * 3)
                     for values, grid_step, acc in ((grid[0].reshape(-1, 48), 8, tokens),
                                                    (torch.cat([heads["dense"][0], heads["ink"][0]], -1), step, points)):
                         n = 48 // grid_step
-                        local = torch.stack(torch.meshgrid(*[torch.arange(n, device="cuda")] * 3, indexing="ij"),
+                        local = torch.stack(torch.meshgrid(*[torch.arange(n, device=DEVICE)] * 3, indexing="ij"),
                                             -1).reshape(-1, 3)
                         centers = local * grid_step + grid_step / 2
-                        w = torch.ones(len(local), device="cuda")
+                        w = torch.ones(len(local), device=DEVICE)
                         for axis in range(3):
                             w = w * weight_of(centers[:, axis].float(), 0)
-                        glob = local + torch.tensor(origin, device="cuda") // grid_step
+                        glob = local + torch.tensor(origin, device=DEVICE) // grid_step
                         glob[:, 0] -= z0 // grid_step
-                        keep = (w > 0) & (glob >= 0).all(1) & (glob < torch.tensor(acc.shape[:3], device="cuda")).all(1)
+                        keep = (w > 0) & (glob >= 0).all(1) & (glob < torch.tensor(acc.shape[:3], device=DEVICE)).all(1)
                         acc.index_put_(tuple(glob[keep].T), values[keep].float() * w[keep, None], accumulate=True)
         backbone.return_embed_skips = False
         dense = torch.nn.functional.normalize(points[..., :8], dim=-1)
@@ -309,7 +316,7 @@ class RegionEmbedderTests(unittest.TestCase):
             if np.any(a >= b):
                 return None
             out[tuple(slice(i - l, j - l) for i, j, l in zip(a, b, lo))] = need[tuple(slice(i, j) for i, j in zip(a, b))]
-            return torch.from_numpy(out).cuda() if out.any() else None
+            return torch.from_numpy(out).to(DEVICE) if out.any() else None
 
         embedder = self.embedder()
         shapes = {}

@@ -40,9 +40,19 @@ def _image_dtype(images, device):
 
 
 def normalize_batch(images, scheme="robust", *, device="cuda", intensity_properties=None):
+    device = torch.device(device)
+    backend = "cuda" if device.type == "cuda" else "cpu"
     pipeline = A.Pipeline(normalization_transforms(scheme, intensity_properties),
-                          targets={"image": A.Image(valid=None)}, backend="cuda", compact=False)
-    return pipeline.batch({"image": _image_dtype(images, device)}, seeds=[0] * len(images), device=device)["image"]
+                          targets={"image": A.Image(valid=None)}, backend=backend, compact=False)
+    if backend == "cuda":
+        return pipeline.batch({"image": _image_dtype(images, device)}, seeds=[0] * len(images), device=device)["image"]
+    # vc_reader batches on CUDA only: elsewhere (CPU, Apple GPU) run the same plan per image on
+    # the CPU, as BatchProcessor does, then move the result to the requested device.
+    images = images.cpu()
+    if images.dtype not in (torch.uint8, torch.float32):
+        images = images.float()
+    outputs = [torch.as_tensor(pipeline({"image": image}, seed=0)["image"]) for image in images]
+    return torch.stack(outputs).to(device)
 
 
 @dataclass
