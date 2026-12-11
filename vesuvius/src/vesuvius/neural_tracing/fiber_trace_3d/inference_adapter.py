@@ -393,6 +393,10 @@ class FiberTrace3DPredictAdapter:
                 map_location=device,
             )
         model.eval()
+        # No-op off MPS: route eligible Conv3d/ConvTranspose3d through #2634's 2-D kernels.
+        from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
+
+        speed_up_3d_convs_on_mps(model, device)
         return model
 
     @torch.no_grad()
