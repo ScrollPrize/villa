@@ -117,6 +117,14 @@ std::string row_time_of(Session& session, int n_rows, int n_cols, const std::vec
             }
             const RefillSolution got = fit_refill_shots(x.data(), static_cast<std::size_t>(n_frames), n_rows, T, E, pre, {}, rows_from_middle);
             if (!got.usable) continue;
+            if (!refill_row_time_identified(got, n_rows, T, rows_from_middle)) {
+                if (log)
+                    log(fmt("  refill in scan %d %s, frames %ld..%ld: %zu shots on a raster of %.3f ms; its fit's row time %+.3f +- %.3f us per stored row is not one to take (%s); passed over",
+                            scan, candidate.name.c_str(), f_lo, f_hi, got.shots.size(), got.x[3] * 1e3, got.x[0] * 1e6, got.row_time_se * 1e6,
+                            got.uncertainty_available ? fmt("its rows would take %.0f ms of a frame period of %.1f ms", std::fabs(got.x[0]) * n_rows * 1e3, T * 1e3).c_str()
+                                                      : "the dips do not identify it"));
+                continue;
+            }
             if (log)
                 log(fmt("  refill in scan %d %s, frames %ld..%ld: %zu shots on a raster of %.3f ms, air columns %ld..%ld; row time %+.3f +- %.3f us per stored row", scan, candidate.name.c_str(), f_lo,
                         f_hi, got.shots.size(), got.x[3] * 1e3, c0, c1, got.x[0] * 1e6, got.row_time_se * 1e6));

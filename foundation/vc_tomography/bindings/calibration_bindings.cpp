@@ -489,6 +489,7 @@ void bind_calibration(nb::module_& m) {
         auto d = fit_summary_dict(s);
         d["x"] = vc_tomography::py::to_numpy(s.x); d["residual"] = vc_tomography::py::to_numpy(s.residual); d["shots"] = nb::cast(s.shots);
         d["noise"] = s.noise; d["row_time_se"] = s.row_time_se; d["uncertainty_available"] = s.uncertainty_available;
+        d["row_time_identified"] = refill_row_time_identified(s, static_cast<int>(x.shape(1)), T, rows_from_middle);
         return d;
     }, "x"_a, "period"_a, "exposure"_a, "pre"_a, "rows_from_middle"_a = false, "Ceres exposure-integrated refill fit of (frames, rows) logarithmic levels, with covariance diagnostics.");
     m.def("calibration_fit_line", [](const std::vector<double>& x, const std::vector<double>& y) {

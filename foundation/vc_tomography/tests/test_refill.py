@@ -5,9 +5,9 @@ from vc_tomography import _core
 from vc_tomography.geometry import fit_refill_shots
 
 
-def refill(sign=1, missing=False, noise=2e-5, shots=18, from_middle=False):
+def refill(sign=1, missing=False, noise=2e-5, shots=18, from_middle=False, readout=.6):
     rows, frames, T, E, pre = 200, 420, .033, .027, 100
-    tau, theta, raster = sign*.6*T/rows, .003, 11.37*T
+    tau, theta, raster = sign*readout*T/rows, .003, 11.37*T
     vc = np.repeat((np.arange(rows//20)+.5)*20-.5, 20)
     timing_row = np.abs(vc - (rows - 1) / 2) if from_middle else vc
     u = (vc-(rows-1)/2)/(rows/2)
@@ -32,6 +32,7 @@ def test_refill_recovery_and_covariance(sign, missing):
     assert result["x"][1] == pytest.approx(.003, rel=.02)
     assert result["x"][3] == pytest.approx(11.37*T, rel=1e-4)
     assert result["uncertainty_available"] and 0 < result["row_time_se"] < abs(tau)*.01
+    assert _core.calibration_fit_refill_shots(x,T,E,pre)["row_time_identified"]
     assert result["cost"] == pytest.approx(.5*np.sum(result["residual"]**2), rel=1e-10)
     assert len(result["shots"]) >= 12
 
@@ -65,3 +66,14 @@ def test_usable_fit_can_have_unavailable_uncertainty():
         x[100+15*j] -= .012
     r = _core.calibration_fit_refill_shots(np.repeat(x, 200, axis=1), .033, .027, 100)
     assert r["usable"] and not r["uncertainty_available"] and np.isnan(r["row_time_se"])
+    assert not r["row_time_identified"]       # (what the geometry step passes over)
+
+
+def test_rows_timed_beyond_a_frame_period_are_not_taken():
+    # A camera reads a frame's rows before the next frame: a fit whose rows would take longer is not a row time to
+    # take, however well it fits (ESRF's test2 mosaic: -1331 us per row of 592 against a period of 19 ms).
+    x, n, T, E, pre, tau = refill(readout=.6)
+    assert _core.calibration_fit_refill_shots(x, T, E, pre)["row_time_identified"]
+    x, n, T, E, pre, tau = refill(readout=1.3)
+    r = _core.calibration_fit_refill_shots(x, T, E, pre)
+    assert r["usable"] and r["uncertainty_available"] and abs(r["x"][0]) * n > T and not r["row_time_identified"]
