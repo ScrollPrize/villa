@@ -32,19 +32,11 @@ from train_unet_3d import (
     FittedZarrDataset,
     build_model,
     compute_targets_3d,
+    default_device,
     _encode_dir,
     MaskedMSE,
     _CHANNEL_NAMES,
 )
-
-
-def default_device() -> str:
-    """Device when ``--device`` is not given: cuda, else Apple's mps, else cpu."""
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
 
 
 # ---------------------------------------------------------------------------
