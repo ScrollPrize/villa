@@ -254,14 +254,26 @@ def preprocess_layers(
 class SlidingWindowDataset(Dataset):
     """
     Lazily materializes (tile_h, tile_w, C) from the source object per tile,
-    applies clipping, resizing to `size` and scaling by `max_value`, and returns tensors as (1, C, H, W).
+    applies clipping and resizing to `size`, and returns tensors as (1, C, H, W).
+    When `return_uint8=True` and the source tile is `uint8`, defers float32
+    normalization to the inference device (4x smaller worker IPC, pinned RAM,
+    and PCIe H2D transfer with exact 0-ULP IEEE-754 division on GPU).
     """
-    def __init__(self, source: LayersSource, xyxys: np.ndarray, reverse: bool, size: int, max_value: float):
+    def __init__(
+        self,
+        source: LayersSource,
+        xyxys: np.ndarray,
+        reverse: bool,
+        size: int,
+        max_value: float,
+        return_uint8: bool = False,
+    ):
         self.source = source
         self.xyxys = xyxys.astype(np.int32, copy=False)
         self.reverse = reverse
         self.size = size
         self.max_value = max_value
+        self.return_uint8 = return_uint8
 
     def __len__(self) -> int:
         return int(self.xyxys.shape[0])
@@ -287,6 +299,9 @@ class SlidingWindowDataset(Dataset):
 
             if tile.shape[:2] != (self.size, self.size):
                 tile = cv2.resize(tile, (self.size, self.size), interpolation=cv2.INTER_LINEAR)
+            if self.return_uint8 and tile.dtype == np.uint8:
+                tens = torch.from_numpy(np.ascontiguousarray(tile.transpose(2, 0, 1))).unsqueeze(0)
+                return tens, self.xyxys[idx], valid
             image = tile.astype(np.float32) / self.max_value
             tens = torch.from_numpy(image.transpose(2, 0, 1)).unsqueeze(0)  # -> (1,C,H,W) so C becomes frames
             return tens, self.xyxys[idx], valid
@@ -355,7 +370,17 @@ def create_inference_dataloader(
                 f"({len(xyxys)} tiles out of {total_tiles} total)"
             )
 
-        dataset = SlidingWindowDataset(source, np.asarray(xyxys), reverse, CFG.size, CFG.max_clip_value)
+        dataset = SlidingWindowDataset(
+            source,
+            np.asarray(xyxys),
+            reverse,
+            CFG.size,
+            CFG.max_clip_value,
+            # Defer normalization to the device only on CUDA, where on-device
+            # division is verified bit-exact against the host float32 path.
+            # Without CUDA (CPU, MPS) the original host path is kept.
+            return_uint8=(np.dtype(source._dtype) == np.dtype(np.uint8) and torch.cuda.is_available()),
+        )
 
         loader = DataLoader(
             dataset,
@@ -397,6 +422,8 @@ def predict_fn(
         mask_count = np.zeros((H, W), dtype=np.float32)
 
         weight_tensor: Optional[torch.Tensor] = None
+        w_cpu: Optional[np.ndarray] = None
+        max_clip_divisor = torch.tensor(float(CFG.max_clip_value), device=device, dtype=torch.float32)
         model.eval()
         batch_count = 0
         tile_count = 0
@@ -434,6 +461,10 @@ def predict_fn(
                 tile_count += raw_batch_size
                 with scoped_timer(profiler, "host_to_device_seconds", cuda_sync=detailed_sync):
                     images = images.to(device, non_blocking=True)
+                    if images.dtype == torch.uint8:
+                        # Tensor-divisor torch.div preserves exact 0-ULP IEEE-754 division
+                        # (unlike Python-scalar division which multiplies by 1/divisor on CUDA).
+                        images = torch.div(images.to(torch.float32), max_clip_divisor)
                 if CFG.pad_last_batch and raw_batch_size < CFG.batch_size:
                     pad = images.new_zeros((CFG.batch_size - raw_batch_size, *images.shape[1:]))
                     images = torch.cat([images, pad])
@@ -465,13 +496,13 @@ def predict_fn(
                     else:
                         sigma = CFG.gaussian_sigma if CFG.gaussian_sigma > 0 else max(1.0, min(th, tw) / 2.5)
                         w_np = gkern(th, tw, sigma).astype(np.float32)
+                    w_cpu = w_np
                     weight_tensor = torch.from_numpy(w_np).to(device)  # (th,tw)
 
                 y_weighted = (y_preds_resized * weight_tensor).squeeze(1)  # (B,th,tw)
 
                 with scoped_timer(profiler, "device_to_host_seconds", cuda_sync=detailed_sync):
                     y_cpu = y_weighted.cpu().numpy()
-                    w_cpu = weight_tensor.detach().cpu().numpy().astype(np.float32)
 
                 with scoped_timer(profiler, "postprocess_seconds"):
                     if torch.is_tensor(xys):
