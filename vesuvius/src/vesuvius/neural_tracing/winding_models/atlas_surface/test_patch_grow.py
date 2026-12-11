@@ -13,6 +13,8 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import (
     GrowConfig,
     GrowResult,
     _SelfOverlapIndex,
+    _bilinear_eval_and_jac,
+    _bilinear_sample_2d,
     align_frame_to_normal,
     align_patch_uv_to_overlap,
     filter_patch_local_geometry,
@@ -345,3 +347,35 @@ def test_untangle_tangential_pinwheels_preserves_cylinder_and_removes_shear():
     assert before_sh > 0.45
     assert after_sh < 0.35 * before_sh
     assert float(rad_err.max()) < 0.25
+
+
+def test_rectangular_canvas_bilinear_no_oob_or_right_half_truncation():
+    """Verify non-square (H != W) bilinear sampling neither raises IndexError (W < H) nor truncates columns (W > H)."""
+    spacing = 5.0
+
+    # Case A: wide rectangular canvas (W > H: 15 x 33) — previously clamped v <= H - 1 and collapsed columns 15..31
+    rr_w, cc_w = np.meshgrid(np.arange(15, dtype=np.float32), np.arange(33, dtype=np.float32), indexing="ij")
+    pts_wide = np.stack([rr_w * spacing, cc_w * spacing, np.zeros_like(rr_w)], axis=-1)
+    val_wide = np.ones((15, 33), dtype=bool)
+    out_wide = untangle_tangential_pinwheels(pts_wide, val_wide, n_iters=6, project_every=2)
+    assert out_wide.shape == (15, 33, 3)
+    assert np.allclose(out_wide[:, 15:, 1], pts_wide[:, 15:, 1], atol=1e-3)
+    assert np.allclose(out_wide, pts_wide, atol=1e-3)
+    sample_wide = _bilinear_sample_2d(pts_wide[..., 1], np.array([7.0]), np.array([25.0]))
+    assert np.allclose(sample_wide, [25.0 * spacing], atol=1e-3)
+
+    # Case B: tall rectangular canvas (W < H: 31 x 15) — previously clamped v to H - 1.0001 and raised IndexError
+    rr_t, cc_t = np.meshgrid(np.arange(31, dtype=np.float32), np.arange(15, dtype=np.float32), indexing="ij")
+    pts_tall = np.stack([rr_t * spacing, cc_t * spacing, np.zeros_like(rr_t)], axis=-1)
+    val_tall = np.ones((31, 15), dtype=bool)
+    u_q = np.array([15.0, 15.0], dtype=np.float64)
+    v_q = np.array([20.0, 35.0], dtype=np.float64)
+    val_q, du_q, dv_q = _bilinear_eval_and_jac(pts_tall.astype(np.float64), u_q, v_q)
+    assert np.allclose(val_q, pts_tall[15, 14][None, :], atol=1e-3)
+    assert np.allclose(du_q, [[spacing, 0.0, 0.0], [spacing, 0.0, 0.0]], atol=1e-3)
+    assert np.allclose(dv_q, [[0.0, spacing, 0.0], [0.0, spacing, 0.0]], atol=1e-3)
+    sample_tall = _bilinear_sample_2d(pts_tall[..., 1], u_q, v_q)
+    assert np.allclose(sample_tall, [pts_tall[15, 14, 1], pts_tall[15, 14, 1]], atol=1e-3)
+    out_tall = untangle_tangential_pinwheels(pts_tall, val_tall, n_iters=6, project_every=2)
+    assert out_tall.shape == (31, 15, 3)
+    assert np.allclose(out_tall, pts_tall, atol=1e-3)

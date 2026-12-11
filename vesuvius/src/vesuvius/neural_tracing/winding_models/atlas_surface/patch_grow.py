@@ -837,9 +837,9 @@ def _bilinear_eval_and_jac(
     u: np.ndarray,
     v: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    G = grid.shape[0]
-    uc = np.clip(u, 0.0, G - 1.0001)
-    vc = np.clip(v, 0.0, G - 1.0001)
+    H, W = grid.shape[:2]
+    uc = np.clip(u, 0.0, H - 1.0001)
+    vc = np.clip(v, 0.0, W - 1.0001)
     u0 = np.floor(uc).astype(np.int64)
     v0 = np.floor(vc).astype(np.int64)
     fu = (uc - u0)[:, None]
@@ -857,9 +857,9 @@ def _bilinear_eval_and_jac(
 
 
 def _bilinear_sample_2d(arr: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
-    G = arr.shape[0]
-    uc = np.clip(u, 0.0, G - 1.0001)
-    vc = np.clip(v, 0.0, G - 1.0001)
+    H, W = arr.shape[:2]
+    uc = np.clip(u, 0.0, H - 1.0001)
+    vc = np.clip(v, 0.0, W - 1.0001)
     u0 = np.floor(uc).astype(np.int64)
     v0 = np.floor(vc).astype(np.int64)
     fu = (uc - u0).astype(np.float32)
