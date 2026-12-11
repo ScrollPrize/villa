@@ -90,15 +90,17 @@ def block_shape(in_chunks: tuple[int, ...], out_chunks: tuple[int, ...], target:
 _src = None
 _dst = None
 _lead: tuple[int, ...] = ()
+_fill = 0
 _plateau: tuple[int, int, int] | None = None  # (value, cube edge, ramp)
 
 
-def _init_copy(src_path: str, dst_path: str, lead: tuple[int, ...], plateau) -> None:
-    global _src, _dst, _lead, _plateau
+def _init_copy(src_path: str, dst_path: str, lead: tuple[int, ...], plateau, fill) -> None:
+    global _src, _dst, _lead, _plateau, _fill
     _src = open_zarr(src_path, threads=1)
     _dst = ZarrWriter.open(dst_path, skip_empty=True, auth=None)
     _lead = lead
     _plateau = plateau
+    _fill = fill
 
 
 def plateau_halo(size: int, ramp: int) -> int:
@@ -127,8 +129,8 @@ def _copy_block(start: tuple[int, int, int], stop: tuple[int, int, int]) -> tupl
     lo = tuple(max(0, a - halo) for a in start)
     hi = tuple(min(n, b + halo) for b, n in zip(stop, shape))
     data = _src.read(_lead + tuple(slice(a, b) for a, b in zip(lo, hi)))
-    if not data.any():
-        return 0, 0  # nothing to store (skip_empty would drop every chunk anyway)
+    if (_plateau is None or _plateau[0] != _fill) and (data == _fill).all():
+        return 0, 0  # nothing to store or clear: every voxel is the fill value (skip_empty drops such chunks)
     cleared = 0
     if _plateau is not None:
         inner = tuple(slice(a - l, b - l) for a, b, l in zip(start, stop, lo))
@@ -136,7 +138,7 @@ def _copy_block(start: tuple[int, int, int], stop: tuple[int, int, int]) -> tupl
         if clear_plateau(data, *_plateau):
             cleared = before - np.count_nonzero(data[inner])
         data = data[inner]
-    if not data.any():
+    if (data == _fill).all():
         return 0, cleared
     _dst[tuple(slice(a, b) for a, b in zip(start, stop))] = data
     return 1, cleared
@@ -170,7 +172,7 @@ def convert(args: argparse.Namespace) -> None:
     root.create_array("0", shape=shape, chunks=args.chunks, dtype=dtype, compressor="blosc",
                       cname="zstd", shuffle=2, level=args.compression_level, fill_value=fill)
     root.attrs["multiscales"] = [ome_multiscales(
-        name=args.name, levels=args.levels - 1, scale=args.voxel_size, unit=args.unit,
+        name=args.name, levels=args.levels - 1, factors=args.factors, scale=args.voxel_size, unit=args.unit,
         reduction=args.reduction)]
 
     # Level 0 ------------------------------------------------------------
@@ -186,7 +188,7 @@ def convert(args: argparse.Namespace) -> None:
             f"halo {plateau_halo(plateau[1], plateau[2])})")
     nonempty = cleared = 0
     with ProcessPoolExecutor(args.workers, initializer=_init_copy,
-                             initargs=(str(args.input), out + "/0", lead, plateau)) as pool:
+                             initargs=(str(args.input), out + "/0", lead, plateau, fill)) as pool:
         futures = [pool.submit(_copy_block, a, b) for a, b in tasks]
         bar = tqdm(as_completed(futures), total=len(futures), desc="level 0", unit="block", smoothing=0.05)
         for f in bar:
