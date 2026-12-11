@@ -47,6 +47,20 @@ def cached_files(cache):
     return [p for p in Path(cache).rglob('*') if p.is_file() and p.suffix in ('.png', '.tif')]
 
 
+def open_new_caches(barrier, root, rounds):
+    """Open a new byte-limited disk cache under ``root/<round>`` together with the other workers."""
+    from vc_reader import _reader
+    failures = 0
+    for i in range(rounds):
+        barrier.wait()
+        try:
+            _reader.DiskCache(str(Path(root, str(i))), 1 << 20)
+        except RuntimeError as error:
+            print(f'round {i}: {error}', flush=True)
+            failures += 1
+    raise SystemExit(failures)
+
+
 def array(path, data, attrs=None, fill=0):
     path.mkdir(parents=True, exist_ok=True)
     (path / '.zarray').write_text(json.dumps(dict(zarr_format=2, shape=data.shape, chunks=data.shape,
@@ -369,6 +383,19 @@ class StorageTests(FixtureCase):
                         axes=('z', 'c', 'y', 'x'))
         with stack.open() as reader:
             np.testing.assert_array_equal(reader.read((0, 7, 9), (2, 5, 7)), 2**40)
+
+    def test_processes_released_together_open_one_new_disk_cache(self):
+        # Each round releases every worker at once on a root nobody has opened,
+        # so they all create the same index and switch it to WAL together.
+        context = multiprocessing.get_context('spawn')
+        barrier = context.Barrier(4, timeout=60)
+        workers = [context.Process(target=open_new_caches, args=(barrier, str(self.root), 50))
+                   for _ in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(120)
+        self.assertEqual([worker.exitcode for worker in workers], [0] * 4)
 
 
 class RemoteFixtureCase(FixtureCase):
