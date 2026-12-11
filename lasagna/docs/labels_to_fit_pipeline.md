@@ -40,7 +40,7 @@ This runs five substeps internally:
 2. **vc_gen_normalgrids** — generates normal grid volumes from the binary mask.
 3. **vc_ngrids --fit-normals** — fits local 3D normals, writes ngrids zarr with `x/0`, `y/0`, `z/0` (hemisphere-encoded uint8 normals).
 4. **Compute pred_dt** — euclidean distance transform of inverted binary mask at full resolution (distance from each voxel to nearest foreground surface; 0 on surface, increasing away), mean-pooled to step resolution, raw distance clamped to 255 uint8.
-5. **Assemble lasagna zarr** — Python reads ngrids `x/0`, `y/0` + binary prediction + pred_dt, writes a flat `zarr.Array` (5, Z, Y, X) uint8:
+5. **Assemble lasagna zarr** — Python reads ngrids `x/0`, `y/0` + binary prediction + pred_dt, writes a flat `zarr.Array` (6, Z, Y, X) uint8 (5 with `--no-pred-dt`):
 
 This flat CZYX array is an older Lasagna preprocessing/fit intermediate. It is
 consumed by the Python fitting workflow below; it is not a VC3D project volume.
@@ -54,6 +54,12 @@ OME-Zarr volumes before attaching the data to a VC3D project.
 | 2       | nx       | ngrids `x/0` (hemisphere-encoded)                  |
 | 3       | ny       | ngrids `y/0` (hemisphere-encoded)                  |
 | 4       | pred_dt  | distance to nearest foreground surface in voxels, clamped to 255 |
+| last    | normal_valid | 255 where vc_ngrids produced a normal, 0 where it wrote none (128, 128, 128); read by `--normal-mask-zero 1` |
+
+`normal_valid` is always the last channel, so a manifest written for the older layout still reads
+`cos` ... `pred_dt` correctly; it just does not see `normal_valid`, and `--normal-mask-zero 1` then
+falls back to dropping stored `(nx, ny) = (0, 0)`, which also drops valid normals along z. To use the
+channel, add `"normal_valid"` as the last entry of that group's `channels` in the manifest.
 
 Optional flags: `--step` (default 4), `--density` (default 128), `--skip-gen-normalgrids`, `--skip-fit-normals`, `--no-pred-dt`, `--winding-volume` (path to winding zarr at `--step` resolution; zeroes grad_mag where wv < 1).
 

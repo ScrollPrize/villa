@@ -119,6 +119,19 @@ class ModelForwardNeeds:
 			cyl_shell_fields=True,
 		)
 
+	def with_normal_validity(self, data: fit_data.FitData3D) -> "ModelForwardNeeds":
+		"""Sample and prefetch normal_valid wherever LR normals are sampled, if the volume has it.
+
+		It may live in its own array (its own streaming cache), so it has to be named here for the
+		optimizer's cache selection and prefetch, not only where the model samples it.
+		"""
+		if "nx" not in self.lr_data_channels or not data.has_channel("normal_valid"):
+			return self
+		return self.merged(ModelForwardNeeds(
+			lr_data_channels=frozenset({"normal_valid"}),
+			lr_prefetch_channels=frozenset({"normal_valid"}),
+		))
+
 	def merged(self, *others: "ModelForwardNeeds") -> "ModelForwardNeeds":
 		out = self
 		for other in others:
@@ -4201,6 +4214,7 @@ class Model3D(nn.Module):
 	def forward(self, data: fit_data.FitData3D, needs: ModelForwardNeeds | None = None) -> FitResult3D:
 		if needs is None:
 			needs = ModelForwardNeeds.full(data)
+		needs = needs.with_normal_validity(data)
 		flatten_map = None
 		flatten_xyz = None
 		flatten_point_mask = None
@@ -4319,13 +4333,10 @@ class Model3D(nn.Module):
 				target_mod = torch.zeros(D, 1, He, We, device=xyz_lr.device)
 
 		# Masking via grad_mag > 0 + GT normals at LR positions, only when requested.
-		lr_channels = needs.lr_data_channels
-		if "nx" in lr_channels and data.has_channel("normal_valid"):
-			lr_channels = lr_channels | {"normal_valid"}
 		data_lr = (
 			_sample_channels(
 				xyz_lr,
-				channels=lr_channels,
+				channels=needs.lr_data_channels,
 				grad_channels=needs.lr_data_grad_channels,
 			)
 			if needs.lr_data_channels else None

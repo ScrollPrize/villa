@@ -5,8 +5,8 @@ import torch
 import model as fit_model
 
 _mask_zero_normals: bool = False
-# A sample counts as backed by source normals only if every voxel that contributes to it has one
-# (normal_valid is 1.0 there; one byte of rounding allowed for the streaming sampler).
+# A sample counts as backed by source normals when voxels with a normal carry at least 254.5 / 255
+# (99.8 %) of its interpolation weight; the byte of slack absorbs the streaming sampler's rounding.
 _NORMAL_VALID_MIN: float = 254.5 / 255.0
 
 

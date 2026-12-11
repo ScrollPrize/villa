@@ -2,7 +2,8 @@
 vc_ngrids --fit-normals → Python lasagna zarr assembly → fit.py.
 
 The lasagna-format zarr is a flat Zarr array (C, Z, Y, X) uint8 with channels
-[cos, grad_mag, nx, ny, normal_valid, pred_dt] and preprocess_params metadata,
+[cos, grad_mag, nx, ny, pred_dt, normal_valid] and preprocess_params metadata
+(normal_valid always last, so manifests written for the older layout keep their indices),
 ready to be consumed by fit_data.load_3d().
 
 Usage
@@ -132,6 +133,19 @@ def _hemisphere_encode(
     return nx_u8, ny_u8, int((flip < 0).sum()), ~missing
 
 
+def _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch, pred_dt_ch, nvalid_ch):
+    """Channel arrays and names in file order. normal_valid is always LAST: existing manifests list
+    [cos, grad_mag, nx, ny(, pred_dt)], and those indices must keep meaning the same thing."""
+    channels = [cos_ch, grad_mag_ch, nx_ch, ny_ch]
+    channel_names = ["cos", "grad_mag", "nx", "ny"]
+    if pred_dt_ch is not None:
+        channels.append(pred_dt_ch)
+        channel_names.append("pred_dt")
+    channels.append(nvalid_ch)
+    channel_names.append("normal_valid")
+    return channels, channel_names
+
+
 def _write_lasagna_zarr(
     ngrids_zarr: Path,
     binary: np.ndarray,
@@ -180,13 +194,9 @@ def _write_lasagna_zarr(
     # direction loss reads it (--normal-mask-zero 1); density above stays positive.
     nvalid_ch = np.where(nvalid, np.uint8(255), np.uint8(0))
 
-    channels = [cos_ch, grad_mag_ch, nx_ch, ny_ch, nvalid_ch]
-    channel_names = ["cos", "grad_mag", "nx", "ny", "normal_valid"]
-
-    if pred_dt_u8 is not None:
-        pred_dt_u8 = pred_dt_u8[:dz, :dy, :dx]
-        channels.append(pred_dt_u8)
-        channel_names.append("pred_dt")
+    channels, channel_names = _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch,
+                                             None if pred_dt_u8 is None else pred_dt_u8[:dz, :dy, :dx],
+                                             nvalid_ch)
 
     out_vol = np.stack(channels, axis=0)  # (C, Z, Y, X)
 

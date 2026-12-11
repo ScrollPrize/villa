@@ -126,5 +126,60 @@ class NormalValidityTest(unittest.TestCase):
 		self.assertEqual(n, 10.0)
 
 
+class _FakeCache:
+	"""Stands in for a streaming chunk cache: fixed channel list, every sample returns `value`."""
+	def __init__(self, channels: list[str], value: int):
+		self.channels = channels
+		self.value = value
+
+	def grid_sample(self, xyz, origin, inv_scale, *, diff=False, context=""):
+		d, h, w, _ = xyz.shape
+		return torch.full((len(self.channels), d, h, w), self.value, dtype=torch.uint8)
+
+
+class LayoutTest(unittest.TestCase):
+	def test_normal_valid_is_last_so_old_manifests_keep_their_indices(self) -> None:
+		from labels_to_lasagna_normals import _channel_stack
+		arr = {n: np.full((2, 2, 2), v, np.uint8) for n, v in
+			   (("cos", 255), ("grad_mag", 128), ("nx", 140), ("ny", 120), ("pred_dt", 7), ("normal_valid", 255))}
+		chans, names = _channel_stack(arr["cos"], arr["grad_mag"], arr["nx"], arr["ny"], arr["pred_dt"], arr["normal_valid"])
+		self.assertEqual(names, ["cos", "grad_mag", "nx", "ny", "pred_dt", "normal_valid"])
+		stacked = np.stack(chans)
+		# a manifest saved for the five-channel layout reads slots 0-4 by name: pred_dt must still be 7, not 255
+		for i, name in enumerate(["cos", "grad_mag", "nx", "ny", "pred_dt"]):
+			self.assertTrue((stacked[i] == arr[name]).all(), name)
+		_, names = _channel_stack(arr["cos"], arr["grad_mag"], arr["nx"], arr["ny"], None, arr["normal_valid"])
+		self.assertEqual(names, ["cos", "grad_mag", "nx", "ny", "normal_valid"])
+
+	def _streaming(self, groups: dict[str, _FakeCache]) -> fit_data.FitData3D:
+		return fit_data.FitData3D(
+			cos=None, grad_mag=None, nx=None, ny=None, pred_dt=None, corr_points=None, winding_volume=None,
+			origin_fullres=(0.0, 0.0, 0.0), spacing=(1.0, 1.0, 1.0), grad_mag_scale=128.0,
+			sparse_caches=groups, _vol_size=(Z, Y, X),
+		)
+
+	def test_separate_normal_valid_array_is_selected_prefetched_and_sampled(self) -> None:
+		import model as fit_model
+		data = self._streaming({"normals": _FakeCache(["grad_mag", "nx", "ny"], 128),
+								"validity": _FakeCache(["normal_valid"], 255)})
+		needs = fit_model.ModelForwardNeeds(lr_data_channels=frozenset({"grad_mag", "nx", "ny"})).with_normal_validity(data)
+		self.assertIn("normal_valid", needs.lr_data_channels)
+		self.assertIn("normal_valid", needs.prefetch_channels())
+		# the optimizer keeps a streaming cache only if the stage's prefetch channels name one of its channels
+		active = [k for k, c in data.sparse_caches.items() if set(needs.prefetch_channels()) & set(c.channels)]
+		self.assertEqual(sorted(active), ["normals", "validity"])
+		s = data.grid_sample_fullres(_tilted_mesh(), channels=set(needs.lr_data_channels))
+		self.assertTrue(torch.allclose(s.normal_valid, torch.ones_like(s.normal_valid)))
+
+	def test_volumes_without_the_channel_are_unchanged(self) -> None:
+		import model as fit_model
+		data = self._streaming({"normals": _FakeCache(["grad_mag", "nx", "ny"], 128)})
+		base = fit_model.ModelForwardNeeds(lr_data_channels=frozenset({"grad_mag", "nx", "ny"}))
+		self.assertIs(base.with_normal_validity(data), base)
+		no_normals = fit_model.ModelForwardNeeds(lr_data_channels=frozenset({"grad_mag"}))
+		data2 = self._streaming({"validity": _FakeCache(["normal_valid"], 255)})
+		self.assertIs(no_normals.with_normal_validity(data2), no_normals)
+
+
 if __name__ == "__main__":
 	unittest.main()
