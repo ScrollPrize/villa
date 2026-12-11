@@ -791,12 +791,13 @@ def save_v9_flattened_sheets_figure(
     *,
     band_p_np: np.ndarray | None = None,
     z_slice: int | None = None,
-    max_sheets: int = 7,
+    max_sheets: int | None = None,
 ) -> int:
-    """Render a crisp 2x4 contact sheet of **2D flattened raw-CT textured papyrus sheets**
-    sampled directly on the raw `phi_aligned == k` isosurfaces (ZERO ridge snapping!):
-      - Panel 0: Raw XY CT slice (`Z=z_sl`) with the exact rendered `phi = k` contours overlaid & labeled
-      - Panels 1..7: 2D flattened CT texture images for up to 7 individual wraps `k` (1:1 voxel arc-length)
+    """Render a dynamic-grid contact sheet of **ALL 2D flattened raw-CT textured papyrus sheets**
+    sampled directly on every raw `phi_aligned == k` isosurface (ZERO ridge snapping!):
+      - Panel 0: Raw XY CT slice (`Z=z_sl`) with all rendered `phi = k` contours overlaid & labeled
+      - Remaining panels: 2D flattened CT texture images for EVERY extracted wrap `k` in consecutive
+        order (1:1 voxel arc-length; set `max_sheets` to cap if desired, default `None` = all wraps).
     Returns the number of rendered flattened sheets.
     """
     from pathlib import Path
@@ -815,30 +816,34 @@ def save_v9_flattened_sheets_figure(
     if pf_fg.size == 0:
         return 0
 
-    k_lo = int(math.ceil(float(np.percentile(pf_fg, 1.0))))
-    k_hi = int(math.floor(float(np.percentile(pf_fg, 99.0))))
+    k_lo = int(math.ceil(float(np.percentile(pf_fg, 0.5))))
+    k_hi = int(math.floor(float(np.percentile(pf_fg, 99.5))))
     cand_ks = list(range(k_lo, k_hi + 1))
 
     # Flatten every candidate integer wrap and keep valid substantial sheets
     rendered: list[tuple[int, dict]] = []
     for k in cand_ks:
         res = flatten_winding_sheet_ct(ct_np, phi_al_np, float(k), band_p_np=band_p_np)
-        if res is not None and int(np.isfinite(res["image"]).sum()) >= 2000:
+        if res is not None and int(np.isfinite(res["image"]).sum()) >= 1500:
             rendered.append((k, res))
 
-    # If more than max_sheets, pick evenly spaced wraps across the cube so all regions are visible
-    if len(rendered) > int(max_sheets):
+    if max_sheets is not None and len(rendered) > int(max_sheets):
         pick_idx = np.linspace(0, len(rendered) - 1, int(max_sheets), dtype=int)
         rendered = [rendered[int(i)] for i in pick_idx]
 
+    n_total_panels = 1 + len(rendered)
+    n_cols = 5 if n_total_panels >= 13 else 4
+    n_rows = max(1, int(math.ceil(float(n_total_panels) / float(n_cols))))
+
     vmin, vmax = float(np.percentile(ct_np[fg], 2)), float(np.percentile(ct_np[fg], 98))
     cmap_turbo = plt.get_cmap("turbo")
+    cmap_gray = plt.get_cmap("gray").with_extremes(bad=(0.08, 0.08, 0.14))
     ax_names = ("Z", "Y", "X")
 
-    fig, axes = plt.subplots(2, 4, figsize=(21.0, 10.8))
-    axes_flat = axes.ravel()
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(4.8 * n_cols, 4.9 * n_rows))
+    axes_flat = np.asarray(axes).ravel()
 
-    # Panel 0: XY CT slice with exact rendered phi = k contours colored & labeled to match Panels 1..7
+    # Panel 0: XY CT slice with exact rendered phi = k contours colored & labeled to match Panels 1..N
     ax0 = axes_flat[0]
     ax0.imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
     colors_k = [
@@ -850,7 +855,7 @@ def save_v9_flattened_sheets_figure(
                 np.ma.masked_where(ct_np[z_sl] == 0, phi_al_np[z_sl]),
                 levels=[float(k)],
                 colors=[col],
-                linewidths=2.0,
+                linewidths=1.8,
             )
             segs = [s for s in (cs.allsegs[0] if getattr(cs, "allsegs", None) else []) if len(s) > 0]
             if segs:
@@ -861,20 +866,20 @@ def save_v9_flattened_sheets_figure(
                     float(mid_pt[1]),
                     f"k={k}",
                     color="white",
-                    fontsize=8.5,
+                    fontsize=7.5,
                     fontweight="bold",
                     ha="center",
                     va="center",
-                    path_effects=[pe.withStroke(linewidth=2.2, foreground="black")],
-                    bbox=dict(boxstyle="round,pad=0.12", facecolor=col, edgecolor="black", alpha=0.88, lw=0.6),
+                    path_effects=[pe.withStroke(linewidth=2.0, foreground="black")],
+                    bbox=dict(boxstyle="round,pad=0.10", facecolor=col, edgecolor="black", alpha=0.88, lw=0.5),
                 )
         except ValueError:
             pass
-    ax0.set_title(f"Reference CT (Z={z_sl}) + raw phi=k (no snap)", fontsize=9.5)
+    ax0.set_title(f"Ref CT (Z={z_sl}) + all {len(rendered)} raw phi=k", fontsize=9.5)
     ax0.axis("off")
 
-    # Panels 1..7: Flattened 2D raw-CT textured papyrus sheets
-    for slot in range(1, 8):
+    # Panels 1..N: Flattened 2D raw-CT textured papyrus sheets for EVERY wrap k
+    for slot in range(1, len(axes_flat)):
         ax = axes_flat[slot]
         if slot - 1 >= len(rendered):
             ax.axis("off")
@@ -882,26 +887,23 @@ def save_v9_flattened_sheets_figure(
         k, res = rendered[slot - 1]
         col = colors_k[slot - 1]
         img = res["image"]
-        # Use a dark background for NaN (where sheet exited cube) so sheet shape is clear
-        cmap_gray = plt.get_cmap("gray").copy()
-        cmap_gray.set_bad(color=(0.08, 0.08, 0.14))
         ax.imshow(img, cmap=cmap_gray, vmin=vmin, vmax=vmax, aspect="equal")
         bm_str = f" | bp={res['band_mean']:.2f}" if math.isfinite(res["band_mean"]) else ""
         ax.set_title(
-            f"Wrap k={k} ({res['n_rows']}x{res['n_cols']} vx, ax={ax_names[res['slice_axis']]}){bm_str}",
-            fontsize=9.5,
+            f"Wrap k={k} ({res['n_rows']}x{res['n_cols']}, ax={ax_names[res['slice_axis']]}){bm_str}",
+            fontsize=9.0,
             color="black",
-            bbox=dict(boxstyle="round,pad=0.18", facecolor=col, edgecolor="black", alpha=0.30, lw=0.7),
+            bbox=dict(boxstyle="round,pad=0.16", facecolor=col, edgecolor="black", alpha=0.30, lw=0.7),
         )
         ax.set_xticks([])
         ax.set_yticks([])
 
     fig.suptitle(
-        f"{title} | {len(rendered)} raw phi=k flattened CT sheets (ZERO ridge snapping)",
+        f"{title} | ALL {len(rendered)} raw phi=k flattened CT sheets (ZERO ridge snapping)",
         fontsize=12,
     )
     fig.tight_layout()
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_p, dpi=135)
+    fig.savefig(out_p, dpi=130)
     plt.close(fig)
     return len(rendered)
