@@ -74,6 +74,7 @@ Json residuals(const WindingMap& map, const FiberCacheView& v, const vc::geometr
     std::vector<std::array<std::vector<uint64_t>, 2>> parts(workers);
     for (auto& p : parts) for (auto& h : p) h.assign(bins, 0);
     std::vector<std::array<uint64_t, 2>> outside(workers, {0, 0});
+    std::vector<std::array<double, 2>> sums(workers, {0., 0.}), most(workers, {0., 0.});
     std::atomic<int64_t> next{0};
     vc::objects::parallelFor(workers, workers, [&](std::size_t w) {
         for (int64_t b; (b = next++) < v.blockCount;)
@@ -87,6 +88,8 @@ Json residuals(const WindingMap& map, const FiberCacheView& v, const vc::geometr
                     if (!map.canonical(point->x, q)) { ++outside[w][std::size_t(vertical)]; continue; }
                     const double r = std::abs(map.residual(point->x, point->winding, point->phase));
                     ++parts[w][std::size_t(vertical)][std::min(bins - 1, std::size_t(r * 100.))];
+                    sums[w][std::size_t(vertical)] += r;
+                    most[w][std::size_t(vertical)] = std::max(most[w][std::size_t(vertical)], r);
                 }
             }
     });
@@ -94,7 +97,10 @@ Json residuals(const WindingMap& map, const FiberCacheView& v, const vc::geometr
     for (int f = 0; f < 2; ++f) {
         std::vector<uint64_t> h(bins, 0);
         uint64_t total = 0, beyond = 0, within = 0;
+        double sum = 0, largest = 0;
         for (std::size_t w = 0; w < workers; ++w) {
+            sum += sums[w][std::size_t(f)];
+            largest = std::max(largest, most[w][std::size_t(f)]);
             for (std::size_t k = 0; k < bins; ++k) h[k] += parts[w][std::size_t(f)][k];
             beyond += outside[w][std::size_t(f)];
         }
@@ -105,7 +111,8 @@ Json residuals(const WindingMap& map, const FiberCacheView& v, const vc::geometr
             for (std::size_t k = 0; k < bins; ++k) if ((seen += h[k]) >= uint64_t(fraction * double(total))) return double(k) / 100.;
             return 20.;
         };
-        out[f ? "v_lifted" : "h"] = {{"points", total}, {"outside_lattice", beyond}, {"p50", at(.5)}, {"p90", at(.9)}, {"p99", at(.99)},
+        out[f ? "v_lifted" : "h"] = {{"points", total}, {"outside_lattice", beyond}, {"mean", total ? sum / double(total) : 0.},
+                                     {"p50", at(.5)}, {"p90", at(.9)}, {"p99", at(.99)}, {"max", largest},
                                      {"within_half_winding", total ? double(within) / double(total) : 0.}};
     }
     return out;
