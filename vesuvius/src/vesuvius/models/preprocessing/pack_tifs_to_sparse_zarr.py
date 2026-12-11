@@ -10,7 +10,7 @@ for efficient multi-scale viewing/processing.
 Supports both 2D (HxW) and 3D (DxHxW) TIF files.
 
 Example usage:
-    python -m vesuvius.scripts.pack_tifs_to_sparse_zarr \
+    python -m vesuvius.models.preprocessing.pack_tifs_to_sparse_zarr \
         --source /path/to/tif_dataset \
         --output /path/to/output \
         --gap 64 \
