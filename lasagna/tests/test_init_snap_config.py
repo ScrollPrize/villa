@@ -19,7 +19,9 @@ check. The tests below follow the path `fit.py` takes, including argparse's
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -208,6 +210,54 @@ class InitSnapModelInitOverrideTest(unittest.TestCase):
 	def test_layered_json_source_override_with_cli_shell_dir_crop_still_fails(self) -> None:
 		override = self._write_named_cfg("override.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
 		argv = [str(CONFIG), str(override), "--init-mode", "shell-dir-crop"]
+		self.assertIn(self.INIT_MODE_ERROR, self._main_error(argv))
+
+	def _main_output(self, argv: list[str]) -> tuple[str, str]:
+		# `fit.main` prints the parsed model config before it reads the volume, so
+		# the init mode a run would use shows up in the captured output.
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			msg = self._main_error(argv)
+		return msg, out.getvalue()
+
+	def test_cli_seed_override_keeps_the_configured_shell_mode(self) -> None:
+		init_json = Path(ROOT) / "configs" / "init.json"
+		override = self._write_named_cfg("override.json", {"model-init": "ext"})
+		argv = [str(init_json), str(CONFIG), str(override), "--model-init", "seed"]
+		msg, out = self._main_output(argv)
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn(".lasagna.json", msg)
+		self.assertIn("init_mode='shell-dir-crop'", out)
+		self.assertNotIn("init_mode='cylinder_seed'", out)
+
+	def test_cli_ext_override_still_drops_the_default_over_layered_json(self) -> None:
+		override = self._write_named_cfg("override.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
+		argv = [str(CONFIG), str(override), "--model-init", "ext"]
+		msg, out = self._main_output(argv)
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn("init_mode='cylinder_seed'", out)
+
+	def test_later_json_seed_after_a_source_override_keeps_the_shell_mode(self) -> None:
+		source = self._write_named_cfg("source.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
+		back = self._write_named_cfg("back.json", {"model-init": "seed"})
+		msg, out = self._main_output([str(CONFIG), str(source), str(back)])
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn("init_mode='shell-dir-crop'", out)
+
+	def test_repeating_a_source_keeps_an_explicit_shell_mode_pairing_invalid(self) -> None:
+		paired = self._write_named_cfg(
+			"paired.json",
+			{"model-init": "ext", "init-mode": "shell-dir-crop", "tifxyz-init": "surf_tifxyz"},
+		)
+		repeat = self._write_named_cfg("repeat.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
+		self.assertIn(self.INIT_MODE_ERROR, self._main_error([str(CONFIG), str(paired), str(repeat)]))
+
+	def test_explicit_shell_mode_pairing_with_cli_source_override_still_fails(self) -> None:
+		paired = self._write_named_cfg(
+			"paired.json",
+			{"model-init": "ext", "init-mode": "shell-dir-crop", "tifxyz-init": "surf_tifxyz"},
+		)
+		argv = [str(CONFIG), str(paired), "--model-init", "ext"]
 		self.assertIn(self.INIT_MODE_ERROR, self._main_error(argv))
 
 
