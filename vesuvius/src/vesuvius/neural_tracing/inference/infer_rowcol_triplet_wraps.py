@@ -27,6 +27,7 @@ from vesuvius.neural_tracing.inference.displacement_tta import (
     TTA_TRANSFORM_MODES,
 )
 from vesuvius.neural_tracing.inference.displacement_helpers import (
+    fall_back_to_cpu_unless_one_crop_fits,
     is_auto_displacement_scale,
     load_model,
     predict_displacement,
@@ -593,8 +594,9 @@ def parse_args(argv=None):
     parser.add_argument(
         "--device",
         type=str,
-        default=(
-            "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+        default=None,
+        help=(
+            "Default: cuda, else mps if one crop runs in the GPU's memory (checked before the first batch), else cpu."
         ),
     )
     parser.add_argument("--volume-scale", type=int, default=0)
@@ -725,6 +727,11 @@ def parse_args(argv=None):
     parser.add_argument("--verbose", action="store_true")
 
     args = parser.parse_args(argv)
+    # An automatic MPS choice is checked against one crop after the model loads and falls back to the CPU if it does
+    # not fit (fall_back_to_cpu_unless_one_crop_fits); an explicit --device is used as given.
+    args.device_auto = args.device is None
+    if args.device_auto:
+        args.device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     if args.batch_size < 1:
         parser.error("--batch-size must be >= 1")
     if args.crop_input_workers < 1:
@@ -2648,6 +2655,7 @@ def run(args):
     model_state = load_model(args)
     model_config = model_state["model_config"]
     crop_size = _resolve_crop_size(args, model_config)
+    model_state = fall_back_to_cpu_unless_one_crop_fits(args, model_state, crop_size)
     tifxyz_step_size, tifxyz_voxel_size_um, stored_scale_rc = resolve_tifxyz_params(
         args,
         model_config,

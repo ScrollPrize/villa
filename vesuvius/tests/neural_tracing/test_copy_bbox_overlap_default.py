@@ -72,7 +72,14 @@ def test_copy_device_default_prefers_cuda_then_mps(cuda, mps, expected):
 
 
 def test_copy_explicit_device_wins_over_default():
-    assert _run_production_parser(["--device", "cpu"], torch=_fake_torch(mps=True)).device == "cpu"
+    args = _run_production_parser(["--device", "cpu"], torch=_fake_torch(mps=True))
+    assert args.device == "cpu" and args.device_auto is False
+
+
+def test_copy_omitted_device_is_marked_automatic():
+    # Only an automatic MPS choice is checked against one crop and may fall back to the CPU.
+    assert _run_production_parser([], torch=_fake_torch(mps=True)).device_auto is True
+    assert _run_production_parser(["--device", "mps"], torch=_fake_torch(mps=True)).device_auto is False
 
 
 def test_copy_bbox_overlap_default_is_half():

@@ -252,6 +252,51 @@ def load_model(args):
     }
 
 
+def fall_back_to_cpu_unless_one_crop_fits(args, model_state, crop_size):
+    """Keep an automatic MPS choice only if one ``crop_size`` forward runs there; otherwise reload on the CPU.
+
+    ``args.device_auto`` is set when ``--device`` was omitted (the CLI and VC3D's Copy preset). The check runs one
+    zero sample through the loaded model before any batch: activation memory depends on the shape only, and the eager
+    MPS path never runs more samples at once than fit under the map limit measured here (it records that measurement,
+    so the first batch skips its own). An explicit ``--device`` is never changed.
+    """
+    if not getattr(args, "device_auto", False) or not str(args.device).startswith("mps"):
+        return model_state
+    model = model_state["model"]
+    shape = (int(model_state["expected_in_channels"]), *(int(v) for v in crop_size))
+    reason = None
+    try:
+        with torch.inference_mode():
+            probe = torch.zeros((1, *shape), device=args.device)
+            if model_state.get("compiled", False):
+                model(probe)
+                widest = None
+            else:
+                _, widest = _forward_recording_widest_map(model, probe)
+    except RuntimeError as exc:
+        # torch raises a plain RuntimeError when the MPS allocator passes its watermark.
+        if "MPS backend out of memory" not in str(exc):
+            raise
+        reason = "does not fit in this GPU's memory"
+    else:
+        if widest is not None and widest > MPS_MAX_MAP_ELEMENTS:
+            reason = f"needs a {widest}-element feature map, past the {MPS_MAX_MAP_ELEMENTS} that MPS copies correctly"
+        elif widest is not None:
+            model_state.setdefault("mps_widest_map_per_sample", {})[shape] = widest
+    if reason is None:
+        return model_state
+    probe = model = None
+    model_state.clear()
+    torch.mps.empty_cache()
+    warnings.warn(
+        f"One {list(crop_size)} crop {reason}; running Copy on the CPU. Pass --device mps with a smaller "
+        "--crop-size to use the GPU.",
+        stacklevel=2,
+    )
+    args.device = "cpu"
+    return load_model(args)
+
+
 def load_checkpoint_config(checkpoint_path):
     if checkpoint_path is None:
         raise RuntimeError("checkpoint_path not set; provide a trained rowcol_cond checkpoint.")
