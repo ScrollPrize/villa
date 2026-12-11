@@ -27,14 +27,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     runs = [Path(r) for r in args.runs]
     settings = [argparse.Namespace(**json.loads((r / 'settings.json').read_text())) for r in runs]
-    common = {k: {getattr(s, k) for s in settings} for k in ('labels', 'fibers', 'embedding', 'volume', 'like', 'input')}
+    common = {k: {getattr(s, k) for s in settings} for k in ('labels', 'embedding', 'volume', 'like', 'input')}
     if any(len(v) != 1 for v in common.values()):
         raise SystemExit('the runs differ in labels, embedding, splits or input: ' + json.dumps({k: sorted(map(str, v)) for k, v in common.items()}))
     first = argparse.Namespace(**{**vars(settings[0]), 'sampler_workers': args.sampler_workers,
                                    'reader_threads': args.reader_threads, 'memory_fraction': args.memory_fraction})
     device = torch.device(args.device)
     torch.cuda.set_device(device)
-    crossings = Crossings.load(first.labels, first.fibers)
+    crossings = Crossings.load(first.labels)
     L = crossings.labels
     HEADS, CLASSES = crossings.heads, crossings.classes
     sampler, _, value_scale = open_sampler(first, crossings)
@@ -42,7 +42,7 @@ def main(argv=None):
     _, band = z_band_split(crossings, like['test_band'], like['margin'])
     band = np.flatnonzero(band & crossings.usable())
     labels = np.asarray(L['label'], np.int64)
-    heads = np.array([HEADS.index(h) for h in L['head']], np.int64)
+    heads = np.asarray(L['head'], np.int64)
     loss_fn = [nn.CrossEntropyLoss() for _ in HEADS]
     print(json.dumps(dict(band=like['test_band'], crossings=len(band),
                           **{h: int((heads[band] == k).sum()) for k, h in enumerate(HEADS)})), flush=True)

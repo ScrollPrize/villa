@@ -124,7 +124,7 @@ def _worker(rank, args, splits, counters):
     device = torch.device(args.devices[rank])
     torch.cuda.set_device(device)
     torch.set_num_threads(1)
-    crossings = Crossings.load(args.labels, args.fibers)
+    crossings = Crossings.load(args.labels)
     loaded = load_backbone_from_checkpoint(args.checkpoint, device=device)
     if loaded.normalization_scheme != 'robust' or loaded.input_channels != 1:
         raise ValueError('Expected a one-channel backbone with robust normalization')
@@ -143,8 +143,7 @@ def _worker(rank, args, splits, counters):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--labels', required=True)
-    parser.add_argument('--fibers', required=True)
+    parser.add_argument('--labels', required=True, help='crossing set (fiber_winding_labels output directory)')
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--volume', required=True, help='OME-Zarr group of the scan the fibers live in')
     parser.add_argument('--cache-dir', required=True)
@@ -167,7 +166,7 @@ def main(argv=None):
     earlier = {}
     if args.extend:
         before = json.loads((Path(args.extend) / 'settings.json').read_text())
-        same = ('labels', 'fibers', 'checkpoint', 'volume', 'level', 'size', 'test_band', 'margin', 'sigma_tokens')
+        same = ('labels', 'checkpoint', 'volume', 'level', 'size', 'test_band', 'margin', 'sigma_tokens')
         if any(before[key] != getattr(args, key) for key in same):
             raise ValueError('--extend needs a run with the same crossings, backbone and crops')
         for name in ('train', 'test'):
@@ -175,19 +174,19 @@ def main(argv=None):
             if tuple(data['pools']) != POOLS:
                 raise ValueError('--extend needs a run with the same pools')
             earlier[name] = (data['index'], data['features'])
-    crossings = Crossings.load(args.labels, args.fibers)
+    crossings = Crossings.load(args.labels)
     train, test = z_band_split(crossings, args.test_band, args.margin)
     usable = crossings.usable()
     labels, heads = crossings.labels['label'], crossings.labels['head']
     if earlier:
         chosen = dict(train=balanced(np.flatnonzero(train & usable), labels, heads, args.train_per_class, args.seed,
-                                     crossings.heads, len(crossings.classes), keep=earlier['train'][0]),
+                                     len(crossings.heads), len(crossings.classes), keep=earlier['train'][0]),
                       test=earlier['test'][0])
     else:
         chosen = dict(train=balanced(np.flatnonzero(train & usable), labels, heads, args.train_per_class, args.seed,
-                                     crossings.heads, len(crossings.classes)),
+                                     len(crossings.heads), len(crossings.classes)),
                       test=balanced(np.flatnonzero(test & usable), labels, heads, args.test_per_class, args.seed,
-                                    crossings.heads, len(crossings.classes)))
+                                    len(crossings.heads), len(crossings.classes)))
     # What the devices compute: the chosen crossings an extended run does not have yet.
     splits = {name: np.setdiff1d(indices, earlier[name][0]) if earlier else indices
               for name, indices in chosen.items()}

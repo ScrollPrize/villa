@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from dinovol_2.winding.crossings import Crossings
 from dinovol_2.winding.score_stream import write_band_score
 from dinovol_2.winding.train import split, trained_heads
 
@@ -28,11 +29,11 @@ def main(argv=None):
         used, models = trained_heads(saved, device)
         if not set(used) <= set(pools):
             raise SystemExit(f'{run}: its pools are not all in {args.band}')
-        labels = np.load(saved['settings']['labels'])
-        x, y, h, _ = split(args.band, labels['label'], labels['head'], used)
+        crossings = Crossings.load(json.loads((Path(args.band).parent / 'settings.json').read_text())['labels'])
+        x, y, h, _ = split(args.band, crossings.labels['label'], crossings.labels['head'], used)
         confusions = {}
         for head, model in models.items():
-            at = h == head
+            at = h == crossings.heads.index(head)
             xs, ys = torch.from_numpy(x[at]).to(device), y[at]
             with torch.no_grad():
                 pred = torch.cat([model(xs[i:i + 65536].float()).argmax(1) for i in range(0, len(xs), 65536)]).cpu().numpy()

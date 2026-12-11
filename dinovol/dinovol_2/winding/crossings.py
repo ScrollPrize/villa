@@ -1,11 +1,12 @@
 """Perpendicular crossings as the winding classifier sees them.
 
-Input: the label and fiber files `fiber_winding_labels` writes (villa
-``vesuvius.neural_tracing.fiber_trace_3d.fiber_winding_labels``): per crossing
-the inner and outer fiber, their anchors and arc positions, the head and the
-class the solve put it in; the file names its heads and classes (perpendicular:
-``hv``/``vh`` with direct, one over, farther; parallel: ``h``/``v`` with same,
-one over, farther).
+Input: a crossing set `fiber_winding_labels` writes (villa
+``vesuvius.neural_tracing.fiber_trace_3d.fiber_winding_labels``, a directory of
+memory-mapped ``.npy`` columns): per crossing the inner and outer fiber
+(positions in its fiber table), their anchors and arc positions, the head
+(index into its heads) and the class the solve put it in; its ``meta.json``
+names the heads and classes (perpendicular: ``hv``/``vh`` with direct, one
+over, farther; parallel: ``h``/``v`` with same, one over, farther).
 
 Canonical frame of one crossing, in level-0 voxels (XYZ):
 
@@ -32,35 +33,31 @@ MIN_ANCHOR_DISTANCE = 5.0
 class Crossings:
     labels: dict
     fibers: dict
+    meta: dict
 
     @classmethod
-    def load(cls, labels_path, fibers_path):
-        labels = dict(np.load(labels_path))
-        fibers = dict(np.load(fibers_path))
-        if 'heads' not in labels or 'classes' not in labels:
-            raise ValueError('A label file names its heads and classes')
-        return cls(labels, fibers)
+    def load(cls, path):
+        from vesuvius.neural_tracing.fiber_trace_3d.fiber_winding_labels import read_crossings
+        return cls(*read_crossings(path))
 
     @property
     def heads(self):
-        return tuple(str(h) for h in self.labels['heads'])
+        return tuple(self.meta['heads'])
 
     @property
     def classes(self):
-        return tuple(str(c) for c in self.labels['classes'])
+        return tuple(self.meta['classes'])
 
     def __len__(self):
-        return len(self.labels['inner'])
+        return len(self.labels['row'])
 
     def usable(self):
         d = np.linalg.norm(self.labels['anchor_outer'] - self.labels['anchor_inner'], axis=1)
         return d >= MIN_ANCHOR_DISTANCE
 
     def polyline(self, fiber):
-        at = np.searchsorted(self.fibers['ids'], fiber)
-        if at >= len(self.fibers['ids']) or self.fibers['ids'][at] != fiber:
-            raise KeyError(f'No geometry for fiber {fiber}')
-        lo, hi = self.fibers['offset'][at], self.fibers['offset'][at + 1]
+        """Points and arc lengths of fiber `fiber` (a position in the fiber table)."""
+        lo, hi = self.fibers['offset'][fiber], self.fibers['offset'][fiber + 1]
         return self.fibers['xyz'][lo:hi].astype(np.float64), self.fibers['arc'][lo:hi].astype(np.float64)
 
     def frame(self, k, tangent_reach=16.0):
@@ -146,7 +143,7 @@ def z_band_split(crossings, band, margin):
     return train, test
 
 
-def balanced(indices, labels, heads, per_class, seed, head_names, classes, keep=()):
+def balanced(indices, labels, heads, per_class, seed, head_count, classes, keep=()):
     """Up to `per_class` crossings of each (head, class), drawn reproducibly from `indices`.
 
     The crossings of `keep` (a subset of `indices`) stay chosen; only the rest of each
@@ -157,7 +154,7 @@ def balanced(indices, labels, heads, per_class, seed, head_names, classes, keep=
     if not np.isin(keep, indices).all():
         raise ValueError('Kept crossings must lie in the eligible set')
     picked = []
-    for head in head_names:
+    for head in range(head_count):
         for k in range(classes):
             group = (heads[indices] == head) & (labels[indices] == k)
             kept = keep[(heads[keep] == head) & (labels[keep] == k)]
