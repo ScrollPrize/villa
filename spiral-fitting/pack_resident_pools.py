@@ -93,6 +93,14 @@ def _chunk_path(array_dir: Path, key: tuple[int, int, int], separator: str) -> P
     return array_dir / f'{key[0]}.{key[1]}.{key[2]}'
 
 
+def _undecodable(path: Path, size: int, exc: Exception) -> RuntimeError:
+    # The codec's own error names no file, so one bad chunk among thousands
+    # (typically a download cut short) cannot be found from it.
+    return RuntimeError(
+        f'{path}: cannot decode this {size}-byte chunk ({exc}); '
+        'it is probably truncated or corrupt, delete it and fetch it again')
+
+
 def _make_chunk_reader(compressor: dict | None, chunk_voxels: int):
     if compressor is None:
         def read(path: Path) -> np.ndarray:
@@ -107,8 +115,12 @@ def _make_chunk_reader(compressor: dict | None, chunk_voxels: int):
 
         def read(path: Path) -> np.ndarray:
             with open(path, 'rb') as f:
+                raw = f.read()
+            try:
                 decoded = delta3d.decompress_with_magic(
-                    f.read(), chunk_voxels, b'VCZ1')
+                    raw, chunk_voxels, b'VCZ1')
+            except Exception as exc:
+                raise _undecodable(path, len(raw), exc) from exc
             decoded = np.frombuffer(decoded, dtype=np.uint8)
             if decoded.size != chunk_voxels:
                 raise ValueError(
@@ -123,7 +135,11 @@ def _make_chunk_reader(compressor: dict | None, chunk_voxels: int):
 
     def read(path: Path) -> np.ndarray:
         with open(path, 'rb') as f:
-            decoded = codec.decode(f.read())
+            raw = f.read()
+        try:
+            decoded = codec.decode(raw)
+        except Exception as exc:
+            raise _undecodable(path, len(raw), exc) from exc
         decoded = np.frombuffer(decoded, dtype=np.uint8)
         if decoded.size != chunk_voxels:
             raise ValueError(f'{path}: decoded chunk has {decoded.size} bytes, expected {chunk_voxels}')
