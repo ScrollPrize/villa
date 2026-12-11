@@ -467,3 +467,38 @@ CSV additionally records read/put counts, skipped oversized admissions, admitted
 `bench_source_io stage SOURCE_ROOT NEW_LOCAL_ROOT` copies a bounded subset of existing Blosc chunks with layout `[7,64,64,64]` uint8 into a new directory, preserving chunk keys and recording `subset.txt`. The fixture selects up to 128 nontrivial compressed files from each of six Z slices (10, 50, 100, 150, 200, 250); selection and copy times and encoded bytes are reported separately. It never edits the source and retains the local subset for matched repeat runs; remove that explicit cache directory when no longer needed. The copy is not a durable-export benchmark.
 
 Run `bench_source_io ROOT LOCAL_ROOT/subset.txt WORKERS metadata` or replace `metadata` with `decode`. Use the same manifest against the original and staged roots. Metadata mode opens, stats and closes files; decode mode additionally uses the shared channel-selective decoder for channels 4/5/6, retaining its normal coalesced reads and reusable contexts. Results contain three 0.7-second measured windows, throughput mean/median/min/max, encoded read bytes and Linux per-thread user/system CPU time. A separate 0.2-second untimed window precedes the measurements. Threads are recreated between windows, so this is a bounded filesystem/decode contention probe, not a substitute for sustained end-to-end extraction timings. Inputs must remain immutable. Do not interpret warm-page-cache bytes read as physical storage bandwidth.
+
+## Incremental CT summaries
+
+After publishing an immutable surface snapshot, a writer can pass its successful
+copy/clone keys and newly written pixel arrays to `CTSummaryCache.summarize`.
+The cache retains one generation. An unrecognized parent causes chunks to be
+read from the current snapshot. The caller must establish byte identity for
+inherited chunks. Do not use this cache with mutable output directories or
+with lineage inferred from file names alone.
+
+The summary returns the all-depth validity mask, the exact histogram for the
+center 31 planes over valid pixels, and the selected CT depth planes. It does
+not require a change to the surface format or native sampler.
+
+With the package installed, install `numcodecs` and replay ordered
+`layers.zarr/0` outputs from an initial render and subsequent edits:
+
+```sh
+python benchmarks/bench_ct_summary.py \
+  path/to/initial/layers.zarr/0 path/to/edited/layers.zarr/0 \
+  path/to/second-edit/layers.zarr/0
+```
+
+The benchmark checks exact validity, histogram and selected-depth parity at
+each generation. It establishes lineage from encoded byte equality outside the
+timed region. The reported times and reads cover the summary stage only.
+
+| PHerc0841 public mesh | Ordinary reads across two warm edits | Reused path | Summary parity |
+| --- | ---: | ---: | --- |
+| 20260220213127 (w00) | 32 | 6 | Exact |
+| 20260220214732 (auto-grown) | 32 | 6 | Exact |
+
+These replays used retained 33-layer, 512×512 snapshots from volume
+`20250821151531-9.366um-1.2m-113keV-masked.zarr`, with 128×128 spatial
+chunks and selected depths −15, 0 and +15.
