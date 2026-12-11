@@ -133,6 +133,26 @@ def _distributed_context_from_env(env=None):
     return _DistributedContext(world_size=world_size, rank=rank, local_rank=local_rank)
 
 
+def _default_device():
+    """cuda when available, else Apple's mps, else cpu."""
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def _autocast_device_type(device):
+    """The device_type torch.autocast needs for tensors on *device*.
+
+    Autocast only changes ops on its own device type, so "cpu" for tensors on
+    mps would silently run the whole forward in fp32.
+    """
+    device_type = torch.device(str(device)).type
+    return device_type if device_type in ("cuda", "mps", "cpu", "xpu") else "cpu"
+
+
 def _distributed_device_for_args(args_device, context):
     requested = str(args_device)
     if context.is_distributed and requested.startswith("cuda"):
@@ -835,8 +855,7 @@ def _tta_variants():
 
 def _run_model_once(model, inputs, amp_enabled, amp_dtype):
     if amp_enabled:
-        autocast_device = "cuda" if str(DEVICE).startswith("cuda") else "cpu"
-        with torch.autocast(device_type=autocast_device, dtype=amp_dtype):
+        with torch.autocast(device_type=_autocast_device_type(inputs.device), dtype=amp_dtype):
             outputs = model(inputs)
     else:
         outputs = model(inputs)
@@ -2786,7 +2805,11 @@ def _parse_args(argv=None):
         help="Physical voxel size written to output tifxyz metadata. Defaults to first '<N>um' in volume path.",
     )
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="Torch device. Defaults to cuda when available, else mps, else cpu.",
+    )
     parser.add_argument(
         "--distributed-backend",
         default="auto",
@@ -2832,6 +2855,8 @@ def _apply_runtime_config(args, resolved_volume_path, resolved_volume_scale, tif
 
 
 def run_from_args(args):
+    if getattr(args, "device", None) is None:
+        args.device = _default_device()
     distributed_context = None
     try:
         distributed_context = _initialize_distributed(args)
