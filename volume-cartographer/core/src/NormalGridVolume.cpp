@@ -1205,7 +1205,12 @@
                     uint64_t total = hits + misses;
                     double hit_rate = (total == 0) ? 0.0 : (static_cast<double>(hits) / total) * 100.0;
                     if (hit_rate < 99.0)
-                        std::cout << "[GridStore Cache] Hitrate Warning Triggered: Hits: " << hits << ", Misses: " << misses << ", Total: " << total << ", Hit Rate: " << std::fixed << std::setprecision(2) << hit_rate << "%" << std::endl;
+                        std::cout << "[GridStore Cache] Hitrate Warning Triggered: Hits: " << hits << ", Misses: " << misses << ", Total: " << total << ", Hit Rate: " << std::fixed << std::setprecision(2) << hit_rate << "%"
+                                  // Name the remedy: at the default budget a trace beyond about 1 cm^2 reloads each
+                                  // slice many times (see kDefaultCacheBytes), and nothing else says which knob to turn.
+                                  << " (cache " << (cache_bytes >> 20) << " MiB in " << grid_cache.size() << " slices, budget "
+                                  << (byte_budget ? std::to_string(max_cache_bytes >> 20) + " MiB" : std::to_string(max_cache_entries) + " entries")
+                                  << "; evicted slices are reloaded from disk, raise VC_GRID_CACHE_BYTES=<bytes> to keep them)" << std::endl;
                     last_stat_time = now;
                 }
             }
