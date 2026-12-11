@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -43,6 +44,33 @@ class VolumeInfo:
     has_labels: bool = True
 
 
+_NNUNET_CHANNEL_RE = re.compile(r'^(?P<base>.+)_(?P<channel>\d{4})$')
+_VESUVIUS_COORDS_RE = re.compile(r'^(.+?)_z(\d+)_y(\d+)_x(\d+)$')
+
+
+def _parse_sample_filename_coords(filename: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Parse '{segment}_z{z}_y{y}_x{x}[_{channel}][.ome].tif' without native I/O imports."""
+    if not filename:
+        return None
+    stem = Path(filename).stem
+    if stem.lower().endswith('.ome'):
+        stem = stem[:-4]
+    ch_match = _NNUNET_CHANNEL_RE.match(stem)
+    base_stem = ch_match.group('base') if ch_match else stem
+    match = _VESUVIUS_COORDS_RE.match(base_stem)
+    if not match:
+        return None
+    parsed: Dict[str, Any] = {
+        'segment': match.group(1),
+        'z': int(match.group(2)),
+        'y': int(match.group(3)),
+        'x': int(match.group(4)),
+    }
+    if ch_match:
+        parsed['channel'] = ch_match.group('channel')
+    return parsed
+
+
 @dataclass
 class PatchInfo:
     """Describes a single extractable patch."""
@@ -53,6 +81,14 @@ class PatchInfo:
     is_unlabeled_fg: bool = False
     # For packed sparse zarr: boundary beyond which data belongs to neighbor
     safe_boundary: Optional[Tuple[int, ...]] = None
+    # Source identity fields for leakage-free external validation
+    source_frame_id: Optional[str] = None
+    source_bounds: Optional[Tuple[Tuple[float, ...], Tuple[float, ...]]] = None
+    source_filename: Optional[str] = None
+    sample_offset: Optional[Tuple[int, ...]] = None
+    source_scale: Optional[Tuple[float, ...]] = None
+    raw_level: Optional[int] = None
+    is_packed: bool = False
 
 
 class ZarrDataset(Dataset):
@@ -133,6 +169,7 @@ class ZarrDataset(Dataset):
         self._volumes: List[VolumeInfo] = []
         self._patches: List[PatchInfo] = []
         self._n_labeled_fg: int = 0
+        self._is_packed_mapping: bool = False
         self._n_unlabeled_fg: int = 0
 
         # Normalization (initialized after loading volumes)
@@ -518,6 +555,10 @@ class ZarrDataset(Dataset):
             return
 
         logger.info(f"Loading patches from mapping file: {len(samples)} samples")
+        self._is_packed_mapping = True
+        mapping_source = mapping.get('source', {}) if isinstance(mapping.get('source'), dict) else {}
+        mapping_frame_id = mapping_source.get('source_frame_id')
+        mapping_scale = mapping_source.get('source_scale')
 
         # Track unlabeled samples
         unlabeled_sample_count = 0
@@ -527,6 +568,27 @@ class ZarrDataset(Dataset):
             zarr_pos = tuple(sample_info['zarr_position'])
             # Use sample-specific shape if available, otherwise layout shape
             s_shape = tuple(sample_info.get('sample_shape', sample_shape))
+            source_filename = sample_info.get('filename')
+            original_coords = sample_info.get('original_coords')
+            if original_coords is None and source_filename:
+                original_coords = _parse_sample_filename_coords(source_filename)
+
+            sample_frame_id = sample_info.get('source_frame_id') or mapping_frame_id
+            if sample_frame_id is None and isinstance(original_coords, dict):
+                sample_frame_id = original_coords.get('segment')
+
+            sample_scale = sample_info.get('source_scale', mapping_scale)
+            sample_scale_tuple = (
+                tuple(float(v) for v in sample_scale)
+                if isinstance(sample_scale, (list, tuple))
+                else ((float(sample_scale),) * len(self.patch_size) if sample_scale is not None else None)
+            )
+            sample_raw_level = sample_info.get('raw_level', self.ome_zarr_resolution)
+
+            coord_axes = ('y', 'x') if self.is_2d else ('z', 'y', 'x')
+            sample_origin = None
+            if isinstance(original_coords, dict) and all(ax in original_coords for ax in coord_axes):
+                sample_origin = tuple(float(original_coords[ax]) for ax in coord_axes)
 
             # Read pre-computed label validation from preprocessing (if available)
             has_labels = sample_info.get('has_labels', True)
@@ -555,6 +617,32 @@ class ZarrDataset(Dataset):
                 if data_ratio < 0.5:
                     continue
 
+                sample_offset = tuple(int(p - zp) for p, zp in zip(pos, zarr_pos))
+                # Clip patch extent to actual sample data (exclude gap padding)
+                rel_start = tuple(max(0, o) for o in sample_offset)
+                rel_end = tuple(
+                    min(int(s), o + int(ps))
+                    for o, ps, s in zip(sample_offset, self.patch_size, s_shape)
+                )
+                patch_source_bounds = None
+                if sample_info.get('source_bounds') is not None and all(a < b for a, b in zip(rel_start, rel_end)):
+                    sb_lo, sb_hi = sample_info['source_bounds']
+                    # Map sample-voxel rel_start/rel_end proportionally into [sb_lo, sb_hi]
+                    # so both 1:1 voxel bounds and pre-scaled canonical bounds stay accurate.
+                    patch_lo = []
+                    patch_hi = []
+                    for i in range(len(rel_start)):
+                        lo_i, hi_i = float(sb_lo[i]), float(sb_hi[i])
+                        span = (hi_i - lo_i) / float(s_shape[i]) if s_shape[i] else 1.0
+                        patch_lo.append(lo_i + rel_start[i] * span)
+                        patch_hi.append(min(hi_i, lo_i + rel_end[i] * span))
+                    patch_source_bounds = (tuple(patch_lo), tuple(patch_hi))
+                elif sample_origin is not None and all(a < b for a, b in zip(rel_start, rel_end)):
+                    patch_source_bounds = (
+                        tuple(sample_origin[i] + rel_start[i] for i in range(len(sample_origin))),
+                        tuple(sample_origin[i] + rel_end[i] for i in range(len(sample_origin))),
+                    )
+
                 self._patches.append(PatchInfo(
                     volume_index=0,  # Single packed volume
                     volume_name=self._volumes[0].volume_id if self._volumes else 'volume',
@@ -562,6 +650,13 @@ class ZarrDataset(Dataset):
                     patch_size=self.patch_size,
                     is_unlabeled_fg=not has_labels,
                     safe_boundary=safe_boundary,
+                    source_frame_id=sample_frame_id,
+                    source_bounds=patch_source_bounds,
+                    source_filename=source_filename,
+                    sample_offset=sample_offset,
+                    source_scale=sample_scale_tuple,
+                    raw_level=sample_raw_level,
+                    is_packed=True,
                 ))
 
         # Update counts

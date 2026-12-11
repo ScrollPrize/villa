@@ -1,13 +1,412 @@
 """
-Two-stream batch sampler for semi-supervised learning.
+Two-stream batch sampler and split isolation helpers for semi-supervised learning.
 
 This sampler creates batches containing both labeled and unlabeled data,
-following the SSL4MIS implementation pattern.
+following the SSL4MIS implementation pattern, and enforces source-identity
+isolation when an external validation dataset is supplied.
 """
 
+from dataclasses import dataclass, field
 import itertools
+import math
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from torch.utils.data import Sampler
+
+
+VALID_EXTERNAL_VAL_POLICIES = ("strict", "transductive")
+_UNKNOWN_FRAMES = {"", "unknown", "none", "null"}
+
+
+def is_same_data_path(left: Any, right: Any) -> bool:
+    """Compare two dataset data_path values robustly across str/Path/trailing slashes."""
+    if not left or not right:
+        return False
+    left_str = os.path.normpath(os.fspath(left))
+    right_str = os.path.normpath(os.fspath(right))
+    if left_str == right_str:
+        return True
+    try:
+        lp, rp = Path(left_str), Path(right_str)
+        if lp.exists() and rp.exists():
+            return lp.resolve() == rp.resolve()
+    except OSError:
+        pass
+    return False
+
+
+@dataclass(frozen=True)
+class SourceRegion:
+    """Canonical half-open [start, end) spatial region in a named source frame."""
+
+    source_frame_id: str
+    bounds: Tuple[Tuple[float, ...], Tuple[float, ...]]
+    raw_level: int = 0
+    has_explicit_scale: bool = False
+
+
+@dataclass
+class ExternalValidationIsolationReport:
+    """Structured audit record for external-validation overlap filtering."""
+
+    policy: str
+    is_independent_holdout: bool
+    kept_labeled_indices: List[int]
+    kept_unlabeled_indices: List[int]
+    excluded_labeled_indices: List[int] = field(default_factory=list)
+    excluded_unlabeled_indices: List[int] = field(default_factory=list)
+    transductive_unlabeled_overlap_indices: List[int] = field(default_factory=list)
+    validation_region_count: int = 0
+    checked_source_identity: bool = True
+
+
+def _to_float_tuple(values: Sequence[Any], label: str) -> Tuple[float, ...]:
+    if values is None or isinstance(values, (str, bytes)):
+        raise ValueError(f"Invalid {label}: expected numeric sequence, got {values!r}.")
+    out = tuple(float(v) for v in values)
+    if len(out) not in (2, 3) or any(not math.isfinite(v) for v in out):
+        raise ValueError(f"Invalid {label}: expected 2 or 3 finite numbers, got {out!r}.")
+    return out
+
+
+def _normalize_scale(scale: Any, ndim: int) -> Tuple[float, ...]:
+    if scale is None:
+        return (1.0,) * ndim
+    if isinstance(scale, (int, float)):
+        val = float(scale)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Invalid scalar source_scale: {scale!r}.")
+        return (val,) * ndim
+    out = _to_float_tuple(scale, "source_scale")
+    if len(out) != ndim or any(v <= 0.0 for v in out):
+        raise ValueError(f"Invalid source_scale {out!r} for {ndim}D bounds.")
+    return out
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def normalize_source_bounds(
+    start: Sequence[Any],
+    end: Sequence[Any],
+    scale: Any = None,
+) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """Normalize half-open [start, end) coordinates to a canonical float tuple pair."""
+    lo = _to_float_tuple(start, "source_bounds start")
+    hi = _to_float_tuple(end, "source_bounds end")
+    if len(lo) != len(hi):
+        raise ValueError(f"Mismatched bound dimensions: {len(lo)} vs {len(hi)}.")
+    scales = _normalize_scale(scale, len(lo))
+    norm_lo = tuple(a * s for a, s in zip(lo, scales))
+    norm_hi = tuple(b * s for b, s in zip(hi, scales))
+    if any(a >= b for a, b in zip(norm_lo, norm_hi)):
+        raise ValueError(
+            f"Half-open source bounds must have positive extent: start={norm_lo}, end={norm_hi}."
+        )
+    return (norm_lo, norm_hi)
+
+
+def regions_overlap(left: SourceRegion, right: SourceRegion) -> bool:
+    """Return True iff two source regions share a frame and have positive-volume intersection."""
+    if left.source_frame_id != right.source_frame_id:
+        return False
+    l_lo, l_hi = left.bounds
+    r_lo, r_hi = right.bounds
+    if len(l_lo) != len(r_lo):
+        raise ValueError(
+            f"Cannot compare {len(l_lo)}D and {len(r_lo)}D source regions in frame "
+            f"'{left.source_frame_id}'."
+        )
+    return all(max(a, c) < min(b, d) for a, b, c, d in zip(l_lo, l_hi, r_lo, r_hi))
+
+
+def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion:
+    """Resolve a patch's canonical SourceRegion or raise ValueError if unresolved.
+
+    Packed sparse-zarr exports must carry explicit source_frame_id and source_bounds
+    (or source_origin + actual extent); packed volume_name/position are never used
+    as source identity.
+    """
+    is_packed = bool(_get_field(patch, "is_packed", False)) or bool(
+        getattr(dataset, "_is_packed_mapping", False)
+    )
+    raw_level_val = _get_field(patch, "raw_level", None)
+    if raw_level_val is None and dataset is not None:
+        raw_level_val = getattr(dataset, "ome_zarr_resolution", None)
+    raw_level = int(raw_level_val) if raw_level_val is not None else 0
+    source_scale = _get_field(patch, "source_scale", None)
+    has_explicit_scale = source_scale is not None
+
+    if is_packed and raw_level != 0 and not has_explicit_scale:
+        raise ValueError(
+            f"Unresolved scale transform for packed patch at raw_level={raw_level}: explicit "
+            "source_scale is required before source overlap checks."
+        )
+
+    frame_id = _get_field(patch, "source_frame_id", None)
+    bounds = _get_field(patch, "source_bounds", None)
+    origin = _get_field(patch, "source_origin", None)
+    extent = _get_field(patch, "source_shape", None)
+    if extent is None:
+        extent = _get_field(patch, "patch_size", None)
+
+    if frame_id is not None:
+        frame_str = str(frame_id).strip()
+        if frame_str.lower() in _UNKNOWN_FRAMES:
+            raise ValueError(
+                f"Unresolved source_frame_id ({frame_id!r}); cannot guarantee "
+                "external validation independence."
+            )
+        if bounds is not None:
+            if len(bounds) != 2:
+                raise ValueError(f"Expected (start, end) pair for source_bounds, got {bounds!r}.")
+            return SourceRegion(
+                source_frame_id=frame_str,
+                bounds=normalize_source_bounds(bounds[0], bounds[1], scale=source_scale),
+                raw_level=raw_level,
+                has_explicit_scale=has_explicit_scale,
+            )
+        if origin is not None and extent is not None:
+            orig_t = _to_float_tuple(origin, "source_origin")
+            ext_t = _to_float_tuple(extent, "source_shape")
+            if len(orig_t) != len(ext_t):
+                raise ValueError(f"Mismatched origin/shape dims: {len(orig_t)} vs {len(ext_t)}.")
+            end_t = tuple(o + e for o, e in zip(orig_t, ext_t))
+            return SourceRegion(
+                source_frame_id=frame_str,
+                bounds=normalize_source_bounds(orig_t, end_t, scale=source_scale),
+                raw_level=raw_level,
+                has_explicit_scale=has_explicit_scale,
+            )
+        raise ValueError(
+            f"Patch in frame '{frame_str}' is missing source_bounds (and source_origin/extent); "
+            "cannot guarantee external validation independence."
+        )
+
+    if is_packed:
+        raise ValueError(
+            "Packed sparse-zarr patch is missing source_frame_id/source_bounds. "
+            "Packed volume_name and zarr position cannot be used as source identity."
+        )
+
+    # Non-packed direct volume fallback: volume_name + position + patch_size
+    volume_name = _get_field(patch, "volume_name", None)
+    position = _get_field(patch, "position", None)
+    patch_size = _get_field(patch, "patch_size", None)
+    if volume_name is None or str(volume_name).strip().lower() in _UNKNOWN_FRAMES:
+        raise ValueError(
+            "Patch is missing both source_frame_id and valid volume_name; "
+            "cannot guarantee external validation independence."
+        )
+    if position is None or patch_size is None:
+        raise ValueError(
+            f"Patch in volume '{volume_name}' is missing position or patch_size; "
+            "cannot determine source bounds."
+        )
+    pos_t = _to_float_tuple(position, "position")
+    size_t = _to_float_tuple(patch_size, "patch_size")
+    if len(pos_t) != len(size_t):
+        raise ValueError(f"Mismatched position/patch_size dims: {len(pos_t)} vs {len(size_t)}.")
+    end_t = tuple(p + s for p, s in zip(pos_t, size_t))
+    return SourceRegion(
+        source_frame_id=str(volume_name).strip(),
+        bounds=normalize_source_bounds(pos_t, end_t, scale=source_scale),
+        raw_level=raw_level,
+        has_explicit_scale=has_explicit_scale,
+    )
+
+
+def filter_external_val_overlap(
+    train_dataset: Any,
+    val_dataset: Any,
+    labeled_indices: Sequence[int],
+    unlabeled_indices: Sequence[int],
+    *,
+    policy: str = "strict",
+    min_labeled: int = 1,
+    min_unlabeled: int = 0,
+    require_source_identity: bool = False,
+) -> ExternalValidationIsolationReport:
+    """Exclude training patches whose source regions overlap an external validation set.
+
+    Parameters
+    ----------
+    policy : {"strict", "transductive"}
+        - "strict": excludes overlapping patches from both labeled and unlabeled
+          training streams so validation remains an independent holdout.
+        - "transductive": excludes overlapping patches from the labeled stream,
+          retains unlabeled overlap intentionally, and marks
+          ``is_independent_holdout = False``.
+    """
+    if policy not in VALID_EXTERNAL_VAL_POLICIES:
+        raise ValueError(
+            f"Unknown external validation policy {policy!r}; "
+            f"expected one of {VALID_EXTERNAL_VAL_POLICIES}."
+        )
+
+    train_has_patches = hasattr(train_dataset, "valid_patches")
+    val_has_patches = hasattr(val_dataset, "valid_patches")
+
+    if not train_has_patches and not val_has_patches:
+        if require_source_identity:
+            raise ValueError(
+                "External validation source-identity check required, but neither "
+                "train_dataset nor val_dataset exposes valid_patches."
+            )
+        return ExternalValidationIsolationReport(
+            policy=policy,
+            is_independent_holdout=False,
+            kept_labeled_indices=list(labeled_indices),
+            kept_unlabeled_indices=list(unlabeled_indices),
+            checked_source_identity=False,
+        )
+
+    if not train_has_patches or not val_has_patches:
+        raise ValueError(
+            "Both train_dataset and val_dataset must expose valid_patches to "
+            "verify external validation source isolation."
+        )
+
+    train_patches = train_dataset.valid_patches
+    val_patches = val_dataset.valid_patches
+    if not train_patches:
+        raise ValueError("train_dataset.valid_patches is empty; cannot verify external validation isolation.")
+    if not val_patches:
+        raise ValueError("val_dataset.valid_patches is empty; cannot verify external validation isolation.")
+
+    val_regions_by_frame: Dict[str, List[SourceRegion]] = {}
+    for idx, patch in enumerate(val_patches):
+        try:
+            region = extract_patch_source_region(patch, dataset=val_dataset)
+        except ValueError as exc:
+            raise ValueError(
+                f"External validation patch index {idx} has unresolved source identity: {exc}"
+            ) from exc
+        val_regions_by_frame.setdefault(region.source_frame_id, []).append(region)
+
+    # Build fast axis-0 sorted NumPy spatial index per frame: O((N+M) log M)
+    val_index_by_frame: Dict[str, Tuple[np.ndarray, np.ndarray, int, set, bool]] = {}
+    for frame_id, regions in val_regions_by_frame.items():
+        ndim = len(regions[0].bounds[0])
+        if any(len(r.bounds[0]) != ndim for r in regions):
+            raise ValueError(f"Mixed 2D/3D validation regions in frame '{frame_id}'.")
+        unscaled_levels = {r.raw_level for r in regions if not r.has_explicit_scale}
+        has_scaled = any(r.has_explicit_scale for r in regions)
+        if len(unscaled_levels) > 1 or (has_scaled and any(lvl != 0 for lvl in unscaled_levels)):
+            raise ValueError(
+                f"External validation frame '{frame_id}' mixes raw_level values "
+                f"{sorted(unscaled_levels)} without explicit source_scale transforms."
+            )
+        lo_arr = np.asarray([r.bounds[0] for r in regions], dtype=np.float64)
+        hi_arr = np.asarray([r.bounds[1] for r in regions], dtype=np.float64)
+        order = np.argsort(lo_arr[:, 0], kind="mergesort")
+        val_index_by_frame[frame_id] = (
+            lo_arr[order],
+            hi_arr[order],
+            ndim,
+            unscaled_levels,
+            has_scaled,
+        )
+
+    def _overlaps_val(train_idx: int) -> bool:
+        try:
+            region = extract_patch_source_region(train_patches[train_idx], dataset=train_dataset)
+        except ValueError as exc:
+            raise ValueError(
+                f"Training patch index {train_idx} has unresolved source identity: {exc}"
+            ) from exc
+        entry = val_index_by_frame.get(region.source_frame_id)
+        if entry is None:
+            return False
+        val_lo, val_hi, ndim, val_unscaled_levels, val_has_scaled = entry
+        t_lo, t_hi = region.bounds
+        if len(t_lo) != ndim:
+            raise ValueError(
+                f"Cannot compare {len(t_lo)}D and {ndim}D source regions in frame "
+                f"'{region.source_frame_id}'."
+            )
+        if not region.has_explicit_scale:
+            if (val_has_scaled and region.raw_level != 0) or (
+                val_unscaled_levels and region.raw_level not in val_unscaled_levels
+            ):
+                raise ValueError(
+                    f"Training patch index {train_idx} has unresolved source identity: "
+                    f"cross-level comparison in frame '{region.source_frame_id}' "
+                    f"(train raw_level={region.raw_level}, val levels={sorted(val_unscaled_levels)}) "
+                    "requires explicit source_scale."
+                )
+        elif val_unscaled_levels and any(lvl != 0 for lvl in val_unscaled_levels):
+            raise ValueError(
+                f"External validation frame '{region.source_frame_id}' has unscaled "
+                f"raw_level values {sorted(val_unscaled_levels)} compared against scaled train patch."
+            )
+
+        right = int(np.searchsorted(val_lo[:, 0], t_hi[0], side="left"))
+        if right == 0:
+            return False
+        mask = val_hi[:right, 0] > t_lo[0]
+        if not mask.any():
+            return False
+        for d in range(1, ndim):
+            mask &= (val_lo[:right, d] < t_hi[d]) & (val_hi[:right, d] > t_lo[d])
+            if not mask.any():
+                return False
+        return True
+
+    kept_labeled: List[int] = []
+    excluded_labeled: List[int] = []
+    for idx in labeled_indices:
+        if _overlaps_val(idx):
+            excluded_labeled.append(idx)
+        else:
+            kept_labeled.append(idx)
+
+    kept_unlabeled: List[int] = []
+    excluded_unlabeled: List[int] = []
+    transductive_unlabeled_overlap: List[int] = []
+    for idx in unlabeled_indices:
+        if _overlaps_val(idx):
+            if policy == "strict":
+                excluded_unlabeled.append(idx)
+            else:
+                kept_unlabeled.append(idx)
+                transductive_unlabeled_overlap.append(idx)
+        else:
+            kept_unlabeled.append(idx)
+
+    if len(kept_labeled) < min_labeled:
+        raise ValueError(
+            f"External validation source-overlap filtering ({policy}) left too few "
+            f"labeled training patches: remaining={len(kept_labeled)}, "
+            f"required={min_labeled}, excluded_labeled={len(excluded_labeled)}, "
+            f"excluded_unlabeled={len(excluded_unlabeled)}."
+        )
+
+    if len(kept_unlabeled) < min_unlabeled:
+        raise ValueError(
+            f"External validation source-overlap filtering ({policy}) left too few "
+            f"unlabeled training patches: remaining={len(kept_unlabeled)}, "
+            f"required={min_unlabeled}, excluded_labeled={len(excluded_labeled)}, "
+            f"excluded_unlabeled={len(excluded_unlabeled)}."
+        )
+
+    is_independent = policy == "strict"
+    return ExternalValidationIsolationReport(
+        policy=policy,
+        is_independent_holdout=is_independent,
+        kept_labeled_indices=kept_labeled,
+        kept_unlabeled_indices=kept_unlabeled,
+        excluded_labeled_indices=excluded_labeled,
+        excluded_unlabeled_indices=excluded_unlabeled,
+        transductive_unlabeled_overlap_indices=transductive_unlabeled_overlap,
+        validation_region_count=len(val_patches),
+        checked_source_identity=True,
+    )
 
 
 def split_labeled_indices(labeled_indices, train_fraction, min_train_size):
