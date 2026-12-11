@@ -282,9 +282,9 @@ def open_sampler(args, crossings):
     L, F = crossings.labels, crossings.fibers
     attrs = json.loads((Path(args.embedding) / '.zattrs').read_text())
     scale, offset = level_placement(args.embedding, args.volume, args.cache_dir)
-    fiber = lambda names: np.ascontiguousarray(np.searchsorted(F['ids'], names), np.int64)
     sampler = FiberCrossingSampler(args.embedding, np.ascontiguousarray(F['offset'], np.int64),
-                                   np.ascontiguousarray(F['xyz'], np.float32), fiber(L['inner']), fiber(L['outer']),
+                                   np.ascontiguousarray(F['xyz'], np.float32), np.ascontiguousarray(L['inner'], np.int64),
+                                   np.ascontiguousarray(L['outer'], np.int64),
                                    np.ascontiguousarray(L['anchor_inner'], np.float64),
                                    np.ascontiguousarray(L['anchor_outer'], np.float64), scale, offset,
                                    workers=args.sampler_workers, reader_threads=args.reader_threads,
@@ -305,8 +305,7 @@ def build_model(args, attrs, heads, classes):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--labels', required=True)
-    parser.add_argument('--fibers', required=True)
+    parser.add_argument('--labels', required=True, help='crossing set (fiber_winding_labels output directory)')
     parser.add_argument('--embedding', required=True)
     parser.add_argument('--volume', required=True, help='the scan of the embedding (for its level placement)')
     parser.add_argument('--cache-dir', required=True)
@@ -357,12 +356,12 @@ def main(argv=None):
     rng = np.random.default_rng(args.seed)
     device = torch.device(args.device)
     torch.cuda.set_device(device)
-    crossings = Crossings.load(args.labels, args.fibers)
+    crossings = Crossings.load(args.labels)
     L = crossings.labels
     HEADS, CLASSES = crossings.heads, crossings.classes
     sampler, attrs, value_scale = open_sampler(args, crossings)
     labels = np.asarray(L['label'], np.int64)
-    heads = np.array([HEADS.index(h) for h in L['head']], np.int64)
+    heads = np.asarray(L['head'], np.int64)
     like = json.loads((Path(args.like) / 'settings.json').read_text())
     test = np.load(Path(args.like) / 'test.npz')['index']
     train, _ = z_band_split(crossings, like['test_band'], like['margin'])

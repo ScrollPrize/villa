@@ -1,5 +1,8 @@
 """Train the two 3-class heads (hv, vh) on pooled crossing features.
 
+The training data can come from several sources (scrolls): one label file and features directory each, with the
+same heads and classes; the test error is then reported per source too.
+
 Each head is an MLP over the concatenated pools; the heads and classes are the
 label file's (perpendicular: hv / vh, parallel: h / v). With ``--val-band`` the
 training crossings whose inner anchor lies in that level-0 z range are held
@@ -19,6 +22,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
+
+from dinovol_2.winding.crossings import Crossings
 
 
 
@@ -91,8 +96,10 @@ def evaluate(model, x, y, loss_fn, batch=65536):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--labels', required=True)
-    parser.add_argument('--features', required=True, help='directory with train.npz and test.npz')
+    parser.add_argument('--labels', required=True, nargs='+',
+                        help='crossing sets (fiber_winding_labels output directories), one per source (scroll)')
+    parser.add_argument('--features', required=True, nargs='+',
+                        help='per label file, the directory with its train.npz and test.npz')
     parser.add_argument('--pools', nargs='+', help='pools to use (default: all in the files)')
     parser.add_argument('--model', choices=('mlp', 'transformer'), default='mlp')
     parser.add_argument('--hidden', type=int, default=512, help='MLP hidden width, transformer token width')
@@ -105,7 +112,8 @@ def main(argv=None):
     parser.add_argument('--lr', type=float, default=1e-3)
     parser.add_argument('--weight-decay', type=float, default=0.05)
     parser.add_argument('--batch', type=int, default=512)
-    parser.add_argument('--val-band', type=float, nargs=2, help='level-0 z range of training crossings held out for validation')
+    parser.add_argument('--val-band', type=float, nargs='+',
+                        help='per source, the level-0 z range (lo hi) of training crossings held out for validation')
     parser.add_argument('--val-margin', type=float, default=1800.)
     parser.add_argument('--exclude', help='npz whose `index` names crossings left out of training and validation')
     parser.add_argument('--seed', type=int, default=0)
@@ -114,31 +122,46 @@ def main(argv=None):
     args = parser.parse_args(argv)
     torch.manual_seed(args.seed)
     torch.set_num_threads(2)
-    labels = np.load(args.labels)
-    y_all, h_all, z_all = labels['label'], labels['head'], labels['anchor_inner'][:, 2]
-    HEADS = tuple(str(h) for h in labels['heads']); CLASSES = tuple(str(c) for c in labels['classes'])
-    root = Path(args.features)
-    xtr, ytr, htr, itr = split(root / 'train.npz', y_all, h_all, args.pools)
-    xte, yte, hte, _ = split(root / 'test.npz', y_all, h_all, args.pools)
-    pool_count = len(args.pools) if args.pools else len(np.load(root / 'test.npz')['pools'])
-    if args.exclude:
-        keep = ~np.isin(itr, np.load(args.exclude)['index'])
-        xtr, ytr, htr, itr = xtr[keep], ytr[keep], htr[keep], itr[keep]
-    val = np.zeros(len(ytr), bool)
-    if args.val_band:
-        lo, hi = args.val_band
-        z = z_all[itr]
-        val = (z >= lo) & (z < hi)
-        keep = val | (z < lo - args.val_margin) | (z >= hi + args.val_margin)
-        xtr, ytr, htr, val = xtr[keep], ytr[keep], htr[keep], val[keep]
+    sources = len(args.labels)
+    if len(args.features) != sources or (args.val_band and len(args.val_band) != 2 * sources):
+        raise SystemExit('one --features directory and (with --val-band) one lo hi pair per label file')
+    if args.exclude and sources > 1:
+        raise SystemExit('--exclude names crossings of a single label file')
+    train, test, kinds = [], [], set()
+    for k, (path, root) in enumerate(zip(args.labels, map(Path, args.features))):
+        crossings = Crossings.load(path)
+        kinds.add((crossings.heads, crossings.classes))
+        labels = crossings.labels
+        y_all, h_all, z_all = labels['label'], labels['head'], labels['anchor_inner'][:, 2]
+        x, y, h, i = split(root / 'train.npz', y_all, h_all, args.pools)
+        if args.exclude:
+            keep = ~np.isin(i, np.load(args.exclude)['index'])
+            x, y, h, i = x[keep], y[keep], h[keep], i[keep]
+        v = np.zeros(len(y), bool)
+        if args.val_band:
+            lo, hi = args.val_band[2 * k:2 * k + 2]
+            z = z_all[i]
+            v = (z >= lo) & (z < hi)
+            keep = v | (z < lo - args.val_margin) | (z >= hi + args.val_margin)
+            x, y, h, v = x[keep], y[keep], h[keep], v[keep]
+        train.append((x, y, h, v))
+        x, y, h, _ = split(root / 'test.npz', y_all, h_all, args.pools)
+        test.append((x, y, h, np.full(len(y), k)))
+    if len(kinds) != 1:
+        raise SystemExit('the label files differ in heads or classes')
+    (HEADS, CLASSES), = kinds
+    xtr, ytr, htr, val = (np.concatenate(c) for c in zip(*train))
+    xte, yte, hte, ste = (np.concatenate(c) for c in zip(*test))
+    del train, test
+    pool_count = len(args.pools) if args.pools else len(np.load(Path(args.features[0]) / 'test.npz')['pools'])
     from torch.utils.tensorboard import SummaryWriter
     device = torch.device(args.device)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     writer = SummaryWriter(str(out / 'tensorboard'))
     report, state = {}, {}
-    for head in HEADS:
-        tr, va, te = (htr == head) & ~val, (htr == head) & val, hte == head
+    for code, head in enumerate(HEADS):
+        tr, va, te = (htr == code) & ~val, (htr == code) & val, hte == code
         x = torch.from_numpy(xtr[tr]).to(device)
         y = torch.from_numpy(ytr[tr]).to(device)
         x_val, y_val = torch.from_numpy(xtr[va]).to(device), torch.from_numpy(ytr[va]).to(device)
@@ -197,6 +220,10 @@ def main(argv=None):
                      test_error_percent=float(100 * (pred != truth).mean()),
                      test_recall=[float(confusion[k, k] / max(confusion[k].sum(), 1)) for k in range(len(CLASSES))],
                      confusion=confusion.tolist())
+        if sources > 1:
+            source = ste[te]
+            entry['test_error_percent_by_source'] = [  # in --labels order
+                float(100 * (pred[source == k] != truth[source == k]).mean()) for k in range(sources)]
         if len(y_val):
             _, val_pred = evaluate(model, x_val, y_val, loss_fn)
             entry.update(val_loss=best['loss'], val_accuracy=float((val_pred == y_val).float().mean()),

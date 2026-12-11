@@ -18,6 +18,7 @@ test band and margin, or with ``--band`` only every usable crossing in that test
 band (``band.npz``, for scoring); or, for a label set of its own (``--test-band``,
 ``--margin``, ``--test-per-class``), a balanced test sample (per head and class)
 in the band and every usable crossing outside band and margin for training.
+``--train-limit`` pools only a random sample of the training crossings (large scrolls).
 """
 import argparse
 import json
@@ -54,16 +55,10 @@ def crossing_stream(crossings, index, *, embedding, placement, masks=None, windo
     `window`, or token crops of side `crop`. With `cuda_device` the pools are computed on that GPU."""
     from vc_object_store import FiberCrossingStream
     labels, fibers = crossings.labels, crossings.fibers
-    ids = fibers['ids']
-    def fiber_index(names):
-        at = np.searchsorted(ids, names)
-        if (at >= len(ids)).any() or not np.array_equal(ids[at], names):
-            raise ValueError('A crossing names a fiber without geometry')
-        return np.ascontiguousarray(at, np.int64)
     scale, offset = placement
     return FiberCrossingStream(
         embedding, np.ascontiguousarray(fibers['offset'], np.int64), np.ascontiguousarray(fibers['xyz'], np.float32),
-        fiber_index(labels['inner']), fiber_index(labels['outer']),
+        np.ascontiguousarray(labels['inner'], np.int64), np.ascontiguousarray(labels['outer'], np.int64),
         np.ascontiguousarray(labels['anchor_inner'], np.float64), np.ascontiguousarray(labels['anchor_outer'], np.float64),
         np.ascontiguousarray(index, np.int64), float(scale), float(offset),
         masks=None if masks is None else [parse_mask(m) for m in masks], window=window, crop=crop,
@@ -72,24 +67,31 @@ def crossing_stream(crossings, index, *, embedding, placement, masks=None, windo
 
 
 def pooled(crossings, index, *, embedding, placement, window, masks, workers, reader_threads, slab_chunk_rows,
-           batch=4096):
-    """Pooled features (len(index), masks, channels), float32, in the order of `index`."""
+           cuda_device=-1, batch=4096):
+    """(features, order): the pooled features of crossings `index`, float16 (len(index), masks, channels), in the
+    stream's order, and the crossing of each row. The native stream writes straight into the output (no copy, and its
+    worker threads, not this one, first touch the memory); the float16 conversion runs in parallel chunks."""
+    from concurrent.futures import ThreadPoolExecutor
     stream = crossing_stream(crossings, index, embedding=embedding, placement=placement, masks=masks, window=window,
-                             workers=workers, reader_threads=reader_threads, slab_chunk_rows=slab_chunk_rows)
+                             workers=workers, reader_threads=reader_threads, slab_chunk_rows=slab_chunk_rows,
+                             cuda_device=cuda_device)
     out = np.empty((len(index), len(masks), stream.channels), np.float32)
-    where = np.empty(len(crossings.labels['inner']), np.int64)
-    where[index] = np.arange(len(index))
-    got = np.empty(batch, np.int64)
-    pools = np.empty((batch, len(masks), stream.channels), np.float32)
-    while n := stream.next_pools(got, pools):
-        out[where[got[:n]]] = pools[:n]
-    return out
+    order = np.empty(len(index), np.int64)
+    at = 0
+    while n := stream.next_pools(order[at:at + batch], out[at:at + batch]):
+        at += n
+    if at != len(index):
+        raise RuntimeError(f'the stream returned {at} of {len(index)} crossings')
+    half = np.empty(out.shape, np.float16)
+    step = max(1, len(out) // (4 * workers) + 1)
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(lambda i: half.__setitem__(slice(i, i + step), out[i:i + step]), range(0, len(out), step)))
+    return half, order
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--labels', required=True)
-    parser.add_argument('--fibers', required=True)
+    parser.add_argument('--labels', required=True, help='crossing set (fiber_winding_labels output directory)')
     parser.add_argument('--embedding', required=True, help='dinovol-embeddings/1 zarr of the scan')
     parser.add_argument('--volume', required=True, help='the scan the embedding was computed from (for its level placement)')
     parser.add_argument('--cache-dir', required=True)
@@ -102,16 +104,20 @@ def main(argv=None):
                         help="only every usable crossing in the --like run's test band, to band.npz")
     parser.add_argument('--margin', type=float, help='with --test-band: level-0 voxels kept out of training around it')
     parser.add_argument('--test-per-class', type=int, help='with --test-band: test crossings per head and class')
+    parser.add_argument('--train-limit', type=int,
+                        help='pool a reproducible random sample of this many training crossings (seed --seed)')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--window', type=int, default=32, help='window side in tokens')
     parser.add_argument('--masks', nargs='+', default=list(DEFAULT_MASKS))
     parser.add_argument('--workers', type=int, default=24, help='crossings pooled in parallel')
     parser.add_argument('--reader-threads', type=int, default=8, help='threads decoding a slab')
     parser.add_argument('--slab-chunk-rows', type=int, default=8, help='chunk rows of window starts per slab')
+    parser.add_argument('--cuda-device', type=int, default=-1,
+                        help='pool on this GPU (the CPU then only reads the embedding); -1: pool on the CPU')
     parser.add_argument('--out', required=True)
     args = parser.parse_args(argv)
     placement = level_placement(args.embedding, args.volume, args.cache_dir)
-    crossings = Crossings.load(args.labels, args.fibers)
+    crossings = Crossings.load(args.labels)
     if args.like:
         like = Path(args.like)
         if args.band and args.all_train:
@@ -131,20 +137,24 @@ def main(argv=None):
         train, test = z_band_split(crossings, args.test_band, args.margin)
         usable = crossings.usable()
         splits = dict(test=balanced(np.flatnonzero(test & usable), crossings.labels['label'], crossings.labels['head'],
-                                    args.test_per_class, args.seed, crossings.heads, len(crossings.classes)),
+                                    args.test_per_class, args.seed, len(crossings.heads), len(crossings.classes)),
                       train=np.flatnonzero(train & usable))
+    if args.train_limit and len(splits.get('train', ())) > args.train_limit:
+        rng = np.random.default_rng(args.seed)
+        splits['train'] = np.sort(rng.choice(splits['train'], args.train_limit, replace=False))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / 'settings.json').write_text(json.dumps(vars(args), indent=1))
     for name, index in splits.items():
         started = time.monotonic()
-        features = pooled(crossings, index, embedding=args.embedding, placement=placement,
+        features, order = pooled(crossings, index, embedding=args.embedding, placement=placement,
                           window=args.window, masks=args.masks, workers=args.workers,
-                          reader_threads=args.reader_threads, slab_chunk_rows=args.slab_chunk_rows)
+                          reader_threads=args.reader_threads, slab_chunk_rows=args.slab_chunk_rows,
+                          cuda_device=args.cuda_device)
         seconds = time.monotonic() - started
         print(json.dumps(dict(split=name, crossings=int(len(index)), seconds=round(seconds, 1),
                               crossings_per_second=round(len(index) / seconds, 1))), flush=True)
-        np.savez(out / f'{name}.npz', features=features.astype(np.float16), index=index, pools=np.array(args.masks))
+        np.savez(out / f'{name}.npz', features=features, index=order, pools=np.array(args.masks))
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 """Classify every crossing of a sign-ordered crossing set with a trained winding classifier.
 
 Input: the crossings of a sign-solved store, inner fiber first by the sign solve
-(``fiber_winding_labels --order sign``: ``<crossings>.npz`` and ``<crossings>.fibers.npz``), and a trained run - a
+(``fiber_winding_labels --order sign``: a crossing set directory), and a trained run - a
 ``train`` run (``heads.pt``: MLP or pool transformer on pooled features) or a ``train_stream`` run (``model.pt``:
 token-crop transformer). Both go through one pipeline: the native ``FiberCrossingStream`` reads the embedding once in
 z slabs and fills pinned buffers on a background thread (pools or token crops, whichever the run was trained on),
@@ -14,7 +14,7 @@ parallel constraints (``--kind parallel``), each with a run trained on that kind
 pooled features on ``--device`` instead of the CPU (vc_object_store built with CUDA): the CPU then only reads the
 embedding and prepares the mask geometry, ahead of the GPU. One line a minute reports the crossings classified.
 
-Output ``--out`` (npz), per classified crossing: ``row`` (the constraint-graph row), ``head``, ``probability``
+Output ``--out`` (npz), per classified crossing: ``row`` (the constraint-graph row), ``head`` (index into ``heads``), ``probability``
 (3 classes), ``predicted`` and ``distance`` - the winding stage's ``distance_override``: the nearest class's
 separation (perpendicular ``direct`` 0.5 turns, parallel ``same`` 0), one turn more for one over, and NaN for farther:
 a crossing classed farther keeps its sign constraint only, no distance. No measured (lasagna) distance enters; a
@@ -94,7 +94,7 @@ class Classifier:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('run', help='a train run (heads.pt) or train_stream run (model.pt)')
-    parser.add_argument('--crossings', required=True, help='fiber_winding_labels --order sign output (.npz)')
+    parser.add_argument('--crossings', required=True, help='fiber_winding_labels --order sign output (directory)')
     parser.add_argument('--embedding', help="dinovol-embeddings/1 zarr of the scan (default: the run's)")
     parser.add_argument('--volume', required=True, help='the scan the embedding was computed from (level placement)')
     parser.add_argument('--cache-dir', required=True)
@@ -110,7 +110,7 @@ def main(argv=None):
     started = time.monotonic()
     device = torch.device(args.device)
     torch.cuda.set_device(device)
-    crossings = Crossings.load(args.crossings, str(Path(args.crossings).with_suffix('')) + '.fibers.npz')
+    crossings = Crossings.load(args.crossings)
     HEADS, CLASSES = crossings.heads, crossings.classes
     classifier = Classifier(args.run, HEADS, CLASSES, device)
     embedding = args.embedding or classifier.embedding
@@ -123,7 +123,7 @@ def main(argv=None):
                              slab_chunk_rows=args.slab_chunk_rows,
                              cuda_device=device.index if args.gpu_pooling else -1, **classifier.stream_options())
     batch = args.batch or (4096 if classifier.kind == 'pools' else 256)
-    heads = np.array([HEADS.index(h) for h in crossings.labels['head']], np.int64)
+    heads = np.asarray(crossings.labels['head'], np.int64)
     probability = np.full((len(crossings), len(CLASSES)), np.nan, np.float32)
     opened = time.monotonic()
 
@@ -172,7 +172,7 @@ def main(argv=None):
     distance = np.where(predicted < 2, nearest + predicted, np.nan)
     np.savez(args.out, row=crossings.labels['row'][index], head=crossings.labels['head'][index],
              probability=probability[index], predicted=predicted, distance=distance, crossing=index,
-             classes=np.array(CLASSES), run=np.array(str(args.run)))
+             classes=np.array(CLASSES), heads=np.array(HEADS), run=np.array(str(args.run)))
     print(json.dumps(dict(run=str(args.run), features=classifier.kind, crossings=int(len(crossings)),
                           classified=int(done), predicted={c: int((predicted == k).sum()) for k, c in enumerate(CLASSES)},
                           seconds_open=round(opened - started, 1), seconds_stream=round(seconds, 1),
