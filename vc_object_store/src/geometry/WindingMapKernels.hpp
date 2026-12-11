@@ -15,6 +15,8 @@
 #include "geometry/WindingFieldKernels.hpp"
 #include "vc_object_store/geometry/WindingPhase.hpp"
 
+#include <cstdio>
+
 namespace vc::geometry::winding_field {
 
 constexpr int mapEntries = 3 * corners;     // a cell's corners, per component
@@ -80,11 +82,10 @@ VC_WINDING_FIELD_FN double cellDeterminant(const double* v, const double f[3], d
     return j[0] * cof[0] + j[1] * cof[1] + j[2] * cof[2];
 }
 
-// The rows and checks of the cells, with their weights at one Newton step.
+// The rows (sorted by cell) and the cells' checks, with their weights at one Newton step.
 struct MapCells {
     const Index* cellNode;      // cells x 24: the entries of a cell's corners, component-major
-    const Index* cellStart;     // cells + 1: its rows in cellRow
-    const Index* cellRow;
+    const Index* rowCell;       // rows: its cell
     const double* fraction;     // rows x 3: the point's place in its cell
     const double* target; const double* phase;
     MapShape shape; double cell;
@@ -96,69 +97,121 @@ struct MapCells {
     }
 };
 
-// A cell's rows and barrier linearised at x: its 24 x 24 matrix and right-hand side (the right-hand side such that
-// the matrix times x minus it is the energy's gradient).
-struct MapCellSetup {
-    MapCells cells; const double* x; double* matrix; double* right;
-    VC_WINDING_FIELD_FN void operator()(int64_t c) const {
-        double v[mapEntries], m[mapEntries * mapEntries], b[mapEntries], row[mapEntries];
-        cells.load(x, c, v);
-        for (int k = 0; k < mapEntries * mapEntries; ++k) m[k] = 0;
-        for (int k = 0; k < mapEntries; ++k) b[k] = 0;
-        const auto add = [&](double weight, double value) {  // a row: weight, and the value it wants of row . v
-            for (int i = 0; i < mapEntries; ++i) {
-                b[i] += weight * row[i] * value;
-                for (int j = 0; j < mapEntries; ++j) m[i * mapEntries + j] += weight * row[i] * row[j];
-            }
-        };
-        for (Index e = cells.cellStart[c]; e < cells.cellStart[c + 1]; ++e) {
-            const Index r = cells.cellRow[e];
-            double w[corners], d[corners][3], q[3] = {0, 0, 0}, g[3];
-            cornerWeights(cells.fraction + 3 * int64_t(r), w, d);
-            for (int a = 0; a < 3; ++a) for (int k = 0; k < corners; ++k) q[a] += w[k] * v[a * corners + k];
-            const double residual = sheetResidual(cells.shape, q, cells.target[r], cells.phase[r], g);
-            double now = 0;
-            for (int a = 0; a < 3; ++a) for (int k = 0; k < corners; ++k) { row[a * corners + k] = w[k] * g[a]; now += row[a * corners + k] * v[a * corners + k]; }
-            add(cells.rowWeight, now - residual);
-        }
-        if (cells.cellStart[c + 1] > cells.cellStart[c])
-            for (int k = 0; k < mapChecks; ++k) {
-                double f[3], value, slope, curve;
-                checkFraction(k, f);
-                const double det = cellDeterminant(v, f, cells.cell, row);
-                detBarrier(det - cells.floor, cells.soft - cells.floor, value, slope, curve);
-                if (!(curve > 0)) continue;
-                double now = 0;
-                for (int i = 0; i < mapEntries; ++i) now += row[i] * v[i];
-                add(cells.barrierWeight * curve, now - slope / curve);
-            }
-        for (int k = 0; k < mapEntries * mapEntries; ++k) matrix[c * mapEntries * mapEntries + k] = m[k];
-        for (int k = 0; k < mapEntries; ++k) right[c * mapEntries + k] = b[k];
+// The cells' systems are set up in three passes, so that the work spreads evenly however many rows a cell has:
+// per row its residual and coefficients; per chunk of rows (mapChunk, never across cells) and per entry of the
+// packed system their sums; per cell and entry the sums of its chunks, in order (no atomics: the same sums every run).
+// A row's 24 entries are g_a w_k (component a, corner k), so its matrix is (g g^T) x (w w^T): 6 x 36 distinct entries,
+// and its right-hand side value g_a w_k: 24 more.
+constexpr int mapChunk = 64;
+constexpr int mapRowCoefficients = 12;      // the value the row wants of row . v, g (3), w (8)
+constexpr int mapPacked = 6 * 36 + mapEntries;
+
+VC_WINDING_FIELD_FN void packedEntry(int s, int& a, int& b, int& k, int& l)
+{
+    if (s >= 6 * 36) { const int e = s - 6 * 36; a = e / corners; k = e % corners; b = l = -1; return; }
+    const int ab = s / 36;
+    int kl = s % 36;
+    a = ab < 3 ? 0 : ab < 5 ? 1 : 2;
+    b = ab < 3 ? ab : ab < 5 ? ab - 2 : 2;
+    k = 0;
+    while (kl >= corners - k) { kl -= corners - k; ++k; }
+    l = k + kl;
+}
+
+// Per row: its residual at x and (when coefficients is given) its linearisation.
+struct MapRows {
+    MapCells cells; const double* x; double* residual; double* coefficients;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
+        double v[mapEntries], w[corners], d[corners][3], q[3] = {0, 0, 0}, g[3];
+        cells.load(x, cells.rowCell[r], v);
+        cornerWeights(cells.fraction + 3 * r, w, d);
+        for (int a = 0; a < 3; ++a) for (int k = 0; k < corners; ++k) q[a] += w[k] * v[a * corners + k];
+        const double value = sheetResidual(cells.shape, q, cells.target[r], cells.phase[r], g);
+        residual[r] = value;
+        if (!coefficients) return;
+        double now = 0;
+        for (int a = 0; a < 3; ++a) for (int k = 0; k < corners; ++k) now += w[k] * g[a] * v[a * corners + k];
+        double* c = coefficients + mapRowCoefficients * r;
+        c[0] = now - value;
+        for (int a = 0; a < 3; ++a) c[1 + a] = g[a];
+        for (int k = 0; k < corners; ++k) c[4 + k] = w[k];
     }
 };
-// A cell's energy at x (rows and barrier); infinite where a determinant is at or below the floor.
-struct MapCellEnergy {
+// Per chunk and packed entry: the sum over the chunk's rows.
+struct MapChunkSum {
+    const Index* chunkStart; const double* coefficients; double* partial;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const {
+        const int64_t chunk = e / mapPacked;
+        int a, b, k, l;
+        packedEntry(int(e % mapPacked), a, b, k, l);
+        double total = 0;
+        for (Index r = chunkStart[chunk]; r < chunkStart[chunk + 1]; ++r) {
+            const double* c = coefficients + mapRowCoefficients * int64_t(r);
+            total += b < 0 ? c[0] * c[1 + a] * c[4 + k] : c[1 + a] * c[1 + b] * c[4 + k] * c[4 + l];
+        }
+        partial[e] = total;
+    }
+};
+// Per cell and packed entry: the sum over the cell's chunks.
+struct MapCellSum {
+    const Index* cellChunk; const double* partial; double* packed;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const {
+        const int64_t c = e / mapPacked, s = e % mapPacked;
+        double total = 0;
+        for (Index chunk = cellChunk[c]; chunk < cellChunk[c + 1]; ++chunk) total += partial[int64_t(chunk) * mapPacked + s];
+        packed[e] = total;
+    }
+};
+// Per cell: its 24 x 24 matrix and right-hand side (the matrix times x minus it is the energy's gradient), the rows
+// unpacked and the barrier linearised at x.
+struct MapCellAssemble {
+    MapCells cells; const double* x; const double* packed; double* matrix; double* right;
+    VC_WINDING_FIELD_FN void operator()(int64_t c) const {
+        double* m = matrix + c * mapEntries * mapEntries;
+        double* b = right + c * mapEntries;
+        const double* p = packed + c * mapPacked;
+        for (int s = 0; s < mapPacked; ++s) {
+            int a, bb, k, l;
+            packedEntry(s, a, bb, k, l);
+            const double value = cells.rowWeight * p[s];
+            if (bb < 0) { b[a * corners + k] = value; continue; }
+            m[(a * corners + k) * mapEntries + bb * corners + l] = value;
+            m[(bb * corners + l) * mapEntries + a * corners + k] = value;
+            m[(a * corners + l) * mapEntries + bb * corners + k] = value;
+            m[(bb * corners + k) * mapEntries + a * corners + l] = value;
+        }
+        double v[mapEntries], row[mapEntries];
+        cells.load(x, c, v);
+        for (int k = 0; k < mapChecks; ++k) {
+            double f[3], value, slope, curve;
+            checkFraction(k, f);
+            const double det = cellDeterminant(v, f, cells.cell, row);
+            detBarrier(det - cells.floor, cells.soft - cells.floor, value, slope, curve);
+            if (!(curve > 0)) continue;
+            double now = 0;
+            for (int i = 0; i < mapEntries; ++i) now += row[i] * v[i];
+            const double weight = cells.barrierWeight * curve, want = now - slope / curve;
+            for (int i = 0; i < mapEntries; ++i) {
+                b[i] += weight * row[i] * want;
+                for (int j = 0; j < mapEntries; ++j) m[i * mapEntries + j] += weight * row[i] * row[j];
+            }
+        }
+    }
+};
+// A cell's barrier energy at x; infinite where a determinant is at or below the floor.
+struct MapCellBarrier {
     MapCells cells; const double* x;
     VC_WINDING_FIELD_FN double operator()(int64_t c) const {
         double v[mapEntries], total = 0;
         cells.load(x, c, v);
-        for (Index e = cells.cellStart[c]; e < cells.cellStart[c + 1]; ++e) {
-            const Index r = cells.cellRow[e];
-            double w[corners], d[corners][3], q[3] = {0, 0, 0}, g[3];
-            cornerWeights(cells.fraction + 3 * int64_t(r), w, d);
-            for (int a = 0; a < 3; ++a) for (int k = 0; k < corners; ++k) q[a] += w[k] * v[a * corners + k];
-            const double residual = sheetResidual(cells.shape, q, cells.target[r], cells.phase[r], g);
-            total += .5 * cells.rowWeight * residual * residual;
+        for (int k = 0; k < mapChecks; ++k) {
+            double f[3], value, slope, curve;
+            checkFraction(k, f);
+            const double s = cellDeterminant(v, f, cells.cell, nullptr) - cells.floor;
+            if (!(s > 0)) return HUGE_VAL;
+            detBarrier(s, cells.soft - cells.floor, value, slope, curve);
+            total += cells.barrierWeight * value;
         }
-        if (cells.cellStart[c + 1] > cells.cellStart[c])
-            for (int k = 0; k < mapChecks; ++k) {
-                double f[3], value, slope, curve;
-                checkFraction(k, f);
-                const double s = cellDeterminant(v, f, cells.cell, nullptr) - cells.floor;
-                if (!(s > 0)) return HUGE_VAL;
-                detBarrier(s, cells.soft - cells.floor, value, slope, curve);
-                total += cells.barrierWeight * value;
-            }
         return total;
     }
 };
@@ -176,22 +229,12 @@ struct MapCellLeast {
         return least;
     }
 };
-
-// A cell's rows: how many are within half a winding of their sheet (`within`), else the sum of |residual|.
-struct MapCellFit {
-    MapCells cells; const double* x; bool within;
-    VC_WINDING_FIELD_FN double operator()(int64_t c) const {
-        double v[mapEntries], total = 0;
-        cells.load(x, c, v);
-        for (Index e = cells.cellStart[c]; e < cells.cellStart[c + 1]; ++e) {
-            const Index r = cells.cellRow[e];
-            double w[corners], d[corners][3], q[3] = {0, 0, 0}, g[3];
-            cornerWeights(cells.fraction + 3 * int64_t(r), w, d);
-            for (int a = 0; a < 3; ++a) for (int k = 0; k < corners; ++k) q[a] += w[k] * v[a * corners + k];
-            const double residual = fabs(sheetResidual(cells.shape, q, cells.target[r], cells.phase[r], g));
-            total += within ? double(residual < .5) : residual;
-        }
-        return total;
+// Of the rows' residuals: half the weighted square, |residual|, or whether within half a winding.
+struct MapRowSum {
+    const double* residual; double weight; int what;
+    VC_WINDING_FIELD_FN double operator()(int64_t r) const {
+        const double e = residual[r];
+        return what == 0 ? .5 * weight * e * e : what == 1 ? fabs(e) : double(fabs(e) < .5);
     }
 };
 
@@ -231,10 +274,12 @@ struct MapMark {
 struct MapLevelInput : PlacedNodes {
     Lattice lattice{};
     std::vector<double> start;              // 3 x slots, component-major, 0 at `none`
-    std::vector<double> fraction;           // rows x 3
+    std::vector<double> fraction;           // rows x 3, rows sorted by cell
     std::vector<double> target, phase;      // rows
     std::vector<Index> cellNode;            // cells x 24
-    std::vector<Index> cellStart, cellRow;  // per cell, its rows
+    std::vector<Index> rowCell;             // rows, sorted by cell: its cell
+    std::vector<Index> chunkStart;          // chunks + 1: their rows (mapChunk at most, one cell each)
+    std::vector<Index> cellChunk;           // cells + 1: their chunks
     std::vector<Index> touchedNode, touchedStart, entrySlot;  // the cells transposed: per entry, its slots (cell x 24 + k)
 };
 struct MapSolveOptions {
@@ -257,9 +302,12 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
 {
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    const auto fixed = [](double v, int digits) { char text[32]; std::snprintf(text, sizeof text, "%.*f", digits, v); return std::string(text); };
     const auto started = Clock::now();
     MapOutcome outcome;
-    const int64_t nodes = in.nodes, slots = nodes + 1, entries = 3 * slots, cells = int64_t(in.cellStart.size()) - 1;
+    const int64_t nodes = in.nodes, slots = nodes + 1, entries = 3 * slots, cells = int64_t(in.cellChunk.size()) - 1,
+                  rows = int64_t(in.rowCell.size()), chunks = int64_t(in.chunkStart.size()) - 1;
+    const std::string level = "winding map " + std::to_string(int64_t(in.lattice.cell)) + "-voxel level";
     LevelState<B> state;
     state.lattice = in.lattice;
     state.nodes = nodes;
@@ -275,17 +323,20 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     const auto on = [&](auto f) { return Listed<decltype(f)>{list.data(), f}; };
     const auto start = backend.upload(in.start);
     auto x = backend.upload(in.start);
-    const auto cellNode = backend.upload(in.cellNode), cellStart = backend.upload(in.cellStart), cellRow = backend.upload(in.cellRow);
+    const auto cellNode = backend.upload(in.cellNode), rowCell = backend.upload(in.rowCell), chunkStart = backend.upload(in.chunkStart),
+               cellChunk = backend.upload(in.cellChunk);
     const auto fraction = backend.upload(in.fraction), target = backend.upload(in.target), phase = backend.upload(in.phase);
     const auto touchedNode = backend.upload(in.touchedNode), touchedStart = backend.upload(in.touchedStart), entrySlot = backend.upload(in.entrySlot);
     const int64_t touched = int64_t(in.touchedNode.size());
     auto matrix = backend.template array<double>(cells * mapEntries * mapEntries), right = backend.template array<double>(cells * mapEntries),
          value = backend.template array<double>(cells * mapEntries);
+    auto residual = backend.template array<double>(rows), coefficients = backend.template array<double>(rows * mapRowCoefficients),
+         partial = backend.template array<double>(chunks * mapPacked), packed = backend.template array<double>(cells * mapPacked);
     auto b = backend.template array<double>(entries), diagonal = backend.template array<double>(entries), r = backend.template array<double>(entries),
          z = backend.template array<double>(entries), p = backend.template array<double>(entries), ap = backend.template array<double>(entries),
          step = backend.template array<double>(entries), trial = backend.template array<double>(entries);
     const Bending bend{o.bend, {1, 1, 1}};
-    MapCells shape{cellNode.data(), cellStart.data(), cellRow.data(), fraction.data(), target.data(), phase.data(), o.shape, in.lattice.cell,
+    MapCells shape{cellNode.data(), rowCell.data(), fraction.data(), target.data(), phase.data(), o.shape, in.lattice.cell,
                    o.rowWeight, o.floor, o.soft, o.barrierWeight * o.barrierStart};
     // The system at a step: curvature and anchor per entry, the cells' matrices.
     const auto apply = [&](const double* from, double* to) {
@@ -295,18 +346,26 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     };
     const auto energy = [&](const double* at, const MapCells& with) {
         backend.each(count, on(MapCurve{near, bend, slots, 0., at, ap.data()}));
+        backend.each(rows, MapRows{with, at, residual.data(), nullptr});
         return .5 * backend.sum(count, on(Dot{at, ap.data()})) + backend.sum(count, on(MapAnchor{o.anchor, at, start.data()})) +
-               backend.sum(cells, MapCellEnergy{with, at});
+               backend.sum(rows, MapRowSum{residual.data(), with.rowWeight, 0}) + backend.sum(cells, MapCellBarrier{with, at});
     };
     const auto precondition = [&] { backend.each(count, on(Multiply{diagonal.data(), r.data(), z.data()})); };
     outcome.leastDet = backend.least(cells, MapCellLeast{shape, x.data()});
     if (!(outcome.leastDet > o.floor)) throw std::runtime_error("the winding map starts with a determinant at or below its floor");
     outcome.startSeconds = since(started);
+    if (o.progress)
+        o.progress(level + ": " + std::to_string(nodes) + " nodes, " + std::to_string(cells) + " cells with points, " + std::to_string(rows) +
+                   " rows in " + std::to_string(chunks) + " chunks; on the device in " + fixed(outcome.startSeconds, 2) + " s");
     const auto solving = Clock::now();
     for (; outcome.rounds < o.rounds; ++outcome.rounds) {
         const double t = o.rounds > 1 ? double(outcome.rounds) / double(o.rounds - 1) : 1.;
         shape.barrierWeight = o.barrierWeight * o.barrierStart * std::pow(o.barrierEnd / o.barrierStart, t);
-        backend.each(cells, MapCellSetup{shape, x.data(), matrix.data(), right.data()});
+        auto stage = Clock::now();
+        backend.each(rows, MapRows{shape, x.data(), residual.data(), coefficients.data()});
+        backend.each(chunks * mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()});
+        backend.each(cells * mapPacked, MapCellSum{cellChunk.data(), partial.data(), packed.data()});
+        backend.each(cells, MapCellAssemble{shape, x.data(), packed.data(), matrix.data(), right.data()});
         backend.each(count, on(MapDiagonal{near, bend, slots, o.anchor, start.data(), diagonal.data(), b.data()}));
         backend.each(touched, TouchedSetup<mapEntries>{mark.data(), touchedNode.data(), touchedStart.data(), entrySlot.data(),
                                                        matrix.data(), right.data(), b.data(), diagonal.data()});
@@ -315,12 +374,17 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         backend.each(count, on(Difference{b.data(), ap.data(), r.data()}));
         // The descent along the step: minus the energy's gradient (r at the start) times the step.
         backend.each(count, on(Copy{r.data(), b.data()}));
+        backend.sum(count, on(Dot{b.data(), b.data()}));
+        const double setupSeconds = since(stage);
+        stage = Clock::now();
         const auto cg = conjugateGradients(backend, count, on, apply, precondition, r.data(), z.data(), p.data(), ap.data(), step.data(),
                                            o.iterations, o.tolerance, [](int, double) {});
+        const double cgSeconds = since(stage);
         outcome.iterations += cg.iterations;
         if (!cg.started) break;
         const double descent = backend.sum(count, on(Dot{b.data(), step.data()}));
         if (!(descent > 0)) break;
+        stage = Clock::now();
         const double now = energy(x.data(), shape);
         double length = 1, next = now;
         int halvings = 0;
@@ -330,20 +394,20 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
             next = energy(trial.data(), shape);
             if (next <= now - 1e-4 * length * descent) break;
         }
+        const double searchSeconds = since(stage);
         if (halvings == 30) break;
         backend.each(count, on(Copy{trial.data(), x.data()}));
         outcome.energy = next;
         outcome.leastDet = backend.least(cells, MapCellLeast{shape, x.data()});
-        const double rows = double(in.cellRow.size());
-        const double within = backend.sum(cells, MapCellFit{shape, x.data(), true}) / rows,
-                     mean = backend.sum(cells, MapCellFit{shape, x.data(), false}) / rows;
+        // The residuals are the trial's, now x's.
+        const double within = backend.sum(rows, MapRowSum{residual.data(), 0., 2}) / double(rows),
+                     mean = backend.sum(rows, MapRowSum{residual.data(), 0., 1}) / double(rows);
         if (o.progress)
-            o.progress("winding map " + std::to_string(int64_t(in.lattice.cell)) + "-voxel level, round " + std::to_string(outcome.rounds + 1) +
-                       ": energy " + std::to_string(now) + " -> " + std::to_string(next) +
-                       ", step " + std::to_string(length) + ", " + std::to_string(cg.iterations) + " CG iterations (residual " +
-                       std::to_string(cg.residual) + "), least determinant " + std::to_string(outcome.leastDet) + "; " +
-                       std::to_string(100. * within) + " % of the points within half a winding of their sheet, mean |residual| " +
-                       std::to_string(mean) + " windings");
+            o.progress(level + ", round " + std::to_string(outcome.rounds + 1) + ": setup " + fixed(setupSeconds, 3) + " s, CG " +
+                       fixed(cgSeconds, 3) + " s (" + std::to_string(cg.iterations) + " iterations, residual " + fixed(cg.residual, 5) +
+                       "), line search " + fixed(searchSeconds, 3) + " s (step " + fixed(length, 4) + "); energy " + fixed(now, 4) + " -> " +
+                       fixed(next, 4) + ", least determinant " + fixed(outcome.leastDet, 3) + "; " + fixed(100. * within, 2) +
+                       " % of the points within half a winding of their sheet, mean |residual| " + fixed(mean, 3) + " windings");
     }
     backend.download(x, values);
     outcome.solveSeconds = since(solving);

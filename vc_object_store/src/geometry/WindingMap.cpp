@@ -290,38 +290,45 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             else map.canonical(p, q);
             for (int c = 0; c < 3; ++c) in.start[std::size_t(c * slots) + n] = q[std::size_t(c)];
         });
-        // The points by cell.
+        // The points by cell: rows sorted by cell (in point order within it), cut into chunks of mapChunk rows.
         std::vector<int64_t> pointCell(kept.size());
-        in.fraction.resize(3 * kept.size());
-        for (std::size_t r = 0; r < kept.size(); ++r) {
+        std::vector<double> pointFraction(3 * kept.size());
+        objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
             int64_t base[3];
             for (int a = 0; a < 3; ++a) {
                 const double g = (xyz[3 * kept[r] + a] - next.origin[std::size_t(a)]) / cell;
                 base[a] = std::clamp<int64_t>(int64_t(std::floor(g)), 0, next.shape[std::size_t(a)] - 2);
-                in.fraction[3 * r + std::size_t(a)] = g - double(base[a]);
+                pointFraction[3 * r + std::size_t(a)] = g - double(base[a]);
             }
             pointCell[r] = (base[2] * next.shape[1] + base[1]) * next.shape[0] + base[0];
-        }
+        });
         std::vector<int64_t> cellKeys(pointCell);
         std::sort(cellKeys.begin(), cellKeys.end());
         cellKeys.erase(std::unique(cellKeys.begin(), cellKeys.end()), cellKeys.end());
         const auto cells = cellKeys.size();
-        in.cellStart.assign(cells + 1, 0);
-        std::vector<std::size_t> cellOf(kept.size());
-        for (std::size_t r = 0; r < kept.size(); ++r) {
+        std::vector<std::size_t> cellOf(kept.size()), cellStart(cells + 1, 0);
+        objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
             cellOf[r] = std::size_t(std::lower_bound(cellKeys.begin(), cellKeys.end(), pointCell[r]) - cellKeys.begin());
-            ++in.cellStart[cellOf[r] + 1];
-        }
-        for (std::size_t c = 0; c < cells; ++c) in.cellStart[c + 1] += in.cellStart[c];
-        in.cellRow.resize(kept.size());
+        });
+        for (std::size_t r = 0; r < kept.size(); ++r) ++cellStart[cellOf[r] + 1];
+        for (std::size_t c = 0; c < cells; ++c) cellStart[c + 1] += cellStart[c];
+        in.rowCell.resize(kept.size()); in.fraction.resize(3 * kept.size()); in.target.resize(kept.size()); in.phase.resize(kept.size());
         {
-            auto cursor = in.cellStart;
-            for (std::size_t r = 0; r < kept.size(); ++r) in.cellRow[std::size_t(cursor[cellOf[r]]++)] = winding_field::Index(r);
+            auto cursor = cellStart;
+            for (std::size_t r = 0; r < kept.size(); ++r) {
+                const std::size_t row = cursor[cellOf[r]]++;
+                in.rowCell[row] = winding_field::Index(cellOf[r]);
+                for (int a = 0; a < 3; ++a) in.fraction[3 * row + std::size_t(a)] = pointFraction[3 * r + std::size_t(a)];
+                in.target[row] = winding[kept[r]] + double(map.offset) + phase[kept[r]];
+                in.phase[row] = phase[kept[r]];
+            }
         }
-        in.target.resize(kept.size()); in.phase.resize(kept.size());
-        for (std::size_t r = 0; r < kept.size(); ++r) {
-            in.target[r] = winding[kept[r]] + double(map.offset) + phase[kept[r]];
-            in.phase[r] = phase[kept[r]];
+        in.cellChunk.assign(1, 0);
+        in.chunkStart.assign(1, 0);
+        for (std::size_t c = 0; c < cells; ++c) {
+            for (std::size_t row = cellStart[c]; row < cellStart[c + 1]; row += winding_field::mapChunk)
+                in.chunkStart.push_back(winding_field::Index(std::min(row + winding_field::mapChunk, cellStart[c + 1])));
+            in.cellChunk.push_back(winding_field::Index(in.chunkStart.size() - 1));
         }
         // The cells' entries, and transposed.
         in.cellNode.resize(cells * winding_field::mapEntries);
@@ -344,6 +351,7 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
         }
 
+        tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level: built on the host in " + std::to_string(seconds(levelStarted)) + " s");
         winding_field::MapSolveOptions solve;
         solve.shape = shapeOf(map);
         const double p2 = map.pitch * map.pitch;
@@ -370,6 +378,7 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         for (int c = 0; c < 3; ++c)
             next.values[std::size_t(c)].assign(values.begin() + c * slots, values.begin() + c * slots + nodes);
         map = std::move(next);
+        const auto measured = Clock::now();
         // The points' distances from their sheets.
         std::vector<double> residual(kept.size());
         objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
@@ -382,7 +391,8 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
                                  {"cg_iterations", outcome.iterations}, {"energy", outcome.energy}, {"least_determinant", outcome.leastDet},
                                  {"residual_windings", percentiles(residual)}, {"within_half_winding", double(within) / double(kept.size())},
                                  {"start_seconds", outcome.startSeconds}, {"solve_seconds", outcome.solveSeconds}, {"seconds", seconds(levelStarted)}});
-        tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level done in " + std::to_string(seconds(levelStarted)) + " s, " +
+        tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level done in " + std::to_string(seconds(levelStarted)) + " s (residuals " +
+             std::to_string(seconds(measured)) + " s), " +
              std::to_string(100. * double(within) / double(kept.size())) + " % of the points within half a winding of their sheet");
     }
     out["seconds"] = seconds(started);
