@@ -210,7 +210,16 @@ def load_network(folder: Path, device) -> tuple[Any, tuple[int, int, int]]:
         raise ValueError("Only z-score normalized models are supported")
     if list(info["plans_manager"].transpose_forward) != [0, 1, 2]:
         raise ValueError("Only models without axis transposition are supported")
-    return info["network"], tuple(int(p) for p in info["patch_size"])
+    network = info["network"]
+    from torch._dynamo import OptimizedModule
+
+    from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
+
+    # Native 3-D convolutions are slow on Apple GPUs. A compiled network keeps
+    # them: Inductor's Metal code fails on some swapped convolutions.
+    if not isinstance(network, OptimizedModule):
+        speed_up_3d_convs_on_mps(network, device)
+    return network, tuple(int(p) for p in info["patch_size"])
 
 
 def build_parser() -> argparse.ArgumentParser:
