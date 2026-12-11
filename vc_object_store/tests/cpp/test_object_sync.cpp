@@ -1028,6 +1028,28 @@ void keptAddedControlPoints()
     report = syncObjects(sourcePath, destinationPath, "syncer", keep);
     print(report);
     require(report.clean() && reported(report, "update", d) && !reported(report, "kept", d), "an unowned fibre is updated, not kept");
+
+    // A restore keeps the added control points of a fibre that would be kept.
+    const auto k = util::newUuid();
+    addFiber(source, k, 3000, "k");
+    require(syncObjects(sourcePath, destinationPath, "syncer", keep).clean(), "created");
+    int64_t recorded = 0;
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        insertControl(destination, k, 9);
+        recorded = object(destination, k)->fiber->controlPointCount;
+        retire(destination, k);
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", keep);
+    print(report);
+    require(report.clean() && reported(report, "restore", k), "restored");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        const auto record = *object(destination, k);
+        require(!record.retired && controls(destination, k) == 4 && record.fiber->controlPointCount == recorded,
+                "with the added point");
+    }
+    require(idle(syncObjects(sourcePath, destinationPath, "syncer", keep)), "then kept");
 }
 
 // updateGeometryArrays restores a point ID the object held and deleted from the
@@ -1207,8 +1229,140 @@ void restoreThenRefuse()
     retire(destination, a);
     const auto report = syncObjects(sourcePath, destinationPath, "syncer", fibres());
     print(report);
-    require(reported(report, "restore", a) && reported(report, "refused", a), "restored, then refused");
-    require(!report.clean(), "the run is not clean");
+    require(reported(report, "refused", a) && !reported(report, "restore", a), "refused, not restored");
+    require(object(destination, a)->retired, "still retired");
+}
+
+// A restore in one transaction, another source's object, staged records, and a
+// detector link with the UUID of a source relationship outside the selection.
+void restoreOwnershipAndStaging()
+{
+    TemporaryDirectory dir;
+    const auto sourcePath = dir.path / "source.vcobj", otherPath = dir.path / "other.vcobj",
+               destinationPath = dir.path / "destination.vcobj";
+    auto source = create(sourcePath);
+    auto other = create(otherPath);
+    { auto destination = create(destinationPath); }
+    const auto a = util::newUuid(), b = util::newUuid(), p = util::newUuid(), q = util::newUuid();
+    addFiber(source, a, 0);
+    addFiber(source, b, 100);
+    addFiber(source, p, 200);
+    addFiber(source, q, 300);
+    require(syncObjects(sourcePath, destinationPath, "syncer", fibres()).clean(), "initial sync");
+
+    // Retired in the destination with a tag added in the same transaction, then
+    // moved in the source: restored with the source's geometry and the tag.
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        storeAct(destination, heads(destination, {a}), [&](auto& db, auto& txn) {
+            auto record = *db.objectByUuid(txn, a);
+            record.tags.push_back("mine");
+            db.upsertObject(txn, record);
+            db.retireObject(txn, a);
+        });
+    }
+    move(source, a, 5);
+    auto report = syncObjects(sourcePath, destinationPath, "syncer", fibres());
+    print(report);
+    require(report.clean() && reported(report, "restore", a), "restored");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        const auto record = *object(destination, a);
+        require(!record.retired && std::ranges::count(record.tags, "mine") == 1, "live, with the destination's tag");
+        require(sameGeometry(geometry(destination, a), geometry(source, a)), "with the source's geometry");
+    }
+    require(idle(syncObjects(sourcePath, destinationPath, "syncer", fibres())), "nothing left to do");
+
+    addFiber(other, b, 500, "b elsewhere");
+    report = syncObjects(otherPath, destinationPath, "syncer", fibres());
+    print(report);
+    require(reported(report, "refused", b), "another source's copy refused");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(object(destination, b)->name == "fibre", "b is still this source's");
+    }
+
+    // A pending detector link at a with the UUID of the source's p-q, which the
+    // selection leaves out: updating a would remove it, so a is refused.
+    const auto shared = util::newUuid();
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        addLink(destination, a, b, R"({"detector":{"name":"t","version":1}})", "pending", shared);
+    }
+    addLink(source, p, q, "{}", "approved", shared);
+    {
+        auto txn = source.write();
+        for (const auto& uuid : {a, b}) {
+            auto record = *source.objectByUuid(txn, uuid);
+            record.tags.push_back("selected");
+            record.name = "renamed";
+            source.upsertObject(txn, record);
+        }
+        txn.commit();
+    }
+    auto only = fibres();
+    only.sourceTag = "selected";
+    report = syncObjects(sourcePath, destinationPath, "syncer", only);
+    print(report);
+    require(reported(report, "refused", a), "a refused");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(edge(destination, shared).has_value(), "the detector link stays");
+    }
+
+    auto registered = [](ObjectStore& store, const std::string& uuid, bool staged) {
+        auto txn = store.write();
+        ObjectRecord record;
+        record.uuid = uuid;
+        record.kind = "fiber";
+        record.name = "placeholder";
+        record.fiber.emplace();
+        if (staged) {
+            record.storageKind = "file";
+            record.storageRef = "staged.json";
+            record.meta = R"({"source":{"control_points_attributes":[{"label":"a"}]}})";
+        }
+        store.upsertObject(txn, record);
+        txn.commit();
+    };
+    const auto x = util::newUuid(), y = util::newUuid();
+    registered(source, x, true);
+    registered(source, y, false);
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        registered(destination, y, true);
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", fibres());
+    print(report);
+    require(reported(report, "refused", x) && reported(report, "refused", y), "staged records refused");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        require(!object(destination, x), "x not copied");
+        require(object(destination, y)->storageRef == "staged.json", "y keeps its staged file");
+    }
+
+    // Staged in the transaction that retired the destination's copy.
+    const auto z = util::newUuid();
+    registered(source, z, false);
+    require(reported(syncObjects(sourcePath, destinationPath, "syncer", fibres()), "create", z), "z created");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        storeAct(destination, heads(destination, {z}), [&](auto& db, auto& txn) {
+            auto record = *db.objectByUuid(txn, z);
+            record.storageKind = "file";
+            record.storageRef = "staged.json";
+            db.upsertObject(txn, record);
+            db.retireObject(txn, z);
+        });
+    }
+    report = syncObjects(sourcePath, destinationPath, "syncer", fibres());
+    print(report);
+    require(reported(report, "refused", z) && !reported(report, "restore", z), "z refused");
+    {
+        auto destination = ObjectStore::open(destinationPath, options());
+        const auto record = *object(destination, z);
+        require(record.retired && record.storageRef == "staged.json", "z stays retired with its staged file");
+    }
 }
 
 void relationshipStates()
@@ -1659,6 +1813,7 @@ try {
     pointCollectionsAndDeletion();
     relinkAndConflicts();
     restoreThenRefuse();
+    restoreOwnershipAndStaging();
     relationshipStates();
     detectorsAndRefusals();
     conflictsAndExclusions();

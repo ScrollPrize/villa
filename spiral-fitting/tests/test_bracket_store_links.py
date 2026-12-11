@@ -297,6 +297,27 @@ def test_an_ordinary_link_blocks_its_pair_and_an_adjacent_link_does_not(dataset)
     assert edges[ordinary]['version'] == 1 and edges[adjacent]['version'] == 1 and len(edges) == 3
 
 
+def test_an_ordinary_link_kept_on_older_geometry_does_not_block_its_pair(dataset):
+    path = _ingest(dataset)
+    bracket = {row['vertical']: row['uuid'] for row in _run(dataset, path, apply=True)['add']}[V0]
+    fibers, _, _, _ = _state(path)
+    with ObjectStore.open(path, author='person') as db:
+        ordinary = _branch(db, V0, H, fibers)
+        # Move the point the ordinary link names, keeping the link as recorded.
+        uuid = fibers[V0]['uuid']
+        edits = [{'array': 'control_points', 'element_offset': 3, 'data': (_controls(fibers[V0])[1] + 0.01).tobytes()}]
+        version = db.current_version(uuid)
+        keep = lambda e: {'edge_uuid': e['uuid'], 'expected_version': e['version'], 'action': 'keep_recorded',
+                          'a_revision': db.current_geometry(e['a'])['uuid'], 'b_revision': db.current_geometry(e['b'])['uuid']}
+        db.edit_geometry(uuid, edits, version, edge_edits=[keep(db.edge(e['uuid'])) for e in
+                                                           db.affected_geometry_edit_edges(uuid, edits, version)])
+    _, edges, applicable, _ = _state(path)
+    assert ordinary not in applicable and bracket in applicable
+    report = _run(dataset, path, apply=True)
+    assert not report['remove'] and not report['add'] and report['equal'] == 2
+    assert _state(path)[1] == edges
+
+
 def test_a_reviewed_bracket_link_is_kept_and_stale_ones_are_removed(dataset):
     path = _ingest(dataset)
     report = _run(dataset, path, apply=True)

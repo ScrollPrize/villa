@@ -34,15 +34,19 @@ Both stores are local store files that hold all their records (no
 store_references or overlays). A hosted store is not synced directly: take a
 snapshot file of it, or sync into the file and then serve it. Source objects
 with attached files or extension fields, objects whose destination copy has
-attached files, and stores with registered extensions are refused (retiring an
-owned object keeps its attached files and is not refused for them).
+attached files, objects registered for ingestion that have no geometry yet
+(a `storage_ref` or annotations in `meta.source`, which a synced record
+would lose) on either side, and stores with registered extensions are
+refused (retiring an owned object keeps its attached files and is not refused
+for them).
 
 ## Ownership
 
 Everything the sync writes or adopts carries
 `meta.synced_from = {source: {store_uuid, generation}, record: <reference>}`,
 naming the source store and the source version it equals. An object or
-relationship is the sync's when its marker names the source store. The sync
+relationship is the sync's when its marker names the source store. An object
+whose marker names another store is refused. The sync
 retires or removes only those. For a relationship the source's copy decides:
 an owned relationship whose UUID the source uses for another kind or other
 endpoints is a conflict, not the source's. A relationship is also the
@@ -70,14 +74,15 @@ metadata without the marker and approval state agree.
 | equal, owned, with the added tags | unchanged |
 | equal, without the marker or the added tags | **mark**: add the marker and tags, keep the approval |
 | different | **update** (below) |
-| retired, owned | **restore**, then as above |
+| retired, owned | **restore**, written with the source's state in one transaction |
 | retired, not owned | refused |
 | the source's fibre plus control points the destination added, with `--keep-added-control-points` | **kept** (below) |
 
 An **update** writes the source's record (keeping the destination's own extra
 tags) and geometry as a new version of the object, keeping stable point IDs,
 then states the source's approval (also when only the approval differs). Before that it removes the object's pending automatic
-relationships (the next link refresh relinks a changed object) and the
+relationships (the next link refresh relinks a changed object), except one
+whose UUID the source uses for a relationship of its own, and the
 source's relationships, and adds those the source still has back in the same
 transaction, after the new geometry. It is
 **refused** when the object has any other relationship (one made in the
@@ -89,8 +94,11 @@ transaction, so if one fails none of them is written and their shared links
 stay. A source point whose ID the destination once held and deleted is
 restored from the destination's own history with the source's values
 (`updateGeometryArrays`, [editing](editing.md)); in a destination that keeps
-no history that update fails. An object a restore brought back that then cannot be updated is
-reported refused.
+no history that update fails. A restore is checked against the revision it
+brings back as an update would be, keeps the destination's tags, and writes
+the source's record and geometry with it (with `--keep-added-control-points`,
+the geometry of a fibre that would be kept stays); when that is refused the
+object stays retired.
 
 ### Kept
 

@@ -17,9 +17,9 @@ coordinates are converted.
 The rule (the strict one used for PHerc0332): an auto vertical (file name
 ``auto_*``) bracketed by a manual horizontal, radial gap 10-45 fit voxels,
 clearance of at least 4 voxels on both sides, one link per pair (the widest
-clearance), no link for a pair that already shares an ordinary link, none
-inside a ``gap`` span. Only the span between a fiber's outermost control
-points is used; the tails beyond them never are.
+clearance), no link for a pair that already shares an applicable ordinary
+link, none inside a ``gap`` span. Only the span between a fiber's outermost
+control points is used; the tails beyond them never are.
 
 Links it makes are ``fiber_branch`` relationships, pending, with
 ``meta.detector.name == "fiber-bracket"``. Each anchor names a control point by
@@ -310,7 +310,8 @@ def wanted_links(store, fibers: dict[str, StoreFiber], links: Links, parameters:
         candidates, theta_bin=parameters['theta_bin'], z_tolerance=parameters['z_tolerance'],
         min_gap=parameters['min_gap'], max_gap=parameters['max_gap'], margin=parameters['margin'])
     found = [l for l in found if l.vertical.startswith('auto_') and not l.horizontal.startswith('auto_')]
-    linked = set(links.ordinary)
+    # An ordinary link recorded against older geometry is not one the fitter uses.
+    linked = {pair for pair, edges in links.ordinary.items() if any(e['uuid'] in links.applicable for e in edges)}
     linked |= {tuple(sorted(pair)) for pair in links.reviewed}
     found = bfl.drop_already_linked(found, usable, existing=linked)
     for key in {l.vertical for l in found} | {l.horizontal for l in found}:

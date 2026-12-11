@@ -64,6 +64,31 @@ bool ownedBy(const std::string& text, const std::string& sourceStore)
            marker.at("source").value("store_uuid", "") == sourceStore;
 }
 bool automatic(const std::string& text) { return metaObject(text).contains("detector"); }
+// A record registered for ingestion: its geometry is still in storage_ref and
+// its annotations in meta.source, which a synced record would not keep.
+bool staged(const ObjectRevision& revision)
+{
+    if (revision.geometryRevision) return false;
+    if (!revision.record.storageRef.empty()) return true;
+    const auto meta = metaObject(revision.record.meta);
+    if (!meta.contains("source") || !meta.at("source").is_object()) return false;
+    const auto& source = meta.at("source");
+    return source.contains("point_attributes") || source.contains("control_points_attributes") ||
+           source.contains("line_points_attributes");
+}
+// The revision restoreObject brings back: the last published active one.
+std::optional<ObjectRevision> revisionToRestore(const StoreReader& reader, const ObjectRevision& head)
+{
+    const auto history = reader.objectHistory(head.objectUuid, true);
+    if (history.empty()) {
+        auto current = head;
+        current.record.retired = false;
+        return current;
+    }
+    for (auto it = history.rbegin(); it != history.rend(); ++it)
+        if (it->publishedAtUs && !it->deleted && !it->record.retired) return *it;
+    return std::nullopt;
+}
 std::vector<std::string> sortedTags(std::vector<std::string> tags)
 {
     std::erase(tags, std::string{});
@@ -301,6 +326,8 @@ struct ObjectPlan {
     std::vector<EdgeRecord> remove;     // relationships an update removes first
     std::set<std::string> peers;        // other ends of removed links the source still has
     std::vector<EdgeRecord> relink;     // the source's copies of those links, added back in the same transaction
+    bool restoreGeometry = false;       // a restore writes the source's geometry over the revision it brings back
+    std::optional<int64_t> keptControlPoints; // a restore keeping that revision's added control points: their count
 };
 
 class Sync {
@@ -354,14 +381,17 @@ private:
         const auto& copy = found->second.first;
         return !automatic(copy.meta) && copy.kind == edge.kind && sameEndpoints(copy, edge);
     }
-    // Pending detector links: the next link refresh makes them again.
-    static bool removableAutomatic(const EdgeRecord& edge)
+    // Pending detector links: the next link refresh makes them again. One whose
+    // UUID the source uses for a relationship it syncs is a conflict and stays.
+    static bool removableAutomatic(const EdgeRecord& edge, const std::map<std::string, std::pair<EdgeRecord, bool>>& there)
     {
-        return automatic(edge.meta) && edge.approvalState == "pending";
+        const auto found = there.find(edge.uuid);
+        return automatic(edge.meta) && edge.approvalState == "pending" &&
+               (found == there.end() || automatic(found->second.first.meta));
     }
     static std::string describe(const EdgeRecord& edge)
     {
-        return edge.kind + " " + edge.uuid + (automatic(edge.meta) ? " (reviewed)" : "");
+        return edge.kind + " " + edge.uuid + (automatic(edge.meta) ? " (automatic, " + edge.approvalState + ")" : "");
     }
     std::vector<EdgeRecord> incident(const StoreReader& reader, const std::string& uuid) const
     {
@@ -403,33 +433,50 @@ private:
             return refuse("the destination object is a " + head->record.kind);
         if (!artifactManifest(head->record).empty()) return refuse("the destination object has attached files");
         const bool owned = ownedBy(head->record.meta, source_.status.storeUuid);
+        if (!owned && metaObject(head->record.meta).contains(kMarker)) return refuse("synced from another store");
+        std::optional<ObjectRevision> restored;
         if (head->record.retired) {
             if (!owned) return refuse("retired in the destination, and not synced from this source");
-            plan.action = "restore";
-            return plan;
+            restored = revisionToRestore(reader, *head);
+            if (!restored) return refuse("retired in the destination, with no active revision to restore");
         }
-        const auto current = readSide(reader, *head);
+        const auto current = readSide(reader, restored ? *restored : *head);
+        if (staged(*head) || staged(current.head))
+            return refuse("the destination object is registered for ingestion and has no geometry yet");
         if (side.geometry.has_value() != current.geometry.has_value())
             return refuse(side.geometry ? "the destination object has no geometry" : "the source object has no geometry");
         if (side.geometry) {
             if (const auto difference = layoutDifference(*side.geometry, *current.geometry); !difference.empty())
                 return refuse("geometry layout differs (" + difference + ")");
         }
+        const bool sameGeometry = (!side.geometry || sameArrays(*side.geometry, *current.geometry)) &&
+                                  side.annotations == current.annotations;
+        // The source's fibre with control points the destination added (docs/sync.md "Kept").
+        auto addedOnly = [&] {
+            return options_.keepAddedControlPoints && owned && side.geometry && side.geometry->kind == "fiber" &&
+                   anchoredByControlPointIds(source_.reader, uuid) &&
+                   addedControlPointsOnly(side, current, source_.reader.nextGeometryPointId(uuid, "control_points"));
+        };
+        // Retirement removed every relationship, so the restore and the writes
+        // that make the object the source's are one transaction.
+        if (restored) {
+            plan.action = "restore";
+            if (side.geometry && !sameGeometry) {
+                if (!addedOnly()) plan.restoreGeometry = true;
+                else if (const auto& fiber = current.head.record.fiber) plan.keptControlPoints = fiber->controlPointCount;
+            }
+            return plan;
+        }
         const bool same = side.record == current.record && side.meta == current.meta &&
-                          includesAll(current.tags, side.tags) &&
-                          (!side.geometry || sameArrays(*side.geometry, *current.geometry)) &&
-                          side.annotations == current.annotations &&
+                          includesAll(current.tags, side.tags) && sameGeometry &&
                           side.head.record.approvalState == head->record.approvalState;
         if (same) {
             plan.action = owned && includesAll(current.tags, addTags_) ? "unchanged" : "mark";
             return plan;
         }
-        // The source's fibre with control points the destination added (docs/sync.md
-        // "Kept"): nothing to write, and nothing of the destination's is lost.
-        if (options_.keepAddedControlPoints && owned && side.head.record.approvalState == head->record.approvalState &&
-            includesAll(current.tags, side.tags) && includesAll(current.tags, addTags_) &&
-            side.geometry && side.geometry->kind == "fiber" && anchoredByControlPointIds(source_.reader, uuid) &&
-            addedControlPointsOnly(side, current, source_.reader.nextGeometryPointId(uuid, "control_points"))) {
+        // Kept: nothing to write, and nothing of the destination's is lost.
+        if (side.head.record.approvalState == head->record.approvalState && includesAll(current.tags, side.tags) &&
+            includesAll(current.tags, addTags_) && addedOnly()) {
             plan.action = "kept";
             return plan;
         }
@@ -437,7 +484,7 @@ private:
         auto edges = incident(reader, uuid);
         const auto there = sourceCopies(edges);
         for (auto& edge : edges) {
-            if (removableAutomatic(edge)) plan.remove.push_back(std::move(edge));
+            if (removableAutomatic(edge, there)) plan.remove.push_back(std::move(edge));
             else if (sourceKnown(edge, there)) {
                 if (const auto found = there.find(edge.uuid); found != there.end() && found->second.second) {
                     plan.peers.insert(edge.otherEndpoint(uuid));
@@ -468,7 +515,7 @@ private:
                 const auto copies = sourceCopies(edges);
                 std::vector<std::string> kept;
                 for (const auto& edge : edges)
-                    if (!removableAutomatic(edge) && !sourceKnown(edge, copies)) kept.push_back(describe(edge));
+                    if (!removableAutomatic(edge, copies) && !sourceKnown(edge, copies)) kept.push_back(describe(edge));
                 if (!kept.empty()) {
                     plan.action = "refused";
                     plan.detail = "retired in the source, but retiring would lose: " + joined(kept);
@@ -509,7 +556,7 @@ private:
             return;
         }
         expectObject(request, *plan.head);
-        if (action == "restore") { request.operations.push_back(RestoreObjectOp{uuid, std::nullopt}); return; }
+        if (action == "restore") request.operations.push_back(RestoreObjectOp{uuid, std::nullopt});
         if (action == "retire") { request.operations.push_back(RetireObjectOp{uuid}); return; }
         const auto& side = source_.side(uuid);
         for (const auto& edge : plan.remove) {
@@ -517,9 +564,10 @@ private:
             expectRelationship(request, edge.reference());
             request.operations.push_back(RemoveEdgeOp{edge.uuid});
         }
-        const auto record = destinationRecord(source_, side, &plan.head->record, addTags_);
+        auto record = destinationRecord(source_, side, &plan.head->record, addTags_);
+        if (plan.keptControlPoints) record.fiber->controlPointCount = *plan.keptControlPoints;
         request.operations.push_back(UpdateObjectOp{objectRecordJson(record)});
-        if (action == "update" && side.geometry) {
+        if ((action == "update" && side.geometry) || plan.restoreGeometry) {
             UpdateGeometryArraysOp update;
             update.objectUuid = uuid;
             update.data = *side.geometry;
@@ -735,8 +783,6 @@ void Sync::objectPhase()
     }
     batched(listed("create"), "create");
     for (const auto& uuid : listed("restore")) execute({uuid}, "restore");
-    // Restored objects plan again: now a mark, an update or unchanged.
-    plan();
     batched(listed("mark"), "mark");
     plan();
     for (const auto& group : updateGroups(plans)) updateGroup(group);
@@ -745,7 +791,7 @@ void Sync::objectPhase()
         else execute({uuid}, "retire");
     }
     // The final state of every object not yet reported, and of every object an
-    // earlier action of this run (a restore) left unequal.
+    // earlier action of this run left unequal.
     plan();
     for (const auto& [uuid, p] : plans) {
         if (problems_.contains(uuid)) continue;
@@ -997,6 +1043,7 @@ ObjectSyncReport syncObjects(const std::filesystem::path& sourcePath, const std:
             };
             if (!artifactManifest(head->record).empty()) { refuse("the source object has attached files"); continue; }
             if (metaObject(head->record.meta).contains("vcobj_extensions")) { refuse("the source object has extension fields"); continue; }
+            if (staged(*head)) { refuse("the source object is registered for ingestion and has no geometry yet"); continue; }
             source.objects.emplace(record.uuid, *head);
             selected.push_back(record.uuid);
         }
