@@ -42,7 +42,11 @@ class ModelLoader:
         else:
             print(f"Warning: No model configuration found in checkpoint. Using empty config.")
         
-        from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+        from vesuvius.models.build.build_network_from_config import (
+            NetworkFromConfig,
+            checkpoint_has_pretrained_encoders,
+            skip_pretrained_backbone_loading,
+        )
         
         class MinimalConfigManager:
             def __init__(self, model_config):
@@ -62,7 +66,19 @@ class ModelLoader:
         else:
             mgr = MinimalConfigManager(model_config)
             
-        model = NetworkFromConfig(mgr)
+        raw_state = None
+        if isinstance(checkpoint_data, dict):
+            for state_key in ('model', 'model_state_dict', 'state_dict'):
+                if isinstance(checkpoint_data.get(state_key), dict):
+                    raw_state = checkpoint_data[state_key]
+                    break
+            if raw_state is None and all(hasattr(v, 'shape') for v in checkpoint_data.values()):
+                raw_state = checkpoint_data
+        has_saved_encoder = checkpoint_has_pretrained_encoders(
+            raw_state, getattr(mgr, 'model_config', None)
+        )
+        with skip_pretrained_backbone_loading(enabled=has_saved_encoder):
+            model = NetworkFromConfig(mgr)
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         model = model.to(device)
         

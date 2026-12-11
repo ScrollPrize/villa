@@ -17,7 +17,11 @@ from torch.utils.data.distributed import DistributedSampler
 from vesuvius.models.utils import InitWeights_He
 from vesuvius.models.datasets import ZarrDataset
 from vesuvius.utils.plotting import save_debug, convert_slice_to_bgr, _compute_display_value_range, add_text_label
-from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+from vesuvius.models.build.build_network_from_config import (
+    NetworkFromConfig,
+    checkpoint_has_pretrained_encoders,
+    skip_pretrained_backbone_loading,
+)
 
 from vesuvius.models.training.loss.losses import _create_loss
 from vesuvius.models.training.loss.nnunet_losses import DeepSupervisionWrapper
@@ -207,6 +211,57 @@ class BaseTrainer:
                 "autoconfigure": self.mgr.autoconfigure,
                 "conv_op": "nn.Conv2d" if len(self.mgr.train_patch_size) == 2 else "nn.Conv3d"
             }
+
+        mc = self.mgr.model_config if isinstance(self.mgr.model_config, dict) else {}
+        ckpt_path_raw = getattr(self.mgr, "checkpoint_path", None)
+        if ckpt_path_raw and (mc.get("pretrained_backbone") or mc.get("guide_backbone")):
+            ckpt_path = Path(str(ckpt_path_raw)).expanduser()
+            if ckpt_path.is_file():
+                try:
+                    ckpt_preview = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                except Exception:
+                    ckpt_preview = None
+                if isinstance(ckpt_preview, dict):
+                    raw_state = ckpt_preview.get("model") or ckpt_preview.get("state_dict")
+                    if raw_state is None and all(hasattr(v, "shape") for v in ckpt_preview.values()):
+                        raw_state = ckpt_preview
+                    ckpt_mc = ckpt_preview.get("model_config")
+                    effective_mc = dict(mc)
+                    if isinstance(ckpt_mc, dict):
+                        for src_key, cfg_key in (
+                            ("pretrained_backbone", "backbone_model_config"),
+                            ("guide_backbone", "guide_backbone_model_config"),
+                        ):
+                            saved_name = ckpt_mc.get(src_key)
+                            if (
+                                effective_mc.get(cfg_key) is None
+                                and ckpt_mc.get(cfg_key) is not None
+                                and (
+                                    saved_name is None
+                                    or str(saved_name) == str(effective_mc.get(src_key))
+                                )
+                            ):
+                                effective_mc[cfg_key] = deepcopy(ckpt_mc[cfg_key])
+                    can_build_offline = (
+                        checkpoint_has_pretrained_encoders(raw_state, effective_mc)
+                        and (
+                            not effective_mc.get("pretrained_backbone")
+                            or effective_mc.get("backbone_model_config") is not None
+                        )
+                        and (
+                            not effective_mc.get("guide_backbone")
+                            or effective_mc.get("guide_backbone_model_config") is not None
+                        )
+                    )
+                    del ckpt_preview
+                    if can_build_offline:
+                        prev_mc = self.mgr.model_config
+                        self.mgr.model_config = effective_mc
+                        try:
+                            with skip_pretrained_backbone_loading():
+                                return NetworkFromConfig(self.mgr)
+                        finally:
+                            self.mgr.model_config = prev_mc
 
         model = NetworkFromConfig(self.mgr)
         return model

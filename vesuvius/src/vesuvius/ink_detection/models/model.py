@@ -141,17 +141,23 @@ def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
     )
 
 
-def make_model(config: InkConfig) -> nn.Module:
+def make_model(
+    config: InkConfig, *, load_pretrained_backbone: bool = True
+) -> nn.Module:
     """Construct the model selected by a validated ink configuration."""
+    from vesuvius.models.build.build_network_from_config import (
+        skip_pretrained_backbone_loading,
+    )
 
     model_type = config.model.model_type
-    if model_type in {"vesuvius_unet", "unet"}:
-        return _build_network(_base_build_mapping(config), op_dims=3)
-    if model_type in {"vesuvius_unet_2p5d", "unet_2p5d"}:
-        return _make_2p5d_model(config)
-    if model_type in {
-        "vesuvius_unet_3d_stem_2d",
-        "unet_3d_stem_2d",
-    }:
-        return _make_3d_stem_2d_model(config)
+    with skip_pretrained_backbone_loading(enabled=not load_pretrained_backbone):
+        if model_type in {"vesuvius_unet", "unet"}:
+            return _build_network(_base_build_mapping(config), op_dims=3)
+        if model_type in {"vesuvius_unet_2p5d", "unet_2p5d"}:
+            return _make_2p5d_model(config)
+        if model_type in {
+            "vesuvius_unet_3d_stem_2d",
+            "unet_3d_stem_2d",
+        }:
+            return _make_3d_stem_2d_model(config)
     raise ValueError(f"Unsupported model_type {model_type!r}")

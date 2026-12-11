@@ -72,7 +72,35 @@ def _freeze_for_inference(
     device: torch.device,
     dtype: torch.dtype,
 ) -> nn.Module:
+    from vesuvius.models.build.pretrained_backbones.rope import (
+        _BaseRopePositionEmbedding,
+    )
+
+    if hasattr(model, "grad_checkpointing"):
+        model.grad_checkpointing = False
     model.eval().to(device=device, dtype=dtype)
+    # Keep rotary position embedding buffers and mixed-frequency parameters in
+    # fp32 so angle math neither loses precision nor mismatches coords/weights
+    # dtypes when the backbone is cast to fp16/bf16.
+    for submodule in model.modules():
+        if isinstance(submodule, _BaseRopePositionEmbedding):
+            submodule.to(device=device, dtype=torch.float32)
+            submodule.dtype = torch.float32
+            continue
+        periods = getattr(submodule, "periods", None)
+        if isinstance(periods, torch.Tensor) and periods.is_floating_point():
+            submodule.periods = periods.to(device=device, dtype=torch.float32)
+        mix_freq = getattr(submodule, "mix_frequencies", None)
+        if isinstance(mix_freq, torch.Tensor) and mix_freq.is_floating_point():
+            if isinstance(mix_freq, nn.Parameter):
+                submodule.mix_frequencies = nn.Parameter(
+                    mix_freq.detach().to(device=device, dtype=torch.float32),
+                    requires_grad=False,
+                )
+            else:
+                submodule.mix_frequencies = mix_freq.to(
+                    device=device, dtype=torch.float32
+                )
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     return model
@@ -86,10 +114,15 @@ def load_frozen_ink_model(
 ) -> nn.Module:
     """Strictly reconstruct one frozen ink model, preferring EMA weights."""
 
+    from vesuvius.models.build.build_network_from_config import (
+        skip_pretrained_backbone_loading,
+    )
+
     source = Path(checkpoint_path)
     payload = load_checkpoint(source)
     config = config_from_checkpoint(payload, source=source)
-    model = make_model(config)
+    with skip_pretrained_backbone_loading():
+        model = make_model(config)
     _, state = select_inference_weights(payload, source=source)
     load_model_state(model, state)
     return _freeze_for_inference(
@@ -105,16 +138,36 @@ def load_frozen_dino_backbone(
     device: torch.device | str,
     dtype: torch.dtype,
 ) -> nn.Module:
-    """Reconstruct the Dinovol teacher backbone from its training checkpoint."""
+    """Reconstruct the Dinovol teacher backbone from its training checkpoint or HF name."""
+
+    from vesuvius.models.build.pretrained_backbones.dinov2 import (
+        _resolve_pretrained_spec,
+    )
+    from vesuvius.models.build.pretrained_backbones.dinovol_2_builder import (
+        build_dinovol_2_backbone,
+    )
 
     source = Path(checkpoint_path)
-    payload = load_checkpoint(source)
+    spec = None if source.exists() else _resolve_pretrained_spec(str(checkpoint_path))
+    if spec is not None:
+        from huggingface_hub import hf_hub_download
+
+        downloaded = Path(
+            hf_hub_download(repo_id=spec["repo_id"], filename=spec["checkpoint"])
+        )
+        payload = load_checkpoint(downloaded)
+        source = downloaded
+    else:
+        payload = load_checkpoint(source)
+
     if not isinstance(payload, Mapping):
         raise ValueError(f"DINO checkpoint {source} must contain a mapping")
     config = payload.get("config")
     if not isinstance(config, Mapping) or not isinstance(config.get("model"), Mapping):
         raise ValueError(f"DINO checkpoint {source} is missing config.model")
     teacher = payload.get("teacher")
+    if not isinstance(teacher, Mapping):
+        teacher = payload.get("student")
     if not isinstance(teacher, Mapping):
         raise ValueError(f"DINO checkpoint {source} is missing teacher weights")
     state = {
@@ -124,12 +177,9 @@ def load_frozen_dino_backbone(
     }
     if not state:
         raise ValueError(f"DINO checkpoint {source} has no teacher.backbone weights")
-    from vesuvius.models.build.pretrained_backbones.dinovol_2_builder import (
-        build_dinovol_2_backbone,
-    )
 
     backbone = build_dinovol_2_backbone(config["model"])
-    backbone.load_pretrained_weights(state)
+    backbone.load_pretrained_weights(state, unchunk=True)
     return _freeze_for_inference(
         backbone,
         device=torch.device(device),
@@ -241,6 +291,65 @@ def _validate_mask(mask: torch.Tensor | None, image: torch.Tensor) -> None:
         )
 
 
+_NOT_FOUND = object()
+
+
+def _config_optional_alias(config: Any, *keys: str, default: Any = None) -> Any:
+    if config is None:
+        return default
+    for key in keys:
+        value = _config_value(config, key, _NOT_FOUND)
+        if value is not _NOT_FOUND and value is not None:
+            return value
+    return default
+
+
+def _isotropic_int(value: Any, *, name: str) -> int:
+    if isinstance(value, (list, tuple)):
+        items = tuple(int(v) for v in value)
+        if not items or len(set(items)) != 1:
+            raise ValueError(
+                f"DinoGuidedLabelGenerator requires isotropic {name}, got {items}"
+            )
+        return items[0]
+    return int(value)
+
+
+def _infer_dino_grid_spec(dino: nn.Module, config: Any = None) -> DinoGridSpec:
+    raw_embed_dim = getattr(dino, "embed_dim", None)
+    default_embed_dim = 864 if raw_embed_dim is None else int(raw_embed_dim)
+
+    raw_patch = getattr(dino, "patch_size", None)
+    default_patch_size = (
+        8 if raw_patch is None else _isotropic_int(raw_patch, name="DINO patch_size")
+    )
+
+    return DinoGridSpec(
+        chunk_size=_isotropic_int(
+            _config_optional_alias(config, "dino_chunk_size", "chunk_size", default=256),
+            name="chunk_size",
+        ),
+        window_size=_isotropic_int(
+            _config_optional_alias(config, "dino_window_size", "window_size", default=128),
+            name="window_size",
+        ),
+        patch_size=_isotropic_int(
+            _config_optional_alias(
+                config,
+                "dino_patch_size",
+                "patch_embed_size",
+                default=default_patch_size,
+            ),
+            name="dino_patch_size",
+        ),
+        embedding_dim=int(
+            _config_optional_alias(
+                config, "dino_embedding_dim", "embedding_dim", default=default_embed_dim
+            )
+        ),
+    )
+
+
 class DinoGuidedLabelGenerator:
     """Intersect a frozen U-Net probability with Dinovol cosine similarity."""
 
@@ -256,10 +365,12 @@ class DinoGuidedLabelGenerator:
         dino_minibatch: int = 8,
         dino_blend_sigma: float = 4.0,
         threshold: float = 0.5,
-        grid: DinoGridSpec = DinoGridSpec(),
+        grid: DinoGridSpec | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.dtype = dtype
+        if grid is None:
+            grid = _infer_dino_grid_spec(dino)
         self.grid = grid
         self.dino_minibatch = int(dino_minibatch)
         if self.dino_minibatch <= 0:
@@ -307,7 +418,6 @@ class DinoGuidedLabelGenerator:
     ) -> DinoGuidedLabelGenerator:
         """Construct from the path-oriented recipe mapping used by training."""
 
-        grid = DinoGridSpec()
         unet = load_frozen_ink_model(
             _config_alias(config, "unet_ckpt", "unet_checkpoint"),
             device=device,
@@ -318,6 +428,7 @@ class DinoGuidedLabelGenerator:
             device=device,
             dtype=dtype,
         )
+        grid = _infer_dino_grid_spec(dino, config=config)
         reference = load_reference_embedding(
             _config_alias(config, "ref_embedding", "reference_embedding"),
             embedding_dim=grid.embedding_dim,
