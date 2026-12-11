@@ -185,20 +185,30 @@ def resample_tifxyz_to_canonical_grid(
     border: float = 0.0,
     max_quad_edge: float = 35.0,
     normal_override: np.ndarray | None = None,
+    allow_partial_quads: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Resample a GT tifxyz surface (R, C, 3) in cube-local ZYX onto a canonical (G, G, 3) arc-length grid."""
+    """Resample a GT tifxyz surface (R, C, 3) in cube-local ZYX onto a canonical (G, G, 3) arc-length grid.
+
+    When `allow_partial_quads=True` (for continuous 49x49 pseudo-GT grids whose `valid` mask marks
+    2-view consensus vertices while non-consensus neighbors still carry smooth 3D View-1 coords),
+    estimates the local Jacobian over a wider 5x5 neighborhood and allows bilinear interpolation
+    when the nearest corner is valid and >= 2 quad corners are valid with smooth edges (< 15 vx),
+    preventing 1-pixel consensus holes from wiping out 2x2 quads.
+    """
     r_tot, c_tot, _ = xyz_zyx.shape
     r0, c0 = int(anchor_rc[0]), int(anchor_rc[1])
     if not (0 <= r0 < r_tot and 0 <= c0 < c_tot and valid[r0, c0]):
         return None
     p0 = xyz_zyx[r0, c0].astype(np.float64)
 
-    # Estimate local tangent basis (dr_vec, dc_vec) robustly over a 3x3 neighborhood around (r0, c0)
-    # so a single pinched or stretched tifxyz quad never rescales the entire canonical grid.
+    # Estimate local tangent basis (dr_vec, dc_vec) robustly over a 3x3 (or 5x5 for pseudo-GT) neighborhood
+    # around (r0, c0) so a single pinched or jittered quad never rescales the entire canonical grid.
+    jac_rad = 2 if allow_partial_quads else 1
+    edge_cap = min(float(max_quad_edge), 15.0) if allow_partial_quads else float(max_quad_edge)
     dr_samples: list[np.ndarray] = []
     dc_samples: list[np.ndarray] = []
-    for rr_i in range(max(0, r0 - 1), min(r_tot, r0 + 2)):
-        for cc_i in range(max(0, c0 - 1), min(c_tot, c0 + 2)):
+    for rr_i in range(max(0, r0 - jac_rad), min(r_tot, r0 + jac_rad + 1)):
+        for cc_i in range(max(0, c0 - jac_rad), min(c_tot, c0 + jac_rad + 1)):
             if not valid[rr_i, cc_i]:
                 continue
             v_r = None
@@ -210,7 +220,7 @@ def resample_tifxyz_to_canonical_grid(
                 v_r = xyz_zyx[rr_i, cc_i] - xyz_zyx[rr_i - 1, cc_i]
             if v_r is not None:
                 n_vr = float(np.linalg.norm(v_r))
-                if 0.25 <= n_vr <= max_quad_edge:
+                if 0.25 <= n_vr <= edge_cap:
                     dr_samples.append(v_r.astype(np.float64))
 
             v_c = None
@@ -222,7 +232,7 @@ def resample_tifxyz_to_canonical_grid(
                 v_c = xyz_zyx[rr_i, cc_i] - xyz_zyx[rr_i, cc_i - 1]
             if v_c is not None:
                 n_vc = float(np.linalg.norm(v_c))
-                if 0.25 <= n_vc <= max_quad_edge:
+                if 0.25 <= n_vc <= edge_cap:
                     dc_samples.append(v_c.astype(np.float64))
 
     if not dr_samples or not dc_samples:
@@ -272,18 +282,34 @@ def resample_tifxyz_to_canonical_grid(
     p01 = xyz_zyx[ri_c, ci_c + 1]
     p11 = xyz_zyx[ri_c + 1, ci_c + 1]
 
-    q_ok = (
-        in_rc
-        & valid[ri_c, ci_c]
-        & valid[ri_c + 1, ci_c]
-        & valid[ri_c, ci_c + 1]
-        & valid[ri_c + 1, ci_c + 1]
-    )
+    if allow_partial_quads:
+        v00 = valid[ri_c, ci_c]
+        v10 = valid[ri_c + 1, ci_c]
+        v01 = valid[ri_c, ci_c + 1]
+        v11 = valid[ri_c + 1, ci_c + 1]
+        n_vcorners = v00.astype(np.int32) + v10.astype(np.int32) + v01.astype(np.int32) + v11.astype(np.int32)
+        nr_idx = np.clip(np.rint(rr).astype(np.int64), 0, r_tot - 1)
+        nc_idx = np.clip(np.rint(cc).astype(np.int64), 0, c_tot - 1)
+        finite_q = (
+            np.isfinite(p00).all(axis=-1)
+            & np.isfinite(p10).all(axis=-1)
+            & np.isfinite(p01).all(axis=-1)
+            & np.isfinite(p11).all(axis=-1)
+        )
+        q_ok = in_rc & finite_q & valid[nr_idx, nc_idx] & (n_vcorners >= 2)
+    else:
+        q_ok = (
+            in_rc
+            & valid[ri_c, ci_c]
+            & valid[ri_c + 1, ci_c]
+            & valid[ri_c, ci_c + 1]
+            & valid[ri_c + 1, ci_c + 1]
+        )
     e1 = np.linalg.norm(p10 - p00, axis=-1)
     e2 = np.linalg.norm(p01 - p00, axis=-1)
     e3 = np.linalg.norm(p11 - p10, axis=-1)
     e4 = np.linalg.norm(p11 - p01, axis=-1)
-    q_ok &= (e1 < max_quad_edge) & (e2 < max_quad_edge) & (e3 < max_quad_edge) & (e4 < max_quad_edge)
+    q_ok &= (e1 < edge_cap) & (e2 < edge_cap) & (e3 < edge_cap) & (e4 < edge_cap)
 
     interp = (
         (1.0 - fr) * (1.0 - fc) * p00
@@ -478,17 +504,27 @@ def discover_windings_in_cube(
             continue
 
         pts_m = c_pts[members]
+        band_m = c_band[members]
         centroid = pts_m.mean(dim=0, keepdim=True)
         dist_c = (pts_m - centroid).norm(dim=-1)
-        anchor_local = int(dist_c.argmin().item())
+        # Pick highest-confidence band voxel within the central 25% of the sheet so the anchor
+        # avoids low-confidence cracks/high-curvature creases near the centroid.
+        k_cent = max(1, min(int(pts_m.shape[0]), max(8, int(round(0.25 * pts_m.shape[0])))))
+        cent_idx = torch.topk(dist_c, k=k_cent, largest=False).indices
+        anchor_local = int(cent_idx[band_m[cent_idx].argmax()].item())
         anchor_idx = members[anchor_local]
         anchor_zyx = c_pts[anchor_idx]
 
-        near = dist_c <= 14.0
-        n_near = c_norm[members[near]] if near.any() else c_norm[anchor_idx : anchor_idx + 1]
-        n0 = c_norm[anchor_idx]
-        n_signs = torch.where((n_near @ n0) >= 0.0, 1.0, -1.0)[:, None]
-        n_avg = F.normalize((n_near * n_signs).mean(dim=0), dim=0, eps=1e-6)
+        dist_anc = (pts_m - anchor_zyx[None, :]).norm(dim=-1)
+        near = dist_anc <= 14.0
+        if near.any():
+            n_near = c_norm[members[near]]
+            b_near = band_m[near].clamp_min(1e-3)
+            n_ref = n_near[b_near.argmax()]
+            n_signs = torch.where((n_near @ n_ref) >= 0.0, 1.0, -1.0)[:, None]
+            n_avg = F.normalize((n_near * n_signs * b_near[:, None]).sum(dim=0), dim=0, eps=1e-6)
+        else:
+            n_avg = c_norm[anchor_idx]
         frame_zyx = canonical_frame_torch(n_avg)
 
         windings.append({
@@ -514,3 +550,573 @@ def discover_windings_in_cube(
             kept.append(cand)
     kept.sort(key=lambda w: float(w["phi_m"].item()))
     return kept
+
+
+@torch.no_grad()
+def discover_windings_from_integer_phase(
+    band_p: torch.Tensor,
+    normal_zyx: torch.Tensor,
+    embedding: torch.Tensor,
+    phase: torch.Tensor,
+    *,
+    band_thresh: float | None = None,
+    border: int | None = None,
+    phase_tol: float = 0.38,
+    min_vox: int | None = None,
+    max_windings: int | None = None,
+    max_candidates: int | None = None,
+    exclude_mask: torch.Tensor | None = None,
+    cc_stride: int = 4,
+) -> list[dict[str, torch.Tensor]]:
+    """Extract distinct windings directly from integer phase level sets phi = k (k in Z).
+
+    Each band voxel is assigned to its nearest integer phase k when |phi - k| <= phase_tol,
+    split into 3D 26-connected components on a coarse (/cc_stride) grid (so rare delaminated or
+    folded sheets sharing k separate cleanly while small cracks stay bridged), and given a
+    band-weighted centroid anchor + local PCA surface normal frame.
+    """
+    from scipy import ndimage as nd
+
+    d, h, w = band_p.shape
+    device = band_p.device
+    large_cube = min(d, h, w) >= 160
+    b_thr = 0.50 if band_thresh is None else float(band_thresh)
+    brd = 0 if border is None else int(border)
+    m_vox = (80 if large_cube else 100) if min_vox is None else int(min_vox)
+    m_wind = (40 if large_cube else 24) if max_windings is None else int(max_windings)
+    m_cand = (48000 if large_cube else 16000) if max_candidates is None else int(max_candidates)
+    cs = max(1, int(cc_stride))
+
+    inner = torch.zeros_like(band_p, dtype=torch.bool)
+    if brd > 0 and brd * 2 < min(d, h, w):
+        inner[brd : d - brd, brd : h - brd, brd : w - brd] = True
+    else:
+        inner[:] = True
+    cand_mask = inner & (band_p > b_thr)
+    if exclude_mask is not None:
+        cand_mask = cand_mask & (~exclude_mask.to(device=device, dtype=torch.bool))
+    cand_zyx = torch.nonzero(cand_mask, as_tuple=False)
+    if cand_zyx.shape[0] < m_vox:
+        return []
+
+    scale_factor = 1.0
+    if cand_zyx.shape[0] > m_cand:
+        stride = max(1, cand_zyx.shape[0] // m_cand)
+        cand_zyx = cand_zyx[::stride]
+        scale_factor = float(stride)
+
+    cz, cy, cx = cand_zyx[:, 0], cand_zyx[:, 1], cand_zyx[:, 2]
+    c_phi = phase[cz, cy, cx].float()
+    c_emb = F.normalize(embedding[:, cz, cy, cx].float().t(), dim=-1, eps=1e-6)
+    c_norm = F.normalize(normal_zyx[:, cz, cy, cx].float().t(), dim=-1, eps=1e-6)
+    c_band = band_p[cz, cy, cx].float()
+    c_pts = cand_zyx.float()
+
+    min_sub = max(6, int(round(m_vox / scale_factor)))
+    k_vox = torch.round(c_phi).long()
+    in_level = (c_phi - k_vox.float()).abs() <= float(phase_tol)
+    if int(in_level.sum().item()) < min_sub:
+        return []
+
+    k_valid = k_vox[in_level]
+    uniq_k, counts_k = torch.unique(k_valid, return_counts=True)
+    keep_k = uniq_k[counts_k >= min_sub].tolist()
+    if not keep_k:
+        return []
+    # Defensive clamp if an unconverged phase field spans hundreds of bogus integer bins
+    if len(keep_k) > max(2 * m_wind, 96):
+        top_k_idx = torch.topk(counts_k, k=max(2 * m_wind, 96)).indices
+        keep_k = sorted(uniq_k[top_k_idx].tolist())
+
+    struct26 = np.ones((3, 3, 3), dtype=np.int32)
+    windings: list[dict[str, torch.Tensor]] = []
+
+    for k_int in keep_k:
+        lvl_idx = torch.nonzero(in_level & (k_vox == int(k_int)), as_tuple=False)[:, 0]
+        if lvl_idx.numel() < min_sub:
+            continue
+
+        # 3D 26-CC on tight bounding box at /cc_stride
+        pts_int = cand_zyx[lvl_idx]
+        g_zyx = (pts_int // cs).cpu().numpy()
+        g_min = g_zyx.min(axis=0)
+        g_rel = g_zyx - g_min
+        g_shape = tuple(int(v) + 1 for v in g_rel.max(axis=0))
+        occ = np.zeros(g_shape, dtype=np.uint8)
+        occ[g_rel[:, 0], g_rel[:, 1], g_rel[:, 2]] = 1
+        cc_vol, n_cc = nd.label(occ, structure=struct26)
+        pt_cc = torch.from_numpy(cc_vol[g_rel[:, 0], g_rel[:, 1], g_rel[:, 2]]).to(device=device)
+
+        for cc_id in range(1, int(n_cc) + 1):
+            members = lvl_idx[pt_cc == cc_id]
+            if members.numel() < min_sub:
+                continue
+
+            pts_m = c_pts[members]
+            band_m = c_band[members].clamp_min(1e-3)
+            centroid = (pts_m * band_m[:, None]).sum(dim=0, keepdim=True) / band_m.sum()
+            dist_c = (pts_m - centroid).norm(dim=-1)
+            k_cent = max(1, min(int(pts_m.shape[0]), max(8, int(round(0.25 * pts_m.shape[0])))))
+            cent_idx = torch.topk(dist_c, k=k_cent, largest=False).indices
+            anchor_local = int(cent_idx[band_m[cent_idx].argmax()].item())
+            anchor_idx = members[anchor_local]
+            anchor_zyx = c_pts[anchor_idx]
+
+            # Prefer geometric band-weighted PCA normal over a 24-vx local sheet patch;
+            # fall back to sign-aligned normal_zyx average if degenerate or too small.
+            dist_anc = (pts_m - anchor_zyx[None, :]).norm(dim=-1)
+            near = dist_anc <= 24.0
+            n_avg: torch.Tensor | None = None
+            if int(near.sum().item()) >= 16:
+                p_near = pts_m[near]
+                w_near = band_m[near]
+                w_norm = w_near / w_near.sum()
+                mu = (p_near * w_norm[:, None]).sum(dim=0, keepdim=True)
+                diff = p_near - mu
+                with torch.autocast(device_type=device.type, enabled=False):
+                    cov = (diff.float() * w_norm.float()[:, None]).t() @ diff.float()
+                    eigvals, eigvecs = torch.linalg.eigh(cov)
+                if float(eigvals[1].item()) > 1e-3 and float(eigvals[0].item()) / float(eigvals[1].item()) <= 0.35:
+                    n_avg = F.normalize(eigvecs[:, 0], dim=0, eps=1e-6)
+            if n_avg is None:
+                near_n = dist_anc <= 14.0
+                if near_n.any():
+                    n_near = c_norm[members[near_n]]
+                    b_near = band_m[near_n]
+                    n_ref = n_near[b_near.argmax()]
+                    n_signs = torch.where((n_near @ n_ref) >= 0.0, 1.0, -1.0)[:, None]
+                    n_avg = F.normalize((n_near * n_signs * b_near[:, None]).sum(dim=0), dim=0, eps=1e-6)
+                else:
+                    n_avg = c_norm[anchor_idx]
+
+            frame_zyx = canonical_frame_torch(n_avg)
+            windings.append({
+                "anchor_zyx": anchor_zyx,
+                "frame_zyx": frame_zyx,
+                "phi_m": torch.tensor(float(k_int), device=device, dtype=torch.float32),
+                "emb_m": F.normalize(c_emb[members].mean(dim=0), dim=0, eps=1e-6),
+                "n_vox": int(round(members.numel() * scale_factor)),
+            })
+
+    windings.sort(key=lambda w: int(w["n_vox"]), reverse=True)
+    windings = windings[:m_wind]
+    windings.sort(key=lambda w: (float(w["phi_m"].item()), -int(w["n_vox"])))
+    return windings
+
+
+def certify_two_view_wrap_ids(
+    phi_v1: np.ndarray,
+    phi_v2: np.ndarray,
+    *,
+    std_v1: np.ndarray | None = None,
+    std_v2: np.ndarray | None = None,
+    max_sheet_std: float = 0.25,
+    max_round_err: float = 0.28,
+    max_view_disagree: float = 0.25,
+) -> np.ndarray:
+    """Certify cycle-consistent relative integer wrap IDs across M sheets from 2 independent views.
+
+    Args:
+        phi_v1: (M,) median predicted phase per sheet from View 1.
+        phi_v2: (M,) median predicted phase per sheet from View 2 (arbitrary global offset & sign).
+        std_v1, std_v2: optional (M,) intra-sheet phase stds for each view.
+        max_sheet_std: reject sheets whose intra-sheet phase std exceeds this threshold in either view.
+        max_round_err: both views' pairwise phase difference must lie within this margin of the same integer.
+        max_view_disagree: max |dphi_v1 - sign * dphi_v2| to certify a pair.
+
+    Returns:
+        (M,) int16 array of 0-based relative integer wrap IDs (consistent across the largest
+        cycle-consistent connected component), with -1 for uncertified/inconsistent sheets.
+    """
+    p1 = np.asarray(phi_v1, dtype=np.float64).reshape(-1)
+    p2_raw = np.asarray(phi_v2, dtype=np.float64).reshape(-1)
+    m = int(p1.shape[0])
+    out = np.full((m,), -1, dtype=np.int16)
+    if m < 2 or p2_raw.shape[0] != m:
+        return out
+
+    elig = np.isfinite(p1) & np.isfinite(p2_raw)
+    if std_v1 is not None:
+        s1 = np.asarray(std_v1, dtype=np.float64).reshape(-1)
+        elig &= np.isfinite(s1) & (s1 <= float(max_sheet_std))
+    if std_v2 is not None:
+        s2 = np.asarray(std_v2, dtype=np.float64).reshape(-1)
+        elig &= np.isfinite(s2) & (s2 <= float(max_sheet_std))
+    idx_e = np.flatnonzero(elig)
+    if idx_e.size < 2:
+        return out
+
+    # Align global sign of View 2 to View 1
+    c1 = p1[idx_e] - p1[idx_e].mean()
+    c2 = p2_raw[idx_e] - p2_raw[idx_e].mean()
+    sign = 1.0 if float(np.dot(c1, c2)) >= 0.0 else -1.0
+    p2 = sign * p2_raw
+
+    # Build certified integer-difference graph
+    adj: dict[int, list[tuple[int, int]]] = {int(i): [] for i in idx_e}
+    for ii in range(idx_e.size):
+        a = int(idx_e[ii])
+        for jj in range(ii + 1, idx_e.size):
+            b = int(idx_e[jj])
+            d1 = float(p1[b] - p1[a])
+            d2 = float(p2[b] - p2[a])
+            k1 = int(round(d1))
+            k2 = int(round(d2))
+            if (
+                k1 == k2
+                and abs(k1) >= 1
+                and abs(d1 - k1) <= float(max_round_err)
+                and abs(d2 - k2) <= float(max_round_err)
+                and abs(d1 - d2) <= float(max_view_disagree)
+            ):
+                adj[a].append((b, k1))
+                adj[b].append((a, -k1))
+
+    # Extract largest connected component and verify cycle consistency via BFS
+    visited_global: set[int] = set()
+    best_assign: dict[int, int] = {}
+    for start in idx_e.tolist():
+        if start in visited_global or not adj[start]:
+            continue
+        # Collect component nodes
+        comp: list[int] = []
+        q = [start]
+        visited_global.add(start)
+        while q:
+            u = q.pop()
+            comp.append(u)
+            for v, _ in adj[u]:
+                if v not in visited_global:
+                    visited_global.add(v)
+                    q.append(v)
+        # Root BFS at highest-degree node in component
+        root = max(comp, key=lambda n: (len(adj[n]), -n))
+        assign: dict[int, int] = {root: 0}
+        bad: set[int] = set()
+        bfs = [root]
+        while bfs:
+            u = bfs.pop(0)
+            if u in bad:
+                continue
+            ku = assign[u]
+            for v, dk in adj[u]:
+                if v in bad:
+                    continue
+                cand_kv = ku + dk
+                if v not in assign:
+                    assign[v] = cand_kv
+                    bfs.append(v)
+                elif assign[v] != cand_kv:
+                    bad.add(v)
+        clean = {u: k for u, k in assign.items() if u not in bad}
+        # Reject any duplicate wrap IDs inside the same component
+        by_k: dict[int, list[int]] = {}
+        for u, k in clean.items():
+            by_k.setdefault(k, []).append(u)
+        clean = {u: k for k, us in by_k.items() if len(us) == 1 for u in us}
+        if len(clean) > len(best_assign):
+            best_assign = clean
+
+    if len(best_assign) < 2:
+        return out
+    min_k = min(best_assign.values())
+    for u, k in best_assign.items():
+        out[u] = np.int16(k - min_k)
+    return out
+
+
+@torch.no_grad()
+def compute_cube_shared_frame(
+    band_p_3d: torch.Tensor,
+    normal_zyx_3d: torch.Tensor,
+    phase_3d: torch.Tensor,
+    *,
+    band_thresh: float = 0.50,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ONE shared cube-level orthonormal frame (3, 3) oriented along increasing phase.
+
+    Returns (frame_cube, n_cube) where:
+      - n_cube (3,) is the dominant band-weighted sheet normal across the cube, oriented so
+        cov(pts @ n_cube, phase) >= 0 (increasing phase always moves along +n_cube).
+      - frame_cube (3, 3) = [tu_cube, tv_cube, n_cube] from canonical_frame_torch(n_cube) with
+        exact n_cube sign preserved so all wraps k = 0..S-1 share aligned (u, v) coordinates.
+    """
+    device = band_p_3d.device
+    bp = band_p_3d.detach().float()
+    nm = normal_zyx_3d.detach().float()
+    ph = phase_3d.detach().float()
+
+    b_mask = bp > float(band_thresh)
+    if int(b_mask.sum().item()) < 32:
+        b_mask = bp > 0.20
+    if int(b_mask.sum().item()) < 8:
+        n_cube = torch.tensor([0.0, 0.0, 1.0], device=device, dtype=torch.float32)
+        return canonical_frame_torch(n_cube), n_cube
+
+    coords = torch.nonzero(b_mask, as_tuple=False)
+    if coords.shape[0] > 48000:
+        coords = coords[:: max(1, coords.shape[0] // 48000)]
+    cz, cy, cx = coords[:, 0], coords[:, 1], coords[:, 2]
+    n_vox = F.normalize(nm[:, cz, cy, cx].t(), dim=-1, eps=1e-6)
+    w_vox = bp[cz, cy, cx].clamp_min(1e-3)
+    wn = w_vox / w_vox.sum()
+    with torch.autocast(device_type=device.type, enabled=False):
+        cov_n = (n_vox.float() * wn.float()[:, None]).t() @ n_vox.float()
+        _, evecs = torch.linalg.eigh(cov_n)
+    n_cube = F.normalize(evecs[:, 2], dim=0, eps=1e-6)
+
+    # Orient n_cube consistently along increasing phase so (pts[k+1] - pts[k]) . n_cube > 0
+    proj = coords.float() @ n_cube
+    p_vals = ph[cz, cy, cx]
+    cov = float(((proj - proj.mean()) * (p_vals - p_vals.mean())).sum().item())
+    if cov < 0.0:
+        n_cube = -n_cube
+
+    # Preserve exact oriented n_cube sign in row 2 of the orthonormal frame
+    fr = canonical_frame_torch(n_cube).clone()
+    if float((fr[2] * n_cube).sum().item()) < 0.0:
+        fr[2] = -fr[2]
+        fr[1] = -fr[1]  # keep right-handed basis (tu x tv = n_cube)
+    return fr, n_cube
+
+
+def _solve_tps_2d_batched(
+    uv_c: torch.Tensor,
+    h_c: torch.Tensor,
+    w_c: torch.Tensor,
+    uv_q: torch.Tensor,
+    *,
+    reg: float = 0.05,
+) -> torch.Tensor:
+    """Batched FP32 regularized 2D TPS solve: uv_c (B, C, 2), h_c (B, C, 1), w_c (B, C), uv_q (B, N, 2) -> (B, N)."""
+    b, c, _ = uv_c.shape
+    device = uv_c.device
+    uv_f = uv_c.float()
+    h_f = h_c.float()
+    w_f = w_c.float()
+    uv_qf = uv_q.float()
+
+    with torch.autocast(device_type=device.type, enabled=False):
+        r2 = torch.cdist(uv_f, uv_f).square().clamp_min(1e-8)
+        k_mat = 0.5 * r2 * torch.log(r2)
+        p_mat = torch.cat([torch.ones((b, c, 1), device=device, dtype=torch.float32), uv_f], dim=-1)
+        a_mat = torch.zeros((b, c + 3, c + 3), device=device, dtype=torch.float32)
+        a_mat[:, :c, :c] = k_mat
+        diag_i = torch.arange(c, device=device)
+        a_mat[:, diag_i, diag_i] += float(reg) / w_f.clamp_min(1e-4)
+        a_mat[:, :c, c:] = p_mat
+        a_mat[:, c:, :c] = p_mat.transpose(1, 2)
+        rhs = torch.zeros((b, c + 3, 1), device=device, dtype=torch.float32)
+        rhs[:, :c] = h_f
+        try:
+            sol = torch.linalg.solve(a_mat, rhs)
+        except RuntimeError:
+            sol = torch.linalg.lstsq(a_mat, rhs).solution
+        r2_q = torch.cdist(uv_qf, uv_f).square().clamp_min(1e-8)
+        k_q = 0.5 * r2_q * torch.log(r2_q)
+        p_q = torch.cat([torch.ones((b, uv_qf.shape[1], 1), device=device, dtype=torch.float32), uv_qf], dim=-1)
+        return (k_q @ sol[:, :c] + p_q @ sol[:, c:])[..., 0]
+
+
+@torch.no_grad()
+def fit_tps_grid_from_level_set(
+    band_p: torch.Tensor,
+    phase: torch.Tensor,
+    embedding: torch.Tensor | None,
+    cube_idx: torch.Tensor,
+    anchor_zyx: torch.Tensor,
+    frame_zyx: torch.Tensor,
+    phi_m: torch.Tensor,
+    emb_m: torch.Tensor | None,
+    *,
+    grid_size: int = 49,
+    spacing: float = 5.0,
+    n_ctrl: int = 256,
+    reg: float = 0.05,
+    clip_res_vx: float = 4.0,
+    phase_tol: float = 0.38,
+    band_thresh: float = 0.50,
+    cc_stride: int = 4,
+    training_augment: bool = False,
+    grid_origin_zyx: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fit batched regularized 2D heightfield TPS sheets directly to phase level sets M_k -> (M, G, G, 3).
+
+    For each target sheet m in cube b, extracts candidate voxels in M_k = (band_p > band_thresh) &
+    (|phase - phi_m| <= phase_tol), isolates the 3D 26-connected component nearest to anchor_zyx,
+    solves a single batched FP32 band-weighted normalized 2D TPS with 1-step outlier downweighting
+    across all valid sheets, and evaluates on the (G, G) grid. Falls back cleanly to the tangent
+    plane if M_k has too few points.
+    """
+    from scipy import ndimage as nd
+
+    m = int(cube_idx.shape[0])
+    device = anchor_zyx.device
+    g = int(grid_size)
+    if m == 0:
+        return anchor_zyx.new_zeros((0, g, g, 3), dtype=torch.float32)
+
+    origins = anchor_zyx.float() if grid_origin_zyx is None else grid_origin_zyx.float()
+    pts_out = make_plane_grid_torch(origins, frame_zyx.float(), g, float(spacing))
+    scale = 100.0
+    span_half = 0.5 * (g - 1) * float(spacing)
+    lin = torch.linspace(-span_half / scale, span_half / scale, g, device=device, dtype=torch.float32)
+    uu, vv = torch.meshgrid(lin, lin, indexing="ij")
+    uv_g = torch.stack((uu.reshape(-1), vv.reshape(-1)), dim=-1)  # (G*G, 2)
+    h_clamp = 1.5 * span_half
+    struct26 = np.ones((3, 3, 3), dtype=np.int32)
+    cs = max(1, int(cc_stride))
+    c_lim = int(n_ctrl)
+
+    b_vol = band_p.detach().float()
+    p_vol = phase.detach().float()
+    e_vol = embedding.detach().float() if embedding is not None else None
+    d_sz, h_sz, w_sz = b_vol.shape[2:]
+    emb_half = e_vol is not None and e_vol.shape[2:] != (d_sz, h_sz, w_sz)
+
+    valid_sids: list[int] = []
+    uv_list: list[torch.Tensor] = []
+    h_list: list[torch.Tensor] = []
+    w_list: list[torch.Tensor] = []
+
+    for bi in torch.unique(cube_idx).tolist():
+        sel = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0]
+        if sel.numel() == 0:
+            continue
+        bp_b = b_vol[bi, 0]
+        ph_b = p_vol[bi, 0]
+        cand = torch.nonzero(bp_b > float(band_thresh), as_tuple=False)
+        if cand.shape[0] < 16:
+            continue
+        if cand.shape[0] > 48000:
+            cand = cand[:: max(1, cand.shape[0] // 48000)]
+        cz, cy, cx = cand[:, 0], cand[:, 1], cand[:, 2]
+        c_pts = cand.float()
+        c_phi = ph_b[cz, cy, cx]
+        c_bp = bp_b[cz, cy, cx]
+        if e_vol is not None and emb_m is not None:
+            if emb_half:
+                ez = (cz // 2).clamp(max=e_vol.shape[2] - 1)
+                ey = (cy // 2).clamp(max=e_vol.shape[3] - 1)
+                ex = (cx // 2).clamp(max=e_vol.shape[4] - 1)
+                c_emb = F.normalize(e_vol[bi, :, ez, ey, ex].t(), dim=-1, eps=1e-6)
+            else:
+                c_emb = F.normalize(e_vol[bi, :, cz, cy, cx].t(), dim=-1, eps=1e-6)
+        else:
+            c_emb = None
+
+        # Precompute coarse /cs grid coords on CPU once per cube to avoid per-sheet GPU->CPU syncs
+        cand_g_np = (cand // cs).cpu().numpy()
+
+        for si in sel.tolist():
+            m_sel = (c_phi - float(phi_m[si].item())).abs() <= float(phase_tol)
+            if int(m_sel.sum().item()) < 16:
+                continue
+            if c_emb is not None and emb_m is not None:
+                cos_m = c_emb[m_sel] @ F.normalize(emb_m[si].float(), dim=0, eps=1e-6)
+                m_emb = cos_m > 0.25
+                if int(m_emb.sum().item()) >= 48:
+                    idx_all = torch.nonzero(m_sel, as_tuple=False)[:, 0]
+                    m_sel = torch.zeros_like(m_sel)
+                    m_sel[idx_all[m_emb]] = True
+
+            pts_m = c_pts[m_sel]
+            w_m = c_bp[m_sel]
+            anc = anchor_zyx[si].float()
+            fr = frame_zyx[si].float()
+
+            # Isolate 3D connected component closest to anchor_zyx so disconnected sheets sharing k never mix
+            g_zyx = cand_g_np[m_sel.cpu().numpy()]
+            g_rel = g_zyx - g_zyx.min(axis=0)
+            g_shape = tuple(int(v) + 1 for v in g_rel.max(axis=0))
+            occ = np.zeros(g_shape, dtype=np.uint8)
+            occ[g_rel[:, 0], g_rel[:, 1], g_rel[:, 2]] = 1
+            cc_vol, n_cc = nd.label(occ, structure=struct26)
+            if n_cc > 1:
+                pt_cc = torch.from_numpy(cc_vol[g_rel[:, 0], g_rel[:, 1], g_rel[:, 2]]).to(device=device)
+                best_cc = 1
+                best_d = 1e9
+                for cid in range(1, int(n_cc) + 1):
+                    cm = pt_cc == cid
+                    if int(cm.sum().item()) < 16:
+                        continue
+                    dc = float((pts_m[cm] - anc[None, :]).norm(dim=-1).min().item())
+                    if dc < best_d:
+                        best_d = dc
+                        best_cc = cid
+                keep_cc = pt_cc == best_cc
+                if int(keep_cc.sum().item()) >= 16:
+                    pts_m = pts_m[keep_cc]
+                    w_m = w_m[keep_cc]
+
+            # Training-only hole dropout on M_k so the 2D U-Net learns to bridge cracks/missing bands
+            if training_augment and pts_m.shape[0] > 96 and float(torch.rand((), device=device).item()) < 0.40:
+                hole_center = pts_m[int(torch.randint(0, pts_m.shape[0], (1,), device=device).item())]
+                hole_rad = 18.0 + 18.0 * float(torch.rand((), device=device).item())
+                keep_h = (pts_m - hole_center[None, :]).norm(dim=-1) > hole_rad
+                if int(keep_h.sum().item()) >= 48:
+                    pts_m = pts_m[keep_h]
+                    w_m = w_m[keep_h]
+
+            tu, tv, nn_v = fr[0], fr[1], fr[2]
+            orig = origins[si]
+            rel = pts_m - orig[None, :]
+            u = (rel @ tu) / scale
+            v = (rel @ tv) / scale
+            h = rel @ nn_v
+            n_pts = pts_m.shape[0]
+            if n_pts >= c_lim:
+                if training_augment:
+                    idx_c = torch.randperm(n_pts, device=device)[:c_lim]
+                else:
+                    gen = torch.Generator(device=device).manual_seed(0)
+                    idx_c = torch.randperm(n_pts, generator=gen, device=device)[:c_lim]
+                uv_c = torch.stack((u[idx_c], v[idx_c]), dim=-1)
+                h_c = h[idx_c, None]
+                w_c = w_m[idx_c].clamp_min(0.1)
+            else:
+                # Pad short sheets to c_lim with negligible weight so all sheets solve in one GPU batch
+                pad_n = c_lim - n_pts
+                uv_pad = torch.zeros((pad_n, 2), device=device, dtype=torch.float32)
+                h_pad = torch.zeros((pad_n, 1), device=device, dtype=torch.float32)
+                w_pad = torch.full((pad_n,), 1e-4, device=device, dtype=torch.float32)
+                uv_c = torch.cat((torch.stack((u, v), dim=-1), uv_pad), dim=0)
+                h_c = torch.cat((h[:, None], h_pad), dim=0)
+                w_c = torch.cat((w_m.clamp_min(0.1), w_pad), dim=0)
+
+            valid_sids.append(si)
+            uv_list.append(uv_c)
+            h_list.append(h_c)
+            w_list.append(w_c)
+
+    if not valid_sids:
+        return pts_out
+
+    uv_b = torch.stack(uv_list, dim=0)
+    h_b = torch.stack(h_list, dim=0)
+    w_b = torch.stack(w_list, dim=0)
+    if float(clip_res_vx) > 0.0:
+        h_fit = _solve_tps_2d_batched(uv_b, h_b, w_b, uv_b, reg=reg)
+        ok = (h_fit - h_b[:, :, 0]).abs() <= float(clip_res_vx)
+        # Keep original weights if too many points would be clipped
+        enough = (ok & (w_b > 1e-3)).sum(dim=1, keepdim=True) >= 12
+        w_b = torch.where(enough & (~ok), torch.full_like(w_b, 1e-4), w_b)
+
+    uv_gb = uv_g[None].expand(len(valid_sids), -1, -1)
+    h_g = _solve_tps_2d_batched(uv_b, h_b, w_b, uv_gb, reg=reg).reshape(len(valid_sids), g, g)
+    h_g = h_g.clamp(-h_clamp, h_clamp)
+    if training_augment:
+        noise_lo = torch.randn((len(valid_sids), 1, 5, 5), device=device, dtype=torch.float32) * 1.5
+        noise_hi = F.interpolate(noise_lo, size=(g, g), mode="bilinear", align_corners=True)[:, 0].clamp(-4.0, 4.0)
+        h_g = h_g + noise_hi
+
+    sid_t = torch.tensor(valid_sids, device=device, dtype=torch.long)
+    orig_s = origins[sid_t]
+    fr_s = frame_zyx[sid_t].float()
+    pts_out[sid_t] = (
+        orig_s[:, None, None, :]
+        + (uu * scale)[None, :, :, None] * fr_s[:, 0, None, None, :]
+        + (vv * scale)[None, :, :, None] * fr_s[:, 1, None, None, :]
+        + h_g[..., None] * fr_s[:, 2, None, None, :]
+    )
+    return pts_out

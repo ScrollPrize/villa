@@ -26,6 +26,7 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
 )
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     ConvGNSiLU3d,
+    ConvGNSiLUConv3d,
     convert_conv3d_to_channels_last_3d,
     group_norm_3d,
     trilinear_upsample_3d,
@@ -67,12 +68,22 @@ class AtlasWindingModel(nn.Module):
         pretrained: bool = True,
         token_refine_dilations: tuple[int, ...] = (),
         half_res_winding_heads: bool = False,
+        winding_head_mode: str | None = None,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.grad_checkpointing = bool(grad_checkpointing)
         self.token_refine_dilations = tuple(int(d) for d in token_refine_dilations)
-        self.half_res_winding_heads = bool(half_res_winding_heads)
+        if winding_head_mode is None:
+            resolved_mode = "half" if half_res_winding_heads else "full"
+        else:
+            resolved_mode = str(winding_head_mode).strip().lower()
+        if resolved_mode not in ("full", "half", "half_res_fuse"):
+            raise ValueError(
+                f"Unknown winding_head_mode={winding_head_mode!r}; expected 'full', 'half', or 'half_res_fuse'"
+            )
+        self.winding_head_mode = resolved_mode
+        self.half_res_winding_heads = resolved_mode == "half"
         if pretrained:
             self.atlas = AtlasMiniH.from_pretrained()
             # Enable gradient checkpointing on backbone blocks if requested
@@ -87,7 +98,6 @@ class AtlasWindingModel(nn.Module):
             )
 
         c3, _, c1, c0 = WIDTHS  # (120, 88, 56, 32)
-        head_in = (c1 + 32) if self.half_res_winding_heads else (c0 + 32)
         # Optional zero-init residual 3D refinement on /8 ViT tokens (480 ch @ D/8^3),
         # shared by both the 3D U-Net winding decoder and downstream surface decoder.
         self.token_refine: nn.Module | None = (
@@ -102,17 +112,39 @@ class AtlasWindingModel(nn.Module):
             nn.GroupNorm(8, 32),
             nn.SiLU(),
         )
-        # Same-winding cosine-similarity embedding head (full-res or /2 half-res)
-        self.embed_head = nn.Sequential(
-            Block(head_in, 48),
-            nn.Conv3d(48, self.embed_dim, 1),
-        )
-        # Winding phase head (multi-scale: fine/half decoder + global /8 DINOvol tokens)
-        self.phase_head = nn.Sequential(
-            Block(head_in, 48),
-            Block(48, 32),
-            nn.Conv3d(32, 1, 1),
-        )
+        self.winding_stem: nn.Module | None = None
+        if self.winding_head_mode == "half_res_fuse":
+            # Shared heavy 3x3x3 conv stem at /2 (96^3), trilinearly upsampled & fused with full-res
+            # decoder `feat` (32 ch) via lightweight 1x1x1 MLPs at full 192^3 resolution.
+            self.winding_stem = nn.Sequential(
+                Block(c1 + 32, 48),
+                Block(48, 32),
+            )
+            self.embed_head = ConvGNSiLUConv3d(
+                nn.Conv3d(c0 + 32, 48, 1, bias=False),
+                nn.GroupNorm(8, 48),
+                nn.SiLU(),
+                nn.Conv3d(48, self.embed_dim, 1),
+            )
+            self.phase_head = ConvGNSiLUConv3d(
+                nn.Conv3d(c0 + 32, 48, 1, bias=False),
+                nn.GroupNorm(8, 48),
+                nn.SiLU(),
+                nn.Conv3d(48, 1, 1),
+            )
+        else:
+            head_in = (c1 + 32) if self.half_res_winding_heads else (c0 + 32)
+            # Same-winding cosine-similarity embedding head (full-res or /2 half-res)
+            self.embed_head = nn.Sequential(
+                Block(head_in, 48),
+                nn.Conv3d(48, self.embed_dim, 1),
+            )
+            # Winding phase head (multi-scale: fine/half decoder + global /8 DINOvol tokens)
+            self.phase_head = nn.Sequential(
+                Block(head_in, 48),
+                Block(48, 32),
+                nn.Conv3d(32, 1, 1),
+            )
         # Small initial phase output scale so training starts smoothly without extreme gradients
         nn.init.normal_(self.phase_head[-1].weight, std=0.01)
         nn.init.zeros_(self.phase_head[-1].bias)
@@ -120,9 +152,16 @@ class AtlasWindingModel(nn.Module):
         self.set_trainable_blocks(trainable_blocks)
         self._channels_last_3d = False
 
+    def winding_head_modules(self) -> tuple[nn.Module, ...]:
+        mods: list[nn.Module] = [self.token_ctx]
+        if self.winding_stem is not None:
+            mods.append(self.winding_stem)
+        mods.extend((self.embed_head, self.phase_head))
+        return tuple(mods)
+
     def enable_channels_last_3d(self) -> None:
         """Convert 3D decoder & winding head conv weights to channels_last_3d (zero numeric change)."""
-        for mod in (self.atlas.decoder, self.token_ctx, self.embed_head, self.phase_head):
+        for mod in (self.atlas.decoder, *self.winding_head_modules()):
             convert_conv3d_to_channels_last_3d(mod)
         if self.token_refine is not None:
             convert_conv3d_to_channels_last_3d(self.token_refine)
@@ -183,7 +222,24 @@ class AtlasWindingModel(nn.Module):
                 band = dec.band(feat).float()
                 normal = F.normalize(dec.normal(feat).float(), dim=1, eps=1e-6)
 
-            if self.half_res_winding_heads:
+            if self.winding_head_mode == "half_res_fuse":
+                ctx_half = trilinear_upsample_3d(self.token_ctx(tokens), (d // 2, h // 2, w // 2))
+                fused_half = torch.cat((y_half, ctx_half.to(y_half.dtype)), dim=1)
+                if use_ckpt:
+                    stem_half = checkpoint(self.winding_stem, fused_half, use_reentrant=False)
+                else:
+                    stem_half = self.winding_stem(fused_half)
+                stem_full = trilinear_upsample_3d(stem_half, (d, h, w))
+                fused = torch.cat((feat, stem_full.to(feat.dtype)), dim=1)
+                if use_ckpt:
+                    embedding = F.normalize(checkpoint(self.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)
+                    phase = checkpoint(self.phase_head, fused, use_reentrant=False).float()
+                else:
+                    embedding = F.normalize(self.embed_head(fused).float(), dim=1, eps=1e-6)
+                    phase = self.phase_head(fused).float()
+                emb_half = None
+                phase_half = None
+            elif self.half_res_winding_heads:
                 ctx_half = trilinear_upsample_3d(self.token_ctx(tokens), (d // 2, h // 2, w // 2))
                 fused_half = torch.cat((y_half, ctx_half.to(y_half.dtype)), dim=1)
                 if use_ckpt:
@@ -242,11 +298,7 @@ class AtlasWindingModel(nn.Module):
         backbone_lr: float,
         token_refine_lr: float | None = None,
     ):
-        head_params = (
-            list(self.token_ctx.parameters())
-            + list(self.embed_head.parameters())
-            + list(self.phase_head.parameters())
-        )
+        head_params = [p for mod in self.winding_head_modules() for p in mod.parameters()]
         dec_params = list(self.atlas.decoder.parameters())
         bb_params = [p for p in self.atlas.backbone.parameters() if p.requires_grad]
         groups = [

@@ -24,7 +24,10 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     AtlasSurfaceDataset,
     collate_surface_batch,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
+from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+    compute_surface_valid_mask,
+    surface_decoder_loss,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
 
 
@@ -70,7 +73,12 @@ def _save_all_windings_figure(
     surf_pts_all = []
     if pred is not None:
         p33 = pred["pts_33"].detach().float().cpu().numpy()
-        v33 = (pred["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5)
+        if "valid_mask" in pred:
+            v33 = pred["valid_mask"].detach().bool().cpu().numpy()
+        elif "valid_33" in pred:
+            v33 = (pred["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5)
+        else:
+            v33 = compute_surface_valid_mask(pred["pts_33"], enc).cpu().numpy()
         hi_sz = max(129, (p33.shape[1] - 1) * 4 + 1)
         for wi in range(p33.shape[0]):
             pt_t = torch.from_numpy(p33[wi]).permute(2, 0, 1)[None]
@@ -243,7 +251,12 @@ def run_validation(
                 tdir = out_dir / "val_tifxyz" / f"step_{step:06d}"
                 tdir.mkdir(parents=True, exist_ok=True)
                 p33 = inf["pred"]["pts_33"].detach().float().cpu().numpy()
-                v33 = inf["pred"]["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5
+                if "valid_mask" in inf["pred"]:
+                    v33 = inf["pred"]["valid_mask"].detach().bool().cpu().numpy()
+                elif "valid_33" in inf["pred"]:
+                    v33 = inf["pred"]["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5
+                else:
+                    v33 = compute_surface_valid_mask(inf["pred"]["pts_33"], inf["enc"]).cpu().numpy()
                 lo_xyz = np.array([lx, ly, lz], dtype=np.float32)
                 for wi in range(p33.shape[0]):
                     if int(v33[wi].sum()) < 25:

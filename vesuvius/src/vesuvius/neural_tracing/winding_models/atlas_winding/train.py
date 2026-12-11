@@ -39,8 +39,6 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
     band_normal_loss,
     contrastive_embedding_loss,
     isophase_and_stability_loss,
-    shifted_crop_consistency_loss,
-    unlabeled_self_supervision_loss,
     winding_count_and_teacher_loss,
 )
 from vesuvius.neural_tracing.winding_models.atlas_winding.model import (
@@ -687,41 +685,17 @@ def main():
                     dense_weight=dw,
                 )
 
-                l_mv = ct.new_zeros((), dtype=torch.float32)
-                m_mv = {"mv_phase_loss": l_mv, "mv_sim_loss": l_mv}
-                if bool(has_pair.any()):
-                    ct_pair = batch["ct_pair"].to(device, non_blocking=True)
-                    shift_zyx = batch["shift_zyx"].to(device, non_blocking=True)
-                    sel_idx = torch.nonzero(has_pair, as_tuple=False)[:1, 0]
-                    with torch.set_grad_enabled(not args.mv_stop_grad), torch.autocast("cuda", dtype=torch.bfloat16):
-                        out_b = model(ct_pair[sel_idx])
-                    l_mv, m_mv = shifted_crop_consistency_loss(
-                        out["phase"][sel_idx], out["embedding"][sel_idx],
-                        out_b["phase"], out_b["embedding"],
-                        shift_zyx[sel_idx], torch.ones(len(sel_idx), dtype=torch.bool, device=device),
-                    )
-
-                if args.unlabeled_loss_weight > 0.0:
-                    l_unlab, m_unlab = unlabeled_self_supervision_loss(
-                        out["phase"], out["embedding"], out["band"], out["normal"], code
-                    )
-                else:
-                    l_unlab = ct.new_zeros((), dtype=torch.float32)
-                    m_unlab = {}
-
                 loss = (
                     0.5 * l_bn
                     + 1.0 * l_emb
                     + 1.5 * l_iso
                     + 1.0 * l_wc
-                    + 0.3 * l_mv
-                    + args.unlabeled_loss_weight * l_unlab
                     + 0.0 * (out["band"].sum() + out["normal"].sum() + out["embedding"].sum() + out["phase"].sum())
                 )
                 with sync_ctx:
                     (loss / args.accum).backward()
                 step_loss += float(loss.item()) / args.accum
-                for md in (m_bn, m_emb, m_iso, m_wc, m_mv, m_unlab):
+                for md in (m_bn, m_emb, m_iso, m_wc):
                     for k, v in md.items():
                         step_m[k] = step_m.get(k, 0.0) + float(v.item()) / args.accum
 

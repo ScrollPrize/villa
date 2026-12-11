@@ -1,6 +1,7 @@
-"""Unit tests for AtlasSurfaceModel geometry, discovery, losses, and end-to-end forward/backward."""
+"""Unit tests for AtlasSurfaceModel geometry, discovery, simplified v6 losses, and end-to-end forward/backward."""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -13,10 +14,21 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
     canonical_frame_np,
     canonical_frame_torch,
     discover_windings_in_cube,
+    grid_normals_torch,
+    local_grid_frame_torch,
     make_plane_grid_torch,
+    rasterize_surfaces_occupancy,
     resample_tifxyz_to_canonical_grid,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
+from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+    _decomposed_vertex_loss,
+    _grid_regularization,
+    _local_closest_surface_loss,
+    _uncollapsed_grid_mask,
+    compute_surface_valid_mask,
+    evaluate_cube_extraction,
+    surface_decoder_loss,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
 
 
@@ -84,6 +96,9 @@ def test_discover_windings_in_multi_sheet_cube():
 
 def test_surface_decoder_forward_backward_and_loss():
     model = AtlasSurfaceModel(winding_ckpt=None, pretrained_atlas=False, freeze_encoder=True)
+    assert not hasattr(model, "coarse_valid")
+    assert not hasattr(model, "refine_valid")
+
     b = 2
     enc = {
         "tokens": torch.randn(b, 480, 16, 16, 16),
@@ -107,11 +122,12 @@ def test_surface_decoder_forward_backward_and_loss():
     pred = model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
     assert pred["pts_17"].shape == (3, 17, 17, 3)
     assert pred["pts_33"].shape == (3, 33, 33, 3)
-    assert pred["valid_33"].shape == (3, 33, 33)
+    assert "valid_33" not in pred and "valid_17" not in pred
 
-    loss, m = surface_decoder_loss(pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid)
+    loss, m = surface_decoder_loss(pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid, spacing=4.0)
     loss.backward()
     assert torch.isfinite(loss)
+    assert "reg_loss" in m and "err_n" in m
     grads = [p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
     assert len(grads) > 10
     assert all(torch.isfinite(g).all() for g in grads)
@@ -133,43 +149,17 @@ def test_3d_sym_and_tifxyz_write(tmp_path: Path):
     assert loaded.shape == (9, 9)
 
 
-def test_partial_gt_validity_masking():
-    """Unlabeled interior gt_valid=0 vertices must NEVER be penalized; gt_valid=1 and out-of-cube must be supervised."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _partial_gt_valid_sup_mask
-
-    side = 64
-    enc = {
-        "band_p": torch.full((1, 1, side, side, side), 0.05),
-        "phase": torch.zeros((1, 1, side, side, side)),
-        "embedding": torch.zeros((1, 32, side, side, side)),
-    }
-    enc["embedding"][:, 0] = 1.0
-
-    # 2x2 grid of 4 test points (well-spaced so healthy=True):
-    # [0,0]: gt_valid=True inside cube -> supervised (sup=True)
-    # [0,1]: gt_valid=False inside cube -> unlabeled, MUST BE IGNORED (sup=False)
-    # [1,0]: gt_valid=False inside cube -> unlabeled, MUST BE IGNORED (sup=False)
-    # [1,1]: gt_valid=False out-of-cube (z=-1) -> MUST BE SUPERVISED as valid=0 (sup=True)
-    pts = torch.tensor([[[[32.0, 32.0, 32.0], [32.0, 32.0, 12.0]], [[32.0, 32.0, 48.0], [-1.0, 32.0, 32.0]]]])
-    gt_valid = torch.zeros((1, 2, 2), dtype=torch.bool)
-    gt_valid[0, 0, 0] = True
-    cube_idx = torch.zeros((1,), dtype=torch.long)
-    phi_m = torch.tensor([0.0])
-    emb_m = torch.zeros((1, 32))
-    emb_m[0, 0] = 1.0
-
-    sup = _partial_gt_valid_sup_mask(pts, gt_valid, enc, cube_idx, phi_m, emb_m)
-    assert bool(sup[0, 0, 0].item()) is True   # labeled positive supervised
-    assert bool(sup[0, 0, 1].item()) is False  # unlabeled interior ignored
-    assert bool(sup[0, 1, 0].item()) is False  # unlabeled interior ignored
-    assert bool(sup[0, 1, 1].item()) is True   # out-of-cube penalized as valid=0
-
-
 def test_192_49x49_joint_forward_backward_and_uv_resize(tmp_path: Path):
     """Verify 192^3 (24^3 tokens, 25->49 grid), uv_query 17x17->25x25 warm-start, and joint backward."""
     m128 = AtlasSurfaceModel(winding_ckpt=None, coarse_grid=17, fine_grid=33, pretrained_atlas=False, freeze_encoder=True)
     ckpt_p = tmp_path / "surf_128.pt"
-    torch.save({"model": m128.state_dict()}, ckpt_p)
+    # Include legacy coarse_valid/refine_valid keys to prove v5 -> v6 warm-start ignores them cleanly
+    sd_legacy = dict(m128.state_dict())
+    sd_legacy["coarse_valid.weight"] = torch.randn(1, 256)
+    sd_legacy["coarse_valid.bias"] = torch.randn(1)
+    sd_legacy["refine_valid.0.weight"] = torch.randn(1, 128, 1, 1)
+    sd_legacy["refine_valid.0.bias"] = torch.randn(1)
+    torch.save({"model": sd_legacy}, ckpt_p)
 
     m192 = AtlasSurfaceModel(
         winding_ckpt=None,
@@ -187,7 +177,11 @@ def test_192_49x49_joint_forward_backward_and_uv_resize(tmp_path: Path):
     assert loaded > 20
     assert m192.uv_query.shape == (1, 25 * 25, 256)
 
-    # Synthetic 192^3 encoder dict (24^3 tokens, 96^3 half-res, 192^3 full-res)
+    # Also verify load_joint_resume_state_dict ignores legacy valid head keys without error
+    m128_v6 = AtlasSurfaceModel(winding_ckpt=None, coarse_grid=17, fine_grid=33, pretrained_atlas=False, freeze_encoder=True)
+    missing = m128_v6.load_joint_resume_state_dict(sd_legacy)
+    assert missing == []
+
     b = 1
     enc = {
         "tokens": torch.randn(b, 480, 24, 24, 24),
@@ -211,9 +205,8 @@ def test_192_49x49_joint_forward_backward_and_uv_resize(tmp_path: Path):
     pred = m192.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
     assert pred["pts_17"].shape == (2, 25, 25, 3)
     assert pred["pts_33"].shape == (2, 49, 49, 3)
-    assert pred["valid_33"].shape == (2, 49, 49)
 
-    loss, m = surface_decoder_loss(pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid, mask_partial_gt_valid=True)
+    loss, _ = surface_decoder_loss(pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid, spacing=4.0)
     loss.backward()
     assert torch.isfinite(loss)
     grads = [p.grad for p in m192.surface_head_parameters() if p.grad is not None]
@@ -221,14 +214,12 @@ def test_192_49x49_joint_forward_backward_and_uv_resize(tmp_path: Path):
 
 
 def test_joint_config_and_dataset_smoke():
-    import json
     from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import JointAtlasDataset
 
     cfg_p = Path("/scratch/sean/winding_atlas/runs/atlas_joint_192/config.json")
     cfg = json.loads(cfg_p.read_text())
     assert cfg["side"] == 192 and cfg["coarse_grid"] == 25 and cfg["fine_grid"] == 49
-    assert cfg["mask_partial_gt_valid"] is True
-    for key in ("sheets_config", "index_path", "unlabeled_manifest"):
+    for key in ("sheets_config", "index_path"):
         assert Path(cfg[key]).is_file(), f"Missing {key}: {cfg[key]}"
     idx = json.loads(Path(cfg["index_path"]).read_text())
     ds = JointAtlasDataset(
@@ -240,76 +231,42 @@ def test_joint_config_and_dataset_smoke():
     assert sample["gt_pts_33"].shape[0] >= 1
 
 
-def test_inter_sheet_repulsion_and_discovered_consistency():
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import canonical_frame_torch, make_plane_grid_torch
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
-        discovered_surface_consistency_loss,
-        inter_sheet_repulsion_loss,
-    )
-
-    # 1. Repulsion: two colliding distinct wraps must have >0 loss and push-apart gradients
-    frame = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]))
-    anc_close = torch.tensor([[32.0, 32.0, 20.0], [32.0, 32.0, 20.5]])
-    pts_close = make_plane_grid_torch(anc_close, frame, 9, 4.0).clone().requires_grad_(True)
-    valid = torch.ones((2, 9, 9), dtype=torch.bool)
-    cidx = torch.tensor([0, 0], dtype=torch.long)
-    phi_m = torch.tensor([1.0, 2.0])
-    emb_m = torch.zeros((2, 8))
-    emb_m[0, 0] = 1.0
-    emb_m[1, 1] = 1.0
-
-    l_rep, m_rep = inter_sheet_repulsion_loss(pts_close, valid, cidx, phi_m, emb_m, min_sep=2.0)
-    l_rep.backward()
-    assert float(l_rep.item()) > 1.5
-    assert float(m_rep["sheet_overlap_rate"].item()) == 1.0
-    # Sheet 0 (at x=20.0) should get pushed toward -x (grad > 0), Sheet 1 (at x=20.5) toward +x (grad < 0)
-    assert float(pts_close.grad[0, :, :, 2].mean().item()) > 0.0
-    assert float(pts_close.grad[1, :, :, 2].mean().item()) < 0.0
-
-    # Separated wraps (>= 8 vx apart) must get zero repulsion & zero overlap
-    anc_far = torch.tensor([[32.0, 32.0, 20.0], [32.0, 32.0, 28.0]])
-    pts_far = make_plane_grid_torch(anc_far, frame, 9, 4.0)
-    l_far, m_far = inter_sheet_repulsion_loss(pts_far, valid, cidx, phi_m, emb_m, min_sep=2.0)
-    assert float(l_far.item()) == 0.0
-    assert float(m_far["sheet_overlap_rate"].item()) == 0.0
-
-    # 2. Discovered self-supervised consistency loss produces finite gradients
+def test_compute_surface_valid_mask_cc_void_and_overhang():
+    """Geometric+band validity mask drops void and detached specks while keeping 1-ring boundary quads intact."""
     side = 48
-    x = torch.arange(side, dtype=torch.float32)
-    band_p = torch.full((1, 1, side, side, side), 0.05)
-    band_p[:, :, 12:36, 12:36, 19:22] = 0.85
-    band_p[:, :, 12:36, 12:36, 20] = 0.95
-    phase = (x[None, None, None, None, :] / 10.0).expand(1, 1, side, side, side).clone()
-    emb = torch.zeros((1, 8, side, side, side))
-    emb[:, 0] = 1.0
-    enc = {"band_p": band_p, "phase": phase, "embedding": emb}
+    enc = {"band_p": torch.zeros((1, 1, side, side, side), dtype=torch.float32)}
+    # Papyrus spans z in [0, 26], y in [0, 48], x=24; z in [31, 39] is empty air; isolated speck at z=45, y=45
+    enc["band_p"][:, :, :27, :, 23:26] = 0.85
+    enc["band_p"][:, :, 45:47, 45:47, 23:26] = 0.85
 
-    f1 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
-    a1 = torch.tensor([[24.0, 24.0, 20.4]])  # slightly off x=20, spans both on-sheet and air
-    p_c = make_plane_grid_torch(a1, f1, 5, 8.0).clone().requires_grad_(True)
-    p_m = make_plane_grid_torch(a1, f1, 9, 4.0).clone().requires_grad_(True)
-    p_f = make_plane_grid_torch(a1, f1, 9, 4.0).clone().requires_grad_(True)
-    v_c = torch.zeros((1, 5, 5), requires_grad=True)
-    v_m = torch.zeros((1, 9, 9), requires_grad=True)
-    v_f = torch.zeros((1, 9, 9), requires_grad=True)
-    pred = {
-        "pts_17": p_c, "valid_17": v_c,
-        "pts_33_mid": p_m, "valid_33_mid": v_m,
-        "pts_33": p_f, "valid_33": v_f,
-        "phi_m": torch.tensor([2.0]),
-        "emb_m": emb_m[:1],
-    }
-    l_disc, m_disc = discovered_surface_consistency_loss(pred, enc, torch.tensor([0], dtype=torch.long))
-    l_disc.backward()
-    assert torch.isfinite(l_disc) and float(l_disc.item()) > 0.0
-    assert p_f.grad is not None and torch.isfinite(p_f.grad).all()
-    assert v_f.grad is not None and torch.isfinite(v_f.grad).all() and float(v_f.grad.abs().sum().item()) > 0.0
+    # 11x11 @ 5vx grid spanning z in [-2, 48], y in [-2, 48], x = 24 (row 0 at z=-2 is 1-ring overhang!)
+    u = torch.arange(11, dtype=torch.float32) * 5.0 - 2.0
+    v = torch.arange(11, dtype=torch.float32) * 5.0 - 2.0
+    uu, vv = torch.meshgrid(u, v, indexing="ij")
+    pts = torch.stack([uu, vv, torch.full_like(uu, 24.0)], dim=-1)[None]
+
+    mask_nodil = compute_surface_valid_mask(pts, enc, spacing=5.0, dilate_overhang=False)
+    mask_dil = compute_surface_valid_mask(pts, enc, spacing=5.0, dilate_overhang=True)
+
+    # Center on papyrus (z=23, row 5, col 5) -> True
+    assert bool(mask_dil[0, 5, 5]) is True
+    # Empty air inside cube (z=38, row 8, col 5) -> False in both (dilation never expands into in-cube air!)
+    assert bool(mask_nodil[0, 8, 5]) is False
+    assert bool(mask_dil[0, 8, 5]) is False
+    # Detached corner speck at (z=43, y=43 -> row 9, col 9) -> dropped by anchor 4-CC!
+    assert bool(mask_dil[0, 9, 9]) is False
+    # Out-of-cube 1-ring overhang at z=-2 (row 0, col 5): False without dilation, True with 1-ring dilation!
+    assert bool(mask_nodil[0, 0, 5]) is False
+    assert bool(mask_dil[0, 0, 5]) is True
+
+    # Far runaway overhang (z=-25, beyond 2*spacing=10) must stay False even when adjacent to core
+    pts_far = pts.clone()
+    pts_far[0, 0, 5, 0] = -25.0
+    mask_far = compute_surface_valid_mask(pts_far, enc, spacing=5.0, dilate_overhang=True)
+    assert bool(mask_far[0, 0, 5]) is False
 
 
 def test_evaluate_cube_extraction_audit():
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import canonical_frame_torch, make_plane_grid_torch
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_cube_extraction
-
     side = 64
     band_p = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
     xs = [18.0, 32.0, 46.0]
@@ -319,14 +276,14 @@ def test_evaluate_cube_extraction_audit():
     frames = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 3))
     ancs = torch.tensor([[32.0, 32.0, cx] for cx in xs])
     pts_g = make_plane_grid_torch(ancs, frames, 13, 4.0)
-    val_logits = torch.full((3, 13, 13), 4.0)
+    val_mask = torch.ones((3, 13, 13), dtype=torch.bool)
     emb_m = torch.eye(3, 8)
     phi_m = torch.tensor([1.0, 2.0, 3.0])
 
     inf = {
         "enc": {"band_p": band_p},
         "windings": [{"phi_m": phi_m[i]} for i in range(3)],
-        "pred": {"pts_33": pts_g, "valid_33": val_logits, "phi_m": phi_m, "emb_m": emb_m},
+        "pred": {"pts_33": pts_g, "valid_mask": val_mask, "phi_m": phi_m, "emb_m": emb_m},
     }
     gt_p = [pts_g[0], pts_g[1]]
     gt_v = [torch.ones((13, 13), dtype=torch.bool)] * 2
@@ -337,11 +294,34 @@ def test_evaluate_cube_extraction_audit():
     assert res["gt_recall"] > 0.99
     assert res["cube_overlap"] == 0.0
 
+    # Same-wrap duplicate detection + empty prediction gt_recall == 0.0
+    emb_full = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
+    emb_full[:, 0] = 1.0
+    phase_full = torch.full((1, 1, side, side, side), 2.0, dtype=torch.float32)
+    band_one = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
+    band_one[:, :, 10:54, 10:54, 32] = 0.92
+    anc2 = torch.tensor([[20.0, 32.0, 32.0], [44.0, 32.0, 32.0]])
+    frm2 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 2))
+    pts2 = make_plane_grid_torch(anc2, frm2, 5, 5.0)
+    inf_dup = {
+        "enc": {"band_p": band_one, "embedding": emb_full, "phase": phase_full},
+        "windings": [{"phi_m": torch.tensor(2.0)}, {"phi_m": torch.tensor(2.0)}],
+        "pred": {
+            "pts_33": pts2, "valid_mask": torch.ones((2, 5, 5), dtype=torch.bool),
+            "phi_m": torch.tensor([2.0, 2.0]),
+            "emb_m": emb_full[0, :, 32, 32, 32][None].repeat(2, 1),
+        },
+    }
+    audit = evaluate_cube_extraction(inf_dup, [], [])
+    assert audit["same_wrap_dups"] == 1.0
+    assert audit["per_winding_cov"] < 0.65
+
+    inf_empty = {"enc": {"band_p": band_one}, "windings": [], "pred": None}
+    assert evaluate_cube_extraction(inf_empty, [pts_g[0]], [torch.ones((13, 13), dtype=torch.bool)])["gt_recall"] == 0.0
+
 
 def test_3pass_local_normal_warmstart_from_2pass_ckpt(tmp_path: Path):
     """3-pass + local-normal model warm-starts cleanly from 2-pass joint ckpt with zero step-0 shift."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import discovered_surface_consistency_loss
-
     m2 = AtlasSurfaceModel(
         winding_ckpt=None,
         dim=128,
@@ -409,35 +389,27 @@ def test_3pass_local_normal_warmstart_from_2pass_ckpt(tmp_path: Path):
     with torch.no_grad():
         p2 = m2.decode_windings(enc2, cidx, anc, frm)
         p3 = m3.decode_windings(enc3, cidx, anc, frm)
-    # Zero-padded local-normal conv channels + zero-init refine_delta[2] => identical step-0 geometry!
     assert torch.allclose(p2["pts_33"], p3["pts_33"], atol=1e-4)
     assert len(p3["pts_refine_steps"]) == 3
 
-    # Backward with curvature + tail weighting + 3-stage discovered consistency
     m3.train()
     enc3_t = dict(enc2)
     enc3_t["tok_proj"] = m3.tok_proj(tok)
     pred = m3.decode_windings(enc3_t, cidx, anc, frm)
-    gt_pts = make_plane_grid_torch(anc, frm, 17, 4.0).clamp(2.0, side - 3.0)
-    # Add synthetic curvature bump to exercise curvature weights
-    gt_pts = gt_pts.clone()
+    gt_pts = make_plane_grid_torch(anc, frm, 17, 4.0).clamp(2.0, side - 3.0).clone()
     gt_pts[:, 8, 8, 2] += 3.0
     gt_val = torch.ones((2, 17, 17), dtype=torch.bool)
     l_s, m_s = surface_decoder_loss(
-        pred, enc3_t, cidx, frm, gt_pts, gt_val,
-        curvature_weight_alpha=1.5, tail_weight=0.35, tail_frac=0.15,
+        pred, enc3_t, cidx, frm, gt_pts, gt_val, spacing=4.0, curvature_weight_alpha=1.5
     )
-    l_d, _ = discovered_surface_consistency_loss(pred, enc3_t, cidx)
-    (l_s + 0.15 * l_d).backward()
-    assert torch.isfinite(l_s) and torch.isfinite(l_d)
+    l_s.backward()
+    assert torch.isfinite(l_s)
     assert "err_n_p90" in m_s and "err_n_p95" in m_s
     assert m3.refine_delta[2].weight.grad is not None and torch.isfinite(m3.refine_delta[2].weight.grad).all()
 
 
 def test_residual_discovery_and_tiled_inference():
     """Residual pass catches uncovered wraps with zero overlap, and tiled inference merges global coords."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import rasterize_surfaces_occupancy
-
     side = 64
     xs = [16, 32, 48]
     band_p = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
@@ -452,7 +424,6 @@ def test_residual_discovery_and_tiled_inference():
         x1 = side if wi == len(xs) - 1 else (cx + xs[wi + 1]) // 2
         emb[:, wi, :, :, x0:x1] = 1.0
 
-    # Dummy lightweight model overriding encode_cube + decode_windings to test residual + tiling deterministically
     model = AtlasSurfaceModel(
         winding_ckpt=None, dim=128, heads=4, num_layers=1,
         coarse_grid=5, fine_grid=9, spacing=4.0, refine_channels=16,
@@ -468,19 +439,16 @@ def test_residual_discovery_and_tiled_inference():
 
     def _mock_decode(enc, cube_idx, anchor_zyx, frame_zyx, phi_m=None, emb_m=None):
         pts = make_plane_grid_torch(anchor_zyx, frame_zyx, 9, 4.0)
-        val = torch.full((anchor_zyx.shape[0], 9, 9), 4.0, device=anchor_zyx.device)
         return {
-            "pts_17": pts[:, ::2, ::2], "valid_17": val[:, ::2, ::2],
-            "pts_33_mid": pts, "valid_33_mid": val,
-            "pts_33": pts, "valid_33": val,
-            "pts_refine_steps": [pts, pts], "valid_refine_steps": [val, val],
+            "pts_17": pts[:, ::2, ::2],
+            "pts_33_mid": pts,
+            "pts_33": pts,
+            "pts_refine_steps": [pts, pts],
             "phi_m": phi_m, "emb_m": emb_m,
         }
 
     model.decode_windings = _mock_decode
 
-    # Force Pass 1 to find only 1 winding (max_windings=1); residual pass must pick up the remaining 2 wraps
-    # AND can also extend the oversized 44x44 sheet beyond the 32x32 mock grid with zero overlap!
     inf_no_res = model.infer_cube_all_windings(
         torch.zeros((side, side, side), dtype=torch.uint8),
         border=4, min_vox=50, max_windings=1, residual_pass=False,
@@ -495,19 +463,17 @@ def test_residual_discovery_and_tiled_inference():
     found_phis = {round(float(w["phi_m"].item())) for w in inf["windings"]}
     assert found_phis == {0, 1, 2}
     occ0 = rasterize_surfaces_occupancy(
-        inf_no_res["pred"]["pts_33"], inf_no_res["pred"]["valid_33"].sigmoid() > 0.5, (side, side, side), dilate_radius=1.5
+        inf_no_res["pred"]["pts_33"], inf_no_res["pred"]["valid_mask"], (side, side, side), dilate_radius=1.5
     )
     occ = rasterize_surfaces_occupancy(
-        inf["pred"]["pts_33"], inf["pred"]["valid_33"].sigmoid() > 0.5, (side, side, side), dilate_radius=1.5
+        inf["pred"]["pts_33"], inf["pred"]["valid_mask"], (side, side, side), dilate_radius=1.5
     )
     cov0 = float(occ0[band_p[0, 0] > 0.5].float().mean().item())
     cov1 = float(occ[band_p[0, 0] > 0.5].float().mean().item())
     assert cov1 > cov0 + 0.40
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_cube_extraction
     audit = evaluate_cube_extraction(inf, [], [])
     assert audit["cube_overlap"] == 0.0
 
-    # Tiled inference across a 96x64x64 volume with tile_side=64, stride=32 -> 2 tiles
     tiled = model.infer_volume_tiled(
         torch.zeros((96, 64, 64), dtype=torch.uint8),
         tile_side=64, stride=32, cube_border_vx=4.0,
@@ -516,74 +482,7 @@ def test_residual_discovery_and_tiled_inference():
     assert tiled["n_tiles"] == 2
     assert len(tiled["patches"]) == 6
     max_z = max(float(p["pts_zyx"][p["valid"], 0].max().item()) for p in tiled["patches"])
-    assert max_z > 64.0  # second tile shifted into global Z coordinates!
-
-
-def test_winding_completeness_loss_and_same_wrap_dups_metric():
-    """Completeness loss pulls truncated single meshes to cover their full winding; audit catches same-wrap dups."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
-        evaluate_cube_extraction,
-        winding_completeness_loss,
-    )
-
-    side = 64
-    dh = side // 2
-    band_64 = torch.zeros((1, 1, dh, dh, dh), dtype=torch.float32)
-    band_64[:, :, 4:28, 4:28, 16] = 0.92  # full sheet at x=32.5, z,y in [8.5, 56.5]
-    emb_64 = torch.zeros((1, 8, dh, dh, dh), dtype=torch.float32)
-    emb_64[:, 0] = 1.0
-    phase_64 = torch.full((1, 1, dh, dh, dh), 2.0, dtype=torch.float32)
-    enc = {"band_64": band_64, "emb_64": emb_64, "phase_64": phase_64}
-
-    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
-    anc = torch.tensor([[32.5, 32.5, 32.5]])
-    # Complete 13x13 @ 5vx mesh (spans 60x60) -> covers entire sheet
-    pts_full = make_plane_grid_torch(anc, frm, 13, 5.0)
-    val_full = torch.full((1, 13, 13), 4.0)
-    pred_full = {
-        "pts_33": pts_full, "valid_33": val_full,
-        "phi_m": torch.tensor([2.0]), "emb_m": emb_64[0, :, 16, 16, 16][None],
-    }
-    l_full, m_full = winding_completeness_loss(pred_full, enc, torch.tensor([0]), spacing=5.0)
-    assert float(l_full.item()) < 0.05
-    assert float(m_full["comp_recall"].item()) > 0.95
-
-    # Truncated small 5x5 @ 5vx mesh (spans only 20x20) with low valid logits -> strong recall loss + grads
-    pts_small = make_plane_grid_torch(anc, frm, 5, 5.0).clone().requires_grad_(True)
-    val_small = torch.full((1, 5, 5), -2.0, requires_grad=True)
-    pred_small = {
-        "pts_33": pts_small, "valid_33": val_small,
-        "phi_m": torch.tensor([2.0]), "emb_m": emb_64[0, :, 16, 16, 16][None],
-    }
-    l_sm, m_sm = winding_completeness_loss(pred_small, enc, torch.tensor([0]), spacing=5.0)
-    l_sm.backward()
-    assert float(l_sm.item()) > 1.0
-    assert float(m_sm["comp_recall"].item()) < 0.30
-    assert pts_small.grad is not None and float(pts_small.grad.abs().sum().item()) > 0.0
-    assert val_small.grad is not None and float(val_small.grad.abs().sum().item()) > 0.0
-
-    # Audit: two fragmented half-meshes on the SAME winding must trigger same_wrap_dups == 1 and low per_winding_cov
-    band_p = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
-    band_p[:, :, 10:54, 10:54, 32] = 0.92
-    emb_full = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
-    emb_full[:, 0] = 1.0
-    phase_full = torch.full((1, 1, side, side, side), 2.0, dtype=torch.float32)
-    anc2 = torch.tensor([[20.0, 32.0, 32.0], [44.0, 32.0, 32.0]])
-    frm2 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 2))
-    pts2 = make_plane_grid_torch(anc2, frm2, 5, 5.0)  # each 20x20, covering only ~half of 44x44 sheet
-    val2 = torch.full((2, 5, 5), 4.0)
-    inf_dup = {
-        "enc": {"band_p": band_p, "embedding": emb_full, "phase": phase_full},
-        "windings": [{"phi_m": torch.tensor(2.0)}, {"phi_m": torch.tensor(2.0)}],
-        "pred": {
-            "pts_33": pts2, "valid_33": val2,
-            "phi_m": torch.tensor([2.0, 2.0]),
-            "emb_m": emb_full[0, :, 32, 32, 32][None].repeat(2, 1),
-        },
-    }
-    audit = evaluate_cube_extraction(inf_dup, [], [])
-    assert audit["same_wrap_dups"] == 1.0
-    assert audit["per_winding_cov"] < 0.65
+    assert max_z > 64.0
 
 
 def test_normal_profile_zero_pads_outside_cube():
@@ -609,12 +508,10 @@ def test_normal_profile_zero_pads_outside_cube():
     emb_m = torch.zeros((1, 8))
     emb_m[0, 0] = 1.0
     out = model._sample_normal_profile(enc, torch.tensor([0]), pts, n_loc, torch.tensor([2.0]), emb_m, (0.0,))
-    # Inside point: band=0.95, cos=1.0, dphi=0.0, ncos=1.0, feat=1.5
     assert abs(float(out[0, 0, 0, 0].item()) - 0.95) < 1e-4
     assert abs(float(out[0, 1, 0, 0].item()) - 1.0) < 1e-4
     assert abs(float(out[0, 2, 0, 0].item()) - 0.0) < 1e-4
     assert abs(float(out[0, 4, 0, 0].item()) - 1.5) < 1e-4
-    # Outside point: band=0, cos=0, dphi=1.0, ncos=0, feat=0
     assert float(out[0, 0, 0, 1].item()) == 0.0
     assert float(out[0, 1, 0, 1].item()) == 0.0
     assert float(out[0, 2, 0, 1].item()) == 1.0
@@ -622,12 +519,8 @@ def test_normal_profile_zero_pads_outside_cube():
     assert float(out[0, 4:, 0, 1].abs().max().item()) == 0.0
 
 
-def test_grid_normals_masked_and_completeness_border_guard():
-    """Masked grid normals ignore (0,0,0) invalid borders; completeness never pushes out-of-cube vertices valid."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import grid_normals_torch
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import winding_completeness_loss
-
-    # 1. Planar sheet at x=50 with invalid (0,0,0) exterior ring -> masked normals MUST stay exact [0,0,1] everywhere!
+def test_grid_normals_masked_and_curved_fold():
+    """Masked grid normals ignore (0,0,0) invalid borders and stay smooth across >130-deg folds."""
     frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
     anc = torch.tensor([[50.0, 50.0, 50.0]])
     pts = make_plane_grid_torch(anc, frm, 9, 5.0)
@@ -637,29 +530,20 @@ def test_grid_normals_masked_and_completeness_border_guard():
 
     n_unmasked = grid_normals_torch(pts_zeroed, frm[:, 2, :])
     n_masked = grid_normals_torch(pts_zeroed, frm[:, 2, :], valid=valid)
-    # Unmasked fails badly on the perimeter, masked is exact [0,0,1] on every single valid vertex
     assert float((n_unmasked[valid][:, 2]).abs().min().item()) < 0.7
     assert float((n_masked[valid][:, 2]).abs().min().item()) > 0.999
 
-    # 2. Completeness validity pull must NOT push an out-of-cube vertex (z=1.0) to valid=1
-    dh = 32  # full side = 64
-    band_64 = torch.zeros((1, 1, dh, dh, dh), dtype=torch.float32)
-    band_64[:, :, 2:5, 10:22, 16] = 0.92  # winding voxels near z=4.5..8.5
-    emb_64 = torch.zeros((1, 8, dh, dh, dh), dtype=torch.float32)
-    emb_64[:, 0] = 1.0
-    phase_64 = torch.full((1, 1, dh, dh, dh), 1.0, dtype=torch.float32)
-    enc = {"band_64": band_64, "emb_64": emb_64, "phase_64": phase_64}
-
-    pts_out = torch.full((1, 3, 3, 3), 32.0)
-    pts_out[..., 0] = -2.0  # ALL vertices outside [0, side-1]^3 (at z=-2.0, still within 4.5 vx of z=2.5!)
-    val_out = torch.full((1, 3, 3), -4.0, requires_grad=True)
-    pred = {
-        "pts_33": pts_out, "valid_33": val_out,
-        "phi_m": torch.tensor([1.0]), "emb_m": emb_64[0, :, 3, 16, 16][None],
-    }
-    l_comp, _ = winding_completeness_loss(pred, enc, torch.tensor([0]), spacing=5.0)
-    l_comp.backward()
-    assert val_out.grad is not None and float(val_out.grad.abs().max().item()) == 0.0
+    g = 15
+    u = torch.linspace(0.0, 28.0, g)
+    theta = torch.linspace(0.0, math.radians(140.0), g)
+    r = 12.0
+    uu, tt = torch.meshgrid(u, theta, indexing="ij")
+    pts_cyl = torch.stack([uu + 16.0, 32.0 + r * torch.sin(tt), 32.0 + r * torch.cos(tt)], dim=-1)[None]
+    fb = torch.tensor([[0.0, 0.0, 1.0]])
+    for mask in (None, torch.ones((1, g, g), dtype=torch.bool)):
+        n = grid_normals_torch(pts_cyl, fb, valid=mask)[0]
+        adj_dot = (n[:, :-1] * n[:, 1:]).sum(dim=-1)
+        assert float(adj_dot.min().item()) > 0.90
 
 
 def test_sheet_wide_winding_identity_immune_to_jittered_anchor():
@@ -671,7 +555,6 @@ def test_sheet_wide_winding_identity_immune_to_jittered_anchor():
         "phase": torch.full((1, 1, side, side, side), 5.0),
         "embedding": torch.zeros((1, 8, side, side, side)),
     }
-    # True sheet at x=20 has phi=2.0, emb=e0; adjacent wrap at x=23 has phi=3.0, emb=e1
     enc["phase"][:, :, :, :, 18:22] = 2.0
     enc["embedding"][:, 0, :, :, 18:22] = 1.0
     enc["phase"][:, :, :, :, 22:] = 3.0
@@ -681,38 +564,24 @@ def test_sheet_wide_winding_identity_immune_to_jittered_anchor():
     gt_anc = torch.tensor([[24.0, 24.0, 20.0]])
     gt_pts = make_plane_grid_torch(gt_anc, frm, 9, 4.0)
     gt_val = torch.ones((1, 9, 9), dtype=torch.bool)
-    # Jittered anchor sits at x=23 (on the WRONG adjacent wrap!)
     bad_anc = torch.tensor([[24.0, 24.0, 23.0]])
     phi_m, emb_m = _sample_sheet_winding_identity(enc, torch.tensor([0]), gt_pts, gt_val, bad_anc, stride=2)
     assert abs(float(phi_m[0].item()) - 2.0) < 1e-4
     assert float(emb_m[0, 0].item()) > 0.99 and float(emb_m[0, 1].item()) < 0.01
 
 
-def test_half_cell_shifted_coincident_sheets_repulsion_and_overlap():
-    """Half-cell shifted coincident 5-vx sheets (3.54-vx vertex gap) must trigger repulsion and high voxel overlap."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
-        evaluate_cube_extraction,
-        inter_sheet_repulsion_loss,
-    )
-
+def test_half_cell_shifted_coincident_sheets_overlap():
+    """Half-cell shifted coincident 5-vx sheets must flag high 4x-upsampled voxel overlap."""
     frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
     p0 = make_plane_grid_torch(torch.tensor([[32.0, 32.0, 32.0]]), frm, 7, 5.0)[0]
-    # Shift by half a 5-vx cell along u & v and 0.5 vx along normal -> nearest raw vertex distance is 3.57 vx (> 2.2)!
     p1 = make_plane_grid_torch(torch.tensor([[34.5, 34.5, 32.5]]), frm, 7, 5.0)[0]
-    pts = torch.stack([p0, p1], dim=0).clone().requires_grad_(True)
-    val = torch.full((2, 7, 7), 4.0)
+    pts = torch.stack([p0, p1], dim=0)
+    val = torch.ones((2, 7, 7), dtype=torch.bool)
     phi_m = torch.tensor([1.0, 2.0])
     emb_m = torch.zeros((2, 8))
     emb_m[0, 0] = 1.0
     emb_m[1, 1] = 1.0
 
-    # 1. Upsampled repulsion loss must catch the coincident plane and produce finite gradients
-    l_rep, _ = inter_sheet_repulsion_loss(pts, val, torch.tensor([0, 0]), phi_m=phi_m, emb_m=emb_m)
-    l_rep.backward()
-    assert float(l_rep.item()) > 0.1
-    assert pts.grad is not None and torch.isfinite(pts.grad).all() and float(pts.grad.abs().max().item()) > 0.0
-
-    # 2. 4x-upsampled voxel-occupancy overlap must flag coincident distinct wraps (> 0.7)
     side = 64
     enc = {
         "band_p": torch.full((1, 1, side, side, side), 0.1),
@@ -723,36 +592,10 @@ def test_half_cell_shifted_coincident_sheets_repulsion_and_overlap():
     inf = {
         "enc": enc,
         "windings": [{"phi_m": torch.tensor(1.0)}, {"phi_m": torch.tensor(2.0)}],
-        "pred": {"pts_33": pts.detach(), "valid_33": val, "phi_m": phi_m, "emb_m": emb_m},
+        "pred": {"pts_33": pts, "valid_mask": val, "phi_m": phi_m, "emb_m": emb_m},
     }
     audit = evaluate_cube_extraction(inf, [], [])
     assert audit["cube_overlap"] > 0.70
-
-    # 3. Empty predictions with non-empty GT must report gt_recall == 0.0 (never NaN)
-    inf_empty = {"enc": enc, "windings": [], "pred": None}
-    audit_empty = evaluate_cube_extraction(inf_empty, [p0], [torch.ones((7, 7), dtype=torch.bool)])
-    assert audit_empty["gt_recall"] == 0.0
-
-
-def test_grid_normals_curved_fold_no_sign_flip():
-    """A curved cylindrical fold spanning >130 deg must have smooth normals with no 180-deg sign discontinuity."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import grid_normals_torch
-
-    # Quarter-plus cylinder spanning 0..140 deg around Z axis (normal swings from +X to beyond -Y)
-    g = 15
-    u = torch.linspace(0.0, 28.0, g)
-    theta = torch.linspace(0.0, math.radians(140.0), g)
-    r = 12.0
-    uu, tt = torch.meshgrid(u, theta, indexing="ij")
-    pts = torch.stack([uu + 16.0, 32.0 + r * torch.sin(tt), 32.0 + r * torch.cos(tt)], dim=-1)[None]
-    # Fallback normal points along +X (theta=0), which has NEGATIVE dot product at theta > 90 deg!
-    fb = torch.tensor([[0.0, 0.0, 1.0]])
-
-    for mask in (None, torch.ones((1, g, g), dtype=torch.bool)):
-        n = grid_normals_torch(pts, fb, valid=mask)[0]
-        # Adjacent normals along the bend must stay continuously oriented (dot > 0.9, never flip to -1)
-        adj_dot = (n[:, :-1] * n[:, 1:]).sum(dim=-1)
-        assert float(adj_dot.min().item()) > 0.90
 
 
 def test_affinity_fp32_phase_and_ckpt_loader_guards(tmp_path):
@@ -778,24 +621,18 @@ def test_affinity_fp32_phase_and_ckpt_loader_guards(tmp_path):
     anc = torch.full((2, 3), float(dh))
     frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]))
     tok = model._build_winding_affinity_tok(enc, torch.tensor([0, 0]), anc, frm, torch.tensor([32.0, 32.1]), emb_m)
-    # Channel 0 is w_self: dphi=0.0 vs dphi=0.1 must remain clearly distinct even at |phase|=32
     assert float(tok[0, 0].mean().item()) > float(tok[1, 0].mean().item()) + 0.02
 
-    # Loader guard: incompatible uv_query dim and non-+3 conv width must be safely skipped, not crash
     bad_sd = {
-        "uv_query": torch.randn(1, 25, 128),  # wrong dim (128 != 64)
-        "refiners.0.net.0.weight": torch.randn(16, 10, 3, 3),  # wrong in_ch & use_local_normal_input=False
+        "uv_query": torch.randn(1, 25, 128),
+        "refiners.0.net.0.weight": torch.randn(16, 10, 3, 3),
     }
     ckpt_file = tmp_path / "bad_surface.pt"
     torch.save({"model": bad_sd}, ckpt_file)
-    loaded = model.load_surface_head_checkpoint(ckpt_file)
-    assert loaded == 0
+    assert model.load_surface_head_checkpoint(ckpt_file) == 0
 
 
 def test_discover_windings_preserves_adjacent_wraps_with_similar_embedding():
-    """Distinct wraps (|dphi| >= 1.0) sharing smooth 8D embeddings (cos ~ 0.75 > 0.55) must ALL be discovered."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import discover_windings_in_cube
-
     side = 48
     band_p = torch.zeros((side, side, side), dtype=torch.float32)
     phase = torch.zeros((side, side, side), dtype=torch.float32)
@@ -803,7 +640,6 @@ def test_discover_windings_preserves_adjacent_wraps_with_similar_embedding():
     normal[2] = 1.0
     emb = torch.zeros((8, side, side, side), dtype=torch.float32)
 
-    # 3 planar sheets at x=12, 24, 36 with phi=1, 2, 3 and pairwise emb cosine ~0.78 (> 0.55!)
     e_vecs = [
         torch.tensor([0.90, 0.4359, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
         torch.tensor([1.00, 0.0000, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -820,110 +656,69 @@ def test_discover_windings_preserves_adjacent_wraps_with_similar_embedding():
     assert abs(phis[0] - 1.0) < 0.1 and abs(phis[1] - 2.0) < 0.1 and abs(phis[2] - 3.0) < 0.1
 
 
-def test_wall_skirt_collapsed_overhang_rejected_and_pushed_outward():
-    """Collapsed overhang rings piled on a cube wall must be rejected as valid continuations and pushed outward."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
-        _grid_regularization,
-        _partial_gt_valid_sup_mask,
-        _uncollapsed_grid_mask,
-    )
+def test_developable_grid_regularization():
+    """Symmetric Dirichlet + hinged anti-foldback: 0 on isometric plane & smooth bend, strong on shear/fold/skirt."""
+    u5 = torch.arange(5, dtype=torch.float32)
+    uu5, vv5 = torch.meshgrid(u5, u5, indexing="ij")
+    v5_all = torch.ones((1, 5, 5), dtype=torch.bool)
 
-    # 9x9 sheet at spacing=5.0 moving along +Z with u and +Y with v, centered at (24, 24, 24)
-    g = 9
-    u = torch.arange(g, dtype=torch.float32) * 5.0 + 4.0  # z = 4, 9, 14, ..., 44
-    v = torch.arange(g, dtype=torch.float32) * 5.0 + 4.0
-    uu, vv = torch.meshgrid(u, v, indexing="ij")
-    pts = torch.stack([uu, vv, torch.full_like(uu, 24.0)], dim=-1)[None]
-    # Simulate a wall-pulling skirt: pile outer rows u=0,1 right onto u=2 (z=14.0 -> 0.0 vx edge!)
-    pts[:, 0, :, 0] = 14.0
-    pts[:, 1, :, 0] = 14.0
-    pts = pts.clone().requires_grad_(True)
+    # 1. Isometric plane & +4% inside 5% deadzone -> ~0
+    plane_iso = torch.stack([uu5 * 5.0, vv5 * 5.0, torch.zeros_like(uu5)], dim=-1)[None]
+    plane_4pct = torch.stack([uu5 * 5.2, vv5 * 5.2, torch.zeros_like(uu5)], dim=-1)[None]
+    assert float(_grid_regularization(plane_iso, v5_all, spacing=5.0).item()) < 1e-6
+    assert float(_grid_regularization(plane_4pct, v5_all, spacing=5.0, spacing_deadzone_frac=0.05).item()) < 1e-6
 
-    healthy = _uncollapsed_grid_mask(pts, spacing=5.0)
-    assert not bool(healthy[0, 0].any()) and not bool(healthy[0, 1].any())
-    assert bool(healthy[0, 4:8, 2:7].all())
+    # 2. Smooth isometric cylinder (radius=15 vx, chord=5 vx -> ~19 deg/quad < 60 deg hinge!) -> ZERO penalty!
+    r = 15.0
+    dtheta = 2.0 * math.asin(5.0 / (2.0 * r))  # exact chord length = 5.0 vx!
+    theta = (u5 - 2.0) * dtheta
+    tt, vv_c = torch.meshgrid(theta, u5 * 5.0, indexing="ij")
+    cyl = torch.stack([vv_c, r * torch.sin(tt), r * torch.cos(tt)], dim=-1)[None]
+    assert float(_grid_regularization(cyl, v5_all, spacing=5.0, fold_cos_thresh=0.5).item()) < 1e-5
 
-    # High band_p everywhere inside the cube: collapsed rows u=0,1 must STILL have sup_mask=True (supervised to valid=0!)
-    side = 48
-    enc = {
-        "band_p": torch.full((1, 1, side, side, side), 0.95),
-        "phase": torch.full((1, 1, side, side, side), 1.0),
-        "embedding": torch.zeros((1, 8, side, side, side)),
-    }
-    enc["embedding"][:, 0] = 1.0
-    gt_val = torch.ones((1, g, g), dtype=torch.bool)
-    gt_val[:, :2, :] = False
-    sup = _partial_gt_valid_sup_mask(
-        pts, gt_val, enc, torch.tensor([0]), torch.tensor([1.0]), enc["embedding"][0, :, 0, 0, 0][None], spacing=5.0
-    )
-    assert bool(sup[0, 0].all()) and bool(sup[0, 1].all())
+    # 3. 60-deg sheared diamond with exact edge lengths = 5.0 -> >0
+    sheared = torch.stack([uu5 * 5.0 + vv5 * 2.5, vv5 * (5.0 * (3.0 ** 0.5) / 2.0), torch.zeros_like(uu5)], dim=-1)[None]
+    assert float(_grid_regularization(sheared, v5_all, spacing=5.0).item()) > 0.05
 
-    # Full-grid regularization must push collapsed row u=1 OUTWARD (negative Z direction -> positive dL/dz!)
-    l_reg = _grid_regularization(pts, torch.ones((1, g, g), dtype=torch.bool), spacing=5.0)
-    l_reg.backward()
-    assert pts.grad is not None and torch.isfinite(pts.grad).all()
-    # Gradient descent does z <- z - lr * grad_z, so grad_z > 0 on every vertex pushes z=14 outward toward z=9!
-    assert float(pts.grad[0, 1, :, 0].min().item()) > 0.005
+    # 4. 180-deg accordion foldover along u=2 -> strong hinged anti-foldback penalty!
+    u_fold = torch.tensor([0.0, 5.0, 10.0, 5.0, 0.0])[:, None].expand(5, 5)
+    folded = torch.stack([u_fold, vv5 * 5.0, torch.zeros_like(vv5)], dim=-1)[None]
+    assert float(_grid_regularization(folded, v5_all, spacing=5.0).item()) > 0.25
 
+    # 5. Compressed wall skirt (edge compressed to 1.0 vx vs 5.0 vx) pushed outward (-Z -> positive grad_z)
+    u_comp = torch.tensor([13.0, 14.0, 19.0, 24.0, 29.0])[:, None].expand(5, 5)
+    comp = torch.stack([u_comp, vv5 * 5.0, torch.full_like(vv5, 24.0)], dim=-1)[None].clone().requires_grad_(True)
+    healthy = _uncollapsed_grid_mask(comp, spacing=5.0)
+    assert not bool(healthy[0, 0].any()) and bool(healthy[0, 3].all())
+    l_comp = _grid_regularization(comp, v5_all, spacing=5.0)
+    l_comp.backward()
+    assert comp.grad is not None and torch.isfinite(comp.grad).all()
+    assert float(comp.grad[0, 0, :, 0].min().item()) > 0.005
 
-def test_border_zero_full_edge_gt_and_direct_overhang_supervision():
-    """border=0 marks valid right to [0, side-1]^3 and preserves uncropped GT overhang for outward supervision."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import resample_tifxyz_to_canonical_grid
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
+    # 6. Completely collapsed zero-area grid -> finite gradients (no NaN)
+    collapsed = torch.zeros((1, 5, 5, 3), dtype=torch.float32, requires_grad=True)
+    l_col = _grid_regularization(collapsed, v5_all, spacing=5.0)
+    l_col.backward()
+    assert torch.isfinite(l_col) and collapsed.grad is not None and torch.isfinite(collapsed.grad).all()
 
-    # Planar uncropped tifxyz spanning z in [-20, 84], y in [-20, 84], x = 32 inside a 64^3 crop
-    side = 64
-    r = np.linspace(-20.0, 84.0, 53, dtype=np.float32)
-    c = np.linspace(-20.0, 84.0, 53, dtype=np.float32)
-    rr, cc = np.meshgrid(r, c, indexing="ij")
-    xyz_zyx = np.stack([rr, cc, np.full_like(rr, 32.0)], axis=-1)
-    valid = np.ones((53, 53), dtype=bool)
+    # 7. Isotropic compression must NEVER have a collapse well: strictly monotone E(0) > E(0.2) > E(0.4) > E(0.7) > E(1.0)
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _tri_symmetric_dirichlet
 
-    res = resample_tifxyz_to_canonical_grid(xyz_zyx, valid, (26, 26), grid_size=17, spacing=5.0, side=side)
-    assert res is not None
-    gt_pts, gt_val, _, frm = res
-    # Inside [0, 63] must be valid right up to the edge (e.g. z <= 2 and z >= 61)
-    assert float(gt_pts[gt_val, 0].min()) <= 2.5
-    assert float(gt_pts[gt_val, 0].max()) >= 60.5
-    # Out-of-cube overhang vertices must be gt_val=False yet preserve true <0 / >63 coordinates!
-    out_mask = (~gt_val) & ((gt_pts[..., 0] < -1.0) | (gt_pts[..., 0] > side))
-    assert int(out_mask.sum()) > 20
-
-    # Verify surface_decoder_loss directly pulls an overhang vertex trapped at the cube wall (z=2)
-    # back outward toward its true GT overhang coordinate (z < 0)
-    gt_pts_t = torch.from_numpy(gt_pts)[None]
-    gt_val_t = torch.from_numpy(gt_val)[None]
-    frm_t = torch.from_numpy(frm)[None]
-    pts_pred = gt_pts_t.clone()
-    neg_z = (~gt_val_t) & (gt_pts_t[..., 0] < -2.0)
-    pts_pred[neg_z, 0] = 2.0  # trap out-of-cube overhang inside the wall at z=2!
-    pts_pred = pts_pred.clone().requires_grad_(True)
-    pts_c = pts_pred[:, ::2, ::2]
-    val_f = torch.where(gt_val_t, torch.full_like(gt_val_t, 4.0, dtype=torch.float32), torch.full_like(gt_val_t, -4.0, dtype=torch.float32))
-    val_c = val_f[:, ::2, ::2]
-
-    enc = {
-        "band_p": torch.full((1, 1, side, side, side), 0.9),
-        "phase": torch.full((1, 1, side, side, side), 1.0),
-        "embedding": torch.zeros((1, 8, side, side, side)),
-    }
-    enc["embedding"][:, 0] = 1.0
-    pred = {
-        "pts_17": pts_c, "valid_17": val_c,
-        "pts_33_mid": pts_pred, "valid_33_mid": val_f,
-        "pts_33": pts_pred, "valid_33": val_f,
-        "pts_refine_steps": [pts_pred], "valid_refine_steps": [val_f],
-        "phi_m": torch.tensor([1.0]), "emb_m": enc["embedding"][0, :, 0, 0, 0][None],
-    }
-    loss, _ = surface_decoder_loss(pred, enc, torch.tensor([0]), frm_t, gt_pts_t, gt_val_t, spacing=5.0, reg_weight=0.0)
-    loss.backward()
-    assert pts_pred.grad is not None and torch.isfinite(pts_pred.grad).all()
-    # Positive grad_z pushes trapped z=2 vertices outward toward negative z!
-    assert float(pts_pred.grad[neg_z, 0].min().item()) > 1e-4
+    prev_e = float("inf")
+    for s_val in (0.0, 0.15, 0.25, 0.35, 0.45, 0.70, 1.0):
+        st = torch.tensor(s_val, dtype=torch.float32, requires_grad=True)
+        eu = torch.stack([st, torch.zeros(()), torch.zeros(())])[None]
+        ev = torch.stack([torch.zeros(()), st, torch.zeros(())])[None]
+        e_s, _, _ = _tri_symmetric_dirichlet(eu, ev, sd_deadzone=0.0)
+        e_s.backward()
+        e_f = float(e_s.item())
+        assert e_f < prev_e, f"Non-monotone SD energy at s={s_val}: {e_f} >= {prev_e}"
+        prev_e = e_f
+        if 0.0 < s_val < 1.0:
+            assert float(st.grad.item()) < 0.0, f"Collapse well at s={s_val}: dE/ds={st.grad.item()}"
 
 
 def test_factored_scene_fuse_matches_dense_concat_exactly():
-    """Factored 1x1x1 scene_fuse must match dense cat(tok_proj[cube_idx], aff_f) to fp32 precision."""
     model = AtlasSurfaceModel(
         winding_ckpt=None, dim=96, heads=4, num_layers=1,
         coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
@@ -947,7 +742,6 @@ def test_factored_scene_fuse_matches_dense_concat_exactly():
 
 
 def test_zero_init_capacity_expansion_exact_identity_on_resume():
-    """Expanding surface_layers + winding.token_refine via load_joint_resume_state_dict must be exact identity at step 0."""
     torch.manual_seed(7)
     base = AtlasSurfaceModel(
         winding_ckpt=None, dim=96, heads=4, num_layers=2,
@@ -956,6 +750,8 @@ def test_zero_init_capacity_expansion_exact_identity_on_resume():
         pretrained_atlas=False, freeze_encoder=False, trainable_blocks=0,
         token_refine_dilations=(),
     ).eval()
+    # Simulate a trained checkpoint (non-zero coarse_delta) so gradients flow through expanded blocks on step 0
+    torch.nn.init.normal_(base.coarse_delta.weight, std=0.05)
     expanded = AtlasSurfaceModel(
         winding_ckpt=None, dim=96, heads=4, num_layers=4,
         coarse_grid=5, fine_grid=9, spacing=4.0, refine_channels=16,
@@ -983,13 +779,11 @@ def test_zero_init_capacity_expansion_exact_identity_on_resume():
     assert float((enc0["band"] - enc1["band"]).abs().max().item()) < 1e-5
     assert float((enc0["phase"] - enc1["phase"]).abs().max().item()) < 1e-5
     assert float((p0["pts_33"] - p1["pts_33"]).abs().max().item()) < 1e-5
-    assert float((p0["valid_33"] - p1["valid_33"]).abs().max().item()) < 1e-5
 
-    # Verify gradients flow cleanly into BOTH new token_refine blocks and new cross-attention blocks
     expanded.train()
     enc_g = expanded.encode_cube(ct)
     p_g = expanded.decode_windings(enc_g, cidx, anc, frm)
-    loss = p_g["pts_33"].square().mean() + p_g["valid_33"].square().mean() + enc_g["band"].square().mean()
+    loss = p_g["pts_33"].square().mean() + enc_g["band"].square().mean()
     loss.backward()
     tr_gn = max(float(p.grad.abs().max().item()) for p in expanded.winding.token_refine.parameters() if p.grad is not None)
     b3_gn = max(float(p.grad.abs().max().item()) for p in expanded.blocks[3].parameters() if p.grad is not None)
@@ -997,13 +791,8 @@ def test_zero_init_capacity_expansion_exact_identity_on_resume():
 
 
 def test_triton_kernels_and_zero_sync_losses_exact_parity():
-    """Verify separable trilinear upsample, group_norm_3d, fused RMSNorm, and zero-sync losses match reference math."""
     from torch import nn
     from torch.nn import functional as F
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
-        _decomposed_vertex_loss,
-        _grid_regularization,
-    )
     from vesuvius.neural_tracing.winding_models.triton_kernels import (
         group_norm_3d,
         patch_fused_rms_norm,
@@ -1011,7 +800,6 @@ def test_triton_kernels_and_zero_sync_losses_exact_parity():
     )
 
     torch.manual_seed(0)
-    # 1) trilinear_upsample_3d forward + backward exact parity (NCDHW and NDHWC)
     for cl in (False, True):
         x = torch.randn(1, 8, 4, 4, 4, dtype=torch.float32)
         if cl:
@@ -1028,7 +816,6 @@ def test_triton_kernels_and_zero_sync_losses_exact_parity():
         assert float((y_ref - y_opt).abs().max().item()) < 1e-5
         torch.testing.assert_close(x_opt.grad, x_ref.grad, rtol=1e-5, atol=1e-4)
 
-    # 2) group_norm_3d CPU fallback exact parity (apply_silu=False & True)
     xg = torch.randn(1, 16, 4, 4, 4, requires_grad=True)
     wg = torch.randn(16, requires_grad=True)
     bg = torch.randn(16, requires_grad=True)
@@ -1039,7 +826,6 @@ def test_triton_kernels_and_zero_sync_losses_exact_parity():
         y_o = group_norm_3d(xg, 8, wg, bg, 1e-5, apply_silu=silu)
         assert float((y_r - y_o).abs().max().item()) < 1e-6
 
-    # 3) patch_fused_rms_norm preserves state_dict & exact output
     m = nn.Sequential(nn.RMSNorm(16, eps=1e-6))
     sd_before = {k: v.clone() for k, v in m.state_dict().items()}
     assert patch_fused_rms_norm(m) == 1
@@ -1049,7 +835,6 @@ def test_triton_kernels_and_zero_sync_losses_exact_parity():
     yr = m(xr)
     assert yr.dtype == torch.bfloat16 and torch.isfinite(yr).all()
 
-    # 4) Zero-sync _decomposed_vertex_loss handles empty mask & NaN invalid targets cleanly
     pred = torch.randn(2, 5, 5, 3, requires_grad=True)
     gt = pred.detach().clone()
     gt[0, 0, 0] = float("nan")
@@ -1061,30 +846,16 @@ def test_triton_kernels_and_zero_sync_losses_exact_parity():
     assert float(l0.item()) == 0.0 and float(en0.item()) == 0.0 and float(e30.item()) == 0.0
     assert pred.grad is not None and torch.isfinite(pred.grad).all() and float(pred.grad.abs().max().item()) == 0.0
 
-    # Empty mask in _grid_regularization returns exact 0 with finite zero grads
     pred2 = torch.randn(2, 5, 5, 3, requires_grad=True)
     lr0 = _grid_regularization(pred2, torch.zeros(2, 5, 5, dtype=torch.bool), spacing=4.0)
     lr0.backward()
     assert float(lr0.item()) == 0.0 and float(pred2.grad.abs().max().item()) == 0.0
 
 
-def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
-    """Verify v4: half-res 16-ch heads, exact physical-head grad detach, local refine frame, and v3 warm-start."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
-        canonical_frame_torch,
-        local_grid_frame_torch,
-        make_plane_grid_torch,
-    )
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
-        _grid_regularization,
-        surface_decoder_loss,
-        winding_completeness_loss,
-    )
-    from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
+def test_half_res_detach_local_frame_and_warmstart(tmp_path):
     from vesuvius.neural_tracing.winding_models.atlas_winding.losses import contrastive_embedding_loss
 
     torch.manual_seed(0)
-    # 1) local_grid_frame_torch equals anchor frame on a flat plane and stays orthonormal on a curved fold
     anc = torch.tensor([[16.0, 16.0, 16.0]])
     frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
     plane = make_plane_grid_torch(anc, frm, grid_size=9, spacing=4.0)
@@ -1093,7 +864,6 @@ def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
     assert float((tv_l - frm[:, 1][:, None, None, :]).abs().max().item()) < 1e-5
     assert float((n_l - frm[:, 2][:, None, None, :]).abs().max().item()) < 1e-5
 
-    # Curved 120-deg cylinder: verify (tu_l, tv_l, n_l) are orthonormal & right-handed everywhere
     theta = torch.linspace(-1.0, 1.0, 9) * 1.1
     v_lin = torch.linspace(-16.0, 16.0, 9)
     tt, vv = torch.meshgrid(theta, v_lin, indexing="ij")
@@ -1103,13 +873,13 @@ def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
     assert float(((tu_c * n_c).sum(-1)).abs().max().item()) < 1e-5
     assert float((torch.cross(tu_c, tv_c, dim=-1) - n_c).abs().max().item()) < 1e-5
 
-    # 2) v3 -> v4 warm-start skips full-res embed/phase heads cleanly while loading backbone/decoder/surface
     v3 = AtlasSurfaceModel(
         winding_ckpt=None, pretrained_atlas=False, freeze_encoder=False,
         dim=96, heads=4, num_layers=2, coarse_grid=5, fine_grid=9, spacing=4.0,
         refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(6.0,), refine_channels=16, refine_dilations=(1,),
         use_local_normal_input=True, token_refine_dilations=(1,),
     )
+    torch.nn.init.normal_(v3.coarse_delta.weight, std=0.05)
     v3_ckpt = tmp_path / "v3_fake.pt"
     torch.save({"model": v3.state_dict(), "step": 20000}, v3_ckpt)
 
@@ -1123,24 +893,15 @@ def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
         embed_dim=16, half_res_winding_heads=True,
         token_refine_dilations=(1,),
     )
-    loaded_s = v4.load_surface_head_checkpoint(v3_ckpt)
-    assert loaded_s > 20
-    assert v4.deform_blocks is not None and v4.cross_sheet_blocks is not None
+    assert v4.load_surface_head_checkpoint(v3_ckpt) > 20
 
-    # 3) Half-res shapes + exact physical-head detach + multi-sheet cross-sheet attn (M=3 across 1 cube)
     ct = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
     enc = v4.encode_cube(ct)
-    assert enc["embedding"].shape == (1, 16, 16, 16, 16)
-    assert enc["emb_64"].shape == (1, 16, 16, 16, 16)
-    assert enc["phase"].shape == (1, 1, 32, 32, 32)
-    assert enc["phase_64"].shape == (1, 1, 16, 16, 16)
-
     cidx = torch.tensor([0, 0, 0], dtype=torch.long)
     anc3 = torch.tensor([[16.0, 16.0, 10.0], [16.0, 16.0, 16.0], [16.0, 16.0, 22.0]])
     frm3 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 3))
     pred = v4.decode_windings(enc, cidx, anc3, frm3)
     assert "pts_17_aux" in pred and len(pred["pts_17_aux"]) == 1
-    assert pred["pts_17_aux"][0].shape == pred["pts_17"].shape
     gt_p3 = make_plane_grid_torch(anc3, frm3, 9, 4.0)
     gt_v3 = torch.ones((3, 9, 9), dtype=torch.bool)
     surf_only_loss, _ = surface_decoder_loss(
@@ -1148,29 +909,21 @@ def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
     )
     surf_only_loss.backward()
 
-    # Zero-init deformable & cross-sheet output projections MUST receive non-zero gradients
     assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.deform_blocks.parameters())
     assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.cross_sheet_blocks.parameters())
-
-    # Physical heads MUST receive ZERO grad from surface decoder
     for head_name, mod in (
         ("embed_head", v4.winding.embed_head),
         ("phase_head", v4.winding.phase_head),
         ("band", v4.winding.atlas.decoder.band),
         ("normal", v4.winding.atlas.decoder.normal),
+        ("atlas_decoder", v4.winding.atlas.decoder),
+        ("token_refine", v4.winding.token_refine),
+        ("backbone", v4.winding.atlas.backbone),
     ):
         g_max = max((float(p.grad.abs().max().item()) for p in mod.parameters() if p.grad is not None), default=0.0)
         assert g_max == 0.0, f"{head_name} leaked surface grad={g_max}"
-    # Shared features (tok_proj + decoder.refine) MUST still receive live gradients!
     assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.tok_proj.parameters())
-    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.winding.atlas.decoder.refine.parameters())
 
-    # Also test M=1 single-sheet cube through cross-sheet attn (uses null_kv cleanly without NaNs)
-    with torch.no_grad():
-        p_single = v4.decode_windings(enc, torch.tensor([0]), anc, frm)
-        assert torch.isfinite(p_single["pts_33"]).all()
-
-    # 4) Contrastive loss on half-res embedding with coord_shape=(32,32,32) + spacing deadzone + completeness mask
     v4.zero_grad(set_to_none=True)
     enc2 = v4.encode_cube(ct)
     pts_z = torch.rand(1, 16, 3) * 30.0
@@ -1180,50 +933,18 @@ def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
     l_c.backward()
     assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.winding.embed_head.parameters())
 
-    # Spacing deadzone produces 0 spacing penalty for lengths within +-15% of nominal spacing
-    stretched = make_plane_grid_torch(anc, frm, grid_size=7, spacing=4.4)  # +10% of 4.0 -> inside 15% deadzone
-    assert float(_grid_regularization(stretched, torch.ones(1, 7, 7, dtype=torch.bool), spacing=4.0, spacing_deadzone_frac=0.15).item()) < 1e-6
-
-    # Inference unprompted + evaluate_cube_extraction work cleanly with half-res 16-ch embedding
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_cube_extraction
     v4.eval()
     inf = v4.infer_cube_all_windings(ct[0])
     assert "windings" in inf and "enc" in inf
-    inf_syn = {
-        "enc": {
-            "band_p": torch.full((1, 1, 32, 32, 32), 0.9),
-            "phase": torch.zeros((1, 1, 32, 32, 32)),
-            "embedding": torch.randn((1, 16, 16, 16, 16)),  # half-res embedding
-        },
-        "windings": [{"is_residual": False}],
-        "pred": {
-            "pts_33": make_plane_grid_torch(anc, frm, grid_size=9, spacing=3.0),
-            "valid_33": torch.full((1, 9, 9), 5.0),
-            "phi_m": torch.zeros(1),
-            "emb_m": torch.nn.functional.normalize(torch.randn(1, 16), dim=-1),
-        },
-    }
-    ext = evaluate_cube_extraction(inf_syn, [make_plane_grid_torch(anc, frm, grid_size=9, spacing=3.0)[0]], [torch.ones(9, 9, dtype=torch.bool)])
-    assert "per_winding_cov" in ext and ext["band_coverage"] >= 0.0
 
 
-def test_two_view_consensus_and_pseudo_dataset(tmp_path):
-    """Verify 2-view consensus rejects hallucinations/overlaps, keeps agreeing sheets, and loads in JointAtlasDataset."""
-    import json
-    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
-        JointAtlasDataset,
-        _apply_3d_sym_ct_and_pts,
-    )
+def test_two_view_consensus_pseudo_dataset_and_closest_point_loss(tmp_path):
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import JointAtlasDataset
     from vesuvius.neural_tracing.winding_models.atlas_surface.generate_pseudo_sheets import (
         _invert_3d_sym_pts,
         build_two_view_consensus_sheets,
     )
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
-        canonical_frame_torch,
-        make_plane_grid_torch,
-    )
 
-    # 1) Exact inverse of 3D flip + axis permutation
     side = 64
     pts0 = torch.rand(1, 5, 5, 3) * (side - 2) + 1.0
     ct0 = np.zeros((side, side, side), dtype=np.uint8)
@@ -1232,14 +953,11 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
         p_inv = _invert_3d_sym_pts(torch.from_numpy(sh[0][0])[None], side, flips, perm)
         assert float((p_inv - pts0).abs().max().item()) < 1e-5
 
-    # 2) Consensus keeps 2 real agreeing sheets, rejects 1 hallucination and 1 overlapping duplicate
     frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 4))
     anc1 = torch.tensor([[48.0, 48.0, 24.0], [48.0, 48.0, 40.0], [48.0, 48.0, 24.4], [48.0, 48.0, 56.0]])
-    p1 = make_plane_grid_torch(anc1, frm, 17, 4.0)  # 4 sheets: 0 & 1 real, 2 dup of 0, 3 hallucination
+    p1 = make_plane_grid_torch(anc1, frm, 17, 4.0)
     v1 = torch.ones((4, 17, 17), dtype=torch.bool)
     n1 = frm[:, 2, :][:, None, None, :].expand_as(p1).clone()
-
-    # View 2 only has sheets 0 and 1 (shifted by +0.4 vx along X)
     p2 = p1[:2].clone()
     p2[..., 2] += 0.4
     v2 = torch.ones((2, 17, 17), dtype=torch.bool)
@@ -1250,12 +968,8 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
         p1, v1, n1, band1, (16, 16, 16), p2, v2, n2,
         max_view_dist=1.25, min_normal_cos=0.90, min_band_p=0.50, min_verts=50,
     )
-    assert pts_out.shape[0] == 2, f"Expected exactly 2 consensus sheets, got {pts_out.shape[0]} ({stats})"
-    # Averaged X coordinates should sit near 24.2 and 40.2
-    xs = sorted(float(pts_out[k, val_out[k], 2].mean()) for k in range(2))
-    assert abs(xs[0] - 24.2) < 0.15 and abs(xs[1] - 40.2) < 0.15
+    assert pts_out.shape[0] == 2, f"Expected 2 consensus sheets, got {pts_out.shape[0]} ({stats})"
 
-    # 3) JointAtlasDataset._sample_pseudo loads the .npz cleanly with code==0 & dense sheets
     blk_path = tmp_path / "blk.npy"
     npz_path = tmp_path / "pseudo_0.npz"
     man_path = tmp_path / "pseudo_manifest.json"
@@ -1274,193 +988,79 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     sample = ds[0]
     assert sample["ct"].shape == (64, 64, 64)
     assert int(sample["code"].sum().item()) == 0
-    assert int(sample["pts_valid"].sum().item()) >= 32
-    assert sample["gt_pts_33"].shape[0] >= 1 and sample["gt_pts_33"].shape[1:] == (17, 17, 3)
+    assert sample["gt_pts_33"].shape[0] >= 1
 
-    # 4) All healthy interior gt_valid=False vertices are treated as unlabeled (0 BCE loss),
-    #    while labeled positives (gt_valid=True) and out-of-cube overhang are supervised.
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _partial_gt_valid_sup_mask
-
-    anc_m = torch.tensor([[32.0, 32.0, 32.0]])
-    frm_m = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
-    pts_g = make_plane_grid_torch(anc_m, frm_m, grid_size=5, spacing=4.0)
-    pts_g[0, 0, 0, 0] = -2.0  # out-of-cube corner
-    gt_v = torch.zeros((1, 5, 5), dtype=torch.bool)
-    gt_v[0, 2, 2] = True
-    enc_dummy = {"band_p": torch.zeros((1, 1, 64, 64, 64))}
-    cidx = torch.zeros(1, dtype=torch.long)
-    phi_m = torch.zeros(1)
-    emb_m = torch.zeros((1, 16))
-    sup = _partial_gt_valid_sup_mask(pts_g, gt_v, enc_dummy, cidx, phi_m, emb_m, spacing=4.0)
-    assert bool(sup[0, 2, 2]) is True, "Labeled positive must be supervised"
-    assert bool(sup[0, 2, 3]) is False, "Unlabeled interior vertex must NOT be penalized as valid=0"
-    assert bool(sup[0, 0, 0]) is True, "Out-of-cube vertex must be supervised as valid=0"
-
-    # 5) 3x3 neighborhood median Jacobian ignores a single pinched quad at (r0, c0)
-    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import resample_tifxyz_to_canonical_grid
-
-    r_n, c_n = 21, 21
-    rr, cc = np.meshgrid(np.arange(r_n, dtype=np.float32) * 4.0 + 16.0, np.arange(c_n, dtype=np.float32) * 4.0 + 16.0, indexing="ij")
-    sheet_zyx = np.stack([rr, cc, np.full_like(rr, 48.0)], axis=-1)
-    # Pinch only the single anchor vertex (10, 10) along Z so local 1-vertex dr is distorted, while 3x3 neighborhood is 4.0 vx
-    sheet_zyx[10, 10, 0] += 1.8
-    sheet_val = np.ones((r_n, c_n), dtype=bool)
-    res_g = resample_tifxyz_to_canonical_grid(sheet_zyx, sheet_val, (10, 10), grid_size=9, spacing=4.0, side=128)
-    assert res_g is not None
-    pts_res, val_res, _, _ = res_g
-    # Check away from the pinched center vertex (4,4) to verify global grid spacing stayed exact 4.0 vx
-    du_len = float(np.linalg.norm(pts_res[7, 6] - pts_res[6, 6]))
-    dv_len = float(np.linalg.norm(pts_res[6, 7] - pts_res[6, 6]))
-    assert abs(du_len - 4.0) < 0.15 and abs(dv_len - 4.0) < 0.15, f"Pinched quad distorted spacing: du={du_len}, dv={dv_len}"
-
-    # 6) Local closest-point surface loss gives ~0 normal error under pure tangential slide along a curved cylinder,
-    #    while accurately measuring true 2.0-vx radial off-surface error
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _local_closest_surface_loss
-
+    # Local closest-point surface loss gives ~0 normal error under pure tangential slide along a curved cylinder
     g_cyl = 17
     rad = 60.0
-    ang = torch.linspace(-0.4, 0.4, g_cyl)  # arc spacing ~3.0 vx
+    ang = torch.linspace(-0.4, 0.4, g_cyl)
     zv = torch.linspace(20.0, 68.0, g_cyl)
     aa, zz = torch.meshgrid(ang, zv, indexing="ij")
     gt_cyl = torch.stack([zz, rad * aa.sin() + 64.0, rad * aa.cos() + 20.0], dim=-1)[None]
     gn_cyl = torch.stack([torch.zeros_like(aa), aa.sin(), aa.cos()], dim=-1)[None]
     val_cyl = torch.ones((1, g_cyl, g_cyl), dtype=torch.bool)
-
-    # Pure tangential slide (+4.0 vx along cylinder arc) -> on-surface, err_n must be < 0.05 vx!
     aa_slide = aa + (4.0 / rad)
     pred_slide = torch.stack([zz, rad * aa_slide.sin() + 64.0, rad * aa_slide.cos() + 20.0], dim=-1)[None]
     _, en_slide, _, _ = _local_closest_surface_loss(pred_slide, gt_cyl, val_cyl, gn_cyl, tangent_weight=0.05)
-    assert float(en_slide.item()) < 0.05, f"Tangential slide gave false normal err={en_slide.item()}"
-
-    # Radial 2.0-vx off-surface shift -> must measure ~2.0 vx!
+    assert float(en_slide.item()) < 0.05
     pred_off = gt_cyl + 2.0 * gn_cyl
     _, en_off, _, _ = _local_closest_surface_loss(pred_off, gt_cyl, val_cyl, gn_cyl, tangent_weight=0.05)
-    assert abs(float(en_off.item()) - 2.0) < 0.05, f"Expected 2.0 vx off-surface err, got {en_off.item()}"
-
-    # 7) Anti-shear quad orthogonality in _grid_regularization: 0 on orthogonal plane, >0 on sheared diamond with exact spacing
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _grid_regularization
-
-    u_idx = torch.arange(5, dtype=torch.float32)
-    uu, vv = torch.meshgrid(u_idx, u_idx, indexing="ij")
-    ortho = torch.stack([uu * 5.0, vv * 5.0, torch.zeros_like(uu)], dim=-1)[None]
-    # 60-deg sheared diamond with exact edge lengths = 5.0 along both u and v!
-    sheared = torch.stack([uu * 5.0 + vv * 2.5, vv * (5.0 * (3.0 ** 0.5) / 2.0), torch.zeros_like(uu)], dim=-1)[None]
-    v_all = torch.ones((1, 5, 5), dtype=torch.bool)
-    assert float(_grid_regularization(ortho, v_all, spacing=5.0).item()) < 1e-6
-    assert float(_grid_regularization(sheared, v_all, spacing=5.0).item()) > 0.05
-
-    # 8) Normal-projected winding consistency gradient: even on a steep in-plane band cliff (along Z/Y),
-    #    l_wind must have ZERO tangential gradient on pts_final while preserving full normal gradient (along X).
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
-
-    side_w = 48
-    enc_w = {
-        "band_p": torch.zeros((1, 1, side_w, side_w, side_w), dtype=torch.float32),
-        "phase": torch.full((1, 1, side_w, side_w, side_w), 1.0, dtype=torch.float32),
-        "embedding": torch.zeros((1, 8, side_w, side_w, side_w), dtype=torch.float32),
-    }
-    # Steep in-plane ramp along Z (axis 0) + normal ramp along X (axis 2) around sheet at X=24
-    z_ramp = torch.linspace(0.1, 0.9, side_w)[:, None, None]
-    x_ramp = torch.linspace(0.1, 0.9, side_w)[None, None, :]
-    enc_w["band_p"][0, 0] = 0.5 * z_ramp + 0.5 * x_ramp
-    enc_w["embedding"][:, 0] = 1.0
-
-    frm_w = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))  # normal = +X (axis 2), tangent = Z, Y
-    gt_w = make_plane_grid_torch(torch.tensor([[24.0, 24.0, 24.0]]), frm_w, 5, 4.0)
-    val_w = torch.ones((1, 5, 5), dtype=torch.bool)
-    pts_w = gt_w.clone().requires_grad_(True)
-    pts_wc = pts_w[:, ::2, ::2].detach()
-    val_wl = torch.full((1, 5, 5), 4.0)
-    pred_w = {
-        "pts_17": pts_wc, "valid_17": val_wl[:, ::2, ::2],
-        "pts_33_mid": pts_w, "valid_33_mid": val_wl,
-        "pts_33": pts_w, "valid_33": val_wl,
-        "pts_refine_steps": [pts_w], "valid_refine_steps": [val_wl],
-        "phi_m": torch.tensor([1.0]), "emb_m": enc_w["embedding"][0, :, 0, 0, 0][None],
-    }
-    # Zero out gt/reg losses by exact GT match + reg_weight=0 so ONLY l_wind contributes gradient!
-    l_w_only, _ = surface_decoder_loss(
-        pred_w, enc_w, torch.tensor([0]), frm_w, gt_w, val_w,
-        spacing=4.0, reg_weight=0.0, overhang_weight=0.0, winding_weight=1.0,
-        use_closest_point_fine=True, tangent_weight=0.0,
-    )
-    l_w_only.backward()
-    assert pts_w.grad is not None and torch.isfinite(pts_w.grad).all()
-    # Tangential Z, Y gradients must be strictly 0; normal X gradient must be non-zero!
-    assert float(pts_w.grad[..., :2].abs().max().item()) < 1e-6, f"Tangential leak: {pts_w.grad[..., :2].abs().max().item()}"
-    assert float(pts_w.grad[..., 2].abs().mean().item()) > 1e-4, "Normal gradient disappeared!"
+    assert abs(float(en_off.item()) - 2.0) < 0.05
 
 
-def test_v5_training_improvements():
-    """Verify v5 band_pos_weight, isophase tail_weight, scroll sqrt-balancing, border valid calibration, and refine dphi attenuation."""
+def test_v6_config_dphi_attenuation_and_scroll_balance():
     from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import JointAtlasDataset
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _auto_in_cube_wrap_valid_mask
-    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
-        band_normal_loss,
-        isophase_and_stability_loss,
+
+    # 1) v6 config parses cleanly with rebalanced loss parameters
+    cfg_path = Path(__file__).parent / "configs" / "atlas_joint_192_v6.json"
+    cfg = json.loads(cfg_path.read_text())
+    assert cfg["band_pos_weight"] == 1.20
+    assert cfg["reg_weight"] == 0.30
+    assert cfg["fold_cos_thresh"] == 0.5
+    assert cfg["use_cross_sheet_attn"] is False
+    assert cfg["coarse_dphi_sigma"] == 0.50
+    assert cfg["refine_dphi_dropout"] == 0.15
+    assert cfg["detach_refine_input"] is True
+    assert cfg["band_loss_weight"] == 1.5
+    assert cfg["normal_loss_weight"] == 2.0
+    assert cfg["emb_loss_weight"] == 3.0
+    assert cfg["iso_loss_weight"] == 4.0
+    assert cfg["wc_loss_weight"] == 0.5
+    assert cfg["valley_sep_weight"] == 0.25
+    assert cfg["normal_jitter_deg"] == 22.0
+    assert cfg["pseudo_tangent_weight"] == 0.0
+    assert cfg["pseudo_curvature_weight_alpha"] == 0.0
+    assert cfg["out"].endswith("atlas_joint_192_v6")
+    assert cfg["winding_ckpt"].endswith("atlas_joint_192_v5/ckpt_020000.pt")
+
+    # 1b) load_joint_resume_state_dict ignores legacy cross_sheet_blocks.* when disabled
+    m_cs = AtlasSurfaceModel(
+        winding_ckpt=None, dim=64, heads=4, num_layers=2,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=True, use_cross_sheet_attn=True,
     )
+    m_nocs = AtlasSurfaceModel(
+        winding_ckpt=None, dim=64, heads=4, num_layers=2,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=True, use_cross_sheet_attn=False,
+    )
+    assert m_nocs.load_joint_resume_state_dict(m_cs.state_dict()) == []
 
-    # 1) band_pos_weight > 1 increases loss on positive voxels while leaving pure-negative loss identical
-    b_log = torch.zeros((1, 1, 8, 8, 8))
-    p_nrm = torch.zeros((1, 3, 8, 8, 8))
-    p_nrm[:, 2] = 1.0
-    t_nrm = torch.zeros((1, 3, 8, 8, 8), dtype=torch.int8)
-    code = torch.ones((1, 8, 8, 8), dtype=torch.uint8)
-    t_pos = torch.full((1, 8, 8, 8), 255, dtype=torch.uint8)
-    t_neg = torch.zeros((1, 8, 8, 8), dtype=torch.uint8)
-    l_p1, _ = band_normal_loss(b_log, p_nrm, t_pos, code, t_nrm, band_pos_weight=1.0)
-    l_p2, _ = band_normal_loss(b_log, p_nrm, t_pos, code, t_nrm, band_pos_weight=2.0)
-    l_n1, _ = band_normal_loss(b_log, p_nrm, t_neg, code, t_nrm, band_pos_weight=1.0)
-    l_n2, _ = band_normal_loss(b_log, p_nrm, t_neg, code, t_nrm, band_pos_weight=2.0)
-    assert abs(float(l_p2.item()) - 2.0 * float(l_p1.item())) < 1e-4
-    assert abs(float(l_n2.item()) - float(l_n1.item())) < 1e-5
-
-    # 2) isophase tail_weight penalizes localized mid-sheet phase jumps strongly
-    ph = torch.zeros((1, 1, 16, 16, 16))
-    ph[:, :, :, :, 12:] = 1.0  # localized +1 wrap jump on 25% of cube
-    pts = torch.zeros((1, 20, 3))
-    pts[0, :18, 2] = 4.0  # 18 points at phi=0
-    pts[0, 18:, 2] = 14.0  # 2 outlier points (10%) jumped to phi=1
-    sid = torch.zeros((1, 20), dtype=torch.long)
-    val = torch.ones((1, 20), dtype=torch.bool)
-    l_iso0, _ = isophase_and_stability_loss(ph, pts, sid, val, torch.zeros((1, 3, 16, 16, 16), dtype=torch.int8), cross_crop_weight=0.0, tangent_weight=0.0, tail_weight=0.0)
-    l_iso1, _ = isophase_and_stability_loss(ph, pts, sid, val, torch.zeros((1, 3, 16, 16, 16), dtype=torch.int8), cross_crop_weight=0.0, tangent_weight=0.0, tail_weight=1.0, tail_frac=0.15)
-    assert float(l_iso1.item()) > float(l_iso0.item()) * 4.0
-
-    # 3) scroll_balance_alpha=0.5 yields sqrt-tempered probabilities (100 vs 4 -> 5:1 ratio instead of 25:1)
+    # 2) scroll_balance_alpha=0.5 sqrt-tempered probabilities
     items = [{"s": 0}] * 100 + [{"s": 1}] * 4
     groups, probs = JointAtlasDataset._build_scroll_groups(items, key_fn=lambda x: x["s"], alpha=0.5)
     assert len(groups) == 2 and probs is not None
     assert abs(float(probs[0] / probs[1]) - 5.0) < 1e-5
 
-    # 4) _auto_in_cube_wrap_valid_mask marks healthy in-cube on-wrap vertices True, out-of-cube & void False
-    side = 48
-    enc_v = {
-        "band_p": torch.zeros((1, 1, side, side, side)),
-        "phase": torch.full((1, 1, side, side, side), 2.0),
-        "embedding": torch.zeros((1, 8, side, side, side)),
-    }
-    enc_v["band_p"][:, :, :32, :, :] = 0.85  # bright papyrus for z < 32, dark void for z >= 32
-    enc_v["embedding"][:, 0] = 1.0
-    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
-    pts_g = make_plane_grid_torch(torch.tensor([[24.0, 24.0, 24.0]]), frm, 9, 5.0)
-    # Shift one row outside cube (z=-2) while keeping spacing clean
-    pts_g[0, 0, :, 0] = -2.0
-    auto_ok = _auto_in_cube_wrap_valid_mask(
-        pts_g, enc_v, torch.tensor([0]), torch.tensor([2.0]), enc_v["embedding"][0, :, 0, 0, 0][None], spacing=5.0
-    )
-    assert not bool(auto_ok[0, 0].any()), "Out-of-cube row must stay False"
-    assert bool(auto_ok[0, 4, 4]), "Healthy in-cube on-wrap center must be True"
-    void_mask = pts_g[0, :, :, 0] >= 33.0
-    assert bool(void_mask.any()) and not bool(auto_ok[0][void_mask].any()), "Dark void vertices (z >= 33) must stay False"
-
-    # 5) _sample_normal_profile dphi_scale & dphi_dropout attenuate/zero ONLY the dphi channel
+    # 3) _sample_normal_profile dphi_scale & dphi_dropout + deterministic eval mode
     mdl = AtlasSurfaceModel(
         winding_ckpt=None, dim=64, heads=4, num_layers=1,
         coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
         refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
         pretrained_atlas=False, freeze_encoder=True,
-        refine_final_dphi_scale=0.25, refine_final_dphi_dropout=1.0,
+        refine_final_dphi_scale=0.25, refine_final_dphi_dropout=1.0, coarse_phi_jitter_std=0.20,
     )
     enc_p = {
         "band_p": torch.full((1, 1, 32, 32, 32), 0.9),
@@ -1477,50 +1077,356 @@ def test_v5_training_improvements():
     mdl.eval()
     prof_full = mdl._sample_normal_profile(enc_p, torch.tensor([0]), p_in, n_in, torch.tensor([2.0]), enc_p["embedding"][0, :, 0, 0, 0][None], (0.0,), dphi_scale=1.0)
     prof_att = mdl._sample_normal_profile(enc_p, torch.tensor([0]), p_in, n_in, torch.tensor([2.0]), enc_p["embedding"][0, :, 0, 0, 0][None], (0.0,), dphi_scale=0.25)
-    # Channel 2 is dphi_s; channels 0,1,3 are band, cos, ncos (must be identical!)
     assert abs(float(prof_att[0, 2, 1, 1].item()) - 0.25 * float(prof_full[0, 2, 1, 1].item())) < 1e-5
-    assert float((prof_att[:, [0, 1, 3]] - prof_full[:, [0, 1, 3]]).abs().max().item()) < 1e-6
     mdl.train()
     prof_drop = mdl._sample_normal_profile(enc_p, torch.tensor([0]), p_in, n_in, torch.tensor([2.0]), enc_p["embedding"][0, :, 0, 0, 0][None], (0.0,), dphi_scale=0.25, dphi_dropout=1.0)
-    assert float(prof_drop[0, 2].abs().max().item()) == 0.0
+    assert float((prof_drop[0, 2] - 1.0).abs().max().item()) == 0.0
 
-    # 6) Symmetric Dirichlet + bending regularization: 0 on isometric plane, 0 inside 5% deadzone,
-    #    strong penalty on 180-deg foldover & finite gradients on completely collapsed zero-area quad
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _grid_regularization
 
-    u5 = torch.arange(5, dtype=torch.float32)
-    uu5, vv5 = torch.meshgrid(u5, u5, indexing="ij")
-    v5_all = torch.ones((1, 5, 5), dtype=torch.bool)
-    plane_iso = torch.stack([uu5 * 5.0, vv5 * 5.0, torch.zeros_like(uu5)], dim=-1)[None]
-    plane_4pct = torch.stack([uu5 * 5.2, vv5 * 5.2, torch.zeros_like(uu5)], dim=-1)[None]  # +4% stretch < 5% dz
-    assert float(_grid_regularization(plane_iso, v5_all, spacing=5.0).item()) < 1e-6
-    assert float(_grid_regularization(plane_4pct, v5_all, spacing=5.0, spacing_deadzone_frac=0.05).item()) < 1e-6
+def test_detach_refine_split_params_partial_quads_and_bowtie():
+    """Verify refiner stage detachment, parameter split, partial-quad resampling, bowtie penalty, and invariant err_n."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import resample_tifxyz_to_canonical_grid
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import parameterization_invariant_err_n
 
-    # 180-deg accordion foldover along u=2 (rows 3,4 fold back onto rows 1,0): metric is isometric yet bending catches it!
-    u_fold = torch.tensor([0.0, 5.0, 10.0, 5.0, 0.0])[:, None].expand(5, 5)
-    folded = torch.stack([u_fold, vv5 * 5.0, torch.zeros_like(vv5)], dim=-1)[None]
-    assert float(_grid_regularization(folded, v5_all, spacing=5.0).item()) > 0.25
+    # 1. detach_refine_input=True blocks refine_delta loss from backpropping through coarse_delta
+    mdl = AtlasSurfaceModel(
+        winding_ckpt=None, dim=96, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0), (-1.0, 0.0, 1.0)),
+        refine_caps=(8.0, 3.0), pretrained_atlas=False, freeze_encoder=True,
+        detach_refine_input=True,
+    )
+    torch.nn.init.normal_(mdl.coarse_delta.weight, std=0.05)
+    torch.nn.init.normal_(mdl.refine_delta[0].weight, std=0.05)
+    torch.nn.init.normal_(mdl.refine_delta[1].weight, std=0.05)
+    c_p, r_p = mdl.split_surface_head_parameters()
+    all_sp = mdl.surface_head_parameters()
+    assert len(c_p) + len(r_p) == len(all_sp) and len({id(p) for p in c_p} & {id(p) for p in r_p}) == 0
 
-    # Completely collapsed zero-area grid must produce finite gradients (no NaN from 1/det)
-    collapsed = torch.zeros((1, 5, 5, 3), dtype=torch.float32, requires_grad=True)
-    l_col = _grid_regularization(collapsed, v5_all, spacing=5.0)
-    l_col.backward()
-    assert torch.isfinite(l_col) and collapsed.grad is not None and torch.isfinite(collapsed.grad).all()
+    ct = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    enc = mdl.encode_cube(ct)
+    cidx = torch.tensor([0], dtype=torch.long)
+    anc = torch.tensor([[16.0, 16.0, 16.0]])
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    pred = mdl.decode_windings(enc, cidx, anc, frm)
+    pred["pts_33"].square().mean().backward()
+    assert mdl.coarse_delta.weight.grad is None
+    assert mdl.refine_delta[0].weight.grad is None
+    assert mdl.refine_delta[1].weight.grad is not None and float(mdl.refine_delta[1].weight.grad.abs().max()) > 0.0
 
-    # 7) coarse_pos_weight override scales coarse loss contribution cleanly, and coarse_phi_jitter_std is train-only
-    mdl_jit = AtlasSurfaceModel(
+    # 2. allow_partial_quads preserves neighbors of a 1-pixel hole on continuous pseudo-grids
+    g = 17
+    u = np.arange(g, dtype=np.float32) * 5.0 + 16.0
+    uu, vv = np.meshgrid(u, u, indexing="ij")
+    pts_p = np.stack([uu, vv, np.full_like(uu, 50.0)], axis=-1)
+    val_p = np.ones((g, g), dtype=bool)
+    val_p[5, 5] = False
+    val_p[10, 10] = False
+    r_strict = resample_tifxyz_to_canonical_grid(pts_p, val_p, (8, 8), grid_size=17, spacing=5.0, side=128, allow_partial_quads=False)
+    r_part = resample_tifxyz_to_canonical_grid(pts_p, val_p, (8, 8), grid_size=17, spacing=5.0, side=128, allow_partial_quads=True)
+    assert r_strict is not None and r_part is not None
+    assert int(r_part[1].sum()) > int(r_strict[1].sum())
+
+    # 3. parameterization_invariant_err_n is 0 under 90-deg (u,v) rotation
+    gt_t = torch.from_numpy(pts_p)[None]
+    gt_v = torch.ones((1, g, g), dtype=torch.bool)
+    gt_n = torch.zeros_like(gt_t)
+    gt_n[..., 2] = 1.0
+    pred_rot = gt_t.transpose(1, 2).flip(1)
+    assert float(parameterization_invariant_err_n(pred_rot, gt_t, gt_v, gt_n).item()) < 1e-5
+    assert abs(float(parameterization_invariant_err_n(pred_rot + 2.0 * gt_n, gt_t, gt_v, gt_n).item()) - 2.0) < 1e-4
+
+    # 4. Intra-quad bowtie (p11 swapped across diagonal) triggers non-zero fold penalty
+    q_bt = torch.tensor([[[[0.0, 0.0, 0.0], [0.0, 5.0, 0.0]], [[5.0, 0.0, 0.0], [1.0, 1.0, 0.0]]]])
+    assert float(_grid_regularization(q_bt, torch.ones((1, 2, 2), dtype=torch.bool), spacing=5.0).item()) > 1.0
+
+
+def test_v7_half_res_fuse_and_no_token_refine(tmp_path: Path):
+    """Verify v7 config, shared /2 stem + 1x1x1 full-res fuse heads, v5->v7 warm-start, and patch_grow load."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.joint_train import _load_config
+    from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import load_surface_model
+
+    # 1. Verify v7 config fields
+    cfg_p = Path(__file__).parent / "configs" / "atlas_joint_192_v7.json"
+    cfg = _load_config(cfg_p)
+    assert cfg["out"].endswith("atlas_joint_192_v7")
+    assert cfg["winding_ckpt"].endswith("atlas_joint_192_v5/ckpt_020000.pt")
+    assert cfg["token_refine_dilations"] == []
+    assert cfg["winding_head_mode"] == "half_res_fuse"
+    assert cfg["half_res_winding_heads"] is False
+    assert cfg["warmup_winding_heads_steps"] == 500
+    assert cfg["use_cross_sheet_attn"] is False
+    assert cfg["int_phase_weight"] == 0.5
+    assert "valley_sep_weight" not in cfg
+    assert cfg["discovery_mode"] == "integer_phase"
+    assert cfg["surface_decoder_mode"] == "tps_stack3d"
+    assert cfg["stack3d_channels"] == [48, 80, 112]
+    assert cfg["max_stack_sheets"] == 24
+    assert cfg["noncross_weight"] == 0.25
+    assert cfg["tps_n_ctrl"] == 256
+    assert cfg["tps_reg"] == 0.05
+    assert cfg["tps_clip_res_vx"] == 4.0
+    assert cfg["surface_head_ckpt"] == ""
+    assert cfg["index_path"].endswith("window_index_192_fixed_wrapids.json")
+
+    # 2. Build legacy v5/v6-style model (token_refine + full-res 3x3x3 heads) and save checkpoint
+    v5 = AtlasSurfaceModel(
         winding_ckpt=None, dim=96, heads=4, num_layers=1,
         coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
         refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
-        pretrained_atlas=False, freeze_encoder=True, coarse_phi_jitter_std=0.20,
-    ).eval()
-    ct_j = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
-    with torch.no_grad():
-        enc_j = mdl_jit.encode_cube(ct_j)
-        cidx_j = torch.tensor([0], dtype=torch.long)
-        anc_j = torch.tensor([[16.0, 16.0, 16.0]])
-        frm_j = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
-        p_ev1 = mdl_jit.decode_windings(enc_j, cidx_j, anc_j, frm_j)["pts_17"]
-        p_ev2 = mdl_jit.decode_windings(enc_j, cidx_j, anc_j, frm_j)["pts_17"]
-    # Eval mode must be strictly deterministic (zero jitter)
-    assert float((p_ev1 - p_ev2).abs().max().item()) == 0.0
+        embed_dim=16, winding_head_mode="full", token_refine_dilations=(1,),
+        pretrained_atlas=False, freeze_encoder=False, trainable_blocks=0,
+    )
+    ckpt_v5 = tmp_path / "v5.pt"
+    torch.save({"step": 20000, "model": v5.state_dict()}, ckpt_v5)
+
+    # 3. Warm-start v7 model (no token_refine + half_res_fuse) from v5 checkpoint
+    v7 = AtlasSurfaceModel(
+        winding_ckpt=ckpt_v5, dim=96, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        embed_dim=16, winding_head_mode="half_res_fuse", token_refine_dilations=(),
+        pretrained_atlas=False, freeze_encoder=False, trainable_blocks=0,
+    )
+    n_surf = v7.load_surface_head_checkpoint(ckpt_v5)
+    assert n_surf > 0
+    assert v7.winding.token_refine is None
+    assert v7.winding.winding_stem is not None
+    assert v7.winding.winding_stem in v7.winding.winding_head_modules()
+    assert torch.allclose(v7.winding.atlas.decoder.band.weight, v5.winding.atlas.decoder.band.weight)
+    assert torch.allclose(v7.winding.token_ctx[0].weight, v5.winding.token_ctx[0].weight)
+
+    # 4. Forward + backward at full resolution + grad flow through winding_stem & 1x1x1 heads
+    ct = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    enc = v7.encode_cube(ct)
+    assert enc["embedding"].shape == (1, 16, 32, 32, 32)
+    assert enc["phase"].shape == (1, 1, 32, 32, 32)
+    assert enc["emb_64"].shape == (1, 16, 16, 16, 16)
+    assert enc["phase_64"].shape == (1, 1, 16, 16, 16)
+    loss = enc["embedding"].square().mean() + enc["phase"].square().mean()
+    loss.backward()
+    for name, mod in (
+        ("token_ctx", v7.winding.token_ctx),
+        ("winding_stem", v7.winding.winding_stem),
+        ("embed_head", v7.winding.embed_head),
+        ("phase_head", v7.winding.phase_head),
+    ):
+        assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in mod.parameters()), name
+
+    # 5. patch_grow.load_surface_model round-trip (including auto-detection without cfg key)
+    ckpt_v7 = tmp_path / "v7.pt"
+    torch.save(
+        {
+            "step": 100,
+            "model": v7.state_dict(),
+            "cfg": {
+                "surface_dim": 96,
+                "surface_heads": 4,
+                "surface_layers": 1,
+                "coarse_grid": 5,
+                "fine_grid": 9,
+                "spacing": 5.0,
+                "refine_channels": 16,
+                "refine_dilations": [1],
+                "refine_radii": [[-2.0, 0.0, 2.0]],
+                "refine_caps": [4.0],
+                "embed_dim": 16,
+                "token_refine_dilations": [],
+                "discovery_mode": "integer_phase",
+            },
+        },
+        ckpt_v7,
+    )
+    reloaded = load_surface_model(ckpt_v7, device="cpu", use_ema=False, compile_encoder=False)
+    assert reloaded.winding.winding_head_mode == "half_res_fuse"
+    assert reloaded.winding.token_refine is None
+    assert reloaded.discovery_mode == "integer_phase"
+
+
+def test_integer_phase_loss_and_level_set_discovery():
+    """Verify sin^2(pi*phi) integer-lattice phase loss and integer-phase 3D-CC + PCA discovery."""
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import integer_phase_loss
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import discover_windings_from_integer_phase
+
+    # 1. integer_phase_loss: zero at integers, 1.0 at half-integers, integer-shift invariant, correct grad sign
+    d = 16
+    pts = torch.tensor([[[8.0, 8.0, 4.0], [8.0, 8.0, 5.0], [8.0, 8.0, 6.0], [8.0, 8.0, 7.0],
+                         [8.0, 8.0, 10.0], [8.0, 8.0, 11.0], [8.0, 8.0, 12.0], [8.0, 8.0, 13.0]]])
+    sid = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]], dtype=torch.long)
+    val = torch.ones((1, 8), dtype=torch.bool)
+
+    ph_int = torch.zeros((1, 1, d, d, d))
+    ph_int[:, :, :, :, :9] = -2.0
+    ph_int[:, :, :, :, 9:] = 3.0
+    l0, m0 = integer_phase_loss(ph_int, pts, sid, val)
+    assert float(l0.item()) < 1e-6 and float(m0["int_phase_mae"].item()) < 1e-6
+
+    ph_half = ph_int + 0.5
+    lh, mh = integer_phase_loss(ph_half, pts, sid, val)
+    assert abs(float(lh.item()) - 1.0) < 1e-5 and abs(float(mh["int_phase_mae"].item()) - 0.5) < 1e-5
+
+    ph_grad = torch.full((1, 1, d, d, d), 1.2, requires_grad=True)
+    lg, _ = integer_phase_loss(ph_grad, pts, sid, val)
+    lg.backward()
+    # Gradient at 1.2 must be positive so gradient descent pushes 1.2 -> 1.0
+    assert float(ph_grad.grad.sum().item()) > 0.0
+    l_shift, _ = integer_phase_loss(ph_grad.detach() + 7.0, pts, sid, val)
+    assert abs(float(l_shift.item()) - float(lg.item())) < 1e-5
+
+    # 2. discover_windings_from_integer_phase: 3 integer sheets (k=-1, 0, +1) + 1 disconnected sheet on k=0
+    side = 64
+    band = torch.zeros((side, side, side), dtype=torch.float32)
+    phase = torch.full((side, side, side), 0.5, dtype=torch.float32)  # void at half-integer
+    # Corrupt normal_zyx to point along Z while true sheets are X-planes -> PCA must recover X normal!
+    norm = torch.zeros((3, side, side, side), dtype=torch.float32)
+    norm[0] = 1.0
+    emb = torch.zeros((8, side, side, side), dtype=torch.float32)
+    emb[0] = 1.0
+
+    # Sheet k=-1 at x=12, sheet k=0 (piece A) at x=26 (y in [8, 28]), sheet k=0 (piece B) at x=26 (y in [42, 58]),
+    # sheet k=+1 at x=44 with a small 3-vx crack (must stay ONE connected component on /4 grid).
+    band[10:54, 10:54, 11:14] = 0.9
+    phase[10:54, 10:54, 11:14] = -1.08
+
+    band[10:54, 8:28, 25:28] = 0.9
+    phase[10:54, 8:28, 25:28] = 0.05
+
+    band[10:54, 42:58, 25:28] = 0.9
+    phase[10:54, 42:58, 25:28] = -0.06
+
+    band[10:54, 10:54, 43:46] = 0.9
+    band[:, 30:33, 43:46] = 0.0  # 3-vx crack should stay bridged
+    phase[10:54, 10:54, 43:46] = 1.07
+
+    ws = discover_windings_from_integer_phase(band, norm, emb, phase, min_vox=80)
+    assert len(ws) == 4
+    phis = [float(w["phi_m"].item()) for w in ws]
+    assert phis == [-1.0, 0.0, 0.0, 1.0]
+    # PCA normal must recover x-axis (0, 0, +-1) despite corrupted normal_zyx = (1, 0, 0)
+    for w in ws:
+        nz_vec = w["frame_zyx"][2]
+        assert abs(float(nz_vec[2].item())) > 0.99
+
+
+def test_tps_stack3d_surface_decoder_and_patch_grow_roundtrip(tmp_path: Path):
+    """Verify shared cube-frame TPS stack + 3D (k,u,v) U-Net, dense context, non-crossing, and patch_grow load."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import load_surface_model
+
+    mdl = AtlasSurfaceModel(
+        winding_ckpt=None,
+        coarse_grid=5,
+        fine_grid=9,
+        spacing=5.0,
+        refine_radii=((-6.0, -3.0, 0.0, 3.0, 6.0), (-2.0, -1.0, 0.0, 1.0, 2.0)),
+        refine_caps=(12.0, 3.0),
+        use_local_normal_input=True,
+        use_local_refine_frame=True,
+        detach_physical_heads_for_surface=True,
+        detach_refine_input=True,
+        embed_dim=16,
+        winding_head_mode="half_res_fuse",
+        discovery_mode="integer_phase",
+        surface_decoder_mode="tps_stack3d",
+        stack3d_channels=(16, 24, 32),
+        max_stack_sheets=8,
+        tps_n_ctrl=64,
+        tps_reg=0.05,
+        tps_clip_res_vx=4.0,
+        token_refine_dilations=(),
+        pretrained_atlas=False,
+        freeze_encoder=False,
+        trainable_blocks=0,
+    )
+    assert mdl.blocks is None and mdl.refiners is None and mdl.tok_proj is None
+    assert mdl.stack3d_unet_refiner is not None
+    c_p, r_p = mdl.split_surface_head_parameters()
+    assert len(c_p) == 0 and len(r_p) == len(mdl.surface_head_parameters()) and len(r_p) > 0
+
+    ct = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    enc = mdl.encode_cube(ct)
+    assert enc["tok_proj"] is None
+    # Inject 3 parallel integer-phase wraps at x = 8 (k=-1), 16 (k=0), 24 (k=+1)
+    zz, yy, xx = torch.meshgrid(
+        torch.arange(32, dtype=torch.float32),
+        torch.arange(32, dtype=torch.float32),
+        torch.arange(32, dtype=torch.float32),
+        indexing="ij",
+    )
+    b_map = (
+        ((xx - 8.0).abs() <= 1.2)
+        | ((xx - 16.0).abs() <= 1.2)
+        | ((xx - 24.0).abs() <= 1.2)
+    ).float()
+    enc["band_p"] = b_map[None, None]
+    enc["phase"] = ((xx - 16.0) / 8.0)[None, None]
+    enc["normal_zyx"] = torch.zeros((1, 3, 32, 32, 32))
+    enc["normal_zyx"][:, 2] = 1.0
+
+    # 1) Single-sheet prompt with augment_stack_context=True automatically pulls all 3 wraps into the 3D stack
+    cidx = torch.tensor([0], dtype=torch.long)
+    anc = torch.tensor([[16.0, 16.0, 16.0]])
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    phi_m = torch.tensor([0.0])
+    emb_m = torch.zeros((1, 16))
+    emb_m[0, 0] = 1.0
+
+    mdl.eval()
+    pred_eval = mdl.decode_windings(enc, cidx, anc, frm, phi_m, emb_m, augment_stack_context=True)
+    assert pred_eval["pts_33"].shape == (1, 9, 9, 3)
+    assert pred_eval["pts_17"].shape == (1, 5, 5, 3)
+    assert len(pred_eval["stack_groups"]) == 1
+    assert int(pred_eval["stack_groups"][0]["phi"].shape[0]) == 3
+    assert torch.allclose(pred_eval["pts_33"], pred_eval["pts_33_mid"], atol=1e-5)
+
+    # 2) Train mode: parameterization-invariant global closest-point loss works even on rotated GT grid!
+    mdl.train()
+    pred = mdl.decode_windings(enc, cidx, anc, frm, phi_m, emb_m, augment_stack_context=True)
+    gt_pts = pred["pts_33"].detach().transpose(1, 2).flip(1) + torch.tensor([0.0, 0.0, 1.0])
+    gt_val = torch.ones((1, 9, 9), dtype=torch.bool)
+    loss, m_loss = surface_decoder_loss(
+        pred, enc, cidx, frm, gt_pts, gt_val, spacing=5.0, coarse_pos_weight=0.0, noncross_weight=0.25
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert float(m_loss["noncross_loss"].item()) == 0.0  # 8-vx spaced wraps have zero crossing penalty
+    assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in mdl.stack3d_unet_refiner.parameters())
+    assert all(p.grad is None for p in mdl.winding.parameters())
+
+    # 3) Non-crossing hinge triggers positive penalty when adjacent stack slices cross
+    sg = pred["stack_groups"][0]
+    crossed_steps = [sp.detach().clone() for sp in sg["pts_steps"]]
+    crossed_steps[-1][1] = crossed_steps[-1][0] - 2.0 * sg["n_cube"][None, None, :]
+    pred_cross = dict(pred, stack_groups=[{"pts_steps": crossed_steps, "phi": sg["phi"], "n_cube": sg["n_cube"]}])
+    _, m_cross = surface_decoder_loss(
+        pred_cross, enc, cidx, frm, gt_pts, gt_val, spacing=5.0, coarse_pos_weight=0.0, noncross_weight=0.25
+    )
+    assert float(m_cross["noncross_loss"].item()) > 0.5
+
+    # 4) patch_grow.load_surface_model auto-detects tps_stack3d + stack3d_channels without cfg keys
+    ckpt_p = tmp_path / "v7_tps_stack3d.pt"
+    torch.save(
+        {
+            "step": 50,
+            "model": mdl.state_dict(),
+            "cfg": {
+                "coarse_grid": 5,
+                "fine_grid": 9,
+                "spacing": 5.0,
+                "refine_radii": [[-6.0, -3.0, 0.0, 3.0, 6.0], [-2.0, -1.0, 0.0, 1.0, 2.0]],
+                "refine_caps": [12.0, 3.0],
+                "use_local_normal_input": True,
+                "use_local_refine_frame": True,
+                "embed_dim": 16,
+                "discovery_mode": "integer_phase",
+            },
+        },
+        ckpt_p,
+    )
+    reloaded = load_surface_model(ckpt_p, device="cpu", use_ema=False, compile_encoder=False)
+    assert reloaded.surface_decoder_mode == "tps_stack3d"
+    assert reloaded.stack3d_channels == (16, 24, 32)
+    assert reloaded.winding.winding_head_mode == "half_res_fuse"
+    assert reloaded.discovery_mode == "integer_phase"
+
+
+

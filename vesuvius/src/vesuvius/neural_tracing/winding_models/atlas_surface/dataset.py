@@ -77,7 +77,12 @@ def _apply_3d_sym_sheets_only(
 
 def _jitter_unit_normal(n_zyx: np.ndarray, max_deg: float, rng: np.random.Generator) -> np.ndarray:
     n = canonical_normal_np(n_zyx).astype(np.float64)
-    ang = np.deg2rad(rng.uniform(0.0, max_deg))
+    if max_deg > 10.0:
+        # Realistic anchor-normal error distribution: mode at 4 deg with smooth tail up to max_deg
+        ang_deg = float(rng.triangular(0.0, 4.0, float(max_deg)))
+    else:
+        ang_deg = float(rng.uniform(0.0, float(max_deg)))
+    ang = np.deg2rad(ang_deg)
     rand_v = rng.normal(size=3)
     rand_v -= float(np.dot(rand_v, n)) * n
     rn = float(np.linalg.norm(rand_v))
@@ -101,6 +106,7 @@ def _extract_canonical_sheets(
     normal_jitter_deg: float,
     rng: np.random.Generator,
     anchor_center_frac: float = 0.5,
+    allow_partial_quads: bool = False,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
     anchors, frames, gt_pts_list, gt_val_list = [], [], [], []
     used_centroids: list[np.ndarray] = []
@@ -133,6 +139,7 @@ def _extract_canonical_sheets(
         res = resample_tifxyz_to_canonical_grid(
             zyx_loc, valid, (r0, c0),
             grid_size=grid_size, spacing=spacing, side=side,
+            allow_partial_quads=allow_partial_quads,
         )
         if res is None:
             continue
@@ -146,6 +153,7 @@ def _extract_canonical_sheets(
                 zyx_loc, valid, (r0, c0),
                 grid_size=grid_size, spacing=spacing, side=side,
                 normal_override=n_jit,
+                allow_partial_quads=allow_partial_quads,
             )
             if res_j is not None and int(res_j[1].sum()) >= min_valid_verts:
                 pts_g, val_g, anc_zyx, frame_zyx = res_j
@@ -583,6 +591,7 @@ class JointAtlasDataset(Dataset):
             "target_normal": torch.zeros((3, s, s, s), dtype=torch.int8),
             "pts_zyx": torch.zeros((max_pts, 3), dtype=torch.float32),
             "pts_sid": torch.full((max_pts,), -1, dtype=torch.int64),
+            "pts_wrap_id": torch.full((max_pts,), -1, dtype=torch.int64),
             "pts_valid": torch.zeros((max_pts,), dtype=torch.bool),
             "dominant_axis": torch.tensor(0, dtype=torch.long),
             "num_sheets": torch.tensor(0, dtype=torch.long),
@@ -622,6 +631,11 @@ class JointAtlasDataset(Dataset):
             with np.load(item["sheets_path"]) as npz:
                 pts_all = np.asarray(npz["pts_zyx"], dtype=np.float32)
                 val_all = np.asarray(npz["valid"], dtype=bool)
+                wrap_all = (
+                    np.asarray(npz["wrap_id"], dtype=np.int64)
+                    if "wrap_id" in npz
+                    else np.full((pts_all.shape[0],), -1, dtype=np.int64)
+                )
             if pts_all.shape[0] == 0:
                 continue
 
@@ -635,10 +649,12 @@ class JointAtlasDataset(Dataset):
             # Shuffle sheet order so random subsets of sheets interact across epochs
             order = rng.permutation(len(local_sheets))
             local_sheets = [local_sheets[int(i)] for i in order]
+            wrap_ordered = [int(wrap_all[int(i)]) for i in order]
 
-            # Build winding point cloud (pts_zyx, pts_sid, pts_valid) from verified pseudo-sheets
+            # Build winding point cloud (pts_zyx, pts_sid, pts_wrap_id, pts_valid) from verified pseudo-sheets
             pts_zyx = np.zeros((max_pts, 3), dtype=np.float32)
             pts_sid = np.full((max_pts,), -1, dtype=np.int64)
+            pts_wrap_id = np.full((max_pts,), -1, dtype=np.int64)
             pts_valid = np.zeros((max_pts,), dtype=bool)
             cursor = 0
             n_wind_sheets = 0
@@ -658,6 +674,7 @@ class JointAtlasDataset(Dataset):
                 pick = rng.choice(pts_in.shape[0], size=k_take, replace=False)
                 pts_zyx[cursor : cursor + k_take] = pts_in[pick]
                 pts_sid[cursor : cursor + k_take] = sid
+                pts_wrap_id[cursor : cursor + k_take] = wrap_ordered[sid]
                 pts_valid[cursor : cursor + k_take] = True
                 cursor += k_take
                 n_wind_sheets += 1
@@ -673,7 +690,8 @@ class JointAtlasDataset(Dataset):
                 anchor_jitter_vx=self.anchor_jitter_vx,
                 normal_jitter_deg=self.normal_jitter_deg,
                 rng=rng,
-                anchor_center_frac=self.anchor_center_frac,
+                anchor_center_frac=min(float(self.anchor_center_frac), 0.50),
+                allow_partial_quads=True,
             )
             if cursor < 16 or not anchors:
                 continue
@@ -685,6 +703,7 @@ class JointAtlasDataset(Dataset):
                 "target_normal": torch.zeros((3, s, s, s), dtype=torch.int8),
                 "pts_zyx": torch.from_numpy(pts_zyx),
                 "pts_sid": torch.from_numpy(pts_sid),
+                "pts_wrap_id": torch.from_numpy(pts_wrap_id),
                 "pts_valid": torch.from_numpy(pts_valid),
                 "dominant_axis": torch.tensor(0, dtype=torch.long),
                 "num_sheets": torch.tensor(n_wind_sheets, dtype=torch.long),
@@ -745,8 +764,10 @@ class JointAtlasDataset(Dataset):
                 continue
 
             patches = self.scrolls[s_idx]["patches"]
+            win_wids = win.get("wrap_ids") or {}
             lo_zyx = np.array([low_xyz[2], low_xyz[1], low_xyz[0]], dtype=np.float32)
             drawn = []
+            drawn_wids = []
             local_sheets = []
             for p_i in near:
                 try:
@@ -759,6 +780,7 @@ class JointAtlasDataset(Dataset):
                     keep = ((local >= 0) & (local < s + 2 * MARGIN)).all(axis=1)
                     if int(keep.sum()) >= 50:
                         drawn.append((local[keep], nrms[keep]))
+                        drawn_wids.append(int(win_wids.get(str(int(p_i)), -1)))
                 zyx_loc = xyz[..., ::-1] - lo_zyx[None, None, :]
                 local_sheets.append((zyx_loc, valid))
 
@@ -770,6 +792,7 @@ class JointAtlasDataset(Dataset):
                 max_sheets=self.max_winding_sheets,
                 points_per_sheet=self.points_per_sheet,
                 rng=rng if self.augment else None,
+                drawn_wrap_ids=drawn_wids,
             )
             if int(built["pts_valid"].sum()) < 8:
                 continue
@@ -841,6 +864,7 @@ class JointAtlasDataset(Dataset):
                 "target_normal": torch.from_numpy(np.ascontiguousarray(t_norm)),
                 "pts_zyx": torch.from_numpy(np.ascontiguousarray(pts_zyx)),
                 "pts_sid": torch.from_numpy(np.ascontiguousarray(built["pts_sid"])),
+                "pts_wrap_id": torch.from_numpy(np.ascontiguousarray(built["pts_wrap_id"])),
                 "pts_valid": torch.from_numpy(np.ascontiguousarray(pts_valid)),
                 "dominant_axis": torch.tensor(dom_axis, dtype=torch.long),
                 "num_sheets": torch.tensor(int(built["num_sheets"]), dtype=torch.long),
@@ -863,7 +887,7 @@ def collate_joint_batch(items: list[dict]) -> dict:
     out = {
         k: torch.stack([it[k] for it in items], dim=0)
         for k in (
-            "ct", "target_band", "code", "target_normal", "pts_zyx", "pts_sid", "pts_valid",
+            "ct", "target_band", "code", "target_normal", "pts_zyx", "pts_sid", "pts_wrap_id", "pts_valid",
             "dominant_axis", "num_sheets", "ct_pair", "shift_zyx", "has_pair", "low_xyz",
         )
     }

@@ -197,15 +197,22 @@ def load_surface_model(
     if isinstance(ckpt.get("cfg"), dict):
         meta.update(ckpt["cfg"])
 
-    n_uv = int(raw_sd["uv_query"].shape[1])
+    surface_decoder_mode = meta.get("surface_decoder_mode")
+    if surface_decoder_mode is None and any(k.startswith("stack3d_unet_refiner.") for k in raw_sd):
+        surface_decoder_mode = "tps_stack3d"
+    surface_decoder_mode = str(surface_decoder_mode or "transformer")
+
+    uv_q = raw_sd.get("uv_query")
+    n_uv = int(uv_q.shape[1]) if uv_q is not None else 625
     coarse_grid = int(meta.get("coarse_grid", round(math.sqrt(n_uv))))
     fine_grid = int(meta.get("fine_grid", (coarse_grid - 1) * 2 + 1))
     spacing = float(meta.get("spacing", 4.0))
-    dim = int(meta.get("surface_dim", meta.get("dim", raw_sd["uv_query"].shape[-1])))
+    dim = int(meta.get("surface_dim", meta.get("dim", int(uv_q.shape[-1]) if uv_q is not None else 384)))
     heads = int(meta.get("surface_heads", meta.get("heads", 8 if dim == 256 else max(1, dim // 32))))
     block_idxs = {int(k.split(".")[1]) for k in raw_sd if k.startswith("blocks.")}
     num_layers = int(meta.get("surface_layers", meta.get("num_layers", len(block_idxs) or 4)))
-    refine_channels = int(meta.get("refine_channels", raw_sd["refine_delta.0.weight"].shape[1]))
+    rd0 = raw_sd.get("refine_delta.0.weight")
+    refine_channels = int(meta.get("refine_channels", int(rd0.shape[1]) if rd0 is not None else 160))
     res_idxs = {
         int(k.split(".")[2])
         for k in raw_sd
@@ -221,6 +228,20 @@ def load_surface_model(
     refine_caps = meta.get("refine_caps")
     raw_tok_dils = meta.get("token_refine_dilations")
     token_refine_dilations = tuple(int(d) for d in raw_tok_dils) if raw_tok_dils else ()
+    winding_head_mode = meta.get("winding_head_mode")
+    if winding_head_mode is None and any(k.startswith("winding.winding_stem.") for k in raw_sd):
+        winding_head_mode = "half_res_fuse"
+    raw_s3d_ch = meta.get("stack3d_channels")
+    if raw_s3d_ch is not None:
+        stack3d_channels = tuple(int(v) for v in raw_s3d_ch)
+    elif "stack3d_unet_refiner.enc0.0.weight" in raw_sd:
+        stack3d_channels = (
+            int(raw_sd["stack3d_unet_refiner.enc0.0.weight"].shape[0]),
+            int(raw_sd["stack3d_unet_refiner.enc1.0.weight"].shape[0]),
+            int(raw_sd["stack3d_unet_refiner.bot.0.weight"].shape[0]),
+        )
+    else:
+        stack3d_channels = (48, 80, 112)
 
     kwargs: dict[str, Any] = {
         "winding_ckpt": None,
@@ -241,6 +262,14 @@ def load_surface_model(
         "coarse_span_scale": float(meta.get("coarse_span_scale", 1.0)),
         "embed_dim": int(meta.get("embed_dim", 32)),
         "half_res_winding_heads": bool(meta.get("half_res_winding_heads", False)),
+        "winding_head_mode": winding_head_mode,
+        "discovery_mode": str(meta.get("discovery_mode", "cluster")),
+        "surface_decoder_mode": surface_decoder_mode,
+        "stack3d_channels": stack3d_channels,
+        "max_stack_sheets": int(meta.get("max_stack_sheets", 24)),
+        "tps_n_ctrl": int(meta.get("tps_n_ctrl", 256)),
+        "tps_reg": float(meta.get("tps_reg", 0.05)),
+        "tps_clip_res_vx": float(meta.get("tps_clip_res_vx", 4.0)),
         "token_refine_dilations": token_refine_dilations,
         "freeze_encoder": True,
         "pretrained_atlas": False,
@@ -1281,10 +1310,20 @@ def grow_surface_from_seed(
         anc_t = torch.from_numpy(anc_loc[None]).to(dev)
         fr_t = torch.from_numpy(frame_zyx[None].astype(np.float32)).to(dev)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-            pred = model.decode_windings(enc, ci, anc_t, fr_t, phi_m=phi_m, emb_m=emb_m)
+            pred = model.decode_windings(
+                enc, ci, anc_t, fr_t, phi_m=phi_m, emb_m=emb_m,
+                augment_stack_context=(model.surface_decoder_mode == "tps_stack3d"),
+            )
 
         p_loc = pred["pts_33"][0].float().cpu().numpy()
-        v_prob = pred["valid_33"][0].float().sigmoid().cpu().numpy()
+        if "valid_mask" in pred:
+            v_prob = pred["valid_mask"][0].float().cpu().numpy()
+        elif "valid_33" in pred:
+            v_prob = pred["valid_33"][0].float().sigmoid().cpu().numpy()
+        else:
+            from vesuvius.neural_tracing.winding_models.atlas_surface.losses import compute_surface_valid_mask
+
+            v_prob = compute_surface_valid_mask(pred["pts_33"], enc, ci, spacing=float(model.spacing))[0].float().cpu().numpy()
         phi_used = pred["phi_m"][0]
         emb_used = pred["emb_m"][0]
 

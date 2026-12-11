@@ -27,9 +27,12 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
+    certify_two_view_wrap_ids,
+    discover_windings_from_integer_phase,
     discover_windings_in_cube,
     grid_normals_torch,
 )
+from vesuvius.neural_tracing.winding_models.atlas_winding.losses import sample_volume_points
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
 
 
@@ -258,11 +261,71 @@ def build_two_view_consensus_sheets(
     return pts_np, val_np, stats
 
 
-def _save_npz(path: Path, pts_f16: np.ndarray, val_b: np.ndarray, compress: bool) -> None:
+def _save_npz(
+    path: Path, pts_f16: np.ndarray, val_b: np.ndarray, wrap_id: np.ndarray, compress: bool
+) -> None:
     if compress:
-        np.savez_compressed(path, pts_zyx=pts_f16, valid=val_b)
+        np.savez_compressed(path, pts_zyx=pts_f16, valid=val_b, wrap_id=wrap_id)
     else:
-        np.savez(path, pts_zyx=pts_f16, valid=val_b)
+        np.savez(path, pts_zyx=pts_f16, valid=val_b, wrap_id=wrap_id)
+
+
+def _apply_3d_sym_pts(
+    pts_zyx: torch.Tensor, side: int, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]
+) -> torch.Tensor:
+    p = pts_zyx.clone()
+    for ax, fl in enumerate(flips):
+        if fl:
+            p[..., ax] = float(side - 1) - p[..., ax]
+    if perm != (0, 1, 2):
+        p = p[..., list(perm)]
+    return p
+
+
+@torch.no_grad()
+def _sample_sheet_phases_two_view(
+    pts_224: np.ndarray,
+    val_mask: np.ndarray,
+    phase1_192: torch.Tensor,
+    off1: tuple[int, int, int],
+    phase2_192: torch.Tensor,
+    off2: tuple[int, int, int],
+    flips: tuple[bool, bool, bool],
+    perm: tuple[int, int, int],
+) -> np.ndarray:
+    """Sample View-1 & View-2 phases on accepted consensus sheets -> certified int16 wrap_id (K,)."""
+    k = int(pts_224.shape[0])
+    if k < 2:
+        return np.full((k,), -1, dtype=np.int16)
+    device = phase1_192.device
+    side = int(phase1_192.shape[0])
+    off1_t = torch.tensor(off1, device=device, dtype=torch.float32)
+    off2_t = torch.tensor(off2, device=device, dtype=torch.float32)
+    p1_med = np.full((k,), np.nan, dtype=np.float64)
+    p2_med = np.full((k,), np.nan, dtype=np.float64)
+    p1_std = np.full((k,), np.nan, dtype=np.float64)
+    p2_std = np.full((k,), np.nan, dtype=np.float64)
+    ph1 = phase1_192[None, None].float()
+    ph2 = phase2_192[None, None].float()
+    for si in range(k):
+        vm = val_mask[si]
+        if int(vm.sum()) < 8:
+            continue
+        p_t = torch.from_numpy(pts_224[si][vm]).to(device=device, dtype=torch.float32)
+        q1 = p_t - off1_t[None, :]
+        in1 = (q1 >= 1.0).all(dim=-1) & (q1 <= float(side - 2)).all(dim=-1)
+        q2 = _apply_3d_sym_pts(p_t - off2_t[None, :], side, flips, perm)
+        in2 = (q2 >= 1.0).all(dim=-1) & (q2 <= float(side - 2)).all(dim=-1)
+        both = in1 & in2
+        if int(both.sum().item()) < 8:
+            continue
+        v1 = sample_volume_points(ph1, q1[both][None])[0, :, 0]
+        v2 = sample_volume_points(ph2, q2[both][None])[0, :, 0]
+        p1_med[si] = float(v1.median().item())
+        p2_med[si] = float(v2.median().item())
+        p1_std[si] = float(v1.std(unbiased=False).item())
+        p2_std[si] = float(v2.std(unbiased=False).item())
+    return certify_two_view_wrap_ids(p1_med, p2_med, std_v1=p1_std, std_v2=p2_std)
 
 
 def main() -> None:
@@ -281,6 +344,7 @@ def main() -> None:
     ap.add_argument("--min-sheets", type=int, default=3, help="Skip crops with fewer than this many consensus sheets")
     ap.add_argument("--max-view-dist", type=float, default=1.25)
     ap.add_argument("--min-verts", type=int, default=80)
+    ap.add_argument("--disable-cross-sheet", action="store_true", help="Disable cross_sheet_blocks during pseudo generation")
     ap.add_argument("--merge-only", action="store_true", help="Merge shard_rank*.json into pseudo_manifest.json")
     args = ap.parse_args()
 
@@ -335,11 +399,22 @@ def main() -> None:
         use_local_normal_input=bool(cfg.get("use_local_normal_input", True)),
         use_local_refine_frame=bool(cfg.get("use_local_refine_frame", False)),
         use_pooled_kv_deformable=bool(cfg.get("use_pooled_kv_deformable", False)),
-        use_cross_sheet_attn=bool(cfg.get("use_cross_sheet_attn", False)),
+        use_cross_sheet_attn=(False if args.disable_cross_sheet else bool(cfg.get("use_cross_sheet_attn", False))),
+        cross_sheet_pool_grid=int(cfg.get("cross_sheet_pool_grid", 5)),
         coarse_span_scale=float(cfg.get("coarse_span_scale", 1.0)),
         embed_dim=int(cfg.get("embed_dim", 32)),
         half_res_winding_heads=bool(cfg.get("half_res_winding_heads", False)),
+        winding_head_mode=cfg.get("winding_head_mode"),
+        discovery_mode=str(cfg.get("discovery_mode", "cluster")),
+        surface_decoder_mode=str(cfg.get("surface_decoder_mode", "transformer")),
+        stack3d_channels=tuple(int(v) for v in cfg.get("stack3d_channels", (48, 80, 112))),
+        max_stack_sheets=int(cfg.get("max_stack_sheets", 24)),
+        tps_n_ctrl=int(cfg.get("tps_n_ctrl", 256)),
+        tps_reg=float(cfg.get("tps_reg", 0.05)),
+        tps_clip_res_vx=float(cfg.get("tps_clip_res_vx", 4.0)),
         token_refine_dilations=tuple(int(d) for d in cfg.get("token_refine_dilations", ())),
+        refine_final_dphi_scale=float(cfg.get("refine_final_dphi_scale", 1.0)),
+        coarse_dphi_sigma=float(cfg.get("coarse_dphi_sigma", 0.35)),
         freeze_encoder=True,
     ).to(device)
     model.load_joint_resume_state_dict(ck["model"])
@@ -425,7 +500,12 @@ def main() -> None:
                     )[0]
                 else:
                     emb_3d = emb_raw[vi]
-                ws = discover_windings_in_cube(
+                discover_fn = (
+                    discover_windings_from_integer_phase
+                    if model.discovery_mode == "integer_phase"
+                    else discover_windings_in_cube
+                )
+                ws = discover_fn(
                     enc["band_p"][vi, 0],
                     enc["normal_zyx"][vi],
                     emb_3d,
@@ -457,7 +537,16 @@ def main() -> None:
             )
 
         pts_all = pred_all["pts_33"].float()
-        val_all = pred_all["valid_33"].float().sigmoid() > 0.5
+        if "valid_mask" in pred_all:
+            val_all = pred_all["valid_mask"].bool()
+        elif "valid_33" in pred_all:
+            val_all = pred_all["valid_33"].float().sigmoid() > 0.5
+        else:
+            from vesuvius.neural_tracing.winding_models.atlas_surface.losses import compute_surface_valid_mask
+
+            val_all = compute_surface_valid_mask(
+                pts_all, enc, torch.cat(all_cidx, dim=0), spacing=float(model.spacing)
+            )
         band_all = enc["band_p"][:, 0].float()
 
         for bi, it in enumerate(batch_items):
@@ -502,9 +591,19 @@ def main() -> None:
             tot_kept += st["kept"]
             if pts_np.shape[0] >= args.min_sheets:
                 tot_agree += st.get("mean_agree_vx", 0.0)
+                wrap_id_np = _sample_sheet_phases_two_view(
+                    pts_np, val_np, enc["phase"][v1_i, 0], off1, enc["phase"][v2_i, 0], off2, flips, perm
+                )
                 npz_path = args.out_dir / f"pseudo_{it['global_i']:05d}.npz"
                 pending_writes.append(
-                    writer_pool.submit(_save_npz, npz_path, pts_np.astype(np.float16), val_np.astype(np.bool_), args.compress)
+                    writer_pool.submit(
+                        _save_npz,
+                        npz_path,
+                        pts_np.astype(np.float16),
+                        val_np.astype(np.bool_),
+                        wrap_id_np,
+                        args.compress,
+                    )
                 )
                 kept_records.append({
                     "scroll": it["scroll"],

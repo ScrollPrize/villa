@@ -230,6 +230,7 @@ def _build_crop_targets(
     max_sheets: int = 10,
     points_per_sheet: int = 64,
     rng: np.random.Generator | None = None,
+    drawn_wrap_ids: list[int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Build atlas-mini-h band/code/normal targets + stratified sheet points & dominant normal axis."""
     side = int(ct.shape[0])
@@ -282,18 +283,15 @@ def _build_crop_targets(
             )[0]
 
     target = np.clip(np.minimum(1.0 - d1 / HALF, (d2 - d1) / HALF), 0.0, 1.0)
-    sheet = ct[d1 <= 1.0]
-    dark = ct < 0.5 * float(np.median(sheet)) if sheet.size else np.zeros_like(ct, bool)
-    # Inside HALF (<= 3.0 vx): positive band supervision; between two labeled sheets (d2 - d1 < HALF):
-    # separation code 2. In the outer shell (HALF < d1 <= SHELL), only mark negative (code 1) where CT is
-    # dark so bright unlabeled neighboring wraps 3.0-4.5 vx away stay code=0 (unlabeled), not target_band=0.
+    # Purely geometric supervision from GT surfaces (no CT intensity heuristics):
+    #   code=1: inside band (d1 <= HALF, supervising smooth 1 -> 0 profile around labeled sheets)
+    #   code=2: separation zone between two labeled sheets (d2 - d1 < HALF)
+    #   code=0: unlabeled outside HALF (never suppresses faint unlabeled neighboring wraps)
     in_band = (d1 <= HALF) & facing
     in_sep = region & facing & (d2 - d1 < HALF)
-    in_dark_shell = region & facing & (d1 > HALF) & dark
     code = np.zeros_like(ct, dtype=np.uint8)
-    code[in_band | in_dark_shell] = 1
+    code[in_band] = 1
     code[in_sep] = 2
-    code[(code == 0) & (d1 > SHELL) & dark] = 3
     normal = np.where(((d1 <= NEAR_NORMAL) & facing)[None], np.rint(127 * nearest), 0).astype(np.int8)
 
     # Dominant normal axis in (Z=0, Y=1, X=2) order; normals are (x, y, z) -> abs(nz, ny, nx)
@@ -303,9 +301,20 @@ def _build_crop_targets(
     dominant_axis = int(np.argmax(mean_abs_zyx))
 
     # Stratified sampling of points per merged physical sheet (keep largest sheets up to max_sheets)
+    sid_wrap_vals: dict[int, set[int]] = {}
+    if drawn_wrap_ids is not None and len(drawn_wrap_ids) == len(drawn):
+        for k_i, wid_val in enumerate(drawn_wrap_ids):
+            if int(wid_val) >= 0:
+                sid_wrap_vals.setdefault(ids[k_i], set()).add(int(wid_val))
+    sid_wrap_id: dict[int, int] = {
+        s_i: (next(iter(vals)) if len(vals) == 1 else -1)
+        for s_i, vals in sid_wrap_vals.items()
+    }
+
     max_pts = max_sheets * points_per_sheet
     pts_zyx = np.zeros((max_pts, 3), dtype=np.float32)
     pts_sid = np.full((max_pts,), -1, dtype=np.int64)
+    pts_wrap_id = np.full((max_pts,), -1, dtype=np.int64)
     pts_valid = np.zeros((max_pts,), dtype=bool)
 
     sorted_sids = sorted(voxels_core.keys(), key=lambda s: len(voxels_core[s]), reverse=True)[:max_sheets]
@@ -321,6 +330,7 @@ def _build_crop_targets(
             choice = np.linspace(0, len(coords) - 1, k, dtype=np.int64)
         pts_zyx[cursor : cursor + k] = coords[choice]
         pts_sid[cursor : cursor + k] = new_sid
+        pts_wrap_id[cursor : cursor + k] = sid_wrap_id.get(sid, -1)
         pts_valid[cursor : cursor + k] = True
         cursor += k
 
@@ -330,6 +340,7 @@ def _build_crop_targets(
         "target_normal": normal,
         "pts_zyx": pts_zyx,
         "pts_sid": pts_sid,
+        "pts_wrap_id": pts_wrap_id,
         "pts_valid": pts_valid,
         "dominant_axis": np.int64(dominant_axis),
         "num_sheets": np.int64(len(sorted_sids)),
@@ -544,6 +555,7 @@ class AtlasWindingDataset(Dataset):
             "target_normal": torch.zeros((3, s, s, s), dtype=torch.int8),
             "pts_zyx": torch.zeros((max_pts, 3), dtype=torch.float32),
             "pts_sid": torch.full((max_pts,), -1, dtype=torch.int64),
+            "pts_wrap_id": torch.full((max_pts,), -1, dtype=torch.int64),
             "pts_valid": torch.zeros((max_pts,), dtype=torch.bool),
             "dominant_axis": torch.tensor(0, dtype=torch.long),
             "num_sheets": torch.tensor(0, dtype=torch.long),
@@ -585,7 +597,9 @@ class AtlasWindingDataset(Dataset):
                 continue
 
             patches = self.scrolls[s_idx]["patches"]
+            win_wids = win.get("wrap_ids") or {}
             drawn = []
+            drawn_wids = []
             for p_i in near:
                 xyz, valid = self._get_surface(patches[int(p_i)]["path"])
                 pts, nrms = _draw_surface_in_box(xyz, valid, lower, upper)
@@ -595,6 +609,7 @@ class AtlasWindingDataset(Dataset):
                 keep = ((local >= 0) & (local < self.side + 2 * MARGIN)).all(axis=1)
                 if int(keep.sum()) >= 50:
                     drawn.append((local[keep], nrms[keep]))
+                    drawn_wids.append(int(win_wids.get(str(int(p_i)), -1)))
 
             if not drawn:
                 continue
@@ -605,6 +620,7 @@ class AtlasWindingDataset(Dataset):
                 max_sheets=self.max_sheets,
                 points_per_sheet=self.points_per_sheet,
                 rng=rng if self.split == "train" else None,
+                drawn_wrap_ids=drawn_wids,
             )
             if int(built["pts_valid"].sum()) < 8:
                 continue
@@ -647,6 +663,7 @@ class AtlasWindingDataset(Dataset):
                 "target_normal": torch.from_numpy(t_norm),
                 "pts_zyx": torch.from_numpy(pts_zyx),
                 "pts_sid": torch.from_numpy(built["pts_sid"]),
+                "pts_wrap_id": torch.from_numpy(built["pts_wrap_id"]),
                 "pts_valid": torch.from_numpy(pts_valid),
                 "dominant_axis": torch.tensor(dom_axis, dtype=torch.long),
                 "num_sheets": torch.tensor(int(built["num_sheets"]), dtype=torch.long),

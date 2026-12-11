@@ -21,7 +21,10 @@ from vesuvius.neural_tracing.winding_models.triton_kernels import (
     trilinear_upsample_3d,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
+    compute_cube_shared_frame,
+    discover_windings_from_integer_phase,
     discover_windings_in_cube,
+    fit_tps_grid_from_level_set,
     grid_normals_torch,
     local_grid_frame_torch,
     make_plane_grid_torch,
@@ -293,6 +296,77 @@ class _Res2dBlock(nn.Module):
         return x + self.net(x)
 
 
+class _Res3dStackBlock(nn.Module):
+    def __init__(self, channels: int, dilation: tuple[int, int, int] = (1, 1, 1)):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.GroupNorm(8, channels),
+            nn.SiLU(),
+            nn.Conv3d(channels, channels, 3, padding=dilation, dilation=dilation, bias=False),
+            nn.GroupNorm(8, channels),
+            nn.SiLU(),
+            nn.Conv3d(channels, channels, 3, padding=1, bias=False),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.net(x)
+
+
+class _Stack3dUNetRefiner(nn.Module):
+    """Weight-shared 3D (wrap_k, u, v) U-Net refining ALL S sheets in a cube simultaneously.
+
+    Downsamples strictly in (u, v) (`stride=(1, 2, 2)`: Sx49x49 -> Sx25x25 -> Sx13x13 -> Sx25x25 -> Sx49x49)
+    so adjacent wraps never pool together and arbitrary wrap counts S >= 1 work cleanly with zero
+    train-vs-inference distribution shift. Zero-initialized output head starts as exact identity.
+    """
+
+    def __init__(self, in_ch: int, channels: tuple[int, int, int] = (48, 80, 112)):
+        super().__init__()
+        c0, c1, c2 = (int(v) for v in channels)
+        self.enc0 = nn.Sequential(
+            nn.Conv3d(in_ch, c0, 3, padding=1, bias=False),
+            _Res3dStackBlock(c0, dilation=(1, 1, 1)),
+        )
+        self.enc1 = nn.Sequential(
+            nn.Conv3d(c0, c1, 3, stride=(1, 2, 2), padding=1, bias=False),
+            _Res3dStackBlock(c1, dilation=(1, 1, 1)),
+        )
+        self.bot = nn.Sequential(
+            nn.Conv3d(c1, c2, 3, stride=(1, 2, 2), padding=1, bias=False),
+            _Res3dStackBlock(c2, dilation=(1, 1, 1)),
+            _Res3dStackBlock(c2, dilation=(2, 2, 2)),
+        )
+        self.dec1 = nn.Sequential(
+            nn.Conv3d(c2 + c1, c1, 3, padding=1, bias=False),
+            _Res3dStackBlock(c1, dilation=(1, 1, 1)),
+        )
+        self.dec0 = nn.Sequential(
+            nn.Conv3d(c1 + c0, c0, 3, padding=1, bias=False),
+            _Res3dStackBlock(c0, dilation=(1, 1, 1)),
+            nn.GroupNorm(8, c0),
+            nn.SiLU(),
+        )
+        self.delta_head = nn.Conv3d(c0, 3, 1)
+        nn.init.zeros_(self.delta_head.weight)
+        nn.init.zeros_(self.delta_head.bias)
+
+    @staticmethod
+    def _upsample_uv(x: torch.Tensor, target_hw: tuple[int, int]) -> torch.Tensor:
+        """Upsample strictly along (u, v) preserving wrap axis S identically for any S >= 1."""
+        b, c, s, h, w = x.shape
+        x2d = x.permute(0, 2, 1, 3, 4).reshape(b * s, c, h, w)
+        u2d = F.interpolate(x2d, size=target_hw, mode="bilinear", align_corners=True)
+        return u2d.reshape(b, s, c, target_hw[0], target_hw[1]).permute(0, 2, 1, 3, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h0 = self.enc0(x)
+        h1 = self.enc1(h0)
+        h2 = self.bot(h1)
+        u1 = self.dec1(torch.cat((self._upsample_uv(h2, (h1.shape[3], h1.shape[4])), h1), dim=1))
+        u0 = self.dec0(torch.cat((self._upsample_uv(u1, (h0.shape[3], h0.shape[4])), h0), dim=1))
+        return self.delta_head(u0)
+
+
 def _sincos_2d(grid_size: int, dim: int, device: torch.device) -> torch.Tensor:
     """(1, G*G, dim) 2D sinusoidal positional embedding."""
     assert dim % 4 == 0
@@ -334,6 +408,7 @@ class AtlasSurfaceModel(nn.Module):
         coarse_span_scale: float = 1.0,
         embed_dim: int = 32,
         half_res_winding_heads: bool = False,
+        winding_head_mode: str | None = None,
         token_refine_dilations: tuple[int, ...] = (),
         freeze_encoder: bool = True,
         trainable_blocks: int = 0,
@@ -341,7 +416,17 @@ class AtlasSurfaceModel(nn.Module):
         pretrained_atlas: bool = True,
         refine_final_dphi_scale: float = 1.0,
         refine_final_dphi_dropout: float = 0.0,
+        refine_dphi_dropout: float = 0.0,
         coarse_phi_jitter_std: float = 0.0,
+        coarse_dphi_sigma: float = 0.35,
+        detach_refine_input: bool = False,
+        discovery_mode: str = "cluster",
+        surface_decoder_mode: str = "transformer",
+        stack3d_channels: tuple[int, int, int] = (48, 80, 112),
+        max_stack_sheets: int = 24,
+        tps_n_ctrl: int = 256,
+        tps_reg: float = 0.05,
+        tps_clip_res_vx: float = 4.0,
     ):
         super().__init__()
         self.dim = int(dim)
@@ -364,12 +449,35 @@ class AtlasSurfaceModel(nn.Module):
         self.use_cross_sheet_attn = bool(use_cross_sheet_attn)
         self.coarse_span_scale = float(coarse_span_scale)
         self.embed_dim = int(embed_dim)
-        self.half_res_winding_heads = bool(half_res_winding_heads)
+        self.winding_head_mode = (
+            str(winding_head_mode).strip().lower()
+            if winding_head_mode is not None
+            else ("half" if half_res_winding_heads else "full")
+        )
+        self.half_res_winding_heads = self.winding_head_mode == "half"
         self.freeze_encoder = bool(freeze_encoder)
         self.grad_checkpointing = bool(grad_checkpointing)
         self.refine_final_dphi_scale = float(refine_final_dphi_scale)
         self.refine_final_dphi_dropout = float(refine_final_dphi_dropout)
+        self.refine_dphi_dropout = float(refine_dphi_dropout)
         self.coarse_phi_jitter_std = float(coarse_phi_jitter_std)
+        self.coarse_dphi_sigma = float(coarse_dphi_sigma)
+        self.detach_refine_input = bool(detach_refine_input)
+        disc_mode = str(discovery_mode).strip().lower()
+        if disc_mode not in ("cluster", "integer_phase"):
+            raise ValueError(f"Unknown discovery_mode={discovery_mode!r}; expected 'cluster' or 'integer_phase'")
+        self.discovery_mode = disc_mode
+        sdec_mode = str(surface_decoder_mode).strip().lower()
+        if sdec_mode not in ("transformer", "tps_stack3d"):
+            raise ValueError(
+                f"Unknown surface_decoder_mode={surface_decoder_mode!r}; expected 'transformer' or 'tps_stack3d'"
+            )
+        self.surface_decoder_mode = sdec_mode
+        self.stack3d_channels = tuple(int(v) for v in stack3d_channels)
+        self.max_stack_sheets = int(max_stack_sheets)
+        self.tps_n_ctrl = int(tps_n_ctrl)
+        self.tps_reg = float(tps_reg)
+        self.tps_clip_res_vx = float(tps_clip_res_vx)
 
         self.winding = AtlasWindingModel(
             embed_dim=self.embed_dim,
@@ -378,6 +486,7 @@ class AtlasSurfaceModel(nn.Module):
             pretrained=pretrained_atlas,
             token_refine_dilations=tuple(int(d) for d in token_refine_dilations),
             half_res_winding_heads=self.half_res_winding_heads,
+            winding_head_mode=self.winding_head_mode,
         )
         if winding_ckpt is not None:
             self.load_winding_checkpoint(winding_ckpt)
@@ -388,66 +497,93 @@ class AtlasSurfaceModel(nn.Module):
         else:
             self.winding.set_trainable_blocks(int(trainable_blocks))
 
-        self.tok_proj = ConvGNSiLU3d(
-            nn.Conv3d(480, dim - 64, 1, bias=False),
-            nn.GroupNorm(8, dim - 64),
-            nn.SiLU(),
-        )
-        self.aff_proj = nn.Sequential(
-            nn.Conv3d(12, 64, 1, bias=False),
-            nn.GroupNorm(8, 64),
-            nn.SiLU(),
-        )
-        self.scene_fuse = nn.Sequential(
-            nn.Conv3d(dim, dim, 1, bias=False),
-            nn.GroupNorm(8, dim),
-            nn.SiLU(),
-        )
-
-        self.uv_query = nn.Parameter(torch.randn(1, coarse_grid * coarse_grid, dim) * 0.02)
-        self.blocks = nn.ModuleList([_CrossAttnBlock(dim=dim, heads=heads) for _ in range(num_layers)])
-        # Tap layers inside the decoder stack where deformable /8 sampling and/or cross-sheet attention run
-        tap_indices = [i for i in (2, 5, 8) if i < num_layers - 1]
-        if not tap_indices and num_layers >= 2:
-            tap_indices = [0]
-        self.tap_layers: tuple[int, ...] = tuple(tap_indices)
-        self.deform_blocks = (
-            nn.ModuleDict({str(i): _Deformable3dSampleBlock(dim=dim) for i in self.tap_layers})
-            if self.use_pooled_kv_deformable
-            else None
-        )
-        self.cross_sheet_blocks = (
-            nn.ModuleDict({
-                str(i): _CrossSheetAttnBlock(dim=dim, heads=heads, pool_grid=int(cross_sheet_pool_grid))
-                for i in self.tap_layers
-            })
-            if self.use_cross_sheet_attn
-            else None
-        )
-        self.coarse_norm = nn.LayerNorm(dim)
-        self.coarse_delta = nn.Linear(dim, 3)
-        self.coarse_valid = nn.Linear(dim, 1)
-        nn.init.zeros_(self.coarse_delta.weight)
-        nn.init.zeros_(self.coarse_delta.bias)
-
-        self.q_to_fine = nn.Conv2d(dim, 64, 1)
-        rc = int(refine_channels)
-        dils = tuple(int(d) for d in refine_dilations)
-        base_in_ch = 104 if self.use_local_normal_input else 101
-        self.refiners = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(base_in_ch + 4 * len(self.refine_radii[r_idx]), rc, 3, padding=1, bias=False),
-                *[_Res2dBlock(rc, dilation=d) for d in dils],
-                nn.GroupNorm(8, rc),
+        if self.surface_decoder_mode == "tps_stack3d":
+            # Shared cube-frame TPS level-set stack + weight-shared 3D (k, u, v) U-Net refiner
+            # (decodes ALL S sheets in a cube simultaneously; zero coarse transformer / scene_fuse).
+            n_rads = {len(r) for r in self.refine_radii}
+            if len(n_rads) != 1:
+                raise ValueError(
+                    f"tps_stack3d requires equal radii count across stages, got {[len(r) for r in self.refine_radii]}"
+                )
+            k_rad = next(iter(n_rads))
+            self.tok_proj = None
+            self.aff_proj = None
+            self.scene_fuse = None
+            self.uv_query = None
+            self.blocks = None
+            self.tap_layers: tuple[int, ...] = ()
+            self.deform_blocks = None
+            self.cross_sheet_blocks = None
+            self.coarse_norm = None
+            self.coarse_delta = None
+            self.q_to_fine = None
+            self.refiners = None
+            self.refine_delta = None
+            # 4*k_rad + 32 (prof+feat) + 2 (uv) + 3 (disp) + 3 (n_loc) + 4 (gap_prev/next, dk_prev/next) + num_refine
+            stack_in_ch = 4 * k_rad + 32 + 2 + 3 + (3 if self.use_local_normal_input else 0) + 4 + self.num_refine
+            self.stack3d_unet_refiner: nn.Module | None = _Stack3dUNetRefiner(
+                stack_in_ch, channels=self.stack3d_channels
+            )
+        else:
+            self.stack3d_unet_refiner = None
+            self.tok_proj = ConvGNSiLU3d(
+                nn.Conv3d(480, dim - 64, 1, bias=False),
+                nn.GroupNorm(8, dim - 64),
                 nn.SiLU(),
             )
-            for r_idx in range(self.num_refine)
-        ])
-        self.refine_delta = nn.ModuleList([nn.Conv2d(rc, 3, 1) for _ in range(self.num_refine)])
-        self.refine_valid = nn.ModuleList([nn.Conv2d(rc, 1, 1) for _ in range(self.num_refine)])
-        for hd in self.refine_delta:
-            nn.init.zeros_(hd.weight)
-            nn.init.zeros_(hd.bias)
+            self.aff_proj = nn.Sequential(
+                nn.Conv3d(12, 64, 1, bias=False),
+                nn.GroupNorm(8, 64),
+                nn.SiLU(),
+            )
+            self.scene_fuse = nn.Sequential(
+                nn.Conv3d(dim, dim, 1, bias=False),
+                nn.GroupNorm(8, dim),
+                nn.SiLU(),
+            )
+
+            self.uv_query = nn.Parameter(torch.randn(1, coarse_grid * coarse_grid, dim) * 0.02)
+            self.blocks = nn.ModuleList([_CrossAttnBlock(dim=dim, heads=heads) for _ in range(num_layers)])
+            # Tap layers inside the decoder stack where deformable /8 sampling and/or cross-sheet attention run
+            tap_indices = [i for i in (2, 5, 8) if i < num_layers - 1]
+            if not tap_indices and num_layers >= 2:
+                tap_indices = [0]
+            self.tap_layers = tuple(tap_indices)
+            self.deform_blocks = (
+                nn.ModuleDict({str(i): _Deformable3dSampleBlock(dim=dim) for i in self.tap_layers})
+                if self.use_pooled_kv_deformable
+                else None
+            )
+            self.cross_sheet_blocks = (
+                nn.ModuleDict({
+                    str(i): _CrossSheetAttnBlock(dim=dim, heads=heads, pool_grid=int(cross_sheet_pool_grid))
+                    for i in self.tap_layers
+                })
+                if self.use_cross_sheet_attn
+                else None
+            )
+            self.coarse_norm = nn.LayerNorm(dim)
+            self.coarse_delta = nn.Linear(dim, 3)
+            nn.init.zeros_(self.coarse_delta.weight)
+            nn.init.zeros_(self.coarse_delta.bias)
+
+            self.q_to_fine = nn.Conv2d(dim, 64, 1)
+            rc = int(refine_channels)
+            dils = tuple(int(d) for d in refine_dilations)
+            base_in_ch = 104 if self.use_local_normal_input else 101
+            self.refiners = nn.ModuleList([
+                nn.Sequential(
+                    nn.Conv2d(base_in_ch + 4 * len(self.refine_radii[r_idx]), rc, 3, padding=1, bias=False),
+                    *[_Res2dBlock(rc, dilation=d) for d in dils],
+                    nn.GroupNorm(8, rc),
+                    nn.SiLU(),
+                )
+                for r_idx in range(self.num_refine)
+            ])
+            self.refine_delta = nn.ModuleList([nn.Conv2d(rc, 3, 1) for _ in range(self.num_refine)])
+            for hd in self.refine_delta:
+                nn.init.zeros_(hd.weight)
+                nn.init.zeros_(hd.bias)
 
         uv_lin = torch.linspace(-1.0, 1.0, fine_grid, dtype=torch.float32)
         uu, vv = torch.meshgrid(uv_lin, uv_lin, indexing="ij")
@@ -460,7 +596,8 @@ class AtlasSurfaceModel(nn.Module):
     def enable_channels_last_3d(self) -> None:
         """Convert 3D encoder/projection conv weights to channels_last_3d (zero numeric change)."""
         self.winding.enable_channels_last_3d()
-        convert_conv3d_to_channels_last_3d(self.tok_proj)
+        if self.tok_proj is not None:
+            convert_conv3d_to_channels_last_3d(self.tok_proj)
         self._channels_last_3d = True
 
     def enable_encoder_compile(self) -> None:
@@ -475,7 +612,8 @@ class AtlasSurfaceModel(nn.Module):
 
     def enable_decoder_compile(self) -> None:
         """Compile the variable-sheet cross-attention stack without altering state_dict keys."""
-        self._compiled_cross_attn = torch.compile(self._cross_attn_stack, dynamic=True)
+        if self.blocks is not None:
+            self._compiled_cross_attn = torch.compile(self._cross_attn_stack, dynamic=True)
 
     def load_winding_checkpoint(self, ckpt_path: str | Path) -> int:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -483,26 +621,32 @@ class AtlasSurfaceModel(nn.Module):
         has_pref = any(k.startswith("winding.") for k in raw_sd)
         sd_all = {k[len("winding."):]: v for k, v in raw_sd.items() if k.startswith("winding.")} if has_pref else raw_sd
         own = self.winding.state_dict()
-        # Allow warm-starting from full-res 32-ch winding checkpoints into half-res / compact-embed heads:
-        # if any weight in embed_head or phase_head changes shape, re-init that entire head cleanly.
+        # Allow warm-starting across winding-head layouts (full <-> half <-> half_res_fuse)
+        # and when disabling legacy token_refine: if any key or shape in embed_head / phase_head
+        # / winding_stem differs from the target model, re-init that entire module cleanly.
         skip_prefixes: set[str] = set()
-        for pref in ("embed_head.", "phase_head."):
-            if any(
-                k.startswith(pref) and k in own and own[k].shape != v.shape
-                for k, v in sd_all.items()
+        if self.winding.token_refine is None:
+            skip_prefixes.add("token_refine.")
+        for pref in ("winding_stem.", "embed_head.", "phase_head."):
+            ckpt_keys = [k for k in sd_all if k.startswith(pref)]
+            own_keys = [k for k in own if k.startswith(pref)]
+            if (
+                set(ckpt_keys) != set(own_keys)
+                or any(own[k].shape != sd_all[k].shape for k in ckpt_keys if k in own)
             ):
                 skip_prefixes.add(pref)
         sd = {}
-        skipped_heads = set()
         for k, v in sd_all.items():
             if any(k.startswith(pref) for pref in skip_prefixes):
-                skipped_heads.add(k)
                 continue
             sd[k] = v
         missing, unexpected = self.winding.load_state_dict(sd, strict=False)
         bad_missing = [
             k for k in missing
-            if not (k.startswith("token_refine.") or k in skipped_heads)
+            if not (
+                k.startswith("token_refine.")
+                or any(k.startswith(pref) for pref in skip_prefixes)
+            )
         ]
         if unexpected or bad_missing:
             raise RuntimeError(
@@ -571,8 +715,18 @@ class AtlasSurfaceModel(nn.Module):
         return loaded
 
     def load_joint_resume_state_dict(self, raw_sd: dict[str, torch.Tensor]) -> list[str]:
-        """Load joint checkpoint allowing zero-init capacity extensions (extra blocks.* or winding.token_refine.*)."""
-        sd = {k.replace("_orig_mod.", ""): v for k, v in raw_sd.items()}
+        """Load joint checkpoint allowing zero-init capacity extensions and ignoring removed/disabled heads."""
+        skip_prefixes = ["coarse_valid.", "refine_valid."]
+        if self.cross_sheet_blocks is None:
+            skip_prefixes.append("cross_sheet_blocks.")
+        if self.winding.token_refine is None:
+            skip_prefixes.append("winding.token_refine.")
+        skip_t = tuple(skip_prefixes)
+        sd = {
+            k.replace("_orig_mod.", ""): v
+            for k, v in raw_sd.items()
+            if not k.replace("_orig_mod.", "").startswith(skip_t)
+        }
         missing, unexpected = self.load_state_dict(sd, strict=False)
         bad_missing = [
             k for k in missing
@@ -594,6 +748,20 @@ class AtlasSurfaceModel(nn.Module):
 
     def surface_head_parameters(self) -> list[nn.Parameter]:
         return [p for n, p in self.named_parameters() if (not n.startswith("winding.")) and p.requires_grad]
+
+    def split_surface_head_parameters(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+        """Split trainable surface-head parameters into (coarse_params, refine_params) for independent grad clipping."""
+        refine_prefixes = ("q_to_fine.", "refiners.", "refine_delta.", "stack3d_unet_refiner.")
+        coarse_p: list[nn.Parameter] = []
+        refine_p: list[nn.Parameter] = []
+        for n, p in self.named_parameters():
+            if n.startswith("winding.") or not p.requires_grad:
+                continue
+            if n.startswith(refine_prefixes):
+                refine_p.append(p)
+            else:
+                coarse_p.append(p)
+        return coarse_p, refine_p
 
     def joint_parameter_groups(
         self,
@@ -654,8 +822,9 @@ class AtlasSurfaceModel(nn.Module):
             emb_half = F.normalize(F.avg_pool3d(embedding, 2), dim=1, eps=1e-6)
             phase_half = F.avg_pool3d(phase, 2)
 
+        tok_in = tokens.detach() if self.detach_physical_heads_for_surface else tokens
         return {
-            "tok_proj": self.tok_proj(tokens),
+            "tok_proj": self.tok_proj(tok_in) if self.tok_proj is not None else None,
             "feat": feat,
             "band": band_logits,
             "band_p": band_p,
@@ -714,7 +883,8 @@ class AtlasSurfaceModel(nn.Module):
             dphi_h = (
                 phase_h[ci].float() - phi_m[s0:s1].float()[:, None, None, None, None]
             ).clamp(-4.0, 4.0).to(dtype=work_dtype)
-            w_self = bh * torch.sigmoid((cos_h - 0.5) * 8.0) * torch.exp(-0.5 * (dphi_h / 0.35).square())
+            dphi_sig = max(float(self.coarse_dphi_sigma), 0.10)
+            w_self = bh * torch.sigmoid((cos_h - 0.5) * 8.0) * torch.exp(-0.5 * (dphi_h / dphi_sig).square())
             w_adj = bh * torch.exp(-0.5 * ((dphi_h.abs() - 1.0) / 0.35).square())
 
             f_self_max = F.max_pool3d(w_self, 4)
@@ -782,8 +952,10 @@ class AtlasSurfaceModel(nn.Module):
         if float(dphi_scale) != 1.0:
             dphi_raw = dphi_raw * float(dphi_scale)
         if self.training and float(dphi_dropout) > 0.0:
-            keep_dphi = (torch.rand((m, 1, 1), device=dphi_raw.device) >= float(dphi_dropout)).to(dphi_raw.dtype)
-            dphi_raw = dphi_raw * keep_dphi
+            # Use the same +1.0 "masked/absent phase" sentinel as out-of-cube voxels (never 0.0,
+            # which semantically means "exact target winding").
+            keep_dphi = torch.rand((m, 1, 1), device=dphi_raw.device) >= float(dphi_dropout)
+            dphi_raw = torch.where(keep_dphi, dphi_raw, torch.ones_like(dphi_raw))
         dphi_s = torch.where(in_all, dphi_raw, torch.ones_like(dphi_raw))
         n_rep = n_flat.repeat(1, len(offs), 1)
         ncos_raw = (F.normalize(n_s, dim=-1, eps=1e-6) * n_rep).sum(dim=-1, keepdim=True).abs()
@@ -792,7 +964,8 @@ class AtlasSurfaceModel(nn.Module):
         prof = torch.cat((b_s, cos_s, dphi_s, ncos_s), dim=-1)
         prof = prof.reshape(m, len(offs), g, g, 4).permute(0, 1, 4, 2, 3).reshape(m, len(offs) * 4, g, g)
 
-        f0 = _sample_grouped_3d(enc["feat"], cube_idx, pts_flat, padding_mode="zeros")
+        feat_vol = enc["feat"].detach() if det else enc["feat"]
+        f0 = _sample_grouped_3d(feat_vol, cube_idx, pts_flat, padding_mode="zeros")
         f0 = f0.reshape(m, g, g, 32).permute(0, 3, 1, 2)
         return torch.cat((prof, f0), dim=1)
 
@@ -804,7 +977,9 @@ class AtlasSurfaceModel(nn.Module):
         frame_zyx: torch.Tensor,
         phi_m: torch.Tensor | None = None,
         emb_m: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor]:
+        *,
+        augment_stack_context: bool = False,
+    ) -> dict[str, object]:
         """Decode M target windings into full (coarse + fine) 3D surface grids & validity masks."""
         m = cube_idx.shape[0]
         device = cube_idx.device
@@ -824,6 +999,16 @@ class AtlasSurfaceModel(nn.Module):
         if self.training and self.coarse_phi_jitter_std > 0.0:
             jitter = (torch.randn_like(phi_m.float()) * self.coarse_phi_jitter_std).clamp(-0.35, 0.35)
             phi_aff = phi_m + jitter.to(dtype=phi_m.dtype)
+
+        gc = self.coarse_grid
+        gf = self.fine_grid
+        tu, tv, nn_m = frame_zyx[:, 0], frame_zyx[:, 1], frame_zyx[:, 2]
+
+        if self.surface_decoder_mode == "tps_stack3d":
+            return self._decode_windings_stack3d(
+                enc, cube_idx, anchor_zyx, phi_m, phi_aff, emb_m, augment_stack_context=augment_stack_context
+            )
+
         aff_tok = self._build_winding_affinity_tok(enc, cube_idx, anchor_zyx, frame_zyx, phi_aff, emb_m)
         aff_f = self.aff_proj(aff_tok)
         # Factor the 1x1x1 scene_fuse conv so tok_proj is projected once per cube instead of
@@ -838,10 +1023,7 @@ class AtlasSurfaceModel(nn.Module):
         else:
             kv = scene.flatten(2).transpose(1, 2)
 
-        gc = self.coarse_grid
-        gf = self.fine_grid
         p_init_c = make_plane_grid_torch(anchor_zyx, frame_zyx, gc, self.coarse_spacing)
-        tu, tv, nn_m = frame_zyx[:, 0], frame_zyx[:, 1], frame_zyx[:, 2]
 
         def _coarse_pts_from_norm_q(q_n: torch.Tensor) -> torch.Tensor:
             raw_in = self.coarse_delta(q_n)
@@ -887,7 +1069,6 @@ class AtlasSurfaceModel(nn.Module):
                         q = self.cross_sheet_blocks[key](q, pts_mid_det, phi_m, cube_idx, c_shape)
             q_out = self.coarse_norm(q)
 
-        valid_c = self.coarse_valid(q_out).reshape(m, gc, gc)
         pts_c = _coarse_pts_from_norm_q(q_out)
 
         pts_f = F.interpolate(
@@ -899,7 +1080,6 @@ class AtlasSurfaceModel(nn.Module):
         uv_f = self.uv_fine.expand(m, -1, -1, -1)
 
         pts_steps = []
-        valid_steps = []
         for r_idx in range(self.num_refine):
             if self.use_local_refine_frame:
                 tu_loc, tv_loc, n_loc = local_grid_frame_torch(pts_f.detach(), frame_zyx)
@@ -910,7 +1090,7 @@ class AtlasSurfaceModel(nn.Module):
             prof = self._sample_normal_profile(
                 enc, cube_idx, pts_f.detach(), n_loc, phi_m, emb_m, self.refine_radii[r_idx],
                 dphi_scale=self.refine_final_dphi_scale if is_final_ref else 1.0,
-                dphi_dropout=self.refine_final_dphi_dropout if is_final_ref else 0.0,
+                dphi_dropout=self.refine_final_dphi_dropout if is_final_ref else self.refine_dphi_dropout,
             )
             disp_loc = torch.einsum("mij,muvj->miuv", frame_zyx, (pts_f.detach() - p_init_f) / self.span_half)
             if self.use_local_normal_input:
@@ -920,39 +1100,241 @@ class AtlasSurfaceModel(nn.Module):
                 inp = torch.cat((q_fine, prof, uv_f, disp_loc), dim=1)
             h_f = self.refiners[r_idx](inp)
             dd = self.refine_caps[r_idx] * torch.tanh(self.refine_delta[r_idx](h_f)).permute(0, 2, 3, 1)
+            pts_base = pts_f.detach() if self.detach_refine_input else pts_f
             if self.use_local_refine_frame and tu_loc is not None and tv_loc is not None:
                 pts_f = (
-                    pts_f
+                    pts_base
                     + dd[..., 0:1] * tu_loc
                     + dd[..., 1:2] * tv_loc
                     + dd[..., 2:3] * n_loc
                 )
             else:
                 pts_f = (
-                    pts_f
+                    pts_base
                     + dd[..., 0:1] * tu[:, None, None, :]
                     + dd[..., 1:2] * tv[:, None, None, :]
                     + dd[..., 2:3] * nn_m[:, None, None, :]
                 )
-            valid_f = self.refine_valid[r_idx](h_f)[:, 0]
             pts_steps.append(pts_f)
-            valid_steps.append(valid_f)
 
         out = {
             "pts_17": pts_c,
-            "valid_17": valid_c,
             "pts_33_mid": pts_steps[0],
-            "valid_33_mid": valid_steps[0],
             "pts_33": pts_steps[-1],
-            "valid_33": valid_steps[-1],
             "pts_refine_steps": pts_steps,
-            "valid_refine_steps": valid_steps,
             "phi_m": phi_m,
             "emb_m": emb_m,
         }
         if pts_17_aux:
             out["pts_17_aux"] = pts_17_aux
         return out
+
+    def _decode_windings_stack3d(
+        self,
+        enc: dict[str, torch.Tensor],
+        cube_idx: torch.Tensor,
+        anchor_zyx: torch.Tensor,
+        phi_m: torch.Tensor,
+        phi_aff: torch.Tensor,
+        emb_m: torch.Tensor,
+        *,
+        augment_stack_context: bool = False,
+    ) -> dict[str, object]:
+        """Decode all sheets per cube simultaneously as a 3D (wrap_k, u, v) stack via TPS + 3D U-Net."""
+        m = int(cube_idx.shape[0])
+        device = cube_idx.device
+        gc, gf = self.coarse_grid, self.fine_grid
+        d_vol, h_vol, w_vol = (int(v) for v in enc["band_p"].shape[2:])
+        c_mid = torch.tensor([0.5 * (d_vol - 1), 0.5 * (h_vol - 1), 0.5 * (w_vol - 1)], device=device, dtype=torch.float32)
+
+        pts_c_out = anchor_zyx.new_zeros((m, gc, gc, 3), dtype=torch.float32)
+        pts_steps_out = [anchor_zyx.new_zeros((m, gf, gf, 3), dtype=torch.float32) for _ in range(self.num_refine)]
+        stack_groups: list[dict[str, object]] = []
+
+        for bi in torch.unique(cube_idx).tolist():
+            sel = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0]
+            if sel.numel() == 0:
+                continue
+            m_req = int(sel.numel())
+            anc_req = anchor_zyx[sel].float()
+            phi_req = phi_m[sel].float()
+            phi_aff_req = phi_aff[sel].float()
+            emb_req = emb_m[sel].float()
+
+            # Shared cube-level frame oriented along increasing phase
+            frame_cube, n_cube = compute_cube_shared_frame(
+                enc["band_p"][bi, 0], enc["normal_zyx"][bi], enc["phase"][bi, 0]
+            )
+
+            # Optionally populate dense contiguous wrap stack from unlabeled integer level sets
+            # so partial human-GT training & frontier prompts see the exact same wrap density as inference.
+            if augment_stack_context and self.max_stack_sheets > m_req:
+                with torch.no_grad():
+                    emb_raw = enc["embedding"]
+                    if emb_raw.shape[2:] != (d_vol, h_vol, w_vol):
+                        emb_3d = F.normalize(
+                            F.interpolate(emb_raw[bi : bi + 1].float(), size=(d_vol, h_vol, w_vol), mode="trilinear", align_corners=False),
+                            dim=1,
+                            eps=1e-6,
+                        )[0]
+                    else:
+                        emb_3d = emb_raw[bi]
+                    discover_fn = (
+                        discover_windings_from_integer_phase
+                        if self.discovery_mode == "integer_phase"
+                        else discover_windings_in_cube
+                    )
+                    bg_all = discover_fn(
+                        enc["band_p"][bi, 0],
+                        enc["normal_zyx"][bi],
+                        emb_3d,
+                        enc["phase"][bi, 0],
+                        max_windings=self.max_stack_sheets,
+                    )
+                    bg_keep = []
+                    for w_bg in bg_all:
+                        p_bg = float(w_bg["phi_m"].item())
+                        min_dp = float((phi_req - p_bg).abs().min().item())
+                        if min_dp >= 0.45:
+                            bg_keep.append((min_dp, w_bg))
+                    bg_keep.sort(key=lambda item: item[0])
+                    bg_keep = bg_keep[: max(0, self.max_stack_sheets - m_req)]
+                if bg_keep:
+                    anc_bg = torch.stack([w["anchor_zyx"].float() for _, w in bg_keep], dim=0)
+                    phi_bg = torch.stack([w["phi_m"].float() for _, w in bg_keep], dim=0)
+                    emb_bg = torch.stack([w["emb_m"].float() for _, w in bg_keep], dim=0)
+                    anc_cat = torch.cat((anc_req, anc_bg), dim=0)
+                    phi_cat = torch.cat((phi_req, phi_bg), dim=0)
+                    phi_aff_cat = torch.cat((phi_aff_req, phi_bg), dim=0)
+                    emb_cat = torch.cat((emb_req, emb_bg), dim=0)
+                else:
+                    anc_cat, phi_cat, phi_aff_cat, emb_cat = anc_req, phi_req, phi_aff_req, emb_req
+            else:
+                anc_cat, phi_cat, phi_aff_cat, emb_cat = anc_req, phi_req, phi_aff_req, emb_req
+
+            s_tot = int(phi_cat.shape[0])
+            order = torch.argsort(phi_cat)
+            anc_s = anc_cat[order]
+            phi_s = phi_cat[order]
+            phi_aff_s = phi_aff_cat[order]
+            emb_s = emb_cat[order]
+            cidx_s = torch.full((s_tot,), int(bi), dtype=torch.long, device=device)
+
+            # Align every sheet's (u, v) origin to the cube center projected along n_cube
+            # so (k-1, u, v), (k, u, v), (k+1, u, v) align directly along n_cube across the whole stack.
+            orig_s = c_mid[None, :] + ((anc_s - c_mid[None, :]) @ n_cube)[:, None] * n_cube[None, :]
+            frame_s = frame_cube[None].expand(s_tot, -1, -1)
+
+            pts_tps = fit_tps_grid_from_level_set(
+                enc["band_p"],
+                enc["phase"],
+                enc["embedding"],
+                cidx_s,
+                anc_s,
+                frame_s,
+                phi_aff_s,
+                emb_s,
+                grid_size=gf,
+                spacing=self.spacing,
+                n_ctrl=self.tps_n_ctrl,
+                reg=self.tps_reg,
+                clip_res_vx=self.tps_clip_res_vx,
+                training_augment=self.training,
+                grid_origin_zyx=orig_s,
+            )
+            pts_c_s = F.interpolate(
+                pts_tps.permute(0, 3, 1, 2), size=(gc, gc), mode="bilinear", align_corners=True
+            ).permute(0, 2, 3, 1)
+
+            # Precompute phase spacing along stack (S, 1, G, G)
+            dk_prev = torch.zeros((s_tot, 1, gf, gf), device=device, dtype=torch.float32)
+            dk_next = torch.zeros((s_tot, 1, gf, gf), device=device, dtype=torch.float32)
+            if s_tot > 1:
+                dp = (phi_s[1:] - phi_s[:-1]).clamp(0.0, 4.0) / 2.0
+                dk_prev[1:, 0] = dp[:, None, None]
+                dk_next[:-1, 0] = dp[:, None, None]
+
+            pts_f = pts_tps
+            uv_f = self.uv_fine.expand(s_tot, -1, -1, -1)
+            tu_c, tv_c, nn_c = frame_s[:, 0], frame_s[:, 1], frame_s[:, 2]
+            steps_s: list[torch.Tensor] = []
+
+            for r_idx in range(self.num_refine):
+                if self.use_local_refine_frame:
+                    tu_loc, tv_loc, n_loc = local_grid_frame_torch(pts_f.detach(), frame_s)
+                else:
+                    n_loc = grid_normals_torch(pts_f.detach(), nn_c)
+                    tu_loc = tv_loc = None
+                is_final_ref = r_idx == self.num_refine - 1
+                prof = self._sample_normal_profile(
+                    enc, cidx_s, pts_f.detach(), n_loc, phi_s, emb_s, self.refine_radii[r_idx],
+                    dphi_scale=self.refine_final_dphi_scale if is_final_ref else 1.0,
+                    dphi_dropout=self.refine_final_dphi_dropout if is_final_ref else self.refine_dphi_dropout,
+                )
+                disp_loc = torch.einsum("mij,muvj->miuv", frame_s, (pts_f.detach() - pts_tps) / self.span_half)
+
+                # Explicit signed neighbor-sheet gaps along n_cube at aligned (u, v)
+                gap_prev = torch.zeros((s_tot, 1, gf, gf), device=device, dtype=prof.dtype)
+                gap_next = torch.zeros((s_tot, 1, gf, gf), device=device, dtype=prof.dtype)
+                if s_tot > 1:
+                    p_det = pts_f.detach()
+                    g_adj = (((p_det[1:] - p_det[:-1]) * n_cube[None, None, None, :]).sum(dim=-1).clamp(-20.0, 40.0) / 10.0).to(dtype=prof.dtype)
+                    gap_prev[1:, 0] = g_adj
+                    gap_next[:-1, 0] = g_adj
+
+                stage_oh = (
+                    F.one_hot(torch.full((s_tot,), r_idx, device=device, dtype=torch.long), num_classes=self.num_refine)
+                    .to(dtype=prof.dtype)[:, :, None, None]
+                    .expand(s_tot, self.num_refine, gf, gf)
+                )
+                parts = [prof, uv_f.to(dtype=prof.dtype), disp_loc.to(dtype=prof.dtype)]
+                if self.use_local_normal_input:
+                    n_loc_frame = torch.einsum("mij,muvj->miuv", frame_s, n_loc).to(dtype=prof.dtype)
+                    parts.append(n_loc_frame)
+                parts.extend((gap_prev, gap_next, dk_prev.to(dtype=prof.dtype), dk_next.to(dtype=prof.dtype), stage_oh))
+                # (S, C, G, G) -> (1, C, S, G, G) for 3D (k, u, v) U-Net
+                inp_3d = torch.cat(parts, dim=1).permute(1, 0, 2, 3).unsqueeze(0)
+                raw_3d = self.stack3d_unet_refiner(inp_3d)[0].permute(1, 2, 3, 0)  # (S, G, G, 3)
+                dd = self.refine_caps[r_idx] * torch.tanh(raw_3d)
+                pts_base = pts_f.detach() if self.detach_refine_input else pts_f
+                if self.use_local_refine_frame and tu_loc is not None and tv_loc is not None:
+                    pts_f = (
+                        pts_base
+                        + dd[..., 0:1] * tu_loc
+                        + dd[..., 1:2] * tv_loc
+                        + dd[..., 2:3] * n_loc
+                    )
+                else:
+                    pts_f = (
+                        pts_base
+                        + dd[..., 0:1] * tu_c[:, None, None, :]
+                        + dd[..., 1:2] * tv_c[:, None, None, :]
+                        + dd[..., 2:3] * nn_c[:, None, None, :]
+                    )
+                steps_s.append(pts_f)
+
+            # Map sorted stack back to the m_req requested sheet positions
+            inv_order = torch.empty_like(order)
+            inv_order[order] = torch.arange(s_tot, device=device)
+            req_pos = inv_order[:m_req]
+            pts_c_out[sel] = pts_c_s[req_pos]
+            for r_idx in range(self.num_refine):
+                pts_steps_out[r_idx][sel] = steps_s[r_idx][req_pos]
+            stack_groups.append({
+                "pts_steps": steps_s,
+                "phi": phi_s,
+                "n_cube": n_cube,
+            })
+
+        return {
+            "pts_17": pts_c_out,
+            "pts_33_mid": pts_steps_out[0],
+            "pts_33": pts_steps_out[-1],
+            "pts_refine_steps": pts_steps_out,
+            "phi_m": phi_m,
+            "emb_m": emb_m,
+            "stack_groups": stack_groups,
+        }
 
     def _decode_winding_list(
         self, enc: dict[str, torch.Tensor], windings: list[dict[str, torch.Tensor]], device: torch.device
@@ -1006,7 +1388,12 @@ class AtlasSurfaceModel(nn.Module):
         phase_3d = enc["phase"][0, 0]
         device = ct_b.device
 
-        windings = discover_windings_in_cube(
+        discover_fn = (
+            discover_windings_from_integer_phase
+            if self.discovery_mode == "integer_phase"
+            else discover_windings_in_cube
+        )
+        windings = discover_fn(
             band_3d,
             norm_3d,
             emb_3d,
@@ -1021,14 +1408,17 @@ class AtlasSurfaceModel(nn.Module):
             return {"enc": enc, "windings": [], "pred": None}
         for w_item in windings:
             w_item["is_residual"] = False
+        from vesuvius.neural_tracing.winding_models.atlas_surface.losses import compute_surface_valid_mask
+
         pred = self._decode_winding_list(enc, windings, device)
+        pred["valid_mask"] = compute_surface_valid_mask(pred["pts_33"], enc, spacing=self.spacing)
 
         if residual_pass and max_residual > 0:
-            val_p1 = pred["valid_33"].float().sigmoid() > 0.5
+            val_p1 = pred["valid_mask"].bool()
             cov_seed = rasterize_surfaces_occupancy(
                 pred["pts_33"], val_p1, (d, h, w), upsample_factor=4, dilate_radius=residual_dilate_vx
             )
-            res_windings = discover_windings_in_cube(
+            res_windings = discover_fn(
                 band_3d,
                 norm_3d,
                 emb_3d,
@@ -1042,12 +1432,12 @@ class AtlasSurfaceModel(nn.Module):
             )
             if res_windings:
                 pred_r = self._decode_winding_list(enc, res_windings, device)
+                pred_r["valid_mask"] = compute_surface_valid_mask(pred_r["pts_33"], enc, spacing=self.spacing)
                 cov_trim = rasterize_surfaces_occupancy(
                     pred["pts_33"], val_p1, (d, h, w), upsample_factor=4, dilate_radius=residual_trim_vx
                 )
                 pts_r = pred_r["pts_33"].float()
-                val_r_logits = pred_r["valid_33"].clone()
-                val_r_bool = val_r_logits.float().sigmoid() > 0.5
+                val_r_bool = pred_r["valid_mask"].clone()
 
                 keep_idx: list[int] = []
                 # Process larger residual patches first
@@ -1068,16 +1458,14 @@ class AtlasSurfaceModel(nn.Module):
                     if int(new_mask.sum().item()) < residual_min_new_verts:
                         continue
                     # Trim overlapping vertices cleanly so residual meshes never double-layer Pass 1
-                    val_r_logits[ri] = torch.where(hit, torch.full_like(val_r_logits[ri], -10.0), val_r_logits[ri])
+                    val_r_bool[ri] = new_mask
                     cov_trim = cov_trim | rasterize_surfaces_occupancy(
                         pts_r[ri : ri + 1], new_mask[None], (d, h, w), upsample_factor=4, dilate_radius=residual_trim_vx
                     )
                     keep_idx.append(ri)
 
                 if keep_idx:
-                    pred_r["valid_33"] = val_r_logits
-                    if "valid_refine_steps" in pred_r and pred_r["valid_refine_steps"]:
-                        pred_r["valid_refine_steps"][-1] = val_r_logits
+                    pred_r["valid_mask"] = val_r_bool
                     sel_t = torch.tensor(keep_idx, dtype=torch.long, device=device)
                     for ri in keep_idx:
                         res_windings[ri]["is_residual"] = True
@@ -1145,7 +1533,11 @@ class AtlasSurfaceModel(nn.Module):
                     if pred is None:
                         continue
                     pts = pred["pts_33"].float()
-                    val = pred["valid_33"].float().sigmoid() > 0.5
+                    val = (
+                        pred["valid_mask"].bool()
+                        if "valid_mask" in pred
+                        else (pred["valid_33"].float().sigmoid() > 0.5)
+                    )
                     # Trim only faces that are interior to the full volume (keep outer volume faces)
                     z_lo = cube_border_vx if z0 > 0 else 0.0
                     z_hi = (ts - 1.0 - cube_border_vx) if (z0 + ts) < d_tot else (ts - 1.0)
