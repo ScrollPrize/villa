@@ -15,8 +15,17 @@ void startCuda(int device);
 std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const SolveOptions& options,
                                     std::vector<LevelOutcome>& outcomes, int device);
 
-// One level of the winding map (geometry/WindingMapKernels.hpp) on `device`.
-MapOutcome solveMapLevelCuda(const MapLevelInput& input, const MapSolveOptions& options, std::vector<double>& values, int device);
+// The levels of the winding map (geometry/WindingMapKernels.hpp) on `device`, coarsest first, each on the ladder of
+// those before it.
+class MapLevelsCuda {
+public:
+    explicit MapLevelsCuda(int device);
+    ~MapLevelsCuda();
+    MapOutcome solve(const MapLevelInput& input, const MapSolveOptions& options, std::vector<double>& values);
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 // fitSurface (geometry/WindingSurfaceFitKernels.hpp) on `device`.
 SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz, int device);

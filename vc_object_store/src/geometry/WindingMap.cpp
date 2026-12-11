@@ -260,6 +260,26 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
     for (const auto i : kept)
         for (int a = 0; a < 3; ++a) { low[a] = std::min(low[a], xyz[3 * i + a]); high[a] = std::max(high[a], xyz[3 * i + a]); }
 
+    // The levels, each on the ladder of those before it: on the device or on CPU threads.
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+    std::unique_ptr<winding_field::MapLevelsCuda> device;
+    if (o.device >= 0) device = std::make_unique<winding_field::MapLevelsCuda>(o.device);
+#else
+    if (o.device >= 0) throw std::runtime_error("this build has no CUDA winding map solve (VC_OBJECT_STORE_WITH_CUDA)");
+#endif
+    winding_field::HostBackend host{workers};
+    std::vector<std::unique_ptr<winding_field::MapRung<winding_field::HostBackend>>> hostLadder;
+    const auto solveLevel = [&](const winding_field::MapLevelInput& in, const winding_field::MapSolveOptions& solve, std::vector<double>& values) {
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+        if (device) return device->solve(in, solve, values);
+#endif
+        return winding_field::solveMapLevel(host, in, solve, hostLadder, values);
+    };
+    // The levels' lattices nest: one origin, each cell half the one before.
+    for (std::size_t level = 1; level < o.cells.size(); ++level)
+        if (o.cells[level - 1] != 2. * o.cells[level]) throw std::invalid_argument("winding map: each level's cell must be half the one before");
+    std::vector<int64_t> previousKeys;
+    std::array<int64_t, 3> previousShape{};
     out["levels"] = Json::array();
     for (std::size_t level = 0; level < o.cells.size(); ++level) {
         const auto levelStarted = Clock::now();
@@ -268,7 +288,7 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         WindingMap next = map;
         next.cell = cell;
         for (int a = 0; a < 3; ++a) {
-            next.origin[std::size_t(a)] = low[a] - .5 * cell;
+            next.origin[std::size_t(a)] = low[a] - .5 * o.cells.front();
             next.shape[std::size_t(a)] = std::max<int64_t>(2, int64_t(std::ceil((high[a] - next.origin[std::size_t(a)]) / cell)) + 1);
         }
         const int64_t nodes = next.shape[0] * next.shape[1] * next.shape[2], slots = nodes + 1;
@@ -330,6 +350,19 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
                 in.chunkStart.push_back(winding_field::Index(std::min(row + winding_field::mapChunk, cellStart[c + 1])));
             in.cellChunk.push_back(winding_field::Index(in.chunkStart.size() - 1));
         }
+        // The coarser level's cells: the cells here inside each (the lattices nest, node 2 i here is node i there).
+        if (level > 0) {
+            in.children.assign(previousKeys.size() * winding_field::corners, -1);
+            for (std::size_t c = 0; c < previousKeys.size(); ++c) {
+                const int64_t key = previousKeys[c], i = key % previousShape[0], j = key / previousShape[0] % previousShape[1],
+                              k = key / (previousShape[0] * previousShape[1]);
+                for (int child = 0; child < winding_field::corners; ++child) {
+                    const int64_t fine = ((2 * k + (child >> 2 & 1)) * next.shape[1] + 2 * j + (child >> 1 & 1)) * next.shape[0] + 2 * i + (child & 1);
+                    const auto at = std::lower_bound(cellKeys.begin(), cellKeys.end(), fine);
+                    if (at != cellKeys.end() && *at == fine) in.children[c * winding_field::corners + std::size_t(child)] = winding_field::Index(at - cellKeys.begin());
+                }
+            }
+        }
         // The cells' entries, and transposed.
         in.cellNode.resize(cells * winding_field::mapEntries);
         std::vector<std::vector<winding_field::Index>> slotsOf(std::size_t(3 * slots));
@@ -364,19 +397,11 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         solve.rounds = o.rounds; solve.iterations = o.iterations; solve.tolerance = o.tolerance;
         solve.progress = o.progress;
         std::vector<double> values;
-        winding_field::MapOutcome outcome;
-        if (o.device >= 0) {
-#ifdef VC_OBJECT_STORE_HAS_CUDA
-            outcome = winding_field::solveMapLevelCuda(in, solve, values, o.device);
-#else
-            throw std::runtime_error("this build has no CUDA winding map solve (VC_OBJECT_STORE_WITH_CUDA)");
-#endif
-        } else {
-            winding_field::HostBackend backend{workers};
-            outcome = solveMapLevel(backend, in, solve, values);
-        }
+        const auto outcome = solveLevel(in, solve, values);
         for (int c = 0; c < 3; ++c)
             next.values[std::size_t(c)].assign(values.begin() + c * slots, values.begin() + c * slots + nodes);
+        previousKeys = std::move(cellKeys);
+        previousShape = next.shape;
         map = std::move(next);
         const auto measured = Clock::now();
         // The points' distances from their sheets.
@@ -388,7 +413,7 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         std::size_t within = 0;
         for (const double r : residual) within += r < .5;
         out["levels"].push_back({{"cell", cell}, {"shape", map.shape}, {"cells_with_points", cells}, {"rounds", outcome.rounds},
-                                 {"cg_iterations", outcome.iterations}, {"energy", outcome.energy}, {"least_determinant", outcome.leastDet},
+                                 {"cg_iterations", outcome.iterations}, {"unsolved_steps", outcome.unsolved}, {"energy", outcome.energy}, {"least_determinant", outcome.leastDet},
                                  {"residual_windings", percentiles(residual)}, {"within_half_winding", double(within) / double(kept.size())},
                                  {"start_seconds", outcome.startSeconds}, {"solve_seconds", outcome.solveSeconds}, {"seconds", seconds(levelStarted)}});
         tell("winding map: " + std::to_string(int64_t(cell)) + "-voxel level done in " + std::to_string(seconds(levelStarted)) + " s (residuals " +

@@ -61,7 +61,7 @@ struct WindingMap {
 };
 
 struct WindingMapOptions {
-    std::vector<double> cells{8000., 4000.};  // lattice cell per level, coarse to fine, voxels
+    std::vector<double> cells{8000., 4000.};  // lattice cell per level, coarse to fine, each half the one before, voxels
     double axisSmooth = 500.;                 // Gaussian sigma along Z of the umbilicus for the start, voxels
     double nearAxis = 200.;                   // points nearer the umbilicus are left out, voxels
     double bend = .1;                         // weight of the curvature, in pitches, per node (relative to the mean row)
@@ -70,7 +70,8 @@ struct WindingMapOptions {
     double barrier = 1.;                      // the barrier's weight per check point (relative to the mean row)
     double barrierStart = 1., barrierEnd = 1e-2;  // its factor over a level's rounds
     int rounds = 12;                          // Newton steps per level
-    int iterations = 300;                     // conjugate gradient iterations per step at most
+    int iterations = 1000;                    // conjugate gradient iterations per step at most (a step's system not solved by
+                                              // then counts as unsolved in the report; the coarser levels precondition)
     double tolerance = 1e-3;                  // relative preconditioned residual at which a step's system counts as solved
     std::size_t workers = 32;
     int device = -1;                          // CUDA device; -1 solves on CPU threads

@@ -1425,8 +1425,9 @@ template<class B> void applyRung(B& backend, Rung<B>& rung, const double* in, do
 }
 // The largest coarsest rung whose system is inverted densely.
 constexpr int64_t denseNodes = 1200;
-// The rung's system as dense matrices on the host.
-template<class B> void assembleRung(B& backend, Rung<B>& rung)
+// The rung's system as dense matrices on the host. A rung (here and below) is a Rung or any type with the same
+// members these use, its system applied by an applyRung found for it.
+template<class B, class R> void assembleRung(B& backend, R& rung)
 {
     const int64_t n = rung.free;
     auto column = backend.template array<double>(n);
@@ -1448,7 +1449,7 @@ template<class B> void assembleRung(B& backend, Rung<B>& rung)
     for (size_t k = 0; k < rung.walled.size(); ++k) rung.walled[k] -= rung.plain[k];
 }
 // The inverse of the rung's dense system at its present scale.
-template<class B> void invertRung(B& backend, Rung<B>& rung)
+template<class B, class R> void invertRung(B& backend, R& rung)
 {
     if (rung.solvedScale == rung.scale) return;
     const size_t n = size_t(rung.free);
@@ -1484,16 +1485,11 @@ template<class B> void invertRung(B& backend, Rung<B>& rung)
     rung.solved = backend.upload(inverse);
     rung.solvedScale = rung.scale;
 }
-// The rung's right-hand side without the barrier into b, the inverse of its diagonal, and the
-// bound on its eigenvalues over the diagonal.
-template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b, bool own = false)
+// The bound on the eigenvalues of the rung's system over its diagonal (rung.inverse holds its inverse): power
+// iterations, from the last estimate when there is one, else from what `noise` puts in rung.mode.
+template<class B, class R, class N> void boundEigenvalues(B& backend, R& rung, const N& noise)
 {
-    backend.each(rung.free, rung.on(NodeSetup{rung.near(), rung.bend, rung.walls(), b, rung.inverse.data(), own}));
-    backend.each(rung.touched, TouchedSetup<>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
-                                            rung.cellMatrix.data(), rung.cellRight.data(), b, rung.inverse.data()});
-    if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
-    // Power iterations, from the last estimate when there is one.
-    if (!rung.warm) backend.each(rung.free, rung.on(Noise{rung.state->places(), rung.mode.data()}));
+    if (!rung.warm) noise();
     double largest = 0, norm = std::sqrt(backend.sum(rung.free, rung.on(Dot{rung.mode.data(), rung.mode.data()})));
     for (int iteration = 0; iteration < (rung.warm ? 5 : 20) && norm > 0; ++iteration) {
         applyRung(backend, rung, rung.mode.data(), rung.applied.data(), true);
@@ -1507,9 +1503,19 @@ template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b, bool ow
     if (!(largest > 0)) throw std::runtime_error("a winding field level has no system");
     rung.largest = 1.2 * largest;
 }
+// The rung's right-hand side without the barrier into b, the inverse of its diagonal, and the
+// bound on its eigenvalues over the diagonal.
+template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b, bool own = false)
+{
+    backend.each(rung.free, rung.on(NodeSetup{rung.near(), rung.bend, rung.walls(), b, rung.inverse.data(), own}));
+    backend.each(rung.touched, TouchedSetup<>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
+                                            rung.cellMatrix.data(), rung.cellRight.data(), b, rung.inverse.data()});
+    if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
+    boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(Noise{rung.state->places(), rung.mode.data()})); });
+}
 // Chebyshev sweeps on the rung's system for its rhs, over the eigenvalues from `fraction` of the
 // largest up: a fixed polynomial of the system, so conjugate gradients can use it.
-template<class B> void sweepRung(B& backend, Rung<B>& rung, int sweeps, double fraction, bool fromZero)
+template<class B, class R> void sweepRung(B& backend, R& rung, int sweeps, double fraction, bool fromZero)
 {
     const double high = rung.largest, low = fraction * high, theta = .5 * (high + low), delta = .5 * (high - low), sigma = theta / delta;
     double rho = 1 / sigma;
@@ -1551,9 +1557,20 @@ template<class B> void smoothRung(B& backend, Rung<B>& rung, int sweeps, double 
         std::swap(in, out);
     }
 }
+// What a rung's sweeps leave (its rhs - applied) gathered to the coarser rung's rhs; the coarser rung's sol added to its sol.
+template<class B> void restrictRung(B& backend, Rung<B>& rung, Rung<B>& coarse)
+{
+    backend.each(coarse.free, coarse.on(Restrict{coarse.lattice, coarse.state->places(), rung.lattice, rung.state->places(), rung.mark.data(),
+                                                 rung.share.data(), rung.rhs.data(), rung.applied.data(), coarse.rhs.data()}));
+}
+template<class B> void prolongRung(B& backend, Rung<B>& rung, Rung<B>& coarse)
+{
+    backend.each(rung.free, rung.on(ProlongAdd{rung.lattice, rung.state->places(), coarse.lattice, coarse.state->places(), coarse.sol.data(),
+                                               rung.share.data(), rung.sol.data()}));
+}
 // sol of rung `at` = about its system's inverse times its rhs: sweeps, the coarser rung's correction
 // of what they leave, sweeps again; the coarsest rung sweeps over all its eigenvalues. Symmetric.
-template<class B> void correct(B& backend, std::vector<std::unique_ptr<Rung<B>>>& ladder, size_t at, bool descend)
+template<class B, class R> void correct(B& backend, std::vector<std::unique_ptr<R>>& ladder, size_t at, bool descend)
 {
     auto& rung = *ladder[at];
     if (!at && !rung.plain.empty()) {
@@ -1566,11 +1583,9 @@ template<class B> void correct(B& backend, std::vector<std::unique_ptr<Rung<B>>>
     sweepRung(backend, rung, 3, 1 / 8., true);
     auto& coarse = *ladder[at - 1];
     applyRung(backend, rung, rung.sol.data(), rung.applied.data(), true);
-    backend.each(coarse.free, coarse.on(Restrict{coarse.lattice, coarse.state->places(), rung.lattice, rung.state->places(), rung.mark.data(),
-                                                 rung.share.data(), rung.rhs.data(), rung.applied.data(), coarse.rhs.data()}));
+    restrictRung(backend, rung, coarse);
     correct(backend, ladder, at - 1, descend);
-    backend.each(rung.free, rung.on(ProlongAdd{rung.lattice, rung.state->places(), coarse.lattice, coarse.state->places(), coarse.sol.data(),
-                                               rung.share.data(), rung.sol.data()}));
+    prolongRung(backend, rung, coarse);
     sweepRung(backend, rung, 3, 1 / 8., false);
 }
 
