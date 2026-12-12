@@ -256,6 +256,15 @@ def test_a_helix_alone_gives_its_own_parameters():
     comparisons = _helix_comparisons(rng, scan, 0, 1500, 0.004)
     kinds = {c["kind"] for c in comparisons}
     assert kinds == {"opposite", "turn"} and len(comparisons) > 1000
+    turns = [c for c in comparisons if c["kind"] == "turn"]
+    unknown = G.acquisition(dict(rows=ROWS, cols=COLS, period_s=.01, row_time=0., scans=[scan.layout()]))
+    timing = G.report(unknown, scan.parameters(), turns)["scans"][0]["full_turn"]
+    assert timing["n"] == len(turns)
+    assert timing["row_time_seconds_per_row"] == pytest.approx(.01 * TRUTH["row_time"], rel=.01)
+    assert timing["timing_mismatch_frames"] == pytest.approx(.60, abs=.01)
+    assert timing["median_abs_frames"] == pytest.approx(.60, abs=.01)
+    assert G.report(acq, scan.parameters(), turns)["scans"][0]["full_turn"]["timing_mismatch_frames"] < .001
+    assert "full_turn" not in G.report(unknown, scan.parameters(), turns[:7])["scans"][0]
     # under the truth the comparisons leave the noise
     exact = G.solve_geometry(acq, comparisons, start=scan.parameters(), huber=0)
     assert all(l["rms"][1] < 0.01 and l["rms"][2] < 0.01 for l in exact["left"])

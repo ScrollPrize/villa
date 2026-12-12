@@ -222,6 +222,7 @@ struct SliceReconstructor::Impl {
     void set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m);
     // exposure arc: taps of its inverse along the angle (empty: none), and the arc in grid angles
     std::vector<float> arc_taps;
+    std::vector<double> arc_positions;  // unwrapped, before synthetic views are filled
     double arc_bins = 0;
     std::vector<double> signed_steps;  // degrees per original frame period for each scan
     double recorded_step = 0;   // degrees between consecutive recorded projections of the main scan
@@ -743,13 +744,8 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     if (I.cfg.exposure_arc != 0) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode has no exposure arc correction");
         if (!(I.cfg.exposure_arc > 0 && I.cfg.exposure_arc <= 1)) throw Error("exposure_arc must be in [0, 1]");
-        // Disabled with a row per view (angle_interp views): the filter runs along the rows of one turn of grid
-        // angles, and has not been carried over to rows that are views of several turns (the neighbours of a slice's
-        // first and last views are then other turns' rows or none). exposure_arc_bins() is 0 there.
-        if (!I.views) {
-            I.arc_bins = ((I.cfg.angle_bin - 1) + I.cfg.exposure_arc) * I.recorded_step * I.n_grid / 360.0;
-            I.arc_taps = arc_deblur_taps(I.arc_bins);
-        }
+        I.arc_bins = ((I.cfg.angle_bin - 1) + I.cfg.exposure_arc) * I.recorded_step * I.n_grid / 360.0;
+        I.arc_taps = arc_deblur_taps(I.arc_bins);
     }
     const double first_column = m.shift_x - static_cast<double>(m.x_readjustment);
     std::vector<std::array<double, 2>> offsets;
@@ -1080,6 +1076,7 @@ void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& c
     const int NG = n_grid, NR = chunk_rows;
     // (bins per detector row: the scan's signed angular step, in bins, over the frame's rows)
     slice_fbp_angles.resize(static_cast<std::size_t>(DY) * NR);
+    if (views && !arc_taps.empty()) arc_positions.resize(static_cast<std::size_t>(DY) * NR);
     if (views) slice_opposite.resize(static_cast<std::size_t>(DY) * NR);
     std::vector<double> sw(NR), sd(NR);
     for (int y = 0; y < DY; ++y) {
@@ -1116,6 +1113,8 @@ void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& c
         }
         for (int b = 0; b < NR; ++b) {   // (the rows ahead of the first filled one take its residual)
             if (sw[b] > 0) d = sd[b] / sw[b];
+            if (!arc_taps.empty())
+                arc_positions[static_cast<std::size_t>(y) * NR + b] = sw[b] > 0 ? b + d : std::numeric_limits<double>::quiet_NaN();
             double f = std::fmod(static_cast<double>(row_base) + b + d, static_cast<double>(NG));
             if (f < 0) f += NG;
             out[b] = -static_cast<float>(f * (2 * M_PI / NG));
@@ -1141,6 +1140,8 @@ void SliceReconstructor::Impl::set_filled_angles(const TurnHoles& holes) {
     for (std::size_t i = 0; i < holes.dst.size(); ++i) {
         float* angles = slice_fbp_angles.data() + static_cast<std::size_t>(holes.height[i]) * chunk_rows;
         const int dst = holes.dst[i], left = holes.left[i], right = holes.right[i];
+        if (!arc_taps.empty())
+            arc_positions[static_cast<std::size_t>(holes.height[i]) * chunk_rows + dst] = std::numeric_limits<double>::quiet_NaN();
         const int from_left = (dst - left % n_grid + n_grid) % n_grid;
         const int to_right = (right % n_grid - dst + n_grid) % n_grid;
         const double a = -angles[left] + from_left * step;
@@ -1412,6 +1413,7 @@ namespace {
     VC_TOMOGRAPHY_FORWARD(ns, mend_null_weights)                                                               \
     VC_TOMOGRAPHY_FORWARD(ns, add_scaled) VC_TOMOGRAPHY_FORWARD(ns, minus_log) VC_TOMOGRAPHY_FORWARD(ns, multiply) \
     VC_TOMOGRAPHY_FORWARD(ns, multiply_add) VC_TOMOGRAPHY_FORWARD(ns, weight_difference)                           \
+    VC_TOMOGRAPHY_FORWARD(ns, view_angular_fir)                                                                    \
     VC_TOMOGRAPHY_FORWARD(ns, angular_fir) VC_TOMOGRAPHY_FORWARD(ns, ramp_crop) VC_TOMOGRAPHY_FORWARD(ns, rebalance) \
     VC_TOMOGRAPHY_FORWARD(ns, rebalance_turns) VC_TOMOGRAPHY_FORWARD(ns, turn_holes)                               \
     VC_TOMOGRAPHY_FORWARD(ns, fill_turn_holes) VC_TOMOGRAPHY_FORWARD(ns, balance_weights_turns)                    \
@@ -1596,7 +1598,13 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
         if (sharp) Ops::gather(b.w2row, W2, y, NR, DY, NX);
         tick("ramp_gather");
         if (!arc_taps.empty()) {
-            Ops::angular_fir(b.row, b.arc, NR, NX, arc_taps.data(), static_cast<int>(arc_taps.size()) - 1, measured_only ? b.wrow : nullptr);
+            const int radius = static_cast<int>(arc_taps.size()) - 1;
+            if (views) {
+                const auto weights = view_fir_weights(arc_positions.data() + static_cast<std::size_t>(y) * NR, NR, arc_taps.data(), radius);
+                Ops::view_angular_fir(b.row, b.arc, NR, NX, weights.data(), radius, b.wrow);
+            } else {
+                Ops::angular_fir(b.row, b.arc, NR, NX, arc_taps.data(), radius, measured_only ? b.wrow : nullptr);
+            }
             Ops::copy(b.row, b.arc, rown);
             tick("arc");
         }

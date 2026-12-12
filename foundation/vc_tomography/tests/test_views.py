@@ -126,7 +126,7 @@ def smooth_border(nr=NR, nd=ND, rows=5.0):
     return np.repeat((0.5 - 0.5 * np.cos(np.pi * t))[:, None], nd, 1).astype(np.float32)
 
 
-def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), gain=1.0, name="blobs", weight=None, nr=NR):
+def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), gain=1.0, name="blobs", weight=None, nr=NR, exposure=0.):
     """Gaussian blobs, the same at every height, in a helix of `per_turn` projections per turn that travels `travel`
     rows per turn: a slice is seen during nr / travel turns. Row v of a frame was recorded shutter x (v - middle) /
     (nr - 1) steps from the frame's angle. Returns the scan and the slice."""
@@ -136,10 +136,16 @@ def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), 
     coord = np.arange(ND) - (ND - 1) / 2
     v = (np.arange(nr) - (nr - 1) / 2) / max(nr - 1, 1)
     theta = -np.deg2rad(angles[:, None] + shutter * (360.0 / per_turn) * v[None])[:, :, None]
-    line = np.zeros((len(p), nr, ND))
-    for x0, y0, s, a in BLOBS:
-        line += a * np.sqrt(2 * np.pi) * s * np.exp(-.5 * ((coord[None, None] - (x0 * np.cos(theta) + y0 * np.sin(theta))) / s) ** 2)
-    raw = np.rint(50000 * gain * np.exp(-line)).astype(np.uint16)
+    def transmission(angle):
+        line = np.zeros((len(p), nr, ND))
+        for x0, y0, s, a in BLOBS:
+            line += a * np.sqrt(2 * np.pi) * s * np.exp(-.5 * ((coord[None, None] - (x0 * np.cos(angle) + y0 * np.sin(angle))) / s) ** 2)
+        return np.exp(-line)
+
+    # Integrate intensity over a moving exposure, before quantisation and log.
+    offsets = exposure * (2 * np.pi / per_turn) * np.arange(-4, 5) / 9
+    signal = sum(transmission(theta + dt) for dt in offsets) / len(offsets) if exposure else transmission(theta)
+    raw = np.rint(50000 * gain * signal).astype(np.uint16)
     scan = raw_scan(tmp_path / f"{name}_{per_turn}_{shutter}_{travel}_{len(skip)}_{gain}_{nr}.h5", raw, angles, z * .01,
                     weight=smooth_border(nr) if weight is None else weight)
     yy, xx = np.mgrid[:ND, :ND] - (ND - 1) / 2
@@ -275,6 +281,39 @@ def test_views_a_turn_apart_keep_their_angles(tmp_path, device, per_turn, shutte
         np.testing.assert_allclose(chunk, r.reconstruct(h, h + 2), atol=2e-6, rtol=2e-4)
 
 
+def test_view_arc_recovers_short_exposure(tmp_path, device):
+    def image(exposure, correction):
+        scan, _ = blob_scan(tmp_path, NG + .4, shutter=-.8, exposure=exposure, name=f"exposure{exposure}")
+        r = recon(scan, device, rolling_shutter=-.8, exposure_arc=correction)
+        h = middle(r)
+        return r.reconstruct(h, h + 1)[0]
+
+    target = image(0., 0.)
+    blurred = image(.91, 0.)
+    corrected = image(.91, .91)
+    assert np.linalg.norm(corrected - target) < .5 * np.linalg.norm(blurred - target)
+
+
+def test_view_arc_preserves_gaps_and_linear_signals(device):
+    t = np.arange(60, dtype=float)
+    t += .02 * np.sin(.7 * t)
+    f = .31
+    truth = np.sin(2 * np.pi * f * t)
+    signal = np.stack([truth * np.sinc(.91 * f), t / 60, np.ones_like(t)], axis=1).astype('f')
+    support = np.ones_like(signal)
+    support[40, 0] = 0
+    t[20] = np.nan
+    g = _core.arc_deblur_taps(.91)
+    out = _core.angular_fir(signal, g, support, device=device, view_bins=t.tolist())
+    good = np.ones(len(t), bool)
+    good[:4] = good[-4:] = good[16:25] = good[36:45] = False
+    np.testing.assert_array_equal(out[~good, 0], signal[~good, 0])
+    np.testing.assert_allclose(out[:, 1:], signal[:, 1:], atol=2e-7)
+    assert np.linalg.norm(out[good, 0] - truth[good]) < .25 * np.linalg.norm(signal[good, 0] - truth[good])
+    with pytest.raises(Exception, match="one position"):
+        _core.angular_fir(signal, g, view_bins=t[:-1].tolist())
+
+
 def test_views_with_the_other_corrections(tmp_path, device):
     scan, truth = blob_scan(tmp_path, NG + 0.4)
     base = recon(scan, device)
@@ -296,10 +335,14 @@ def test_views_with_the_other_corrections(tmp_path, device):
                 np.testing.assert_allclose(r.reconstruct(mid, mid + 5)[2], n.reconstruct(mid, mid + 5)[2], atol=5e-7)
             else:
                 assert error(sl, truth) < 0.9 * error(ref, truth), (skip, error(sl, truth), error(ref, truth))
-    # the exposure arc is not deconvolved with a row per view
     arc = recon(scan, device, exposure_arc=0.9)
-    assert arc.info["exposure_arc_bins"] == 0 and abs(recon(scan, device, exposure_arc=0.9, angle_interp="nearest").info["exposure_arc_bins"] - 0.9) < 0.01
-    np.testing.assert_array_equal(arc.reconstruct(h, h + 1)[0], plain)
+    assert arc.info["exposure_arc_bins"] == pytest.approx(.9, abs=.01)
+    corrected = arc.reconstruct(h, h + 1)[0]
+    assert np.max(np.abs(corrected - plain)) > 1e-5
+    np.testing.assert_allclose(corrected, arc.reconstruct(h - 1, h + 2)[1], atol=1e-6)
+    if device == "cuda":
+        cpu = recon(scan, "cpu", exposure_arc=.9)
+        np.testing.assert_allclose(corrected, cpu.reconstruct(h, h + 1)[0], atol=2e-6)
     # a phase filter with context rows, the band-dependent weights
     for kw in (dict(filters=[{"type": "paganin", "delta_beta": 50.}], pixel_size_m=1e-5),
                dict(sharpness_weighting="0:0:0:0:1.5:0", sharp_band="0.15:0.30")):

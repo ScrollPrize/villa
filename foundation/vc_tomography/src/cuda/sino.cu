@@ -18,6 +18,12 @@ __global__ void angular_fir_kernel(const float* __restrict__ in, float* __restri
         out[i] = sino_core::angular_fir_at(in, support, n_proj, n_cols, static_cast<int>(i / n_cols), static_cast<int>(i % n_cols), g, radius);
 }
 
+__global__ void view_fir_kernel(const float* in, float* out, int n_proj, int n_cols, const float* weights, int radius, const float* support) {
+    const size_t n = static_cast<size_t>(n_proj) * n_cols;
+    VC_TOMOGRAPHY_GRID_STRIDE(i, n)
+        out[i] = sino_core::view_fir_at(in, support, n_proj, n_cols, i, weights, radius);
+}
+
 // adj per row computed on the host-side formula but on device: one block per row
 __global__ void ramp_adj_kernel(const float* sino, float* adj, RampGeometry g, const int32_t* opposite) {
     const int y = blockIdx.x;
@@ -316,6 +322,16 @@ void weight_difference(const float* x, const float* w, const float* w2, float* t
     each(n, elementwise::WeightDifference{x, w, w2, t}, as_stream(stream));
 }
 void multiply_add(float* x, const float* w, const float* t, std::size_t n, void* stream) { each(n, elementwise::MultiplyAdd{x, w, t}, as_stream(stream)); }
+
+void view_angular_fir(const float* in, float* out, int n_proj, int n_cols, const float* weights, int radius, const float* support, void* stream) {
+    if (radius < 1 || radius > 16) throw Error("view FIR: invalid radius");
+    cudaStream_t s = as_stream(stream);
+    DeviceBuffer<float> d_weights;
+    d_weights.upload(weights, static_cast<std::size_t>(n_proj) * 2 * radius, s);
+    view_fir_kernel<<<grid_for(static_cast<size_t>(n_proj) * n_cols), 256, 0, s>>>(in, out, n_proj, n_cols, d_weights.data(), radius, support);
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(s));  // host weights can now be released
+}
 
 void angular_fir(const float* in, float* out, int n_proj, int n_cols, const float* g, int radius, const float* support,
                  void* stream) {

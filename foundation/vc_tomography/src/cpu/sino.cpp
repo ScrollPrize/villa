@@ -199,7 +199,42 @@ std::vector<float> arc_deblur_taps(double arc, int radius) {
     return out;
 }
 
+std::vector<float> view_fir_weights(const double* positions, int n_proj, const float* taps, int radius) {
+    if (n_proj < 0 || radius < 1 || radius > 16) throw Error("view FIR: invalid shape or radius");
+    std::vector<float> weights(static_cast<std::size_t>(n_proj) * 2 * radius, 0.f);
+    int run = 0;
+    for (int i = 0; i < n_proj; ++i) {
+        const double step = i ? positions[i] - positions[i - 1] : 0;
+        // Require adjacent measurements. A missing bin, a duplicate or a jump
+        // of at least half a nominal step breaks the usable interval.
+        run = step > .5 && step < 1.5 ? run + 1 : 0;
+        if (run < 2 * radius) continue;
+        const int j = i - radius;
+        float* w = weights.data() + static_cast<std::size_t>(j) * 2 * radius;
+        for (int k = 1; k <= radius; ++k) {
+            // Replace each symmetric second difference by the nonuniform
+            // second divided difference, scaled to the nominal k-step lag.
+            // Uniform spacing recovers taps[k] on each side.
+            const double l = positions[j] - positions[j - k], r = positions[j + k] - positions[j];
+            const double g = 2.0 * k * k * taps[k] / (l + r);
+            w[2 * k - 2] = static_cast<float>(g / l);
+            w[2 * k - 1] = static_cast<float>(g / r);
+        }
+    }
+    return weights;
+}
+
 namespace cpu {
+
+void view_angular_fir(const float* in, float* out, int n_proj, int n_cols, const float* weights, int radius, const float* support) {
+    if (radius < 1 || radius > 16) throw Error("view FIR: invalid radius");
+#pragma omp parallel for schedule(static)
+    for (int j = 0; j < n_proj; ++j)
+        for (int x = 0; x < n_cols; ++x) {
+            const std::size_t i = static_cast<std::size_t>(j) * n_cols + x;
+            out[i] = sino_core::view_fir_at(in, support, n_proj, n_cols, i, weights, radius);
+        }
+}
 
 void minus_log(float* x, std::size_t n, float lo, float hi) { each(n, elementwise::MinusLog{x, lo, hi}); }
 void multiply(float* x, const float* w, std::size_t n) { each(n, elementwise::Multiply{x, w}); }

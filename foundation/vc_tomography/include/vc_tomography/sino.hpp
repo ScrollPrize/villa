@@ -190,12 +190,19 @@ void ramp_crop(const float* padded, float* out, const RampGeometry& g, void* str
 // angular_fir applies  out[j, x] = sum_n g[|n|] in[(j + n) mod n_proj, x]  (in != out). With `support` (same shape),
 // only where every tap has support > 0; elsewhere out = in.
 std::vector<float> arc_deblur_taps(double arc, int radius = 4);
+// Measured views: nonperiodic, per-row coefficients for pairs of differences
+// about the centre. positions are unwrapped angles in nominal grid steps, in
+// increasing order. NaN marks a missing measurement before gap filling.
+std::vector<float> view_fir_weights(const double* positions, int n_proj, const float* taps, int radius);
 namespace cpu {
 void angular_fir(const float* in, float* out, int n_proj, int n_cols, const float* g, int radius,
                  const float* support = nullptr);
+void view_angular_fir(const float* in, float* out, int n_proj, int n_cols, const float* weights, int radius, const float* support);
 }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
+// Like angular_fir's taps, view_fir_weights are provided on the host.
+void view_angular_fir(const float* in, float* out, int n_proj, int n_cols, const float* weights, int radius, const float* support, void* stream = nullptr);
 void angular_fir(const float* in, float* out, int n_proj, int n_cols, const float* g, int radius,
                  const float* support = nullptr, void* stream = nullptr);
 }

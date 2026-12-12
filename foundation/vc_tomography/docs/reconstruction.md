@@ -93,8 +93,11 @@ Quick slice caches geometry in `DIR/geometry.json` (or `DIR/quick_geometry.json`
 and reduced darks and flats in `DIR/cal`. It checks the master, frame count, remote interval and calibration
 options before reuse. `--share-detector-with MASTER` enables a shared cubic map for independent helices.
 For one tile, `--set sharpness_weighting=auto` measures the blur field from raw flats at full resolution.
-A weak fit leaves weighting off. Use `--set angle_interp=nearest --set exposure_arc=auto` for an exposure
-trial. The default measured-view mode disables that filter. The rows' timing is taken as none and no detector map
+A weak fit leaves weighting off. Use `--set exposure_arc=auto` to correct rotational exposure blur.
+Measured views use a symmetric inverse box filter with second differences adjusted for each slice's
+unwrapped angular spacings. The filter leaves a ray unchanged near either endpoint, across missing
+measurements, when a tap has zero support, or when a step differs from nominal by 50% or more.
+This is a local approximation for nearly uniform motion. It can amplify noise. The default is off. The rows' timing is taken as none and no detector map
 is solved (`--row-time-us`, `--measure-row-time`, `--map-order` change that): a look at the data, not the
 calibration of a final volume. Measured on a tile of BM18's 1.7 um mosaic (81 400 frames of 1480 x 2528) from
 ESRF: the first slice of a scan 5 min 22 s (calibration 240 s for 20 GB, darks and flats 61 s for 9 GB), every
@@ -236,7 +239,7 @@ changed with `--set paganin.delta_beta=500`.
 | `angle_interp` | `views` | `views`: every projection backprojected at its own measured angle. `nearest`: projections binned to one turn. |
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
-| `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Requires `angle_interp=nearest`. |
+| `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. |
 | `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam; `0` disables it |
 | `only_scan` | all scans | reconstruct one scan alone (`main`, `companion`, `companion2`, or `HA`, `TA`, `TA2`, ...) |
 | `angle_subset` | all | `I/N`: the `I`-th of `N` interleaved subsets of the angles. `0/2` and `1/2` give two reconstructions with independent noise, for resolution measurements. |

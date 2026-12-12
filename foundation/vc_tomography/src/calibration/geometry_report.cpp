@@ -52,6 +52,7 @@ Json pair_of(const double* v) { return Json::list().add(num(v[0])).add(num(v[1])
 
 ScanReport::ScanReport() {
     for (int j = 0; j < 3; ++j) mean[j] = left[j] = once[j][0] = once[j][1] = twice[j][0] = twice[j][1] = kNaN;
+    turn_row_time = turn_median_abs_frames = turn_timing_mismatch_frames = kNaN;
     row_time = rows_apart = departure = departure_between_views = height_slope = height_slope_error = from_anchor = pitch = pitch_phase_deg = kNaN;
 }
 
@@ -132,6 +133,26 @@ GeometryReport report(const Acquisition& acq, const GeometrySolution& solution, 
         const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
         const ScanParameters& sp = solution.parameters.scans[static_cast<std::size_t>(k)];
         ScanReport& r = out.scans[static_cast<std::size_t>(k)];
+        // A full turn compares the same ray direction, without mirroring the detector.
+        // Reject small timing baselines, including pairs equidistant from a split readout.
+        std::vector<double> delays, distances, errors;
+        for (std::size_t i = 0; i < comparisons.size(); ++i) {
+            const auto& c = comparisons[i];
+            if (c.kind != "turn" || c.opposite || c.a.scan != k || c.b.scan != k || c.a.stretch != c.b.stretch) continue;
+            const double rows = timing_rows(acq, c.b.row) - timing_rows(acq, c.a.row);
+            const double error = solution.residual[i][0];
+            if (!(std::fabs(rows) >= 16) || !std::isfinite(error)) continue;
+            delays.push_back(error / rows);
+            distances.push_back(std::fabs(rows));
+            errors.push_back(std::fabs(error));
+        }
+        if (delays.size() >= 8) {
+            r.turn_patches = delays.size();
+            const double correction = median_of(delays);
+            r.turn_row_time = row_time - correction;
+            r.turn_median_abs_frames = median_of(errors);
+            r.turn_timing_mismatch_frames = std::fabs(correction) * median_of(distances);
+        }
         // the scan's opposite views: of its helix, or of the stretch that has the most
         std::vector<std::size_t> per_stretch(sc.stretches.size(), 0);
         for (const Comparison& c : comparisons)
@@ -265,6 +286,12 @@ std::string report_json(const Acquisition& acq, const GeometryReport& r) {
             views.set("height_slope", num(s.height_slope)).set("height_slope_error", num(s.height_slope_error));
             d.set("opposite_views", views);
         }
+        if (s.turn_patches)
+            d.set("full_turn", Json::dict().set("n", Json::whole_number(static_cast<long long>(s.turn_patches)))
+                                   .set("row_time_frames_per_row", num(s.turn_row_time))
+                                   .set("row_time_seconds_per_row", num(acq.period_s > 0 ? s.turn_row_time * acq.period_s : kNaN))
+                                   .set("median_abs_frames", num(s.turn_median_abs_frames))
+                                   .set("timing_mismatch_frames", num(s.turn_timing_mismatch_frames)));
         if (std::isfinite(s.from_anchor)) d.set("from_anchor_px", num(s.from_anchor)).set("pitch_at_least_rad", num(s.pitch)).set("pitch_phase_less_direction_deg", num(s.pitch_phase_deg));
         scans.add(d);
     }

@@ -609,6 +609,9 @@ struct ScanReport {
     // several columns per frame). Where the timing counts the rows from the middle to both ends, the rows between
     // the views are those it counts (timing_rows).
     double row_time, rows_apart;
+    // Same-scan full turns provide a longer timing baseline independent of the opposite views.
+    std::size_t turn_patches = 0;
+    double turn_row_time, turn_median_abs_frames, turn_timing_mismatch_frames;
     // The record's height against a straight line over the stretch's frames on disk [rows, rms], how much that
     // departure differs between a comparison's two views [rows, rms], and whose it is: the rows left, regressed on
     // that difference beside a sinusoid of the angle. height_slope is 1 + the regression's slope: 1 if the sample

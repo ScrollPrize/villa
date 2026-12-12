@@ -40,8 +40,8 @@ def test_tile_uses_requested_arc_and_sharpness(standalone_tile):
     lines = []
     params.update(angle_interp="views", sharpness_weighting="off")
     rec, _ = M.tile_reconstructor(master, cal, "T0", params=params, device="cpu", log=lines.append)
-    assert rec.info["exposure_arc_bins"] == 0 and not rec.info["sharpness_weighting"]
-    assert any("exposure_arc is disabled" in line for line in lines)
+    assert rec.info["exposure_arc_bins"] == pytest.approx(.85) and not rec.info["sharpness_weighting"]
+    assert not any("exposure_arc is disabled" in line for line in lines)
 
 
 def test_standalone_tile_covers_the_far_detector_edge(standalone_tile):

@@ -1290,6 +1290,7 @@ void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryRepo
         for (int j = l.kind == "lens" ? 0 : 1; j < 3; ++j) l.rms[j] *= F, l.median[j] *= F;  // (a comparison's first is its frames)
     for (ScanReport& r : told.scans) {
         for (int j = 1; j < 3; ++j) r.mean[j] *= F, r.left[j] *= F, r.once[j][0] *= F, r.once[j][1] *= F, r.twice[j][0] *= F, r.twice[j][1] *= F;
+        r.turn_row_time /= F;
         r.row_time /= F, r.rows_apart *= F, r.departure *= F, r.departure_between_views *= F, r.from_anchor *= F;
     }
     for (PairReport& r : told.pairs) {
@@ -1724,6 +1725,10 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     for (std::size_t k = 0; k < acq.scans.size(); ++k) {
         const ScanReport& r = told.scans[k];
         const ScanParameters& p = solution.parameters.scans[k];
+        if (r.turn_patches)
+            say(log, fmt("  %sscan %zu, %zu full-turn patches: %+.3f us per stored row (model %+.3f), timing mismatch %.3f frames, median absolute residual %.3f frames",
+                         r.turn_timing_mismatch_frames >= 0.1 ? "warning: check row timing, " : "", k, r.turn_patches, r.turn_row_time * acq.period_s * 1e6,
+                         row_time * 1e6, r.turn_timing_mismatch_frames, r.turn_median_abs_frames));
         if (r.stretch >= 0) {
             say(log, fmt("  scan %zu (%s): %zu opposite views of %s leave, once | twice per turn: rows %.3f | %.3f, columns %.3f | %.3f px, frames %.3f | %.3f about %+.3f", k, acq.scans[k].name.c_str(), r.n,
                          acq.scans[k].stretches[static_cast<std::size_t>(r.stretch)].name.c_str(), polar(r.once[1]), polar(r.twice[1]), polar(r.once[2]), polar(r.twice[2]), polar(r.once[0]), polar(r.twice[0]),

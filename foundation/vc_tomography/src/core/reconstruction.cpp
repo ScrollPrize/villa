@@ -532,8 +532,6 @@ struct Reconstruction::Impl {
         cfg.fan_per_column = beam_divergence();
         rec = std::make_shared<SliceReconstructor>(std::move(data), cfg);
         std::tie(lo, hi) = rec->doable();
-        if (rec->angle_interp() == "views" && exposure_arc() != 0)
-            say(options.log, "note: exposure_arc is disabled with angle_interp=views (not deconvolved; angle_interp=nearest applies it)");
     }
 
     Json info_json() const { return Json::parse(rec->info_json()); }  // (doable: [lo, hi), as build() found them)
@@ -948,8 +946,6 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);
-    if (out.reconstructor->angle_interp() == "views" && cfg.exposure_arc != 0)
-        say(o.log, "note: exposure_arc is disabled with angle_interp=views (angle_interp=nearest applies it)");
     return out;
 }
 

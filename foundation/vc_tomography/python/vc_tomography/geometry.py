@@ -203,6 +203,7 @@ def residuals(acquisition_, parameters, comparisons):
 
 def report(acquisition_, parameters, comparisons):
     """What the parameters leave of each scan's opposite views, and what that says beyond a parameter: per scan
+    "full_turn" (timing and angular residuals from same-scan matches one turn apart, where available),
     "opposite_views" (what is left as a mean, once and twice per turn of the angle; the rows' timing their frames
     would give; whether the recorded height's departure from a straight line is the sample's motion: height_slope 1)
     and, for a scan elsewhere on the rotation stage than the anchor, the pitch its own views' height_once says the

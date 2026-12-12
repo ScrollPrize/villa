@@ -250,6 +250,13 @@ The initial fit shares the map, roll and stage harmonics. The final fit keeps th
 the primary's motion and roll from its own views. Only the primary enters the reconstruction. Repeat
 with the masters exchanged for the other scan. Inspect `shared_detector.undetermined`, the opposite
 and full-turn residuals, and the image-derived row time before transferring the calibration.
+The per-scan `full_turn` report estimates the signed row time from the median angular residual
+in frames divided by each patch's signed timing separation in rows, subtracted from the model time.
+It needs at least eight same-scan turn matches spanning at least 16 timing rows each on the calibration
+grid. For split readout the separation uses distances from the middle. A discrepancy of 0.1 frame or
+more at the median absolute separation logs a warning. The estimate is diagnostic and can include
+trajectory or matching errors. The calibration retains the selected timing.
+
 The Python equivalent is `geometry.calibrate_geometry([primary], share_detector_with=other)`.
 
 On partial mirrors, expose only detector files with verified complete byte coverage. A sparse placeholder

@@ -25,8 +25,8 @@
 //   row_time_us          for that step when no stretch holds a refill: the time of a stored row, microseconds (signed)
 //   sharpness_weighting  "auto" (default: the intensity calibration's blur field, none if nothing significant) |
 //                        "off" | "a11:a12:a21:a22:c1:c2"
-//   exposure_arc         0 (default) | "auto" (the scan's recorded fraction) | a fraction; disabled with
-//                        angle_interp=views
+//   exposure_arc         0 (default) | "auto" (the scan's recorded fraction) | a fraction
+//                        Measured views use nonperiodic differences at each slice's angular spacings.
 //   beam_divergence      true (default) | false. The geometry calibration states the beam's divergence where the
 //                        record gives the source's distance (its layout's fan). With it the exact backprojector
 //                        (fbp) follows the diverging rays in the slice (ReconConfig::fan_per_column): scans at

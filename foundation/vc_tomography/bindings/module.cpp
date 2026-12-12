@@ -471,7 +471,8 @@ HostOut minus_log_py(HostIn x, float clip_min, float clip_max, const std::string
     return out;
 }
 
-HostOut angular_fir_py(HostIn sino, const std::vector<float>& taps, std::optional<HostIn> support, const std::string& device) {
+HostOut angular_fir_py(HostIn sino, const std::vector<float>& taps, std::optional<HostIn> support, const std::string& device,
+                       const std::optional<std::vector<double>>& view_bins) {
     require(sino.ndim() == 2, "sino must be (n_proj, n_cols)");
     require(!taps.empty(), "taps: g[0..radius]");
     require(!support || (support->ndim() == 2 && support->size() == sino.size()), "support must have sino's shape");
@@ -481,7 +482,18 @@ HostOut angular_fir_py(HostIn sino, const std::vector<float>& taps, std::optiona
     const float* sup = support ? static_cast<const float*>(support->data()) : nullptr;
     const Device dev = parse_device(device);
     nb::gil_scoped_release nogil;
-    staged(dev, [&](const float* i, float* o, const float* su) { VC_TOMOGRAPHY_ON(dev, angular_fir, i, o, np, nc, taps.data(), radius, sup ? su : nullptr); },
+    std::vector<float> weights;
+    if (view_bins) {
+        if (view_bins->size() != static_cast<std::size_t>(np)) throw Error("view_bins must have one position per view");
+        weights = view_fir_weights(view_bins->data(), np, taps.data(), radius);
+    }
+    staged(dev, [&](const float* i, float* o, const float* su) {
+               if (view_bins) {
+                   VC_TOMOGRAPHY_ON(dev, view_angular_fir, i, o, np, nc, weights.data(), radius, sup ? su : nullptr);
+               } else {
+                   VC_TOMOGRAPHY_ON(dev, angular_fir, i, o, np, nc, taps.data(), radius, sup ? su : nullptr);
+               }
+           },
            to_device(in, sino.size()), from_device(data(out), sino.size()), to_device(sup, sup ? sino.size() : 0));
     return out;
 }
@@ -2021,9 +2033,9 @@ NB_MODULE(_core, m) {
                     "postfix"_a = "", "width"_a = 80, "unicode"_a = true, "the meter text");
     m.def("arc_deblur_taps", &arc_deblur_taps, "arc"_a, "radius"_a = 4,
           "Taps g[0..radius] of the inverse of an exposure arc of `arc` grid angles (1 / sinc(arc f), unit sum)");
-    m.def("angular_fir", &angular_fir_py, "sino"_a, "taps"_a, "support"_a = nb::none(), "device"_a = "cpu",
-          "Symmetric periodic FIR along the angle of a sinogram (n_proj, n_cols); with support, only where every tap "
-          "has support > 0");
+    m.def("angular_fir", &angular_fir_py, "sino"_a, "taps"_a, "support"_a = nb::none(), "device"_a = "cpu", "view_bins"_a = nb::none(),
+          "Periodic angular FIR. Supply view_bins (increasing unwrapped grid positions, NaN for missing) for a "
+          "nonperiodic unit-gain exposure filter. Every tap must have positive support.");
     m.def("rebalance_turns", &rebalance_turns_py, "R"_a, "W"_a, "turn"_a, "rot_center"_a, "device"_a = "cpu",
           "rebalance for a sinogram with one row per view over more than one turn (`turn` rows per turn): empty angles "
           "filled, samples without weight taken from the rows whole turns away, weights balanced over every recording "
