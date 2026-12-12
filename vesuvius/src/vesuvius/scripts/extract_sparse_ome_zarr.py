@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -280,8 +280,21 @@ def copy_sparse_chunks(
         logger.info(f"Level {level}: copying {len(tasks)} chunks")
 
         copied = 0
-        if num_workers > 1:
-            with ProcessPoolExecutor(max_workers=num_workers) as executor:
+        pool = ProcessPoolExecutor if num_workers > 1 else None
+        metadata = Path(dest_path) / str(level) / "zarr.json"
+        if pool is not None and metadata.is_file():
+            for codec in json.loads(metadata.read_text(encoding="utf-8"))["codecs"]:
+                if codec["name"] == "sharding_indexed":
+                    inner = codec["configuration"]["chunk_shape"]
+                    # Threads share the shard lock. Partial inner chunks are read before it.
+                    aligned = all(
+                        step >= extent or step % dest_chunk == 0
+                        for step, extent, dest_chunk in zip(chunk_size, level_shape, inner)
+                    )
+                    pool = ThreadPoolExecutor if aligned else None
+                    break
+        if pool is not None:
+            with pool(max_workers=num_workers) as executor:
                 futures = {executor.submit(copy_chunk_worker, task): task for task in tasks}
                 for future in tqdm(as_completed(futures), total=len(tasks), desc=f"Level {level}"):
                     _, success = future.result()
