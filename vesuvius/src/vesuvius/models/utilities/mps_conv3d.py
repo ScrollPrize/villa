@@ -14,16 +14,25 @@ The modules keep their class hierarchy (``isinstance(m, nn.Conv3d)`` still holds
 objects, so an optimizer built before the swap keeps working) and their ``state_dict`` keys, so checkpoints
 load and save unchanged. On any other device the swapped modules run PyTorch's own kernels. Set
 ``VESUVIUS_MPS_NATIVE_CONV3D=1`` to skip the swap.
+
+Which ``Conv3d`` form is faster depends on the macOS version: MPS's native 3-D convolution comes from MPSGraph, which
+ships with the OS, and on macOS 26 it beats the 2-D form on many layers. So in inference (gradients off, not
+compiled) each swapped ``Conv3d`` times both forms once for every new input shape and dtype and keeps the faster one
+for that shape. Training and compiled models always use the 2-D form. Set ``VESUVIUS_MPS_CONV3D_AUTOTUNE=0`` to
+always use the 2-D form.
 """
 from __future__ import annotations
 
 import os
+import time
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 ENV_KEEP_NATIVE = "VESUVIUS_MPS_NATIVE_CONV3D"
+ENV_AUTOTUNE = "VESUVIUS_MPS_CONV3D_AUTOTUNE"
+AUTOTUNE_MAX_SHAPES = 16  # per module; further new shapes use the 2-D form untimed
 
 
 STACK_LIMIT_BYTES = 256 * 2**20
@@ -124,13 +133,55 @@ def conv_transpose3d_by_blocks(conv: nn.ConvTranspose3d, x: torch.Tensor) -> tor
     return y.squeeze(0) if unbatched else y
 
 
+def _timed(fn, x: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """``fn(x)`` and its wall time with the MPS queue drained before and after; the minimum of two calls after a
+    warm-up call, which builds the kernel or graph."""
+    fn(x)
+    best = None
+    for _ in range(2):
+        torch.mps.synchronize()
+        t = time.perf_counter()
+        y = fn(x)
+        torch.mps.synchronize()
+        dt = time.perf_counter() - t
+        best = dt if best is None else min(best, dt)
+    return y, best
+
+
+def _autotune(conv: nn.Conv3d, x: torch.Tensor) -> tuple[str, torch.Tensor]:
+    """Time the 2-D form and MPS's native ``Conv3d`` on ``x``; return the faster one's name and its output."""
+    y2d, t2d = _timed(lambda t: conv3d_as_conv2d(conv, t), x)
+    try:
+        ynat, tnat = _timed(lambda t: nn.Conv3d.forward(conv, t), x)
+    except RuntimeError:  # e.g. MPS out of memory: the 2-D form ran, so keep it
+        torch.mps.empty_cache()
+        return "2d", y2d
+    return ("native", ynat) if tnat < t2d else ("2d", y2d)
+
+
 class MPSConv3d(nn.Conv3d):
-    """``nn.Conv3d`` that runs :func:`conv3d_as_conv2d` on MPS and PyTorch's kernel elsewhere."""
+    """``nn.Conv3d`` that runs :func:`conv3d_as_conv2d` on MPS and PyTorch's kernel elsewhere.
+
+    In inference on MPS it times both forms on the first call with each new input shape and dtype and keeps the
+    faster (see the module docstring).
+    """
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type != "mps":
             return super().forward(x)
-        return conv3d_as_conv2d(self, x)
+        if torch.is_grad_enabled() or torch.compiler.is_compiling() or os.environ.get(ENV_AUTOTUNE) == "0":
+            return conv3d_as_conv2d(self, x)
+        amp = torch.get_autocast_dtype("mps") if torch.is_autocast_enabled("mps") else None
+        key = (tuple(x.shape), x.dtype, amp)
+        choices = self.__dict__.setdefault("_mps_conv3d_choice", {})
+        choice = choices.get(key)
+        if choice is None:
+            if len(choices) >= AUTOTUNE_MAX_SHAPES:
+                return conv3d_as_conv2d(self, x)
+            choice, y = _autotune(self, x)
+            choices[key] = choice
+            return y
+        return super().forward(x) if choice == "native" else conv3d_as_conv2d(self, x)
 
 
 class MPSConvTranspose3d(nn.ConvTranspose3d):
