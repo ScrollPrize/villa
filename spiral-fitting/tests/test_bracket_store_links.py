@@ -15,6 +15,7 @@ vertical only reaches the bracket with its tail, beyond its last control point
 import hashlib
 import json
 import os
+import shutil
 import sys
 
 import numpy as np
@@ -624,7 +625,82 @@ def test_old_link_recognition_refuses_what_it_cannot_prove(dataset):
         db.set_approval(by_vertical[V1], 'approved')
         db.set_approval(by_vertical[V1], 'pending')
     report = _run(dataset, path, remove_legacy=True, legacy_report=legacy, legacy_author='test', legacy_through=later)
-    assert report['legacy_found'] == 0 and any('was not left as test imported it' in a['why'] for a in report['legacy_ambiguous'])
+    assert report['legacy_found'] == 0 and any('after the import' in a['why'] for a in report['legacy_ambiguous'])
+    # Not even when the importer itself made the change within the import.
+    report = _run(dataset, path, remove_legacy=True, legacy_report=legacy, legacy_author='test', legacy_through=_state(path)[3])
+    assert report['legacy_found'] == 0 and any(
+        'was not left as test imported it' in a['why'] and 'was not the link as it is now' in a['why']
+        for a in report['legacy_ambiguous'])
+
+
+def _put_back(path, uuid, *, remover='test', times=1):
+    """Remove a link and add it again under its UUID, as an import that
+    replays a store state by state does."""
+    for _ in range(times):
+        with ObjectStore.open(path, read_only=True) as db:
+            edge = next(e for e in db.select_edges(edge_kind='fiber_branch') if e['uuid'] == uuid)
+        with ObjectStore.open(path, author=remover) as db:
+            db.remove_edge(uuid)
+        with ObjectStore.open(path, author='test') as db:
+            assert db.add_edge({k: edge[k] for k in ('uuid', 'kind', 'a', 'b', 'a_anchor', 'b_anchor', 'meta')}) == uuid
+
+
+def test_an_old_link_the_import_removed_and_put_back_is_recognised_by_its_whole_history(dataset):
+    path, legacy = _legacy_store(dataset)
+    first, second = sorted(_state(path)[1])
+    _put_back(path, first, times=3)
+    _put_back(path, second, times=2)
+    _, edges, _, through = _state(path)
+    assert edges[first]['version'] == 7 and edges[second]['version'] == 5
+    run = lambda **kwargs: _run(dataset, path, remove_legacy=True, legacy_report=legacy, legacy_author='test', **kwargs)
+    report = run(legacy_through=through)
+    assert report['legacy_found'] == 2 and not report['legacy_ambiguous']
+    # Every version has to be the import's: one written after it is not.
+    report = run(legacy_through=through - 1)
+    assert report['legacy_found'] == 1 and ['after the import' in a['why'] for a in report['legacy_ambiguous']] == [True]
+    # Nor is a link somebody else once removed, though the importer wrote it last ...
+    _put_back(path, second, remover='person')
+    _, edges, _, through = _state(path)
+    assert edges[second]['created_by'] == 'test' and edges[second]['version'] == 7
+    report = run(legacy_through=through)
+    assert report['legacy_found'] == 1
+    assert [(a['links'], 'version 6 by person' in a['why']) for a in report['legacy_ambiguous']] == [([second], True)]
+    # Nor one whose metadata once differed, even by false against 0.
+    with ObjectStore.open(path, author='test') as db:
+        db.set_meta(first, 'adjacent', 0)
+        db.set_meta(first, 'adjacent', False)
+    _, edges, _, through = _state(path)
+    assert edges[first]['meta'] == bsl.LEGACY_META and edges[first]['version'] == 9
+    report = run(legacy_through=through)
+    assert report['legacy_found'] == 0
+    assert sorted((a['links'], 'version 8 was not the link as it is now' in a['why'] or 'version 6 by person' in a['why'])
+                  for a in report['legacy_ambiguous']) == sorted([([first], True), ([second], True)])
+    with ObjectStore.open(path, author='test') as db:
+        db.set_meta(second, 'adjacent', 0)
+    assert 'metadata' in next(a['why'] for a in run(legacy_through=_state(path)[3])['legacy_ambiguous'] if a['links'] == [second])
+    # A link that is all the import's is still removed.
+    first = _state(path)[1][first]
+    with ObjectStore.open(path, author='test') as db:
+        db.remove_edge(first['uuid'])
+        db.add_edge({k: first[k] for k in ('kind', 'a', 'b', 'a_anchor', 'b_anchor', 'meta')})
+    first, through = next(u for u in _state(path)[1] if u != second), _state(path)[3]
+    report = run(legacy_through=through, apply=True)
+    assert report['removed'] == 1 and sorted(_state(path)[1]) == [second]
+
+
+def test_an_old_link_with_several_versions_is_left_alone_without_history(dataset):
+    path, legacy = _legacy_store(dataset)
+    plain = str(dataset / 'plain.vcobj')
+    shutil.copy(path, plain)
+    first, second = sorted(_state(plain)[1])
+    vc_object_store.remove_history_and_disable(plain)
+    report = _run(dataset, plain, remove_legacy=True, legacy_report=legacy, legacy_author='test', legacy_through=THROUGH)
+    assert report['legacy_found'] == 2
+    _put_back(plain, first)
+    through = _state(plain)[3]
+    report = _run(dataset, plain, remove_legacy=True, legacy_report=legacy, legacy_author='test', legacy_through=through)
+    assert report['legacy_found'] == 1
+    assert [(a['links'], 'does not hold all' in a['why']) for a in report['legacy_ambiguous']] == [([first], True)]
 
 
 def test_expect_stops_before_writing_when_the_plan_differs(dataset):

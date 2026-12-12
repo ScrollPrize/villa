@@ -1736,6 +1736,13 @@ NB_MODULE(_native, m)
             }));
         }, nb::arg("store_uuid"), nb::arg("generation"), nb::arg("object_uuid"), nb::arg("version"),
            "Exact numbered reference; None when not published in that generation.")
+        .def("relationship_at_version", [](PyObjectStore& self, const std::string& store, const std::string& generation,
+                                           const std::string& relationship, int64_t version) {
+            return toPy(self.withRead<true>([&](vo::ObjectStore& db, vo::ReadTxn& txn) {
+                return db.relationshipAtVersion(txn, {store, generation, relationship, version});
+            }));
+        }, nb::arg("store_uuid"), nb::arg("generation"), nb::arg("relationship_uuid"), nb::arg("version"),
+           "A relationship as one of its numbered versions recorded it; None for a version that removed it or is not recorded.")
         .def("changes_since", [](PyObjectStore& self, const nb::dict& cursor, int64_t maxChanges) {
             const vo::FeedCursor c{nb::cast<std::string>(cursor["store"]), nb::cast<std::string>(cursor["generation"]),
                                    nb::cast<int64_t>(cursor["sequence"]),

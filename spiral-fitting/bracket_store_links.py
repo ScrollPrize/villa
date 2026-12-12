@@ -38,9 +38,11 @@ made them:
         --remove-legacy --legacy-report OLD.json --legacy-author IMPORTER --legacy-through COMMIT \
         [--hosted SNAPSHOT.vcobj] --manifest M.json [--apply]
 
-and ``--expect M.json`` then makes a later ``--apply`` stop before writing
-unless it would re-make exactly those links on the fibers that have not
-changed since.
+A link the import removed and added again under its UUID is recognised when
+the store's history shows that IMPORTER wrote every version of it by COMMIT,
+each time the same link. ``--expect M.json`` then makes a later ``--apply``
+stop before writing unless it would re-make exactly those links on the fibers
+that have not changed since.
 """
 
 from __future__ import annotations
@@ -519,13 +521,71 @@ def span_digest(item: StoreFiber) -> str:
     return h.hexdigest()
 
 
-def legacy_links(fibers, links: Links, report: dict, author: str, through: int, hosted_uuids=frozenset()):
+def same_json(a, b) -> bool:
+    """Equal as JSON values: unlike ``==``, false is not 0 and 1 is not 1.0."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+class LinkHistory:
+    """Who wrote each version of the store's links, from its change feed."""
+
+    # What a version of a link says, apart from who wrote it and when.
+    CONTENT = ('kind', 'a', 'b', 'a_anchor', 'b_anchor', 'meta', 'tags', 'approval_state')
+
+    def __init__(self, store, uuids):
+        self.store, self.uuids, self.status, self.versions = store, frozenset(uuids), store.status(), None
+
+    def read(self):
+        """{link uuid: [(version, commit, author, removed)]} for ``uuids``."""
+        versions = defaultdict(list)
+        cursor = {'store': self.status['store'], 'generation': self.status['generation'],
+                  'sequence': self.status['feed_start']}
+        while self.status['history_enabled']:
+            page = self.store.changes_since(cursor, 1 << 16)
+            if not page['cursor_valid']:
+                raise BracketStoreError('the store changed while its history was read')
+            for commit in page['commits']:
+                for change in commit['changes']:
+                    if change['kind'] == 'relationship' and change['uuid'] in self.uuids:
+                        versions[change['uuid']].append(
+                            (change['version'], commit['sequence'], commit['author'], change['deleted']))
+            if not page['more']:
+                break
+            cursor = page['next']
+        return versions
+
+    def changed(self, edge: dict, author: str, through: int):
+        """None when the history holds every version of the link, each written
+        by ``author`` no later than commit ``through``, and each either removes
+        the link or holds it exactly as it is now; otherwise what is not so."""
+        if self.versions is None:
+            self.versions = self.read()
+        versions = sorted(self.versions.get(edge['uuid'], []))
+        if [v[0] for v in versions] != list(range(1, edge['version'] + 1)):
+            return f"the store's history does not hold all {edge['version']} versions of the link"
+        for version, commit, who, removed in versions:
+            if who != author or commit > through:
+                return f'version {version} by {who} at commit {commit}'
+            if removed:
+                continue
+            revision = self.store.relationship_at_version(self.status['store'], self.status['generation'], edge['uuid'], version)
+            if revision is None:
+                return f"the store's history does not hold version {version} of the link"
+            if any(not same_json(revision['record'].get(k), edge.get(k)) for k in self.CONTENT):
+                return f'version {version} was not the link as it is now'
+        return None
+
+
+def legacy_links(fibers, links: Links, report: dict, author: str, through: int, hosted_uuids=frozenset(), history=None):
     """(found, ambiguous, absent) against the report of the run that made the
     old bracket links. ``found`` pairs each reported link with its stored
     link: the pair's only ordinary link, pending, never changed since the
     import by ``author`` created it no later than commit ``through`` (the end
     of that import), with the import's metadata and anchors on the reported
-    line points. Nothing stored says a link came from the bracket run, so a
+    line points. An import that removed the link and put it back under the
+    same UUID left several versions of it: ``history`` (a LinkHistory) must
+    then show that the import wrote every one, and each time the same link.
+    Nothing stored says a link came from the bracket run, so a
     link is taken for one only when every one of these holds. ``ambiguous`` lists reported pairs whose stored
     links are not provably that; ``absent`` those with a missing fiber or no
     link."""
@@ -554,12 +614,15 @@ def legacy_links(fibers, links: Links, report: dict, author: str, through: int, 
                 'horizontal_line_index': first_line_index(fibers[link.horizontal].line, link.horizontal_line_index)})
             if edge['approval_state'] != 'pending':
                 why = f"the link is {edge['approval_state']}"
-            elif edge.get('meta') != LEGACY_META:
+            elif not same_json(edge.get('meta'), LEGACY_META):
                 why = 'the link does not have the import\'s metadata'
-            elif edge['created_by'] != author or edge['version'] != 1:
+            elif edge['created_by'] != author:
                 why = f"the link was not left as {author} imported it (by {edge['created_by']}, version {edge['version']})"
             elif edge['commit_sequence'] > through:
                 why = f"the link was made at commit {edge['commit_sequence']}, after the import (through {through})"
+            elif edge['version'] != 1 and (changed := history.changed(edge, author, through) if history else
+                                           'no history to read its earlier versions from'):
+                why = f"the link was not left as {author} imported it (version {edge['version']}: {changed})"
             elif edge['uuid'] in hosted_uuids:
                 why = 'the hosted store has this link'
             elif not link_matches(edge, fibers, link):
@@ -675,7 +738,8 @@ def run(store_path, umbilicus_path, volume, *, apply=False, remove_legacy=False,
             with open(legacy_report, 'rt') as fp:
                 found, ambiguous, absent = legacy_links(
                     fibers, links, json.load(fp), legacy_author, int(legacy_through),
-                    hosted_link_uuids(hosted) if hosted else frozenset())
+                    hosted_link_uuids(hosted) if hosted else frozenset(),
+                    LinkHistory(store, (e['uuid'] for edges in links.ordinary.values() for e in edges if e['version'] != 1)))
             report.update(mode='remove-legacy', legacy_found=len(found), legacy_ambiguous=ambiguous,
                           legacy_absent=len(absent))
             log(f'old bracket links: {len(found)} recognised, {len(ambiguous)} ambiguous (left alone), '
