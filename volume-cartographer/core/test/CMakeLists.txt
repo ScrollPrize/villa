@@ -549,6 +549,18 @@ if(TARGET vc_render_tifxyz)
         ENVIRONMENT "VC_RENDER_TIFXYZ_BIN=$<TARGET_FILE:vc_render_tifxyz>")
 endif()
 
+# resume_freeze_old on a synthetic sheet: offline, Python standard library only.
+if(TARGET vc_grow_seg_from_seed)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    vc_register_test_target(vc_grow_seg_from_seed)
+    add_test(NAME test_grow_seg_freeze_old
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_grow_seg_freeze_old.py"
+            $<TARGET_FILE:vc_grow_seg_from_seed>)
+    set_tests_properties(test_grow_seg_freeze_old PROPERTIES TIMEOUT 300)
+    vc_register_ctest(test_grow_seg_freeze_old vc_grow_seg_from_seed)
+endif()
+
 vc_add_test(NAME test_fiber_side_strip_intersections LIBS doctest::doctest vc_fiber_tracer)
 
 vc_add_test(NAME test_remote_url)
