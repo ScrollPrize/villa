@@ -28,8 +28,8 @@
 //   sections   {turn: the most of a turn a section spans (0.75), width: at most this arc beyond what it reaches back
 //              over (unlimited), fixed (500), buffer (750) voxels of arc, both at most `reach_turn` (0.15) of a turn,
 //              windings (2.5), map_limit (0.5: sections only where the map's median error per turn is at most this,
-//              windings, and whose inner radius is beyond the first stage's band and a cell: its band stays off the
-//              centre), margin (300): voxels of the field box around the samples and the surface, count: at
+//              windings; the unwrap starts at the first such turn whose radius is beyond the first stage's band and a
+//              cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface, count: at
 //              most this many sections (0: all)}
 //   weights    {width (3), window (192)}: the fibers' weights (WindingMapOptions fiberWidth, fiberWindow)
 //   field      as vc_winding_surface's (WindingOptionsJson.hpp), and v_clearance (0.1), v_weight (1), v_offset_weight (1)
@@ -313,6 +313,13 @@ int run(const Json& cfg)
             if (t < 0 || t >= int64_t(mapError.size()) || !(mapError[std::size_t(t)] <= mapLimit)) return false;
         return true;
     };
+    // The innermost turns are left out: the unwrap starts at the first turn whose first stage's band (and a cell) stays
+    // off the centre and at which the map fits (later turns the map does not fit are skipped section by section).
+    double firstTurn = (std::max(band.cells * coarseStep, band.firstBand) + coarseStep) / map.pitch;
+    while (firstTurn < double(mapError.size()) && !mapFits(firstTurn, firstTurn)) firstTurn = std::floor(firstTurn) + 1;
+    if (firstTurn >= double(mapError.size())) throw std::runtime_error("the map fits no turn");
+    report["first_turn"] = firstTurn;
+    tell("first turn " + std::to_string(firstTurn));
 
     // The spiral, from the inside out, and flattened.
     double coilLow, coilHigh;
@@ -327,6 +334,8 @@ int run(const Json& cfg)
         std::sort(trusted.begin(), trusted.end());
         coilLow = std::floor(trusted[trusted.size() / 10000]); coilHigh = std::ceil(trusted[trusted.size() - 1 - trusted.size() / 10000]);
     }
+    coilLow = std::max(coilLow, firstTurn);
+    if (!(coilHigh > coilLow)) throw std::runtime_error("the turns lie inside the first turn " + std::to_string(firstTurn));
     // The spiral's rows and columns, so that they lie about the coarse step apart in the volume (the map is not
     // isometric): a probe spiral at the coarse step in canonical space gives the volume's spacing of its columns (the
     // median over its rows) and of its rows (over its columns); the grid takes their cumulative lengths. Odd counts of
@@ -494,9 +503,9 @@ int run(const Json& cfg)
         const int64_t coarseRows = start.rows;
         // The samples: the points of the windings around the section's sheet, at the phases it spans.
         const double low = coilAt(from), high = coilAt(to), centre = .5 * (low + high), half = .5 * (high - low) + margin / turnArc(centre);
-        if (!mapFits(low, high) || map.pitch * low < std::max(band.cells * coarseStep, band.firstBand) + coarseStep) {
+        if (!mapFits(low, high)) {
             tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " (turns " + std::to_string(low) + "-" +
-                 std::to_string(high) + "): the map is off by more than " + std::to_string(mapLimit) + " windings there or the first band reaches the centre: left unplaced");
+                 std::to_string(high) + "): the map is off by more than " + std::to_string(mapLimit) + " windings there: left unplaced");
             sections.push_back({{"section", section}, {"columns", {from, to}}, {"turns", {low, high}}, {"skipped", "map"}});
             doneEnd = to + 1;
             continue;
@@ -578,12 +587,10 @@ int run(const Json& cfg)
         for (int a = 0; a < 3; ++a) { boxLow[a] -= margin; boxHigh[a] += margin; }
         // The first stage starts as the map: its spiral coordinate less the section's at that phase, in windings, on
         // nodes half the first stage's step apart (the solve's nodes lie between them) near the start, where the map has
-        // the point, outside its hollow core, out to `reach` windings.
+        // the point, outside its hollow core.
         vc::geometry::WindingField initial;
         {
             const double cell = coarseStep / 2;
-            // As far as two and a half cells of the coarsest level (else it has no whole cells), and at least four windings.
-            const double reach = windings + std::max(4., 2.5 * coarseStep * double(1 << (band.levels - 1)) / map.pitch);
             for (int a = 0; a < 3; ++a) {
                 initial.origin[a] = std::floor(boxLow[a] / cell) * cell - 2 * cell;
                 initial.shape[a] = int64_t(std::ceil((boxHigh[a] - initial.origin[a]) / cell)) + 3;
@@ -613,10 +620,9 @@ int run(const Json& cfg)
                 if (!map.canonical(x, q) || map.hollow(x, q)) return;
                 double d = map.phase(q) - centrePhase;
                 d -= std::round(d);
-                // Not around to the far side, where d jumps by a turn (near the centre the band would reach it).
+                // Not around to the far side, where d jumps by a turn (and past the centre).
                 if (std::abs(d) > std::min(.45, half + .15)) return;
-                // Only near the windings of the section: far inward the spiral coordinate has its least at the scroll's centre.
-                if (const double value = map.coil(q) - (centre + d); std::abs(value) <= reach) at[m] = value;
+                at[m] = map.coil(q) - (centre + d);
             });
             initial.block.assign(std::size_t(initial.blocks[0] * initial.blocks[1] * initial.blocks[2]), -1);
             for (int64_t m = 0; m < places; ++m) {
