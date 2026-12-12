@@ -13,7 +13,8 @@
 //   (soft / floor) of the floor, so windings may come close;
 // - the curvature of every component (the winding field's), and a weak pull toward the start, so that what the
 //   points leave free (the canonical height) stays as it starts.
-// The rows and the barrier are per cell, 24 x 24 matrices set up at every step; the rest is applied per entry.
+// The rows and the barrier are per cell, 24 x 24 blocks set up at every step, never stored dense in full
+// (MapBlocks); the rest is applied per entry.
 #include "geometry/WindingFieldKernels.hpp"
 #include "vc_object_store/geometry/WindingPhase.hpp"
 
@@ -214,60 +215,166 @@ struct MapChunkSum {
         partial[e] = total;
     }
 };
-// Per cell and packed entry: the sum over the cell's chunks.
+// Per cell with more than one chunk and packed entry: the sum over its chunks, into its first chunk's (so that the
+// first chunk's sums are the cell's packed system).
 struct MapCellSum {
-    const Index* cellChunk; const double* partial; double* packed;
+    const Index* cellChunk; double* partial;
     VC_WINDING_FIELD_FN void operator()(int64_t e) const {
         const int64_t c = e / mapPacked, s = e % mapPacked;
+        const Index first = cellChunk[c];
+        if (cellChunk[c + 1] - first < 2) return;
         double total = 0;
-        for (Index chunk = cellChunk[c]; chunk < cellChunk[c + 1]; ++chunk) total += partial[int64_t(chunk) * mapPacked + s];
-        packed[e] = total;
+        for (Index chunk = first; chunk < cellChunk[c + 1]; ++chunk) total += partial[int64_t(chunk) * mapPacked + s];
+        partial[int64_t(first) * mapPacked + s] = total;
     }
 };
-// Per cell: its 24 x 24 matrix and right-hand side (the matrix times x minus it is the energy's gradient), the rows
-// unpacked and the barrier linearised at x.
-struct MapCellAssemble {
-    MapCells cells; const double* x; const double* packed; double* matrix; double* right;
+// Where entry (a, k), (b, l) of a cell's block is in its packed system (symmetric in a, b and in k, l).
+VC_WINDING_FIELD_FN int packedIndex(int a, int b, int k, int l)
+{
+    if (a > b) { const int t = a; a = b; b = t; }
+    if (k > l) { const int t = k; k = l; l = t; }
+    const int ab = a == 0 ? b : a == 1 ? 2 + b : 5;
+    return ab * 36 + k * corners - k * (k - 1) / 2 + (l - k);
+}
+// The cells' blocks of a rung, never stored dense in full: the rows' part packed (rowWeight times the packed
+// system of the cell's rows: per cell with rows its place in `packed` (rowedOf), else -1), plus, for the few cells
+// where the barrier acts or an entry has local damping, a pooled dense block (per cell its place in `pool`, slot,
+// else -1): its 24 x 24 matrix and 24 right-hand side values.
+constexpr int mapPairs = 6 * 36;
+constexpr int mapBlock = mapEntries * mapEntries + mapEntries;
+struct MapBlocks {
+    const Index* cellNode; const Index* rowedOf; const double* packed; double rowWeight; const Index* slot; const double* pool;
+    VC_WINDING_FIELD_FN double rows(int64_t c, int i, int j) const {
+        const Index r = rowedOf[c];
+        return r < 0 ? 0. : rowWeight * packed[int64_t(r) * mapPacked + packedIndex(i / corners, j / corners, i % corners, j % corners)];
+    }
+    VC_WINDING_FIELD_FN double entry(int64_t c, int i, int j) const {
+        const Index s = slot[c];
+        return rows(c, i, j) + (s < 0 ? 0. : pool[int64_t(s) * mapBlock + i * mapEntries + j]);
+    }
+    VC_WINDING_FIELD_FN double right(int64_t c, int i) const {
+        const Index r = rowedOf[c], s = slot[c];
+        return (r < 0 ? 0. : rowWeight * packed[int64_t(r) * mapPacked + mapPairs + i]) +
+               (s < 0 ? 0. : pool[int64_t(s) * mapBlock + mapEntries * mapEntries + i]);
+    }
+};
+// Per cell: its block times `in` at its corners, into value (cells x 24; zero for a cell with neither part).
+struct MapCellsForward {
+    MapBlocks blocks; const double* in; double* value;
     VC_WINDING_FIELD_FN void operator()(int64_t c) const {
-        double* m = matrix + c * mapEntries * mapEntries;
-        double* b = right + c * mapEntries;
-        const double* p = packed + c * mapPacked;
-        for (int s = 0; s < mapPacked; ++s) {
-            int a, bb, k, l;
-            packedEntry(s, a, bb, k, l);
-            const double value = cells.rowWeight * p[s];
-            if (bb < 0) { b[a * corners + k] = value; continue; }
-            m[(a * corners + k) * mapEntries + bb * corners + l] = value;
-            m[(bb * corners + l) * mapEntries + a * corners + k] = value;
-            m[(a * corners + l) * mapEntries + bb * corners + k] = value;
-            m[(bb * corners + k) * mapEntries + a * corners + l] = value;
+        double* out = value + c * mapEntries;
+        const Index r = blocks.rowedOf[c], s = blocks.slot[c];
+        for (int i = 0; i < mapEntries; ++i) out[i] = 0;
+        if (r < 0 && s < 0) return;
+        double at[mapEntries];
+        for (int i = 0; i < mapEntries; ++i) at[i] = in[blocks.cellNode[c * mapEntries + i]];
+        if (r >= 0) {
+            const double* p = blocks.packed + int64_t(r) * mapPacked;
+            for (int a = 0; a < 3; ++a)
+                for (int k = 0; k < corners; ++k) {
+                    double total = 0;
+                    for (int b = 0; b < 3; ++b)
+                        for (int l = 0; l < corners; ++l) total += p[packedIndex(a, b, k, l)] * at[b * corners + l];
+                    out[a * corners + k] = blocks.rowWeight * total;
+                }
         }
-        double v[mapEntries], bound[mapChecks], gradient[mapChecks * mapEntries];
-        cells.load(x, c, v);
-        if (!cells.open(c)) cellBounds(v, cells.cell, bound, gradient);
-        for (int k = 0; k < (cells.open(c) ? 0 : mapChecks); ++k) {
-            double value, slope, curve;
-            detBarrier(bound[k], cells.floor, cells.soft, value, slope, curve);
-            if (!(curve > 0)) continue;
-            const double* row = gradient + k * mapEntries;
-            double now = 0;
-            for (int i = 0; i < mapEntries; ++i) now += row[i] * v[i];
-            const double weight = cells.barrierWeight * curve, want = now - slope / curve;
+        if (s >= 0) {
+            const double* m = blocks.pool + int64_t(s) * mapBlock;
             for (int i = 0; i < mapEntries; ++i) {
-                b[i] += weight * row[i] * want;
-                for (int j = 0; j < mapEntries; ++j) m[i * mapEntries + j] += weight * row[i] * row[j];
+                double total = 0;
+                for (int j = 0; j < mapEntries; ++j) total += m[i * mapEntries + j] * at[j];
+                out[i] += total;
             }
         }
-        // The local trust region: the cell's diagonal times 1 + the entry's damping, in the block, so that the
-        // coarser rungs (its projections) carry it too. (The right-hand side keeps the gradient: the damping's
-        // part of the block times x goes to it as well.)
+    }
+};
+// Per touched entry: its cells' diagonal and right-hand side added (as TouchedSetup).
+struct MapTouchedSetup {
+    MapBlocks blocks; const Index* solved; const Index* touchedNode; const Index* touchedStart; const Index* entrySlot;
+    double* b; double* diagonal;
+    VC_WINDING_FIELD_FN void operator()(int64_t t) const {
+        if (!solved[touchedNode[t]]) return;
+        double total = 0, square = 0;
+        for (Index e = touchedStart[t]; e < touchedStart[t + 1]; ++e) {
+            const int64_t c = entrySlot[e] / mapEntries;
+            const int i = int(entrySlot[e] % mapEntries);
+            total += blocks.right(c, i); square += blocks.entry(c, i, i);
+        }
+        b[touchedNode[t]] += total; diagonal[touchedNode[t]] += square;
+    }
+};
+// Per cell (of `list`, else all): whether it needs a pooled block: the barrier acts on it (a determinant bound
+// below soft) or one of its entries has local damping.
+struct MapPoolNeed {
+    MapCells cells; const double* x; const Index* list; Index* need;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const int64_t c = list ? list[i] : i;
+        Index wanted = 0;
+        if (cells.local) for (int k = 0; k < mapEntries; ++k) if (cells.local[cells.cellNode[c * mapEntries + k]] > 0) wanted = 1;
+        if (!wanted && !cells.open(c)) {
+            double v[mapEntries], bound[mapChecks];
+            cells.load(x, c, v);
+            cellBounds(v, cells.cell, bound, nullptr);
+            for (int k = 0; k < mapChecks; ++k) if (bound[k] < cells.soft) wanted = 1;
+        }
+        need[i] = wanted;
+    }
+};
+// Per pooled cell: its block, the barrier linearised at x and the local trust region (the right-hand side such
+// that the cell's whole block times x minus its whole right-hand side is the energy's gradient).
+struct MapPoolFill {
+    MapCells cells; const double* x; MapBlocks blocks; const Index* poolCells; double* pool;
+    VC_WINDING_FIELD_FN void operator()(int64_t q) const {
+        const int64_t c = poolCells[q];
+        double* m = pool + q * mapBlock;
+        double* b = m + mapEntries * mapEntries;
+        for (int i = 0; i < mapBlock; ++i) m[i] = 0;
+        double v[mapEntries];
+        cells.load(x, c, v);
+        if (!cells.open(c)) {
+            double bound[mapChecks], gradient[mapChecks * mapEntries];
+            cellBounds(v, cells.cell, bound, gradient);
+            for (int k = 0; k < mapChecks; ++k) {
+                double value, slope, curve;
+                detBarrier(bound[k], cells.floor, cells.soft, value, slope, curve);
+                if (!(curve > 0)) continue;
+                const double* row = gradient + k * mapEntries;
+                double now = 0;
+                for (int i = 0; i < mapEntries; ++i) now += row[i] * v[i];
+                const double weight = cells.barrierWeight * curve, want = now - slope / curve;
+                for (int i = 0; i < mapEntries; ++i) {
+                    b[i] += weight * row[i] * want;
+                    for (int j = 0; j < mapEntries; ++j) m[i * mapEntries + j] += weight * row[i] * row[j];
+                }
+            }
+        }
+        // The local trust region: the cell's diagonal (rows and barrier) times 1 + the entry's damping, in the block,
+        // so that the coarser rungs (its projections) carry it too. (The right-hand side keeps the gradient: the
+        // damping's part of the block times x goes to it as well.)
         if (cells.local)
             for (int i = 0; i < mapEntries; ++i) {
-                const double extra = cells.local[cells.cellNode[c * mapEntries + i]] * m[i * mapEntries + i];
+                const double extra = cells.local[cells.cellNode[c * mapEntries + i]] * (m[i * mapEntries + i] + blocks.rows(c, i, i));
                 m[i * mapEntries + i] += extra;
                 b[i] += extra * v[i];
             }
     }
+};
+// Index helpers: a mark as a count; out[list[i]] = i; list[i] = from[list[i]]; out = value.
+struct MapCount {
+    const Index* mark;
+    VC_WINDING_FIELD_FN double operator()(int64_t i) const { return double(mark[i]); }
+};
+struct MapPlaceOf {
+    const Index* list; Index* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[list[i]] = Index(i); }
+};
+struct MapThrough {
+    const Index* from; Index* list;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { list[i] = from[list[i]]; }
+};
+struct MapIndexFill {
+    Index* out; Index value;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[i] = value; }
 };
 // A cell's barrier energy at x; infinite where a determinant is at or below the floor.
 struct MapCellBarrier {
@@ -371,6 +478,18 @@ struct MapLocalRaise {
         }
     }
 };
+// Per coarser cell: whether one of the finer cells inside it (`children`) has an index (rowedOf, slot) >= 0.
+struct MapChildMark {
+    const Index* children; const Index* fineIndex; Index* mark;
+    VC_WINDING_FIELD_FN void operator()(int64_t c) const {
+        Index any = 0;
+        for (int child = 0; child < corners; ++child) {
+            const Index f = children[c * corners + child];
+            if (f >= 0 && fineIndex[f] >= 0) any = 1;
+        }
+        mark[c] = any;
+    }
+};
 // Their diagonal, and the anchor's right-hand side.
 struct MapDiagonal {
     Net near; Bending bend; int64_t slots; double anchor; const double* start; double* diagonal; double* b;
@@ -419,7 +538,15 @@ template<class B> struct MapRung {
     std::unique_ptr<LevelState<B>> state;
     Array<Index> mark, list, cellNode, touchedNode, touchedStart, entrySlot;
     Array<Index> children;  // the coarser rung's cells x 8: its cells inside them (MapGalerkin)
-    Array<double> matrix, right, value, inverse, rhs, sol, applied, dir, mode, share, damping;
+    // Its cells' blocks (MapBlocks): the packed rows (on the level being solved its chunks' sums, rowedOf the cell's
+    // first chunk; below, projected, `rowed` cells in rowedList order), the pool (`pooled` cells, poolCells), and
+    // per cell a mark as scratch (need).
+    Array<Index> rowedOf, rowedList, slot, poolCells, need;
+    Array<double> packed, pool;
+    int64_t rowed = 0, pooled = 0;
+    double rowWeight = 0;
+    Array<double> value, inverse, rhs, sol, applied, dir, mode, share, damping;
+    MapBlocks blocks() const { return {cellNode.data(), rowedOf.data(), packed.data(), rowWeight, slot.data(), pool.data()}; }
     double lambda = 0;     // the trust region's damping: lambda times the diagonal (MapDamp)
     bool damped = false;   // whether it is applied
     double largest = 0, scale = 1, solvedScale = -1;
@@ -449,7 +576,7 @@ template<class B, class F> void eachTouched(B& backend, const MapRung<B>& rung, 
 template<class B> void applyRung(B& backend, MapRung<B>& rung, const double* in, double* to, bool)
 {
     backend.each(rung.free, rung.on(MapCurve{rung.near(), rung.bend, rung.slots, rung.anchor, in, to, rung.damped ? rung.damping.data() : nullptr}));
-    eachCell(backend, rung, CellsForward<double, mapEntries>{in, rung.cellNode.data(), rung.matrix.data(), rung.value.data()});
+    eachCell(backend, rung, MapCellsForward{rung.blocks(), in, rung.value.data()});
     eachTouched(backend, rung, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                          rung.value.data(), to});
 }
@@ -477,33 +604,65 @@ template<class B> void prolongRung(B& backend, MapRung<B>& rung, MapRung<B>& coa
                                                   coarse.slots, rung.share.data(), rung.sol.data(), rung.slots}));
 }
 // The coarser rung's cell blocks as the finer one's projected onto it (P^T A P, P the trilinear interpolation of the
-// coarse corners): entry (cell, i, j) of the coarse blocks from the up to 8 finer cells inside the cell (`children`,
-// cell x 8 by offset i | j << 1 | k << 2, -1 where none). The finer level's rows and barrier, on the coarser grid.
-struct MapGalerkin {
-    const Index* children; const double* fine; double* coarse;
-    VC_WINDING_FIELD_FN static double weight(int child, int fineCorner, int coarseCorner) {
-        double w = 1;
-        for (int a = 0; a < 3; ++a) {
-            const double u = .5 * double(((child >> a) & 1) + ((fineCorner >> a) & 1));
-            w *= (coarseCorner >> a) & 1 ? u : 1 - u;
-        }
-        return w;
+// coarse corners), from the up to 8 finer cells inside a cell (`children`, cell x 8 by offset i | j << 1 | k << 2, -1
+// where none). The finer level's rows and barrier, on the coarser grid. The rows' part stays packed: a point's
+// trilinear weights on the finer cell projected are its weights on the coarser one, so per component pair the
+// packed 8 x 8 block projects on its own (MapPackedProject). The pooled blocks project dense (MapGalerkin), entry
+// (pooled cell, i, j); the coarser rungs' right-hand sides are not used (zero).
+VC_WINDING_FIELD_FN double childWeight(int child, int fineCorner, int coarseCorner)
+{
+    double w = 1;
+    for (int a = 0; a < 3; ++a) {
+        const double u = .5 * double(((child >> a) & 1) + ((fineCorner >> a) & 1));
+        w *= (coarseCorner >> a) & 1 ? u : 1 - u;
     }
+    return w;
+}
+struct MapPackedProject {
+    const Index* children; const Index* fineRowed; const double* fine; const Index* rowedList; double* coarse;
     VC_WINDING_FIELD_FN void operator()(int64_t e) const {
-        const int64_t cell = e / (mapEntries * mapEntries);
-        const int i = int(e % (mapEntries * mapEntries)) / mapEntries, j = int(e % mapEntries);
+        const int64_t r = e / mapPacked, s = e % mapPacked, cell = rowedList[r];
+        double total = 0;
+        if (s < mapPairs) {
+            int a, b, k, l;
+            packedEntry(int(s), a, b, k, l);
+            for (int child = 0; child < corners; ++child) {
+                const Index f = children[cell * corners + child];
+                if (f < 0 || fineRowed[f] < 0) continue;
+                const double* p = fine + int64_t(fineRowed[f]) * mapPacked;
+                for (int fi = 0; fi < corners; ++fi) {
+                    const double wi = childWeight(child, fi, k);
+                    if (wi == 0) continue;
+                    double row = 0;
+                    for (int fj = 0; fj < corners; ++fj) {
+                        const double wj = childWeight(child, fj, l);
+                        if (wj != 0) row += p[packedIndex(a, b, fi, fj)] * wj;
+                    }
+                    total += wi * row;
+                }
+            }
+        }
+        coarse[e] = total;
+    }
+};
+struct MapGalerkin {
+    const Index* children; const Index* fineSlot; const double* fine; const Index* poolCells; double* coarse;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const {
+        const int64_t q = e / mapBlock, at = e % mapBlock, cell = poolCells[q];
+        if (at >= mapEntries * mapEntries) { coarse[e] = 0; return; }
+        const int i = int(at) / mapEntries, j = int(at) % mapEntries;
         const int a = i / corners, ci = i % corners, b = j / corners, cj = j % corners;
         double total = 0;
         for (int child = 0; child < corners; ++child) {
             const Index f = children[cell * corners + child];
-            if (f < 0) continue;
-            const double* m = fine + int64_t(f) * mapEntries * mapEntries;
+            if (f < 0 || fineSlot[f] < 0) continue;
+            const double* m = fine + int64_t(fineSlot[f]) * mapBlock;
             for (int fi = 0; fi < corners; ++fi) {
-                const double wi = weight(child, fi, ci);
+                const double wi = childWeight(child, fi, ci);
                 if (wi == 0) continue;
                 double row = 0;
                 for (int fj = 0; fj < corners; ++fj) {
-                    const double wj = weight(child, fj, cj);
+                    const double wj = childWeight(child, fj, cj);
                     if (wj != 0) row += m[(a * corners + fi) * mapEntries + b * corners + fj] * wj;
                 }
                 total += wi * row;
@@ -520,8 +679,8 @@ template<class B> void prepareMapRung(B& backend, MapRung<B>& rung, const double
 {
     rung.warm = false;
     backend.each(rung.free, rung.on(MapDiagonal{rung.near(), rung.bend, rung.slots, rung.anchor, start, rung.inverse.data(), b}));
-    eachTouched(backend, rung, TouchedSetup<mapEntries>{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
-                                                        rung.matrix.data(), rung.right.data(), b, rung.inverse.data()});
+    eachTouched(backend, rung, MapTouchedSetup{rung.blocks(), rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
+                                               b, rung.inverse.data()});
     rung.damped = rung.lambda > 0;
     if (rung.damped) {
         if (rung.damping.size() != rung.inverse.size()) rung.damping = backend.template array<double>(int64_t(rung.inverse.size()));
@@ -529,6 +688,43 @@ template<class B> void prepareMapRung(B& backend, MapRung<B>& rung, const double
     }
     if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding map entry has no equation");
     if (bound) boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(MapNoise{rung.state->places(), rung.slots, rung.mode.data()})); });
+}
+
+// The rung's pool for the `pooled` cells marked in rung.need (over `count` cells, or the cells of `list`): their
+// places (poolCells, slot; the other cells of the list -1), the pool grown when too small.
+template<class B> void poolMapRung(B& backend, MapRung<B>& rung, int64_t count, const Index* list)
+{
+    rung.pooled = int64_t(backend.sum(count, MapCount{rung.need.data()}));
+    backend.select(count, rung.need, rung.pooled, rung.poolCells);
+    if (list) {
+        backend.each(rung.pooled, MapThrough{list, rung.poolCells.data()});
+        backend.each(count, Listed<MapIndexFill>{list, MapIndexFill{rung.slot.data(), -1}});
+    } else
+        backend.each(count, MapIndexFill{rung.slot.data(), -1});
+    backend.each(rung.pooled, MapPlaceOf{rung.poolCells.data(), rung.slot.data()});
+    if (int64_t(rung.pool.size()) < rung.pooled * mapBlock) rung.pool = backend.template array<double>((rung.pooled + rung.pooled / 4 + 64) * mapBlock);
+}
+// A coarser rung's cells with rows: those with a finer cell with rows inside them.
+template<class B> void rowMapRung(B& backend, MapRung<B>& rung, const MapRung<B>& finer)
+{
+    if (int64_t(rung.need.size()) != rung.cells) rung.need = backend.template array<Index>(rung.cells);
+    if (int64_t(rung.slot.size()) != rung.cells) { rung.slot = backend.template array<Index>(rung.cells); backend.each(rung.cells, MapIndexFill{rung.slot.data(), -1}); }
+    if (int64_t(rung.rowedOf.size()) != rung.cells) rung.rowedOf = backend.template array<Index>(rung.cells);
+    backend.each(rung.cells, MapChildMark{finer.children.data(), finer.rowedOf.data(), rung.need.data()});
+    rung.rowed = int64_t(backend.sum(rung.cells, MapCount{rung.need.data()}));
+    backend.select(rung.cells, rung.need, rung.rowed, rung.rowedList);
+    backend.each(rung.cells, MapIndexFill{rung.rowedOf.data(), -1});
+    backend.each(rung.rowed, MapPlaceOf{rung.rowedList.data(), rung.rowedOf.data()});
+    rung.packed = backend.template array<double>(rung.rowed * mapPacked);
+}
+// A coarser rung's blocks projected from the finer rung's.
+template<class B> void projectMapRung(B& backend, MapRung<B>& rung, const MapRung<B>& finer)
+{
+    rung.rowWeight = finer.rowWeight;
+    backend.each(rung.rowed * mapPacked, MapPackedProject{finer.children.data(), finer.rowedOf.data(), finer.packed.data(), rung.rowedList.data(), rung.packed.data()});
+    backend.each(rung.cells, MapChildMark{finer.children.data(), finer.slot.data(), rung.need.data()});
+    poolMapRung(backend, rung, rung.cells, nullptr);
+    backend.each(rung.pooled * mapBlock, MapGalerkin{finer.children.data(), finer.slot.data(), finer.pool.data(), rung.poolCells.data(), rung.pool.data()});
 }
 
 // Regions: the level's 8 x 8 x 8-node blocks (Places), solved on their own in passes, one colour (block coordinates
@@ -864,13 +1060,22 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     rung.touched = int64_t(in.touchedNode.size());
     const auto rowCell = backend.upload(in.rowCell), chunkStart = backend.upload(in.chunkStart), cellChunk = backend.upload(in.cellChunk);
     const auto fraction = backend.upload(in.fraction), target = backend.upload(in.target), phase = backend.upload(in.phase);
-    rung.matrix = backend.template array<double>(cells * mapEntries * mapEntries); rung.right = backend.template array<double>(cells * mapEntries);
     rung.value = backend.template array<double>(cells * mapEntries);
+    // The packed rows: the chunks' sums, the cell's first chunk's holding the cell's (MapCellSum).
+    {
+        std::vector<Index> rowedOf(size_t(cells), -1);
+        for (int64_t c = 0; c < cells; ++c)
+            if (in.cellChunk[size_t(c + 1)] > in.cellChunk[size_t(c)]) rowedOf[size_t(c)] = in.cellChunk[size_t(c)];
+        rung.rowedOf = backend.upload(rowedOf);
+    }
+    rung.packed = backend.template array<double>(chunks * mapPacked);
+    rung.need = backend.template array<Index>(cells); rung.slot = backend.template array<Index>(cells);
+    backend.each(cells, MapIndexFill{rung.slot.data(), -1});
     for (auto* column : {&rung.inverse, &rung.rhs, &rung.sol, &rung.applied, &rung.dir, &rung.mode}) *column = backend.template array<double>(entries);
     rung.bend = Bending{o.bend, {1, 1, 1}};
     rung.anchor = o.anchor;
-    auto residual = backend.template array<double>(rows), coefficients = backend.template array<double>(rows * mapRowCoefficients),
-         partial = backend.template array<double>(chunks * mapPacked), packed = backend.template array<double>(cells * mapPacked);
+    auto residual = backend.template array<double>(rows), coefficients = backend.template array<double>(rows * mapRowCoefficients);
+    auto& partial = rung.packed;
     auto b = backend.template array<double>(entries), r = backend.template array<double>(entries), p = backend.template array<double>(entries),
          ap = backend.template array<double>(entries), step = backend.template array<double>(entries), trial = backend.template array<double>(entries);
     // The coarser rungs carry this level's system: its cells projected (every step, below), the curvature in node
@@ -888,14 +1093,15 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
             other.bend.weight = o.bend; other.anchor = anchor;
             other.warm = false; other.plain.clear(); other.solvedScale = -1;
         }
+        for (size_t below = ladder.size() - 1; below-- > 0;) rowMapRung(backend, *ladder[below], *ladder[below + 1]);
     }
     // The coarser rungs' cells from this level's, and their diagonals and eigenvalue bounds.
     const auto project = [&] {
         for (size_t at = ladder.size() - 1; at-- > 0;) {
             auto& other = *ladder[at];
             other.lambda = rung.lambda;
-            backend.each(other.cells * mapEntries * mapEntries, MapGalerkin{ladder[at + 1]->children.data(), ladder[at + 1]->matrix.data(), other.matrix.data()});
-            // (its anchor's right-hand side and its cells' right-hand sides only go to scratch)
+            projectMapRung(backend, other, *ladder[at + 1]);
+            // (its anchor's right-hand side only goes to scratch)
             prepareMapRung(backend, other, other.applied.data(), other.applied.data());
         }
     };
@@ -905,6 +1111,14 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     const auto hollow = backend.upload(in.hollow);
     if (!in.hollow.empty()) shape.hollow = hollow.data();
     const auto apply = [&](const double* from, double* to) { applyRung(backend, rung, from, to, true); };
+    // The blocks of `count` cells (of `list`, else all) at x: the rows' weight, and the pool where the barrier acts or
+    // an entry has local damping.
+    const auto assemble = [&](int64_t count, const Index* list) {
+        rung.rowWeight = shape.rowWeight;
+        backend.each(count, MapPoolNeed{shape, x.data(), list, rung.need.data()});
+        poolMapRung(backend, rung, count, list);
+        backend.each(rung.pooled, MapPoolFill{shape, x.data(), rung.blocks(), rung.poolCells.data(), rung.pool.data()});
+    };
     const auto energy = [&](const double* at, const MapCells& with) {
         backend.each(count, on(MapCurve{near, rung.bend, slots, 0., at, ap.data()}));
         backend.each(rows, MapRows{with, at, residual.data(), nullptr});
@@ -1009,8 +1223,8 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         // The rows and cells of the listed cells only.
         backend.each(listedChunks, MapChunkRows{MapRows{shape, x.data(), residual.data(), coefficients.data()}, chunkStart.data(), chunkOf.data()});
         backend.each(listedChunks * mapPacked, ListedBlocks<MapChunkSum>{chunkOf.data(), mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()}});
-        backend.each(listedCells * mapPacked, ListedBlocks<MapCellSum>{rung.regionCells.data(), mapPacked, MapCellSum{cellChunk.data(), partial.data(), packed.data()}});
-        backend.each(listedCells, Listed<MapCellAssemble>{rung.regionCells.data(), MapCellAssemble{shape, x.data(), packed.data(), rung.matrix.data(), rung.right.data()}});
+        backend.each(listedCells * mapPacked, ListedBlocks<MapCellSum>{rung.regionCells.data(), mapPacked, MapCellSum{cellChunk.data(), partial.data()}});
+        assemble(listedCells, rung.regionCells.data());
         rung.lambda = lambdaLeast;  // (damped: each entry by its region's, entryLambda)
         prepareMapRung(backend, rung, start.data(), b.data(), false);
         const bool damped = rung.damped;
@@ -1168,8 +1382,8 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         }
         backend.each(rows, MapRows{shape, x.data(), residual.data(), coefficients.data()});
         backend.each(chunks * mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()});
-        backend.each(cells * mapPacked, MapCellSum{cellChunk.data(), partial.data(), packed.data()});
-        backend.each(cells, MapCellAssemble{shape, x.data(), packed.data(), rung.matrix.data(), rung.right.data()});
+        backend.each(cells * mapPacked, MapCellSum{cellChunk.data(), partial.data()});
+        assemble(cells, nullptr);
         rung.lambda = lambda;
         prepareMapRung(backend, rung, start.data(), b.data(), !schwarz);
         project();
@@ -1268,7 +1482,8 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
                        " iterations, largest eigenvalue over the diagonal " + fixed(largest / 1.2, 1) + ", residual " + fixed(cg.residual, 5) + (solved ? "" : ", NOT SOLVED") + "), check " + fixed(searchSeconds, 3) +
                        " s; " + (taken ? "taken" : "REFUSED") + " at length " + fixed(length, 4) + " (actual / predicted drop " + fixed(ratio, 3) +
                        "); energy " + fixed(now, 4) + " -> " + fixed(next, 4) + " (predicted drop " + fixed(predicted, 5) + "), least determinant bound " +
-                       fixed(outcome.leastDet, 4) + ", " + std::to_string(blocked) + " cells blocking a full step" + fit);
+                       fixed(outcome.leastDet, 4) + ", " + std::to_string(blocked) + " cells blocking a full step, " +
+                       fixed(100. * double(rung.pooled) / double(cells), 2) + " % of the cells with a dense block" + fit);
         }
         if (lambda > lambdaMost) return true;
         // (the full step's predicted drop: a step shortened for a few cells at the floor still measures the rest)
