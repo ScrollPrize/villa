@@ -320,6 +320,15 @@ struct MapCellBlocked {
     MapCellKept kept; double keep;
     VC_WINDING_FIELD_FN double operator()(int64_t c) const { return kept(c) < keep ? 1. : 0.; }
 };
+// Per row: how far its residual moved from `before`; and a plain copy.
+struct MapRowMove {
+    const double* now; const double* before;
+    VC_WINDING_FIELD_FN double operator()(int64_t r) const { return fabs(now[r] - before[r]); }
+};
+struct MapCopy {
+    const double* from; double* to;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { to[i] = from[i]; }
+};
 // Of the rows' residuals: the weighted loss (mapRowLoss), |residual|, whether within half a winding, or the
 // row's weight in the reweighted system (mapRowScale squared).
 struct MapRowSum {
@@ -1269,14 +1278,31 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     // Global rounds; between them, while regions are active, sweeps of region passes (sweepsPerGlobal at most).
     // Only a global round ends the level; when no region is left active it measures whether the level is done.
     // With schwarz the global step measures the coarse part only, and the total energy keeps falling (bending,
-    // barrier) long after the points stop moving: the level is converged when the points' part of the energy fell
-    // by less than stallDrop of it over the last stallCycles cycles (a cycle: the global step and the sweeps before it).
+    // barrier) long after the points stop moving; the points' energy is no measure either, as the rows' weights
+    // change between cycles (the fibers' weights, Huber's normalisation). The level is converged when the points stop
+    // moving: every stallCycles cycles (a cycle: the global step and the sweeps after it) the mean change of the
+    // points' residuals since the last such check is below stallMove of their mean |residual|.
     constexpr int stallCycles = 5;
-    constexpr double stallDrop = .005;
-    std::vector<double> dataEnergy;
+    constexpr double stallMove = .02;
+    auto checked = backend.template array<double>(schwarz ? rows : 0);
+    bool haveChecked = false;
     typename B::template Array<double> rowFactor;
     std::vector<double> residualHost, factorHost;
     while (outcome.rounds < o.maxRounds && !timeUp()) {
+        if (schwarz && outcome.rounds % stallCycles == 0) {
+            backend.each(rows, MapRows{shape, x.data(), residual.data(), nullptr});
+            const double size = backend.sum(rows, MapRowSum{residual.data(), 0., 1}) / double(rows);
+            if (haveChecked) {
+                const double moved = backend.sum(rows, MapRowMove{residual.data(), checked.data()}) / double(rows);
+                if (o.progress)
+                    o.progress(level + ", cycle " + std::to_string(outcome.rounds) + ": the points' residuals moved " + fixed(moved, 5) +
+                               " windings on average in the last " + std::to_string(stallCycles) + " cycles (" + fixed(100. * moved / size, 3) +
+                               " % of their mean |residual|, " + fixed(size, 4) + ")");
+                if (moved < stallMove * size) { outcome.converged = true; break; }
+            }
+            backend.each(rows, MapCopy{residual.data(), checked.data()});
+            haveChecked = true;
+        }
         if (o.reweigh) {
             backend.each(rows, MapRows{shape, x.data(), residual.data(), nullptr});
             backend.download(residual, residualHost);
@@ -1289,17 +1315,6 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         if (stop) {
             if (!schwarz || !outcome.converged) break;
             outcome.converged = false;
-        }
-        if (schwarz) {
-            backend.each(rows, MapRows{shape, x.data(), residual.data(), nullptr});
-            dataEnergy.push_back(backend.sum(rows, MapRowSum{residual.data(), shape.rowWeight, 0, shape.huber, shape.rowFactor}));
-            const size_t k = dataEnergy.size() - 1;
-            const bool stalled = k >= size_t(stallCycles) && dataEnergy[k - stallCycles] - dataEnergy[k] < stallDrop * dataEnergy[k];
-            if (o.progress)
-                o.progress(level + ", cycle " + std::to_string(outcome.rounds) + ": the points' energy " + fixed(dataEnergy[k], 5) +
-                           (k >= size_t(stallCycles) ? ", " + fixed(100. * (dataEnergy[k - stallCycles] - dataEnergy[k]) / dataEnergy[k], 3) +
-                                                           " % lower than " + std::to_string(stallCycles) + " cycles ago" : std::string()));
-            if (stalled) { outcome.converged = true; break; }
         }
         if (!useRegions) continue;
         for (int sweep = 0; sweep < sweepsPerGlobal && anyActive() && !timeUp(); ++sweep)

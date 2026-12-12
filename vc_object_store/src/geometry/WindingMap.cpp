@@ -1,4 +1,5 @@
 #include "vc_object_store/geometry/WindingMap.hpp"
+#include "vc_object_store/Npz.hpp"
 #include "vc_object_store/ParallelFor.hpp"
 #include "geometry/WindingMapKernels.hpp"
 #ifdef VC_OBJECT_STORE_HAS_CUDA
@@ -69,6 +70,26 @@ Json percentiles(std::vector<double> v)
 
 }  // namespace
 
+void WindingMap::index()
+{
+    for (int a = 0; a < 3; ++a) blocks_[std::size_t(a)] = (shape[std::size_t(a)] + 7) / 8;
+    block_.assign(std::size_t(blocks_[0] * blocks_[1] * blocks_[2]), -1);
+    slot_.clear();
+    for (std::size_t n = 0; n < nodes.size(); ++n) {
+        const int64_t p = nodes[n], i = p % shape[0], j = p / shape[0] % shape[1], k = p / (shape[0] * shape[1]);
+        auto& b = block_[std::size_t(((k >> 3) * blocks_[1] + (j >> 3)) * blocks_[0] + (i >> 3))];
+        if (b < 0) { b = int32_t(slot_.size() / 512); slot_.resize(slot_.size() + 512, -1); }
+        slot_[std::size_t(b) * 512 + std::size_t((k & 7) << 6 | (j & 7) << 3 | (i & 7))] = int32_t(n);
+    }
+}
+
+int64_t WindingMap::node(int64_t i, int64_t j, int64_t k) const
+{
+    if (i < 0 || j < 0 || k < 0 || i >= shape[0] || j >= shape[1] || k >= shape[2]) return -1;
+    const auto b = block_[std::size_t(((k >> 3) * blocks_[1] + (j >> 3)) * blocks_[0] + (i >> 3))];
+    return b < 0 ? -1 : slot_[std::size_t(b) * 512 + std::size_t((k & 7) << 6 | (j & 7) << 3 | (i & 7))];
+}
+
 bool WindingMap::canonical(const Point& x, Point& q, double* jacobian) const
 {
     int64_t base[3];
@@ -80,12 +101,36 @@ bool WindingMap::canonical(const Point& x, Point& q, double* jacobian) const
         f[a] = g - double(base[a]);
         inside = inside && g >= 0. && g <= double(shape[a] - 1);
     }
+    // The cell's corners; on a face of the cell (f = 0) the cell below on that axis serves as well (f = 1 there).
+    int64_t corner[winding_field::corners];
+    const auto gather = [&](const int64_t* b) {
+        for (int k = 0; k < winding_field::corners; ++k)
+            if ((corner[k] = node(b[0] + (k & 1), b[1] + (k >> 1 & 1), b[2] + (k >> 2 & 1))) < 0) return false;
+        return true;
+    };
+    bool found = gather(base);
+    for (int moved = 1; !found && moved < 8; ++moved) {
+        int64_t b[3];
+        double g[3];
+        bool can = true;
+        for (int a = 0; a < 3; ++a) {
+            const bool down = moved >> a & 1;
+            can = can && (!down || (f[a] == 0. && base[a] > 0));
+            b[a] = base[a] - down; g[a] = down ? 1. : f[a];
+        }
+        if (can && gather(b)) { found = true; std::copy(b, b + 3, base); std::copy(g, g + 3, f); }
+    }
+    if (!found) {
+        q = {NAN, NAN, NAN};
+        if (jacobian) std::fill(jacobian, jacobian + 9, NAN);
+        return false;
+    }
     double w[winding_field::corners], d[winding_field::corners][3];
     winding_field::cornerWeights(f, w, d);
     q = {0., 0., 0.};
     if (jacobian) std::fill(jacobian, jacobian + 9, 0.);
     for (int k = 0; k < winding_field::corners; ++k) {
-        const auto n = std::size_t(((base[2] + (k >> 2 & 1)) * shape[1] + base[1] + (k >> 1 & 1)) * shape[0] + base[0] + (k & 1));
+        const auto n = std::size_t(corner[k]);
         for (int c = 0; c < 3; ++c) {
             q[std::size_t(c)] += w[k] * values[std::size_t(c)][n];
             if (jacobian) for (int a = 0; a < 3; ++a) jacobian[3 * c + a] += d[k][a] * values[std::size_t(c)][n] / cell;
@@ -118,14 +163,14 @@ bool WindingMap::volume(const Point& q, Point& x, bool guessed) const
 {
     if (!guessed) {
         double best = HUGE_VAL;
-        const int64_t nodes = shape[0] * shape[1] * shape[2];
-        for (int64_t n = 0; n < nodes; ++n) {
+        for (std::size_t n = 0; n < nodes.size(); ++n) {
             double d = 0.;
-            for (int c = 0; c < 3; ++c) d += std::pow(values[std::size_t(c)][std::size_t(n)] - q[std::size_t(c)], 2);
+            for (int c = 0; c < 3; ++c) d += std::pow(values[std::size_t(c)][n] - q[std::size_t(c)], 2);
             if (d < best) {
                 best = d;
-                x = {origin[0] + double(n % shape[0]) * cell, origin[1] + double(n / shape[0] % shape[1]) * cell,
-                     origin[2] + double(n / (shape[0] * shape[1])) * cell};
+                const int64_t p = nodes[n];
+                x = {origin[0] + double(p % shape[0]) * cell, origin[1] + double(p / shape[0] % shape[1]) * cell,
+                     origin[2] + double(p / (shape[0] * shape[1])) * cell};
             }
         }
     }
@@ -160,26 +205,26 @@ bool WindingMap::volume(const Point& q, Point& x, bool guessed) const
 
 std::vector<std::pair<Point, double>> WindingMap::leastBoundCells(std::size_t count, std::size_t workers) const
 {
-    const int64_t cells = (shape[0] - 1) * (shape[1] - 1) * (shape[2] - 1);
-    std::vector<double> bound(static_cast<std::size_t>(cells));
-    objects::parallelFor(std::size_t(cells), std::max<std::size_t>(1, workers), [&](std::size_t c) {
-        const int64_t i = int64_t(c) % (shape[0] - 1), j = int64_t(c) / (shape[0] - 1) % (shape[1] - 1), k = int64_t(c) / ((shape[0] - 1) * (shape[1] - 1));
+    // The cells of the map: by their lowest corner (a node), those whose 8 corners are all nodes.
+    std::vector<double> bound(nodes.size(), HUGE_VAL);
+    objects::parallelFor(nodes.size(), std::max<std::size_t>(1, workers), [&](std::size_t c) {
+        const int64_t p = nodes[c], i = p % shape[0], j = p / shape[0] % shape[1], k = p / (shape[0] * shape[1]);
         double v[winding_field::mapEntries], b[winding_field::mapChecks];
-        for (int comp = 0; comp < 3; ++comp)
-            for (int corner = 0; corner < winding_field::corners; ++corner)
-                v[comp * winding_field::corners + corner] =
-                    values[std::size_t(comp)][std::size_t(((k + (corner >> 2 & 1)) * shape[1] + j + (corner >> 1 & 1)) * shape[0] + i + (corner & 1))];
+        for (int corner = 0; corner < winding_field::corners; ++corner) {
+            const int64_t n = node(i + (corner & 1), j + (corner >> 1 & 1), k + (corner >> 2 & 1));
+            if (n < 0) return;
+            for (int comp = 0; comp < 3; ++comp) v[comp * winding_field::corners + corner] = values[std::size_t(comp)][std::size_t(n)];
+        }
         winding_field::cellBounds(v, cell, b, nullptr);
         bound[c] = *std::min_element(b, b + winding_field::mapChecks);
     });
     std::vector<std::size_t> order(bound.size());
     for (std::size_t c = 0; c < order.size(); ++c) order[c] = c;
-    count = std::min(count, order.size());
+    count = std::min<std::size_t>(count, std::size_t(std::count_if(bound.begin(), bound.end(), [](double b) { return b < HUGE_VAL; })));
     std::partial_sort(order.begin(), order.begin() + std::ptrdiff_t(count), order.end(), [&](std::size_t a, std::size_t b) { return bound[a] < bound[b]; });
     std::vector<std::pair<Point, double>> out;
     for (std::size_t n = 0; n < count; ++n) {
-        const auto c = int64_t(order[n]);
-        const int64_t i = c % (shape[0] - 1), j = c / (shape[0] - 1) % (shape[1] - 1), k = c / ((shape[0] - 1) * (shape[1] - 1));
+        const int64_t p = nodes[order[n]], i = p % shape[0], j = p / shape[0] % shape[1], k = p / (shape[0] * shape[1]);
         out.push_back({Point{origin[0] + (double(i) + .5) * cell, origin[1] + (double(j) + .5) * cell, origin[2] + (double(k) + .5) * cell}, bound[order[n]]});
     }
     return out;
@@ -212,23 +257,45 @@ WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_
     return grid;
 }
 
-Json WindingMap::json() const
+void WindingMap::write(const std::filesystem::path& path) const
 {
-    return {{"format", "vc_winding_map"}, {"version", 2}, {"origin", origin}, {"cell", cell}, {"shape", shape}, {"values", values},
-            {"pitch", pitch}, {"offset", offset}, {"seam_angle", seamAngle}, {"handedness", handedness},
-            {"core", {{"z0", coreZ0}, {"step", coreStep}, {"coil", core}}}};
+    using objects::npyArray;
+    using objects::npyScalar;
+    std::vector<double> all;
+    all.reserve(3 * nodes.size());
+    for (const auto& v : values) all.insert(all.end(), v.begin(), v.end());
+    objects::writeNpz(path, {{"format", npyArray(std::vector<uint8_t>{'v', 'c', 'w', 'm', '2'})},
+                             {"origin", npyArray(std::vector<double>(origin.begin(), origin.end()))}, {"cell", npyScalar(cell)},
+                             {"shape", npyArray(std::vector<int64_t>(shape.begin(), shape.end()))}, {"nodes", npyArray(nodes)},
+                             {"values", npyArray(std::span<const double>(all), {3, int64_t(nodes.size())})},
+                             {"pitch", npyScalar(pitch)}, {"offset", npyScalar(offset)}, {"seam_angle", npyScalar(seamAngle)},
+                             {"handedness", npyScalar(int64_t(handedness))}, {"core_z0", npyScalar(coreZ0)}, {"core_step", npyScalar(coreStep)},
+                             {"core", npyArray(core)}});
 }
 
-WindingMap WindingMap::fromJson(const Json& j)
+WindingMap WindingMap::read(const std::filesystem::path& path)
 {
-    if (j.at("format") != "vc_winding_map" || j.at("version") != 2) throw std::invalid_argument("not a vc_winding_map, version 2");
+    const auto a = objects::readNpz(path);
+    const auto at = [&](const char* name) -> const objects::NpyArray& {
+        const auto found = a.find(name);
+        if (found == a.end()) throw std::invalid_argument(path.string() + ": not a winding map (no " + name + ")");
+        return found->second;
+    };
+    if (at("format").values<uint8_t>() != std::vector<uint8_t>{'v', 'c', 'w', 'm', '2'}) throw std::invalid_argument(path.string() + ": not a winding map, version 2");
     WindingMap m;
-    m.origin = j.at("origin"); m.cell = j.at("cell"); m.shape = j.at("shape");
-    m.values = j.at("values").get<std::array<std::vector<double>, 3>>();
-    m.pitch = j.at("pitch"); m.offset = j.at("offset"); m.seamAngle = j.at("seam_angle"); m.handedness = j.at("handedness");
-    m.coreZ0 = j.at("core").at("z0"); m.coreStep = j.at("core").at("step"); m.core = j.at("core").at("coil").get<std::vector<double>>();
-    for (const auto& v : m.values)
-        if (v.size() != std::size_t(m.shape[0] * m.shape[1] * m.shape[2])) throw std::invalid_argument("vc_winding_map: values do not match the lattice");
+    const auto origin = at("origin").values<double>();
+    const auto shape = at("shape").values<int64_t>();
+    for (int c = 0; c < 3; ++c) { m.origin[std::size_t(c)] = origin.at(std::size_t(c)); m.shape[std::size_t(c)] = shape.at(std::size_t(c)); }
+    m.cell = at("cell").scalar<double>();
+    m.nodes = at("nodes").values<int64_t>();
+    const auto all = at("values").values<double>();
+    if (all.size() != 3 * m.nodes.size()) throw std::invalid_argument(path.string() + ": values do not match the nodes");
+    for (std::size_t c = 0; c < 3; ++c)
+        m.values[c].assign(all.begin() + std::ptrdiff_t(c * m.nodes.size()), all.begin() + std::ptrdiff_t((c + 1) * m.nodes.size()));
+    m.pitch = at("pitch").scalar<double>(); m.offset = at("offset").scalar<int64_t>(); m.seamAngle = at("seam_angle").scalar<double>();
+    m.handedness = int(at("handedness").scalar<int64_t>());
+    m.coreZ0 = at("core_z0").scalar<double>(); m.coreStep = at("core_step").scalar<double>(); m.core = at("core").values<double>();
+    m.index();
     return m;
 }
 
@@ -398,25 +465,6 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             next.origin[std::size_t(a)] = low[a] - .5 * o.cells.front();
             next.shape[std::size_t(a)] = std::max<int64_t>(2, int64_t(std::ceil((high[a] - next.origin[std::size_t(a)]) / cell)) + 1);
         }
-        const int64_t nodes = next.shape[0] * next.shape[1] * next.shape[2], slots = nodes + 1;
-        {
-            std::vector<winding_field::Index> dense(static_cast<std::size_t>(nodes));
-            for (int64_t n = 0; n < nodes; ++n) dense[std::size_t(n)] = winding_field::Index(n);
-            const int64_t box[3] = {next.shape[0], next.shape[1], next.shape[2]};
-            in.place(box, dense);
-        }
-        in.lattice.cell = cell;
-        for (int a = 0; a < 3; ++a) { in.lattice.origin[a] = next.origin[std::size_t(a)]; in.lattice.shape[a] = next.shape[std::size_t(a)]; }
-        // The start: the umbilicus taken out on the first level, the coarser map after it.
-        in.start.assign(std::size_t(3 * slots), 0.);
-        objects::parallelFor(std::size_t(nodes), workers, [&](std::size_t n) {
-            const int64_t i = int64_t(n) % next.shape[0], j = int64_t(n) / next.shape[0] % next.shape[1], k = int64_t(n) / (next.shape[0] * next.shape[1]);
-            const Point p{next.origin[0] + double(i) * cell, next.origin[1] + double(j) * cell, next.origin[2] + double(k) * cell};
-            Point q;
-            if (level == 0) q = axis.straightened(p);
-            else map.canonical(p, q);
-            for (int c = 0; c < 3; ++c) in.start[std::size_t(c * slots) + n] = q[std::size_t(c)];
-        });
         // The points by cell: rows sorted by cell (in point order within it), cut into chunks of mapChunk rows.
         std::vector<int64_t> pointCell(kept.size());
         std::vector<double> pointFraction(3 * kept.size());
@@ -429,11 +477,87 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             }
             pointCell[r] = (base[2] * next.shape[1] + base[1]) * next.shape[0] + base[0];
         });
-        // Every cell of the lattice: the barrier holds in all of them, the rows in those with points.
+        // The cells: those within margin (at least 2 cells) of a cell with points, and of those only the ones inside a
+        // cell of the coarser level (by dilation of the cells with points, one axis after the other).
+        const int64_t cs[3] = {next.shape[0] - 1, next.shape[1] - 1, next.shape[2] - 1};
+        std::vector<uint8_t> active(std::size_t(cs[0] * cs[1] * cs[2]), 0);
+        for (const auto key : pointCell) {
+            const int64_t i = key % next.shape[0], j = key / next.shape[0] % next.shape[1], k = key / (next.shape[0] * next.shape[1]);
+            active[std::size_t((k * cs[1] + j) * cs[0] + i)] = 1;
+        }
+        {
+            const int64_t reach = std::max<int64_t>(2, int64_t(std::ceil(o.margin / cell)));
+            const int64_t stride[3] = {1, cs[0], cs[0] * cs[1]};
+            for (int a = 0; a < 3; ++a) {
+                const int64_t lines = cs[0] * cs[1] * cs[2] / cs[a];
+                std::vector<uint8_t> was = active;
+                objects::parallelFor(std::size_t(lines), workers, [&](std::size_t line) {
+                    // the line along axis a through the cell (u, v) of the other two axes
+                    const int other[2] = {a == 0 ? 1 : 0, a == 2 ? 1 : 2};
+                    const int64_t u = int64_t(line) % cs[other[0]], v = int64_t(line) / cs[other[0]];
+                    const int64_t first = u * stride[other[0]] + v * stride[other[1]];
+                    int64_t seen = -1;  // the last set cell at or before t
+                    std::vector<int64_t> ahead(std::size_t(cs[a]), -1);  // the first set cell at or after t
+                    for (int64_t t = cs[a] - 1, upcoming = -1; t >= 0; --t) {
+                        if (was[std::size_t(first + t * stride[a])]) upcoming = t;
+                        ahead[std::size_t(t)] = upcoming;
+                    }
+                    for (int64_t t = 0; t < cs[a]; ++t) {
+                        if (was[std::size_t(first + t * stride[a])]) seen = t;
+                        const bool near = (seen >= 0 && t - seen <= reach) || (ahead[std::size_t(t)] >= 0 && ahead[std::size_t(t)] - t <= reach);
+                        active[std::size_t(first + t * stride[a])] = near;
+                    }
+                });
+            }
+        }
+        if (level > 0) {
+            const int64_t ps[3] = {previousShape[0] - 1, previousShape[1] - 1, previousShape[2] - 1};
+            std::vector<uint8_t> parent(std::size_t(ps[0] * ps[1] * ps[2]), 0);
+            for (const auto key : previousKeys) {
+                const int64_t i = key % previousShape[0], j = key / previousShape[0] % previousShape[1], k = key / (previousShape[0] * previousShape[1]);
+                parent[std::size_t((k * ps[1] + j) * ps[0] + i)] = 1;
+            }
+            objects::parallelFor(std::size_t(cs[2]), workers, [&](std::size_t k) {
+                for (int64_t j = 0; j < cs[1]; ++j)
+                    for (int64_t i = 0; i < cs[0]; ++i) {
+                        auto& on = active[std::size_t((int64_t(k) * cs[1] + j) * cs[0] + i)];
+                        const int64_t pi = i >> 1, pj = j >> 1, pk = int64_t(k) >> 1;
+                        on = on && pi < ps[0] && pj < ps[1] && pk < ps[2] && parent[std::size_t((pk * ps[1] + pj) * ps[0] + pi)];
+                    }
+            });
+        }
         std::vector<int64_t> cellKeys;
-        for (int64_t k = 0; k + 1 < next.shape[2]; ++k)
-            for (int64_t j = 0; j + 1 < next.shape[1]; ++j)
-                for (int64_t i = 0; i + 1 < next.shape[0]; ++i) cellKeys.push_back((k * next.shape[1] + j) * next.shape[0] + i);
+        std::vector<uint8_t> nodeOn(std::size_t(next.shape[0] * next.shape[1] * next.shape[2]), 0);
+        for (int64_t k = 0; k < cs[2]; ++k)
+            for (int64_t j = 0; j < cs[1]; ++j)
+                for (int64_t i = 0; i < cs[0]; ++i) {
+                    if (!active[std::size_t((k * cs[1] + j) * cs[0] + i)]) continue;
+                    cellKeys.push_back((k * next.shape[1] + j) * next.shape[0] + i);
+                    for (int corner = 0; corner < winding_field::corners; ++corner)
+                        nodeOn[std::size_t(((k + (corner >> 2 & 1)) * next.shape[1] + j + (corner >> 1 & 1)) * next.shape[0] + i + (corner & 1))] = 1;
+                }
+        // The nodes: the corners of those cells.
+        std::vector<winding_field::Index> placed;
+        for (std::size_t n = 0; n < nodeOn.size(); ++n) if (nodeOn[n]) placed.push_back(winding_field::Index(n));
+        const int64_t nodes = int64_t(placed.size()), slots = nodes + 1;
+        {
+            const int64_t box[3] = {next.shape[0], next.shape[1], next.shape[2]};
+            in.place(box, placed);
+        }
+        next.nodes.assign(placed.begin(), placed.end());
+        next.index();
+        in.lattice.cell = cell;
+        for (int a = 0; a < 3; ++a) { in.lattice.origin[a] = next.origin[std::size_t(a)]; in.lattice.shape[a] = next.shape[std::size_t(a)]; }
+        // The start: the umbilicus taken out on the first level, the coarser map after it.
+        in.start.assign(std::size_t(3 * slots), 0.);
+        objects::parallelFor(std::size_t(nodes), workers, [&](std::size_t n) {
+            const int64_t d = placed[n], i = d % next.shape[0], j = d / next.shape[0] % next.shape[1], k = d / (next.shape[0] * next.shape[1]);
+            const Point p{next.origin[0] + double(i) * cell, next.origin[1] + double(j) * cell, next.origin[2] + double(k) * cell};
+            Point q;
+            if (level == 0) q = axis.straightened(p);
+            else if (!map.canonical(p, q) && std::isnan(q[0])) throw std::logic_error("winding map: a node outside the coarser level's cells");
+            for (int c = 0; c < 3; ++c) in.start[std::size_t(c * slots) + n] = q[std::size_t(c)];
+        });
         const auto cells = cellKeys.size();
         std::vector<std::size_t> cellOf(kept.size()), cellStart(cells + 1, 0);
         objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
@@ -481,7 +605,7 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             const int64_t key = cellKeys[c], i = key % next.shape[0], j = key / next.shape[0] % next.shape[1], k = key / (next.shape[0] * next.shape[1]);
             for (int comp = 0; comp < 3; ++comp)
                 for (int corner = 0; corner < winding_field::corners; ++corner) {
-                    const int64_t node = ((k + (corner >> 2 & 1)) * next.shape[1] + j + (corner >> 1 & 1)) * next.shape[0] + i + (corner & 1);
+                    const int64_t node = next.node(i + (corner & 1), j + (corner >> 1 & 1), k + (corner >> 2 & 1));
                     const auto entry = winding_field::Index(comp * slots + node), slot = winding_field::Index(c * winding_field::mapEntries + std::size_t(comp * winding_field::corners + corner));
                     in.cellNode[std::size_t(slot)] = entry;
                     slotsOf[std::size_t(entry)].push_back(slot);
@@ -504,22 +628,26 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
                 const double limit = map.coreCoil(next.origin[2] + (double(k) + .5) * cell);
                 bool all = true;
                 for (int corner = 0; corner < winding_field::corners && all; ++corner) {
-                    const int64_t node = ((k + (corner >> 2 & 1)) * next.shape[1] + j + (corner >> 1 & 1)) * next.shape[0] + i + (corner & 1);
+                    const int64_t node = next.node(i + (corner & 1), j + (corner >> 1 & 1), k + (corner >> 2 & 1));
                     all = std::hypot(in.start[std::size_t(node)], in.start[std::size_t(slots + node)]) / map.pitch < limit;
                 }
                 in.hollow[c] = all;
             });
             for (const auto h : in.hollow) hollow += h;
-            tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level: " + std::to_string(hollow) + " of " + std::to_string(cells) + " cells in the hollow core");
+            tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level: " + std::to_string(cells) + " cells (" +
+                 std::to_string(100. * double(cells) / double(cs[0] * cs[1] * cs[2])) + " % of the box), " + std::to_string(nodes) + " nodes; " +
+                 std::to_string(100. * double(hollow) / double(cells)) + " % of the cells in the hollow core");
         }
         tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level: built on the host in " + std::to_string(seconds(levelStarted)) + " s");
         winding_field::MapSolveOptions solve;
         solve.shape = shapeOf(map);
         const double p2 = map.pitch * map.pitch;
-        solve.bend = o.bend / (p2 * double(nodes));
-        solve.anchor = o.anchor / (p2 * double(nodes));
+        // (per node and cell of the whole box: the same weight per node and cell however much of the box is placed)
+        const double boxNodes = double(next.shape[0] * next.shape[1] * next.shape[2]), boxCells = double(cs[0] * cs[1] * cs[2]);
+        solve.bend = o.bend / (p2 * boxNodes);
+        solve.anchor = o.anchor / (p2 * boxNodes);
         solve.rowWeight = 1. / double(kept.size());
-        solve.barrierWeight = o.barrier / double(winding_field::mapChecks * cells);
+        solve.barrierWeight = o.barrier / (double(winding_field::mapChecks) * boxCells);
         solve.huber = o.huber;
         solve.floor = o.floors.size() == 1 ? std::ldexp(o.floors[0], -int(level)) : o.floors[level]; solve.soft = o.soft * solve.floor;
         solve.maxRounds = o.maxRounds; solve.coarse = o.coarse; solve.converge = o.converge; solve.iterations = o.iterations; solve.tolerance = o.tolerance;

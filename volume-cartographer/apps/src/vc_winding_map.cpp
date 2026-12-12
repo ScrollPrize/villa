@@ -9,12 +9,12 @@
 // `box` ([[x, y, z], [x, y, z]], optional): only the points inside it, here and in the residuals.
 // `cut` ({half: 100, spacing: 40}, optional): cut/winding_<w>.obj, every winding's sheet within `half` voxels of canonical
 // height around the cell with the least determinant bound, `spacing` voxels apart, and cut/cut.json (that cell).
-// Output: map.json; levels/map_<cell>.json (each level's map, loadable with `map`); field.f32 + field.json (the spiral coordinate on a grid `field_cell` (64) voxels apart over the
+// Output: map.npz; levels/map_<cell>.npz (each level's map, loadable with `map`; WindingMap::write: NumPy npz, sparse nodes); field.f32 + field.json (the spiral coordinate on a grid `field_cell` (64) voxels apart over the
 // map's lattice); slice_z<z>.jpg at `slices` (3) heights, `slice_scale` (8) voxels per pixel: the map's sheets in
 // white, H points green within half a winding of their sheet and red beyond, lifted V points cyan and magenta;
 // report.json (also printed), with the residuals of the points.
-// `map` (optional): a map.json to load instead of solving. `weights` (optional): a levels/weights_<cell>.f32 of a run on
-// the same cache and box: the residuals of the points with fiber weight >= 1/2, and per fiber fibers.csv (fiberStats) (levels/: map_<cell>.json, and with
+// `map` (optional): a map .npz to load instead of solving. `weights` (optional): a levels/weights_<cell>.f32 of a run on
+// the same cache and box: the residuals of the points with fiber weight >= 1/2, and per fiber fibers.csv (fiberStats) (levels/: map_<cell>.npz, and with
 // fiber_weights weights_<cell>.f32 and fibers_<cell>.csv, per point its fiber's weight, float32, in point order: H then lifted V, by block). `sheets_every` (1): only every n-th winding's sheet.
 // `samples` ({volume: CT OME-Zarr, level: 1, cache_dir, with_v: false, least: 10, count: 6, separation: 3000, half: 750, thickness: 8,
 // whole: false, planes: [fiber, x, y, z], at: [[x, y, z], ...]}, optional): samples/sample_<k>/, layered TIFF slices around the points farthest from their
@@ -41,8 +41,10 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <optional>
 
 namespace {
@@ -723,7 +725,11 @@ int run(const Json& cfg)
     o.tolerance = cfg.value("tolerance", o.tolerance);
     o.workers = cfg.value("workers", o.workers);
     o.device = cfg.value("device", o.device);
-    o.progress = [&](const std::string& what) { std::cerr << "[" << int64_t(seconds(started)) << " s] " << what << std::endl; };
+    std::mutex printing;  // (the level writer prints from its own thread)
+    o.progress = [&](const std::string& what) {
+        const std::lock_guard lock(printing);
+        std::cerr << "[" << int64_t(seconds(started)) << " s] " << what << std::endl;
+    };
 
     const auto host = vc::geometry::readFiberCache(cachePath, o.workers);
     const auto key = Json::parse(host.info.key), provenance = Json::parse(host.info.provenance);
@@ -737,20 +743,25 @@ int run(const Json& cfg)
     const Points points = selectPoints(v, seam, box, o);
     Json report{{"cache", cachePath}, {"points", points.size()}, {"spacing", host.info.interval}};
     Json fit, levels = Json::array();
-    o.levelDone = [&](const WindingMap& level, double cell, std::span<const double> weight) {
+    // Each level's outputs are written on a thread of their own while the solve goes on (one level at a time, in
+    // order: a level's writing waits for the one before); it gets half the workers, the solve the other half.
+    const std::size_t writers = std::max<std::size_t>(1, o.workers / 2);
+    o.workers = std::max<std::size_t>(1, o.workers - writers);
+    const auto writeLevel = [&](const WindingMap& level, double cell, std::span<const double> weight) {
+        const std::size_t workers = writers;
         const auto at = Clock::now();
-        const Json all = residuals(level, points, o.workers);
+        const Json all = residuals(level, points, workers);
         const Json& h = all["h"];
         levels.push_back({{"cell", cell}, {"residuals", all}, {"seconds", seconds(at)}});
         std::filesystem::create_directories(out / "levels");
-        std::ofstream(out / "levels" / ("map_" + std::to_string(int64_t(cell)) + ".json")) << level.json().dump();
+        level.write(out / "levels" / ("map_" + std::to_string(int64_t(cell)) + ".npz"));
         if (!weight.empty()) {
             const std::vector<float> w(weight.begin(), weight.end());
             std::ofstream(out / "levels" / ("weights_" + std::to_string(int64_t(cell)) + ".f32"), std::ios::binary)
                 .write(reinterpret_cast<const char*>(w.data()), std::streamsize(w.size() * sizeof(float)));
-            const Json t = trustedResiduals(level, points, weight, o.workers);
+            const Json t = trustedResiduals(level, points, weight, workers);
             levels.back()["trusted"] = t;
-            levels.back()["fibers_by_weight"] = fiberStats(level, points, weight, host.info.interval, o.workers,
+            levels.back()["fibers_by_weight"] = fiberStats(level, points, weight, host.info.interval, workers,
                                                            out / "levels" / ("fibers_" + std::to_string(int64_t(cell)) + ".csv"));
             o.progress("after the " + std::to_string(int64_t(cell)) + "-voxel level, " + describeTrusted(t) + "; " + describeFibers(levels.back()["fibers_by_weight"]));
         }
@@ -759,13 +770,22 @@ int run(const Json& cfg)
                    std::to_string(h["max"].get<double>()) + " windings; " + std::to_string(100. * h["within_half_winding"].get<double>()) +
                    " % within half a winding (" + std::to_string(seconds(at)) + " s)");
     };
+    std::future<void> writing;
+    o.levelDone = [&](const WindingMap& done, double cell, std::span<const double> given) {
+        if (writing.valid()) writing.get();
+        writing = std::async(std::launch::async, [&, level = done, cell, weight = std::vector<double>(given.begin(), given.end())] {
+            writeLevel(level, cell, weight);
+        });
+    };
     const bool loaded = cfg.contains("map");
-    const auto map = loaded ? WindingMap::fromJson(Json::parse(std::ifstream(cfg.at("map").get<std::string>())))
+    const auto map = loaded ? WindingMap::read(cfg.at("map").get<std::string>())
                             : vc::geometry::solveWindingMap(points.xyz, points.winding, points.phase, points.fiber, seam, o, &fit);
+    if (writing.valid()) writing.get();
+    o.workers += writers;
     if (!loaded) {
         report["fit"] = fit;
         report["residuals_all_points_per_level"] = levels;
-        std::ofstream(out / "map.json") << map.json().dump();
+        map.write(out / "map.npz");
     }
     // `weights` (a levels/weights_<cell>.f32 of a run on the same cache and box): the map's residuals on its trusted points.
     if (cfg.contains("weights")) {

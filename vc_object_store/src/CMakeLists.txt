@@ -23,10 +23,12 @@ add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geo
     geometry/WindingField.cpp
     geometry/WindingSlab.cpp
     geometry/WindingMap.cpp
-    geometry/FiberCache.cpp)
+    geometry/FiberCache.cpp
+    Npz.cpp)
 target_include_directories(vc_geometry PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(vc_geometry PUBLIC nlohmann_json::nlohmann_json PRIVATE vc_reader::catalog)
+find_package(ZLIB REQUIRED)
+target_link_libraries(vc_geometry PUBLIC nlohmann_json::nlohmann_json PRIVATE vc_reader::catalog ZLIB::ZLIB)
 target_compile_features(vc_geometry PUBLIC cxx_std_20)
 if(VC_OBJECT_STORE_WITH_LEMON)
     # LEMON 1.3.1 uses std::allocator members removed in C++20: keep it in a C++17 unit.

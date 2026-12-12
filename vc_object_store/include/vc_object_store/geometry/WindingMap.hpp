@@ -19,6 +19,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <span>
 #include <string>
@@ -27,10 +28,13 @@
 namespace vc::geometry {
 
 struct WindingMap {
-    // The lattice: node (i, j, k) at origin + cell * (i, j, k); values per component, node index (k * ny + j) * nx + i.
+    // The lattice: place (i, j, k) of the box `shape` at origin + cell * (i, j, k). Sparse: the nodes are the places
+    // listed in `nodes` (as (k * ny + j) * nx + i, ascending), values per component and node; a cell is in the map
+    // when all its 8 corners are (index() builds the lookup; call it after setting the nodes).
     std::array<double, 3> origin{};
     double cell = 0.;
     std::array<int64_t, 3> shape{};
+    std::vector<int64_t> nodes;
     std::array<std::vector<double>, 3> values;
     double pitch = 0.;      // canonical sheet spacing, voxels
     int64_t offset = 0;     // added to the input windings: canonical sheet = winding + offset
@@ -41,9 +45,12 @@ struct WindingMap {
     double coreZ0 = 0., coreStep = 1.;
     std::vector<double> core;
 
-    // psi(x) (trilinear; beyond the lattice continued linearly from its border cells), with its Jacobian
-    // (row-major, d psi_r / d x_c) when `jacobian` is given. False outside the lattice.
+    // psi(x) (trilinear; beyond the box continued linearly from its border cells), with its Jacobian (row-major,
+    // d psi_r / d x_c) when `jacobian` is given. False outside the box, and where its cell is not in the map (q NaN).
     bool canonical(const Point& x, Point& q, double* jacobian = nullptr) const;
+    // The node at place (i, j, k), -1 where there is none.
+    int64_t node(int64_t i, int64_t j, int64_t k) const;
+    void index();
     // The winding phase of a canonical point around the Z axis, [0, 1).
     double phase(const Point& q) const;
     // Spiral coordinate of a canonical point: radius / pitch.
@@ -68,8 +75,14 @@ struct WindingMap {
     // cell's centre and bound, least first.
     std::vector<std::pair<Point, double>> leastBoundCells(std::size_t count, std::size_t workers) const;
 
-    nlohmann::json json() const;
-    static WindingMap fromJson(const nlohmann::json&);
+    // As a NumPy .npz (origin, cell, shape, nodes, values (3 x nodes), pitch, offset, seam_angle, handedness, core_*).
+    void write(const std::filesystem::path&) const;
+    static WindingMap read(const std::filesystem::path&);
+
+private:
+    std::array<int64_t, 3> blocks_{};  // the box in blocks of 8^3 places
+    std::vector<int32_t> block_;       // per block: its first entry in slot_ / 512, -1 where none
+    std::vector<int32_t> slot_;        // per block and place in it: the node, -1 where none
 };
 
 struct WindingMapOptions {
@@ -93,7 +106,8 @@ struct WindingMapOptions {
     int coarse = 2;                           // two-level Schwarz on the levels solved in regions: their global steps solved on
                                               // the level this many coarser only (prolonged), the regions the fine part;
                                               // 0: global steps on the level itself. Such a level ends when the
-                                              // points' energy falls by under 0.5 % over 5 cycles
+                                              // points' residuals move by under 2 % of their mean |residual|
+                                              // (mean change) over 5 cycles
     // The fibers weighted by how far they contradict the map, from the level of cell fiberFrom voxels on (0: never), before
     // every round (every cycle with `coarse`): its contradiction d = the largest |rolling mean| of its signed residual
     // over its points, the rolling mean at a point over the points of its fiber within fiberWindow voxels of it (so a
@@ -101,6 +115,9 @@ struct WindingMapOptions {
     // level's own scale); its weight moves halfway to 1 / (1 + (d / (fiberWidth sigma))^2) each time, and multiplies
     // its rows'.
     double fiberFrom = 2000., fiberWidth = 3., fiberWindow = 192.;
+    // The lattice is sparse: per level the cells within `margin` voxels (at least 2 cells) of a cell with points, and
+    // of those only the ones inside the coarser level's cells.
+    double margin = 1000.;
     // The hollow core. Per height bin of coreHeight voxels the innermost data winding is the coil of its coreRank-th
     // lowest point (bins without points take their nearest's); the winding offset puts the lowest of these at
     // coreMargin, and in every level the cells whose corners all lie below the innermost data winding at their
