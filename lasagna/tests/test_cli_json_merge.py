@@ -73,6 +73,30 @@ class MergeCfgsArgSpellingTest(unittest.TestCase):
 		self.assertEqual(merged["args"], {"mesh-step": 50, "model_init": "ext"})
 		self.assertEqual(merged["init"], {"steps": 20, "lr": 1.0})
 
+	def test_other_spelling_replaces_a_selector_whole(self):
+		# A full stored-surface reference, then a later selector for another
+		# surface under the other spelling: the selector must reach the reader
+		# as written, with none of the earlier reference's keys.
+		ref_a = {"store": "s", "generation": "g", "object": "surface-a", "version": "v"}
+		sel_b = {"type": "surface", "uuid": "surface-b"}
+		merged = cli_json.merge_cfgs([
+			self._write("a.json", {"args": {"model-init": "ext", "tifxyz-init": ref_a}}),
+			self._write("b.json", {"args": {"tifxyz_init": sel_b}}),
+		])
+		self.assertEqual(merged["args"], {"model-init": "ext", "tifxyz_init": sel_b})
+		args = cli_json.parse_args(_parser(), [
+			self._write("c.json", {"args": {"tifxyz-init": ref_a}}),
+			self._write("d.json", {"args": {"tifxyz_init": sel_b}}),
+		])
+		self.assertEqual(args.tifxyz_init, sel_b)
+
+	def test_same_spelling_nested_values_still_merge(self):
+		merged = cli_json.merge_cfgs([
+			self._write("a.json", {"args": {"init-grow": {"steps": 10, "lr": 1.0}}}),
+			self._write("b.json", {"args": {"init-grow": {"steps": 20}}}),
+		])
+		self.assertEqual(merged["args"], {"init-grow": {"steps": 20, "lr": 1.0}})
+
 	def test_same_spelling_in_every_layer_is_unchanged(self):
 		args = self._parse({"args": {"model-init": "ext"}}, {"args": {"model-init": "seed"}})
 		self.assertEqual(args.model_init, "seed")

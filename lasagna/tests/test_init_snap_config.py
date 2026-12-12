@@ -285,6 +285,18 @@ class InitSnapModelInitOverrideTest(unittest.TestCase):
 		self.assertIn(".lasagna.json", msg)
 		self.assertIn("init_mode='cylinder_seed'", out)
 
+	def test_mixed_spelling_surface_selector_replaces_an_earlier_reference(self) -> None:
+		# A layer pins surface A by full reference; a later layer selects surface B
+		# under the other spelling. The parsed argument must be B's selector alone.
+		ref_a = {"store": "store-a", "generation": "gen-1", "object": "surface-a", "version": "ver-1"}
+		sel_b = {"type": "surface", "uuid": "surface-b"}
+		pinned = self._write_named_cfg("pinned.json", {"model-init": "ext", "tifxyz-init": ref_a})
+		select = self._write_named_cfg("select.json", {"tifxyz_init": sel_b})
+		args = self._parse_layers([CONFIG, pinned, select])
+		self.assertEqual(args.model_init, "ext")
+		self.assertEqual(args.tifxyz_init, sel_b)
+		self.assertEqual(args.init_mode, "cylinder_seed")
+
 	def test_mixed_spelling_seed_after_a_source_keeps_the_shell_mode(self) -> None:
 		ext = self._write_named_cfg("ext.json", {"model_init": "ext", "tifxyz_init": "surf_tifxyz"})
 		seed = self._write_named_cfg("seed.json", {"model-init": "seed", "tifxyz-init": None})

@@ -88,7 +88,9 @@ def merge_cfgs(paths: list[str]) -> dict:
 	Nested objects merge key by key. Under ``args``, keys are compared by
 	``_arg_key``, so ``model_init`` in a later file replaces ``model-init`` from
 	an earlier one (and the reverse), and the merged ``args`` holds one key per
-	argument, spelled as the file that set it last spelled it.
+	argument, spelled as the file that set it last spelled it. A value set under
+	another spelling replaces the earlier value whole; a value set under the same
+	spelling merges with it as before.
 	"""
 	def _merge(a: object, b: object) -> object:
 		if isinstance(a, dict) and isinstance(b, dict):
@@ -106,15 +108,18 @@ def merge_cfgs(paths: list[str]) -> dict:
 			return b
 		out = dict(a) if isinstance(a, dict) else {}
 		for k, v in b.items():
+			if k in out:
+				# Same spelling: nested values merge key by key, as before.
+				out[k] = _merge(out[k], v)
+				continue
 			name = _arg_key(k)
-			prev = [old for old in out if _arg_key(old) == name]
-			if prev:
-				old_v = out[prev[-1]]
-				for old in prev:
-					del out[old]
-				out[k] = _merge(old_v, v)
-			else:
-				out[k] = v
+			for old in [old for old in out if _arg_key(old) == name]:
+				# Another spelling of the same argument: the later layer's value
+				# replaces the earlier one whole. Values such as a stored-surface
+				# selector in ``tifxyz-init`` must reach the reader as written, not
+				# combined with the keys of an earlier reference.
+				del out[old]
+			out[k] = v
 		return out
 
 	def _merge_top(a: dict, b: dict) -> dict:
