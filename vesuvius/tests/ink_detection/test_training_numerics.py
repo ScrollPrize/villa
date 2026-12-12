@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -458,3 +460,167 @@ def test_real_training_entry_preserves_prepare_sync_and_ema_numerics(
     torch.testing.assert_close(checkpoint["ema_model"]["value"], torch.tensor(0.9))
     assert checkpoint["model"]["counter"].item() == 2
     assert checkpoint["ema_model"]["counter"].item() == 2
+
+
+def _train_then_resume(tmp_path: Path, monkeypatch, damage, metric="val_loss"):
+    """Run two launches on CPU; damage(output) edits the files between them."""
+    import vesuvius.ink_detection.data.dataset as dataset_module
+    import vesuvius.ink_detection.models.model as model_module
+    import vesuvius.ink_detection.training.losses as losses_module
+    import vesuvius.ink_detection.training.optimizers as optimizers_module
+    import vesuvius.ink_detection.training.samplers as samplers_module
+
+    class _ValidatedDataset(_SyntheticTrainingDataset):
+        def __init__(self, config, *, do_augmentations, patches=None, segments=None):
+            super().__init__(
+                config,
+                do_augmentations=do_augmentations,
+                patches=patches,
+                segments=segments,
+            )
+            self.validation_patches = [0]
+
+    monkeypatch.setattr(dataset_module, "InkDataset", _ValidatedDataset)
+    monkeypatch.setattr(
+        model_module, "make_model", lambda config: _SyntheticTrainingModel()
+    )
+    monkeypatch.setattr(
+        losses_module, "create_loss", lambda config: _SyntheticTrainingLoss()
+    )
+    monkeypatch.setattr(
+        optimizers_module,
+        "create_training_optimizer",
+        lambda model, config: torch.optim.SGD(model.parameters(), lr=0.1),
+    )
+    monkeypatch.setattr(
+        samplers_module,
+        "build_sampling_policy",
+        lambda patches, config, batch_size: SimpleNamespace(
+            batch_sampler=None,
+            shuffle=False,
+            sampler=None,
+            generator=None,
+            audit={},
+        ),
+    )
+    monkeypatch.setattr(
+        train_module,
+        "create_training_scheduler",
+        lambda optimizer, config: torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda step: 1.0
+        ),
+    )
+
+    output = tmp_path / "output"
+    authored = _training_mapping()
+    authored.update(
+        {
+            "num_iterations": 2,
+            "out_dir": str(output),
+            "mixed_precision": "no",
+            "dataloader_workers": 0,
+            "pin_memory": False,
+            "val_every": 1,
+            "val_steps": 1,
+            "save_every": 1,
+            "log_every": 99,
+            "best_checkpoint_metric": metric,
+        }
+    )
+    authored["model_config"]["pretrained_backbone"] = "synthetic"
+    first_path = tmp_path / "first.json"
+    first_path.write_text(json.dumps(authored), encoding="utf-8")
+    assert train_module._run_training(stage_training_request(first_path)) == 0
+
+    damage(output)
+
+    authored.update(
+        {"num_iterations": 3, "checkpoint": str(output / "ckpt_000001.pth")}
+    )
+    second_path = tmp_path / "second.json"
+    second_path.write_text(json.dumps(authored), encoding="utf-8")
+    assert train_module._run_training(stage_training_request(second_path)) == 0
+    return output
+
+
+def _write_record(output: Path, **changes):
+    record_path = output / "best_checkpoint.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.update(changes)
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_resume_keeps_the_best_checkpoint_value_of_the_earlier_launch(
+    tmp_path: Path, monkeypatch
+):
+    seen = {}
+
+    def damage(output):
+        # An earlier launch reached a loss that no later validation here can beat.
+        _write_record(output, value=-1.0)
+        seen["bytes"] = (output / "best_val_loss.pth").read_bytes()
+
+    output = _train_then_resume(tmp_path, monkeypatch, damage)
+    record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+    assert record["value"] == -1.0
+    assert (output / "best_val_loss.pth").read_bytes() == seen["bytes"]
+
+
+@pytest.mark.parametrize("metric", ["val_loss", None])
+@pytest.mark.parametrize("content", ["", '{"checkpoint": "best_val_lo'])
+def test_resume_survives_an_interrupted_best_record(
+    tmp_path: Path, monkeypatch, metric, content
+):
+    # An interrupted write leaves the record empty or truncated.
+    output = _train_then_resume(
+        tmp_path,
+        monkeypatch,
+        lambda out: (out / "best_checkpoint.json").write_text(content, "utf-8"),
+        metric=metric,
+    )
+    if metric is not None:
+        record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+        assert math.isfinite(record["value"])
+
+
+@pytest.mark.parametrize(
+    "metric, value, bad_metric",
+    [
+        ("val_loss", float("nan"), "val_loss"),
+        ("val_balanced_accuracy", float("inf"), "val_balanced_accuracy"),
+        ("val_loss", "0.1", "val_loss"),
+        ("val_loss", None, "val_loss"),
+        ("val_loss", -1.0, "val_balanced_accuracy"),
+    ],
+)
+def test_resume_ignores_an_unusable_best_record_value(
+    tmp_path: Path, monkeypatch, metric, value, bad_metric
+):
+    output = _train_then_resume(
+        tmp_path,
+        monkeypatch,
+        lambda out: _write_record(out, metric=bad_metric, value=value),
+        metric=metric,
+    )
+    record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+    assert isinstance(record["value"], float) and math.isfinite(record["value"])
+    assert record["value"] != value
+
+
+@pytest.mark.parametrize("damage", ["missing", "empty", "truncated"])
+def test_resume_replaces_a_best_model_that_is_gone_or_unreadable(
+    tmp_path: Path, monkeypatch, damage
+):
+    def break_model(output):
+        _write_record(output, value=-1.0)
+        model = output / "best_val_loss.pth"
+        if damage == "missing":
+            model.unlink()
+        else:
+            size = model.stat().st_size // 2 if damage == "truncated" else 0
+            os.truncate(model, size)
+
+    output = _train_then_resume(tmp_path, monkeypatch, break_model)
+    record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+    assert record["value"] != -1.0
+    train_module.load_checkpoint(output / "best_val_loss.pth")
