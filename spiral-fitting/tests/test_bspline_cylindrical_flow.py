@@ -170,15 +170,23 @@ class BSplineCylindricalGradientTests(unittest.TestCase):
         torch.testing.assert_close(flow.flows[1].grad, reference_hr.grad)
         self.assertIsNone(flow._pending_field_graphs)
 
-    def _accumulator_and_reference(self, dtype):
+    def _accumulator_and_reference(self, dtype, warm_dtype=None, between=None):
         # The training sampler of CylindricalFlowField (persistent accumulator)
         # and the plain _sample_lattice on a copy of the parameters, both
-        # backpropagated from the same loss.
+        # backpropagated from the same loss. warm_dtype: run one full
+        # iteration in that dtype first, then convert the field to dtype.
+        # between(flow, pts): called after backward, before the handoff.
         torch.manual_seed(5)
-        flow = CylindricalFlowField(torch.tensor([12, 12, 12]), num_stages=2).to(dtype)
+        flow = CylindricalFlowField(torch.tensor([12, 12, 12]), num_stages=2).to(warm_dtype or dtype)
         with torch.no_grad():
             flow.flows[0].normal_(std=0.1)
             flow.flows[1].normal_(std=0.1)
+        if warm_dtype is not None:
+            flow.get_sampler(1)(torch.rand(7, 3, dtype=warm_dtype)).square().mean().backward()
+            flow.apply_accumulated_field_grad()
+            for param in flow.flows:
+                param.grad = None
+            flow = flow.to(dtype)
         pts = torch.rand(53, 3, dtype=dtype, requires_grad=True)
         ref_pts = pts.detach().clone().requires_grad_(True)
         ref = [p.detach().clone().requires_grad_(True) for p in flow.flows]
@@ -192,8 +200,29 @@ class BSplineCylindricalGradientTests(unittest.TestCase):
         out = flow.get_sampler(1)(pts)
         self.assertTrue(flow._cyl_acc_armed)
         out.square().mean().backward()
+        if between is not None:
+            between(flow, pts)
         flow.apply_accumulated_field_grad()
         return flow, pts, out, ref, ref_pts, ref_out
+
+    def test_sampler_built_under_no_grad_keeps_pending_gradients(self):
+        # A sampler for evaluation, built between backward and the handoff,
+        # must not disarm the accumulators of the training iteration.
+        def evaluation_sampler(flow, pts):
+            with torch.no_grad():
+                flow.get_sampler(1)(pts.detach())
+        flow, pts, out, ref, ref_pts, ref_out = self._accumulator_and_reference(
+            torch.float32, between=evaluation_sampler)
+        for param, reference in zip(flow.flows, ref):
+            torch.testing.assert_close(param.grad, reference.grad, rtol=1e-5, atol=1e-7)
+
+    def test_float32_field_converted_to_float64_rearms_accumulators(self):
+        # A field used in float32 and then converted keeps working: the
+        # accumulators follow the dtype of the leaves.
+        flow, pts, out, ref, ref_pts, ref_out = self._accumulator_and_reference(
+            torch.float64, warm_dtype=torch.float32)
+        for param, reference in zip(flow.flows, ref):
+            torch.testing.assert_close(param.grad, reference.grad, rtol=1e-10, atol=1e-14)
 
     def test_accumulator_backward_matches_eager_indexing(self):
         # Outputs and every gradient match indexing.

@@ -973,11 +973,14 @@ class CylindricalFlowField(_DirectSampledFlowField):
         # scatter their gradients into persistent accumulators (see
         # _GatherCorners) that become the leaves' gradients in
         # apply_accumulated_field_grad.
-        self._cyl_acc_armed = False
-        if (type(self)._sample_lattice is CylindricalFlowField._sample_lattice
+        # A sampler built under no_grad keeps what an earlier backward left.
+        if torch.is_grad_enabled():
+            self._cyl_acc_armed = False
+        if (torch.is_grad_enabled() and type(self)._sample_lattice is CylindricalFlowField._sample_lattice
                 and leaves[0].requires_grad and leaves[1].requires_grad):
             accs = self._cyl_accs
-            if accs is None or any(a.shape != l.shape for a, l in zip(accs, leaves)):
+            if accs is None or any((a.shape, a.dtype, a.device) != (l.shape, l.dtype, l.device)
+                                   for a, l in zip(accs, leaves)):
                 self._cyl_accs = tuple(torch.zeros_like(l.detach()) for l in leaves)
             else:
                 accs[0].zero_()
