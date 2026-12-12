@@ -718,6 +718,8 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         options.bendChange = band.bendChange;
         options.twist = band.twist;
         options.twistFree = band.twistFree;
+        options.twistLesser = band.twistLesser;
+        options.movingGuide = band.movingGuide;
         options.tolerance = band.tolerance;
         options.start = firstStage && first ? first : &reference;
         if (firstStage && band.firstBand > 0) { options.band = band.firstBand; options.bandUnder = band.firstBandUnder; }
@@ -725,6 +727,8 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         const auto solveStarted = std::chrono::steady_clock::now();
         const auto before = std::move(field);
         options.before = firstStage ? initial : &before;
+        if (!firstStage && band.levelBand) options.around = &before;
+        options.joint = !firstStage && band.joint;
         field = solveWindingField(xyz, value, weight, boundXyz, boundLow, boundHigh, boundWeight, normalXyz, normal, normalWeight, low, high, options);
         WindingBandStage info;
         info.stage = stage; info.cell = options.cell; info.field = &field; info.surface = &reference; info.held = &held;

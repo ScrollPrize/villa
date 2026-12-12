@@ -39,9 +39,13 @@ inline vc::geometry::WindingBandOptions windingBandOptions(const nlohmann::json&
     o.stages = band.value("stages", 4);
     o.levels = band.value("levels", o.levels);
     o.cells = band.value("cells", o.cells);
+    o.levelBand = band.value("level_band", o.levelBand);
+    o.movingGuide = band.value("moving_guide", o.movingGuide);
+    o.joint = band.value("joint", o.joint);
     o.bendChange = band.value("bend_change", o.bendChange);
     o.twist = band.value("twist", o.twist);
     o.twistFree = band.value("twist_free", o.twistFree);
+    o.twistLesser = band.value("twist_lesser", o.twistLesser);
     o.tolerance = band.value("tolerance", o.tolerance);
     o.pull = band.value("pull", o.pull); o.bend = band.value("bend", o.bend); o.fold = band.value("fold", o.fold); o.reach = band.value("reach", o.reach);
     o.surface = {band.value("shape", o.surface.shape), band.value("size_soft", o.surface.soft), band.value("size_firm", o.surface.firm), band.value("size_band", o.surface.band)};

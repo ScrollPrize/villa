@@ -162,12 +162,12 @@ struct ShapeSlope {
         share[i] = energy;
     }
 };
-// Whether point i is in the field.
+// Whether point i is in the field (with `among`: and was so there).
 struct InField {
-    Lattice lattice; Places places; const double* values; const double* x; double* out;
+    Lattice lattice; Places places; const double* values; const double* x; double* out; const double* among = nullptr;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         double value, gradient[3];
-        out[i] = sampleField(lattice, places, values, x + 3*i, value, gradient) ? 1. : 0.;
+        out[i] = (!among || among[i] > 0) && sampleField(lattice, places, values, x + 3*i, value, gradient) ? 1. : 0.;
     }
 };
 // The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
@@ -449,8 +449,9 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     auto shareShape = backend.template array<double>(count), sharePull = backend.template array<double>(count);
     auto allowance = backend.template array<double>(count), limited = backend.template array<double>(numbers);
     // The energy at x, its slope's two parts and the field's slope there.
-    // The points the field pulls: those in it at the start. One that came into the field on the way would bring its whole
-    // pull with it at once, a step up in the energy that no line search passes.
+    // The points the field pulls: those in it at the start and ever since. One that came into the field on the way, or
+    // back into it, would bring its whole pull with it at once, a step up in the energy that no line search passes: a
+    // single such point just outside the field's border holds every step of all points to next to nothing.
     auto pulled = backend.template array<double>(count);
     backend.each(count, InField{lattice, places, values.data(), at.data(), pulled.data()});
     const auto energy = [&](const double* x, double* toShape, double* toPull, double* rising) {
@@ -523,36 +524,57 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
             sharp = next;
         }
         // The longest part of the step that lowers the energy: no point farther than a cell of the field, none farther
-        // than a quarter of the grid's step against the next point. First each point within those limits on its own
-        // (else the one point that would go farthest holds back all others), then, if that gains nothing, the whole
-        // step scaled to them.
-        double length = 1;
-        bool stepped = false, attempt1 = false;
-        for (int attempt = 0; attempt < 2 && !stepped; ++attempt) {
-            attempt1 = attempt == 1;
-            if (!attempt) {
-                backend.each(count, Allowance{fit.rows, fit.columns, lattice.cell, .25 * fit.step, move.data(), allowance.data()});
-                backend.each(numbers, Allowed{fit.rows, fit.columns, allowance.data(), move.data(), limited.data()});
-                outcome.limited += backend.sum(count, HeldBack{allowance.data()}) / double(count);
-            } else backend.each(numbers, Copy{move.data(), limited.data()});
-            const double reach = longest(limited.data()), strain = attempt ? std::sqrt(-backend.least(count, Strain{fit.rows, fit.columns, limited.data()})) : 0.;
+        // than a quarter of the grid's step against the next point. Each point within those limits on its own (else the
+        // one point that would go farthest holds back all others), and, unless that is taken whole, also the whole step
+        // scaled to them: the one that lowers the energy more (points limited each on its own no longer step together,
+        // and what is left of such a step may lower the energy only over next to no length).
+        struct Tried { bool stepped = false; double length = 1, energy = 0, reach = 0; int halvings = 0; };
+        const auto each = [&] {
+            backend.each(count, Allowance{fit.rows, fit.columns, lattice.cell, .25 * fit.step, move.data(), allowance.data()});
+            backend.each(numbers, Allowed{fit.rows, fit.columns, allowance.data(), move.data(), limited.data()});
+        };
+        const auto search = [&](bool whole) {
+            Tried tried;
+            if (whole) backend.each(numbers, Copy{move.data(), limited.data()}); else each();
+            tried.reach = longest(limited.data());
+            const double strain = whole ? std::sqrt(-backend.least(count, Strain{fit.rows, fit.columns, limited.data()})) : 0.;
             // The limited step is within the limits point by point already: scaled as a whole it would be held back by
             // the few points where neighbours' limits differ.
-            length = attempt ? std::min(1., std::min(reach > lattice.cell ? lattice.cell / reach : 1., strain > .25 * fit.step ? .25 * fit.step / strain : 1.)) : 1.;
+            tried.length = whole ? std::min(1., std::min(tried.reach > lattice.cell ? lattice.cell / tried.reach : 1., strain > .25 * fit.step ? .25 * fit.step / strain : 1.)) : 1.;
             // Down the slope alone: as far as the limits let the farthest point go, then halved as the energy asks.
-            if (downhill && reach > 0) length = std::min(lattice.cell, .25 * fit.step) / reach;
-            for (int halvings = 0; halvings < 30; ++halvings, length *= .5) {
-                backend.each(numbers, Combine{at.data(), length, limited.data(), trial.data()});
-                const double there = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
-                if (there < now) { now = there; stepped = true; break; }
+            if (downhill && tried.reach > 0) tried.length = std::min(lattice.cell, .25 * fit.step) / tried.reach;
+            for (; tried.halvings < 30; ++tried.halvings, tried.length *= .5) {
+                backend.each(numbers, Combine{at.data(), tried.length, limited.data(), trial.data()});
+                tried.energy = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
+                if (tried.energy < now) { tried.stepped = true; break; }
+            }
+            return tried;
+        };
+        Tried taken = search(false);
+        outcome.limited += backend.sum(count, HeldBack{allowance.data()}) / double(count);
+        bool attempt1 = false;
+        if (!taken.stepped || taken.halvings) {
+            const Tried whole = search(true);
+            if (whole.stepped && (!taken.stepped || whole.energy < taken.energy)) { taken = whole; attempt1 = true; }
+            else if (taken.stepped) {
+                // The first again: the trial and what goes with it are the last searched.
+                each();
+                backend.each(numbers, Combine{at.data(), taken.length, limited.data(), trial.data()});
+                taken.energy = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
             }
         }
+        const bool stepped = taken.stepped;
+        const double length = taken.length;
+        if (stepped) now = taken.energy;
         if (!stepped) ++outcome.missed;
         else if (downhill) ++outcome.downhill;
         else if (attempt1) ++outcome.scaled;
         else if (length < 1) ++outcome.shortened;
         else ++outcome.whole;
-        if (stepped) { std::swap(at, trial); std::swap(slopeShape, trialShape); std::swap(slopePull, trialPull); std::swap(rise, trialRise); }
+        if (stepped) {
+            std::swap(at, trial); std::swap(slopeShape, trialShape); std::swap(slopePull, trialPull); std::swap(rise, trialRise);
+            backend.each(count, InField{lattice, places, values.data(), at.data(), pulled.data(), pulled.data()});
+        }
     };
 
     // The regions: tiles of `side` points a side, in four colours (RegionalSolve.hpp); used with fit.sweeps when there
@@ -661,7 +683,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // and not cycle by cycle: the points go back and forth). A tile settles when its full step's predicted drop is
     // below `converge` of the energy per tile.
     constexpr int stallCycles = 5;
-    constexpr double stallMove = 1e-3, converge = 1e-3;
+    constexpr double stallMove = 1e-4, converge = 1e-3;
     auto far = backend.template array<double>(count), checked = backend.template array<double>(count);
     for (;; ++outcome.steps) {
         if (outcome.steps % stallCycles == 0) {

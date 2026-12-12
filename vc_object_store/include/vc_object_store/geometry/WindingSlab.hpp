@@ -119,7 +119,11 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
 struct WindingBandOptions {
     int stages = 4, levels = 2;
     double cells = 4, firstBand = 0, firstBandUnder = 0;
-    double bendChange = 3e-4, twist = .1, twistFree = 0, tolerance = .1;
+    // After the first stage: the band is around the level set 0 of the stage before's field in place of the surface
+    // (`levelBand`), so it is centred anew at every stage; with `joint` its `levels` are one system
+    // (WindingFieldOptions::joint).
+    bool levelBand = false, joint = false, movingGuide = false;  // movingGuide: WindingFieldOptions
+    double bendChange = 3e-4, twist = .1, twistFree = 0, twistLesser = 0, tolerance = .1;
     double pull = .3, bend = 1, fold = 10, reach = 1;
     WindingSurfaceCells surface;
 };

@@ -123,6 +123,8 @@ template<class Field> FieldNodes fieldNodes(const Field& field)
 // after along the first (+1), before or after along the second (+2). Any other node is looked up by its place.
 constexpr int nearby = 18;
 VC_WINDING_FIELD_FN int besideEdge(int pair, bool afterFirst, bool afterSecond) { return sides + 4 * pair + (afterFirst ? 1 : 0) + (afterSecond ? 2 : 0); }
+// The side across the node from a side of `beside`.
+VC_WINDING_FIELD_FN int acrossSide(int side) { return side < sides ? side ^ 1 : sides + 4 * ((side - sides) / 4) + 3 - (side - sides) % 4; }
 struct Net {
     Places places; const Index* beside;  // beside: null on the host, where every node is looked up
     VC_WINDING_FIELD_FN bool has(Index n) const { return n != places.none; }
@@ -203,6 +205,7 @@ struct LevelInput : PlacedNodes {
     std::array<double,3> direction{};          // toward rising values: what the level without a coarser one starts along
     std::vector<double> start;                 // nodes: what that level starts as instead, when not empty
     std::vector<uint8_t> solve;                // nodes: the ones the level solves, when not empty; else those of Focus
+    std::vector<double> own;                   // nodes, with joint levels: 1 for a node with a value of its own, 0 for one that has the coarser level's
     // Least-squares rows, each on the 8 corners of a cell: the row's value is pulled into [low, high].
     // The rows of one cell act together, as one matrix on its corners.
     std::vector<Index> rowCell;                // rows: the row's cell in the lists below
@@ -223,10 +226,13 @@ struct SolveOptions {
     double change = 0;            // weight of the change of the curvature
     double twist = 0;             // weight of the double bending of the sheets
     double twistFree = 0;         // > 0: the double bending, of sheets `spacing` apart, past which its cost stops growing
+    double twistLesser = 0;       // > 0: the lesser bending alone is charged, see twistAt; the bending (per `spacing`) under which it fades
     double straight = 0;          // the factor on the squared second derivative along each node's own direction of the X-Y plane
     double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
     double smooth = 0;            // voxels over which the directions are held alike
     double least = 0;   // the least rise along a node's guide, windings per voxel
+    bool moving = false;  // the guides are chosen anew from the field before every Newton step
+    bool joint = false;   // the levels are one system: see Joined
     int rising = -1;    // >= 0: every node's guide is this axis
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
     double start = 1, floor = 0;  // the barrier weight a level starts and ends at, over the full one
@@ -253,6 +259,10 @@ struct LevelOutcome {
     double solveSeconds = 0;  // the rounds and the checks
 };
 
+template<class T> struct Zero {
+    T* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = T(0); }
+};
 struct Fill {
     double* out; double value;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = value; }
@@ -265,6 +275,16 @@ struct Copy {
 struct Combine {
     const double* a; double scale; const double* b; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = a[n] + scale * b[n]; }
+};
+// With joint levels (Joined), own = 1 for a node with a value of its own and 0 for one of the rim:
+// a node with its own value takes `in`; a rim node has `in` added.
+struct Owned {
+    const double* own; const double* in; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (own[n] != 0) out[n] = in[n]; }
+};
+struct Rimmed {
+    const double* own; const double* in; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (own[n] == 0) out[n] += in[n]; }
 };
 struct Multiply {
     const double* a; const double* b; double* out;
@@ -350,6 +370,14 @@ VC_WINDING_FIELD_FN void nodeGradient(const double* x, Net near, int64_t n, doub
 // With graded layers also by the layers between the node and the target along Z: the gradient at a node says
 // nothing of the spacing of the layers nearer the centre.
 // The solved nodes as the host gives them.
+struct Owns {
+    const double* own; Index* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = own[n] != 0; }
+};
+struct CopyIndex {
+    const Index* in; Index* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = in[n]; }
+};
 struct Given {
     const uint8_t* given; Index* solved;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const { solved[n] = given[n]; return double(solved[n]); }
@@ -670,9 +698,14 @@ VC_WINDING_FIELD_FN bool flexAt(const Net& near, const double* x, int64_t n, int
 // side; the numbers are taken anew before every Newton step, and TwistChange gives the line search what the step
 // leaves out. Per node 7 numbers: C as xx, yy, zz, xy, xz, yz, and the product; all zero where the node has no
 // such term (a node beside it has no field, or the field has no slope there).
+//
+// With a floor (twistLesser): the square of the product over the squared size of the two bendings, T11^2 + 2 T12^2 +
+// T22^2, plus the floor. Where the sheet bends one way much more than the other that is the square of the lesser
+// bending, whatever the greater: a sharp straight fold costs nothing, a ridge that curves along its length or a
+// dome does, and blunting the fold does not lower it. The Newton step has the divisor of the field as it was.
 constexpr int twistNumbers = 7;
 // The field's double bending at n and its numbers there, of x + length * step (`step` may be null). False where it has none.
-VC_WINDING_FIELD_FN bool twistAt(const Net& near, const double* x, const double* step, double length, int64_t n, double of[twistNumbers])
+VC_WINDING_FIELD_FN bool twistAt(const Net& near, const double* x, const double* step, double length, int64_t n, double of[twistNumbers], double* bent = nullptr)
 {
     // The values at the node and the 18 beside it (not the 8 at the corners).
     double at[27];
@@ -718,6 +751,7 @@ VC_WINDING_FIELD_FN bool twistAt(const Net& near, const double* x, const double*
         of[3 + e] = t22*t1[a]*t1[b] + t11*t2[a]*t2[b] - t12*(t1[a]*t2[b] + t1[b]*t2[a]);
     }
     of[6] = t11*t22 - t12*t12;
+    if (bent) *bent = t11*t11 + 2*t12*t12 + t22*t22;
     return true;
 }
 // C : H of x at m, with the numbers `of` of m.
@@ -785,24 +819,25 @@ VC_WINDING_FIELD_FN double twistCost(double g, double limit) { return limit > 0 
 VC_WINDING_FIELD_FN double twistHeld(double g, double limit) { return limit > 0 ? 1 / (1 + g * g / (limit * limit)) : 1.; }
 // The change of a node's double bending energy over `length` of the step, less what the Newton step's system has of it.
 struct TwistChange {
-    Net near; const double* x; const double* step; double length, twisted, limit;
+    Net near; const double* x; const double* step; double length, twisted, limit, floor;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        double was[twistNumbers], now[twistNumbers];
-        if (!twistAt(near, x, nullptr, 0, n, was)) return 0.;
+        double was[twistNumbers], now[twistNumbers], bentWas = 0, bentNow = 0;
+        if (!twistAt(near, x, nullptr, 0, n, was, &bentWas)) return 0.;
         const double linear = was[6] + length * twistSum(step, near, n, was);
-        const double whole = twistAt(near, x, step, length, n, now) ? now[6] : 0.;
+        const double whole = twistAt(near, x, step, length, n, now, &bentNow) ? now[6] : 0.;
+        if (floor > 0) return twisted * (whole * whole / (bentNow + floor) - linear * linear / (bentWas + floor));
         return twisted * (twistCost(whole, limit) - twistCost(was[6], limit) - twistHeld(was[6], limit) * (linear * linear - was[6] * was[6]));
     }
 };
 // The numbers of the double bending at a node, from the field as it is.
 struct Twist {
-    Net near; const double* x; double limit; float* twist;
+    Net near; const double* x; double limit, floor; float* twist;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         float* of = twist + twistNumbers * n;
-        double numbers[twistNumbers];
-        const bool has = twistAt(near, x, nullptr, 0, n, numbers);
-        // What the step keeps of the square is on the numbers as its root.
-        const double kept = has ? sqrt(twistHeld(numbers[6], limit)) : 0.;
+        double numbers[twistNumbers], bent = 0;
+        const bool has = twistAt(near, x, nullptr, 0, n, numbers, &bent);
+        // What the step keeps of the square (or its divisor) is on the numbers as its root.
+        const double kept = !has ? 0. : floor > 0 ? sqrt(1 / (bent + floor)) : sqrt(twistHeld(numbers[6], limit));
         for (int a = 0; a < twistNumbers; ++a) of[a] = has ? float(kept * numbers[a]) : 0;
     }
 };
@@ -949,6 +984,25 @@ struct Restrict {
         out[m] = total;
     }
 };
+// With joint levels: a coarse node carries the finer level's rim nodes around it, so the diagonal of its unknown has
+// theirs, by the squared shares (inverse = 1 / diagonal, of both levels).
+struct RimDiagonal {
+    Lattice coarse; Places coarseAt; Lattice fine; Places fineAt;
+    const double* own; const double* fineInverse; double* inverse;
+    VC_WINDING_FIELD_FN void operator()(int64_t m) const {
+        int64_t ijk[3], centre[3];
+        coarseAt.where(m, ijk);
+        for (int a = 0; a < 3; ++a) centre[a] = int64_t(floor((coarse.origin[a] + coarse.cell * double(ijk[a]) - fine.origin[a]) / fine.cell + .5));
+        double total = 0;
+        for (int dk = -1; dk <= 1; ++dk) for (int dj = -1; dj <= 1; ++dj) for (int di = -1; di <= 1; ++di) {
+            const Index f = fineAt.find(centre[0] + di, centre[1] + dj, centre[2] + dk);
+            if (f == fineAt.none || own[f] != 0) continue;
+            const double w = (di ? .5 : 1.) * (dj ? .5 : 1.) * (dk ? .5 : 1.);
+            total += w * w / fineInverse[f];
+        }
+        if (total > 0) inverse[m] = 1 / (1 / inverse[m] + total);
+    }
+};
 // Takes a coarse node out of the solved ones unless all 27 fine nodes around it, the nodes its correction
 // reaches, are solved on the finer level: the coarse system then has the finer one's fixed nodes. Returns 1 for a node kept.
 struct Nest {
@@ -982,33 +1036,39 @@ struct Shift {
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { x[n] += by; }
 };
 
-// The guard against pockets. Every node has a guide: the grid axis and sense along which the
-// field it starts with (the coarser level's) rises most on both sides. The field must keep
+// The guard against pockets. Every node has a guide: the line through it and two of its 18 nearest neighbours
+// (along one grid axis or across two) and the sense along which the field it starts with (the coarser level's)
+// rises most per length on both sides; with `moving` guides, the field as it is before each Newton step, so the
+// guide turns with the sheets as a fold forms and does not hang on the start. The field must keep
 // rising along it, from the neighbour before to the node to the neighbour after, by at least
 // the node's margin; a node between a lower and a higher neighbour is no pocket.
 struct Guard { Net near; const Index* up; const double* margin; };
 VC_WINDING_FIELD_FN Index higher(const Guard& g, int64_t n) { return g.up[n] < 0 ? -1 : g.near.at(n, g.up[n]); }
-VC_WINDING_FIELD_FN Index lower(const Guard& g, int64_t n) { return g.up[n] < 0 ? -1 : g.near.at(n, g.up[n] ^ 1); }
+VC_WINDING_FIELD_FN Index lower(const Guard& g, int64_t n) { return g.up[n] < 0 ? -1 : g.near.at(n, acrossSide(g.up[n])); }
 // Chooses the guide (up: the side of the higher neighbour, -1 for a node without neighbours) and
 // the margin: `least`, or half the rise the start has when that is less. Returns 1 for a node
 // whose start rises along no axis.
 struct Guide {
     Net near; const double* x; double least; Index* up; double* margin; int only;  // only >= 0: along that axis alone
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        int best = -1; double rise = -1;
-        for (int a = 0; a < 3; ++a) {
+        int best = -1; double rise = -1, length = 1;
+        // The 9 lines: sides 2a and 2a + 1 along an axis, then per pair of axes the two diagonals.
+        for (int line = 0; line < 9; ++line) {
+            const int a = line < 3 ? line : -1;
             if (only >= 0 && a != only) continue;
-            const Index below = near.at(n, 2*a), above = near.at(n, 2*a + 1);
+            const int side = a >= 0 ? 2*a + 1 : sides + 4 * ((line - 3) / 2) + ((line - 3) % 2 ? 3 : 1);
+            const double far = a >= 0 ? 1. : 1.4142135623730951;
+            const Index below = near.at(n, acrossSide(side)), above = near.at(n, side);
             if (below < 0 && above < 0) continue;
             const double after = above >= 0 ? x[above] - x[n] : 0., before = below >= 0 ? x[n] - x[below] : 0.;
             const bool both = below >= 0 && above >= 0;
-            const double score = !both ? fabs(after + before) : after * before > 0 ? fmin(fabs(after), fabs(before)) : 0.;
-            if (score > rise) { rise = score; best = 2*a + (after + before > 0 ? 1 : 0); }
+            const double score = (!both ? fabs(after + before) : after * before > 0 ? fmin(fabs(after), fabs(before)) : 0.) / far;
+            if (score > rise) { rise = score; length = far; best = after + before > 0 ? side : acrossSide(side); }
         }
-        // A node that rises along no axis (strongly curved sheets on a coarse grid) has no guide: no barrier there.
+        // A node that rises along no line (strongly curved sheets on a coarse grid) has no guide: no barrier there.
         const bool stuck = best >= 0 && !(rise > 0);
         if (stuck) best = -1;
-        up[n] = best; margin[n] = best < 0 ? 0. : fmin(least, .5 * rise);
+        up[n] = best; margin[n] = best < 0 ? 0. : length * fmin(least, .5 * rise);
         return stuck ? 1. : 0.;
     }
 };
@@ -1021,16 +1081,20 @@ struct Unstick {
         out[n] = x[n];
         double rise = -1, widest = 0, middle = 0;
         bool any = false;
-        for (int a = 0; a < 3; ++a) {
+        // The 9 lines of Guide.
+        for (int line = 0; line < 9; ++line) {
+            const int a = line < 3 ? line : -1;
             if (only >= 0 && a != only) continue;
-            const Index below = near.at(n, 2*a), above = near.at(n, 2*a + 1);
+            const int side = a >= 0 ? 2*a + 1 : sides + 4 * ((line - 3) / 2) + ((line - 3) % 2 ? 3 : 1);
+            const double far = a >= 0 ? 1. : 1.4142135623730951;
+            const Index below = near.at(n, acrossSide(side)), above = near.at(n, side);
             if (below < 0 && above < 0) continue;
             any = true;
             const double after = above >= 0 ? x[above] - x[n] : 0., before = below >= 0 ? x[n] - x[below] : 0.;
             const bool both = below >= 0 && above >= 0;
             const double score = !both ? fabs(after + before) : after * before > 0 ? fmin(fabs(after), fabs(before)) : 0.;
             if (score > rise) rise = score;
-            if (both && fabs(x[above] - x[below]) > widest) { widest = fabs(x[above] - x[below]); middle = .5 * (x[above] + x[below]); }
+            if (both && fabs(x[above] - x[below]) / far > widest) { widest = fabs(x[above] - x[below]) / far; middle = .5 * (x[above] + x[below]); }
         }
         if (!any || rise > 0 || !(widest > 0)) return 0.;
         out[n] = middle;
@@ -1085,11 +1149,11 @@ template<class V> VC_WINDING_FIELD_FN double wallApply(const Walls& w, const V* 
     const auto add = [&](double weight, Index other) { total += w.scale * weight * (here - (v ? double(v[other]) : 0.)); };
     if (w.up[n] >= 0) {
         if (const Index above = w.near.at(n, w.up[n]); above >= 0) add(w.wall[n], above);
-        if (const Index below = w.near.at(n, w.up[n] ^ 1); below >= 0) add(w.floor[n], below);
+        if (const Index below = w.near.at(n, acrossSide(w.up[n])); below >= 0) add(w.floor[n], below);
     }
     // The limits of the neighbours that n is the higher or the lower neighbour of.
-    for (int side = 0; side < sides; ++side) if (const Index k = w.near.at(n, side); k >= 0) {
-        if (w.up[k] == (side ^ 1)) add(w.wall[k], k);
+    for (int side = 0; side < nearby; ++side) if (const Index k = w.near.at(n, side); k >= 0) {
+        if (w.up[k] == acrossSide(side)) add(w.wall[k], k);
         if (w.up[k] == side) add(w.floor[k], k);
     }
     return total;
@@ -1099,7 +1163,7 @@ struct RimMark {
     Net near; const Index* solved; Index* rim;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
         bool any = solved[n];
-        for (int side = 0; side < sides; ++side) if (const Index k = near.at(n, side); k >= 0) any = any || solved[k];
+        for (int side = 0; side < nearby; ++side) if (const Index k = near.at(n, side); k >= 0) any = any || solved[k];
         rim[n] = any;
         return any ? 1. : 0.;
     }
@@ -1109,8 +1173,8 @@ struct WallMark {
     Walls w; uint8_t* flags;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         bool any = w.up[n] >= 0 && (w.wall[n] != 0 || w.floor[n] != 0);
-        for (int side = 0; side < sides; ++side) if (const Index k = w.near.at(n, side); k >= 0)
-            any = any || (w.up[k] == (side ^ 1) && w.wall[k] != 0) || (w.up[k] == side && w.floor[k] != 0);
+        for (int side = 0; side < nearby; ++side) if (const Index k = w.near.at(n, side); k >= 0)
+            any = any || (w.up[k] == acrossSide(side) && w.wall[k] != 0) || (w.up[k] == side && w.floor[k] != 0);
         flags[n] = uint8_t((flags[n] & ~walled) | (any ? walled : 0));
     }
 };
@@ -1118,8 +1182,8 @@ struct WallMark {
 VC_WINDING_FIELD_FN double wallPush(const Walls& w, int64_t n)
 {
     double total = w.from[n] - w.toward[n];
-    for (int side = 0; side < sides; ++side) if (const Index k = w.near.at(n, side); k >= 0) {
-        if (w.up[k] == (side ^ 1)) total += w.toward[k];
+    for (int side = 0; side < nearby; ++side) if (const Index k = w.near.at(n, side); k >= 0) {
+        if (w.up[k] == acrossSide(side)) total += w.toward[k];
         if (w.up[k] == side) total -= w.from[k];
     }
     return total;
@@ -1134,6 +1198,82 @@ struct StepLimit {
         if (below >= 0) if (const double change = step[n] - step[below]; change < 0) limit = fmin(limit, (x[n] - x[below] - guard.margin[n]) / -change);
         return limit;
     }
+};
+// A step that turns the field at a node (a rise along its guide through zero) is no pocket while the node rises along
+// another line: for a step that its guide cuts short, the node's guide becomes the line, of those it rises along now,
+// that lets it step farthest, with that line's margin (as Guide's).
+struct GuideForStep {
+    Net near; const double* x; const double* step; double least; Index* up; double* margin;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        double most = StepLimit{Guard{near, up, margin}, x, step}(n);
+        if (most >= 2) return;
+        for (int line = 0; line < 9; ++line) {
+            const int side = line < 3 ? 2*line + 1 : sides + 4 * ((line - 3) / 2) + ((line - 3) % 2 ? 3 : 1);
+            const double far = line < 3 ? 1. : 1.4142135623730951;
+            const Index one = near.at(n, side), other = near.at(n, acrossSide(side));
+            if (one < 0 && other < 0) continue;
+            // As Guide: with one neighbour only (the band's edge) the rise to it.
+            const bool both = one >= 0 && other >= 0;
+            const double after = one >= 0 ? x[one] - x[n] : 0., before = other >= 0 ? x[n] - x[other] : 0.;
+            if (both ? !(after * before > 0) : !(after + before != 0)) continue;
+            // Toward the higher neighbour: the rises and their changes.
+            const bool rising = after + before > 0;
+            const double least2 = both ? fmin(fabs(after), fabs(before)) : fabs(after + before);
+            const double keep = far * fmin(least, .5 * least2 / far);
+            double limit = 1e300;
+            if (one >= 0) if (const double change = rising ? step[one] - step[n] : step[n] - step[one]; change < 0) limit = fmin(limit, (fabs(after) - keep) / -change);
+            if (other >= 0) if (const double change = rising ? step[n] - step[other] : step[other] - step[n]; change < 0) limit = fmin(limit, (fabs(before) - keep) / -change);
+            if (limit > most) { most = limit; up[n] = rising ? side : acrossSide(side); margin[n] = keep; }
+        }
+    }
+};
+// With joint levels a step is shortened where a limit is near and not everywhere: the share of its step that takes a
+// node half the way to its own limit (many nodes close to theirs make the barrier too stiff to solve), and the room
+// its limits leave (how far the rises along its guide are above the margin),
+struct StepScale {
+    StepLimit limit; double* out; double* room;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        out[n] = fmin(1., .5 * limit(n));
+        const Index above = higher(limit.guard, n), below = lower(limit.guard, n);
+        double least = 1e300;
+        if (above >= 0) least = fmin(least, limit.x[above] - limit.x[n] - limit.guard.margin[n]);
+        if (below >= 0) least = fmin(least, limit.x[n] - limit.x[below] - limit.guard.margin[n]);
+        room[n] = fmax(least, 0.);
+    }
+};
+// and that share spread: two neighbours' shares differ by no more than a quarter of their room over their steps, so
+// what the difference of the shares adds to the change of a rise stays within the room. Nodes that step far together
+// so take one share, and where the steps are small the share is whole again a node on.
+struct SpreadScale {
+    Net near; const double* in; const double* room; const double* step; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        double share = in[n];
+        for (int side = 0; side < nearby; ++side) if (const Index k = near.at(n, side); k >= 0) {
+            const double far = fmax(fabs(step[n]), fabs(step[k]));
+            if (far > 0) share = fmin(share, in[k] + .25 * fmin(room[n], room[k]) / far);
+        }
+        out[n] = share;
+    }
+};
+// The shares are one field over the levels: a coarse node takes no more than the finer level's nodes with their own
+// value around it (their rim, which it carries, then moves as they do),
+struct ShareFromFiner {
+    Lattice coarse; Places coarseAt; Lattice fine; Places fineAt;
+    const double* fineOwn; const double* fineShare; double* share;
+    VC_WINDING_FIELD_FN void operator()(int64_t m) const {
+        int64_t ijk[3], centre[3];
+        coarseAt.where(m, ijk);
+        for (int a = 0; a < 3; ++a) centre[a] = int64_t(floor((coarse.origin[a] + coarse.cell * double(ijk[a]) - fine.origin[a]) / fine.cell + .5));
+        for (int dk = -1; dk <= 1; ++dk) for (int dj = -1; dj <= 1; ++dj) for (int di = -1; di <= 1; ++di) {
+            const Index f = fineAt.find(centre[0] + di, centre[1] + dj, centre[2] + dk);
+            if (f != fineAt.none && fineOwn[f] != 0) share[m] = fmin(share[m], fineShare[f]);
+        }
+    }
+};
+// and a rim node has the coarser level's share between its nodes (`in`).
+struct RimTakes {
+    const double* own; const double* in; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (own[n] == 0) out[n] = in[n]; }
 };
 // The change of a node's barrier terms (without the weight) after `length` steps.
 struct BarrierChange {
@@ -1686,6 +1826,29 @@ ConjugateOutcome conjugateGradients(B& backend, int64_t count, const On& on, con
     return out;
 }
 
+// Levels solved as one system (SolveOptions::joint). Every level has all its nodes in its system; a node is either
+// one with a value of its own (`own`; the coarsest level: all) or of the level's rim, where the field is the coarser
+// level's between its nodes. The unknowns are the own values of all levels, the energy is the sum of the levels', each
+// of its whole field but for a rim's own terms: of a level's curvature, its change and its limits, those that reach
+// no node with its own value are left out (between coarse nodes the field has no curvature but at the coarse cells'
+// faces, which is the coarser level's to weigh). So a rim moves with the coarser level's unknowns in the same Newton
+// step, and where only coarse nodes are the field has only their freedom. What a level gives the joint steps:
+template<class B> struct Joined {
+    Rung<B>* rung = nullptr;
+    double *x = nullptr, *r = nullptr, *g = nullptr, *p = nullptr, *ap = nullptr, *step = nullptr, *d = nullptr, *q = nullptr, *u = nullptr, *t = nullptr;
+    const double* own = nullptr;
+    std::function<void()> prepare;        // r = what a step has to solve, of the level's own energy, on all its nodes
+    std::function<void()> precondition;   // rung->sol = about the level's system's inverse times r
+    std::function<void(const double*)> reguide;  // of a step: GuideForStep (the barrier's slope stays that of the guides before)
+    std::function<void()> rebound;        // the bound on the system's eigenvalues, which the smoother needs, anew from noise
+    std::function<void(const double*, double*, bool)> apply;
+    std::function<double(const double*)> push, limit;        // of a step: the barrier's slope along it, how far the nearest limit is
+    // Of a step: the share of it every node takes, with a scratch column and the nodes' room: from the nodes' own
+    // limits (`start`), then spread (SpreadScale).
+    std::function<void(const double*, double*, double*, double*, bool)> shares;
+    std::function<double(const double*, double)> change;     // what the barrier and the double bending change over a length of it
+};
+
 // The levels [first, end) of `inputs` (coarsest first), on top of the `ladder` of the levels before
 // them, which they are added to. Returns the winding number at the nodes of the last level of
 // `inputs` when that is among them.
@@ -1698,8 +1861,192 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
     const auto since = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
     const auto began = Clock::now();
     auto told = began;
-    for (size_t level = first; level < end; ++level) {
+    std::vector<Joined<B>*> joined;
+    struct { int rounds = 0, iterations = 0; bool converged = false; double left = 0, residual = 0; } joint;
+    // The Newton steps of the joined levels.
+    const auto solveJoined = [&] {
+        const size_t count = joined.size();
+        std::vector<double*> X, R, G, P, AP, STEP, D, Q, U, T;
+        for (auto* j : joined) { X.push_back(j->x); R.push_back(j->r); G.push_back(j->g); P.push_back(j->p); AP.push_back(j->ap); STEP.push_back(j->step);
+                                 D.push_back(j->d); Q.push_back(j->q); U.push_back(j->u); T.push_back(j->t); }
+        const auto dot = [&](const std::vector<double*>& a, const std::vector<double*>& b) {
+            double total = 0;
+            for (size_t l = 0; l < count; ++l) total += backend.sum(joined[l]->rung->free, joined[l]->rung->on(Dot{a[l], b[l]}));
+            return total;
+        };
+        // to = the levels' fields of the unknowns `from`: a level's own values and the coarser level's field between its nodes.
+        const auto spread = [&](const std::vector<double*>& from, const std::vector<double*>& to) {
+            for (size_t l = 0; l < count; ++l) {
+                auto& rung = *joined[l]->rung;
+                backend.each(rung.free, rung.on(Multiply{joined[l]->own, from[l], to[l]}));
+                if (!l) continue;
+                auto& coarse = *joined[l - 1]->rung;
+                backend.each(rung.free, rung.on(Fill{T[l], 0.}));
+                backend.each(rung.free, rung.on(ProlongAdd{rung.lattice, rung.state->places(), coarse.lattice, coarse.state->places(), to[l - 1], rung.share.data(), T[l]}));
+                backend.each(rung.free, rung.on(Rimmed{joined[l]->own, T[l], to[l]}));
+            }
+        };
+        // The transpose: to = `from` of the levels' nodes gathered to the unknowns (a rim's to the coarser level's nodes).
+        const auto gather = [&](const std::vector<double*>& from, const std::vector<double*>& to) {
+            for (size_t l = count; l-- > 0;) {
+                auto& rung = *joined[l]->rung;
+                if (l + 1 < count) {
+                    auto& fine = *joined[l + 1]->rung;
+                    backend.each(rung.free, rung.on(Restrict{rung.lattice, rung.state->places(), fine.lattice, fine.state->places(), fine.mark.data(),
+                                                             fine.share.data(), T[l + 1], to[l + 1], T[l]}));
+                    backend.each(rung.free, rung.on(Combine{T[l], 1., from[l], T[l]}));
+                } else backend.each(rung.free, rung.on(Copy{from[l], T[l]}));
+                backend.each(rung.free, rung.on(Multiply{joined[l]->own, T[l], to[l]}));
+            }
+        };
+        const auto precondition = [&] {
+            for (auto* j : joined) { j->precondition(); backend.each(j->rung->free, j->rung->on(Multiply{j->own, j->rung->sol.data(), j->rung->sol.data()})); }
+        };
+        std::vector<double*> Z;
+        for (auto* j : joined) Z.push_back(j->rung->sol.data());
+        // A level's rim is the coarser level's field between its nodes, and nothing else: set anew from it after every
+        // step and before whatever reads the level's field, so nothing a rim node was given otherwise stays.
+        const auto rims = [&](size_t l) {
+            if (!l) return;
+            auto& rung = *joined[l]->rung;
+            auto& coarse = *joined[l - 1]->rung;
+            backend.each(rung.free, rung.on(Fill{T[l], 0.}));
+            backend.each(rung.free, rung.on(ProlongAdd{rung.lattice, rung.state->places(), coarse.lattice, coarse.state->places(), X[l - 1], rung.share.data(), T[l]}));
+            backend.each(rung.free, rung.on(RimTakes{joined[l]->own, T[l], X[l]}));
+        };
+        double reference = 0;
+        double tolerance = options.tolerance;  // tenfold tighter after a step that lowers nothing, which is then solved again
+        for (; joint.rounds < options.rounds; ++joint.rounds) {
+            for (size_t l = 0; l < count; ++l) { rims(l); joined[l]->prepare(); }
+            for (size_t l = count; l-- > 1;) {
+                auto& rung = *joined[l - 1]->rung;
+                auto& fine = *joined[l]->rung;
+                backend.each(rung.free, rung.on(RimDiagonal{rung.lattice, rung.state->places(), fine.lattice, fine.state->places(), joined[l]->own,
+                                                            fine.inverse.data(), rung.inverse.data()}));
+                backend.each(rung.free, rung.on(Single{rung.inverse.data(), rung.inverse32.data()}));
+            }
+            gather(R, R);
+            for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Copy{R[l], G[l]}));
+            // Conjugate gradients on the unknowns of all levels. The smoother is a polynomial that is positive up to the
+            // bound on the eigenvalues, and a bound kept from the step before misses nodes a long step has brought close
+            // to their limits: where the smoother is not positive the bounds are found anew and the step solved again.
+            double rz = 0, scale = 0;
+            int iterations = 0;
+            for (bool again = false;; again = true) {
+                for (size_t l = 0; l < count; ++l) {
+                    auto& rung = *joined[l]->rung;
+                    backend.each(rung.free, rung.on(Copy{G[l], R[l]}));
+                    backend.each(rung.free, rung.on(Fill{D[l], 0.}));
+                }
+                precondition();
+                rz = scale = dot(R, Z);
+                bool positive = rz >= 0;
+                if (rz > 0) {
+                    for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Copy{Z[l], P[l]}));
+                    // Ended too where the system bends down along the direction, or the residual has left its least
+                    // behind or has not come below it for 30 iterations: every iterate up to there lowers the quadratic.
+                    double best = rz;
+                    int since = 0;
+                    for (iterations = 0; iterations < options.iterations && std::sqrt(rz / scale) > tolerance && rz <= 4 * best && since < 30; ++iterations) {
+                        since = rz < best ? 0 : since + 1;
+                        best = std::min(best, rz);
+                        spread(P, U);
+                        for (size_t l = 0; l < count; ++l) joined[l]->apply(U[l], AP[l], true);
+                        gather(AP, Q);
+                        const double pq = dot(P, Q);
+                        if (!(pq > 0)) break;
+                        const double alpha = rz / pq;
+                        for (size_t l = 0; l < count; ++l) {
+                            auto& rung = *joined[l]->rung;
+                            backend.each(rung.free, rung.on(Combine{D[l], alpha, P[l], D[l]}));
+                            backend.each(rung.free, rung.on(Combine{R[l], -alpha, Q[l], R[l]}));
+                        }
+                        precondition();
+                        const double next = dot(R, Z);
+                        if (!(next > 0)) { positive = next == 0; break; }
+                        for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Combine{Z[l], next / rz, P[l], P[l]}));
+                        rz = next;
+                    }
+                }
+                if (positive || again) break;
+                for (auto* j : joined) j->rebound();
+            }
+            if (scale == 0) { joint.converged = true; break; }
+            if (!(scale > 0)) throw std::runtime_error("the joint winding field levels' smoother is not positive (r.z " + std::to_string(scale) + ")");
+            joint.iterations += iterations; joint.residual = std::sqrt(std::fabs(rz) / scale);
+            // The step of every level's field, and how far along it: as a level alone does.
+            spread(D, STEP);
+            const double whole = dot(G, D);
+            if (!(whole > 0)) { joint.converged = true; break; }
+            if (!joint.rounds) reference = whole;
+            joint.left = whole / reference;
+            for (size_t l = 0; l < count; ++l) joined[l]->reguide(STEP[l]);
+            // Shortened where a limit is near: every unknown takes its share of the step (the rims follow), and the
+            // step that makes is then searched along as any other. Should it not lead down, the whole one is.
+            double shortened = 0, unknowns = 0;
+            for (size_t l = 0; l < count; ++l) joined[l]->shares(STEP[l], Q[l], U[l], AP[l], true);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (size_t l = count; l-- > 1;) {
+                    auto& rung = *joined[l - 1]->rung;
+                    auto& fine = *joined[l]->rung;
+                    backend.each(rung.free, rung.on(ShareFromFiner{rung.lattice, rung.state->places(), fine.lattice, fine.state->places(), joined[l]->own, Q[l], Q[l - 1]}));
+                    joined[l - 1]->shares(STEP[l - 1], Q[l - 1], U[l - 1], AP[l - 1], false);
+                }
+                for (size_t l = 1; l < count; ++l) {
+                    auto& rung = *joined[l]->rung;
+                    auto& coarse = *joined[l - 1]->rung;
+                    backend.each(rung.free, rung.on(Fill{T[l], 0.}));
+                    backend.each(rung.free, rung.on(ProlongAdd{rung.lattice, rung.state->places(), coarse.lattice, coarse.state->places(), Q[l - 1], rung.share.data(), T[l]}));
+                    backend.each(rung.free, rung.on(RimTakes{joined[l]->own, T[l], Q[l]}));
+                    joined[l]->shares(STEP[l], Q[l], U[l], AP[l], false);
+                }
+            }
+            for (size_t l = 0; l < count; ++l) {
+                auto& rung = *joined[l]->rung;
+                backend.each(rung.free, rung.on(Multiply{joined[l]->own, Q[l], Q[l]}));
+                shortened += backend.sum(rung.free, rung.on(Dot{Q[l], joined[l]->own})); unknowns += backend.sum(rung.free, rung.on(Value{joined[l]->own}));
+                backend.each(rung.free, rung.on(Multiply{Q[l], D[l], U[l]}));
+            }
+            double descent = dot(G, U);
+            if (descent > 0) { for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Copy{U[l], D[l]})); spread(D, STEP); }
+            else { descent = whole; shortened = unknowns; }
+            double push = 0, curvature = 0, nearest = 1e300;
+            std::string limits;
+            for (size_t l = 0; l < count; ++l) {
+                push += joined[l]->push(STEP[l]);
+                joined[l]->apply(STEP[l], AP[l], false);
+                const double here = joined[l]->limit(STEP[l]);
+                limits += " " + std::to_string(here);
+                nearest = std::min(nearest, here);
+            }
+            curvature = dot(STEP, AP);
+            double length = std::min(1., .95 * nearest);
+            int halvings = 0;
+            for (; halvings < 40; ++halvings, length *= .5) {
+                double change = -length * (descent - push) + .5 * length * length * curvature;
+                for (size_t l = 0; l < count; ++l) change += joined[l]->change(STEP[l], length);
+                if (change <= -1e-4 * length * descent) break;
+            }
+            if (halvings == 40) {
+                if (joint.left <= 10 * options.settle) { joint.converged = true; break; }
+                if (tolerance < 1e-3 * options.tolerance) break;
+                tolerance *= .1;
+                continue;
+            }
+            tolerance = options.tolerance;
+            for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Combine{X[l], length, STEP[l], X[l]}));
+            for (size_t l = 0; l < count; ++l) rims(l);
+            const bool settled = whole <= options.settle * reference;
+            if (options.progress) options.progress("winding field " + std::to_string(int64_t(since(began))) + " s: " + std::to_string(count) + " joint levels, Newton step " +
+                std::to_string(joint.rounds + 1) + ": " + std::to_string(iterations) + " iterations, residual " + std::to_string(joint.residual) + ", step length " +
+                std::to_string(length) + " (nearest limit per level" + limits + ", " + std::to_string(halvings) + " halvings, mean share of the step " + std::to_string(shortened / unknowns) + "), could lower " + std::to_string(joint.left) + " of the first");
+            if (settled) { ++joint.rounds; joint.converged = true; break; }
+        }
+    };
+    std::function<void(size_t)> solveLevel = [&](size_t level) {
         const auto& in = inputs[level];
+        const size_t place = outcomes.size();
+        outcomes.emplace_back();
         const auto started = Clock::now();
         const int64_t nodes = in.nodes, slots = nodes + 1, rows = int64_t(in.rowWeight.size());  // slots: the nodes and `none`
         const double cell = in.lattice.cell, edge = cell / options.spacing;
@@ -1743,7 +2090,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             // One node: the cell's volume times the squared product of two curvatures of unit second differences.
             rung.sums = backend.template array<double>(slots); rung.sums32 = backend.template array<float>(slots);
             rung.bend.sums = rung.sums.data(); rung.bend.sums32 = rung.sums32.data();
-            rung.bend.twist = rung.twist.data(); rung.bend.twisted = options.twist / (edge * edge * edge * edge * edge);
+            rung.bend.twist = rung.twist.data(); rung.bend.twisted = options.twistLesser > 0 ? options.twist / edge : options.twist / (edge * edge * edge * edge * edge);
         }
         // The least rise is per height at the centre.
         const double flat = in.lattice.flat;
@@ -1773,6 +2120,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         if (coarse) {
             if (backend.sum(actives, all(Prolong{rung.lattice, rung.state->places(), coarse->lattice, coarse->places(), coarse->x.data(), x.data(), rung.share.data()})) > 0)
                 throw std::runtime_error("a winding field node has no node of the coarser level around it");
+            if (options.joint) { const auto given = backend.upload(in.start), owned = backend.upload(in.own); backend.each(actives, all(Owned{owned.data(), given.data(), x.data()})); }
         } else {
             // One winding per spacing along the one direction, at the height the rows ask for.
             if (in.start.empty()) backend.each(actives, all(Ramp{rung.lattice, rung.state->places(), {in.direction[0], in.direction[1], in.direction[2]}, 1 / options.spacing, x.data()}));
@@ -1792,7 +2140,9 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             auto fixed = backend.template array<double>(slots);
             for (int pass = 0; pass < 8; ++pass) {
                 if (!(backend.sum(actives, all(Unstick{near, x.data(), options.rising, fixed.data()})) > 0)) break;
-                backend.each(actives, all(Copy{fixed.data(), x.data()}));
+                // (With joint levels only a node with its own value: a rim's is the coarser level's.)
+                if (options.joint) { const auto owned = backend.upload(in.own); backend.each(actives, all(Owned{owned.data(), fixed.data(), x.data()})); }
+                else backend.each(actives, all(Copy{fixed.data(), x.data()}));
             }
         }
         // The guide and margin of every node, from the start.
@@ -1812,14 +2162,30 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         backend.select(nodes, rung.mark, outcome.solved, rung.list);
         const int64_t free = rung.free = outcome.solved;
         // The limits a step can change are those of the solved nodes and their neighbours; the others stay as they start.
+        // With joint levels: of the nodes with their own value and their neighbours (Joined).
+        auto reach = backend.template array<Index>(slots);
+        if (options.joint) {
+            if (!(options.change > 0)) throw std::invalid_argument("joint winding field levels go with the change of the curvature");
+            const auto owned = backend.upload(in.own);
+            backend.each(actives, all(Owns{owned.data(), reach.data()}));
+        } else backend.each(actives, all(CopyIndex{rung.mark.data(), reach.data()}));
         auto& rim = rung.rim;
         int64_t& rimmed = rung.rimmed;
         {
             auto rimMark = backend.template array<Index>(slots);
-            rimmed = int64_t(backend.sum(actives, all(RimMark{near, rung.mark.data(), rimMark.data()})));
+            rimmed = int64_t(backend.sum(actives, all(RimMark{near, reach.data(), rimMark.data()})));
             backend.select(nodes, rimMark, rimmed, rim);
         }
-        const auto around = [&](auto f) { return Listed<decltype(f)>{rim.data(), f}; };
+        // The nodes whose limits act: those. With joint levels only the nodes with their own value: a rim's are the coarser level's.
+        typename B::template Array<Index> guarded;
+        int64_t walled = rimmed;
+        if (options.joint) {
+            const auto owned = backend.upload(in.own);
+            walled = int64_t(backend.sum(actives, all(Value{owned.data()})));
+            backend.select(nodes, reach, walled, guarded);
+        }
+        const Index* const guards = options.joint ? guarded.data() : rim.data();
+        const auto around = [&](auto f) { return Listed<decltype(f)>{guards, f}; };
         // The coarser levels correct this one's system: each on the nodes whose correction stays within the solved
         // nodes of the level above it.
         for (size_t below = ladder.size() - 1; options.coarse && below-- > 0;) {
@@ -1855,7 +2221,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             // The differences themselves only around the solved nodes that are not deep.
             {
                 auto wideMark = backend.template array<Index>(slots);
-                rung.wides = int64_t(backend.sum(actives, all(ShallowNear{near, rung.mark.data(), rung.flags.data(), wideMark.data()})));
+                rung.wides = int64_t(backend.sum(actives, all(ShallowNear{near, reach.data(), rung.flags.data(), wideMark.data()})));
                 backend.select(nodes, wideMark, rung.wides, rung.wide);
             }
             rung.change = backend.template array<double>(kinds * slots); rung.change32 = backend.template array<float>(kinds * slots);
@@ -1863,6 +2229,12 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             rung.bend.lap = rung.lap.data(); rung.bend.lap32 = rung.lap32.data();
             rung.curve = backend.template array<double>(slots); rung.curve32 = backend.template array<float>(slots);
             rung.changeDiagonal = backend.template array<double>(slots);
+            if (options.joint) {
+                // The nodes beyond the lists have rows too: of no curvature and no change of their own.
+                for (auto* column : {&rung.change, &rung.lap}) backend.each(kinds * slots, Zero<double>{column->data()});
+                for (auto* column : {&rung.change32, &rung.lap32}) backend.each(kinds * slots, Zero<float>{column->data()});
+                backend.each(slots, Zero<double>{rung.curve.data()}); backend.each(slots, Zero<float>{rung.curve32.data()});
+            }
             // One third difference: cell volume (cell/spacing)^3 times the squared change (spacing/cell)^6 of a unit one.
             rung.bend.change = options.change / (edge * edge * edge);
             rung.bend.has = rung.has.data(); rung.bend.wide = rung.change.data(); rung.bend.wide32 = rung.change32.data();
@@ -1875,6 +2247,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         rung.cellValue32 = backend.template array<float>(rung.cells * corners);
         for (auto* column : {&rung.toward, &rung.wall, &rung.from, &rung.floor, &rung.inverse, &rung.rhs, &rung.sol, &rung.applied, &rung.dir, &rung.mode})
             *column = backend.template array<double>(slots);
+        if (options.joint) for (auto* column : {&rung.toward, &rung.wall, &rung.from, &rung.floor}) backend.each(slots, Zero<double>{column->data()});
         auto& inverse = rung.inverse;
         // The step and the search direction p are zero on the nodes not solved.
         auto b = backend.template array<double>(slots), r = backend.template array<double>(slots),
@@ -1920,9 +2293,18 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             alike = size * (options.smooth / cell) * (options.smooth / cell);
             turn(8);
         }
-        for (; outcome.rounds < options.rounds; ++outcome.rounds) {
+        // Before a Newton step: the guides, the rows and limits as the field has them now, and what the step has to solve.
+        const auto prepare = [&] {
             if (span > 0 && outcome.rounds) turn(2);
-            if (options.twist > 0) backend.each(actives, all(Twist{near, x.data(), options.twistFree * edge * edge * edge * edge, rung.twist.data()}));
+            if (options.moving && outcome.rounds) {
+                // No node stays without a guide: one that rises along no line is set between the two neighbours it lies least between.
+                // (With joint levels only a node with its own value: a rim's is the coarser level's.)
+                backend.each(actives, all(Copy{x.data(), ap.data()}));
+                for (int pass = 0; pass < 8 && backend.sum(walled, around(Unstick{near, x.data(), options.rising, ap.data()})) > 0; ++pass)
+                    backend.each(actives, all(Copy{ap.data(), x.data()}));
+                backend.each(actives, all(Guide{near, x.data(), options.least * cell * flat, rung.up.data(), margin.data(), options.rising}));
+            }
+            if (options.twist > 0) backend.each(actives, all(Twist{near, x.data(), options.twistFree * edge * edge * edge * edge, options.twistLesser * options.twistLesser * edge * edge * edge * edge, rung.twist.data()}));
             outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
             backend.each(rung.cells, CellSetup{cellSplit.data(), cellStart.data() + 1, cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),
@@ -1937,10 +2319,10 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 weight = options.start * whole;
             }
             outcome.barrier = weight;
-            if (backend.sum(rimmed, around(Barrier{guard, x.data(), weight, options.reach, rung.toward.data(), rung.wall.data(), rung.from.data(), rung.floor.data()})) > 0)
+            if (backend.sum(walled, around(Barrier{guard, x.data(), weight, options.reach, rung.toward.data(), rung.wall.data(), rung.from.data(), rung.floor.data()})) > 0)
                 throw std::runtime_error("the winding field left its limits");
             rung.weight = weight; rung.scale = 1;
-            backend.each(rimmed, around(WallMark{rung.walls(), rung.flags.data()}));
+            backend.each(walled, around(WallMark{rung.walls(), rung.flags.data()}));
             prepareRung(backend, rung, b.data(), true);
             if (single) backend.each(free, on(Single{inverse.data(), rung.inverse32.data()}));
             // The coarser levels with this level's barrier weight: a limit there stands for 8 here per level between.
@@ -1955,6 +2337,55 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             apply(x.data(), ap.data(), false);
             backend.each(free, on(Residual{b.data(), ap.data(), rung.walls(), r.data()}));
             backend.each(free, on(Copy{r.data(), b.data()}));
+        };
+        // With joint levels the steps are taken for all of them at once, after the last is set up.
+        auto own = backend.upload(in.own);
+        typename B::template Array<double> jointD, jointQ, jointU, jointT;
+        typename B::template Array<Index> upWas;
+        Joined<B> mine;
+        if (options.joint) {
+            if (in.own.size() != size_t(nodes) || in.start.size() != size_t(nodes) || free != nodes || span > 0 || options.coarse || options.start != options.floor)
+                throw std::invalid_argument("joint winding field levels have all their nodes in their systems and each node marked as its own or not, and go with neither straight directions, the coarse correction nor a falling barrier weight");
+            for (auto* column : {&jointD, &jointQ, &jointU, &jointT}) { *column = backend.template array<double>(slots); backend.each(slots, Fill{column->data(), 0.}); }
+            upWas = backend.template array<Index>(slots);
+            mine.rung = &rung;
+            mine.x = x.data(); mine.r = r.data(); mine.g = b.data(); mine.p = p.data(); mine.ap = ap.data(); mine.step = step.data();
+            mine.d = jointD.data(); mine.q = jointQ.data(); mine.u = jointU.data(); mine.t = jointT.data(); mine.own = own.data();
+            mine.prepare = [&] { prepare(); ++outcome.rounds; };
+            mine.rebound = [&] {
+                rung.warm = false;
+                boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(Noise{rung.state->places(), rung.mode.data()})); });
+            };
+            mine.precondition = [&] { smoothRung(backend, rung, 8, 1 / 30., r.data(), rung.sol.data()); };
+            mine.apply = [&](const double* from, double* to, bool barrier) { apply(from, to, barrier); };
+            mine.reguide = [&](const double* along) {
+                backend.each(actives, all(CopyIndex{rung.up.data(), upWas.data()}));
+                backend.each(walled, around(GuideForStep{near, x.data(), along, options.least * cell * flat, rung.up.data(), margin.data()}));
+            };
+            mine.push = [&](const double* along) { return backend.sum(walled, around(BarrierSlope{Guard{near, upWas.data(), margin.data()}, rung.toward.data(), rung.from.data(), along})); };
+            mine.limit = [&](const double* along) {
+                return backend.least(walled, around(StepLimit{guard, x.data(), along})); };
+            mine.shares = [&](const double* along, double* share, double* scratch, double* room, bool start) {
+                if (start) {
+                    backend.each(free, on(Fill{share, 1.})); backend.each(free, on(Fill{room, 1e300}));
+                    backend.each(walled, around(StepScale{StepLimit{guard, x.data(), along}, share, room}));
+                }
+                for (int pass = 0; pass < 64; ++pass) {
+                    backend.each(free, on(SpreadScale{near, share, room, along, scratch}));
+                    backend.each(free, on(Copy{scratch, share}));
+                }
+            };
+            mine.change = [&](const double* along, double length) {
+                return weight * backend.sum(walled, around(BarrierChange{guard, x.data(), along, length, options.reach})) +
+                       (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), along, length, rung.bend.twisted, options.twistFree * edge * edge * edge * edge, options.twistLesser * options.twistLesser * edge * edge * edge * edge})) : 0.);
+            };
+            joined.push_back(&mine);
+            if (level + 1 < end) solveLevel(level + 1); else solveJoined();
+            outcome.rounds = joint.rounds; outcome.converged = joint.converged; outcome.left = joint.left;
+            outcome.iterations = joint.iterations; outcome.residual = joint.residual;
+        } else
+        for (; outcome.rounds < options.rounds; ++outcome.rounds) {
+            prepare();
             const auto cg = conjugateGradients(backend, free, on, [&](const double* in, double* to) { apply(in, to, true); }, precondition,
                                                r.data(), z, p.data(), ap.data(), step.data(), options.iterations, options.tolerance, tell);
             if (!cg.started) { outcome.converged = true; break; }
@@ -1966,15 +2397,15 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             if (!(descent > 0)) { outcome.converged = true; break; }
             if (!outcome.rounds) reference = descent;
             outcome.left = descent / reference;
-            const double push = backend.sum(rimmed, around(BarrierSlope{guard, rung.toward.data(), rung.from.data(), step.data()}));
+            const double push = backend.sum(walled, around(BarrierSlope{guard, rung.toward.data(), rung.from.data(), step.data()}));
             apply(step.data(), ap.data(), false);
             const double curvature = backend.sum(free, on(Dot{step.data(), ap.data()}));
-            double length = std::min(1., .95 * backend.least(rimmed, around(StepLimit{guard, x.data(), step.data()})));
+            double length = std::min(1., .95 * backend.least(walled, around(StepLimit{guard, x.data(), step.data()})));
             int halvings = 0;
             for (; halvings < 40; ++halvings, length *= .5) {
                 const double change = -length * (descent - push) + .5 * length * length * curvature +
-                                      weight * backend.sum(rimmed, around(BarrierChange{guard, x.data(), step.data(), length, options.reach})) +
-                                      (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), step.data(), length, rung.bend.twisted, options.twistFree * edge * edge * edge * edge})) : 0.);
+                                      weight * backend.sum(walled, around(BarrierChange{guard, x.data(), step.data(), length, options.reach})) +
+                                      (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), step.data(), length, rung.bend.twisted, options.twistFree * edge * edge * edge * edge, options.twistLesser * options.twistLesser * edge * edge * edge * edge})) : 0.);
                 if (change <= -1e-4 * length * descent) break;
             }
             // No part of the step lowers the energy: solved if next to nothing is left to gain, failed otherwise.
@@ -1994,9 +2425,10 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 std::to_string(outcome.rounds) + " Newton steps (at most " + std::to_string(options.rounds) + "): the last step could lower " +
                 std::to_string(outcome.left) + " of the first");
         // What the construction is for: every node rising along its guide, and no pocket.
-        outcome.minRise = backend.least(actives, all(Rise{guard, x.data()})) / (cell * flat);
-        outcome.tight = int64_t(backend.sum(actives, all(Tight{guard, x.data()})));
-        const double pockets = backend.sum(free, on(Pocket{near, x.data()}));
+        // (With joint levels of the nodes with their own value: a rim is the coarser level's to answer for.)
+        outcome.minRise = (options.joint ? backend.least(walled, around(Rise{guard, x.data()})) : backend.least(actives, all(Rise{guard, x.data()}))) / (cell * flat);
+        outcome.tight = int64_t(options.joint ? backend.sum(walled, around(Tight{guard, x.data()})) : backend.sum(actives, all(Tight{guard, x.data()})));
+        const double pockets = options.joint ? backend.sum(walled, around(Pocket{near, x.data()})) : backend.sum(free, on(Pocket{near, x.data()}));
         outcome.solveSeconds = since(solving);
         if (pockets > 0 || &in == &inputs.back()) { backend.download(x, values); values.resize(size_t(nodes)); }
         if (pockets > 0) {
@@ -2006,7 +2438,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             const Places places = in.places();
             const Pocket pocket{Net{places, nullptr}, values.data()};
             for (int64_t n = 0, listed = 0; n < actives && listed < 10; ++n) {
-                if (!(pocket(n) > 0)) continue;
+                if (!(pocket(n) > 0) || (options.joint && in.own[size_t(n)] == 0)) continue;
                 int64_t ijk[3];
                 places.where(n, ijk);
                 message += " (" + std::to_string(in.lattice.origin[0] + cell * double(ijk[0])) + " " + std::to_string(in.lattice.origin[1] + cell * double(ijk[1])) +
@@ -2016,8 +2448,10 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             throw std::runtime_error(message);
         }
         if (options.coarse && ladder.size() == 1 && free <= denseNodes) assembleRung(backend, rung);
-        outcomes.push_back(outcome);
-    }
+        outcomes[place] = outcome;
+    };
+    if (options.joint) { if (first < end) solveLevel(first); }
+    else for (size_t level = first; level < end; ++level) solveLevel(level);
     return values;
 }
 

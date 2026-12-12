@@ -362,6 +362,8 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         boundXyz.size() != bounds*3 || boundLow.size() != bounds || boundHigh.size() != bounds)
         throw std::invalid_argument("winding field sample column sizes differ");
     if (!samples) throw std::invalid_argument("a winding field needs samples");
+    if (options.joint && (!options.before || !(options.bandCells > 0) || options.levels < 2))
+        throw std::invalid_argument("joint winding field levels need a field before, a band in cells and more than one level");
     if (!(options.cell > 0) || !(options.spacing > 0) || !(options.bend >= 0) || !(options.stiff[0] > 0 && options.stiff[1] > 0 && options.stiff[2] > 0) || !(options.minGradient > 0) ||
         !(options.focus >= 0) || !(options.barrierReach > 0) || !(options.settle > 0) || !(options.barrierFloor > 0 && options.barrierFloor <= options.barrierStart) || !(options.normalWeight >= 0) || !(options.maskRadius >= 0) ||
         options.levels < 1 || options.iterations < 1 || options.rounds < 1 || !(options.tolerance > 0) || !options.workers ||
@@ -369,6 +371,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         throw std::invalid_argument("invalid winding field options");
     if (!(options.band >= 0) || !(options.bandCells >= 0) || !(options.bandUnder >= 0) || (options.bandUnder > 0 && !(options.band > 0)) || (options.band > 0 && options.bandCells > 0)) throw std::invalid_argument("the winding field band is negative, or given both as a distance and in cells");
     if (!(options.twist >= 0)) throw std::invalid_argument("the weight of the winding field's double bending is negative");
+    if (!(options.twistLesser >= 0) || (options.twistLesser > 0 && options.twistFree > 0)) throw std::invalid_argument("the winding field's lesser-bending floor is negative, or given with a free double bending");
     if (!(options.twistFree >= 0)) throw std::invalid_argument("the winding field's free double bending is negative");
     if (!(options.bendChange >= 0)) throw std::invalid_argument("the weight of the change of the winding field's curvature is negative");
     if (!(options.straight >= 0) || !(options.straightReach > 0) || !(options.straightSmooth >= 0))
@@ -417,6 +420,47 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 sheetRim.push_back(rim);
             }
             if (sheetPoints.empty()) throw std::invalid_argument("the winding field start sheet has no placed points");
+        }
+        // Around a field: where its level set 0 crosses the lines between neighbouring nodes, with its gradient there.
+        if (options.around) {
+            const auto& field = *options.around;
+            if (!field.heights.empty() || !options.before || !(options.bandCells > 0)) throw std::invalid_argument("a winding field band around a level set needs the field before, a band in cells and even layers");
+            const auto places = winding_field::fieldNodes(field).places();
+            // Only as far from the start sheet as twice the band's width: the level set may leave the sheet by that
+            // much, and is not followed where the field crosses 0 beyond the sheet's own reach.
+            const double far = 2 * (options.bandCells + 4) * options.cell;
+            const auto block = [&](const Point& p) { return std::array<int64_t,3>{int64_t(std::floor(p[0] / far)), int64_t(std::floor(p[1] / far)), int64_t(std::floor(p[2] / far))}; };
+            const auto key = [](int64_t i, int64_t j, int64_t k) { return (uint64_t(i) * 73856093u) ^ (uint64_t(j) * 19349663u) ^ (uint64_t(k) * 83492791u); };
+            std::unordered_map<uint64_t, std::vector<Point>> sheetBlocks;
+            for (size_t q = 0; q < sheetPoints.size() / 3; ++q) { const Point p = pointAt(sheetPoints, q); const auto b = block(p); sheetBlocks[key(b[0], b[1], b[2])].push_back(p); }
+            const auto nearSheet = [&](const Point& p) {
+                const auto b = block(p);
+                for (int64_t k = b[2] - 1; k <= b[2] + 1; ++k) for (int64_t j = b[1] - 1; j <= b[1] + 1; ++j) for (int64_t i = b[0] - 1; i <= b[0] + 1; ++i)
+                    if (const auto found = sheetBlocks.find(key(i, j, k)); found != sheetBlocks.end())
+                        for (const Point& q : found->second) { const Point d = minus(p, q); if (dot(d, d) <= far * far) return true; }
+                return false;
+            };
+            sheetPoints.clear(); sheetNormals.clear(); sheetRim.clear();
+            for (int64_t k = 0; k < field.shape[2]; ++k) for (int64_t j = 0; j < field.shape[1]; ++j) for (int64_t i = 0; i < field.shape[0]; ++i) {
+                const auto n = places.find(i, j, k);
+                if (n == places.none) continue;
+                const double here = field.values[size_t(n)];
+                for (int a = 0; a < 3; ++a) {
+                    const auto m = places.find(i + (a == 0), j + (a == 1), k + (a == 2));
+                    if (m == places.none) continue;
+                    const double there = field.values[size_t(m)];
+                    if (!((here <= 0 && there > 0) || (here > 0 && there <= 0))) continue;
+                    Point p{field.origin[0] + field.cell * double(i), field.origin[1] + field.cell * double(j), field.origin[2] + field.cell * double(k)};
+                    p[size_t(a)] += field.cell * here / (here - there);
+                    if (!nearSheet(p)) continue;
+                    double value; Point gradient;
+                    if (!field.sample(p, value, gradient)) { gradient = {0, 0, 0}; gradient[size_t(a)] = (there - here) / field.cell; }
+                    if (!normalize(gradient)) continue;
+                    sheetPoints.insert(sheetPoints.end(), p.begin(), p.end()); sheetNormals.insert(sheetNormals.end(), gradient.begin(), gradient.end());
+                    sheetRim.push_back(0);
+                }
+            }
+            if (sheetPoints.empty()) throw std::invalid_argument("the field of the winding field band has no level set 0");
         }
         const bool banded = options.band > 0 || options.bandCells > 0;
         if (banded && !options.start) throw std::invalid_argument("the winding field band needs the start sheet");
@@ -568,15 +612,21 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             }
             // With the field before: only where it is, and the coarsest level starts as it.
             std::vector<double> begun;
+            std::vector<uint8_t> fresh(near.size(), 0);  // the field before has none there (around a level set): solved, wherever it is in the band
             if (options.before) {
-                if (!index) begun.assign(near.size(), 0.);
+                if (!index || options.joint) begun.assign(near.size(), 0.);
                 const size_t grain = 4096;
                 objects::parallelFor((near.size() + grain - 1) / grain, inner, [&](size_t part) {
                     for (size_t c = part * grain; c < std::min(near.size(), (part + 1) * grain); ++c) {
                         if (!active[c]) continue;
                         double value;
-                        if (!held(*options.before, nodePoint(near[c]), value)) { active[c] = 0; continue; }
-                        if (!index) begun[c] = value;
+                        if (!held(*options.before, nodePoint(near[c]), value)) {
+                            if (!options.around) { active[c] = 0; continue; }
+                            fresh[c] = 1;
+                            const size_t q = size_t(nearest[c]);
+                            value = dot(minus(nodePoint(near[c]), pointAt(sheetPoints, q)), pointAt(sheetNormals, q)) / options.spacing;
+                        }
+                        if (!index || options.joint) begun[c] = value;
                     }
                 });
             }
@@ -639,7 +689,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                     active = std::move(whole);
                 }
                 solved.assign(active.size(), 0);
-                for (size_t c = 0; c < active.size(); ++c) solved[c] = active[c] && (!(options.bandCells > 0) || away[c] <= options.bandCells * cell);
+                for (size_t c = 0; c < active.size(); ++c) solved[c] = active[c] && (!(options.bandCells > 0) || away[c] <= options.bandCells * cell || fresh[c]);
                 coarserGrid = grid;
                 if (options.progress) options.progress("winding field band, " + std::to_string(cell) + "-voxel level, box " + std::to_string(grid.shape[0]) + " x " + std::to_string(grid.shape[1]) + " x " + std::to_string(grid.shape[2]) +
                     ": nodes within the width " + std::to_string(count[0]) + ", not beside the sheet's edge " + std::to_string(count[1]) + ", within the side's width " + std::to_string(count[2]) +
@@ -747,7 +797,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 field.origin = grid.origin; field.cell = cell; field.shape = grid.shape;
                 field.heights = heights;
             }
-            if (!index && options.before) in.start = ofNodes(begun);
+            if ((!index || options.joint) && options.before) in.start = ofNodes(begun);
             else if (!index && options.start) {
                 // The coarsest level starts as the distance from the start sheet in windings, toward its normals.
                 // Beside the sheet's edge it is the distance from the sheet's plane there.
@@ -761,6 +811,13 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             }
             in.heights = std::move(heights);
             in.lattice.heights = in.heights.empty() ? nullptr : in.heights.data();
+            if (options.joint) {
+                // All nodes are in the system; the coarsest level has a value of its own at each, a finer one where it would solve alone.
+                const auto own = ofNodes(solved);
+                in.own.assign(own.size(), 1.);
+                if (index) for (size_t n = 0; n < own.size(); ++n) in.own[n] = own[n] ? 1. : 0.;
+                in.solve.assign(own.size(), 1);
+            } else
             if (!solved.empty()) in.solve = ofNodes(solved);
             report.setupSeconds = std::chrono::duration<double>(Clock::now() - started).count();
             inputs[index] = std::move(in); out[index] = report;
@@ -770,7 +827,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         solve.spacing = options.spacing; solve.bend = options.bend;
         std::copy(options.stiff.begin(), options.stiff.end(), solve.stiff);
         solve.rising = options.risingAxis;
-        solve.twist = options.twist; solve.twistFree = options.twistFree;
+        solve.twist = options.twist; solve.twistFree = options.twistFree; solve.twistLesser = options.twistLesser; solve.moving = options.movingGuide; solve.joint = options.joint;
         solve.change = options.bendChange; solve.straight = options.straight; solve.span = options.straightReach; solve.smooth = options.straightSmooth;
         solve.least = options.minGradient / options.spacing; solve.focus = options.focus; solve.floor = options.barrierFloor; solve.settle = options.settle; solve.reach = options.barrierReach; solve.start = options.barrierStart;
         solve.iterations = options.iterations; solve.progress = options.progress; solve.coarse = options.coarse; solve.rounds = options.rounds; solve.tolerance = options.tolerance;

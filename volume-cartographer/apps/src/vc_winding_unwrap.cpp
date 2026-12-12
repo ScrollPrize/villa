@@ -36,8 +36,12 @@
 //   band       as vc_winding_surface's (stages, levels, cells, pull, ...)
 //   device     CUDA device of the field solves and fits (-1: CPU), workers (32)
 //   verbose    true: the field solves' progress
+//   slice      {centre, half, step, box_step}: each stage's field on the three axis planes through `centre`, its V bounds in
+//              that box and, with `box_step`, the field on the whole box (see the fitted hook)
+//   stop_cell  the section stops after the stage of this field cell and keeps that stage's fit (for looking at a stage)
 //   obj        true: obj/section_<k>/ spiral.obj (the section's start from the spiral, placed points), start.obj (filled),
-//              stage_<cell>.obj (each stage's fit, points in the field), fibers_h_sheet / fibers_h_other / fibers_v.obj
+//              stage_<cell>_start.obj and stage_<cell>.obj (each stage's surface before and after its fit, points in the
+//              field, coloured by the distance from the level set: blue on it, red half a step and more off), fibers_h_sheet / fibers_h_other / fibers_v.obj
 //   render     optional {volume (CT OME-Zarr), cache_dir, level (default: nearest the pixel size), widest (65000)}:
 //              surface.jpg, the CT at the surface's points, one pixel per point (every n-th to stay within `widest`)
 //   debug      true: section_<k>_start.txt (x y z valid per start point) and section_<k>_samples.txt (x y z value per H sample)
@@ -515,6 +519,7 @@ int run(const Json& cfg)
         double zLow = HUGE_VAL, zHigh = -HUGE_VAL;
         for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) { zLow = std::min(zLow, start.xyz[3 * i + 2]); zHigh = std::max(zHigh, start.xyz[3 * i + 2]); }
         std::vector<double> xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight;
+        std::vector<double> boundFiber;  // per V bound: its fiber
         std::vector<std::size_t> hSource, vSource;  // the cache points of the H samples and of the traced V bounds (obj)
         Point boxLow{1e300, 1e300, 1e300}, boxHigh{-1e300, -1e300, -1e300};
         const auto widen = [&](const Point& p) { for (int a = 0; a < 3; ++a) { boxLow[a] = std::min(boxLow[a], p[a]); boxHigh[a] = std::max(boxHigh[a], p[a]); } };
@@ -537,13 +542,13 @@ int run(const Json& cfg)
             // A V point lies between its layer and the next.
             if (std::abs(label + .5) > windings) continue;
             const Point& traced = points.traced[i];
-            boundXyz.insert(boundXyz.end(), traced.begin(), traced.end()); boundLow.push_back(label); boundHigh.push_back(label + 1); boundWeight.push_back(vWeight * w);
+            boundXyz.insert(boundXyz.end(), traced.begin(), traced.end()); boundLow.push_back(label); boundHigh.push_back(label + 1); boundWeight.push_back(vWeight * w); boundFiber.push_back(double(points.fiber[i]));
             vSource.push_back(i);
             widen(traced);
             if (!points.lifted[i]) continue;
             if (vClearance > 0) {
                 const Point near{traced[0] + vClearance * (at[0] - traced[0]), traced[1] + vClearance * (at[1] - traced[1]), traced[2] + vClearance * (at[2] - traced[2])};
-                boundXyz.insert(boundXyz.end(), near.begin(), near.end()); boundLow.push_back(label); boundHigh.push_back(label + 1); boundWeight.push_back(vWeight * w);
+                boundXyz.insert(boundXyz.end(), near.begin(), near.end()); boundLow.push_back(label); boundHigh.push_back(label + 1); boundWeight.push_back(vWeight * w); boundFiber.push_back(double(points.fiber[i]));
             } else if (vOffsetWeight > 0) {
                 xyz.insert(xyz.end(), at.begin(), at.end()); value.push_back(label); sampleWeight.push_back(vOffsetWeight * w);
                 widen(at);
@@ -641,7 +646,29 @@ int run(const Json& cfg)
         std::vector<uint8_t> onSheet;
         Json stages = Json::array();
         vc::geometry::WindingBandHooks hooks;
+        // The field at the stage's surface points, windings (not a number outside the field).
+        const auto fieldAt = [&](const vc::geometry::WindingBandStage& info) {
+            std::vector<double> off(info.surface->valid.size(), NAN);
+            vc::objects::parallelFor(off.size(), workers, [&](std::size_t i) {
+                double v; Point gradient;
+                if (info.field->sample(pointOf(info.surface->xyz, i), v, gradient)) off[i] = v;
+            });
+            return off;
+        };
+        const auto writeStageObj = [&](const vc::geometry::WindingBandStage& info, const std::vector<double>& off, const std::string& suffix) {
+            WindingSurface shown = *info.surface;
+            std::vector<double> shade(off.size());
+            for (std::size_t i = 0; i < off.size(); ++i) { shown.valid[i] = !std::isnan(off[i]); shade[i] = 2 * std::abs(off[i]) * fieldOptions.spacing / info.step; }
+            writeSurfaceObj(objFolder / ("stage_" + std::to_string(int64_t(info.cell)) + suffix + ".obj"), shown, &shade);
+            // And as a grid, stage_<cell><suffix>_<rows>x<columns>.f64: per point x, y, z and the field there (windings from
+            // the sheet; not a number outside the field).
+            std::vector<double> grid(4 * off.size());
+            for (std::size_t i = 0; i < off.size(); ++i) { std::copy_n(info.surface->xyz.begin() + std::ptrdiff_t(3 * i), 3, grid.begin() + std::ptrdiff_t(4 * i)); grid[4 * i + 3] = off[i]; }
+            std::ofstream(objFolder / ("stage_" + std::to_string(int64_t(info.cell)) + suffix + "_" + std::to_string(info.surface->rows) + "x" + std::to_string(info.surface->columns) + ".f64"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(grid.data()), std::streamsize(grid.size() * sizeof(double)));
+        };
         hooks.hold = [&](const vc::geometry::WindingBandStage& info) {
+            if (objects) writeStageObj(info, fieldAt(info), "_start");
             if (!fixedColumns) return;
             const int64_t ratio = int64_t(std::llround(info.step / step));
             auto& s = *info.surface;
@@ -659,17 +686,63 @@ int run(const Json& cfg)
         hooks.fitted = [&](const vc::geometry::WindingBandStage& info) {
             onSheet = *info.onSheet;
             // Placed where the field reaches (beyond the data it has no nodes).
+            const std::vector<double> sheetOff = fieldAt(info);
             inField.assign(onSheet.size(), 0);
-            std::vector<double> sheetOff(onSheet.size(), NAN);  // the field at the surface's points, windings
-            vc::objects::parallelFor(inField.size(), workers, [&](std::size_t i) {
-                double v; Point gradient;
-                inField[i] = info.field->sample(pointOf(info.surface->xyz, i), v, gradient);
-                if (inField[i]) sheetOff[i] = v;
-            });
+            for (std::size_t i = 0; i < inField.size(); ++i) inField[i] = !std::isnan(sheetOff[i]);
             lastFit = *info.surface;
             lastFit.valid = inField;
             lastCell = info.cell; lastStep = info.step;
-            if (objects) writeSurfaceObj(objFolder / ("stage_" + std::to_string(int64_t(info.cell)) + ".obj"), lastFit);
+            if (objects) writeStageObj(info, sheetOff, "");
+            // With `slice` {centre [x,y,z], half, step}: the stage's field on the three axis planes through the centre,
+            // slice_<cell>_<xy|xz|yz>.f32 (float32, n x n with n = 2 half / step + 1, rows along the plane's second
+            // axis, windings relative to the sheet's, not a number outside the field).
+            if (cfg.contains("slice")) {
+                const Json& sliceCfg = cfg.at("slice");
+                const auto centre = sliceCfg.at("centre").get<std::array<double,3>>();
+                const double half = sliceCfg.at("half").get<double>(), sliceStep = sliceCfg.value("step", 8.);
+                const std::int64_t n = std::int64_t(2 * half / sliceStep) + 1;
+                // And the V bounds in that box, slice_<cell>_v.f64: per bound float64 x, y, z, its lower bound, the field
+                // there (not a number without one), its fiber.
+                {
+                    std::vector<double> rows;
+                    for (std::size_t i = 0; i < boundLow.size(); ++i) {
+                        const Point at{boundXyz[3*i], boundXyz[3*i + 1], boundXyz[3*i + 2]};
+                        if (std::abs(at[0] - centre[0]) > half || std::abs(at[1] - centre[1]) > half || std::abs(at[2] - centre[2]) > half) continue;
+                        double v; Point gradient;
+                        const bool has = info.field->sample(at, v, gradient);
+                        rows.insert(rows.end(), {at[0], at[1], at[2], boundLow[i], has ? v : NAN, boundFiber[i]});
+                    }
+                    std::ofstream(out / ("slice_" + std::to_string(int64_t(info.cell)) + "_v.f64"), std::ios::binary)
+                        .write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.size() * sizeof(double)));
+                }
+                // With `box_step`: the field on the whole box at that step, box_<cell>.f32 (float32 m x m x m, x fastest).
+                if (sliceCfg.contains("box_step")) {
+                    const double boxStep = sliceCfg.at("box_step").get<double>();
+                    const std::int64_t m = std::int64_t(2 * half / boxStep) + 1;
+                    std::vector<float> values(std::size_t(m * m * m));
+                    vc::objects::parallelFor(values.size(), workers, [&](std::size_t i) {
+                        const Point at{centre[0] - half + double(std::int64_t(i) % m) * boxStep, centre[1] - half + double(std::int64_t(i) / m % m) * boxStep, centre[2] - half + double(std::int64_t(i) / (m * m)) * boxStep};
+                        double v; Point gradient;
+                        values[i] = info.field->sample(at, v, gradient) ? float(v) : NAN;
+                    });
+                    std::ofstream(out / ("box_" + std::to_string(int64_t(info.cell)) + ".f32"), std::ios::binary)
+                        .write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
+                }
+                const char* names[3] = {"xy", "xz", "yz"};
+                const int axes[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+                for (int plane = 0; plane < 3; ++plane) {
+                    std::vector<float> values(std::size_t(n * n));
+                    vc::objects::parallelFor(values.size(), workers, [&](std::size_t i) {
+                        Point at{centre[0], centre[1], centre[2]};
+                        at[std::size_t(axes[plane][0])] += -half + double(std::int64_t(i) % n) * sliceStep;
+                        at[std::size_t(axes[plane][1])] += -half + double(std::int64_t(i) / n) * sliceStep;
+                        double v; Point gradient;
+                        values[i] = info.field->sample(at, v, gradient) ? float(v) : NAN;
+                    });
+                    std::ofstream(out / ("slice_" + std::to_string(int64_t(info.cell)) + "_" + names[plane] + ".f32"), std::ios::binary)
+                        .write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
+                }
+            }
             std::vector<double> sheetAbs;
             for (const double v : sheetOff) if (!std::isnan(v)) sheetAbs.push_back(std::abs(v) * fieldOptions.spacing);
             std::nth_element(sheetAbs.begin(), sheetAbs.begin() + std::ptrdiff_t(sheetAbs.size() / 2), sheetAbs.end());
@@ -730,6 +803,7 @@ int run(const Json& cfg)
                  std::to_string(info.fitSeconds) + " s (" + std::to_string(stages.back()["rounds"].get<int>()) + " field rounds, " + (stages.back()["converged"].get<bool>() ? "converged" : "NOT converged") +
                  "); surface: " + std::to_string(100. * stages.back()["on_sheet"].get<double>()) + " % within half a step of the sheet, " + std::to_string(100. * stages.back()["in_field"].get<double>()) +
                  " % in the field, median |field| there " + std::to_string(sheetMedian) + " voxels; H samples: " + std::to_string(100. * reached) + " % in the field, median |field - winding| " + std::to_string(offMedian) + ", " + std::to_string(100. * offWithin) + " % within half a winding");
+            if (cfg.value("stop_cell", 0.) == info.cell) throw std::runtime_error("stopped after this stage (stop_cell)");
         };
         // Its unplaced points filled smoothly (the solve's own closing and continuing would extrapolate them point by
         // point, which grows without bound across a wide gap between placed parts).

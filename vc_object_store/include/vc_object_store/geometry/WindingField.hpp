@@ -103,6 +103,10 @@ struct WindingFieldOptions {
                                // for g^2), as the product of two curvatures in 1 / `spacing`: 1 is a sheet bent to a
                                // radius of one spacing both ways. Below it the term is as without; a ridge or dome
                                // that the samples ask for is past it and stays. 0: the cost grows without end
+    double twistLesser = 0;    // > 0: `twist` weighs the lesser of a sheet's two bendings alone (squared, times the squared slope):
+                               // the squared product over the squared size of both bendings. A sharp fold that runs straight
+                               // is free, one whose ridge curves is not, and blunting it gains nothing. The value: the
+                               // bending (1 / `spacing`) under which the term fades out, so flat places are not divided by nothing
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
     double straight = 0;       // > 0: every node has a direction of its own in the X-Y plane, and this factor on the squared second
                                // derivative of the field along it, on top of the curvature above. The directions are unknowns of
@@ -113,12 +117,24 @@ struct WindingFieldOptions {
                                // bending over that distance. A level with larger cells has no such term
     double straightSmooth = 256;  // level-0 voxels over which the directions are held alike
     double minGradient = .1;   // the least rise along a node's guide, windings per `spacing`
+    bool movingGuide = false;  // a node's guide (the line to two neighbours the field must keep rising along, which keeps
+                               // pockets out) is chosen anew from the field before every Newton step, not once from the start
     // The sheet of winding 0 placed roughly, its grid normals (columns x rows) toward rising windings: the coarsest
     // level starts as the distance from it in windings. Without one it starts as a ramp along the mean normal.
     const struct WindingSurface* start = nullptr;
     // The field solved before on a grid as coarse as this one's coarsest level: that level starts as it, and no
     // level has nodes where it has none.
     const struct WindingField* before = nullptr;
+    // With `before` and a band in cells: the band is around this field's level set 0 in place of the start sheet, and
+    // reaches past `before`: a node that one has no field at starts as its distance from the level set, in windings
+    // `spacing` apart.
+    const struct WindingField* around = nullptr;
+    // With `before`, a band in cells and more than one level: the levels are one system. Every level has all its
+    // nodes in it, and its field is the coarser level's between its nodes plus, within `bandCells` of the sheet, a
+    // value of its own per node (the coarsest: at every node). So no node is held: the nodes of a level beyond its
+    // own values move with the coarser level in the same Newton steps, and where only coarse nodes are the field
+    // has only their freedom. Every level starts as `before`.
+    bool joint = false;
     // The band, with `start`: a level has the nodes within a distance of the start sheet and no others, whatever
     // samples are near; the samples and bounds beyond are left out, and `focus` and `maskRadius` do not apply.
     double band = 0;           // > 0: that distance, level-0 voxels, on every level; all those nodes are solved
@@ -203,6 +219,8 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                                std::span<const double> normalXyz, std::span<const double> normal,
                                std::span<const double> normalWeight, const Point& low, const Point& high,
                                const WindingFieldOptions& options = {});
+
+// The nodes of a field at every `stride`-th place along each axis: their positions (XYZ per node) and values, appended.
 
 struct WindingSurfaceOptions {
     double level = 0;
