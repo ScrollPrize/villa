@@ -294,6 +294,43 @@ def resolve_checkpoint_path(checkpoint_path):
     return path
 
 
+def torch_load_mapped(checkpoint_path, map_location='cpu', weights_only=False):
+    """torch.load that maps the file instead of copying every tensor into RAM.
+
+    A training checkpoint also holds the optimizer state, which inference never reads; with mmap only the tensors a
+    caller touches are read. Files saved in the pre-1.6 (non-zip) format cannot be mapped and are read as before.
+    """
+    try:
+        return torch.load(checkpoint_path, map_location=map_location, weights_only=weights_only, mmap=True)
+    except RuntimeError as exc:
+        if "mmap can only be used with files saved with" not in str(exc):
+            raise
+        return torch.load(checkpoint_path, map_location=map_location, weights_only=weights_only)
+
+
+def make_model_from_state(config, state):
+    """Build the model for `config` on the meta device and adopt the tensors in `state` as its weights.
+
+    make_model + load_state_dict first fills every parameter with random init and then copies the checkpoint over it,
+    so startup holds the weights twice (once in the model, once in `state`). Here the parameters are the checkpoint
+    tensors (memory-mapped when the file was loaded with mmap). Returns None, so the caller falls back to the copying
+    path, when the model cannot be built on meta or any parameter or buffer is not covered by `state`.
+    """
+    try:
+        with torch.device('meta'):
+            model = make_model(config)
+    except Exception:
+        return None
+    state = normalize_state_for_model(state, model)
+    try:
+        load_result = model.load_state_dict(state, assign=True)
+    except RuntimeError:
+        return None
+    if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
+        return None
+    return model, load_result
+
+
 def load_checkpoint(
     checkpoint_path,
     model=None,
@@ -307,10 +344,18 @@ def load_checkpoint(
     checkpoint_path = resolve_checkpoint_path(checkpoint_path)
     print_fn(f'loading checkpoint {checkpoint_path}... ')
     if checkpoint is None:
-        checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=weights_only)
+        checkpoint = torch_load_mapped(checkpoint_path, map_location=map_location, weights_only=weights_only)
 
     state = checkpoint['model']
     config = checkpoint['config']
+
+    if model is None and not allow_partial_weight_load:
+        built = make_model_from_state(config, state)
+        if built is not None:
+            model, load_result = built
+            if return_checkpoint:
+                return model, config, checkpoint, load_result
+            return model, config
 
     if model is None:
         model = make_model(config)
