@@ -162,12 +162,13 @@ OpenMP runtimes in one process stop with OMP Error #15.
 When using PyTorch alongside Villa's Homebrew-linked native Python modules in
 the same virtual environment on macOS, you can reversibly unify PyTorch's
 bundled `libomp.dylib` onto Homebrew's `libomp` formula (`brew install libomp`)
-with ABI verification:
+with ABI verification, atomic replacement/rollback, and native binding checks:
 
 ```bash
-python scripts/unify_macos_libomp.py --mode apply   # unify & verify both import orders
-python scripts/unify_macos_libomp.py --mode check   # check symlink status
-python scripts/unify_macos_libomp.py --mode restore # restore original torch/lib/libomp.dylib
+python scripts/unify_macos_libomp.py --mode apply   # unify & verify both import orders (rolls back on failure)
+python scripts/unify_macos_libomp.py --mode check   # check stable opt/ symlink status
+python scripts/unify_macos_libomp.py --mode verify  # verify via vc.volume (or Homebrew openblas/opencv)
+python scripts/unify_macos_libomp.py --mode restore # restore bundled torch/lib/libomp.dylib (works without torch/Homebrew)
 ```
 
 After dependencies are installed, rebuilds can use:
