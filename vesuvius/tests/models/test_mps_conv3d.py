@@ -6,12 +6,14 @@ import pytest
 import torch
 from torch import nn
 
+from vesuvius.models.utilities import mps_conv3d
 from vesuvius.models.utilities.mps_conv3d import (
     ENV_KEEP_NATIVE,
     MPSConv3d,
     MPSConvTranspose3d,
     conv3d_as_conv2d,
     conv_transpose3d_by_blocks,
+    cpu_conv3d_unfold_bytes,
     speed_up_3d_convs,
     speed_up_3d_convs_on_mps,
 )
@@ -121,12 +123,59 @@ def test_swap_keeps_classes_parameters_and_state_dict():
 
 def test_swap_only_on_mps(monkeypatch):
     net = _Net()
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: True)
     assert speed_up_3d_convs_on_mps(net, "cpu") == 0
     assert type(net.enc[0]) is nn.Conv3d
     monkeypatch.setenv(ENV_KEEP_NATIVE, "1")
     assert speed_up_3d_convs_on_mps(net, torch.device("mps")) == 0
     monkeypatch.delenv(ENV_KEEP_NATIVE)
     assert speed_up_3d_convs_on_mps(net, torch.device("mps")) == 4
+
+
+def test_swap_on_cpu_without_onednn(monkeypatch):
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: False)
+    monkeypatch.setenv(ENV_KEEP_NATIVE, "1")
+    assert speed_up_3d_convs_on_mps(_Net(), "cpu") == 0
+    monkeypatch.delenv(ENV_KEEP_NATIVE)
+    assert speed_up_3d_convs_on_mps(_Net(), "cpu") == 4
+
+
+def test_cpu_unfold_bytes_matches_conv_output_size(monkeypatch):
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: False)
+    for kwargs in CONV_CASES:
+        conv = nn.Conv3d(**kwargs)
+        x = torch.randn(2, kwargs["in_channels"], 7, 6, 5)
+        y = conv(x)
+        taps = conv.kernel_size[0] * conv.kernel_size[1] * conv.kernel_size[2]
+        want = 2 * conv.in_channels // conv.groups * taps * y[0, 0].numel() * 4
+        assert cpu_conv3d_unfold_bytes(conv, x) == want, kwargs
+        assert cpu_conv3d_unfold_bytes(conv, x[0]) == want // 2, kwargs  # unbatched
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: True)
+    assert cpu_conv3d_unfold_bytes(nn.Conv3d(4, 4, 3), torch.randn(1, 4, 8, 8, 8)) == 0
+
+
+@pytest.mark.parametrize("onednn, grad, limit, expect_2d", [
+    (False, False, 0, True),  # no oneDNN, inference, unfold over the limit: the 2-D form
+    (False, False, 1 << 40, False),  # unfold under the limit
+    (False, True, 0, False),  # training keeps PyTorch's kernel
+    (True, False, 0, False),  # oneDNN does not unfold
+])
+def test_swapped_conv_on_cpu_uses_2d_form_only_when_native_unfold_is_large(monkeypatch, onednn, grad, limit,
+                                                                            expect_2d):
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: onednn)
+    monkeypatch.setattr(mps_conv3d, "CPU_UNFOLD_LIMIT_BYTES", limit)
+    calls = []
+    real = mps_conv3d.conv3d_as_conv2d
+    monkeypatch.setattr(mps_conv3d, "conv3d_as_conv2d", lambda *a, **k: calls.append(1) or real(*a, **k))
+    torch.manual_seed(0)
+    conv = nn.Conv3d(6, 5, 3, padding=1)
+    x = torch.randn(2, 6, 9, 10, 11)
+    want = nn.functional.conv3d(x, conv.weight, conv.bias, padding=1)
+    speed_up_3d_convs(conv)
+    with torch.set_grad_enabled(grad):
+        got = conv(x)
+    assert bool(calls) == expect_2d
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
 @requires_mps
