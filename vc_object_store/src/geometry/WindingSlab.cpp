@@ -385,8 +385,9 @@ WindingSurface closed(WindingSurface start)
 
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, size_t workers, const WindingField* field, double level, double spacing, double pull,
                                   double bend, double fold, double reach, const WindingSurfaceCells& sizes, std::vector<uint8_t>* onSheet, int device,
-                                  const std::vector<uint8_t>* held)
+                                  const std::vector<uint8_t>* held, WindingSurfaceFitReport* report)
 {
+    const auto evenStarted = std::chrono::steady_clock::now();
     if (held && held->size() != start.valid.size()) throw std::invalid_argument("an even winding surface's held points are one per point");
     const auto isHeld = [&](int64_t i) { return held && (*held)[size_t(i)]; };
     if (!(step > 0) || !workers) throw std::invalid_argument("an even winding surface needs a step and workers");
@@ -478,8 +479,11 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
     out.rows = rows; out.columns = m;
     out.xyz.resize(sheet.size());
     out.valid.assign(size_t(rows * m), 1);
+    if (report) report->evenSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - evenStarted).count();
     if (field) {
         // Evened, smooth and on the field's level set at once: geometry/WindingSurfaceFitKernels.hpp.
+        const auto fitStarted = std::chrono::steady_clock::now();
+        winding_field::SurfaceFitOutcome outcome;
         std::vector<double> xyz(3 * at.size());
         for (size_t i = 0; i < at.size(); ++i) std::copy(at[i].begin(), at[i].end(), xyz.begin() + 3*i);
         const auto nodes = winding_field::fieldNodes(*field);
@@ -489,13 +493,20 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
         fit.held = held ? held->data() : nullptr;
         if (device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-            winding_field::fitSurfaceCuda(nodes, fit, xyz, device);
+            outcome = winding_field::fitSurfaceCuda(nodes, fit, xyz, device);
 #else
             throw std::runtime_error("this build has no CUDA winding surface fit (VC_OBJECT_STORE_WITH_CUDA)");
 #endif
         } else {
             winding_field::HostBackend host{workers};
-            winding_field::fitSurface(host, nodes, fit, xyz);
+            outcome = winding_field::fitSurface(host, nodes, fit, xyz);
+        }
+        if (report) {
+            report->fitSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fitStarted).count();
+            report->steps = outcome.steps; report->iterations = outcome.iterations;
+            report->whole = outcome.whole; report->shortened = outcome.shortened; report->scaled = outcome.scaled;
+            report->downhill = outcome.downhill; report->missed = outcome.missed; report->limited = outcome.limited;
+            report->passes = outcome.passes; report->regionSteps = outcome.regionSteps; report->regionTaken = outcome.regionTaken;
         }
         for (size_t i = 0; i < at.size(); ++i) std::copy(xyz.begin() + 3*i, xyz.begin() + 3*i + 3, at[i].begin());
         if (onSheet) {
@@ -721,11 +732,12 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         info.step = step * double(1 << std::max(stage - 1, 0));
         const auto fitStarted = std::chrono::steady_clock::now();
         if (stage > 0) { reference = refineWindingSurface(reference, 2); if (hooks.refined) hooks.refined(info); }
+        info.refineSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fitStarted).count();
         held.assign(reference.valid.size(), 0);
         if (hooks.hold) hooks.hold(info);
         const bool holding = std::any_of(held.begin(), held.end(), [](uint8_t h) { return h != 0; });
         reference = evenWindingSurface(reference, info.step, workers, &field, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,
-                                       band.surface, &onSheet, fieldOptions.device, holding ? &held : nullptr);
+                                       band.surface, &onSheet, fieldOptions.device, holding ? &held : nullptr, &info.fit);
         info.onSheet = &onSheet;
         info.fitSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fitStarted).count();
         if (hooks.fitted) hooks.fitted(info);

@@ -15,6 +15,7 @@
 //   points leave free (the canonical height) stays as it starts.
 // The rows and the barrier are per cell, 24 x 24 blocks set up at every step, never stored dense in full
 // (MapBlocks); the rest is applied per entry.
+#include "geometry/RegionalSolve.hpp"
 #include "geometry/WindingFieldKernels.hpp"
 #include "vc_object_store/geometry/WindingPhase.hpp"
 
@@ -740,21 +741,6 @@ struct MapMarkSet {
     Index* mark;
     VC_WINDING_FIELD_FN void operator()(int64_t e) const { mark[e] = 1; }
 };
-// trial = x + the entry's region's length t times the step, on the listed entries.
-struct MapRegionTrial {
-    const Index* list; const Index* entryRegion; const double* x; const double* step; const double* t; double* trial;
-    VC_WINDING_FIELD_FN void operator()(int64_t i) const { const Index e = list[i]; trial[e] = x[e] + t[entryRegion[i]] * step[e]; }
-};
-// Every listed entry's damping, its region's.
-struct MapRegionLambda {
-    const Index* list; const Index* entryRegion; const double* lambda; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[list[i]] = lambda[entryRegion[i]]; }
-};
-// x = trial on the entries of the regions whose step is taken.
-struct MapRegionTake {
-    const Index* list; const Index* entryRegion; const double* verdict; const double* trial; double* x;
-    VC_WINDING_FIELD_FN void operator()(int64_t i) const { if (verdict[2 * entryRegion[i]] > 0) x[list[i]] = trial[list[i]]; }
-};
 // Per listed cell: MapCellKept, and its energy (rows and barrier) at x.
 struct MapListedKept {
     MapCellKept kept; const Index* cellList; double* out;
@@ -771,36 +757,6 @@ struct MapListedEnergy {
         }
         out[i] = total + MapCellBarrier{cells, x}(c);
     }
-};
-// Per region: the least of its cells' MapCellKept.
-struct MapRegionLeast {
-    const Index* cellStart; const double* kept; double* least;
-    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
-        double m = HUGE_VAL;
-        for (Index i = cellStart[r]; i < cellStart[r + 1]; ++i) m = fmin(m, kept[i]);
-        least[r] = m;
-    }
-};
-// Per region, the bisection for the longest length (of 1) that keeps `keep` of every cell's distance to the floor:
-// started from the full step's `least`, then one halving per call, `t` the next length to try; good holds the answer.
-struct MapRegionBisectStart {
-    const double* least; double keep; double* good; double* bad; double* t;
-    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
-        if (least[r] >= keep) { good[r] = bad[r] = t[r] = 1; return; }
-        good[r] = 0; bad[r] = 1; t[r] = .5;
-    }
-};
-struct MapRegionBisect {
-    const double* least; double keep; double* good; double* bad; double* t;
-    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
-        if (!(good[r] < bad[r])) return;
-        (least[r] >= keep ? good : bad)[r] = t[r];
-        t[r] = .5 * (good[r] + bad[r]);
-    }
-};
-struct MapRegionLength {
-    const double* good; double* t;
-    VC_WINDING_FIELD_FN void operator()(int64_t r) const { t[r] = good[r]; }
 };
 // Per region, 4 sums: the energy's change by its step at its length (cells: now -> next; per entry the curvature
 // from `bentX` = curvature times x and `bentStep` = curvature times the step, and the anchor), its energy now, and
@@ -834,78 +790,6 @@ struct MapChunkRows {
     MapRows rows; const Index* chunkStart; const Index* chunks;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const { for (Index r = chunkStart[chunks[i]]; r < chunkStart[chunks[i] + 1]; ++r) rows(r); }
 };
-// Conjugate gradients per region, all regions of a pass at once and without the host: per region its own step
-// sizes, Jacobi preconditioned (the inverse of the damped diagonal), stopped on its own. Per region 5 values in
-// `state`: r . z, its start, alpha, beta, whether it goes on. Its dot products in regionParts parts first.
-constexpr int64_t regionParts = 32;
-struct MapRegionPartDot {
-    const Index* entryStart; const Index* list; const double* a; const double* b; double* part;
-    VC_WINDING_FIELD_FN void operator()(int64_t e) const {
-        const int64_t q = e / regionParts;
-        double total = 0;
-        for (Index i = entryStart[q] + Index(e % regionParts); i < entryStart[q + 1]; i += Index(regionParts)) total += a[list[i]] * b[list[i]];
-        part[e] = total;
-    }
-};
-VC_WINDING_FIELD_FN double regionTotal(const double* part, int64_t q)
-{
-    double total = 0;
-    for (int64_t k = 0; k < regionParts; ++k) total += part[q * regionParts + k];
-    return total;
-}
-struct MapRegionCgStart {
-    const double* part; double* state;
-    VC_WINDING_FIELD_FN void operator()(int64_t q) const {
-        double* s = state + 5 * q;
-        s[0] = s[1] = regionTotal(part, q); s[2] = s[3] = 0; s[4] = s[0] > 0 ? 1. : 0.;
-    }
-};
-struct MapRegionAlpha {
-    const double* part; double* state;
-    VC_WINDING_FIELD_FN void operator()(int64_t q) const {
-        double* s = state + 5 * q;
-        const double pap = regionTotal(part, q);
-        if (!(pap > 0)) s[4] = 0;
-        s[2] = s[4] > 0 ? s[0] / pap : 0.;
-    }
-};
-// step += alpha p, r -= alpha ap, z = the inverse diagonal times r.
-struct MapRegionUpdate {
-    const Index* list; const Index* entryRegion; const double* state; const double* p; const double* ap; const double* inverse;
-    double* step; double* r; double* z;
-    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
-        const Index e = list[i];
-        const double alpha = state[5 * entryRegion[i] + 2];
-        if (alpha != 0) { step[e] += alpha * p[e]; r[e] -= alpha * ap[e]; }
-        z[e] = inverse[e] * r[e];
-    }
-};
-struct MapRegionBeta {
-    const double* part; double tolerance; double* state;
-    VC_WINDING_FIELD_FN void operator()(int64_t q) const {
-        double* s = state + 5 * q;
-        if (!(s[4] > 0)) { s[3] = 0; return; }
-        const double next = regionTotal(part, q);
-        s[3] = next / s[0]; s[0] = next;
-        if (!(next > tolerance * tolerance * s[1])) s[4] = 0;
-    }
-};
-// p = z + beta p
-struct MapRegionDirection {
-    const Index* list; const Index* entryRegion; const double* state; const double* z; double* p;
-    VC_WINDING_FIELD_FN void operator()(int64_t i) const { const Index e = list[i]; p[e] = z[e] + state[5 * entryRegion[i] + 3] * p[e]; }
-};
-// Per region: whether its step is taken (it lowers the energy by a part of what its model predicts), and that ratio.
-struct MapRegionJudge {
-    const double* sums; const double* t; double* verdict;
-    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
-        const double length = t[r], change = sums[4 * r], predicted = length * sums[4 * r + 2] - .5 * length * length * sums[4 * r + 3];
-        const double ratio = predicted > 0 ? -change / predicted : 0.;
-        verdict[2 * r] = length > 0 && predicted > 0 && change < HUGE_VAL && ratio > 1e-4 ? 1. : 0.;
-        verdict[2 * r + 1] = ratio;
-    }
-};
-
 // One level as the host states it: every node of its box, with its start.
 struct MapLevelInput : PlacedNodes {
     Lattice lattice{};
@@ -946,12 +830,10 @@ struct MapOutcome {
 
 // The regions of a level (its 8 x 8 x 8-node blocks), on the host: per region its nodes, the cells touching them,
 // and its touched entries; whether it exists (it or a region next to it has points) and is active.
-struct MapRegions {
+struct MapRegions : RegionGrid {
     struct Csr { std::vector<Index> start, items; };
-    int64_t grid[3] = {0, 0, 0}, regions = 0, existing = 0;
     std::vector<int64_t> nodeRegion;
     Csr nodes, cells, touched;
-    std::vector<char> exists, active;
     MapRegions(const MapLevelInput& in, int64_t slots) {
         for (int a = 0; a < 3; ++a) grid[a] = in.blocks[a];
         regions = grid[0] * grid[1] * grid[2];
@@ -1008,20 +890,6 @@ struct MapRegions {
         }
         return count;
     }
-    // The region and the up to 26 next to it.
-    std::vector<int64_t> around(int64_t region) const {
-        const int64_t i = region % grid[0], j = region / grid[0] % grid[1], k = region / (grid[0] * grid[1]);
-        std::vector<int64_t> out;
-        for (int64_t dk = -1; dk <= 1; ++dk) for (int64_t dj = -1; dj <= 1; ++dj) for (int64_t di = -1; di <= 1; ++di) {
-            const int64_t a = i + di, b = j + dj, c = k + dk;
-            if (a >= 0 && b >= 0 && c >= 0 && a < grid[0] && b < grid[1] && c < grid[2]) out.push_back((c * grid[1] + b) * grid[0] + a);
-        }
-        return out;
-    }
-    int colour(int64_t region) const {
-        return int(region % grid[0] & 1) | int(region / grid[0] % grid[1] & 1) << 1 | int(region / (grid[0] * grid[1]) & 1) << 2;
-    }
-    void wake(int64_t region) { for (const int64_t other : around(region)) if (exists[size_t(other)]) active[size_t(other)] = 1; }
 };
 
 // One level, on top of the `ladder` of the coarser ones (coarsest first), which it joins.
@@ -1150,7 +1018,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     auto local = backend.template array<double>(entries), nextLocal = backend.template array<double>(entries);
     backend.each(entries, Fill{local.data(), 0.});
     shape.local = local.data();
-    // Regions (MapRegionTrial and on): one exists where it or a region next to it has points; only levels with many
+    // Regions (RegionTrial and on): one exists where it or a region next to it has points; only levels with many
     // of them solve them on their own (regionsFrom), between global rounds.
     constexpr int64_t regionsFrom = 64;
     constexpr int sweepsPerGlobal = 4;
@@ -1219,7 +1087,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         rung.regional = true;
         rung.free = listed;
         if (rung.entryLambda.size() != size_t(entries)) rung.entryLambda = backend.template array<double>(entries);
-        backend.each(listed, MapRegionLambda{rung.region.data(), onEntry.data(), lambdaOf.data(), rung.entryLambda.data()});
+        backend.each(listed, RegionLambda{rung.region.data(), onEntry.data(), lambdaOf.data(), rung.entryLambda.data()});
         // The rows and cells of the listed cells only.
         backend.each(listedChunks, MapChunkRows{MapRows{shape, x.data(), residual.data(), coefficients.data()}, chunkStart.data(), chunkOf.data()});
         backend.each(listedChunks * mapPacked, ListedBlocks<MapChunkSum>{chunkOf.data(), mapPacked, MapChunkSum{chunkStart.data(), coefficients.data(), partial.data()}});
@@ -1235,38 +1103,11 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         backend.each(listed, on(Copy{r.data(), b.data()}));
         const double setupSeconds = since(began);
         const auto solving = Clock::now();
-        // Conjugate gradients per region (MapRegionPartDot and on), one recorded iteration replayed; the host looks
-        // every `between` iterations whether a region goes on.
-        double* z = rung.sol.data();
-        const auto partDot = [&](const double* a, const double* c) {
-            backend.each(regionParts * chosenCount, MapRegionPartDot{entryFrom.data(), rung.region.data(), a, c, parts.data()});
-        };
-        backend.each(listed, on(Multiply{rung.inverse.data(), r.data(), z}));
-        backend.each(listed, on(Copy{z, p.data()}));
-        partDot(r.data(), z);
-        backend.each(chosenCount, MapRegionCgStart{parts.data(), cgState.data()});
-        typename B::Recorded iteration;
-        backend.record(iteration, [&] {
-            apply(p.data(), ap.data());
-            partDot(p.data(), ap.data());
-            backend.each(chosenCount, MapRegionAlpha{parts.data(), cgState.data()});
-            backend.each(listed, MapRegionUpdate{rung.region.data(), onEntry.data(), cgState.data(), p.data(), ap.data(), rung.inverse.data(), step.data(),
-                                                 r.data(), z});
-            partDot(r.data(), z);
-            backend.each(chosenCount, MapRegionBeta{parts.data(), o.tolerance, cgState.data()});
-            backend.each(listed, MapRegionDirection{rung.region.data(), onEntry.data(), cgState.data(), z, p.data()});
-        });
-        constexpr int between = 8;
-        int iterations = 0;
-        int64_t unsolved = chosenCount;
-        std::vector<double> stateHost;
-        while (iterations < o.iterations && unsolved > 0) {
-            for (int k = 0; k < between; ++k) backend.replay(iteration);
-            iterations += between;
-            backend.download(cgState, stateHost);
-            unsolved = 0;
-            for (int64_t q = 0; q < chosenCount; ++q) unsolved += stateHost[size_t(5 * q + 4)] > 0;
-        }
+        // Conjugate gradients per region (RegionalSolve.hpp).
+        const auto cg = regionConjugateGradients(backend, chosenCount, listed, rung.region.data(), onEntry.data(), entryFrom.data(), apply, rung.inverse.data(),
+                                                 r.data(), rung.sol.data(), p.data(), ap.data(), step.data(), parts.data(), cgState, o.iterations, o.tolerance);
+        const int iterations = cg.iterations;
+        const int64_t unsolved = cg.unsolved;
         const double cgSeconds = since(solving);
         outcome.iterations += iterations;
         ++passes;
@@ -1277,9 +1118,9 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         backend.each(listed, on(MapCurve{near, rung.bend, slots, 0., x.data(), bentX.data()}));
         backend.each(listed, on(MapCurve{near, rung.bend, slots, 0., step.data(), bentStep.data()}));
         const auto tryLengths = [&] {
-            backend.each(listed, MapRegionTrial{rung.region.data(), onEntry.data(), x.data(), step.data(), t.data(), trial.data()});
+            backend.each(listed, RegionTrial{rung.region.data(), onEntry.data(), x.data(), step.data(), t.data(), trial.data()});
             backend.each(listedCells, MapListedKept{MapCellKept{shape, x.data(), trial.data()}, rung.regionCells.data(), keptOf.data()});
-            backend.each(chosenCount, MapRegionLeast{cellFrom.data(), keptOf.data(), least.data()});
+            backend.each(chosenCount, RegionLeast{cellFrom.data(), keptOf.data(), least.data()});
         };
         // The full step; the cells it takes too near the floor get their local damping raised.
         backend.each(entries, Copy{x.data(), trial.data()});
@@ -1288,43 +1129,28 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         backend.each(listed, on(MapLocalDecay{local.data(), nextLocal.data(), lambdaLeast}));
         eachCell(backend, rung, MapLocalRaise{MapCellKept{shape, x.data(), trial.data()}, keep, local.data(), nextLocal.data()});
         backend.each(listed, on(Copy{nextLocal.data(), local.data()}));
-        backend.each(chosenCount, MapRegionBisectStart{least.data(), keep, good.data(), bad.data(), t.data()});
+        backend.each(chosenCount, RegionBisectStart{least.data(), keep, good.data(), bad.data(), t.data()});
         for (int k = 0; k < 12; ++k) {
             tryLengths();
-            backend.each(chosenCount, MapRegionBisect{least.data(), keep, good.data(), bad.data(), t.data()});
+            backend.each(chosenCount, RegionBisect{least.data(), keep, good.data(), bad.data(), t.data()});
         }
-        backend.each(chosenCount, MapRegionLength{good.data(), t.data()});
-        backend.each(listed, MapRegionTrial{rung.region.data(), onEntry.data(), x.data(), step.data(), t.data(), trial.data()});
+        backend.each(chosenCount, RegionLength{good.data(), t.data()});
+        backend.each(listed, RegionTrial{rung.region.data(), onEntry.data(), x.data(), step.data(), t.data(), trial.data()});
         backend.each(listedCells, MapListedEnergy{shape, x.data(), chunkStart.data(), cellChunk.data(), residual.data(), rung.regionCells.data(), cellNow.data()});
         backend.each(listedCells, MapListedEnergy{shape, trial.data(), chunkStart.data(), cellChunk.data(), residual.data(), rung.regionCells.data(), cellNext.data()});
         backend.each(chosenCount, MapRegionSums{entryFrom.data(), rung.region.data(), cellFrom.data(), cellNow.data(), cellNext.data(), x.data(), step.data(),
                                                 start.data(), b.data(), ap.data(), bentX.data(), bentStep.data(), o.anchor, t.data(), sums.data()});
-        backend.each(chosenCount, MapRegionJudge{sums.data(), t.data(), verdict.data()});
-        backend.each(listed, MapRegionTake{rung.region.data(), onEntry.data(), verdict.data(), trial.data(), x.data()});
+        backend.each(chosenCount, RegionJudge{sums.data(), t.data(), verdict.data()});
+        backend.each(listed, RegionTake{rung.region.data(), onEntry.data(), verdict.data(), trial.data(), x.data()});
         std::vector<double> sumsHost, lengthsHost, verdictHost;
         backend.download(sums, sumsHost); backend.download(t, lengthsHost); backend.download(verdict, verdictHost);
         // Per region: its damping as lambda's, done when its full step's predicted drop is below its share of what
         // ends the level (`converge` of the level's energy over the regions); a region that moved by more wakes its
         // neighbours.
         const double enough = o.converge * std::abs(levelEnergy) / double(existing);
-        int64_t taken = 0, settled = 0;
-        double drop = 0, lengthSum = 0;
-        for (size_t q = 0; q < chosen.size(); ++q) {
-            const size_t region = size_t(chosen[q]);
-            const bool ok = verdictHost[2 * q] > 0;
-            const double ratio = verdictHost[2 * q + 1], full = sumsHost[4 * q + 2] - .5 * sumsHost[4 * q + 3];
-            double& own = regionLambda[region];
-            if (ok) {
-                ++taken; drop -= sumsHost[4 * q]; lengthSum += lengthsHost[q];
-                if (ratio > .75) own = std::max(lambdaLeast, own / 3);
-                else if (ratio < .25) own = 4 * own;
-                if (-sumsHost[4 * q] > enough) plan.wake(int64_t(region));
-            } else
-                own = 4 * own;
-            const bool done = (ok && full < enough) || own > lambdaMost;
-            active[region] = !done;
-            settled += done;
-        }
+        const auto settle = settleRegions(plan, chosen, sumsHost, lengthsHost, verdictHost, enough, lambdaLeast, lambdaMost, regionLambda);
+        const int64_t taken = settle.taken, settled = settle.settled;
+        const double drop = settle.drop, lengthSum = settle.lengthSum;
         const double checkSeconds = since(checking);
         int64_t stillActive = 0;
         for (int64_t q = 0; q < regions; ++q) stillActive += active[size_t(q)] && exists[size_t(q)];

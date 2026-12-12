@@ -78,10 +78,20 @@ struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1; 
 // the points beside it. `onSheet`, when given, takes which points ended within half a step of the level set.
 // `device` >= 0: that fit runs on the CUDA device. `held` (one per point, nonzero: held): those points stay where they
 // are in `start` (placed ones), with the field or without; the others move around them.
+// `report`, when given, takes the seconds of the evening on the sheet and of the fit, and the fit's Newton steps and
+// conjugate gradient iterations.
+// Of the Newton steps: taken whole, shortened by the line search, scaled as a whole to the limits, down the slope
+// alone, not taken; `limited`: the mean share of the points the per-point limits held back.
+struct WindingSurfaceFitReport {
+    double evenSeconds = 0, fitSeconds = 0; std::int64_t steps = 0, iterations = 0;
+    std::int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
+    std::int64_t passes = 0, regionSteps = 0, regionTaken = 0;  // region passes, their tiles' steps, of those taken
+};
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, std::size_t workers,
                                   const WindingField* field = nullptr, double level = 0, double spacing = 0, double pull = 0,
                                   double bend = 0, double fold = 0, double reach = 0, const WindingSurfaceCells& cells = {},
-                                  std::vector<std::uint8_t>* onSheet = nullptr, int device = -1, const std::vector<std::uint8_t>* held = nullptr);
+                                  std::vector<std::uint8_t>* onSheet = nullptr, int device = -1, const std::vector<std::uint8_t>* held = nullptr,
+                                  WindingSurfaceFitReport* report = nullptr);
 
 // `start` with `factor` points per cell, on the smooth (Catmull-Rom) surface through its points; its holes are
 // closed and its unplaced points continued first.
@@ -118,6 +128,8 @@ struct WindingBandOptions {
 struct WindingBandStage {
     int stage = 0;
     double cell = 0, step = 0, solveSeconds = 0, fitSeconds = 0;  // fitSeconds: the refinement and the fit
+    double refineSeconds = 0;
+    WindingSurfaceFitReport fit;
     const WindingField* field = nullptr;
     WindingSurface* surface = nullptr;
     std::vector<std::uint8_t>* held = nullptr;

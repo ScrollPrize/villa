@@ -702,6 +702,8 @@ int run(const Json& cfg)
             const double offMedian = off.empty() ? NAN : off[off.size() / 2];
             const double offWithin = off.empty() ? NAN : double(std::lower_bound(off.begin(), off.end(), .5) - off.begin()) / double(off.size());
             const double reached = double(off.size()) / double(std::max<std::size_t>(1, value.size()));
+            static const vc::geometry::WindingFieldLevelReport none;
+            const auto& level = info.field->levels.empty() ? none : info.field->levels.back();
             stages.push_back({{"cell", info.cell}, {"solve_seconds", info.solveSeconds}, {"fit_seconds", info.fitSeconds},
                               {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / double(std::max<std::size_t>(1, onSheet.size()))},
                               {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(std::max<std::size_t>(1, inField.size()))},
@@ -709,7 +711,21 @@ int run(const Json& cfg)
                               {"solved_nodes", info.field->levels.empty() ? 0 : info.field->levels.back().solvedNodes},
                               {"samples_in_field", reached}, {"sample_off_windings_median", offMedian}, {"samples_within_half_winding", offWithin},
                               {"rounds", info.field->levels.empty() ? 0 : info.field->levels.back().rounds},
-                              {"converged", !info.field->levels.empty() && info.field->levels.back().converged}});
+                              {"converged", !info.field->levels.empty() && info.field->levels.back().converged},
+                              {"field_setup_seconds", level.setupSeconds}, {"field_start_seconds", level.startSeconds}, {"field_device_seconds", level.solveSeconds},
+                              {"field_iterations", level.iterations}, {"refine_seconds", info.refineSeconds}, {"even_seconds", info.fit.evenSeconds},
+                              {"fit_device_seconds", info.fit.fitSeconds}, {"fit_steps", info.fit.steps}, {"fit_iterations", info.fit.iterations},
+                              {"fit_whole", info.fit.whole}, {"fit_shortened", info.fit.shortened}, {"fit_scaled", info.fit.scaled}, {"fit_downhill", info.fit.downhill},
+                              {"fit_missed", info.fit.missed}, {"fit_limited", info.fit.limited}, {"fit_passes", info.fit.passes},
+                              {"fit_region_steps", info.fit.regionSteps}, {"fit_region_taken", info.fit.regionTaken}});
+            tell("section " + std::to_string(section) + ", " + std::to_string(int64_t(info.cell)) + "-voxel stage parts: field setup " + std::to_string(level.setupSeconds) + " s, start " +
+                 std::to_string(level.startSeconds) + " s, solve " + std::to_string(level.solveSeconds) + " s (" + std::to_string(level.rounds) + " Newton steps, " + std::to_string(level.iterations) +
+                 " CG iterations, " + std::to_string(level.solvedNodes) + " solved nodes); surface refine " + std::to_string(info.refineSeconds) + " s, even " + std::to_string(info.fit.evenSeconds) +
+                 " s, fit " + std::to_string(info.fit.fitSeconds) + " s (" + std::to_string(info.fit.steps) + " Newton steps, " + std::to_string(info.fit.iterations) + " CG iterations, " +
+                 std::to_string(info.surface->rows * info.surface->columns) + " points; steps whole " + std::to_string(info.fit.whole) + ", shortened " + std::to_string(info.fit.shortened) +
+                 ", scaled " + std::to_string(info.fit.scaled) + ", downhill " + std::to_string(info.fit.downhill) + ", missed " + std::to_string(info.fit.missed) + ", points limited " +
+                 std::to_string(100. * info.fit.limited) + " %; " + std::to_string(info.fit.passes) + " region passes, " + std::to_string(info.fit.regionSteps) +
+                 " tile steps, " + std::to_string(info.fit.regionTaken) + " taken)");
             tell("section " + std::to_string(section) + ", " + std::to_string(int64_t(info.cell)) + "-voxel stage: solve " + std::to_string(info.solveSeconds) + " s, fit " +
                  std::to_string(info.fitSeconds) + " s (" + std::to_string(stages.back()["rounds"].get<int>()) + " field rounds, " + (stages.back()["converged"].get<bool>() ? "converged" : "NOT converged") +
                  "); surface: " + std::to_string(100. * stages.back()["on_sheet"].get<double>()) + " % within half a step of the sheet, " + std::to_string(100. * stages.back()["in_field"].get<double>()) +

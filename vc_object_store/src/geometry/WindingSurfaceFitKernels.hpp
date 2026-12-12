@@ -19,7 +19,10 @@
 //    there are left to the grid's shape; everywhere else they are on it.
 // In one Newton step no point moves farther than a cell of the field, and none farther than a quarter of the step
 // against the next point of its row or column.
+#include "geometry/RegionalSolve.hpp"
 #include "geometry/WindingFieldKernels.hpp"
+
+#include <numeric>
 
 namespace vc::geometry::winding_field {
 
@@ -29,9 +32,17 @@ struct SurfaceFit {
     double fold = 0, reach = 0;
     double sizeShape = 1, sizeSoft = .2, sizeFirm = 20, sizeBand = .1;  // the cells' size: see cellCost
     int64_t most = 2000;  // Newton steps
+    int sweeps = 0;  // region sweeps after each Newton step (see fitSurface); 0: none
     const uint8_t* held = nullptr;  // rows x columns, host: nonzero where a point stays where it is (none: all move)
 };
-struct SurfaceFitOutcome { int64_t steps = 0, iterations = 0; double energy = 0; bool settled = true; };
+struct SurfaceFitOutcome {
+    int64_t steps = 0, iterations = 0; double energy = 0; bool settled = true;
+    // Of the Newton steps: taken whole, taken shortened by the line search, taken as the whole step scaled to the limits,
+    // down the slope alone, not taken; and the mean share of the points the per-point limits held back.
+    int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
+    // The region passes, their tiles' steps and of those the ones taken.
+    int64_t passes = 0, regionSteps = 0, regionTaken = 0;
+};
 
 // The points x, or x and `by` of v.
 struct Shifted {
@@ -174,6 +185,11 @@ struct PullSlope {
     }
 };
 // The sum of two arrays' entries i.
+// 1 where point i's allowance holds it back.
+struct HeldBack {
+    const double* share;
+    VC_WINDING_FIELD_FN double operator()(int64_t i) const { return share[i] < 1 ? 1. : 0.; }
+};
 struct Both {
     const double* a; const double* b;
     VC_WINDING_FIELD_FN double operator()(int64_t i) const { return a[i] + b[i]; }
@@ -187,6 +203,9 @@ struct Shortness {
 // changes along v, the pulling part from the field's slope (its own curvature left out), and `damping` of v itself.
 struct Curved {
     int64_t rows, m; double perStep, bend, fold, nudge; CellWeights cells; const double* x; const double* rise; const double* v; double stiff, damping; double* out;
+    // The folding's nudge per point instead: a thousandth of a voxel for the point of its quads' stencil that goes
+    // farthest along v.
+    bool local = false;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         const int64_t r0 = i / m, c0 = i % m;
         double g[3] = {0, 0, 0};
@@ -223,11 +242,21 @@ struct Curved {
                     g[e] += (at ? 2. : -4.) * bend * perStep * (v[3*((r - dr)*m + c - dc) + e] - 2 * v[3*(r*m + c) + e] + v[3*((r + dr)*m + c + dc) + e]);
             }
         }
-        if (fold > 0 && nudge > 0) {
+        double h = nudge;
+        if (fold > 0 && local) {
+            double most = 0;
+            for (int64_t r = r0 - 2; r <= r0 + 2; ++r) for (int64_t c = c0 - 2; c <= c0 + 2; ++c) {
+                if (r < 0 || c < 0 || r >= rows || c >= m) continue;
+                const double* q = v + 3*(r*m + c);
+                most = fmax(most, q[0]*q[0] + q[1]*q[1] + q[2]*q[2]);
+            }
+            h = most > 0 ? 1e-3 / sqrt(most) : 0.;
+        }
+        if (fold > 0 && h > 0) {
             double ahead[3] = {0, 0, 0}, behind[3] = {0, 0, 0};
-            foldSlope(rows, m, i, fold, Shifted{x, v, nudge}, ahead, nullptr);
-            foldSlope(rows, m, i, fold, Shifted{x, v, -nudge}, behind, nullptr);
-            for (int e = 0; e < 3; ++e) g[e] += (ahead[e] - behind[e]) / (2 * nudge);
+            foldSlope(rows, m, i, fold, Shifted{x, v, h}, ahead, nullptr);
+            foldSlope(rows, m, i, fold, Shifted{x, v, -h}, behind, nullptr);
+            for (int e = 0; e < 3; ++e) g[e] += (ahead[e] - behind[e]) / (2 * h);
         }
         const double along = rise[3*i]*v[3*i] + rise[3*i + 1]*v[3*i + 1] + rise[3*i + 2]*v[3*i + 2];
         for (int e = 0; e < 3; ++e) out[3*i + e] = g[e] + stiff * along * rise[3*i + e] + damping * v[3*i + e];
@@ -346,6 +375,59 @@ struct Precondition {
     }
 };
 
+// Point i's residual: how far the field there is off the level, in steps (0 where the field does not pull it).
+struct PullResidual {
+    Lattice lattice; Places places; const double* values; double level, near; const double* pulled; const double* x; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        double value, gradient[3];
+        out[i] = pulled[i] > 0 && sampleField(lattice, places, values, x + 3*i, value, gradient) ? (value - level) * near : 0.;
+    }
+};
+// |now - before|, or |now| without `before`.
+struct ResidualMove {
+    const double* now; const double* before;
+    VC_WINDING_FIELD_FN double operator()(int64_t i) const { return fabs(now[i] - (before ? before[i] : 0.)); }
+};
+// out = -(a + b)
+struct Negated {
+    const double* a; const double* b; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = -(a[n] + b[n]); }
+};
+// Per region t: the sum of a + b over its points list[start[t] .. start[t+1]).
+struct TileSum {
+    const Index* list; const Index* start; const double* a; const double* b; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t t) const {
+        double total = 0;
+        for (Index k = start[t]; k < start[t + 1]; ++k) total += a[list[k]] + b[list[k]];
+        out[t] = total;
+    }
+};
+// The diagonal of point i's own curvature (the preconditioner's finest grid's), per entry.
+struct PointDiagonal {
+    const double* steep; double flat, stiff; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { for (int e = 0; e < 3; ++e) out[3*i + e] = flat + stiff * steep[6*i + e]; }
+};
+// The listed entries damped by their own lambda: to += lambda diag from.
+struct RegionDamp {
+    const Index* list; const double* lambda; const double* diagonal; const double* from; double* to;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { const Index e = list[i]; to[e] += lambda[e] * diagonal[e] * from[e]; }
+};
+// The inverse of the listed entries' damped diagonal.
+struct RegionInverse {
+    const Index* list; const double* lambda; const double* diagonal; double* inverse;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { const Index e = list[i]; inverse[e] = 1 / ((1 + lambda[e]) * diagonal[e]); }
+};
+// Per region: the energy's change by its step (with the halo: now -> next), its energy now, the model's descent
+// (b . step) and curvature (step . H step).
+struct FitRegionSums {
+    const Index* entryStart; const Index* list; const double* now; const double* next; const double* b; const double* step; const double* curved; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
+        double descent = 0, curvature = 0;
+        for (Index i = entryStart[r]; i < entryStart[r + 1]; ++i) { const Index e = list[i]; descent += b[e] * step[e]; curvature += step[e] * curved[e]; }
+        out[4 * r] = next[r] - now[r]; out[4 * r + 1] = now[r]; out[4 * r + 2] = descent; out[4 * r + 3] = curvature;
+    }
+};
+
 // Moves the points `xyz` (rows x columns x 3) to the least of the energy.
 template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz)
 {
@@ -412,8 +494,8 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     SurfaceFitOutcome outcome;
     double now = energy(at.data(), slopeShape.data(), slopePull.data(), rise.data());
     if (!std::isfinite(now)) throw std::runtime_error("the winding surface to fit has a collapsed cell");
-    int slow = 0;  // Newton steps in a row that gained next to nothing
-    for (;; ++outcome.steps) {
+    // The global Newton step: all points, the multigrid preconditioner, one length.
+    const auto globalStep = [&] {
         backend.each(numbers, Combine{slopeShape.data(), 1., slopePull.data(), slope.data()});
         hold(slope.data());
         // The Newton step: conjugate gradients on the curvature times the step = minus the slope.
@@ -444,13 +526,14 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
         // than a quarter of the grid's step against the next point. First each point within those limits on its own
         // (else the one point that would go farthest holds back all others), then, if that gains nothing, the whole
         // step scaled to them.
-        const double before = now;
-        double far = 0, length = 1;
-        bool stepped = false;
+        double length = 1;
+        bool stepped = false, attempt1 = false;
         for (int attempt = 0; attempt < 2 && !stepped; ++attempt) {
+            attempt1 = attempt == 1;
             if (!attempt) {
                 backend.each(count, Allowance{fit.rows, fit.columns, lattice.cell, .25 * fit.step, move.data(), allowance.data()});
                 backend.each(numbers, Allowed{fit.rows, fit.columns, allowance.data(), move.data(), limited.data()});
+                outcome.limited += backend.sum(count, HeldBack{allowance.data()}) / double(count);
             } else backend.each(numbers, Copy{move.data(), limited.data()});
             const double reach = longest(limited.data()), strain = attempt ? std::sqrt(-backend.least(count, Strain{fit.rows, fit.columns, limited.data()})) : 0.;
             // The limited step is within the limits point by point already: scaled as a whole it would be held back by
@@ -461,19 +544,157 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
             for (int halvings = 0; halvings < 30; ++halvings, length *= .5) {
                 backend.each(numbers, Combine{at.data(), length, limited.data(), trial.data()});
                 const double there = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
-                if (there < now) { now = there; stepped = true; far = length * reach; break; }
+                if (there < now) { now = there; stepped = true; break; }
             }
         }
+        if (!stepped) ++outcome.missed;
+        else if (downhill) ++outcome.downhill;
+        else if (attempt1) ++outcome.scaled;
+        else if (length < 1) ++outcome.shortened;
+        else ++outcome.whole;
         if (stepped) { std::swap(at, trial); std::swap(slopeShape, trialShape); std::swap(slopePull, trialPull); std::swap(rise, trialRise); }
-        // Settled: five Newton steps in a row each moved no point by a thousandth of the step or, whole, gained less than
-        // a ten-thousandth of the energy and of the points' count (a few cells with a huge energy the fit cannot lower
-        // would else stop it at once; one slow step, often the first ones, does not mean the rest has settled).
-        slow = far < 1e-3 * fit.step || ((length == 1 || downhill) && before - now < 1e-4 * std::min(now, double(count))) ? slow + 1 : 0;
-        if (slow >= 5) break;
+    };
+
+    // The regions: tiles of `side` points a side, in four colours (RegionalSolve.hpp); used with fit.sweeps when there
+    // are at least `regionsFrom` of them (on the surfaces tried the sweeps cost more than they gain: the global step
+    // solves the fine part already). A pass solves the active tiles of one colour, the rest held: per tile its own conjugate
+    // gradients, damping and verdict, on its energy with a halo of two points (its points' moves change no share
+    // farther out).
+    constexpr int64_t side = 16, halo = 2, regionsFrom = 16;
+    constexpr double lambdaLeast = 1e-3, lambdaMost = 1e8;
+    RegionGrid grid;
+    grid.grid[0] = (fit.columns + side - 1) / side; grid.grid[1] = (fit.rows + side - 1) / side;
+    grid.regions = grid.grid[0] * grid.grid[1];
+    grid.exists.assign(size_t(grid.regions), 0);
+    for (int64_t i = 0; i < count; ++i) if (!heldHost.size() || !heldHost[size_t(i)]) grid.exists[size_t(i / fit.columns / side * grid.grid[0] + i % fit.columns / side)] = 1;
+    for (const char e : grid.exists) grid.existing += e;
+    grid.active = grid.exists;
+    const bool regional = fit.sweeps > 0 && grid.existing >= regionsFrom;
+    std::vector<double> regionLambda(size_t(grid.regions), lambdaLeast);
+    auto diagonal = backend.template array<double>(numbers), entryLambda = backend.template array<double>(numbers), inverse = backend.template array<double>(numbers);
+    std::vector<uint8_t> mark(size_t(count), 0);
+    // One pass over the chosen tiles; the energy the taken steps gained.
+    const auto regionPass = [&](const std::vector<int64_t>& wanted, double enough) {
+        std::vector<Index> entryList, entryRegion, entryStart{0}, pointList, haloList, haloStart{0}, unionList;
+        std::vector<int64_t> chosen;
+        for (const int64_t t : wanted) {
+            const int64_t r0 = t / grid.grid[0] * side, c0 = t % grid.grid[0] * side, r1 = std::min(fit.rows, r0 + side), c1 = std::min(fit.columns, c0 + side);
+            const size_t before = pointList.size();
+            for (int64_t r = r0; r < r1; ++r) for (int64_t c = c0; c < c1; ++c) {
+                const int64_t i = r * fit.columns + c;
+                if (fit.held && fit.held[i]) continue;
+                pointList.push_back(Index(i));
+                for (int e = 0; e < 3; ++e) { entryList.push_back(Index(3 * i + e)); entryRegion.push_back(Index(chosen.size())); }
+            }
+            if (pointList.size() == before) continue;
+            chosen.push_back(t);
+            entryStart.push_back(Index(entryList.size()));
+            for (int64_t r = std::max<int64_t>(0, r0 - halo); r < std::min(fit.rows, r1 + halo); ++r)
+                for (int64_t c = std::max<int64_t>(0, c0 - halo); c < std::min(fit.columns, c1 + halo); ++c) {
+                    const int64_t i = r * fit.columns + c;
+                    haloList.push_back(Index(i));
+                    if (!mark[size_t(i)]) { mark[size_t(i)] = 1; unionList.push_back(Index(i)); }
+                }
+            haloStart.push_back(Index(haloList.size()));
+        }
+        for (const Index i : unionList) mark[size_t(i)] = 0;
+        if (chosen.empty()) return 0.;
+        const int64_t q = int64_t(chosen.size()), points = int64_t(pointList.size()), listed = int64_t(entryList.size()), around = int64_t(unionList.size());
+        const auto entries = backend.upload(entryList), onEntry = backend.upload(entryRegion), entryFrom = backend.upload(entryStart), pointsOf = backend.upload(pointList),
+                   halos = backend.upload(haloList), haloFrom = backend.upload(haloStart), united = backend.upload(unionList);
+        auto nowEnergy = backend.template array<double>(q), nextEnergy = backend.template array<double>(q), parts = backend.template array<double>(regionParts * q),
+             state = backend.template array<double>(5 * q), sums = backend.template array<double>(4 * q), verdict = backend.template array<double>(2 * q),
+             lengths = backend.template array<double>(q);
+        const auto energyOf = [&](const double* x, double* toShape, double* toPull, double* rising, double* out) {
+            backend.each(around, Listed<ShapeSlope>{united.data(), ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, fit.fold, cells, x, toShape, shareShape.data()}});
+            backend.each(around, Listed<PullSlope>{united.data(), PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, pulled.data(), x, toPull, rising, sharePull.data()}});
+            backend.each(q, TileSum{halos.data(), haloFrom.data(), shareShape.data(), sharePull.data(), out});
+        };
+        energyOf(at.data(), slopeShape.data(), slopePull.data(), rise.data(), nowEnergy.data());
+        // The damped system: the curvature plus each entry's lambda times its diagonal.
+        backend.each(points, Listed<Steepness>{pointsOf.data(), Steepness{rise.data(), steep[0].data()}});
+        backend.each(points, Listed<PointDiagonal>{pointsOf.data(), PointDiagonal{steep[0].data(), grids[0].flat + damping, stiff, diagonal.data()}});
+        std::vector<double> lambdas;
+        for (const int64_t t : chosen) lambdas.push_back(regionLambda.at(size_t(t)));
+        const auto lambdaOf = backend.upload(lambdas);
+        backend.each(listed, RegionLambda{entries.data(), onEntry.data(), lambdaOf.data(), entryLambda.data()});
+        backend.each(listed, RegionInverse{entries.data(), entryLambda.data(), diagonal.data(), inverse.data()});
+        backend.each(listed, Listed<Negated>{entries.data(), Negated{slopeShape.data(), slopePull.data(), residual.data()}});
+        backend.each(listed, Listed<Copy>{entries.data(), Copy{residual.data(), slope.data()}});
+        const auto curvature = [&](const double* from, double* to) {
+            Curved c{fit.rows, fit.columns, perStep, fit.bend, fit.fold, 0., cells, at.data(), rise.data(), from, stiff, damping, to};
+            c.local = true;
+            backend.each(points, Listed<Curved>{pointsOf.data(), c});
+        };
+        const auto apply = [&](const double* from, double* to) {
+            curvature(from, to);
+            backend.each(listed, RegionDamp{entries.data(), entryLambda.data(), diagonal.data(), from, to});
+        };
+        // Conjugate gradients to the old fit's tenth of r . z.
+        const auto cg = regionConjugateGradients(backend, q, listed, entries.data(), onEntry.data(), entryFrom.data(), apply, inverse.data(), residual.data(),
+                                                 scaled.data(), along.data(), curved.data(), move.data(), parts.data(), state, 200, std::sqrt(.1));
+        outcome.iterations += cg.iterations;
+        // Each point within the limits (a cell of the field; a quarter of the step against the next point).
+        backend.each(around, Listed<Allowance>{united.data(), Allowance{fit.rows, fit.columns, lattice.cell, .25 * fit.step, move.data(), allowance.data()}});
+        backend.each(listed, Listed<Allowed>{entries.data(), Allowed{fit.rows, fit.columns, allowance.data(), move.data(), limited.data()}});
+        curvature(limited.data(), curved.data());
+        backend.each(q, Fill{lengths.data(), 1.});
+        backend.each(listed, RegionTrial{entries.data(), onEntry.data(), at.data(), limited.data(), lengths.data(), trial.data()});
+        energyOf(trial.data(), trialShape.data(), trialPull.data(), trialRise.data(), nextEnergy.data());
+        backend.each(q, FitRegionSums{entryFrom.data(), entries.data(), nowEnergy.data(), nextEnergy.data(), slope.data(), limited.data(), curved.data(), sums.data()});
+        backend.each(q, RegionJudge{sums.data(), lengths.data(), verdict.data()});
+        backend.each(listed, RegionTake{entries.data(), onEntry.data(), verdict.data(), trial.data(), at.data()});
+        backend.each(listed, Listed<Copy>{entries.data(), Copy{at.data(), trial.data()}});
+        std::vector<double> sumsHost, lengthsHost, verdictHost;
+        backend.download(sums, sumsHost); backend.download(lengths, lengthsHost); backend.download(verdict, verdictHost);
+        const auto settle = settleRegions(grid, chosen, sumsHost, lengthsHost, verdictHost, enough, lambdaLeast, lambdaMost, regionLambda);
+        // Clean for the next pass: nothing off its entries.
+        for (auto* v : {&move, &residual, &scaled, &along, &curved, &limited, &slope}) backend.each(listed, Listed<Fill>{entries.data(), Fill{v->data(), 0.}});
+        ++outcome.passes; outcome.regionSteps += q; outcome.regionTaken += settle.taken;
+        return settle.drop;
+    };
+
+    // Cycles: a global step, then (with regions) sweeps over the colours while tiles are active (fit.sweeps at most),
+    // all active again after. Settled as the winding map's levels (WindingMapKernels.hpp) when the points have stopped
+    // moving: every stallCycles cycles, their residuals changed since the last such check by less than stallMove of a
+    // step a cycle on average (not of their mean |residual| as there: here that is the field's noise, not a misfit;
+    // and not cycle by cycle: the points go back and forth). A tile settles when its full step's predicted drop is
+    // below `converge` of the energy per tile.
+    constexpr int stallCycles = 5;
+    constexpr double stallMove = 1e-3, converge = 1e-3;
+    auto far = backend.template array<double>(count), checked = backend.template array<double>(count);
+    for (;; ++outcome.steps) {
+        if (outcome.steps % stallCycles == 0) {
+            backend.each(count, PullResidual{lattice, places, values.data(), fit.level, near, pulled.data(), at.data(), far.data()});
+            if (outcome.steps && backend.sum(count, ResidualMove{far.data(), checked.data()}) <= stallMove * stallCycles * double(count)) break;
+            std::swap(far, checked);
+        }
+        globalStep();
+        if (regional) {
+            backend.each(numbers, Copy{at.data(), trial.data()});
+            for (auto* v : {&move, &residual, &scaled, &along, &curved, &limited, &slope}) backend.each(numbers, Fill{v->data(), 0.});
+            grid.active = grid.exists;
+            const double enough = converge * std::abs(now) / double(grid.existing);
+            double gained = 0;
+            for (int sweep = 0; sweep < fit.sweeps; ++sweep) {
+                bool any = false;
+                for (int colour = 0; colour < 4; ++colour) {
+                    std::vector<int64_t> wanted;
+                    for (int64_t t = 0; t < grid.regions; ++t) if (grid.active[size_t(t)] && grid.exists[size_t(t)] && grid.colour(t) == colour) wanted.push_back(t);
+                    if (wanted.empty()) continue;
+                    any = true;
+                    gained += regionPass(wanted, enough);
+                }
+                if (!any) break;
+            }
+            // The global step's energy and slopes at the points as the sweeps left them.
+            if (gained > 0) now = energy(at.data(), slopeShape.data(), slopePull.data(), rise.data());
+        }
         // Not settled in `most` steps (a few points creeping toward a far level set while the rest has settled): as it is.
         if (outcome.steps + 1 == fit.most) { outcome.settled = false; break; }
     }
     outcome.energy = now;
+    outcome.limited /= double(std::max<int64_t>(1, outcome.steps + 1));
     backend.download(at, xyz);
     return outcome;
 }
