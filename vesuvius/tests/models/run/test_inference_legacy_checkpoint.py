@@ -188,6 +188,60 @@ def test_load_train_py_model_supports_legacy_checkpoint_with_ema(tmp_path: Path)
     torch.testing.assert_close(loaded_state[floating_key], torch.full_like(loaded_state[floating_key], 2.0))
 
 
+def _tiny_train_py_checkpoint() -> tuple[dict, dict]:
+    config = {
+        "model_config": _tiny_model_config(),
+        "patch_size": [8, 8, 8],
+        "batch_size": 1,
+        "in_channels": 1,
+        "targets": {"ink": {"out_channels": 1, "activation": "none"}},
+        "wandb_run_name": "tiny",
+    }
+    state = _constant_like_state(_build_network_state(_normalize_train_py_model_config({"config": config})), 3.0)
+    return {"model": state, "optimizer": {"state": {}, "param_groups": []}, "config": config}, state
+
+
+def _bare_inferer() -> Inferer:
+    inferer = Inferer.__new__(Inferer)
+    inferer.device = torch.device("cpu")
+    inferer.verbose = False
+    inferer.model_normalization_scheme = None
+    inferer.model_intensity_properties = None
+    inferer.is_multi_task = False
+    inferer.target_info = None
+    return inferer
+
+
+def test_load_train_py_model_maps_the_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkpoint, state = _tiny_train_py_checkpoint()
+    checkpoint_path = tmp_path / "model.pth"
+    torch.save(checkpoint, checkpoint_path)
+    real_load = torch.load
+    calls = []
+
+    def recording_load(*args, **kwargs):
+        calls.append(kwargs.get("mmap", False))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", recording_load)
+    loaded = _bare_inferer()._load_train_py_model(checkpoint_path)["network"].state_dict()
+
+    assert calls == [True]
+    for key, tensor in state.items():
+        torch.testing.assert_close(loaded[key], tensor)
+
+
+def test_load_train_py_model_reads_non_zip_checkpoint(tmp_path: Path) -> None:
+    checkpoint, state = _tiny_train_py_checkpoint()
+    checkpoint_path = tmp_path / "legacy_format.pth"
+    torch.save(checkpoint, checkpoint_path, _use_new_zipfile_serialization=False)
+
+    loaded = _bare_inferer()._load_train_py_model(checkpoint_path)["network"].state_dict()
+
+    for key, tensor in state.items():
+        torch.testing.assert_close(loaded[key], tensor)
+
+
 def test_train_py_cuda_forward_without_triton(tmp_path, monkeypatch):
     checkpoint = tmp_path / "model.pth"
     torch.save({"model_config": {"in_channels": 1}, "model": {"weight": torch.tensor([[3.0]])}}, checkpoint)
