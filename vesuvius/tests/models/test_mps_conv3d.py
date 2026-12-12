@@ -189,6 +189,7 @@ def test_rocm_swap_only_on_a_rocm_gpu(monkeypatch):
     monkeypatch.delenv(ENV_KEEP_NATIVE_ROCM)
     assert speed_up_3d_convs_on_rocm(net, "cuda") == 2
     assert type(net.enc[3]) is ROCmConv3d and type(net.head) is ROCmConv3d
+    assert not net.enc[3].fp32_tap_sums and not net.head.fp32_tap_sums  # by default (ink training): fp16 sums
     assert type(net.enc[0]) is nn.Conv3d  # single input channel: stays on PyTorch's kernel
     assert type(net.up) is nn.ConvTranspose3d and type(net.odd_up) is nn.ConvTranspose3d
     assert type(net.circular) is nn.Conv3d and type(net.same) is nn.Conv3d
@@ -196,6 +197,9 @@ def test_rocm_swap_only_on_a_rocm_gpu(monkeypatch):
     assert list(net.state_dict()) == keys
     torch.testing.assert_close(net(x), before)  # off the GPU the swapped modules run PyTorch's kernels
     assert speed_up_3d_convs_on_rocm(net, "cuda") == 0  # idempotent
+    net = _Net()
+    assert speed_up_3d_convs_on_rocm(net, "cuda", fp32_tap_sums=True) == 2  # as vesuvius.predict asks
+    assert net.enc[3].fp32_tap_sums and net.head.fp32_tap_sums
 
 
 @requires_rocm
@@ -228,6 +232,24 @@ def test_per_tap_path_sums_low_precision_taps_in_fp32():
     assert got.dtype == native.dtype == torch.bfloat16
     native_err = (native.float() - want).abs().max()
     assert (got.float() - want).abs().max() <= 1.5 * native_err
+
+
+@requires_rocm
+def test_per_tap_path_sums_fp16_taps_in_fp32_on_rocm():
+    # On ROCm, MIOpen's fp16 2-D convolutions already add error; summing the fp16 taps in fp32 (fp32_tap_sums, as
+    # vesuvius.predict asks) removed most of the large errors of surface prediction. Checked here against the same
+    # layer with the taps summed in fp16 (the default, kept by ink training).
+    torch.manual_seed(0)
+    conv = nn.Conv3d(32, 32, 3, padding=1).cuda()
+    x = torch.randn(1, 32, 16, 24, 24, device="cuda")
+    want = copy.deepcopy(conv).double().cpu()(x.double().cpu())
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+        got = conv3d_as_conv2d(conv, x, stack_limit_bytes=0, fp32_tap_sums=True)
+        fp16_sums = conv3d_as_conv2d(conv, x, stack_limit_bytes=0)
+    assert got.dtype == fp16_sums.dtype == torch.float16
+    err = (got.double().cpu() - want).abs()
+    err_fp16_sums = (fp16_sums.double().cpu() - want).abs()
+    assert err.mean() < err_fp16_sums.mean() and err.max() <= err_fp16_sums.max()
 
 
 @pytest.mark.parametrize("stack_limit_bytes", [0, 2**40])
