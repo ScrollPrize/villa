@@ -110,6 +110,14 @@ def test_find_homebrew_libomp_rejects_llvm_keg_fallback_and_normalizes_relative_
     assert found_override == prefix / "opt/libomp/lib/libomp.dylib"
     assert "Cellar" not in str(found_override)
 
+    monkeypatch.delenv("HOMEBREW_PREFIX")
+    assert mod.find_homebrew_libomp(override=cellar_lib) == prefix / "opt/libomp/lib/libomp.dylib"
+    old_keg = prefix / "Cellar/libomp/19.1.6/lib/libomp.dylib"
+    old_keg.parent.mkdir(parents=True)
+    old_keg.write_bytes(b"BREW-LIBOMP-OLD")
+    with pytest.raises(ValueError, match="opt/libomp/lib/libomp.dylib"):
+        mod.find_homebrew_libomp(override=old_keg)
+
 
 def test_unify_preserves_stable_opt_symlink_across_brew_upgrade_and_relative_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -381,6 +389,25 @@ def test_apply_rolls_back_on_failed_verify_for_both_file_and_prior_symlink(
     assert out2["rollback"]["target"] == str(brew_good)
     assert torch_lib.is_symlink() and os.readlink(torch_lib) == str(brew_good)
 
+    mod.restore_torch_libomp(torch_lib)
+
+    def _interrupt(*_a, **_kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod, "verify_single_libomp_both_orders", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        mod.main(["--mode", "apply"])
+    assert not torch_lib.is_symlink()
+    assert torch_lib.read_bytes() == b"TORCH-ORIG"
+
+    backup = torch_lib.parent / ("libomp.dylib" + mod.BACKUP_SUFFIX)
+    torch_lib.rename(backup)
+    monkeypatch.setattr(mod, "verify_single_libomp_both_orders", lambda *_a, **_kw: (False, {}))
+    assert mod.main(["--mode", "apply"]) == 1
+    capsys.readouterr()
+    assert not torch_lib.exists() and not torch_lib.is_symlink()
+    assert backup.read_bytes() == b"TORCH-ORIG"
+
 
 def test_native_probe_fail_closed_and_surfaces_binding_load_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -406,11 +433,21 @@ def test_native_probe_fail_closed_and_surfaces_binding_load_failure(
     assert p_mismatch["ok"] is False
     assert p_mismatch["kind"] == "formula_mismatch"
 
-    # 2) Matching formula without native bindings or openblas -> fails closed unless explicitly allowed
-    p_missing = mod.resolve_native_probe(
+    p_explicit = mod.resolve_native_probe(
         Path(sys.executable),
         formula_lib,
         native_module="nonexistent_vc_pkg.volume",
+        allow_direct_dylib_probe=True,
+    )
+    assert p_explicit["ok"] is False
+    assert p_explicit["kind"] == "module"
+
+    # 2) Matching formula without native bindings or openblas -> fails closed unless explicitly allowed
+    find_module = mod._find_installed_native_module
+    monkeypatch.setattr(mod, "_find_installed_native_module", lambda *_a: False)
+    p_missing = mod.resolve_native_probe(
+        Path(sys.executable),
+        formula_lib,
         allow_direct_dylib_probe=False,
     )
     assert p_missing["ok"] is False
@@ -420,12 +457,9 @@ def test_native_probe_fail_closed_and_surfaces_binding_load_failure(
     openblas_lib = prefix / "opt/openblas/lib/libopenblas.dylib"
     openblas_lib.parent.mkdir(parents=True)
     openblas_lib.write_bytes(b"OPENBLAS")
-    p_openblas = mod.resolve_native_probe(
-        Path(sys.executable),
-        formula_lib,
-        native_module="nonexistent_vc_pkg.volume",
-    )
+    p_openblas = mod.resolve_native_probe(Path(sys.executable), formula_lib)
     assert p_openblas == {"ok": True, "kind": "dylib", "target": str(openblas_lib)}
+    monkeypatch.setattr(mod, "_find_installed_native_module", find_module)
 
     # 4) When a broken native module `fake_vc.volume` IS installed, verify surfaces the load failure
     fake_site = tmp_path / "broken_vc_site"

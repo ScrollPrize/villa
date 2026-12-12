@@ -84,6 +84,16 @@ def find_homebrew_libomp(override: Optional[Path] = None) -> Path:
         abs_override = _abspath_preserving_symlink(override)
         if not abs_override.exists():
             raise FileNotFoundError(f"Explicit --homebrew-libomp path does not exist: {abs_override}")
+        parts = abs_override.parts
+        if "Cellar" in parts:
+            i = len(parts) - 1 - parts[::-1].index("Cellar")
+            stable = Path(*parts[:i], "opt", *parts[i + 1 : i + 2], *parts[i + 3 :])
+            if len(parts) < i + 4 or not stable.exists() or stable.resolve() != abs_override.resolve():
+                raise ValueError(
+                    f"--homebrew-libomp {abs_override} is a versioned Cellar path that breaks on "
+                    f"`brew upgrade`; pass the formula's stable opt/ path (e.g. {stable}) instead."
+                )
+            return stable
         return abs_override
 
     for prefix in _homebrew_prefixes():
@@ -187,6 +197,9 @@ def rollback_torch_libomp(torch_libomp: Path, snapshot: Dict[str, Any]) -> Dict[
             "action": "rolled_back_file",
             "torch_libomp": str(torch_libomp),
         }
+    if kind == "missing" and torch_libomp.is_symlink():
+        torch_libomp.unlink()
+        return {"action": "rolled_back_missing", "torch_libomp": str(torch_libomp)}
     return {"action": "rollback_noop", "torch_libomp": str(torch_libomp)}
 
 
@@ -340,7 +353,7 @@ def resolve_native_probe(
     python_exe: Path,
     brew_libomp: Path,
     *,
-    native_module: Optional[str] = "vc.volume",
+    native_module: Optional[str] = None,
     native_dylib: Optional[Path] = None,
     allow_direct_dylib_probe: bool = False,
 ) -> Dict[str, Any]:
@@ -348,32 +361,13 @@ def resolve_native_probe(
 
     Priority:
     1. Explicit `--native-dylib` path (e.g. a compiled `.so` or Homebrew `libopenblas.dylib`).
-    2. Installed Villa native binding (`--native-module`, default `vc.volume`).
-    3. Installed Homebrew native dependent (`opt/openblas` or `opt/opencv`), matching the
+    2. Explicit `--native-module`, which must be installed.
+    3. Installed `vc.volume` binding.
+    4. Installed Homebrew native dependent (`opt/openblas` or `opt/opencv`), matching the
        library chain (`vc.volume` -> OpenCV/Ceres -> OpenBLAS -> `opt/libomp`).
-    4. Fail closed unless `--allow-direct-dylib-probe` is explicitly requested (and even then,
-       reject overrides that disagree with an installed standalone `opt/libomp` formula).
+    5. Fail closed unless `--allow-direct-dylib-probe` is explicitly requested.
+    Overrides that disagree with an installed standalone `opt/libomp` formula are always rejected.
     """
-    if native_dylib is not None:
-        abs_dep = _abspath_preserving_symlink(native_dylib)
-        if not abs_dep.exists():
-            return {
-                "ok": False,
-                "kind": "dylib",
-                "target": str(abs_dep),
-                "error": f"Explicit --native-dylib does not exist: {abs_dep}",
-            }
-        return {"ok": True, "kind": "dylib", "target": str(abs_dep)}
-
-    if native_module:
-        if _find_installed_native_module(python_exe, native_module):
-            return {"ok": True, "kind": "module", "target": native_module}
-
-    brew_dep = _find_homebrew_native_dependent_dylib()
-    if brew_dep is not None:
-        return {"ok": True, "kind": "dylib", "target": str(brew_dep)}
-
-    # Check if an installed standalone `opt/libomp` formula exists and disagrees with an override
     try:
         formula_libomp = find_homebrew_libomp(override=None)
     except FileNotFoundError:
@@ -391,6 +385,34 @@ def resolve_native_probe(
             ),
         }
 
+    if native_dylib is not None:
+        abs_dep = _abspath_preserving_symlink(native_dylib)
+        if not abs_dep.exists():
+            return {
+                "ok": False,
+                "kind": "dylib",
+                "target": str(abs_dep),
+                "error": f"Explicit --native-dylib does not exist: {abs_dep}",
+            }
+        return {"ok": True, "kind": "dylib", "target": str(abs_dep)}
+
+    if native_module:
+        if _find_installed_native_module(python_exe, native_module):
+            return {"ok": True, "kind": "module", "target": native_module}
+        return {
+            "ok": False,
+            "kind": "module",
+            "target": native_module,
+            "error": f"Explicit --native-module is not installed: {native_module}",
+        }
+
+    if _find_installed_native_module(python_exe, "vc.volume"):
+        return {"ok": True, "kind": "module", "target": "vc.volume"}
+
+    brew_dep = _find_homebrew_native_dependent_dylib()
+    if brew_dep is not None:
+        return {"ok": True, "kind": "dylib", "target": str(brew_dep)}
+
     if allow_direct_dylib_probe:
         return {
             "ok": True,
@@ -403,7 +425,7 @@ def resolve_native_probe(
         "kind": "missing_native_probe",
         "target": None,
         "error": (
-            f"Cannot verify combined workflow: neither native module {native_module!r} nor a "
+            "Cannot verify combined workflow: neither native module 'vc.volume' nor a "
             "Homebrew native OpenMP dependent (openblas/opencv) is installed. Install the Villa "
             "native bindings or Homebrew openblas, pass --native-module / --native-dylib, or pass "
             "--allow-direct-dylib-probe for an isolated libomp-only smoke check."
@@ -431,17 +453,23 @@ _ = _native_lib.omp_get_max_threads()
 native_loaded = {probe_target!r}
 """
 
+    omp_images_fn = """
+def _omp_images():
+    dyld = ctypes.CDLL(None)
+    dyld._dyld_image_count.restype = ctypes.c_uint32
+    dyld._dyld_get_image_name.argtypes = [ctypes.c_uint32]
+    dyld._dyld_get_image_name.restype = ctypes.c_char_p
+    imgs = [dyld._dyld_get_image_name(i).decode() for i in range(dyld._dyld_image_count())]
+    return [im for im in imgs if im.rsplit('/', 1)[-1].startswith('libomp.') and im.endswith('.dylib')]
+"""
+
     dyld_block = """
-dyld = ctypes.CDLL(None)
-dyld._dyld_image_count.restype = ctypes.c_uint32
-dyld._dyld_get_image_name.argtypes = [ctypes.c_uint32]
-dyld._dyld_get_image_name.restype = ctypes.c_char_p
-imgs = [dyld._dyld_get_image_name(i).decode() for i in range(dyld._dyld_image_count())]
-omp = [im for im in imgs if im.rsplit('/', 1)[-1].startswith('libomp.') and im.endswith('.dylib')]
+omp = _omp_images()
 print(json.dumps({
     "s1": s1,
     "s2": s2,
     "native_loaded": native_loaded,
+    "native_libomp_images": native_omp,
     "libomp_count": len(omp),
     "libomp_images": omp,
 }))
@@ -450,16 +478,20 @@ print(json.dumps({
     if order == "torch_then_native":
         return (
             "import ctypes, json, torch\n"
-            "x = torch.ones((512, 512), dtype=torch.float32)\n"
+            + omp_images_fn
+            + "x = torch.ones((512, 512), dtype=torch.float32)\n"
             "s1 = float((x @ x).sum().item())\n"
             + load_native
-            + "s2 = float((x @ x).sum().item())\n"
+            + "native_omp = None\n"
+            "s2 = float((x @ x).sum().item())\n"
             + dyld_block
         )
     return (
         "import ctypes, json\n"
+        + omp_images_fn
         + load_native
-        + "import torch\n"
+        + "native_omp = _omp_images()\n"
+        "import torch\n"
         "x = torch.ones((512, 512), dtype=torch.float32)\n"
         "s1 = float((x @ x).sum().item())\n"
         "s2 = s1\n"
@@ -471,7 +503,7 @@ def verify_single_libomp_both_orders(
     python_exe: Path,
     brew_libomp: Path,
     *,
-    native_module: Optional[str] = "vc.volume",
+    native_module: Optional[str] = None,
     native_dylib: Optional[Path] = None,
     allow_direct_dylib_probe: bool = False,
 ) -> Tuple[bool, Dict[str, Any]]:
@@ -513,6 +545,10 @@ def verify_single_libomp_both_orders(
                 and len(resolved_images) == 1
                 and resolved_images[0] == str(brew_resolved)
             )
+            # The native dependency must itself load the selected runtime, not a serial stub
+            if order == "native_then_torch":
+                native_images = data.get("native_libomp_images") or []
+                ok = ok and [str(Path(im).resolve()) for im in native_images] == [str(brew_resolved)]
             results[order] = {"returncode": 0, "ok": ok, "data": data}
             all_ok = all_ok and ok
         else:
@@ -535,8 +571,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument(
         "--native-module",
         type=str,
-        default="vc.volume",
-        help="Villa native Python module to import during verification (default: vc.volume).",
+        default=None,
+        help="Villa native Python module to import during verification (default: vc.volume if installed).",
     )
     ap.add_argument(
         "--native-dylib",
@@ -579,16 +615,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         snapshot = _snapshot_torch_entry(torch_libomp)
         apply_res = unify_torch_libomp(torch_libomp, brew_libomp)
         out["apply"] = apply_res
-        ok, verify = verify_single_libomp_both_orders(
-            args.python,
-            brew_libomp,
-            native_module=args.native_module,
-            native_dylib=args.native_dylib,
-            allow_direct_dylib_probe=args.allow_direct_dylib_probe,
-        )
-        out["verify"] = verify
-        if not ok and apply_res.get("action") == "unified":
-            out["rollback"] = rollback_torch_libomp(torch_libomp, snapshot)
+        ok = False
+        try:
+            ok, verify = verify_single_libomp_both_orders(
+                args.python,
+                brew_libomp,
+                native_module=args.native_module,
+                native_dylib=args.native_dylib,
+                allow_direct_dylib_probe=args.allow_direct_dylib_probe,
+            )
+            out["verify"] = verify
+        finally:
+            if not ok and apply_res.get("action") == "unified":
+                out["rollback"] = rollback_torch_libomp(torch_libomp, snapshot)
         print(json.dumps(out, indent=2))
         return 0 if ok else 1
 
