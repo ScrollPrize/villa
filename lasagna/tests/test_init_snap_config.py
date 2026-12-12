@@ -260,6 +260,42 @@ class InitSnapModelInitOverrideTest(unittest.TestCase):
 		argv = [str(CONFIG), str(paired), "--model-init", "ext"]
 		self.assertIn(self.INIT_MODE_ERROR, self._main_error(argv))
 
+	def _parse_layers(self, cfg_paths: list[Path], extra: list[str] | None = None):
+		# The same calls `fit.main` makes to resolve its arguments.
+		fit = self.fit
+		paths = [str(p) for p in cfg_paths]
+		return fit._parse_args_with_cfg(
+			fit._build_parser(),
+			fit.cli_json.merge_cfgs(paths),
+			extra or [],
+			fit._init_mode_set_while_seed(paths),
+		)
+
+	def test_mixed_spelling_source_override_last_layer_wins(self) -> None:
+		# `model_init` and `model-init` name one argument. The last layer selects
+		# an external surface, so the run starts from it, as on the merge base.
+		seed = self._write_named_cfg("seed.json", {"model_init": "seed"})
+		ext = self._write_named_cfg("ext.json", {"model-init": "ext", "tifxyz-init": "surf_tifxyz"})
+		args = self._parse_layers([CONFIG, seed, ext])
+		self.assertEqual(args.model_init, "ext")
+		self.assertEqual(args.tifxyz_init, "surf_tifxyz")
+		self.assertEqual(args.init_mode, "cylinder_seed")
+		msg, out = self._main_output([str(CONFIG), str(seed), str(ext)])
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn(".lasagna.json", msg)
+		self.assertIn("init_mode='cylinder_seed'", out)
+
+	def test_mixed_spelling_seed_after_a_source_keeps_the_shell_mode(self) -> None:
+		ext = self._write_named_cfg("ext.json", {"model_init": "ext", "tifxyz_init": "surf_tifxyz"})
+		seed = self._write_named_cfg("seed.json", {"model-init": "seed", "tifxyz-init": None})
+		args = self._parse_layers([CONFIG, ext, seed])
+		self.assertEqual(args.model_init, "seed")
+		self.assertIsNone(args.tifxyz_init)
+		self.assertEqual(args.init_mode, "shell-dir-crop")
+		msg, out = self._main_output([str(CONFIG), str(ext), str(seed)])
+		self.assertNotIn(self.INIT_MODE_ERROR, msg)
+		self.assertIn("init_mode='shell-dir-crop'", out)
+
 
 if __name__ == "__main__":
 	unittest.main()
