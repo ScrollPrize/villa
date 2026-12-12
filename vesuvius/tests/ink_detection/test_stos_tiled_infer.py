@@ -739,3 +739,38 @@ def test_cli_bbox_is_in_voxels_of_resolution_with_and_without_tiling(tmp_path: P
     except Exception:  # noqa: BLE001 - only the bounds passed to infer_bbox matter here
         pass
     assert seen["tiled"] == seen["untiled"] == (8, 4, 12, 88, 108, 100)
+
+
+@pytest.mark.parametrize(
+    ("volume", "resolution", "checkpoint_um", "warns"),
+    [
+        ("s3://b/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr", 0, None, False),  # stos as released
+        ("s3://b/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr", 2, None, True),  # 9.6 um level, 2.4 um weights
+        ("s3://b/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr", 0, None, True),  # 9 um CT, 2.4 um weights
+        ("s3://b/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr", 0, "9.362", False),  # native 9 um weights
+        ("s3://b/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr", 0, "9.362", False),  # 8.64 um is within 1/6
+        ("s3://b/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr", 0, "9.362", True),  # 9 um weights on 2.4 um
+        ("/data/ct.zarr", 0, "9.362", False),  # no voxel size in the name: nothing to compare
+    ],
+)
+def test_cli_resolution_warning_follows_checkpoint_um(tmp_path: Path, monkeypatch, capsys, volume, resolution, checkpoint_um, warns) -> None:
+    # dr_faust3704 (Discord 2026-12-12): native 9 um stos weights warned "trained on ~2.4 um" although they match the volume.
+    import vesuvius.ink_detection.stos.infer as infer
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    monkeypatch.setattr(infer, "load_checkpoint", lambda *a, **k: (_model(), None))
+    monkeypatch.setattr(infer, "try_open_raw_zarr", lambda path, res: _volume())
+    monkeypatch.setattr(tiled, "read_ct_multiscales", lambda *a, **k: None)
+    monkeypatch.setattr(tiled, "infer_bbox_tiled", lambda *a, **kw: None)
+    args = ["--checkpoint", "x.pt", "--volume", volume, "--resolution", str(resolution), "--bbox", "8", "4", "12", "88", "108", "100",
+            "--device", "cpu", "--max-ram-gb", "4", "--out", str(tmp_path / "t.zarr")]
+    infer.main(args + ([] if checkpoint_um is None else ["--checkpoint-um", checkpoint_um]))
+    err = capsys.readouterr().err
+    assert ("stos: warning: --checkpoint-um" in err) == warns, err
+
+
+def test_resolution_mismatch_keeps_the_old_2_4_um_band() -> None:
+    from vesuvius.ink_detection.stos.infer import resolution_mismatch
+
+    for um, warns in ((1.99, True), (2.0, False), (2.4, False), (2.8, False), (2.81, True)):
+        assert (resolution_mismatch(f"x-{um}um-y.zarr", 0, 2.4) is not None) == warns, um

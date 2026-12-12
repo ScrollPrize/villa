@@ -12,6 +12,25 @@ from vesuvius.ink_detection.stos.model import ink_logits, load_checkpoint, sampl
 from vesuvius.ink_detection.volume_io import normalized_source_path, open_volume, read_bboxes_with_padding
 
 
+
+def resolution_mismatch(volume: str, resolution: int, checkpoint_um: float) -> str | None:
+    """Warning text when CT level ``resolution`` of ``volume`` is not within ±1/6 of ``checkpoint_um``, else None.
+
+    The voxel size is read from the volume name (e.g. ``...-9.362um-...``); a name without one gives no warning."""
+    import re
+
+    um = re.search(r"(\d+(?:\.\d+)?)um", volume)
+    if not um:
+        return None
+    level_um = float(um.group(1)) * 2**resolution
+    if 5 / 6 <= level_um / checkpoint_um <= 7 / 6:
+        return None
+    return (
+        f"stos: warning: --checkpoint-um is {checkpoint_um:g} um, but --resolution {resolution} of this volume is "
+        f"{level_um:.2f} um per voxel (use the level closest to {checkpoint_um:g} um, or pass --checkpoint-um for "
+        f"weights trained at another resolution)"
+    )
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -62,6 +81,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="With --max-ram-gb and an s3:// --volume: list which input chunks the bucket holds and do not request the "
         "absent ones; they read as the fill value either way, so the output is unchanged. Other stores are read in full.",
+    )
+    parser.add_argument(
+        "--checkpoint-um",
+        type=float,
+        default=2.4,
+        help="With --max-ram-gb: voxel size (um) of the CT the checkpoint was trained on (default 2.4, the released stos "
+        "checkpoints). Only used to warn when --resolution of --volume does not match it, e.g. pass 9.36 for weights "
+        "fine-tuned on 9 um CT.",
     )
     parser.add_argument(
         "--max-ram-gb",
@@ -456,16 +483,11 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError("--max-ram-gb writes an OME-Zarr; pass a directory --out, not .npz")
         from vesuvius.ink_detection.stos.tiled import StoredChunks, infer_bbox_tiled, read_ct_multiscales
 
-        import re
         import sys
 
-        um = re.search(r"(\d+(?:\.\d+)?)um", str(args.volume))
-        if um and not 2.0 <= float(um.group(1)) * 2 ** int(args.resolution) <= 2.8:
-            print(
-                f"stos: warning: the checkpoint was trained on ~2.4 um CT; --resolution {args.resolution} of this volume is "
-                f"{float(um.group(1)) * 2 ** int(args.resolution):.2f} um per voxel (use the level closest to 2.4 um)",
-                file=sys.stderr,
-            )
+        warning = resolution_mismatch(str(args.volume), int(args.resolution), float(args.checkpoint_um))
+        if warning:
+            print(warning, file=sys.stderr)
         bbox_in = tuple(int(v) for v in args.bbox)  # voxels of --resolution, as without --max-ram-gb
         infer_bbox_tiled(
             model,
