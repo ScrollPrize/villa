@@ -338,9 +338,13 @@ def _check_flat_group_channels(*, group_name: str, group: object, zarr_path: str
 	"""A flat CZYX array written by labels_to_lasagna_normals.py records its channel order in
 	preprocess_params.channels. Both loaders read channels by the manifest's positions, so a manifest
 	must name the same channels in the same slots: either the whole recorded list or a leading part
-	of it (a manifest saved before normal_valid was appended). Arrays that record nothing are not checked.
+	of it (a manifest saved before normal_valid was appended). Arrays that record nothing, or whose
+	metadata cannot be read, are not checked. `attrs` may be a callable so that per-channel 3D arrays
+	never touch their metadata.
 	"""
 	try:
+		if callable(attrs):
+			attrs = attrs()
 		params = attrs.get("preprocess_params") if attrs is not None else None
 	except Exception:
 		return
@@ -915,7 +919,7 @@ def load_single_channel(
 		group=group,
 		zarr_path=zarr_path,
 		shape=shape,
-		attrs=getattr(zsrc, "attrs", None),
+		attrs=lambda: getattr(zsrc, "attrs", None),
 	)
 	ds_i = int(round(group.sd_fac * s2b))
 	if crop is not None:
@@ -1220,7 +1224,7 @@ def get_preprocessed_params(path: str) -> dict:
 				group=g,
 				zarr_path=zarr_path,
 				shape=shape,
-				attrs=getattr(zsrc, "attrs", None),
+				attrs=lambda: getattr(zsrc, "attrs", None),
 			)
 			return _params_from_shape(
 				scaledown=g.sd_fac,
@@ -1281,7 +1285,7 @@ def load_3d(
 			group=group,
 			zarr_path=zarr_path,
 			shape=shape,
-			attrs=getattr(zsrc, "attrs", None),
+			attrs=lambda: getattr(zsrc, "attrs", None),
 		)
 
 		# Full base-to-zarr factor: crop is in base coords
@@ -1435,7 +1439,7 @@ def load_3d_streaming(
 			group=group,
 			zarr_path=zarr_path,
 			shape=shape,
-			attrs=getattr(reader, "attrs", None),
+			attrs=lambda: getattr(reader, "attrs", None),
 		)
 
 		# Build channel index mapping

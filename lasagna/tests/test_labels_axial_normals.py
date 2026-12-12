@@ -221,5 +221,42 @@ class ManifestLayoutTest(unittest.TestCase):
 		)
 
 
+class MetadataTest(unittest.TestCase):
+	def test_fit_help_renders_with_the_cutoff(self) -> None:
+		import argparse, cli_opt
+		p = argparse.ArgumentParser(prog="fit.py")
+		cli_opt.add_args(p)
+		text = " ".join(p.format_help().split())
+		self.assertIn("99.8 % of its sample", text)
+		self.assertIn("valid normals along z", text)
+
+	def test_per_channel_3d_arrays_never_read_their_metadata(self) -> None:
+		def unreadable():
+			raise PermissionError("HTTP 403 on .zattrs")
+		fit_data._validate_group_zarr_shape(
+			vol=types.SimpleNamespace(base_shape_zyx=None), group_name="grad_mag",
+			group=types.SimpleNamespace(channels=["grad_mag"], scaledown=1),
+			zarr_path="grad_mag.zarr", shape=(4, 4, 4), attrs=unreadable,
+		)
+
+	def test_flat_array_with_unreadable_metadata_is_unchecked(self) -> None:
+		def unreadable():
+			raise PermissionError("HTTP 403 on .zattrs")
+		fit_data._validate_group_zarr_shape(
+			vol=types.SimpleNamespace(base_shape_zyx=None), group_name="labels",
+			group=types.SimpleNamespace(channels=["cos", "grad_mag", "nx", "ny", "pred_dt"], scaledown=1),
+			zarr_path="normals.zarr", shape=(5, 4, 4, 4), attrs=unreadable,
+		)
+
+	def test_lazy_metadata_is_still_checked(self) -> None:
+		with self.assertRaisesRegex(ValueError, "--no-pred-dt"):
+			fit_data._validate_group_zarr_shape(
+				vol=types.SimpleNamespace(base_shape_zyx=None), group_name="labels",
+				group=types.SimpleNamespace(channels=["cos", "grad_mag", "nx", "ny", "pred_dt"], scaledown=1),
+				zarr_path="normals.zarr", shape=(5, 4, 4, 4),
+				attrs=lambda: {"preprocess_params": {"channels": ["cos", "grad_mag", "nx", "ny", "normal_valid"]}},
+			)
+
+
 if __name__ == "__main__":
 	unittest.main()
