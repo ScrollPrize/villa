@@ -611,6 +611,34 @@ private:
     std::vector<CorrectionCollection> collections_;
 };
 
+// A CT read that fails after its retries throws. The reference-ray cost reads the volume from inside
+// Ceres, whose evaluations run in OpenMP regions and on Ceres worker threads, where an exception ends in
+// std::terminate. The cost keeps the first failure here instead and reports a failed evaluation; tracer()
+// stops growing and throws it once back outside those regions, so the caller can report it and exit.
+class VolumeReadFailure {
+public:
+    bool failed() const { return failed_.load(std::memory_order_relaxed); }
+
+    void record(const char* what)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!failed_.load(std::memory_order_relaxed))
+            what_ = what;
+        failed_.store(true, std::memory_order_relaxed);
+    }
+
+    std::string what() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return what_;
+    }
+
+private:
+    std::atomic<bool> failed_{false};
+    mutable std::mutex mutex_;
+    std::string what_;
+};
+
 struct TraceData {
     PointCorrection point_correction;
     vc::tracer::SeedAnchor seed_anchor;
@@ -618,6 +646,7 @@ struct TraceData {
     cv::Mat_<uchar> allowed_growth_mask;
 
     vcr::Array* raw_volume = nullptr;
+    VolumeReadFailure* volume_read_failure = nullptr;
 };
 
 class ReferenceClearanceCost {
@@ -656,12 +685,14 @@ private:
 class ReferenceRayOcclusionCost {
 public:
     ReferenceRayOcclusionCost(vcr::Array* volume,
+                              VolumeReadFailure* read_failure,
                               const cv::Vec3d& target,
                               double threshold,
                               double weight,
                               double step,
                               double max_distance) :
         volume_(volume),
+        read_failure_(read_failure),
         target_(target),
         threshold_(threshold),
         weight_(weight),
@@ -670,6 +701,23 @@ public:
     {}
 
     bool operator()(const double* candidate, double* residual) const {
+        if (!read_failure_)
+            return evaluate(candidate, residual);
+        // After a failed read the patch is not saved: do not fetch again, let the solves end quickly.
+        if (read_failure_->failed())
+            return false;
+        try {
+            return evaluate(candidate, residual);
+        } catch (const std::exception& e) {
+            read_failure_->record(e.what());
+        } catch (...) {
+            read_failure_->record("unknown error");
+        }
+        return false;
+    }
+
+private:
+    bool evaluate(const double* candidate, double* residual) const {
         if (!volume_ || weight_ <= 0.0) {
             residual[0] = 0.0;
             return true;
@@ -746,7 +794,6 @@ public:
         return true;
     }
 
-private:
     double sample(const cv::Vec3d& xyz) const {
         const double zyx[3] = {xyz[2], xyz[1], xyz[0]};
         float value = 0.0f;
@@ -755,6 +802,7 @@ private:
     }
 
     vcr::Array* volume_;
+    VolumeReadFailure* read_failure_;
     cv::Vec3d target_;
     double threshold_;
     double weight_;
@@ -1195,6 +1243,7 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
 
     {
         auto* functor = new ReferenceRayOcclusionCost(trace_data.raw_volume,
+                                                      trace_data.volume_read_failure,
                                                       target,
                                                       settings.reference_raycast.voxel_threshold,
                                                       static_cast<double>(w),
@@ -1990,7 +2039,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     return sqrt(summary.final_cost/summary.num_residual_blocks);
 }
-static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures)
+static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures, VolumeReadFailure& volume_read_failure)
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
@@ -2263,6 +2312,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     } report_read_failures{ngv.get(), normal_read_failures};
     std::atomic<bool> skipped_snapshot_reported{false};
     auto snapshot_allowed = [&]() {
+        if (volume_read_failure.failed()) return false;  // the patch is not saved (see tracer())
         const uint64_t failures = normal_grid_read_failures();
         if (failures == 0) return true;
         if (!skipped_snapshot_reported.exchange(true))
@@ -2361,6 +2411,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     int y0 = h/2;
 
     trace_data.raw_volume = &volume;
+    trace_data.volume_read_failure = &volume_read_failure;
     {
         std::uint8_t seed_value = 0;
         const std::int64_t seed_zyx[3] = {std::int64_t(origin[2]), std::int64_t(origin[1]), std::int64_t(origin[0])};
@@ -3383,6 +3434,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             stop_reason = "read_failures";
             break;
         }
+        if (volume_read_failure.failed()) {
+            std::cerr << "a volume read failed: stopping at generation " << generation
+                      << "; the patch will not be saved" << std::endl;
+            stop_reason = "read_failures";
+            break;
+        }
         if (time_limit_s > 0.0) {
             // Generations get slower as the patch grows, so the slowest of the last four is a cheap estimate
             // of the next one: stop before a generation that would not end within the budget.
@@ -3758,8 +3815,16 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
 {
     uint64_t normal_read_failures = 0;
+    VolumeReadFailure volume_read_failure;
     QuadSurface* surf = tracer_body(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
-                                    corrections, allowed_growth_mask, normal_read_failures);
+                                    corrections, allowed_growth_mask, normal_read_failures, volume_read_failure);
+    // A CT read failed while the patch was grown (see VolumeReadFailure): what grew after it was solved
+    // without that data, so the patch is not returned. Callers report the error and exit.
+    if (volume_read_failure.failed()) {
+        delete surf;
+        throw std::runtime_error("a volume read failed: " + volume_read_failure.what() +
+                                 "; the patch is not saved");
+    }
     // A slice read a part at a time that could not be read (nor read whole)
     // answered with no paths: its normals are missing, not absent. Callers
     // save what tracer returns, so such a patch is not returned at all.

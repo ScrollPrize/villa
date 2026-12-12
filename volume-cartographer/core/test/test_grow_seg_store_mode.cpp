@@ -26,9 +26,15 @@
 
 #include <opencv2/core.hpp>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -547,6 +553,69 @@ TEST_CASE("Inpaint keeps its fill when only support scoring meets a failed range
     REQUIRE(result->meta.contains(INPAINT_SUPPORT_CHANNEL));
     CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("status", "") == "not_scored");
     CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("reason", "").find("slice 67") != std::string::npos);
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("A CT read that fails during growth ends the run with an error instead of terminating")
+{
+    // The reference-ray cost reads CT from inside the Ceres solves. A chunk read that still fails after its
+    // retries (here HTTP 500) used to throw out of those solves into std::terminate (exit 134). Only the first
+    // four chunks read are served, so growth soon needs one that fails. The tool must report the failure and
+    // exit 1 without saving a patch.
+    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
+    REQUIRE(tool);
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-ct-read-failure-" + util::newUuid());
+    writeSheets(dir, {70});
+    {
+        cv::Mat_<cv::Vec3f> points(25, 25);
+        for (int r = 0; r < points.rows; ++r)
+            for (int c = 0; c < points.cols; ++c)
+                points(r, c) = {float(20 + 4 * c), float(20 + 4 * r), 85.f};
+        QuadSurface reference(points, {0.25f, 0.25f});
+        reference.save(dir / "reference", true);
+    }
+    fs::create_directories(dir / "config");  // nothing of the remote volume is cached on disk
+    std::ofstream(dir / "config" / "VC3D.ini") << "[perf]\nremote_cache_min_free_gib=1000000000\n";
+    vc::test::LoopbackHttpServer server;
+    server.serveDirectory(dir / "volume.zarr", "/vol.zarr");
+    std::mutex mutex;
+    std::set<std::string> served;
+    std::atomic<int> refused{0};
+    server.setHandler([&](const vc::test::LoopbackHttpServer::Request& request)
+                          -> std::optional<vc::test::LoopbackHttpServer::Response> {
+        if (request.path.rfind("/vol.zarr/0/", 0) != 0 || request.path.find("/.z") != std::string::npos)
+            return std::nullopt;  // metadata
+        std::lock_guard<std::mutex> lock(mutex);
+        if (served.size() < 4 || served.count(request.path)) {
+            served.insert(request.path);
+            return std::nullopt;
+        }
+        ++refused;
+        return vc::test::LoopbackHttpServer::Response{500, "down", {}, false};
+    });
+
+    int threads = 1;
+    SUBCASE("one thread") {}
+    SUBCASE("four threads") { threads = 4; }
+    std::ofstream(dir / "params.json") << nlohmann::json{
+        {"generations", 6}, {"thread_limit", threads}, {"min_area_cm", 0}, {"reference_ray_weight", 0.5},
+        {"reference_surface", {{"path", (dir / "reference").string()}}}}.dump();
+    const fs::path log = dir / "grow.log";
+    const int status = std::system(("VC3D_CONFIG_DIR=\"" + (dir / "config").string() + "\" \"" + tool +
+                                    "\" --volume \"" + server.url() + "/vol.zarr\" --params \"" +
+                                    (dir / "params.json").string() + "\" --rng-seed 1 --seed 70 70 70" +
+                                    " --target-dir \"" + (dir / "files").string() + "\" --segment-name failed > \"" +
+                                    log.string() + "\" 2>&1").c_str());
+    std::stringstream output;
+    output << std::ifstream(log).rdbuf();
+    INFO(output.str());
+    CHECK(refused > 0);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 1);
+    CHECK(output.str().find("a volume read failed") != std::string::npos);
+    CHECK(output.str().find("terminate") == std::string::npos);
+    CHECK_FALSE(fs::exists(dir / "files" / "meta.json"));  // nothing is saved
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
