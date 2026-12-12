@@ -294,6 +294,20 @@ def resolve_checkpoint_path(checkpoint_path):
     return path
 
 
+def torch_load_mapped(checkpoint_path, map_location='cpu', weights_only=False):
+    """torch.load that maps the file instead of copying every tensor into RAM.
+
+    A training checkpoint also holds the optimizer state, which inference never reads; with mmap only the tensors a
+    caller touches are read. Files saved in the pre-1.6 (non-zip) format cannot be mapped and are read as before.
+    """
+    try:
+        return torch.load(checkpoint_path, map_location=map_location, weights_only=weights_only, mmap=True)
+    except RuntimeError as exc:
+        if "mmap can only be used with files saved with" not in str(exc):
+            raise
+        return torch.load(checkpoint_path, map_location=map_location, weights_only=weights_only)
+
+
 def load_checkpoint(
     checkpoint_path,
     model=None,
@@ -307,7 +321,7 @@ def load_checkpoint(
     checkpoint_path = resolve_checkpoint_path(checkpoint_path)
     print_fn(f'loading checkpoint {checkpoint_path}... ')
     if checkpoint is None:
-        checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=weights_only)
+        checkpoint = torch_load_mapped(checkpoint_path, map_location=map_location, weights_only=weights_only)
 
     state = checkpoint['model']
     config = checkpoint['config']
