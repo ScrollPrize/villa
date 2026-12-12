@@ -17,7 +17,8 @@ from torch.utils.data import Sampler
 
 
 VALID_EXTERNAL_VAL_POLICIES = ("strict", "transductive")
-_UNKNOWN_FRAMES = {"", "unknown", "none", "null"}
+_UNKNOWN_FRAMES = {"", "unknown", "none", "null", "unassigned"}
+_PACKED_PLACEHOLDER_FRAMES = _UNKNOWN_FRAMES | {"volume"}
 
 
 def is_same_data_path(left: Any, right: Any) -> bool:
@@ -125,6 +126,17 @@ def regions_overlap(left: SourceRegion, right: SourceRegion) -> bool:
     return all(max(a, c) < min(b, d) for a, b, c, d in zip(l_lo, l_hi, r_lo, r_hi))
 
 
+def _is_unknown_frame_id(frame_id: Any, *, is_packed: bool = False) -> bool:
+    if frame_id is None:
+        return True
+    disallowed = _PACKED_PLACEHOLDER_FRAMES if is_packed else _UNKNOWN_FRAMES
+    s = str(frame_id).strip().lower()
+    if s in disallowed:
+        return True
+    base = s.split(":z=", 1)[0].strip()
+    return base in disallowed
+
+
 def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion:
     """Resolve a patch's canonical SourceRegion or raise ValueError if unresolved.
 
@@ -135,15 +147,30 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
     invalid_mapping_reason = getattr(dataset, "_invalid_packed_mapping_reason", None)
     if invalid_mapping_reason:
         raise ValueError(
-            f"Packed sparse-zarr dataset has an invalid samples_mapping.json "
+            f"Packed sparse-zarr dataset has missing or invalid samples_mapping.json "
             f"({invalid_mapping_reason}); cannot guarantee external validation independence. "
-            "To recover: regenerate or repair samples_mapping.json with valid "
-            "'layout.sample_shape', 'samples', 'source_frame_id', and 'source_bounds'."
+            "To recover: copy or regenerate samples_mapping.json alongside the packed store "
+            "with valid 'layout.sample_shape', 'samples', 'original_shape', 'source_frame_id', "
+            "and 'source_bounds'."
         )
+
+    unsupported_pyramid_reason = getattr(dataset, "_unsupported_packed_pyramid_reason", None)
+    if unsupported_pyramid_reason:
+        raise ValueError(unsupported_pyramid_reason)
 
     is_packed = bool(_get_field(patch, "is_packed", False)) or bool(
         getattr(dataset, "_is_packed_mapping", False)
     )
+    dataset_zarr_res = int(getattr(dataset, "ome_zarr_resolution", 0) or 0) if dataset is not None else 0
+    if is_packed and dataset_zarr_res != 0:
+        raise ValueError(
+            f"Packed sparse-zarr dataset was opened at ome_zarr_resolution={dataset_zarr_res}, "
+            "but packed sample positions in samples_mapping.json are level-0 coordinates; "
+            "slicing a downsampled packed pyramid level reads different voxels than mapped. "
+            "To recover: set ome_zarr_resolution=0 for packed sparse-zarr exports (or pack "
+            "pre-downsampled TIFs at level 0 with explicit source_scale and source_bounds)."
+        )
+
     raw_level_val = _get_field(patch, "raw_level", None)
     if raw_level_val is None and dataset is not None:
         raw_level_val = getattr(dataset, "ome_zarr_resolution", None)
@@ -169,12 +196,38 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
 
     if frame_id is not None:
         frame_str = str(frame_id).strip()
-        if frame_str.lower() in _UNKNOWN_FRAMES:
+        if _is_unknown_frame_id(frame_str, is_packed=is_packed):
             raise ValueError(
                 f"Unresolved source_frame_id ({frame_id!r}){file_hint}; cannot guarantee "
                 "external validation independence. To recover: set a non-placeholder "
                 "'source_frame_id' (or 'source.source_frame_id') and per-sample "
-                "'source_bounds' in samples_mapping.json."
+                "'source_bounds' (plus 'original_shape', and 'source_z' or 3D bounds for 2D slices) "
+                "in samples_mapping.json."
+            )
+        if bounds is None and (origin is None or extent is None):
+            raise ValueError(
+                f"Patch in frame '{frame_str}'{file_hint} is missing source_bounds "
+                "(and source_origin/extent); cannot guarantee external validation independence. "
+                "To recover: add per-sample 'source_bounds' (and 'original_shape', plus 'source_z' "
+                "or 3D bounds for 2D slices) in samples_mapping.json, or rename source TIFs to "
+                "coordinate-encoded names ('{segment}_z{z}_y{y}_x{x}.tif') before packing."
+            )
+        if bool(_get_field(patch, "source_plane_unresolved", False)):
+            raise ValueError(
+                f"Packed 2D patch{file_hint} in frame '{frame_str}' is missing Z plane identity; "
+                "XY-only bounds cannot guarantee external validation independence across 2D slices. "
+                "To recover: provide 'source_z' alongside 2D 'source_bounds', supply 3D "
+                "'source_bounds' ([[z0, y0, x0], [z1, y1, x1]]), or use coordinate-encoded "
+                "'{segment}_z{z}_y{y}_x{x}.tif' filenames."
+            )
+        if is_packed and bool(_get_field(patch, "source_geometry_unverified", False)):
+            raise ValueError(
+                f"Packed sparse-zarr patch{file_hint} in frame '{frame_str}' is missing verified "
+                "pre-resize 'original_shape' (legacy samples_mapping.json without 'original_shape' "
+                "and source TIFF could not be verified at an unambiguous absolute source.path); "
+                "cannot guarantee resized or interpolated voxels do not overlap external validation. "
+                "To recover: repack with pack_tifs_to_sparse_zarr.py or record each sample's "
+                "pre-resize 'original_shape' in samples_mapping.json."
             )
         if bounds is not None:
             if len(bounds) != 2:
@@ -186,31 +239,25 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
                 raw_level=raw_level,
                 has_explicit_scale=has_explicit_scale,
             )
-        if origin is not None and extent is not None:
-            orig_t = _to_float_tuple(origin, "source_origin")
-            ext_t = _to_float_tuple(extent, "source_shape")
-            if len(orig_t) != len(ext_t):
-                raise ValueError(f"Mismatched origin/shape dims: {len(orig_t)} vs {len(ext_t)}.")
-            end_t = tuple(o + e for o, e in zip(orig_t, ext_t))
-            return SourceRegion(
-                source_frame_id=frame_str,
-                bounds=normalize_source_bounds(orig_t, end_t, scale=source_scale),
-                raw_level=raw_level,
-                has_explicit_scale=has_explicit_scale,
-            )
-        raise ValueError(
-            f"Patch in frame '{frame_str}'{file_hint} is missing source_bounds "
-            "(and source_origin/extent); cannot guarantee external validation independence. "
-            "To recover: add per-sample 'source_bounds' in samples_mapping.json, or rename "
-            "source TIFs to coordinate-encoded names ('{segment}_z{z}_y{y}_x{x}.tif') before packing."
+        orig_t = _to_float_tuple(origin, "source_origin")
+        ext_t = _to_float_tuple(extent, "source_shape")
+        if len(orig_t) != len(ext_t):
+            raise ValueError(f"Mismatched origin/shape dims: {len(orig_t)} vs {len(ext_t)}.")
+        end_t = tuple(o + e for o, e in zip(orig_t, ext_t))
+        return SourceRegion(
+            source_frame_id=frame_str,
+            bounds=normalize_source_bounds(orig_t, end_t, scale=source_scale),
+            raw_level=raw_level,
+            has_explicit_scale=has_explicit_scale,
         )
 
     if is_packed:
         raise ValueError(
             f"Packed sparse-zarr patch{file_hint} is missing source_frame_id/source_bounds. "
             "Packed volume_name and zarr position cannot be used as source identity. "
-            "To recover: populate 'source_frame_id' (or 'source.source_frame_id') and "
-            "per-sample 'source_bounds' in samples_mapping.json, or rename source TIFs to "
+            "To recover: populate 'source_frame_id' (or 'source.source_frame_id'), "
+            "'original_shape', and per-sample 'source_bounds' (plus 'source_z' or 3D bounds "
+            "for 2D slices) in samples_mapping.json, or rename source TIFs to "
             "coordinate-encoded names ('{segment}_z{z}_y{y}_x{x}.tif') before packing."
         )
 
@@ -218,7 +265,7 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
     volume_name = _get_field(patch, "volume_name", None)
     position = _get_field(patch, "position", None)
     patch_size = _get_field(patch, "patch_size", None)
-    if volume_name is None or str(volume_name).strip().lower() in _UNKNOWN_FRAMES:
+    if volume_name is None or _is_unknown_frame_id(volume_name):
         raise ValueError(
             "Patch is missing both source_frame_id and valid volume_name; "
             "cannot guarantee external validation independence."
@@ -296,11 +343,14 @@ def filter_external_val_overlap(
         invalid_reason = getattr(ds_obj, "_invalid_packed_mapping_reason", None)
         if invalid_reason:
             raise ValueError(
-                f"{ds_label} has an invalid packed samples_mapping.json ({invalid_reason}); "
-                "cannot verify external validation source isolation. To recover: regenerate "
-                "or repair samples_mapping.json with valid 'layout.sample_shape', 'samples', "
-                "'source_frame_id', and 'source_bounds'."
+                f"{ds_label} has missing or invalid packed samples_mapping.json ({invalid_reason}); "
+                "cannot verify external validation source isolation. To recover: copy or regenerate "
+                "samples_mapping.json alongside the packed store with valid 'layout.sample_shape', "
+                "'samples', 'original_shape', 'source_frame_id', and 'source_bounds'."
             )
+        pyramid_reason = getattr(ds_obj, "_unsupported_packed_pyramid_reason", None)
+        if pyramid_reason:
+            raise ValueError(f"{ds_label}: {pyramid_reason}")
 
     train_patches = train_dataset.valid_patches
     val_patches = val_dataset.valid_patches
@@ -319,7 +369,7 @@ def filter_external_val_overlap(
             ) from exc
         val_regions_by_frame.setdefault(region.source_frame_id, []).append(region)
 
-    # Build fast axis-0 sorted NumPy spatial index per frame: O((N+M) log M)
+    # Build axis-0 sorted NumPy spatial index per frame (O(M log M) build; binary-search prefix scan per query)
     val_index_by_frame: Dict[str, Tuple[np.ndarray, np.ndarray, int, set, bool]] = {}
     for frame_id, regions in val_regions_by_frame.items():
         ndim = len(regions[0].bounds[0])

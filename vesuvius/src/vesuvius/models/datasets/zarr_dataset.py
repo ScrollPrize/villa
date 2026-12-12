@@ -47,6 +47,89 @@ class VolumeInfo:
 
 _NNUNET_CHANNEL_RE = re.compile(r'^(?P<base>.+)_(?P<channel>\d{4})$')
 _VESUVIUS_COORDS_RE = re.compile(r'^(.+?)_z(\d+)_y(\d+)_x(\d+)$')
+_FRAME_Z_SUFFIX_RE = re.compile(r'^(?P<base>.+):z=(?P<z>-?\d+)$')
+_PLACEHOLDER_FRAMES = frozenset({"", "unknown", "none", "null", "unassigned", "volume"})
+
+
+def _is_placeholder_frame(frame_id: Optional[str]) -> bool:
+    if frame_id is None:
+        return True
+    s = str(frame_id).strip().lower()
+    if s in _PLACEHOLDER_FRAMES:
+        return True
+    base = s.split(":z=", 1)[0].strip()
+    return base in _PLACEHOLDER_FRAMES
+
+
+def _zarr_group_is_packed_samples(zarr_path: Path) -> bool:
+    """Return True if a Zarr v2/v3 group carries the packer's is_packed_samples marker."""
+    if not zarr_path.exists():
+        return False
+    multiscales = None
+    zattrs = zarr_path / '.zattrs'
+    if zattrs.is_file():
+        try:
+            attrs = json.loads(zattrs.read_text())
+            if isinstance(attrs, dict):
+                multiscales = attrs.get('multiscales')
+        except (OSError, json.JSONDecodeError, ValueError):
+            multiscales = None
+    if multiscales is None:
+        zarr_json = zarr_path / 'zarr.json'
+        if zarr_json.is_file():
+            try:
+                doc = json.loads(zarr_json.read_text())
+                if isinstance(doc, dict) and isinstance(doc.get('attributes'), dict):
+                    multiscales = doc['attributes'].get('multiscales')
+            except (OSError, json.JSONDecodeError, ValueError):
+                multiscales = None
+    if not isinstance(multiscales, list):
+        return False
+    for entry in multiscales:
+        if isinstance(entry, dict):
+            meta = entry.get('metadata')
+            if isinstance(meta, dict) and meta.get('is_packed_samples') is True:
+                return True
+    return False
+
+
+def _read_verified_source_tif_shape(
+    source_dir_str: Optional[str],
+    filename: Optional[str],
+    expected_ndim: int,
+) -> Optional[Tuple[int, ...]]:
+    """Read pre-resize source TIFF shape only from an unambiguous absolute source path.
+
+    Never resolves relative paths against CWD so an unrelated TIFF cannot mask an overlap.
+    """
+    if not source_dir_str or not filename:
+        return None
+    if Path(filename).name != filename or '/' in filename or '\\' in filename:
+        return None
+    source_dir = Path(str(source_dir_str))
+    if not source_dir.is_absolute():
+        return None
+    tif_path = source_dir / 'images' / filename
+    if not tif_path.is_file():
+        return None
+    try:
+        import tifffile
+        with tifffile.TiffFile(tif_path) as tf:
+            if tf.series:
+                shape = tuple(int(v) for v in tf.series[0].shape)
+                if len(shape) == expected_ndim and all(v > 0 for v in shape):
+                    return shape
+    except Exception:
+        pass
+    try:
+        from vc_reader import images as vc_images
+        arr = vc_images.read(str(tif_path))
+        shape = tuple(int(v) for v in arr.shape)
+        if len(shape) == expected_ndim and all(v > 0 for v in shape):
+            return shape
+    except Exception:
+        pass
+    return None
 
 
 def _parse_sample_filename_coords(filename: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -135,6 +218,8 @@ class PatchInfo:
     raw_level: Optional[int] = None
     is_packed: bool = False
     source_bounds_are_canonical: bool = False
+    source_geometry_unverified: bool = False
+    source_plane_unresolved: bool = False
 
 
 class ZarrDataset(Dataset):
@@ -217,6 +302,7 @@ class ZarrDataset(Dataset):
         self._n_labeled_fg: int = 0
         self._is_packed_mapping: bool = False
         self._invalid_packed_mapping_reason: Optional[str] = None
+        self._unsupported_packed_pyramid_reason: Optional[str] = None
         self._n_unlabeled_fg: int = 0
 
         # Normalization (initialized after loading volumes)
@@ -520,6 +606,34 @@ class ZarrDataset(Dataset):
     # Patch Index Building
     # -------------------------------------------------------------------------
 
+    def _has_packed_store_marker(self) -> Optional[Path]:
+        """Detect a packed sparse-zarr store from OME-NGFF multiscales metadata."""
+        candidate_paths: List[Path] = []
+        for vol in self._volumes:
+            img_p = getattr(vol, 'image_path', None)
+            if img_p is not None:
+                candidate_paths.append(Path(img_p))
+            lbl_paths = getattr(vol, 'label_paths', None)
+            if isinstance(lbl_paths, dict):
+                for lp in lbl_paths.values():
+                    if lp is not None:
+                        candidate_paths.append(Path(lp))
+        if getattr(self, 'data_path', None) is not None:
+            for sub in ('images', 'labels'):
+                subdir = Path(self.data_path) / sub
+                if subdir.is_dir():
+                    for p in sorted(subdir.glob('*.zarr')):
+                        candidate_paths.append(p)
+        seen = set()
+        for cand in candidate_paths:
+            key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            if _zarr_group_is_packed_samples(cand):
+                return cand
+        return None
+
     def _build_patch_index(self) -> None:
         """Build the index of valid patches."""
         # Check for samples_mapping.json (packed sparse zarr format)
@@ -532,19 +646,35 @@ class ZarrDataset(Dataset):
         cache_data = self._try_load_cache()
         if cache_data is not None:
             self._load_from_cache(cache_data)
-            return
+        else:
+            # No cache found - enumerate all patches without validation
+            logger.warning(
+                "No patch cache found. Enumerating all patches without validation. "
+                "Run `vesuvius.find_patches --config <config.yaml>` to generate cache."
+            )
+            self._enumerate_all_patches()
 
-        # No cache found - enumerate all patches without validation
-        logger.warning(
-            "No patch cache found. Enumerating all patches without validation. "
-            "Run `vesuvius.find_patches --config <config.yaml>` to generate cache."
-        )
-        self._enumerate_all_patches()
+            logger.info(
+                "Patch index built: %d labeled FG, %d unlabeled FG, %d total",
+                self._n_labeled_fg, self._n_unlabeled_fg, len(self._patches)
+            )
 
-        logger.info(
-            "Patch index built: %d labeled FG, %d unlabeled FG, %d total",
-            self._n_labeled_fg, self._n_unlabeled_fg, len(self._patches)
-        )
+        # If this store carries the packer's multiscales marker (`is_packed_samples=True`)
+        # but samples_mapping.json is missing, preserve packed provenance status so strict
+        # external validation fails closed instead of falling back to frame 'volume'.
+        packed_marker = self._has_packed_store_marker()
+        if packed_marker is not None:
+            self._is_packed_mapping = True
+            self._invalid_packed_mapping_reason = (
+                f"Missing samples_mapping.json for packed sparse-zarr store "
+                f"(detected multiscales metadata is_packed_samples=True in '{packed_marker.name}')"
+            )
+            logger.warning(
+                "%s; strict external validation will refuse to treat packed coordinates as source identity.",
+                self._invalid_packed_mapping_reason,
+            )
+            for patch in self._patches:
+                patch.is_packed = True
 
     def _load_from_mapping(self, mapping_file: Path) -> None:
         """
@@ -560,6 +690,15 @@ class ZarrDataset(Dataset):
         """
         self._is_packed_mapping = True
         self._invalid_packed_mapping_reason = None
+        self._unsupported_packed_pyramid_reason = None
+        if int(getattr(self, 'ome_zarr_resolution', 0) or 0) != 0:
+            self._unsupported_packed_pyramid_reason = (
+                f"Packed sparse-zarr store was opened at ome_zarr_resolution={self.ome_zarr_resolution}, "
+                "but samples_mapping.json records level-0 zarr_position coordinates; slicing a "
+                "downsampled packed pyramid level with level-0 positions reads different voxels than mapped. "
+                "To recover: set ome_zarr_resolution=0 for packed sparse-zarr exports (or pack "
+                "pre-downsampled TIFs at level 0 with explicit source_scale and source_bounds)."
+            )
 
         def _fallback_from_invalid_mapping(reason: str) -> None:
             self._invalid_packed_mapping_reason = reason
@@ -643,13 +782,27 @@ class ZarrDataset(Dataset):
             zarr_pos = tuple(sample_info['zarr_position'])
             # Use sample-specific shape if available, otherwise layout shape
             s_shape = tuple(sample_info.get('sample_shape', sample_shape))
-            orig_shape_raw = sample_info.get('original_shape')
-            orig_shape = (
-                tuple(int(v) for v in orig_shape_raw)
-                if isinstance(orig_shape_raw, (list, tuple)) and len(orig_shape_raw) == len(s_shape)
-                else None
-            )
             source_filename = sample_info.get('filename')
+            orig_shape_raw = sample_info.get('original_shape')
+            orig_shape: Optional[Tuple[int, ...]] = None
+            geometry_verified = False
+            if (
+                isinstance(orig_shape_raw, (list, tuple))
+                and len(orig_shape_raw) == len(s_shape)
+                and all(isinstance(v, (int, float)) and int(v) > 0 for v in orig_shape_raw)
+            ):
+                orig_shape = tuple(int(v) for v in orig_shape_raw)
+                geometry_verified = True
+            else:
+                verified_shape = _read_verified_source_tif_shape(
+                    mapping_source.get('path'),
+                    source_filename,
+                    len(s_shape),
+                )
+                if verified_shape is not None:
+                    orig_shape = verified_shape
+                    geometry_verified = True
+
             original_coords = sample_info.get('original_coords')
             if original_coords is None and source_filename:
                 original_coords = _parse_sample_filename_coords(source_filename)
@@ -658,32 +811,58 @@ class ZarrDataset(Dataset):
             if sample_frame_id is None and isinstance(original_coords, dict):
                 sample_frame_id = original_coords.get('segment')
 
-            explicit_sb = sample_info.get('source_bounds')
-            # For 2D packed slices, preserve Z plane identity in the frame key so distinct
-            # slices (e.g. z=0 vs z=8) stay separate while keeping 2D (y, x) bounds aligned
-            # with 2D in-plane source_scale.
+            frame_z: Optional[int] = None
             if self.is_2d and sample_frame_id is not None:
-                sb_is_3d = (
-                    isinstance(explicit_sb, (list, tuple))
-                    and len(explicit_sb) == 2
-                    and isinstance(explicit_sb[0], (list, tuple))
-                    and len(explicit_sb[0]) == 3
-                )
+                m_z = _FRAME_Z_SUFFIX_RE.match(str(sample_frame_id).strip())
+                if m_z:
+                    # Normalize "<frame>:z=<z>" back to canonical frame + Z plane,
+                    # without ever converting a placeholder frame into a valid one.
+                    candidate_base = m_z.group('base').strip()
+                    if not _is_placeholder_frame(candidate_base):
+                        sample_frame_id = candidate_base
+                        frame_z = int(m_z.group('z'))
+
+            explicit_sb = sample_info.get('source_bounds')
+            sb_is_3d = (
+                isinstance(explicit_sb, (list, tuple))
+                and len(explicit_sb) == 2
+                and isinstance(explicit_sb[0], (list, tuple))
+                and isinstance(explicit_sb[1], (list, tuple))
+                and len(explicit_sb[0]) == 3
+                and len(explicit_sb[1]) == 3
+            )
+            slice_z: Optional[float] = None
+            plane_unresolved = False
+            if self.is_2d:
                 if not sb_is_3d:
-                    slice_z = sample_info.get('source_z')
-                    if slice_z is None and isinstance(original_coords, dict) and 'z' in original_coords:
-                        slice_z = original_coords['z']
-                    if slice_z is not None:
-                        z_suffix = f":z={int(slice_z)}"
-                        if not str(sample_frame_id).endswith(z_suffix):
-                            sample_frame_id = f"{sample_frame_id}{z_suffix}"
+                    raw_slice_z = sample_info.get('source_z')
+                    if raw_slice_z is None and isinstance(original_coords, dict) and 'z' in original_coords:
+                        raw_slice_z = original_coords['z']
+                    if raw_slice_z is None:
+                        raw_slice_z = frame_z
+                    if raw_slice_z is not None:
+                        slice_z = float(raw_slice_z)
+                    else:
+                        plane_unresolved = True
 
             sample_scale = sample_info.get('source_scale', mapping_scale)
-            sample_scale_tuple = (
-                tuple(float(v) for v in sample_scale)
-                if isinstance(sample_scale, (list, tuple))
-                else ((float(sample_scale),) * len(self.patch_size) if sample_scale is not None else None)
-            )
+            sample_scale_tuple: Optional[Tuple[float, ...]]
+            if isinstance(sample_scale, (list, tuple)):
+                raw_scale_tuple = tuple(float(v) for v in sample_scale)
+                # Lift 2D in-plane scale (sy, sx) to 3D (1.0, sy, sx) when 2D slices
+                # carry canonical 3D (z, y, x) plane bounds.
+                if self.is_2d and len(raw_scale_tuple) == 2 and (sb_is_3d or slice_z is not None):
+                    sample_scale_tuple = (1.0, raw_scale_tuple[0], raw_scale_tuple[1])
+                else:
+                    sample_scale_tuple = raw_scale_tuple
+            elif sample_scale is not None:
+                s_val = float(sample_scale)
+                if self.is_2d and (sb_is_3d or slice_z is not None):
+                    sample_scale_tuple = (1.0, s_val, s_val)
+                else:
+                    sample_scale_tuple = (s_val,) * len(self.patch_size)
+            else:
+                sample_scale_tuple = None
             sample_raw_level = sample_info.get('raw_level', self.ome_zarr_resolution)
 
             coord_axes = ('y', 'x') if self.is_2d else ('z', 'y', 'x')
@@ -729,11 +908,18 @@ class ZarrDataset(Dataset):
                 bounds_are_canonical = False
                 if explicit_sb is not None and all(a < b for a, b in zip(rel_start, rel_end)):
                     sb_lo, sb_hi = explicit_sb
-                    sb_offset = 1 if (self.is_2d and len(sb_lo) == 3 and len(rel_start) == 2) else 0
+                    sb_offset = 1 if (self.is_2d and sb_is_3d and len(rel_start) == 2) else 0
                     # Map sample-voxel rel_start/rel_end into [sb_lo, sb_hi], expanding to
                     # cover linear interpolation support whenever the sample was resized.
-                    patch_lo = [float(sb_lo[0])] if sb_offset == 1 else []
-                    patch_hi = [float(sb_hi[0])] if sb_offset == 1 else []
+                    if sb_offset == 1:
+                        patch_lo = [float(sb_lo[0])]
+                        patch_hi = [float(sb_hi[0])]
+                    elif self.is_2d and slice_z is not None:
+                        patch_lo = [slice_z]
+                        patch_hi = [slice_z + 1.0]
+                    else:
+                        patch_lo = []
+                        patch_hi = []
                     for i in range(len(rel_start)):
                         lo_i, hi_i = float(sb_lo[i + sb_offset]), float(sb_hi[i + sb_offset])
                         packed_n = int(s_shape[i])
@@ -761,8 +947,12 @@ class ZarrDataset(Dataset):
                     bounds_are_canonical = True
                 elif sample_origin is not None and all(a < b for a, b in zip(rel_start, rel_end)):
                     effective_orig_shape = orig_shape if orig_shape is not None else tuple(int(s) for s in s_shape)
-                    patch_lo = []
-                    patch_hi = []
+                    if self.is_2d and slice_z is not None:
+                        patch_lo = [slice_z]
+                        patch_hi = [slice_z + 1.0]
+                    else:
+                        patch_lo = []
+                        patch_hi = []
                     for i in range(len(sample_origin)):
                         lo_i = sample_origin[i]
                         orig_n = effective_orig_shape[i]
@@ -789,6 +979,8 @@ class ZarrDataset(Dataset):
                     raw_level=sample_raw_level,
                     is_packed=True,
                     source_bounds_are_canonical=bounds_are_canonical,
+                    source_geometry_unverified=not geometry_verified,
+                    source_plane_unresolved=plane_unresolved,
                 ))
 
         # Update counts

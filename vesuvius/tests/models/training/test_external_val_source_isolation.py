@@ -519,6 +519,8 @@ def test_end_to_end_mapping_to_zarr_dataset_to_trainers(ssl_modules, data_module
     def build_dataset(subdir, samples):
         root = tmp_path / subdir
         root.mkdir()
+        for s in samples:
+            s.setdefault("original_shape", list(s.get("sample_shape", [172, 172, 172])))
         mapping = {
             "source": {"path": str(root), "num_samples": len(samples)},
             "target_name": "ink",
@@ -871,7 +873,8 @@ def test_explicit_source_bounds_with_source_scale_not_double_scaled(
     sampler = ssl_modules["sampler"]
 
     # Explicit source_bounds are already in canonical full-res units; source_scale=2.0
-    # must NOT be applied a second time (both raw_level=0 and raw_level=1).
+    # must NOT be applied a second time (both source raw_level=0 and pre-downsampled raw_level=1
+    # packed into level-0 sparse zarr).
     for raw_level in (0, 1):
         mapping = {
             "source": {
@@ -888,6 +891,8 @@ def test_explicit_source_bounds_with_source_scale_not_double_scaled(
                     "filename": "s1_z0_y0_x0.tif",
                     "zarr_position": [0, 0, 0],
                     "sample_shape": [200, 200, 200],
+                    "original_shape": [200, 200, 200],
+                    "raw_level": raw_level,
                     "source_bounds": [[1000.0, 2000.0, 3000.0], [1400.0, 2400.0, 3400.0]],
                     "has_labels": True,
                 }
@@ -898,7 +903,7 @@ def test_explicit_source_bounds_with_source_scale_not_double_scaled(
             tmp_path / f"scaled_l{raw_level}",
             mapping,
             patch_size=(100, 100, 100),
-            ome_zarr_resolution=raw_level,
+            ome_zarr_resolution=0,
         )
         assert len(tr_ds.valid_patches) == 8
         p0 = tr_ds.valid_patches[0]
@@ -1059,6 +1064,7 @@ def test_packed_2d_slices_preserve_z_plane_identity_and_2d_scale(
                 "filename": "scroll1_z0_y0_x0.tif",
                 "zarr_position": [0, 0],
                 "sample_shape": [32, 32],
+                "original_shape": [32, 32],
                 "has_labels": True,
             },
             {
@@ -1066,6 +1072,7 @@ def test_packed_2d_slices_preserve_z_plane_identity_and_2d_scale(
                 "filename": "scroll1_z1_y0_x0.tif",
                 "zarr_position": [0, 32],
                 "sample_shape": [32, 32],
+                "original_shape": [32, 32],
                 "has_labels": True,
             },
             {
@@ -1073,6 +1080,7 @@ def test_packed_2d_slices_preserve_z_plane_identity_and_2d_scale(
                 "filename": "scroll1_z8_y16_x0.tif",
                 "zarr_position": [32, 0],
                 "sample_shape": [32, 32],
+                "original_shape": [32, 32],
                 "has_labels": True,
             },
         ],
@@ -1087,6 +1095,7 @@ def test_packed_2d_slices_preserve_z_plane_identity_and_2d_scale(
                 "filename": "scroll1_z8_y0_x0.tif",
                 "zarr_position": [0, 0],
                 "sample_shape": [32, 32],
+                "original_shape": [32, 32],
                 "has_labels": True,
             }
         ],
@@ -1107,12 +1116,14 @@ def test_packed_2d_slices_preserve_z_plane_identity_and_2d_scale(
         is_2d=True,
         spatial_shape=(32, 32),
     )
-    assert [p.source_frame_id for p in tr_ds.valid_patches] == [
-        "scroll1:z=0",
-        "scroll1:z=1",
-        "scroll1:z=8",
+    assert [p.source_frame_id for p in tr_ds.valid_patches] == ["scroll1", "scroll1", "scroll1"]
+    assert [p.source_bounds for p in tr_ds.valid_patches] == [
+        ((0.0, 0.0, 0.0), (1.0, 32.0, 32.0)),
+        ((1.0, 0.0, 0.0), (2.0, 32.0, 32.0)),
+        ((8.0, 16.0, 0.0), (9.0, 48.0, 32.0)),
     ]
-    assert val_ds.valid_patches[0].source_frame_id == "scroll1:z=8"
+    assert val_ds.valid_patches[0].source_frame_id == "scroll1"
+    assert val_ds.valid_patches[0].source_bounds == ((8.0, 0.0, 0.0), (9.0, 32.0, 32.0))
 
     # z=0 and z=1 stay kept; same-plane overlapping z=8 crop (y=16..48 vs y=0..32) is excluded!
     rep = sampler.filter_external_val_overlap(
@@ -1132,6 +1143,7 @@ def test_packed_2d_slices_preserve_z_plane_identity_and_2d_scale(
                 "filename": "scroll1_z8_y32_x0.tif",
                 "zarr_position": [0, 0],
                 "sample_shape": [32, 32],
+                "original_shape": [32, 32],
                 "has_labels": True,
             }
         ],
@@ -1261,7 +1273,7 @@ def test_plain_non_coordinate_filenames_fail_closed_with_recovery_instructions(
     assert "source_bounds" in msg2
     assert "samples_mapping.json" in msg2
 
-    # Case 3: Supplying trusted source_frame_id + source_bounds recovers cleanly
+    # Case 3: Supplying trusted source_frame_id + source_bounds + original_shape recovers cleanly
     recovered = {
         "source": {"path": str(tmp_path), "num_samples": 1, "source_frame_id": "scroll1"},
         "target_name": "ink",
@@ -1272,6 +1284,7 @@ def test_plain_non_coordinate_filenames_fail_closed_with_recovery_instructions(
                 "filename": "img_001.tif",
                 "zarr_position": [0, 0, 0],
                 "sample_shape": [16, 16, 16],
+                "original_shape": [16, 16, 16],
                 "source_bounds": [[64.0, 0.0, 0.0], [80.0, 16.0, 16.0]],
                 "has_labels": True,
             }
@@ -1284,6 +1297,455 @@ def test_plain_non_coordinate_filenames_fail_closed_with_recovery_instructions(
         tr_rec, val_ds, [0], [], min_labeled=1, min_unlabeled=0
     )
     assert rep_rec.kept_labeled_indices == [0]
+
+
+def test_legacy_exports_verify_original_tif_shape_and_reject_unverifiable_or_relative_paths(
+    data_modules, ssl_modules, tmp_path, monkeypatch
+):
+    import tifffile
+
+    _, zd_mod = data_modules
+    sampler = ssl_modules["sampler"]
+
+    # (a) Legacy resized export (main's packer, no original_shape): 32^3 TIFF resized to 16^3
+    src_resized = tmp_path / "legacy_src_resized"
+    (src_resized / "images").mkdir(parents=True)
+    tifffile.imwrite(
+        src_resized / "images" / "scroll1_z0_y0_x0.tif",
+        np.zeros((32, 32, 32), dtype=np.uint8),
+    )
+    legacy_resized_mapping = {
+        "source": {"path": str(src_resized), "num_samples": 1},
+        "target_name": "ink",
+        "layout": {"sample_shape": [16, 16, 16], "gap_size": 0},
+        "samples": [
+            {
+                "index": 0,
+                "filename": "scroll1_z0_y0_x0.tif",
+                "zarr_position": [0, 0, 0],
+                "sample_shape": [16, 16, 16],
+                "has_labels": True,
+            }
+        ],
+    }
+    ds_res = _make_mapping_dataset(
+        zd_mod, tmp_path / "legacy_resized_out", legacy_resized_mapping, patch_size=(16, 16, 16)
+    )
+    assert ds_res.valid_patches[0].source_geometry_unverified is False
+    assert ds_res.valid_patches[0].source_bounds == ((0.0, 0.0, 0.0), (32.0, 32.0, 32.0))
+    val_24_40 = _PatchDataset("V", [_patch("scroll1", ((24.0, 24.0, 24.0), (40.0, 40.0, 40.0)))])
+    rep_res = sampler.filter_external_val_overlap(
+        ds_res, val_24_40, [0], [], min_labeled=0, min_unlabeled=0
+    )
+    assert rep_res.excluded_labeled_indices == [0]
+
+    # (b) Legacy unresized export with verifiable absolute source TIFF stays usable
+    src_unresized = tmp_path / "legacy_src_unresized"
+    (src_unresized / "images").mkdir(parents=True)
+    tifffile.imwrite(
+        src_unresized / "images" / "scroll1_z0_y0_x0.tif",
+        np.zeros((16, 16, 16), dtype=np.uint8),
+    )
+    legacy_unresized_mapping = {
+        "source": {"path": str(src_unresized), "num_samples": 1},
+        "target_name": "ink",
+        "layout": {"sample_shape": [16, 16, 16], "gap_size": 0},
+        "samples": [
+            {
+                "index": 0,
+                "filename": "scroll1_z0_y0_x0.tif",
+                "zarr_position": [0, 0, 0],
+                "sample_shape": [16, 16, 16],
+                "has_labels": True,
+            }
+        ],
+    }
+    ds_ok = _make_mapping_dataset(
+        zd_mod, tmp_path / "legacy_unresized_out", legacy_unresized_mapping, patch_size=(16, 16, 16)
+    )
+    assert ds_ok.valid_patches[0].source_geometry_unverified is False
+    rep_ok = sampler.filter_external_val_overlap(
+        ds_ok, val_24_40, [0], [], min_labeled=1, min_unlabeled=0
+    )
+    assert rep_ok.kept_labeled_indices == [0]
+
+    # (c) 16->32 upsample with explicit canonical bounds [0, 32] (no original_shape):
+    #     with verifiable 16^3 TIFF, first packed patch [0, 16) covers [0, 18) -> overlaps val [16, 32).
+    #     without verifiable TIFF, strict mode fails closed!
+    src_up16 = tmp_path / "legacy_src_up16"
+    (src_up16 / "images").mkdir(parents=True)
+    tifffile.imwrite(
+        src_up16 / "images" / "s1_up.tif",
+        np.zeros((16, 16, 16), dtype=np.uint8),
+    )
+    up_with_tif = {
+        "source": {"path": str(src_up16), "num_samples": 1, "source_frame_id": "scroll1"},
+        "target_name": "ink",
+        "layout": {"sample_shape": [32, 32, 32], "gap_size": 0},
+        "samples": [
+            {
+                "index": 0,
+                "filename": "s1_up.tif",
+                "zarr_position": [0, 0, 0],
+                "sample_shape": [32, 32, 32],
+                "source_bounds": [[0.0, 0.0, 0.0], [32.0, 32.0, 32.0]],
+                "has_labels": True,
+            }
+        ],
+    }
+    ds_up_ver = _make_mapping_dataset(
+        zd_mod, tmp_path / "up_ver_out", up_with_tif, patch_size=(16, 16, 16), spatial_shape=(32, 32, 32)
+    )
+    assert ds_up_ver.valid_patches[0].source_bounds == ((0.0, 0.0, 0.0), (18.0, 18.0, 18.0))
+    val_16_32 = _PatchDataset("V16", [_patch("scroll1", ((16.0, 16.0, 16.0), (32.0, 32.0, 32.0)))])
+    rep_up = sampler.filter_external_val_overlap(
+        ds_up_ver, val_16_32, [0], [], min_labeled=0, min_unlabeled=0
+    )
+    assert rep_up.excluded_labeled_indices == [0]
+
+    up_no_tif = {
+        **up_with_tif,
+        "source": {"path": str(tmp_path / "nonexistent_dir"), "num_samples": 1, "source_frame_id": "scroll1"},
+    }
+    ds_up_unver = _make_mapping_dataset(
+        zd_mod, tmp_path / "up_unver_out", up_no_tif, patch_size=(16, 16, 16), spatial_shape=(32, 32, 32)
+    )
+    with pytest.raises(ValueError, match="original_shape"):
+        sampler.filter_external_val_overlap(
+            ds_up_unver, val_16_32, [0], [], min_labeled=0, min_unlabeled=0
+        )
+
+    # (d) Relative source.path trap: even if CWD contains an unrelated 16^3 TIFF with the same
+    #     basename, relative source.path MUST NOT be trusted -> fails closed!
+    decoy_cwd = tmp_path / "decoy_cwd"
+    (decoy_cwd / "rel_src" / "images").mkdir(parents=True)
+    tifffile.imwrite(
+        decoy_cwd / "rel_src" / "images" / "scroll1_z0_y0_x0.tif",
+        np.zeros((16, 16, 16), dtype=np.uint8),
+    )
+    monkeypatch.chdir(decoy_cwd)
+    rel_mapping = {
+        "source": {"path": "rel_src", "num_samples": 1},
+        "target_name": "ink",
+        "layout": {"sample_shape": [16, 16, 16], "gap_size": 0},
+        "samples": [
+            {
+                "index": 0,
+                "filename": "scroll1_z0_y0_x0.tif",
+                "zarr_position": [0, 0, 0],
+                "sample_shape": [16, 16, 16],
+                "has_labels": True,
+            }
+        ],
+    }
+    ds_rel = _make_mapping_dataset(
+        zd_mod, tmp_path / "rel_out", rel_mapping, patch_size=(16, 16, 16)
+    )
+    assert ds_rel.valid_patches[0].source_geometry_unverified is True
+    with pytest.raises(ValueError, match="original_shape"):
+        sampler.filter_external_val_overlap(
+            ds_rel, val_24_40, [0], [], min_labeled=0, min_unlabeled=0
+        )
+
+
+def test_2d_slice_metadata_normalization_unresolved_plane_and_placeholder_frame(
+    data_modules, ssl_modules, tmp_path
+):
+    _, zd_mod = data_modules
+    sampler = ssl_modules["sampler"]
+
+    # Training: filename-derived 2D slice at z=8
+    tr_2d = _make_mapping_dataset(
+        zd_mod,
+        tmp_path / "tr_2d_norm",
+        {
+            "source": {"path": str(tmp_path), "num_samples": 1},
+            "target_name": "ink",
+            "layout": {"type": "2d_grid", "sample_shape": [32, 32], "gap_size": 0},
+            "samples": [
+                {
+                    "index": 0,
+                    "filename": "s1_z8_y0_x0.tif",
+                    "zarr_position": [0, 0],
+                    "sample_shape": [32, 32],
+                    "original_shape": [32, 32],
+                    "has_labels": True,
+                }
+            ],
+        },
+        patch_size=(32, 32),
+        is_2d=True,
+        spatial_shape=(32, 32),
+    )
+
+    # (a) Validation uses explicit 3D ZYX source_bounds + frame 's1' -> MUST match and exclude!
+    val_zyx = _make_mapping_dataset(
+        zd_mod,
+        tmp_path / "val_2d_zyx",
+        {
+            "source": {"path": str(tmp_path), "num_samples": 1, "source_frame_id": "s1"},
+            "target_name": "ink",
+            "layout": {"type": "2d_grid", "sample_shape": [32, 32], "gap_size": 0},
+            "samples": [
+                {
+                    "index": 0,
+                    "filename": "val_plain.tif",
+                    "zarr_position": [0, 0],
+                    "sample_shape": [32, 32],
+                    "original_shape": [32, 32],
+                    "source_bounds": [[8.0, 0.0, 0.0], [9.0, 32.0, 32.0]],
+                    "has_labels": True,
+                }
+            ],
+        },
+        patch_size=(32, 32),
+        is_2d=True,
+        spatial_shape=(32, 32),
+    )
+    rep_zyx = sampler.filter_external_val_overlap(
+        tr_2d, val_zyx, [0], [], min_labeled=0, min_unlabeled=0
+    )
+    assert rep_zyx.excluded_labeled_indices == [0]
+
+    # (b) Validation uses explicit source_z=8 + 2D XY source_bounds -> MUST match and exclude!
+    val_src_z = _make_mapping_dataset(
+        zd_mod,
+        tmp_path / "val_2d_src_z",
+        {
+            "source": {"path": str(tmp_path), "num_samples": 1, "source_frame_id": "s1"},
+            "target_name": "ink",
+            "layout": {"type": "2d_grid", "sample_shape": [32, 32], "gap_size": 0},
+            "samples": [
+                {
+                    "index": 0,
+                    "filename": "val_plain.tif",
+                    "zarr_position": [0, 0],
+                    "sample_shape": [32, 32],
+                    "original_shape": [32, 32],
+                    "source_z": 8,
+                    "source_bounds": [[0.0, 0.0], [32.0, 32.0]],
+                    "has_labels": True,
+                }
+            ],
+        },
+        patch_size=(32, 32),
+        is_2d=True,
+        spatial_shape=(32, 32),
+    )
+    rep_src_z = sampler.filter_external_val_overlap(
+        tr_2d, val_src_z, [0], [], min_labeled=0, min_unlabeled=0
+    )
+    assert rep_src_z.excluded_labeled_indices == [0]
+
+    # (c) Plain 2D validation with frame 's1', XY-only bounds, and NO Z metadata -> FAILS CLOSED!
+    val_no_z = _make_mapping_dataset(
+        zd_mod,
+        tmp_path / "val_2d_no_z",
+        {
+            "source": {"path": str(tmp_path), "num_samples": 1, "source_frame_id": "s1"},
+            "target_name": "ink",
+            "layout": {"type": "2d_grid", "sample_shape": [32, 32], "gap_size": 0},
+            "samples": [
+                {
+                    "index": 0,
+                    "filename": "val_plain.tif",
+                    "zarr_position": [0, 0],
+                    "sample_shape": [32, 32],
+                    "original_shape": [32, 32],
+                    "source_bounds": [[0.0, 0.0], [32.0, 32.0]],
+                    "has_labels": True,
+                }
+            ],
+        },
+        patch_size=(32, 32),
+        is_2d=True,
+        spatial_shape=(32, 32),
+    )
+    with pytest.raises(ValueError, match="Z plane identity"):
+        sampler.filter_external_val_overlap(
+            tr_2d, val_no_z, [0], [], min_labeled=0, min_unlabeled=0
+        )
+
+    # (d) Placeholder frame ('unknown' or 'unknown:z=8') MUST NOT become a valid frame!
+    for bad_frame in ("unknown", "volume", "unknown:z=8"):
+        tr_bad = _make_mapping_dataset(
+            zd_mod,
+            tmp_path / f"tr_bad_{bad_frame.replace(':', '_')}",
+            {
+                "source": {"path": str(tmp_path), "num_samples": 1, "source_frame_id": bad_frame},
+                "target_name": "ink",
+                "layout": {"type": "2d_grid", "sample_shape": [32, 32], "gap_size": 0},
+                "samples": [
+                    {
+                        "index": 0,
+                        "filename": "s1_z8_y0_x0.tif",
+                        "zarr_position": [0, 0],
+                        "sample_shape": [32, 32],
+                        "original_shape": [32, 32],
+                        "has_labels": True,
+                    }
+                ],
+            },
+            patch_size=(32, 32),
+            is_2d=True,
+            spatial_shape=(32, 32),
+        )
+        with pytest.raises(ValueError, match="Unresolved source_frame_id"):
+            sampler.filter_external_val_overlap(
+                tr_bad, val_zyx, [0], [], min_labeled=0, min_unlabeled=0
+            )
+
+
+def test_packed_pyramid_nonzero_resolution_fails_closed_with_recovery(
+    data_modules, ssl_modules, tmp_path
+):
+    _, zd_mod = data_modules
+    sampler = ssl_modules["sampler"]
+
+    # Even with canonical source_bounds and source_scale=[2, 2], opening a packed sparse-zarr
+    # store at ome_zarr_resolution=1 slices level-1 arrays with level-0 positions -> must fail closed!
+    packed_l1 = _make_mapping_dataset(
+        zd_mod,
+        tmp_path / "packed_l1",
+        {
+            "source": {
+                "path": str(tmp_path),
+                "num_samples": 1,
+                "source_frame_id": "s1",
+                "source_scale": [2.0, 2.0],
+            },
+            "target_name": "ink",
+            "layout": {"type": "2d_grid", "sample_shape": [32, 32], "gap_size": 0},
+            "samples": [
+                {
+                    "index": 0,
+                    "filename": "s1_z0_y0_x0.tif",
+                    "zarr_position": [0, 0],
+                    "sample_shape": [32, 32],
+                    "original_shape": [32, 32],
+                    "source_bounds": [[0.0, 0.0, 0.0], [1.0, 64.0, 64.0]],
+                    "has_labels": True,
+                }
+            ],
+        },
+        patch_size=(32, 32),
+        is_2d=True,
+        ome_zarr_resolution=1,
+        spatial_shape=(32, 32),
+    )
+    val_ds = _PatchDataset("V", [_patch("s1", ((8.0, 0.0, 0.0), (9.0, 32.0, 32.0)))])
+    with pytest.raises(ValueError, match="ome_zarr_resolution=1"):
+        sampler.filter_external_val_overlap(
+            packed_l1, val_ds, [0], [], min_labeled=0, min_unlabeled=0
+        )
+
+
+def test_copied_packed_store_missing_mapping_detected_via_multiscales_marker(
+    data_modules, ssl_modules, tmp_path
+):
+    _, zd_mod = data_modules
+    sampler = ssl_modules["sampler"]
+    val_ds = _PatchDataset("V", [_patch("s1", ((0.0, 0.0, 0.0), (16.0, 16.0, 16.0)))])
+
+    # (a) Zarr v2 (.zattrs) and Zarr v3 (zarr.json) packed stores with deleted samples_mapping.json
+    for fmt in ("zarr_v2", "zarr_v3"):
+        store_root = tmp_path / f"copied_packed_{fmt}"
+        img_zarr = store_root / "images" / "volume.zarr"
+        img_zarr.mkdir(parents=True)
+        multiscales = [
+            {
+                "version": "0.4",
+                "name": "volume",
+                "metadata": {"method": "strided 2x downsampling", "is_packed_samples": True},
+            }
+        ]
+        if fmt == "zarr_v2":
+            (img_zarr / ".zattrs").write_text(json.dumps({"multiscales": multiscales}))
+        else:
+            (img_zarr / "zarr.json").write_text(
+                json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {"multiscales": multiscales}})
+            )
+
+        ds = zd_mod.ZarrDataset.__new__(zd_mod.ZarrDataset)
+        ds.data_path = store_root
+        ds.patch_size = (16, 16, 16)
+        ds.target_names = ["ink"]
+        ds.is_2d = False
+        ds.allow_gap_extension = False
+        ds.ome_zarr_resolution = 0
+        ds.skip_patch_validation = True
+        ds.cache_enabled = False
+        ds.cache_dir = store_root / ".patches_cache"
+        ds._volumes = [
+            SimpleNamespace(
+                volume_id="volume",
+                image_path=img_zarr,
+                label_paths={},
+                has_labels=True,
+                spatial_shape=(32, 32, 32),
+                label_arrays={"ink": None},
+            )
+        ]
+        ds._patches = []
+        ds._n_labeled_fg = 0
+        ds._n_unlabeled_fg = 0
+        ds._is_packed_mapping = False
+        ds._invalid_packed_mapping_reason = None
+        ds._unsupported_packed_pyramid_reason = None
+        ds._try_load_cache = lambda: None
+        ds._build_patch_index()
+
+        assert ds._is_packed_mapping is True
+        assert ds._invalid_packed_mapping_reason is not None
+        assert "is_packed_samples=True" in ds._invalid_packed_mapping_reason
+        assert all(p.is_packed for p in ds.valid_patches)
+        with pytest.raises(ValueError, match="Missing samples_mapping.json"):
+            sampler.filter_external_val_overlap(
+                ds, val_ds, [0], [], min_labeled=1, min_unlabeled=0
+            )
+
+    # (b) Genuine direct-volume OME-Zarr store (no is_packed_samples marker) remains usable
+    direct_root = tmp_path / "genuine_direct"
+    direct_zarr = direct_root / "images" / "scroll9.zarr"
+    direct_zarr.mkdir(parents=True)
+    (direct_zarr / ".zattrs").write_text(
+        json.dumps({"multiscales": [{"version": "0.4", "name": "scroll9"}]})
+    )
+    ds_direct = zd_mod.ZarrDataset.__new__(zd_mod.ZarrDataset)
+    ds_direct.data_path = direct_root
+    ds_direct.patch_size = (16, 16, 16)
+    ds_direct.target_names = ["ink"]
+    ds_direct.is_2d = False
+    ds_direct.allow_gap_extension = False
+    ds_direct.ome_zarr_resolution = 0
+    ds_direct.skip_patch_validation = True
+    ds_direct.cache_enabled = False
+    ds_direct.cache_dir = direct_root / ".patches_cache"
+    ds_direct._volumes = [
+        SimpleNamespace(
+            volume_id="scroll9",
+            image_path=direct_zarr,
+            label_paths={},
+            has_labels=True,
+            spatial_shape=(32, 32, 32),
+            label_arrays={"ink": None},
+        )
+    ]
+    ds_direct._patches = []
+    ds_direct._n_labeled_fg = 0
+    ds_direct._n_unlabeled_fg = 0
+    ds_direct._is_packed_mapping = False
+    ds_direct._invalid_packed_mapping_reason = None
+    ds_direct._unsupported_packed_pyramid_reason = None
+    ds_direct._try_load_cache = lambda: None
+    ds_direct._build_patch_index()
+
+    assert ds_direct._is_packed_mapping is False
+    rep_direct = sampler.filter_external_val_overlap(
+        ds_direct, val_ds, [0], [], min_labeled=1, min_unlabeled=0
+    )
+    assert rep_direct.kept_labeled_indices == [0]
+
 
 
 

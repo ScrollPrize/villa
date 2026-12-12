@@ -59,6 +59,10 @@ class SampleInfo:
     has_labels: bool = True
     labeled_ratio: float = 0.0
 
+    def __post_init__(self) -> None:
+        if self.original_shape is None:
+            self.original_shape = self.shape
+
 
 @dataclass
 class LayoutConfig:
@@ -671,16 +675,16 @@ def save_mapping(
 
     for sample in samples:
         pos = sample_to_position(sample.index, layout)
+        orig_shape = sample.original_shape if sample.original_shape is not None else sample.shape
         sample_entry = {
             'index': sample.index,
             'filename': sample.filename,
             'zarr_position': list(pos),
             'sample_shape': list(sample.shape),
+            'original_shape': list(orig_shape),
             'has_labels': sample.has_labels,
             'labeled_ratio': sample.labeled_ratio,
         }
-        if sample.original_shape is not None and tuple(sample.original_shape) != tuple(sample.shape):
-            sample_entry['original_shape'] = list(sample.original_shape)
         if sample.original_coords:
             sample_entry['original_coords'] = sample.original_coords
         if sample.split:
