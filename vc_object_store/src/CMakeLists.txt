@@ -24,6 +24,7 @@ add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geo
     geometry/WindingSlab.cpp
     geometry/WindingMap.cpp
     geometry/FiberCache.cpp
+    geometry/FiberCachePoints.cpp
     Npz.cpp)
 target_include_directories(vc_geometry PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

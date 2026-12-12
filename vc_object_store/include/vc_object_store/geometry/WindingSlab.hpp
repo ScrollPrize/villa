@@ -76,15 +76,22 @@ struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1; 
 // level set, so where the level set has a shape that the grid cannot take without tearing or folding the points
 // are left to the grid's shape, and are on the level set everywhere else. A point where the field has no nodes is not pulled: it goes with
 // the points beside it. `onSheet`, when given, takes which points ended within half a step of the level set.
-// `device` >= 0: that fit runs on the CUDA device.
+// `device` >= 0: that fit runs on the CUDA device. `held` (one per point, nonzero: held): those points stay where they
+// are in `start` (placed ones), with the field or without; the others move around them.
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, std::size_t workers,
                                   const WindingField* field = nullptr, double level = 0, double spacing = 0, double pull = 0,
                                   double bend = 0, double fold = 0, double reach = 0, const WindingSurfaceCells& cells = {},
-                                  std::vector<std::uint8_t>* onSheet = nullptr, int device = -1);
+                                  std::vector<std::uint8_t>* onSheet = nullptr, int device = -1, const std::vector<std::uint8_t>* held = nullptr);
 
 // `start` with `factor` points per cell, on the smooth (Catmull-Rom) surface through its points; its holes are
 // closed and its unplaced points continued first.
 WindingSurface refineWindingSurface(const WindingSurface& start, int factor);
+
+// `surface` with all its points placed: the unplaced ones where the squared second differences along the rows and
+// the columns are least, the placed ones kept (smooth across holes, straight on beyond the edges). Unlike closing and
+// continuing point by point from the points placed before, this stays bounded however wide the gaps are. Throws if no
+// point is placed.
+WindingSurface filledWindingSurface(WindingSurface surface);
 
 // The field of solveWindingField through the same samples and bounds, on the slab over `start`: the target
 // sheet placed roughly, a grid of `slab.cell * slab.refine` spacing whose normals point to rising windings.
@@ -92,5 +99,45 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
                              std::span<const double> boundXyz, std::span<const double> boundLow,
                              std::span<const double> boundHigh, std::span<const double> boundWeight,
                              const WindingSurface& start, const WindingSlabOptions& slab, const WindingFieldOptions& options);
+
+// The band solve (the field on the volume's own grid in a band around one surface carried from coarse to fine): `stages`
+// stages, each with half the cell of the one before down to `field.cell`, of `levels` levels. A stage solves the field
+// over the nodes within `cells` of its cells of the surface (the first stage, with `firstBand` > 0: within that many
+// voxels toward rising windings and `firstBandUnder` toward falling ones), then refines the surface twofold (but after
+// the last) and fits it to the field's level set 0 (evenWindingSurface with `pull`, `bend`, `fold`, `reach` in cells
+// and `surface` cell weights). The field's own terms: `bendChange`, `twist`, `twistFree`, `tolerance`.
+struct WindingBandOptions {
+    int stages = 4, levels = 2;
+    double cells = 4, firstBand = 0, firstBandUnder = 0;
+    double bendChange = 3e-4, twist = .1, twistFree = 0, tolerance = .1;
+    double pull = .3, bend = 1, fold = 10, reach = 1;
+    WindingSurfaceCells surface;
+};
+// What a band stage hands its hooks: its field's cell, the surface's step after the fit, the field, the surface (with
+// `held`: the points the fit keeps) and, after the fit, which points are on the sheet.
+struct WindingBandStage {
+    int stage = 0;
+    double cell = 0, step = 0, solveSeconds = 0, fitSeconds = 0;  // fitSeconds: the refinement and the fit
+    const WindingField* field = nullptr;
+    WindingSurface* surface = nullptr;
+    std::vector<std::uint8_t>* held = nullptr;
+    const std::vector<std::uint8_t>* onSheet = nullptr;
+};
+struct WindingBandHooks {
+    std::function<void(const WindingBandStage&)> refined;    // after the twofold refinement (not after the last stage)
+    std::function<void(const WindingBandStage&)> hold;       // before the fit: may set held points (their place and mark)
+    std::function<void(const WindingBandStage&)> fitted;     // after the fit
+};
+// The surface of the band solve from `start` (grid normals, columns x rows, toward rising windings), its step
+// `step * 2^(stages - 1)`; `first`, when given, is the first stage's start sheet in place of `start`; `initial`, when
+// given, the first stage's field before (WindingFieldOptions::before: it starts as that, and has nodes only where that
+// has). The samples and bounds as solveWindingField's, on the box [low, high]. `field` (if given) receives the last
+// stage's field.
+WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
+                                std::span<const double> boundXyz, std::span<const double> boundLow, std::span<const double> boundHigh,
+                                std::span<const double> boundWeight, std::span<const double> normalXyz, std::span<const double> normal,
+                                std::span<const double> normalWeight, const Point& low, const Point& high, const WindingSurface& start,
+                                const WindingSurface* first, const WindingField* initial, double step, const WindingFieldOptions& fieldOptions,
+                                const WindingBandOptions& band, const WindingBandHooks& hooks = {}, WindingField* field = nullptr);
 
 }

@@ -384,8 +384,11 @@ WindingSurface closed(WindingSurface start)
 }
 
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, size_t workers, const WindingField* field, double level, double spacing, double pull,
-                                  double bend, double fold, double reach, const WindingSurfaceCells& sizes, std::vector<uint8_t>* onSheet, int device)
+                                  double bend, double fold, double reach, const WindingSurfaceCells& sizes, std::vector<uint8_t>* onSheet, int device,
+                                  const std::vector<uint8_t>* held)
 {
+    if (held && held->size() != start.valid.size()) throw std::invalid_argument("an even winding surface's held points are one per point");
+    const auto isHeld = [&](int64_t i) { return held && (*held)[size_t(i)]; };
     if (!(step > 0) || !workers) throw std::invalid_argument("an even winding surface needs a step and workers");
     if (field && (!(spacing > 0) || !(pull > 0) || !(bend >= 0) || !(fold >= 0) || !(reach >= 0) || !(sizes.shape > 0) || !(sizes.soft >= 0) || !(sizes.firm >= 0) || !(sizes.band >= 0))) throw std::invalid_argument("a winding surface fitted to a field needs the spacing and the weights");
     // The sheet between and beyond the start points.
@@ -430,6 +433,7 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
             for (const auto& colour : coloured) each(colour.size(), workers, [&](size_t k) {
                 const int64_t i = colour[k], r0 = i / m, c0 = i % m;
                 moved[i] = 0;
+                if (isHeld(i)) return;
                 const auto here = patch(sheet.data(), rows, m, column[i], row[i]);
                 const double now = around(r0, c0, here.at);
                 // The slope of the energy along the sheet's two directions there, and a step against it in start cells.
@@ -461,7 +465,7 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
         const int64_t half = stride / 2;
         if (!half) break;
         for (int64_t r = 0; r < rows; r += half) for (int64_t c = 0; c < m; c += half) {
-            if (r % stride == 0 && c % stride == 0) continue;
+            if ((r % stride == 0 && c % stride == 0) || isHeld(r*m + c)) continue;
             double sumColumn = 0, sumRow = 0; int near = 0;
             for (const int64_t r1 : {r - r % stride, r - r % stride + (r % stride ? stride : 0)}) for (const int64_t c1 : {c - c % stride, c - c % stride + (c % stride ? stride : 0)}) {
                 sumColumn += column[r1*m + c1]; sumRow += row[r1*m + c1]; ++near;
@@ -482,6 +486,7 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
         winding_field::SurfaceFit fit;
         fit.rows = rows; fit.columns = m; fit.step = step; fit.level = level; fit.spacing = spacing; fit.pull = pull; fit.bend = bend; fit.fold = fold; fit.reach = reach;
         fit.sizeShape = sizes.shape; fit.sizeSoft = sizes.soft; fit.sizeFirm = sizes.firm; fit.sizeBand = sizes.band;
+        fit.held = held ? held->data() : nullptr;
         if (device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
             winding_field::fitSurfaceCuda(nodes, fit, xyz, device);
@@ -503,6 +508,62 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
     }
     for (int64_t i = 0; i < rows * m; ++i) std::copy(at[i].begin(), at[i].end(), out.xyz.begin() + 3*i);
     return out;
+}
+
+WindingSurface filledWindingSurface(WindingSurface s)
+{
+    const int64_t rows = s.rows, m = s.columns, count = rows * m;
+    // Start: each unplaced point at the nearest placed one (along the grid).
+    std::vector<int64_t> from(size_t(count), -1), queue;
+    for (int64_t i = 0; i < count; ++i) if (s.valid[size_t(i)]) { from[size_t(i)] = i; queue.push_back(i); }
+    if (queue.empty()) throw std::invalid_argument("a winding surface to fill has no placed point");
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const int64_t i = queue[head], r = i / m, c = i % m;
+        for (const int64_t j : {c > 0 ? i - 1 : -1, c + 1 < m ? i + 1 : -1, r > 0 ? i - m : -1, r + 1 < rows ? i + m : -1})
+            if (j >= 0 && from[size_t(j)] < 0) { from[size_t(j)] = from[size_t(i)]; queue.push_back(j); }
+    }
+    std::vector<int64_t> open;
+    for (int64_t i = 0; i < count; ++i) if (!s.valid[size_t(i)]) {
+        open.push_back(i);
+        for (int e = 0; e < 3; ++e) s.xyz[size_t(3*i + e)] = s.xyz[size_t(3*from[size_t(i)] + e)];
+    }
+    if (open.empty()) return s;
+    // The typical side of a cell, for the tolerance.
+    std::vector<double> sides;
+    for (int64_t i = 0; i < count && sides.size() < 4096; ++i)
+        if (i % m + 1 < m && s.valid[size_t(i)] && s.valid[size_t(i + 1)]) sides.push_back(norm(minus(node(s.xyz, m, i / m, i % m), node(s.xyz, m, i / m, i % m + 1))));
+    std::nth_element(sides.begin(), sides.begin() + std::ptrdiff_t(sides.size() / 2), sides.end());
+    const double side = sides.empty() ? 1. : std::max(1e-9, sides[sides.size() / 2]);
+    // Gauss-Seidel, over-relaxed, on the least squared second differences: each point to the weighted mean of what the
+    // second differences it is in want of it (the middle of two: their mean, weight 4; the end of two: their straight
+    // continuation, weight 1).
+    const double relax = 1.6;
+    for (int sweep = 0; sweep < 100000; ++sweep) {
+        double most = 0;
+        for (const int64_t i : open) {
+            const int64_t r = i / m, c = i % m;
+            Point total{0, 0, 0};
+            double weight = 0;
+            const auto want = [&](int64_t dr, int64_t dc) {
+                const auto in = [&](int64_t k) { return r + k*dr >= 0 && r + k*dr < rows && c + k*dc >= 0 && c + k*dc < m; };
+                const auto at = [&](int64_t k) { return node(s.xyz, m, r + k*dr, c + k*dc); };
+                if (in(-1) && in(1)) { total = axpy(total, 2., axpy(at(-1), 1., at(1))); weight += 4; }
+                if (in(1) && in(2)) { total = axpy(total, 1., axpy(axpy(Point{0, 0, 0}, 2., at(1)), -1., at(2))); weight += 1; }
+                if (in(-1) && in(-2)) { total = axpy(total, 1., axpy(axpy(Point{0, 0, 0}, 2., at(-1)), -1., at(-2))); weight += 1; }
+            };
+            want(1, 0); want(0, 1);
+            if (!(weight > 0)) continue;
+            for (int e = 0; e < 3; ++e) {
+                double& x = s.xyz[size_t(3*i + e)];
+                const double to = x + relax * (total[size_t(e)] / weight - x);
+                most = std::max(most, std::abs(to - x));
+                x = to;
+            }
+        }
+        if (most < 1e-4 * side) break;
+    }
+    std::fill(s.valid.begin(), s.valid.end(), uint8_t(1));
+    return s;
 }
 
 WindingSurface refineWindingSurface(const WindingSurface& start, int factor)
@@ -624,6 +685,53 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     out.field = solveWindingField(slabXyz, slabValue, slabWeight, slabBoundXyz, slabLow, slabHigh, slabBoundWeight, normalXyz, normal, normalWeight,
                                   Point{0, 0, lowest - reach}, Point{double(out.columns - 1) * slab.cell, double(out.rows - 1) * slab.cell, highest + reach}, columned);
     return out;
+}
+
+WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
+                                std::span<const double> boundXyz, std::span<const double> boundLow, std::span<const double> boundHigh,
+                                std::span<const double> boundWeight, std::span<const double> normalXyz, std::span<const double> normal,
+                                std::span<const double> normalWeight, const Point& low, const Point& high, const WindingSurface& start,
+                                const WindingSurface* first, const WindingField* initial, double step, const WindingFieldOptions& fieldOptions,
+                                const WindingBandOptions& band, const WindingBandHooks& hooks, WindingField* fieldOut)
+{
+    if (band.stages < 1) throw std::invalid_argument("a winding band needs at least one stage");
+    WindingSurface reference = start;
+    WindingField field;
+    std::vector<uint8_t> onSheet, held;
+    const size_t workers = std::max<size_t>(1, fieldOptions.workers);
+    for (int stage = band.stages - 1; stage >= 0; --stage) {
+        const bool firstStage = stage == band.stages - 1;
+        auto options = fieldOptions;
+        options.cell = fieldOptions.cell * double(1 << stage);
+        options.levels = band.levels;
+        options.bendChange = band.bendChange;
+        options.twist = band.twist;
+        options.twistFree = band.twistFree;
+        options.tolerance = band.tolerance;
+        options.start = firstStage && first ? first : &reference;
+        if (firstStage && band.firstBand > 0) { options.band = band.firstBand; options.bandUnder = band.firstBandUnder; }
+        else options.bandCells = band.cells;
+        const auto solveStarted = std::chrono::steady_clock::now();
+        const auto before = std::move(field);
+        options.before = firstStage ? initial : &before;
+        field = solveWindingField(xyz, value, weight, boundXyz, boundLow, boundHigh, boundWeight, normalXyz, normal, normalWeight, low, high, options);
+        WindingBandStage info;
+        info.stage = stage; info.cell = options.cell; info.field = &field; info.surface = &reference; info.held = &held;
+        info.solveSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - solveStarted).count();
+        info.step = step * double(1 << std::max(stage - 1, 0));
+        const auto fitStarted = std::chrono::steady_clock::now();
+        if (stage > 0) { reference = refineWindingSurface(reference, 2); if (hooks.refined) hooks.refined(info); }
+        held.assign(reference.valid.size(), 0);
+        if (hooks.hold) hooks.hold(info);
+        const bool holding = std::any_of(held.begin(), held.end(), [](uint8_t h) { return h != 0; });
+        reference = evenWindingSurface(reference, info.step, workers, &field, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,
+                                       band.surface, &onSheet, fieldOptions.device, holding ? &held : nullptr);
+        info.onSheet = &onSheet;
+        info.fitSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fitStarted).count();
+        if (hooks.fitted) hooks.fitted(info);
+    }
+    if (fieldOut) *fieldOut = std::move(field);
+    return reference;
 }
 
 }

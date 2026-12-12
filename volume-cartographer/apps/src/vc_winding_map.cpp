@@ -22,6 +22,7 @@
 
 #include <vc_object_store/ParallelFor.hpp>
 #include <vc_object_store/geometry/FiberCache.hpp>
+#include <vc_object_store/geometry/FiberCachePoints.hpp>
 #include <vc_object_store/geometry/WindingMap.hpp>
 #include <vc_object_store/objects/UmbilicusFile.hpp>
 
@@ -56,72 +57,19 @@ using vc::geometry::FiberCacheView;
 using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
 
-// A cache point as the map takes it: where it is (a V point lifted onto its H layer), its winding and winding phase.
-struct MapPoint { Point x; double winding, phase; };
 // The points kept: inside the box.
-struct Box {
-    Point low{-1e300, -1e300, -1e300}, high{1e300, 1e300, 1e300};
-    bool has(const Point& p) const { for (int a = 0; a < 3; ++a) if (p[a] < low[a] || p[a] > high[a]) return false; return true; }
-};
-std::optional<MapPoint> mapPoint(const FiberCacheView& v, const vc::geometry::WindingSeam& seam, const vc::geometry::FiberCacheBlock& block,
-                                 bool vertical, int64_t i)
-{
-    float p[3];
-    FiberCacheView::position(block, vertical ? v.vXyz : v.hXyz, i, p);
-    MapPoint out{{p[0], p[1], p[2]}, double((vertical ? v.vWinding : v.hWinding)[i]), 0.};
-    out.phase = seam.windingPhase(out.x);
-    if (!vertical) return out;
-    if (v.vLift[i] == vc::geometry::kFiberCacheNoLift) return std::nullopt;
-    float n[3];
-    FiberCacheView::normal(v.vNormal, i, n);
-    const double lift = double(v.vLift[i]) * v.liftUnit;
-    for (int a = 0; a < 3; ++a) out.x[std::size_t(a)] += lift * n[a];
-    // The winding stays that of the unlifted point: a lift across the seam changes the phase by about a turn.
-    const double lifted = seam.windingPhase(out.x);
-    out.winding -= std::round(lifted - out.phase);
-    out.phase = lifted;
-    return out;
-}
+struct Box { Point low{-1e300, -1e300, -1e300}, high{1e300, 1e300, 1e300}; };
 
-// The points of the fit, selected once: the cache points as the map takes them (mapPoint) inside the box, of those the
-// ones windingMapPoints keeps (away from the umbilicus). The solve and every residual, statistic, sample and slice use
-// these and no others. In cache order: H points by block, then V points by block.
-struct Points {
-    std::vector<double> xyz, winding, phase;  // as the map takes them (V lifted)
-    std::vector<int64_t> fiber;
-    std::vector<Point> traced;                // where traced (V not lifted)
-    std::vector<uint8_t> vertical;
-    std::size_t size() const { return winding.size(); }
-    Point at(std::size_t i) const { return {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]}; }
+// The points of the fit, selected once: the cache points as the map takes them (FiberCachePoints.hpp, V points without
+// a lift left out) inside the box, of those the ones windingMapPoints keeps (away from the umbilicus). The solve and
+// every residual, statistic, sample and slice use these and no others.
+struct Points : vc::geometry::FiberCachePoints {
     double residual(const WindingMap& map, std::size_t i) const { return map.residual(at(i), winding[i], phase[i]); }
 };
 Points selectPoints(const FiberCacheView& v, const vc::geometry::WindingSeam& seam, const Box& box, const vc::geometry::WindingMapOptions& o)
 {
-    Points all;
-    for (int vertical = 0; vertical < 2; ++vertical)
-        for (int64_t b = 0; b < v.blockCount; ++b) {
-            const auto& block = v.blocks[b];
-            const int64_t first = vertical ? block.vFirst : block.hFirst, count = vertical ? block.vCount : block.hCount;
-            for (int64_t i = first; i < first + count; ++i) {
-                const auto point = mapPoint(v, seam, block, vertical, i);
-                if (!point || !box.has(point->x)) continue;
-                all.xyz.insert(all.xyz.end(), point->x.begin(), point->x.end());
-                all.winding.push_back(point->winding);
-                all.phase.push_back(point->phase);
-                all.fiber.push_back((vertical ? v.vFiber : v.hFiber)[i]);
-                float p[3];
-                FiberCacheView::position(block, vertical ? v.vXyz : v.hXyz, i, p);
-                all.traced.push_back({p[0], p[1], p[2]});
-                all.vertical.push_back(uint8_t(vertical));
-            }
-        }
-    Points out;
-    for (const auto i : vc::geometry::windingMapPoints(all.xyz, seam, o)) {
-        out.xyz.insert(out.xyz.end(), all.xyz.begin() + std::ptrdiff_t(3 * i), all.xyz.begin() + std::ptrdiff_t(3 * i + 3));
-        out.winding.push_back(all.winding[i]); out.phase.push_back(all.phase[i]); out.fiber.push_back(all.fiber[i]);
-        out.traced.push_back(all.traced[i]); out.vertical.push_back(all.vertical[i]);
-    }
-    return out;
+    const auto all = vc::geometry::fiberCachePoints(v, seam, box.low, box.high, false, o.workers);
+    return {all.select(vc::geometry::windingMapPoints(all.xyz, seam, o))};
 }
 
 // |residual| of the points (as solved) whose fiber weight is at least 1/2: count, median, p90, p99, max, fraction within
@@ -732,9 +680,7 @@ int run(const Json& cfg)
     };
 
     const auto host = vc::geometry::readFiberCache(cachePath, o.workers);
-    const auto key = Json::parse(host.info.key), provenance = Json::parse(host.info.provenance);
-    const auto umbilicus = vc::objects::readUmbilicusFile(key.at("umbilicus").at("path").get<std::string>());
-    const vc::geometry::WindingSeam seam(umbilicus.points, vc::geometry::kFiberCacheSeamAngle, provenance.at("handedness").get<int>());
+    const auto seam = vc::objects::fiberCacheSeam(host.info);
     const auto v = host.view();
     o.progress("cache loaded");
 

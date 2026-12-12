@@ -68,7 +68,93 @@ Json percentiles(std::vector<double> v)
     return {{"p50", at(.5)}, {"p90", at(.9)}, {"p99", at(.99)}, {"max", v.back()}};
 }
 
+// The points of each fiber: fibers numbered in order of first appearance.
+struct FiberGroups {
+    std::vector<std::size_t> fiberOf;
+    std::vector<std::vector<std::size_t>> members;
+    FiberGroups() = default;
+    explicit FiberGroups(std::span<const int64_t> fiber)
+    {
+        std::unordered_map<int64_t, std::size_t> index;
+        fiberOf.resize(fiber.size());
+        for (std::size_t p = 0; p < fiber.size(); ++p) {
+            fiberOf[p] = index.try_emplace(fiber[p], index.size()).first->second;
+            if (fiberOf[p] == members.size()) members.emplace_back();
+            members[fiberOf[p]].push_back(p);
+        }
+    }
+};
+// How far each fiber contradicts the map (WindingMapOptions::fiberFrom): the largest |rolling mean| of its points'
+// signed residuals (NaN: no residual, left out), the rolling mean at a point over the points of its fiber within
+// `window` voxels; sigma = 1.4826 x the median over the fibers with residuals.
+struct FiberContradiction {
+    std::vector<double> away;
+    double sigma = 0.;
+    double weight(std::size_t f, double width) const { const double z = away[f] / (width * sigma); return 1. / (1. + z * z); }
+};
+FiberContradiction fiberContradiction(const FiberGroups& groups, std::span<const double> xyz, std::span<const double> residual, double window, std::size_t workers)
+{
+    FiberContradiction out;
+    out.away.assign(groups.members.size(), NAN);
+    objects::parallelFor(groups.members.size(), workers, [&](std::size_t f) {
+        const auto& m = groups.members[f];
+        double most = NAN;
+        for (const auto r : m) {
+            if (std::isnan(residual[r])) continue;
+            double sum = 0.;
+            int64_t n = 0;
+            for (const auto k : m) {
+                if (std::isnan(residual[k])) continue;
+                double d = 0.;
+                for (int a = 0; a < 3; ++a) d += (xyz[3 * r + a] - xyz[3 * k + a]) * (xyz[3 * r + a] - xyz[3 * k + a]);
+                if (d <= window * window) { sum += residual[k]; ++n; }
+            }
+            const double rolling = std::abs(sum / double(n));
+            if (!(most >= rolling)) most = rolling;
+        }
+        out.away[f] = most;
+    });
+    std::vector<double> spread;
+    for (const double a : out.away) if (!std::isnan(a)) spread.push_back(a);
+    double median = 0.;
+    if (!spread.empty()) {
+        const auto mid = spread.begin() + std::ptrdiff_t(spread.size() / 2);
+        std::nth_element(spread.begin(), mid, spread.end());
+        median = *mid;
+    }
+    out.sigma = std::max(1e-6, 1.4826 * median);
+    return out;
+}
+
 }  // namespace
+
+std::vector<double> windingMapFiberWeights(const WindingMap& map, std::span<const double> xyz, std::span<const double> winding,
+                                           std::span<const double> phase, std::span<const int64_t> fiber, const WindingMapOptions& o, Json* report)
+{
+    const std::size_t count = winding.size();
+    if (xyz.size() != 3 * count || phase.size() != count || fiber.size() != count) throw std::invalid_argument("winding map fiber weights: point columns differ in length");
+    const std::size_t workers = std::max<std::size_t>(1, o.workers);
+    std::vector<double> residual(count);
+    objects::parallelFor(count, workers, [&](std::size_t i) {
+        residual[i] = map.residual({xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]}, winding[i], phase[i]);
+    });
+    const FiberGroups groups(fiber);
+    const auto contradiction = fiberContradiction(groups, xyz, residual, o.fiberWindow, workers);
+    std::vector<double> fiberWeight(groups.members.size()), weight(count);
+    std::size_t below = 0, belowTenth = 0, lowPoints = 0;
+    for (std::size_t f = 0; f < fiberWeight.size(); ++f) {
+        fiberWeight[f] = std::isnan(contradiction.away[f]) ? 1. : contradiction.weight(f, o.fiberWidth);
+        below += fiberWeight[f] < .5; belowTenth += fiberWeight[f] < .1;
+        if (fiberWeight[f] < .5) lowPoints += groups.members[f].size();
+    }
+    for (std::size_t i = 0; i < count; ++i) weight[i] = fiberWeight[groups.fiberOf[i]];
+    if (report) {
+        const double fibers = double(std::max<std::size_t>(1, fiberWeight.size()));
+        *report = {{"sigma_windings", contradiction.sigma}, {"fibers", fiberWeight.size()}, {"fibers_below_half", double(below) / fibers},
+                   {"fibers_below_tenth", double(belowTenth) / fibers}, {"points_below_half", double(lowPoints) / double(std::max<std::size_t>(1, count))}};
+    }
+    return weight;
+}
 
 void WindingMap::index()
 {
@@ -230,28 +316,59 @@ std::vector<std::pair<Point, double>> WindingMap::leastBoundCells(std::size_t co
     return out;
 }
 
+double WindingMap::spiralArc(double coil) const
+{
+    // r = pitch u, angle 2 pi u: ds = pitch sqrt(1 + (2 pi u)^2) du.
+    const double x = 6.283185307179586 * coil;
+    return pitch / 6.283185307179586 * .5 * (x * std::sqrt(1. + x * x) + std::asinh(x));
+}
+
+double WindingMap::spiralCoil(double arc) const
+{
+    double u = std::sqrt(std::max(0., arc) / (3.141592653589793 * pitch));
+    for (int iteration = 0; iteration < 50; ++iteration) {
+        const double step = (spiralArc(u) - arc) / (pitch * std::sqrt(1. + std::pow(6.283185307179586 * u, 2)));
+        u -= step;
+        if (std::abs(step) < 1e-12 * std::max(1., u)) break;
+    }
+    return u;
+}
+
 WindingMap::SheetGrid WindingMap::sheet(double sheet, double spacing, std::size_t workers, double heightLow, double heightHigh) const
 {
-    SheetGrid grid;
+    const double length = spiralArc(sheet + 1.) - spiralArc(sheet);
+    const int64_t columns = std::max<int64_t>(16, int64_t(std::ceil(length / spacing))) + 1;
+    std::vector<double> coils(static_cast<std::size_t>(columns));
+    for (int64_t c = 0; c < columns; ++c) coils[std::size_t(c)] = c ? spiralCoil(spiralArc(sheet) + double(c) * length / double(columns - 1)) : sheet;
     const auto [lowest, highest] = std::minmax_element(values[2].begin(), values[2].end());
-    const double lowValue = std::isnan(heightLow) ? *lowest : heightLow, highValue = std::isnan(heightHigh) ? *highest : heightHigh;
-    const double* low = &lowValue;
-    const double* high = &highValue;
-    grid.rows = int64_t(std::ceil((*high - *low) / spacing)) + 1;
-    grid.columns = std::max<int64_t>(16, int64_t(std::ceil(6.283185307179586 * pitch * (sheet + .5) / spacing))) + 1;
+    const double low = std::isnan(heightLow) ? *lowest : heightLow, high = std::isnan(heightHigh) ? *highest : heightHigh;
+    std::vector<double> heights(std::size_t(std::ceil((high - low) / spacing - 1e-9)) + 1);
+    for (std::size_t r = 0; r < heights.size(); ++r) heights[r] = low + double(r) * spacing;
+    return spiral(coils, heights, workers);
+}
+
+WindingMap::SheetGrid WindingMap::spiral(const std::vector<double>& coils, const std::vector<double>& heights, std::size_t workers) const
+{
+    SheetGrid grid;
+    grid.rows = int64_t(heights.size());
+    grid.columns = int64_t(coils.size());
+    grid.coils = coils;
     grid.vertices.assign(std::size_t(grid.rows * grid.columns), Point{NAN, NAN, NAN});
     objects::parallelFor(std::size_t(grid.rows), std::max<std::size_t>(1, workers), [&](std::size_t row) {
-        const double z = *low + double(row) * (*high - *low) / double(std::max<int64_t>(1, grid.rows - 1));
+        const double z = heights[row];
+        // Each point from the last one found along the row; where that fails, from the nearest node (a scan of all
+        // of them: at most every 16 columns, every 4 before the row's first point, so rows beyond the map stay cheap).
         Point x;
-        bool guessed = false;
+        bool found = false;
+        int64_t scanned = -16;
         for (int64_t column = 0; column < grid.columns; ++column) {
-            const double t = double(column) / double(grid.columns - 1), turn = handedness > 0 ? t : 1. - t;
-            const double angle = seamAngle + 6.283185307179586 * turn, r = pitch * (sheet + t);
+            const double coil = grid.coils[std::size_t(column)], t = coil - std::floor(coil), turn = handedness > 0 ? t : 1. - t;
+            const double angle = seamAngle + 6.283185307179586 * turn, r = pitch * coil;
             const Point q{r * std::cos(angle), r * std::sin(angle), z};
             Point at = x;
-            guessed = guessed && volume(q, at, true);
-            if (!guessed) { at = x; guessed = volume(q, at, false); }
-            if (guessed) { x = at; if (!hollow(at, q)) grid.vertices[row * std::size_t(grid.columns) + std::size_t(column)] = at; }
+            bool placed = found && volume(q, at, true);
+            if (!placed && column - scanned >= (found ? 16 : 4)) { scanned = column; at = x; placed = volume(q, at, false); }
+            if (placed) { x = at; found = true; if (!hollow(at, q)) grid.vertices[row * std::size_t(grid.columns) + std::size_t(column)] = at; }
         }
     });
     return grid;
@@ -422,29 +539,13 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
     // The levels' lattices nest: one origin, each cell half the one before.
     for (std::size_t level = 1; level < o.cells.size(); ++level)
         if (o.cells[level - 1] != 2. * o.cells[level]) throw std::invalid_argument("winding map: each level's cell must be half the one before");
-    // The fibers (fiberFrom): per kept point its fiber, per fiber its weight; per kept point the kept points of its
-    // fiber within fiberWindow (itself included), packed.
-    std::vector<std::size_t> fiberOf, windowStart, window;
+    // The fibers (fiberFrom): per point its fiber, per fiber its weight (all kept: kept[r] == r).
+    FiberGroups groups;
     std::vector<double> fiberWeight;
     if (o.fiberFrom > 0.) {
-        std::unordered_map<int64_t, std::size_t> index;
-        fiberOf.resize(kept.size());
-        for (std::size_t r = 0; r < kept.size(); ++r) fiberOf[r] = index.try_emplace(fiber[kept[r]], index.size()).first->second;
-        const std::size_t fibers = index.size();
-        fiberWeight.assign(fibers, 1.);
-        out["fibers"] = fibers;
-        std::vector<std::vector<std::size_t>> members(fibers);
-        for (std::size_t r = 0; r < kept.size(); ++r) members[fiberOf[r]].push_back(r);
-        std::vector<std::vector<std::size_t>> near(kept.size());
-        objects::parallelFor(kept.size(), workers, [&](std::size_t r) {
-            for (const auto m : members[fiberOf[r]]) {
-                double d = 0.;
-                for (int a = 0; a < 3; ++a) d += std::pow(xyz[3 * kept[r] + a] - xyz[3 * kept[m] + a], 2);
-                if (d <= o.fiberWindow * o.fiberWindow) near[r].push_back(m);
-            }
-        });
-        windowStart.assign(1, 0);
-        for (const auto& n : near) { window.insert(window.end(), n.begin(), n.end()); windowStart.push_back(window.size()); }
+        groups = FiberGroups(fiber);
+        fiberWeight.assign(groups.members.size(), 1.);
+        out["fibers"] = groups.members.size();
     }
     std::vector<int64_t> previousKeys;
     std::array<int64_t, 3> previousShape{};
@@ -537,8 +638,8 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
                         nodeOn[std::size_t(((k + (corner >> 2 & 1)) * next.shape[1] + j + (corner >> 1 & 1)) * next.shape[0] + i + (corner & 1))] = 1;
                 }
         // The nodes: the corners of those cells.
-        std::vector<winding_field::Index> placed;
-        for (std::size_t n = 0; n < nodeOn.size(); ++n) if (nodeOn[n]) placed.push_back(winding_field::Index(n));
+        std::vector<winding_field::Place> placed;
+        for (std::size_t n = 0; n < nodeOn.size(); ++n) if (nodeOn[n]) placed.push_back(winding_field::Place(n));
         const int64_t nodes = int64_t(placed.size()), slots = nodes + 1;
         {
             const int64_t box[3] = {next.shape[0], next.shape[1], next.shape[2]};
@@ -656,37 +757,23 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
         if (o.fiberFrom > 0. && cell <= o.fiberFrom)
             solve.reweigh = [&](const std::vector<double>& residual, std::vector<double>& factor) {
                 const std::size_t fibers = fiberWeight.size(), rows = residual.size();
-                std::vector<double> number(fibers, 0.), away(fibers, 0.), pointResidual(rows);
+                std::vector<double> number(fibers, 0.), pointResidual(count, NAN);
                 for (std::size_t row = 0; row < rows; ++row) {
-                    number[fiberOf[rowPoint[row]]] += 1.;
+                    number[groups.fiberOf[rowPoint[row]]] += 1.;
                     pointResidual[rowPoint[row]] = residual[row];
                 }
-                const auto median = [](std::vector<double>& v) {
-                    if (v.empty()) return 0.;
-                    const auto mid = v.begin() + std::ptrdiff_t(v.size() / 2);
-                    std::nth_element(v.begin(), mid, v.end());
-                    return *mid;
-                };
-                for (std::size_t r = 0; r < rows; ++r) {
-                    double rolling = 0.;
-                    for (std::size_t k = windowStart[r]; k < windowStart[r + 1]; ++k) rolling += pointResidual[window[k]];
-                    rolling /= double(windowStart[r + 1] - windowStart[r]);
-                    away[fiberOf[r]] = std::max(away[fiberOf[r]], std::abs(rolling));
-                }
-                std::vector<double> spread;
-                for (std::size_t f = 0; f < fibers; ++f) if (number[f] > 0.) spread.push_back(away[f]);
-                const double sigma = std::max(1e-6, 1.4826 * median(spread));
+                const auto contradiction = fiberContradiction(groups, xyz, pointResidual, o.fiberWindow, workers);
+                const double sigma = contradiction.sigma;
                 std::size_t below = 0, belowTenth = 0;
                 double lowPoints = 0.;
                 for (std::size_t f = 0; f < fibers; ++f) {
                     if (!(number[f] > 0.)) continue;
-                    const double z = away[f] / (o.fiberWidth * sigma);
-                    fiberWeight[f] = .5 * (fiberWeight[f] + 1. / (1. + z * z));
+                    fiberWeight[f] = .5 * (fiberWeight[f] + contradiction.weight(f, o.fiberWidth));
                     below += fiberWeight[f] < .5; belowTenth += fiberWeight[f] < .1;
                     if (fiberWeight[f] < .5) lowPoints += number[f];
                 }
                 factor.resize(rows);
-                for (std::size_t row = 0; row < rows; ++row) factor[row] = fiberWeight[fiberOf[rowPoint[row]]];
+                for (std::size_t row = 0; row < rows; ++row) factor[row] = fiberWeight[groups.fiberOf[rowPoint[row]]];
                 weighed = {{"sigma_windings", sigma}, {"fibers_below_half", below}, {"fibers_below_tenth", belowTenth},
                            {"points_below_half", lowPoints / double(rows)}};
                 tell("winding map " + std::to_string(int64_t(cell)) + "-voxel level, fiber weights: sigma " + std::to_string(sigma) + " windings; " +
@@ -725,7 +812,7 @@ WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> 
             std::vector<double> pointWeight;
             if (o.fiberFrom > 0. && cell <= o.fiberFrom) {
                 pointWeight.assign(count, 1.);
-                for (std::size_t r = 0; r < kept.size(); ++r) pointWeight[kept[r]] = fiberWeight[fiberOf[r]];
+                for (std::size_t r = 0; r < kept.size(); ++r) pointWeight[kept[r]] = fiberWeight[groups.fiberOf[r]];
             }
             o.levelDone(map, cell, pointWeight);
         }

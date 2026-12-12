@@ -74,7 +74,7 @@ template<class T> struct Blocked {
 // The nodes of the grid within `far` of one of `points`, in order, each with the nearest point (its index in
 // `nearest`) and its distance to it (`away`). Carried from node to node from the cells the points lie in, the
 // nearer nodes first, so that a node passes on the point it keeps.
-struct Closest { std::vector<winding_field::Index> nodes; std::vector<double> away; std::vector<int32_t> nearest; };
+struct Closest { std::vector<winding_field::Place> nodes; std::vector<double> away; std::vector<int32_t> nearest; };
 Closest closestPoints(const Grid& grid, const std::vector<double>& points, double far)
 {
     struct Best { double away; int32_t nearest; };
@@ -196,7 +196,7 @@ Closest nearPoints(const Grid& grid, const std::vector<double>& points, double f
                         if (d < least) { least = d; nearest = e; }
                     }
                     if (nearest < 0) continue;
-                    part.nodes.push_back(winding_field::Index((k * grid.shape[1] + j) * grid.shape[0] + i));
+                    part.nodes.push_back((k * grid.shape[1] + j) * grid.shape[0] + i);
                     part.away.push_back(std::sqrt(least)); part.nearest.push_back(nearest);
                 }
             }
@@ -490,12 +490,11 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 grid.origin[a] = from - 2*cell;
                 grid.shape[a] = int64_t(std::ceil((to - from) / cell)) + 6;
             }
-            if (grid.nodes() > std::numeric_limits<winding_field::Index>::max()) throw std::invalid_argument("the winding field box has too many nodes");
             const auto offsets = cornerOffsets(grid);
             const auto stride = grid.stride();
             // The nodes the level may have and which of them it has. Without a
             // band: those near a sample. With one: those within its width of the start sheet.
-            std::vector<winding_field::Index> near;
+            std::vector<winding_field::Place> near;
             std::vector<uint8_t> active;
             std::vector<double> away; std::vector<int32_t> nearest;  // of them: the nearest point of the start sheet
             if (!banded) {
@@ -523,7 +522,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                     for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
                 }
                 dilate(mask, grid, reach, radius, inner);
-                for (size_t m = 0; m < mask.size(); ++m) if (mask[m]) near.push_back(winding_field::Index(m));
+                for (size_t m = 0; m < mask.size(); ++m) if (mask[m]) near.push_back(winding_field::Place(m));
                 if (!index && options.start) {
                     const auto closest = closestPoints(grid, sheetPoints, std::numeric_limits<double>::infinity());
                     winding_field::PlacedNodes where;
@@ -654,7 +653,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             if (graded) in.lattice.flat = options.grade.step / options.cell;
             std::vector<size_t> from;  // which of `near` each node is
             {
-                std::vector<winding_field::Index> nodes;
+                std::vector<winding_field::Place> nodes;
                 for (size_t c = 0; c < near.size(); ++c) if (active[c]) { nodes.push_back(near[c]); from.push_back(c); }
                 in.place(in.lattice.shape, nodes);
             }
@@ -711,9 +710,10 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                     row(base, coefficient, options.normalWeight * normalWeight[i], 0., 0.);
                 }
             }
+            // (Only a level without a start sheet or a field before starts from it.)
             Point mean{in.direction[0], in.direction[1], in.direction[2]};
-            if (!normalize(mean)) throw std::invalid_argument("the winding field normals have no common direction");
-            in.direction = mean;
+            if (normalize(mean)) in.direction = mean;
+            else if (!options.start && !options.before) throw std::invalid_argument("the winding field normals have no common direction");
             // The rows by cell, and the cells transposed: grouped by node so that every node is written by one thread.
             std::vector<winding_field::Index> order(rowBase.size());
             std::iota(order.begin(), order.end(), winding_field::Index(0));

@@ -69,8 +69,14 @@ struct WindingMap {
     // [heightLow, heightHigh] when given), columns
     // along the turn from the seam (seam to seam, at least 16 per turn), about `spacing` voxels apart in canonical space; NaN where the
     // map has no point or is hollow. Vertex (row, column) at row * columns + column.
-    struct SheetGrid { int64_t rows = 0, columns = 0; std::vector<Point> vertices; };
+    struct SheetGrid { int64_t rows = 0, columns = 0; std::vector<Point> vertices; std::vector<double> coils; };
     SheetGrid sheet(double sheet, double spacing, std::size_t workers, double heightLow = NAN, double heightHigh = NAN) const;
+    // The spiral itself: a column at each of `coils` (from the inside out), a row at each canonical height of `heights`;
+    // `coils` holds them. NaN as in sheet.
+    SheetGrid spiral(const std::vector<double>& coils, const std::vector<double>& heights, std::size_t workers) const;
+    // The canonical arc length along the spiral from coil 0 to `coil`, voxels, and its inverse.
+    double spiralArc(double coil) const;
+    double spiralCoil(double arc) const;
     // The `count` cells whose bound on the Jacobian's determinant (the least Bernstein coefficient) is least: each
     // cell's centre and bound, least first.
     std::vector<std::pair<Point, double>> leastBoundCells(std::size_t count, std::size_t workers) const;
@@ -148,5 +154,12 @@ std::vector<std::size_t> windingMapPoints(std::span<const double> xyz, const Win
 // receives the start (pitch, offset) and per level its size, rounds, least determinant, the points' residuals and timings.
 WindingMap solveWindingMap(std::span<const double> xyz, std::span<const double> winding, std::span<const double> phase,
                            std::span<const int64_t> fiber, const WindingSeam& seam, const WindingMapOptions& options, nlohmann::json* report = nullptr);
+
+// Per point (as solveWindingMap takes them) its fiber's weight against `map`, where the fit's fiber weighting
+// (fiberWidth, fiberWindow) settles for these points: 1 / (1 + (d / (fiberWidth sigma))^2), sigma from these points.
+// `report`: sigma and the shares of fibers below 1/2 and 1/10, and of points below 1/2.
+std::vector<double> windingMapFiberWeights(const WindingMap& map, std::span<const double> xyz, std::span<const double> winding,
+                                           std::span<const double> phase, std::span<const int64_t> fiber, const WindingMapOptions& options,
+                                           nlohmann::json* report = nullptr);
 
 }  // namespace vc::geometry

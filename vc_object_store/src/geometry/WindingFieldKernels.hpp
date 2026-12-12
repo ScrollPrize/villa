@@ -58,6 +58,8 @@ struct Lattice {
 // a side: `block` has the number of each block with a node (else -1), `slot` the node at each of the 512 places of
 // such a block (else `none`).
 constexpr int spotBits = 21, blockNodes = 512;
+// A place of a box as (k * shape[1] + j) * shape[0] + i: boxes may have more places than nodes can be counted.
+using Place = int64_t;
 struct Places {
     int64_t shape[3], blocks[3];
     const uint64_t* spot; const Index* block; const Index* slot; Index none;
@@ -172,7 +174,8 @@ struct PlacedNodes {
     // A node's place of the box as that number.
     int64_t dense(int64_t n) const { int64_t ijk[3]; places().where(n, ijk); return (ijk[2] * shape[1] + ijk[1]) * shape[0] + ijk[0]; }
     // Sets the nodes: those at the places `dense` of the box of `shape` places, in that order.
-    void place(const int64_t* box, const std::vector<Index>& dense) {
+    void place(const int64_t* box, const std::vector<Place>& dense) {
+        if (dense.size() >= size_t(std::numeric_limits<Index>::max())) throw std::invalid_argument("the winding field has too many nodes");
         nodes = int64_t(dense.size());
         for (int a = 0; a < 3; ++a) {
             shape[a] = box[a];
@@ -1002,8 +1005,36 @@ struct Guide {
             const double score = !both ? fabs(after + before) : after * before > 0 ? fmin(fabs(after), fabs(before)) : 0.;
             if (score > rise) { rise = score; best = 2*a + (after + before > 0 ? 1 : 0); }
         }
+        // A node that rises along no axis (strongly curved sheets on a coarse grid) has no guide: no barrier there.
+        const bool stuck = best >= 0 && !(rise > 0);
+        if (stuck) best = -1;
         up[n] = best; margin[n] = best < 0 ? 0. : fmin(least, .5 * rise);
-        return best >= 0 && !(rise > 0) ? 1. : 0.;
+        return stuck ? 1. : 0.;
+    }
+};
+// A node that rises along no axis at the start (a pocket or saddle of the start, as a coarse field on strongly curved
+// sheets has): set to the mean of its two neighbours along the axis they differ most along, so that it rises there.
+// `out`: the node's value, changed or not; returns whether it changed.
+struct Unstick {
+    Net near; const double* x; int only; double* out;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        out[n] = x[n];
+        double rise = -1, widest = 0, middle = 0;
+        bool any = false;
+        for (int a = 0; a < 3; ++a) {
+            if (only >= 0 && a != only) continue;
+            const Index below = near.at(n, 2*a), above = near.at(n, 2*a + 1);
+            if (below < 0 && above < 0) continue;
+            any = true;
+            const double after = above >= 0 ? x[above] - x[n] : 0., before = below >= 0 ? x[n] - x[below] : 0.;
+            const bool both = below >= 0 && above >= 0;
+            const double score = !both ? fabs(after + before) : after * before > 0 ? fmin(fabs(after), fabs(before)) : 0.;
+            if (score > rise) rise = score;
+            if (both && fabs(x[above] - x[below]) > widest) { widest = fabs(x[above] - x[below]); middle = .5 * (x[above] + x[below]); }
+        }
+        if (!any || rise > 0 || !(widest > 0)) return 0.;
+        out[n] = middle;
+        return 1.;
     }
 };
 struct Narrow {
@@ -1756,39 +1787,22 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             backend.each(actives, all(Shift{x.data(), backend.sum(rows, RowLift{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(),
                                                                                   rowWeight.data(), rowLow.data(), rowHigh.data()}) / share}));
         }
+        // Nodes that rise along no axis at the start made to rise along one (a few passes: a change may stick a neighbour).
+        {
+            auto fixed = backend.template array<double>(slots);
+            for (int pass = 0; pass < 8; ++pass) {
+                if (!(backend.sum(actives, all(Unstick{near, x.data(), options.rising, fixed.data()})) > 0)) break;
+                backend.each(actives, all(Copy{fixed.data(), x.data()}));
+            }
+        }
         // The guide and margin of every node, from the start.
         LevelOutcome outcome;
         rung.up = backend.template array<Index>(slots);
         auto margin = backend.template array<double>(slots);
         const double stuck = backend.sum(actives, all(Guide{near, x.data(), options.least * cell * flat, rung.up.data(), margin.data(), options.rising}));
-        if (stuck > 0) {
-            // Where: the first of them, with its neighbours along Z, X and Y (value, or "-" without a field).
-            std::vector<double> start;
-            backend.download(x, start);
-            const Places places = in.places();
-            const Net host{places, nullptr};
-            std::string where;
-            for (int64_t n = 0; n < actives && where.empty(); ++n) {
-                bool rises = false;
-                for (const int a : {2, 0, 1}) {
-                    const Index below = host.along(n, a, -1), above = host.along(n, a, 1);
-                    const bool low = host.has(below), high = host.has(above);
-                    const double after = high ? start[size_t(above)] - start[size_t(n)] : 0., before = low ? start[size_t(n)] - start[size_t(below)] : 0.;
-                    rises = rises || (low && high ? after * before > 0 : std::fabs(after + before) > 0);
-                }
-                if (rises) continue;
-                int64_t ijk[3];
-                places.where(n, ijk);
-                where = "; first at node " + std::to_string(ijk[0]) + " " + std::to_string(ijk[1]) + " " + std::to_string(ijk[2]) +
-                        " (height " + std::to_string(in.lattice.height(ijk[2])) + "), value " + std::to_string(start[size_t(n)]) + ", neighbours";
-                for (const int a : {2, 0, 1}) for (const int by : {-1, 1}) {
-                    const Index m = host.along(n, a, by);
-                    where += host.has(m) ? " " + std::to_string(start[size_t(m)]) : " -";
-                }
-            }
-            throw std::runtime_error("the winding field starts the " + std::to_string(cell) + "-voxel level with " +
-                std::to_string(int64_t(stuck)) + " nodes that rise along no grid axis" + where);
-        }
+        if (stuck > 0 && options.progress)
+            options.progress("winding field: " + std::to_string(int64_t(stuck)) + " of the " + std::to_string(actives) + " nodes of the " + std::to_string(cell) +
+                             "-voxel level rise along no grid axis at the start: they have no guide");
         outcome.narrow = int64_t(backend.sum(actives, all(Narrow{rung.up.data(), margin.data(), options.least * cell * flat})));
         const Guard guard{near, rung.up.data(), margin.data()};
         // The solved nodes, in order.

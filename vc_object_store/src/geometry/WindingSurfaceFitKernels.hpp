@@ -29,8 +29,9 @@ struct SurfaceFit {
     double fold = 0, reach = 0;
     double sizeShape = 1, sizeSoft = .2, sizeFirm = 20, sizeBand = .1;  // the cells' size: see cellCost
     int64_t most = 2000;  // Newton steps
+    const uint8_t* held = nullptr;  // rows x columns, host: nonzero where a point stays where it is (none: all move)
 };
-struct SurfaceFitOutcome { int64_t steps = 0, iterations = 0; double energy = 0; };
+struct SurfaceFitOutcome { int64_t steps = 0, iterations = 0; double energy = 0; bool settled = true; };
 
 // The points x, or x and `by` of v.
 struct Shifted {
@@ -246,6 +247,41 @@ struct Strain {
         return -most;
     }
 };
+// v with the held points' parts zero.
+// How much of its move point i may take: no farther than `most`, and no farther than `strained` against a point beside it.
+struct Allowance {
+    int64_t rows, m; double most, strained; const double* v; double* share;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        double f = 1;
+        const double own = sqrt(v[3*i]*v[3*i] + v[3*i + 1]*v[3*i + 1] + v[3*i + 2]*v[3*i + 2]);
+        if (own > most) f = most / own;
+        const int64_t r = i / m, c = i % m;
+        const int64_t beside[4] = {c > 0 ? i - 1 : i, c + 1 < m ? i + 1 : i, r > 0 ? i - m : i, r + 1 < rows ? i + m : i};
+        for (const int64_t j : beside) {
+            double squared = 0;
+            for (int e = 0; e < 3; ++e) squared += (v[3*j + e] - v[3*i + e]) * (v[3*j + e] - v[3*i + e]);
+            if (squared > strained * strained) f = fmin(f, strained / sqrt(squared));
+        }
+        share[i] = f;
+    }
+};
+// The move limited to the least allowance of the point and those beside it (so that the allowance changes gently).
+struct Allowed {
+    int64_t rows, m; const double* share; const double* v; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        const int64_t i = n / 3, r = i / m, c = i % m;
+        double f = share[i];
+        if (c > 0) f = fmin(f, share[i - 1]);
+        if (c + 1 < m) f = fmin(f, share[i + 1]);
+        if (r > 0) f = fmin(f, share[i - m]);
+        if (r + 1 < rows) f = fmin(f, share[i + m]);
+        out[n] = f * v[n];
+    }
+};
+struct Hold {
+    const uint8_t* held; double* v;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (held[n / 3]) v[n] = 0; }
+};
 // The step and what is left of the slope after `far` along the direction.
 struct Advance {
     const double* along; const double* curved; double far; double* move; double* residual;
@@ -329,6 +365,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
          trial = backend.template array<double>(numbers),
          trialShape = backend.template array<double>(numbers), trialPull = backend.template array<double>(numbers), trialRise = backend.template array<double>(numbers);
     auto shareShape = backend.template array<double>(count), sharePull = backend.template array<double>(count);
+    auto allowance = backend.template array<double>(count), limited = backend.template array<double>(numbers);
     // The energy at x, its slope's two parts and the field's slope there.
     // The points the field pulls: those in it at the start. One that came into the field on the way would bring its whole
     // pull with it at once, a step up in the energy that no line search passes.
@@ -368,18 +405,26 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
                                                                  g ? left[g].data() : v, last ? nullptr : right[g + 1].data(), grids[g].flat + damping * grids[g].damped, stiff, g ? right[g].data() : out});
         }
     };
+    // The held points do not move: the slope and every direction are zero there.
+    std::vector<uint8_t> heldHost(fit.held ? fit.held : nullptr, fit.held ? fit.held + count : nullptr);
+    const auto held = backend.upload(heldHost);
+    const auto hold = [&](double* v) { if (fit.held) backend.each(numbers, Hold{held.data(), v}); };
     SurfaceFitOutcome outcome;
     double now = energy(at.data(), slopeShape.data(), slopePull.data(), rise.data());
     if (!std::isfinite(now)) throw std::runtime_error("the winding surface to fit has a collapsed cell");
+    int slow = 0;  // Newton steps in a row that gained next to nothing
     for (;; ++outcome.steps) {
         backend.each(numbers, Combine{slopeShape.data(), 1., slopePull.data(), slope.data()});
+        hold(slope.data());
         // The Newton step: conjugate gradients on the curvature times the step = minus the slope.
         backend.each(numbers, Fill{move.data(), 0.});
         backend.each(numbers, Combine{move.data(), -1., slope.data(), residual.data()});
         steepen();
         precondition(residual.data(), scaled.data());
+        hold(scaled.data());
         backend.each(numbers, Copy{scaled.data(), along.data()});
         double sharp = inner(residual.data(), scaled.data());
+        bool downhill = false;  // the step is the (preconditioned) slope alone: its length means nothing
         const double first = sharp;
         for (int64_t iteration = 0; iteration < 200 && sharp > .1 * first && sharp > 0; ++iteration, ++outcome.iterations) {
             // The folding's curvature: from the slopes a thousandth of a voxel either way for the point that goes farthest.
@@ -387,33 +432,46 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
             backend.each(count, Curved{fit.rows, fit.columns, perStep, fit.bend, fit.fold, going > 0 ? 1e-3 / going : 0., cells, at.data(), rise.data(), along.data(), stiff, damping, curved.data()});
             const double bowl = inner(along.data(), curved.data());
             // The energy does not curve up along this direction: the step so far (the first: down the slope).
-            if (!(bowl > 0)) { if (!iteration) backend.each(numbers, Copy{along.data(), move.data()}); break; }
+            if (!(bowl > 0)) { if (!iteration) { backend.each(numbers, Copy{along.data(), move.data()}); downhill = true; } break; }
             backend.each(numbers, Advance{along.data(), curved.data(), sharp / bowl, move.data(), residual.data()});
             precondition(residual.data(), scaled.data());
+            hold(scaled.data());
             const double next = inner(residual.data(), scaled.data());
             backend.each(numbers, Veer{scaled.data(), next / sharp, along.data()});
             sharp = next;
         }
         // The longest part of the step that lowers the energy: no point farther than a cell of the field, none farther
-        // than a quarter of the grid's step against the next point.
-        const double reach = longest(move.data()), strain = std::sqrt(-backend.least(count, Strain{fit.rows, fit.columns, move.data()}));
-        double length = std::min(1., std::min(reach > lattice.cell ? lattice.cell / reach : 1., strain > .25 * fit.step ? .25 * fit.step / strain : 1.));
+        // than a quarter of the grid's step against the next point. First each point within those limits on its own
+        // (else the one point that would go farthest holds back all others), then, if that gains nothing, the whole
+        // step scaled to them.
         const double before = now;
-        int halvings = 0;
+        double far = 0, length = 1;
         bool stepped = false;
-        for (; halvings < 30 && !stepped; length *= .5) {
-            backend.each(numbers, Combine{at.data(), length, move.data(), trial.data()});
-            const double there = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
-            if (there < now) { now = there; stepped = true; break; }
-            ++halvings;
+        for (int attempt = 0; attempt < 2 && !stepped; ++attempt) {
+            if (!attempt) {
+                backend.each(count, Allowance{fit.rows, fit.columns, lattice.cell, .25 * fit.step, move.data(), allowance.data()});
+                backend.each(numbers, Allowed{fit.rows, fit.columns, allowance.data(), move.data(), limited.data()});
+            } else backend.each(numbers, Copy{move.data(), limited.data()});
+            const double reach = longest(limited.data()), strain = attempt ? std::sqrt(-backend.least(count, Strain{fit.rows, fit.columns, limited.data()})) : 0.;
+            // The limited step is within the limits point by point already: scaled as a whole it would be held back by
+            // the few points where neighbours' limits differ.
+            length = attempt ? std::min(1., std::min(reach > lattice.cell ? lattice.cell / reach : 1., strain > .25 * fit.step ? .25 * fit.step / strain : 1.)) : 1.;
+            // Down the slope alone: as far as the limits let the farthest point go, then halved as the energy asks.
+            if (downhill && reach > 0) length = std::min(lattice.cell, .25 * fit.step) / reach;
+            for (int halvings = 0; halvings < 30; ++halvings, length *= .5) {
+                backend.each(numbers, Combine{at.data(), length, limited.data(), trial.data()});
+                const double there = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
+                if (there < now) { now = there; stepped = true; far = length * reach; break; }
+            }
         }
-        const double far = stepped ? length * reach : 0.;
         if (stepped) { std::swap(at, trial); std::swap(slopeShape, trialShape); std::swap(slopePull, trialPull); std::swap(rise, trialRise); }
-        // Settled: no point moved by a thousandth of the step, or a whole Newton step gained a ten-thousandth of the energy.
-        if (far < 1e-3 * fit.step || (length == 1 && before - now < 1e-4 * now)) break;
-        if (outcome.steps + 1 == fit.most)
-            throw std::runtime_error("the winding surface's fit to the field has not settled in " + std::to_string(fit.most) + " Newton steps: the last moved a point by " +
-                                     std::to_string(far) + " voxels");
+        // Settled: five Newton steps in a row each moved no point by a thousandth of the step or, whole, gained less than
+        // a ten-thousandth of the energy and of the points' count (a few cells with a huge energy the fit cannot lower
+        // would else stop it at once; one slow step, often the first ones, does not mean the rest has settled).
+        slow = far < 1e-3 * fit.step || ((length == 1 || downhill) && before - now < 1e-4 * std::min(now, double(count))) ? slow + 1 : 0;
+        if (slow >= 5) break;
+        // Not settled in `most` steps (a few points creeping toward a far level set while the rest has settled): as it is.
+        if (outcome.steps + 1 == fit.most) { outcome.settled = false; break; }
     }
     outcome.energy = now;
     backend.download(at, xyz);
