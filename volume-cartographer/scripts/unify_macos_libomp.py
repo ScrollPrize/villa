@@ -33,9 +33,19 @@ BACKUP_SUFFIX = ".villa-orig"
 _COMPAT_RE = re.compile(r"compatibility version\s+([0-9]+(?:\.[0-9]+)*)")
 
 
+def is_libomp_image_path(image_path: str) -> bool:
+    """Return True only when the dylib basename itself is `libomp*.dylib` (ignores parent dirs)."""
+    base = image_path.rsplit("/", 1)[-1]
+    return base.startswith("libomp.") and base.endswith(".dylib")
+
+
 def parse_compat_version(otool_output: str) -> Optional[str]:
     for line in otool_output.splitlines():
-        if "libomp" in line:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        first_token = stripped.split()[0]
+        if is_libomp_image_path(first_token):
             m = _COMPAT_RE.search(line)
             if m:
                 return m.group(1)
@@ -427,7 +437,7 @@ dyld._dyld_image_count.restype = ctypes.c_uint32
 dyld._dyld_get_image_name.argtypes = [ctypes.c_uint32]
 dyld._dyld_get_image_name.restype = ctypes.c_char_p
 imgs = [dyld._dyld_get_image_name(i).decode() for i in range(dyld._dyld_image_count())]
-omp = [im for im in imgs if 'libomp' in im]
+omp = [im for im in imgs if im.rsplit('/', 1)[-1].startswith('libomp.') and im.endswith('.dylib')]
 print(json.dumps({
     "s1": s1,
     "s2": s2,

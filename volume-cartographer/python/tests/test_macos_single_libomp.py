@@ -45,6 +45,34 @@ def test_parse_compat_version_extracts_major_minor() -> None:
     assert mod.parse_compat_version("unrelated output") is None
 
 
+def test_libomp_image_matching_ignores_parent_directory_name() -> None:
+    mod = _load_module()
+    imgs = [
+        "/tmp/libomp/venv/lib/python3.14/site-packages/torch/lib/libtorch_cpu.dylib",
+        "/tmp/libomp/venv/lib/python3.14/site-packages/torch/lib/libc10.dylib",
+        "/tmp/libomp/venv/lib/python3.14/site-packages/numpy/.dylibs/libscipy_openblas64_.dylib",
+        "/opt/homebrew/Cellar/libomp/23.1.7/lib/libomp.dylib",
+    ]
+    matched = [im for im in imgs if mod.is_libomp_image_path(im)]
+    assert matched == ["/opt/homebrew/Cellar/libomp/23.1.7/lib/libomp.dylib"]
+    assert mod.is_libomp_image_path("@rpath/libomp.dylib") is True
+    assert mod.is_libomp_image_path("/opt/homebrew/opt/libomp/lib/libomp.5.dylib") is True
+    assert mod.is_libomp_image_path("/tmp/libomp/venv/lib/libtorch.dylib") is False
+
+    # parse_compat_version must also ignore non-libomp dylibs living under a `libomp/` directory
+    otool_under_libomp_dir = (
+        "/tmp/libomp/venv/lib/libomp.dylib:\n"
+        "\t/tmp/libomp/venv/lib/libc10.dylib (compatibility version 1.0.0, current version 1.0.0)\n"
+        "\t/opt/homebrew/opt/libomp/lib/libomp.dylib (compatibility version 5.0.0, current version 5.0.0)\n"
+    )
+    assert mod.parse_compat_version(otool_under_libomp_dir) == "5.0.0"
+
+    # Generated verify snippet must use basename filtering rather than substring `'libomp' in im`
+    snippet = mod._build_verify_snippet("torch_then_native", "module", "vc.volume")
+    assert "if 'libomp' in im" not in snippet
+    assert "im.rsplit('/', 1)[-1].startswith('libomp.') and im.endswith('.dylib')" in snippet
+
+
 def test_find_homebrew_libomp_rejects_llvm_keg_fallback_and_normalizes_relative_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
