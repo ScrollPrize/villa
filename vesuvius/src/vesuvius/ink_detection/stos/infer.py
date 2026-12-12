@@ -13,6 +13,19 @@ from vesuvius.ink_detection.volume_io import normalized_source_path, open_volume
 
 
 
+def _positive_um(text: str) -> float:
+    """argparse type for --checkpoint-um: a finite voxel size > 0 (a clear CLI error instead of a later ZeroDivisionError)."""
+    import math
+
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a voxel size in um, got {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite voxel size > 0 um, got {text!r}")
+    return value
+
+
 def resolution_mismatch(volume: str, resolution: int, checkpoint_um: float) -> str | None:
     """Warning text when CT level ``resolution`` of ``volume`` is not within ±1/6 of ``checkpoint_um``, else None.
 
@@ -84,7 +97,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--checkpoint-um",
-        type=float,
+        type=_positive_um,
         default=2.4,
         help="With --max-ram-gb: voxel size (um) of the CT the checkpoint was trained on (default 2.4, the released stos "
         "checkpoints). Only used to warn when --resolution of --volume does not match it, e.g. pass 9.36 for weights "

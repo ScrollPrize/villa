@@ -774,3 +774,16 @@ def test_resolution_mismatch_keeps_the_old_2_4_um_band() -> None:
 
     for um, warns in ((1.99, True), (2.0, False), (2.4, False), (2.8, False), (2.81, True)):
         assert (resolution_mismatch(f"x-{um}um-y.zarr", 0, 2.4) is not None) == warns, um
+
+
+@pytest.mark.parametrize("value", ["0", "-2.4", "nan", "inf", "-inf", "9um"])
+def test_cli_checkpoint_um_must_be_a_finite_positive_size(value, capsys) -> None:
+    # Review (villa-review-bot, 387c9a1): --checkpoint-um 0 passed parsing and raised ZeroDivisionError after opening the CT.
+    import vesuvius.ink_detection.stos.infer as infer
+
+    args = ["--checkpoint", "x.pt", "--volume", "x-9.362um-y.zarr", "--out", "t.zarr", f"--checkpoint-um={value}"]
+    with pytest.raises(SystemExit) as exc:
+        infer.parse_args(args)
+    assert exc.value.code == 2
+    assert "--checkpoint-um" in capsys.readouterr().err
+    assert infer.parse_args(args[:-1] + ["--checkpoint-um", "9.362"]).checkpoint_um == 9.362
