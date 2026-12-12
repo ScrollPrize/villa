@@ -2,7 +2,8 @@
 vc_ngrids --fit-normals → Python lasagna zarr assembly → fit.py.
 
 The lasagna-format zarr is a flat Zarr array (C, Z, Y, X) uint8 with channels
-[cos, grad_mag, nx, ny, pred_dt] and preprocess_params metadata,
+[cos, grad_mag, nx, ny, pred_dt, normal_valid] and preprocess_params metadata
+(normal_valid always last, so manifests written for the older layout keep their indices),
 ready to be consumed by fit_data.load_3d().
 
 Usage
@@ -108,6 +109,43 @@ def _compute_pred_dt(binary: np.ndarray, step: int) -> np.ndarray:
     return dt_u8
 
 
+def _hemisphere_encode(
+    nx_vol: np.ndarray, ny_vol: np.ndarray, nz_vol: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+    """vc_ngrids uint8 (nx, ny, nz) -> stored uint8 (nx, ny) with nz >= 0, plus normal validity.
+
+    vc_ngrids writes (128, 128, 128) where it has no normal. Once z is dropped
+    that stores as (128, 128), the same pair as a valid normal along z, so
+    validity is taken here, while all three components are still available,
+    and written as its own channel. Valid normals keep their exact encoding.
+
+    Returns (nx_u8, ny_u8, n_flipped, valid) with valid a bool array.
+    """
+    missing = (nx_vol == 128) & (ny_vol == 128) & (nz_vol == 128)
+    nx_f = (nx_vol.astype(np.float32) - 128.0) / 127.0
+    ny_f = (ny_vol.astype(np.float32) - 128.0) / 127.0
+    nz_f = (nz_vol.astype(np.float32) - 128.0) / 127.0
+    flip = np.where(nz_f < 0, np.float32(-1.0), np.float32(1.0))
+    nx_f *= flip
+    ny_f *= flip
+    nx_u8 = np.clip(np.round(nx_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    ny_u8 = np.clip(np.round(ny_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    return nx_u8, ny_u8, int((flip < 0).sum()), ~missing
+
+
+def _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch, pred_dt_ch, nvalid_ch):
+    """Channel arrays and names in file order. normal_valid is always LAST: existing manifests list
+    [cos, grad_mag, nx, ny(, pred_dt)], and those indices must keep meaning the same thing."""
+    channels = [cos_ch, grad_mag_ch, nx_ch, ny_ch]
+    channel_names = ["cos", "grad_mag", "nx", "ny"]
+    if pred_dt_ch is not None:
+        channels.append(pred_dt_ch)
+        channel_names.append("pred_dt")
+    channels.append(nvalid_ch)
+    channel_names.append("normal_valid")
+    return channels, channel_names
+
+
 def _write_lasagna_zarr(
     ngrids_zarr: Path,
     binary: np.ndarray,
@@ -127,17 +165,10 @@ def _write_lasagna_zarr(
     # Apply +z hemisphere encoding: flip (nx, ny) where nz < 0
     # vc_ngrids stores raw aligned normals; the optimizer expects hemisphere-encoded
     # (nx, ny) with nz = sqrt(1 - nx² - ny²) >= 0.
-    nx_f = (nx_vol.astype(np.float32) - 128.0) / 127.0
-    ny_f = (ny_vol.astype(np.float32) - 128.0) / 127.0
-    nz_f = (nz_vol.astype(np.float32) - 128.0) / 127.0
-    flip = np.where(nz_f < 0, np.float32(-1.0), np.float32(1.0))
-    nx_f *= flip
-    ny_f *= flip
-    n_flipped = int((flip < 0).sum())
-    print(f"{TAG} hemisphere encoding: flipped {n_flipped}/{flip.size} normals "
-          f"({100.0*n_flipped/max(1,flip.size):.1f}%)", flush=True)
-    nx_vol = np.clip(np.round(nx_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
-    ny_vol = np.clip(np.round(ny_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    nx_vol, ny_vol, n_flipped, nvalid = _hemisphere_encode(nx_vol, ny_vol, nz_vol)
+    print(f"{TAG} hemisphere encoding: flipped {n_flipped}/{nx_vol.size} normals "
+          f"({100.0*n_flipped/max(1,nx_vol.size):.1f}%); "
+          f"{int((~nvalid).sum())} voxels without a normal", flush=True)
 
     # Downsample binary prediction to step resolution
     pred_ds = _downsample_any(binary, step)
@@ -146,6 +177,7 @@ def _write_lasagna_zarr(
     dz, dy, dx = pred_ds.shape
     nx_vol = nx_vol[:dz, :dy, :dx]
     ny_vol = ny_vol[:dz, :dy, :dx]
+    nvalid = nvalid[:dz, :dy, :dx]
 
     mask = pred_ds > 0
 
@@ -158,13 +190,13 @@ def _write_lasagna_zarr(
     nx_ch = nx_vol.astype(np.uint8)
     ny_ch = ny_vol.astype(np.uint8)
 
-    channels = [cos_ch, grad_mag_ch, nx_ch, ny_ch]
-    channel_names = ["cos", "grad_mag", "nx", "ny"]
+    # normal_valid: 255 where vc_ngrids produced a normal, 0 where it did not. Only the
+    # direction loss reads it (--normal-mask-zero 1); density above stays positive.
+    nvalid_ch = np.where(nvalid, np.uint8(255), np.uint8(0))
 
-    if pred_dt_u8 is not None:
-        pred_dt_u8 = pred_dt_u8[:dz, :dy, :dx]
-        channels.append(pred_dt_u8)
-        channel_names.append("pred_dt")
+    channels, channel_names = _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch,
+                                             None if pred_dt_u8 is None else pred_dt_u8[:dz, :dy, :dx],
+                                             nvalid_ch)
 
     out_vol = np.stack(channels, axis=0)  # (C, Z, Y, X)
 

@@ -119,6 +119,19 @@ class ModelForwardNeeds:
 			cyl_shell_fields=True,
 		)
 
+	def with_normal_validity(self, data: fit_data.FitData3D) -> "ModelForwardNeeds":
+		"""Sample and prefetch normal_valid wherever LR normals are sampled, if the volume has it.
+
+		It may live in its own array (its own streaming cache), so it has to be named here for the
+		optimizer's cache selection and prefetch, not only where the model samples it.
+		"""
+		if "nx" not in self.lr_data_channels or not data.has_channel("normal_valid"):
+			return self
+		return self.merged(ModelForwardNeeds(
+			lr_data_channels=frozenset({"normal_valid"}),
+			lr_prefetch_channels=frozenset({"normal_valid"}),
+		))
+
 	def merged(self, *others: "ModelForwardNeeds") -> "ModelForwardNeeds":
 		out = self
 		for other in others:
@@ -264,6 +277,7 @@ class FitResult3D:
 	sign_conn: torch.Tensor | None     # (D, 1, Hm, Wm, 2) — ray param sign [prev, next]
 	params: ModelParams3D
 	gt_normal_lr: torch.Tensor | None = None  # (D, Hm, Wm, 3) GT unit normals at LR mesh positions
+	normal_valid_lr: torch.Tensor | None = None  # (D, 1, Hm, Wm) share of the sample backed by source normals
 	ext_conn: list | None = None
 	ext_surfaces: list | None = None  # per surface: (xyz, corner_valid, normals, quad_valid, offset), detached
 	cyl_xyz: torch.Tensor | None = None      # (N*D, Hm, Wm, 3) analytic cylinder samples
@@ -4200,6 +4214,7 @@ class Model3D(nn.Module):
 	def forward(self, data: fit_data.FitData3D, needs: ModelForwardNeeds | None = None) -> FitResult3D:
 		if needs is None:
 			needs = ModelForwardNeeds.full(data)
+		needs = needs.with_normal_validity(data)
 		flatten_map = None
 		flatten_xyz = None
 		flatten_point_mask = None
@@ -4249,6 +4264,7 @@ class Model3D(nn.Module):
 				nx=_first_channel("nx"),
 				ny=_first_channel("ny"),
 				pred_dt=_first_channel("pred_dt"),
+				normal_valid=_first_channel("normal_valid"),
 			)
 
 		def _sample_channels(
@@ -4334,6 +4350,10 @@ class Model3D(nn.Module):
 		else:
 			mask_lr = None
 		gt_normal_lr = data_lr.normal_3d if data_lr is not None else None  # (D, Hm, Wm, 3) or None
+		normal_valid_lr = (
+			data_lr.normal_valid.squeeze(0).squeeze(0).unsqueeze(1)
+			if data_lr is not None and data_lr.normal_valid is not None else None
+		)
 
 		# External surface intersections
 		ext_conn = self._intersect_ext_surfaces(xyz_lr, data) if needs.ext_conn else None
@@ -4391,6 +4411,7 @@ class Model3D(nn.Module):
 			sign_conn=sign_conn,
 			params=self.params,
 			gt_normal_lr=gt_normal_lr,
+			normal_valid_lr=normal_valid_lr,
 			ext_conn=ext_conn,
 			ext_surfaces=ext_surfaces,
 			cyl_xyz=cyl_xyz,
