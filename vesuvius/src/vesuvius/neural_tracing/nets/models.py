@@ -308,6 +308,29 @@ def torch_load_mapped(checkpoint_path, map_location='cpu', weights_only=False):
         return torch.load(checkpoint_path, map_location=map_location, weights_only=weights_only)
 
 
+def make_model_from_state(config, state):
+    """Build the model for `config` on the meta device and adopt the tensors in `state` as its weights.
+
+    make_model + load_state_dict first fills every parameter with random init and then copies the checkpoint over it,
+    so startup holds the weights twice (once in the model, once in `state`). Here the parameters are the checkpoint
+    tensors (memory-mapped when the file was loaded with mmap). Returns None, so the caller falls back to the copying
+    path, when the model cannot be built on meta or any parameter or buffer is not covered by `state`.
+    """
+    try:
+        with torch.device('meta'):
+            model = make_model(config)
+    except Exception:
+        return None
+    state = normalize_state_for_model(state, model)
+    try:
+        load_result = model.load_state_dict(state, assign=True)
+    except RuntimeError:
+        return None
+    if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
+        return None
+    return model, load_result
+
+
 def load_checkpoint(
     checkpoint_path,
     model=None,
@@ -325,6 +348,14 @@ def load_checkpoint(
 
     state = checkpoint['model']
     config = checkpoint['config']
+
+    if model is None and not allow_partial_weight_load:
+        built = make_model_from_state(config, state)
+        if built is not None:
+            model, load_result = built
+            if return_checkpoint:
+                return model, config, checkpoint, load_result
+            return model, config
 
     if model is None:
         model = make_model(config)
