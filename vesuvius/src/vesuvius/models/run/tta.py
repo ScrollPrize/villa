@@ -1,3 +1,5 @@
+import time
+
 import torch
 
 
@@ -205,6 +207,33 @@ def infer_with_tta_sequential(model,
 # Global flag to track if batched TTA has failed (to avoid repeated OOM errors)
 _batched_tta_disabled = False
 
+# Batched mirroring needs ~8x the activation memory. Where the driver does not
+# raise an out-of-memory error but spills to system memory (CUDA's system memory
+# fallback on Windows and WSL2), the batched pass still runs, only many times
+# slower than one flip at a time. So the first calls time both paths once, warm,
+# and batched TTA is dropped for the session if it is clearly the slower one.
+_BATCHED_SLOWER_FACTOR = 2.0
+_tta_path_probe = {'calls': 0, 'sequential_s': None, 'batched_s': None, 'decided': False}
+
+
+def _batched_tta_supported(inputs: torch.Tensor) -> bool:
+    # Its out-of-memory fallback only exists on CUDA, so other devices (CPU,
+    # MPS) run the flips one at a time.
+    return inputs.device.type == 'cuda'
+
+
+def _sync(inputs: torch.Tensor) -> None:
+    if inputs.device.type == 'cuda':
+        torch.cuda.synchronize(inputs.device)
+
+
+def _timed_per_sample(fn, inputs: torch.Tensor, *args, **kwargs):
+    _sync(inputs)
+    t0 = time.perf_counter()
+    out = fn(*args, **kwargs)
+    _sync(inputs)
+    return out, (time.perf_counter() - t0) / max(1, inputs.shape[0])
+
 
 def infer_with_tta(model,
                    inputs: torch.Tensor,
@@ -222,7 +251,10 @@ def infer_with_tta(model,
     - tta_type: 'mirroring' uses 8 flip combinations (batched by default)
                 'rotation' uses axis transpositions (sequential only)
     - use_batched: If True, try batched TTA first for mirroring (40-60% faster).
-                   Falls back to sequential on OOM.
+                   Falls back to sequential on OOM, or when the first calls show
+                   batched is more than _BATCHED_SLOWER_FACTOR times slower per
+                   patch (calls 1-2 run sequential, calls 3-4 batched; the first
+                   of each is a warm-up and the second is timed).
     """
     global _batched_tta_disabled
 
@@ -236,24 +268,35 @@ def infer_with_tta(model,
     if spatial_dims not in (2, 3):
         raise ValueError(f"infer_with_tta expects 2D or 3D spatial dims, got {spatial_dims}")
 
+    multi_task = dict(is_multi_task=is_multi_task, concat_multi_task_outputs=concat_multi_task_outputs)
+
     # Use batched TTA for mirroring if enabled and not previously failed.
-    # It needs ~8x the activation memory and its out-of-memory fallback only
-    # exists on CUDA, so other devices (CPU, MPS) run the flips one at a time.
     if (tta_type == 'mirroring' and use_batched and not _batched_tta_disabled
-            and inputs.device.type == 'cuda'):
+            and _batched_tta_supported(inputs)):
+        probe = _tta_path_probe
+        call = probe['calls']
+        if not probe['decided'] and call < 2:
+            probe['calls'] = call + 1
+            out, seconds = _timed_per_sample(infer_with_tta_sequential, inputs, model, inputs, tta_type, **multi_task)
+            if call == 1:
+                probe['sequential_s'] = seconds
+            return out
+        batched = infer_with_tta_batched_3d if spatial_dims == 3 else infer_with_tta_batched_2d
         try:
-            if spatial_dims == 3:
-                return infer_with_tta_batched_3d(
-                    model, inputs,
-                    is_multi_task=is_multi_task,
-                    concat_multi_task_outputs=concat_multi_task_outputs
-                )
-            else:
-                return infer_with_tta_batched_2d(
-                    model, inputs,
-                    is_multi_task=is_multi_task,
-                    concat_multi_task_outputs=concat_multi_task_outputs
-                )
+            if probe['decided']:
+                return batched(model, inputs, **multi_task)
+            probe['calls'] = call + 1
+            out, seconds = _timed_per_sample(batched, inputs, model, inputs, **multi_task)
+            if call == 3:
+                probe['batched_s'] = seconds
+                probe['decided'] = True
+                if seconds > _BATCHED_SLOWER_FACTOR * probe['sequential_s']:
+                    _batched_tta_disabled = True
+                    torch.cuda.empty_cache()
+                    print(f"Batched mirroring TTA took {seconds:.2f} s per patch, one flip at a time "
+                          f"{probe['sequential_s']:.2f} s (memory likely spilled to system RAM); "
+                          f"running one flip at a time for the rest of this run.", flush=True)
+            return out
         except torch.cuda.OutOfMemoryError:
             # Batched TTA failed due to OOM, disable for rest of session
             _batched_tta_disabled = True
@@ -261,8 +304,4 @@ def infer_with_tta(model,
             # Fall through to sequential
 
     # Sequential TTA (fallback or for rotation)
-    return infer_with_tta_sequential(
-        model, inputs, tta_type,
-        is_multi_task=is_multi_task,
-        concat_multi_task_outputs=concat_multi_task_outputs
-    )
+    return infer_with_tta_sequential(model, inputs, tta_type, **multi_task)
