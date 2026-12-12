@@ -1299,23 +1299,20 @@ def test_plain_non_coordinate_filenames_fail_closed_with_recovery_instructions(
     assert rep_rec.kept_labeled_indices == [0]
 
 
-def test_legacy_exports_verify_original_tif_shape_and_reject_unverifiable_or_relative_paths(
-    data_modules, ssl_modules, tmp_path, monkeypatch
+def test_legacy_export_without_original_shape_fails_closed_even_with_source_tif(
+    data_modules, ssl_modules, tmp_path
 ):
     import tifffile
 
     _, zd_mod = data_modules
     sampler = ssl_modules["sampler"]
 
-    # (a) Legacy resized export (main's packer, no original_shape): 32^3 TIFF resized to 16^3
-    src_resized = tmp_path / "legacy_src_resized"
-    (src_resized / "images").mkdir(parents=True)
-    tifffile.imwrite(
-        src_resized / "images" / "scroll1_z0_y0_x0.tif",
-        np.zeros((32, 32, 32), dtype=np.uint8),
-    )
-    legacy_resized_mapping = {
-        "source": {"path": str(src_resized), "num_samples": 1},
+    # The TIFF at source.path may have been replaced since packing, so it cannot prove geometry.
+    src = tmp_path / "legacy_src"
+    (src / "images").mkdir(parents=True)
+    tifffile.imwrite(src / "images" / "scroll1_z0_y0_x0.tif", np.zeros((16, 16, 16), dtype=np.uint8))
+    legacy_mapping = {
+        "source": {"path": str(src), "num_samples": 1},
         "target_name": "ink",
         "layout": {"sample_shape": [16, 16, 16], "gap_size": 0},
         "samples": [
@@ -1328,124 +1325,11 @@ def test_legacy_exports_verify_original_tif_shape_and_reject_unverifiable_or_rel
             }
         ],
     }
-    ds_res = _make_mapping_dataset(
-        zd_mod, tmp_path / "legacy_resized_out", legacy_resized_mapping, patch_size=(16, 16, 16)
-    )
-    assert ds_res.valid_patches[0].source_geometry_unverified is False
-    assert ds_res.valid_patches[0].source_bounds == ((0.0, 0.0, 0.0), (32.0, 32.0, 32.0))
-    val_24_40 = _PatchDataset("V", [_patch("scroll1", ((24.0, 24.0, 24.0), (40.0, 40.0, 40.0)))])
-    rep_res = sampler.filter_external_val_overlap(
-        ds_res, val_24_40, [0], [], min_labeled=0, min_unlabeled=0
-    )
-    assert rep_res.excluded_labeled_indices == [0]
-
-    # (b) Legacy unresized export with verifiable absolute source TIFF stays usable
-    src_unresized = tmp_path / "legacy_src_unresized"
-    (src_unresized / "images").mkdir(parents=True)
-    tifffile.imwrite(
-        src_unresized / "images" / "scroll1_z0_y0_x0.tif",
-        np.zeros((16, 16, 16), dtype=np.uint8),
-    )
-    legacy_unresized_mapping = {
-        "source": {"path": str(src_unresized), "num_samples": 1},
-        "target_name": "ink",
-        "layout": {"sample_shape": [16, 16, 16], "gap_size": 0},
-        "samples": [
-            {
-                "index": 0,
-                "filename": "scroll1_z0_y0_x0.tif",
-                "zarr_position": [0, 0, 0],
-                "sample_shape": [16, 16, 16],
-                "has_labels": True,
-            }
-        ],
-    }
-    ds_ok = _make_mapping_dataset(
-        zd_mod, tmp_path / "legacy_unresized_out", legacy_unresized_mapping, patch_size=(16, 16, 16)
-    )
-    assert ds_ok.valid_patches[0].source_geometry_unverified is False
-    rep_ok = sampler.filter_external_val_overlap(
-        ds_ok, val_24_40, [0], [], min_labeled=1, min_unlabeled=0
-    )
-    assert rep_ok.kept_labeled_indices == [0]
-
-    # (c) 16->32 upsample with explicit canonical bounds [0, 32] (no original_shape):
-    #     with verifiable 16^3 TIFF, first packed patch [0, 16) covers [0, 18) -> overlaps val [16, 32).
-    #     without verifiable TIFF, strict mode fails closed!
-    src_up16 = tmp_path / "legacy_src_up16"
-    (src_up16 / "images").mkdir(parents=True)
-    tifffile.imwrite(
-        src_up16 / "images" / "s1_up.tif",
-        np.zeros((16, 16, 16), dtype=np.uint8),
-    )
-    up_with_tif = {
-        "source": {"path": str(src_up16), "num_samples": 1, "source_frame_id": "scroll1"},
-        "target_name": "ink",
-        "layout": {"sample_shape": [32, 32, 32], "gap_size": 0},
-        "samples": [
-            {
-                "index": 0,
-                "filename": "s1_up.tif",
-                "zarr_position": [0, 0, 0],
-                "sample_shape": [32, 32, 32],
-                "source_bounds": [[0.0, 0.0, 0.0], [32.0, 32.0, 32.0]],
-                "has_labels": True,
-            }
-        ],
-    }
-    ds_up_ver = _make_mapping_dataset(
-        zd_mod, tmp_path / "up_ver_out", up_with_tif, patch_size=(16, 16, 16), spatial_shape=(32, 32, 32)
-    )
-    assert ds_up_ver.valid_patches[0].source_bounds == ((0.0, 0.0, 0.0), (18.0, 18.0, 18.0))
-    val_16_32 = _PatchDataset("V16", [_patch("scroll1", ((16.0, 16.0, 16.0), (32.0, 32.0, 32.0)))])
-    rep_up = sampler.filter_external_val_overlap(
-        ds_up_ver, val_16_32, [0], [], min_labeled=0, min_unlabeled=0
-    )
-    assert rep_up.excluded_labeled_indices == [0]
-
-    up_no_tif = {
-        **up_with_tif,
-        "source": {"path": str(tmp_path / "nonexistent_dir"), "num_samples": 1, "source_frame_id": "scroll1"},
-    }
-    ds_up_unver = _make_mapping_dataset(
-        zd_mod, tmp_path / "up_unver_out", up_no_tif, patch_size=(16, 16, 16), spatial_shape=(32, 32, 32)
-    )
+    ds = _make_mapping_dataset(zd_mod, tmp_path / "legacy_out", legacy_mapping, patch_size=(16, 16, 16))
+    assert ds.valid_patches[0].source_geometry_unverified is True
+    val = _PatchDataset("V", [_patch("scroll1", ((24.0, 24.0, 24.0), (40.0, 40.0, 40.0)))])
     with pytest.raises(ValueError, match="original_shape"):
-        sampler.filter_external_val_overlap(
-            ds_up_unver, val_16_32, [0], [], min_labeled=0, min_unlabeled=0
-        )
-
-    # (d) Relative source.path trap: even if CWD contains an unrelated 16^3 TIFF with the same
-    #     basename, relative source.path MUST NOT be trusted -> fails closed!
-    decoy_cwd = tmp_path / "decoy_cwd"
-    (decoy_cwd / "rel_src" / "images").mkdir(parents=True)
-    tifffile.imwrite(
-        decoy_cwd / "rel_src" / "images" / "scroll1_z0_y0_x0.tif",
-        np.zeros((16, 16, 16), dtype=np.uint8),
-    )
-    monkeypatch.chdir(decoy_cwd)
-    rel_mapping = {
-        "source": {"path": "rel_src", "num_samples": 1},
-        "target_name": "ink",
-        "layout": {"sample_shape": [16, 16, 16], "gap_size": 0},
-        "samples": [
-            {
-                "index": 0,
-                "filename": "scroll1_z0_y0_x0.tif",
-                "zarr_position": [0, 0, 0],
-                "sample_shape": [16, 16, 16],
-                "has_labels": True,
-            }
-        ],
-    }
-    ds_rel = _make_mapping_dataset(
-        zd_mod, tmp_path / "rel_out", rel_mapping, patch_size=(16, 16, 16)
-    )
-    assert ds_rel.valid_patches[0].source_geometry_unverified is True
-    with pytest.raises(ValueError, match="original_shape"):
-        sampler.filter_external_val_overlap(
-            ds_rel, val_24_40, [0], [], min_labeled=0, min_unlabeled=0
-        )
+        sampler.filter_external_val_overlap(ds, val, [0], [], min_labeled=0, min_unlabeled=0)
 
 
 def test_2d_slice_metadata_normalization_unresolved_plane_and_placeholder_frame(
@@ -1704,17 +1588,20 @@ def test_copied_packed_store_missing_mapping_detected_via_multiscales_marker(
                 ds, val_ds, [0], [], min_labeled=1, min_unlabeled=0
             )
 
-    # (b) Genuine direct-volume OME-Zarr store (no is_packed_samples marker) remains usable
+    # (b) Genuine direct-volume OME-Zarr store remains usable, even beside an unused packed label store
     direct_root = tmp_path / "genuine_direct"
     direct_zarr = direct_root / "images" / "scroll9.zarr"
     direct_zarr.mkdir(parents=True)
     (direct_zarr / ".zattrs").write_text(
         json.dumps({"multiscales": [{"version": "0.4", "name": "scroll9"}]})
     )
+    unused_label = direct_root / "labels" / "scroll9_ink.zarr"
+    unused_label.mkdir(parents=True)
+    (unused_label / ".zattrs").write_text(json.dumps({"multiscales": multiscales}))
     ds_direct = zd_mod.ZarrDataset.__new__(zd_mod.ZarrDataset)
     ds_direct.data_path = direct_root
     ds_direct.patch_size = (16, 16, 16)
-    ds_direct.target_names = ["ink"]
+    ds_direct.target_names = ["fiber"]
     ds_direct.is_2d = False
     ds_direct.allow_gap_extension = False
     ds_direct.ome_zarr_resolution = 0
@@ -1728,7 +1615,7 @@ def test_copied_packed_store_missing_mapping_detected_via_multiscales_marker(
             label_paths={},
             has_labels=True,
             spatial_shape=(32, 32, 32),
-            label_arrays={"ink": None},
+            label_arrays={"fiber": None},
         )
     ]
     ds_direct._patches = []

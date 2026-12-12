@@ -223,8 +223,7 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
         if is_packed and bool(_get_field(patch, "source_geometry_unverified", False)):
             raise ValueError(
                 f"Packed sparse-zarr patch{file_hint} in frame '{frame_str}' is missing verified "
-                "pre-resize 'original_shape' (legacy samples_mapping.json without 'original_shape' "
-                "and source TIFF could not be verified at an unambiguous absolute source.path); "
+                "pre-resize 'original_shape' (legacy samples_mapping.json without 'original_shape'); "
                 "cannot guarantee resized or interpolated voxels do not overlap external validation. "
                 "To recover: repack with pack_tifs_to_sparse_zarr.py or record each sample's "
                 "pre-resize 'original_shape' in samples_mapping.json."

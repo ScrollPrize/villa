@@ -93,45 +93,6 @@ def _zarr_group_is_packed_samples(zarr_path: Path) -> bool:
     return False
 
 
-def _read_verified_source_tif_shape(
-    source_dir_str: Optional[str],
-    filename: Optional[str],
-    expected_ndim: int,
-) -> Optional[Tuple[int, ...]]:
-    """Read pre-resize source TIFF shape only from an unambiguous absolute source path.
-
-    Never resolves relative paths against CWD so an unrelated TIFF cannot mask an overlap.
-    """
-    if not source_dir_str or not filename:
-        return None
-    if Path(filename).name != filename or '/' in filename or '\\' in filename:
-        return None
-    source_dir = Path(str(source_dir_str))
-    if not source_dir.is_absolute():
-        return None
-    tif_path = source_dir / 'images' / filename
-    if not tif_path.is_file():
-        return None
-    try:
-        import tifffile
-        with tifffile.TiffFile(tif_path) as tf:
-            if tf.series:
-                shape = tuple(int(v) for v in tf.series[0].shape)
-                if len(shape) == expected_ndim and all(v > 0 for v in shape):
-                    return shape
-    except Exception:
-        pass
-    try:
-        from vc_reader import images as vc_images
-        arr = vc_images.read(str(tif_path))
-        shape = tuple(int(v) for v in arr.shape)
-        if len(shape) == expected_ndim and all(v > 0 for v in shape):
-            return shape
-    except Exception:
-        pass
-    return None
-
-
 def _parse_sample_filename_coords(filename: Optional[str]) -> Optional[Dict[str, Any]]:
     """Parse '{segment}_z{z}_y{y}_x{x}[_{channel}][.ome].tif' without native I/O imports."""
     if not filename:
@@ -618,12 +579,6 @@ class ZarrDataset(Dataset):
                 for lp in lbl_paths.values():
                     if lp is not None:
                         candidate_paths.append(Path(lp))
-        if getattr(self, 'data_path', None) is not None:
-            for sub in ('images', 'labels'):
-                subdir = Path(self.data_path) / sub
-                if subdir.is_dir():
-                    for p in sorted(subdir.glob('*.zarr')):
-                        candidate_paths.append(p)
         seen = set()
         for cand in candidate_paths:
             key = str(cand)
@@ -793,15 +748,6 @@ class ZarrDataset(Dataset):
             ):
                 orig_shape = tuple(int(v) for v in orig_shape_raw)
                 geometry_verified = True
-            else:
-                verified_shape = _read_verified_source_tif_shape(
-                    mapping_source.get('path'),
-                    source_filename,
-                    len(s_shape),
-                )
-                if verified_shape is not None:
-                    orig_shape = verified_shape
-                    geometry_verified = True
 
             original_coords = sample_info.get('original_coords')
             if original_coords is None and source_filename:
