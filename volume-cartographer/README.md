@@ -159,6 +159,17 @@ its work on its own thread pool. The Python module `vc.grid_raycast` stays
 serial on macOS, because torch's wheels bring their own `libomp` and two
 OpenMP runtimes in one process stop with OMP Error #15.
 
+When using PyTorch alongside Villa's Homebrew-linked native Python modules in
+the same virtual environment on macOS, you can reversibly unify PyTorch's
+bundled `libomp.dylib` onto Homebrew's `libomp` formula (`brew install libomp`)
+with ABI verification:
+
+```bash
+python scripts/unify_macos_libomp.py --mode apply   # unify & verify both import orders
+python scripts/unify_macos_libomp.py --mode check   # check symlink status
+python scripts/unify_macos_libomp.py --mode restore # restore original torch/lib/libomp.dylib
+```
+
 After dependencies are installed, rebuilds can use:
 
 ```bash

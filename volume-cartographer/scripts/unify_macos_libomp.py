@@ -47,24 +47,31 @@ def get_dylib_compat_version(dylib: Path) -> Optional[str]:
 
 
 def find_homebrew_libomp(override: Optional[Path] = None) -> Path:
-    candidates: List[Path] = []
+    """Locate Homebrew's `libomp` formula dylib (matching CMakeLists.txt, excluding `llvm` keg).
+
+    Returns the stable `opt/libomp/lib/libomp.dylib` path (not resolved into a versioned
+    Cellar directory) so symlinks survive `brew upgrade libomp`.
+    """
     if override is not None:
-        candidates.append(override)
+        if not override.exists():
+            raise FileNotFoundError(f"Explicit --homebrew-libomp path does not exist: {override}")
+        return override
+
+    candidates: List[Path] = []
     brew_prefix = os.environ.get("HOMEBREW_PREFIX")
     if brew_prefix:
         candidates.append(Path(brew_prefix) / "opt/libomp/lib/libomp.dylib")
-        candidates.append(Path(brew_prefix) / "opt/llvm/lib/libomp.dylib")
     candidates.extend([
         Path("/opt/homebrew/opt/libomp/lib/libomp.dylib"),
         Path("/usr/local/opt/libomp/lib/libomp.dylib"),
-        Path("/opt/homebrew/opt/llvm/lib/libomp.dylib"),
-        Path("/usr/local/opt/llvm/lib/libomp.dylib"),
     ])
     for cand in candidates:
         if cand.exists():
-            return cand.resolve()
+            return cand
     raise FileNotFoundError(
-        "No Homebrew libomp.dylib found. Run `brew install libomp` or pass --homebrew-libomp."
+        "No Homebrew libomp formula found (expected opt/libomp/lib/libomp.dylib to match "
+        "CMakeLists.txt; Homebrew llvm's separate libomp is intentionally not auto-selected). "
+        "Run `brew install libomp` or pass --homebrew-libomp explicitly."
     )
 
 
@@ -88,39 +95,59 @@ def unify_torch_libomp(
     brew_libomp: Path,
     *,
     check_abi: bool = True,
-    compat_reader=get_dylib_compat_version,
+    compat_reader=None,
 ) -> dict:
-    """Reversibly point `torch_libomp` at `brew_libomp` after verifying ABI compatibility."""
+    """Reversibly point `torch_libomp` at `brew_libomp` after verifying ABI compatibility.
+
+    Links to `brew_libomp` verbatim (e.g. `/opt/homebrew/opt/libomp/lib/libomp.dylib`)
+    instead of pinning a versioned Cellar path, while comparing `.resolve()` inodes for
+    dyld deduplication and ABI checks.
+    """
     brew_resolved = brew_libomp.resolve()
     if not brew_resolved.exists():
-        raise FileNotFoundError(f"Target Homebrew libomp does not exist: {brew_resolved}")
+        raise FileNotFoundError(f"Target Homebrew libomp does not exist: {brew_libomp}")
 
-    if torch_libomp.is_symlink() and torch_libomp.resolve() == brew_resolved:
+    target_str = str(brew_libomp)
+    if (
+        torch_libomp.is_symlink()
+        and torch_libomp.exists()
+        and torch_libomp.resolve() == brew_resolved
+        and os.readlink(torch_libomp) == target_str
+    ):
         return {
             "action": "already_unified",
             "torch_libomp": str(torch_libomp),
-            "target": str(brew_resolved),
+            "target": target_str,
+            "resolved_target": str(brew_resolved),
         }
 
+    backup = torch_libomp.with_name(torch_libomp.name + BACKUP_SUFFIX)
+    abi_src = backup if (backup.exists() and torch_libomp.is_symlink()) else torch_libomp
+    if not abi_src.exists():
+        raise FileNotFoundError(
+            f"Cannot inspect or back up PyTorch libomp (missing or dangling symlink with no backup): {torch_libomp}"
+        )
+
     if check_abi:
-        t_ver = compat_reader(torch_libomp)
-        b_ver = compat_reader(brew_resolved)
+        reader = compat_reader if compat_reader is not None else get_dylib_compat_version
+        t_ver = reader(abi_src)
+        b_ver = reader(brew_resolved)
         if not t_ver or not b_ver or t_ver.split(".")[0] != b_ver.split(".")[0]:
             raise ValueError(
                 f"Incompatible libomp ABI major versions: torch={t_ver!r} vs homebrew={b_ver!r}"
             )
 
-    backup = torch_libomp.with_name(torch_libomp.name + BACKUP_SUFFIX)
     if not backup.exists():
         src = torch_libomp.resolve() if torch_libomp.is_symlink() else torch_libomp
         shutil.copy2(src, backup)
     if torch_libomp.exists() or torch_libomp.is_symlink():
         torch_libomp.unlink()
-    torch_libomp.symlink_to(brew_resolved)
+    torch_libomp.symlink_to(brew_libomp)
     return {
         "action": "unified",
         "torch_libomp": str(torch_libomp),
-        "target": str(brew_resolved),
+        "target": target_str,
+        "resolved_target": str(brew_resolved),
         "backup": str(backup),
     }
 
@@ -202,9 +229,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     out = {"torch_libomp": str(torch_libomp), "brew_libomp": str(brew_libomp)}
 
     if args.mode == "check":
-        out["unified"] = torch_libomp.is_symlink() and torch_libomp.resolve() == brew_libomp.resolve()
+        out["unified"] = (
+            torch_libomp.is_symlink()
+            and torch_libomp.exists()
+            and torch_libomp.resolve() == brew_libomp.resolve()
+        )
+        out["stable_symlink"] = torch_libomp.is_symlink() and os.readlink(torch_libomp) == str(brew_libomp)
         print(json.dumps(out, indent=2))
-        return 0 if out["unified"] else 1
+        return 0 if (out["unified"] and out["stable_symlink"]) else 1
     if args.mode == "apply":
         out["apply"] = unify_torch_libomp(torch_libomp, brew_libomp)
         ok, verify = verify_single_libomp_both_orders(args.python, brew_libomp)
