@@ -147,6 +147,31 @@ The native tifxyz directory must contain `x.tif`, `y.tif`, `z.tif`, and
 `volume_source.txt`. Use `--plan-only` to inspect occupied-chunk and patch
 counts without creating output.
 
+On a GPU too small for the model's trained patch, `--stream-activations-above
+EDGE` keeps activations larger than `EDGE`³ voxels in host memory and runs the
+convolutions that touch them in depth slabs. The model still sees the full
+trained patch and computes whole-patch normalisation statistics, so the output
+matches a plain run up to floating-point order. Smaller patches are not
+equivalent: they change the context and normalisation statistics.
+
+Host activations are kept in the dtype the GPU computed them in
+(`--stream-host-precision compute`, the default), so under `--amp-dtype fp16`
+they take half the host RAM of float32; normalisation still computes in
+float32. `--stream-host-precision float32` keeps the original float32 storage.
+For the 256³ `ink_3d_dino_guided` model in float16 on a 3 GB GTX 1060,
+`--stream-activations-above 64` used 0.9 GB of GPU memory, 8.4 GB of process
+RAM and 31-44 s per patch; float32 host storage needed over 12.7 GB of RAM.
+Leave at least that much RAM free: when it runs short, transfers slow down
+sharply. A threshold close to the GPU's capacity (128 on a 3 GB GPU) can stall
+on Windows, where the driver pages GPU memory to host RAM instead of failing.
+Where the GPU shares system memory, as on Apple silicon, streaming moves
+activations from GPU allocations into process memory in the same physical
+RAM, so it is not expected to lower total memory use. In one test reported
+on PR #2785 (Mac mini M4, 16 GB, torch 2.12.1, MPS, a randomly initialised
+4-level U-Net at 160^3), Metal allocations fell from 5.1 to 1.4 GB, but the
+peak process footprint stayed about the same (5.68 vs 5.62 GB) and inference
+was about 30% slower. The published checkpoints were not measured there.
+
 ## Checkpoints and metrics
 
 Training embeds the resolved JSON config in each checkpoint. Inference
