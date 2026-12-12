@@ -148,7 +148,8 @@ struct DarksFlats {
 // Replace occluded flat series with the open-beam reference and report whether any series changed.
 bool replace_occluded_flats(DarksFlats& d, const std::string& label, const std::string& scan_name, const std::function<void(const std::string&)>& log = nullptr);
 // progress(k): called as k more of the scan's dark and flat frames are done
-DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress = nullptr);
+// last_flats > 0 uses at most that many trailing frames of each flat series.
+DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress = nullptr, std::size_t last_flats = 0);
 // The same kept in cache_dir ("": nothing kept) as darks_flats_<scan>.bin (vc_tomography's array file: io/array_file.hpp),
 // valid for the dark and flat files it was made from (path, size, time of change), the frames taken from them and
 // the flats' ring current. Reducing a scan's 1200 frames takes most of a minute; reading them back a fraction of a second.

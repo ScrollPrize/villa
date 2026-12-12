@@ -168,7 +168,7 @@ std::array<double, 2> solve_2x2(double a11, double a12, double a21, double a22, 
 
 // ---------------------------------------------------------------- darks and flats
 
-DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress) {
+DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress, std::size_t last_flats) {
     DarksFlats out;
     out.rows = scan.rows;
     out.cols = scan.cols;
@@ -180,7 +180,9 @@ DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::si
     for (std::size_t k = 0; k < scan.flats.size(); ++k) {
         const FrameList& r = scan.flats[k];
         RawReader reader(r.files, r.dataset, scan.rows, scan.cols);
-        const auto f = mean_frames(reader, r.file_index.data(), r.frame_index.data(), r.size(), out.dark.data(), scan.flats_control_A[k].data(), kNominalCurrentA, progress);
+        const std::size_t first = last_flats && last_flats < r.size() ? r.size() - last_flats : 0;
+        const auto f = mean_frames(reader, r.file_index.data() + first, r.frame_index.data() + first, r.size() - first, out.dark.data(),
+                                   scan.flats_control_A[k].data() + first, kNominalCurrentA, progress);
         out.flats.insert(out.flats.end(), f.begin(), f.end());
     }
     return out;
@@ -386,6 +388,7 @@ std::string acquisition_fingerprint(const std::vector<const Scan*>& scans) {
                               .set("est_cor", num(sc->estimated_cor_from_motor_pix));
         h.update(meta.text());
         for (const auto* v : {&sc->unwrapped_angles_deg, &sc->z_translation_m, &sc->control_A, &sc->flats_unwrapped_angles_deg}) hash_values(h, *v);
+        for (const auto& currents : sc->flats_control_A) hash_values(h, currents);
         h.update(file_state(sc->master));
         for (const std::string& f : sc->referenced_files()) h.update(file_state(f));
     }

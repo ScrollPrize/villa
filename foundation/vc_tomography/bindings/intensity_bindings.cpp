@@ -158,17 +158,17 @@ void bind_intensity(nb::module_& m) {
         "(vc_tomography::calibration::lit_rows)");
     m.def(
         "reduce_darks_flats",
-        [](nb::handle scan, std::optional<std::function<void(std::size_t)>> progress) {
+        [](nb::handle scan, std::optional<std::function<void(std::size_t)>> progress, std::size_t last_flats) {
             const calibration::Scan s = scan_of(scan);
             std::function<void(std::size_t)> p = vc_tomography::py::py_callback(progress);
             calibration::DarksFlats d;
             {
                 nb::gil_scoped_release nogil;
-                d = calibration::reduce_darks_flats(s, p);
+                d = calibration::reduce_darks_flats(s, p, last_flats);
             }
             return darks_flats_tuple(d);
         },
-        "scan"_a, "progress"_a = nb::none(),
+        "scan"_a, "progress"_a = nb::none(), "last_flats"_a = 0,
         "(dark (rows, cols), flats (series, rows, cols)) of a scan exactly as nx2etf stores them (vc_tomography::calibration::reduce_darks_flats)");
     m.def(
         "reduced_darks_flats",

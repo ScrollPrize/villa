@@ -44,6 +44,12 @@ def test_refill_from_middle(sign):
     assert fit["x"][0] == pytest.approx(tau, rel=.01)
 
 
+@pytest.mark.parametrize("readout", [.3, .9])
+def test_refill_readout_fraction(readout):
+    x, n, T, E, pre, tau = refill(-1, readout=readout)
+    assert fit_refill_shots(x, n, T, E, pre)["x"][0] == pytest.approx(tau, rel=.01)
+
+
 def test_insufficient_shots_invalid_noise_and_invalid_inputs():
     x,n,T,E,pre,_ = refill(shots=5)
     assert fit_refill_shots(x,n,T,E,pre) is None

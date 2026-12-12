@@ -108,6 +108,8 @@ def acquisition(acq):
             d.update({key: int(t[key]) for key in ("first", "end") if key in t})
             stretches.append(d)
         d = dict(name=str(s.get("name", k)), mid_height=float(s.get("mid_height", 0.0)), stretches=stretches, moved_on_stage=bool(s.get("moved_on_stage", False)))
+        if "frames_per_turn" in s:
+            d["frames_per_turn"] = int(s["frames_per_turn"])
         if s.get("axis") is not None:
             d["axis"] = float(s["axis"])
         if s.get("on_stage") is not None:
@@ -440,7 +442,7 @@ def rolling_shutter_of(cal):
 # ---------------------------------------------------------------- the step
 
 def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, log=print, patch=128, reduce=0, projections="", rows_from_middle=False, radial_map=False, bin=1,
-                       cache_dir="", preset="default", check_blocked=True):
+                       cache_dir="", preset="default", check_blocked=True, share_detector_with=None):
     """The geometry calibration of the scans of one sample. scans: their master files, a scan with the rotation
     axis inside the detector's field first (a pair: the main scan, then the one moved sideways). row_time: seconds
     per stored row (signed), if it is known for this camera configuration (0: not known, done without); otherwise
@@ -458,6 +460,8 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     first if missing, so a reconstruction or mosaic given the same cache_dir does not read the dark and flat frames again.
     preset: "default" (exact full plan) or "fast" (sparse preview plan: PlanCounts::fast(), subsampled blocked-row scan,
     and early-stop tile orientation search). check_blocked: set False to skip scanning frames for blocked rows.
+    share_detector_with: another independent helix master with the same detector setup at a different
+    axis offset. Fit one map from both sets of internal comparisons, then refit this scan's motion alone.
     A mosaic's tiles (scans at different places on the rotation stage, the reference tile first) are also placed
     against each other: places_from_motors under the orientation whose comparisons register, the neighbours compared
     (plan_tiles), solve_tiles; the dict then holds "tiles" (pairs, blocks, motors_orientation, orientation_scores,
@@ -466,7 +470,7 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     (vc_tomography::calibration::geometry_calibration::calibrate_geometry; the same as `vc_tomography_calibration geometry`)"""
     from . import _core
     text = _core.calibrate_geometry([str(x) for x in scans], None if row_time is None else float(row_time), device, int(order), int(threads), int(patch), log, int(reduce), str(projections), bool(rows_from_middle), bool(radial_map), int(bin),
-                              str(cache_dir or ""), str(preset or "default"), bool(check_blocked))
+                              str(cache_dir or ""), str(preset or "default"), bool(check_blocked), str(share_detector_with or ""))
     return json.loads(text)
 
 

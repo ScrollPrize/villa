@@ -924,6 +924,7 @@ std::string SliceReconstructor::info_json() const {
         .set("mend_domain", Json::list().add(Json::whole_number(mx0)).add(Json::whole_number(mx1)))
         .set("legacy_reference", Json::of_bool(c.legacy_reference))
         .set("exposure_arc_bins", Json::of(exposure_arc_bins()))
+        .set("sharpness_weighting", Json::of_bool(!impl_->weight2.empty()))
         .set("rolling_shutter", Json::of(rolling_shutter()))
         .set("rolling_shutter_from_middle", Json::of_bool(rolling_shutter() != 0.0 && c.rolling_shutter_from_middle))
         .set("fan_per_column", Json::of(fan_per_column()))

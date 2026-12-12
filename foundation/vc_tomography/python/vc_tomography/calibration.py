@@ -27,10 +27,10 @@ Calibration = _core.IntensityCalibration
 ScanPlacement = _core.ScanPlacement
 
 
-def reduce_darks_flats(scan, progress=None):
+def reduce_darks_flats(scan, progress=None, *, last_flats=0):
     """dark (rows, cols) and flats (n_series, rows, cols) exactly as nx2etf stores them. progress(k): called as k more
-    of the scan's dark and flat frames are done. (vc_tomography::calibration::reduce_darks_flats)"""
-    return _core.reduce_darks_flats(scan, progress)
+    of the scan's dark and flat frames are done. last_flats > 0 selects the final N frames of each flat series. (vc_tomography::calibration::reduce_darks_flats)"""
+    return _core.reduce_darks_flats(scan, progress, last_flats)
 
 
 def reduced_darks_flats(scan, cache_dir=None, log=print):

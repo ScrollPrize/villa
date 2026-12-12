@@ -66,6 +66,9 @@ struct Options {
     bool fast = false;
     // Scan frames for rows blocked across the whole width (holder/mount). Set false to skip blocked-row reads.
     bool check_blocked = true;
+    // Independent single helix with the same detector setup at another axis offset.
+    // Only its within-scan matches constrain the common map. No rays are merged.
+    std::string share_detector_with;
     Log log;          // progress, a line at a time (none: silent)
 };
 // scans: the master files of the scans of one sample, a scan with the rotation axis inside its field first: the
@@ -195,6 +198,8 @@ struct ScanLayout {
     // scan's place d is an unknown of the solve either way: PHerc0343P's second scan, with the stages on the
     // rotation where they were, holds the sample 0.13 px from where the first does.
     bool moved_on_stage = false;
+    // Override the nominal step for exposure interpolation in a shared detector fit.
+    int frames_per_turn = 0;
 };
 struct Acquisition {
     int rows = 0, cols = 0, per_turn = 0;
@@ -533,6 +538,10 @@ inline GeometrySolution solve_geometry(const Acquisition& acq, const std::vector
 // are planned from (plan_tiles), not the places themselves. An error if the record names no such motors.
 constexpr int kMotorOrientations = 8;
 Parameters places_from_motors(const Acquisition& acq, const Parameters& p, int orientation = 0);
+// The place d of a scan whose stages stand (u, v) from the anchor's [px], under one of the eight orientations of the
+// motors' plane in the model's: what places_from_motors gives every tile, and what places a scan of another
+// calibration (a mosaic's reference, mosaic.hpp) on the same stages.
+std::array<double, 2> motor_displacement(int orientation, double u, double v);
 // Which of the eight the motors' plane is, from a trial: accepted[o][e], the patches edges[e] accepted with the tiles
 // placed under orientation o (places_from_motors(acq, p, o)). Taken: the orientation with the most, at least 16. It
 // is told from each other one on the edges the two place apart (a tile of the edge more than a pixel elsewhere)

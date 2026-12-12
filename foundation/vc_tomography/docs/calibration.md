@@ -183,6 +183,79 @@ pairs of neighbours, 82 unknowns. The tiles lie up to 42 stored pixels from the 
 From Python the parts are `geometry.places_from_motors`, `geometry.neighbours`, `geometry.plan_tiles`,
 `geometry.measure_tiles` and `geometry.solve_tiles`.
 
+#### A reference scan against a mosaic
+
+A scan of the whole sample on another detector at a coarser pixel can complete a mosaic's unrecorded rays (see
+[Reconstructing a scan](reconstruction.md#notes-by-scan-type)). Its own geometry calibration is made from it alone
+(`vc_tomography_calibration geometry <reference.h5> --out reference.json`). Where it stands against the mosaic is
+not in either file, and the records do not hold it: the motors give its place to tens of the mosaic's pixels, the
+pixel sizes are nominal, and nothing says which height one detector's rows see against the other's. It is
+measured:
+
+```
+vc_tomography_calibration reference mosaic.json reference.json --projections DIR --z 3110 6220 9330 \
+    --set "filters=paganin(delta_beta=1000)" --out mosaic_with_reference.json
+```
+
+- **What is measured.** The reference's place on the mosaic's canvas (`ax`, `ay`: where its rotation axis passes,
+  in the mosaic's pixels), its pixel over the mosaic's (`pixel_ratio`) and its heights against the mosaic's
+  (`height_um`), at each of the mosaic's slices given with `--z`.
+- **Heights.** A scan's slices count the rows its sample travels, and its calibration's `axial_scale` says how
+  many of those a row of the record is. A slice is therefore pixel / (1 + `axial_scale`) of the stage's travel, and
+  z = (slice + row origin) × that is a height of the stage the two scans share up to where their detectors stand:
+  z of the reference = z of the mosaic + `height_um`. The mosaic's `axial_scale` is its anchor's.
+- **How.** The tiles' rows of the slice and the reference's rows are brought onto the canvas' rays as the
+  reconstruction does. Over the rays a tile and the reference both recorded, the reconstruction relates the two
+  scans' values by a gain and a curve for the pair and a level per tile; what that leaves (the relation's
+  residual) is least where the reference stands right.
+  - *Height.* The reference's whole slices either side of where the records put it (`--rows`, default 24 of its
+    rows) are compared one by one, and the height is the minimum of a parabola through the squared residual at the
+    lowest and its two neighbours. The search moves on if the lowest is at an end.
+  - *Place and pixel ratio.* Gauss-Newton steps at that height: a ray's residual changes with the place by the
+    slope of the reference's rows along the columns. A step is kept when the residual falls and halved when not,
+    until it moves less than 0.01 px. `--no-ratio` leaves the pixel ratio as the records have it.
+  - The two are repeated until the height stays within 0.05 of the reference's rows.
+- **Where it starts.** From `--place AX AY` and `--height UM` if given, else from a `reference` entry the mosaic's
+  file already has, else from the records. The place may move `--slack` pixels (default 200) from there.
+- **The output file.** The mosaic's calibration, unchanged, with a `reference` entry: the scan it is of, the mean
+  over the slices of `ax`, `ay`, `pixel_ratio` and `height_um`, and under `slices` each slice's values, residual
+  before and after, relation and whether it settled. Nothing is written if a slice did not settle. A mosaic
+  opened on this file with that reference takes it from where it was measured.
+- **Settings.** `--set` takes the mosaic's settings and the reconstruction's parameters as `vc_tomography_reconstruct`
+  does. Measure with the projection filters the slices will be made with: the rows compared are the filtered ones.
+- **Checking it.** The slices should agree. On PHerc. 0608 three slices 7.5 mm apart, each started from the
+  records, give the place within 1.0 px, the pixel ratio within 0.00011 (3.39673, the records' 3.39691) and the
+  height within 0.45 µm (2300.05 µm); the records' place is 21 px and their height 7.8 µm (one row of the
+  reference) from that, and the residual falls from 0.0078–0.0088 at the records' place to 0.0056–0.0061. A
+  residual that falls little from the starting place, or slices that disagree by more than a row of the
+  reference, mean the sample gives the two scans too little in common at that height.
+
+On PHerc. 0608 (four tiles at 2.396 µm, a helix at 8.139 µm, GB10) a slice whose frames are local takes 3.5
+minutes, 1.5 of them reading the tiles' frames, and up to 68 GB. From Python:
+`vc_tomography.mosaic.measure_reference`; from C++: `MosaicReconstruction::measure_reference` and
+`calibration_with_reference` (`include/vc_tomography/mosaic.hpp`).
+
+### Sharing a detector map between independent helices
+
+For two full-resolution BLISS helices acquired with the same camera, optics, ROI, readout and timing,
+choose scans with the rotation axis at different detector columns. Each needs opposite views.
+Supply the signed row time in microseconds per stored row, or omit it if the primary has a usable refill.
+
+```bash
+vc_tomography_calibration geometry primary.h5 --share-detector-with other.h5 --out geometry.json
+```
+
+The two scans may have different views per turn. Each contributes only internal patch comparisons.
+The initial fit shares the map, roll and stage harmonics. The final fit keeps the map fixed and estimates
+the primary's motion and roll from its own views. Only the primary enters the reconstruction. Repeat
+with the masters exchanged for the other scan. Inspect `shared_detector.undetermined`, the opposite
+and full-turn residuals, and the image-derived row time before transferring the calibration.
+The Python equivalent is `geometry.calibrate_geometry([primary], share_detector_with=other)`.
+
+On partial mirrors, expose only detector files with verified complete byte coverage. A sparse placeholder
+can exist at the expected size and return zeros. Use a range-aware source or a separate directory with
+the master and links to complete files in the original relative layout.
+
 ### Options
 
 | Option | Meaning |
@@ -192,6 +265,7 @@ From Python the parts are `geometry.places_from_motors`, `geometry.neighbours`, 
 | `--rows-from-middle` | the camera reads both halves at once from the middle row |
 | `--order N` | polynomial order of the detector map (default 3; 0 for none) |
 | `--radial-map` | fit the map as one radial distortion |
+| `--share-detector-with MASTER` | estimate a polynomial map of order ≥ 2 with an independent full-resolution scan |
 | `--patch N` | patch size in stored pixels (default 128) |
 | `--reduce 1\|2` | measure on frames at 1/2 or 1/4 resolution |
 | `--bin B` | measure on frames read in bins of B × B stored pixels (their mean); not with `--reduce` |
@@ -249,6 +323,7 @@ The step does not run at 1/8: the overlap strips become too narrow.
 | `solution` | how the solve ended, residuals per kind of comparison, held (`undetermined`) and strongly correlated unknowns |
 | `report` | per scan: what is left of its opposite views (mean, once and twice per turn) and the row time those views imply; spread of axis, slope and axial scale over the scans; per pair of scans: residuals in frames, rows and columns |
 | `comparisons` | number of blocks, patch size, accepted patches per kind |
+| `reference` | only after `vc_tomography_calibration reference`: where a scan of the whole sample at a coarser pixel stands against this mosaic |
 
 ### Checking a calibration
 
@@ -275,6 +350,13 @@ free unknowns by name (`held=`, `freed=`).
 ```bash
 vc_tomography_calibration intensity HA TA [TA2 ...] --geometry geometry.json --out CAL
 ```
+
+BLISS scans use synchronous current samples for stationary frames and interpolate the N.2 monitor at
+N.1 trigger epochs for fly scans. Frames without usable timestamps fall back to the reference conversion's
+wall-clock estimate. `bliss.open_scan(path, monitor_epochs=False)` and `mode=legacy_reference` select that
+estimate for every frame. For a late-flat comparison, pass the result of
+`calibration.reduce_darks_flats(scan, last_flats=100)` as `reduced` to `mosaic.tile_reconstructor`.
+This uses the last 100 frames of each series and leaves the standard all-frame cache intact.
 
 The scans are master files or scan directories, in the order of the geometry calibration. The step computes:
 

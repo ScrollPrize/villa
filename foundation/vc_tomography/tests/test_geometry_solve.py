@@ -221,6 +221,9 @@ def test_shutter_timing_across_dropped_exposures(direction):
     rays = G.rays(acq, scan.parameters(), sightings)
     np.testing.assert_allclose(rays[:, 0], direction * times)
     np.testing.assert_allclose(rays[:, 2], [75, 25] - 2 * times)
+    # Pooled detector fit with another scan's step as the default.
+    pooled = dict(acq, per_turn=720, scans=[dict(scan.layout(), frames_per_turn=360)])
+    np.testing.assert_allclose(G.rays(pooled, scan.parameters(), sightings), rays)
 
     layout = dict(rows=101, cols=101, frames_per_turn=360, row_sign=-1., scans=[dict(
         name="scan", coarse_axis=50., stretches=[dict(name="helix", helix=True, frames=len(periods), offset=0)])])
@@ -1669,6 +1672,12 @@ def test_unknowns_the_lens_hardly_tells_apart_are_listed():
     scans = _tiles(rng)
     wide = G.solve_geometry(_acquisition(*scans), [], start=dict(about_height=120.0, scans=[dict(d=list(HEX[k])) for k in range(7)]), lens=_lens_patches(rng, scans, _edges(scans)))
     assert wide["correlated"] == []
+
+
+@pytest.mark.parametrize("kwargs", [dict(order=0), dict(radial_map=True), dict(bin=2), dict(projections="store")])
+def test_shared_detector_requires_polynomial_and_raw_frames(kwargs):
+    with pytest.raises(Exception, match="shared detector"):
+        G.calibrate_geometry(["primary.h5"], share_detector_with="donor.h5", device="cpu", **kwargs)
 
 
 def test_calibrate_geometry_preset_validation():

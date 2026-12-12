@@ -89,8 +89,12 @@ python -m vc_tomography.quick_slice MASTER --out DIR [--slice 0.5 ...] [--turns 
 calibrates one scan alone (a helical scan, or one tile of a mosaic) and writes full-resolution slices of it as TIFF
 and PNG; `MASTER` is on disk or remote. The scan may still be being recorded
 ([Calibration](calibration.md)). Of a remote scan only `--turns` turns of the helix around the first slice are read.
-The geometry is kept in `DIR/geometry.json` and the reduced darks and flats in `DIR/cal`, so a second call for
-other slices of the same turns reads the slices' rows alone. The rows' timing is taken as none and no detector map
+Quick slice caches geometry in `DIR/geometry.json` (or `DIR/quick_geometry.json` if the former is external)
+and reduced darks and flats in `DIR/cal`. It checks the master, frame count, remote interval and calibration
+options before reuse. `--share-detector-with MASTER` enables a shared cubic map for independent helices.
+For one tile, `--set sharpness_weighting=auto` measures the blur field from raw flats at full resolution.
+A weak fit leaves weighting off. Use `--set angle_interp=nearest --set exposure_arc=auto` for an exposure
+trial. The default measured-view mode disables that filter. The rows' timing is taken as none and no detector map
 is solved (`--row-time-us`, `--measure-row-time`, `--map-order` change that): a look at the data, not the
 calibration of a final volume. Measured on a tile of BM18's 1.7 um mosaic (81 400 frames of 1480 x 2528) from
 ESRF: the first slice of a scan 5 min 22 s (calibration 240 s for 20 GB, darks and flats 61 s for 9 GB), every
@@ -125,7 +129,7 @@ time. An existing folder is an error unless `--overwrite` is given.
 
 The calibration cache defaults to `OUT_ROOT/_calibration`. Pass the same `--cache_dir` to every run on one
 acquisition so the calibrations are made once. A geometry calibration the cache holds is reused only for the same
-scans read the same way (`--reduce`, `--bin`); otherwise it is made again and replaced. Runs at several
+scans read the same way (`--reduce`, `--bin`) with a matching row time when explicitly requested. Runs at several
 resolutions should each have their own cache, or share a `--set geometry=FILE`. The scans' reduced darks and flats
 are kept there too and shared by every step given the folder (see
 [Reduced darks and flats](calibration.md#reduced-darks-and-flats)).
@@ -225,7 +229,7 @@ changed with `--set paganin.delta_beta=500`.
 | Key | Default | Meaning |
 |---|---|---|
 | `geometry` | `geometry.json` in the cache | the geometry calibration file to use |
-| `row_time_us` | measured | the camera's row time, used only when the geometry calibration is made |
+| `row_time_us` | measured | the camera's signed row time. Changing it regenerates cached geometry. An explicit geometry file takes precedence |
 | `sld` | none | correction for the scintillator's long-range glare, e.g. `fraction=0.43,length=170,outside=lit`, or `json=FILE` for a BM18 calibration file. The values must be measured for the detector (`evaluation/calibrate_sld.py`). |
 | `beam_divergence` | `true` | FBP follows the beam's divergence within the slice, when the calibration knows the source distance |
 | `sharpness_weighting` | `auto` | weight the recordings of a ray by the detector's local sharpness at high frequencies. Uses about 5.6 GB more GPU memory per 32-slice chunk; `off` disables it. |
@@ -357,6 +361,64 @@ From Python: `vc_tomography.mosaic.canvas_reconstruction(projections, cal, ...)`
 `size` and `reconstruct(h_lo, h_hi, roi=None)`. From C++: `vc_tomography::MosaicReconstruction`
 (`include/vc_tomography/mosaic.hpp`). On the 19 tiles of PHercParis4 at a quarter (RTX 5090) the setup takes 18
 seconds and a slice of 9005 × 9005 pixels 7 seconds.
+
+*A reference for the rays no tile recorded.* A mosaic's tiles leave rays unrecorded wherever the sample is wider
+than they reach; the canvas takes the nearest recorded value of the row for them, which shades the slice slowly
+(most at the rim of a tile that borders unrecorded sample). When a scan of the whole sample on another detector
+at a coarser pixel was recorded in the same session, it can stand in for those rays. Where it stands against the
+mosaic is measured first, once per pair of scans (see
+[Calibration and alignment](calibration.md#a-reference-scan-against-a-mosaic)):
+
+```
+vc_tomography_calibration reference mosaic.json reference.json --projections PROJ --z 3110 6220 9330 \
+    --set "filters=paganin(delta_beta=1000)" --out mosaic_with_reference.json
+vc_tomography_reconstruct PROJ --set geometry=mosaic_with_reference.json --set reference=reference.json \
+    --set "filters=paganin(delta_beta=1000)" --z 6220 6221 --format tiff --tag with_reference
+```
+
+```python
+from vc_tomography import mosaic
+reference = dict(cal="reference.json")
+mosaic.measure_reference(PROJ, "mosaic.json", reference, slices=[3110, 6220, 9330], out="mosaic_with_reference.json",
+                         params={"filters": "paganin(delta_beta=1000)"})
+rec = mosaic.canvas_reconstruction(PROJ, "mosaic_with_reference.json", params={"filters": "paganin(delta_beta=1000)"},
+                                   reference=reference)
+img = rec.reconstruct(6220, 6221)[0]
+rec.relations      # per slice: air, gain, curve, residual, rays
+rec.levels         # per slice: every tile's level, absolute
+```
+
+- The reference is read through its own geometry calibration (`vc_tomography_calibration geometry` on that scan
+  alone) and its own pipeline, under the mosaic's parameters. Its rows are gathered on the canvas' rays and enter
+  the canvas' weighted mean at a small share of a tile's weight (`share`, default 0.01): a tile's rays stay the
+  tile's, and a ray no tile recorded is the reference's. The sinogram is as wide as the reference's field; the
+  canvas and the slices' pixels are unchanged.
+- What relates the two scans' values is solved per slice with the tiles' levels, over the rays a tile and the
+  reference both recorded: tile + level = gain (h - air) + curve (h - air)², one gain and one curve for the pair,
+  one level per tile; `air` is what the reference reads at the outer end of its rows, which must miss the sample.
+  The levels are then absolute (air reads 0), not relative to the anchor. `curve=False` leaves a gain alone.
+- This relation is one for all rays. Two materials whose attenuation changes differently between the two beams
+  (measured on PHerc. 0608 between 76 and 99 keV: papyrus 1.17 to 1.20, its case 1.04 to 1.07) are not told
+  apart by it; `relations[i]["residual"]` is what it leaves.
+- Where it stands: `ax`, `ay` (where its rotation axis passes through the canvas, in the mosaic's pixels),
+  `pixel_ratio` (its pixel over the mosaic's) and `height_um` (its heights against the mosaic's, in the stage's
+  travel). They are taken from the `reference` entry of the mosaic's calibration, which
+  `vc_tomography_calibration reference` writes; a value given in the `reference` dict takes its place. Without
+  either they come from the records (the motors, the nominal pixel sizes, the two detectors' middle rows at one
+  height), which do not measure them: `info()["reference"]["from"]` says which was used.
+- A slice between two of the reference's heights takes both, each by its part. The slices that can be made are
+  those of which the reference holds both heights (`doable`).
+- Tool settings: `--set reference=FILE` (its geometry calibration), `reference_projections=DIR` (default: the
+  mosaic's folder), `reference_scan=NAME`, `reference_taper=N` (columns at either end of its rows over which its
+  weight falls to nothing, default 64).
+- The reference's own fan is taken from its calibration, as a tile's is: the ray one of its columns records is
+  read at that column's parallel-ray direction (`info()["reference"]["fan_per_column"]`).
+- Frames at full resolution only (`reduce=0`, `bin=1`), kernels `measured` and `exposure`.
+
+From C++: `MosaicOptions::reference` (`MosaicReference`), and for rows already in memory `CanvasConfig::reference`
+with `MosaicCanvas::add_reference` (`include/vc_tomography/mosaic.hpp`). On PHerc. 0608 (four tiles at 2.396 µm,
+a helix at 8.139 µm; GB10) a slice of 22 207 × 22 207 pixels takes 170 to 185 s, 9 s of them the reference's two
+slices, and 47 GB.
 
 ## Reconstructing at reduced resolution
 

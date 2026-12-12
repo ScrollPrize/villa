@@ -28,13 +28,18 @@ const StretchLayout& stretch_of(const Acquisition& acq, const Sighting& g) {
     return sc.stretches[static_cast<std::size_t>(g.stretch)];
 }
 
+int exposure_steps(const Acquisition& acq, const Sighting& g) {
+    const int steps = acq.scans.at(static_cast<std::size_t>(g.scan)).frames_per_turn;
+    return steps > 0 ? steps : acq.per_turn;
+}
+
 double mid_row(const Acquisition& acq) { return (acq.rows - 1) / 2.0; }
 
 // the record at a sighting under a rows' timing, and what a change of that timing moves it by (model::now)
 model::At at_of(const Acquisition& acq, double row_time, const Sighting& g) {
     const StretchLayout& st = stretch_of(acq, g);
     const double lever = timing_rows(acq, g.row);
-    const auto index = [&](double dt) { return offset_frame(st.course.angle_deg, acq.per_turn, g.frame, row_time * lever + dt); };
+    const auto index = [&](double dt) { return offset_frame(st.course.angle_deg, exposure_steps(acq, g), g.frame, row_time * lever + dt); };
     const double t = index(0), after = index(0.5), before = index(-0.5);
     model::At at{at_frame(st.course.angle_deg, t) * (kPi / 180.0), at_frame(st.course.rows, t), acq.scans[static_cast<std::size_t>(g.scan)].mid_height, mid_row(acq), (acq.cols - 1) / 2.0, acq.per_depth};
     at.th_per_timing = lever * (at_frame(st.course.angle_deg, after) - at_frame(st.course.angle_deg, before)) * (kPi / 180.0);
@@ -357,8 +362,8 @@ std::array<double, 3> residual_of(const Acquisition& acq, const Parameters& p, B
     // B's angle per frame around the sighting
     const auto& angles = sb.course.angle_deg;
     const double dt = row_time * timing_rows(acq, c.b.row);
-    const double step = at_frame(angles, offset_frame(angles, acq.per_turn, c.b.frame, dt + 0.5))
-                      - at_frame(angles, offset_frame(angles, acq.per_turn, c.b.frame, dt - 0.5));
+    const double step = at_frame(angles, offset_frame(angles, exposure_steps(acq, c.b), c.b.frame, dt + 0.5))
+                      - at_frame(angles, offset_frame(angles, exposure_steps(acq, c.b), c.b.frame, dt - 0.5));
     const double dth = wrap180(b.angle_deg - a.angle_deg - (c.opposite ? 180.0 : 0.0));
     return {step != 0 ? dth / step : 0.0, r[1], r[0]};
 }
@@ -367,7 +372,7 @@ std::array<double, 3> residual_of(const Acquisition& acq, const Parameters& p, B
 }  // namespace
 
 double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g) {
-    return offset_frame(stretch_of(acq, g).course.angle_deg, acq.per_turn, g.frame, row_time * timing_rows(acq, g.row));
+    return offset_frame(stretch_of(acq, g).course.angle_deg, exposure_steps(acq, g), g.frame, row_time * timing_rows(acq, g.row));
 }
 
 Parameters empty_parameters(const Acquisition& acq) {

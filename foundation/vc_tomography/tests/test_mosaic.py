@@ -31,6 +31,19 @@ def standalone_tile(tmp_path):
     return master, cal, axis
 
 
+def test_tile_uses_requested_arc_and_sharpness(standalone_tile):
+    master, cal, _ = standalone_tile
+    params = dict(angle_interp="nearest", exposure_arc=.85, sharpness_weighting=[.01, 0, 0, .01, 0, 0])
+    rec, _ = M.tile_reconstructor(master, cal, "T0", params=params, device="cpu", log=None)
+    assert rec.info["exposure_arc_bins"] == pytest.approx(.85)
+    assert rec.info["sharpness_weighting"]
+    lines = []
+    params.update(angle_interp="views", sharpness_weighting="off")
+    rec, _ = M.tile_reconstructor(master, cal, "T0", params=params, device="cpu", log=lines.append)
+    assert rec.info["exposure_arc_bins"] == 0 and not rec.info["sharpness_weighting"]
+    assert any("exposure_arc is disabled" in line for line in lines)
+
+
 def test_standalone_tile_covers_the_far_detector_edge(standalone_tile):
     from test_reconstruct_tool import COLS
     master, cal, axis = standalone_tile
@@ -64,3 +77,27 @@ def test_tile_checks_supplied_calibration(tmp_path, dark_shape, flat_shape, erro
     reduced = np.ones(dark_shape, np.float32), np.ones(flat_shape, np.float32)
     with pytest.raises(ValueError, match=error):
         M.tile_reconstructor(master, {"layout": {}}, "T0", reduced=reduced, device="cpu")
+
+
+def test_quick_slice_cache_tracks_calibration_requests(standalone_tile, tmp_path, monkeypatch):
+    from vc_tomography import geometry, quick_slice
+
+    master, cal, _ = standalone_tile
+    calls = []
+
+    def fit(scans, **kw):
+        calls.append(kw)
+        return dict(cal)
+
+    monkeypatch.setattr(geometry, "calibrate_geometry", fit)
+    out = tmp_path / "slices"
+    out.mkdir()
+    external = out / "geometry.json"
+    external.write_text('{"custom":true}')
+    args = [str(master), "--device", "cpu", "--out", str(out)]
+    for extra in [[], [], ["--row-time-us", "-10.2"], ["--row-time-us", "-10.2", "--map-order", "2"]]:
+        assert quick_slice.main(args + extra) == 0
+    assert external.read_text() == '{"custom":true}'
+    assert len(calls) == 3
+    assert calls[0]["row_time"] == 0 and calls[1]["row_time"] == pytest.approx(-10.2e-6)
+    assert calls[2]["order"] == 2

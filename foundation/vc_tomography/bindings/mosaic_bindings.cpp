@@ -43,7 +43,7 @@ void bind_mosaic(nb::module_& m) {
                              "tiles: (rot_center, ax, ay, cols) of each, the axis' column in its rows and where the axis passes through the canvas.")
         .def("__init__",
              [](MosaicCanvas* self, int n_angles, const std::vector<std::array<double, 4>>& tiles, double pixel_size_m, const std::string& device, int half, int taper, bool levels,
-                int level_step, const std::string& bp_interp, int bp_oversample, const std::string& ramp_filter_name, const std::vector<float>& ramp_filter_par, int anchor, bool rebin_angles, const std::vector<std::vector<float>>& fans, const std::string& rebin_kernel, const std::vector<double>& exposure_gates, double exposure_fade) {
+                int level_step, const std::string& bp_interp, int bp_oversample, const std::string& ramp_filter_name, const std::vector<float>& ramp_filter_par, int anchor, bool rebin_angles, const std::vector<std::vector<float>>& fans, const std::string& rebin_kernel, const std::vector<double>& exposure_gates, double exposure_fade, const nb::object& reference) {
                  CanvasConfig c;
                  c.device = parse_device(device);
                  c.n_angles = n_angles, c.half = half, c.pixel_size_m = pixel_size_m, c.taper = taper, c.levels = levels, c.level_step = level_step;
@@ -52,6 +52,27 @@ void bind_mosaic(nb::module_& m) {
                  c.rebin_angles = rebin_angles;
                  c.rebin_kernel = rebin_kernel;
                  c.exposure_fade = exposure_fade;
+                 if (!reference.is_none()) {
+                     const nb::dict r = nb::cast<nb::dict>(reference);
+                     CanvasReference& f = c.reference;
+                     for (auto [key, value] : r) {
+                         const std::string k = nb::cast<std::string>(key);
+                         if (k == "cols") f.cols = nb::cast<int>(value);
+                         else if (k == "n_angles") f.n_angles = nb::cast<int>(value);
+                         else if (k == "rot_center") f.rot_center = nb::cast<double>(value);
+                         else if (k == "ax") f.ax = nb::cast<double>(value);
+                         else if (k == "ay") f.ay = nb::cast<double>(value);
+                         else if (k == "pixel_ratio") f.pixel_ratio = nb::cast<double>(value);
+                         else if (k == "taper") f.taper = nb::cast<int>(value);
+                         else if (k == "share") f.share = nb::cast<double>(value);
+                         else if (k == "curve") f.curve = nb::cast<bool>(value);
+                         else if (k == "air") f.air = nb::cast<double>(value);
+                         else if (k == "slack") f.slack = nb::cast<double>(value);
+                         else if (k == "fan") f.fan = nb::cast<std::vector<float>>(value);
+                         else require(false, "reference: cols, n_angles, rot_center, ax, ay, pixel_ratio, taper, share, curve, air, slack, fan");
+                     }
+                     require(f.cols > 0, "reference: cols and n_angles of its rows");
+                 }
                  require(exposure_gates.empty() || exposure_gates.size() == tiles.size(), "expected one exposure gate in radians per tile");
                  require(fans.empty() || fans.size() == tiles.size(), "expected one fan table per tile");
                  for (std::size_t i = 0; i < tiles.size(); ++i) {
@@ -62,7 +83,7 @@ void bind_mosaic(nb::module_& m) {
                  new (self) MosaicCanvas(c, std::move(t));
              },
              "n_angles"_a, "tiles"_a, "pixel_size_m"_a, "device"_a = "cpu", "half"_a = 0, "taper"_a = 0, "levels"_a = true, "level_step"_a = 25, "bp_interp"_a = "bspline3",
-             "bp_oversample"_a = 2, "ramp_filter_name"_a = "ramlak", "ramp_filter_par"_a = std::vector<float>{}, "anchor"_a = 0, "rebin_angles"_a = true, "fans"_a = std::vector<std::vector<float>>{}, "rebin_kernel"_a = "exposure", "exposure_gates"_a = std::vector<double>{}, "exposure_fade"_a = 600.)
+             "bp_oversample"_a = 2, "ramp_filter_name"_a = "ramlak", "ramp_filter_par"_a = std::vector<float>{}, "anchor"_a = 0, "rebin_angles"_a = true, "fans"_a = std::vector<std::vector<float>>{}, "rebin_kernel"_a = "exposure", "exposure_gates"_a = std::vector<double>{}, "exposure_fade"_a = 600., "reference"_a = nb::none())
         .def_prop_ro("size", &MosaicCanvas::size, "pixels a side")
         .def_prop_ro("exposure_weighted", &MosaicCanvas::exposure_weighted)
         .def_prop_ro("half", &MosaicCanvas::half, "the middle pixel: the anchor's rotation axis")
@@ -81,6 +102,49 @@ void bind_mosaic(nb::module_& m) {
              },
              "tile"_a, "y"_a, "rows"_a, "weights"_a, "angles"_a,
              "tile's rows of slice y: (n_angles, cols) -log values, their measured weights, and the angle of every row [rad] (u = x cos a + y sin a + rot_center)")
+        .def("add_reference",
+             [](MosaicCanvas& c, int y, Rows rows, Rows weights, Angles angles, double part) {
+                 const std::size_t n = rows.size();
+                 const CanvasReference& f = c.config().reference;
+                 require(f.cols > 0, "add_reference: the canvas has no reference");
+                 require(weights.shape(0) == rows.shape(0) && weights.shape(1) == rows.shape(1), "add_reference: rows and weights of one shape");
+                 require(static_cast<int>(rows.shape(0)) == f.n_angles && static_cast<int>(rows.shape(1)) == f.cols && angles.shape(0) == rows.shape(0),
+                         "add_reference: (reference n_angles, reference cols) rows and an angle per row");
+                 nb::gil_scoped_release nogil;
+                 staged(c.config().device, [&](const float* r, const float* w) { c.add_reference(y, r, w, angles.data(), part); }, to_device(rows.data(), n), to_device(weights.data(), n));
+             },
+             "y"_a, "rows"_a, "weights"_a, "angles"_a, "part"_a = 1.0,
+             "the reference's rows of slice y (after the slice's view angles or its first tile): -log values, their measured weights, the angle of every row [rad]; "
+             "part: of a slice between two of its heights, the part this height has (a slice's parts add up to 1)")
+        .def("clear_reference", &MosaicCanvas::clear_reference, "y"_a, "forget the reference's rows of slice y (the tiles' stay)")
+        .def("move_reference", &MosaicCanvas::move_reference, "ax"_a, "ay"_a, "pixel_ratio"_a,
+             "the reference's place and pixel ratio, while no slice holds rows of it; within the reference's `slack` of what the canvas was made with")
+        .def("compare_reference",
+             [](MosaicCanvas& c, int y, bool step, bool ratio) {
+                 ReferenceStep s;
+                 s.with_ratio = ratio;
+                 CanvasRelation r;
+                 {
+                     nb::gil_scoped_release nogil;
+                     r = c.compare_reference(y, step ? &s : nullptr);
+                 }
+                 nb::dict out;
+                 out["air"] = r.air, out["gain"] = r.gain, out["curve"] = r.curve, out["residual"] = r.residual, out["rays"] = r.rays;
+                 if (step) out["step"] = nb::make_tuple(s.ax, s.ay, s.ratio);
+                 return out;
+             },
+             "y"_a, "step"_a = false, "ratio"_a = true,
+             "what relates the reference to the tiles in slice y as it stands, before the slice is made; step: also the Gauss-Newton step (ax, ay [px], ratio "
+             "[relative]) of its place that lessens the residual (ratio False: of ax and ay alone)")
+        .def("relation",
+             [](const MosaicCanvas& c, int y) {
+                 const CanvasRelation& r = c.relation(y);
+                 nb::dict out;
+                 out["air"] = r.air, out["gain"] = r.gain, out["curve"] = r.curve, out["residual"] = r.residual, out["rays"] = r.rays;
+                 return out;
+             },
+             "y"_a, "what relates the reference's values to the tiles' in slice y (once made): tile + level = gain (h - air) + curve (h - air)^2")
+        .def_prop_ro("sinogram_size", &MosaicCanvas::sinogram_size, "columns of the sinogram (size, or with a reference what its field reaches)")
         .def("slice",
              [](MosaicCanvas& c, int y, std::optional<std::array<int, 4>> roi, bool debug) -> nb::object {
                  const std::optional<SliceRoi> r = roi_of(roi);
@@ -92,7 +156,7 @@ void bind_mosaic(nb::module_& m) {
                      c.slice(y, data(out), r ? &*r : nullptr, debug ? &d : nullptr);
                  }
                  if (!debug) return nb::cast(out);
-                 nb::dict got = debug_dict(d, static_cast<std::size_t>(c.config().n_angles), static_cast<std::size_t>(c.size()));
+                 nb::dict got = debug_dict(d, static_cast<std::size_t>(c.config().n_angles), static_cast<std::size_t>(c.sinogram_size()));
                  got["slice"] = out;
                  return got;
              },
@@ -108,9 +172,29 @@ void bind_mosaic(nb::module_& m) {
         .def("__init__",
              [](MosaicReconstruction* self, const std::string& projections, const std::string& geometry, const std::string& device, const std::string& params, int reduce,
                 const std::string& projection_store, const std::string& cache_dir, int taper, bool levels, bool keep_tiles, std::optional<std::function<void(const std::string&)>> log, bool rebin_angles, const std::string& rebin_kernel,
-                int bin) {
+                int bin, const nb::object& reference) {
                  MosaicOptions o;
                  o.bin = bin;
+                 if (!reference.is_none()) {
+                     MosaicReference& f = o.reference;
+                     for (auto [key, value] : nb::cast<nb::dict>(reference)) {
+                         const std::string k = nb::cast<std::string>(key);
+                         if (k == "geometry") f.geometry = nb::cast<std::string>(value);
+                         else if (k == "projections") f.projections = nb::cast<std::string>(value);
+                         else if (k == "scan") f.scan = nb::cast<std::string>(value);
+                         else if (k == "ax") f.ax = nb::cast<double>(value);
+                         else if (k == "ay") f.ay = nb::cast<double>(value);
+                         else if (k == "height_um") f.height_um = nb::cast<double>(value);
+                         else if (k == "pixel_ratio") f.pixel_ratio = nb::cast<double>(value);
+                         else if (k == "slack") f.slack = nb::cast<double>(value);
+                         else if (k == "taper") f.taper = nb::cast<int>(value);
+                         else if (k == "share") f.share = nb::cast<double>(value);
+                         else if (k == "curve") f.curve = nb::cast<bool>(value);
+                         else if (k == "air") f.air = nb::cast<double>(value);
+                         else require(false, "reference: geometry, projections, scan, ax, ay, pixel_ratio, height_um, slack, taper, share, curve, air");
+                     }
+                     require(!f.geometry.empty(), "reference: its geometry calibration (text)");
+                 }
                  o.device = parse_device(device);
                  o.params = params, o.reduce = reduce, o.projection_store = projection_store, o.cache_dir = cache_dir, o.taper = taper, o.levels = levels, o.keep_tiles = keep_tiles;
                  o.log = python_log(log);
@@ -120,7 +204,7 @@ void bind_mosaic(nb::module_& m) {
                  new (self) MosaicReconstruction(projections, geometry, std::move(o));
              },
              "projections"_a, "geometry"_a, "device"_a = "cuda", "params"_a = "{}", "reduce"_a = 0, "projection_store"_a = "", "cache_dir"_a = "", "taper"_a = 200, "levels"_a = true,
-             "keep_tiles"_a = false, "log"_a = nb::none(), "rebin_angles"_a = true, "rebin_kernel"_a = "exposure", "bin"_a = 1,
+             "keep_tiles"_a = false, "log"_a = nb::none(), "rebin_angles"_a = true, "rebin_kernel"_a = "exposure", "bin"_a = 1, "reference"_a = nb::none(),
              "bin b > 1 (reduce 0): every tile's frames read in bins of b x b stored pixels, their mean")
         .def_prop_ro("doable", &MosaicReconstruction::doable, "slices [lo, hi) every tile can give")
         .def_prop_ro("max_chunk", &MosaicReconstruction::max_chunk)
@@ -129,6 +213,50 @@ void bind_mosaic(nb::module_& m) {
         .def("info", &MosaicReconstruction::info_json, "doable, size, half, n_angles, pixel_size_m, reduce, bin, row_origin, tiles and what every tile's pipeline is given, as JSON text")
         .def_prop_ro("levels", [](const MosaicReconstruction& r) { return r.levels(); }, "of the last chunk, per slice: every tile's level")
         .def_prop_ro("angle_spread", [](const MosaicReconstruction& r) { return r.angle_spread(); }, "of the last chunk, per slice [bins]")
+        .def("measure_reference",
+             [](MosaicReconstruction& r, const std::vector<int>& slices, int rows, bool ratio, int iterations) {
+                 ReferenceSearch search;
+                 search.rows = rows, search.ratio = ratio, search.iterations = iterations;
+                 std::vector<ReferenceMeasurement> measured;
+                 std::string calibration;
+                 {
+                     nb::gil_scoped_release nogil;
+                     for (int h : slices) measured.push_back(r.measure_reference(h, search));
+                     calibration = r.calibration_with_reference(measured);
+                 }
+                 const auto relation = [](const CanvasRelation& q) {
+                     nb::dict d;
+                     d["air"] = q.air, d["gain"] = q.gain, d["curve"] = q.curve, d["residual"] = q.residual, d["rays"] = q.rays;
+                     return d;
+                 };
+                 nb::list each;
+                 for (const ReferenceMeasurement& m : measured) {
+                     nb::dict d;
+                     d["slice"] = m.slice, d["ax"] = m.ax, d["ay"] = m.ay, d["pixel_ratio"] = m.pixel_ratio, d["height_um"] = m.height_um, d["reference_slice"] = m.reference_slice;
+                     d["at_start"] = relation(m.at_start), d["relation"] = relation(m.relation);
+                     d["heights"] = m.heights, d["residuals"] = m.residuals, d["iterations"] = m.iterations, d["converged"] = m.converged;
+                     each.append(d);
+                 }
+                 nb::dict out;
+                 out["slices"] = each, out["calibration"] = calibration;
+                 return out;
+             },
+             "slices"_a, "rows"_a = 24, "ratio"_a = true, "iterations"_a = 30,
+             "with a reference: where it stands against the mosaic (its place ax, ay, its pixel_ratio, its height_um), measured at each of the mosaic's slices given "
+             "from the relation's residual over the rays a tile and it both recorded (MosaicReconstruction::measure_reference). rows: heights of the reference tried "
+             "either side of where it starts; ratio False: its pixel ratio is not measured. Returns `slices` (one measurement each) and `calibration`: the mosaic's "
+             "calibration text with the mean written into it as \"reference\". The reconstruction itself is left as it was.")
+        .def_prop_ro("relations",
+                     [](const MosaicReconstruction& r) {
+                         nb::list out;
+                         for (const CanvasRelation& q : r.relations()) {
+                             nb::dict d;
+                             d["air"] = q.air, d["gain"] = q.gain, d["curve"] = q.curve, d["residual"] = q.residual, d["rays"] = q.rays;
+                             out.append(d);
+                         }
+                         return out;
+                     },
+                     "with a reference, of the last chunk, per slice: tile + level = gain (h - air) + curve (h - air)^2, the residual's rms and the rays compared")
         .def("reconstruct",
              [](MosaicReconstruction& r, int h_lo, int h_hi, std::optional<std::array<int, 4>> roi, bool debug) -> nb::object {
                  require(h_hi > h_lo, "reconstruct: h_hi > h_lo");
@@ -142,9 +270,9 @@ void bind_mosaic(nb::module_& m) {
                  }
                  if (!debug) return nb::cast(out);
                  const std::string info = r.info_json();
-                 const std::size_t n_angles = nb::cast<std::size_t>(json_loads(info)["n_angles"]);
+                 const std::size_t n_angles = nb::cast<std::size_t>(json_loads(info)["n_angles"]), width = nb::cast<std::size_t>(json_loads(info)["sinogram_size"]);
                  nb::list per_slice;
-                 for (const CanvasDebug& s : d) per_slice.append(debug_dict(s, n_angles, static_cast<std::size_t>(r.size())));
+                 for (const CanvasDebug& s : d) per_slice.append(debug_dict(s, n_angles, width));
                  nb::dict got;
                  got["slices"] = out;
                  got["debug"] = per_slice;

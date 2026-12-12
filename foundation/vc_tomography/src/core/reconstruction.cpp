@@ -178,6 +178,38 @@ int full_slice_size(double axis, double detector_width) {
     return static_cast<int>(std::nearbyint(2.0 * reach)) + 1;
 }
 
+double resolve_exposure_arc(const Json& params, const calibration::Scan& scan) {
+    const Json& v = member(params, "exposure_arc");
+    if (v.is(Json::String) && lower(strip(v.string)) == "auto") return scan.exposure_arc.value_or(0.0);
+    return number_of(v, "exposure_arc");
+}
+
+template <class AutoField>
+std::string resolve_sharpness_weighting(const Json& params, AutoField field) {
+    const Json& v = member(params, "sharpness_weighting");
+    const auto join = [](const std::vector<double>& x) {
+        std::string out;
+        char b[32];
+        for (double e : x) {
+            std::snprintf(b, sizeof b, "%.6g", e);
+            out += (out.empty() ? "" : ":") + std::string(b);
+        }
+        return out;
+    };
+    if (v.is(Json::Null)) return std::string();
+    if (v.is(Json::Array)) {
+        std::vector<double> x;
+        for (const Json& e : v.array) x.push_back(number_of(e, "sharpness_weighting"));
+        if (x.size() != 6) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
+        return join(x);
+    }
+    const std::string t = lower(strip(text_of(v)));
+    if (t.empty() || t == "off" || t == "none") return std::string();
+    if (t == "auto") return join(field());
+    if (std::count(t.begin(), t.end(), ':') != 5) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
+    return text_of(v);
+}
+
 }  // namespace
 
 std::string build_revision() {
@@ -257,13 +289,19 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
                 return v && v->is(Json::Number) ? v->number : otherwise;
             };
             same = same && number("reduce", 0) == reduce && number("bin", 1) == bin;
+            if (same && !row_time_us.empty()) {
+                const Json* timing = doc.find("row_time");
+                const Json* seconds = timing && timing->is(Json::Object) ? timing->find("seconds_per_row") : nullptr;
+                const double requested = number_of(Json::of(row_time_us), "row_time_us") * 1e-6;
+                same = seconds && seconds->is(Json::Number) && std::abs(seconds->number - requested) < 1e-15;
+            }
         } catch (const Error&) {
         }
         if (same) {
             say(log, "geometry calibration loaded from " + path);
             return {absolute(path), raw};
         }
-        say(log, "geometry calibration " + path + ": other scans, frames read otherwise (reduce, bin) or unreadable, made again");
+        say(log, "geometry calibration " + path + ": different scans, frame sampling or row time, or unreadable, made again");
     }
     say(log, "geometry calibration of the scans (vc_tomography_calibration geometry: layout, rows' timing, comparisons, solve) ...");
     calibration::geometry_calibration::Options opt;
@@ -455,35 +493,9 @@ struct Reconstruction::Impl {
     }
 
     double beam_divergence() const { return legacy() || !truth(member(params, "beam_divergence")) ? 0.0 : fan; }
-    double exposure_arc() const {
-        const Json& v = member(params, "exposure_arc");
-        if (v.is(Json::String) && lower(strip(v.string)) == "auto") return main().exposure_arc.value_or(0.0);
-        return number_of(v, "exposure_arc");
-    }
-
+    double exposure_arc() const { return resolve_exposure_arc(params, main()); }
     std::string sharpness_weighting() const {
-        const Json& v = member(params, "sharpness_weighting");
-        const auto join = [](const std::vector<double>& x) {
-            std::string out;
-            char b[32];
-            for (double e : x) {
-                std::snprintf(b, sizeof b, "%.6g", e);
-                out += (out.empty() ? "" : ":") + std::string(b);
-            }
-            return out;
-        };
-        if (v.is(Json::Null)) return std::string();
-        if (v.is(Json::Array)) {
-            std::vector<double> x;
-            for (const Json& e : v.array) x.push_back(number_of(e, "sharpness_weighting"));
-            if (x.size() != 6) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
-            return join(x);
-        }
-        const std::string t = lower(strip(text_of(v)));
-        if (t.empty() || t == "off" || t == "none") return std::string();
-        if (t == "auto") return join(intensity.detector_blur.field);
-        if (std::count(t.begin(), t.end(), ':') != 5) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
-        return text_of(v);
+        return resolve_sharpness_weighting(params, [&] { return intensity.detector_blur.field; });
     }
 
     void build() {
@@ -534,7 +546,8 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     check_reduce(I.options.reduce);
     FrameGrid::of(I.options.reduce, I.options.bin);  // (checks the two)
     if (I.options.reduce && I.options.projection_store.empty()) throw Error("frames read reduced are a projection store's: give the store (vc_tomography_projections_zarr, or the downloader's --zarr)");
-    std::vector<calibration::Scan> found = calibration::discover_scans(projections);
+    I.params = Json::parse(update_parameters(default_parameters(), params.empty() ? "{}" : params));
+    std::vector<calibration::Scan> found = calibration::discover_scans(projections, 3, false, !I.legacy());
     std::string said;
     for (const int k : calibration::pair_companions(found)) {  // the family: the scan with the axis in its field first
         I.scans.push_back(std::move(found[static_cast<std::size_t>(k)]));
@@ -552,7 +565,6 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     if (!I.options.projection_store.empty())
         say(I.options.log, "frames from " + I.options.projection_store + " (" + I.grid().text() + "), those the geometry calibration was made on");
     if (I.options.bin > 1) say(I.options.log, "frames read in bins of " + std::to_string(I.options.bin) + " x " + std::to_string(I.options.bin) + " stored pixels (their mean)");
-    I.params = Json::parse(update_parameters(default_parameters(), params.empty() ? "{}" : params));  // (the mode is checked before the calibration)
     I.calibrate();
     I.build();
 }
@@ -560,8 +572,11 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
 Reconstruction::~Reconstruction() = default;
 
 void Reconstruction::set_parameters(const std::string& changes) {
+    const bool was_legacy = impl_->legacy();
     impl_->params = Json::parse(update_parameters(impl_->params.text(), changes));
-    if (impl_->geometry_request() != impl_->geometry_key) impl_->calibrate();  // another geometry calibration: the frame and the terms again
+    if (impl_->legacy() != was_legacy)
+        for (auto& scan : impl_->scans) scan = calibration::open_scan(scan.master, !impl_->legacy());
+    if (impl_->legacy() != was_legacy || impl_->geometry_request() != impl_->geometry_key) impl_->calibrate();  // another geometry calibration: the frame and the terms again
     impl_->build();
 }
 
@@ -919,8 +934,12 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     cfg.legacy_reference = false;
     apply_parameters(p, cfg, o.external_backprojector, nullptr);
     if (!cfg.grid_size) cfg.grid_size = full_slice_size(rot_center, cols);
-    cfg.exposure_arc = 0.0;
-    cfg.sharpness_weighting.clear();
+    cfg.exposure_arc = resolve_exposure_arc(p, scan);
+    cfg.sharpness_weighting = resolve_sharpness_weighting(p, [&] {
+        if (store_flats || f != 1) throw Error("tile sharpness_weighting=auto requires full resolution and raw flats");
+        const auto blur = calibration::measure_detector_blur(scan, red.dark.data(), 200, o.log);
+        return blur.field;
+    });
     cfg.rolling_shutter = rad_per_row / (step_deg * (M_PI / 180.0)) * (rows - 1);
     cfg.rolling_shutter_from_middle = rows_from_middle;
     cfg.fan_per_column = truth(member(p, "beam_divergence")) ? joined.fan() * f : 0.0;
@@ -929,6 +948,8 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);
+    if (out.reconstructor->angle_interp() == "views" && cfg.exposure_arc != 0)
+        say(o.log, "note: exposure_arc is disabled with angle_interp=views (angle_interp=nearest applies it)");
     return out;
 }
 

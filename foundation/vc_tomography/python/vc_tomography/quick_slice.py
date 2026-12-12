@@ -10,8 +10,8 @@ of each frame only the rows a slice needs, nothing written to disk. The scan may
 
 Steps, each with its time:
   1. the geometry calibration of the scan alone (`vc_tomography_calibration geometry MASTER`), kept as
-     DIR/geometry.json and used again by a later call. Remove the file after a scan in progress has grown: a
-     calibration places the frames it saw. The rows' timing (the camera's rolling shutter) is taken as none
+     DIR/geometry.json and reused for the same completed scan and calibration settings.
+     --share-detector-with MASTER fits a common map with a second independent helix. The rows' timing (the camera's rolling shutter) is taken as none
      unless --row-time-us gives it or --measure-row-time asks for it to be measured, which needs a ring refill
      among the frames and fails without one; without it the outer part of a slice is smeared by up to about the
      angle of one frame. No detector map is solved (--map-order 0): the views of one scan alone do not determine
@@ -54,7 +54,8 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--slice", type=float, nargs="+", default=[0.5], dest="slices")
     ap.add_argument("--row-time-us", type=float, default=0.0, help="microseconds per stored row (signed); default 0: none")
-    ap.add_argument("--map-order", type=int, default=0, help="order of the detector map's polynomial; default 0: no map (one scan's own views do not determine one)")
+    ap.add_argument("--map-order", type=int, help="order of the detector map (default 3 with a shared detector, 0 otherwise)")
+    ap.add_argument("--share-detector-with", help="independent helix master with the same detector setup at another axis offset")
     ap.add_argument("--measure-row-time", action="store_true", help="measure the rows' timing from a ring refill among the frames")
     ap.add_argument("--filters", default=None, help='a filter chain, e.g. "paganin(delta_beta=200)"; default: the ramp filter alone')
     ap.add_argument("--angle-subset", default=None, help='interleaved projection subset, e.g. "0/4" for 4x faster preview')
@@ -67,6 +68,8 @@ def main(argv=None):
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--stream_dir", default=None)
     a = ap.parse_args(argv)
+    if a.map_order is None:
+        a.map_order = 3 if a.share_detector_with else 0
 
     import numpy as np
     import tifffile
@@ -109,18 +112,38 @@ def main(argv=None):
         if hidden:
             vc_tomography.hide_remote_files(hidden)
 
-    cal_path = os.path.join(a.out, "geometry.json")
-    if not os.path.exists(cal_path):
+    donor = bliss.open_scan(a.share_detector_with) if a.share_detector_with else None
+    limited = vc_tomography.is_remote(a.master) and a.turns > 0
+    request = dict(master=scan.master, frames=scan.n_proj, row_time_us=None if a.measure_row_time else a.row_time_us,
+                   donor=donor.master if donor else None, donor_frames=donor.n_proj if donor else None,
+                   order=a.map_order, preset=a.preset, check_blocked=not a.no_check_blocked,
+                   turns=a.turns if limited else None, centre=a.slices[0] if limited else None)
+    cal = None
+    for name in ("geometry.json", "quick_geometry.json"):
+        cal_path = os.path.join(a.out, name)
+        if not os.path.exists(cal_path):
+            break
+        with open(cal_path) as source:
+            saved = json.load(source)
+        if "quick_slice_request" not in saved:
+            continue  # preserve manually supplied and older geometry files
+        if saved["quick_slice_request"] == request and not scan.being_recorded and not (donor and donor.being_recorded):
+            cal = saved
+        break
+    else:
+        raise FileExistsError("Both geometry files contain external calibrations. Choose another --out directory.")
+    if cal is None:
         t = time.time()
         before = vc_tomography.remote_counts()
         _say("1. geometry calibration (layout, rows' timing, comparisons, solve) ...")
         cal = geometry.calibrate_geometry([scan.master], row_time=None if a.measure_row_time else a.row_time_us * 1e-6, device="auto" if a.device == "cuda" else a.device,
-                                          log=_say, order=a.map_order, cache_dir=cal_dir, preset=a.preset, check_blocked=not a.no_check_blocked)
+                                          log=_say, order=a.map_order, cache_dir=cal_dir, preset=a.preset, check_blocked=not a.no_check_blocked,
+                                          share_detector_with=donor.master if donor else None)
+        cal["quick_slice_request"] = request
         geometry.save(cal, cal_path)
         _say(f"1. geometry calibration done in {time.time() - t:.0f} s{_fetched(before)} -> {cal_path}")
     else:
         _say(f"1. geometry calibration read from {cal_path}")
-    cal = json.load(open(cal_path))
     label = cal["layout"]["scans"][0]["name"]
 
     params = {}

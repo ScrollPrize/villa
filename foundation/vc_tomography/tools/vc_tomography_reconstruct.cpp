@@ -571,33 +571,16 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
     const auto t0 = std::chrono::steady_clock::now();
     if (a.get("reference_volume") || a.get("bbox")) fail("a mosaic takes no --reference_volume or --bbox");
     const std::string format = a.text("format");
-    // the settings: the geometry is given here; tile_taper and tile_levels are the blend's, the rest every tile's pipeline's
-    MosaicOptions o;
-    std::vector<std::string> rest;
-    for (const std::string& s : sets) {
-        if (s.rfind("geometry=", 0) == 0) continue;
-        if (s.rfind("tile_taper=", 0) == 0) o.taper = std::stoi(s.substr(11));
-        else if (s.rfind("tile_levels=", 0) == 0) o.levels = s.substr(12) != "false" && s.substr(12) != "0";
-        else if (s.rfind("tile_rebin=", 0) == 0) {
-            const auto value = s.substr(11);
-            if (value == "linear" || value == "lanczos3" || value == "measured" || value == "exposure") {
-                o.rebin_angles = true;
-                o.rebin_kernel = value;
-                continue;
-            }
-            o.rebin_kernel = "two_pass";
-            if (value != "true" && value != "false" && value != "1" && value != "0") fail("tile_rebin expects true, false, linear, lanczos3, measured or exposure");
-            o.rebin_angles = value == "true" || value == "1";
-        } else rest.push_back(s);
-    }
+    // the settings: the geometry is given here; the blend's and a reference's are the mosaic's own, the rest every tile's pipeline's
+    MosaicOptions o = mosaic_settings(sets);
     o.device = dev;
-    o.params = parse_settings(rest);
     o.cache_dir = cache;
     o.keep_tiles = a.flag("keep_tiles");
     o.log = say;
     if (a.get("projection_store")) o.projection_store = fs::absolute(a.text("projection_store")).lexically_normal().string();
     if (a.get("reduce")) o.reduce = static_cast<int>(a.number("reduce"));
     if (a.get("bin")) o.bin = static_cast<int>(a.number("bin"));
+    if (!o.reference.geometry.empty() && o.reference.projections.empty()) o.reference.projections = a.text("projections");
     MosaicReconstruction r(a.text("projections"), geometry, o);
     const auto [lo, hi] = r.doable();
     const int N = r.size();

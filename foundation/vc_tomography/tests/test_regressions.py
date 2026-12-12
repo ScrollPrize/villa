@@ -138,6 +138,8 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
     path2, raw2 = _core.geometry_calibration_file("", cache, other, "-19.87", "cpu", None, step)
     assert path2 == path and json.loads(raw2)["scans"][1] == "/data/other/TA.h5" and len(made) == 2
     assert made[1][1] == pytest.approx(-19.87e-6)                                 # (row_time_us: only for making it)
+    assert _core.geometry_calibration_file("", cache, other, "-19.870", "cpu", None, step) == (path2, raw2)
+    assert len(made) == 2
     # made on frames read otherwise (binned, reduced): made again; a file without its frames' entry was made on the stored frames
     path3, raw3 = _core.geometry_calibration_file("", cache, other, "", "cpu", None, step, bin=2)
     assert len(made) == 3
@@ -151,6 +153,8 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
     given = tmp_path / "given.json"
     given.write_text('{"scans": ["x.h5", "y.h5"]}')
     assert _core.geometry_calibration_file(str(given), cache, pair, "", "cpu", None, step) == (str(given), given.read_text()) and len(made) == 5
+    _core.geometry_calibration_file("", cache, other, "0", "cpu", None, step, reduce=1)
+    assert len(made) == 6 and made[-1][1] == 0
 
 
 # ---------------------------------------------------------------- output scale (attenuation)

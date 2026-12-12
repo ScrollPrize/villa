@@ -1420,9 +1420,15 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
 
 }  // namespace
 
-Parameters places_from_motors(const Acquisition& acq, const Parameters& p, int orientation) {
+std::array<double, 2> motor_displacement(int orientation, double u, double v) {
     // d = (m0 u + m1 v, m2 u + m3 v)
     static constexpr int kOrientations[kMotorOrientations][4] = {{0, 1, -1, 0}, {0, 1, 1, 0}, {0, -1, 1, 0}, {0, -1, -1, 0}, {1, 0, 0, 1}, {1, 0, 0, -1}, {-1, 0, 0, 1}, {-1, 0, 0, -1}};
+    if (orientation < 0 || orientation >= kMotorOrientations) throw Error("geometry calibration: the motors' plane lies in the model's in one of eight ways, 0 to 7");
+    const int* m = kOrientations[orientation];
+    return {m[0] * u + m[1] * v, m[2] * u + m[3] * v};
+}
+
+Parameters places_from_motors(const Acquisition& acq, const Parameters& p, int orientation) {
     if (orientation < 0 || orientation >= kMotorOrientations) throw Error("geometry calibration: the motors' plane lies in the model's in one of eight ways, 0 to 7");
     if (p.scans.size() != acq.scans.size()) throw Error("geometry calibration: the parameters and the acquisition differ in their scans");
     const std::size_t anchor = static_cast<std::size_t>(acq.anchor);
@@ -1430,10 +1436,10 @@ Parameters places_from_motors(const Acquisition& acq, const Parameters& p, int o
         if (std::isnan(sc.on_stage[0]) || std::isnan(sc.on_stage[1]))
             throw Error("geometry calibration: the record of " + sc.name + " does not name the stages that hold the sample on the rotation: a mosaic's tiles cannot be placed");
     Parameters out = p;
-    const int* m = kOrientations[orientation];
     for (std::size_t k = 0; k < acq.scans.size(); ++k) {
         const double u = acq.scans[k].on_stage[0] - acq.scans[anchor].on_stage[0], v = acq.scans[k].on_stage[1] - acq.scans[anchor].on_stage[1];
-        out.scans[k].d[0] = m[0] * u + m[1] * v, out.scans[k].d[1] = m[2] * u + m[3] * v;
+        const std::array<double, 2> d = motor_displacement(orientation, u, v);
+        out.scans[k].d[0] = d[0], out.scans[k].d[1] = d[1];
         out.scans[k].height = 0;
     }
     return out;
@@ -1520,7 +1526,71 @@ GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Compariso
     return solve_geometry(acq, all, b.parameters, three);
 }
 
+namespace {
+
+// Two independent scans can constrain a common map without having any object
+// features in common. Match only within each scan, never across the two.
+Json fit_shared_map(const Record& primary, const Acquisition& acq, const std::vector<Comparison>& comparisons,
+                    const Options& options, const PlanCounts& counts, Parameters& start, GeometryOptions& how) {
+    Session donor({options.share_detector_with}, options.threads);
+    donor.set_darks_flats_cache(options.cache_dir);
+    const Record& other = donor.record(0);
+    if (primary.path == other.path || (!primary.start_time.empty() && primary.start_time == other.start_time && primary.sample_name == other.sample_name))
+        throw Error("shared detector: supply a different acquisition");
+    const auto require_same = [&](const std::string& key) {
+        const Values& a = primary.technique;
+        const Values& b = other.technique;
+        if (!a.has(key) || !b.has(key) || a.numbers(key) != b.numbers(key) || a.texts(key) != b.texts(key))
+            throw Error("shared detector: missing or different " + key);
+    };
+    if (primary.detector != other.detector) throw Error("shared detector: different detector names");
+    for (const char* field : {"type", "roi", "binning", "flipping", "accumulation"})
+        require_same("detector/" + primary.detector + "/" + field);
+    for (const char* field : {"optic/name", "optic/magnification", "optic/scintillator"}) require_same(field);
+
+    say(options.log, "independent detector calibration scan " + other.path);
+    Acquisition second = read_acquisition(donor, options.device, options.log, options.fast, options.check_blocked);
+    if (second.rows != acq.rows || second.cols != acq.cols || second.pixel_um != acq.pixel_um || second.row_sign != acq.row_sign ||
+        std::abs(second.period_s - acq.period_s) > 1e-6 * acq.period_s || second.per_turn <= 0 || acq.per_turn <= 0 ||
+        std::abs(second.fan / second.per_turn - acq.fan / acq.per_turn) > 1e-12)
+        throw Error("shared detector: incompatible geometry or frame period");
+    second.row_time = acq.row_time;
+    second.rows_from_middle = acq.rows_from_middle;
+    const auto matches = measure(donor, second, plan(second, counts), options.device, options.patch);
+    const auto opposite = [](const auto& set) { return std::any_of(set.begin(), set.end(), [](const Comparison& c) { return c.opposite; }); };
+    if (!opposite(comparisons) || !opposite(matches)) throw Error("shared detector: need opposite views in each scan");
+
+    Acquisition pooled = acq;
+    pooled.scans.push_back(second.scans.front());
+    pooled.scans.back().frames_per_turn = second.per_turn;
+    auto both = comparisons;
+    for (Comparison match : matches) {
+        match.a.scan = match.b.scan = 1;
+        both.push_back(std::move(match));
+    }
+    Parameters initial = start;
+    initial.scans.push_back(empty_parameters(second).scans.front());
+    initial.scans.back().axis = second.scans.front().axis;
+    const GeometrySolution joint = solve_geometry(pooled, both, initial, how);
+    // Only transfer the map. Refit roll, stage harmonics and axis parameters
+    // from the primary's own comparisons at its own angular sampling.
+    start.map = joint.parameters.map;
+    how.freed.clear();
+    how.undetermined_map = 0;
+    Json held = Json::list();
+    for (const auto& name : joint.undetermined) held.add(Json::of(name));
+    say(options.log, fmt("  shared map from %zu + %zu patches, %zu terms held; refitting primary motion", comparisons.size(), matches.size(), joint.undetermined.size()));
+    return Json::dict().set("master", Json::of(other.path)).set("sample_name", Json::of(other.sample_name))
+        .set("start_time", Json::of(other.start_time)).set("frames_per_turn", count(second.per_turn))
+        .set("patches", count(static_cast<long long>(matches.size()))).set("undetermined", held);
+}
+
+}  // namespace
+
 std::string calibrate_geometry(const std::vector<std::string>& scans, const Options& options) {
+    const bool share = !options.share_detector_with.empty();
+    if (share && (scans.size() != 1 || options.reduce || options.bin != 1 || !options.projections.empty() || options.radial_map || options.order < 2))
+        throw Error("shared detector: supply one primary master, raw full-resolution frames and a polynomial map of order >= 2");
     if (scans.empty()) throw Error("the geometry calibration takes the master files of the scans of one sample");
     const Log& log = options.log;
     const auto t_start = std::chrono::steady_clock::now();
@@ -1559,6 +1629,10 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     if (!options.fast && options.reduce > 0) {
         how_many.angles_per_turn = std::min(48, how_many.angles_per_turn * reduced_by);
         how_many.max_positions *= reduced_by;
+    }
+    if (share && !options.fast) {
+        how_many.angles_per_turn = 21;
+        how_many.n_turn = 9;
     }
     how_many.turn_least = turn_least(reduced_by);
     const std::vector<Planned> planned = plan(acq, how_many);
@@ -1602,6 +1676,8 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     }
     // the scans' tilts against the anchor (GeometryOptions::tilts_after), about the sample's origin at the middle of the
     // anchor's frames on disk
+    Json shared;
+    if (share) shared = fit_shared_map(session.record(0), acq, comparisons, options, how_many, start, how);
     how.tilts_after = true;
     start.about_height = (acq.rows - 1) / 2.0 - acq.scans[static_cast<std::size_t>(acq.anchor)].mid_height;
     // A mosaic (scans at several places on the rotation stage): the tiles are placed against each other (place_tiles)
@@ -1698,6 +1774,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     cal.set("frames", Json::dict().set("reduce", count(options.reduce)).set("bin", count(options.bin)).set("projections", Json::of(options.projections)));
     cal.set("layout", Json::parse(acquisition_json(acq)));
     cal.set("row_time", Json::dict().set("seconds_per_row", num(row_time)).set("frame_period_s", num(acq.period_s)).set("frames_per_row", num(acq.row_time)).set("from_middle", Json::of_bool(acq.rows_from_middle)).set("measured", timing));
+    if (share) cal.set("shared_detector", shared);
     if (radial.is(Json::Object)) cal.set("map_radial", radial);  // (what the map below is the terms of)
     cal.set("map", map).set("parameters", parameters).set("solution", solve).set("report", Json::parse(report_json(acq, told)));
     cal.set("comparisons", Json::dict().set("blocks", count(static_cast<long long>(planned.size() + (tiles ? tiles->blocks : 0)))).set("patch", count(patch * reduced_by)).set("accepted", counts));

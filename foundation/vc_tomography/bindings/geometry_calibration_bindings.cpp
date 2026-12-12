@@ -71,6 +71,7 @@ gc::Acquisition acquisition_of(const std::string& text) {
         gc::ScanLayout sc;
         if (const Json* n = sj.find("name")) sc.name = n->string;
         sc.mid_height = number(sj, "mid_height", 0.0);
+        sc.frames_per_turn = static_cast<int>(number(sj, "frames_per_turn", 0.0));
         sc.axis = number(sj, "axis", std::nan(""));
         if (const Json* moved = sj.find("moved_on_stage")) sc.moved_on_stage = moved->boolean;
         if (const Json* at = sj.find("on_stage"); at && at->array.size() == 2) sc.on_stage[0] = at->array[0].number, sc.on_stage[1] = at->array[1].number;
@@ -468,7 +469,7 @@ void bind_geometry_calibration(nb::module_& m) {
         "calibrate_geometry",
         [](const std::vector<std::string>& scans, std::optional<double> row_time, const std::string& device, int order, int threads, int patch,
            std::optional<std::function<void(const std::string&)>> log, int reduce, const std::string& projections, bool rows_from_middle, bool radial_map, int bin,
-           const std::string& cache_dir, const std::string& preset, bool check_blocked) {
+           const std::string& cache_dir, const std::string& preset, bool check_blocked, const std::string& share_detector_with) {
             if (!preset.empty() && preset != "default" && preset != "fast")
                 throw Error("geometry calibration: preset must be 'default' or 'fast', not '" + preset + "'");
             gc::Options opt;
@@ -478,12 +479,13 @@ void bind_geometry_calibration(nb::module_& m) {
             opt.order = order, opt.threads = threads, opt.patch = patch, opt.reduce = reduce, opt.bin = bin, opt.projections = projections, opt.cache_dir = cache_dir;
             opt.fast = (preset == "fast");
             opt.check_blocked = check_blocked;
+            opt.share_detector_with = share_detector_with;
             opt.log = vc_tomography::py::python_log(log);
             nb::gil_scoped_release nogil;
             return gc::calibrate_geometry(scans, opt);
         },
         "scans"_a, "row_time"_a = nb::none(), "device"_a = "auto", "order"_a = 3, "threads"_a = 8, "patch"_a = 128, "log"_a = nb::none(), "reduce"_a = 0, "projections"_a = "",
-        "rows_from_middle"_a = false, "radial_map"_a = false, "bin"_a = 1, "cache_dir"_a = "", "preset"_a = "default", "check_blocked"_a = true,
+        "rows_from_middle"_a = false, "radial_map"_a = false, "bin"_a = 1, "cache_dir"_a = "", "preset"_a = "default", "check_blocked"_a = true, "share_detector_with"_a = "",
         "The geometry calibration of the scans of one sample (a scan with the rotation axis inside its field first), as JSON text\n"
         "(vc_tomography::calibration::geometry_calibration::calibrate_geometry; vc_tomography_calibration geometry).");
     m.def(
