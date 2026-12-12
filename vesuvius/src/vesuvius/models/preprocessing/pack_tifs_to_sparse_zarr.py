@@ -54,6 +54,7 @@ class SampleInfo:
     original_coords: Optional[Dict[str, Union[str, int]]]
     split: Optional[str]
     shape: Tuple[int, ...]
+    original_shape: Optional[Tuple[int, ...]] = None
     # Label validation (computed during discovery)
     has_labels: bool = True
     labeled_ratio: float = 0.0
@@ -172,6 +173,7 @@ def _process_single_sample(
         original_coords=parse_vesuvius_filename(img_path.name),
         split=split_lookup.get(stem) or split_lookup.get(base_stem),
         shape=shape,
+        original_shape=shape,
         has_labels=has_labels,
         labeled_ratio=labeled_ratio,
     )
@@ -677,6 +679,8 @@ def save_mapping(
             'has_labels': sample.has_labels,
             'labeled_ratio': sample.labeled_ratio,
         }
+        if sample.original_shape is not None and tuple(sample.original_shape) != tuple(sample.shape):
+            sample_entry['original_shape'] = list(sample.original_shape)
         if sample.original_coords:
             sample_entry['original_coords'] = sample.original_coords
         if sample.split:
@@ -772,7 +776,7 @@ def main():
 
     # Determine target shape for resizing (if needed)
     target_shape = None
-    if len(shapes) > 1:
+    if len(shapes) > 1 or (args.resize and args.resize_shape):
         if args.resize:
             # Determine target shape
             if args.resize_shape:
@@ -793,8 +797,10 @@ def main():
             logger.info(f"Found {len(shapes)} different shapes: {dict(shape_counts)}")
             logger.info(f"Resizing all samples to target shape: {target_shape}")
 
-            # Update sample shapes for layout calculation
+            # Preserve pre-resize original extent before updating packed layout shape
             for s in samples:
+                if s.original_shape is None:
+                    s.original_shape = s.shape
                 s.shape = target_shape
         else:
             raise ValueError(

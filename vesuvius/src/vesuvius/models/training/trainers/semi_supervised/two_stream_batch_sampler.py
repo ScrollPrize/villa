@@ -132,6 +132,15 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
     (or source_origin + actual extent); packed volume_name/position are never used
     as source identity.
     """
+    invalid_mapping_reason = getattr(dataset, "_invalid_packed_mapping_reason", None)
+    if invalid_mapping_reason:
+        raise ValueError(
+            f"Packed sparse-zarr dataset has an invalid samples_mapping.json "
+            f"({invalid_mapping_reason}); cannot guarantee external validation independence. "
+            "To recover: regenerate or repair samples_mapping.json with valid "
+            "'layout.sample_shape', 'samples', 'source_frame_id', and 'source_bounds'."
+        )
+
     is_packed = bool(_get_field(patch, "is_packed", False)) or bool(
         getattr(dataset, "_is_packed_mapping", False)
     )
@@ -141,10 +150,13 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
     raw_level = int(raw_level_val) if raw_level_val is not None else 0
     source_scale = _get_field(patch, "source_scale", None)
     has_explicit_scale = source_scale is not None
+    bounds_are_canonical = bool(_get_field(patch, "source_bounds_are_canonical", False))
+    source_filename = _get_field(patch, "source_filename", None)
+    file_hint = f" (filename={source_filename!r})" if source_filename else ""
 
     if is_packed and raw_level != 0 and not has_explicit_scale:
         raise ValueError(
-            f"Unresolved scale transform for packed patch at raw_level={raw_level}: explicit "
+            f"Unresolved scale transform for packed patch{file_hint} at raw_level={raw_level}: explicit "
             "source_scale is required before source overlap checks."
         )
 
@@ -159,15 +171,18 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
         frame_str = str(frame_id).strip()
         if frame_str.lower() in _UNKNOWN_FRAMES:
             raise ValueError(
-                f"Unresolved source_frame_id ({frame_id!r}); cannot guarantee "
-                "external validation independence."
+                f"Unresolved source_frame_id ({frame_id!r}){file_hint}; cannot guarantee "
+                "external validation independence. To recover: set a non-placeholder "
+                "'source_frame_id' (or 'source.source_frame_id') and per-sample "
+                "'source_bounds' in samples_mapping.json."
             )
         if bounds is not None:
             if len(bounds) != 2:
                 raise ValueError(f"Expected (start, end) pair for source_bounds, got {bounds!r}.")
+            bounds_scale = None if bounds_are_canonical else source_scale
             return SourceRegion(
                 source_frame_id=frame_str,
-                bounds=normalize_source_bounds(bounds[0], bounds[1], scale=source_scale),
+                bounds=normalize_source_bounds(bounds[0], bounds[1], scale=bounds_scale),
                 raw_level=raw_level,
                 has_explicit_scale=has_explicit_scale,
             )
@@ -184,14 +199,19 @@ def extract_patch_source_region(patch: Any, dataset: Any = None) -> SourceRegion
                 has_explicit_scale=has_explicit_scale,
             )
         raise ValueError(
-            f"Patch in frame '{frame_str}' is missing source_bounds (and source_origin/extent); "
-            "cannot guarantee external validation independence."
+            f"Patch in frame '{frame_str}'{file_hint} is missing source_bounds "
+            "(and source_origin/extent); cannot guarantee external validation independence. "
+            "To recover: add per-sample 'source_bounds' in samples_mapping.json, or rename "
+            "source TIFs to coordinate-encoded names ('{segment}_z{z}_y{y}_x{x}.tif') before packing."
         )
 
     if is_packed:
         raise ValueError(
-            "Packed sparse-zarr patch is missing source_frame_id/source_bounds. "
-            "Packed volume_name and zarr position cannot be used as source identity."
+            f"Packed sparse-zarr patch{file_hint} is missing source_frame_id/source_bounds. "
+            "Packed volume_name and zarr position cannot be used as source identity. "
+            "To recover: populate 'source_frame_id' (or 'source.source_frame_id') and "
+            "per-sample 'source_bounds' in samples_mapping.json, or rename source TIFs to "
+            "coordinate-encoded names ('{segment}_z{z}_y{y}_x{x}.tif') before packing."
         )
 
     # Non-packed direct volume fallback: volume_name + position + patch_size
@@ -271,6 +291,16 @@ def filter_external_val_overlap(
             "Both train_dataset and val_dataset must expose valid_patches to "
             "verify external validation source isolation."
         )
+
+    for ds_label, ds_obj in (("train_dataset", train_dataset), ("val_dataset", val_dataset)):
+        invalid_reason = getattr(ds_obj, "_invalid_packed_mapping_reason", None)
+        if invalid_reason:
+            raise ValueError(
+                f"{ds_label} has an invalid packed samples_mapping.json ({invalid_reason}); "
+                "cannot verify external validation source isolation. To recover: regenerate "
+                "or repair samples_mapping.json with valid 'layout.sample_shape', 'samples', "
+                "'source_frame_id', and 'source_bounds'."
+            )
 
     train_patches = train_dataset.valid_patches
     val_patches = val_dataset.valid_patches
