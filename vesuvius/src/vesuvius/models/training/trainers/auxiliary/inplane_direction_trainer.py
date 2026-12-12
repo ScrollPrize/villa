@@ -25,14 +25,18 @@ class InplaneDirectionTrainer(BaseAuxTrainer):
 
         if aux_name in self._active_aux_targets:
             source_name = target_cfg["source_target"]
-            ignore = self._resolve_target_ignore_value(source_name)
-            if (ignore is not None and float(ignore) != 0
-                    and self._make_ignore_mask(source_tensor[0], ignore).any()):
-                # Unknown geometry can also change the direction at neighboring voxels.
-                raise ValueError(
-                    f"Cannot generate '{aux_name}' from '{source_name}': the source contains "
-                    f"its ignore label {ignore}. In-plane directions require known geometry."
-                )
+            ignores = [self._resolve_target_ignore_value(source_name)] + [
+                (loss_cfg.get("kwargs") or {}).get("ignore_index", loss_cfg.get("ignore_index"))
+                for loss_cfg in self.mgr.targets[source_name].get("losses") or []
+            ]
+            for ignore in ignores:
+                if (ignore is not None and float(ignore) != 0
+                        and self._make_ignore_mask(source_tensor[0], ignore).any()):
+                    # Unknown geometry can also change the direction at neighboring voxels.
+                    raise ValueError(
+                        f"Cannot generate '{aux_name}' from '{source_name}': the source contains "
+                        f"its ignore label {ignore}. In-plane directions require known geometry."
+                    )
 
         binary_mask = (source_np[0] > 0).astype(np.uint8)
         is_2d = source_np.ndim == 3
