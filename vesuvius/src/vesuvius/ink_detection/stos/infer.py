@@ -21,6 +21,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weights", choices=("teacher", "student"), default="teacher")
     parser.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"))
     parser.add_argument("--output-stride", type=int, default=1)
+    parser.add_argument("--mark-unseen", action="store_true", help="--bbox: NaN in the float output (.npz) and an OME-Zarr <out>/unseen with 1 where no valid window covered the cell; default writes 0 there")
     parser.add_argument("--tifxyz", type=Path, default=None)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -128,6 +129,7 @@ def infer_bbox(
     device: torch.device,
     use_autocast: bool,
     output_stride: int = 1,
+    unseen: float = 0.0,
 ) -> np.ndarray:
     z0, y0, x0, z1, y1, x1 = bbox_6
     side = model.config.view_side
@@ -203,7 +205,7 @@ def infer_bbox(
                 )
                 weight_DHW[oz0 - cz0 : oz1 - cz0, oy0 - cy0 : oy1 - cy0, ox0 - cx0 : ox1 - cx0] += w
 
-    prob_DHW = np.zeros(shape_3, dtype=np.float32)
+    prob_DHW = np.full(shape_3, unseen, dtype=np.float32)  # cells no valid window covers keep this value
     seen = weight_DHW > 0
     logits_seen = np.clip(total_DHW[seen] / weight_DHW[seen], -40.0, 40.0)
     prob_DHW[seen] = 1.0 / (1.0 + np.exp(-logits_seen))
@@ -419,8 +421,9 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             use_autocast=use_autocast,
             output_stride=args.output_stride,
+            unseen=float("nan") if args.mark_unseen else 0.0,
         )
-        out_u8_DHW = np.rint(np.clip(prob_DHW, 0.0, 1.0) * 255.0).astype(np.uint8)
+        out_u8_DHW = np.rint(np.clip(np.nan_to_num(prob_DHW, nan=0.0), 0.0, 1.0) * 255.0).astype(np.uint8)
         if args.out.suffix == ".npz":
             args.out.parent.mkdir(parents=True, exist_ok=True)
             np.savez_compressed(
@@ -431,6 +434,12 @@ def main(argv: list[str] | None = None) -> None:
             )
         else:
             write_ome_zarr(args.out, out_u8_DHW, overwrite=args.overwrite)
+            if args.mark_unseen:
+                # level 0 only: a mean pyramid would round partly unseen blocks to 0;
+                # renamed into place only once complete, as unwritten chunks read as seen
+                partial = args.out / "unseen.partial"
+                write_ome_zarr(partial, np.isnan(prob_DHW).astype(np.uint8), overwrite=True, levels=1)
+                partial.rename(args.out / "unseen")
         return
 
     if args.output_stride != 1:
