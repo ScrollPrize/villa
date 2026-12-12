@@ -181,5 +181,45 @@ class LayoutTest(unittest.TestCase):
 		self.assertIs(no_normals.with_normal_validity(data2), no_normals)
 
 
+class ManifestLayoutTest(unittest.TestCase):
+	"""A saved manifest must not read a regenerated flat array by the wrong positions."""
+
+	WITH_DT = ["cos", "grad_mag", "nx", "ny", "pred_dt", "normal_valid"]
+	NO_DT = ["cos", "grad_mag", "nx", "ny", "normal_valid"]
+
+	def _check(self, declared: list[str], written: list[str] | None) -> None:
+		attrs = {} if written is None else {"preprocess_params": {"channels": written}}
+		fit_data._validate_group_zarr_shape(
+			vol=types.SimpleNamespace(base_shape_zyx=None),
+			group_name="labels",
+			group=types.SimpleNamespace(channels=declared, scaledown=1),
+			zarr_path="normals.zarr",
+			shape=(len(written or declared), 4, 4, 4),
+			attrs=attrs,
+		)
+
+	def test_regenerated_without_pred_dt_under_a_manifest_that_declares_it_stops(self) -> None:
+		with self.assertRaisesRegex(ValueError, r"normal_valid.*--no-pred-dt"):
+			self._check(["cos", "grad_mag", "nx", "ny", "pred_dt"], self.NO_DT)
+
+	def test_validity_only_manifest_on_a_volume_with_pred_dt_stops(self) -> None:
+		with self.assertRaisesRegex(ValueError, r"written with channels \['cos', 'grad_mag', 'nx', 'ny', 'pred_dt', 'normal_valid'\]"):
+			self._check(self.NO_DT, self.WITH_DT)
+
+	def test_matching_and_older_manifests_load(self) -> None:
+		self._check(self.WITH_DT, self.WITH_DT)
+		self._check(self.NO_DT, self.NO_DT)
+		self._check(["cos", "grad_mag", "nx", "ny", "pred_dt"], self.WITH_DT)   # saved before normal_valid existed
+		self._check(["cos", "grad_mag", "nx", "ny"], self.NO_DT)
+		self._check(["cos", "grad_mag", "nx", "ny", "pred_dt"], None)           # arrays that record no layout
+
+	def test_per_channel_3d_arrays_are_not_checked(self) -> None:
+		fit_data._validate_group_zarr_shape(
+			vol=types.SimpleNamespace(base_shape_zyx=None), group_name="nv",
+			group=types.SimpleNamespace(channels=["normal_valid"], scaledown=1),
+			zarr_path="nv.zarr", shape=(4, 4, 4), attrs={"preprocess_params": {"channels": ["pred_dt"]}},
+		)
+
+
 if __name__ == "__main__":
 	unittest.main()

@@ -334,6 +334,32 @@ def _zarr_spatial_shape(zarr_path: str, shape: tuple[int, ...]) -> tuple[tuple[i
 	raise ValueError(f"expected 3D or 4D zarr at {zarr_path}, got shape={shape}")
 
 
+def _check_flat_group_channels(*, group_name: str, group: object, zarr_path: str, attrs: object) -> None:
+	"""A flat CZYX array written by labels_to_lasagna_normals.py records its channel order in
+	preprocess_params.channels. Both loaders read channels by the manifest's positions, so a manifest
+	must name the same channels in the same slots: either the whole recorded list or a leading part
+	of it (a manifest saved before normal_valid was appended). Arrays that record nothing are not checked.
+	"""
+	try:
+		params = attrs.get("preprocess_params") if attrs is not None else None
+	except Exception:
+		return
+	written = params.get("channels") if isinstance(params, dict) else None
+	if not isinstance(written, (list, tuple)) or not written:
+		return
+	written = [str(c) for c in written]
+	declared = [str(c) for c in getattr(group, "channels", [])]
+	if declared == written[: len(declared)]:
+		return
+	raise ValueError(
+		f"manifest group {group_name!r} declares channels {declared} for {zarr_path}, but that array was "
+		f"written with channels {written} (its preprocess_params.channels). Channels are read by position, so "
+		f"they would be mixed up. Set this group's \"channels\" in the manifest to {written} (or a leading "
+		f"part of it, e.g. {written[:4]}) and load again. This happens when a label volume is regenerated "
+		f"with a different --no-pred-dt setting under a saved manifest."
+	)
+
+
 def _validate_group_zarr_shape(
 	*,
 	vol: LasagnaVolume,
@@ -341,9 +367,13 @@ def _validate_group_zarr_shape(
 	group: object,
 	zarr_path: str,
 	shape: tuple[int, ...],
+	attrs: object = None,
 ) -> tuple[int, int, int, bool]:
-	"""Validate opened zarr shape against manifest base_shape_zyx when available."""
+	"""Validate opened zarr shape against manifest base_shape_zyx when available, and a flat
+	array's recorded channel layout against the manifest's channel list."""
 	(Z, Y, X), is_3d = _zarr_spatial_shape(zarr_path, shape)
+	if not is_3d:
+		_check_flat_group_channels(group_name=group_name, group=group, zarr_path=zarr_path, attrs=attrs)
 	if vol.base_shape_zyx is not None:
 		expected = _omezarr_level_shape(vol.base_shape_zyx, int(group.scaledown))
 		if (Z, Y, X) != expected:
@@ -885,6 +915,7 @@ def load_single_channel(
 		group=group,
 		zarr_path=zarr_path,
 		shape=shape,
+		attrs=getattr(zsrc, "attrs", None),
 	)
 	ds_i = int(round(group.sd_fac * s2b))
 	if crop is not None:
@@ -1189,6 +1220,7 @@ def get_preprocessed_params(path: str) -> dict:
 				group=g,
 				zarr_path=zarr_path,
 				shape=shape,
+				attrs=getattr(zsrc, "attrs", None),
 			)
 			return _params_from_shape(
 				scaledown=g.sd_fac,
@@ -1249,6 +1281,7 @@ def load_3d(
 			group=group,
 			zarr_path=zarr_path,
 			shape=shape,
+			attrs=getattr(zsrc, "attrs", None),
 		)
 
 		# Full base-to-zarr factor: crop is in base coords
@@ -1402,6 +1435,7 @@ def load_3d_streaming(
 			group=group,
 			zarr_path=zarr_path,
 			shape=shape,
+			attrs=getattr(reader, "attrs", None),
 		)
 
 		# Build channel index mapping

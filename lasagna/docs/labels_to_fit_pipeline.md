@@ -61,6 +61,11 @@ OME-Zarr volumes before attaching the data to a VC3D project.
 falls back to dropping stored `(nx, ny) = (0, 0)`, which also drops valid normals along z. To use the
 channel, add `"normal_valid"` as the last entry of that group's `channels` in the manifest.
 
+This holds only while the regenerated volume keeps the same `--no-pred-dt` setting. The converter
+records its channel order in the array's `preprocess_params.channels`, and both loaders compare the
+manifest against it: a manifest that is that list or a leading part of it loads, and any other
+declaration stops before fitting with the list to put in the manifest.
+
 Optional flags: `--step` (default 4), `--density` (default 128), `--skip-gen-normalgrids`, `--skip-fit-normals`, `--no-pred-dt`, `--winding-volume` (path to winding zarr at `--step` resolution; zeroes grad_mag where wv < 1).
 
 ## Step 3 — Fitting
