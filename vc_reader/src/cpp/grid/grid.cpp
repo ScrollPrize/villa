@@ -534,18 +534,17 @@ __attribute__((target("avx2"))) inline unsigned sampleEightAt(ChunkLookup<Load>&
     return done;
 }
 
-// One layer of eight pixels next to each other in a row: p and n (null when off is 0)
-// are the pixels' points and normals, three floats each; `want` has a bit per pixel to
-// sample.
+// One layer of eight pixels next to each other in a row: p[b] and n[b] (n null when off
+// is 0) point at axis b of the pixels' points and normals, eight floats each; `want` has
+// a bit per pixel to sample.
 template <class Load>
-__attribute__((target("avx2"))) unsigned sampleEightPixels(ChunkLookup<Load>& L, const LevelMap& m, const float* p, const float* n, float off,
-                                                     unsigned want, float* out)
+__attribute__((target("avx2"))) unsigned sampleEightPixels(ChunkLookup<Load>& L, const LevelMap& m, const float* const* p, const float* const* n,
+                                                     float off, unsigned want, float* out)
 {
-    const __m256i each = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
     __m256 at[3];
     for (int b = 0; b < 3; ++b) {
-        const __m256 move = off != 0 ? _mm256_mul_ps(_mm256_i32gather_ps(n + b, each, 4), _mm256_set1_ps(off)) : _mm256_setzero_ps();
-        at[b] = _mm256_add_ps(_mm256_i32gather_ps(p + b, each, 4), move);
+        const __m256 move = off != 0 ? _mm256_mul_ps(_mm256_loadu_ps(n[b]), _mm256_set1_ps(off)) : _mm256_setzero_ps();
+        at[b] = _mm256_add_ps(_mm256_loadu_ps(p[b]), move);
     }
     return sampleEightAt(L, m, at, want, out);
 }
@@ -639,6 +638,16 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 std::array<bool, kTile * kTile> insideAll{};
                 insideAll.fill(true);
                 levels.fill(Result::kNone);
+                // The tile's points and normals split by axis, once: every layer's groups then
+                // load their pixels' coordinates instead of gathering them from xyz and nrm.
+                const std::size_t area = std::size_t(w) * std::size_t(h);
+                std::vector<float> axes(area * (needNormals ? 6 : 3));
+                for (std::size_t t = 0; t < area; ++t)
+                    for (std::size_t b = 0; b < 3; ++b) {
+                        axes[b * area + t] = xyz[t * 3 + b];
+                        if (needNormals)
+                            axes[(3 + b) * area + t] = nrm[t * 3 + b];
+                    }
                 const auto one = [&](int j, int i, std::size_t k) {
                     const std::size_t t = std::size_t(j) * w + i;
                     float value = kNaN;
@@ -668,8 +677,12 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                                     if (!request.pixels[q0 + first + l])
                                         want &= ~(1u << l);
                             float values[8];
-                            const float* p = &xyz[(std::size_t(j) * w + first) * 3];
-                            const float* n = needNormals ? &nrm[(std::size_t(j) * w + first) * 3] : nullptr;
+                            const std::size_t g = std::size_t(j) * w + std::size_t(first);
+                            const float* p[3]{&axes[g], &axes[area + g], &axes[2 * area + g]};
+                            const float* n[3]{nullptr, nullptr, nullptr};
+                            if (needNormals)
+                                for (std::size_t b = 0; b < 3; ++b)
+                                    n[b] = &axes[(3 + b) * area + g];
                             const unsigned done = want ? sampleEightPixels(lookups[0], maps[0], p, n, off, want, values) : 0;
                             for (int l = 0; l < 8; ++l) {
                                 if (done >> l & 1) {
