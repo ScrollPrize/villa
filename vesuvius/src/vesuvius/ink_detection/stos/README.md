@@ -103,7 +103,7 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--out /path/to/pred.ome.zarr
 ```
 
-Cells within 3 output cells of a box face are blended from fewer windows than interior cells. `--margin N` reads N output cells beyond each face and crops them. It also moves the window starts, so whether it brings face cells closer to a larger box's prediction depends on the box and the data, and it does not make overlapping boxes agree.
+Cells within 3 output cells of a box face are blended from fewer windows than interior cells. `--margin N` reads N output cells beyond each face and crops them. It also moves the window starts, so whether it brings face cells closer to a larger box's prediction depends on the box and the data, and it does not make overlapping boxes agree. With the same input, checkpoint and deterministic settings, a margin that lands the read box on a box already run reproduces that run's values at the output stride bit for bit (the `.npz` output and level 0 of the OME-Zarr); the coarser OME-Zarr levels are rebuilt from the cropped box and can differ at its faces.
 
 Predict onto a `.tifxyz` surface:
 
