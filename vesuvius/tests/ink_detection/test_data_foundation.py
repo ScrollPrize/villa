@@ -1469,3 +1469,70 @@ def test_full_3d_merges_intersecting_segment_supervision(tmp_path, monkeypatch):
     expected_labels[1, 2, 2] = 1
     np.testing.assert_array_equal(supervision, expected_supervision)
     np.testing.assert_array_equal(labels, expected_labels)
+
+
+@pytest.mark.parametrize(
+    ("sup_dtype", "sup_val", "val_dtype", "val_val"),
+    [
+        (np.uint8, 255, np.uint8, 1),
+        (np.float32, 1.0, np.float32, 1.0),
+    ],
+)
+def test_patch_finding_excludes_pure_validation_across_mask_encodings(
+    tmp_path, sup_dtype, sup_val, val_dtype, val_val
+):
+    from vesuvius.ink_detection.data.patch_finding_subtiling import (
+        find_segment_patches as find_subtiling_patches,
+    )
+
+    sup = np.zeros((3, 4, 4), dtype=sup_dtype)
+    sup[1, :, :] = sup_val
+    val = np.zeros((3, 4, 4), dtype=val_dtype)
+    val[1, :, :] = val_val
+    ink = np.zeros((3, 4, 4), dtype=np.uint8)
+    ink[1, :, :] = 255
+    image = np.ones((3, 4, 4), dtype=np.uint8)
+    arrays = {
+        "image.zarr": image,
+        "sup.zarr": sup,
+        "val.zarr": val,
+        "ink.zarr": ink,
+    }
+
+    default_cfg = _config(
+        tmp_path,
+        patch_size=[3, 2, 2],
+        patch_overlap=1.0,
+        patch_min_labeled_coverage=0.0,
+    )
+    default_seg = replace(
+        _segment(default_cfg, tmp_path),
+        inklabels=Path("ink.zarr"),
+        supervision_mask=Path("sup.zarr"),
+        validation_mask=Path("val.zarr"),
+    )
+    train_default, val_default = find_segment_patches(
+        default_seg, lambda path, _scale: arrays[str(path)]
+    )
+    assert train_default == []
+    assert len(val_default) == 4
+
+    subtiling_cfg = _config(
+        tmp_path,
+        patch_size=[3, 2, 2],
+        patch_overlap=1.0,
+        patch_min_labeled_coverage=0.0,
+        patch_finding_type="subtiling",
+        patch_finding_filter_empty_tile=True,
+    )
+    subtiling_seg = replace(
+        _segment(subtiling_cfg, tmp_path),
+        inklabels=Path("ink.zarr"),
+        supervision_mask=Path("sup.zarr"),
+        validation_mask=Path("val.zarr"),
+    )
+    train_sub, val_sub = find_subtiling_patches(
+        subtiling_seg, lambda path, _scale: arrays[str(path)]
+    )
+    assert train_sub == []
+    assert len(val_sub) == 4
