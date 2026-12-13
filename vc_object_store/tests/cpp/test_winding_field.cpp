@@ -239,6 +239,40 @@ void surfaceThroughItself()
 
 }
 
+// Two flat surfaces of one grid that overlap: the right one lies 3 above the left, but for a strip of the overlap's
+// columns where it is on it. The seam runs in that strip, and the joined surface is the left's before the overlap,
+// the right's after it and nowhere higher than the right one.
+void surfacesJoined()
+{
+    const int64_t rows = 40, leftColumns = 60, rightColumns = 70, overlap = 30, blend = 6;
+    const auto flat = [&](int64_t columns, int64_t first, bool right) {
+        WindingSurface s;
+        s.rows = rows; s.columns = columns;
+        s.xyz.resize(size_t(3 * rows * columns)); s.valid.assign(size_t(rows * columns), 1);
+        for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
+            const size_t n = size_t(r * columns + c);
+            const int64_t inOverlap = first + c - (leftColumns - overlap);
+            s.xyz[3*n] = double(first + c); s.xyz[3*n+1] = double(r);
+            s.xyz[3*n+2] = right && !(inOverlap >= 16 && inOverlap <= 24) ? 3. : 0.;
+        }
+        return s;
+    };
+    const auto left = flat(leftColumns, 0, false), right = flat(rightColumns, leftColumns - overlap, true);
+    WindingSeamReport report;
+    const auto joined = joinWindingSurfaces(left, right, overlap, blend, &report);
+    require(joined.rows == rows && joined.columns == leftColumns - overlap + rightColumns, "the joined surface is not of the two's columns");
+    require(report.both == 1 && report.apart[2] == 3 && report.seam[2] == 0 && report.seamNormal[2] == 0, "the seam is not where the two surfaces meet");
+    for (int64_t r = 0; r < rows; ++r) {
+        require(report.column[size_t(r)] >= 19 && report.column[size_t(r)] <= 21, "the seam's blend is not within the strip");
+        for (int64_t c = 0; c < joined.columns; ++c) {
+            const size_t n = size_t(r * joined.columns + c);
+            require(joined.valid[n] && std::abs(joined.xyz[3*n] - double(c)) < 1e-9 && std::abs(joined.xyz[3*n+1] - double(r)) < 1e-9, "a joined point is not at its place");
+            const double height = joined.xyz[3*n+2];
+            require(std::abs(height - (c > leftColumns - overlap + 24 ? 3. : 0.)) < 1e-9, "a joined point is of the wrong surface");
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     try {
@@ -246,6 +280,7 @@ int main(int argc, char** argv)
         regionAcrossTheSeam();
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
         for (const bool graded : {false, true}) fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1, graded);
+        surfacesJoined();
         fieldInABand(argc > 1 ? std::atoi(argv[1]) : -1);
     } catch (const std::exception& error) {
         std::cerr << "test_winding_field: " << error.what() << '\n';

@@ -174,4 +174,29 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
                                 const WindingSurface* first, const WindingField* initial, double step, const WindingFieldOptions& fieldOptions,
                                 const WindingBandOptions& band, const WindingBandHooks& hooks = {}, WindingField* field = nullptr);
 
+// Two surfaces of one grid joined along a seam: `left`'s last `overlap` columns are `right`'s first (the same rows in
+// both). The seam runs down the rows where the two lie nearest each other over the `blend` columns around it (the
+// least sum down the rows, a column to either side per row at most), and across those columns the points go over
+// from the left surface's to the right's (a smooth step); where one of the two is unplaced the other's stand.
+// `apart`: over the overlap's points placed in both, how far the two are apart (median, 99th percentile, most) and
+// how far along the left surface's normal alone; `seam`: the same over the points of the blend.
+struct WindingSeamReport { std::array<double, 3> apart{}, apartNormal{}, seam{}, seamNormal{}; double both = 0; std::vector<std::int64_t> column; };
+WindingSurface joinWindingSurfaces(const WindingSurface& left, const WindingSurface& right, std::int64_t overlap, std::int64_t blend,
+                                   WindingSeamReport* report = nullptr);
+
+// `right` laid on `left`'s grid, for two surfaces of one sheet that share a part of it at different places of their
+// grids (each has slid along the sheet on its own). The 2D match: every `stride`-th point of `left`'s last `reach`
+// columns has its place on `right` (rows, columns of `right`'s grid; the nearest of its first `reach` columns' points
+// within `within` voxels, then between them along its grid's directions). From those the shift of the two grids
+// (rows and columns) as a smooth warp over the part they share, and `surface`: `right` at those places (between its
+// points), from `left`'s column `firstColumn` and row `firstRow` on. Beyond the shared part `right` so keeps its own
+// grid, each row shifted as at the shared part's edge.
+// The report: the share of the asked points matched; the columns the two share by the row (least, median, most);
+// the least and the most shift of the rows and of the columns; how far the matched places are off the warp
+// (grid cells: median, 99th percentile, most) and how far the matched points lie off `right`'s surface (voxels).
+struct WindingAlignReport { double matched = 0; std::array<double, 3> sharedColumns{}; std::array<double, 2> rowShift{}, columnShift{}; std::array<double, 3> offMap{}, offSurface{}; };
+struct WindingAligned { WindingSurface surface; std::int64_t firstColumn = 0, firstRow = 0; };
+WindingAligned alignWindingSurface(const WindingSurface& left, const WindingSurface& right, std::int64_t reach, double within, std::int64_t stride,
+                                   std::size_t workers, WindingAlignReport* report = nullptr);
+
 }

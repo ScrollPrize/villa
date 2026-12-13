@@ -862,4 +862,253 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
     return reference;
 }
 
+WindingSurface joinWindingSurfaces(const WindingSurface& left, const WindingSurface& right, int64_t overlap, int64_t blend, WindingSeamReport* report)
+{
+    if (left.rows != right.rows || overlap < 3 || overlap > left.columns || overlap > right.columns) throw std::invalid_argument("joinWindingSurfaces: the surfaces do not overlap as said");
+    const int64_t rows = left.rows, half = std::clamp<int64_t>(blend / 2, 1, (overlap - 1) / 2), first = left.columns - overlap;
+    const auto leftAt = [&](int64_t r, int64_t c) { return size_t(r * left.columns + first + c); };
+    const auto rightAt = [&](int64_t r, int64_t c) { return size_t(r * right.columns + c); };
+    // How far apart the two are at each point of the overlap (unplaced in either: no value), and along the left's normal.
+    const double none = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> apart(size_t(rows * overlap), none), normal(size_t(rows * overlap), none);
+    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < overlap; ++c) {
+        const size_t a = leftAt(r, c), b = rightAt(r, c);
+        if (!left.valid[a] || !right.valid[b]) continue;
+        double d[3], length = 0;
+        for (int k = 0; k < 3; ++k) { d[k] = right.xyz[3*b + k] - left.xyz[3*a + k]; length += d[k] * d[k]; }
+        apart[size_t(r * overlap + c)] = std::sqrt(length);
+        const int64_t r0 = r > 0 ? r - 1 : r, r1 = r + 1 < rows ? r + 1 : r, c0 = c > 0 ? c - 1 : c, c1 = c + 1 < overlap ? c + 1 : c;
+        const size_t up = leftAt(r0, c), down = leftAt(r1, c), before = leftAt(r, c0), after = leftAt(r, c1);
+        if (!left.valid[up] || !left.valid[down] || !left.valid[before] || !left.valid[after]) continue;
+        double u[3], v[3];
+        for (int k = 0; k < 3; ++k) { u[k] = left.xyz[3*after + k] - left.xyz[3*before + k]; v[k] = left.xyz[3*down + k] - left.xyz[3*up + k]; }
+        const double n[3] = {u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0]};
+        const double size = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+        if (size > 0) normal[size_t(r * overlap + c)] = std::fabs(d[0]*n[0] + d[1]*n[1] + d[2]*n[2]) / size;
+    }
+    // A seam column's cost in a row: the mean distance over the blend around it; a row placed in one alone costs as the
+    // most any does (the seam passes it anywhere, at no gain).
+    double most = 0;
+    for (const double d : apart) if (d == d) most = std::max(most, d);
+    const int64_t seamFrom = half, seamTo = overlap - 1 - half, seams = seamTo - seamFrom + 1;
+    std::vector<double> cost(size_t(rows * seams));
+    for (int64_t r = 0; r < rows; ++r) for (int64_t s = 0; s < seams; ++s) {
+        double sum = 0;
+        for (int64_t c = seamFrom + s - half; c <= seamFrom + s + half; ++c) { const double d = apart[size_t(r * overlap + c)]; sum += d == d ? d : most; }
+        cost[size_t(r * seams + s)] = sum / double(2 * half + 1);
+    }
+    // The least sum down the rows.
+    std::vector<double> total(cost.begin(), cost.begin() + seams);
+    std::vector<int8_t> from(size_t(rows * seams), 0);
+    for (int64_t r = 1; r < rows; ++r) {
+        std::vector<double> next(size_t(seams), 0.);
+        for (int64_t s = 0; s < seams; ++s) {
+            int8_t best = 0;
+            for (const int8_t move : {int8_t(-1), int8_t(1)}) if (s + move >= 0 && s + move < seams && total[size_t(s + move)] < total[size_t(s + best)]) best = move;
+            next[size_t(s)] = total[size_t(s + best)] + cost[size_t(r * seams + s)];
+            from[size_t(r * seams + s)] = best;
+        }
+        total.swap(next);
+    }
+    std::vector<int64_t> seam(size_t(rows), 0);
+    seam[size_t(rows - 1)] = int64_t(std::min_element(total.begin(), total.end()) - total.begin());
+    for (int64_t r = rows - 1; r > 0; --r) seam[size_t(r - 1)] = seam[size_t(r)] + from[size_t(r * seams + seam[size_t(r)])];
+    for (auto& s : seam) s += seamFrom;
+    // The joined surface.
+    WindingSurface out;
+    out.rows = rows; out.columns = first + right.columns;
+    out.xyz.assign(size_t(3 * out.rows * out.columns), none); out.valid.assign(size_t(out.rows * out.columns), 0);
+    const auto take = [&](size_t to, const WindingSurface& of, size_t at) { std::copy_n(of.xyz.begin() + ptrdiff_t(3 * at), 3, out.xyz.begin() + ptrdiff_t(3 * to)); out.valid[to] = of.valid[at]; };
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < first; ++c) take(size_t(r * out.columns + c), left, size_t(r * left.columns + c));
+        for (int64_t c = overlap; c < right.columns; ++c) take(size_t(r * out.columns + first + c), right, rightAt(r, c));
+        for (int64_t c = 0; c < overlap; ++c) {
+            const size_t to = size_t(r * out.columns + first + c), a = leftAt(r, c), b = rightAt(r, c);
+            const double t = std::clamp(double(c - seam[size_t(r)] + half) / double(2 * half), 0., 1.), share = t * t * (3 - 2 * t);
+            if (!left.valid[a] || !right.valid[b]) { if (left.valid[a]) take(to, left, a); else take(to, right, b); continue; }
+            for (int k = 0; k < 3; ++k) out.xyz[3*to + size_t(k)] = (1 - share) * left.xyz[3*a + size_t(k)] + share * right.xyz[3*b + size_t(k)];
+            out.valid[to] = 1;
+        }
+    }
+    if (report) {
+        const auto summary = [](std::vector<double>& d) {
+            if (d.empty()) return std::array<double, 3>{};
+            std::sort(d.begin(), d.end());
+            return std::array<double, 3>{d[d.size() / 2], d[d.size() * 99 / 100], d.back()};
+        };
+        std::vector<double> all, allNormal, at, atNormal;
+        for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < overlap; ++c) {
+            const size_t i = size_t(r * overlap + c);
+            const bool within = std::llabs(c - seam[size_t(r)]) <= half;
+            if (apart[i] == apart[i]) { all.push_back(apart[i]); if (within) at.push_back(apart[i]); }
+            if (normal[i] == normal[i]) { allNormal.push_back(normal[i]); if (within) atNormal.push_back(normal[i]); }
+        }
+        report->both = double(all.size()) / double(apart.size());
+        report->apart = summary(all); report->apartNormal = summary(allNormal); report->seam = summary(at); report->seamNormal = summary(atNormal);
+        report->column = seam;
+    }
+    return out;
+}
+
+WindingAligned alignWindingSurface(const WindingSurface& left, const WindingSurface& right, int64_t reach, double within, int64_t stride, size_t workers,
+                                   WindingAlignReport* report)
+{
+    const int64_t leftFrom = std::max<int64_t>(0, left.columns - reach), rightTo = std::min(right.columns, reach);
+    // `right`'s points of its first columns by the cell of side `within` they lie in.
+    const auto cellOf = [&](const double* p) {
+        int64_t key = 0;
+        for (int a = 0; a < 3; ++a) key = key * 2097152 + (int64_t(std::floor(p[a] / within)) & 2097151);
+        return key;
+    };
+    std::vector<std::pair<int64_t, int64_t>> cells;
+    for (int64_t r = 0; r < right.rows; ++r) for (int64_t c = 0; c < rightTo; ++c)
+        if (const int64_t i = r * right.columns + c; right.valid[size_t(i)]) cells.emplace_back(cellOf(right.xyz.data() + 3 * i), i);
+    std::sort(cells.begin(), cells.end());
+    // The asked points' places on `right`.
+    std::vector<int64_t> asked;
+    for (int64_t r = 0; r < left.rows; r += stride) for (int64_t c = leftFrom; c < left.columns; c += stride)
+        if (left.valid[size_t(r * left.columns + c)]) asked.push_back(r * left.columns + c);
+    if (asked.empty() || cells.empty()) throw std::runtime_error("alignWindingSurface: a surface has no placed points where the two should meet");
+    struct Match { double row, column, off; };
+    const double none = std::numeric_limits<double>::quiet_NaN();
+    std::vector<Match> match(asked.size(), {none, none, none});
+    objects::parallelFor(asked.size(), workers, [&](size_t k) {
+        const double* p = left.xyz.data() + 3 * asked[k];
+        int64_t best = -1; double least = within * within;
+        for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+            const double q[3] = {p[0] + dx * within, p[1] + dy * within, p[2] + dz * within};
+            const int64_t key = cellOf(q);
+            for (auto it = std::lower_bound(cells.begin(), cells.end(), std::make_pair(key, int64_t(0))); it != cells.end() && it->first == key; ++it) {
+                const double* o = right.xyz.data() + 3 * it->second;
+                const double d = (o[0]-p[0])*(o[0]-p[0]) + (o[1]-p[1])*(o[1]-p[1]) + (o[2]-p[2])*(o[2]-p[2]);
+                if (d < least) { least = d; best = it->second; }
+            }
+        }
+        if (best < 0) return;
+        // Between the grid's points: along its two directions at the nearest one.
+        const int64_t r = best / right.columns, c = best % right.columns;
+        const auto at = [&](int64_t rr, int64_t cc) { return rr >= 0 && rr < right.rows && cc >= 0 && cc < right.columns && right.valid[size_t(rr * right.columns + cc)] ? right.xyz.data() + 3 * (rr * right.columns + cc) : nullptr; };
+        const double* o = at(r, c);
+        const double* before = at(r, c - 1); const double* after = at(r, c + 1); const double* up = at(r - 1, c); const double* down = at(r + 1, c);
+        if ((!before && !after) || (!up && !down)) return;
+        double u[3], v[3], d[3];
+        for (int a = 0; a < 3; ++a) {
+            u[a] = ((after ? after : o)[a] - (before ? before : o)[a]) / double((after ? 1 : 0) + (before ? 1 : 0));
+            v[a] = ((down ? down : o)[a] - (up ? up : o)[a]) / double((down ? 1 : 0) + (up ? 1 : 0));
+            d[a] = p[a] - o[a];
+        }
+        const double uu = u[0]*u[0] + u[1]*u[1] + u[2]*u[2], vv = v[0]*v[0] + v[1]*v[1] + v[2]*v[2], uv = u[0]*v[0] + u[1]*v[1] + u[2]*v[2];
+        const double du = d[0]*u[0] + d[1]*u[1] + d[2]*u[2], dv = d[0]*v[0] + d[1]*v[1] + d[2]*v[2], det = uu * vv - uv * uv;
+        if (!(det > 1e-12 * uu * vv)) return;
+        const double alongColumns = (du * vv - dv * uv) / det, alongRows = (dv * uu - du * uv) / det;
+        double off = 0;
+        for (int a = 0; a < 3; ++a) { const double e = d[a] - alongColumns * u[a] - alongRows * v[a]; off += e * e; }
+        match[k] = {double(r) + alongRows, double(c) + alongColumns, std::sqrt(off)};
+    });
+    // The shift of the two grids over `left`'s matched columns, on tiles of `band` rows and `tile` columns: of each the
+    // median over its matched points of the row on `right` less the row, and of the column less the column on `right`.
+    // A tile without matches takes its row's nearest tiles' (between two along a line), a row of tiles without any
+    // its nearest rows'; then smoothed. Beyond the matched columns the shift stays as at their edge: there `right`
+    // keeps its own grid, each row shifted as where the two meet.
+    const int64_t band = 64, tile = 32, bands = (left.rows + band - 1) / band, tiles = (left.columns - leftFrom + tile - 1) / tile;
+    std::vector<std::vector<double>> rowShifts(size_t(bands * tiles)), columnShifts(size_t(bands * tiles));
+    for (size_t k = 0; k < asked.size(); ++k) if (match[k].row == match[k].row) {
+        const int64_t r = asked[k] / left.columns, c = asked[k] % left.columns;
+        const auto t = size_t(r / band * tiles + (c - leftFrom) / tile);
+        rowShifts[t].push_back(match[k].row - double(r)); columnShifts[t].push_back(double(c) - match[k].column);
+    }
+    std::vector<double> rowShift(size_t(bands * tiles), none), columnShift(size_t(bands * tiles), none);
+    std::vector<double> sharedByBand;
+    for (int64_t b = 0; b < bands; ++b) {
+        int64_t first = -1;
+        for (int64_t q = 0; q < tiles; ++q) if (const auto t = size_t(b * tiles + q); rowShifts[t].size() >= 4) {
+            const auto median = [](std::vector<double>& d) { std::nth_element(d.begin(), d.begin() + ptrdiff_t(d.size() / 2), d.end()); return d[d.size() / 2]; };
+            rowShift[t] = median(rowShifts[t]); columnShift[t] = median(columnShifts[t]);
+            if (first < 0) first = q;
+        }
+        if (first >= 0) sharedByBand.push_back(double(left.columns) - columnShift[size_t(b * tiles + first)]);
+    }
+    if (sharedByBand.size() < 2) throw std::runtime_error("alignWindingSurface: the surfaces share too few points");
+    for (auto* shift : {&rowShift, &columnShift}) {
+        auto& d = *shift;
+        // Along `count` entries from `from`, `stride` apart: between those with a value along a line, beyond the first
+        // and the last as they are. False if none has one.
+        const auto fill = [&](int64_t from, int64_t stride, int64_t count) {
+            int64_t last = -1;
+            for (int64_t e = 0; e < count; ++e) if (d[size_t(from + e * stride)] == d[size_t(from + e * stride)]) {
+                for (int64_t g = last + 1; g < e; ++g)
+                    d[size_t(from + g * stride)] = last < 0 ? d[size_t(from + e * stride)] : d[size_t(from + last * stride)] + (d[size_t(from + e * stride)] - d[size_t(from + last * stride)]) * double(g - last) / double(e - last);
+                last = e;
+            }
+            for (int64_t g = last + 1; last >= 0 && g < count; ++g) d[size_t(from + g * stride)] = d[size_t(from + last * stride)];
+            return last >= 0;
+        };
+        for (int64_t b = 0; b < bands; ++b) fill(b * tiles, 1, tiles);
+        for (int64_t q = 0; q < tiles; ++q) fill(q, tiles, bands);
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto was = d;
+            for (int64_t b = 0; b < bands; ++b) for (int64_t q = 0; q < tiles; ++q) {
+                double sum = 0;
+                for (int db = -1; db <= 1; ++db) for (int dq = -1; dq <= 1; ++dq)
+                    sum += double((2 - std::abs(db)) * (2 - std::abs(dq))) * was[size_t(std::clamp<int64_t>(b + db, 0, bands - 1) * tiles + std::clamp<int64_t>(q + dq, 0, tiles - 1))];
+                d[size_t(b * tiles + q)] = sum / 16;
+            }
+        }
+    }
+    // At a place of `left`'s grid (beyond the tiles as at their edge).
+    const auto shiftAt = [&](const std::vector<double>& d, double row, double column) {
+        const double atRow = std::clamp(row / double(band) - .5, 0., double(bands - 1)), atColumn = std::clamp((column - double(leftFrom)) / double(tile) - .5, 0., double(tiles - 1));
+        const int64_t b = std::clamp<int64_t>(int64_t(atRow), 0, std::max<int64_t>(bands - 2, 0)), q = std::clamp<int64_t>(int64_t(atColumn), 0, std::max<int64_t>(tiles - 2, 0));
+        const int64_t b1 = std::min(b + 1, bands - 1), q1 = std::min(q + 1, tiles - 1);
+        const double fb = atRow - double(b), fq = atColumn - double(q);
+        return (1 - fb) * ((1 - fq) * d[size_t(b * tiles + q)] + fq * d[size_t(b * tiles + q1)]) + fb * ((1 - fq) * d[size_t(b1 * tiles + q)] + fq * d[size_t(b1 * tiles + q1)]);
+    };
+    std::vector<double> offMap(asked.size(), none);
+    for (size_t k = 0; k < asked.size(); ++k) if (match[k].row == match[k].row) {
+        const double r = double(asked[k] / left.columns), c = double(asked[k] % left.columns);
+        offMap[k] = std::hypot(r + shiftAt(rowShift, r, c) - match[k].row, c - shiftAt(columnShift, r, c) - match[k].column);
+    }
+    // `right` on `left`'s grid: the rows and columns it takes there.
+    WindingAligned out;
+    const double leastRowShift = *std::min_element(rowShift.begin(), rowShift.end()), mostRowShift = *std::max_element(rowShift.begin(), rowShift.end());
+    out.firstRow = std::min<int64_t>(0, int64_t(std::floor(-mostRowShift)));
+    const int64_t lastRow = std::max<int64_t>(left.rows - 1, int64_t(std::ceil(double(right.rows - 1) - leastRowShift)));
+    const double leastShift = *std::min_element(columnShift.begin(), columnShift.end()), mostShift = *std::max_element(columnShift.begin(), columnShift.end());
+    out.firstColumn = int64_t(std::floor(leastShift));
+    auto& s = out.surface;
+    s.rows = lastRow - out.firstRow + 1; s.columns = int64_t(std::ceil(mostShift)) + right.columns - out.firstColumn;
+    s.xyz.assign(size_t(3 * s.rows * s.columns), none); s.valid.assign(size_t(s.rows * s.columns), 0);
+    objects::parallelFor(size_t(s.rows), workers, [&](size_t line) {
+        const double leftRow = double(out.firstRow + int64_t(line));
+        for (int64_t c = 0; c < s.columns; ++c) {
+            const double leftColumn = double(out.firstColumn + c);
+            const double row = leftRow + shiftAt(rowShift, leftRow, leftColumn), column = leftColumn - shiftAt(columnShift, leftRow, leftColumn);
+            if (row < 0 || row > double(right.rows - 1) || column < 0 || column > double(right.columns - 1)) continue;
+            const int64_t r0 = std::min<int64_t>(int64_t(row), right.rows - 2), c0 = std::min<int64_t>(int64_t(column), right.columns - 2);
+            const double fr = row - double(r0), fc = column - double(c0);
+            const size_t i = size_t(r0 * right.columns + c0), j = i + size_t(right.columns), to = line * size_t(s.columns) + size_t(c);
+            if (!right.valid[i] || !right.valid[i + 1] || !right.valid[j] || !right.valid[j + 1]) continue;
+            for (size_t a = 0; a < 3; ++a)
+                s.xyz[3*to + a] = (1 - fr) * ((1 - fc) * right.xyz[3*i + a] + fc * right.xyz[3*(i + 1) + a]) + fr * ((1 - fc) * right.xyz[3*j + a] + fc * right.xyz[3*(j + 1) + a]);
+            s.valid[to] = 1;
+        }
+    });
+    if (report) {
+        const auto summary = [](std::vector<double>& d) {
+            if (d.empty()) return std::array<double, 3>{};
+            std::sort(d.begin(), d.end());
+            return std::array<double, 3>{d[d.size() / 2], d[d.size() * 99 / 100], d.back()};
+        };
+        std::vector<double> onMap, onSurface;
+        for (size_t k = 0; k < asked.size(); ++k) if (match[k].row == match[k].row) { onMap.push_back(offMap[k]); onSurface.push_back(match[k].off); }
+        std::sort(sharedByBand.begin(), sharedByBand.end());
+        report->matched = double(onMap.size()) / double(asked.size());
+        report->sharedColumns = {sharedByBand.front(), sharedByBand[sharedByBand.size() / 2], sharedByBand.back()};
+        report->rowShift = {leastRowShift, mostRowShift};
+        report->columnShift = {leastShift, mostShift};
+        report->offMap = summary(onMap); report->offSurface = summary(onSurface);
+    }
+    return out;
+}
+
 }
