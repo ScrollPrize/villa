@@ -1960,20 +1960,12 @@ void CChunkedVolumeViewer::updateDisplayedFramebufferMapping()
     _view->setDirectFramebufferMapping(ratio, offset);
 }
 
-CVolumeViewerView::FrameResult CChunkedVolumeViewer::measurementFrame() const
+bool CChunkedVolumeViewer::displayedFrameIsCurrent() const
 {
-    CVolumeViewerView::FrameResult out;
     const auto surf = _surfWeak.lock();
-    if (!_volume || !surf) {
-        out.unavailable = tr("no volume shown");
-        return out;
-    }
-    if (!_lastRenderResult || !_displayedRenderJob) {
-        out.unavailable = tr("loading");
-        return out;
-    }
+    if (!_volume || !surf || !_lastRenderResult || !_displayedRenderJob)
+        return false;
     const auto& job = *_displayedRenderJob;
-    const auto& result = *_lastRenderResult;
     // The frame on screen must be the one rendered for the live view: same size, pan,
     // zoom, normal offset, sampling, window, composite and camera settings and surface
     // geometry. Otherwise it is a retained frame standing in until the next render
@@ -1987,9 +1979,28 @@ CVolumeViewerView::FrameResult CChunkedVolumeViewer::measurementFrame() const
         job.scale != _scale || job.zOff != _zOff || job.surfaceGeometryEpoch != _surfaceGeometryEpoch ||
         job.samplingMethod != _samplingMethod || job.windowLow != _windowLow ||
         job.windowHigh != _windowHigh || !(job.compositeSettings == liveComposite)) {
+        return false;
+    }
+    return true;
+}
+
+CVolumeViewerView::FrameResult CChunkedVolumeViewer::measurementFrame() const
+{
+    CVolumeViewerView::FrameResult out;
+    if (!_volume || !_surfWeak.lock()) {
+        out.unavailable = tr("no volume shown");
+        return out;
+    }
+    if (!_lastRenderResult || !_displayedRenderJob) {
+        out.unavailable = tr("loading");
+        return out;
+    }
+    if (!displayedFrameIsCurrent()) {
         out.unavailable = tr("updating");
         return out;
     }
+    const auto& job = *_displayedRenderJob;
+    const auto& result = *_lastRenderResult;
     const auto& cs = job.compositeSettings;
     const bool planeView = job.plane.has_value();
     const bool baseComposite = planeView ? cs.planeEnabled : cs.enabled;

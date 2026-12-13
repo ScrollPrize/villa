@@ -78,7 +78,6 @@ void AgentBridgeServer::registerViewerHandlers()
                         Params::requiredNumber(QStringLiteral("y")),
                         Params::requiredNumber(QStringLiteral("z")),
                     }),
-                Params::optionalBoolean(QStringLiteral("recenter"), true),
             },
             .errors = {-32602, -32003, -32001, -32000},
             .mcp = {.tool = QStringLiteral("vc3d_set_focus")},

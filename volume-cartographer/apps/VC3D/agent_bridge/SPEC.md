@@ -345,7 +345,10 @@ surface's store UUID. Methods on segments need an open project and volume (-3200
 - `viewer.set_focus` moves the focus point as a Ctrl+click on the xy plane
   does, so the slice views show the planes through it; `viewer.center_on_point`
   only pans one viewer. `viewer.get_view` reports the volume points under a
-  viewer's center and viewport corners (null where no volume is shown).
+  viewer's center and viewport corners, each with `inVolume`; `linear`, true
+  when pixels map linearly between the corners; and `frameCurrent`, false while
+  the viewer still shows a frame rendered for an earlier view and null when the
+  viewer shows no surface or is hidden.
 - Wrap annotation mode, commit, and undo target the selected chunked viewer and
   use the same preview and point-collection state as keyboard interaction.
 - Render-setting updates validate and normalize every supplied value before

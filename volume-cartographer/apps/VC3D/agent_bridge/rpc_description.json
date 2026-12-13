@@ -3287,10 +3287,6 @@
               "z"
             ],
             "type": "object"
-          },
-          "recenter": {
-            "default": true,
-            "type": "boolean"
           }
         },
         "required": [

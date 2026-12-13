@@ -58,6 +58,7 @@
 
 #include "vc/core/types/Volume.hpp"
 #include "vc/core/types/VolumePkg.hpp"
+#include "vc/core/util/PlaneSurface.hpp"
 #include "vc/ui/VCCollection.hpp"
 
 namespace {
@@ -235,8 +236,7 @@ QJsonObject AgentBridgeServer::handleViewerSetFocus(const QJsonValue& params)
     // What a Ctrl+click on the xy plane at this point does: the focus moves
     // there, so every slice view shows the planes through it.
     vm->centerFocusAt(point, normal, "xy plane");
-    if (p.value("recenter").toBool(true))
-        vm->recenterViewersOnCurrentFocus();
+    vm->recenterViewersOnCurrentFocus();
 
     QJsonObject result;
     CState* state = _window ? _window->_state : nullptr;
@@ -261,22 +261,23 @@ QJsonObject AgentBridgeServer::handleViewerGetView(const QJsonValue& params)
         data["detail"] = "viewer is not a chunked volume viewer";
         throw AgentBridgeError{-32009, "Unsupported viewer for canvas operation", data};
     }
-    if (!chunked->currentVolume())
+    const auto volume = chunked->currentVolume();
+    if (!volume)
         throw AgentBridgeError{-32001, "No volume loaded", {}};
     auto* view = chunked->graphicsView();
     if (!view || !view->viewport())
         throw AgentBridgeError{-32009, "Viewer has no viewport", {}};
 
-    // The volume point under each corner and the center of what is visible
-    // (null where the view shows no volume), so a caller can map a screenshot
-    // of this viewer to volume coordinates.
     const QRect vr = view->viewport()->rect();
+    const auto shape = volume->shapeXyz();
     const auto sample = [&](const QPoint& widgetPoint) -> QJsonValue {
         const QPointF scenePos = view->mapToScene(widgetPoint);
         const auto hit = chunked->sampleSceneVolume(scenePos);
         if (!hit)
             return QJsonValue::Null;
-        return vec3ToJson(hit->position);
+        QJsonObject point = vec3ToJson(hit->position);
+        point["inVolume"] = volumePointInBounds(hit->position, shape);
+        return point;
     };
     QJsonObject corners;
     corners["topLeft"] = sample(vr.topLeft());
@@ -293,6 +294,16 @@ QJsonObject AgentBridgeServer::handleViewerGetView(const QJsonValue& params)
     result["surfName"] = QString::fromStdString(chunked->surfName());
     result["scale"] = chunked->getCurrentScale();
     result["viewportPixels"] = size;
+    // A viewer with no surface or a hidden one does not render, so its frame never becomes current.
+    if (chunked->currentSurface() && chunked->isVisible())
+        result["frameCurrent"] = chunked->displayedFrameIsCurrent();
+    else
+        result["frameCurrent"] = QJsonValue::Null;
+    const auto& cs = chunked->compositeRenderSettings();
+    const bool plane = dynamic_cast<PlaneSurface*>(chunked->currentSurface()) != nullptr;
+    const bool projective = (plane ? cs.planeEnabled : cs.enabled) && cs.params.volumetric &&
+                            cs.params.camTiltDeg > 0.0f && cs.params.camPerspective > 0.0f;
+    result["linear"] = plane && !projective;
     result["center"] = sample(vr.center());
     result["corners"] = corners;
     return result;

@@ -166,9 +166,7 @@ async def vc3d_center_viewer(
 
 
 @mcp.tool()
-async def vc3d_set_focus(
-    point: _Vec3, normal: Optional[_Vec3] = None, recenter: bool = True
-) -> dict[str, Any]:
+async def vc3d_set_focus(point: _Vec3, normal: Optional[_Vec3] = None) -> dict[str, Any]:
     """Move the focus point -- what a Ctrl+click on the xy plane does. The
     slice views follow it: the xy plane shows z=point.z, "seg xz" y=point.y and
     "seg yz" x=point.x. This is how to change which slice a view shows;
@@ -176,22 +174,31 @@ async def vc3d_set_focus(
 
     point: volume-space {"x","y","z"} inside the current volume.
     normal: optional focus normal (default {0,0,1}).
-    recenter: also center every slice view on the point (default true).
 
     Returns the new focus {"position", "normal"}."""
     return await _call(
-        "viewer.set_focus",
-        _strip_none({"point": point, "normal": normal, "recenter": recenter}),
+        "viewer.set_focus", _strip_none({"point": point, "normal": normal})
     )
 
 
 @mcp.tool()
 async def vc3d_get_view(viewer: Optional[str] = None) -> dict[str, Any]:
     """What a viewer shows, in volume coordinates: the volume points under the
-    center and the four corners of its viewport (null where no volume is
-    shown), its zoom scale, and its size in pixels. Use it to map positions in
-    a vc3d_screenshot of that viewer to volume points (screenshots are the
-    viewport, possibly downscaled), e.g. to pick a seed you can see.
+    center and the four corners of its viewport, its zoom scale, and its size
+    in pixels. Each point has "inVolume": false where that pixel shows no
+    volume data (outside the volume, or a hole in a segment); do not use such
+    points as seeds. Use it to map positions in a vc3d_screenshot of that
+    viewer to volume points (screenshots are the viewport, possibly
+    downscaled), e.g. to pick a seed you can see. Interpolate between the
+    corners only when "linear" is true; it is false on a curved segment and
+    under a tilted perspective camera. The points lie on the viewer's plane or
+    segment; a composite view also shows voxels off it.
+
+    "frameCurrent" is false while the viewer still shows an earlier frame,
+    e.g. right after vc3d_set_focus; a screenshot then shows that earlier
+    frame. Call this until it is true, then take the screenshot. It is null
+    when the viewer shows no surface or is hidden and will not render: use a
+    visible slice viewer such as "xy plane", or activate a segment.
 
     viewer: viewer id ("v1") or surface-slot name; default "segmentation"."""
     return await _call("viewer.get_view", _strip_none({"viewer": viewer}))
