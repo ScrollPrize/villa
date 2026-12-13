@@ -46,10 +46,20 @@ def fork_read(reader, connection):
         connection.close()
 
 
-def fill_disk_cache(url, cache_dir, read_mode, chunk):
+def fill_disk_cache(url, cache_dir, read_mode, chunk, compress=False):
     """Caches inner chunk `chunk` of a 4x4xN array in `cache_dir`, from another process."""
-    with ZarrReader.open(url, cache_dir=cache_dir, memory_cache=None, read_mode=read_mode, threads=1) as reader:
+    with ZarrReader.open(url, cache_dir=cache_dir, memory_cache=None, read_mode=read_mode, compress_cache=compress,
+                         threads=1) as reader:
         reader[:, :, 4 * chunk:4 * chunk + 4]
+        reader.flush()
+
+
+def fill_disk_cache_chunks(url, cache_dir, read_mode, chunks, compress=False, chunk_x=4):
+    """Caches multiple inner chunks of a 4x4xN array in `cache_dir`, from one other process."""
+    with ZarrReader.open(url, cache_dir=cache_dir, memory_cache=None, read_mode=read_mode, compress_cache=compress,
+                         threads=1) as reader:
+        for chunk in chunks:
+            reader[:, :, chunk_x * chunk:chunk_x * chunk + chunk_x]
         reader.flush()
 
 
@@ -3222,9 +3232,16 @@ class V3RemoteTests(RemoteFixtureCase):
         if event.wait(5):
             time.sleep(0.2)
 
-    def _fill_from_other_process(self, url, cache_dir, read_mode, chunk):
+    def _fill_from_other_process(self, url, cache_dir, read_mode, chunk, compress=False):
         process = multiprocessing.get_context('spawn').Process(
-            target=fill_disk_cache, args=(url, str(cache_dir), read_mode, chunk))
+            target=fill_disk_cache, args=(url, str(cache_dir), read_mode, chunk, compress))
+        process.start()
+        process.join(60)
+        self.assertEqual(process.exitcode, 0)
+
+    def _fill_chunks_from_other_process(self, url, cache_dir, read_mode, chunks, compress=False, chunk_x=4):
+        process = multiprocessing.get_context('spawn').Process(
+            target=fill_disk_cache_chunks, args=(url, str(cache_dir), read_mode, list(chunks), compress, chunk_x))
         process.start()
         process.join(60)
         self.assertEqual(process.exitcode, 0)
@@ -3996,6 +4013,600 @@ class V3RemoteTests(RemoteFixtureCase):
                     finally:
                         release.set()
                         self.server.request_hook = None
+
+    def test_batched_read_serves_compatible_fills_of_its_deferred_and_last_chunks(self):
+        """33 chunks of one unchanged shard on one worker. Both payload ranges are accepted and
+        paused; another reader process then caches chunks 15 and 31, or 15, 31 and 32 (the
+        possible deferred chunks and the last group's only chunk). From then on the source refuses
+        every conditional range that overlaps a chunk the other reader cached. A per-chunk read
+        returns the crop, so the batched read must too, with no request for a cached chunk. The
+        other reader is a separate process: in this process it would join this read's own fetch
+        of chunk 15 instead of caching it independently."""
+        target = 32
+        for fill in ((15, 31), (15, 31, 32)):
+            for kind in ('slab', 'mmap'):
+                with self.subTest(fill=fill, kind=kind):
+                    name = f'compatible-fills-{"-".join(map(str, fill))}-{kind}'
+                    data = self._one_shard(name, target + 1)
+                    url = self.url + '/' + name
+                    held, release = threading.Event(), threading.Event()
+                    hold = self._hold_accepted_bodies(name, 2, held, release)
+                    denied = []
+
+                    def hook(handler):
+                        start = self._range_start(handler)
+                        if handler.path == f'/{name}/c/0/0/0' and release.is_set() and start is not None \
+                                and handler.headers.get('If-Match'):
+                            last = int(handler.headers['Range'].split('-')[1])
+                            if any(start <= 64 * c + 63 and last >= 64 * c for c in fill):
+                                denied.append(handler.headers['Range'])
+                                handler.send_error(403)
+                                return True
+                        return hold(handler)
+
+                    self.server.request_hook = hook
+                    selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                    try:
+                        with self._open_cached(url, kind, self.cache / name, None, 1) as reader, \
+                             ThreadPoolExecutor(max_workers=1) as pool:
+                            read = pool.submit(reader.read_many, selections)
+                            self.assertTrue(held.wait(timeout=10))
+                            for c in fill:
+                                self._fill_from_other_process(url, self.cache / name, kind, c)
+                            release.set()
+                            out = read.result(timeout=10)
+                            for i, values in enumerate(out):
+                                np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
+                        self.assertEqual(denied, [])
+                    finally:
+                        release.set()
+                        self.server.request_hook = None
+
+    def test_batched_read_leaves_no_complete_crop_after_replacement_fills_of_deferred_chunks(self):
+        """The replacement counterpart: the shard is replaced while both payload ranges are paused,
+        and another reader process caches chunks 15, 31 and 32 of the new revision. A per-chunk read
+        fails with HTTP 412 and leaves a crop that misses offline. The batched read must fail too
+        and must not leave a complete crop that mixes the two revisions."""
+        target = 32
+        for kind in ('slab', 'mmap'):
+            with self.subTest(kind=kind):
+                name = f'replaced-deferred-fills-{kind}'
+                self._one_shard(name, target + 1)
+                url = self.url + '/' + name
+                held, release = threading.Event(), threading.Event()
+                self.server.request_hook = self._hold_accepted_bodies(name, 2, held, release)
+                selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                try:
+                    with self._open_cached(url, kind, self.cache / name, None, 1) as reader, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        read = pool.submit(reader.read_many, selections)
+                        self.assertTrue(held.wait(timeout=10))
+                        self._one_shard(name, target + 1, offset=100)
+                        for c in (15, 31, target):
+                            self._fill_from_other_process(url, self.cache / name, kind, c)
+                        release.set()
+                        with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                            read.result(timeout=10)
+                        reader.flush()
+                    with ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None, read_mode=kind,
+                                         offline=True, threads=1) as offline:
+                        with self.assertRaises(CacheMissError):
+                            offline.read_many(selections)
+                finally:
+                    release.set()
+                    self.server.request_hook = None
+
+    def test_batched_read_leaves_no_complete_crop_after_a_replacement_fill_beside_absent_deferred_chunks(self):
+        """The shard first stores no chunks 15 and 31, the read's possible deferred chunks, so no
+        payload of a deferred chunk is left to check the shard. The shard is replaced while both
+        payload ranges are paused, and another reader process caches chunk 32 of the new revision.
+        A per-chunk read fails with HTTP 412 and leaves a crop that misses offline. The batched read
+        must fail too and must not leave a complete crop that mixes the two revisions."""
+        target = 32
+        for kind in ('slab', 'mmap'):
+            with self.subTest(kind=kind):
+                name = f'replaced-sparse-deferred-{kind}'
+                data = np.empty((4, 4, 4 * (target + 1)), dtype=np.uint8)
+                for i in range(target + 1):
+                    data[:, :, 4 * i:4 * i + 4] = i + 1
+                write_custom_shard_array(self.root / name, data, (4, 4, 4), (4, 4, 4 * (target + 1)),
+                                         missing_chunks=[(0, 0, 15), (0, 0, 31)])
+                url = self.url + '/' + name
+                held, release = threading.Event(), threading.Event()
+                self.server.request_hook = self._hold_accepted_bodies(name, 2, held, release)
+                selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                try:
+                    with self._open_cached(url, kind, self.cache / name, None, 1) as reader, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        read = pool.submit(reader.read_many, selections)
+                        self.assertTrue(held.wait(timeout=10))
+                        self._one_shard(name, target + 1, offset=100)
+                        self._fill_from_other_process(url, self.cache / name, kind, target)
+                        release.set()
+                        with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                            read.result(timeout=10)
+                        reader.flush()
+                    with ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None, read_mode=kind,
+                                         offline=True, threads=1) as offline:
+                        with self.assertRaises(CacheMissError):
+                            offline.read_many(selections)
+                finally:
+                    release.set()
+                    self.server.request_hook = None
+
+    def test_batched_read_serves_compatible_fills_of_its_deferred_chunks_from_every_cache_layer(self):
+        """The compatible fills of the deferred-chunk tests, with a memory cache over the disk cache
+        and with a compressed disk cache. The source refuses every conditional range that overlaps a
+        chunk the other reader cached. With chunk 32 not cached, the last group's own request follows
+        the read's hits on chunks 15 and 31, so the read sends no one-byte shard check either."""
+        target = 32
+        configs = {
+            'memory-slab': lambda: dict(memory_cache=MemoryCache(64 << 20), read_mode='slab'),
+            'memory-mmap': lambda: dict(memory_cache=MemoryCache(64 << 20), read_mode='mmap'),
+            'compressed': lambda: dict(memory_cache=None, read_mode='slab', compress_cache=True),
+        }
+        for fill in ((15, 31), (15, 31, 32)):
+            for config, options in configs.items():
+                with self.subTest(fill=fill, config=config):
+                    name = f'compatible-fills-{"-".join(map(str, fill))}-{config}'
+                    data = self._one_shard(name, target + 1)
+                    url = self.url + '/' + name
+                    held, release = threading.Event(), threading.Event()
+                    hold = self._hold_accepted_bodies(name, 2, held, release)
+                    denied, later = [], []
+
+                    def hook(handler):
+                        start = self._range_start(handler)
+                        if handler.path == f'/{name}/c/0/0/0' and release.is_set() and start is not None \
+                                and handler.headers.get('If-Match'):
+                            last = int(handler.headers['Range'].split('-')[1])
+                            later.append((start, last))
+                            if any(start <= 64 * c + 63 and last >= 64 * c for c in fill):
+                                denied.append(handler.headers['Range'])
+                                handler.send_error(403)
+                                return True
+                        return hold(handler)
+
+                    self.server.request_hook = hook
+                    selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                    opened = options()
+                    try:
+                        with ZarrReader.open(url, cache_dir=self.cache / name, threads=1, **opened) as reader, \
+                             ThreadPoolExecutor(max_workers=1) as pool:
+                            read = pool.submit(reader.read_many, selections)
+                            self.assertTrue(held.wait(timeout=10))
+                            for c in fill:
+                                self._fill_from_other_process(url, self.cache / name, opened['read_mode'], c,
+                                                              opened.get('compress_cache', False))
+                            release.set()
+                            out = read.result(timeout=10)
+                            for i, values in enumerate(out):
+                                np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
+                        self.assertEqual(denied, [])
+                        if target not in fill:
+                            self.assertEqual([r for r in later if r[0] == r[1]], [])
+                    finally:
+                        release.set()
+                        self.server.request_hook = None
+
+    def test_batched_read_with_only_a_memory_cache_handles_fills_of_its_deferred_chunks(self):
+        """A reader with only a memory cache, which another reader in this process shares. While
+        both payload ranges of the read are paused, the other reader reads the deferred and last
+        chunks outside those ranges (a chunk inside one would join the paused load): of the
+        unchanged shard, or of the shard replaced meanwhile. For the unchanged shard the source
+        refuses every conditional range that overlaps a chunk the other reader cached. The read
+        returns the unchanged crop and fails on the replaced shard, as a per-chunk read does."""
+        target = 32
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                name = f'memory-only-fills-{"replaced" if replaced else "compatible"}'
+                data = self._one_shard(name, target + 1)
+                url = self.url + '/' + name
+                held, release = threading.Event(), threading.Event()
+                hold = self._hold_accepted_bodies(name, 2, held, release)
+                paused, filled, denied = set(), [], []
+
+                def hook(handler):
+                    start = self._range_start(handler)
+                    if handler.path == f'/{name}/c/0/0/0' and start is not None and handler.headers.get('If-Match'):
+                        last = int(handler.headers['Range'].split('-')[1])
+                        chunks = {c for c in range(target + 1) if start <= 64 * c + 63 and last >= 64 * c}
+                        if not release.is_set():
+                            paused.update(chunks)
+                        elif not replaced and chunks & set(filled):
+                            denied.append(handler.headers['Range'])
+                            handler.send_error(403)
+                            return True
+                    return hold(handler)
+
+                self.server.request_hook = hook
+                selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                memory = MemoryCache(64 << 20)
+                try:
+                    with ZarrReader.open(url, cache_dir=None, memory_cache=memory, threads=1) as reader, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        read = pool.submit(reader.read_many, selections)
+                        self.assertTrue(held.wait(timeout=10))
+                        if replaced:
+                            self._one_shard(name, target + 1, offset=100)
+                        filled.extend(c for c in (15, 31, target) if c not in paused)
+                        self.assertTrue(filled)
+                        with ZarrReader.open(url, cache_dir=None, memory_cache=memory, threads=1) as other:
+                            for c in filled:
+                                other[:, :, 4 * c:4 * c + 4]
+                        release.set()
+                        if replaced:
+                            with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                                read.result(timeout=10)
+                        else:
+                            out = read.result(timeout=10)
+                            for i, values in enumerate(out):
+                                np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
+                            self.assertEqual(denied, [])
+                finally:
+                    release.set()
+                    self.server.request_hook = None
+
+    def test_batched_read_skips_already_cached_chunks_when_withholding_after_replacement(self):
+        """When another process replaces the shard and flushes chunks that include the first
+        delivered chunk of each exposed request (e.g. 0 and 16, first+last, all-but-last, or
+        replacement missing markers), withholding must pick an uncached chunk instead so that
+        the read fails online, raises CacheMissError offline, and preserves safe partial fills."""
+        target = 32
+        selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+        cases = [
+            ('om1-slab', 'slab', (0, 15, 16, 31, 32), 2, (), 1),
+            ('om1-mmap', 'mmap', (0, 15, 16, 31, 32), 2, (), 1),
+            ('om4-shifted-slab', 'slab', (1, 15, 17, 31, 32), 2, (), 1),
+            ('om7-hold1-slab', 'slab', (0, 15, 16, 31, 32), 1, (), 3),
+            ('om7-hold1-mmap', 'mmap', (0, 15, 16, 31, 32), 1, (), 3),
+            ('first-and-last-slab', 'slab', (0, 14, 15, 16, 30, 31, 32), 2, (), 1),
+            ('all-but-last-slab', 'slab', tuple(list(range(0, 14)) + [15] + list(range(16, 30)) + [31, 32]), 2, (), 1),
+            ('missing-markers-slab', 'slab', (0, 15, 16, 31, 32), 2, [(0, 0, 0), (0, 0, 16)], 1),
+        ]
+        for label, kind, fill, hold_count, rev2_missing, reps in cases:
+            for rep in range(reps):
+                with self.subTest(case=label, rep=rep):
+                    name = f'withhold-uncached-{label}-{rep}'
+                    self._one_shard(name, target + 1)
+                    url = self.url + '/' + name
+                    held, release = threading.Event(), threading.Event()
+                    self.server.request_hook = self._hold_accepted_bodies(name, hold_count, held, release)
+                    try:
+                        with self._open_cached(url, kind, self.cache / name, None, 1) as reader, \
+                             ThreadPoolExecutor(max_workers=1) as pool:
+                            read = pool.submit(reader.read_many, selections)
+                            self.assertTrue(held.wait(timeout=10))
+                            if rev2_missing:
+                                data2 = np.empty((4, 4, 4 * (target + 1)), dtype=np.uint8)
+                                for i in range(target + 1):
+                                    data2[:, :, 4 * i:4 * i + 4] = i + 101
+                                write_custom_shard_array(self.root / name, data2, (4, 4, 4),
+                                                         (4, 4, 4 * (target + 1)), missing_chunks=rev2_missing)
+                            else:
+                                self._one_shard(name, target + 1, offset=100)
+                            self._fill_chunks_from_other_process(url, self.cache / name, kind, fill)
+                            release.set()
+                            with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                                read.result(timeout=10)
+                            reader.flush()
+                        with ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None, read_mode=kind,
+                                             offline=True, threads=1) as offline:
+                            with self.assertRaises(CacheMissError):
+                                offline.read_many(selections)
+                            old = 0
+                            for i in range(target + 1):
+                                try:
+                                    chunk_arr = offline[:, :, 4 * i:4 * i + 4]
+                                except CacheMissError:
+                                    continue
+                                val = int(chunk_arr.flat[0])
+                                self.assertTrue(np.all(chunk_arr == val))
+                                if val == i + 1:
+                                    old += 1
+                            self.assertGreaterEqual(old, 1 if hold_count == 1 else 2)
+                    finally:
+                        release.set()
+                        self.server.request_hook = None
+
+    def test_batched_read_serves_exact_set_compatible_fills_overlapping_first_delivered_chunks(self):
+        """Compatible counterpart (OM5 and first+last): another process fills chunks including
+        0 and 16 while both exposed payload ranges are paused, and the source then denies every
+        post-release conditional request overlapping any filled chunk or the shard index. A4 picks
+        an uncached withheld chunk (e.g. 1/17) so check_shard never falls back to the index."""
+        target = 32
+        selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+        index_start = 64 * (target + 1)
+        for label, fill in (('om5', (0, 15, 16, 31, 32)), ('first-and-last', (0, 14, 15, 16, 30, 31, 32))):
+            for kind in ('slab', 'mmap'):
+                with self.subTest(case=label, kind=kind):
+                    name = f'exactset-first-{label}-{kind}'
+                    data = self._one_shard(name, target + 1)
+                    url = self.url + '/' + name
+                    held, release = threading.Event(), threading.Event()
+                    hold = self._hold_accepted_bodies(name, 2, held, release)
+                    denied = []
+
+                    def hook(handler):
+                        start = self._range_start(handler)
+                        if handler.path == f'/{name}/c/0/0/0' and release.is_set() and start is not None \
+                                and handler.headers.get('If-Match'):
+                            last = int(handler.headers['Range'].split('-')[1])
+                            if last >= index_start or any(start <= 64 * c + 63 and last >= 64 * c for c in fill):
+                                denied.append(handler.headers['Range'])
+                                handler.send_error(403)
+                                return True
+                        return hold(handler)
+
+                    self.server.request_hook = hook
+                    try:
+                        with self._open_cached(url, kind, self.cache / name, None, 1) as reader, \
+                             ThreadPoolExecutor(max_workers=1) as pool:
+                            read = pool.submit(reader.read_many, selections)
+                            self.assertTrue(held.wait(timeout=10))
+                            self._fill_chunks_from_other_process(url, self.cache / name, kind, fill)
+                            release.set()
+                            out = read.result(timeout=10)
+                            for i, values in enumerate(out):
+                                np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
+                        self.assertEqual(denied, [])
+                    finally:
+                        release.set()
+                        self.server.request_hook = None
+
+    def test_batched_read_handles_post_selection_publication_of_a_withheld_chunk(self):
+        """A 49-chunk shard (four groups) pauses the first two exposed ranges; the first range is
+        released so it selects its uncached withheld chunk `c1` before the shard changes, and the
+        third group's range pauses deterministically as a barrier proving `c1` was selected.
+        Another process then publishes `c1` alongside the deferred/last chunks. Because another
+        exposed request still withholds an uncached chunk, the replaced case fails online and raises
+        CacheMissError offline, and the compatible exact-set case returns exact voxels."""
+        target = 48
+        selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+        index_start = 64 * (target + 1)
+        for replaced in (True, False):
+            with self.subTest(replaced=replaced):
+                name = f'post-select-pub-{"replaced" if replaced else "compatible"}'
+                data = self._one_shard(name, target + 1)
+                url = self.url + '/' + name
+                held_two = threading.Event()
+                held_third = threading.Event()
+                release_first = threading.Event()
+                release_rest = threading.Event()
+                state = {'n': 0, 'paused': 0, 'first_chunk': None, 'denied': [], 'fill': ()}
+                lock = threading.Lock()
+
+                def hook(handler):
+                    if handler.path != f'/{name}/c/0/0/0' or not handler.headers.get('If-Match'):
+                        return False
+                    start = self._range_start(handler)
+                    if start is None:
+                        return False
+                    last = int(handler.headers['Range'].split('-')[1])
+                    with lock:
+                        if release_rest.is_set() and not replaced:
+                            if last >= index_start or any(
+                                    start <= 64 * c + 63 and last >= 64 * c for c in state['fill']):
+                                state['denied'].append(handler.headers['Range'])
+                                handler.send_error(403)
+                                return True
+                            return False
+                        idx = state['n']
+                        if idx >= 3:
+                            return False
+                        state['n'] += 1
+                        if idx == 0:
+                            state['first_chunk'] = start // 64
+                    raw = (self.root / name / 'c/0/0/0').read_bytes()
+                    tag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+                    if handler.headers['If-Match'] != tag:
+                        handler.send_error(412)
+                        return True
+                    body = raw[start:last + 1]
+                    handler.send_response(206)
+                    handler.send_header('ETag', tag)
+                    handler.send_header('Content-Range', f'bytes {start}-{last}/{len(raw)}')
+                    handler.send_header('Content-Length', str(len(body)))
+                    handler.end_headers()
+                    handler.wfile.write(body[:1])
+                    handler.wfile.flush()
+                    if idx in (0, 1):
+                        with lock:
+                            state['paused'] += 1
+                            if state['paused'] == 2:
+                                held_two.set()
+                        (release_first if idx == 0 else release_rest).wait(timeout=20)
+                    else:
+                        held_third.set()
+                        release_rest.wait(timeout=20)
+                    handler.wfile.write(body[1:])
+                    return True
+
+                self.server.request_hook = hook
+                try:
+                    with self._open_cached(url, 'slab', self.cache / name, None, 1) as reader, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        read = pool.submit(reader.read_many, selections)
+                        self.assertTrue(held_two.wait(timeout=10))
+                        release_first.set()
+                        # Third exposed range starting proves range 0 finished produce and selected first_chunk.
+                        self.assertTrue(held_third.wait(timeout=10))
+                        c1 = state['first_chunk']
+                        self.assertIsNotNone(c1)
+                        fill = tuple(sorted({c1, 15, 31, 47, target}))
+                        with lock:
+                            state['fill'] = fill
+                        if replaced:
+                            self._one_shard(name, target + 1, offset=100)
+                        self._fill_chunks_from_other_process(url, self.cache / name, 'slab', fill)
+                        release_rest.set()
+                        if replaced:
+                            with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                                read.result(timeout=10)
+                            reader.flush()
+                            with ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None,
+                                                 read_mode='slab', offline=True, threads=1) as offline:
+                                with self.assertRaises(CacheMissError):
+                                    offline.read_many(selections)
+                        else:
+                            out = read.result(timeout=10)
+                            for i, values in enumerate(out):
+                                np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
+                            self.assertEqual(state['denied'], [])
+                finally:
+                    release_first.set()
+                    release_rest.set()
+                    self.server.request_hook = None
+
+    def test_batched_read_handles_exhaustive_replacement_fill_without_skipping_online_check(self):
+        """Exhaustive fill (OM6): another process replaces the shard and flushes all 33 chunks
+        while both exposed ranges are paused, so every candidate slot is already cached. Even with
+        no withheld chunk left to store, `checks[s].exposed` remains true and check_shard probes
+        the shard index byte, so the batched read still fails online with HTTP 412."""
+        target = 32
+        selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+        name = 'exhaustive-replace-slab'
+        self._one_shard(name, target + 1)
+        url = self.url + '/' + name
+        held, release = threading.Event(), threading.Event()
+        self.server.request_hook = self._hold_accepted_bodies(name, 2, held, release)
+        try:
+            with self._open_cached(url, 'slab', self.cache / name, None, 1) as reader, \
+                 ThreadPoolExecutor(max_workers=1) as pool:
+                read = pool.submit(reader.read_many, selections)
+                self.assertTrue(held.wait(timeout=10))
+                self._one_shard(name, target + 1, offset=100)
+                self._fill_chunks_from_other_process(url, self.cache / name, 'slab', range(target + 1))
+                release.set()
+                with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                    read.result(timeout=10)
+        finally:
+            release.set()
+            self.server.request_hook = None
+
+    def test_batched_read_keeps_failed_index_after_http_416_on_shard_check(self):
+        """Retained-index HTTP 416 -> 412 retry (H416_D2): Shard 0 is warmed and demoted to
+        retained by visiting Shard 1. Shard 0 is replaced with a genuinely smaller shard whose
+        byte length is below chunk 16's Rev 1 offset, so check_shard receives HTTP 416. The shard
+        is then replaced again with a full-size Rev 3 shard. Immediate same-reader retry must keep
+        the failed Rev 1 index (zero index reads), fail with HTTP 412, and keep offline incomplete."""
+        cx = 16  # 4x4x16 = 256 bytes/chunk so chunk 16 offset (4096) > shrunk total
+        selections = [np.s_[:, :, cx * i:cx * i + cx] for i in range(33)]
+        for kind in ('slab', 'mmap'):
+            with self.subTest(kind=kind):
+                name = f'h416-retained-retry-{kind}'
+                full_r1 = np.empty((4, 4, 2 * 64 * cx), dtype=np.uint8)
+                for i in range(34):
+                    full_r1[:, :, cx * i:cx * i + cx] = i + 1
+                full_r1[:, :, 64 * cx:65 * cx] = 1
+                missing_r1 = [(0, 0, i) for i in range(34, 64)] + [(0, 0, i) for i in range(65, 128)]
+                write_custom_shard_array(self.root / name, full_r1, (4, 4, cx), (4, 4, 64 * cx),
+                                         missing_chunks=missing_r1)
+                url = self.url + '/' + name
+                held, release = threading.Event(), threading.Event()
+                phase = {'retry': False, 'retry_reqs': []}
+
+                def make_shrunk_r2():
+                    arr2 = np.empty((4, 4, 2 * 64 * cx), dtype=np.uint8)
+                    for i in (0, 15, 16, 31, 32):
+                        arr2[:, :, cx * i:cx * i + cx] = i + 101
+                    arr2[:, :, 64 * cx:65 * cx] = 1
+                    present = {0, 15, 16, 31, 32, 64}
+                    miss2 = [(0, 0, i) for i in range(128) if i not in present]
+                    write_custom_shard_array(self.root / name, arr2, (4, 4, cx), (4, 4, 64 * cx),
+                                             missing_chunks=miss2)
+
+                def make_full_r3():
+                    arr3 = np.empty((4, 4, 2 * 64 * cx), dtype=np.uint8)
+                    for i in range(34):
+                        arr3[:, :, cx * i:cx * i + cx] = i + 101
+                    arr3[:, :, 64 * cx:65 * cx] = 1
+                    write_custom_shard_array(self.root / name, arr3, (4, 4, cx), (4, 4, 64 * cx),
+                                             missing_chunks=missing_r1)
+
+                hold_state = {'started': 0, 'paused': 0, 'active': False}
+                lock = threading.Lock()
+
+                def hook(handler):
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    im = handler.headers.get('If-Match')
+                    if phase['retry']:
+                        with lock:
+                            phase['retry_reqs'].append((rng, im))
+                    start = self._range_start(handler)
+                    if start is not None and not phase['retry']:
+                        raw = (self.root / name / 'c/0/0/0').read_bytes()
+                        if start >= len(raw):
+                            handler.send_response(416)
+                            handler.send_header('Content-Range', f'bytes */{len(raw)}')
+                            handler.send_header('Content-Length', '0')
+                            handler.end_headers()
+                            return True
+                        if hold_state['active'] and im:
+                            with lock:
+                                do_hold = hold_state['started'] < 2
+                                if do_hold:
+                                    hold_state['started'] += 1
+                            if do_hold:
+                                tag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+                                if im != tag:
+                                    handler.send_error(412)
+                                    return True
+                                first, last = rng.removeprefix('bytes=').split('-')
+                                body = raw[int(first):int(last) + 1]
+                                handler.send_response(206)
+                                handler.send_header('ETag', tag)
+                                handler.send_header('Content-Range', f'bytes {first}-{last}/{len(raw)}')
+                                handler.send_header('Content-Length', str(len(body)))
+                                handler.end_headers()
+                                handler.wfile.write(body[:1])
+                                handler.wfile.flush()
+                                with lock:
+                                    hold_state['paused'] += 1
+                                    if hold_state['paused'] == 2:
+                                        held.set()
+                                release.wait(timeout=20)
+                                handler.wfile.write(body[1:])
+                                return True
+                    return False
+
+                self.server.request_hook = hook
+                try:
+                    with self._open_cached(url, kind, self.cache / name, None, 1) as reader, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        # 1) Warm Shard 0 (chunk 33 outside crop), then visit Shard 1 (demotes Shard 0 to retained).
+                        self.assertEqual(int(reader[:, :, cx * 33:cx * 33 + cx].flat[0]), 34)
+                        self.assertEqual(int(reader[:, :, 64 * cx:65 * cx].flat[0]), 1)
+                        reader.flush()
+                        hold_state['active'] = True
+                        read = pool.submit(reader.read_many, selections)
+                        self.assertTrue(held.wait(timeout=10))
+                        make_shrunk_r2()
+                        self._fill_chunks_from_other_process(url, self.cache / name, kind, (0, 15, 31, 32), chunk_x=cx)
+                        release.set()
+                        with self.assertRaisesRegex(RuntimeError, '412|416|changed'):
+                            read.result(timeout=10)
+                        reader.flush()
+                        with ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None, read_mode=kind,
+                                             offline=True, threads=1) as offline:
+                            with self.assertRaises(CacheMissError):
+                                offline.read_many(selections)
+                        make_full_r3()
+                        phase['retry'] = True
+                        with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                            reader.read_many(selections)
+                        self.assertTrue(phase['retry_reqs'])
+                        self.assertTrue(all(im and not r.startswith('bytes=-') for r, im in phase['retry_reqs']))
+                        reader.flush()
+                        with ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None, read_mode=kind,
+                                             offline=True, threads=1) as offline:
+                            with self.assertRaises(CacheMissError):
+                                offline.read_many(selections)
+                finally:
+                    release.set()
+                    self.server.request_hook = None
 
     def test_batched_read_never_makes_another_reader_wait_for_a_held_group(self):
         """17 chunks of one shard on one worker: the payload ranges that start below the 17th
