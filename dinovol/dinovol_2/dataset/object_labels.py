@@ -847,17 +847,19 @@ def load_or_build_volume_meshes(
                 if tif_url:
                     break
         if tif_url is None and (orig_vol == volume_id or orig_vol in transforms_to_target):
+            downscale = float((seg.get("properties") or {}).get("original_volume_downscale") or 1.0)
             for rep in reps:
                 if isinstance(rep, Mapping) and rep.get("type") == "tifxyz-normalized":
                     tif_url = _extract_s3_url(rep)
                     if tif_url:
+                        coord_scale = downscale
                         break
             if tif_url is None:
                 for rep in reps:
                     if isinstance(rep, Mapping) and rep.get("type") == "tifxyz":
                         tif_url = _extract_s3_url(rep)
                         if tif_url:
-                            coord_scale = float((seg.get("properties") or {}).get("original_volume_downscale", 1.0))
+                            coord_scale = downscale
                             break
             if orig_vol != volume_id:
                 transform_matrix = transforms_to_target[orig_vol]
