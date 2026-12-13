@@ -201,6 +201,45 @@ public:
         });
     }
 
+    // Checks that a shard is still the revision `session` pinned. The read must already have
+    // committed a payload of this shard, so the check never moves the read to another
+    // revision: an index the session looks up that is not the pinned revision fails it. The
+    // session looks the index up as for any request of the read; with a weak or no ETag it
+    // can fetch the index again, and a fetch sent during the check already shows the shard
+    // unchanged (it compares the whole index, the ETag and Last-Modified). Otherwise the check
+    // is one conditional one-byte range under that index: the first payload byte of `inner`
+    // when the index stores it, otherwise the first byte of the index region. A changed or
+    // vanished shard fails it (HTTP 412, 416 or a changed validator), and the reader keeps
+    // the index the read used, as after any failed range of a committed read.
+    void check_shard(const std::string& path, std::optional<std::size_t> inner, ReadSession& session)
+    {
+        std::vector<Position> positions;
+        if (inner) positions.push_back({*inner, 0});
+        std::uint64_t before;
+        {
+            std::lock_guard lock(index_mutex_);
+            before = visit_epoch_;
+        }
+        const auto lookup = acquire_session_index(path, positions, false, &session);
+        commit_revision(&session, path, make_revision(path, lookup.index), lookup.index);
+        if (!lookup.index)
+            throw HttpRangeChanged("shard disappeared during read: " + redact_url(path));
+        if (lookup.index->epoch > before)
+            return;  // fetched during the check
+        std::uint64_t offset = lookup.index->start;
+        if (inner)
+            if (const auto entry = layout_.entry(lookup.index->bytes, *inner, lookup.index->total))
+                offset = entry->first;
+        std::vector<std::uint8_t> body;
+        try {
+            read_shard_range(path, lookup, offset, 1, body, false);
+        } catch (const HttpRangeRejected& error) {
+            // The offset lies inside the pinned shard: the shard no longer covers it.
+            keep_failed_index(path, lookup.index);
+            throw HttpRangeChanged(std::string("shard changed during read: ") + error.what());
+        }
+    }
+
     std::optional<ChannelDecodeResult> read_channels(const std::string& key, const ChunkCodec& codec,
         std::size_t decodedBytes, std::size_t channelBytes, std::span<const std::size_t> requested,
         std::span<const std::size_t> relevant, ReadSession* session = nullptr,

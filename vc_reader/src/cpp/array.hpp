@@ -2193,21 +2193,26 @@ private:
     struct BatchTails {
         struct Span { std::size_t group; bool looked_up = false; };
         struct Shard { std::vector<Span> spans; std::size_t pending = 0; std::optional<std::size_t> tail; };
-        // A group's misses to request now, and the tails earlier groups left to it.
-        struct Part { std::vector<std::size_t> own, tails; };
+        // A group's misses to request now, the tails earlier groups left to it, and the shards
+        // whose misses it requests while other groups of the read have not looked them up.
+        struct Part { std::vector<std::size_t> own, tails, exposed; };
         bool ordered = true;
         std::mutex mutex;
         std::condition_variable settled;
         std::size_t started = 0;  // groups start in read order: every group below this has
         std::unordered_map<std::string, std::size_t> ids;
         std::vector<Shard> shards;
+        std::vector<std::string> paths;  // by shard
         std::vector<std::size_t> shard_of, inner_of;  // by item
 
         // Items are added in read order, so a shard's spans are in group order.
         void add(std::size_t group, std::string path, std::size_t inner)
         {
-            const auto [it, added] = ids.try_emplace(std::move(path), shards.size());
-            if (added) shards.emplace_back();
+            const auto [it, added] = ids.try_emplace(path, shards.size());
+            if (added) {
+                shards.emplace_back();
+                paths.push_back(std::move(path));
+            }
             auto& shard = shards[it->second];
             if (shard.spans.empty() || shard.spans.back().group != group) {
                 shard.spans.push_back({group});
@@ -2264,6 +2269,8 @@ private:
                     shard.tail = *tail;
                     own.erase(tail);
                 }
+                if (shard.pending && !own.empty())
+                    part.exposed.push_back(touched[t]);
                 part.own.insert(part.own.end(), own.begin(), own.end());
             }
             return part;
@@ -2298,6 +2305,22 @@ private:
     // claimed again for its request. Only after every group has sent its requests does the
     // read wait for chunks another reader is loading, so waits between groups and readers
     // never form a cycle.
+    //
+    // A cached chunk carries no revision. A per-chunk read serves a cache hit only before the
+    // later requests that would fail on a changed shard; a group that requests a shard while
+    // other groups of the read have not looked it up yet (an exposed request) fetches chunks a
+    // per-chunk read would request after those lookups. So for each shard the read orders its
+    // cache hits against its requests: a hit served after an exposed request and not followed
+    // by a request that the shard answered with a payload is checked, once, by a conditional
+    // one-byte range under the read's pinned index (ZarrStorage::check_shard). An absent
+    // entry sends no request and checks nothing. The tail is looked up before the last
+    // group's own request, and again under its claim, so a compatible cached tail is served
+    // without a request. The first uncached payload each exposed request fetches from a shard
+    // is published only once the shard is known unchanged for the read (no check needed, or a
+    // check that passed): when the read finds the shard changed, that chunk stays out of the
+    // caches so the crop the read leaves stays incomplete offline (except when another reader
+    // already cached every candidate chunk or caches the withheld slot after selection). The
+    // rest of the fetched chunks are published as they arrive.
     void run_batched(std::vector<Work>& work, const std::vector<Index>& out_strides, const PointOp* op,
                      const BoxOutput* output, ZarrStorage::ReadSession& session)
     {
@@ -2310,44 +2333,126 @@ private:
             tails.add(i / group, std::move(path), inner);
         }
         std::vector<BatchSlot> chunks(work.size());
+        // Per shard: the order of the read's cache hits and answered requests, and the
+        // chunks withheld from publication until the shard is known unchanged.
+        struct ShardCheck {
+            std::uint64_t last_hit = 0, last_payload = 0;
+            bool exposed = false;
+            std::vector<std::size_t> withheld;  // items
+        };
+        struct Withheld { ChunkPtr chunk, payload; };
+        std::mutex check_mutex;
+        std::uint64_t check_seq = 0;
+        std::vector<ShardCheck> checks(tails.shards.size());
+        std::vector<Withheld> withheld(work.size());
+        const auto note_hit = [&](std::size_t i) {
+            std::lock_guard lock(check_mutex);
+            checks[tails.shard_of[i]].last_hit = ++check_seq;
+        };
+        const auto publish = [&](std::size_t i) {
+            const auto k = chunks[i].key;
+            const auto chunk = withheld[i].chunk, payload = withheld[i].payload;
+            const std::size_t bytes = chunk->size() + (payload == chunk ? 0 : payload->size());
+            queue_write(k, chunk, bytes, [this, k, chunk, payload] { store(k, *chunk, *payload); });
+            if (cache_) cache_->put(spec_.identity + "|" + k, chunk);
+        };
         // Requests one batch of a group's chunks in coalesced ranges. `left`: chunks other
         // groups left to this one. They are claimed again, unless another reader loads them
-        // then, and not looked up again: their request is the one that checks the shard after
-        // every lookup.
-        const auto request = [&](const std::vector<std::size_t>& part, bool left) {
+        // then, and looked up again under the claim. `exposed`: the shards this request reads
+        // before other groups of the read have looked them up.
+        const auto request = [&](const std::vector<std::size_t>& part, bool left,
+                                 const std::vector<std::size_t>& exposed) {
             if (part.empty())
                 return;
+            std::vector<std::size_t> sent;
             try {
                 std::vector<std::string> keys;
                 for (const auto i : part) {
-                    keys.push_back(chunks[i].key);
                     if (left)
                         if (auto claim = channel_policy_->reads.acquire(flight_key(spec_.identity + "|" + chunks[i].key));
-                            claim.owner())
+                            claim.owner()) {
+                            const auto ck = spec_.identity + "|" + chunks[i].key;
+                            bool skipped_store = false;
+                            auto value = cached_chunk(work[i].idx, chunks[i].key, ck);
+                            if (!value)
+                                value = disk_chunk(chunks[i].key, ck, false, skipped_store);
+                            if (value) {
+                                const auto loaded = claim.resolve([&] { return chunk_result(true, *value); });
+                                apply(loaded->whole, work[i], out_strides, op, output);
+                                note_hit(i);
+                                continue;
+                            }
                             chunks[i].claim.emplace(std::move(claim));
+                        }
+                    keys.push_back(chunks[i].key);
+                    sent.push_back(i);
                 }
+                if (keys.empty())
+                    return;
+                std::uint64_t send;
+                {
+                    std::lock_guard lock(check_mutex);
+                    send = ++check_seq;
+                }
+                std::vector<std::size_t> holding;  // exposed shards whose withheld chunk is taken
                 source_->read_batch(keys, *pool_, [&](std::size_t j, ZarrStorage::BatchChunkResult result) {
-                    auto& slot = chunks[part[j]];
+                    const auto i = sent[j];
+                    auto& slot = chunks[i];
                     if (result.error) {
                         fail_slot(slot, result.error);
                         return;
                     }
                     try {
+                        const auto s = tails.shard_of[i];
+                        const bool is_exposed = std::find(exposed.begin(), exposed.end(), s) != exposed.end();
+                        if (result.found) {
+                            std::lock_guard lock(check_mutex);
+                            checks[s].last_payload = std::max(checks[s].last_payload, send);
+                            if (is_exposed)
+                                checks[s].exposed = true;
+                        }
                         const auto produce = [&] {
-                            auto chunk = fetched(slot.key, std::move(result.body), result.found);
-                            if (cache_) cache_->put(spec_.identity + "|" + slot.key, chunk);
+                            ChunkPtr payload;
+                            auto chunk = fetched(slot.key, std::move(result.body), result.found,
+                                                 result.found ? &payload : nullptr);
+                            bool hold = false;
+                            if (chunk && is_exposed) {
+                                bool need_hold = false;
+                                {
+                                    std::lock_guard lock(check_mutex);
+                                    need_hold = std::find(holding.begin(), holding.end(), s) == holding.end();
+                                }
+                                if (need_hold && !cached_anywhere(slot.key)) {
+                                    std::lock_guard lock(check_mutex);
+                                    if (std::find(holding.begin(), holding.end(), s) == holding.end()) {
+                                        holding.push_back(s);
+                                        checks[s].withheld.push_back(i);
+                                        hold = true;
+                                    }
+                                }
+                            }
+                            if (hold) {
+                                withheld[i] = {chunk, payload};
+                            } else {
+                                if (chunk) {
+                                    const std::size_t bytes = chunk->size() + (payload == chunk ? 0 : payload->size());
+                                    queue_write(slot.key, chunk, bytes,
+                                                [this, k = slot.key, chunk, payload] { store(k, *chunk, *payload); });
+                                }
+                                if (cache_) cache_->put(spec_.identity + "|" + slot.key, chunk);
+                            }
                             return chunk_result(true, std::move(chunk), std::move(result.revision));
                         };
                         const auto loaded = slot.claim ? slot.claim->resolve(produce) : produce();
                         slot.claim.reset();
-                        apply(loaded->whole, work[part[j]], out_strides, op, output);
+                        apply(loaded->whole, work[i], out_strides, op, output);
                     } catch (...) {
                         fail_slot(slot, std::current_exception());
                     }
                 }, &session);
             } catch (...) {
                 const auto error = std::current_exception();
-                for (const auto i : part)
+                for (const auto i : sent)
                     fail_slot(chunks[i], error);
             }
         };
@@ -2362,10 +2467,13 @@ private:
                     try {
                         slot.key = key(w.idx);
                         const auto ck = spec_.identity + "|" + slot.key;
-                        if (serve_local(w, slot.key, ck, false, false, out_strides, op, output))
+                        if (serve_local(w, slot.key, ck, false, false, out_strides, op, output)) {
+                            note_hit(first + j);
                             return;
+                        }
                         if (auto value = cached_chunk(w.idx, slot.key, ck)) {
                             apply(*value, w, out_strides, op, output);
+                            note_hit(first + j);
                             return;
                         }
                         auto& claim = slot.claim.emplace(channel_policy_->reads.acquire(flight_key(ck)));
@@ -2380,6 +2488,7 @@ private:
                         const auto loaded = claim.resolve([&] { return chunk_result(true, *value); });
                         slot.claim.reset();
                         apply(loaded->whole, w, out_strides, op, output);
+                        note_hit(first + j);
                     } catch (...) {
                         fail_slot(slot, std::current_exception());
                     }
@@ -2397,8 +2506,35 @@ private:
                 tails.abandon(g);
                 return;
             }
-            request(part.own, false);
-            request(part.tails, true);
+            // The tails left to this group are looked up, in every cache layer, before its own
+            // request, so that request also orders any tail hit.
+            std::vector<std::size_t> left;
+            for (const auto i : part.tails) {
+                auto& slot = chunks[i];
+                const auto& w = work[i];
+                try {
+                    const auto ck = spec_.identity + "|" + slot.key;
+                    if (serve_local(w, slot.key, ck, false, false, out_strides, op, output)) {
+                        note_hit(i);
+                        continue;
+                    }
+                    bool skipped_store = false;
+                    auto value = cached_chunk(w.idx, slot.key, ck);
+                    if (!value)
+                        value = disk_chunk(slot.key, ck, false, skipped_store);
+                    if (value) {
+                        apply(*value, w, out_strides, op, output);
+                        note_hit(i);
+                        continue;
+                    }
+                } catch (...) {
+                    fail_slot(slot, std::current_exception());
+                    continue;
+                }
+                left.push_back(i);
+            }
+            request(part.own, false, part.exposed);
+            request(left, true, {});
         });
         if (std::any_of(chunks.begin(), chunks.end(), [](const BatchSlot& slot) { return bool(slot.claim); })) {
             pool_->parallel_for(work.size(), [&](std::size_t i) {
@@ -2406,8 +2542,11 @@ private:
                 if (!slot.claim)
                     return;
                 try {
-                    const auto [found, chunk] = full_span(work[i].idx, false, &session, std::move(slot.claim));
+                    bool revisioned = false;
+                    const auto [found, chunk] = full_span(work[i].idx, false, &session, std::move(slot.claim), &revisioned);
                     slot.claim.reset();
+                    if (!revisioned)  // a fill with no revision: a cache hit
+                        note_hit(i);
                     if (found)
                         apply(chunk, work[i], out_strides, op, output);
                 } catch (...) {
@@ -2416,8 +2555,70 @@ private:
                 }
             });
         }
+        // Checks each shard that needs it, then publishes the withheld chunks of every shard
+        // not known to have changed. A failed read sends no check: the withheld chunks of a
+        // shard that needed one stay unpublished.
+        const auto changed_error = [](const std::exception_ptr& error) {
+            try {
+                std::rethrow_exception(error);
+            } catch (const HttpRangeChanged&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
+        const bool failed = std::any_of(chunks.begin(), chunks.end(), [](const BatchSlot& slot) { return bool(slot.error); });
+        std::exception_ptr check_error;
+        for (std::size_t s = 0; s < checks.size(); ++s) {
+            auto& check = checks[s];
+            if (!check.exposed && check.withheld.empty())
+                continue;
+            bool changed = false;
+            for (std::size_t i = 0; i < chunks.size() && !changed; ++i)
+                changed = tails.shard_of[i] == s && chunks[i].error && changed_error(chunks[i].error);
+            if (!changed && check.exposed && check.last_hit > check.last_payload) {
+                if (failed) {
+                    changed = true;  // not checked
+                } else {
+                    // The withheld chunk is the byte to check, unless another reader cached it
+                    // meanwhile: then the index region's first byte.
+                    std::optional<std::size_t> inner;
+                    for (const auto i : check.withheld)
+                        if (!cached_anywhere(chunks[i].key)) {
+                            inner = tails.inner_of[i];
+                            break;
+                        }
+                    try {
+                        source_->check_shard(tails.paths[s], inner, session);
+                    } catch (...) {
+                        changed = true;
+                        if (!check_error)
+                            check_error = std::current_exception();
+                    }
+                }
+            }
+            if (!changed)
+                for (const auto i : check.withheld)
+                    publish(i);
+        }
         for (const auto& slot : chunks)
             if (slot.error) std::rethrow_exception(slot.error);
+        if (check_error)
+            std::rethrow_exception(check_error);
+    }
+
+    // Whether any cache this reader shares holds chunk `k`: memory, a queued write, or a file
+    // or missing marker in a disk layer.
+    bool cached_anywhere(const std::string& k)
+    {
+        if (cache_ && cache_->get(spec_.identity + "|" + k).first)
+            return true;
+        if (writes_ && writes_->pending(k).first)
+            return true;
+        for (const auto& l : spec_.layers)
+            if (exists(l.root + "/" + k) || exists(marker_path(l, k)))
+                return true;
+        return false;
     }
 
     // An offline miss is reader-local evidence, never shared source absence.
@@ -2463,10 +2664,12 @@ private:
     // All whole-chunk loads, including local decoded layers, share the same
     // per-key producer as selected-plane loads. Hot hits bypass coordination.
     // `joined` is a claim on another reader's load of this chunk, taken by run_batched.
+    // `revisioned`: set when the chunk returned is a payload with a known shard revision.
     std::pair<bool,ChunkPtr> full_span(const Index& idx,bool cached_only,ZarrStorage::ReadSession* session=nullptr,
-                                       std::optional<FlightClaim> joined={})
+                                       std::optional<FlightClaim> joined={},bool* revisioned=nullptr)
     {
         const auto k=key(idx),ck=spec_.identity+"|"+k;
+        if(revisioned)*revisioned=false;
         if(!joined)if(auto value=cached_chunk(idx,k,ck))return {true,*value};
         for(;;) {
             const auto produce=[&]()->std::shared_ptr<const ChunkLoad> {
@@ -2501,6 +2704,7 @@ private:
             }
             if(session&&loaded->shard_revision.valid)  // a payload this read joined
                 session->verify_or_bind_committed(loaded->shard_revision);
+            if(revisioned)*revisioned=loaded->complete&&loaded->shard_revision.valid;
             if(!loaded->complete) {
                 // Channel selection was enabled during an earlier whole read.
                 // Reuse the selected result and request only the missing planes.
@@ -2540,8 +2744,11 @@ private:
         return fetched(k, std::move(body), found);
     }
 
-    // A fetched chunk, decoded (null: not stored), with its cache write queued.
-    ChunkPtr fetched(const std::string& k, std::vector<std::uint8_t> body, bool found)
+    // A fetched chunk, decoded (null: not stored), with its cache write queued. With
+    // `unqueued_payload`, a stored chunk's write is not queued: the caller publishes the
+    // chunk and this payload itself.
+    ChunkPtr fetched(const std::string& k, std::vector<std::uint8_t> body, bool found,
+                     ChunkPtr* unqueued_payload = nullptr)
     {
         if (!found) {
             ++stats_.remote_missing;
@@ -2565,6 +2772,10 @@ private:
         } catch (const std::exception& error) {  // reads as not stored; nothing is cached on disk
             corrupt((source_ ? spec_.source_root : spec_.remote_url) + "/" + k, error);
             return nullptr;
+        }
+        if (unqueued_payload) {
+            *unqueued_payload = std::move(payload);
+            return chunk;
         }
         // The read returns now; the cache file is written (and encoded) in the background.
         const std::size_t bytes = chunk->size() + (payload == chunk ? 0 : payload->size());
