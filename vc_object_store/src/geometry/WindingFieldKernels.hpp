@@ -1290,17 +1290,26 @@ struct RimTakes {
     const double* own; const double* in; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (own[n] == 0) out[n] = in[n]; }
 };
-// A node with its own value whose guide's neighbour is a rim node: the rim node goes with the coarser level's step
-// whatever share of its step the node takes, so no share holds that pair apart, and the steps of the two levels differ
-// by more than the room between them (the systems are solved to a tenth). Its step is held to the rim node's, so that
-// the pair closes by no more than half its room.
-struct RimHeld {
-    Guard guard; const double* own; const double* x; double* step;
+// Two nodes on a guide (a node with its own value and a neighbour along its guide) that step toward each other by more
+// than the room between them: no share holds that pair apart where one's step is not its own to shorten (a rim node goes
+// with the coarser level's step whatever share the other takes, and a node held to such a one goes with it in turn), and
+// one such pair leaves the steps of all nodes no length. The steps of the pair's nodes with their own value are held to
+// each other's, so that the pair closes by no more than half its room: a node between the least and the most step its
+// pairs (those of its guide, and those of its neighbours' guides it is on) leave it, half way where they leave none.
+// `out` of the steps `in`, pass after pass from node to node.
+struct Held {
+    Guard guard; const double* own; const double* x; const double* in; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         if (own[n] == 0) return;
+        double least = -1e300, most = 1e300;
         const Index above = higher(guard, n), below = lower(guard, n);
-        if (above >= 0 && own[above] == 0) step[n] = fmin(step[n], step[above] + .5 * fmax(x[above] - x[n] - guard.margin[n], 0.));
-        if (below >= 0 && own[below] == 0) step[n] = fmax(step[n], step[below] - .5 * fmax(x[n] - x[below] - guard.margin[n], 0.));
+        if (above >= 0) most = fmin(most, in[above] + .5 * fmax(x[above] - x[n] - guard.margin[n], 0.));
+        if (below >= 0) least = fmax(least, in[below] - .5 * fmax(x[n] - x[below] - guard.margin[n], 0.));
+        for (int side = 0; side < nearby; ++side) if (const Index m = guard.near.at(n, side); m >= 0 && own[m] != 0) {
+            if (guard.up[m] == side) most = fmin(most, in[m] + .5 * fmax(x[m] - x[n] - guard.margin[m], 0.));
+            if (guard.up[m] == acrossSide(side)) least = fmax(least, in[m] - .5 * fmax(x[n] - x[m] - guard.margin[m], 0.));
+        }
+        out[n] = least > most ? .5 * (least + most) : fmin(fmax(in[n], least), most);
     }
 };
 // The change of a node's barrier terms (without the weight) after `length` steps.
@@ -1877,7 +1886,7 @@ template<class B> struct Joined {
     // limits (`start`), or those spread (SpreadScale).
     std::function<void(const double*, double*, double*, double*, bool)> shares;
     std::function<double(const double*, double)> change;     // what the barrier and the double bending change over a length of it
-    std::function<void(double*)> hold;                       // the step of a node beside a rim node held to that node's (RimHeld)
+    std::function<void(double*, double*)> hold;              // the step of a node held to its guide's neighbours' (Held), with a scratch column
 };
 
 // The levels [first, end) of `inputs` (coarsest first), on top of the `ladder` of the levels before
@@ -2049,7 +2058,9 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             double descent = dot(G, U);
             if (descent > 0) { for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Copy{U[l], D[l]})); spread(D, STEP); }
             else { descent = whole; shortened = unknowns; }
-            for (size_t l = 1; l < count; ++l) joined[l]->hold(STEP[l]);
+            // The held steps are the unknowns' step from here on, and what it lowers is theirs.
+            for (size_t l = 1; l < count; ++l) { joined[l]->hold(STEP[l], T[l]); backend.each(joined[l]->rung->free, joined[l]->rung->on(Owned{joined[l]->own, STEP[l], D[l]})); }
+            descent = dot(G, D);
             double push = 0, curvature = 0, nearest = 1e300;
             std::string limits;
             for (size_t l = 0; l < count; ++l) {
@@ -2430,7 +2441,13 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                     if (same) break;
                 }
             };
-            mine.hold = [&](double* along) { backend.each(walled, around(RimHeld{guard, own.data(), x.data(), along})); };
+            mine.hold = [&](double* along, double* scratch) {
+                for (int pass = 0; pass < 16; ++pass) {
+                    backend.each(free, on(Copy{along, scratch}));
+                    backend.each(walled, around(Held{guard, own.data(), x.data(), scratch, along}));
+                    if (!(backend.sum(free, on(Apart{scratch, along})) > 0)) break;
+                }
+            };
             mine.change = [&](const double* along, double length) {
                 return weight * backend.sum(walled, around(BarrierChange{guard, x.data(), along, length, options.reach})) +
                        (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), along, length, rung.bend.twisted, options.twistFree * edge * edge * edge * edge, options.twistLesser * options.twistLesser * edge * edge * edge * edge})) : 0.);
