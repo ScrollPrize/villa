@@ -1372,6 +1372,11 @@ NB_MODULE(_native, m)
              nb::arg("revision_uuid"))
         .def("geometry_history", readMethod<&vo::ObjectStore::geometryHistory>(),
              nb::arg("object_uuid"))
+        .def("geometry_allocated_point_ids", [](PyObjectStore& self, const std::string& revision, const std::string& array) {
+            return self.withRead<true>([&](vo::ObjectStore& db, vo::ReadTxn& txn) { return db.geometryAllocatedPointIds(txn, revision, array); });
+        }, nb::arg("revision_uuid"), nb::arg("array"),
+           "The point IDs this geometry revision records as allocated, ascending (ObjectStore::geometryAllocatedPointIds). "
+           "Put them in meta.source as '<array>_allocated_ids' when writing the geometry into another store.")
         .def("next_geometry_point_id", readMethod<&vo::ObjectStore::nextGeometryPointId>(),
              nb::arg("object_uuid"), nb::arg("array_name"),
              "The next stable point ID free for a new point of this array (ObjectStore::nextGeometryPointId): above "

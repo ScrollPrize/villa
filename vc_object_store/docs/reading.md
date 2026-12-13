@@ -176,6 +176,9 @@ Storage dtypes are `|u1`, `<u2`, `<i4`, `<i8`, `<u8`, `<f4`, `<f8`. Reads are
 checksum-verified: damaged payloads raise instead of returning bytes.
 `geometry_point_annotations` returns per-point annotations aligned with that
 revision's sequence (by stable ID, not array order).
+`geometry_allocated_point_ids` returns the stable IDs that revision records as
+allocated, deleted ones included — see
+[structural sequence edits](editing.md#structural-sequence-edits).
 
 For resident packed polylines, `geometry/PolylineArc.hpp` provides a non-owning
 `vc::geometry::PolylineArcIndex` over point offsets and a possibly strided

@@ -335,6 +335,42 @@ def test_next_point_id_counts_deleted_ids_and_reports_are_kept_off_the_store(db,
             db.validate_export_destination(target)
 
 
+def test_deleted_point_ids_are_carried_to_a_copy_in_another_store(db, tmp_path):
+    uid = db.upsert_object(dict(kind='fiber'))
+    geometry = Fiber([[k, 0, 0] for k in range(4)])
+    geometry.control_point_ids = [0, 1, 2, 300]
+    db.put_geometry(uid, geometry)
+    expected = versions(db, uid)
+    with db.write(expected_versions=db.select_expected_versions(expected)) as tx:
+        revision = tx.edit_geometry_sequence(uid, dict(array='control_points', start=2, erase_count=2, parts=[]), expected[uid])
+    assert db.geometry_allocated_point_ids(revision, 'control_points') == [0, 1, 2, 300]
+    with pytest.raises(ValueError):
+        db.geometry_allocated_point_ids(revision, 'line_points')
+    record = db.object(uid)
+    arrays = {name: db.read_geometry_array(revision, name) for name in ('control_points', 'control_point_ids')}
+    geometry = Fiber(np.frombuffer(arrays['control_points'], '<f8').reshape(-1, 3).tolist())
+    geometry.control_point_ids = np.frombuffer(arrays['control_point_ids'], '<i8').tolist()
+
+    def copy(name, source):
+        with ObjectStore.create(str(tmp_path / name), author='pytest') as other:
+            # One transaction: the IDs never rest in the record's metadata.
+            with other.write() as tx:
+                tx.upsert_object(dict(uuid=uid, kind='fiber', meta=dict(record['meta'], source=source)))
+                tx.put_geometry(uid, geometry)
+            assert 'control_points_allocated_ids' not in other.object(uid)['meta'].get('source', {})
+            return (other.geometry_allocated_point_ids(other.current_geometry(uid)['uuid'], 'control_points'),
+                    other.next_geometry_point_id(uid, 'control_points'))
+
+    assert copy('plain.vcobj', {}) == ([0, 1], 2)
+    carried = {'control_points_allocated_ids': db.geometry_allocated_point_ids(revision, 'control_points')}
+    assert copy('carried.vcobj', carried) == ([0, 1, 2, 300], 301) == (
+        db.geometry_allocated_point_ids(revision, 'control_points'), db.next_geometry_point_id(uid, 'control_points'))
+    with pytest.raises(ValueError):
+        copy('bad.vcobj', {'control_points_allocated_ids': [-1]})
+    with pytest.raises(ValueError):
+        copy('wrong_array.vcobj', {'line_points_allocated_ids': [5]})
+
+
 @pytest.mark.parametrize('damage', ['payload', 'manifest', 'missing_chunk'])
 def test_reads_detect_corruption_after_success(db, damage):
     _, revision = put(db, Track([[1, 2, 3]]))

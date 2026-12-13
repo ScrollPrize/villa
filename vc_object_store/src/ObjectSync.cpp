@@ -37,6 +37,7 @@ void eraseAnnotationKeys(Json& meta)
     if (!meta.contains("source") || !meta.at("source").is_object()) return;
     auto& source = meta.at("source");
     for (const auto* key : {"point_attributes", "control_points_attributes", "line_points_attributes"}) source.erase(key);
+    for (auto it = source.begin(); it != source.end();) it = it.key().ends_with("_allocated_ids") ? source.erase(it) : std::next(it);
 }
 // The metadata a destination copy is written with: the source's, without a
 // marker of its own and annotation keys.
@@ -73,6 +74,7 @@ bool staged(const ObjectRevision& revision)
     const auto meta = metaObject(revision.record.meta);
     if (!meta.contains("source") || !meta.at("source").is_object()) return false;
     const auto& source = meta.at("source");
+    for (const auto& [key, value] : source.items()) if (key.ends_with("_allocated_ids")) return true;
     return source.contains("point_attributes") || source.contains("control_points_attributes") ||
            source.contains("line_points_attributes");
 }
