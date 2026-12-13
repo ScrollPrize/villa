@@ -31,15 +31,24 @@ struct SurfaceFit {
     double step = 0, level = 0, spacing = 0, pull = 0, bend = 0;
     double fold = 0, reach = 0;
     double sizeShape = 1, sizeSoft = .2, sizeFirm = 20, sizeBand = .1;  // the cells' size: see cellCost
+    double stall = 3e-3;  // settled: the energy fell by less than this share of itself over the last five steps
     int64_t most = 2000;  // Newton steps
+    bool stretch = false;  // a whole step is tried at twice the length, and again, while the energy falls
+    // The pull does not push a point within the surface (the field's slope is not the surface's normal: by the field's
+    // noise the pull would shift the points along the surface, a force that changes from place to place as no step's
+    // system knows). Each step a point has a line, the surface's normal through where it is at the step's start, and
+    // the pull is the field's at the point's place along that line: an energy for the step, the usual one at its start.
+    bool pullLine = false;
     int sweeps = 0;  // region sweeps after each Newton step (see fitSurface); 0: none
     const uint8_t* held = nullptr;  // rows x columns, host: nonzero where a point stays where it is (none: all move)
+    const uint8_t* slide = nullptr;  // rows x columns, host: nonzero where a point moves only within the surface (none: freely)
 };
 struct SurfaceFitOutcome {
     int64_t steps = 0, iterations = 0; double energy = 0; bool settled = true;
     // Of the Newton steps: taken whole, taken shortened by the line search, taken as the whole step scaled to the limits,
     // down the slope alone, not taken; and the mean share of the points the per-point limits held back.
     int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
+    int64_t stretched = 0;  // taken longer than whole (SurfaceFit::stretch)
     // The region passes, their tiles' steps and of those the ones taken.
     int64_t passes = 0, regionSteps = 0, regionTaken = 0;
 };
@@ -176,9 +185,19 @@ struct InField {
 // The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
 struct PullSlope {
     Lattice lattice; Places places; const double* values; double level, near, pull, reach; const double* pulled; const double* x; double* slope; double* rise; double* share;
+    const double* anchor = nullptr; const double* line = nullptr;  // SurfaceFit::pullLine: the points' lines
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
-        double value, gradient[3];
-        const bool in = pulled[i] > 0 && sampleField(lattice, places, values, x + 3*i, value, gradient);
+        double value, gradient[3], place[3] = {x[3*i], x[3*i + 1], x[3*i + 2]};
+        if (line) {
+            double along = 0;
+            for (int e = 0; e < 3; ++e) along += (x[3*i + e] - anchor[3*i + e]) * line[3*i + e];
+            for (int e = 0; e < 3; ++e) place[e] = anchor[3*i + e] + along * line[3*i + e];
+        }
+        const bool in = pulled[i] > 0 && sampleField(lattice, places, values, place, value, gradient);
+        if (line && in) {
+            const double along = gradient[0] * line[3*i] + gradient[1] * line[3*i + 1] + gradient[2] * line[3*i + 2];
+            for (int e = 0; e < 3; ++e) gradient[e] = along * line[3*i + e];
+        }
         const double far = in ? (value - level) * near : 0.;
         // `reach` in steps. What is left of the pull there; the field's slope carries its root, so that the
         // pull's curvature (the slope's products) has it too.
@@ -363,6 +382,31 @@ struct Hold {
     const uint8_t* held; double* v;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (held[n / 3]) v[n] = 0; }
 };
+// The unit normal of the grid's surface at the points marked `slide` (none: at all), zero at every other point, and
+// a direction without its part along that normal.
+struct SlideNormal {
+    int64_t rows, columns; const uint8_t* slide; const double* at; double* normal;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        double n[3] = {0, 0, 0};
+        if (!slide || slide[i]) {
+            const int64_t r = i / columns, c = i % columns;
+            const int64_t a = c > 0 ? i - 1 : i, b = c + 1 < columns ? i + 1 : i, d = r > 0 ? i - columns : i, e = r + 1 < rows ? i + columns : i;
+            double u[3], v[3];
+            for (int k = 0; k < 3; ++k) { u[k] = at[3 * b + k] - at[3 * a + k]; v[k] = at[3 * e + k] - at[3 * d + k]; }
+            n[0] = u[1] * v[2] - u[2] * v[1]; n[1] = u[2] * v[0] - u[0] * v[2]; n[2] = u[0] * v[1] - u[1] * v[0];
+            const double length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            for (int k = 0; k < 3; ++k) n[k] = length > 0 ? n[k] / length : 0.;
+        }
+        for (int k = 0; k < 3; ++k) normal[3 * i + k] = n[k];
+    }
+};
+struct Tangent {
+    const double* normal; double* v;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const double along = v[3 * i] * normal[3 * i] + v[3 * i + 1] * normal[3 * i + 1] + v[3 * i + 2] * normal[3 * i + 2];
+        for (int k = 0; k < 3; ++k) v[3 * i + k] -= along * normal[3 * i + k];
+    }
+};
 // The step and what is left of the slope after `far` along the direction.
 struct Advance {
     const double* along; const double* curved; double far; double* move; double* residual;
@@ -494,11 +538,20 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // The points the field pulls: those in it at the start and ever since. One that came into the field on the way, or
     // back into it, would bring its whole pull with it at once, a step up in the energy that no line search passes: a
     // single such point just outside the field's border holds every step of all points to next to nothing.
+    // The points that only slide (see `hold`).
+    std::vector<uint8_t> slideHost(fit.slide ? fit.slide : nullptr, fit.slide ? fit.slide + count : nullptr);
+    const auto slide = backend.upload(slideHost);
     auto pulled = backend.template array<double>(count);
+    auto anchor = backend.template array<double>(fit.pullLine ? numbers : 0), pullLine = backend.template array<double>(fit.pullLine ? numbers : 0);
+    const auto lines = [&] {
+        backend.each(numbers, Copy{at.data(), anchor.data()});
+        backend.each(count, SlideNormal{fit.rows, fit.columns, nullptr, at.data(), pullLine.data()});
+    };
+    if (fit.pullLine) lines();
     backend.each(count, InField{lattice, places, values.data(), at.data(), pulled.data()});
     const auto energy = [&](const double* x, double* toShape, double* toPull, double* rising) {
         backend.each(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, fit.fold, cells, x, toShape, shareShape.data()});
-        backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, pulled.data(), x, toPull, rising, sharePull.data()});
+        backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, pulled.data(), x, toPull, rising, sharePull.data(), fit.pullLine ? anchor.data() : nullptr, fit.pullLine ? pullLine.data() : nullptr});
         return backend.sum(count, Both{shareShape.data(), sharePull.data()});
     };
     const auto inner = [&](const double* a, const double* b) { return backend.sum(numbers, Dot{a, b}); };
@@ -533,7 +586,14 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // The held points do not move: the slope and every direction are zero there.
     std::vector<uint8_t> heldHost(fit.held ? fit.held : nullptr, fit.held ? fit.held + count : nullptr);
     const auto held = backend.upload(heldHost);
-    const auto hold = [&](double* v) { if (fit.held) backend.each(numbers, Hold{held.data(), v}); };
+    // The points that only slide move within the surface as it is at the step's start: the slope and every direction
+    // have no part along its normal there.
+    auto slideNormal = backend.template array<double>(fit.slide ? numbers : 0);
+    if (fit.slide) backend.each(numbers, Fill{slideNormal.data(), 0.});
+    const auto hold = [&](double* v) {
+        if (fit.held) backend.each(numbers, Hold{held.data(), v});
+        if (fit.slide) backend.each(count, Tangent{slideNormal.data(), v});
+    };
     // scaled = the preconditioner on the residual, held: one launch for its passes over all grids.
     typename B::Recorded preconditioned;
     backend.record(preconditioned, [&] { precondition(residual.data(), scaled.data()); hold(scaled.data()); });
@@ -543,6 +603,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // The global Newton step: all points, the multigrid preconditioner, one length.
     auto shareWas = backend.template array<double>(count), risen = backend.template array<double>(count), keep = backend.template array<double>(count);
     const auto globalStep = [&] {
+        if (fit.slide) backend.each(count, SlideNormal{fit.rows, fit.columns, slide.data(), at.data(), slideNormal.data()});
         backend.each(numbers, Combine{slopeShape.data(), 1., slopePull.data(), slope.data()});
         hold(slope.data());
         // The Newton step: conjugate gradients on the curvature times the step = minus the slope.
@@ -606,6 +667,17 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
             return tried;
         };
         Tried taken = search(false);
+        if (fit.stretch && taken.stepped && !taken.halvings && !downhill) {
+            for (double length = 2 * taken.length; length <= 64; length *= 2) {
+                backend.each(numbers, Combine{at.data(), length, limited.data(), trial.data()});
+                const double there = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
+                if (there < taken.energy) { taken.length = length; taken.energy = there; continue; }
+                // The last that lowered it again: the trial and what goes with it are the last searched.
+                backend.each(numbers, Combine{at.data(), taken.length, limited.data(), trial.data()});
+                energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
+                break;
+            }
+        }
         outcome.limited += backend.sum(count, HeldBack{allowance.data()}) / double(count);
         bool attempt1 = false, spared = false;
         // Not taken whole: a few places where the step goes wrong hold back all others. A line search place by place
@@ -649,6 +721,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
         else if (downhill) ++outcome.downhill;
         else if (attempt1) ++outcome.scaled;
         else if (length < 1) ++outcome.shortened;
+        else if (length > 1) ++outcome.stretched;
         else ++outcome.whole;
         if (stepped) {
             std::swap(at, trial); std::swap(slopeShape, trialShape); std::swap(slopePull, trialPull); std::swap(rise, trialRise);
@@ -761,9 +834,17 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // forth by the field's noise, as much on a coarse grid that has long settled as on a fine one that has not.)
     // A tile settles when its full step's predicted drop is below `converge` of the energy per tile.
     constexpr int stallCycles = 5;
-    constexpr double stallDrop = 3e-3, converge = 1e-3;
+    constexpr double converge = 1e-3;
+    const double stallDrop = fit.stall;
     std::vector<double> was;  // the energy before each cycle
     for (;; ++outcome.steps) {
+        // The pull's lines anew, and with them the usual energy here.
+        if (fit.pullLine && outcome.steps > 0) {
+            // The shape's part is as the step left it: the pull's alone again.
+            lines();
+            backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, pulled.data(), at.data(), slopePull.data(), rise.data(), sharePull.data(), anchor.data(), pullLine.data()});
+            now = backend.sum(count, Both{shareShape.data(), sharePull.data()});
+        }
         was.push_back(now);
         if (outcome.steps >= stallCycles && was[size_t(outcome.steps - stallCycles)] - now <= stallDrop * std::abs(now)) break;
         globalStep();

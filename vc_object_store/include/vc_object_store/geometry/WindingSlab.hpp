@@ -60,7 +60,9 @@ WindingSurface cylinderSection(std::span<const double> xyz, const std::function<
 // The weights of a fitted surface's cells: `shape` on what keeps them square (less lets them shear, which a sheet
 // bent two ways at a place needs to be covered), and of their sizes: `soft` on the squared logarithm of a cell's area over the step's,
 // `firm` more on what of it is past that of a cell with sides `band` of the step longer.
-struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1; };
+// `stall`: the fit ends once its energy has fallen by less than this share of itself over five steps.
+// `stretch`, `pullLine`: the fit's steps (geometry/WindingSurfaceFitKernels.hpp, SurfaceFit).
+struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1, stall = 3e-3; bool stretch = false, pullLine = true; };
 
 // `start` with its points moved within it until its cells are squares of side `step`, as nearly as the sheet's
 // shape lets them (the least symmetric Dirichlet energy). Its unplaced points are continued from the placed ones.
@@ -86,12 +88,13 @@ struct WindingSurfaceFitReport {
     double evenSeconds = 0, fitSeconds = 0; std::int64_t steps = 0, iterations = 0;
     std::int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
     std::int64_t passes = 0, regionSteps = 0, regionTaken = 0;  // region passes, their tiles' steps, of those taken
+    std::int64_t stretched = 0;  // steps taken longer than whole (WindingSurfaceCells::stretch)
 };
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, std::size_t workers,
                                   const WindingField* field = nullptr, double level = 0, double spacing = 0, double pull = 0,
                                   double bend = 0, double fold = 0, double reach = 0, const WindingSurfaceCells& cells = {},
                                   std::vector<std::uint8_t>* onSheet = nullptr, int device = -1, const std::vector<std::uint8_t>* held = nullptr,
-                                  WindingSurfaceFitReport* report = nullptr);
+                                  WindingSurfaceFitReport* report = nullptr, const std::vector<std::uint8_t>* slide = nullptr);
 
 // `start` with `factor` points per cell, on the smooth (Catmull-Rom) surface through its points; its holes are
 // closed and its unplaced points continued first.
@@ -126,11 +129,16 @@ struct WindingBandOptions {
     // With `joint`: the stages of a cell below this have one level with the coarser field held around it (the joined
     // levels settle where the sheet lies on the coarser stages; a finer stage only sharpens that).
     double jointCell = 0;
-    // > 0: the stages of a cell of at most this refine only where the stage before left the surface off the sheet.
+    // > 0: the stages of a cell of at most `tileCell` refine only where the stage before left the surface off the sheet.
     // The surface is cut into tiles of `tile` voxels a side; a tile with a point farther than half a step from the
     // sheet is refined: the stage's field has nodes around those tiles only (the field before holds elsewhere,
-    // WindingField::under) and only their points are fitted, each group of touching tiles on its own.
-    double tileCell = 0, tile = 512;
+    // WindingField::under), and in the stage's fit (of all points, against both fields as one) only the points of
+    // those tiles and within `tileRing` voxels of them move freely; every other point moves within the surface alone
+    // (evenWindingSurface's `slide`), so the grid still evens out across the whole surface.
+    double tileCell = 16, tile = 512, tileRing = 256;
+    // The stages of a cell of at most `fitStallCell` end their fits at `fitStall` in place of `surface.stall`: the last
+    // stage's fit to where it has settled (the coarser ones only have to get near).
+    double fitStallCell = 16, fitStall = 3e-5;
     // A pocket of a stage's field fails the stage only within this many windings of the sheet (WindingFieldOptions::pocketReach).
     double pocketReach = .5;
     // The change of the curvature (`bendChange`) only on the stages of a cell of at least `bendChangeCell`: the joined
