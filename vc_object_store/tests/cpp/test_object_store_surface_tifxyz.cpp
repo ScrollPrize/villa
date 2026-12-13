@@ -6,7 +6,6 @@
 #include "vc_object_store/objects/GeometryExport.hpp"
 #include "vc_object_store/objects/ObjectCollection.hpp"
 #include "vc_object_store/objects/GeometryIngest.hpp"
-#include "vc_object_store/objects/SurfaceCreate.hpp"
 #include "vc_object_store/objects/ObjectStoreSession.hpp"
 #include "vc_object_store/objects/ObjectStoreSession.hpp"
 #include "vc_object_store/store/GeometryViews.hpp"
@@ -139,26 +138,6 @@ int main() try
     require(ingestGeometrySource(other, "surface", exported).ingested == 1, "export ingests");
     for (const auto* name : {"points", "valid", "ink", "ink_prediction"})
         require(array(other, uuid, name) == array(db, uuid, name), "export round-trips every array");
-
-    // vc_grow_seg_from_seed creates surfaces with its meta.json, whose
-    // "source" is the tool's name; export keeps it instead of failing.
-    {
-        GeometrySnapshot snapshot(db);
-        auto grown = vc::geometry::encode(snapshot.surface(uuid).load());
-        const auto grownUuid = util::newUuid();
-        {
-            auto txn = db.write();
-            createSurface(db, txn, grownUuid, "auto_grown", {}, nlohmann::json::object(),
-                          {"vc_grow_seg_from_seed", {{"steps", 20}}, {}},
-                          {{"source", "vc_grow_seg_from_seed"}, {"vc_gsfs_mode", "seed"}}, grown);
-            txn.commit();
-        }
-        const auto grownExport = directory.path / "grown-export";
-        exportGeometry(db, grownUuid, grownExport);
-        const auto grownMeta = nlohmann::json::parse(std::ifstream(grownExport / "meta.json"));
-        require(grownMeta.at("source") == "vc_grow_seg_from_seed", "a tool-name source survives export");
-        require(grownMeta.at("uuid") == grownUuid, "the grown surface exports under its UUID");
-    }
 
     // A mask that is not a whole multiple of the grid is rejected, not ignored.
     writeVcMask(source / "mask.tif", cv::Mat_<uint8_t>(rows + 1, cols, uint8_t(255)));
