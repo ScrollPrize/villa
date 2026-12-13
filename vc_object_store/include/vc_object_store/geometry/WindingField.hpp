@@ -33,7 +33,7 @@
 // acts only where a limit is reached. A level has nodes near the samples only,
 // and with `focus` solves only those within a few of its cells of the target
 // winding as the coarser level places it. The whole solve runs on CPU threads
-// or on one CUDA device. A pocket left on any level is an error.
+// or on one CUDA device. A pocket left on any level (within `pocketReach` of the level set 0) is an error.
 //
 // The target sheet is then the level set W = 0 (the samples are stated
 // relative to the target), traced as a quad grid: starting at the seed, each
@@ -158,12 +158,14 @@ struct WindingFieldOptions {
     int levels = 4;            // grid levels, each twice as coarse as the next
     int iterations = 400;      // conjugate gradient iterations per Newton step at most
     int rounds = 100;          // Newton steps per level at most; a level stops when converged
-    double settle = 1e-3;      // a level is solved when a Newton step can lower the energy by this much of what the first could
+    double settle = 1e-2;      // a level is solved when a Newton step can lower the energy by this much of what the first could
     double tolerance = 1e-2;   // relative preconditioned residual at which a Newton step's system counts as solved
     std::size_t workers = 32;
     int device = -1;           // CUDA device of the conjugate gradients; -1 solves on CPU threads
     std::function<void(const std::string&)> progress;  // told where the solve is: every Newton step, and every 10 seconds within one
     WindingFieldGrade grade;
+    double pocketReach = 1e300;  // a pocket is an error only within this many windings of the field's level set 0 (a band
+                               // around a sheet: where the field folds over far from the sheet, its ridge has a top)
     bool coarse = false;       // the conjugate gradients are corrected on the coarser levels too: as it is, that
                                // costs more than it saves
 };

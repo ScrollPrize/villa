@@ -178,6 +178,9 @@ int run(const Json& cfg)
     const Point everywhere{1e300, 1e300, 1e300};
     // With a crop: the sheet through the box's centre, where it is in the box.
     std::array<double, 2> cropTurns{}, cropHeights{};
+    // The part of the cache that is read: with a crop its sheet and as far around it as its sections take samples from
+    // (the fibers' weights and the map's error by turn are then of those points alone).
+    Point readLow{-1e300, -1e300, -1e300}, readHigh = everywhere;
     if (cfg.contains("crop")) {
         // Its heights, and the turns around the centre's
         // over which the spiral (at the centre's height, in steps of 1/1000 turn) stays in the box's x and y.
@@ -209,10 +212,17 @@ int run(const Json& cfg)
         while (b + 1 < probe.size() && inside(b + 1)) ++b;
         cropTurns = {ring.coils[a], ring.coils[b]};
         cropHeights = {centre[2] - size, centre[2] + size};
+        // The sheet in the volume (the map is not isometric: not the box), and around it the sections' margin and the windings they take samples of.
+        const double across = sectionCfg.value("margin", 300.) + (sectionCfg.value("windings", 2.5) + 3) * map.pitch;
+        const auto sheet = map.spiral(std::vector<double>(probe.begin() + std::ptrdiff_t(a), probe.begin() + std::ptrdiff_t(b) + 1), {cropHeights[0], centre[2], cropHeights[1]}, workers);
+        readLow = everywhere; readHigh = {-1e300, -1e300, -1e300};
+        for (const auto& p : sheet.vertices) if (finite(p)) for (std::size_t axis = 0; axis < 3; ++axis) {
+            readLow[axis] = std::min(readLow[axis], p[axis] - across); readHigh[axis] = std::max(readHigh[axis], p[axis] + across);
+        }
         tell("crop: turn " + std::to_string(ring.coils[nearest]) + " nearest the centre (" + std::to_string(best) + " voxels off), turns " + std::to_string(cropTurns[0]) + " to " + std::to_string(cropTurns[1]) + ", z " +
              std::to_string(cropHeights[0]) + " to " + std::to_string(cropHeights[1]));
     }
-    auto points = vc::geometry::fiberCachePoints(host.view(), seam, Point{-1e300, -1e300, -1e300}, everywhere, true, workers);
+    auto points = vc::geometry::fiberCachePoints(host.view(), seam, readLow, readHigh, true, workers);
     // With a turn range or a crop: only the points that can be samples of its sections (their fibers' weights then from
     // those alone).
     if (cfg.contains("turn_range") || cfg.contains("crop")) {

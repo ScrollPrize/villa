@@ -176,7 +176,7 @@ struct PlacedNodes {
     // A node's place of the box as that number.
     int64_t dense(int64_t n) const { int64_t ijk[3]; places().where(n, ijk); return (ijk[2] * shape[1] + ijk[1]) * shape[0] + ijk[0]; }
     // Sets the nodes: those at the places `dense` of the box of `shape` places, in that order.
-    void place(const int64_t* box, const std::vector<Place>& dense) {
+    void place(const int64_t* box, const std::vector<Place>& dense, size_t workers = 1) {
         if (dense.size() >= size_t(std::numeric_limits<Index>::max())) throw std::invalid_argument("the winding field has too many nodes");
         nodes = int64_t(dense.size());
         for (int a = 0; a < 3; ++a) {
@@ -186,17 +186,26 @@ struct PlacedNodes {
         }
         spot.assign(dense.size() + 1, 0);
         block.assign(size_t(blocks[0] * blocks[1] * blocks[2]), -1);
-        slot.clear();
-        for (int pass = 0; pass < 2; ++pass) {
-            Index count = 0;
-            for (size_t n = 0; n < dense.size(); ++n) {
+        // Every node's spot and block (in parallel), the blocks numbered as they first come, then the nodes' slots.
+        std::vector<int64_t> of(dense.size());
+        const size_t grain = size_t(1) << 16, parts = (dense.size() + grain - 1) / grain;
+        objects::parallelFor(parts, workers, [&](size_t part) {
+            for (size_t n = part * grain; n < std::min(dense.size(), (part + 1) * grain); ++n) {
                 const int64_t i = dense[n] % shape[0], j = dense[n] / shape[0] % shape[1], k = dense[n] / (shape[0] * shape[1]);
-                Index& of = block[size_t(((k >> 3) * blocks[1] + (j >> 3)) * blocks[0] + (i >> 3))];
-                if (!pass) { if (of < 0) of = count++; spot[n] = uint64_t(k) << 2 * spotBits | uint64_t(j) << spotBits | uint64_t(i); }
-                else slot[size_t(of) * blockNodes + size_t((k & 7) << 6 | (j & 7) << 3 | (i & 7))] = Index(n);
+                spot[n] = uint64_t(k) << 2 * spotBits | uint64_t(j) << spotBits | uint64_t(i);
+                of[n] = ((k >> 3) * blocks[1] + (j >> 3)) * blocks[0] + (i >> 3);
             }
-            if (!pass) slot.assign(size_t(count) * blockNodes, Index(nodes));
-        }
+        });
+        Index count = 0;
+        for (size_t n = 0; n < dense.size(); ++n) if (Index& numbered = block[size_t(of[n])]; numbered < 0) numbered = count++;
+        slot.assign(size_t(count) * blockNodes, Index(nodes));
+        const uint64_t mask = (uint64_t(1) << spotBits) - 1;
+        objects::parallelFor(parts, workers, [&](size_t part) {
+            for (size_t n = part * grain; n < std::min(dense.size(), (part + 1) * grain); ++n) {
+                const uint64_t at = spot[n], i = at & mask, j = at >> spotBits & mask, k = at >> 2 * spotBits;
+                slot[size_t(block[size_t(of[n])]) * blockNodes + size_t((k & 7) << 6 | (j & 7) << 3 | (i & 7))] = Index(n);
+            }
+        });
     }
 };
 // One level as the host states it.
@@ -224,6 +233,7 @@ struct SolveOptions {
     double bend = 0;        // weight of the curvature of the winding number
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
     double change = 0;            // weight of the change of the curvature
+    double pocketReach = 1e300;   // windings from the level set 0 within which a pocket is an error
     double twist = 0;             // weight of the double bending of the sheets
     double twistFree = 0;         // > 0: the double bending, of sheets `spacing` apart, past which its cost stops growing
     double twistLesser = 0;       // > 0: the lesser bending alone is charged, see twistAt; the bending (per `spacing`) under which it fades
@@ -1255,6 +1265,11 @@ struct SpreadScale {
         out[n] = share;
     }
 };
+// How far the entries n of two columns are apart.
+struct Apart {
+    const double* a; const double* b;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const { return fabs(a[n] - b[n]); }
+};
 // The shares are one field over the levels: a coarse node takes no more than the finer level's nodes with their own
 // value around it (their rim, which it carries, then moves as they do),
 struct ShareFromFiner {
@@ -1471,9 +1486,11 @@ struct Smooth {
 };
 
 // 1 for a pocket: a node strictly above or below all its 26 neighbours, all of them nodes.
+// Counted only within `reach` windings of the level set 0.
 struct Pocket {
-    Net near; const double* x;
+    Net near; const double* x; double reach;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        if (fabs(x[n]) > reach) return 0.;
         bool above = true, below = true;
         for (int dk = -1; dk <= 1; ++dk) for (int dj = -1; dj <= 1; ++dj) for (int di = -1; di <= 1; ++di) {
             if (!dk && !dj && !di) continue;
@@ -1844,7 +1861,7 @@ template<class B> struct Joined {
     std::function<void(const double*, double*, bool)> apply;
     std::function<double(const double*)> push, limit;        // of a step: the barrier's slope along it, how far the nearest limit is
     // Of a step: the share of it every node takes, with a scratch column and the nodes' room: from the nodes' own
-    // limits (`start`), then spread (SpreadScale).
+    // limits (`start`), or those spread (SpreadScale).
     std::function<void(const double*, double*, double*, double*, bool)> shares;
     std::function<double(const double*, double)> change;     // what the barrier and the double bending change over a length of it
 };
@@ -1938,7 +1955,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                     backend.each(rung.free, rung.on(Copy{G[l], R[l]}));
                     backend.each(rung.free, rung.on(Fill{D[l], 0.}));
                 }
-                precondition();
+                    precondition();
                 rz = scale = dot(R, Z);
                 bool positive = rz >= 0;
                 if (rz > 0) {
@@ -1984,8 +2001,15 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             // Shortened where a limit is near: every unknown takes its share of the step (the rims follow), and the
             // step that makes is then searched along as any other. Should it not lead down, the whole one is.
             double shortened = 0, unknowns = 0;
-            for (size_t l = 0; l < count; ++l) joined[l]->shares(STEP[l], Q[l], U[l], AP[l], true);
-            for (int pass = 0; pass < 2; ++pass) {
+            // (Nothing to spread where no node's own limit is near: every share is whole.)
+            double held = 0;
+            for (size_t l = 0; l < count; ++l) {
+                joined[l]->shares(STEP[l], Q[l], U[l], AP[l], true);
+                backend.each(joined[l]->rung->free, joined[l]->rung->on(Fill{U[l], 1.}));
+                held += backend.sum(joined[l]->rung->free, joined[l]->rung->on(Apart{Q[l], U[l]}));
+            }
+            if (held > 0) for (size_t l = 0; l < count; ++l) joined[l]->shares(STEP[l], Q[l], U[l], AP[l], false);
+            for (int pass = 0; pass < 2 && held > 0; ++pass) {
                 for (size_t l = count; l-- > 1;) {
                     auto& rung = *joined[l - 1]->rung;
                     auto& fine = *joined[l]->rung;
@@ -2356,7 +2380,9 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 rung.warm = false;
                 boundEigenvalues(backend, rung, [&] { backend.each(rung.free, rung.on(Noise{rung.state->places(), rung.mode.data()})); });
             };
-            mine.precondition = [&] { smoothRung(backend, rung, 8, 1 / 30., r.data(), rung.sol.data()); };
+            // (Two sweeps over the upper quarter of the eigenvalues: with the levels joined, more sweeps a level save no
+            // iterations.)
+            mine.precondition = [&] { smoothRung(backend, rung, 2, 1 / 4., r.data(), rung.sol.data()); };
             mine.apply = [&](const double* from, double* to, bool barrier) { apply(from, to, barrier); };
             mine.reguide = [&](const double* along) {
                 backend.each(actives, all(CopyIndex{rung.up.data(), upWas.data()}));
@@ -2370,9 +2396,12 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                     backend.each(free, on(Fill{share, 1.})); backend.each(free, on(Fill{room, 1e300}));
                     backend.each(walled, around(StepScale{StepLimit{guard, x.data(), along}, share, room}));
                 }
-                for (int pass = 0; pass < 64; ++pass) {
+                // Spread until nothing changes any more (looked at every fourth pass).
+                else for (int pass = 0; pass < 64; ++pass) {
                     backend.each(free, on(SpreadScale{near, share, room, along, scratch}));
+                    const bool same = pass % 4 == 3 && !(backend.sum(free, on(Apart{scratch, share})) > 0);
                     backend.each(free, on(Copy{scratch, share}));
+                    if (same) break;
                 }
             };
             mine.change = [&](const double* along, double length) {
@@ -2428,7 +2457,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         // (With joint levels of the nodes with their own value: a rim is the coarser level's to answer for.)
         outcome.minRise = (options.joint ? backend.least(walled, around(Rise{guard, x.data()})) : backend.least(actives, all(Rise{guard, x.data()}))) / (cell * flat);
         outcome.tight = int64_t(options.joint ? backend.sum(walled, around(Tight{guard, x.data()})) : backend.sum(actives, all(Tight{guard, x.data()})));
-        const double pockets = options.joint ? backend.sum(walled, around(Pocket{near, x.data()})) : backend.sum(free, on(Pocket{near, x.data()}));
+        const double pockets = options.joint ? backend.sum(walled, around(Pocket{near, x.data(), options.pocketReach})) : backend.sum(free, on(Pocket{near, x.data(), options.pocketReach}));
         outcome.solveSeconds = since(solving);
         if (pockets > 0 || &in == &inputs.back()) { backend.download(x, values); values.resize(size_t(nodes)); }
         if (pockets > 0) {
@@ -2436,7 +2465,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 " pockets (nodes above or below all 26 neighbours) on the " + std::to_string(cell) + "-voxel level; lowest rise along a guide " +
                 std::to_string(outcome.minRise * options.spacing) + " windings per spacing; pockets at (x y z value):";
             const Places places = in.places();
-            const Pocket pocket{Net{places, nullptr}, values.data()};
+            const Pocket pocket{Net{places, nullptr}, values.data(), options.pocketReach};
             for (int64_t n = 0, listed = 0; n < actives && listed < 10; ++n) {
                 if (!(pocket(n) > 0) || (options.joint && in.own[size_t(n)] == 0)) continue;
                 int64_t ijk[3];

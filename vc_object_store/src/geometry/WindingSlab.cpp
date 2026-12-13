@@ -715,7 +715,7 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         auto options = fieldOptions;
         options.cell = fieldOptions.cell * double(1 << stage);
         options.levels = band.levels;
-        options.bendChange = band.bendChange;
+        options.bendChange = band.bendChange; options.pocketReach = band.pocketReach;
         options.twist = band.twist;
         options.twistFree = band.twistFree;
         options.twistLesser = band.twistLesser;
@@ -728,7 +728,8 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         const auto before = std::move(field);
         options.before = firstStage ? initial : &before;
         if (!firstStage && band.levelBand) options.around = &before;
-        options.joint = !firstStage && band.joint;
+        options.joint = !firstStage && band.joint && options.cell >= band.jointCell;
+        if (band.joint && !firstStage && !options.joint) options.levels = 1;
         field = solveWindingField(xyz, value, weight, boundXyz, boundLow, boundHigh, boundWeight, normalXyz, normal, normalWeight, low, high, options);
         WindingBandStage info;
         info.stage = stage; info.cell = options.cell; info.field = &field; info.surface = &reference; info.held = &held;

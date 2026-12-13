@@ -42,6 +42,8 @@ inline vc::geometry::WindingBandOptions windingBandOptions(const nlohmann::json&
     o.levelBand = band.value("level_band", o.levelBand);
     o.movingGuide = band.value("moving_guide", o.movingGuide);
     o.joint = band.value("joint", o.joint);
+    o.jointCell = band.value("joint_cell", o.jointCell);
+    o.pocketReach = band.value("pocket_reach", o.pocketReach);
     o.bendChange = band.value("bend_change", o.bendChange);
     o.twist = band.value("twist", o.twist);
     o.twistFree = band.value("twist_free", o.twistFree);

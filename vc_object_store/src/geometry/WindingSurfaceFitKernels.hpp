@@ -492,6 +492,9 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     std::vector<uint8_t> heldHost(fit.held ? fit.held : nullptr, fit.held ? fit.held + count : nullptr);
     const auto held = backend.upload(heldHost);
     const auto hold = [&](double* v) { if (fit.held) backend.each(numbers, Hold{held.data(), v}); };
+    // scaled = the preconditioner on the residual, held: one launch for its passes over all grids.
+    typename B::Recorded preconditioned;
+    backend.record(preconditioned, [&] { precondition(residual.data(), scaled.data()); hold(scaled.data()); });
     SurfaceFitOutcome outcome;
     double now = energy(at.data(), slopeShape.data(), slopePull.data(), rise.data());
     if (!std::isfinite(now)) throw std::runtime_error("the winding surface to fit has a collapsed cell");
@@ -503,8 +506,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
         backend.each(numbers, Fill{move.data(), 0.});
         backend.each(numbers, Combine{move.data(), -1., slope.data(), residual.data()});
         steepen();
-        precondition(residual.data(), scaled.data());
-        hold(scaled.data());
+        backend.replay(preconditioned);
         backend.each(numbers, Copy{scaled.data(), along.data()});
         double sharp = inner(residual.data(), scaled.data());
         bool downhill = false;  // the step is the (preconditioned) slope alone: its length means nothing
@@ -517,8 +519,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
             // The energy does not curve up along this direction: the step so far (the first: down the slope).
             if (!(bowl > 0)) { if (!iteration) { backend.each(numbers, Copy{along.data(), move.data()}); downhill = true; } break; }
             backend.each(numbers, Advance{along.data(), curved.data(), sharp / bowl, move.data(), residual.data()});
-            precondition(residual.data(), scaled.data());
-            hold(scaled.data());
+            backend.replay(preconditioned);
             const double next = inner(residual.data(), scaled.data());
             backend.each(numbers, Veer{scaled.data(), next / sharp, along.data()});
             sharp = next;
@@ -683,7 +684,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // and not cycle by cycle: the points go back and forth). A tile settles when its full step's predicted drop is
     // below `converge` of the energy per tile.
     constexpr int stallCycles = 5;
-    constexpr double stallMove = 1e-4, converge = 1e-3;
+    constexpr double stallMove = 1e-3, converge = 1e-3;
     auto far = backend.template array<double>(count), checked = backend.template array<double>(count);
     for (;; ++outcome.steps) {
         if (outcome.steps % stallCycles == 0) {
