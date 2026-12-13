@@ -725,12 +725,40 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         if (firstStage && band.firstBand > 0) { options.band = band.firstBand; options.bandUnder = band.firstBandUnder; }
         else options.bandCells = band.cells;
         const auto solveStarted = std::chrono::steady_clock::now();
-        const auto before = std::move(field);
+        auto before = std::move(field);
         options.before = firstStage ? initial : &before;
         if (!firstStage && band.levelBand) options.around = &before;
         options.joint = !firstStage && band.joint && options.cell >= band.jointCell;
         if (band.joint && !firstStage && !options.joint) options.levels = 1;
-        field = solveWindingField(xyz, value, weight, boundXyz, boundLow, boundHigh, boundWeight, normalXyz, normal, normalWeight, low, high, options);
+        // A tiled stage: the tiles (of the grid as the stage before left it) with a point off the sheet, and the
+        // field around those alone.
+        const bool tiled = !firstStage && band.tileCell > 0 && options.cell <= band.tileCell && onSheet.size() == reference.valid.size();
+        int64_t tileSide = 0, tileRows = 0, tileColumns = 0;
+        std::vector<uint8_t> tileActive;
+        WindingSurface tiledStart;
+        if (tiled) {
+            tileSide = std::max<int64_t>(1, std::llround(band.tile / (step * double(1 << stage))));
+            tileRows = (reference.rows + tileSide - 1) / tileSide; tileColumns = (reference.columns + tileSide - 1) / tileSide;
+            tileActive.assign(size_t(tileRows * tileColumns), 0);
+            for (int64_t i = 0; i < reference.rows * reference.columns; ++i)
+                if (!onSheet[size_t(i)]) tileActive[size_t(i / reference.columns / tileSide * tileColumns + i % reference.columns / tileSide)] = 1;
+            // The start sheet: those tiles' points and one more around (a placed point has its four neighbours).
+            tiledStart = reference;
+            for (int64_t r = 0; r < reference.rows; ++r) for (int64_t c = 0; c < reference.columns; ++c) {
+                bool active = false;
+                for (int64_t r1 = std::max<int64_t>(0, r - 1); r1 <= std::min(reference.rows - 1, r + 1); ++r1) for (int64_t c1 = std::max<int64_t>(0, c - 1); c1 <= std::min(reference.columns - 1, c + 1); ++c1)
+                    active = active || tileActive[size_t(r1 / tileSide * tileColumns + c1 / tileSide)];
+                tiledStart.valid[size_t(r * reference.columns + c)] = reference.valid[size_t(r * reference.columns + c)] && active;
+            }
+            options.start = &tiledStart;
+            options.aroundReach = (band.cells + 4) * options.cell;
+        }
+        const bool idle = tiled && std::none_of(tileActive.begin(), tileActive.end(), [](uint8_t a) { return a != 0; });
+        if (idle) field = std::move(before);
+        else {
+            field = solveWindingField(xyz, value, weight, boundXyz, boundLow, boundHigh, boundWeight, normalXyz, normal, normalWeight, low, high, options);
+            if (tiled) field.under = std::make_shared<WindingField>(std::move(before));
+        }
         WindingBandStage info;
         info.stage = stage; info.cell = options.cell; info.field = &field; info.surface = &reference; info.held = &held;
         info.solveSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - solveStarted).count();
@@ -741,8 +769,60 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         held.assign(reference.valid.size(), 0);
         if (hooks.hold) hooks.hold(info);
         const bool holding = std::any_of(held.begin(), held.end(), [](uint8_t h) { return h != 0; });
-        reference = evenWindingSurface(reference, info.step, workers, &field, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,
-                                       band.surface, &onSheet, fieldOptions.device, holding ? &held : nullptr, &info.fit);
+        if (!tiled)
+            reference = evenWindingSurface(reference, info.step, workers, &field, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,
+                                           band.surface, &onSheet, fieldOptions.device, holding ? &held : nullptr, &info.fit);
+        else {
+            // Each group of touching tiles on its own: the part of the grid over it and four points more, every point
+            // outside the group's tiles held.
+            const int64_t side = tileSide * (stage > 0 ? 2 : 1), margin = 4, rows = reference.rows, columns = reference.columns;
+            std::vector<int64_t> group(tileActive.size(), -1), queue;
+            int64_t groups = 0;
+            for (int64_t t = 0; t < tileRows * tileColumns; ++t) {
+                if (!tileActive[size_t(t)] || group[size_t(t)] >= 0) continue;
+                int64_t low[2] = {t / tileColumns, t % tileColumns}, high[2] = {low[0], low[1]};
+                queue.assign(1, t); group[size_t(t)] = groups;
+                for (size_t head = 0; head < queue.size(); ++head) {
+                    const int64_t tr = queue[head] / tileColumns, tc = queue[head] % tileColumns;
+                    low[0] = std::min(low[0], tr); high[0] = std::max(high[0], tr); low[1] = std::min(low[1], tc); high[1] = std::max(high[1], tc);
+                    for (int64_t r1 = std::max<int64_t>(0, tr - 1); r1 <= std::min(tileRows - 1, tr + 1); ++r1) for (int64_t c1 = std::max<int64_t>(0, tc - 1); c1 <= std::min(tileColumns - 1, tc + 1); ++c1) {
+                        const int64_t next = r1 * tileColumns + c1;
+                        if (tileActive[size_t(next)] && group[size_t(next)] < 0) { group[size_t(next)] = groups; queue.push_back(next); }
+                    }
+                }
+                int64_t r0 = std::max<int64_t>(0, low[0] * side - margin), r1 = std::min(rows, (high[0] + 1) * side + margin);
+                int64_t c0 = std::max<int64_t>(0, low[1] * side - margin), c1 = std::min(columns, (high[1] + 1) * side + margin);
+                // (A surface has odd sides.)
+                if ((r1 - r0) % 2 == 0) { if (r1 < rows) ++r1; else --r0; }
+                if ((c1 - c0) % 2 == 0) { if (c1 < columns) ++c1; else --c0; }
+                WindingSurface part;
+                part.rows = r1 - r0; part.columns = c1 - c0;
+                part.xyz.resize(size_t(3 * part.rows * part.columns)); part.valid.assign(size_t(part.rows * part.columns), 1);
+                std::vector<uint8_t> partHeld(part.valid.size(), 1);
+                for (int64_t r = r0; r < r1; ++r) for (int64_t c = c0; c < c1; ++c) {
+                    const size_t from = size_t(r * columns + c), to = size_t((r - r0) * part.columns + c - c0);
+                    std::copy_n(reference.xyz.begin() + std::ptrdiff_t(3 * from), 3, part.xyz.begin() + std::ptrdiff_t(3 * to));
+                    partHeld[to] = held[from] || group[size_t(std::min(tileRows - 1, r / side) * tileColumns + std::min(tileColumns - 1, c / side))] != groups;
+                }
+                WindingSurfaceFitReport report;
+                const auto fitted = evenWindingSurface(part, info.step, workers, &field, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,
+                                                       band.surface, nullptr, fieldOptions.device, &partHeld, &report);
+                for (int64_t r = r0; r < r1; ++r) for (int64_t c = c0; c < c1; ++c) {
+                    const size_t to = size_t(r * columns + c), from = size_t((r - r0) * part.columns + c - c0);
+                    if (!partHeld[from]) std::copy_n(fitted.xyz.begin() + std::ptrdiff_t(3 * from), 3, reference.xyz.begin() + std::ptrdiff_t(3 * to));
+                }
+                info.fit.evenSeconds += report.evenSeconds; info.fit.fitSeconds += report.fitSeconds; info.fit.steps += report.steps; info.fit.iterations += report.iterations;
+                info.fit.whole += report.whole; info.fit.shortened += report.shortened; info.fit.scaled += report.scaled; info.fit.downhill += report.downhill; info.fit.missed += report.missed;
+                ++groups;
+            }
+            onSheet.assign(reference.valid.size(), 0);
+            each(onSheet.size(), workers, [&](size_t i) {
+                double at; Point gradient;
+                onSheet[i] = field.sample(Point{reference.xyz[3*i], reference.xyz[3*i + 1], reference.xyz[3*i + 2]}, at, gradient) && std::abs(at) * fieldOptions.spacing <= .5 * info.step;
+            });
+            if (fieldOptions.progress) fieldOptions.progress("winding band: " + std::to_string(std::count(tileActive.begin(), tileActive.end(), uint8_t(1))) + " of " + std::to_string(tileActive.size()) +
+                                                             " tiles refined at " + std::to_string(int64_t(options.cell)) + " voxels, in " + std::to_string(groups) + " groups");
+        }
         info.onSheet = &onSheet;
         info.fitSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fitStarted).count();
         if (hooks.fitted) hooks.fitted(info);

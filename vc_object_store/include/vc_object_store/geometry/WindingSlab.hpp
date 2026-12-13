@@ -126,6 +126,11 @@ struct WindingBandOptions {
     // With `joint`: the stages of a cell below this have one level with the coarser field held around it (the joined
     // levels settle where the sheet lies on the coarser stages; a finer stage only sharpens that).
     double jointCell = 0;
+    // > 0: the stages of a cell of at most this refine only where the stage before left the surface off the sheet.
+    // The surface is cut into tiles of `tile` voxels a side; a tile with a point farther than half a step from the
+    // sheet is refined: the stage's field has nodes around those tiles only (the field before holds elsewhere,
+    // WindingField::under) and only their points are fitted, each group of touching tiles on its own.
+    double tileCell = 0, tile = 512;
     // A pocket of a stage's field fails the stage only within this many windings of the sheet (WindingFieldOptions::pocketReach).
     double pocketReach = .5;
     // The change of the curvature (`bendChange`) only on the stages of a cell of at least `bendChangeCell`: the joined

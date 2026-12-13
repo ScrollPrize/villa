@@ -343,7 +343,8 @@ static bool held(const WindingField& field, const Point& p, double& value)
 bool WindingField::sample(const Point& p, double& value, Point& gradient) const
 {
     const auto nodes = winding_field::fieldNodes(*this);
-    return winding_field::sampleField(nodes.lattice, nodes.places(), values.data(), p.data(), value, gradient.data());
+    if (winding_field::sampleField(nodes.lattice, nodes.places(), values.data(), p.data(), value, gradient.data())) return true;
+    return under && under->sample(p, value, gradient);
 }
 
 void startWindingFieldDevice(int device)
@@ -434,7 +435,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             const auto places = winding_field::fieldNodes(field).places();
             // Only as far from the start sheet as twice the band's width: the level set may leave the sheet by that
             // much, and is not followed where the field crosses 0 beyond the sheet's own reach.
-            const double far = 2 * (options.bandCells + 4) * options.cell;
+            const double far = options.aroundReach > 0 ? options.aroundReach : 2 * (options.bandCells + 4) * options.cell;
             const auto block = [&](const Point& p) { return std::array<int64_t,3>{int64_t(std::floor(p[0] / far)), int64_t(std::floor(p[1] / far)), int64_t(std::floor(p[2] / far))}; };
             const auto key = [](int64_t i, int64_t j, int64_t k) { return (uint64_t(i) * 73856093u) ^ (uint64_t(j) * 19349663u) ^ (uint64_t(k) * 83492791u); };
             std::unordered_map<uint64_t, std::vector<Point>> sheetBlocks;

@@ -41,6 +41,7 @@
 // neighbours already placed fit the grid step, then the whole grid is relaxed
 // on the level set.
 #include "vc_object_store/geometry/FiberWinding.hpp"
+#include <memory>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -129,6 +130,9 @@ struct WindingFieldOptions {
     // reaches past `before`: a node that one has no field at starts as its distance from the level set, in windings
     // `spacing` apart.
     const struct WindingField* around = nullptr;
+    // > 0 with `around`: the level set is followed only within this distance of the start sheet's placed points, in
+    // place of twice the band's width (a band around a part of the sheet: the tiles a stage refines).
+    double aroundReach = 0;
     // With `before`, a band in cells and more than one level: the levels are one system. Every level has all its
     // nodes in it, and its field is the coarser level's between its nodes plus, within `bandCells` of the sheet, a
     // value of its own per node (the coarsest: at every node). So no node is held: the nodes of a level beyond its
@@ -206,7 +210,10 @@ struct WindingField {
     std::array<int64_t,3> blocks{};
     std::vector<double> heights;    // with graded layers: Z of layer k, in place of origin[2] + cell * k
     std::vector<WindingFieldLevelReport> levels;
-    // The field and its gradient at p by trilinear interpolation; false outside the active nodes.
+    // A field of a part (the tiles a stage refined): the coarser field it lies in, which holds wherever this one has
+    // no nodes. The part's outermost nodes have that field's values, so the two are one continuous field.
+    std::shared_ptr<const WindingField> under;
+    // The field and its gradient at p by trilinear interpolation; false outside the active nodes (and those of `under`).
     bool sample(const Point& p, double& value, Point& gradient) const;
 };
 

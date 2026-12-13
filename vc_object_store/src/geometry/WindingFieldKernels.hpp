@@ -2216,7 +2216,6 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         // With joint levels: of the nodes with their own value and their neighbours (Joined).
         auto reach = backend.template array<Index>(slots);
         if (options.joint) {
-            if (!(options.change > 0)) throw std::invalid_argument("joint winding field levels go with the change of the curvature");
             const auto owned = backend.upload(in.own);
             backend.each(actives, all(Owns{owned.data(), reach.data()}));
         } else backend.each(actives, all(CopyIndex{rung.mark.data(), reach.data()}));
