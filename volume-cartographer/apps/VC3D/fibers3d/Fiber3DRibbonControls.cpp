@@ -262,7 +262,6 @@ struct Fiber3DRibbonControls::Impl {
                         if (const auto resolved = opendata::resolveLasagnaSnapshot(normalSource)) {
                             vc::lasagna::LasagnaDatasetOpenOptions options;
                             options.workingToBaseScale = resolved->workingToBaseScale;
-                            options.remoteCacheRoot = vc3d::remoteCachePathFs();
                             options.activity = vc3d::dataActivity().lasagna;  // the selected Lasagna dataset
                             const auto location =
                                 resolved->manifestBacked

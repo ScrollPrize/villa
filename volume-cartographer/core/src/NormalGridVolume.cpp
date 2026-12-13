@@ -1289,9 +1289,7 @@ std::optional<std::string> normalGridsRemoteUrl(const std::filesystem::path& dir
         std::cerr << "Ignoring unreadable " << marker << ": " << e.what() << std::endl;
         return std::nullopt;
     }
-    while (!url.empty() && url.back() == '/') {
-        url.pop_back();
-    }
+    url = vcr::withoutTrailingSlashes(std::move(url));
     return url;
 }
 

@@ -1,4 +1,5 @@
 #include "SpiralServiceManager.hpp"
+#include "ServiceEndpoint.hpp"
 #include "DataActivity.hpp"
 
 #include "SpiralArtifactCache.hpp"
@@ -273,8 +274,9 @@ void SpiralServiceManager::connectToService(const SpiralServiceProfile& profile)
         startTunnel();
         return;
     }
-    if (!profile.baseUrl.isValid() || profile.baseUrl.host().isEmpty()) {
-        setConnectionState(ConnectionState::Failed, tr("The service URL is not valid"));
+    if (!vc3d::isSecureServiceEndpoint(profile.baseUrl)) {
+        setConnectionState(ConnectionState::Failed,
+                           tr("Use HTTPS for remote services, or an SSH profile. HTTP is allowed only on loopback."));
         return;
     }
     _baseUrl = profile.baseUrl;
@@ -1136,13 +1138,13 @@ void SpiralServiceManager::cacheLasagnaThenSend(
                 emit logMessage(tr("The remote Lasagna arrays are cached"));
                 finish(body, cached);
             });
-    watcher->setFuture(QtConcurrent::run([groups, cancel](QPromise<QString>& promise) {
+    watcher->setFuture(QtConcurrent::run([groups, cancel, remoteCacheRoot = lasagna.remoteCacheRoot](QPromise<QString>& promise) {
         promise.setProgressRange(0, 1000);
         try {
             for (std::size_t i = 0; i < groups.size(); ++i) {
-                const auto directory = *vc::lasagna::lasagnaChannelArrayCacheDirectory(groups[i]);
+                const auto directory = *vc::lasagna::lasagnaChannelArrayCacheDirectory(remoteCacheRoot, groups[i]);
                 const bool done = vc::lasagna::cacheLasagnaChannelArray(
-                    groups[i],
+                    remoteCacheRoot, groups[i],
                     [&](const vc::lasagna::LasagnaArrayCacheProgress& progress) {
                         const double share = (double(i) + double(progress.done) / double(progress.total))
                                              / double(groups.size());

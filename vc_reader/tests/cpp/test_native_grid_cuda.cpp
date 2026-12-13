@@ -50,7 +50,7 @@ std::unique_ptr<vcr::Array> store(const std::filesystem::path& root, int n, int 
     spec.chunks = {chunk, chunk, chunk};
     spec.fill = {0};
     spec.identity = root.string();
-    spec.layers.push_back({"array", root.string(), "", "", false});
+    spec.layers.push_back({"array", root.string(), "", false});
     return std::make_unique<vcr::Array>(spec, std::make_shared<vcr::MemoryCache>(64 << 20));
 }
 
@@ -73,7 +73,7 @@ void packedChannels(const std::filesystem::path& root)
     vcr::ArraySpec spec;
     spec.shape = {4, 29, 30, 31}; spec.chunks = {2, 16, 16, 16};
     spec.fill = {17}; spec.identity = root.string();
-    spec.layers.push_back({"array", root.string(), "zstd", "", false});
+    spec.layers.push_back({"array", root.string(), "zstd", false});
     for (int cc=0; cc<2; ++cc) for (int z=0; z<2; ++z)
         for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
             if (z==1 && y==1 && x==1) continue;

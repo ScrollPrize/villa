@@ -187,7 +187,7 @@ class V3Tests(FixtureCase):
 
 
 class V3RemoteTests(RemoteFixtureCase):
-    def test_nan_fill_cache_reopens_and_rejects_metadata_changes(self):
+    def test_nan_fill_cache_reopens(self):
         path = self.root/'nan'
         path.mkdir()
         metadata = dict(zarr_format=3, node_type='array', shape=[2, 2], data_type='float32',
@@ -209,10 +209,10 @@ class V3RemoteTests(RemoteFixtureCase):
         with ZarrReader.open(url, cache_dir=self.cache) as reader:
             np.testing.assert_array_equal(reader[:], [[1., 2.], [np.nan, np.nan]])
         attrs.write_bytes(saved)
-        for change in (dict(fill_value=0), dict(shape=[3, 2]), dict(attributes={'changed': True})):
-            (path/'zarr.json').write_text(json.dumps(dict(metadata, **change)))
-            with self.assertRaisesRegex(ValueError, 'holds a different array'):
-                ZarrReader.open(url, cache_dir=self.cache)
+        # The store is read once: it is immutable to its readers.
+        (path/'zarr.json').write_text(json.dumps(dict(metadata, fill_value=0)))
+        with ZarrReader.open(url, cache_dir=self.cache) as reader:
+            np.testing.assert_array_equal(reader[:], [[1., 2.], [np.nan, np.nan]])
 
     def test_cache_from_another_tool_serves_any_readable_codec(self):
         data = np.arange(8, dtype='u1').reshape(2, 2, 2)

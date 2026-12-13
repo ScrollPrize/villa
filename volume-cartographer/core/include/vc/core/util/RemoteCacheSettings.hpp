@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vc_reader/cache.hpp>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -26,8 +27,10 @@ inline constexpr auto kRemoteOffline = "perf/remote_offline";
 enum class RemoteOffline { Off, On, Fill };
 
 [[nodiscard]] std::filesystem::path settingsFilePath();
-// Resolved once on first use. Changes written to VC3D.ini take effect after
-// the process restarts.
+// The disk cache directory of remote sources: the one the process was given
+// (vcr::cache::configureProcessCaches), else VC3D's configured one, resolved
+// once on first use; changes written to VC3D.ini take effect after the
+// process restarts.
 [[nodiscard]] std::filesystem::path remoteCachePath();
 [[nodiscard]] bool remoteCacheDelta3dEnabled();
 // The byte limit of the remote cache root; nullopt means unlimited.
@@ -42,5 +45,15 @@ enum class RemoteOffline { Off, On, Fill };
 // floor, the download parallelism, and remoteOffline(). An empty root sets the
 // parallelism and offline mode only. Access is the caller's.
 [[nodiscard]] vcr::zarr::OpenOptions remoteOpenOptions(const std::filesystem::path& root);
+
+// The vc_reader options volume data is read with: the memory cache every
+// reader of the process shares (vcr::cache::processMemoryCache), and for a
+// remote source remoteOpenOptions(remoteCachePath()). Readers add nothing
+// cache-related. Access is the caller's.
+[[nodiscard]] vcr::zarr::OpenOptions volumeOpenOptions(bool remote);
+// The same without the memory cache, for reads whose chunks must not be kept:
+// metadata, one pass over every chunk, the source of a computed array whose
+// results are cached instead. A remote source keeps its disk cache.
+[[nodiscard]] vcr::zarr::OpenOptions uncachedVolumeOpenOptions(bool remote);
 
 } // namespace vc::settings

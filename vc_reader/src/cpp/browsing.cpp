@@ -5,6 +5,7 @@
 #include <mutex>
 #include <tuple>
 
+#include "reader_types.hpp"
 #include "sigv4.hpp"
 
 namespace vcr::catalog {
@@ -16,7 +17,7 @@ namespace {
 
 std::string trimmed(std::string value)
 {
-    while (!value.empty() && value.back() == '/') value.pop_back();
+    value = withoutTrailingSlashes(std::move(value));
     return value;
 }
 std::string quote(const std::string& value) { return aws_uri_encode(value, false); }

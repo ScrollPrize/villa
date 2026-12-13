@@ -13,6 +13,14 @@ set(srcs
     CState.hpp
     Keybinds.cpp
     Keybinds.hpp
+    KeybindsSheet.cpp
+    KeybindsSheet.hpp
+    CommandCatalog.cpp
+    CommandCatalog.hpp
+    CommandPalette.cpp
+    CommandPalette.hpp
+    StoreCommands.cpp
+    StoreCommands.hpp
     CWindow.cpp
     FiberCollectionGenerator.cpp
     FiberCollectionGeneratorDialog.cpp
@@ -146,6 +154,8 @@ set(srcs
     elements/SpinBoxFit.hpp
     elements/ViewerSplitGrid.cpp
     elements/ViewerSplitGrid.hpp
+    SettingsFilter.cpp
+    SettingsFilter.hpp
     SettingsDialog.cpp
     SurfaceTreeWidget.hpp
     SurfaceTreeWidget.cpp

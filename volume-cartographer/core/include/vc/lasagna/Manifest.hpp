@@ -26,9 +26,9 @@ struct LasagnaChannelGroup {
     // Authoritative local path or remote locator serialized into VC projects;
     // a remote group's array is opened at this URL.
     std::string sourceLocation;
-    // Remote groups: the vc_reader disk cache directory of their chunks and
-    // whether the environment's AWS credentials may sign requests (vcr::zarr::resolveAccess).
-    std::filesystem::path remoteCacheRoot;
+    // Remote groups: whether the environment's AWS credentials may sign
+    // requests (vcr::zarr::resolveAccess). Their chunks are cached on disk
+    // under the remote cache root of the dataset's caches.
     bool discoverAwsCredentials = true;
     int scaledown = 0;
     std::vector<std::string> channels;
@@ -63,7 +63,6 @@ struct LasagnaDatasetManifest {
     // with the VC read-through-cache marker) or the remote manifest's parent (openLocation), as
     // requests use it, a signed query included. Empty for a plain local manifest.
     std::string remoteSourceBaseLocation;
-    std::filesystem::path remoteCacheRoot;
     // A cached public catalog marker sets this false so later group opens do
     // not accidentally inherit invalid credentials from the host machine.
     bool discoverAwsCredentials = true;

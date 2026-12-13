@@ -245,6 +245,16 @@ def test_v3_and_shards(s3, tmp_path, version, shards):
     np.testing.assert_array_equal(zarr.open_array(tmp_path / "copy", mode="r")[:], data)
 
 
+def test_writer_reads_the_store_not_the_caches(s3):
+    location = "s3://bucket/remembered"
+    ZarrWriter.create(location, shape=(4, 4), chunks=(2, 2), dtype="f4", auth=s3.auth)[:] = 1
+    assert open_zarr(location, auth=s3.auth).shape == (4, 4)  # now remembered by this process's readers
+    w = ZarrWriter.create(location, shape=(2,), chunks=(2,), dtype="u1", overwrite=True, auth=s3.auth)
+    w[:] = 3
+    assert w[:].shape == (2,)
+    np.testing.assert_array_equal(w[:], 3)
+
+
 def test_writer_pickles_with_its_access(s3):
     w = ZarrWriter.create("s3://bucket/a", shape=(2,), chunks=(2,), dtype="u1", auth=s3.auth)
     copy = pickle.loads(pickle.dumps(w))

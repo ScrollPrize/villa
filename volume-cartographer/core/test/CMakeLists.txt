@@ -498,6 +498,7 @@ vc_add_test(NAME test_lasagna_line_optimizer LIBS doctest::doctest vc_lasagna Ce
 vc_add_test(NAME test_lasagna_line_view_surfaces LIBS doctest::doctest vc_lasagna)
 
 vc_add_test(NAME test_lasagna_normal_sampler LIBS doctest::doctest vc_lasagna)
+vc_add_test(NAME test_volume_caches LIBS doctest::doctest vc_lasagna)
 
 vc_add_test(NAME test_lasagna_activity LIBS doctest::doctest vc_lasagna)
 
@@ -631,3 +632,4 @@ vc_add_test(NAME test_seed_anchor LIBS doctest::doctest Ceres::ceres
     INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/../include")
 
 vc_add_test(NAME test_sheet_seed)
+vc_add_test(NAME test_foldbridge_walk)

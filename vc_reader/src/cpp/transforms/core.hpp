@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 #include "../rounding.hpp"
+#include "../splitmix.hpp"
 
 // Helpers shared by CPU and CUDA implementations.
 #ifdef __CUDACC__
@@ -76,12 +77,7 @@ inline int axis(char c, std::size_t dim) {
 
 struct Random {
     std::uint64_t state;
-    VCR_HD std::uint64_t next() {
-        auto z = (state += UINT64_C(0x9e3779b97f4a7c15));
-        z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
-        return z ^ (z >> 31);
-    }
+    VCR_HD std::uint64_t next() { return splitmix::next(state); }
     VCR_HD double uniform() { return (double(next() >> 11) + 0.5) * 0x1.0p-53; }
     bool chance(double p) { probability(p); return uniform() < p; }
     std::size_t index(std::size_t n) {
@@ -123,7 +119,10 @@ struct Choice { std::vector<double> values; };
 // A value supplied per sample at call time (params={name: value}); it draws no
 // random numbers, so other parameters keep their streams.
 struct Named { std::string name; };
-using Scalar = std::variant<double, Uniform, Normal, Choice, Named>;
+// A factor below or above one with equal chance, uniform on [low, 1) or [1, high):
+// contrast and brightness move up as often as down.
+struct BalancedContrast { double low = .75, high = 1.25; };
+using Scalar = std::variant<double, Uniform, Normal, Choice, Named, BalancedContrast>;
 using NamedValues = std::map<std::string, double>;
 inline const NamedValues*& named_values() { thread_local const NamedValues* values = nullptr; return values; }
 struct NamedScope {
@@ -143,10 +142,13 @@ inline double draw(const Scalar& value, Random& r) {
             require(std::isfinite(v.mean) && std::isfinite(v.std) && v.std >= 0, "invalid normal distribution");
             return v.mean + v.std * r.normal();
         } else if constexpr (std::is_same_v<T, Choice>) return v.values[r.index(v.values.size())];
-        else {
+        else if constexpr (std::is_same_v<T, Named>) {
             const auto* values = named_values();
             require(values && values->count(v.name), "missing per-sample parameter: " + v.name);
             return values->at(v.name);
+        } else {
+            require(v.low > 0 && v.low <= 1 && v.high >= 1 && std::isfinite(v.high), "balanced contrast must bracket one");
+            return r.chance(.5) ? v.low + (1 - v.low) * r.uniform() : 1 + (v.high - 1) * r.uniform();
         }
     }, value);
     require(std::isfinite(result), "sampled parameter must be finite"); return result;

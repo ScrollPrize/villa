@@ -2588,7 +2588,7 @@ def main() -> None:
                    help="Directory for captured queued jobs (default: ./job_captures)")
     p.add_argument("--store", default=None,
                    help="VC object store VC3D jobs read surfaces from and write to: a store file, or the "
-                        "endpoint of the vc_object_server VC3D attached (http://...)")
+                        "endpoint of the vc_object_server VC3D attached (https://... or ssh://...; HTTP is for loopback)")
     p.add_argument("--shared-store", action="store_true", default=False,
                    help="--store is the store file of the VC3D that started this service")
     args = p.parse_args()
