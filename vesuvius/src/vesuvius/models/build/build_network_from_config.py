@@ -58,6 +58,7 @@ from .guidance import TokenBook3D
 from .primus_wrapper import PrimusEncoder, PrimusDecoder
 from .mednext.factory import get_mednext_v1_config
 from .mednext_wrapper import MedNeXtEncoder, MedNeXtDecoder
+from .bispectrum_bcc_wrapper import BispectrumBCCEncoder, BispectrumBCCDecoder
 from .pretrained_backbones.dinov2 import build_dinov2_backbone, build_dinov2_decoder
 
 
@@ -323,6 +324,8 @@ class NetworkFromConfig(nn.Module):
                 raise ValueError("guide_backbone is not supported with primus architectures in v1")
             if self.architecture_type.lower().startswith("mednext"):
                 raise ValueError("guide_backbone is not supported with mednext architectures in v1")
+            if self.architecture_type.lower().startswith("bispectrum_bcc"):
+                raise ValueError("guide_backbone is not supported with bispectrum_bcc architectures in v1")
             if self.guide_fusion_stage not in {"input", "input_gating", "feature_encoder", "feature_skip_concat", "direct_segmentation"}:
                 raise ValueError(
                     "Unsupported guide_fusion_stage. Expected one of "
@@ -340,6 +343,8 @@ class NetworkFromConfig(nn.Module):
 
         if self.architecture_type.lower().startswith("mednext") and self.pretrained_backbone:
             raise ValueError("pretrained_backbone cannot be combined with mednext architectures in v1")
+        if self.architecture_type.lower().startswith("bispectrum_bcc") and self.pretrained_backbone:
+            raise ValueError("pretrained_backbone cannot be combined with bispectrum_bcc architectures in v1")
 
         if self.pretrained_backbone:
             if ds_enabled:
@@ -357,6 +362,10 @@ class NetworkFromConfig(nn.Module):
 
         if self.architecture_type.lower().startswith("mednext"):
             self._init_mednext(mgr, model_config)
+            return
+
+        if self.architecture_type.lower().startswith("bispectrum_bcc"):
+            self._init_bispectrum_bcc(mgr, model_config)
             return
 
         # Primus decoders do not emit multi-scale logits; block DS to avoid silent misconfiguration
@@ -1365,6 +1374,109 @@ class NetworkFromConfig(nn.Module):
         }
 
         print("MedNeXt network initialized with configuration:")
+        for k, v in self.final_config.items():
+            print(f"  {k}: {v}")
+
+    def _init_bispectrum_bcc(self, mgr, model_config):
+        if self.op_dims != 3:
+            raise ValueError("BispectrumBCC support is currently limited to 3D models in vesuvius")
+
+        channels = tuple(int(v) for v in model_config.get("bispectrum_bcc_channels", (24, 48, 80, 120)))
+        exp_r = tuple(int(v) for v in model_config.get("bispectrum_bcc_exp_r", (3, 3, 3, 3, 3, 3, 3)))
+        block_counts = tuple(int(v) for v in model_config.get("bispectrum_bcc_block_counts", (1, 2, 2, 3, 2, 2, 1)))
+        checkpoint_style = model_config.get("bispectrum_bcc_checkpoint_style", "outside_block")
+        if checkpoint_style == "":
+            checkpoint_style = None
+        use_grn = bool(model_config.get("bispectrum_bcc_grn", True))
+
+        self.shared_encoder = BispectrumBCCEncoder(
+            input_channels=self.in_channels,
+            channels=channels,
+            exp_r=exp_r,
+            block_counts=block_counts,
+            checkpoint_style=checkpoint_style,
+            grn=use_grn,
+        )
+        self.task_decoders = nn.ModuleDict()
+        self.task_activations = nn.ModuleDict()
+        self.task_heads = nn.ModuleDict()
+
+        ds_enabled = bool(getattr(mgr, "enable_deep_supervision", False))
+        separate_decoders_default = model_config.get("separate_decoders", ds_enabled)
+        tasks_using_separate = set()
+        tasks_using_shared = set()
+        for target_name, target_info in self.targets.items():
+            if "out_channels" in target_info:
+                out_channels = target_info["out_channels"]
+            elif "channels" in target_info:
+                out_channels = target_info["channels"]
+            else:
+                out_channels = self.in_channels
+            target_info["out_channels"] = out_channels
+            self._register_target_projection(target_name, target_info, model_config)
+            use_separate = target_info.get("separate_decoder", separate_decoders_default)
+            target_info["separate_decoder"] = bool(use_separate)
+            if use_separate:
+                tasks_using_separate.add(target_name)
+            else:
+                tasks_using_shared.add(target_name)
+
+        if ds_enabled and len(tasks_using_shared) > 0:
+            tasks_using_separate.update(tasks_using_shared)
+            tasks_using_shared.clear()
+
+        if len(tasks_using_shared) > 0:
+            self.shared_decoder = BispectrumBCCDecoder(
+                encoder=self.shared_encoder,
+                num_classes=None,
+                deep_supervision=False,
+            )
+            head_in_ch = self.shared_encoder.output_channels[0]
+            for target_name in sorted(tasks_using_shared):
+                out_ch = self.targets[target_name]["out_channels"]
+                self.task_heads[target_name] = nn.Conv3d(head_in_ch, out_ch, kernel_size=1, stride=1, padding=0, bias=True)
+                activation_str = self.targets[target_name].get("activation", "none")
+                self.task_activations[target_name] = get_activation_module(activation_str)
+        else:
+            self.shared_decoder = None
+
+        for target_name in sorted(tasks_using_separate):
+            out_channels = self.targets[target_name]["out_channels"]
+            activation_str = self.targets[target_name].get("activation", "none")
+            self.task_decoders[target_name] = BispectrumBCCDecoder(
+                encoder=self.shared_encoder,
+                num_classes=out_channels,
+                deep_supervision=ds_enabled,
+            )
+            self.task_activations[target_name] = get_activation_module(activation_str)
+
+        bcc_pool_factors = []
+        encoder_strides = [tuple(int(v) for v in stride) for stride in self.shared_encoder.strides]
+        for prev_stride, next_stride in zip(encoder_strides[:-1], encoder_strides[1:]):
+            bcc_pool_factors.append([
+                int(next_dim // prev_dim) for prev_dim, next_dim in zip(prev_stride, next_stride)
+            ])
+
+        self.final_config = {
+            "model_name": self.mgr.model_name,
+            "architecture_type": self.architecture_type,
+            "bispectrum_bcc_channels": list(channels),
+            "bispectrum_bcc_exp_r": list(exp_r),
+            "bispectrum_bcc_block_counts": list(block_counts),
+            "bispectrum_bcc_checkpoint_style": checkpoint_style,
+            "bispectrum_bcc_grn": use_grn,
+            "patch_size": self.patch_size,
+            "batch_size": self.batch_size,
+            "in_channels": self.in_channels,
+            "autoconfigure": self.autoconfigure,
+            "targets": self.targets,
+            "target_z_projection": self.task_z_projection_cfg,
+            "separate_decoders": len(tasks_using_separate) > 0,
+            "pool_op_kernel_sizes": bcc_pool_factors,
+            "strides": [list(v) for v in encoder_strides],
+            "enable_deep_supervision": ds_enabled,
+        }
+        print("BispectrumBCC network initialized with configuration:")
         for k, v in self.final_config.items():
             print(f"  {k}: {v}")
 
