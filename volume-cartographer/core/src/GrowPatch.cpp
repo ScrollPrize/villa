@@ -8,6 +8,7 @@
 
 
 #include "vc/core/util/CudaSampling.hpp"
+#include "vc/core/util/ReferenceRayOcclusionCost.hpp"
 #include "vc/core/util/Geometry.hpp"
 #include "vc/core/util/OpenCvCompat.hpp"
 #include "vc/core/util/GrowthMask.hpp"
@@ -653,114 +654,44 @@ private:
     double weight_;
 };
 
-class ReferenceRayOcclusionCost {
-public:
-    ReferenceRayOcclusionCost(vcr::Array* volume,
-                              const cv::Vec3d& target,
-                              double threshold,
-                              double weight,
-                              double step,
-                              double max_distance) :
-        volume_(volume),
-        target_(target),
-        threshold_(threshold),
-        weight_(weight),
-        step_(step > 0.0 ? step : 1.0),
-        max_distance_(max_distance)
-    {}
+struct VcrArrayVoxelAccessor {
+    vcr::Array* volume = nullptr;
+    vcr::reader_cuda::Reader* reader = nullptr;
 
-    bool operator()(const double* candidate, double* residual) const {
-        if (!volume_ || weight_ <= 0.0) {
-            residual[0] = 0.0;
-            return true;
+    explicit VcrArrayVoxelAccessor(vcr::Array* vol)
+        : volume(vol),
+          reader(vol ? vc::cuda::toolReaderOf(*vol) : nullptr) {}
+
+    bool valid() const noexcept {
+        return volume != nullptr;
+    }
+
+    bool sampleOctant(int ix, int iy, int iz, double out8[8]) const {
+        if (!volume) {
+            return false;
         }
-
-        const cv::Vec3d start{candidate[0], candidate[1], candidate[2]};
-        const double distance = cv::norm(target_ - start);
-        if (distance <= 1e-6) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        if (max_distance_ > 0.0 && distance > max_distance_) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        const int steps = std::max(1, static_cast<int>(std::ceil(distance / step_)));
-        const cv::Vec3d delta = (target_ - start) / static_cast<double>(steps + 1);
-
-        double max_value = std::numeric_limits<double>::lowest();
-        bool hit_threshold = false;
-        cv::Vec3d current = start;
-
-        const double start_value = sample(start);
-        int begin_step = 1;
-        if (std::isfinite(start_value) && start_value >= threshold_) {
-            bool exited_material = false;
-            for (; begin_step <= steps; ++begin_step) {
-                current += delta;
-                const double value = sample(current);
-                if (!std::isfinite(value)) {
-                    continue;
-                }
-                if (value < threshold_) {
-                    exited_material = true;
-                    ++begin_step;  // start checking one step beyond the exit.
-                    break;
+        double zyx[24];
+        int idx = 0;
+        for (int dz = 0; dz <= 1; ++dz) {
+            for (int dy = 0; dy <= 1; ++dy) {
+                for (int dx = 0; dx <= 1; ++dx) {
+                    zyx[idx * 3 + 0] = static_cast<double>(iz + dz);
+                    zyx[idx * 3 + 1] = static_cast<double>(iy + dy);
+                    zyx[idx * 3 + 2] = static_cast<double>(ix + dx);
+                    ++idx;
                 }
             }
-            if (!exited_material) {
-                residual[0] = 0.0;
-                return true;
-            }
-        } else {
-            current = start;
         }
-
-        for (int i = begin_step; i <= steps; ++i) {
-            current += delta;
-            const double value = sample(current);
-            if (!std::isfinite(value)) {
-                continue;
-            }
-
-            max_value = std::max(max_value, value);
-            if (value >= threshold_) {
-                hit_threshold = true;
-                break;
-            }
+        float vals[8] = {};
+        vc::cuda::sampleLinear(*volume, kVolumeType, reader, zyx, 8, vals);
+        for (int k = 0; k < 8; ++k) {
+            out8[k] = static_cast<double>(vals[k]);
         }
-
-        if (!hit_threshold) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        if (!std::isfinite(max_value) || max_value < 0.0) {
-            max_value = 0.0;
-        }
-
-        const double diff = std::max(0.0, threshold_ - max_value);
-        residual[0] = weight_ * diff;
         return true;
     }
-
-private:
-    double sample(const cv::Vec3d& xyz) const {
-        const double zyx[3] = {xyz[2], xyz[1], xyz[0]};
-        float value = 0.0f;
-        vc::cuda::sampleLinear(*volume_, kVolumeType, vc::cuda::toolReaderOf(*volume_), zyx, 1, &value);
-        return value;
-    }
-
-    vcr::Array* volume_;
-    cv::Vec3d target_;
-    double threshold_;
-    double weight_;
-    double step_;
-    double max_distance_;
 };
+
+using ReferenceRayOcclusionCost = vc::core::util::ReferenceRayOcclusionCost<VcrArrayVoxelAccessor>;
 
 struct TraceParameters {
     cv::Mat_<uint8_t> state;
@@ -1194,14 +1125,15 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
     const cv::Vec3d target{nearest[0], nearest[1], nearest[2]};
 
     {
-        auto* functor = new ReferenceRayOcclusionCost(trace_data.raw_volume,
-                                                      target,
-                                                      settings.reference_raycast.voxel_threshold,
-                                                      static_cast<double>(w),
-                                                      settings.reference_raycast.sample_step,
-                                                      settings.reference_raycast.max_distance);
+        auto* functor = new ReferenceRayOcclusionCost(
+            VcrArrayVoxelAccessor(trace_data.raw_volume),
+            std::array<double, 3>{target[0], target[1], target[2]},
+            settings.reference_raycast.voxel_threshold,
+            static_cast<double>(w),
+            settings.reference_raycast.sample_step,
+            settings.reference_raycast.max_distance);
 
-        auto* cost = new ceres::NumericDiffCostFunction<ReferenceRayOcclusionCost, ceres::CENTRAL, 1, 3>(functor);
+        auto* cost = new ceres::AutoDiffCostFunction<ReferenceRayOcclusionCost, 1, 3>(functor);
         problem.AddResidualBlock(cost, nullptr, &params.dpoints(p)[0]);
     }
 
