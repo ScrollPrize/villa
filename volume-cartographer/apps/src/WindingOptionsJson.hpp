@@ -31,7 +31,7 @@ inline vc::geometry::WindingFieldOptions windingFieldOptions(const nlohmann::jso
     return o;
 }
 
-// `stages` (4), `levels` (2), `cells` (4), `bend_change`, `twist`, `twist_free`, `tolerance`, `pull`, `bend`, `fold`,
+// `stages` (4), `levels` (2), `cells` (4), `bend_change`, `bend_change_cell`, `joint_cell`, `pocket_reach`, `twist`, `twist_free`, `tolerance`, `pull`, `bend`, `fold`,
 // `reach`, `shape`, `size_soft`, `size_firm`, `size_band` (WindingBandOptions); the first stage's band is left to the caller.
 inline vc::geometry::WindingBandOptions windingBandOptions(const nlohmann::json& band)
 {
@@ -45,6 +45,7 @@ inline vc::geometry::WindingBandOptions windingBandOptions(const nlohmann::json&
     o.jointCell = band.value("joint_cell", o.jointCell);
     o.pocketReach = band.value("pocket_reach", o.pocketReach);
     o.bendChange = band.value("bend_change", o.bendChange);
+    o.bendChangeCell = band.value("bend_change_cell", o.bendChangeCell);
     o.twist = band.value("twist", o.twist);
     o.twistFree = band.value("twist_free", o.twistFree);
     o.twistLesser = band.value("twist_lesser", o.twistLesser);

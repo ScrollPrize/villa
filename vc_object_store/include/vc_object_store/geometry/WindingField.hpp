@@ -158,7 +158,7 @@ struct WindingFieldOptions {
     int levels = 4;            // grid levels, each twice as coarse as the next
     int iterations = 400;      // conjugate gradient iterations per Newton step at most
     int rounds = 100;          // Newton steps per level at most; a level stops when converged
-    double settle = 1e-2;      // a level is solved when a Newton step can lower the energy by this much of what the first could
+    double settle = 2e-2;      // a level is solved when a Newton step can lower the energy by this much of what the first could
     double tolerance = 1e-2;   // relative preconditioned residual at which a Newton step's system counts as solved
     std::size_t workers = 32;
     int device = -1;           // CUDA device of the conjugate gradients; -1 solves on CPU threads

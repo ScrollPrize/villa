@@ -128,6 +128,9 @@ struct WindingBandOptions {
     double jointCell = 0;
     // A pocket of a stage's field fails the stage only within this many windings of the sheet (WindingFieldOptions::pocketReach).
     double pocketReach = .5;
+    // The change of the curvature (`bendChange`) only on the stages of a cell of at least `bendChangeCell`: the joined
+    // levels need it, a single level with the coarser field held around it solves in a few iterations without.
+    double bendChangeCell = 0;
     double bendChange = 3e-4, twist = .1, twistFree = 0, twistLesser = 0, tolerance = .1;
     double pull = .3, bend = 1, fold = 10, reach = 1;
     WindingSurfaceCells surface;

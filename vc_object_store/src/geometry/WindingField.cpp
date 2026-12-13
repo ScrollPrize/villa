@@ -603,7 +603,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 // around them: a solved node and its neighbours then have every node of their curvature stencils (the
                 // whole cells take one off the edge). As a distance the band is four cells wider on every level, so
                 // that every node has the coarser level's around it.
-                auto closest = nearPoints(grid, sheetPoints, options.bandCells > 0 ? (options.bandCells + 4) * cell : std::max(options.band, options.bandUnder) + 4 * cell, inner);
+                auto closest = nearPoints(grid, sheetPoints, options.bandCells > 0 ? (options.bandCells + (options.bendChange > 0 ? 4 : 2)) * cell : std::max(options.band, options.bandUnder) + 4 * cell, inner);
                 near = std::move(closest.nodes); away = std::move(closest.away); nearest = std::move(closest.nearest);
             }
             lap("near nodes");
@@ -750,120 +750,114 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
 
             // The rows, in parts of the samples, bounds and normals in turn: a row on the cell of p pulls its value
             // into [low, high]. Outside the band a sample has no nodes.
-            struct Rows { std::vector<int64_t> base; std::vector<double> coefficient, weight, low, high; Point direction{}; int64_t normalRows = 0; const char* outside = nullptr; };
+            // Twice over the items: counted per part, then written to their places (a part's rows gathered in vectors of
+            // its own and copied after cost several times the rows themselves, in allocations).
+            struct Rows { size_t rows = 0; Point direction{}; int64_t normalRows = 0; const char* outside = nullptr; };
             const size_t rowGrain = 4096, rowItems = samples + bounds + normals;
             std::vector<Rows> rowParts((rowItems + rowGrain - 1) / rowGrain);
-            objects::parallelFor(rowParts.size(), inner, [&](size_t part) {
-                Rows& rows = rowParts[part];
-                std::array<double,corners> w; std::array<std::array<double,corners>,3> d;
-                const auto cellOf = [&](const Point& p, int64_t& base) {
-                    std::array<double,3> f;
-                    if (!grid.locate(p, base, f)) return false;
-                    for (int c = 0; c < corners; ++c) if (in.at(base + offsets[c]) == in.nodes) return false;
-                    trilinear(f, w, d);
-                    return true;
-                };
-                const auto row = [&](int64_t base, const std::array<double,corners>& coefficient, double rowWeight, double rowLow, double rowHigh) {
-                    rows.base.push_back(base);
-                    rows.coefficient.insert(rows.coefficient.end(), coefficient.begin(), coefficient.end());
-                    rows.weight.push_back(rowWeight / options.spacing); rows.low.push_back(rowLow); rows.high.push_back(rowHigh);
-                };
-                for (size_t item = part * rowGrain; item < std::min(rowItems, (part + 1) * rowGrain); ++item) {
-                    int64_t base;
-                    if (item < samples + bounds) {
-                        const bool sample = item < samples; const size_t i = sample ? item : item - samples;
-                        if (!cellOf(pointAt(sample ? xyz : boundXyz, i), base)) {
-                            if (!banded) rows.outside = sample ? "a winding field sample touches the box boundary" : "a winding field bound touches the box boundary";
+            std::vector<size_t> rowFrom(rowParts.size() + 1, 0);
+            std::vector<int64_t> rowBase;
+            const auto rowsOf = [&](bool write) {
+                objects::parallelFor(rowParts.size(), inner, [&](size_t part) {
+                    Rows& rows = rowParts[part];
+                    size_t to = rowFrom[part];
+                    std::array<double,corners> w; std::array<std::array<double,corners>,3> d;
+                    const auto cellOf = [&](const Point& p, int64_t& base) {
+                        std::array<double,3> f;
+                        if (!grid.locate(p, base, f)) return false;
+                        for (int c = 0; c < corners; ++c) if (in.at(base + offsets[c]) == in.nodes) return false;
+                        if (write) trilinear(f, w, d);
+                        return true;
+                    };
+                    const auto row = [&](int64_t base, const std::array<double,corners>& coefficient, double rowWeight, double rowLow, double rowHigh) {
+                        if (!write) { ++rows.rows; return; }
+                        rowBase[to] = base;
+                        std::copy(coefficient.begin(), coefficient.end(), in.rowCoefficient.begin() + std::ptrdiff_t(to * corners));
+                        in.rowWeight[to] = rowWeight / options.spacing; in.rowLow[to] = rowLow; in.rowHigh[to] = rowHigh;
+                        ++to;
+                    };
+                    for (size_t item = part * rowGrain; item < std::min(rowItems, (part + 1) * rowGrain); ++item) {
+                        int64_t base;
+                        if (item < samples + bounds) {
+                            const bool sample = item < samples; const size_t i = sample ? item : item - samples;
+                            if (!cellOf(pointAt(sample ? xyz : boundXyz, i), base)) {
+                                if (!banded) rows.outside = sample ? "a winding field sample touches the box boundary" : "a winding field bound touches the box boundary";
+                                continue;
+                            }
+                            if (sample) row(base, w, weight[i], value[i], value[i]); else row(base, w, boundWeight[i], boundLow[i], boundHigh[i]);
                             continue;
                         }
-                        if (sample) row(base, w, weight[i], value[i], value[i]); else row(base, w, boundWeight[i], boundLow[i], boundHigh[i]);
-                        continue;
+                        // The normals: the gradient has no component along the two tangents of the sheet there.
+                        // Their mean is the one direction of the coarsest level.
+                        const size_t i = item - samples - bounds;
+                        if (!cellOf(pointAt(normalXyz, i), base)) continue;
+                        Point direction = pointAt(normal, i);
+                        if (!normalize(direction)) { rows.outside = "a winding field normal is zero or not finite"; continue; }
+                        if (!write) { for (size_t a = 0; a < 3; ++a) rows.direction[a] += normalWeight[i] * direction[a]; ++rows.normalRows; }
+                        if (!(options.normalWeight > 0)) continue;
+                        Point t1 = cross(direction, std::abs(direction[0]) < .7 ? Point{1, 0, 0} : Point{0, 1, 0});
+                        normalize(t1);
+                        for (const auto& t : {t1, cross(direction, t1)}) {
+                            std::array<double,corners> coefficient{};
+                            if (write) for (int c = 0; c < corners; ++c) coefficient[c] = (t[0]*d[0][c] + t[1]*d[1][c] + t[2]*d[2][c]) * options.spacing / cell;
+                            row(base, coefficient, options.normalWeight * normalWeight[i], 0., 0.);
+                        }
                     }
-                    // The normals: the gradient has no component along the two tangents of the sheet there.
-                    // Their mean is the one direction of the coarsest level.
-                    const size_t i = item - samples - bounds;
-                    if (!cellOf(pointAt(normalXyz, i), base)) continue;
-                    Point direction = pointAt(normal, i);
-                    if (!normalize(direction)) { rows.outside = "a winding field normal is zero or not finite"; continue; }
-                    for (size_t a = 0; a < 3; ++a) rows.direction[a] += normalWeight[i] * direction[a];
-                    ++rows.normalRows;
-                    if (!(options.normalWeight > 0)) continue;
-                    Point t1 = cross(direction, std::abs(direction[0]) < .7 ? Point{1, 0, 0} : Point{0, 1, 0});
-                    normalize(t1);
-                    for (const auto& t : {t1, cross(direction, t1)}) {
-                        std::array<double,corners> coefficient;
-                        for (int c = 0; c < corners; ++c) coefficient[c] = (t[0]*d[0][c] + t[1]*d[1][c] + t[2]*d[2][c]) * options.spacing / cell;
-                        row(base, coefficient, options.normalWeight * normalWeight[i], 0., 0.);
-                    }
-                }
-            });
+                });
+            };
+            rowsOf(false);
             report.valueRows = int64_t(samples);
-            std::vector<size_t> rowFrom(rowParts.size() + 1, 0);
             for (size_t part = 0; part < rowParts.size(); ++part) {
                 const Rows& rows = rowParts[part];
                 if (rows.outside) throw std::invalid_argument(rows.outside);
                 for (size_t a = 0; a < 3; ++a) in.direction[a] += rows.direction[a];
                 report.normalRows += rows.normalRows;
-                rowFrom[part + 1] = rowFrom[part] + rows.base.size();
+                rowFrom[part + 1] = rowFrom[part] + rows.rows;
             }
-            std::vector<int64_t> rowBase(rowFrom.back());
+            rowBase.resize(rowFrom.back());
             in.rowCoefficient.resize(rowBase.size() * corners); in.rowWeight.resize(rowBase.size()); in.rowLow.resize(rowBase.size()); in.rowHigh.resize(rowBase.size());
-            objects::parallelFor(rowParts.size(), inner, [&](size_t part) {
-                const Rows& rows = rowParts[part]; const size_t to = rowFrom[part];
-                std::copy(rows.base.begin(), rows.base.end(), rowBase.begin() + to);
-                std::copy(rows.coefficient.begin(), rows.coefficient.end(), in.rowCoefficient.begin() + to * corners);
-                std::copy(rows.weight.begin(), rows.weight.end(), in.rowWeight.begin() + to);
-                std::copy(rows.low.begin(), rows.low.end(), in.rowLow.begin() + to);
-                std::copy(rows.high.begin(), rows.high.end(), in.rowHigh.begin() + to);
-            });
+            rowsOf(true);
             // (Only a level without a start sheet or a field before starts from it.)
             Point mean{in.direction[0], in.direction[1], in.direction[2]};
             if (normalize(mean)) in.direction = mean;
             else if (!options.start && !options.before) throw std::invalid_argument("the winding field normals have no common direction");
             lap("rows");
-            // The rows by cell, and the cells transposed: grouped by node so that every node is written by one thread.
-            // Within a cell the rows with one wanted value first. Ordered by the cell's first node, by counting.
+            // The rows by cell, the cells by their first node, and the cells transposed: grouped by node so that every
+            // node is written by one thread. Both groupings by counting, the listed ones at once: `listed` things
+            // grouped by their node, each group put in order after; `ends` is then where every node's group ends.
             const auto ranged = [&](winding_field::Index r) { return in.rowLow[r] != in.rowHigh[r]; };
-            // `listed` in the order of their keys (all below in.nodes), those of one key in the order they are listed in.
-            std::vector<winding_field::Index> counts;
-            const auto byKey = [&](const std::vector<winding_field::Index>& listed, const auto& key) {
-                counts.assign(size_t(in.nodes) + 1, 0);
-                for (const auto e : listed) ++counts[size_t(key(e)) + 1];
-                for (size_t n = 0; n < size_t(in.nodes); ++n) counts[n + 1] += counts[n];
-                std::vector<winding_field::Index> out(listed.size());
-                for (const auto e : listed) out[size_t(counts[size_t(key(e))]++)] = e;
+            std::vector<winding_field::Index> ends;
+            const auto byNode = [&](size_t listed, const auto& node) {
+                ends.assign(size_t(in.nodes) + 1, 0);
+                each(listed, [&](size_t e, size_t) { __atomic_fetch_add(&ends[size_t(node(e)) + 1], 1, __ATOMIC_RELAXED); });
+                for (size_t n = 0; n < size_t(in.nodes); ++n) ends[n + 1] += ends[n];
+                std::vector<winding_field::Index> out(listed);
+                each(listed, [&](size_t e, size_t) { out[size_t(__atomic_fetch_add(&ends[size_t(node(e))], 1, __ATOMIC_RELAXED))] = winding_field::Index(e); });
                 return out;
             };
-            std::vector<winding_field::Index> rowNode(rowBase.size()), order;
-            objects::parallelFor(rowParts.size(), inner, [&](size_t part) { for (size_t r = rowFrom[part]; r < rowFrom[part + 1]; ++r) rowNode[r] = in.at(rowBase[r]); });
-            order.reserve(rowBase.size());
-            for (const bool late : {false, true}) for (size_t r = 0; r < rowBase.size(); ++r) if (ranged(winding_field::Index(r)) == late) order.push_back(winding_field::Index(r));
-            order = byKey(order, [&](winding_field::Index r) { return rowNode[size_t(r)]; });
-            in.rowCell.resize(rowBase.size());
-            for (size_t at = 0; at < order.size(); ++at) if (!at || rowNode[size_t(order[at])] != rowNode[size_t(order[at - 1])]) in.cellStart.push_back(winding_field::Index(at));
+            std::vector<winding_field::Index> rowNode(rowBase.size());
+            each(rowBase.size(), [&](size_t r, size_t) { rowNode[r] = in.at(rowBase[r]); });
+            in.cellRow = byNode(rowBase.size(), [&](size_t r) { return rowNode[r]; });
+            for (size_t n = 0, from = 0; n < size_t(in.nodes); from = size_t(ends[n++])) if (size_t(ends[n]) > from) in.cellStart.push_back(winding_field::Index(from));
             const size_t cells = in.cellStart.size();
-            in.cellStart.push_back(winding_field::Index(order.size()));
-            in.cellSplit.resize(cells); in.cellNode.resize(cells * corners);
+            in.cellStart.push_back(winding_field::Index(rowBase.size()));
+            in.rowCell.resize(rowBase.size()); in.cellSplit.resize(cells); in.cellNode.resize(cells * corners);
             each(cells, [&](size_t e, size_t) {
-                const int64_t base = rowBase[size_t(order[size_t(in.cellStart[e])])];
+                // Within a cell the rows with one wanted value first.
+                std::sort(in.cellRow.begin() + in.cellStart[e], in.cellRow.begin() + in.cellStart[e + 1], [&](auto a, auto b) { return ranged(a) != ranged(b) ? ranged(b) : a < b; });
+                const int64_t base = rowBase[size_t(in.cellRow[size_t(in.cellStart[e])])];
                 for (int c = 0; c < corners; ++c) in.cellNode[e * corners + size_t(c)] = in.at(base + offsets[c]);
                 in.cellSplit[e] = in.cellStart[e];
                 for (auto at = in.cellStart[e]; at < in.cellStart[e + 1]; ++at) {
-                    in.rowCell[size_t(order[size_t(at)])] = winding_field::Index(e);
-                    if (!ranged(order[size_t(at)])) in.cellSplit[e] = at + 1;
+                    in.rowCell[size_t(in.cellRow[size_t(at)])] = winding_field::Index(e);
+                    if (!ranged(in.cellRow[size_t(at)])) in.cellSplit[e] = at + 1;
                 }
             });
-            in.cellRow = std::move(order);
-            std::vector<winding_field::Index> slots(in.cellNode.size());
-            std::iota(slots.begin(), slots.end(), winding_field::Index(0));
-            slots = byKey(slots, [&](winding_field::Index slot) { return in.cellNode[size_t(slot)]; });
-            for (const auto slot : slots) {
-                if (in.touchedNode.empty() || in.touchedNode.back() != in.cellNode[slot]) {
-                    in.touchedNode.push_back(in.cellNode[slot]); in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
-                }
-                in.entrySlot.push_back(slot);
-            }
+            in.entrySlot = byNode(in.cellNode.size(), [&](size_t slot) { return in.cellNode[slot]; });
+            for (size_t n = 0, from = 0; n < size_t(in.nodes); from = size_t(ends[n++]))
+                if (size_t(ends[n]) > from) { in.touchedNode.push_back(winding_field::Index(n)); in.touchedStart.push_back(winding_field::Index(from)); }
             in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
+            each(in.touchedNode.size(), [&](size_t t, size_t) { std::sort(in.entrySlot.begin() + in.touchedStart[t], in.entrySlot.begin() + in.touchedStart[t + 1]); });
             lap("rows by cell");
             if (!depth) {
                 field.origin = grid.origin; field.cell = cell; field.shape = grid.shape;

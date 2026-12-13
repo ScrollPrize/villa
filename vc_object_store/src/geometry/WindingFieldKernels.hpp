@@ -1290,6 +1290,19 @@ struct RimTakes {
     const double* own; const double* in; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (own[n] == 0) out[n] = in[n]; }
 };
+// A node with its own value whose guide's neighbour is a rim node: the rim node goes with the coarser level's step
+// whatever share of its step the node takes, so no share holds that pair apart, and the steps of the two levels differ
+// by more than the room between them (the systems are solved to a tenth). Its step is held to the rim node's, so that
+// the pair closes by no more than half its room.
+struct RimHeld {
+    Guard guard; const double* own; const double* x; double* step;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        if (own[n] == 0) return;
+        const Index above = higher(guard, n), below = lower(guard, n);
+        if (above >= 0 && own[above] == 0) step[n] = fmin(step[n], step[above] + .5 * fmax(x[above] - x[n] - guard.margin[n], 0.));
+        if (below >= 0 && own[below] == 0) step[n] = fmax(step[n], step[below] - .5 * fmax(x[n] - x[below] - guard.margin[n], 0.));
+    }
+};
 // The change of a node's barrier terms (without the weight) after `length` steps.
 struct BarrierChange {
     Guard guard; const double* x; const double* step; double length, reach;
@@ -1864,6 +1877,7 @@ template<class B> struct Joined {
     // limits (`start`), or those spread (SpreadScale).
     std::function<void(const double*, double*, double*, double*, bool)> shares;
     std::function<double(const double*, double)> change;     // what the barrier and the double bending change over a length of it
+    std::function<void(double*)> hold;                       // the step of a node beside a rim node held to that node's (RimHeld)
 };
 
 // The levels [first, end) of `inputs` (coarsest first), on top of the `ladder` of the levels before
@@ -1933,6 +1947,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         };
         double reference = 0;
         double tolerance = options.tolerance;  // tenfold tighter after a step that lowers nothing, which is then solved again
+        int stuck = 0;  // steps in a row without length
         for (; joint.rounds < options.rounds; ++joint.rounds) {
             for (size_t l = 0; l < count; ++l) { rims(l); joined[l]->prepare(); }
             for (size_t l = count; l-- > 1;) {
@@ -2034,6 +2049,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             double descent = dot(G, U);
             if (descent > 0) { for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Copy{U[l], D[l]})); spread(D, STEP); }
             else { descent = whole; shortened = unknowns; }
+            for (size_t l = 1; l < count; ++l) joined[l]->hold(STEP[l]);
             double push = 0, curvature = 0, nearest = 1e300;
             std::string limits;
             for (size_t l = 0; l < count; ++l) {
@@ -2058,6 +2074,17 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 continue;
             }
             tolerance = options.tolerance;
+            // A fine node at its limit to a rim node leaves the steps no length: the rim node goes with the coarser
+            // level's step whatever share of its own the node takes, each step takes most of the room that is left and
+            // the node's margin is then set anew within it, so the room and the steps' length go to nothing step by
+            // step. After three steps of under a hundredth the levels stay as they are: solved when no more than a
+            // twentieth of the first step's descent is left, failed otherwise.
+            stuck = length < 1e-2 ? stuck + 1 : 0;
+            if (stuck == 3) {
+                joint.converged = joint.left <= .05;
+                if (options.progress) options.progress("winding field: the joint levels' steps have no length left (a node at its limit), ended after Newton step " + std::to_string(joint.rounds + 1) + " with " + std::to_string(joint.left) + " of the first left to lower");
+                break;
+            }
             for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Combine{X[l], length, STEP[l], X[l]}));
             for (size_t l = 0; l < count; ++l) rims(l);
             const bool settled = whole <= options.settle * reference;
@@ -2404,6 +2431,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                     if (same) break;
                 }
             };
+            mine.hold = [&](double* along) { backend.each(walled, around(RimHeld{guard, own.data(), x.data(), along})); };
             mine.change = [&](const double* along, double length) {
                 return weight * backend.sum(walled, around(BarrierChange{guard, x.data(), along, length, options.reach})) +
                        (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), along, length, rung.bend.twisted, options.twistFree * edge * edge * edge * edge, options.twistLesser * options.twistLesser * edge * edge * edge * edge})) : 0.);

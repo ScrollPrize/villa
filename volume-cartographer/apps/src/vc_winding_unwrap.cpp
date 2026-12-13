@@ -69,6 +69,9 @@
 #include <iostream>
 #include <numeric>
 #include <unordered_map>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -516,7 +519,23 @@ int run(const Json& cfg)
         }
         const int64_t coarseRows = start.rows;
         // The samples: the points of the windings around the section's sheet, at the phases it spans.
-        const double low = coilAt(from), high = coilAt(to), centre = .5 * (low + high), half = .5 * (high - low) + margin / turnArc(centre);
+        // Over the phases of its start surface, not of its columns' turns alone: the columns are evened in arc length,
+        // (and the solved part has moved along the sheet), so a column's phase varies with the row, by more than the
+        // margin where the radius does. With the columns' turns alone, rows ran out of samples before the section's end.
+        double low = coilAt(from), high = coilAt(to);
+        {
+            const double middle = .5 * (low + high), middlePhase = middle - std::floor(middle);
+            double least = low - middle, most = high - middle;
+            for (std::size_t i = 0; i < start.valid.size(); ++i) {
+                Point q;
+                if (!start.valid[i] || !map.canonical(pointOf(start.xyz, i), q)) continue;
+                double d = map.phase(q) - middlePhase;
+                d -= std::round(d);
+                least = std::min(least, d); most = std::max(most, d);
+            }
+            low = middle + least; high = middle + most;
+        }
+        const double centre = .5 * (low + high), half = .5 * (high - low) + margin / turnArc(centre);
         if (!mapFits(low, high)) {
             tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " (turns " + std::to_string(low) + "-" +
                  std::to_string(high) + "): the map is off by more than " + std::to_string(mapLimit) + " windings there: left unplaced");
@@ -528,42 +547,62 @@ int run(const Json& cfg)
         // Over the heights of its start surface.
         double zLow = HUGE_VAL, zHigh = -HUGE_VAL;
         for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) { zLow = std::min(zLow, start.xyz[3 * i + 2]); zHigh = std::max(zHigh, start.xyz[3 * i + 2]); }
+        // The parts of the points in turn, each part's picks put after one another in order (the cache has millions
+        // of points in a section's turns).
+        struct Picked {
+            std::vector<double> xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight, boundFiber;
+            std::vector<std::size_t> hSource, vSource;
+            Point low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
+        };
+        const double centrePhase = centre - std::floor(centre);
+        const std::size_t grain = 65536;
+        std::vector<Picked> picked((std::size_t(last - first) + grain - 1) / grain);
+        vc::objects::parallelFor(picked.size(), workers, [&](std::size_t part) {
+            Picked& my = picked[part];
+            const auto widen = [&](const Point& p) { for (int a = 0; a < 3; ++a) { my.low[a] = std::min(my.low[a], p[a]); my.high[a] = std::max(my.high[a], p[a]); } };
+            for (auto k = first + part * grain; k < std::min<decltype(first)>(last, first + (part + 1) * grain); ++k) {
+                const auto i = byCoil[k];
+                double d = points.phase[i] - centrePhase;
+                d -= std::round(d);
+                if (std::abs(d) > half) continue;
+                const double label = std::round(coil[i] - (centre + d));
+                const Point at = points.at(i);
+                if (points.traced[i][2] < zLow - margin || points.traced[i][2] > zHigh + margin) continue;
+                const double w = interval * weight[i];
+                if (!points.vertical[i]) {
+                    if (std::abs(label) > windings) continue;
+                    my.xyz.insert(my.xyz.end(), at.begin(), at.end()); my.value.push_back(label); my.sampleWeight.push_back(w); my.hSource.push_back(i);
+                    widen(at);
+                    continue;
+                }
+                // A V point lies between its layer and the next.
+                if (std::abs(label + .5) > windings) continue;
+                const Point& traced = points.traced[i];
+                my.boundXyz.insert(my.boundXyz.end(), traced.begin(), traced.end()); my.boundLow.push_back(label); my.boundHigh.push_back(label + 1); my.boundWeight.push_back(vWeight * w); my.boundFiber.push_back(double(points.fiber[i]));
+                my.vSource.push_back(i);
+                widen(traced);
+                if (!points.lifted[i]) continue;
+                if (vClearance > 0) {
+                    const Point near{traced[0] + vClearance * (at[0] - traced[0]), traced[1] + vClearance * (at[1] - traced[1]), traced[2] + vClearance * (at[2] - traced[2])};
+                    my.boundXyz.insert(my.boundXyz.end(), near.begin(), near.end()); my.boundLow.push_back(label); my.boundHigh.push_back(label + 1); my.boundWeight.push_back(vWeight * w); my.boundFiber.push_back(double(points.fiber[i]));
+                } else if (vOffsetWeight > 0) {
+                    my.xyz.insert(my.xyz.end(), at.begin(), at.end()); my.value.push_back(label); my.sampleWeight.push_back(vOffsetWeight * w);
+                    widen(at);
+                }
+            }
+        });
         std::vector<double> xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight;
         std::vector<double> boundFiber;  // per V bound: its fiber
         std::vector<std::size_t> hSource, vSource;  // the cache points of the H samples and of the traced V bounds (obj)
         Point boxLow{1e300, 1e300, 1e300}, boxHigh{-1e300, -1e300, -1e300};
-        const auto widen = [&](const Point& p) { for (int a = 0; a < 3; ++a) { boxLow[a] = std::min(boxLow[a], p[a]); boxHigh[a] = std::max(boxHigh[a], p[a]); } };
-        const double centrePhase = centre - std::floor(centre);
-        for (auto k = first; k < last; ++k) {
-            const auto i = byCoil[k];
-            double d = points.phase[i] - centrePhase;
-            d -= std::round(d);
-            if (std::abs(d) > half) continue;
-            const double label = std::round(coil[i] - (centre + d));
-            const Point at = points.at(i);
-            if (points.traced[i][2] < zLow - margin || points.traced[i][2] > zHigh + margin) continue;
-            const double w = interval * weight[i];
-            if (!points.vertical[i]) {
-                if (std::abs(label) > windings) continue;
-                xyz.insert(xyz.end(), at.begin(), at.end()); value.push_back(label); sampleWeight.push_back(w); hSource.push_back(i);
-                widen(at);
-                continue;
-            }
-            // A V point lies between its layer and the next.
-            if (std::abs(label + .5) > windings) continue;
-            const Point& traced = points.traced[i];
-            boundXyz.insert(boundXyz.end(), traced.begin(), traced.end()); boundLow.push_back(label); boundHigh.push_back(label + 1); boundWeight.push_back(vWeight * w); boundFiber.push_back(double(points.fiber[i]));
-            vSource.push_back(i);
-            widen(traced);
-            if (!points.lifted[i]) continue;
-            if (vClearance > 0) {
-                const Point near{traced[0] + vClearance * (at[0] - traced[0]), traced[1] + vClearance * (at[1] - traced[1]), traced[2] + vClearance * (at[2] - traced[2])};
-                boundXyz.insert(boundXyz.end(), near.begin(), near.end()); boundLow.push_back(label); boundHigh.push_back(label + 1); boundWeight.push_back(vWeight * w); boundFiber.push_back(double(points.fiber[i]));
-            } else if (vOffsetWeight > 0) {
-                xyz.insert(xyz.end(), at.begin(), at.end()); value.push_back(label); sampleWeight.push_back(vOffsetWeight * w);
-                widen(at);
-            }
+        for (const Picked& my : picked) {
+            const auto add = [](auto& to, const auto& from) { to.insert(to.end(), from.begin(), from.end()); };
+            add(xyz, my.xyz); add(value, my.value); add(sampleWeight, my.sampleWeight); add(boundXyz, my.boundXyz); add(boundLow, my.boundLow); add(boundHigh, my.boundHigh);
+            add(boundWeight, my.boundWeight); add(boundFiber, my.boundFiber); add(hSource, my.hSource); add(vSource, my.vSource);
+            for (int a = 0; a < 3; ++a) { boxLow[a] = std::min(boxLow[a], my.low[a]); boxHigh[a] = std::max(boxHigh[a], my.high[a]); }
         }
+        picked = {};
+        const auto widen = [&](const Point& p) { for (int a = 0; a < 3; ++a) { boxLow[a] = std::min(boxLow[a], p[a]); boxHigh[a] = std::max(boxHigh[a], p[a]); } };
         // A section without the samples of a field (inside the data's innermost winding, beyond its height) stays unplaced.
         const int64_t least = sectionCfg.value("least_samples", int64_t{1000});
         if (int64_t(value.size()) < least) {
@@ -612,7 +651,6 @@ int run(const Json& cfg)
                 initial.blocks[a] = (initial.shape[a] + 7) / 8;
             }
             initial.cell = cell;
-            const int64_t places = initial.shape[0] * initial.shape[1] * initial.shape[2];
             // Only the blocks (8 places a side) the first stage's band reaches: within its cells and six more of a start
             // point, and the start points' spacing.
             const double near = (band.cells + 6) * coarseStep + coarseStep;
@@ -626,27 +664,36 @@ int run(const Json& cfg)
                 for (int64_t bk = lo[2]; bk <= hi[2]; ++bk) for (int64_t bj = lo[1]; bj <= hi[1]; ++bj) for (int64_t bi = lo[0]; bi <= hi[0]; ++bi)
                     wanted[std::size_t((bk * initial.blocks[1] + bj) * initial.blocks[0] + bi)] = 1;
             }
-            std::vector<double> at(std::size_t(places), NAN);
-            vc::objects::parallelFor(std::size_t(places), workers, [&](std::size_t m) {
-                const int64_t i = int64_t(m) % initial.shape[0], j = int64_t(m) / initial.shape[0] % initial.shape[1], k = int64_t(m) / (initial.shape[0] * initial.shape[1]);
-                if (!wanted[std::size_t(((k >> 3) * initial.blocks[1] + (j >> 3)) * initial.blocks[0] + (i >> 3))]) return;
-                const Point x{initial.origin[0] + double(i) * cell, initial.origin[1] + double(j) * cell, initial.origin[2] + double(k) * cell};
-                Point q;
-                if (!map.canonical(x, q) || map.hollow(x, q)) return;
-                double d = map.phase(q) - centrePhase;
-                d -= std::round(d);
-                // Not around to the far side, where d jumps by a turn (and past the centre).
-                if (std::abs(d) > std::min(.45, half + .15)) return;
-                at[m] = map.coil(q) - (centre + d);
+            // Block by block (most of the box's places are in no wanted block): its 512 values, not a number where it has no node.
+            std::vector<std::size_t> blocks;
+            for (std::size_t b = 0; b < wanted.size(); ++b) if (wanted[b]) blocks.push_back(b);
+            std::vector<double> at(blocks.size() * 512, NAN);
+            vc::objects::parallelFor(blocks.size(), workers, [&](std::size_t n) {
+                const int64_t b = int64_t(blocks[n]), bi = b % initial.blocks[0], bj = b / initial.blocks[0] % initial.blocks[1], bk = b / (initial.blocks[0] * initial.blocks[1]);
+                for (int local = 0; local < 512; ++local) {
+                    const int64_t i = 8 * bi + (local & 7), j = 8 * bj + (local >> 3 & 7), k = 8 * bk + (local >> 6);
+                    if (i >= initial.shape[0] || j >= initial.shape[1] || k >= initial.shape[2]) continue;
+                    const Point x{initial.origin[0] + double(i) * cell, initial.origin[1] + double(j) * cell, initial.origin[2] + double(k) * cell};
+                    Point q;
+                    if (!map.canonical(x, q) || map.hollow(x, q)) continue;
+                    double d = map.phase(q) - centrePhase;
+                    d -= std::round(d);
+                    // Not around to the far side, where d jumps by a turn (and past the centre).
+                    if (std::abs(d) > std::min(.45, half + .15)) continue;
+                    at[n * 512 + std::size_t(local)] = map.coil(q) - (centre + d);
+                }
             });
             initial.block.assign(std::size_t(initial.blocks[0] * initial.blocks[1] * initial.blocks[2]), -1);
-            for (int64_t m = 0; m < places; ++m) {
-                if (std::isnan(at[std::size_t(m)])) continue;
-                const int64_t i = m % initial.shape[0], j = m / initial.shape[0] % initial.shape[1], k = m / (initial.shape[0] * initial.shape[1]);
-                auto& b = initial.block[std::size_t(((k >> 3) * initial.blocks[1] + (j >> 3)) * initial.blocks[0] + (i >> 3))];
-                if (b < 0) { b = int32_t(initial.slot.size() / 512); initial.slot.resize(initial.slot.size() + 512, -1); }
-                initial.slot[std::size_t(b) * 512 + std::size_t((k & 7) << 6 | (j & 7) << 3 | (i & 7))] = int32_t(initial.values.size());
-                initial.values.push_back(at[std::size_t(m)]);
+            for (std::size_t n = 0; n < blocks.size(); ++n) {
+                const double* values = at.data() + n * 512;
+                if (std::all_of(values, values + 512, [](double v) { return std::isnan(v); })) continue;
+                initial.block[blocks[n]] = int32_t(initial.slot.size() / 512);
+                initial.slot.resize(initial.slot.size() + 512, -1);
+                for (int local = 0; local < 512; ++local) {
+                    if (std::isnan(values[local])) continue;
+                    initial.slot[initial.slot.size() - 512 + std::size_t(local)] = int32_t(initial.values.size());
+                    initial.values.push_back(values[local]);
+                }
             }
             for (auto& slot : initial.slot) if (slot < 0) slot = int32_t(initial.values.size());
             initial.values.push_back(0.);
@@ -693,7 +740,9 @@ int run(const Json& cfg)
         // The last stage fitted: kept (refined to the step) if a finer one fails.
         WindingSurface lastFit;
         double lastCell = 0, lastStep = 0;
+        double readoutSeconds = 0;  // the stages' readouts below, not part of the solve
         hooks.fitted = [&](const vc::geometry::WindingBandStage& info) {
+            const auto readoutStarted = Clock::now();
             onSheet = *info.onSheet;
             // Placed where the field reaches (beyond the data it has no nodes).
             const std::vector<double> sheetOff = fieldAt(info);
@@ -813,6 +862,7 @@ int run(const Json& cfg)
                  std::to_string(info.fitSeconds) + " s (" + std::to_string(stages.back()["rounds"].get<int>()) + " field rounds, " + (stages.back()["converged"].get<bool>() ? "converged" : "NOT converged") +
                  "); surface: " + std::to_string(100. * stages.back()["on_sheet"].get<double>()) + " % within half a step of the sheet, " + std::to_string(100. * stages.back()["in_field"].get<double>()) +
                  " % in the field, median |field| there " + std::to_string(sheetMedian) + " voxels; H samples: " + std::to_string(100. * reached) + " % in the field, median |field - winding| " + std::to_string(offMedian) + ", " + std::to_string(100. * offWithin) + " % within half a winding");
+            readoutSeconds += seconds(readoutStarted);
             if (cfg.value("stop_cell", 0.) == info.cell) throw std::runtime_error("stopped after this stage (stop_cell)");
         };
         // Its unplaced points filled smoothly (the solve's own closing and continuing would extrapolate them point by
@@ -823,6 +873,7 @@ int run(const Json& cfg)
         // unplaced.
         WindingSurface surface;
         std::string failure;
+        const double preparedSeconds = seconds(sectionStarted);
         try {
             surface = vc::geometry::solveWindingBand(xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight, {}, {}, {}, boxLow, boxHigh,
                                                      start, nullptr, &initial, step, fieldOptions, band, hooks);
@@ -839,6 +890,7 @@ int run(const Json& cfg)
             onSheet.assign(surface.valid.size(), 0);
             tell("section " + std::to_string(section) + ": a finer stage failed, the " + std::to_string(int64_t(lastCell)) + "-voxel stage's fit kept: " + failure);
         }
+        const double solvedSeconds = seconds(sectionStarted);
         // Back into the whole: from the end of the held part on.
         if (onSheet.size() != surface.valid.size() || surface.rows != (coarseRows - 1) * factor + 1 || surface.columns != to - from + 1) throw std::runtime_error("the section's surface is not of its rows and columns");
         for (int64_t r = 0; r < surface.rows; ++r) for (int64_t j = fixedColumns; j < surface.columns; ++j) {
@@ -864,12 +916,14 @@ int run(const Json& cfg)
                  {"samples", value.size()}, {"bounds", boundLow.size()}, {"box", {boxLow, boxHigh}}, {"stages", stages},
                  {"edges_p1_median_p99_max", edgeStats(placed)}, {"seam_edges_p1_median_p99_max", fixedColumns ? edgeStats(seamPart) : Json(nullptr)},
                  {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / double(onSheet.size())},
-                 {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(inField.size())}, {"seconds", seconds(sectionStarted)}};
+                 {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(inField.size())}, {"seconds", seconds(sectionStarted)},
+                 {"prepare_seconds", preparedSeconds}, {"solve_seconds", solvedSeconds - preparedSeconds}, {"readout_seconds", readoutSeconds}};
         sections.push_back(one);
         tell("section " + std::to_string(section) + " done: columns " + std::to_string(from) + "-" + std::to_string(to) + " of " + std::to_string(fine.columns) +
              " (turns " + std::to_string(low) + "-" + std::to_string(high) + "), " + std::to_string(100. * one["on_sheet"].get<double>()) + " % within half a step of the sheet, " +
              std::to_string(100. * one["in_field"].get<double>()) + " % in the field (placed), edges " +
-             one["edges_p1_median_p99_max"].dump() + ", seam edges " + one["seam_edges_p1_median_p99_max"].dump() + ", " + std::to_string(seconds(sectionStarted)) + " s");
+             one["edges_p1_median_p99_max"].dump() + ", seam edges " + one["seam_edges_p1_median_p99_max"].dump() + ", " + std::to_string(seconds(sectionStarted)) + " s (of them " +
+             std::to_string(preparedSeconds) + " before the solve, " + std::to_string(seconds(sectionStarted) - solvedSeconds) + " after it, " + std::to_string(readoutSeconds) + " for the stages' readouts)");
         report["sections"] = sections;
     }
     writeSurface(out / "surface", fine, step);
@@ -886,6 +940,14 @@ int run(const Json& cfg)
 int main(int argc, char** argv)
 {
     if (argc != 2) { std::cerr << "usage: vc_winding_unwrap <config.json>\n"; return 2; }
+#ifdef __GLIBC__
+    // Every stage allocates its large arrays anew (hundreds of megabytes per field level). By default each is mapped
+    // fresh and unmapped after, and filling it the first time takes its pages one fault at a time: several times
+    // the cost of what is then computed into it. Kept in the heap instead, freed memory is used again as it is.
+    mallopt(M_MMAP_MAX, 0);
+    mallopt(M_TRIM_THRESHOLD, std::numeric_limits<int>::max());
+    mallopt(M_TOP_PAD, 256 << 20);
+#endif
     try {
         std::ifstream in(argv[1]);
         if (!in) throw std::runtime_error(std::string("cannot read ") + argv[1]);

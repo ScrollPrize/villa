@@ -60,7 +60,8 @@ VC_WINDING_FIELD_FN void quadFacing(const Shifted& at, int64_t r, int64_t c, int
 // other, u = (1 - cos of the turn between them) / 2: next to none up to a right angle (0.13 there), without bound
 // where one quad lies folded on the other, and the same whatever the quads' size.
 // `energy`, if given, has point i's share added: of the quad it is the first corner of with the next of its row and column.
-VC_WINDING_FIELD_FN void foldSlope(int64_t rows, int64_t m, int64_t i, double fold, const Shifted& at, double g[3], double* energy)
+// `most`, if given, is raised to the largest u of the quads the slope is of.
+VC_WINDING_FIELD_FN void foldSlope(int64_t rows, int64_t m, int64_t i, double fold, const Shifted& at, double g[3], double* energy, double* most = nullptr)
 {
     const int64_t r0 = i / m, c0 = i % m;
     for (int64_t r = r0 - 1; r <= r0; ++r) for (int64_t c = c0 - 1; c <= c0; ++c) {
@@ -76,6 +77,7 @@ VC_WINDING_FIELD_FN void foldSlope(int64_t rows, int64_t m, int64_t i, double fo
             const double size2 = sqrt(n2[0]*n2[0] + n2[1]*n2[1] + n2[2]*n2[2]);
             if (!(size2 > 0)) continue;
             const double turn = (n[0]*n2[0] + n[1]*n2[1] + n[2]*n2[2]) / (size * size2), u = .5 * (1 - turn), left = 1 - u*u*u;
+            if (most && u > *most) *most = u;
             const bool own = energy && r == r0 && c == c0 && (side == 1 || side == 3);
             if (!(left > 1e-9)) { if (own) *energy = HUGE_VAL; continue; }
             if (own) *energy += -fold * log(left);
@@ -99,21 +101,22 @@ VC_WINDING_FIELD_FN void foldSlope(int64_t rows, int64_t m, int64_t i, double fo
 struct CellWeights { double shape, soft, firm, limit; };
 struct CellCost { double e, a, b, d, aa, ab, ad, bb, bd, dd; };
 VC_WINDING_FIELD_FN CellCost cellCost(double a, double b, double d, double area, CellWeights w) {
-    const double q = sqrt(area), q3 = q * area, q5 = q3 * area, sum = a + d;
+    // (Reciprocals once: a division costs many multiplications on the device, and every point's curvature takes 12 corners.)
+    const double q = sqrt(area), perArea = 1 / area, perQ = q * perArea, perQ3 = perQ * perArea, perQ5 = perQ3 * perArea, sum = a + d;
     CellCost c;
     const double k = 2 * w.shape;
-    c.e = k * (sum / q - 2);
-    c.a = k * (1 / q - .5 * sum * d / q3); c.d = k * (1 / q - .5 * sum * a / q3); c.b = k * sum * b / q3;
-    c.aa = k * (-d / q3 + .75 * sum * d * d / q5); c.dd = k * (-a / q3 + .75 * sum * a * a / q5); c.ad = k * (-sum / q3 + .75 * sum * a * d / q5);
-    c.ab = k * (b / q3 - 1.5 * sum * d * b / q5); c.bd = k * (b / q3 - 1.5 * sum * a * b / q5); c.bb = k * (sum / q3 + 3 * sum * b * b / q5);
+    c.e = k * (sum * perQ - 2);
+    c.a = k * (perQ - .5 * sum * d * perQ3); c.d = k * (perQ - .5 * sum * a * perQ3); c.b = k * sum * b * perQ3;
+    c.aa = k * (-d * perQ3 + .75 * sum * d * d * perQ5); c.dd = k * (-a * perQ3 + .75 * sum * a * a * perQ5); c.ad = k * (-sum * perQ3 + .75 * sum * a * d * perQ5);
+    c.ab = k * (b * perQ3 - 1.5 * sum * d * b * perQ5); c.bd = k * (b * perQ3 - 1.5 * sum * a * b * perQ5); c.bb = k * (sum * perQ3 + 3 * sum * b * b * perQ5);
     const double t = .5 * log(area), over = fabs(t) - w.limit, past = over > 0 ? over : 0.;
     const double first = 2 * w.soft * t + 2 * w.firm * (t > 0 ? past : -past), second = 2 * w.soft + (over > 0 ? 2 * w.firm : 0.);
-    const double ta = .5 * d / area, tb = -b / area, td = .5 * a / area, area2 = area * area;
+    const double ta = .5 * d * perArea, tb = -b * perArea, td = .5 * a * perArea, perArea2 = perArea * perArea;
     c.e += w.soft * t * t + w.firm * past * past;
     c.a += first * ta; c.b += first * tb; c.d += first * td;
-    c.aa += second * ta * ta - first * .5 * d * d / area2; c.ab += second * ta * tb + first * d * b / area2;
-    c.ad += second * ta * td + first * (.5 / area - .5 * a * d / area2); c.bb += second * tb * tb - first * (1 / area + 2 * b * b / area2);
-    c.bd += second * tb * td + first * a * b / area2; c.dd += second * td * td - first * .5 * a * a / area2;
+    c.aa += second * ta * ta - first * .5 * d * d * perArea2; c.ab += second * ta * tb + first * d * b * perArea2;
+    c.ad += second * ta * td + first * (.5 * perArea - .5 * a * d * perArea2); c.bb += second * tb * tb - first * (perArea + 2 * b * b * perArea2);
+    c.bd += second * tb * td + first * a * b * perArea2; c.dd += second * td * td - first * .5 * a * a * perArea2;
     return c;
 }
 // The cells' and the bending energy of point i of the points x, as its share of the whole, and the whole's slope by it.
@@ -199,6 +202,17 @@ struct Shortness {
     const double* v;
     VC_WINDING_FIELD_FN double operator()(int64_t i) const { return -(v[3*i]*v[3*i] + v[3*i + 1]*v[3*i + 1] + v[3*i + 2]*v[3*i + 2]); }
 };
+// The folding's slope at point i of x, and whether its curvature counts there: some quad it is of is turned against
+// the next by u of at least `least` (below, the folding's curvature is next to none beside the cells').
+struct FoldBase {
+    int64_t rows, m; double fold, least; const double* x; double* slope; double* counts;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        double g[3] = {0, 0, 0}, most = 0;
+        foldSlope(rows, m, i, fold, Shifted{x, nullptr, 0.}, g, nullptr, &most);
+        for (int e = 0; e < 3; ++e) slope[3*i + e] = g[e];
+        counts[i] = most >= least ? 1. : 0.;
+    }
+};
 // The energy's curvature times v at point i: the cells' and the bending part as ShapeSlope's slope
 // changes along v, the pulling part from the field's slope (its own curvature left out), and `damping` of v itself.
 struct Curved {
@@ -206,6 +220,8 @@ struct Curved {
     // The folding's nudge per point instead: a thousandth of a voxel for the point of its quads' stencil that goes
     // farthest along v.
     bool local = false;
+    // With FoldBase's slope and counts at x: the folding's curvature only where it counts, from the slope a nudge ahead.
+    const double* foldSlopes = nullptr; const double* foldCounts = nullptr;
     VC_WINDING_FIELD_FN void operator()(int64_t i) const {
         const int64_t r0 = i / m, c0 = i % m;
         double g[3] = {0, 0, 0};
@@ -252,7 +268,13 @@ struct Curved {
             }
             h = most > 0 ? 1e-3 / sqrt(most) : 0.;
         }
-        if (fold > 0 && h > 0) {
+        if (fold > 0 && h > 0 && foldSlopes) {
+            if (foldCounts[i] > 0) {
+                double ahead[3] = {0, 0, 0};
+                foldSlope(rows, m, i, fold, Shifted{x, v, h}, ahead, nullptr);
+                for (int e = 0; e < 3; ++e) g[e] += (ahead[e] - foldSlopes[3*i + e]) / h;
+            }
+        } else if (fold > 0 && h > 0) {
             double ahead[3] = {0, 0, 0}, behind[3] = {0, 0, 0};
             foldSlope(rows, m, i, fold, Shifted{x, v, h}, ahead, nullptr);
             foldSlope(rows, m, i, fold, Shifted{x, v, -h}, behind, nullptr);
@@ -293,6 +315,36 @@ struct Allowance {
         }
         share[i] = f;
     }
+};
+// How much of its move point i keeps: a quarter where the energy's shares of the points up to `reach` around it
+// rise together (`risen`: each point's share after the move less before it), all elsewhere;
+struct Spared {
+    int64_t rows, m, reach; const double* risen; double* keep;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const int64_t r0 = i / m, c0 = i % m;
+        double sum = 0;
+        for (int64_t r = r0 - reach; r <= r0 + reach; ++r) for (int64_t c = c0 - reach; c <= c0 + reach; ++c)
+            if (r >= 0 && c >= 0 && r < rows && c < m) sum += risen[r*m + c];
+        keep[i] = sum <= 0 ? 1. : .25;
+    }
+};
+// that faded: no more than `by` above the points beside it;
+struct Faded {
+    int64_t rows, m; double by; const double* in; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        const int64_t r = i / m, c = i % m;
+        double f = in[i];
+        if (c > 0) f = fmin(f, in[i - 1] + by);
+        if (c + 1 < m) f = fmin(f, in[i + 1] + by);
+        if (r > 0) f = fmin(f, in[i - m] + by);
+        if (r + 1 < rows) f = fmin(f, in[i + m] + by);
+        out[i] = f;
+    }
+};
+// and the move with it.
+struct Kept {
+    const double* keep; double* v;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { v[n] *= keep[n / 3]; }
 };
 // The move limited to the least allowance of the point and those beside it (so that the allowance changes gently).
 struct Allowed {
@@ -375,19 +427,6 @@ struct Precondition {
     }
 };
 
-// Point i's residual: how far the field there is off the level, in steps (0 where the field does not pull it).
-struct PullResidual {
-    Lattice lattice; Places places; const double* values; double level, near; const double* pulled; const double* x; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
-        double value, gradient[3];
-        out[i] = pulled[i] > 0 && sampleField(lattice, places, values, x + 3*i, value, gradient) ? (value - level) * near : 0.;
-    }
-};
-// |now - before|, or |now| without `before`.
-struct ResidualMove {
-    const double* now; const double* before;
-    VC_WINDING_FIELD_FN double operator()(int64_t i) const { return fabs(now[i] - (before ? before[i] : 0.)); }
-};
 // out = -(a + b)
 struct Negated {
     const double* a; const double* b; double* out;
@@ -448,6 +487,9 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
          trialShape = backend.template array<double>(numbers), trialPull = backend.template array<double>(numbers), trialRise = backend.template array<double>(numbers);
     auto shareShape = backend.template array<double>(count), sharePull = backend.template array<double>(count);
     auto allowance = backend.template array<double>(count), limited = backend.template array<double>(numbers);
+    // The folding's slope at the points and where its curvature counts (FoldBase): u of .005 is a turn of 8 degrees.
+    constexpr double foldLeast = .005;
+    auto foldSlopes = backend.template array<double>(numbers), foldCounts = backend.template array<double>(count);
     // The energy at x, its slope's two parts and the field's slope there.
     // The points the field pulls: those in it at the start and ever since. One that came into the field on the way, or
     // back into it, would bring its whole pull with it at once, a step up in the energy that no line search passes: a
@@ -499,6 +541,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     double now = energy(at.data(), slopeShape.data(), slopePull.data(), rise.data());
     if (!std::isfinite(now)) throw std::runtime_error("the winding surface to fit has a collapsed cell");
     // The global Newton step: all points, the multigrid preconditioner, one length.
+    auto shareWas = backend.template array<double>(count), risen = backend.template array<double>(count), keep = backend.template array<double>(count);
     const auto globalStep = [&] {
         backend.each(numbers, Combine{slopeShape.data(), 1., slopePull.data(), slope.data()});
         hold(slope.data());
@@ -506,19 +549,30 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
         backend.each(numbers, Fill{move.data(), 0.});
         backend.each(numbers, Combine{move.data(), -1., slope.data(), residual.data()});
         steepen();
+        if (fit.fold > 0) backend.each(count, FoldBase{fit.rows, fit.columns, fit.fold, foldLeast, at.data(), foldSlopes.data(), foldCounts.data()});
         backend.replay(preconditioned);
         backend.each(numbers, Copy{scaled.data(), along.data()});
         double sharp = inner(residual.data(), scaled.data());
         bool downhill = false;  // the step is the (preconditioned) slope alone: its length means nothing
         const double first = sharp;
-        for (int64_t iteration = 0; iteration < 200 && sharp > .1 * first && sharp > 0; ++iteration, ++outcome.iterations) {
+        for (int64_t iteration = 0; iteration < 200 && sharp > .25 * first && sharp > 0; ++iteration, ++outcome.iterations) {
             // The folding's curvature: from the slopes a thousandth of a voxel either way for the point that goes farthest.
             const double going = fit.fold > 0 ? longest(along.data()) : 0.;
-            backend.each(count, Curved{fit.rows, fit.columns, perStep, fit.bend, fit.fold, going > 0 ? 1e-3 / going : 0., cells, at.data(), rise.data(), along.data(), stiff, damping, curved.data()});
+            Curved curvature{fit.rows, fit.columns, perStep, fit.bend, fit.fold, going > 0 ? 1e-3 / going : 0., cells, at.data(), rise.data(), along.data(), stiff, damping, curved.data()};
+            curvature.foldSlopes = foldSlopes.data(); curvature.foldCounts = foldCounts.data();
+            backend.each(count, curvature);
             const double bowl = inner(along.data(), curved.data());
             // The energy does not curve up along this direction: the step so far (the first: down the slope).
             if (!(bowl > 0)) { if (!iteration) { backend.each(numbers, Copy{along.data(), move.data()}); downhill = true; } break; }
             backend.each(numbers, Advance{along.data(), curved.data(), sharp / bowl, move.data(), residual.data()});
+            // No point farther than a cell of the field: past that the step's system says little about the energy, and
+            // along a direction that hardly bends up a few points go any distance. The step before this iteration then
+            // (each iteration lowers what the system makes of the energy), or of the first what is within the cell.
+            if (const double reach = longest(move.data()); reach > lattice.cell) {
+                if (iteration) backend.each(numbers, Combine{move.data(), -sharp / bowl, along.data(), move.data()});
+                else backend.each(numbers, Combine{move.data(), lattice.cell / reach - 1, move.data(), move.data()});
+                break;
+            }
             backend.replay(preconditioned);
             const double next = inner(residual.data(), scaled.data());
             backend.each(numbers, Veer{scaled.data(), next / sharp, along.data()});
@@ -534,9 +588,9 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
             backend.each(count, Allowance{fit.rows, fit.columns, lattice.cell, .25 * fit.step, move.data(), allowance.data()});
             backend.each(numbers, Allowed{fit.rows, fit.columns, allowance.data(), move.data(), limited.data()});
         };
-        const auto search = [&](bool whole) {
+        const auto search = [&](bool whole, bool asIs = false) {
             Tried tried;
-            if (whole) backend.each(numbers, Copy{move.data(), limited.data()}); else each();
+            if (asIs) {} else if (whole) backend.each(numbers, Copy{move.data(), limited.data()}); else each();
             tried.reach = longest(limited.data());
             const double strain = whole ? std::sqrt(-backend.least(count, Strain{fit.rows, fit.columns, limited.data()})) : 0.;
             // The limited step is within the limits point by point already: scaled as a whole it would be held back by
@@ -553,8 +607,32 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
         };
         Tried taken = search(false);
         outcome.limited += backend.sum(count, HeldBack{allowance.data()}) / double(count);
-        bool attempt1 = false;
+        bool attempt1 = false, spared = false;
+        // Not taken whole: a few places where the step goes wrong hold back all others. A line search place by place
+        // then: where the energy's shares rise around a point the step is quartered, faded out over 16 points around
+        // (a step cut off sharply tears the cells at the cut), until the energy falls, 6 times at most.
         if (!taken.stepped || taken.halvings) {
+            each();
+            energy(at.data(), trialShape.data(), trialPull.data(), trialRise.data());
+            backend.each(count, Combine{shareShape.data(), 1., sharePull.data(), shareWas.data()});
+            for (int round = 0; round < 7; ++round) {
+                backend.each(numbers, Combine{at.data(), 1., limited.data(), trial.data()});
+                const double there = energy(trial.data(), trialShape.data(), trialPull.data(), trialRise.data());
+                if (there < now) {
+                    if (round) { taken = Tried{true, 1., there, longest(limited.data()), 0}; spared = true; }
+                    break;
+                }
+                backend.each(count, Combine{shareShape.data(), 1., sharePull.data(), risen.data()});
+                backend.each(count, Combine{risen.data(), -1., shareWas.data(), risen.data()});
+                backend.each(count, Spared{fit.rows, fit.columns, 4, risen.data(), keep.data()});
+                for (int pass = 0; pass < 8; ++pass) {
+                    backend.each(count, Faded{fit.rows, fit.columns, 1 / 16., keep.data(), risen.data()});
+                    backend.each(count, Faded{fit.rows, fit.columns, 1 / 16., risen.data(), keep.data()});
+                }
+                backend.each(numbers, Kept{keep.data(), limited.data()});
+            }
+        }
+        if (!spared && (!taken.stepped || taken.halvings)) {
             const Tried whole = search(true);
             if (whole.stepped && (!taken.stepped || whole.energy < taken.energy)) { taken = whole; attempt1 = true; }
             else if (taken.stepped) {
@@ -678,20 +756,16 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     };
 
     // Cycles: a global step, then (with regions) sweeps over the colours while tiles are active (fit.sweeps at most),
-    // all active again after. Settled as the winding map's levels (WindingMapKernels.hpp) when the points have stopped
-    // moving: every stallCycles cycles, their residuals changed since the last such check by less than stallMove of a
-    // step a cycle on average (not of their mean |residual| as there: here that is the field's noise, not a misfit;
-    // and not cycle by cycle: the points go back and forth). A tile settles when its full step's predicted drop is
-    // below `converge` of the energy per tile.
+    // all active again after. Settled when the energy has fallen by less than stallDrop of itself over the last
+    // stallCycles cycles, looked at before every cycle. (Not by how far the points still move: they go back and
+    // forth by the field's noise, as much on a coarse grid that has long settled as on a fine one that has not.)
+    // A tile settles when its full step's predicted drop is below `converge` of the energy per tile.
     constexpr int stallCycles = 5;
-    constexpr double stallMove = 1e-3, converge = 1e-3;
-    auto far = backend.template array<double>(count), checked = backend.template array<double>(count);
+    constexpr double stallDrop = 3e-3, converge = 1e-3;
+    std::vector<double> was;  // the energy before each cycle
     for (;; ++outcome.steps) {
-        if (outcome.steps % stallCycles == 0) {
-            backend.each(count, PullResidual{lattice, places, values.data(), fit.level, near, pulled.data(), at.data(), far.data()});
-            if (outcome.steps && backend.sum(count, ResidualMove{far.data(), checked.data()}) <= stallMove * stallCycles * double(count)) break;
-            std::swap(far, checked);
-        }
+        was.push_back(now);
+        if (outcome.steps >= stallCycles && was[size_t(outcome.steps - stallCycles)] - now <= stallDrop * std::abs(now)) break;
         globalStep();
         if (regional) {
             backend.each(numbers, Copy{at.data(), trial.data()});

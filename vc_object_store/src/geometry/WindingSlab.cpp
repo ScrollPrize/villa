@@ -715,7 +715,7 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         auto options = fieldOptions;
         options.cell = fieldOptions.cell * double(1 << stage);
         options.levels = band.levels;
-        options.bendChange = band.bendChange; options.pocketReach = band.pocketReach;
+        options.bendChange = options.cell >= band.bendChangeCell ? band.bendChange : 0; options.pocketReach = band.pocketReach;
         options.twist = band.twist;
         options.twistFree = band.twistFree;
         options.twistLesser = band.twistLesser;
