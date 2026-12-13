@@ -134,6 +134,45 @@ struct FiberCutResult {
     std::int64_t segments = 0;
 };
 
+// One link of a graph whose nodes are whole fibers (no chain to break): a
+// winding constraint between two fibers with the weight of evidence it carries.
+struct FiberLink {
+    std::int64_t a = 0;
+    std::int64_t b = 0;
+    double weight = 0.0;  // >= 0; zero-weight links and self links are ignored
+};
+
+// fiberSignCut's local cut on whole fibers: per fiber the max flow from it and
+// its neighbourhood (`maxHops`, `maxFibers`) to the graph beyond, capped at
+// `cap`; zero for unlinked fibers and for components inside the
+// neighbourhood. `chainWeightLength` is not used. With links weighted by the
+// winding evidence that agrees with a solve, a cut C means evidence of weight
+// C would have to be wrong for the fiber, alone or with a group around it, to
+// sit at another winding.
+[[nodiscard]] std::vector<double> fiberNodeCut(std::int64_t fibers, const std::vector<FiberLink>& links,
+                                               const FiberCutOptions& options = {});
+
+// Weakly held groups, per threshold k: the core is the class of fibers
+// pairwise joined by max flow >= k that holds the largest contracted class;
+// every other fiber has a cut below k to it, alone or with fibers around it,
+// however large that group is. Groups are connected non-core fibers with the
+// link weight they have to the core.
+struct FiberCoreLevel {
+    double threshold = 0.0;
+    std::vector<std::int64_t> group;  // per fiber: -1 in the core, else its group
+    std::vector<std::int64_t> size;   // per group: fibers
+    std::vector<double> boundary;     // per group: link weight to the core
+    std::int64_t passes = 0;          // contraction passes
+    std::int64_t contracted = 0;      // nodes after contraction
+    std::int64_t flows = 0;           // max flows run
+    double seconds = 0.0;
+};
+
+// Thresholds in any order; levels come back from the highest. Nagamochi-Ibaraki
+// contraction, then one max flow capped at k to the core per remaining node.
+[[nodiscard]] std::vector<FiberCoreLevel> fiberCoreGroups(std::int64_t fibers, const std::vector<FiberLink>& links,
+                                                          std::vector<double> thresholds, unsigned threads = 0);
+
 [[nodiscard]] FiberCutResult fiberSignCut(const std::vector<double>& fiberLengths,
                                           const std::vector<FiberSupportCrossing>& crossings,
                                           double spacing,

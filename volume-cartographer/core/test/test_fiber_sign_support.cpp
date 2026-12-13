@@ -167,3 +167,62 @@ TEST_CASE("local cut: a chain bridge splits a fiber")
     CHECK(cutAt(r, 14, 250) == doctest::Approx(0.1));  // on it
     CHECK(cutAt(r, 15, 0) == doctest::Approx(0.1));
 }
+
+TEST_CASE("node cut: whole fibers, zero-weight links carry nothing")
+{
+    // Fibers 0-4 linked to 5-9 (K5,5); P (10) hangs on 0 by weight 1; the pair
+    // Q (11), R (12) holds by 0.5 + 0.5; a zero-weight link (a violated
+    // constraint) adds nothing; S (13) is unlinked.
+    std::vector<FiberLink> links;
+    for (int h = 0; h < 5; ++h)
+        for (int v = 5; v < 10; ++v) links.push_back({h, v, 1.0});
+    links.push_back({10, 0, 1.0});
+    links.push_back({11, 12, 1.0});
+    links.push_back({11, 1, 0.5});
+    links.push_back({12, 2, 0.5});
+    links.push_back({11, 3, 0.0});
+    FiberCutOptions options;
+    options.maxHops = 1;
+    options.threads = 2;
+    const auto cut = fiberNodeCut(14, links, options);
+    REQUIRE(cut.size() == 14);
+    CHECK(cut[3] == doctest::Approx(4.0));
+    CHECK(cut[10] == doctest::Approx(1.0));
+    CHECK(cut[11] == doctest::Approx(1.0));
+    CHECK(cut[13] == 0.0);
+    links.push_back({10, 0, 1.0});  // a second link doubles P's cut
+    CHECK(fiberNodeCut(14, links, options)[10] == doctest::Approx(2.0));
+    CHECK_THROWS_AS(fiberNodeCut(14, {{0, 14, 1.0}}, options), std::invalid_argument);
+}
+
+TEST_CASE("core groups: a well-linked group hanging by a thin boundary")
+{
+    // Core: K6 (0-5, weight 1). Group: K5 (6-10, weight 1, every fiber degree
+    // >= 4) held by 1.0 + 0.5. P (11) hangs on the core by 0.5; S (12) is unlinked.
+    std::vector<FiberLink> links;
+    for (int i = 0; i < 6; ++i)
+        for (int j = i + 1; j < 6; ++j) links.push_back({i, j, 1.0});
+    for (int i = 6; i < 11; ++i)
+        for (int j = i + 1; j < 11; ++j) links.push_back({i, j, 1.0});
+    links.push_back({6, 0, 1.0});
+    links.push_back({7, 1, 0.5});
+    links.push_back({11, 2, 0.5});
+    const auto levels = fiberCoreGroups(13, links, {1.0, 2.0}, 2);
+    REQUIRE(levels.size() == 2);
+    const auto& high = levels[0];
+    CHECK(high.threshold == 2.0);
+    for (int f = 0; f < 6; ++f) CHECK(high.group[f] == -1);
+    for (int f = 7; f < 11; ++f) CHECK(high.group[f] == high.group[6]);
+    REQUIRE(high.group[6] >= 0);
+    CHECK(high.size[high.group[6]] == 5);
+    CHECK(high.boundary[high.group[6]] == doctest::Approx(1.5));
+    REQUIRE(high.group[11] >= 0);
+    CHECK(high.boundary[high.group[11]] == doctest::Approx(0.5));
+    CHECK(high.size[high.group[12]] == 1);
+    CHECK(high.boundary[high.group[12]] == 0.0);
+    const auto& low = levels[1];
+    for (int f = 0; f < 11; ++f) CHECK(low.group[f] == -1);
+    CHECK(low.group[11] >= 0);
+    CHECK(low.group[12] >= 0);
+    CHECK_THROWS_AS(fiberCoreGroups(13, links, {0.0}), std::invalid_argument);
+}

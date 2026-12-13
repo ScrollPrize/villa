@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <queue>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -405,6 +407,7 @@ struct CutGraph {
     std::vector<std::int64_t> offset;
     std::vector<std::int64_t> target;
     std::vector<double> capacity;
+    std::vector<std::int64_t> reverse;  // the same edge in the other row
 };
 
 struct CutEdge {
@@ -433,12 +436,15 @@ CutGraph cutGraphOf(const std::int64_t nodes, std::vector<CutEdge> edges)
     std::partial_sum(g.offset.begin(), g.offset.end(), g.offset.begin());
     g.target.resize(g.offset.back());
     g.capacity.resize(g.offset.back());
+    g.reverse.resize(g.offset.back());
     std::vector<std::int64_t> fill(g.offset.begin(), g.offset.end() - 1);
     for (const auto& e : merged) {
-        g.target[fill[e.a]] = e.b;
-        g.capacity[fill[e.a]++] = e.capacity;
-        g.target[fill[e.b]] = e.a;
-        g.capacity[fill[e.b]++] = e.capacity;
+        const auto i = fill[e.a]++, j = fill[e.b]++;
+        g.target[i] = e.b;
+        g.target[j] = e.a;
+        g.capacity[i] = g.capacity[j] = e.capacity;
+        g.reverse[i] = j;
+        g.reverse[j] = i;
     }
     return g;
 }
@@ -547,6 +553,321 @@ private:
 
 }  // namespace
 
+namespace
+{
+
+// The local cut of every node of the graph (zero for isolated nodes), in parallel.
+std::vector<double> cutOfEveryNode(const CutGraph& cutGraph, const FiberCutOptions& options)
+{
+    const auto nodes = std::int64_t(cutGraph.offset.size()) - 1;
+    std::vector<double> cut(std::max<std::int64_t>(nodes, 0), 0.0);
+    std::atomic<std::int64_t> next{0};
+    constexpr std::int64_t chunk = 256;
+    const auto work = [&] {
+        LocalCut local(cutGraph, options);
+        for (std::int64_t begin; (begin = next.fetch_add(chunk)) < nodes;)
+            for (auto v = begin; v < std::min(begin + chunk, nodes); ++v)
+                if (cutGraph.offset[v + 1] > cutGraph.offset[v]) cut[v] = local(v);
+    };
+    const unsigned threads = options.threads > 0 ? options.threads : std::max(1u, std::thread::hardware_concurrency());
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+    return cut;
+}
+
+}  // namespace
+
+namespace
+{
+
+std::vector<CutEdge> nodeCutEdges(const std::int64_t fibers, const std::vector<FiberLink>& links)
+{
+    if (fibers < 0) throw std::invalid_argument("fiber count must not be negative");
+    std::vector<CutEdge> edges;
+    edges.reserve(links.size());
+    for (const auto& l : links) {
+        if (l.a < 0 || l.b < 0 || l.a >= fibers || l.b >= fibers) throw std::invalid_argument("link fiber out of range");
+        if (!(l.weight >= 0.0) || !std::isfinite(l.weight)) throw std::invalid_argument("link weight must be finite and >= 0");
+        if (l.a != l.b && l.weight > 0.0) edges.push_back({l.a, l.b, l.weight});
+    }
+    return edges;
+}
+
+struct UnionFind {
+    std::vector<std::int64_t> parent;
+    explicit UnionFind(const std::int64_t n) : parent(n) { std::iota(parent.begin(), parent.end(), 0); }
+    std::int64_t root(std::int64_t v)
+    {
+        while (parent[v] != v) v = parent[v] = parent[parent[v]];
+        return v;
+    }
+    bool unite(std::int64_t a, std::int64_t b)
+    {
+        a = root(a);
+        b = root(b);
+        if (a == b) return false;
+        parent[std::max(a, b)] = std::min(a, b);
+        return true;
+    }
+};
+
+// The graph with every union-find class as one node; `node` maps fibers to
+// quotient nodes, `members` counts the fibers of each.
+struct Quotient {
+    CutGraph graph;
+    std::vector<std::int64_t> node, members;
+};
+
+Quotient quotientOf(const std::int64_t fibers, const CutGraph& g, UnionFind& classes)
+{
+    Quotient q;
+    q.node.assign(fibers, -1);
+    std::int64_t nodes = 0;
+    for (std::int64_t f = 0; f < fibers; ++f) {
+        const auto r = classes.root(f);
+        if (q.node[r] < 0) q.node[r] = nodes++;
+        q.node[f] = q.node[r];
+    }
+    q.members.assign(nodes, 0);
+    for (std::int64_t f = 0; f < fibers; ++f) ++q.members[q.node[f]];
+    std::vector<CutEdge> edges;
+    for (std::int64_t f = 0; f < fibers; ++f)
+        for (auto k = g.offset[f]; k < g.offset[f + 1]; ++k)
+            if (g.target[k] > f && q.node[f] != q.node[g.target[k]])
+                edges.push_back({q.node[f], q.node[g.target[k]], g.capacity[k]});
+    q.graph = cutGraphOf(nodes, std::move(edges));
+    return q;
+}
+
+// One maximum adjacency ordering (Nagamochi-Ibaraki) per component: an edge
+// whose far end reaches attachment >= k joins two nodes with max flow >= k.
+// Returns the number of classes merged.
+std::int64_t contractCertified(const Quotient& q, const std::vector<std::int64_t>& fiberOf, UnionFind& classes, const double k)
+{
+    const auto n = std::int64_t(q.members.size());
+    const auto& g = q.graph;
+    std::vector<double> attach(n, 0.0);
+    std::vector<char> done(n, 0);
+    std::priority_queue<std::pair<double, std::int64_t>> heap;
+    std::int64_t merged = 0;
+    for (std::int64_t start = 0; start < n; ++start) {
+        if (done[start]) continue;
+        heap.push({0.0, start});
+        while (!heap.empty()) {
+            const auto [key, u] = heap.top();
+            heap.pop();
+            if (done[u] || key != attach[u]) continue;
+            done[u] = 1;
+            for (auto e = g.offset[u]; e < g.offset[u + 1]; ++e) {
+                const auto v = g.target[e];
+                if (done[v]) continue;
+                attach[v] += g.capacity[e];
+                if (attach[v] >= k && classes.unite(fiberOf[u], fiberOf[v])) ++merged;
+                heap.push({attach[v], v});
+            }
+        }
+    }
+    return merged;
+}
+
+// Max flow from one node to the core nodes, capped at k (Dinic); per-thread
+// scratch, reset after every source. On a flow below k every node the last
+// search reached lies on the source side of a cut below k.
+class CoreFlow {
+public:
+    CoreFlow(const CutGraph& g, const std::vector<std::atomic<char>>& core)
+        : g_(g), core_(core), flow_(g.target.size(), 0.0), level_(g.offset.size() - 1, -1), next_(g.offset.size() - 1, 0) {}
+
+    double operator()(const std::int64_t source, const double k, std::vector<std::int64_t>& reached)
+    {
+        constexpr double eps = 1e-12;
+        double total = 0.0;
+        while (total < k - eps) {
+            for (const auto v : seen_) level_[v] = -1;
+            seen_.assign(1, source);
+            level_[source] = 0;
+            std::int64_t sinkLevel = -1;
+            for (std::size_t h = 0; h < seen_.size(); ++h) {
+                const auto u = seen_[h];
+                if (sinkLevel >= 0 && level_[u] >= sinkLevel) break;
+                if (u != source && isCore(u)) continue;
+                for (auto e = g_.offset[u]; e < g_.offset[u + 1]; ++e) {
+                    const auto v = g_.target[e];
+                    if (level_[v] >= 0 || residual(e) <= eps) continue;
+                    level_[v] = level_[u] + 1;
+                    seen_.push_back(v);
+                    if (sinkLevel < 0 && isCore(v)) sinkLevel = level_[v];
+                }
+            }
+            if (sinkLevel < 0) break;
+            for (const auto v : seen_) next_[v] = g_.offset[v];
+            // Blocking flow: depth-first along rising levels, path kept as arcs.
+            for (;;) {
+                path_.clear();
+                std::int64_t u = source;
+                while (u == source || !isCore(u)) {
+                    auto& e = next_[u];
+                    for (; e < g_.offset[u + 1]; ++e) {
+                        const auto v = g_.target[e];
+                        if (level_[v] == level_[u] + 1 && residual(e) > eps && (level_[v] < sinkLevel || isCore(v))) break;
+                    }
+                    if (e == g_.offset[u + 1]) {
+                        level_[u] = -2;  // dead end
+                        if (path_.empty()) break;
+                        u = g_.target[g_.reverse[path_.back()]];
+                        path_.pop_back();
+                        ++next_[u];
+                        continue;
+                    }
+                    path_.push_back(e);
+                    u = g_.target[e];
+                }
+                if (path_.empty()) break;
+                double push = k - total;
+                for (const auto e : path_) push = std::min(push, residual(e));
+                for (const auto e : path_) {
+                    if (flow_[e] == 0.0 && flow_[g_.reverse[e]] == 0.0) touched_.push_back(e);
+                    flow_[e] += push;
+                    flow_[g_.reverse[e]] -= push;
+                }
+                total += push;
+                if (total >= k - eps) break;
+            }
+        }
+        if (total < k - eps) reached = seen_;
+        for (const auto v : seen_) level_[v] = -1;
+        seen_.clear();
+        for (const auto e : touched_) flow_[e] = flow_[g_.reverse[e]] = 0.0;
+        touched_.clear();
+        return std::min(total, k);
+    }
+
+private:
+    bool isCore(const std::int64_t v) const { return core_[v].load(std::memory_order_relaxed) != 0; }
+    double residual(const std::int64_t e) const { return g_.capacity[e] - flow_[e]; }
+    const CutGraph& g_;
+    const std::vector<std::atomic<char>>& core_;
+    std::vector<double> flow_;
+    std::vector<std::int64_t> level_, next_, seen_, path_, touched_;
+};
+
+}  // namespace
+
+std::vector<double> fiberNodeCut(const std::int64_t fibers, const std::vector<FiberLink>& links, const FiberCutOptions& options)
+{
+    if (!(options.cap > 0.0) || options.maxHops < 1 || options.maxFibers < 2)
+        throw std::invalid_argument("fiber cut needs a positive cap, one hop and two nodes");
+    auto cut = cutOfEveryNode(cutGraphOf(fibers, nodeCutEdges(fibers, links)), options);
+    for (auto& c : cut) c = std::min(c, options.cap);
+    return cut;
+}
+
+std::vector<FiberCoreLevel> fiberCoreGroups(const std::int64_t fibers,
+                                            const std::vector<FiberLink>& links,
+                                            std::vector<double> thresholds,
+                                            const unsigned threads)
+{
+    for (const double k : thresholds)
+        if (!(k > 0.0) || !std::isfinite(k)) throw std::invalid_argument("core thresholds must be positive and finite");
+    std::sort(thresholds.begin(), thresholds.end(), std::greater<>());
+    const CutGraph g = cutGraphOf(fibers, nodeCutEdges(fibers, links));
+    const unsigned workers = threads > 0 ? threads : std::max(1u, std::thread::hardware_concurrency());
+    UnionFind classes(fibers);
+    std::vector<FiberCoreLevel> levels;
+    for (const double k : thresholds) {
+        const auto started = std::chrono::steady_clock::now();
+        FiberCoreLevel level;
+        level.threshold = k;
+        // Contract certified pairs until a pass merges under 0.1 % of the nodes.
+        Quotient q = quotientOf(fibers, g, classes);
+        for (;;) {
+            ++level.passes;
+            std::vector<std::int64_t> fiberOf(q.members.size());
+            for (std::int64_t f = 0; f < fibers; ++f) fiberOf[q.node[f]] = f;
+            const auto merged = contractCertified(q, fiberOf, classes, k);
+            q = quotientOf(fibers, g, classes);
+            if (merged * 1000 < std::int64_t(q.members.size()) + merged) break;
+        }
+        const auto n = std::int64_t(q.members.size());
+        level.contracted = n;
+        // The core grows from the largest class; every other node gets one
+        // capped flow unless its degree or an earlier failed flow decides it.
+        std::vector<std::atomic<char>> core(n);
+        std::vector<std::atomic<char>> decided(n);
+        std::vector<double> degree(n, 0.0);
+        for (std::int64_t v = 0; v < n; ++v)
+            for (auto e = q.graph.offset[v]; e < q.graph.offset[v + 1]; ++e) degree[v] += q.graph.capacity[e];
+        if (n > 0) {
+            const auto seed = std::int64_t(std::max_element(q.members.begin(), q.members.end()) - q.members.begin());
+            core[seed] = 1;
+            decided[seed] = 1;
+        }
+        std::vector<std::int64_t> order;
+        for (std::int64_t v = 0; v < n; ++v) {
+            if (decided[v]) continue;
+            if (degree[v] < k) decided[v] = 1;
+            else order.push_back(v);
+        }
+        std::sort(order.begin(), order.end(), [&](auto a, auto b) { return q.members[a] != q.members[b] ? q.members[a] > q.members[b] : degree[a] > degree[b]; });
+        std::atomic<std::int64_t> cursor{0}, flows{0};
+        const auto work = [&] {
+            CoreFlow flow(q.graph, core);
+            std::vector<std::int64_t> reached;
+            for (std::int64_t i; (i = cursor.fetch_add(1)) < std::int64_t(order.size());) {
+                const auto v = order[i];
+                if (decided[v].exchange(1)) continue;
+                ++flows;
+                reached.clear();
+                if (flow(v, k, reached) >= k) core[v] = 1;
+                else
+                    for (const auto u : reached) decided[u] = 1;
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 1; t < workers; ++t) pool.emplace_back(work);
+        work();
+        for (auto& t : pool) t.join();
+        level.flows = flows;
+
+        // Groups: connected non-core fibers; boundary = their link weight to the core.
+        level.group.assign(fibers, -1);
+        std::vector<std::int64_t> stack;
+        for (std::int64_t f = 0; f < fibers; ++f) {
+            if (core[q.node[f]] || level.group[f] >= 0) continue;
+            const auto id = std::int64_t(level.size.size());
+            level.size.push_back(0);
+            level.boundary.push_back(0.0);
+            level.group[f] = id;
+            stack.assign(1, f);
+            while (!stack.empty()) {
+                const auto u = stack.back();
+                stack.pop_back();
+                ++level.size[id];
+                for (auto e = g.offset[u]; e < g.offset[u + 1]; ++e) {
+                    const auto v = g.target[e];
+                    if (core[q.node[v]]) level.boundary[id] += g.capacity[e];
+                    else if (level.group[v] < 0) {
+                        level.group[v] = id;
+                        stack.push_back(v);
+                    }
+                }
+            }
+        }
+        // The core is one class at every lower threshold.
+        std::int64_t first = -1;
+        for (std::int64_t f = 0; f < fibers; ++f)
+            if (level.group[f] < 0) {
+                if (first < 0) first = f;
+                else classes.unite(first, f);
+            }
+        level.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        levels.push_back(std::move(level));
+    }
+    return levels;
+}
+
 FiberCutResult fiberSignCut(const std::vector<double>& fiberLengths,
                            const std::vector<FiberSupportCrossing>& crossings,
                            const double spacing,
@@ -574,22 +895,7 @@ FiberCutResult fiberSignCut(const std::vector<double>& fiberLengths,
         }
     for (std::size_t k = 0; k < crossings.size(); ++k)
         edges.push_back({segmentOfEnd[2 * k], segmentOfEnd[2 * k + 1], crossings[k].weight});
-    const CutGraph cutGraph = cutGraphOf(segments, std::move(edges));
-
-    std::vector<double> segmentCut(segments, 0.0);
-    std::atomic<std::int64_t> next{0};
-    constexpr std::int64_t chunk = 256;
-    const auto work = [&] {
-        LocalCut local(cutGraph, options);
-        for (std::int64_t begin; (begin = next.fetch_add(chunk)) < segments;)
-            for (auto v = begin; v < std::min(begin + chunk, segments); ++v)
-                if (cutGraph.offset[v + 1] > cutGraph.offset[v]) segmentCut[v] = local(v);
-    };
-    const unsigned threads = options.threads > 0 ? options.threads : std::max(1u, std::thread::hardware_concurrency());
-    std::vector<std::thread> pool;
-    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
-    work();
-    for (auto& t : pool) t.join();
+    const std::vector<double> segmentCut = cutOfEveryNode(cutGraphOf(segments, std::move(edges)), options);
 
     // Samples: a point takes its piece's cut; one on a chain bridge the
     // smaller of its two pieces' and the bridge's own; tails their end piece's.

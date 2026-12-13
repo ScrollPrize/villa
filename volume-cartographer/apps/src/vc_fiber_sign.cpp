@@ -5,7 +5,9 @@
 // backends and writes a JSON summary. Optionally writes the per-fiber signs
 // and the prepared events, so another solver's result can be compared against
 // the same inputs. With `support_output` it instead reports the sign support
-// of given signs (FiberSignSupport.hpp) and solves nothing.
+// of given signs (FiberSignSupport.hpp) and solves nothing; with
+// `winding_cut_input` the local cut of whole fibers over given weighted links;
+// with `winding_core_input` the weakly held groups of those links (fiberCoreGroups).
 #include "vc/fiber_tracer/FiberNormalSign.hpp"
 #include "vc/fiber_tracer/FiberSignSupport.hpp"
 
@@ -284,9 +286,111 @@ int runSupport(const Json& cfg)
     return 0;
 }
 
+// Local cut on whole fibers (fiberNodeCut) over given links, e.g. the arcs of a
+// winding solve weighted by the evidence that agrees with it. `winding_cut_input`
+// (VCWLNK1: magic, u64 fibers, u64 links, then int64 a[links], int64 b[links],
+// double weight[links]) -> `winding_cut_output` (VCWCUT1: magic, u64 fibers,
+// double cut[fibers]) and its JSON summary next to it. Options: support_cut_cap,
+// support_cut_hops, support_cut_fibers, workers.
+// A VCWLNK1 file: magic, u64 fibers, u64 links, int64 a[], int64 b[], double weight[].
+std::vector<FiberLink> readLinks(const std::string& input, std::uint64_t& fibers)
+{
+    std::ifstream in(input, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read " + input);
+    char magic[8];
+    std::uint64_t count = 0;
+    in.read(magic, 8);
+    in.read(reinterpret_cast<char*>(&fibers), 8);
+    in.read(reinterpret_cast<char*>(&count), 8);
+    if (!in || std::string_view(magic, 8) != std::string_view("VCWLNK1\0", 8)) throw std::runtime_error("not a VCWLNK1 file: " + input);
+    std::vector<std::int64_t> a(count), b(count);
+    std::vector<double> w(count);
+    in.read(reinterpret_cast<char*>(a.data()), std::streamsize(count * 8));
+    in.read(reinterpret_cast<char*>(b.data()), std::streamsize(count * 8));
+    in.read(reinterpret_cast<char*>(w.data()), std::streamsize(count * 8));
+    if (!in) throw std::runtime_error("truncated " + input);
+    std::vector<FiberLink> links(count);
+    for (std::size_t k = 0; k < count; ++k) links[k] = {a[k], b[k], w[k]};
+    return links;
+}
+
+int runNodeCut(const Json& cfg)
+{
+    const auto started = Clock::now();
+    std::uint64_t fibers = 0;
+    const auto links = readLinks(cfg.at("winding_cut_input").get<std::string>(), fibers);
+    const std::uint64_t count = links.size();
+    FiberCutOptions options;
+    options.cap = cfg.value("support_cut_cap", options.cap);
+    options.maxHops = cfg.value("support_cut_hops", options.maxHops);
+    options.maxFibers = cfg.value("support_cut_fibers", options.maxFibers);
+    options.threads = cfg.value("workers", 32u);
+    const double readSeconds = seconds(started);
+    const auto cutStarted = Clock::now();
+    const auto cut = fiberNodeCut(std::int64_t(fibers), links, options);
+    const double cutSeconds = seconds(cutStarted);
+    const std::string output = cfg.at("winding_cut_output").get<std::string>();
+    std::ofstream file(output, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot write " + output);
+    const char outMagic[8] = {'V', 'C', 'W', 'C', 'U', 'T', '1', 0};
+    file.write(outMagic, 8);
+    file.write(reinterpret_cast<const char*>(&fibers), 8);
+    file.write(reinterpret_cast<const char*>(cut.data()), std::streamsize(cut.size() * sizeof(double)));
+    if (!file) throw std::runtime_error("write failed " + output);
+    const Json summary{{"fibers", fibers}, {"links", count},
+                       {"cut", Json{{"cap", options.cap}, {"hops", options.maxHops}, {"fibers", options.maxFibers}}},
+                       {"read_seconds", readSeconds}, {"cut_seconds", cutSeconds}, {"seconds", seconds(started)}};
+    writeJson(output + ".json", summary);
+    std::cout << summary.dump() << '\n';
+    return 0;
+}
+
+// Core groups over a VCWLNK1 file. Output VCWCOR1: magic, u64 fibers, u64
+// levels, then per level (highest threshold first): double threshold, u64
+// groups, int64 group[fibers] (-1 core), int64 size[groups], double boundary[groups].
+int runCoreGroups(const Json& cfg)
+{
+    const auto started = Clock::now();
+    std::uint64_t fibers = 0;
+    const auto links = readLinks(cfg.at("winding_core_input").get<std::string>(), fibers);
+    const double readSeconds = seconds(started);
+    const auto levels = fiberCoreGroups(std::int64_t(fibers), links,
+                                        cfg.value("winding_core_thresholds", std::vector<double>{4.0, 2.0, 1.0, 0.5}),
+                                        cfg.value("workers", 32u));
+    const std::string output = cfg.at("winding_core_output").get<std::string>();
+    std::ofstream file(output, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot write " + output);
+    const char magic[8] = {'V', 'C', 'W', 'C', 'O', 'R', '1', 0};
+    const std::uint64_t count = levels.size();
+    file.write(magic, 8);
+    file.write(reinterpret_cast<const char*>(&fibers), 8);
+    file.write(reinterpret_cast<const char*>(&count), 8);
+    Json summary = Json::array();
+    for (const auto& level : levels) {
+        const std::uint64_t groups = level.size.size();
+        file.write(reinterpret_cast<const char*>(&level.threshold), 8);
+        file.write(reinterpret_cast<const char*>(&groups), 8);
+        file.write(reinterpret_cast<const char*>(level.group.data()), std::streamsize(fibers * 8));
+        file.write(reinterpret_cast<const char*>(level.size.data()), std::streamsize(groups * 8));
+        file.write(reinterpret_cast<const char*>(level.boundary.data()), std::streamsize(groups * 8));
+        const auto core = std::count(level.group.begin(), level.group.end(), std::int64_t(-1));
+        summary.push_back(Json{{"threshold", level.threshold}, {"core_fibers", core}, {"groups", groups},
+                               {"passes", level.passes}, {"contracted_nodes", level.contracted},
+                               {"flows", level.flows}, {"seconds", level.seconds}});
+    }
+    if (!file) throw std::runtime_error("write failed " + output);
+    const Json out{{"fibers", fibers}, {"links", links.size()}, {"levels", summary},
+                   {"read_seconds", readSeconds}, {"seconds", seconds(started)}};
+    writeJson(output + ".json", out);
+    std::cout << out.dump() << '\n';
+    return 0;
+}
+
 int run(const std::string& configPath)
 {
     const Json cfg = readJson(configPath);
+    if (cfg.contains("winding_core_input")) return runCoreGroups(cfg);
+    if (cfg.contains("winding_cut_input")) return runNodeCut(cfg);
     if (cfg.contains("support_output")) return runSupport(cfg);
     const FiberSignOptions options = optionsFrom(cfg);
     const auto readStarted = Clock::now();
