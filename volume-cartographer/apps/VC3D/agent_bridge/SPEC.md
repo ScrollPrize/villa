@@ -342,6 +342,10 @@ surface's store UUID. Methods on segments need an open project and volume (-3200
   input. A buttonless drag moves the cursor without starting a gesture.
 - `viewer.rotate` accepts normalized plane spellings and supports relative or
   absolute angles. Axis-aligned slices must be enabled.
+- `viewer.set_focus` moves the focus point as a Ctrl+click on the xy plane
+  does, so the slice views show the planes through it; `viewer.center_on_point`
+  only pans one viewer. `viewer.get_view` reports the volume points under a
+  viewer's center and viewport corners (null where no volume is shown).
 - Wrap annotation mode, commit, and undo target the selected chunked viewer and
   use the same preview and point-collection state as keyboard interaction.
 - Render-setting updates validate and normalize every supplied value before
@@ -615,6 +619,7 @@ is the sole bridge method without an MCP tool.
 | `vc3d_get_overlay` | `viewer.get_overlay` | Read the active workspace's overlay-volume settings, shared with the GUI controls. |
 | `vc3d_get_render_settings` | `viewer.get_render_settings` | Read the shared viewer render/overlay settings (intersection lines, overlay opacity, surface normals, highlighted surfaces). |
 | `vc3d_get_state` | `state.get` | Snapshot of VC3D: open project and its stores, current volume, active segment, viewers (ids/names), editing mode, running job. Call this first. |
+| `vc3d_get_view` | `viewer.get_view` | The volume points under the center and corners of a viewer, its scale and size, to map a screenshot to volume coordinates. |
 | `vc3d_grow_surface_from_seed` | `segmentation.grow_surface_from_seed` | Create a new surface by growing it from a 3D seed point (headless GrowPatch). Async: returns a jobId; the new surface's UUID is the finished job's output. |
 | `vc3d_grow_segment` | `segmentation.grow` | Grow the active segmentation surface (method: tracer/corrections; direction; steps). Async: returns a jobId. |
 | `vc3d_import_objects` | `objects.import` | Import tifxyz surfaces, fiber JSON or point collections into a project store as new objects. An `import` job reporting new UUIDs, existing identities and problems. |
@@ -672,6 +677,7 @@ is the sole bridge method without an MCP tool.
 | `vc3d_set_auto_fill_mode` | `points.set_auto_fill_mode` |
 | `vc3d_set_axis_aligned_slices` | `viewer.set_axis_aligned_slices` | Enable/disable axis-aligned slice mode (checkbox equivalent) — prerequisite for `viewer.rotate`. |
 | `vc3d_set_hud` | `viewer.set_hud` | Turn the slice viewers' measurement overlays (histogram, line profile, coordinate grid, loupe) on or off; with a profile line, returns the sample values, peaks and length along it. |
+| `vc3d_set_focus` | `viewer.set_focus` | Move the focus point (Ctrl+click equivalent); slice views show the planes through it. |
 | `vc3d_set_intersects` | `viewer.set_intersects` | Set which surfaces' intersection lines viewers draw; stored surfaces (UUIDs) are drawn on every plane viewer. |
 | `vc3d_set_overlay` | `viewer.set_overlay` | Update the active workspace and GUI overlay controls together (volume, colormap, opacity, window, intensity-as-alpha, resolution cap, composite); any subset. |
 | `vc3d_set_point_collection_color` | `points.set_collection_color` |

@@ -211,6 +211,94 @@ QJsonObject AgentBridgeServer::handleViewerCenterOnPoint(const QJsonValue& param
 }
 
 
+QJsonObject AgentBridgeServer::handleViewerSetFocus(const QJsonValue& params)
+{
+    const QJsonObject p = params.toObject();
+    ViewerManager* vm = _window ? _window->_viewerManager.get() : nullptr;
+    if (!vm)
+        throw AgentBridgeError{-32000, "Viewer manager unavailable", {}};
+    VolumeViewerBase* viewer = resolveViewer(QJsonValue());
+    const auto volume = viewer ? viewer->currentVolume() : nullptr;
+    if (!volume)
+        throw AgentBridgeError{-32001, "No volume loaded", {}};
+
+    const cv::Vec3f point = jsonToVec3(p.value("point"), "point");
+    if (!volumePointInBounds(point, volume->shapeXyz())) {
+        QJsonObject data;
+        data["point"] = vec3ToJson(point);
+        throw AgentBridgeError{-32003, "Point is outside volume bounds", data};
+    }
+    cv::Vec3f normal(0, 0, 1);
+    if (p.contains("normal") && !p.value("normal").isNull())
+        normal = jsonToVec3(p.value("normal"), "normal");
+
+    // What a Ctrl+click on the xy plane at this point does: the focus moves
+    // there, so every slice view shows the planes through it.
+    vm->centerFocusAt(point, normal, "xy plane");
+    if (p.value("recenter").toBool(true))
+        vm->recenterViewersOnCurrentFocus();
+
+    QJsonObject result;
+    CState* state = _window ? _window->_state : nullptr;
+    if (POI* focus = state ? state->poi("focus") : nullptr) {
+        result["position"] = vec3ToJson(focus->p);
+        result["normal"] = vec3ToJson(focus->n);
+    } else {
+        result["position"] = vec3ToJson(point);
+        result["normal"] = vec3ToJson(normal);
+    }
+    return result;
+}
+
+
+QJsonObject AgentBridgeServer::handleViewerGetView(const QJsonValue& params)
+{
+    const QJsonObject p = params.toObject();
+    VolumeViewerBase* viewer = resolveViewer(p.value("viewer"));
+    auto* chunked = dynamic_cast<CChunkedVolumeViewer*>(viewer);
+    if (!chunked) {
+        QJsonObject data;
+        data["detail"] = "viewer is not a chunked volume viewer";
+        throw AgentBridgeError{-32009, "Unsupported viewer for canvas operation", data};
+    }
+    if (!chunked->currentVolume())
+        throw AgentBridgeError{-32001, "No volume loaded", {}};
+    auto* view = chunked->graphicsView();
+    if (!view || !view->viewport())
+        throw AgentBridgeError{-32009, "Viewer has no viewport", {}};
+
+    // The volume point under each corner and the center of what is visible
+    // (null where the view shows no volume), so a caller can map a screenshot
+    // of this viewer to volume coordinates.
+    const QRect vr = view->viewport()->rect();
+    const auto sample = [&](const QPoint& widgetPoint) -> QJsonValue {
+        const QPointF scenePos = view->mapToScene(widgetPoint);
+        const auto hit = chunked->sampleSceneVolume(scenePos);
+        if (!hit)
+            return QJsonValue::Null;
+        return vec3ToJson(hit->position);
+    };
+    QJsonObject corners;
+    corners["topLeft"] = sample(vr.topLeft());
+    corners["topRight"] = sample(vr.topRight());
+    corners["bottomLeft"] = sample(vr.bottomLeft());
+    corners["bottomRight"] = sample(vr.bottomRight());
+
+    QJsonObject size;
+    size["width"] = vr.width();
+    size["height"] = vr.height();
+
+    QJsonObject result;
+    result["viewerId"] = viewerIdFor(viewer);
+    result["surfName"] = QString::fromStdString(chunked->surfName());
+    result["scale"] = chunked->getCurrentScale();
+    result["viewportPixels"] = size;
+    result["center"] = sample(vr.center());
+    result["corners"] = corners;
+    return result;
+}
+
+
 QJsonObject AgentBridgeServer::handleViewerZoom(const QJsonValue& params)
 {
     const QJsonObject p = params.toObject();

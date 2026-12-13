@@ -68,6 +68,34 @@ void AgentBridgeServer::registerViewerHandlers()
 
     registerMethod(
         {
+            .name = QStringLiteral("viewer.set_focus"),
+            .params = {
+                requiredVec3(QStringLiteral("point")),
+                Params::optionalObject(
+                    QStringLiteral("normal"),
+                    {
+                        Params::requiredNumber(QStringLiteral("x")),
+                        Params::requiredNumber(QStringLiteral("y")),
+                        Params::requiredNumber(QStringLiteral("z")),
+                    }),
+                Params::optionalBoolean(QStringLiteral("recenter"), true),
+            },
+            .errors = {-32602, -32003, -32001, -32000},
+            .mcp = {.tool = QStringLiteral("vc3d_set_focus")},
+        },
+        [this](const QJsonValue& p) { return handleViewerSetFocus(p); });
+
+    registerMethod(
+        {
+            .name = QStringLiteral("viewer.get_view"),
+            .params = {optionalViewer()},
+            .errors = {-32602, -32002, -32009, -32001},
+            .mcp = {.tool = QStringLiteral("vc3d_get_view")},
+        },
+        [this](const QJsonValue& p) { return handleViewerGetView(p); });
+
+    registerMethod(
+        {
             .name = QStringLiteral("viewer.zoom"),
             .params = {
                 optionalViewer(),

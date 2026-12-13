@@ -166,6 +166,38 @@ async def vc3d_center_viewer(
 
 
 @mcp.tool()
+async def vc3d_set_focus(
+    point: _Vec3, normal: Optional[_Vec3] = None, recenter: bool = True
+) -> dict[str, Any]:
+    """Move the focus point -- what a Ctrl+click on the xy plane does. The
+    slice views follow it: the xy plane shows z=point.z, "seg xz" y=point.y and
+    "seg yz" x=point.x. This is how to change which slice a view shows;
+    vc3d_center_viewer only pans a view within its current slice.
+
+    point: volume-space {"x","y","z"} inside the current volume.
+    normal: optional focus normal (default {0,0,1}).
+    recenter: also center every slice view on the point (default true).
+
+    Returns the new focus {"position", "normal"}."""
+    return await _call(
+        "viewer.set_focus",
+        _strip_none({"point": point, "normal": normal, "recenter": recenter}),
+    )
+
+
+@mcp.tool()
+async def vc3d_get_view(viewer: Optional[str] = None) -> dict[str, Any]:
+    """What a viewer shows, in volume coordinates: the volume points under the
+    center and the four corners of its viewport (null where no volume is
+    shown), its zoom scale, and its size in pixels. Use it to map positions in
+    a vc3d_screenshot of that viewer to volume points (screenshots are the
+    viewport, possibly downscaled), e.g. to pick a seed you can see.
+
+    viewer: viewer id ("v1") or surface-slot name; default "segmentation"."""
+    return await _call("viewer.get_view", _strip_none({"viewer": viewer}))
+
+
+@mcp.tool()
 async def vc3d_zoom_viewer(factor: float, viewer: Optional[str] = None) -> dict[str, Any]:
     """Multiply a viewer's zoom scale by `factor` (>1 zooms in, <1 zooms out;
     e.g. 10 = 10x closer, 0.5 = half). It is a true multiplier applied in one

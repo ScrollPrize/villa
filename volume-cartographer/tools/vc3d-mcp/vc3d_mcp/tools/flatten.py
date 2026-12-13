@@ -31,9 +31,10 @@ async def vc3d_render_tifxyz(
     This choice is the headline capability over the GUI, which only produces a
     TIFF stack.
     volume_id: vpkg volume id; default is the current volume.
-    output_dir: absolute path, or relative to the project's directory. Default is the
-    surface's artifact directory (output lands in <artifacts>/layers or
-    <artifacts>/surface.zarr).
+    output_dir: absolute path, or relative to the project's directory; default
+    is the surface's export directory. The render is written INSIDE it, to
+    <output_dir>/layers (tif_stack) or <output_dir>/surface.zarr (zarr) -- so
+    pass the parent, not .../layers. The result's outputDir is the final path.
     scale: pixels per level-g voxel, > 0 (default 1.0).
     group_idx: OME-Zarr group index, >= 0 (default 0).
     num_slices: number of slices to render along the surface normal, >= 1

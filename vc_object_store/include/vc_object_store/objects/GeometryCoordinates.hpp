@@ -103,6 +103,9 @@ inline void eraseSourceGeometryCoordinates(CoordinateJson& source)
 inline CoordinateJson geometryTransferMetadata(const CoordinateJson& metadata)
 {
     auto source = metadata.value("source", CoordinateJson::object());
+    // Tools that create surfaces directly (vc_grow_seg_from_seed) store their
+    // meta.json, whose "source" is the tool's name, not source declarations.
+    if (!source.is_object()) source = CoordinateJson{{"source", std::move(source)}};
     eraseSourceGeometryCoordinates(source);
     source.erase("coordinate_binding");
     source["coordinates"] = geometryCoordinates(metadata.value("coordinates", CoordinateJson::object()));
