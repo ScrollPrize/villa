@@ -13,10 +13,9 @@ from vesuvius.ink_detection.types import Patch, Segment
 
 
 _CACHE_VERSION = "v6"
-# Default discovery now measures coverage at the ink store's own mid-plane.
-_LABELED_DEFAULT_CACHE_VERSION = "v7"
-# Subtiling caches written before the patch Z window came from the image mid-plane hold label-based Z.
-_SUBTILING_CACHE_VERSION = "v7"
+# Labeled caches before v8 kept windows of only 0/1-valued validation in training.
+_LABELED_DEFAULT_CACHE_VERSION = "v8"
+_SUBTILING_CACHE_VERSION = "v8"
 
 
 def label_asset_fingerprint(paths: Iterable[Path | str | None]) -> str:
