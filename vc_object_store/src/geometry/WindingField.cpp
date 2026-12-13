@@ -375,7 +375,7 @@ static std::array<int64_t,2> continueStart(const winding_field::PlacedNodes& whe
     if (nodes.empty()) return {0, 0};
     const auto each = [&](size_t count, const auto& work) {
         // (Few of them in one go: starting the workers costs more than the work.)
-        if (count < 16 * grain) { for (size_t n = 0; n < count; ++n) work(n); return; }
+        if (count < 256 * grain) { for (size_t n = 0; n < count; ++n) work(n); return; }
         objects::parallelFor((count + grain - 1) / grain, workers, [&](size_t part) { for (size_t n = part * grain; n < std::min(count, (part + 1) * grain); ++n) work(n); });
     };
     // The active node `steps` along an axis from one (an active node is two nodes inside the box, so up to two steps stay in it).
@@ -443,13 +443,15 @@ static std::array<int64_t,2> continueStart(const winding_field::PlacedNodes& whe
     });
     std::vector<Line> lines;
     for (const auto& part : partLines) lines.insert(lines.end(), part.begin(), part.end());
-    // Per fresh node its lines, as (line * 3 + which node of it).
-    std::vector<size_t> first(nodes.size() + 1, 0), entry;
+    // Per fresh node its lines, and its weight in each.
+    const double weight[3] = {1, -2, 1};
+    std::vector<size_t> first(nodes.size() + 1, 0);
+    std::vector<uint32_t> entry;
+    std::vector<double> entryWeight;
     for (const Line& line : lines) for (const int32_t n : line.node) if (n >= 0) ++first[size_t(n) + 1];
     for (size_t n = 0; n < nodes.size(); ++n) first[n + 1] += first[n];
-    entry.resize(first.back());
-    { auto to = first; for (size_t l = 0; l < lines.size(); ++l) for (size_t e = 0; e < 3; ++e) if (lines[l].node[e] >= 0) entry[to[size_t(lines[l].node[e])]++] = l * 3 + e; }
-    const double weight[3] = {1, -2, 1};
+    entry.resize(first.back()); entryWeight.resize(first.back());
+    { auto to = first; for (size_t l = 0; l < lines.size(); ++l) for (size_t e = 0; e < 3; ++e) if (lines[l].node[e] >= 0) { const size_t at = to[size_t(lines[l].node[e])]++; entry[at] = uint32_t(l); entryWeight[at] = weight[e]; } }
     std::vector<double> across(lines.size());
     // out = the lines' differences of `in` (and their fixed parts, `whole`), gathered on the fresh nodes.
     const auto apply = [&](const std::vector<double>& in, std::vector<double>& out, bool whole) {
@@ -458,13 +460,13 @@ static std::array<int64_t,2> continueStart(const winding_field::PlacedNodes& whe
             for (size_t e = 0; e < 3; ++e) if (lines[l].node[e] >= 0) sum += weight[e] * in[size_t(lines[l].node[e])];
             across[l] = sum;
         });
-        each(nodes.size(), [&](size_t n) { double sum = 0; for (size_t at = first[n]; at < first[n + 1]; ++at) sum += weight[entry[at] % 3] * across[entry[at] / 3]; out[n] = sum; });
+        each(nodes.size(), [&](size_t n) { double sum = 0; for (size_t at = first[n]; at < first[n + 1]; ++at) sum += entryWeight[at] * across[entry[at]]; out[n] = sum; });
     };
     const auto product = [&](const std::vector<double>& a, const std::vector<double>& b) { double sum = 0; for (size_t n = 0; n < a.size(); ++n) sum += a[n] * b[n]; return sum; };
     // Conjugate gradients, each node's own second differences as the preconditioner: to a thousandth of the first
     // residual, which a start needs no closer.
     std::vector<double> r(nodes.size()), z(nodes.size()), p(nodes.size()), ap(nodes.size()), diagonal(nodes.size());
-    each(nodes.size(), [&](size_t n) { double sum = 0; for (size_t at = first[n]; at < first[n + 1]; ++at) sum += weight[entry[at] % 3] * weight[entry[at] % 3]; diagonal[n] = sum; });
+    each(nodes.size(), [&](size_t n) { double sum = 0; for (size_t at = first[n]; at < first[n + 1]; ++at) sum += entryWeight[at] * entryWeight[at]; diagonal[n] = sum; });
     apply(u, r, true);
     each(nodes.size(), [&](size_t n) { r[n] = -r[n]; z[n] = diagonal[n] > 0 ? r[n] / diagonal[n] : 0.; p[n] = z[n]; });
     double rz = product(r, z);
