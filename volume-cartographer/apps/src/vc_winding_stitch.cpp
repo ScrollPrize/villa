@@ -5,8 +5,8 @@
 // grids: each has slid along the sheet on its own. So each section is first laid on the grid of the surface joined so
 // far, by the 2D match of the two surfaces where they meet (geometry/WindingSlab.hpp, alignWindingSurface), and the two
 // are then joined along a seam (joinWindingSurfaces): where they lie nearest each other, going over from one to the
-// other across `blend` voxels. The joined surface is then flattened (evenWindingSurface without a field: its points
-// moved within it until its cells are squares of the step).
+// other across `blend` voxels. The joined surface is then flattened as a whole (flattenWindingSurface: flat places
+// of a coarse grid of its points solved in scale space, the surface read again on the even grid of that plane).
 //
 // Keys:
 //   sections   the sections' folders (vc_winding_unwrap's sections/<k>/: surface/, section.json), any order; they must
@@ -16,6 +16,9 @@
 //   reach      voxels of arc at the end of one section and the start of the next that are matched (8192)
 //   within     a point is matched to the other surface within this many voxels (40: under the distance of two wraps)
 //   flatten    false: the joined surface is not flattened (true)
+//   flatten_cell, flatten_steps, flatten_rate   the flattening's coarse grid, voxels (128), its Adam steps (2000) and
+//              their first length in coarse cells (0.02)
+//   device     CUDA device of the flattening (-1: the host)
 //   render     optional, as vc_winding_unwrap's: flattened.jpg (stitched.jpg without `flatten`)
 //   workers    32
 // Output: stitched/ (tifxyz, the joined surface), flattened/ (tifxyz), seam_<a>_<b>.png (an overlap's distance between
@@ -119,24 +122,17 @@ int run(const Json& cfg)
     const bool flatten = cfg.value("flatten", true);
     if (flatten) {
         const auto began = Clock::now();
-        // Flattened at the placed points; those unplaced in the joined surface stay so. (The flattening takes odd
-        // sides: an unplaced last row or column more where a side is even.)
-        if (joined.rows % 2 == 0) joined = padded(joined, 0, 1);
-        if (joined.columns % 2 == 0) {
-            WindingSurface wider;
-            wider.rows = joined.rows; wider.columns = joined.columns + 1;
-            wider.xyz.assign(std::size_t(3 * wider.rows * wider.columns), NAN); wider.valid.assign(std::size_t(wider.rows * wider.columns), 0);
-            for (int64_t r = 0; r < joined.rows; ++r) {
-                std::copy_n(joined.xyz.begin() + std::ptrdiff_t(3 * r * joined.columns), 3 * joined.columns, wider.xyz.begin() + std::ptrdiff_t(3 * r * wider.columns));
-                std::copy_n(joined.valid.begin() + std::ptrdiff_t(r * joined.columns), joined.columns, wider.valid.begin() + std::ptrdiff_t(r * wider.columns));
-            }
-            joined = std::move(wider);
-        }
-        auto flat = vc::geometry::evenWindingSurface(joined, step, workers);
-        flat.valid = joined.valid;
-        report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"seconds", std::chrono::duration<double>(Clock::now() - began).count()}};
+        vc::geometry::WindingFlattenOptions options;
+        options.coarse = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flatten_cell", 128.) / step)));
+        options.steps = cfg.value("flatten_steps", 2000); options.rate = cfg.value("flatten_rate", .02);
+        options.device = cfg.value("device", -1); options.workers = workers; options.tell = tell;
+        vc::geometry::WindingFlattenReport flattened;
+        auto flat = vc::geometry::flattenWindingSurface(joined, step, options, &flattened);
+        report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"seconds", std::chrono::duration<double>(Clock::now() - began).count()},
+                               {"solve_seconds", flattened.solveSeconds}, {"read_seconds", flattened.readSeconds}, {"coarse_points", flattened.points},
+                               {"levels", flattened.levels}, {"energy_first_last", {flattened.first, flattened.last}}, {"rows", flat.rows}, {"columns", flat.columns}};
         writeSurface(out / "flattened", flat, step);
-        tell("flattened: edges p1/median/p99/max " + report["flattened"]["edges_p1_median_p99_max"].dump() + ", " + report["flattened"]["seconds"].dump() + " s");
+        tell("flattened: " + report["flattened"].dump());
         joined = std::move(flat);
     }
     if (cfg.contains("render")) { report["render"] = render(joined, step, cfg.at("render"), out / (flatten ? "flattened.jpg" : "stitched.jpg")); tell("rendered " + report["render"].dump()); }

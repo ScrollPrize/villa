@@ -1,6 +1,7 @@
 #pragma once
 // The winding field levels (geometry/WindingFieldKernels.hpp) solved, and a surface fitted to a field
 // (geometry/WindingSurfaceFitKernels.hpp), on a CUDA device.
+#include "geometry/WindingFlattenKernels.hpp"
 #include "geometry/WindingSurfaceFitKernels.hpp"
 
 namespace vc::geometry::winding_field {
@@ -18,5 +19,9 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
 // those before it.
 // fitSurface (geometry/WindingSurfaceFitKernels.hpp) on `device`.
 SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz, int device);
+
+// flattenPlaces (geometry/WindingFlattenKernels.hpp) on `device`.
+std::vector<double> flattenPlacesCuda(FlattenGrid grid, const std::vector<double>& xyz, const std::vector<uint8_t>& valid, double unit, int steps, double rate,
+                                      FlattenOutcome& outcome, const std::function<void(const std::string&)>& tell, int device);
 
 }

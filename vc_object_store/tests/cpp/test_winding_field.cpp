@@ -273,6 +273,39 @@ void surfacesJoined()
     }
 }
 
+// A part of a cylinder whose grid is uneven along the turn (its columns bunched and spread) and sheared: flattened, its
+// points are a step apart along the rows and the columns, and they still lie on the cylinder.
+void surfaceFlattened()
+{
+    const int64_t rows = 97, columns = 193;
+    const double step = 4, radius = 300;
+    WindingSurface s;
+    s.rows = rows; s.columns = columns;
+    s.xyz.resize(size_t(3 * rows * columns)); s.valid.assign(size_t(rows * columns), 1);
+    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
+        const size_t n = size_t(r * columns + c);
+        const double arc = step * double(c) + 10 * std::sin(double(c) / 15) + .2 * step * double(r), height = step * double(r) + 6 * std::sin(double(c) / 30);
+        s.xyz[3*n] = radius * std::cos(arc / radius); s.xyz[3*n+1] = radius * std::sin(arc / radius); s.xyz[3*n+2] = height;
+    }
+    WindingFlattenOptions options;
+    options.coarse = 4; options.workers = 4;
+    WindingFlattenReport report;
+    const auto flat = flattenWindingSurface(s, step, options, &report);
+    require(report.last < 1e-3 * report.first, "the flattening did not lower its energy");
+    int64_t edges = 0, off = 0;
+    for (int64_t r = 0; r + 1 < flat.rows; ++r) for (int64_t c = 0; c + 1 < flat.columns; ++c) {
+        const size_t n = size_t(r * flat.columns + c);
+        if (!flat.valid[n]) continue;
+        require(std::abs(std::hypot(flat.xyz[3*n], flat.xyz[3*n+1]) - radius) < .05, "a flattened point is off the surface");
+        for (const size_t m : {n + 1, n + size_t(flat.columns)}) if (flat.valid[m]) {
+            const double length = std::sqrt((flat.xyz[3*n] - flat.xyz[3*m]) * (flat.xyz[3*n] - flat.xyz[3*m]) + (flat.xyz[3*n+1] - flat.xyz[3*m+1]) * (flat.xyz[3*n+1] - flat.xyz[3*m+1]) +
+                                            (flat.xyz[3*n+2] - flat.xyz[3*m+2]) * (flat.xyz[3*n+2] - flat.xyz[3*m+2]));
+            ++edges; off += std::abs(length - step) > .03 * step;
+        }
+    }
+    require(edges > rows * columns && off * 100 < edges, "the flattened surface's points are not a step apart");
+}
+
 int main(int argc, char** argv)
 {
     try {
@@ -281,6 +314,7 @@ int main(int argc, char** argv)
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
         for (const bool graded : {false, true}) fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1, graded);
         surfacesJoined();
+        surfaceFlattened();
         fieldInABand(argc > 1 ? std::atoi(argv[1]) : -1);
     } catch (const std::exception& error) {
         std::cerr << "test_winding_field: " << error.what() << '\n';

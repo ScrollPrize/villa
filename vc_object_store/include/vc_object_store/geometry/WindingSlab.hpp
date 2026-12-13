@@ -199,4 +199,16 @@ struct WindingAligned { WindingSurface surface; std::int64_t firstColumn = 0, fi
 WindingAligned alignWindingSurface(const WindingSurface& left, const WindingSurface& right, std::int64_t reach, double within, std::int64_t stride,
                                    std::size_t workers, WindingAlignReport* report = nullptr);
 
+// `surface` (points `step` voxels apart, nearly even already) flattened as a whole: laid out anew so that its points
+// are `step` apart along the rows and the columns everywhere, whatever it takes over a long way (a bend of the whole
+// strip, sections of it sheared against each other). Every `coarse`-th point of its rows and columns takes a flat
+// place at which the edges and diagonals between those points are as long in the plane as on the surface (solved in
+// scale space on `device`, -1: on the host; geometry/WindingFlattenKernels.hpp), and the surface is read again on the
+// even grid of that plane (between its points), so what lies between the taken points keeps its shape.
+// The report: the pyramid's levels, the energy before and after (the squared differences of the squared lengths, in
+// units of the coarse step), seconds of the solve and of the reading.
+struct WindingFlattenOptions { std::int64_t coarse = 8; int steps = 2000; double rate = .02; int device = -1; std::size_t workers = 32; std::function<void(const std::string&)> tell; };
+struct WindingFlattenReport { int levels = 0; double first = 0, last = 0, solveSeconds = 0, readSeconds = 0; std::int64_t points = 0; };
+WindingSurface flattenWindingSurface(const WindingSurface& surface, double step, const WindingFlattenOptions& options = {}, WindingFlattenReport* report = nullptr);
+
 }

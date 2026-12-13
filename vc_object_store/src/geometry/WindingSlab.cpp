@@ -1111,4 +1111,84 @@ WindingAligned alignWindingSurface(const WindingSurface& left, const WindingSurf
     return out;
 }
 
+WindingSurface flattenWindingSurface(const WindingSurface& surface, double step, const WindingFlattenOptions& options, WindingFlattenReport* report)
+{
+    const int64_t coarse = options.coarse;
+    if (coarse < 1 || !(step > 0) || surface.rows < 2 * coarse || surface.columns < 2 * coarse) throw std::invalid_argument("flattenWindingSurface: the surface is smaller than two coarse cells");
+    const auto started = std::chrono::steady_clock::now();
+    const auto since = [](std::chrono::steady_clock::time_point from) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
+    // Every `coarse`-th point (the last rows and columns short of a whole coarse cell are read by the cell before).
+    winding_field::FlattenGrid grid{(surface.rows - 1) / coarse + 1, (surface.columns - 1) / coarse + 1};
+    std::vector<double> xyz(size_t(3 * grid.rows * grid.columns), 0.);
+    std::vector<uint8_t> valid(size_t(grid.rows * grid.columns), 0);
+    for (int64_t r = 0; r < grid.rows; ++r) for (int64_t c = 0; c < grid.columns; ++c) {
+        const size_t from = size_t(r * coarse * surface.columns + c * coarse), to = size_t(r * grid.columns + c);
+        if (!surface.valid[from]) continue;
+        valid[to] = 1;
+        std::copy_n(surface.xyz.begin() + ptrdiff_t(3 * from), 3, xyz.begin() + ptrdiff_t(3 * to));
+    }
+    winding_field::FlattenOutcome outcome;
+    std::vector<double> places;
+    if (options.device >= 0) {
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+        places = winding_field::flattenPlacesCuda(grid, xyz, valid, step * double(coarse), options.steps, options.rate, outcome, options.tell, options.device);
+#else
+        throw std::runtime_error("this build has no CUDA winding flatten (VC_OBJECT_STORE_WITH_CUDA)");
+#endif
+    } else {
+        winding_field::HostBackend host{options.workers};
+        places = winding_field::flattenPlaces(host, grid, xyz, valid, step * double(coarse), options.steps, options.rate, outcome, options.tell);
+    }
+    const double solved = since(started);
+    // The even grid of the plane: `coarse` points per unit, from the least place of a placed point on.
+    double low[2] = {1e300, 1e300}, high[2] = {-1e300, -1e300};
+    for (size_t n = 0; n < valid.size(); ++n) if (valid[n]) for (int k = 0; k < 2; ++k) { low[k] = std::min(low[k], places[2*n + size_t(k)]); high[k] = std::max(high[k], places[2*n + size_t(k)]); }
+    if (!(high[0] > low[0]) || !(high[1] > low[1])) throw std::runtime_error("flattenWindingSurface: the surface has no placed coarse cells");
+    WindingSurface out;
+    out.columns = int64_t(std::floor((high[0] - low[0]) * double(coarse))) + 1; out.rows = int64_t(std::floor((high[1] - low[1]) * double(coarse))) + 1;
+    const double none = std::numeric_limits<double>::quiet_NaN();
+    out.xyz.assign(size_t(3 * out.rows * out.columns), none); out.valid.assign(size_t(out.rows * out.columns), 0);
+    // Every coarse cell of four placed points as two triangles in the plane: the grid's points within one are read
+    // from the surface at the triangle's place of them. (Triangles lie side by side in the plane; where a fold has
+    // put one over another, the one read last stands.)
+    const auto readingStarted = std::chrono::steady_clock::now();
+    objects::parallelFor(size_t(grid.rows - 1), options.workers, [&](size_t line) {
+        const int64_t r = int64_t(line);
+        for (int64_t c = 0; c + 1 < grid.columns; ++c) {
+            const int64_t corner[4] = {r * grid.columns + c, r * grid.columns + c + 1, (r + 1) * grid.columns + c + 1, (r + 1) * grid.columns + c};
+            if (!valid[size_t(corner[0])] || !valid[size_t(corner[1])] || !valid[size_t(corner[2])] || !valid[size_t(corner[3])]) continue;
+            const double cornerRow[4] = {double(r), double(r), double(r + 1), double(r + 1)}, cornerColumn[4] = {double(c), double(c + 1), double(c + 1), double(c)};
+            for (const auto& triangle : {std::array<int, 3>{0, 1, 2}, std::array<int, 3>{0, 2, 3}}) {
+                double u[3], v[3];
+                for (int k = 0; k < 3; ++k) { u[k] = (places[size_t(2 * corner[triangle[size_t(k)]])] - low[0]) * double(coarse); v[k] = (places[size_t(2 * corner[triangle[size_t(k)]] + 1)] - low[1]) * double(coarse); }
+                const double det = (u[1] - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (v[1] - v[0]);
+                if (!(std::fabs(det) > 1e-12)) continue;
+                const int64_t columnFrom = std::max<int64_t>(0, int64_t(std::ceil(std::min({u[0], u[1], u[2]})))), columnTo = std::min(out.columns - 1, int64_t(std::floor(std::max({u[0], u[1], u[2]}))));
+                const int64_t rowFrom = std::max<int64_t>(0, int64_t(std::ceil(std::min({v[0], v[1], v[2]})))), rowTo = std::min(out.rows - 1, int64_t(std::floor(std::max({v[0], v[1], v[2]}))));
+                for (int64_t i = rowFrom; i <= rowTo; ++i) for (int64_t j = columnFrom; j <= columnTo; ++j) {
+                    const double w1 = ((double(j) - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (double(i) - v[0])) / det, w2 = ((u[1] - u[0]) * (double(i) - v[0]) - (double(j) - u[0]) * (v[1] - v[0])) / det, w0 = 1 - w1 - w2;
+                    if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9) continue;
+                    // On the surface's own grid.
+                    const double weights[3] = {w0, w1, w2};
+                    double row = 0, column = 0;
+                    for (int k = 0; k < 3; ++k) { row += weights[k] * cornerRow[triangle[size_t(k)]]; column += weights[k] * cornerColumn[triangle[size_t(k)]]; }
+                    row = std::clamp(row * double(coarse), 0., double(surface.rows - 1)); column = std::clamp(column * double(coarse), 0., double(surface.columns - 1));
+                    const int64_t r0 = std::min<int64_t>(int64_t(row), surface.rows - 2), c0 = std::min<int64_t>(int64_t(column), surface.columns - 2);
+                    const double fr = row - double(r0), fc = column - double(c0);
+                    const size_t a = size_t(r0 * surface.columns + c0), b = a + size_t(surface.columns), to = size_t(i * out.columns + j);
+                    if (!surface.valid[a] || !surface.valid[a + 1] || !surface.valid[b] || !surface.valid[b + 1]) continue;
+                    for (size_t k = 0; k < 3; ++k)
+                        out.xyz[3*to + k] = (1 - fr) * ((1 - fc) * surface.xyz[3*a + k] + fc * surface.xyz[3*(a + 1) + k]) + fr * ((1 - fc) * surface.xyz[3*b + k] + fc * surface.xyz[3*(b + 1) + k]);
+                    out.valid[to] = 1;
+                }
+            }
+        }
+    });
+    if (report) {
+        report->levels = outcome.levels; report->first = outcome.first; report->last = outcome.last; report->points = grid.rows * grid.columns;
+        report->solveSeconds = solved; report->readSeconds = since(readingStarted);
+    }
+    return out;
+}
+
 }

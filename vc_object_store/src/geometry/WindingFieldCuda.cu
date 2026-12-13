@@ -50,4 +50,14 @@ SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit,
     return outcome;
 }
 
+std::vector<double> flattenPlacesCuda(FlattenGrid grid, const std::vector<double>& xyz, const std::vector<uint8_t>& valid, double unit, int steps, double rate,
+                                      FlattenOutcome& outcome, const std::function<void(const std::string&)>& tell, int device)
+{
+    check(cudaSetDevice(device), "cudaSetDevice");
+    CudaBackend backend;
+    auto places = flattenPlaces(backend, grid, xyz, valid, unit, steps, rate, outcome, tell);
+    check(cudaGetLastError(), "winding flatten kernels");
+    return places;
+}
+
 }
