@@ -787,8 +787,7 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         auto before = std::move(field);
         options.before = firstStage ? initial : &before;
         if (!firstStage && band.levelBand) options.around = &before;
-        options.joint = !firstStage && band.joint && options.cell >= band.jointCell;
-        if (band.joint && !firstStage && !options.joint) options.levels = 1;
+        options.joint = !firstStage && band.joint;
         // A tiled stage: the tiles (of the grid as the stage before left it) with a point off the sheet, and the
         // field around those alone.
         const bool tiled = !firstStage && band.tileCell > 0 && options.cell <= band.tileCell && onSheet.size() == reference.valid.size();

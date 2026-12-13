@@ -126,9 +126,6 @@ struct WindingBandOptions {
     // (`levelBand`), so it is centred anew at every stage; with `joint` its `levels` are one system
     // (WindingFieldOptions::joint).
     bool levelBand = false, joint = false, movingGuide = false;  // movingGuide: WindingFieldOptions
-    // With `joint`: the stages of a cell below this have one level with the coarser field held around it (the joined
-    // levels settle where the sheet lies on the coarser stages; a finer stage only sharpens that).
-    double jointCell = 0;
     // > 0: the stages of a cell of at most `tileCell` refine only where the stage before left the surface off the sheet.
     // The surface is cut into tiles of `tile` voxels a side; a tile with a point farther than half a step from the
     // sheet is refined: the stage's field has nodes around those tiles only (the field before holds elsewhere,
