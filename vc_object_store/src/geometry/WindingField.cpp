@@ -6,6 +6,7 @@
 #include "geometry/WindingFieldCuda.hpp"
 #endif
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <cmath>
@@ -357,6 +358,132 @@ void startWindingFieldDevice(int device)
 #endif
 }
 
+// The start of the nodes the field before has none at (`fresh`, of the nodes `near` that are `active`; `where` places
+// them): the field of the other nodes continued smoothly onto them. First each takes the value of the nearest node
+// with a field and that node's slope times the way from it (never another fresh node's: nothing adds up over the
+// nodes). Then the fresh nodes alone are solved, the others fixed, for the least squared second differences along the
+// axes: one continuation of value and slope over all of them, whatever order they came in. No samples and no limits
+// take part: it is a start that agrees with the field beside it, for the level's solve to begin from.
+// Returns the fresh nodes and the iterations.
+static std::array<int64_t,2> continueStart(const winding_field::PlacedNodes& where, const std::vector<winding_field::Place>& near, const std::vector<uint8_t>& active,
+                                           const std::vector<uint8_t>& fresh, const std::array<int64_t,3>& stride, std::vector<double>& value, size_t workers)
+{
+    const size_t none = std::numeric_limits<size_t>::max(), grain = 4096;
+    std::vector<int32_t> number(near.size(), -1);  // a fresh node's place among them
+    std::vector<size_t> nodes;
+    for (size_t c = 0; c < near.size(); ++c) if (active[c] && fresh[c]) { number[c] = int32_t(nodes.size()); nodes.push_back(c); }
+    if (nodes.empty()) return {0, 0};
+    const auto each = [&](size_t count, const auto& work) {
+        // (Few of them in one go: starting the workers costs more than the work.)
+        if (count < 16 * grain) { for (size_t n = 0; n < count; ++n) work(n); return; }
+        objects::parallelFor((count + grain - 1) / grain, workers, [&](size_t part) { for (size_t n = part * grain; n < std::min(count, (part + 1) * grain); ++n) work(n); });
+    };
+    // The active node `steps` along an axis from one (an active node is two nodes inside the box, so up to two steps stay in it).
+    const auto beside = [&](size_t c, int axis, int64_t steps) {
+        const auto at = where.at(int64_t(near[c]) + steps * stride[size_t(axis)]);
+        return at != where.nodes && active[size_t(at)] ? size_t(at) : none;
+    };
+    const auto ijk = [&](size_t c) { const int64_t m = int64_t(near[c]); return std::array<int64_t,3>{m % stride[1], m / stride[1] % (stride[2] / stride[1]), m / stride[2]}; };
+    std::vector<std::array<size_t,6>> sides(nodes.size());
+    each(nodes.size(), [&](size_t n) { for (int e = 0; e < 6; ++e) sides[n][size_t(e)] = beside(nodes[n], e / 2, e % 2 ? 1 : -1); });
+    // The nearest node with a field, ring by ring: what is handed on is that node, not a value.
+    std::vector<size_t> source(nodes.size(), none), next;
+    const auto apart = [&](size_t a, size_t b) { const auto p = ijk(a), q = ijk(b); int64_t sum = 0; for (size_t e = 0; e < 3; ++e) sum += (p[e] - q[e]) * (p[e] - q[e]); return sum; };
+    for (bool first = true, any = true; any; first = false) {
+        next = source;
+        std::atomic<bool> found{false};
+        each(nodes.size(), [&](size_t n) {
+            if (source[n] != none) return;
+            for (const size_t side : sides[n]) {
+                if (side == none) continue;
+                const size_t from = number[side] < 0 ? (first ? side : none) : (first ? none : source[size_t(number[side])]);
+                if (from != none && (next[n] == none || apart(nodes[n], from) < apart(nodes[n], next[n]))) next[n] = from;
+            }
+            if (next[n] != none) found = true;
+        });
+        source.swap(next);
+        any = found;
+    }
+    std::vector<double> u(nodes.size());
+    each(nodes.size(), [&](size_t n) {
+        u[n] = value[nodes[n]];
+        const size_t from = source[n];
+        if (from == none) return;
+        const auto here = ijk(nodes[n]), there = ijk(from);
+        double start = value[from];
+        for (int a = 0; a < 3; ++a) {
+            // Its slope from the nodes with a field beside it: both sides, or the one there is.
+            size_t low = beside(from, a, -1), high = beside(from, a, 1);
+            if (low != none && number[low] >= 0) low = none;
+            if (high != none && number[high] >= 0) high = none;
+            const double slope = low != none && high != none ? .5 * (value[high] - value[low]) : high != none ? value[high] - value[from] : low != none ? value[from] - value[low] : 0.;
+            start += slope * double(here[size_t(a)] - there[size_t(a)]);
+        }
+        u[n] = start;
+    });
+    // The second differences with a fresh node: per fresh node and axis the one it is the middle of, and those it is
+    // an end of whose nodes before it (the middle, then the low end) are not fresh.
+    struct Line { std::array<int32_t,3> node; double fixed; };  // a node of the fresh ones, or -1 and its part in `fixed`
+    std::vector<std::vector<Line>> partLines((nodes.size() + grain - 1) / grain);
+    objects::parallelFor(partLines.size(), workers, [&](size_t part) {
+        for (size_t n = part * grain; n < std::min(nodes.size(), (part + 1) * grain); ++n) for (int a = 0; a < 3; ++a) {
+            const size_t c = nodes[n];
+            const auto line = [&](size_t low, size_t middle, size_t high) {
+                if (low == none || middle == none || high == none) return;
+                Line out{{number[low], number[middle], number[high]}, 0.};
+                const size_t of[3] = {low, middle, high};
+                for (int e = 0; e < 3; ++e) if (out.node[size_t(e)] < 0) out.fixed += (e == 1 ? -2. : 1.) * value[of[e]];
+                partLines[part].push_back(out);
+            };
+            const size_t low = sides[n][size_t(2 * a)], high = sides[n][size_t(2 * a + 1)];
+            line(low, c, high);
+            if (high != none && number[high] < 0) line(c, high, beside(c, a, 2));
+            if (low != none && number[low] < 0) if (const size_t far = beside(c, a, -2); far != none && number[far] < 0) line(far, low, c);
+        }
+    });
+    std::vector<Line> lines;
+    for (const auto& part : partLines) lines.insert(lines.end(), part.begin(), part.end());
+    // Per fresh node its lines, as (line * 3 + which node of it).
+    std::vector<size_t> first(nodes.size() + 1, 0), entry;
+    for (const Line& line : lines) for (const int32_t n : line.node) if (n >= 0) ++first[size_t(n) + 1];
+    for (size_t n = 0; n < nodes.size(); ++n) first[n + 1] += first[n];
+    entry.resize(first.back());
+    { auto to = first; for (size_t l = 0; l < lines.size(); ++l) for (size_t e = 0; e < 3; ++e) if (lines[l].node[e] >= 0) entry[to[size_t(lines[l].node[e])]++] = l * 3 + e; }
+    const double weight[3] = {1, -2, 1};
+    std::vector<double> across(lines.size());
+    // out = the lines' differences of `in` (and their fixed parts, `whole`), gathered on the fresh nodes.
+    const auto apply = [&](const std::vector<double>& in, std::vector<double>& out, bool whole) {
+        each(lines.size(), [&](size_t l) {
+            double sum = whole ? lines[l].fixed : 0.;
+            for (size_t e = 0; e < 3; ++e) if (lines[l].node[e] >= 0) sum += weight[e] * in[size_t(lines[l].node[e])];
+            across[l] = sum;
+        });
+        each(nodes.size(), [&](size_t n) { double sum = 0; for (size_t at = first[n]; at < first[n + 1]; ++at) sum += weight[entry[at] % 3] * across[entry[at] / 3]; out[n] = sum; });
+    };
+    const auto product = [&](const std::vector<double>& a, const std::vector<double>& b) { double sum = 0; for (size_t n = 0; n < a.size(); ++n) sum += a[n] * b[n]; return sum; };
+    // Conjugate gradients, each node's own second differences as the preconditioner: to a thousandth of the first
+    // residual, which a start needs no closer.
+    std::vector<double> r(nodes.size()), z(nodes.size()), p(nodes.size()), ap(nodes.size()), diagonal(nodes.size());
+    each(nodes.size(), [&](size_t n) { double sum = 0; for (size_t at = first[n]; at < first[n + 1]; ++at) sum += weight[entry[at] % 3] * weight[entry[at] % 3]; diagonal[n] = sum; });
+    apply(u, r, true);
+    each(nodes.size(), [&](size_t n) { r[n] = -r[n]; z[n] = diagonal[n] > 0 ? r[n] / diagonal[n] : 0.; p[n] = z[n]; });
+    double rz = product(r, z);
+    const double stop = 1e-6 * rz;
+    int64_t iterations = 0;
+    for (; iterations < 200 && rz > stop && rz > 0; ++iterations) {
+        apply(p, ap, false);
+        const double pap = product(p, ap);
+        if (!(pap > 0)) break;
+        const double alpha = rz / pap;
+        each(nodes.size(), [&](size_t n) { u[n] += alpha * p[n]; r[n] -= alpha * ap[n]; z[n] = diagonal[n] > 0 ? r[n] / diagonal[n] : 0.; });
+        const double after = product(r, z);
+        each(nodes.size(), [&](size_t n) { p[n] = z[n] + after / rz * p[n]; });
+        rz = after;
+    }
+    each(nodes.size(), [&](size_t n) { value[nodes[n]] = u[n]; });
+    return {int64_t(nodes.size()), iterations};
+}
+
 WindingField solveWindingField(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
                                std::span<const double> boundXyz, std::span<const double> boundLow,
                                std::span<const double> boundHigh, std::span<const double> boundWeight,
@@ -652,6 +779,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                     double value;
                     if (!held(*options.before, nodePoint(near[c]), value)) {
                         if (!options.around) { active[c] = 0; return; }
+                        // (What it starts as where no node with the field before is to be reached: else see continueStart.)
                         fresh[c] = 1;
                         const size_t q = size_t(nearest[c]);
                         value = dot(minus(nodePoint(near[c]), pointAt(sheetPoints, q)), pointAt(sheetNormals, q)) / options.spacing;
@@ -710,6 +838,11 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                         whole[c] = any;
                     });
                     active = std::move(whole);
+                    if (options.around && !begun.empty()) {
+                        const auto continued = continueStart(where, near, active, fresh, stride, begun, inner);
+                        if (options.progress && continued[0]) options.progress("winding field band, " + std::to_string(cell) + "-voxel level: " + std::to_string(continued[0]) +
+                            " nodes without the field before start as its continuation, " + std::to_string(continued[1]) + " iterations");
+                    }
                 }
                 lap("whole cells");
                 solved.assign(active.size(), 0);
