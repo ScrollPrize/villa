@@ -434,10 +434,14 @@ def run_recheck(pipeline, params):
 def holdout_identity(pipeline):
     """What judging the hold-out set decided: the answer per unit, nothing else, as the
     event log holds them (`Record.logged_holdout`): an answer logged whose rewrite of
-    `holdout.json` failed makes the scores of the answers before it stale."""
+    `holdout.json` failed makes the scores of the answers before it stale. A `holdout.json`
+    behind the log is a change too, so Score runs and rewrites it, even if the answers are
+    back to the ones it scored."""
     if not pipeline.record.exists(rec.HOLDOUT):
         return {}
-    return answers_of(pipeline.record.logged_holdout())
+    on_file = pipeline.record.read(rec.HOLDOUT)
+    held = rec.with_logged_answers(on_file, pipeline.record.events())
+    return answers_of(held) | ({"behind": True} if held is not on_file else {})
 
 
 def answers_of(held):
@@ -489,7 +493,7 @@ def run_score(pipeline, params):
     pair = pipeline.record.read(rec.PAIR)
     unit = fit_unit(pipeline)          # the transform and its metadata, of one fit
     transform, fit = unit.transform, unit.fit
-    held = pipeline.record.logged_holdout()     # the answers the log holds, if the file is behind
+    held = pipeline.record.current_holdout()     # and holdout.json brought in step with the log
     # The answers these scores are made of, for the stamp: if one changed after the job read
     # its inputs and changes back before it ends, the scores are stale, not done.
     pipeline.ran_on("score", "judge-holdout", digest_json(answers_of(held)))

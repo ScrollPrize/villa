@@ -174,7 +174,7 @@ ones bound, and its decision's), and a score below the bar needs an override nam
 misses. A record whose answers changed after it was stored is left out (and holds its pair's
 older records back) until it is decided and stored again. So is a pipeline record whose event
 log holds an answer its `holdout.json` does not (the rewrite after it failed: the log is the
-answers' source, and Score reads them from it), and one whose decision names no scores and
+answers' source, and Score reads them from it and brings `holdout.json` in step), and one whose decision names no scores and
 whose log does not show the scores it was made on. The event log is read for this, not
 released, so a release is checked on its shipped files alone. The release is written beside `OUT`
 and moved there whole, so a failed release leaves nothing. `check` runs on a release as on any records folder, and checks that binding and those answers before it

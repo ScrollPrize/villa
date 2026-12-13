@@ -96,7 +96,7 @@ def page(directory):
     pick_all(directory)
     shown = Reviews(directory.parent, BY, auto_advance=False).blind(directory.name)
     return {"round": shown["round"]["id"], "fit": shown["fit"], "basis": shown.get("basis"),
-            "scores": shown["scores"]}
+            "scores": shown["scores"], "picks": [item["choice"] for item in shown["round"]["items"]]}
 
 
 def decide_on(directory, publish, shown, reason=""):
@@ -104,7 +104,7 @@ def decide_on(directory, publish, shown, reason=""):
     reviews = Reviews(directory.parent, BY, auto_advance=False)
     try:
         return reviews.decide(directory.name, publish, reason, round_id=shown["round"],
-                              fit_id=shown["fit"], basis=shown["basis"])
+                              fit_id=shown["fit"], basis=shown["basis"], picks=shown["picks"])
     except TypeError:                            # a server that takes no basis
         return reviews.decide(directory.name, publish, reason, round_id=shown["round"],
                               fit_id=shown["fit"])
@@ -309,7 +309,7 @@ def test_b_a_page_from_before_rescoring_gets_a_409_over_http(tmp_path, scored):
     try:
         status, body = server.post("/api/pairs/a/decide", {"publish": "bend", "reason": "note",
                                                            "round": shown["round"], "fit": shown["fit"],
-                                                           "basis": shown["basis"]})
+                                                           "basis": shown["basis"], "picks": shown["picks"]})
         assert status == 409 and "reload" in body["error"]
         status, body = server.post("/api/pairs/a/decide", {"publish": "bend", "reason": "note",
                                                            "round": shown["round"], "fit": shown["fit"]})
@@ -317,7 +317,7 @@ def test_b_a_page_from_before_rescoring_gets_a_409_over_http(tmp_path, scored):
         fresh = page(directory)
         status, body = server.post("/api/pairs/a/decide", {"publish": "affine", "reason": "19 will do",
                                                            "round": fresh["round"], "fit": fresh["fit"],
-                                                           "basis": fresh["basis"]})
+                                                           "basis": fresh["basis"], "picks": fresh["picks"]})
         assert status == 200, body
     finally:
         server.close()

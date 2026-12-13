@@ -137,7 +137,8 @@ def decide(directory, publish):
     pick_all(directory)
     reviews = Reviews(directory.parent, BY, auto_advance=False)
     shown = reviews.blind(directory.name)
-    reviews.decide(directory.name, publish, "", shown["round"]["id"], shown["fit"], shown.get("basis"))
+    reviews.decide(directory.name, publish, "", shown["round"]["id"], shown["fit"], shown.get("basis"),
+                   [item["choice"] for item in shown["round"]["items"]])
 
 
 def new_pair(root, name="a", pair="A"):

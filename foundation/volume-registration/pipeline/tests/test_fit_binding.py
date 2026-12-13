@@ -25,7 +25,7 @@ from volreg import cli, engine, filelock, release
 from volreg import record as rec
 from volreg import stages as pipeline_stages
 from volreg.engine import DONE, FAILED
-from volreg.review.server import Reviews, handler_for
+from volreg.review.server import Conflict, Reviews, handler_for
 
 from test_review_blockers import CONTEXT, REVIEWER, as_windows_locks, lock_kind  # noqa: F401 - a fixture
 import test_redo_release as fakes
@@ -62,9 +62,9 @@ def stand_ins(monkeypatch):
 class Shown(tuple):
     """The round and fit a page shows, as a pair, with the `basis` of the scores it shows."""
 
-    def __new__(cls, round_id, fit_id, basis=None):
+    def __new__(cls, round_id, fit_id, basis=None, picks=None):
         shown = super().__new__(cls, (round_id, fit_id))
-        shown.basis = basis
+        shown.basis, shown.picks = basis, picks
         return shown
 
 
@@ -73,7 +73,7 @@ def page(directory):
     and the scores it shows (by their basis)."""
     shown = Reviews(directory.parent, BY, auto_advance=False).blind(directory.name)
     return Shown(shown["round"]["id"], shown.get("fit") or (shown["round"].get("candidates") or [None])[0],
-                 shown.get("basis"))
+                 shown.get("basis"), [item["choice"] for item in shown["round"]["items"]])
 
 
 def decide_shown(directory, publish, shown, reason=""):
@@ -82,7 +82,7 @@ def decide_shown(directory, publish, shown, reason=""):
     reviews = Reviews(directory.parent, BY, auto_advance=False)
     try:
         return reviews.decide(directory.name, publish, reason, round_id=round_id, fit_id=fit_id,
-                              basis=getattr(shown, "basis", None))
+                              basis=getattr(shown, "basis", None), picks=getattr(shown, "picks", None))
     except TypeError:                     # a server that takes no round or fit
         return reviews.decide(directory.name, publish, reason)
 
@@ -485,9 +485,10 @@ def test_an_old_round_sent_over_http_is_refused_with_a_conflict(tmp_path, stand_
         assert status == 409, (body, status, reply)
         assert "reload" in reply["error"]
     assert rec.Record(directory).read(rec.FINAL_REVIEW)["decision"]["fit"] == "f001"
+    shown = page(directory)
     status, reply = server.post("/api/pairs/a/decide", {"publish": "affine", "reason": "",
                                                         "round": "c002", "fit": "f002",
-                                                        "basis": page(directory).basis})
+                                                        "basis": shown.basis, "picks": shown.picks})
     assert status == 200, reply
     decision = rec.Record(directory).read(rec.FINAL_REVIEW)["decision"]
     assert (decision["fit"], decision["publish"], decision.get("round")) == ("f002", "affine", "c002")
@@ -500,7 +501,8 @@ def test_an_unanswered_round_is_refused_over_http(tmp_path, stand_ins, server):
     drain(directory)
     scores = pipeline_stages.reviewed_unit(pipeline_stages.pipeline(directory)).basis   # current
     status, reply = server.post("/api/pairs/a/decide", {"publish": "bend", "reason": "",
-                                                        "round": "c001", "fit": "f001", "basis": scores})
+                                                        "round": "c001", "fit": "f001", "basis": scores,
+                                                        "picks": [None]})
     assert status == 409 and "round" in reply["error"]
     assert not rec.Record(directory).read(rec.FINAL_REVIEW).get("decision")
 
@@ -511,7 +513,7 @@ def test_the_blind_page_sends_the_round_and_fit_it_shows():
     page_source = (Path(pipeline_stages.__file__).parent / "review" / "blind.html").read_text(encoding="utf-8")
     call = page_source[page_source.index("/decide`"):]
     call = call[:call.index("})")]
-    assert "round: state.round.id" in call and "fit: state.fit" in call
+    assert "round: state.round.id" in call and "picks:" in call and "fit: state.fit" in call
 
 
 def test_the_blind_api_names_the_fit_of_a_completed_round(tmp_path, stand_ins):
@@ -822,6 +824,23 @@ def test_c_a_decided_round_that_grows_waits_for_its_new_items(tmp_path, stand_in
     pick_all(directory)
     pipeline = drain(directory)
     assert pipeline.states()["store"] == DONE
+
+
+def test_c_a_page_from_before_its_round_grew_cannot_decide(tmp_path, stand_ins):
+    """A decision must apply to the completed round shown to the reviewer: one grown under
+    the same id and answered since, with the same scores, is refused."""
+    directory = new_pair(tmp_path / "records")
+    drain(directory)
+    pick_all(directory)
+    shown = page(directory)
+    record = rec.Record(directory)
+    rounds = record.read(rec.FINAL_REVIEW)["rounds"]
+    rounds[-1]["items"].append({"patch": "p0002", "options": rounds[-1]["items"][0]["options"], "choice": None})
+    record.refresh_final(rounds)
+    pick_all(directory)
+    with pytest.raises(Conflict, match="grown"):
+        decide_shown(directory, "bend", shown)
+    decide_shown(directory, "bend", page(directory))
 
 
 def _store_paused_after_unlink_or_write(directory, held, go, out):

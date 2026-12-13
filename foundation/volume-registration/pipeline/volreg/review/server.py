@@ -29,8 +29,9 @@ migrated records, say, which have no pipeline to drive.
     POST /api/pairs/<pair>/note               {"patch": ..., "text": ...}
     POST /api/pairs/<pair>/pick               {"round": ..., "index": i, "choice": i or "unsure"/"none"}
     POST /api/pairs/<pair>/decide             {"publish": bend|affine|nothing, "reason": ...,
-                                               "round": ..., "fit": ..., "basis": ...}   (the round,
-                                               fit and scores shown; 409 if any is no longer current)
+                                               "round": ..., "picks": [...], "fit": ..., "basis": ...}
+                                               (the round, its picks, fit and scores shown; 409 if any
+                                               is no longer current)
 """
 
 import argparse
@@ -289,14 +290,14 @@ class Reviews:
     def pick(self, name, round_id, index, choice):
         self.record(name).blind_pick(round_id, int(index), choice, self.reviewer)
 
-    def decide(self, name, publish, reason, round_id=None, fit_id=None, basis=None):
+    def decide(self, name, publish, reason, round_id=None, fit_id=None, basis=None, picks=None):
         """The decision on the round, fit and scores the page showed (`round_id`, `fit_id`,
         and `basis`, which names the scores with the bar's verdict on them and the hold-out
         answers they were made of), checked against the bar: publishing a variant that misses
         it is an override, which needs a reason and names what it missed -- in the scores the
         page showed, the only ones a decision can be made on. The decision keeps the basis.
 
-        Conflict unless the round is the newest one, every item of it is answered, and it is
+        Conflict unless the round is the newest one, answered as the page showed (`picks`), and it is
         about the current fit, whose blind round is done (nothing it rests on is being made
         again), with scores of that fit, made of the answers there are, and they are the
         scores the page showed. All of it is checked while no job can stamp a result or a redo
@@ -305,8 +306,9 @@ class Reviews:
         across a redo or a rescoring, an old round's id, or an answer changed while the
         decision is made, is refused, never applied to the scores there are now."""
         pipeline = self.pipeline(name)
-        if not round_id or not fit_id or not basis:
-            raise Conflict("the page did not say which round, fit and scores it shows: reload it and decide again")
+        if not round_id or not fit_id or not basis or picks is None:
+            raise Conflict("the page did not say which round, picks, fit and scores it shows: reload it and "
+                           "decide again")
         with pipeline.steady():
             state = pipeline.states()["blind"]
             if state != engine.DONE:
@@ -325,6 +327,9 @@ class Reviews:
                 if any(item["choice"] is None for item in rounds[-1]["items"]):
                     raise Conflict(f"round {round_id} has unanswered items: finish the blind round "
                                    f"first (reload the page if you did)")
+                if [item["choice"] for item in rounds[-1]["items"]] != picks:
+                    raise Conflict(f"round {round_id} has grown or its picks changed since the page "
+                                   f"showed it: reload the page")
                 if fit_id != rounds[-1]["candidates"][0] or fit_id != unit.fit_id:
                     raise Conflict(f"the page shows {fit_id}, but the current fit is {unit.fit_id}: "
                                    f"reload the page")
@@ -518,7 +523,7 @@ def handler_for(reviews):
                     self.send_json({"ok": True})
                 elif action == "decide":
                     reviews.decide(name, body["publish"], body.get("reason"), body.get("round"),
-                                   body.get("fit"), body.get("basis"))
+                                   body.get("fit"), body.get("basis"), body.get("picks"))
                     self.send_json({"ok": True})
                 else:
                     raise KeyError(action)

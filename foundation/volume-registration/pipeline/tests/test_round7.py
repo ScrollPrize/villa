@@ -364,6 +364,28 @@ def test_an_answer_logged_whose_rewrite_of_holdout_json_failed_holds_back_the_pa
     assert check(root, capsys)[0] == 0
 
 
+@pytest.mark.parametrize("changed", [["cant-tell"], [rec.LINES_UP, "partly"]])
+def test_an_answer_logged_whose_rewrite_failed_and_scored_the_same_is_released(tmp_path, scored, monkeypatch,
+                                                                               capsys, changed):
+    """Normal continuation must reconcile a holdout.json behind its log even when the scores
+    made again are the same, or the log is back to the answers scored, so Store stays done
+    and Release takes the pair."""
+    root = tmp_path / "records"
+    directory = scored_on_nineteen(root)
+    decide_on(directory, "bend", page(directory), "19 will do")
+    assert drain(directory).states()["store"] == DONE
+    *before, last = changed
+    for value in before:
+        answer(directory, "p0001", value)
+    restore = refuse_replace_of(monkeypatch, rec.HOLDOUT)
+    with pytest.raises(PermissionError):
+        answer(directory, "p0001", last)                     # not lining up, as scored
+    restore()
+    assert drain(directory).states()["store"] == DONE
+    assert "A" in released(tmp_path, [root], "same")[0]
+    assert check(root, capsys)[0] == 0
+
+
 def test_the_holdout_page_shows_an_answer_logged_whose_rewrite_of_holdout_json_failed(tmp_path, scored, monkeypatch):
     """The page and index must calculate progress and the next patch from the same logged
     answers that drive the stages."""
