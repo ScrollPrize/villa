@@ -769,8 +769,8 @@ def test_trainer_p_grad_none_adamw_warmup_ema_decay_and_config_guard(tmp_path):
         load_v9_config(bad_cfg)
 
     # 5) Best selection score prefers accurate certified model over hallucinating one
-    s_good = compute_best_selection_score({"err_true_cert": 0.6, "wrap_count_mae": 0.05, "iso_precision_near": 0.95, "gt_k_coll_rate": 0.0})
-    s_bad = compute_best_selection_score({"err_true_cert": 0.6, "wrap_count_mae": 0.50, "iso_precision_near": 0.60, "gt_k_coll_rate": 0.15})
+    s_good = compute_best_selection_score({"err_true": 0.6, "wrap_count_mae": 0.05, "iso_precision_near": 0.95, "gt_k_coll_rate": 0.0})
+    s_bad = compute_best_selection_score({"err_true": 0.6, "wrap_count_mae": 0.50, "iso_precision_near": 0.60, "gt_k_coll_rate": 0.15})
     assert s_good < s_bad
 
 
@@ -780,7 +780,7 @@ def test_trainer_p_grad_none_adamw_warmup_ema_decay_and_config_guard(tmp_path):
 
 
 def test_infer_cube_all_windings_and_parabolic_ridge_snap():
-    """Verify marching-cubes/surface-nets masking removes air phantoms and parabolic ridge snap achieves < 0.05 vx."""
+    """Extract complete integer levels and test the standalone snap utility separately."""
     import torch
     from vesuvius.neural_tracing.winding_models.atlas_surface.model import normal_to_Q
     from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
@@ -807,12 +807,19 @@ def test_infer_cube_all_windings_and_parabolic_ridge_snap():
     assert sn_v.shape[0] > 100 and sn_f.shape[0] > 100
     assert abs(float(sn_v[:, 0].mean()) - 12.3) < 0.05
 
-    # Extract WITHOUT snap vs WITH parabolic ridge snap
-    res_raw = infer_cube_all_windings(band_p, Q, phi_96, snap_ridge=False, band_mask_thresh=0.45)
-    res_snap = infer_cube_all_windings(band_p, Q, phi_96, snap_ridge=True, band_mask_thresh=0.45)
-    # Phantom crossing in empty air at z=15.8 MUST be completely suppressed -> exactly 2 windings!
-    assert len(res_raw["windings"]) == 2
-    assert len(res_snap["windings"]) == 2
+    # Even the unsupported middle crossing is returned, with confidence metadata.
+    res_raw = infer_cube_all_windings(band_p, Q, phi_96)
+    assert [sheet["k"] for sheet in res_raw["windings"]] == [0, 1, 2]
+    middle = res_raw["windings"][1]
+    assert middle["band_p"].shape == (len(middle["verts_zyx"]),)
+    assert middle["band_p"].max() < .01
+    assert abs(res_raw["c_cube"]) > .01
+    with pytest.warns(DeprecationWarning):
+        legacy = infer_cube_all_windings(band_p, Q, phi_96, snap_ridge=True, band_mask_thresh=.45)
+    assert len(legacy["windings"]) == 3
+    for a, b in zip(res_raw["windings"], legacy["windings"]):
+        for key in ("verts_zyx", "faces", "band_p"):
+            assert (a[key] == b[key]).all()
 
     # Check parabolic ridge snap pulls vertices from off-peak (e.g. z=8.0) tightly onto true peak z=8.4!
     v_test = torch.tensor([[7.9, 16.0, 16.0], [8.9, 16.0, 16.0], [23.9, 16.0, 16.0]], dtype=torch.float32)
@@ -1175,7 +1182,7 @@ def test_audit_a3_curved_fold_and_fractional_phase_lock():
 
 
 def test_audit_extraction_aware_checkpoint_score():
-    """Verify empty, overfilled, and offset-biased predictions score strictly worse than clean extraction."""
+    """Band support cannot gate geometry or affect ranking except through the shared phase origin."""
     import torch
     from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_implicit_cube
     from vesuvius.neural_tracing.winding_models.atlas_surface.model import normal_to_Q
@@ -1229,17 +1236,27 @@ def test_audit_extraction_aware_checkpoint_score():
     m_bias, s_bias = _eval_and_score(band_shifted, phi_good)
 
     assert m_good["extract_recall"] > 0.99
-    assert m_empty["extract_recall"] == 0.0
-    assert m_empty["extract_err"] >= 11.9
+    assert m_empty["extract_recall"] == 1.0
+    assert m_empty["extract_err"] < 1.e-4 and m_empty["cert_extract_err"] < 1.e-4
+    assert m_empty["masked_extract_recall"] == 0 and m_empty["masked_extract_err"] == 12
+    assert m_empty["cert_extract_recall"] == 1 and m_empty["cert_extract_miss_rate"] == 0
     assert s_good < 0.5
-    assert s_empty > 10.0  # Empty extraction MUST be heavily penalized!
-    assert s_good < s_over
+    assert s_empty == pytest.approx(s_good, abs=1e-5)
+    # Uniform support can change the shared circular offset. Its effect must
+    # be accounted for entirely by geometry, with no separate Dice penalty.
+    assert s_over == compute_best_selection_score({
+        k: m_over[k] for k in ("err_true", "cert_extract_err", "gt_recall", "iso_precision_sup",
+                               "wrap_count_mae", "gt_k_coll_rate")
+    })
+    assert compute_best_selection_score(dict(m_good, band_dice=0., iso_precision_near=0.,
+                                               masked_cert_err=12., masked_extract_err=12.)) == s_good
+    assert compute_best_selection_score(dict(m_good, cert_extract_err=3.)) > s_good
     assert s_good < s_bias
 
     m_flat, _ = _eval_and_score(band_good, torch.zeros_like(phi_good))
     assert m_flat["extract_recall"] == 0
     assert m_flat["extract_miss_rate"] == 1
-    assert m_flat["masked_cert_err"] == 12
+    assert m_flat["cert_extract_err"] == m_flat["masked_cert_err"] == 12
     assert m_good["masked_cert_err"] < 0.01
     assert m_empty["masked_cert_err"] == 12
     assert m_empty["err_true_cert"] < 0.01

@@ -303,14 +303,17 @@ def extract_valid_quads_zyx(
     lower_zyx: np.ndarray,
     upper_zyx: np.ndarray,
     *,
-    jump: float = JUMP,
+    jump: float | None = JUMP,
 ) -> dict[str, np.ndarray]:
     """Extract valid native tifxyz quads overlapping `[lower_zyx, upper_zyx)` in `(z, y, x)` order.
+
+    Pass `jump=None` to trust the surface validity mask without measuring edge lengths.
 
     Returns dict with:
       - `quads_zyx`: `(Q, 4, 3)` float32 corners `(a, b, c, d)` = `(00, 10, 01, 11)` in global ZYX
       - `normals_zyx`: `(Q, 3)` float32 unit quad normals (consistently oriented by patch (u, v))
       - `areas`: `(Q,)` float32 exact two-triangle surface area per quad
+      - `cell_rc`: `(Q, 2)` native grid row and column of each accepted cell
       - `is_interior`: `(Q,)` bool True iff the quad is strictly interior to the patch's `(u, v)`
         validity grid (all 8 neighboring quads in the 3x3 `(u, v)` neighborhood are valid —
         rejects only open patch boundaries, never interior shared mesh edges).
@@ -318,8 +321,9 @@ def extract_valid_quads_zyx(
     zyx = np.ascontiguousarray(xyz[..., ::-1], dtype=np.float32)
     a, b, c, d = zyx[:-1, :-1], zyx[1:, :-1], zyx[:-1, 1:], zyx[1:, 1:]
     ok_grid = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
-    for p, q in ((a, b), (b, d), (d, c), (c, a)):
-        ok_grid &= np.linalg.norm(p - q, axis=-1) < float(jump)
+    if jump is not None:
+        for p, q in ((a, b), (b, d), (d, c), (c, a)):
+            ok_grid &= np.linalg.norm(p - q, axis=-1) < float(jump)
 
     # 1-cell erosion of the patch's (u, v) quad validity grid (computed BEFORE bbox crop!)
     gh, gw = ok_grid.shape
@@ -339,6 +343,7 @@ def extract_valid_quads_zyx(
     if not in_box.any():
         return {
             "quads_zyx": np.zeros((0, 4, 3), dtype=np.float32),
+            "cell_rc": np.zeros((0, 2), dtype=np.int32),
             "normals_zyx": np.zeros((0, 3), dtype=np.float32),
             "areas": np.zeros((0,), dtype=np.float32),
             "is_interior": np.zeros((0,), dtype=bool),
@@ -374,6 +379,7 @@ def extract_valid_quads_zyx(
     normals = (n_sum / np.maximum(n_len, 1e-6)).astype(np.float32)
     return {
         "quads_zyx": quads.astype(np.float32),
+        "cell_rc": np.stack((uv_rows, uv_cols), axis=1).astype(np.int32),
         "normals_zyx": normals,
         "areas": areas,
         "is_interior": interior_grid[in_box].astype(bool),
@@ -1906,6 +1912,13 @@ def _merge_certification_shards(base_index: dict, shard_dir: Path, args: argpars
             tot_final += diag["n_final_edges"]
             tot_patches += diag["n_certified_patches"]
 
+        if sk == "train_windows":
+            # Keep every training component, including patches entering a jittered
+            # crop outside the window's original, single-component assignment.
+            base_index["train_patch_graph"] = {
+                str(si): {str(pi): [component, k] for pi, (component, _, k) in assignments.items()}
+                for si, assignments in scroll_assign.items()
+            }
         n_cert_w, n_adj_p = assign_window_wrap_ids(
             base_index[sk], scroll_assign, present_by_split.get(sk, {})
         )
