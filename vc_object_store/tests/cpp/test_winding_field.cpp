@@ -239,38 +239,53 @@ void surfaceThroughItself()
 
 }
 
-// Two flat surfaces of one grid that overlap: the right one lies 3 above the left, but for a strip of the overlap's
-// columns where it is on it. The seam runs in that strip, and the joined surface is the left's before the overlap,
-// the right's after it and nowhere higher than the right one.
-void surfacesJoined()
+// Two grids on one cylinder that share a part of it: the second one's grid is shifted, stretched and sheared against
+// the first's, and it lies up to 3 off the cylinder in a patch of the shared part. Stitched, the points are the
+// first's before the shared part and the second's after it, the shift is found, all points lie on the cylinder but
+// near the patch, and the grid's edges keep their lengths.
+void surfacesStitched(int device)
 {
-    const int64_t rows = 40, leftColumns = 60, rightColumns = 70, overlap = 30, blend = 6;
-    const auto flat = [&](int64_t columns, int64_t first, bool right) {
+    const int64_t rows = 257, columns = 400, firstColumn = 240;
+    const double step = 4, radius = 2000;
+    const auto bump = [&](double u, double v) { const double d = std::hypot(u - 310 * step, v - 128 * step) / (20 * step); return d < 1 ? 3 * (1 - d * d) * (1 - d * d) : 0.; };
+    const auto grid = [&](bool second) {
         WindingSurface s;
         s.rows = rows; s.columns = columns;
         s.xyz.resize(size_t(3 * rows * columns)); s.valid.assign(size_t(rows * columns), 1);
         for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
+            // The place on the sheet (along the turn, along the axis): the second grid's (r, c) is the first's (r + 7 + 0.02 c, c + firstColumn - 5 + 0.03 r) but for the stretch.
+            const double u = second ? (double(c) * 1.01 + double(firstColumn) - 5 + .03 * double(r)) * step : double(c) * step;
+            const double v = second ? (double(r) - 7 - .02 * double(c)) * step : double(r) * step;
+            const double far = radius + (second ? bump(u, v) : 0.);
             const size_t n = size_t(r * columns + c);
-            const int64_t inOverlap = first + c - (leftColumns - overlap);
-            s.xyz[3*n] = double(first + c); s.xyz[3*n+1] = double(r);
-            s.xyz[3*n+2] = right && !(inOverlap >= 16 && inOverlap <= 24) ? 3. : 0.;
+            s.xyz[3*n] = far * std::cos(u / radius); s.xyz[3*n+1] = far * std::sin(u / radius); s.xyz[3*n+2] = v;
         }
         return s;
     };
-    const auto left = flat(leftColumns, 0, false), right = flat(rightColumns, leftColumns - overlap, true);
-    WindingSeamReport report;
-    const auto joined = joinWindingSurfaces(left, right, overlap, blend, &report);
-    require(joined.rows == rows && joined.columns == leftColumns - overlap + rightColumns, "the joined surface is not of the two's columns");
-    require(report.both == 1 && report.apart[2] == 3 && report.seam[2] == 0 && report.seamNormal[2] == 0, "the seam is not where the two surfaces meet");
-    for (int64_t r = 0; r < rows; ++r) {
-        require(report.column[size_t(r)] >= 19 && report.column[size_t(r)] <= 21, "the seam's blend is not within the strip");
-        for (int64_t c = 0; c < joined.columns; ++c) {
-            const size_t n = size_t(r * joined.columns + c);
-            require(joined.valid[n] && std::abs(joined.xyz[3*n] - double(c)) < 1e-9 && std::abs(joined.xyz[3*n+1] - double(r)) < 1e-9, "a joined point is not at its place");
-            const double height = joined.xyz[3*n+2];
-            require(std::abs(height - (c > leftColumns - overlap + 24 ? 3. : 0.)) < 1e-9, "a joined point is of the wrong surface");
+    const auto a = grid(false), b = grid(true);
+    WindingStitchOptions options;
+    options.pad = 32; options.device = device; options.workers = 4;
+    WindingStitchReport report;
+    const auto joined = stitchWindingSurfaces({&a, &b}, {firstColumn}, options, &report);
+    const auto& seam = report.seams.at(0);
+        require(std::llabs(seam.shift[0] - 9) <= 2 && std::llabs(seam.shift[1]) <= 3, "the stitched shift is not the grids'");
+    require(seam.matched > .9 && seam.apart[0] < .05 && seam.apart[2] > 2.5 && seam.apart[2] < 3.2, "the surfaces are not as far apart as made");
+    require(joined.columns == firstColumn - seam.shift[1] + columns, "the stitched surface is not of the two's columns");
+    const int64_t top = seam.shift[0] > 0 ? seam.shift[0] : 0;
+    int64_t placed = 0;
+    for (int64_t r = 0; r < joined.rows; ++r) for (int64_t c = 0; c < joined.columns; ++c) {
+        const size_t n = size_t(r * joined.columns + c);
+        if (!joined.valid[n]) continue;
+        ++placed;
+        const double off = std::hypot(joined.xyz[3*n], joined.xyz[3*n+1]) - radius;
+        require(off > -.05 && off < 3.05, "a stitched point is off the cylinder");
+        if (c < firstColumn - 40 && r >= top && r < top + rows) require(std::abs(joined.xyz[3*n] - a.xyz[3*size_t((r - top) * columns + c)]) < 1e-9, "a stitched point before the seam is not the first surface's");
+        if (c + 1 < joined.columns && joined.valid[n + 1]) {
+            const double edge = std::sqrt(std::pow(joined.xyz[3*n+3] - joined.xyz[3*n], 2) + std::pow(joined.xyz[3*n+4] - joined.xyz[3*n+1], 2) + std::pow(joined.xyz[3*n+5] - joined.xyz[3*n+2], 2));
+            require(edge > .8 * step && edge < 1.25 * step, "a stitched edge is not a step long");
         }
     }
+    require(double(placed) > .9 * double(rows) * double(joined.columns), "the stitched surface is not placed");
 }
 
 // A part of a cylinder whose grid is uneven along the turn (its columns bunched and spread) and sheared: flattened, its
@@ -313,7 +328,7 @@ int main(int argc, char** argv)
         regionAcrossTheSeam();
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
         for (const bool graded : {false, true}) fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1, graded);
-        surfacesJoined();
+        surfacesStitched(argc > 1 ? std::atoi(argv[1]) : -1);
         surfaceFlattened();
         fieldInABand(argc > 1 ? std::atoi(argv[1]) : -1);
     } catch (const std::exception& error) {

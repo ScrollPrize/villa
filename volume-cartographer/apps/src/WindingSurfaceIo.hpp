@@ -18,7 +18,7 @@
 
 inline vc::geometry::Point pointOf(const std::vector<double>& xyz, std::size_t i) { return {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]}; }
 
-// A surface as tifxyz at `step` voxels per point, and back (its placed points: the mask's).
+// A surface as tifxyz at `step` voxels per point.
 inline void writeSurface(const std::filesystem::path& path, const vc::geometry::WindingSurface& s, double step)
 {
     vcr::tifxyz::Metadata metadata;
@@ -90,12 +90,3 @@ inline nlohmann::json render(const vc::geometry::WindingSurface& s, double step,
     return {{"width", width}, {"height", height}, {"stride", stride}, {"level", level}, {"path", path}};
 }
 
-inline vc::geometry::WindingSurface readSurface(const std::filesystem::path& path)
-{
-    const auto grid = vcr::tifxyz::read(path.string());
-    vc::geometry::WindingSurface s;
-    s.rows = grid.rows(); s.columns = grid.cols();
-    s.xyz.assign(grid.xyz().begin(), grid.xyz().end());
-    s.valid = grid.valid();
-    return s;
-}

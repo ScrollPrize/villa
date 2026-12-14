@@ -2,6 +2,7 @@
 // The winding field levels (geometry/WindingFieldKernels.hpp) solved, and a surface fitted to a field
 // (geometry/WindingSurfaceFitKernels.hpp), on a CUDA device.
 #include "geometry/WindingFlattenKernels.hpp"
+#include "geometry/WindingSeamKernels.hpp"
 #include "geometry/WindingSurfaceFitKernels.hpp"
 
 namespace vc::geometry::winding_field {
@@ -23,5 +24,9 @@ SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit,
 // flattenPlaces (geometry/WindingFlattenKernels.hpp) on `device`.
 std::vector<double> flattenPlacesCuda(FlattenGrid grid, const std::vector<double>& xyz, const std::vector<uint8_t>& valid, double unit, int steps, double rate,
                                       FlattenOutcome& outcome, const std::function<void(const std::string&)>& tell, int device);
+
+// solveSeam (geometry/WindingSeamKernels.hpp) of every seam on `device`.
+std::vector<SeamOutcome> solveSeamsCuda(const std::vector<SeamInput>& seams, const SeamOptions& options, double unit,
+                                        const std::function<std::vector<double>(size_t, const SeamOutcome&)>& apartOf, int device);
 
 }

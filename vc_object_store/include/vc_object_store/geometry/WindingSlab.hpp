@@ -174,30 +174,42 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
                                 const WindingSurface* first, const WindingField* initial, double step, const WindingFieldOptions& fieldOptions,
                                 const WindingBandOptions& band, const WindingBandHooks& hooks = {}, WindingField* field = nullptr);
 
-// Two surfaces of one grid joined along a seam: `left`'s last `overlap` columns are `right`'s first (the same rows in
-// both). The seam runs down the rows where the two lie nearest each other over the `blend` columns around it (the
-// least sum down the rows, a column to either side per row at most), and across those columns the points go over
-// from the left surface's to the right's (a smooth step); where one of the two is unplaced the other's stand.
-// `apart`: over the overlap's points placed in both, how far the two are apart (median, 99th percentile, most) and
-// how far along the left surface's normal alone; `seam`: the same over the points of the blend.
-struct WindingSeamReport { std::array<double, 3> apart{}, apartNormal{}, seam{}, seamNormal{}; double both = 0; std::vector<std::int64_t> column; };
-WindingSurface joinWindingSurfaces(const WindingSurface& left, const WindingSurface& right, std::int64_t overlap, std::int64_t blend,
-                                   WindingSeamReport* report = nullptr);
-
-// `right` laid on `left`'s grid, for two surfaces of one sheet that share a part of it at different places of their
-// grids (each has slid along the sheet on its own). The 2D match: every `stride`-th point of `left`'s last `reach`
-// columns has its place on `right` (rows, columns of `right`'s grid; the nearest of its first `reach` columns' points
-// within `within` voxels, then between them along its grid's directions). From those the shift of the two grids
-// (rows and columns) as a smooth warp over the part they share, and `surface`: `right` at those places (between its
-// points), from `left`'s column `firstColumn` and row `firstRow` on. Beyond the shared part `right` so keeps its own
-// grid, each row shifted as at the shared part's edge.
-// The report: the share of the asked points matched; the columns the two share by the row (least, median, most);
-// the least and the most shift of the rows and of the columns; how far the matched places are off the warp
-// (grid cells: median, 99th percentile, most) and how far the matched points lie off `right`'s surface (voxels).
-struct WindingAlignReport { double matched = 0; std::array<double, 3> sharedColumns{}; std::array<double, 2> rowShift{}, columnShift{}; std::array<double, 3> offMap{}, offSurface{}; };
-struct WindingAligned { WindingSurface surface; std::int64_t firstColumn = 0, firstRow = 0; };
-WindingAligned alignWindingSurface(const WindingSurface& left, const WindingSurface& right, std::int64_t reach, double within, std::int64_t stride,
-                                   std::size_t workers, WindingAlignReport* report = nullptr);
+// Surfaces of one sheet that follow each other along it, each sharing a part of the sheet with the next at different
+// places of their grids (each has slid along the sheet on its own), stitched into one. `first[k]`: the column of
+// surface k that surface k + 1's column 0 is to be at (the layout's; where it really is, is found).
+// A seam, per pair, on samples of the two (every `stride`-th point, the layout's overlap and `pad` points beyond):
+// - the shift: for every place of surface k the place of the same point of the sheet on surface k + 1, smooth (nodes
+//   `nodes` samples apart, solved in scale space over `levels` lattices of `rounds` rounds). Surface k + 1 is laid on
+//   the joined grid by the shift's median (whole points), so it is taken as it is beyond the shared part; over the
+//   shared part's columns the joined grid goes from surface k's to surface k + 1's (a smooth step of what the shift
+//   differs from its median by), and each of its points is the same point of the sheet on both.
+// - the share of surface k + 1 in the joined points, 0 to 1 across the shared part: it changes fast where the two
+//   surfaces agree and over a long way where they are apart, so that the going over adds the least slope (the least
+//   of (apart^2 + floor^2) times the squared change of the share; `sweeps`, `floor` voxels).
+//   Where one of the two is unplaced the other's points stand.
+// `device` >= 0: the seams are solved on that CUDA device (geometry/WindingSeamKernels.hpp).
+struct WindingStitchOptions {
+    std::int64_t stride = 4, nodes = 8, pad = 128;
+    int levels = 3, rounds = 6, sweeps = 200;
+    double floor = 1;
+    int device = -1;
+    std::size_t workers = 32;
+};
+// A seam: the shift's median (rows, columns: points) and the most the shift differs from it; the shared part's columns
+// (points); of its samples placed in the first surface, those placed in the second too; how far the two are apart
+// there (voxels: median, 99th percentile, most) and where the share is between 0.05 and 0.95 (`atSeam`); over the
+// rows, the columns the share takes from 0.05 to 0.95 (least, median, most); the most slope the going over adds
+// (voxels per point). `apartAt` (voxels; negative: not placed in both) and `shareAt`: per sample of the first surface
+// from `firstColumn` on, `rows` x `columns`.
+struct WindingStitchSeam {
+    std::array<std::int64_t, 2> shift{}; std::array<double, 2> warp{};
+    std::int64_t shared = 0; double matched = 0;
+    std::array<double, 3> apart{}, atSeam{}, width{}; double slope = 0;
+    std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
+};
+struct WindingStitchReport { std::vector<WindingStitchSeam> seams; double sampleSeconds = 0, solveSeconds = 0, joinSeconds = 0; };
+WindingSurface stitchWindingSurfaces(const std::vector<const WindingSurface*>& surfaces, const std::vector<std::int64_t>& first,
+                                     const WindingStitchOptions& options = {}, WindingStitchReport* report = nullptr);
 
 // `surface` (points `step` voxels apart, nearly even already) flattened as a whole: laid out anew so that its points
 // are `step` apart along the rows and the columns everywhere, whatever it takes over a long way (a bend of the whole

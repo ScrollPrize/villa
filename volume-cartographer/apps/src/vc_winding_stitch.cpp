@@ -2,30 +2,31 @@
 // surface and flattened.
 //
 // Neighbouring sections share a part of the sheet (the overlap of the layout), but not at the same places of their
-// grids: each has slid along the sheet on its own. So each section is first laid on the grid of the surface joined so
-// far, by the 2D match of the two surfaces where they meet (geometry/WindingSlab.hpp, alignWindingSurface), and the two
-// are then joined along a seam (joinWindingSurfaces): where they lie nearest each other, going over from one to the
-// other across `blend` voxels. The joined surface is then flattened as a whole (flattenWindingSurface: flat places
-// of a coarse grid of its points solved in scale space, the surface read again on the even grid of that plane).
+// grids: each has slid along the sheet on its own. Every pair's seam is solved on its own (geometry/WindingSlab.hpp,
+// stitchWindingSurfaces): the smooth shift between the two grids over the shared part, and how much of each the joined
+// surface takes there, going over fast where the two agree and over a long way where they are apart. The joined
+// surface is then flattened as a whole (flattenWindingSurface: flat places of a coarse grid of its points solved in
+// scale space, the surface read again on the even grid of that plane).
 //
 // Keys:
 //   sections   the sections' folders (vc_winding_unwrap's sections/<k>/: surface/, section.json), any order; they must
 //              follow each other in the layout
 //   out        output directory
-//   blend      voxels of arc over which a seam goes from one section to the next (512)
-//   reach      voxels of arc at the end of one section and the start of the next that are matched (8192)
-//   within     a point is matched to the other surface within this many voxels (40: under the distance of two wraps)
+//   seam_stride, seam_nodes, seam_pad, seam_levels, seam_rounds, seam_sweeps, seam_floor   WindingStitchOptions
 //   flatten    false: the joined surface is not flattened (true)
 //   flatten_cell, flatten_steps, flatten_rate   the flattening's coarse grid, voxels (128), its Adam steps (2000) and
 //              their first length in coarse cells (0.02)
-//   device     CUDA device of the flattening (-1: the host)
+//   device     CUDA device of the seams and the flattening (-1: the host)
 //   render     optional, as vc_winding_unwrap's: flattened.jpg (stitched.jpg without `flatten`)
 //   workers    32
-// Output: stitched/ (tifxyz, the joined surface), flattened/ (tifxyz), seam_<a>_<b>.png (an overlap's distance between
-// the two surfaces, voxels, 0 black to 32 and more white, with the seam's column), report.json (per seam the match,
-// the arc the two share, the distances between them over the overlap and at the seam; edge lengths before and after
-// the flattening).
+// Output: stitched/ (tifxyz, the joined surface), flattened/ (tifxyz), seam_<a>_<b>.png (per sample of the shared
+// part, left: the distance between the two surfaces, voxels, 0 black to 32 and more white, grey 128 where one is
+// unplaced; right: the share of the second surface, 0 black to 1 white), report.json (per seam the shift, the shared
+// columns, the distances between the two over the shared part and where the joined surface goes over, the width of
+// the going over; edge lengths before and after the flattening).
 #include "WindingSurfaceIo.hpp"
+
+#include <vc_object_store/ParallelFor.hpp>
 
 #include <chrono>
 #include <fstream>
@@ -46,75 +47,66 @@ int run(const Json& cfg)
     const std::filesystem::path out = cfg.at("out").get<std::string>();
     std::filesystem::create_directories(out);
     const std::size_t workers = cfg.value("workers", std::size_t{32});
-    std::vector<Section> sections;
-    double step = 0;
-    for (const auto& folder : cfg.at("sections")) {
-        const std::filesystem::path at = folder.get<std::string>();
-        std::ifstream in(at / "section.json");
-        if (!in) throw std::runtime_error("no section.json in " + at.string());
-        const auto about = Json::parse(in);
-        Section s;
-        s.number = about.at("section").get<int64_t>(); s.columns = about.at("columns").get<std::array<int64_t, 2>>(); s.rows = about.at("rows").get<std::array<int64_t, 2>>();
-        s.finest = about.at("finest_cell").get<int64_t>();
-        const auto grid = vcr::tifxyz::read((at / "surface").string());
-        const double here = 1 / grid.metadata().scale[0];
-        if (step != 0 && std::abs(here - step) > 1e-6 * step) throw std::runtime_error("the sections' steps differ");
-        step = here;
-        s.surface = readSurface(at / "surface");
-        if (s.surface.rows != s.rows[1] - s.rows[0] + 1 || s.surface.columns != s.columns[1] - s.columns[0] + 1) throw std::runtime_error("section " + std::to_string(s.number) + ": its surface is not of its rows and columns");
-        sections.push_back(std::move(s));
-    }
+    // The sections, read side by side.
+    const auto& folders = cfg.at("sections");
+    std::vector<Section> sections(folders.size());
+    std::vector<double> steps(folders.size(), 0.);
+    std::vector<std::string> failed(folders.size());
+    vc::objects::parallelFor(folders.size(), std::min<std::size_t>(workers, 16), [&](std::size_t k) {
+        try {
+            const std::filesystem::path at = folders[k].get<std::string>();
+            std::ifstream in(at / "section.json");
+            if (!in) throw std::runtime_error("no section.json in " + at.string());
+            const auto about = Json::parse(in);
+            Section& s = sections[k];
+            s.number = about.at("section").get<int64_t>(); s.columns = about.at("columns").get<std::array<int64_t, 2>>(); s.rows = about.at("rows").get<std::array<int64_t, 2>>();
+            s.finest = about.at("finest_cell").get<int64_t>();
+            const auto grid = vcr::tifxyz::read((at / "surface").string());
+            steps[k] = 1 / grid.metadata().scale[0];
+            s.surface.rows = grid.rows(); s.surface.columns = grid.cols();
+            s.surface.xyz.assign(grid.xyz().begin(), grid.xyz().end());
+            s.surface.valid = grid.valid();
+            if (s.surface.rows != s.rows[1] - s.rows[0] + 1 || s.surface.columns != s.columns[1] - s.columns[0] + 1) throw std::runtime_error("section " + std::to_string(s.number) + ": its surface is not of its rows and columns");
+        } catch (const std::exception& e) { failed[k] = e.what(); }
+    });
+    for (const auto& why : failed) if (!why.empty()) throw std::runtime_error(why);
+    const double step = steps.empty() ? 0. : steps[0];
+    for (const double here : steps) if (std::abs(here - step) > 1e-6 * step) throw std::runtime_error("the sections' steps differ");
     if (sections.size() < 2) throw std::runtime_error("fewer than two sections");
     std::sort(sections.begin(), sections.end(), [](const Section& a, const Section& b) { return a.columns[0] < b.columns[0]; });
-    // `s` with unplaced rows before and after it.
-    const auto padded = [](const WindingSurface& s, int64_t before, int64_t after) {
-        if (!before && !after) return s;
-        WindingSurface all;
-        all.rows = before + s.rows + after; all.columns = s.columns;
-        all.xyz.assign(std::size_t(3 * all.rows * all.columns), NAN); all.valid.assign(std::size_t(all.rows * all.columns), 0);
-        std::copy(s.xyz.begin(), s.xyz.end(), all.xyz.begin() + std::ptrdiff_t(3 * before * all.columns));
-        std::copy(s.valid.begin(), s.valid.end(), all.valid.begin() + std::ptrdiff_t(before * all.columns));
-        return all;
-    };
-    const int64_t blend = int64_t(std::llround(cfg.value("blend", 512.) / step)), reach = int64_t(std::llround(cfg.value("reach", 8192.) / step));
-    const double within = cfg.value("within", 40.);
     Json report{{"step", step}};
-    Json seams = Json::array();
-    WindingSurface joined = sections[0].surface;
-    for (std::size_t k = 1; k < sections.size(); ++k) {
-        const auto& before = sections[k - 1];
-        const auto& s = sections[k];
-        if (s.columns[0] > before.columns[1] || s.columns[1] <= before.columns[1]) throw std::runtime_error("sections " + std::to_string(before.number) + " and " + std::to_string(s.number) + " do not follow each other");
-        // The section on the joined surface's grid, both on the rows either has.
-        vc::geometry::WindingAlignReport match;
-        auto placed = vc::geometry::alignWindingSurface(joined, s.surface, reach, within, 4, workers, &match);
-        const int64_t rowLow = std::min<int64_t>(0, placed.firstRow), rowHigh = std::max(joined.rows, placed.firstRow + placed.surface.rows) - 1;
-        const auto right = padded(placed.surface, placed.firstRow - rowLow, rowHigh - (placed.firstRow + placed.surface.rows - 1));
-        joined = padded(joined, -rowLow, rowHigh - (joined.rows - 1));
-        const int64_t overlap = joined.columns - placed.firstColumn;
-        Json one{{"sections", {before.number, s.number}}, {"finest_cells", {before.finest, s.finest}}, {"matched", match.matched}, {"shared_arc_voxels_least_median_most", {match.sharedColumns[0] * step, match.sharedColumns[1] * step, match.sharedColumns[2] * step}},
-                 {"row_shift_least_most", match.rowShift}, {"column_shift_least_most", match.columnShift}, {"off_shift_cells_median_p99_max", match.offMap}, {"off_surface_voxels_median_p99_max", match.offSurface},
-                 {"first_row", placed.firstRow}, {"overlap_columns", overlap}};
-        if (placed.firstColumn < 0 || overlap < 3 || overlap >= right.columns) throw std::runtime_error("sections " + std::to_string(before.number) + " and " + std::to_string(s.number) + " do not meet: " + one.dump());
-        // The distances between the two over the overlap as a picture: 0 black to 32 voxels and more white, grey where
-        // one is unplaced, the seam's column black.
-        std::vector<uint8_t> strip(std::size_t(joined.rows * overlap), 128);
-        for (int64_t r = 0; r < joined.rows; ++r) for (int64_t c = 0; c < overlap; ++c) {
-            const auto a = std::size_t(r * joined.columns + joined.columns - overlap + c), b = std::size_t(r * right.columns + c);
-            if (!joined.valid[a] || !right.valid[b]) continue;
-            const auto p = pointOf(joined.xyz, a), q = pointOf(right.xyz, b);
-            const double d = std::sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2]));
-            strip[std::size_t(r * overlap + c)] = uint8_t(std::clamp(8 + 247 * d / 32, 8., 255.));
-        }
-        vc::geometry::WindingSeamReport seam;
-        joined = vc::geometry::joinWindingSurfaces(joined, right, overlap, blend, &seam);
-        for (int64_t r = 0; r < joined.rows; ++r) strip[std::size_t(r * overlap + seam.column[std::size_t(r)])] = 0;
-        vcr::sources::writeImage(out / ("seam_" + std::to_string(before.number) + "_" + std::to_string(s.number) + ".png"), {strip.data(), "|u1", int(joined.rows), int(overlap), 1}, 90);
-        one.update({{"placed_in_both", seam.both}, {"apart_voxels_median_p99_max", seam.apart}, {"apart_along_normal_voxels_median_p99_max", seam.apartNormal},
-                    {"at_seam_voxels_median_p99_max", seam.seam}, {"at_seam_along_normal_voxels_median_p99_max", seam.seamNormal}});
-        seams.push_back(one);
-        tell("seam " + std::to_string(before.number) + "|" + std::to_string(s.number) + ": " + one.dump());
+    std::vector<const WindingSurface*> surfaces;
+    std::vector<int64_t> first;
+    for (std::size_t k = 0; k < sections.size(); ++k) {
+        surfaces.push_back(&sections[k].surface);
+        if (k) first.push_back(sections[k].columns[0] - sections[k - 1].columns[0]);
     }
+    tell("read " + std::to_string(sections.size()) + " sections");
+    vc::geometry::WindingStitchOptions stitch;
+    stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.nodes = cfg.value("seam_nodes", stitch.nodes); stitch.pad = cfg.value("seam_pad", stitch.pad);
+    stitch.levels = cfg.value("seam_levels", stitch.levels); stitch.rounds = cfg.value("seam_rounds", stitch.rounds); stitch.sweeps = cfg.value("seam_sweeps", stitch.sweeps);
+    stitch.floor = cfg.value("seam_floor", stitch.floor); stitch.device = cfg.value("device", -1); stitch.workers = workers;
+    vc::geometry::WindingStitchReport stitched;
+    WindingSurface joined = vc::geometry::stitchWindingSurfaces(surfaces, first, stitch, &stitched);
+    report["seam_seconds"] = {{"sample", stitched.sampleSeconds}, {"solve", stitched.solveSeconds}, {"join", stitched.joinSeconds}};
+    tell("seams: " + report["seam_seconds"].dump());
+    Json seams = Json::array();
+    for (std::size_t k = 0; k < stitched.seams.size(); ++k) {
+        const auto& seam = stitched.seams[k];
+        seams.push_back({{"sections", {sections[k].number, sections[k + 1].number}}, {"finest_cells", {sections[k].finest, sections[k + 1].finest}}, {"shift_rows_columns", seam.shift},
+                         {"shift_off_median_rows_columns_most", seam.warp}, {"shared_arc_voxels", double(seam.shared) * step}, {"placed_in_both", seam.matched},
+                         {"apart_voxels_median_p99_max", seam.apart}, {"at_seam_voxels_median_p99_max", seam.atSeam},
+                         {"seam_width_voxels_least_median_most", {seam.width[0] * step, seam.width[1] * step, seam.width[2] * step}}, {"added_slope_most", seam.slope / step}});
+        std::vector<uint8_t> picture(std::size_t(seam.rows * 2 * seam.columns));
+        for (int64_t r = 0; r < seam.rows; ++r) for (int64_t c = 0; c < seam.columns; ++c) {
+            const auto n = std::size_t(r * seam.columns + c);
+            picture[std::size_t(r * 2 * seam.columns + c)] = seam.apartAt[n] < 0 ? 128 : uint8_t(std::clamp(8 + 247 * double(seam.apartAt[n]) / 32, 8., 255.));
+            picture[std::size_t(r * 2 * seam.columns + seam.columns + c)] = uint8_t(std::clamp(255 * double(seam.shareAt[n]), 0., 255.));
+        }
+        vcr::sources::writeImage(out / ("seam_" + std::to_string(sections[k].number) + "_" + std::to_string(sections[k + 1].number) + ".png"), {picture.data(), "|u1", int(seam.rows), int(2 * seam.columns), 1}, 90);
+    }
+    for (std::size_t k = 0; k + 1 < sections.size(); ++k)
+        if (sections[k + 1].columns[0] > sections[k].columns[1] || sections[k + 1].columns[1] <= sections[k].columns[1]) throw std::runtime_error("sections " + std::to_string(sections[k].number) + " and " + std::to_string(sections[k + 1].number) + " do not follow each other");
     report["seams"] = seams;
     report["stitched"] = {{"edges_p1_median_p99_max", edgeStats(joined)}, {"placed", double(std::count(joined.valid.begin(), joined.valid.end(), 1)) / double(joined.valid.size())}};
     writeSurface(out / "stitched", joined, step);
