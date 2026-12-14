@@ -3,6 +3,7 @@
 #include <utility>
 #include "vc/tracer/SheetGrowth.hpp"
 #include "GrowPatchStraightLoss.hpp"
+#include "InpaintRimConsensus.hpp"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -1994,6 +1995,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
+    const bool rimConsensus = params.value("inpaint_rim_consensus", false);
+    if (rimConsensus && (!resume_surf || !params.value("inpaint", false) ||
+                         params.value("growth_scale", 0) != 0 || !params.contains("normal_grid_path")))
+        throw std::invalid_argument("inpaint_rim_consensus requires native-grid Inpaint with a resume surface and normal grids");
     const auto growthMethod = params.value("growth_method", std::string("default"));
     if (growthMethod != "default") {
         if (growthMethod != "projection" && growthMethod != "streamline")
@@ -2564,6 +2569,20 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
         std::cout << "ROI inpaint completed: " << inpaint_count
                   << " holes, " << inpaint_skip << " skipped" << std::endl;
+
+        if (rimConsensus) {
+            if (0.5 * ngv->sliceSpacing() / ngv->coordinateScale() > INPAINT_SUPPORTED_DIST)
+                throw std::invalid_argument("inpaint_rim_consensus needs normal grids fine enough to measure support");
+            // These measurements affect geometry. Unlike the final support
+            // report, a read failure here must not publish a changed fill.
+            const auto distance = vc::core::util::sheetSupportDistance(
+                result_points, *ngv, std::nextafter(INPAINT_SUPPORTED_DIST, INFINITY), inpaint_repairs);
+            if (normal_grid_read_failures() || ngv->cacheStats().fetchFailures)
+                throw std::runtime_error("inpaint_rim_consensus could not read normal grids");
+            const auto moved = vc::tracer::repairInpaintFromRim(
+                result_points, inpaint_repairs, distance, INPAINT_SUPPORTED_DIST);
+            std::cout << "Inpaint rim consensus: moved " << moved << " filled vertices" << std::endl;
+        }
 
         auto surf = new QuadSurface(result_points_storage.release(), {1/T, 1/T});
         surf->setDpi(voxelsize > 0 ? float(25400.0 / voxelsize) : 0.f);
