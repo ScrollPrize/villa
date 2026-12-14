@@ -1344,6 +1344,121 @@ def _estimate_umbilicus_helmholtz_from_slab_grads(
     return curve
 
 
+def _stage2_zband_worker(
+    band_z_keys: list[int],
+    prev_z_key: int | None,
+    slab_tids: dict[int, list[int]],
+    slab_pairs_map: dict[int, list[tuple[int, int]]],
+    orig96_band: dict[int, tuple[int, int, int]],
+    id_to_local_band: dict[int, int],
+    phase_tile_dir_str: str,
+    s2: int,
+    overlap: int,
+    band_thresh_z2: float,
+    align_band_thresh: float,
+    min_cosine_conf: float,
+    need_auto_umb: bool,
+    g_step: int,
+    n_bin: int,
+) -> tuple[
+    list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]],
+    list[tuple[int, int, int, float]],
+    list[tuple[int, int, int, int, int, float, float]],
+]:
+    """Process one disjoint Z-slab band in an isolated process (zero GIL contention)."""
+    phase_tile_dir = Path(phase_tile_dir_str)
+    taper_96 = _raised_cosine_taper_3d((s2, s2, s2), margin=max(2, overlap // 2))
+    lim = n_bin * g_step
+
+    def _load_tile(tid: int, collect_stats: bool):
+        phi96, bp96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
+        gz_g, gy_g, gx_g = np.gradient(phi96)
+        grad = np.stack((gz_g, gy_g, gx_g), axis=0).astype(np.float16, copy=False)
+        if not collect_stats:
+            return phi96, bp96, fg96, grad, None
+        sel = fg96 & (bp96 > align_band_thresh)
+        if sel.any():
+            wt = (bp96[sel] * taper_96[sel]).astype(np.float64)
+            ang = (2.0 * math.pi) * phi96[sel].astype(np.float64)
+            re_i = float((wt * np.cos(ang)).sum())
+            im_i = float((wt * np.sin(ang)).sum())
+            sw_i = float(wt.sum())
+        else:
+            re_i = im_i = sw_i = 0.0
+        g2d = None
+        if need_auto_umb:
+            gm = np.hypot(gy_g, gx_g)
+            m_g = fg96 & (bp96 > band_thresh_z2) & (gm > 0.02)
+            w_g = np.where(m_g, bp96 * taper_96, 0.0).astype(np.float32)
+            inv_gm = np.where(m_g, w_g / np.maximum(gm, 1e-6), 0.0).astype(np.float32)
+            uy_b = (gy_g[:, :lim, :lim] * inv_gm[:, :lim, :lim]).reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
+            ux_b = (gx_g[:, :lim, :lim] * inv_gm[:, :lim, :lim]).reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
+            w_b = w_g[:, :lim, :lim].reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
+            g2d = (uy_b.astype(np.float32), ux_b.astype(np.float32), w_b.astype(np.float32))
+        return phi96, bp96, fg96, grad, (id_to_local_band[tid], re_i, im_i, sw_i, g2d)
+
+    tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
+    loc_z2: list[tuple[int, int, int, float]] = []
+    loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
+
+    prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    if prev_z_key is not None:
+        for tid in slab_tids.get(prev_z_key, ()):
+            phi96, bp96, fg96, grad, _ = _load_tile(tid, collect_stats=False)
+            prev_slab[tid] = (phi96, bp96.astype(np.float16, copy=False), fg96, grad)
+
+    for gz_k in band_z_keys:
+        curr_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for tid in slab_tids.get(gz_k, ()):
+            phi96, bp96, fg96, grad, st = _load_tile(tid, collect_stats=True)
+            curr_slab[tid] = (phi96, bp96.astype(np.float16, copy=False), fg96, grad)
+            if st is not None:
+                tile_stats.append(st)
+
+        window_cache = {**prev_slab, **curr_slab}
+        for ti, tj in slab_pairs_map.get(gz_k, ()):
+            ov = _tile_overlap_slices(orig96_band[ti], (s2, s2, s2), orig96_band[tj], (s2, s2, s2))
+            if ov is None:
+                continue
+            sl_i, sl_j = ov
+            pi96, bi, fgi, gi = window_cache[ti]
+            pj96, bj, fgj, gj = window_cache[tj]
+            tap_w = taper_96[sl_i] * taper_96[sl_j]
+            w_fg = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
+            w_fg_sum = float(w_fg.sum())
+            if w_fg_sum < 4.0:
+                continue
+            w_z2 = ((bi[sl_i] > band_thresh_z2) & (bj[sl_j] > band_thresh_z2) & fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
+            if float(w_z2.sum()) < 4.0:
+                w_z2 = w_fg
+            gi_o = gi[(slice(None), *sl_i)].astype(np.float32, copy=False)
+            gj_o = gj[(slice(None), *sl_j)].astype(np.float32, copy=False)
+            dot = (gi_o * gj_o).sum(axis=0)
+            norm_prod = np.sqrt((gi_o * gi_o).sum(axis=0) * (gj_o * gj_o).sum(axis=0)) + 1e-8
+            signed_sum = float((w_z2 * dot).sum())
+            denom = float((w_z2 * norm_prod).sum())
+            conf = abs(signed_sum) / max(denom, 1e-8)
+            s_ij = 1 if signed_sum >= 0.0 else -1
+            li, lj = id_to_local_band[ti], id_to_local_band[tj]
+            if conf >= min_cosine_conf:
+                loc_z2.append((li, lj, s_ij, abs(signed_sum)))
+            # Stride large overlaps (>= 16k voxels) by 2x per axis (~22k voxels kept) for 8x faster Huber median
+            pi_o = pi96[sl_i]
+            pj_o = pj96[sl_j]
+            if pi_o.size >= 16384:
+                diff_sub = pi_o[::2, ::2, ::2].astype(np.float64) - float(s_ij) * pj_o[::2, ::2, ::2].astype(np.float64)
+                w_sub = w_fg[::2, ::2, ::2]
+            else:
+                diff_sub = pi_o.astype(np.float64) - float(s_ij) * pj_o.astype(np.float64)
+                w_sub = w_fg
+            raw_diff = _weighted_huber_offset(diff_sub, w_sub)
+            loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum))
+
+        prev_slab = curr_slab
+
+    return tile_stats, loc_z2, loc_raw
+
+
 def run_stage2_phase_sync(
     specs: list[TileSpec],
     phase_tile_dir: Path,
@@ -1362,11 +1477,9 @@ def run_stage2_phase_sync(
     lru_cap: int = 128,
 ) -> dict[str, Any]:
     """Single-pass O(N) sliding-Z-slab global Z_2 sign-sync + Helmholtz umbilicus + band-locked offset sync."""
-    del lru_cap  # superseded by single-pass Z-slab sliding window
+    del lru_cap  # superseded by process-parallel Z-slab bands
     t0 = time.time()
     s2 = side // 2
-    taper_margin_96 = max(2, overlap // 2)
-    taper_96 = _raised_cosine_taper_3d((s2, s2, s2), margin=taper_margin_96)
     g_step = max(1, s2 // 12)
     n_bin = s2 // g_step
 
@@ -1393,130 +1506,106 @@ def run_stage2_phase_sync(
     orig96 = {sp.idx: tuple((sp.origin_zyx[a] - min_orig[a]) // 2 for a in range(3)) for sp in active_specs}
     spec_by_id = {sp.idx: sp for sp in active_specs}
 
-    # Group active tiles by their Z grid index so a 2-slab sliding window reads every tile EXACTLY ONCE!
     z_slabs_map: dict[int, list[TileSpec]] = {}
     for sp in active_specs:
         z_slabs_map.setdefault(sp.grid_zyx[0], []).append(sp)
     sorted_z_keys = sorted(z_slabs_map.keys())
+    slab_tids_all = {gz_k: [sp.idx for sp in sps] for gz_k, sps in z_slabs_map.items()}
 
-    # Bucket neighbor pairs by max(gz_i, gz_j) so each pair is evaluated as soon as its upper Z-slab loads
     pairs_by_max_gz: dict[int, list[tuple[int, int]]] = {}
     for ti, tj in pairs_global:
         mgz = max(spec_by_id[ti].grid_zyx[0], spec_by_id[tj].grid_zyx[0])
         pairs_by_max_gz.setdefault(mgz, []).append((ti, tj))
 
     need_auto_umb = umbilicus_yx is None
-
-    def _load_with_stats(tid: int):
-        phi96, bp96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
-        gz_g, gy_g, gx_g = np.gradient(phi96)
-        grad = np.stack((gz_g, gy_g, gx_g), axis=0)
-        sel = fg96 & (bp96 > align_band_thresh)
-        if sel.any():
-            wt = (bp96[sel] * taper_96[sel]).astype(np.float64)
-            ang = (2.0 * math.pi) * phi96[sel].astype(np.float64)
-            re_i = float((wt * np.cos(ang)).sum())
-            im_i = float((wt * np.sin(ang)).sum())
-            sw_i = float(wt.sum())
-        else:
-            re_i = im_i = sw_i = 0.0
-        g2d = None
-        if need_auto_umb:
-            gm = np.hypot(gy_g, gx_g)
-            m_g = fg96 & (bp96 > band_thresh_z2) & (gm > 0.02)
-            w_g = np.where(m_g, bp96 * taper_96, 0.0).astype(np.float32)
-            inv_gm = np.where(m_g, w_g / np.maximum(gm, 1e-6), 0.0).astype(np.float32)
-            lim = n_bin * g_step
-            uy_b = (gy_g[:, :lim, :lim] * inv_gm[:, :lim, :lim]).reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
-            ux_b = (gx_g[:, :lim, :lim] * inv_gm[:, :lim, :lim]).reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
-            w_b = w_g[:, :lim, :lim].reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
-            g2d = (uy_b.astype(np.float32), ux_b.astype(np.float32), w_b.astype(np.float32))
-        return tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i, g2d
-
     tile_re = np.zeros(n_act, dtype=np.float64)
     tile_im = np.zeros(n_act, dtype=np.float64)
     tile_sw = np.zeros(n_act, dtype=np.float64)
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = [None] * n_act  # type: ignore[list-item]
-
-    # Single-pass extraction: Z_2 edges + raw sign-aligned overlap differences + per-tile ridge stats!
     z2_edges: list[tuple[int, int, int, float]] = []
-    # Store raw pair data: (ti, tj, li, lj, s_ij, raw_diff, w_sum) where raw_diff = huber(phi_i - s_ij * phi_j)
     raw_pair_edges: list[tuple[int, int, int, int, int, float, float]] = []
 
-    def _eval_pair_chunk(
-        pair_list: list[tuple[int, int]],
-        cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    ) -> tuple[list[tuple[int, int, int, float]], list[tuple[int, int, int, int, int, float, float]]]:
-        loc_z2: list[tuple[int, int, int, float]] = []
-        loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
-        for ti, tj in pair_list:
-            ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2))
-            if ov is None:
-                continue
-            sl_i, sl_j = ov
-            pi96, bi, fgi, gi = cache[ti]
-            pj96, bj, fgj, gj = cache[tj]
-            tap_w = taper_96[sl_i] * taper_96[sl_j]
-            w_fg = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
-            w_fg_sum = float(w_fg.sum())
-            if w_fg_sum < 4.0:
-                continue
-            w_z2 = ((bi[sl_i] > band_thresh_z2) & (bj[sl_j] > band_thresh_z2) & fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
-            if float(w_z2.sum()) < 4.0:
-                w_z2 = w_fg
-            gi_o = gi[(slice(None), *sl_i)]
-            gj_o = gj[(slice(None), *sl_j)]
-            dot = (gi_o * gj_o).sum(axis=0)
-            norm_prod = np.sqrt((gi_o * gi_o).sum(axis=0) * (gj_o * gj_o).sum(axis=0)) + 1e-8
-            signed_sum = float((w_z2 * dot).sum())
-            denom = float((w_z2 * norm_prod).sum())
-            conf = abs(signed_sum) / max(denom, 1e-8)
-            s_ij = 1 if signed_sum >= 0.0 else -1
-            li, lj = id_to_local[ti], id_to_local[tj]
-            if conf >= min_cosine_conf:
-                loc_z2.append((li, lj, s_ij, abs(signed_sum)))
-            # Compute raw overlap diff assuming s_i * s_j == s_ij (exact for all non-frustrated edges!)
-            pi_o = pi96[sl_i].astype(np.float64)
-            pj_o = pj96[sl_j].astype(np.float64)
-            raw_diff = _weighted_huber_offset(pi_o - float(s_ij) * pj_o, w_fg)
-            loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum))
-        return loc_z2, loc_raw
+    n_z = len(sorted_z_keys)
+    n_procs = max(1, min(int(sync_workers), n_z))
+    if n_procs > 1 and n_z >= 4 and n_act >= 64:
+        bands = []
+        for bi in range(n_procs):
+            lo = (bi * n_z) // n_procs
+            hi = ((bi + 1) * n_z) // n_procs
+            if lo < hi:
+                b_keys = sorted_z_keys[lo:hi]
+                p_key = sorted_z_keys[lo - 1] if lo > 0 else None
+                need_keys = ([p_key] if p_key is not None else []) + b_keys
+                b_tids = {k: slab_tids_all[k] for k in need_keys}
+                b_pairs = {k: pairs_by_max_gz.get(k, []) for k in b_keys}
+                tid_set = {t for ts in b_tids.values() for t in ts}
+                b_orig = {t: orig96[t] for t in tid_set}
+                b_loc = {t: id_to_local[t] for t in tid_set}
+                bands.append((b_keys, p_key, b_tids, b_pairs, b_orig, b_loc))
 
-    n_threads = max(1, min(int(sync_workers), os.cpu_count() or 1))
-    prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=n_threads) as ex:
-        for slab_idx, gz_k in enumerate(sorted_z_keys, 1):
-            tids = [sp.idx for sp in z_slabs_map[gz_k]]
-            curr_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-            for tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i, g2d in ex.map(_load_with_stats, tids):
-                curr_slab[tid] = (phi96, bp96, fg96, grad)
-                loc = id_to_local[tid]
-                tile_re[loc] = re_i
-                tile_im[loc] = im_i
-                tile_sw[loc] = sw_i
-                if g2d is not None:
-                    tile_grad_2d[loc] = g2d
-
-            window_cache = {**prev_slab, **curr_slab}
-            slab_pairs = pairs_by_max_gz.get(gz_k, [])
-            if slab_pairs:
-                chunk_n = max(64, math.ceil(len(slab_pairs) / n_threads))
-                futs = [
-                    ex.submit(_eval_pair_chunk, slab_pairs[a : a + chunk_n], window_cache)
-                    for a in range(0, len(slab_pairs), chunk_n)
-                ]
-                for f in futs:
-                    lz, lr = f.result()
-                    z2_edges.extend(lz)
-                    raw_pair_edges.extend(lr)
-
-            prev_slab = curr_slab
-            if slab_idx % 20 == 0 or slab_idx == len(sorted_z_keys):
+        with concurrent.futures.ProcessPoolExecutor(max_workers=len(bands)) as ex:
+            futs = [
+                ex.submit(
+                    _stage2_zband_worker,
+                    b_keys,
+                    p_key,
+                    b_tids,
+                    b_pairs,
+                    b_orig,
+                    b_loc,
+                    str(phase_tile_dir),
+                    s2,
+                    overlap,
+                    band_thresh_z2,
+                    align_band_thresh,
+                    min_cosine_conf,
+                    need_auto_umb,
+                    g_step,
+                    n_bin,
+                )
+                for (b_keys, p_key, b_tids, b_pairs, b_orig, b_loc) in bands
+            ]
+            for done_i, f in enumerate(concurrent.futures.as_completed(futs), 1):
+                t_stats, lz, lr = f.result()
+                for loc, re_i, im_i, sw_i, g2d in t_stats:
+                    tile_re[loc] = re_i
+                    tile_im[loc] = im_i
+                    tile_sw[loc] = sw_i
+                    if g2d is not None:
+                        tile_grad_2d[loc] = g2d
+                z2_edges.extend(lz)
+                raw_pair_edges.extend(lr)
                 print(
-                    f"[Stage2 read] slab {slab_idx}/{len(sorted_z_keys)} "
+                    f"[Stage2 read] band {done_i}/{len(bands)} "
                     f"z2_edges={len(z2_edges):,} raw_edges={len(raw_pair_edges):,} ({time.time() - t0:.1f}s)",
                     flush=True,
                 )
+    else:
+        t_stats, lz, lr = _stage2_zband_worker(
+            sorted_z_keys,
+            None,
+            slab_tids_all,
+            pairs_by_max_gz,
+            orig96,
+            id_to_local,
+            str(phase_tile_dir),
+            s2,
+            overlap,
+            band_thresh_z2,
+            align_band_thresh,
+            min_cosine_conf,
+            need_auto_umb,
+            g_step,
+            n_bin,
+        )
+        for loc, re_i, im_i, sw_i, g2d in t_stats:
+            tile_re[loc] = re_i
+            tile_im[loc] = im_i
+            tile_sw[loc] = sw_i
+            if g2d is not None:
+                tile_grad_2d[loc] = g2d
+        z2_edges.extend(lz)
+        raw_pair_edges.extend(lr)
 
     # Pass 2A: Solve global Z_2 signs
     signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges)
