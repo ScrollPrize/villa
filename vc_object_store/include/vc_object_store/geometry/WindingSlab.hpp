@@ -174,23 +174,29 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
                                 const WindingSurface* first, const WindingField* initial, double step, const WindingFieldOptions& fieldOptions,
                                 const WindingBandOptions& band, const WindingBandHooks& hooks = {}, WindingField* field = nullptr);
 
+// A surface in single precision (as tifxyz holds it): rows x columns x 3, and which points are placed.
+struct WindingSection { std::int64_t rows = 0, columns = 0; std::vector<float> xyz; std::vector<std::uint8_t> valid; };
+
 // Surfaces of one sheet that follow each other along it, each sharing a part of the sheet with the next at different
 // places of their grids (each has slid along the sheet on its own), stitched into one. `first[k]`: the column of
 // surface k that surface k + 1's column 0 is to be at (the layout's; where it really is, is found).
-// A seam, per pair, on samples of the two (every `stride`-th point, the layout's overlap and `pad` points beyond):
-// - the shift: for every place of surface k the place of the same point of the sheet on surface k + 1, smooth (nodes
-//   `nodes` samples apart, solved in scale space over `levels` lattices of `rounds` rounds). Surface k + 1 is laid on
+// A seam, per pair, over the layout's overlap and `pad` points beyond:
+// - the shift: for every point of surface k the place of the same point of the sheet on surface k + 1, solved in
+//   scale space (`levels` lattices of nodes, from 2^(levels - 1) points apart down to every point, of `rounds` rounds
+//   of `sweeps` sweeps) with its second differences held: it changes over `smooth` points and more as the surfaces
+//   ask, over less only smoothly. Surface k + 1 is laid on
 //   the joined grid by the shift's median (whole points), so it is taken as it is beyond the shared part; over the
 //   shared part's columns the joined grid goes from surface k's to surface k + 1's (a smooth step of what the shift
 //   differs from its median by), and each of its points is the same point of the sheet on both.
-// - the share of surface k + 1 in the joined points: per row a smooth step from 0 to 1 around a seam line over a
+// - the share of surface k + 1 in the joined points, on every `stride`-th point: per row a smooth step from 0 to 1 around a seam line over a
 //   width, line and widths those of the least slope the going over adds (the distance of the two surfaces times the
 //   change of the share): wide where the two are evenly apart, ending before a part where they disagree.
 //   Where one of the two is unplaced the other's points stand.
 // `device` >= 0: the seams are solved on that CUDA device (geometry/WindingSeamKernels.hpp).
 struct WindingStitchOptions {
-    std::int64_t stride = 4, nodes = 8, pad = 128;
-    int levels = 3, rounds = 6;
+    std::int64_t stride = 4, pad = 128;
+    int levels = 8, rounds = 3, sweeps = 4;
+    double smooth = 16;
     int device = -1;
     std::size_t workers = 32;
 };
@@ -207,7 +213,7 @@ struct WindingStitchSeam {
     std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
 };
 struct WindingStitchReport { std::vector<WindingStitchSeam> seams; double sampleSeconds = 0, fitSeconds = 0, lineSeconds = 0, joinSeconds = 0; };
-WindingSurface stitchWindingSurfaces(const std::vector<const WindingSurface*>& surfaces, const std::vector<std::int64_t>& first,
+WindingSurface stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<std::int64_t>& first,
                                      const WindingStitchOptions& options = {}, WindingStitchReport* report = nullptr);
 
 // `surface` (points `step` voxels apart, nearly even already) flattened as a whole: laid out anew so that its points

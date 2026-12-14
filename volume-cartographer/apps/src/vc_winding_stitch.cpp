@@ -12,7 +12,8 @@
 //   sections   the sections' folders (vc_winding_unwrap's sections/<k>/: surface/, section.json), any order; they must
 //              follow each other in the layout
 //   out        output directory
-//   seam_stride, seam_nodes, seam_pad, seam_levels, seam_rounds   WindingStitchOptions
+//   seam_stride, seam_pad, seam_levels, seam_rounds, seam_sweeps   WindingStitchOptions
+//   seam_smooth   WindingStitchOptions::smooth in voxels (16 points)
 //   flatten    false: the joined surface is not flattened (true)
 //   flatten_cell, flatten_steps, flatten_rate   the flattening's coarse grid, voxels (128), its Adam steps (2000) and
 //              their first length in coarse cells (0.02)
@@ -38,7 +39,7 @@ using Json = nlohmann::json;
 using vc::geometry::WindingSurface;
 using Clock = std::chrono::steady_clock;
 
-struct Section { int64_t number = 0; std::array<int64_t, 2> columns{}, rows{}; int64_t finest = 0; WindingSurface surface; };
+struct Section { int64_t number = 0; std::array<int64_t, 2> columns{}, rows{}; int64_t finest = 0; vc::geometry::WindingSection surface; };
 
 int run(const Json& cfg)
 {
@@ -64,7 +65,7 @@ int run(const Json& cfg)
             const auto grid = vcr::tifxyz::read((at / "surface").string());
             steps[k] = 1 / grid.metadata().scale[0];
             s.surface.rows = grid.rows(); s.surface.columns = grid.cols();
-            s.surface.xyz.assign(grid.xyz().begin(), grid.xyz().end());
+            s.surface.xyz = grid.xyz();
             s.surface.valid = grid.valid();
             if (s.surface.rows != s.rows[1] - s.rows[0] + 1 || s.surface.columns != s.columns[1] - s.columns[0] + 1) throw std::runtime_error("section " + std::to_string(s.number) + ": its surface is not of its rows and columns");
         } catch (const std::exception& e) { failed[k] = e.what(); }
@@ -75,7 +76,7 @@ int run(const Json& cfg)
     if (sections.size() < 2) throw std::runtime_error("fewer than two sections");
     std::sort(sections.begin(), sections.end(), [](const Section& a, const Section& b) { return a.columns[0] < b.columns[0]; });
     Json report{{"step", step}};
-    std::vector<const WindingSurface*> surfaces;
+    std::vector<const vc::geometry::WindingSection*> surfaces;
     std::vector<int64_t> first;
     for (std::size_t k = 0; k < sections.size(); ++k) {
         surfaces.push_back(&sections[k].surface);
@@ -83,8 +84,8 @@ int run(const Json& cfg)
     }
     tell("read " + std::to_string(sections.size()) + " sections");
     vc::geometry::WindingStitchOptions stitch;
-    stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.nodes = cfg.value("seam_nodes", stitch.nodes); stitch.pad = cfg.value("seam_pad", stitch.pad);
-    stitch.levels = cfg.value("seam_levels", stitch.levels); stitch.rounds = cfg.value("seam_rounds", stitch.rounds);
+    stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.pad = cfg.value("seam_pad", stitch.pad); stitch.sweeps = cfg.value("seam_sweeps", stitch.sweeps);
+    stitch.levels = cfg.value("seam_levels", stitch.levels); stitch.rounds = cfg.value("seam_rounds", stitch.rounds); stitch.smooth = cfg.value("seam_smooth", stitch.smooth * step) / step;
     stitch.device = cfg.value("device", -1); stitch.workers = workers;
     vc::geometry::WindingStitchReport stitched;
     WindingSurface joined = vc::geometry::stitchWindingSurfaces(surfaces, first, stitch, &stitched);

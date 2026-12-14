@@ -25,7 +25,9 @@ SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit,
 std::vector<double> flattenPlacesCuda(FlattenGrid grid, const std::vector<double>& xyz, const std::vector<uint8_t>& valid, double unit, int steps, double rate,
                                       FlattenOutcome& outcome, const std::function<void(const std::string&)>& tell, int device);
 
-// fitSeam (geometry/WindingSeamKernels.hpp) of every seam on `device`.
-std::vector<SeamOutcome> fitSeamsCuda(const std::vector<SeamInput>& seams, const SeamOptions& options, int device);
+// fitSeam (geometry/WindingSeamKernels.hpp) of every seam on `device`: seam k is of surfaces k and k + 1, which are
+// all put on the device first.
+struct SeamSurface { SeamGrid grid; const std::vector<float>* xyz; const std::vector<uint8_t>* valid; };
+std::vector<SeamOutcome> fitSeamsCuda(const std::vector<SeamSurface>& surfaces, const std::vector<SeamStrip>& seams, const SeamOptions& options, int device);
 
 }

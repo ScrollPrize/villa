@@ -249,7 +249,7 @@ void surfacesStitched(int device)
     const double step = 4, radius = 2000;
     const auto bump = [&](double u, double v) { const double d = std::hypot(u - 310 * step, v - 128 * step) / (20 * step); return d < 1 ? 3 * (1 - d * d) * (1 - d * d) : 0.; };
     const auto grid = [&](bool second) {
-        WindingSurface s;
+        WindingSection s;
         s.rows = rows; s.columns = columns;
         s.xyz.resize(size_t(3 * rows * columns)); s.valid.assign(size_t(rows * columns), 1);
         for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
@@ -258,7 +258,7 @@ void surfacesStitched(int device)
             const double v = second ? (double(r) - 7 - .02 * double(c)) * step : double(r) * step;
             const double far = radius + (second ? bump(u, v) : 0.);
             const size_t n = size_t(r * columns + c);
-            s.xyz[3*n] = far * std::cos(u / radius); s.xyz[3*n+1] = far * std::sin(u / radius); s.xyz[3*n+2] = v;
+            s.xyz[3*n] = float(far * std::cos(u / radius)); s.xyz[3*n+1] = float(far * std::sin(u / radius)); s.xyz[3*n+2] = float(v);
         }
         return s;
     };
@@ -279,7 +279,7 @@ void surfacesStitched(int device)
         ++placed;
         const double off = std::hypot(joined.xyz[3*n], joined.xyz[3*n+1]) - radius;
         require(off > -.05 && off < 3.05, "a stitched point is off the cylinder");
-        if (c < firstColumn - 40 && r >= top && r < top + rows) require(std::abs(joined.xyz[3*n] - a.xyz[3*size_t((r - top) * columns + c)]) < 1e-9, "a stitched point before the seam is not the first surface's");
+        if (c < firstColumn - 40 && r >= top && r < top + rows) require(joined.xyz[3*n] == double(a.xyz[3*size_t((r - top) * columns + c)]), "a stitched point before the seam is not the first surface's");
         if (c + 1 < joined.columns && joined.valid[n + 1]) {
             const double edge = std::sqrt(std::pow(joined.xyz[3*n+3] - joined.xyz[3*n], 2) + std::pow(joined.xyz[3*n+4] - joined.xyz[3*n+1], 2) + std::pow(joined.xyz[3*n+5] - joined.xyz[3*n+2], 2));
             require(edge > .8 * step && edge < 1.25 * step, "a stitched edge is not a step long");

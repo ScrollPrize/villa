@@ -60,14 +60,25 @@ std::vector<double> flattenPlacesCuda(FlattenGrid grid, const std::vector<double
     return places;
 }
 
-std::vector<SeamOutcome> fitSeamsCuda(const std::vector<SeamInput>& seams, const SeamOptions& options, int device)
+std::vector<SeamOutcome> fitSeamsCuda(const std::vector<SeamSurface>& surfaces, const std::vector<SeamStrip>& seams, const SeamOptions& options, int device)
 {
+    check(cudaSetDevice(device), "cudaSetDevice");
+    std::vector<Buffer<float>> xyz;
+    std::vector<Buffer<uint8_t>> valid;
+    std::vector<SeamSamples> there;
+    {
+        CudaBackend backend;
+        for (const auto& s : surfaces) {
+            xyz.push_back(backend.upload(*s.xyz)); valid.push_back(backend.upload(*s.valid));
+            there.push_back({s.grid, xyz.back().data(), valid.back().data()});
+        }
+    }
     // Several seams at a time, each from its own thread (its own stream).
     std::vector<SeamOutcome> out(seams.size());
     objects::parallelFor(seams.size(), 8, [&](size_t k) {
         check(cudaSetDevice(device), "cudaSetDevice");
         CudaBackend backend;
-        out[k] = fitSeam(backend, seams[k], options);
+        out[k] = fitSeam(backend, there[k], there[k + 1], seams[k], options);
         check(cudaGetLastError(), "winding seam kernels");
     });
     return out;
