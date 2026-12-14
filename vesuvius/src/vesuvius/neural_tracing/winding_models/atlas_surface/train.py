@@ -37,31 +37,23 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids impor
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     AtlasV9Dataset,
-    DistillationDataset,
     collate_v9_batch,
     pick_best_audit_slices,
     rasterize_sheet_slice_masks_from_targets,
     save_dataset_target_audit_figure,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
-    LOCAL_PHASE_SIDE,
     band_and_orient_loss,
     band_and_orient_sums,
     ddp_weighted_means,
-    dense_placement_loss,
     evaluate_implicit_cube,
-    local_phase_alignment_loss,
     multiview_consistency_loss,
-    orientation_sums,
     phase_crossing_loss,
     phase_geom_reg_loss,
-    phase_geometry_sums,
     phase_gt_loss,
     phase_monotonicity_sums,
-    phase_placement_loss,
     phase_refinement,
     phasor_refinement_loss,
-    shared_integer_phase_loss,
     supervised_band_positive,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
@@ -693,7 +685,7 @@ def _log_train_batch_audit(
 
 
 class _V9TrainStepModule(nn.Module):
-    """Single-forward DDP wrapper computing the v9 objectives."""
+    """Single-forward DDP wrapper computing the Atlas v14 objectives."""
 
     def __init__(self, model: AtlasV9Model, *, compile_loss: bool = False):
         super().__init__()
@@ -701,16 +693,9 @@ class _V9TrainStepModule(nn.Module):
         self._band_orient_sums = (
             torch.compile(band_and_orient_sums) if compile_loss else band_and_orient_sums
         )
-        self._orientation_sums = torch.compile(orientation_sums) if compile_loss else orientation_sums
         self._mono_sums = torch.compile(phase_monotonicity_sums) if compile_loss else phase_monotonicity_sums
         self._mono_sums_96 = torch.compile(phase_monotonicity_sums) if compile_loss else phase_monotonicity_sums
-        self._geometry_sums = torch.compile(phase_geometry_sums) if compile_loss else phase_geometry_sums
         self._geom_reg_loss = torch.compile(phase_geom_reg_loss) if compile_loss else phase_geom_reg_loss
-
-    def _geometry(self, phase, ct, cfg):
-        interp, surface = ddp_weighted_means(*self._geometry_sums(phase, ct)).unbind()
-        loss = cfg["phase_interpolation_weight"] * interp + cfg["phase_surface_weight"] * surface
-        return loss, dict(interpolation_loss=interp.detach(), surface_loss=surface.detach())
 
     def forward(
         self,
@@ -721,22 +706,9 @@ class _V9TrainStepModule(nn.Module):
         band_guided_scale: float,
         mv_scale: float,
         fine_scale: float = 1.0,
-        local_scale: float = 1.0,
         ema_model: AtlasV9Model | None,
-        phase_teacher: AtlasV9Model | None = None,
-        transfer_scale: float = 0.,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         ct = batch["ct"].to(device, non_blocking=True)
-        if cfg.get("distill_cache"):
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                phase = self.model(ct)["phi_192"]
-            reference = batch["teacher_phase"].to(device, non_blocking=True)
-            target = trilinear_upsample_3d(reference, ct.shape[-3:])
-            loss = torch.nn.functional.smooth_l1_loss(phase, target, beta=.1)
-            geometry, metrics = self._geometry(phase, ct, cfg)
-            metrics.update(teacher_mae=(phase.detach() - target).abs().mean(), distill_loss=loss.detach())
-            return loss + geometry, metrics
-        dense = cfg.get("dense_placement", False)
         pseudo_loss_w = float(cfg.get("pseudo_loss_weight", 1.0))
         use_pseudo_w = (
             pseudo_loss_w != 1.0
@@ -747,164 +719,94 @@ class _V9TrainStepModule(nn.Module):
         sheet_meta_all = None
         sheet_meta_in = None
         c_shape = (int(ct.shape[1]), int(ct.shape[2]), int(ct.shape[3]))
-        if not dense:
-            pts_src = batch["sheet_pts_zyx"]
-            val_src = batch["sheet_valid"]
-            cidx_src = batch["sheet_cube_idx"]
-            wid_src = batch["sheet_wrap_id"]
-            # Extract tiny sheet metadata on CPU before GPU syncs (zero cudaStreamSynchronize!)
-            if not cidx_src.is_cuda:
-                cidx_cpu = cidx_src.tolist()
-                wid_cpu = wid_src.tolist()
-                vcnt_cpu = val_src.sum(dim=1).tolist()
-                sw_cpu = (
-                    [pseudo_loss_w if p else 1.0 for p in batch["sheet_is_pseudo"].tolist()]
-                    if (use_pseudo_w and "sheet_is_pseudo" in batch)
-                    else None
-                )
-                sheet_meta_all = (cidx_cpu, wid_cpu, vcnt_cpu, sw_cpu)
-                hi_cpu = torch.tensor([c_shape[0] - 1, c_shape[1] - 1, c_shape[2] - 1], dtype=pts_src.dtype)
-                in_cpu = val_src & ((pts_src >= 0) & (pts_src <= hi_cpu)).all(dim=-1)
-                sheet_meta_in = (cidx_cpu, wid_cpu, in_cpu.sum(dim=1).tolist(), sw_cpu)
-            s_pts = pts_src.to(device, non_blocking=True)
-            s_val = val_src.to(device, non_blocking=True)
-            s_cidx = cidx_src.to(device, non_blocking=True)
-            s_wid = wid_src.to(device, non_blocking=True)
-            if use_pseudo_w and "sheet_is_pseudo" in batch:
-                s_weights = torch.where(
-                    batch["sheet_is_pseudo"].to(device, non_blocking=True),
-                    pseudo_loss_w,
-                    1.0,
-                ).to(torch.float32)
-            if not cfg.get("phase_placement_weight", 0.):
-                s_nrm = batch["sheet_normals"].to(device, non_blocking=True)
-                sheets = (s_pts, s_nrm, s_val, s_cidx, s_wid)
 
-        if transfer_scale:
-            if phase_teacher is None:
-                raise ValueError("Missing phase teacher during transfer")
-            with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16,
-                                                    enabled=device.type == "cuda"):
-                reference = phase_teacher(ct, phase_only=True)["phi_96"]
+        pts_src = batch["sheet_pts_zyx"]
+        val_src = batch["sheet_valid"]
+        cidx_src = batch["sheet_cube_idx"]
+        wid_src = batch["sheet_wrap_id"]
+        # Extract tiny sheet metadata on CPU before GPU syncs (zero cudaStreamSynchronize!)
+        if not cidx_src.is_cuda:
+            cidx_cpu = cidx_src.tolist()
+            wid_cpu = wid_src.tolist()
+            vcnt_cpu = val_src.sum(dim=1).tolist()
+            sw_cpu = (
+                [pseudo_loss_w if p else 1.0 for p in batch["sheet_is_pseudo"].tolist()]
+                if (use_pseudo_w and "sheet_is_pseudo" in batch)
+                else None
+            )
+            sheet_meta_all = (cidx_cpu, wid_cpu, vcnt_cpu, sw_cpu)
+            hi_cpu = torch.tensor([c_shape[0] - 1, c_shape[1] - 1, c_shape[2] - 1], dtype=pts_src.dtype)
+            in_cpu = val_src & ((pts_src >= 0) & (pts_src <= hi_cpu)).all(dim=-1)
+            sheet_meta_in = (cidx_cpu, wid_cpu, in_cpu.sum(dim=1).tolist(), sw_cpu)
+        s_pts = pts_src.to(device, non_blocking=True)
+        s_val = val_src.to(device, non_blocking=True)
+        s_cidx = cidx_src.to(device, non_blocking=True)
+        s_wid = wid_src.to(device, non_blocking=True)
+        if use_pseudo_w and "sheet_is_pseudo" in batch:
+            s_weights = torch.where(
+                batch["sheet_is_pseudo"].to(device, non_blocking=True),
+                pseudo_loss_w,
+                1.0,
+            ).to(torch.float32)
+        s_nrm = batch["sheet_normals"].to(device, non_blocking=True)
+        sheets = (s_pts, s_nrm, s_val, s_cidx, s_wid)
 
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             out = self.model(ct)
 
-        if "Q" in out:
-            t_norm = batch["target_normal"].to(device, non_blocking=True)
-        if "band" in out:
-            t_band = batch["target_band"].to(device, non_blocking=True)
-            band_p = out["band"].sigmoid()
-            code = batch["code"].to(device, non_blocking=True)
-            l_band, l_orient, m_bo = band_and_orient_loss(
-                out["band"], out["Q"], t_band, code, t_norm,
-                sums_fn=self._band_orient_sums,
-                separation_weight=float(cfg.get("band_sep_weight", 10.0)),
-                background_weight=float(cfg.get("band_bg_weight", 0.15)),
-                band_pos_weight=float(cfg.get("band_pos_weight", 1.0)),
-                pseudo_voxel=p_vox,
-                pseudo_weight=pseudo_loss_w if p_vox is not None else 1.0,
-            )
-            auxiliary = float(cfg.get("band_loss_weight", 1.5)) * l_band
-            auxiliary = auxiliary + float(cfg.get("orient_loss_weight", 2.0)) * l_orient
-        elif "Q" in out:
-            l_orient = ddp_weighted_means(*self._orientation_sums(out["Q"], t_norm))
-            m_bo = {"orient_loss": l_orient.detach()}
-            auxiliary = float(cfg["orient_loss_weight"]) * l_orient
-        else:
-            m_bo = {}
-            auxiliary = 0.
-
-        split = cfg.get("split_phase_supervision", False)
-        use_v9_phase = split or "displacement" in out or "phasor_delta_96" in out
-        single = cfg.get("single_phase_head", False)
-        fine_residual = None if single else phase_refinement(
-            out["delta_phi_48"], out["delta_phi_96"], None if use_v9_phase else out.get("delta_phi_192")
+        t_norm = batch["target_normal"].to(device, non_blocking=True)
+        t_band = batch["target_band"].to(device, non_blocking=True)
+        band_p = out["band"].sigmoid()
+        code = batch["code"].to(device, non_blocking=True)
+        l_band, l_orient, m_bo = band_and_orient_loss(
+            out["band"], out["Q"], t_band, code, t_norm,
+            sums_fn=self._band_orient_sums,
+            separation_weight=float(cfg.get("band_sep_weight", 10.0)),
+            background_weight=float(cfg.get("band_bg_weight", 0.15)),
+            band_pos_weight=float(cfg.get("band_pos_weight", 1.0)),
+            pseudo_voxel=p_vox,
+            pseudo_weight=pseudo_loss_w if p_vox is not None else 1.0,
         )
+        auxiliary = (
+            float(cfg.get("band_loss_weight", 1.5)) * l_band
+            + float(cfg.get("orient_loss_weight", 2.0)) * l_orient
+        )
+
+        fine_residual = phase_refinement(out["delta_phi_48"], out["delta_phi_96"], None)
         coarse_weight = (1 - fine_scale) * cfg["phase_deep_sup_weight"] + fine_scale * cfg["phase_deep_sup_final"]
-        phase_options = dict(
+        l_phase_gt, m_pgt = phase_gt_loss(
+            out["phi_96"], out["phi_24_c"], *sheets,
             coord_shape=c_shape,
             beta=0.10,
             localization_weight=fine_scale * cfg["phase_localization_weight"],
             fractional_weight=fine_scale * cfg["phase_fractional_weight"],
+            deep_sup_weight=coarse_weight,
+            fine_residual=fine_residual,
+            phi_192=None,
+            sheet_weights=s_weights,
+            sheet_meta=sheet_meta_all,
         )
-        shared = cfg.get("phase_shared_integer_targets", False)
-        crossing_weight = cfg.get("phase_crossing_weight", 0.)
-        placement = cfg.get("phase_placement_weight", 0.)
-        local_weight = cfg.get("phase_local_alignment_weight", 0.) * local_scale
-        if single:
-            aligned = out["phi_192"]
-            if shared and not placement:
-                # The older shared crossing objective still uses a coarse reference.
-                coarse_aligned = torch.nn.functional.avg_pool3d(aligned.detach(), 8)
-        elif shared or crossing_weight or local_weight:
-            up = trilinear_upsample_3d(out["phi_96"].float(), c_shape)
-            aligned, offset, _ = align_phase_circular_3d(up, band_p)
-            coarse_aligned = out["phi_24_c"] - offset.view(-1, 1, 1, 1, 1)
-        l_interval = 0.
-        if dense:
-            l_phase_gt, l_interval, m_pgt = dense_placement_loss(
-                aligned,
-                batch["dense_points"].to(device, non_blocking=True),
-                batch["dense_lengths"], batch["dense_groups"],
-                [x.to(device, non_blocking=True) for x in batch["intervals"]], areas=batch["dense_areas"],
-                interval_mode=cfg.get("phase_interval_mode", "bounds"),
-            )
-        elif placement:
-            l_phase_gt, m_pgt = phase_placement_loss(aligned, s_pts, s_val, s_cidx, s_wid)
-        elif shared:
-            l_phase_gt, crossing, m_pgt = shared_integer_phase_loss(
-                aligned, coarse_aligned, fine_residual, *sheets, deep_sup_weight=coarse_weight,
-                localization_weight=phase_options["localization_weight"],
-            )
-        else:
-            l_phase_gt, m_pgt = phase_gt_loss(
-                out["phi_96"], out["phi_24_c"], *sheets, **phase_options,
-                deep_sup_weight=coarse_weight, fine_residual=fine_residual,
-                phi_192=None if use_v9_phase else out.get("phi_192"),
-                sheet_weights=s_weights,
-                sheet_meta=sheet_meta_all,
-            )
-        if split:
-            # The model detaches the inputs to the 192³ branch. Its localization
-            # surrogate must also use only the last residual, never Δ48 or Δ96.
-            l_integer, m_integer = phase_gt_loss(
-                out["phi_96"].detach(), out["phi_24_c"].detach(), *sheets, **phase_options,
-                deep_sup_weight=0., fine_residual=out["delta_phi_192"], phi_192=out["phi_192"],
-                sheet_weights=s_weights,
-                sheet_meta=sheet_meta_all,
-            )
-            l_phase_gt = l_phase_gt + l_integer
-            m_pgt["integer_loss"] = l_integer.detach()
-            m_pgt["integer_loc"] = m_integer["phase_localization_loss"]
 
-        # 4) Regularize the single head before pooling. Opposing one-voxel
-        # fluctuations can cancel in the 96³ view.
-        geometry_phase = out["phi_192"] if single else out["phi_96"]
-        if placement:
-            l_geom, m_geom = self._geometry(geometry_phase, ct, cfg)
-        else:
-            l_geom, m_geom = self._geom_reg_loss(
-                geometry_phase,
-                out.get("delta_phi_48"),
-                out.get("delta_phi_96"),
-                out["Q"],
-                band_p,
-                ct,
-                d2_weight=float(cfg.get("phase_d2_weight", 0.15)),
-                pyr_res_weight=(1 - fine_scale) * cfg["phase_pyr_res_weight"] + fine_scale * cfg["phase_pyr_res_final"],
-                tan_weight=float(cfg.get("phase_tan_weight", 0.50)),
-                gfloor_weight=float(cfg.get("phase_gfloor_weight", 0.30)),
-                band_guided_scale=band_guided_scale,
-                h_vx=1.0 if single else 2.0,
-            )
+        l_geom, m_geom = self._geom_reg_loss(
+            out["phi_96"],
+            out.get("delta_phi_48"),
+            out.get("delta_phi_96"),
+            out["Q"],
+            band_p,
+            ct,
+            d2_weight=float(cfg.get("phase_d2_weight", 0.15)),
+            pyr_res_weight=(1 - fine_scale) * cfg["phase_pyr_res_weight"] + fine_scale * cfg["phase_pyr_res_final"],
+            tan_weight=float(cfg.get("phase_tan_weight", 0.50)),
+            gfloor_weight=float(cfg.get("phase_gfloor_weight", 0.30)),
+            band_guided_scale=band_guided_scale,
+            h_vx=2.0,
+        )
 
-        # 5) Synchronized 1-pair/batch independent-O_h + even-shift frozen ema_model consistency
-        label_scale = 1. - transfer_scale
-        eff_mv_w = float(cfg.get("multiview_loss_weight", 0.50)) * float(mv_scale) * label_scale
+        # Synchronized 1-pair/batch independent-O_h + even-shift frozen ema_model consistency
+        eff_mv_w = float(cfg.get("multiview_loss_weight", 0.50)) * float(mv_scale)
         if eff_mv_w > 0.0 and ema_model is not None and bool(batch["mv_has_pair"].item()):
             mv_ci = int(batch["mv_cube_idx"].item())
-            mv_ct = batch["mv_ct_pair"].to(device, non_blocking=True)  # (1, S, S, S)
+            mv_ct = batch["mv_ct_pair"].to(device, non_blocking=True)
             with torch.no_grad(), torch.amp.autocast(
                 device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
             ):
@@ -923,7 +825,7 @@ class _V9TrainStepModule(nn.Module):
             l_mv = out["phi_96"].sum() * 0.0
             m_mv = {"mv_loss": l_mv.detach(), "mv_mae": out["phi_96"].new_full((), float("nan"))}
         else:
-            l_mv = geometry_phase.new_zeros(())
+            l_mv = out["phi_96"].new_zeros(())
             m_mv = {}
 
         if eff_mv_w > 0:
@@ -932,37 +834,21 @@ class _V9TrainStepModule(nn.Module):
 
         total = (
             auxiliary
-            + label_scale * (placement or float(cfg.get("phase_gt_loss_weight", 2.0))) * l_phase_gt
-            + label_scale * cfg.get("phase_interval_weight", 0.) * l_interval
-            + label_scale * l_geom
+            + float(cfg.get("phase_gt_loss_weight", 2.0)) * l_phase_gt
+            + l_geom
             + eff_mv_w * l_mv
-            # All active heads stay connected even on degenerate crops.
-            + 0.0 * geometry_phase.sum()
+            + 0.0 * out["phi_96"].sum()
         )
-        if transfer_scale:
-            # Same CT, same sign, same zero-mean reference. Supervise every
-            # full-resolution voxel before the integer losses take over.
-            student = aligned - aligned.mean((2, 3, 4), keepdim=True)
-            teacher = trilinear_upsample_3d(reference.float(), c_shape)
-            diff = student - teacher
-            distill = torch.nn.functional.smooth_l1_loss(student, teacher, beta=.1)
-            total = total + transfer_scale * distill
-            m_pgt.update(teacher_mae=diff.detach().abs().mean(),
-                         teacher_scale=total.new_tensor(transfer_scale))
-        mono_weight = cfg.get("phase_monotonicity_weight", 0.)
-        normal_weight = cfg.get("displacement_normal_weight", 0.)
+        crossing_weight = float(cfg.get("phase_crossing_weight", 0.0))
         if crossing_weight:
-            if not shared:
-                crossing, metrics = phase_crossing_loss(
-                    aligned, out["phi_24_c"], *sheets,
-                    sheet_weights=s_weights, sheet_meta=sheet_meta_in,
-                )
-                m_pgt.update(metrics)
-            total = total + label_scale * crossing_weight * crossing
-        if local_weight:
-            local, metrics = local_phase_alignment_loss(aligned, band_p, code, t_band)
-            total = total + local_weight * local
-            m_pgt.update(metrics, local_weight=local.new_tensor(local_weight))
+            up = trilinear_upsample_3d(out["phi_96"].float(), c_shape)
+            aligned, _, _ = align_phase_circular_3d(up, band_p)
+            crossing, metrics = phase_crossing_loss(
+                aligned, out["phi_24_c"], *sheets,
+                sheet_weights=s_weights, sheet_meta=sheet_meta_in,
+            )
+            m_pgt.update(metrics)
+            total = total + crossing_weight * crossing
         if "phasor_delta_96" in out:
             l_phasor, m_phasor = phasor_refinement_loss(
                 out["base_96"],
@@ -979,21 +865,18 @@ class _V9TrainStepModule(nn.Module):
             )
             total = total + float(cfg["phasor_loss_weight"]) * l_phasor
             m_pgt.update(m_phasor)
-        if (split or "displacement" in out or "phasor_delta_96" in out) and (mono_weight or normal_weight):
+        mono_weight = float(cfg.get("phase_monotonicity_weight", 0.0))
+        if "phasor_delta_96" in out and mono_weight:
             base = out.get("base_192")
             if base is None:
                 base = trilinear_upsample_3d(out["phi_96"].detach(), c_shape)
             means = ddp_weighted_means(*self._mono_sums(
                 base[:, 0], out["phi_192"][:, 0], ct, cfg["phase_monotonicity_margin"],
-                out["displacement"][:, 0] if normal_weight else None,
             ))
             mono, reversal = means[:2].unbind()
             m_pgt["mono192"] = mono.detach()
             m_pgt["reverse192"] = reversal.detach()
             total = total + mono_weight * mono
-            if normal_weight:
-                m_pgt["disp_normal"] = means[2].detach()
-                total = total + normal_weight * means[2]
         coarse_mono_weight = float(cfg.get("phase_coarse_mono_weight", 0.0))
         if coarse_mono_weight > 0.0 and "phi_24_c" in out:
             c_margin = float(cfg.get("phase_coarse_mono_margin", 0.015))
@@ -1018,8 +901,7 @@ class _V9TrainStepModule(nn.Module):
         m_all: dict[str, torch.Tensor] = {}
         for md in (m_bo, m_pgt, m_geom, m_mv):
             m_all.update(md)
-        if fine_residual is not None:
-            m_all["fine_rms"] = fine_residual.detach().square().mean().sqrt()
+        m_all["fine_rms"] = fine_residual.detach().square().mean().sqrt()
         return total, m_all
 
 
@@ -1264,26 +1146,15 @@ def run_validation(
 
 def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
     defaults = {
-        "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v9_1",
+        "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v14",
         "resume": "",
         "warm_start": "",
-        "distill_cache": "",
-        "direct_phase_192": False,
-        "split_phase_supervision": False,
-        "phase_refinement_width": 0,
-        "ordered_phase": False,
-        "flow_phase": False,
-        "normal_displacement": False,
         "pooled_phasor_grid": 0,
         "pooled_phasor_max_turns": 0.55,
         "phasor_loss_weight": 1.0,
         "phasor_d2_weight": 20.0,
         "phasor_mono_weight": 20.0,
-        "localizer_lr": 3.e-4,
-        "displacement_weight": 0.2,
-        "displacement_tangent_weight": 0.05,
-        "displacement_normal_weight": 0.,
-        "velocity_gradient_weight": 0.,
+        "localizer_lr": 3.0e-4,
         "init_backbone": "dinovol",
         "vit_attention_mode": "full",
         "freeze_down_projection": False,
@@ -1294,8 +1165,6 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         "side": 192,
         "jitter_vx": 20,
         "points_per_sheet": 256,
-        "dense_placement": False,
-        "select_anchored": False,
         "multi_sheet_prob": 0.85,
         "certified_window_prob": None,
         "scroll_balance_alpha": 0.5,
@@ -1350,25 +1219,6 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         "phase_localization_weight": 0.05,
         "phase_fractional_weight": 0.25,
         "phase_crossing_weight": 0.0,
-        "phase_placement_weight": 0.,
-        "phase_interval_weight": 0.,
-        "phase_interval_mode": "bounds",
-        "phase_interpolation_weight": 0.,
-        "phase_surface_weight": 0.,
-        "phase_shared_integer_targets": False,
-        "single_phase_head": False,
-        "phase_head_width": 0,
-        "fp32_block_192_second": False,
-        "raw_single_phase": False,
-        "phase_origin_weights": None,
-        "predict_band": True,
-        "predict_orientation": True,
-        "phase_teacher_checkpoint": "",
-        "phase_teacher_hold": 0,
-        "phase_teacher_fade": 0,
-        "phase_local_alignment_weight": 0.0,
-        "phase_local_alignment_start_step": 0,
-        "phase_local_alignment_ramp_steps": 500,
         "phase_monotonicity_weight": 0.0,
         "phase_monotonicity_margin": 0.01,
         "phase_coarse_mono_weight": 0.0,
@@ -1401,35 +1251,9 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
     c_w, c_m = defaults["phase_coarse_mono_weight"], defaults["phase_coarse_mono_margin"]
     if not (math.isfinite(c_w) and c_w >= 0 and math.isfinite(c_m) and c_m > 0):
         raise ValueError("Coarse monotonicity requires a finite nonnegative weight and positive margin")
-    normal_weight = defaults["displacement_normal_weight"]
     crossing = defaults["phase_crossing_weight"]
     if not math.isfinite(crossing) or crossing < 0:
         raise ValueError("phase_crossing_weight must be finite and nonnegative")
-    if crossing and (defaults["direct_phase_192"] or defaults["normal_displacement"]):
-        raise ValueError("phase_crossing_weight excludes refinement and displacement models")
-    local = defaults["phase_local_alignment_weight"]
-    if not math.isfinite(local) or local < 0:
-        raise ValueError("phase_local_alignment_weight must be finite and nonnegative")
-    placement = defaults["phase_placement_weight"]
-    distill = bool(defaults["distill_cache"])
-    if distill:
-        if not (defaults["single_phase_head"] and defaults["raw_single_phase"]
-                and (defaults["warm_start"] or defaults["resume"] or resume)):
-            raise ValueError("Cached distillation needs a raw single head and v9 initialization or resume")
-        for key in ("phase_teacher_checkpoint", "phase_teacher_hold", "phase_teacher_fade",
-                    "phase_placement_weight", "phase_interval_weight", "phase_crossing_weight",
-                    "phase_gt_loss_weight", "phase_shared_integer_targets", "phase_local_alignment_weight",
-                    "phase_fractional_weight", "predict_band", "predict_orientation", "jitter_vx",
-                    "multiview_loss_weight", "multiview_every_n_batches", "dense_placement"):
-            if defaults[key]:
-                raise ValueError(f"Cached distillation excludes {key}")
-    if not isinstance(defaults["dense_placement"], bool) or (defaults["dense_placement"] and not placement):
-        raise ValueError("dense_placement must be boolean and requires the placement objective")
-    if not isinstance(defaults["select_anchored"], bool):
-        raise ValueError("select_anchored must be boolean")
-    if defaults["phase_origin_weights"] is not None:
-        if not (defaults["dense_placement"] and defaults["raw_single_phase"] and not defaults["predict_band"]):
-            raise ValueError("phase_origin_weights requires dense placement with a raw single phase and no band")
     plw = float(defaults["pseudo_loss_weight"])
     if not (math.isfinite(plw) and 0.0 < plw <= 1.0):
         raise ValueError(f"pseudo_loss_weight must be in (0, 1], got {plw}")
@@ -1443,98 +1267,20 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
     prob = defaults["certified_window_prob"]
     if prob is not None and (type(prob) not in (int, float) or not 0 <= prob <= 1):
         raise ValueError("certified_window_prob must be a probability or null")
-    width = defaults["phase_head_width"]
-    if not isinstance(defaults["fp32_block_192_second"], bool):
-        raise ValueError("fp32_block_192_second must be a boolean")
-    if type(width) is not int or width < 0 or (width and not defaults["single_phase_head"]):
-        raise ValueError("phase_head_width must be a nonnegative integer and requires single_phase_head")
-    if not isinstance(defaults["raw_single_phase"], bool):
-        raise ValueError("raw_single_phase must be a boolean")
-    if defaults["raw_single_phase"] and not defaults["single_phase_head"]:
-        raise ValueError("raw_single_phase requires single_phase_head")
-    if not isinstance(defaults["predict_band"], bool):
-        raise ValueError("predict_band must be a boolean")
-    if not isinstance(defaults["predict_orientation"], bool):
-        raise ValueError("predict_orientation must be a boolean")
-    if not defaults["predict_orientation"] and (defaults["predict_band"] or defaults["orient_loss_weight"]):
-        raise ValueError("Phase-only training requires predict_band=False and zero orient_loss_weight")
-    if not defaults["predict_band"] and (
-        not defaults["raw_single_phase"] or not (placement or distill) or defaults["band_loss_weight"] != 0
-    ):
-        raise ValueError("Disabling predict_band requires raw phase placement and zero band_loss_weight")
-    if defaults["phase_interval_weight"] and not defaults["dense_placement"]:
-        raise ValueError("phase_interval_weight requires dense placement with certified gaps")
-    if defaults["phase_interval_mode"] not in ("bounds", "linear"):
-        raise ValueError("phase_interval_mode must be bounds or linear")
-    if defaults["phase_interval_mode"] == "linear" and not defaults["dense_placement"]:
-        raise ValueError("Linear interval supervision requires dense placement")
-    for k in ("phase_placement_weight", "phase_interval_weight", "phase_interpolation_weight", "phase_surface_weight"):
-        if not math.isfinite(defaults[k]) or defaults[k] < 0:
-            raise ValueError(f"{k} must be finite and nonnegative")
-    if placement or distill:
-        if not defaults["single_phase_head"] or defaults["direct_phase_192"] or defaults["normal_displacement"]:
-            raise ValueError("Phase placement requires the single phase head")
-        for k in ("phase_gt_loss_weight", "phase_crossing_weight", "phase_localization_weight",
-                  "phase_d2_weight", "phase_tan_weight", "phase_gfloor_weight"):
-            if defaults[k]:
-                raise ValueError(f"Phase placement replaces {k}. Set it to zero")
-    elif defaults["phase_interpolation_weight"] or defaults["phase_surface_weight"]:
-        raise ValueError("Directional geometry requires phase placement")
-    if defaults["phase_shared_integer_targets"]:
-        if not (crossing or placement or distill) or defaults["split_phase_supervision"]:
-            raise ValueError("Shared integer targets require crossing or placement supervision")
-        if local or defaults["phase_fractional_weight"]:
-            raise ValueError("Shared integer targets replace local alignment and fractional supervision")
-    if defaults["single_phase_head"]:
-        if not (defaults["phase_shared_integer_targets"] or distill):
-            raise ValueError("Single phase head requires shared integer targets")
-        if any(defaults[k] for k in ("phase_deep_sup_weight", "phase_deep_sup_final",
-                                      "phase_pyr_res_weight", "phase_pyr_res_final")):
-            raise ValueError("Single phase head has no pyramid or deep supervision")
-    if defaults["phase_teacher_checkpoint"]:
-        if not defaults["single_phase_head"] or not (resume or defaults["resume"]):
-            raise ValueError("Phase transfer requires a single-head continuation")
-        if defaults["phase_teacher_hold"] < 0 or defaults["phase_teacher_fade"] <= 0:
-            raise ValueError("Invalid phase teacher schedule")
-    if local:
-        if defaults["direct_phase_192"] or defaults["normal_displacement"]:
-            raise ValueError("Local alignment requires the original v9 phase pyramid")
-        if defaults["side"] < LOCAL_PHASE_SIDE or defaults["side"] % LOCAL_PHASE_SIDE:
-            raise ValueError(f"Local alignment requires side divisible by {LOCAL_PHASE_SIDE}")
-        for key in ("phase_local_alignment_start_step", "phase_local_alignment_ramp_steps"):
-            if type(defaults[key]) is not int or defaults[key] < 0:
-                raise ValueError(f"{key} must be a nonnegative integer")
-    if not (math.isfinite(normal_weight) and normal_weight >= 0) or (normal_weight and not defaults["normal_displacement"]):
-        raise ValueError("displacement_normal_weight must be finite, nonnegative and only used with normal_displacement")
-    if defaults["normal_displacement"]:
-        if defaults["direct_phase_192"]:
-            raise ValueError("normal_displacement excludes direct_phase_192")
-        for key in ("localizer_lr", "displacement_weight", "displacement_tangent_weight"):
-            if not math.isfinite(defaults[key]) or defaults[key] < 0:
-                raise ValueError(f"Invalid {key}")
-        if not defaults["localizer_lr"] or not defaults["displacement_weight"]:
-            raise ValueError("Normal displacement needs positive localizer_lr and displacement_weight")
-    elif defaults["pooled_phasor_grid"]:
+    if defaults["pooled_phasor_grid"]:
         g = defaults["pooled_phasor_grid"]
         if type(g) is not int or g < 4 or g % 2 or defaults["side"] < 2 * g or defaults["side"] % g:
             raise ValueError(f"pooled_phasor_grid must be an even integer >= 4 dividing side={defaults['side']}")
-        if defaults["direct_phase_192"] or defaults["single_phase_head"] or defaults["normal_displacement"]:
-            raise ValueError("pooled_phasor_grid uses the v9 pyramid and excludes other 192³ heads")
         for key in ("localizer_lr", "pooled_phasor_max_turns", "phasor_loss_weight", "phasor_d2_weight", "phasor_mono_weight"):
             if not math.isfinite(defaults[key]) or defaults[key] < 0:
                 raise ValueError(f"Invalid {key}")
         if not defaults["localizer_lr"] or not defaults["pooled_phasor_max_turns"] or not defaults["phasor_loss_weight"]:
             raise ValueError("Pooled phasor head needs positive localizer_lr, pooled_phasor_max_turns and phasor_loss_weight")
-    elif weight and not defaults["split_phase_supervision"]:
-        raise ValueError("Monotonicity requires split_phase_supervision, normal_displacement or pooled_phasor_grid")
-    if defaults["pooled_phasor_grid"] and defaults["normal_displacement"]:
-        raise ValueError("pooled_phasor_grid excludes normal_displacement")
+    elif weight:
+        raise ValueError("Monotonicity requires pooled_phasor_grid")
     for key in ("trunk_warmup_delay_steps", "trunk_warmup_ramp_steps"):
         if type(defaults[key]) is not int or defaults[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
-    energy_weight = defaults["velocity_gradient_weight"]
-    if not (math.isfinite(energy_weight) and energy_weight >= 0) or (energy_weight and not defaults["flow_phase"]):
-        raise ValueError("velocity_gradient_weight must be finite, nonnegative and only used with flow_phase")
     if resume:
         defaults["resume"] = resume
         defaults["warm_start"] = ""
@@ -1548,96 +1294,20 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
     return defaults
 
 
-def _unused_auxiliary_heads(model: AtlasV9Model) -> tuple[str, ...]:
-    return tuple(f"{head}." for head in ("band", "Q") if head not in model.heads)
-
-
-def _warm_start_from_ema(model: AtlasV9Model, ck: dict, *, distill: bool = False) -> None:
-    """Load EMA weights. Keep a newly configured origin when starting from distillation."""
+def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
+    """Load EMA weights, keeping fresh randomly-initialized/shape-changed v14 heads."""
     sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["ema_model"].items()}
-    unused = tuple("heads." + prefix for prefix in _unused_auxiliary_heads(model))
-    sd = {k: v for k, v in sd.items() if not k.startswith(unused)}
-    if "phase_origin" in model.heads and not any(k.startswith("heads.phase_origin.") for k in sd):
-        sd.update(model.heads["phase_origin"].state_dict(prefix="heads.phase_origin."))
-    if distill:
-        # Only the shared trunk is compatible with the original v9 EMA.
-        for name in ("phi_24", "delta_phi_48", "delta_phi_96"):
-            del sd[f"heads.{name}.weight"]
-        sd.update(model.heads["phi_192"].state_dict(prefix="heads.phi_192."))
-    for head in ("displacement", "delta_phi_192", "phasor"):
-        prefix = f"heads.{head}."
-        if head in model.heads and not any(k.startswith(prefix) for k in sd):
-            # Keep random hidden filters and the zero projection from construction.
-            sd.update(model.heads[head].state_dict(prefix=prefix))
+    if "phasor" in model.heads and not any(k.startswith("heads.phasor.") for k in sd):
+        sd.update(model.heads["phasor"].state_dict(prefix="heads.phasor."))
     if getattr(model, "decoder_96_only", False):
         # Allow warm-starting a 96³-only model from a full-192³ checkpoint by dropping removed
         # 192³ decoder layers and re-initializing shape-changed 96³ heads while preserving shared weights.
         model_sd = model.state_dict()
-        filtered = {}
-        for k, v in model_sd.items():
-            if k in sd and tuple(sd[k].shape) == tuple(v.shape):
-                filtered[k] = sd[k]
-            else:
-                filtered[k] = v
-        sd = filtered
+        sd = {
+            k: (sd[k] if (k in sd and tuple(sd[k].shape) == tuple(v.shape)) else v)
+            for k, v in model_sd.items()
+        }
     model.load_state_dict(sd, strict=True)
-
-
-def _drop_auxiliary_heads(ck: dict, student: AtlasV9Model) -> None:
-    """Migrate an existing single-head checkpoint in memory, including AdamW slots."""
-    names = [name for name, _ in student.heads.named_parameters()]
-    unused = _unused_auxiliary_heads(student)
-    for key in ("model", "ema_model"):
-        sd = ck.get(key)
-        if sd is None:
-            continue
-        keys = {k.replace("_orig_mod.", "").replace("module.", ""): k for k in sd}
-        old = [k[6:] for k in keys if k.startswith("heads.")]
-        removed = [name for name in old if name.startswith(unused)]
-        if not removed:
-            continue
-        # The optimizer group follows heads.named_parameters() in registration order.
-        if old != removed + names:
-            raise ValueError(f"Unexpected head layout in {key} during auxiliary head removal")
-        for name in removed:
-            del sd[keys["heads." + name]]
-        if key == "model" and ck.get("opt") is not None:
-            opt = ck["opt"]
-            group = next(g for g in opt["param_groups"] if g["name"] == "heads")
-            ids = dict(zip(removed + names, group["params"], strict=True))
-            for name in removed:
-                opt["state"].pop(ids[name], None)
-            group["params"] = [ids[name] for name in names]
-
-
-def _replace_pyramid(ck: dict, teacher: AtlasV9Model, student: AtlasV9Model) -> None:
-    """Convert a v9 resume state in memory, retaining Adam moments by parameter name."""
-    old = list(dict(teacher.heads.named_parameters()))
-    new = list(dict(student.heads.named_parameters()))
-    removed = {"phi_24.weight", "delta_phi_48.weight", "delta_phi_96.weight"}
-    unused = _unused_auxiliary_heads(student)
-    removed.update(k for k in old if k.startswith(unused))
-    phase = student.heads["phi_192"]
-    added = list(dict(phase.named_parameters(prefix="phi_192")))
-    if set(old) - set(new) != removed or set(new) - set(old) != set(added):
-        raise ValueError("Expected v9 pyramid to single head transfer")
-    opt = ck["opt"]
-    group = next(g for g in opt["param_groups"] if g["name"] == "heads")
-    ids = dict(zip(old, group["params"], strict=True))
-    for name in removed:
-        opt["state"].pop(ids[name], None)
-    # Adam initializes the new projection on its first update. The MLP can
-    # have more parameter tensors than the three old projections combined.
-    next_id = 1 + max(i for g in opt["param_groups"] for i in g["params"])
-    ids.update({name: next_id + i for i, name in enumerate(added)})
-    group["params"] = [ids[k] for k in new]
-    for key in ("model", "ema_model"):
-        sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck[key].items()}
-        for name in removed:
-            del sd["heads." + name]
-        for name, param in phase.named_parameters(prefix="heads.phi_192"):
-            sd[name] = param.detach().clone()
-        ck[key] = sd
 
 
 def _has_logged_val_step(log_path: Path, step: int, version: int = SELECTION_VERSION) -> bool:
@@ -1661,7 +1331,7 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = load_v9_config(args.config, resume=args.resume)
-    selection_version = ANCHORED_SELECTION if cfg["select_anchored"] else SELECTION_VERSION
+    selection_version = SELECTION_VERSION
     if cfg["disable_thp"]:
         _disable_thp()
 
@@ -1688,20 +1358,7 @@ def main() -> None:
     if is_ddp:
         dist.barrier()
 
-    raw_index = Path(cfg["index_path"]).read_bytes()
-    index_data = json.loads(raw_index)
-    distilling = bool(cfg["distill_cache"])
-    target_args = {}
-    if distilling:
-        root = Path(cfg["distill_cache"])
-        manifest = json.loads((root / "manifest.json").read_text())
-        if manifest["index_sha256"] != hashlib.sha256(raw_index).hexdigest():
-            raise ValueError("Distillation targets belong to a different index")
-        if cfg["warm_start"] and manifest["teacher"] != str(Path(cfg["warm_start"]).resolve()):
-            raise ValueError("Teacher checkpoint differs from cached target source")
-        target_args = dict(target_dir=root, manifest=manifest)
-        if is_main:
-            print(f"Offline distillation on {len(manifest['windows'])} windows from {root}", flush=True)
+    index_data = json.loads(Path(cfg["index_path"]).read_bytes())
     if is_main:
         print(
             f"v9 index ready (world={world_size}, side={cfg['side']}): "
@@ -1728,49 +1385,20 @@ def main() -> None:
     best_score = 999.0
     resumed_opt_sd = None
     resumed_ema_sd = None
-    phase_teacher = None
-    transfer_start = 0
     if warm_start:
         if any((out_dir / name).exists() for name in ("log.jsonl", "last.pt", "best.pt")):
             raise FileExistsError(f"Use a fresh warm-start directory or --resume from last.pt: {out_dir}")
         source = torch.load(warm_start, weights_only=True, map_location="cpu", mmap=True)
-        _warm_start_from_ema(model, source, distill=distilling)
+        _warm_start_from_ema(model, source)
         if is_main:
             print(f"Warm-started from {warm_start} EMA at step {source['step']} with fresh optimizer and schedule")
         del source
     if has_resume:
         ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
-        if ck.get("cfg", {}).get("distill_cache", "") != cfg["distill_cache"]:
-            raise ValueError("Cannot resume a different stage or distillation pool. Use warm_start for weights only")
         start_step = int(ck.get("step", 0))
-        migrate = cfg["single_phase_head"] and not ck.get("cfg", {}).get("single_phase_head")
-        if cfg["phase_teacher_checkpoint"]:
-            source = torch.load(cfg["phase_teacher_checkpoint"], map_location="cpu", mmap=True, weights_only=True)
-            transfer_start = int(source["step"])
-            if start_step < transfer_start:
-                raise ValueError("Phase teacher is newer than resume checkpoint")
-            if start_step < transfer_start + cfg["phase_teacher_hold"] + cfg["phase_teacher_fade"]:
-                phase_teacher = AtlasV9Model(init_backbone="none").to(device)
-                _warm_start_from_ema(phase_teacher, source)
-                if device.type == "cuda" and cfg["channels_last_3d"]:
-                    phase_teacher.enable_channels_last_3d()
-                phase_teacher.eval().requires_grad_(False)
-            del source
-        if migrate:
-            if phase_teacher is None or not Path(cfg["resume"]).samefile(cfg["phase_teacher_checkpoint"]):
-                raise ValueError("First single-head resume must start from the teacher checkpoint")
-            if any((out_dir / name).exists() for name in ("log.jsonl", "last.pt", "best.pt")):
-                raise FileExistsError(f"Use a fresh output directory for the single head: {out_dir}")
-            if is_ddp:
-                for param in model.heads["phi_192"].parameters():
-                    dist.broadcast(param.detach(), src=0)
-            _replace_pyramid(ck, phase_teacher, model)
-        elif not cfg["predict_band"]:
-            _drop_auxiliary_heads(ck, model)
         sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["model"].items()}
         model.load_state_dict(sd, strict=True)
-        if not migrate:
-            best_score, rebaseline = _resume_selection(ck, selection_version)
+        best_score, rebaseline = _resume_selection(ck, selection_version)
         if rebaseline and any((out_dir / name).exists() for name in ("best.pt", "last.pt")):
             raise FileExistsError(f"Selection changed. Use a new output directory or resume its last.pt: {out_dir}")
         resumed_opt_sd = ck.get("opt")
@@ -1829,45 +1457,10 @@ def main() -> None:
 
     if is_main:
         pcounts = {g["name"]: round(sum(p.numel() for p in g["params"]) / 1e6, 2) for g in groups}
-        version = "v10.1" if cfg["split_phase_supervision"] else ("v10" if cfg["direct_phase_192"] else "v9")
-        if cfg["phase_refinement_width"]:
-            version = "v12" if cfg["flow_phase"] else ("v11" if cfg["ordered_phase"] else "v10.2")
-        if cfg["normal_displacement"]:
-            version = "v13"
-        if cfg["phase_crossing_weight"]:
-            version = "v9.3" if cfg["phase_shared_integer_targets"] else "v9.2"
-        if cfg["pooled_phasor_grid"]:
-            version = f"v14 (phasor {cfg['pooled_phasor_grid']}³)"
-        if cfg["single_phase_head"]:
-            version = "single phase 192"
-            if cfg["phase_head_width"]:
-                count = sum(p.numel() for p in base_model.heads["phi_192"].parameters())
-                print(f"Pointwise phase MLP width={cfg['phase_head_width']} parameters={count}", flush=True)
-            if phase_teacher is not None:
-                print(f"Phase teacher from {transfer_start}, hold {cfg['phase_teacher_hold']}, "
-                      f"fade {cfg['phase_teacher_fade']}", flush=True)
+        version = f"v14 (phasor {cfg['pooled_phasor_grid']}³)" if cfg["pooled_phasor_grid"] else "v14 (pyramid)"
+        if cfg.get("decoder_96_only"):
+            version += " [96³ slim]"
         print(f"=== Atlas {version} params (M): {pcounts} | steps={start_step}->{cfg['steps']} ===", flush=True)
-        if cfg["phase_origin_weights"] is not None:
-            print("Single phase with a learned crop origin from decoder features", flush=True)
-        elif cfg["raw_single_phase"]:
-            print("Raw phase projection (no mean subtraction or circular alignment)", flush=True)
-        if not cfg["predict_orientation"]:
-            print("Phase only (no orientation or band head)", flush=True)
-        elif not cfg["predict_band"]:
-            print("Two heads: dense orientation Q and phase", flush=True)
-        if distilling:
-            print(f"Cached phase targets with interpolation={cfg['phase_interpolation_weight']} "
-                  f"surface={cfg['phase_surface_weight']}", flush=True)
-        elif cfg["phase_placement_weight"]:
-            if cfg["dense_placement"]:
-                print("Dense 2x bilinear tifxyz placement (training only)", flush=True)
-            print(f"Phase placement={cfg['phase_placement_weight']} interval={cfg['phase_interval_weight']} "
-                  f"mode={cfg['phase_interval_mode']} "
-                  f"interpolation={cfg['phase_interpolation_weight']} "
-                  f"surface={cfg['phase_surface_weight']} at 192³", flush=True)
-        elif cfg["single_phase_head"]:
-            print(f"Full-resolution phase geometry (h=1 voxel) d2={cfg['phase_d2_weight']} "
-                  f"tan={cfg['phase_tan_weight']} gfloor={cfg['phase_gfloor_weight']}", flush=True)
         if not cfg["multiview_loss_weight"] and not cfg["multiview_every_n_batches"]:
             print("Multiview disabled (no paired crops or EMA training passes)", flush=True)
         if cfg["phase_crossing_weight"]:
@@ -1875,8 +1468,6 @@ def main() -> None:
         if cfg["phase_monotonicity_weight"]:
             print(f"Refinement monotonicity weight={cfg['phase_monotonicity_weight']} "
                   f"margin={cfg['phase_monotonicity_margin']} wraps/vx", flush=True)
-        if cfg["displacement_normal_weight"]:
-            print(f"Displacement normal slope weight={cfg['displacement_normal_weight']}", flush=True)
         if cfg["pooled_phasor_grid"]:
             print(
                 f"PooledPhasorHead grid={cfg['pooled_phasor_grid']}³ max_turns={cfg['pooled_phasor_max_turns']} "
@@ -1888,25 +1479,7 @@ def main() -> None:
     batch_size = int(cfg["batch"])
     accum = int(cfg["accum"])
     sample_offset = start_step * batch_size * accum
-    dataset_type = DistillationDataset if distilling else AtlasV9Dataset
-    pseudo_ds_args = (
-        {}
-        if distilling
-        else dict(
-            accum=accum,
-            densified_manifest=str(cfg["densified_manifest"]) or None,
-            pseudo_manifests=list(cfg["pseudo_manifests"]) if cfg["pseudo_manifests"] else None,
-            pseudo_prob=float(cfg["pseudo_prob"]),
-            pseudo_prob_final=cfg["pseudo_prob_final"],
-            pseudo_anneal_start_step=int(cfg["pseudo_anneal_start_step"]),
-            pseudo_anneal_end_step=int(cfg["pseudo_anneal_end_step"]),
-            pseudo_scroll_balance_alpha=float(cfg["pseudo_scroll_balance_alpha"]),
-            pseudo_scroll_balance_min_count=int(cfg["pseudo_scroll_balance_min_count"]),
-            pseudo_unseen_boost=float(cfg["pseudo_unseen_boost"]),
-            pseudo_enable_code3=bool(cfg["pseudo_enable_code3"]),
-        )
-    )
-    train_ds = dataset_type(
+    train_ds = AtlasV9Dataset(
         index_data,
         "train",
         cache_dir=str(cfg["cache_dir"]),
@@ -1916,21 +1489,29 @@ def main() -> None:
         side=int(cfg["side"]),
         jitter_vx=int(cfg["jitter_vx"]),
         points_per_sheet=int(cfg["points_per_sheet"]),
-        dense_placement=cfg["dense_placement"],
         multi_sheet_prob=float(cfg["multi_sheet_prob"]),
         certified_window_prob=cfg["certified_window_prob"],
         scroll_balance_alpha=float(cfg["scroll_balance_alpha"]),
         scroll_balance_min_count=int(cfg["scroll_balance_min_count"]),
         epoch_length=max((int(cfg["steps"]) - start_step) * batch_size * accum + 256, 10_000),
         batch_size=batch_size,
+        accum=accum,
         multiview_every_n_batches=int(cfg["multiview_every_n_batches"]),
         base_seed=int(cfg["seed"]),
         rank=rank,
         sample_offset=sample_offset,
-        **pseudo_ds_args,
-        **target_args,
+        densified_manifest=str(cfg["densified_manifest"]) or None,
+        pseudo_manifests=list(cfg["pseudo_manifests"]) if cfg["pseudo_manifests"] else None,
+        pseudo_prob=float(cfg["pseudo_prob"]),
+        pseudo_prob_final=cfg["pseudo_prob_final"],
+        pseudo_anneal_start_step=int(cfg["pseudo_anneal_start_step"]),
+        pseudo_anneal_end_step=int(cfg["pseudo_anneal_end_step"]),
+        pseudo_scroll_balance_alpha=float(cfg["pseudo_scroll_balance_alpha"]),
+        pseudo_scroll_balance_min_count=int(cfg["pseudo_scroll_balance_min_count"]),
+        pseudo_unseen_boost=float(cfg["pseudo_unseen_boost"]),
+        pseudo_enable_code3=bool(cfg["pseudo_enable_code3"]),
     )
-    if is_main and not distilling and (train_ds._densified_by_win or train_ds._pseudo_items):
+    if is_main and (train_ds._densified_by_win or train_ds._pseudo_items):
         p_scrolls = len({it["scroll"] for it in train_ds._pseudo_items})
         print(
             f"[PSEUDO] densified_windows={len(train_ds._densified_by_win)} | "
@@ -1948,7 +1529,7 @@ def main() -> None:
         num_workers=int(cfg["workers"]),
         pin_memory=(device.type == "cuda"),
         drop_last=True,
-        collate_fn=None if distilling else collate_v9_batch,
+        collate_fn=collate_v9_batch,
         persistent_workers=int(cfg["workers"]) > 0,
         prefetch_factor=train_pf,
         worker_init_fn=_v9_worker_init_fn if int(cfg["workers"]) > 0 else None,
@@ -1996,7 +1577,7 @@ def main() -> None:
         return val_cached_batches
 
     val_compiled_bs = (1, batch_size) if use_compile else ()
-    track_slopes = cfg["phase_monotonicity_weight"] or cfg["displacement_normal_weight"]
+    track_slopes = bool(cfg["phase_monotonicity_weight"])
     mono_margin = cfg["phase_monotonicity_margin"] if track_slopes else None
 
     log_path = out_dir / "log.jsonl"
@@ -2070,19 +1651,12 @@ def main() -> None:
             )
         else:
             trunk_scale = dh_scale
-        transfer_scale = 0.
-        if phase_teacher is not None:
-            transfer_scale = 1. - compute_ramp_scale(
-                step, transfer_start + cfg["phase_teacher_hold"], cfg["phase_teacher_fade"]
-            )
-            if not transfer_scale:
-                phase_teacher = None
         for pg in opt.param_groups:
             name = pg["name"]
             if name in ("down_projection", "backbone"):
                 sc = bb_scale
             elif name in ("decoder", "heads"):
-                sc = trunk_scale * (1. + 9. * transfer_scale)
+                sc = trunk_scale
             else:
                 sc = dh_scale
             pg["lr"] = base_lrs[name] * sc
@@ -2118,12 +1692,7 @@ def main() -> None:
                     band_guided_scale=bg_scale,
                     mv_scale=mv_scale,
                     fine_scale=compute_ramp_scale(step, cfg["phase_fine_start_step"], cfg["phase_fine_ramp_steps"]),
-                    local_scale=compute_ramp_scale(
-                        step, cfg["phase_local_alignment_start_step"], cfg["phase_local_alignment_ramp_steps"]
-                    ),
                     ema_model=ema_model,
-                    phase_teacher=phase_teacher,
-                    transfer_scale=transfer_scale,
                 )
                 (loss * inv_accum).backward()
             # Keep metric accumulation on GPU -> zero per-step .item() CUDA sync stalls!
@@ -2140,7 +1709,7 @@ def main() -> None:
                 gn = torch.nn.utils.clip_grad_norm_(pg["params"], 1.0)
                 acc_m_t.setdefault(f"gn_{pg['name'][:3]}", []).append(gn.detach().float())
 
-        for name in ("phi_192", "phi_24", "delta_phi_48", "delta_phi_96", "delta_phi_192", "displacement", "phasor"):
+        for name in ("phi_24", "delta_phi_48", "delta_phi_96", "phasor"):
             if name not in base_model.heads:
                 continue
             norms = [p.grad.detach().float().norm() for p in base_model.heads[name].parameters()
@@ -2151,14 +1720,14 @@ def main() -> None:
         update_ema_model(
             ema_base,
             base_model,
-            step=step - transfer_start,
+            step=step,
             max_decay=float(cfg["ema"]),
         )
         acc_n += 1
 
         # Log crisp human-verifiable TRAINING batch target + prediction (+ multiview) audits on rank 0
         # Use eager `base_model` / `ema_base` so B=1 audit never triggers torch.compile recompilation!
-        if is_main and not distilling:
+        if is_main:
             is_train_vis = (step == start_step + 1) or (step % int(cfg["val_every"]) == 0) or (step == total_steps)
             if is_train_vis:
                 _log_train_batch_audit(base_model, ema_base, batch, device, out_dir / "vis_train", step)
@@ -2186,19 +1755,12 @@ def main() -> None:
                     stk = torch.stack(vs)
                     fin = torch.isfinite(stk)
                     if bool(fin.any()):
-                        avg[k] = float((stk.min() if k.endswith("_min_step") else stk[fin].mean()).item())
+                        avg[k] = float(stk[fin].mean().item())
                 loss_avg = float(acc_loss_t.item()) / max(acc_n, 1)
-                grad_192 = f"grad192={avg.get('gn_delta_phi_192',0):.4g} " if cfg["direct_phase_192"] else ""
+                grad_192 = ""
                 if cfg["phase_crossing_weight"]:
                     grad_192 += (f"cross_center={avg['cross_center']:.5f} cross_side={avg['cross_side']:.5f} "
                                  f"bracket1={avg['cross_bracket']:.2%} ")
-                if "local_weight" in avg:
-                    grad_192 += (f"local_w={avg['local_weight']:.5f} local_loss={avg['local_loss']:.5f} "
-                                 f"drift={avg['local_drift']:.4f} trust={avg['local_confidence']:.3f} "
-                                 f"coverage={avg['local_coverage']:.1%} ")
-                if cfg["normal_displacement"]:
-                    grad_192 += (f"grad_disp={avg['gn_displacement']:.4g} disp_mae={avg['disp_mae']:.3f}vx "
-                                 f"matched={avg['disp_coverage']:.2%} disp_tan={avg['disp_tangent']:.4f} ")
                 if cfg["pooled_phasor_grid"]:
                     grad_192 += (
                         f"grad_phasor={avg.get('gn_phasor', 0):.4g} "
@@ -2208,60 +1770,23 @@ def main() -> None:
                         f"ph_rms={avg.get('phasor_rms', float('nan')):.3f} "
                         f"ph_max={avg.get('phasor_max', float('nan')):.3f} "
                     )
-                if cfg["split_phase_supervision"]:
-                    grad_192 += (f"int192={avg.get('integer_loss', float('nan')):.3f} "
-                                 f"loc192={avg.get('integer_loc', float('nan')):.3f} ")
-                if cfg["displacement_normal_weight"]:
-                    grad_192 += f"disp_normal={avg.get('disp_normal', float('nan')):.5f} "
                 if track_slopes:
                     grad_192 += (f"mono192={avg.get('mono192', float('nan')):.4f} "
                                  f"reverse192={avg.get('reverse192', float('nan')):.3%} ")
                 if cfg.get("phase_coarse_mono_weight", 0.0):
                     grad_192 += (f"c_rev96={avg.get('c_rev96', float('nan')):.3%} "
                                  f"c_rev192={avg.get('c_rev192', float('nan')):.3%} ")
-                if cfg["flow_phase"]:
-                    grad_192 += f"vel_grad2={avg.get('velocity_energy', float('nan')):.5f} "
-                if cfg["ordered_phase"] or cfg["flow_phase"]:
-                    grad_192 += (f"min_step={avg['axis_min_step']:.5f} warp_min={avg['warp_min_step']:.5f} "
-                                 f"reversed={avg['axis_reverse']:.3%} ")
-                if cfg["single_phase_head"]:
-                    head_stats = f"grad192={avg.get('gn_phi_192',0):.4g} "
-                    if distilling:
-                        head_stats += f"teacher_mae={avg['teacher_mae']:.4f} "
-                    elif "teacher_mae" in avg:
-                        head_stats += (f"teacher_mae={avg['teacher_mae']:.4f} "
-                                       f"teacher_scale={avg['teacher_scale']:.3f} ")
-                else:
-                    head_stats = (
-                        f"fine_rms={avg.get('fine_rms',0):.5f} "
-                        f"phase_grad(24/48/96)={avg.get('gn_phi_24',0):.4g}/{avg.get('gn_delta_phi_48',0):.4g}/{avg.get('gn_delta_phi_96',0):.4g} "
-                    )
-                phase_stats = (
-                    f"integer_mae={avg['phase_integer_mae']:.3f} " if cfg["phase_shared_integer_targets"] else
-                    f"a_mae={avg.get('phase_case_a_mae',0):.3f} frac={avg.get('phase_fractional_loss',0):.3f} "
+                head_stats = (
+                    f"fine_rms={avg.get('fine_rms',0):.5f} "
+                    f"phase_grad(24/48/96)={avg.get('gn_phi_24',0):.4g}/{avg.get('gn_delta_phi_48',0):.4g}/{avg.get('gn_delta_phi_96',0):.4g} "
                 )
+                phase_stats = (
+                    f"pgt={avg.get('phase_gt_loss',0):.3f} a_mae={avg.get('phase_case_a_mae',0):.3f} "
+                    f"frac={avg.get('phase_fractional_loss',0):.3f} d2={avg.get('phase_d2_loss',0):.4f} "
+                    f"loc={avg.get('phase_localization_loss',0):.3f} "
+                )
+                grad_192 += f"tan={avg.get('phase_tan_loss',0):.4f} gf={avg.get('phase_gfloor_loss',0):.3f} "
                 mv_stats = f"mv={avg['mv_mae']:.3f} " if "mv_mae" in avg else ""
-                if distilling:
-                    phase_stats = (f"distill={avg['distill_loss']:.4f} interp={avg['interpolation_loss']:.5f} "
-                                   f"surface={avg['surface_loss']:.5f} ")
-                elif cfg["phase_placement_weight"]:
-                    phase_stats += (
-                        f"placement={avg['phase_placement_loss']:.4f} interp={avg['interpolation_loss']:.5f} "
-                        f"surface={avg['surface_loss']:.5f} "
-                    )
-                    if cfg["dense_placement"]:
-                        phase_stats += (f"interval={avg['interval_loss']:.5f} "
-                                        f"gap_mae={avg['interval_mae']:.4f} "
-                                        f"gap_viol={avg['interval_violation']:.2%} "
-                                        f"gap_crops={avg['interval_crop_fraction']:.1%} "
-                                        f"integer_sheets={avg['integer_sheet_fraction']:.1%} "
-                                        f"inferred={avg['inferred_sheet_fraction']:.1%} ")
-                else:
-                    phase_stats = (
-                        f"pgt={avg.get('phase_gt_loss',0):.3f} {phase_stats}d2={avg.get('phase_d2_loss',0):.4f} "
-                        f"loc={avg.get('phase_localization_loss',0):.3f} "
-                    )
-                    grad_192 += f"tan={avg.get('phase_tan_loss',0):.4f} gf={avg.get('phase_gfloor_loss',0):.3f} "
                 band_stats = f"band={avg['band_loss']:.3f} " if "band_loss" in avg else ""
                 q_stats = f"Q={avg['orient_loss']:.3f} " if "orient_loss" in avg else ""
                 print(
