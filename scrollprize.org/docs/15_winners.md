@@ -40,6 +40,89 @@ import AwardedTotal from '@site/src/components/AwardedTotal';
 
 Vesuvius Challenge has awarded **<AwardedTotal />** in prizes since the competition started in 2023! This page lists all the prizes awarded so far.
 
+### \$38,000 Progress Prizes (November 2026)
+
+**Goal:** Improve the tools and training methods needed to read the scrolls.
+
+<div className="flex flex-row flex-wrap">
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://huggingface.co/datasets/Qualzz20/ATLAS-15k">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$20,000</div><span className="font-semibold">ATLAS-15k and atlas-mini-h</span>: Samir Lerognon / @qualzz</div>
+    <div className="text-sm text-dim">ATLAS-15k, a new surface dataset of 14,678 recto surface patches traced across 28 scrolls (about 2,306 cm² of papyrus), exceeding all previous surface datasets in both size and quality; and atlas-mini-h, a surface instance embedding model trained on it.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/Hob3rMallow/scrollfiesta_public">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$5,000</div><span className="font-semibold">ScrollFiesta! tools</span>: Ben Kyles / @hari_seldon and colleagues</div>
+    <div className="text-sm text-dim">Various tools extending the ScrollFiesta! suite: one-shot unwrapping over large regions or whole scrolls; and for ink, a new model, diagnostics showing which annotations affect which outputs, and tools for isolating a single sheet and detecting and avoiding bleed-through.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/adambetka2/HerculeX">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$2,500</div><span className="font-semibold">HerculeX</span>: Adam Betka / @stokarz</div>
+    <div className="text-sm text-dim">Extracts surfaces directly from CT using a fast CPU-only optimisation.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/jimmylomro/hercUNet">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$2,500</div><span className="font-semibold">HercUnwrap</span>: Jaime Lomeli-Rodriguez / @jaimelomro_79060</div>
+    <div className="text-sm text-dim">An alternative to spiral fitting that fits iso-surfaces of a continuous winding field by mapping the scroll out to an ideal cylinder and back.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/DomRusso2/scribble-pu">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$1,000</div><span className="font-semibold">ScribblePU and Reader V4</span>: Domenico Russo / @klavis223</div>
+    <div className="text-sm text-dim">Positive-unlabelled ink training from scribbled strokes with no negative labels, and Reader V4, a new ink model trained with it.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/nestorvfx/RectoLocalScrollSolvers">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$1,000</div><span className="font-semibold">Surfnet and recto local solver</span>: Mihajlo Nestorović / @nestorvfx</div>
+    <div className="text-sm text-dim">Neural and optimisation-based methods for extending patches and snapping them better to the surface.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/vincentl065/Synthetic-Slices">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$1,000</div><span className="font-semibold">Synthetic-Slices</span>: Vincent Lemonnier / @vskinox</div>
+    <div className="text-sm text-dim">Generates synthetic 2D CT slices with exact sheet labels using a diffusion model conditioned on a rasterised spiral layout.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/mrwatts88/lattice-unroll">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">lattice-unroll</span>: Matt Watts</div>
+    <div className="text-sm text-dim">An L1 winding-graph-style solve directly on existing surface tracks.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://huggingface.co/ruiconte/argus-v3">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">Argus ink models</span>: Louis Conte Roy De Puyfontaine / @Louis De Puyfontaine</div>
+    <div className="text-sm text-dim">The Argus ink model family.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://huggingface.co/evilaliv3/rectina">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">Rectina ink models</span>: Giovanni Pellerano / @evilaliv3</div>
+    <div className="text-sm text-dim">The Rectina m3 and m4 ink models.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/praveenperera/fibrs/blob/master/docs/strips.md">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">Whole-scroll fibers and strips</span>: Praveen Perera / @praveenp</div>
+    <div className="text-sm text-dim">Whole-scroll fiber and fiber-strip predictions across 20 open-data scrolls.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/praysimanjuntak/windcon/tree/main/experiments/annotation_free">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">Spiral fitting on PHerc0332</span>: Pray Apostel</div>
+    <div className="text-sm text-dim">An interesting application of spiral fitting and a winding model to PHerc0332.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/WillStevens/scrollreading/tree/main/pipeline9">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">Least-squares patch alignment</span>: William Stevens / @Will Stevens</div>
+    <div className="text-sm text-dim">A new least-squares method for aligning patches in UV space.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/LimeGS/ink-viewer">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">ink-sdk and Ink Viewer</span>: Leonel Wainer / @LimeGS and Paulo Sergio Camillo / @pscamillo</div>
+    <div className="text-sm text-dim">Updates to ink-sdk and Ink Viewer.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/LimeGS/winding-field-cli/releases/tag/v2.0.2">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$500</div><span className="font-semibold">winding-field</span>: Leonel Wainer / @LimeGS</div>
+    <div className="text-sm text-dim">Improvements to the winding-field solver.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/kartoun/vesuvius-first-letters-pipeline">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$250</div><span className="font-semibold">Ink and surface orientation</span>: Uri Kartoun / @inviting_dolphin_18352</div>
+    <div className="text-sm text-dim">Experiments on how sensitive ink models are to the in-plane orientation of automatically grown surfaces.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/rodriguescarson/inkrepro/tree/main/levelling">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$250</div><span className="font-semibold">Ink and surface orientation</span>: Carson Rodrigues / @rodriguescarson</div>
+    <div className="text-sm text-dim">Further experiments on how sensitive ink models are to in-plane orientation.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/ChaseHendrick/Scrolls/blob/main/docs/tools/selflabel.md">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$250</div><span className="font-semibold">Greek letter recognition</span>: Chase Hendrick / @Chase</div>
+    <div className="text-sm text-dim">Uses a Greek-letter language model's predictions of which characters should be present as supervision for letter recognition on ink maps.</div>
+  </a>
+  <a className="vc-card max-w-[200px] mr-4 mb-4 flex flex-col justify-between hover:no-underline" href="https://github.com/jeff-j-chen/HercUeNet">
+    <div className="mb-4"><div className="text-sm font-semibold text-accent vc-nums">\$250</div><span className="font-semibold">PHerc0846 training data</span>: Jeff Chen / @jeffjchen</div>
+    <div className="text-sm text-dim">Extends his winning First Letters submission with a substantial amount of new training data (segments and ink labels) for PHerc0846.</div>
+  </a>
+</div>
+
 ### \$150,000 First Letters: PHerc. 211, 846A and 846B (November, 2026)
 
 **Goal:** Find 10 letters within a 4 cm² area of a scroll where nothing has been read yet.
