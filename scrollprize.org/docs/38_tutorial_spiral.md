@@ -94,7 +94,7 @@ Alongside the meshes, a fit writes a model checkpoint, *satisfaction metrics* �
 
 ### How to run it
 
-The code lives in the villa repository under [`spiral-fitting`](https://github.com/ScrollPrize/villa/tree/main/spiral-fitting); the main entry point is [`fit_spiral.py`](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/fit_spiral.py). You'll need Python ≥ 3.14 and a GPU: an NVIDIA one, or an Apple-silicon Mac, where the fit runs on PyTorch's MPS backend (see [Running without CUDA](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/README.md#running-without-cuda)). With Apple's clang, `uv sync` currently stops at the OpenMP lookup even with Homebrew's `libomp` installed; [#2490](https://github.com/ScrollPrize/villa/pull/2490) proposes a fix.
+The code lives in the villa repository under [`spiral-fitting`](https://github.com/ScrollPrize/villa/tree/main/spiral-fitting); the main entry point is [`fit_spiral.py`](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/fit_spiral.py). You'll need Python ≥ 3.14 and a GPU: an NVIDIA one, or an Apple-silicon Mac, where the fit runs on PyTorch's MPS backend (see [Running without CUDA](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/README.md#running-without-cuda)).
 
 ```bash
 git clone https://github.com/ScrollPrize/villa.git
