@@ -22,7 +22,10 @@ is **no authentication** — keep the default loopback listen address behind an
 SSH tunnel, or listen (`--listen`) only on a trusted private network.
 `--read-workers`, `--max-payload-mib`, `--max-staged-mib`, and `--staging-dir`
 bound its queues and staged uploads; a full queue answers 503 with
-`Retry-After`, which clients retry. `--max-connections` (default 64) caps
+`Retry-After`, which clients retry. `--max-command-mib` (default 16) bounds
+one transaction or command body; a larger one answers 413 with the limit in
+bytes. A link refresh over many objects, which sends every object's expected
+version in one request, may need more. `--max-connections` (default 64) caps
 the open connections of all clients together: a connection beyond it is
 closed unanswered, and a client's default retries back off for 7.75 s in
 total (plus the attempts' own durations) before giving up.

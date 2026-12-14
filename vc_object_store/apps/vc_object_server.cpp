@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -23,7 +24,7 @@ uint64_t positive(const std::string& flag, const std::string& value, uint64_t mo
 int usage()
 {
     std::cerr << "usage: vc_object_server STORE.vcobj [--listen ADDRESS] [--port N] [--read-workers N]\n"
-                 "    [--max-payload-mib N] [--max-staged-mib N] [--staging-dir DIR]\n"
+                 "    [--max-payload-mib N] [--max-staged-mib N] [--max-command-mib N] [--staging-dir DIR]\n"
                  "    [--max-connections N] [--idle-timeout SECONDS] [--request-deadline SECONDS]\n"
                  "    [--strip-cache DIR]\n"
                  "Serves STORE over HTTP until SIGINT/SIGTERM. There is no authentication: the\n"
@@ -36,8 +37,20 @@ int usage()
                  "--request-deadline bounds reading a request body, each upload chunk, and writing a reply\n"
                  "(default 300); no deadline applies while a request is being worked on: a client's wait for\n"
                  "a link_objects detection is bounded by its own link timeout, and the detection runs on after\n"
-                 "it gives up. --strip-cache keeps the fiber strips of link_objects requests between runs.\n";
+                 "it gives up. --strip-cache keeps the fiber strips of link_objects requests between runs.\n"
+                 "--max-command-mib bounds one transaction/command body (default 16; a link refresh over many\n"
+                 "objects may need more).\n";
     return 2;
+}
+// A positive whole number of MiB that still fits in bytes.
+std::size_t mebibytes(const std::string& flag, const std::string& value)
+{
+    std::size_t mib = 0;
+    const auto end = value.data() + value.size();
+    const auto [next, error] = std::from_chars(value.data(), end, mib);
+    if (error != std::errc{} || next != end || mib == 0 || mib > (std::numeric_limits<std::size_t>::max() >> 20))
+        throw std::invalid_argument(flag + " must be a positive whole number of MiB");
+    return mib << 20;
 }
 } // namespace
 
@@ -61,6 +74,7 @@ int main(int argc, char** argv)
             else if (flag == "--read-workers") options.readWorkers = std::stoi(value);
             else if (flag == "--max-payload-mib") options.maxPayloadBytes = std::stoull(value) << 20;
             else if (flag == "--max-staged-mib") options.maxStagedBytes = std::stoull(value) << 20;
+            else if (flag == "--max-command-mib") options.maxCommandBytes = mebibytes(flag, value);
             else if (flag == "--staging-dir") options.stagingDirectory = value;
             else if (flag == "--max-connections") options.maxConnections = positive(flag, value, 1u << 20);
             else if (flag == "--idle-timeout") options.idleTimeout = std::chrono::seconds(positive(flag, value, 1u << 30));
