@@ -337,9 +337,9 @@ def _proj1x1(in_ch: int, out_ch: int) -> ConvGNSiLU3d:
 
 
 class PixelShuffle3dBandHead(nn.Module):
-    """Half-res (96³) 3D Conv head with exact 2×2×2 3D pixel shuffle to full-res (192³) band logits."""
+    """Half-res (96³) 3D Conv + 2×2×2 pixel shuffle with lightweight zero-init 192³ skip0 fusion."""
 
-    def __init__(self, in_channels: int):
+    def __init__(self, in_channels: int, skip0_channels: int = 32, refine_channels: int = 16):
         super().__init__()
         self.net = ConvGNSiLUConv3d(
             nn.Conv3d(in_channels, in_channels, 3, padding=1, bias=False),
@@ -348,15 +348,40 @@ class PixelShuffle3dBandHead(nn.Module):
             nn.Conv3d(in_channels, 8, 1),
             fp32_out=True,
         )
+        # Lightweight 192³ skip0+CT edge refinement as a zero-init residual on top of pixel-shuffled logits.
+        # Additive 1x1x1 projections avoid allocating a concatenated 34-ch 192³ tensor.
+        self.skip_proj = nn.Conv3d(skip0_channels, refine_channels, 1, bias=True)
+        self.ct_proj = nn.Conv3d(1, refine_channels, 1, bias=False)
+        self.base_proj = nn.Conv3d(1, refine_channels, 1, bias=False)
+        self.skip_refine = ConvGNSiLUConv3d(
+            nn.Conv3d(refine_channels, refine_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(4, refine_channels),
+            nn.SiLU(),
+            nn.Conv3d(refine_channels, 1, 1),
+            fp32_out=False,
+        )
+        nn.init.zeros_(self.skip_refine[3].weight)
+        nn.init.zeros_(self.skip_refine[3].bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        skip0: torch.Tensor | None = None,
+        ct_std: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         y = self.net(x).float()  # (B, 8, D/2, H/2, W/2)
         b, _, d2, h2, w2 = y.shape
-        return (
+        base = (
             y.view(b, 1, 2, 2, 2, d2, h2, w2)
             .permute(0, 1, 5, 2, 6, 3, 7, 4)
             .reshape(b, 1, d2 * 2, h2 * 2, w2 * 2)
         )
+        if skip0 is None:
+            return base
+        h = self.skip_proj(skip0) + self.base_proj(base.to(skip0.dtype))
+        if ct_std is not None:
+            h = h + self.ct_proj(ct_std.to(skip0.dtype))
+        return base + self.skip_refine(F.silu(h)).float()
 
 
 class CleanTrilinearDecoder(nn.Module):
@@ -745,7 +770,7 @@ class AtlasV9Model(nn.Module):
         x_dec = x
         if self._channels_last_3d and x.is_cuda:
             tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
-            skip0_unused = self.decoder_96_only or phase_only
+            skip0_unused = phase_only
             skips = [
                 s if skip0_unused and i == 0 else s.contiguous(memory_format=torch.channels_last_3d)
                 for i, s in enumerate(skips)
@@ -758,7 +783,10 @@ class AtlasV9Model(nn.Module):
 
         head_feat = y_96 if self.decoder_96_only else feat
         if not phase_only and head_feat is not None:
-            band = self.heads["band"](head_feat).float()
+            if self.decoder_96_only:
+                band = self.heads["band"](head_feat, skips[0], x_dec).float()
+            else:
+                band = self.heads["band"](head_feat).float()
             Q_raw = self.heads["Q"](head_feat).float()
             Q = trilinear_upsample_3d(Q_raw, (d, h, w)) if self.decoder_96_only else Q_raw
 

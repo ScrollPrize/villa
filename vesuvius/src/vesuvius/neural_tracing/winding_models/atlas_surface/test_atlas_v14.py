@@ -594,11 +594,15 @@ def test_decoder_96_only_pixel_shuffle_and_warm_start():
     runs Q and PooledPhasorHead at 96^3, preserves exact outputs/grads, and warm-starts from 192^3 EMA."""
     from vesuvius.neural_tracing.winding_models.atlas_surface import model, train as train_mod
 
-    # 1) Exact 3D pixel shuffle sub-voxel placement check
+    # 1) Exact 3D pixel shuffle sub-voxel placement & zero-init skip0 residual identity check
     head = model.PixelShuffle3dBandHead(8)
     with torch.no_grad():
         # Set net output to known channel index c = 4*dz + 2*dy + dx
-        y_96 = torch.zeros((1, 8, 2, 2, 2))
+        y_96 = torch.randn((1, 8, 2, 2, 2))
+        skip0 = torch.randn((1, 32, 4, 4, 4))
+        ct_std = torch.randn((1, 1, 4, 4, 4))
+        # Zero-init skip0 residual must match base PixelShuffle output identically at init
+        assert torch.equal(head(y_96), head(y_96, skip0, ct_std))
         y_shuffled = (
             torch.arange(8, dtype=torch.float32)
             .view(1, 8, 1, 1, 1)
