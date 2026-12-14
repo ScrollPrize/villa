@@ -1207,6 +1207,143 @@ def _eval_umbilicus_at_z(
     return (float(np.interp(z_coord, zs, ys)), float(np.interp(z_coord, zs, xs)))
 
 
+def _estimate_umbilicus_helmholtz_from_slab_grads(
+    z_slabs_map: dict[int, list[TileSpec]],
+    sorted_z_keys: list[int],
+    id_to_local: dict[int, int],
+    signs_arr: np.ndarray,
+    tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    *,
+    side: int,
+    g_step: int,
+) -> list[list[float]] | None:
+    """Estimate a smooth 3D scroll umbilicus curve `[[z, y, x], ...]` via 2D FFT Helmholtz potential.
+
+    Solves `div(grad V) = div(u)` per Z-slab on the branch-cut-free sign-synced unit phase gradient
+    field `u = s_i * grad_yx(phi) / |grad_yx(phi)|`. The interior extremum of `V` lands directly in
+    the innermost winding eye on circular, oval, crushed-slit, and partially damaged scrolls, while
+    returning `None` on flat-slab volumes (whose potential is a boundary ramp with no interior peak).
+    """
+    from scipy import ndimage as ndi
+    from scipy import sparse
+    from scipy.sparse.linalg import spsolve
+
+    if len(sorted_z_keys) < 2:
+        return None
+    bin_full = float(2 * g_step)  # full-res voxels per coarse 2D bin
+    n_bin = (side // 2) // g_step
+
+    all_specs = [sp for specs_z in z_slabs_map.values() for sp in specs_z]
+    y_min_f = min(sp.origin_zyx[1] for sp in all_specs)
+    x_min_f = min(sp.origin_zyx[2] for sp in all_specs)
+    y_max_f = max(sp.origin_zyx[1] + side for sp in all_specs)
+    x_max_f = max(sp.origin_zyx[2] + side for sp in all_specs)
+
+    pad = 16
+    H = int(math.ceil((y_max_f - y_min_f) / bin_full)) + 2 * pad
+    W = int(math.ceil((x_max_f - x_min_f) / bin_full)) + 2 * pad
+    if min(H - 2 * pad, W - 2 * pad) < 24:
+        return None
+
+    ky = 2.0 * math.pi * np.fft.fftfreq(H)[:, None]
+    kx = 2.0 * math.pi * np.fft.rfftfreq(W)[None, :]
+    denom = -(ky * ky + kx * kx)
+    denom[0, 0] = 1.0
+
+    # Determine one consistent global sign (+1 inward vs -1 outward) across all slabs
+    raw_z: list[float] = []
+    potentials: list[tuple[np.ndarray, np.ndarray]] = []
+    sign_votes: list[float] = []
+
+    for gz_k in sorted_z_keys:
+        specs_z = z_slabs_map[gz_k]
+        z_center = float(np.mean([sp.origin_zyx[0] + 0.5 * side for sp in specs_z]))
+        uy_sum = np.zeros((H, W), dtype=np.float64)
+        ux_sum = np.zeros((H, W), dtype=np.float64)
+        w_sum = np.zeros((H, W), dtype=np.float64)
+        for sp in specs_z:
+            loc = id_to_local[sp.idx]
+            s_i = float(signs_arr[loc])
+            ty, tx, tw = tile_grad_2d[loc]
+            by0 = int(round((sp.origin_zyx[1] - y_min_f) / bin_full)) + pad
+            bx0 = int(round((sp.origin_zyx[2] - x_min_f) / bin_full)) + pad
+            uy_sum[by0 : by0 + n_bin, bx0 : bx0 + n_bin] += s_i * ty
+            ux_sum[by0 : by0 + n_bin, bx0 : bx0 + n_bin] += s_i * tx
+            w_sum[by0 : by0 + n_bin, bx0 : bx0 + n_bin] += tw
+
+        fg = w_sum > 1e-3
+        if int(fg.sum()) < 200:
+            continue
+        # Unit-weighted band-scaled radial field (identical to Helmholtz test on clean slices)
+        w_scale = float(np.percentile(w_sum[fg], 90)) + 1e-8
+        u_mag = np.hypot(uy_sum, ux_sum)
+        valid = fg & (u_mag > 1e-6)
+        bw = np.clip(w_sum / w_scale, 0.0, 1.0)
+        uy_f = np.zeros((H, W), dtype=np.float64)
+        ux_f = np.zeros((H, W), dtype=np.float64)
+        uy_f[valid] = (uy_sum[valid] / u_mag[valid]) * bw[valid]
+        ux_f[valid] = (ux_sum[valid] / u_mag[valid]) * bw[valid]
+
+        # Reject flat-slab volumes where all gradients point in one direction (resultant > 0.65)
+        mean_vec = math.hypot(float(uy_f[valid].mean()), float(ux_f[valid].mean())) / max(float(bw[valid].mean()), 1e-6)
+        if mean_vec > 0.65:
+            continue
+
+        div_hat = 1j * ky * np.fft.rfft2(uy_f) + 1j * kx * np.fft.rfft2(ux_f)
+        V = np.fft.irfft2(div_hat / denom, s=(H, W))
+        Vs = ndi.gaussian_filter(V, sigma=2.5)
+        fg_filled = ndi.binary_fill_holes(fg)
+        eroded = ndi.binary_erosion(fg_filled, iterations=max(4, min(12, int(math.sqrt(fg_filled.sum()) // 8))))
+        if eroded.any() and (fg_filled & ~eroded).any():
+            sign_votes.append(float(Vs[eroded].mean() - Vs[fg_filled & ~eroded].mean()))
+        raw_z.append(z_center)
+        potentials.append((Vs, fg_filled))
+
+    if len(potentials) < max(2, int(0.15 * len(sorted_z_keys))) or not sign_votes:
+        return None
+
+    g_sign = 1.0 if float(np.median(sign_votes)) >= 0.0 else -1.0
+    raw_u = np.zeros((len(potentials), 2), dtype=np.float64)
+    confs = np.zeros(len(potentials), dtype=np.float64)
+    for i, (Vs, fg_filled) in enumerate(potentials):
+        sc = g_sign * Vs
+        border = fg_filled & ~ndi.binary_erosion(fg_filled, iterations=3)
+        sc_in = np.where(fg_filled, sc, -1e18)
+        iy, ix = np.unravel_index(int(np.argmax(sc_in)), (H, W))
+        raw_u[i] = (float(iy), float(ix))
+        # Peak prominence over scroll border (0 on a flat ramp, high on a true radial scroll!)
+        b_max = float(sc[border].max()) if border.any() else float(sc[fg_filled].min())
+        v_span = max(float(sc[fg_filled].max() - sc[fg_filled].min()), 1e-6)
+        prom = max(0.0, float(sc[iy, ix] - b_max)) / v_span
+        confs[i] = prom
+
+    if float((confs > 0.05).mean()) < 0.25:
+        return None
+
+    n = len(potentials)
+    smooth_u = raw_u.copy()
+    if n >= 4:
+        d2 = sparse.diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(n - 2, n), format="csc")
+        l2 = 12.0 * (d2.T @ d2)
+        w = np.maximum(confs, 0.05)
+        for _ in range(6):
+            a_mat = sparse.diags(w) + l2
+            smooth_u[:, 0] = spsolve(a_mat, w * raw_u[:, 0])
+            smooth_u[:, 1] = spsolve(a_mat, w * raw_u[:, 1])
+            err = np.hypot(smooth_u[:, 0] - raw_u[:, 0], smooth_u[:, 1] - raw_u[:, 1])
+            w = np.maximum(confs, 0.02) * np.minimum(1.0, 4.0 / np.maximum(err, 1e-6))
+
+    curve = [
+        [
+            float(raw_z[i]),
+            float((smooth_u[i, 0] - pad + 0.5) * bin_full + y_min_f),
+            float((smooth_u[i, 1] - pad + 0.5) * bin_full + x_min_f),
+        ]
+        for i in range(n)
+    ]
+    return curve
+
+
 def run_stage2_phase_sync(
     specs: list[TileSpec],
     phase_tile_dir: Path,
@@ -1224,12 +1361,14 @@ def run_stage2_phase_sync(
     sync_workers: int = 16,
     lru_cap: int = 128,
 ) -> dict[str, Any]:
-    """Single-pass O(N) sliding-Z-slab global Z_2 sign-sync + band-locked integer-aware offset sync."""
+    """Single-pass O(N) sliding-Z-slab global Z_2 sign-sync + Helmholtz umbilicus + band-locked offset sync."""
     del lru_cap  # superseded by single-pass Z-slab sliding window
     t0 = time.time()
     s2 = side // 2
     taper_margin_96 = max(2, overlap // 2)
     taper_96 = _raised_cosine_taper_3d((s2, s2, s2), margin=taper_margin_96)
+    g_step = max(1, s2 // 12)
+    n_bin = s2 // g_step
 
     # Identify active (non-empty) tiles present on disk
     active_specs = [sp for sp in specs if (phase_tile_dir / f"t{sp.idx:07d}.bin").is_file()]
@@ -1266,7 +1405,9 @@ def run_stage2_phase_sync(
         mgz = max(spec_by_id[ti].grid_zyx[0], spec_by_id[tj].grid_zyx[0])
         pairs_by_max_gz.setdefault(mgz, []).append((ti, tj))
 
-    def _load_with_stats(tid: int) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, float]:
+    need_auto_umb = umbilicus_yx is None
+
+    def _load_with_stats(tid: int):
         phi96, bp96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
         gz_g, gy_g, gx_g = np.gradient(phi96)
         grad = np.stack((gz_g, gy_g, gx_g), axis=0)
@@ -1279,11 +1420,23 @@ def run_stage2_phase_sync(
             sw_i = float(wt.sum())
         else:
             re_i = im_i = sw_i = 0.0
-        return tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i
+        g2d = None
+        if need_auto_umb:
+            gm = np.hypot(gy_g, gx_g)
+            m_g = fg96 & (bp96 > band_thresh_z2) & (gm > 0.02)
+            w_g = np.where(m_g, bp96 * taper_96, 0.0).astype(np.float32)
+            inv_gm = np.where(m_g, w_g / np.maximum(gm, 1e-6), 0.0).astype(np.float32)
+            lim = n_bin * g_step
+            uy_b = (gy_g[:, :lim, :lim] * inv_gm[:, :lim, :lim]).reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
+            ux_b = (gx_g[:, :lim, :lim] * inv_gm[:, :lim, :lim]).reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
+            w_b = w_g[:, :lim, :lim].reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
+            g2d = (uy_b.astype(np.float32), ux_b.astype(np.float32), w_b.astype(np.float32))
+        return tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i, g2d
 
     tile_re = np.zeros(n_act, dtype=np.float64)
     tile_im = np.zeros(n_act, dtype=np.float64)
     tile_sw = np.zeros(n_act, dtype=np.float64)
+    tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = [None] * n_act  # type: ignore[list-item]
 
     # Single-pass extraction: Z_2 edges + raw sign-aligned overlap differences + per-tile ridge stats!
     z2_edges: list[tuple[int, int, int, float]] = []
@@ -1335,12 +1488,14 @@ def run_stage2_phase_sync(
         for slab_idx, gz_k in enumerate(sorted_z_keys, 1):
             tids = [sp.idx for sp in z_slabs_map[gz_k]]
             curr_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-            for tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i in ex.map(_load_with_stats, tids):
+            for tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i, g2d in ex.map(_load_with_stats, tids):
                 curr_slab[tid] = (phi96, bp96, fg96, grad)
                 loc = id_to_local[tid]
                 tile_re[loc] = re_i
                 tile_im[loc] = im_i
                 tile_sw[loc] = sw_i
+                if g2d is not None:
+                    tile_grad_2d[loc] = g2d
 
             window_cache = {**prev_slab, **curr_slab}
             slab_pairs = pairs_by_max_gz.get(gz_k, [])
@@ -1365,6 +1520,15 @@ def run_stage2_phase_sync(
 
     # Pass 2A: Solve global Z_2 signs
     signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges)
+
+    # Automatic 2D FFT Helmholtz umbilicus estimation from branch-cut-free sign-synced tile gradients
+    if need_auto_umb:
+        umbilicus_yx = _estimate_umbilicus_helmholtz_from_slab_grads(
+            z_slabs_map, sorted_z_keys, id_to_local, signs_arr, tile_grad_2d, side=side, g_step=g_step
+        )
+        if umbilicus_yx is not None:
+            print(f"[Stage2 umbilicus] Helmholtz 3D curve estimated across {len(umbilicus_yx)} Z-slabs", flush=True)
+    del tile_grad_2d
 
     # Per-tile band-ridge fractional phase alignment c_i in [-0.5, 0.5) so sheets sit on exact integers!
     tile_r = np.hypot(tile_re, tile_im) / np.maximum(tile_sw, 1e-8)
@@ -2144,12 +2308,6 @@ def run_volume_inference(
 
     # --- Stage 2: Global Phase Sync ---
     umb = _load_umbilicus_yx(umbilicus_yx, umbilicus_json, int(volume_scale))
-    if umb is None and Path(q_path).is_dir() and Path(band_path).is_dir():
-        umb = estimate_umbilicus_curve_from_q_zarr(
-            q_path, band_path, q_half_res=q_phase_half_res, threads=max(1, int(merge_workers))
-        )
-        if umb is not None:
-            print(f"[Stage2 umbilicus] auto-estimated 3D Q-ray curve with {len(umb)} Z control points", flush=True)
     branch_rad = math.radians(float(branch_cut_angle_deg))
     sync = run_stage2_phase_sync(
         specs,
