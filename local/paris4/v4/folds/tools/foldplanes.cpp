@@ -32,8 +32,9 @@
 //      (e_v . e_t, sigma 0.01), edge length - 64 vx (sigma 4 vx) along rows and columns, second differences of
 //      positions along rows and columns and the quad twist (sigma 4 vx), right quad corners (cosine, sigma 0.05; two
 //      opposite corners per quad), neighbour differences of Theta (5 deg), log L, log w (0.1);
-//    the trace row held in the slice plane (sigma 1 vx) and, 0.3 x, pulled slightly to the painted trace within it
-//      (sigma 1600 vx: it may move to where the surface is smoothest and the turn strongest).
+//    the trace row held in the slice plane (sigma 1 vx) and, 0.3 x, along the painted trace (sigma 8 vx: the grid stays
+//      registered to the painting) and pulled only slightly across it within the slice (sigma 1600 vx: it may move to
+//      where the surface is smoothest and the turn strongest).
 //    Per vertex the score (fold vs flat over the whole window) is information only, no pass / fail.
 // Out: <out>/<name>_planes.tsv (one row per vertex), <name>_planes.obj (one group per trace), <name>_slice_<m512|0|p512>
 // .obj/.mtl/.jpg (the CT planes at -512, 0, +512 voxels along the slice normal as textured quads),
@@ -301,16 +302,18 @@ struct QSmooth {
         return true;
     }
 };
-// the trace row: held in the slice plane (normal p, sigma 1 vx), pulled slightly to its painted point within it
+// the trace row: held in the slice plane (normal p) and along the painted trace (in-slice tangent c), pulled only
+// slightly across it (in the slice, perpendicular to c)
 struct Pin {
-    double x[3], p[3], kIn, kOut;
+    double x[3], p[3], c[3], kAcross, kAlong, kOut;
     template <class T>
     bool operator()(const T* a, T* r) const
     {
         const T d[3] = {a[0] - x[0], a[1] - x[1], a[2] - x[2]};
-        const T out = d[0] * p[0] + d[1] * p[1] + d[2] * p[2];
-        for (int j = 0; j < 3; ++j) r[j] = kIn * (d[j] - out * p[j]);
+        const T out = d[0] * p[0] + d[1] * p[1] + d[2] * p[2], along = d[0] * c[0] + d[1] * c[1] + d[2] * c[2];
+        for (int j = 0; j < 3; ++j) r[j] = kAcross * (d[j] - out * p[j] - along * c[j]);
         r[3] = kOut * out;
+        r[4] = kAlong * along;
         return true;
     }
 };
@@ -714,7 +717,8 @@ int main(int argc, char** argv)
     opt.linear_solver_type = ceres::SPARSE_SCHUR;  // vertex frames eliminated (group 0), see the ordering below
     opt.sparse_linear_algebra_library_type = ceres::SUITE_SPARSE;
     opt.num_threads = 4;
-    opt.max_num_iterations = 100;
+    opt.max_num_iterations = 1000;    // a trace must converge; hitting this cap is an error
+    opt.function_tolerance = 1e-5;    // relative cost change per iteration
     // the traces are independent problems: 8 at a time with 4 solver threads each, largest first
     std::vector<int> order;
     for (int l = 1; l < ncomp; ++l) order.push_back(l);
@@ -846,8 +850,9 @@ int main(int argc, char** argv)
                 }
             }
         for (int i = r0; i < r1; ++i)
-            prob.AddResidualBlock(new ceres::AutoDiffCostFunction<Pin, 4, 3>(
-                                      new Pin{{nodes[i].X[0], nodes[i].X[1], nodes[i].X[2]}, {P[0], P[1], P[2]}, MUR / 1600, 1.}),
+            prob.AddResidualBlock(new ceres::AutoDiffCostFunction<Pin, 5, 3>(new Pin{
+                                      {nodes[i].X[0], nodes[i].X[1], nodes[i].X[2]}, {P[0], P[1], P[2]},
+                                      {nodes[i].c[0], nodes[i].c[1], nodes[i].c[2]}, MUR / 1600, MUR / 8, 1.}),
                                   nullptr, X[vid(i, K)].data());
         // one tie sign per trace (majority of the start): a crossed start is pulled apart, not locked in
         for (FrameTie* ft : ties) ft->sv = tieVote >= 0 ? 1. : -1.;
@@ -879,7 +884,8 @@ int main(int argc, char** argv)
         topt.callbacks.push_back(&progress);
         ceres::Solver::Summary sum;
         ceres::Solve(topt, &prob, &sum);
-        if (sum.termination_type == ceres::FAILURE) throw std::runtime_error("trace solve failed: " + sum.message);
+        if (sum.termination_type != ceres::CONVERGENCE)
+            throw std::runtime_error("trace " + std::to_string(l) + " did not converge: " + sum.message);
 #pragma omp critical
         std::cerr << "trace " << l << ": " << nr << " x " << NC << " vertices, cost " << sum.initial_cost << " -> "
                   << sum.final_cost << ", " << sum.iterations.size() << " iterations, "
