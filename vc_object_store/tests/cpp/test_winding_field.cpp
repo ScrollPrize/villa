@@ -266,59 +266,27 @@ void surfacesStitched(int device)
     WindingStitchOptions options;
     options.pad = 32; options.device = device; options.workers = 4;
     WindingStitchReport report;
-    const auto joined = stitchWindingSurfaces({&a, &b}, {firstColumn}, options, &report);
+    const auto flat = stitchWindingSurfaces({&a, &b}, {firstColumn}, step, options, &report);
     const auto& seam = report.seams.at(0);
-        require(std::llabs(seam.shift[0] - 9) <= 2 && std::llabs(seam.shift[1]) <= 3, "the stitched shift is not the grids'");
+    require(std::llabs(seam.shift[0] - 9) <= 2 && std::llabs(seam.shift[1]) <= 3, "the stitched shift is not the grids'");
     require(seam.matched > .9 && seam.apart[0] < .05 && seam.apart[2] > 2.5 && seam.apart[2] < 3.2, "the surfaces are not as far apart as made");
-    require(joined.columns == firstColumn - seam.shift[1] + columns, "the stitched surface is not of the two's columns");
-    const int64_t top = seam.shift[0] > 0 ? seam.shift[0] : 0;
-    int64_t placed = 0;
-    for (int64_t r = 0; r < joined.rows; ++r) for (int64_t c = 0; c < joined.columns; ++c) {
-        const size_t n = size_t(r * joined.columns + c);
-        if (!joined.valid[n]) continue;
-        ++placed;
-        const double off = std::hypot(joined.xyz[3*n], joined.xyz[3*n+1]) - radius;
-        require(off > -.05 && off < 3.05, "a stitched point is off the cylinder");
-        if (c < firstColumn - 40 && r >= top && r < top + rows) require(joined.xyz[3*n] == double(a.xyz[3*size_t((r - top) * columns + c)]), "a stitched point before the seam is not the first surface's");
-        if (c + 1 < joined.columns && joined.valid[n + 1]) {
-            const double edge = std::sqrt(std::pow(joined.xyz[3*n+3] - joined.xyz[3*n], 2) + std::pow(joined.xyz[3*n+4] - joined.xyz[3*n+1], 2) + std::pow(joined.xyz[3*n+5] - joined.xyz[3*n+2], 2));
-            require(edge > .8 * step && edge < 1.25 * step, "a stitched edge is not a step long");
-        }
-    }
-    require(double(placed) > .9 * double(rows) * double(joined.columns), "the stitched surface is not placed");
-}
-
-// A part of a cylinder whose grid is uneven along the turn (its columns bunched and spread) and sheared: flattened, its
-// points are a step apart along the rows and the columns, and they still lie on the cylinder.
-void surfaceFlattened()
-{
-    const int64_t rows = 97, columns = 193;
-    const double step = 4, radius = 300;
-    WindingSurface s;
-    s.rows = rows; s.columns = columns;
-    s.xyz.resize(size_t(3 * rows * columns)); s.valid.assign(size_t(rows * columns), 1);
-    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
-        const size_t n = size_t(r * columns + c);
-        const double arc = step * double(c) + 10 * std::sin(double(c) / 15) + .2 * step * double(r), height = step * double(r) + 6 * std::sin(double(c) / 30);
-        s.xyz[3*n] = radius * std::cos(arc / radius); s.xyz[3*n+1] = radius * std::sin(arc / radius); s.xyz[3*n+2] = height;
-    }
-    WindingFlattenOptions options;
-    options.coarse = 4; options.workers = 4;
-    WindingFlattenReport report;
-    const auto flat = flattenWindingSurface(s, step, options, &report);
-    require(report.last < 1e-3 * report.first, "the flattening did not lower its energy");
-    int64_t edges = 0, off = 0;
-    for (int64_t r = 0; r + 1 < flat.rows; ++r) for (int64_t c = 0; c + 1 < flat.columns; ++c) {
+    require(report.stages.size() >= 2 && report.stages.back().surface && report.stages.back().off[1] < .01 && report.stages.back().apart[1] < .5, "the flattening did not bring the sheet's lengths to a step");
+    // The second grid's columns are 1.01 steps apart and sheared: flattened, all points are a step apart along the rows
+    // and the columns, and on the cylinder (or the second's bump).
+    int64_t placed = 0, edges = 0, off = 0;
+    for (int64_t r = 0; r < flat.rows; ++r) for (int64_t c = 0; c < flat.columns; ++c) {
         const size_t n = size_t(r * flat.columns + c);
         if (!flat.valid[n]) continue;
-        require(std::abs(std::hypot(flat.xyz[3*n], flat.xyz[3*n+1]) - radius) < .05, "a flattened point is off the surface");
-        for (const size_t m : {n + 1, n + size_t(flat.columns)}) if (flat.valid[m]) {
-            const double length = std::sqrt((flat.xyz[3*n] - flat.xyz[3*m]) * (flat.xyz[3*n] - flat.xyz[3*m]) + (flat.xyz[3*n+1] - flat.xyz[3*m+1]) * (flat.xyz[3*n+1] - flat.xyz[3*m+1]) +
-                                            (flat.xyz[3*n+2] - flat.xyz[3*m+2]) * (flat.xyz[3*n+2] - flat.xyz[3*m+2]));
+        ++placed;
+        const double far = std::hypot(flat.xyz[3*n], flat.xyz[3*n+1]) - radius;
+        require(far > -.05 && far < 3.05, "a stitched point is off the cylinder");
+        for (const size_t m : {c + 1 < flat.columns ? n + 1 : n, r + 1 < flat.rows ? n + size_t(flat.columns) : n}) if (m != n && flat.valid[m]) {
+            const double length = std::sqrt(std::pow(double(flat.xyz[3*m]) - double(flat.xyz[3*n]), 2) + std::pow(double(flat.xyz[3*m+1]) - double(flat.xyz[3*n+1]), 2) + std::pow(double(flat.xyz[3*m+2]) - double(flat.xyz[3*n+2]), 2));
             ++edges; off += std::abs(length - step) > .03 * step;
         }
     }
-    require(edges > rows * columns && off * 100 < edges, "the flattened surface's points are not a step apart");
+    require(double(placed) > .9 * double(rows) * double(firstColumn + columns), "the stitched surface is not placed");
+    require(off * 50 < edges, "the stitched surface's points are not a step apart");
 }
 
 int main(int argc, char** argv)
@@ -329,7 +297,6 @@ int main(int argc, char** argv)
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
         for (const bool graded : {false, true}) fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1, graded);
         surfacesStitched(argc > 1 ? std::atoi(argv[1]) : -1);
-        surfaceFlattened();
         fieldInABand(argc > 1 ? std::atoi(argv[1]) : -1);
     } catch (const std::exception& error) {
         std::cerr << "test_winding_field: " << error.what() << '\n';

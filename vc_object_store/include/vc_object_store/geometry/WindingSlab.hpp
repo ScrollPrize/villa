@@ -178,54 +178,71 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
 struct WindingSection { std::int64_t rows = 0, columns = 0; std::vector<float> xyz; std::vector<std::uint8_t> valid; };
 
 // Surfaces of one sheet that follow each other along it, each sharing a part of the sheet with the next at different
-// places of their grids (each has slid along the sheet on its own), stitched into one. `first[k]`: the column of
-// surface k that surface k + 1's column 0 is to be at (the layout's; where it really is, is found).
+// places of their grids (each has slid along the sheet on its own), stitched and flattened: the result's points are
+// `step` voxels apart on the sheet along its rows and columns. `first[k]`: the column of surface k that surface
+// k + 1's column 0 is to be at (the layout's; where it really is, is found).
 // A seam, per pair, over the layout's overlap and `pad` points beyond:
 // - the shift: for every point of surface k the place of the same point of the sheet on surface k + 1, solved in
 //   scale space (`levels` lattices of nodes, from 2^(levels - 1) points apart down to every point, of `rounds` rounds
 //   of `sweeps` sweeps) with its second differences held: it changes over `smooth` points and more as the surfaces
-//   ask, over less only smoothly. Surface k + 1 is laid on
-//   the joined grid by the shift's median (whole points), so it is taken as it is beyond the shared part; over the
-//   shared part's columns the joined grid goes from surface k's to surface k + 1's (a smooth step of what the shift
-//   differs from its median by), and each of its points is the same point of the sheet on both.
-// - the share of surface k + 1 in the joined points, on every `stride`-th point: per row a smooth step from 0 to 1 around a seam line over a
+//   ask, over less only smoothly. The stitched surface takes surface k + 1 at the shift's median (whole points)
+//   beyond the shared part; over the shared part's columns it goes from surface k's grid to surface k + 1's (a smooth
+//   step of what the shift differs from its median by), and each of its points is the same point of the sheet on both.
+// - the share of surface k + 1 in those points, on every `stride`-th point: per row a smooth step from 0 to 1 around a seam line over a
 //   width, line and widths those of the least slope the going over adds (the distance of the two surfaces times the
 //   change of the share): wide where the two are evenly apart, ending before a part where they disagree.
 //   Where one of the two is unplaced the other's points stand.
-// `device` >= 0: the seams are solved on that CUDA device (geometry/WindingSeamKernels.hpp).
+// The flattening (geometry/WindingFlattenKernels.hpp): for every surface a map from the flat result's points to the
+// surface's own grid is solved, on a grid of nodes `flatCell` points apart over the surface's part of the result
+// (linear between them; at most 4). A map is the surface's affine map to the plane and a correction, the sum of a
+// pyramid of grids that are all unknowns of one descent. The affine maps: by each surface's mean metric on the sheet,
+// turned and moved to meet the surface before in the band where the stitched surface goes from one to the other,
+// chained from the middle surface. The maps of neighbours are tied in those bands only, by the seam's shift there,
+// and every map is pinned to its affine one in the surface's middle (`flatTie`: the weight of both against the
+// lengths). The corrections' grids come into use one by one, from those `flatStart` points apart on, each for
+// `flatSteps` steps in which a surface's own grid is held as long as the flat one. The maps then stay, and a map of
+// the result onto that common plane (a pyramid as well, all grids at once) is solved for `flatSurfaceSteps` steps:
+// the result's points are held `step` apart on the sheet itself. `flatRate`, `flatSurfaceRate`: an unknown's step
+// at most, in node spacings of its grid, for the surfaces' maps and the result's. A result's point is read from
+// the surface whose it is, in a band from both where the two meet.
+// `device` >= 0: seams and flattening run on that CUDA device, where the surfaces are put once.
 struct WindingStitchOptions {
     std::int64_t stride = 4, pad = 128;
     int levels = 8, rounds = 3, sweeps = 4;
     double smooth = 16;
+    std::int64_t flatCell = 4, flatStart = 128;
+    int flatSteps = 100, flatSurfaceSteps = 200;
+    double flatRate = .002, flatSurfaceRate = .00003, flatTie = 100;
     int device = -1;
     std::size_t workers = 32;
+    std::function<void(const std::string&)> tell;
 };
 // A seam: the shift's median (rows, columns: points) and the most the shift differs from it; the shared part's columns
 // (points); of its samples placed in the first surface, those placed in the second too; how far the two are apart
 // there (voxels: median, 99th percentile, most) and where the share is between 0.05 and 0.95 (`atSeam`); over the
 // rows, the columns the share takes from 0.05 to 0.95 (least, median, most); the most slope the going over adds
-// (voxels per point). `apartAt` (voxels; negative: not placed in both) and `shareAt`: per sample of the first surface
-// from `firstColumn` on, `rows` x `columns`.
+// (voxels per point); `left`: what the two surfaces' affine maps leave of the difference of their grids in the band
+// where they meet (root mean square, flat points). `apartAt` (voxels; negative: not placed in both) and `shareAt`:
+// per sample of the first surface from `firstColumn` on, `rows` x `columns`.
 struct WindingStitchSeam {
     std::array<std::int64_t, 2> shift{}; std::array<double, 2> warp{};
     std::int64_t shared = 0; double matched = 0;
-    std::array<double, 3> apart{}, atSeam{}, width{}; double slope = 0;
+    std::array<double, 3> apart{}, atSeam{}, width{}; double slope = 0, left = 0;
     std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
 };
-struct WindingStitchReport { std::vector<WindingStitchSeam> seams; double sampleSeconds = 0, fitSeconds = 0, lineSeconds = 0, joinSeconds = 0; };
-WindingSurface stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<std::int64_t>& first,
+// A stage of the flattening: points between the nodes of the finest grids in use, those nodes (all surfaces');
+// `surface`: the stage of the sheet itself; its steps. Before and after: `off`, the root mean square of what the
+// lengths are off by (the surfaces' grids: squared lengths between nodes, in squared node spacings; the sheet:
+// lengths between the result's points, in steps); `apart`, of how far neighbouring surfaces' maps are from each other
+// in the seams' bands (grid points). Seconds.
+struct WindingStitchStage { std::int64_t spacing = 0, nodes = 0; bool surface = false; int steps = 0; std::array<double, 2> off{}, apart{}; double seconds = 0; };
+// `metric`: per surface, the squared flat length of a step along its rows, the product of the two, along its columns
+// (by its affine map). Seconds: of the seams' fit, their lines, the affine maps and the start, the flattening.
+struct WindingStitchReport {
+    std::vector<WindingStitchSeam> seams; std::vector<std::array<double, 3>> metric; std::vector<WindingStitchStage> stages;
+    double fitSeconds = 0, lineSeconds = 0, placeSeconds = 0, flatSeconds = 0;
+};
+WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<std::int64_t>& first, double step,
                                      const WindingStitchOptions& options = {}, WindingStitchReport* report = nullptr);
-
-// `surface` (points `step` voxels apart, nearly even already) flattened as a whole: laid out anew so that its points
-// are `step` apart along the rows and the columns everywhere, whatever it takes over a long way (a bend of the whole
-// strip, sections of it sheared against each other). Every `coarse`-th point of its rows and columns takes a flat
-// place at which the edges and diagonals between those points are as long in the plane as on the surface (solved in
-// scale space on `device`, -1: on the host; geometry/WindingFlattenKernels.hpp), and the surface is read again on the
-// even grid of that plane (between its points), so what lies between the taken points keeps its shape.
-// The report: the pyramid's levels, the energy before and after (the squared differences of the squared lengths, in
-// units of the coarse step), seconds of the solve and of the reading.
-struct WindingFlattenOptions { std::int64_t coarse = 8; int steps = 2000; double rate = .02; int device = -1; std::size_t workers = 32; std::function<void(const std::string&)> tell; };
-struct WindingFlattenReport { int levels = 0; double first = 0, last = 0, solveSeconds = 0, readSeconds = 0; std::int64_t points = 0; };
-WindingSurface flattenWindingSurface(const WindingSurface& surface, double step, const WindingFlattenOptions& options = {}, WindingFlattenReport* report = nullptr);
 
 }

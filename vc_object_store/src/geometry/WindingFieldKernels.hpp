@@ -1082,21 +1082,24 @@ struct Guide {
         return stuck ? 1. : 0.;
     }
 };
-// A node that rises along no axis at the start (a pocket or saddle of the start, as a coarse field on strongly curved
-// sheets has): set to the mean of its two neighbours along the axis they differ most along, so that it rises there.
-// `out`: the node's value, changed or not; returns whether it changed.
+// A node that rises along no line at the start (a pocket or saddle of the start, as a coarse field on strongly curved
+// sheets has): set to the mean of its two neighbours along the line they differ most along, so that it rises there.
+// Of stuck nodes next to each other along a line one is set in a pass (the first by `order`): set together, each would
+// rise toward what the other no longer is. With `own` (joint levels) only a node with its own value: a rim's is the
+// coarser level's. `out`: the node's value, changed or not; returns whether the node is stuck.
 struct Unstick {
-    Net near; const double* x; int only; double* out;
-    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        out[n] = x[n];
-        double rise = -1, widest = 0, middle = 0;
+    Net near; const double* x; const double* own; int only; double* out;
+    VC_WINDING_FIELD_FN static int sideOf(int line) { return line < 3 ? 2*line + 1 : sides + 4 * ((line - 3) / 2) + ((line - 3) % 2 ? 3 : 1); }
+    VC_WINDING_FIELD_FN static uint64_t order(int64_t n) { return (uint64_t(n) * 0x9E3779B97F4A7C15ull) >> 20; }
+    VC_WINDING_FIELD_FN bool stuck(int64_t n, double& middle) const {
+        if (own && own[n] == 0) return false;
+        double rise = -1, widest = 0;
         bool any = false;
         // The 9 lines of Guide.
         for (int line = 0; line < 9; ++line) {
-            const int a = line < 3 ? line : -1;
-            if (only >= 0 && a != only) continue;
-            const int side = a >= 0 ? 2*a + 1 : sides + 4 * ((line - 3) / 2) + ((line - 3) % 2 ? 3 : 1);
-            const double far = a >= 0 ? 1. : 1.4142135623730951;
+            if (only >= 0 && line != only) continue;
+            const int side = sideOf(line);
+            const double far = line < 3 ? 1. : 1.4142135623730951;
             const Index below = near.at(n, acrossSide(side)), above = near.at(n, side);
             if (below < 0 && above < 0) continue;
             any = true;
@@ -1106,7 +1109,17 @@ struct Unstick {
             if (score > rise) rise = score;
             if (both && fabs(x[above] - x[below]) / far > widest) { widest = fabs(x[above] - x[below]) / far; middle = .5 * (x[above] + x[below]); }
         }
-        if (!any || rise > 0 || !(widest > 0)) return 0.;
+        return any && !(rise > 0) && widest > 0;
+    }
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        out[n] = x[n];
+        double middle = 0, other = 0;
+        if (!stuck(n, middle)) return 0.;
+        for (int line = 0; line < 9; ++line) {
+            if (only >= 0 && line != only) continue;
+            for (int way = 0; way < 2; ++way)
+                if (const Index m = near.at(n, way ? acrossSide(sideOf(line)) : sideOf(line)); m >= 0 && (order(m) < order(n) || (order(m) == order(n) && m < n)) && stuck(m, other)) return 1.;
+        }
         out[n] = middle;
         return 1.;
     }
@@ -1548,6 +1561,8 @@ struct HostBackend {
     template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
     template<class T> Array<T> upload(const std::vector<T>& host) const { return host; }
     void download(const Array<double>& from, std::vector<double>& to) const { to = from; }
+    // The first `count` of an array.
+    template<class T> void fetch(const Array<T>& from, size_t count, T* to) const { std::copy_n(from.begin(), count, to); }
     void select(int64_t count, const Array<Index>& mark, int64_t listed, Array<Index>& list) const {
         list.clear(); list.reserve(size_t(listed));
         for (int64_t n = 0; n < count; ++n) if (mark[size_t(n)]) list.push_back(Index(n));
@@ -2059,7 +2074,16 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             if (descent > 0) { for (size_t l = 0; l < count; ++l) backend.each(joined[l]->rung->free, joined[l]->rung->on(Copy{U[l], D[l]})); spread(D, STEP); }
             else { descent = whole; shortened = unknowns; }
             // The held steps are the unknowns' step from here on, and what it lowers is theirs.
-            for (size_t l = 1; l < count; ++l) { joined[l]->hold(STEP[l], T[l]); backend.each(joined[l]->rung->free, joined[l]->rung->on(Owned{joined[l]->own, STEP[l], D[l]})); }
+            // (Where a node's pairs leave it no step between them the held steps may reach a limit sooner than the steps
+            // as they were: those are then kept.)
+            for (size_t l = 1; l < count; ++l) {
+                auto& rung = *joined[l]->rung;
+                const double before = joined[l]->limit(STEP[l]);
+                backend.each(rung.free, rung.on(Copy{STEP[l], U[l]}));
+                joined[l]->hold(STEP[l], T[l]);
+                if (joined[l]->limit(STEP[l]) < std::min(before, 2.)) backend.each(rung.free, rung.on(Copy{U[l], STEP[l]}));
+                backend.each(rung.free, rung.on(Owned{joined[l]->own, STEP[l], D[l]}));
+            }
             descent = dot(G, D);
             double push = 0, curvature = 0, nearest = 1e300;
             std::string limits;
@@ -2197,14 +2221,15 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             backend.each(actives, all(Shift{x.data(), backend.sum(rows, RowLift{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(),
                                                                                   rowWeight.data(), rowLow.data(), rowHigh.data()}) / share}));
         }
-        // Nodes that rise along no axis at the start made to rise along one (a few passes: a change may stick a neighbour).
+        // (With joint levels: which nodes have their own value.)
+        auto own = backend.upload(in.own);
+        // Nodes that rise along no line at the start made to rise along one (pass after pass: of stuck neighbours one is
+        // set at a time, and a change may stick a neighbour).
         {
             auto fixed = backend.template array<double>(slots);
-            for (int pass = 0; pass < 8; ++pass) {
-                if (!(backend.sum(actives, all(Unstick{near, x.data(), options.rising, fixed.data()})) > 0)) break;
-                // (With joint levels only a node with its own value: a rim's is the coarser level's.)
-                if (options.joint) { const auto owned = backend.upload(in.own); backend.each(actives, all(Owned{owned.data(), fixed.data(), x.data()})); }
-                else backend.each(actives, all(Copy{fixed.data(), x.data()}));
+            for (int pass = 0; pass < 64; ++pass) {
+                if (!(backend.sum(actives, all(Unstick{near, x.data(), options.joint ? own.data() : nullptr, options.rising, fixed.data()})) > 0)) break;
+                backend.each(actives, all(Copy{fixed.data(), x.data()}));
             }
         }
         // The guide and margin of every node, from the start.
@@ -2214,7 +2239,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         const double stuck = backend.sum(actives, all(Guide{near, x.data(), options.least * cell * flat, rung.up.data(), margin.data(), options.rising}));
         if (stuck > 0 && options.progress)
             options.progress("winding field: " + std::to_string(int64_t(stuck)) + " of the " + std::to_string(actives) + " nodes of the " + std::to_string(cell) +
-                             "-voxel level rise along no grid axis at the start: they have no guide");
+                             "-voxel level rise along no line at the start: they have no guide");
         outcome.narrow = int64_t(backend.sum(actives, all(Narrow{rung.up.data(), margin.data(), options.least * cell * flat})));
         const Guard guard{near, rung.up.data(), margin.data()};
         // The solved nodes, in order.
@@ -2359,9 +2384,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             if (span > 0 && outcome.rounds) turn(2);
             if (options.moving && outcome.rounds) {
                 // No node stays without a guide: one that rises along no line is set between the two neighbours it lies least between.
-                // (With joint levels only a node with its own value: a rim's is the coarser level's.)
                 backend.each(actives, all(Copy{x.data(), ap.data()}));
-                for (int pass = 0; pass < 8 && backend.sum(walled, around(Unstick{near, x.data(), options.rising, ap.data()})) > 0; ++pass)
+                for (int pass = 0; pass < 64 && backend.sum(walled, around(Unstick{near, x.data(), options.joint ? own.data() : nullptr, options.rising, ap.data()})) > 0; ++pass)
                     backend.each(actives, all(Copy{ap.data(), x.data()}));
                 backend.each(actives, all(Guide{near, x.data(), options.least * cell * flat, rung.up.data(), margin.data(), options.rising}));
             }
@@ -2400,7 +2424,6 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             backend.each(free, on(Copy{r.data(), b.data()}));
         };
         // With joint levels the steps are taken for all of them at once, after the last is set up.
-        auto own = backend.upload(in.own);
         typename B::template Array<double> jointD, jointQ, jointU, jointT;
         typename B::template Array<Index> upWas;
         Joined<B> mine;

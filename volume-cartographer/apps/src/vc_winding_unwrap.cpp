@@ -27,15 +27,15 @@
 //   sections   {turn: the most of a turn a section spans (0.75), width: its arc, voxels (unlimited), overlap: the arc a
 //              section shares with the one before it (2048, at most half of it), only (all): the layout's sections
 //              (layout.json) this run solves, in that order, less those its output has already, count (0: all): at most this many,
-//              windings (2.5), map_limit (0.5: sections only where the map's median error per turn is at most this,
-//              windings; the unwrap starts at the first such turn whose radius is beyond the first stage's band and a
-//              cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface}
+//              windings (2.5), map_limit (none: with it, sections only where the map's median error per turn is at most this,
+//              windings; a section with a turn over 0.5 is told in any case; the unwrap starts at the first turn within
+//              the limit whose radius is beyond the first stage's band and a cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface}
 //   weights    {width (3), window (192)}: the fibers' weights (WindingMapOptions fiberWidth, fiberWindow)
 //   field      as vc_winding_surface's (WindingOptionsJson.hpp), and v_clearance (0.1), v_weight (1), v_offset_weight (1)
 //   band       as vc_winding_surface's (stages, levels, cells, pull, ...)
 //   device     CUDA device of the field solves and fits (-1: CPU), workers (32)
 //   verbose    true: the field solves' progress
-//   slice      {centre, half, step, box_step}: each stage's field on the three axis planes through `centre`, its V bounds in
+//   slice      {centre, half, step, box_step}: the map's and each stage's field on the three axis planes through `centre`, its V bounds in
 //              that box and, with `box_step`, the field on the whole box (see the fitted hook)
 //   stop_cell  the section stops after the stage of this field cell and keeps that stage's fit (for looking at a stage)
 //   obj        true: obj/section_<k>/ spiral.obj (the section's start from the spiral, placed points), start.obj (filled),
@@ -43,7 +43,8 @@
 //              field, coloured by the distance from the level set: blue on it, red half a step and more off), fibers_h_sheet / fibers_h_other / fibers_v.obj
 //   render     optional {volume (CT OME-Zarr), cache_dir, level (default: nearest the pixel size), widest (65000)}:
 //              surface.jpg, the CT at the surface's points, one pixel per point (every n-th to stay within `widest`)
-//   debug      true: section_<k>_start.txt (x y z valid per start point) and section_<k>_samples.txt (x y z value per H sample)
+//   debug      true: section_<k>_start.txt (x y z valid per start point), section_<k>_samples.txt (x y z value per H sample)
+//              and map_error.txt (x y z, own turn, |map - own|, weight per point of the map check)
 // Output: flat/ (tifxyz, the flattened spiral at the coarse step), layout.json (every section's columns and turns),
 // sections/<k>/ (surface/: tifxyz of the section alone at `step`, section.json: its columns, rows, turns, finest stage,
 // failure, stages and timings), surface.jpg (render): the CT at its points), surface/ (tifxyz, this run's sections on one surface where they are
@@ -218,9 +219,9 @@ int run(const Json& cfg)
     };
 
     // How well the map's spiral represents the fibers, per turn: of every 64th trusted H point (weight >= 1/2) the map's
-    // turn at it less the point's own; per whole turn the median |difference| (windings). A section is solved only
-    // where it is at most `map_limit` over all its turns (elsewhere the spiral is no start for it).
-    const double mapLimit = sectionCfg.value("map_limit", .5);
+    // turn at it less the point's own; per whole turn the median |difference| (windings). A section with a turn over
+    // half a winding is told (the spiral may be no start for its fit there); with `map_limit`, one over that is left out.
+    const double mapLimit = sectionCfg.value("map_limit", HUGE_VAL);
     std::vector<double> mapError;  // per whole turn from 0: the median |difference|, NaN without points
     {
         std::vector<std::size_t> sampled;
@@ -234,6 +235,11 @@ int run(const Json& cfg)
         std::vector<std::vector<double>> byTurn(std::size_t(std::max(0., std::ceil(coilMax))) + 1);
         for (std::size_t k = 0; k < sampled.size(); ++k)
             if (!std::isnan(difference[k]) && coil[sampled[k]] >= 0) byTurn[std::size_t(coil[sampled[k]])].push_back(difference[k]);
+        if (cfg.value("debug", false)) {
+            std::ofstream file(out / "map_error.txt");
+            for (std::size_t k = 0; k < sampled.size(); ++k)
+                if (const auto p = points.at(sampled[k]); !std::isnan(difference[k])) file << p[0] << ' ' << p[1] << ' ' << p[2] << ' ' << coil[sampled[k]] << ' ' << difference[k] << ' ' << weight[sampled[k]] << '\n';
+        }
         mapError.assign(byTurn.size(), NAN);
         Json table = Json::array();
         std::string line = "map error by turn (turn: median |map - fiber| windings, % within 1/2, points):";
@@ -251,11 +257,14 @@ int run(const Json& cfg)
         report["map_error_by_turn"] = table;
         tell(line);
     }
-    const auto mapFits = [&](double low, double high) {
-        for (auto t = int64_t(std::floor(low)); t <= int64_t(std::floor(high)); ++t)
-            if (t < 0 || t >= int64_t(mapError.size()) || !(mapError[std::size_t(t)] <= mapLimit)) return false;
-        return true;
+    // The largest of the turns' errors over a range of turns (those with points).
+    const auto mapOff = [&](double low, double high) {
+        double most = 0;
+        for (auto t = std::max<int64_t>(0, int64_t(std::floor(low))); t <= int64_t(std::floor(high)) && t < int64_t(mapError.size()); ++t)
+            if (!std::isnan(mapError[std::size_t(t)])) most = std::max(most, mapError[std::size_t(t)]);
+        return most;
     };
+    const auto mapFits = [&](double low, double high) { return mapOff(low, high) <= mapLimit; };
     // The innermost turns are left out: the unwrap starts at the first turn whose first stage's band (and a cell) stays
     // off the centre and at which the map fits (later turns the map does not fit are skipped section by section).
     double firstTurn = (std::max(band.cells * coarseStep, band.firstBand) + coarseStep) / map.pitch;
@@ -487,6 +496,9 @@ int run(const Json& cfg)
             sections.push_back({{"section", section}, {"columns", {from, to}}, {"turns", {low, high}}, {"skipped", "map"}});
             continue;
         }
+        if (const double off = mapOff(low, high); off > .5)
+            tell("section " + std::to_string(section) + ": warning: the map is off by " + std::to_string(off) + " windings (a turn's median) in its turns " + std::to_string(low) + "-" +
+                 std::to_string(high) + ": the spiral may be a poor start there");
         const auto [first, last] = coilRange(low - windings - 2., high + windings + 2.);
         // Over the heights of its start surface.
         double zLow = HUGE_VAL, zHigh = -HUGE_VAL;
@@ -642,6 +654,30 @@ int run(const Json& cfg)
             initial.values.push_back(0.);
             tell("section " + std::to_string(section) + ": the map's field on " + std::to_string(initial.values.size() - 1) + " nodes of " + std::to_string(int64_t(cell)) + " voxels");
         }
+        // With `slice` {centre [x,y,z], half, step}: a field on the three axis planes through the centre,
+        // slice_<name>_<xy|xz|yz>.f32 (float32, n x n with n = 2 half / step + 1, rows along the plane's second axis,
+        // windings relative to the sheet's, not a number outside the field); here the map's, slice_start_*.
+        const auto writeSlices = [&](const vc::geometry::WindingField& field, const std::string& name) {
+            const Json& sliceCfg = cfg.at("slice");
+            const auto centre = sliceCfg.at("centre").get<std::array<double,3>>();
+            const double half = sliceCfg.at("half").get<double>(), sliceStep = sliceCfg.value("step", 8.);
+            const std::int64_t n = std::int64_t(2 * half / sliceStep) + 1;
+            const char* names[3] = {"xy", "xz", "yz"};
+            const int axes[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+            for (int plane = 0; plane < 3; ++plane) {
+                std::vector<float> values(std::size_t(n * n));
+                vc::objects::parallelFor(values.size(), workers, [&](std::size_t i) {
+                    Point at{centre[0], centre[1], centre[2]};
+                    at[std::size_t(axes[plane][0])] += -half + double(std::int64_t(i) % n) * sliceStep;
+                    at[std::size_t(axes[plane][1])] += -half + double(std::int64_t(i) / n) * sliceStep;
+                    double v; Point gradient;
+                    values[i] = field.sample(at, v, gradient) ? float(v) : NAN;
+                });
+                std::ofstream(out / ("slice_" + name + "_" + names[plane] + ".f32"), std::ios::binary)
+                    .write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
+            }
+        };
+        if (cfg.contains("slice")) writeSlices(initial, "start");
         // The band solve, the held part kept at the solved surface at every stage.
         std::vector<uint8_t> onSheet;
         Json stages = Json::array();
@@ -686,9 +722,7 @@ int run(const Json& cfg)
             lastFit.valid = inField;
             lastCell = info.cell; lastStep = info.step;
             if (objects) writeStageObj(info, sheetOff, "");
-            // With `slice` {centre [x,y,z], half, step}: the stage's field on the three axis planes through the centre,
-            // slice_<cell>_<xy|xz|yz>.f32 (float32, n x n with n = 2 half / step + 1, rows along the plane's second
-            // axis, windings relative to the sheet's, not a number outside the field).
+            // With `slice`: the stage's field on the three planes (writeSlices), slice_<cell>_<xy|xz|yz>.f32.
             if (cfg.contains("slice")) {
                 const Json& sliceCfg = cfg.at("slice");
                 const auto centre = sliceCfg.at("centre").get<std::array<double,3>>();
@@ -721,20 +755,7 @@ int run(const Json& cfg)
                     std::ofstream(out / ("box_" + std::to_string(int64_t(info.cell)) + ".f32"), std::ios::binary)
                         .write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
                 }
-                const char* names[3] = {"xy", "xz", "yz"};
-                const int axes[3][2] = {{0, 1}, {0, 2}, {1, 2}};
-                for (int plane = 0; plane < 3; ++plane) {
-                    std::vector<float> values(std::size_t(n * n));
-                    vc::objects::parallelFor(values.size(), workers, [&](std::size_t i) {
-                        Point at{centre[0], centre[1], centre[2]};
-                        at[std::size_t(axes[plane][0])] += -half + double(std::int64_t(i) % n) * sliceStep;
-                        at[std::size_t(axes[plane][1])] += -half + double(std::int64_t(i) / n) * sliceStep;
-                        double v; Point gradient;
-                        values[i] = info.field->sample(at, v, gradient) ? float(v) : NAN;
-                    });
-                    std::ofstream(out / ("slice_" + std::to_string(int64_t(info.cell)) + "_" + names[plane] + ".f32"), std::ios::binary)
-                        .write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
-                }
+                writeSlices(*info.field, std::to_string(int64_t(info.cell)));
             }
             std::vector<double> sheetAbs;
             for (const double v : sheetOff) if (!std::isnan(v)) sheetAbs.push_back(std::abs(v) * fieldOptions.spacing);

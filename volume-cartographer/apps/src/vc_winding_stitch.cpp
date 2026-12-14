@@ -1,12 +1,13 @@
-// vc_winding_stitch <config.json>: neighbouring sections of vc_winding_unwrap, each solved on its own, joined into one
-// surface and flattened.
+// vc_winding_stitch <config.json>: neighbouring sections of vc_winding_unwrap, each solved on its own, stitched and
+// flattened into one surface.
 //
 // Neighbouring sections share a part of the sheet (the overlap of the layout), but not at the same places of their
 // grids: each has slid along the sheet on its own. Every pair's seam is solved on its own (geometry/WindingSlab.hpp,
-// stitchWindingSurfaces): the smooth shift between the two grids over the shared part, and how much of each the joined
-// surface takes there, going over fast where the two agree and over a long way where they are apart. The joined
-// surface is then flattened as a whole (flattenWindingSurface: flat places of a coarse grid of its points solved in
-// scale space, the surface read again on the even grid of that plane).
+// stitchWindingSurfaces): the smooth shift between the two grids over the shared part, and how much of each the
+// stitched surface takes there, going over fast where the two agree and over a long way where they are apart. The
+// flat surface is then a map from its points to each section's own grid, solved in scale space (from the sections'
+// chained affine maps, neighbours tied in the seams' bands; first against the sections' own grids, at the last against
+// the lengths on the sheet itself), and read through the maps: the stitched surface is never stored.
 //
 // Keys:
 //   sections   the sections' folders (vc_winding_unwrap's sections/<k>/: surface/, section.json), any order; they must
@@ -14,17 +15,18 @@
 //   out        output directory
 //   seam_stride, seam_pad, seam_levels, seam_rounds, seam_sweeps   WindingStitchOptions
 //   seam_smooth   WindingStitchOptions::smooth in voxels (16 points)
-//   flatten    false: the joined surface is not flattened (true)
-//   flatten_cell, flatten_steps, flatten_rate   the flattening's coarse grid, voxels (128), its Adam steps (2000) and
-//              their first length in coarse cells (0.02)
+//   flat_cell, flat_start   the nodes of the map's finest grid and of the grid it starts on, voxels apart (4 and 128
+//              points)
+//   flat_steps, flat_surface_steps, flat_rate, flat_surface_rate, flat_tie   WindingStitchOptions::flatSteps,
+//              flatSurfaceSteps, flatRate, flatSurfaceRate, flatTie
 //   device     CUDA device of the seams and the flattening (-1: the host)
-//   render     optional, as vc_winding_unwrap's: flattened.jpg (stitched.jpg without `flatten`)
+//   render     optional, as vc_winding_unwrap's: flattened.jpg
 //   workers    32
-// Output: stitched/ (tifxyz, the joined surface), flattened/ (tifxyz), seam_<a>_<b>.png (per sample of the shared
-// part, left: the distance between the two surfaces, voxels, 0 black to 32 and more white, grey 128 where one is
-// unplaced; right: the share of the second surface, 0 black to 1 white), report.json (per seam the shift, the shared
-// columns, the distances between the two over the shared part and where the joined surface goes over, the width of
-// the going over; edge lengths before and after the flattening).
+// Output: flattened/ (tifxyz), seam_<a>_<b>.png (per sample of the shared part, left: the distance between the two
+// surfaces, voxels, 0 black to 32 and more white, grey 128 where one is unplaced; right: the share of the second
+// surface, 0 black to 1 white), report.json (per seam the shift, the shared columns, the distances between the two
+// over the shared part and where the stitched surface goes over, the width of the going over; per section its flat
+// metric; the flattening's stages; the flat surface's edge lengths).
 #include "WindingSurfaceIo.hpp"
 
 #include <vc_object_store/ParallelFor.hpp>
@@ -36,7 +38,6 @@
 namespace {
 
 using Json = nlohmann::json;
-using vc::geometry::WindingSurface;
 using Clock = std::chrono::steady_clock;
 
 struct Section { int64_t number = 0; std::array<int64_t, 2> columns{}, rows{}; int64_t finest = 0; vc::geometry::WindingSection surface; };
@@ -87,17 +88,21 @@ int run(const Json& cfg)
     stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.pad = cfg.value("seam_pad", stitch.pad); stitch.sweeps = cfg.value("seam_sweeps", stitch.sweeps);
     stitch.levels = cfg.value("seam_levels", stitch.levels); stitch.rounds = cfg.value("seam_rounds", stitch.rounds); stitch.smooth = cfg.value("seam_smooth", stitch.smooth * step) / step;
     stitch.device = cfg.value("device", -1); stitch.workers = workers;
+    stitch.flatCell = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_cell", double(stitch.flatCell) * step) / step)));
+    stitch.flatStart = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_start", double(stitch.flatStart) * step) / step)));
+    stitch.flatSteps = cfg.value("flat_steps", stitch.flatSteps); stitch.flatSurfaceSteps = cfg.value("flat_surface_steps", stitch.flatSurfaceSteps);
+    stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatTie = cfg.value("flat_tie", stitch.flatTie); stitch.tell = tell;
     vc::geometry::WindingStitchReport stitched;
-    WindingSurface joined = vc::geometry::stitchWindingSurfaces(surfaces, first, stitch, &stitched);
-    report["seam_seconds"] = {{"sample", stitched.sampleSeconds}, {"fit", stitched.fitSeconds}, {"line", stitched.lineSeconds}, {"join", stitched.joinSeconds}};
-    tell("seams: " + report["seam_seconds"].dump());
+    const auto flat = vc::geometry::stitchWindingSurfaces(surfaces, first, step, stitch, &stitched);
+    report["seconds"] = {{"seam_fit", stitched.fitSeconds}, {"seam_line", stitched.lineSeconds}, {"affine_start", stitched.placeSeconds}, {"flatten", stitched.flatSeconds}};
+    tell("stitched and flattened: " + report["seconds"].dump());
     Json seams = Json::array();
     for (std::size_t k = 0; k < stitched.seams.size(); ++k) {
         const auto& seam = stitched.seams[k];
         seams.push_back({{"sections", {sections[k].number, sections[k + 1].number}}, {"finest_cells", {sections[k].finest, sections[k + 1].finest}}, {"shift_rows_columns", seam.shift},
                          {"shift_off_median_rows_columns_most", seam.warp}, {"shared_arc_voxels", double(seam.shared) * step}, {"placed_in_both", seam.matched},
                          {"apart_voxels_median_p99_max", seam.apart}, {"at_seam_voxels_median_p99_max", seam.atSeam},
-                         {"seam_width_voxels_least_median_most", {seam.width[0] * step, seam.width[1] * step, seam.width[2] * step}}, {"added_slope_most", seam.slope / step}});
+                         {"seam_width_voxels_least_median_most", {seam.width[0] * step, seam.width[1] * step, seam.width[2] * step}}, {"added_slope_most", seam.slope / step}, {"affine_maps_leave_rms_points", seam.left}});
         std::vector<uint8_t> picture(std::size_t(seam.rows * 2 * seam.columns));
         for (int64_t r = 0; r < seam.rows; ++r) for (int64_t c = 0; c < seam.columns; ++c) {
             const auto n = std::size_t(r * seam.columns + c);
@@ -109,26 +114,19 @@ int run(const Json& cfg)
     for (std::size_t k = 0; k + 1 < sections.size(); ++k)
         if (sections[k + 1].columns[0] > sections[k].columns[1] || sections[k + 1].columns[1] <= sections[k].columns[1]) throw std::runtime_error("sections " + std::to_string(sections[k].number) + " and " + std::to_string(sections[k + 1].number) + " do not follow each other");
     report["seams"] = seams;
-    report["stitched"] = {{"edges_p1_median_p99_max", edgeStats(joined)}, {"placed", double(std::count(joined.valid.begin(), joined.valid.end(), 1)) / double(joined.valid.size())}};
-    writeSurface(out / "stitched", joined, step);
-    tell("stitched: " + std::to_string(joined.rows) + " x " + std::to_string(joined.columns) + " points, edges p1/median/p99/max " + report["stitched"]["edges_p1_median_p99_max"].dump());
-    const bool flatten = cfg.value("flatten", true);
-    if (flatten) {
-        const auto began = Clock::now();
-        vc::geometry::WindingFlattenOptions options;
-        options.coarse = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flatten_cell", 128.) / step)));
-        options.steps = cfg.value("flatten_steps", 2000); options.rate = cfg.value("flatten_rate", .02);
-        options.device = cfg.value("device", -1); options.workers = workers; options.tell = tell;
-        vc::geometry::WindingFlattenReport flattened;
-        auto flat = vc::geometry::flattenWindingSurface(joined, step, options, &flattened);
-        report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"seconds", std::chrono::duration<double>(Clock::now() - began).count()},
-                               {"solve_seconds", flattened.solveSeconds}, {"read_seconds", flattened.readSeconds}, {"coarse_points", flattened.points},
-                               {"levels", flattened.levels}, {"energy_first_last", {flattened.first, flattened.last}}, {"rows", flat.rows}, {"columns", flat.columns}};
-        writeSurface(out / "flattened", flat, step);
-        tell("flattened: " + report["flattened"].dump());
-        joined = std::move(flat);
+    Json metric = Json::array(), stages = Json::array();
+    for (std::size_t k = 0; k < stitched.metric.size(); ++k) {
+        const auto& g = stitched.metric[k];
+        metric.push_back({{"section", sections[k].number}, {"flat_points_per_row", std::sqrt(g[0])}, {"flat_points_per_column", std::sqrt(g[2])}, {"cosine", g[1] / std::sqrt(g[0] * g[2])}});
     }
-    if (cfg.contains("render")) { report["render"] = render(joined, step, cfg.at("render"), out / (flatten ? "flattened.jpg" : "stitched.jpg")); tell("rendered " + report["render"].dump()); }
+    for (const auto& stage : stitched.stages)
+        stages.push_back({{"node_spacing_voxels", double(stage.spacing) * step}, {"nodes", stage.nodes}, {"against", stage.surface ? "sheet" : "section grids"}, {"steps", stage.steps},
+                          {"lengths_off_rms_first_last", stage.off}, {"sections_apart_in_bands_rms_points_first_last", stage.apart}, {"seconds", stage.seconds}});
+    report["section_metric"] = metric; report["flatten_stages"] = stages;
+    report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"placed", double(std::count(flat.valid.begin(), flat.valid.end(), 1)) / double(flat.valid.size())}, {"rows", flat.rows}, {"columns", flat.columns}};
+    tell("flattened: " + report["flattened"].dump());
+    writeSurface(out / "flattened", flat, step);
+    if (cfg.contains("render")) { report["render"] = render(flat, step, cfg.at("render"), out / "flattened.jpg"); tell("rendered " + report["render"].dump()); }
     std::ofstream(out / "report.json") << report.dump(1);
     return 0;
 }

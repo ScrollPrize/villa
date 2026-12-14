@@ -43,8 +43,8 @@ struct SeamSamples {
 };
 // The nodes of a shift (two numbers per node: rows, columns; in points), `spacing` points of the strip apart; beyond
 // them as at their edge.
-struct SeamNodes {
-    SeamGrid grid; double spacing; const double* shift;
+template<class T> struct SeamNodesOf {
+    SeamGrid grid; double spacing; const T* shift;
     VC_WINDING_FIELD_FN void at(double row, double column, double* out) const {
         const double atRow = fmin(fmax(row / spacing, 0.), double(grid.rows - 1)), atColumn = fmin(fmax(column / spacing, 0.), double(grid.columns - 1));
         const int64_t r = atRow >= double(grid.rows - 1) ? grid.rows - 2 : int64_t(atRow), c = atColumn >= double(grid.columns - 1) ? grid.columns - 2 : int64_t(atColumn);
@@ -54,6 +54,7 @@ struct SeamNodes {
                      fr * ((1 - fc) * shift[2*((r + 1) * grid.columns + c) + k] + fc * shift[2*((r + 1) * grid.columns + c + 1) + k]);
     }
 };
+using SeamNodes = SeamNodesOf<double>;
 inline SeamGrid seamNodeGrid(SeamGrid strip, int64_t spacing) { return {std::max<int64_t>(2, (strip.rows + spacing - 2) / spacing + 1), std::max<int64_t>(2, (strip.columns + spacing - 2) / spacing + 1)}; }
 
 // A seam's strip: the first surface's columns from `origin` on (`strip`: its rows, those columns); `ahead`: the
@@ -208,10 +209,13 @@ inline void seamShared(const SeamSamples& a, const SeamSamples& b, const SeamStr
 }
 
 // The share from `out.apart`: per row a line column c and a half width h (samples), the share a smooth step over
-// [c - h, c + h] within the shared part. A row's cost: the added slope along the row, and for every sample placed in
-// one surface only what it takes of the other (a tear: `tear` times as much as the floor). From row to row the line
-// moves a column at most and the width to the next of its values, at the slope that adds along the columns (the
-// row's cost times the squared move, a seventh of that for the width: a smooth step's).
+// [c - h, c + h] within the shared part. The band lies on samples placed in both surfaces only: a surface is not
+// blended where it is not, and what one surface alone has does not move the line (the stitched surface has a point
+// wherever the surface whose the sample is has one). A row's cost: the added slope along the row. From row to row the
+// line moves a column at most and the width to the next of its values, at the slope that adds along the columns (the
+// row's cost times the squared move, a seventh of that for the width: a smooth step's). The rows from the first to
+// the last with room for a band take part: one of them without room, or that the line cannot reach, is an error;
+// the rows before and after have the line of the nearest.
 inline void seamShare(SeamGrid grid, SeamOutcome& out)
 {
     const int64_t R = grid.rows, C = grid.columns, from = out.from;
@@ -220,39 +224,43 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out)
     for (const double e : apart) if (e >= 0) both.push_back(e);
     double floor = 1;
     if (!both.empty()) { std::nth_element(both.begin(), both.begin() + ptrdiff_t(both.size() / 2), both.end()); floor = std::max(both[both.size() / 2], 1e-3); }
-    const double floor2 = floor * floor, tear = 1e6 * floor2, never = std::numeric_limits<double>::infinity();
+    const double floor2 = floor * floor, never = std::numeric_limits<double>::infinity();
     static constexpr int64_t widths[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128};
     constexpr int64_t W = int64_t(sizeof(widths) / sizeof(widths[0]));
     const auto step = [](double t) { t = std::clamp(t, 0., 1.); return t * t * (3 - 2 * t); };
     const int64_t states = C * W;
     std::vector<float> own(size_t(R * states));
     std::vector<int8_t> came(size_t(R * states), 4);
-    std::vector<double> cost(size_t(C) + 1), onlyA(size_t(C) + 1), onlyB(size_t(C) + 1), total(size_t(states), 0.), reached(total.size());
+    std::vector<double> cost(size_t(C) + 1);
+    std::vector<int64_t> placed(size_t(C) + 1);
+    int64_t first = -1, last = -1;
     for (int64_t r = 0; r < R; ++r) {
         const double* e = apart.data() + r * C;
-        onlyA[0] = onlyB[0] = 0;
-        for (int64_t j = 0; j < C; ++j) {
-            cost[size_t(j)] = (e[j] > 0 ? e[j] * e[j] : 0.) + floor2;
-            onlyA[size_t(j + 1)] = onlyA[size_t(j)] + (j >= from && e[j] == -1); onlyB[size_t(j + 1)] = onlyB[size_t(j)] + (j >= from && e[j] == -2);
-        }
+        placed[0] = 0;
+        for (int64_t j = 0; j < C; ++j) { cost[size_t(j)] = (e[j] > 0 ? e[j] * e[j] : 0.) + floor2; placed[size_t(j + 1)] = placed[size_t(j)] + (e[j] >= 0); }
+        bool room = false;
         for (int64_t c = 0; c < C; ++c) for (int64_t w = 0; w < W; ++w) {
             const int64_t h = widths[w];
             double sum = never;
-            if (c - h >= from && c + h <= C - 1) {
-                // Before the band the share is 0 (a sample of the second surface alone is torn), after it 1.
-                sum = tear * (onlyB[size_t(c - h)] + onlyA[size_t(C)] - onlyA[size_t(c + h + 1)]);
+            if (c - h >= from && c + h <= C - 1 && placed[size_t(c + h + 1)] - placed[size_t(c - h)] == 2 * h + 1) {
+                sum = 0;
                 double at = 0;
-                for (int64_t j = c - h; j <= c + h; ++j) {
+                for (int64_t j = c - h; j < c + h; ++j) {
                     const double after = step(double(j + 1 - c + h) / double(2 * h));
-                    if (j < c + h) sum += .5 * (cost[size_t(j)] + cost[size_t(j + 1)]) * (after - at) * (after - at);
-                    if (e[j] == -1) sum += tear * at * at;
-                    if (e[j] == -2) sum += tear * (1 - at) * (1 - at);
+                    sum += .5 * (cost[size_t(j)] + cost[size_t(j + 1)]) * (after - at) * (after - at);
                     at = after;
                 }
+                room = true;
             }
             own[size_t(r * states + c * W + w)] = float(sum);
         }
-        if (!r) { for (int64_t s = 0; s < states; ++s) total[size_t(s)] = double(own[size_t(s)]); continue; }
+        if (room) { if (first < 0) first = r; last = r; }
+    }
+    if (first < 0) throw std::runtime_error("no row of the shared part has room for a band placed in both surfaces");
+    std::vector<double> total(size_t(states), 0.), reached(total.size());
+    for (int64_t s = 0; s < states; ++s) total[size_t(s)] = double(own[size_t(first * states + s)]);
+    for (int64_t r = first + 1; r <= last; ++r) {
+        bool any = false;
         for (int64_t c = 0; c < C; ++c) for (int64_t w = 0; w < W; ++w) {
             const double here = double(own[size_t(r * states + c * W + w)]);
             double least = never; int8_t by = 4;
@@ -260,22 +268,27 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out)
                 if (c + dc < 0 || c + dc >= C || w + dw < 0 || w + dw >= W) continue;
                 const int64_t s = (c + dc) * W + w + dw;
                 const double before = double(own[size_t((r - 1) * states + s)]), widened = double(widths[w] - widths[w + dw]);
+                if (!(total[size_t(s)] < never)) continue;
                 const double sum = total[size_t(s)] + .5 * (before + here) * (double(dc * dc) + widened * widened / 7);
                 if (sum < least) { least = sum; by = int8_t((dc + 1) * 3 + dw + 1); }
             }
             reached[size_t(c * W + w)] = here + least; came[size_t(r * states + c * W + w)] = by;
+            any = any || here + least < never;
         }
+        if (!any) throw std::runtime_error("sample row " + std::to_string(r) + " of the shared part (rows " + std::to_string(first) + " to " + std::to_string(last) +
+                                           " have a band) has no band placed in both surfaces that the line reaches");
         total.swap(reached);
     }
     int64_t s = int64_t(std::min_element(total.begin(), total.end()) - total.begin());
-    if (!(total[size_t(s)] < never)) throw std::runtime_error("a seam's shared part is too narrow for a line");
     out.share.assign(size_t(R * C), 0.);
-    for (int64_t r = R - 1; r >= 0; --r) {
+    for (int64_t r = last; r >= first; --r) {
         const int64_t c = s / W, w = s % W, h = widths[w];
         for (int64_t j = 0; j < C; ++j) out.share[size_t(r * C + j)] = step(double(j - c + h) / double(2 * h));
         const int by = came[size_t(r * states + s)];
         s = (c + by / 3 - 1) * W + w + by % 3 - 1;
     }
+    for (int64_t r = 0; r < R; ++r) if (r < first || r > last)
+        std::copy_n(out.share.begin() + ptrdiff_t((r < first ? first : last) * C), C, out.share.begin() + ptrdiff_t(r * C));
 }
 
 }

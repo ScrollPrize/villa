@@ -16,10 +16,10 @@
 #include <filesystem>
 #include <vector>
 
-inline vc::geometry::Point pointOf(const std::vector<double>& xyz, std::size_t i) { return {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]}; }
+template<class T> vc::geometry::Point pointOf(const std::vector<T>& xyz, std::size_t i) { return {double(xyz[3 * i]), double(xyz[3 * i + 1]), double(xyz[3 * i + 2])}; }
 
-// A surface as tifxyz at `step` voxels per point.
-inline void writeSurface(const std::filesystem::path& path, const vc::geometry::WindingSurface& s, double step)
+// A surface (WindingSurface, WindingSection) as tifxyz at `step` voxels per point.
+template<class S> void writeSurface(const std::filesystem::path& path, const S& s, double step)
 {
     vcr::tifxyz::Metadata metadata;
     metadata.scale = {1 / step, 1 / step};
@@ -33,7 +33,7 @@ inline void writeSurface(const std::filesystem::path& path, const vc::geometry::
 }
 
 // Edge lengths of the valid points' grid: p1, median, p99, max, voxels.
-inline nlohmann::json edgeStats(const vc::geometry::WindingSurface& s)
+template<class S> nlohmann::json edgeStats(const S& s)
 {
     std::vector<double> edges;
     for (int64_t r = 0; r < s.rows; ++r) for (int64_t c = 0; c < s.columns; ++c) {
@@ -54,7 +54,7 @@ inline nlohmann::json edgeStats(const vc::geometry::WindingSurface& s)
 // The CT on the surface as a JPEG, one pixel per `stride` points (the least stride that keeps it within `widest`
 // pixels), from pyramid level `level` (default: the one nearest the pixel size), grey levels stretched from the
 // 0.5th to the 99.5th percentile; no value: black. Returns the image's width, height, stride and level.
-inline nlohmann::json render(const vc::geometry::WindingSurface& s, double step, const nlohmann::json& cfg, const std::filesystem::path& path)
+template<class S> nlohmann::json render(const S& s, double step, const nlohmann::json& cfg, const std::filesystem::path& path)
 {
     const int64_t widest = cfg.value("widest", int64_t{65000});
     const int64_t stride = std::max<int64_t>(1, (s.columns + widest - 1) / widest);

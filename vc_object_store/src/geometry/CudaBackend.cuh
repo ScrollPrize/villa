@@ -80,6 +80,9 @@ struct CudaBackend {
         to.resize(from.size());
         if (!to.empty()) check(cudaMemcpy(to.data(), from.data(), to.size() * sizeof(double), cudaMemcpyDeviceToHost), "download");
     }
+    template<class T> void fetch(const Array<T>& from, size_t count, T* to) const {
+        if (count) check(cudaMemcpy(to, from.data(), count * sizeof(T), cudaMemcpyDeviceToHost), "download");
+    }
     // list = the `listed` indices in [0, count) whose mark is set, in order.
     void select(int64_t count, const Array<Index>& mark, int64_t listed, Array<Index>& list) const {
         list = Array<Index>(size_t(listed));

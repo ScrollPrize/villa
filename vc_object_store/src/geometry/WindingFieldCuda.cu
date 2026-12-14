@@ -50,37 +50,49 @@ SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit,
     return outcome;
 }
 
-std::vector<double> flattenPlacesCuda(FlattenGrid grid, const std::vector<double>& xyz, const std::vector<uint8_t>& valid, double unit, int steps, double rate,
-                                      FlattenOutcome& outcome, const std::function<void(const std::string&)>& tell, int device)
+struct StitchCuda::Held { std::vector<Buffer<float>> xyz; std::vector<Buffer<uint8_t>> valid; std::vector<SeamSamples> there; };
+
+StitchCuda::StitchCuda(const std::vector<SeamSurface>& surfaces, int device) : held_(std::make_unique<Held>()), device_(device)
 {
     check(cudaSetDevice(device), "cudaSetDevice");
     CudaBackend backend;
-    auto places = flattenPlaces(backend, grid, xyz, valid, unit, steps, rate, outcome, tell);
-    check(cudaGetLastError(), "winding flatten kernels");
-    return places;
-}
-
-std::vector<SeamOutcome> fitSeamsCuda(const std::vector<SeamSurface>& surfaces, const std::vector<SeamStrip>& seams, const SeamOptions& options, int device)
-{
-    check(cudaSetDevice(device), "cudaSetDevice");
-    std::vector<Buffer<float>> xyz;
-    std::vector<Buffer<uint8_t>> valid;
-    std::vector<SeamSamples> there;
-    {
-        CudaBackend backend;
-        for (const auto& s : surfaces) {
-            xyz.push_back(backend.upload(*s.xyz)); valid.push_back(backend.upload(*s.valid));
-            there.push_back({s.grid, xyz.back().data(), valid.back().data()});
-        }
+    for (const auto& s : surfaces) {
+        held_->xyz.push_back(backend.upload(*s.xyz)); held_->valid.push_back(backend.upload(*s.valid));
+        held_->there.push_back({s.grid, held_->xyz.back().data(), held_->valid.back().data()});
     }
+}
+StitchCuda::~StitchCuda() = default;
+
+std::vector<SeamOutcome> StitchCuda::fit(const std::vector<SeamStrip>& seams, const SeamOptions& options) const
+{
     // Several seams at a time, each from its own thread (its own stream).
     std::vector<SeamOutcome> out(seams.size());
     objects::parallelFor(seams.size(), 8, [&](size_t k) {
-        check(cudaSetDevice(device), "cudaSetDevice");
+        check(cudaSetDevice(device_), "cudaSetDevice");
         CudaBackend backend;
-        out[k] = fitSeam(backend, there[k], there[k + 1], seams[k], options);
+        out[k] = fitSeam(backend, held_->there[k], held_->there[k + 1], seams[k], options);
         check(cudaGetLastError(), "winding seam kernels");
     });
+    return out;
+}
+
+SeamGrid StitchCuda::flatten(std::vector<FlatSection> sections, const std::vector<std::vector<float>>& shift, const std::vector<std::vector<float>>& share,
+                             const std::vector<std::vector<float>>& meet, SeamGrid flat, const FlatOptions& options, std::vector<FlatStage>& stages,
+                             const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid) const
+{
+    check(cudaSetDevice(device_), "cudaSetDevice");
+    CudaBackend backend;
+    std::vector<Buffer<float>> seams;
+    for (size_t k = 0; k < sections.size(); ++k) {
+        sections[k].on = held_->there[k];
+        if (k >= shift.size()) continue;
+        seams.push_back(backend.upload(shift[k])); sections[k].shift.shift = seams.back().data();
+        seams.push_back(backend.upload(share[k])); sections[k].share = seams.back().data();
+        seams.push_back(backend.upload(meet[k])); sections[k].meet = seams.back().data();
+    }
+    const auto there = backend.upload(sections);
+    const SeamGrid out = flattenSections(backend, there.data(), sections, flat, options, stages, tell, xyz, valid);
+    check(cudaGetLastError(), "winding flatten kernels");
     return out;
 }
 

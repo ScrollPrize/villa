@@ -5,6 +5,8 @@
 #include "geometry/WindingSeamKernels.hpp"
 #include "geometry/WindingSurfaceFitKernels.hpp"
 
+#include <memory>
+
 namespace vc::geometry::winding_field {
 
 // Starts the CUDA runtime on `device`: the first call in a process takes most of a second.
@@ -21,13 +23,23 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
 // fitSurface (geometry/WindingSurfaceFitKernels.hpp) on `device`.
 SurfaceFitOutcome fitSurfaceCuda(const FieldNodes& field, const SurfaceFit& fit, std::vector<double>& xyz, int device);
 
-// flattenPlaces (geometry/WindingFlattenKernels.hpp) on `device`.
-std::vector<double> flattenPlacesCuda(FlattenGrid grid, const std::vector<double>& xyz, const std::vector<uint8_t>& valid, double unit, int steps, double rate,
-                                      FlattenOutcome& outcome, const std::function<void(const std::string&)>& tell, int device);
-
-// fitSeam (geometry/WindingSeamKernels.hpp) of every seam on `device`: seam k is of surfaces k and k + 1, which are
-// all put on the device first.
+// The surfaces of a stitch on `device`, there for its seams and its flattening.
 struct SeamSurface { SeamGrid grid; const std::vector<float>* xyz; const std::vector<uint8_t>* valid; };
-std::vector<SeamOutcome> fitSeamsCuda(const std::vector<SeamSurface>& surfaces, const std::vector<SeamStrip>& seams, const SeamOptions& options, int device);
+class StitchCuda {
+public:
+    StitchCuda(const std::vector<SeamSurface>& surfaces, int device);
+    ~StitchCuda();
+    // fitSeam (geometry/WindingSeamKernels.hpp) of every seam: seam k is of surfaces k and k + 1.
+    std::vector<SeamOutcome> fit(const std::vector<SeamStrip>& seams, const SeamOptions& options) const;
+    // flattenSections (geometry/WindingFlattenKernels.hpp): section k is surface k; `shift`, `share` and `meet`: seam
+    // k's (FlatSection's), put on the device here.
+    SeamGrid flatten(std::vector<FlatSection> sections, const std::vector<std::vector<float>>& shift, const std::vector<std::vector<float>>& share,
+                     const std::vector<std::vector<float>>& meet, SeamGrid flat, const FlatOptions& options, std::vector<FlatStage>& stages,
+                     const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid) const;
+private:
+    struct Held;
+    std::unique_ptr<Held> held_;
+    int device_;
+};
 
 }
