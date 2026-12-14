@@ -20,6 +20,7 @@ from vc3d_mcp.bridge_client import (
 from vc3d_mcp.tools.jobs import vc3d_wait_job
 from vc3d_mcp.tools.segmentation import (
     vc3d_grow_segment,
+    vc3d_grow_surface_from_seed,
     vc3d_run_trace,
     vc3d_save_segment,
 )
@@ -213,6 +214,18 @@ class WaitAndProgressTest(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.fake_server.stop()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    async def test_growpatch_optional_random_seed(self) -> None:
+        seed = {"x": 5144, "y": 5123, "z": 8632}
+        for value in (0, 4294967295, None):
+            await vc3d_grow_surface_from_seed(seed, rng_seed=value)
+            request = self.fake_server.received_requests[-1]
+            self.assertEqual(request["method"], "segmentation.grow_surface_from_seed")
+            self.assertEqual(request["params"]["seed"], seed)
+            if value is None:
+                self.assertNotIn("rngSeed", request["params"])
+            else:
+                self.assertEqual(request["params"]["rngSeed"], value)
 
     async def test_run_trace_no_wait_returns_job_id(self) -> None:
         result = await vc3d_run_trace("seg-1", wait=False)

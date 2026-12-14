@@ -143,10 +143,10 @@ class FakeAgentBridgeServer:
             )
         elif method == "state.get":
             await self._reply(writer, req_id, result={"vpkg": None, "volume": None})
-        elif method == "segmentation.grow":
+        elif method in ("segmentation.grow", "segmentation.grow_surface_from_seed"):
             job_id = "job-1"
-            self._job_kinds[job_id] = "segmentation.grow"
-            await self._reply(writer, req_id, result={"jobId": job_id, "kind": "segmentation.grow"})
+            self._job_kinds[job_id] = method
+            await self._reply(writer, req_id, result={"jobId": job_id, "kind": method})
             self._start_job(job_id)
         elif method == "segmentation.save":
             if self.save_idle:

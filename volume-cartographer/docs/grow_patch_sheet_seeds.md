@@ -4,6 +4,14 @@ In a VC3D volume viewer, Ctrl+right-click a point and choose **Create Segment
 (GrowPatch)**. The dialog opens in **GrowPatch (default)**, using the existing
 optimizer and normal-grid workflow. Its existing defaults are unchanged.
 
+To repeat a default GrowPatch run, enter the same **Random seed** (an integer
+from 0 to 4294967295) and use the same starting point, volume, normal grids,
+settings and build. Leave it empty for automatic seeding. The corresponding
+MCP argument is `rng_seed` on `vc3d_grow_surface_from_seed`. Both launch
+`vc_grow_seg_from_seed` with `--rng-seed` and one thread. The requested value
+is saved as `vc_gsfs_rng_seed` in the surface metadata. For a direct CLI
+replay, also set `thread_limit` to 1 in the parameters file.
+
 Select **Projection** or **Streamline** to create a patch using the same CT
 sheet-normal estimator and integration routines as Manual Grow. Select a raw
 CT volume for these modes; they do not require a normal-grid file.
