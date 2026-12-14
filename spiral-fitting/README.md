@@ -172,22 +172,24 @@ lattice with a single cell along an axis (a 100-slice window with `model_flow_bo
 has one coarse z cell), a fresh fit integrates the upsampled field. A new MPS fit therefore samples
 directly, as a CUDA fit does, where it used to integrate the upsampled field;
 `FIT_SPIRAL_DIRECT_LR=0` keeps the upsampled field. A checkpoint records the interpolant its fit
-integrated (`flow_field_interpolant`), and a resume, an in-session load, a model-stage rebuild and
-`flatten_spiral_checkpoint.py` keep it on any device: on a fused kernel where one takes the
-lattices, eagerly otherwise. A checkpoint written before that record keeps what it was fitted
-with: the upsampled field if it was written on MPS (it carries `torch_mps_rng_state`) or without
-CUDA, direct sampling if it came from a CUDA machine (a fit there that ran the upsampled field,
-with `FIT_SPIRAL_DEVICE=cpu`, `FIT_SPIRAL_DIRECT_LR=0`, `FIT_SPIRAL_TRITON=0` or no Triton, needs
-`FIT_SPIRAL_DIRECT_LR=0` to keep it). The interpolant changes only when asked, and the change is
-logged: `FIT_SPIRAL_DIRECT_LR=0` or `1` sets it for fresh fits and checkpoints alike, and a resume
-or model-stage rebuild that sets `model_flow_field_direct_lr` otherwise than its checkpoint (in
-`FIT_SPIRAL_CONFIG_OVERRIDES` for a headless resume) lets the configuration decide, as before
-checkpoints recorded it (logged as a warning). `FIT_SPIRAL_DIRECT_LR=1` is refused for a fresh
-fit on a device without a fused kernel; on lattices its kernel does not take (a single-cell axis)
-it integrates direct sampling eagerly, slower but the same interpolant the kernels sample. The
-model-state digest that checkpoints, previews and commits carry names the interpolant, so a
-surface is never matched to a preview or commit of the other one; a Cartesian surface written
-before has another digest, and its preview is flattened and committed again once.
+integrated (`flow_field_interpolant`), and a resume, an in-session load, a model-stage rebuild,
+`flatten_spiral_checkpoint.py`, `find_inconsistent_windings.py` and the winding-volume inference
+(`vesuvius/src/vesuvius/neural_tracing/winding_models/infer_winding_volume.py`) keep it on any
+device: on a fused kernel where one takes the lattices, eagerly otherwise. A checkpoint written
+before that record keeps what it was fitted with: the upsampled field if it was written on MPS (it
+carries `torch_mps_rng_state`) or without CUDA, direct sampling if it came from a CUDA machine (a
+fit there that ran the upsampled field, with `FIT_SPIRAL_DEVICE=cpu`, `FIT_SPIRAL_DIRECT_LR=0`,
+`FIT_SPIRAL_TRITON=0` or no Triton, needs `FIT_SPIRAL_DIRECT_LR=0` to keep it). The interpolant
+changes only when asked, and the change is logged: `FIT_SPIRAL_DIRECT_LR=0` or `1` sets it for
+fresh fits and checkpoints alike, and a resume or model-stage rebuild that sets
+`model_flow_field_direct_lr` otherwise than its checkpoint (in `FIT_SPIRAL_CONFIG_OVERRIDES` for a
+headless resume) lets the configuration decide, as before checkpoints recorded it (logged as a
+warning). `FIT_SPIRAL_DIRECT_LR=1` is refused for a fresh fit on a device without a fused kernel;
+on lattices its kernel does not take (a single-cell axis) it integrates direct sampling eagerly,
+slower but the same interpolant the kernels sample. The model-state digest that checkpoints,
+previews and commits carry names the interpolant, so a surface is never matched to a preview or
+commit of the other one; a Cartesian surface written before has another digest, and its preview is
+flattened and committed again once.
 
 MPS has no float64. Device tensors that are float64 on CUDA take their dtype
 from `devices.float_hi()`, which is float32 on MPS;
