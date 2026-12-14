@@ -116,10 +116,12 @@ TEST_CASE("vc_grow_seg_from_seed grows into and resumes from an object store")
         const auto meta = nlohmann::json::parse(object->meta);
         CHECK(meta.at("coordinates").at("volume_uuid") == "test-volume");
         CHECK(meta.at("provenance").at("tool") == "vc_grow_seg_from_seed");
+        CHECK(meta.at("vc_gsfs_rng_seed") == 1);
         CHECK(load_quad_from_store(vc::objects::LocalStoreReader(store, txn), uuid)->countValidPoints() > 4);
     }
     const auto stored = load_quad_from_store(vc::objects::LocalStoreReader(store, txn), grown);
     const auto files = load_quad_from_tifxyz(dir / "files");
+    CHECK(files->meta.at("vc_gsfs_rng_seed") == 1);
     REQUIRE(stored->rawPointsPtr()->size() == files->rawPointsPtr()->size());
     auto inFileFormat = stored->rawPointsPtr()->clone();
     for (auto& point : inFileFormat)

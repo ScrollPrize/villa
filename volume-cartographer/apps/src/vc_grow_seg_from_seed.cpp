@@ -684,6 +684,7 @@ static int run_main(int argc, char *argv[])
     meta_params["vc_gsfs_params"] = params;
     meta_params["vc_gsfs_mode"] = mode;
     meta_params["vc_gsfs_version"] = "dev";
+    if (rng_seed) meta_params["vc_gsfs_rng_seed"] = *rng_seed;
     add_target_context(meta_params, vol_path);
     if (mode == "expansion")
         meta_params["seed_overlap"] = count_overlap;
