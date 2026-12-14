@@ -517,11 +517,16 @@ void InkPreviewOverlayController::setOpacity(int opacity)
     if (_opacity == clamped) {
         return;
     }
+    const bool wasHidden = _opacity == 0;
     _opacity = clamped;
     if (_opacity > 0) {
         _opacityBeforeToggle = _opacity;
     }
     emit opacityChanged(_opacity);
+    // startRequest skips while the opacity is 0, so a view seen meanwhile is asked for now.
+    if (wasHidden && _opacity > 0 && _enabled) {
+        _settle->start();
+    }
     refreshAll();
 }
 

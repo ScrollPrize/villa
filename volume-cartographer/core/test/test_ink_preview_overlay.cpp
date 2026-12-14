@@ -561,6 +561,7 @@ TEST_CASE("no request when the preview is off, outside the segmentation view, or
     CHECK(preview.requestsStartedForTesting() == 0);
     preview.toggleVisibility();
     CHECK(preview.opacity() == 70);
+    CHECK(preview.settlePendingForTesting());
 }
 
 TEST_CASE("the key names the surface, its edits, the volume, the level and the layers")

@@ -22,6 +22,21 @@ VC3D does not include a server. Any server that implements ink preview api 1
 (see the protocol below) works: start it on the same computer, listening on
 127.0.0.1, with the model you want to see. VC3D treats every such server alike.
 
+VC3D was tested with the `preview_server` of the unmerged
+[villa PR #2524](https://github.com/ScrollPrize/villa/pull/2524), at commit
+`4dc7823657de2ecb8bd9ebd2bc63ed195790f61a` of
+`https://github.com/ChaseHendrick/villa`, serving the ink_9um checkpoint
+[`hybrid_3d2d-seed42/step-075000.pth`](https://huggingface.co/scrollprize/ink_9um/blob/main/hybrid_3d2d-seed42/step-075000.pth):
+
+```bash
+git clone https://github.com/ChaseHendrick/villa.git ink-preview-server
+cd ink-preview-server/vesuvius
+git checkout 4dc7823657de2ecb8bd9ebd2bc63ed195790f61a
+curl -LO https://huggingface.co/scrollprize/ink_9um/resolve/main/hybrid_3d2d-seed42/step-075000.pth
+uv run --extra models python -m vesuvius.ink_detection.inference.preview_server \
+  --checkpoint step-075000.pth --voxel-um 9.36 --device auto --port 8765
+```
+
 The dock starts with the address `http://127.0.0.1:8765`; enter the server's
 address there if it listens elsewhere. VC3D does not follow redirects: a `3xx`
 answer is reported as an error.
@@ -170,7 +185,7 @@ overlap the view, and caches each under the key, the variant and its position.
 
 ```bash
 ctest --test-dir build -R ink_preview --output-on-failure
-INK_PREVIEW_TEST_SERVER=http://127.0.0.1:8765 ctest --test-dir build -R ink_preview_server --output-on-failure
+INK_PREVIEW_TEST_SERVER=http://127.0.0.1:8765 ctest --test-dir build -R 'ink_preview_.*_server' --output-on-failure
 ```
 
 `test_ink_preview_client` checks the client against an in-test server: health,
