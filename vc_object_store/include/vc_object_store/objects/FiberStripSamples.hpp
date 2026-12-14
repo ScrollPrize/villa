@@ -67,7 +67,6 @@ StripRows stripRows(const std::string& runUuid, double cellSize, std::span<const
 int64_t stripCellKey(const std::array<double, 3>& point, double cellSize);
 std::array<int64_t, 3> stripCellIndices(int64_t key);
 
-struct StripStretch;  // one stored stretch of samples (FiberStripSamples.cpp)
 class StripSampleReader {
 public:
     StripSampleReader(const ObjectCollection&, const CollectionTxn&, const std::string& runUuid);
@@ -85,19 +84,21 @@ public:
     // The whole run in one scan, held in its stored form; samples() then decodes from memory.
     void preload();
     // The samples in every cell within `radius` of one of `points` (a cell-level
-    // superset of the region), as pieces in (ordinal, first) order.
-    [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius) const;
-    // The same on `workers` threads: the cell ranges are split between them, each scanning its share through its
-    // own read-only connection to `store` (the path this reader's collection was opened from).
+    // superset of the region), as pieces in (ordinal, first) order. With several workers, the cell ranges are read on
+    // that many connections of a second read-only open at this reader's position.
     [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius,
-                                                 const std::filesystem::path& store, size_t workers) const;
+                                                 std::size_t workers = 1) const;
+    // The whole run as region() reads it: every fiber whole, one piece each. With several workers, read by
+    // ranges of cells on that many connections of a second read-only open at this reader's position.
+    [[nodiscard]] std::vector<StripPiece> all(std::size_t workers = 1) const;
+    // all() splits the cells within this many voxels of the origin evenly; cells beyond are read too, unsplit.
+    static constexpr double kWholeExtent = 131072.;
     // Ordinals (ascending) of every fiber with a sample in those cells.
     [[nodiscard]] std::vector<uint32_t> fibersNear(std::span<const std::array<double, 3>> points, double radius) const;
     // After preload(): every occupied cell with the ordinals of the fibers in it.
     [[nodiscard]] const std::unordered_map<int64_t, std::vector<uint32_t>>& cells() const;
 
 private:
-    std::vector<StripPiece> pieces(std::vector<StripStretch> stretches) const;
     std::vector<std::pair<int64_t, int64_t>> cellRanges(std::span<const std::array<double, 3>> points, double radius) const;
     const ObjectCollection& store_;
     const CollectionTxn& txn_;

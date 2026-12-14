@@ -1,0 +1,887 @@
+// vc_winding_unwrap <config.json>: a whole scroll unwrapped to one flat spiral surface, section by section along the
+// spiral, from its winding map (vc_object_store geometry/WindingMap.hpp).
+//
+// The map's spiral (WindingMap::spiral: rows along the canonical height, columns along the spiral from its inside
+// out) is flattened once (evenWindingSurface without a field: its cells squares of the coarse step). Its columns are
+// laid out in sections that overlap, and each section is solved on its own with the band solve (geometry/WindingSlab.hpp,
+// solveWindingBand) from the coarse step down to `step`, started from the flattened spiral alone: the field through the
+// fibers of the windings around the section's own, the surface fitted to its level set 0. No section knows of another,
+// so they run in any order and in separate processes (`first`, `count`); vc_winding_stitch joins them in the overlaps.
+//
+// Fibers: the cache's points (FiberCachePoints.hpp; V points also without a lift), each weighted by its fiber's
+// contradiction of the map (windingMapFiberWeights). A point's winding relative to the section's sheet: its turn
+// (winding + map offset + phase) less the section's turn at its phase; H points within `windings` hold the field at
+// that value, V points bound it between their layer and the next (at the traced point and `v_clearance` of the way to
+// the lifted one), as vc_winding_surface's.
+//
+// Keys:
+//   map        winding map .npz (vc_winding_map levels/map_<cell>.npz)
+//   cache      fiber cache of the same solve, any density (vc_fiber_cache)
+//   out        output directory
+//   step       the finest surface step, voxels (16); the band's stages set the coarse step: step * 2^(stages - 1)
+//   z_range    optional [low, high]: canonical heights of the spiral (default the map's)
+//   crop       optional {center: [x, y, z], half_size}: only the sheet through the centre within the box (sets the
+//              turns and heights; over turn_range and z_range)
+//   turn_range optional [low, high]: the spiral's turns, counted from the centre (default the points' 0.01 % and 99.99 % quantiles of the
+//              trusted H points)
+//   sections   {turn: the most of a turn a section spans (0.75), width: its arc, voxels (unlimited), overlap: the arc a
+//              section shares with the one before it (2048, at most half of it), only (all): the layout's sections
+//              (layout.json) this run solves, in that order, less those its output has already, count (0: all): at most this many,
+//              windings (2.5), map_limit (0.5: sections only where the map's median error per turn is at most this,
+//              windings; the unwrap starts at the first such turn whose radius is beyond the first stage's band and a
+//              cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface}
+//   weights    {width (3), window (192)}: the fibers' weights (WindingMapOptions fiberWidth, fiberWindow)
+//   field      as vc_winding_surface's (WindingOptionsJson.hpp), and v_clearance (0.1), v_weight (1), v_offset_weight (1)
+//   band       as vc_winding_surface's (stages, levels, cells, pull, ...)
+//   device     CUDA device of the field solves and fits (-1: CPU), workers (32)
+//   verbose    true: the field solves' progress
+//   slice      {centre, half, step, box_step}: each stage's field on the three axis planes through `centre`, its V bounds in
+//              that box and, with `box_step`, the field on the whole box (see the fitted hook)
+//   stop_cell  the section stops after the stage of this field cell and keeps that stage's fit (for looking at a stage)
+//   obj        true: obj/section_<k>/ spiral.obj (the section's start from the spiral, placed points), start.obj (filled),
+//              stage_<cell>_start.obj and stage_<cell>.obj (each stage's surface before and after its fit, points in the
+//              field, coloured by the distance from the level set: blue on it, red half a step and more off), fibers_h_sheet / fibers_h_other / fibers_v.obj
+//   render     optional {volume (CT OME-Zarr), cache_dir, level (default: nearest the pixel size), widest (65000)}:
+//              surface.jpg, the CT at the surface's points, one pixel per point (every n-th to stay within `widest`)
+//   debug      true: section_<k>_start.txt (x y z valid per start point) and section_<k>_samples.txt (x y z value per H sample)
+// Output: flat/ (tifxyz, the flattened spiral at the coarse step), layout.json (every section's columns and turns),
+// sections/<k>/ (surface/: tifxyz of the section alone at `step`, section.json: its columns, rows, turns, finest stage,
+// failure, stages and timings), surface.jpg (render): the CT at its points), surface/ (tifxyz, this run's sections on one surface where they are
+// consecutive, a later one over an earlier in the overlap), report.json.
+#include "WindingOptionsJson.hpp"
+
+#include <vc_object_store/ParallelFor.hpp>
+#include <vc_object_store/geometry/FiberCache.hpp>
+#include <vc_object_store/geometry/FiberCachePoints.hpp>
+#include <vc_object_store/geometry/WindingMap.hpp>
+#include <vc_object_store/objects/UmbilicusFile.hpp>
+#include "WindingObj.hpp"
+#include "WindingSurfaceIo.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <unordered_map>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
+namespace {
+
+using Json = nlohmann::json;
+using vc::geometry::Point;
+using vc::geometry::WindingSurface;
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
+
+bool finite(const Point& p) { return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]); }
+
+int run(const Json& cfg)
+{
+    const auto started = Clock::now();
+    const auto tell = [&](const std::string& what) { std::cerr << "[" << int64_t(seconds(started)) << " s] " << what << std::endl; };
+    const std::filesystem::path out = cfg.at("out").get<std::string>();
+    std::filesystem::create_directories(out);
+    const std::size_t workers = cfg.value("workers", std::size_t{32});
+    const int device = cfg.value("device", -1);
+    const double step = cfg.value("step", 16.);
+    const Json fieldCfg = cfg.value("field", Json::object()), bandCfg = cfg.value("band", Json::object()), sectionCfg = cfg.value("sections", Json::object());
+    auto fieldOptions = windingFieldOptions(fieldCfg, workers);
+    fieldOptions.cell = step;
+    fieldOptions.device = device;
+    if (cfg.value("verbose", false)) fieldOptions.progress = [&](const std::string& what) { std::cerr << "[" << int64_t(seconds(started)) << " s] " << what << std::endl; };
+    const auto band = windingBandOptions(bandCfg);
+    const int64_t factor = int64_t(1) << (band.stages - 1);
+    const double coarseStep = step * double(factor);
+    if (device >= 0) vc::geometry::startWindingFieldDevice(device);
+
+    const auto map = vc::geometry::WindingMap::read(cfg.at("map").get<std::string>());
+    const auto host = vc::geometry::readFiberCache(cfg.at("cache").get<std::string>(), workers);
+    const auto seam = vc::objects::fiberCacheSeam(host.info);
+    const double interval = host.info.interval;
+    const Point everywhere{1e300, 1e300, 1e300};
+    // With a crop: the sheet through the box's centre, where it is in the box.
+    std::array<double, 2> cropTurns{}, cropHeights{};
+    // The part of the cache that is read: with a crop its sheet and as far around it as its sections take samples from
+    // (the fibers' weights and the map's error by turn are then of those points alone).
+    Point readLow{-1e300, -1e300, -1e300}, readHigh = everywhere;
+    if (cfg.contains("crop")) {
+        // Its heights, and the turns around the centre's
+        // over which the spiral (at the centre's height, in steps of 1/1000 turn) stays in the box's x and y.
+        const Point centre = cfg.at("crop").at("center").get<Point>();
+        const double size = cfg.at("crop").at("half_size").get<double>();
+        Point q;
+        if (!map.canonical(centre, q)) throw std::runtime_error("the crop's centre is not in the map");
+        const double turn = map.coil(q);
+        std::vector<double> probe;
+        for (int k = -500; k <= 500; ++k) probe.push_back(turn + k / 1000.);
+        const auto ring = map.spiral(probe, {centre[2]}, workers);
+        const auto inside = [&](std::size_t k) {
+            const auto& p = ring.vertices[k];
+            return finite(p) && std::abs(p[0] - centre[0]) <= size && std::abs(p[1] - centre[1]) <= size;
+        };
+        // The map's turn of a point and the spiral's do not share their phase's origin: anchored at the probe nearest the
+        // centre (in x and y).
+        std::size_t nearest = 0;
+        double best = HUGE_VAL;
+        for (std::size_t k = 0; k < probe.size(); ++k) {
+            const auto& p = ring.vertices[k];
+            if (!finite(p)) continue;
+            const double d = std::hypot(p[0] - centre[0], p[1] - centre[1]);
+            if (d < best) { best = d; nearest = k; }
+        }
+        if (!inside(nearest)) throw std::runtime_error("the spiral of the crop's centre's turn does not pass through its box");
+        std::size_t a = nearest, b = nearest;
+        while (a > 0 && inside(a - 1)) --a;
+        while (b + 1 < probe.size() && inside(b + 1)) ++b;
+        cropTurns = {ring.coils[a], ring.coils[b]};
+        cropHeights = {centre[2] - size, centre[2] + size};
+        // The sheet in the volume (the map is not isometric: not the box), and around it the sections' margin and the windings they take samples of.
+        const double across = sectionCfg.value("margin", 300.) + (sectionCfg.value("windings", 2.5) + 3) * map.pitch;
+        const auto sheet = map.spiral(std::vector<double>(probe.begin() + std::ptrdiff_t(a), probe.begin() + std::ptrdiff_t(b) + 1), {cropHeights[0], centre[2], cropHeights[1]}, workers);
+        readLow = everywhere; readHigh = {-1e300, -1e300, -1e300};
+        for (const auto& p : sheet.vertices) if (finite(p)) for (std::size_t axis = 0; axis < 3; ++axis) {
+            readLow[axis] = std::min(readLow[axis], p[axis] - across); readHigh[axis] = std::max(readHigh[axis], p[axis] + across);
+        }
+        tell("crop: turn " + std::to_string(ring.coils[nearest]) + " nearest the centre (" + std::to_string(best) + " voxels off), turns " + std::to_string(cropTurns[0]) + " to " + std::to_string(cropTurns[1]) + ", z " +
+             std::to_string(cropHeights[0]) + " to " + std::to_string(cropHeights[1]));
+    }
+    auto points = vc::geometry::fiberCachePoints(host.view(), seam, readLow, readHigh, true, workers);
+    // With a turn range or a crop: only the points that can be samples of its sections (their fibers' weights then from
+    // those alone).
+    if (cfg.contains("turn_range") || cfg.contains("crop")) {
+        const bool crop = cfg.contains("crop");
+        const double from = (crop ? cropTurns[0] : cfg.at("turn_range").at(0).get<double>()) - sectionCfg.value("windings", 2.5) - 3;
+        const double to = (crop ? cropTurns[1] : cfg.at("turn_range").at(1).get<double>()) + sectionCfg.value("windings", 2.5) + 3;
+        std::vector<std::size_t> kept;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const double c = points.winding[i] + double(map.offset) + points.phase[i];
+            if (c >= from && c <= to) kept.push_back(i);
+        }
+        points = points.select(kept);
+    }
+    const std::size_t count = points.size();
+    tell("cache loaded: " + std::to_string(count) + " points");
+    Json report{{"map", cfg.at("map")}, {"cache", cfg.at("cache")}, {"interval", interval}, {"step", step}, {"coarse_step", coarseStep}};
+
+    // The fibers' weights against the map, from the points as the map takes them (H and lifted V); a V point without
+    // a lift has its fiber's.
+    std::vector<double> weight(count, 1.);
+    {
+        std::vector<std::size_t> lifted;
+        for (std::size_t i = 0; i < count; ++i) if (points.lifted[i]) lifted.push_back(i);
+        std::vector<double> xyz(3 * lifted.size()), winding(lifted.size()), phase(lifted.size());
+        std::vector<int64_t> fiber(lifted.size());
+        for (std::size_t k = 0; k < lifted.size(); ++k) {
+            const auto i = lifted[k];
+            std::copy(points.xyz.begin() + std::ptrdiff_t(3 * i), points.xyz.begin() + std::ptrdiff_t(3 * i + 3), xyz.begin() + std::ptrdiff_t(3 * k));
+            winding[k] = points.winding[i]; phase[k] = points.phase[i]; fiber[k] = points.fiber[i];
+        }
+        vc::geometry::WindingMapOptions o;
+        const Json w = cfg.value("weights", Json::object());
+        o.fiberWidth = w.value("width", o.fiberWidth); o.fiberWindow = w.value("window", o.fiberWindow); o.workers = workers;
+        Json weighed;
+        const auto liftedWeight = vc::geometry::windingMapFiberWeights(map, xyz, winding, phase, fiber, o, &weighed);
+        std::unordered_map<int64_t, double> ofFiber;
+        for (std::size_t k = 0; k < lifted.size(); ++k) { weight[lifted[k]] = liftedWeight[k]; ofFiber[fiber[k]] = liftedWeight[k]; }
+        for (std::size_t i = 0; i < count; ++i)
+            if (!points.lifted[i]) if (const auto f = ofFiber.find(points.fiber[i]); f != ofFiber.end()) weight[i] = f->second;
+        report["fiber_weights"] = weighed;
+        tell("fiber weights: " + weighed.dump());
+    }
+
+    // Each point's turn (winding + offset + phase), and the points by turn: in bins of 1/64 turn (a counting sort).
+    std::vector<double> coil(count);
+    double coilMin = HUGE_VAL, coilMax = -HUGE_VAL;
+    for (std::size_t i = 0; i < count; ++i) {
+        coil[i] = points.winding[i] + double(map.offset) + points.phase[i];
+        coilMin = std::min(coilMin, coil[i]); coilMax = std::max(coilMax, coil[i]);
+    }
+    constexpr double perCoil = 64;
+    const auto binOf = [&](double c) { return std::size_t(std::clamp(std::floor((c - coilMin) * perCoil), 0., (coilMax - coilMin) * perCoil)); };
+    std::vector<std::size_t> binStart(binOf(coilMax) + 2, 0), byCoil(count);
+    for (std::size_t i = 0; i < count; ++i) ++binStart[binOf(coil[i]) + 1];
+    for (std::size_t b = 1; b < binStart.size(); ++b) binStart[b] += binStart[b - 1];
+    {
+        auto next = binStart;
+        for (std::size_t i = 0; i < count; ++i) byCoil[next[binOf(coil[i])]++] = i;
+    }
+    // The points whose turn may be in [low, high]: those of the bins over it.
+    const auto coilRange = [&](double low, double high) {
+        const std::size_t a = low <= coilMin ? 0 : binOf(low), b = high >= coilMax ? binStart.size() - 1 : binOf(high) + 1;
+        return std::pair{binStart[a], binStart[b]};
+    };
+
+    // How well the map's spiral represents the fibers, per turn: of every 64th trusted H point (weight >= 1/2) the map's
+    // turn at it less the point's own; per whole turn the median |difference| (windings). A section is solved only
+    // where it is at most `map_limit` over all its turns (elsewhere the spiral is no start for it).
+    const double mapLimit = sectionCfg.value("map_limit", .5);
+    std::vector<double> mapError;  // per whole turn from 0: the median |difference|, NaN without points
+    {
+        std::vector<std::size_t> sampled;
+        for (std::size_t i = 0; i < count; i += 64) if (!points.vertical[i] && weight[i] >= .5) sampled.push_back(i);
+        std::vector<double> difference(sampled.size(), NAN);
+        vc::objects::parallelFor(sampled.size(), workers, [&](std::size_t k) {
+            Point q;
+            const auto i = sampled[k];
+            if (map.canonical(points.at(i), q) && !map.hollow(points.at(i), q)) difference[k] = std::abs(map.coil(q) - coil[i]);
+        });
+        std::vector<std::vector<double>> byTurn(std::size_t(std::max(0., std::ceil(coilMax))) + 1);
+        for (std::size_t k = 0; k < sampled.size(); ++k)
+            if (!std::isnan(difference[k]) && coil[sampled[k]] >= 0) byTurn[std::size_t(coil[sampled[k]])].push_back(difference[k]);
+        mapError.assign(byTurn.size(), NAN);
+        Json table = Json::array();
+        std::string line = "map error by turn (turn: median |map - fiber| windings, % within 1/2, points):";
+        for (std::size_t t = 0; t < byTurn.size(); ++t) {
+            auto& d = byTurn[t];
+            if (d.size() < 20) continue;
+            std::sort(d.begin(), d.end());
+            mapError[t] = d[d.size() / 2];
+            const double within = double(std::lower_bound(d.begin(), d.end(), .5) - d.begin()) / double(d.size());
+            table.push_back({{"turn", t}, {"median", mapError[t]}, {"within_half", within}, {"points", d.size()}});
+            char cell[64];
+            std::snprintf(cell, sizeof cell, " %zu: %.2f %.0f%% %zu;", t, mapError[t], 100 * within, d.size());
+            line += cell;
+        }
+        report["map_error_by_turn"] = table;
+        tell(line);
+    }
+    const auto mapFits = [&](double low, double high) {
+        for (auto t = int64_t(std::floor(low)); t <= int64_t(std::floor(high)); ++t)
+            if (t < 0 || t >= int64_t(mapError.size()) || !(mapError[std::size_t(t)] <= mapLimit)) return false;
+        return true;
+    };
+    // The innermost turns are left out: the unwrap starts at the first turn whose first stage's band (and a cell) stays
+    // off the centre and at which the map fits (later turns the map does not fit are skipped section by section).
+    double firstTurn = (std::max(band.cells * coarseStep, band.firstBand) + coarseStep) / map.pitch;
+    while (firstTurn < double(mapError.size()) && !mapFits(firstTurn, firstTurn)) firstTurn = std::floor(firstTurn) + 1;
+    if (firstTurn >= double(mapError.size())) throw std::runtime_error("the map fits no turn");
+    report["first_turn"] = firstTurn;
+    tell("first turn " + std::to_string(firstTurn));
+
+    // The spiral, from the inside out, and flattened.
+    double coilLow, coilHigh;
+    const auto [lowest, highest] = std::minmax_element(map.values[2].begin(), map.values[2].end());
+    double heightLow = cfg.contains("z_range") ? cfg.at("z_range").at(0).get<double>() : *lowest;
+    double heightHigh = cfg.contains("z_range") ? cfg.at("z_range").at(1).get<double>() : *highest;
+    if (cfg.contains("crop")) { coilLow = cropTurns[0]; coilHigh = cropTurns[1]; heightLow = cropHeights[0]; heightHigh = cropHeights[1]; }
+    else if (cfg.contains("turn_range")) { coilLow = cfg.at("turn_range").at(0).get<double>(); coilHigh = cfg.at("turn_range").at(1).get<double>(); }
+    else {
+        std::vector<double> trusted;
+        for (std::size_t i = 0; i < count; ++i) if (!points.vertical[i] && weight[i] >= .5) trusted.push_back(coil[i]);
+        std::sort(trusted.begin(), trusted.end());
+        coilLow = std::floor(trusted[trusted.size() / 10000]); coilHigh = std::ceil(trusted[trusted.size() - 1 - trusted.size() / 10000]);
+    }
+    coilLow = std::max(coilLow, firstTurn);
+    if (!(coilHigh > coilLow)) throw std::runtime_error("the turns lie inside the first turn " + std::to_string(firstTurn));
+    // The spiral's rows and columns, so that they lie about the coarse step apart in the volume (the map is not
+    // isometric): a probe spiral at the coarse step in canonical space gives the volume's spacing of its columns (the
+    // median over its rows) and of its rows (over its columns); the grid takes their cumulative lengths. Odd counts of
+    // rows and columns (the band's surfaces are refined about their middle).
+    std::vector<double> probeCoils{coilLow}, probeHeights;
+    for (double arc = map.spiralArc(coilLow) + coarseStep; probeCoils.back() < coilHigh; arc += coarseStep) probeCoils.push_back(map.spiralCoil(arc));
+    for (double z = heightLow; z < heightHigh + coarseStep; z += coarseStep) probeHeights.push_back(z);
+    const auto probe = map.spiral(probeCoils, probeHeights, workers);
+    const auto distance = [](const Point& a, const Point& b) { return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])); };
+    // The cumulative volume length over the probe's gaps along one axis, the median gap where none is measured;
+    // then the canonical places at every coarse step of it, an odd count.
+    const auto resample = [&](const std::vector<double>& canonical, bool alongColumns) {
+        const std::size_t gaps = canonical.size() - 1, across = std::size_t(alongColumns ? probe.rows : probe.columns);
+        std::vector<double> gap(gaps, NAN), measured;
+        for (std::size_t g = 0; g < gaps; ++g) {
+            std::vector<double> d;
+            for (std::size_t k = 0; k < across; ++k) {
+                const auto a = alongColumns ? k * std::size_t(probe.columns) + g : g * std::size_t(probe.columns) + k;
+                const auto b = alongColumns ? a + 1 : a + std::size_t(probe.columns);
+                if (finite(probe.vertices[a]) && finite(probe.vertices[b])) d.push_back(distance(probe.vertices[a], probe.vertices[b]));
+            }
+            if (d.empty()) continue;
+            std::nth_element(d.begin(), d.begin() + std::ptrdiff_t(d.size() / 2), d.end());
+            gap[g] = d[d.size() / 2]; measured.push_back(gap[g]);
+        }
+        if (measured.empty()) throw std::runtime_error("the map has no spiral points over the range asked for");
+        std::nth_element(measured.begin(), measured.begin() + std::ptrdiff_t(measured.size() / 2), measured.end());
+        std::vector<double> length{0.};
+        for (std::size_t g = 0; g < gaps; ++g) length.push_back(length.back() + (std::isnan(gap[g]) ? measured[measured.size() / 2] : gap[g]));
+        const std::size_t count = (std::size_t(std::ceil(length.back() / coarseStep)) + 1) | 1;
+        std::vector<double> out(count);
+        for (std::size_t k = 0; k < count; ++k) {
+            const double want = double(k) * coarseStep;
+            const std::size_t g = std::min<std::size_t>(gaps - 1, std::size_t(std::upper_bound(length.begin(), length.end(), want) - length.begin()) - 1);
+            const double f = (want - length[g]) / (length[g + 1] - length[g]);
+            // Beyond the probe: on at the last gap's rate.
+            out[k] = canonical[g] + f * (canonical[g + 1] - canonical[g]);
+        }
+        return out;
+    };
+    const auto coilsWanted = resample(probeCoils, true), heights = resample(probeHeights, false);
+    auto grid = map.spiral(coilsWanted, heights, workers);
+    const std::vector<double> coils = grid.coils;
+    WindingSurface spiral;
+    spiral.rows = grid.rows; spiral.columns = grid.columns;
+    spiral.xyz.resize(std::size_t(3 * grid.rows * grid.columns)); spiral.valid.resize(std::size_t(grid.rows * grid.columns));
+    for (std::size_t i = 0; i < grid.vertices.size(); ++i) {
+        std::copy(grid.vertices[i].begin(), grid.vertices[i].end(), spiral.xyz.begin() + std::ptrdiff_t(3 * i));
+        spiral.valid[i] = finite(grid.vertices[i]);
+    }
+    // Its grid normals (columns x rows) toward rising windings: away from the umbilicus; else the rows run downward.
+    {
+        int64_t outward = 0, inward = 0;
+        for (int64_t r = 0; r + 1 < spiral.rows; r += std::max<int64_t>(1, spiral.rows / 16))
+            for (int64_t c = 0; c + 1 < spiral.columns; c += std::max<int64_t>(1, spiral.columns / 64)) {
+                const auto i = std::size_t(r * spiral.columns + c);
+                if (!spiral.valid[i] || !spiral.valid[i + 1] || !spiral.valid[i + std::size_t(spiral.columns)]) continue;
+                const auto p = pointOf(spiral.xyz, i), a = pointOf(spiral.xyz, i + 1), b = pointOf(spiral.xyz, i + std::size_t(spiral.columns));
+                const double u[3] = {a[0] - p[0], a[1] - p[1], a[2] - p[2]}, v[3] = {b[0] - p[0], b[1] - p[1], b[2] - p[2]};
+                const double n[2] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2]};
+                const auto radial = seam.relative(p);
+                ++(n[0] * radial[0] + n[1] * radial[1] > 0 ? outward : inward);
+            }
+        report["spiral_rows_downward"] = inward > outward;
+        if (inward > outward) {
+            for (int64_t r = 0; r < spiral.rows / 2; ++r)
+                for (int64_t c = 0; c < spiral.columns; ++c) {
+                    const auto i = std::size_t(r * spiral.columns + c), j = std::size_t((spiral.rows - 1 - r) * spiral.columns + c);
+                    for (int a = 0; a < 3; ++a) std::swap(spiral.xyz[3 * i + a], spiral.xyz[3 * j + a]);
+                    std::swap(spiral.valid[i], spiral.valid[j]);
+                }
+        }
+    }
+    report["spiral"] = {{"turns", {coilLow, coilHigh}}, {"rows", spiral.rows}, {"columns", spiral.columns},
+                        {"valid", double(std::count(spiral.valid.begin(), spiral.valid.end(), 1)) / double(spiral.valid.size())}};
+    tell("spiral: turns " + std::to_string(coilLow) + " to " + std::to_string(coilHigh) + ", " + std::to_string(spiral.rows) + " x " +
+         std::to_string(spiral.columns) + " points at " + std::to_string(coarseStep) + " voxels, " +
+         std::to_string(100. * report["spiral"]["valid"].get<double>()) + " % placed");
+    auto flat = vc::geometry::evenWindingSurface(spiral, coarseStep, workers);
+    // Placed where the map has the point and it is not in the hollow core.
+    vc::objects::parallelFor(flat.valid.size(), workers, [&](std::size_t i) {
+        Point q;
+        const auto p = pointOf(flat.xyz, i);
+        flat.valid[i] = map.canonical(p, q) && !map.hollow(p, q);
+    });
+    writeSurface(out / "flat", flat, coarseStep);
+    report["flat"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"valid", double(std::count(flat.valid.begin(), flat.valid.end(), 1)) / double(flat.valid.size())}};
+    tell("flattened: edges p1/median/p99/max " + report["flat"]["edges_p1_median_p99_max"].dump() + " voxels");
+
+    const int64_t allColumns = (flat.columns - 1) * factor + 1;  // of the unwrapped spiral at the finest step
+    const double width = sectionCfg.value("width", 1e12), maxTurn = sectionCfg.value("turn", .75), overlap = sectionCfg.value("overlap", 2048.);
+    const double windings = sectionCfg.value("windings", 2.5), margin = sectionCfg.value("margin", 300.);
+    const int64_t most = sectionCfg.value("count", int64_t{0});
+    const double vClearance = fieldCfg.value("v_clearance", .1), vWeight = fieldCfg.value("v_weight", 1.), vOffsetWeight = fieldCfg.value("v_offset_weight", 1.);
+    // A fine column's turn (between the coarse columns').
+    const auto coilAt = [&](int64_t f) {
+        const int64_t c = std::min<int64_t>(f / factor, int64_t(coils.size()) - 2);
+        return coils[std::size_t(c)] + (coils[std::size_t(c + 1)] - coils[std::size_t(c)]) * double(f - c * factor) / double(factor);
+    };
+    const auto turnArc = [&](double at) { return 6.283185307179586 * map.pitch * at; };
+    // The sections' columns: each of `width` (an even count of coarse cells, so odd columns) and of at most `turn` of a
+    // turn, the next one back over the last `overlap` of it (at most half of it).
+    const int64_t pair = 2 * factor;
+    std::vector<std::array<int64_t, 2>> layout;
+    for (int64_t from = 0;;) {
+        int64_t to = std::min(allColumns - 1, from + (int64_t(std::ceil(width / step)) + pair - 1) / pair * pair);
+        while (to - from > 2 * pair && coilAt(to) - coilAt(from) > maxTurn) to -= pair;
+        layout.push_back({from, to});
+        if (to == allColumns - 1) break;
+        from = to - std::max<int64_t>(pair, std::min(int64_t(std::ceil(overlap / step)) / pair * pair, (to - from) / 2 / pair * pair));
+    }
+    // This run's sections: those of `only` in its order (all), without the ones its output folder has already, the first `count`.
+    std::vector<int64_t> wanted;
+    {
+        std::vector<int64_t> asked;
+        if (sectionCfg.contains("only")) asked = sectionCfg.at("only").get<std::vector<int64_t>>();
+        else for (int64_t k = 0; k < int64_t(layout.size()); ++k) asked.push_back(k);
+        for (const int64_t k : asked) {
+            if (k < 0 || k >= int64_t(layout.size())) throw std::runtime_error("no section " + std::to_string(k) + ": there are " + std::to_string(layout.size()));
+            if (std::filesystem::exists(out / "sections" / std::to_string(k) / "section.json")) continue;
+            if (!most || int64_t(wanted.size()) < most) wanted.push_back(k);
+        }
+    }
+    {
+        Json all = Json::array();
+        for (std::size_t k = 0; k < layout.size(); ++k) all.push_back({{"section", k}, {"columns", layout[k]}, {"turns", {coilAt(layout[k][0]), coilAt(layout[k][1])}}});
+        report["layout"] = all;
+        std::ofstream(out / "layout.json") << Json{{"step", step}, {"rows", (flat.rows - 1) * factor + 1}, {"columns", allColumns}, {"sections", all}}.dump(1);
+    }
+    // Consecutive sections also on one surface: its columns from the first's to the last's.
+    const bool together = !wanted.empty() && wanted.back() - wanted.front() + 1 == int64_t(wanted.size());
+    const int64_t windowFrom = together ? layout[std::size_t(wanted.front())][0] : 0;
+    WindingSurface fine;
+    fine.rows = (flat.rows - 1) * factor + 1; fine.columns = together ? layout[std::size_t(wanted.back())][1] - windowFrom + 1 : 0;
+    fine.xyz.assign(std::size_t(3 * fine.rows * fine.columns), NAN); fine.valid.assign(std::size_t(fine.rows * fine.columns), 0);
+    tell("unwrapped surface: " + std::to_string(fine.rows) + " x " + std::to_string(allColumns) + " points in " + std::to_string(layout.size()) + " sections, " +
+         std::to_string(wanted.size()) + " of them in this run");
+    Json sections = Json::array();
+    for (const int64_t section : wanted) {
+        const auto sectionStarted = Clock::now();
+        const int64_t from = layout[std::size_t(section)][0], to = layout[std::size_t(section)][1];
+        const int64_t columns = (to - from) / factor + 1;
+        // Its start at the coarse step: the flattened spiral.
+        const auto startAt = [&](int64_t r, int64_t j, bool& valid) {
+            const auto flatAt = std::size_t(r * flat.columns + (from + j * factor) / factor);
+            valid = flat.valid[flatAt];
+            return flat.xyz.data() + 3 * flatAt;
+        };
+        // Over the rows (coarse) of which at least half is placed, and two more on either side, an even count of cells:
+        // beyond them the start would be all continued from its edge, and folded where those continuations meet. Of
+        // those rows the run (gaps of at most two rows) with the most placed points: a strip cut off from it (the
+        // scroll's ends) would be joined to it across the gap by extrapolation, which grows without bound.
+        int64_t rowFrom = flat.rows, rowTo = -1;
+        {
+            int64_t runFrom = -1, runTo = -1, runPlaced = 0, bestPlaced = 0;
+            for (int64_t r = 0; r <= flat.rows; ++r) {
+                int64_t placed = 0;
+                if (r < flat.rows) for (int64_t j = 0; j < columns; ++j) { bool v; startAt(r, j, v); placed += v; }
+                const bool half = r < flat.rows && 2 * placed >= columns;
+                if (half && runFrom >= 0 && r - runTo <= 3) { runTo = r; runPlaced += placed; continue; }
+                if (runFrom >= 0 && runPlaced > bestPlaced) { bestPlaced = runPlaced; rowFrom = runFrom; rowTo = runTo; }
+                if (half) { runFrom = runTo = r; runPlaced = placed; } else if (runFrom >= 0 && r - runTo > 3) runFrom = -1;
+            }
+        }
+        if (rowTo < 0) {
+            tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " have no row with half its start placed: left unplaced");
+            sections.push_back({{"section", section}, {"columns", {from, to}}, {"skipped", true}});
+            continue;
+        }
+        rowFrom = std::max<int64_t>(0, rowFrom - 2); rowTo = std::min(flat.rows - 1, rowTo + 2);
+        if ((rowTo - rowFrom) % 2) { if (rowTo + 1 < flat.rows) ++rowTo; else if (rowFrom > 0) --rowFrom; }
+        if (rowTo - rowFrom < 2) throw std::runtime_error("a section has fewer than three rows");
+        const int64_t fineRowFrom = rowFrom * factor;
+        WindingSurface start;
+        start.rows = rowTo - rowFrom + 1; start.columns = columns;
+        start.xyz.resize(std::size_t(3 * start.rows * columns)); start.valid.resize(std::size_t(start.rows * columns));
+        for (int64_t r = 0; r < start.rows; ++r) for (int64_t j = 0; j < columns; ++j) {
+            const auto i = std::size_t(r * columns + j);
+            bool v;
+            const double* p = startAt(rowFrom + r, j, v);
+            std::copy(p, p + 3, start.xyz.begin() + std::ptrdiff_t(3 * i));
+            start.valid[i] = v;
+        }
+        const int64_t coarseRows = start.rows;
+        // The samples: the points of the windings around the section's sheet, at the phases it spans.
+        // Over the phases of its start surface, not of its columns' turns alone: the columns are evened in arc length,
+        // (and the solved part has moved along the sheet), so a column's phase varies with the row, by more than the
+        // margin where the radius does. With the columns' turns alone, rows ran out of samples before the section's end.
+        double low = coilAt(from), high = coilAt(to);
+        {
+            const double middle = .5 * (low + high), middlePhase = middle - std::floor(middle);
+            double least = low - middle, most = high - middle;
+            for (std::size_t i = 0; i < start.valid.size(); ++i) {
+                Point q;
+                if (!start.valid[i] || !map.canonical(pointOf(start.xyz, i), q)) continue;
+                double d = map.phase(q) - middlePhase;
+                d -= std::round(d);
+                least = std::min(least, d); most = std::max(most, d);
+            }
+            low = middle + least; high = middle + most;
+        }
+        const double centre = .5 * (low + high), half = .5 * (high - low) + margin / turnArc(centre);
+        if (!mapFits(low, high)) {
+            tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " (turns " + std::to_string(low) + "-" +
+                 std::to_string(high) + "): the map is off by more than " + std::to_string(mapLimit) + " windings there: left unplaced");
+            sections.push_back({{"section", section}, {"columns", {from, to}}, {"turns", {low, high}}, {"skipped", "map"}});
+            continue;
+        }
+        const auto [first, last] = coilRange(low - windings - 2., high + windings + 2.);
+        // Over the heights of its start surface.
+        double zLow = HUGE_VAL, zHigh = -HUGE_VAL;
+        for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) { zLow = std::min(zLow, start.xyz[3 * i + 2]); zHigh = std::max(zHigh, start.xyz[3 * i + 2]); }
+        // The parts of the points in turn, each part's picks put after one another in order (the cache has millions
+        // of points in a section's turns).
+        struct Picked {
+            std::vector<double> xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight, boundFiber;
+            std::vector<std::size_t> hSource, vSource;
+            Point low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
+        };
+        const double centrePhase = centre - std::floor(centre);
+        const std::size_t grain = 65536;
+        std::vector<Picked> picked((std::size_t(last - first) + grain - 1) / grain);
+        vc::objects::parallelFor(picked.size(), workers, [&](std::size_t part) {
+            Picked& my = picked[part];
+            const auto widen = [&](const Point& p) { for (int a = 0; a < 3; ++a) { my.low[a] = std::min(my.low[a], p[a]); my.high[a] = std::max(my.high[a], p[a]); } };
+            for (auto k = first + part * grain; k < std::min<decltype(first)>(last, first + (part + 1) * grain); ++k) {
+                const auto i = byCoil[k];
+                double d = points.phase[i] - centrePhase;
+                d -= std::round(d);
+                if (std::abs(d) > half) continue;
+                const double label = std::round(coil[i] - (centre + d));
+                const Point at = points.at(i);
+                if (points.traced[i][2] < zLow - margin || points.traced[i][2] > zHigh + margin) continue;
+                const double w = interval * weight[i];
+                if (!points.vertical[i]) {
+                    if (std::abs(label) > windings) continue;
+                    my.xyz.insert(my.xyz.end(), at.begin(), at.end()); my.value.push_back(label); my.sampleWeight.push_back(w); my.hSource.push_back(i);
+                    widen(at);
+                    continue;
+                }
+                // A V point lies between its layer and the next.
+                if (std::abs(label + .5) > windings) continue;
+                const Point& traced = points.traced[i];
+                my.boundXyz.insert(my.boundXyz.end(), traced.begin(), traced.end()); my.boundLow.push_back(label); my.boundHigh.push_back(label + 1); my.boundWeight.push_back(vWeight * w); my.boundFiber.push_back(double(points.fiber[i]));
+                my.vSource.push_back(i);
+                widen(traced);
+                if (!points.lifted[i]) continue;
+                if (vClearance > 0) {
+                    const Point near{traced[0] + vClearance * (at[0] - traced[0]), traced[1] + vClearance * (at[1] - traced[1]), traced[2] + vClearance * (at[2] - traced[2])};
+                    my.boundXyz.insert(my.boundXyz.end(), near.begin(), near.end()); my.boundLow.push_back(label); my.boundHigh.push_back(label + 1); my.boundWeight.push_back(vWeight * w); my.boundFiber.push_back(double(points.fiber[i]));
+                } else if (vOffsetWeight > 0) {
+                    my.xyz.insert(my.xyz.end(), at.begin(), at.end()); my.value.push_back(label); my.sampleWeight.push_back(vOffsetWeight * w);
+                    widen(at);
+                }
+            }
+        });
+        std::vector<double> xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight;
+        std::vector<double> boundFiber;  // per V bound: its fiber
+        std::vector<std::size_t> hSource, vSource;  // the cache points of the H samples and of the traced V bounds (obj)
+        Point boxLow{1e300, 1e300, 1e300}, boxHigh{-1e300, -1e300, -1e300};
+        for (const Picked& my : picked) {
+            const auto add = [](auto& to, const auto& from) { to.insert(to.end(), from.begin(), from.end()); };
+            add(xyz, my.xyz); add(value, my.value); add(sampleWeight, my.sampleWeight); add(boundXyz, my.boundXyz); add(boundLow, my.boundLow); add(boundHigh, my.boundHigh);
+            add(boundWeight, my.boundWeight); add(boundFiber, my.boundFiber); add(hSource, my.hSource); add(vSource, my.vSource);
+            for (int a = 0; a < 3; ++a) { boxLow[a] = std::min(boxLow[a], my.low[a]); boxHigh[a] = std::max(boxHigh[a], my.high[a]); }
+        }
+        picked = {};
+        const auto widen = [&](const Point& p) { for (int a = 0; a < 3; ++a) { boxLow[a] = std::min(boxLow[a], p[a]); boxHigh[a] = std::max(boxHigh[a], p[a]); } };
+        // A section without the samples of a field (inside the data's innermost winding, beyond its height) stays unplaced.
+        const int64_t least = sectionCfg.value("least_samples", int64_t{1000});
+        if (int64_t(value.size()) < least) {
+            tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " (turns " + std::to_string(low) + "-" +
+                 std::to_string(high) + ") have " + std::to_string(value.size()) + " H samples, fewer than " + std::to_string(least) + ": left unplaced");
+            sections.push_back({{"section", section}, {"columns", {from, to}}, {"turns", {low, high}}, {"samples", value.size()}, {"skipped", true}});
+            continue;
+        }
+        tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + ", rows " + std::to_string(fineRowFrom) + "-" +
+              std::to_string(fineRowFrom + (coarseRows - 1) * factor) + " (turns " + std::to_string(low) + "-" + std::to_string(high) + "), " + std::to_string(value.size()) + " H samples, " + std::to_string(boundLow.size()) + " V bounds");
+        if (cfg.value("debug", false)) {
+            std::ofstream starts(out / ("section_" + std::to_string(section) + "_start.txt")), samples(out / ("section_" + std::to_string(section) + "_samples.txt"));
+            for (std::size_t i = 0; i < start.valid.size(); ++i) starts << start.xyz[3 * i] << ' ' << start.xyz[3 * i + 1] << ' ' << start.xyz[3 * i + 2] << ' ' << int(start.valid[i]) << '\n';
+            for (std::size_t i = 0; i < value.size(); ++i) samples << xyz[3 * i] << ' ' << xyz[3 * i + 1] << ' ' << xyz[3 * i + 2] << ' ' << value[i] << '\n';
+        }
+        // With `obj`: the section's spiral start, its fibers (H of its own winding, other H, V) and later each stage's fit.
+        const bool objects = cfg.value("obj", false);
+        const auto objFolder = out / "obj" / ("section_" + std::to_string(section));
+        if (objects) {
+            std::filesystem::create_directories(objFolder);
+            writeSurfaceObj(objFolder / "spiral.obj", start);
+            const auto fibers = [&](const std::string& name, const std::vector<std::size_t>& source, bool traced, const std::function<bool(std::size_t)>& keep) {
+                std::vector<std::size_t> of;
+                for (std::size_t k = 0; k < source.size(); ++k) if (keep(k)) of.push_back(source[k]);
+                std::sort(of.begin(), of.end());
+                std::vector<double> at;
+                for (const auto i : of) { const Point p = traced ? points.traced[i] : points.at(i); at.insert(at.end(), p.begin(), p.end()); }
+                writeLinesObj(objFolder / (name + ".obj"), at, [&](std::size_t k) { return of[k + 1] == of[k] + 1 && points.fiber[of[k]] == points.fiber[of[k + 1]]; });
+            };
+            fibers("fibers_h_sheet", hSource, false, [&](std::size_t k) { return value[k] == 0; });
+            fibers("fibers_h_other", hSource, false, [&](std::size_t k) { return value[k] != 0; });
+            fibers("fibers_v", vSource, true, [](std::size_t) { return true; });
+        }
+        for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) widen(pointOf(start.xyz, i));
+        for (int a = 0; a < 3; ++a) { boxLow[a] -= margin; boxHigh[a] += margin; }
+        // The first stage starts as the map: its spiral coordinate less the section's at that phase, in windings, on
+        // nodes half the first stage's step apart (the solve's nodes lie between them) near the start, where the map has
+        // the point, outside its hollow core.
+        vc::geometry::WindingField initial;
+        {
+            const double cell = coarseStep / 2;
+            for (int a = 0; a < 3; ++a) {
+                initial.origin[a] = std::floor(boxLow[a] / cell) * cell - 2 * cell;
+                initial.shape[a] = int64_t(std::ceil((boxHigh[a] - initial.origin[a]) / cell)) + 3;
+                initial.blocks[a] = (initial.shape[a] + 7) / 8;
+            }
+            initial.cell = cell;
+            // Only the blocks (8 places a side) the first stage's band reaches: within its cells and six more of a start
+            // point, and the start points' spacing.
+            const double near = (band.cells + 6) * coarseStep + coarseStep;
+            std::vector<uint8_t> wanted(std::size_t(initial.blocks[0] * initial.blocks[1] * initial.blocks[2]), 0);
+            for (std::size_t p = 0; p < start.valid.size(); ++p) {
+                int64_t lo[3], hi[3];
+                for (int a = 0; a < 3; ++a) {
+                    lo[a] = std::clamp<int64_t>(int64_t(std::floor((start.xyz[3 * p + std::size_t(a)] - near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
+                    hi[a] = std::clamp<int64_t>(int64_t(std::floor((start.xyz[3 * p + std::size_t(a)] + near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
+                }
+                for (int64_t bk = lo[2]; bk <= hi[2]; ++bk) for (int64_t bj = lo[1]; bj <= hi[1]; ++bj) for (int64_t bi = lo[0]; bi <= hi[0]; ++bi)
+                    wanted[std::size_t((bk * initial.blocks[1] + bj) * initial.blocks[0] + bi)] = 1;
+            }
+            // Block by block (most of the box's places are in no wanted block): its 512 values, not a number where it has no node.
+            std::vector<std::size_t> blocks;
+            for (std::size_t b = 0; b < wanted.size(); ++b) if (wanted[b]) blocks.push_back(b);
+            std::vector<double> at(blocks.size() * 512, NAN);
+            vc::objects::parallelFor(blocks.size(), workers, [&](std::size_t n) {
+                const int64_t b = int64_t(blocks[n]), bi = b % initial.blocks[0], bj = b / initial.blocks[0] % initial.blocks[1], bk = b / (initial.blocks[0] * initial.blocks[1]);
+                for (int local = 0; local < 512; ++local) {
+                    const int64_t i = 8 * bi + (local & 7), j = 8 * bj + (local >> 3 & 7), k = 8 * bk + (local >> 6);
+                    if (i >= initial.shape[0] || j >= initial.shape[1] || k >= initial.shape[2]) continue;
+                    const Point x{initial.origin[0] + double(i) * cell, initial.origin[1] + double(j) * cell, initial.origin[2] + double(k) * cell};
+                    Point q;
+                    if (!map.canonical(x, q) || map.hollow(x, q)) continue;
+                    double d = map.phase(q) - centrePhase;
+                    d -= std::round(d);
+                    // Not around to the far side, where d jumps by a turn (and past the centre).
+                    if (std::abs(d) > std::min(.45, half + .15)) continue;
+                    at[n * 512 + std::size_t(local)] = map.coil(q) - (centre + d);
+                }
+            });
+            initial.block.assign(std::size_t(initial.blocks[0] * initial.blocks[1] * initial.blocks[2]), -1);
+            for (std::size_t n = 0; n < blocks.size(); ++n) {
+                const double* values = at.data() + n * 512;
+                if (std::all_of(values, values + 512, [](double v) { return std::isnan(v); })) continue;
+                initial.block[blocks[n]] = int32_t(initial.slot.size() / 512);
+                initial.slot.resize(initial.slot.size() + 512, -1);
+                for (int local = 0; local < 512; ++local) {
+                    if (std::isnan(values[local])) continue;
+                    initial.slot[initial.slot.size() - 512 + std::size_t(local)] = int32_t(initial.values.size());
+                    initial.values.push_back(values[local]);
+                }
+            }
+            for (auto& slot : initial.slot) if (slot < 0) slot = int32_t(initial.values.size());
+            initial.values.push_back(0.);
+            tell("section " + std::to_string(section) + ": the map's field on " + std::to_string(initial.values.size() - 1) + " nodes of " + std::to_string(int64_t(cell)) + " voxels");
+        }
+        // The band solve, the held part kept at the solved surface at every stage.
+        std::vector<uint8_t> onSheet;
+        Json stages = Json::array();
+        vc::geometry::WindingBandHooks hooks;
+        // The field at the stage's surface points, windings (not a number outside the field).
+        const auto fieldAt = [&](const vc::geometry::WindingBandStage& info) {
+            std::vector<double> off(info.surface->valid.size(), NAN);
+            vc::objects::parallelFor(off.size(), workers, [&](std::size_t i) {
+                double v; Point gradient;
+                if (info.field->sample(pointOf(info.surface->xyz, i), v, gradient)) off[i] = v;
+            });
+            return off;
+        };
+        const auto writeStageObj = [&](const vc::geometry::WindingBandStage& info, const std::vector<double>& off, const std::string& suffix) {
+            WindingSurface shown = *info.surface;
+            std::vector<double> shade(off.size());
+            for (std::size_t i = 0; i < off.size(); ++i) { shown.valid[i] = !std::isnan(off[i]); shade[i] = 2 * std::abs(off[i]) * fieldOptions.spacing / info.step; }
+            writeSurfaceObj(objFolder / ("stage_" + std::to_string(int64_t(info.cell)) + suffix + ".obj"), shown, &shade);
+            // And as a grid, stage_<cell><suffix>_<rows>x<columns>.f64: per point x, y, z and the field there (windings from
+            // the sheet; not a number outside the field).
+            std::vector<double> grid(4 * off.size());
+            for (std::size_t i = 0; i < off.size(); ++i) { std::copy_n(info.surface->xyz.begin() + std::ptrdiff_t(3 * i), 3, grid.begin() + std::ptrdiff_t(4 * i)); grid[4 * i + 3] = off[i]; }
+            std::ofstream(objFolder / ("stage_" + std::to_string(int64_t(info.cell)) + suffix + "_" + std::to_string(info.surface->rows) + "x" + std::to_string(info.surface->columns) + ".f64"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(grid.data()), std::streamsize(grid.size() * sizeof(double)));
+        };
+        hooks.hold = [&](const vc::geometry::WindingBandStage& info) {
+            if (objects) writeStageObj(info, fieldAt(info), "_start");
+        };
+        std::vector<uint8_t> inField;
+        // The last stage fitted: kept (refined to the step) if a finer one fails.
+        WindingSurface lastFit;
+        double lastCell = 0, lastStep = 0;
+        double readoutSeconds = 0;  // the stages' readouts below, not part of the solve
+        hooks.fitted = [&](const vc::geometry::WindingBandStage& info) {
+            const auto readoutStarted = Clock::now();
+            onSheet = *info.onSheet;
+            // Placed where the field reaches (beyond the data it has no nodes).
+            const std::vector<double> sheetOff = fieldAt(info);
+            inField.assign(onSheet.size(), 0);
+            for (std::size_t i = 0; i < inField.size(); ++i) inField[i] = !std::isnan(sheetOff[i]);
+            lastFit = *info.surface;
+            lastFit.valid = inField;
+            lastCell = info.cell; lastStep = info.step;
+            if (objects) writeStageObj(info, sheetOff, "");
+            // With `slice` {centre [x,y,z], half, step}: the stage's field on the three axis planes through the centre,
+            // slice_<cell>_<xy|xz|yz>.f32 (float32, n x n with n = 2 half / step + 1, rows along the plane's second
+            // axis, windings relative to the sheet's, not a number outside the field).
+            if (cfg.contains("slice")) {
+                const Json& sliceCfg = cfg.at("slice");
+                const auto centre = sliceCfg.at("centre").get<std::array<double,3>>();
+                const double half = sliceCfg.at("half").get<double>(), sliceStep = sliceCfg.value("step", 8.);
+                const std::int64_t n = std::int64_t(2 * half / sliceStep) + 1;
+                // And the V bounds in that box, slice_<cell>_v.f64: per bound float64 x, y, z, its lower bound, the field
+                // there (not a number without one), its fiber.
+                {
+                    std::vector<double> rows;
+                    for (std::size_t i = 0; i < boundLow.size(); ++i) {
+                        const Point at{boundXyz[3*i], boundXyz[3*i + 1], boundXyz[3*i + 2]};
+                        if (std::abs(at[0] - centre[0]) > half || std::abs(at[1] - centre[1]) > half || std::abs(at[2] - centre[2]) > half) continue;
+                        double v; Point gradient;
+                        const bool has = info.field->sample(at, v, gradient);
+                        rows.insert(rows.end(), {at[0], at[1], at[2], boundLow[i], has ? v : NAN, boundFiber[i]});
+                    }
+                    std::ofstream(out / ("slice_" + std::to_string(int64_t(info.cell)) + "_v.f64"), std::ios::binary)
+                        .write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.size() * sizeof(double)));
+                }
+                // With `box_step`: the field on the whole box at that step, box_<cell>.f32 (float32 m x m x m, x fastest).
+                if (sliceCfg.contains("box_step")) {
+                    const double boxStep = sliceCfg.at("box_step").get<double>();
+                    const std::int64_t m = std::int64_t(2 * half / boxStep) + 1;
+                    std::vector<float> values(std::size_t(m * m * m));
+                    vc::objects::parallelFor(values.size(), workers, [&](std::size_t i) {
+                        const Point at{centre[0] - half + double(std::int64_t(i) % m) * boxStep, centre[1] - half + double(std::int64_t(i) / m % m) * boxStep, centre[2] - half + double(std::int64_t(i) / (m * m)) * boxStep};
+                        double v; Point gradient;
+                        values[i] = info.field->sample(at, v, gradient) ? float(v) : NAN;
+                    });
+                    std::ofstream(out / ("box_" + std::to_string(int64_t(info.cell)) + ".f32"), std::ios::binary)
+                        .write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
+                }
+                const char* names[3] = {"xy", "xz", "yz"};
+                const int axes[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+                for (int plane = 0; plane < 3; ++plane) {
+                    std::vector<float> values(std::size_t(n * n));
+                    vc::objects::parallelFor(values.size(), workers, [&](std::size_t i) {
+                        Point at{centre[0], centre[1], centre[2]};
+                        at[std::size_t(axes[plane][0])] += -half + double(std::int64_t(i) % n) * sliceStep;
+                        at[std::size_t(axes[plane][1])] += -half + double(std::int64_t(i) / n) * sliceStep;
+                        double v; Point gradient;
+                        values[i] = info.field->sample(at, v, gradient) ? float(v) : NAN;
+                    });
+                    std::ofstream(out / ("slice_" + std::to_string(int64_t(info.cell)) + "_" + names[plane] + ".f32"), std::ios::binary)
+                        .write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
+                }
+            }
+            std::vector<double> sheetAbs;
+            for (const double v : sheetOff) if (!std::isnan(v)) sheetAbs.push_back(std::abs(v) * fieldOptions.spacing);
+            std::nth_element(sheetAbs.begin(), sheetAbs.begin() + std::ptrdiff_t(sheetAbs.size() / 2), sheetAbs.end());
+            const double sheetMedian = sheetAbs.empty() ? NAN : sheetAbs[sheetAbs.size() / 2];
+            if (cfg.value("debug", false)) {
+                // Median signed distance of the surface from the level set (+: toward rising windings), voxels, in 8 row bands (z) by 4 column bands.
+                const int64_t rows = info.surface->rows, columns = info.surface->columns;
+                std::string table = "section " + std::to_string(section) + ", " + std::to_string(int(info.cell)) +
+                                    "-voxel stage: median field at the surface (voxels, +: toward rising windings), rows down, columns across:";
+                for (int a = 0; a < 8; ++a) {
+                    table += "\n   ";
+                    for (int b = 0; b < 4; ++b) {
+                        std::vector<double> here;
+                        for (int64_t r = rows * a / 8; r < rows * (a + 1) / 8; ++r) for (int64_t c = columns * b / 4; c < columns * (b + 1) / 4; ++c)
+                            if (const double v = sheetOff[std::size_t(r * columns + c)]; !std::isnan(v)) here.push_back(v * fieldOptions.spacing);
+                        std::nth_element(here.begin(), here.begin() + std::ptrdiff_t(here.size() / 2), here.end());
+                        table += " " + (here.empty() ? std::string("      -") : std::to_string(here[here.size() / 2]).substr(0, 7));
+                    }
+                }
+                tell(table);
+            }
+            // The field at the H samples against their windings: median |difference| and the share within half a winding.
+            std::vector<double> off(value.size(), NAN);
+            vc::objects::parallelFor(value.size(), workers, [&](std::size_t i) {
+                double v; Point gradient;
+                if (info.field->sample(pointOf(xyz, i), v, gradient)) off[i] = std::abs(v - value[i]);
+            });
+            std::erase_if(off, [](double v) { return std::isnan(v); });
+            std::sort(off.begin(), off.end());
+            const double offMedian = off.empty() ? NAN : off[off.size() / 2];
+            const double offWithin = off.empty() ? NAN : double(std::lower_bound(off.begin(), off.end(), .5) - off.begin()) / double(off.size());
+            const double reached = double(off.size()) / double(std::max<std::size_t>(1, value.size()));
+            static const vc::geometry::WindingFieldLevelReport none;
+            const auto& level = info.field->levels.empty() ? none : info.field->levels.back();
+            stages.push_back({{"cell", info.cell}, {"solve_seconds", info.solveSeconds}, {"fit_seconds", info.fitSeconds},
+                              {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / double(std::max<std::size_t>(1, onSheet.size()))},
+                              {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(std::max<std::size_t>(1, inField.size()))},
+                              {"surface_off_voxels_median", sheetMedian},
+                              {"solved_nodes", info.field->levels.empty() ? 0 : info.field->levels.back().solvedNodes},
+                              {"samples_in_field", reached}, {"sample_off_windings_median", offMedian}, {"samples_within_half_winding", offWithin},
+                              {"rounds", info.field->levels.empty() ? 0 : info.field->levels.back().rounds},
+                              {"converged", !info.field->levels.empty() && info.field->levels.back().converged},
+                              {"field_setup_seconds", level.setupSeconds}, {"field_start_seconds", level.startSeconds}, {"field_device_seconds", level.solveSeconds},
+                              {"field_iterations", level.iterations}, {"refine_seconds", info.refineSeconds}, {"even_seconds", info.fit.evenSeconds},
+                              {"fit_device_seconds", info.fit.fitSeconds}, {"fit_steps", info.fit.steps}, {"fit_iterations", info.fit.iterations},
+                              {"fit_whole", info.fit.whole}, {"fit_shortened", info.fit.shortened}, {"fit_scaled", info.fit.scaled}, {"fit_downhill", info.fit.downhill},
+                              {"fit_missed", info.fit.missed}, {"fit_limited", info.fit.limited}, {"fit_passes", info.fit.passes},
+                              {"fit_region_steps", info.fit.regionSteps}, {"fit_region_taken", info.fit.regionTaken}});
+            tell("section " + std::to_string(section) + ", " + std::to_string(int64_t(info.cell)) + "-voxel stage parts: field setup " + std::to_string(level.setupSeconds) + " s, start " +
+                 std::to_string(level.startSeconds) + " s, solve " + std::to_string(level.solveSeconds) + " s (" + std::to_string(level.rounds) + " Newton steps, " + std::to_string(level.iterations) +
+                 " CG iterations, " + std::to_string(level.solvedNodes) + " solved nodes); surface refine " + std::to_string(info.refineSeconds) + " s, even " + std::to_string(info.fit.evenSeconds) +
+                 " s, fit " + std::to_string(info.fit.fitSeconds) + " s (" + std::to_string(info.fit.steps) + " Newton steps, " + std::to_string(info.fit.iterations) + " CG iterations, " +
+                 std::to_string(info.surface->rows * info.surface->columns) + " points; steps whole " + std::to_string(info.fit.whole) + ", shortened " + std::to_string(info.fit.shortened) +
+                 ", scaled " + std::to_string(info.fit.scaled) + ", downhill " + std::to_string(info.fit.downhill) + ", missed " + std::to_string(info.fit.missed) + ", points limited " +
+                 std::to_string(100. * info.fit.limited) + " %; " + std::to_string(info.fit.passes) + " region passes, " + std::to_string(info.fit.regionSteps) +
+                 " tile steps, " + std::to_string(info.fit.regionTaken) + " taken)");
+            tell("section " + std::to_string(section) + ", " + std::to_string(int64_t(info.cell)) + "-voxel stage: solve " + std::to_string(info.solveSeconds) + " s, fit " +
+                 std::to_string(info.fitSeconds) + " s (" + std::to_string(stages.back()["rounds"].get<int>()) + " field rounds, " + (stages.back()["converged"].get<bool>() ? "converged" : "NOT converged") +
+                 "); surface: " + std::to_string(100. * stages.back()["on_sheet"].get<double>()) + " % within half a step of the sheet, " + std::to_string(100. * stages.back()["in_field"].get<double>()) +
+                 " % in the field, median |field| there " + std::to_string(sheetMedian) + " voxels; H samples: " + std::to_string(100. * reached) + " % in the field, median |field - winding| " + std::to_string(offMedian) + ", " + std::to_string(100. * offWithin) + " % within half a winding");
+            readoutSeconds += seconds(readoutStarted);
+            if (cfg.value("stop_cell", 0.) == info.cell) throw std::runtime_error("stopped after this stage (stop_cell)");
+        };
+        // Its unplaced points filled smoothly (the solve's own closing and continuing would extrapolate them point by
+        // point, which grows without bound across a wide gap between placed parts).
+        start = vc::geometry::filledWindingSurface(std::move(start));
+        if (objects) writeSurfaceObj(objFolder / "start.obj", start);
+        // A stage the solve fails on: the section keeps the last stage fitted, refined to the step; with none it stays
+        // unplaced.
+        WindingSurface surface;
+        std::string failure;
+        const double preparedSeconds = seconds(sectionStarted);
+        try {
+            surface = vc::geometry::solveWindingBand(xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight, {}, {}, {}, boxLow, boxHigh,
+                                                     start, nullptr, &initial, step, fieldOptions, band, hooks);
+        } catch (const std::exception& e) {
+            failure = e.what();
+            if (!(lastCell > 0)) {
+                tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " failed, left unplaced: " + failure);
+                sections.push_back({{"section", section}, {"columns", {from, to}}, {"turns", {low, high}}, {"failed", failure}});
+                continue;
+            }
+            surface = vc::geometry::refineWindingSurface(lastFit, int(std::lround(lastStep / step)));
+            inField = surface.valid;
+            onSheet.assign(surface.valid.size(), 0);
+            tell("section " + std::to_string(section) + ": a finer stage failed, the " + std::to_string(int64_t(lastCell)) + "-voxel stage's fit kept: " + failure);
+        }
+        const double solvedSeconds = seconds(sectionStarted);
+        // Into the run's surface (over what a section before it has put there) and, for the stitching, its own folder.
+        if (onSheet.size() != surface.valid.size() || surface.rows != (coarseRows - 1) * factor + 1 || surface.columns != to - from + 1) throw std::runtime_error("the section's surface is not of its rows and columns");
+        for (int64_t r = 0; together && r < surface.rows; ++r) for (int64_t j = 0; j < surface.columns; ++j) {
+            const auto i = std::size_t(r * surface.columns + j), f = std::size_t((fineRowFrom + r) * fine.columns + from - windowFrom + j);
+            std::copy(surface.xyz.begin() + std::ptrdiff_t(3 * i), surface.xyz.begin() + std::ptrdiff_t(3 * i + 3), fine.xyz.begin() + std::ptrdiff_t(3 * f));
+            fine.valid[f] = inField[i];
+        }
+        // Edges between placed points alone.
+        WindingSurface placed = surface;
+        placed.valid = inField;
+        Json one{{"section", section}, {"finest_cell", lastCell}, {"failure", failure.empty() ? Json(nullptr) : Json(failure)}, {"columns", {from, to}}, {"rows", {fineRowFrom, fineRowFrom + surface.rows - 1}}, {"turns", {low, high}},
+                 {"samples", value.size()}, {"bounds", boundLow.size()}, {"box", {boxLow, boxHigh}}, {"stages", stages},
+                 {"edges_p1_median_p99_max", edgeStats(placed)},
+                 {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / double(onSheet.size())},
+                 {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(inField.size())}, {"seconds", seconds(sectionStarted)},
+                 {"prepare_seconds", preparedSeconds}, {"solve_seconds", solvedSeconds - preparedSeconds}, {"readout_seconds", readoutSeconds}};
+        sections.push_back(one);
+        {
+            const auto folder = out / "sections" / std::to_string(section);
+            WindingSurface own = surface;
+            own.valid = inField;
+            writeSurface(folder / "surface", own, step);
+            if (cfg.contains("render")) { one["render"] = render(own, step, cfg.at("render"), folder / "surface.jpg"); sections.back() = one; }
+            std::ofstream(folder / "section.json") << one.dump(1);
+        }
+        tell("section " + std::to_string(section) + " done: columns " + std::to_string(from) + "-" + std::to_string(to) + " of " + std::to_string(allColumns) +
+             " (turns " + std::to_string(low) + "-" + std::to_string(high) + "), " + std::to_string(100. * one["on_sheet"].get<double>()) + " % within half a step of the sheet, " +
+             std::to_string(100. * one["in_field"].get<double>()) + " % in the field (placed), edges " +
+             one["edges_p1_median_p99_max"].dump() + ", " + std::to_string(seconds(sectionStarted)) + " s (of them " +
+             std::to_string(preparedSeconds) + " before the solve, " + std::to_string(seconds(sectionStarted) - solvedSeconds) + " after it, " + std::to_string(readoutSeconds) + " for the stages' readouts)");
+        report["sections"] = sections;
+    }
+    if (together) writeSurface(out / "surface", fine, step);
+    report["seconds"] = seconds(started);
+    std::ofstream(out / "report.json") << report.dump(1);
+    tell("unwrapped: " + std::to_string(sections.size()) + " sections");
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc != 2) { std::cerr << "usage: vc_winding_unwrap <config.json>\n"; return 2; }
+#ifdef __GLIBC__
+    // Every stage allocates its large arrays anew (hundreds of megabytes per field level). By default each is mapped
+    // fresh and unmapped after, and filling it the first time takes its pages one fault at a time: several times
+    // the cost of what is then computed into it. Kept in the heap instead, freed memory is used again as it is.
+    mallopt(M_MMAP_MAX, 0);
+    mallopt(M_TRIM_THRESHOLD, std::numeric_limits<int>::max());
+    mallopt(M_TOP_PAD, 256 << 20);
+#endif
+    try {
+        std::ifstream in(argv[1]);
+        if (!in) throw std::runtime_error(std::string("cannot read ") + argv[1]);
+        return run(Json::parse(in));
+    } catch (const std::exception& e) {
+        std::cerr << "vc_winding_unwrap: " << e.what() << std::endl;
+        return 1;
+    }
+}

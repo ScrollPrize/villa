@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -170,18 +171,25 @@ StripStretch decodeStretch(const ExtensionRow& row)
     out.ordinal = uint32_t(std::get<int64_t>(row[2]));
     out.first = uint32_t(std::get<int64_t>(row[3]));
     const auto n = size_t(std::get<int64_t>(row[4]));
-    const auto arcs = values<float>(row[5], n, "arcs");
-    const auto points = values<float>(row[6], 3 * n, "points");
-    const auto normals = values<int16_t>(row[7], 2 * n, "normals");
-    const auto predictions = values<int16_t>(row[8], 2 * n, "predictions");
+    // The columns in place: element i of a little-endian array.
+    const auto column = [&](size_t c, size_t count, size_t width, const char* name) {
+        const auto& raw = std::get<std::vector<uint8_t>>(row[c]);
+        if (raw.size() != count * width) throw std::invalid_argument(std::string("strip samples: bad ") + name + " size");
+        return raw.data();
+    };
+    const auto* arcs = column(5, n, 4, "arcs");
+    const auto* points = column(6, 3 * n, 4, "points");
+    const auto* normals = column(7, 2 * n, 2, "normals");
+    const auto* predictions = column(8, 2 * n, 2, "predictions");
+    const auto at = [](const uint8_t* data, size_t i, auto value) { std::memcpy(&value, data + i * sizeof value, sizeof value); return value; };
     if (!std::holds_alternative<std::monostate>(row[9])) out.weights = values<float>(row[9], n, "weights");
     out.samples.resize(n);
     for (size_t i = 0; i < n; ++i) {
         auto& s = out.samples[i];
-        s.arc = arcs[i];
-        s.point = {points[3 * i], points[3 * i + 1], points[3 * i + 2]};
-        s.normal = decodeStripDirection({normals[2 * i], normals[2 * i + 1]});
-        s.prediction = decodeStripDirection({predictions[2 * i], predictions[2 * i + 1]});
+        s.arc = at(arcs, i, float{});
+        s.point = {at(points, 3 * i, float{}), at(points, 3 * i + 1, float{}), at(points, 3 * i + 2, float{})};
+        s.normal = decodeStripDirection({at(normals, 2 * i, int16_t{}), at(normals, 2 * i + 1, int16_t{})});
+        s.prediction = decodeStripDirection({at(predictions, 2 * i, int16_t{}), at(predictions, 2 * i + 1, int16_t{})});
     }
     return out;
 }
@@ -464,80 +472,157 @@ std::vector<std::pair<int64_t, int64_t>> StripSampleReader::cellRanges(std::span
     return ranges;
 }
 
-std::vector<StripPiece> StripSampleReader::region(std::span<const std::array<double, 3>> points, double radius) const
+namespace {
+// Stretches (in lists, any order) -> pieces in (ordinal, first) order, consecutive stretches of a fiber joined.
+// The fiber rows are `known` (one per ordinal of the run), or looked up for the ordinals present.
+std::vector<StripPiece> assemblePieces(const ObjectCollection& store, const CollectionTxn& txn, const std::string& run,
+                                       std::vector<std::vector<StripStretch>> lists, const std::vector<FiberRow>* known,
+                                       size_t workers)
 {
-    const auto ranges = cellRanges(points, radius);
-    std::vector<StripStretch> stretches;
-    const std::vector<ExtensionValue> prefix{extensionUuid(run_)};
-    store_.scanExtensionRanges(txn_, fiberGraphSolveTable(FiberGraphTable::Strips).name, prefix, ranges,
-        [&](const ExtensionRow& row) {
-            stretches.push_back(decodeStretch(row));
-            return true;
-        });
-    return pieces(std::move(stretches));
-}
-
-std::vector<StripPiece> StripSampleReader::region(std::span<const std::array<double, 3>> points, double radius,
-                                                  const std::filesystem::path& store, size_t workers) const
-{
-    const auto ranges = cellRanges(points, radius);
-    workers = std::max<size_t>(1, std::min(workers, ranges.size()));
-    // Contiguous shares of the ranges, several per worker so a dense part of the volume does not hold one up.
-    const size_t shares = std::min(ranges.size(), workers * 8);
-    std::vector<std::vector<StripStretch>> found(shares);
-    std::atomic<size_t> next{0};
-    const std::vector<ExtensionValue> prefix{extensionUuid(run_)};
-    const auto table = fiberGraphSolveTable(FiberGraphTable::Strips).name;
-    parallelFor(workers, workers, [&](size_t) {
-        OpenOptions options;
-        options.readOnly = true;
-        auto collection = ObjectCollection::open(store, options);
-        const auto txn = collection.read();
-        for (size_t share; (share = next.fetch_add(1)) < shares;) {
-            const auto first = ranges.size() * share / shares, last = ranges.size() * (share + 1) / shares;
-            collection.scanExtensionRanges(txn, table, prefix,
-                std::span(ranges).subspan(first, last - first), [&](const ExtensionRow& row) {
-                    found[share].push_back(decodeStretch(row));
-                    return true;
-                });
+    std::vector<uint32_t> ordinals;
+    if (!known) {
+        for (const auto& list : lists) for (const auto& s : list) ordinals.push_back(s.ordinal);
+        std::sort(ordinals.begin(), ordinals.end());
+        ordinals.erase(std::unique(ordinals.begin(), ordinals.end()), ordinals.end());
+    }
+    const auto looked = known ? std::vector<FiberRow>{} : fiberRows(store, txn, run, ordinals);
+    const auto& rows = known ? *known : looked;
+    const auto indexOf = [&](uint32_t ordinal) {
+        if (known) {
+            if (ordinal >= rows.size()) throw std::invalid_argument("strip samples: a row names a fiber the run does not list");
+            return size_t(ordinal);
+        }
+        return size_t(std::lower_bound(ordinals.begin(), ordinals.end(), ordinal) - ordinals.begin());
+    };
+    // The stretches of each fiber, by counting.
+    const size_t fibers = rows.size();
+    std::vector<size_t> offset(fibers + 1, 0);
+    for (const auto& list : lists) for (const auto& s : list) ++offset[indexOf(s.ordinal) + 1];
+    for (size_t k = 0; k < fibers; ++k) offset[k + 1] += offset[k];
+    std::vector<StripStretch*> of(offset.back());
+    {
+        auto cursor = offset;
+        for (auto& list : lists) for (auto& s : list) of[cursor[indexOf(s.ordinal)]++] = &s;
+    }
+    std::vector<std::vector<StripPiece>> perFiber(fibers);
+    parallelFor(fibers, workers, [&](size_t k) {
+        const auto first = of.begin() + std::ptrdiff_t(offset[k]), last = of.begin() + std::ptrdiff_t(offset[k + 1]);
+        std::sort(first, last, [](const StripStretch* a, const StripStretch* b) { return a->first < b->first; });
+        auto& out = perFiber[k];
+        for (auto i = first; i != last;) {
+            // A run of stretches that follow each other: one piece.
+            auto j = i + 1;
+            size_t count = (*i)->samples.size();
+            while (j != last && (*j)->first == (*i)->first + count) count += (*j++)->samples.size();
+            StripPiece piece;
+            piece.ordinal = (*i)->ordinal;
+            piece.first = (*i)->first;
+            piece.samples.fiber = rows[k].fiber;
+            piece.samples.spacing = rows[k].spacing;
+            if (j == i + 1) {
+                piece.samples.samples = std::move((*i)->samples);
+                piece.samples.weights = std::move((*i)->weights);
+            } else {
+                piece.samples.samples.reserve(count);
+                for (auto p = i; p != j; ++p) {
+                    piece.samples.samples.insert(piece.samples.samples.end(), (*p)->samples.begin(), (*p)->samples.end());
+                    piece.samples.weights.insert(piece.samples.weights.end(), (*p)->weights.begin(), (*p)->weights.end());
+                    std::vector<StripSample>().swap((*p)->samples);
+                }
+            }
+            out.push_back(std::move(piece));
+            i = j;
         }
     });
-    std::vector<StripStretch> stretches;
-    for (auto& part : found) {
-        stretches.insert(stretches.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
-        part = {};
+    size_t total = 0;
+    for (const auto& list : perFiber) total += list.size();
+    std::vector<StripPiece> pieces;
+    pieces.reserve(total);
+    for (auto& list : perFiber) for (auto& piece : list) pieces.push_back(std::move(piece));
+    return pieces;
+}
+}  // namespace
+
+namespace {
+// The stretches in the cell-key `ranges` (one list per range) on `workers` connections pinned at `txn` (one worker:
+// the reader's own). With `rows`, also every fiber row of the run, read by ordinal chunks in the same pool.
+std::vector<std::vector<StripStretch>> scanStretches(const ObjectCollection& store, const CollectionTxn& txn,
+    const std::string& run, std::span<const std::pair<int64_t, int64_t>> ranges, size_t workers,
+    std::vector<FiberRow>* rows = nullptr, size_t fiberCount = 0)
+{
+    const std::vector<ExtensionValue> prefix{extensionUuid(run)};
+    constexpr int64_t kRowChunk = 65536;
+    const size_t rowChunks = rows ? size_t(int64_t(fiberCount) / kRowChunk + 1) : 0;
+    std::vector<std::vector<FiberRow>> rowParts(rowChunks);
+    std::vector<std::vector<StripStretch>> found(ranges.size());
+    const auto task = [&](const ObjectCollection& on, const CollectionTxn& snapshot, size_t t) {
+        if (t < rowChunks) {
+            const std::pair<int64_t, int64_t> range{int64_t(t) * kRowChunk,
+                t + 1 == rowChunks ? std::numeric_limits<int64_t>::max() : int64_t(t + 1) * kRowChunk - 1};
+            on.scanExtensionRanges(snapshot, fiberGraphSolveTable(FiberGraphTable::StripFibers).name, prefix,
+                std::span(&range, 1), [&](const ExtensionRow& row) {
+                    rowParts[t].push_back(decodeFiberRow(row));
+                    return true;
+                });
+            return;
+        }
+        auto& list = found[t - rowChunks];
+        on.scanExtensionRanges(snapshot, fiberGraphSolveTable(FiberGraphTable::Strips).name, prefix,
+            ranges.subspan(t - rowChunks, 1), [&](const ExtensionRow& row) {
+                list.push_back(decodeStretch(row));
+                return true;
+            });
+    };
+    const size_t tasks = rowChunks + ranges.size();
+    workers = std::max<size_t>(1, std::min(workers, tasks));
+    if (workers == 1) {
+        for (size_t t = 0; t < tasks; ++t) task(store, txn, t);
+    } else {
+        auto readers = store.openReaders(txn, workers);
+        std::atomic<size_t> next{0};
+        parallelFor(workers, workers, [&](size_t) {
+            const auto snapshot = readers.read();
+            for (size_t t; (t = next++) < tasks;) task(readers, snapshot, t);
+        });
     }
-    return pieces(std::move(stretches));
+    if (rows) {
+        rows->reserve(fiberCount);
+        for (auto& part : rowParts) for (auto& row : part) rows->push_back(std::move(row));
+    }
+    return found;
+}
+}  // namespace
+
+std::vector<StripPiece> StripSampleReader::region(std::span<const std::array<double, 3>> points, double radius,
+                                                  size_t workers) const
+{
+    const auto ranges = cellRanges(points, radius);
+    return assemblePieces(store_, txn_, run_, scanStretches(store_, txn_, run_, ranges, workers), nullptr, workers);
 }
 
-std::vector<StripPiece> StripSampleReader::pieces(std::vector<StripStretch> stretches) const
+std::vector<StripPiece> StripSampleReader::all(size_t workers) const
 {
-    std::sort(stretches.begin(), stretches.end(),
-              [](const auto& a, const auto& b) { return std::tie(a.ordinal, a.first) < std::tie(b.ordinal, b.first); });
-    std::vector<uint32_t> ordinals;
-    for (const auto& s : stretches)
-        if (ordinals.empty() || ordinals.back() != s.ordinal) ordinals.push_back(s.ordinal);
-    const auto rows = fiberRows(store_, txn_, run_, ordinals);
-    std::vector<StripPiece> pieces;
-    size_t fiber = 0;
-    for (auto& s : stretches) {
-        while (ordinals[fiber] != s.ordinal) ++fiber;
-        auto* last = pieces.empty() ? nullptr : &pieces.back();
-        if (last && last->ordinal == s.ordinal && last->first + last->samples.samples.size() == s.first) {
-            last->samples.samples.insert(last->samples.samples.end(), s.samples.begin(), s.samples.end());
-            last->samples.weights.insert(last->samples.weights.end(), s.weights.begin(), s.weights.end());
-            continue;
+    const std::pair<int64_t, int64_t> everything{std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    if (workers <= 1) ranges.push_back(everything);
+    else {
+        // Ranges of cell keys: the Morton keys of cells within kWholeExtent voxels of the origin in equal parts (cells
+        // close in space are close in key order, so these are octree blocks), and below and above them the rest.
+        const int64_t extent = std::max<int64_t>(1, int64_t(std::ceil(kWholeExtent / cellSize_)));
+        const int64_t low = pack({0, 0, 0}), high = pack({extent - 1, extent - 1, extent - 1});
+        const std::size_t parts = 256 * workers;
+        ranges.emplace_back(everything.first, low - 1);
+        const auto span = uint64_t(high - low) + 1;
+        for (std::size_t p = 0; p < parts; ++p) {
+            const int64_t first = low + int64_t(span / parts * p), last = p + 1 == parts ? high : low + int64_t(span / parts * (p + 1)) - 1;
+            if (first <= last) ranges.emplace_back(first, last);
         }
-        StripPiece piece;
-        piece.ordinal = s.ordinal;
-        piece.first = s.first;
-        piece.samples.fiber = rows[fiber].fiber;
-        piece.samples.spacing = rows[fiber].spacing;
-        piece.samples.samples = std::move(s.samples);
-        piece.samples.weights = std::move(s.weights);
-        pieces.push_back(std::move(piece));
+        ranges.emplace_back(high + 1, everything.second);
     }
-    return pieces;
+    std::vector<FiberRow> rows;
+    auto found = scanStretches(store_, txn_, run_, ranges, workers, &rows, fibers().size());
+    if (rows.size() != fibers().size()) throw std::invalid_argument("strip samples: fiber ordinals not dense");
+    return assemblePieces(store_, txn_, run_, std::move(found), &rows, workers);
 }
 
 std::vector<uint32_t> StripSampleReader::fibersNear(std::span<const std::array<double, 3>> points, double radius) const

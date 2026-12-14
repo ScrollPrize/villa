@@ -126,7 +126,7 @@ void tables()
         const auto near = lazy.fibersNear(std::span(&p, 1), radius);
         // The same region read on several connections gives the same pieces.
         const std::array<std::array<double, 3>, 3> several{p, {p[0] + 150., p[1], p[2]}, {p[0], p[1] + 400., p[2]}};
-        const auto serial = lazy.region(several, radius), parallel = lazy.region(several, radius, dir.path / "strips.vcobj", 4);
+        const auto serial = lazy.region(several, radius), parallel = lazy.region(several, radius, 4);
         require(serial.size() == parallel.size(), "a parallel region read finds the same pieces");
         for (size_t k = 0; k < serial.size(); ++k)
             require(serial[k].ordinal == parallel[k].ordinal && serial[k].first == parallel[k].first &&
@@ -148,6 +148,18 @@ void tables()
                     }
                 require(found, "every sample within the radius is in a piece");
             }
+        }
+    }
+    // The whole run, serial and parallel: each fiber as one piece, in ordinal order.
+    for (const size_t workers : {size_t(1), size_t(4)}) {
+        const auto pieces = StripSampleReader(collection, txn, runUuid).all(workers);
+        require(pieces.size() == source.size(), "all() returns one piece per fiber");
+        for (size_t k = 0; k < pieces.size(); ++k) {
+            require(pieces[k].ordinal == k && pieces[k].first == 0, "all() pieces are whole fibers in ordinal order");
+            const auto& fiber = *std::find_if(source.begin(), source.end(),
+                [&](const auto& f) { return f.fiber == pieces[k].samples.fiber; });
+            require(*reader.ordinal(fiber.fiber) == k, "a piece names its fiber");
+            same(fiber, pieces[k].samples);
         }
     }
     // Morton keys round trip.

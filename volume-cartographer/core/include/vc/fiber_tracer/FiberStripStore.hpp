@@ -161,7 +161,7 @@ inline SignedStripField readSignedStripField(const std::filesystem::path& signSt
         out.samples.push_back(std::move(signedSamples));
     };
     if (region) {
-        const auto pieces = reader.region(region->points, region->radius + kStripRegionMargin, signStore, workers);
+        const auto pieces = reader.region(region->points, region->radius + kStripRegionMargin, workers);
         std::vector<vc::objects::StripFiberUuid> fibers;
         for (const auto& piece : pieces)
             if (fibers.empty() || fibers.back() != piece.samples.fiber) fibers.push_back(piece.samples.fiber);

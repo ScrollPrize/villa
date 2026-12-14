@@ -461,6 +461,8 @@ void ObjectStore::lookupExtensionRows(const Txn& t,const std::string& name,std::
             for(size_t i=0;i<width;++i)bindValue(*rows,int(i+1),prefixes[p][i]);
             while(rows->row()){
                 auto row=readRow(*rows);
+                // One source holds each key once: only rows of several sources need the seen set.
+                if(statements.size()==1){if(!visitor(p,row))return;continue;}
                 ExtensionRow key;for(auto k:keys)key.push_back(row.at(k));
                 if(seen.insert(std::move(key)).second&&!visitor(p,row))return;
             }
@@ -492,6 +494,7 @@ void ObjectStore::scanExtensionRanges(const Txn& t,const std::string& name,std::
             rows->bind(int(prefix.size()+1),lo);rows->bind(int(prefix.size()+2),hi);
             while(rows->row()){
                 auto row=readRow(*rows);
+                if(statements.size()==1){if(!visitor(row))return;continue;}
                 ExtensionRow key;for(auto k:keys)key.push_back(row.at(k));
                 if(seen.insert(std::move(key)).second&&!visitor(row))return;
             }

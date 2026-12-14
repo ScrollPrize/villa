@@ -423,16 +423,20 @@ void detail::CollectionScanAccess::resolvedPartitions(const ObjectCollection& st
         for(size_t i=0;i<parts.size();++i)visit(i,parts[i].db);
         return;
     }
-    auto options=readonlyOptions(store.impl_->options);
-    options.readPosition=store.impl_->nodes[0].store->status(store.impl_->txn(txn,0));
-    options.readerPoolSize=int(std::min(workers,parts.size())+1);
-    auto collection=ObjectCollection::open(store.impl_->nodes[0].store->path(),options);
+    auto collection=store.openReaders(txn,std::min(workers,parts.size()));
     const auto order=collection.impl_->readOrder();
     if(order.size()!=parts.size())throw StoreBusy("collection partition snapshot changed");
     parallelFor(parts.size(),workers,[&](size_t i){
         auto snapshot=collection.read();
         visit(i,collection.impl_->db(snapshot,order[i]));
     });
+}
+ObjectCollection ObjectCollection::openReaders(const CollectionTxn& txn,size_t workers)const{
+    impl_->check(txn);
+    auto options=readonlyOptions(impl_->options);
+    options.readPosition=impl_->nodes[0].store->status(impl_->txn(txn,0));
+    options.readerPoolSize=int(workers+1);
+    return ObjectCollection::open(impl_->nodes[0].store->path(),options);
 }
 WriteTxn& ObjectCollection::Impl::writer(CollectionTxn& t){check(t);if(!t.writable())throw std::runtime_error("collection: read-only transaction");if(t.impl_->producingInitialEdges)throw std::runtime_error("collection: initial edge producer cannot mutate the destination");return std::get<WriteTxn>(t.impl_->root);}
 

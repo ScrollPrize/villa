@@ -71,7 +71,7 @@ struct TiffWriter::State {
         TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
         TIFFSetField(t, TIFFTAG_PHOTOMETRIC, channels >= 3 ? PHOTOMETRIC_RGB : PHOTOMETRIC_MINISBLACK);
         if (channels == 2 || channels == 4) {
-            const std::uint16_t extra[1]{EXTRASAMPLE_UNSPECIFIED};
+            const std::uint16_t extra[1]{std::uint16_t(options.alpha ? EXTRASAMPLE_UNASSALPHA : EXTRASAMPLE_UNSPECIFIED)};
             TIFFSetField(t, TIFFTAG_EXTRASAMPLES, std::uint16_t(1), extra);
         }
         if (options.pixelUm) {

@@ -1,6 +1,7 @@
 #pragma once
 #include "vc_object_store/geometry/PolylineArc.hpp"
 #include "vc_object_store/geometry/Geometry.hpp"
+#include "vc_object_store/geometry/WindingPhase.hpp"
 #include "vc_object_store/ParallelFor.hpp"
 #include <map>
 #include <numbers>
@@ -45,18 +46,12 @@ public:
         const auto interpolate=[&](size_t k){const double slope=(b[k]-a[k])/(b[2]-a[2]);return slope*(p[2]-a[2])+a[k];};
         return {p[0]-interpolate(0),p[1]-interpolate(1)};
     }
-    double phase(const Point& p)const{
-        const auto r=relative(p);constexpr double tau=2*std::numbers::pi;
-        double phase=std::fmod(std::atan2(r[1],r[0])-angle_,tau);
-        if(phase<0)phase+=tau;
-        if(phase==0)phase=0; // Python remainder has positive zero for positive tau.
-        return phase/tau;
-    }
+    double phase(const Point& p)const{const auto r=relative(p);return turnPhase(r[0],r[1],angle_);}
     // The fraction of a turn a point lies past the seam in the winding's own
     // direction: with a turn count from transport(), turn + windingPhase is
     // continuous along a path. phase() is the same in the atan2 direction,
     // which is the winding's only for handedness +1.
-    double windingPhase(const Point& p)const{return handedness_>0?phase(p):1-phase(p);}
+    double windingPhase(const Point& p)const{const auto r=relative(p);return windingTurnPhase(r[0],r[1],angle_,handedness_);}
     int64_t transport(const Point& a,const Point& b)const{
         const auto interval=[&](double z){return std::upper_bound(axis_.begin(),axis_.end(),z,
             [](double value,const auto& point){return value<point[2];})-axis_.begin();};
