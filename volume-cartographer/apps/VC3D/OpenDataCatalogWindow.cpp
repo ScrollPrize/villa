@@ -871,7 +871,8 @@ void OpenDataCatalogWindow::buildUi()
 
     const QSize preferredSize(kCatalogDefaultWidth, kCatalogDefaultHeight);
     const QScreen* targetScreen = parentWidget() ? parentWidget()->screen() : screen();
-    resize(targetScreen ? preferredSize.boundedTo(targetScreen->availableGeometry().size())
+    // Leave room for the window frame, which is unknown until the dialog is shown.
+    resize(targetScreen ? preferredSize.boundedTo(targetScreen->availableGeometry().size() * 0.9)
                         : preferredSize);
 }
 
