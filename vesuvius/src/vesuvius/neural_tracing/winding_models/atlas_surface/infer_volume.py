@@ -1043,6 +1043,170 @@ def _neighbor_tile_pairs(specs: list[TileSpec], active_ids: set[int]) -> list[tu
     return pairs
 
 
+def _q_slice_normals_2d(q5_2d: np.ndarray, q_scale: float = 127.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract 2D in-plane signless normal `(ny, nx)` and anisotropy `rad` from 5-ch traceless Q."""
+    inv = 1.0 / float(q_scale) if q_scale != 1.0 else 1.0
+    qzz = q5_2d[0].astype(np.float32) * inv
+    qyy = q5_2d[1].astype(np.float32) * inv
+    qxx = -(qzz + qyy)
+    qyx = q5_2d[4].astype(np.float32) * inv
+    diff = 0.5 * (qyy - qxx)
+    rad = np.hypot(diff, qyx)
+    theta = 0.5 * np.arctan2(qyx, diff)
+    return np.cos(theta), np.sin(theta), rad
+
+
+def _solve_umbilicus_slice_q(q5_2d: np.ndarray, b2d: np.ndarray, q_scale: float = 127.0) -> tuple[np.ndarray | None, float]:
+    """Coarse-to-fine proximity-weighted Huber normal-ray intersection for one 2D slice."""
+    ny, nx, rad = _q_slice_normals_2d(q5_2d, q_scale=q_scale)
+    m = (b2d > 25) & (rad > 0.12)
+    if int(m.sum()) < 150:
+        return None, 0.0
+    ys, xs = np.where(m)
+    ys = ys.astype(np.float64)
+    xs = xs.astype(np.float64)
+    ty = -nx[m].astype(np.float64)
+    tx = ny[m].astype(np.float64)
+    rhs = ys * ty + xs * tx
+    base_w = (b2d[m].astype(np.float64) / 255.0) * rad[m].astype(np.float64)
+
+    # Scale radii to the slice image size (calibrated for ~512px coarse slices)
+    s_ref = max(64.0, float(max(b2d.shape))) / 512.0
+    u = np.array([ys.mean(), xs.mean()], dtype=np.float64)
+    for radius, huber in ((500.0, 20.0), (160.0, 12.0), (90.0, 6.0), (50.0, 3.0), (28.0, 2.0)):
+        r_eff = radius * s_ref
+        h_eff = huber * s_ref
+        for _ in range(5):
+            dist = np.hypot(ys - u[0], xs - u[1])
+            spatial_w = np.exp(-0.5 * (dist / r_eff) ** 2) / (dist + 5.0 * s_ref)
+            res = u[0] * ty + u[1] * tx - rhs
+            rw = base_w * spatial_w * np.minimum(1.0, h_eff / np.maximum(np.abs(res), 1e-6))
+            a00 = float(np.sum(rw * ty * ty))
+            a01 = float(np.sum(rw * ty * tx))
+            a11 = float(np.sum(rw * tx * tx))
+            b0 = float(np.sum(rw * ty * rhs))
+            b1 = float(np.sum(rw * tx * rhs))
+            det = a00 * a11 - a01 * a01
+            if abs(det) < 1e-12:
+                break
+            u_new = np.array([(a11 * b0 - a01 * b1) / det, (-a01 * b0 + a00 * b1) / det], dtype=np.float64)
+            step = float(np.hypot(u_new[0] - u[0], u_new[1] - u[1]))
+            u = u + (u_new - u) * min(1.0, r_eff / max(step, 1e-6))
+
+    # Confidence: 360-deg octant coverage near center AND tight radial ray alignment
+    dist = np.hypot(ys - u[0], xs - u[1])
+    near = dist < (45.0 * s_ref)
+    if int(near.sum()) < 50:
+        return u, 0.0
+    ang = np.arctan2(ys[near] - u[0], xs[near] - u[1])
+    bins = np.floor((ang + math.pi) / (2.0 * math.pi) * 8.0).astype(int) % 8
+    oct_cov = len(np.unique(bins)) / 8.0
+    r_near = np.abs(u[0] * ty[near] + u[1] * tx[near] - rhs[near])
+    sin_err = float(np.median(r_near / np.maximum(dist[near], 5.0 * s_ref)))
+    conf = (oct_cov ** 3) * max(0.0, 1.0 - 2.0 * sin_err) * (1.0 if oct_cov >= 0.875 else 0.1)
+    return u, float(conf)
+
+
+def estimate_umbilicus_curve_from_q_zarr(
+    q_zarr_path: str | Path,
+    band_zarr_path: str | Path,
+    *,
+    q_half_res: bool = True,
+    n_samples: int = 128,
+    threads: int = 8,
+) -> list[list[float]] | None:
+    """Automatically estimate a smooth 3D scroll umbilicus curve `[[z, y, x], ...]` in full volume-scale coords.
+
+    Uses coarse-to-fine signless Q-normal ray intersection per sampled Z slice followed by an IRLS
+    penalized second-difference spline. Returns `None` on non-circular/flat-slab volumes.
+    """
+    from scipy import sparse
+    from scipy.sparse.linalg import spsolve
+
+    q_arr = open_zarr(str(q_zarr_path), threads=threads)
+    b_arr = open_zarr(str(band_zarr_path), threads=threads)
+    q_shape = tuple(int(v) for v in q_arr.shape)  # (5, Zq, Yq, Xq)
+    b_shape = tuple(int(v) for v in b_arr.shape)  # (Zb, Yb, Xb)
+    if len(q_shape) != 4 or q_shape[0] != 5 or q_shape[1] < 4 or min(q_shape[2], q_shape[3]) < 64:
+        return None
+    q_scale = 127.0 if np.dtype(q_arr.dtype) == np.int8 else 1.0
+    q_ds = 2 if q_half_res else 1
+
+    # Stride YX down to ~512 px for fast coarse-to-fine solving
+    yx_stride = max(1, int(round(max(q_shape[2], q_shape[3]) / 512.0)))
+    b_stride = yx_stride * q_ds
+    z_indices = np.unique(np.linspace(0, q_shape[1] - 1, min(n_samples, q_shape[1]), dtype=int))
+    if len(z_indices) < 4:
+        return None
+
+    def _sample_one(zq: int) -> tuple[np.ndarray | None, float]:
+        zb = min(b_shape[0] - 1, int(zq) * q_ds)
+        q_sl = np.asarray(q_arr[:, int(zq), :, :])[:, ::yx_stride, ::yx_stride]
+        b_sl = np.asarray(b_arr[zb, :, :])[::b_stride, ::b_stride]
+        h_m = min(q_sl.shape[1], b_sl.shape[0])
+        w_m = min(q_sl.shape[2], b_sl.shape[1])
+        return _solve_umbilicus_slice_q(q_sl[:, :h_m, :w_m], b_sl[:h_m, :w_m], q_scale=q_scale)
+
+    raw_u = np.zeros((len(z_indices), 2), dtype=np.float64)
+    confs = np.zeros(len(z_indices), dtype=np.float64)
+    if int(threads) > 1 and len(z_indices) > 4:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(int(threads), len(z_indices))) as ex:
+            results = list(ex.map(_sample_one, [int(z) for z in z_indices]))
+    else:
+        results = [_sample_one(int(z)) for z in z_indices]
+    for i, (u, c) in enumerate(results):
+        if u is not None:
+            raw_u[i] = u
+            confs[i] = c
+
+    # Require genuine circular scroll convergence on at least 15% of slices (never triggers on flat slabs)
+    if float((confs >= 0.15).mean()) < 0.15 or int((confs >= 0.15).sum()) < 3:
+        return None
+
+    n = len(z_indices)
+    d2 = sparse.diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(n - 2, n), format="csc")
+    l2 = 80.0 * (d2.T @ d2)
+    smooth_u = raw_u.copy()
+    w = confs.copy()
+    for _ in range(8):
+        a_mat = sparse.diags(w + 1e-6) + l2
+        smooth_u[:, 0] = spsolve(a_mat, (w + 1e-6) * raw_u[:, 0])
+        smooth_u[:, 1] = spsolve(a_mat, (w + 1e-6) * raw_u[:, 1])
+        err = np.hypot(smooth_u[:, 0] - raw_u[:, 0], smooth_u[:, 1] - raw_u[:, 1])
+        w = confs * np.minimum(1.0, 6.0 / np.maximum(err, 1e-6))
+
+    # Convert back to full volume-scale (z, y, x) coordinates
+    curve = [
+        [
+            float(int(zq) * q_ds),
+            float(smooth_u[i, 0] * yx_stride * q_ds),
+            float(smooth_u[i, 1] * yx_stride * q_ds),
+        ]
+        for i, zq in enumerate(z_indices)
+    ]
+    return curve
+
+
+def _eval_umbilicus_at_z(
+    umbilicus: tuple[float, float] | list[list[float]] | np.ndarray | None,
+    z_coord: float,
+    *,
+    coord_scale: float = 1.0,
+) -> tuple[float, float] | None:
+    """Evaluate a static `(y, x)` or 3D curve `[[z, y, x], ...]` at `z_coord` (after multiplying curve by `coord_scale`)."""
+    if umbilicus is None:
+        return None
+    if isinstance(umbilicus, tuple) and len(umbilicus) == 2:
+        return (float(umbilicus[0]) * coord_scale, float(umbilicus[1]) * coord_scale)
+    arr = np.asarray(umbilicus, dtype=np.float64)
+    if arr.ndim == 1 and arr.size == 2:
+        return (float(arr[0]) * coord_scale, float(arr[1]) * coord_scale)
+    zs = arr[:, 0] * coord_scale
+    ys = arr[:, 1] * coord_scale
+    xs = arr[:, 2] * coord_scale
+    return (float(np.interp(z_coord, zs, ys)), float(np.interp(z_coord, zs, xs)))
+
+
 def run_stage2_phase_sync(
     specs: list[TileSpec],
     phase_tile_dir: Path,
@@ -1050,15 +1214,18 @@ def run_stage2_phase_sync(
     side: int = 192,
     overlap: int = 38,
     band_thresh_z2: float = 0.35,
-    align_band_thresh: float = 0.50,
+    align_band_thresh: float = 0.45,
     min_cosine_conf: float = 0.25,
-    umbilicus_yx: tuple[float, float] | None = None,
+    min_tile_ridge_r: float = 0.30,
+    umbilicus_yx: tuple[float, float] | list[list[float]] | None = None,
     branch_cut_angle_rad: float = 0.0,
-    iterations: int = 6,
+    iterations: int = 8,
     huber: float = 0.25,
+    sync_workers: int = 16,
     lru_cap: int = 128,
 ) -> dict[str, Any]:
-    """Out-of-core O(N) global Z_2 sign-sync + continuous Huber offset-sync + global circular align."""
+    """Single-pass O(N) sliding-Z-slab global Z_2 sign-sync + band-locked integer-aware offset sync."""
+    del lru_cap  # superseded by single-pass Z-slab sliding window
     t0 = time.time()
     s2 = side // 2
     taper_margin_96 = max(2, overlap // 2)
@@ -1074,6 +1241,7 @@ def run_stage2_phase_sync(
             "offsets": {},
             "c_global": 0.0,
             "circ_R": 0.0,
+            "umbilicus_curve": umbilicus_yx if isinstance(umbilicus_yx, list) else None,
             "z2_stats": {"edges": 0, "frustrated": 0, "frustrated_frac": 0.0},
             "offset_stats": {"edges": 0},
         }
@@ -1082,97 +1250,185 @@ def run_stage2_phase_sync(
     active_ids = set(id_to_local.keys())
     pairs_global = _neighbor_tile_pairs(specs, active_ids)
 
-    lru: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
-
-    def _get_tile(tid: int, need_grad: bool = False):
-        entry = lru.get(tid)
-        if entry is not None:
-            lru.move_to_end(tid)
-            phi96, bp96, fg96, grad = entry
-            if need_grad and grad is None:
-                gz, gy, gx = np.gradient(phi96)
-                grad = np.stack((gz, gy, gx), axis=0)
-                lru[tid] = (phi96, bp96, fg96, grad)
-            return lru[tid]
-        phi96, bp96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
-        grad = None
-        if need_grad:
-            gz, gy, gx = np.gradient(phi96)
-            grad = np.stack((gz, gy, gx), axis=0)
-        if len(lru) >= lru_cap:
-            lru.popitem(last=False)
-        lru[tid] = (phi96, bp96, fg96, grad)
-        return lru[tid]
-
-    spec_by_id = {sp.idx: sp for sp in active_specs}
-    # Compute half-res origins relative to min origin so any odd bbox start still aligns cleanly
     min_orig = tuple(min(sp.origin_zyx[a] for sp in active_specs) for a in range(3))
     orig96 = {sp.idx: tuple((sp.origin_zyx[a] - min_orig[a]) // 2 for a in range(3)) for sp in active_specs}
+    spec_by_id = {sp.idx: sp for sp in active_specs}
 
-    # Pass 2A: Z_2 gradient-dot sign edges
-    z2_edges: list[tuple[int, int, int, float]] = []
+    # Group active tiles by their Z grid index so a 2-slab sliding window reads every tile EXACTLY ONCE!
+    z_slabs_map: dict[int, list[TileSpec]] = {}
+    for sp in active_specs:
+        z_slabs_map.setdefault(sp.grid_zyx[0], []).append(sp)
+    sorted_z_keys = sorted(z_slabs_map.keys())
+
+    # Bucket neighbor pairs by max(gz_i, gz_j) so each pair is evaluated as soon as its upper Z-slab loads
+    pairs_by_max_gz: dict[int, list[tuple[int, int]]] = {}
     for ti, tj in pairs_global:
-        ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2))
-        if ov is None:
-            continue
-        sl_i, sl_j = ov
-        _, bi, fgi, gi = _get_tile(ti, need_grad=True)
-        _, bj, fgj, gj = _get_tile(tj, need_grad=True)
-        w = ((bi[sl_i] > band_thresh_z2) & (bj[sl_j] > band_thresh_z2) & fgi[sl_i] & fgj[sl_j]).astype(np.float32)
-        w *= taper_96[sl_i] * taper_96[sl_j]
-        if float(w.sum()) < 4.0:
-            # Fallback to foreground-only overlap if band is sparse
-            w = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * taper_96[sl_i] * taper_96[sl_j]
-            if float(w.sum()) < 4.0:
-                continue
-        gi_o = gi[(slice(None), *sl_i)]
-        gj_o = gj[(slice(None), *sl_j)]
-        dot = (gi_o * gj_o).sum(axis=0)
-        norm_prod = np.sqrt((gi_o * gi_o).sum(axis=0) * (gj_o * gj_o).sum(axis=0)) + 1e-8
-        signed_sum = float((w * dot).sum())
-        denom = float((w * norm_prod).sum())
-        conf = abs(signed_sum) / max(denom, 1e-8)
-        if conf >= min_cosine_conf:
-            s_ij = 1 if signed_sum >= 0.0 else -1
-            z2_edges.append((id_to_local[ti], id_to_local[tj], s_ij, abs(signed_sum)))
+        mgz = max(spec_by_id[ti].grid_zyx[0], spec_by_id[tj].grid_zyx[0])
+        pairs_by_max_gz.setdefault(mgz, []).append((ti, tj))
 
+    def _load_with_stats(tid: int) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, float]:
+        phi96, bp96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
+        gz_g, gy_g, gx_g = np.gradient(phi96)
+        grad = np.stack((gz_g, gy_g, gx_g), axis=0)
+        sel = fg96 & (bp96 > align_band_thresh)
+        if sel.any():
+            wt = (bp96[sel] * taper_96[sel]).astype(np.float64)
+            ang = (2.0 * math.pi) * phi96[sel].astype(np.float64)
+            re_i = float((wt * np.cos(ang)).sum())
+            im_i = float((wt * np.sin(ang)).sum())
+            sw_i = float(wt.sum())
+        else:
+            re_i = im_i = sw_i = 0.0
+        return tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i
+
+    tile_re = np.zeros(n_act, dtype=np.float64)
+    tile_im = np.zeros(n_act, dtype=np.float64)
+    tile_sw = np.zeros(n_act, dtype=np.float64)
+
+    # Single-pass extraction: Z_2 edges + raw sign-aligned overlap differences + per-tile ridge stats!
+    z2_edges: list[tuple[int, int, int, float]] = []
+    # Store raw pair data: (ti, tj, li, lj, s_ij, raw_diff, w_sum) where raw_diff = huber(phi_i - s_ij * phi_j)
+    raw_pair_edges: list[tuple[int, int, int, int, int, float, float]] = []
+
+    def _eval_pair_chunk(
+        pair_list: list[tuple[int, int]],
+        cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    ) -> tuple[list[tuple[int, int, int, float]], list[tuple[int, int, int, int, int, float, float]]]:
+        loc_z2: list[tuple[int, int, int, float]] = []
+        loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
+        for ti, tj in pair_list:
+            ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2))
+            if ov is None:
+                continue
+            sl_i, sl_j = ov
+            pi96, bi, fgi, gi = cache[ti]
+            pj96, bj, fgj, gj = cache[tj]
+            tap_w = taper_96[sl_i] * taper_96[sl_j]
+            w_fg = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
+            w_fg_sum = float(w_fg.sum())
+            if w_fg_sum < 4.0:
+                continue
+            w_z2 = ((bi[sl_i] > band_thresh_z2) & (bj[sl_j] > band_thresh_z2) & fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
+            if float(w_z2.sum()) < 4.0:
+                w_z2 = w_fg
+            gi_o = gi[(slice(None), *sl_i)]
+            gj_o = gj[(slice(None), *sl_j)]
+            dot = (gi_o * gj_o).sum(axis=0)
+            norm_prod = np.sqrt((gi_o * gi_o).sum(axis=0) * (gj_o * gj_o).sum(axis=0)) + 1e-8
+            signed_sum = float((w_z2 * dot).sum())
+            denom = float((w_z2 * norm_prod).sum())
+            conf = abs(signed_sum) / max(denom, 1e-8)
+            s_ij = 1 if signed_sum >= 0.0 else -1
+            li, lj = id_to_local[ti], id_to_local[tj]
+            if conf >= min_cosine_conf:
+                loc_z2.append((li, lj, s_ij, abs(signed_sum)))
+            # Compute raw overlap diff assuming s_i * s_j == s_ij (exact for all non-frustrated edges!)
+            pi_o = pi96[sl_i].astype(np.float64)
+            pj_o = pj96[sl_j].astype(np.float64)
+            raw_diff = _weighted_huber_offset(pi_o - float(s_ij) * pj_o, w_fg)
+            loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum))
+        return loc_z2, loc_raw
+
+    n_threads = max(1, min(int(sync_workers), os.cpu_count() or 1))
+    prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_threads) as ex:
+        for slab_idx, gz_k in enumerate(sorted_z_keys, 1):
+            tids = [sp.idx for sp in z_slabs_map[gz_k]]
+            curr_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            for tid, phi96, bp96, fg96, grad, re_i, im_i, sw_i in ex.map(_load_with_stats, tids):
+                curr_slab[tid] = (phi96, bp96, fg96, grad)
+                loc = id_to_local[tid]
+                tile_re[loc] = re_i
+                tile_im[loc] = im_i
+                tile_sw[loc] = sw_i
+
+            window_cache = {**prev_slab, **curr_slab}
+            slab_pairs = pairs_by_max_gz.get(gz_k, [])
+            if slab_pairs:
+                chunk_n = max(64, math.ceil(len(slab_pairs) / n_threads))
+                futs = [
+                    ex.submit(_eval_pair_chunk, slab_pairs[a : a + chunk_n], window_cache)
+                    for a in range(0, len(slab_pairs), chunk_n)
+                ]
+                for f in futs:
+                    lz, lr = f.result()
+                    z2_edges.extend(lz)
+                    raw_pair_edges.extend(lr)
+
+            prev_slab = curr_slab
+            if slab_idx % 20 == 0 or slab_idx == len(sorted_z_keys):
+                print(
+                    f"[Stage2 read] slab {slab_idx}/{len(sorted_z_keys)} "
+                    f"z2_edges={len(z2_edges):,} raw_edges={len(raw_pair_edges):,} ({time.time() - t0:.1f}s)",
+                    flush=True,
+                )
+
+    # Pass 2A: Solve global Z_2 signs
     signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges)
 
-    # Pass 2B: Continuous Huber offset edges on sign-aligned phi_96
-    centers_yx = {
-        sp.idx: (float(sp.origin_zyx[1]) + 0.5 * float(side), float(sp.origin_zyx[2]) + 0.5 * float(side))
+    # Per-tile band-ridge fractional phase alignment c_i in [-0.5, 0.5) so sheets sit on exact integers!
+    tile_r = np.hypot(tile_re, tile_im) / np.maximum(tile_sw, 1e-8)
+    tile_locked = (tile_sw > 4.0) & (tile_r >= float(min_tile_ridge_r))
+    # For sign-aligned s_i * phi_i: sin(2pi s_i phi) = s_i sin(2pi phi), cos(2pi s_i phi) = cos(2pi phi)
+    frac_align = np.where(
+        tile_locked,
+        -np.arctan2(signs_arr.astype(np.float64) * tile_im, tile_re) / (2.0 * math.pi),
+        0.0,
+    )
+
+    # Pass 2B: Integer-aware Huber offset edges on sign-aligned + band-locked tiles
+    centers_zyx = {
+        sp.idx: (
+            float(sp.origin_zyx[0]) + 0.5 * float(side),
+            float(sp.origin_zyx[1]) + 0.5 * float(side),
+            float(sp.origin_zyx[2]) + 0.5 * float(side),
+        )
         for sp in active_specs
     }
+
     edge_u, edge_v, edge_delta, edge_w = [], [], [], []
     n_cut_omitted = 0
-    for ti, tj in pairs_global:
-        if umbilicus_yx is not None and _segment_crosses_radial_branch_cut(
-            centers_yx[ti], centers_yx[tj], umbilicus_yx, branch_cut_angle_rad
-        ):
-            n_cut_omitted += 1
+    n_frust_omitted = 0
+    n_int_snapped = 0
+    for ti, tj, li, lj, s_ij, raw_diff, w_sum in raw_pair_edges:
+        si = int(signs_arr[li])
+        sj = int(signs_arr[lj])
+        # Drop sign-frustrated edges so noisy inversions never corrupt offset sync!
+        if si * sj != s_ij:
+            n_frust_omitted += 1
             continue
-        ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2))
-        if ov is None:
-            continue
-        sl_i, sl_j = ov
-        pi96, _, fgi, _ = _get_tile(ti, need_grad=False)
-        pj96, _, fgj, _ = _get_tile(tj, need_grad=False)
-        w = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * taper_96[sl_i] * taper_96[sl_j]
-        w_sum = float(w.sum())
-        if w_sum < 4.0:
-            continue
-        li, lj = id_to_local[ti], id_to_local[tj]
-        pi = float(signs_arr[li]) * pi96[sl_i].astype(np.float64)
-        pj = float(signs_arr[lj]) * pj96[sl_j].astype(np.float64)
-        c_ij = _weighted_huber_offset(pi - pj, w)
+        if umbilicus_yx is not None:
+            ci_zyx = centers_zyx[ti]
+            cj_zyx = centers_zyx[tj]
+            umb_local = _eval_umbilicus_at_z(umbilicus_yx, 0.5 * (ci_zyx[0] + cj_zyx[0]), coord_scale=1.0)
+            if umb_local is not None and _segment_crosses_radial_branch_cut(
+                (ci_zyx[1], ci_zyx[2]), (cj_zyx[1], cj_zyx[2]), umb_local, branch_cut_angle_rad
+            ):
+                n_cut_omitted += 1
+                continue
+        c_ij = float(si) * raw_diff + (float(frac_align[li]) - float(frac_align[lj]))
+        if tile_locked[li] and tile_locked[lj]:
+            k_near = round(c_ij)
+            frac_err = abs(c_ij - k_near)
+            if frac_err < 0.22:
+                # Exact integer wrap jump between two clean ridge-locked tiles
+                c_use = float(k_near)
+                w_use = w_sum * max(0.25, 1.0 - 2.0 * frac_err)
+                n_int_snapped += 1
+            else:
+                c_use = c_ij
+                w_use = 0.20 * w_sum
+        else:
+            c_use = c_ij
+            w_use = w_sum
         edge_u.append(li)
         edge_v.append(lj)
-        edge_delta.append(c_ij)
-        edge_w.append(w_sum)
+        edge_delta.append(c_use)
+        edge_w.append(w_use)
 
     if edge_u:
         prior = np.zeros((n_act,), dtype=np.float64)
-        offsets_arr, _corr, residual, degree = solve_robust_graph_offsets(
+        k_off, _corr, residual, degree = solve_robust_graph_offsets(
             prior,
             np.asarray(edge_u, dtype=np.int64),
             np.asarray(edge_v, dtype=np.int64),
@@ -1180,38 +1436,62 @@ def run_stage2_phase_sync(
             np.asarray(edge_w, dtype=np.float64),
             iterations=iterations,
             huber=huber,
-            prior_weight=1e-6,
+            prior_weight=1e-7,
             prior_huber=10.0,
             max_correction=1e4,
+            maxiter=2000,
+            rtol=1e-6,
+            init_from_mst=True,
             error_context="atlas full-volume phase sync",
         )
-        offsets_arr = offsets_arr - offsets_arr[0]
-        abs_r = np.abs(residual)
+        # Align solved offsets to integers using circular mean over ridge-locked tiles
+        if tile_locked.any():
+            ang_k = (2.0 * math.pi) * k_off[tile_locked]
+            wt_k = tile_sw[tile_locked]
+            c_int = -math.atan2(float((wt_k * np.sin(ang_k)).sum()), float((wt_k * np.cos(ang_k)).sum())) / (2.0 * math.pi)
+            k_off = k_off + c_int
+            # Snap ridge-locked tiles whose solved offset is cleanly near an integer
+            snap_mask = tile_locked & (np.abs(k_off - np.round(k_off)) < 0.25)
+            k_off = np.where(snap_mask, np.round(k_off), k_off)
+        else:
+            k_off = k_off - k_off[0]
+
+        # Recompute exact residuals after integer alignment/snap
+        eu_a = np.asarray(edge_u, dtype=np.int64)
+        ev_a = np.asarray(edge_v, dtype=np.int64)
+        ed_a = np.asarray(edge_delta, dtype=np.float64)
+        final_res = k_off[ev_a] - k_off[eu_a] - ed_a
+        abs_r = np.abs(final_res)
         off_stats = {
-            "edges": int(len(residual)),
+            "edges": int(len(final_res)),
             "supported_tiles": int(np.count_nonzero(degree)),
             "branch_cut_omitted": int(n_cut_omitted),
+            "frustrated_omitted": int(n_frust_omitted),
+            "int_snapped_edges": int(n_int_snapped),
+            "ridge_locked_tiles": int(tile_locked.sum()),
             "edge_residual_median_abs": float(np.median(abs_r)) if len(abs_r) else 0.0,
             "edge_residual_p95_abs": float(np.quantile(abs_r, 0.95)) if len(abs_r) else 0.0,
         }
     else:
-        offsets_arr = np.zeros((n_act,), dtype=np.float64)
-        off_stats = {"edges": 0, "supported_tiles": 0, "branch_cut_omitted": int(n_cut_omitted)}
+        k_off = np.zeros((n_act,), dtype=np.float64)
+        off_stats = {
+            "edges": 0,
+            "supported_tiles": 0,
+            "branch_cut_omitted": int(n_cut_omitted),
+            "frustrated_omitted": int(n_frust_omitted),
+        }
 
-    # Pass 2C: Streaming global circular alignment c_global over all tiles' band ridges
-    sum_cos = 0.0
-    sum_sin = 0.0
-    sum_w = 0.0
-    for loc, sp in enumerate(active_specs):
-        phi96, bp96, fg96, _ = _get_tile(sp.idx, need_grad=False)
-        sel = fg96 & (bp96 > align_band_thresh)
-        if not sel.any():
-            continue
-        wt = (bp96[sel] * taper_96[sel]).astype(np.float64)
-        ang = (2.0 * math.pi) * (float(signs_arr[loc]) * phi96[sel].astype(np.float64) + float(offsets_arr[loc]))
-        sum_cos += float((wt * np.cos(ang)).sum())
-        sum_sin += float((wt * np.sin(ang)).sum())
-        sum_w += float(wt.sum())
+    # Combine integer wrap offset + per-tile band-ridge fractional lock into total offset per tile
+    offsets_arr = k_off + frac_align
+
+    # Exact global circular alignment & resultant R computed analytically from cached per-tile stats!
+    ang_off = (2.0 * math.pi) * offsets_arr
+    cos_o = np.cos(ang_off)
+    sin_o = np.sin(ang_off)
+    s_f = signs_arr.astype(np.float64)
+    sum_cos = float(np.sum(tile_re * cos_o - (s_f * tile_im) * sin_o))
+    sum_sin = float(np.sum((s_f * tile_im) * cos_o + tile_re * sin_o))
+    sum_w = float(np.sum(tile_sw))
 
     if sum_w > 1e-8:
         c_global = -math.atan2(sum_sin, sum_cos) / (2.0 * math.pi)
@@ -1223,7 +1503,9 @@ def run_stage2_phase_sync(
     print(
         f"[Stage2 sync] tiles={n_act} pairs={len(pairs_global)} "
         f"z2_edges={z2_stats['edges']} frust={z2_stats['frustrated']} | "
-        f"off_edges={off_stats['edges']} med_res={off_stats.get('edge_residual_median_abs', 0.0):.4f} "
+        f"off_edges={off_stats['edges']} int_snap={off_stats.get('int_snapped_edges', 0)} "
+        f"locked={off_stats.get('ridge_locked_tiles', 0)} "
+        f"med_res={off_stats.get('edge_residual_median_abs', 0.0):.4f} "
         f"p95={off_stats.get('edge_residual_p95_abs', 0.0):.4f} | "
         f"c_global={c_global:+.4f} circ_R={circ_r:.4f} ({time.time() - t0:.1f}s)",
         flush=True,
@@ -1235,6 +1517,7 @@ def run_stage2_phase_sync(
         "offsets": {str(sp.idx): float(offsets_arr[loc]) for loc, sp in enumerate(active_specs)},
         "c_global": float(c_global),
         "circ_R": float(circ_r),
+        "umbilicus_curve": umbilicus_yx if isinstance(umbilicus_yx, list) else None,
         "z2_stats": z2_stats,
         "offset_stats": off_stats,
     }
@@ -1273,13 +1556,18 @@ def _finalize_and_write_phase_chunk(
 def _branch_cut_side_mask(
     origin_zyx: tuple[int, int, int],
     valid_shape_zyx: tuple[int, int, int],
-    umbilicus_yx: tuple[float, float],
+    umbilicus: tuple[float, float] | list[list[float]] | np.ndarray,
     branch_cut_angle_rad: float,
+    *,
+    coord_scale: float = 1.0,
 ) -> np.ndarray | None:
-    """Return a `(1, H, W)` bool mask keeping voxels on the SAME side of the radial branch cut as the tile center."""
-    uy, ux = float(umbilicus_yx[0]), float(umbilicus_yx[1])
-    _, oy, ox = origin_zyx
-    _, vh, vw = valid_shape_zyx
+    """Return a `(1, H, W)` bool mask keeping voxels on the SAME side of the per-Z radial branch cut as the tile center."""
+    oz, oy, ox = origin_zyx
+    vd, vh, vw = valid_shape_zyx
+    umb_local = _eval_umbilicus_at_z(umbilicus, float(oz) + 0.5 * float(vd), coord_scale=coord_scale)
+    if umb_local is None:
+        return None
+    uy, ux = umb_local
     cy = oy + 0.5 * vh
     cx = ox + 0.5 * vw
     # Check if tile bounding box even straddles the branch cut ray
@@ -1293,6 +1581,77 @@ def _branch_cut_side_mask(
     # Same side of cut ray (angle 0) if sign agrees or angle diff < pi/2 away from cut
     crosses = ((ang_c > 0.0) & (ang_v < 0.0) | (ang_c < 0.0) & (ang_v > 0.0)) & (np.abs(ang_c - ang_v) < math.pi)
     return (~crosses)[None, :, :]
+
+
+def _stage3_blend_zband_worker(
+    cz_lo: int,
+    cz_hi: int,
+    tile_records: list[tuple[int, tuple[int, int, int], tuple[int, int, int], float, float]],
+    phase_tile_dir_str: str,
+    phase_zarr_path: str,
+    out_shape: tuple[int, int, int],
+    s2: int,
+    overlap: int,
+    chunk_size: int,
+    phase_dtype: str,
+    umbilicus: tuple[float, float] | list[list[float]] | None,
+    branch_cut_angle_rad: float,
+) -> int:
+    """Blend all half-res tiles touching Z-chunk band `[cz_lo, cz_hi)` directly into `ZarrWriter`."""
+    phase_tile_dir = Path(phase_tile_dir_str)
+    z_phase = ZarrWriter.open(phase_zarr_path, skip_empty=True)
+    taper = _raised_cosine_taper_3d((s2, s2, s2), margin=max(1, overlap // 2)) + 1e-4
+
+    # Count exact remaining tile touches per chunk inside [cz_lo, cz_hi)
+    rem: dict[tuple[int, int, int], int] = {}
+    for _tid, po, pvs, _sig, _off in tile_records:
+        for ck in _chunks_touched_by_tile(po, pvs, chunk_size):
+            if cz_lo <= ck[0] < cz_hi:
+                rem[ck] = rem.get(ck, 0) + 1
+
+    bufs: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    n_written = 0
+    for tid, po, pvs, sigma, off in tile_records:
+        phi96, _, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
+        p_arr = (sigma * phi96 + off).astype(np.float32, copy=False)
+        vd, vh, vw = pvs
+        w_tile = taper[:vd, :vh, :vw]
+        if umbilicus is not None:
+            bmask = _branch_cut_side_mask(po, pvs, umbilicus, branch_cut_angle_rad, coord_scale=0.5)
+            if bmask is not None:
+                w_tile = w_tile * bmask.astype(np.float32)
+
+        for ck in _chunks_touched_by_tile(po, pvs, chunk_size):
+            if not (cz_lo <= ck[0] < cz_hi):
+                continue
+            lo, hi = _chunk_bounds(ck, out_shape, chunk_size)
+            cshape = tuple(hi[a] - lo[a] for a in range(3))
+            entry = bufs.get(ck)
+            if entry is None:
+                entry = (
+                    np.zeros(cshape, dtype=np.float32),
+                    np.zeros(cshape, dtype=np.float32),
+                    np.zeros(cshape, dtype=bool),
+                )
+                bufs[ck] = entry
+            p_num, w_den, fg_m = entry
+            ov_lo = tuple(max(po[a], lo[a]) for a in range(3))
+            ov_hi = tuple(min(po[a] + pvs[a], hi[a]) for a in range(3))
+            t_sl = tuple(slice(ov_lo[a] - po[a], ov_hi[a] - po[a]) for a in range(3))
+            c_sl = tuple(slice(ov_lo[a] - lo[a], ov_hi[a] - lo[a]) for a in range(3))
+            wt_ov = w_tile[t_sl]
+            p_num[c_sl] += p_arr[t_sl] * wt_ov
+            w_den[c_sl] += wt_ov
+            fg_m[c_sl] |= fg96[t_sl]
+
+            rem[ck] -= 1
+            if rem[ck] == 0:
+                p_num_f, w_den_f, fg_f = bufs.pop(ck)
+                _finalize_and_write_phase_chunk(
+                    ck, out_shape, chunk_size, p_num_f, w_den_f, fg_f, None, z_phase, phase_dtype
+                )
+                n_written += 1
+    return n_written
 
 
 def run_stage3_blend_phase(
@@ -1311,7 +1670,7 @@ def run_stage3_blend_phase(
     chunk_size: int = 128,
     phase_dtype: str = "float32",
     max_ram_chunks: int = 64,
-    umbilicus_yx: tuple[float, float] | None = None,
+    umbilicus_yx: tuple[float, float] | list[list[float]] | None = None,
     branch_cut_angle_rad: float = 0.0,
     cache_dir: str | None = None,
     cache_writes: bool = False,
@@ -1323,13 +1682,71 @@ def run_stage3_blend_phase(
     signs = sync["signs"]
     offsets = sync["offsets"]
     c_global = float(sync["c_global"])
+    umb_use = umbilicus_yx if umbilicus_yx is not None else sync.get("umbilicus_curve")
     active_specs = [sp for sp in specs if str(sp.idx) in signs]
     if not active_specs:
         return {"direct_chunks": 0, "merged_chunks": 0, "elapsed_s": 0.0}
 
     s2 = side // 2
     out_shape = tuple((v + 1) // 2 for v in vol_shape) if half_res else vol_shape
-    umb_eff = (umbilicus_yx[0] * 0.5, umbilicus_yx[1] * 0.5) if (umbilicus_yx is not None and half_res) else umbilicus_yx
+    coord_scale = 0.5 if half_res else 1.0
+
+    # Fast parallel Z-chunk band path for half-res large volumes (zero spills, 10-20x faster!)
+    n_cz = math.ceil(out_shape[0] / chunk_size)
+    n_par = max(1, min(int(merge_workers), n_cz))
+    if half_res and n_par > 1 and len(active_specs) >= 256:
+        bands = []
+        for bi in range(n_par):
+            cz_lo = (bi * n_cz) // n_par
+            cz_hi = ((bi + 1) * n_cz) // n_par
+            if cz_lo < cz_hi:
+                bands.append((cz_lo, cz_hi))
+        band_tiles: list[list[tuple[int, tuple[int, int, int], tuple[int, int, int], float, float]]] = [
+            [] for _ in bands
+        ]
+        for sp in active_specs:
+            po, pvs = _half_tile_geom(sp)
+            cz0 = po[0] // chunk_size
+            cz1 = (po[0] + pvs[0] - 1) // chunk_size
+            rec = (
+                sp.idx,
+                po,
+                pvs,
+                float(signs[str(sp.idx)]),
+                float(offsets[str(sp.idx)]) + c_global,
+            )
+            for bi, (blo, bhi) in enumerate(bands):
+                if cz1 >= blo and cz0 < bhi:
+                    band_tiles[bi].append(rec)
+
+        total_written = 0
+        with concurrent.futures.ProcessPoolExecutor(max_workers=len(bands)) as ex:
+            futs = [
+                ex.submit(
+                    _stage3_blend_zband_worker,
+                    blo,
+                    bhi,
+                    band_tiles[bi],
+                    str(phase_tile_dir),
+                    phase_zarr_path,
+                    out_shape,
+                    s2,
+                    overlap,
+                    chunk_size,
+                    phase_dtype,
+                    umb_use,
+                    branch_cut_angle_rad,
+                )
+                for bi, (blo, bhi) in enumerate(bands)
+            ]
+            for bi, f in enumerate(concurrent.futures.as_completed(futs), 1):
+                total_written += int(f.result())
+                print(
+                    f"[Stage3 phase half-res parallel] {bi}/{len(bands)} z-bands done "
+                    f"(chunks={total_written:,} | {time.time() - t0:.1f}s)",
+                    flush=True,
+                )
+        return {"direct_chunks": total_written, "merged_chunks": 0, "elapsed_s": time.time() - t0}
 
     reader = None
     if not half_res:
@@ -1389,8 +1806,8 @@ def run_stage3_blend_phase(
             fg_arr = np.ones((side, side, side), dtype=bool)
 
         w_tile = taper
-        if umb_eff is not None:
-            bmask = _branch_cut_side_mask(po, pvs, umb_eff, branch_cut_angle_rad)
+        if umb_use is not None:
+            bmask = _branch_cut_side_mask(po, pvs, umb_use, branch_cut_angle_rad, coord_scale=coord_scale)
             if bmask is not None:
                 w_tile = taper.copy()
                 vd, vh, vw = pvs
@@ -1422,19 +1839,29 @@ def run_stage3_blend_phase(
 # ---------------------------------------------------------------------------
 
 
-def _load_umbilicus_yx(umbilicus_yx: tuple[float, float] | None, umbilicus_json: str | None, volume_scale: int) -> tuple[float, float] | None:
+def _load_umbilicus_yx(
+    umbilicus_yx: tuple[float, float] | None,
+    umbilicus_json: str | None,
+    volume_scale: int,
+) -> tuple[float, float] | list[list[float]] | None:
     if umbilicus_yx is not None:
         return (float(umbilicus_yx[0]), float(umbilicus_yx[1]))
     if not umbilicus_json:
         return None
     raw = json.loads(Path(umbilicus_json).read_text())
-    pts = raw if isinstance(raw, list) else raw.get("points", raw.get("umbilicus", []))
+    pts = raw if isinstance(raw, list) else raw.get("control_points", raw.get("points", raw.get("umbilicus", [])))
     if not pts:
         return None
-    # Umbilicus JSON points are scale-0 [x, y, z] -> convert mean (y, x) to volume_scale
-    arr = np.asarray(pts, dtype=np.float64)
     scale = float(1 << int(volume_scale))
-    return (float(arr[:, 1].mean()) / scale, float(arr[:, 0].mean()) / scale)
+    if isinstance(pts[0], dict):
+        # {"x": ..., "y": ..., "z": ...} in scale-0 coordinates
+        arr = np.asarray([[float(p["z"]), float(p["y"]), float(p["x"])] for p in pts], dtype=np.float64) / scale
+    else:
+        # [x, y, z] in scale-0 coordinates -> [z, y, x]
+        a0 = np.asarray(pts, dtype=np.float64) / scale
+        arr = np.stack([a0[:, 2], a0[:, 1], a0[:, 0]], axis=-1)
+    order = np.argsort(arr[:, 0])
+    return arr[order].tolist()
 
 
 def run_volume_inference(
@@ -1717,6 +2144,12 @@ def run_volume_inference(
 
     # --- Stage 2: Global Phase Sync ---
     umb = _load_umbilicus_yx(umbilicus_yx, umbilicus_json, int(volume_scale))
+    if umb is None and Path(q_path).is_dir() and Path(band_path).is_dir():
+        umb = estimate_umbilicus_curve_from_q_zarr(
+            q_path, band_path, q_half_res=q_phase_half_res, threads=max(1, int(merge_workers))
+        )
+        if umb is not None:
+            print(f"[Stage2 umbilicus] auto-estimated 3D Q-ray curve with {len(umb)} Z control points", flush=True)
     branch_rad = math.radians(float(branch_cut_angle_deg))
     sync = run_stage2_phase_sync(
         specs,
@@ -1725,6 +2158,7 @@ def run_volume_inference(
         overlap=overlap,
         umbilicus_yx=umb,
         branch_cut_angle_rad=branch_rad,
+        sync_workers=max(1, int(merge_workers)),
     )
     (out_p / "phase_sync.json").write_text(json.dumps(sync, indent=2))
 

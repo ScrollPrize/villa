@@ -460,3 +460,89 @@ def test_infer_volume_real_atlas_v14_ckpt_and_int8_q(tmp_path):
     assert rq.dtype == np.int8 and rq.shape == (5, *half_shape)
     fg_half = fg.reshape(half_shape[0], 2, half_shape[1], 2, half_shape[2], 2).any(axis=(1, 3, 5))
     assert not (rq[:, ~fg_half] != 0).any()
+
+
+def test_mst_robust_graph_solver_converges_on_large_span():
+    """Verify MST-initialized sparse IRLS converges cleanly on a large 3D grid spanning >100 wraps."""
+    from vesuvius.neural_tracing.winding_models._robust_graph_solver import solve_robust_graph_offsets
+
+    # 30 x 12 x 12 = 4,320 nodes with true offsets spanning 120 wraps + 1% outlier edges
+    gz, gy, gx = 30, 12, 12
+    n = gz * gy * gx
+    zz, yy, xx = np.meshgrid(np.arange(gz), np.arange(gy), np.arange(gx), indexing="ij")
+    true_off = (3.0 * zz + 2.5 * yy - 1.5 * xx).reshape(-1).astype(np.float64)
+
+    eu, ev, ed, ew = [], [], [], []
+    idx = np.arange(n).reshape(gz, gy, gx)
+    for a, b in (
+        (idx[:-1].ravel(), idx[1:].ravel()),
+        (idx[:, :-1].ravel(), idx[:, 1:].ravel()),
+        (idx[:, :, :-1].ravel(), idx[:, :, 1:].ravel()),
+    ):
+        eu.append(a)
+        ev.append(b)
+        ed.append(true_off[b] - true_off[a])
+        ew.append(np.full_like(a, 100.0, dtype=np.float64))
+    eu = np.concatenate(eu)
+    ev = np.concatenate(ev)
+    ed = np.concatenate(ed)
+    ew = np.concatenate(ew)
+    # Corrupt 1% of edges with +10 wrap outliers (low weight so MST avoids them)
+    rng = np.random.default_rng(7)
+    bad = rng.random(len(ed)) < 0.01
+    ed[bad] += 10.0
+    ew[bad] = 10.0
+
+    solved, _, residual, _ = solve_robust_graph_offsets(
+        np.zeros(n), eu, ev, ed, ew,
+        iterations=6, huber=0.25, prior_weight=1e-7, max_correction=1e4, init_from_mst=True,
+    )
+    err = (solved - true_off)
+    err -= float(np.median(err))
+    assert float(np.abs(err).max()) < 0.05
+    assert float(np.median(np.abs(residual[~bad]))) < 1e-3
+
+
+def test_estimate_umbilicus_curve_from_q_zarr_curving_scroll_vs_flat(tmp_path):
+    """Verify coarse-to-fine Q-normal ray intersection tracks a curving 3D umbilicus and skips flat slabs."""
+    d, h, w = 8, 96, 96
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
+    q_arr = np.zeros((5, d, h, w), dtype=np.int8)
+    b_arr = np.zeros((d, h, w), dtype=np.uint8)
+
+    true_y = np.linspace(38.0, 58.0, d)
+    true_x = np.linspace(54.0, 42.0, d)
+    for z in range(d):
+        dy = yy - true_y[z]
+        dx = xx - true_x[z]
+        r = np.hypot(dy, dx)
+        ny = dy / np.maximum(r, 1e-4)
+        nx = dx / np.maximum(r, 1e-4)
+        # Traceless Q = n n^T - I/3 for in-plane normal (0, ny, nx)
+        q_arr[0, z] = np.rint((-1.0 / 3.0) * 127.0).astype(np.int8)
+        q_arr[1, z] = np.rint((ny * ny - 1.0 / 3.0) * 127.0).astype(np.int8)
+        q_arr[4, z] = np.rint((ny * nx) * 127.0).astype(np.int8)
+        ring = (r >= 6.0) & (r <= 34.0)
+        b_arr[z, ring] = 200
+
+    q_path = tmp_path / "Q.zarr"
+    b_path = tmp_path / "band.zarr"
+    zq = ZarrWriter.create(str(q_path), shape=q_arr.shape, chunks=q_arr.shape, dtype="int8", version=2, overwrite=True)
+    zq[:] = q_arr
+    zb = ZarrWriter.create(str(b_path), shape=b_arr.shape, chunks=b_arr.shape, dtype="uint8", version=2, overwrite=True)
+    zb[:] = b_arr
+
+    curve = IV.estimate_umbilicus_curve_from_q_zarr(q_path, b_path, q_half_res=False, n_samples=d, threads=1)
+    assert curve is not None and len(curve) == d
+    for z, (cz, cy, cx) in enumerate(curve):
+        assert abs(cy - true_y[z]) < 2.0 and abs(cx - true_x[z]) < 2.0
+
+    # Flat parallel sheets (constant normal along Y) must return None (no bogus branch cut)
+    q_flat = np.zeros_like(q_arr)
+    q_flat[0] = int(round((-1.0 / 3.0) * 127.0))
+    q_flat[1] = int(round((2.0 / 3.0) * 127.0))
+    qf_path = tmp_path / "Q_flat.zarr"
+    zqf = ZarrWriter.create(str(qf_path), shape=q_flat.shape, chunks=q_flat.shape, dtype="int8", version=2, overwrite=True)
+    zqf[:] = q_flat
+    assert IV.estimate_umbilicus_curve_from_q_zarr(qf_path, b_path, q_half_res=False, n_samples=d, threads=1) is None
+
