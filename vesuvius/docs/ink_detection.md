@@ -117,10 +117,12 @@ placeholder root `/path/to/ink_9um`, following the published layout
 root and set `out_dir` before training.
 
 `aligned21_swin_3d2d.json` selects `vesuvius_swin_3d_stem_2d`, which augments the
-local 3D stem with full-Z 3D shifted-window self-attention (`Swin3DDepthStem`)
-and mid-stage 2D shifted-window skip refinement (`Swin2DSkipRefiner`) over the
-same 2D U-Net backbone (`AdamW`, `batch_size=32`, `grad_acc_steps=2`,
-`156,250` micro-iterations = `78,125` optimizer steps).
+local 3D stem with local-to-mid-range 3D shifted-window self-attention
+(`Swin3DDepthStem`, preserving `Z=17` resolution with a `(5, 4, 4)` W-MSA /
+`(2, 2, 2)` SW-MSA pair spanning ~9–14 slices) and mid-stage 2D shifted-window
+skip refinement (`Swin2DSkipRefiner`) over the same 2D U-Net backbone (`AdamW`,
+`batch_size=32`, `grad_acc_steps=2`, `156,250` micro-iterations = `78,125`
+optimizer steps).
 
 `aligned21_fixed_scroll_prior.json` is the corpus manifest: 29
 representations across four scroll identifiers, with per-batch counts

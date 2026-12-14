@@ -355,7 +355,12 @@ class Swin2DWindowBlock(nn.Module):
 
 
 class Swin3DDepthStem(nn.Module):
-    """3D local conv stem + full-Z 3D Shifted-Window attention for curved surface tracking."""
+    """3D local conv stem + local-to-mid-range 3D Shifted-Window attention for curved surface tracking.
+
+    Preserves the Z=17 depth resolution through 4x XY patchification and one pair of
+    (5, 4, 4) W-MSA / (2, 2, 2)-shifted SW-MSA blocks (effective Z-axis receptive field
+    ~9-14 slices across window interiors, ~7-9 at window edges) before joint Z-attention pooling.
+    """
 
     def __init__(
         self,
