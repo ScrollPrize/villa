@@ -68,6 +68,65 @@ private slots:
                 != vc3d::normalizedSpiralReloadRequest(adopted, {}, {}));
     }
 
+    void InPlaceCheckpointLoadLeavesTheInterpolantToTheCheckpoint()
+    {
+        // The request the panel adopted for a resident fit built with the
+        // Default profile: the complete expanded configuration, including
+        // the session's own model_flow_field_direct_lr.
+        const QJsonObject config{
+            {"model_flow_field_direct_lr", true},
+            {"model_num_flow_stages", 9},
+            {"optimizer_learning_rate", 3e-5},
+        };
+        const QJsonObject loaded{
+            {"paths", QJsonObject{{"checkpoint", ""},
+                                  {"verified_patches", "/patches"}}},
+            {"run", QJsonObject{{"z_begin", 4000}, {"z_end", 17000},
+                                {"config", config}}},
+        };
+
+        const QJsonObject adopted =
+            vc3d::spiralSessionRequestAfterInPlaceLoad(
+                loaded, QStringLiteral("/checkpoints/loaded.ckpt"));
+
+        QCOMPARE(adopted["paths"].toObject()["checkpoint"].toString(),
+                 QStringLiteral("/checkpoints/loaded.ckpt"));
+        QCOMPARE(adopted["paths"].toObject()["verified_patches"].toString(),
+                 QStringLiteral("/patches"));
+        QCOMPARE(adopted["run"].toObject()["z_begin"].toInt(), 4000);
+        const QJsonObject adoptedConfig =
+            adopted["run"].toObject()["config"].toObject();
+        // The checkpoint decides its interpolant: a later rebuild must not
+        // restate the pre-load session's value over the checkpoint's.
+        QVERIFY(!adoptedConfig.contains("model_flow_field_direct_lr"));
+        // Everything else the session ran is kept as it was.
+        QCOMPARE(adoptedConfig["model_num_flow_stages"].toInt(), 9);
+        QCOMPARE(adoptedConfig["optimizer_learning_rate"].toDouble(), 3e-5);
+
+        // The Default profile's rebuild request is built from the attached
+        // configuration, which the load reduces the same way.
+        const QJsonObject attached =
+            vc3d::spiralConfigWithoutCheckpointOwnedKeys(config);
+        QVERIFY(!attached.contains("model_flow_field_direct_lr"));
+        QCOMPARE(attached.size(), config.size() - 1);
+        QJsonObject rebuild = adopted;
+        QJsonObject run = rebuild["run"].toObject();
+        run["config"] = attached;
+        rebuild["run"] = run;
+        // Nothing the user edited: the panel reports no pending change.
+        QCOMPARE(vc3d::normalizedSpiralReloadRequest(rebuild, {}, {}),
+                 vc3d::normalizedSpiralReloadRequest(adopted, {}, {}));
+
+        // A request without a config block gains none.
+        const QJsonObject sparse{
+            {"paths", QJsonObject{{"checkpoint", ""}}},
+            {"run", QJsonObject{{"z_begin", 4000}}},
+        };
+        QVERIFY(!vc3d::spiralSessionRequestAfterInPlaceLoad(
+                     sparse, QStringLiteral("/c.ckpt"))["run"]
+                     .toObject().contains("config"));
+    }
+
     void RunConfigurationContainsOnlyRunBoundaryFields()
     {
         const QJsonObject editorConfig{

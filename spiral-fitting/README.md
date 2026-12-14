@@ -186,13 +186,13 @@ fresh fits and checkpoints alike, and a resume or model-stage rebuild that sets
 headless resume) lets the configuration decide, as before checkpoints recorded it (logged as a
 warning). An in-session load leaves `model_flow_field_direct_lr` to the loaded checkpoint: the
 service drops the session's value from the request it would rebuild from and reports the
-checkpoint's in `applied_config`, so a rebuild that does not set it keeps the checkpoint's
-interpolant. `FIT_SPIRAL_DIRECT_LR=1` is refused for a fresh fit on a device without a fused
-kernel; on lattices its kernel does not take (a single-cell axis) it integrates direct sampling
-eagerly, slower but the same interpolant the kernels sample. The model-state digest that
-checkpoints, previews and commits carry names the interpolant, so a surface is never matched to a
-preview or commit of the other one; a Cartesian surface written before has another digest, and its
-preview is flattened and committed again once.
+checkpoint's in `applied_config`, and VC3D drops it from the session configuration, so a later
+Rebuild Fit keeps the checkpoint's interpolant. `FIT_SPIRAL_DIRECT_LR=1` is refused for a fresh fit
+on a device without a fused kernel; on lattices its kernel does not take (a single-cell axis) it
+integrates direct sampling eagerly, slower but the same interpolant the kernels sample. The
+model-state digest that checkpoints, previews and commits carry names the interpolant, so a surface
+is never matched to a preview or commit of the other one; a Cartesian surface written before has
+another digest, and its preview is flattened and committed again once.
 
 MPS has no float64. Device tensors that are float64 on CUDA take their dtype
 from `devices.float_hi()`, which is float32 on MPS;

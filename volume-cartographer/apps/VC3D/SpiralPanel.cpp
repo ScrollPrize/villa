@@ -1354,6 +1354,13 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
             [this](const QString& hostPath, qint64 iteration) {
                 _applyingResolution = true;
                 setSessionCheckpoint(hostPath);
+                // The loaded checkpoint decides its checkpoint-owned keys
+                // (its flow interpolant) from now on. Keeping the pre-load
+                // session's values here would send them back with the next
+                // Rebuild Fit, over the checkpoint's.
+                _attachedAdvancedConfig =
+                    vc3d::spiralConfigWithoutCheckpointOwnedKeys(
+                        _attachedAdvancedConfig);
                 _advancedProfiles->setSessionDefaultLabel(tr("Checkpoint"));
                 _advancedProfiles->setSessionDefault(_attachedAdvancedConfig);
                 _advancedProfiles->showSessionDefault();
@@ -1363,7 +1370,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                 // form. Adopt the canonical checkpoint path without adopting
                 // those pending edits as the session baseline.
                 _loadedSessionRequest =
-                    vc3d::spiralSessionRequestWithCheckpoint(
+                    vc3d::spiralSessionRequestAfterInPlaceLoad(
                         _loadedSessionRequest, hostPath);
                 refreshReloadRequired();
                 _warnings->setText(
