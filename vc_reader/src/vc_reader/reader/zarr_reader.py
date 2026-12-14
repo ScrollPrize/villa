@@ -40,7 +40,7 @@ import numpy as np
 from .. import _reader
 from .auth import http_url, is_remote, resolve_access
 from .memory_cache import MemoryCache
-from ._indexing import parse_index, expand_index
+from ._indexing import parse_index, parse_selection, expand_index
 from .store_metadata import StoreMetadata
 from .zarr_meta import ArrayMeta
 
@@ -79,9 +79,12 @@ class ZarrReader:
             opened = _reader.open_computed(**computed, memory_cache=cache._engine if cache is not None else None,
                                            threads=settings["threads"] or (1 if _loader_worker() else 0))
         elif opened is None:
-            opened = _reader.open_array(self.location, self._options, settings["group"], settings["level_key"],
-                                        settings["meta"], settings["attrs"])
+            opened = _reader.open_array(self.location, self._options)
         self._opened = opened
+        # The store this array is a level of, and the path the store names it by:
+        # as the group that opened it said, else as its location says.
+        self._store: str = settings["group"] or opened.store
+        self._level_key: str = settings["level_key"] if settings["level_key"] is not None else opened.level_key
         self._array = opened.array
         self.threads: int = self._array.threads
         self.meta = ArrayMeta.from_native(opened.meta)
@@ -90,9 +93,6 @@ class ZarrReader:
         self._metadata: StoreMetadata | None = settings["store_metadata"]
         self.cache_layers = opened.layers
         self.write_layer = self.cache_layers[opened.writer] if opened.writer >= 0 else None
-        for busy in opened.busy:
-            warnings.warn(f"VC3D cache {busy} is being replaced by another process (its lease is held "
-                          "exclusively); not using it", stacklevel=3)
         # Queued cache writes finish even if the reader is dropped without close().
         self._finalizer = weakref.finalize(self, _shutdown, opened, self._pid)
 
@@ -179,7 +179,6 @@ class ZarrReader:
         read_mode: str = "mmap",
         auth: Any = "auto",
         offline: bool = False,
-        refresh: bool = False,
     ) -> ZarrReader:
         """Open the Zarr v2/v3 array at ``location`` (a directory, ``http(s)://`` or ``s3://`` URL).
 
@@ -223,9 +222,9 @@ class ZarrReader:
         ``read_mode`` is how uncompressed chunk files are read: ``"mmap"``
         (persistent memory maps, the default) or ``"slab"`` (``pread``).
 
-        ``refresh`` reads the store's documents and the catalog as published now and
-        replaces the metadata kept with the volume (see :attr:`metadata`), which is
-        otherwise gathered only the first time a volume is opened.
+        A remote store is immutable to its readers: its files and chunks are read
+        once and then come from this process and ``cache_dir``. A store that
+        changes after it was read is not supported.
 
         The reader works on background threads. In a process forked after this
         call (e.g. a Linux DataLoader worker) it rebuilds them on first use.
@@ -235,13 +234,9 @@ class ZarrReader:
                                          compress_cache=compress_cache, allow_lossy_cache=allow_lossy_cache,
                                          memory_cache=memory_cache, threads=threads, connections=connections,
                                          read_mode=read_mode, auth=auth, offline=offline)
-        if refresh and is_remote(settings["location"]) and not settings["offline"]:
-            # The array documents this process already read are dropped too, so the
-            # reader opens the array as published now.
-            _reader.forget_known_arrays(settings["location"], _open_options(settings, cache))
         reader = cls(settings, cache)
         reader._metadata = StoreMetadata.from_json(
-            _reader.volume_metadata_json(reader._opened.store, reader._options, refresh))
+            _reader.volume_metadata_json(reader._store, reader._options))
         return reader
 
     def __getstate__(self):
@@ -278,14 +273,14 @@ class ZarrReader:
         """What is known about the volume: its store's ``meta.json`` / ``metadata.json``
         and the Open Data catalog, read when it was opened."""
         if self._metadata is None:
-            self._metadata = StoreMetadata.from_json(_reader.volume_metadata_json(self._opened.store, self._options))
+            self._metadata = StoreMetadata.from_json(_reader.volume_metadata_json(self._store, self._options))
         return self._metadata
 
     @property
     def voxel_size_zyx(self) -> tuple[float, float, float] | None:
         """Micrometers per voxel of this array along Z, Y, X; ``None`` when the store does not say."""
         metadata = self.metadata
-        size = _reader.level_voxel_size_zyx(metadata.voxel_size_um, metadata.documents, self._opened.level_key)
+        size = _reader.level_voxel_size_zyx(metadata.voxel_size_um, metadata.documents, self._level_key)
         return None if size is None else tuple(size)
 
     @property
@@ -415,8 +410,9 @@ class ZarrReader:
     def read(self, selection, *, out=None, dtype=None):
         """Read a NumPy-style selection, optionally converting directly into out.
 
-        Accept integers, unit-step slices and ellipsis, with the same clipping
-        and axis removal as indexing. ``out`` uses the selected output shape.
+        Accept integers, positive-step slices and ellipsis, with the same clipping
+        and axis removal as indexing. Stepped slices read only the chunks holding
+        sampled elements. ``out`` uses the selected output shape.
         """
         return self.read_many([selection], out=None if out is None else [out], dtype=dtype)[0]
 
@@ -426,13 +422,13 @@ class ZarrReader:
         ``out`` supplies one optional destination per selection. Conversion
         writes directly into the destinations; no intermediate crop is needed.
         """
-        plans = [parse_index(selection, self.shape) for selection in selections]
+        plans = [parse_selection(selection, self.shape) for selection in selections]
         if out is not None and len(out) != len(plans):
             raise ValueError(f'out has {len(out)} arrays for {len(plans)} selections')
         buffers = None
         if out is not None:
             buffers = []
-            for given, (_, size, squeeze) in zip(out, plans):
+            for given, (_, size, _, squeeze) in zip(out, plans):
                 shape = tuple(n for n, drop in zip(size, squeeze) if not drop)
                 if given is not None:
                     if not isinstance(given, np.ndarray) or given.shape != shape:
@@ -441,9 +437,10 @@ class ZarrReader:
                     buffers.append(np.expand_dims(given, axes) if axes else given)
                 else:
                     buffers.append(None)
-        values = self.read_regions([(start, size) for start, size, _ in plans], out=buffers, dtype=dtype)
+        values = self._read_regions([(start, size) for start, size, _, _ in plans], buffers, dtype,
+                                    [step for _, _, step, _ in plans])
         results = []
-        for i, (value, (_, _, squeeze)) in enumerate(zip(values, plans)):
+        for i, (value, (_, _, _, squeeze)) in enumerate(zip(values, plans)):
             if out is not None and out[i] is not None:
                 results.append(out[i])
             else:
@@ -480,6 +477,10 @@ class ZarrReader:
         ``vc_reader.transforms.Normalize`` in an transform pipeline for
         min/max or zero-preserving z-score normalization.
         """
+        return self._read_regions(regions, out, dtype)
+
+    def _read_regions(self, regions, out=None, dtype=None, steps=None):
+        """read_regions with optional per-region positive steps (one per axis)."""
         self._ready()
         nd = self.ndim
         out_dtype, floating = _crop_output_dtype(self.dtype, self.dtype, dtype)
@@ -503,13 +504,14 @@ class ZarrReader:
             targets.append(given if given.flags.c_contiguous and (not floating or given.flags.aligned)
                            else np.empty(size, dtype=out_dtype))
         starts, sizes = [list(s) for s, _ in regions], [list(n) for _, n in regions]
+        steps = [] if steps is None or all(all(v == 1 for v in st) for st in steps) else [list(st) for st in steps]
         buffers = [t.reshape(-1).view(np.uint8) for t in targets]
         if floating:
             dt = self.dtype
             self._array.read_many_float(starts, sizes, buffers, dt.kind, dt.itemsize, not dt.isnative,
-                                        out_dtype == np.float64)
+                                        out_dtype == np.float64, steps)
         else:
-            self._array.read_many(starts, sizes, buffers, self.dtype.itemsize)
+            self._array.read_many(starts, sizes, buffers, self.dtype.itemsize, steps)
         for res, tgt in zip(results, targets):
             if res is not tgt:
                 res[...] = tgt
@@ -730,8 +732,8 @@ class ZarrReader:
             if len(keys) < self.ndim or any(isinstance(k, slice) or k is Ellipsis for k in keys):
                 return self._read_mixed_index(keys)
             return self.read_points(_index_points(keys, self.shape))
-        start, size, squeeze = parse_index(key, self.shape)
-        out = self.read_region(start, size)
+        start, size, step, squeeze = parse_selection(key, self.shape)
+        out = self._read_regions([(start, size)], steps=[step])[0]
         return out[tuple(0 if s else slice(None) for s in squeeze)] if any(squeeze) else out
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:

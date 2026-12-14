@@ -340,7 +340,7 @@ In **Spiral Service**, choose a connection:
 
 - **Local:** set **Output** (and optionally **Winding inference**, the directory of a winding-inference store, needed only for winding-model supervision), then **Connect**. VC3D launches the service locally; its Python environment must have the spiral-fitting dependencies installed. The service has no dataset: the scroll's facts, umbilicus, Lasagna and fiber-inference datasets come from the open VC3D project, and geometry from the service's object store.
 - **Remote (SSH):** start the service on the GPU machine using the command below, then click **+SSH** in VC3D. Enter `[user@]host` (an SSH-config alias also works) and port `8765`, then **Connect**. Use SSH keys or an agent; if the host is new, connect once with `ssh user@host` in a terminal to accept its host key. VC3D creates the tunnel and retrieves the API key automatically.
-- **Remote (LAN):** start the same service with `--bind 0.0.0.0`, then click **+LAN**. Set **Endpoint** to `http://HOST:8765` and paste the API key printed by the service. Direct HTTP is unencrypted; use it on a trusted network, or use SSH.
+- **Remote (LAN):** keep the service bound to loopback and configure an HTTPS reverse proxy on the same GPU machine with a trusted certificate. Click **+LAN**, set **Endpoint** to the proxy's `https://HOST:PORT` address, and paste the API key printed by the service. Without a TLS proxy, use **Remote (SSH)**; direct remote HTTP is rejected.
 
 For either remote connection, run this on the GPU host from `villa/spiral-fitting` with dependencies installed (add `--bind 0.0.0.0` for LAN):
 

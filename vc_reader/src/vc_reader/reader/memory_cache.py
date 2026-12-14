@@ -11,6 +11,13 @@ from .. import _reader
 _INHERITED: list[object] = []
 
 
+def _byte_budget(max_bytes) -> int:
+    max_bytes = operator.index(max_bytes)
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be nonnegative")
+    return max_bytes
+
+
 class MemoryCache:
     """One decoded-chunk budget shared by readers, independently in each process.
 
@@ -20,9 +27,7 @@ class MemoryCache:
     """
 
     def __init__(self, max_bytes: int | str, *, fraction: float = 0.5, smoothing_seconds: float = 10):
-        self._max_bytes = "auto" if max_bytes == "auto" else operator.index(max_bytes)
-        if self._max_bytes != "auto" and self._max_bytes < 0:
-            raise ValueError("max_bytes must be nonnegative")
+        self._max_bytes = "auto" if max_bytes == "auto" else _byte_budget(max_bytes)
         self._fraction = fraction
         self._smoothing_seconds = smoothing_seconds
         self._pid = os.getpid()
@@ -44,6 +49,14 @@ class MemoryCache:
     @property
     def max_bytes(self) -> int:
         return self._engine.max_bytes
+
+    def set_max_bytes(self, max_bytes: int) -> None:
+        """Change a fixed budget in place; a smaller one evicts down to it."""
+        if self._max_bytes == "auto":
+            raise ValueError("an auto-sized cache has no byte budget to set")
+        max_bytes = _byte_budget(max_bytes)
+        self._engine.set_max_bytes(max_bytes)
+        self._max_bytes = max_bytes
 
     @property
     def is_auto(self) -> bool:

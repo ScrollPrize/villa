@@ -55,7 +55,7 @@ void local_loads_join(bool channels) {
     auto spec=source(channels?"local-selected":"local-whole");
     // An existing operation supplies a known result. A path that bypasses the
     // coordinator would consult this absent source and return fill instead.
-    spec.layers.push_back({"array","/nonexistent-vcr-singleflight-source","blosc","",false});
+    spec.layers.push_back({"array","/nonexistent-vcr-singleflight-source","blosc",false});
     vcr::Array reader(spec,{});if(channels)reader.request_channel_cache({2});
     auto policy=vcr::ChannelPolicy::for_array(spec.identity);
     auto claim=policy->reads.acquire(spec.identity+"|0.0.0.0");

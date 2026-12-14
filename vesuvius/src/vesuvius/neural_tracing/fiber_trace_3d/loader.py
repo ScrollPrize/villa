@@ -1454,7 +1454,15 @@ def _normalize_image(volume: torch.Tensor, valid_mask: torch.Tensor, mode: str) 
         return volume
     if mode_l not in {"zscore", "minmax"}:
         raise ValueError(f"unsupported image_normalization {mode!r}")
-    return _MASKED_NORMALIZE[mode_l]({"image": volume[None], "valid": valid[None]}, targets=_MASKED_TARGETS)["image"][0]
+    device = volume.device
+    if device.type == "mps":
+        # vc_reader runs masked normalization on CPU or CUDA.
+        volume = volume.cpu()
+        valid = valid.cpu()
+    normalized = _MASKED_NORMALIZE[mode_l](
+        {"image": volume[None], "valid": valid[None]}, targets=_MASKED_TARGETS
+    )["image"][0]
+    return normalized.to(device) if device.type == "mps" else normalized
 
 def _gaussian_kernel1d(sigma: float, *, device: torch.device) -> torch.Tensor:
     """Retained shared 1D kernel helper for trace-to-control-point smoothing."""
@@ -3401,12 +3409,15 @@ class FiberTrace3DLoader:
         baked = sample_baked_normals(record.fiber, points, material=material, segment_indices=segment_indices)
         if baked is not None:
             return baked
-        from vc.volume import NormalSampler
+        from vc.volume import NormalSampler, configure_caches
         manifest = _resolve_path(record.dataset_config["lasagna_manifest_path"], self.config.config_dir)
         if manifest not in self._embedding_normal_records:
             opened = time.perf_counter()
-            self._embedding_normal_records[manifest] = NormalSampler(
-                manifest, self.config.volume_cache_dir or "")
+            # The native samplers of this process share one cache; its remote
+            # disk cache root is the configured volume cache directory.
+            if self.config.volume_cache_dir:
+                configure_caches(remote_cache_root=self.config.volume_cache_dir)
+            self._embedding_normal_records[manifest] = NormalSampler(manifest)
             if timings is not None:
                 timings["embedding_normal_open_ms"] = (time.perf_counter()-opened)*1000
         sampler = self._embedding_normal_records[manifest]

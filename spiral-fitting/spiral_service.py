@@ -322,7 +322,7 @@ def bind_object_store(location, author=None, link_timeout_s=300):
     """Open the launch object store once; return its binding.
 
     ``location`` is a store file on this host, or the endpoint of the
-    vc_object_server serving one (``http://host:port``, or ``ssh://`` for
+    vc_object_server serving one (``https://host:port``, or ``ssh://`` for
     a server on another host's loopback port), which is attached writable
     and whose link requests may take ``link_timeout_s``. A file another
     process serves (vc_object_server holds its writer lock) is refused:
@@ -4265,7 +4265,7 @@ def main(argv=None):
                              "fiber inputs from, and writes link refreshes and "
                              "commits to: a store file (.vcobj) on this host, or "
                              "the endpoint of the vc_object_server serving one "
-                             "(http://host:port, or ssh://host:port for a server "
+                             "(https://host:port, or ssh://host:port for a server "
                              "on another host's loopback port). Opened once at "
                              "startup; clients cannot repoint it. A file "
                              "vc_object_server serves is refused: bind its "

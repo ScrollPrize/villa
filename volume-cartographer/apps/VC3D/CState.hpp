@@ -54,7 +54,10 @@ class CState : public QObject
     Q_OBJECT
 
 public:
-    // cacheBytes sizes the opened volumes' memory cache (0: the RAM cache setting).
+    // cacheBytes is the budget of the process memory cache (0: the RAM cache
+    // setting), set by the first state of the process; every volume and
+    // Lasagna dataset the application opens shares that cache
+    // (vcr::cache::processMemoryCache).
     explicit CState(QObject* parent = nullptr, CState* objectStoreOwner = nullptr, std::size_t cacheBytes = 0);
     ~CState();
 
@@ -62,6 +65,11 @@ public:
     std::shared_ptr<vc::objects::ObjectStoreSession> objectStoreSession() const { return _objectStoreSession; }
     // The opened volume levels the tools sample, shared with the object-store owner's windows.
     std::shared_ptr<OpenedVolumes> openedVolumes() const { return _openedVolumes; }
+    // Tell the opened volumes which data stream (raw, Lasagna, fibre) each
+    // project volume is, from its tags and the project's datasets. Call after
+    // any change to the project's volumes, their tags or its datasets, before
+    // a reader can be acquired for the changed state. GUI thread.
+    void publishVolumeStreams();
     // Decoded surface geometry kept for every store VC3D opens (all workspaces),
     // up to the surface geometry cache setting; re-read after Settings change.
     static std::shared_ptr<vc::objects::SurfaceTileCache> surfaceGeometryCache();
@@ -160,7 +168,9 @@ public:
     void closeAll(const std::function<void()>& afterSave = {});
 
     // --- Surfaces (inlined from CSurfaceCollection) ---
-    void setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend = false, bool isEditUpdate = false);
+    enum class SurfaceDraftMode { Automatic, Full, KeepExisting };
+    void setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend = false,
+                    bool isEditUpdate = false, SurfaceDraftMode draftMode = SurfaceDraftMode::Automatic);
     // While an edit session publishes the open surface's changed rectangles to
     // its draft itself, edit updates do not re-draft the whole surface.
     void setActiveSurfaceEditing(bool editing) { _activeSurfaceEditing = editing; }
@@ -215,10 +225,12 @@ private:
     // queries read it there rather than from its store.
     // `saved`: the surface holds its committed geometry (just opened), so its
     // draft needs no checkpoint until it changes.
-    void draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved = false);
+    void draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved = false, bool fullChannels = false);
     std::string _activeSurfaceDraft;
     SessionDrafts* _sessionDrafts = nullptr;
     bool _activeSurfaceEditing = false;
+    // A blocked transform is displayed without replacing its source draft.
+    bool _segmentationPreviewOnly = false;
 
     void restoreStoreRoutes();
     std::optional<vc::objects::AttachmentIdentity> attachedAt(const std::filesystem::path& path) const;

@@ -84,6 +84,7 @@ vc_object_links --db objects.vcobj --author "$USER" --link-surface-overlaps
 vc_object_links --db objects.vcobj --author "$USER" \
   --link-fiber-surfaces --ct /data/ct.zarr        # or --normal-x/--normal-y, --normal-pool, or none
 vc_object_export --db objects.vcobj --uuid SURFACE_UUID --output /data/out
+vc_object_sync snapshot.vcobj objects.vcobj --kind fiber --author "$USER"   # see docs/sync.md
 vc_object_server objects.vcobj --port 8750   # serve to clients (see docs/hosted.md)
 ```
 
@@ -108,6 +109,8 @@ Start at the [docs index](docs/README.md). In short:
   transformed views and edits.
 - [Typed geometry](docs/typed-geometry.md) — owned geometry values and
   snapshot views, in C++ and Python.
+- [Syncing between stores](docs/sync.md) — `vc_object_sync`, keeping one
+  store's fibres or point collections equal to another's.
 - [Hosted stores and sessions](docs/hosted.md) — `vc_object_server`,
   hosted clients, `ObjectStoreSession`, change events, durable drafts.
 
@@ -136,6 +139,22 @@ module under `<build>/python`):
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 VC_OBJECT_STORE_BUILD_PYTHON_PATH=build/python \
   /path/to/python -m pytest vc_object_store/tests/python -q
 ```
+
+On macOS the Python module is built without OpenMP, so from Python
+`link_tracks_to_tracks(workers=...)` runs on one worker there. `vc_object_links` and
+`vc_object_server` built beside it keep OpenMP when CMake finds it (Apple's clang
+needs `-DOpenMP_ROOT=$(brew --prefix libomp)`), so `--track-workers` and hosted
+`track-track` requests run the workers they ask for.
+
+On macOS the Python module links Homebrew's OpenCV, whose OpenBLAS loads Homebrew's
+`libomp.dylib`, while torch's wheels bring their own copy. When torch is installed,
+`import vc_object_store` loads and starts torch's copy first and keeps the copy
+`_native` brings to one thread, so torch and `vc_object_store` can be imported in
+either order. It sets `KMP_DUPLICATE_LIB_OK=TRUE` (unless you set it) only while the
+two copies start, so later loads and child processes keep OpenMP's check for a second
+runtime. If another `libomp.dylib` was loaded before torch's when `vc_object_store` is
+imported, or `KMP_DUPLICATE_LIB_OK` is set to a false value, the import arranges nothing
+and OpenMP's own check reports it (`python/vc_object_store/__init__.py`).
 
 Older upstream stores (schema 16–21; the runtime opens schema 22) convert with
 `vc_object_convert old.vcobj new.vcobj`, which also writes a revision mapping

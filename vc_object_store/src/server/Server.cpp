@@ -1151,7 +1151,7 @@ private:
         // Beast checked Content-Length while parsing the unrestricted header.
         // Lowering body_limit now only bounds chunked bodies.
         if (const auto length = header_->content_length(); length && *length > server_.options.maxCommandBytes)
-            return refuse(http::status::payload_too_large, "request body exceeds the server limit");
+            return refuseCommandSize();
         command_.emplace(std::move(*header_));
         command_->body_limit(server_.options.maxCommandBytes);
         http::async_read(stream_, buffer_, *command_,
@@ -1159,7 +1159,7 @@ private:
     }
     void onCommand(beast::error_code ec)
     {
-        if (ec == http::error::body_limit) return refuse(http::status::payload_too_large, "request body exceeds the server limit");
+        if (ec == http::error::body_limit) return refuseCommandSize();
         if (ec) return close();
         auto request = command_->release();
         command_.reset();
@@ -1245,6 +1245,12 @@ private:
     }
 
     // Answers without reading the rest of the request, then closes.
+    void refuseCommandSize()
+    {
+        refuse(http::status::payload_too_large, "request body exceeds the server limit of " +
+               std::to_string(server_.options.maxCommandBytes) + " bytes (vc_object_server --max-command-mib)");
+    }
+
     void refuse(http::status status, const std::string& message)
     {
         keepAlive_ = false;

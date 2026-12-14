@@ -249,6 +249,114 @@ TEST_CASE("get_grid with a real (committed) GridStore file is read back")
     fs::remove_all(d);
 }
 
+TEST_CASE("sheetSupportDistance: distance to the nearest predicted sheet line, capped")
+{
+    auto d = makeEmptyNgvDir("support", /*sparseVolume=*/1);
+    {
+        // One sheet line along y = 105 in the XY slice at z = 10.
+        vc::core::util::GridStore gs(cv::Rect(0, 0, 256, 256), 16);
+        gs.add({cv::Point(70, 105), cv::Point(112, 105), cv::Point(160, 105)});
+        gs.save((d / "xy" / "000010.grid").string());
+    }
+    NormalGridVolume v(d.string());
+    cv::Mat_<cv::Vec3f> points(1, 5, cv::Vec3f(-1.f, -1.f, -1.f));
+    points(0, 0) = {100.f, 105.f, 10.f};  // on the line
+    points(0, 1) = {100.f, 110.f, 10.f};  // 5 voxels off it
+    points(0, 2) = {100.f, 140.f, 10.f};  // beyond max_dist
+    points(0, 3) = {100.f, 105.f, 10.f};  // masked out
+    // points(0, 4) stays invalid
+    cv::Mat_<uchar> mask(1, 5, static_cast<uchar>(1));
+    mask(0, 3) = 0;
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(points, v, 16.f, mask);
+    CHECK(dist(0, 0) == doctest::Approx(0.f));
+    CHECK(dist(0, 1) == doctest::Approx(5.f));
+    CHECK(dist(0, 2) == 16.f);
+    CHECK(dist(0, 3) == 16.f);
+    CHECK(dist(0, 4) == 16.f);
+    fs::remove_all(d);
+}
+
+TEST_CASE("sheetSupportDistance: a coarse store's slice offset counts")
+{
+    // Slices every 8 voxels: a cell at z = 11 reads the slice at z = 8.
+    auto d = makeEmptyNgvDir("support_offset", /*sparseVolume=*/8);
+    {
+        vc::core::util::GridStore gs(cv::Rect(0, 0, 256, 256), 16);
+        // Sampled every 4 pixels, as the predicted paths are (a store indexes paths by their vertices).
+        std::vector<cv::Point> line;
+        for (int x = 70; x <= 160; x += 4) line.emplace_back(x, 105);
+        gs.add(line);
+        gs.save((d / "xy" / "000008.grid").string());
+    }
+    NormalGridVolume v(d.string());
+    CHECK(v.sliceSpacing() == 8);
+    cv::Mat_<cv::Vec3f> points(1, 2, cv::Vec3f(-1.f, -1.f, -1.f));
+    points(0, 0) = {100.f, 105.f, 8.f};   // in the slice, on the line
+    points(0, 1) = {100.f, 105.f, 11.f};  // above the line, 3 voxels off the slice
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(points, v, 16.f);
+    CHECK(dist(0, 0) == doctest::Approx(0.f));
+    CHECK(dist(0, 1) == doctest::Approx(3.f));
+    fs::remove_all(d);
+}
+
+TEST_CASE("sheetSupportDistance: a sheet on a neighbouring slice counts")
+{
+    auto d = makeEmptyNgvDir("support_neighbour", /*sparseVolume=*/1);
+    {
+        vc::core::util::GridStore gs(cv::Rect(0, 0, 256, 256), 16);
+        gs.add({cv::Point(70, 105), cv::Point(112, 105), cv::Point(160, 105)});
+        gs.save((d / "xy" / "000011.grid").string());
+    }
+    // Farther than that sheet, so it cannot change the distance.
+    std::ofstream(d / "xy" / "000009.grid") << "truncated";
+    NormalGridVolume v(d.string());
+    // Nearest to the empty slice z = 10, 0.75 voxels from the sheet on z = 11.
+    cv::Mat_<cv::Vec3f> points(1, 1, cv::Vec3f(100.f, 105.f, 10.25f));
+    std::string error;
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(points, v, 16.f, {}, &error);
+    CHECK(dist(0, 0) == doctest::Approx(0.75f));
+    CHECK(error.empty());
+    fs::remove_all(d);
+}
+
+TEST_CASE("sheetSupportDistance: a short search radius still finds a sheet just across a pixel edge")
+{
+    auto d = makeEmptyNgvDir("support_window", /*sparseVolume=*/1);
+    {
+        // XZ slice y = 105: a sheet 0.55 voxels from the cell.
+        vc::core::util::GridStore xz(cv::Rect(0, 0, 256, 256), 16);
+        xz.add({cv::Point(101, 10), cv::Point(101, 11)});
+        xz.save((d / "xz" / "000105.grid").string());
+        // YZ slice x = 100: a sheet through the cell's projection, 0.45 voxels
+        // away (the cell's offset from the slice). Only a window under one pixel
+        // wide can beat 0.55, which a truncated integer window loses.
+        vc::core::util::GridStore yz(cv::Rect(0, 0, 256, 256), 16);
+        yz.add({cv::Point(105, 10), cv::Point(105, 11)});
+        yz.save((d / "yz" / "000100.grid").string());
+    }
+    NormalGridVolume v(d.string());
+    cv::Mat_<cv::Vec3f> points(1, 1, cv::Vec3f(100.45f, 105.f, 10.f));
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(points, v, 16.f);
+    CHECK(dist(0, 0) == doctest::Approx(0.45f));
+    fs::remove_all(d);
+}
+
+TEST_CASE("sheetSupportDistance: an unreadable slice is reported, not taken as no sheet")
+{
+    auto d = makeEmptyNgvDir("support_unreadable", /*sparseVolume=*/1);
+    {
+        std::ofstream broken(d / "xy" / "000010.grid", std::ios::binary);
+        broken << "not a grid";
+    }
+    NormalGridVolume v(d.string());
+    cv::Mat_<cv::Vec3f> points(4, 4, cv::Vec3f(100.f, 105.f, 10.f));
+    std::string error;
+    (void)vc::core::util::sheetSupportDistance(points, v, 16.f, {}, &error);
+    CHECK(!error.empty());
+    CHECK_THROWS(vc::core::util::sheetSupportDistance(points, v, 16.f));
+    fs::remove_all(d);
+}
+
 // Writes `n` small xy slices (slice i is file i.grid) into a fresh directory.
 static fs::path makeSlices(const std::string& tag, int n)
 {

@@ -4,6 +4,7 @@
 #include "http.hpp"
 #include "shard_index.hpp"
 #include "channel_decode.hpp"
+#include "vc_reader/activity.hpp"
 #include <array>
 #include <atomic>
 #include <limits>
@@ -20,10 +21,11 @@ class ZarrStorage {
 public:
     ZarrStorage(std::string root, std::string prefix, std::string separator, Index shards,
                 bool index_end, bool index_crc, std::size_t chunk_bytes, HttpClient* http,
-                std::atomic<std::uint64_t>& requests, std::atomic<std::uint64_t>& bytes)
+                std::atomic<std::uint64_t>& requests, std::atomic<std::uint64_t>& bytes,
+                ActivityMeter* activity = nullptr)
         : root_(std::move(root)), prefix_(std::move(prefix)), separator_(std::move(separator)),
           layout_(std::move(shards), index_end, index_crc, chunk_bytes), http_(http),
-          requests_(requests), bytes_(bytes)
+          requests_(requests), bytes_(bytes), activity_(activity)
     {}
 
     bool read(const std::string& key, std::vector<std::uint8_t>& body)
@@ -32,6 +34,7 @@ public:
         if (layout_.ratios.empty()) {
             if (http_) {
                 ++requests_;
+                const NetworkActivity net(activity_);
                 auto result = http_->get_stream(path, [&] { body.clear(); }, [&](const char* p, std::size_t n) {
                     if (n > layout_.maxPayload-body.size()) throw std::runtime_error("encoded chunk exceeds bounded payload size");
                     body.insert(body.end(), p, p+n);
@@ -41,13 +44,14 @@ public:
             }
             return local_read(path, body, std::nullopt, 0, layout_.maxPayload);
         }
-        if (!http_) return LocalShard(path, layout_).readEntry(*position, body);
+        if (!http_) return LocalShard(utf8Path(path), layout_).readEntry(*position, body);
         auto index = shard_index(path);
         if (!index) return false;
         const auto entry = layout_.entry(index->bytes, *position, index->total);
         if (!entry) return false;
         const auto [offset, length] = *entry;
         ++requests_;
+        const NetworkActivity net(activity_);
         auto response = http_->get_range(path, body, std::to_string(offset)+"-"+std::to_string(offset+length-1),
                                          length, index->etag);
         bytes_ += response.bytes;
@@ -63,7 +67,7 @@ public:
         const auto [path, position] = location(key);
         if (!http_) {
             if (position) {
-                LocalShard shard(path, layout_);
+                LocalShard shard(utf8Path(path), layout_);
                 if (shard.index.empty()) return std::nullopt;
                 const auto entry = layout_.entry(shard.index, *position, shard.total);
                 if (!entry) return std::nullopt;
@@ -94,6 +98,7 @@ public:
             // is also the complete codec header, reused by the range planner.
             const std::size_t probe = codec == Codec::Blosc ? BLOSC_MIN_HEADER_LENGTH : 1;
             ++requests_;
+            const NetworkActivity net(activity_);
             auto response = http_->get_range(path, prefix, "0-"+std::to_string(probe-1), probe);
             bytes_ += response.bytes;
             if (response.status == 404) return std::nullopt;
@@ -113,6 +118,7 @@ public:
                 if (!size) return;
                 std::vector<std::uint8_t> body;
                 ++requests_;
+                const NetworkActivity net(activity_);
                 auto response = http_->get_range(path, body, std::to_string(base+offset)+"-"+
                     std::to_string(base+offset+size-1), size, etag);
                 bytes_ += response.bytes;
@@ -155,7 +161,7 @@ private:
     static bool local_read(const std::string& path, std::vector<std::uint8_t>& body,
                            std::optional<std::uint64_t> offset, std::size_t length, std::size_t maximum)
     {
-        int fd = platform::open_file(path, O_RDONLY);
+        int fd = platform::open_file(utf8Path(path), O_RDONLY);
         if (fd < 0) {
             if (errno == ENOENT) return false;
             throw std::system_error(errno, std::generic_category(), "open " + path);
@@ -181,6 +187,7 @@ private:
         if (cached_path_ == path && cached_index_) return cached_index_;
         auto index = std::make_shared<IndexData>();
         ++requests_;
+        const NetworkActivity net(activity_);
         auto response = http_->get_range(path, index->bytes,
             layout_.indexEnd ? "-"+std::to_string(layout_.indexBytes) : "0-"+std::to_string(layout_.indexBytes-1), layout_.indexBytes);
         bytes_ += response.bytes;
@@ -205,6 +212,7 @@ private:
     HttpClient* http_;
     std::atomic<std::uint64_t>& requests_;
     std::atomic<std::uint64_t>& bytes_;
+    ActivityMeter* activity_ = nullptr;  // the owning array's; may be null
     std::mutex index_mutex_;
     std::string cached_path_;
     std::shared_ptr<const IndexData> cached_index_;

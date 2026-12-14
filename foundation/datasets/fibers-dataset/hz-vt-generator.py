@@ -1,5 +1,6 @@
 # Giorgio Angelotti - 2024
 import argparse
+from webknossos_connection import secure_wk_url
 import os
 import numpy as np
 from math import sqrt
@@ -213,6 +214,8 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=None, help="Num of workers.")
     parser.add_argument("--token_path", default="token.txt",
                         help="Path to a file containing the WebKnossos token.")
+    parser.add_argument("--wk_url", required=True, type=secure_wk_url,
+                        help="HTTPS endpoint, or loopback HTTP through an SSH tunnel (see README.md).")
     args = parser.parse_args()
 
     # Read the token before any expensive work: the volume download needs it, and
@@ -280,7 +283,7 @@ if __name__ == "__main__":
     # )
     print(f"Writing image chunk to {images_filename}...")# and {images_filename_std}...")
 
-    WK_URL = "http://dl.ash2txt.org:8080"
+    WK_URL = args.wk_url
 
     ORGANIZATION_ID = "Scroll_Prize"
     bb = wk.NDBoundingBox(

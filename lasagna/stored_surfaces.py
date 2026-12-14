@@ -5,7 +5,9 @@ CLI inputs also accept ``vcobj:<uuid>`` (current discovery) or
 ``vcobj:<uuid>@<store>/<generation>/<version>``; native input decoding resolves these once.
 The store location and the volume whose voxels coordinates are in travel
 separately (``--store`` / ``--volume-uuid``). A store is a location: a store file, or the endpoint of a
-``vc_object_server`` (``http://...``) for a store on another machine. Geometry is a ``points`` array (rows x columns x 3, xyz, -1 for a
+``vc_object_server`` (``https://...`` or ``ssh://...``) for a store on another machine.
+HTTP is supported on loopback for local services and SSH forwards.
+Geometry is a ``points`` array (rows x columns x 3, xyz, -1 for a
 missing vertex), an optional ``valid`` array and per-vertex channels (``d``, ``approval``, ...), as VC3D stores
 surfaces; coordinates are bound to a volume by ``meta.coordinates`` ({volume_uuid, scale_factor}).
 Exact locators include the owning store: ``vcobj:<uuid>@<store>/<generation>/<version>``. Ownerless saved locators are rejected.

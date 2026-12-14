@@ -1,5 +1,7 @@
 #include "vc_reader/catalog.hpp"
 #include "catalog_io.hpp"
+#include "reader_types.hpp"
+#include "vc_reader/native/utf8_path.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -537,7 +539,7 @@ std::optional<std::string> OpenDataArtifact::location(std::string_view scheme) c
 std::string OpenDataArtifact::url() const
 {
     std::string value = resolvedUrl.empty() ? sourcePath : resolvedUrl;
-    while (!value.empty() && value.back() == '/') value.pop_back();
+    value = withoutTrailingSlashes(std::move(value));
     return value;
 }
 
@@ -719,7 +721,7 @@ const OpenDataSample* OpenDataManifest::findSample(std::string_view id) const no
 std::optional<OpenDataVolumeView> OpenDataManifest::volumeAt(std::string_view url, int baseLevel) const
 {
     const auto trimmed = [](std::string value) {
-        while (!value.empty() && value.back() == '/') value.pop_back();
+        value = withoutTrailingSlashes(std::move(value));
         return value;
     };
     const auto wanted = trimmed(std::string(url));
@@ -798,7 +800,7 @@ std::vector<std::string> OpenDataManifest::samplesNamed(std::string_view name) c
 
 std::optional<OpenDataVolumeMetadata> OpenDataManifest::volumeMetadataAt(const std::string& url) const
 {
-    const auto view = volumeAt(resolveOpenDataUrl(url));
+    const auto view = volumeAt(resolveOpenDataUrl(openDataS3Url(url).value_or(url)));
     if (!view) return std::nullopt;
     const auto* sample = findSample(view->sampleId);
     const auto* volume = sample ? sample->findVolume(view->volumeId) : nullptr;
@@ -856,14 +858,18 @@ OpenDataManifest parseOpenDataManifest(std::string_view jsonText, std::string ma
 OpenDataManifest loadOpenDataManifestFile(const std::filesystem::path& manifestPath,
                                           std::string manifestUrl)
 {
-    if (manifestUrl.empty()) manifestUrl = manifestPath.string();
+    if (manifestUrl.empty()) manifestUrl = utf8String(manifestPath);
     return parseOpenDataManifest(readCatalogFile(manifestPath), std::move(manifestUrl));
 }
 
 // The public channels' s3:// and https:// roots, as the scrollprize.org data
 // browser rewrites them.
+// The first https:// root of a channel is the one s3:// URLs resolve to; later ones are other
+// spellings of the same channel (the region-less virtual-hosted endpoint is the form the data
+// browser and the model cards publish), accepted when mapping back to s3://.
 constexpr std::pair<std::string_view, std::string_view> kPublicChannels[] = {
     {"s3://vesuvius-challenge-open-data/", "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"},
+    {"s3://vesuvius-challenge-open-data/", "https://vesuvius-challenge-open-data.s3.amazonaws.com/"},
     {"s3://vesuvius-challenge/", "https://data.aws.ash2txt.org/samples/"},
 };
 
@@ -928,9 +934,7 @@ std::string joinOpenDataUrl(std::string root, std::string path)
     const auto suffixAt = root.find_first_of("?#");
     const auto suffix = suffixAt == std::string::npos ? std::string{} : root.substr(suffixAt);
     if (suffixAt != std::string::npos) root.resize(suffixAt);
-    while (!root.empty() && root.back() == '/') {
-        root.pop_back();
-    }
+    root = withoutTrailingSlashes(std::move(root));
     while (!path.empty() && path.front() == '/') {
         path.erase(path.begin());
     }
@@ -989,7 +993,7 @@ bool isZarrArtifact(const OpenDataArtifact& artifact)
     if (containsInsensitive(artifact.type, "zarr")) return true;
     auto path = artifact.url();
     path.resize(std::min(path.size(), path.find_first_of("?#")));
-    while (!path.empty() && path.back() == '/') path.pop_back();
+    path = withoutTrailingSlashes(std::move(path));
     return lowerCopy(path).ends_with(".zarr");
 }
 

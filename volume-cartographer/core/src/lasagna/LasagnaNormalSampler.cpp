@@ -112,10 +112,10 @@ void validateLasagnaNormalDatasetStructure(const LasagnaDataset& dataset)
         requiredPositiveManifestDouble(manifest, "grad_mag_factor");
     }
 
-    LasagnaGroupArrays arrays(0);
-    const auto nx = bindLasagnaChannel(manifest, "nx", arrays);
-    const auto ny = bindLasagnaChannel(manifest, "ny", arrays);
-    const auto validity = bindLasagnaValidity(manifest, nx, arrays);
+    auto arrays = LasagnaGroupArrays::uncached(dataset);
+    const auto nx = bindLasagnaChannel(arrays, "nx");
+    const auto ny = bindLasagnaChannel(arrays, "ny");
+    const auto validity = bindLasagnaValidity(arrays, nx);
     const auto validate = [&](const LasagnaChannelBinding& binding,
                               std::string_view channel) {
         if (binding.group == nullptr) {
@@ -141,7 +141,7 @@ void validateLasagnaNormalDatasetStructure(const LasagnaDataset& dataset)
     if (!validity.chunkValidity)
         validate(validity, manifest.validityChannel);
     if (hasDensity)
-        validate(bindLasagnaChannel(manifest, "grad_mag", arrays), "grad_mag");
+        validate(bindLasagnaChannel(arrays, "grad_mag"), "grad_mag");
     const double nxBaseSpacing = nx.spacing * manifest.workingToBaseScale;
     const double nyBaseSpacing = ny.spacing * manifest.workingToBaseScale;
     if (nx.shapeZYX != ny.shapeZYX ||
@@ -159,20 +159,18 @@ public:
     bool hasWindingDensity() const noexcept { return density_.has_value(); }
     std::array<LasagnaChannelBinding,3> regionChannels() const {return {validity_,nx_,ny_};}
     Impl(const LasagnaDataset& dataset, const LasagnaNormalSamplerOptions& options)
-        : arrays_(options.memoryCache ? options.memoryCache
-                    : options.autoCacheFraction ? vcr::MemoryCache::automatic(*options.autoCacheFraction)
-                    : std::make_shared<vcr::MemoryCache>(options.maxCachedBytes), options.channelCache)
+        : dataset_(dataset), arrays_(dataset_, options.channelCache)
     {
         arrays_.readerThreads=options.readerThreads;
-        const LasagnaDatasetManifest& manifest = dataset.manifest();
+        const LasagnaDatasetManifest& manifest = dataset_.manifest();
         maskInvalidCorners_ = manifest.raw.value("mask_invalid_normal_corners", false);
-        nx_ = bindLasagnaChannel(manifest, "nx", arrays_);
-        ny_ = bindLasagnaChannel(manifest, "ny", arrays_);
-        validity_ = bindLasagnaValidity(manifest, nx_, arrays_);
+        nx_ = bindLasagnaChannel(arrays_, "nx");
+        ny_ = bindLasagnaChannel(arrays_, "ny");
+        validity_ = bindLasagnaValidity(arrays_, nx_);
         if (manifest.groupForChannel("grad_mag") != nullptr) {
             gradMagDecodeScale_ = requiredPositiveManifestDouble(manifest, "grad_mag_encode_scale") /
                                   requiredPositiveManifestDouble(manifest, "grad_mag_factor");
-            density_ = bindLasagnaChannel(manifest, "grad_mag", arrays_);
+            density_ = bindLasagnaChannel(arrays_, "grad_mag");
         }
         sharedGrid_ = sameLasagnaSamplingGrid(validity_, nx_) && sameLasagnaSamplingGrid(validity_, ny_);
         windingPointInterpolation_=options.windingPointInterpolation && density_ && !density_->cuda && !nx_.cuda && !ny_.cuda;
@@ -679,6 +677,7 @@ public:
     }
 
 private:
+    const LasagnaDataset dataset_;  // the sampler's own: its bindings name these groups
     LasagnaGroupArrays arrays_;
     LasagnaChannelBinding nx_;
     LasagnaChannelBinding ny_;

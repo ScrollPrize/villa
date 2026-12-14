@@ -1,3 +1,4 @@
+#include <vc_reader/cache.hpp>
 #include "vc/core/util/RemoteCacheSettings.hpp"
 #include <vc_reader/zarr.hpp>
 
@@ -186,6 +187,8 @@ fs::path settingsFilePath()
 
 fs::path remoteCachePath()
 {
+    if (const auto given = vcr::cache::processCacheRoot(); !given.empty())
+        return ensureWritableDirectory(given);
     static const fs::path active = ensureWritableDirectory(vcr::zarr::selectedVc3dCacheRoot());
     return active;
 }
@@ -274,6 +277,18 @@ vcr::zarr::OpenOptions remoteOpenOptions(const fs::path& root)
         options.connections = *parallelism;
         options.threads = static_cast<std::size_t>(*parallelism);
     }
+    return options;
+}
+
+vcr::zarr::OpenOptions uncachedVolumeOpenOptions(bool remote)
+{
+    return remote ? remoteOpenOptions(remoteCachePath()) : vcr::zarr::OpenOptions{};
+}
+
+vcr::zarr::OpenOptions volumeOpenOptions(bool remote)
+{
+    auto options = uncachedVolumeOpenOptions(remote);
+    options.memoryCache = vcr::cache::processMemoryCache();
     return options;
 }
 

@@ -17,6 +17,10 @@ def _torch_tensor_reference(image, sigma, rho):
     """Full convolutions provide an independent reference for separable native passes."""
     import torch
     import torch.nn.functional as F
+
+    # Keep reference convolutions and their gradients off cuDNN's TF32 path.
+    device = image.device
+    image = image.cpu()
     dim = image.ndim - 2
     conv = F.conv2d if dim == 2 else F.conv3d
     def smooth(value, width):
@@ -41,7 +45,8 @@ def _torch_tensor_reference(image, sigma, rho):
         if dim == 3:
             kernel = kernel[:, :, None] * taps[2][None, None, :]
         gradients.append(conv(image, kernel[None, None], padding=tuple(len(t)//2 for t in taps)))
-    return smooth(torch.cat([gradients[a] * gradients[b] for a in range(dim) for b in range(a, dim)], dim=1), rho)
+    products = torch.cat([gradients[a] * gradients[b] for a in range(dim) for b in range(a, dim)], dim=1)
+    return smooth(products, rho).to(device)
 
 
 @pytest.mark.parametrize("dim", [2, 3])
@@ -237,3 +242,13 @@ def test_real_scroll_structure_and_normalization():
         expected_grad, = torch.autograd.grad(expected.square().mean(), image)
         actual_grad, = torch.autograd.grad(result.square().mean(), image)
         torch.testing.assert_close(actual_grad, expected_grad, atol=.001, rtol=1e-4)
+
+
+def test_balanced_contrast_moves_both_ways_within_its_bounds():
+    image = np.ones((1, 4, 4), np.float32)
+    pipeline = A.Pipeline([A.BrightnessMultiply(factor=A.BalancedContrast(.5, 2.))])
+    factors = np.array([pipeline({"image": image}, seed=seed)["image"][0, 0, 0] for seed in range(400)])
+    assert ((factors >= .5) & (factors <= 2.)).all()
+    assert .35 < (factors < 1).mean() < .65
+    with pytest.raises(ValueError, match="bracket one"):
+        A.Pipeline([A.BrightnessMultiply(factor=A.BalancedContrast(1.2, 2.))])({"image": image}, seed=0)

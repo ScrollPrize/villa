@@ -357,16 +357,13 @@ using FiberPredictionReadinessGate =
 
 struct FiberPredictionFieldOptions {
     FiberPredictionFieldBindingMode bindingMode = FiberPredictionFieldBindingMode::TraceOptions;
-    // The memory cache of the field's channel arrays: `memoryCache` when set
-    // (one cache shared with other readers), else a new cache of maxCachedBytes.
-    size_t maxCachedBytes = 512ULL * 1024ULL * 1024ULL;
-    std::shared_ptr<vcr::MemoryCache> memoryCache;
     bool enableEmbeddings = false;
     bool enableWidth = false;
 };
 
 // A Lasagna fiber-prediction dataset read through vc_reader: its channel-group
-// arrays share one memory cache of maxCachedBytes.
+// arrays hold their chunks in the memory cache every reader of the process
+// shares.
 class FiberPredictionField final : public FiberPredictionSource {
 public:
     // One option, width and no embeddings: presence/nx/ny/width bindings for a dense
@@ -386,13 +383,10 @@ public:
     void sampleWidths(const std::vector<cv::Vec3f>& points, std::vector<float>& widths) const override;
     void sampleEmbeddings(const std::vector<cv::Vec3f>& points,
                           std::vector<std::vector<float>>& embeddings) const override;
-    explicit FiberPredictionField(
-        const vc::lasagna::LasagnaDataset& dataset,
-        size_t maxCachedBytes = 512ULL * 1024ULL * 1024ULL);
+    explicit FiberPredictionField(const vc::lasagna::LasagnaDataset& dataset);
     ~FiberPredictionField() override;
     FiberPredictionField(const vc::lasagna::LasagnaDataset& dataset,
-        FiberPredictionFieldBindingMode mode,
-        size_t maxCachedBytes = 512ULL * 1024ULL * 1024ULL);
+        FiberPredictionFieldBindingMode mode);
     [[nodiscard]] FiberPredictionGridInfo storedGridInfo() const;
     // Every stored presence chunk probed on the array's thread pool.
     [[nodiscard]] FiberPresenceChunkScanReport scanStoredPresenceChunks() const;

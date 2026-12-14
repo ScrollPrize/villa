@@ -67,7 +67,12 @@ VCR_POINT_HD inline bool point(Lookup& L, const std::int64_t* base, const float*
     bool whole = cell.lo[0] >= 0 && cell.lo[1] >= 0 && cell.lo[2] >= 0;
     for (std::size_t i = 0; i < cell.k; ++i) {
         const std::size_t a = cell.axes[i];
-        whole &= cell.lo[a] + 1 < L.shape[a] && cell.lo[a] % L.block[a] + 1 < L.block[a];
+        // lo % block without the 64-bit division when the block edge is a power of two
+        // (the stored chunk sizes are). A negative lo already made `whole` false above,
+        // so the two forms only need to agree for lo >= 0, where they are equal.
+        const std::int64_t b = L.block[a];
+        const std::int64_t within = (b & (b - 1)) == 0 ? (cell.lo[a] & (b - 1)) : cell.lo[a] % b;
+        whole &= cell.lo[a] + 1 < L.shape[a] && within + 1 < b;
     }
     if (whole) {
         bool available = true;
@@ -105,6 +110,31 @@ VCR_POINT_HD inline bool point(Lookup& L, const std::int64_t* base, const float*
         return at ? L.load(at) : L.fill;
     });
     return available;
+}
+
+// Whether point(L, base, c, order, ...) reads only voxels inside a volume of `shape`
+// (ZYX), so its value owes nothing to the fill that stands in beyond the edges: the
+// nearest voxel (order 0), or the neighbours on the axes c is off the grid (order 1),
+// with point's tie rule and cells. A voxel inside the volume whose block is not stored
+// counts as inside: the array's fill is its value. Non-finite points are not inside.
+VCR_POINT_HD inline bool pointInside(const std::int64_t* shape, const std::int64_t* base, const float* c, int order)
+{
+    for (int a = 0; a < 3; ++a) {
+        // point's own range test first: beyond it no voxel is read (and the index
+        // conversion below would overflow).
+        if (!(c[a] > float(-1 - base[a]) && c[a] < float(shape[a] - base[a]) + 1.0f))
+            return false;
+        const float low = floorf(c[a]);
+        const float frac = c[a] - low;
+        std::int64_t v = base[a] + std::int64_t(low);
+        if (order == 0)
+            v += nearest_rounds_up(frac);
+        if (v < 0 || v >= shape[a])
+            return false;
+        if (order != 0 && frac != 0 && v + 1 >= shape[a])
+            return false;
+    }
+    return true;
 }
 
 }  // namespace vcr::sampling

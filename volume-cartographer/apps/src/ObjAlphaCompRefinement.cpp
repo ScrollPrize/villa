@@ -4,6 +4,8 @@
 #include <vc_reader/grid.hpp>
 #include <vc_reader/display.hpp>
 #include <vc_reader/zarr.hpp>
+#include "vc/core/types/Volume.hpp"
+#include <vc_reader/cache.hpp>
 #include <vc_reader/array.hpp>
 
 #include <opencv2/core.hpp>
@@ -17,6 +19,8 @@
 #include "vc/core/util/StreamOperators.hpp"
 #include "vc/core/util/Surface.hpp"
 
+#include <atomic>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -226,23 +230,37 @@ static void refine_vertices(std::vector<cv::Vec3f>& vertices,
         return;
     }
 
+    // A throw out of the OpenMP loop (a remote chunk fetch that failed after its
+    // retries, for instance) would end in std::terminate: keep the first and rethrow it.
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
 #pragma omp parallel for
     for (int j = 0; j < static_cast<int>(vertices.size()); ++j) {
-        const auto& normal = normals[j];
-        if (!normal_is_valid(normal)) {
-            continue;
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const auto& normal = normals[j];
+            if (!normal_is_valid(normal)) {
+                continue;
+            }
+            const float off = alphacomp_offset(reader,
+                                               vertices[j],
+                                               normal,
+                                               cfg.start,
+                                               cfg.stop,
+                                               cfg.step,
+                                               cfg.low,
+                                               cfg.high,
+                                               cfg.r);
+            vertices[j] += normal * (off + cfg.border_off);
+        } catch (...) {
+            #pragma omp critical(objrefine_vertex_error)
+            {
+                if (!error) error = std::current_exception();
+            }
+            failed.store(true, std::memory_order_relaxed);
         }
-        const float off = alphacomp_offset(reader,
-                                           vertices[j],
-                                           normal,
-                                           cfg.start,
-                                           cfg.stop,
-                                           cfg.step,
-                                           cfg.low,
-                                           cfg.high,
-                                           cfg.r);
-        vertices[j] += normal * (off + cfg.border_off);
     }
+    if (error) std::rethrow_exception(error);
 }
 
 int process_obj(const std::string& src,
@@ -280,13 +298,17 @@ int process_obj(const std::string& src,
     if (vs.size() != vns.size())
         throw std::runtime_error("sorry our taste in obj is quite peculiar ...");
 
-    refine_vertices(vs, vns, cfg, reader);
-
     cv::Mat_<uint8_t> slice;
     bool vertexcolor = cfg.gen_vertexcolor;
-    if (vertexcolor) {
-        cv::Mat_<cv::Vec3f> vs_mat(static_cast<int>(vs.size()), 1, vs.data());
-        slice = sample(reader, vs_mat);
+    try {
+        refine_vertices(vs, vns, cfg, reader);
+        if (vertexcolor) {
+            cv::Mat_<cv::Vec3f> vs_mat(static_cast<int>(vs.size()), 1, vs.data());
+            slice = sample(reader, vs_mat);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "failed to refine obj: " << e.what() << std::endl;
+        return EXIT_FAILURE;
     }
 
     obj.clear();
@@ -327,31 +349,45 @@ std::unique_ptr<QuadSurface> refine_surface(QuadSurface& surf, DSReader& reader,
         const int rows = original.rows;
         const int cols = original.cols;
 
+        // A throw out of the OpenMP loop (a remote chunk fetch that failed after its
+        // retries, for instance) would end in std::terminate: keep the first and rethrow it.
+        std::atomic<bool> failed{false};
+        std::exception_ptr error;
 #pragma omp parallel for collapse(2)
         for (int y = 0; y < rows; ++y) {
             for (int x = 0; x < cols; ++x) {
-                if (!loc_valid(original, cv::Vec2d(y, x))) {
-                    continue;
+                if (failed.load(std::memory_order_relaxed)) continue;
+                try {
+                    if (!loc_valid(original, cv::Vec2d(y, x))) {
+                        continue;
+                    }
+                    cv::Vec3f normal;
+                    const float normalGrid[]{float(x),float(y)};
+                    surf.pointSurface()->pointsAt(normalGrid,1,nullptr,normal.val);
+                    if (!normal_is_valid(normal)) {
+                        continue;
+                    }
+                    const cv::Vec3f& point = original(y, x);
+                    const float off = alphacomp_offset(reader,
+                                                       point,
+                                                       normal,
+                                                       cfg.start,
+                                                       cfg.stop,
+                                                       cfg.step,
+                                                       cfg.low,
+                                                       cfg.high,
+                                                       cfg.r);
+                    refined(y, x) = point + normal * (off + cfg.border_off);
+                } catch (...) {
+                    #pragma omp critical(objrefine_surface_error)
+                    {
+                        if (!error) error = std::current_exception();
+                    }
+                    failed.store(true, std::memory_order_relaxed);
                 }
-                cv::Vec3f normal;
-                const float normalGrid[]{float(x),float(y)};
-                surf.pointSurface()->pointsAt(normalGrid,1,nullptr,normal.val);
-                if (!normal_is_valid(normal)) {
-                    continue;
-                }
-                const cv::Vec3f& point = original(y, x);
-                const float off = alphacomp_offset(reader,
-                                                   point,
-                                                   normal,
-                                                   cfg.start,
-                                                   cfg.stop,
-                                                   cfg.step,
-                                                   cfg.low,
-                                                   cfg.high,
-                                                   cfg.r);
-                refined(y, x) = point + normal * (off + cfg.border_off);
             }
         }
+        if (error) std::rethrow_exception(error);
     }
 
     auto out = std::make_unique<QuadSurface>(refined, surf.scale());
@@ -376,7 +412,13 @@ int process_tifxyz(const std::filesystem::path& src,
         std::cerr << "failed to load tifxyz: " << e.what() << std::endl;
         return EXIT_FAILURE;
     }
-    auto outSurf = refine_surface(*surf, reader, cfg);
+    std::unique_ptr<QuadSurface> outSurf;
+    try {
+        outSurf = refine_surface(*surf, reader, cfg);
+    } catch (const std::exception& e) {
+        std::cerr << "failed to refine tifxyz: " << e.what() << std::endl;
+        return EXIT_FAILURE;
+    }
     if (!outSurf) return EXIT_FAILURE;
     outSurf->id = dst.filename().string();
 
@@ -471,13 +513,14 @@ int main(int argc, char *argv[])
     const RefinementConfig cfg = parse_config(params);
 
     const int level = std::stoi(cfg.dataset_group);
-    vcr::zarr::OpenOptions options;
-    options.memoryCache = std::make_shared<vcr::MemoryCache>(cfg.cache_bytes);
+    // The volume is read through the process caches, of the configured budget.
+    vcr::cache::configureProcessCaches({.memoryBytes = cfg.cache_bytes});
     std::optional<vcr::zarr::OpenedArray> opened;
     vcr::zarr::LevelPlacement base;
     try {
-        opened = vcr::zarr::openPyramidLevel(vol_path.string(), level, options);
-        base = level == 0 ? opened->placement : vcr::zarr::openPyramidLevel(vol_path.string(), 0, {}).placement;
+        const auto volume = Volume::Open(vol_path.string());
+        opened = volume->openPhysicalLevel(level);
+        base = level == 0 ? opened->placement : volume->openPhysicalLevel(0).placement;
     } catch (const std::exception& e) {
         std::cerr << "Error: dataset group " << cfg.dataset_group << ": " << e.what() << std::endl;
         return EXIT_FAILURE;

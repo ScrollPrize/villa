@@ -32,8 +32,16 @@ SharedJson identityGet(sqlite3*,const SharedJson&,int64_t);
 SharedJson packAnnotation(sqlite3*,const SharedJson&);
 SharedJson unpackAnnotation(sqlite3*,const SharedJson&);
 bool annotationDirectional(const SharedJson&);
-// Initial sequence state. Source annotations are consumed only at creation.
+// The sequence descriptors of a full geometry write. Consumes from `source`
+// (the object's meta.source) the per-point annotations and, per array with
+// stable point IDs, "<array>_allocated_ids": IDs that stay allocated besides
+// the live ones. Any other key ending in "_allocated_ids" is refused.
 SharedJson initialSequences(sqlite3*, const GeometryData&, SharedJson& source);
+std::string allocatedIdsKey(const std::string& array);
+// Whether a meta.source names allocated IDs: any key ending in "_allocated_ids".
+bool hasAllocatedIdsKey(const SharedJson& source);
+// The IDs a sequence descriptor records as allocated, ascending.
+std::vector<int64_t> allocatedIds(sqlite3*, const SharedJson& sequence);
 // Verified payloads of a metadata snapshot, dependencies before what refers to them.
 void metadataPayloads(sqlite3* source,const SharedJson&,const std::function<void(const std::vector<uint8_t>&)>&);
 }

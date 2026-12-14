@@ -3,10 +3,10 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 {minimal-build|ci-tooling}" >&2
+    echo "Usage: $0 {minimal-build|ci-tooling|https-apt}" >&2
 }
 profile="${1:-}"
-if [[ $# != 1 || ( "$profile" != minimal-build && "$profile" != ci-tooling ) ]]; then
+if [[ $# != 1 || ( "$profile" != minimal-build && "$profile" != ci-tooling && "$profile" != https-apt ) ]]; then
     usage
     exit 2
 fi
@@ -32,6 +32,33 @@ elif command -v sudo >/dev/null 2>&1; then
 else
     echo "Root or sudo is required to install build dependencies." >&2
     exit 1
+fi
+# APT follows the image/host source configuration; Ubuntu images commonly use
+# HTTP. Require a trust store before switching so a minimal image cannot silently
+# fall back to HTTP. The Dockerfile seeds this over verified, pinned HTTPS.
+apt_root="${VC_APT_ROOT:-/etc/apt}"
+ca_bundle="${VC_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+if [[ ! -s "$ca_bundle" ]]; then
+    echo "HTTPS APT requires a CA trust store. Provision ca-certificates via a trusted image first." >&2
+    exit 1
+fi
+for sources in "$apt_root/sources.list" "$apt_root"/sources.list.d/*.list \
+               "$apt_root"/sources.list.d/*.sources "$apt_root"/*mirrors*.txt; do
+    [[ -f "$sources" ]] || continue
+    "${elevate[@]}" sed -i -E \
+        -e 's#http://(localhost|127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\])([:/[:space:]]|$)#vc-loopback://\1\2#g' \
+        -e 's#http://#https://#g' \
+        -e 's#vc-loopback://#http://#g' "$sources"
+done
+"${elevate[@]}" mkdir -p "$apt_root/apt.conf.d"
+printf '%s\n' 'Acquire::Retries "3";' 'APT::Update::Error-Mode "any";' \
+    | "${elevate[@]}" tee "$apt_root/apt.conf.d/80vc-https" >/dev/null
+# Minimal images may lack OpenSSL's default cert.pem symlink until the
+# ca-certificates package is installed. Point APT at the verified seed explicitly.
+printf 'Acquire::https::CaInfo "%s";\n' "$ca_bundle" \
+    | "${elevate[@]}" tee -a "$apt_root/apt.conf.d/80vc-https" >/dev/null
+if [[ "$profile" == https-apt ]]; then
+    exit 0
 fi
 export DEBIAN_FRONTEND=noninteractive
 "${elevate[@]}" apt-get update

@@ -7,8 +7,8 @@
 #include <vc_reader/array.hpp>
 #include <vc_reader/cuda_available.hpp>
 
-OpenedVolumes::OpenedVolumes(std::size_t cacheBytes, std::size_t gpuCacheBytes)
-    : cache_(std::make_shared<vcr::MemoryCache>(cacheBytes))
+OpenedVolumes::OpenedVolumes(std::size_t gpuCacheBytes)
+    : cache_(vcr::cache::processMemoryCache())
     , gpuCacheBytes_(vcr::cuda::available() ? gpuCacheBytes : 0)
 {
     if (gpuCacheBytes && !gpuCacheBytes_)
@@ -37,18 +37,40 @@ std::vector<OpenedVolumes::OfflineMisses> OpenedVolumes::offlineMisses()
     for (const auto& [key, level] : levels_) {
         if (!level) continue;
         auto chunks = level->array->offline_misses();
-        if (!chunks.empty())
-            result.push_back({key.first, key.second, std::move(chunks)});
+        if (chunks.empty()) continue;
+        // One record per physical level: arrays of one level that differ only
+        // by stream each recorded their own misses.
+        const auto same = std::find_if(result.begin(), result.end(), [&](const OfflineMisses& r) {
+            return r.location == key.location && r.level == key.level;
+        });
+        if (same == result.end()) {
+            result.push_back({key.location, key.level, std::move(chunks)});
+            continue;
+        }
+        same->chunks.insert(same->chunks.end(), chunks.begin(), chunks.end());
+        std::sort(same->chunks.begin(), same->chunks.end());
+        same->chunks.erase(std::unique(same->chunks.begin(), same->chunks.end()), same->chunks.end());
     }
     return result;
 }
 
+void OpenedVolumes::setVolumeStreams(std::shared_ptr<const vc3d::VolumeStreams> streams)
+{
+    std::lock_guard lock(mutex_);
+    streams_ = std::move(streams);
+}
+
 std::shared_ptr<vcr::zarr::OpenedArray> OpenedVolumes::open(const Volume& volume, int physical)
 {
-    auto& opened = levels_[{volume.sourceLocation(), physical}];
+    vc3d::DataStream stream = vc3d::DataStream::Raw;
+    if (streams_) {
+        if (const auto found = streams_->find(volume.id()); found != streams_->end())
+            stream = found->second;
+    }
+    auto& opened = levels_[{volume.sourceLocation(), physical, stream}];
     if (!opened) {
         auto options = volume.sourceOpenOptions();
-        options.memoryCache = cache_;
+        options.activity = vc3d::dataActivity().meter(stream);
         opened = std::make_shared<vcr::zarr::OpenedArray>(
             vcr::zarr::openPyramidLevel(volume.sourceLocation(), physical, options));
     }
@@ -85,7 +107,7 @@ const OpenedVolumes::Pyramid& OpenedVolumes::pyramid(const Volume& volume)
     if (const auto found = pyramids_.find(key); found != pyramids_.end())
         return found->second;
     Pyramid result;
-    for (const auto& level : vcr::zarr::pyramidLevels(key.first, volume.sourceOpenOptions())) {
+    for (const auto& level : vcr::zarr::pyramidLevels(key.first, volume.uncachedSourceOpenOptions())) {
         if (level.level >= key.second)
             result.levels.push_back(level.level - key.second);
         result.dtype = level.meta.dtype;

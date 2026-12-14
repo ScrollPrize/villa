@@ -27,7 +27,7 @@ int main()
         spec.itemsize = 2;
         spec.fill = {0, 0};
         spec.identity = path.string();
-        spec.layers.push_back({"array", path.string(), "", "", false});
+        spec.layers.push_back({"array", path.string(), "", false});
         vcr::Array reader(spec, std::make_shared<vcr::MemoryCache>(1024));
         std::array<uint16_t, 8> region{};
         reader.read_many({{0, 0, 0}}, {{2, 2, 2}}, {reinterpret_cast<uint8_t*>(region.data())});

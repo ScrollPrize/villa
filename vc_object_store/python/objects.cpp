@@ -35,6 +35,7 @@
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
 #include "vc_object_store/objects/FiberJson.hpp"
 #include <mutex>
+#include "vc_reader/zarr.hpp"
 using namespace vc::python;
 namespace {
 nb::list collectionsToPy(const std::vector<vo::AttachedCollection>& collections)
@@ -1019,6 +1020,15 @@ void bindSessionOperations(nb::class_<vo::ObjectStoreSession> session)
 
 NB_MODULE(_native, m)
 {
+    // This module links its own copy of vc_reader and had no translator for it, so a
+    // missing Zarr group reached Python as RuntimeError. Map it as vc_reader's module does.
+    nb::register_exception_translator([](const std::exception_ptr& p, void*) {
+        try {
+            std::rethrow_exception(p);
+        } catch (const vcr::zarr::NotFound& e) {
+            PyErr_SetString(PyExc_FileNotFoundError, e.what());
+        }
+    });
     m.def("fitting_relationship_inputs", [](const nb::list& entries, const std::map<std::string, std::string>& kinds, bool approvedOnly) {
         nb::list selected; std::map<std::string, int64_t> exclusions;
         for (size_t index = 0; index < entries.size(); ++index) {
@@ -1362,6 +1372,21 @@ NB_MODULE(_native, m)
              nb::arg("revision_uuid"))
         .def("geometry_history", readMethod<&vo::ObjectStore::geometryHistory>(),
              nb::arg("object_uuid"))
+        .def("geometry_allocated_point_ids", [](PyObjectStore& self, const std::string& revision, const std::string& array) {
+            return self.withRead<true>([&](vo::ObjectStore& db, vo::ReadTxn& txn) { return db.geometryAllocatedPointIds(txn, revision, array); });
+        }, nb::arg("revision_uuid"), nb::arg("array"),
+           "The point IDs this geometry revision records as allocated, ascending (ObjectStore::geometryAllocatedPointIds). "
+           "Put them in meta.source as '<array>_allocated_ids' when writing the geometry into another store.")
+        .def("next_geometry_point_id", readMethod<&vo::ObjectStore::nextGeometryPointId>(),
+             nb::arg("object_uuid"), nb::arg("array_name"),
+             "The next stable point ID free for a new point of this array (ObjectStore::nextGeometryPointId): above "
+             "every ID the object's geometry ever held, deleted ones included. A proposal, not a reservation: "
+             "submit it under the expected object version.")
+        .def("validate_export_destination", [](PyObjectStore& self, const std::filesystem::path& destination) {
+            self.withRead([&](vo::ObjectStore& db, const vo::Txn& txn) { db.validateExportDestination(txn, destination); return 0; });
+        }, nb::arg("destination"),
+           "Raise unless `destination` is safe to write a report or export to: not a backing database of this "
+           "store, one of its journal or lock files, or anything in its artifacts.")
         .def("read_geometry_array", readMethod<&vo::ObjectStore::readGeometryArray, true>(), nb::arg("revision_uuid"), nb::arg("array_name"),
              nb::arg("byte_offset") = 0, nb::arg("byte_count") = std::nullopt)
         .def("read_geometry_arrays", [](PyObjectStore& self, const std::vector<std::string>& revisions,
@@ -1716,6 +1741,13 @@ NB_MODULE(_native, m)
             }));
         }, nb::arg("store_uuid"), nb::arg("generation"), nb::arg("object_uuid"), nb::arg("version"),
            "Exact numbered reference; None when not published in that generation.")
+        .def("relationship_at_version", [](PyObjectStore& self, const std::string& store, const std::string& generation,
+                                           const std::string& relationship, int64_t version) {
+            return toPy(self.withRead<true>([&](vo::ObjectStore& db, vo::ReadTxn& txn) {
+                return db.relationshipAtVersion(txn, {store, generation, relationship, version});
+            }));
+        }, nb::arg("store_uuid"), nb::arg("generation"), nb::arg("relationship_uuid"), nb::arg("version"),
+           "A relationship as one of its numbered versions recorded it; None for a version that removed it or is not recorded.")
         .def("changes_since", [](PyObjectStore& self, const nb::dict& cursor, int64_t maxChanges) {
             const vo::FeedCursor c{nb::cast<std::string>(cursor["store"]), nb::cast<std::string>(cursor["generation"]),
                                    nb::cast<int64_t>(cursor["sequence"]),
