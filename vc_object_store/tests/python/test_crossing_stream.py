@@ -1,5 +1,6 @@
 """FiberCrossingStream against a direct NumPy evaluation and against FiberCrossingSampler's crops."""
 import json
+import multiprocessing
 
 import numpy as np
 import pytest
@@ -152,6 +153,15 @@ def test_cuda_pools_match_cpu_pools(embedding):
     np.testing.assert_allclose(on_device, pools(), rtol=1e-4, atol=1e-3)
 
 
+def sampler_crops(path, c, subset, crop):
+    """FiberCrossingSampler's crops. It configures the process-wide memory cache, which an earlier test of the same
+    process may already have set up, so it runs in a fresh process."""
+    sampler = vc.FiberCrossingSampler(path, c["fiber_offset"], c["fiber_xyz"], c["inner"], c["outer"],
+                                      c["anchor_inner"], c["anchor_outer"], SCALE, OFFSET, workers=4,
+                                      reader_threads=2, memory_fraction=0.01)
+    return {k: np.asarray(v) for k, v in sampler.token_crops(subset, crop, 1.0).items()}
+
+
 def test_crops_match_sampler(embedding):
     path, tokens, scale = embedding
     c = crossings(seed=2)
@@ -162,10 +172,8 @@ def test_crops_match_sampler(embedding):
     got = drain(stream, 5, lambda b: [np.zeros((b, cells, CHANNELS), np.int8), np.zeros((b, cells), np.float32),
                                       np.zeros((b, cells, 6), np.float32)])
     assert sorted(got) == subset.tolist()
-    sampler = vc.FiberCrossingSampler(path, c["fiber_offset"], c["fiber_xyz"], c["inner"], c["outer"],
-                                      c["anchor_inner"], c["anchor_outer"], SCALE, OFFSET, workers=4,
-                                      reader_threads=2, memory_fraction=0.01)
-    expected = sampler.token_crops(subset, crop, 1.0)
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        expected = pool.apply(sampler_crops, (path, c, subset, crop))
     for i, (t, s, g) in got.items():
         np.testing.assert_array_equal(t, expected["tokens"][i])
         np.testing.assert_array_equal(s, expected["scale"][i])

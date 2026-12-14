@@ -1,5 +1,6 @@
 #pragma once
 #include "vc_object_store/objects/FiberGraphSolveExtension.hpp"
+#include <filesystem>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -83,8 +84,10 @@ public:
     // The whole run in one scan, held in its stored form; samples() then decodes from memory.
     void preload();
     // The samples in every cell within `radius` of one of `points` (a cell-level
-    // superset of the region), as pieces in (ordinal, first) order.
-    [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius) const;
+    // superset of the region), as pieces in (ordinal, first) order. With several workers, the cell ranges are read on
+    // that many connections of a second read-only open at this reader's position.
+    [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius,
+                                                 std::size_t workers = 1) const;
     // The whole run as region() reads it: every fiber whole, one piece each. With several workers, read by
     // ranges of cells on that many connections of a second read-only open at this reader's position.
     [[nodiscard]] std::vector<StripPiece> all(std::size_t workers = 1) const;
@@ -96,8 +99,6 @@ public:
     [[nodiscard]] const std::unordered_map<int64_t, std::vector<uint32_t>>& cells() const;
 
 private:
-    // The samples in the cell-key ranges, as pieces in (ordinal, first) order.
-    std::vector<StripPiece> pieces(std::span<const std::pair<int64_t, int64_t>> ranges) const;
     std::vector<std::pair<int64_t, int64_t>> cellRanges(std::span<const std::array<double, 3>> points, double radius) const;
     const ObjectCollection& store_;
     const CollectionTxn& txn_;

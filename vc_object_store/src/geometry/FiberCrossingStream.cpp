@@ -9,6 +9,8 @@
 #include <vc_reader/zarr.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -25,7 +27,17 @@ using namespace token_detail;
 
 namespace {
 struct Slab {int64_t z0 = 0, z1 = 0; std::size_t begin = 0, end = 0;};  // token rows; positions in stream order
-struct Buffer {std::vector<int8_t> values; std::vector<float> scale;};
+// Allocates without value-initialising: a slab buffer is fully overwritten by its copy and read (missing chunks
+// read as the fill value), so zero-filling tens of gigabytes first on one thread would be wasted; the pages are
+// first touched by the reader threads instead.
+template<class T>struct Uninitialised : std::allocator<T> {
+    template<class U>struct rebind {using other = Uninitialised<U>;};
+    Uninitialised() = default;
+    template<class U>Uninitialised(const Uninitialised<U>&) noexcept {}
+    template<class U>void construct(U* p) noexcept {::new (static_cast<void*>(p)) U;}
+    template<class U, class... A>void construct(U* p, A&&... a) {::new (static_cast<void*>(p)) U(std::forward<A>(a)...);}
+};
+struct Buffer {std::vector<int8_t, Uninitialised<int8_t>> values; std::vector<float, Uninitialised<float>> scale;};
 struct BrickRange {std::array<int64_t, 3> origin{}, extent{}; std::size_t begin = 0, end = 0;};  // stream positions
 }  // namespace
 
@@ -67,17 +79,35 @@ struct FiberCrossingStream::Impl {
     Buffer current, spare;
     std::future<Buffer> pending;
 
-    void load(std::size_t k, Buffer& b) const
+    // Slab k into `b`. The rows slab `k - 1` (in `previous`, when given) already holds are copied, only the
+    // rest is read: consecutive slabs share the window rows past each slab's first `step` rows.
+    void load(std::size_t k, Buffer& b, const Buffer* previous) const
     {
         const auto& shape = tokens.meta.shape;
         const auto& s = slabs[k];
-        const auto cells = std::size_t((s.z1 - s.z0) * shape[1] * shape[2]);
-        b.values.resize(cells * std::size_t(shape[3]));
+        const auto plane = std::size_t(shape[1] * shape[2]), channels = std::size_t(shape[3]);
+        const auto cells = std::size_t(s.z1 - s.z0) * plane;
+        b.values.resize(cells * channels);
         b.scale.resize(cells);
-        tokens.array->read_many({vcr::Index{s.z0, 0, 0, 0}}, {vcr::Index{s.z1 - s.z0, shape[1], shape[2], shape[3]}},
-                                {reinterpret_cast<std::uint8_t*>(b.values.data())});
-        scales.array->read_many_float({vcr::Index{s.z0, 0, 0}}, {vcr::Index{s.z1 - s.z0, shape[1], shape[2]}},
-                                      {reinterpret_cast<std::uint8_t*>(b.scale.data())}, scales.meta.type, false);
+        int64_t from = s.z0;
+        if (previous && k > 0 && slabs[k - 1].z1 > s.z0 && slabs[k - 1].z0 <= s.z0) {
+            const auto& p = slabs[k - 1];
+            const auto rows = std::size_t(std::min(p.z1, s.z1) - s.z0), skip = std::size_t(s.z0 - p.z0);
+            // Row by row on the reader threads: one copy of the shared rows is gigabytes per slab.
+            vc::objects::parallelFor(rows, options.readerThreads, [&](std::size_t r) {
+                std::memcpy(b.values.data() + r * plane * channels,
+                            previous->values.data() + (skip + r) * plane * channels, plane * channels);
+                std::memcpy(b.scale.data() + r * plane, previous->scale.data() + (skip + r) * plane,
+                            plane * sizeof(float));
+            });
+            from = s.z0 + int64_t(rows);
+        }
+        if (from >= s.z1) return;
+        const auto at = std::size_t(from - s.z0) * plane;
+        tokens.array->read_many({vcr::Index{from, 0, 0, 0}}, {vcr::Index{s.z1 - from, shape[1], shape[2], shape[3]}},
+                                {reinterpret_cast<std::uint8_t*>(b.values.data() + at * channels)});
+        scales.array->read_many_float({vcr::Index{from, 0, 0}}, {vcr::Index{s.z1 - from, shape[1], shape[2]}},
+                                      {reinterpret_cast<std::uint8_t*>(b.scale.data() + at)}, scales.meta.type, false);
     }
 
     // The current slab holds the next crossing (reading the following one meanwhile); false at the end.
@@ -87,17 +117,19 @@ struct FiberCrossingStream::Impl {
             const std::size_t k = loaded ? slab + 1 : 0;
             if (k >= slabs.size()) return false;
             if (pending.valid()) {
+                auto next = pending.get();
                 spare = std::move(current);
-                current = pending.get();
+                current = std::move(next);
             } else {
-                load(k, current);
+                load(k, current, nullptr);
             }
             slab = k;
             position = slabs[k].begin;
             loaded = true;
             if (k + 1 < slabs.size())
+                // `current` stays slab k until this load has returned (the next ready() waits for it first).
                 pending = std::async(std::launch::async, [this, k, b = std::move(spare)]() mutable {
-                    load(k + 1, b);
+                    load(k + 1, b, &current);
                     return std::move(b);
                 });
         }
@@ -124,15 +156,30 @@ FiberCrossingStream::FiberCrossingStream(const std::string& embedding, FiberCros
         throw std::invalid_argument("crossing columns differ in length");
     if (set.fiberOffset.empty() || set.fiberXyz.size() != 3 * std::size_t(set.fiberOffset.back()))
         throw std::invalid_argument("packed fiber columns differ");
+    if (options.workers < 1) throw std::invalid_argument("invalid crossing stream options");
+    const std::size_t workers = options.workers;
+    // Every check and every per-crossing step below runs on `workers` threads in fixed chunks.
+    constexpr std::size_t kChunk = 1 << 20;
+    const auto chunked = [&](std::size_t count, const auto& work) {
+        vc::objects::parallelFor((count + kChunk - 1) / kChunk, workers, [&](std::size_t c) {
+            const std::size_t end = std::min(count, (c + 1) * kChunk);
+            for (std::size_t i = c * kChunk; i < end; ++i) work(i);
+        });
+    };
     const auto fibers = int64_t(set.fiberOffset.size()) - 1;
-    for (std::size_t i = 0; i < n; ++i)
+    chunked(n, [&](std::size_t i) {
         if (set.inner[i] < 0 || set.inner[i] >= fibers || set.outer[i] < 0 || set.outer[i] >= fibers)
             throw std::invalid_argument("crossing names a fiber outside the packed fibers");
-    std::vector<bool> seen(n, false);
-    for (const auto c : crossings) {
-        if (c < 0 || std::size_t(c) >= n) throw std::invalid_argument("crossing index out of range");
-        if (seen[std::size_t(c)]) throw std::invalid_argument("a crossing is streamed twice");
-        seen[std::size_t(c)] = true;
+    });
+    {
+        std::unique_ptr<std::atomic<uint8_t>[]> seen(new std::atomic<uint8_t>[n]);
+        chunked(n, [&](std::size_t i) { seen[i].store(0, std::memory_order_relaxed); });
+        chunked(crossings.size(), [&](std::size_t j) {
+            const auto c = crossings[j];
+            if (c < 0 || std::size_t(c) >= n) throw std::invalid_argument("crossing index out of range");
+            if (seen[std::size_t(c)].exchange(1, std::memory_order_relaxed))
+                throw std::invalid_argument("a crossing is streamed twice");
+        });
     }
     if (!(options.levelScale > 0) || options.workers < 1 || options.readerThreads < 1 || options.slabChunkRows < 1)
         throw std::invalid_argument("invalid crossing stream options");
@@ -168,7 +215,7 @@ FiberCrossingStream::FiberCrossingStream(const std::string& embedding, FiberCros
 
     // Window starts: pools centred on the inner anchor, crops on the anchors' midpoint.
     std::vector<std::array<int64_t, 3>> first(crossings.size());
-    for (std::size_t j = 0; j < crossings.size(); ++j) {
+    chunked(crossings.size(), [&](std::size_t j) {
         const auto i = std::size_t(crossings[j]);
         auto centre = im.at.level(&im.set.anchorInner[3 * i]);
         if (!pooled) {
@@ -176,16 +223,26 @@ FiberCrossingStream::FiberCrossingStream(const std::string& embedding, FiberCros
             for (int k = 0; k < 3; ++k) centre[k] = (centre[k] + b[k]) / 2;
         }
         first[j] = windowStart(centre, im.patch, im.side, shape);
-    }
-    std::vector<std::size_t> sorted(crossings.size());
-    std::iota(sorted.begin(), sorted.end(), std::size_t(0));
-    std::stable_sort(sorted.begin(), sorted.end(), [&](std::size_t a, std::size_t b) { return first[a] < first[b]; });
+    });
+    // Stream order: by window start, ties by position in `crossings` (the order a stable sort gives), sorted in
+    // parallel (distinct keys: the same order as one sort).
+    struct Key {std::array<int64_t, 3> first; std::size_t j;};
+    const auto less = [](const Key& a, const Key& b) { return a.first != b.first ? a.first < b.first : a.j < b.j; };
+    std::vector<std::vector<Key>> parts((crossings.size() + kChunk - 1) / kChunk);
+    vc::objects::parallelFor(parts.size(), workers, [&](std::size_t c) {
+        const std::size_t begin = c * kChunk, end = std::min(crossings.size(), begin + kChunk);
+        parts[c].reserve(end - begin);
+        for (std::size_t j = begin; j < end; ++j) parts[c].push_back({first[j], j});
+    });
+    std::vector<std::vector<Key>*> pointers;
+    for (auto& part : parts) pointers.push_back(&part);
+    const auto sorted = vc::objects::parallelSortedConcat(pointers, less, workers);
     im.order.resize(sorted.size());
     im.first.resize(sorted.size());
-    for (std::size_t j = 0; j < sorted.size(); ++j) {
-        im.order[j] = crossings[sorted[j]];
-        im.first[j] = first[sorted[j]];
-    }
+    chunked(sorted.size(), [&](std::size_t j) {
+        im.order[j] = crossings[sorted[j].j];
+        im.first[j] = sorted[j].first;
+    });
     // A slab holds whole chunk rows of tokens: the windows starting in its first `step` rows.
     const int64_t chunkRows = im.tokens.meta.chunks[0], step = int64_t(options.slabChunkRows) * chunkRows;
     for (std::size_t at = 0; at < im.order.size();) {
@@ -207,9 +264,12 @@ FiberCrossingStream::FiberCrossingStream(const std::string& embedding, FiberCros
         // Within a slab, the crossings of one brick of the plane follow each other.
         const auto step = int64_t(options.brick);
         const auto key = [&](std::size_t j) { return std::array<int64_t, 2>{im.first[j][1] / step, im.first[j][2] / step}; };
-        std::vector<std::size_t> at;
-        for (const auto& s : im.slabs) {
-            at.resize(s.end - s.begin);
+        // Slabs are independent: each sorts its own range and collects its own bricks, in parallel.
+        std::vector<std::vector<BrickRange>> slabBricks(im.slabs.size());
+        vc::objects::parallelFor(im.slabs.size(), workers, [&](std::size_t si) {
+            const auto& s = im.slabs[si];
+            auto& bricks = slabBricks[si];
+            std::vector<std::size_t> at(s.end - s.begin);
             std::iota(at.begin(), at.end(), s.begin);
             std::stable_sort(at.begin(), at.end(), [&](std::size_t a, std::size_t b) { return key(a) < key(b); });
             const std::vector<int64_t> order(im.order.begin() + s.begin, im.order.begin() + s.end);
@@ -230,9 +290,10 @@ FiberCrossingStream::FiberCrossingStream(const std::string& embedding, FiberCros
                 b.end = j;
                 b.origin = lo;
                 for (int k = 0; k < 3; ++k) b.extent[k] = hi[k] - lo[k] + im.side;
-                im.bricks.push_back(b);
+                bricks.push_back(b);
             }
-        }
+        });
+        for (auto& bricks : slabBricks) im.bricks.insert(im.bricks.end(), bricks.begin(), bricks.end());
     }
 }
 

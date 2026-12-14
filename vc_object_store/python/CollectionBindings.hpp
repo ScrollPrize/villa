@@ -3,6 +3,7 @@
 #include "vc_object_store/objects/PackedStore.hpp"
 #include "vc_object_store/objects/imports/ParallelImportStream.hpp"
 #include "vc_object_store/objects/FiberConstraintGraph.hpp"
+#include "vc_object_store/objects/FieldCrossingStore.hpp"
 #include "vc_object_store/objects/TrackCrossingStore.hpp"
 #include "vc_object_store/objects/VolumeTransforms.hpp"
 #include "vc_object_store/geometry/ArrayBytes.hpp"
@@ -256,6 +257,32 @@ inline void bindCollectionApi(nb::module_& module) {
 
     // These records are already decoded/prepared. Native source imports use
     // the same InitialImport and ParallelImportStream, not another SQL writer.
+    module.def("read_field_crossing_columns",[](const std::filesystem::path& path,size_t workers){
+        vo::FieldCrossingColumns c;vo::FieldCrossingStoreInfo info;
+        {nb::gil_scoped_release release;
+            vo::OpenOptions options;options.readOnly=true;
+            auto store=vo::ObjectCollection::open(path,options);const auto txn=store.read();
+            info=vo::fieldCrossingStoreInfo(store,txn);c=vo::readFieldCrossingColumns(store,txn,workers);}
+        const auto n=c.rows;
+        const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
+            using T=typename std::decay_t<decltype(values)>::value_type;
+            auto held=std::make_unique<std::vector<T>>(std::move(values));T* data=held->data();
+            nb::capsule owner(held.release(),[](void* q)noexcept{delete static_cast<std::vector<T>*>(q);});
+            return nb::ndarray<nb::numpy,T>(data,shape.size(),shape.begin(),owner);
+        };
+        nb::dict out;
+        out["inputs"]=nb::str(info.inputs.c_str());
+        out["crossing"]=owned(std::move(c.crossing),{n,size_t(16)});out["scaffold_fiber"]=owned(std::move(c.scaffoldFiber),{n,size_t(16)});
+        out["traced_fiber"]=owned(std::move(c.tracedFiber),{n,size_t(16)});
+        out["scaffold_version"]=owned(std::move(c.scaffoldVersion),{n});out["scaffold_family"]=owned(std::move(c.scaffoldFamily),{n});
+        out["traced_family"]=owned(std::move(c.tracedFamily),{n});out["sign"]=owned(std::move(c.sign),{n});
+        out["transport"]=owned(std::move(c.transport),{n});out["has_transport"]=owned(std::move(c.hasTransport),{n});
+        out["filtered"]=owned(std::move(c.filtered),{n});out["parallel"]=owned(std::move(c.parallel),{n});
+        out["arc_scaffold"]=owned(std::move(c.arcScaffold),{n});out["arc_traced"]=owned(std::move(c.arcTraced),{n});
+        out["point_scaffold"]=owned(std::move(c.pointScaffold),{n,size_t(3)});out["point_traced"]=owned(std::move(c.pointTraced),{n,size_t(3)});
+        out["distance"]=owned(std::move(c.distance),{n});out["closest_distance"]=owned(std::move(c.closestDistance),{n});
+        return out;
+    },"path"_a,"workers"_a=32,"A field crossing store (FieldCrossingStore.hpp) as columns: UUIDs as 16 bytes per row, its inputs statement.");
     module.def("pack_collection",[](const std::filesystem::path& source,const std::filesystem::path& destination){
         nb::gil_scoped_release release;vo::packObjectCollection(source,destination);
     },"source"_a,"destination"_a,

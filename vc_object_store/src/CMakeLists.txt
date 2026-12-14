@@ -94,6 +94,8 @@ add_library(vc_objects ${_vc_store_library_type}
     imports/FiberStripSamples.cpp
     imports/FiberConstraintApprovalExtension.cpp
     imports/FiberScaffoldCacheExtension.cpp
+    imports/EdgeTableStore.cpp
+    imports/FieldCrossingStore.cpp
     imports/FiberContent.cpp
     imports/FiberApprovalExtension.cpp
     imports/FiberUvExport.cpp
@@ -211,7 +213,7 @@ endif()
 # The detectors. Only TrackCrossings.cpp uses OpenMP, so the rest is compiled
 # once, and each copy of vc_object_links below is built from these objects.
 add_library(vc_object_links_objects OBJECT
-    CtSheetNormal.cpp geometry/FiberCrossingStream.cpp geometry/FiberCrossingSampler.cpp
+    CtSheetNormal.cpp geometry/FiberCrossingStream.cpp geometry/FiberCrossingExport.cpp geometry/FiberCrossingSampler.cpp
     linking/LinkCandidates.cpp linking/SurfaceOverlap.cpp linking/FiberSurface.cpp
     linking/TrackTrack.cpp linking/StoredGeometry.cpp linking/LineSurface.cpp
     linking/TrackSurface.cpp linking/PointCollectionSurface.cpp linking/LinkObjects.cpp)

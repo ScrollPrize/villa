@@ -82,6 +82,37 @@ def winding_settings(config):
 SCAFFOLD_REFERENCE_KINDS=dict(perpendicular=1,parallel=2,sign_at_least=4,sign_at_most=5)
 
 
+def constraint_distances(config,graph,counts=None):
+    """The winding distance per constraint-graph row the stage uses: the measured one, or with
+    ``distance_override`` (an .npz of ``row`` and ``distance`` in turns, e.g. a classifier's) only the
+    overriding ones. A row the override does not name, or names with NaN, keeps no distance - except a
+    row classed "farther", which keeps its measured distance (``override_columns``). Shared by the sign
+    and winding stages."""
+    if not config.get('distance_override'):return graph.distance
+    return override_columns(config,graph,counts)[0]
+
+
+def override_columns(config,graph,counts=None):
+    """``constraint_distances`` and, per row, whether the override classes it "farther" (its ``farther``
+    column, or ``predicted == 2`` of a classifier result): those keep their measured distance, which the
+    native assembly floors at the class (two steps beyond the adjacent one). None without an override."""
+    if not config.get('distance_override'):return graph.distance,None
+    override=np.load(config['distance_override'])
+    rows=np.asarray(override['row'],np.int64);values=np.asarray(override['distance'],np.float64)
+    if len(rows)!=len(values) or (len(rows) and (rows.min()<0 or rows.max()>=len(graph.distance))):
+        raise ValueError('distance_override rows must index the constraint graph')
+    if (np.isinf(values)|(values<0)).any():raise ValueError('distance_override distances must be NaN or finite and >= 0')
+    distance=np.full(len(graph.distance),np.nan);distance[rows]=values
+    farther=np.zeros(len(graph.distance),bool)
+    if 'farther' in override.files:farther[rows]=np.asarray(override['farther'],bool)
+    elif 'predicted' in override.files:farther[rows]=np.asarray(override['predicted'])==2
+    # "Farther" keeps its measured distance, floored at its class by the native assembly (the approved use).
+    distance[farther]=np.asarray(graph.distance,np.float64)[farther]
+    if counts is not None:counts['distance_override']=dict(rows=int(len(rows)),with_distance=int(np.isfinite(values).sum()),
+                                                            farther=int(farther.sum()))
+    return distance,farther
+
+
 def scaffold_reference_settings(config):
     """``scaffold_reference``: a separately solved scaffold that takes part as one fixed object, through
     the crossings between its fibers and the volume's (no union graph).
@@ -448,19 +479,10 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
     equals the target, +1 that it is at least the target, -1 at most (the one-sided sign
     constraints).
 
-    ``distance_override`` (optional): an .npz with ``row`` (rows of the constraint graph) and
-    ``distance`` (turns) that replace those rows' measured winding distances, e.g. a classifier's."""
+    ``distance_override`` (optional): the distances of ``constraint_distances``."""
     from .fiber_packed_priors import _geometry
     weights=settings['weights'];parts=[];counts={}
-    distance=None if graph is None else graph.distance  # no graph: manual links alone
-    if config.get('distance_override'):
-        override=np.load(config['distance_override'])
-        rows=np.asarray(override['row'],np.int64);values=np.asarray(override['distance'],np.float64)
-        if len(rows)!=len(values) or (len(rows) and (rows.min()<0 or rows.max()>=len(distance))):
-            raise ValueError('distance_override rows must index the constraint graph')
-        if not np.isfinite(values).all() or (values<0).any():raise ValueError('distance_override distances must be finite and >= 0')
-        distance=np.array(distance,np.float64,copy=True);distance[rows]=values
-        counts['distance_override']=int(len(rows))
+    distance,farther=(None,None) if graph is None else override_columns(config,graph,counts)  # no graph: manual links alone
     def part(a,b,target,weight,side=None):
         a=np.asarray(a,np.int64)
         parts.append(dict(a=a,b=np.asarray(b,np.int64),target=np.asarray(target,np.int64),weight=np.asarray(weight,np.float64),
@@ -479,6 +501,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
             graph.arc_a,graph.arc_b,distance,graph.parallel,
             graph.normal_a,graph.normal_b,graph.connector,graph.valid_a,graph.valid_b,graph.valid_connector,
             crossing_findings=findings,crossing_alternative=alternative,
+            farther=None if farther is None else np.ascontiguousarray(farther),
             lasagna_winding_scale=float(config.get('lasagna_winding_scale',1.)),
             perpendicular_offset=float(config.get('perpendicular_offset',.5)),
             parallel_weight=weights['parallel'],perpendicular_weight=weights['perpendicular'],
@@ -486,6 +509,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
             damp_by_winding_distance=settings['winding_distance_weight']=='inverse_square',
             sign_weight=weights['sign'],enclosures=weights['enclosure']>0,
             calibration=[float(config.get('distance_calibration',{}).get(c,{}).get(k,d)) for c in ('v_outside','h_outside') for k,d in (('scale',1.),('offset',0.))],
+            calibrate_farther_only=bool(config.get('distance_calibration',{}).get('farther_only',False)),
             farther_apart_factor=float(config.get('farther_apart_factor',1.)),
             **_step_cost_table(config),
             constraint_batch=int(config.get('constraint_batch',500000)),

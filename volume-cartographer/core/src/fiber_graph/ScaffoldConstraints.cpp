@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -727,6 +728,7 @@ geometry::WindingConstraintOptions sharedConstraintOptions(const ScaffoldMeasure
     shared.fartherApartFactor = options.separations == ScaffoldSeparationMode::Split ? options.fartherApartFactor : 1.0;
     shared.calibrationVOutside = options.calibrationVOutside;
     shared.calibrationHOutside = options.calibrationHOutside;
+    shared.calibrateFartherOnly = options.calibrateFartherOnly;
     shared.enclosures = options.enclosures && options.enclosureWeight > 0;
     // The crossing's evidence, exactly as the sign stage weights it.
     shared.dotWeightPower = options.crossingConfidence ? options.confidence.dotWeightPower : 0.;
@@ -777,6 +779,7 @@ geometry::WindingEventConstraints eventConstraints(const ScaffoldGraph& graph, c
     input.normalB = event.normalB;
     input.crossingFindings = event.crossingFindings;
     input.crossingAlternative = event.crossingAlternative;
+    input.farther = event.farther;
     return geometry::windingEventConstraints(geometry.packed(), input, shared);
 }
 
@@ -1004,17 +1007,21 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph& gra
 }
 
 std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent> events,
-                                           const std::unordered_map<std::string, double>& distances)
+                                           const std::unordered_map<std::string, double>& distances,
+                                           const std::unordered_set<std::string>& farther)
 {
     for (const auto& [crossing, distance] : distances)
         if (!std::isfinite(distance) || distance < 0)
             throw std::invalid_argument("scaffold constraints: an overriding distance must be finite and >= 0");
     std::size_t replaced = 0;
-    for (auto& event : events)
-        if (const auto found = distances.find(event.crossing); found != distances.end()) {
-            event.distance = found->second;
-            ++replaced;
-        }
+    for (auto& event : events) {
+        const auto found = distances.find(event.crossing);
+        // "Farther" keeps its measured separation, floored at its class (geometry::WindingEvent::farther).
+        event.farther = found == distances.end() && farther.contains(event.crossing);
+        if (!event.farther)
+            event.distance = found != distances.end() ? found->second : std::numeric_limits<double>::quiet_NaN();
+        replaced += found != distances.end();
+    }
     return replaced;
 }
 

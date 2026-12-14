@@ -2,6 +2,8 @@
 #include "vc_object_store/ParallelFor.hpp"
 #include "geometry/Enclosed.hpp"
 #include "geometry/PointOps.hpp"
+#include "geometry/WindingFlattenKernels.hpp"
+#include "geometry/WindingSeamKernels.hpp"
 #include "geometry/WindingSurfaceFitKernels.hpp"
 #ifdef VC_OBJECT_STORE_HAS_CUDA
 #include "geometry/WindingFieldCuda.hpp"

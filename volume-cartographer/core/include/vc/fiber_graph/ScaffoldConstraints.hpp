@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vc::fiber_graph {
@@ -55,6 +56,8 @@ struct ScaffoldEvent {
     // Separation along the connector in turns; NaN when none was measured.
     double distance = std::numeric_limits<double>::quiet_NaN();
     double closestDistance = 0; // voxels between the two anchors
+    // A classifier's "farther" (geometry::WindingEvent::farther): the measured separation, floored at its class.
+    bool farther = false;
     double parallelScore = 0, perpendicularScore = 0;
     // What the two fibers' normal surfaces find about a perpendicular
     // crossing (vc/fiber_tracer/FiberRibbonCrossings.hpp), in the form the
@@ -250,6 +253,7 @@ struct ScaffoldMeasuredOptions {
     std::shared_ptr<const geometry::WindingStepCostTable> stepCosts;
     // Experiment: scale and offset of the measured separation per class.
     geometry::WindingDistanceCalibration calibrationVOutside, calibrationHOutside;
+    bool calibrateFartherOnly = false;  // geometry::WindingConstraintOptions::calibrateFartherOnly
     // Experiment: WindingConstraintOptions::fartherApartFactor; under Split only.
     double fartherApartFactor = 1.0;
     ScaffoldSeparationMode separations = ScaffoldSeparationMode::Split;
@@ -377,13 +381,18 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph&, co
                                                         std::span<const std::int64_t> normalSign,
                                                         const ScaffoldMeasuredOptions&);
 
-// Replaces the measured separation (turns) of the crossings `distances` names
-// by their identity, e.g. with a classifier's distances: what the traced
-// volume's distance_override does for the rows of its constraint graph. The
+// Replaces the measured separations (turns) by the ones `distances` names by
+// crossing identity, e.g. a classifier's: what the traced volume's
+// distance_override does for the rows of its constraint graph. A crossing it
+// does not name keeps no separation (NaN: no distance constraint, its sign
+// still counts), so a solve never mixes two sources of separations - except
+// one in `farther` (classed farther): it keeps its measured separation, floored
+// at its class (the approved use of the measured distance). The
 // fiber outside still comes from the normals. Returns the crossings replaced;
 // throws std::invalid_argument for a distance that is not finite and >= 0.
 std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent>,
-                                           const std::unordered_map<std::string, double>& distances);
+                                           const std::unordered_map<std::string, double>& distances,
+                                           const std::unordered_set<std::string>& farther = {});
 
 struct ScaffoldApprovalReport {
     std::int64_t rows = 0, live = 0, approved = 0;

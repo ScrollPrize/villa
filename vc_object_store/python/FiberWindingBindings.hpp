@@ -1,9 +1,11 @@
 #pragma once
+#include "vc_object_store/ParallelFor.hpp"
 #include "vc_object_store/geometry/FiberWinding.hpp"
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
 #include "vc_object_store/geometry/FiberWindingFlow.hpp"
 #include "vc_object_store/geometry/FiberCrossingStream.hpp"
+#include "vc_object_store/geometry/FiberCrossingExport.hpp"
 #include "vc_object_store/geometry/FiberCrossingSampler.hpp"
 #include "vc_object_store/geometry/SurfaceWinding.hpp"
 #include "FiberUvEventBindings.hpp"
@@ -76,6 +78,28 @@ template<class Label>nb::dict windingTargets(const PyPackedWindingGeometry& self
     return result;
 }
 
+// `count` values of `data` into `out` on `workers` threads: the inputs are often memory-mapped, so the reads overlap.
+template<class T>void parallelCopy(std::vector<T>& out,const T* data,size_t count,size_t workers){
+    out.resize(count);
+    constexpr size_t chunk=size_t(1)<<20;
+    vc::objects::parallelFor((count+chunk-1)/chunk,std::max<size_t>(1,workers),[&](size_t c){
+        const size_t begin=c*chunk,end=std::min(count,begin+chunk);
+        std::copy(data+begin,data+end,out.data()+begin);
+    });
+}
+// A crossing set's columns, copied in parallel (GIL released).
+template<class I64,class XYZ,class F32>vc::geometry::FiberCrossingSet copiedCrossingSet(const I64& fiberOffset,const F32& fiberXyz,
+    const I64& inner,const I64& outer,const XYZ& anchorInner,const XYZ& anchorOuter,size_t workers){
+    vc::geometry::FiberCrossingSet set;
+    nb::gil_scoped_release release;
+    parallelCopy(set.fiberOffset,fiberOffset.data(),size_t(fiberOffset.shape(0)),workers);
+    parallelCopy(set.fiberXyz,fiberXyz.data(),size_t(fiberXyz.shape(0))*3,workers);
+    parallelCopy(set.inner,inner.data(),size_t(inner.shape(0)),workers);
+    parallelCopy(set.outer,outer.data(),size_t(outer.shape(0)),workers);
+    parallelCopy(set.anchorInner,anchorInner.data(),size_t(anchorInner.shape(0))*3,workers);
+    parallelCopy(set.anchorOuter,anchorOuter.data(),size_t(anchorOuter.shape(0))*3,workers);
+    return set;
+}
 void bindFiberWinding(nb::module_& module){
     using namespace nb::literals;
     const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
@@ -95,13 +119,7 @@ void bindFiberWinding(nb::module_& module){
                                double levelScale,double levelOffset,size_t workers,size_t readerThreads,double memoryFraction){
                 if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
                     throw std::invalid_argument("expected XYZ triples");
-                vc::geometry::FiberCrossingSet set;
-                set.fiberOffset.assign(fiberOffset.data(),fiberOffset.data()+fiberOffset.shape(0));
-                set.fiberXyz.assign(fiberXyz.data(),fiberXyz.data()+fiberXyz.shape(0)*3);
-                set.inner.assign(inner.data(),inner.data()+inner.shape(0));
-                set.outer.assign(outer.data(),outer.data()+outer.shape(0));
-                set.anchorInner.assign(anchorInner.data(),anchorInner.data()+anchorInner.shape(0)*3);
-                set.anchorOuter.assign(anchorOuter.data(),anchorOuter.data()+anchorOuter.shape(0)*3);
+                auto set=copiedCrossingSet(fiberOffset,fiberXyz,inner,outer,anchorInner,anchorOuter,workers);
                 nb::gil_scoped_release release;
                 new(self) Sampler(embedding,std::move(set),levelScale,levelOffset,workers,readerThreads,memoryFraction);
             },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
@@ -142,13 +160,9 @@ void bindFiberWinding(nb::module_& module){
                     throw std::invalid_argument("expected XYZ triples");
                 if(masks.has_value()==crop.has_value())
                     throw std::invalid_argument("give either masks (pools) or crop (token crops)");
-                vc::geometry::FiberCrossingSet set;
-                set.fiberOffset.assign(fiberOffset.data(),fiberOffset.data()+fiberOffset.shape(0));
-                set.fiberXyz.assign(fiberXyz.data(),fiberXyz.data()+fiberXyz.shape(0)*3);
-                set.inner.assign(inner.data(),inner.data()+inner.shape(0));
-                set.outer.assign(outer.data(),outer.data()+outer.shape(0));
-                set.anchorInner.assign(anchorInner.data(),anchorInner.data()+anchorInner.shape(0)*3);
-                set.anchorOuter.assign(anchorOuter.data(),anchorOuter.data()+anchorOuter.shape(0)*3);
+                auto set=copiedCrossingSet(fiberOffset,fiberXyz,inner,outer,anchorInner,anchorOuter,workers);
+                std::vector<int64_t> streamed;
+                {nb::gil_scoped_release release;parallelCopy(streamed,crossings.data(),size_t(crossings.shape(0)),workers);}
                 std::variant<vc::geometry::FiberTokenPools,vc::geometry::FiberTokenCrops> features;
                 if(masks){
                     vc::geometry::FiberTokenPools pools;pools.window=window;pools.reach=reach;
@@ -164,7 +178,6 @@ void bindFiberWinding(nb::module_& module){
                 vc::geometry::FiberCrossingStreamOptions options;
                 options.levelScale=levelScale;options.levelOffset=levelOffset;options.workers=workers;
                 options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;options.cudaDevice=cudaDevice;
-                std::vector<int64_t> streamed(crossings.data(),crossings.data()+crossings.shape(0));
                 nb::gil_scoped_release release;
                 new(self) Stream(embedding,std::move(set),std::move(streamed),std::move(features),options);
             },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
@@ -253,10 +266,10 @@ void bindFiberWinding(nb::module_& module){
             WindingArc distance,WindingFlag parallel,WindingXYZ normalA,WindingXYZ normalB,WindingXYZ connector,
             WindingFlag validA,WindingFlag validB,WindingFlag validConnector,
             std::optional<nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu>> crossingFindings,
-            std::optional<WindingF64> crossingAlternative,
+            std::optional<WindingF64> crossingAlternative,std::optional<WindingFlag> farther,
             double scale,double offset,double parallelWeight,double perpendicularWeight,
             double dotWeightPower,bool dampByWindingDistance,double signWeight,bool enclosures,bool eventTargets,
-            std::array<double,4> calibration,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
+            std::array<double,4> calibration,bool calibrateFartherOnly,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
             size_t constraintBatch,size_t readBatch,size_t workers,bool progress){
             if(normalA.shape(1)!=3||normalB.shape(1)!=3||connector.shape(1)!=3)
                 throw std::invalid_argument("winding graph normals require XYZ triples");
@@ -274,6 +287,7 @@ void bindFiberWinding(nb::module_& module){
                 input.crossingFindings=std::span(crossingFindings->data(),crossingFindings->shape(0));
                 input.crossingAlternative=windingSpan(*crossingAlternative);
             }
+            if(farther)input.farther=windingSpan(*farther);
             vc::geometry::FiberWindingGraphOptions options;
             options.windingScale=scale;options.perpendicularOffset=offset;
             options.perpendicularWeight=perpendicularWeight;options.parallelWeight=parallelWeight;
@@ -281,7 +295,7 @@ void bindFiberWinding(nb::module_& module){
             options.signWeight=signWeight;options.enclosures=enclosures;
             options.constraintBatch=constraintBatch;options.readBatch=readBatch;options.workers=workers;
             options.eventTargets=eventTargets;
-            options.calibrationVOutside={calibration[0],calibration[1]};options.calibrationHOutside={calibration[2],calibration[3]};
+            options.calibrationVOutside={calibration[0],calibration[1]};options.calibrationHOutside={calibration[2],calibration[3]};options.calibrateFartherOnly=calibrateFartherOnly;
             if(!(fartherApartFactor>0)||fartherApartFactor>1)throw std::invalid_argument("farther_apart_factor must be in (0, 1]");
             if(fartherApartFactor<1&&!(signWeight>0))throw std::invalid_argument("farther_apart_factor needs a sign weight");
             options.fartherApartFactor=fartherApartFactor;
@@ -332,6 +346,11 @@ void bindFiberWinding(nb::module_& module){
                 result["event_transport"]=uvOwnedColumn(std::move(output.eventTransport),output.events);
                 // Flat: xyz on input a, then on input b, per event.
                 result["event_anchors"]=uvOwnedColumn(std::move(output.eventAnchors),output.events*6);
+                // Input order: the catalog fibers of a and b, their arcs (flat a, b) and signed order (+1: a inside).
+                result["event_fiber_a"]=uvOwnedColumn(std::move(output.eventFiberA),output.events);
+                result["event_fiber_b"]=uvOwnedColumn(std::move(output.eventFiberB),output.events);
+                result["event_arcs"]=uvOwnedColumn(std::move(output.eventArcs),output.events*2);
+                result["event_sign"]=uvOwnedColumn(std::move(output.eventSign),output.events);
             }
             if(enclosures){
                 result["enclosure_a"]=uvOwnedColumn(std::move(output.enclosureA),output.enclosureArcs);
@@ -345,10 +364,10 @@ void bindFiberWinding(nb::module_& module){
         },"i"_a,"j"_a,"graph_to_catalog"_a,"family"_a,"normal_sign"_a,"arc_a"_a,"arc_b"_a,
           "distance"_a,"parallel"_a,"normal_a"_a,"normal_b"_a,"connector"_a,
           "valid_a"_a,"valid_b"_a,"valid_connector"_a,
-          "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),
+          "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),"farther"_a=nb::none(),
           "lasagna_winding_scale"_a=1.,"perpendicular_offset"_a=.5,"parallel_weight"_a=1.,"perpendicular_weight"_a=1.,
           "dot_weight_power"_a=0.,"damp_by_winding_distance"_a=false,"sign_weight"_a=0.,
-          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)
+          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"calibrate_farther_only"_a=false,"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)
         .def("surface_winding_arcs",[](const PyPackedWindingGeometry& self,WindingI64 rows,WindingI64 columns,
             nb::ndarray<const float,nb::ndim<1>,nb::c_contig,nb::device::cpu> points,
             nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> valid,
@@ -448,6 +467,37 @@ void bindFiberWinding(nb::module_& module){
             });}
         return uvOwnedColumn(std::move(output),n);
     },"connector"_a,"inward_a"_a,"inward_b"_a,"cosine_min"_a=.1,"workers"_a=1);
+    module.def("fiber_crossing_export",[](WindingI64 row,WindingI64 fiberA,WindingI64 fiberB,WindingI64 transport,
+            WindingF64 arcs,WindingF64 anchors,WindingF64 distance,nb::ndarray<const int8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> sign,
+            WindingI64 family,std::optional<WindingI64> winding,std::optional<WindingFlag> main,
+            WindingI64 offset,WindingXYZ xyz,WindingF64 arc,bool parallel,size_t workers){
+        if(xyz.shape(1)!=3)throw std::invalid_argument("expected packed XYZ triples");
+        vc::geometry::FiberCrossingExportInput input{windingSpan(row),windingSpan(fiberA),windingSpan(fiberB),
+            windingSpan(transport),windingSpan(arcs),windingSpan(anchors),windingSpan(distance),
+            std::span(sign.data(),sign.shape(0)),windingSpan(family),{},{},windingSpan(offset),
+            std::span(xyz.data(),xyz.shape(0)*3),windingSpan(arc)};
+        if(winding)input.winding=windingSpan(*winding);
+        if(main)input.main=windingSpan(*main);
+        auto values=std::make_unique<vc::geometry::FiberCrossingExport>();
+        {nb::gil_scoped_release release;*values=vc::geometry::fiberCrossingExport(input,parallel,workers);}
+        auto* raw=values.get();auto owner=windingOwner(values);nb::dict result;
+        const size_t m=raw->row.size(),points=raw->fiberArc.size();
+        result["row"]=windingColumn(raw->row,owner);result["inner"]=windingColumn(raw->inner,owner);
+        result["outer"]=windingColumn(raw->outer,owner);result["head"]=windingColumn(raw->head,owner);
+        if(winding){result["label"]=windingColumn(raw->label,owner);result["separation"]=windingColumn(raw->separation,owner);}
+        result["arc_inner"]=windingColumn(raw->arcInner,owner);result["arc_outer"]=windingColumn(raw->arcOuter,owner);
+        result["anchor_inner"]=nb::ndarray<const double,nb::numpy,nb::ndim<2>>(raw->anchorInner.data(),{m,size_t(3)},owner);
+        result["anchor_outer"]=nb::ndarray<const double,nb::numpy,nb::ndim<2>>(raw->anchorOuter.data(),{m,size_t(3)},owner);
+        result["measured_separation"]=windingColumn(raw->measuredSeparation,owner);
+        result["fibers"]=windingColumn(raw->fibers,owner);result["fiber_offset"]=windingColumn(raw->fiberOffset,owner);
+        result["fiber_xyz"]=nb::ndarray<const float,nb::numpy,nb::ndim<2>>(raw->fiberXyz.data(),{points,size_t(3)},owner);
+        result["fiber_arc"]=windingColumn(raw->fiberArc,owner);
+        return result;
+    },"row"_a,"fiber_a"_a,"fiber_b"_a,"transport"_a,"arcs"_a,"anchors"_a,"distance"_a,"sign"_a,"family"_a,
+      "winding"_a=nb::none(),"main"_a=nb::none(),"offset"_a,"xyz"_a,"arc"_a,"parallel"_a,"workers"_a=32,
+      "The winding classifier's crossing set from the winding graph's events (geometry/FiberCrossingExport.hpp): "
+      "inner fiber first by `winding` (per catalog fiber, with `main` its largest component) or by the events' signed "
+      "order, fibers as positions in the returned fiber table (`fibers`: catalog index per entry).");
     module.def("winding_min_cost_flow_available",&vc::geometry::windingMinCostFlowAvailable,
         "True when the native library was built with LEMON (VC_OBJECT_STORE_WITH_LEMON).");
     module.def("solve_winding_min_cost_flow",[](int64_t nodes,WindingI64 a,WindingI64 b,WindingI64 target,WindingF64 weight,

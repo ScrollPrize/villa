@@ -209,6 +209,8 @@ void requireFiberResultTable(const ObjectCollection& store,const CollectionTxn& 
     }
     if(!found)throw std::invalid_argument("fiber graph: no fiber result table");
 }
+// Requests of at least this many fibers read the whole run in one scan instead.
+constexpr size_t kResultScanThreshold=20000;
 struct ResultRow {std::array<unsigned char,16> uuid;std::array<int64_t,5> values{};std::array<uint8_t,5> valid{};};
 ResultRow resultRow(const ExtensionRow& source)
 {
@@ -246,6 +248,19 @@ FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& stor
                                                    std::span<const std::array<unsigned char,16>> fibers)
 {
     requireFiberResultTable(store,txn);
+    // Many fibers: one sequential scan of the run beats a seek per fiber by far.
+    if(fibers.size()>=kResultScanThreshold){
+        std::vector<std::array<unsigned char,16>> wanted(fibers.begin(),fibers.end());
+        std::sort(wanted.begin(),wanted.end());
+        auto rows=readFiberGraphResultColumns(store,txn,runUuid);
+        FiberGraphResultColumns result;
+        for(size_t i=0;i<rows.fiberUuids.size();++i)
+            if(std::binary_search(wanted.begin(),wanted.end(),rows.fiberUuids[i])){
+                result.fiberUuids.push_back(rows.fiberUuids[i]);result.integers.push_back(rows.integers[i]);
+                result.valid.push_back(rows.valid[i]);
+            }
+        return result;
+    }
     std::vector<std::vector<ExtensionValue>> prefixes;prefixes.reserve(fibers.size());
     const auto run=extensionUuid(runUuid);
     for(const auto& fiber:fibers)prefixes.push_back({std::vector<uint8_t>(fiber.begin(),fiber.end()),run});
