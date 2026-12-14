@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -190,6 +191,26 @@ CHECKPOINT_MODEL_SHAPE_KEYS = (
     "fit_volume_level",
 )
 
+
+# Configuration keys that a checkpoint loaded into a resident fit decides from
+# then on, whatever the session's own value: the fit keeps integrating the
+# flow interpolant the checkpoint was fitted with
+# (FitContext._keep_checkpoint_interpolant). At an in-place load the fit
+# therefore takes the checkpoint's values into its own configuration
+# (FitContext.load_checkpoint), so the checkpoints it writes record them; the
+# service drops them from its canonical session request and reports the
+# checkpoint's values in applied_config, so a later rebuild resumes the
+# checkpoint under its own stored values rather than the pre-load session's.
+CHECKPOINT_OWNED_CONFIG_KEYS = ("model_flow_field_direct_lr",)
+
+
+def checkpoint_owned_config(checkpoint):
+    """The CHECKPOINT_OWNED_CONFIG_KEYS values ``checkpoint``'s stored cfg
+    records (a checkpoint written before a key existed records nothing)."""
+    cfg = checkpoint.get("cfg") if isinstance(checkpoint, Mapping) else None
+    if not isinstance(cfg, Mapping):
+        return {}
+    return {key: cfg[key] for key in CHECKPOINT_OWNED_CONFIG_KEYS if key in cfg}
 
 
 # Configuration keys whose every consumer is built by

@@ -92,8 +92,9 @@ from fit_session import (API_VERSION, FIT_INPUT_CATALOG,
                          parse_session_request,
                          validate_session_request, write_project_umbilicus)
 from lasagna_source import load_lasagna_source, write_lasagna_source
-from config import (CHECKPOINT_MODEL_SHAPE_KEYS, Config, describe_catalog,
-                    filter_known_config_keys, rebuild_stage)
+from config import (CHECKPOINT_MODEL_SHAPE_KEYS, CHECKPOINT_OWNED_CONFIG_KEYS,
+                    Config, describe_catalog, filter_known_config_keys,
+                    rebuild_stage)
 from service_http import (ApiError, TRANSFER_CHUNK_BYTES,
                           is_safe_relative_name)
 from service_artifacts import ArtifactRegistry
@@ -3153,6 +3154,15 @@ class ServiceState:
                 paths = dict(self.session_request.get("paths") or {})
                 paths["checkpoint"] = path
                 self.session_request = {**self.session_request, "paths": paths}
+                # The loaded checkpoint decides these from now on (its flow
+                # interpolant), so the request a rebuild resumes it from must
+                # not restate the pre-load session's values over its own.
+                run = dict(self.session_request.get("run") or {})
+                if isinstance(run.get("config"), Mapping):
+                    run["config"] = {
+                        key: value for key, value in run["config"].items()
+                        if key not in CHECKPOINT_OWNED_CONFIG_KEYS}
+                    self.session_request = {**self.session_request, "run": run}
             # Loading replaces the model state represented by this revision.
             self.session_revision += 1
             self.status_generation += 1

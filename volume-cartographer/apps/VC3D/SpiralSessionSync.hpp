@@ -2,6 +2,7 @@
 
 #include <QJsonObject>
 #include <QSet>
+#include <QStringList>
 
 namespace vc3d {
 
@@ -21,6 +22,41 @@ inline QJsonObject spiralSessionRequestWithCheckpoint(
         request.value(QStringLiteral("paths")).toObject();
     paths[QStringLiteral("checkpoint")] = checkpoint;
     request[QStringLiteral("paths")] = paths;
+    return request;
+}
+
+// Configuration keys a checkpoint loaded into the resident fit decides from
+// then on, whatever the session's own value. The fit keeps integrating the
+// flow interpolant the checkpoint was fitted with, so the pre-load session's
+// model_flow_field_direct_lr no longer describes it. The service drops these
+// keys from its canonical request at the load and reports the checkpoint's
+// values in applied_config.
+inline QStringList spiralCheckpointOwnedConfigKeys()
+{
+    return {QStringLiteral("model_flow_field_direct_lr")};
+}
+
+inline QJsonObject spiralConfigWithoutCheckpointOwnedKeys(QJsonObject config)
+{
+    for (const QString& key : spiralCheckpointOwnedConfigKeys())
+        config.remove(key);
+    return config;
+}
+
+// The session request after a checkpoint was loaded into the resident fit:
+// it resumes from that checkpoint, and leaves the checkpoint-owned keys out
+// so that a later rebuild takes the checkpoint's stored values instead of
+// restating the pre-load session's.
+inline QJsonObject spiralSessionRequestAfterInPlaceLoad(
+    QJsonObject request, const QString& checkpoint)
+{
+    request = spiralSessionRequestWithCheckpoint(request, checkpoint);
+    QJsonObject run = request.value(QStringLiteral("run")).toObject();
+    if (run.contains(QStringLiteral("config"))) {
+        run[QStringLiteral("config")] = spiralConfigWithoutCheckpointOwnedKeys(
+            run.value(QStringLiteral("config")).toObject());
+        request[QStringLiteral("run")] = run;
+    }
     return request;
 }
 
