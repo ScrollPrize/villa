@@ -37,6 +37,13 @@
 //   verbose    true: the field solves' progress
 //   slice      {centre, half, step, box_step}: the map's and each stage's field on the three axis planes through `centre`, its V bounds in
 //              that box and, with `box_step`, the field on the whole box (see the fitted hook)
+//   support    {stride (4), most (2048), samples (false)}: the support of every `stride`-th point of a section's surface is written
+//              (windingFieldReach from the section's H samples: voxels up to which the plate carries the field
+//              there, at most `most`); with only (false) true the run takes the sections its output has already,
+//              reads their surfaces and writes their support without solving them; with samples true
+//              also what the section's field is solved from, into its folder: samples_<count>.f64 (per H sample x, y,
+//              z, its winding from the section's sheet, its weight, its fiber) and bounds_<count>.f64 (per V bound x,
+//              y, z, the winding it lies above, its weight, its fiber), float64
 //   stop_cell  the section stops after the stage of this field cell and keeps that stage's fit (for looking at a stage)
 //   obj        true: obj/section_<k>/ spiral.obj (the section's start from the spiral, placed points), start.obj (filled),
 //              stage_<cell>_start.obj and stage_<cell>.obj (each stage's surface before and after its fit, points in the
@@ -47,7 +54,8 @@
 //              and map_error.txt (x y z, own turn, |map - own|, weight per point of the map check)
 // Output: flat/ (tifxyz, the flattened spiral at the coarse step), layout.json (every section's columns and turns),
 // sections/<k>/ (surface/: tifxyz of the section alone at `step`, section.json: its columns, rows, turns, finest stage,
-// failure, stages and timings), surface.jpg (render): the CT at its points), surface/ (tifxyz, this run's sections on one surface where they are
+// failure, stages and timings; support_<rows>x<columns>.f32: the support of every `stride`-th point, float32 row by
+// row, not a number where the point is not placed, and support.json: stride, rows, columns, quantiles), surface.jpg (render): the CT at its points), surface/ (tifxyz, this run's sections on one surface where they are
 // consecutive, a later one over an earlier in the overlap), report.json.
 #include "WindingOptionsJson.hpp"
 
@@ -399,7 +407,10 @@ int run(const Json& cfg)
         if (to == allColumns - 1) break;
         from = to - std::max<int64_t>(pair, std::min(int64_t(std::ceil(overlap / step)) / pair * pair, (to - from) / 2 / pair * pair));
     }
-    // This run's sections: those of `only` in its order (all), without the ones its output folder has already, the first `count`.
+    // This run's sections: those of `only` in its order (all), without the ones its output folder has already (with
+    // the support alone: those it has), the first `count`.
+    const Json supportCfg = cfg.value("support", Json::object());
+    const bool supportOnly = supportCfg.value("only", false);
     std::vector<int64_t> wanted;
     {
         std::vector<int64_t> asked;
@@ -407,7 +418,7 @@ int run(const Json& cfg)
         else for (int64_t k = 0; k < int64_t(layout.size()); ++k) asked.push_back(k);
         for (const int64_t k : asked) {
             if (k < 0 || k >= int64_t(layout.size())) throw std::runtime_error("no section " + std::to_string(k) + ": there are " + std::to_string(layout.size()));
-            if (std::filesystem::exists(out / "sections" / std::to_string(k) / "section.json")) continue;
+            if (std::filesystem::exists(out / "sections" / std::to_string(k) / "section.json") != supportOnly) continue;
             if (!most || int64_t(wanted.size()) < most) wanted.push_back(k);
         }
     }
@@ -418,7 +429,7 @@ int run(const Json& cfg)
         std::ofstream(out / "layout.json") << Json{{"step", step}, {"rows", (flat.rows - 1) * factor + 1}, {"columns", allColumns}, {"sections", all}}.dump(1);
     }
     // Consecutive sections also on one surface: its columns from the first's to the last's.
-    const bool together = !wanted.empty() && wanted.back() - wanted.front() + 1 == int64_t(wanted.size());
+    const bool together = !supportOnly && !wanted.empty() && wanted.back() - wanted.front() + 1 == int64_t(wanted.size());
     const int64_t windowFrom = together ? layout[std::size_t(wanted.front())][0] : 0;
     WindingSurface fine;
     fine.rows = (flat.rows - 1) * factor + 1; fine.columns = together ? layout[std::size_t(wanted.back())][1] - windowFrom + 1 : 0;
@@ -569,6 +580,48 @@ int run(const Json& cfg)
         }
         tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + ", rows " + std::to_string(fineRowFrom) + "-" +
               std::to_string(fineRowFrom + (coarseRows - 1) * factor) + " (turns " + std::to_string(low) + "-" + std::to_string(high) + "), " + std::to_string(value.size()) + " H samples, " + std::to_string(boundLow.size()) + " V bounds");
+        // The support of a surface's points (see `support`), into the section's folder.
+        const auto writeSupport = [&](const std::vector<double>& surfacePoints, const std::vector<uint8_t>& placed, int64_t rows, int64_t columns) {
+            const auto supportStarted = Clock::now();
+            const int64_t stride = supportCfg.value("stride", int64_t{4}), R = (rows - 1) / stride + 1, C = (columns - 1) / stride + 1;
+            std::vector<double> at(std::size_t(3 * R * C), NAN);
+            for (int64_t r = 0; r < R; ++r) for (int64_t c = 0; c < C; ++c) {
+                const auto i = std::size_t(r * stride * columns + c * stride);
+                if (placed[i]) std::copy_n(surfacePoints.begin() + std::ptrdiff_t(3 * i), 3, at.begin() + std::ptrdiff_t(3 * (r * C + c)));
+            }
+            const double most = supportCfg.value("most", 2048.);
+            const std::vector<float> reach = vc::geometry::windingFieldReach(xyz, sampleWeight, at, fieldOptions.spacing, fieldOptions.bend, most, workers);
+            const auto folder = out / "sections" / std::to_string(section);
+            std::filesystem::create_directories(folder);
+            std::ofstream(folder / ("support_" + std::to_string(R) + "x" + std::to_string(C) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(reach.data()), std::streamsize(reach.size() * sizeof(float)));
+            std::vector<float> sorted;
+            for (const float v : reach) if (!std::isnan(v)) sorted.push_back(v);
+            std::sort(sorted.begin(), sorted.end());
+            const auto quantile = [&](double q) { return sorted.empty() ? 0. : double(sorted[std::min(sorted.size() - 1, std::size_t(q * double(sorted.size())))]); };
+            const Json about{{"stride", stride}, {"rows", R}, {"columns", C}, {"most", most}, {"bend", fieldOptions.bend}, {"spacing", fieldOptions.spacing}, {"samples", value.size()},
+                             {"reach_voxels_p10_median_p90_p99", {quantile(.1), quantile(.5), quantile(.9), quantile(.99)}}, {"seconds", seconds(supportStarted)}};
+            std::ofstream(folder / "support.json") << about.dump(1);
+            if (supportCfg.value("samples", false)) {
+                const auto dump = [&](const std::string& name, const std::vector<double>& where, const std::vector<double>& what, const std::vector<double>& heavy, const auto& fiberOf) {
+                    std::vector<double> rows(6 * what.size());
+                    for (std::size_t i = 0; i < what.size(); ++i) {
+                        std::copy_n(where.begin() + std::ptrdiff_t(3 * i), 3, rows.begin() + std::ptrdiff_t(6 * i));
+                        rows[6 * i + 3] = what[i]; rows[6 * i + 4] = heavy[i]; rows[6 * i + 5] = fiberOf(i);
+                    }
+                    std::ofstream(folder / (name + "_" + std::to_string(what.size()) + ".f64"), std::ios::binary).write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.size() * sizeof(double)));
+                };
+                dump("samples", xyz, value, sampleWeight, [&](std::size_t i) { return hSource.size() == value.size() ? double(points.fiber[hSource[i]]) : -1.; });
+                dump("bounds", boundXyz, boundLow, boundWeight, [&](std::size_t i) { return boundFiber[i]; });
+            }
+            tell("section " + std::to_string(section) + ": support of " + std::to_string(sorted.size()) + " points, reach p10, median, p90, p99 " + about["reach_voxels_p10_median_p90_p99"].dump() + " voxels, " + std::to_string(seconds(supportStarted)) + " s");
+        };
+        if (supportOnly) {
+            const auto grid = vcr::tifxyz::read((out / "sections" / std::to_string(section) / "surface").string());
+            const auto& stored = grid.xyz();
+            const auto& placed = grid.valid();
+            writeSupport(std::vector<double>(stored.begin(), stored.end()), std::vector<uint8_t>(placed.begin(), placed.end()), grid.rows(), grid.cols());
+            continue;
+        }
         if (cfg.value("debug", false)) {
             std::ofstream starts(out / ("section_" + std::to_string(section) + "_start.txt")), samples(out / ("section_" + std::to_string(section) + "_samples.txt"));
             for (std::size_t i = 0; i < start.valid.size(); ++i) starts << start.xyz[3 * i] << ' ' << start.xyz[3 * i + 1] << ' ' << start.xyz[3 * i + 2] << ' ' << int(start.valid[i]) << '\n';
@@ -867,6 +920,7 @@ int run(const Json& cfg)
             WindingSurface own = surface;
             own.valid = inField;
             writeSurface(folder / "surface", own, step);
+            if (cfg.contains("support")) writeSupport(own.xyz, own.valid, own.rows, own.columns);
             if (cfg.contains("render")) { one["render"] = render(own, step, cfg.at("render"), folder / "surface.jpg"); sections.back() = one; }
             std::ofstream(folder / "section.json") << one.dump(1);
         }

@@ -11,10 +11,8 @@
 //   The frame is thus nearly flat, and the sections agree on it where the surface goes from one to the next.
 // - The output's map: where on the frame a point of the flat output is: the point itself and a move, fitted so that
 //   the output's points (every point, not only the nodes) are a step apart on the stitched surface.
-// - Corrections and moves are each the sum of a pyramid of grids, each half as fine as the one before and added
-//   between its nodes; all grids are unknowns of one descent (Adam): the slope of the energy at the finest grid is
-//   handed on to every coarser one, so a change over a long way is one coarse unknown's and takes as few steps as one
-//   from node to node. The corrections' finer grids come into use one by one; the moves' are all in use at once.
+// - Corrections and moves are each a pyramid of grids (geometry/WindingPyramidKernels.hpp), all unknowns of one
+//   descent. The corrections' finer grids come into use one by one; the moves' are all in use at once.
 // - The stitched surface at a point of the frame: of the section whose the point is (after the band of the seam
 //   before, up to the end of the band of the seam after), in a band of both by the seam's share, read where the two
 //   meet (FlatSection::met).
@@ -26,80 +24,6 @@
 #include <string>
 
 namespace vc::geometry::winding_field {
-
-struct FlattenGrid { int64_t rows = 0, columns = 0; };
-// The grid half as fine: a point of the finer one at an even row and column is one of its points, the others lie
-// midway between two or four.
-inline FlattenGrid flattenCoarser(const FlattenGrid& g) { return {g.rows / 2 + 1, g.columns / 2 + 1}; }
-
-// A section's grid on one level of the pyramids: its first node among all sections' nodes of that level.
-struct FlatPart { int64_t first = 0; FlattenGrid grid; };
-// The section node n of a level is of.
-VC_WINDING_FIELD_FN int64_t flatPart(const FlatPart* parts, int64_t count, int64_t n) {
-    int64_t low = 0, high = count - 1;
-    while (low < high) {
-        const int64_t mid = (low + high + 1) / 2;
-        if (parts[mid].first <= n) low = mid; else high = mid - 1;
-    }
-    return low;
-}
-
-// out = own + the coarser grid's values between its nodes (two numbers per node), for all sections.
-struct FlattenIntegrate {
-    const FlatPart* fine; const FlatPart* coarse; int64_t count; const double* from; const double* own; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const int64_t k = flatPart(fine, count, n), local = n - fine[k].first, columns = coarse[k].grid.columns;
-        const int64_t r = local / fine[k].grid.columns, c = local % fine[k].grid.columns;
-        const int64_t r0 = r / 2, c0 = c / 2, r1 = r0 + (r & 1), c1 = c0 + (c & 1);
-        const double* of = from + 2 * coarse[k].first;
-        for (int x = 0; x < 2; ++x)
-            out[2*n + x] = own[2*n + x] + .25 * (of[2*(r0 * columns + c0) + x] + of[2*(r0 * columns + c1) + x] + of[2*(r1 * columns + c0) + x] + of[2*(r1 * columns + c1) + x]);
-    }
-};
-struct FlattenCopy {
-    const double* in; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = in[n]; }
-};
-// The energy's slope at the nodes of the finer grids, handed to the coarser grids' nodes (the transpose of
-// FlattenIntegrate's sum).
-struct FlattenRestrict {
-    const FlatPart* fine; const FlatPart* coarse; int64_t count; const double* from; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const int64_t k = flatPart(coarse, count, n), local = n - coarse[k].first;
-        const int64_t R = local / coarse[k].grid.columns, C = local % coarse[k].grid.columns;
-        const FlattenGrid g = fine[k].grid;
-        const double* of = from + 2 * fine[k].first;
-        double total[2] = {0, 0};
-        for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
-            const int64_t r = 2*R + dr, c = 2*C + dc;
-            if (r < 0 || r >= g.rows || c < 0 || c >= g.columns) continue;
-            const double weight = (dr ? .5 : 1.) * (dc ? .5 : 1.);
-            for (int x = 0; x < 2; ++x) total[x] += weight * of[2*(r * g.columns + c) + x];
-        }
-        out[2*n] = total[0]; out[2*n + 1] = total[1];
-    }
-};
-// The slope at `count` nodes less its mean over them: those nodes do not move as a whole.
-struct FlattenCentre {
-    const double* slope; int64_t count; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        double mean = 0;
-        for (int64_t m = n % 2; m < 2 * count; m += 2) mean += slope[m];
-        out[n] = slope[n] - mean / double(count);
-    }
-};
-// One Adam step of an unknown: `mean` and `square` the running means of its slope and the slope's square, `c1` and `c2`
-// what the means lack of their weights after the steps so far.
-struct FlattenAdam {
-    const double* slope; double* mean; double* square; double* unknown; double rate, c1, c2;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const double g = slope[n];
-        mean[n] = .9 * mean[n] + .1 * g;
-        square[n] = .999 * square[n] + .001 * g * g;
-        unknown[n] -= rate * (mean[n] / c1) / (sqrt(square[n] / c2) + 1e-9);
-    }
-};
-
 
 // A section: its points; its affine map (the place on its grid of a flat point: `back` times the point and
 // `backAt`); its metric (rows x rows, rows x columns, columns x columns: the squared flat length of a step along its
@@ -426,57 +350,6 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
 {
     if (options.cell < 1 || options.cell > flatCell) throw std::invalid_argument("flattenSections: the finest grids' nodes are not 1 to 4 points apart");
     const int64_t count = int64_t(known.size());
-    struct Level { std::vector<FlatPart> host; typename B::template Array<FlatPart> parts; int64_t nodes = 0; typename B::template Array<double> own, places, slope, mean, square; };
-    // The pyramids over grids (`finest`), level by level.
-    const auto pyramid = [&](const std::vector<FlattenGrid>& finest) {
-        std::vector<Level> levels;
-        for (bool last = false; !last;) {
-            Level here;
-            last = true;
-            for (size_t k = 0; k < finest.size(); ++k) {
-                const FlattenGrid g = levels.empty() ? finest[k] : flattenCoarser(levels.back().host[k].grid);
-                here.host.push_back({here.nodes, g});
-                here.nodes += g.rows * g.columns;
-                last = last && g.rows <= 2 && g.columns <= 2;
-            }
-            here.parts = backend.upload(here.host);
-            here.own = backend.template array<double>(2 * here.nodes); here.places = backend.template array<double>(2 * here.nodes); here.slope = backend.template array<double>(2 * here.nodes);
-            levels.push_back(std::move(here));
-        }
-        return levels;
-    };
-    const auto integrate = [&](std::vector<Level>& levels, size_t fine) {
-        const int64_t parts = int64_t(levels[0].host.size());
-        for (size_t l = levels.size(); l-- > fine;) {
-            auto& here = levels[l];
-            if (l + 1 == levels.size()) backend.each(2 * here.nodes, FlattenCopy{here.own.data(), here.places.data()});
-            else backend.each(here.nodes, FlattenIntegrate{here.parts.data(), levels[l + 1].parts.data(), parts, levels[l + 1].places.data(), here.own.data(), here.places.data()});
-        }
-    };
-    auto centred = backend.template array<double>(8);
-    // Adam on the grids from level `fine` on; `slope` fills that level's. `whole` false: the coarsest grid (one
-    // part's) does not move as a whole.
-    const auto descend = [&](std::vector<Level>& levels, size_t fine, int steps, double rate, bool whole, const std::function<void()>& slope) {
-        const int64_t parts = int64_t(levels[0].host.size());
-        for (size_t l = fine; l < levels.size(); ++l) { levels[l].mean = backend.template array<double>(2 * levels[l].nodes); levels[l].square = backend.template array<double>(2 * levels[l].nodes); }
-        double c1 = 1, c2 = 1;
-        for (int step = 0; step < steps; ++step) {
-            slope();
-            for (size_t l = fine + 1; l < levels.size(); ++l)
-                backend.each(levels[l].nodes, FlattenRestrict{levels[l - 1].parts.data(), levels[l].parts.data(), parts, levels[l - 1].slope.data(), levels[l].slope.data()});
-            if (!whole) {
-                const int64_t nodes = levels.back().nodes;
-                backend.each(2 * nodes, FlattenCentre{levels.back().slope.data(), nodes, centred.data()});
-                backend.each(2 * nodes, FlattenCopy{centred.data(), levels.back().slope.data()});
-            }
-            c1 *= .9; c2 *= .999;
-            // Adam's first steps are a full rate whatever the slope: the rate comes in over a tenth of the steps.
-            const double now = rate * double(steps - step) / double(steps) * std::min(1., double(step + 1) / (.1 * double(steps)));
-            for (size_t l = fine; l < levels.size(); ++l)
-                backend.each(2 * levels[l].nodes, FlattenAdam{levels[l].slope.data(), levels[l].mean.data(), levels[l].square.data(), levels[l].own.data(), now * double(options.cell << l), 1 - c1, 1 - c2});
-            integrate(levels, fine);
-        }
-    };
     const auto done = [&](FlatStage& here, std::chrono::steady_clock::time_point began) {
         here.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         stages.push_back(here);
@@ -487,12 +360,12 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
     // The sections' maps.
     std::vector<FlattenGrid> windows;
     for (const FlatSection& s : known) { const SeamGrid finest = seamNodeGrid(s.window, options.cell); windows.push_back({finest.rows, finest.columns}); }
-    auto levels = pyramid(windows);
+    Pyramid<B> levels(backend, windows, options.cell);
     int level = 0;
     while ((options.cell << level) < options.start && level + 1 < int(levels.size())) ++level;
     double apart = 0;
     for (int stage = level; stage >= 0; --stage) {
-        Level& top = levels[size_t(stage)];
+        auto& top = levels[size_t(stage)];
         const double spacing = double(options.cell << stage);
         const auto began = std::chrono::steady_clock::now();
         const FlatMaps maps{sections, top.parts.data(), count, top.places.data(), spacing, options.tie};
@@ -502,9 +375,9 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
             here.off[at] = std::sqrt(backend.sum(top.nodes, FlatSpansEnergy{maps, 0}) / double(8 * top.nodes));
             here.apart[at] = std::sqrt(backend.sum(top.nodes, FlatSpansEnergy{maps, 1}) / std::max(1e-30, backend.sum(top.nodes, FlatSpansEnergy{maps, 2})));
         };
-        integrate(levels, size_t(stage));
+        levels.integrate(size_t(stage));
         told(0);
-        descend(levels, size_t(stage), here.steps, options.rate, true, [&] { backend.each(top.nodes, FlatSpans{maps, top.slope.data()}); });
+        levels.descend(size_t(stage), here.steps, options.rate, true, [&] { backend.each(top.nodes, FlatSpans{maps, top.slope.data()}); });
         told(1);
         apart = here.apart[1];
         done(here, began);
@@ -513,7 +386,7 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
 
     // The output's map.
     const SeamGrid nodes = seamNodeGrid(flat, options.cell);
-    auto moves = pyramid({FlattenGrid{nodes.rows, nodes.columns}});
+    Pyramid<B> moves(backend, {FlattenGrid{nodes.rows, nodes.columns}}, options.cell);
     const FlatFrame frame{{nodes.rows, nodes.columns}, moves[0].places.data(), double(options.cell)};
     {
         const auto began = std::chrono::steady_clock::now();
@@ -528,9 +401,9 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
         };
         FlatStage here;
         here.spacing = options.cell; here.nodes = moves[0].nodes; here.surface = true; here.steps = options.surfaceSteps; here.apart[0] = here.apart[1] = apart;
-        integrate(moves, 0);
+        moves.integrate(0);
         here.off[0] = off();
-        descend(moves, 0, here.steps, options.surfaceRate, false, [&] { read(); backend.each(moves[0].nodes, FlatSurface{frame, flat, sheet.data(), sheetValid.data(), options.step, moves[0].slope.data()}); });
+        moves.descend(0, here.steps, options.surfaceRate, false, [&] { read(); backend.each(moves[0].nodes, FlatSurface{frame, flat, sheet.data(), sheetValid.data(), options.step, moves[0].slope.data()}); });
         here.off[1] = off();
         done(here, began);
     }

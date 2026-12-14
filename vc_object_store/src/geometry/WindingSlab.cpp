@@ -865,11 +865,63 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
     return reference;
 }
 
+double cutUnsupportedEnds(WindingSection& surface, std::span<const float> reach, int64_t rows, int64_t columns, int64_t stride, double limit, int64_t close, int64_t smooth)
+{
+    if (rows < 1 || columns < 1 || stride < 1 || close < 0 || smooth < 0 || int64_t(reach.size()) != rows * columns || (surface.rows - 1) / stride + 1 != rows || (surface.columns - 1) / stride + 1 != columns)
+        throw std::invalid_argument("cutUnsupportedEnds: the support is not of the surface's every stride-th point");
+    const auto at = [&](int64_t r, int64_t c) { return size_t(r * columns + c); };
+    std::vector<uint8_t> unheld(size_t(rows * columns)), pass(unheld.size());
+    for (size_t n = 0; n < unheld.size(); ++n) unheld[n] = std::isnan(reach[n]) || double(reach[n]) > limit;
+    // Closed: grown by `close` and shrunk again (beyond the grid as unheld, so its edges do not shrink).
+    const auto spread = [&](bool grow) {
+        for (int axis = 0; axis < 2; ++axis) {
+            for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
+                bool any = false, all = true;
+                for (int64_t d = -close; d <= close; ++d) {
+                    const int64_t rr = axis ? r : r + d, cc = axis ? c + d : c;
+                    const bool here = rr < 0 || rr >= rows || cc < 0 || cc >= columns ? !grow : unheld[at(rr, cc)] != 0;
+                    any = any || here; all = all && here;
+                }
+                pass[at(r, c)] = grow ? any : all;
+            }
+            unheld.swap(pass);
+        }
+    };
+    spread(true); spread(false);
+    // From the first row down and from the last row up: what is joined to it.
+    std::vector<int64_t> top(size_t(columns), 0), bottom(size_t(columns), rows);
+    for (int end = 0; end < 2; ++end) {
+        std::vector<uint8_t> seen(unheld.size(), 0);
+        std::vector<int64_t> open;
+        const int64_t edge = end ? rows - 1 : 0;
+        for (int64_t c = 0; c < columns; ++c) if (unheld[at(edge, c)]) { seen[at(edge, c)] = 1; open.push_back(edge * columns + c); }
+        while (!open.empty()) {
+            const int64_t n = open.back(), r = n / columns, c = n % columns;
+            open.pop_back();
+            if (end) bottom[size_t(c)] = std::min(bottom[size_t(c)], r); else top[size_t(c)] = std::max(top[size_t(c)], r + 1);
+            const int64_t next[4][2] = {{r - 1, c}, {r + 1, c}, {r, c - 1}, {r, c + 1}};
+            for (const auto& to : next) if (to[0] >= 0 && to[0] < rows && to[1] >= 0 && to[1] < columns && unheld[at(to[0], to[1])] && !seen[at(to[0], to[1])]) { seen[at(to[0], to[1])] = 1; open.push_back(to[0] * columns + to[1]); }
+        }
+    }
+    std::vector<int64_t> evenTop(top), evenBottom(bottom);
+    for (int64_t c = 0; c < columns; ++c) for (int64_t d = std::max<int64_t>(0, c - smooth); d <= std::min(columns - 1, c + smooth); ++d) {
+        evenTop[size_t(c)] = std::max(evenTop[size_t(c)], top[size_t(d)]); evenBottom[size_t(c)] = std::min(evenBottom[size_t(c)], bottom[size_t(d)]);
+    }
+    int64_t placed = 0, cut = 0;
+    for (int64_t r = 0; r < surface.rows; ++r) for (int64_t c = 0; c < surface.columns; ++c) {
+        uint8_t& valid = surface.valid[size_t(r * surface.columns + c)];
+        if (!valid) continue;
+        ++placed;
+        if (r / stride < evenTop[size_t(c / stride)] || r / stride >= evenBottom[size_t(c / stride)]) { valid = 0; ++cut; }
+    }
+    return placed ? double(cut) / double(placed) : 0.;
+}
+
 WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<int64_t>& first, double step,
                                      const WindingStitchOptions& options, WindingStitchReport* report)
 {
     using winding_field::SeamGrid; using winding_field::SeamNodes; using winding_field::SeamSamples;
-    if (surfaces.size() < 2 || first.size() + 1 != surfaces.size() || options.stride < 1 || options.levels < 1 || !(step > 0)) throw std::invalid_argument("stitchWindingSurfaces: fewer than two surfaces, or not a first column per seam");
+    if (surfaces.size() < 2 || first.size() + 1 != surfaces.size() || options.stride < 1 || options.seamSteps < 1 || !(step > 0)) throw std::invalid_argument("stitchWindingSurfaces: fewer than two surfaces, or not a first column per seam");
     const int64_t stride = options.stride;
     const size_t seams = first.size();
     const auto since = [](std::chrono::steady_clock::time_point from) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
@@ -887,19 +939,8 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         strips[k] = {{a.rows, last - origin + 1}, origin, double(origin - first[k])};
         sampled[k] = {(a.rows - 1) / stride + 1, (last - origin) / stride + 1};
     }
-    // The weight of the shift's second differences: against a squared distance of a point's step squared per point of
-    // shift, a change of the shift over `smooth` points is held as much as it is fitted.
-    winding_field::SeamOptions seamOptions{options.levels, options.rounds, options.sweeps, 0.};
-    {
-        const auto& a = *surfaces[0];
-        double sum = 0; int64_t count = 0;
-        for (int64_t n = 0; n + 1 < a.rows * a.columns; n += 97) if (a.valid[size_t(n)] && a.valid[size_t(n + 1)] && (n + 1) % a.columns) {
-            for (size_t x = 0; x < 3; ++x) sum += std::pow(double(a.xyz[size_t(3 * n) + 3 + x]) - double(a.xyz[size_t(3 * n) + x]), 2);
-            ++count;
-        }
-        if (!count) throw std::runtime_error("stitchWindingSurfaces: the first surface has no placed points");
-        seamOptions.smooth = sum / double(count) * std::pow(options.smooth / (2 * std::numbers::pi), 4);
-    }
+    // A change of the shift over `smooth` points is held as much as it is fitted.
+    const winding_field::SeamOptions seamOptions{options.seamSteps, options.seamRate, options.smooth / (2 * std::numbers::pi), step};
     std::vector<winding_field::SeamOutcome> solved;
 #ifdef VC_OBJECT_STORE_HAS_CUDA
     std::unique_ptr<winding_field::StitchCuda> device;
@@ -1017,9 +1058,17 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
                 return std::array<double, 3>{d[d.size() / 2], d[d.size() * 99 / 100], d.back()};
             };
             std::vector<double> all, at, widths;
-            int64_t inFirst = 0;
+            int64_t inFirst = 0, banded = 0, costly = 0;
             for (int64_t i = 0; i < samples.rows; ++i) {
                 int64_t width = 0;
+                double most = -1;
+                for (int64_t j = seam.from; j < samples.columns; ++j) if (const size_t n = size_t(i * samples.columns + j); seam.share[n] > .05 && seam.share[n] < .95) most = std::max(most, std::max(0., seam.apart[n]));
+                banded += most >= 0;
+                if (most >= step) {
+                    ++costly; told.costlyMost = std::max(told.costlyMost, most);
+                    if (told.costlyRows[0] < 0) told.costlyRows[0] = i * stride;
+                    told.costlyRows[1] = i * stride;
+                }
                 for (int64_t j = seam.from; j < samples.columns; ++j) {
                     const size_t n = size_t(i * samples.columns + j);
                     const bool between = seam.share[n] > .05 && seam.share[n] < .95;
@@ -1035,6 +1084,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
                 widths.push_back(double(width * stride));
             }
             told.matched = inFirst ? double(all.size()) / double(inFirst) : 0.;
+            told.costly = banded ? double(costly) / double(banded) : 0.;
             told.apart = summary(all); told.atSeam = summary(at);
             std::sort(widths.begin(), widths.end());
             told.width = {widths.front(), widths[widths.size() / 2], widths.back()};

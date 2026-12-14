@@ -2,13 +2,12 @@
 // The seam of two surfaces of one sheet that share a part of it at different places of their grids (stitchWindingSurfaces,
 // geometry/WindingSlab.hpp):
 // - the shift: at every point of the first surface's strip (its last columns) the place of the same point of the sheet
-//   on the second one's grid, less its own. Solved in scale space: on lattices of nodes from many points apart down to
-//   every point, each from the one before (linear between nodes). On each, rounds of: every node's least squares
-//   shift for the points around it (the second surface taken as flat around each point's place on it, so only the
-//   part of the distance along that surface counts), then sweeps toward the least of the distances to those shifts
-//   plus `smooth` times the squared second differences of the shift over the nodes. The second differences are in
-//   points, so the same smoothness holds on every lattice: a shift may change over a long way as the surfaces ask,
-//   and over a short way only as far as that weight lets it. Nodes without points of both follow those beside them.
+//   on the second one's grid, less its own. The least of one energy over the strip's points: the squared distance of
+//   every point placed in the first surface to the second surface at its shifted place (every such point, up to the
+//   surfaces' edges), and the shift's squared first and second differences between neighbouring points, so that it
+//   changes over `smooth` points and more as the surfaces ask, over less only smoothly, and goes on evenly from the
+//   points beside it where the surfaces say nothing (at their edges, in their gaps). The shift is a pyramid of grids,
+//   all scales unknowns of one descent (geometry/WindingPyramidKernels.hpp).
 // - the share: how much of the second surface the joined one takes at every sample. Per row a smooth step from 0 to 1
 //   around a column (the seam line) over a width, the line and the widths being those of the least added slope: the
 //   sum over neighbouring samples of (apart^2 + floor^2) times their difference in share squared, `apart` being how
@@ -17,7 +16,7 @@
 //   it is wide in an even part and ends before a part where the two disagree, whatever the level of either. `floor`
 //   is the seam's median distance. Found over all lines and widths at once (dynamic programming down the rows).
 // The shift: passes over the nodes for a backend (geometry/WindingFieldKernels.hpp: HostBackend, CudaBackend).
-#include "geometry/WindingFieldKernels.hpp"
+#include "geometry/WindingPyramidKernels.hpp"
 
 namespace vc::geometry::winding_field {
 
@@ -26,17 +25,25 @@ struct SeamGrid { int64_t rows = 0, columns = 0; };
 struct SeamSamples {
     SeamGrid grid; const float* xyz; const uint8_t* valid;
     // The point at a place between the grid's points; false where a point it is between is not placed or off the grid.
-    VC_WINDING_FIELD_FN bool at(double row, double column, double* out) const {
+    // `alongRows`, `alongColumns`: how the point changes per row and per column there (then all four points around
+    // the place must be placed).
+    VC_WINDING_FIELD_FN bool at(double row, double column, double* out, double* alongRows = nullptr, double* alongColumns = nullptr) const {
         if (!(row >= 0) || !(column >= 0) || row > double(grid.rows - 1) || column > double(grid.columns - 1)) return false;
         const int64_t r = row >= double(grid.rows - 1) ? grid.rows - 2 : int64_t(row), c = column >= double(grid.columns - 1) ? grid.columns - 2 : int64_t(column);
         const double fr = row - double(r), fc = column - double(c);
         out[0] = out[1] = out[2] = 0;
+        if (alongRows) for (int k = 0; k < 3; ++k) alongRows[k] = alongColumns[k] = 0;
         for (int corner = 0; corner < 4; ++corner) {
             const double weight = (corner & 2 ? fr : 1 - fr) * (corner & 1 ? fc : 1 - fc);
-            if (weight == 0) continue;
+            if (weight == 0 && !alongRows) continue;
             const int64_t n = (r + (corner >> 1)) * grid.columns + c + (corner & 1);
             if (!valid[n]) return false;
-            for (int k = 0; k < 3; ++k) out[k] += weight * double(xyz[3*n + k]);
+            for (int k = 0; k < 3; ++k) {
+                out[k] += weight * double(xyz[3*n + k]);
+                if (!alongRows) continue;
+                alongRows[k] += (corner & 2 ? 1. : -1.) * (corner & 1 ? fc : 1 - fc) * double(xyz[3*n + k]);
+                alongColumns[k] += (corner & 1 ? 1. : -1.) * (corner & 2 ? fr : 1 - fr) * double(xyz[3*n + k]);
+            }
         }
         return true;
     }
@@ -61,78 +68,48 @@ inline SeamGrid seamNodeGrid(SeamGrid strip, int64_t spacing) { return {std::max
 // second surface's column of the strip's column 0 without a shift.
 struct SeamStrip { SeamGrid strip; int64_t origin = 0; double ahead = 0; };
 
-// A node's least squares fit to the strip's points around it (every `stride`-th, each weighing as near the node as it
-// is): five numbers, the fit's matrix (the mean over the points of the second surface's two grid directions times
-// each other: 00, 01, 11) and the shift it is least at. All zero without points placed in both.
-struct SeamStep {
-    SeamSamples a, b; SeamStrip seam; SeamNodes nodes; int64_t stride; double* fit;
+// The slope of the sum of a shift's squared second differences over a grid's points (along the rows, along the
+// columns, and twice the mixed one) at point n, halved, added to `slope`.
+VC_WINDING_FIELD_FN void seamBend(SeamGrid grid, const double* shift, int64_t n, double* slope) {
+    const int64_t R = n / grid.columns, C = n % grid.columns;
+    for (int way = 0; way < 2; ++way) {
+        const int64_t at = way ? C : R, count = way ? grid.columns : grid.rows, next = way ? 1 : grid.columns;
+        for (int64_t m = at - 1; m <= at + 1; ++m) {
+            if (m - 1 < 0 || m + 1 >= count) continue;
+            const int64_t centre = n + (m - at) * next;
+            const double part = m == at ? -2. : 1.;
+            for (int k = 0; k < 2; ++k) slope[k] += part * (shift[2*(centre - next) + k] - 2 * shift[2*centre + k] + shift[2*(centre + next) + k]);
+        }
+    }
+    for (int dr = -1; dr <= 0; ++dr) for (int dc = -1; dc <= 0; ++dc) {
+        if (R + dr < 0 || R + dr + 1 >= grid.rows || C + dc < 0 || C + dc + 1 >= grid.columns) continue;
+        const int64_t corner = n + dr * grid.columns + dc;
+        const double part = dr == dc ? 1. : -1.;
+        for (int k = 0; k < 2; ++k) slope[k] += 2 * part * (shift[2*(corner + grid.columns + 1) + k] - shift[2*(corner + grid.columns) + k] - shift[2*(corner + 1) + k] + shift[2*corner + k]);
+    }
+}
+// The slope of a seam's energy at the strip's points (`shift`: two numbers per point): of the squared distance (in
+// steps) of every point placed in the first surface to the second surface at its shifted place, where that lies
+// between placed points; of `first` times the shift's squared differences between neighbouring points; of `second`
+// times its squared second differences (seamBend).
+struct SeamSlope {
+    SeamSamples a, b; SeamStrip seam; const double* shift; double step, first, second; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const int64_t R = n / nodes.grid.columns, C = n % nodes.grid.columns, reach = int64_t(nodes.spacing);
-        double h00 = 0, h01 = 0, h11 = 0, g0 = 0, g1 = 0, total = 0;
-        for (int64_t i = R * reach - reach + stride; i < R * reach + reach; i += stride) for (int64_t j = C * reach - reach + stride; j < C * reach + reach; j += stride) {
-            if (i < 0 || j < 0 || i >= seam.strip.rows || j >= seam.strip.columns) continue;
-            const int64_t point = i * a.grid.columns + seam.origin + j;
-            if (!a.valid[point]) continue;
-            const double near = (1 - fabs(double(i - R * reach)) / nodes.spacing) * (1 - fabs(double(j - C * reach)) / nodes.spacing);
-            double s[2], at[3], up[3], down[3], before[3], after[3];
-            nodes.at(double(i), double(j), s);
-            const double row = double(i) + s[0], column = double(j) + seam.ahead + s[1], span = double(stride);
-            if (!b.at(row, column, at) || !b.at(row - span, column, up) || !b.at(row + span, column, down) || !b.at(row, column - span, before) || !b.at(row, column + span, after)) continue;
-            double uu = 0, uv = 0, vv = 0, ue = 0, ve = 0;
+        const SeamGrid g = seam.strip;
+        const int64_t i = n / g.columns, j = n % g.columns, point = i * a.grid.columns + seam.origin + j;
+        double slope[2] = {0, 0};
+        seamBend(g, shift, n, slope);
+        slope[0] *= 2 * second; slope[1] *= 2 * second;
+        const int64_t beside[4] = {i > 0 ? n - g.columns : -1, i + 1 < g.rows ? n + g.columns : -1, j > 0 ? n - 1 : -1, j + 1 < g.columns ? n + 1 : -1};
+        for (int m = 0; m < 4; ++m) if (beside[m] >= 0) for (int k = 0; k < 2; ++k) slope[k] += 2 * first * (shift[2*n + k] - shift[2*beside[m] + k]);
+        double at[3], rows[3], columns[3];
+        if (a.valid[point] && b.at(double(i) + shift[2*n], double(j) + seam.ahead + shift[2*n + 1], at, rows, columns))
             for (int k = 0; k < 3; ++k) {
-                const double u = (down[k] - up[k]) / (2 * span), v = (after[k] - before[k]) / (2 * span), e = double(a.xyz[3*point + k]) - at[k];
-                uu += u * u; uv += u * v; vv += v * v; ue += u * e; ve += v * e;
+                const double e = 2 * (at[k] - double(a.xyz[3*point + k])) / (step * step);
+                slope[0] += e * rows[k]; slope[1] += e * columns[k];
             }
-            h00 += near * uu; h01 += near * uv; h11 += near * vv; g0 += near * ue; g1 += near * ve; total += near;
-        }
-        double* out = fit + 5*n;
-        out[0] = out[1] = out[2] = out[3] = out[4] = 0;
-        if (!(total > 0)) return;
-        h00 /= total; h01 /= total; h11 /= total; g0 /= total; g1 /= total;
-        const double ridge = 1e-6 * (h00 + h11) + 1e-30, det = (h00 + ridge) * (h11 + ridge) - h01 * h01;
-        out[0] = h00; out[1] = h01; out[2] = h11;
-        out[3] = nodes.shift[2*n] + (g0 * (h11 + ridge) - g1 * h01) / det;
-        out[4] = nodes.shift[2*n + 1] + (g1 * (h00 + ridge) - g0 * h01) / det;
+        out[2*n] = slope[0]; out[2*n + 1] = slope[1];
     }
-};
-// One sweep: every node half the way to where, with the nodes around it as they are, the sum of its fit's distance
-// (SeamStep) and `smooth` times the squared second differences of the shift over the nodes (along the rows, along
-// the columns, and twice the mixed one) is least.
-struct SeamRelax {
-    SeamGrid grid; const double* fit; const double* shift; double smooth; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const int64_t R = n / grid.columns, C = n % grid.columns;
-        double slope[2] = {0, 0}, own = 0;
-        for (int way = 0; way < 2; ++way) {
-            const int64_t at = way ? C : R, count = way ? grid.columns : grid.rows, next = way ? 1 : grid.columns;
-            for (int64_t m = at - 1; m <= at + 1; ++m) {
-                if (m - 1 < 0 || m + 1 >= count) continue;
-                const int64_t centre = n + (m - at) * next;
-                const double part = m == at ? -2. : 1.;
-                for (int k = 0; k < 2; ++k) slope[k] += part * (shift[2*(centre - next) + k] - 2 * shift[2*centre + k] + shift[2*(centre + next) + k]);
-                own += part * part;
-            }
-        }
-        for (int dr = -1; dr <= 0; ++dr) for (int dc = -1; dc <= 0; ++dc) {
-            if (R + dr < 0 || R + dr + 1 >= grid.rows || C + dc < 0 || C + dc + 1 >= grid.columns) continue;
-            const int64_t corner = n + dr * grid.columns + dc;
-            const double part = dr == dc ? 1. : -1.;
-            for (int k = 0; k < 2; ++k) slope[k] += 2 * part * (shift[2*(corner + grid.columns + 1) + k] - shift[2*(corner + grid.columns) + k] - shift[2*(corner + 1) + k] + shift[2*corner + k]);
-            own += 2;
-        }
-        const double* f = fit + 5*n;
-        const double d0 = shift[2*n] - f[3], d1 = shift[2*n + 1] - f[4];
-        const double g0 = f[0] * d0 + f[1] * d1 + smooth * slope[0], g1 = f[1] * d0 + f[2] * d1 + smooth * slope[1];
-        const double m00 = f[0] + smooth * own, m11 = f[2] + smooth * own, det = m00 * m11 - f[1] * f[1];
-        out[2*n] = shift[2*n]; out[2*n + 1] = shift[2*n + 1];
-        if (!(det > 0)) return;
-        out[2*n] -= .5 * (g0 * m11 - g1 * f[1]) / det; out[2*n + 1] -= .5 * (g1 * m00 - g0 * f[1]) / det;
-    }
-};
-// A finer lattice's nodes from a coarser one's.
-struct SeamFiner {
-    SeamNodes coarse; SeamGrid fine; double spacing; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const { coarse.at(double(n / fine.columns) * spacing, double(n % fine.columns) * spacing, out + 2*n); }
 };
 // How far the two surfaces are apart at every `stride`-th point of the strip (`grid`: those samples; voxels); -1:
 // only the first is placed there, -2: only the second, -3: neither.
@@ -151,10 +128,11 @@ struct SeamApart {
     }
 };
 
-// `levels` lattices, the coarsest 2^(levels - 1) points apart and the finest every point, of `rounds` rounds of
-// `sweeps` sweeps; `smooth`: the weight of the squared second differences (per point, of a shift in points) against
-// the squared distances.
-struct SeamOptions { int levels = 8, rounds = 3, sweeps = 4; double smooth = 0; };
+// `steps` steps of the descent at `rate` points a step on the finest grid (a coarser grid's step is as much longer as
+// its nodes are farther apart, 64 times at most); `smooth`: the shift's first differences weigh smooth^2 and its
+// second differences smooth^4 against the squared distances in steps (`step`: voxels), so a wave of the shift
+// 2 pi smooth points long is held as much as it is fitted.
+struct SeamOptions { int steps = 300; double rate = .02, smooth = 16, step = 1; };
 // The shift at the strip's points (two numbers per point); then, on every `stride`-th point of the strip: `apart`
 // (SeamApart), the shift all points share (`plain`: the median over the samples placed in both, to whole points), the
 // shared part's first sample column (from the second surface's first column on), and the share.
@@ -162,31 +140,12 @@ struct SeamOutcome { std::vector<double> shift, apart, share; double plain[2] = 
 
 template<class B> SeamOutcome fitSeam(B& backend, const SeamSamples& a, const SeamSamples& b, const SeamStrip& seam, const SeamOptions& options)
 {
-    typename B::template Array<double> shift;
-    SeamNodes nodes{};
-    for (int level = options.levels - 1; level >= 0; --level) {
-        const int64_t spacing = int64_t(1) << level;
-        const SeamGrid grid = seamNodeGrid(seam.strip, spacing);
-        const int64_t count = grid.rows * grid.columns;
-        auto finer = backend.template array<double>(2 * count);
-        if (level + 1 < options.levels) backend.each(count, SeamFiner{nodes, grid, double(spacing), finer.data()});
-        shift = std::move(finer);
-        auto fit = backend.template array<double>(5 * count);
-        auto moved = backend.template array<double>(2 * count);
-        nodes = SeamNodes{grid, double(spacing), shift.data()};
-        // The second differences over the nodes are those over points times the spacing squared, and a node stands for
-        // spacing squared points; the fit's matrix is a mean over points.
-        const double smooth = options.smooth / double(spacing * spacing * spacing * spacing);
-        for (int round = 0; round < options.rounds; ++round) {
-            backend.each(count, SeamStep{a, b, seam, nodes, std::max<int64_t>(1, spacing / 2), fit.data()});
-            for (int sweep = 0; sweep < options.sweeps; sweep += 2) {
-                backend.each(count, SeamRelax{grid, fit.data(), shift.data(), smooth, moved.data()});
-                backend.each(count, SeamRelax{grid, fit.data(), moved.data(), smooth, shift.data()});
-            }
-        }
-    }
+    Pyramid<B> shift(backend, {FlattenGrid{seam.strip.rows, seam.strip.columns}}, 1);
+    shift.integrate(0);
+    const double first = options.smooth * options.smooth, second = first * first;
+    shift.descend(0, options.steps, options.rate, true, [&] { backend.each(shift[0].nodes, SeamSlope{a, b, seam, shift[0].places.data(), options.step, first, second, shift[0].slope.data()}); }, 64);
     SeamOutcome out;
-    backend.download(shift, out.shift);
+    backend.download(shift[0].places, out.shift);
     return out;
 }
 

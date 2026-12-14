@@ -1285,4 +1285,93 @@ int64_t windingSurfaceSelfIntersections(const WindingSurface& surface, std::size
     return std::accumulate(found.begin(), found.end(), int64_t{0});
 }
 
+std::vector<float> windingFieldReach(std::span<const double> xyz, std::span<const double> weight, std::span<const double> at,
+                                     double spacing, double bend, double most, std::size_t workers)
+{
+    if (xyz.size() != 3 * weight.size() || at.size() % 3 || !(spacing > 0) || !(bend > 0) || !(most >= 1)) throw std::invalid_argument("windingFieldReach: sizes or weights");
+    std::vector<float> out(at.size() / 3, std::numeric_limits<float>::quiet_NaN());
+    if (weight.empty()) { for (std::size_t i = 0; i < out.size(); ++i) if (!std::isnan(at[3 * i])) out[i] = float(most); return out; }
+    // The samples in cells of 1, 2, 4, ... voxels: per cell with samples their weight and its centre, the cells in
+    // the order of their place (x, y, z packed, 21 bits each).
+    struct Level { std::vector<uint64_t> key; std::vector<double> weight; std::vector<std::array<double,3>> centre; };
+    std::array<double,3> low{1e300, 1e300, 1e300};
+    for (std::size_t i = 0; i < weight.size(); ++i) for (std::size_t a = 0; a < 3; ++a) low[a] = std::min(low[a], xyz[3 * i + a]);
+    const auto merged = [&](std::vector<uint64_t> key, const std::vector<double>& w, const std::vector<std::array<double,3>>& c) {
+        std::vector<std::size_t> order(key.size());
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return key[a] < key[b]; });
+        Level level;
+        for (const std::size_t i : order) {
+            if (!(w[i] > 0)) continue;
+            if (level.key.empty() || level.key.back() != key[i]) { level.key.push_back(key[i]); level.weight.push_back(0); level.centre.push_back({0, 0, 0}); }
+            level.weight.back() += w[i];
+            for (std::size_t a = 0; a < 3; ++a) level.centre.back()[a] += w[i] * c[i][a];
+        }
+        for (std::size_t n = 0; n < level.key.size(); ++n) for (std::size_t a = 0; a < 3; ++a) level.centre[n][a] /= level.weight[n];
+        return level;
+    };
+    const uint64_t mask = (uint64_t{1} << 21) - 1;
+    std::vector<Level> levels;
+    {
+        std::vector<uint64_t> key(weight.size());
+        std::vector<std::array<double,3>> centre(weight.size());
+        for (std::size_t i = 0; i < weight.size(); ++i) {
+            uint64_t k = 0;
+            for (std::size_t a = 0; a < 3; ++a) {
+                centre[i][a] = xyz[3 * i + a];
+                const double place = std::floor(xyz[3 * i + a] - low[a]);
+                if (!(place >= 0) || place > double(mask)) throw std::invalid_argument("windingFieldReach: a sample is not a number or the samples span more than 2^21 voxels");
+                k = k << 21 | uint64_t(place);
+            }
+            key[i] = k;
+        }
+        levels.push_back(merged(std::move(key), std::vector<double>(weight.begin(), weight.end()), centre));
+    }
+    while (double(uint64_t{1} << levels.size()) <= most) {
+        const Level& fine = levels.back();
+        std::vector<uint64_t> key(fine.key.size());
+        for (std::size_t n = 0; n < key.size(); ++n) key[n] = (fine.key[n] >> 43 << 42) | ((fine.key[n] >> 22 & (mask >> 1)) << 21) | (fine.key[n] >> 1 & (mask >> 1));
+        levels.push_back(merged(std::move(key), fine.weight, fine.centre));
+    }
+    // S(L) at p.
+    const auto within = [&](const double* p, double L) {
+        const std::size_t l = std::min(levels.size() - 1, std::size_t(std::max(0., std::floor(std::log2(L)))));
+        const Level& level = levels[l];
+        const double cell = double(uint64_t{1} << l);
+        int64_t from[3], to[3];
+        for (std::size_t a = 0; a < 3; ++a) {
+            from[a] = std::max<int64_t>(0, int64_t(std::floor((p[a] - L - low[a]) / cell)));
+            to[a] = std::min<int64_t>(int64_t(mask >> l), int64_t(std::floor((p[a] + L - low[a]) / cell)));
+        }
+        double sum = 0;
+        for (int64_t i = from[0]; i <= to[0]; ++i) for (int64_t j = from[1]; j <= to[1]; ++j) {
+            if (to[2] < from[2]) continue;
+            const uint64_t first = uint64_t(i) << 42 | uint64_t(j) << 21 | uint64_t(from[2]), last = uint64_t(i) << 42 | uint64_t(j) << 21 | uint64_t(to[2]);
+            for (std::size_t n = std::size_t(std::lower_bound(level.key.begin(), level.key.end(), first) - level.key.begin()); n < level.key.size() && level.key[n] <= last; ++n) {
+                double d = 0;
+                for (std::size_t a = 0; a < 3; ++a) d += (level.centre[n][a] - p[a]) * (level.centre[n][a] - p[a]);
+                if (d <= L * L) sum += level.weight[n];
+            }
+        }
+        return sum;
+    };
+    const double held = 4. / 3 * std::numbers::pi * bend * spacing * spacing;
+    objects::parallelFor(out.size(), workers, [&](std::size_t i) {
+        const double* p = at.data() + 3 * i;
+        if (std::isnan(p[0]) || std::isnan(p[1]) || std::isnan(p[2])) return;
+        double before = 0, beforeL = 0;
+        for (double L = 1;; L *= std::numbers::sqrt2) {
+            if (L >= most) { out[i] = float(most); return; }
+            const double now = within(p, L) * L;
+            if (now >= held) {
+                // Between the two the product taken as a power of L.
+                out[i] = float(before > 0 && now > before ? beforeL * std::pow(L / beforeL, std::log(held / before) / std::log(now / before)) : L);
+                return;
+            }
+            before = now; beforeL = L;
+        }
+    });
+    return out;
+}
+
 }

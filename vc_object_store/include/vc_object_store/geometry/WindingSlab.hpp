@@ -177,15 +177,26 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
 // A surface in single precision (as tifxyz holds it): rows x columns x 3, and which points are placed.
 struct WindingSection { std::int64_t rows = 0, columns = 0; std::vector<float> xyz; std::vector<std::uint8_t> valid; };
 
+// The parts at a surface's first and last rows that the fibers do not hold, cut off (their points no longer placed).
+// `reach`: the support (windingFieldReach) of every `stride`-th point of the surface, `rows` x `columns` of them, not
+// a number where the point is not placed. A point is unheld where its reach is over `limit` or it is not placed;
+// unheld parts at most `close` of those points apart count as one. What of them is joined to the first row is cut,
+// in every column down to the lowest row it reaches there (and at least as far as in the columns up to `smooth`
+// away, so the new edge is even); likewise up from the last row. Unheld parts within the sheet stay.
+// Returns the share of the surface's placed points that were cut.
+double cutUnsupportedEnds(WindingSection& surface, std::span<const float> reach, std::int64_t rows, std::int64_t columns, std::int64_t stride,
+                          double limit, std::int64_t close, std::int64_t smooth);
+
 // Surfaces of one sheet that follow each other along it, each sharing a part of the sheet with the next at different
 // places of their grids (each has slid along the sheet on its own), stitched and flattened: the result's points are
 // `step` voxels apart on the sheet along its rows and columns. `first[k]`: the column of surface k that surface
 // k + 1's column 0 is to be at (the layout's; where it really is, is found).
 // A seam, per pair, over the layout's overlap and `pad` points beyond:
-// - the shift: for every point of surface k the place of the same point of the sheet on surface k + 1, solved in
-//   scale space (`levels` lattices of nodes, from 2^(levels - 1) points apart down to every point, of `rounds` rounds
-//   of `sweeps` sweeps) with its second differences held: it changes over `smooth` points and more as the surfaces
-//   ask, over less only smoothly. The stitched surface takes surface k + 1 at the shift's median (whole points)
+// - the shift: for every point of surface k the place of the same point of the sheet on surface k + 1: the least of
+//   the squared distances of surface k's points to surface k + 1 at their shifted places (every point, up to the
+//   surfaces' edges) and of the shift's first and second differences, so that it changes over `smooth` points and
+//   more as the surfaces ask, over less only smoothly, and goes on evenly where the surfaces say nothing; all scales
+//   are unknowns of one descent of `seamSteps` steps at `seamRate` points a step on the finest. The stitched surface takes surface k + 1 at the shift's median (whole points)
 //   beyond the shared part; over the shared part's columns it goes from surface k's grid to surface k + 1's (a smooth
 //   step of what the shift differs from its median by), and each of its points is the same point of the sheet on both.
 // - the share of surface k + 1 in those points, on every `stride`-th point: per row a smooth step from 0 to 1 around a seam line over a
@@ -208,8 +219,8 @@ struct WindingSection { std::int64_t rows = 0, columns = 0; std::vector<float> x
 // `device` >= 0: seams and flattening run on that CUDA device, where the surfaces are put once.
 struct WindingStitchOptions {
     std::int64_t stride = 4, pad = 128;
-    int levels = 8, rounds = 3, sweeps = 4;
-    double smooth = 16;
+    int seamSteps = 300;
+    double seamRate = .02, smooth = 16;
     std::int64_t flatCell = 4, flatStart = 128;
     int flatSteps = 100, flatSurfaceSteps = 200;
     double flatRate = .002, flatSurfaceRate = .00003, flatTie = 100;
@@ -228,6 +239,10 @@ struct WindingStitchSeam {
     std::array<std::int64_t, 2> shift{}; std::array<double, 2> warp{};
     std::int64_t shared = 0; double matched = 0;
     std::array<double, 3> apart{}, atSeam{}, width{}; double slope = 0, left = 0;
+    // The sample rows whose band (share between 0.05 and 0.95) has a sample a step or more apart: the line found no
+    // band there in which the two surfaces are the same. Their share of the rows with a band, the first and the
+    // last of them (rows of the first surface's grid; -1: none), and the most apart in such a band (voxels).
+    double costly = 0; std::array<std::int64_t, 2> costlyRows{-1, -1}; double costlyMost = 0;
     std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
 };
 // A stage of the flattening: points between the nodes of the finest grids in use, those nodes (all surfaces');

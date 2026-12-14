@@ -258,4 +258,16 @@ WindingSurface traceWindingSurface(const WindingField& field, const Point& seed,
 // of four placed points is two triangles, split from its first point; triangles with a common point do not count.
 int64_t windingSurfaceSelfIntersections(const WindingSurface& surface, std::size_t workers);
 
+// How far from a point the samples are that hold the field there: the support of the field at the point, voxels.
+// The field's energy is the plate's, `bend` * `spacing` per voxel^3 times its squared curvature, and the samples',
+// each its `weight` / `spacing` times its squared miss. Samples of weight S within a distance L hold a change of the
+// field over L as stiffly as the plate does when S / spacing / (4/3 pi L^3) = bend * spacing / L^4: the reach is the
+// least L with S(L) * L >= 4/3 pi * bend * spacing^2. Up to it the plate carries the field, the samples within it
+// decide it: next to a fiber it is a few voxels, far from every sample it is the distance to enough of them (`most`
+// where there are not enough within that). Per point of `at` (x, y, z each; not a number: not a number); S(L) is
+// summed over cells of about half of L, each counted by its samples' centre, and L is found to a factor of sqrt 2
+// and interpolated.
+std::vector<float> windingFieldReach(std::span<const double> xyz, std::span<const double> weight, std::span<const double> at,
+                                     double spacing, double bend, double most, std::size_t workers);
+
 }
