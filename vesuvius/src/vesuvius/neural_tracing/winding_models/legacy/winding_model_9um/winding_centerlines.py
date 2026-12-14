@@ -30,7 +30,7 @@ Example
 
 .. code-block:: bash
 
-    python -m vesuvius.neural_tracing.winding_models.winding_centerlines \
+    python -m vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.winding_centerlines \
       /path/to/predictions.zarr/winding \
       /path/to/winding_centerlines.ome.zarr \
       --workers 8 --read-workers 16 \

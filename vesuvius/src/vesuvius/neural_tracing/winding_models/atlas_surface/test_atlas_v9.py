@@ -832,7 +832,7 @@ def test_infer_cube_all_windings_and_parabolic_ridge_snap():
 def test_tiled_z2_sign_sync_offset_sync_and_umbilicus_branch_cut():
     """Verify band_p-weighted Z_2 sign-sync ignores corrupted empty cavities, recovers exact signs + offsets,
     and handles 360-deg umbilicus holonomy cleanly via radial branch cut."""
-    from vesuvius.neural_tracing.winding_models.phase_overlap_sync import sync_tiled_phase_blocks
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.phase_overlap_sync import sync_tiled_phase_blocks
 
     # True global linear ramp on a 32x48x48 coarse-96 grid: phi_true(z, y, x) = 0.20 * y + 0.10 * x + 0.37
     D, H, W = 24, 56, 56

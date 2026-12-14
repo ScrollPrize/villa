@@ -123,7 +123,7 @@ _PROBE_CONTEXT = None
 def _initialize_probe_worker(context):
     global _PROBE_CONTEXT
 
-    from vesuvius.neural_tracing.winding_models.infer_winding_volume import (
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.infer_winding_volume import (
         _NativePhaseCacheReader,
     )
 

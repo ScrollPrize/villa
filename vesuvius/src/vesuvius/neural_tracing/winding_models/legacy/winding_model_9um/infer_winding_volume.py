@@ -972,7 +972,7 @@ def decode_slab(prob, phase, valid_cols, frame, ray_length, column_stride,
     seeder placed the seed crossing there), so seed validation lives with
     the seeder in this mode.
     """
-    from vesuvius.neural_tracing.winding_models.winding_targets import (
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.winding_targets import (
         extract_peaks,
     )
 
@@ -1149,7 +1149,7 @@ class _NativePhaseCacheReader:
         self.names = [str(item["name"]) for item in shards]
 
     def read(self, global_index):
-        from vesuvius.neural_tracing.winding_models.volume_slab_extractor import (
+        from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.volume_slab_extractor import (
             SlabFrame,
         )
 
@@ -1181,7 +1181,7 @@ class _SpiralSupervisionWriter:
     """
 
     def __init__(self, args, shard):
-        from vesuvius.neural_tracing.winding_models.export_spiral_supervision \
+        from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.export_spiral_supervision \
             import CenterRayPart, center_ray_layout
 
         self.part_type = CenterRayPart
@@ -1254,10 +1254,10 @@ def gpu_worker(gpu, args, shard_path, result_path, progress_queue=None):
     """One inference process per GPU: extract slabs, run the model, decode."""
     import torch
     from concurrent.futures import ThreadPoolExecutor
-    from vesuvius.neural_tracing.winding_models.volume_slab_extractor import (
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.volume_slab_extractor import (
         VolumeSlabExtractor,
     )
-    from vesuvius.neural_tracing.winding_models.winding_model import WindingModel
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.winding_model import WindingModel
 
     shard = np.load(shard_path)
     seeds = shard["seed_xyz"]
@@ -1654,7 +1654,7 @@ def _prepare_spiral_supervision(args, rays, model_cfg):
     """
     import hashlib
 
-    from vesuvius.neural_tracing.winding_models.export_spiral_supervision \
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.export_spiral_supervision \
         import (
             DEFAULT_EDGE_MARGIN, DEFAULT_EDGE_TRIM, _canonical_digest,
             completed_part,
@@ -1715,7 +1715,7 @@ def _part_aligned_bounds(global_index, bounds, part_rays):
 
 def _finish_spiral_supervision(args, workers, elapsed):
     """Merge the finished parts and publish the compact store at OUTPUT."""
-    from vesuvius.neural_tracing.winding_models.export_spiral_supervision \
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.export_spiral_supervision \
         import (
             FORMAT_NAME, FORMAT_VERSION, center_ray_layout, completed_part,
             finish_store, merge_parts,
@@ -2449,7 +2449,7 @@ def _prob_volume_records(prob, valid_cols, frame, ray_length, column_stride,
 def _passage_prob(phase, sigma_samples):
     """Unit-height passage kernels; shared with the training visualization
     (winding_targets.passage_kernels)."""
-    from vesuvius.neural_tracing.winding_models.winding_targets import (
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.winding_targets import (
         passage_kernels,
     )
 
@@ -4188,7 +4188,7 @@ def main():
         rays["global_index"] = np.arange(total, dtype=np.int64)
     args.phase_sync_stats = None
     if args.phase_registration == "overlap":
-        from vesuvius.neural_tracing.winding_models.phase_overlap_sync import (
+        from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.phase_overlap_sync import (
             build_phase_overlap_offsets,
         )
 
