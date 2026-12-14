@@ -12,7 +12,7 @@
 //   sections   the sections' folders (vc_winding_unwrap's sections/<k>/: surface/, section.json), any order; they must
 //              follow each other in the layout
 //   out        output directory
-//   seam_stride, seam_nodes, seam_pad, seam_levels, seam_rounds, seam_sweeps, seam_floor   WindingStitchOptions
+//   seam_stride, seam_nodes, seam_pad, seam_levels, seam_rounds   WindingStitchOptions
 //   flatten    false: the joined surface is not flattened (true)
 //   flatten_cell, flatten_steps, flatten_rate   the flattening's coarse grid, voxels (128), its Adam steps (2000) and
 //              their first length in coarse cells (0.02)
@@ -84,11 +84,11 @@ int run(const Json& cfg)
     tell("read " + std::to_string(sections.size()) + " sections");
     vc::geometry::WindingStitchOptions stitch;
     stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.nodes = cfg.value("seam_nodes", stitch.nodes); stitch.pad = cfg.value("seam_pad", stitch.pad);
-    stitch.levels = cfg.value("seam_levels", stitch.levels); stitch.rounds = cfg.value("seam_rounds", stitch.rounds); stitch.sweeps = cfg.value("seam_sweeps", stitch.sweeps);
-    stitch.floor = cfg.value("seam_floor", stitch.floor); stitch.device = cfg.value("device", -1); stitch.workers = workers;
+    stitch.levels = cfg.value("seam_levels", stitch.levels); stitch.rounds = cfg.value("seam_rounds", stitch.rounds);
+    stitch.device = cfg.value("device", -1); stitch.workers = workers;
     vc::geometry::WindingStitchReport stitched;
     WindingSurface joined = vc::geometry::stitchWindingSurfaces(surfaces, first, stitch, &stitched);
-    report["seam_seconds"] = {{"sample", stitched.sampleSeconds}, {"solve", stitched.solveSeconds}, {"join", stitched.joinSeconds}};
+    report["seam_seconds"] = {{"sample", stitched.sampleSeconds}, {"fit", stitched.fitSeconds}, {"line", stitched.lineSeconds}, {"join", stitched.joinSeconds}};
     tell("seams: " + report["seam_seconds"].dump());
     Json seams = Json::array();
     for (std::size_t k = 0; k < stitched.seams.size(); ++k) {

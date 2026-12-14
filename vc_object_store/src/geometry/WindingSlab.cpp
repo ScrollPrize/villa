@@ -900,7 +900,7 @@ WindingSurface stitchWindingSurfaces(const std::vector<const WindingSurface*>& s
     });
     if (report) report->sampleSeconds = since(started);
     started = std::chrono::steady_clock::now();
-    const winding_field::SeamOptions seamOptions{options.nodes, options.levels, options.rounds, options.sweeps, options.floor};
+    const winding_field::SeamOptions seamOptions{options.nodes, options.levels, options.rounds};
     std::vector<winding_field::SeamOutcome> solved;
     // The distances of a seam's samples, to all points of its second surface.
     const auto apartOf = [&](size_t k, const winding_field::SeamOutcome& so) {
@@ -912,7 +912,7 @@ WindingSurface stitchWindingSurfaces(const std::vector<const WindingSurface*>& s
     };
     if (options.device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-        solved = winding_field::solveSeamsCuda(inputs, seamOptions, 1 / double(stride), apartOf, options.device);
+        solved = winding_field::fitSeamsCuda(inputs, seamOptions, options.device);
 #else
         throw std::runtime_error("this build has no CUDA winding seams (VC_OBJECT_STORE_WITH_CUDA)");
 #endif
@@ -920,10 +920,17 @@ WindingSurface stitchWindingSurfaces(const std::vector<const WindingSurface*>& s
         solved.resize(seams);
         objects::parallelFor(seams, options.workers, [&](size_t k) {
             winding_field::HostBackend host{1};
-            solved[k] = winding_field::solveSeam(host, inputs[k], seamOptions, 1 / double(stride), [&](const winding_field::SeamOutcome& so) { return apartOf(k, so); });
+            solved[k] = winding_field::fitSeam(host, inputs[k], seamOptions);
         });
     }
-    if (report) report->solveSeconds = since(started);
+    if (report) report->fitSeconds = since(started);
+    started = std::chrono::steady_clock::now();
+    objects::parallelFor(seams, options.workers, [&](size_t k) {
+        winding_field::seamShared(inputs[k], 1 / double(stride), solved[k]);
+        solved[k].apart = apartOf(k, solved[k]);
+        winding_field::seamShare(inputs[k].a, solved[k]);
+    });
+    if (report) report->lineSeconds = since(started);
     started = std::chrono::steady_clock::now();
     // Each surface's place on the joined grid (its row 0 and column 0 there), and of its columns those that are its
     // own: after the part shared with the surface before, before the part shared with the next.

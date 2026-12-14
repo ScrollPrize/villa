@@ -183,15 +183,14 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
 //   the joined grid by the shift's median (whole points), so it is taken as it is beyond the shared part; over the
 //   shared part's columns the joined grid goes from surface k's to surface k + 1's (a smooth step of what the shift
 //   differs from its median by), and each of its points is the same point of the sheet on both.
-// - the share of surface k + 1 in the joined points, 0 to 1 across the shared part: it changes fast where the two
-//   surfaces agree and over a long way where they are apart, so that the going over adds the least slope (the least
-//   of (apart^2 + floor^2) times the squared change of the share; `sweeps`, `floor` voxels).
+// - the share of surface k + 1 in the joined points: per row a smooth step from 0 to 1 around a seam line over a
+//   width, line and widths those of the least slope the going over adds (the distance of the two surfaces times the
+//   change of the share): wide where the two are evenly apart, ending before a part where they disagree.
 //   Where one of the two is unplaced the other's points stand.
 // `device` >= 0: the seams are solved on that CUDA device (geometry/WindingSeamKernels.hpp).
 struct WindingStitchOptions {
     std::int64_t stride = 4, nodes = 8, pad = 128;
-    int levels = 3, rounds = 6, sweeps = 200;
-    double floor = 1;
+    int levels = 3, rounds = 6;
     int device = -1;
     std::size_t workers = 32;
 };
@@ -207,7 +206,7 @@ struct WindingStitchSeam {
     std::array<double, 3> apart{}, atSeam{}, width{}; double slope = 0;
     std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
 };
-struct WindingStitchReport { std::vector<WindingStitchSeam> seams; double sampleSeconds = 0, solveSeconds = 0, joinSeconds = 0; };
+struct WindingStitchReport { std::vector<WindingStitchSeam> seams; double sampleSeconds = 0, fitSeconds = 0, lineSeconds = 0, joinSeconds = 0; };
 WindingSurface stitchWindingSurfaces(const std::vector<const WindingSurface*>& surfaces, const std::vector<std::int64_t>& first,
                                      const WindingStitchOptions& options = {}, WindingStitchReport* report = nullptr);
 

@@ -6,11 +6,13 @@
 //   scale space (lattices from coarse to fine, each from the one before). A round moves every node by the least
 //   squares step of the samples around it (the second surface taken as flat around each sample's place on it, so only
 //   the part of the distance along that surface counts), smoothed over the nodes beside it.
-// - the share: how much of the second surface the joined one takes at every sample, 0 at the first surface's side of the
-//   shared part and 1 at the other. It is the least of the sum over neighbouring samples of (apart^2 + floor^2) times
-//   their difference in share squared, `apart` being how far the two surfaces are from each other there: the change of
-//   the share times that distance is the slope the going over adds to the joined surface, so it goes over fast where
-//   the two agree and over a long way where they do not. Solved from the least along each row alone by Jacobi sweeps.
+// - the share: how much of the second surface the joined one takes at every sample. Per row a smooth step from 0 to 1
+//   around a column (the seam line) over a width, the line and the widths being those of the least added slope: the
+//   sum over neighbouring samples of (apart^2 + floor^2) times their difference in share squared, `apart` being how
+//   far the two surfaces are from each other there. For a row alone that is the mean squared distance in the step's
+//   band over the band's width: a band grows while what it takes in is not much farther apart than what it has, so
+//   it is wide in an even part and ends before a part where the two disagree, whatever the level of either. `floor`
+//   is the seam's median distance. Found over all lines and widths at once (dynamic programming down the rows).
 // Passes over the samples for a backend (geometry/WindingFieldKernels.hpp: HostBackend, CudaBackend).
 #include "geometry/WindingFieldKernels.hpp"
 
@@ -120,71 +122,16 @@ struct SeamApart {
         out[n] = sqrt(sum);
     }
 };
-// What a sample's share is held at (-1: it is free) and what a change of the share costs there. Held: 0 before the
-// shared part (`from`: its first column) and where the first surface alone is placed, 1 at the last column and where
-// the second alone is.
-struct SeamCost {
-    SeamGrid grid; const double* apart; int64_t from; double floor;
-    VC_WINDING_FIELD_FN double held(int64_t n) const {
-        const int64_t j = n % grid.columns;
-        if (apart[n] == -2) return 1;
-        if (apart[n] == -1 || j <= from) return 0;
-        if (j == grid.columns - 1) return 1;
-        return -1;
-    }
-    VC_WINDING_FIELD_FN double cost(int64_t n) const { return (apart[n] > 0 ? apart[n] * apart[n] : 0.) + floor * floor; }
-    VC_WINDING_FIELD_FN double between(int64_t n, int64_t m) const { return .5 * (cost(n) + cost(m)); }
-};
-// The shares of a row at their least along the row alone: between two held samples the share changes from one to the
-// next by what the change costs there, inversely.
-struct SeamRow {
-    SeamCost cost; double* share;
-    VC_WINDING_FIELD_FN void operator()(int64_t row) const {
-        const int64_t first = row * cost.grid.columns;
-        int64_t last = 0;
-        share[first] = cost.held(first) < 0 ? 0. : cost.held(first);
-        for (int64_t j = 1; j < cost.grid.columns; ++j) {
-            const double held = cost.held(first + j);
-            if (held < 0 && j + 1 < cost.grid.columns) continue;
-            const double to = held < 0 ? share[first + last] : held;
-            double whole = 0, part = 0;
-            for (int64_t t = last; t < j; ++t) whole += 1 / cost.between(first + t, first + t + 1);
-            for (int64_t t = last; t < j; ++t) {
-                part += 1 / cost.between(first + t, first + t + 1);
-                share[first + t + 1] = share[first + last] + (to - share[first + last]) * part / whole;
-            }
-            last = j;
-        }
-    }
-};
-// One sweep: a free sample's share toward the mean of its neighbours' by the costs between them.
-struct SeamSweep {
-    SeamCost cost; const double* share; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const double held = cost.held(n);
-        if (held >= 0) { out[n] = held; return; }
-        const int64_t i = n / cost.grid.columns, j = n % cost.grid.columns;
-        double sum = 0, total = 0;
-        if (i > 0) { const double k = cost.between(n, n - cost.grid.columns); sum += k * share[n - cost.grid.columns]; total += k; }
-        if (i + 1 < cost.grid.rows) { const double k = cost.between(n, n + cost.grid.columns); sum += k * share[n + cost.grid.columns]; total += k; }
-        if (j > 0) { const double k = cost.between(n, n - 1); sum += k * share[n - 1]; total += k; }
-        if (j + 1 < cost.grid.columns) { const double k = cost.between(n, n + 1); sum += k * share[n + 1]; total += k; }
-        out[n] = .2 * share[n] + .8 * sum / total;
-    }
-};
-
 // A seam's samples: the first surface's (`a`, its last column the surface's last) and the second's (`b`), `ahead` as SeamStep's.
 struct SeamInput { SeamGrid a, b; std::vector<double> aXyz, bXyz; std::vector<uint8_t> aValid, bValid; double ahead = 0; };
-// `spacing`: samples between the finest lattice's nodes, `levels` lattices (each twice as coarse as the next) of
-// `rounds` rounds; `sweeps` of the share; `floor`: voxels.
-struct SeamOptions { int64_t spacing = 8; int levels = 3, rounds = 6, sweeps = 200; double floor = 1; };
-// The finest lattice's nodes (their shift in samples) and samples' weights, the shift all nodes share (the median of
-// those with samples, to the nearest of `unit`: a whole point of the surfaces' grids), the shared part's first sample
-// column, and per sample `apart` (SeamApart) and the share.
+// `spacing`: samples between the finest lattice's nodes, `levels` lattices (each twice as coarse as the next) of `rounds` rounds.
+struct SeamOptions { int64_t spacing = 8; int levels = 3, rounds = 6; };
+// The finest lattice's nodes (their shift in samples) and samples' weights; then (seamShare) the shift all nodes
+// share (the median of those with samples, to the nearest of `unit`: a whole point of the surfaces' grids), the shared
+// part's first sample column, and per sample `apart` (SeamApart) and the share.
 struct SeamOutcome { SeamGrid nodes; std::vector<double> shift, weight, apart, share; double plain[2] = {0, 0}; int64_t from = 0; };
 
-// `apartOf`: SeamApart's distances for the outcome so far (its nodes).
-template<class B> SeamOutcome solveSeam(B& backend, const SeamInput& in, const SeamOptions& options, double unit, const std::function<std::vector<double>(const SeamOutcome&)>& apartOf)
+template<class B> SeamOutcome fitSeam(B& backend, const SeamInput& in, const SeamOptions& options)
 {
     const auto aXyz = backend.upload(in.aXyz), bXyz = backend.upload(in.bXyz);
     const auto aValid = backend.upload(in.aValid), bValid = backend.upload(in.bValid);
@@ -209,6 +156,12 @@ template<class B> SeamOutcome solveSeam(B& backend, const SeamInput& in, const S
     }
     out.nodes = nodes.grid;
     backend.download(shift, out.shift); backend.download(weight, out.weight);
+    return out;
+}
+
+// The shift all nodes share and the shared part's first column (from the second surface's first column on).
+inline void seamShared(const SeamInput& in, double unit, SeamOutcome& out)
+{
     for (int k = 0; k < 2; ++k) {
         std::vector<double> with;
         for (size_t n = 0; n < out.weight.size(); ++n) if (out.weight[n] > 0) with.push_back(out.shift[2*n + size_t(k)]);
@@ -216,21 +169,78 @@ template<class B> SeamOutcome solveSeam(B& backend, const SeamInput& in, const S
         std::nth_element(with.begin(), with.begin() + ptrdiff_t(with.size() / 2), with.end());
         out.plain[k] = std::round(with[with.size() / 2] / unit) * unit;
     }
-    // The shared part: from the second surface's first column on.
-    out.from = std::clamp<int64_t>(int64_t(std::ceil(-in.ahead - out.plain[1])), 0, in.a.columns - 2);
-    const int64_t samples = in.a.rows * in.a.columns;
-    out.apart = apartOf(out);
-    const auto apart = backend.upload(out.apart);
-    auto share = backend.template array<double>(samples);
-    auto next = backend.template array<double>(samples);
-    const SeamCost cost{in.a, apart.data(), out.from, options.floor};
-    backend.each(in.a.rows, SeamRow{cost, share.data()});
-    for (int sweep = 0; sweep < options.sweeps; ++sweep) {
-        backend.each(samples, SeamSweep{cost, share.data(), next.data()});
-        std::swap(share, next);
+    out.from = std::clamp<int64_t>(int64_t(std::ceil(-in.ahead - out.plain[1])), 0, in.a.columns - 3);
+}
+
+// The share from `out.apart`: per row a line column c and a half width h (samples), the share a smooth step over
+// [c - h, c + h] within the shared part. A row's cost: the added slope along the row, and for every sample placed in
+// one surface only what it takes of the other (a tear: `tear` times as much as the floor). From row to row the line
+// moves a column at most and the width to the next of its values, at the slope that adds along the columns (the
+// row's cost times the squared move, a seventh of that for the width: a smooth step's).
+inline void seamShare(SeamGrid grid, SeamOutcome& out)
+{
+    const int64_t R = grid.rows, C = grid.columns, from = out.from;
+    const auto& apart = out.apart;
+    std::vector<double> both;
+    for (const double e : apart) if (e >= 0) both.push_back(e);
+    double floor = 1;
+    if (!both.empty()) { std::nth_element(both.begin(), both.begin() + ptrdiff_t(both.size() / 2), both.end()); floor = std::max(both[both.size() / 2], 1e-3); }
+    const double floor2 = floor * floor, tear = 1e6 * floor2, never = std::numeric_limits<double>::infinity();
+    static constexpr int64_t widths[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128};
+    constexpr int64_t W = int64_t(sizeof(widths) / sizeof(widths[0]));
+    const auto step = [](double t) { t = std::clamp(t, 0., 1.); return t * t * (3 - 2 * t); };
+    const int64_t states = C * W;
+    std::vector<float> own(size_t(R * states));
+    std::vector<int8_t> came(size_t(R * states), 4);
+    std::vector<double> cost(size_t(C) + 1), onlyA(size_t(C) + 1), onlyB(size_t(C) + 1), total(size_t(states), 0.), reached(total.size());
+    for (int64_t r = 0; r < R; ++r) {
+        const double* e = apart.data() + r * C;
+        onlyA[0] = onlyB[0] = 0;
+        for (int64_t j = 0; j < C; ++j) {
+            cost[size_t(j)] = (e[j] > 0 ? e[j] * e[j] : 0.) + floor2;
+            onlyA[size_t(j + 1)] = onlyA[size_t(j)] + (j >= from && e[j] == -1); onlyB[size_t(j + 1)] = onlyB[size_t(j)] + (j >= from && e[j] == -2);
+        }
+        for (int64_t c = 0; c < C; ++c) for (int64_t w = 0; w < W; ++w) {
+            const int64_t h = widths[w];
+            double sum = never;
+            if (c - h >= from && c + h <= C - 1) {
+                // Before the band the share is 0 (a sample of the second surface alone is torn), after it 1.
+                sum = tear * (onlyB[size_t(c - h)] + onlyA[size_t(C)] - onlyA[size_t(c + h + 1)]);
+                double at = 0;
+                for (int64_t j = c - h; j <= c + h; ++j) {
+                    const double after = step(double(j + 1 - c + h) / double(2 * h));
+                    if (j < c + h) sum += .5 * (cost[size_t(j)] + cost[size_t(j + 1)]) * (after - at) * (after - at);
+                    if (e[j] == -1) sum += tear * at * at;
+                    if (e[j] == -2) sum += tear * (1 - at) * (1 - at);
+                    at = after;
+                }
+            }
+            own[size_t(r * states + c * W + w)] = float(sum);
+        }
+        if (!r) { for (int64_t s = 0; s < states; ++s) total[size_t(s)] = double(own[size_t(s)]); continue; }
+        for (int64_t c = 0; c < C; ++c) for (int64_t w = 0; w < W; ++w) {
+            const double here = double(own[size_t(r * states + c * W + w)]);
+            double least = never; int8_t by = 4;
+            if (here < never) for (int dc = -1; dc <= 1; ++dc) for (int dw = -1; dw <= 1; ++dw) {
+                if (c + dc < 0 || c + dc >= C || w + dw < 0 || w + dw >= W) continue;
+                const int64_t s = (c + dc) * W + w + dw;
+                const double before = double(own[size_t((r - 1) * states + s)]), widened = double(widths[w] - widths[w + dw]);
+                const double sum = total[size_t(s)] + .5 * (before + here) * (double(dc * dc) + widened * widened / 7);
+                if (sum < least) { least = sum; by = int8_t((dc + 1) * 3 + dw + 1); }
+            }
+            reached[size_t(c * W + w)] = here + least; came[size_t(r * states + c * W + w)] = by;
+        }
+        total.swap(reached);
     }
-    backend.download(share, out.share);
-    return out;
+    int64_t s = int64_t(std::min_element(total.begin(), total.end()) - total.begin());
+    if (!(total[size_t(s)] < never)) throw std::runtime_error("a seam's shared part is too narrow for a line");
+    out.share.assign(size_t(R * C), 0.);
+    for (int64_t r = R - 1; r >= 0; --r) {
+        const int64_t c = s / W, w = s % W, h = widths[w];
+        for (int64_t j = 0; j < C; ++j) out.share[size_t(r * C + j)] = step(double(j - c + h) / double(2 * h));
+        const int by = came[size_t(r * states + s)];
+        s = (c + by / 3 - 1) * W + w + by % 3 - 1;
+    }
 }
 
 }
