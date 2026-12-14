@@ -147,6 +147,10 @@ try {
         const auto chunked = rawExchange(port,
             "POST /v1/query/count HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\n", true);
         require(chunked.starts_with("HTTP/1.1 413"), "oversized chunked command refused");
+        for (const auto* response : {&oversized, &chunked})
+            require(response->find("limit of " + std::to_string(o.maxCommandBytes) + " bytes") != std::string::npos &&
+                    response->find("--max-command-mib") != std::string::npos,
+                    "the refusal states the limit and how to raise it");
     }
     HostedStore hosted(endpoint);
     HostedStore* activeClient = &hosted;
