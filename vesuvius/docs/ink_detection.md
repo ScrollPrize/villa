@@ -100,10 +100,11 @@ as the active transport across a fork.
 
 ## Shipped aligned-corpus configs
 
-Two JSON files ship with the package:
+Three JSON files ship with the package:
 
 ```text
 src/vesuvius/ink_detection/configs/aligned21_hybrid_3d2d.json
+src/vesuvius/ink_detection/configs/aligned21_swin_3d2d.json
 src/vesuvius/ink_detection/configs/aligned21_fixed_scroll_prior.json
 ```
 
@@ -114,6 +115,12 @@ prior. Its `datasets` block lists the full released corpus under the
 placeholder root `/path/to/ink_9um`, following the published layout
 `ink_9um/labels/aligned-scrollprizeorg-21slices/<segment>/`; replace the
 root and set `out_dir` before training.
+
+`aligned21_swin_3d2d.json` selects `vesuvius_swin_3d_stem_2d`, which augments the
+local 3D stem with full-Z 3D shifted-window self-attention (`Swin3DDepthStem`)
+and mid-stage 2D shifted-window skip refinement (`Swin2DSkipRefiner`) over the
+same 2D U-Net backbone (`AdamW`, `batch_size=32`, `grad_acc_steps=2`,
+`156,250` micro-iterations = `78,125` optimizer steps).
 
 `aligned21_fixed_scroll_prior.json` is the corpus manifest: 29
 representations across four scroll identifiers, with per-batch counts
