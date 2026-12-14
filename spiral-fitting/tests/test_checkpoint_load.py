@@ -475,6 +475,38 @@ class InSessionCheckpointLoadTests(unittest.TestCase):
         self.assertEqual(session._context.applied, [True])
         self.assertEqual(apply_command.result["completed_iterations"], 99)
 
+    def test_an_in_place_load_reports_the_checkpoint_owned_config(self):
+        # The fit integrates the loaded checkpoint's flow interpolant from now
+        # on, so the configuration the session reports (and a client rebuilds
+        # from) carries the checkpoint's model_flow_field_direct_lr. The rest
+        # of the session's configuration stays the session's.
+        import checkpoint_io
+        for stored, expected in (
+                ({"model_flow_field_direct_lr": False,
+                  "optimizer_learning_rate": 1e-3}, False),
+                # Written before the key existed: nothing to report.
+                ({"optimizer_learning_rate": 1e-3}, True)):
+            with self.subTest(stored=stored):
+                checkpoint_io.load_checkpoint_cpu = (
+                    lambda path, stored=stored: {
+                        "completed_iterations": 99, "cfg": dict(stored)})
+                session = _idle_session(completed=5)
+                session._context = _FakeContext()
+                session._applied_config = {
+                    "model_flow_field_direct_lr": True,
+                    "optimizer_learning_rate": 3e-5}
+
+                self._preflight(session)
+                command = ApplyCheckpointCommand(
+                    session_generation=0, epoch=2, path="/ckpt/a.ckpt")
+                session._run_checkpoint_apply(command)
+
+                self.assertIsNone(command.error)
+                self.assertEqual(
+                    session._applied_config,
+                    {"model_flow_field_direct_lr": expected,
+                     "optimizer_learning_rate": 3e-5})
+
     def test_a_refused_preflight_leaves_the_session_untouched(self):
         session = _idle_session(completed=5)
         session._context = _FakeContext(accepted=False)

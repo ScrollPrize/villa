@@ -50,7 +50,8 @@ import flatten_spiral_checkpoint  # noqa: E402
 import flow_fields  # noqa: E402
 import flow_metal  # noqa: E402
 import flow_triton  # noqa: E402
-from config import Config  # noqa: E402
+import spiral_runtime  # noqa: E402
+from config import CHECKPOINT_OWNED_CONFIG_KEYS, Config  # noqa: E402
 from flow_fields import CartesianFlowField  # noqa: E402
 from direct_lr_reference import reference_integrate  # noqa: E402
 from transforms import SpiralAndTransform  # noqa: E402
@@ -480,6 +481,38 @@ def test_a_changed_direct_lr_setting_decides_only_a_resume(simulated_metal, caps
     assert out.count('WARNING: checkpoint flow field: model_flow_field_direct_lr is False '
                      'here and was True') == 1
     assert 'the fitted surface moves' in out
+
+
+def test_a_rebuild_after_an_in_session_load_keeps_the_checkpoints_interpolant(
+        simulated_metal, tmp_path):
+    # VC3D's Rebuild Fit after a checkpoint was loaded into a resident fit
+    # resumes that checkpoint. The service merges the checkpoint's stored cfg
+    # under the request's overrides, and the rebuilt fit resumes it with
+    # config_decides. The request after the load leaves the checkpoint-owned
+    # keys out, so the checkpoint keeps its interpolant; the pre-load
+    # session's full config switched it.
+    off = _config(model_flow_field_direct_lr=False)
+    fitted = _model(off)
+    points = _points()
+    upsampled, direct = _references(fitted.state_dict(), points)
+    checkpoint = _Fit(fitted, off)._checkpoint_payload(7)
+    assert checkpoint['flow_field_interpolant'] == 'upsampled'
+    path = tmp_path / 'loaded.ckpt'
+    torch.save(checkpoint, path)
+    session = _config()   # the resident fit the checkpoint was loaded into
+    after_load = {key: value for key, value in session.items()
+                  if key not in CHECKPOINT_OWNED_CONFIG_KEYS}
+
+    for request, expected in ((after_load, upsampled), (session, direct)):
+        run = SimpleNamespace(z_begin=0, z_end=Z_SPAN, config=request)
+        config, _, overrides = spiral_runtime.merge_session_config(
+            str(path), run, warn=lambda warning: None)
+        config.update(overrides)
+        rebuilt = _Fit(_model(config, seed=99), config)
+        rebuilt.apply_checkpoint(checkpoint_io.load_checkpoint_cpu(path),
+                                 config_decides=True)
+        torch.testing.assert_close(
+            _surface(rebuilt.spiral_and_transform, points), expected, **SAME)
 
 
 def test_every_load_of_a_legacy_cuda_checkpoint_says_it_is_inferred(simulated_metal, capsys):

@@ -1301,6 +1301,25 @@ class BindingOwnershipTests(unittest.TestCase):
             self.state.session_request["paths"]["checkpoint"], str(checkpoint))
         self.assertEqual(self.state.session_revision, revision + 1)
 
+    def test_an_in_place_load_leaves_the_checkpoint_owned_config_to_it(self):
+        # The loaded checkpoint decides its flow interpolant from now on. The
+        # canonical request a rebuild resumes it from must not restate the
+        # pre-load session's model_flow_field_direct_lr over the checkpoint's
+        # stored one; everything else the session ran is kept.
+        _attach_fake_session(self.state, self.output, VOLUME)
+        before = dict(self.state.session_request["run"]["config"])
+        self.assertIn("model_flow_field_direct_lr", before)
+        checkpoint = self.output / "uploaded-checkpoints" / "a.ckpt"
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.write_bytes(b"PK\x03\x04checkpoint")
+
+        self.state.load_checkpoint({"uploaded_checkpoint": str(checkpoint)})
+
+        after = self.state.session_request["run"]["config"]
+        self.assertNotIn("model_flow_field_direct_lr", after)
+        before.pop("model_flow_field_direct_lr")
+        self.assertEqual(after, before)
+
     def test_a_refused_checkpoint_is_a_conflict_and_changes_nothing(self):
         session = _attach_fake_session(self.state, self.output, VOLUME)
         session.load_refusal = "checkpoint model z-domain [0, 10) is not..."

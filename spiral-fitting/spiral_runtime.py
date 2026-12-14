@@ -29,7 +29,8 @@ from fit_session import (AUTOSAVE_CHECKPOINT_NAME, AUTOSAVE_INTERVAL_ITERATIONS,
                          SpiralRunConfig, run_mutable_config,
                          write_autosave_metadata)
 from checkpoint_migrations import tolerate_config
-from config import Config, FitConfig, filter_known_config_keys
+from config import (Config, FitConfig, checkpoint_owned_config,
+                    filter_known_config_keys)
 from spiral_progress import NullProgressReporter, ProgressReporter
 
 
@@ -1301,6 +1302,9 @@ class InteractiveFitSession:
             return
         self._pending_checkpoint = None
         path, checkpoint = pending
+        # The values the loaded checkpoint decides from now on (its flow
+        # interpolant), whatever the session's configuration said.
+        owned = checkpoint_owned_config(checkpoint)
         try:
             self._progress_reporter().begin(
                 "loading", "Restoring model and optimizer",
@@ -1325,6 +1329,10 @@ class InteractiveFitSession:
             self._run_start_completed = completed
             self._latest_metrics = {}
             self.input_manifest["checkpoint"] = path
+            # Report what the fit now integrates, so a client that adopts
+            # this session rebuilds it with the checkpoint's values.
+            if getattr(self, "_applied_config", None) is not None:
+                self._applied_config.update(owned)
             self._config_revision += 1
             revision = self._config_revision
             self._transition_locked(
