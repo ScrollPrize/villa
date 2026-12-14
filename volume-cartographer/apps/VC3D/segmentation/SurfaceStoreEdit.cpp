@@ -3,6 +3,7 @@
 #include "ObjectStoreRegions.hpp"
 #include <vc_object_store/store/GeometryViews.hpp>
 #include <vc_object_store/objects/StoreReader.hpp>
+#include <vc_object_store/objects/SurfaceCreate.hpp>
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/tracer/Tracer.hpp"
 
@@ -198,11 +199,11 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
             const auto stored = current && !current->record.meta.empty()
                                     ? nlohmann::json::parse(current->record.meta, nullptr, false)
                                     : nlohmann::json::object();
-            const bool hasStored = stored.is_object() && stored.contains(key) && !stored.at(key).is_null();
+            const auto prior = surfaceInpaintSupport(stored);
             const bool has = surface.meta.is_object() && surface.meta.contains(key) && !surface.meta.at(key).is_null();
-            if (has && (!hasStored || stored.at(key) != surface.meta.at(key)))
+            if (has && prior != surface.meta.at(key))
                 request.operations.push_back(SetMetaOp{_uuid, key, surface.meta.at(key).dump()});
-            else if (!has && hasStored)
+            else if (!has && !prior.is_null())
                 request.operations.push_back(SetMetaOp{_uuid, key, "null"});
         }
         // Revalidate under the writer lock, including newly added registrations

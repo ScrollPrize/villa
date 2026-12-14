@@ -616,6 +616,24 @@ void checkInpaintSupportFollowsGeometry(const fs::path& directory)
     resizeEdit.save(*resizeSnapshot, {0, 0, 4, 5}, resizeSnapshot->channelNames());
     stored = reopenFlags(nullptr);
     require(stored.rows == 5 && stored.cols == 4, "resized flags keep the grid's size");
+
+    // On the first edit of an imported surface, its only summary is in source.
+    record.uuid = util::newUuid();
+    record.meta = nlohmann::json{{"coordinates", volumeCoordinates("vol", 1)},
+                                 {"source", {{INPAINT_SUPPORT_CHANNEL, summary}}}}.dump();
+    storeSurface(*session, attachment, record, quad_surface_geometry(inpainted));
+    auto imported = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+    require(imported.surface->meta.at(INPAINT_SUPPORT_CHANNEL) == summary,
+            "an imported summary is visible before editing");
+    std::vector<segmentation::VertexDelta> firstEdit{{1, 1, {1.f, 1.f, 10.f}}};
+    require(segmentation::clearInpaintSupport(*imported.surface, firstEdit), "clear the imported flag");
+    SurfaceStoreEdit importEdit(session, imported.pin, imported.view);
+    const auto cleared = SurfaceStoreEdit::snapshotForSave(*imported.surface);
+    importEdit.save(*cleared, {0, 0, 3, 3}, cleared->channelNames());
+    stored = reopenFlags(&storedMeta);
+    require(cv::countNonZero(stored) == 0 && storedMeta.at(INPAINT_SUPPORT_CHANNEL).is_null() &&
+            storedMeta.at("source").at(INPAINT_SUPPORT_CHANNEL) == summary,
+            "clearing an imported flag invalidates the summary without changing the source");
 }
 
 void checkGrowthExclusionSaves(const fs::path& directory)

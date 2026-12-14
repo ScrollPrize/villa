@@ -1,10 +1,12 @@
 // QuadSurface <-> vc_object_store surface objects.
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 #include <vc_object_store/geometry/Geometry.hpp>
 #include <vc_object_store/store/GeometryViews.hpp>
 #include <vc_object_store/objects/StoreReader.hpp>
 #include <vc_object_store/objects/SurfaceGrid.hpp>
+#include <vc_object_store/objects/SurfaceCreate.hpp>
 #include <vc_object_store/objects/GeometryCoordinates.hpp>
 #include <vc_object_store/Uuid.hpp>
 
@@ -122,6 +124,9 @@ std::unique_ptr<QuadSurface> load_quad_from_store(const vc::objects::StoreReader
         surface->hasTransformedCoordinates = true;
     surface->id = grid.record.uuid;
     surface->meta = nlohmann::json::parse(grid.record.meta);
+    // Make an imported summary available to the same edits as a native one.
+    if (auto support = vc::objects::surfaceInpaintSupport(surface->meta); !support.is_null())
+        surface->meta[INPAINT_SUPPORT_CHANNEL] = std::move(support);
     surface->setComponents(surface_components(surface->meta));
     surface->meta["uuid"] = grid.record.uuid;
     surface->meta["name"] = grid.record.name;
