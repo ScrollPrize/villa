@@ -1,4 +1,13 @@
 #include "CState.hpp"
+
+#include <atomic>
+#include <mutex>
+
+struct CState::WriteRelay {
+    std::mutex mutex;
+    CState* target = nullptr;     // guarded by mutex
+    std::atomic_bool pending{false};
+};
 #include <vc_object_store/Uuid.hpp>
 #include "PointCollectionSync.hpp"
 #include "SessionDrafts.hpp"
@@ -288,10 +297,22 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         connect(objectStoreOwner, &CState::objectStoreObservationFailed, this, &CState::objectStoreObservationFailed);
         connect(objectStoreOwner, &CState::storeRoutesChanged, this, &CState::storeRoutesChanged);
     } else {
+        // Other processes' commits arrive at the next poll; this session's own
+        // writes are polled as soon as they end, so its edits show at once.
         auto* journalTimer = new QTimer(this);
         journalTimer->setInterval(250);
         connect(journalTimer, &QTimer::timeout, this, &CState::pollObjectStoreChanges);
         journalTimer->start();
+        _writeRelay = std::make_shared<WriteRelay>();
+        _writeRelay->target = this;
+        _objectStoreSession->setWriteListener([relay = _writeRelay]() {
+            std::lock_guard lock(relay->mutex);
+            if (!relay->target || relay->pending.exchange(true)) return;
+            QMetaObject::invokeMethod(relay->target, [relay]() {
+                relay->pending = false;
+                if (relay->target) relay->target->pollObjectStoreChanges();
+            }, Qt::QueuedConnection);
+        });
     }
     _pointCollection = new VCCollection(this);
     if (!objectStoreOwner) _pointCollectionSync = new vc3d::PointCollectionSync(this);
@@ -320,6 +341,11 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
 CState::~CState()
 {
     if (_objectStoreOwner) return;
+    if (_objectStoreSession) _objectStoreSession->setWriteListener({});
+    if (_writeRelay) {
+        std::lock_guard lock(_writeRelay->mutex);
+        _writeRelay->target = nullptr;
+    }
     for (const auto& attachment : _attachedStores) {
         try { _objectStoreSession->detach(attachment); } catch (...) {}
     }
