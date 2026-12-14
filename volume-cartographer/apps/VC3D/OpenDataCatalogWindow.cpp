@@ -34,6 +34,7 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSizePolicy>
@@ -61,9 +62,9 @@ namespace {
 
 constexpr int kOverviewPhotoMaxHeight = 360;
 constexpr int kOverviewPhotoDefaultWidth = 420;
-constexpr int kCatalogDefaultWidth = 1520;
+constexpr int kCatalogDefaultWidth = 1200;
 constexpr int kCatalogDefaultHeight = 760;
-constexpr int kSampleTableInitialWidth = 940;
+constexpr int kSampleTableInitialWidth = 440;
 constexpr int kDetailsInitialWidth = 520;
 constexpr int kRepresentationVolumeIndexRole = Qt::UserRole;
 constexpr int kRepresentationArtifactIndexRole = Qt::UserRole + 1;
@@ -582,7 +583,6 @@ void OpenDataCatalogWindow::createSelectedProject()
 void OpenDataCatalogWindow::buildUi()
 {
     setWindowTitle(tr("Open Data Catalog"));
-    resize(kCatalogDefaultWidth, kCatalogDefaultHeight);
 
     auto* mainLayout = new QVBoxLayout(this);
 
@@ -617,12 +617,10 @@ void OpenDataCatalogWindow::buildUi()
     _sampleTable->setSelectionMode(QAbstractItemView::SingleSelection);
     _sampleTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     _sampleTable->setSortingEnabled(true);
-    _sampleTable->setMinimumWidth(kSampleTableInitialWidth);
     _sampleTable->horizontalHeader()->setSectionsClickable(true);
     _sampleTable->horizontalHeader()->setSortIndicatorShown(true);
     _sampleTable->horizontalHeader()->setSortIndicator(0, Qt::AscendingOrder);
     _sampleTable->horizontalHeader()->setToolTip(tr("Click a column header to sort."));
-    _sampleTable->horizontalHeader()->setStretchLastSection(true);
     _sampleTable->verticalHeader()->hide();
 
     _tabs = new QTabWidget(splitter);
@@ -774,9 +772,12 @@ void OpenDataCatalogWindow::buildUi()
     splitter->setSizes({kSampleTableInitialWidth, kDetailsInitialWidth});
     mainLayout->addWidget(splitter, 1);
 
-    auto* bottomRow = new QHBoxLayout;
     _statusLabel = new QLabel(this);
     _statusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    _statusLabel->setWordWrap(true);
+    mainLayout->addWidget(_statusLabel);
+
+    auto* bottomRow = new QHBoxLayout;
     _refreshSampleButton = new QPushButton(tr("Refresh from Open Data"), this);
     _refreshSampleButton->setToolTip(tr("Re-read the published catalog into this sample's surface store: new and "
                                         "republished surfaces. Locally edited surfaces are preserved."));
@@ -790,7 +791,8 @@ void OpenDataCatalogWindow::buildUi()
         !settings.value(vc3d::settings::project::SHOW_OPEN_DATA_CATALOG_ON_STARTUP,
                         vc3d::settings::project::SHOW_OPEN_DATA_CATALOG_ON_STARTUP_DEFAULT).toBool());
     auto* closeButton = new QPushButton(tr("Close"), this);
-    bottomRow->addWidget(_statusLabel, 1);
+    closeButton->setObjectName("closeCatalog");
+    bottomRow->addStretch(1);
     bottomRow->addWidget(_doNotShowOnNextOpenCheck);
     bottomRow->addWidget(_refreshSampleButton);
     bottomRow->addWidget(_openSampleButton);
@@ -866,6 +868,11 @@ void OpenDataCatalogWindow::buildUi()
 
     clearDetails();
     updateActionButtons();
+
+    const QSize preferredSize(kCatalogDefaultWidth, kCatalogDefaultHeight);
+    const QScreen* targetScreen = parentWidget() ? parentWidget()->screen() : screen();
+    resize(targetScreen ? preferredSize.boundedTo(targetScreen->availableGeometry().size())
+                        : preferredSize);
 }
 
 void OpenDataCatalogWindow::reloadManifest()
