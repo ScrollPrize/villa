@@ -67,6 +67,25 @@ def test_dense_window_logits_matches_sample_field(field_stride: int) -> None:
     torch.testing.assert_close(got_Q, ref_Q, atol=1e-5, rtol=1e-5)
 
 
+def test_raw_zarr_uint16_reads_return_native_byte_order(tmp_path: Path) -> None:
+    from vesuvius.ink_detection.stos.data import RawZarrVolume
+
+    data = np.arange(16**3, dtype=np.uint16).reshape(16, 16, 16)
+    data[1, 3, 5] = 65534
+    stored = data.astype(data.dtype.newbyteorder("S"))
+    chunk = tmp_path / "0" / "0" / "0"
+    chunk.parent.mkdir(parents=True)
+    chunk.write_bytes(stored.tobytes())
+    volume = RawZarrVolume(tmp_path, data.shape, data.shape, stored.dtype)
+
+    raw, _ = _read_aligned_windows(volume, [(1, 3, 5)], side=8, device=torch.device("cpu"))
+    np.testing.assert_array_equal(raw[0].numpy(), data[1:9, 3:11, 5:13])
+    points = np.array([[1, 3, 5], [0, 0, 1], [1, 0, 0]])
+    values = volume.read_voxels(*points.T)
+    assert values.dtype == np.uint16
+    np.testing.assert_array_equal(values, [65534, 1, 256])
+
+
 @pytest.mark.parametrize("origin", [(0, 0, 0), (0, 3, 5)])
 def test_read_uint16_windows_keeps_high_bytes_and_mask_alignment(origin) -> None:
     data = np.zeros((16, 24, 24), dtype=np.uint16)
