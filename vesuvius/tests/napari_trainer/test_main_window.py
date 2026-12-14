@@ -336,6 +336,8 @@ def test_offered_losses_fit_the_default_target_and_keep_its_ignore_label(main_wi
 
 def test_default_config_is_package_data(main_window):
     pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if not pyproject.is_file():
+        pytest.skip("needs vesuvius/pyproject.toml next to the tests (a source checkout)")
     patterns = tomllib.loads(pyproject.read_text())["tool"]["setuptools"]["package-data"]["vesuvius"]
     package_dir = Path(main_window.__file__).resolve().parents[1]
     relative = main_window.DEFAULT_CONFIG_PATH.relative_to(package_dir).as_posix()
