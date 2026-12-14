@@ -473,9 +473,13 @@ def test_a_changed_direct_lr_setting_decides_only_a_resume(simulated_metal, caps
     torch.testing.assert_close(_surface(session.spiral_and_transform, points),
                                direct, **SAME)
 
+    # The in-session load leaves the setting to the checkpoint; a resume
+    # builds its fit from its own configuration, which decides.
+    assert session.config['model_flow_field_direct_lr'] is True
+    resumed = _Fit(_model(off, seed=99), off)
     capsys.readouterr()
-    session.apply_checkpoint(checkpoint, config_decides=True)
-    torch.testing.assert_close(_surface(session.spiral_and_transform, points),
+    resumed.apply_checkpoint(checkpoint, config_decides=True)
+    torch.testing.assert_close(_surface(resumed.spiral_and_transform, points),
                                upsampled, **SAME)
     out = capsys.readouterr().out
     assert out.count('WARNING: checkpoint flow field: model_flow_field_direct_lr is False '
@@ -513,6 +517,98 @@ def test_a_rebuild_after_an_in_session_load_keeps_the_checkpoints_interpolant(
                                  config_decides=True)
         torch.testing.assert_close(
             _surface(rebuilt.spiral_and_transform, points), expected, **SAME)
+
+
+def _loaded_in_place(fit, checkpoint, path='/ckpt/loaded.ckpt'):
+    """``checkpoint`` loaded into ``fit`` as the service's in-session load
+    applies it: the runtime's apply command on a session reporting
+    ``fit.config``. Returns the session."""
+    from test_checkpoint_load import _idle_session
+    session = _idle_session(completed=5)
+    session._context = fit
+    session._applied_config = dict(fit.config)
+    session._pending_checkpoint = (path, checkpoint)
+    command = spiral_runtime.ApplyCheckpointCommand(
+        session_generation=0, epoch=2, path=path)
+    session._run_checkpoint_apply(command)
+    assert command.error is None
+    return session
+
+
+def test_a_checkpoint_written_after_an_in_session_load_records_the_checkpoints_setting(
+        simulated_metal):
+    # A direct_lr=false checkpoint loaded into a resident direct_lr=true fit:
+    # the fit integrates the checkpoint's upsampled field, and a checkpoint
+    # (or autosave) written afterwards records the checkpoint's setting with
+    # it, not the pre-load session's, as the session's applied_config does.
+    off = _config(model_flow_field_direct_lr=False)
+    checkpoint = _Fit(_model(off), off)._checkpoint_payload(7)
+    assert checkpoint['flow_field_interpolant'] == 'upsampled'
+    fit = _Fit(_model(_config(), seed=99), _config())
+
+    session = _loaded_in_place(fit, checkpoint)
+
+    written = fit._checkpoint_payload(8)
+    assert written['flow_field_interpolant'] == 'upsampled'
+    for field in ('cfg', 'resolved_config'):
+        assert written[field]['model_flow_field_direct_lr'] is False
+    assert session._applied_config['model_flow_field_direct_lr'] is False
+    assert checkpoint_io.checkpoint_flow_interpolant(written) == ('upsampled', None)
+
+
+def test_an_autosave_after_an_in_session_load_honours_an_explicit_setting(
+        simulated_metal, tmp_path, capsys):
+    # A rebuild or resume that explicitly asks for direct sampling, the
+    # pre-load session's value, switches a checkpoint fitted upsampled to it
+    # (README: the configuration decides, logged as a warning). It does so for
+    # an autosave written after that checkpoint was loaded in session exactly
+    # as for the checkpoint itself: the autosave must not record the
+    # pre-load session's value and so hide the request.
+    off = _config(model_flow_field_direct_lr=False)
+    fitted = _model(off)
+    points = _points()
+    _, direct = _references(fitted.state_dict(), points)
+    loaded = _Fit(fitted, off)._checkpoint_payload(7)
+    fit = _Fit(_model(_config(), seed=99), _config())
+    _loaded_in_place(fit, loaded)
+    autosave = fit._checkpoint_payload(8)
+
+    for name, payload in (('loaded', loaded), ('autosave', autosave)):
+        path = tmp_path / f'{name}.ckpt'
+        torch.save(payload, path)
+        run = SimpleNamespace(z_begin=0, z_end=Z_SPAN,
+                              config={'model_flow_field_direct_lr': True})
+        config, _, overrides = spiral_runtime.merge_session_config(
+            str(path), run, warn=lambda warning: None)
+        config.update(overrides)
+        rebuilt = _Fit(_model(config, seed=99), config)
+        capsys.readouterr()
+        rebuilt.apply_checkpoint(checkpoint_io.load_checkpoint_cpu(path),
+                                 config_decides=True)
+        out = capsys.readouterr().out
+        assert ('WARNING: checkpoint flow field: model_flow_field_direct_lr is True '
+                'here and was False') in out, name
+        assert rebuilt.spiral_and_transform.flow_interpolant() == 'direct_lr', name
+        torch.testing.assert_close(
+            _surface(rebuilt.spiral_and_transform, points), direct, **SAME)
+
+
+def test_an_in_session_load_of_a_checkpoint_without_the_setting_keeps_the_fits(
+        simulated_metal):
+    # A checkpoint written before model_flow_field_direct_lr existed records
+    # no value to take: the fit keeps its own setting (and integrates the
+    # interpolant inferred for the checkpoint), as before.
+    legacy = _legacy(_model(_config()).state_dict(), _config())
+    del legacy['cfg']['model_flow_field_direct_lr']
+    legacy.update(completed_iterations=7, optimiser=None)
+    fit = _Fit(_model(_config(), seed=99), _config())
+    legacy['optimiser'] = fit.optimiser.state_dict()
+
+    session = _loaded_in_place(fit, legacy)
+
+    assert fit.config['model_flow_field_direct_lr'] is True
+    assert session._applied_config['model_flow_field_direct_lr'] is True
+    assert fit.spiral_and_transform.flow_interpolant() == 'upsampled'
 
 
 def test_every_load_of_a_legacy_cuda_checkpoint_says_it_is_inferred(simulated_metal, capsys):

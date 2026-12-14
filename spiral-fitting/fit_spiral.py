@@ -41,7 +41,8 @@ from ddp_helpers import (
     process_context,
 )
 from config import (CHECKPOINT_MODEL_SHAPE_KEYS, OBJECT_STORE_PCL_KEYS,
-                    Config, FitConfig, SHELL_ATLAS_KEYS)
+                    Config, FitConfig, SHELL_ATLAS_KEYS,
+                    checkpoint_owned_config)
 from checkpoint_migrations import (expand_gap_checkpoint_capacity,
                                    tolerate_checkpoint_config)
 from devices import fit_device
@@ -3129,6 +3130,15 @@ class FitContext:
         # The model state places the checkpoint's surface only under the
         # interpolant it was fitted with.
         self._keep_checkpoint_interpolant(checkpoint, config_decides)
+        if not config_decides:
+            # Loaded into a resident fit, the checkpoint decides these from
+            # now on, so this fit's configuration takes its stored values
+            # (read before tolerate_checkpoint_config fills a key an older
+            # checkpoint predates). A checkpoint written from here then
+            # records a cfg that agrees with its flow_field_interpolant, as
+            # the runtime's applied_config does. A resume (config_decides)
+            # already resolved them from the checkpoint and its overrides.
+            self.config.update(checkpoint_owned_config(checkpoint))
         checkpoint, _ = tolerate_checkpoint_config(checkpoint)
         checkpoint = expand_gap_checkpoint_capacity(
             checkpoint, self.config['model_gap_expander_capacity_windings'])
