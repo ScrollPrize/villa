@@ -317,6 +317,8 @@ Editable attached collections use `AttachedCollectionsSnapshot`: retain the retu
 
 ## Selected export and graphs
 
+For TIFXYZ surfaces, the selected record's `inpaint_support` summary takes priority over the original file's summary in `source`. A `not_scored` result keeps its reason. An explicit JSON null removes the summary from the export, while an absent key retains the imported summary. Export does not recompute scores from the flag raster.
+
 Native geometry export accepts a `StoreReader`, so local and hosted sessions use the same selected metadata, geometry and topology path. Explicit exact references do not require a live current object. Topology-bearing exports select the owning publication snapshot (or the immutable current-only owner's state); they do not invent a cross-store historical timeline. Local destination validation protects every database/container and artifact sidecar in the dependency closure, including aliases and ancestor paths. Hosted exports write in the client's filesystem namespace.
 
 `graphReadViewAt` constructs a graph from complete selected references through the same relationship reader used by local and hosted sessions. History policy is checked on the selected owner, never on the attachment. A current-only owner cannot retain a replaced local endpoint; keeping that relationship must fail or be explicitly revalidated, rather than pretending an archive exists.

@@ -200,6 +200,52 @@ void nativeSurfaceExport(const std::filesystem::path& root)
             reimported.readGeometryArray(importedRead, imported->uuid, "points"),
             "native surface export round-trips exact coordinates");
 }
+
+void inpaintSupportExport(const std::filesystem::path& root)
+{
+    OpenOptions options; options.author = "test"; options.history = HistoryMode::On;
+    auto store = ObjectStore::create(root / "inpaint.vcobj", options);
+    const Json imported{{"status", "scored"}, {"filled_cells", 0}};
+    const Json scored{{"status", "scored"}, {"filled_cells", 1}, {"unsupported_cells", 1}};
+    const Json skipped{{"status", "not_scored"}, {"reason", "growth_scale"}};
+    const vc::geometry::Surface surface{2, 2, {1, 1},
+        {{1, 2, 3}, {2, 2, 3}, {1, 3, 3}, {2, 3, 3}}};
+    std::string uuid;
+    {
+        auto write = store.write();
+        ObjectRecord record;
+        record.kind = "surface";
+        record.meta = Json{{"source", {{"inpaint_support", imported}}}}.dump();
+        uuid = store.upsertObject(write, record);
+        store.putGeometry(write, uuid, vc::geometry::encode(surface));
+        write.commit();
+    }
+    auto save = [&](const Json& summary) {
+        auto write = store.write();
+        store.setMeta(write, uuid, "inpaint_support", summary.dump());
+        write.commit();
+    };
+    auto check = [&](const char* name, const Json& expected, std::optional<ObjectVersion> pin = {}) {
+        const auto output = root / name;
+        const auto selected = exportGeometry(store, uuid, output, pin);
+        std::ifstream file(output / "meta.json");
+        const auto meta = Json::parse(file);
+        if (expected.is_null())
+            require(!meta.contains("inpaint_support"), "explicit clear suppresses the imported summary");
+        else
+            require(meta.at("inpaint_support") == expected, "export uses the selected surface's Inpaint summary");
+        return selected;
+    };
+    const auto initial = check("imported", imported);
+    save(scored);
+    const auto edited = check("scored", scored);
+    save(skipped);
+    check("skipped", skipped);
+    save(nullptr);
+    check("cleared", nullptr);
+    check("historical-scored", scored, edited);
+    check("historical-import", imported, initial);
+}
 #endif
 
 void packedDirectoryBoundary(const std::filesystem::path& root)
@@ -241,6 +287,7 @@ int main() try
     packedDirectoryBoundary(dir.path);
 #ifdef VC_TEST_NATIVE_FORMATS
     nativeSurfaceExport(dir.path);
+    inpaintSupportExport(dir.path);
 #endif
     for (auto history : {HistoryMode::Off, HistoryMode::On}) {
         OpenOptions options; options.author = "test"; options.history = history;
