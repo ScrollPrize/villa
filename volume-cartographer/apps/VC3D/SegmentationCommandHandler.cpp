@@ -597,6 +597,7 @@ void SegmentationCommandHandler::onRenderSegment(const std::string& segmentId)
     params.rotateDegrees = dlg.rotateDegrees();
     params.flipAxis = dlg.flipAxis();
     params.includeTifs = dlg.includeTifs();
+    params.renderVolumeRevision = dlg.renderVolumeRevision();
     CommandLaunchError error;
     if (!startRenderImpl(segmentId, params, /*interactive=*/true, &error, nullptr)) {
         QMessageBox::warning(_parentWidget, tr("Error"), error.message);
@@ -890,6 +891,7 @@ bool SegmentationCommandHandler::startRenderImpl(const std::string& segmentId,
     _cmdRunner->setRenderAdvanced(params.cropX, params.cropY, params.cropWidth, params.cropHeight,
                                   params.rotateDegrees, params.flipAxis);
     _cmdRunner->setIncludeTifs(params.includeTifs);
+    _cmdRunner->setRenderVolumeRevision(params.renderVolumeRevision);
     if (!_cmdRunner->execute(
             CommandLineToolRunner::Tool::RenderTifXYZ,
             interactive ? CommandLineToolRunner::ExecutionOptions{}

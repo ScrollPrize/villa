@@ -42,9 +42,11 @@ public:
     // a surface loaded in stored units, or whose mapping to the voxels is the
     // identity, can be written back. `mapping`, when given, receives the affine
     // this load applied to the stored coordinates (identity without `volume`).
+    // geometryRevision, when requested, comes from the same pinned read as the points.
     std::unique_ptr<QuadSurface> load(const std::string& uuid, bool applyValidity = true,
                                       const std::optional<vc::objects::VolumeVoxels>& volume = std::nullopt,
-                                      vc::objects::VolumeAffine* mapping = nullptr);
+                                      vc::objects::VolumeAffine* mapping = nullptr,
+                                      std::string* geometryRevision = nullptr);
     // A new surface object holding `surface`. Its meta keeps the surface's meta
     // (e.g. area) except tifxyz file keys and status tags (`tags` are the record's); meta.provenance records the tool, its
     // parameters and the source objects. It is bound to `volume` when given,
