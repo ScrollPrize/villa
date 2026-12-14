@@ -424,11 +424,13 @@ the sampling policy definition and the ordered training patches; and the step
 at which the stream started).
 A full-state resume with the same key skips the steps already taken in that
 stream, indices only, so the run continues its batches instead of replaying
-them; for `fixed_scroll_prior_stratified` the order is exactly that of an
-uninterrupted run, on any process count. Any other resume, such as the next
-phase of a recipe chain, a different process count or data, or a checkpoint
-written before this record existed, starts a new stream at its beginning
-while restoring the model, optimizer, scheduler and step.
+them, in exactly the order of an uninterrupted run, on any process count.
+This applies only to `fixed_scroll_prior_stratified`; the other policies
+share their generator with the DataLoader and start a new stream on every
+resume. Any other resume, such as the next phase of a recipe chain, a
+different process count or data, or a checkpoint written before this record
+existed, also starts a new stream at its beginning while restoring the model,
+optimizer, scheduler and step.
 `sampling_observed.json` counts only the batches requested by the loader;
 the draws skipped on resume are reported separately under `fast_forwarded`.
 

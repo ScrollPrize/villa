@@ -216,16 +216,6 @@ def test_two_rank_resume_pads_the_tail_like_an_uninterrupted_run():
             assert _steps(prepared, 4 - completed) == uninterrupted[completed:], (completed, rank)
 
 
-@pytest.mark.parametrize("strategy", ["uniform", "scroll_segment_balanced"])
-def test_resumed_generator_runs_do_not_replay_the_first_batches(tmp_path, strategy):
-    dataset = list(range(8))
-    first, _ = _new_loader(_policy(tmp_path, strategy), dataset)
-    first_run = _steps(first, 6)
-    loader, batch_sampler = _new_loader(_policy(tmp_path, strategy), dataset)
-    batch_sampler.fast_forward(*resume_position(3, len(loader), 1))
-    assert _steps(loader, 6) != first_run
-
-
 def test_audit_reports_skipped_draws_apart_from_loader_requests(tmp_path):
     dataset = list(range(12))
     policy = _policy(tmp_path, FIXED, (3, 3, 6))

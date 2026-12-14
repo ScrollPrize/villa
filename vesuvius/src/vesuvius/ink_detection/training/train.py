@@ -684,7 +684,9 @@ def _run_training(request: TrainingRequest) -> int:
     # was written from; resuming that same stream skips the steps already
     # taken in it (indices only), while a new recipe phase, another process
     # count, other data or an older checkpoint starts a new stream at its
-    # beginning, as before.
+    # beginning, as before. Policies whose sampler shares its generator with
+    # the DataLoader also start a new stream: the loader's worker-seed draws
+    # make skipping land in a different permutation.
     stream_key = sampling_stream_key(
         canonical,
         num_processes=accelerator.num_processes,
@@ -694,7 +696,7 @@ def _run_training(request: TrainingRequest) -> int:
     )
     stream_start_step = start_step
     fast_forward = {"steps_in_stream": 0, "epochs": 0, "batches_into_epoch": 0}
-    if request.checkpoint is not None and start_step > 0:
+    if request.checkpoint is not None and start_step > 0 and policy.generator is None:
         stream_start_step, steps_in_stream = resumed_stream_steps(
             request.checkpoint.get("sampling_stream"), stream_key, start_step
         )
