@@ -1,0 +1,1881 @@
+"""Full-volume tiled Atlas v14 inference with overlapping blending and per-cube tifxyz export.
+
+Produces, in the exact voxel coordinate space of the requested input pyramid level
+(e.g. ``--volume-scale 2`` on a 2.4 um scan = 9.6 um):
+  - ``fields.zarr/band``  : (D, H, W) uint8 probabilities [0..255], 0 outside genuine CT mask (ct == 0)
+  - ``fields.zarr/Q``     : (5, D, H, W) float16 (or int8/float32) traceless symmetric orientation tensor
+                            (Q_zz, Q_yy, Q_zy, Q_zx, Q_yx), full unmasked field inside ct > 0
+  - ``fields.zarr/phase`` : (D, H, W) float32 (or float16) globally Z_2 sign-synced & offset-synced
+                            continuous phase field, full unmasked field inside ct > 0
+  - ``tifxyz/...``        : per-cube structured tifxyz surfaces for every integer wrap phi == k,
+                            extracted via fold-safe multi-branch slice-contour tracking with a
+                            ``band.tif`` confidence channel and ``meta.json`` metadata.
+
+Architecture (bounded-RAM, multi-GPU, crash-resumable):
+  Stage 1 (Multi-GPU, 1 process per GPU):
+    - Discovers nonzero tiles via coarse pyramid level; orders tiles in 3D macro-blocks for locality.
+    - Runs Atlas v14 (EMA weights, bf16, channels_last_3d, optional torch.compile) once per tile.
+    - Streams raised-cosine tapered ``band`` & ``Q`` directly into output Zarr chunks via a
+      bounded-RAM chunk accumulator (spilling only incomplete/shared boundary chunks compressed
+      with vc_reader zstd and merging them at the end of Stage 1).
+    - Saves compact per-tile ``phi_96_refined`` + ``band_96`` + ``fg_96`` (~1 MB zstd/tile;
+      exact trilinear upsample reproduces ``phi_192`` identically with 8x less scratch).
+    - Extracts per-cube ``tifxyz`` surfaces concurrently in a bounded CPU thread pool.
+  Stage 2 (Out-of-core O(N) CPU graph sync):
+    - Computes pairwise neighbor overlap edges via spatial grid lookup (never O(N^2)) with an LRU
+      tile cache, runs Z_2 sign sync + robust Huber offset sync (with optional radial umbilicus
+      branch cut for 360-deg scrolls), and computes one global circular phase alignment offset.
+  Stage 3 (Out-of-core streaming phase blending):
+    - Upsamples ``phi_96_refined`` -> ``phi_192``, applies global sign & offset (respecting branch
+      cut side if enabled), blends with raised-cosine taper into ``fields.zarr/phase``, and masks
+      strictly to input ``ct > 0``.
+
+Example (PHerc Paris 4 2.4 um scan at /4 scale = 9.6 um):
+    python -m vesuvius.neural_tracing.winding_models.atlas_surface.infer_volume \\
+        --volume s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr \\
+        --volume-scale 2 \\
+        --ckpt /path/to/best.pt \\
+        --out /path/to/out_paris4_9p6um \\
+        --gpus 0,1,2 --batch-size 2 --compile
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import multiprocessing as mp
+import os
+import shutil
+import struct
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from vc_reader import tifxyz as vc_tifxyz
+from vc_reader.reader import (
+    MemoryCache,
+    ZarrWriter,
+    compress_bytes,
+    create_group,
+    decompress_bytes,
+    open_zarr,
+)
+from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
+    solve_robust_graph_offsets,
+)
+from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+    AtlasV9Model,
+    align_phase_circular_3d,
+)
+from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+    _raised_cosine_taper_3d,
+    _segment_crosses_radial_branch_cut,
+    _solve_z2_from_edges,
+    _tile_overlap_slices,
+    _weighted_huber_offset,
+    extract_cube_sheet_surfaces,
+)
+from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+
+
+_SPILL_CODEC = {"id": "blosc", "cname": "zstd", "clevel": 1, "shuffle": 1}
+_PHASE_TILE_MAGIC = b"AP97"
+_SPILL_FLD_MAGIC = b"AFL1"
+_Q_CHANNEL_NAMES = ("Q_zz", "Q_yy", "Q_zy", "Q_zx", "Q_yx")
+
+
+@dataclass(frozen=True)
+class TileSpec:
+    idx: int
+    grid_zyx: tuple[int, int, int]
+    origin_zyx: tuple[int, int, int]
+    valid_shape_zyx: tuple[int, int, int]
+
+
+# ---------------------------------------------------------------------------
+# 1) Model Loading & Tile Inference Helper
+# ---------------------------------------------------------------------------
+
+
+def load_atlas_checkpoint(
+    ckpt_path: str | Path,
+    device: torch.device,
+    *,
+    use_ema: bool = True,
+    compile_model: bool = False,
+    vit_attention_mode_override: str | None = None,
+) -> tuple[AtlasV9Model, dict[str, Any]]:
+    """Load any Atlas v9–v14 checkpoint (full or plane_axial_g2/g3) onto `device`."""
+    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    cfg = dict(ck.get("cfg", {}))
+    attn_mode = (
+        str(vit_attention_mode_override)
+        if vit_attention_mode_override is not None
+        else str(cfg.get("vit_attention_mode", "full"))
+    )
+    model = AtlasV9Model(
+        init_backbone="none",
+        direct_phase_192=bool(cfg.get("direct_phase_192", False)),
+        split_phase_supervision=bool(cfg.get("split_phase_supervision", False)),
+        phase_refinement_width=int(cfg.get("phase_refinement_width", 0)),
+        ordered_phase=bool(cfg.get("ordered_phase", False)),
+        flow_phase=bool(cfg.get("flow_phase", False)),
+        normal_displacement=bool(cfg.get("normal_displacement", False)),
+        pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
+        pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)),
+        vit_attention_mode=attn_mode,
+        decoder_96_only=bool(cfg.get("decoder_96_only", False)),
+    ).to(device)
+
+    raw_sd = ck.get("ema_model") if (use_ema and ck.get("ema_model")) else ck.get("model", ck)
+    sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in raw_sd.items()}
+    model.load_state_dict(sd, strict=True)
+    if device.type == "cuda" and bool(cfg.get("channels_last_3d", True)):
+        model.enable_channels_last_3d()
+    model.eval()
+    if compile_model and device.type == "cuda":
+        model = torch.compile(model)
+    meta = {
+        "step": int(ck.get("step", -1)),
+        "vit_attention_mode": attn_mode,
+        "pooled_phasor_grid": int(cfg.get("pooled_phasor_grid", 0)),
+        "side": int(cfg.get("side", 192)),
+    }
+    return model, meta
+
+
+@torch.no_grad()
+def predict_tile_batch(
+    model: torch.nn.Module,
+    ct_u8_batch: np.ndarray,
+    device: torch.device,
+    *,
+    use_bf16: bool = True,
+    q_half_res: bool = False,
+    emit_tifxyz: bool = True,
+) -> dict[str, np.ndarray | None]:
+    """Run Atlas model on `(B, S, S, S)` uint8 CT batch with GPU-side downsampling/quantization.
+
+    Doing 2x fg-weighted Q downsampling, uint8 band conversion, and fp16 phi_192 cast on GPU
+    cuts PCIe D2H traffic by ~5x (from ~200 MB/tile to ~39 MB/tile) and eliminates CPU bottlenecks.
+    """
+    side = int(ct_u8_batch.shape[-1])
+    x_u8 = torch.from_numpy(ct_u8_batch).to(device=device, non_blocking=True)
+    fg = (x_u8 > 0).float()  # (B, S, S, S)
+    x = (x_u8.float() / 255.0).unsqueeze(1)
+    if device.type == "cuda" and hasattr(model, "_channels_last_3d") and getattr(model, "_channels_last_3d", False):
+        x = x.contiguous(memory_format=torch.channels_last_3d)
+
+    amp_enabled = bool(use_bf16 and device.type == "cuda")
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+        out = model(x)
+
+    band_p = out["band"].float().sigmoid()[:, 0]  # (B, S, S, S)
+    Q = out["Q"].float()  # (B, 5, S, S, S)
+    if "base_96" in out and "phasor_delta_96" in out:
+        phi_96_ref = (out["base_96"].float() + out["phasor_delta_96"].float())[:, 0]
+        phi_192 = out["phi_192"].float()[:, 0] if emit_tifxyz else None
+    elif "phi_192" in out:
+        phi_192 = out["phi_192"].float()[:, 0]
+        phi_96_ref = torch.nn.functional.avg_pool3d(phi_192[:, None], 2, 2)[:, 0]
+    else:
+        phi_96_raw = out["phi_96"].float()
+        phi_up = trilinear_upsample_3d(phi_96_raw, (side, side, side))
+        phi_al, c_cube, _ = align_phase_circular_3d(phi_up, band_p[:, None])
+        phi_192 = phi_al[:, 0] if emit_tifxyz else None
+        phi_96_ref = (phi_96_raw - c_cube.view(-1, 1, 1, 1, 1))[:, 0]
+
+    # GPU-side compact projections
+    bp_u8 = (band_p * 255.0).round().clamp(0.0, 255.0).to(torch.uint8)
+    bp_96_u8 = (
+        (torch.nn.functional.avg_pool3d(band_p[:, None], 2, 2)[:, 0] * 255.0)
+        .round()
+        .clamp(0.0, 255.0)
+        .to(torch.uint8)
+    )
+    fg_cnt_96 = torch.nn.functional.avg_pool3d(fg[:, None], 2, 2)  # (B, 1, S/2, S/2, S/2) in [0..1]
+    fg_96 = fg_cnt_96[:, 0] > 0.0
+    if q_half_res:
+        q_out_t = (
+            torch.nn.functional.avg_pool3d(Q * fg[:, None], 2, 2) / fg_cnt_96.clamp_min(1e-6)
+        )
+    else:
+        q_out_t = Q
+
+    return {
+        "band_u8": bp_u8.cpu().numpy(),
+        "band_96_u8": bp_96_u8.cpu().numpy(),
+        "fg_96": fg_96.cpu().numpy(),
+        "Q": q_out_t.cpu().numpy().astype(np.float32, copy=False),
+        "phi_96": phi_96_ref.cpu().numpy().astype(np.float32, copy=False),
+        "phi_192_f16": phi_192.to(torch.float16).cpu().numpy() if (emit_tifxyz and phi_192 is not None) else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2) Tile Grid Construction & Fast Coarse Foreground Discovery
+# ---------------------------------------------------------------------------
+
+
+def _axis_origins(lo: int, hi: int, side: int, stride: int) -> list[int]:
+    if hi <= lo:
+        return []
+    if hi - lo <= side:
+        return [lo]
+    pts = list(range(lo, hi - side + 1, stride))
+    last = hi - side
+    if pts[-1] < last:
+        # Keep identical parity to `lo` when stride is even so half-res 96^3 overlap slices align exactly
+        if stride % 2 == 0 and ((last - lo) % 2 == 1):
+            last = last + 1
+        if last < hi and last > pts[-1]:
+            pts.append(last)
+    return pts
+
+
+def _probe_coarse_foreground_mask(
+    volume_location: str,
+    volume_scale: int,
+    vol_shape: tuple[int, int, int],
+    bbox_zyx: tuple[int, int, int, int, int, int],
+    *,
+    cache_dir: str | None = None,
+    cache_writes: bool = False,
+) -> tuple[np.ndarray, int] | None:
+    """Try opening a coarser Zarr pyramid level to skip 100%-masked empty tiles instantaneously."""
+    z0, y0, x0, z1, y1, x1 = bbox_zyx
+    for extra in (4, 3, 2, 1):
+        coarse_lvl = volume_scale + extra
+        try:
+            cr = open_zarr(
+                volume_location,
+                level=coarse_lvl,
+                cache_dir=cache_dir,
+                cache_writes=cache_writes,
+                threads=4,
+                connections=8,
+            )
+            scale_factor = 1 << extra
+            cd, ch, cw = (int(v) for v in cr.shape[:3])
+            cz0 = max(0, z0 // scale_factor)
+            cy0 = max(0, y0 // scale_factor)
+            cx0 = max(0, x0 // scale_factor)
+            cz1 = min(cd, int(math.ceil(z1 / scale_factor)))
+            cy1 = min(ch, int(math.ceil(y1 / scale_factor)))
+            cx1 = min(cw, int(math.ceil(x1 / scale_factor)))
+            if cz1 <= cz0 or cy1 <= cy0 or cx1 <= cx0:
+                continue
+            # Guard against excessive RAM (> 3 GB uint8)
+            if (cz1 - cz0) * (cy1 - cy0) * (cx1 - cx0) > 3_000_000_000:
+                continue
+            arr = np.asarray(cr[cz0:cz1, cy0:cy1, cx0:cx1])
+            return (arr > 0), scale_factor
+        except Exception:
+            continue
+    return None
+
+
+def build_tile_specs(
+    vol_shape: tuple[int, int, int],
+    bbox_zyx: tuple[int, int, int, int, int, int],
+    *,
+    side: int = 192,
+    stride: int = 154,
+    chunk_size: int = 128,
+    coarse_fg: tuple[np.ndarray, int] | None = None,
+) -> list[TileSpec]:
+    """Enumerate all foreground tiles in 3D macro-block locality order."""
+    z0, y0, x0, z1, y1, x1 = bbox_zyx
+    zs = _axis_origins(z0, z1, side, stride)
+    ys = _axis_origins(y0, y1, side, stride)
+    xs = _axis_origins(x0, x1, side, stride)
+
+    candidates: list[tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = []
+    macro = max(chunk_size * 2, side)
+
+    for iz, oz in enumerate(zs):
+        vd = min(side, vol_shape[0] - oz)
+        for iy, oy in enumerate(ys):
+            vh = min(side, vol_shape[1] - oy)
+            for ix, ox in enumerate(xs):
+                vw = min(side, vol_shape[2] - ox)
+                if coarse_fg is not None:
+                    fg_arr, sf = coarse_fg
+                    cz_lo = max(0, (oz - z0) // sf)
+                    cy_lo = max(0, (oy - y0) // sf)
+                    cx_lo = max(0, (ox - x0) // sf)
+                    cz_hi = min(fg_arr.shape[0], int(math.ceil((oz + vd - z0) / sf)))
+                    cy_hi = min(fg_arr.shape[1], int(math.ceil((oy + vh - y0) / sf)))
+                    cx_hi = min(fg_arr.shape[2], int(math.ceil((ox + vw - x0) / sf)))
+                    if cz_hi > cz_lo and cy_hi > cy_lo and cx_hi > cx_lo:
+                        if not fg_arr[cz_lo:cz_hi, cy_lo:cy_hi, cx_lo:cx_hi].any():
+                            continue
+                candidates.append(((iz, iy, ix), (oz, oy, ox), (vd, vh, vw)))
+
+    # Sort by 3D macro-block (2*chunk_size)^3 for high cache/chunk locality and minimal spill
+    candidates.sort(
+        key=lambda item: (
+            item[1][0] // macro,
+            item[1][1] // macro,
+            item[1][2] // macro,
+            item[0][0],
+            item[0][1],
+            item[0][2],
+        )
+    )
+    return [
+        TileSpec(idx=i, grid_zyx=g, origin_zyx=o, valid_shape_zyx=vs)
+        for i, (g, o, vs) in enumerate(candidates)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 3) Compact Scratch Serialization (Phase Tiles & Chunk Spill Partials)
+# ---------------------------------------------------------------------------
+
+
+def _save_phase_tile(
+    path: Path,
+    phi_96: np.ndarray,
+    band_96: np.ndarray,
+    fg_96: np.ndarray,
+) -> None:
+    """Write compact zstd-compressed 96^3 phase/band/fg tile atomically (15-bit per-tile range -> <5e-4 wrap err)."""
+    p32 = np.ascontiguousarray(phi_96, dtype=np.float32)
+    p_mean = float(p32.mean())
+    p_span = max(float(np.abs(p32 - p_mean).max()), 1e-3)
+    inv_scale = p_span / 32760.0
+    q16 = np.clip(np.rint((p32 - p_mean) / inv_scale), -32760, 32760).astype(np.int16)
+    bu8 = np.ascontiguousarray(band_96, dtype=np.uint8)
+    fu8 = np.ascontiguousarray(fg_96, dtype=np.uint8)
+    d, h, w = (int(v) for v in p32.shape)
+    c_p = compress_bytes(q16, _SPILL_CODEC, itemsize=2)
+    c_b = compress_bytes(bu8, _SPILL_CODEC, itemsize=1)
+    c_f = compress_bytes(fu8, _SPILL_CODEC, itemsize=1)
+    hdr = struct.pack("<4sIIIffQQQ", _PHASE_TILE_MAGIC, d, h, w, p_mean, inv_scale, len(c_p), len(c_b), len(c_f))
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as f:
+        f.write(hdr)
+        f.write(c_p)
+        f.write(c_b)
+        f.write(c_f)
+    os.replace(tmp, path)
+
+
+def _load_phase_tile(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read compact 96^3 `(phi_96 float32, band_96 float32 [0,1], fg_96 bool)`."""
+    with open(path, "rb") as f:
+        hdr = f.read(48)
+        magic, d, h, w, p_mean, inv_scale, lp, lb, lf = struct.unpack("<4sIIIffQQQ", hdr)
+        if magic != _PHASE_TILE_MAGIC:
+            raise RuntimeError(f"Corrupt phase tile header in {path}")
+        cp = f.read(lp)
+        cb = f.read(lb)
+        cf = f.read(lf)
+    n = d * h * w
+    q16 = np.frombuffer(decompress_bytes(cp, _SPILL_CODEC, n * 2), dtype=np.int16).reshape(d, h, w)
+    p32 = (q16.astype(np.float32) * float(inv_scale) + float(p_mean))
+    bu8 = np.frombuffer(decompress_bytes(cb, _SPILL_CODEC, n), dtype=np.uint8).reshape(d, h, w)
+    fu8 = np.frombuffer(decompress_bytes(cf, _SPILL_CODEC, n), dtype=np.uint8).reshape(d, h, w)
+    return p32, (bu8.astype(np.float32) / 255.0), (fu8 > 0)
+
+
+def _save_field_spill(
+    path: Path,
+    num: np.ndarray,
+    w_den: np.ndarray,
+    fg_mask: np.ndarray,
+) -> None:
+    """Write a zstd-compressed partial chunk `(num: (C,D,H,W) or (D,H,W), w_den: (D,H,W), fg: (D,H,W))`."""
+    n32 = np.ascontiguousarray(num, dtype=np.float32)
+    w32 = np.ascontiguousarray(w_den, dtype=np.float32)
+    f8 = np.ascontiguousarray(fg_mask, dtype=np.uint8)
+    if n32.ndim == 4:
+        c, d, h, w = (int(v) for v in n32.shape)
+    else:
+        c = 0
+        d, h, w = (int(v) for v in n32.shape)
+    cn = compress_bytes(n32, _SPILL_CODEC, itemsize=4)
+    cw = compress_bytes(w32, _SPILL_CODEC, itemsize=4)
+    cf = compress_bytes(f8, _SPILL_CODEC, itemsize=1)
+    hdr = struct.pack("<4sIIIIQQQ", _SPILL_FLD_MAGIC, c, d, h, w, len(cn), len(cw), len(cf))
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as f:
+        f.write(hdr)
+        f.write(cn)
+        f.write(cw)
+        f.write(cf)
+    os.replace(tmp, path)
+
+
+def _load_field_spill(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    with open(path, "rb") as f:
+        hdr = f.read(44)
+        magic, c, d, h, w, ln, lw, lf = struct.unpack("<4sIIIIQQQ", hdr)
+        if magic != _SPILL_FLD_MAGIC:
+            raise RuntimeError(f"Corrupt field spill header in {path}")
+        cn = f.read(ln)
+        cw = f.read(lw)
+        cf = f.read(lf)
+    n = d * h * w
+    n_elems = (c * n) if c > 0 else n
+    n_shape = (c, d, h, w) if c > 0 else (d, h, w)
+    n32 = np.frombuffer(decompress_bytes(cn, _SPILL_CODEC, n_elems * 4), dtype=np.float32).reshape(n_shape).copy()
+    w32 = np.frombuffer(decompress_bytes(cw, _SPILL_CODEC, n * 4), dtype=np.float32).reshape(d, h, w).copy()
+    f8 = np.frombuffer(decompress_bytes(cf, _SPILL_CODEC, n), dtype=np.uint8).reshape(d, h, w) > 0
+    return n32, w32, f8
+
+
+# ---------------------------------------------------------------------------
+# 4) Bounded-RAM Chunk Accumulators (Band+Q and Phase)
+# ---------------------------------------------------------------------------
+
+
+def _chunks_touched_by_tile(
+    origin_zyx: tuple[int, int, int],
+    valid_shape_zyx: tuple[int, int, int],
+    chunk_size: int,
+) -> list[tuple[int, int, int]]:
+    ranges = [
+        range(origin_zyx[a] // chunk_size, (origin_zyx[a] + valid_shape_zyx[a] - 1) // chunk_size + 1)
+        for a in range(3)
+    ]
+    return [(cz, cy, cx) for cz in ranges[0] for cy in ranges[1] for cx in ranges[2]]
+
+
+def _chunk_bounds(
+    ckey: tuple[int, int, int],
+    vol_shape: tuple[int, int, int],
+    chunk_size: int,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    lo = tuple(ckey[a] * chunk_size for a in range(3))
+    hi = tuple(min(vol_shape[a], lo[a] + chunk_size) for a in range(3))
+    return lo, hi
+
+
+def _encode_q_chunk(q_f32: np.ndarray, q_dtype: str) -> np.ndarray:
+    if q_dtype == "float16":
+        return q_f32.astype(np.float16)
+    if q_dtype == "int8":
+        return np.clip(np.rint(np.clip(q_f32, -1.0, 1.0) * 127.0), -127, 127).astype(np.int8)
+    return q_f32.astype(np.float32)
+
+
+def _finalize_and_write_band_chunk(
+    ckey: tuple[int, int, int],
+    out_shape: tuple[int, int, int],
+    chunk_size: int,
+    band_num: np.ndarray,
+    w_den: np.ndarray,
+    fg_mask: np.ndarray,
+    z_band: ZarrWriter,
+) -> None:
+    valid = fg_mask & (w_den > 0.0)
+    if not valid.any():
+        return
+    lo, hi = _chunk_bounds(ckey, out_shape, chunk_size)
+    sl3 = tuple(slice(lo[a], hi[a]) for a in range(3))
+    band_u8 = np.zeros(band_num.shape, dtype=np.uint8)
+    band_u8[valid] = np.clip(np.rint(band_num[valid] / w_den[valid]), 0.0, 255.0).astype(np.uint8)
+    z_band[sl3] = band_u8
+
+
+def _finalize_and_write_q_chunk(
+    ckey: tuple[int, int, int],
+    out_shape: tuple[int, int, int],
+    chunk_size: int,
+    q_num: np.ndarray,
+    w_den: np.ndarray,
+    fg_mask: np.ndarray,
+    z_q: ZarrWriter,
+    q_dtype: str,
+) -> None:
+    valid = fg_mask & (w_den > 0.0)
+    if not valid.any():
+        return
+    lo, hi = _chunk_bounds(ckey, out_shape, chunk_size)
+    sl3 = tuple(slice(lo[a], hi[a]) for a in range(3))
+    q_f32 = np.zeros_like(q_num, dtype=np.float32)
+    q_f32[:, valid] = q_num[:, valid] / w_den[None, valid]
+    z_q[(slice(None), *sl3)] = _encode_q_chunk(q_f32, q_dtype)
+
+
+class BoundedFieldAccumulator:
+    """Bounded-RAM chunk accumulator for scalar `(D,H,W)` or vector `(C,D,H,W)` fields with zstd spilling."""
+
+    def __init__(
+        self,
+        *,
+        out_shape: tuple[int, int, int],
+        chunk_size: int,
+        channels: int,
+        remaining_local: dict[tuple[int, int, int], int],
+        shared_chunks: set[tuple[int, int, int]],
+        finalize_fn: Callable[[tuple[int, int, int], np.ndarray, np.ndarray, np.ndarray], None],
+        spill_dir: Path,
+        spill_ext: str,
+        worker_id: int,
+        max_ram_chunks: int = 48,
+    ):
+        self.out_shape = out_shape
+        self.chunk_size = int(chunk_size)
+        self.channels = int(channels)  # 0 for scalar (D,H,W), >0 for (C,D,H,W)
+        self.remaining_local = dict(remaining_local)
+        self.shared_chunks = set(shared_chunks)
+        self.finalize_fn = finalize_fn
+        self.spill_dir = spill_dir
+        self.spill_ext = str(spill_ext)
+        self.worker_id = int(worker_id)
+        self.max_ram_chunks = max(1, int(max_ram_chunks))
+        self._active: OrderedDict[tuple[int, int, int], list[np.ndarray]] = OrderedDict()
+        self._spilled_once: set[tuple[int, int, int]] = set()
+        self._spill_seq = 0
+        self.n_direct_writes = 0
+        self.n_spills = 0
+
+    def _spill_chunk(self, ckey: tuple[int, int, int], bufs: list[np.ndarray]) -> None:
+        self._spill_seq += 1
+        cz, cy, cx = ckey
+        out_p = self.spill_dir / f"c_{cz:04d}_{cy:04d}_{cx:04d}.w{self.worker_id}_{self._spill_seq:06d}.{self.spill_ext}"
+        _save_field_spill(out_p, bufs[0], bufs[1], bufs[2])
+        self._spilled_once.add(ckey)
+        self.n_spills += 1
+
+    def _finish_if_ready(self, ckey: tuple[int, int, int]) -> None:
+        rem = self.remaining_local.get(ckey, 1) - 1
+        self.remaining_local[ckey] = rem
+        if rem <= 0 and ckey in self._active:
+            bufs_done = self._active.pop(ckey)
+            if (ckey not in self.shared_chunks) and (ckey not in self._spilled_once):
+                self.finalize_fn(ckey, bufs_done[0], bufs_done[1], bufs_done[2])
+                self.n_direct_writes += 1
+            else:
+                self._spill_chunk(ckey, bufs_done)
+
+    def skip_tile(self, origin_zyx: tuple[int, int, int], valid_shape_zyx: tuple[int, int, int]) -> None:
+        for ckey in _chunks_touched_by_tile(origin_zyx, valid_shape_zyx, self.chunk_size):
+            self._finish_if_ready(ckey)
+
+    def add_tile(
+        self,
+        origin_zyx: tuple[int, int, int],
+        valid_shape_zyx: tuple[int, int, int],
+        values: np.ndarray,
+        fg_mask: np.ndarray,
+        taper: np.ndarray,
+    ) -> None:
+        vd, vh, vw = valid_shape_zyx
+        fg_v = fg_mask[:vd, :vh, :vw]
+        w_v = taper[:vd, :vh, :vw] * fg_v.astype(np.float32)
+        val_v = values[:, :vd, :vh, :vw] if self.channels > 0 else values[:vd, :vh, :vw]
+
+        for ckey in _chunks_touched_by_tile(origin_zyx, valid_shape_zyx, self.chunk_size):
+            lo, hi = _chunk_bounds(ckey, self.out_shape, self.chunk_size)
+            cshape = tuple(hi[a] - lo[a] for a in range(3))
+            ov_lo = [max(origin_zyx[a], lo[a]) for a in range(3)]
+            ov_hi = [min(origin_zyx[a] + valid_shape_zyx[a], hi[a]) for a in range(3)]
+            if any(ov_hi[a] <= ov_lo[a] for a in range(3)):
+                self._finish_if_ready(ckey)
+                continue
+
+            if ckey not in self._active:
+                while len(self._active) >= self.max_ram_chunks:
+                    ev_key, ev_bufs = self._active.popitem(last=False)
+                    self._spill_chunk(ev_key, ev_bufs)
+                nshape = (self.channels, *cshape) if self.channels > 0 else cshape
+                self._active[ckey] = [
+                    np.zeros(nshape, dtype=np.float32),
+                    np.zeros(cshape, dtype=np.float32),
+                    np.zeros(cshape, dtype=bool),
+                ]
+            else:
+                self._active.move_to_end(ckey)
+
+            bufs = self._active[ckey]
+            t_sl = tuple(slice(ov_lo[a] - origin_zyx[a], ov_hi[a] - origin_zyx[a]) for a in range(3))
+            c_sl = tuple(slice(ov_lo[a] - lo[a], ov_hi[a] - lo[a]) for a in range(3))
+
+            wt = w_v[t_sl]
+            if self.channels > 0:
+                bufs[0][(slice(None), *c_sl)] += wt[None] * val_v[(slice(None), *t_sl)]
+            else:
+                bufs[0][c_sl] += wt * val_v[t_sl]
+            bufs[1][c_sl] += wt
+            bufs[2][c_sl] |= fg_v[t_sl]
+            self._finish_if_ready(ckey)
+
+    def flush_remaining(self) -> None:
+        while self._active:
+            ev_key, ev_bufs = self._active.popitem(last=False)
+            self._spill_chunk(ev_key, ev_bufs)
+
+
+def _merge_spilled_field_chunks(
+    spill_dir: Path,
+    spill_ext: str,
+    finalize_chunk_fn: Callable[[tuple[int, int, int], np.ndarray, np.ndarray, np.ndarray], None],
+    merge_workers: int,
+) -> int:
+    groups: dict[tuple[int, int, int], list[Path]] = {}
+    for p in sorted(spill_dir.glob(f"c_*.{spill_ext}")):
+        stem = p.name.split(".")[0]
+        parts = stem.split("_")
+        ckey = (int(parts[1]), int(parts[2]), int(parts[3]))
+        groups.setdefault(ckey, []).append(p)
+    if not groups:
+        return 0
+
+    def _run_one(item: tuple[tuple[int, int, int], list[Path]]) -> int:
+        ckey, plist = item
+        n_acc, w_acc, f_acc = _load_field_spill(plist[0])
+        for pp in plist[1:]:
+            ni, wi, fi = _load_field_spill(pp)
+            n_acc += ni
+            w_acc += wi
+            f_acc |= fi
+        finalize_chunk_fn(ckey, n_acc, w_acc, f_acc)
+        for pp in plist:
+            try:
+                pp.unlink()
+            except OSError:
+                pass
+        return 1
+
+    items = sorted(groups.items())
+    if merge_workers <= 1 or len(items) <= 2:
+        return sum(_run_one(it) for it in items)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=merge_workers) as ex:
+        return sum(ex.map(_run_one, items))
+
+
+# ---------------------------------------------------------------------------
+# 5) Stage 1 Worker (Multi-GPU Inference + Band/Q Accum + Phase Cache + tifxyz)
+# ---------------------------------------------------------------------------
+
+
+def _write_cube_tifxyz(
+    phi_192: np.ndarray,
+    band_p: np.ndarray,
+    fg_mask: np.ndarray,
+    origin_zyx: tuple[int, int, int],
+    valid_shape_zyx: tuple[int, int, int],
+    tifxyz_root: str | Path,
+    *,
+    grid_step: int,
+    min_band_mean: float,
+    pixel_um: float | None,
+    tile_idx: int,
+) -> int:
+    vd, vh, vw = valid_shape_zyx
+    phi_f32 = np.asarray(phi_192[:vd, :vh, :vw], dtype=np.float32)
+    bp_raw = band_p[:vd, :vh, :vw]
+    bp_f32 = (bp_raw.astype(np.float32) / 255.0) if bp_raw.dtype == np.uint8 else np.asarray(bp_raw, dtype=np.float32)
+    surfs = extract_cube_sheet_surfaces(
+        phi_f32,
+        band_p_np=bp_f32,
+        fg_mask_np=fg_mask[:vd, :vh, :vw],
+        origin_zyx=origin_zyx,
+        grid_step=grid_step,
+        min_band_mean=min_band_mean,
+    )
+    if not surfs:
+        return 0
+    z0, y0, x0 = origin_zyx
+    cube_dir = Path(tifxyz_root) / f"z{z0:06d}" / f"y{y0:06d}_x{x0:06d}"
+    cube_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for s in surfs:
+        k = int(s["k"])
+        br = int(s["branch"])
+        sname = f"k{k:+04d}_b{br:02d}"
+        sdir = cube_dir / sname
+        surf = vc_tifxyz.Surface(
+            s["xyz"],
+            mask=s["mask"],
+            scale=list(s["scale"]),
+            extra={
+                "tile_idx": int(tile_idx),
+                "origin_zyx": [int(z0), int(y0), int(x0)],
+                "local_k": k,
+                "branch": br,
+                "slice_axis": int(s["slice_axis"]),
+                "band_mean": round(float(s["band_mean"]), 4),
+                "n_valid": int(s["n_valid"]),
+            },
+        )
+        channels = {"band": s["band_u8"]} if s["band_u8"] is not None else None
+        vc_tifxyz.write(
+            str(sdir),
+            surf,
+            overwrite=True,
+            pixel_um=pixel_um,
+            channels=channels,
+        )
+        written += 1
+    return written
+
+
+def _half_tile_geom(spec: TileSpec) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    o = tuple(spec.origin_zyx[a] // 2 for a in range(3))
+    vs = tuple((spec.valid_shape_zyx[a] + 1) // 2 for a in range(3))
+    return o, vs
+
+
+def _downsample_q_2x_fg(q_f32: np.ndarray, fg_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Foreground-weighted 2x2x2 downsample of `(5, S, S, S)` Q so outer mask zeros never dilute silhouette Q."""
+    s = int(fg_mask.shape[0])
+    s2 = s // 2
+    fg_f = fg_mask.astype(np.float32)
+    fg_cnt = fg_f.reshape(s2, 2, s2, 2, s2, 2).sum(axis=(1, 3, 5))
+    fg_half = fg_cnt > 0.0
+    q_sum = (q_f32 * fg_f[None]).reshape(5, s2, 2, s2, 2, s2, 2).sum(axis=(2, 4, 6))
+    q_half = q_sum / np.maximum(fg_cnt[None], 1.0)
+    return q_half.astype(np.float32, copy=False), fg_half
+
+
+def _stage1_worker(
+    worker_id: int,
+    gpu_id: int | None,
+    shard_specs: list[TileSpec],
+    shared_band_chunks: set[tuple[int, int, int]],
+    shared_q_chunks: set[tuple[int, int, int]],
+    cfg: dict[str, Any],
+    model_override: torch.nn.Module | None = None,
+) -> dict[str, Any]:
+    """Run Stage 1 inference on one GPU (or CPU if `gpu_id is None`)."""
+    t0 = time.time()
+    if gpu_id is not None:
+        device = torch.device(f"cuda:{int(gpu_id)}")
+        torch.cuda.set_device(device)
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    else:
+        device = torch.device("cpu")
+
+    side = int(cfg["side"])
+    s2 = side // 2
+    overlap = int(cfg["overlap"])
+    chunk_size = int(cfg["chunk_size"])
+    vol_shape = tuple(int(v) for v in cfg["vol_shape"])
+    q_half_res = bool(cfg["q_phase_half_res"])
+    q_shape = tuple(int(v) for v in cfg["q_shape"])
+    batch_size = max(1, int(cfg["batch_size"]))
+
+    mem_cache = MemoryCache(int(cfg["reader_cache_mb"]) << 20)
+    reader = open_zarr(
+        cfg["volume"],
+        level=int(cfg["volume_scale"]),
+        cache_dir=cfg["cache_dir"],
+        cache_writes=bool(cfg["cache_writes"]),
+        memory_cache=mem_cache,
+        threads=int(cfg["reader_threads"]),
+        connections=int(cfg["reader_connections"]),
+    )
+    voxel_um = cfg.get("voxel_size_um")
+
+    if model_override is not None:
+        model = model_override.to(device).eval()
+    else:
+        model, _ = load_atlas_checkpoint(
+            cfg["ckpt"],
+            device,
+            use_ema=not bool(cfg["use_raw_model"]),
+            compile_model=bool(cfg["compile_model"]),
+            vit_attention_mode_override=cfg.get("vit_attention_mode"),
+        )
+
+    z_band = ZarrWriter.open(cfg["band_zarr"], skip_empty=True)
+    z_q = ZarrWriter.open(cfg["q_zarr"], skip_empty=True)
+    phase_tile_dir = Path(cfg["phase_tile_dir"])
+    spill_dir = Path(cfg["bq_spill_dir"])
+    tifxyz_root = Path(cfg["tifxyz_dir"])
+    emit_tifxyz = bool(cfg["emit_tifxyz"])
+    q_dtype = str(cfg["q_dtype"])
+
+    rem_band: dict[tuple[int, int, int], int] = {}
+    rem_q: dict[tuple[int, int, int], int] = {}
+    for sp in shard_specs:
+        for ck in _chunks_touched_by_tile(sp.origin_zyx, sp.valid_shape_zyx, chunk_size):
+            rem_band[ck] = rem_band.get(ck, 0) + 1
+        qo, qvs = _half_tile_geom(sp) if q_half_res else (sp.origin_zyx, sp.valid_shape_zyx)
+        for ck in _chunks_touched_by_tile(qo, qvs, chunk_size):
+            rem_q[ck] = rem_q.get(ck, 0) + 1
+
+    io_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    io_futures: list[concurrent.futures.Future] = []
+    max_pending_io = 32
+
+    def _drain_io(limit: int = 0) -> None:
+        while len(io_futures) > limit:
+            io_futures.pop(0).result()
+
+    def _submit_io(fn, *args) -> None:
+        _drain_io(max_pending_io - 1)
+        io_futures.append(io_pool.submit(fn, *args))
+
+    band_acc = BoundedFieldAccumulator(
+        out_shape=vol_shape,
+        chunk_size=chunk_size,
+        channels=0,
+        remaining_local=rem_band,
+        shared_chunks=shared_band_chunks,
+        finalize_fn=lambda ck, n, w, f: _submit_io(
+            _finalize_and_write_band_chunk, ck, vol_shape, chunk_size, n, w, f, z_band
+        ),
+        spill_dir=spill_dir,
+        spill_ext="bnd",
+        worker_id=worker_id,
+        max_ram_chunks=int(cfg["max_ram_chunks"]),
+    )
+    q_acc = BoundedFieldAccumulator(
+        out_shape=q_shape,
+        chunk_size=chunk_size,
+        channels=5,
+        remaining_local=rem_q,
+        shared_chunks=shared_q_chunks,
+        finalize_fn=lambda ck, n, w, f: _submit_io(
+            _finalize_and_write_q_chunk, ck, q_shape, chunk_size, n, w, f, z_q, q_dtype
+        ),
+        spill_dir=spill_dir,
+        spill_ext="q5",
+        worker_id=worker_id,
+        max_ram_chunks=int(cfg["max_ram_chunks"]),
+    )
+
+    taper_192 = _raised_cosine_taper_3d((side, side, side), margin=max(1, overlap)) + 1e-4
+    taper_96 = _raised_cosine_taper_3d((s2, s2, s2), margin=max(1, overlap // 2)) + 1e-4
+
+    if emit_tifxyz:
+        n_tw = max(1, int(cfg["tifxyz_workers"]))
+        if gpu_id is not None and n_tw >= 1:
+            tif_pool = concurrent.futures.ProcessPoolExecutor(
+                max_workers=n_tw, mp_context=mp.get_context("spawn")
+            )
+        else:
+            tif_pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_tw)
+    else:
+        tif_pool = None
+    tif_futures: list[concurrent.futures.Future] = []
+    max_pending_tif = max(6, int(cfg["tifxyz_workers"]) * 3)
+
+    n_inferred = 0
+    n_empty_skipped = 0
+    n_surfaces = 0
+    t_steady: float | None = None
+    steady_base_tiles = 0
+
+    def _drain_tif(limit: int = 0) -> None:
+        nonlocal n_surfaces
+        while len(tif_futures) > limit:
+            n_surfaces += int(tif_futures.pop(0).result())
+
+    # Async C++ Zarr/S3 tile reader overlapping I/O with GPU inference
+    def _read_one_tile(sp: TileSpec) -> tuple[TileSpec, np.ndarray | None]:
+        oz, oy, ox = sp.origin_zyx
+        vd, vh, vw = sp.valid_shape_zyx
+        raw_in = np.asarray(reader[oz : oz + vd, oy : oy + vh, ox : ox + vw])
+        if raw_in.dtype == np.uint16:
+            raw = (raw_in >> 8).astype(np.uint8)
+        else:
+            raw = raw_in.astype(np.uint8, copy=False)
+        if not (raw > 0).any():
+            return sp, None
+        if (vd, vh, vw) != (side, side, side):
+            ct_pad = np.zeros((side, side, side), dtype=np.uint8)
+            ct_pad[:vd, :vh, :vw] = raw
+            return sp, ct_pad
+        return sp, raw
+
+    read_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, batch_size))
+    prefetch_q: list[concurrent.futures.Future] = []
+    prefetch_ahead = max(batch_size * 3, 12)
+    next_submit = 0
+    total = len(shard_specs)
+
+    def _refill_prefetch() -> None:
+        nonlocal next_submit
+        while next_submit < total and len(prefetch_q) < prefetch_ahead:
+            prefetch_q.append(read_pool.submit(_read_one_tile, shard_specs[next_submit]))
+            next_submit += 1
+
+    _refill_prefetch()
+    while prefetch_q:
+        batch_specs: list[TileSpec] = []
+        batch_ct: list[np.ndarray] = []
+        batch_fg: list[np.ndarray] = []
+
+        while prefetch_q and len(batch_specs) < batch_size:
+            sp, ct_pad = prefetch_q.pop(0).result()
+            _refill_prefetch()
+            if ct_pad is None:
+                band_acc.skip_tile(sp.origin_zyx, sp.valid_shape_zyx)
+                qo, qvs = _half_tile_geom(sp) if q_half_res else (sp.origin_zyx, sp.valid_shape_zyx)
+                q_acc.skip_tile(qo, qvs)
+                n_empty_skipped += 1
+                continue
+            batch_specs.append(sp)
+            batch_ct.append(ct_pad)
+            batch_fg.append(ct_pad > 0)
+
+        if not batch_specs:
+            continue
+
+        ct_stack = np.stack(batch_ct, axis=0)
+        preds = predict_tile_batch(
+            model,
+            ct_stack,
+            device,
+            use_bf16=not bool(cfg["fp32"]),
+            q_half_res=q_half_res,
+            emit_tifxyz=emit_tifxyz,
+        )
+        band_u8_b = preds["band_u8"]
+        band_96_u8_b = preds["band_96_u8"]
+        fg_96_b = preds["fg_96"]
+        q_b = preds["Q"]
+        phi96_b = preds["phi_96"]
+        phi192_f16_b = preds["phi_192_f16"]
+        if t_steady is None:
+            # Start steady-state throughput timer right after the first (compile-warmup) batch
+            t_steady = time.time()
+            steady_base_tiles = len(batch_specs)
+
+        for bi, sp in enumerate(batch_specs):
+            bp_u8_i = band_u8_b[bi]
+            bp_96_u8_i = band_96_u8_b[bi]
+            fg_96_i = fg_96_b[bi]
+            q_i = q_b[bi]
+            p96_i = phi96_b[bi]
+            fg_i = batch_fg[bi]
+
+            # 1) Accumulate tapered band (uint8 in [0..255], full res) & Q (half or full res, unmasked inside ct > 0)
+            band_acc.add_tile(sp.origin_zyx, sp.valid_shape_zyx, bp_u8_i, fg_i, taper_192)
+            if q_half_res:
+                qo, qvs = _half_tile_geom(sp)
+                q_acc.add_tile(qo, qvs, q_i, fg_96_i, taper_96)
+            else:
+                q_acc.add_tile(sp.origin_zyx, sp.valid_shape_zyx, q_i, fg_i, taper_192)
+
+            # 2) Save compact 96^3 phase tile asynchronously in C++ zstd I/O pool
+            _submit_io(
+                _save_phase_tile,
+                phase_tile_dir / f"t{sp.idx:07d}.bin",
+                p96_i,
+                bp_96_u8_i,
+                fg_96_i,
+            )
+
+            # 3) Extract per-cube tifxyz asynchronously in GIL-free worker processes (compact fp16+u8 IPC)
+            if tif_pool is not None and phi192_f16_b is not None:
+                _drain_tif(max_pending_tif - 1)
+                tif_futures.append(
+                    tif_pool.submit(
+                        _write_cube_tifxyz,
+                        phi192_f16_b[bi],
+                        bp_u8_i,
+                        fg_i,
+                        sp.origin_zyx,
+                        sp.valid_shape_zyx,
+                        str(tifxyz_root),
+                        grid_step=int(cfg["tifxyz_step"]),
+                        min_band_mean=float(cfg["tifxyz_min_band"]),
+                        pixel_um=voxel_um,
+                        tile_idx=sp.idx,
+                    )
+                )
+
+            n_inferred += 1
+            if n_inferred % max(1, int(cfg["log_every"])) == 0:
+                dt_st = max(time.time() - (t_steady or t0), 1e-6)
+                rate = max(n_inferred - steady_base_tiles, 1) / dt_st
+                print(
+                    f"[Stage1 w{worker_id}] {n_inferred}/{total - n_empty_skipped} tiles "
+                    f"({rate:.2f} tiles/s steady | band_direct={band_acc.n_direct_writes} "
+                    f"q_direct={q_acc.n_direct_writes} spills={band_acc.n_spills + q_acc.n_spills})",
+                    flush=True,
+                )
+
+    read_pool.shutdown(wait=True)
+    band_acc.flush_remaining()
+    q_acc.flush_remaining()
+    _drain_io(0)
+    io_pool.shutdown(wait=True)
+    if tif_pool is not None:
+        _drain_tif(0)
+        tif_pool.shutdown(wait=True)
+
+    return {
+        "worker_id": worker_id,
+        "inferred": n_inferred,
+        "empty_skipped": n_empty_skipped,
+        "surfaces": n_surfaces,
+        "band_direct_chunks": band_acc.n_direct_writes,
+        "q_direct_chunks": q_acc.n_direct_writes,
+        "spills": band_acc.n_spills + q_acc.n_spills,
+        "elapsed_s": time.time() - t0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6) Stage 2: Out-of-Core O(N) Global Phase Sync (Z_2 Signs + Offset Sync)
+# ---------------------------------------------------------------------------
+
+
+def _neighbor_tile_pairs(specs: list[TileSpec], active_ids: set[int]) -> list[tuple[int, int]]:
+    """Return all unique overlapping neighbor pairs `(i, j)` (`i < j`) in O(N) via 3D grid hash."""
+    by_grid: dict[tuple[int, int, int], int] = {
+        sp.grid_zyx: sp.idx for sp in specs if sp.idx in active_ids
+    }
+    pairs: list[tuple[int, int]] = []
+    for sp in specs:
+        if sp.idx not in active_ids:
+            continue
+        gz, gy, gx = sp.grid_zyx
+        for dz in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dz == 0 and dy == 0 and dx == 0:
+                        continue
+                    nb = by_grid.get((gz + dz, gy + dy, gx + dx))
+                    if nb is not None and nb > sp.idx:
+                        pairs.append((sp.idx, nb))
+    return pairs
+
+
+def run_stage2_phase_sync(
+    specs: list[TileSpec],
+    phase_tile_dir: Path,
+    *,
+    side: int = 192,
+    overlap: int = 38,
+    band_thresh_z2: float = 0.35,
+    align_band_thresh: float = 0.50,
+    min_cosine_conf: float = 0.25,
+    umbilicus_yx: tuple[float, float] | None = None,
+    branch_cut_angle_rad: float = 0.0,
+    iterations: int = 6,
+    huber: float = 0.25,
+    lru_cap: int = 128,
+) -> dict[str, Any]:
+    """Out-of-core O(N) global Z_2 sign-sync + continuous Huber offset-sync + global circular align."""
+    t0 = time.time()
+    s2 = side // 2
+    taper_margin_96 = max(2, overlap // 2)
+    taper_96 = _raised_cosine_taper_3d((s2, s2, s2), margin=taper_margin_96)
+
+    # Identify active (non-empty) tiles present on disk
+    active_specs = [sp for sp in specs if (phase_tile_dir / f"t{sp.idx:07d}.bin").is_file()]
+    n_act = len(active_specs)
+    if n_act == 0:
+        return {
+            "active_tile_ids": [],
+            "signs": {},
+            "offsets": {},
+            "c_global": 0.0,
+            "circ_R": 0.0,
+            "z2_stats": {"edges": 0, "frustrated": 0, "frustrated_frac": 0.0},
+            "offset_stats": {"edges": 0},
+        }
+
+    id_to_local = {sp.idx: loc for loc, sp in enumerate(active_specs)}
+    active_ids = set(id_to_local.keys())
+    pairs_global = _neighbor_tile_pairs(specs, active_ids)
+
+    lru: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+
+    def _get_tile(tid: int, need_grad: bool = False):
+        entry = lru.get(tid)
+        if entry is not None:
+            lru.move_to_end(tid)
+            phi96, bp96, fg96, grad = entry
+            if need_grad and grad is None:
+                gz, gy, gx = np.gradient(phi96)
+                grad = np.stack((gz, gy, gx), axis=0)
+                lru[tid] = (phi96, bp96, fg96, grad)
+            return lru[tid]
+        phi96, bp96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
+        grad = None
+        if need_grad:
+            gz, gy, gx = np.gradient(phi96)
+            grad = np.stack((gz, gy, gx), axis=0)
+        if len(lru) >= lru_cap:
+            lru.popitem(last=False)
+        lru[tid] = (phi96, bp96, fg96, grad)
+        return lru[tid]
+
+    spec_by_id = {sp.idx: sp for sp in active_specs}
+    # Compute half-res origins relative to min origin so any odd bbox start still aligns cleanly
+    min_orig = tuple(min(sp.origin_zyx[a] for sp in active_specs) for a in range(3))
+    orig96 = {sp.idx: tuple((sp.origin_zyx[a] - min_orig[a]) // 2 for a in range(3)) for sp in active_specs}
+
+    # Pass 2A: Z_2 gradient-dot sign edges
+    z2_edges: list[tuple[int, int, int, float]] = []
+    for ti, tj in pairs_global:
+        ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2))
+        if ov is None:
+            continue
+        sl_i, sl_j = ov
+        _, bi, fgi, gi = _get_tile(ti, need_grad=True)
+        _, bj, fgj, gj = _get_tile(tj, need_grad=True)
+        w = ((bi[sl_i] > band_thresh_z2) & (bj[sl_j] > band_thresh_z2) & fgi[sl_i] & fgj[sl_j]).astype(np.float32)
+        w *= taper_96[sl_i] * taper_96[sl_j]
+        if float(w.sum()) < 4.0:
+            # Fallback to foreground-only overlap if band is sparse
+            w = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * taper_96[sl_i] * taper_96[sl_j]
+            if float(w.sum()) < 4.0:
+                continue
+        gi_o = gi[(slice(None), *sl_i)]
+        gj_o = gj[(slice(None), *sl_j)]
+        dot = (gi_o * gj_o).sum(axis=0)
+        norm_prod = np.sqrt((gi_o * gi_o).sum(axis=0) * (gj_o * gj_o).sum(axis=0)) + 1e-8
+        signed_sum = float((w * dot).sum())
+        denom = float((w * norm_prod).sum())
+        conf = abs(signed_sum) / max(denom, 1e-8)
+        if conf >= min_cosine_conf:
+            s_ij = 1 if signed_sum >= 0.0 else -1
+            z2_edges.append((id_to_local[ti], id_to_local[tj], s_ij, abs(signed_sum)))
+
+    signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges)
+
+    # Pass 2B: Continuous Huber offset edges on sign-aligned phi_96
+    centers_yx = {
+        sp.idx: (float(sp.origin_zyx[1]) + 0.5 * float(side), float(sp.origin_zyx[2]) + 0.5 * float(side))
+        for sp in active_specs
+    }
+    edge_u, edge_v, edge_delta, edge_w = [], [], [], []
+    n_cut_omitted = 0
+    for ti, tj in pairs_global:
+        if umbilicus_yx is not None and _segment_crosses_radial_branch_cut(
+            centers_yx[ti], centers_yx[tj], umbilicus_yx, branch_cut_angle_rad
+        ):
+            n_cut_omitted += 1
+            continue
+        ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2))
+        if ov is None:
+            continue
+        sl_i, sl_j = ov
+        pi96, _, fgi, _ = _get_tile(ti, need_grad=False)
+        pj96, _, fgj, _ = _get_tile(tj, need_grad=False)
+        w = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * taper_96[sl_i] * taper_96[sl_j]
+        w_sum = float(w.sum())
+        if w_sum < 4.0:
+            continue
+        li, lj = id_to_local[ti], id_to_local[tj]
+        pi = float(signs_arr[li]) * pi96[sl_i].astype(np.float64)
+        pj = float(signs_arr[lj]) * pj96[sl_j].astype(np.float64)
+        c_ij = _weighted_huber_offset(pi - pj, w)
+        edge_u.append(li)
+        edge_v.append(lj)
+        edge_delta.append(c_ij)
+        edge_w.append(w_sum)
+
+    if edge_u:
+        prior = np.zeros((n_act,), dtype=np.float64)
+        offsets_arr, _corr, residual, degree = solve_robust_graph_offsets(
+            prior,
+            np.asarray(edge_u, dtype=np.int64),
+            np.asarray(edge_v, dtype=np.int64),
+            np.asarray(edge_delta, dtype=np.float64),
+            np.asarray(edge_w, dtype=np.float64),
+            iterations=iterations,
+            huber=huber,
+            prior_weight=1e-6,
+            prior_huber=10.0,
+            max_correction=1e4,
+            error_context="atlas full-volume phase sync",
+        )
+        offsets_arr = offsets_arr - offsets_arr[0]
+        abs_r = np.abs(residual)
+        off_stats = {
+            "edges": int(len(residual)),
+            "supported_tiles": int(np.count_nonzero(degree)),
+            "branch_cut_omitted": int(n_cut_omitted),
+            "edge_residual_median_abs": float(np.median(abs_r)) if len(abs_r) else 0.0,
+            "edge_residual_p95_abs": float(np.quantile(abs_r, 0.95)) if len(abs_r) else 0.0,
+        }
+    else:
+        offsets_arr = np.zeros((n_act,), dtype=np.float64)
+        off_stats = {"edges": 0, "supported_tiles": 0, "branch_cut_omitted": int(n_cut_omitted)}
+
+    # Pass 2C: Streaming global circular alignment c_global over all tiles' band ridges
+    sum_cos = 0.0
+    sum_sin = 0.0
+    sum_w = 0.0
+    for loc, sp in enumerate(active_specs):
+        phi96, bp96, fg96, _ = _get_tile(sp.idx, need_grad=False)
+        sel = fg96 & (bp96 > align_band_thresh)
+        if not sel.any():
+            continue
+        wt = (bp96[sel] * taper_96[sel]).astype(np.float64)
+        ang = (2.0 * math.pi) * (float(signs_arr[loc]) * phi96[sel].astype(np.float64) + float(offsets_arr[loc]))
+        sum_cos += float((wt * np.cos(ang)).sum())
+        sum_sin += float((wt * np.sin(ang)).sum())
+        sum_w += float(wt.sum())
+
+    if sum_w > 1e-8:
+        c_global = -math.atan2(sum_sin, sum_cos) / (2.0 * math.pi)
+        circ_r = math.hypot(sum_cos, sum_sin) / sum_w
+    else:
+        c_global = 0.0
+        circ_r = 0.0
+
+    print(
+        f"[Stage2 sync] tiles={n_act} pairs={len(pairs_global)} "
+        f"z2_edges={z2_stats['edges']} frust={z2_stats['frustrated']} | "
+        f"off_edges={off_stats['edges']} med_res={off_stats.get('edge_residual_median_abs', 0.0):.4f} "
+        f"p95={off_stats.get('edge_residual_p95_abs', 0.0):.4f} | "
+        f"c_global={c_global:+.4f} circ_R={circ_r:.4f} ({time.time() - t0:.1f}s)",
+        flush=True,
+    )
+
+    return {
+        "active_tile_ids": [sp.idx for sp in active_specs],
+        "signs": {str(sp.idx): int(signs_arr[loc]) for loc, sp in enumerate(active_specs)},
+        "offsets": {str(sp.idx): float(offsets_arr[loc]) for loc, sp in enumerate(active_specs)},
+        "c_global": float(c_global),
+        "circ_R": float(circ_r),
+        "z2_stats": z2_stats,
+        "offset_stats": off_stats,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7) Stage 3: Out-of-Core Streaming Phase Blending -> phase Zarr
+# ---------------------------------------------------------------------------
+
+
+def _finalize_and_write_phase_chunk(
+    ckey: tuple[int, int, int],
+    out_shape: tuple[int, int, int],
+    chunk_size: int,
+    phase_num: np.ndarray,
+    w_den: np.ndarray,
+    fg_mask: np.ndarray | None,
+    reader,
+    z_phase: ZarrWriter,
+    phase_dtype: str,
+) -> None:
+    lo, hi = _chunk_bounds(ckey, out_shape, chunk_size)
+    sl3 = tuple(slice(lo[a], hi[a]) for a in range(3))
+    if fg_mask is not None:
+        valid = fg_mask & (w_den > 0.0)
+    else:
+        ct_chunk = np.asarray(reader[sl3[0], sl3[1], sl3[2]])
+        valid = (ct_chunk > 0) & (w_den > 0.0)
+    if not valid.any():
+        return
+    out = np.zeros(phase_num.shape, dtype=np.float32)
+    out[valid] = phase_num[valid] / w_den[valid]
+    z_phase[sl3] = out.astype(np.float16) if phase_dtype == "float16" else out
+
+
+def _branch_cut_side_mask(
+    origin_zyx: tuple[int, int, int],
+    valid_shape_zyx: tuple[int, int, int],
+    umbilicus_yx: tuple[float, float],
+    branch_cut_angle_rad: float,
+) -> np.ndarray | None:
+    """Return a `(1, H, W)` bool mask keeping voxels on the SAME side of the radial branch cut as the tile center."""
+    uy, ux = float(umbilicus_yx[0]), float(umbilicus_yx[1])
+    _, oy, ox = origin_zyx
+    _, vh, vw = valid_shape_zyx
+    cy = oy + 0.5 * vh
+    cx = ox + 0.5 * vw
+    # Check if tile bounding box even straddles the branch cut ray
+    corners = [(oy, ox), (oy, ox + vw), (oy + vh, ox), (oy + vh, ox + vw)]
+    if not any(_segment_crosses_radial_branch_cut((cy, cx), c, (uy, ux), branch_cut_angle_rad) for c in corners):
+        return None
+    ang_c = (math.atan2(cy - uy, cx - ux) - branch_cut_angle_rad + math.pi) % (2.0 * math.pi) - math.pi
+    yy = np.arange(oy, oy + vh, dtype=np.float32)[:, None] - uy
+    xx = np.arange(ox, ox + vw, dtype=np.float32)[None, :] - ux
+    ang_v = (np.arctan2(yy, xx) - branch_cut_angle_rad + math.pi) % (2.0 * math.pi) - math.pi
+    # Same side of cut ray (angle 0) if sign agrees or angle diff < pi/2 away from cut
+    crosses = ((ang_c > 0.0) & (ang_v < 0.0) | (ang_c < 0.0) & (ang_v > 0.0)) & (np.abs(ang_c - ang_v) < math.pi)
+    return (~crosses)[None, :, :]
+
+
+def run_stage3_blend_phase(
+    specs: list[TileSpec],
+    sync: dict[str, Any],
+    phase_tile_dir: Path,
+    spill_dir: Path,
+    volume_location: str,
+    volume_scale: int,
+    phase_zarr_path: str,
+    *,
+    vol_shape: tuple[int, int, int],
+    half_res: bool = True,
+    side: int = 192,
+    overlap: int = 38,
+    chunk_size: int = 128,
+    phase_dtype: str = "float32",
+    max_ram_chunks: int = 64,
+    umbilicus_yx: tuple[float, float] | None = None,
+    branch_cut_angle_rad: float = 0.0,
+    cache_dir: str | None = None,
+    cache_writes: bool = False,
+    reader_cache_mb: int = 512,
+    merge_workers: int = 4,
+) -> dict[str, Any]:
+    """Stream synced `phi_96_refined` tiles -> blended `phase` Zarr (native 96^3 half-res or 192^3 full-res)."""
+    t0 = time.time()
+    signs = sync["signs"]
+    offsets = sync["offsets"]
+    c_global = float(sync["c_global"])
+    active_specs = [sp for sp in specs if str(sp.idx) in signs]
+    if not active_specs:
+        return {"direct_chunks": 0, "merged_chunks": 0, "elapsed_s": 0.0}
+
+    s2 = side // 2
+    out_shape = tuple((v + 1) // 2 for v in vol_shape) if half_res else vol_shape
+    umb_eff = (umbilicus_yx[0] * 0.5, umbilicus_yx[1] * 0.5) if (umbilicus_yx is not None and half_res) else umbilicus_yx
+
+    reader = None
+    if not half_res:
+        mem_cache = MemoryCache(int(reader_cache_mb) << 20)
+        reader = open_zarr(
+            volume_location,
+            level=volume_scale,
+            cache_dir=cache_dir,
+            cache_writes=cache_writes,
+            memory_cache=mem_cache,
+            threads=2,
+            connections=4,
+        )
+    z_phase = ZarrWriter.open(phase_zarr_path, skip_empty=True)
+    taper = (
+        _raised_cosine_taper_3d((s2, s2, s2), margin=max(1, overlap // 2)) + 1e-4
+        if half_res
+        else _raised_cosine_taper_3d((side, side, side), margin=max(1, overlap)) + 1e-4
+    )
+
+    rem: dict[tuple[int, int, int], int] = {}
+    for sp in active_specs:
+        po, pvs = _half_tile_geom(sp) if half_res else (sp.origin_zyx, sp.valid_shape_zyx)
+        for ck in _chunks_touched_by_tile(po, pvs, chunk_size):
+            rem[ck] = rem.get(ck, 0) + 1
+
+    phase_acc = BoundedFieldAccumulator(
+        out_shape=out_shape,
+        chunk_size=chunk_size,
+        channels=0,
+        remaining_local=rem,
+        shared_chunks=set(),
+        finalize_fn=lambda ck, n, w, f: _finalize_and_write_phase_chunk(
+            ck, out_shape, chunk_size, n, w, (f if half_res else None), reader, z_phase, phase_dtype
+        ),
+        spill_dir=spill_dir,
+        spill_ext="ph",
+        worker_id=0,
+        max_ram_chunks=max_ram_chunks,
+    )
+
+    for step_i, sp in enumerate(active_specs, 1):
+        phi96, _, fg96 = _load_phase_tile(phase_tile_dir / f"t{sp.idx:07d}.bin")
+        sigma = float(signs[str(sp.idx)])
+        off = float(offsets[str(sp.idx)]) + c_global
+        phi96_sync = (sigma * phi96 + off).astype(np.float32, copy=False)
+
+        if half_res:
+            po, pvs = _half_tile_geom(sp)
+            p_arr = phi96_sync
+            fg_arr = fg96
+        else:
+            po, pvs = sp.origin_zyx, sp.valid_shape_zyx
+            p_arr = trilinear_upsample_3d(
+                torch.from_numpy(phi96_sync)[None, None], (side, side, side)
+            )[0, 0].numpy()
+            fg_arr = np.ones((side, side, side), dtype=bool)
+
+        w_tile = taper
+        if umb_eff is not None:
+            bmask = _branch_cut_side_mask(po, pvs, umb_eff, branch_cut_angle_rad)
+            if bmask is not None:
+                w_tile = taper.copy()
+                vd, vh, vw = pvs
+                w_tile[:vd, :vh, :vw] *= bmask.astype(np.float32)
+
+        phase_acc.add_tile(po, pvs, p_arr, fg_arr, w_tile)
+
+        if step_i % 500 == 0 or step_i == len(active_specs):
+            print(
+                f"[Stage3 phase {'half-res' if half_res else 'full-res'}] {step_i}/{len(active_specs)} tiles "
+                f"(direct_chunks={phase_acc.n_direct_writes} spills={phase_acc.n_spills} | {time.time() - t0:.1f}s)",
+                flush=True,
+            )
+
+    phase_acc.flush_remaining()
+    n_merged = _merge_spilled_field_chunks(
+        spill_dir,
+        "ph",
+        lambda ck, n, w, f: _finalize_and_write_phase_chunk(
+            ck, out_shape, chunk_size, n, w, (f if half_res else None), reader, z_phase, phase_dtype
+        ),
+        merge_workers=1 if not half_res else merge_workers,
+    )
+    return {"direct_chunks": phase_acc.n_direct_writes, "merged_chunks": n_merged, "elapsed_s": time.time() - t0}
+
+
+# ---------------------------------------------------------------------------
+# 8) Top-Level Orchestrator & CLI
+# ---------------------------------------------------------------------------
+
+
+def _load_umbilicus_yx(umbilicus_yx: tuple[float, float] | None, umbilicus_json: str | None, volume_scale: int) -> tuple[float, float] | None:
+    if umbilicus_yx is not None:
+        return (float(umbilicus_yx[0]), float(umbilicus_yx[1]))
+    if not umbilicus_json:
+        return None
+    raw = json.loads(Path(umbilicus_json).read_text())
+    pts = raw if isinstance(raw, list) else raw.get("points", raw.get("umbilicus", []))
+    if not pts:
+        return None
+    # Umbilicus JSON points are scale-0 [x, y, z] -> convert mean (y, x) to volume_scale
+    arr = np.asarray(pts, dtype=np.float64)
+    scale = float(1 << int(volume_scale))
+    return (float(arr[:, 1].mean()) / scale, float(arr[:, 0].mean()) / scale)
+
+
+def run_volume_inference(
+    *,
+    volume: str,
+    out_dir: str | Path,
+    ckpt: str | Path | None = None,
+    model_override: torch.nn.Module | None = None,
+    volume_scale: int = 2,
+    cache_dir: str | None = None,
+    cache_writes: bool = False,
+    z_range: tuple[int, int] | None = None,
+    bbox_zyx: tuple[int, int, int, int, int, int] | None = None,
+    side: int = 192,
+    overlap: int = 38,
+    chunk_size: int = 128,
+    q_phase_half_res: bool = True,
+    q_dtype: str = "int8",
+    phase_dtype: str = "float32",
+    gpus: list[int] | None = None,
+    batch_size: int = 2,
+    compile_model: bool = False,
+    fp32: bool = False,
+    use_raw_model: bool = False,
+    vit_attention_mode: str | None = None,
+    emit_tifxyz: bool = True,
+    tifxyz_step: int = 2,
+    tifxyz_min_band: float = 0.25,
+    tifxyz_workers: int = 4,
+    umbilicus_yx: tuple[float, float] | None = None,
+    umbilicus_json: str | None = None,
+    branch_cut_angle_deg: float = 0.0,
+    max_ram_chunks: int = 48,
+    merge_workers: int = 8,
+    reader_cache_mb: int = 1024,
+    reader_threads: int = 4,
+    reader_connections: int = 16,
+    keep_scratch: bool = False,
+    overwrite: bool = False,
+    resume_from_stage2: bool = False,
+    log_every: int = 50,
+) -> dict[str, Any]:
+    """Run full-volume overlapping Atlas v14 inference end-to-end."""
+    if ckpt is None and model_override is None and not resume_from_stage2:
+        raise ValueError("Provide either `ckpt` or `model_override`")
+    if overlap < 4 or overlap >= side // 2:
+        raise ValueError(f"overlap must be in [4, {side // 2 - 1}], got {overlap}")
+    if (side - overlap) % 2 != 0:
+        raise ValueError(f"stride (side - overlap = {side - overlap}) must be even for exact 96^3 phase sync")
+    if q_dtype not in ("float16", "int8", "float32"):
+        raise ValueError(f"Unsupported q_dtype={q_dtype!r}")
+    if phase_dtype not in ("float32", "float16"):
+        raise ValueError(f"Unsupported phase_dtype={phase_dtype!r}")
+
+    t_all = time.time()
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    fields_zarr = out_p / "fields.zarr"
+    tifxyz_dir = out_p / "tifxyz"
+    scratch_dir = out_p / "scratch"
+    phase_tile_dir = scratch_dir / "phase_tiles"
+    bq_spill_dir = scratch_dir / "bq_spill"
+    ph_spill_dir = scratch_dir / "ph_spill"
+    for d in (phase_tile_dir, bq_spill_dir, ph_spill_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    if emit_tifxyz:
+        tifxyz_dir.mkdir(parents=True, exist_ok=True)
+
+    # Probe volume shape & voxel size at requested level
+    probe = open_zarr(
+        volume,
+        level=int(volume_scale),
+        cache_dir=cache_dir,
+        cache_writes=cache_writes,
+        threads=2,
+        connections=4,
+    )
+    vol_shape = tuple(int(v) for v in probe.shape[:3])
+    voxel_um = None
+    try:
+        vs = getattr(probe, "voxel_size", None)
+        if vs is not None and float(vs) > 0:
+            voxel_um = float(vs)
+    except Exception:
+        voxel_um = None
+
+    if bbox_zyx is not None:
+        z0, y0, x0, z1, y1, x1 = (int(v) for v in bbox_zyx)
+    else:
+        z0, y0, x0, z1, y1, x1 = (0, 0, 0, vol_shape[0], vol_shape[1], vol_shape[2])
+    if z_range is not None:
+        z0 = max(z0, int(z_range[0]))
+        z1 = min(z1, int(z_range[1]))
+    z0, y0, x0 = max(0, z0), max(0, y0), max(0, x0)
+    if q_phase_half_res:
+        # Snap bbox start down to even so every tile origin aligns cleanly with the half-res (96^3) grid
+        z0, y0, x0 = z0 & ~1, y0 & ~1, x0 & ~1
+    z1, y1, x1 = min(vol_shape[0], z1), min(vol_shape[1], y1), min(vol_shape[2], x1)
+    bbox = (z0, y0, x0, z1, y1, x1)
+
+    stride = side - overlap
+    coarse_fg = _probe_coarse_foreground_mask(
+        volume, int(volume_scale), vol_shape, bbox, cache_dir=cache_dir, cache_writes=cache_writes
+    )
+    specs = build_tile_specs(
+        vol_shape, bbox, side=side, stride=stride, chunk_size=chunk_size, coarse_fg=coarse_fg
+    )
+    half_shape = tuple((v + 1) // 2 for v in vol_shape)
+    qp_shape = half_shape if q_phase_half_res else vol_shape
+    qp_ds = 2 if q_phase_half_res else 1
+    qp_voxel_um = (voxel_um * qp_ds) if voxel_um is not None else None
+
+    print(
+        f"[Atlas Infer] volume={volume} scale={volume_scale} shape={vol_shape} "
+        f"voxel_um={voxel_um} bbox={bbox} | side={side} overlap={overlap} stride={stride} "
+        f"({100.0 * overlap / side:.1f}%) | q_phase_res={qp_shape} (ds={qp_ds}x, q={q_dtype}, phase={phase_dtype}) | "
+        f"candidate_tiles={len(specs)}",
+        flush=True,
+    )
+
+    # Create output Zarr group & arrays (band uint8 @ full res; Q & phase @ half or full res)
+    group_attrs = {
+        "source_volume": str(volume),
+        "volume_scale": int(volume_scale),
+        "voxel_size_um": voxel_um,
+        "q_phase_half_res": bool(q_phase_half_res),
+        "q_phase_downsample": int(qp_ds),
+        "q_phase_voxel_size_um": qp_voxel_um,
+        "checkpoint": str(ckpt) if ckpt is not None else "in_memory",
+        "tile_side": int(side),
+        "tile_overlap": int(overlap),
+        "tile_stride": int(stride),
+        "q_channels": list(_Q_CHANNEL_NAMES),
+        "q_dtype": str(q_dtype),
+        "q_scale": 127.0 if q_dtype == "int8" else 1.0,
+        "phase_dtype": str(phase_dtype),
+        "band_encoding": "uint8_prob_0_255",
+        "bbox_zyx": list(bbox),
+    }
+    c3_full = (min(chunk_size, vol_shape[0]), min(chunk_size, vol_shape[1]), min(chunk_size, vol_shape[2]))
+    c3_qp = (min(chunk_size, qp_shape[0]), min(chunk_size, qp_shape[1]), min(chunk_size, qp_shape[2]))
+    band_path = str(fields_zarr / "band")
+    q_path = str(fields_zarr / "Q")
+    phase_path = str(fields_zarr / "phase")
+    if not resume_from_stage2:
+        create_group(fields_zarr, attrs=group_attrs, version=2, overwrite=overwrite)
+        zb = ZarrWriter.create(
+            band_path, shape=vol_shape, chunks=c3_full, dtype="uint8",
+            compressor="blosc", cname="zstd", shuffle=1, fill_value=0,
+            version=2, overwrite=True, skip_empty=True,
+        )
+        zb.attrs.put({"voxel_size_um": voxel_um, "downsample_factor": 1, "encoding": "uint8_prob_0_255"})
+        zq = ZarrWriter.create(
+            q_path, shape=(5, *qp_shape), chunks=(5, *c3_qp), dtype=q_dtype,
+            compressor="blosc", cname="zstd", shuffle=1, fill_value=0,
+            version=2, overwrite=True, skip_empty=True,
+        )
+        zq.attrs.put({
+            "voxel_size_um": qp_voxel_um,
+            "downsample_factor": int(qp_ds),
+            "channels": list(_Q_CHANNEL_NAMES),
+            "scale": 127.0 if q_dtype == "int8" else 1.0,
+        })
+    zp = ZarrWriter.create(
+        phase_path, shape=qp_shape, chunks=c3_qp, dtype=phase_dtype,
+        compressor="blosc", cname="zstd", shuffle=1, fill_value=0.0,
+        version=2, overwrite=True, skip_empty=True,
+    )
+    zp.attrs.put({"voxel_size_um": qp_voxel_um, "downsample_factor": int(qp_ds)})
+
+    # Shard contiguous slices of locality-sorted tiles across workers to minimize cross-worker shared chunks
+    gpu_list: list[int | None] = list(gpus) if gpus else ([0] if torch.cuda.is_available() and model_override is None else [None])
+    if model_override is not None:
+        gpu_list = [None]
+    n_workers = max(1, min(len(gpu_list), max(1, len(specs))))
+    shards: list[list[TileSpec]] = []
+    for wi in range(n_workers):
+        s_lo = (wi * len(specs)) // n_workers
+        s_hi = ((wi + 1) * len(specs)) // n_workers
+        shards.append(specs[s_lo:s_hi])
+
+    def _find_shared(half_geom: bool) -> set[tuple[int, int, int]]:
+        owners: dict[tuple[int, int, int], int] = {}
+        shared: set[tuple[int, int, int]] = set()
+        for wi, sh in enumerate(shards):
+            seen_w: set[tuple[int, int, int]] = set()
+            for sp in sh:
+                o, vs = _half_tile_geom(sp) if half_geom else (sp.origin_zyx, sp.valid_shape_zyx)
+                for ck in _chunks_touched_by_tile(o, vs, chunk_size):
+                    seen_w.add(ck)
+            for ck in seen_w:
+                if ck in owners:
+                    shared.add(ck)
+                else:
+                    owners[ck] = wi
+        return shared
+
+    shared_band_chunks = _find_shared(False)
+    shared_q_chunks = _find_shared(q_phase_half_res)
+
+    worker_cfg = {
+        "volume": volume,
+        "volume_scale": int(volume_scale),
+        "vol_shape": vol_shape,
+        "q_phase_half_res": bool(q_phase_half_res),
+        "q_shape": qp_shape,
+        "voxel_size_um": voxel_um,
+        "cache_dir": cache_dir,
+        "cache_writes": bool(cache_writes),
+        "ckpt": str(ckpt) if ckpt is not None else "",
+        "use_raw_model": bool(use_raw_model),
+        "compile_model": bool(compile_model),
+        "vit_attention_mode": vit_attention_mode,
+        "fp32": bool(fp32),
+        "side": int(side),
+        "overlap": int(overlap),
+        "chunk_size": int(chunk_size),
+        "batch_size": int(batch_size),
+        "band_zarr": band_path,
+        "q_zarr": q_path,
+        "q_dtype": str(q_dtype),
+        "phase_tile_dir": str(phase_tile_dir),
+        "bq_spill_dir": str(bq_spill_dir),
+        "tifxyz_dir": str(tifxyz_dir),
+        "emit_tifxyz": bool(emit_tifxyz),
+        "tifxyz_step": int(tifxyz_step),
+        "tifxyz_min_band": float(tifxyz_min_band),
+        "tifxyz_workers": int(tifxyz_workers),
+        "max_ram_chunks": int(max_ram_chunks),
+        "reader_cache_mb": int(reader_cache_mb),
+        "reader_threads": int(reader_threads),
+        "reader_connections": int(reader_connections),
+        "log_every": int(log_every),
+    }
+
+    # --- Stage 1 ---
+    if resume_from_stage2:
+        s1_results = []
+        n_band_merged = 0
+        n_q_merged = 0
+    else:
+        if n_workers == 1:
+            s1_results = [
+                _stage1_worker(
+                    0, gpu_list[0], shards[0], shared_band_chunks, shared_q_chunks, worker_cfg, model_override=model_override
+                )
+            ]
+        else:
+            ctx = mp.get_context("spawn")
+            with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
+                futs = [
+                    ex.submit(_stage1_worker, wi, gpu_list[wi], shards[wi], shared_band_chunks, shared_q_chunks, worker_cfg)
+                    for wi in range(n_workers)
+                ]
+                s1_results = [f.result() for f in futs]
+
+        n_band_merged = _merge_spilled_field_chunks(
+            bq_spill_dir,
+            "bnd",
+            lambda ck, n, w, f: _finalize_and_write_band_chunk(
+                ck, vol_shape, chunk_size, n, w, f, ZarrWriter.open(band_path, skip_empty=True)
+            ),
+            merge_workers=merge_workers,
+        )
+        n_q_merged = _merge_spilled_field_chunks(
+            bq_spill_dir,
+            "q5",
+            lambda ck, n, w, f: _finalize_and_write_q_chunk(
+                ck, qp_shape, chunk_size, n, w, f, ZarrWriter.open(q_path, skip_empty=True), q_dtype
+            ),
+            merge_workers=merge_workers,
+        )
+        print(
+            f"[Stage1 done] inferred={sum(r['inferred'] for r in s1_results)} "
+            f"empty_skipped={sum(r['empty_skipped'] for r in s1_results)} "
+            f"surfaces={sum(r['surfaces'] for r in s1_results)} "
+            f"band_merged={n_band_merged} q_merged={n_q_merged}",
+            flush=True,
+        )
+
+    # --- Stage 2: Global Phase Sync ---
+    umb = _load_umbilicus_yx(umbilicus_yx, umbilicus_json, int(volume_scale))
+    branch_rad = math.radians(float(branch_cut_angle_deg))
+    sync = run_stage2_phase_sync(
+        specs,
+        phase_tile_dir,
+        side=side,
+        overlap=overlap,
+        umbilicus_yx=umb,
+        branch_cut_angle_rad=branch_rad,
+    )
+    (out_p / "phase_sync.json").write_text(json.dumps(sync, indent=2))
+
+    # --- Stage 3: Stream-blend synced phase -> phase Zarr ---
+    s3_stats = run_stage3_blend_phase(
+        specs,
+        sync,
+        phase_tile_dir,
+        ph_spill_dir,
+        volume,
+        int(volume_scale),
+        phase_path,
+        vol_shape=vol_shape,
+        half_res=q_phase_half_res,
+        side=side,
+        overlap=overlap,
+        chunk_size=chunk_size,
+        phase_dtype=phase_dtype,
+        max_ram_chunks=max_ram_chunks,
+        umbilicus_yx=umb,
+        branch_cut_angle_rad=branch_rad,
+        cache_dir=cache_dir,
+        cache_writes=cache_writes,
+        reader_cache_mb=reader_cache_mb,
+        merge_workers=merge_workers,
+    )
+
+    if not keep_scratch:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+
+    summary = {
+        "volume": str(volume),
+        "volume_scale": int(volume_scale),
+        "voxel_size_um": voxel_um,
+        "vol_shape": list(vol_shape),
+        "q_phase_half_res": bool(q_phase_half_res),
+        "q_phase_shape": list(qp_shape),
+        "q_phase_voxel_size_um": qp_voxel_um,
+        "bbox_zyx": list(bbox),
+        "tile_side": int(side),
+        "tile_overlap": int(overlap),
+        "tile_stride": int(stride),
+        "stage1": s1_results,
+        "band_merged_chunks": int(n_band_merged),
+        "q_merged_chunks": int(n_q_merged),
+        "stage2_sync": {
+            "n_active_tiles": len(sync["active_tile_ids"]),
+            "c_global": sync["c_global"],
+            "circ_R": sync["circ_R"],
+            "z2_stats": sync["z2_stats"],
+            "offset_stats": sync["offset_stats"],
+        },
+        "stage3_phase": s3_stats,
+        "elapsed_total_s": time.time() - t_all,
+    }
+    (out_p / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[Atlas Infer DONE] total={summary['elapsed_total_s']:.1f}s -> {out_p}", flush=True)
+    return summary
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Full-volume tiled Atlas v14 inference -> blended Zarr (band, Q, phase) + per-cube tifxyz",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--volume", required=True, help="Input OME-Zarr path or S3/HTTP URL")
+    p.add_argument("--volume-scale", type=int, default=2, help="Pyramid level to infer (e.g. 2 = /4 -> 9.6 um on 2.4 um scan)")
+    p.add_argument("--ckpt", required=True, help="Atlas v14 checkpoint path (.pt)")
+    p.add_argument("--out", required=True, help="Output directory (creates fields.zarr and tifxyz/)")
+    p.add_argument("--cache-dir", default=None, help="Optional vc_reader Zarr disk cache directory")
+    p.add_argument("--cache-writes", action="store_true", help="Populate disk cache with fetched remote chunks")
+    p.add_argument("--z-range", type=int, nargs=2, default=None, metavar=("Z0", "Z1"), help="Z slice range in volume-scale coords")
+    p.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"), help="Optional 3D bounding box in volume-scale coords")
+    p.add_argument("--side", type=int, default=192, help="Tile cube size")
+    p.add_argument("--overlap", type=int, default=38, help="Voxel overlap between adjacent tiles (~20%% of 192)")
+    p.add_argument("--chunk-size", type=int, default=128, help="Output Zarr spatial chunk size")
+    p.add_argument("--q-phase-half-res", action=argparse.BooleanOptionalAction, default=True, help="Write Q and phase at half resolution (96^3 per 192^3 tile -> 8x smaller; phase is mathematically lossless); pass --no-q-phase-half-res for full resolution")
+    p.add_argument("--q-dtype", choices=("int8", "float16", "float32"), default="int8", help="Dtype for 5-ch symmetric tensor Q (int8 scales [-1,1]->[-127,127], ~0.17 deg error)")
+    p.add_argument("--phase-dtype", choices=("float32", "float16"), default="float32", help="Dtype for continuous phase field")
+    p.add_argument("--gpus", default="0", help="Comma-separated GPU IDs (or 'cpu' for CPU)")
+    p.add_argument("--batch-size", type=int, default=2, help="Inference batch size per GPU")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile on model")
+    p.add_argument("--fp32", action="store_true", help="Disable bf16 autocast")
+    p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
+    p.add_argument("--vit-attention-mode", default=None, help="Override vit_attention_mode from checkpoint cfg")
+    p.add_argument("--no-tifxyz", action="store_true", help="Skip per-cube tifxyz extraction")
+    p.add_argument("--tifxyz-step", type=int, default=2, help="Voxel spacing for tifxyz contour grids (scale=1/step)")
+    p.add_argument("--tifxyz-min-band", type=float, default=0.25, help="Minimum mean band prob to emit a tifxyz surface")
+    p.add_argument("--tifxyz-workers", type=int, default=4, help="CPU threads per GPU for async tifxyz extraction")
+    p.add_argument("--umbilicus-yx", type=float, nargs=2, default=None, metavar=("Y", "X"), help="Optional umbilicus (Y, X) in volume-scale coords for radial branch cut")
+    p.add_argument("--umbilicus-json", default=None, help="Optional scale-0 umbilicus.json path for radial branch cut")
+    p.add_argument("--branch-cut-angle-deg", type=float, default=0.0, help="Radial branch cut angle in degrees")
+    p.add_argument("--max-ram-chunks", type=int, default=48, help="Max active output chunks held in RAM per worker before spilling")
+    p.add_argument("--merge-workers", type=int, default=8, help="CPU threads for merging spilled chunks")
+    p.add_argument("--reader-cache-mb", type=int, default=512, help="Per-worker Zarr memory cache (MB)")
+    p.add_argument("--keep-scratch", action="store_true", help="Keep scratch phase_tiles after completion")
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing fields.zarr group")
+    p.add_argument("--resume-from-stage2", action="store_true", help="Skip Stage 1 and re-run phase sync + blending from existing scratch/phase_tiles")
+    p.add_argument("--log-every", type=int, default=50, help="Log progress every N tiles per worker")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    if str(args.gpus).strip().lower() == "cpu":
+        gpu_list = None
+    else:
+        gpu_list = [int(g.strip()) for g in str(args.gpus).split(",") if g.strip()]
+    run_volume_inference(
+        volume=args.volume,
+        out_dir=args.out,
+        ckpt=args.ckpt,
+        volume_scale=args.volume_scale,
+        cache_dir=args.cache_dir,
+        cache_writes=args.cache_writes,
+        z_range=tuple(args.z_range) if args.z_range else None,
+        bbox_zyx=tuple(args.bbox) if args.bbox else None,
+        side=args.side,
+        overlap=args.overlap,
+        chunk_size=args.chunk_size,
+        q_phase_half_res=args.q_phase_half_res,
+        q_dtype=args.q_dtype,
+        phase_dtype=args.phase_dtype,
+        gpus=gpu_list,
+        batch_size=args.batch_size,
+        compile_model=args.compile,
+        fp32=args.fp32,
+        use_raw_model=args.use_raw_model,
+        vit_attention_mode=args.vit_attention_mode,
+        emit_tifxyz=not args.no_tifxyz,
+        tifxyz_step=args.tifxyz_step,
+        tifxyz_min_band=args.tifxyz_min_band,
+        tifxyz_workers=args.tifxyz_workers,
+        umbilicus_yx=tuple(args.umbilicus_yx) if args.umbilicus_yx else None,
+        umbilicus_json=args.umbilicus_json,
+        branch_cut_angle_deg=args.branch_cut_angle_deg,
+        max_ram_chunks=args.max_ram_chunks,
+        merge_workers=args.merge_workers,
+        reader_cache_mb=args.reader_cache_mb,
+        keep_scratch=args.keep_scratch,
+        overwrite=args.overwrite,
+        resume_from_stage2=args.resume_from_stage2,
+        log_every=args.log_every,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,462 @@
+"""End-to-end unit & integration tests for full-volume overlapping Atlas v14 inference."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from vc_reader import tifxyz as vc_tifxyz
+from vc_reader.reader import ZarrWriter, create_group, open_zarr
+from vesuvius.neural_tracing.winding_models.atlas_surface import infer_volume as IV
+from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model
+from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+    extract_cube_sheet_surfaces,
+)
+
+
+def test_extract_cube_sheet_surfaces_handles_u_fold(tmp_path):
+    """Verify fold-safe contour tracking preserves >180-deg U-bent sheets and roundtrips via vc_reader.tifxyz."""
+    s = 64
+    zz, yy, xx = np.meshgrid(
+        np.arange(s, dtype=np.float32),
+        np.arange(s, dtype=np.float32),
+        np.arange(s, dtype=np.float32),
+        indexing="ij",
+    )
+    # Concentric cylindrical U-fold centered at (y=32, x=48) wrapping >180 degrees inside the cube!
+    cy, cx = 32.0, 44.0
+    r = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    phi = r / 8.0  # wraps at r = 8, 16, 24, 32
+    band_p = np.exp(-0.5 * ((np.sin(math.pi * phi) / 0.25) ** 2)).astype(np.float32)
+    fg = (xx >= 4.0) & (xx <= 60.0) & (yy >= 4.0) & (yy <= 60.0)
+    origin = (100, 200, 300)
+
+    surfs = extract_cube_sheet_surfaces(
+        phi,
+        band_p_np=band_p,
+        fg_mask_np=fg,
+        origin_zyx=origin,
+        grid_step=2,
+        min_band_mean=0.30,
+    )
+    assert len(surfs) >= 3, f"Expected >=3 U-folded sheets, got {len(surfs)}"
+
+    # Verify the r=16 (k=2) sheet wraps cleanly around >180 deg of angle around (cy, cx)
+    k2_surfs = [sf for sf in surfs if sf["k"] == 2]
+    assert k2_surfs, "Missing k=2 U-fold sheet"
+    sf = k2_surfs[0]
+    xyz = sf["xyz"]
+    mask = sf["mask"]
+    pts = xyz[mask]
+    # Exact coordinate space check: global XYZ = origin_xyz + local
+    lx = pts[:, 0] - origin[2]
+    ly = pts[:, 1] - origin[1]
+    lz = pts[:, 2] - origin[0]
+    r_err = np.abs(np.sqrt((ly - cy) ** 2 + (lx - cx) ** 2) - 16.0)
+    assert float(r_err.max()) < 0.25, f"Contour radius error too large: {r_err.max()}"
+    assert float(lz.max() - lz.min()) >= 40.0
+    # Angular span around center must exceed 180 degrees (handles bends/folds cleanly!)
+    ang = np.arctan2(ly - cy, lx - cx)
+    # Unwrap angular span on the full circle
+    ang_sorted = np.sort(ang)
+    max_gap = float(np.max(np.diff(np.concatenate([ang_sorted, [ang_sorted[0] + 2 * math.pi]]))))
+    ang_span_deg = math.degrees(2 * math.pi - max_gap)
+    assert ang_span_deg > 180.0, f"Expected >180 deg U-fold span, got {ang_span_deg:.1f} deg"
+
+    # Roundtrip through vc_reader.tifxyz.write + read
+    sdir = tmp_path / "k+002_b00"
+    vc_tifxyz.write(
+        str(sdir),
+        vc_tifxyz.Surface(xyz, mask=mask, scale=list(sf["scale"]), extra={"k": 2}),
+        overwrite=True,
+        pixel_um=9.6,
+        channels={"band": sf["band_u8"]},
+    )
+    rd = vc_tifxyz.read(str(sdir))
+    assert rd.xyz.shape == xyz.shape
+    assert int(rd.valid.sum()) == int(mask.sum())
+    assert (sdir / "band.tif").is_file()
+
+
+class _SyntheticAtlasModel(nn.Module):
+    """Deterministic analytic model whose output depends on CT-encoded global coords + per-tile sign/offset."""
+
+    def __init__(self, vol_shape: tuple[int, int, int], flip_by_origin: dict[tuple[int, int, int], tuple[int, float]]):
+        super().__init__()
+        self.vol_shape = vol_shape
+        self.flip_by_origin = flip_by_origin
+        self._channels_last_3d = False
+        # Unused dummy parameter so .to(device) works
+        self.dummy = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        # Recover tile global origin from our deterministic CT encoding (non-zero inside mask)
+        b, _, s, _, _ = x.shape
+        device = x.device
+        # For each tile, decode (oz, oy, ox) stored in the unique intensity signature
+        # Here we instead use a counter aligned with tile order or match via exact pattern
+        raise NotImplementedError("Use _SyntheticCoordsAtlasModel with exact global lookup")
+
+
+class _AnalyticScrollModel(nn.Module):
+    """Synthetic Atlas v14 model returning exact analytic (band, Q, phi_96, phi_192) with tile-varying signs/offsets."""
+
+    def __init__(self, true_ct: np.ndarray, true_phi: np.ndarray, true_band: np.ndarray, true_Q: np.ndarray):
+        super().__init__()
+        self.true_ct = true_ct
+        self.true_phi = true_phi
+        self.true_band = true_band
+        self.true_Q = true_Q
+        self._channels_last_3d = False
+        self.dummy = nn.Parameter(torch.zeros(1))
+        self.tile_call = 0
+
+    def _locate_tile(self, ct_tile: np.ndarray) -> tuple[int, int, int]:
+        # Each non-zero voxel in true_ct encodes a unique hash; locate exact origin cleanly
+        d, h, w = self.true_ct.shape
+        s = ct_tile.shape[0]
+        # Find first nonzero voxel inside ct_tile and match against candidate origins
+        nz = np.argwhere(ct_tile > 0)
+        assert len(nz) > 0
+        # Compare valid subblock against true_ct
+        for oz in range(0, d, 2):
+            for oy in range(0, h, 2):
+                for ox in range(0, w, 2):
+                    vd, vh, vw = min(s, d - oz), min(s, h - oy), min(s, w - ox)
+                    if np.array_equal(ct_tile[:vd, :vh, :vw], self.true_ct[oz:oz+vd, oy:oy+vh, ox:ox+vw]):
+                        if (vd == s or not ct_tile[vd:].any()) and (vh == s or not ct_tile[:, vh:].any()) and (vw == s or not ct_tile[:, :, vw:].any()):
+                            return (oz, oy, ox)
+        raise RuntimeError("Could not match synthetic tile origin")
+
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        b, _, s, _, _ = x.shape
+        s2 = s // 2
+        d, h, w = self.true_ct.shape
+        ct_u8 = np.rint((x[:, 0].detach().cpu().numpy() * 255.0)).astype(np.uint8)
+        bands, qs, b96s, d96s, p192s = [], [], [], [], []
+        for bi in range(b):
+            oz, oy, ox = self._locate_tile(ct_u8[bi])
+            vd, vh, vw = min(s, d - oz), min(s, h - oy), min(s, w - ox)
+
+            bp = np.zeros((s, s, s), dtype=np.float32)
+            bp[:vd, :vh, :vw] = self.true_band[oz:oz+vd, oy:oy+vh, ox:ox+vw]
+            # Convert prob -> logit safely
+            bp_c = np.clip(bp, 1e-4, 1.0 - 1e-4)
+            band_logit = np.log(bp_c / (1.0 - bp_c))
+
+            q = np.zeros((5, s, s, s), dtype=np.float32)
+            q[:, :vd, :vh, :vw] = self.true_Q[:, oz:oz+vd, oy:oy+vh, ox:ox+vw]
+
+            phi = np.zeros((s, s, s), dtype=np.float32)
+            phi[:vd, :vh, :vw] = self.true_phi[oz:oz+vd, oy:oy+vh, ox:ox+vw]
+            # Pad out-of-bounds smoothly by nearest edge so 2x down/up has no boundary jump
+            if vd < s:
+                phi[vd:] = phi[vd - 1 : vd]
+            if vh < s:
+                phi[:, vh:] = phi[:, vh - 1 : vh]
+            if vw < s:
+                phi[:, :, vw:] = phi[:, :, vw - 1 : vw]
+
+            # Deliberately flip sign on alternating tiles AND add arbitrary continuous offset!
+            sign = -1.0 if ((oz // 24 + oy // 24 + ox // 24) % 2 == 1) else 1.0
+            offset = 3.7 * (oz // 24) - 2.3 * (oy // 24) + 5.1 * (ox // 24) + 0.35
+            phi_tile = sign * phi + offset
+            # Downsample to 96-equiv (s2^3) cleanly via box average (exact for linear/smooth fields)
+            phi_s2 = phi_tile.reshape(s2, 2, s2, 2, s2, 2).mean(axis=(1, 3, 5))
+            phi_up = torch.nn.functional.interpolate(
+                torch.from_numpy(phi_s2)[None, None], size=(s, s, s), mode="trilinear", align_corners=False
+            )[0, 0].numpy()
+
+            bands.append(band_logit)
+            qs.append(q)
+            b96s.append(phi_s2)
+            d96s.append(np.zeros_like(phi_s2))
+            p192s.append(phi_up)
+            self.tile_call += 1
+
+        return {
+            "band": torch.from_numpy(np.stack(bands, axis=0))[:, None],
+            "Q": torch.from_numpy(np.stack(qs, axis=0)),
+            "base_96": torch.from_numpy(np.stack(b96s, axis=0))[:, None],
+            "phasor_delta_96": torch.from_numpy(np.stack(d96s, axis=0))[:, None],
+            "phi_192": torch.from_numpy(np.stack(p192s, axis=0))[:, None],
+        }
+
+
+def _make_synthetic_zarr_volume(root: Path, vol_shape: tuple[int, int, int]):
+    d, h, w = vol_shape
+    zz, yy, xx = np.meshgrid(
+        np.arange(d, dtype=np.float32),
+        np.arange(h, dtype=np.float32),
+        np.arange(w, dtype=np.float32),
+        indexing="ij",
+    )
+    # Genuine outer cylinder mask (ct == 0 outside radius)
+    cy, cx = h * 0.5, w * 0.5
+    rad = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    fg = rad <= (min(h, w) * 0.45)
+
+    # Smooth curved phase field across the whole volume (~6 wraps)
+    phi_true = (0.12 * xx + 0.04 * yy + 0.35 * np.sin(yy / 14.0) + 0.15 * np.cos(zz / 18.0)).astype(np.float32)
+    # Narrow band peaking on integer wraps (so plenty of fg voxels have band_p < 0.05 -> tests unmasked Q/phase!)
+    band_true = np.exp(-0.5 * ((np.sin(math.pi * phi_true) / 0.18) ** 2)).astype(np.float32)
+
+    # Smooth spatially varying normal -> traceless Q = n n^T - (1/3) I (full unmasked field!)
+    gz, gy, gx = np.gradient(phi_true)
+    gn = np.sqrt(gz * gz + gy * gy + gx * gx) + 1e-6
+    nz, ny, nx = gz / gn, gy / gn, gx / gn
+    Q_true = np.stack(
+        [
+            nz * nz - 1.0 / 3.0,
+            ny * ny - 1.0 / 3.0,
+            nz * ny,
+            nz * nx,
+            ny * nx,
+        ],
+        axis=0,
+    ).astype(np.float32)
+
+    # Unique deterministic uint8 CT texture inside fg, strictly 0 outside fg
+    rng = np.random.default_rng(12345)
+    ct = np.zeros(vol_shape, dtype=np.uint8)
+    ct[fg] = rng.integers(30, 230, size=int(fg.sum()), dtype=np.uint8)
+
+    # Write OME-Zarr group with level 0 (the level we infer)
+    zpath = root / "synth.zarr"
+    create_group(zpath, attrs={"multiscales": [{"datasets": [{"path": "0"}]}]}, version=2, overwrite=True)
+    zw = ZarrWriter.create(zpath / "0", shape=vol_shape, chunks=(32, 32, 32), dtype="uint8", version=2, overwrite=True)
+    zw[:] = ct
+    return zpath, ct, fg, phi_true, band_true, Q_true
+
+
+def test_infer_volume_end_to_end_blending_spill_and_tifxyz(tmp_path):
+    """End-to-end test on odd-shaped 2x2x2 overlapping tiles: verifies unmasked Q/phase, uint8 band,
+    sign+offset sync, bit-exact spill/merge equivalence, and per-cube tifxyz export."""
+    vol_shape = (55, 57, 59)  # intentionally odd on all 3 axes (like PHercParis4 /4 = 18946x8173x8173!)
+    zpath, ct, fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, vol_shape)
+
+    model_a = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
+    out_ram = tmp_path / "out_ram"
+    summary_ram = IV.run_volume_inference(
+        volume=str(zpath),
+        out_dir=out_ram,
+        model_override=model_a,
+        volume_scale=0,
+        side=32,
+        overlap=8,  # 25% overlap, stride=24 -> 2x2x2 = 8 overlapping tiles
+        chunk_size=32,
+        q_phase_half_res=False,
+        q_dtype="float16",
+        phase_dtype="float32",
+        gpus=None,
+        batch_size=2,
+        emit_tifxyz=True,
+        tifxyz_step=2,
+        tifxyz_min_band=0.25,
+        tifxyz_workers=2,
+        max_ram_chunks=64,
+        keep_scratch=True,
+        overwrite=True,
+    )
+    assert summary_ram["stage2_sync"]["z2_stats"]["frustrated"] == 0
+    assert summary_ram["stage2_sync"]["offset_stats"]["edge_residual_median_abs"] < 0.02
+
+    # Read back Zarr arrays
+    rb = np.asarray(open_zarr(str(out_ram / "fields.zarr/band"))[:])
+    rq = np.asarray(open_zarr(str(out_ram / "fields.zarr/Q"))[:])
+    rp = np.asarray(open_zarr(str(out_ram / "fields.zarr/phase"))[:])
+
+    # 1) Exact dtypes & shapes
+    assert rb.dtype == np.uint8 and rb.shape == vol_shape
+    assert rq.dtype == np.float16 and rq.shape == (5, *vol_shape)
+    assert rp.dtype == np.float32 and rp.shape == vol_shape
+
+    # 2) Genuine CT mask respected strictly (0 outside fg)
+    assert not (rb[~fg] != 0).any()
+    assert not (rq[:, ~fg] != 0).any()
+    assert not (rp[~fg] != 0).any()
+
+    # 3) Band probabilities match smoothly across overlaps
+    b_err = np.abs(rb[fg].astype(np.float32) / 255.0 - band_true[fg])
+    assert float(b_err.max()) < 0.015
+
+    # 4) Q is FULL unmasked field inside fg — explicitly check low-band (band_p < 0.05) voxels!
+    low_band_fg = fg & (band_true < 0.05)
+    assert int(low_band_fg.sum()) > 1000
+    q_err = np.abs(rq[:, low_band_fg].astype(np.float32) - Q_true[:, low_band_fg])
+    assert float(q_err.max()) < 0.01, f"Q mismatch in low-band region: {q_err.max()}"
+
+    # 5) Phase is FULL unmasked field inside fg, globally sign+offset synced with zero seam jumps!
+    # Determine global sign (+1 or -1) and constant shift against phi_true
+    p_fg = rp[fg]
+    t_fg = phi_true[fg]
+    corr = float(np.corrcoef(p_fg, t_fg)[0, 1])
+    g_sign = 1.0 if corr >= 0.0 else -1.0
+    diff = g_sign * p_fg - t_fg
+    resid = np.abs(diff - float(np.median(diff)))
+    assert float(resid.max()) < 0.04, f"Phase seam jump detected: max_resid={resid.max()}"
+    # Specifically verify low-band foreground voxels have valid synced phase too!
+    p_low = rp[low_band_fg]
+    t_low = phi_true[low_band_fg]
+    resid_low = np.abs((g_sign * p_low - t_low) - float(np.median(diff)))
+    assert float(resid_low.max()) < 0.04
+
+    # 6) Per-cube tifxyz surfaces were emitted & are readable by vc_reader.tifxyz
+    tif_dirs = sorted(p.parent for p in (out_ram / "tifxyz").rglob("meta.json"))
+    assert len(tif_dirs) >= 8, f"Expected >=8 tifxyz surfaces across 8 tiles, got {len(tif_dirs)}"
+    sample_surf = vc_tifxyz.read(str(tif_dirs[0]))
+    assert sample_surf.xyz.ndim == 3 and sample_surf.xyz.shape[2] == 3
+    assert int(sample_surf.valid.sum()) >= 48
+    assert (tif_dirs[0] / "band.tif").is_file()
+
+    # 7) Forced chunk spilling (max_ram_chunks=1) must produce IDENTICAL outputs to in-RAM accumulation!
+    model_b = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
+    out_spill = tmp_path / "out_spill"
+    IV.run_volume_inference(
+        volume=str(zpath),
+        out_dir=out_spill,
+        model_override=model_b,
+        volume_scale=0,
+        side=32,
+        overlap=8,
+        chunk_size=32,
+        q_phase_half_res=False,
+        q_dtype="float16",
+        phase_dtype="float32",
+        gpus=None,
+        batch_size=2,
+        emit_tifxyz=False,
+        max_ram_chunks=1,
+        overwrite=True,
+    )
+    rb_s = np.asarray(open_zarr(str(out_spill / "fields.zarr/band"))[:])
+    rq_s = np.asarray(open_zarr(str(out_spill / "fields.zarr/Q"))[:])
+    rp_s = np.asarray(open_zarr(str(out_spill / "fields.zarr/phase"))[:])
+    assert np.array_equal(rb, rb_s)
+    assert np.allclose(rq.astype(np.float32), rq_s.astype(np.float32), atol=1e-3)
+    assert np.allclose(rp, rp_s, atol=1e-4)
+
+    # 8) Stage-2 resume re-run from kept scratch works without re-running Stage 1
+    summary_res = IV.run_volume_inference(
+        volume=str(zpath),
+        out_dir=out_ram,
+        volume_scale=0,
+        side=32,
+        overlap=8,
+        chunk_size=32,
+        q_phase_half_res=False,
+        phase_dtype="float16",
+        resume_from_stage2=True,
+        keep_scratch=False,
+    )
+    assert not (out_ram / "scratch").exists()
+    rp_f16 = np.asarray(open_zarr(str(out_ram / "fields.zarr/phase"))[:])
+    assert rp_f16.dtype == np.float16
+    assert np.allclose(rp_f16[fg].astype(np.float32), rp[fg], atol=2e-2)
+
+
+def test_infer_volume_default_half_res_q_int8_and_phase(tmp_path):
+    """Verify default mode: band @ full res uint8, Q @ half res int8, phase @ half res float32 + spill parity."""
+    vol_shape = (55, 57, 59)
+    half_shape = tuple((v + 1) // 2 for v in vol_shape)
+    zpath, ct, fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, vol_shape)
+
+    out_half = tmp_path / "out_half"
+    model = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
+    summary = IV.run_volume_inference(
+        volume=str(zpath),
+        out_dir=out_half,
+        model_override=model,
+        volume_scale=0,
+        side=32,
+        overlap=8,
+        chunk_size=16,
+        gpus=None,
+        batch_size=2,
+        emit_tifxyz=False,
+        max_ram_chunks=2,  # exercise spilling at half-res too!
+        overwrite=True,
+    )
+    assert summary["q_phase_half_res"] is True
+    assert tuple(summary["q_phase_shape"]) == half_shape
+
+    rb = np.asarray(open_zarr(str(out_half / "fields.zarr/band"))[:])
+    rq = np.asarray(open_zarr(str(out_half / "fields.zarr/Q"))[:])
+    rp = np.asarray(open_zarr(str(out_half / "fields.zarr/phase"))[:])
+    assert rb.shape == vol_shape and rb.dtype == np.uint8
+    assert rq.shape == (5, *half_shape) and rq.dtype == np.int8
+    assert rp.shape == half_shape and rp.dtype == np.float32
+
+    # Check interior foreground voxels on half-res grid (2x2x2 interior of cylinder)
+    fg_pad = np.pad(fg, [(0, v % 2) for v in vol_shape])
+    fg_half = fg_pad.reshape(half_shape[0], 2, half_shape[1], 2, half_shape[2], 2).any(axis=(1, 3, 5))
+    fg_half_all = fg_pad.reshape(half_shape[0], 2, half_shape[1], 2, half_shape[2], 2).all(axis=(1, 3, 5))
+    assert not (rq[:, ~fg_half] != 0).any()
+    assert not (rp[~fg_half] != 0).any()
+
+    # Check Q int8 accuracy against box-averaged ground-truth Q on interior half-res voxels
+    q_pad = np.pad(Q_true, [(0, 0)] + [(0, v % 2) for v in vol_shape], mode="edge")
+    q_half_true = q_pad.reshape(5, half_shape[0], 2, half_shape[1], 2, half_shape[2], 2).mean(axis=(2, 4, 6))
+    q_dec = rq.astype(np.float32) / 127.0
+    assert float(np.abs(q_dec[:, fg_half_all] - q_half_true[:, fg_half_all]).max()) < 0.02
+
+    # Check synced half-res phase accuracy against box-averaged ground-truth phase (zero seam jumps!)
+    p_pad = np.pad(phi_true, [(0, v % 2) for v in vol_shape], mode="edge")
+    p_half_true = p_pad.reshape(half_shape[0], 2, half_shape[1], 2, half_shape[2], 2).mean(axis=(1, 3, 5))
+    p_i = rp[fg_half_all]
+    t_i = p_half_true[fg_half_all]
+    g_sign = 1.0 if float(np.corrcoef(p_i, t_i)[0, 1]) >= 0.0 else -1.0
+    diff = g_sign * p_i - t_i
+    resid = np.abs(diff - float(np.median(diff)))
+    assert float(resid.max()) < 0.03, f"Half-res phase seam jump: {resid.max()}"
+
+
+def test_infer_volume_real_atlas_v14_ckpt_and_int8_q(tmp_path):
+    """Smoke test loading a real AtlasV9Model (v14 plane_axial_g3) checkpoint and writing int8 Q."""
+    vol_shape = (32, 32, 32)
+    zpath, ct, fg, _, _, _ = _make_synthetic_zarr_volume(tmp_path, vol_shape)
+
+    net = AtlasV9Model(init_backbone="none", pooled_phasor_grid=8, vit_attention_mode="plane_axial_g3")
+    ckpt_path = tmp_path / "v14_g3_test.pt"
+    torch.save(
+        {
+            "step": 100,
+            "cfg": {
+                "side": 32,
+                "pooled_phasor_grid": 8,
+                "pooled_phasor_max_turns": 0.55,
+                "vit_attention_mode": "plane_axial_g3",
+                "channels_last_3d": False,
+            },
+            "ema_model": net.state_dict(),
+        },
+        ckpt_path,
+    )
+
+    out_dir = tmp_path / "out_v14"
+    summary = IV.run_volume_inference(
+        volume=str(zpath),
+        out_dir=out_dir,
+        ckpt=ckpt_path,
+        volume_scale=0,
+        side=32,
+        overlap=8,
+        chunk_size=32,
+        q_dtype="int8",
+        phase_dtype="float32",
+        gpus=None,
+        batch_size=1,
+        emit_tifxyz=False,
+        overwrite=True,
+    )
+    assert summary["stage1"][0]["inferred"] == 1
+    rq = np.asarray(open_zarr(str(out_dir / "fields.zarr/Q"))[:])
+    half_shape = tuple((v + 1) // 2 for v in vol_shape)
+    assert rq.dtype == np.int8 and rq.shape == (5, *half_shape)
+    fg_half = fg.reshape(half_shape[0], 2, half_shape[1], 2, half_shape[2], 2).any(axis=(1, 3, 5))
+    assert not (rq[:, ~fg_half] != 0).any()

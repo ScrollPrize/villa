@@ -1,11 +1,9 @@
 """Step 3.2: Dead-simple implicit extraction (`infer_cube_all_windings`) & full-volume tiled stitching.
 
 Single-cube extraction:
-  1. Upsample `phi_96 -> 192^3` (FP32) and run ridge-weighted `align_phase_circular_3d(phi, band_p)` once.
-  2. Extract `phi == k` isosurface meshes masked strictly to `band_p > 0.45` (zero phantom air surfaces,
-     native tight S-fold support, clean bridging across cracks).
-  3. Optional 3-line parabolic sub-voxel ridge snap along `Q`'s principal eigenvector for vertices
-     where `band_p(v) > 0.50`, clamped to `[-1.5, +1.5]` vx so vertices never cross adjacent wraps.
+  1. Use direct `phi_192`, or upsample legacy `phi_96` and align once using the predicted band.
+  2. Extract all integer levels without masking or snapping.
+  3. If supplied, sample band probability at the resulting vertices as metadata.
 
 Full-volume tiled stitching:
   1. `band_p`-weighted `Z_2` sign-sync prepass (`sigma_i in {+1, -1}` via overlap `sign(<grad phi_i, grad phi_j>)`
@@ -18,6 +16,7 @@ Full-volume tiled stitching:
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 import torch
@@ -26,6 +25,7 @@ from torch.nn import functional as F
 from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
     solve_robust_graph_offsets,
 )
+from vesuvius.neural_tracing.winding_models.atlas_surface.flow import material_vertices
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
@@ -229,69 +229,190 @@ def parabolic_ridge_snap_vertices(
     return out
 
 
+def _level_triangles(values: np.ndarray, cells: np.ndarray, level: int, xyz_at):
+    """Intersect the six Kuhn tetrahedra per cell and weld shared edges.
+
+    The same body diagonal and face diagonals are used in every cell. Map the
+    edge endpoints before interpolating: both maps are affine in each tet.
+    """
+    from itertools import permutations
+
+    shape = values.shape
+    stride = (shape[1] * shape[2], shape[2], 1)
+    offsets = np.array([[0, a, a + b, a + b + c] for a, b, c in permutations(stride)])
+    tets = (cells[:, None, None] + offsets).reshape(-1, 4)
+    flat = values.ravel()
+    below = flat[tets] < level
+    if level == flat.min():
+        below = flat[tets] <= level
+    codes = below @ np.array([1, 2, 4, 8], dtype=np.uint8)
+    triangles = []
+    for code in range(1, 15):
+        selected = tets[codes == code]
+        if not len(selected):
+            continue
+        low = [i for i in range(4) if code & (1 << i)]
+        high = [i for i in range(4) if i not in low]
+        edges = [(i, j) for i in low for j in high]
+        # A 2+2 cut is a quadrilateral. Use the same diagonal throughout.
+        for tri in ([(0, 1, 3), (0, 3, 2)] if len(edges) == 4 else [(0, 1, 2)]):
+            triangles.append(selected[:, [edges[p] for p in tri]])
+    if not triangles:
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+    pairs = np.concatenate(triangles)
+    lo, hi = pairs[..., 0], pairs[..., 1]
+    # An exact knot hit is one vertex, independent of incident edge.
+    keys = np.where(flat[hi] == level, hi, lo) * flat.size + np.where(flat[lo] == level, lo, hi)
+    unique, inverse = np.unique(keys.ravel(), return_inverse=True)
+    a, b = np.divmod(unique, flat.size)
+    t = (level - flat[a]) / np.where(a == b, 1., flat[b] - flat[a])
+    vertices = xyz_at(a) * (1. - t[:, None]) + xyz_at(b) * t[:, None]
+    faces = inverse.reshape(-1, 3)
+    points = vertices[faces]
+    normal = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+    towards_high = xyz_at(hi[:, 0]) - xyz_at(lo[:, 0])
+    flip = (normal * towards_high).sum(1) < 0
+    faces[flip] = faces[flip, ::-1]
+    faces = faces[(normal != 0).any(axis=1)]
+    used, remap = np.unique(faces.ravel(), return_inverse=True)
+    return vertices[used], remap.reshape(-1, 3)
+
+
+@torch.no_grad()
+def extract_ordered_windings(
+    out: dict[str, torch.Tensor], *, index: int = 0, band_thresh: float | None = None, min_verts: int = 32,
+) -> dict[str, object]:
+    """Extract integer sheets in the material chart, never on the resampled CT grid.
+
+    Return vertex band probabilities instead of fragmenting a graph with a
+    mask. Report disconnected levels rather than silently selecting a patch.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    if band_thresh is not None:
+        warnings.warn("band_thresh is ignored. All levels use geometry alone.", DeprecationWarning, stacklevel=2)
+    axis = int(out["order_axis"][index])
+    phase = out["chart_phase"][index].detach().double().cpu().numpy()
+    if abs(axis) not in (1, 2, 3) or phase.ndim != 3:
+        raise ValueError("Invalid material chart dimensions or orientation")
+    if not np.isfinite(phase).all() or not (np.diff(phase, axis=0) * np.sign(axis) > 0).all():
+        raise ValueError("Ordered extraction requires strictly monotone, finite coordinates")
+    vertices_grid = None
+    if "flow_step" in out:
+        n = phase.shape[0]
+        if phase.shape != (n, n, n):
+            raise ValueError("Expected a cubic reference")
+        grid = material_vertices(out["flow_step"][index:index + 1], n)
+        # Chart indices are (s, i, j). Undo the same axis swap as _column_view.
+        vertices_grid = grid.transpose(abs(axis) - 1, 2).movedim(2, 0).cpu().numpy()
+    else:
+        u, v = [out[key][index].detach().double().cpu().numpy() for key in ("warp_u", "warp_v")]
+        if u.shape != phase.shape[:2] or v.shape != phase.shape:
+            raise ValueError("Invalid material chart dimensions")
+        for field in (u, v):
+            if not np.isfinite(field).all() or not (np.diff(field, axis=-1) > 0).all():
+                raise ValueError("Ordered extraction requires strictly monotone, finite coordinates")
+    band = out["band"][index:index + 1].sigmoid()
+
+    def xyz_at(ids):
+        s, i, j = np.unravel_index(ids, phase.shape)
+        if vertices_grid is not None:
+            return vertices_grid[s, i, j]
+        coords = [u[s, i], v[s, i, j], s]
+        d = abs(axis) - 1
+        coords[d], coords[2] = coords[2], coords[d]
+        return np.stack(coords, axis=-1)
+
+    # A level can meet only cells whose corner range includes it.
+    corners = np.lib.stride_tricks.sliding_window_view(phase, (2, 2, 2))
+    low = corners.min(axis=(-3, -2, -1))
+    high = corners.max(axis=(-3, -2, -1))
+    windings, rejected = [], []
+    for k in range(math.ceil(float(phase.min())), math.floor(float(phase.max())) + 1):
+        cells = np.ravel_multi_index(np.nonzero((low <= k) & (high >= k)), phase.shape)
+        vertices, faces = _level_triangles(phase, cells, k, xyz_at)
+        if len(vertices) < min_verts or not len(faces):
+            continue
+        points = torch.as_tensor(vertices, dtype=torch.float32, device=band.device)
+        prob = sample_volume_points(band, points[None])[0, :, 0]
+        edges = coo_matrix((np.ones(faces.size), (faces.ravel(), np.roll(faces, 1, axis=1).ravel())),
+                           shape=(len(vertices), len(vertices)))
+        if connected_components(edges, directed=False, return_labels=False) != 1:
+            rejected.append(k)
+            continue
+        windings.append(dict(k=k, verts_zyx=vertices, faces=faces, band_p=prob.cpu().numpy()))
+    return dict(windings=windings, rejected_levels=rejected)
+
+
 @torch.no_grad()
 def infer_cube_all_windings(
-    band_p: torch.Tensor,
-    Q: torch.Tensor,
-    phi_96: torch.Tensor,
+    band_p: torch.Tensor | None = None,
+    Q: torch.Tensor | None = None,
+    phi_96: torch.Tensor | None = None,
     *,
-    band_mask_thresh: float = 0.45,
+    phi_192: torch.Tensor | None = None,
+    band_mask_thresh: float | None = None,
     align_band_thresh: float = 0.50,
     snap_ridge: bool = False,
     snap_band_thresh: float = 0.50,
     max_snap_vx: float = 1.5,
     min_verts: int = 32,
 ) -> dict[str, object]:
-    """Dead-simple single-cube implicit extraction from `(band_p, Q, phi_96)`.
+    """Extract v9 from phi_96 or a direct field from phi_192.
 
-    1. Upsamples `phi_96 -> 192^3` (FP32) and runs ridge-weighted `align_phase_circular_3d` once.
-    2. Extracts `phi == k` meshes masked strictly to `band_p > band_mask_thresh`.
-    3. Optionally snaps vertices onto the exact 3-point parabolic `band_p` ridge along `Q`'s eigenvector.
+    Direct phase needs no auxiliary output. Without a predicted band, omit
+    vertex confidence and circular concentration. V9 uses one circular offset
+    for the cube. Q and old masking and snapping options remain for compatibility.
     """
-    bp_3d = band_p[0, 0].float() if band_p.ndim == 5 else (band_p[0].float() if band_p.ndim == 4 else band_p.float())
-    Q_4d = Q[0].float() if Q.ndim == 5 else Q.float()
-    p96_5d = phi_96.float() if phi_96.ndim == 5 else (phi_96[None].float() if phi_96.ndim == 4 else phi_96[None, None].float())
-    d, h, w = (int(v) for v in bp_3d.shape)
-
-    phi_192 = trilinear_upsample_3d(p96_5d, (d, h, w))
-    phi_al_b, c_cube, circ_r = align_phase_circular_3d(phi_192, bp_3d[None, None], band_thresh=align_band_thresh)
-    phi_al = phi_al_b[0, 0]
-
-    b_mask_t = bp_3d > float(band_mask_thresh)
-    if not bool(b_mask_t.any()):
-        return {
-            "phi_aligned": phi_al,
-            "c_cube": float(c_cube[0].item()),
-            "circ_R": float(circ_r[0].item()),
-            "windings": [],
-        }
+    if band_mask_thresh is not None or snap_ridge:
+        warnings.warn("Mesh masking and snapping are disabled. Use vertex band_p for confidence.",
+                      DeprecationWarning, stacklevel=2)
+    if (phi_96 is None) == (phi_192 is None):
+        raise ValueError("Provide exactly one of phi_96 or phi_192")
+    bp_3d = None
+    diagnostics = {}
+    if band_p is None:
+        if phi_192 is None:
+            raise ValueError("A predicted band is required for phi_96 alignment")
+        phi_al = phi_192.float().reshape(phi_192.shape[-3:])
+        offset = 0.
+    else:
+        bp_3d = band_p[0, 0].float() if band_p.ndim == 5 else (band_p[0].float() if band_p.ndim == 4 else band_p.float())
+        d, h, w = (int(v) for v in bp_3d.shape)
+        if phi_192 is not None:
+            if phi_192.shape[-3:] != (d, h, w):
+                raise ValueError("Direct phase and band must have the same resolution")
+            field = phi_192.reshape(1, 1, d, h, w)
+        else:
+            field = trilinear_upsample_3d(phi_96.float().reshape(1, 1, *phi_96.shape[-3:]), (d, h, w))
+        phi_al_b, c_cube, circ_r = align_phase_circular_3d(
+            field, bp_3d[None, None], band_thresh=align_band_thresh, direct=phi_192 is not None
+        )
+        phi_al = phi_al_b[0, 0]
+        offset = float(c_cube[0].item())
+        diagnostics["circ_R"] = float(circ_r[0].item())
 
     phi_np = phi_al.detach().cpu().numpy()
-    b_mask_np = b_mask_t.detach().cpu().numpy()
-    p_vals = phi_np[b_mask_np]
-    k_lo = int(math.ceil(float(p_vals.min())))
-    k_hi = int(math.floor(float(p_vals.max())))
+    k_lo = math.ceil(float(phi_np.min()))
+    k_hi = math.floor(float(phi_np.max()))
 
     windings: list[dict] = []
     for k in range(k_lo, k_hi + 1):
-        verts, faces = extract_level_set_mesh(phi_np, float(k), band_mask=b_mask_np)
-        if verts.shape[0] < int(min_verts) or faces.shape[0] == 0:
+        verts, faces = extract_level_set_mesh(phi_np, float(k))
+        if len(verts) < min_verts or not len(faces):
             continue
-        if snap_ridge:
-            v_t = torch.from_numpy(verts).to(device=bp_3d.device, dtype=torch.float32)
-            verts = parabolic_ridge_snap_vertices(
-                v_t, bp_3d, Q_4d, band_thresh=snap_band_thresh, max_snap_vx=max_snap_vx
-            ).cpu().numpy()
-        windings.append({
-            "k": int(k),
-            "verts_zyx": verts,
-            "faces": faces,
-        })
+        winding = dict(k=k, verts_zyx=verts, faces=faces)
+        if bp_3d is not None:
+            points = torch.as_tensor(verts, dtype=torch.float32, device=bp_3d.device)
+            prob = sample_volume_points(bp_3d[None, None], points[None])[0, :, 0]
+            winding["band_p"] = prob.cpu().numpy()
+        windings.append(winding)
 
     return {
         "phi_aligned": phi_al,
-        "c_cube": float(c_cube[0].item()),
-        "circ_R": float(circ_r[0].item()),
+        "c_cube": offset,
+        **diagnostics,
         "windings": windings,
     }
 
@@ -349,6 +470,90 @@ def _tile_overlap_slices(
     return si, sj
 
 
+def _solve_z2_from_edges(
+    n: int,
+    edges: list[tuple[int, int, int, float]],
+) -> tuple[np.ndarray, dict]:
+    """Solve global per-tile signs `sigma_i in {+1, -1}` from weighted pairwise sign edges `(i, j, s_ij, w)`."""
+    if n <= 1:
+        return np.ones((n,), dtype=np.int8), {"edges": 0, "frustrated": 0, "frustrated_frac": 0.0}
+
+    edges_sorted = sorted(edges, key=lambda e: -e[3])
+    parent = list(range(n))
+    rel_sign = [1] * n
+
+    def _find(x: int) -> tuple[int, int]:
+        # Iterative path compression so very large tile graphs never hit recursion limits
+        trail = []
+        cur = x
+        while parent[cur] != cur:
+            trail.append(cur)
+            cur = parent[cur]
+        root = cur
+        acc = 1
+        for node in reversed(trail):
+            acc *= rel_sign[node]
+            rel_sign[node] = acc
+            parent[node] = root
+        return root, (1 if x == root else rel_sign[x])
+
+    for i, j, s_ij, _w in edges_sorted:
+        ri, si = _find(i)
+        rj, sj = _find(j)
+        if ri != rj:
+            parent[rj] = ri
+            rel_sign[rj] = si * sj * s_ij
+
+    signs = np.array([_find(i)[1] for i in range(n)], dtype=np.int8)
+
+    # Local flip refinement maximizing sum_e w_e * s_ij * sigma_i * sigma_j
+    adj: list[list[tuple[int, int, float]]] = [[] for _ in range(n)]
+    for i, j, s_ij, w in edges:
+        adj[i].append((j, s_ij, w))
+        adj[j].append((i, s_ij, w))
+    for _ in range(10):
+        flipped = False
+        for i in range(1, n):  # anchor tile 0 sign to +1
+            score = sum(w * s_ij * int(signs[i]) * int(signs[j]) for j, s_ij, w in adj[i])
+            if score < -1e-6:
+                signs[i] = -signs[i]
+                flipped = True
+        if not flipped:
+            break
+
+    frustrated = sum(1 for i, j, s_ij, _ in edges if int(signs[i]) * int(signs[j]) != s_ij)
+    return signs, {
+        "edges": len(edges),
+        "frustrated": int(frustrated),
+        "frustrated_frac": float(frustrated) / max(len(edges), 1),
+    }
+
+
+def _weighted_huber_offset(
+    diff: np.ndarray,
+    weights: np.ndarray,
+    *,
+    beta: float = 0.15,
+    n_iter: int = 24,
+) -> float:
+    """Exact weighted Huber offset via bracketed bisection on monotone stationarity."""
+    w_pos = weights > 0.0
+    d_act = np.asarray(diff[w_pos], dtype=np.float64)
+    w_act = np.asarray(weights[w_pos], dtype=np.float64)
+    if d_act.size == 0:
+        return 0.0
+    lo_c = float(d_act.min())
+    hi_c = float(d_act.max())
+    inv_b = 1.0 / max(float(beta), 1e-6)
+    for _ in range(int(n_iter)):
+        mid_c = 0.5 * (lo_c + hi_c)
+        if float((w_act * np.clip((d_act - mid_c) * inv_b, -1.0, 1.0)).sum()) > 0.0:
+            lo_c = mid_c
+        else:
+            hi_c = mid_c
+    return 0.5 * (lo_c + hi_c)
+
+
 def solve_z2_tile_signs(
     tiles: list[dict],
     *,
@@ -403,49 +608,7 @@ def solve_z2_tile_signs(
                 s_ij = 1 if signed_sum >= 0.0 else -1
                 edges.append((i, j, s_ij, abs(signed_sum)))
 
-    # Maximum-weight spanning forest for exact Z_2 sign propagation + greedy refinement
-    edges_sorted = sorted(edges, key=lambda e: -e[3])
-    parent = list(range(n))
-    rel_sign = [1] * n
-
-    def _find(x: int) -> tuple[int, int]:
-        if parent[x] == x:
-            return x, 1
-        r, rs = _find(parent[x])
-        parent[x] = r
-        rel_sign[x] *= rs
-        return r, rel_sign[x]
-
-    for i, j, s_ij, _w in edges_sorted:
-        ri, si = _find(i)
-        rj, sj = _find(j)
-        if ri != rj:
-            parent[rj] = ri
-            rel_sign[rj] = si * sj * s_ij
-
-    signs = np.array([_find(i)[1] for i in range(n)], dtype=np.int8)
-
-    # Local flip refinement maximizing sum_e w_e * s_ij * sigma_i * sigma_j
-    adj: list[list[tuple[int, int, float]]] = [[] for _ in range(n)]
-    for i, j, s_ij, w in edges:
-        adj[i].append((j, s_ij, w))
-        adj[j].append((i, s_ij, w))
-    for _ in range(10):
-        flipped = False
-        for i in range(1, n):  # anchor tile 0 sign to +1
-            score = sum(w * s_ij * int(signs[i]) * int(signs[j]) for j, s_ij, w in adj[i])
-            if score < -1e-6:
-                signs[i] = -signs[i]
-                flipped = True
-        if not flipped:
-            break
-
-    frustrated = sum(1 for i, j, s_ij, _ in edges if int(signs[i]) * int(signs[j]) != s_ij)
-    return signs, {
-        "edges": len(edges),
-        "frustrated": int(frustrated),
-        "frustrated_frac": float(frustrated) / max(len(edges), 1),
-    }
+    return _solve_z2_from_edges(n, edges)
 
 
 def solve_tile_phase_offsets(
@@ -500,21 +663,7 @@ def solve_tile_phase_offsets(
             pi = float(signs[i]) * np.asarray(tiles[i]["phi_96"][sl_i], dtype=np.float64)
             pj = float(signs[j]) * np.asarray(tiles[j]["phi_96"][sl_j], dtype=np.float64)
             # We want (pi + c_i) == (pj + c_j) => c_j - c_i == pi - pj
-            diff = pi - pj
-            # Exact weighted Huber offset via bracketed bisection on monotone stationarity
-            w_pos = w > 0.0
-            d_act = diff[w_pos]
-            w_act = w[w_pos].astype(np.float64)
-            lo_c = float(d_act.min())
-            hi_c = float(d_act.max())
-            inv_b = 1.0 / 0.15
-            for _ in range(24):
-                mid_c = 0.5 * (lo_c + hi_c)
-                if float((w_act * np.clip((d_act - mid_c) * inv_b, -1.0, 1.0)).sum()) > 0.0:
-                    lo_c = mid_c
-                else:
-                    hi_c = mid_c
-            c_ij = 0.5 * (lo_c + hi_c)
+            c_ij = _weighted_huber_offset(pi - pj, w)
             edge_u.append(i)
             edge_v.append(j)
             edge_delta.append(c_ij)
@@ -915,3 +1064,283 @@ def save_v9_flattened_sheets_figure(
     fig.savefig(out_p, dpi=130)
     plt.close(fig)
     return len(rendered)
+
+
+def _select_sheet_slice_axis(
+    phi_al_np: np.ndarray,
+    fg_mask_np: np.ndarray | None = None,
+) -> int:
+    """Pick the slicing axis most parallel to sheets (preferring Z=0 within 1.35x of min)."""
+    gz, gy, gx = np.gradient(phi_al_np[::2, ::2, ::2])
+    if fg_mask_np is not None:
+        fg2 = fg_mask_np[::2, ::2, ::2]
+        if fg2.any():
+            means = [float(np.abs(gz[fg2]).mean()), float(np.abs(gy[fg2]).mean()), float(np.abs(gx[fg2]).mean())]
+        else:
+            means = [float(np.abs(gz).mean()), float(np.abs(gy).mean()), float(np.abs(gx).mean())]
+    else:
+        means = [float(np.abs(gz).mean()), float(np.abs(gy).mean()), float(np.abs(gx).mean())]
+    ax_min = int(np.argmin(means))
+    return 0 if means[0] <= 1.35 * max(means[ax_min], 1e-6) else ax_min
+
+
+def _resample_polyline_arclen(poly_xy: np.ndarray, step: float) -> np.ndarray | None:
+    """Resample a `(N, 2)` 2D polyline at uniform arc-length spacing `step`."""
+    if poly_xy.shape[0] < 4:
+        return None
+    diffs = np.diff(poly_xy, axis=0)
+    seg_len = np.sqrt((diffs * diffs).sum(axis=1))
+    cum_s = np.concatenate([[0.0], np.cumsum(seg_len)])
+    total_len = float(cum_s[-1])
+    if total_len < max(6.0, 2.0 * step):
+        return None
+    n_s = max(2, int(round(total_len / step)) + 1)
+    s_grid = np.linspace(0.0, total_len, n_s, dtype=np.float32)
+    cols = np.interp(s_grid, cum_s, poly_xy[:, 0]).astype(np.float32)
+    rows = np.interp(s_grid, cum_s, poly_xy[:, 1]).astype(np.float32)
+    return np.stack((cols, rows), axis=-1)
+
+
+def _polyline_pair_dist(a: np.ndarray, b: np.ndarray) -> float:
+    """Fast symmetric mean nearest-neighbor distance between two `(N, 2)` polylines (8-pt subsample)."""
+    na = min(len(a), 8)
+    nb = min(len(b), 8)
+    sa = a[np.linspace(0, len(a) - 1, na, dtype=int)]
+    sb = b[np.linspace(0, len(b) - 1, nb, dtype=int)]
+    d2 = ((sa[:, None, :] - sb[None, :, :]) ** 2).sum(axis=-1)
+    return 0.5 * (float(np.sqrt(d2.min(axis=1)).mean()) + float(np.sqrt(d2.min(axis=0)).mean()))
+
+
+def _orient_polyline_to_prev(pts: np.ndarray, prev: np.ndarray) -> np.ndarray:
+    """Orient `pts` to match `prev` robustly even on 180-deg U-bends and tight curls."""
+    ns = min(len(pts), len(prev), 9)
+    idx_cur = np.linspace(0, len(pts) - 1, ns, dtype=int)
+    idx_prv = np.linspace(0, len(prev) - 1, ns, dtype=int)
+    p_prv = prev[idx_prv]
+    d_fwd = float(((pts[idx_cur] - p_prv) ** 2).sum())
+    d_rev = float(((pts[::-1][idx_cur] - p_prv) ** 2).sum())
+    return pts[::-1].copy() if d_rev < d_fwd else pts
+
+
+def extract_cube_sheet_surfaces(
+    phi_al_np: np.ndarray,
+    *,
+    band_p_np: np.ndarray | None = None,
+    fg_mask_np: np.ndarray | None = None,
+    origin_zyx: tuple[int, int, int] = (0, 0, 0),
+    grid_step: int = 2,
+    min_rows: int = 6,
+    min_cols: int = 6,
+    min_verts: int = 48,
+    min_band_mean: float = 0.25,
+    max_branch_match_dist: float | None = None,
+    slice_axis: int | None = None,
+) -> list[dict[str, object]]:
+    """Extract all valid integer phase sheets `phi_al == k` as fold-safe structured `(R, C, 3)` XYZ grids.
+
+    Uses multi-branch 2D marching-squares contour tracking (`contourpy`) along `slice_axis` (default
+    auto-selected, preferring Z=0) with uniform arc-length resampling (`ds = grid_step`) and
+    nearest-anchor row alignment, so tightly bent, curled, or U-folded sheets stay intact without
+    dropping >90-deg regions.
+
+    Returned coordinates are float32 **XYZ** in the same voxel coordinate space as `origin_zyx`
+    (`-1.0` where invalid), ready to pass directly into `vc_reader.tifxyz.Surface` and `tifxyz.write`.
+    """
+    import contourpy
+
+    phi_f = np.asarray(phi_al_np, dtype=np.float32)
+    fg_b = np.asarray(fg_mask_np, dtype=bool) if fg_mask_np is not None else np.ones(phi_f.shape, dtype=bool)
+    bp_f = np.asarray(band_p_np, dtype=np.float32) if band_p_np is not None else None
+    step = max(1, int(grid_step))
+    match_dist = float(max_branch_match_dist) if max_branch_match_dist is not None else max(10.0, 4.5 * step)
+
+    pf_fg = phi_f[fg_b]
+    pf_fg = pf_fg[np.isfinite(pf_fg)]
+    if pf_fg.size < 64:
+        return []
+
+    slice_ax = _select_sheet_slice_axis(phi_f, fg_b) if slice_axis is None else int(slice_axis)
+    phi_v = np.moveaxis(phi_f, slice_ax, 0)
+    fg_v = np.moveaxis(fg_b.astype(np.float32), slice_ax, 0)
+    bp_v = np.moveaxis(bp_f, slice_ax, 0) if bp_f is not None else None
+    n_slices = int(phi_v.shape[0])
+    z0, y0, x0 = (float(origin_zyx[0]), float(origin_zyx[1]), float(origin_zyx[2]))
+
+    k_lo = int(math.ceil(float(pf_fg.min())))
+    k_hi = int(math.floor(float(pf_fg.max())))
+    slice_indices = list(range(0, n_slices, step))
+
+    # Pre-build contour generators once per slice (reused across all k levels!)
+    slice_cgs: list[tuple[int, object, float, float]] = []
+    for r in slice_indices:
+        sl = phi_v[r]
+        smin, smax = float(sl.min()), float(sl.max())
+        if math.isfinite(smin) and math.isfinite(smax):
+            slice_cgs.append((r, contourpy.contour_generator(z=sl), smin, smax))
+
+    surfaces: list[dict[str, object]] = []
+    for k in range(k_lo, k_hi + 1):
+        kf = float(k)
+        # Active/finished branches: each branch holds rows[(row_slot, r, pts2d, anc_i, fg_1d, bp_1d)]
+        active: list[dict] = []
+        finished: list[dict] = []
+
+        for row_slot, (r, cg, smin, smax) in enumerate(slice_cgs):
+            if smin > kf or smax < kf:
+                if active:
+                    finished.extend(active)
+                    active = []
+                continue
+            raw_lines = cg.lines(kf)
+            polys: list[np.ndarray] = []
+            for ln in raw_lines:
+                rs = _resample_polyline_arclen(np.asarray(ln, dtype=np.float32), float(step))
+                if rs is not None:
+                    polys.append(rs)
+
+            if not polys:
+                if active:
+                    finished.extend(active)
+                    active = []
+                continue
+
+            # Greedy closest-pair matching between active branches from previous row_slot and new polys
+            pairs: list[tuple[float, int, int]] = []
+            for bi, br in enumerate(active):
+                if br["last_slot"] != row_slot - 1:
+                    continue
+                for pi, poly in enumerate(polys):
+                    d = _polyline_pair_dist(br["last_pts"], poly)
+                    if d <= match_dist:
+                        pairs.append((d, bi, pi))
+            pairs.sort(key=lambda x: x[0])
+
+            matched_b: set[int] = set()
+            matched_p: set[int] = set()
+            for _d, bi, pi in pairs:
+                if bi in matched_b or pi in matched_p:
+                    continue
+                matched_b.add(bi)
+                matched_p.add(pi)
+                br = active[bi]
+                pts = _orient_polyline_to_prev(polys[pi], br["last_pts"])
+                d2 = ((pts - br["last_anchor"][None, :]) ** 2).sum(axis=1)
+                anc_i = int(np.argmin(d2))
+                fg_1d = _trilinear_sample_2d_slice(fg_v[r], pts[:, 1], pts[:, 0]) > 0.5
+                bp_1d = _trilinear_sample_2d_slice(bp_v[r], pts[:, 1], pts[:, 0]) if bp_v is not None else None
+                br["rows"].append((row_slot, r, pts, anc_i, fg_1d, bp_1d))
+                br["last_slot"] = row_slot
+                br["last_pts"] = pts
+                br["last_anchor"] = pts[anc_i]
+
+            # Retire unmatched active branches
+            next_active: list[dict] = []
+            for bi, br in enumerate(active):
+                if bi in matched_b:
+                    next_active.append(br)
+                else:
+                    finished.append(br)
+
+            # Start new branches for unmatched polylines
+            for pi, poly in enumerate(polys):
+                if pi in matched_p:
+                    continue
+                anc_i = len(poly) // 2
+                fg_1d = _trilinear_sample_2d_slice(fg_v[r], poly[:, 1], poly[:, 0]) > 0.5
+                bp_1d = _trilinear_sample_2d_slice(bp_v[r], poly[:, 1], poly[:, 0]) if bp_v is not None else None
+                next_active.append({
+                    "last_slot": row_slot,
+                    "last_pts": poly,
+                    "last_anchor": poly[anc_i],
+                    "rows": [(row_slot, r, poly, anc_i, fg_1d, bp_1d)],
+                })
+            active = next_active
+
+        finished.extend(active)
+
+        # Pack each branch into a tight (R, C, 3) float32 XYZ grid
+        branch_idx = 0
+        for br in finished:
+            rows = br["rows"]
+            if len(rows) < min_rows:
+                continue
+            slot_lo = rows[0][0]
+            slot_hi = rows[-1][0]
+            h_grid = slot_hi - slot_lo + 1
+            max_left = max(anc_i for _, _, _, anc_i, _, _ in rows)
+            max_right = max(len(pts) - anc_i for _, _, pts, anc_i, _, _ in rows)
+            w_grid = max_left + max_right
+            if h_grid < min_rows or w_grid < min_cols:
+                continue
+
+            xyz = np.full((h_grid, w_grid, 3), -1.0, dtype=np.float32)
+            mask = np.zeros((h_grid, w_grid), dtype=bool)
+            band_grid = np.zeros((h_grid, w_grid), dtype=np.float32) if bp_v is not None else None
+
+            for row_slot, r, pts, anc_i, fg_1d, bp_1d in rows:
+                rr = row_slot - slot_lo
+                c0 = max_left - anc_i
+                c1 = c0 + len(pts)
+                ok = fg_1d
+                if not ok.any():
+                    continue
+                cols2d = pts[:, 0]
+                rows2d = pts[:, 1]
+                r_arr = np.full_like(cols2d, float(r))
+                if slice_ax == 0:
+                    # moveaxis(0->0): remaining=(Y, X) => col=X, row=Y, slice=Z
+                    gx, gy, gz = x0 + cols2d, y0 + rows2d, z0 + r_arr
+                elif slice_ax == 1:
+                    # moveaxis(1->0): remaining=(Z, X) => col=X, row=Z, slice=Y
+                    gx, gy, gz = x0 + cols2d, y0 + r_arr, z0 + rows2d
+                else:
+                    # moveaxis(2->0): remaining=(Z, Y) => col=Y, row=Z, slice=X
+                    gx, gy, gz = x0 + r_arr, y0 + cols2d, z0 + rows2d
+                row_xyz = np.stack((gx, gy, gz), axis=-1)
+                mask[rr, c0:c1] = ok
+                xyz[rr, c0:c1][ok] = row_xyz[ok]
+                if band_grid is not None and bp_1d is not None:
+                    band_grid[rr, c0:c1][ok] = np.clip(bp_1d[ok], 0.0, 1.0)
+
+            # Trim empty border rows/columns
+            r_any = mask.any(axis=1)
+            c_any = mask.any(axis=0)
+            if not (r_any.any() and c_any.any()):
+                continue
+            r_idx = np.flatnonzero(r_any)
+            c_idx = np.flatnonzero(c_any)
+            r0_t, r1_t = int(r_idx[0]), int(r_idx[-1]) + 1
+            c0_t, c1_t = int(c_idx[0]), int(c_idx[-1]) + 1
+            xyz = np.ascontiguousarray(xyz[r0_t:r1_t, c0_t:c1_t], dtype=np.float32)
+            mask = np.ascontiguousarray(mask[r0_t:r1_t, c0_t:c1_t], dtype=bool)
+            if band_grid is not None:
+                band_grid = np.ascontiguousarray(band_grid[r0_t:r1_t, c0_t:c1_t], dtype=np.float32)
+
+            n_valid = int(mask.sum())
+            if xyz.shape[0] < min_rows or xyz.shape[1] < min_cols or n_valid < min_verts:
+                continue
+
+            band_mean = float(band_grid[mask].mean()) if band_grid is not None else 1.0
+            if band_grid is not None and band_mean < float(min_band_mean):
+                continue
+
+            band_u8 = (
+                np.clip(np.rint(band_grid * 255.0), 0, 255).astype(np.uint8)
+                if band_grid is not None
+                else None
+            )
+            inv_s = 1.0 / float(step)
+            surfaces.append({
+                "k": int(k),
+                "branch": int(branch_idx),
+                "xyz": xyz,
+                "mask": mask,
+                "scale": (inv_s, inv_s),
+                "slice_axis": int(slice_ax),
+                "band_mean": band_mean,
+                "band_u8": band_u8,
+                "n_valid": n_valid,
+            })
+            branch_idx += 1
+
+    return surfaces
