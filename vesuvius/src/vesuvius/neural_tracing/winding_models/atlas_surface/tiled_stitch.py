@@ -25,7 +25,6 @@ from torch.nn import functional as F
 from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
     solve_robust_graph_offsets,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.flow import material_vertices
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
@@ -227,122 +226,6 @@ def parabolic_ridge_snap_vertices(
     for ax, lim in enumerate(c_shape):
         out[:, ax] = out[:, ax].clamp(0.0, float(lim - 1))
     return out
-
-
-def _level_triangles(values: np.ndarray, cells: np.ndarray, level: int, xyz_at):
-    """Intersect the six Kuhn tetrahedra per cell and weld shared edges.
-
-    The same body diagonal and face diagonals are used in every cell. Map the
-    edge endpoints before interpolating: both maps are affine in each tet.
-    """
-    from itertools import permutations
-
-    shape = values.shape
-    stride = (shape[1] * shape[2], shape[2], 1)
-    offsets = np.array([[0, a, a + b, a + b + c] for a, b, c in permutations(stride)])
-    tets = (cells[:, None, None] + offsets).reshape(-1, 4)
-    flat = values.ravel()
-    below = flat[tets] < level
-    if level == flat.min():
-        below = flat[tets] <= level
-    codes = below @ np.array([1, 2, 4, 8], dtype=np.uint8)
-    triangles = []
-    for code in range(1, 15):
-        selected = tets[codes == code]
-        if not len(selected):
-            continue
-        low = [i for i in range(4) if code & (1 << i)]
-        high = [i for i in range(4) if i not in low]
-        edges = [(i, j) for i in low for j in high]
-        # A 2+2 cut is a quadrilateral. Use the same diagonal throughout.
-        for tri in ([(0, 1, 3), (0, 3, 2)] if len(edges) == 4 else [(0, 1, 2)]):
-            triangles.append(selected[:, [edges[p] for p in tri]])
-    if not triangles:
-        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
-    pairs = np.concatenate(triangles)
-    lo, hi = pairs[..., 0], pairs[..., 1]
-    # An exact knot hit is one vertex, independent of incident edge.
-    keys = np.where(flat[hi] == level, hi, lo) * flat.size + np.where(flat[lo] == level, lo, hi)
-    unique, inverse = np.unique(keys.ravel(), return_inverse=True)
-    a, b = np.divmod(unique, flat.size)
-    t = (level - flat[a]) / np.where(a == b, 1., flat[b] - flat[a])
-    vertices = xyz_at(a) * (1. - t[:, None]) + xyz_at(b) * t[:, None]
-    faces = inverse.reshape(-1, 3)
-    points = vertices[faces]
-    normal = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
-    towards_high = xyz_at(hi[:, 0]) - xyz_at(lo[:, 0])
-    flip = (normal * towards_high).sum(1) < 0
-    faces[flip] = faces[flip, ::-1]
-    faces = faces[(normal != 0).any(axis=1)]
-    used, remap = np.unique(faces.ravel(), return_inverse=True)
-    return vertices[used], remap.reshape(-1, 3)
-
-
-@torch.no_grad()
-def extract_ordered_windings(
-    out: dict[str, torch.Tensor], *, index: int = 0, band_thresh: float | None = None, min_verts: int = 32,
-) -> dict[str, object]:
-    """Extract integer sheets in the material chart, never on the resampled CT grid.
-
-    Return vertex band probabilities instead of fragmenting a graph with a
-    mask. Report disconnected levels rather than silently selecting a patch.
-    """
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    if band_thresh is not None:
-        warnings.warn("band_thresh is ignored. All levels use geometry alone.", DeprecationWarning, stacklevel=2)
-    axis = int(out["order_axis"][index])
-    phase = out["chart_phase"][index].detach().double().cpu().numpy()
-    if abs(axis) not in (1, 2, 3) or phase.ndim != 3:
-        raise ValueError("Invalid material chart dimensions or orientation")
-    if not np.isfinite(phase).all() or not (np.diff(phase, axis=0) * np.sign(axis) > 0).all():
-        raise ValueError("Ordered extraction requires strictly monotone, finite coordinates")
-    vertices_grid = None
-    if "flow_step" in out:
-        n = phase.shape[0]
-        if phase.shape != (n, n, n):
-            raise ValueError("Expected a cubic reference")
-        grid = material_vertices(out["flow_step"][index:index + 1], n)
-        # Chart indices are (s, i, j). Undo the same axis swap as _column_view.
-        vertices_grid = grid.transpose(abs(axis) - 1, 2).movedim(2, 0).cpu().numpy()
-    else:
-        u, v = [out[key][index].detach().double().cpu().numpy() for key in ("warp_u", "warp_v")]
-        if u.shape != phase.shape[:2] or v.shape != phase.shape:
-            raise ValueError("Invalid material chart dimensions")
-        for field in (u, v):
-            if not np.isfinite(field).all() or not (np.diff(field, axis=-1) > 0).all():
-                raise ValueError("Ordered extraction requires strictly monotone, finite coordinates")
-    band = out["band"][index:index + 1].sigmoid()
-
-    def xyz_at(ids):
-        s, i, j = np.unravel_index(ids, phase.shape)
-        if vertices_grid is not None:
-            return vertices_grid[s, i, j]
-        coords = [u[s, i], v[s, i, j], s]
-        d = abs(axis) - 1
-        coords[d], coords[2] = coords[2], coords[d]
-        return np.stack(coords, axis=-1)
-
-    # A level can meet only cells whose corner range includes it.
-    corners = np.lib.stride_tricks.sliding_window_view(phase, (2, 2, 2))
-    low = corners.min(axis=(-3, -2, -1))
-    high = corners.max(axis=(-3, -2, -1))
-    windings, rejected = [], []
-    for k in range(math.ceil(float(phase.min())), math.floor(float(phase.max())) + 1):
-        cells = np.ravel_multi_index(np.nonzero((low <= k) & (high >= k)), phase.shape)
-        vertices, faces = _level_triangles(phase, cells, k, xyz_at)
-        if len(vertices) < min_verts or not len(faces):
-            continue
-        points = torch.as_tensor(vertices, dtype=torch.float32, device=band.device)
-        prob = sample_volume_points(band, points[None])[0, :, 0]
-        edges = coo_matrix((np.ones(faces.size), (faces.ravel(), np.roll(faces, 1, axis=1).ravel())),
-                           shape=(len(vertices), len(vertices)))
-        if connected_components(edges, directed=False, return_labels=False) != 1:
-            rejected.append(k)
-            continue
-        windings.append(dict(k=k, verts_zyx=vertices, faces=faces, band_p=prob.cpu().numpy()))
-    return dict(windings=windings, rejected_levels=rejected)
 
 
 @torch.no_grad()

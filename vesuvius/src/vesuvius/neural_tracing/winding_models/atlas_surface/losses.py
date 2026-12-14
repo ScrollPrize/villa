@@ -8,7 +8,6 @@ import torch.distributed as dist
 from torch.nn import functional as F
 
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
-    MAX_DISPLACEMENT_VX,
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
     invert_oh_to_vol,
@@ -1513,53 +1512,6 @@ def shared_integer_phase_loss(
     metrics.update(phase_gt_loss=gt.detach(), phase_integer_mae=mae.detach(),
                    phase_24_loss=coarse_loss.detach(), phase_localization_loss=loc_loss.detach())
     return gt, crossing, metrics
-
-
-@torch.no_grad()
-def displacement_targets(base, normal, pts, normals, valid, cube_idx, wrap_ids):
-    """At labeled p, find the unique d with base(p - d * n_base(p)) == assigned k."""
-    phase = sample_grouped_3d(base, cube_idx, pts)[..., 0]
-    direction = F.normalize(sample_grouped_3d(normal, cube_idx, pts), dim=-1)
-    target = torch.zeros_like(phase)
-    keep = torch.zeros_like(valid)
-    for bi, sheets, levels in _sheet_integer_levels(phase, valid, cube_idx, wrap_ids, len(base)):
-        rays = direction[sheets]
-        roots, cross, increasing = _normal_ray_crossings(
-            base[bi, 0], pts[sheets].reshape(-1, 3), rays.reshape(-1, 3),
-            levels.repeat_interleave(pts.shape[1])[:, None], max_ray_vx=MAX_DISPLACEMENT_VX,
-        )
-        # An opposite-facing return leg is common at a hairpin. Accept only a
-        # unique increasing crossing that is closer than any return crossing.
-        forward = cross & increasing
-        distance = torch.where(forward, roots.abs(), torch.inf).amin(-1)
-        other = torch.where(cross & ~increasing, roots.abs(), torch.inf).amin(-1)
-        unique = (forward.sum(-1) == 1) & (distance < other)
-        agreement = (rays * F.normalize(normals[sheets], dim=-1)).sum(-1).abs()
-        keep[sheets] = valid[sheets] & unique.view_as(agreement) & (agreement > .5)
-        target[sheets] = -torch.where(forward, roots, 0.).sum(-1).view_as(agreement)
-    return target, keep
-
-
-def displacement_loss(out, pts, normals, valid, cube_idx, wrap_ids):
-    """Direct voxel regression and variation along the labeled tangent planes."""
-    target, keep = displacement_targets(out["base_192"], out["phase_normal"], pts, normals,
-                                        valid, cube_idx, wrap_ids)
-    d = out["displacement"]
-    axes = torch.eye(3, device=d.device)
-    probes = torch.cat([pts] + [pts + a for a in axes] + [pts - a for a in axes], dim=1)
-    pred, *sides = sample_grouped_3d(d, cube_idx, probes)[..., 0].chunk(7, dim=1)
-    grad = (torch.stack(sides[:3], -1) - torch.stack(sides[3:], -1)) * .5
-    n = F.normalize(normals, dim=-1)
-    tangent = grad - (grad * n).sum(-1, keepdim=True) * n
-    interior = keep & ((pts >= 1) & (pts <= d.shape[-1] - 2)).all(-1)
-    err = F.smooth_l1_loss(pred, target, beta=1., reduction="none")
-    sums = torch.stack(((err * keep).sum(), (tangent.square().sum(-1) * interior).sum(),
-                        ((pred - target).abs() * keep).sum().detach(), keep.sum().float()))
-    counts = torch.stack((keep.sum(), interior.sum(), keep.sum(), valid.sum())).float()
-    fit, smooth, mae, coverage = ddp_weighted_means(sums, counts).unbind()
-    # Empty supervision on one rank must still participate in DDP backward.
-    return fit + d.sum() * 0., smooth, dict(disp_mae=mae.detach(), disp_coverage=coverage.detach(),
-                                          disp_tangent=smooth.detach())
 
 
 def phasor_refinement_loss(

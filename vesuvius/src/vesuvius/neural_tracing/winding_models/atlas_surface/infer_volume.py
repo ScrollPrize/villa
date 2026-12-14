@@ -121,12 +121,6 @@ def load_atlas_checkpoint(
     )
     model = AtlasV9Model(
         init_backbone="none",
-        direct_phase_192=bool(cfg.get("direct_phase_192", False)),
-        split_phase_supervision=bool(cfg.get("split_phase_supervision", False)),
-        phase_refinement_width=int(cfg.get("phase_refinement_width", 0)),
-        ordered_phase=bool(cfg.get("ordered_phase", False)),
-        flow_phase=bool(cfg.get("flow_phase", False)),
-        normal_displacement=bool(cfg.get("normal_displacement", False)),
         pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
         pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)),
         vit_attention_mode=attn_mode,

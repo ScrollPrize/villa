@@ -43,14 +43,12 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     rasterize_sheet_slice_masks_from_targets,
     save_dataset_target_audit_figure,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.flow import velocity_energy
 from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     LOCAL_PHASE_SIDE,
     band_and_orient_loss,
     band_and_orient_sums,
     ddp_weighted_means,
     dense_placement_loss,
-    displacement_loss,
     evaluate_implicit_cube,
     local_phase_alignment_loss,
     multiview_consistency_loss,
@@ -68,8 +66,6 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     AtlasV9Model,
-    chart_metrics,
-    ordered_phase_metrics,
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
     invert_oh_to_vol,
@@ -879,14 +875,8 @@ class _V9TrainStepModule(nn.Module):
                 sheet_meta=sheet_meta_all,
             )
             l_phase_gt = l_phase_gt + l_integer
-            if "flow_step" in out:
-                smooth = velocity_energy(out["flow_step"])
-                l_phase_gt = l_phase_gt + cfg["velocity_gradient_weight"] * smooth
-                m_pgt["velocity_energy"] = smooth.detach()
             m_pgt["integer_loss"] = l_integer.detach()
             m_pgt["integer_loc"] = m_integer["phase_localization_loss"]
-            if "order_axis" in out:
-                m_pgt.update(chart_metrics(out))
 
         # 4) Regularize the single head before pooling. Opposing one-voxel
         # fluctuations can cancel in the 96³ view.
@@ -973,10 +963,6 @@ class _V9TrainStepModule(nn.Module):
             local, metrics = local_phase_alignment_loss(aligned, band_p, code, t_band)
             total = total + local_weight * local
             m_pgt.update(metrics, local_weight=local.new_tensor(local_weight))
-        if "displacement" in out:
-            fit, smooth, metrics = displacement_loss(out, *sheets)
-            total = total + cfg["displacement_weight"] * fit + cfg["displacement_tangent_weight"] * smooth
-            m_pgt.update(metrics)
         if "phasor_delta_96" in out:
             l_phasor, m_phasor = phasor_refinement_loss(
                 out["base_96"],
@@ -1132,20 +1118,8 @@ def run_validation(
                 sheet_medians=patch_medians,
             )
             source = batch["val_source"][ci]
-            if "displacement" in out:
-                cube_m["displacement_rms_vx"] = float(out["displacement"][out_i].square().mean().sqrt())
             if "phasor_delta_96" in out:
                 cube_m["phasor_rms"] = float(out["phasor_delta_96"][out_i].square().mean().sqrt())
-            if "order_axis" in out:
-                axis = out["order_axis"][out_i:out_i + 1]
-                refined = out["phi_192"][out_i:out_i + 1]
-                coarse = trilinear_upsample_3d(out["phi_96"][out_i:out_i + 1], refined.shape[-3:])
-                stats = chart_metrics({k: out[k][out_i:out_i + 1] for k in
-                                       ("chart_phase", "order_axis", "warp_u", "warp_v", "flow_step") if k in out})
-                if "flow_step" in out:
-                    stats["velocity_energy"] = velocity_energy(out["flow_step"][out_i:out_i + 1])
-                stats["coarse_axis_reverse"] = ordered_phase_metrics(coarse, axis, ct_i[None])["axis_reverse"]
-                cube_m.update({k: float(v) for k, v in stats.items()})
             for key in ("extract_recall", "extract_err", "wrap_count_exact_acc"):
                 cube_m[f"{source}_{key}"] = cube_m[key]
             cube_m[f"{source}_cubes"] = 1.0
@@ -1740,19 +1714,6 @@ def main() -> None:
     rebaseline = False
     model = AtlasV9Model(
         init_backbone=("none" if has_resume or warm_start else str(cfg["init_backbone"])),
-        direct_phase_192=cfg["direct_phase_192"],
-        single_phase_head=cfg["single_phase_head"],
-        phase_head_width=cfg["phase_head_width"],
-        fp32_block_192_second=cfg["fp32_block_192_second"],
-        raw_single_phase=cfg["raw_single_phase"],
-        phase_origin_weights=cfg["phase_origin_weights"],
-        predict_band=cfg["predict_band"],
-        predict_orientation=cfg["predict_orientation"],
-        split_phase_supervision=cfg["split_phase_supervision"],
-        phase_refinement_width=cfg["phase_refinement_width"],
-        ordered_phase=cfg["ordered_phase"],
-        flow_phase=cfg["flow_phase"],
-        normal_displacement=cfg["normal_displacement"],
         pooled_phasor_grid=cfg["pooled_phasor_grid"],
         pooled_phasor_max_turns=cfg["pooled_phasor_max_turns"],
         vit_attention_mode=cfg["vit_attention_mode"],

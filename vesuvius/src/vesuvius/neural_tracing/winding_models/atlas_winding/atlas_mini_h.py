@@ -80,9 +80,8 @@ BACKBONE = {
 
 
 class Block(nn.Module):
-    def __init__(self, inputs: int, outputs: int, *, fp32_second: bool = False):
+    def __init__(self, inputs: int, outputs: int):
         super().__init__()
-        self.fp32_second = fp32_second
         self.first = nn.Conv3d(inputs, outputs, 3, padding=1, bias=False)
         self.norm_first = nn.GroupNorm(8, outputs)
         self.second = nn.Conv3d(outputs, outputs, 3, padding=1, bias=False)
@@ -98,13 +97,8 @@ class Block(nn.Module):
             self.norm_first.eps,
             apply_silu=True,
         )
-        if self.fp32_second:
-            with torch.amp.autocast(device_type=y.device.type, enabled=False):
-                z = self.second(y.float())
-        else:
-            z = self.second(y)
         z = group_norm_3d(
-            z,
+            self.second(y),
             self.norm_second.num_groups,
             self.norm_second.weight,
             self.norm_second.bias,
