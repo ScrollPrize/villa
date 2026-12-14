@@ -22,7 +22,7 @@
 //    +-120, 180 deg), then 64-voxel steps along +-e_t up to <extent>
 //    (default 1024) with priors to the previous step (shift 100 vx, rotations 0.15 rad, Theta 30 deg, log L, log w 0.5),
 //    the shift averaged over neighbouring rows; without data (< 100 samples) a row continues straight.
-// 3. Surface solve (Ceres, one problem per trace, 8 in parallel; sparse Schur (SuiteSparse) with the vertex frames eliminated): a grid mesh, rows along the trace x columns -extent..extent along
+// 3. Surface solve (Ceres, one problem per trace, 8 in parallel with 4 threads each; sparse Schur (SuiteSparse) with the vertex frames eliminated): a grid mesh, rows along the trace x columns -extent..extent along
 //    the hinge axis, unknowns per vertex: position, its own frame e_v, e_t (unit vectors) and Theta, log L, log w.
 //    Terms (data residuals per vertex sum to 2 E, i.e. O(1)):
 //    data: the vertex's window (at most 64 samples, even stride, fixed at the start position), residual
@@ -47,6 +47,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
 #include <unordered_map>
@@ -352,18 +353,41 @@ int main(int argc, char** argv)
 
     // render: CT at offsets along the slice normal, around the traces, with the mesh cut by each plane (panels jpg
     // unless only the slices are wanted); the -512 / 0 / +512 planes as textured quads
-    const auto render = [&](const std::vector<Cell>& res, const std::vector<int>& first, int NC, bool panelsJpg) {
-    auto ct = vcr::zarr::openArray(std::string(meta["ct_root"]) + "/" + std::to_string(int(meta["ct_level"])), {});
+    // CT panels around the traces at offsets along the slice normal: sampled in the background while the fit runs
+    // (8 reader threads), cached as <out>/<name>_ct_<off>_<box>.png so a rerun with the same traces skips them
+    constexpr std::array<double, 5> OFFS{-512., -256., 0., 256., 512.};
     const int margin = int(1500 / PX);
     cv::Rect box = cv::boundingRect(fold > 127);
     box = cv::Rect(box.x - margin, box.y - margin, box.width + 2 * margin, box.height + 2 * margin) &
           cv::Rect(0, 0, fold.cols, fold.rows);
     const cv::Vec3d O2 = O + (box.x * PX) * U + (box.y * PX) * V;
+    std::filesystem::create_directories(out);
+    auto ctPanels = std::async(std::launch::async, [&, box, O2] {
+        vcr::zarr::OpenOptions oo;
+        oo.threads = 8;
+        std::optional<vcr::zarr::OpenedArray> ct;
+        std::vector<cv::Mat> gray;
+        for (const double off : OFFS) {
+            const std::string cache = out + "/" + name + "_ct_" + std::to_string(int(off)) + "_" + std::to_string(box.x) + "_" +
+                                      std::to_string(box.y) + "_" + std::to_string(box.width) + "_" + std::to_string(box.height) + ".png";
+            cv::Mat g = std::filesystem::exists(cache) ? cv::imread(cache, cv::IMREAD_GRAYSCALE) : cv::Mat();
+            if (g.empty()) {
+                if (!ct) ct = vcr::zarr::openArray(std::string(meta["ct_root"]) + "/" + std::to_string(int(meta["ct_level"])), oo);
+                const cv::Mat raw = sampleCtPlane(*ct, PX, O2 + off * P, U, V, box.width, box.height);
+                g = ctGray(raw, ctRange(raw));
+                cv::imwrite(cache, g);
+            }
+            gray.push_back(g);
+        }
+        return gray;
+    });
+    const auto render = [&](const std::vector<Cell>& res, const std::vector<int>& first, int NC, bool panelsJpg) {
+    const std::vector<cv::Mat> grays = ctPanels.get();
     std::vector<cv::Mat> panels;
-    for (const double off : {-512., -256., 0., 256., 512.}) {
+    for (std::size_t pi = 0; pi < OFFS.size(); ++pi) {
+        const double off = OFFS[pi];
         const cv::Vec3d Op = O2 + off * P;
-        const cv::Mat raw = sampleCtPlane(ct, PX, Op, U, V, box.width, box.height);
-        const cv::Mat gray = ctGray(raw, ctRange(raw));
+        const cv::Mat& gray = grays[pi];
         if (off == -512 || off == 0 || off == 512) {
             const std::string tag = off < 0 ? "m512" : off > 0 ? "p512" : "0", tex = name + "_slice_" + tag + ".jpg";
             cv::imwrite(out + "/" + tex, gray, {cv::IMWRITE_JPEG_QUALITY, 90});
