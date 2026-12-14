@@ -1106,7 +1106,12 @@ def group_from_source(frame: Frame, zyx_X3: torch.Tensor) -> torch.Tensor:
 
 def tile_validity(raw_DHW: torch.Tensor, tile: int = MASK_TILE) -> torch.Tensor:
     D, H, W = raw_DHW.shape
-    holds_DIJ = raw_DHW.reshape(D, H // tile, tile, W // tile, tile).amax(dim=(2, 4)) != 0
+    tiles = raw_DHW.reshape(D, H // tile, tile, W // tile, tile)
+    if raw_DHW.dtype == torch.uint16:
+        # PyTorch lacks a CPU uint16 maximum. Any nonzero sample marks an unsigned tile as valid.
+        holds_DIJ = tiles.ne(0).any(dim=(2, 4))
+    else:
+        holds_DIJ = tiles.amax(dim=(2, 4)) != 0
     return holds_DIJ.repeat_interleave(tile, dim=1).repeat_interleave(tile, dim=2)
 
 
