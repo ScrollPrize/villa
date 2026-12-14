@@ -20,7 +20,6 @@ import warnings
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
     solve_robust_graph_offsets,

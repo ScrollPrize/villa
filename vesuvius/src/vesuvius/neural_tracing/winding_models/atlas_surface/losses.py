@@ -12,9 +12,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     eigendecomp_Q_3x3,
     invert_oh_to_vol,
     normal_to_Q,
-    phase_band_weights,
     sample_grouped_3d,
-    sample_volume_points,
 )
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     solve_huber_offset_masked_fast,
@@ -726,57 +724,6 @@ def phase_monotonicity_sums(
     return sums, valid.sum(dtype=torch.float32).expand_as(sums)
 
 
-def phase_geometry_sums(phase: torch.Tensor, ct: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Separate changes of spacing across windings from bending along a level.
-
-    Native voxel spacing. H is the symmetric Hessian, n the unit gradient.
-    nᵀHn measures variation of slope along the normal. PHP / |grad| with
-    P = I - nnᵀ measures curvature in the tangent plane. Freeze the frame,
-    normalization and support so the gradient acts on second differences.
-    """
-    phi = phase[:, 0].float()
-    fg = (ct[:, 0] if ct.ndim == 5 else ct) > 0
-    center = phi[:, 1:-1, 1:-1, 1:-1]
-    valid = fg[:, 1:-1, 1:-1, 1:-1]
-
-    def shift(i, a, j=None, b=0):
-        nonlocal valid
-        sl = [slice(None), slice(1, -1), slice(1, -1), slice(1, -1)]
-        sl[i + 1] = slice(1 + a, None if a == 1 else -2)
-        if j is not None:
-            sl[j + 1] = slice(1 + b, None if b == 1 else -2)
-        valid = valid & fg[tuple(sl)]
-        return phi[tuple(sl)]
-
-    grad, h = [], {}
-    for i in range(3):
-        plus, minus = shift(i, 1), shift(i, -1)
-        grad.append((plus.detach() - minus.detach()) * .5)
-        h[i, i] = (plus - center) + (minus - center)
-        for j in range(i):
-            h[i, j] = h[j, i] = .25 * (
-                (shift(i, 1, j, 1) - shift(i, 1, j, -1))
-                - (shift(i, -1, j, 1) - shift(i, -1, j, -1))
-            )
-    mag = sum(g.square() for g in grad).sqrt().clamp_min(1.e-6)
-    n = [g / mag for g in grad]
-    hn = [sum(h[i, j] * n[j] for j in range(3)) for i in range(3)]
-    normal = sum(n[i] * hn[i] for i in range(3))
-    interp = F.smooth_l1_loss(normal, torch.zeros_like(normal), beta=.01, reduction="none")
-    tangent_sq = sum(
-        (1 if i == j else 2) * (h[i, j] - n[i] * hn[j] - hn[i] * n[j] + n[i] * normal * n[j]).square()
-        for i in range(3) for j in range(i + 1)
-    )
-    # Limit amplification in near-flat regions. Smooth absolute curvature
-    # near zero and taper its weight to zero two voxels from an integer.
-    slope = mag.clamp(.03, .20)
-    distance = (center.detach() - center.detach().round()).abs() / slope
-    surface = valid * (1. - distance / 2.).clamp_min(0.)
-    bend = (tangent_sq / slope.square() + .02**2).sqrt() - .02
-    return (torch.stack(((valid * interp).sum(), (surface * bend).sum())),
-            torch.stack((valid.sum().float(), surface.sum())))
-
-
 def phase_geom_reg_loss(
     phi_96: torch.Tensor,
     delta_phi_48: torch.Tensor | None,
@@ -1123,70 +1070,7 @@ def _trace_gt_normal_ray_dists(
 
 
 @torch.no_grad()
-def _fit_placement_levels(medians, means, ids):
-    k = medians.new_tensor(ids)
-    trend = ((k - k.mean()) * medians).sum()
-    base = torch.where(trend >= 0, k, -k)
-    return base + (means - base).mean().round()
-
-
-@torch.no_grad()
-def _placement_levels(samples, ids):
-    """One target per complete sheet, with a shared direction and integer shift for certified IDs."""
-    medians = torch.stack([v.median() for v in samples])
-    levels = medians.round()
-    known = [i for i, k in enumerate(ids) if k >= 0]
-    if len(known) >= 2:
-        means = torch.stack([samples[i].mean() for i in known])
-        levels[known] = _fit_placement_levels(medians[known], means, [ids[i] for i in known])
-    return levels
-
-
-def _dense_placement_targets(samples, groups):
-    """Fit each training component independently, then vote once on unlinked sheets."""
-    means = torch.stack([v.mean() for v in samples])
-    with torch.no_grad():
-        medians = torch.stack([v.median() for v in samples])
-        levels = medians.round()
-        assigned = torch.zeros_like(levels, dtype=torch.bool)
-        inferred = torch.zeros_like(assigned)
-        if len(samples) == 1:
-            return levels, ~assigned, inferred
-
-        components = {}
-        for i, label in enumerate(groups):
-            if label is not None:
-                components.setdefault(label[0], []).append(i)
-        anchors = []
-        for members in components.values():
-            if len(members) < 2:
-                continue
-            ids = [groups[i][1] for i in members]
-            origin = min(ids)
-            levels[members] = _fit_placement_levels(
-                medians[members], means[members], [k - origin for k in ids],
-            )
-            assigned[members] = True
-            if len(set(ids)) >= 2:
-                anchors.extend(members)
-
-        if anchors and len(anchors) < len(samples):
-            # Relative phase cancels a common fractional bias. Only certified
-            # anchors vote, including when several components have a fit.
-            delta = medians[:, None] - medians[anchors]
-            steps = delta.round()
-            votes = levels[anchors] + steps
-            agree = ((delta - steps).abs() <= .20) & (votes == votes[:, :1])
-            inferred = ~assigned & agree.all(dim=1)
-            levels = torch.where(inferred, votes[:, 0], levels)
-            assigned = assigned | inferred
-    # A constant shift of an uncertain sheet moves its reference by the
-    # same amount. Keep this mean in autograd for exact gradient cancellation.
-    return torch.where(assigned, levels, means), assigned, inferred
-
-
-@torch.no_grad()
-def _sheet_integer_levels(phase, valid, cube_idx, wrap_ids, batch_size, *, placement=False, sheet_meta=None):
+def _sheet_integer_levels(phase, valid, cube_idx, wrap_ids, batch_size, *, sheet_meta=None):
     """Assign one integer per sheet, sharing sign and shift across certified sheets (zero nonzero sync)."""
     groups = []
     if sheet_meta is not None:
@@ -1205,72 +1089,22 @@ def _sheet_integer_levels(phase, valid, cube_idx, wrap_ids, batch_size, *, place
         if not sheets:
             continue
         cert = [s for s in sheets if ids[s] >= 0]
-        if placement:
-            samples = [phase[s, valid[s]] for s in sheets]
-            levels = _placement_levels(samples, [ids[s] for s in sheets])
-        else:
-            s_idx_t = _h2d_async(sheets, phase.device, torch.long)
-            levels = medians_all.index_select(0, s_idx_t).round()
-            if len(cert) >= 2:
-                c_idx_t = _h2d_async(cert, phase.device, torch.long)
-                c_ks = _h2d_async([float(ids[s]) for s in cert], phase.device, torch.float32)
-                _, shift, sign = _fit_certified_masked(
-                    phase.index_select(0, c_idx_t),
-                    valid.index_select(0, c_idx_t),
-                    c_ks,
-                    beta=0.10,
-                    integer_offset=True,
-                )
-                wid = wrap_ids.index_select(0, s_idx_t)
-                levels = torch.where(wid >= 0, sign * (wid + shift), levels)
+        s_idx_t = _h2d_async(sheets, phase.device, torch.long)
+        levels = medians_all.index_select(0, s_idx_t).round()
+        if len(cert) >= 2:
+            c_idx_t = _h2d_async(cert, phase.device, torch.long)
+            c_ks = _h2d_async([float(ids[s]) for s in cert], phase.device, torch.float32)
+            _, shift, sign = _fit_certified_masked(
+                phase.index_select(0, c_idx_t),
+                valid.index_select(0, c_idx_t),
+                c_ks,
+                beta=0.10,
+                integer_offset=True,
+            )
+            wid = wrap_ids.index_select(0, s_idx_t)
+            levels = torch.where(wid >= 0, sign * (wid + shift), levels)
         groups.append((bi, sheets, levels))
     return groups
-
-
-LOCAL_PHASE_SIDE = 32
-
-
-def local_phase_alignment_loss(aligned, band_p, code, target_band):
-    """Penalize coherent local drift from the single crop-wide integer reference.
-
-    Use the aligned extraction field directly. Neither the confidence nor the
-    per-step target is trainable. No local correction is applied to the field.
-    """
-    b, _, d, h, w = aligned.shape
-    side = LOCAL_PHASE_SIDE
-
-    def block_sum(x):
-        return x.reshape(b, d // side, side, h // side, side, w // side, side).sum((2, 4, 6))
-
-    # Unlabeled locations can vote, but observed negatives cannot. Keep their
-    # original weight in the denominator to attenuate contradictory regions.
-    ridge = phase_band_weights(band_p[:, 0])
-    mass = block_sum(ridge)
-    votes = ridge * ((code == 0) | supervised_band_positive(code, target_band))
-    angle = (2. * math.pi) * aligned[:, 0].float()
-    sin = block_sum(votes * angle.sin())
-    cos = block_sum(votes * angle.cos())
-    with torch.no_grad():
-        # A perfect voxel contributes .25. Require at least 16 equivalent
-        # voxels and ramp support up to 128. Squaring concentration also
-        # suppresses the inverse-magnitude derivative of atan2.
-        concentration = torch.hypot(sin, cos) / mass.clamp_min(1.e-6)
-        valid = (mass >= 4.) & (concentration >= .2)
-        confidence = valid * concentration.square() * (mass / 32.).clamp_max(1.)
-
-    # Mask before atan2 so empty and cancelling blocks have finite gradients.
-    offset = torch.atan2(torch.where(valid, sin, 0.), torch.where(valid, cos, 1.)) / (2. * math.pi)
-    cap = .15
-    target = offset.detach() - offset.detach().clamp(-cap, cap)
-    penalty = F.smooth_l1_loss(offset, target, beta=cap, reduction="none")
-    # Normalize by all blocks so low confidence reduces the total influence.
-    sums = torch.stack(((confidence * penalty).sum(), (confidence * offset.detach().abs()).sum(),
-                        confidence.sum(), valid.float().sum()))
-    count = torch.full_like(sums[0], offset.numel())
-    counts = torch.stack((count, confidence.sum(), count, count))
-    loss, drift, trust, coverage = ddp_weighted_means(sums, counts).unbind()
-    return loss, dict(local_loss=loss.detach(), local_drift=drift.detach(),
-                      local_confidence=trust.detach(), local_coverage=coverage.detach())
 
 
 def phase_crossing_loss(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *, sheet_weights=None, sheet_meta=None):
@@ -1282,11 +1116,11 @@ def phase_crossing_loss(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids
 
 
 @torch.no_grad()
-def _integer_targets(sampled_centers, valid, cube_idx, wrap_ids, batch_size, *, placement=False, sheet_meta=None):
+def _integer_targets(sampled_centers, valid, cube_idx, wrap_ids, batch_size, *, sheet_meta=None):
     centers = valid & (valid.sum(1, keepdim=True) >= 8)
     level = sampled_centers.new_zeros(len(valid))
     for _, sheets, levels in _sheet_integer_levels(
-        sampled_centers, centers, cube_idx, wrap_ids, batch_size, placement=placement, sheet_meta=sheet_meta,
+        sampled_centers, centers, cube_idx, wrap_ids, batch_size, sheet_meta=sheet_meta,
     ):
         s_idx_t = _h2d_async(sheets, level.device, torch.long)
         level.index_copy_(0, s_idx_t, levels)
@@ -1357,161 +1191,9 @@ def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *,
     return loss, metrics, target, centers, error[..., 2]
 
 
-@torch.no_grad()
-def _placement_scale(field, pts, cube_idx=None):
-    """Use full-resolution gradient magnitude solely to convert turns to voxels."""
-    grad = torch.cat(torch.gradient(field.float(), dim=(2, 3, 4)), dim=1)
-    if cube_idx is None:
-        sampled = sample_volume_points(grad, pts)
-    else:
-        sampled = sample_grouped_3d(grad, cube_idx, pts)
-    return sampled.norm(dim=-1).clamp(.03, .20)
-
-
 def _placement_huber(error, scale):
     distance = error / scale
     return F.smooth_l1_loss(distance, torch.zeros_like(distance), beta=1., reduction="none")
-
-
-def phase_placement_loss(aligned, pts, valid, cube_idx, wrap_ids):
-    """Direct regression for sparse labels. Only dense batches carry certified intervals."""
-    center = sample_grouped_3d(aligned, cube_idx, pts)[..., 0]
-    inside = ((pts >= 0) & (pts <= pts.new_tensor(aligned.shape[-3:]) - 1)).all(-1)
-    target, centers = _integer_targets(center, valid & inside, cube_idx, wrap_ids, len(aligned), placement=True)
-    error = center - target
-    per_point = _placement_huber(error, _placement_scale(aligned, pts, cube_idx))
-    membership = cube_idx[None, :] == torch.arange(len(aligned), device=pts.device)[:, None]
-    sums, counts = zip(
-        _sheet_balanced_sums(per_point, centers, membership),
-        _sheet_balanced_sums(error.detach().abs(), centers, membership),
-    )
-    loss, mae = ddp_weighted_means(torch.stack(sums), torch.stack(counts)).unbind()
-    return loss + aligned[0, 0, 0, 0, 0] * 0., dict(
-        phase_placement_loss=loss.detach(), phase_integer_mae=mae.detach(),
-    )
-
-
-def _interval_terms(field, levels, intervals, mode):
-    """Use the same fitted integers as placement, including reversed components."""
-    if not len(intervals):
-        zero = field.new_zeros(())
-        return zero, zero, zero
-    values = sample_volume_points(field, intervals[None, :, :3])[0, :, 0]
-    a, b = levels.detach()[intervals[:, 3:5].long()].unbind(1)
-    t = intervals[:, 5]
-    # Use the unwrapped levels. Wrapping the residual would reward extra crossings.
-    target = torch.lerp(a, b, t)
-    margin = .2 * torch.minimum(t, 1. - t)
-    bounded = values.detach() if mode == "linear" else values
-    below = (margin - (bounded - torch.minimum(a, b))).relu()
-    above = (margin - (torch.maximum(a, b) - bounded)).relu()
-    if mode == "linear":
-        penalty = F.smooth_l1_loss(values, target, beta=.1)
-    else:
-        penalty = (below.square() + above.square()).mean()
-    violations = ((below > 0) | (above > 0)).sum()
-    return penalty, violations, (values.detach() - target).abs().sum()
-
-
-def dense_placement_loss(aligned, pts, lengths, groups, intervals, *, areas, interval_mode="bounds"):
-    """Regress all labeled positions and supervise certified adjacent gaps."""
-    if interval_mode not in ("bounds", "linear"):
-        raise ValueError("interval_mode must be bounds or linear")
-    if (len(lengths) != len(aligned) or len(intervals) != len(lengths)
-            or list(map(len, lengths)) != list(map(len, groups))
-            or list(map(len, lengths)) != list(map(len, areas))
-            or any(not math.isfinite(a) or a <= 0 for crop in areas for a in crop)
-            or sum(map(sum, lengths)) != len(pts)
-            or any(not sizes or min(sizes) < 8 for sizes in lengths)):
-        raise ValueError("Packed point counts do not match the placement batch")
-    start = 0
-    totals = []
-    integer_crops = []
-    for i, sizes in enumerate(lengths):
-        stop = start + sum(sizes)
-        field = aligned[i:i + 1]
-        points = pts[None, start:stop]
-        centers = sample_volume_points(field, points)[0, :, 0]
-        levels, assigned, inferred = _dense_placement_targets(centers.split(sizes), groups[i])
-        repeats = levels.new_tensor(sizes, dtype=torch.long)
-        targets = torch.repeat_interleave(levels, repeats, output_size=stop - start)
-        error = centers - targets
-        per_point = _placement_huber(error, _placement_scale(field, points)[0])
-
-        def sheet_means(values):
-            return torch.stack([part.mean() for part in values.split(sizes)])
-
-        with torch.no_grad():
-            errors = sheet_means(error.abs())
-            n = assigned.sum()
-            mae = (errors * assigned).sum() / n.clamp_min(1)
-            integer_crops.append(n > 0)
-        weights = per_point.new_tensor(areas[i]).sqrt()
-        placement = (sheet_means(per_point) * weights).sum() / weights.sum()
-        interval, violations, gap_error = _interval_terms(field, levels, intervals[i], interval_mode)
-        totals.append(torch.stack((placement, interval, mae, n, inferred.sum(), violations, gap_error)))
-        start = stop
-
-    # Each loss is averaged over the crops that have its labels. All ranks
-    # participate in the same collective, even those with no certified gaps.
-    total = torch.stack(totals).sum(0)
-    sheets = sum(map(len, lengths))
-    gaps = sum(len(x) > 0 for x in intervals)
-    sums = torch.cat((total, total.new_tensor([gaps])))
-    samples = sum(map(len, intervals))
-    counts = total.new_tensor([len(lengths), gaps, 0, sheets, sheets, samples, samples, len(lengths)])
-    counts[2] = torch.stack(integer_crops).sum()
-    result = ddp_weighted_means(sums, counts)
-    metrics = dict(zip(("phase_placement_loss", "interval_loss", "phase_integer_mae",
-                        "integer_sheet_fraction", "inferred_sheet_fraction", "interval_violation",
-                        "interval_mae", "interval_crop_fraction"), result.detach().unbind(), strict=True))
-    return result[0], result[1], metrics
-
-
-def shared_integer_phase_loss(
-    aligned, coarse_aligned, residual, pts, normals, valid, cube_idx, wrap_ids, *,
-    deep_sup_weight, localization_weight,
-):
-    """Use the crossing assignment for every supervised phase term.
-
-    Both fields must use the same detached, prediction-only crop offset.
-    The residual already has zero mean and needs no additional offset.
-    """
-    crossing, metrics, target, centers, error = _crossing_terms(
-        aligned, coarse_aligned, pts, normals, valid, cube_idx, wrap_ids
-    )
-    shape = aligned.shape[-3:]
-    membership = cube_idx[None, :] == torch.arange(len(aligned), device=aligned.device)[:, None]
-
-    def balanced(values, mask):
-        return _sheet_balanced_sums(values, mask, membership)
-
-    def huber(diff, beta=.10):
-        return F.smooth_l1_loss(diff, torch.zeros_like(diff), beta=beta, reduction="none")
-
-    terms = [balanced(huber(error), centers), balanced(error.detach().abs(), centers)]
-    zero = aligned.new_zeros(())
-    deep = loc = (zero, zero)
-    if deep_sup_weight:
-        coarse = sample_grouped_3d(coarse_aligned, cube_idx, pts, coord_shape=shape)[..., 0]
-        deep = balanced(huber(coarse - target), centers)
-    if localization_weight:
-        # A single head gets the full localization gradient. In a pyramid only
-        # the upsampled residual contributes to this term's gradient.
-        fine, slope, reliable = _fine_localization(
-            aligned, aligned if residual is None else trilinear_upsample_3d(residual, shape),
-            pts, normals, cube_idx, shape
-        )
-        loc = balanced(huber((fine - target) / slope, beta=1.), centers & reliable)
-    sums, counts = zip(*terms, deep, loc)
-    sheet, mae, coarse_loss, loc_loss = ddp_weighted_means(torch.stack(sums), torch.stack(counts)).unbind()
-    gt = sheet + deep_sup_weight * coarse_loss + localization_weight * loc_loss
-    gt = gt + 0. * (aligned.sum() + coarse_aligned.sum())
-    if residual is not None:
-        gt = gt + 0. * residual.sum()
-    metrics.update(phase_gt_loss=gt.detach(), phase_integer_mae=mae.detach(),
-                   phase_24_loss=coarse_loss.detach(), phase_localization_loss=loc_loss.detach())
-    return gt, crossing, metrics
 
 
 def phasor_refinement_loss(

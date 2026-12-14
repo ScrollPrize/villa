@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import json
-import math
 import os
 from pathlib import Path
 
@@ -488,76 +487,6 @@ def _merge_overlapping_patches_quads(
 # ---------------------------------------------------------------------------
 
 
-def _dense_tifxyz_points(xyz, valid, cell_rc, low_zyx, side):
-    """Sample the 2x bilinear lattice on accepted cells only, in crop-local ZYX."""
-    # Half-open cells give each shared edge one owner. Query the accepted
-    # cells explicitly to sample only the part of the surface near this crop.
-    start = cell_rc.min(axis=0)
-    stop = cell_rc.max(axis=0) + 2
-    window = tuple(slice(a, b) for a, b in zip(start, stop))
-    surface = tifxyz.Surface(np.ascontiguousarray(xyz[window]), mask=np.ascontiguousarray(valid[window]))
-    rows, cols = (cell_rc - start).astype(np.float32).T
-    rows = rows[:, None] + np.array([0, 0, .5, .5], np.float32)
-    cols = cols[:, None] + np.array([0, .5, 0, .5], np.float32)
-    points, ok, normals = surface.points_at(rows, cols, interpolation="linear", normals=True)
-    points = points[..., ::-1] - np.asarray(low_zyx, dtype=np.float32)
-    keep = ok & ((points >= 0) & (points <= side - 1)).all(-1) & np.isfinite(normals).all(-1)
-    return np.concatenate((points[keep], normals[keep][:, ::-1]), axis=1)
-
-
-def _interval_samples(a, b, na, nb, pair, ct, d1, d2):
-    """Sample open spans between facing quad interiors, rejecting obstructed spans."""
-    delta = b - a
-    width = np.linalg.norm(delta, axis=1)
-    inside = ((a >= 0) & (b >= 0) & (a <= ct.shape[0] - 1) & (b <= ct.shape[0] - 1)).all(1)
-    ok = (inside & (width >= 3.) & (width <= CAVITY_MAX_DIST)
-          & (np.abs(_dot3(delta, na)) > CAVITY_COS_THRESH * width)
-          & (np.abs(_dot3(delta, nb)) > CAVITY_COS_THRESH * width))
-    if not ok.any():
-        return np.empty((0, 6), np.float32)
-
-    # At most one voxel between successive checks. A returning arm of
-    # either sheet also appears in d1, even though its sheet ID is unchanged.
-    widths = width[ok]
-    steps = np.ceil(widths).astype(np.int32)
-    row, j = np.nonzero(np.arange(steps.max() + 1) <= steps[:, None])
-    t = (j / steps[row]).astype(np.float32)
-    points = a[ok][row] + t[:, None] * delta[ok][row]
-    nearest = np.rint(points).astype(np.int32)
-    idx = tuple(nearest.T)
-    depth = np.minimum(t, 1. - t)
-    # The distance field is exact only near surfaces. Account for rounding
-    # to voxel centers and allow for oblique spans. Reject the *whole* span
-    # on a closer surface, unresolved endpoint contact or CT padding.
-    clearance = np.minimum(depth * widths[row] * CAVITY_COS_THRESH, SHELL)
-    obstructed = (d1[idx] + np.linalg.norm(points - nearest, axis=1) + .25 < clearance)
-    obstructed |= (d1[idx] + d2[idx] < 1.8) | (ct[idx] == 0)
-    blocked = np.zeros(len(steps), dtype=bool)
-    blocked[row[obstructed]] = True
-    keep = ~blocked[row] & (depth > 0)
-    out = np.empty((keep.sum(), 6), dtype=np.float32)
-    out[:, :3] = points[keep]
-    out[:, 3:5] = pair
-    # Keep the directed fraction even if the fitted phase decreases from A to B.
-    out[:, 5] = t[keep]
-    return out
-
-
-def _unique_interval_samples(parts, side):
-    """One sample per nearest voxel. Reject different pairs claiming the same voxel."""
-    if not any(len(part) for part in parts):
-        return np.empty((0, 6), np.float32)
-    samples = np.concatenate(parts)
-    keys = np.ravel_multi_index(np.rint(samples[:, :3]).astype(np.int32).T, (side,) * 3)
-    # Each pair contributes one contiguous part. Comparing first and last
-    # detects every voxel shared by distinct pairs, without merging labels.
-    order = np.argsort(keys, kind="stable")
-    boundaries = np.flatnonzero(np.diff(keys[order])) + 1
-    first = order[np.r_[0, boundaries]]
-    last = order[np.r_[boundaries - 1, -1]]
-    return samples[first[(samples[first, 3:5] == samples[last, 3:5]).all(1)]]
-
-
 def build_v9_crop_targets(
     ct: np.ndarray,
     patch_records: list[dict],
@@ -611,14 +540,12 @@ def build_v9_crop_targets(
     sheet_ids = _merge_overlapping_patches_quads(
         [r["quads_zyx"] for r in patch_records],
         patch_wrap_ids=[int(r["wrap_id"]) for r in patch_records],
-        patch_groups=[r.get("graph_label") for r in patch_records] if "dense_points" in patch_records[0] else None,
         patch_areas_list=[r["areas"] for r in patch_records],
     )
     n_sheets = max(sheet_ids) + 1
 
     # Aggregate quads, triangle normals, areas, interior flags, 8-neighbors, and wrap_id per physical sheet
     sheets: list[dict] = []
-    dense = "dense_points" in patch_records[0]
     for sid in range(n_sheets):
         members = [patch_records[i] for i, s in enumerate(sheet_ids) if s == sid]
         quads = np.concatenate([m["quads_zyx"] for m in members], axis=0)
@@ -823,20 +750,6 @@ def build_v9_crop_targets(
         for sb, kb in cert_sheets[i + 1 :]
         if abs(kb - ka) == 1
     ]
-    # Keep the legacy audit mask separate from the training-only graph.
-    window_pairs = set(adj_pairs)
-    interval_pairs = set()
-    if dense:
-        for sa, sh in enumerate(sheets):
-            ga = sh["group"]
-            if ga is None:
-                continue
-            for sb in range(sa + 1, len(sheets)):
-                gb = sheets[sb]["group"]
-                if gb is not None and ga[0] == gb[0] and abs(ga[1] - gb[1]) == 1:
-                    interval_pairs.add((sa, sb))
-        adj_pairs = sorted(window_pairs | interval_pairs)
-    interval_parts = []
     if enable_code3 and adj_pairs and side % 4 == 0:
         g4 = side // 4
         coords_1d = np.arange(g4, dtype=np.float32) * 4.0 + 1.5
@@ -937,15 +850,7 @@ def build_v9_crop_targets(
             perp_ok = (cos_a > CAVITY_COS_THRESH) & (cos_b > CAVITY_COS_THRESH)
 
             ok_pair = between & perp_ok
-            if (sa, sb) in interval_pairs:
-                # The 4-voxel lattice only proposes spans. Sample the actual
-                # quad-to-quad gap near each midpoint, before mask erosion.
-                seeds = np.flatnonzero(cand)[ok_pair & (np.abs(da[cand] - db[cand]) <= 4.)]
-                if len(seeds):
-                    interval_parts.append(_interval_samples(
-                        qa[seeds], qb[seeds], na[seeds], nb[seeds], (sa, sb), ct, d1_vol, d2_vol,
-                    ))
-            if (sa, sb) in window_pairs and ok_pair.any():
+            if ok_pair.any():
                 mask_p = np.zeros((pts_48.shape[0],), dtype=bool)
                 mask_p[np.flatnonzero(cand)[ok_pair]] = True
                 corridor_48 |= mask_p.reshape(g4, g4, g4)
@@ -1001,12 +906,6 @@ def build_v9_crop_targets(
         else:
             pseudo_voxel = np.ones((side, side, side), dtype=bool)
 
-    # Keep the fixed-size cloud for audits and the existing augmentation RNG
-    # sequence. Dense placement uses only the packed bilinear samples below.
-    clouds = []
-    retained = np.full(n_sheets, -1, dtype=np.int32)
-    dense_groups = []
-    dense_areas = []
     pts_list: list[np.ndarray] = []
     nrm_list: list[np.ndarray] = []
     val_list: list[np.ndarray] = []
@@ -1017,18 +916,7 @@ def build_v9_crop_targets(
             sh["quads"], sh["normals"], sh["areas"], points_per_sheet, rng,
             local_origin_zyx=None, box_lo=1.0, box_hi=float(side - 2),
         )
-        if dense:
-            members = [r for r, s in zip(patch_records, sheet_ids) if s == sid]
-            cloud = np.concatenate([r["dense_points"] for r in members])
-            if len(cloud) < 8:
-                continue
-            retained[sid] = len(clouds)
-            clouds.append(cloud)
-            dense_areas.append(sum(m["area_in"] for m in members))
-            dense_groups.append(sh["group"])
-            if not len(p_s):
-                p_s, n_s = cloud[:, :3], cloud[:, 3:]
-        elif p_s.shape[0] < 16:
+        if p_s.shape[0] < 16:
             continue
         p_arr = np.zeros((points_per_sheet, 3), dtype=np.float32)
         n_arr = np.zeros((points_per_sheet, 3), dtype=np.float32)
@@ -1056,15 +944,7 @@ def build_v9_crop_targets(
         sheet_wid = np.zeros((0,), dtype=np.int64)
         sheet_is_pseudo = np.zeros((0,), dtype=bool)
 
-    packed = {}
-    if clouds:
-        intervals = _unique_interval_samples(interval_parts, side)
-        intervals[:, 3:5] = retained[intervals[:, 3:5].astype(np.int32)]
-        packed = dict(dense_points=np.concatenate(clouds), dense_lengths=[len(c) for c in clouds],
-                      dense_groups=dense_groups, dense_areas=dense_areas,
-                      intervals=intervals[(intervals[:, 3:5] >= 0).all(1)])
     return {
-        **packed,
         "target_band": target_band,
         "code": code,
         "target_normal": normal_int8,
@@ -1276,7 +1156,6 @@ class AtlasV9Dataset(Dataset):
         side: int | None = None,
         jitter_vx: int = DEFAULT_JITTER_VX,
         points_per_sheet: int = 256,
-        dense_placement: bool = False,
         multi_sheet_prob: float = 0.85,
         certified_window_prob: float | None = None,
         scroll_balance_alpha: float = 0.5,
@@ -1289,7 +1168,6 @@ class AtlasV9Dataset(Dataset):
         rank: int = 0,
         sample_offset: int = 0,
         enable_intensity_aug: bool = True,
-        indexed_training: bool = False,
         densified_manifest: str | None = None,
         pseudo_manifests: list[str] | tuple[str, ...] | None = None,
         pseudo_prob: float = 0.0,
@@ -1304,16 +1182,11 @@ class AtlasV9Dataset(Dataset):
         assert split in ("train", "val"), f"Unsupported split={split!r}"
         self.side = int(side if side is not None else index_data.get("side", SIDE))
         self.split = split
-        self.indexed_training = indexed_training
-        if indexed_training and (split != "train" or jitter_vx or multiview_every_n_batches or dense_placement):
-            raise ValueError("Indexed teacher preparation requires fixed single-view training windows")
         self.cache_dir = str(cache_dir) if cache_dir else None
         self.cache_writes = bool(cache_writes)
         self.worker_cache_mb = int(worker_cache_mb)
         self.jitter_vx = int(jitter_vx) if split == "train" else 0
         self.points_per_sheet = int(points_per_sheet)
-        self.dense_placement = dense_placement and split == "train"
-        self.train_patch_graph = index_data.get("train_patch_graph", {}) if self.dense_placement else {}
         self.scroll_balance_alpha = float(scroll_balance_alpha) if split == "train" else 0.0
         self.scroll_balance_min_count = max(0, int(scroll_balance_min_count)) if split == "train" else 0
         self.batch_size = max(1, int(batch_size))
@@ -1357,7 +1230,7 @@ class AtlasV9Dataset(Dataset):
             self.primary_prob = float(multi_sheet_prob)
             self.primary_windows = [w for w in self.windows if int(w.get("n_patches", 0)) >= 2]
             self.other_windows = [w for w in self.windows if int(w.get("n_patches", 0)) == 1]
-        self.epoch_length = int(epoch_length) if split == "train" and not indexed_training else len(self.windows)
+        self.epoch_length = int(epoch_length) if split == "train" else len(self.windows)
 
         # Retain scroll balancing independently within each pool.
         self.primary_probs = self._compute_pool_probs(
@@ -1368,10 +1241,10 @@ class AtlasV9Dataset(Dataset):
         )
 
         # Optional densified regular train windows & standalone 224^3 pseudo cubes (train only)
-        self.pseudo_prob = float(pseudo_prob) if split == "train" and not indexed_training else 0.0
+        self.pseudo_prob = float(pseudo_prob) if split == "train" else 0.0
         self.pseudo_prob_final = (
             float(pseudo_prob_final)
-            if pseudo_prob_final is not None and split == "train" and not indexed_training
+            if pseudo_prob_final is not None and split == "train"
             else None
         )
         self.pseudo_anneal_start_step = int(pseudo_anneal_start_step)
@@ -1381,7 +1254,7 @@ class AtlasV9Dataset(Dataset):
         self._pseudo_items: list[dict] = []
         self._pseudo_probs: np.ndarray | None = None
 
-        if split == "train" and not indexed_training:
+        if split == "train":
             if densified_manifest:
                 dp = Path(densified_manifest)
                 if not dp.is_file():
@@ -1711,8 +1584,8 @@ class AtlasV9Dataset(Dataset):
             if pseudo_sample is not None:
                 return pseudo_sample
 
-        for attempt in range(1 if self.indexed_training else 24):
-            if self.split == "train" and not self.indexed_training:
+        for attempt in range(24):
+            if self.split == "train":
                 win = self._sample_train_window(rng)
             else:
                 win = self.windows[(idx + attempt) % len(self.windows)]
@@ -1742,7 +1615,6 @@ class AtlasV9Dataset(Dataset):
 
             patches = self.scrolls[s_idx]["patches"]
             win_wids = win.get("wrap_ids") or {}
-            graph = self.train_patch_graph.get(str(s_idx), {})
             patch_records: list[dict] = []
             for p_i in near:
                 p_idx = int(p_i)
@@ -1750,9 +1622,7 @@ class AtlasV9Dataset(Dataset):
                     xyz, valid = self._get_surface(patches[p_idx]["path"])
                 except Exception:
                     continue
-                qdata = extract_valid_quads_zyx(
-                    xyz, valid, lower_zyx, upper_zyx, jump=None if self.dense_placement else JUMP
-                )
+                qdata = extract_valid_quads_zyx(xyz, valid, lower_zyx, upper_zyx, jump=JUMP)
                 quads = qdata["quads_zyx"]
                 if quads.shape[0] == 0:
                     continue
@@ -1771,22 +1641,12 @@ class AtlasV9Dataset(Dataset):
                     "neighbors_8": qdata["neighbors_8"],
                     "wrap_id": int(win_wids.get(str(p_idx), -1)),
                 })
-                if self.dense_placement:
-                    patch_records[-1]["area_in"] = area_in
-                    label = graph.get(str(p_idx))
-                    if label is None and patch_records[-1]["wrap_id"] >= 0:
-                        # Legacy indices store only the window's main component.
-                        label = (-1, int(win_wids[str(p_idx)]))
-                    patch_records[-1]["graph_label"] = tuple(label) if label is not None else None
-                    patch_records[-1]["dense_points"] = _dense_tifxyz_points(
-                        xyz, valid, qdata["cell_rc"], low_zyx, self.side
-                    )
 
             if not patch_records:
                 continue
 
             # Append verified densified pseudo sheets (shifted by jitter, keeping human patches untouched)
-            if self._densified_by_win and not self.dense_placement:
+            if self._densified_by_win:
                 d_key = (s_idx, (lx, ly, lz))
                 d_path = self._densified_by_win.get(d_key)
                 if d_path is not None:
@@ -1840,10 +1700,9 @@ class AtlasV9Dataset(Dataset):
             s_wid = built["sheet_wrap_id"]
             s_pseudo = built["sheet_is_pseudo"]
 
-            dense_batch = {}
             flips2 = (False, False, False)
             perm2 = (0, 1, 2)
-            if self.split == "train" and not self.indexed_training:
+            if self.split == "train":
                 flips1 = tuple(bool(v) for v in rng.integers(0, 2, size=3))
                 perm1 = tuple(int(v) for v in rng.permutation(3))
                 ct, t_band, t_code, t_norm, s_pts, s_nrm, ct_pair_v1, shift_zyx = apply_oh_np_crop(
@@ -1851,14 +1710,6 @@ class AtlasV9Dataset(Dataset):
                     flips1, perm1, ct_pair_raw=ct_pair_raw, shift_zyx=shift_zyx,
                 )
                 p_vox = apply_oh_np_vol(p_vox, flips1, perm1)
-                if self.dense_placement:
-                    cloud = built["dense_points"]
-                    pts = _transform_positions(cloud[:, :3], True, self.side, flips1, perm1)
-                    intervals = built["intervals"]
-                    intervals[:, :3] = _transform_positions(intervals[:, :3], True, self.side, flips1, perm1)
-                    dense_batch = dict(dense_points=torch.from_numpy(pts), intervals=torch.from_numpy(intervals),
-                                       dense_lengths=built["dense_lengths"], dense_groups=built["dense_groups"],
-                                       dense_areas=built["dense_areas"])
                 # Independent random O_h orientation on ct_pair (relative to view 1)
                 if has_pair and ct_pair_v1 is not None:
                     flips2 = tuple(bool(v) for v in rng.integers(0, 2, size=3))
@@ -1876,7 +1727,6 @@ class AtlasV9Dataset(Dataset):
                 ct_pair_aug = None
 
             return {
-                **dense_batch,
                 "ct": torch.from_numpy(ct),
                 "target_band": torch.from_numpy(t_band),
                 "code": torch.from_numpy(t_code),
@@ -1898,46 +1748,7 @@ class AtlasV9Dataset(Dataset):
                 "val_source": str(win.get("val_source", self.split)),
             }
 
-        if self.indexed_training:
-            return None  # Never substitute another window for a failed candidate.
         raise RuntimeError(f"Failed to sample a valid {self.side}^3 crop after 24 attempts (split={self.split})")
-
-
-class DistillationDataset(AtlasV9Dataset):
-    """Draw directly from offline-approved CT origins and aligned 96³ phase targets."""
-
-    def __init__(self, index_data, split, *, target_dir, manifest, **kwargs):
-        super().__init__(index_data, split, **kwargs)
-        if split != "train" or self.jitter_vx or self.multiview_every_n_batches or self.dense_placement:
-            raise ValueError("Cached targets require fixed, single-view training windows")
-        self.target_dir = Path(target_dir)
-        self.windows = manifest["windows"]
-        if not self.windows or manifest["side"] != self.side:
-            raise ValueError("Empty distillation pool or incorrect target size")
-        allowed = {(w["scroll_idx"], tuple(w["low_xyz"])) for w in index_data["train_windows"]}
-        for w in self.windows:
-            if (w["scroll_idx"], tuple(w["low_xyz"])) not in allowed:
-                raise ValueError("Distillation target outside the training split")
-            if not (self.target_dir / f"{int(w['id'])}.npy").is_file():
-                raise FileNotFoundError(f"Missing cached target {w['id']}")
-        self.probs = self._compute_pool_probs(
-            self.windows, self.scroll_balance_alpha, self.scroll_balance_min_count
-        )
-
-    def __getitem__(self, idx):
-        rng = self._sample_rng(idx)
-        w = self.windows[int(rng.choice(len(self.windows), p=self.probs))]
-        ct = self.fixed_ct(w)
-        target = np.load(self.target_dir / f"{int(w['id'])}.npy", allow_pickle=False)
-        if target.shape != (self.side // 2,) * 3 or target.dtype != np.float32:
-            raise ValueError(f"Invalid cached target {w['id']}")
-        flips = tuple(bool(v) for v in rng.integers(0, 2, size=3))
-        perm = tuple(int(v) for v in rng.permutation(3))
-        ct = apply_oh_np_vol(ct, flips, perm)
-        target = apply_oh_np_vol(target, flips, perm)
-        if self.enable_intensity_aug:
-            ct = apply_nonlinear_ct_aug(ct, rng)
-        return dict(ct=torch.from_numpy(ct), teacher_phase=torch.from_numpy(target[None]))
 
 
 def collate_v9_batch(items: list[dict]) -> dict:
@@ -2003,17 +1814,7 @@ def collate_v9_batch(items: list[dict]) -> dict:
         mv_flips2 = torch.zeros((3,), dtype=torch.bool)
         mv_perm2 = torch.tensor((0, 1, 2), dtype=torch.long)
 
-    dense_batch = {}
-    if "dense_points" in items[0]:
-        dense_batch = dict(
-            dense_points=torch.cat([it["dense_points"] for it in items]),
-            intervals=[it["intervals"] for it in items],
-            dense_lengths=[it["dense_lengths"] for it in items],
-            dense_groups=[it["dense_groups"] for it in items],
-            dense_areas=[it["dense_areas"] for it in items],
-        )
     return {
-        **dense_batch,
         "ct": ct,
         "target_band": target_band,
         "code": code,
