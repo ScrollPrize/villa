@@ -580,6 +580,53 @@ TEST_CASE("Coarse Inpaint leaves unsolved off-lattice exclusions masked")
     fs::remove_all(dir, ignored);
 }
 
+TEST_CASE("A correction can hold selected input vertices while its neighbors move")
+{
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-protect-" + util::newUuid());
+    writeSheets(dir, {64});
+    const cv::Point excluded(2, 2), pin(8, 6), moved(7, 6);
+    writeMaskedPlane(dir / "source", excluded);
+    vcr::zarr::OpenOptions options;
+    options.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
+    const auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, options);
+    PointCollections corrections;
+    corrections.addCollection("pull");
+    corrections.addPoint("pull", {48.f, 44.f, 70.f});
+    nlohmann::json params{{"grow_steps", 0}, {"resume_opt", "skip"}, {"correction_weight", 10},
+                          {"thread_limit", 1}, {"min_area_cm", 0}};
+    const auto run = [&](const PointCollections& edits) {
+        auto source = load_quad_from_tifxyz(dir / "source", SURF_LOAD_IGNORE_MASK);
+        return std::unique_ptr<QuadSurface>(tracer(*volume.array, 1.f, {64, 64, 64}, params,
+                                                  1.f, source.get(), {}, {}, edits));
+    };
+    const auto shifted = [](QuadSurface& out, cv::Point cell) {
+        const auto offset = out.meta.at("grid_offset").get<std::vector<int>>();
+        return cell + cv::Point(offset[0], offset[1]);
+    };
+    const auto original = load_quad_from_tifxyz(dir / "source")->pointsForStorage().clone();
+    auto free = run(corrections);
+    REQUIRE(free);
+    CHECK(free->rawPoints()(shifted(*free, pin)) != original(pin));
+    params["protected_vertices"] = {{8, 6}, {6, 6}};
+    auto held = run(corrections);
+    REQUIRE(held);
+    for (auto cell : {pin, cv::Point(6, 6)})
+        CHECK(held->rawPoints()(shifted(*held, cell)) == original(cell));
+    CHECK(held->rawPoints()(shifted(*held, moved)) != original(moved));
+    CHECK(held->vertexMask()(shifted(*held, excluded)) == 0);
+    CHECK(held->channel("growth_exclusions").at<uint8_t>(shifted(*held, excluded)) == 255);
+    CHECK_THROWS_AS(run(PointCollections{}), std::invalid_argument);
+    params["growth_scale"] = 1;
+    CHECK_THROWS_AS(run(corrections), std::invalid_argument);
+    params.erase("growth_scale");
+    for (const auto& cells : nlohmann::json::parse("[[], [[1]], [[-1,6]], [[15,6]], [[8.5,6]], [[2,2]], [[0,0]]]")) {
+        params["protected_vertices"] = cells;
+        CHECK_THROWS_AS(run(corrections), std::invalid_argument);
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
 TEST_CASE("A masked generation survives rewind without limiting later growth")
 {
     const fs::path dir = fs::temp_directory_path() / ("vc-grow-rewind-" + util::newUuid());
