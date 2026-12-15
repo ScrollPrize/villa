@@ -54,6 +54,45 @@ def test_rotate_then_back_restores_the_canvas(tmp_path):
     np.testing.assert_allclose(restored[inner], layers[2][inner], atol=1e-3)
 
 
+def _synthetic_prediction(h, w):
+    """A uint8 stand-in for an ink prediction: blurred strokes on three text lines, background 0."""
+    img = np.zeros((h, w), np.float32)
+    rng = np.random.default_rng(1)
+    for row in (h // 4, h // 2, 3 * h // 4):
+        x = 10
+        while x < w - 14:
+            stroke = int(rng.integers(3, 9))
+            img[row - 6:row + 6, x:x + stroke] = 1.0
+            x += stroke + int(rng.integers(3, 8))
+    img = ndi.gaussian_filter(img, 1.5)
+    return np.rint(255.0 * img / img.max()).astype(np.uint8)
+
+
+def test_rotate_then_back_keeps_a_prediction_at_oblique_angles(tmp_path):
+    # The full round trip users rely on: rotate the render upright, predict, rotate the prediction back.
+    # A "model" that returns its input layer stands in for inference, so any loss comes from the two
+    # bilinear resamplings, which is the interpolation error this test bounds.
+    pred = _synthetic_prediction(120, 160)
+    for tilt in (23.0, 135.0, -158.0):                # rotate angles -23, -135 and +158 degrees
+        case = tmp_path / f"t{tilt}"
+        case.mkdir()
+        seg = _tilted_segment(case, tilt)
+        render = case / "render.zarr"
+        ZarrWriter.create(render, shape=(3, 120, 160), chunks=(3, 64, 64), dtype=np.uint8, auth=None)[:] = pred
+        meta = upright.rotate_volume(seg, render, case / "up.zarr")
+        assert meta["angle_deg"] % 90.0 != 0.0, meta["angle_deg"]
+        tifffile.imwrite(case / "pred_up.tif", np.asarray(open_node(str(case / "up.zarr"))[1]))
+        assert upright.rotate_back(case / "up.zarr", case / "pred_up.tif", case / "pred.tif") == (120, 160)
+        restored = np.squeeze(np.asarray(images.read(case / "pred.tif"))).astype(np.float32)
+        inner = (slice(2, 118), slice(2, 158))        # the outermost pixels blend with the zero padding
+        err = np.abs(restored[inner] - pred[inner].astype(np.float32))
+        assert err.mean() < 3.0, (tilt, meta["angle_deg"], err.mean())
+        assert err.max() < 32.0, (tilt, meta["angle_deg"], err.max())
+        ink, ink_back = pred[inner] >= 128, restored[inner] >= 128
+        iou = (ink & ink_back).sum() / (ink | ink_back).sum()
+        assert iou > 0.9, (tilt, meta["angle_deg"], iou)
+
+
 def test_back_is_exact_at_quarter_turns(tmp_path):
     img = np.random.default_rng(0).integers(1, 255, (7, 9)).astype(np.uint8)
     for angle in (90.0, -90.0, 180.0):
