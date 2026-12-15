@@ -31,7 +31,7 @@ def head_model(width, hidden, layers, dropout, classes=3):
     parts = [nn.LayerNorm(width)]
     for k in range(layers):
         parts += [nn.Linear(width if k == 0 else hidden, hidden), nn.GELU(), nn.Dropout(dropout)]
-    return nn.Sequential(*parts, nn.Linear(hidden, classes))
+    return nn.Sequential(*parts, nn.Linear(hidden if layers else width, classes))
 
 
 class PoolTransformer(nn.Module):
