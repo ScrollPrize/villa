@@ -25,8 +25,9 @@ The captures below were made with an earlier build using sample `PHerc0800`, seg
 When an Inpaint result drifts away from the traced edges of a hole, try a second
 run with `"inpaint_rim_consensus": true` in the parameters file. Save it separately
 and compare both surfaces against the scan. Use the native grid (`growth_scale`
-zero) and set `normal_grid_path` to grids that resolve the one-voxel support
-threshold.
+zero) and set `normal_grid_path` to a streamed store or a local store with
+`xy`, `xz` and `yz` directories. Slice spacing must be positive and at most
+two volume voxels to resolve the one-voxel support threshold.
 
 ```sh
 vc_grow_seg_from_seed -v prediction.zarr -p params.json \
@@ -41,11 +42,46 @@ vertices at each end. All four estimates must agree on which way to move along
 the local normal. The move is half the smallest suggested distance, capped at
 four voxels and scaled by the fraction of the 5 × 5 neighborhood occupied by
 weak or unsupported fills. The tracer then scores support on the resulting
-geometry. Original vertices stay fixed.
+geometry. Original vertices stay fixed. A proposed move that would make a
+valid tifxyz vertex unreadable on reload is skipped.
 
 The edges can give a misleading estimate near a fold. A correction can increase
 the error, and agreement alone cannot establish that the fill stayed on the
 same sheet.
+
+**Using a second trace over a hole**
+
+If another trace covers the missing area, run the command above with
+`"inpaint_reference_path": "/path/to/other.tifxyz"` in the parameters file.
+Leave `inpaint_rim_consensus` off. Both surfaces must use the same scan,
+origin, axis order and voxel resolution. Grid rows and columns need not match.
+There is no automatic registration or check of sheet identity. Use a single
+surface per input and inspect the overlap on the scan first. The same native
+grid and normal grid requirements apply to both options. A requested grid
+level must exist.
+
+For each newly filled four-connected hole the tracer looks for a closed
+eight-neighbour rim. At least 80% of that rim must meet the other trace
+within four voxels along the local normal. The tracer searches 16 voxels
+in both directions at every filled vertex. There must be a single
+intersection and its distance must be at most eight voxels. Both
+ways of triangulating the reference must give depths within two voxels of
+each other and normals aligned within 30 degrees, allowing either winding.
+The rim matches and the interior must lie on the same connected set of
+reference quads. Quads with an edge longer than 40 voxels are ignored.
+
+The tracer moves only the filled vertices, by 75% of the mean depth along
+the normal, at most six voxels. If a check fails or a move risks turning
+over an adjacent triangle, the entire hole keeps the standard fill. Check
+`inpaint_reference` in the output `meta.json` for accepted and skipped holes
+and the number of vertices moved. The `large_disagreements` count identifies
+holes skipped at the eight-voxel check. For every skipped hole, `review`
+gives its zero-based top-left `row` and `column`, bounding box dimensions
+in grid cells, filled cell count and reason. Use these coordinates to
+inspect a `large_disagreement` or an otherwise `unverified` match.
+Support is scored on the final geometry.
+Keep the standard result for comparison. Nearby layers can pass these
+geometric checks, so verify the result against the CT slices and fibres.
 
 **methods**
 

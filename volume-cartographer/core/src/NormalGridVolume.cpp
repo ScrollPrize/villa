@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 #include <random>
@@ -288,17 +290,28 @@
          mutable std::atomic<uint64_t> range_over_cap_checks{0}, range_trimmed_at{0};
          mutable std::mutex range_trim_mutex;
 
-         pimpl(const std::string& path, int requested_level, bool allow_range_reads)
+         pimpl(const std::string& path, int requested_level, bool allow_range_reads, Validation validation)
             : base_path(path), range_reads_allowed(allow_range_reads) {
             load_remote_marker();
             if (!ensure_local_file("metadata.json")) {
                 throw std::runtime_error(missing_file_error("metadata.json"));
             }
             metadata = nlohmann::json::parse(std::ifstream(fs::path(base_path) / "metadata.json"));
+            const bool strict = validation == Validation::Strict;
+            // Validate before narrowing to int, clamping the level, or turning
+            // invalid scale/spacing into one. Read from the selected metadata.
+            const auto integer = [&](const char* key, int fallback, int low, int high) {
+                if (!strict) return metadata.value(key, fallback);
+                const auto value = metadata.value(key, nlohmann::json(fallback));
+                if (!value.is_number_integer() || value < low || value > high)
+                    throw std::invalid_argument(std::string("Invalid normal-grid metadata: ") + key);
+                return value.get<int>();
+            };
             multiscale = metadata.value("format", std::string()) == "normal-grid-multiscale";
             if (multiscale) {
-                const int min_level = metadata.value("min-level", 0);
-                const int max_level = metadata.value("max-level", 0);
+                constexpr int last_level = std::numeric_limits<int>::digits - 1; // 1 << level must fit
+                const int min_level = integer("min-level", 0, 0, last_level);
+                const int max_level = integer("max-level", 0, min_level, last_level);
                 selected_level = std::clamp(requested_level, min_level, max_level);
                 if (selected_level != requested_level) {
                     std::cerr << "warning: normal_grid_level=" << requested_level
@@ -324,9 +337,11 @@
                 }
 
                 metadata = std::move(level_metadata);
-                const int derived_scale = std::max(1, metadata.value("derived-scale", 1 << selected_level));
+                if (strict) integer("derived-level", selected_level, selected_level, selected_level);
+                const int scale = 1 << selected_level;
+                const int derived_scale = std::max(1, integer("derived-scale", scale, scale, scale));
                 coordinate_scale = 1.0 / static_cast<double>(derived_scale);
-                sparse_volume = std::max(1, metadata.value("sparse-volume", 1));
+                sparse_volume = std::max(1, integer("sparse-volume", 1, 1, std::numeric_limits<int>::max()));
                 const double level_step = metadata.value("spiral-step", 20.0);
                 output_spiral_step = level_step / coordinate_scale;
             } else {
@@ -338,10 +353,20 @@
                               << "; using level 0. A multiscale store can be derived from a local copy with"
                               << " vc_gen_normalgrids pyramid -i <store> -o <multiscale store>" << std::endl;
                 }
-                sparse_volume = metadata.value("sparse-volume", 1);
+                sparse_volume = integer("sparse-volume", 1, 1, std::numeric_limits<int>::max());
                 output_spiral_step = metadata.value("spiral-step", 20.0);
             }
 
+            // A missing plane must not look like a region without predictions.
+            // Streamed stores populate the directory tree on demand.
+            if (strict && !remote) {
+                for (int plane = 0; plane < 3; ++plane) {
+                    const auto dir = (fs::path(base_path) / relative_grid_path(plane, 0)).parent_path();
+                    std::error_code ec;
+                    if (!fs::is_directory(dir, ec))
+                        throw std::invalid_argument("Missing normal-grid directory: " + dir.string());
+                }
+            }
         }
 
         ~pimpl() {
@@ -1222,7 +1247,10 @@
         : NormalGridVolume(path, 0, reads) {}
 
     NormalGridVolume::NormalGridVolume(const std::string& path, int level, Reads reads)
-        : pimpl_(std::make_unique<pimpl>(path, level, reads == Reads::AsConfigured)) {}
+        : NormalGridVolume(path, level, reads, Validation::Default) {}
+
+    NormalGridVolume::NormalGridVolume(const std::string& path, int level, Reads reads, Validation validation)
+        : pimpl_(std::make_unique<pimpl>(path, level, reads == Reads::AsConfigured, validation)) {}
  
     std::optional<NormalGridVolume::GridQueryResult> NormalGridVolume::query(const cv::Point3f& point, int plane_idx) const {
         return pimpl_->query(point, plane_idx);

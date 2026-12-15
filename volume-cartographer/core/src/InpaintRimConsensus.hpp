@@ -2,6 +2,7 @@
 
 #include <opencv2/core.hpp>
 #include <vc_object_store/geometry/Geometry.hpp>
+#include <vc_reader/tifxyz.hpp>
 
 #include <algorithm>
 #include <array>
@@ -44,6 +45,42 @@ inline double rimOffset(const cv::Mat_<cv::Vec3f>& points, const cv::Mat_<uchar>
     return (estimate - cv::Vec3d(points(cell))).dot(normal);
 }
 
+// Bound each tangential displacement to less than one third of the
+// corresponding triangle altitude. The projected affine displacement
+// gradient then has norm < 1, even when all three vertices move together.
+// Check both triangulations of every incident quad before applying updates.
+inline bool preservesRimOrientation(const cv::Mat_<cv::Vec3f>& points,
+                                    cv::Point cell, const cv::Vec3f& updated)
+{
+    const cv::Vec3d a(points(cell));
+    const auto d = cv::Vec3d(updated) - a;
+    const auto safe = [&](cv::Point p, cv::Point q) {
+        if (!vc::geometry::validSurfacePoint(points(p)) ||
+            !vc::geometry::validSurfacePoint(points(q))) return true;
+        const cv::Vec3d b(points(p)), c(points(q));
+        const auto n = (b - a).cross(c - a);
+        return 3.0 * cv::norm(n.cross(d)) * cv::norm(c - b) < n.dot(n);
+    };
+    for (int dy : {-1, 1})
+        for (int dx : {-1, 1}) {
+            const auto x = cell + cv::Point(dx, 0), y = cell + cv::Point(0, dy);
+            const auto xy = cell + cv::Point(dx, dy);
+            if (!safe(x, y) || !safe(x, xy) || !safe(xy, y)) return false;
+        }
+    return true;
+}
+
+inline cv::Vec3d fillNormal(const cv::Mat_<cv::Vec3f>& points, cv::Point cell)
+{
+    const auto tangent = [&](cv::Point axis) {
+        const auto a = points(cell - axis), b = points(cell + axis);
+        if (!vc::geometry::validSurfacePoint(a) || !vc::geometry::validSurfacePoint(b))
+            return cv::Vec3d(0, 0, 0);
+        return cv::Vec3d(b) - cv::Vec3d(a);
+    };
+    return cv::normalize(tangent({1, 0}).cross(tangent({0, 1})));
+}
+
 // Only move a new vertex when all four opposing pairs of rims put the
 // surface on the same side of the fill. Keep the smaller displacement,
 // damping it where the prediction supports most of the nearby vertices.
@@ -67,13 +104,7 @@ inline size_t repairInpaintFromRim(cv::Mat_<cv::Vec3f>& points,
                     if (filled(j, i) && distance(j, i) > supportedDistance) ++weak;
             if (!weak) continue;
 
-            const auto tangent = [&](cv::Point axis) {
-                const auto a = points(cell - axis), b = points(cell + axis);
-                if (!vc::geometry::validSurfacePoint(a) || !vc::geometry::validSurfacePoint(b))
-                    return cv::Vec3d(0, 0, 0);
-                return cv::Vec3d(b) - cv::Vec3d(a);
-            };
-            const auto normal = cv::normalize(tangent(axes[0]).cross(tangent(axes[1])));
+            const auto normal = fillNormal(points, cell);
             double delta = rimOffset(points, filled, cell, axes[0], normal);
             for (size_t i = 1; i < axes.size() && delta != 0; ++i) {
                 const double other = rimOffset(points, filled, cell, axes[i], normal);
@@ -83,7 +114,11 @@ inline size_t repairInpaintFromRim(cv::Mat_<cv::Vec3f>& points,
             if (delta == 0) continue;
             const double move = std::clamp(0.5 * delta, -4.0, 4.0) * (weak / 25.0);
             const cv::Vec3f updated(cv::Vec3d(points(cell)) + move * normal);
-            if (updated != points(cell) && vc::geometry::validSurfacePoint(updated))
+            if (updated == points(cell) || !vc::geometry::validSurfacePoint(updated)) continue;
+            // The object store allows negative X/Y, but tifxyz treats them
+            // as missing. Never lose a readable fill on a save and reload.
+            if (vcr::tifxyz::vertexValid(points(cell).val) && !vcr::tifxyz::vertexValid(updated.val)) continue;
+            if (preservesRimOrientation(points, cell, updated))
                 updates.emplace_back(cell, updated);
         }
     }

@@ -4,6 +4,7 @@
 #include "vc/tracer/SheetGrowth.hpp"
 #include "GrowPatchStraightLoss.hpp"
 #include "InpaintRimConsensus.hpp"
+#include "InpaintReference.hpp"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -12,6 +13,7 @@
 #include "vc/core/util/Geometry.hpp"
 #include "vc/core/util/OpenCvCompat.hpp"
 #include "vc/core/util/GrowthMask.hpp"
+#include "vc/core/util/ImageMat.hpp"
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/tracer/SurfaceModeling.hpp"
@@ -51,6 +53,8 @@
 #include "vc/core/PointCollections.hpp"
 #include "vc/tracer/NeuralTracerConnection.h"
 #include "vc_reader/array.hpp"
+#include "vc_reader/publication.hpp"
+#include "vc_reader/tifxyz.hpp"
 
 #define LOSS_STRAIGHT 1
 #define LOSS_DIST 2
@@ -399,6 +403,42 @@ static QuadSurface* finish_resume_surface(QuadSurface* working, const cv::Vec2f&
     output->setChannel("mask", mask);
     output->setChannel("growth_exclusions", marker);
     return output;
+}
+
+// The raw grid has no seam markers. In-memory surfaces can carry component
+// ranges directly, while a tifxyz import can have them only in its metadata.
+static bool has_disconnected_components(const QuadSurface& surface)
+{
+    return surface.components().size() > 1 || surface_components(surface.meta).size() > 1;
+}
+
+static vc::tracer::InpaintTransfer transfer_inpaint_depth(
+    cv::Mat_<cv::Vec3f>& points, const cv::Mat_<uchar>& filled, const std::filesystem::path& path)
+{
+    vcr::files::recoverDirectory(path);
+    vcr::tifxyz::Reader reader(path.string());
+    const auto [rows, cols] = reader.shape();
+    if (rows < 2 || cols < 2 || rows > std::numeric_limits<int>::max() / cols)
+        throw std::invalid_argument("inpaint_reference_path needs a two-dimensional grid that fits OpenCV labels");
+    if (surface_components(reader.metadata().document()).size() > 1)
+        throw std::invalid_argument("inpaint_reference_path cannot cross disconnected reference components");
+    if (!cv::countNonZero(filled)) return {};
+
+    // Borrow the reader's XYZ buffer for this pass instead of loading another
+    // QuadSurface and its copies of hidden vertices.
+    auto stored = reader.whole();
+    cv::Mat_<cv::Vec3f> grid(cv::Mat(int(rows), int(cols), CV_32FC3, stored.xyz.data()));
+    for (size_t i = 0; i < stored.valid.size(); ++i)
+        if (!stored.valid[i]) stored.xyz[3 * i] = -1.f;
+    // A vertex mask takes precedence over older growth exclusions, as on resume.
+    const auto exclusions = path / "growth_exclusions.tif";
+    if (!std::filesystem::exists(path / "mask.tif") && std::filesystem::exists(exclusions)) {
+        const auto marker = vc::core::util::imageMat(vcr::sources::readImagePage(exclusions.string(), 0));
+        if (marker.type() != CV_8UC1 || marker.size() != grid.size())
+            throw std::invalid_argument("reference growth_exclusions must match the grid and be 8-bit");
+        grid.setTo(cv::Scalar::all(-1), marker);
+    }
+    return vc::tracer::repairInpaintFromReference(points, filled, grid);
 }
 
 // Tracer inpaint's support flags on the surface it returns: for each vertex a
@@ -1996,9 +2036,27 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
     const bool rimConsensus = params.value("inpaint_rim_consensus", false);
-    if (rimConsensus && (!resume_surf || !params.value("inpaint", false) ||
-                         params.value("growth_scale", 0) != 0 || !params.contains("normal_grid_path")))
-        throw std::invalid_argument("inpaint_rim_consensus requires native-grid Inpaint with a resume surface and normal grids");
+    const bool transfer = params.contains("inpaint_reference_path");
+    if (transfer && (rimConsensus || !params.at("inpaint_reference_path").is_string() ||
+                     params.at("inpaint_reference_path").get_ref<const std::string&>().empty()))
+        throw std::invalid_argument("inpaint_reference_path needs a tifxyz directory and cannot be combined with inpaint_rim_consensus");
+    const bool refineFill = rimConsensus || transfer;
+    const std::string option = transfer ? "inpaint_reference_path" : "inpaint_rim_consensus";
+    if (refineFill) {
+        if (!resume_surf || !params.value("inpaint", false) ||
+            (params.contains("growth_scale") && params.at("growth_scale") != 0) ||
+            !params.contains("normal_grid_path") || !params.at("normal_grid_path").is_string() ||
+            params.at("normal_grid_path").get_ref<const std::string&>().empty())
+            throw std::invalid_argument(option + " requires native-grid Inpaint with a resume surface and normal grids");
+        if (has_disconnected_components(*resume_surf))
+            throw std::invalid_argument(option + " cannot cross disconnected resume surface components");
+        for (const char* key : {"normal_grid_level", "normal_grid_scale"}) {
+            if (!params.contains(key)) continue;
+            const auto& level = params.at(key);
+            if (!level.is_number_integer() || level < 0 || level > 5)
+                throw std::invalid_argument(option + " requires an integer normal-grid level in [0, 5]");
+        }
+    }
     const auto growthMethod = params.value("growth_method", std::string("default"));
     if (growthMethod != "default") {
         if (growthMethod != "projection" && growthMethod != "streamline")
@@ -2239,9 +2297,15 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             params.value("normal_grid_level", params.value("normal_grid_scale", growth_scale_level)),
             0,
             5);
-        ngv = std::make_unique<vc::core::util::NormalGridVolume>(
-            params["normal_grid_path"].get<std::string>(),
-            normal_grid_level);
+        using Grid = vc::core::util::NormalGridVolume;
+        ngv = std::make_unique<Grid>(params.at("normal_grid_path").get<std::string>(), normal_grid_level,
+                                     Grid::Reads::AsConfigured,
+                                     refineFill ? Grid::Validation::Strict : Grid::Validation::Default);
+        if (refineFill) {
+            const double spacing = ngv->sliceSpacing() / ngv->coordinateScale();
+            if (!(spacing > 0 && 0.5 * spacing <= INPAINT_SUPPORTED_DIST))
+                throw std::invalid_argument(option + " requires normal-grid spacing in (0, 2] voxels");
+        }
         std::cout << "Loaded normal grid level " << ngv->level()
                   << " (coordinate_scale=" << ngv->coordinateScale()
                   << ", output_spiral_step=" << ngv->outputSpiralStep()
@@ -2373,7 +2437,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         std::cout << "seed val " << origin << " " << int(seed_value) << std::endl;
     }
 
-    auto timer = new ALifeTime("search & optimization ...");
+    auto timer = std::make_unique<ALifeTime>("search & optimization ...");
 
     // fringe contains all 2D points around the edge of the patch where we might expand it
     // cands will contain new points adjacent to the fringe that are candidates to expand into
@@ -2439,7 +2503,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         // surface as it was before inpainting (a hole's ROI never sees another
         // hole's fill), and the results are written back in contour order, so
         // the output does not depend on thread count or scheduling.
-        const cv::Mat_<cv::Vec3f> source_points = result_points.clone();
+        cv::Mat_<cv::Vec3f> source_points = result_points.clone();
         struct HoleResult {
             cv::Rect roi;
             cv::Mat_<uchar> mask;
@@ -2570,9 +2634,20 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         std::cout << "ROI inpaint completed: " << inpaint_count
                   << " holes, " << inpaint_skip << " skipped" << std::endl;
 
+        std::optional<vc::tracer::InpaintTransfer> transferReport;
+        if (transfer) {
+            // Whole-slice downloads can fail without a range-read failure.
+            // Do not project a reference onto a solve missing its constraints.
+            if (normal_grid_read_failures() || ngv->cacheStats().fetchFailures)
+                throw std::runtime_error("inpaint_reference_path could not read normal grids");
+            source_points.release();
+            hole_results.clear();
+            transferReport = transfer_inpaint_depth(
+                result_points, inpaint_repairs, params.at("inpaint_reference_path").get<std::string>());
+            std::cout << "Inpaint reference: accepted " << transferReport->accepted << ", skipped "
+                      << transferReport->skipped << ", moved " << transferReport->moved << " vertices" << std::endl;
+        }
         if (rimConsensus) {
-            if (0.5 * ngv->sliceSpacing() / ngv->coordinateScale() > INPAINT_SUPPORTED_DIST)
-                throw std::invalid_argument("inpaint_rim_consensus needs normal grids fine enough to measure support");
             // These measurements affect geometry. Unlike the final support
             // report, a read failure here must not publish a changed fill.
             const auto distance = vc::core::util::sheetSupportDistance(
@@ -2605,9 +2680,26 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         surf->meta["max_gen"] = stop_gen;
         // ROI-only inpainting runs no growth generations, so time_limit_s does not apply.
         surf->meta["stop_reason"] = "roi_inpaint";
+        if (transferReport) {
+            using Region = vc::tracer::InpaintTransfer::Region;
+            auto review = nlohmann::json::array();
+            for (const auto& region : transferReport->regions) {
+                if (region.decision == Region::Accepted) continue;
+                const auto& box = region.bounds;
+                review.push_back({{"row", box.y}, {"column", box.x}, {"rows", box.height},
+                                  {"columns", box.width}, {"filled_cells", region.cells},
+                                  {"reason", region.decision == Region::LargeDisagreement
+                                               ? "large_disagreement" : "unverified"}});
+            }
+            surf->meta["inpaint_reference"] = {{"accepted_holes", transferReport->accepted},
+                                               {"skipped_holes", transferReport->skipped},
+                                               {"large_disagreements", transferReport->largeDisagreements},
+                                               {"review", std::move(review)},
+                                               {"moved_cells", transferReport->moved}};
+        }
         surf->meta["elapsed_time_s"] = f_timer.seconds();
 
-        delete timer;
+        timer.reset();
         const cv::Size exact_output_size = exact_growth_output_size(
             surf,
             use_growth_scale ? growth_scale_factor : 1,
@@ -3755,9 +3847,9 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     if (stop_reason == "running")
         stop_reason = "fringe_empty";
 
-    // create_surface_from_state reads its elapsed time from *timer, so delete timer only after it.
+    // create_surface_from_state reads its elapsed time from *timer.
     QuadSurface* surf = create_surface_from_state();
-    delete timer;
+    timer.reset();
 
     const double area_est_vx2 = ([&] { const auto& points = *std::as_const(*surf).rawPointsPtr(); return vc::geometry::surfaceGridArea(points.rows, points.cols,
             [&](int64_t r, int64_t c) -> const cv::Vec3f& { return points(int(r), int(c)); },
