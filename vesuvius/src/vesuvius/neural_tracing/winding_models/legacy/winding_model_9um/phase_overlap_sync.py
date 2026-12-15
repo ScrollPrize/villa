@@ -123,7 +123,7 @@ _PROBE_CONTEXT = None
 def _initialize_probe_worker(context):
     global _PROBE_CONTEXT
 
-    from vesuvius.neural_tracing.winding_models.infer_winding_volume import (
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.infer_winding_volume import (
         _NativePhaseCacheReader,
     )
 
@@ -464,3 +464,29 @@ def build_phase_overlap_offsets(args, rays, model_cfg, scratch):
             "limit; inspect output synchronization diagnostics before raising "
             "--phase-sync-max-correction", flush=True)
     return correction.astype(np.float32), stats
+
+
+def sync_tiled_phase_blocks(
+    tiles: list[dict],
+    *,
+    taper_margin_96: int = 8,
+    band_thresh_z2: float = 0.35,
+    align_band_thresh: float = 0.50,
+    umbilicus_96_yx: tuple[float, float] | None = None,
+    branch_cut_angle_rad: float = 0.0,
+) -> dict[str, object]:
+    """Run band_p-weighted Z_2 sign-sync + continuous offset sync on raw phi_96 tiles
+    followed by ONE global circular alignment (shared with atlas_surface.tiled_stitch)."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+        stitch_tiles_volume,
+    )
+
+    return stitch_tiles_volume(
+        tiles,
+        taper_margin_96=taper_margin_96,
+        band_thresh_z2=band_thresh_z2,
+        align_band_thresh=align_band_thresh,
+        umbilicus_96_yx=umbilicus_96_yx,
+        branch_cut_angle_rad=branch_cut_angle_rad,
+    )
+
