@@ -2302,6 +2302,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                      Grid::Reads::AsConfigured,
                                      refineFill ? Grid::Validation::Strict : Grid::Validation::Default);
         if (refineFill) {
+            if (ngv->level() != normal_grid_level &&
+                (params.contains("normal_grid_level") || params.contains("normal_grid_scale")))
+                throw std::invalid_argument(option + ": requested normal-grid level " +
+                                            std::to_string(normal_grid_level) + " is unavailable");
             const double spacing = ngv->sliceSpacing() / ngv->coordinateScale();
             if (!(spacing > 0 && 0.5 * spacing <= INPAINT_SUPPORTED_DIST))
                 throw std::invalid_argument(option + " requires normal-grid spacing in (0, 2] voxels");

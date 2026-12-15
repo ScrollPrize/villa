@@ -570,6 +570,9 @@ TEST_CASE("Inpaint refinements validate the selected normal-grid pyramid level")
     std::ofstream(grid / "metadata.level1.json") << level;
     params["normal_grid_level"] = 1.5;
     CHECK_THROWS_WITH_AS(solve(), doctest::Contains("normal-grid level"), std::invalid_argument);
+    // Level 1 is complete, but it cannot satisfy an explicit request for level 2.
+    params["normal_grid_level"] = 2;
+    CHECK_THROWS_WITH_AS(solve(), doctest::Contains("requested normal-grid level"), std::invalid_argument);
     params["normal_grid_level"] = 1;
     for (int minLevel : {-1, 2, 32}) {
         auto bad = root;
@@ -624,6 +627,10 @@ TEST_CASE("Reference Inpaint uses the visible grid and scores the saved position
     QuadSurface reference(points, {.25f,.25f});
     reference.save(dir / "reference", true);
     params["inpaint_reference_path"] = (dir / "reference").string();
+    // A single-scale store cannot satisfy an explicit request for level 1.
+    params["normal_grid_scale"] = 1;
+    CHECK_THROWS_WITH_AS(solve(params), doctest::Contains("requested normal-grid level"), std::invalid_argument);
+    params.erase("normal_grid_scale");
     auto result = solve(params);
     REQUIRE(result);
     CHECK(result->meta.at("inpaint_reference").at("accepted_holes") == 1);
