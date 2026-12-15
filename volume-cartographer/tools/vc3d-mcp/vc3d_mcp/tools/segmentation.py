@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional, TypedDict
+from typing import Annotated, Any, Literal, Optional, TypedDict
 
 from mcp.server.fastmcp import Context
+from pydantic import Field
 
 from ..core import mcp, _call, _wait_for_job, _strip_none
 
@@ -146,7 +147,7 @@ async def vc3d_grow_surface_from_seed(
     output_tag: str = "paths",
     wait: bool = False,
     ctx: Optional[Context] = None,
-    rng_seed: Optional[int] = None,
+    rng_seed: Optional[Annotated[int, Field(strict=True, ge=0, le=4294967295)]] = None,
 ) -> dict[str, Any]:
     """Create a new surface by growing it from a 3D seed point
     (headless GrowPatch). Async: returns a jobId; the new surface's UUID is the
