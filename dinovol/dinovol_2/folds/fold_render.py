@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from dinovol_2.folds.fold_probe import Table, cell_features, turn_weight, unsym6, unsym_pair
+from dinovol_2.folds.fold_probe import Table, cell_features, fold_fields, turn_weight
 from dinovol_2.winding.dense_features import level_placement
 from dinovol_2.winding.train import head_model
 
@@ -70,9 +70,9 @@ def main(argv=None):
         layers[name] = np.round(255 / (1 + np.exp(-out[:, 0].reshape(h, w)))).astype(np.uint8)
         layers[name][empty.reshape(h, w)] = 0
         if classes == 14:  # --planes3: the fold weight of the predicted planes (turn_weight) and the peak (255 = 2 x scale)
-            pair = unsym_pair(out[:, 7:13].astype(np.float64))
-            weight = turn_weight(unsym6(out[:, 1:7].astype(np.float64)), pair[:, 0], pair[:, 1])
-            peak = np.clip(out[:, 13] / 2, 0, 1)
+            f = fold_fields(torch.from_numpy(out).double())
+            weight = turn_weight(f['normal'], f['limbs'][:, 0], f['limbs'][:, 1]).numpy()
+            peak = np.clip(f['peak'].numpy() / 500, 0, 1)
             for page, v in ((name + '-weight', weight), (name + '-peak', peak)):
                 v[empty] = 0
                 layers[page] = np.round(255 * v.reshape(h, w)).astype(np.uint8)

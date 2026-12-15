@@ -208,25 +208,64 @@ def sym6(e):
     return np.stack([e[:, i] * e[:, j] for i, j in SYM], 1) * f
 
 
-def unsym6(c):
-    """(n, 6) -> the leading eigenvector (n, 3) of the symmetric matrix."""
-    m = np.zeros((len(c), 3, 3))
+def torch_or_numpy(fn):
+    """Lets a torch function take and return numpy arrays too (float64 on the CPU)."""
+    def wrapped(*arrays):
+        if isinstance(arrays[0], torch.Tensor):
+            return fn(*arrays)
+        return fn(*(torch.from_numpy(np.asarray(a, np.float64)) for a in arrays)).numpy()
+    return wrapped
+
+
+def sym_matrix(c):
+    """(..., 6) sym6 coefficients -> (..., 3, 3) symmetric matrices."""
+    m = c.new_zeros((*c.shape[:-1], 3, 3))
     for k, (i, j) in enumerate(SYM):
-        v = c[:, k] / (1 if i == j else np.sqrt(2))
-        m[:, i, j] = m[:, j, i] = v
-    return np.linalg.eigh(m)[1][:, :, -1]
+        m[..., i, j] = m[..., j, i] = c[..., k] / (1 if i == j else np.sqrt(2))
+    return m
+
+
+def eigh3(m, sweeps=8):
+    """Eigen-decomposition of symmetric 3 x 3 matrices (..., 3, 3) by cyclic Jacobi rotations, vectorized (batched
+    eigh of cuSOLVER fails at these batch sizes): eigenvalues ascending (..., 3) and eigenvectors as columns, as
+    torch.linalg.eigh returns them."""
+    m = m.clone()
+    v = torch.eye(3, dtype=m.dtype, device=m.device).expand_as(m).clone()
+    for _ in range(sweeps):
+        for p, q in ((0, 1), (0, 2), (1, 2)):
+            theta = 0.5 * torch.atan2(2 * m[..., p, q], m[..., q, q] - m[..., p, p])
+            c, s = torch.cos(theta), torch.sin(theta)
+            j = torch.eye(3, dtype=m.dtype, device=m.device).expand_as(m).clone()
+            j[..., p, p], j[..., q, q], j[..., p, q], j[..., q, p] = c, c, s, -s
+            m = j.transpose(-1, -2) @ m @ j
+            v = v @ j
+    w, order = torch.sort(torch.diagonal(m, dim1=-2, dim2=-1), dim=-1)
+    return w, torch.gather(v, -1, order[..., None, :].expand_as(v))
+
+
+@torch_or_numpy
+def unsym6(c):
+    """(..., 6) e e^T -> the leading eigenvector (..., 3) of the symmetric matrix (sign arbitrary)."""
+    return eigh3(sym_matrix(c))[1][..., -1]
 
 
 PEAK_SCALE = 250.0  # voxels: the peak target is peak / PEAK_SCALE (the fold model's window)
 
 
+@torch_or_numpy
+def turn_angle(normal, na, nb):
+    """The turn (radians) of the three planes: pi - beta_A - beta_B (beta: a limb normal's angle to the fold-plane
+    normal; hairpin pi, right angle pi / 2, flat 0; the limb normals alone cannot tell 0 from pi)."""
+    beta = lambda n: torch.arccos((n * normal).sum(-1).abs().clamp(0, 1))
+    return np.pi - beta(na) - beta(nb)
+
+
+@torch_or_numpy
 def turn_weight(normal, na, nb):
-    """Fold weight from the three planes: the turn T = 180 deg - beta_A - beta_B (beta: a limb normal's angle to the
-    fold-plane normal; hairpin 180, right angle 90, flat 0; the limb normals alone cannot tell 0 from 180) tapered by a
-    raised cosine: cos^2 T for T > 90 deg (1 at 180), 0 for T <= 90."""
-    beta = lambda n: np.arccos(np.clip(np.abs((n * normal).sum(-1)), 0, 1))
-    turn = np.pi - beta(na) - beta(nb)
-    return np.where(turn > np.pi / 2, np.cos(turn) ** 2, 0.0)
+    """Fold weight of the three planes: turn_angle T tapered by a raised cosine, cos^2 T for T > 90 deg (1 at 180),
+    0 for T <= 90."""
+    turn = turn_angle(normal, na, nb)
+    return torch.where(turn > np.pi / 2, torch.cos(turn) ** 2, 0.0)
 
 
 def plane_targets(args, planes, rows, axes=None):
@@ -303,18 +342,23 @@ def localize_loss(out, at, bag, weight, args):
     return (per * weight).sum() / weight.sum().clamp_min(1e-6)
 
 
+@torch_or_numpy
 def unsym_pair(c):
-    """(n, 6) n_A n_A^T + n_B n_B^T -> the two unit normals (n, 2, 3), up to order and signs: the eigenvectors u, v
+    """(..., 6) n_A n_A^T + n_B n_B^T -> the two unit normals (..., 2, 3), up to order and signs: the eigenvectors u, v
     (eigenvalues 1 + c, 1 - c, c = n_A . n_B) give n = (sqrt(1 + c) u +- sqrt(1 - c) v) / sqrt(2)."""
-    m = np.zeros((len(c), 3, 3))
-    f = np.array([1, 1, 1, np.sqrt(0.5), np.sqrt(0.5), np.sqrt(0.5)])
-    for k, (i, j) in enumerate(SYM):
-        m[:, i, j] = m[:, j, i] = c[:, k] * f[k]
-    w, v = np.linalg.eigh(m)
-    a = np.sqrt(np.clip(w[:, 2], 0, None))[:, None] * v[:, :, 2]
-    b = np.sqrt(np.clip(w[:, 1], 0, None))[:, None] * v[:, :, 1]
-    n = np.stack([a + b, a - b], 1)
-    return n / np.linalg.norm(n, axis=-1, keepdims=True).clip(1e-12)
+    w, v = eigh3(sym_matrix(c))
+    a = w[..., 2:3].clamp_min(0).sqrt() * v[..., 2]
+    b = w[..., 1:2].clamp_min(0).sqrt() * v[..., 1]
+    n = torch.stack([a + b, a - b], -2)
+    return n / n.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+
+def fold_fields(out):
+    """--planes3 head outputs (n, 14, torch) -> dict of fold probability, plane normal (n, 3), limb normals (n, 2, 3,
+    unordered), turn (radians) and peak (level-0 voxels from the token along the closing direction)."""
+    normal, limbs = unsym6(out[:, 1:7]), unsym_pair(out[:, 7:13])
+    return dict(fold=torch.sigmoid(out[:, 0]), normal=normal, limbs=limbs,
+                turn=turn_angle(normal, limbs[:, 0], limbs[:, 1]), peak=out[:, 13] * PEAK_SCALE)
 
 
 def geometry_report(o, truth, args):
