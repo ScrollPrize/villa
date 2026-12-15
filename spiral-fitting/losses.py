@@ -642,7 +642,13 @@ def get_symmetric_dirichlet_loss(slice_to_spiral_transform, dr_per_winding, oute
     inverse_term = (trace_g + 2.0 * inverse_eps) / (det_g + inverse_eps * trace_g + inverse_eps ** 2)
     energy = (trace_g + inverse_term - 4.0).clamp(min=0.0)
     # Per-sample cap so a single near-degenerate sample doesn't dominate the batch mean / gradient.
-    energy = energy.clamp(max=1.e2)
+    cap = 1.e2
+    if cfg.get('loss_sym_dirichlet_cap_mode', 'hard') == 'log':
+        # Past the cap the energy keeps growing logarithmically, so a strongly degenerate sample still
+        # has a (bounded, scale-invariant) restoring gradient instead of none.
+        energy = torch.where(energy > cap, cap * (1.0 + torch.log(energy.clamp(min=cap) / cap)), energy)
+    else:
+        energy = energy.clamp(max=cap)
     record_loss_samples('sym_dirichlet', spiral_zyx, energy)
     return energy.mean()
 

@@ -1788,6 +1788,12 @@ class FitContext:
                 torch.nan_to_num_(p.grad, nan=0.0, posinf=0.0, neginf=0.0)
         self.nonfinite_grad_steps += step_had_nonfinite.to(self.nonfinite_grad_steps.dtype)
 
+    def _flow_z_step_scale(self):
+        if not self.config.get('optimizer_flow_z_step_isotropic', False):
+            return 1.0
+        extent = (self.spiral_and_transform.flow_max_corner_zyx - self.spiral_and_transform.flow_min_corner_zyx).float()
+        return float(extent[1] / extent[0])
+
     def _clip_flow_grads(self):
         """Robustly clip both flow lattices' gradients per stage (see
         lazy_moment_adamw.robust_clip_) and keep the thresholds and clipped
@@ -3712,7 +3718,15 @@ class FitContext:
         # complete an optimizer update.
         self.theta_crossing_map.assert_no_pending_potential_errors()
         self.step_timer.start('opt')
+        z_step_scale = self._flow_z_step_scale()
+        if z_step_scale != 1.0:
+            flow_z_before = [p.detach()[:, 0].clone() for p in self.spiral_and_transform.flow_field.flows]
         self.optimiser.step()
+        if z_step_scale != 1.0:
+            with torch.no_grad():
+                for p, before in zip(self.spiral_and_transform.flow_field.flows, flow_z_before):
+                    p[:, 0] = before + (p[:, 0] - before) * z_step_scale
+            del flow_z_before
         self.step_timer.stop('opt')
         self.optimiser.zero_grad(set_to_none=True)
         self.lr_scheduler.step()

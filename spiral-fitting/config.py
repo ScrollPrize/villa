@@ -578,6 +578,11 @@ class Config:
         self.dense_normals_finite_difference_epsilon = 8.0
         self.fiber_directions_finite_difference_epsilon = 8.0
         self.model_sym_dirichlet_finite_difference_epsilon = 4.0
+        # 'hard': per-sample energy clamped at 100 (no gradient past it); 'log': logarithmic growth past 100.
+        self.loss_sym_dirichlet_cap_mode = "hard"
+        # Scale the flow field's z-channel optimiser step by (radial flow extent / z flow extent), so a step
+        # moves a point the same number of voxels along z as radially whatever the z window.
+        self.optimizer_flow_z_step_isotropic = False
         self.optimizer_weight_decay_gap_expander = 0.01
         self.optimizer_weight_decay_flow_field = 0.0
         self.loss_start_patch_dt = 25000
