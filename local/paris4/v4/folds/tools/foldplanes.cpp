@@ -36,7 +36,31 @@
 //      registered to the painting) and pulled only slightly across it within the slice (sigma 1600 vx: it may move to
 //      where the surface is smoothest and the turn strongest).
 //    Per vertex the score (fold vs flat over the whole window) is information only, no pass / fail.
-// Out: <out>/<name>_planes.tsv (one row per vertex), <name>_planes.obj (one group per trace), <name>_slice_<m512|0|p512>
+// 4./5. Per vertex after the solve (frame fixed), on its own window of RC = 250 voxels (Gaussian sigma RC/2, as the
+//    data windows), residuals as E_fold, two models:
+//    curve: a fold bent around a hinge line parallel to e_t at c0 along e_c from the vertex, closing towards sigma e_c
+//      (sigma = +-1). At (s, c) (c = (x - X) . e_c) the polar angle phi = atan2(s, sigma (c - c0)) clamped to
+//      [phi_a, phi_b] (phi_a in [-90, 0] deg: the s < 0 limb, phi_b in [0, 90]: the s > 0 limb, independent) gives the
+//      normal cos(phi) sigma e_c + sin(phi) e_v: radial in the hinge (phi_a < phi < phi_b), each limb rigid beyond it.
+//      Levenberg-Marquardt on phi_a, phi_b, c0 in [-RC, RC] (the fit range: a hinge further out is not observed; starts
+//      sigma +-1 x c0 -RC/2, 0, RC/2, phi -+|Theta|/2): e_curve. hinge_c = sigma c0 = distance from the vertex to the hinge line along the
+//      closing direction close_x/y/z = sigma e_c (> 0: the vertex lies between the limbs, the bend is hinge_c out).
+//      With the hinge out of the window it is exactly the limbs model below.
+//      Then smoothed along the plane, one Ceres solve per trace (frames and positions fixed): one closing direction per
+//      trace (sigma per vertex = the sign of e_c . the trace's turn_w-weighted mean closing direction), unknowns phi_a,
+//      phi_b, c0 per vertex; data = the curve's residuals on the vertex's 64-sample window (as the surface solve), 0.3 x
+//      neighbour differences (rows and columns) of phi_a, phi_b (sigma 5 deg) and of the hinge line position X + c0 e_c
+//      along e_c (sigma 50 voxels): where the hinge lies outside a vertex's window its neighbours carry it in. Must
+//      converge (else an error). e_curve, turn_w, the limbs and the model choice use the smoothed curve.
+//    limbs: two rigid sheets, normal cos(a) e_c + sin(a) e_v with an angle per side of the plane (theta_a: s < 0,
+//      theta_b: s > 0), each the closed-form best fit (2 x 2 eigenproblem) to the window's samples outside the curve's
+//      hinge (the turn zone phi_a < phi < phi_b); e_limbs = their misfit on all samples, the turn zone included (the
+//      turn's fibres and crossings count against them without bending them).
+//    turn_w = the share of the window's weight in the curve's turn zone.
+//    model_raw = 1 (limbs) where the limbs are nearly parallel (phi_b - phi_a >= 150 deg: a hairpin; any lesser turn
+//    keeps the curve) and the bend is not established: turn_w < 5 %, or the hinge at the edge of the fit range (|hinge_c| >= 0.98 RC),
+//    or e_limbs <= e_curve; else 0 (the curve). model = model_raw by majority over +-3 rows along the trace (same col).
+// Out: <out>/<name>_planes.tsv (one row per vertex; the columns of steps 4, 5 at the end), <name>_planes.obj (one group per trace), <name>_slice_<m512|0|p512>
 // .obj/.mtl/.jpg (the CT planes at -512, 0, +512 voxels along the slice normal as textured quads),
 // <name>_planes.jpg: CT at -512, -256, 0, +256, +512 voxels along the slice normal around the folds with the mesh cut by each plane (yellow
 // |Theta| 0 -> red 180 deg; grey = a corner without data), painted trace outlined cyan on the 0 panel.
@@ -63,11 +87,12 @@ struct Frame {
 struct Cell {
     cv::Vec3d X;
     Frame f;
-    double theta = 0, L = 0, w = 0, score = 0, eFlat = 0, eFold = 0;
+    double theta = 0, L = 0, w = 0, score = 0, eFlat = 0, eFold = 0, thA = 0, thB = 0, eLimbs = 0, phA = 0, phB = 0, c0 = 0, eCurve = 0, turnW = 0;
+    int sigma = 1;
     int n = 0;
     bool data = false;  // >= 100 samples in the window
 };
-constexpr double kDeg = 180. / M_PI, STEP = 64, MU = .1, MUR = .3;  // MU: start priors, MUR: surface solve regularisation
+constexpr double kDeg = 180. / M_PI, STEP = 64, MU = .1, MUR = .3, RC = 250;  // RC: the curve / limbs window (steps 4/5)  // MU: start priors, MUR: surface solve regularisation
 
 template <class T>
 T turnT(const T& s, const T& L, const T& w)
@@ -197,6 +222,145 @@ void energies(const Window& win, const cv::Vec3d& X, const Frame& f, double thet
     c.eFlat = nn / win.W - ev(0);
     c.score = c.eFlat - c.eFold;
 }
+
+// steps 4/5 (header): curve around a hinge line at c0 along e_c with independent limbs; limbs outside its turn zone
+inline double curvePhi(const cv::Vec3d& r, const Frame& f, double c0, int sigma)
+{
+    return std::atan2(r.dot(f.ev), sigma * (r.dot(f.ec) - c0));
+}
+void curveResiduals(const Window& win, const cv::Vec3d& X, const Frame& f, const double* q, int sigma, std::vector<double>& out)
+{
+    out.clear();
+    for (std::size_t i = 0; i < win.s.size(); ++i) {
+        const Sample& p = *win.s[i];
+        const double phi = std::clamp(curvePhi(p.p - X, f, q[2], sigma), q[0], q[1]);
+        const cv::Vec3d m = std::cos(phi) * sigma * f.ec + std::sin(phi) * f.ev, c = p.n.cross(m);
+        const double k = std::sqrt(win.w[i] / win.W);
+        out.insert(out.end(), {k * c[0], k * c[1], k * c[2], k * p.d.dot(m)});
+    }
+}
+void curveFit(const Window& win, Cell& c, double theta0, double R)
+{
+    c.eCurve = INFINITY;
+    const double lo[3] = {-M_PI / 2, 0, -R}, hi[3] = {0, M_PI / 2, R}, h[3] = {1e-4, 1e-4, 1.};
+    const double t0 = std::clamp(.5 * std::abs(theta0), .02, M_PI / 2);
+    std::vector<double> r, r2, rj;
+    for (const int sg : {1, -1})
+        for (const double cs : {-R / 2, 0., R / 2}) {
+            double q[3] = {-t0, t0, cs}, lambda = 1e-3;
+            const auto cost = [&](const double* x, std::vector<double>& v) {
+                curveResiduals(win, c.X, c.f, x, sg, v);
+                double e = 0;
+                for (double z : v) e += z * z;
+                return e;
+            };
+            double e = cost(q, r);
+            for (int it = 0; it < 50; ++it) {
+                cv::Mat J(int(r.size()), 3, CV_64F);
+                for (int k = 0; k < 3; ++k) {
+                    double x[3] = {q[0], q[1], q[2]};
+                    const double hk = x[k] + h[k] > hi[k] ? -h[k] : h[k];
+                    x[k] += hk;
+                    curveResiduals(win, c.X, c.f, x, sg, rj);
+                    for (std::size_t i = 0; i < r.size(); ++i) J.at<double>(int(i), k) = (rj[i] - r[i]) / hk;
+                }
+                const cv::Mat rv(int(r.size()), 1, CV_64F, r.data()), A = J.t() * J, g = J.t() * rv;
+                bool improved = false;
+                for (int tries = 0; tries < 10 && !improved; ++tries) {
+                    cv::Mat Ad = A.clone();
+                    for (int k = 0; k < 3; ++k) Ad.at<double>(k, k) += lambda * (A.at<double>(k, k) + 1e-9) + 1e-12;
+                    cv::Mat dq;
+                    cv::solve(Ad, -g, dq, cv::DECOMP_CHOLESKY);
+                    double x[3];
+                    for (int k = 0; k < 3; ++k) x[k] = std::clamp(q[k] + dq.at<double>(k), lo[k], hi[k]);
+                    const double e2 = cost(x, r2);
+                    if (e2 < e) {
+                        const double rel = (e - e2) / std::max(e, 1e-12);
+                        std::copy(x, x + 3, q);
+                        r.swap(r2);
+                        e = e2;
+                        lambda = std::max(1e-7, lambda / 3);
+                        improved = true;
+                        if (rel < 1e-7) it = 50;
+                    } else
+                        lambda *= 4;
+                }
+                if (!improved) break;
+            }
+            if (e < c.eCurve) { c.eCurve = e; c.phA = q[0]; c.phB = q[1]; c.c0 = q[2]; c.sigma = sg; }
+        }
+}
+void limbsFit(const Window& win, Cell& c)
+{
+    // per side the 2 x 2 matrix sum w (n n^T - d d^T) in the (e_c, e_v) basis over the samples outside the curve's turn
+    // zone; best angle = its top eigenvector
+    double A[2][3] = {};
+    c.turnW = 0;
+    for (std::size_t i = 0; i < win.s.size(); ++i) {
+        const Sample& q = *win.s[i];
+        const cv::Vec3d r = q.p - c.X;
+        const double phi = curvePhi(r, c.f, c.c0, c.sigma);
+        if (phi > c.phA && phi < c.phB) { c.turnW += win.w[i] / win.W; continue; }
+        const int side = r.dot(c.f.ev) > 0;
+        const double n0 = q.n.dot(c.f.ec), n1 = q.n.dot(c.f.ev), d0 = q.d.dot(c.f.ec), d1 = q.d.dot(c.f.ev), w = win.w[i];
+        A[side][0] += w * (n0 * n0 - d0 * d0);
+        A[side][1] += w * (n0 * n1 - d0 * d1);
+        A[side][2] += w * (n1 * n1 - d1 * d1);
+    }
+    const double a = .5 * std::atan2(2 * A[0][1], A[0][0] - A[0][2]), b = .5 * std::atan2(2 * A[1][1], A[1][0] - A[1][2]);
+    double e = 0;
+    for (std::size_t i = 0; i < win.s.size(); ++i) {
+        const Sample& q = *win.s[i];
+        const double t = (q.p - c.X).dot(c.f.ev) > 0 ? b : a;
+        const cv::Vec3d m = std::cos(t) * c.f.ec + std::sin(t) * c.f.ev;
+        const double nm = q.n.dot(m), dm = q.d.dot(m);
+        e += win.w[i] * (q.n.dot(q.n) - nm * nm + dm * dm);
+    }
+    c.thA = a;
+    c.thB = b;
+    c.eLimbs = e / win.W;
+}
+
+// step 5 smoothing: the curve's data term per vertex (frame, position, sigma fixed), unknowns phi_a, phi_b, c0
+struct CurveData {
+    std::vector<cv::Vec3d> p, n, d;
+    std::vector<double> k;
+    cv::Vec3d X, ev, ec;
+    double sigma = 1;
+    template <class T>
+    bool operator()(const T* q, T* r) const
+    {
+        using std::atan2;
+        using std::cos;
+        using std::sin;
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            const cv::Vec3d x = p[i] - X;
+            T phi = atan2(T(x.dot(ev)), T(sigma) * (T(x.dot(ec)) - q[2]));
+            if (phi < q[0]) phi = q[0];
+            if (phi > q[1]) phi = q[1];
+            const T cs = cos(phi) * sigma, sn = sin(phi);
+            T m[3];
+            for (int j = 0; j < 3; ++j) m[j] = cs * ec[j] + sn * ev[j];
+            const T c0 = n[i][1] * m[2] - n[i][2] * m[1], c1 = n[i][2] * m[0] - n[i][0] * m[2], c2 = n[i][0] * m[1] - n[i][1] * m[0];
+            r[4 * i] = k[i] * c0;
+            r[4 * i + 1] = k[i] * c1;
+            r[4 * i + 2] = k[i] * c2;
+            r[4 * i + 3] = k[i] * (d[i][0] * m[0] + d[i][1] * m[1] + d[i][2] * m[2]);
+        }
+        return true;
+    }
+};
+struct CurveSmooth {  // neighbours a, b: phi_a, phi_b differences, hinge line position along e_c of a
+    double ka, kh, base, ecab;  // base = (X_a - X_b) . ec_a, ecab = ec_b . ec_a
+    template <class T>
+    bool operator()(const T* a, const T* b, T* r) const
+    {
+        r[0] = ka * (a[0] - b[0]);
+        r[1] = ka * (a[1] - b[1]);
+        r[2] = kh * (T(base) + a[2] - b[2] * ecab);
+        return true;
+    }
+};
 
 // surface solve terms. Position blocks: 0 the vertex, a0/a1 and t0/t1 the row / column neighbours the tangents are
 // taken between (0 = the vertex itself at a border); block qi: Theta, log L, log w.
@@ -584,9 +748,9 @@ int main(int argc, char** argv)
         hash[key(int(std::floor(S[i].p[0] / HC)), int(std::floor(S[i].p[1] / HC)), int(std::floor(S[i].p[2] / HC)))]
             .push_back(int(i));
     std::cerr << S.size() - nCross << " strip points (fibre directions), " << nCross << " crossings, " << secs(t0) << " s\n";
-    const auto window = [&](const cv::Vec3d& c, std::size_t cap) {
+    const auto window = [&](const cv::Vec3d& c, std::size_t cap, double Rw) {
         std::vector<int> idx;
-        const int r = int(std::ceil(R / HC));
+        const int r = int(std::ceil(Rw / HC));
         const int cx = int(std::floor(c[0] / HC)), cy = int(std::floor(c[1] / HC)), cz = int(std::floor(c[2] / HC));
         for (int z = cz - r; z <= cz + r; ++z)
             for (int y = cy - r; y <= cy + r; ++y)
@@ -594,7 +758,7 @@ int main(int argc, char** argv)
                     const auto it = hash.find(key(x, y, z));
                     if (it == hash.end()) continue;
                     for (int i : it->second)
-                        if (cv::norm(S[i].p - c) <= R) idx.push_back(i);
+                        if (cv::norm(S[i].p - c) <= Rw) idx.push_back(i);
                 }
         std::sort(idx.begin(), idx.end());
         // crossings and fibre points separately: cap / 2 each (even stride), each kind half the total weight
@@ -608,7 +772,7 @@ int main(int argc, char** argv)
             for (std::size_t k = 0; k < ik.size(); k += stride) {
                 const double d = cv::norm(S[ik[k]].p - c);
                 w.s.push_back(&S[ik[k]]);
-                w.w.push_back(std::exp(-d * d / (2 * (R / 2) * (R / 2))));
+                w.w.push_back(std::exp(-d * d / (2 * (Rw / 2) * (Rw / 2))));
                 Wk[kind] += w.w.back();
             }
         }
@@ -636,7 +800,7 @@ int main(int argc, char** argv)
 #pragma omp parallel for schedule(dynamic)
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         const Node& nd = nodes[i];
-        const Window win = window(nd.X, 1500);
+        const Window win = window(nd.X, 1500, R);
         Frame F{cv::normalize(P.cross(nd.c)), P, {}};
         F.ec = F.ev.cross(F.et);
         Fit fit{win, nd.X, F, {}, {}, {}};
@@ -669,7 +833,7 @@ int main(int argc, char** argv)
                     cells[i][at].data = false;
                     continue;
                 }
-                const Window win = window(X0, 1500);
+                const Window win = window(X0, 1500, R);
                 Fit fit{win, X0, pc.f, {}, {}, {}};
                 std::fill(fit.free, fit.free + 7, true);
                 const double sg[7] = {100, .15, .15, .15, 30 / kDeg, .5, .5};
@@ -734,7 +898,7 @@ int main(int argc, char** argv)
 #pragma omp parallel for schedule(dynamic)
         for (int i = r0; i < r1; ++i)
             for (int k = 0; k < NC; ++k)
-                wins[std::size_t(i - r0) * NC + k] = window(cv::Vec3d(X[vid(i, k)].data()), 64);
+                wins[std::size_t(i - r0) * NC + k] = window(cv::Vec3d(X[vid(i, k)].data()), 64, R);
         // one orientation for all frames of the trace: (e_v, Theta) and (-e_v, -Theta) are the same fold; flood fill
         // over the grid from the drawn line's first vertex, flipping a vertex that disagrees with the one it is reached from
         {
@@ -905,17 +1069,112 @@ int main(int argc, char** argv)
                 c.theta = Q[v][0];
                 c.L = std::exp(Q[v][1]);
                 c.w = std::exp(Q[v][2]);
-                const Window win = window(c.X, 1500);
+                const Window win = window(c.X, 1500, R), winC = window(c.X, 1500, RC);
                 c.n = int(win.s.size());
                 if (c.n) energies(win, c.X, c.f, c.theta, c.L, c.w, c);
+                if (!winC.s.empty()) {
+                    curveFit(winC, c, c.theta, RC);
+                    limbsFit(winC, c);
+                }
                 c.data = c.n >= 100;
             }
+        // step 5 smoothing (header)
+        {
+            cv::Vec3d ref(0, 0, 0), ref2(0, 0, 0);
+            for (int i = r0; i < r1; ++i)
+                for (int k = 0; k < NC; ++k) {
+                    const Cell& c = res[vid(i, k)];
+                    if (!c.n) continue;
+                    ref += c.turnW * c.sigma * c.f.ec;
+                    ref2 += double(c.sigma) * c.f.ec;
+                }
+            if (cv::norm(ref) < 1e-9) ref = ref2;
+            std::vector<std::array<double, 3>> cq(std::size_t(nr) * NC);
+            ceres::Problem cp;
+            std::vector<CurveData*> cd(std::size_t(nr) * NC, nullptr);
+#pragma omp parallel for schedule(dynamic)
+            for (int i = r0; i < r1; ++i)
+                for (int k = 0; k < NC; ++k) {
+                    Cell& c = res[vid(i, k)];
+                    const std::size_t u = std::size_t(i - r0) * NC + k;
+                    const int sg = c.f.ec.dot(ref) < 0 ? -1 : 1;
+                    if (sg != c.sigma) { c.sigma = sg; std::swap(c.phA, c.phB); c.phA = -std::abs(c.phA); c.phB = std::abs(c.phB); }
+                    cq[u] = {c.phA, c.phB, c.c0};
+                    const Window win = window(c.X, 64, RC);
+                    if (win.s.empty()) continue;
+                    auto* f = new CurveData;
+                    f->X = c.X; f->ev = c.f.ev; f->ec = c.f.ec; f->sigma = sg;
+                    for (std::size_t j = 0; j < win.s.size(); ++j) {
+                        f->p.push_back(win.s[j]->p); f->n.push_back(win.s[j]->n); f->d.push_back(win.s[j]->d);
+                        f->k.push_back(std::sqrt(win.w[j] / win.W));
+                    }
+                    cd[u] = f;
+                }
+            for (std::size_t u = 0; u < cd.size(); ++u) {
+                if (cd[u]) cp.AddResidualBlock(new ceres::AutoDiffCostFunction<CurveData, ceres::DYNAMIC, 3>(cd[u], int(4 * cd[u]->p.size())), nullptr, cq[u].data());
+                else cp.AddParameterBlock(cq[u].data(), 3);
+                cp.SetParameterLowerBound(cq[u].data(), 0, -M_PI / 2); cp.SetParameterUpperBound(cq[u].data(), 0, 0);
+                cp.SetParameterLowerBound(cq[u].data(), 1, 0); cp.SetParameterUpperBound(cq[u].data(), 1, M_PI / 2);
+                cp.SetParameterLowerBound(cq[u].data(), 2, -RC); cp.SetParameterUpperBound(cq[u].data(), 2, RC);
+            }
+            for (int i = r0; i < r1; ++i)
+                for (int k = 0; k < NC; ++k)
+                    for (const auto [di, dk] : {std::pair{1, 0}, std::pair{0, 1}}) {
+                        if (i + di >= r1 || k + dk >= NC) continue;
+                        const Cell &a = res[vid(i, k)], &b = res[vid(i + di, k + dk)];
+                        auto* f = new CurveSmooth{MUR / (5 / kDeg), MUR / 50, (a.X - b.X).dot(a.f.ec), b.f.ec.dot(a.f.ec)};
+                        cp.AddResidualBlock(new ceres::AutoDiffCostFunction<CurveSmooth, 3, 3, 3>(f), nullptr,
+                                            cq[std::size_t(i - r0) * NC + k].data(), cq[std::size_t(i + di - r0) * NC + k + dk].data());
+                    }
+            ceres::Solver::Options co;
+            co.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
+            co.sparse_linear_algebra_library_type = ceres::SUITE_SPARSE;
+            co.num_threads = 4;
+            co.max_num_iterations = 1000;
+            co.function_tolerance = 1e-5;
+            ceres::Solver::Summary cs;
+            ceres::Solve(co, &cp, &cs);
+            if (cs.termination_type != ceres::CONVERGENCE)
+                throw std::runtime_error("trace " + std::to_string(l) + " curve smoothing did not converge: " + cs.message);
+#pragma omp critical
+            std::cerr << "trace " << l << ": curve smoothing cost " << cs.initial_cost << " -> " << cs.final_cost << ", "
+                      << cs.iterations.size() << " iterations, " << secs(t0) << " s\n";
+#pragma omp parallel for schedule(dynamic)
+            for (int i = r0; i < r1; ++i)
+                for (int k = 0; k < NC; ++k) {
+                    Cell& c = res[vid(i, k)];
+                    const auto& q = cq[std::size_t(i - r0) * NC + k];
+                    c.phA = q[0]; c.phB = q[1]; c.c0 = q[2];
+                    const Window win = window(c.X, 1500, RC);
+                    if (win.s.empty()) continue;
+                    std::vector<double> rr;
+                    curveResiduals(win, c.X, c.f, q.data(), c.sigma, rr);
+                    c.eCurve = 0;
+                    for (double z : rr) c.eCurve += z * z;
+                    limbsFit(win, c);
+                }
+        }
     }
 
     // out: table, obj, mesh stats
     std::filesystem::create_directories(out);
+    // model choice (header, steps 4/5): raw per vertex, then the majority over +-3 rows of the trace at the same col
+    std::vector<int> modelRaw(res.size(), 0), model(res.size(), 0);
+    for (std::size_t v = 0; v < res.size(); ++v) {
+        const Cell& c = res[v];
+        modelRaw[v] = c.n && (c.phB - c.phA) * kDeg >= 150 &&
+                      (c.turnW < .05 || std::abs(c.c0) >= .98 * RC || c.eLimbs <= c.eCurve);
+    }
+    for (int l = 1; l < ncomp; ++l)
+        for (int i = first[l]; i < first[l + 1]; ++i)
+            for (int k = 0; k < NC; ++k) {
+                int votes = 0, n = 0;
+                for (int j = std::max(first[l], i - 3); j <= std::min(first[l + 1] - 1, i + 3); ++j, ++n)
+                    votes += modelRaw[std::size_t(j) * NC + k];
+                model[std::size_t(i) * NC + k] = 2 * votes > n;
+            }
     std::ofstream tsv(out + "/" + name + "_planes.tsv"), obj(out + "/" + name + "_planes.obj");
-    tsv << "trace\trow\tcol\tx\ty\tz\tev_x\tev_y\tev_z\tet_x\tet_y\tet_z\ttheta_deg\tL\tw\tscore\te_flat\te_fold\tsamples\tdata\n";
+    tsv << "trace\trow\tcol\tx\ty\tz\tev_x\tev_y\tev_z\tet_x\tet_y\tet_z\ttheta_deg\tL\tw\tscore\te_flat\te_fold\tsamples\tdata\tmodel\tmodel_raw\tturn_w\ttheta_a_deg\ttheta_b_deg\te_limbs\tphi_a_deg\tphi_b_deg\thinge_c\tclose_x\tclose_y\tclose_z\te_curve\n";
     obj << "# fold planes of " << name << ": one group per trace, grid rows along the trace x " << NC
         << " columns along the hinge axis, 64 voxels apart; vertex order = rows of " << name << "_planes.tsv\n";
     std::size_t vbase = 1;
@@ -931,7 +1190,9 @@ int main(int argc, char** argv)
                 tsv << l << '\t' << i - r0 << '\t' << k - K << '\t' << c.X[0] << '\t' << c.X[1] << '\t' << c.X[2] << '\t'
                     << c.f.ev[0] << '\t' << c.f.ev[1] << '\t' << c.f.ev[2] << '\t' << c.f.et[0] << '\t' << c.f.et[1] << '\t'
                     << c.f.et[2] << '\t' << c.theta * kDeg << '\t' << c.L << '\t' << c.w << '\t' << c.score << '\t'
-                    << c.eFlat << '\t' << c.eFold << '\t' << c.n << '\t' << c.data << '\n';
+                    << c.eFlat << '\t' << c.eFold << '\t' << c.n << '\t' << c.data << '\t' << model[std::size_t(i) * NC + k] << '\t' << modelRaw[std::size_t(i) * NC + k] << '\t' << c.turnW << '\t'
+                    << c.thA * kDeg << '\t' << c.thB * kDeg << '\t' << c.eLimbs << '\t' << c.phA * kDeg << '\t' << c.phB * kDeg << '\t' << c.sigma * c.c0 << '\t'
+                    << c.sigma * c.f.ec[0] << '\t' << c.sigma * c.f.ec[1] << '\t' << c.sigma * c.f.ec[2] << '\t' << c.eCurve << '\n';
                 obj << "v " << c.X[0] << ' ' << c.X[1] << ' ' << c.X[2] << '\n';
                 noData += !c.data;
                 if (c.data) th.push_back(std::abs(c.theta) * kDeg);
