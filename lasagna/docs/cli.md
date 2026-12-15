@@ -7,7 +7,8 @@
 Each part provides `add_args(parser)` + `from_args(args)`:
 
 - **data**: [`cli_data.py`](../cli_data.py)
-  - `--input` path to `.lasagna.json` volume manifest
+  - `--input` path or `https://` / `s3://` URL of a `.lasagna.json` volume manifest (see the README's
+    "Fitting published predictions without downloading them")
   - `--device` (default `cuda`)
   - `--seed cx cy cz` seed point in fullres voxels
   - `--model-w`, `--model-h` model extent in fullres voxels

@@ -295,6 +295,25 @@ What to expect:
   `WindingNumberAABB<Scalar, Index>`; volume-cartographer pins commit ae8f959e in `cmake/FetchLibigl.cmake`), on every
   platform. Point `LIBIGL_INCLUDE_DIR` and `EIGEN_INCLUDE_DIR` at them. The build needs more than 5.6 GB of RAM.
 
+## Fitting published predictions without downloading them
+
+`fit.py --input` takes a local `.lasagna.json` or the `https://` / `s3://` URL of a published one. Group paths that
+are relative resolve against the manifest's own directory, as in VC3D's loader. A local manifest may also give a
+group as an absolute URL. Chunks are streamed through `vc_reader` and cached, and no AWS credentials are needed for
+the open-data bucket. For example, an Offset fit from a start surface on the published PHerc0139 predictions:
+
+```bash
+python fit.py configs/offset.json ext.json --device cpu \
+  --input https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/representations/predictions/lasagna/20260102150214-lasagna-20260419180421-L2/PHerc0139-20260102150214-lasagna-20260724.lasagna.json \
+  --tifxyz-init start.tifxyz --out-dir out --model-output out/model.pt
+```
+
+`ext.json` names the external surface and its offset, for example
+`{"args": {"model-init": "ext"}, "external_surfaces": [{"path": "start.tifxyz", "offset": 1.0}]}`.
+The fit saves `--input` in its checkpoint and tifxyz metadata, so a manifest URL with embedded credentials or a
+query string (such as a presigned URL) is refused before anything is fetched. A remote manifest can't be saved back,
+and it can't use paths that only make sense next to a local copy.
+
 ## Design decisions
 
 - Minimal dependencies: PyTorch, tifffile, TensorBoard, single in-repo U-Net implementation.

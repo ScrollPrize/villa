@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from vc_reader.reader import open_zarr
 
-from lasagna_volume import ChannelGroup, LasagnaVolume
+from lasagna_volume import ChannelGroup, LasagnaVolume, is_remote_location
 
 # --- Chunk sampling statistics ---
 CHUNK_STATS_ENABLED = False
@@ -90,9 +90,23 @@ def resolve_streaming_zarr_source(
 	chunk objects live in the visible sibling tree.  Opening that visible tree
 	locally would turn every not-yet-cached chunk into Zarr's fill value.  For a
 	split cache, use the marker's authoritative remote artifact instead.
+
+	As in the native loader, a group path that is an absolute remote URL is used
+	as given, and a manifest opened from a remote location resolves relative
+	group paths against the manifest's remote directory.
 	"""
 
 	group_path = str(group.zarr_path)
+	if is_remote_location(group_path):
+		parsed = urlsplit(group_path.strip())
+		return StreamingZarrSource(
+			urlunsplit(parsed._replace(path=parsed.path.rstrip("/"))), remote=True
+		)
+	if vol.remote_base:
+		return StreamingZarrSource(
+			_join_remote_artifact_url(vol.remote_base, _safe_relative_zarr_key(group_path)),
+			remote=True,
+		)
 	marker_path = vol.path.parent / "lasagna-remote.json"
 	if marker_path.is_file():
 		# A VC3D marker means the artifact is authoritative.  A copied .zarray
@@ -1172,8 +1186,8 @@ def get_preprocessed_params(path: str) -> dict:
 	# This is a fallback only; modern manifests do not validate data at startup.
 	last_exc: Exception | None = None
 	for group_name, g in sorted(vol.groups.items(), key=lambda item: item[1].sd_fac):
-		zarr_path = str(vol.path.parent / g.zarr_path)
 		try:
+			zarr_path = resolve_streaming_zarr_source(vol, g).zarr_path
 			zsrc = open_zarr(zarr_path)
 			shape = tuple(int(v) for v in zsrc.shape)
 			Z, Y, X, _is_3d = _validate_group_zarr_shape(

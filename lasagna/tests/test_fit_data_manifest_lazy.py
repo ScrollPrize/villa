@@ -334,6 +334,102 @@ class FitDataManifestLazyTests(unittest.TestCase):
 			self.assertTrue(source.remote)
 			self.assertEqual(source.zarr_path, "https://example.test/artifacts/lasagna/surface.ome.zarr/4")
 
+	def test_streaming_source_uses_absolute_group_url_as_given(self) -> None:
+		url = "s3://bucket/artifacts/lasagna/surface.ome.zarr/4"
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = _write_manifest(root, groups=_surface_group(url + "/"))
+			vol = LasagnaVolume.load(manifest)
+
+			source = fit_data.resolve_streaming_zarr_source(vol, vol.groups["surface"])
+			self.assertEqual((source.zarr_path, source.remote), (url, True))
+
+			# The manifest's own URL wins over a marker, as in the native loader.
+			(root / "lasagna-remote.json").write_text(
+				json.dumps({"artifact_url": "https://example.test/a", "manifest_file": manifest.name}),
+				encoding="utf-8",
+			)
+			source = fit_data.resolve_streaming_zarr_source(vol, vol.groups["surface"])
+			self.assertEqual((source.zarr_path, source.remote), (url, True))
+
+	def test_remote_manifest_resolves_groups_against_its_directory(self) -> None:
+		groups = _surface_group("surface.ome.zarr/4")
+		groups["abs"] = {"zarr": "https://other.test/abs.zarr/0", "scaledown": 0, "channels": ["cos"]}
+		groups["bad"] = {"zarr": "../outside.zarr", "scaledown": 0, "channels": ["pred_dt"]}
+		with tempfile.TemporaryDirectory() as td:
+			text = _write_manifest(Path(td), groups=groups).read_text(encoding="utf-8")
+		location = "https://example.test/artifacts/lasagna/vol.lasagna.json"
+		with mock.patch(
+			"lasagna_volume._read_remote_manifest",
+			return_value=(text, "https://example.test/artifacts/lasagna"),
+		) as read:
+			vol = LasagnaVolume.load(location)
+			params = fit_data.get_preprocessed_params(location)
+
+		self.assertEqual([call.args for call in read.call_args_list], [(location,), (location,)])
+		self.assertEqual(vol.remote_base, "https://example.test/artifacts/lasagna")
+		self.assertEqual(params["volume_extent_fullres"], (32, 48, 64))
+		self.assertEqual(
+			fit_data.resolve_streaming_zarr_source(vol, vol.groups["surface"]),
+			fit_data.StreamingZarrSource(
+				"https://example.test/artifacts/lasagna/surface.ome.zarr/4", remote=True),
+		)
+		self.assertEqual(
+			fit_data.resolve_streaming_zarr_source(vol, vol.groups["abs"]).zarr_path,
+			"https://other.test/abs.zarr/0",
+		)
+		with self.assertRaisesRegex(ValueError, "safe relative path"):
+			fit_data.resolve_streaming_zarr_source(vol, vol.groups["bad"])
+		# Files beside the manifest (umbilicus_json here) have no remote rule: fail clearly.
+		with self.assertRaisesRegex(ValueError, "no local directory"):
+			vol.umbilicus_abs_path()
+		with self.assertRaisesRegex(ValueError, "cannot save a remote"):
+			vol.save()
+
+	def test_legacy_extent_probe_opens_remote_group(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			manifest = _write_manifest(Path(td), groups=_surface_group("surface.ome.zarr/4"))
+			d = json.loads(manifest.read_text(encoding="utf-8"))
+		del d["base_shape_zyx"]
+		with (
+			mock.patch(
+				"lasagna_volume._read_remote_manifest",
+				return_value=(json.dumps(d), "https://example.test/lasagna"),
+			),
+			mock.patch.object(fit_data, "open_zarr", return_value=mock.Mock(shape=(3, 4, 5, 6))) as opened,
+		):
+			params = fit_data.get_preprocessed_params("https://example.test/lasagna/vol.lasagna.json")
+
+		opened.assert_called_once_with("https://example.test/lasagna/surface.ome.zarr/4")
+		self.assertEqual(params["base_shape_zyx"], (4, 5, 6))
+
+	def test_remote_manifest_is_read_from_its_parent_store(self) -> None:
+		import lasagna_volume
+
+		store = mock.Mock()
+		store.read.return_value = b'{"version": 2, "groups": {}}'
+		with (
+			mock.patch("vc_reader.reader.ObjectStore", return_value=store) as opened,
+			mock.patch("vc_reader.reader.auth.resolve_access", return_value="access"),
+		):
+			text, base = lasagna_volume._read_remote_manifest("s3://bucket/a/b/vol.lasagna.json")
+			store.read.return_value = None
+			with self.assertRaisesRegex(FileNotFoundError, "does not exist"):
+				lasagna_volume._read_remote_manifest("s3://bucket/a/b/vol.lasagna.json")
+
+		self.assertEqual((json.loads(text)["version"], base), (2, "s3://bucket/a/b"))
+		opened.assert_called_with("s3://bucket/a/b", auth="access")
+		store.read.assert_called_with("vol.lasagna.json")
+
+	def test_remote_manifest_rejects_credentials_before_reading(self) -> None:
+		import lasagna_volume
+
+		with mock.patch("vc_reader.reader.ObjectStore") as opened:
+			for url in ("https://example.test/a/vol.lasagna.json?sig=x", "https://u:p@example.test/a/vol.lasagna.json"):
+				with self.assertRaisesRegex(ValueError, "credentials"):
+					lasagna_volume._read_remote_manifest(url)
+		opened.assert_not_called()
+
 	def test_remote_artifact_join_preserves_query_and_fragment(self) -> None:
 		self.assertEqual(
 			fit_data._join_remote_artifact_url(
