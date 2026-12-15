@@ -64,6 +64,26 @@ struct FlattenRestrict {
         out[2*n] = total[0]; out[2*n + 1] = total[1];
     }
 };
+// Whether a node of the coarser grids reaches a held node of the finer ones (itself or one next to it): 1 or 0.
+// `every`: numbers per node of `from`, the first of them over 0 where held.
+struct FlattenHeld {
+    const FlatPart* fine; const FlatPart* coarse; int64_t count; const double* from; int64_t every; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        const int64_t k = flatPart(coarse, count, n), local = n - coarse[k].first;
+        const int64_t R = local / coarse[k].grid.columns, C = local % coarse[k].grid.columns;
+        const FlattenGrid g = fine[k].grid;
+        out[n] = 0;
+        for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
+            const int64_t r = 2*R + dr, c = 2*C + dc;
+            if (r >= 0 && r < g.rows && c >= 0 && c < g.columns && from[every * (fine[k].first + r * g.columns + c)] > 0) out[n] = 1;
+        }
+    }
+};
+// No slope at the nodes held.
+struct FlattenHold {
+    const double* held; double* slope;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { if (held[n] > 0) slope[2*n] = slope[2*n + 1] = 0; }
+};
 // The slope at `count` nodes less its mean over them: those nodes do not move as a whole.
 struct FlattenCentre {
     const double* slope; int64_t count; double* out;
@@ -89,8 +109,8 @@ struct FlattenAdam {
 // nodes a side at most. A level's `own`: its unknowns; `places`: the sum of its own and all coarser ones' (integrate).
 // `cell`: the finest grids' nodes are that far apart, a level's step is as long as its nodes are apart.
 template<class B> struct Pyramid {
-    struct Level { std::vector<FlatPart> host; typename B::template Array<FlatPart> parts; int64_t nodes = 0; typename B::template Array<double> own, places, slope, mean, square; };
-    B& backend; int64_t cell; std::vector<Level> levels; typename B::template Array<double> centred;
+    struct Level { std::vector<FlatPart> host; typename B::template Array<FlatPart> parts; int64_t nodes = 0; typename B::template Array<double> own, places, slope, mean, square, held; };
+    B& backend; int64_t cell; std::vector<Level> levels; typename B::template Array<double> centred; bool holds = false;
     Pyramid(B& backend, const std::vector<FlattenGrid>& finest, int64_t cell) : backend(backend), cell(cell), centred(backend.template array<double>(8)) {
         for (bool last = false; !last;) {
             Level here;
@@ -108,6 +128,17 @@ template<class B> struct Pyramid {
     }
     size_t size() const { return levels.size(); }
     Level& operator[](size_t l) { return levels[l]; }
+    // Some of the finest grids' nodes are held (`rule`: `every` numbers per node, the first over 0 where held; their
+    // slope is the caller's to leave out): the coarser grids' nodes that reach a held node (FlattenHeld, level by
+    // level) do not move, so that nothing moves against a held node.
+    void hold(const double* rule, int64_t every) {
+        const int64_t parts = int64_t(levels[0].host.size());
+        for (size_t l = 1; l < levels.size(); ++l) {
+            levels[l].held = backend.template array<double>(levels[l].nodes);
+            backend.each(levels[l].nodes, FlattenHeld{levels[l - 1].parts.data(), levels[l].parts.data(), parts, l == 1 ? rule : levels[l - 1].held.data(), l == 1 ? every : int64_t(1), levels[l].held.data()});
+        }
+        holds = true;
+    }
     // The places of the levels from `fine` on.
     void integrate(size_t fine) {
         const int64_t parts = int64_t(levels[0].host.size());
@@ -127,6 +158,7 @@ template<class B> struct Pyramid {
             slope();
             for (size_t l = fine + 1; l < levels.size(); ++l)
                 backend.each(levels[l].nodes, FlattenRestrict{levels[l - 1].parts.data(), levels[l].parts.data(), parts, levels[l - 1].slope.data(), levels[l].slope.data()});
+            if (holds) for (size_t l = std::max<size_t>(fine, 1); l < levels.size(); ++l) backend.each(levels[l].nodes, FlattenHold{levels[l].held.data(), levels[l].slope.data()});
             if (!whole) {
                 const int64_t nodes = levels.back().nodes;
                 backend.each(2 * nodes, FlattenCentre{levels.back().slope.data(), nodes, centred.data()});

@@ -47,6 +47,16 @@ struct SeamSamples {
         }
         return true;
     }
+    // How much of the surface is there around a place: 2 every point up to `reach` points from it (none of them off
+    // the grid), 1 some of them, 0 none.
+    VC_WINDING_FIELD_FN int level(double row, double column, int64_t reach) const {
+        const int64_t r0 = int64_t(floor(row)) - reach, r1 = int64_t(ceil(row)) + reach, c0 = int64_t(floor(column)) - reach, c1 = int64_t(ceil(column)) + reach;
+        bool all = r0 >= 0 && c0 >= 0 && r1 < grid.rows && c1 < grid.columns, any = false;
+        for (int64_t r = r0 < 0 ? 0 : r0; r <= r1 && r < grid.rows; ++r) for (int64_t c = c0 < 0 ? 0 : c0; c <= c1 && c < grid.columns; ++c) {
+            if (valid[r * grid.columns + c]) any = true; else all = false;
+        }
+        return all ? 2 : any ? 1 : 0;
+    }
 };
 // The nodes of a shift (two numbers per node: rows, columns; in points), `spacing` points of the strip apart; beyond
 // them as at their edge.
@@ -111,17 +121,19 @@ struct SeamSlope {
         out[2*n] = slope[0]; out[2*n + 1] = slope[1];
     }
 };
-// How far the two surfaces are apart at every `stride`-th point of the strip (`grid`: those samples; voxels); -1:
-// only the first is placed there, -2: only the second, -3: neither.
+// At every `stride`-th point of the strip (`grid`: those samples): how far the two surfaces are apart (voxels) where
+// both are wholly there around it (SeamSamples::level, up to `stride` points: the next samples); else -1: the first
+// alone can stand there (the second is not wholly there, the first wholly, or partly without any of the second), -2:
+// the second alone likewise, -3: neither is there, -4: both are there partly only (an end of each).
 struct SeamApart {
     SeamSamples a, b; SeamStrip seam; SeamNodes nodes; SeamGrid grid; int64_t stride; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const int64_t i = n / grid.columns * stride, j = n % grid.columns * stride, point = i * a.grid.columns + seam.origin + j;
         double s[2], at[3];
         nodes.at(double(i), double(j), s);
-        const bool second = b.at(double(i) + s[0], double(j) + seam.ahead + s[1], at);
-        if (!a.valid[point]) { out[n] = second ? -2 : -3; return; }
-        if (!second) { out[n] = -1; return; }
+        const double place[2] = {double(i) + s[0], double(j) + seam.ahead + s[1]};
+        const int first = a.level(double(i), double(seam.origin + j), stride), second = b.level(place[0], place[1], stride);
+        if (first < 2 || second < 2 || !b.at(place[0], place[1], at)) { out[n] = first == 1 && second == 1 ? -4 : second < 2 && first > 0 ? -1 : first < 2 && second > 0 ? -2 : -3; return; }
         double sum = 0;
         for (int k = 0; k < 3; ++k) sum += (double(a.xyz[3*point + k]) - at[k]) * (double(a.xyz[3*point + k]) - at[k]);
         out[n] = sqrt(sum);
@@ -135,8 +147,11 @@ struct SeamApart {
 struct SeamOptions { int steps = 300; double rate = .02, smooth = 16, step = 1; };
 // The shift at the strip's points (two numbers per point); then, on every `stride`-th point of the strip: `apart`
 // (SeamApart), the shift all points share (`plain`: the median over the samples placed in both, to whole points), the
-// shared part's first sample column (from the second surface's first column on), and the share.
-struct SeamOutcome { std::vector<double> shift, apart, share; double plain[2] = {0, 0}; int64_t from = 0; };
+// shared part's first sample column (from the second surface's first column on), the share, the samples without
+// room for the share's margin (seamShare), the samples cut for it (1; they are -3 in `apart`), and the samples at
+// which the stitched surface ends at the samples' side (`ends`: 1 in the first column where the first surface has
+// nothing, in the last where the second has nothing: no surface goes on beyond).
+struct SeamOutcome { std::vector<double> shift, apart, share; double plain[2] = {0, 0}; int64_t from = 0, tight = 0, tightRows[2] = {-1, -1}; std::vector<uint8_t> cut, ends; };
 
 template<class B> SeamOutcome fitSeam(B& backend, const SeamSamples& a, const SeamSamples& b, const SeamStrip& seam, const SeamOptions& options)
 {
@@ -149,13 +164,21 @@ template<class B> SeamOutcome fitSeam(B& backend, const SeamSamples& a, const Se
     return out;
 }
 
-// `out.apart`, the shift all points share and the shared part's first sample column.
+// `out.apart`, `out.ends`, the shift all points share and the shared part's first sample column.
 inline void seamShared(const SeamSamples& a, const SeamSamples& b, const SeamStrip& seam, SeamGrid samples, int64_t stride, SeamOutcome& out)
 {
     out.apart.resize(size_t(samples.rows * samples.columns));
     const SeamNodes nodes{seam.strip, 1., out.shift.data()};
     const SeamApart apart{a, b, seam, nodes, samples, stride, out.apart.data()};
     for (int64_t n = 0; n < samples.rows * samples.columns; ++n) apart(n);
+    out.ends.assign(out.apart.size(), 0);
+    for (int64_t i = 0; i < samples.rows; ++i) {
+        const int64_t j = (samples.columns - 1) * stride;
+        double s[2];
+        nodes.at(double(i * stride), double(j), s);
+        out.ends[size_t(i * samples.columns)] = a.level(double(i * stride), double(seam.origin), stride) == 0;
+        out.ends[size_t((i + 1) * samples.columns - 1)] = b.level(double(i * stride) + s[0], double(j) + seam.ahead + s[1], stride) == 0;
+    }
     for (int k = 0; k < 2; ++k) {
         std::vector<double> with;
         for (int64_t n = 0; n < samples.rows * samples.columns; ++n) if (out.apart[size_t(n)] >= 0)
@@ -167,87 +190,127 @@ inline void seamShared(const SeamSamples& a, const SeamSamples& b, const SeamStr
     out.from = std::clamp<int64_t>(int64_t(std::ceil((-seam.ahead - out.plain[1]) / double(stride))), 0, samples.columns - 3);
 }
 
-// The share from `out.apart`: per row a line column c and a half width h (samples), the share a smooth step over
-// [c - h, c + h] within the shared part. The band lies on samples placed in both surfaces only: a surface is not
-// blended where it is not, and what one surface alone has does not move the line (the stitched surface has a point
-// wherever the surface whose the sample is has one). A row's cost: the added slope along the row. From row to row the
-// line moves a column at most and the width to the next of its values, at the slope that adds along the columns (the
-// row's cost times the squared move, a seventh of that for the width: a smooth step's). The rows from the first to
-// the last with room for a band take part: one of them without room, or that the line cannot reach, is an error;
-// the rows before and after have the line of the nearest.
+// Samples around a sample only one surface has within which the other's share is gone (seamShare).
+constexpr int64_t seamMargin = 2;
+// What the share is held at, per sample, from `out.apart` (SeamApart): 0 at every sample at which the first surface
+// alone can stand and the samples up to seamMargin around; 1 at every one of the second's and those around; -1
+// elsewhere. A sample within the margin of both kinds, or with an end of each surface around it, has no room for a
+// surface's share to be gone before its points end: it is not held, and listed in `tight`.
+inline std::vector<int8_t> seamHeld(SeamGrid grid, const SeamOutcome& out, std::vector<int64_t>& tight)
+{
+    const int64_t R = grid.rows, C = grid.columns, N = R * C;
+    const auto& apart = out.apart;
+    // What a sample is by itself: 0 the first surface's alone, 1 the second's alone, -1 neither.
+    std::vector<int8_t> kind(size_t(N), -1), fixed(size_t(N), -1);
+    for (int64_t n = 0; n < N; ++n) {
+        if (apart[size_t(n)] == -1) kind[size_t(n)] = 0;
+        else if (apart[size_t(n)] == -2) kind[size_t(n)] = 1;
+    }
+    // Within the margin of a sample of either kind.
+    std::vector<uint8_t> near[2] = {std::vector<uint8_t>(size_t(N), 0), std::vector<uint8_t>(size_t(N), 0)}, along(static_cast<size_t>(N));
+    for (int which = 0; which < 2; ++which) {
+        for (int64_t n = 0; n < N; ++n) {
+            const int64_t i = n / C, j = n % C;
+            along[size_t(n)] = 0;
+            for (int64_t m = std::max<int64_t>(0, j - seamMargin); m <= std::min(C - 1, j + seamMargin); ++m) along[size_t(n)] |= kind[size_t(i * C + m)] == which;
+        }
+        for (int64_t n = 0; n < N; ++n) {
+            const int64_t i = n / C, j = n % C;
+            for (int64_t m = std::max<int64_t>(0, i - seamMargin); m <= std::min(R - 1, i + seamMargin); ++m) near[which][size_t(n)] |= along[size_t(m * C + j)];
+        }
+    }
+    tight.clear();
+    for (int64_t n = 0; n < N; ++n) {
+        const bool zero = near[0][size_t(n)], one = near[1][size_t(n)];
+        if (kind[size_t(n)] >= 0) fixed[size_t(n)] = kind[size_t(n)];
+        else if (zero != one) fixed[size_t(n)] = one ? 1 : 0;
+        else if (zero || apart[size_t(n)] == -4) tight.push_back(n);
+    }
+    return fixed;
+}
+// The no-room samples (`tight`, seamHeld) that do not lie at an end of the surfaces: from which, over the samples
+// neither surface has and those within the margin of a no-room one (what a cut around them takes), neither the
+// first or the last sample row is reached nor a sample at the samples' side at which the stitched surface ends
+// (`out.ends`; elsewhere a side is no end: the other surface goes on there). A cut there would be a hole.
+inline std::vector<int64_t> seamTightInside(SeamGrid grid, const SeamOutcome& out, const std::vector<int64_t>& tight)
+{
+    const int64_t R = grid.rows, C = grid.columns, N = R * C;
+    std::vector<uint8_t> open(size_t(N), 0), seen(size_t(N), 0);
+    for (int64_t n = 0; n < N; ++n) open[size_t(n)] = out.apart[size_t(n)] == -3;
+    for (const int64_t n : tight)
+        for (int64_t i = std::max<int64_t>(0, n / C - seamMargin); i <= std::min(R - 1, n / C + seamMargin); ++i)
+            for (int64_t j = std::max<int64_t>(0, n % C - seamMargin); j <= std::min(C - 1, n % C + seamMargin); ++j) open[size_t(i * C + j)] = 1;
+    std::vector<int64_t> front;
+    for (int64_t n = 0; n < N; ++n) if (open[size_t(n)] && (n / C == 0 || n / C == R - 1 || out.ends[size_t(n)])) { seen[size_t(n)] = 1; front.push_back(n); }
+    while (!front.empty()) {
+        const int64_t n = front.back(); front.pop_back();
+        for (int di = -1; di <= 1; ++di) for (int dj = -1; dj <= 1; ++dj) {
+            const int64_t i = n / C + di, j = n % C + dj;
+            if (i < 0 || i >= R || j < 0 || j >= C || !open[size_t(i * C + j)] || seen[size_t(i * C + j)]) continue;
+            seen[size_t(i * C + j)] = 1; front.push_back(i * C + j);
+        }
+    }
+    std::vector<int64_t> inside;
+    for (const int64_t n : tight) if (!seen[size_t(n)]) inside.push_back(n);
+    return inside;
+}
+// The share from `out.apart`: the field over the samples that adds the least slope to the stitched surface - the sum
+// over neighbouring samples of (apart^2 + floor^2) (share difference)^2, `floor` the median distance of the samples
+// placed in both - held as seamHeld says; then a smooth step of it. So a surface's share is gone a margin before its
+// points end, in every direction, and the two blend over all they share. The samples without room for that are left
+// to the field and counted (`tight`; `tightRows`: the first and last sample row with one).
 inline void seamShare(SeamGrid grid, SeamOutcome& out)
 {
-    const int64_t R = grid.rows, C = grid.columns, from = out.from;
+    const int64_t R = grid.rows, C = grid.columns, N = R * C;
     const auto& apart = out.apart;
     std::vector<double> both;
     for (const double e : apart) if (e >= 0) both.push_back(e);
     double floor = 1;
     if (!both.empty()) { std::nth_element(both.begin(), both.begin() + ptrdiff_t(both.size() / 2), both.end()); floor = std::max(both[both.size() / 2], 1e-3); }
-    const double floor2 = floor * floor, never = std::numeric_limits<double>::infinity();
-    static constexpr int64_t widths[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128};
-    constexpr int64_t W = int64_t(sizeof(widths) / sizeof(widths[0]));
-    const auto step = [](double t) { t = std::clamp(t, 0., 1.); return t * t * (3 - 2 * t); };
-    const int64_t states = C * W;
-    std::vector<float> own(size_t(R * states));
-    std::vector<int8_t> came(size_t(R * states), 4);
-    std::vector<double> cost(size_t(C) + 1);
-    std::vector<int64_t> placed(size_t(C) + 1);
-    int64_t first = -1, last = -1;
-    for (int64_t r = 0; r < R; ++r) {
-        const double* e = apart.data() + r * C;
-        placed[0] = 0;
-        for (int64_t j = 0; j < C; ++j) { cost[size_t(j)] = (e[j] > 0 ? e[j] * e[j] : 0.) + floor2; placed[size_t(j + 1)] = placed[size_t(j)] + (e[j] >= 0); }
-        bool room = false;
-        for (int64_t c = 0; c < C; ++c) for (int64_t w = 0; w < W; ++w) {
-            const int64_t h = widths[w];
-            double sum = never;
-            if (c - h >= from && c + h <= C - 1 && placed[size_t(c + h + 1)] - placed[size_t(c - h)] == 2 * h + 1) {
-                sum = 0;
-                double at = 0;
-                for (int64_t j = c - h; j < c + h; ++j) {
-                    const double after = step(double(j + 1 - c + h) / double(2 * h));
-                    sum += .5 * (cost[size_t(j)] + cost[size_t(j + 1)]) * (after - at) * (after - at);
-                    at = after;
-                }
-                room = true;
-            }
-            own[size_t(r * states + c * W + w)] = float(sum);
+    std::vector<int64_t> tight;
+    const std::vector<int8_t> fixed = seamHeld(grid, out, tight);
+    out.tight = int64_t(tight.size()); out.tightRows[0] = tight.empty() ? -1 : tight.front() / C; out.tightRows[1] = tight.empty() ? -1 : tight.back() / C;
+    int64_t held[2] = {0, 0};
+    for (int64_t n = 0; n < N; ++n) if (fixed[size_t(n)] >= 0) ++held[fixed[size_t(n)]];
+    if (!held[0] || !held[1]) throw std::runtime_error("the shared part has no sample of only one surface on one of its sides");
+    // The field: conjugate gradients on the free samples, the held ones' values on the right side.
+    std::vector<double> cost(static_cast<size_t>(N)), x(static_cast<size_t>(N)), r(size_t(N), 0.), z(size_t(N), 0.), p(size_t(N), 0.), q(static_cast<size_t>(N)), diagonal(size_t(N), 0.);
+    for (int64_t n = 0; n < N; ++n) {
+        cost[size_t(n)] = (apart[size_t(n)] > 0 ? apart[size_t(n)] * apart[size_t(n)] : 0.) + floor * floor;
+        x[size_t(n)] = fixed[size_t(n)] >= 0 ? double(fixed[size_t(n)]) : std::clamp(double(n % C - out.from) / double(std::max<int64_t>(1, C - 1 - out.from)), 0., 1.);
+    }
+    // out = the energy's slope at the free samples for the values v (halved), nothing at the held ones.
+    const auto slope = [&](const std::vector<double>& v, std::vector<double>& to) {
+        for (int64_t n = 0; n < N; ++n) {
+            to[size_t(n)] = 0;
+            if (fixed[size_t(n)] >= 0) continue;
+            const int64_t i = n / C, j = n % C;
+            const int64_t beside[4] = {i > 0 ? n - C : -1, i + 1 < R ? n + C : -1, j > 0 ? n - 1 : -1, j + 1 < C ? n + 1 : -1};
+            for (const int64_t m : beside) if (m >= 0) to[size_t(n)] += .5 * (cost[size_t(n)] + cost[size_t(m)]) * (v[size_t(n)] - v[size_t(m)]);
         }
-        if (room) { if (first < 0) first = r; last = r; }
+    };
+    for (int64_t n = 0; n < N; ++n) {
+        const int64_t i = n / C, j = n % C;
+        const int64_t beside[4] = {i > 0 ? n - C : -1, i + 1 < R ? n + C : -1, j > 0 ? n - 1 : -1, j + 1 < C ? n + 1 : -1};
+        for (const int64_t m : beside) if (m >= 0) diagonal[size_t(n)] += .5 * (cost[size_t(n)] + cost[size_t(m)]);
     }
-    if (first < 0) throw std::runtime_error("no row of the shared part has room for a band placed in both surfaces");
-    std::vector<double> total(size_t(states), 0.), reached(total.size());
-    for (int64_t s = 0; s < states; ++s) total[size_t(s)] = double(own[size_t(first * states + s)]);
-    for (int64_t r = first + 1; r <= last; ++r) {
-        bool any = false;
-        for (int64_t c = 0; c < C; ++c) for (int64_t w = 0; w < W; ++w) {
-            const double here = double(own[size_t(r * states + c * W + w)]);
-            double least = never; int8_t by = 4;
-            if (here < never) for (int dc = -1; dc <= 1; ++dc) for (int dw = -1; dw <= 1; ++dw) {
-                if (c + dc < 0 || c + dc >= C || w + dw < 0 || w + dw >= W) continue;
-                const int64_t s = (c + dc) * W + w + dw;
-                const double before = double(own[size_t((r - 1) * states + s)]), widened = double(widths[w] - widths[w + dw]);
-                if (!(total[size_t(s)] < never)) continue;
-                const double sum = total[size_t(s)] + .5 * (before + here) * (double(dc * dc) + widened * widened / 7);
-                if (sum < least) { least = sum; by = int8_t((dc + 1) * 3 + dw + 1); }
-            }
-            reached[size_t(c * W + w)] = here + least; came[size_t(r * states + c * W + w)] = by;
-            any = any || here + least < never;
-        }
-        if (!any) throw std::runtime_error("sample row " + std::to_string(r) + " of the shared part (rows " + std::to_string(first) + " to " + std::to_string(last) +
-                                           " have a band) has no band placed in both surfaces that the line reaches");
-        total.swap(reached);
+    slope(x, r);
+    double left = 0;
+    for (int64_t n = 0; n < N; ++n) { r[size_t(n)] = -r[size_t(n)]; z[size_t(n)] = r[size_t(n)] / diagonal[size_t(n)]; p[size_t(n)] = z[size_t(n)]; left += r[size_t(n)] * z[size_t(n)]; }
+    const double enough = 1e-14 * left;
+    for (int pass = 0; pass < 20000 && left > enough && left > 0; ++pass) {
+        slope(p, q);
+        double along2 = 0;
+        for (int64_t n = 0; n < N; ++n) along2 += p[size_t(n)] * q[size_t(n)];
+        if (!(along2 > 0)) break;
+        const double by = left / along2;
+        double next = 0;
+        for (int64_t n = 0; n < N; ++n) { x[size_t(n)] += by * p[size_t(n)]; r[size_t(n)] -= by * q[size_t(n)]; z[size_t(n)] = r[size_t(n)] / diagonal[size_t(n)]; next += r[size_t(n)] * z[size_t(n)]; }
+        for (int64_t n = 0; n < N; ++n) p[size_t(n)] = z[size_t(n)] + next / left * p[size_t(n)];
+        left = next;
     }
-    int64_t s = int64_t(std::min_element(total.begin(), total.end()) - total.begin());
-    out.share.assign(size_t(R * C), 0.);
-    for (int64_t r = last; r >= first; --r) {
-        const int64_t c = s / W, w = s % W, h = widths[w];
-        for (int64_t j = 0; j < C; ++j) out.share[size_t(r * C + j)] = step(double(j - c + h) / double(2 * h));
-        const int by = came[size_t(r * states + s)];
-        s = (c + by / 3 - 1) * W + w + by % 3 - 1;
-    }
-    for (int64_t r = 0; r < R; ++r) if (r < first || r > last)
-        std::copy_n(out.share.begin() + ptrdiff_t((r < first ? first : last) * C), C, out.share.begin() + ptrdiff_t(r * C));
+    out.share.resize(size_t(N));
+    for (int64_t n = 0; n < N; ++n) { const double t = std::clamp(x[size_t(n)], 0., 1.); out.share[size_t(n)] = t * t * (3 - 2 * t); }
 }
 
 }

@@ -963,11 +963,43 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
     }
     if (report) report->fitSeconds = since(started);
     started = std::chrono::steady_clock::now();
+    // Where an end of each of a seam's two surfaces lies within the share's margin of a sample (seamHeld), the
+    // samples within the margin of it are cut: neither surface counts as placed there (and the stitched surface has
+    // no point there, FlatSection::cut), again until no such sample is left: then every remaining place of the
+    // shared part has room for one surface's share to be gone before the other ends. Such a sample away from the
+    // surfaces' ends is an error (the cut would be a hole).
+    std::vector<std::string> failed(seams);
     objects::parallelFor(seams, options.workers, [&](size_t k) {
-        winding_field::seamShared(on[k], on[k + 1], strips[k], sampled[k], stride, solved[k]);
-        try { winding_field::seamShare(sampled[k], solved[k]); }
-        catch (const std::exception& e) { throw std::runtime_error("the seam of surfaces " + std::to_string(k) + " and " + std::to_string(k + 1) + " (of those given): " + e.what()); }
+        const SeamGrid g = sampled[k];
+        auto& seam = solved[k];
+        try {
+            winding_field::seamShared(on[k], on[k + 1], strips[k], g, stride, seam);
+            seam.cut.assign(size_t(g.rows * g.columns), 0);
+            for (std::vector<int64_t> tight;;) {
+                winding_field::seamHeld(g, seam, tight);
+                if (tight.empty()) break;
+                if (const auto inside = winding_field::seamTightInside(g, seam, tight); !inside.empty()) {
+                    int64_t rows[2] = {g.rows, -1}, columns[2] = {g.columns, -1};
+                    for (const int64_t n : inside) { rows[0] = std::min(rows[0], n / g.columns); rows[1] = std::max(rows[1], n / g.columns); columns[0] = std::min(columns[0], n % g.columns); columns[1] = std::max(columns[1], n % g.columns); }
+                    throw std::runtime_error("an end of each surface lies within the share's margin of " + std::to_string(inside.size()) + " samples away from the surfaces' top and bottom ends: the first surface's rows " +
+                                             std::to_string(rows[0] * stride) + " to " + std::to_string(rows[1] * stride) + ", columns " + std::to_string(strips[k].origin + columns[0] * stride) + " to " +
+                                             std::to_string(strips[k].origin + columns[1] * stride) + "; the first at row " + std::to_string(inside[0] / g.columns * stride) + ", column " + std::to_string(strips[k].origin + inside[0] % g.columns * stride));
+                }
+                for (const int64_t n : tight)
+                    for (int64_t i = std::max<int64_t>(0, n / g.columns - winding_field::seamMargin); i <= std::min(g.rows - 1, n / g.columns + winding_field::seamMargin); ++i)
+                        for (int64_t j = std::max<int64_t>(0, n % g.columns - winding_field::seamMargin); j <= std::min(g.columns - 1, n % g.columns + winding_field::seamMargin); ++j) {
+                            seam.cut[size_t(i * g.columns + j)] = 1; seam.apart[size_t(i * g.columns + j)] = -3;
+                        }
+            }
+            winding_field::seamShare(g, seam);
+        }
+        catch (const std::exception& e) { failed[k] = "the seam of surfaces " + std::to_string(k) + " and " + std::to_string(k + 1) + " (of those given): " + e.what(); }
     });
+    {   // Every seam's error, not the first one's alone.
+        std::string all;
+        for (const auto& f : failed) if (!f.empty()) all += (all.empty() ? "" : "\n") + f;
+        if (!all.empty()) throw std::runtime_error(all);
+    }
     if (report) report->lineSeconds = since(started);
     started = std::chrono::steady_clock::now();
     // Every section's affine map to the flat grid (in points of `step` voxels): by its mean metric on the sheet (the
@@ -994,7 +1026,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         return out;
     };
     std::vector<winding_field::FlatSection> sections(surfaces.size());
-    std::vector<std::vector<float>> shifts(seams), shares(seams), meets(seams);
+    std::vector<std::vector<float>> shifts(seams), shares(seams), meets(seams), cuts(seams);
     std::vector<Affine> across(seams), flatOf(sections.size());
     std::vector<int> unplaced(sections.size(), 0);
     objects::parallelFor(sections.size(), options.workers, [&](size_t k) {
@@ -1023,9 +1055,10 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         s.origin = origin; s.first = first[k]; s.samples = samples; s.stride = stride;
         shares[k].assign(seam.share.begin(), seam.share.end());
         meets[k].assign(seam.share.size(), 0.f);
+        cuts[k].assign(seam.cut.begin(), seam.cut.end());
         for (int64_t i = 0; i < samples.rows; ++i) for (int64_t j = seam.from; j < samples.columns; ++j) {
             const size_t n = size_t(i * samples.columns + j);
-            if (seam.apart[n] >= 0 && seam.apart[n] < step) meets[k][n] = float(4 * seam.share[n] * (1 - seam.share[n]));
+            if (seam.apart[n] >= 0) meets[k][n] = float(4 * seam.share[n] * (1 - seam.share[n]));
         }
         // The second section's turn and move onto the first, both by their metrics.
         const auto both = [&](int64_t i, int64_t j, double* a, double* b) {
@@ -1049,6 +1082,19 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         Affine& m = across[k];
         m.l[0][0] = m.l[1][1] = std::cos(turn); m.l[1][0] = std::sin(turn); m.l[0][1] = -m.l[1][0];
         for (int x = 0; x < 2; ++x) m.o[x] = mean[0][x] - m.l[x][0] * mean[1][0] - m.l[x][1] * mean[1][1];
+        if (const char* dir = std::getenv("FLAT_SEAM_DUMP")) {   // TEMPORARY READ-OUT: per sample with both surfaces: row, column, first's flat point, second's flat point turned and moved, weight
+            std::vector<double> rows;
+            for (int64_t i = 0; i < samples.rows; ++i) for (int64_t j = 0; j < samples.columns; ++j) {
+                const size_t n = size_t(i * samples.columns + j);
+                if (!(seam.apart[n] >= 0)) continue;
+                const double* shift = seam.shift.data() + 2 * (i * stride * strips[k].strip.columns + j * stride);
+                const double ownA[2] = {double(i * stride), double(origin + j * stride)}, ownB[2] = {ownA[0] + shift[0], double(j * stride) + strips[k].ahead + shift[1]};
+                double fa[2], fb[2], moved[2];
+                apply(flatOf[k], ownA, fa); apply(flatOf[k + 1], ownB, fb); apply(m, fb, moved);
+                rows.insert(rows.end(), {double(i), double(j), fa[0], fa[1], moved[0], moved[1], double(meets[k][n]), ownB[0], ownB[1], seam.apart[n]});
+            }
+            std::ofstream(std::string(dir) + "/seam_" + std::to_string(k) + ".f64", std::ios::binary).write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.size() * sizeof(double)));
+        }
         if (report) {
             WindingStitchSeam told;
             told.shift = {int64_t(seam.plain[0]), int64_t(seam.plain[1])}; told.shared = surfaces[k]->columns - (origin + seam.from * stride);
@@ -1085,6 +1131,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
             }
             told.matched = inFirst ? double(all.size()) / double(inFirst) : 0.;
             told.costly = banded ? double(costly) / double(banded) : 0.;
+            told.cut = std::count(seam.cut.begin(), seam.cut.end(), 1); told.tight = seam.tight; told.tightRows = {seam.tightRows[0] < 0 ? -1 : seam.tightRows[0] * stride, seam.tightRows[1] < 0 ? -1 : seam.tightRows[1] * stride};
             told.apart = summary(all); told.atSeam = summary(at);
             std::sort(widths.begin(), widths.end());
             told.width = {widths.front(), widths[widths.size() / 2], widths.back()};
@@ -1102,7 +1149,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         }
         shifts[k].assign(seam.shift.begin(), seam.shift.end());
         solved[k] = {};
-        s.shift = {strips[k].strip, 1., shifts[k].data()}; s.share = shares[k].data(); s.meet = meets[k].data();
+        s.shift = {strips[k].strip, 1., shifts[k].data()}; s.share = shares[k].data(); s.meet = meets[k].data(); s.cut = cuts[k].data();
     }
     const size_t middle = sections.size() / 2;
     {
@@ -1148,13 +1195,13 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
     }
     if (report) report->placeSeconds = since(started);
     started = std::chrono::steady_clock::now();
-    const winding_field::FlatOptions flatOptions{options.flatCell, options.flatStart, options.flatSteps, options.flatSurfaceSteps, options.flatRate, options.flatSurfaceRate, step, options.flatTie};
+    const winding_field::FlatOptions flatOptions{options.flatCell, options.flatStart, options.flatSteps, options.flatSurfaceSteps, options.flatRate, options.flatSurfaceRate, step, options.flatTie, int(std::min<size_t>(32, std::max<size_t>(1, options.workers)))};
     WindingSection out;
     SeamGrid window;
     std::vector<winding_field::FlatStage> stages;
     if (options.device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-        window = device->flatten(sections, shifts, shares, meets, flat, flatOptions, stages, options.tell, out.xyz, out.valid);
+        window = device->flatten(sections, shifts, shares, meets, cuts, flat, flatOptions, stages, options.tell, out.xyz, out.valid);
 #endif
     } else {
         winding_field::HostBackend host{options.workers};

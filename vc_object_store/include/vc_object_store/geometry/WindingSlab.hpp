@@ -199,10 +199,12 @@ double cutUnsupportedEnds(WindingSection& surface, std::span<const float> reach,
 //   are unknowns of one descent of `seamSteps` steps at `seamRate` points a step on the finest. The stitched surface takes surface k + 1 at the shift's median (whole points)
 //   beyond the shared part; over the shared part's columns it goes from surface k's grid to surface k + 1's (a smooth
 //   step of what the shift differs from its median by), and each of its points is the same point of the sheet on both.
-// - the share of surface k + 1 in those points, on every `stride`-th point: per row a smooth step from 0 to 1 around a seam line over a
-//   width, line and widths those of the least slope the going over adds (the distance of the two surfaces times the
-//   change of the share): wide where the two are evenly apart, ending before a part where they disagree.
-//   Where one of the two is unplaced the other's points stand.
+// - the share of surface k + 1 in those points, on every `stride`-th point: the field of the least slope the going
+//   over adds (the distance of the two surfaces times the change of the share), 0 where only surface k has points
+//   and a margin around, 1 where only surface k + 1 has and a margin around: a surface's share is gone before its
+//   points end, in every direction (winding_field::seamShare). Where an end of each lies within that margin of a
+//   place, the stitched surface is cut there (no point around it); such a place away from the surfaces' ends is an error. Where one of
+//   the two is unplaced the other's points stand.
 // The flattening (geometry/WindingFlattenKernels.hpp): for every surface a map from the flat result's points to the
 // surface's own grid is solved, on a grid of nodes `flatCell` points apart over the surface's part of the result
 // (linear between them; at most 4). A map is the surface's affine map to the plane and a correction, the sum of a
@@ -243,6 +245,10 @@ struct WindingStitchSeam {
     // band there in which the two surfaces are the same. Their share of the rows with a band, the first and the
     // last of them (rows of the first surface's grid; -1: none), and the most apart in such a band (voxels).
     double costly = 0; std::array<std::int64_t, 2> costlyRows{-1, -1}; double costlyMost = 0;
+    // The samples cut where an end of each surface lay within the share's margin of a sample (no room there for a
+    // surface's share to be gone before its points end): the stitched surface has no point around them; the samples
+    // still so after the cuts (none), the first and last row with one (rows of the first surface's grid; -1: none).
+    std::int64_t cut = 0, tight = 0; std::array<std::int64_t, 2> tightRows{-1, -1};
     std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
 };
 // A stage of the flattening: points between the nodes of the finest grids in use, those nodes (all surfaces');

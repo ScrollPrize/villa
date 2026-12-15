@@ -270,7 +270,7 @@ void surfacesStitched(int device)
     const auto& seam = report.seams.at(0);
     require(std::llabs(seam.shift[0] - 9) <= 2 && std::llabs(seam.shift[1]) <= 3, "the stitched shift is not the grids'");
     require(seam.matched > .9 && seam.apart[0] < .05 && seam.apart[2] > 2.5 && seam.apart[2] < 3.2, "the surfaces are not as far apart as made");
-    require(report.stages.size() >= 2 && report.stages.back().surface && report.stages.back().off[1] < .01 && report.stages.back().apart[1] < .5, "the flattening did not bring the sheet's lengths to a step");
+    require(!report.stages.empty() && report.stages.back().surface && report.stages.back().off[1] < .01 && report.stages.back().apart[1] < .5, "the flattening did not bring the sheet's lengths to a step");
     // The second grid's columns are 1.01 steps apart and sheared: flattened, all points are a step apart along the rows
     // and the columns, and on the cylinder (or the second's bump).
     int64_t placed = 0, edges = 0, off = 0;

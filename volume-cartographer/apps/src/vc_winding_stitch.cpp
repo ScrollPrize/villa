@@ -131,9 +131,12 @@ int run(const Json& cfg)
                          {"shift_off_median_rows_columns_most", seam.warp}, {"shared_arc_voxels", double(seam.shared) * step}, {"placed_in_both", seam.matched},
                          {"apart_voxels_median_p99_max", seam.apart}, {"at_seam_voxels_median_p99_max", seam.atSeam},
                          {"seam_width_voxels_least_median_most", {seam.width[0] * step, seam.width[1] * step, seam.width[2] * step}}, {"added_slope_most", seam.slope / step}, {"affine_maps_leave_rms_points", seam.left},
+                         {"no_room_for_the_margin", {{"samples_cut", seam.cut}, {"samples_left", seam.tight}, {"first_last_row_voxels", {double(seam.tightRows[0]) * step, double(seam.tightRows[1]) * step}}}},
                          {"band_over_a_step_apart", {{"share_of_rows", seam.costly}, {"first_last_row_voxels", {double(seam.costlyRows[0]) * step, double(seam.costlyRows[1]) * step}}, {"most_voxels", seam.costlyMost}}}});
         if (seam.costly > 0) tell("WARNING: seam " + std::to_string(sections[k].number) + "|" + std::to_string(sections[k + 1].number) + ": in " + std::to_string(100 * seam.costly) + " % of the rows the band lies on samples " + std::to_string(int64_t(step)) +
                                   " or more voxels apart (most " + std::to_string(seam.costlyMost) + " voxels), between " + std::to_string(double(seam.costlyRows[0]) * step) + " and " + std::to_string(double(seam.costlyRows[1]) * step) + " voxels down section " + std::to_string(sections[k].number));
+        if (seam.tight > 0) tell("WARNING: seam " + std::to_string(sections[k].number) + "|" + std::to_string(sections[k + 1].number) + ": " + std::to_string(seam.tight) + " samples have no room for the share's margin (an end of each section within it), between " +
+                                 std::to_string(double(seam.tightRows[0]) * step) + " and " + std::to_string(double(seam.tightRows[1]) * step) + " voxels down section " + std::to_string(sections[k].number));
         std::vector<uint8_t> picture(std::size_t(seam.rows * 2 * seam.columns));
         for (int64_t r = 0; r < seam.rows; ++r) for (int64_t c = 0; c < seam.columns; ++c) {
             const auto n = std::size_t(r * seam.columns + c);
