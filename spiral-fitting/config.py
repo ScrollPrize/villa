@@ -26,6 +26,7 @@ _ENUMS = {
     "loss_gap_fine_residual_norm": ["l2", "l1"],
     "loss_gap_surface_smoothness_space": ["table", "slice"],
     "dt_target_mode": ["strip_median", "whole_object_quantile"],
+    "loss_flow_strain_hinge_mode": ["eig", "zz", "map"],
     "spiral_outward_sense": ["CW", "ACW"],
 }
 
@@ -583,6 +584,21 @@ class Config:
         # Scale the flow field's z-channel optimiser step by (radial flow extent / z flow extent), so a step
         # moves a point the same number of voxels along z as radially whatever the z window.
         self.optimizer_flow_z_step_isotropic = False
+        self.optimizer_flow_z_step_factor = 1.0
+        # Targeted dead-zone penalty on extreme flow strain rate (flow_strain.py): mean over random flow-cylinder
+        # points of relu(|rate| - threshold)^2, rate = eigenvalues of the symmetric physical velocity gradient
+        # per slab ('eig') or d u_z / d z ('zz'), in 1/unit flow time (a rate r held over a slab is a factor exp(r)
+        # local stretch). 0 weight disables it.
+        self.loss_weight_flow_strain_hinge = 0.0
+        self.loss_flow_strain_hinge_threshold = 1.5
+        self.loss_flow_strain_hinge_mode = "zz"
+        self.loss_flow_strain_hinge_fd_epsilon = 1.0
+        self.loss_flow_strain_hinge_z_margin = 64.0
+        self.sample_count_flow_strain_hinge_points = 32768
+        # mode 'map': hinge on |log(d sz / d z)| of the integrated slice -> spiral map (central difference of
+        # loss_flow_strain_hinge_map_epsilon voxels) beyond loss_flow_strain_hinge_map_threshold.
+        self.loss_flow_strain_hinge_map_threshold = 2.0
+        self.loss_flow_strain_hinge_map_epsilon = 0.5
         self.optimizer_weight_decay_gap_expander = 0.01
         self.optimizer_weight_decay_flow_field = 0.0
         self.loss_start_patch_dt = 25000

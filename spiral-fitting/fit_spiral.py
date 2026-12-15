@@ -123,6 +123,7 @@ from satisfaction_metrics import (
 )
 from visualization import overlay_patches_on_slices
 from transforms import SpiralAndTransform
+from flow_strain import flow_strain_hinge_loss, map_dzz_hinge_loss
 from theta_crossing_map import ThetaCrossingMap
 from winding_supervision import (
     get_winding_inference_losses,
@@ -1792,7 +1793,39 @@ class FitContext:
         if not self.config.get('optimizer_flow_z_step_isotropic', False):
             return 1.0
         extent = (self.spiral_and_transform.flow_max_corner_zyx - self.spiral_and_transform.flow_min_corner_zyx).float()
-        return float(extent[1] / extent[0])
+        return float(extent[1] / extent[0]) * float(self.config.get('optimizer_flow_z_step_factor', 1.0))
+
+    def _flow_strain_hinge_loss(self, with_metrics=False):
+        """flow_strain.flow_strain_hinge_loss over the optimisation z range
+        (plus loss_flow_strain_hinge_z_margin, within the flow box), on a
+        dedicated per-rank generator so the training RNG streams are
+        untouched."""
+        sat = self.spiral_and_transform
+        gen = getattr(self, '_flow_strain_generator', None)
+        if gen is None:
+            gen = torch.Generator(device=self.device)
+            gen.manual_seed(int(self.config['optimizer_random_seed']) * 7919 + 104729 + int(self.dist.rank))
+            self._flow_strain_generator = gen
+        margin = float(self.config.get('loss_flow_strain_hinge_z_margin', 64.0))
+        z_lo = max(float(sat.flow_min_corner_zyx[0]), float(self.z_begin) - margin)
+        z_hi = min(float(sat.flow_max_corner_zyx[0]), float(self.z_end) + margin)
+        if self.config.get('loss_flow_strain_hinge_mode', 'zz') == 'map':
+            return map_dzz_hinge_loss(
+                self.slice_to_spiral_transform, sat.umbilicus_transform,
+                sat.flow_min_corner_zyx, sat.flow_max_corner_zyx,
+                int(self.config.get('sample_count_flow_strain_hinge_points', 32768)),
+                z_lo, z_hi,
+                float(self.config.get('loss_flow_strain_hinge_map_threshold', 2.0)),
+                eps_voxels=float(self.config.get('loss_flow_strain_hinge_map_epsilon', 0.5)),
+                generator=gen, with_metrics=with_metrics)
+        return flow_strain_hinge_loss(
+            sat.flow_field, sat.flow_min_corner_zyx, sat.flow_max_corner_zyx,
+            int(self.config.get('sample_count_flow_strain_hinge_points', 32768)),
+            z_lo, z_hi,
+            float(self.config.get('loss_flow_strain_hinge_threshold', 1.5)),
+            eps_voxels=float(self.config.get('loss_flow_strain_hinge_fd_epsilon', 1.0)),
+            mode=self.config.get('loss_flow_strain_hinge_mode', 'zz'),
+            generator=gen, with_metrics=with_metrics)
 
     def _clip_flow_grads(self):
         """Robustly clip both flow lattices' gradients per stage (see
@@ -3666,6 +3699,23 @@ class FitContext:
                 'shell_outer': shell_outer_loss * self.config['loss_weight_shell_outer'],
             })
             del shell_outer_loss
+
+        # Targeted dead-zone penalty on extreme flow strain rate (blades);
+        # reads the flow lattices directly, so its backward lands in the
+        # parameters' .grad (the fused accumulators are added in below).
+        strain_hinge_weight = float(self.config.get('loss_weight_flow_strain_hinge', 0.0))
+        if strain_hinge_weight > 0:
+            strain_loss, strain_metrics = self._flow_strain_hinge_loss(
+                with_metrics=iteration % 200 == 0)
+            backward_family({'flow_strain_hinge': strain_loss * strain_hinge_weight})
+            if strain_metrics:
+                log_metrics.update(strain_metrics)
+                log_metrics['flow_strain_hinge_unweighted'] = strain_loss.detach()
+                if self.dist.is_main_process:
+                    print(f'step {iteration}: flow strain hinge unweighted = {strain_loss.item():.3e}, '
+                          f'max |rate| = {strain_metrics["flow_strain_max_abs_rate"].item():.3f}, '
+                          f'frac over threshold = {strain_metrics["flow_strain_frac_over"].item():.2e}')
+            del strain_loss, strain_metrics
 
         loss = sum(losses.values())
 
