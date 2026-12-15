@@ -223,7 +223,7 @@ struct WindingStitchOptions {
     double seamRate = .02, smooth = 16;
     std::int64_t flatCell = 4, flatStart = 128;
     int flatSteps = 100, flatSurfaceSteps = 200;
-    double flatRate = .002, flatSurfaceRate = .00003, flatTie = 100;
+    double flatRate = .002, flatSurfaceRate = .001, flatTie = 100;
     int device = -1;
     std::size_t workers = 32;
     std::function<void(const std::string&)> tell;
@@ -249,8 +249,9 @@ struct WindingStitchSeam {
 // `surface`: the stage of the sheet itself; its steps. Before and after: `off`, the root mean square of what the
 // lengths are off by (the surfaces' grids: squared lengths between nodes, in squared node spacings; the sheet:
 // lengths between the result's points, in steps); `apart`, of how far neighbouring surfaces' maps are from each other
-// in the seams' bands (grid points). Seconds.
-struct WindingStitchStage { std::int64_t spacing = 0, nodes = 0; bool surface = false; int steps = 0; std::array<double, 2> off{}, apart{}; double seconds = 0; };
+// in the seams' bands (grid points). Seconds. `unjoined`, of the sheet's stage: the result's points left out so that
+// no quad of it spans a gap between two surfaces that do not overlap there.
+struct WindingStitchStage { std::int64_t spacing = 0, nodes = 0; bool surface = false; int steps = 0; std::array<double, 2> off{}, apart{}; double seconds = 0; std::int64_t unjoined = 0; };
 // `metric`: per surface, the squared flat length of a step along its rows, the product of the two, along its columns
 // (by its affine map). Seconds: of the seams' fit, their lines, the affine maps and the start, the flattening.
 struct WindingStitchReport {

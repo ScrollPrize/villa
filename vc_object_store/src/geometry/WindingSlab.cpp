@@ -1163,7 +1163,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
     out.rows = window.rows; out.columns = window.columns;
     if (report) {
         report->flatSeconds = since(started);
-        for (const auto& stage : stages) report->stages.push_back({stage.spacing, stage.nodes, stage.surface, stage.steps, {stage.off[0], stage.off[1]}, {stage.apart[0], stage.apart[1]}, stage.seconds});
+        for (const auto& stage : stages) report->stages.push_back({stage.spacing, stage.nodes, stage.surface, stage.steps, {stage.off[0], stage.off[1]}, {stage.apart[0], stage.apart[1]}, stage.seconds, stage.unjoined});
     }
     return out;
 }

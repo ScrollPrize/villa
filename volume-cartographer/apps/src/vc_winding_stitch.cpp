@@ -154,7 +154,9 @@ int run(const Json& cfg)
         stages.push_back({{"node_spacing_voxels", double(stage.spacing) * step}, {"nodes", stage.nodes}, {"against", stage.surface ? "sheet" : "section grids"}, {"steps", stage.steps},
                           {"lengths_off_rms_first_last", stage.off}, {"sections_apart_in_bands_rms_points_first_last", stage.apart}, {"seconds", stage.seconds}});
     report["section_metric"] = metric; report["flatten_stages"] = stages;
-    report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"placed", double(std::count(flat.valid.begin(), flat.valid.end(), 1)) / double(flat.valid.size())}, {"rows", flat.rows}, {"columns", flat.columns}};
+    const double placed = double(std::count(flat.valid.begin(), flat.valid.end(), 1)), unjoined = stitched.stages.empty() ? 0. : double(stitched.stages.back().unjoined);
+    report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"placed", placed / double(flat.valid.size())}, {"rows", flat.rows}, {"columns", flat.columns},
+                           {"left_out_between_sections_that_do_not_overlap", unjoined / std::max(1., placed + unjoined)}};
     tell("flattened: " + report["flattened"].dump());
     writeSurface(out / "flattened", flat, step);
     if (cfg.contains("render")) { report["render"] = render(flat, step, cfg.at("render"), out / "flattened.jpg"); tell("rendered " + report["render"].dump()); }

@@ -13,9 +13,12 @@
 //   the output's points (every point, not only the nodes) are a step apart on the stitched surface.
 // - Corrections and moves are each a pyramid of grids (geometry/WindingPyramidKernels.hpp), all unknowns of one
 //   descent. The corrections' finer grids come into use one by one; the moves' are all in use at once.
-// - The stitched surface at a point of the frame: of the section whose the point is (after the band of the seam
-//   before, up to the end of the band of the seam after), in a band of both by the seam's share, read where the two
-//   meet (FlatSection::met).
+// - The stitched surface at a point of the frame (FlatMaps::point): every section read at its own map's place; of
+//   the section whose the point is (after the band of the seam before, up to the end of the band of the seam
+//   after); in a band, where the two sections' maps are tied, of both by the seam's share.
+// - Two points of the output next to each other that are read from different sections, neither a blend of the two,
+//   are not joined: the output's map leaves the pair out, and of the two points
+//   one is left out of the output, so that no quad of it spans the gap (flatJoined, flatUnjoined).
 // Passes over the nodes for a backend (geometry/WindingFieldKernels.hpp: HostBackend, CudaBackend).
 #include "geometry/WindingSeamKernels.hpp"
 
@@ -47,29 +50,62 @@ struct FlatSection {
         const float* w = of + i0 * samples.columns + j0;
         return (1 - fi) * ((1 - fj) * double(w[0]) + fj * double(w[1])) + fi * ((1 - fj) * double(w[samples.columns]) + fj * double(w[samples.columns + 1]));
     }
-    // The next section's place of the point of the sheet at a place of this one, and back.
+    // The next section's place of the point of the sheet at a place of this one.
     VC_WINDING_FIELD_FN void next(const double* at, double* to) const {
         double s[2];
         shift.at(at[0], at[1] - double(origin), s);
         to[0] = at[0] + s[0]; to[1] = at[1] - double(first) + s[1];
     }
-    VC_WINDING_FIELD_FN void before(const double* to, double* at) const {
+    // Back: the place whose next is `to`. First the shift taken at the place found so far, a few times (close where
+    // the shift changes little with the place); then Newton steps on next(at) = to (the shift turns with the place
+    // where the two sections' grids are turned against each other), the shift's slope from the places half a point to
+    // either side, each step kept only if it brings next(at) nearer to `to` (where the shift folds there is no such
+    // place, and the nearest found stands). Returns how far next(at) is from `to` (points).
+    VC_WINDING_FIELD_FN double before(const double* to, double* at) const {
         double s[2] = {0, 0};
         for (int pass = 0; pass < 5; ++pass) {
             at[0] = to[0] - s[0]; at[1] = to[1] + double(first) - s[1];
             if (pass < 4) shift.at(at[0], at[1] - double(origin), s);
         }
+        double here[2];
+        next(at, here);
+        double off[2] = {here[0] - to[0], here[1] - to[1]}, far = off[0] * off[0] + off[1] * off[1];
+        for (int pass = 0; pass < 8 && far > 1e-18; ++pass) {
+            double lie[2][2];
+            for (int axis = 0; axis < 2; ++axis) {
+                double high[2] = {at[0], at[1]}, low[2] = {at[0], at[1]}, above[2], below[2];
+                high[axis] += .5; low[axis] -= .5;
+                next(high, above); next(low, below);
+                lie[0][axis] = above[0] - below[0]; lie[1][axis] = above[1] - below[1];
+            }
+            const double det = lie[0][0] * lie[1][1] - lie[0][1] * lie[1][0];
+            if (!(fabs(det) > 1e-9)) break;
+            const double tried[2] = {at[0] - (lie[1][1] * off[0] - lie[0][1] * off[1]) / det, at[1] - (lie[0][0] * off[1] - lie[1][0] * off[0]) / det};
+            next(tried, here);
+            const double now[2] = {here[0] - to[0], here[1] - to[1]}, nearer = now[0] * now[0] + now[1] * now[1];
+            if (!(nearer < far)) break;
+            at[0] = tried[0]; at[1] = tried[1]; off[0] = now[0]; off[1] = now[1]; far = nearer;
+        }
+        return sqrt(far);
     }
-    // Where the two are read in the seam's band: this section's place `own` and the next one's `theirs` of a flat
-    // point, the next one's `share` there: this one's place moved by the share towards the next one's (`at`), and the
-    // next section's place of the same point of the sheet (`to`).
-    VC_WINDING_FIELD_FN void met(double share, const double* own, const double* theirs, double* at, double* to) const {
-        double back[2];
-        before(theirs, back);
-        for (int x = 0; x < 2; ++x) at[x] = own[x] + share * (back[x] - own[x]);
-        next(at, to);
+    // Whether the samples around a place of this section are all ones at which the two sections' maps are tied.
+    VC_WINDING_FIELD_FN bool tied(const double* at) const {
+        const double i = fmin(fmax(at[0] / double(stride), 0.), double(samples.rows - 1)), j = fmin(fmax((at[1] - double(origin)) / double(stride), 0.), double(samples.columns - 1));
+        const int64_t i0 = i >= double(samples.rows - 1) ? samples.rows - 2 : int64_t(i), j0 = j >= double(samples.columns - 1) ? samples.columns - 2 : int64_t(j);
+        const float* w = meet + i0 * samples.columns + j0;
+        return w[0] > 0 && w[1] > 0 && w[samples.columns] > 0 && w[samples.columns + 1] > 0;
     }
 };
+
+// What a point of the stitched surface is read from, as a number from 1 on (0: no point): of section k alone 1 + 2k,
+// of k and k + 1 in their seam's band 2 + 2k (over 254 again from 1: only neighbours are compared). Joined: two
+// points with a section in common.
+VC_WINDING_FIELD_FN bool flatJoined(uint8_t a, uint8_t b) {
+    if (!a || !b) return false;
+    int apart = a > b ? a - b : b - a;
+    if (apart > 127) apart = 254 - apart;
+    return apart <= 1 || (apart == 2 && !(a & 1));
+}
 
 // All sections' maps on one level: the corrections at its nodes (`spacing` flat points apart). `tie`: the weight of
 // the seams' and the pins' energy against the lengths'.
@@ -147,10 +183,13 @@ struct FlatMaps {
         affine(sections[k], flat, plain);
         for (int x = 0; x < 2; ++x) slope[x] += tie * 2 * weight * (uv[x] - plain[x]) / (spacing * spacing);
     }
-    // The stitched surface's point at a flat point: of the section whose the point is, in a seam's band of both, read
-    // where they meet (FlatSection::met).
-    // False where it has none.
-    VC_WINDING_FIELD_FN bool point(const double* flat, double* out) const {
+    // The stitched surface's point at a flat point. Every section is read at its own map's place of the point.
+    // - Where the point lies between samples of a seam at all of which the two sections' maps are tied (meet): the
+    //   two sections' points by the seam's share; no point if one of the two has none there.
+    // - Elsewhere: the point of the section whose the place is (of a seam's two: the one with the larger share); if
+    //   it has none there, the other's of the seam after, else the section before's.
+    // False where it has none. `source`: what it is read from (flatJoined).
+    VC_WINDING_FIELD_FN bool point(const double* flat, double* out, uint8_t* source = nullptr) const {
         int64_t k = 0;
         for (int64_t high = count - 1; k < high;) {
             const int64_t mid = (k + high + 1) / 2;
@@ -170,11 +209,22 @@ struct FlatMaps {
             const double share = k + 1 < count ? sections[k].sampled(sections[k].share, uv) : 0.;
             if (share >= 1 && came >= 0 && k + 1 < count) { ++k; came = 1; continue; }
             const bool both = share > 0 && at(k + 1, flat, theirs);
-            if (both) sections[k].met(share, uv, theirs, uv, theirs);
+            const bool tied = both && sections[k].tied(uv);
             const bool inA = sections[k].on.at(uv[0], uv[1], p), inB = both && sections[k + 1].on.at(theirs[0], theirs[1], q);
-            if (!inA && !inB) return false;
-            const double mixed = inA && inB ? share : inB ? 1 : 0;
-            for (int x = 0; x < 3; ++x) out[x] = (mixed < 1 ? (1 - mixed) * p[x] : 0.) + (mixed > 0 ? mixed * q[x] : 0.);
+            int64_t of = k; double mixed = 0;
+            if (tied) {
+                if (!inA || !inB) return false;
+                mixed = share;
+                for (int x = 0; x < 3; ++x) out[x] = (1 - share) * p[x] + share * q[x];
+            } else {
+                const bool second = both && share >= .5;
+                if (second ? inB : inA) of = second ? k + 1 : k;
+                else if (second ? inA : inB) of = second ? k : k + 1;
+                else if (k > 0 && at(k - 1, flat, theirs) && sections[k - 1].on.at(theirs[0], theirs[1], p)) of = k - 1;
+                else return false;
+                for (int x = 0; x < 3; ++x) out[x] = of == k + 1 ? q[x] : p[x];
+            }
+            if (source) *source = uint8_t(1 + (2 * of + (mixed > 0 ? 1 : 0)) % 254);
             return true;
         }
         return false;
@@ -233,21 +283,22 @@ struct FlatPlaced {
     }
 };
 // The output's points from `first` on (row by row, of `window` rows and columns of the output from row `low[0]`,
-// column `low[1]` on): the stitched surface at them.
+// column `low[1]` on): the stitched surface at them; `valid`: what each is read from (flatJoined), 0 where there is none.
 struct FlatRead {
     FlatMaps maps; FlatFrame frame; SeamGrid window; int64_t low[2]; int64_t first; float* xyz; uint8_t* valid;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const double point[2] = {double(low[0] + (first + n) / window.columns), double(low[1] + (first + n) % window.columns)};
         double flat[2], p[3];
         frame.at(point, flat);
-        valid[n] = maps.point(flat, p);
+        uint8_t source = 0;
+        valid[n] = maps.point(flat, p, &source) ? source : 0;
         for (int k = 0; k < 3; ++k) xyz[3*n + k] = valid[n] ? float(p[k]) : 0.f;
     }
 };
 // The slope at the nodes of the output's map of the sheet's energy (`xyz`, `valid`: the stitched surface at the
 // output's points, `flat` rows and columns): over every pair of points next to each other along a row, a column or a
-// diagonal, the squared difference of their squared distance on the surface, in steps, and on the output; every pair
-// with a point between the node and its neighbours takes part, and a point moves on the surface as the points beside
+// diagonal and joined (flatJoined), the squared difference of their squared distance on the surface, in steps, and on
+// the output; every pair with a point between the node and its neighbours takes part, and a point moves on the surface as the points beside
 // it lie.
 struct FlatSurface {
     FlatFrame frame; SeamGrid flat; const float* xyz; const uint8_t* valid; double step; double* out;
@@ -256,10 +307,10 @@ struct FlatSurface {
         const FlattenGrid g = frame.grid;
         const int64_t cell = int64_t(frame.spacing), side = 2 * cell + 1, R = n / g.columns, C = n % g.columns;
         out[2*n] = out[2*n + 1] = 0;
-        float x[most * most * 3]; bool placed[most * most];
+        float x[most * most * 3]; uint8_t placed[most * most];
         for (int64_t a = 0; a < side; ++a) for (int64_t b = 0; b < side; ++b) {
             const int64_t at = a * side + b, r = R * cell + a - cell, c = C * cell + b - cell;
-            placed[at] = r >= 0 && r < flat.rows && c >= 0 && c < flat.columns && valid[r * flat.columns + c];
+            placed[at] = r >= 0 && r < flat.rows && c >= 0 && c < flat.columns ? valid[r * flat.columns + c] : 0;
             if (placed[at]) for (int i = 0; i < 3; ++i) x[3*at + i] = xyz[3*(r * flat.columns + c) + i];
         }
         double pointSlope[2] = {0, 0};
@@ -268,7 +319,7 @@ struct FlatSurface {
             if (!placed[a * side + b]) continue;
             for (int way = 0; way < 4; ++way) {
                 const int64_t a2 = a + ways[way][0], b2 = b + ways[way][1];
-                if (a2 >= side || b2 < 0 || b2 >= side || !placed[a2 * side + b2]) continue;
+                if (a2 >= side || b2 < 0 || b2 >= side || !flatJoined(placed[a * side + b], placed[a2 * side + b2])) continue;
                 const int64_t ends[2][2] = {{a, b}, {a2, b2}};
                 double apart[3], length = 0;
                 for (int i = 0; i < 3; ++i) { apart[i] = double(x[3*(a * side + b) + i]) - double(x[3*(a2 * side + b2) + i]); length += apart[i] * apart[i]; }
@@ -281,7 +332,7 @@ struct FlatSurface {
                     // The surface along the output's rows and columns at the point: from the points beside it.
                     for (int axis = 0; axis < 2; ++axis) {
                         const int64_t next = axis ? 1 : side, at = i * side + j;
-                        const bool after = placed[at + next], before = placed[at - next];
+                        const bool after = flatJoined(placed[at], placed[at + next]), before = flatJoined(placed[at], placed[at - next]);
                         if (!after && !before) continue;
                         const int64_t high = after ? at + next : at, low = before ? at - next : at;
                         double along = 0;
@@ -308,7 +359,7 @@ struct FlatSurface {
     }
 };
 // Of the output's points from a node of its map up to the next nodes, and the points after each along its row and
-// its column: `count` false: the sum of the squared differences of their distances on the stitched surface, in
+// its column that are joined (flatJoined): `count` false: the sum of the squared differences of their distances on the stitched surface, in
 // steps, from 1; true: how many such pairs.
 struct FlatSurfaceEnergy {
     FlatFrame frame; SeamGrid flat; const float* xyz; const uint8_t* valid; double step; bool count;
@@ -317,7 +368,7 @@ struct FlatSurfaceEnergy {
         double total = 0;
         for (int64_t a = 0; a < cell; ++a) for (int64_t b = 0; b < cell; ++b) for (int way = 0; way < 2; ++way) {
             const int64_t r = R * cell + a, c = C * cell + b, r2 = r + (way ? 1 : 0), c2 = c + (way ? 0 : 1);
-            if (r2 >= flat.rows || c2 >= flat.columns || !valid[r * flat.columns + c] || !valid[r2 * flat.columns + c2]) continue;
+            if (r2 >= flat.rows || c2 >= flat.columns || !flatJoined(valid[r * flat.columns + c], valid[r2 * flat.columns + c2])) continue;
             const float* p = xyz + 3 * (r * flat.columns + c); const float* q = xyz + 3 * (r2 * flat.columns + c2);
             double length = 0;
             for (int i = 0; i < 3; ++i) length += (double(p[i]) - double(q[i])) * (double(p[i]) - double(q[i]));
@@ -334,16 +385,53 @@ struct FlatSurfaceEnergy {
 // node spacings of its grid at most (coming in over a stage's first tenth, then less from step to step, nothing at
 // its last). `step`: voxels between the flat
 // output's points. `tie`: FlatMaps'.
-struct FlatOptions { int64_t cell = 4, start = 128; int spanSteps = 100, surfaceSteps = 200; double rate = .002, surfaceRate = .00003, step = 1, tie = 100; };
+struct FlatOptions { int64_t cell = 4, start = 128; int spanSteps = 100, surfaceSteps = 200; double rate = .002, surfaceRate = .001, step = 1, tie = 100; };
 // A stage: points between the nodes of the finest grids in use, those nodes; `surface`: the output's map (else the
 // sections' maps). Before and after: `off`, the root mean square of, for the sections' maps, the pairs' squared
 // lengths off the frame's (in squared spacings), for the output's, the lengths between the output's points off a step
 // (in steps); `apart`, of how far neighbouring sections' places are from each other in the seams' bands (grid points;
-// the output's map does not change it).
-struct FlatStage { int64_t spacing = 0, nodes = 0; bool surface = false; int steps = 0; double off[2] = {0, 0}, apart[2] = {0, 0}, seconds = 0; };
+// the output's map does not change it). `unjoined`, of the output's map: the output's points left out (flatUnjoined).
+struct FlatStage { int64_t spacing = 0, nodes = 0, unjoined = 0; bool surface = false; int steps = 0; double off[2] = {0, 0}, apart[2] = {0, 0}, seconds = 0; };
+
+// Of what the output's points are read from (`source`, of `grid`; flatJoined): for every two points next to each other
+// (along a row, a column or a diagonal) that are not joined, one is left out, so that no quad has such a pair: the
+// one with fewer joined points around it, of two with as many the later section's. Then 1 at every point left.
+// Returns how many were left out.
+inline int64_t flatUnjoined(SeamGrid grid, std::vector<uint8_t>& source)
+{
+    const auto around = [&](int64_t r, int64_t c, const auto& each) {
+        for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
+            const int64_t r2 = r + dr, c2 = c + dc;
+            if ((dr || dc) && r2 >= 0 && r2 < grid.rows && c2 >= 0 && c2 < grid.columns && source[size_t(r2 * grid.columns + c2)]) each(r2, c2);
+        }
+    };
+    const auto joined = [&](int64_t r, int64_t c) {
+        int count = 0;
+        around(r, c, [&](int64_t r2, int64_t c2) { count += flatJoined(source[size_t(r * grid.columns + c)], source[size_t(r2 * grid.columns + c2)]); });
+        return count;
+    };
+    std::vector<int64_t> out;
+    for (int64_t r = 0; r < grid.rows; ++r) for (int64_t c = 0; c < grid.columns; ++c) {
+        const uint8_t own = source[size_t(r * grid.columns + c)];
+        if (!own) continue;
+        bool leave = false;
+        around(r, c, [&](int64_t r2, int64_t c2) {
+            const uint8_t other = source[size_t(r2 * grid.columns + c2)];
+            if (leave || flatJoined(own, other)) return;
+            const int mine = joined(r, c), theirs = joined(r2, c2);
+            // The later section's: the larger number, but for the numbers' turn-over past 254.
+            leave = mine < theirs || (mine == theirs && ((own > other) != ((own > other ? own - other : other - own) > 127)));
+        });
+        if (leave) out.push_back(r * grid.columns + c);
+    }
+    for (const int64_t n : out) source[size_t(n)] = 0;
+    for (uint8_t& v : source) v = v ? 1 : 0;
+    return int64_t(out.size());
+}
 
 // The maps solved and the output read: `sections` on the backend, with their windows; `flat`, the frame's rows and
-// columns. `xyz`, `valid`: the output, the part with points of the stitched surface (to the next `cell`-th point);
+// columns. `xyz`, `valid`: the output, the part with points of the stitched surface (to the next `cell`-th point),
+// less the points left out between sections that do not overlap (flatUnjoined; how many: the last stage's `unjoined`);
 // returns its rows and columns.
 template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sections, const std::vector<FlatSection>& known, SeamGrid flat, const FlatOptions& options,
                                            std::vector<FlatStage>& stages, const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid)
@@ -426,6 +514,8 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
         backend.each(here, FlatRead{maps, frame, window, {low[0], low[1]}, first, part.data(), partValid.data()});
         backend.fetch(part, size_t(3 * here), xyz.data() + 3 * first); backend.fetch(partValid, size_t(here), valid.data() + first);
     }
+    stages.back().unjoined = flatUnjoined(window, valid);
+    if (tell) tell("flatten: " + std::to_string(stages.back().unjoined) + " points left out between sections that do not overlap");
     return window;
 }
 
