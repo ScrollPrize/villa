@@ -31,12 +31,27 @@ def resolve_checkpoint_path(
 
 def load_checkpoint(
     checkpoint_path: str | Path,
+    *,
+    mmap: bool = False,
 ) -> Any:
-    """Load a checkpoint on CPU without interpreting its payload."""
+    """Load a checkpoint on CPU without interpreting its payload.
+
+    ``mmap=True`` maps the file instead of reading it, so tensors that are never
+    used (optimizer state, a second weight set) never occupy RAM. A checkpoint in
+    the legacy non-zip format, which cannot be mapped, is read normally.
+    """
 
     resolved = resolve_checkpoint_path(checkpoint_path)
     if resolved is None or not resolved.exists():
         raise FileNotFoundError(f"Checkpoint not found: {resolved}")
+    if mmap:
+        try:
+            return torch.load(
+                str(resolved), map_location="cpu", weights_only=False, mmap=True
+            )
+        except RuntimeError as exc:
+            if "zipfile" not in str(exc).lower():
+                raise
     return torch.load(str(resolved), map_location="cpu", weights_only=False)
 
 

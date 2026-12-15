@@ -1011,7 +1011,8 @@ def _open_shared_volume(
 
 
 def _load_checkpoint_config(checkpoint_path: Path):
-    payload = load_checkpoint(checkpoint_path)
+    # Mapped, so the optimizer state and the unused weight set never enter RAM.
+    payload = load_checkpoint(checkpoint_path, mmap=True)
     return payload, config_from_checkpoint(payload, source=checkpoint_path)
 
 
@@ -1080,6 +1081,7 @@ def run_command(args) -> int:
     if args.plan_only:
         return 0
     bundle = _load_native_model(payload, config, args)
+    del payload  # the model holds its own weights; keep no checkpoint for the whole run
     arrays = create_output_zarr(
         args.output_zarr,
         shape_zyx=plan.array_shape_zyx,
