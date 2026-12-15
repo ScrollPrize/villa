@@ -36,6 +36,10 @@ export function GetStarted() {
   const { prizes = [] } = usePluginData("prizes-data") || {};
   const { counts = {} } = usePluginData("atlas-data") || {};
   const openPool = prizes.reduce((s, p) => s + p.amount, 0);
+  // First Letters cap shrinks after each win; read it from the prizes page
+  // frontmatter (plugins/prizes-data.js) instead of hard-coding it here.
+  const firstLetters = prizes.find((p) => p.id === "first-letters-2027");
+  const firstLettersCap = firstLetters ? ` up to ${usd.format(firstLetters.amount)}` : "";
   const scanned = (counts.scrolls ?? 35) + (counts.fragments ?? 10);
   const coarse = useCoarsePointer(); // "tap" vs "click" in demo copy
 
@@ -103,7 +107,7 @@ export function GetStarted() {
             <span className="vc-gs-dim">Go deeper:</span>
             <a href="/tutorial5">Ink detection tutorial: train the model</a>
             <a href="/prizes#first-letters-prizes">
-              First Letters: up to $500,000
+              First Letters:{firstLettersCap}
             </a>
             <a href="/2026_open_problems#3-ink-recovery-reading-the-scrolls">
               The open problem
@@ -230,7 +234,7 @@ export function GetStarted() {
                 and uncover more unseen text.
               </p>
               <p className="vc-gs-path__prize">
-                First Letters · up to $500,000
+                First Letters ·{firstLettersCap}
               </p>
               <a className="vc-gs-path__cta" href="/tutorial5">Ink detection tutorial →</a>
             </div>
