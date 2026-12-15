@@ -1039,7 +1039,8 @@ void SegmentationGrower::onFutureFinished()
     }
 
     if (primarySurface && primaryPoints && resultPoints) {
-        if (request.inpaintOnly && _context.module && _context.module->hasActiveSession()) {
+        if ((request.inpaintOnly || request.usingCorrections) &&
+            _context.module && _context.module->hasActiveSession()) {
             auto* base = _context.module->activeBaseSurface();
             if (base && base->rawPointsPtr()->size() == resultPoints->size())
                 (void)_context.module->captureSurfaceUndoSnapshot();

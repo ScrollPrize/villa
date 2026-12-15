@@ -2659,11 +2659,11 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     auto create_surface_from_state = [&, &f_timer = *timer]() {
         trace_data.seed_anchor.verify();
         for (const auto& vertex : trace_data.protected_vertices) vertex.verify();
-        cv::Rect used_area_safe = used_area;
-        used_area_safe.x -= 2;
-        used_area_safe.y -= 2;
-        used_area_safe.width += 4;
-        used_area_safe.height += 4;
+        // A protected correction without growth is an in-place edit. Keep
+        // its indices and dimensions so VC3D can restore the grid on undo.
+        const int border = protect && params.value("grow_steps", -1) == 0 ? 0 : 2;
+        const cv::Rect used_area_safe(used_area.x - border, used_area.y - border,
+                                     used_area.width + 2 * border, used_area.height + 2 * border);
         cv::Mat_<cv::Vec3d> points_crop = trace_params.dpoints(used_area_safe);
         cv::Mat_<uint16_t> generations_crop = generations(used_area_safe);
 
@@ -2972,6 +2972,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 const auto& cells = params.at("protected_vertices");
                 if (!cells.is_array() || cells.empty())
                     throw std::invalid_argument("protected_vertices must be a non-empty array of [column, row] pairs");
+                // Correction support may include hidden XYZ. Apply the same
+                // visibility rule as visible_resume_generation before binding.
+                const cv::Mat_<uint8_t> marker = mask.empty()
+                    ? resume_surf->channel("growth_exclusions", SURF_CHANNEL_NORESIZE) : cv::Mat{};
                 for (const auto& cell : cells) {
                     if (!cell.is_array() || cell.size() != 2 || !cell[0].is_number_integer() ||
                         !cell[1].is_number_integer() || cell[0] < 0 || cell[0] >= resume_points.cols ||
@@ -2979,7 +2983,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                         throw std::invalid_argument("protected_vertices needs integer [column, row] pairs in the input grid");
                     const cv::Point input(cell[0].get<int>(), cell[1].get<int>());
                     const auto work = input + resume_area.tl();
-                    if ((!mask.empty() && !mask(input)) || !(trace_params.state(work) & STATE_LOC_VALID))
+                    if ((!mask.empty() && !mask(input)) || (!marker.empty() && marker(input)) ||
+                        !(trace_params.state(work) & STATE_LOC_VALID))
                         throw std::invalid_argument("protected_vertices cannot include masked or missing vertices");
                     auto& point = trace_params.dpoints(work);
                     auto& vertex = trace_data.protected_vertices.emplace_back();

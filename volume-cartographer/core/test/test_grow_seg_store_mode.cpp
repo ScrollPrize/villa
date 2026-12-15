@@ -610,6 +610,9 @@ TEST_CASE("A correction can hold selected input vertices while its neighbors mov
     params["protected_vertices"] = {{8, 6}, {6, 6}};
     auto held = run(corrections);
     REQUIRE(held);
+    // The editor can undo a correction in place only on the original grid.
+    CHECK(held->rawPoints().size() == original.size());
+    CHECK(shifted(*held, pin) == pin);
     for (auto cell : {pin, cv::Point(6, 6)})
         CHECK(held->rawPoints()(shifted(*held, cell)) == original(cell));
     CHECK(held->rawPoints()(shifted(*held, moved)) != original(moved));
@@ -619,9 +622,84 @@ TEST_CASE("A correction can hold selected input vertices while its neighbors mov
     params["growth_scale"] = 1;
     CHECK_THROWS_AS(run(corrections), std::invalid_argument);
     params.erase("growth_scale");
-    for (const auto& cells : nlohmann::json::parse("[[], [[1]], [[-1,6]], [[15,6]], [[8.5,6]], [[2,2]], [[0,0]]]")) {
+    PointCollections outside;
+    const auto id = outside.addCollection("outside");
+    outside.addPoint("outside", {48.f, 44.f, 70.f});
+    outside.setCollectionAnchor2d(id, cv::Vec2f(15, 6));
+    CHECK_THROWS_AS(run(outside), std::invalid_argument);
+    for (const auto& cells : nlohmann::json::parse(
+             "[[], [[1]], [[-1,6]], [[15,6]], [[8,13]], [[8.5,6]], [[2,2]], [[0,0]], [[8,6],[2,2]]]")) {
         params["protected_vertices"] = cells;
         CHECK_THROWS_AS(run(corrections), std::invalid_argument);
+    }
+    // Exclusions can retain valid XYZ even without a separate mask channel.
+    QuadSurface marked(original.clone(), {0.25f, 0.25f});
+    cv::Mat_<uint8_t> marker(original.size(), uint8_t(0));
+    marker(excluded) = 255;
+    marked.setChannel("growth_exclusions", marker);
+    marked.setChannel("generations", cv::Mat_<uint16_t>(original.size(), uint16_t(1)));
+    params["protected_vertices"] = {{excluded.x, excluded.y}};
+    CHECK_THROWS_AS(std::unique_ptr<QuadSurface>(tracer(*volume.array, 1.f, {64, 64, 64}, params,
+                                                      1.f, &marked, {}, {}, corrections)), std::invalid_argument);
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("Protected corrections follow the input grid through growth and store reopen")
+{
+    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
+    REQUIRE(tool);
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-protect-resume-" + util::newUuid());
+    writeSheets(dir, {64});
+    cv::Point excluded(2, 2), pin(8, 6);
+    writeMaskedPlane(dir / "source", excluded);
+    const auto source = load_quad_from_tifxyz(dir / "source");
+    const auto original = source->rawPoints()(pin);
+    int valid = source->countValidPoints();
+    OpenOptions options; options.author = "grow-store-test";
+    const auto dbPath = dir / "objects.vcobj";
+    std::string uuid;
+    {
+        auto store = ObjectStore::create(dbPath, options);
+        const auto report = ingestGeometrySource(store, "surface", dir / "source", {},
+            R"({"volume_uuid":"test-volume","scale_factor":1})");
+        REQUIRE(report.uuids.size() == 1);
+        uuid = report.uuids.front();
+    }
+    auto edit = nlohmann::json::parse(R"({"vc_pointcollections_json_version":"1",
+        "collections":{"1":{"name":"pull","points":{"1":{"p":[48,44,70]}}}}})");
+    const auto command = std::string("\"") + tool + "\" --volume \"" + (dir / "volume.zarr").string() +
+        "\" --params \"" + (dir / "params.json").string() + "\" --store \"" + dbPath.string() +
+        "\" --volume-uuid test-volume --rng-seed 1 --resume-opt skip --correct \"" +
+        (dir / "edit.json").string() + "\" --surface ";
+    for (const auto direction : {"left", "up"}) {
+        edit["collections"]["1"]["anchor2d"] = {pin.x - 1, pin.y};
+        std::ofstream(dir / "edit.json") << edit;
+        const nlohmann::json params{{"grow_steps", 5}, {"growth_directions", {direction}},
+                                    {"thread_limit", 1}, {"min_area_cm", 0}, {"correction_weight", 10},
+                                    {"protected_vertices", {{pin.x, pin.y}}}};
+        std::ofstream(dir / "params.json") << params;
+        uuid = run(command + uuid, dir / (std::string(direction) + ".log"));
+        auto store = ObjectStore::open(dbPath, options);
+        auto txn = store.read();
+        const LocalStoreReader reader(store, txn);
+        const auto selected = reader.currentObject(uuid);
+        REQUIRE(selected && selected->geometryRevision);
+        const auto surface = load_quad_from_store(reader, *selected);
+        const auto offset = surface->meta.at("grid_offset").get<std::vector<int>>();
+        REQUIRE(offset.size() == 2);
+        CHECK(offset[0] != offset[1]);
+        pin += cv::Point(offset[0], offset[1]);
+        excluded += cv::Point(offset[0], offset[1]);
+        const cv::Rect bounds(cv::Point{}, surface->rawPoints().size());
+        REQUIRE(bounds.contains(pin));
+        REQUIRE(bounds.contains(excluded));
+        CHECK(surface->countValidPoints() > valid);
+        valid = surface->countValidPoints();
+        CHECK(surface->rawPoints()(pin) == original);
+        CHECK(surface->vertexMask()(excluded) == 0);
+        CHECK(reader.readGeometryRectangle(*selected->geometryRevision, "growth_exclusions", excluded.y,
+                                           excluded.x, 1, 1) == std::vector<uint8_t>{255});
     }
     std::error_code ignored;
     fs::remove_all(dir, ignored);

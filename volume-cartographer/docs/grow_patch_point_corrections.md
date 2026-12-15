@@ -50,9 +50,16 @@ limit how closely the patch fits a correction, so check the result in section.
 Use the default level-0 GrowPatch solver with point corrections. Missing or
 masked vertices, rewind, Inpaint, resampling, neural growth and cell
 reoptimization are rejected. Omit the field for ordinary correction.
-The selection applies to one run. Clear it from custom parameters before the
-next operation or remap it to the new grid using the output `grid_offset`
-(add its column and row to the input indices).
+
+With `"grow_steps": 0` (the editor's Corrections action), a protected
+correction keeps the original grid dimensions and indices. In an active
+editing session, Undo restores the previous geometry and mask.
+
+The editor remembers custom parameters. Clear `protected_vertices` before
+switching surfaces or running a different operation. If you also grow the
+patch with the CLI, add the output `grid_offset` to both the protected
+indices and any `anchor2d` before another correction on that output.
+For example, after an offset of `[5, 2]`, `[23, 17]` becomes `[28, 19]`.
 
 ### config json for vc_grow_seg_from_seed
 - z_min,z_max - limits z range -> useful to solve a long spiral, can be quite thin (just a few quads)
