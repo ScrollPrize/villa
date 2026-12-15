@@ -604,10 +604,16 @@ def build_mesh_segment_from_arrays(
     return seg
 
 
+MESH_CACHE_FORMAT_VERSION = 2
+
+
 def save_mesh_segments_cache(cache_path: str | Path, segments: list[MeshSegment]) -> None:
     path = Path(cache_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    arrays: dict[str, Any] = {"n_segments": np.asarray(len(segments), dtype=np.int32)}
+    arrays: dict[str, Any] = {
+        "cache_format_version": np.asarray(MESH_CACHE_FORMAT_VERSION, dtype=np.int32),
+        "n_segments": np.asarray(len(segments), dtype=np.int32),
+    }
     for idx, seg in enumerate(segments):
         arrays[f"seg_{idx}_id"] = np.asarray(seg.segment_id)
         arrays[f"seg_{idx}_zyx"] = seg.zyx.astype(np.float32)
@@ -706,6 +712,24 @@ def _load_metadata_json(metadata_path: str | Path) -> dict[str, Any]:
     return _METADATA_CACHE[key]
 
 
+def _is_current_mesh_cache(cache_path: Path) -> bool:
+    if not cache_path.is_file():
+        return False
+    try:
+        with np.load(cache_path, allow_pickle=False) as data:
+            return "cache_format_version" in data.files and int(data["cache_format_version"]) == MESH_CACHE_FORMAT_VERSION
+    except Exception:
+        return False
+
+
+def _invalidate_stale_mmap_sidecar(cache_path: Path) -> None:
+    import shutil
+
+    sidecar = cache_path.with_name(cache_path.name + ".mmap")
+    if sidecar.exists():
+        shutil.rmtree(sidecar, ignore_errors=True)
+
+
 def load_or_build_volume_meshes(
     volume_path: str,
     volume_scale: int,
@@ -720,7 +744,10 @@ def load_or_build_volume_meshes(
 ) -> list[MeshSegment]:
     """Load pre-cached MeshSegments for a volume, or build & cache them from metadata.json."""
     if mesh_cache_path is not None and Path(mesh_cache_path).is_file():
-        return mmap_mesh_segments(mesh_cache_path)
+        explicit_cache = Path(mesh_cache_path)
+        if _is_current_mesh_cache(explicit_cache) or (metadata_path is None and cache_dir is None):
+            return mmap_mesh_segments(explicit_cache)
+        _invalidate_stale_mmap_sidecar(explicit_cache)
 
     parsed_sample, parsed_vol = parse_sample_and_volume_id(volume_path)
     sample_id = sample_id or parsed_sample
@@ -736,7 +763,9 @@ def load_or_build_volume_meshes(
         cache_file = Path(cache_dir) / f"{prefix}_scale{int(volume_scale)}.npz"
 
     if cache_file is not None and cache_file.is_file():
-        return mmap_mesh_segments(cache_file)
+        if _is_current_mesh_cache(cache_file):
+            return mmap_mesh_segments(cache_file)
+        _invalidate_stale_mmap_sidecar(cache_file)
 
     if metadata_path is None:
         candidates = []
@@ -847,7 +876,12 @@ def load_or_build_volume_meshes(
                 if tif_url:
                     break
         if tif_url is None and (orig_vol == volume_id or orig_vol in transforms_to_target):
-            downscale = float((seg.get("properties") or {}).get("original_volume_downscale") or 1.0)
+            raw_downscale = (seg.get("properties") or {}).get("original_volume_downscale")
+            try:
+                parsed_downscale = float(raw_downscale) if raw_downscale is not None else 1.0
+            except (TypeError, ValueError):
+                parsed_downscale = 1.0
+            downscale = parsed_downscale if (math.isfinite(parsed_downscale) and parsed_downscale > 0.0) else 1.0
             for rep in reps:
                 if isinstance(rep, Mapping) and rep.get("type") == "tifxyz-normalized":
                     tif_url = _extract_s3_url(rep)
@@ -915,6 +949,7 @@ def load_or_build_volume_meshes(
 
     if cache_file is not None:
         try:
+            _invalidate_stale_mmap_sidecar(cache_file)
             save_mesh_segments_cache(cache_file, segments)
             return mmap_mesh_segments(cache_file)
         except OSError:

@@ -80,6 +80,96 @@ class TifxyzNormalizedDownscaleTests(unittest.TestCase):
         np.testing.assert_allclose(seg.zyx[..., 1], ys - 0.375, atol=1e-3)
         np.testing.assert_allclose(seg.zyx[..., 2], xs - 0.375, atol=1e-3)
 
+    def test_stale_unversioned_cache_is_automatically_rebuilt(self):
+        scale0_shape = [75784, 32696, 32696]
+        selected_shape = (18946, 8174, 8174)
+        xs = np.array([[1288.0, 4400.0], [6100.0, 7589.0]], dtype=np.float32)
+        ys = np.array([[1191.0, 3800.0], [5900.0, 7442.0]], dtype=np.float32)
+        zs = np.array([[4005.0, 9200.0], [14100.0, 17746.0]], dtype=np.float32)
+
+        def fake_read_tiff(url, _opts=None):
+            if url.endswith("/x.tif"):
+                return xs
+            if url.endswith("/y.tif"):
+                return ys
+            if url.endswith("/z.tif"):
+                return zs
+            raise FileNotFoundError(url)
+
+        catalog = {
+            "samples": {
+                "PHercParis4": {
+                    "sample": {"id": "PHercParis4", "properties": {"volume_transforms": []}},
+                    "volumes": {"20260411134726": {"id": "20260411134726", "properties": {"shape": scale0_shape}}},
+                    "segments": {
+                        "20260926044226": {
+                            "id": "20260926044226",
+                            "original_volume_id": "20260411134726",
+                            "properties": {"original_volume_downscale": 4},
+                            "representations": [
+                                {
+                                    "type": "tifxyz-normalized",
+                                    "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260926044226/tifxyz_normalized",
+                                }
+                            ],
+                        }
+                    },
+                }
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            meta_path = cache_dir / "metadata.json"
+            meta_path.write_text(json.dumps(catalog), encoding="utf-8")
+            object_labels._METADATA_CACHE.pop(str(meta_path), None)
+
+            # Simulate a pre-fix unversioned cache (scaled 4x too small) AND its .mmap sidecar
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+            bad_zyx = np.stack([zs / 4.0, ys / 4.0, xs / 4.0], axis=-1).astype(np.float32)
+            bad_valid = np.ones((2, 2), dtype=bool)
+            bad_seg = object_labels.MeshSegment(
+                segment_id="20260926044226",
+                zyx=bad_zyx,
+                valid=bad_valid,
+                ink_state=np.zeros((2, 2), dtype=np.int8),
+                bbox_lo=bad_zyx.min(axis=(0, 1)),
+                bbox_hi=bad_zyx.max(axis=(0, 1)),
+                has_ink=False,
+            )
+            bad_seg.ensure_spatial_index()
+            np.savez_compressed(
+                cache_file,
+                n_segments=np.asarray(1, dtype=np.int32),
+                seg_0_id=np.asarray("20260926044226"),
+                seg_0_zyx=bad_zyx,
+                seg_0_valid=np.packbits(bad_valid, axis=-1),
+                seg_0_shape=np.asarray([2, 2], dtype=np.int32),
+                seg_0_ink=np.zeros((2, 2), dtype=np.int8),
+                seg_0_bbox_lo=bad_seg.bbox_lo,
+                seg_0_bbox_hi=bad_seg.bbox_hi,
+            )
+            bad_mapped = object_labels.mmap_mesh_segments(cache_file)
+            self.assertTrue((cache_dir / "PHercParis4_20260411134726_scale2.npz.mmap").is_dir())
+            del bad_mapped
+            import gc
+            gc.collect()
+
+            with mock.patch.object(object_labels, "_read_tiff", side_effect=fake_read_tiff):
+                rebuilt = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=selected_shape,
+                    sample_id="PHercParis4",
+                    volume_id="20260411134726",
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(rebuilt), 1)
+            np.testing.assert_allclose(rebuilt[0].zyx[..., 0], zs - 0.375, atol=1e-3)
+            del rebuilt
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
