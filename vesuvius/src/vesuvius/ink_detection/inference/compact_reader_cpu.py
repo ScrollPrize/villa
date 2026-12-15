@@ -165,6 +165,9 @@ def validate_options(args):
         raise ValueError("--compact-reader-cpu needs --no-compile")
     if args.batch_size != 1 or args.ensemble_checkpoint or args.tta_mirror:
         raise ValueError("Use one checkpoint, batch size one and no mirror TTA")
+    if torch.backends.mkldnn.is_available() and torch.backends.mkldnn.enabled:
+        # Blocked convolutions would replace oneDNN, which already avoids im2col, with a slower kernel.
+        raise ValueError("--compact-reader-cpu needs a PyTorch build without oneDNN")
 
 
 @contextmanager

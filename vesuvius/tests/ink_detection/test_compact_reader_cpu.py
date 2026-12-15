@@ -16,7 +16,14 @@ from .helpers import config_mapping
 def test_compact_is_opt_in():
     options = ["--device", "cpu", "--no-compile"]
     assert not parse_args(options).compact_reader_cpu
-    assert parse_args([*options, "--compact-reader-cpu"]).compact_reader_cpu
+    with torch.backends.mkldnn.flags(enabled=False):
+        assert parse_args([*options, "--compact-reader-cpu"]).compact_reader_cpu
+
+
+@pytest.mark.skipif(not torch.backends.mkldnn.is_available(), reason="PyTorch built without oneDNN")
+def test_onednn_is_rejected():
+    with torch.backends.mkldnn.flags(enabled=True), pytest.raises(SystemExit):
+        parse_args(["--device", "cpu", "--no-compile", "--compact-reader-cpu"])
 
 
 @pytest.mark.parametrize("extra", [
