@@ -938,6 +938,7 @@ def run_block_inference(
     tta_axes: Sequence[int],
     tta_batch_size: int | None,
     roi_bounds: tuple[int, int, int, int] | None = None,
+    compact_reader_cpu: bool = False,
 ) -> None:
     """Forward nonempty flat patches and feed their weighted probabilities."""
 
@@ -947,7 +948,14 @@ def run_block_inference(
         if device.type == "cuda"
         else nullcontext()
     )
-    with torch.inference_mode(), autocast:
+    reader_context = nullcontext()
+    if compact_reader_cpu:
+        from vesuvius.ink_detection.inference.compact_reader_cpu import compact_reader
+
+        if device.type != "cpu" or not isinstance(model, TargetModel):
+            raise ValueError("Expected a single Reader V3 model on CPU")
+        reader_context = compact_reader(model)
+    with torch.inference_mode(), autocast, reader_context:
         for images_BCZYX, metadata in loader:
             # The dataset records occupancy on raw patches; normalized all-zero
             # input is not a valid signal for this skip.
@@ -1442,6 +1450,7 @@ def infer_single_zarr(
                 tta_axes=tta_axes,
                 tta_batch_size=args.tta_batch_size,
                 roi_bounds=roi_bounds,
+                compact_reader_cpu=getattr(args, "compact_reader_cpu", False),
             )
             accumulator.flush_remaining()
         else:
@@ -1720,7 +1729,19 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--compile-mode", default="reduce-overhead")
     parser.add_argument("--no-compile", dest="compile_model", action="store_false")
     parser.set_defaults(compile_model=True)
+    parser.add_argument(
+        "--compact-reader-cpu",
+        action="store_true",
+        help="Run Reader V3 in smaller blocks on CPU. Requires --no-compile.",
+    )
     args = parser.parse_args(argv)
+    if args.compact_reader_cpu:
+        from vesuvius.ink_detection.inference.compact_reader_cpu import validate_options
+
+        try:
+            validate_options(args)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if args.prefetch_factor <= 0:
