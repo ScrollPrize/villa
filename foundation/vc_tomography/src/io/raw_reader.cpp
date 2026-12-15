@@ -221,8 +221,6 @@ RawReader::RawReader(std::vector<std::string> files, std::string dataset, int ro
     if (dtype_ != "uint16" && dtype_ != "float32") throw Error("RawReader: dtype must be uint16 or float32");
     if (rows < 1 || cols < 1) throw Error("RawReader: rows and cols must be positive");
     if (reduce < 0 || reduce > 3) throw Error("RawReader: reduce must be 0 (as stored), 1 (a half), 2 (a quarter) or 3 (an eighth)");
-    if (sample_bytes_ == 2 && (rows % (1 << reduce) || cols % (1 << reduce)))
-        throw Error("RawReader: frames of " + std::to_string(rows) + " x " + std::to_string(cols) + " cannot be read at 1/" + std::to_string(1 << reduce) + " (not multiples of it)");
     rows_ = 1 + ((rows - 1) >> reduce), cols_ = 1 + ((cols - 1) >> reduce);
     FrameGrid::of(reduce, bin);  // (checks the two)
     bin_ = bin, binned_rows_ = rows / bin, binned_cols_ = cols / bin;
@@ -288,7 +286,7 @@ void RawReader::validate_info(const FileInfo& fi, const std::string& path) const
     if (reduce_ && !fi.stored_chunk_rows)
         throw Error("RawReader: " + path + ": a reduced resolution is read from frames stored as JPEG 2000 only; these are plain values");
     if (fi.stored_chunk_rows) {
-        if (fi.stored_chunk_rows % (1 << reduce_) && (sample_bytes_ == 2 || fi.stored_chunk_rows != stored_rows_))
+        if (fi.stored_chunk_rows % (1 << reduce_) && fi.stored_chunk_rows < stored_rows_)
             throw Error("RawReader: " + path + ": chunks of " + std::to_string(fi.stored_chunk_rows) + " rows cannot be read at 1/" + std::to_string(1 << reduce_));
         if (use_openjph_ && !j2k::openjph_available())
             throw Error("RawReader: HTJ2K with OpenJPH needs a build with VC_TOMOGRAPHY_OPENJPH=ON");

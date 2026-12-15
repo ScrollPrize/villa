@@ -37,6 +37,7 @@ inline void write_text(const std::string& path, const std::string& text, bool ne
     if (!o) throw IoError("cannot write " + path);
     o << text;
     if (newline) o << "\n";
+    o.close();
     if (!o) throw IoError("cannot write " + path);
 }
 
@@ -49,8 +50,8 @@ void write_atomic(const std::string& path, Write&& write) {
         std::ofstream o(tmp, std::ios::binary);
         if (!o) throw IoError("cannot write " + tmp);
         write(o);
+        o.close();
         if (!o) {
-            o.close();
             std::remove(tmp.c_str());
             throw IoError("cannot write " + tmp);
         }

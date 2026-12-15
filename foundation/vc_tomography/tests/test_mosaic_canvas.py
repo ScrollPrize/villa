@@ -63,6 +63,28 @@ def test_the_tiles_of_a_mosaic_give_one_slice(device):
     assert np.array_equal(part, same) if device == "cpu" else np.abs(part - same).max() < 1e-7 * img.max()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_direct_angles_ignore_encoder_turns(device):
+    angles = ANGLES[::12].copy()
+    n = len(angles)
+    rows = _rows(0, 0, angles=angles)
+    weights = np.ones_like(rows)
+    def assemble(turns):
+        c = _core.MosaicCanvas(n, [(RC, 0., 0., COLS)] * 2, PIXEL_M, device=device, levels=False, rebin_angles=False)
+        c.begin(1)
+        c.add(0, 0, rows, weights, angles)
+        c.add(1, 0, rows, weights, (angles + turns * 2 * np.pi).astype(np.float32))
+        result = c.slice(0, debug=True)
+        assert c.angle_spread(0) < 1e-4
+        return result
+    expected, actual = assemble(0), assemble(2)
+    np.testing.assert_allclose(actual["angles"], expected["angles"], atol=8e-7)
+    # Float32 radians have coarser spacing two turns away. The asymmetric phantom
+    # still peaks at the same off-axis pixel and has the same integrated signal.
+    assert np.argmax(actual["slice"]) == np.argmax(expected["slice"])
+    np.testing.assert_allclose(actual["slice"].sum(dtype=float), expected["slice"].sum(dtype=float), rtol=2e-6)
+
+
 def test_without_the_levels_the_tiles_disagree():
     plain = _core.MosaicCanvas(NG, [(RC, ax, ay, COLS) for ax, ay in TILES], PIXEL_M, device="cpu", taper=10, levels=False)
     plain.begin(1)
@@ -77,6 +99,20 @@ def test_without_the_levels_the_tiles_disagree():
         away &= np.hypot(xx - h - x, yy - h - y) > 5 * sigma
     # steps where one tile's rows end: what lies between the Gaussians is further from nothing than with the levels found
     assert np.abs(img[away]).max() > 1.5 * np.abs(_canvas("cpu").slice(0)[away]).max()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_disconnected_overlaps_each_recover_relative_levels(device):
+    angles = ANGLES[::45]
+    xs = (0., 20., 500., 520.)
+    c = _core.MosaicCanvas(len(angles), [(47.5, x, 0., 96) for x in xs], PIXEL_M,
+                           device=device, anchor=1, level_step=1)
+    c.begin(1)
+    for k in range(len(xs)):
+        rows = np.full((len(angles), 96), .1 + .02 * k, np.float32)
+        c.add(k, 0, rows, np.ones_like(rows), angles)
+    c.slice(0, roi=(0, 8, 0, 8))
+    np.testing.assert_allclose(c.levels(0), [.02, 0., 0., -.02], atol=1e-7)
 
 
 def test_a_tile_that_shares_no_ray_keeps_its_level():
@@ -97,7 +133,7 @@ def test_cpu_and_cuda_agree():
 
 def test_what_the_canvas_refuses():
     with pytest.raises(ValueError, match="even number"):
-        _core.MosaicCanvas(NG + 1, [(RC, 0.0, 0.0, COLS)], PIXEL_M)
+        _core.MosaicCanvas(NG + 1, [(RC, 0.0, 0.0, COLS)], PIXEL_M, rebin_angles=False)
     with pytest.raises(ValueError, match="one width"):
         _core.MosaicCanvas(NG, [(RC, 0.0, 0.0, COLS), (RC, 50.0, 0.0, COLS + 2)], PIXEL_M)
     c = _core.MosaicCanvas(NG, [(RC, 0.0, 0.0, COLS)], PIXEL_M)

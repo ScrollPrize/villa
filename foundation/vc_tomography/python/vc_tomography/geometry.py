@@ -12,7 +12,7 @@ What it finds, in this order:
   layout   frames per turn, the stretches on disk, which way the rows run against the axis stage, a coarse axis
            column per scan, the rows that hold something across the whole width (the mount), which are kept out of
            every comparison, and from the record's motors each scan's place and the anchor;
-  rows     the time of a detector row within the frame, from the beam dips of a refill if a stretch has one
+  rows     the time of a detector row within the frame, from a refill or registered views
            (otherwise it must be given; 0 where it is not known);
   views    blocks of frames that hold the same lines on different parts of the detector (opposite views, a rest turn
            against the helix, the helix a turn apart, one scan against another at equal angle), cut into patches
@@ -71,7 +71,7 @@ def map_displacement(m, c, v):
     return eu.reshape(c.shape)[()], ev.reshape(c.shape)[()]
 
 
-def fit_refill_shots(x, n_rows, T, E, pre):
+def fit_refill_shots(x, n_rows, T, E, pre, rows_from_middle=False):
     """Fit exposure-integrated beam dips in C++; return parameters and Ceres diagnostics.
     Insufficient shots, invalid noise and unusable fits return None. Unavailable
     row-time uncertainty is reported as NaN with uncertainty_available=False."""
@@ -79,7 +79,7 @@ def fit_refill_shots(x, n_rows, T, E, pre):
     x = np.ascontiguousarray(x, dtype=np.float64)
     if x.ndim != 2 or x.shape[1] != n_rows:
         raise ValueError("refill levels must have shape (frames, n_rows)")
-    fit = _core.calibration_fit_refill_shots(x, T, E, pre)
+    fit = _core.calibration_fit_refill_shots(x, T, E, pre, rows_from_middle)
     return fit if fit["usable"] else None
 
 
@@ -108,6 +108,8 @@ def acquisition(acq):
             d.update({key: int(t[key]) for key in ("first", "end") if key in t})
             stretches.append(d)
         d = dict(name=str(s.get("name", k)), mid_height=float(s.get("mid_height", 0.0)), stretches=stretches, moved_on_stage=bool(s.get("moved_on_stage", False)))
+        if "frames_per_turn" in s:
+            d["frames_per_turn"] = int(s["frames_per_turn"])
         if s.get("axis") is not None:
             d["axis"] = float(s["axis"])
         if s.get("on_stage") is not None:
@@ -201,6 +203,7 @@ def residuals(acquisition_, parameters, comparisons):
 
 def report(acquisition_, parameters, comparisons):
     """What the parameters leave of each scan's opposite views, and what that says beyond a parameter: per scan
+    "full_turn" (timing and angular residuals from same-scan matches one turn apart, where available),
     "opposite_views" (what is left as a mean, once and twice per turn of the angle; the rows' timing their frames
     would give; whether the recorded height's departure from a straight line is the sample's motion: height_slope 1)
     and, for a scan elsewhere on the rotation stage than the anchor, the pitch its own views' height_once says the
@@ -238,7 +241,7 @@ def lens_residuals(acquisition_, parameters, lens):
 
 
 def solve_geometry(acquisition_, comparisons, start=None, huber=0.03, max_iterations=100, held=(), freed=(), lens=None, lens_huber=1.5, undetermined_map=0.0, tilts_after=False,
-                   radial_map=False):
+                   radial_map=False, observable_map=False):
     """The joint geometry model solved on comparisons (vc_tomography/calibration/geometry_calibration.hpp states the model).
 
     acquisition_: the scans' layout (a dict as `acquisition` takes it, or a GeometryAcquisition): what the records
@@ -286,6 +289,12 @@ def solve_geometry(acquisition_, comparisons, start=None, huber=0.03, max_iterat
     has them (a scan's axial scale is its own views', which are few beside the comparisons of two scans). The step
     solves so, the tilts about start's about_height.
 
+    observable_map: decentering model for fixed-stage scans. Give the nominal
+    axis of each scan in the acquisition. Omit the starting map, lens, radial_map,
+    undetermined_map and per-term constraints. The solve constructs the map and reports
+    map_rank, map_spectrum and map_perturbation. A low rank means the chosen smooth
+    continuation of the map outside the overlap may be weakly constrained.
+
     radial_map: the map's four terms of a lens' radial distortion, k (x, y) (x^2 + y^2) from the detector's middle,
     as one unknown "map.radial" (the displacement [px] half the detector's width from the middle) in place of the
     four coefficients (eu.i3j0, eu.i1j2, ev.i2j1, ev.i0j3); the map's other terms stay unknowns of their own, and
@@ -295,10 +304,12 @@ def solve_geometry(acquisition_, comparisons, start=None, huber=0.03, max_iterat
     columns along the columns.
     (vc_tomography::calibration::geometry_calibration::solve_geometry)"""
     from . import _core
+    # Keep the original calling convention for existing compiled extensions.
+    options = {"observable_map": True} if observable_map else {}
     text, residual, lens_residual = _core.geometry_solve(acquisition(acquisition_), [str(c["kind"]) for c in comparisons], _sightings([c["a"] for c in comparisons]),
                                                          _sightings([c["b"] for c in comparisons]), [bool(c.get("opposite", False)) for c in comparisons], _lens(lens),
                                                          _parameters_text(start), float(huber), int(max_iterations), list(held), list(freed), float(lens_huber),
-                                                         float(undetermined_map), bool(tilts_after), bool(radial_map))
+                                                         float(undetermined_map), bool(tilts_after), bool(radial_map), **options)
     out = json.loads(text)
     out["residual"] = residual
     out["lens_residual"] = lens_residual
@@ -315,11 +326,25 @@ def places_from_motors(acquisition_, parameters, orientation=0):
     return json.loads(_core.geometry_places_from_motors(acquisition(acquisition_), _parameters_text(parameters), int(orientation)))
 
 
-def solve_tiles(acquisition_, own, between, places, radial_map=True):
+def choose_motor_orientation(acquisition_, parameters, edges, accepted):
+    """Which of the eight orientations (places_from_motors) the motors' plane is, from a trial: accepted[o][e], the
+    patches edges[e] accepted with the tiles placed under orientation o. The one with the most (at least 16), told
+    from each other on the edges the two place apart alone: there at least 8 and twice the other's. A dict:
+    orientation, clear (told from every other), most, against (the other told apart least well, -1: none), apart
+    and rival (what the two accepted on the edges they place apart).
+    (vc_tomography::calibration::geometry_calibration::choose_motor_orientation)"""
+    from . import _core
+    o, clear, most, against, apart, rival = _core.geometry_choose_motor_orientation(
+        acquisition(acquisition_), _parameters_text(parameters), [tuple(int(k) for k in e) for e in edges], [[int(v) for v in per] for per in accepted])
+    return dict(orientation=o, clear=clear, most=most, against=against, apart=apart, rival=rival)
+
+
+def solve_tiles(acquisition_, own, between, places, radial_map=None):
     """A mosaic's tiles placed against each other: each tile's own views (`own`) and the tiles' comparisons with
     each other (`between`: measure_tiles), from `places` (the tiles' own parameters with the places the comparisons
-    were planned from). Three solves in turn: (1) everything on all the comparisons, with the detector map's four
-    terms of a radial displacement free (radial_map; else the map `places` holds, as it is); (2) each tile's own
+    were planned from). By default the two joint solves fit the same cubic detector map as a helical pair.
+    Explicit radial_map=True fits just the four independent radial terms. False keeps the map in places fixed.
+    Three solves in turn: (1) everything on all the comparisons; (2) each tile's own
     parameters (axis column, its slope, axial scale, height once per turn) again from its own views alone under
     (1)'s map, roll, stage and places; (3) the shared terms and the places again from all, the tiles' own
     parameters held, with the scale of each tile's image across the beam free ("scan<k>.column_scale"). Returns
@@ -330,7 +355,7 @@ def solve_tiles(acquisition_, own, between, places, radial_map=True):
     comparisons = list(own) + list(between)
     text, residual, first = _core.geometry_solve_tiles(acquisition(acquisition_), [str(c["kind"]) for c in comparisons], _sightings([c["a"] for c in comparisons]),
                                                        _sightings([c["b"] for c in comparisons]), [bool(c.get("opposite", False)) for c in comparisons], len(own),
-                                                       _parameters_text(places), bool(radial_map))
+                                                       _parameters_text(places), None if radial_map is None else bool(radial_map))
     out = json.loads(text)
     out["residual"] = residual
     out["unknowns_first"] = int(first)
@@ -406,8 +431,8 @@ def merged_layout(cal, poses, heights_rows, quantum=0.25, first_frame=None):
     first], measured=[(axis column, rows) of each, unrounded], axis_first_scan, quantum). first_frame: per scan, the
     first frame the reconstruction is given, from which its record's heights count.
 
-    They are the medians over the frames of the first scan's helix the calibration was made on, of the axis' column
-    in each scan and of every other scan's rows against the first's at equal frames, rounded to `quantum` pixels. The
+    Each axis is the median over its scan's calibrated frames. Relative rows for helices are median differences at
+    matching frame indices within both helices. The placement is rounded to `quantum` pixels. The
     frame is a nominal one: every projection's own axis and row are in its terms (reconstruction_terms), which are
     counted from this frame, so the rounding moves nothing; it fixes the slices' grid, and it is what mode
     legacy_reference, which has no terms per projection, places the scans by (one axis and one vector, on the grid
@@ -426,16 +451,18 @@ def rolling_shutter_of(cal):
 
 # ---------------------------------------------------------------- the step
 
-def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, log=print, patch=128, reduce=0, projections="", rows_from_middle=False, radial_map=False, bin=1,
-                       cache_dir="", preset="default", check_blocked=True):
+def calibrate_geometry(scans, row_time=None, device="auto", order=None, threads=8, log=print, patch=128, reduce=0, projections="", rows_from_middle=False, radial_map=False, bin=1,
+                       cache_dir="", preset="default", check_blocked=True, share_detector_with=None):
     """The geometry calibration of the scans of one sample. scans: their master files, a scan with the rotation
     axis inside the detector's field first (a pair: the main scan, then the one moved sideways). row_time: seconds
-    per stored row (signed), if it is known for this camera configuration (0: not known, done without); otherwise
-    it is measured from a refill, and it is an error if no stretch on disk holds one. rows_from_middle: the row
+    per stored row (signed). None measures it from a refill or from full-turn or opposite views within a helix.
+    Zero disables correction. An unmeasurable delay raises an error. rows_from_middle: the row
     time counts the rows from the middle row to both ends (a camera whose two halves are read at once; above nothing
-    the middle row is exposed first, below it the first and last). radial_map: the detector's map with its
-    four terms of a lens' radial distortion solved as one unknown (solve_geometry), of the third order whatever `order` is. order: of the detector map's
-    polynomial (0: no map). patch: the plan's blocks are cut into patches of patch x patch, each registered once.
+    the middle row is exposed first, below it the first and last). radial_map=True fits four independent
+    radial terms for a mosaic and ties them to one coefficient for other scans (solve_geometry).
+    order: None selects the observable map for a single helix and a cubic map for pairs, mosaics
+    or a shared detector. An explicit order requests a polynomial (3 for the previous cubic fit, 0 for no map).
+    patch: the plan's blocks are cut into patches of patch x patch, each registered once.
     reduce: 1, 2, 3 to measure on the frames read at a half, a quarter, an eighth (the result is in stored pixels
     all the same; the C++ Options say by how much it then differs from the stored frames'). projections: a projection
     store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, at the level `reduce`.
@@ -445,6 +472,8 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     first if missing, so a reconstruction or mosaic given the same cache_dir does not read the dark and flat frames again.
     preset: "default" (exact full plan) or "fast" (sparse preview plan: PlanCounts::fast(), subsampled blocked-row scan,
     and early-stop tile orientation search). check_blocked: set False to skip scanning frames for blocked rows.
+    share_detector_with: another independent helix master with the same detector setup at a different
+    axis offset. Fit one map from both sets of internal comparisons, then refit this scan's motion alone.
     A mosaic's tiles (scans at different places on the rotation stage, the reference tile first) are also placed
     against each other: places_from_motors under the orientation whose comparisons register, the neighbours compared
     (plan_tiles), solve_tiles; the dict then holds "tiles" (pairs, blocks, motors_orientation, orientation_scores,
@@ -452,8 +481,8 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     Returns a dict (see `save`): layout, row_time, map, parameters, solution (what is left per kind), report, comparisons.
     (vc_tomography::calibration::geometry_calibration::calibrate_geometry; the same as `vc_tomography_calibration geometry`)"""
     from . import _core
-    text = _core.calibrate_geometry([str(x) for x in scans], None if row_time is None else float(row_time), device, int(order), int(threads), int(patch), log, int(reduce), str(projections), bool(rows_from_middle), bool(radial_map), int(bin),
-                              str(cache_dir or ""), str(preset or "default"), bool(check_blocked))
+    text = _core.calibrate_geometry([str(x) for x in scans], None if row_time is None else float(row_time), device, None if order is None else int(order), int(threads), int(patch), log, int(reduce), str(projections), bool(rows_from_middle), bool(radial_map), int(bin),
+                              str(cache_dir or ""), str(preset or "default"), bool(check_blocked), str(share_detector_with or ""))
     return json.loads(text)
 
 

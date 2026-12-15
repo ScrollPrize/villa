@@ -1,6 +1,6 @@
 // A BLISS tomo scan as the reconstruction reads it (vc_tomography/calibration/scan.hpp), derived as nxtomomill h52nx and
 // nx2etf derive it. The arithmetic follows numpy's where the reference uses it (numpy.linspace in long double for
-// time stamps, numpy.interp, numpy.unwrap, numpy.median), so that the values agree bit for bit.
+// time stamps, numpy.interp, numpy.unwrap, numpy.median), with timestamped monitor data preferred when available.
 #include "vc_tomography/calibration/scan.hpp"
 
 #include <sys/stat.h>
@@ -441,6 +441,41 @@ std::optional<std::int64_t> end_so_far(hid_t f, const std::string& e, std::optio
     return std::nullopt;
 }
 
+// Match each fly scan to its own monitor, even when entry intervals overlap.
+// Retain the wall-clock estimate for frames without usable timestamps.
+void apply_monitor_epochs(hid_t f, const SequenceEntry& s, double* out) {
+    const auto series = [&](const std::string& name, const std::string& key) {
+        const std::string path = name + "/measurement/" + key;
+        if (!h5::is_dataset(f, path)) return std::vector<double>{};
+        std::vector<double> values = h5::read_doubles(f, path);
+        if (key == "current") to_si(values, units(f, path), current_to_a(), "mA");
+        return values;
+    };
+    const std::size_t n = static_cast<std::size_t>(s.n_frames);
+    const auto triggers = series(s.name, "epoch_trig");
+    if (triggers.empty()) {
+        const auto times = series(s.name, "epoch"), currents = series(s.name, "current");
+        if (times.size() == n && currents.size() == n)
+            for (std::size_t i = 0; i < n; ++i)
+                if (std::isfinite(times[i]) && std::isfinite(currents[i]) && currents[i] > 0) out[i] = currents[i];
+        return;
+    }
+    const auto dot = s.name.rfind('.');
+    if (dot == std::string::npos || s.name.substr(dot) != ".1") return;
+    const std::string sibling = s.name.substr(0, dot) + ".2";
+    const auto times = series(sibling, "epoch"), currents = series(sibling, "current");
+    std::vector<double> xp, fp;
+    for (std::size_t i = 0; i < std::min(times.size(), currents.size()); ++i) {
+        if (!std::isfinite(times[i]) || !std::isfinite(currents[i]) || currents[i] <= 0) continue;
+        if (!xp.empty() && times[i] <= xp.back()) return;
+        xp.push_back(times[i]);
+        fp.push_back(currents[i]);
+    }
+    if (xp.size() < 2) return;
+    for (std::size_t i = 0; i < std::min(n, triggers.size()); ++i)
+        if (triggers[i] >= xp.front() && triggers[i] <= xp.back()) out[i] = interp(triggers[i], xp, fp);
+}
+
 // the current at every frame of the sequence's entries, in order
 std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& sequence) {
     std::map<std::int64_t, double> known;
@@ -484,6 +519,15 @@ std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& s
     std::vector<double> out(frame_t.size());
     for (std::size_t i = 0; i < out.size(); ++i) out[i] = interp(static_cast<double>(frame_t[i] * 1000000), xp, fp);
     return out;
+}
+
+void apply_monitor_epochs(hid_t f, const std::vector<SequenceEntry>& sequence, std::vector<double>& out) {
+    std::size_t offset = 0;
+    for (const SequenceEntry& s : sequence) {
+        if (!s.n_frames) continue;
+        apply_monitor_epochs(f, s, out.data() + offset);
+        offset += static_cast<std::size_t>(s.n_frames);
+    }
 }
 
 // ------------------------------------------------------------------ the master's location
@@ -619,7 +663,7 @@ void Scan::check_files() const {
     throw Error(std::to_string(missing.size()) + " detector files missing for " + name + ": " + list + (missing.size() > 5 ? " ..." : ""));
 }
 
-Scan open_scan(const std::string& path) {
+Scan open_scan(const std::string& path, bool monitor_epochs) {
     Scan scan;
     scan.master = resolve_master(path);
     if (nxtomo::is_master(scan.master)) return nxtomo::open_scan(scan.master);  // a NeXus NXtomo master (GDA)
@@ -760,6 +804,7 @@ Scan open_scan(const std::string& path) {
     } catch (const NoCurrent&) {
         current.assign(kinds.size(), kNaN);
     }
+    if (monitor_epochs) apply_monitor_epochs(f, sequence, current);
     scan.unwrapped_angles_deg = unwrap_360(scan.angles_deg);
     scan.projections = FrameList::concatenate(refs["proj"]);
     for (std::size_t i = 0; i < kinds.size(); ++i) {
@@ -846,7 +891,23 @@ Scan open_scan(const std::string& path) {
     return scan;
 }
 
-std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, bool require_files) {
+std::vector<std::string> mosaic_masters(const std::string& root_given, const std::string& family) {
+    if (family.empty() || family.find('/') != std::string::npos) throw Error("mosaic: give the common folder name before _T0-01");
+    const std::string root = io::source::absolute(root_given);
+    const std::string prefix = family + "_";
+    static const std::regex tile("T[0-9]+-[0-9]+");
+    std::vector<std::string> folders;
+    for (const auto& name : list_dir(root))
+        if (name.rfind(prefix, 0) == 0 && std::regex_match(name.substr(prefix.size()), tile) && is_dir(join(root, name)))
+            folders.push_back(name);
+    if (folders.size() < 2) throw Error("mosaic: expected at least two " + prefix + "T<number>-<number> folders in " + root + ", found " + std::to_string(folders.size()));
+    std::sort(folders.begin(), folders.end());
+    std::vector<std::string> masters;
+    for (const auto& folder : folders) masters.push_back(resolve_master(join(root, folder)));
+    return masters;
+}
+
+std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, bool require_files, bool monitor_epochs) {
     const std::string root = io::source::absolute(root_given);
     std::vector<std::string> found;
     const std::function<void(const std::string&, int)> walk = [&](const std::string& d, int depth) {
@@ -887,7 +948,7 @@ std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, b
     std::vector<Scan> scans;
     for (const std::string& m : found) {
         try {
-            Scan s = open_scan(m);
+            Scan s = open_scan(m, monitor_epochs);
             if (require_files) s.check_files();
             scans.push_back(std::move(s));
         } catch (const std::exception&) {

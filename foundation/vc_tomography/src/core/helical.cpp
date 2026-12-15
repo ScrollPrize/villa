@@ -3,11 +3,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <limits>
 #include <tuple>
 
 namespace vc_tomography {
 
 SpanInfo make_span_info(const ScanTrajectory& t, double tol_steps) {
+    if (t.z_translation_m.empty()) throw Error("make_span_info: bad trajectory");
+    return make_span_info(t, tol_steps, t.z_translation_m.front());
+}
+
+SpanInfo make_span_info(const ScanTrajectory& t, double tol_steps, double z_origin_m) {
     const int n = static_cast<int>(t.n());
     if (n < 2 || static_cast<int>(t.z_translation_m.size()) != n) throw Error("make_span_info: bad trajectory");
     if (!(t.z_translation_scale > 0)) throw Error("make_span_info: z_translation_scale must be positive");
@@ -24,7 +31,7 @@ SpanInfo make_span_info(const ScanTrajectory& t, double tol_steps) {
     s.x_pix_per_proj.resize(n);
     s.integer_shift_v.resize(n);
     s.fract_complement.resize(n);
-    const double zp0 = t.z_translation_m[0] / t.pixel_size_m;
+    const double zp0 = z_origin_m / t.pixel_size_m;
     for (int i = 0; i < n; ++i) {
         s.z_pix_per_proj[i] = static_cast<float>((t.z_translation_m[i] / t.pixel_size_m - zp0) * t.z_translation_scale);
         const double lat = t.lateral_correction_m.empty() ? 0.0 : t.lateral_correction_m[i] / t.pixel_size_m;
@@ -143,14 +150,26 @@ double recorded_angle_step(const std::vector<double>& a) {
     std::vector<double> steps(a.size() - 1);
     for (std::size_t i = 0; i + 1 < a.size(); ++i) steps[i] = std::fabs(a[i + 1] - a[i]);
     std::nth_element(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(steps.size() / 2), steps.end());
-    return steps[steps.size() / 2];
+    const double nominal = steps[steps.size() / 2];
+    if (!(nominal > 0 && std::isfinite(nominal))) throw Error("cannot infer an angular grid without a finite nonzero frame step");
+    // Encoder rounding cancels over the scan. Count each gap by the steps it spans.
+    double travel = 0, intervals = 0;
+    for (double delta : steps) {
+        travel += delta;
+        intervals += std::round(delta / nominal);
+    }
+    return travel / intervals;
+}
+
+double signed_recorded_angle_step(const std::vector<double>& a) {
+    const double step = recorded_angle_step(a);
+    return std::copysign(step, a.back() - a.front());
 }
 
 int grid_angle_count(const std::vector<double>& a) {
-    double sum = 0;
-    for (std::size_t i = 1; i < a.size(); ++i) sum += a[i] - a[i - 1];
-    const double step = std::fabs(sum / static_cast<double>(a.size() - 1));
-    return static_cast<int>(std::nearbyint(360.0 / step));
+    const double count = std::nearbyint(360.0 / recorded_angle_step(a));
+    if (!(count >= 2 && count <= std::numeric_limits<int>::max())) throw Error("invalid number of grid angles");
+    return static_cast<int>(count);
 }
 
 double angle_grid_phase(const std::vector<double>& a, int n_grid) {
@@ -159,16 +178,18 @@ double angle_grid_phase(const std::vector<double>& a, int n_grid) {
     return f0 - std::nearbyint(f0);
 }
 
-AngleBins nearest_angle_bins(const std::vector<double>& a, int n_grid, double phase) {
+AngleBins nearest_angle_bins(const std::vector<double>& a, int n_grid, double phase, double view_step_deg) {
     AngleBins out;
     const std::size_t n = a.size();
     out.bin.resize(n);
     out.residual.resize(n);
     const double per_deg = n_grid / 360.0;
-    long b = 0;
     for (std::size_t p = 0; p < n; ++p) {
         const double f = a[p] * per_deg;
-        b = p == 0 ? std::lround(f - phase) : b + std::lround(f - a[p - 1] * per_deg);
+        // Native views use exposure slots for redundancy weighting. An encoder that slowly drifts
+        // past half a nominal bin still contributes one independent exposure per recorded step.
+        const double slot = view_step_deg > 0 ? a.front() * per_deg + (a[p] - a.front()) / view_step_deg : f;
+        const long b = static_cast<long>(std::floor((slot - phase) + 0.5));
         out.bin[p] = static_cast<int32_t>(b);
         out.residual[p] = static_cast<float>(f - static_cast<double>(b));
     }
@@ -187,19 +208,7 @@ double binned_angle_grid_phase(const std::vector<double>& a, int n_grid, int ang
 
 AngleBins binned_angle_bins(const std::vector<double>& a, int n_grid, int angle_bin, double phase) {
     if (angle_bin < 1) throw Error("binned_angle_bins: angle_bin must be >= 1");
-    if (angle_bin == 1) return nearest_angle_bins(a, n_grid, phase);
-    AngleBins out;
-    const std::size_t n = a.size();
-    out.bin.resize(n);
-    out.residual.resize(n);
-    const double per_deg = n_grid / 360.0;
-    for (std::size_t p = 0; p < n; ++p) {
-        const double f = a[p] * per_deg;
-        const long b = std::lround(f - phase);
-        out.bin[p] = static_cast<int32_t>(b);
-        out.residual[p] = static_cast<float>(f - static_cast<double>(b));
-    }
-    return out;
+    return nearest_angle_bins(a, n_grid, phase);
 }
 
 std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, double phase, int count, int index) {
@@ -214,13 +223,15 @@ std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, doub
 }
 
 FlatInterpolation interpolate_flats(const FlatSeriesInfo& flats, float ang) {
-    const auto& fa=flats.angles_deg;
-    const int nf=static_cast<int>(fa.size());
-    if(nf==0) throw Error("flat interpolation: no flats");
-    const int i1=static_cast<int>(std::lower_bound(fa.begin(),fa.end(),ang)-fa.begin());
-    if(i1==0) return {0,0,0};
-    if(i1==nf) return {nf-1,nf-1,0};
-    return {i1-1,i1,(ang-fa[i1-1])/(fa[i1]-fa[i1-1])};
+    const auto& angles = flats.angles_deg;
+    if (angles.empty()) throw Error("flat interpolation: no flats");
+    const auto next = angles.front() > angles.back()
+        ? std::lower_bound(angles.begin(), angles.end(), ang, std::greater<float>{})
+        : std::lower_bound(angles.begin(), angles.end(), ang);
+    const int i = static_cast<int>(next - angles.begin());
+    if (next == angles.begin()) return {0, 0, 0};
+    if (next == angles.end()) return {i - 1, i - 1, 0};
+    return {i - 1, i, (ang - angles[i - 1]) / (angles[i] - angles[i - 1])};
 }
 
 std::pair<int, int> chunk_projections(const ScanTrajectory& t, const SpanInfo& s, int h_lo, int h_hi, int margin,

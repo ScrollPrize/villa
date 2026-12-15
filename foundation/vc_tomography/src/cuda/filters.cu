@@ -27,13 +27,22 @@ __global__ void median_kernel(const float* __restrict__ src, float* __restrict__
         dst[i] = v[K / 2];
     }
 }
+DeviceBuffer<float>& median_buffer() {
+    thread_local DeviceBuffer<float> tmp;
+    thread_local ThreadScratch scratch(tmp);
+    return tmp;
+}
 }  // namespace
+
+std::size_t median_scratch_bytes() {
+    return median_buffer().size() * sizeof(float);
+}
 
 void median_frames(float* frames, int n_frames, int H, int W, int radius, void* stream) {
     cudaStream_t s = as_stream(stream);
     const size_t n = static_cast<size_t>(n_frames) * H * W;
-    thread_local DeviceBuffer<float> tmp;
-    thread_local ThreadScratch scratch(tmp);
+    if (!n) return;
+    auto& tmp = median_buffer();
     tmp.ensure(n);
     VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(tmp.data(), frames, n * sizeof(float), cudaMemcpyDeviceToDevice, s));
     const unsigned grid = grid_for(n);
