@@ -1,6 +1,9 @@
 """Pool the 17 depth slices of one flat Reader V3 tile on Apple GPUs."""
 
+import os
 from contextlib import contextmanager
+from platform import machine
+from sys import platform
 
 import torch
 
@@ -61,11 +64,30 @@ def _check_tensor(tensor: torch.Tensor, shape: tuple[int, ...]) -> None:
         raise ValueError(f"Expected contiguous float32 MPS tensor {shape} at offset zero")
 
 
+def _require_runtime() -> None:
+    # The shader follows the float32 reduction order measured with this release.
+    # Other versions, including Villa's locked 2.12.1, may group sums differently.
+    if platform != "darwin" or machine() != "arm64":
+        reason = "requires macOS on Apple silicon (arm64)"
+    elif str(torch.__version__) != "2.15.0":
+        reason = f"requires PyTorch 2.15.0 (found {torch.__version__})"
+    elif not torch.backends.mps.is_available():
+        reason = "requires an available MPS device"
+    elif not callable(getattr(getattr(torch, "mps", None), "compile_shader", None)):
+        reason = "requires torch.mps.compile_shader"
+    elif any(os.getenv(key, "0") != "0" for key in ("PYTORCH_MPS_FAST_MATH", "PYTORCH_ENABLE_MPS_FALLBACK")):
+        reason = "requires MPS fast math and CPU fallback to be off"
+    else:
+        return
+    raise ValueError(f"--fused-reader-mps {reason}. Omit the flag for standard inference.")
+
+
 def validate_options(args) -> None:
     if args.device != "mps" or args.gpus or args.compile_model:
         raise ValueError("--fused-reader-mps requires --device mps --no-compile and no GPU IDs")
     if args.batch_size != 1 or args.ensemble_checkpoint or args.tta_mirror:
         raise ValueError("Use one checkpoint, batch size one and no mirror TTA")
+    _require_runtime()
 
 
 @contextmanager
@@ -88,8 +110,7 @@ def fused_reader(model: TargetModel):
     for tensor in (*model.parameters(), *model.buffers()):
         if tensor.device.type != "mps" or (tensor.is_floating_point() and tensor.dtype != torch.float32):
             raise ValueError("Expected a float32 model on MPS")
-    if not callable(getattr(torch.mps, "compile_shader", None)):
-        raise RuntimeError("This PyTorch build lacks torch.mps.compile_shader")
+    _require_runtime()
     library = torch.mps.compile_shader(_POOL_17)
 
     def forward(image_BCZYX: torch.Tensor) -> torch.Tensor:

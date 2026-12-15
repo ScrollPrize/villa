@@ -1,9 +1,12 @@
 """Check the opt-in MPS path without a checkpoint or a scan."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
+from vesuvius.ink_detection.inference import fused_reader_mps as metal, infer
 from vesuvius.ink_detection.inference.fused_reader_mps import _check_tensor, fused_reader
 from vesuvius.ink_detection.inference.infer import parse_args
 from vesuvius.ink_detection.inference.inference_runtime import TargetModel
@@ -13,10 +16,53 @@ FLAG = "--fused-reader-mps"
 OPTIONS = ["--device", "mps", "--no-compile"]
 
 
-def test_backend_is_explicit():
+@pytest.fixture
+def supported(monkeypatch):
+    # Only the argument tests use a simulated environment. The shader test runs on MPS.
+    runtime = SimpleNamespace(
+        __version__="2.15.0",
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+        mps=SimpleNamespace(compile_shader=lambda source: pytest.fail("compiled during parsing")),
+    )
+    monkeypatch.setattr(metal, "platform", "darwin")
+    monkeypatch.setattr(metal, "machine", lambda: "arm64")
+    monkeypatch.setattr(metal, "torch", runtime)
+    monkeypatch.delenv("PYTORCH_MPS_FAST_MATH", raising=False)
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK", raising=False)
+    return runtime
+
+
+def test_backend_is_explicit(supported):
     normal = parse_args(OPTIONS)
     assert not normal.fused_reader_mps and not normal.compact_reader_cpu
     assert parse_args([FLAG, *OPTIONS]).fused_reader_mps
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("linux", "macOS"), ("intel", "macOS"), ("2.12.1", "2.15.0"), ("2.15.0rc1", "2.15.0"),
+    ("no_device", "MPS device"), ("no_compiler", "compile_shader"),
+    ("PYTORCH_MPS_FAST_MATH", "fast math"), ("PYTORCH_ENABLE_MPS_FALLBACK", "fallback"),
+])
+def test_unsupported_runtime_stops_before_checkpoint(supported, monkeypatch, capsys, case, reason):
+    if case == "linux":
+        monkeypatch.setattr(metal, "platform", "linux")
+    elif case == "intel":
+        monkeypatch.setattr(metal, "machine", lambda: "x86_64")
+    elif case == "no_device":
+        supported.backends.mps.is_available = lambda: False
+    elif case == "no_compiler":
+        del supported.mps.compile_shader
+    elif case.startswith("PYTORCH_"):
+        monkeypatch.setenv(case, "1")
+    else:
+        supported.__version__ = case
+    assert not parse_args(OPTIONS).fused_reader_mps
+    monkeypatch.setattr(infer, "configure_model", lambda args: pytest.fail("tried to load the checkpoint"))
+    with pytest.raises(SystemExit) as exc:
+        infer.main(["input.zarr", "missing.pth", "out.tif", FLAG, *OPTIONS])
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert reason in error and "Omit the flag" in error
 
 
 @pytest.mark.parametrize("options", [
@@ -29,7 +75,7 @@ def test_backend_is_explicit():
     [*OPTIONS, "--ensemble-checkpoint", "another.pth"],
     [*OPTIONS, "--compact-reader-cpu"],
 ])
-def test_bad_flags_stop_before_loading(options):
+def test_bad_flags_stop_before_loading(options, supported):
     with pytest.raises(SystemExit) as exc:
         parse_args([FLAG, *options])
     assert exc.value.code == 2
@@ -55,12 +101,12 @@ def test_rejects_other_models_and_preserves_overrides():
     assert stem.forward is original
 
 
-@pytest.mark.skipif(
-    not torch.backends.mps.is_available() or not hasattr(torch.mps, "compile_shader"),
-    reason="Requires MPS shader support",
-)
 @torch.inference_mode()
-def test_mps_pool_matches_and_restores_after_error():
+def test_mps_pool_matches_and_restores_after_error(monkeypatch):
+    try:
+        metal._require_runtime()
+    except ValueError as exc:
+        pytest.skip(str(exc))
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(407)
         model = reader()
@@ -69,6 +115,11 @@ def test_mps_pool_matches_and_restores_after_error():
     projection.copy_(torch.linspace(-0.15, 0.2, 16).reshape_as(projection))
     model.to("mps")
     original = stem.forward
+    with monkeypatch.context() as patch:
+        patch.setattr(metal, "platform", "linux")
+        with pytest.raises(ValueError, match="macOS"), fused_reader(model):
+            pytest.fail("Direct use bypassed the runtime check")
+    assert stem.forward == original and "forward" not in vars(stem)
     x = torch.linspace(-1, 1, 17 * 384 * 384).reshape(1, 1, 17, 384, 384).to("mps")
     expected = stem(x).cpu()
     calls = []

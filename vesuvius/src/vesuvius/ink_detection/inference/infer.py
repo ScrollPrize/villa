@@ -1747,7 +1747,8 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument(
         "--fused-reader-mps",
         action="store_true",
-        help="Fuse Reader V3 depth pooling on MPS for 17 x 384 x 384 tiles. Requires --no-compile.",
+        help="Experimental Reader V3 pooling on macOS (arm64) with PyTorch 2.15.0. "
+        "Requires --device mps --no-compile and 17 x 384 x 384 tiles.",
     )
     args = parser.parse_args(argv)
     if args.fused_reader_mps:
