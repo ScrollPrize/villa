@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from dinovol_2.folds.fold_probe import cell_features
+from dinovol_2.folds.fold_probe import Table, cell_features
 from dinovol_2.winding.dense_features import level_placement
 from dinovol_2.winding.train import head_model
 
@@ -51,26 +51,28 @@ def main(argv=None):
     layers = {'ct': bin_image(ct, k, np.mean).astype(np.uint8), 'fold': bin_image(fold, k, np.max).astype(np.uint8)}
     device = torch.device(args.device)
     features = {}
-    for probe in map(Path, args.probes):
+    probes = list(map(Path, args.probes))
+    for probe in probes:
+        name = probe.name if [q.name for q in probes].count(probe.name) == 1 else f'{probe.parent.name}-{probe.name}'
         saved = torch.load(probe / 'probe.pt', map_location='cpu', weights_only=False)
         s = saved['settings']
         if s['pool'] not in features:
             features[s['pool']] = cell_features(args.embedding, cells, s['pool'], args.threads)
-        x, empty = features[s['pool']]
+        table, index, empty = features[s['pool']]
+        x = Table(torch.from_numpy(table).to(device), torch.from_numpy(index).to(device))
         classes = int(list(saved['state'].values())[-1].shape[0])  # the last layer's bias
-        model = head_model(x.shape[1], s['hidden'], s['layers'], s['dropout'], classes=classes)
+        model = head_model(x.channels, s['hidden'], s['layers'], s['dropout'], classes=classes)
         model.load_state_dict(saved['state'])
         model = model.to(device).eval()
         with torch.no_grad():
-            out = torch.cat([model(torch.from_numpy(x[i:i + 65536]).to(device).float())
-                             for i in range(0, len(x), 65536)]).cpu().numpy()
+            out = x.apply(model, 65536 // index.shape[1]).cpu().numpy()
         out[empty] = 0
-        layers[probe.name] = np.round(255 / (1 + np.exp(-out[:, 0].reshape(h, w)))).astype(np.uint8)
-        layers[probe.name][empty.reshape(h, w)] = 0
+        layers[name] = np.round(255 / (1 + np.exp(-out[:, 0].reshape(h, w)))).astype(np.uint8)
+        layers[name][empty.reshape(h, w)] = 0
         if classes > 1:  # plane outputs: the turn strength |Theta| / 180
             strength = np.clip(out[:, 1], 0, 1)
             strength[empty] = 0
-            layers[probe.name + '-strength'] = np.round(255 * strength.reshape(h, w)).astype(np.uint8)
+            layers[name + '-strength'] = np.round(255 * strength.reshape(h, w)).astype(np.uint8)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with tifffile.TiffWriter(args.out) as tif:
         for name, image in layers.items():

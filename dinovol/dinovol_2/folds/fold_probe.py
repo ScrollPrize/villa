@@ -14,6 +14,7 @@ rate and the mean fold probability per offset.
 """
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 
@@ -50,26 +51,36 @@ def read_cells(embedding, cells, threads, batch=64, log=print, scales_only=False
     scales = open_zarr(str(Path(embedding) / 'tokens_scale'), threads=threads)
     chunk = np.asarray(tokens.chunks[:3])
     channels = int(tokens.shape[3])
-    out = np.zeros(len(cells), np.float32) if scales_only else np.zeros((len(cells), channels), np.float16)
+    out = np.zeros(len(cells), np.float32)  # scales
+    q = None if scales_only else np.zeros((len(cells), channels), np.int8)
     owner = cells // chunk
     order = np.lexsort(owner.T[::-1])
     keys, starts = np.unique(owner[order], axis=0, return_index=True)
     ends = np.append(starts[1:], len(order))
     started = time.monotonic()
+    pool = ThreadPoolExecutor(threads)
     for b in range(0, len(keys), batch):
         part = range(b, min(b + batch, len(keys)))
         origins = [tuple(int(v) for v in keys[k] * chunk) for k in part]
         blocks = [None] * len(origins) if scales_only else \
             tokens.read_regions([(o + (0,), tuple(chunk) + (channels,)) for o in origins])
         scale_blocks = scales.read_regions([(o, tuple(chunk)) for o in origins])
+        # the regions decode on first access: materialize them in parallel
+        blocks = list(pool.map(lambda b: None if b is None else np.asarray(b), blocks))
+        scale_blocks = list(pool.map(np.asarray, scale_blocks))
         for k, block, scale in zip(part, blocks, scale_blocks):
             rows = order[starts[k]:ends[k]]
             z, y, x = (cells[rows] - keys[k] * chunk).T
-            out[rows] = scale[z, y, x] if scales_only else \
-                block[z, y, x].astype(np.float32) * scale[z, y, x, None].astype(np.float32)
+            flat = (z * chunk[1] + y) * chunk[2] + x  # one flat row index (3-axis fancy indexing was the bottleneck)
+            out[rows] = np.asarray(scale).reshape(-1)[flat]
+            if not scales_only:
+                q[rows] = np.asarray(block).reshape(-1, channels)[flat]
         if (b // batch) % 50 == 0:
             log(f'read {min(b + batch, len(keys))}/{len(keys)} chunks, {time.monotonic() - started:.0f} s')
-    return out
+    if scales_only:
+        return out
+    # dequantized once, vectorized (numpy's per-chunk float16 conversion was the bottleneck)
+    return (torch.from_numpy(q).float() * torch.from_numpy(out)[:, None]).half().numpy()
 
 
 def lookup(table, keys):
@@ -80,20 +91,25 @@ def lookup(table, keys):
 
 
 def cell_features(embedding, cells, pool, threads, log=print):
-    """(features float16 (n, channels), empty (n,)) of zyx token cells: the token or the 3x3x3 max (``max3``)."""
+    """Features of zyx token cells as (table float16 (rows, channels), index (n, parts) into it, empty (n,)): parts the
+    token (1), or the 3x3x3 neighbourhood's tokens in OFFSETS3 order (``cat3``, 27, gathered at use: see Table); for
+    ``max3`` the table holds each cell's 3x3x3 max."""
     shape = np.asarray(json.loads((Path(embedding) / 'tokens' / '.zarray').read_text())['shape'][:3])
     key = lambda c: np.ravel_multi_index(tuple(np.clip(c, 0, shape - 1).T), tuple(shape))
-    need = (cells[:, None] + OFFSETS3[None]).reshape(-1, 3) if pool == 'max3' else cells
+    need = (cells[:, None] + OFFSETS3[None]).reshape(-1, 3) if pool in ('max3', 'cat3') else cells
     table, first = np.unique(key(need), return_index=True)
     log(f'{len(table)} unique cells to read')
     features = read_cells(embedding, np.clip(need[first], 0, shape - 1), threads, log=log)
-    own = features[lookup(table, key(cells))]
-    empty = ~np.any(own != 0, axis=1)
+    at = lookup(table, key(cells))
+    empty = ~np.any(features[at] != 0, axis=1)
+    if pool == 'cat3':
+        return features, np.stack([lookup(table, key(cells + o)) for o in OFFSETS3], 1), empty
     if pool == 'max3':
-        own = np.full(own.shape, -np.inf, np.float16)
+        own = np.full((len(cells), features.shape[1]), -np.inf, np.float16)
         for o in OFFSETS3:
             np.maximum(own, features[lookup(table, key(cells + o))], out=own)
-    return own, empty
+        return own, np.arange(len(cells))[:, None], empty
+    return features, at[:, None], empty
 
 
 def extract(args, log=print, tokens='all'):
@@ -120,8 +136,8 @@ def extract(args, log=print, tokens='all'):
     if not tokens:
         return d
     read = np.flatnonzero(test) if tokens == 'test' else np.arange(len(xyz))
-    x, empty = cell_features(args.embedding, cells[read].reshape(-1, 3), args.pool, args.threads, log)
-    d.update(x=x.reshape(len(read), len(t), -1), empty=np.ones((len(xyz), len(t)), bool))
+    x, index, empty = cell_features(args.embedding, cells[read].reshape(-1, 3), args.pool, args.threads, log)
+    d.update(x=x, x_index=index.reshape(len(read), len(t), -1), empty=np.ones((len(xyz), len(t)), bool))
     d['empty'][read] = empty.reshape(len(read), len(t))
     if tokens == 'test':
         d['x_lines'] = read
@@ -149,9 +165,9 @@ def extract(args, log=print, tokens='all'):
             near = r_to_test < args.test_margin
             take, r_nearest, r_to_test = take[near], r_nearest[near], r_to_test[near]
             log(f'{len(take)} of them near the test traces kept')
-        rx, rempty = cell_features(args.embedding, rcells[take], args.pool, args.threads, log)
+        rx, rindex, rempty = cell_features(args.embedding, rcells[take], args.pool, args.threads, log)
         assert not rempty.any(), 'cells with a scale but no token'
-        d.update(r_x=rx, r_nearest=r_nearest, r_to_test=r_to_test)
+        d.update(r_x=rx, r_index=rindex, r_nearest=r_nearest, r_to_test=r_to_test)
     return d
 
 
@@ -231,10 +247,9 @@ def evaluate(model, d, args, device):
     model.eval()
     bag_tr, neg_tr = split_masks(d, args, False)
     bag_te, neg_te = split_masks(d, args, True)
-    x = d['x']
+    lines = Table(torch.from_numpy(d['x']).to(device), torch.from_numpy(d['x_index']).to(device))
     with torch.no_grad():
-        out = torch.cat([model(torch.from_numpy(x[i:i + 4096]).to(device).float())
-                         for i in range(0, len(x), 4096)])
+        out = lines.apply(model, 4096 // d['x_index'].shape[-1])
         if 'x_lines' in d:  # only these lines were read; the others are empty
             full = torch.zeros((len(d['test']), *out.shape[1:]), device=device)
             full[torch.from_numpy(d['x_lines']).to(device)] = out
@@ -243,7 +258,8 @@ def evaluate(model, d, args, device):
     report = {}
     if 'r_x' in d:
         with torch.no_grad():
-            rprob = torch.sigmoid(model(torch.from_numpy(d['r_x']).to(device).float())[:, 0]).cpu().numpy()
+            rx = Table(torch.from_numpy(d['r_x']).to(device), torch.from_numpy(d['r_index']).to(device))
+            rprob = torch.sigmoid(rx.apply(model, 65536 // d['r_index'].shape[-1])[:, 0]).cpu().numpy()
     target = {k: torch.from_numpy(v).float().to(device) for k, v in fold_targets(args, d).items()} if args.plane else None
     for name, (bag, neg) in dict(train=(bag_tr, neg_tr), test=(bag_te, neg_te)).items():
         has = bag.any(1)
@@ -276,49 +292,59 @@ def evaluate(model, d, args, device):
     return report
 
 
-class Tokens:
-    """Fixed float16 tokens (n, ..., channels) on the training device; take() returns rows as float32."""
+class Table:
+    """Fixed tokens as rows of a table on the device: `table` float16 (rows, channels), `index` (n, ..., parts) its
+    rows per position part (the token, or its 3x3x3 neighbourhood); take() gathers (..., parts * channels) float32, so
+    neighbourhoods are never stored expanded."""
 
-    def __init__(self, x):
-        self.x, self.channels, self.device = x, x.shape[-1], x.device
+    def __init__(self, table, index):
+        self.table, self.index = table, index
+        self.channels, self.device = index.shape[-1] * table.shape[-1], table.device
 
     def __len__(self):
-        return len(self.x)
+        return len(self.index)
 
     def take(self, sel, generator=None):
-        return self.x[sel].float()
+        x = self.table[self.index[sel]].float()
+        return x.reshape(*x.shape[:-2], -1)
+
+    def apply(self, model, batch):
+        """model over all positions, `batch` rows at a time."""
+        return torch.cat([model(self.take(slice(i, i + batch))) for i in range(0, len(self), batch)])
 
 
-def fit(bags, bag_mask, target, negatives, args, log=print):
-    """Train the head: per positive line (bags: a token source of (lines, candidates, channels), see Tokens;
-    bag_mask its usable candidates; target its per-line targets) the candidate with the lowest loss, weighted by the
-    turn strength with --plane; negatives (a token source of (n, channels)) towards no fold, weighted
-    --negative-weight. Token sources are drawn through take(rows, generator), so they may augment."""
-    device = bags.device
+def fit(parts, channels, device, args, log=print):
+    """Train the head over --epochs passes; `parts(epoch)` yields the pass's training data in parts (bags, bag_mask,
+    target, negatives), each shuffled on its own: per positive line (bags: a token source of (lines, candidates,
+    channels), see Table; bag_mask its usable candidates; target its per-line targets) the candidate with the lowest
+    loss, weighted by the turn strength with --plane; negatives (a token source of (n, channels)) towards no fold,
+    weighted --negative-weight. Token sources are drawn through take(rows, generator), so they may augment."""
     torch.manual_seed(args.seed)
-    model = head_model(bags.channels, args.hidden, args.layers, args.dropout, classes=outputs(args)).to(device)
+    model = head_model(channels, args.hidden, args.layers, args.dropout, classes=outputs(args)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     loss_fn = nn.BCEWithLogitsLoss()
     g = torch.Generator(device=device).manual_seed(args.seed)
     drop = lambda x: nn.functional.dropout(x, args.input_dropout) if args.input_dropout else x  # token channels
     for epoch in range(args.epochs):
         model.train()
-        order = torch.randperm(len(bags), device=device, generator=g)
-        neg_order = torch.randperm(len(negatives), device=device, generator=g)
-        total = 0.0
-        for b, i in enumerate(range(0, len(order), args.batch)):
-            sel = order[i:i + args.batch]
-            line_target = {k: v[sel] for k, v in target.items()}
-            _, best = chosen(model(drop(bags.take(sel, g))), line_target, bag_mask[sel], args)
-            neg = neg_order[i * len(negatives) // len(bags):(i + len(sel)) * len(negatives) // len(bags)]  # same share
-            neg_logits = model(drop(negatives.take(neg, g)))[:, 0]
-            loss = (best.sum() / line_target['strength'].sum() if args.plane else best.mean()) \
-                + args.negative_weight * loss_fn(neg_logits, torch.zeros_like(neg_logits))
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            total += float(loss.detach())
-        log(f'epoch {epoch + 1}: loss {total / max(b + 1, 1):.4f}')
+        total, steps = 0.0, 0
+        for bags, bag_mask, target, negatives in parts(epoch):
+            order = torch.randperm(len(bags), device=device, generator=g)
+            neg_order = torch.randperm(len(negatives), device=device, generator=g)
+            for i in range(0, len(order), args.batch):
+                sel = order[i:i + args.batch]
+                line_target = {k: v[sel] for k, v in target.items()}
+                _, best = chosen(model(drop(bags.take(sel, g))), line_target, bag_mask[sel], args)
+                neg = neg_order[i * len(negatives) // len(bags):(i + len(sel)) * len(negatives) // len(bags)]  # share
+                neg_logits = model(drop(negatives.take(neg, g)))[:, 0]
+                loss = (best.sum() / line_target['strength'].sum() if args.plane else best.mean()) \
+                    + args.negative_weight * loss_fn(neg_logits, torch.zeros_like(neg_logits))
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+                total += float(loss.detach())
+                steps += 1
+        log(f'epoch {epoch + 1}: loss {total / max(steps, 1):.4f}')
     return model
 
 
@@ -326,17 +352,20 @@ def train(d, args, log=print):
     device = torch.device(args.device)
     bag_tr, neg_tr = split_masks(d, args, False)
     bag_te, neg_te = split_masks(d, args, True)
-    x = torch.from_numpy(d['x']).to(device)
+    table, index = torch.from_numpy(d['x']).to(device), torch.from_numpy(d['x_index']).to(device)
     lines = torch.from_numpy(np.flatnonzero(bag_tr.any(1))).to(device)
     negatives = torch.nonzero(torch.from_numpy(neg_tr).to(device))
     rand_tr, rand_te = random_masks(d, args)
-    rx = torch.from_numpy(d['r_x'][rand_tr] if len(rand_tr) else np.zeros((0, x.shape[2]), np.float16)).to(device)
+    rx, rindex = (torch.from_numpy(d['r_x']).to(device), torch.from_numpy(d['r_index'][rand_tr]).to(device)) \
+        if len(rand_tr) else (table[:0], index[:0, 0])
     target = {k: torch.from_numpy(v).float().to(device)[lines]
               for k, v in fold_targets(args, d).items()} if args.plane else {}
     log(f'train: {len(lines)} positive bags, {len(negatives)} negative cells, {len(rx)} random negatives; '
         f'test: {int(bag_te.any(1).sum())} bags, {int(neg_te.sum())} negative cells, {int(rand_te.sum())} random')
-    model = fit(Tokens(x[lines]), torch.from_numpy(bag_tr).to(device)[lines], target,
-                Tokens(torch.cat([x[negatives[:, 0], negatives[:, 1]], rx])), args, log)
+    bags = Table(table, index[lines])
+    data = (bags, torch.from_numpy(bag_tr).to(device)[lines], target,
+            Table(torch.cat([table, rx]), torch.cat([index[negatives[:, 0], negatives[:, 1]], rindex + len(table)])))
+    model = fit(lambda epoch: [data], bags.channels, device, args, log)
     return model, evaluate(model, d, args, device)
 
 
@@ -346,7 +375,8 @@ def parser(description):
     p.add_argument('--embedding', required=True)
     p.add_argument('--volume', required=True, help='the scan the embedding was computed from (level placement)')
     p.add_argument('--cache-dir', required=True)
-    p.add_argument('--pool', choices=('token', 'max3'), default='token')
+    p.add_argument('--pool', choices=('token', 'max3', 'cat3'), default='token',
+                   help='per position the token, the 3x3x3 max, or the 3x3x3 tokens concatenated')
     p.add_argument('--reach', type=int, default=24, help='line half length, tokens')
     p.add_argument('--band', type=int, default=3, help='positive bag half width, tokens')
     p.add_argument('--negative-from', type=int, default=16, help='negatives at least this many tokens from any plane')
