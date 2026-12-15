@@ -1,1153 +1,834 @@
-"""AtlasSurfaceModel: winding-conditioned direct full-surface decoder on AtlasWindingModel.
+"""Unified full-cube Atlas v14 architecture (full 192³ and slim 96³ decoder variants).
 
-Supports both 128^3 (17x17 -> 33x33 @ 4 vx) and 192^3 (25x25 -> 49x49 @ 4 vx), frozen or joint
-end-to-end training, multi-radius normal-profile refinement, and cross-resolution uv_query warm-start.
+Architecture (100% standardized to `(z, y, x)` channel and coordinate order):
+  CT (192^3)
+    -> DINOvol deeper_embed 3D CNN (`backbone.down_projection`, optionally frozen)
+       -> skip0 (192^3, 32), skip1 (96^3, 64), skip2 (48^3, 128)
+       -> 10x 3D ViT Blocks @ 24^3 (480 ch; full or plane_axial/pkv2 attention)
+    -> Clean acyclic trilinear shared 3D U-Net decoder (widths 256 -> 128 -> 64 [-> 32]):
+       - @ 24^3 (256 ch): 480->256 + 2x ResBlock -> phi_24 (FP32, zero-centered phi_24_c)
+       - @ 48^3 (128 ch): trilinear_up(proj_24->128) + skip2(128->128) -> 1x ResBlock -> delta_phi_48
+       - @ 96^3 ( 64 ch): trilinear_up(proj_48->64)  + skip1(64->64)   -> 1x ResBlock -> delta_phi_96 -> phi_96
+       - @ 192^3 (32 ch, omitted when decoder_96_only=True):
+           -> band (192^3 logits; PixelShuffle3dBandHead @ 96^3 when decoder_96_only=True)
+           -> Q    (5 ch traceless symmetric orientation tensor n n^T - I/3)
+           -> PooledPhasorHead (16^3 smooth B-spline phase refinement -> phi_192)
 """
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise
-from vesuvius.neural_tracing.winding_models.atlas_winding.model import AtlasWindingModel
+from dinovol_2.model.backbone import build_backbone
+from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
+    BACKBONE,
+    Block,
+    base_backbone_weights,
+    standardise,
+)
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     ConvGNSiLU3d,
+    ConvGNSiLUConv3d,
     convert_conv3d_to_channels_last_3d,
+    patch_fast_channel_norm,
+    patch_fast_vit_attention,
+    patch_fused_rms_norm,
+    phasor_demod_pool_3d,
+    sample_grouped_3d_fast,
     trilinear_upsample_3d,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
-    discover_windings_in_cube,
-    grid_normals_torch,
-    local_grid_frame_torch,
-    make_plane_grid_torch,
-    rasterize_surfaces_occupancy,
-)
+
+DECODER_WIDTHS = (256, 128, 64, 32)
 
 
-def _sample_grouped_3d(
-    vol_b: torch.Tensor,
+# ---------------------------------------------------------------------------
+# Shared 5-ch traceless symmetric orientation tensor Q = n n^T - (1/3) I helpers
+# Packing order (100% ZYX): (q_zz, q_yy, q_zy, q_zx, q_yx), with q_xx = -(q_zz + q_yy)
+# ---------------------------------------------------------------------------
+
+
+def normal_to_Q(n_zyx: torch.Tensor, *, channel_dim: int = 1) -> torch.Tensor:
+    """Convert unit normal vector(s) in `(z, y, x)` order to 5-ch traceless symmetric `Q = n n^T - I/3`."""
+    n = F.normalize(n_zyx.float(), dim=channel_dim, eps=1e-6)
+    nz, ny, nx = n.unbind(dim=channel_dim)
+    third = 1.0 / 3.0
+    q_zz = nz * nz - third
+    q_yy = ny * ny - third
+    q_zy = nz * ny
+    q_zx = nz * nx
+    q_yx = ny * nx
+    return torch.stack((q_zz, q_yy, q_zy, q_zx, q_yx), dim=channel_dim)
+
+
+def Q_to_matrix(Q: torch.Tensor, *, channel_dim: int = 1, add_identity_third: bool = False) -> torch.Tensor:
+    """Unpack 5-ch `(q_zz, q_yy, q_zy, q_zx, q_yx)` into a `(..., 3, 3)` symmetric matrix."""
+    q_zz, q_yy, q_zy, q_zx, q_yx = Q.float().unbind(dim=channel_dim)
+    q_xx = -(q_zz + q_yy)
+    if add_identity_third:
+        third = 1.0 / 3.0
+        q_zz = q_zz + third
+        q_yy = q_yy + third
+        q_xx = q_xx + third
+    r0 = torch.stack((q_zz, q_zy, q_zx), dim=-1)
+    r1 = torch.stack((q_zy, q_yy, q_yx), dim=-1)
+    r2 = torch.stack((q_zx, q_yx, q_xx), dim=-1)
+    return torch.stack((r0, r1, r2), dim=-2)
+
+
+def matrix_to_Q(M: torch.Tensor, *, channel_dim: int = 1) -> torch.Tensor:
+    """Pack symmetric traceless `(..., 3, 3)` matrix into 5-ch `(q_zz, q_yy, q_zy, q_zx, q_yx)`."""
+    q_zz = M[..., 0, 0]
+    q_yy = M[..., 1, 1]
+    q_zy = M[..., 0, 1]
+    q_zx = M[..., 0, 2]
+    q_yx = M[..., 1, 2]
+    return torch.stack((q_zz, q_yy, q_zy, q_zx, q_yx), dim=channel_dim)
+
+
+def eigendecomp_Q_3x3(
+    Q: torch.Tensor, *, channel_dim: int = 1
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact closed-form vectorized 3x3 symmetric eigendecomposition of `T = Q + (1/3)I`.
+
+    Args:
+        Q: 5-ch traceless symmetric tensor `(q_zz, q_yy, q_zy, q_zx, q_yx)` along `channel_dim`.
+
+    Returns:
+        eigvec_zyx: unit principal eigenvector of `T` in `(z, y, x)` order (same layout as `Q`, size 3 on `channel_dim`)
+        aniso: `clamp(lam1 - lam2, 0, 1)` (shape = `Q` with `channel_dim` removed)
+        lam1: largest eigenvalue of `T = Q + (1/3)I`
+        lam2: second-largest eigenvalue of `T = Q + (1/3)I`
+    """
+    q_zz, q_yy, q_zy, q_zx, q_yx = Q.float().unbind(dim=channel_dim)
+    q_xx = -(q_zz + q_yy)
+
+    # Cardano trigonometric closed form for traceless 3x3 symmetric Q:
+    #   p2 = ||Q||_F^2, p = sqrt(p2 / 6), B = Q / p, det(B) / 2 in [-1, 1]
+    p2 = q_zz * q_zz + q_yy * q_yy + q_xx * q_xx + 2.0 * (q_zy * q_zy + q_zx * q_zx + q_yx * q_yx)
+    p = torch.sqrt((p2 * (1.0 / 6.0)).clamp_min(1e-14))
+    inv_p = 1.0 / p
+    b00 = q_zz * inv_p
+    b11 = q_yy * inv_p
+    b22 = q_xx * inv_p
+    b01 = q_zy * inv_p
+    b02 = q_zx * inv_p
+    b12 = q_yx * inv_p
+
+    det_b = (
+        b00 * (b11 * b22 - b12 * b12)
+        - b01 * (b01 * b22 - b12 * b02)
+        + b02 * (b01 * b12 - b11 * b02)
+    )
+    r = (0.5 * det_b).clamp(-1.0, 1.0)
+    phi = torch.acos(r) * (1.0 / 3.0)
+
+    # Sorted eigenvalues of Q: mu1 >= mu2 >= mu3 (since phi in [0, pi/3])
+    mu1 = 2.0 * p * torch.cos(phi)
+    mu3 = 2.0 * p * torch.cos(phi + (2.0 * math.pi / 3.0))
+    mu2 = -(mu1 + mu3)
+
+    # Handle exact zero / isotropic Q gracefully
+    is_iso = p2 < 1e-12
+    mu1 = torch.where(is_iso, torch.zeros_like(mu1), mu1)
+    mu2 = torch.where(is_iso, torch.zeros_like(mu2), mu2)
+
+    third = 1.0 / 3.0
+    lam1 = mu1 + third
+    lam2 = mu2 + third
+    aniso = (mu1 - mu2).clamp(0.0, 1.0)
+
+    # Nullspace of M = Q - mu1 * I via largest-norm cross product of the 3 row pairs (complete pivoting)
+    m00 = q_zz - mu1
+    m11 = q_yy - mu1
+    m22 = q_xx - mu1
+    r0 = torch.stack((m00, q_zy, q_zx), dim=-1)
+    r1 = torch.stack((q_zy, m11, q_yx), dim=-1)
+    r2 = torch.stack((q_zx, q_yx, m22), dim=-1)
+
+    c0 = torch.cross(r0, r1, dim=-1)
+    c1 = torch.cross(r0, r2, dim=-1)
+    c2 = torch.cross(r1, r2, dim=-1)
+    n0 = (c0 * c0).sum(dim=-1, keepdim=True)
+    n1 = (c1 * c1).sum(dim=-1, keepdim=True)
+    n2 = (c2 * c2).sum(dim=-1, keepdim=True)
+
+    best = torch.where(n0 >= n1, c0, c1)
+    best_n = torch.maximum(n0, n1)
+    best = torch.where(n2 > best_n, c2, best)
+    best_n = torch.maximum(best_n, n2)
+
+    # Fallback unit vector (1, 0, 0) when completely isotropic (best_n == 0)
+    fb = torch.zeros_like(best)
+    fb[..., 0] = 1.0
+    vec = torch.where(best_n > 1e-18, best / torch.sqrt(best_n.clamp_min(1e-18)), fb)
+
+    # Move vector dimension (-1) to requested channel_dim
+    if channel_dim != -1 and channel_dim != vec.ndim - 1:
+        vec = vec.movedim(-1, channel_dim)
+    return vec, aniso, lam1, lam2
+
+
+# ---------------------------------------------------------------------------
+# Exact O_h 3D group transforms & inverses (100% ZYX)
+# ---------------------------------------------------------------------------
+
+
+def apply_oh_to_vol(
+    vol: torch.Tensor, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]
+) -> torch.Tensor:
+    """Apply 3D spatial flip + axis permutation `(perm)` to `(..., Z, Y, X)` tensor."""
+    ndim = vol.ndim
+    spatial_start = ndim - 3
+    out = vol
+    flip_dims = [spatial_start + a for a, f in enumerate(flips) if f]
+    if flip_dims:
+        out = torch.flip(out, dims=flip_dims)
+    if perm != (0, 1, 2):
+        order = list(range(spatial_start)) + [spatial_start + p for p in perm]
+        out = out.permute(*order)
+    return out.contiguous()
+
+
+def invert_oh_to_vol(
+    vol: torch.Tensor, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]
+) -> torch.Tensor:
+    """Exact inverse of `apply_oh_to_vol(x, flips, perm)` (zero interpolation)."""
+    ndim = vol.ndim
+    spatial_start = ndim - 3
+    out = vol
+    if perm != (0, 1, 2):
+        inv_perm = [0, 0, 0]
+        for dst, src in enumerate(perm):
+            inv_perm[src] = dst
+        order = list(range(spatial_start)) + [spatial_start + p for p in inv_perm]
+        out = out.permute(*order)
+    flip_dims = [spatial_start + a for a, f in enumerate(flips) if f]
+    if flip_dims:
+        out = torch.flip(out, dims=flip_dims)
+    return out.contiguous()
+
+
+def apply_oh_to_Q(
+    Q: torch.Tensor, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]
+) -> torch.Tensor:
+    """Apply exact `O_h` equivariant transform `Q'(x') = P Q(x) P^T` to `(..., 5, Z, Y, X)` tensor."""
+    spatial_q = apply_oh_to_vol(Q, flips, perm)
+    c_dim = spatial_q.ndim - 4
+    M = Q_to_matrix(spatial_q, channel_dim=c_dim, add_identity_third=False)  # (..., Z, Y, X, 3, 3)
+    # Build orthogonal matrix P corresponding to flips followed by perm: v'_i = s_{perm[i]} v_{perm[i]}
+    P = torch.zeros((3, 3), device=M.device, dtype=M.dtype)
+    for dst, src in enumerate(perm):
+        P[dst, src] = -1.0 if flips[src] else 1.0
+    M_rot = torch.einsum("ij,...jk,lk->...il", P, M, P)
+    return matrix_to_Q(M_rot, channel_dim=c_dim).contiguous()
+
+
+# ---------------------------------------------------------------------------
+# Sparse align_corners=False 3D sampling & ridge-weighted circular alignment
+# ---------------------------------------------------------------------------
+
+
+def sample_volume_points(
+    vol: torch.Tensor,
+    pts_zyx: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int] | None = None,
+    padding_mode: str = "border",
+) -> torch.Tensor:
+    """Exact `align_corners=False` trilinear sampling of `vol (B, C, D, H, W)` at `pts_zyx (B, N, 3)` -> `(B, N, C)`.
+
+    Matches `trilinear_upsample_3d` identically across all pyramid scales (`24^3`, `48^3`, `96^3`, `192^3`).
+    """
+    b, _, d, h, w = vol.shape
+    n = pts_zyx.shape[1]
+    cd, ch, cw = (
+        (float(coord_shape[0]), float(coord_shape[1]), float(coord_shape[2]))
+        if coord_shape is not None
+        else (float(d), float(h), float(w))
+    )
+    z = (pts_zyx[..., 0] + 0.5) / max(cd, 1.0) * 2.0 - 1.0
+    y = (pts_zyx[..., 1] + 0.5) / max(ch, 1.0) * 2.0 - 1.0
+    x = (pts_zyx[..., 2] + 0.5) / max(cw, 1.0) * 2.0 - 1.0
+    grid = torch.stack((x, y, z), dim=-1).view(b, n, 1, 1, 3)
+    sampled = F.grid_sample(
+        vol.float(), grid, mode="bilinear", padding_mode=padding_mode, align_corners=False
+    )
+    return sampled[:, :, :, 0, 0].transpose(1, 2)
+
+
+def sample_grouped_3d(
+    vol: torch.Tensor,
     cube_idx: torch.Tensor,
     pts_zyx: torch.Tensor,
     *,
-    padding_mode: str = "border",
     coord_shape: tuple[int, int, int] | None = None,
+    padding_mode: str = "border",
 ) -> torch.Tensor:
-    """Trilinearly sample vol_b (B, C, Z, Y, X) at pts_zyx (M, N, 3) without duplicating 3D volumes.
-
-    When `coord_shape` differs from `vol_b.shape[2:]` (e.g. half-res 96^3 embedding sampled at
-    full-res 192^3 coordinates), uses align_corners=False scaling matching trilinear_upsample_3d.
-    """
-    b, c, d, h, w = vol_b.shape
+    """Sample `vol (B, C, D, H, W)` at `M` sheets `pts_zyx (M, N, 3)` belonging to `cube_idx (M,)` -> `(M, N, C)`."""
+    fast = sample_grouped_3d_fast(
+        vol, cube_idx, pts_zyx, coord_shape=coord_shape, padding_mode=padding_mode
+    )
+    if fast is not None:
+        return fast
     m, n, _ = pts_zyx.shape
-    if coord_shape is not None and (d, h, w) != (int(coord_shape[0]), int(coord_shape[1]), int(coord_shape[2])):
-        cd, ch, cw = float(coord_shape[0]), float(coord_shape[1]), float(coord_shape[2])
-        z = (pts_zyx[..., 0] + 0.5) / max(cd, 1.0) * 2.0 - 1.0
-        y = (pts_zyx[..., 1] + 0.5) / max(ch, 1.0) * 2.0 - 1.0
-        x = (pts_zyx[..., 2] + 0.5) / max(cw, 1.0) * 2.0 - 1.0
-        align_c = False
-    else:
-        z = pts_zyx[..., 0] / max(d - 1, 1) * 2.0 - 1.0
-        y = pts_zyx[..., 1] / max(h - 1, 1) * 2.0 - 1.0
-        x = pts_zyx[..., 2] / max(w - 1, 1) * 2.0 - 1.0
-        align_c = True
-    grid_all = torch.stack((x, y, z), dim=-1)
-
-    if b == 1:
-        g = grid_all.reshape(1, m * n, 1, 1, 3)
-        samp = F.grid_sample(
-            vol_b.float(), g, mode="bilinear", padding_mode=padding_mode, align_corners=align_c
-        )
-        return samp[0, :, :, 0, 0].transpose(0, 1).reshape(m, n, c)
-
-    out = vol_b.new_empty((m, n, c), dtype=torch.float32)
-    for bi in range(b):
-        sel = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0]
-        if sel.numel() == 0:
+    c = vol.shape[1]
+    if m == 0:
+        return vol.new_empty((0, n, c), dtype=torch.float32)
+    out = vol.new_empty((m, n, c), dtype=torch.float32)
+    for bi in range(vol.shape[0]):
+        sel = cube_idx == bi
+        if not bool(sel.any()):
             continue
-        k = sel.numel()
-        g = grid_all[sel].reshape(1, k * n, 1, 1, 3)
-        samp = F.grid_sample(
-            vol_b[bi : bi + 1].float(), g, mode="bilinear", padding_mode=padding_mode, align_corners=align_c
+        p_b = pts_zyx[sel].reshape(1, -1, 3)
+        s_b = sample_volume_points(
+            vol[bi : bi + 1], p_b, coord_shape=coord_shape, padding_mode=padding_mode
         )
-        out[sel] = samp[0, :, :, 0, 0].transpose(0, 1).reshape(k, n, c)
+        out[sel] = s_b.reshape(-1, n, c)
     return out
 
 
-class _CrossAttnBlock(nn.Module):
-    def __init__(self, dim: int = 256, heads: int = 8, mlp_ratio: float = 4.0):
-        super().__init__()
-        self.dim = dim
-        self.heads = heads
-        self.head_dim = dim // heads
-        self.norm1 = nn.LayerNorm(dim)
-        self.self_qkv = nn.Linear(dim, 3 * dim, bias=False)
-        self.self_out = nn.Linear(dim, dim)
-
-        self.norm2 = nn.LayerNorm(dim)
-        self.norm_kv = nn.LayerNorm(dim)
-        self.cross_q = nn.Linear(dim, dim, bias=False)
-        self.cross_kv = nn.Linear(dim, 2 * dim, bias=False)
-        self.cross_out = nn.Linear(dim, dim)
-
-        self.norm3 = nn.LayerNorm(dim)
-        hid = int(dim * mlp_ratio)
-        self.mlp = nn.Sequential(
-            nn.Linear(dim, hid),
-            nn.GELU(),
-            nn.Linear(hid, dim),
-        )
-
-    def zero_init_residual(self) -> None:
-        """Zero residual output projections so this block starts as an exact identity (y = x)."""
-        nn.init.zeros_(self.self_out.weight)
-        nn.init.zeros_(self.self_out.bias)
-        nn.init.zeros_(self.cross_out.weight)
-        nn.init.zeros_(self.cross_out.bias)
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
-
-    def forward(self, x: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
-        b, n, c = x.shape
-        h, hd = self.heads, self.head_dim
-
-        qkv = self.self_qkv(self.norm1(x)).reshape(b, n, 3, h, hd).permute(2, 0, 3, 1, 4)
-        sa = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2])
-        x = x + self.self_out(sa.transpose(1, 2).reshape(b, n, c))
-
-        m = kv.shape[1]
-        q = self.cross_q(self.norm2(x)).reshape(b, n, h, hd).transpose(1, 2)
-        k_v = self.cross_kv(self.norm_kv(kv)).reshape(b, m, 2, h, hd).permute(2, 0, 3, 1, 4)
-        ca = F.scaled_dot_product_attention(q, k_v[0], k_v[1])
-        x = x + self.cross_out(ca.transpose(1, 2).reshape(b, n, c))
-
-        x = x + self.mlp(self.norm3(x))
-        return x
+def phase_band_weights(band_p: torch.Tensor, band_thresh: float = .5) -> torch.Tensor:
+    """Detached ridge weights for both crop and local phase estimates."""
+    return (band_p.detach().float() - float(band_thresh)).clamp_min(0.0).square()
 
 
-class _Deformable3dSampleBlock(nn.Module):
-    """Zero-init deformable 3D sampler: samples full-res /8 scene at pts_c and +-offset along local normal."""
+def align_phase_circular_3d(
+    phi: torch.Tensor,
+    band_p: torch.Tensor,
+    *,
+    band_thresh: float = 0.50,
+    direct: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ridge-weighted per-cube circular phase alignment (`w = (band_p - 0.5).clamp_min(0)^2`).
 
-    def __init__(self, dim: int, offsets_vx: tuple[float, ...] = (-8.0, 0.0, 8.0)):
-        super().__init__()
-        self.offsets_vx = tuple(float(v) for v in offsets_vx)
-        in_dim = dim * len(self.offsets_vx)
-        self.norm = nn.LayerNorm(in_dim)
-        self.proj = nn.Linear(in_dim, dim)
-        nn.init.zeros_(self.proj.weight)
-        nn.init.zeros_(self.proj.bias)
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        scene: torch.Tensor,
-        pts_c: torch.Tensor,
-        n_c: torch.Tensor,
-        coord_shape: tuple[int, int, int],
-    ) -> torch.Tensor:
-        """q: (M, Gc*Gc, D), scene: (M, D, Gd, Gh, Gw), pts_c/n_c: (M, Gc, Gc, 3)."""
-        m, gc, _, _ = pts_c.shape
-        n_q = gc * gc
-        p_flat = pts_c.detach().reshape(m, n_q, 3)
-        n_flat = n_c.detach().reshape(m, n_q, 3)
-        all_pts = torch.cat([p_flat + off * n_flat for off in self.offsets_vx], dim=1)  # (M, K*N, 3)
-
-        cd, ch, cw = float(coord_shape[0]), float(coord_shape[1]), float(coord_shape[2])
-        gz = (all_pts[..., 0] + 0.5) / max(cd, 1.0) * 2.0 - 1.0
-        gy = (all_pts[..., 1] + 0.5) / max(ch, 1.0) * 2.0 - 1.0
-        gx = (all_pts[..., 2] + 0.5) / max(cw, 1.0) * 2.0 - 1.0
-        grid = torch.stack((gx, gy, gz), dim=-1).view(m, len(self.offsets_vx) * n_q, 1, 1, 3)
-
-        samp = F.grid_sample(
-            scene.float(), grid, mode="bilinear", padding_mode="zeros", align_corners=False
-        )
-        # (M, D, K*N) -> (M, N, K*D)
-        feat = (
-            samp[:, :, :, 0, 0]
-            .reshape(m, scene.shape[1], len(self.offsets_vx), n_q)
-            .permute(0, 3, 2, 1)
-            .reshape(m, n_q, len(self.offsets_vx) * scene.shape[1])
-            .to(dtype=q.dtype)
-        )
-        return q + self.proj(self.norm(feat))
-
-
-class _CrossSheetAttnBlock(nn.Module):
-    """Zero-init 3D+phase-aware cross-sheet attention among all sheets decoded in the same cube.
-
-    Each sheet summarizes its coarse grid into P x P (default 5x5=25) spatial tokens tagged with
-    exact 3D cube-space centroids + cube-centered winding phase. Every query attends strictly to
-    OTHER sheets in the same cube (plus a learned null token so M_cube=1 stays well-defined).
+    Removes asymmetric-spacing slab bias while preserving all relative differences and gradients.
+    Returns `(phi_aligned, c_cube, circ_R)`. For direct phase only measure
+    concentration, preserving the predicted integer levels unchanged.
     """
+    ph_f = phi.float()
+    bp = band_p.detach().float()
+    if bp.shape[2:] != ph_f.shape[2:]:
+        bp = F.interpolate(bp, size=ph_f.shape[2:], mode="trilinear", align_corners=False)
+    w = phase_band_weights(bp, band_thresh)
+    w_sum = w.sum(dim=(2, 3, 4), keepdim=True)
+    ang = (2.0 * math.pi) * ph_f.detach()
+    sin_m = (w * torch.sin(ang)).sum(dim=(2, 3, 4), keepdim=True)
+    cos_m = (w * torch.cos(ang)).sum(dim=(2, 3, 4), keepdim=True)
+    res_mag = torch.hypot(sin_m, cos_m)
+    circ_r = (res_mag / w_sum.clamp_min(1e-6)).reshape(-1)
+    if direct:
+        return ph_f, torch.zeros_like(circ_r), circ_r
+    has_band = w_sum > 1e-4
+    c_cube = torch.where(has_band, torch.atan2(sin_m, cos_m) / (2.0 * math.pi), torch.zeros_like(sin_m)).detach()
+    return ph_f - c_cube, c_cube.reshape(-1), circ_r
 
-    def __init__(self, dim: int = 384, heads: int = 12, pool_grid: int = 5):
+
+# ---------------------------------------------------------------------------
+# Clean Acyclic Trilinear 3D U-Net Decoder & Unified 3-Head AtlasV9Model
+# ---------------------------------------------------------------------------
+
+
+def _proj1x1(in_ch: int, out_ch: int) -> ConvGNSiLU3d:
+    return ConvGNSiLU3d(nn.Conv3d(in_ch, out_ch, 1, bias=False), nn.GroupNorm(8, out_ch), nn.SiLU())
+
+
+class PixelShuffle3dBandHead(nn.Module):
+    """Half-res (96³) 3D Conv + 2×2×2 pixel shuffle with lightweight zero-init 192³ skip0 fusion."""
+
+    def __init__(self, in_channels: int, skip0_channels: int = 32, refine_channels: int = 16):
         super().__init__()
-        self.dim = int(dim)
-        self.heads = int(heads)
-        self.head_dim = self.dim // self.heads
-        self.pool_grid = int(pool_grid)
-
-        self.pos_enc = nn.Sequential(
-            nn.Linear(4, dim),
+        self.net = ConvGNSiLUConv3d(
+            nn.Conv3d(in_channels, in_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(8, in_channels),
             nn.SiLU(),
-            nn.Linear(dim, dim),
+            nn.Conv3d(in_channels, 8, 1),
+            fp32_out=True,
         )
-        self.norm_q = nn.LayerNorm(dim)
-        self.norm_kv = nn.LayerNorm(dim)
-        self.q_proj = nn.Linear(dim, dim, bias=False)
-        self.kv_proj = nn.Linear(dim, 2 * dim, bias=False)
-        self.out_proj = nn.Linear(dim, dim)
-        self.null_kv = nn.Parameter(torch.zeros(1, 1, dim))
-        nn.init.zeros_(self.out_proj.weight)
-        nn.init.zeros_(self.out_proj.bias)
+        # Lightweight 192³ skip0+CT edge refinement as a zero-init residual on top of pixel-shuffled logits.
+        # Additive 1x1x1 projections avoid allocating a concatenated 34-ch 192³ tensor.
+        self.skip_proj = nn.Conv3d(skip0_channels, refine_channels, 1, bias=True)
+        self.ct_proj = nn.Conv3d(1, refine_channels, 1, bias=False)
+        self.base_proj = nn.Conv3d(1, refine_channels, 1, bias=False)
+        self.skip_refine = ConvGNSiLUConv3d(
+            nn.Conv3d(refine_channels, refine_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(4, refine_channels),
+            nn.SiLU(),
+            nn.Conv3d(refine_channels, 1, 1),
+            fp32_out=False,
+        )
+        nn.init.zeros_(self.skip_refine[3].weight)
+        nn.init.zeros_(self.skip_refine[3].bias)
 
     def forward(
         self,
-        q: torch.Tensor,
-        pts_c: torch.Tensor,
-        phi_m: torch.Tensor,
-        cube_idx: torch.Tensor,
-        coord_shape: tuple[int, int, int],
+        x: torch.Tensor,
+        skip0: torch.Tensor | None = None,
+        ct_std: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """q: (M, Gc*Gc, D), pts_c: (M, Gc, Gc, 3), phi_m: (M,), cube_idx: (M,)."""
-        m, n_q, c = q.shape
-        gc = pts_c.shape[1]
-        p = min(self.pool_grid, gc)
-        k_per = p * p
-        h, hd = self.heads, self.head_dim
-        device = q.device
-
-        # Normalize 3D coords to [-1, 1]
-        scale = torch.tensor(
-            [max(float(coord_shape[0]), 1.0), max(float(coord_shape[1]), 1.0), max(float(coord_shape[2]), 1.0)],
-            device=device,
-            dtype=torch.float32,
+        y = self.net(x).float()  # (B, 8, D/2, H/2, W/2)
+        b, _, d2, h2, w2 = y.shape
+        base = (
+            y.view(b, 1, 2, 2, 2, d2, h2, w2)
+            .permute(0, 1, 5, 2, 6, 3, 7, 4)
+            .reshape(b, 1, d2 * 2, h2 * 2, w2 * 2)
         )
-        pts_norm = (pts_c.detach().float() / scale[None, None, None, :]) * 2.0 - 1.0  # (M, Gc, Gc, 3)
-
-        # Pool query features & 3D centroids to P x P tokens per sheet
-        q_2d = q.transpose(1, 2).reshape(m, c, gc, gc)
-        s_feat = F.adaptive_avg_pool2d(q_2d, (p, p)).flatten(2).transpose(1, 2)  # (M, K, D)
-        pts_2d = pts_norm.permute(0, 3, 1, 2)
-        s_pts = F.adaptive_avg_pool2d(pts_2d, (p, p)).flatten(2).transpose(1, 2)  # (M, K, 3)
-        q_pts = pts_norm.reshape(m, n_q, 3)  # (M, N, 3)
-
-        phi_d = phi_m.detach().float()
-        unique_cubes = torch.unique(cube_idx).tolist()
-        out = q.clone()
-
-        for bi in unique_cubes:
-            sel = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0]
-            mc = int(sel.shape[0])
-            if mc == 0:
-                continue
-            phi_c = phi_d[sel]
-            phi_rel = ((phi_c - phi_c.mean()) / 4.0).clamp(-3.0, 3.0)  # global-offset invariant
-
-            coord_q = torch.cat((q_pts[sel], phi_rel[:, None, None].expand(mc, n_q, 1)), dim=-1).to(dtype=q.dtype)
-            coord_k = torch.cat((s_pts[sel], phi_rel[:, None, None].expand(mc, k_per, 1)), dim=-1).to(dtype=q.dtype)
-            pe_q = self.pos_enc(coord_q)  # (Mc, N, D)
-            pe_k = self.pos_enc(coord_k)  # (Mc, K, D)
-
-            q_in = self.norm_q(q[sel]) + pe_q  # (Mc, N, D)
-            q_h = self.q_proj(q_in).reshape(mc, n_q, h, hd).transpose(1, 2)  # (Mc, H, N, Hd)
-
-            s_tok = (self.norm_kv(s_feat[sel]) + pe_k).reshape(1, mc * k_per, c)
-            kv_pool = torch.cat((s_tok, self.null_kv.to(dtype=q.dtype)), dim=1)  # (1, Mc*K + 1, D)
-            kv_len = kv_pool.shape[1]
-            k_v = self.kv_proj(kv_pool).reshape(1, kv_len, 2, h, hd).permute(2, 0, 3, 1, 4)
-            k_h = k_v[0].expand(mc, -1, -1, -1)
-            v_h = k_v[1].expand(mc, -1, -1, -1)
-
-            # Mask out self-sheet tokens so each sheet attends strictly to OTHER sheets + null_kv
-            sheet_ids = torch.arange(mc, device=device)
-            tok_owner = sheet_ids.repeat_interleave(k_per)  # (Mc*K,)
-            allow_other = tok_owner[None, :] != sheet_ids[:, None]  # (Mc, Mc*K)
-            allow_null = torch.ones((mc, 1), dtype=torch.bool, device=device)
-            attn_mask = torch.cat((allow_other, allow_null), dim=1)[:, None, None, :]  # (Mc, 1, 1, Mc*K+1)
-
-            ca = F.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=attn_mask)
-            delta = self.out_proj(ca.transpose(1, 2).reshape(mc, n_q, c))
-            out[sel] = q[sel] + delta
-
-        return out
+        if skip0 is None:
+            return base
+        h = self.skip_proj(skip0) + self.base_proj(base.to(skip0.dtype))
+        if ct_std is not None:
+            h = h + self.ct_proj(ct_std.to(skip0.dtype))
+        return base + self.skip_refine(F.silu(h)).float()
 
 
-class _Res2dBlock(nn.Module):
-    def __init__(self, channels: int, dilation: int = 1):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.GroupNorm(8, channels),
-            nn.SiLU(),
-            nn.Conv2d(channels, channels, 3, padding=dilation, dilation=dilation, bias=False),
-            nn.GroupNorm(8, channels),
-            nn.SiLU(),
-            nn.Conv2d(channels, channels, 3, padding=1, bias=False),
-        )
+class CleanTrilinearDecoder(nn.Module):
+    """Acyclic checkerboard-free 3D U-Net decoder with pre-upsample 1x1x1 projections.
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.net(x)
-
-
-def _sincos_2d(grid_size: int, dim: int, device: torch.device) -> torch.Tensor:
-    """(1, G*G, dim) 2D sinusoidal positional embedding."""
-    assert dim % 4 == 0
-    half = dim // 4
-    freqs = torch.exp(torch.arange(half, device=device, dtype=torch.float32) * (-math.log(10000.0) / max(half - 1, 1)))
-    c = torch.linspace(-1.0, 1.0, grid_size, device=device, dtype=torch.float32)
-    uu, vv = torch.meshgrid(c, c, indexing="ij")
-    au = uu.reshape(-1, 1) * freqs[None, :] * math.pi
-    av = vv.reshape(-1, 1) * freqs[None, :] * math.pi
-    return torch.cat((au.sin(), au.cos(), av.sin(), av.cos()), dim=-1)[None]
-
-
-class AtlasSurfaceModel(nn.Module):
-    """Winding-conditioned coarse-to-fine direct surface decoder on AtlasWindingModel."""
+    Widths: `(256, 128, 64, 32)` at `(24^3, 48^3, 96^3, 192^3)`.
+    Returns multi-scale features `(y_24, y_48, y_96, feat_192)` cleanly.
+    When `decoder_96_only=True`, omits the entire 192³ stage (`feat_192` is always `None`).
+    """
 
     def __init__(
         self,
-        winding_ckpt: str | Path | None = None,
+        widths: tuple[int, int, int, int] = DECODER_WIDTHS,
         *,
-        dim: int = 256,
-        heads: int = 8,
-        num_layers: int = 4,
-        coarse_grid: int = 17,
-        fine_grid: int = 33,
-        spacing: float = 4.0,
-        refine_radii: tuple[tuple[float, ...], ...] = (
-            (-4.0, -2.0, 0.0, 2.0, 4.0),
-            (-4.0, -2.0, 0.0, 2.0, 4.0),
-        ),
-        refine_caps: tuple[float, ...] = (12.0, 12.0),
-        refine_channels: int = 128,
-        refine_dilations: tuple[int, ...] = (1, 1, 1),
-        use_local_normal_input: bool = False,
-        use_local_refine_frame: bool = False,
-        detach_physical_heads_for_surface: bool = False,
-        use_pooled_kv_deformable: bool = False,
-        use_cross_sheet_attn: bool = False,
-        cross_sheet_pool_grid: int = 5,
-        coarse_span_scale: float = 1.0,
-        embed_dim: int = 32,
-        half_res_winding_heads: bool = False,
-        token_refine_dilations: tuple[int, ...] = (),
-        freeze_encoder: bool = True,
-        trainable_blocks: int = 0,
-        grad_checkpointing: bool = False,
-        pretrained_atlas: bool = True,
+        decoder_96_only: bool = False,
     ):
         super().__init__()
-        self.dim = int(dim)
-        self.coarse_grid = int(coarse_grid)
-        self.fine_grid = int(fine_grid)
-        self.spacing = float(spacing)
-        self.coarse_spacing = float(spacing * (fine_grid - 1) / (coarse_grid - 1))
-        self.span_half = 0.5 * (fine_grid - 1) * spacing
-        self.refine_radii = tuple(tuple(float(v) for v in r) for r in refine_radii)
-        self.refine_caps = tuple(float(v) for v in refine_caps)
-        if len(self.refine_radii) != len(self.refine_caps):
-            raise ValueError(
-                f"refine_radii ({len(self.refine_radii)}) and refine_caps ({len(self.refine_caps)}) must have same length"
-            )
-        self.num_refine = len(self.refine_radii)
-        self.use_local_normal_input = bool(use_local_normal_input)
-        self.use_local_refine_frame = bool(use_local_refine_frame)
-        self.detach_physical_heads_for_surface = bool(detach_physical_heads_for_surface)
-        self.use_pooled_kv_deformable = bool(use_pooled_kv_deformable)
-        self.use_cross_sheet_attn = bool(use_cross_sheet_attn)
-        self.coarse_span_scale = float(coarse_span_scale)
-        self.embed_dim = int(embed_dim)
-        self.half_res_winding_heads = bool(half_res_winding_heads)
-        self.freeze_encoder = bool(freeze_encoder)
-        self.grad_checkpointing = bool(grad_checkpointing)
+        c3, c2, c1, c0 = widths  # (256, 128, 64, 32)
+        self.decoder_96_only = bool(decoder_96_only)
+        self.tokens_proj = _proj1x1(480, c3)
+        self.bottom1 = Block(c3, c3)
+        self.bottom2 = Block(c3, c3)
 
-        self.winding = AtlasWindingModel(
-            embed_dim=self.embed_dim,
-            trainable_blocks=0 if self.freeze_encoder else int(trainable_blocks),
-            grad_checkpointing=grad_checkpointing,
-            pretrained=pretrained_atlas,
-            token_refine_dilations=tuple(int(d) for d in token_refine_dilations),
-            half_res_winding_heads=self.half_res_winding_heads,
-        )
-        if winding_ckpt is not None:
-            self.load_winding_checkpoint(winding_ckpt)
+        self.proj_24 = _proj1x1(c3, c2)
+        self.skip2_proj = _proj1x1(128, c2)
+        self.block_48 = Block(2 * c2, c2)
 
-        if self.freeze_encoder:
-            self.winding.requires_grad_(False)
-            self.winding.eval()
+        self.proj_48 = _proj1x1(c2, c1)
+        self.skip1_proj = _proj1x1(64, c1)
+        self.block_96 = Block(2 * c1, c1)
+
+        if not self.decoder_96_only:
+            self.proj_96 = _proj1x1(c1, c0)
+            self.skip0_proj = _proj1x1(32 + 1, c0)
+            self.block_192 = Block(2 * c0, c0)
+
+    def forward(
+        self,
+        ct_std: torch.Tensor,
+        tokens: torch.Tensor,
+        skips: list[torch.Tensor],
+        *,
+        use_ckpt: bool = False,
+        phase_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        _, _, d, h, w = ct_std.shape
+        y_24 = self.bottom2(self.bottom1(self.tokens_proj(tokens)))
+
+        up_48 = trilinear_upsample_3d(self.proj_24(y_24), (d // 4, h // 4, w // 4))
+        s2 = self.skip2_proj(skips[2])
+        y_48 = self.block_48(torch.cat((up_48, s2), dim=1))
+
+        def _stage_96(a: torch.Tensor, s1_raw: torch.Tensor) -> torch.Tensor:
+            up = trilinear_upsample_3d(self.proj_48(a), (d // 2, h // 2, w // 2))
+            return self.block_96(torch.cat((up, self.skip1_proj(s1_raw)), dim=1))
+
+        def _stage_192(a: torch.Tensor, s0_raw: torch.Tensor, ct_in: torch.Tensor) -> torch.Tensor:
+            up = trilinear_upsample_3d(self.proj_96(a), (d, h, w))
+            s0 = self.skip0_proj(torch.cat((s0_raw, ct_in.to(s0_raw.dtype)), dim=1))
+            return self.block_192(torch.cat((up, s0), dim=1))
+
+        if use_ckpt:
+            y_96 = checkpoint(_stage_96, y_48, skips[1], use_reentrant=False)
         else:
-            self.winding.set_trainable_blocks(int(trainable_blocks))
+            y_96 = _stage_96(y_48, skips[1])
+        # The EMA multiview target (and decoder_96_only) ends at 96³.
+        if phase_only or self.decoder_96_only:
+            return y_24, y_48, y_96, None
+        if use_ckpt:
+            feat = checkpoint(_stage_192, y_96, skips[0], ct_std, use_reentrant=False)
+        else:
+            feat = _stage_192(y_96, skips[0], ct_std)
 
-        self.tok_proj = ConvGNSiLU3d(
-            nn.Conv3d(480, dim - 64, 1, bias=False),
-            nn.GroupNorm(8, dim - 64),
-            nn.SiLU(),
-        )
-        self.aff_proj = nn.Sequential(
-            nn.Conv3d(12, 64, 1, bias=False),
-            nn.GroupNorm(8, 64),
-            nn.SiLU(),
-        )
-        self.scene_fuse = nn.Sequential(
-            nn.Conv3d(dim, dim, 1, bias=False),
-            nn.GroupNorm(8, dim),
-            nn.SiLU(),
-        )
+        return y_24, y_48, y_96, feat
 
-        self.uv_query = nn.Parameter(torch.randn(1, coarse_grid * coarse_grid, dim) * 0.02)
-        self.blocks = nn.ModuleList([_CrossAttnBlock(dim=dim, heads=heads) for _ in range(num_layers)])
-        # Tap layers inside the decoder stack where deformable /8 sampling and/or cross-sheet attention run
-        tap_indices = [i for i in (2, 5, 8) if i < num_layers - 1]
-        if not tap_indices and num_layers >= 2:
-            tap_indices = [0]
-        self.tap_layers: tuple[int, ...] = tuple(tap_indices)
-        self.deform_blocks = (
-            nn.ModuleDict({str(i): _Deformable3dSampleBlock(dim=dim) for i in self.tap_layers})
-            if self.use_pooled_kv_deformable
-            else None
-        )
-        self.cross_sheet_blocks = (
-            nn.ModuleDict({
-                str(i): _CrossSheetAttnBlock(dim=dim, heads=heads, pool_grid=int(cross_sheet_pool_grid))
-                for i in self.tap_layers
-            })
-            if self.use_cross_sheet_attn
-            else None
-        )
-        self.coarse_norm = nn.LayerNorm(dim)
-        self.coarse_delta = nn.Linear(dim, 3)
-        self.coarse_valid = nn.Linear(dim, 1)
-        nn.init.zeros_(self.coarse_delta.weight)
-        nn.init.zeros_(self.coarse_delta.bias)
 
-        self.q_to_fine = nn.Conv2d(dim, 64, 1)
-        rc = int(refine_channels)
-        dils = tuple(int(d) for d in refine_dilations)
-        base_in_ch = 104 if self.use_local_normal_input else 101
-        self.refiners = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(base_in_ch + 4 * len(self.refine_radii[r_idx]), rc, 3, padding=1, bias=False),
-                *[_Res2dBlock(rc, dilation=d) for d in dils],
-                nn.GroupNorm(8, rc),
-                nn.SiLU(),
+def _spline_samples(knots: torch.Tensor) -> torch.Tensor:
+    """Tensor-product cardinal cubic B-spline at integer sites, extended by endpoint values."""
+    for dim in (-3, -2, -1):
+        n = knots.shape[dim]
+        lo = torch.cat((knots.narrow(dim, 0, 1), knots.narrow(dim, 0, n - 1)), dim=dim)
+        hi = torch.cat((knots.narrow(dim, 1, n - 1), knots.narrow(dim, n - 1, 1)), dim=dim)
+        knots = (lo + 4. * knots + hi) / 6.
+    return knots
+
+
+class PooledPhasorHead(nn.Module):
+    """Low-frequency 3D pooled-phasor localizer with cubic B-spline knot smoothing.
+
+    Demodulates full-resolution band/CT cues and linearly projected decoder channels
+    against the detached aligned base phase `(cos(2π·base), sin(2π·base))`, pools onto
+    a coarse `grid³` lattice (e.g. 16³), resolves wrap-boundary offsets with a small
+    global-context 3D U-Net, smooths via a cardinal cubic B-spline, and upsamples to 96³.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        grid: int = 16,
+        *,
+        k_ev: int = 12,
+        width: int = 48,
+        max_turns: float = 0.55,
+    ):
+        super().__init__()
+        if type(grid) is not int or grid < 4 or grid % 2:
+            raise ValueError("PooledPhasorHead grid must be an even integer >= 4")
+        if not (math.isfinite(max_turns) and max_turns > 0):
+            raise ValueError("PooledPhasorHead max_turns must be finite and positive")
+        self.grid = grid
+        self.k_ev = int(k_ev)
+        self.max_turns = float(max_turns)
+        self.ev_proj = nn.Conv3d(channels, self.k_ev, 1, bias=True)
+        # 4 basic (re, im, mag) + k_ev learned (re, im, mag) + 4 basic means + 3 coarse grad + 1 fg
+        in_ch = 12 + 3 * self.k_ev + 8
+        self.e0 = Block(in_ch, width)
+        self.e1 = Block(width, width * 2)
+        self.u0 = Block(width * 2 + width, width)
+        self.out_proj = nn.Conv3d(width, 1, 1)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    # Keep chunked 192³->G³ pooling and torch.gradient out of DDPOptimizer subgraphs
+    # (PyTorch 2.11 DDPOptimizer fails when a subgraph boundary carries Python ints).
+    @torch.compiler.disable
+    def forward(
+        self,
+        feat: torch.Tensor,
+        ct_std: torch.Tensor,
+        ct_raw: torch.Tensor,
+        base_192: torch.Tensor,
+        base_96: torch.Tensor,
+        bp: torch.Tensor,
+    ) -> torch.Tensor:
+        _, _, d, h, w = base_192.shape
+        _, _, df, hf, wf = feat.shape
+        g = self.grid
+        s = df // g
+        step_cells = max(1, g // 4)
+        ct_fg_raw = ct_raw[:, None] if ct_raw.ndim == 4 else ct_raw
+
+        with torch.amp.autocast(device_type=feat.device.type, enabled=False):
+            if (df, hf, wf) == (d, h, w):
+                ct_std_in = ct_std
+                ct_raw_in = ct_fg_raw
+                base_in = base_192
+                bp_in = bp
+            else:
+                # Half-res (96³) demodulation directly on y_96
+                scale = d // df
+                with torch.no_grad():
+                    ct_std_in = F.avg_pool3d(ct_std.detach().float(), scale, scale)
+                    ct_raw_in = (F.avg_pool3d((ct_fg_raw > 0).float(), scale, scale) > 0.5).to(torch.uint8)
+                    bp_in = F.avg_pool3d(bp.detach().float(), scale, scale)
+                    base_in = base_96 if base_96.shape[2:] == (df, hf, wf) else F.avg_pool3d(base_192.detach().float(), scale, scale)
+
+            pooled = phasor_demod_pool_3d(feat, ct_std_in, ct_raw_in, base_in, bp_in, g)
+            if pooled is not None:
+                re_b, im_b, m_b, fg, re_f, im_f = pooled
+                ev_w = self.ev_proj.weight.float()
+                ev_b = self.ev_proj.bias.float()
+                re_k = F.conv3d(re_f, ev_w, None) + ev_b[None, :, None, None, None] * re_b[:, 3:4]
+                im_k = F.conv3d(im_f, ev_w, None) + ev_b[None, :, None, None, None] * im_b[:, 3:4]
+            else:
+                re_b_chunks, im_b_chunks, m_b_chunks, fg_chunks = [], [], [], []
+                re_k_chunks, im_k_chunks = [], []
+                for cell0 in range(0, g, step_cells):
+                    c_cells = min(step_cells, g - cell0)
+                    z0, z1 = cell0 * s, (cell0 + c_cells) * s
+                    with torch.no_grad():
+                        bp_c = bp_in[:, :, z0:z1].detach().float()
+                        ct_c = ct_std_in[:, :, z0:z1].detach().float()
+                        ang = math.tau * base_in[:, :, z0:z1].detach().float()
+                        c_ang = ang.cos()
+                        s_ang = ang.sin()
+                        ev_b = torch.cat(
+                            ((bp_c - 0.5).clamp_min(0.0).square(), bp_c, ct_c, torch.ones_like(bp_c)),
+                            dim=1,
+                        )
+                        re_b_chunks.append(F.avg_pool3d(ev_b * c_ang, s, s))
+                        im_b_chunks.append(F.avg_pool3d(ev_b * s_ang, s, s))
+                        m_b_chunks.append(F.avg_pool3d(ev_b, s, s))
+                        fg_chunks.append(F.avg_pool3d((ct_raw_in[:, :, z0:z1] > 0).float(), s, s))
+                    ev_k = self.ev_proj(feat[:, :, z0:z1].float())
+                    re_k_chunks.append(F.avg_pool3d(ev_k * c_ang, s, s))
+                    im_k_chunks.append(F.avg_pool3d(ev_k * s_ang, s, s))
+
+                re_b = torch.cat(re_b_chunks, dim=2)
+                im_b = torch.cat(im_b_chunks, dim=2)
+                m_b = torch.cat(m_b_chunks, dim=2)
+                fg = torch.cat(fg_chunks, dim=2)
+                re_k = torch.cat(re_k_chunks, dim=2)
+                im_k = torch.cat(im_k_chunks, dim=2)
+
+            with torch.no_grad():
+                bg = F.interpolate(base_96.detach().float(), size=(g, g, g), mode="area")
+                grad_g = torch.cat(torch.gradient(bg, dim=(2, 3, 4)), dim=1) * (float(g) / 24.0)
+
+            mag_b = (re_b.square() + im_b.square() + 1e-6).sqrt()
+            mag_k = (re_k.square() + im_k.square() + 1e-6).sqrt()
+            x = torch.cat(
+                (
+                    re_b / (mag_b + 0.05),
+                    im_b / (mag_b + 0.05),
+                    mag_b,
+                    re_k / (mag_k + 0.05),
+                    im_k / (mag_k + 0.05),
+                    mag_k,
+                    m_b,
+                    grad_g,
+                    fg,
+                ),
+                dim=1,
             )
-            for r_idx in range(self.num_refine)
-        ])
-        self.refine_delta = nn.ModuleList([nn.Conv2d(rc, 3, 1) for _ in range(self.num_refine)])
-        self.refine_valid = nn.ModuleList([nn.Conv2d(rc, 1, 1) for _ in range(self.num_refine)])
-        for hd in self.refine_delta:
-            nn.init.zeros_(hd.weight)
-            nn.init.zeros_(hd.bias)
 
-        uv_lin = torch.linspace(-1.0, 1.0, fine_grid, dtype=torch.float32)
-        uu, vv = torch.meshgrid(uv_lin, uv_lin, indexing="ij")
-        self.register_buffer("uv_fine", torch.stack((uu, vv), dim=0)[None], persistent=False)
-        self.register_buffer("pos_2d_buf", _sincos_2d(coarse_grid, dim, torch.device("cpu")), persistent=False)
-        self._compiled_encode = None
-        self._compiled_cross_attn = None
-        self._channels_last_3d = False
+            h0 = self.e0(x)
+            h1 = self.e1(F.avg_pool3d(h0, 2))
+            # Share context across opposite faces to unwrap smoothly without branch cuts.
+            h1 = h1 + h1.mean(dim=(2, 3, 4), keepdim=True)
+            u0 = self.u0(torch.cat((trilinear_upsample_3d(h1, h0.shape[2:]), h0), dim=1))
+            knots = self.max_turns * torch.tanh(self.out_proj(u0))
+            knots_smooth = _spline_samples(knots)
+            return trilinear_upsample_3d(knots_smooth, (d // 2, h // 2, w // 2))
 
-    def enable_channels_last_3d(self) -> None:
-        """Convert 3D encoder/projection conv weights to channels_last_3d (zero numeric change)."""
-        self.winding.enable_channels_last_3d()
-        convert_conv3d_to_channels_last_3d(self.tok_proj)
-        self._channels_last_3d = True
 
-    def enable_encoder_compile(self) -> None:
-        """Compile the fixed-shape 3D winding encoder path without altering state_dict keys."""
-        self._compiled_encode = torch.compile(self._encode_cube_impl)
+class AtlasV9Model(nn.Module):
+    """Full-cube Atlas v14 winding surface model (192³ and slim 96³ decoder variants)."""
 
-    def _cross_attn_stack(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
-        use_q_ckpt = self.grad_checkpointing and torch.is_grad_enabled() and kv.shape[1] > 4096
-        for blk in self.blocks:
-            q = checkpoint(blk, q, kv, use_reentrant=False) if use_q_ckpt else blk(q, kv)
-        return self.coarse_norm(q)
-
-    def enable_decoder_compile(self) -> None:
-        """Compile the variable-sheet cross-attention stack without altering state_dict keys."""
-        self._compiled_cross_attn = torch.compile(self._cross_attn_stack, dynamic=True)
-
-    def load_winding_checkpoint(self, ckpt_path: str | Path) -> int:
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        raw_sd = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
-        has_pref = any(k.startswith("winding.") for k in raw_sd)
-        sd_all = {k[len("winding."):]: v for k, v in raw_sd.items() if k.startswith("winding.")} if has_pref else raw_sd
-        own = self.winding.state_dict()
-        # Allow warm-starting from full-res 32-ch winding checkpoints into half-res / compact-embed heads:
-        # if any weight in embed_head or phase_head changes shape, re-init that entire head cleanly.
-        skip_prefixes: set[str] = set()
-        for pref in ("embed_head.", "phase_head."):
-            if any(
-                k.startswith(pref) and k in own and own[k].shape != v.shape
-                for k, v in sd_all.items()
-            ):
-                skip_prefixes.add(pref)
-        sd = {}
-        skipped_heads = set()
-        for k, v in sd_all.items():
-            if any(k.startswith(pref) for pref in skip_prefixes):
-                skipped_heads.add(k)
-                continue
-            sd[k] = v
-        missing, unexpected = self.winding.load_state_dict(sd, strict=False)
-        bad_missing = [
-            k for k in missing
-            if not (k.startswith("token_refine.") or k in skipped_heads)
-        ]
-        if unexpected or bad_missing:
-            raise RuntimeError(
-                f"Incompatible winding checkpoint {ckpt_path}: missing={bad_missing[:8]}, unexpected={unexpected[:8]}"
-            )
-        if "ema" in ckpt:
-            pmap = dict(self.winding.named_parameters())
-            for k, v in ckpt["ema"].items():
-                kc = k.replace("_orig_mod.", "")
-                if has_pref:
-                    if not kc.startswith("winding."):
-                        continue
-                    kc = kc[len("winding."):]
-                if any(kc.startswith(pref) for pref in skip_prefixes):
-                    continue
-                if kc in pmap and pmap[kc].shape == v.shape:
-                    pmap[kc].data.copy_(v)
-        return int(ckpt.get("step", -1))
-
-    def load_surface_head_checkpoint(self, ckpt_path: str | Path) -> int:
-        """Warm-start surface decoder head weights (auto-resizing uv_query e.g. 17x17 -> 25x25)."""
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        raw_sd = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
-        if "ema" in ckpt:
-            for k, v in ckpt["ema"].items():
-                kc = k.replace("_orig_mod.", "")
-                if kc in raw_sd and not kc.startswith("winding."):
-                    raw_sd[kc] = v
-        own = self.state_dict()
-        loaded = 0
-        for k, v in raw_sd.items():
-            if k.startswith("winding.") or k not in own:
-                continue
-            if k == "uv_query" and v.shape != own[k].shape and v.shape[-1] == self.dim:
-                old_g = int(round(math.sqrt(v.shape[1])))
-                new_g = self.coarse_grid
-                v2d = v.reshape(1, old_g, old_g, self.dim).permute(0, 3, 1, 2)
-                v_up = F.interpolate(v2d, size=(new_g, new_g), mode="bilinear", align_corners=True)
-                own[k].copy_(v_up.permute(0, 2, 3, 1).reshape(1, new_g * new_g, self.dim))
-                loaded += 1
-            elif v.shape == own[k].shape:
-                own[k].copy_(v)
-                loaded += 1
-            elif (
-                v.ndim == 4
-                and own[k].ndim == 4
-                and v.shape[0] == own[k].shape[0]
-                and v.shape[2:] == own[k].shape[2:]
-                and (own[k].shape[1] - v.shape[1]) == 3
-                and self.use_local_normal_input
-            ):
-                # Warm-start wider input conv only for the +3 appended local-normal channels
-                own[k].zero_()
-                own[k][:, : v.shape[1]].copy_(v)
-                loaded += 1
-        # Zero-init any newly appended cross-attention blocks not present in the warm-start checkpoint
-        loaded_block_ids = {
-            int(k.split(".")[1])
-            for k in raw_sd
-            if k.startswith("blocks.") and k in own and raw_sd[k].shape == own[k].shape
-        }
-        if loaded_block_ids:
-            for bi, blk in enumerate(self.blocks):
-                if bi not in loaded_block_ids:
-                    blk.zero_init_residual()
-        return loaded
-
-    def load_joint_resume_state_dict(self, raw_sd: dict[str, torch.Tensor]) -> list[str]:
-        """Load joint checkpoint allowing zero-init capacity extensions (extra blocks.* or winding.token_refine.*)."""
-        sd = {k.replace("_orig_mod.", ""): v for k, v in raw_sd.items()}
-        missing, unexpected = self.load_state_dict(sd, strict=False)
-        bad_missing = [
-            k for k in missing
-            if not (
-                k.startswith("blocks.")
-                or k.startswith("winding.token_refine.")
-                or k.startswith("deform_blocks.")
-                or k.startswith("cross_sheet_blocks.")
-            )
-        ]
-        if unexpected or bad_missing:
-            raise RuntimeError(
-                f"Incompatible joint resume state_dict: missing={bad_missing[:8]}, unexpected={unexpected[:8]}"
-            )
-        missing_blocks = sorted({int(k.split(".")[1]) for k in missing if k.startswith("blocks.")})
-        for bi in missing_blocks:
-            self.blocks[bi].zero_init_residual()
-        return missing
-
-    def surface_head_parameters(self) -> list[nn.Parameter]:
-        return [p for n, p in self.named_parameters() if (not n.startswith("winding.")) and p.requires_grad]
-
-    def joint_parameter_groups(
+    def __init__(
         self,
         *,
-        surface_lr: float = 1.5e-4,
-        winding_head_lr: float = 3.0e-5,
-        decoder_lr: float = 3.0e-5,
-        backbone_lr: float = 1.0e-5,
-        token_refine_lr: float | None = None,
-    ) -> list[dict]:
-        groups = [{"params": self.surface_head_parameters(), "lr": surface_lr, "name": "surface_head"}]
-        if not self.freeze_encoder:
-            groups.extend(
-                self.winding.trainable_parameter_groups(
-                    head_lr=winding_head_lr,
-                    decoder_lr=decoder_lr,
-                    backbone_lr=backbone_lr,
-                    token_refine_lr=token_refine_lr,
-                )
+        init_backbone: str = "dinovol",
+        grad_checkpointing: bool = False,
+        pooled_phasor_grid: int = 0,
+        pooled_phasor_max_turns: float = 0.55,
+        widths: tuple[int, int, int, int] = DECODER_WIDTHS,
+        vit_attention_mode: str = "full",
+        freeze_down_projection: bool = False,
+        decoder_96_only: bool = False,
+    ):
+        super().__init__()
+        self.grad_checkpointing = bool(grad_checkpointing)
+        if type(pooled_phasor_grid) is not int or pooled_phasor_grid < 0:
+            raise ValueError("pooled_phasor_grid must be 0 or an even integer >= 4")
+        if pooled_phasor_grid and (pooled_phasor_grid < 4 or pooled_phasor_grid % 2):
+            raise ValueError("pooled_phasor_grid must be an even integer >= 4")
+        self.pooled_phasor_grid = pooled_phasor_grid
+        self.decoder_96_only = bool(decoder_96_only)
+        self.widths = tuple(int(v) for v in widths)
+        c3, c2, c1, c0 = self.widths
+
+        # Base DINOvol with fused Triton LayerNormNd ("auto")
+        bb_cfg = dict(
+            BACKBONE,
+            deeper_embed_norm_backend="auto",
+            grad_checkpointing=self.grad_checkpointing,
+        )
+        self.backbone = build_backbone(bb_cfg)
+        if str(init_backbone).lower() == "dinovol":
+            self.backbone.load_state_dict(base_backbone_weights(), strict=True)
+        elif str(init_backbone).lower() != "none":
+            raise ValueError(f"Unsupported init_backbone={init_backbone!r}; expected 'dinovol' or 'none'")
+        patch_fused_rms_norm(self.backbone)
+        patch_fast_channel_norm(self.backbone)
+        self.vit_attention_mode = str(vit_attention_mode).lower().strip()
+        self.freeze_down_projection = bool(freeze_down_projection)
+        if self.vit_attention_mode != "full":
+            patch_fast_vit_attention(self.backbone, mode=self.vit_attention_mode)
+        self.backbone.return_embed_skips = True
+        self.backbone.embed_skip_grid_start = 0
+
+        # Freeze entire backbone first, then enable ONLY down_projection (unless frozen) + all 10 ViT blocks + norm
+        # (leaving unused mask_token, local_cls_norm, cls_norm, cls_token, storage_tokens frozen
+        # so DDP never hits unused-parameter errors).
+        self.backbone.requires_grad_(False)
+        if not self.freeze_down_projection:
+            self.backbone.down_projection.requires_grad_(True)
+        for blk in self.backbone.blocks:
+            blk.requires_grad_(True)
+        self.backbone.norm.requires_grad_(True)
+        self.backbone.eval()
+
+        self.decoder = CleanTrilinearDecoder(
+            widths=self.widths,
+            decoder_96_only=self.decoder_96_only,
+        )
+
+        self.heads = nn.ModuleDict()
+        head_ch = c1 if self.decoder_96_only else c0
+        self.heads["band"] = PixelShuffle3dBandHead(c1) if self.decoder_96_only else nn.Conv3d(c0, 1, 1)
+        self.heads["Q"] = ConvGNSiLUConv3d(
+            nn.Conv3d(head_ch, head_ch, 3, padding=1, bias=False),
+            nn.GroupNorm(8, head_ch),
+            nn.SiLU(),
+            nn.Conv3d(head_ch, 5, 1),
+            fp32_out=True,
+        )
+        self.heads["phi_24"] = nn.Conv3d(c3, 1, 1, bias=False)
+        self.heads["delta_phi_48"] = nn.Conv3d(c2, 1, 1, bias=False)
+        self.heads["delta_phi_96"] = nn.Conv3d(c1, 1, 1, bias=False)
+        nn.init.normal_(self.heads["phi_24"].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.heads["delta_phi_48"].weight)
+        nn.init.zeros_(self.heads["delta_phi_96"].weight)
+        if pooled_phasor_grid:
+            self.heads["phasor"] = PooledPhasorHead(
+                head_ch, grid=pooled_phasor_grid, max_turns=pooled_phasor_max_turns,
             )
-        return groups
+
+        self._channels_last_3d = False
+        self._compiled_forward = None
 
     def train(self, mode: bool = True):
         super().train(mode)
-        if self.freeze_encoder:
-            self.winding.eval()
-        else:
-            self.winding.atlas.backbone.eval()
+        # Always keep DINOvol backbone in eval() (disables drop_path=0.3 and RoPE jitter;
+        # down_projection uses stateless LayerNormNd with zero BatchNorm).
+        self.backbone.eval()
         return self
 
-    def encode_cube(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Run AtlasWindingModel once on ct (B, D, H, W) and return multi-scale winding & decoder outputs."""
-        if (
-            self._compiled_encode is not None
-            and (not self.freeze_encoder)
-            and torch.is_grad_enabled()
-        ):
-            return self._compiled_encode(ct)
-        return self._encode_cube_impl(ct)
+    def enable_channels_last_3d(self) -> None:
+        """Convert 3D decoder and head Conv3d weights to channels_last_3d (zero numeric change)."""
+        convert_conv3d_to_channels_last_3d(self.decoder)
+        convert_conv3d_to_channels_last_3d(self.heads)
+        self._channels_last_3d = True
 
-    def _encode_cube_impl(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
-        w_out = self.winding.forward_with_features(ct, allow_grad=(not self.freeze_encoder))
-        tokens = w_out["tokens"]
-        feat = w_out["feat"]
-        band_logits = w_out["band"]
-        normal_xyz = w_out["normal"]
-        embedding = w_out["embedding"]
-        phase = w_out["phase"]
-
-        band_p = band_logits.sigmoid()
-        normal_zyx = normal_xyz[:, [2, 1, 0]]
-        band_half = F.avg_pool3d(band_p, 2)
-        normal_half = F.normalize(F.avg_pool3d(normal_zyx, 2), dim=1, eps=1e-6)
-        if w_out["emb_half"] is not None:
-            emb_half = w_out["emb_half"]
-            phase_half = w_out["phase_half"]
-        else:
-            emb_half = F.normalize(F.avg_pool3d(embedding, 2), dim=1, eps=1e-6)
-            phase_half = F.avg_pool3d(phase, 2)
-
-        return {
-            "tok_proj": self.tok_proj(tokens),
-            "feat": feat,
-            "band": band_logits,
-            "band_p": band_p,
-            "normal": normal_xyz,
-            "normal_zyx": normal_zyx,
-            "embedding": embedding,
-            "phase": phase,
-            "band_64": band_half,
-            "normal_64": normal_half,
-            "emb_64": emb_half,
-            "phase_64": phase_half,
-        }
-
-    def _build_winding_affinity_tok(
+    def parameter_groups(
         self,
-        enc: dict[str, torch.Tensor],
-        cube_idx: torch.Tensor,
-        anchor_zyx: torch.Tensor,
-        frame_zyx: torch.Tensor,
-        phi_m: torch.Tensor,
-        emb_m: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute (M, 12, D/8, H/8, W/8) winding-specific affinity & local-frame geometry."""
-        m = cube_idx.shape[0]
-        device = cube_idx.device
-        det = self.detach_physical_heads_for_surface
-        band_h = enc["band_64"].detach() if det else enc["band_64"]
-        normal_h = enc["normal_64"].detach() if det else enc["normal_64"]
-        emb_h = enc["emb_64"].detach() if det else enc["emb_64"]
-        phase_h = enc["phase_64"].detach() if det else enc["phase_64"]
-        gd, gh, gw = band_h.shape[2] // 4, band_h.shape[3] // 4, band_h.shape[4] // 4
-        side_half = max(0.5 * float(enc["band_p"].shape[2]), 1.0)
-
-        cz = torch.arange(gd, device=device, dtype=torch.float32) * 8.0 + 4.0
-        cy = torch.arange(gh, device=device, dtype=torch.float32) * 8.0 + 4.0
-        cx = torch.arange(gw, device=device, dtype=torch.float32) * 8.0 + 4.0
-        zz, yy, xx = torch.meshgrid(cz, cy, cx, indexing="ij")
-        c_tok = torch.stack((zz, yy, xx), dim=-1)
-
-        work_dtype = torch.bfloat16 if (device.type == "cuda" and torch.is_autocast_enabled()) else torch.float32
-        chunk = 16
-        chunks: list[torch.Tensor] = []
-        for s0 in range(0, m, chunk):
-            s1 = min(m, s0 + chunk)
-            ci = cube_idx[s0:s1]
-            em = emb_m[s0:s1].to(dtype=work_dtype)
-            anc = anchor_zyx[s0:s1]
-            fr = frame_zyx[s0:s1]
-
-            bh = band_h[ci].to(dtype=work_dtype)
-            eh = emb_h[ci].to(dtype=work_dtype)
-            nh = normal_h[ci].to(dtype=work_dtype)
-
-            cos_h = torch.einsum("kczyx,kc->kzyx", eh, em).unsqueeze(1)
-            # Subtract phase in fp32 before casting to bf16 to avoid ULP cancellation when |phase| is large
-            dphi_h = (
-                phase_h[ci].float() - phi_m[s0:s1].float()[:, None, None, None, None]
-            ).clamp(-4.0, 4.0).to(dtype=work_dtype)
-            w_self = bh * torch.sigmoid((cos_h - 0.5) * 8.0) * torch.exp(-0.5 * (dphi_h / 0.35).square())
-            w_adj = bh * torch.exp(-0.5 * ((dphi_h.abs() - 1.0) / 0.35).square())
-
-            f_self_max = F.max_pool3d(w_self, 4)
-            f_self_avg = F.avg_pool3d(w_self, 4)
-            f_adj_max = F.max_pool3d(w_adj, 4)
-            f_cos_max = F.max_pool3d(cos_h, 4)
-            f_dphi_avg = F.avg_pool3d(dphi_h, 4) / 4.0
-            f_band_max = F.max_pool3d(bh, 4)
-
-            n_t = F.avg_pool3d(nh, 4).float()
-            n_loc = torch.einsum("kij,kjzyx->kizyx", fr, n_t).to(dtype=work_dtype)
-            rel = (c_tok[None] - anc[:, None, None, None, :]) / side_half
-            rel_loc = torch.einsum("kij,kzyxj->kizyx", fr, rel).to(dtype=work_dtype)
-
-            chunks.append(
-                torch.cat(
-                    (f_self_max, f_self_avg, f_adj_max, f_cos_max, f_dphi_avg, f_band_max, n_loc, rel_loc),
-                    dim=1,
-                )
-            )
-        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
-
-    def _sample_normal_profile(
-        self,
-        enc: dict[str, torch.Tensor],
-        cube_idx: torch.Tensor,
-        pts_fine: torch.Tensor,
-        n_loc: torch.Tensor,
-        phi_m: torch.Tensor,
-        emb_m: torch.Tensor,
-        offs: tuple[float, ...],
-    ) -> torch.Tensor:
-        """Sample full-res winding features along a 5-point normal profile + center feat -> (M, 52, G, G)."""
-        m, g, _, _ = pts_fine.shape
-        n_pts = g * g
-        pts_flat = pts_fine.reshape(m, n_pts, 3)
-        n_flat = n_loc.reshape(m, n_pts, 3)
-
-        all_pts = torch.cat([pts_flat + o * n_flat for o in offs], dim=1)
-        d_vol, h_vol, w_vol = enc["band_p"].shape[2:]
-        c_shape = (d_vol, h_vol, w_vol)
-        in_all = (
-            (all_pts[..., 0] >= 0.0) & (all_pts[..., 0] <= d_vol - 1.0)
-            & (all_pts[..., 1] >= 0.0) & (all_pts[..., 1] <= h_vol - 1.0)
-            & (all_pts[..., 2] >= 0.0) & (all_pts[..., 2] <= w_vol - 1.0)
-        ).unsqueeze(-1)
-
-        det = self.detach_physical_heads_for_surface
-        bp_vol = enc["band_p"].detach() if det else enc["band_p"]
-        ph_vol = enc["phase"].detach() if det else enc["phase"]
-        em_vol = enc["embedding"].detach() if det else enc["embedding"]
-        nm_vol = enc["normal_zyx"].detach() if det else enc["normal_zyx"]
-
-        b_s = _sample_grouped_3d(bp_vol, cube_idx, all_pts, padding_mode="zeros")
-        p_s = _sample_grouped_3d(ph_vol, cube_idx, all_pts, padding_mode="border")
-        e_s = _sample_grouped_3d(em_vol, cube_idx, all_pts, padding_mode="zeros", coord_shape=c_shape)
-        n_s = _sample_grouped_3d(nm_vol, cube_idx, all_pts, padding_mode="zeros")
-
-        cos_raw = (F.normalize(e_s, dim=-1, eps=1e-6) * emb_m[:, None, :]).sum(dim=-1, keepdim=True)
-        cos_s = torch.where(in_all, cos_raw, torch.zeros_like(cos_raw))
-        dphi_raw = (p_s - phi_m[:, None, None]).clamp(-3.0, 3.0) / 3.0
-        dphi_s = torch.where(in_all, dphi_raw, torch.ones_like(dphi_raw))
-        n_rep = n_flat.repeat(1, len(offs), 1)
-        ncos_raw = (F.normalize(n_s, dim=-1, eps=1e-6) * n_rep).sum(dim=-1, keepdim=True).abs()
-        ncos_s = torch.where(in_all, ncos_raw, torch.zeros_like(ncos_raw))
-
-        prof = torch.cat((b_s, cos_s, dphi_s, ncos_s), dim=-1)
-        prof = prof.reshape(m, len(offs), g, g, 4).permute(0, 1, 4, 2, 3).reshape(m, len(offs) * 4, g, g)
-
-        f0 = _sample_grouped_3d(enc["feat"], cube_idx, pts_flat, padding_mode="zeros")
-        f0 = f0.reshape(m, g, g, 32).permute(0, 3, 1, 2)
-        return torch.cat((prof, f0), dim=1)
-
-    def decode_windings(
-        self,
-        enc: dict[str, torch.Tensor],
-        cube_idx: torch.Tensor,
-        anchor_zyx: torch.Tensor,
-        frame_zyx: torch.Tensor,
-        phi_m: torch.Tensor | None = None,
-        emb_m: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Decode M target windings into full (coarse + fine) 3D surface grids & validity masks."""
-        m = cube_idx.shape[0]
-        device = cube_idx.device
-        c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
-        if phi_m is None:
-            ph_src = enc["phase"].detach() if self.detach_physical_heads_for_surface else enc["phase"]
-            phi_m = _sample_grouped_3d(ph_src, cube_idx, anchor_zyx[:, None, :])[:, 0, 0]
-        if emb_m is None:
-            em_src = enc["embedding"].detach() if self.detach_physical_heads_for_surface else enc["embedding"]
-            emb_m = F.normalize(
-                _sample_grouped_3d(em_src, cube_idx, anchor_zyx[:, None, :], coord_shape=c_shape)[:, 0, :],
-                dim=-1,
-                eps=1e-6,
-            )
-
-        aff_tok = self._build_winding_affinity_tok(enc, cube_idx, anchor_zyx, frame_zyx, phi_m, emb_m)
-        aff_f = self.aff_proj(aff_tok)
-        # Factor the 1x1x1 scene_fuse conv so tok_proj is projected once per cube instead of
-        # duplicating (M, dim-64, D/8, H/8, W/8) and concatenating across all M sheets.
-        fuse_w = self.scene_fuse[0].weight
-        c_tok_ch = enc["tok_proj"].shape[1]
-        tok_fused = F.conv3d(enc["tok_proj"], fuse_w[:, :c_tok_ch], None)
-        aff_fused = F.conv3d(aff_f, fuse_w[:, c_tok_ch:], self.scene_fuse[0].bias)
-        scene = self.scene_fuse[2](self.scene_fuse[1](tok_fused[cube_idx] + aff_fused))
-        if self.use_pooled_kv_deformable and min(scene.shape[2:]) >= 4:
-            kv = F.avg_pool3d(scene, 2).flatten(2).transpose(1, 2)
-        else:
-            kv = scene.flatten(2).transpose(1, 2)
-
-        gc = self.coarse_grid
-        gf = self.fine_grid
-        p_init_c = make_plane_grid_torch(anchor_zyx, frame_zyx, gc, self.coarse_spacing)
-        tu, tv, nn_m = frame_zyx[:, 0], frame_zyx[:, 1], frame_zyx[:, 2]
-
-        def _coarse_pts_from_norm_q(q_n: torch.Tensor) -> torch.Tensor:
-            raw_in = self.coarse_delta(q_n)
-            cs = self.coarse_span_scale
-            if cs != 1.0:
-                raw_d = (self.span_half * cs) * torch.tanh(raw_in / cs).reshape(m, gc, gc, 3)
-            else:
-                raw_d = self.span_half * torch.tanh(raw_in).reshape(m, gc, gc, 3)
-            return (
-                p_init_c
-                + raw_d[..., 0:1] * tu[:, None, None, :]
-                + raw_d[..., 1:2] * tv[:, None, None, :]
-                + raw_d[..., 2:3] * nn_m[:, None, None, :]
-            )
-
-        q = (self.uv_query + self.pos_2d_buf.to(dtype=self.uv_query.dtype)).expand(m, -1, -1)
-        pts_17_aux: list[torch.Tensor] = []
-        aux_tap = self.tap_layers[len(self.tap_layers) // 2] if self.tap_layers else -1
-        if self.deform_blocks is None and self.cross_sheet_blocks is None:
-            if self._compiled_cross_attn is not None and torch.is_grad_enabled():
-                q_out = self._compiled_cross_attn(q, kv)
-            else:
-                q_out = self._cross_attn_stack(q, kv)
-        else:
-            use_q_ckpt = self.grad_checkpointing and torch.is_grad_enabled() and kv.shape[1] > 4096
-            for b_idx, blk in enumerate(self.blocks):
-                q = checkpoint(blk, q, kv, use_reentrant=False) if use_q_ckpt else blk(q, kv)
-                key = str(b_idx)
-                need_def = self.deform_blocks is not None and key in self.deform_blocks
-                need_cs = self.cross_sheet_blocks is not None and key in self.cross_sheet_blocks
-                if need_def or need_cs:
-                    if b_idx == aux_tap:
-                        pts_mid = _coarse_pts_from_norm_q(self.coarse_norm(q))
-                        pts_17_aux.append(pts_mid)
-                    else:
-                        with torch.no_grad():
-                            pts_mid = _coarse_pts_from_norm_q(self.coarse_norm(q))
-                    pts_mid_det = pts_mid.detach()
-                    if need_def:
-                        n_mid = grid_normals_torch(pts_mid_det, nn_m)
-                        q = self.deform_blocks[key](q, scene, pts_mid_det, n_mid, c_shape)
-                    if need_cs:
-                        q = self.cross_sheet_blocks[key](q, pts_mid_det, phi_m, cube_idx, c_shape)
-            q_out = self.coarse_norm(q)
-
-        valid_c = self.coarse_valid(q_out).reshape(m, gc, gc)
-        pts_c = _coarse_pts_from_norm_q(q_out)
-
-        pts_f = F.interpolate(
-            pts_c.permute(0, 3, 1, 2), size=(gf, gf), mode="bilinear", align_corners=True
-        ).permute(0, 2, 3, 1)
-        q_2d = q_out.transpose(1, 2).reshape(m, self.dim, gc, gc)
-        q_fine = F.interpolate(self.q_to_fine(q_2d), size=(gf, gf), mode="bilinear", align_corners=True)
-        p_init_f = make_plane_grid_torch(anchor_zyx, frame_zyx, gf, self.spacing)
-        uv_f = self.uv_fine.expand(m, -1, -1, -1)
-
-        pts_steps = []
-        valid_steps = []
-        for r_idx in range(self.num_refine):
-            if self.use_local_refine_frame:
-                tu_loc, tv_loc, n_loc = local_grid_frame_torch(pts_f.detach(), frame_zyx)
-            else:
-                n_loc = grid_normals_torch(pts_f.detach(), nn_m)
-                tu_loc = tv_loc = None
-            prof = self._sample_normal_profile(
-                enc, cube_idx, pts_f.detach(), n_loc, phi_m, emb_m, self.refine_radii[r_idx]
-            )
-            disp_loc = torch.einsum("mij,muvj->miuv", frame_zyx, (pts_f.detach() - p_init_f) / self.span_half)
-            if self.use_local_normal_input:
-                n_loc_frame = torch.einsum("mij,muvj->miuv", frame_zyx, n_loc)
-                inp = torch.cat((q_fine, prof, uv_f, disp_loc, n_loc_frame), dim=1)
-            else:
-                inp = torch.cat((q_fine, prof, uv_f, disp_loc), dim=1)
-            h_f = self.refiners[r_idx](inp)
-            dd = self.refine_caps[r_idx] * torch.tanh(self.refine_delta[r_idx](h_f)).permute(0, 2, 3, 1)
-            if self.use_local_refine_frame and tu_loc is not None and tv_loc is not None:
-                pts_f = (
-                    pts_f
-                    + dd[..., 0:1] * tu_loc
-                    + dd[..., 1:2] * tv_loc
-                    + dd[..., 2:3] * n_loc
-                )
-            else:
-                pts_f = (
-                    pts_f
-                    + dd[..., 0:1] * tu[:, None, None, :]
-                    + dd[..., 1:2] * tv[:, None, None, :]
-                    + dd[..., 2:3] * nn_m[:, None, None, :]
-                )
-            valid_f = self.refine_valid[r_idx](h_f)[:, 0]
-            pts_steps.append(pts_f)
-            valid_steps.append(valid_f)
-
-        out = {
-            "pts_17": pts_c,
-            "valid_17": valid_c,
-            "pts_33_mid": pts_steps[0],
-            "valid_33_mid": valid_steps[0],
-            "pts_33": pts_steps[-1],
-            "valid_33": valid_steps[-1],
-            "pts_refine_steps": pts_steps,
-            "valid_refine_steps": valid_steps,
-            "phi_m": phi_m,
-            "emb_m": emb_m,
-        }
-        if pts_17_aux:
-            out["pts_17_aux"] = pts_17_aux
-        return out
-
-    def _decode_winding_list(
-        self, enc: dict[str, torch.Tensor], windings: list[dict[str, torch.Tensor]], device: torch.device
-    ) -> dict[str, torch.Tensor]:
-        m = len(windings)
-        cube_idx = torch.zeros(m, dtype=torch.long, device=device)
-        anchor_zyx = torch.stack([w["anchor_zyx"] for w in windings], dim=0)
-        frame_zyx = torch.stack([w["frame_zyx"] for w in windings], dim=0)
-        phi_m = torch.stack([w["phi_m"] for w in windings], dim=0)
-        emb_m = torch.stack([w["emb_m"] for w in windings], dim=0)
-        return self.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx, phi_m, emb_m)
-
-    @torch.no_grad()
-    def infer_cube_all_windings(
-        self,
-        ct_single: torch.Tensor,
         *,
-        band_thresh: float | None = None,
-        border: int | None = None,
-        min_vox: int | None = None,
-        max_windings: int | None = None,
-        max_candidates: int | None = None,
-        residual_pass: bool = False,
-        max_residual: int = 16,
-        residual_dilate_vx: float = 2.2,
-        residual_trim_vx: float = 1.6,
-        residual_min_vox: int = 60,
-        residual_min_new_verts: int = 24,
-    ) -> dict[str, object]:
-        """Single-cube unprompted inference: discover ALL windings in a cube and decode all surfaces.
+        down_projection_lr: float = 3.0e-5,
+        backbone_lr: float = 2.0e-5,
+        decoder_lr: float = 2.0e-4,
+        head_lr: float = 3.0e-4,
+        localizer_lr: float = 3.0e-4,
+    ) -> list[dict]:
+        """Group trainable parameters by learning rate and clipping domain."""
+        dp_params = [p for p in self.backbone.down_projection.parameters() if p.requires_grad]
+        bb_params = [
+            p for blk in self.backbone.blocks for p in blk.parameters() if p.requires_grad
+        ] + [p for p in self.backbone.norm.parameters() if p.requires_grad]
+        dec_params = [p for p in self.decoder.parameters() if p.requires_grad]
+        head_params = [p for p in self.heads.parameters() if p.requires_grad]
 
-        When `residual_pass=True`, performs a second discovery pass over band voxels left uncovered
-        by Pass 1 (e.g. diagonal corners outside a 192x192 plane span, strongly curved >60 deg folds,
-        or small corner wraps), trims residual vertices within `residual_trim_vx` of already-decoded
-        surfaces to keep inter-sheet overlap near zero, and appends patches adding >= `residual_min_new_verts`.
-        """
-        ct_b = ct_single[None] if ct_single.ndim == 3 else ct_single
-        enc = self.encode_cube(ct_b)
-        band_3d = enc["band_p"][0, 0]
-        norm_3d = enc["normal_zyx"][0]
-        emb_raw = enc["embedding"]
-        d, h, w = band_3d.shape
-        if emb_raw.shape[2:] != (d, h, w):
-            emb_3d = F.normalize(
-                F.interpolate(emb_raw[0:1].float(), size=(d, h, w), mode="trilinear", align_corners=False),
-                dim=1,
-                eps=1e-6,
-            )[0]
-        else:
-            emb_3d = emb_raw[0]
-        phase_3d = enc["phase"][0, 0]
-        device = ct_b.device
-
-        windings = discover_windings_in_cube(
-            band_3d,
-            norm_3d,
-            emb_3d,
-            phase_3d,
-            band_thresh=band_thresh,
-            border=border,
-            min_vox=min_vox,
-            max_windings=max_windings,
-            max_candidates=max_candidates,
+        # Sanity invariant: exact disjoint partition of all trainable params
+        grouped_ids = {id(p) for p in (dp_params + bb_params + dec_params + head_params)}
+        all_req_ids = {id(p) for p in self.parameters() if p.requires_grad}
+        assert grouped_ids == all_req_ids, (
+            f"Parameter group mismatch: missing={len(all_req_ids - grouped_ids)}, "
+            f"extra={len(grouped_ids - all_req_ids)}"
         )
-        if not windings:
-            return {"enc": enc, "windings": [], "pred": None}
-        for w_item in windings:
-            w_item["is_residual"] = False
-        pred = self._decode_winding_list(enc, windings, device)
 
-        if residual_pass and max_residual > 0:
-            val_p1 = pred["valid_33"].float().sigmoid() > 0.5
-            cov_seed = rasterize_surfaces_occupancy(
-                pred["pts_33"], val_p1, (d, h, w), upsample_factor=4, dilate_radius=residual_dilate_vx
-            )
-            res_windings = discover_windings_in_cube(
-                band_3d,
-                norm_3d,
-                emb_3d,
-                phase_3d,
-                band_thresh=band_thresh,
-                border=border,
-                min_vox=residual_min_vox,
-                max_windings=max_residual,
-                max_candidates=max_candidates,
-                exclude_mask=cov_seed,
-            )
-            if res_windings:
-                pred_r = self._decode_winding_list(enc, res_windings, device)
-                cov_trim = rasterize_surfaces_occupancy(
-                    pred["pts_33"], val_p1, (d, h, w), upsample_factor=4, dilate_radius=residual_trim_vx
-                )
-                pts_r = pred_r["pts_33"].float()
-                val_r_logits = pred_r["valid_33"].clone()
-                val_r_bool = val_r_logits.float().sigmoid() > 0.5
+        groups = [
+            {"name": "down_projection", "params": dp_params, "lr": float(down_projection_lr)},
+            {"name": "backbone", "params": bb_params, "lr": float(backbone_lr)},
+            {"name": "decoder", "params": dec_params, "lr": float(decoder_lr)},
+            {"name": "heads", "params": head_params, "lr": float(head_lr)},
+        ]
+        if self.pooled_phasor_grid:
+            refinement = [p for p in self.heads["phasor"].parameters() if p.requires_grad]
+            refinement_ids = {id(p) for p in refinement}
+            groups[-1]["params"] = [p for p in head_params if id(p) not in refinement_ids]
+            groups.append({"name": "refinement", "params": refinement, "lr": float(localizer_lr)})
+        return [g for g in groups if g["params"]]
 
-                keep_idx: list[int] = []
-                # Process larger residual patches first
-                order = sorted(range(len(res_windings)), key=lambda i: int(val_r_bool[i].sum().item()), reverse=True)
-                for ri in order:
-                    vr = val_r_bool[ri]
-                    if int(vr.sum().item()) < residual_min_new_verts:
-                        continue
-                    pr = pts_r[ri]
-                    iz = pr[..., 0].round().long()
-                    iy = pr[..., 1].round().long()
-                    ix = pr[..., 2].round().long()
-                    in_b = (iz >= 0) & (iz < d) & (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
-                    hit = torch.zeros_like(vr)
-                    if bool(in_b.any()):
-                        hit[in_b] = cov_trim[iz[in_b], iy[in_b], ix[in_b]]
-                    new_mask = vr & (~hit)
-                    if int(new_mask.sum().item()) < residual_min_new_verts:
-                        continue
-                    # Trim overlapping vertices cleanly so residual meshes never double-layer Pass 1
-                    val_r_logits[ri] = torch.where(hit, torch.full_like(val_r_logits[ri], -10.0), val_r_logits[ri])
-                    cov_trim = cov_trim | rasterize_surfaces_occupancy(
-                        pts_r[ri : ri + 1], new_mask[None], (d, h, w), upsample_factor=4, dilate_radius=residual_trim_vx
-                    )
-                    keep_idx.append(ri)
+    def forward(self, ct: torch.Tensor, *, phase_only: bool = False) -> dict[str, torch.Tensor]:
+        """Forward pass on `ct: (B, Z, Y, X)` or `(B, 1, Z, Y, X)` (sides divisible by 8).
 
-                if keep_idx:
-                    pred_r["valid_33"] = val_r_logits
-                    if "valid_refine_steps" in pred_r and pred_r["valid_refine_steps"]:
-                        pred_r["valid_refine_steps"][-1] = val_r_logits
-                    sel_t = torch.tensor(keep_idx, dtype=torch.long, device=device)
-                    for ri in keep_idx:
-                        res_windings[ri]["is_residual"] = True
-                        windings.append(res_windings[ri])
-                    merged: dict[str, object] = {}
-                    for k, v in pred.items():
-                        if isinstance(v, list):
-                            merged[k] = [torch.cat((a, b[sel_t]), dim=0) for a, b in zip(v, pred_r[k])]
-                        elif torch.is_tensor(v):
-                            merged[k] = torch.cat((v, pred_r[k][sel_t]), dim=0)
-                        else:
-                            merged[k] = v
-                    pred = merged
-
-        return {"enc": enc, "windings": windings, "pred": pred}
-
-    @torch.no_grad()
-    def infer_volume_tiled(
-        self,
-        ct_vol: torch.Tensor,
-        *,
-        tile_side: int | None = None,
-        stride: int | None = None,
-        cube_border_vx: float = 8.0,
-        min_valid_verts: int = 24,
-        residual_pass: bool = True,
-        **infer_kwargs,
-    ) -> dict[str, object]:
-        """Run overlapping-cube tiled inference across a (D, H, W) CT subvolume.
-
-        Eliminates single-cube boundary dropoff and diagonal truncation by tiling with overlap
-        (default 50% stride) and trimming vertices within `cube_border_vx` of interior tile faces.
-        Returns global-coordinate surface patches plus tile metadata.
+        With phase_only=True, return just phi_96 (skips 192³ decoder stage and heads).
         """
-        if ct_vol.ndim != 3:
-            raise ValueError(f"Expected 3D (D, H, W) CT volume, got shape {tuple(ct_vol.shape)}")
-        d_tot, h_tot, w_tot = (int(v) for v in ct_vol.shape)
-        ts = int(tile_side if tile_side is not None else (192 if self.fine_grid > 33 else 128))
-        st = int(stride if stride is not None else ts // 2)
-        if min(d_tot, h_tot, w_tot) < ts:
-            raise ValueError(f"Volume shape {(d_tot, h_tot, w_tot)} smaller than tile_side={ts}")
+        x = standardise(ct)
+        b, _, d, h, w = x.shape
+        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
+        if self.pooled_phasor_grid and (
+            d != h or h != w or d < 2 * self.pooled_phasor_grid or d % self.pooled_phasor_grid
+        ):
+            raise ValueError(
+                f"pooled_phasor_grid={self.pooled_phasor_grid} needs a cubic input of side >= "
+                f"{2 * self.pooled_phasor_grid} divisible by {self.pooled_phasor_grid}"
+            )
 
-        def _tile_starts(length: int) -> list[int]:
-            if length <= ts:
-                return [0]
-            starts = list(range(0, length - ts + 1, st))
-            if starts[-1] != length - ts:
-                starts.append(length - ts)
-            return starts
+        features = self.backbone.forward_features(x)
+        tokens = (
+            features["x_norm_patchtokens"]
+            .transpose(1, 2)
+            .reshape(b, 480, d // 8, h // 8, w // 8)
+        )
+        skips = features["embed_skips"][:3]
+        x_dec = x
+        if self._channels_last_3d and x.is_cuda:
+            tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
+            skip0_unused = phase_only
+            skips = [
+                s if skip0_unused and i == 0 else s.contiguous(memory_format=torch.channels_last_3d)
+                for i, s in enumerate(skips)
+            ]
+            x_dec = x.contiguous(memory_format=torch.channels_last_3d)
 
-        zs = _tile_starts(d_tot)
-        ys = _tile_starts(h_tot)
-        xs = _tile_starts(w_tot)
+        y_24, y_48, y_96, feat = self.decoder(
+            x_dec, tokens, skips, use_ckpt=use_ckpt, phase_only=phase_only
+        )
 
-        device = next(self.parameters()).device
-        patches: list[dict[str, object]] = []
-        n_tiles = 0
-        for z0 in zs:
-            for y0 in ys:
-                for x0 in xs:
-                    n_tiles += 1
-                    tile = ct_vol[z0 : z0 + ts, y0 : y0 + ts, x0 : x0 + ts].to(device=device, non_blocking=True)
-                    inf = self.infer_cube_all_windings(tile, residual_pass=residual_pass, **infer_kwargs)
-                    pred = inf["pred"]
-                    if pred is None:
-                        continue
-                    pts = pred["pts_33"].float()
-                    val = pred["valid_33"].float().sigmoid() > 0.5
-                    # Trim only faces that are interior to the full volume (keep outer volume faces)
-                    z_lo = cube_border_vx if z0 > 0 else 0.0
-                    z_hi = (ts - 1.0 - cube_border_vx) if (z0 + ts) < d_tot else (ts - 1.0)
-                    y_lo = cube_border_vx if y0 > 0 else 0.0
-                    y_hi = (ts - 1.0 - cube_border_vx) if (y0 + ts) < h_tot else (ts - 1.0)
-                    x_lo = cube_border_vx if x0 > 0 else 0.0
-                    x_hi = (ts - 1.0 - cube_border_vx) if (x0 + ts) < w_tot else (ts - 1.0)
-                    in_keep = (
-                        (pts[..., 0] >= z_lo) & (pts[..., 0] <= z_hi)
-                        & (pts[..., 1] >= y_lo) & (pts[..., 1] <= y_hi)
-                        & (pts[..., 2] >= x_lo) & (pts[..., 2] <= x_hi)
-                    )
-                    val_kept = val & in_keep
-                    offset = torch.tensor([z0, y0, x0], dtype=torch.float32, device=device)
-                    for wi, w_meta in enumerate(inf["windings"]):
-                        if int(val_kept[wi].sum().item()) < min_valid_verts:
-                            continue
-                        patches.append({
-                            "pts_zyx": (pts[wi] + offset[None, None, :]).cpu(),
-                            "valid": val_kept[wi].cpu(),
-                            "phi_m": float(pred["phi_m"][wi].item()),
-                            "emb_m": pred["emb_m"][wi].detach().float().cpu(),
-                            "tile_origin_zyx": (z0, y0, x0),
-                            "is_residual": bool(w_meta.get("is_residual", False)),
-                        })
-        return {"patches": patches, "n_tiles": n_tiles, "tile_side": ts, "stride": st}
+        head_feat = y_96 if self.decoder_96_only else feat
+        if not phase_only and head_feat is not None:
+            if self.decoder_96_only:
+                band = self.heads["band"](head_feat, skips[0], x_dec).float()
+            else:
+                band = self.heads["band"](head_feat).float()
+            Q_raw = self.heads["Q"](head_feat).float()
+            Q = trilinear_upsample_3d(Q_raw, (d, h, w)) if self.decoder_96_only else Q_raw
+
+        # Explicit FP32 coarse-to-fine residual phase pyramid (autocast disabled on heads & upsamples)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            phi_24 = self.heads["phi_24"](y_24.float())
+            phi_24_c = phi_24 - phi_24.mean(dim=(2, 3, 4), keepdim=True)
+
+            delta_phi_48 = self.heads["delta_phi_48"](y_48.float())
+            phi_48 = trilinear_upsample_3d(phi_24, (d // 4, h // 4, w // 4)) + delta_phi_48
+
+            delta_phi_96 = self.heads["delta_phi_96"](y_96.float())
+            phi_96_raw = trilinear_upsample_3d(phi_48, (d // 2, h // 2, w // 2)) + delta_phi_96
+            phi_96 = phi_96_raw - phi_96_raw.mean(dim=(2, 3, 4), keepdim=True)
+
+        if phase_only or head_feat is None:
+            return {"phi_96": phi_96}
+        out = {
+            "band": band,
+            "Q": Q,
+            "phi_24_c": phi_24_c,
+            "delta_phi_48": delta_phi_48,
+            "delta_phi_96": delta_phi_96,
+            "phi_96": phi_96,
+        }
+        if self.pooled_phasor_grid:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                bp = band.sigmoid().detach()
+                base_192, c_cube, _ = align_phase_circular_3d(
+                    trilinear_upsample_3d(phi_96.detach(), (d, h, w)), bp
+                )
+                base_192 = base_192.detach()
+                base_96 = (phi_96.detach() - c_cube.view(-1, 1, 1, 1, 1)).detach()
+            delta_96 = self.heads["phasor"](head_feat, x_dec, ct, base_192, base_96, bp)
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                delta_192 = trilinear_upsample_3d(delta_96, (d, h, w))
+                refined = base_192 + delta_192
+            out.update(
+                base_192=base_192,
+                base_96=base_96,
+                phasor_delta_96=delta_96,
+                phi_192=refined,
+                delta_phi_192=delta_192,
+            )
+        return out
