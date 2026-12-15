@@ -2155,6 +2155,9 @@ def run_volume_inference(
     keep_scratch: bool = False,
     overwrite: bool = False,
     resume_from_stage2: bool = False,
+    reuse_stage2_sync: bool = False,
+    sheet_graph_phase: bool = False,
+    afv_path: str | Path | None = None,
     log_every: int = 50,
 ) -> dict[str, Any]:
     """Run full-volume overlapping Atlas v14 inference end-to-end."""
@@ -2398,40 +2401,69 @@ def run_volume_inference(
     # --- Stage 2: Global Phase Sync ---
     umb = _load_umbilicus_yx(umbilicus_yx, umbilicus_json, int(volume_scale))
     branch_rad = math.radians(float(branch_cut_angle_deg))
-    sync = run_stage2_phase_sync(
-        specs,
-        phase_tile_dir,
-        side=side,
-        overlap=overlap,
-        umbilicus_yx=umb,
-        branch_cut_angle_rad=branch_rad,
-        sync_workers=max(1, int(merge_workers)),
-    )
-    (out_p / "phase_sync.json").write_text(json.dumps(sync, indent=2))
+    sync_path = out_p / "phase_sync.json"
+    if reuse_stage2_sync and sync_path.is_file():
+        sync = json.loads(sync_path.read_text())
+        print(
+            f"[Stage2 reuse] Loaded existing {sync_path} "
+            f"(tiles={len(sync.get('active_tile_ids', []))}, "
+            f"umbilicus_slabs={len(sync['umbilicus_curve']) if isinstance(sync.get('umbilicus_curve'), list) else 0})",
+            flush=True,
+        )
+    else:
+        sync = run_stage2_phase_sync(
+            specs,
+            phase_tile_dir,
+            side=side,
+            overlap=overlap,
+            umbilicus_yx=umb,
+            branch_cut_angle_rad=branch_rad,
+            sync_workers=max(1, int(merge_workers)),
+        )
+        sync_path.write_text(json.dumps(sync, indent=2))
 
-    # --- Stage 3: Stream-blend synced phase -> phase Zarr ---
-    s3_stats = run_stage3_blend_phase(
-        specs,
-        sync,
-        phase_tile_dir,
-        ph_spill_dir,
-        volume,
-        int(volume_scale),
-        phase_path,
-        vol_shape=vol_shape,
-        half_res=q_phase_half_res,
-        side=side,
-        overlap=overlap,
-        chunk_size=chunk_size,
-        phase_dtype=phase_dtype,
-        max_ram_chunks=max_ram_chunks,
-        umbilicus_yx=umb,
-        branch_cut_angle_rad=branch_rad,
-        cache_dir=cache_dir,
-        cache_writes=cache_writes,
-        reader_cache_mb=reader_cache_mb,
-        merge_workers=merge_workers,
-    )
+    # --- Stage 3: Phase Zarr reconstruction (3-side convex sheet-branch graph OR tile-offset blend) ---
+    if sheet_graph_phase and q_phase_half_res:
+        from .sheet_graph_sync import reconstruct_sheet_graph_phase_zarr
+
+        s3_stats = reconstruct_sheet_graph_phase_zarr(
+            specs,
+            sync,
+            phase_tile_dir,
+            q_path if q_path.exists() else None,
+            phase_path,
+            vol_shape=vol_shape,
+            side=side,
+            overlap=overlap,
+            chunk_size=chunk_size,
+            phase_dtype=phase_dtype,
+            umbilicus_yx=umb,
+            afv_path=afv_path,
+            workers=max(1, int(merge_workers)),
+        )
+    else:
+        s3_stats = run_stage3_blend_phase(
+            specs,
+            sync,
+            phase_tile_dir,
+            ph_spill_dir,
+            volume,
+            int(volume_scale),
+            phase_path,
+            vol_shape=vol_shape,
+            half_res=q_phase_half_res,
+            side=side,
+            overlap=overlap,
+            chunk_size=chunk_size,
+            phase_dtype=phase_dtype,
+            max_ram_chunks=max_ram_chunks,
+            umbilicus_yx=umb,
+            branch_cut_angle_rad=branch_rad,
+            cache_dir=cache_dir,
+            cache_writes=cache_writes,
+            reader_cache_mb=reader_cache_mb,
+            merge_workers=merge_workers,
+        )
 
     if not keep_scratch:
         shutil.rmtree(scratch_dir, ignore_errors=True)
@@ -2504,6 +2536,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--keep-scratch", action="store_true", help="Keep scratch phase_tiles after completion")
     p.add_argument("--overwrite", action="store_true", help="Overwrite existing fields.zarr group")
     p.add_argument("--resume-from-stage2", action="store_true", help="Skip Stage 1 and re-run phase sync + blending from existing scratch/phase_tiles")
+    p.add_argument("--reuse-stage2-sync", action="store_true", help="Reuse existing phase_sync.json signs and umbilicus curve instead of recomputing Stage 2")
+    p.add_argument("--sheet-graph-phase", action="store_true", help="Use pure-unblended 3-side convex sheet-branch graph sync for Stage 3 phase Zarr")
+    p.add_argument("--afv-path", default=None, help="Optional fibers.afv SQLite centerline database for sheet-graph phase synchronization")
     p.add_argument("--log-every", type=int, default=50, help="Log progress every N tiles per worker")
     return p.parse_args(argv)
 
@@ -2548,6 +2583,9 @@ def main(argv: list[str] | None = None) -> None:
         keep_scratch=args.keep_scratch,
         overwrite=args.overwrite,
         resume_from_stage2=args.resume_from_stage2,
+        reuse_stage2_sync=args.reuse_stage2_sync,
+        sheet_graph_phase=args.sheet_graph_phase,
+        afv_path=args.afv_path,
         log_every=args.log_every,
     )
 

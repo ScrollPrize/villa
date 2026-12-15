@@ -546,3 +546,65 @@ def test_estimate_umbilicus_curve_from_q_zarr_curving_scroll_vs_flat(tmp_path):
     zqf[:] = q_flat
     assert IV.estimate_umbilicus_curve_from_q_zarr(qf_path, b_path, q_half_res=False, n_samples=d, threads=1) is None
 
+
+def test_sheet_graph_sync_3side_monodromy_and_convex_solver():
+    """Verify 3-side branch extraction, overlap purity gating, and exact convex Min-Cut solve."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    # 1) Synthetic 3D spiral with known +1 monodromy around (uy=32, ux=32)
+    d, h, w = 16, 64, 64
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    dy, dx = yy - 32.0, xx - 32.0
+    r = np.hypot(dy, dx)
+    theta = np.mod(np.arctan2(dy, dx), 2.0 * np.pi)  # 0 at +x bot (side=2), 2pi at +x top (side=1)
+    # Inward-increasing spiral: u = -r/6 + theta/(2*pi) -> continuous across +x cut ONLY mod 1;
+    # wait: locally continuous across +x cut in a single tile means u_tile has NO cut jump,
+    # e.g. radial rings -r/6 + 0.0 -> same k on side=1 and side=2, cut edge enforces W(top)-W(bot)=+1.
+    u_tile = np.broadcast_to((-r / 6.0)[None, :, :], (d, h, w)).copy()
+    qa = np.ones((d, h, w), dtype=np.float32)
+    fg = np.broadcast_to(((r >= 9.0) & (r <= 27.0))[None, :, :], (d, h, w)).copy()
+    sd = np.zeros((d, h, w), dtype=np.uint8)
+    sd[:, :32, 32:] = 1
+    sd[:, 32:, 32:] = 2
+
+    nid, lnid, ledges = SGS.extract_tile_sheet_branches(u_tile, qa, fg, sd)
+    assert lnid == 9  # 3 full wraps (-2, -3, -4) x 3 sides (0, 1, 2)
+    types = {e[4] for e in ledges}
+    assert types == {0, 1, 2}, f"Expected side0(0), wrap-step(1), and cut(2) edges, got {types}"
+    # Every cut edge must enforce d=+1 and every side0 seam must enforce d=0
+    assert all(e[2] == 1 for e in ledges if e[4] == 2)
+    assert all(e[2] == 0 for e in ledges if e[4] == 0)
+
+    # 2) Overlap sheet matching rejects impure cross-wrap welds and matches identical sheets cleanly
+    edges_ov = SGS.match_tile_overlap_sheets(nid, u_tile, qa, 0, nid, u_tile + 3.0, qa, lnid, is_z_overlap=True)
+    assert len(edges_ov) == lnid
+    for u_e, v_e, ew, ci in edges_ov:
+        assert v_e - u_e == lnid
+        assert ew > 0.0 and ci >= 12
+
+    # 3) Convex solver recovers exact integer ladder + rejects a corrupted fiber star outlier
+    n_sh = 6
+    nm_u = np.arange(0, n_sh - 1, dtype=np.int32)
+    nm_v = np.arange(1, n_sh, dtype=np.int32)
+    nm_d = np.ones(n_sh - 1, dtype=np.int32)
+    nm_w = np.full(n_sh - 1, 120.0, dtype=np.float64)
+    # Corrupted fiber star tries to pull node 0 and node 4 to the same winding!
+    fib_u = np.array([n_sh, n_sh], dtype=np.int32)
+    fib_v = np.array([0, 4], dtype=np.int32)
+    fib_d = np.array([0, 0], dtype=np.int32)
+    fib_w = np.array([60.0, 60.0], dtype=np.float64)
+    fib_own = np.array([0, 0], dtype=np.int32)
+    empty_i = np.zeros(0, dtype=np.int32)
+    empty_f = np.zeros(0, dtype=np.float64)
+
+    W_n, fib_drop, stats = SGS.solve_convex_sheet_graph(
+        n_sh, empty_i, empty_i, empty_f, empty_i, empty_i, empty_i, empty_f,
+        empty_i, empty_i, empty_i, empty_f, nm_u, nm_v, nm_d, nm_w,
+        n_fib=1, fib_u=fib_u, fib_v=fib_v, fib_d=fib_d, fib_w=fib_w, fib_owner=fib_own,
+        verbose=False,
+    )
+    assert np.all(np.diff(W_n) == 1), f"Expected exact +1 ladder, got {W_n}"
+    assert bool(fib_drop[0]) is True
+    assert stats["intra_merge_pct"] == 0.0 and stats["intra_inv_count"] == 0
+
+
