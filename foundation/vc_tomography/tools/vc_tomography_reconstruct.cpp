@@ -35,8 +35,8 @@
 // reading; any B, the rows and columns beyond the last whole bin left out), the darks and flats binned the same way;
 // the slices are of the binned frames (pixels B times the stored ones). Not with --reduce. A geometry calibration the
 // run makes in its cache is measured on the binned frames too; one given (--set geometry=FILE) is used as it is.
-// A mosaic (--set geometry=FILE names a joint geometry calibration of tiles: scans at several places on the rotation
-// stage, each with its place): the whole mosaic is reconstructed as one slice by one filtered backprojection
+// A mosaic (--mosaic NAME calibrates NAME_T<ring>-<position> folders together, or --set geometry=FILE supplies
+// their joint geometry): the whole mosaic is reconstructed as one slice by one filtered backprojection
 // (vc_tomography::MosaicReconstruction, vc_tomography/mosaic.hpp). Slices are numbered in doable view heights
 // (--fractions, -n, --z or --heights); ranges write OME-Zarr by default (with --uint8 / --uint8_only zeroed outside
 // the tiles' discs so empty chunks are skipped) or TIFF with --format tiff; --roi crops; --keep_tiles keeps every
@@ -98,7 +98,7 @@ const Spec& option_spec() {
                                {"previews", 0, 'b'},       {"no_preview", 0, 'b'},     {"overwrite", 0, 'b'},       {"set", -2, 's'},
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
                                {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
-                               {"bin", 1, 'i'},
+                               {"bin", 1, 'i'},            {"mosaic", 1, 's'},
                                {"fetch_report", 1, 'f'},
                            },
                            {{"-n", "n_slices"}},
@@ -116,7 +116,8 @@ int usage() {
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
-                 "                           [--stream_dir DIR] [--fetch_report SECONDS]\n"
+                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--mosaic NAME]\n"
+                 "  --mosaic NAME  Calibrate and merge the NAME_T<ring>-<position> tile folders under PROJECTIONS.\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -522,12 +523,16 @@ struct Run {
     }
 };
 
-// The geometry calibration a run names (--set geometry=FILE), if it is of a mosaic's tiles (a scan of it sits elsewhere
-// on the rotation stage than the anchor): its text; else nothing.
-std::optional<std::string> mosaic_geometry(const std::vector<std::string>& sets) {
+// An empty string requests joint calibration. A supplied geometry file selects the mosaic path by its stage moves.
+std::optional<std::string> mosaic_geometry(const Args& a, const std::vector<std::string>& sets) {
     std::string path;
     for (const std::string& s : sets)
         if (s.rfind("geometry=", 0) == 0) path = s.substr(9);
+    if (a.get("mosaic")) {
+        if (a.text("mosaic").empty()) fail("--mosaic needs the common folder name before _T0-01");
+        if (!path.empty()) fail("choose either --mosaic NAME or --set geometry=FILE");
+        return std::string{};
+    }
     if (path.empty() || !fs::exists(path)) return std::nullopt;
     std::ifstream f(path);
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -571,8 +576,8 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
     const auto t0 = std::chrono::steady_clock::now();
     if (a.get("reference_volume") || a.get("bbox")) fail("a mosaic takes no --reference_volume or --bbox");
     const std::string format = a.text("format");
-    // the settings: the geometry is given here; the blend's and a reference's are the mosaic's own, the rest every tile's pipeline's
     MosaicOptions o = mosaic_settings(sets);
+    o.tile_family = a.text("mosaic");
     o.device = dev;
     o.cache_dir = cache;
     o.keep_tiles = a.flag("keep_tiles");
@@ -869,7 +874,7 @@ int run(int argc, char** argv) {
     std::vector<std::string> sets;
     for (const Json& s : a.get("set")->array) sets.push_back(s.string);
 
-    if (const std::optional<std::string> tiles = mosaic_geometry(sets)) return run_mosaic(a, sets, *tiles, outdir, dev, cache, range_mode, given.find("format") != nullptr);
+    if (const auto tiles = mosaic_geometry(a, sets)) return run_mosaic(a, sets, *tiles, outdir, dev, cache, range_mode, given.find("format") != nullptr);
 
     const auto t0 = std::chrono::steady_clock::now();
     Reconstruction::Options opt;

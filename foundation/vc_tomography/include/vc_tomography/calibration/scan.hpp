@@ -103,6 +103,9 @@ struct Scan {
 // file beside the master that gives what such a file does not hold (the pixel size at least).
 Scan open_scan(const std::string& path, bool monitor_epochs = true);
 
+// BM18 folders <family>_T<ring>-<position> in name order. Every matching tile must have a master.
+std::vector<std::string> mosaic_masters(const std::string& root, const std::string& family);
+
 // The tomo scans below `root` (the directories D holding D.h5 whose master starts a tomo sequence, and the NeXus
 // NXtomo masters <n>.nxs of a directory; the walk does not enter a scan's directory and goes `max_depth` levels
 // down), sorted by name. Masters that cannot be read

@@ -4,7 +4,7 @@
 // itself with nothing typed in, on one model solved as one Ceres problem.
 //
 // calibrate_geometry runs the step; its stages are declared below it and can be called on their own: the layout,
-// the rows' timing from a refill, the plan of comparisons, their measurement, and the solve.
+// row timing from a refill or registered views, the plan of comparisons, their measurement, and the solve.
 // What the step writes is read back for the reconstruction by vc_tomography/geometry.hpp.
 #include <algorithm>
 #include <array>
@@ -26,8 +26,8 @@ namespace vc_tomography::calibration::geometry_calibration {
 using Log = std::function<void(const std::string&)>;
 
 struct Options {
-    // seconds per stored row (signed) if known for this camera configuration; 0: not known, and done without;
-    // NaN: measured from a refill
+    // Signed seconds per stored row. Zero disables correction. NaN measures from a refill,
+    // then from full-turn or opposite views within a helix if there is no usable refill.
     double row_time = std::nan("");
     // The rows' timing counts the rows from the middle row to both ends (Acquisition::rows_from_middle): a camera
     // whose two halves are read at once. Not in any record: said here. With it, a row time that is not given (NaN)
@@ -35,9 +35,12 @@ struct Options {
     // (row_time_between_scans), and it is an error if the scans are all at one height.
     bool rows_from_middle = false;
     Device device = Device::CPU;
-    int order = 3;    // of the map's polynomial; 0: no map
-    // the map's four terms of a lens' radial distortion solved as one unknown (GeometryOptions::radial_map), the
-    // map then of the third order whatever `order` is: for scans compared along the frames' edges alone
+    // Omitted: observable decentering for a single helix, otherwise a third-order polynomial.
+    // An explicit order selects the polynomial even for a single helix. Zero disables the map.
+    std::optional<int> order;
+    int polynomial_order() const { return order.value_or(3); }
+    // Mosaics: fit just the four independent radial terms. Other scans: tie those terms
+    // to a single radial coefficient (GeometryOptions::radial_map) for edge-only overlaps.
     bool radial_map = false;
     int threads = 8;  // reading threads
     int patch = 128;  // the plan's blocks are cut into patches of patch x patch, each registered once
@@ -76,11 +79,11 @@ struct Options {
 // different places on the rotation stage; the reference tile first) are then placed against each other: the
 // places taken from the record's motors under the orientation of the motors' plane whose comparisons register
 // (places_from_motors), every pair of neighbours compared (neighbours, plan_tiles), and solve_tiles in place of the
-// one solve, with the map's four radial terms where Options::order is above 0 (Options::radial_map is not used). The
+// one solve, with the same polynomial map as a helical pair by default. The
 // calibration then holds "tiles": pairs, blocks, motors_orientation, orientation_scores, pitch_measured. The fitted
 // pitch in the parameters shifts each view to the depth of the common sample origin. Returns the calibration as
 // JSON text ("model": "joint"; vc_tomography/geometry.hpp reads a pair's); it is an error if the rows' timing is not
-// given and nothing measures it (a refill in a stretch on disk; with Options::rows_from_middle, scans at two heights).
+// given and nothing measures it (a refill, helical views or, with Options::rows_from_middle, scans at two heights).
 std::string calibrate_geometry(const std::vector<std::string>& scans, const Options& options = {});
 // The text written whole or not at all (a reconstruction may be reading the file).
 void save_text(const std::string& text, const std::string& path);
@@ -486,6 +489,13 @@ struct GeometryOptions {
     // along the axis at the end of the slab on disk; kept, the seam is 0.13). The tilts are about the sample's
     // origin at the start's about_height. The step solves so.
     bool tilts_after = false;
+    // Starts with a zero map and fits only combinations distinguishable from
+    // motion and the change of the design under registration. Ties horizontal decentering,
+    // choosing minimum integrated squared curvature for the discarded directions.
+    // Requires nominal scan axes and projection comparisons from one stage position.
+    // Omit start.map, map constraints, lens patches, radial_map and undetermined_map.
+    // In the optional tilt solve the first solve's subspace stays fixed.
+    bool observable_map = false;
 };
 struct GeometrySolution {
     Parameters parameters;
@@ -522,6 +532,11 @@ struct GeometrySolution {
         double correlation = 0;
     };
     std::vector<Correlated> correlated;
+    // For observable_map only, descending singular values after eliminating motion, the
+    // registration-induced change in the design (spectral norm) and the retained dimension.
+    std::vector<double> map_spectrum;
+    double map_perturbation = 0;
+    int map_rank = 0;
 };
 // The places that best explain the comparisons and the lens patches, from `start`. It is an error if the free
 // unknowns depend on each other (the message names a dependent set) or the solve is not usable.
@@ -560,16 +575,20 @@ MotorOrientation choose_motor_orientation(const Acquisition& acq, const Paramete
 // A mosaic's tiles placed against each other: the solve of each tile's own views (`own`) with the tiles'
 // comparisons with each other (`between`: plan_tiles, measured), from `places` (each tile's own parameters with
 // the places the comparisons were planned from). Three solves in turn:
-//   (1) everything on all the comparisons. radial_map: with the detector map's four terms of a radial displacement
-//       free (eu.i3j0, eu.i1j2, ev.i2j1, ev.i0j3; a general map is not told from the roll by a mosaic's
-//       comparisons), the map being an empty one of the third order; else the map `places` holds, as it is
+//   (1) everything on all the comparisons. Both joint solves fit the polynomial map (default cubic)
+//       with the same correlation check as a helical pair. Only Options::order and Options::radial_map
+//       apply here. Zero order holds the map in places fixed.
 //   (2) each tile's own parameters (axis column, its slope, axial scale, height once per turn) again from its own
 //       views alone, under (1)'s map, roll, stage and places: in (1) the tiles' comparisons outnumber a tile's own
 //       views and pull its axis column off where its own views put it
 //   (3) the shared terms and the places again from all, the tiles' own parameters held at (2)'s, with the scale
 //       of each tile's image across the beam free (ScanParameters::column_scale; the anchor's stays at nothing)
 // The solution is (3)'s, its residuals those of `own` followed by `between`. unknowns_first: how many unknowns (1) had.
-GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Comparison>& own, const std::vector<Comparison>& between, const Parameters& places, bool radial_map = true,
+GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Comparison>& own, const std::vector<Comparison>& between, const Parameters& places, const Options& options = {},
+                             std::size_t* unknowns_first = nullptr);
+// Explicit boolean callers retain their original choices: true fits the four radial terms independently,
+// false keeps the map in places fixed.
+GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Comparison>& own, const std::vector<Comparison>& between, const Parameters& places, bool radial_map,
                              std::size_t* unknowns_first = nullptr);
 
 // As JSON text: the parameters by name (roll, stage, scans, map).

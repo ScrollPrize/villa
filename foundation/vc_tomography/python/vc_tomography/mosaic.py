@@ -26,7 +26,8 @@ def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origi
     darks and flats by the ring current, a weight map from the flats with a taper at the detector's far edge and
     across the axis), and nothing knows yet that every ray passes through sample the tile does not see.
 
-    params: reconstruction parameters over the defaults here (fbp, the ramp filter alone).
+    params: reconstruction parameters over the defaults here (fbp, the ramp filter alone, sharpness weighting auto:
+    measured from the raw flats, off with a store's flats or reduced or binned frames).
     row_origin: moves the slices' numbering (rows); None numbers the slices from the record's height of this tile's middle
     frame on disk (the slice (rows - 1) / 2 is then about what the middle row saw there). Tiles that are to be
     compared slice by slice must be given one value (the result's "row_origin" of the first).
@@ -77,20 +78,21 @@ def measure_reference(projections, cal, reference, slices, out=None, slack=200, 
     return found
 
 
-def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0, projection_store=None, cache_dir=None, taper=200, levels=True, keep_tiles=False, log=print, rebin_angles="exposure", bin=1,
-                          reference=None):
+def canvas_reconstruction(projections, cal=None, device="cuda", params=None, reduce=0, projection_store=None, cache_dir=None, taper=0, levels=True, keep_tiles=False, log=print, rebin_angles="exposure", bin=1,
+                          reference=None, tile_family=None):
     """Reconstruct the whole mosaic with full-width filtered backprojection.
     Each tile's pipeline supplies measured rows in calibrated coordinates. The default uses all tiles
     for coarse structure and weights their fine detail by the exposure travel at each region's centre.
 
     cal: the joint geometry calibration of the mosaic's tiles (vc_tomography_calibration geometry on all of them:
     every scan's d and height against the anchor; a file with every place at nothing is refused), as text, a dict
-    or a path.
+    or a path. Omit cal and give tile_family and cache_dir to calibrate all <tile_family>_T<ring>-<position>
+    folders together and reuse their geometry.json on subsequent runs.
     projections: the folder of the tiles' scan folders (a master is taken from there when the calibration names it
     elsewhere). params: reconstruction parameters (filters, backprojector="fbp(...)", z_interp, ...). reduce,
     projection_store: frames at a half, a quarter or an eighth, from a projection store. bin: b > 1 reads every tile's
     frames in bins of b x b stored pixels, their mean (tile_reconstructor's bin). taper: stored columns at either
-    end of a tile's rows over which its weight falls to nothing. levels: one additive level per tile and slice from the
+    end of a tile's rows over which its weight falls to nothing (default 0, off). levels: one additive level per tile and slice from the
     rays two tiles share. keep_tiles: every tile's reconstructor kept between chunks (faster; each holds device memory).
 
     Each tile uses angle_interp="nearest" even if params specifies "views". Repeated turns contribute to
@@ -121,7 +123,9 @@ def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0
     import os
 
     from . import _core
-    if isinstance(cal, dict):
+    if cal is None:
+        text = ""
+    elif isinstance(cal, dict):
         text = json.dumps(cal, default=float)
     elif isinstance(cal, (str, os.PathLike)) and os.path.exists(cal):
         with open(cal) as f:
@@ -142,4 +146,4 @@ def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0
             reference["projections"] = str(reference["projections"])
     return _core.MosaicReconstruction(str(projections), text, device, json.dumps(params or {}, default=float), int(reduce), str(projection_store or ""), str(cache_dir or ""),
                                       int(taper), bool(levels), bool(keep_tiles), log, bool(rebin_angles),
-                                      rebin_angles if isinstance(rebin_angles, str) else "two_pass", int(bin), reference)
+                                      rebin_angles if isinstance(rebin_angles, str) else "two_pass", int(bin), reference, str(tile_family or ""))

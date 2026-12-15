@@ -1395,11 +1395,34 @@ def test_a_mosaics_tiles_are_placed_from_the_motors_in_three_solves():
     for a, b in zip(alone["scans"], got["scans"]):
         assert a["axis"] == pytest.approx(b["axis"], abs=1e-4)
     # with the map's radial terms free (a detector without distortion): they come back as nothing, the places the same
-    radial = G.solve_tiles(acq, own, between, start)
+    radial = G.solve_tiles(acq, own, between, start, radial_map=True)
     assert sorted(n for n in radial["free"] if n.startswith("map.")) == ["map.eu.i1j2", "map.eu.i3j0", "map.ev.i0j3", "map.ev.i2j1"]
     assert max(abs(v) for v in radial["map"]["eu"] + radial["map"]["ev"]) < 0.05
     for k, (s, d) in enumerate(zip(radial["scans"], places)):
         assert s["d"] == pytest.approx(list(d), abs=0.05), k
+
+
+def test_mosaic_default_fits_nonradial_distortion():
+    """A quadratic displacement and a mixed cubic term cannot be expressed by the four radial terms alone."""
+    rng = np.random.default_rng(151)
+    m = G.empty_map(ROWS, COLS, 3)
+    terms = list(zip(m["i"], m["j"]))
+    m["eu"][terms.index((2, 0))] = 0.48
+    m["ev"][terms.index((1, 2))] = -0.25
+    offsets = [(0, 0), (335, 0), (167, 290), (-335, 0)]
+    scans = [Scan([("helix", 4 * PER_TURN)], index=i, axis=385 + i * 0.2, d=d, moved=i > 0, map=m, roll=0.0004, height=i * 0.5)
+             for i, d in enumerate(offsets)]
+    acq = _acquisition(*scans)
+    own = [c for s in scans for c in _helix_comparisons(rng, s, 0, 200, 0.004)]
+    pairs = [(0, 1), (0, 2), (0, 3), (1, 2)]
+    between = _tile_comparisons(rng, scans, pairs, 130)
+    start = dict(scans=[dict(axis=s.t["axis"], d=s.t["d"]) for s in scans])
+    got = G.solve_tiles(acq, own, between, start)
+    assert {"map.eu.i2j0", "map.ev.i1j2"} <= set(got["free"])
+    assert max(i + j for i, j in zip(got["map"]["i"], got["map"]["j"])) == 3
+    unseen = _tile_comparisons(rng, scans, pairs, 100, noise=0)
+    rms = np.sqrt(np.mean(G.residuals(acq, got, unseen)[:, 1:] ** 2, axis=0))
+    assert np.all(rms < 0.01), rms
 
 
 def test_the_tilt_of_a_scan_moved_sideways_is_solved_after_the_rest():
@@ -1693,3 +1716,44 @@ def test_calibrate_geometry_preset_validation():
     with pytest.raises(ValueError, match="preset must be 'default' or 'fast'"):
         G.calibrate_geometry(["unused.h5"], preset="invalid", device="cpu")
 
+
+
+def test_observable_map_recovers_decentering_without_another_scan():
+    m = G.empty_map(ROWS, COLS, 3)
+    terms = list(zip(m["i"], m["j"]))
+    rho, p = m["vs"] / m["cs"], 0.22
+    m["eu"][terms.index((2, 0))] = 3 * p
+    m["eu"][terms.index((0, 2))] = rho**2 * p
+    m["ev"][terms.index((1, 1))] = 2 * rho * p
+    m["eu"][terms.index((3, 0))] = -0.55
+    scan = Scan([("helix", 5 * PER_TURN)], axis=388.0, map=m, roll=0.0003)
+    cc = _helix_comparisons(np.random.default_rng(53), scan, 0, 300, 0)
+    start = dict(scans=[dict(axis=388.0)])
+    got = G.solve_geometry(_acquisition(scan), cc, start, observable_map=True)
+    assert len(got["map_spectrum"]) == 12
+    assert sum(k.startswith("map.mode") for k in got["free"]) == 12
+    assert min(got["map_spectrum"]) > got["map_perturbation"]
+    for key in ("eu", "ev"):
+        np.testing.assert_allclose(got["map"][key], m[key] + [0.0], atol=2e-4)
+
+
+def test_observable_map_does_not_infer_column_distortion_from_registration_noise():
+    scan = Scan([("helix", 5 * PER_TURN)], axis=458.0)
+    rng = np.random.default_rng(74)
+    cc = _helix_comparisons(rng, scan, 0, 500, 0)
+    # All opposite patches have the same nominal radius. Turns share a column.
+    # The measured second column includes registration error in both cases.
+    for c in cc:
+        if c["opposite"]:
+            radius = rng.choice([-40.0, 40.0])
+            c["a"][4], c["b"][4] = scan.t["axis"] + radius, scan.t["axis"] - radius
+        c["b"][4] += rng.normal(0, 0.05)
+    acq, start = _acquisition(scan), dict(scans=[dict(axis=458.0)])
+    got = G.solve_geometry(acq, cc, start, observable_map=True)
+    assert sum(k.startswith("map.mode") for k in got["free"]) == 10
+    assert got["map_spectrum"][-2] < got["map_perturbation"] < got["map_spectrum"][-3]
+    cubic = list(zip(got["map"]["i"], got["map"]["j"])).index((3, 0))
+    assert abs(got["map"]["eu"][cubic]) < 1e-8
+    assert max(abs(x) for x in got["map"]["eu"] + got["map"]["ev"]) < 1
+    with pytest.raises(ValueError, match="observable map"):
+        G.solve_geometry(acq, cc, start, observable_map=True, radial_map=True)

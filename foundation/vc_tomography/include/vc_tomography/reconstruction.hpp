@@ -22,7 +22,7 @@
 //                        divergence): tomo.hpp
 //   geometry             "" (default): geometry.json in the cache directory, made there by the geometry calibration
 //                        on first use or when it is other scans' | the path of one made before
-//   row_time_us          for that step when no stretch holds a refill: the time of a stored row, microseconds (signed)
+//   row_time_us          override the measured time of a stored row, microseconds (signed, 0 disables correction)
 //   sharpness_weighting  "auto" (default: the intensity calibration's blur field, none if nothing significant) |
 //                        "off" | "a11:a12:a21:a22:c1:c2"
 //   exposure_arc         0 (default) | "auto" (the scan's recorded fraction) | a fraction
@@ -230,7 +230,7 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
 // across the axis.
 struct TileOptions {
     Device device = Device::CUDA;
-    std::string params = "{}";        // over the defaults here: fbp, no filters, no sld, no sharpness weighting
+    std::string params = "{}";        // over the defaults here: fbp, no filters, no sld (sharpness weighting auto, as a pair's)
     // the slices' numbering (rows; the same for tiles that are compared); none: from the record's height of the tile's
     // middle frame on disk
     std::optional<double> row_origin;

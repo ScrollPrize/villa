@@ -126,7 +126,7 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
 
     def step(scans, row_time, device):
         made.append((list(scans), row_time, device))
-        return json.dumps(dict(scans=list(scans), row_time=dict(seconds_per_row=row_time)))
+        return json.dumps(dict(scans=list(scans), row_time=dict(seconds_per_row=row_time, measured={} if row_time is None else None)))
 
     cache = str(tmp_path / "cache")
     pair = ["/data/HA/HA.h5", "/data/TA/TA.h5"]
@@ -155,6 +155,10 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
     assert _core.geometry_calibration_file(str(given), cache, pair, "", "cpu", None, step) == (str(given), given.read_text()) and len(made) == 5
     _core.geometry_calibration_file("", cache, other, "0", "cpu", None, step, reduce=1)
     assert len(made) == 6 and made[-1][1] == 0
+    # Dropping the override measures the timing once, even if the old value was zero.
+    _core.geometry_calibration_file("", cache, other, "", "cpu", None, step)
+    _core.geometry_calibration_file("", cache, other, "", "cpu", None, step)
+    assert len(made) == 7 and made[-1][1] is None
 
 
 # ---------------------------------------------------------------- output scale (attenuation)

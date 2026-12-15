@@ -19,10 +19,12 @@
 
 #include "common/interp_core.hpp"
 #include "io/json.hpp"
+#include "io/json_values.hpp"
 #include "io/paths.hpp"
 #include "io/text_file.hpp"
 #include "io/source.hpp"
 #include "vc_tomography/accumulate.hpp"
+#include "vc_tomography/calibration/scan.hpp"
 #include "vc_tomography/calibration/solve.hpp"
 #include "vc_tomography/fourier.hpp"
 #include "vc_tomography/kernels.hpp"
@@ -1378,7 +1380,16 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     I.geometry = geometry_text;
     if (I.options.reduce < 0 || I.options.reduce > 3) throw Error("mosaic: reduce is 0, 1, 2 or 3");
     I.factor = FrameGrid::of(I.options.reduce, I.options.bin).factor;
-    const Json cal = Json::parse(geometry_text);
+    I.params = Json::parse(update_parameters(default_parameters(), I.options.params.empty() ? "{}" : I.options.params));
+    if (!I.options.tile_family.empty()) {
+        if (!geometry_text.empty()) throw Error("mosaic: choose either a tile family or an existing geometry calibration");
+        const auto paths = calibration::mosaic_masters(projections, I.options.tile_family);
+        const auto timing = io::strip(io::text_of(member(I.params, "row_time_us")));
+        I.geometry = geometry_calibration_file("", I.options.cache_dir, paths, timing, I.options.device, I.options.log, {},
+                                               I.options.projection_store, I.options.reduce, I.options.bin).second;
+    }
+    if (I.geometry.empty()) throw Error("mosaic: give a tile family and cache directory or an existing geometry calibration");
+    const Json cal = Json::parse(I.geometry);
     const Json* model = cal.find("model");
     if (!model || !model->is(Json::String) || model->string != "joint") throw Error("mosaic: a joint geometry calibration (vc_tomography_calibration geometry's file) is needed");
     const Json& L = member(cal, "layout");
@@ -1449,7 +1460,6 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         throw Error("mosaic: the geometry calibration holds no place for its tiles (every d is 0); a whole-canvas reconstruction needs the tiles' places and "
                     "heights against the anchor, which vc_tomography_calibration geometry gives when it is run on all the tiles");
     // the parameters: the canvas takes the backprojector and the ramp's window, every tile's pipeline the rest
-    I.params = Json::parse(update_parameters(default_parameters(), I.options.params.empty() ? "{}" : I.options.params));
     ReconConfig asked;
     {
         const Json* spec = I.params.find("backprojector");
@@ -1459,11 +1469,19 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     }
     // every tile's pipeline: the changes asked for; its rows as measured go to the canvas (an external backprojector),
     // one bin of one turn per row
+    // The canvas balances the tiles' rows as measured, without the filtered backprojection's sharpness weighting: the
+    // tiles do not measure a blur field the canvas would not use, and the run says so where the weighting is asked for.
+    {
+        const Json* sw = I.params.find("sharpness_weighting");
+        const bool off = !sw || sw->is(Json::Null) || (sw->is(Json::String) && (sw->string.empty() || sw->string == "off" || sw->string == "none"));
+        if (!off && I.options.log) I.options.log("sharpness weighting not applied: the mosaic canvas balances the tiles' rows as measured");
+    }
     const auto for_tiles = [&](int n_grid) {
         Json t = Json::parse(I.options.params.empty() ? "{}" : I.options.params);
         if (!t.is(Json::Object)) throw Error("mosaic: the parameters are a JSON object");
         t.put("backprojector", Json::of(std::string("python")));
         t.put("angle_interp", Json::of(std::string("nearest")));
+        t.put("sharpness_weighting", Json::of(std::string("off")));
         if (n_grid) t.put("n_grid", Json::whole_number(n_grid));
         return t.text();
     };

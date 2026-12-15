@@ -37,12 +37,12 @@
 // first) and writes them as JSON, which the reconstruction reads for a pair (vc_tomography/geometry.hpp). A mosaic's
 // tiles (the reference tile first) are placed against each other from their comparisons in projections, starting at
 // the record's motors'; the file then holds every tile's place, which the whole-canvas reconstruction reads. --row-time-us:
-// the time of a stored row within the frame, signed, if known for this camera configuration (0: not known, done
-// without); measured from a refill otherwise. --rows-from-middle: the camera's two halves are read at once, the row
+// override the signed time per stored row (0 disables correction). By default use a refill or the helix's own
+// full-turn or opposite views. --rows-from-middle: the camera's two halves are read at once, the row
 // time counted from the middle row to both ends; a row time not given is then measured from the frames between
-// scans at different heights where no refill gives it. --order N: of the detector map's polynomial (default 3; 0: no map). --radial-map: the map's
-// four terms of a lens' radial distortion solved as one unknown (a map of the third order): for scans compared
-// along the frames' edges alone.
+// scans at different heights where no refill gives it. A single helix defaults to the observable detector map.
+// Pairs and mosaics default to a cubic detector map. --order 0 disables the map.
+// --radial-map fits four independent radial terms on a mosaic. On other scans it ties them to one coefficient.
 // --reduce N: measured on the frames at 1/2^N, from their JPEG 2000 codestreams or a store's level (--projections).
 // --bin B: measured on the frames read in bins of B x B stored pixels, each the bin's mean (any frames: a detector's
 // mean binning done on reading). Either way the file is written in stored pixels.
@@ -97,6 +97,8 @@ int usage() {
                  "                                   [--position-target PX (default 0.01)] [--radius PX] [--inventory-step N] [--device cpu|cuda|auto]\n"
                  "  vc_tomography_calibration geometry <scan.h5> [<more scans.h5> ...] --out FILE [--row-time-us US] [--rows-from-middle] [--order N | --radial-map] [--share-detector-with MASTER] [--patch N] [--reduce N | --bin B] [--projections STORE.zarr]\n"
                  "                               [--cache_dir DIR] [--preset default|fast | --fast] [--no-check-blocked] [--threads N] [--device cpu|cuda|auto]\n"
+                 "      One helix defaults to the observable detector map. Pairs and mosaics default to a cubic polynomial (--order 3). --order 0 disables the map.\n"
+                 "      --radial-map fits four independent radial terms for mosaics and one radial coefficient for other scans.\n"
                  "  vc_tomography_calibration intensity <scan> <scan> [<more scans> ...] --geometry FILE --out DIR [--no-progress]\n"
                  "  vc_tomography_calibration reference <mosaic geometry.json> <reference geometry.json> --projections DIR --z H [H ...] --out FILE\n"
                  "                               [--reference-projections DIR] [--scan NAME] [--rows N] [--slack PX] [--place AX AY] [--height UM] [--no-ratio]\n"

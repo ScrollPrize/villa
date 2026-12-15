@@ -172,8 +172,9 @@ void bind_mosaic(nb::module_& m) {
         .def("__init__",
              [](MosaicReconstruction* self, const std::string& projections, const std::string& geometry, const std::string& device, const std::string& params, int reduce,
                 const std::string& projection_store, const std::string& cache_dir, int taper, bool levels, bool keep_tiles, std::optional<std::function<void(const std::string&)>> log, bool rebin_angles, const std::string& rebin_kernel,
-                int bin, const nb::object& reference) {
+                int bin, const nb::object& reference, const std::string& tile_family) {
                  MosaicOptions o;
+                 o.tile_family = tile_family;
                  o.bin = bin;
                  if (!reference.is_none()) {
                      MosaicReference& f = o.reference;
@@ -203,8 +204,8 @@ void bind_mosaic(nb::module_& m) {
                  nb::gil_scoped_release nogil;
                  new (self) MosaicReconstruction(projections, geometry, std::move(o));
              },
-             "projections"_a, "geometry"_a, "device"_a = "cuda", "params"_a = "{}", "reduce"_a = 0, "projection_store"_a = "", "cache_dir"_a = "", "taper"_a = 200, "levels"_a = true,
-             "keep_tiles"_a = false, "log"_a = nb::none(), "rebin_angles"_a = true, "rebin_kernel"_a = "exposure", "bin"_a = 1, "reference"_a = nb::none(),
+             "projections"_a, "geometry"_a, "device"_a = "cuda", "params"_a = "{}", "reduce"_a = 0, "projection_store"_a = "", "cache_dir"_a = "", "taper"_a = MosaicOptions{}.taper, "levels"_a = true,
+             "keep_tiles"_a = false, "log"_a = nb::none(), "rebin_angles"_a = true, "rebin_kernel"_a = "exposure", "bin"_a = 1, "reference"_a = nb::none(), "tile_family"_a = "",
              "bin b > 1 (reduce 0): every tile's frames read in bins of b x b stored pixels, their mean")
         .def_prop_ro("doable", &MosaicReconstruction::doable, "slices [lo, hi) every tile can give")
         .def_prop_ro("max_chunk", &MosaicReconstruction::max_chunk)

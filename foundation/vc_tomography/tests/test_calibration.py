@@ -1179,3 +1179,72 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     assert summary["anchor"] == 0 and summary["window_columns"] == 32
     assert summary["scans"][0]["axis_in_field"] and summary["scans"][0]["coarse_axis"] == pytest.approx(axis_ha, abs=1.0)
     assert not summary["scans"][1]["axis_in_field"] and summary["scans"][1]["coarse_axis"] == pytest.approx(axis_ta, abs=2.0)
+
+
+def _repeating_helix(tmp_path, monkeypatch, rows=256, cols=256, per_turn=200):
+    rng = np.random.default_rng(47)
+    monkeypatch.setitem(globals(), "ROWS", rows)
+    monkeypatch.setitem(globals(), "COLS", cols)
+    monkeypatch.setitem(globals(), "PER_TURN", per_turn)
+    # The record travels 200 rows per turn. Mirror every half turn and reuse
+    # the same texture at each angle and height, including the end turns.
+    half = PER_TURN // 2
+    strip = rng.integers(8000, 17000, (half, ROWS + 400, COLS), dtype=np.uint16)
+    strip += rng.integers(0, 3000, (half, 1, COLS), dtype=np.uint16)
+    frames = {}
+    for entry, size in [("4.1", PER_TURN), ("5.1", 2 * PER_TURN), ("6.1", PER_TURN)]:
+        images = np.empty((size, ROWS, COLS), np.uint16)
+        for i in range(size):
+            z = {"4.1": 0, "5.1": round(i * 200 / PER_TURN), "6.1": 400}[entry]
+            images[i] = strip[i % half, z:z + ROWS, ::-1 if (i // half) % 2 else 1]
+        frames[entry] = images
+    return _write_record(tmp_path, rng, frames=frames)
+
+
+@pytest.mark.parametrize("rows, cols, per_turn, binning, delay, source", [
+    (320, 320, 240, 1, .0015, "full_turn"),
+    (512, 320, 240, 2, .0015, "full_turn"),
+    (256, 256, 200, 1, -.0015, "opposite_views"),  # too little overlap for a full-turn patch
+    (448, 256, 200, 1, .0024, None),  # the implied readout takes longer than a frame
+])
+def test_helix_row_time_without_refill(tmp_path, monkeypatch, rows, cols, per_turn, binning, delay, source):
+    from vc_tomography import geometry
+
+    master = _repeating_helix(tmp_path, monkeypatch, rows, cols, per_turn)
+    # Matched frames are N apart and their rows differ by -200. Their exposure
+    # times are therefore N - 200 * delay frame periods apart for one revolution.
+    with h5py.File(master, "r+") as f:
+        trigger = f["5.1/instrument/mrsrot_trig/data"]
+        trigger[:] = trigger[0] + (trigger[:] - trigger[0]) / (1 - delay * 200 / per_turn)
+    options = dict(device="cpu", preset="fast", threads=2, check_blocked=False, log=None, bin=binning)
+    if source is None:
+        with pytest.raises(ValueError, match="no usable refill or reliable helix row time"):
+            geometry.calibrate_geometry([master], **options)
+        return
+    cal = geometry.calibrate_geometry([master], **options)
+    timing = cal["row_time"]
+    assert timing["measured"]["from"] == source
+    assert timing["measured"]["patches"] >= 8
+    assert timing["measured"]["median_abs_rows_apart"] == pytest.approx(200 if source == "full_turn" else 100, abs=.01)
+    assert timing["measured"]["seconds_per_row"] == timing["seconds_per_row"]
+    assert timing["seconds_per_row"] == pytest.approx(.033 * delay, rel=.001)
+    assert cal["layout"]["row_time"] == timing["frames_per_row"]
+    assert cal["report"]["scans"][0]["opposite_views"]["row_time_frames_per_row"] == pytest.approx(delay, rel=.001)
+
+
+def test_single_helix_default_map_and_explicit_orders(tmp_path, monkeypatch):
+    """End turns belong to one helix. An explicit polynomial order overrides the default map."""
+    from vc_tomography import geometry
+
+    master = _repeating_helix(tmp_path, monkeypatch)
+
+    def fit(**kwargs):
+        return geometry.calibrate_geometry([master], row_time=0, device="cpu", preset="fast", threads=2, check_blocked=False, log=None, **kwargs)
+
+    auto = fit()
+    assert auto["row_time"]["measured"] is None and auto["row_time"]["seconds_per_row"] == 0
+    assert auto["comparisons"]["accepted"]["resthelix"] > 0
+    assert 0 < auto["solution"]["map_rank"] <= len(auto["solution"]["map_spectrum"])
+    cubic = fit(order=3)
+    assert "map_rank" not in cubic["solution"] and cubic["map"]["eu"]
+    assert not fit(order=0)["map"]["eu"]

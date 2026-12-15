@@ -327,7 +327,7 @@ struct MosaicOptions {
     int bin = 1;                    // b > 1 (reduce 0): frames read in bins of b x b stored pixels (TileOptions::bin)
     std::string projection_store;   // STORE.zarr: every tile's frames (and darks and flats where its files are not on disk) from its group
     std::string cache_dir;          // the tiles' reduced darks and flats are kept there
-    int taper = 200;                // CanvasConfig::taper in stored pixels
+    int taper = 0;                  // CanvasConfig::taper in stored pixels, zero disables detector taper
     bool levels = true;
     // every tile's reconstructor kept between chunks (faster: no tile is set up twice; each holds its share of the
     // device, which at full resolution is more than a device has for many tiles); false: one tile's at a time
@@ -336,6 +336,7 @@ struct MosaicOptions {
     bool rebin_angles = true;
     std::string rebin_kernel = "exposure";
     MosaicReference reference;      // measured and exposure kernels, frames at full resolution (reduce 0, bin 1)
+    std::string tile_family;        // with empty geometry_text, calibrate <family>_T<ring>-<position> together in cache_dir
 };
 struct MosaicTile {
     std::string name, master;

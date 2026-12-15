@@ -91,6 +91,8 @@ void bind_scan(nb::module_& m) {
 
     m.def("open_scan", &hc::open_scan, "path"_a, "monitor_epochs"_a = true, nb::call_guard<nb::gil_scoped_release>(),
           "A BLISS tomo scan: `path` is the master file, its scan directory <name>_0001, or a directory holding one such scan");
+    m.def("mosaic_masters", &hc::mosaic_masters, "root"_a, "family"_a, nb::call_guard<nb::gil_scoped_release>(),
+          "BM18 masters in <family>_T<ring>-<position> folders, sorted by folder name.");
     m.def("discover_scans", &hc::discover_scans, "root"_a, "max_depth"_a = 3, "require_files"_a = false, "monitor_epochs"_a = true, nb::call_guard<nb::gil_scoped_release>(),
           "The tomo scans below `root`, sorted by name (masters that cannot be read as a scan are left out)");
     m.def(

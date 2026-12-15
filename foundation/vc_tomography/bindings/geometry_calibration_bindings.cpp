@@ -319,7 +319,7 @@ void bind_geometry_calibration(nb::module_& m) {
         "geometry_solve",
         [](const gc::Acquisition& acq, const std::vector<std::string>& kinds, Table a, Table b, const std::vector<bool>& opposite, Table lens_table, const std::string& start, double huber,
            int max_iterations, const std::vector<std::string>& held, const std::vector<std::string>& freed, double lens_huber, double undetermined_map, bool tilts_after,
-           bool radial_map) {
+           bool radial_map, bool observable_map) {
             const std::size_t n = kinds.size();
             if (a.shape(0) != n || b.shape(0) != n || opposite.size() != n || a.shape(1) != 5 || b.shape(1) != 5)
                 throw Error("geometry_solve: one kind, two sightings (scan, stretch, frame, row, column) and one flag per comparison");
@@ -332,7 +332,7 @@ void bind_geometry_calibration(nb::module_& m) {
             const std::vector<gc::LensPatch> lens = lens_of(lens_table);
             gc::GeometryOptions opt;
             opt.huber = huber, opt.max_iterations = max_iterations, opt.held = held, opt.freed = freed, opt.lens_huber = lens_huber, opt.tilts_after = tilts_after;
-            opt.undetermined_map = undetermined_map, opt.radial_map = radial_map;
+            opt.undetermined_map = undetermined_map, opt.radial_map = radial_map, opt.observable_map = observable_map;
             gc::GeometrySolution s;
             {
                 const gc::Parameters p0 = parameters_of(acq, start);
@@ -346,7 +346,7 @@ void bind_geometry_calibration(nb::module_& m) {
             return nb::make_tuple(gc::solution_json(acq, s), residual, lens_residual);
         },
         "acquisition"_a, "kinds"_a, "a"_a, "b"_a, "opposite"_a, "lens"_a, "start"_a = "", "huber"_a = 0.03, "max_iterations"_a = 100, "held"_a = std::vector<std::string>(),
-        "freed"_a = std::vector<std::string>(), "lens_huber"_a = 1.5, "undetermined_map"_a = 0.0, "tilts_after"_a = false, "radial_map"_a = false,
+        "freed"_a = std::vector<std::string>(), "lens_huber"_a = 1.5, "undetermined_map"_a = 0.0, "tilts_after"_a = false, "radial_map"_a = false, "observable_map"_a = false,
         "The places of the scans that best explain comparisons of their frames and lens patches of their volumes (lens: (n, 11)\n"
         "scan a, scan b, the place, the displacement, its sigma): (the solution as JSON text, the comparisons' residuals (n, 3):\n"
         "frames, rows, columns, the lens patches' (n, 3): x, y, z). (vc_tomography::calibration::geometry_calibration::solve_geometry)");
@@ -367,7 +367,8 @@ void bind_geometry_calibration(nb::module_& m) {
         "clear, most, against, apart, rival). (vc_tomography::calibration::geometry_calibration::choose_motor_orientation)");
     m.def(
         "geometry_solve_tiles",
-        [](const gc::Acquisition& acq, const std::vector<std::string>& kinds, Table a, Table b, const std::vector<bool>& opposite, std::size_t n_own, const std::string& places, bool radial_map) {
+        [](const gc::Acquisition& acq, const std::vector<std::string>& kinds, Table a, Table b, const std::vector<bool>& opposite, std::size_t n_own, const std::string& places,
+           std::optional<bool> radial_map) {
             const std::size_t n = kinds.size();
             if (a.shape(0) != n || b.shape(0) != n || opposite.size() != n || a.shape(1) != 5 || b.shape(1) != 5 || n_own > n)
                 throw Error("geometry_solve_tiles: one kind, two sightings (scan, stretch, frame, row, column) and one flag per comparison, the tiles' own first");
@@ -381,13 +382,14 @@ void bind_geometry_calibration(nb::module_& m) {
             {
                 const gc::Parameters p0 = parameters_of(acq, places);
                 nb::gil_scoped_release nogil;
-                s = gc::solve_tiles(acq, own, between, p0, radial_map, &first);
+                if (radial_map.has_value()) s = gc::solve_tiles(acq, own, between, p0, *radial_map, &first);
+                else s = gc::solve_tiles(acq, own, between, p0, gc::Options{}, &first);
             }
             auto residual = vc_tomography::py::new_array_t<double>({n, std::size_t(3)});
             for (std::size_t i = 0; i < n; ++i) std::copy(s.residual[i].begin(), s.residual[i].end(), static_cast<double*>(residual.data()) + 3 * i);
             return nb::make_tuple(gc::solution_json(acq, s), residual, first);
         },
-        "acquisition"_a, "kinds"_a, "a"_a, "b"_a, "opposite"_a, "n_own"_a, "places"_a, "radial_map"_a = true,
+        "acquisition"_a, "kinds"_a, "a"_a, "b"_a, "opposite"_a, "n_own"_a, "places"_a, "radial_map"_a = nb::none(),
         "A mosaic's tiles placed against each other from their own views (the first n_own comparisons) and their comparisons\n"
         "with each other, in three solves: (the solution as JSON text, the residuals (n, 3), the first solve's unknowns).\n"
         "(vc_tomography::calibration::geometry_calibration::solve_tiles)");
@@ -467,7 +469,7 @@ void bind_geometry_calibration(nb::module_& m) {
         "(vc_tomography::calibration::geometry_calibration::ray_of)");
     m.def(
         "calibrate_geometry",
-        [](const std::vector<std::string>& scans, std::optional<double> row_time, const std::string& device, int order, int threads, int patch,
+        [](const std::vector<std::string>& scans, std::optional<double> row_time, const std::string& device, std::optional<int> order, int threads, int patch,
            std::optional<std::function<void(const std::string&)>> log, int reduce, const std::string& projections, bool rows_from_middle, bool radial_map, int bin,
            const std::string& cache_dir, const std::string& preset, bool check_blocked, const std::string& share_detector_with) {
             if (!preset.empty() && preset != "default" && preset != "fast")
@@ -484,7 +486,7 @@ void bind_geometry_calibration(nb::module_& m) {
             nb::gil_scoped_release nogil;
             return gc::calibrate_geometry(scans, opt);
         },
-        "scans"_a, "row_time"_a = nb::none(), "device"_a = "auto", "order"_a = 3, "threads"_a = 8, "patch"_a = 128, "log"_a = nb::none(), "reduce"_a = 0, "projections"_a = "",
+        "scans"_a, "row_time"_a = nb::none(), "device"_a = "auto", "order"_a = nb::none(), "threads"_a = 8, "patch"_a = 128, "log"_a = nb::none(), "reduce"_a = 0, "projections"_a = "",
         "rows_from_middle"_a = false, "radial_map"_a = false, "bin"_a = 1, "cache_dir"_a = "", "preset"_a = "default", "check_blocked"_a = true, "share_detector_with"_a = "",
         "The geometry calibration of the scans of one sample (a scan with the rotation axis inside its field first), as JSON text\n"
         "(vc_tomography::calibration::geometry_calibration::calibrate_geometry; vc_tomography_calibration geometry).");

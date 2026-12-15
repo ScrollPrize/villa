@@ -8,6 +8,7 @@
 
 #include "calibration/ceres_support.hpp"
 #include "calibration/geometry_model.hpp"
+#include "calibration/observable_map.hpp"
 #include "calibration/frame_timing.hpp"
 #include "calibration/util.hpp"
 #include "vc_tomography/calibration/geometry_calibration.hpp"
@@ -459,7 +460,7 @@ Comparison comparison_of(const Acquisition& acq, const std::string& kind, int sc
 
 namespace {
 GeometrySolution solve_once(const Acquisition& acq, const std::vector<Comparison>& comparisons, const std::vector<LensPatch>& lens, const Parameters& start,
-                            const GeometryOptions& options);
+                            const GeometryOptions& options, observable::Modes* modes = nullptr);
 }
 
 namespace {
@@ -490,7 +491,23 @@ GeometrySolution solve_determined(const Acquisition& acq, const std::vector<Comp
 
 GeometrySolution solve_geometry(const Acquisition& acq, const std::vector<Comparison>& comparisons, const std::vector<LensPatch>& lens, const Parameters& start,
                                 const GeometryOptions& options) {
-    GeometrySolution solution = solve_determined(acq, comparisons, lens, start, options);
+    observable::Modes modes;
+    const auto run = [&](const Parameters& p, const GeometryOptions& how) {
+        if (how.observable_map) return solve_once(acq, comparisons, lens, p, how, &modes);
+        return solve_determined(acq, comparisons, lens, p, how);
+    };
+    if (options.observable_map) {
+        if (options.radial_map || options.undetermined_map || !lens.empty() || comparisons.empty())
+            throw Error("observable map requires projection comparisons and no other map constraint");
+        for (const auto& sc : acq.scans)
+            if (!std::isfinite(sc.axis) || sc.moved_on_stage) throw Error("observable map requires fixed-stage scans with nominal axes");
+        for (const auto& key : options.held)
+            if (key == "map" || key.starts_with("map.")) throw Error("observable map cannot hold individual terms");
+        for (const auto& key : options.freed)
+            if (key.starts_with("map.")) throw Error("observable map cannot free individual terms");
+        if (!start.map.i.empty()) throw Error("observable map constructs its own zero initial map");
+    }
+    GeometrySolution solution = run(start, options);
     if (!options.tilts_after) return solution;
     // the tilts of the scans compared with another at one angle, from that solution (GeometryOptions::tilts_after)
     std::vector<std::uint8_t> paired(acq.scans.size(), 0);
@@ -507,7 +524,7 @@ GeometrySolution solve_geometry(const Acquisition& acq, const std::vector<Compar
     if (!any) return solution;
     const std::vector<std::string> undetermined = solution.undetermined;
     for (const std::string& n : undetermined) tilted.held.push_back(n);
-    solution = solve_determined(acq, comparisons, lens, solution.parameters, tilted);
+    solution = run(solution.parameters, tilted);
     for (const std::string& n : undetermined)
         if (!std::count(solution.undetermined.begin(), solution.undetermined.end(), n)) solution.undetermined.push_back(n);
     return solution;
@@ -516,12 +533,21 @@ GeometrySolution solve_geometry(const Acquisition& acq, const std::vector<Compar
 namespace {
 
 GeometrySolution solve_once(const Acquisition& acq, const std::vector<Comparison>& comparisons, const std::vector<LensPatch>& lens, const Parameters& start,
-                            const GeometryOptions& options) {
+                            const GeometryOptions& options, observable::Modes* modes) {
     SolveOptions so;
     so.huber = options.huber, so.max_iterations = options.max_iterations;
     fitting::validate(so);
     if (!std::isfinite(options.lens_huber) || options.lens_huber < 0) throw Error("geometry: the lens patches' Huber scale is not a number from zero up");
+    const bool select = modes && modes->spectrum.empty();
     Blocks blocks = blocks_of(acq, start, options.radial_map);
+    if (select) {
+        blocks.shape = geometry::empty_map(acq.rows, acq.cols, 3);
+        blocks.shape.i.push_back(3);
+        blocks.shape.j.push_back(1);
+        blocks.shape.eu.push_back(0);
+        blocks.shape.ev.push_back(0);
+        blocks.map.assign(2 * blocks.shape.i.size(), 0);
+    }
     std::vector<LensLines> lines;
     std::vector<std::uint8_t> lensed(acq.scans.size(), 0);
     lines.reserve(lens.size());
@@ -545,7 +571,7 @@ GeometrySolution solve_once(const Acquisition& acq, const std::vector<Comparison
                 if (std::none_of(slots.begin(), slots.end(), [&](const Slot& s) { return names(name, s.name); })) throw Error("geometry: no unknown is named " + name);
         const auto among = [](const std::vector<std::string>& list, const Slot& s) { return std::any_of(list.begin(), list.end(), [&](const std::string& n) { return names(n, s.name); }); };
         for (Slot& s : slots) {
-            if (among(options.freed, s)) s.free = true;
+            if (among(options.freed, s) || (modes && s.block == blocks.map.data())) s.free = true;
             if (among(options.held, s)) s.free = false;
             if (s.gauge && s.free) {
                 if (std::count(options.freed.begin(), options.freed.end(), s.name)) throw Error("geometry: " + s.name + " cannot be told from the pixel size and is not solved for");
@@ -568,7 +594,7 @@ GeometrySolution solve_once(const Acquisition& acq, const std::vector<Comparison
         std::vector<double*> free_blocks;
         std::vector<std::size_t> column_slot;  // per column of the Jacobian over free_blocks: the slot
     };
-    const auto build = [&]() {
+    const auto build = [&](const observable::Modes* reduced = nullptr) {
         Built out;
         out.problem = std::make_unique<ceres::Problem>();
         ceres::Problem& problem = *out.problem;
@@ -603,7 +629,9 @@ GeometrySolution solve_once(const Acquisition& acq, const std::vector<Comparison
                 problem.SetParameterBlockConstant(block);
                 continue;
             }
-            if (!held.empty()) problem.SetManifold(block, new ceres::SubsetManifold(slots[in[0]].size, held));
+            if (reduced && block == blocks.map.data())
+                problem.SetManifold(block, new observable::Subspace(reduced->basis));
+            else if (!held.empty()) problem.SetManifold(block, new ceres::SubsetManifold(slots[in[0]].size, held));
             out.free_blocks.push_back(block);
             for (std::size_t i : in)
                 if (slots[i].free) out.column_slot.push_back(i);
@@ -648,11 +676,53 @@ GeometrySolution solve_once(const Acquisition& acq, const std::vector<Comparison
         std::vector<double> norm;
         if (!first.column_slot.empty()) design(first, norm);
         for (std::size_t c = 0; c < first.column_slot.size(); ++c)
-            if (norm[c] == 0.0) used.erase(first.column_slot[c]);
+            if (norm[c] == 0.0 && !(modes && slots[first.column_slot[c]].block == blocks.map.data())) used.erase(first.column_slot[c]);
         for (std::size_t i = 0; i < slots.size(); ++i)
             if (slots[i].free && !used.count(i)) slots[i].free = false, out.unused.push_back(slots[i].name);
     }
-    Built built = build();
+    if (select) {
+        // Use the same Jacobian as the solver, before column normalization of
+        // the map terms. Changing only phi_b keeps the motion columns identical.
+        const auto jacobians = [&](Eigen::MatrixXd* motion) {
+            Built b = build();
+            std::vector<double> norm;
+            const Eigen::MatrixXd j = Eigen::MatrixXd(design(b, norm));
+            Eigen::MatrixXd map = Eigen::MatrixXd::Zero(j.rows(), blocks.map.size());
+            if (motion) motion->resize(j.rows(), j.cols());
+            int k = 0;
+            for (std::size_t c = 0; c < b.column_slot.size(); ++c) {
+                const Slot& slot = slots[b.column_slot[c]];
+                if (slot.block == blocks.map.data()) map.col(slot.index) = j.col(c) * norm[c];
+                else if (motion) motion->col(k++) = j.col(c);
+            }
+            if (motion) motion->conservativeResize(Eigen::NoChange, k);
+            return map;
+        };
+        Eigen::MatrixXd motion;
+        const Eigen::MatrixXd measured = jacobians(&motion);
+        for (std::size_t i = 0; i < comparisons.size(); ++i) {
+            const auto& c = comparisons[i];
+            const double u = c.a.col - acq.scans[c.a.scan].axis;
+            const double col = acq.scans[c.b.scan].axis + (c.opposite ? -u : u);
+            blocks.shape.basis(col, c.b.row, wiring[i].f.phi_b.data());
+        }
+        const Eigen::MatrixXd nominal = jacobians(nullptr);
+        for (Wiring& w : wiring) blocks.shape.basis(w.f.cb, w.f.vb, w.f.phi_b.data());
+        modes->compute(blocks.shape, motion, nominal, measured, so.rcond);
+    }
+    if (modes) {
+        out.map_rank = static_cast<int>(modes->basis.cols());
+        out.map_spectrum = modes->spectrum;
+        out.map_perturbation = modes->perturbation;
+        // The manifold replaces the map block's tangent coordinates. Keep
+        // slot order in sync with Ceres, including the rank-zero case.
+        for (Slot& s : slots) {
+            if (s.block != blocks.map.data()) continue;
+            s.free = s.index < modes->basis.cols();
+            if (s.free) s.name = "map.mode" + std::to_string(s.index);
+        }
+    }
+    Built built = build(modes);
     for (std::size_t i : built.column_slot) out.free.push_back(slots[i].name);
     if ((comparisons.empty() && lens.empty()) || out.free.empty())
         throw Error("INSUFFICIENT_SUPPORT: the geometry's solve has " + std::to_string(comparisons.size()) + " comparisons and " + std::to_string(lens.size()) + " lens patches for " +
@@ -682,6 +752,12 @@ GeometrySolution solve_once(const Acquisition& acq, const std::vector<Comparison
     }
     if (!out.solver.usable) throw Error(out.solver.termination + ": " + out.solver.message);
     out.parameters = parameters_of(blocks);
+    if (modes) {
+        auto view = out.parameters.map.view();
+        view.det_rows = acq.rows;
+        view.det_cols = acq.cols;
+        detector_map_plan(view);
+    }
     if (blocks.radial) {
         const double R = blocks.shape.cs;
         out.radial_map.solved = true;
@@ -789,6 +865,11 @@ std::string solution_json(const Acquisition& acq, const GeometrySolution& s) {
     if (const GeometrySolution::RadialMap& r = s.radial_map; r.solved)  // (the map above is this, written out in its terms)
         out.set("radial_map", Json::dict().set("cubic", num(r.cubic)).set("k_per_px2", num(r.k)));
     if (!s.undetermined.empty()) out.set("undetermined", names(s.undetermined));  // (the map's terms held: GeometryOptions::undetermined_map)
+    if (!s.map_spectrum.empty()) {
+        Json sigma = Json::list();
+        for (double v : s.map_spectrum) sigma.add(num(v));
+        out.set("map_spectrum", sigma).set("map_perturbation", num(s.map_perturbation)).set("map_rank", Json::whole_number(s.map_rank));
+    }
     out.set("correlated", correlated).set("solver", solver).set("left", left);
     return out.text();
 }

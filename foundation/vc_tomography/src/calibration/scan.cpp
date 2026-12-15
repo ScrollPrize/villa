@@ -891,6 +891,22 @@ Scan open_scan(const std::string& path, bool monitor_epochs) {
     return scan;
 }
 
+std::vector<std::string> mosaic_masters(const std::string& root_given, const std::string& family) {
+    if (family.empty() || family.find('/') != std::string::npos) throw Error("mosaic: give the common folder name before _T0-01");
+    const std::string root = io::source::absolute(root_given);
+    const std::string prefix = family + "_";
+    static const std::regex tile("T[0-9]+-[0-9]+");
+    std::vector<std::string> folders;
+    for (const auto& name : list_dir(root))
+        if (name.rfind(prefix, 0) == 0 && std::regex_match(name.substr(prefix.size()), tile) && is_dir(join(root, name)))
+            folders.push_back(name);
+    if (folders.size() < 2) throw Error("mosaic: expected at least two " + prefix + "T<number>-<number> folders in " + root + ", found " + std::to_string(folders.size()));
+    std::sort(folders.begin(), folders.end());
+    std::vector<std::string> masters;
+    for (const auto& folder : folders) masters.push_back(resolve_master(join(root, folder)));
+    return masters;
+}
+
 std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, bool require_files, bool monitor_epochs) {
     const std::string root = io::source::absolute(root_given);
     std::vector<std::string> found;

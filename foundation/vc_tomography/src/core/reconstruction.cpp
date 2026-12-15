@@ -93,16 +93,7 @@ const Json& member(const Json& j, std::string_view key) {
     return *v;
 }
 
-// a parameter as text (as Python's str() of it)
-std::string text_of(const Json& v) {
-    switch (v.type) {
-        case Json::String: return v.string;
-        case Json::Bool: return v.boolean ? "1" : "0";
-        case Json::Number: return v.whole ? v.text() : python_repr(v.number);
-        case Json::Null: return std::string();
-        default: return v.text();
-    }
-}
+using io::text_of;
 
 double number_of(const Json& v, const std::string& key) {
     double x = 0;
@@ -210,6 +201,24 @@ std::string resolve_sharpness_weighting(const Json& params, AutoField field) {
     return text_of(v);
 }
 
+// The scans reconstructed together: the acquisition's one family of an extended field of view (the scan with the
+// axis in its field first), or its only scan, a lone helix or one tile of a mosaic.
+std::vector<int> reconstructed_scans(const std::vector<calibration::Scan>& found) {
+    if (found.size() == 1) return {0};
+    return calibration::pair_companions(found);
+}
+
+// A weighting resolved on that the pipeline did not apply (a backprojector that takes the rows as measured: sirt,
+// mlem): said, not left silent.
+void say_sharpness_not_applied(const Log& log, const std::string& resolved, const SliceReconstructor& rec) {
+    if (resolved.empty()) return;
+    const Json info = Json::parse(rec.info_json());
+    const Json* applied = info.find("sharpness_weighting");
+    if (applied && applied->is(Json::Bool) && !applied->boolean)
+        say(log, "sharpness weighting not applied: this backprojector takes the rows as measured, and the weighting is part of the "
+                 "filtered backprojection's balance");
+}
+
 }  // namespace
 
 std::string build_revision() {
@@ -289,7 +298,12 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
                 return v && v->is(Json::Number) ? v->number : otherwise;
             };
             same = same && number("reduce", 0) == reduce && number("bin", 1) == bin;
-            if (same && !row_time_us.empty()) {
+            if (same && row_time_us.empty()) {
+                // A previous manual override (including zero) must not mask automatic timing.
+                const Json* timing = doc.find("row_time");
+                const Json* measured = timing ? timing->find("measured") : nullptr;
+                if (measured && measured->is(Json::Null)) same = false;
+            } else if (same) {
                 const Json* timing = doc.find("row_time");
                 const Json* seconds = timing && timing->is(Json::Object) ? timing->find("seconds_per_row") : nullptr;
                 const double requested = number_of(Json::of(row_time_us), "row_time_us") * 1e-6;
@@ -532,6 +546,7 @@ struct Reconstruction::Impl {
         cfg.fan_per_column = beam_divergence();
         rec = std::make_shared<SliceReconstructor>(std::move(data), cfg);
         std::tie(lo, hi) = rec->doable();
+        say_sharpness_not_applied(options.log, cfg.sharpness_weighting, *rec);
     }
 
     Json info_json() const { return Json::parse(rec->info_json()); }  // (doable: [lo, hi), as build() found them)
@@ -547,7 +562,7 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     I.params = Json::parse(update_parameters(default_parameters(), params.empty() ? "{}" : params));
     std::vector<calibration::Scan> found = calibration::discover_scans(projections, 3, false, !I.legacy());
     std::string said;
-    for (const int k : calibration::pair_companions(found)) {  // the family: the scan with the axis in its field first
+    for (const int k : reconstructed_scans(found)) {  // the family: the scan with the axis in its field first
         I.scans.push_back(std::move(found[static_cast<std::size_t>(k)]));
         said += (said.empty() ? "" : " + ") + I.scans.back().name + " (" + std::to_string(I.scans.back().unwrapped_angles_deg.size()) + (said.empty() ? " projections)" : ")");
     }
@@ -910,12 +925,11 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     d.file_index = file_index;
     d.frame_index = frame_index;
 
-    // the parameters: the defaults with fbp, the ramp filter alone, no sld, no sharpness weighting, then o.params
+    // the parameters: the defaults with fbp, the ramp filter alone, no sld, sharpness weighting auto, then o.params
     Json p = Json::parse(default_parameters());
     p.put("backprojector", Json::of(std::string("fbp")));
     p.put("filters", Json::list());
     p.put("sld", Json::of(std::string("")));
-    p.put("sharpness_weighting", Json::of(std::string("off")));
     p.put("angle_subset", Json::of(std::string("")));
     p.put("noise_split", Json::of(std::string("")));
     p.put("only_scan", Json::of(std::string("")));
@@ -933,8 +947,21 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     apply_parameters(p, cfg, o.external_backprojector, nullptr);
     if (!cfg.grid_size) cfg.grid_size = full_slice_size(rot_center, cols);
     cfg.exposure_arc = resolve_exposure_arc(p, scan);
+    // auto where the blur cannot be measured (a store's flats, frames reduced or binned): off by default, as a pair's
+    // resolves there; refused when asked for
+    bool asked = false;
+    if (!o.params.empty()) {
+        const Json given = Json::parse(o.params);
+        asked = given.is(Json::Object) && given.find("sharpness_weighting");
+    }
     cfg.sharpness_weighting = resolve_sharpness_weighting(p, [&] {
-        if (store_flats || f != 1) throw Error("tile sharpness_weighting=auto requires full resolution and raw flats");
+        if (store_flats || f != 1) {
+            if (asked) throw Error("tile sharpness_weighting=auto requires full resolution and raw flats");
+            say(o.log, "[" + label + "] sharpness weighting off: " +
+                           std::string(store_flats ? "the flats are a projection store's" : "the frames are read reduced or binned") +
+                           ", whose noise does not hold the detector's blur");
+            return std::vector<double>();
+        }
         const auto blur = calibration::measure_detector_blur(scan, red.dark.data(), 200, o.log);
         return blur.field;
     });
@@ -946,6 +973,7 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);
+    if (!o.external_backprojector) say_sharpness_not_applied(o.log, cfg.sharpness_weighting, *out.reconstructor);
     return out;
 }
 

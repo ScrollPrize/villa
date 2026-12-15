@@ -11,7 +11,9 @@
 #include <set>
 
 #include "calibration/util.hpp"
+#include "calibration/view_timing.hpp"
 #include "vc_tomography/calibration/intensity.hpp"
+#include "vc_tomography/calibration/refill.hpp"
 #include "vc_tomography/calibration/solve.hpp"
 #include "vc_tomography/helical.hpp"
 #include "io/json.hpp"
@@ -1305,6 +1307,13 @@ void save_text(const std::string& text, const std::string& path) { io::write_tex
 
 namespace {
 
+// In a joint fit, a map term indistinguishable from motion stays at its starting value.
+void fit_polynomial_map(const Acquisition& acq, int order, Parameters& start, GeometryOptions& how) {
+    start.map = geometry::empty_map(acq.rows, acq.cols, order);
+    how.freed.push_back("map");
+    how.undetermined_map = 0.95;
+}
+
 // What the tiles' stage of the step found (calibrate_geometry, a mosaic).
 struct TilesFound {
     GeometrySolution solution;
@@ -1411,7 +1420,7 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
     all.insert(all.end(), between.begin(), between.end());
 
     std::size_t unknowns_first = 0;
-    found.solution = solve_tiles(acq, own, between, places, options.order > 0, &unknowns_first);
+    found.solution = solve_tiles(acq, own, between, places, options, &unknowns_first);
     double moved = 0;
     for (std::size_t k = 0; k < n; ++k) moved = std::max(moved, std::hypot(found.solution.parameters.scans[k].d[0] - places.scans[k].d[0], found.solution.parameters.scans[k].d[1] - places.scans[k].d[1]));
     say(log, fmt("  three solves: all together (%zu unknowns), each tile's own parameters from its own views, the shared terms and the places with a scale per tile (%zu unknowns); the tiles lie up to "
@@ -1499,11 +1508,18 @@ MotorOrientation choose_motor_orientation(const Acquisition& acq, const Paramete
 
 GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Comparison>& own, const std::vector<Comparison>& between, const Parameters& places, bool radial_map,
                              std::size_t* unknowns_first) {
+    Options options;
+    options.radial_map = radial_map;
+    if (!radial_map) options.order = 0;
+    return solve_tiles(acq, own, between, places, options, unknowns_first);
+}
+
+GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Comparison>& own, const std::vector<Comparison>& between, const Parameters& places, const Options& options,
+                             std::size_t* unknowns_first) {
     const std::size_t n = acq.scans.size(), anchor = static_cast<std::size_t>(acq.anchor);
     std::vector<Comparison> all = own;
     all.insert(all.end(), between.begin(), between.end());
-    std::vector<std::string> radial, at_places, own_parameters, scales;
-    if (radial_map) radial = {"map.eu.i3j0", "map.eu.i1j2", "map.ev.i2j1", "map.ev.i0j3"};
+    std::vector<std::string> at_places, own_parameters, scales;
     for (std::size_t k = 0; k < n; ++k) {
         const std::string scan = "scan" + std::to_string(k) + ".";
         for (const char* c : {"d0", "d1", "height"}) at_places.push_back(scan + c);
@@ -1511,17 +1527,22 @@ GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Compariso
         if (k != anchor) scales.push_back(scan + "column_scale");
     }
     Parameters begin = places;
-    if (radial_map) begin.map = geometry::empty_map(acq.rows, acq.cols, 3);
     GeometryOptions one;
-    one.freed = radial;
+    if (options.polynomial_order() > 0) {
+        if (options.radial_map) {
+            begin.map = geometry::empty_map(acq.rows, acq.cols, 3);
+            one.freed = {"map.eu.i3j0", "map.eu.i1j2", "map.ev.i2j1", "map.ev.i0j3"};
+        } else {
+            fit_polynomial_map(acq, options.polynomial_order(), begin, one);
+        }
+    }
     const GeometrySolution a = solve_geometry(acq, all, begin, one);
     if (unknowns_first) *unknowns_first = a.free.size();
     GeometryOptions two;
     two.held = at_places;
     two.held.push_back("roll"), two.held.push_back("stage");
     const GeometrySolution b = solve_geometry(acq, own, a.parameters, two);
-    GeometryOptions three;
-    three.freed = radial;
+    GeometryOptions three = one;
     three.freed.insert(three.freed.end(), scales.begin(), scales.end());
     three.held = own_parameters;
     return solve_geometry(acq, all, b.parameters, three);
@@ -1586,11 +1607,45 @@ Json fit_shared_map(const Record& primary, const Acquisition& acq, const std::ve
         .set("patches", count(static_cast<long long>(matches.size()))).set("undetermined", held);
 }
 
+// Angular residuals use the encoder and the fan angle alone. Measure the
+// shutter before fitting the axial scale, which can absorb its effect on z.
+Json row_time_from_helix(Acquisition& acq, const std::vector<Comparison>& comparisons, int reduced_by, int stored_rows, const Log& log) {
+    const auto left = residuals(acq, empty_parameters(acq), comparisons);
+    ViewTiming turns, opposite;
+    for (std::size_t i = 0; i < comparisons.size(); ++i) {
+        const auto& c = comparisons[i];
+        if (c.a.scan != c.b.scan || c.a.stretch != c.b.stretch || !acq.scans[c.a.scan].stretches[c.a.stretch].helix) continue;
+        if (c.kind == "turn" && !c.opposite) turns.add(acq, c, left[i][0]);
+        if (c.kind == "opposite" && c.opposite) opposite.add(acq, c, left[i][0]);
+    }
+    // Same-direction rays a full turn apart give twice the timing baseline.
+    for (const ViewTiming* views : {&turns, &opposite}) {
+        if (!views->enough()) continue;
+        const std::string source = views == &turns ? "full_turn" : "opposite_views";
+        const double frames = acq.row_time - views->correction();
+        const double seconds = frames * acq.period_s / reduced_by;
+        const double spread = mad_sd(views->corrections) * acq.period_s / reduced_by;
+        if (!row_time_fits_frame(seconds, stored_rows, acq.period_s) || !row_time_fits_frame(spread, stored_rows, acq.period_s)) {
+            say(log, fmt("  %s: row time %+.3f us or patch spread %.3f us exceeds a frame across the detector", source.c_str(), seconds * 1e6, spread * 1e6));
+            continue;
+        }
+        acq.row_time = frames;
+        const auto n = views->corrections.size();
+        say(log, fmt("  rows' timing from %s (%zu patches): %+.3f us per stored row, patch spread %.3f us", source.c_str(), n, seconds * 1e6, spread * 1e6));
+        return Json::dict().set("from", Json::of(source)).set("patches", count(static_cast<long long>(n)))
+            .set("seconds_per_row", num(seconds)).set("patch_spread_seconds_per_row", num(spread))
+            .set("median_abs_rows_apart", num(median_of(views->distances) * reduced_by));
+    }
+    throw Error(fmt("no usable refill or reliable helix row time (%zu full-turn and %zu opposite patches). "
+                    "Use a longer overlapping stretch of the helix or supply a measured row time.",
+                    turns.corrections.size(), opposite.corrections.size()));
+}
+
 }  // namespace
 
 std::string calibrate_geometry(const std::vector<std::string>& scans, const Options& options) {
     const bool share = !options.share_detector_with.empty();
-    if (share && (scans.size() != 1 || options.reduce || options.bin != 1 || !options.projections.empty() || options.radial_map || options.order < 2))
+    if (share && (scans.size() != 1 || options.reduce || options.bin != 1 || !options.projections.empty() || options.radial_map || options.polynomial_order() < 2))
         throw Error("shared detector: supply one primary master, raw full-resolution frames and a polynomial map of order >= 2");
     if (scans.empty()) throw Error("the geometry calibration takes the master files of the scans of one sample");
     const Log& log = options.log;
@@ -1611,14 +1666,16 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     acq.rows_from_middle = options.rows_from_middle;
     double row_time = options.row_time;
     Json timing;
-    bool from_the_scans = false;  // the rows' timing is measured from the frames between scans, once they are compared
+    bool from_views = false;
     if (std::isnan(row_time)) {
         say(log, "rows' timing");
         timing = Json::parse(row_time_from_refill(session, acq, log));
         if (timing.is(Json::Object)) row_time = timing.find("seconds_per_row")->number;
-        else if (options.rows_from_middle) from_the_scans = true, row_time = 0;
-        else
-            throw Error("no stretch on disk holds a refill to measure the rows' timing from: give the row time (seconds per stored row; 0 if it is not known) for this camera configuration");
+        else if (options.rows_from_middle || std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return helix_of(sc) >= 0; })) {
+            from_views = true;
+            row_time = 0;  // register the views once, then measure their angular offsets before the solve
+        } else
+            throw Error("no usable refill or helix to measure the rows' timing from: supply the signed row time for this camera configuration");
     } else {
         row_time *= reduced_by;  // given per stored row: a row of the frames read holds that many
     }
@@ -1648,7 +1705,11 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     for (const auto& [kind, n] : accepted) said += fmt("%s%s %lld", said.empty() ? "" : ", ", kind.c_str(), n);
     say(log, fmt("  %zu blocks planned, %zu patches of %d accepted (%s) in %.0f s (reading %.0f, converting %.0f, registering %.0f)", planned.size(), comparisons.size(), patch, said.c_str(),
                  seconds_since(t), spent.read, spent.integrals, spent.registration));
-    if (from_the_scans) {
+    const Stretch& first = session.record(0).stretches.at(static_cast<std::size_t>(acq.scans.front().stretches.front().index));
+    if (from_views && !acq.rows_from_middle) {
+        timing = row_time_from_helix(acq, comparisons, reduced_by, first.rows, log);
+        row_time = acq.row_time * acq.period_s;
+    } else if (from_views) {
         // (scans at one place on the rotation stage are cut and registered without the rows' timing, so the
         // comparisons stand as measured)
         const RowTimeBetweenScans found = row_time_between_scans(acq, empty_parameters(acq), comparisons);
@@ -1669,11 +1730,14 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     for (std::size_t k = 0; k < acq.scans.size(); ++k)
         if (!std::isnan(acq.scans[k].axis)) start.scans[k].axis = acq.scans[k].axis;
     GeometryOptions how;
-    if (options.radial_map || options.order > 0) {
-        start.map = geometry::empty_map(acq.rows, acq.cols, options.radial_map ? 3 : options.order);
+    // A helix may also have stationary turns at its ends. Use the recorded motion, not the scan label.
+    const bool single_helix = acq.scans.size() == 1 && helix_of(acq.scans.front()) >= 0;
+    const bool mosaic = acq.scans.size() > 1 && std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return sc.moved_on_stage; });
+    if (single_helix && !share && !options.radial_map && !options.order) {
+        how.observable_map = true;
+    } else if (!mosaic && (options.radial_map || options.polynomial_order() > 0)) {
+        fit_polynomial_map(acq, options.radial_map ? 3 : options.polynomial_order(), start, how);
         how.radial_map = options.radial_map;
-        how.freed.push_back("map");
-        how.undetermined_map = 0.95;  // (a term the comparisons cannot tell from a scan's place is not solved for)
     }
     // the scans' tilts against the anchor (GeometryOptions::tilts_after), about the sample's origin at the middle of the
     // anchor's frames on disk
@@ -1682,7 +1746,6 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     how.tilts_after = true;
     start.about_height = (acq.rows - 1) / 2.0 - acq.scans[static_cast<std::size_t>(acq.anchor)].mid_height;
     // A mosaic (scans at several places on the rotation stage): the tiles are placed against each other (place_tiles)
-    const bool mosaic = acq.scans.size() > 1 && std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return sc.moved_on_stage; });
     std::optional<TilesFound> tiles;
     if (mosaic) {
         const std::vector<Comparison> own = comparisons;
@@ -1691,10 +1754,12 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         for (const Comparison& c : comparisons) ++accepted[c.kind];
     }
     GeometrySolution solution = mosaic ? tiles->solution : solve_geometry(acq, comparisons, start, how);
+    if (how.observable_map)
+        say(log, fmt("  single helix: observable detector map, %d of %zu modes retained", solution.map_rank, solution.map_spectrum.size()));
     if (!solution.undetermined.empty()) {
         std::string names;
         for (const std::string& n : solution.undetermined) names += (names.empty() ? "" : ", ") + n;
-        say(log, "  the comparisons do not tell these terms of the map from other unknowns (correlated beyond 0.95): held at nothing, the rest solved without them: " + names);
+        say(log, "  map terms correlated beyond 0.95 with other unknowns, held at their starting values: " + names);
     }
     if (const GeometrySolution::RadialMap& r = solution.radial_map; r.solved)
         say(log, fmt("  the map's radial terms as one: %+.3f px at %.0f px from the detector's middle (k = %+.3e per px^2)", r.cubic, start.map.cs, r.k));
@@ -1702,7 +1767,6 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         say(log, "  the scans' tilts against the first solved after that, every scan's axial scale kept");
     GeometryReport told = report(acq, solution, comparisons);
     if (reduced_by > 1) {
-        const Stretch& first = session.record(0).stretches.at(static_cast<std::size_t>(acq.scans[0].stretches.at(0).index));
         to_stored_pixels(acq, solution, told, first.rows, first.cols, reduced_by, grid.origin);
         row_time = acq.row_time * acq.period_s;  // (the same seconds per stored row)
     }
@@ -1784,6 +1848,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     cal.set("map", map).set("parameters", parameters).set("solution", solve).set("report", Json::parse(report_json(acq, told)));
     cal.set("comparisons", Json::dict().set("blocks", count(static_cast<long long>(planned.size() + (tiles ? tiles->blocks : 0)))).set("patch", count(patch * reduced_by)).set("accepted", counts));
     if (tiles) {
+        const std::string map_model = options.polynomial_order() <= 0 ? "none" : options.radial_map ? "four radial terms" : fmt("polynomial order %d", options.polynomial_order());
         Json scores = Json::list();
         for (std::size_t v : tiles->scores) scores.add(count(static_cast<long long>(v)));
         cal.set("tiles", Json::dict()
@@ -1792,7 +1857,8 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
                              .set("motors_orientation", count(tiles->orientation))  // places_from_motors'
                              .set("orientation_scores", scores)
                              .set("pitch_measured", num(solution.parameters.pitch))
-                             .set("solves", Json::of(std::string("all with the map's radial terms; each tile's own parameters from its own views; the shared terms and places with a scale per tile"))));
+                             .set("detector_map", Json::of(map_model))
+                             .set("solves", Json::of(std::string("all comparisons, then each tile's own views, then all comparisons with a scale per tile"))));
     }
     return cal.text();
 }

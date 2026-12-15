@@ -44,6 +44,20 @@ def test_tile_uses_requested_arc_and_sharpness(standalone_tile):
     assert not any("exposure_arc is disabled" in line for line in lines)
 
 
+def test_tile_sharpness_weighting_defaults_to_auto(standalone_tile):
+    master, cal, _ = standalone_tile
+    lines = []
+    _, info = M.tile_reconstructor(master, cal, "T0", device="cpu", log=lines.append)
+    assert info["params"]["sharpness_weighting"] == "auto"
+    assert any(line.startswith("detector blur") for line in lines)              # measured (or tried) from the raw flats
+    # binned frames: the blur cannot be measured; off by default, said; refused where asked for
+    lines = []
+    _, info = M.tile_reconstructor(master, cal, "T0", device="cpu", bin=2, log=lines.append)
+    assert any("sharpness weighting off" in line for line in lines)
+    with pytest.raises(ValueError, match="requires full resolution"):
+        M.tile_reconstructor(master, cal, "T0", device="cpu", bin=2, params=dict(sharpness_weighting="auto"), log=None)
+
+
 def test_standalone_tile_covers_the_far_detector_edge(standalone_tile):
     from test_reconstruct_tool import COLS
     master, cal, axis = standalone_tile
@@ -95,9 +109,9 @@ def test_quick_slice_cache_tracks_calibration_requests(standalone_tile, tmp_path
     external = out / "geometry.json"
     external.write_text('{"custom":true}')
     args = [str(master), "--device", "cpu", "--out", str(out)]
-    for extra in [[], [], ["--row-time-us", "-10.2"], ["--row-time-us", "-10.2", "--map-order", "2"]]:
+    for extra in [[], [], ["--measure-row-time"], ["--row-time-us", "0"], ["--row-time-us", "-10.2"], ["--row-time-us", "-10.2", "--map-order", "2"]]:
         assert quick_slice.main(args + extra) == 0
     assert external.read_text() == '{"custom":true}'
-    assert len(calls) == 3
-    assert calls[0]["row_time"] == 0 and calls[1]["row_time"] == pytest.approx(-10.2e-6)
-    assert calls[2]["order"] == 2
+    assert len(calls) == 4
+    assert calls[0]["row_time"] is None and calls[1]["row_time"] == 0 and calls[2]["row_time"] == pytest.approx(-10.2e-6)
+    assert [c["order"] for c in calls] == [None, None, None, 2]

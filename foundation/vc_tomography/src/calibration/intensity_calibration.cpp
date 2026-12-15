@@ -631,7 +631,14 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             if (side != 0 && (columns(k) < 0) != (side < 0)) throw Error("scans on both sides of the main scan are not supported");
             side = columns(k);
         }
-        if (side == 0) {  // a scan alone, or scans above each other alone: no apodisation across the beam
+        if (side == 0 && S == 1) {
+            // a scan alone (a lone helix, a mosaic's tile): the main scan's apodisation, as with a companion on the side
+            // away from its rotation axis: the slope across the lines it records twice, beyond the axis, and a border
+            // taper at its far edge (where a tile reconstructed alone has them)
+            const double offset = cal.cor_main_detector - (cal.cols - 1) / 2.0;   // (the calibrated axis, of the frames read)
+            const ApodisationWidths aw = apodisation_widths(cal.cols, offset, offset >= 0 ? -1.0 : 1.0, 1000.0 / f, borders);
+            cal.apodisation[0] = {aw.main_left, aw.main_right};
+        } else if (side == 0) {  // scans above each other alone: no apodisation across the beam
             for (std::size_t k = 0; k < S; ++k) cal.apodisation[k] = {0.0, 0.0};
         } else {
             const ApodisationWidths aw = apodisation_widths(cal.cols, main.estimated_cor_from_motor_pix / f, side, 1000.0 / f, borders);
@@ -666,7 +673,9 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             io::write_text_atomic(json_path, cal.json());
         }
     }
-    if (S == 2)
+    if (S == 1)
+        say(log, "one scan: rotation axis " + fmt("%.3f", cal.rot_center) + " of " + std::to_string(cal.merged_width) + " columns");
+    else if (S == 2)
         say(log, "merged frame: rotation axis " + fmt("%.3f", cal.cor_main_detector) + " in the main scan's columns, companion at (" + python_repr(cal.vector[0]) + ", " +
                      python_repr(cal.vector[1]) + ") (rows, columns): axis " + fmt("%.3f", cal.rot_center) + " of " + std::to_string(cal.merged_width) + " merged columns");
     else {

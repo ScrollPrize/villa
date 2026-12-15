@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import vc_tomography
-from vc_tomography import mosaic
+from vc_tomography import bliss, mosaic
 
 from helpers import find_tool
 
@@ -121,9 +121,9 @@ def acquisition(tmp_path_factory):
     root = tmp_path_factory.mktemp("two_detectors")
     proj = root / "projections"
     tile = dict(rows=ROWS, cols=COLS, per_turn=PER_TURN, rise=6.0 / PER_TURN, pixel_um=P)
-    a, mid = _write(proj, "tile_A", **tile)
-    b, _ = _write(proj, "tile_B", place=(TILE_B, 0.0), angle0=0.8, **tile)
-    cal = _calibration([("tile_A", a, mid, None), ("tile_B", b, mid, (-TILE_B, 0.0))], rows=ROWS, cols=COLS, per_turn=PER_TURN, pixel_um=P)
+    b, _ = _write(proj, "sample_2.4_T1-04", place=(TILE_B, 0.0), angle0=0.8, **tile)
+    a, mid = _write(proj, "sample_2.4_T0-01", **tile)
+    cal = _calibration([("T0-01", a, mid, None), ("T1-04", b, mid, (-TILE_B, 0.0))], rows=ROWS, cols=COLS, per_turn=PER_TURN, pixel_um=P)
     r, ref_mid = _write(proj, "overview", rows=REF_ROWS, cols=REF_COLS, per_turn=REF_PER_TURN, rise=3.6 / REF_PER_TURN, pixel_um=RATIO * P, record_um=2 * P, place=PLACE, above=ABOVE, angle0=0.4)
     # its record's pixel is 2 P and its rows are RATIO P: the stage's travel counts RATIO / 2 rows of the record per row
     ref_cal = _calibration([("overview", r, ref_mid * RATIO / 2, None)], rows=REF_ROWS, cols=REF_COLS, per_turn=REF_PER_TURN, pixel_um=2 * P, axial_scale=2 / RATIO - 1)
@@ -142,6 +142,51 @@ def _reference_slice(h, mid, ref_mid):
 # one height), 2.6 of the reference's rows off
 START = dict(ax=PLACE[0] + 3, ay=-PLACE[1] - 2, taper=8)
 BLEND = dict(taper=4, rebin_angles="measured", log=None)
+
+
+def test_mosaic_discovery_requires_a_single_master_per_matching_tile(tmp_path):
+    (tmp_path / "sample_2.4_T0-01").mkdir()
+    for other in ("sample_2x4_T1-01", "sample_2.4_T1-01_backup", "sample_2.4_other_T1-01"):
+        (tmp_path / other).mkdir()
+    with pytest.raises(ValueError, match="found 1"):
+        bliss.mosaic_masters(str(tmp_path), "sample_2.4")
+    (tmp_path / "sample_2.4_T1-04").mkdir()
+    with pytest.raises(ValueError, match="no BLISS master"):
+        bliss.mosaic_masters(str(tmp_path), "sample_2.4")
+
+
+@pytest.mark.skipif(find_tool("vc_tomography_reconstruct") is None, reason="vc_tomography_reconstruct is not built")
+def test_mosaic_reconstruct_reuses_joint_calibration(acquisition, tmp_path):
+    tifffile = pytest.importorskip("tifffile")
+    proj, cal, *_ = acquisition
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    with open(cal) as f:
+        geometry = json.load(f)
+    assert bliss.mosaic_masters(str(proj), "sample_2.4") == geometry["scans"]
+    (cache / "geometry.json").write_text(json.dumps(geometry))
+    h = SLICES[1]
+    cmd = [find_tool("vc_tomography_reconstruct"), str(proj), "--mosaic", "sample_2.4", "--cache_dir", str(cache),
+           "--device", "cpu", "--z", str(h), str(h + 1), "--format", "tiff", "--out_root", str(tmp_path)]
+    p = subprocess.run([*cmd, "--tag", "auto"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "geometry calibration loaded" in p.stdout + p.stderr
+    want = mosaic.canvas_reconstruction(proj, cal, device="cpu", log=None).reconstruct(h, h + 1)
+    auto = mosaic.canvas_reconstruction(proj, tile_family="sample_2.4", cache_dir=cache, device="cpu", log=None)
+    np.testing.assert_allclose(auto.reconstruct(h, h + 1), want, atol=1e-6)
+    np.testing.assert_allclose(tifffile.imread(tmp_path / "auto" / f"slice_{h:05d}.tiff"), want[0], atol=1e-6)
+    conflict = subprocess.run([*cmd, "--tag", "both", "--set", f"geometry={cal}"], capture_output=True, text=True)
+    assert conflict.returncode != 0 and "choose either" in conflict.stdout + conflict.stderr
+
+
+def test_mosaic_detector_taper_is_opt_in(acquisition):
+    proj, cal, *_ = acquisition
+    default = mosaic.canvas_reconstruction(proj, cal, device="cpu", log=None)
+    with open(cal) as f:
+        direct = vc_tomography._core.MosaicReconstruction(str(proj), f.read(), device="cpu")
+    assert json.loads(default.info())["taper"] == json.loads(direct.info())["taper"] == 0
+    tapered = mosaic.canvas_reconstruction(proj, cal, device="cpu", taper=4, log=None)
+    assert json.loads(tapered.info())["taper"] == 4
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -240,7 +285,7 @@ def test_the_reconstruct_tool_takes_a_reference(acquisition, tmp_path):
     out = tmp_path / "geometry_with_reference.json"
     mosaic.measure_reference(str(proj), cal, dict(START, cal=ref_cal), SLICES, out=out, slack=20, rows=6, device="cpu", **BLEND)
     h = SLICES[1]
-    settings = ["--set", f"geometry={out}", "--set", "tile_taper=4", "--set", "tile_rebin=measured"]
+    settings = ["--set", f"geometry={out}", "--set", "tile_rebin=measured"]
     with_reference = ["--set", f"reference={ref_cal}", "--set", "reference_taper=8"]
 
     def run(tag, *more):
@@ -249,7 +294,9 @@ def test_the_reconstruct_tool_takes_a_reference(acquisition, tmp_path):
         assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
         return tifffile.imread(tmp_path / tag / f"slice_{h:05d}.tiff")
 
-    got, plain = run("reference", *with_reference), run("plain")
+    got, plain = run("reference", *with_reference, "--set", "tile_taper=4"), run("plain", "--set", "tile_taper=4")
+    run("default_taper")
+    assert json.loads((tmp_path / "default_taper" / "manifest.json").read_text())["mosaic"]["taper"] == 0
     want = mosaic.canvas_reconstruction(str(proj), out, device="cpu", reference=dict(cal=ref_cal, taper=8), **BLEND).reconstruct(h, h + 1)[0]
     assert got.shape == want.shape and np.abs(got - want).max() < 1e-5 * np.abs(want).max()
     assert np.abs(got - plain).max() > 0.05 * np.abs(want).max()      # (the same calibration without the setting: no reference)
