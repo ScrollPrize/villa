@@ -1,4 +1,5 @@
 #include "vc_object_store/objects/AttachedDocument.hpp"
+#include "geometry/SequenceMetadata.hpp"
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
 #include "vc_object_store/objects/GeometryEdits.hpp"
 #include "vc_object_store/objects/ObjectStoreSession.hpp"
@@ -91,6 +92,10 @@ void writeCollection(const StoreReader& reader, TransactionRequest& request, con
         meta.update(created);
     }
     record.name = wanted.name;
+    // The snapshot's source is written again on every save; allocations are
+    // given once, when a geometry is first written.
+    if (detail::hasAllocatedIdsKey(wanted.source) || detail::hasAllocatedIdsKey(meta.value("source", nlohmann::json::object())))
+        throw std::invalid_argument("allocated point IDs cannot be given through an attached collection's source");
     meta["source"] = wanted.source;
     const auto head = current && current->geometryRevision ? reader.geometryRevision(*current->geometryRevision) : std::nullopt;
     if (!head) {

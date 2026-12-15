@@ -10,8 +10,8 @@ from vesuvius.neural_tracing.inference.infer_rowcol_triplet_wraps import (
     _sample_displacement_at_local_coords_tensor,
     _surface_to_stored_uv_samples_lattice,
 )
-from vesuvius.neural_tracing.winding_models.merge_winding_field import _patch_samples
-from vesuvius.neural_tracing.winding_models.phase_overlap_sync import _sample_cached_phase
+from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.merge_winding_field import _patch_samples
+from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.phase_overlap_sync import _sample_cached_phase
 
 
 def test_half_ties_singleton_axis_and_coordinate_channel_order():
