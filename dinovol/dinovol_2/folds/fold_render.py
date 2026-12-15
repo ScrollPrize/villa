@@ -3,7 +3,7 @@
 Pages (uint8, one pixel = one embedding token, i.e. the slice's pixels binned by the token size): ``ct`` (the
 slice's CT, mean over each bin), ``fold`` (the painted fold traces, max over each bin), then one fold probability page
 per probe (255 = probability 1; 0 where the embedding is empty), and for --plane probes their turn strength |Theta| / 180
-(255 = 180 deg).
+(255 = 180 deg), for --planes3 probes the fold weight of the predicted planes (turn_weight: 255 = hairpin, 0 = turn <= 90 deg) and the peak (255 = 500 voxels).
 """
 import argparse
 import json
@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from dinovol_2.folds.fold_probe import Table, cell_features
+from dinovol_2.folds.fold_probe import Table, cell_features, turn_weight, unsym6, unsym_pair
 from dinovol_2.winding.dense_features import level_placement
 from dinovol_2.winding.train import head_model
 
@@ -69,7 +69,14 @@ def main(argv=None):
         out[empty] = 0
         layers[name] = np.round(255 / (1 + np.exp(-out[:, 0].reshape(h, w)))).astype(np.uint8)
         layers[name][empty.reshape(h, w)] = 0
-        if classes > 1:  # plane outputs: the turn strength |Theta| / 180
+        if classes == 14:  # --planes3: the fold weight of the predicted planes (turn_weight) and the peak (255 = 2 x scale)
+            pair = unsym_pair(out[:, 7:13].astype(np.float64))
+            weight = turn_weight(unsym6(out[:, 1:7].astype(np.float64)), pair[:, 0], pair[:, 1])
+            peak = np.clip(out[:, 13] / 2, 0, 1)
+            for page, v in ((name + '-weight', weight), (name + '-peak', peak)):
+                v[empty] = 0
+                layers[page] = np.round(255 * v.reshape(h, w)).astype(np.uint8)
+        elif classes > 1:  # plane outputs: the turn strength |Theta| / 180
             strength = np.clip(out[:, 1], 0, 1)
             strength[empty] = 0
             layers[name + '-strength'] = np.round(255 * strength.reshape(h, w)).astype(np.uint8)

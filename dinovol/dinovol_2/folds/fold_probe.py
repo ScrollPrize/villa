@@ -28,19 +28,27 @@ from dinovol_2.winding.train import head_model
 OFFSETS3 = np.stack(np.meshgrid(*[np.arange(-1, 2)] * 3, indexing='ij'), -1).reshape(-1, 3)
 
 
-def load_planes(path, test):
+def load_planes(path, test, planes3=False):
     """The fold-plane vertices of all slices: fold id (index of '<slice>:<trace>' in `names`), position, plane normal
     e_v, turn strength |Theta| / 180, whether the vertex had data, and whether its fold is one of `test`
-    ('<slice>:<trace>')."""
+    ('<slice>:<trace>'). With `planes3` also the three-plane model of ``fold_planes3.tsv`` next to `path` (same rows):
+    limb plane normals `na`, `nb` (unordered), `observed` (the bend), `peak` (voxels from the vertex along the closing
+    direction to the bend's apex; nan where not observed)."""
     t = np.genfromtxt(path, names=True, delimiter='\t', dtype=None, encoding=None)
     label = np.char.add(np.char.add(t['slice'].astype(str), ':'), t['trace'].astype(str))
     names, fold = np.unique(label, return_inverse=True)
     missing = set(test) - set(names)
     if missing:
         raise SystemExit(f'test folds not in {path}: {sorted(missing)}')
-    return dict(fold=fold.astype(np.int64), names=names, xyz=np.stack([t['x'], t['y'], t['z']], 1).astype(float),
-                normal=np.stack([t['ev_x'], t['ev_y'], t['ev_z']], 1).astype(float),
-                strength=np.abs(t['theta_deg'].astype(float)) / 180, data=t['data'] > 0, test=np.isin(label, test))
+    out = dict(fold=fold.astype(np.int64), names=names, xyz=np.stack([t['x'], t['y'], t['z']], 1).astype(float),
+               normal=np.stack([t['ev_x'], t['ev_y'], t['ev_z']], 1).astype(float),
+               strength=np.abs(t['theta_deg'].astype(float)) / 180, data=t['data'] > 0, test=np.isin(label, test))
+    if planes3:
+        t3 = np.genfromtxt(Path(path).parent / 'fold_planes3.tsv', names=True, delimiter='\t', dtype=None, encoding=None)
+        assert all(np.array_equal(t[k], t3[k]) for k in ('slice', 'trace', 'row', 'col')), 'fold_planes3.tsv rows differ'
+        vec = lambda p: np.stack([t3[f'{p}_x'], t3[f'{p}_y'], t3[f'{p}_z']], 1).astype(float)
+        out.update(na=vec('na'), nb=vec('nb'), observed=t3['observed'] > 0, peak=t3['peak'].astype(float))
+    return out
 
 
 def read_cells(embedding, cells, threads, batch=64, log=print, scales_only=False):
@@ -209,35 +217,122 @@ def unsym6(c):
     return np.linalg.eigh(m)[1][:, :, -1]
 
 
+PEAK_SCALE = 250.0  # voxels: the peak target is peak / PEAK_SCALE (the fold model's window)
+
+
+def turn_weight(normal, na, nb):
+    """Fold weight from the three planes: the turn T = 180 deg - beta_A - beta_B (beta: a limb normal's angle to the
+    fold-plane normal; hairpin 180, right angle 90, flat 0; the limb normals alone cannot tell 0 from 180) tapered by a
+    raised cosine: cos^2 T for T > 90 deg (1 at 180), 0 for T <= 90."""
+    beta = lambda n: np.arccos(np.clip(np.abs((n * normal).sum(-1)), 0, 1))
+    turn = np.pi - beta(na) - beta(nb)
+    return np.where(turn > np.pi / 2, np.cos(turn) ** 2, 0.0)
+
+
+def plane_targets(args, planes, rows, axes=None):
+    """Per plane row (rows of the data vertices) the --plane / --planes3 targets, float32, vectors in the frame of
+    `axes` (rows: the frame's x, y, z in volume XYZ; None: the volume's): ``normal`` e_v e_v^T (6) and ``weight`` (the
+    line's loss weight); --plane: ``strength`` |Theta| / 180 (= weight); --planes3: ``limbs`` n_A n_A^T + n_B n_B^T (6,
+    unordered, sign-free), ``peak`` / PEAK_SCALE and ``observed`` (the peak is learned only there), weight
+    turn_weight (hairpin 1, a right-angle turn or less 0)."""
+    frame = (lambda v: v) if axes is None else (lambda v: v @ axes.T)
+    keep = lambda k: planes[k][planes['data']][rows]
+    out = dict(normal=sym6(frame(keep('normal'))))
+    if args.planes3:
+        na, nb = keep('na'), keep('nb')
+        out.update(limbs=sym6(frame(na)) + sym6(frame(nb)), observed=keep('observed'),
+                   peak=np.nan_to_num(keep('peak') / PEAK_SCALE), weight=turn_weight(keep('normal'), na, nb))
+    else:
+        out.update(strength=keep('strength'), weight=keep('strength'))
+    return {k: v.astype(np.float32) for k, v in out.items()}
+
+
 def fold_targets(args, d):
-    """Per line: the turn strength |Theta| / 180 (also the loss weight) and the sign-free plane normal e_v e_v^T."""
-    planes = load_planes(args.planes, args.test)
-    keep = planes['data']
-    assert np.array_equal(planes['fold'][keep], d['fold'])
-    return dict(strength=planes['strength'][keep], normal=sym6(planes['normal'][keep]))
+    """plane_targets of every line of `d` (volume frame)."""
+    planes = load_planes(args.planes, args.test, args.planes3)
+    assert np.array_equal(planes['fold'][planes['data']], d['fold'])
+    return plane_targets(args, planes, slice(None))
 
 
 def outputs(args):
-    """Head outputs: the fold logit, plus with --plane the turn strength (1) and the plane normal e_v e_v^T (6)."""
-    return 8 if args.plane else 1
+    """Head outputs: the fold logit; --plane: the turn strength (1) and the plane normal e_v e_v^T (6); --planes3: the
+    plane normal (6), the limb pair n_A n_A^T + n_B n_B^T (6) and the peak (1)."""
+    return 14 if args.planes3 else 8 if args.plane else 1
 
 
 def candidate_loss(out, target, args):
     """(lines, candidates) loss of each candidate token as the plane position: BCE of the fold logit against 1; with
-    --plane plus the squared errors of the strength and of the plane normal tensor."""
+    --plane plus the squared errors of the strength and of the plane normal tensor; with --planes3 of the plane normal,
+    the limb pair and (observed bends only) the peak."""
     loss = nn.functional.binary_cross_entropy_with_logits(out[..., 0], torch.ones_like(out[..., 0]), reduction='none')
-    if args.plane:
-        loss = loss + args.strength_weight * (out[..., 1] - target['strength'][:, None]) ** 2
-        loss = loss + args.normal_weight * ((out[..., 2:8] - target['normal'][:, None]) ** 2).sum(-1)
-    return loss
+    return loss + geometry_loss(out, target, args) if args.plane else loss
+
+
+def geometry_loss(out, target, args):
+    """(lines, candidates) squared errors of the geometry outputs: --plane: strength and plane normal tensor;
+    --planes3: plane normal, limb pair and (observed bends only) peak."""
+    sq = lambda o, t: ((o - t[:, None]) ** 2).sum(-1) if t.dim() > 1 else (o - t[:, None]) ** 2
+    if args.planes3:
+        return (args.normal_weight * sq(out[..., 1:7], target['normal'])
+                + args.limb_weight * sq(out[..., 7:13], target['limbs'])
+                + args.peak_weight * target['observed'][:, None] * sq(out[..., 13], target['peak']))
+    return args.strength_weight * sq(out[..., 1], target['strength']) + args.normal_weight * sq(out[..., 2:8], target['normal'])
 
 
 def chosen(out, target, bag, args):
     """Per line the band token with the lowest candidate loss (the plane position the data fits best), and its loss
-    weighted by the turn strength (with --plane; else 1)."""
+    weighted by the line's weight (with --plane / --planes3; else 1)."""
     loss = candidate_loss(out, target, args).masked_fill(~bag, torch.inf)
     best, at = loss.min(1)
-    return at, best * target['strength'] if args.plane else best
+    return at, best * target['weight'] if args.plane else best
+
+
+def localize_loss(out, at, bag, weight, args):
+    """Localization along the band, around each line's chosen token `at` (the argmin): ``argmax``: the band tokens at
+    least 2 tokens from it towards no fold (its direct neighbours ignored); ``heatmap``: every band token but the chosen
+    one towards fold exp(-d^2 / 2 sigma^2) (d: tokens from it, sigma --localize-sigma). Fold logit only: the geometry
+    outputs are supervised at the chosen token alone. Mean over a line's usable tokens, lines weighted by `weight`."""
+    logits = out[..., 0]
+    d = (torch.arange(logits.shape[1], device=logits.device)[None] - at[:, None]).abs().float()
+    if args.localize == 'argmax':
+        heat, use = torch.zeros_like(logits), bag & (d >= 2)
+    else:
+        heat, use = torch.exp(-d ** 2 / (2 * args.localize_sigma ** 2)), bag & (d > 0)
+    per = (nn.functional.binary_cross_entropy_with_logits(logits, heat, reduction='none') * use).sum(1) \
+        / use.sum(1).clamp_min(1)
+    return (per * weight).sum() / weight.sum().clamp_min(1e-6)
+
+
+def unsym_pair(c):
+    """(n, 6) n_A n_A^T + n_B n_B^T -> the two unit normals (n, 2, 3), up to order and signs: the eigenvectors u, v
+    (eigenvalues 1 + c, 1 - c, c = n_A . n_B) give n = (sqrt(1 + c) u +- sqrt(1 - c) v) / sqrt(2)."""
+    m = np.zeros((len(c), 3, 3))
+    f = np.array([1, 1, 1, np.sqrt(0.5), np.sqrt(0.5), np.sqrt(0.5)])
+    for k, (i, j) in enumerate(SYM):
+        m[:, i, j] = m[:, j, i] = c[:, k] * f[k]
+    w, v = np.linalg.eigh(m)
+    a = np.sqrt(np.clip(w[:, 2], 0, None))[:, None] * v[:, :, 2]
+    b = np.sqrt(np.clip(w[:, 1], 0, None))[:, None] * v[:, :, 1]
+    n = np.stack([a + b, a - b], 1)
+    return n / np.linalg.norm(n, axis=-1, keepdims=True).clip(1e-12)
+
+
+def geometry_report(o, truth, args):
+    """Median errors at the chosen tokens (`o`: their outputs, `truth`: their targets, numpy): plane-normal angle
+    (deg, sign-free); --plane: turn strength (deg of |Theta|); --planes3: limb normal angle (deg, best pairing, mean
+    of the two) and peak (voxels, observed bends)."""
+    angle = lambda a, b: np.degrees(np.arccos(np.clip(np.abs((a * b).sum(-1)), 0, 1)))
+    if args.planes3:
+        p, t = unsym_pair(o[:, 7:13]), unsym_pair(truth['limbs'])
+        same = (angle(p[:, 0], t[:, 0]) + angle(p[:, 1], t[:, 1])) / 2
+        swap = (angle(p[:, 0], t[:, 1]) + angle(p[:, 1], t[:, 0])) / 2
+        obs = truth['observed'] > 0
+        return dict(plane_normal_error_deg_median=float(np.median(angle(unsym6(o[:, 1:7]), unsym6(truth['normal'])))),
+                    limb_normal_error_deg_median=float(np.median(np.minimum(same, swap))),
+                    peak_error_voxels_median=float(np.median(PEAK_SCALE * np.abs(o[obs, 13] - truth['peak'][obs])))
+                    if obs.any() else float('nan'))
+    return dict(plane_normal_error_deg_median=float(np.median(angle(unsym6(o[:, 2:8]), unsym6(truth['normal'])))),
+                strength_error_deg_median=float(np.median(180 * np.abs(o[:, 1] - truth['strength']))))
 
 
 def evaluate(model, d, args, device):
@@ -284,11 +379,8 @@ def evaluate(model, d, args, device):
                 at, _ = chosen(out[rows], tg, torch.from_numpy(bag[has]).to(device), args)
                 o = out[rows, at].cpu().double().numpy()
             truth = {k: v.cpu().double().numpy() for k, v in tg.items()}
-            cos = np.abs((unsym6(o[:, 2:8]) * unsym6(truth['normal'])).sum(1))
-            report[name].update(
-                chosen_offset_median_abs_tokens=float(np.median(np.abs(d['t'][at.cpu().numpy()]))),
-                strength_error_deg_median=float(np.median(180 * np.abs(o[:, 1] - truth['strength']))),
-                plane_normal_error_deg_median=float(np.median(np.degrees(np.arccos(np.clip(cos, 0, 1))))))
+            report[name].update(chosen_offset_median_abs_tokens=float(np.median(np.abs(d['t'][at.cpu().numpy()]))),
+                                **geometry_report(o, truth, args))
     return report
 
 
@@ -313,38 +405,67 @@ class Table:
         return torch.cat([model(self.take(slice(i, i + batch))) for i in range(0, len(self), batch)])
 
 
-def fit(parts, channels, device, args, log=print):
+def fit(parts, channels, device, args, log=print, snapshot=None):
     """Train the head over --epochs passes; `parts(epoch)` yields the pass's training data in parts (bags, bag_mask,
     target, negatives), each shuffled on its own: per positive line (bags: a token source of (lines, candidates,
     channels), see Table; bag_mask its usable candidates; target its per-line targets) the candidate with the lowest
-    loss, weighted by the turn strength with --plane; negatives (a token source of (n, channels)) towards no fold,
-    weighted --negative-weight. Token sources are drawn through take(rows, generator), so they may augment."""
+    loss, weighted by the line's weight with --plane / --planes3; negatives (a token source of (n, channels)) towards no fold,
+    weighted --negative-weight. Token sources are drawn through take(rows, generator), so they may augment.
+    Logs progress at least every --progress-every seconds; `snapshot(model, optimizer, epoch)` after every epoch.
+    --resume: start from a probe.pt (weights, optimizer state if saved, epochs done) and continue to --epochs."""
     torch.manual_seed(args.seed)
     model = head_model(channels, args.hidden, args.layers, args.dropout, classes=outputs(args)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     loss_fn = nn.BCEWithLogitsLoss()
     g = torch.Generator(device=device).manual_seed(args.seed)
     drop = lambda x: nn.functional.dropout(x, args.input_dropout) if args.input_dropout else x  # token channels
-    for epoch in range(args.epochs):
+    first = 0
+    if args.resume:
+        saved = torch.load(Path(args.resume) / 'probe.pt', map_location=device, weights_only=False)
+        model.load_state_dict(saved['state'])
+        if 'optimizer' in saved:
+            opt.load_state_dict(saved['optimizer'])
+        first = saved['settings'].get('epochs_done', saved['settings']['epochs'])
+        log(f'resumed from {args.resume}: {first} epochs done'
+            + ('' if 'optimizer' in saved else ', optimizer state not saved there: fresh AdamW moments'))
+    started, last, epoch_lines = time.monotonic(), time.monotonic(), None
+    for epoch in range(first, args.epochs):
         model.train()
-        total, steps = 0.0, 0
-        for bags, bag_mask, target, negatives in parts(epoch):
+        total, steps, lines, epoch_start = 0.0, 0, 0, time.monotonic()
+        for part, (bags, bag_mask, target, negatives) in enumerate(parts(epoch)):
             order = torch.randperm(len(bags), device=device, generator=g)
             neg_order = torch.randperm(len(negatives), device=device, generator=g)
             for i in range(0, len(order), args.batch):
                 sel = order[i:i + args.batch]
                 line_target = {k: v[sel] for k, v in target.items()}
-                _, best = chosen(model(drop(bags.take(sel, g))), line_target, bag_mask[sel], args)
+                out = model(drop(bags.take(sel, g)))
+                at, best = chosen(out, line_target, bag_mask[sel], args)
                 neg = neg_order[i * len(negatives) // len(bags):(i + len(sel)) * len(negatives) // len(bags)]  # share
                 neg_logits = model(drop(negatives.take(neg, g)))[:, 0]
-                loss = (best.sum() / line_target['strength'].sum() if args.plane else best.mean()) \
+                weight = line_target['weight'] if args.plane else torch.ones(len(sel), device=device)
+                loss = (best.sum() / weight.sum().clamp_min(1e-6) if args.plane else best.mean()) \
                     + args.negative_weight * loss_fn(neg_logits, torch.zeros_like(neg_logits))
+                if args.localize != 'none':
+                    loss = loss + args.localize_weight * localize_loss(out, at, bag_mask[sel], weight, args)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 opt.step()
                 total += float(loss.detach())
                 steps += 1
-        log(f'epoch {epoch + 1}: loss {total / max(steps, 1):.4f}')
+                lines += len(sel)
+                if time.monotonic() - last >= args.progress_every:
+                    last = time.monotonic()
+                    eta = f', epoch ETA {(last - epoch_start) * (epoch_lines / lines - 1):.0f} s' if epoch_lines else ''
+                    log(f'  epoch {epoch + 1}/{args.epochs} part {part + 1}: {lines} lines'
+                        + (f' of {epoch_lines}' if epoch_lines else '') + f', {steps} steps, loss {total / steps:.4f}, '
+                        f'{last - started:.0f} s{eta}')
+        epoch_lines = lines
+        log(f'epoch {epoch + 1}/{args.epochs}: loss {total / max(steps, 1):.4f}, {time.monotonic() - epoch_start:.0f} s, '
+            f'total {time.monotonic() - started:.0f} s, '
+            f'ETA {(time.monotonic() - started) / (epoch + 1 - first) * (args.epochs - epoch - 1):.0f} s')
+        if snapshot:
+            snapshot(model, opt, epoch)
+            last = time.monotonic()
     return model
 
 
@@ -380,7 +501,7 @@ def parser(description):
     p.add_argument('--reach', type=int, default=24, help='line half length, tokens')
     p.add_argument('--band', type=int, default=3, help='positive bag half width, tokens')
     p.add_argument('--negative-from', type=int, default=16, help='negatives at least this many tokens from any plane')
-    p.add_argument('--test', nargs='+', default=['fit1000_17500_9000_19000:14'], help='test folds, <slice>:<trace>')
+    p.add_argument('--test', nargs='+', default=['r04_fit1000:2'], help='test folds, <slice>:<trace>')
     p.add_argument('--test-margin', type=float, default=1024., help='level-0 voxels between training cells and test vertices')
     p.add_argument('--random-negatives', type=int, default=0,
                    help='non-empty random cells in the planes\' z range, negatives if --negative-from from every plane')
@@ -390,6 +511,11 @@ def parser(description):
     p.add_argument('--negative-weight', type=float, default=1.0,
                    help='weight of the negatives\' fold loss (< 1: rather false folds than missed ones)')
     p.add_argument('--strength-weight', type=float, default=1.0)
+    p.add_argument('--planes3', action='store_true',
+                   help='three-plane model targets (fold_planes3.tsv next to --planes): plane normal, unordered limb '
+                        'pair, peak; positive lines weighted by turn_weight (implies --plane)')
+    p.add_argument('--limb-weight', type=float, default=1.0)
+    p.add_argument('--peak-weight', type=float, default=1.0)
     p.add_argument('--normal-weight', type=float, default=1.0)
     p.add_argument('--hidden', type=int, default=512)
     p.add_argument('--layers', type=int, default=0, help='0: linear probe')
@@ -397,6 +523,13 @@ def parser(description):
     p.add_argument('--epochs', type=int, default=30)
     p.add_argument('--batch', type=int, default=256, help='lines per batch')
     p.add_argument('--lr', type=float, default=1e-3)
+    p.add_argument('--progress-every', type=float, default=60, help='seconds between training progress lines')
+    p.add_argument('--localize', choices=('none', 'argmax', 'heatmap'), default='heatmap',
+                   help='also push the band tokens away from the chosen one towards no fold (argmax: >= 2 tokens away) '
+                        'or towards a Gaussian around it (heatmap); fold logit only')
+    p.add_argument('--localize-weight', type=float, default=1.0)
+    p.add_argument('--localize-sigma', type=float, default=1.0, help='heatmap width, tokens')
+    p.add_argument('--resume', help='probe directory whose probe.pt to continue training from (up to --epochs)')
     p.add_argument('--input-dropout', type=float, default=0, help='dropout on the input token channels (training)')
     p.add_argument('--weight-decay', type=float, default=0.05)
     p.add_argument('--seed', type=int, default=0)
@@ -420,6 +553,7 @@ def save(model, report, args, log=print):
 
 def main(argv=None):
     args = parser(__doc__.split('\n\n')[0]).parse_args(argv)
+    args.plane |= args.planes3
     torch.set_num_threads(min(args.threads, 8))
     log = lambda s: print(s, flush=True)
     d = extract(args, log)

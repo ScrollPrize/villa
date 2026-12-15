@@ -26,7 +26,9 @@ union of a view's crop interiors:
 
 Per token and draw either one random available version (probability --single) or a Dirichlet(1)-weighted blend of the
 available ones. The plane-normal target is rotated into the crop frame (crop x, y, z; the stored embedding's frame is
-the volume's x, y, z). Views stream in shards of --shard-views. Reported: the test views (``test_rotated``, first
+the volume's x, y, z). Views stream in shards of --shard-views. A view's role comes from the geometry, not the
+directory it was generated into: views holding a test line's plane token are test views, all others train views (so
+the test folds can change without regenerating). Reported: the test views (``test_rotated``, first
 available version, one fixed negative draw) and the stored embedding's test lines of ``fold_probe``.
 """
 import json
@@ -42,8 +44,8 @@ import torch
 
 from dinovol_2.eval.embed_volume import global_normalization, quantize
 from dinovol_2.eval.napari_visualizer import _configure_backbone_for_spatial_shape, load_backbone_from_checkpoint
-from dinovol_2.folds.fold_probe import (OFFSETS3, chosen, evaluate, extract, fit, load_planes, parser, save, sym6,
-                                         unsym6)
+from dinovol_2.folds.fold_probe import (OFFSETS3, chosen, evaluate, extract, fit, geometry_report, load_planes, parser,
+                                         plane_targets, save)
 from dinovol_2.winding.crossings import crop_grid, to_crop
 from dinovol_2.winding.features import prefetched
 
@@ -126,6 +128,18 @@ class Views:
             crops.append(crop)
             empties.append(crop.reshape(g, self.patch, g, self.patch, g, self.patch).max(axis=(1, 3, 5)) == 0)
         return crops, empties, dict(axes=axes, centre=centre, shifts=shifts)
+
+    def holds(self, view, split):
+        """Whether a stored view holds the plane token of any line of `split` (its role: test views are those that
+        hold test lines, whatever the store directory they were generated into)."""
+        g = self.grid
+        own = self.lines(split, 0)
+        own = own[np.linalg.norm(self.xyz[own] - view['centre'], axis=1) < self.token * (g + 2 * self.args.shift)]
+        if not len(own):
+            return False
+        pos = np.floor(to_crop(self.xyz[own], view['centre'], view['axes'], self.scale, self.size) / self.patch)
+        empties = [s.reshape(g, g, g) == 0 for s in view['s']]
+        return bool((self.held(pos.astype(np.int64), view['shifts'], empties) >= 0).any())
 
     def candidates(self, view, split, band, negative_from):
         """Training candidates of a stored view (axes, centre, shifts, s: per crop token scales, 0 = empty), in the
@@ -241,37 +255,43 @@ def generate(args, views, embedders, jobs, store, log=print):
 
 
 class Versions:
-    """Stored token versions on the training device: int8 (n, ..., crops, parts, channels) and scales (n, ..., crops,
-    parts; 0 = none), parts: the position's token (1) or its 3x3x3 neighbourhood (27, centre in the middle). take()
-    blends per position, all parts with the same weights: one random version available at the centre with probability
-    `single`, else Dirichlet(1) weights over those; first() takes the first available. Returns (..., parts *
-    channels)."""
+    """Token versions on the training device as rows of a table: `q` int8 (rows, channels), `s` float16 scales (rows;
+    row 0: the zero token, scale 0, standing for a missing version), `index` (n, ..., crops, parts) the rows per
+    position, crop and part (the token, or its 3x3x3 neighbourhood: 27, centre in the middle), so neighbourhoods are
+    never stored expanded. take() blends per position, all parts with the same weights: one random version available
+    at the centre with probability `single`, else Dirichlet(1) weights over those; first() takes the first available.
+    Returns (..., parts * channels)."""
 
-    def __init__(self, q, s, single):
-        self.q, self.s, self.single = q, s, single
-        self.channels, self.device = q.shape[-2] * q.shape[-1], q.device
-        self.centre = s.shape[-1] // 2
+    def __init__(self, q, s, index, single):
+        self.q, self.s, self.index, self.single = q, s, index, single
+        self.channels, self.device = index.shape[-1] * q.shape[-1], q.device
+        self.centre = index.shape[-1] // 2
 
     def __len__(self):
-        return len(self.q)
+        return len(self.index)
+
+    def available(self, sel=slice(None)):
+        """(n, ..., crops): the crop's version exists at the centre."""
+        return self.s[self.index[sel][..., self.centre]] > 0
 
     def _blend(self, sel, w):
-        q, s = self.q[sel], self.s[sel].float()
+        rows = self.index[sel]
+        q, s = self.q[rows], self.s[rows].float()
         w = w * (s[..., self.centre] > 0)
         w = w / w.sum(-1, keepdim=True).clamp_min(1e-12)
         out = (q.float() * (w[..., None] * s)[..., None]).sum(-3)
         return out.reshape(*out.shape[:-2], -1)
 
     def take(self, sel, generator=None):
-        s = self.s[sel][..., self.centre]
-        w = -torch.log(torch.rand(s.shape, device=self.device, generator=generator).clamp_min(1e-12))  # Exp(1)
-        one = torch.rand(s.shape[:-1], device=self.device, generator=generator) < self.single
-        w_one = torch.zeros_like(w).scatter_(-1, (w * (s > 0)).argmax(-1, keepdim=True), 1.0)
+        ok = self.available(sel)
+        w = -torch.log(torch.rand(ok.shape, device=self.device, generator=generator).clamp_min(1e-12))  # Exp(1)
+        one = torch.rand(ok.shape[:-1], device=self.device, generator=generator) < self.single
+        w_one = torch.zeros_like(w).scatter_(-1, (w * ok).argmax(-1, keepdim=True), 1.0)
         return self._blend(sel, torch.where(one[..., None], w_one, w))
 
     def first(self, sel):
-        s = self.s[sel][..., self.centre]
-        w = torch.zeros(s.shape, device=self.device).scatter_(-1, (s > 0).float().argmax(-1, keepdim=True), 1.0)
+        ok = self.available(sel)
+        w = torch.zeros(ok.shape, device=self.device).scatter_(-1, ok.float().argmax(-1, keepdim=True), 1.0)
         return self._blend(sel, w)
 
 
@@ -312,71 +332,90 @@ class Stream:
     """Training samples streamed from a full-crop store (one split). At start the geometry and scales of every view
     give its candidates (Views.candidates: positive bags, negative pools); each pass then reads the views in shards of
     --shard-views (shuffled per pass; the next shard is read while one trains), draws --negatives-per-view new negatives
-    per view and gathers the token versions of the bags and negatives. Targets: turn strength and the plane normal in
-    the crop frame."""
+    per view and gathers the token versions of the bags and negatives. Targets: fold_probe.plane_targets in the crop
+    frame."""
 
     def __init__(self, store, split, args, planes, d, placement, log=print, views=0):
         self.args, self.split = args, split
-        self.files = sorted((store / split).glob('*.npz'), key=lambda f: f.stat().st_mtime)[:views or None]
-        first = read_npz(self.files[0], ('s',))['s']
+        files = sorted(store.glob('*/*.npz'), key=lambda f: f.stat().st_mtime)  # all views; roles by geometry
+        first = read_npz(files[0], ('s',))['s']
         grid = round(first.shape[1] ** (1 / 3))
         self.views = Views(args, planes, d, placement, None, args.crop // grid, volume=False)
-        self.ev = planes['normal'][planes['data']]
+        self.planes = planes
         if args.pool not in ('token', 'cat3'):
             raise SystemExit(f'--pool {args.pool}: the store streams token or cat3')
         self.offsets = (OFFSETS3 @ [grid * grid, grid, 1] if args.pool == 'cat3' else np.zeros(1)).astype(np.int64)
-        self.strength = planes['strength'][planes['data']]
 
         def candidates(f):
             v = read_npz(f, ('axes', 'centre', 'shifts', 's'))
+            if self.views.holds(v, 'test') != (split == 'test'):  # test views: those holding test lines
+                return None
             c = self.views.candidates(v, split, args.band, args.negative_from)
-            c['normal'] = sym6(self.ev[c['lines']] @ v['axes'].T).astype(np.float32)
+            c['target'] = plane_targets(args, planes, c['lines'], v['axes'])  # in the crop frame
             # tokens mapped once for all passes (pages stay mapped; torch indexing runs without the GIL)
             r = read_npz(f, ('q', 's'), mmap=True)
             c['q'], c['s'] = (torch.from_numpy(np.asarray(r[n])) for n in ('q', 's'))
             return c
 
-        started = time.monotonic()
+        started, self.cands, self.files, self.log = time.monotonic(), [], [], log
         with ThreadPoolExecutor(args.threads) as pool:
-            self.cands = list(pool.map(candidates, self.files))
+            for i in range(0, len(files), 1000):
+                for f, c in zip(files[i:i + 1000], pool.map(candidates, files[i:i + 1000])):
+                    if c is not None and not (views and len(self.files) >= views):
+                        self.files.append(f)
+                        self.cands.append(c)
+                log(f'{split}: {len(self.files)} views of {min(i + 1000, len(files))}/{len(files)} checked, '
+                    f'{time.monotonic() - started:.0f} s')
         log(f'{split}: {len(self.files)} views, {sum(len(c["lines"]) for c in self.cands)} positive bags per pass, '
             f'candidates in {time.monotonic() - started:.0f} s')
 
     def _view(self, k, rng):
-        """Bag and negative token versions of view k (fresh negatives from `rng`)."""
+        """View k's needed token rows (each once) and the bag and negative indices into them (fresh negatives from
+        `rng`; index 0 = missing): q (rows, channels), s (rows,), bags (lines, band, crops, parts), negatives (n,
+        crops, parts)."""
         c = self.cands[k]
         neg = Views.draw(c, rng, self.args.negatives_per_view)
         crops, tokens, channels = c['q'].shape
-        q_all, s_all = c['q'].view(crops * tokens, channels), c['s'].view(crops * tokens)
         base = (np.arange(crops) * tokens)[:, None]
 
-        def gather(idx):  # (..., crops) flat indices -> (..., crops, parts, channels), (..., crops, parts)
-            # rows of the flattened (crops * tokens) arrays; centres are interior, so neighbours are inside the crop
-            safe = np.where(idx >= 0, idx, tokens // 2)  # missing versions (zeroed below) read an interior token
-            at = torch.from_numpy((safe[..., None] + self.offsets + base).reshape(-1))
-            shape = (*idx.shape, len(self.offsets))
-            q = q_all.index_select(0, at).view(*shape, channels).numpy()
-            s = s_all.index_select(0, at).view(shape).numpy()
-            q[idx < 0], s[idx < 0] = 0, 0
-            return q, s
+        def rows(idx):  # (..., crops) flat token indices -> (..., crops, parts) rows of the (crops * tokens) arrays
+            # centres are interior, so neighbours are inside the crop
+            return np.where((idx >= 0)[..., None], np.maximum(idx, 0)[..., None] + self.offsets + base, -1)
 
-        return gather(c['bags']), gather(neg)
+        bag_rows, neg_rows = rows(c['bags']), rows(neg)
+        both = np.concatenate([bag_rows.reshape(-1), neg_rows.reshape(-1)])
+        need, inverse = np.unique(both, return_inverse=True)
+        inverse = inverse + 1 - int(len(need) > 0 and need[0] < 0)  # rows 1.. of the view's table; -1 -> 0 (zero)
+        need = need[need >= 0]
+        at = torch.from_numpy(need)
+        q = c['q'].view(crops * tokens, channels).index_select(0, at).numpy()
+        s = c['s'].view(crops * tokens).index_select(0, at).numpy()
+        n = bag_rows.size
+        return q, s, inverse[:n].reshape(bag_rows.shape), inverse[n:].reshape(neg_rows.shape)
 
     def _shard(self, ks, seed):
+        for k in ks:  # sequential readahead of the shard's files (the store need not fit the page cache)
+            fd = os.open(self.files[k], os.O_RDONLY)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+            os.close(fd)
         with ThreadPoolExecutor(self.args.threads) as pool:
             parts = list(pool.map(lambda k: self._view(k, np.random.default_rng([seed, int(k)])), ks))
-        cat = lambda i, j: np.concatenate([p[i][j] for p in parts])
-        return (cat(0, 0), cat(0, 1), cat(1, 0), cat(1, 1), np.concatenate([self.cands[k]['lines'] for k in ks]),
-                np.concatenate([self.cands[k]['normal'] for k in ks]))
+        start = np.cumsum([0] + [len(p[0]) for p in parts])  # row offsets; the shard's row 0 is the zero token
+        shift = lambda index, o: np.where(index > 0, index + o, 0)
+        q = np.concatenate([np.zeros((1, parts[0][0].shape[1]), np.int8)] + [p[0] for p in parts])
+        s = np.concatenate([np.zeros(1, np.float16)] + [p[1] for p in parts])
+        bags = np.concatenate([shift(p[2], o) for p, o in zip(parts, start)])
+        negs = np.concatenate([shift(p[3], o) for p, o in zip(parts, start)])
+        target = {n: np.concatenate([self.cands[k]['target'][n] for k in ks]) for n in self.cands[ks[0]]['target']}
+        return q, s, bags, negs, target
 
     def _device(self, shard, device):
-        bag_q, bag_s, neg_q, neg_s, lines, normal = shard
+        q, s, bag_index, neg_index, target = shard
         t = lambda a: torch.from_numpy(a).to(device)
-        bag_s = t(bag_s)
-        bags = Versions(t(bag_q), bag_s, self.args.single)
-        return (bags, (bag_s[..., bags.centre] > 0).any(-1),
-                dict(strength=t(self.strength[lines].astype(np.float32)), normal=t(normal)),
-                Versions(t(neg_q), t(neg_s), self.args.single))
+        q, s = t(q), t(s)
+        bags = Versions(q, s, t(bag_index), self.args.single)
+        return (bags, bags.available().any(-1), {k: t(v) for k, v in target.items()},
+                Versions(q, s, t(neg_index), self.args.single))
 
     def parts(self, epoch, device):
         """One pass in shards on `device`: (bags, bag_mask, target, negatives), as fold_probe.fit takes."""
@@ -385,7 +424,10 @@ class Stream:
         with ThreadPoolExecutor(1) as ahead:
             pending = ahead.submit(self._shard, shards[0], [self.args.seed, epoch, 0])
             for n in range(len(shards)):
+                waited = time.monotonic()
                 shard = pending.result()
+                self.log(f'  shard {n + 1}/{len(shards)} ({len(shards[n])} views): waited {time.monotonic() - waited:.0f} s '
+                         f'for its tokens')
                 if n + 1 < len(shards):
                     pending = ahead.submit(self._shard, shards[n + 1], [self.args.seed, epoch, n + 1])
                 yield self._device(shard, device)
@@ -394,13 +436,12 @@ class Stream:
         """All views as one fixed sample (evaluation): dict(views, bags, mask, rows, normal, negatives)."""
         fixed = [self.args.seed, 2 ** 31]  # one fixed negative draw, apart from the training passes' draws
         bags, mask, target, negs = self._device(self._shard(np.arange(len(self.files)), fixed), device)
-        return dict(views=len(self.files), bags=bags, mask=mask, strength=target['strength'], normal=target['normal'],
-                    negatives=negs)
+        return dict(views=len(self.files), bags=bags, mask=mask, target=target, negatives=negs)
 
 
-def evaluate_views(model, data, strength, args):
+def evaluate_views(model, data, args):
     """Test views (first available version per token): positive-bag miss rate (band maximum < 0.5), negative
-    false-fold rate, and at the chosen token the median turn-strength and plane-normal errors (deg)."""
+    false-fold rate, and at the chosen token the median geometry errors (fold_probe.geometry_report)."""
     model.eval()
     bags, negs = data['bags'], data['negatives']
     batches = lambda n, size: [torch.arange(i, min(i + size, n), device=bags.device) for i in range(0, n, size)]
@@ -412,11 +453,9 @@ def evaluate_views(model, data, strength, args):
                       bag_miss_percent=float(100 * (prob.amax(1) < 0.5).float().mean()),
                       negative_false_fold_percent=float(100 * (neg >= 0.5).mean()))
         if args.plane:
-            at, _ = chosen(out, dict(strength=strength, normal=data['normal']), data['mask'], args)
+            at, _ = chosen(out, data['target'], data['mask'], args)
             o = out[torch.arange(len(out), device=out.device), at].cpu().double().numpy()
-            cos = np.abs((unsym6(o[:, 2:8]) * unsym6(data['normal'].cpu().double().numpy())).sum(1))
-            report.update(strength_error_deg_median=float(np.median(180 * np.abs(o[:, 1] - strength.cpu().numpy()))),
-                          plane_normal_error_deg_median=float(np.median(np.degrees(np.arccos(np.clip(cos, 0, 1))))))
+            report.update(geometry_report(o, {k: v.cpu().double().numpy() for k, v in data['target'].items()}, args))
     return report
 
 
@@ -429,11 +468,19 @@ def train_and_report(args, store, d, planes, out, log):
     test = Stream(store, 'test', args, planes, d, placement, log)
     started = time.monotonic()
     channels = int(attrs['outputs']['tokens']['shape_zyxc'][3]) * len(train.offsets)
-    model = fit(lambda epoch: train.parts(epoch, device), channels, device, args, log)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def snapshot(model, optimizer, epoch):  # probe.pt as save() writes it (fold_render reads it), after every epoch
+        torch.save(dict(state=model.state_dict(), optimizer=optimizer.state_dict(),
+                        settings=vars(args) | dict(out=str(out), epochs_done=epoch + 1)), out / 'probe.pt.part')
+        (out / 'probe.pt.part').replace(out / 'probe.pt')  # complete files only
+        log(f'  snapshot {out / "probe.pt"} (epoch {epoch + 1})')
+
+    model = fit(lambda epoch: train.parts(epoch, device), channels, device, args, log, snapshot)
     log(f'training {time.monotonic() - started:.0f} s')
     report = evaluate(model, d, args, device)
     data = test.whole(device)
-    report['test_rotated'] = evaluate_views(model, data, data['strength'], args)
+    report['test_rotated'] = evaluate_views(model, data, args)
     args.out = str(out)
     save(model, report, args, log)
     log(f"views {len(train.files)}: test_rotated " + json.dumps({k: round(v, 3) for k, v in report['test_rotated'].items()}))
@@ -463,20 +510,21 @@ def main(argv=None):
                    help='probability of one unblended version per token (the export: 35 %% of tokens)')
     p.add_argument('--read-threads', type=int, default=4, help='crop reader threads per GPU')
     args = p.parse_args(argv)
+    args.plane |= args.planes3
     torch.set_num_threads(min(args.threads, 8))
     log = lambda s: print(s, flush=True)
     d = extract(args, log, tokens=None if args.generate_only else 'test')
     store, out = Path(args.store), Path(args.out)
-    settings = {k: getattr(args, k) for k in STORE_KEYS}
-    if (store / 'meta.json').exists():
-        if json.loads((store / 'meta.json').read_text()) != settings:
-            raise SystemExit(f'{store}: generated with other settings ({store / "meta.json"})')
-    else:
-        (store / 'train').mkdir(parents=True)
-        (store / 'test').mkdir()
-        (store / 'meta.json').write_text(json.dumps(settings, indent=1))
-    planes = load_planes(args.planes, args.test)
-    if args.generate or args.generate_test:
+    planes = load_planes(args.planes, args.test, args.planes3)
+    if args.generate or args.generate_test:  # appending needs the same generation settings
+        settings = {k: getattr(args, k) for k in STORE_KEYS}
+        if (store / 'meta.json').exists():
+            if json.loads((store / 'meta.json').read_text()) != settings:
+                raise SystemExit(f'{store}: generated with other settings ({store / "meta.json"})')
+        else:
+            (store / 'train').mkdir(parents=True)
+            (store / 'test').mkdir()
+            (store / 'meta.json').write_text(json.dumps(settings, indent=1))
         attrs = json.loads((Path(args.embedding) / '.zattrs').read_text())
         checkpoint = attrs['checkpoint'] if args.checkpoint == 'embedding' else args.checkpoint
         embedders = [Embedder(checkpoint, attrs, args.crop, gpu) for gpu in args.embed_devices]
