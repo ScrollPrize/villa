@@ -2,7 +2,8 @@
 
 Pages (uint8, one pixel = one embedding token, i.e. the slice's pixels binned by the token size): ``ct`` (the
 slice's CT, mean over each bin), ``fold`` (the painted fold traces, max over each bin), then one fold probability page
-per probe (255 = probability 1; 0 where the embedding is empty).
+per probe (255 = probability 1; 0 where the embedding is empty), and for --plane probes their turn strength |Theta| / 180
+(255 = 180 deg).
 """
 import argparse
 import json
@@ -56,14 +57,20 @@ def main(argv=None):
         if s['pool'] not in features:
             features[s['pool']] = cell_features(args.embedding, cells, s['pool'], args.threads)
         x, empty = features[s['pool']]
-        model = head_model(x.shape[1], s['hidden'], s['layers'], s['dropout'], classes=1)
+        classes = int(list(saved['state'].values())[-1].shape[0])  # the last layer's bias
+        model = head_model(x.shape[1], s['hidden'], s['layers'], s['dropout'], classes=classes)
         model.load_state_dict(saved['state'])
         model = model.to(device).eval()
         with torch.no_grad():
-            prob = torch.cat([torch.sigmoid(model(torch.from_numpy(x[i:i + 65536]).to(device).float())).squeeze(-1)
-                              for i in range(0, len(x), 65536)]).cpu().numpy()
-        prob[empty] = 0
-        layers[probe.name] = np.round(255 * prob.reshape(h, w)).astype(np.uint8)
+            out = torch.cat([model(torch.from_numpy(x[i:i + 65536]).to(device).float())
+                             for i in range(0, len(x), 65536)]).cpu().numpy()
+        out[empty] = 0
+        layers[probe.name] = np.round(255 / (1 + np.exp(-out[:, 0].reshape(h, w)))).astype(np.uint8)
+        layers[probe.name][empty.reshape(h, w)] = 0
+        if classes > 1:  # plane outputs: the turn strength |Theta| / 180
+            strength = np.clip(out[:, 1], 0, 1)
+            strength[empty] = 0
+            layers[probe.name + '-strength'] = np.round(255 * strength.reshape(h, w)).astype(np.uint8)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with tifffile.TiffWriter(args.out) as tif:
         for name, image in layers.items():
