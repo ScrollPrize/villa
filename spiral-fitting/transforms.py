@@ -17,6 +17,7 @@ from flow_fields import (
     BSplineFlowField,
     CartesianFlowField,
     CylindricalFlowField,
+    smooth_z_component_grad_,
 )
 from gap_parameterization import (
     calibrated_gap_softplus_scale,
@@ -671,6 +672,13 @@ class SpiralAndTransform(nn.Module):
             float(sigma_voxels) / cell_voxels,
             float(across_sigma_voxels) / cell_voxels,
             float(low_res_sigma_voxels or 0.0) / cell_voxels)
+
+    def smooth_flow_z_channel_grad_(self, sigma_voxels):
+        """Extra Gaussian smoothing of the flow lattices' z-component
+        gradient only (flow_fields.smooth_z_component_grad_); width in
+        scroll voxels of the flow frame."""
+        cell_voxels = float(self.cfg['model_flow_voxel_resolution'])
+        smooth_z_component_grad_(self.flow_field, float(sigma_voxels) / cell_voxels)
 
     def describe_flow_grad_smoothing(self, sigma_voxels, across_sigma_voxels=0.0,
                                      low_res_sigma_voxels=0.0):

@@ -26,7 +26,8 @@ _ENUMS = {
     "loss_gap_fine_residual_norm": ["l2", "l1"],
     "loss_gap_surface_smoothness_space": ["table", "slice"],
     "dt_target_mode": ["strip_median", "whole_object_quantile"],
-    "loss_flow_strain_hinge_mode": ["eig", "zz", "map"],
+    "loss_flow_strain_hinge_mode": ["eig", "zz", "map", "sv"],
+    "optimizer_flow_shared_second_moment_mode": ["stage", "channel", "tensor"],
     "spiral_outward_sense": ["CW", "ACW"],
 }
 
@@ -419,6 +420,31 @@ class Config:
         self.optimizer_flow_lazy_moments = False
         self.optimizer_flow_shared_second_moment = False
         self.optimizer_flow_shared_second_moment_clip_quantile = 0.99
+        # Sharing blocks of the shared second moment: "stage" (per flow slab,
+        # all components; the original behaviour), "channel" (per slab and
+        # vector component) or "tensor" (whole lattice); and a step gain.
+        self.optimizer_flow_shared_second_moment_mode = "stage"
+        self.optimizer_flow_shared_second_moment_gain = 1.0
+        # Exponential moving average of the model parameters (decay 0 = off),
+        # updated after every optimizer step from the start step on; the final
+        # checkpoint and outputs use the averaged weights and the raw final
+        # weights are saved as checkpoint_<suffix>_raw.ckpt.
+        self.optimizer_flow_ema_decay = 0.0
+        self.optimizer_flow_ema_start_step = 0
+        # Coarse-to-fine schedule of the along-sheet smoothing width: from the
+        # initial width (0 = no schedule) geometrically down to
+        # optimizer_flow_grad_smoothing_sigma_voxels at schedule_steps.
+        self.optimizer_flow_grad_smoothing_initial_sigma_voxels = 0.0
+        self.optimizer_flow_grad_smoothing_schedule_steps = 0
+        # Extra Gaussian smoothing of the z-component gradient only, along z,
+        # around rings and across rings (0 = off); applied after the regular
+        # smoothing, independent of optimizer_flow_grad_smoothing.
+        self.optimizer_flow_grad_smoothing_z_channel_sigma_voxels = 0.0
+        # Coarse-first schedule: for the first N steps the low-resolution
+        # lattice trains at optimizer_flow_coarse_first_lr_scale and the
+        # high-resolution one is frozen (0 = off).
+        self.optimizer_flow_coarse_first_steps = 0
+        self.optimizer_flow_coarse_first_lr_scale = 0.2
         self.optimizer_flow_grad_clip_median_multiple = 0.0
         self.model_num_flow_integration_steps = 3
         self.model_flow_integration_solver = "rk4"
@@ -596,7 +622,8 @@ class Config:
         self.loss_flow_strain_hinge_z_margin = 64.0
         self.sample_count_flow_strain_hinge_points = 32768
         # mode 'map': hinge on |log(d sz / d z)| of the integrated slice -> spiral map (central difference of
-        # loss_flow_strain_hinge_map_epsilon voxels) beyond loss_flow_strain_hinge_map_threshold.
+        # loss_flow_strain_hinge_map_epsilon voxels) beyond loss_flow_strain_hinge_map_threshold; mode 'sv': the same
+        # hinge on |log sigma_i|, sigma_i the singular values of the flow diffeomorphism's Jacobian (rotation-invariant).
         self.loss_flow_strain_hinge_map_threshold = 2.0
         self.loss_flow_strain_hinge_map_epsilon = 0.5
         self.optimizer_weight_decay_gap_expander = 0.01

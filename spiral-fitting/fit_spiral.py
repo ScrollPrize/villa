@@ -123,7 +123,7 @@ from satisfaction_metrics import (
 )
 from visualization import overlay_patches_on_slices
 from transforms import SpiralAndTransform
-from flow_strain import flow_strain_hinge_loss, map_dzz_hinge_loss
+from flow_strain import flow_strain_hinge_loss, map_dzz_hinge_loss, sv_hinge_loss
 from theta_crossing_map import ThetaCrossingMap
 from winding_supervision import (
     get_winding_inference_losses,
@@ -1709,6 +1709,11 @@ class FitContext:
         Returns (low-res scale, high-res scale)."""
         high_res_scale = get_flow_field_high_res_lr_scale(self.config, iteration)
         low_res_scale = get_flow_field_low_res_lr_scale(self.config)
+        # Coarse-first schedule: only the low-resolution lattice trains for
+        # the first optimizer_flow_coarse_first_steps steps.
+        if int(iteration) < int(self.config.get('optimizer_flow_coarse_first_steps', 0) or 0):
+            low_res_scale = float(self.config.get('optimizer_flow_coarse_first_lr_scale', 0.2))
+            high_res_scale = 0.0
         # The base group (pitch and shell parameters) carries the scheduled
         # optimizer_learning_rate unscaled; both flow groups hang off it.
         base_group = self.optimiser.param_groups[0]
@@ -1725,10 +1730,14 @@ class FitContext:
             self.config.get('optimizer_flow_shared_second_moment', False))
         clip_quantile = self.config.get(
             'optimizer_flow_shared_second_moment_clip_quantile', 0.99)
+        shared_mode = self.config.get('optimizer_flow_shared_second_moment_mode', 'stage') or 'stage'
+        shared_gain = float(self.config.get('optimizer_flow_shared_second_moment_gain', 1.0))
         for group in (low_res_group, high_res_group):
             group['lazy_moments'] = lazy_moments
             group['shared_second_moment'] = shared_second_moment
             group['shared_second_moment_clip_quantile'] = clip_quantile
+            group['shared_second_moment_mode'] = shared_mode
+            group['shared_second_moment_gain'] = shared_gain
         for group, scale in ((low_res_group, low_res_scale), (high_res_group, high_res_scale)):
             set_optimizer_group_lr_scale(
                 self.optimiser,
@@ -1760,9 +1769,19 @@ class FitContext:
                   'cells whose Adam second moment has decayed, so their first '
                   'step is far larger than the tail warrants')
 
-    def _flow_grad_smoothing_widths(self):
-        """(along-sheet, across-ring, low-res along-sheet) widths in voxels."""
+    def _flow_grad_smoothing_widths(self, iteration=None):
+        """(along-sheet, across-ring, low-res along-sheet) widths in voxels.
+        With optimizer_flow_grad_smoothing_initial_sigma_voxels > 0 the
+        along-sheet width at ``iteration`` follows the geometric
+        coarse-to-fine schedule initial -> sigma over schedule_steps
+        (``iteration`` None: the step-0 width)."""
         along = float(self.config['optimizer_flow_grad_smoothing_sigma_voxels'])
+        initial = float(self.config.get(
+            'optimizer_flow_grad_smoothing_initial_sigma_voxels', 0.0) or 0.0)
+        if initial > 0.0 and along > 0.0:
+            steps = max(1, int(self.config.get('optimizer_flow_grad_smoothing_schedule_steps', 0) or 0))
+            fraction = min(1.0, max(0.0, float(iteration or 0) / steps))
+            along = initial * (along / initial) ** fraction
         across = float(self.config.get(
             'optimizer_flow_grad_smoothing_across_sigma_voxels', 0.0) or 0.0)
         low_res = float(self.config.get(
@@ -1789,6 +1808,37 @@ class FitContext:
                 torch.nan_to_num_(p.grad, nan=0.0, posinf=0.0, neginf=0.0)
         self.nonfinite_grad_steps += step_had_nonfinite.to(self.nonfinite_grad_steps.dtype)
 
+    def _update_parameter_ema(self, iteration):
+        """optimizer_flow_ema_decay: EMA of every model parameter, started
+        (initialised to the current values) after the step of iteration
+        optimizer_flow_ema_start_step."""
+        decay = float(self.config.get('optimizer_flow_ema_decay', 0.0) or 0.0)
+        if decay <= 0.0:
+            return
+        if int(iteration) < int(self.config.get('optimizer_flow_ema_start_step', 0) or 0):
+            return
+        params = [p for p in self.spiral_and_transform.parameters()]
+        ema = getattr(self, '_parameter_ema', None)
+        with torch.no_grad():
+            if ema is None or len(ema) != len(params) or any(
+                    e.shape != p.shape for e, p in zip(ema, params)):
+                self._parameter_ema = [p.detach().clone() for p in params]
+                if self.dist.is_main_process:
+                    print(f'step {iteration}: parameter EMA started (decay {decay})')
+                return
+            torch._foreach_lerp_(ema, [p.detach() for p in params], 1.0 - decay)
+
+    def _swap_in_parameter_ema(self):
+        """Copy the parameter EMA into the model; False when there is none."""
+        ema = getattr(self, '_parameter_ema', None)
+        if ema is None:
+            return False
+        with torch.no_grad():
+            for e, p in zip(ema, self.spiral_and_transform.parameters()):
+                p.copy_(e)
+        self._parameter_ema = None
+        return True
+
     def _flow_z_step_scale(self):
         if not self.config.get('optimizer_flow_z_step_isotropic', False):
             return 1.0
@@ -1809,6 +1859,15 @@ class FitContext:
         margin = float(self.config.get('loss_flow_strain_hinge_z_margin', 64.0))
         z_lo = max(float(sat.flow_min_corner_zyx[0]), float(self.z_begin) - margin)
         z_hi = min(float(sat.flow_max_corner_zyx[0]), float(self.z_end) + margin)
+        if self.config.get('loss_flow_strain_hinge_mode', 'zz') == 'sv':
+            return sv_hinge_loss(
+                self.slice_to_spiral_transform,
+                sat.flow_min_corner_zyx, sat.flow_max_corner_zyx,
+                int(self.config.get('sample_count_flow_strain_hinge_points', 32768)),
+                z_lo, z_hi,
+                float(self.config.get('loss_flow_strain_hinge_map_threshold', 2.0)),
+                eps_voxels=float(self.config.get('loss_flow_strain_hinge_map_epsilon', 0.5)),
+                generator=gen, with_metrics=with_metrics)
         if self.config.get('loss_flow_strain_hinge_mode', 'zz') == 'map':
             return map_dzz_hinge_loss(
                 self.slice_to_spiral_transform, sat.umbilicus_transform,
@@ -1888,7 +1947,13 @@ class FitContext:
                     payload[prefix + 'updated_fraction'] = updated
                     for c, v in enumerate(voxels):
                         payload[prefix + f'update_rms_vox_{component_names[c]}'] = v
-                    if entry['scale'] is not None:
+                    if entry['scale'] is not None and entry['scale'].dim() == 2:
+                        scales = [float(v) for v in entry['scale'][stage].cpu()]
+                        parts.append('shared scale ' + ' '.join(
+                            f'{component_names[c]}={v:.3e}' for c, v in enumerate(scales)))
+                        for c, v in enumerate(scales):
+                            payload[prefix + f'shared_scale_{component_names[c]}'] = v
+                    elif entry['scale'] is not None:
                         scale = float(entry['scale'][stage])
                         parts.append(f'shared scale {scale:.3e}')
                         payload[prefix + 'shared_scale'] = scale
@@ -3759,7 +3824,13 @@ class FitContext:
             # After the all-reduce (smoothing is linear, and every rank then
             # smooths identical gradients).
             self.step_timer.start('smooth')
-            self.spiral_and_transform.smooth_flow_grad_(*self._flow_grad_smoothing_widths())
+            self.spiral_and_transform.smooth_flow_grad_(*self._flow_grad_smoothing_widths(iteration))
+            self.step_timer.stop('smooth')
+        z_channel_sigma = float(self.config.get(
+            'optimizer_flow_grad_smoothing_z_channel_sigma_voxels', 0.0) or 0.0)
+        if z_channel_sigma > 0.0:
+            self.step_timer.start('smooth')
+            self.spiral_and_transform.smooth_flow_z_channel_grad_(z_channel_sigma)
             self.step_timer.stop('smooth')
 
         # The unset-potential hard error is deferred off the sampler hot path
@@ -3777,6 +3848,7 @@ class FitContext:
                 for p, before in zip(self.spiral_and_transform.flow_field.flows, flow_z_before):
                     p[:, 0] = before + (p[:, 0] - before) * z_step_scale
             del flow_z_before
+        self._update_parameter_ema(iteration)
         self.step_timer.stop('opt')
         self.optimiser.zero_grad(set_to_none=True)
         self.lr_scheduler.step()
@@ -4065,6 +4137,12 @@ class FitContext:
         # Final outputs
         # ==========================================================================
 
+        if getattr(self, '_parameter_ema', None) is not None:
+            if self.dist.is_main_process:
+                self._save_model('fitted_raw', self.num_training_steps)
+                print('saved raw final weights as checkpoint_fitted_raw.ckpt; '
+                      'final outputs use the parameter EMA')
+            self._swap_in_parameter_ema()
         if self.dist.is_main_process:
             self.write_final_outputs('fitted')
 

@@ -158,3 +158,53 @@ def map_dzz_hinge_loss(slice_to_spiral, umbilicus_transform, flow_min_zyx, flow_
             'flow_strain_frac_over': (excess.detach() > 0).float().mean(),
         }
     return loss, metrics
+
+
+def _flow_diffeomorphism_of(slice_to_spiral):
+    """The IntegratedFlowDiffeomorphism instance inside a slice -> spiral
+    transform (ComposeTransform([gap, flip?, flow, linear, umbilicus]).inv)."""
+    from transforms import IntegratedFlowDiffeomorphism
+    for part in slice_to_spiral.inv.parts:
+        if isinstance(part, IntegratedFlowDiffeomorphism):
+            return part
+    raise ValueError('no flow diffeomorphism in the slice -> spiral transform')
+
+
+def flow_singular_values(diffeomorphism, points_zyx, eps_voxels=0.5):
+    """Singular values (descending) of the Jacobian of the flow
+    diffeomorphism's inverse (flow-frame voxels -> canonical Cartesian
+    voxels, both Euclidean, so a rigid rotation has all sigma = 1), by
+    central differences of step ``eps_voxels``; via the closed-form
+    eigenvalues of J^T J (float64). Also returns det J (sign: folds)."""
+    n = points_zyx.shape[0]
+    offsets = torch.eye(3, dtype=points_zyx.dtype, device=points_zyx.device) * eps_voxels
+    queries = torch.cat([points_zyx[None] + offsets[:, None], points_zyx[None] - offsets[:, None]])  # 6, n, 3
+    out = diffeomorphism._inverse(queries.reshape(-1, 3)).reshape(2, 3, n, 3)
+    J = ((out[0] - out[1]) / (2.0 * eps_voxels)).permute(1, 2, 0)  # n, i (output), j (input)
+    JtJ = J.transpose(-1, -2) @ J
+    sigma2 = strain_rate_eigenvalues(JtJ)
+    return sigma2, torch.linalg.det(J.detach())
+
+
+def sv_hinge_loss(slice_to_spiral, flow_min_zyx, flow_max_zyx, num_points, z_lo, z_hi,
+                  threshold, eps_voxels=0.5, min_sigma=1e-3, generator=None,
+                  with_metrics=False):
+    """Rotation-invariant map-level hinge: mean over random flow-cylinder
+    points of sum_i relu(|log sigma_i| - threshold)^2, sigma_i the singular
+    values of the flow diffeomorphism's (inverse) Jacobian, floored at
+    ``min_sigma``. Evaluated through the iteration's own transform instance
+    (its cached integrator owns the fused gradient accumulators)."""
+    points = sample_cylinder_points(num_points, flow_min_zyx, flow_max_zyx, z_lo, z_hi,
+                                    generator=generator)
+    sigma2, det = flow_singular_values(_flow_diffeomorphism_of(slice_to_spiral), points, eps_voxels)
+    log_sigma = 0.5 * torch.log(sigma2.clamp(min=min_sigma ** 2))
+    excess = torch.relu(log_sigma.abs() - threshold)
+    loss = (excess ** 2).sum(-1).mean()
+    metrics = {}
+    if with_metrics:
+        metrics = {
+            'flow_strain_max_abs_rate': log_sigma.detach().abs().max(),
+            'flow_strain_frac_over': (excess.detach() > 0).any(-1).float().mean(),
+            'flow_strain_frac_folded': (det <= 0).float().mean(),
+        }
+    return loss, metrics
