@@ -16,6 +16,7 @@
 #include "vc_object_store/objects/CatalogStore.hpp"
 #include "vc_object_store/objects/GeometryExport.hpp"
 #endif
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <openssl/sha.h>
@@ -208,28 +209,41 @@ void inpaintSupportExport(const std::filesystem::path& root)
     const Json imported{{"status", "scored"}, {"filled_cells", 0}};
     const Json scored{{"status", "scored"}, {"filled_cells", 1}, {"unsupported_cells", 1}};
     const Json skipped{{"status", "not_scored"}, {"reason", "growth_scale"}};
-    const vc::geometry::Surface surface{2, 2, {1, 1},
+    const Json anchor{{"version", 1}, {"mode", "fixed-vertex"}, {"xyz", {1, 2, 3}}};
+    vc::geometry::Surface surface{2, 2, {1, 1},
         {{1, 2, 3}, {2, 2, 3}, {1, 3, 3}, {2, 3, 3}}};
+    surface.channels.push_back({"inpaint_support", "|u1", {2, 2}, {0, 0, 0, 0}});
     std::string uuid;
     {
         auto write = store.write();
         ObjectRecord record;
         record.kind = "surface";
-        record.meta = Json{{"source", {{"inpaint_support", imported}}}}.dump();
+        record.meta = Json{{"source", {{"inpaint_support", imported}}}, {"seed_anchor", anchor}}.dump();
         uuid = store.upsertObject(write, record);
         store.putGeometry(write, uuid, vc::geometry::encode(surface));
         write.commit();
     }
-    auto save = [&](const Json& summary) {
+    auto save = [&](const Json& summary, uint8_t flag) {
         auto write = store.write();
+        if (surface.channels.front().bytes.back() != flag) {
+            surface.channels.front().bytes.back() = flag;
+            store.updateSurfaceChannels(write, uuid, surface.channels, {}, store.currentGeometry(write, uuid)->uuid);
+        }
         store.setMeta(write, uuid, "inpaint_support", summary.dump());
         write.commit();
     };
     auto check = [&](const char* name, const Json& expected, std::optional<ObjectVersion> pin = {}) {
         const auto output = root / name;
         const auto selected = exportGeometry(store, uuid, output, pin);
-        std::ifstream file(output / "meta.json");
-        const auto meta = Json::parse(file);
+        const auto decoded = prepareGeometrySource("surface", output);
+        const auto& meta = decoded.at(0).source;
+        require(meta.at("seed_anchor") == anchor, "support edits preserve the seed anchor");
+        const auto& arrays = decoded.at(0).geometry.arrays;
+        const auto flags = std::find_if(arrays.begin(), arrays.end(),
+                                        [](const auto& a) { return a.name == "inpaint_support"; });
+        const uint8_t expectedFlag = expected == scored ? 3 : 0;
+        require(flags != arrays.end() && flags->bytes == std::vector<uint8_t>{0, 0, 0, expectedFlag},
+                "reimported support flags belong to the same selection as the summary");
         if (expected.is_null())
             require(!meta.contains("inpaint_support"), "explicit clear suppresses the imported summary");
         else
@@ -237,12 +251,13 @@ void inpaintSupportExport(const std::filesystem::path& root)
         return selected;
     };
     const auto initial = check("imported", imported);
-    save(scored);
+    save(scored, 3);
     const auto edited = check("scored", scored);
-    save(skipped);
-    check("skipped", skipped);
-    save(nullptr);
+    save(skipped, 0);
+    const auto withheld = check("skipped", skipped);
+    save(nullptr, 0);
     check("cleared", nullptr);
+    check("historical-skipped", skipped, withheld);
     check("historical-scored", scored, edited);
     check("historical-import", imported, initial);
 }
