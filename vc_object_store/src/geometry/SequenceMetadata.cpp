@@ -1,4 +1,5 @@
 #include "geometry/SequenceMetadata.hpp"
+#include <cmath>
 #include "internal/ReferenceResolver.hpp"
 #include "internal/JsonFields.hpp"
 #include "geometry/SequenceIdentity.hpp"
@@ -100,6 +101,12 @@ SharedJson MetadataSnapshot::save() {
     dirty_.clear();return buckets_.empty()?SharedJson():saveJson(db_,buckets_);
 }
 SharedJson identityGet(sqlite3* db,const SharedJson& root,int64_t id) {return MetadataSnapshot(db,root).get(id);}
+std::string allocatedIdsKey(const std::string& array) { return array + "_allocated_ids"; }
+bool hasAllocatedIdsKey(const SharedJson& source) {
+    if (!source.is_object()) return false;
+    for (const auto& [key, value] : source.items()) if (key.ends_with("_allocated_ids")) return true;
+    return false;
+}
 SharedJson initialSequences(sqlite3* db, const GeometryData& data, SharedJson& source) {
     GeometryPhase phase("initial.geometry.sequences");
     auto sequences = SharedJson::object();
@@ -131,11 +138,38 @@ SharedJson initialSequences(sqlite3* db, const GeometryData& data, SharedJson& s
                 allocated.put(ids[row], true);
             }
         }
+        // IDs given out before and since deleted, carried from the store this
+        // geometry is copied from: they stay allocated here too.
+        if (const auto key = allocatedIdsKey(array.name); !idsName.empty() && source.contains(key)) {
+            const auto& carried = source.at(key);
+            if (!carried.is_array()) throw std::invalid_argument("allocated point IDs must be an array");
+            for (const auto& id : carried) {
+                // Metadata compares numbers by value, so 300.0 cannot be corrected
+                // to 300 afterwards: a float holding a whole number is that ID.
+                // Only below 2^53, where no other integer compares equal to the double.
+                const bool whole = id.is_number_float() && id.get<double>() >= 0 && id.get<double>() < 9007199254740992.0 &&
+                                   id.get<double>() == std::floor(id.get<double>());
+                if (!whole && (!id.is_number_integer() || (id.is_number_unsigned() ? id.get<uint64_t>() > uint64_t(INT64_MAX) : id.get<int64_t>() < 0)))
+                    throw std::invalid_argument("allocated point IDs must be nonnegative 64-bit integers");
+                allocated.put(whole ? int64_t(id.get<double>()) : id.get<int64_t>(), true);
+            }
+            source.erase(key);
+        }
         sequences[array.name] = idsName.empty() ? SharedJson{{"annotations",metadata.save()}}
             : SharedJson{{"identities",metadata.save()},{"allocated",allocated.save()}};
         source.erase(key);
     }
+    if (hasAllocatedIdsKey(source)) throw std::invalid_argument("allocated point IDs given for an array without stable point IDs");
     return sequences;
+}
+std::vector<int64_t> allocatedIds(sqlite3* db, const SharedJson& sequence) {
+    std::vector<int64_t> ids;
+    MetadataSnapshot(db, sequence.value("allocated", SharedJson())).entries([&](int64_t id, const auto& value) {
+        if (value != true) throw std::runtime_error("invalid allocated ID");
+        ids.push_back(id);
+    });
+    std::sort(ids.begin(), ids.end());
+    return ids;
 }
 bool annotationDirectional(const SharedJson& value) {
     if(value.is_object())for(const auto& [key,item]:value.items())

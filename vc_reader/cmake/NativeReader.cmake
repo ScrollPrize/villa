@@ -1,5 +1,5 @@
 find_package(Threads REQUIRED)
-find_package(CURL REQUIRED)
+find_package(CURL 7.65 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(BLOSC REQUIRED IMPORTED_TARGET blosc)
 pkg_check_modules(BLOSC2 REQUIRED IMPORTED_TARGET blosc2>=2.13)

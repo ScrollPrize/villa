@@ -111,3 +111,20 @@ def test_session_artifacts_across_history_reset(db, db_path, tmp_path):
     cached = session.artifact_file(attachment, obj, "original.bin", str(tmp_path / "cache"),
                                    version=version, generation=generation)
     assert Path(cached).read_bytes() == original.read_bytes()
+
+
+def test_a_relationship_is_read_as_each_of_its_versions_recorded_it(db):
+    status = db.status()
+    a, b = (db.upsert_object(dict(kind="note", name=name)) for name in "ab")
+    edge = db.add_edge(dict(kind="declared_reference", a=a, b=b, meta=dict(n=1)))
+    db.remove_edge(edge)
+    assert db.add_edge(dict(uuid=edge, kind="declared_reference", a=a, b=b, meta=dict(n=2))) == edge
+    assert db.current_relationship_version(edge) == 3
+    at = lambda version: db.relationship_at_version(status["store"], status["generation"], edge, version)
+    assert at(1)["record"]["meta"] == dict(n=1) and at(1)["version"] == 1
+    assert at(2) is None  # the removal
+    assert at(3)["record"]["meta"] == dict(n=2)
+    assert at(4) is None
+    changes = db.changes_since(dict(store=status["store"], generation=status["generation"], sequence=status["commit_sequence"]))
+    assert [(c["version"], c["deleted"]) for commit in changes["commits"] for c in commit["changes"] if c["uuid"] == edge] == \
+        [(1, False), (2, True), (3, False)]

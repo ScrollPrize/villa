@@ -19,7 +19,7 @@ import pytest
 import torch
 from vc_reader.reader import ZarrWriter
 
-from vesuvius.neural_tracing.winding_models import (
+from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um import (
     export_spiral_supervision as exporter,
     infer_winding_volume as iwv,
 )
@@ -91,9 +91,9 @@ def run(tmp_path, monkeypatch):
         # nothing here samples a volume.
         monkeypatch.setitem(sys.modules, "vc", types.ModuleType("vc"))
     extractor = importlib.import_module(
-        "vesuvius.neural_tracing.winding_models.volume_slab_extractor")
+        "vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.volume_slab_extractor")
     winding_model = importlib.import_module(
-        "vesuvius.neural_tracing.winding_models.winding_model")
+        "vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.winding_model")
     monkeypatch.setattr(winding_model, "WindingModel", _NoModel)
 
     rng = np.random.default_rng(1)

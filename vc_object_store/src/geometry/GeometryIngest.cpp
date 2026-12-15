@@ -1,4 +1,5 @@
 #include "geometry/GeometryIngestBatch.hpp"
+#include "geometry/SequenceMetadata.hpp"
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
 #include "vc_object_store/objects/GeometryIngest.hpp"
 #include "vc_object_store/objects/ObjectStoreSession.hpp"
@@ -242,6 +243,16 @@ void commitBatch(const IngestTarget& target, std::vector<Prepared> batch, Geomet
         for (const auto& uuid : created)
             if (reader.currentObject(uuid)) clashes.push_back(uuid);
         if (!clashes.empty()) throw GeometryIdentitiesExist(std::move(clashes));
+        // Checked here as well as where the batch is applied: a hosted store's
+        // refusal would not come back as the source's. Deleted identities,
+        // which the batch would report first, still are.
+        for (const auto& p : batch)
+            if (detail::hasAllocatedIdsKey(p.source)) {
+                for (const auto& uuid : created)
+                    if (reader.currentObject(uuid, true)) clashes.push_back(uuid);
+                if (!clashes.empty()) throw GeometryIdentitiesExist(std::move(clashes));
+                throw GeometrySourceRejected("allocated point IDs cannot be given to an ingested source");
+            }
         addIngestOperation(request, reader, std::move(batch), coordinateContext);
     });
     TransactionReceipt receipt;

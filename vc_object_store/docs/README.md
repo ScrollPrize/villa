@@ -19,6 +19,7 @@ Current schema 22 also supports history-off stores, immutable store_references a
 | [Transforms](transforms.md) | `meta.coordinates` (volume identity and scale), volume registrations and route choices, transformed views and edits, volume-target queries |
 | [Typed geometry](typed-geometry.md) | Owned geometry values (`PointCollection`, `Fiber`, `Track`, `Surface`, `Umbilicus`), snapshot views, encoding, validation |
 | [Typed extensions](extensions.md) | Optional indexed result/measurement tables, extension provisioning, input-state references and versioning |
+| [Syncing between stores](sync.md) | `vc_object_sync`: keeping one store's fibres or point collections and their relationships equal to another's, ownership, refusals |
 | [Hosted stores and sessions](hosted.md) | `vc_object_server`, `HostedStore` clients, `ObjectStoreSession` attachments, change events, hosted artifacts, durable drafts |
 
 ## Shared rules
