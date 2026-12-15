@@ -291,6 +291,287 @@ void checkCorrectionSnapshots(const fs::path& directory)
     }
 }
 
+// A surface edited with its corrections loaded (every VC3D editing session)
+// keeps saving after commits to other objects of the same store, such as a
+// point collection's autosave or another surface; a change to its corrections
+// still refuses the save, and the loaded corrections still ask for a reload.
+void checkSavesAfterUnrelatedCommits(const fs::path& directory)
+{
+    for (const bool history : {false, true}) {
+        std::string phase = "setup";
+        try {
+        OpenOptions options; options.author = "unrelated-commit-test"; options.history = history ? HistoryMode::On : HistoryMode::Off;
+        const auto path = directory / (std::string("unrelated-commits-") + std::to_string(history) + ".vcobj");
+        { auto store = ObjectStore::create(path, options); }
+        auto session = std::make_shared<ObjectStoreSession>();
+        const auto attachment = session->attach(path, options);
+        const VolumeVoxels volume{"volume", 1};
+        const auto grid = [](int n) {
+            cv::Mat_<cv::Vec3f> points(n, n);
+            for (int r = 0; r < n; ++r)
+                for (int c = 0; c < n; ++c) points(r, c) = {float(c), float(r), 1.f};
+            return QuadSurface(points, {1.f, 1.f});
+        };
+        auto initial = grid(2);
+        ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface";
+        record.meta = nlohmann::json{{"coordinates", volumeCoordinates("volume", 1)}}.dump();
+        storeSurface(*session, attachment, record, quad_surface_geometry(initial));
+        auto first = vc3d::corrections::read(*session, attachment, record.uuid);
+        const std::map<uint64_t, nlohmann::json> fix{{1, {{"uuid", util::newUuid()}, {"name", "fix"},
+            {"points", {{"7", {{"p", {1., 2., 3.}}}}}}}}};
+        vc3d::corrections::write(*session, attachment, first, fix, volume);
+
+        // Open and load the corrections as SegmentationModule does.
+        phase = "open";
+        const auto opened = SurfaceCatalog::open(session, attachment, volume, record.uuid);
+        SurfaceStoreEdit editor(session, opened.pin, opened.view);
+        auto corrections = vc3d::corrections::read(*session, attachment, record.uuid, opened.view);
+        editor.watchAttachedCollections(corrections.baseline);
+        require(corrections.baseline.collections.size() == 1, "the surface's correction is loaded");
+        auto& points = *opened.surface->rawPointsPtr();
+        points(0, 0)[2] = 2;
+        phase = "save";
+        editor.save(*opened.surface, {0, 0, 2, 2});
+
+        phase = "save after a point collection's autosave";
+        AttachedCollection seeds; seeds.uuid = util::newUuid(); seeds.name = "seeds";
+        seeds.points.ids = {1}; seeds.points.points = {{5, 6, 7}};
+        seeds.annotations = nlohmann::json::array({nlohmann::json::object()});
+        writeVolumeCollections(*session, attachment, volume, {seeds}, {});
+        points(1, 1)[2] = 3;
+        editor.save(*opened.surface, {0, 0, 2, 2});
+
+        phase = "growth save after another surface";
+        ObjectRecord other; other.uuid = util::newUuid(); other.kind = "surface";
+        other.meta = record.meta;
+        storeSurface(*session, attachment, other, quad_surface_geometry(initial));
+        auto grown = grid(3);
+        (*grown.rawPointsPtr())(0, 0)[2] = 2;
+        (*grown.rawPointsPtr())(1, 1)[2] = 3;
+        (*grown.rawPointsPtr())(2, 2)[2] = 4;
+        editor.save(grown, {0, 0, 3, 3});
+        phase = "stored";
+        const auto stored = SurfaceCatalog::open(session, attachment, volume, record.uuid).surface->rawPoints();
+        require(stored.rows == 3 && stored.cols == 3 && stored(0, 0)[2] == 2 && stored(1, 1)[2] == 3 && stored(2, 2)[2] == 4,
+                "every save after unrelated commits is stored");
+        const auto attached = vc3d::corrections::read(*session, attachment, record.uuid).baseline.collections;
+        require(attached.size() == 1 && attached.front().uuid == corrections.baseline.collections.front().uuid,
+                "the loaded correction stays attached through the saves");
+
+        phase = "loaded corrections after unrelated commits";
+        auto edited = corrections.collections;
+        edited.at(1)["points"]["7"]["p"] = {2., 3., 4.};
+        bool rejected = false;
+        try { vc3d::corrections::write(*session, attachment, corrections, edited, volume, &editor); }
+        catch (const TransactionConflict&) { rejected = true; }
+        require(rejected, "the surface's saves do not hide other writers' commits from its loaded corrections");
+
+        // Attaching it versions this (local) surface, so its version pin alone
+        // refuses the save; checkSavesOverInheritedCorrections covers a
+        // surface whose version stays.
+        phase = "save after another writer's correction";
+        auto theirs = vc3d::corrections::read(*session, attachment, record.uuid);
+        auto withTheirs = theirs.collections;
+        withTheirs.emplace(2, nlohmann::json{{"uuid", util::newUuid()}, {"name", "theirs"},
+            {"points", {{"9", {{"p", {1., 1., 1.}}}}}}});
+        vc3d::corrections::write(*session, attachment, theirs, withTheirs, volume);
+        (*grown.rawPointsPtr())(0, 1)[2] = 5;
+        rejected = false;
+        try { editor.save(grown, {0, 0, 3, 3}); }
+        catch (const TransactionConflict&) { rejected = true; }
+        require(rejected && SurfaceCatalog::open(session, attachment, volume, record.uuid).surface->rawPoints()(0, 1)[2] == 1,
+                "a save over another writer's change to the surface's corrections is refused");
+        rejected = false;
+        try { vc3d::corrections::write(*session, attachment, corrections, {}, volume, &editor); }
+        catch (const TransactionConflict&) { rejected = true; }
+        require(rejected && vc3d::corrections::read(*session, attachment, record.uuid).collections.size() == 2,
+                "the editor does not remove another writer's correction");
+        } catch (const std::exception& error) {
+            throw std::runtime_error("unrelated commits: history=" + std::to_string(history) + " phase=" + phase + ": " + error.what());
+        }
+    }
+}
+
+// The same for a surface and correction inherited from a sealed base store:
+// attaching another correction leaves the inherited surface's version as it
+// was, so only the save's check of which corrections are attached refuses a
+// save over it. Commits to other objects still do not refuse a save.
+void checkSavesOverInheritedCorrections(const fs::path& directory)
+{
+    for (const bool history : {false, true}) {
+        std::string phase = "setup";
+        try {
+        OpenOptions options; options.author = "inherited-corrections-test"; options.history = history ? HistoryMode::On : HistoryMode::Off;
+        const auto path = directory / (std::string("inherited-corrections-") + std::to_string(history) + ".vcobj");
+        { auto store = ObjectStore::create(path, options); }
+        auto session = std::make_shared<ObjectStoreSession>();
+        auto attachment = session->attach(path, options);
+        const VolumeVoxels volume{"volume", 1};
+        cv::Mat_<cv::Vec3f> grid(2, 2);
+        for (int r = 0; r < 2; ++r)
+            for (int c = 0; c < 2; ++c) grid(r, c) = {float(c), float(r), 1.f};
+        QuadSurface initial(grid, {1.f, 1.f});
+        ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface";
+        record.meta = nlohmann::json{{"coordinates", volumeCoordinates("volume", 1)}}.dump();
+        storeSurface(*session, attachment, record, quad_surface_geometry(initial));
+        auto first = vc3d::corrections::read(*session, attachment, record.uuid);
+        const std::map<uint64_t, nlohmann::json> fix{{1, {{"uuid", util::newUuid()}, {"name", "fix"},
+            {"points", {{"7", {{"p", {1., 2., 3.}}}}}}}}};
+        vc3d::corrections::write(*session, attachment, first, fix, volume);
+        session->detach(attachment);
+        { auto base = ObjectStore::open(path, options); auto txn = base.write(); base.seal(txn); txn.commit(); }
+        const auto overlay = fs::path(path.string() + ".overlay");
+        { auto collection = ObjectCollection::create(overlay, {path}, options); }
+        attachment = session->attach(overlay, options);
+
+        phase = "open";
+        const auto opened = SurfaceCatalog::open(session, attachment, volume, record.uuid);
+        SurfaceStoreEdit editor(session, opened.pin, opened.view);
+        const auto corrections = vc3d::corrections::read(*session, attachment, record.uuid, opened.view);
+        editor.watchAttachedCollections(corrections.baseline);
+        require(corrections.baseline.collections.size() == 1, "the inherited correction is loaded");
+
+        phase = "save after another writer's correction";
+        auto theirs = vc3d::corrections::read(*session, attachment, record.uuid);
+        auto withTheirs = theirs.collections;
+        withTheirs.emplace(2, nlohmann::json{{"uuid", util::newUuid()}, {"name", "theirs"},
+            {"points", {{"9", {{"p", {1., 1., 1.}}}}}}});
+        vc3d::corrections::write(*session, attachment, theirs, withTheirs, volume);
+        require(session->currentObject(attachment, record.uuid)->reference() == opened.pin.reference(),
+                "attaching a correction leaves the inherited surface's version as it was");
+        (*opened.surface->rawPointsPtr())(0, 0)[2] = 2;
+        bool rejected = false;
+        try { editor.save(*opened.surface, {0, 0, 2, 2}); }
+        catch (const TransactionConflict&) { rejected = true; }
+        require(rejected && SurfaceCatalog::open(session, attachment, volume, record.uuid).surface->rawPoints()(0, 0)[2] == 1,
+                "a save over another writer's correction to an inherited surface is refused");
+        require(vc3d::corrections::read(*session, attachment, record.uuid).collections.size() == 2,
+                "the other writer's correction stays attached");
+
+        phase = "save after a point collection's autosave";
+        // Reopened, as VC3D asks after a refused save.
+        const auto reopened = SurfaceCatalog::open(session, attachment, volume, record.uuid);
+        SurfaceStoreEdit second(session, reopened.pin, reopened.view);
+        second.watchAttachedCollections(vc3d::corrections::read(*session, attachment, record.uuid, reopened.view).baseline);
+        AttachedCollection seeds; seeds.uuid = util::newUuid(); seeds.name = "seeds";
+        seeds.points.ids = {1}; seeds.points.points = {{5, 6, 7}};
+        seeds.annotations = nlohmann::json::array({nlohmann::json::object()});
+        writeVolumeCollections(*session, attachment, volume, {seeds}, {});
+        (*reopened.surface->rawPointsPtr())(1, 1)[2] = 3;
+        second.save(*reopened.surface, {0, 0, 2, 2});
+        require(SurfaceCatalog::open(session, attachment, volume, record.uuid).surface->rawPoints()(1, 1)[2] == 3 &&
+                vc3d::corrections::read(*session, attachment, record.uuid).collections.size() == 2,
+                "a save after an unrelated commit is stored and keeps both corrections");
+        } catch (const std::exception& error) {
+            throw std::runtime_error("inherited corrections: history=" + std::to_string(history) + " phase=" + phase + ": " + error.what());
+        }
+    }
+}
+
+#ifdef VC3D_TEST_HOSTED
+// The same through a hosted store, where the reads of a save are separate
+// requests: another client's commits do not refuse the editor's saves, and a
+// save whose outcome stays unknown (the service does not take it) and is
+// settled by the next write still leaves the loaded corrections' guard where
+// it was.
+void checkHostedSavesAfterUnrelatedCommits(const fs::path& directory)
+{
+    std::string phase = "setup";
+    try {
+    OpenOptions options; options.author = "hosted-unrelated-commit-test";
+    const auto path = directory / "hosted-unrelated-commits.vcobj";
+    const VolumeVoxels volume{"volume", 1};
+    const auto grid = [] {
+        cv::Mat_<cv::Vec3f> points(2, 2);
+        for (int r = 0; r < 2; ++r)
+            for (int c = 0; c < 2; ++c) points(r, c) = {float(c), float(r), 1.f};
+        return QuadSurface(points, {1.f, 1.f});
+    };
+    ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface";
+    record.meta = nlohmann::json{{"coordinates", volumeCoordinates("volume", 1)}}.dump();
+    {
+        { auto store = ObjectStore::create(path, options); }
+        ObjectStoreSession local;
+        const auto attachment = local.attach(path, options);
+        auto initial = grid();
+        storeSurface(local, attachment, record, quad_surface_geometry(initial));
+        auto first = vc3d::corrections::read(local, attachment, record.uuid);
+        const std::map<uint64_t, nlohmann::json> fix{{1, {{"uuid", util::newUuid()}, {"name", "fix"},
+            {"points", {{"7", {{"p", {1., 2., 3.}}}}}}}}};
+        vc3d::corrections::write(local, attachment, first, fix, volume);
+        local.detach(attachment);
+    }
+    server::ServerOptions serverOptions;
+    auto service = std::make_unique<server::Server>(path, serverOptions);
+    service->start();
+    serverOptions.port = service->port();
+    const auto endpoint = "http://127.0.0.1:" + std::to_string(serverOptions.port);
+    HostedSessionOptions hostedOptions;
+    hostedOptions.author = "hosted-unrelated-commit-test";
+    hostedOptions.pollInterval = std::chrono::hours(1);
+    hostedOptions.client.retries = 0;
+    hostedOptions.client.connectTimeoutMs = 500;
+    auto session = std::make_shared<ObjectStoreSession>();
+    const auto hosted = session->attachHosted(endpoint, hostedOptions);
+    session->useDraftDirectory(directory / "hosted-unrelated-commits-drafts");
+    ObjectStoreSession other; // another client of the same service
+    const auto theirs = other.attachHosted(endpoint, hostedOptions);
+
+    phase = "open";
+    const auto opened = SurfaceCatalog::open(session, hosted, volume, record.uuid);
+    SurfaceStoreEdit editor(session, opened.pin, opened.view);
+    auto corrections = vc3d::corrections::read(*session, hosted, record.uuid, opened.view);
+    editor.watchAttachedCollections(corrections.baseline);
+    require(corrections.baseline.collections.size() == 1, "the surface's correction is loaded");
+    auto& points = *opened.surface->rawPointsPtr();
+
+    phase = "save after another client's point collection";
+    AttachedCollection seeds; seeds.uuid = util::newUuid(); seeds.name = "seeds";
+    seeds.points.ids = {1}; seeds.points.points = {{5, 6, 7}};
+    seeds.annotations = nlohmann::json::array({nlohmann::json::object()});
+    writeVolumeCollections(other, theirs, volume, {seeds}, {});
+    points(0, 0)[2] = 2;
+    editor.save(*opened.surface, {0, 0, 2, 2});
+
+    phase = "save the service does not take";
+    ObjectRecord surface; surface.uuid = util::newUuid(); surface.kind = "surface"; surface.meta = record.meta;
+    auto initial = grid();
+    storeSurface(other, theirs, surface, quad_surface_geometry(initial));
+    service.reset();
+    auto busy = serverOptions;
+    busy.writeQueue = 0; // every transaction is answered "busy"; reads are served
+    service = std::make_unique<server::Server>(path, busy);
+    service->start();
+    session->refresh(hosted);
+    points(1, 1)[2] = 3;
+    bool failed = false;
+    try { editor.save(*opened.surface, {0, 0, 2, 2}); }
+    catch (const TransactionConflict&) { throw; }
+    catch (const std::exception&) { failed = true; }
+    require(failed && session->pendingSubmissions().size() == 1, "a save the service does not take stays pending");
+
+    phase = "settled by a correction write";
+    service.reset();
+    service = std::make_unique<server::Server>(path, serverOptions);
+    service->start();
+    session->refresh(hosted);
+    auto edited = corrections.collections;
+    edited.at(1)["points"]["7"]["p"] = {2., 3., 4.};
+    bool rejected = false;
+    try { vc3d::corrections::write(*session, hosted, corrections, edited, volume, &editor); }
+    catch (const TransactionConflict&) { rejected = true; }
+    require(session->pendingSubmissions().empty(), "the pending save is settled");
+    const auto stored = SurfaceCatalog::open(session, hosted, volume, record.uuid).surface->rawPoints();
+    require(stored(0, 0)[2] == 2 && stored(1, 1)[2] == 3, "both saves are stored");
+    require(rejected, "the settled save does not hide another client's commit from the loaded corrections");
+    session->detach(hosted);
+    other.detach(theirs);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("hosted unrelated commits: phase=" + phase + ": " + error.what());
+    }
+}
+#endif
+
 void checkHistoryGenerationSaves(const fs::path& directory)
 {
     const auto path = directory / "generation.vcobj";
@@ -1387,6 +1668,11 @@ int main(int argc, char** argv)
         checkHistoryGenerationSaves(fs::path(dir.path().toStdString()));
         checkReferencedSurfaceSelections(fs::path(dir.path().toStdString()));
         checkCorrectionSnapshots(fs::path(dir.path().toStdString()));
+        checkSavesAfterUnrelatedCommits(fs::path(dir.path().toStdString()));
+        checkSavesOverInheritedCorrections(fs::path(dir.path().toStdString()));
+#ifdef VC3D_TEST_HOSTED
+        checkHostedSavesAfterUnrelatedCommits(fs::path(dir.path().toStdString()));
+#endif
         checkToolMappingGuards(fs::path(dir.path().toStdString()));
         checkSelectedRegionInput(fs::path(dir.path().toStdString()));
         checkGrowthExclusionSaves(fs::path(dir.path().toStdString()));
