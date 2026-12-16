@@ -1,0 +1,249 @@
+"""Unit tests for Triton kernels, zero-sync losses, and fast 3D ViT attention modes.
+
+Runs cleanly on CPU/macOS (verifying pure-PyTorch fallbacks and invariants) and
+additionally checks exact numerical equivalence against PyTorch references on CUDA.
+"""
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vesuvius.neural_tracing.winding_models.atlas_surface import losses as L
+from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+    AtlasV9Model,
+    sample_grouped_3d,
+)
+from vesuvius.neural_tracing.winding_models.atlas_surface.train import load_v9_config
+from vesuvius.neural_tracing.winding_models.triton_kernels import (
+    HAS_TRITON,
+    VALID_VIT_ATTENTION_MODES,
+    group_norm_3d,
+    phasor_demod_pool_3d,
+    sample_grouped_3d_fast,
+    solve_huber_offset_masked_fast,
+    trilinear_upsample_3d,
+)
+
+
+def test_trilinear_upsample_2x_cpu_and_cuda():
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        torch.manual_seed(0)
+        x_ref = torch.randn((1, 16, 4, 4, 4), device=dev, dtype=torch.float32, requires_grad=True)
+        x_op = x_ref.detach().to(memory_format=torch.channels_last_3d).requires_grad_(True)
+        y_ref = F.interpolate(x_ref, size=(8, 8, 8), mode="trilinear", align_corners=False)
+        y_op = trilinear_upsample_3d(x_op, (8, 8, 8))
+        assert torch.allclose(y_ref, y_op, atol=1e-5, rtol=1e-5)
+
+        # Split-cat NDHWC non-contiguous grad_out (matches decoder backward)
+        go_full = torch.randn((1, 24, 8, 8, 8), device=dev, dtype=torch.float32).to(
+            memory_format=torch.channels_last_3d
+        )
+        go_split = go_full[:, :16]
+        y_ref.backward(go_split)
+        y_op.backward(go_split)
+        assert torch.allclose(x_ref.grad, x_op.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_sample_grouped_3d_fast_equivalence():
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        torch.manual_seed(1)
+        vol = torch.randn((2, 3, 12, 12, 12), device=dev, dtype=torch.float32, requires_grad=True)
+        pts = torch.rand((5, 32, 3), device=dev, dtype=torch.float32) * 11.0
+        cidx = torch.tensor([0, 1, 0, 1, 0], device=dev, dtype=torch.long)
+
+        # Reference via grid_sample on CPU
+        vol_cpu = vol.detach().cpu().requires_grad_(True)
+        ref = sample_grouped_3d(vol_cpu, cidx.cpu(), pts.cpu(), coord_shape=(12, 12, 12))
+        out = sample_grouped_3d(vol, cidx, pts, coord_shape=(12, 12, 12))
+        assert torch.allclose(ref, out.cpu(), atol=1e-4, rtol=1e-4)
+
+        go = torch.randn_like(ref)
+        ref.backward(go)
+        out.backward(go.to(dev))
+        assert torch.allclose(vol_cpu.grad, vol.grad.cpu(), atol=1e-4, rtol=1e-4)
+        if dev == "cpu":
+            assert sample_grouped_3d_fast(vol, cidx, pts, coord_shape=(12, 12, 12)) is None
+
+
+def test_solve_huber_offset_masked_equivalence():
+    torch.manual_seed(2)
+    ph = torch.randn((8, 128), dtype=torch.float32) * 3.0
+    mk = torch.rand((8, 128)) > 0.2
+    mk[:, :4] = True
+    ids = torch.arange(8, dtype=torch.float32)
+    sw = torch.rand(8, dtype=torch.float32) + 0.1
+
+    ref = L._solve_huber_offset_masked(ph, mk, ids, +1.0, beta=0.10, n_steps=24, sheet_weights=sw)
+    assert solve_huber_offset_masked_fast(ph, mk, ids, +1.0, sheet_weights=sw) is None
+    if torch.cuda.is_available() and HAS_TRITON:
+        tri = solve_huber_offset_masked_fast(
+            ph.cuda(), mk.cuda(), ids.cuda(), +1.0, beta=0.10, n_steps=24, sheet_weights=sw.cuda()
+        )
+        assert tri is not None
+        assert abs(float(ref) - float(tri.cpu())) < 1e-5
+
+
+def test_group_norm_3d_fwd_bwd():
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        torch.manual_seed(3)
+        x_ref = torch.randn((2, 16, 4, 4, 4), device=dev, dtype=torch.float32, requires_grad=True)
+        w_ref = torch.randn(16, device=dev, dtype=torch.float32, requires_grad=True)
+        b_ref = torch.randn(16, device=dev, dtype=torch.float32, requires_grad=True)
+        x_op = x_ref.detach().to(memory_format=torch.channels_last_3d).requires_grad_(True)
+        w_op = w_ref.detach().clone().requires_grad_(True)
+        b_op = b_ref.detach().clone().requires_grad_(True)
+
+        y_ref = F.silu(F.group_norm(x_ref, 4, w_ref, b_ref, 1e-5))
+        y_op = group_norm_3d(x_op, 4, w_op, b_op, 1e-5, apply_silu=True)
+        assert torch.allclose(y_ref, y_op, atol=1e-4, rtol=1e-4)
+
+        go = torch.randn_like(y_ref)
+        y_ref.backward(go)
+        y_op.backward(go.to(memory_format=torch.channels_last_3d))
+        assert torch.allclose(x_ref.grad, x_op.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(w_ref.grad, w_op.grad, atol=1e-3, rtol=1e-3)
+        assert torch.allclose(b_ref.grad, b_op.grad, atol=1e-3, rtol=1e-3)
+
+
+def test_phasor_demod_pool_3d_fallback_and_cuda():
+    torch.manual_seed(4)
+    feat = torch.randn((1, 32, 32, 32, 32), dtype=torch.float32, requires_grad=True)
+    ct_std = torch.randn((1, 1, 32, 32, 32), dtype=torch.float32)
+    ct_raw = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    base = torch.randn((1, 1, 32, 32, 32), dtype=torch.float32)
+    bp = torch.rand((1, 1, 32, 32, 32), dtype=torch.float32)
+    assert phasor_demod_pool_3d(feat, ct_std, ct_raw, base, bp, grid=8) is None
+    if torch.cuda.is_available() and HAS_TRITON:
+        f_cu = feat.detach().cuda().to(memory_format=torch.channels_last_3d).requires_grad_(True)
+        out = phasor_demod_pool_3d(f_cu, ct_std.cuda(), ct_raw.cuda(), base.cuda(), bp.cuda(), grid=8)
+        assert out is not None and len(out) == 6
+        assert out[4].shape == (1, 32, 8, 8, 8)
+        (out[4].sum() + out[5].sum()).backward()
+        assert f_cu.grad is not None and torch.isfinite(f_cu.grad).all()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "full",
+        "plane_axial",
+        "plane_axial_g2",
+        "plane_axial_g3",
+        "plane_axial_g3_369",
+        "plane_axial_g3_369_pkv2",
+        "win8_g2",
+        "win8_shift",
+        "axial1d",
+    ],
+)
+def test_fast_vit_attention_modes_and_state_dict_compat(mode: str):
+    base = AtlasV9Model(init_backbone="none", pooled_phasor_grid=4, vit_attention_mode="full")
+    fast = AtlasV9Model(init_backbone="none", pooled_phasor_grid=4, vit_attention_mode=mode)
+    # 100% state_dict key compatibility (zero new parameters)
+    fast.load_state_dict(base.state_dict(), strict=True)
+    x = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    out = fast(x)
+    assert out["phi_192"].shape == (1, 1, 32, 32, 32)
+    loss = out["phi_192"].mean() + out["band"].mean() + out["Q"].mean()
+    loss.backward()
+    has_bb_grad = any(p.grad is not None and p.grad.abs().sum() > 0 for p in fast.backbone.blocks.parameters())
+    assert has_bb_grad
+
+
+def test_freeze_down_projection_parameter_groups():
+    m = AtlasV9Model(init_backbone="none", pooled_phasor_grid=4, freeze_down_projection=True)
+    assert not any(p.requires_grad for p in m.backbone.down_projection.parameters())
+    groups = m.parameter_groups()
+    assert all(g["name"] != "down_projection" for g in groups)
+    assert all(len(g["params"]) > 0 for g in groups)
+    cfg = load_v9_config(None)
+    assert cfg["vit_attention_mode"] in VALID_VIT_ATTENTION_MODES
+    assert cfg["freeze_down_projection"] is False
+    assert cfg["decoder_96_only"] is False
+
+
+def test_plane_axial_g3_369_global_blocks():
+    m = AtlasV9Model(init_backbone="none", pooled_phasor_grid=4, vit_attention_mode="plane_axial_g3_369")
+    # Global blocks must be exactly {3, 6, 9} (unpatched _attention method); the other 7 are patched closures.
+    unpatched = [i for i, blk in enumerate(m.backbone.blocks) if blk.attn._attention.__name__ != "_plane_attn"]
+    assert unpatched == [3, 6, 9]
+
+    mp = AtlasV9Model(init_backbone="none", pooled_phasor_grid=4, vit_attention_mode="plane_axial_g3_369_pkv2")
+    pooled = [i for i, blk in enumerate(mp.backbone.blocks) if blk.attn.forward.__name__ == "_pooled_global_fwd"]
+    plane = [i for i, blk in enumerate(mp.backbone.blocks) if blk.attn._attention.__name__ == "_plane_attn"]
+    assert pooled == [3, 6, 9]
+    assert plane == [0, 1, 2, 4, 5, 7, 8]
+
+
+def test_pkv2_exact_log8_prefix_and_compile():
+    import math
+    import torch.nn.functional as F
+    from dinovol_2.model.rope import apply_rotary_embedding
+
+    torch.manual_seed(11)
+    mp = AtlasV9Model(init_backbone="none", pooled_phasor_grid=4, vit_attention_mode="plane_axial_g3_369_pkv2").eval()
+    blk = mp.backbone.blocks[3]
+    attn = blk.attn
+    p = int(attn.num_prefix_tokens)
+    d, h, w = 4, 4, 4
+    x = torch.randn(1, p + d * h * w, attn.qkv.in_features, dtype=torch.float32)
+    rope = blk.rope_embed.get_embed((d, h, w))
+    got = attn(x, rope=rope, rope_shape=(d, h, w))
+
+    # Explicit reference: pre-norm avg_pool3d on spatial K/V + midpoint RoPE + exact -log(8) prefix logit bias
+    qkv_bias = torch.cat((attn.q_bias, attn.k_bias, attn.v_bias)) if attn.q_bias is not None else None
+    qkv = F.linear(x, attn.qkv.weight, qkv_bias).reshape(1, x.shape[1], 3, attn.num_heads, -1).permute(2, 0, 3, 1, 4)
+    q, k, v = qkv.unbind(0)
+    nh, hd = q.shape[1], q.shape[3]
+    kp_s = F.avg_pool3d(k[:, :, p:].reshape(nh, d, h, w, hd).permute(0, 4, 1, 2, 3), 2, 2).permute(0, 2, 3, 4, 1).reshape(1, nh, -1, hd)
+    vp_s = F.avg_pool3d(v[:, :, p:].reshape(nh, d, h, w, hd).permute(0, 4, 1, 2, 3), 2, 2).permute(0, 2, 3, 4, 1).reshape(1, nh, -1, hd)
+    q = attn.q_norm(q)
+    kp = attn.k_norm(torch.cat((k[:, :, :p], kp_s), dim=-2))
+    vp = torch.cat((v[:, :, :p], vp_s), dim=-2)
+    q = apply_rotary_embedding(q, rope, prefix_tokens=p)
+    kp = apply_rotary_embedding(kp, blk.rope_embed.get_embed((d // 2, h // 2, w // 2)), prefix_tokens=p)
+    logits = torch.matmul(q, kp.transpose(-2, -1)) * attn.scale
+    logits[..., :p] = logits[..., :p] - math.log(8.0)
+    ref = torch.matmul(logits.softmax(dim=-1), vp).transpose(1, 2).reshape(1, x.shape[1], -1)
+    ref = attn.proj(attn.norm(ref))
+    assert torch.allclose(got, ref, atol=1e-5, rtol=1e-4)
+
+    if torch.cuda.is_available():
+        blk_cu = blk.cuda()
+        x_cu = x.cuda().to(torch.bfloat16)
+        rope_cu = blk_cu.rope_embed.get_embed((d, h, w))
+        fn = torch.compile(lambda inp: blk_cu.attn(inp, rope=rope_cu, rope_shape=(d, h, w)), fullgraph=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_c = fn(x_cu)
+        assert out_c.shape == x_cu.shape and torch.isfinite(out_c).all()
+
+
+def test_huber_bisect_tensor_sign_no_graph_break():
+    from vesuvius.neural_tracing.winding_models.triton_kernels import solve_huber_offset_masked_fast
+
+    if not (torch.cuda.is_available() and HAS_TRITON):
+        pytest.skip("CUDA + Triton required")
+    torch.manual_seed(7)
+    ph = torch.randn((8, 64), device="cuda", dtype=torch.float32)
+    mk = torch.rand((8, 64), device="cuda") > 0.2
+    ids = torch.arange(8, device="cuda", dtype=torch.float32)
+    w = torch.rand((8,), device="cuda", dtype=torch.float32) + 0.1
+    for sgn in (1.0, -1.0):
+        ref = solve_huber_offset_masked_fast(ph, mk, ids, sgn, beta=0.1, sheet_weights=w)
+        st = torch.tensor(sgn, device="cuda", dtype=torch.float32)
+        got = solve_huber_offset_masked_fast(ph, mk, ids, st, beta=0.1, sheet_weights=w)
+        assert ref is not None and got is not None
+        assert torch.allclose(ref, got, atol=1e-6)
+
+    # Verify fullgraph=True compiles with ZERO graph breaks when sign is a 0-d CUDA tensor
+    fn = torch.compile(
+        lambda a, b, c, s, sw: solve_huber_offset_masked_fast(a, b, c, s, beta=0.1, sheet_weights=sw),
+        fullgraph=True,
+    )
+    out_c = fn(ph, mk, ids, torch.tensor(-1.0, device="cuda", dtype=torch.float32), w)
+    ref_c = solve_huber_offset_masked_fast(ph, mk, ids, -1.0, beta=0.1, sheet_weights=w)
+    assert torch.allclose(out_c, ref_c, atol=1e-6)
