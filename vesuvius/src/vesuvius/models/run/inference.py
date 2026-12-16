@@ -24,7 +24,11 @@ from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 from vesuvius.data.vc_dataset import VCDataset
 from vc_reader.reader import ObjectStore, ZarrWriter, open_zarr
 from pathlib import Path
-from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+from vesuvius.models.build.build_network_from_config import (
+    NetworkFromConfig,
+    checkpoint_has_pretrained_encoders,
+    skip_pretrained_backbone_loading,
+)
 from vesuvius.models.run.external_models.load_resnet import try_load_external_resnet34_model
 from vesuvius.models.run.tta import infer_with_tta
 from vesuvius.models.run.patch_writer import BoundedPatchWriter
@@ -79,6 +83,12 @@ def _normalize_train_py_model_config(checkpoint_data):
         model_config.setdefault('enable_deep_supervision', legacy_config['enable_deep_supervision'])
     else:
         model_config.setdefault('enable_deep_supervision', False)
+
+    if 'autoconfigure' in legacy_config:
+        model_config.setdefault('autoconfigure', bool(legacy_config['autoconfigure']))
+
+    if 'freeze_encoder' in legacy_config:
+        model_config.setdefault('freeze_encoder', bool(legacy_config['freeze_encoder']))
 
     return model_config
 
@@ -683,14 +693,15 @@ class Inferer():
         
         mgr = MinimalConfigManager(model_config)
         
-        # Build model using NetworkFromConfig
-        model = NetworkFromConfig(mgr)
-        model = model.to(self.device)
-        
-        # Load weights
+        # Select checkpoint weights first so offline reload skips SSL backbone fetches when already saved
         model_state_dict, state_dict_source = _select_train_py_state_dict(checkpoint_data)
         if self.verbose:
             print(f"Loading weights from checkpoint key: {state_dict_source}")
+
+        has_saved_encoder = checkpoint_has_pretrained_encoders(model_state_dict, model_config)
+        with skip_pretrained_backbone_loading(enabled=has_saved_encoder):
+            model = NetworkFromConfig(mgr)
+        model = model.to(self.device)
 
         # Strip wrapper prefixes (DDP 'module.' and torch.compile '_orig_mod.')
         # This ensures checkpoint compatibility regardless of how it was saved
