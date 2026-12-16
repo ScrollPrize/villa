@@ -329,7 +329,7 @@ def _read_winding_inputs(config,input_source,selected,*,stage,modes=None):
     timings['native_graph_read']=time.monotonic()-phase;phase=time.monotonic()
     tag_counts=None
     if selected['classification'] is not None:
-        classified=_fiber_columns(config['database'],selected['classification'],ids,required=('family','enabled'),exact=True)
+        classified=_fiber_columns(config['database'],selected['classification'],ids,required=('family','enabled'),exact=not config.get('region'))
         family=classified['family'];enabled=classified['enabled']
         if modes['classification']=='run+record':
             # A tagged fiber keeps its tag and stays in the solve; the rest is
@@ -345,7 +345,7 @@ def _read_winding_inputs(config,input_source,selected,*,stage,modes=None):
         family,tag_counts=fiber_families_from_record(base,ids,modes['record_family'])
         enabled=(family>=0).astype(np.int64);family=np.where(family>=0,family,2)
     if selected['normal_sign'] is not None:
-        signs=_fiber_columns(config['database'],selected['normal_sign'],ids,required=('normal_sign',),exact=True)
+        signs=_fiber_columns(config['database'],selected['normal_sign'],ids,required=('normal_sign',),exact=not config.get('region'))
         normal_sign=signs['normal_sign']
     else:
         normal_sign=np.ones(len(ids),np.int64)

@@ -1,9 +1,9 @@
 #pragma once
-#include "vc_object_store/objects/FiberSignRegion.hpp"
+#include "vc_object_store/objects/FiberGraphRegion.hpp"
 #include <nanobind/ndarray.h>
 
 namespace {
-void bindFiberSignRegion(nb::module_& module)
+void bindFiberGraphRegion(nb::module_& module)
 {
     using namespace nb::literals;
     using Points=nb::ndarray<const double,nb::ndim<3>,nb::c_contig,nb::device::cpu>;
@@ -36,6 +36,6 @@ void bindFiberSignRegion(nb::module_& module)
         out["minority_share_p50"]=r.minorityShareP50;out["minority_share_p90"]=r.minorityShareP90;
         return out;
     },"prefix"_a,"points"_a,"signed_normals"_a,"weights"_a,"scales"_a,"cell"_a=128.,"contradiction"_a=.2,"min_crossings"_a=3,
-      "Sign consensus per cubic cell (FiberSignRegion.hpp): <prefix>_cells.tsv and <prefix>_arrows.obj (+ .mtl).");
+      "Sign consensus per cubic cell (FiberGraphRegion.hpp): <prefix>_cells.tsv and <prefix>_arrows.obj (+ .mtl).");
 }
 }

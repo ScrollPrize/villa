@@ -207,13 +207,14 @@ class _BinaryUuids:
 
 class FiberGraph:
     """One immutable graph snapshot, joined by UUID in C++, decoded once."""
-    def __init__(self, path, workers=32, progress=False):
+    def __init__(self, path, workers=32, progress=False, fibers=None):
+        """`fibers` ([N,16] uint8 UUIDs, optional): the graph of those fibers only (a region's, fiber_graph_region)."""
         with CollectionReader(str(path)) as store:
             self.source = store.source
             tables = store.extension_tables()
             self.tables = {t['name']: t for t in tables}
             self.measurement_info = self.tables[PREFIX+'constraints']
-            data = store.fiber_graph_columns(workers,progress)
+            data = store.fiber_graph_columns(workers,progress,fibers)
         # Constant column adaptation only. Native code resolves selected nodes,
         # maps lengths, decodes measurements and joins binary UUID endpoints.
         self.ids=data['fiber_uuid_ascii'].view('S36').reshape(-1).astype('U36')

@@ -1,7 +1,9 @@
 #pragma once
 
-// Per-crossing geometry for a sign solve restricted to a region, weighted by a fold map, and its debug view.
+// The graph of a region, per-crossing geometry, a fold map's weight and the sign consensus view.
 //
+//  - stripFibersInBox: the fibers with extraction strip samples near a box (the filter of a region's graph read,
+//    readFiberGraphColumns).
 //  - crossingStripPoints: a crossing's two points, each fiber's extraction strip samples interpolated at the
 //    crossing's arc (the constraint graph stores arcs only), read from the samples in a box.
 //  - crossingGridMax: the largest value of a uint8 grid (e.g. a fold probability on a token grid) along the
@@ -23,6 +25,10 @@ class CollectionTxn;
 struct FiberBox {
     std::array<double, 3> lo{}, hi{};  // xyz volume voxels, [lo, hi)
 };
+
+// The fibers (sorted UUIDs) with strip samples of the store's constraint_extraction run in the cells within reach of
+// `box` (a cell-level superset).
+std::vector<FiberGraphUuid> stripFibersInBox(const ObjectCollection&, const CollectionTxn&, const FiberBox& box);
 
 // Per crossing (endpoints: dense fiber indices into `fibers`, UUID sorted; arcs on fiber a and b) its two
 // points, xyz, NaN where a fiber has no strip samples there: the strip samples of the store's

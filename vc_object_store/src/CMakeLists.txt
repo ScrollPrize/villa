@@ -96,7 +96,7 @@ add_library(vc_objects ${_vc_store_library_type}
     imports/FiberConstraintGraph.cpp
     imports/FiberGraphSolveExtension.cpp
     imports/FiberStripSamples.cpp
-    imports/FiberSignRegion.cpp
+    imports/FiberGraphRegion.cpp
     imports/FiberConstraintApprovalExtension.cpp
     imports/FiberScaffoldCacheExtension.cpp
     imports/EdgeTableStore.cpp

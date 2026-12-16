@@ -140,7 +140,12 @@ def _graph(config, base):
     """Read native owned columns directly; solver inputs never pass via files."""
     started=time.monotonic()
     print(json.dumps(dict(stage='native_graph_read_started')),flush=True)
-    graph=FiberGraph(base,workers=int(config.get('workers',32)),progress=True)
+    from .fiber_graph_region import region_box,region_graph
+    box=region_box(config)
+    # region: the graph of a box only, filtered at the read (fiber_graph_region); sign, winding and the crossing
+    # eval all read through here.
+    graph=(region_graph(config,base,box) if box is not None
+           else FiberGraph(base,workers=int(config.get('workers',32)),progress=True))
     read_seconds=time.monotonic()-started
     print(json.dumps(dict(stage='native_graph_read_complete',seconds=read_seconds,
                           fibers=len(graph.ids),constraints=len(graph.event_ids))),flush=True)
@@ -265,6 +270,14 @@ def _run_direct_stage(stage, config):
         prior=json.loads(Path(config['priors']).read_text())
         base=_base_database(config,prior['source_store'])
         graph=_graph(config,base)
+        from . import fiber_graph_region as region
+        box=region.region_box(config);fold_report=None
+        if box is not None:
+            # A region solve: the region graph's fibres (fiber_graph_region), the priors and runs looked up by id.
+            at=np.searchsorted(np.asarray(prior['source_ids'],dtype=str),graph.ids)
+            prior=dict(prior,source_ids=np.asarray(prior['source_ids'],dtype=str)[at],
+                       agreement=np.asarray(prior['agreement'],np.float32)[at])
+            if not np.array_equal(prior['source_ids'],graph.ids):raise ValueError('Priors do not cover the region graph')
         classifications=None
         if config.get('classification','run')=='record':
             # Stored annotation tags select the H/V fibers; no classification run is pinned.
@@ -275,27 +288,17 @@ def _run_direct_stage(stage, config):
             print(json.dumps(dict(stage='sign_record_family',record_family=tag_counts)),flush=True)
         elif config.get('classification','run')=='run':
             selected=_selected_run(config['database'],'classification',config.get('input_run_uuid'))
-            classifications=_fiber_columns(config['database'],selected,graph.ids,required=('enabled',),exact=True)
+            classifications=_fiber_columns(config['database'],selected,graph.ids,required=('enabled',),exact=box is None)
             keep=np.asarray(classifications['enabled'],np.float32)
         else:raise ValueError('classification must be run or record')
         if not np.isin(keep,[0,1]).all():raise ValueError('Classification enabled mask is not binary')
         if not keep.any():raise ValueError('No enabled H/V fibers for sign alignment')
-        from . import fiber_sign_region as region
-        box=region.region_box(config);points=None;fold_report=None
-        if box is not None:
-            # A region solve: its crossings and the fibres they join (fiber_sign_region).
-            fibers,events,points=region.select_region(config,base,graph,keep,box)
-            graph=graph.subset(fibers,events);keep=keep[fibers]
-            prior=dict(prior,source_ids=np.asarray(prior['source_ids'],dtype=str)[fibers],
-                       agreement=np.asarray(prior['agreement'],np.float32)[fibers])
-            if config.get('distance_override'):raise ValueError('region does not support distance_override (it indexes the whole graph)')
         settings.update(database=str(base),fixed_keep=True)
         data,stats=normal.prepare(settings,graph=graph,return_arrays=True,prior=prior)
         data['keep']=keep
         if config.get('folds'):
-            scale,fold_report=region.fold_scale(config,box,points)
-            position=np.searchsorted(np.asarray(graph.event_ids),data['event_ids'])
-            data['scale']=scale[position].astype(np.float32)
+            scale,fold_report=region.fold_scale(config,box,graph.points)
+            data['scale']=scale[region.rows_of(graph,data['event_ids'])].astype(np.float32)
         expected_ids=graph.ids
         first_pass=None
         if settings.get('crossing_filter'):
@@ -308,9 +311,7 @@ def _run_direct_stage(stage, config):
             signs=np.where(keep>.5,first['normal_sign'],0)
             data,stats=normal.prepare(settings,graph=graph,return_arrays=True,prior=prior,signs=signs)
             data['keep']=keep
-            if config.get('folds'):
-                position=np.searchsorted(np.asarray(graph.event_ids),data['event_ids'])
-                data['scale']=scale[position].astype(np.float32)
+            if config.get('folds'):data['scale']=scale[region.rows_of(graph,data['event_ids'])].astype(np.float32)
             print(json.dumps(dict(stage='sign_second_pass',crossing_filter_dropped=stats['crossing_filter_dropped'],
                                   crossing_filter_replaced=stats['crossing_filter_replaced'])),flush=True)
         del prior,classifications
@@ -319,7 +320,7 @@ def _run_direct_stage(stage, config):
         if box is not None:summary=dict(summary,region=box)
         if fold_report is not None:summary=dict(summary,folds=fold_report)
         if config.get('consensus_output'):
-            summary=dict(summary,consensus=region.write_consensus(config,graph,data,points,saved))
+            summary=dict(summary,consensus=region.write_consensus(config,graph,data,saved))
             print(json.dumps(dict(stage='sign_consensus',**summary['consensus'])),flush=True)
         del graph
         if not np.array_equal(saved['broken'],keep<=.5):raise RuntimeError('Sign alignment changed classification')

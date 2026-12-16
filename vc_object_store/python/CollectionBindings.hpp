@@ -3,7 +3,7 @@
 #include "vc_object_store/objects/PackedStore.hpp"
 #include "vc_object_store/objects/imports/ParallelImportStream.hpp"
 #include "vc_object_store/objects/FiberConstraintGraph.hpp"
-#include "vc_object_store/objects/FiberSignRegion.hpp"
+#include "vc_object_store/objects/FiberGraphRegion.hpp"
 #include "vc_object_store/objects/FieldCrossingStore.hpp"
 #include "vc_object_store/objects/TrackCrossingStore.hpp"
 #include "vc_object_store/objects/VolumeTransforms.hpp"
@@ -207,8 +207,15 @@ inline void bindCollectionApi(nb::module_& module) {
         self.check();const auto edge=self.collection->edge(*self.txn,{"",uuid});
         return edge?nb::object(recordToPy(edge->record)):nb::object(nb::none());
     },"uuid"_a)
-    .def("fiber_graph_columns",[](PyCollectionReader& self,size_t workers,bool progress){
+    .def("fiber_graph_columns",[](PyCollectionReader& self,size_t workers,bool progress,
+            std::optional<nb::ndarray<const uint8_t,nb::ndim<2>,nb::c_contig,nb::device::cpu>> fibers){
         self.check();vo::FiberGraphColumns columns;
+        std::optional<std::vector<vo::FiberGraphUuid>> filter;
+        if(fibers){
+            if(fibers->shape(1)!=16)throw std::invalid_argument("fibers must be [N,16] uint8 UUIDs");
+            const auto* u=reinterpret_cast<const vo::FiberGraphUuid*>(fibers->data());filter.emplace(u,u+fibers->shape(0));
+            std::sort(filter->begin(),filter->end());
+        }
         std::function<void(const char*,size_t,size_t)> report;
         const auto started=std::chrono::steady_clock::now();
         if(progress)report=[started](const char* stage,size_t rows,size_t partition){
@@ -216,9 +223,19 @@ inline void bindCollectionApi(nb::module_& module) {
                      <<",\"partition\":"<<partition<<",\"seconds\":"
                      <<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"}\n"<<std::flush;
         };
-        {nb::gil_scoped_release release;columns=vo::readFiberGraphColumns(*self.collection,*self.txn,workers,report);}
+        {nb::gil_scoped_release release;columns=vo::readFiberGraphColumns(*self.collection,*self.txn,workers,report,filter?&*filter:nullptr);}
         return fiberGraphColumnsToPy(std::move(columns),workers);
-    },"workers"_a=32,"progress"_a=false,"One native parallel numeric graph snapshot; dense endpoints, binary edge UUIDs and selected node lengths.")
+    },"workers"_a=32,"progress"_a=false,"fibers"_a=nb::none(),
+      "One native parallel numeric graph snapshot; dense endpoints, binary edge UUIDs and selected node lengths. "
+      "`fibers` ([N,16] uint8 UUIDs): the graph of those fibers only (readFiberGraphColumns).")
+    .def("strip_fibers_in_box",[](PyCollectionReader& self,const std::array<double,6>& box){
+        self.check();auto out=std::make_unique<std::vector<vo::FiberGraphUuid>>();
+        {nb::gil_scoped_release release;
+            *out=vo::stripFibersInBox(*self.collection,*self.txn,vo::FiberBox{{box[0],box[1],box[2]},{box[3],box[4],box[5]}});}
+        auto* raw=out.release();const size_t n=raw->size();
+        nb::capsule owner(raw,[](void* q)noexcept{delete static_cast<std::vector<vo::FiberGraphUuid>*>(q);});
+        return nb::ndarray<uint8_t,nb::numpy,nb::ndim<2>>(reinterpret_cast<uint8_t*>(raw->data()),{n,size_t(16)},owner);
+    },"box"_a,"The fibers (sorted [N,16] uint8 UUIDs) with extraction strip samples near the box [x0,y0,z0,x1,y1,z1].")
     .def("crossing_strip_points",[](PyCollectionReader& self,
             nb::ndarray<const uint8_t,nb::ndim<2>,nb::c_contig,nb::device::cpu> fibers,
             nb::ndarray<const int64_t,nb::ndim<2>,nb::c_contig,nb::device::cpu> endpoints,

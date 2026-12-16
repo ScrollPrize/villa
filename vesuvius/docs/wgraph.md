@@ -193,15 +193,15 @@ The sign stage uses the perpendicular crossings only. Each crossing's weight is 
 
 ### Sign stage: region, fold weighting, consensus view
 
-Options of the `sign` stage (native geometry in vc_object_store `objects/FiberSignRegion.hpp`, glue in `fiber_sign_region.py`):
+Options of the `sign` stage, `region` also of `winding` and the crossing eval (native code in vc_object_store `objects/FiberGraphRegion.hpp` and the filtered `readFiberGraphColumns`, glue in `fiber_graph_region.py`):
 
 | key | effect |
 |---|---|
-| `region` | `[x0, y0, z0, x1, y1, z1]` volume voxels: only the sign-eligible crossings (perpendicular, both normals valid, both fibers enabled) whose midpoint lies in the box, and the fibers they join. A crossing's two points are its fibers' extraction strip samples at its arcs (the graph stores arcs only). The whole graph is still read; the selection follows. |
+| `region` | `[x0, y0, z0, x1, y1, z1]` volume voxels, also a `winding` stage and crossing-eval (`winding` settings) option: the graph of the crossings whose midpoint lies in the box and the fibers they join. The read is filtered natively: the fibers with extraction strip samples near the box (`strip_fibers_in_box`), and only constraints between two of them are decoded and ordered (the scan stays whole). A crossing's two points are its fibers' strip samples at its arcs (the graph stores arcs only). The stages look up the classification, sign and prior rows by fiber id, so a winding run on a region needs a sign run of the same region (or a whole one). Not together with `distance_override`. |
 | `folds` | `{path, dilate, cell}` (needs `region`): every crossing's weight times `1 - p`, `p` the largest fold probability (a uint8 array on a grid of `cell` voxels, default 32, `p = v / 255`, e.g. the `fold` channel of a fold-detection export) along the segment between its two points, the array max-dilated by `dilate` cells first. |
 | `consensus_output` | prefix (needs `region`): a debug view of the solved signs. Every crossing gives two signed normals (solved sign times measured axis) with half its solve weight each, binned by its midpoint into cells of `consensus_cell` voxels (default 128); the principal axis of a cell's weighted `n n^T` splits them into two sides. `<prefix>_cells.tsv`: per cell with at least `consensus_min_crossings` (default 3) crossings both sides' weight shares and mean directions, contradiction when the smaller side holds more than `consensus_contradiction` (default 0.2); `<prefix>_arrows.obj` (+ `.mtl`): one arrow per side, grey or red. |
 
-Measured on PHercParis4 v3 pass 1 (2026-12-16), z 18500-19500, all of x/y: 382,146 of the 24.3 M sign-eligible crossings (1.6 %), 74,640 fibers; the solve converges in 6 s, the whole stage takes 210 s (the whole-graph read and the crossing points, 40 s, dominate). Consensus on 256-voxel cells (minimum 1 crossing, 20,819 cells):
+Measured on PHercParis4 v3 pass 1 (2026-12-16), z 18500-19500, all of x/y: 382,146 of the 24.3 M sign-eligible crossings (1.6 %), 74,640 fibers; the solve converges in 6 s. The region read takes 75 s (fibers near the box 15 s, filtered graph read 32 s instead of 183 s for the whole graph, crossing points 29 s); a sign or winding stage about 2 minutes. Consensus on 256-voxel cells (minimum 1 crossing, 20,819 cells):
 
 | `folds.dilate` | crossings with p >= 0.5 | mean factor | fibers flipped vs no fold weighting | contradiction cells |
 |---|---|---|---|---|

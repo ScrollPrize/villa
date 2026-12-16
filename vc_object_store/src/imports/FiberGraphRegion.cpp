@@ -1,4 +1,4 @@
-#include "vc_object_store/objects/FiberSignRegion.hpp"
+#include "vc_object_store/objects/FiberGraphRegion.hpp"
 #include "vc_object_store/objects/FiberGraphSolveExtension.hpp"
 #include "vc_object_store/objects/FiberStripSamples.hpp"
 #include "vc_object_store/objects/ObjectCollection.hpp"
@@ -60,26 +60,42 @@ Vec3 principalAxis(std::array<double, 9> a)
     return {v[best], v[3 + best], v[6 + best]};
 }
 
+// The box as balls of radius step * sqrt(3) / 2 around a grid of step voxels.
+constexpr double kBoxStep = 256.;
+std::vector<std::array<double, 3>> boxQuery(const FiberBox& box)
+{
+    for (int a = 0; a < 3; ++a)
+        if (!(box.lo[a] < box.hi[a])) throw std::invalid_argument("box needs lo < hi on every axis");
+    std::vector<std::array<double, 3>> query;
+    std::array<int, 3> count{};
+    for (int a = 0; a < 3; ++a) count[a] = std::max(1, int(std::ceil((box.hi[a] - box.lo[a]) / kBoxStep)));
+    for (int z = 0; z < count[2]; ++z)
+        for (int y = 0; y < count[1]; ++y)
+            for (int x = 0; x < count[0]; ++x)
+                query.push_back({box.lo[0] + kBoxStep * (x + .5), box.lo[1] + kBoxStep * (y + .5), box.lo[2] + kBoxStep * (z + .5)});
+    return query;
+}
+const double kBoxRadius = kBoxStep * std::sqrt(3.) / 2 + kStripMargin;
+
 }  // namespace
+
+std::vector<FiberGraphUuid> stripFibersInBox(const ObjectCollection& store, const CollectionTxn& txn, const FiberBox& box)
+{
+    const StripSampleReader reader(store, txn, selectFiberGraphRun(store, txn, "constraint_extraction", std::nullopt));
+    const auto ordinals = reader.fibersNear(boxQuery(box), kBoxRadius);
+    auto fibers = reader.fiberUuids(ordinals);
+    std::sort(fibers.begin(), fibers.end());
+    fibers.erase(std::unique(fibers.begin(), fibers.end()), fibers.end());
+    return fibers;
+}
 
 std::vector<std::array<double, 6>> crossingStripPoints(const ObjectCollection& store, const CollectionTxn& txn,
     std::span<const FiberGraphUuid> fibers, std::span<const std::array<int64_t, 2>> endpoints,
     std::span<const std::array<double, 2>> arcs, const FiberBox& box, const size_t workers)
 {
     if (endpoints.size() != arcs.size()) throw std::invalid_argument("crossing endpoints and arcs differ in length");
-    for (int a = 0; a < 3; ++a)
-        if (!(box.lo[a] < box.hi[a])) throw std::invalid_argument("box needs lo < hi on every axis");
     const StripSampleReader reader(store, txn, selectFiberGraphRun(store, txn, "constraint_extraction", std::nullopt));
-    // the box as balls of radius step * sqrt(3) / 2 around a grid of step voxels
-    constexpr double step = 256.;
-    std::vector<std::array<double, 3>> query;
-    std::array<int, 3> count{};
-    for (int a = 0; a < 3; ++a) count[a] = std::max(1, int(std::ceil((box.hi[a] - box.lo[a]) / step)));
-    for (int z = 0; z < count[2]; ++z)
-        for (int y = 0; y < count[1]; ++y)
-            for (int x = 0; x < count[0]; ++x)
-                query.push_back({box.lo[0] + step * (x + .5), box.lo[1] + step * (y + .5), box.lo[2] + step * (z + .5)});
-    const auto pieces = reader.region(query, step * std::sqrt(3.) / 2 + kStripMargin, std::max<size_t>(1, workers));
+    const auto pieces = reader.region(boxQuery(box), kBoxRadius, std::max<size_t>(1, workers));
     std::vector<std::vector<uint32_t>> fiberPieces(fibers.size());
     for (size_t k = 0; k < pieces.size(); ++k) {
         const auto at = std::lower_bound(fibers.begin(), fibers.end(), pieces[k].samples.fiber);
