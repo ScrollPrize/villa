@@ -391,9 +391,7 @@ _ALLOWED_BACKBONE_OVERRIDES = frozenset(
         "grad_checkpointing",
         "drop_path_rate",
         "deeper_embed_batch_chunk_size",
-        "deeper_embed_patch_chunk_size",
         "deeper_embed_channels_last",
-        "block_chunks",
         "rope_kwargs",
         *_ROPE_OVERRIDE_SHORT_KEYS.keys(),
     }
