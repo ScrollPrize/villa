@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +24,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"))
     parser.add_argument("--output-stride", type=int, default=1)
     parser.add_argument("--tifxyz", type=Path, default=None)
+    parser.add_argument(
+        "--surface-offsets", type=float, nargs="+", metavar="D",
+        help="Sample the surface along column x row normals at these voxel offsets. Requires --tifxyz and .npz output.",
+    )
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--step", type=int, default=None)
@@ -210,12 +216,174 @@ def infer_bbox(
     return prob_DHW
 
 
+class _SurfacePlane:
+    """One offset, with points sorted by ZYX cell and a separate double-precision sum."""
+
+    def __init__(self, xyz, step, reach):
+        self.index = np.flatnonzero(((xyz >= 0) & np.isfinite(xyz)).all(axis=1))
+        self.windows = defaultdict(list)
+        if not len(self.index):
+            return
+        points = xyz[self.index, ::-1].astype(np.float64)
+        cells = np.floor(points / step).astype(np.int64)
+        order = np.lexsort(cells.T[::-1])
+        self.index = self.index[order]
+        points, cells = points[order], cells[order]
+        self.points = points
+        self.sums = np.zeros(len(points), np.float64)
+        self.weights = np.zeros_like(self.sums)
+
+        # A cell may straddle the last sample of a field. A window is needed
+        # only if at least one point lies within its reach on all three axes.
+        starts = np.r_[0, np.flatnonzero(np.any(cells[1:] != cells[:-1], axis=1)) + 1]
+        ends = np.r_[starts[1:], len(points)]
+        offsets = points - step * cells
+        base = cells[starts] * step
+        # The loop order is the forward-cell order used by infer_surface.
+        for delta in product(range(0, reach + 1, step), repeat=3):
+            fits = (offsets <= reach - np.asarray(delta)).all(axis=1)
+            keep = np.flatnonzero(np.logical_or.reduceat(fits, starts))
+            for row, origin in zip(keep, (base[keep] - delta).tolist(), strict=True):
+                self.windows[tuple(origin)].append(slice(starts[row], ends[row]))
+
+    def accumulate(self, model, origin, field, valid):
+        side = model.config.view_side
+        stride = model.config.field_stride
+        rows = self.windows[origin]
+        pos = np.concatenate([np.arange(s.start, s.stop) for s in rows])
+        local = self.points[pos] - np.asarray(origin, np.float64)
+        take = ((local >= 0) & (local <= side - stride)).all(axis=1)
+        local = local[take].astype(np.float32)
+        vox = torch.from_numpy(local).to(field.device)
+        near = torch.floor(vox + 0.5).long().clamp(0, side - 1)
+        seen = valid[near[:, 0], near[:, 1], near[:, 2]]
+        good = seen.cpu().numpy()
+        if not good.any():
+            return
+        # Keep each depth's original query shape, even for the linear head.
+        features = sample_field(field, vox[seen], stride)
+        score = ink_logits(model.ink, features).cpu().numpy().astype(np.float64)
+        distance = local[good].astype(np.float64) - (side - 1) / 2.0
+        weight = np.exp(-(distance**2) / (2.0 * (side / 8.0)**2)).prod(axis=1)
+        at = pos[take][good]
+        self.sums[at] += weight * score
+        self.weights[at] += weight
+
+    def finish(self, dest):
+        if not len(self.index):
+            return
+        ok = self.weights > 0
+        logits = self.sums[ok] / self.weights[ok]
+        dest[self.index[ok]] = 1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))
+
+
+def _surface_batches(planes, batch_size):
+    """Process each common origin in the same model batch size as its original call."""
+    groups = defaultdict(lambda: defaultdict(list))
+    for plane in planes:
+        origins = sorted(plane.windows)
+        end = len(origins) - len(origins) % batch_size
+        for i, origin in enumerate(origins):
+            size = batch_size if i < end else len(origins) - end
+            groups[size][origin].append(plane)
+    # Full batches first, then short tails. This preserves the order of
+    # additions for every offset without retaining fields between batches.
+    for size in sorted(groups, reverse=True):
+        group = groups[size]
+        origins = sorted(group)
+        for start in range(0, len(origins), size):
+            batch = origins[start:start + size]
+            yield size, batch, [group[origin] for origin in batch]
+
+
+@torch.no_grad()
+def infer_surface_band(
+    model,
+    volume,
+    xyz_HW3: np.ndarray,
+    normal_HW3: np.ndarray | None,
+    points_HW: np.ndarray,
+    offsets: tuple[float, ...] | list[float],
+    *,
+    batch_size: int,
+    step: int,
+    device: torch.device,
+    use_autocast: bool,
+) -> np.ndarray:
+    """Return probabilities in offset order, leaving unseen locations NaN.
+
+    XYZ points and normals are in volume coordinates. Each plane samples
+    xyz + offset * normal. A zero offset needs no normal. Only CT fields
+    from the current forward pass are shared across the requested planes.
+    Nonzero offsets round to float32 in volume coordinates, like a shifted
+    TIFXYZ at scale 1. Zero keeps the input precision. Negative or nonfinite
+    coordinates have no prediction.
+    """
+    if len(offsets) > 1 and model.training:
+        raise ValueError("Use model.eval() for shared inference")
+    side = model.config.view_side
+    reach = side - model.config.field_stride
+    if not 1 <= step <= reach or batch_size < 1:
+        raise ValueError(f"Expected a step in [1, {reach}] and positive batch size")
+    if not len(offsets) or not np.isfinite(offsets).all():
+        raise ValueError("Expected at least one finite offset")
+    if points_HW.ndim != 2 or points_HW.dtype != bool or xyz_HW3.shape != (*points_HW.shape, 3):
+        raise ValueError("Expected XYZ coordinates and a matching boolean mask")
+    if not points_HW.any():
+        raise ValueError("No surface points selected")
+    xyz = xyz_HW3[points_HW]
+    if any(offsets):
+        if normal_HW3 is None or normal_HW3.shape != xyz_HW3.shape:
+            raise ValueError("Expected one normal per surface point")
+        normal = normal_HW3[points_HW]
+    # A separate offset surface makes a round trip through float32 TIFXYZ
+    # before the model sees it. Preserve the scaled center's original precision.
+    planes = [_SurfacePlane((xyz + d * normal).astype(np.float32) if d else xyz, step, reach) for d in offsets]
+    for size, origins, users in _surface_batches(planes, batch_size):
+        raw, valid = _read_aligned_windows(volume, origins, side, device)
+        if not valid.any():
+            continue
+        ct = torch.where(valid, normalize_raw_ct(raw), 0.0)
+        missing = size - len(origins)
+        if missing:
+            # A merged list may end earlier than the original full batch.
+            # Pad on device without any extra CT reads. Ignore padded fields.
+            ct = torch.cat((ct, ct[:1].expand(missing, -1, -1, -1)))
+            valid = torch.cat((valid, valid[:1].expand(missing, -1, -1, -1)))
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
+            fields = model(ct, valid).float()
+        for i, origin in enumerate(origins):
+            for plane in users[i]:
+                plane.accumulate(model, origin, fields[i], valid[i])
+        del fields
+    output = np.full((len(planes), *points_HW.shape), np.nan, np.float32)
+    flat = np.empty(len(xyz), np.float32)
+    for dest, plane in zip(output, planes, strict=True):
+        flat.fill(np.nan)
+        plane.finish(flat)
+        dest[points_HW] = flat
+    return output
+
+
+def _surface_tangent(xyz, axis):
+    """Use the centered difference, or the one remaining edge along this axis."""
+    p = xyz.swapaxes(0, axis)
+    edge = np.diff(p, axis=0)
+    tangent = np.empty_like(p)
+    tangent[0], tangent[-1] = edge[0], edge[-1]
+    middle = (p[2:] - p[:-2]) * 0.5
+    single = np.where(np.isfinite(edge[:-1]), edge[:-1], edge[1:])
+    tangent[1:-1] = np.where(np.isfinite(middle), middle, single)
+    return tangent.swapaxes(0, axis)
+
+
 def infer_surface(
     model,
     volume,
     tifxyz_dir: Path,
     *,
     scale: float,
+    offsets: tuple[float, ...] | list[float] | None = None,
     batch_size: int,
     step: int,
     device: torch.device,
@@ -225,133 +393,26 @@ def infer_surface(
 
     surface = tifxyz.read(tifxyz_dir, mask=False)
     xyz_HW3 = surface.xyz.astype(np.float64) * float(scale)
-    pts_zyx_HW3 = xyz_HW3[..., [2, 1, 0]]
-    valid_HW = surface.valid
-    side = model.config.view_side
-    stride = model.config.field_stride
-    reach_scalar = float(side - stride)
-    if step < 1 or step > int(reach_scalar):
-        raise ValueError(f"step {step}: expected integer in [1, {int(reach_scalar)}]")
-    defined_HW = valid_HW & np.isfinite(pts_zyx_HW3).all(axis=-1)
-    pts_zyx_P3 = pts_zyx_HW3[defined_HW]
-    P = len(pts_zyx_P3)
-    if P == 0:
+    points_HW = surface.valid & np.isfinite(xyz_HW3).all(axis=-1)
+    if not points_HW.any():
         raise ValueError(f"{tifxyz_dir}: no valid surface points")
 
-    cell_P3 = np.floor(pts_zyx_P3 / step).astype(np.int64)
-    rem_P3 = pts_zyx_P3 - step * cell_P3
-    max_back = int(reach_scalar) // step
-    cell_min_3 = cell_P3.min(axis=0)
-    cell_max_3 = cell_P3.max(axis=0)
-    cell_span_3 = cell_max_3 - cell_min_3 + 1
-    c_stride_y = int(cell_span_3[2]) + 1
-    c_stride_z = (int(cell_span_3[1]) + 1) * c_stride_y
+    # Do not let the -1 sentinel tilt nearby normals. Offset zero keeps
+    # every original point, even when its neighboring tangents are missing.
+    normals = None
+    if offsets is not None and any(offsets):
+        if min(points_HW.shape) < 2:
+            raise ValueError("Expected at least two rows and two columns for surface normals")
+        xyz_HW3[~points_HW] = np.nan
+        normals = np.cross(_surface_tangent(xyz_HW3, 1), _surface_tangent(xyz_HW3, 0))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
 
-    def _pack(coords_N3: np.ndarray, origin_3: np.ndarray, sy: int, sz: int) -> np.ndarray:
-        s_N3 = coords_N3 - origin_3
-        return (s_N3[:, 0] * sz + s_N3[:, 1] * sy + s_N3[:, 2]).astype(np.int64)
-
-    cell_keys_P = _pack(cell_P3, cell_min_3, c_stride_y, c_stride_z)
-    order_P = np.argsort(cell_keys_P, kind="stable")
-    sorted_keys_P = cell_keys_P[order_P]
-    pts_sorted_P3 = pts_zyx_P3[order_P]
-
-    win_min_3 = cell_min_3 - max_back
-    w_stride_y = int(cell_span_3[2]) + max_back + 1
-    w_stride_z = (int(cell_span_3[1]) + max_back + 1) * w_stride_y
-    back_vals = range(-max_back, 1)
-    win_key_parts: list[np.ndarray] = []
-    for dz in back_vals:
-        ok_z_P = rem_P3[:, 0] <= reach_scalar + dz * step
-        if not ok_z_P.any():
-            continue
-        for dy in back_vals:
-            ok_zy_P = ok_z_P & (rem_P3[:, 1] <= reach_scalar + dy * step)
-            if not ok_zy_P.any():
-                continue
-            for dx in back_vals:
-                ok_P = ok_zy_P & (rem_P3[:, 2] <= reach_scalar + dx * step)
-                if not ok_P.any():
-                    continue
-                w_K3 = cell_P3[ok_P] + np.array([dz, dy, dx], dtype=np.int64)
-                win_key_parts.append(np.unique(_pack(w_K3, win_min_3, w_stride_y, w_stride_z)))
-    if not win_key_parts:
-        raise ValueError(f"{tifxyz_dir}: no windows cover valid surface points")
-    uniq_win_keys_U = np.unique(np.concatenate(win_key_parts))
-    wz_U = uniq_win_keys_U // w_stride_z
-    wrem_U = uniq_win_keys_U - wz_U * w_stride_z
-    wy_U = wrem_U // w_stride_y
-    wx_U = wrem_U - wy_U * w_stride_y
-    windows_U3 = np.stack([wz_U, wy_U, wx_U], axis=1) + win_min_3
-
-    fwd_offsets_F3 = np.array(
-        [[dz, dy, dx] for dz in range(max_back + 1) for dy in range(max_back + 1) for dx in range(max_back + 1)],
-        dtype=np.int64,
+    prob_DHW = infer_surface_band(
+        model, volume, xyz_HW3, normals, points_HW, (0,) if offsets is None else offsets,
+        batch_size=batch_size, step=step, device=device, use_autocast=use_autocast,
     )
-    F_count = len(fwd_offsets_F3)
-
-    total_P = np.zeros(P, dtype=np.float64)
-    weight_P = np.zeros(P, dtype=np.float64)
-    sigma = side / 8.0
-    half = (side - 1) / 2.0
-
-    with torch.no_grad():
-        for i in range(0, len(windows_U3), batch_size):
-            batch_w_B3 = windows_U3[i : i + batch_size]
-            B = len(batch_w_B3)
-            origins = [(int(w[0] * step), int(w[1] * step), int(w[2] * step)) for w in batch_w_B3]
-            raw_BDHW, valid_BDHW = _read_aligned_windows(volume, origins, side, device)
-            if not valid_BDHW.any():
-                continue
-            ct_BDHW = torch.where(valid_BDHW, normalize_raw_ct(raw_BDHW), 0.0)
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
-                field_BCDHW = model(ct_BDHW, valid_BDHW)
-            field_BCDHW = field_BCDHW.float()
-
-            cand_cells_BF3 = batch_w_B3[:, None, :] + fwd_offsets_F3[None, :, :]
-            in_bounds_BF = ((cand_cells_BF3 >= cell_min_3) & (cand_cells_BF3 <= cell_max_3)).all(axis=2)
-            flat_in_M = np.flatnonzero(in_bounds_BF.ravel())
-            left_BF = np.zeros(B * F_count, dtype=np.int64)
-            right_BF = np.zeros(B * F_count, dtype=np.int64)
-            if len(flat_in_M) > 0:
-                q_keys_M = _pack(cand_cells_BF3.reshape(-1, 3)[flat_in_M], cell_min_3, c_stride_y, c_stride_z)
-                left_BF[flat_in_M] = np.searchsorted(sorted_keys_P, q_keys_M, side="left")
-                right_BF[flat_in_M] = np.searchsorted(sorted_keys_P, q_keys_M, side="right")
-            left_2d = left_BF.reshape(B, F_count)
-            right_2d = right_BF.reshape(B, F_count)
-
-            for k in range(B):
-                slices = [np.arange(a, b, dtype=np.int64) for a, b in zip(left_2d[k], right_2d[k], strict=True) if b > a]
-                if not slices:
-                    continue
-                pos_Q = np.concatenate(slices)
-                origin_3 = np.array(origins[k], dtype=np.float64)
-                vox_np_Q3 = pts_sorted_P3[pos_Q] - origin_3
-                inside_Q = ((vox_np_Q3 >= 0.0) & (vox_np_Q3 <= reach_scalar)).all(axis=1)
-                if not inside_Q.any():
-                    continue
-                pos_I = pos_Q[inside_Q]
-                vox_np_I3 = vox_np_Q3[inside_Q].astype(np.float32)
-                vox_I3 = torch.from_numpy(vox_np_I3).to(device)
-                near_I3 = torch.floor(vox_I3 + 0.5).long().clamp(0, side - 1)
-                seen_I = valid_BDHW[k, near_I3[:, 0], near_I3[:, 1], near_I3[:, 2]]
-                if not seen_I.any():
-                    continue
-                seen_np_I = seen_I.cpu().numpy()
-                idx_S = order_P[pos_I[seen_np_I]]
-                vox_S3 = vox_I3[seen_I]
-                feat_SC = sample_field(field_BCDHW[k], vox_S3, stride)
-                logit_S = ink_logits(model.ink, feat_SC).cpu().numpy().astype(np.float64)
-                gauss_S = np.exp(-((vox_np_I3[seen_np_I].astype(np.float64) - half) ** 2) / (2.0 * sigma**2)).prod(axis=-1)
-                total_P[idx_S] += gauss_S * logit_S
-                weight_P[idx_S] += gauss_S
-
-    prob_HW = np.full(defined_HW.shape, np.nan, dtype=np.float32)
-    seen_P = weight_P > 0
-    out_P = np.full(P, np.nan, dtype=np.float32)
-    out_P[seen_P] = (1.0 / (1.0 + np.exp(-np.clip(total_P[seen_P] / weight_P[seen_P], -40.0, 40.0)))).astype(np.float32)
-    prob_HW[defined_HW] = out_P
-    return prob_HW
+    return prob_DHW[0] if offsets is None else prob_DHW
 
 
 def write_ome_zarr(output_path: Path, data_u8_DHW: np.ndarray, *, overwrite: bool, levels: int = 4) -> None:
@@ -393,6 +454,11 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if (args.bbox is None) == (args.tifxyz is None):
         raise ValueError("pass exactly one of --bbox or --tifxyz")
+    if args.surface_offsets is not None:
+        if args.tifxyz is None or args.out.suffix != ".npz":
+            raise ValueError("--surface-offsets requires --tifxyz and an .npz output")
+        if not np.isfinite(args.surface_offsets).all():
+            raise ValueError("Expected finite surface offsets")
     device = torch.device(args.device) if args.device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, _ = load_checkpoint(args.checkpoint, weights=args.weights, device=device)
     model.eval()
@@ -436,23 +502,26 @@ def main(argv: list[str] | None = None) -> None:
     if args.output_stride != 1:
         raise ValueError("--output-stride is only supported with --bbox")
 
-    prob_HW = infer_surface(
+    prob = infer_surface(
         model,
         volume,
         args.tifxyz,
         scale=args.scale,
+        offsets=args.surface_offsets,
         batch_size=args.batch_size,
         step=step,
         device=device,
         use_autocast=use_autocast,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    if args.out.suffix == ".npz":
-        np.savez_compressed(args.out, prob_HW=prob_HW)
+    if args.surface_offsets is not None:
+        np.savez_compressed(args.out, prob_DHW=prob, offsets=args.surface_offsets)
+    elif args.out.suffix == ".npz":
+        np.savez_compressed(args.out, prob_HW=prob)
     else:
         from vc_reader import images
 
-        out_u8_HW = np.rint(np.nan_to_num(prob_HW, nan=0.0) * 255.0).astype(np.uint8)
+        out_u8_HW = np.rint(np.nan_to_num(prob, nan=0.0) * 255.0).astype(np.uint8)
         images.write_tiff(args.out, out_u8_HW, compression="lzw")
 
 

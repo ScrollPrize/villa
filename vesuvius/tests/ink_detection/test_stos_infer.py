@@ -247,3 +247,89 @@ def test_infer_bbox_output_stride_matches_single_window_shifted_logits() -> None
         output_stride=4,
     )
     assert odd_prob_DHW.shape == (16, 15, 13)
+
+
+@pytest.mark.parametrize("step, batch_size, head", [(32, 4, "linear"), (19, 7, "prototypes")])
+def test_surface_band_shares_windows_and_matches_separate_calls(tmp_path: Path, step: int, batch_size: int, head: str) -> None:
+    from vc_reader import tifxyz
+
+    torch.manual_seed(4)
+    config = stos_config(
+        widths=(4, 4, 8, 8, 8, 8), blocks=(1, 1, 1, 1, 1, 1),
+        stem="strided", field_width=8, field_stride=4, ink_head=head, view_side=64,
+    )
+    model = stos(config).eval()
+    vol = _ArrayVolume(np.random.default_rng(3).integers(1, 240, size=(96, 96, 96), dtype=np.uint8))
+    xyz = np.array([[[0.125 + c * 9.125, 18.5 + r * 9.25, 42.75 + c * 1.25 - r * 0.5] for c in range(7)] for r in range(7)], np.float32)
+    direction = np.cross([9.125, 0, 1.25], [0, 9.25, -0.5])
+    direction /= np.linalg.norm(direction)
+    xyz[2, 3] = -1
+    # The last point has no tangent. Keep it on the center plane only.
+    xyz[5] = -1
+    xyz[6, 1:] = -1
+    kwargs = dict(scale=1.0, batch_size=batch_size, step=step, device=torch.device("cpu"), use_autocast=False)
+    offsets = (3.5, 0.0, -2.0)
+    counts = []
+    handle = model.register_forward_pre_hook(lambda module, args: counts.append(len(args[0])))
+    try:
+        expected = []
+        for i, delta in enumerate(offsets):
+            shifted = (xyz + delta * direction).astype(np.float32)
+            shifted[(shifted < 0).any(axis=-1)] = -1
+            shifted[xyz[..., 0] < 0] = -1
+            if delta:
+                shifted[6, 0] = -1
+            path = tmp_path / str(i)
+            tifxyz.write(str(path), tifxyz.Surface(shifted, scale=(1.0, 1.0)), mask=False)
+            expected.append(infer_surface(model, vol, path, **kwargs))
+        separate = sum(counts)
+        counts.clear()
+        with pytest.raises(ValueError, match="eval"):
+            infer_surface(model.train(), vol, tmp_path / "1", offsets=offsets, **kwargs)
+        actual = infer_surface(model.eval(), vol, tmp_path / "1", offsets=offsets, **kwargs)
+        assert 0 < sum(counts) < separate
+        np.testing.assert_array_equal(actual, np.stack(expected), strict=True)
+    finally:
+        handle.remove()
+
+
+def test_surface_band_npz_cli_and_offset_sign(tmp_path: Path, monkeypatch) -> None:
+    from vc_reader import tifxyz
+    from vesuvius.ink_detection.stos import infer
+
+    base = Path(tmp_path / "mesh")
+    xyz = np.array([[[2 + c, 2 + r, 5.25] for c in range(3)] for r in range(4)], np.float32)
+    tifxyz.write(str(base), tifxyz.Surface(xyz, scale=(1.0, 1.0)), mask=False)
+    out = tmp_path / "scores.npz"
+    cli = ["--volume", "scan", "--checkpoint", "model", "--tifxyz", str(base), "--device", "cpu"]
+    with pytest.raises(ValueError, match="npz"):
+        infer.main([*cli, "--surface-offsets", "0", "2", "--out", str(tmp_path / "scores.tif")])
+    with pytest.raises(ValueError, match="tifxyz"):
+        infer.main([*cli[:4], "--bbox", "1", "1", "1", "2", "2", "2", "--surface-offsets", "2", "--out", str(out)])
+
+    class ByDepth(torch.nn.Module):
+        config = stos_config(view_side=64, field_stride=4)
+
+    monkeypatch.setattr(infer, "load_checkpoint", lambda *args, **kwargs: (ByDepth(), None))
+    monkeypatch.setattr(infer, "try_open_raw_zarr", lambda *args: object())
+
+    def echo(model, volume, xyz_HW3, normal_HW3, points_HW, offsets, **kwargs):
+        assert points_HW.all()
+        np.testing.assert_allclose(xyz_HW3, xyz * 2)
+        if normal_HW3 is None:
+            return xyz_HW3[None, ..., 2].astype(np.float32)
+        np.testing.assert_allclose(normal_HW3, np.broadcast_to([0, 0, 1], xyz.shape))
+        return np.stack([xyz_HW3[..., 2] + d * normal_HW3[..., 2] for d in offsets]).astype(np.float32)
+
+    monkeypatch.setattr(infer, "infer_surface_band", echo)
+    infer.main([*cli, "--scale", "2", "--surface-offsets", "-1", "0", "3.25", "--out", str(out)])
+    with np.load(out) as result:
+        np.testing.assert_array_equal(result["offsets"], [-1, 0, 3.25])
+        np.testing.assert_array_equal(result["prob_DHW"][:, 0, 0], [9.5, 10.5, 13.75])
+        assert result["prob_DHW"].shape == (3, 4, 3)
+        assert result["prob_DHW"].dtype == np.float32
+    legacy = tmp_path / "single.npz"
+    infer.main([*cli, "--scale", "2", "--out", str(legacy)])
+    with np.load(legacy) as result:
+        assert result.files == ["prob_HW"]
+        np.testing.assert_array_equal(result["prob_HW"], xyz[..., 2] * 2, strict=True)
