@@ -5,10 +5,10 @@
   and the fibers they join. The read is filtered natively (``strip_fibers_in_box``: the fibers with extraction
   strip samples near the box; only constraints between two of them are decoded and ordered); a crossing's two
   points are its fibers' strip samples at its arcs (the graph stores arcs only).
-- ``folds`` {path, dilate, cell} (sign stage, needs ``region``): each crossing's weight times 1 - p, p the largest
+- ``folds`` {path, dilate, cell} (sign stage, whole graph or ``region``): each crossing's weight times 1 - p, p the largest
   fold probability (a uint8 array on a grid of ``cell`` voxels, default 32; p = v / 255) along the segment between
   its two points, the array max-dilated by ``dilate`` cells first (default 1).
-- ``consensus_output`` (sign stage, prefix, needs ``region``): the solved signs' local consensus per cell of
+- ``consensus_output`` (sign stage, prefix, whole graph or ``region``): the solved signs' local consensus per cell of
   ``consensus_cell`` voxels (default 128), contradiction above ``consensus_contradiction`` (0.2), cells with at least
   ``consensus_min_crossings`` (3) crossings: <prefix>_cells.tsv and <prefix>_arrows.obj.
 """
@@ -21,8 +21,6 @@ import numpy as np
 def region_box(config):
     box = config.get('region')
     if box is None:
-        if config.get('folds') or config.get('consensus_output'):
-            raise ValueError('folds and consensus_output need region')
         return None
     box = [float(v) for v in box]
     if len(box) != 6 or not all(box[a] < box[a + 3] for a in range(3)):
@@ -37,14 +35,15 @@ def region_graph(config, base, box):
     ``points`` [M, 2, 3]: its crossings' two points."""
     from vc_object_store import CollectionReader
     from .fiber_graph_store import FiberGraph
+    from .fiber_wgraph_stages import stage_progress
     workers = int(config.get('workers', 32))
     started = time.monotonic()
-    with CollectionReader(str(base)) as store:
+    with stage_progress('region_fibers_near'), CollectionReader(str(base)) as store:
         fibers = store.strip_fibers_in_box(box)
     near = time.monotonic()
     graph = FiberGraph(base, workers=workers, progress=True, fibers=fibers)
     read = time.monotonic()
-    with CollectionReader(str(base)) as store:
+    with stage_progress('region_crossing_points'), CollectionReader(str(base)) as store:
         points = store.crossing_strip_points(np.ascontiguousarray(graph.uuid_bytes, dtype=np.uint8),
                                              np.ascontiguousarray(np.stack([graph.i, graph.j], 1), dtype=np.int64),
                                              np.ascontiguousarray(np.stack([graph.arc_a, graph.arc_b], 1), dtype=np.float64),
@@ -62,6 +61,23 @@ def region_graph(config, base, box):
     return region
 
 
+def attach_points(graph, base, workers):
+    """``graph.points`` [M, 2, 3] of a whole graph: its perpendicular crossings' two points from every strip sample of
+    their fibers (one parallel read of the run), NaN for the parallel rows. A region graph has them already."""
+    from vc_object_store import CollectionReader
+    from .fiber_wgraph_stages import stage_progress
+    rows = np.flatnonzero(~np.asarray(graph.parallel))
+    points = np.full((len(graph.event_ids), 2, 3), np.nan)
+    with stage_progress('crossing_points'), CollectionReader(str(base)) as store:
+        points[rows] = store.crossing_strip_points(np.ascontiguousarray(graph.uuid_bytes, dtype=np.uint8),
+                                                   np.ascontiguousarray(np.stack([graph.i[rows], graph.j[rows]], 1), dtype=np.int64),
+                                                   np.ascontiguousarray(np.stack([graph.arc_a[rows], graph.arc_b[rows]], 1), dtype=np.float64),
+                                                   None, workers)
+    graph.points = points
+    print(json.dumps(dict(stage='crossing_points', crossings=int(len(rows)),
+                          without_points=int((~np.isfinite(points[rows]).all(axis=(1, 2))).sum()))), flush=True)
+
+
 def rows_of(graph, event_ids):
     """The graph rows of the given event ids (both ascending)."""
     position = np.searchsorted(np.asarray(graph.event_ids), event_ids)
@@ -74,17 +90,22 @@ def fold_scale(config, box, points):
     """Per crossing 1 - p (see the module doc), and a summary."""
     from vc_object_store import crossing_grid_max
     from vc_reader.reader import open_zarr
+    from .fiber_wgraph_stages import stage_progress
     folds = config['folds']; dilate = int(folds.get('dilate', 1)); cell = float(folds.get('cell', 32.))
     started = time.monotonic()
     array = open_zarr(folds['path'])
     shape = np.asarray(array.shape[-3:], np.int64)
     margin = dilate + 1
-    lo = np.maximum(0, np.floor(np.array(box[2::-1]) / cell).astype(np.int64) - margin)  # zyx cells
-    hi = np.minimum(shape, np.ceil(np.array(box[:2:-1]) / cell).astype(np.int64) + margin)
-    grid = np.ascontiguousarray(np.asarray(array.read_regions([(tuple(int(v) for v in lo), tuple(int(v) for v in hi - lo))])[0]),
-                                dtype=np.uint8)
-    p = crossing_grid_max(grid, tuple(float(v) * cell for v in lo[::-1]), cell, np.ascontiguousarray(points), dilate,
-                          int(config.get('workers', 32))).astype(np.float64) / 255.
+    if box is None:  # the whole array
+        lo, hi = np.zeros(3, np.int64), shape
+    else:  # zyx cells of the box plus the margin
+        lo = np.maximum(0, np.floor(np.array(box[2::-1]) / cell).astype(np.int64) - margin)
+        hi = np.minimum(shape, np.ceil(np.array(box[:2:-1]) / cell).astype(np.int64) + margin)
+    with stage_progress('sign_folds_sampling'):
+        grid = np.ascontiguousarray(np.asarray(array.read_regions([(tuple(int(v) for v in lo), tuple(int(v) for v in hi - lo))])[0]),
+                                    dtype=np.uint8)
+        p = crossing_grid_max(grid, tuple(float(v) * cell for v in lo[::-1]), cell, np.ascontiguousarray(points), dilate,
+                              int(config.get('workers', 32))).astype(np.float64) / 255.
     report = dict(path=folds['path'], dilate_cells=dilate, cell_voxels=cell,
                   crossings_with_fold_p_ge_half_percent=float(100 * np.mean(p >= .5)) if len(p) else 0.,
                   mean_scale=float(np.mean(1 - p)) if len(p) else 1., seconds=time.monotonic() - started)

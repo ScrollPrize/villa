@@ -5,7 +5,7 @@
 //  - stripFibersInBox: the fibers with extraction strip samples near a box (the filter of a region's graph read,
 //    readFiberGraphColumns).
 //  - crossingStripPoints: a crossing's two points, each fiber's extraction strip samples interpolated at the
-//    crossing's arc (the constraint graph stores arcs only), read from the samples in a box.
+//    crossing's arc (the constraint graph stores arcs only), read from the samples in a box or of the whole run.
 //  - crossingGridMax: the largest value of a uint8 grid (e.g. a fold probability on a token grid) along the
 //    segment between a crossing's two points, the grid max-dilated first.
 //  - writeSignConsensus: the local consensus of solved signed normals per cubic cell, with contradictions,
@@ -32,10 +32,11 @@ std::vector<FiberGraphUuid> stripFibersInBox(const ObjectCollection&, const Coll
 
 // Per crossing (endpoints: dense fiber indices into `fibers`, UUID sorted; arcs on fiber a and b) its two
 // points, xyz, NaN where a fiber has no strip samples there: the strip samples of the store's
-// constraint_extraction run in the cells within reach of `box` (plus one sample spacing).
+// constraint_extraction run in the cells within reach of `box` (plus one sample spacing), or without a box every
+// strip sample of the `fibers` (the whole run read once on `workers` connections).
 std::vector<std::array<double, 6>> crossingStripPoints(const ObjectCollection&, const CollectionTxn&,
     std::span<const FiberGraphUuid> fibers, std::span<const std::array<int64_t, 2>> endpoints,
-    std::span<const std::array<double, 2>> arcs, const FiberBox& box, size_t workers);
+    std::span<const std::array<double, 2>> arcs, const FiberBox* box, size_t workers);
 
 // A uint8 grid of cubic cells: value (z, y, x) at index ((z * ny) + y) * nx + x, cell (z, y, x) covering volume
 // voxels [origin + cell * (x, y, z), origin + cell * (x + 1, y + 1, z + 1)).

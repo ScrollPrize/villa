@@ -296,6 +296,8 @@ def _run_direct_stage(stage, config):
         settings.update(database=str(base),fixed_keep=True)
         data,stats=normal.prepare(settings,graph=graph,return_arrays=True,prior=prior)
         data['keep']=keep
+        if box is None and (config.get('folds') or config.get('consensus_output')):
+            region.attach_points(graph,base,int(config.get('workers',32)))
         if config.get('folds'):
             scale,fold_report=region.fold_scale(config,box,graph.points)
             data['scale']=scale[region.rows_of(graph,data['event_ids'])].astype(np.float32)

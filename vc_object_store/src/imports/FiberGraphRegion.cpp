@@ -1,4 +1,5 @@
 #include "vc_object_store/objects/FiberGraphRegion.hpp"
+#include <atomic>
 #include "vc_object_store/objects/FiberGraphSolveExtension.hpp"
 #include "vc_object_store/objects/FiberStripSamples.hpp"
 #include "vc_object_store/objects/ObjectCollection.hpp"
@@ -89,40 +90,78 @@ std::vector<FiberGraphUuid> stripFibersInBox(const ObjectCollection& store, cons
     return fibers;
 }
 
+namespace {
+// The point at `arc` linearly between the samples around it (ascending arcs); false outside them.
+template <class Samples>
+bool pointAt(const Samples& f, const double arc, double* out)
+{
+    if (f.size() < 2 || arc < f.front().arc || arc > f.back().arc) return false;
+    const auto j = size_t(std::lower_bound(f.begin(), f.end(), arc, [](const auto& s, double a) { return s.arc < a; }) - f.begin());
+    const size_t j1 = std::min(f.size() - 1, std::max<size_t>(j, 1)), j0 = j1 - 1;
+    const double t = f[j1].arc > f[j0].arc ? (arc - f[j0].arc) / (f[j1].arc - f[j0].arc) : 0.;
+    for (int a = 0; a < 3; ++a) out[a] = f[j0].point[a] + t * (f[j1].point[a] - f[j0].point[a]);
+    return true;
+}
+}  // namespace
+
 std::vector<std::array<double, 6>> crossingStripPoints(const ObjectCollection& store, const CollectionTxn& txn,
     std::span<const FiberGraphUuid> fibers, std::span<const std::array<int64_t, 2>> endpoints,
-    std::span<const std::array<double, 2>> arcs, const FiberBox& box, const size_t workers)
+    std::span<const std::array<double, 2>> arcs, const FiberBox* box, const size_t workers)
 {
     if (endpoints.size() != arcs.size()) throw std::invalid_argument("crossing endpoints and arcs differ in length");
-    const StripSampleReader reader(store, txn, selectFiberGraphRun(store, txn, "constraint_extraction", std::nullopt));
-    const auto pieces = reader.region(boxQuery(box), kBoxRadius, std::max<size_t>(1, workers));
-    std::vector<std::vector<uint32_t>> fiberPieces(fibers.size());
-    for (size_t k = 0; k < pieces.size(); ++k) {
-        const auto at = std::lower_bound(fibers.begin(), fibers.end(), pieces[k].samples.fiber);
-        if (at != fibers.end() && *at == pieces[k].samples.fiber) fiberPieces[size_t(at - fibers.begin())].push_back(uint32_t(k));
-    }
     for (const auto& ends : endpoints)
         for (const auto fiber : ends)
             if (fiber < 0 || size_t(fiber) >= fibers.size()) throw std::invalid_argument("crossing endpoint out of range");
+    const StripSampleReader reader(store, txn, selectFiberGraphRun(store, txn, "constraint_extraction", std::nullopt));
     std::vector<std::array<double, 6>> out(endpoints.size());
-    parallelFor((endpoints.size() + 65535) / 65536, workers, [&](size_t task) {
-        for (size_t e = task * 65536; e < std::min(endpoints.size(), (task + 1) * 65536); ++e) {
-            out[e].fill(kNaN);
-            for (int side = 0; side < 2; ++side) {
-                const auto fiber = endpoints[e][side];
-                const double arc = arcs[e][side];
-                for (const auto k : fiberPieces[size_t(fiber)]) {
-                    const auto& f = pieces[k].samples.samples;
-                    if (f.size() < 2 || arc < f.front().arc || arc > f.back().arc) continue;
-                    const auto j = size_t(std::lower_bound(f.begin(), f.end(), arc,
-                        [](const StripSample& s, double a) { return s.arc < a; }) - f.begin());
-                    const size_t j1 = std::min(f.size() - 1, std::max<size_t>(j, 1)), j0 = j1 - 1;
-                    const double t = f[j1].arc > f[j0].arc ? (arc - f[j0].arc) / (f[j1].arc - f[j0].arc) : 0.;
-                    for (int a = 0; a < 3; ++a) out[e][3 * side + a] = f[j0].point[a] + t * (f[j1].point[a] - f[j0].point[a]);
-                    break;
-                }
+    const auto each = [&](const auto& point) {
+        parallelFor((endpoints.size() + 65535) / 65536, std::max<size_t>(1, workers), [&](size_t task) {
+            for (size_t e = task * 65536; e < std::min(endpoints.size(), (task + 1) * 65536); ++e) {
+                out[e].fill(kNaN);
+                for (int side = 0; side < 2; ++side) point(size_t(endpoints[e][side]), arcs[e][side], out[e].data() + 3 * side);
             }
+        });
+    };
+    if (box) {
+        // The samples in the box's cells, as pieces per fiber.
+        const auto pieces = reader.region(boxQuery(*box), kBoxRadius, std::max<size_t>(1, workers));
+        std::vector<std::vector<uint32_t>> fiberPieces(fibers.size());
+        for (size_t k = 0; k < pieces.size(); ++k) {
+            const auto at = std::lower_bound(fibers.begin(), fibers.end(), pieces[k].samples.fiber);
+            if (at != fibers.end() && *at == pieces[k].samples.fiber) fiberPieces[size_t(at - fibers.begin())].push_back(uint32_t(k));
         }
+        each([&](size_t fiber, double arc, double* to) {
+            for (const auto k : fiberPieces[fiber])
+                if (pointAt(pieces[k].samples.samples, arc, to)) return;
+        });
+        return out;
+    }
+    // Every sample of the fibers: arc and point, fiber k's at [begin[k], begin[k + 1]) of one array, decoded in place.
+    struct Sample { double arc; std::array<double, 3> point; };
+    const auto index = reader.index(std::max<size_t>(1, workers));
+    std::vector<int64_t> slot(index.size(), -1);
+    std::vector<size_t> begin(fibers.size() + 1, 0);
+    for (size_t k = 0; k < fibers.size(); ++k) {
+        if (const auto o = reader.ordinal(fibers[k])) {
+            slot[*o] = int64_t(k);
+            begin[k + 1] = index[*o].count;
+        }
+        begin[k + 1] += begin[k];
+    }
+    std::vector<Sample> flat(begin.back());
+    std::vector<std::atomic<uint32_t>> written(fibers.size());
+    std::atomic<bool> bad{false};
+    reader.forEachStretch(std::max<size_t>(1, workers), [&](uint32_t o, uint32_t first, std::span<const StripSample> samples, std::span<const float>) {
+        if (o >= slot.size() || slot[o] < 0) return;
+        const auto k = size_t(slot[o]);
+        if (first + samples.size() > begin[k + 1] - begin[k]) { bad = true; return; }
+        for (size_t i = 0; i < samples.size(); ++i) flat[begin[k] + first + i] = {samples[i].arc, samples[i].point};
+        written[k] += uint32_t(samples.size());
+    });
+    for (size_t k = 0; k < fibers.size() && !bad; ++k) bad = written[k] != begin[k + 1] - begin[k];
+    if (bad) throw std::runtime_error("crossing points: a fiber's strip samples do not tile it");
+    each([&](size_t fiber, double arc, double* to) {
+        pointAt(std::span<const Sample>(flat.data() + begin[fiber], begin[fiber + 1] - begin[fiber]), arc, to);
     });
     return out;
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include <nanobind/stl/optional.h>
 #include "vc_object_store/objects/InitialImport.hpp"
 #include "vc_object_store/objects/PackedStore.hpp"
 #include "vc_object_store/objects/imports/ParallelImportStream.hpp"
@@ -240,23 +241,25 @@ inline void bindCollectionApi(nb::module_& module) {
             nb::ndarray<const uint8_t,nb::ndim<2>,nb::c_contig,nb::device::cpu> fibers,
             nb::ndarray<const int64_t,nb::ndim<2>,nb::c_contig,nb::device::cpu> endpoints,
             nb::ndarray<const double,nb::ndim<2>,nb::c_contig,nb::device::cpu> arcs,
-            const std::array<double,6>& box,size_t workers){
+            const std::optional<std::array<double,6>>& box,size_t workers){
         self.check();
         if(fibers.shape(1)!=16||endpoints.shape(1)!=2||arcs.shape(1)!=2||endpoints.shape(0)!=arcs.shape(0))
             throw std::invalid_argument("crossing_strip_points needs fibers [N,16] uint8, endpoints [M,2] int64, arcs [M,2] float64");
         auto out=std::make_unique<std::vector<std::array<double,6>>>();
+        std::optional<vo::FiberBox> region;
+        if(box)region=vo::FiberBox{{(*box)[0],(*box)[1],(*box)[2]},{(*box)[3],(*box)[4],(*box)[5]}};
         {nb::gil_scoped_release release;
             *out=vo::crossingStripPoints(*self.collection,*self.txn,
                 std::span(reinterpret_cast<const vo::FiberGraphUuid*>(fibers.data()),fibers.shape(0)),
                 std::span(reinterpret_cast<const std::array<int64_t,2>*>(endpoints.data()),endpoints.shape(0)),
                 std::span(reinterpret_cast<const std::array<double,2>*>(arcs.data()),arcs.shape(0)),
-                vo::FiberBox{{box[0],box[1],box[2]},{box[3],box[4],box[5]}},workers);}
+                region?&*region:nullptr,workers);}
         auto* raw=out.release();const size_t m=raw->size();
         nb::capsule owner(raw,[](void* q)noexcept{delete static_cast<std::vector<std::array<double,6>>*>(q);});
         return nb::ndarray<double,nb::numpy,nb::ndim<3>>(raw->data()->data(),{m,size_t(2),size_t(3)},owner);
-    },"fibers"_a,"endpoints"_a,"arcs"_a,"box"_a,"workers"_a=32,
+    },"fibers"_a,"endpoints"_a,"arcs"_a,"box"_a=nb::none(),"workers"_a=32,
       "Per crossing its two points [M,2,3] (xyz, NaN without strip samples): the extraction strip samples of each "
-      "fiber at the crossing's arc, read in the box [x0,y0,z0,x1,y1,z1].")
+      "fiber at the crossing's arc, read in the box [x0,y0,z0,x1,y1,z1], or with box None every strip sample of the fibers.")
     .def("fiber_constraints",[](PyCollectionReader& self){
         self.check();std::vector<vo::CompactFiberConstraint> records;
         {nb::gil_scoped_release release;records=vo::readCompactFiberConstraintGraph(*self.collection,*self.txn);}
