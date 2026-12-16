@@ -515,6 +515,12 @@ if(TARGET vc_render_tifxyz)
             $<TARGET_FILE:vc_render_tifxyz>)
     set_tests_properties(test_render_tifxyz_logging PROPERTIES TIMEOUT 90)
     vc_register_ctest(test_render_tifxyz_logging vc_render_tifxyz)
+    add_test(NAME test_render_tifxyz_half_thickness
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_render_tifxyz_half_thickness.py"
+            $<TARGET_FILE:vc_render_tifxyz>)
+    set_tests_properties(test_render_tifxyz_half_thickness PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    vc_register_ctest(test_render_tifxyz_half_thickness vc_render_tifxyz)
     vc_add_test(NAME test_render_zarr_output)
     add_dependencies(test_render_zarr_output vc_render_tifxyz)
     set_tests_properties(test_render_zarr_output PROPERTIES

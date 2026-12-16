@@ -237,14 +237,13 @@ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::gri
     return vcr::grid::sample(*surface.grid, raster, request);
 }
 
-// One image of a result: pixels without a value read 0; integer intensities
-// round to nearest, ties to even.
+// One image of `width` x `height` values: pixels without a value (NaN) read 0; integer
+// intensities round to nearest, ties to even.
 template <typename T>
-static cv::Mat toImage(const vcr::grid::Result& result, int layer)
+static cv::Mat toImage(const float* v, int width, int height)
 {
-    cv::Mat_<T> out(result.height, result.width);
-    const std::size_t n = std::size_t(result.width) * std::size_t(result.height);
-    const float* v = result.values.data() + std::size_t(layer) * n;
+    cv::Mat_<T> out(height, width);
+    const std::size_t n = std::size_t(width) * std::size_t(height);
     if constexpr (std::is_same_v<T, uint16_t>)
         vcr::display::toUint16(v, n, out[0]);
     else if constexpr (std::is_same_v<T, uint8_t>)
@@ -252,6 +251,94 @@ static cv::Mat toImage(const vcr::grid::Result& result, int layer)
     else
         static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>);
     return out;
+}
+
+// One layer of a result as an image.
+template <typename T>
+static cv::Mat toImage(const vcr::grid::Result& result, int layer)
+{
+    const std::size_t n = std::size_t(result.width) * std::size_t(result.height);
+    return toImage<T>(result.values.data() + std::size_t(layer) * n, result.width, result.height);
+}
+
+// ============================================================
+// Half-thickness clamp (--half-thickness-clamp)
+// ============================================================
+
+// Per-vertex limits on how far the sampled slab reaches along the normal: the
+// segmentation's half_in / half_out channels (spiral-fitting's half_thickness.py: the
+// distance, in the voxels of the vertex coordinates, from the vertex to the mid-surface
+// towards the previous winding, inward, and towards the next one, outward; -1 where
+// unknown). `front` is the half thickness on the side the surface normal points to
+// (before --flip-normals), `back` the one on the other side. A sample at signed offset
+// s along that normal is kept when -back <= s <= front; a side whose half thickness is
+// unknown keeps the fixed slab.
+struct SlabClamp {
+    cv::Mat_<float> front, back;
+    float lengthScale = 1.0f;  // vertex-coordinate voxels -> rendered-level voxels (offset units), times --half-thickness-scale
+    mutable std::atomic<long long> samples{0}, clamped{0}, unknownSides{0}, pixels{0};
+};
+
+// The half thickness of `channel` at grid position (col, row) in vertex-coordinate
+// voxels: bilinear over the four surrounding vertices that have one (>= 0, finite),
+// with the weights of those vertices renormalised; +inf when none has.
+static float interpolateHalfThickness(const cv::Mat_<float>& channel, double col, double row)
+{
+    const double fc = std::floor(col), fr = std::floor(row);
+    const int c0 = int(fc), r0 = int(fr);
+    const double tc = col - fc, tr = row - fr;
+    double sum = 0.0, weight = 0.0;
+    for (int dr = 0; dr <= 1; ++dr)
+        for (int dc = 0; dc <= 1; ++dc) {
+            const int r = r0 + dr, c = c0 + dc;
+            if (r < 0 || c < 0 || r >= channel.rows || c >= channel.cols) continue;
+            const float v = channel(r, c);
+            if (!(v >= 0.0f) || !std::isfinite(v)) continue;
+            const double w = (dr ? tr : 1.0 - tr) * (dc ? tc : 1.0 - tc);
+            sum += w * double(v);
+            weight += w;
+        }
+    return weight > 0.0 ? float(sum / weight) : std::numeric_limits<float>::infinity();
+}
+
+// Drops (sets to NaN) the layers of `result` whose render offset (before --flip-normals
+// negates it, as sampleTile does) falls outside each pixel's slab.
+static void clampLayers(vcr::grid::Result& result, const vcr::grid::Raster& raster,
+                        const std::vector<float>& offsets, const SlabClamp& clamp)
+{
+    const int width = result.width, height = result.height;
+    const std::size_t n = std::size_t(width) * std::size_t(height);
+    long long samples = 0, clamped = 0, unknown = 0, pixels = 0;
+    for (int j = 0; j < height; ++j)
+        for (int i = 0; i < width; ++i) {
+            const std::size_t p = std::size_t(j) * std::size_t(width) + std::size_t(i);
+            bool any = false;
+            for (std::size_t k = 0; k < offsets.size() && !any; ++k)
+                any = !std::isnan(result.values[k * n + p]);
+            if (!any) continue;
+            ++pixels;
+            const double col = raster.x0 + i * raster.sx + j * raster.kx;
+            const double row = raster.y0 + i * raster.ky + j * raster.sy;
+            const float front = interpolateHalfThickness(clamp.front, col, row) * clamp.lengthScale;
+            const float back = interpolateHalfThickness(clamp.back, col, row) * clamp.lengthScale;
+            unknown += int(std::isinf(front)) + int(std::isinf(back));
+            // The sample at render offset o lies at s = (flip ? -o : o) along the normal.
+            const float lo = g_flipNormals ? -front : -back;
+            const float hi = g_flipNormals ? back : front;
+            for (std::size_t k = 0; k < offsets.size(); ++k) {
+                float& v = result.values[k * n + p];
+                if (std::isnan(v)) continue;
+                ++samples;
+                if (offsets[k] < lo || offsets[k] > hi) {
+                    v = std::numeric_limits<float>::quiet_NaN();
+                    ++clamped;
+                }
+            }
+        }
+    clamp.samples += samples;
+    clamp.clamped += clamped;
+    clamp.unknownSides += unknown;
+    clamp.pixels += pixels;
 }
 
 // ============================================================
@@ -413,7 +500,8 @@ static void renderTiles(
     size_t CH, size_t CW, size_t tilesX, uint32_t rowStart, uint32_t rowEnd,
     vcr::zarr::Writer* dsOut,                 // null: no zarr output
     std::vector<std::unique_ptr<vcr::sources::TiffWriter>>* tifWriters,      // null: no TIFF output
-    bool quickTif, bool resume)
+    bool quickTif, bool resume,
+    const SlabClamp* clamp)                   // null: the fixed slab
 {
     const auto allOffsets = buildOffsetList(numSlices, sliceStep, accumOffsets);
     const std::size_t sps = std::max<std::size_t>(1, accumOffsets.size());
@@ -462,7 +550,30 @@ static void renderTiles(
                                                 src.size());
 
             std::vector<cv::Mat> slices;
-            if (isComposite) {
+            if (clamp) {
+                // Every layer of the fixed slab sampled at once, the ones beyond the pixel's
+                // half thicknesses dropped, then reduced as the unclamped paths reduce them
+                // (vcr::composite::reduce drops NaN layers; a pixel left with none reads 0).
+                const auto& offsets = isComposite ? compositeOffsets : allOffsets;
+                auto layers = sampleTile(surface, raster, volume, type, offsets, isComposite ? 0 : 1, std::nullopt);
+                clampLayers(layers, raster, offsets, *clamp);
+                const int lw = layers.width, lh = layers.height;
+                const std::size_t n = std::size_t(lw) * std::size_t(lh);
+                if (isComposite || accumMethod) {
+                    const std::size_t groups = isComposite ? 1 : std::size_t(numSlices);
+                    const std::size_t per = isComposite ? offsets.size() : sps;
+                    const auto& method = isComposite ? compositeMethod : *accumMethod;
+                    std::vector<float> reduced(n);
+                    for (std::size_t g = 0; g < groups; ++g) {
+                        vcr::composite::reduce(layers.values.data() + g * per * n, per, n, method, reduced.data());
+                        slices.push_back(isComposite ? toImage<uint8_t>(reduced.data(), lw, lh)
+                                                     : toImage<T>(reduced.data(), lw, lh));
+                    }
+                } else {
+                    for (int zi = 0; zi < numSlices; ++zi)
+                        slices.push_back(toImage<T>(layers, zi));
+                }
+            } else if (isComposite) {
                 // Composite mode: nearest voxels, always u8 (the caller rejects uint16 sources).
                 slices = {toImage<uint8_t>(sampleTile(surface, raster, volume, type, compositeOffsets, 0, compositeMethod), 0)};
             } else if (accumMethod) {
@@ -654,7 +765,7 @@ void writeZarrAttrs(const std::filesystem::path& outDir,
                     const std::string& accumTypeStr, size_t accumSamples,
                     const cv::Size& canvasSize, size_t CZ, size_t CH, size_t CW,
                     double baseVoxelSize, const std::string& voxelUnit,
-                    double pixelsPerVoxel)
+                    double pixelsPerVoxel, const vcr::zarr::Json& halfThickness = nullptr)
 {
     vcr::zarr::MultiscalesOptions ome;
     ome.name = "render";
@@ -684,6 +795,8 @@ void writeZarrAttrs(const std::filesystem::path& outDir,
         attrs["accum_type"] = accumTypeStr;
         attrs["accum_samples"] = int(accumSamples);
     }
+    if (!halfThickness.is_null())
+        attrs["half_thickness_clamp"] = halfThickness;
     vcr::zarr::writeAttributes(outDir, attrs);
 }
 
@@ -848,6 +961,17 @@ int main(int argc, char *argv[])
         // left-handed frame. So --flip-normals is usually what we want: it negates N so the
         // slice stack grows in front of the sheet rather than behind it.
         ("flip-normals", po::bool_switch()->default_value(false), "Negate surface normals (reverses slice ordering along the normal)")
+        ("half-thickness-clamp", po::bool_switch()->default_value(false),
+            "Clamp the sampled slab per pixel to the segmentation's half_in.tif / half_out.tif channels "
+            "(distances, in the voxels of its coordinates, to the mid-surfaces towards the previous and next "
+            "winding; -1 where unknown): the slab set by --num-slices/--slice-step/--accum (or the composite "
+            "range) stays the maximum, and samples beyond the half thickness on their side are dropped from "
+            "every reduction (a layer left without samples reads 0). Needs --half-in-direction.")
+        ("half-in-direction", po::value<std::string>(),
+            "With --half-thickness-clamp: 'normal' if the surface normal (before --flip-normals) points "
+            "inward, towards the umbilicus (the side half_in measures), 'opposite' if it points outward.")
+        ("half-thickness-scale", po::value<float>()->default_value(1.0f),
+            "With --half-thickness-clamp: fraction of each half thickness the slab may reach (1 = up to the mid-surface).")
         // How the surface itself is resampled, as opposed to how the volume is
         // sampled along the normal (trilinear slices, nearest-voxel composites).
         ("surface-interpolation", po::value<std::string>()->default_value("bicubic"),
@@ -1088,6 +1212,23 @@ int main(int argc, char *argv[])
     double rotate_angle = parsed["rotate"].as<double>();
     int flip_axis = parsed["flip"].as<int>();
     g_flipNormals = parsed["flip-normals"].as<bool>();
+    const bool halfThicknessClamp = parsed["half-thickness-clamp"].as<bool>();
+    const float halfThicknessScale = parsed["half-thickness-scale"].as<float>();
+    bool halfInAlongNormal = false;
+    if (halfThicknessClamp) {
+        const std::string direction = parsed.count("half-in-direction") ? parsed["half-in-direction"].as<std::string>() : "";
+        if (direction != "normal" && direction != "opposite") {
+            logPrintf(stderr, "Error: --half-thickness-clamp needs --half-in-direction normal|opposite\n");
+            return EXIT_FAILURE;
+        }
+        halfInAlongNormal = direction == "normal";
+        if (!std::isfinite(halfThicknessScale) || halfThicknessScale <= 0.0f) {
+            logPrintf(stderr, "Error: --half-thickness-scale must be positive\n");
+            return EXIT_FAILURE;
+        }
+    } else if (parsed.count("half-in-direction") || !parsed["half-thickness-scale"].defaulted()) {
+        logPrintf(stderr, "Warning: --half-in-direction / --half-thickness-scale have no effect without --half-thickness-clamp\n");
+    }
     const bool quickTif = parsed["quick-tif"].as<bool>();
 
     // --- Load affines ---
@@ -1379,6 +1520,39 @@ int main(int argc, char *argv[])
             full_size.height = std::max(1, int(std::lround(full_size.height * sy)));
         }
 
+        std::unique_ptr<SlabClamp> slabClamp;
+        if (halfThicknessClamp) {
+            slabClamp = std::make_unique<SlabClamp>();
+            const char* names[2] = {"half_in", "half_out"};
+            cv::Mat_<float> half[2];
+            for (int s = 0; s < 2; ++s) {
+                const cv::Mat channel = surf->channel(names[s], SURF_CHANNEL_NORESIZE);
+                if (channel.empty() || channel.channels() != 1 || channel.size() != raw_points->size()) {
+                    logPrintf(stderr, "Error: %s: --half-thickness-clamp needs a single-channel %s.tif of the grid's size (%dx%d)\n",
+                              seg_folder.string().c_str(), names[s], raw_points->cols, raw_points->rows);
+                    return false;
+                }
+                channel.convertTo(half[s], CV_32F);
+            }
+            // half_in measures towards the umbilicus: on the normal's side when it points inward.
+            slabClamp->front = halfInAlongNormal ? half[0] : half[1];
+            slabClamp->back = halfInAlongNormal ? half[1] : half[0];
+            // Vertex coordinates become rendered-level indices through --scale-segmentation, the
+            // affine and the level placement (renderSurface); offsets are in those indices.
+            slabClamp->lengthScale = float(double(scale_seg) * sA * double(ds_scale)) * halfThicknessScale;
+            logPrintf(stdout, "Half-thickness clamp: half_in on the %s side of the normal%s, x%g to rendered voxels (scale %g)\n",
+                      halfInAlongNormal ? "positive" : "negative", g_flipNormals ? " (before --flip-normals)" : "",
+                      double(slabClamp->lengthScale), double(halfThicknessScale));
+        }
+
+        vcr::zarr::Json halfThicknessAttrs = nullptr;
+        if (slabClamp)
+            halfThicknessAttrs = {{"channels", {"half_in", "half_out"}},
+                                  {"half_in_direction", halfInAlongNormal ? "normal" : "opposite"},
+                                  {"flip_normals", g_flipNormals},
+                                  {"scale", halfThicknessScale},
+                                  {"voxels_per_vertex_unit", double(slabClamp->lengthScale) / double(halfThicknessScale)}};
+
         cv::Size tgt_size = full_size;
         cv::Rect crop = {0, 0, full_size.width, full_size.height};
         const cv::Rect canvasROI = crop;
@@ -1453,7 +1627,7 @@ int main(int argc, char *argv[])
 
                 writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step,
                                accum_type_str, accumOffsets.size(), outXY, baseZ, CH, CW,
-                               render_level_voxel_size, zarr_voxel_unit, tgt_scale);
+                               render_level_voxel_size, zarr_voxel_unit, tgt_scale, halfThicknessAttrs);
                 return true;
             } else if (numParts > 1) {
                 if (!vcr::zarr::isLocalZarrArray(std::filesystem::path(zarrOutputArg) / "0")) {
@@ -1546,16 +1720,23 @@ int main(int argc, char *argv[])
                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
                     compositeMethod, rotQuad, flip_axis, cvType,
                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
-                    dsOut.get(), tifs, quickTif, resumeFlag);
+                    dsOut.get(), tifs, quickTif, resumeFlag, slabClamp.get());
             else
                 renderTiles<uint8_t>(*surf, surface, volume, sourceType,
                     full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
                     compositeMethod, rotQuad, flip_axis, cvType,
                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
-                    dsOut.get(), tifs, quickTif, resumeFlag);
+                    dsOut.get(), tifs, quickTif, resumeFlag, slabClamp.get());
             for (auto& writer : tifWriters) writer->finish();
             tifWriters.clear();
+            if (slabClamp) {
+                const long long samples = slabClamp->samples, clamped = slabClamp->clamped;
+                logPrintf(stdout, "Half-thickness clamp: dropped %lld of %lld samples (%.2f%%); %lld of %lld pixel sides had no half thickness (fixed slab)
+",
+                          clamped, samples, samples > 0 ? 100.0 * double(clamped) / double(samples) : 0.0,
+                          (long long)slabClamp->unknownSides, 2 * (long long)slabClamp->pixels);
+            }
         }
 
         // ---- Zarr pyramid + attrs ----
@@ -1581,7 +1762,7 @@ int main(int argc, char *argv[])
             if (numParts <= 1) {
                 writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step,
                                accum_type_str, accumOffsets.size(), outXY, baseZ, CH, CW,
-                               render_level_voxel_size, zarr_voxel_unit, tgt_scale);
+                               render_level_voxel_size, zarr_voxel_unit, tgt_scale, halfThicknessAttrs);
             }
         }
         return true;
