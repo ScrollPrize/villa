@@ -540,6 +540,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         // The start sheet's placed points with their normals.
         std::vector<double> sheetPoints, sheetNormals;
         std::vector<uint8_t> sheetRim;  // the point is at the edge of the placed part
+        std::vector<double> sheetLevel; // with `around`: the field before at the point, windings (0 on its level set)
         if (options.start) {
             const auto& sheet = *options.start;
             for (int64_t r = 1; r + 1 < sheet.rows; ++r) for (int64_t c = 1; c + 1 < sheet.columns; ++c) {
@@ -600,10 +601,36 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 }
               }
             });
+            const std::vector<double> startPoints = std::move(sheetPoints), startNormals = std::move(sheetNormals);
             sheetPoints.clear(); sheetNormals.clear();
             for (size_t layer = 0; layer < layerPoints.size(); ++layer) {
                 sheetPoints.insert(sheetPoints.end(), layerPoints[layer].begin(), layerPoints[layer].end());
                 sheetNormals.insert(sheetNormals.end(), layerNormals[layer].begin(), layerNormals[layer].end());
+            }
+            sheetLevel.assign(sheetPoints.size() / 3, 0.);
+            // And the start sheet where it is off the level set (farther than half a cell, or where the field before
+            // has no nodes): its point and the line from it along the field's gradient to the level set, a point every
+            // cell. So the band holds the sheet and all between it and the level set, and the sheet never lies where
+            // the field has no nodes. The line ends at the level set, where the field before ends, or as far as the
+            // least gradient lets the level set be.
+            double last = 0;  // the field at the sheet's point before: what a point without the field before starts as
+            for (size_t q = 0; q < startPoints.size() / 3; ++q) {
+                Point p = pointAt(startPoints, q), direction = pointAt(startNormals, q), gradient;
+                double value = last, sampled;
+                const bool known = field.sample(p, sampled, gradient);
+                if (known) { value = last = sampled; if (std::abs(value) * options.spacing <= .5 * options.cell) continue; }
+                const bool above = value > 0;
+                double left = known ? std::abs(value) * options.spacing / options.minGradient : 0;
+                for (bool more = true; more;) {
+                    if (known && normalize(gradient)) direction = gradient;
+                    sheetPoints.insert(sheetPoints.end(), p.begin(), p.end()); sheetNormals.insert(sheetNormals.end(), direction.begin(), direction.end());
+                    sheetLevel.push_back(value);
+                    if (!known || !(left > 0)) break;
+                    for (size_t a = 0; a < 3; ++a) p[a] -= (above ? 1. : -1.) * options.cell * direction[a];
+                    left -= options.cell;
+                    more = field.sample(p, sampled, gradient) && (sampled > 0) == above;
+                    value = sampled;
+                }
             }
             sheetRim.assign(sheetPoints.size() / 3, 0);
             if (sheetPoints.empty()) throw std::invalid_argument("the field of the winding field band has no level set 0");
@@ -784,7 +811,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                         // (What it starts as where no node with the field before is to be reached: else see continueStart.)
                         fresh[c] = 1;
                         const size_t q = size_t(nearest[c]);
-                        value = dot(minus(nodePoint(near[c]), pointAt(sheetPoints, q)), pointAt(sheetNormals, q)) / options.spacing;
+                        value = sheetLevel[q] + dot(minus(nodePoint(near[c]), pointAt(sheetPoints, q)), pointAt(sheetNormals, q)) / options.spacing;
                     }
                     if (!index || options.joint) begun[c] = value;
                 });

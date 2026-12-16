@@ -128,7 +128,8 @@ struct WindingFieldOptions {
     const struct WindingField* before = nullptr;
     // With `before` and a band in cells: the band is around this field's level set 0 in place of the start sheet, and
     // reaches past `before`: a node that one has no field at starts as its distance from the level set, in windings
-    // `spacing` apart.
+    // `spacing` apart. Where the start sheet is off that level set (or where this field has no nodes) the band is
+    // around the sheet too and around the line from it along the gradient to the level set.
     const struct WindingField* around = nullptr;
     // > 0 with `around`: the level set is followed only within this distance of the start sheet's placed points, in
     // place of twice the band's width (a band around a part of the sheet: the tiles a stage refines).

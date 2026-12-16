@@ -34,6 +34,8 @@
 //   field      as vc_winding_surface's (WindingOptionsJson.hpp), and v_clearance (0.1), v_weight (1), v_offset_weight (1)
 //   band       as vc_winding_surface's (stages, levels, cells, pull, ...)
 //   device     CUDA device of the field solves and fits (-1: CPU), workers (32)
+//   spiral     optional: another run's spiral.bin, read in place of making the spiral (default: this output's own, if
+//              it is of the same map, step, turns and heights; an error if the named one is not)
 //   verbose    true: the field solves' progress
 //   slice      {centre, half, step, box_step}: the map's and each stage's field on the three axis planes through `centre`, its V bounds in
 //              that box and, with `box_step`, the field on the whole box (see the fitted hook)
@@ -52,7 +54,7 @@
 //              surface.jpg, the CT at the surface's points, one pixel per point (every n-th to stay within `widest`)
 //   debug      true: section_<k>_start.txt (x y z valid per start point), section_<k>_samples.txt (x y z value per H sample)
 //              and map_error.txt (x y z, own turn, |map - own|, weight per point of the map check)
-// Output: flat/ (tifxyz, the flattened spiral at the coarse step), layout.json (every section's columns and turns),
+// Output: flat/ (tifxyz, the flattened spiral at the coarse step), spiral.bin (the same, exact, to be read back), layout.json (every section's columns and turns),
 // sections/<k>/ (surface/: tifxyz of the section alone at `step`, section.json: its columns, rows, turns, finest stage,
 // failure, stages and timings; support_<rows>x<columns>.f32: the support of every `stride`-th point, float32 row by
 // row, not a number where the point is not placed, and support.json: stride, rows, columns, quantiles), surface.jpg (render): the CT at its points), surface/ (tifxyz, this run's sections on one surface where they are
@@ -300,6 +302,35 @@ int run(const Json& cfg)
     // isometric): a probe spiral at the coarse step in canonical space gives the volume's spacing of its columns (the
     // median over its rows) and of its rows (over its columns); the grid takes their cumulative lengths. Odd counts of
     // rows and columns (the band's surfaces are refined about their middle).
+    //
+    // The flattened spiral is kept in spiral.bin (a line of JSON: what it was made from, its rows and columns and its
+    // part of the report; then float64 its columns' turns and its points, and a byte per point: placed) and read back
+    // in place of all this when it was made from the same map, step, turns and heights; `spiral` names another run's.
+    const std::filesystem::path spiralPath = cfg.contains("spiral") ? std::filesystem::path(cfg.at("spiral").get<std::string>()) : out / "spiral.bin";
+    const std::string mapPath = cfg.at("map").get<std::string>();
+    const Json spiralKey{{"map", mapPath}, {"map_bytes", std::filesystem::file_size(mapPath)},
+                         {"map_written", std::filesystem::last_write_time(mapPath).time_since_epoch().count()},
+                         {"coarse_step", coarseStep}, {"turns", {coilLow, coilHigh}}, {"heights", {heightLow, heightHigh}}};
+    std::vector<double> coils;
+    WindingSurface flat;
+    bool spiralRead = false;
+    if (std::ifstream file(spiralPath, std::ios::binary); file) {
+        std::string line;
+        std::getline(file, line);
+        const Json head = Json::parse(line);
+        if (head.at("key") == spiralKey) {
+            flat.rows = head.at("rows").get<int64_t>(); flat.columns = head.at("columns").get<int64_t>();
+            coils.resize(head.at("turns").get<std::size_t>()); flat.xyz.resize(std::size_t(3 * flat.rows * flat.columns)); flat.valid.resize(std::size_t(flat.rows * flat.columns));
+            file.read(reinterpret_cast<char*>(coils.data()), std::streamsize(coils.size() * sizeof(double)));
+            file.read(reinterpret_cast<char*>(flat.xyz.data()), std::streamsize(flat.xyz.size() * sizeof(double)));
+            file.read(reinterpret_cast<char*>(flat.valid.data()), std::streamsize(flat.valid.size()));
+            if (!file) throw std::runtime_error("the stored spiral " + spiralPath.string() + " is cut short");
+            for (const char* part : {"spiral_rows_downward", "spiral", "flat"}) report[part] = head.at("report").at(part);
+            spiralRead = true;
+            tell("spiral: read from " + spiralPath.string() + ", " + std::to_string(flat.rows) + " x " + std::to_string(flat.columns) + " points");
+        } else if (cfg.contains("spiral")) throw std::runtime_error("the stored spiral " + spiralPath.string() + " is of another map, step, turns or heights: " + head.at("key").dump() + ", wanted " + spiralKey.dump());
+    } else if (cfg.contains("spiral")) throw std::runtime_error("no stored spiral " + spiralPath.string());
+    if (!spiralRead) {
     std::vector<double> probeCoils{coilLow}, probeHeights;
     for (double arc = map.spiralArc(coilLow) + coarseStep; probeCoils.back() < coilHigh; arc += coarseStep) probeCoils.push_back(map.spiralCoil(arc));
     for (double z = heightLow; z < heightHigh + coarseStep; z += coarseStep) probeHeights.push_back(z);
@@ -338,7 +369,7 @@ int run(const Json& cfg)
     };
     const auto coilsWanted = resample(probeCoils, true), heights = resample(probeHeights, false);
     auto grid = map.spiral(coilsWanted, heights, workers);
-    const std::vector<double> coils = grid.coils;
+    coils = grid.coils;
     WindingSurface spiral;
     spiral.rows = grid.rows; spiral.columns = grid.columns;
     spiral.xyz.resize(std::size_t(3 * grid.rows * grid.columns)); spiral.valid.resize(std::size_t(grid.rows * grid.columns));
@@ -374,15 +405,25 @@ int run(const Json& cfg)
     tell("spiral: turns " + std::to_string(coilLow) + " to " + std::to_string(coilHigh) + ", " + std::to_string(spiral.rows) + " x " +
          std::to_string(spiral.columns) + " points at " + std::to_string(coarseStep) + " voxels, " +
          std::to_string(100. * report["spiral"]["valid"].get<double>()) + " % placed");
-    auto flat = vc::geometry::evenWindingSurface(spiral, coarseStep, workers);
+    flat = vc::geometry::evenWindingSurface(spiral, coarseStep, workers);
     // Placed where the map has the point and it is not in the hollow core.
     vc::objects::parallelFor(flat.valid.size(), workers, [&](std::size_t i) {
         Point q;
         const auto p = pointOf(flat.xyz, i);
         flat.valid[i] = map.canonical(p, q) && !map.hollow(p, q);
     });
-    writeSurface(out / "flat", flat, coarseStep);
     report["flat"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"valid", double(std::count(flat.valid.begin(), flat.valid.end(), 1)) / double(flat.valid.size())}};
+    {
+        std::ofstream file(out / "spiral.bin", std::ios::binary);
+        file << Json{{"key", spiralKey}, {"rows", flat.rows}, {"columns", flat.columns}, {"turns", coils.size()},
+                     {"report", {{"spiral_rows_downward", report["spiral_rows_downward"]}, {"spiral", report["spiral"]}, {"flat", report["flat"]}}}}.dump() << '\n';
+        file.write(reinterpret_cast<const char*>(coils.data()), std::streamsize(coils.size() * sizeof(double)));
+        file.write(reinterpret_cast<const char*>(flat.xyz.data()), std::streamsize(flat.xyz.size() * sizeof(double)));
+        file.write(reinterpret_cast<const char*>(flat.valid.data()), std::streamsize(flat.valid.size()));
+        if (!file) throw std::runtime_error("the spiral could not be stored in " + (out / "spiral.bin").string());
+    }
+    }
+    writeSurface(out / "flat", flat, coarseStep);
     tell("flattened: edges p1/median/p99/max " + report["flat"]["edges_p1_median_p99_max"].dump() + " voxels");
 
     const int64_t allColumns = (flat.columns - 1) * factor + 1;  // of the unwrapped spiral at the finest step
