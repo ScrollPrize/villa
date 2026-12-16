@@ -809,13 +809,14 @@ static double local_solve(QuadSurface *sm, const cv::Vec2i &p, SurfTrackerData &
 
 
 static cv::Mat_<cv::Vec3d> surftrack_genpoints_hr(SurfTrackerData &data, cv::Mat_<uint8_t> &state, cv::Mat_<cv::Vec3d> &points, const cv::Rect &used_area,
-    float step, float step_src, bool inpaint = false)
+    float step, float step_src, bool inpaint = false, const cv::Mat_<uint8_t>* traced = nullptr, cv::Mat_<uint8_t>* inpainted_hr = nullptr)
 {
     const int hr_rows = static_cast<int>(state.rows * step);
     const int hr_cols = static_cast<int>(state.cols * step);
     cv::Mat_<cv::Vec3f> points_hr(hr_rows, hr_cols, {0,0,0});
     cv::Mat_<int> counts_hr(hr_rows, hr_cols, 0);
     cv::Mat_<uint8_t> rejected_hr(hr_rows, hr_cols, static_cast<uint8_t>(0));
+    if (inpainted_hr) *inpainted_hr = cv::Mat_<uint8_t>(hr_rows, hr_cols, static_cast<uint8_t>(0));
     const auto inputSurface = QuadSurface(points, {1, 1}).pointSurface();
     const double sample_outlier_dist = std::max<double>(step_src * 3.0, step * step_src);
     const double sample_outlier_dist_sq = sample_outlier_dist * sample_outlier_dist;
@@ -826,6 +827,8 @@ static cv::Mat_<cv::Vec3d> surftrack_genpoints_hr(SurfTrackerData &data, cv::Mat
                 && state(j+1,i) & (STATE_LOC_VALID|STATE_COORD_VALID)
                 && state(j+1,i+1) & (STATE_LOC_VALID|STATE_COORD_VALID))
             {
+            // A hr point touching a corner that was not traced (LOC_VALID in `traced`) counts as inpainted.
+            const bool filled_cell = traced && !((*traced)(j,i) & (*traced)(j,i+1) & (*traced)(j+1,i) & (*traced)(j+1,i+1) & STATE_LOC_VALID);
             const auto position = [&](float fx, float fy) {
                 const float xy[]{float(i) + fx, float(j) + fy};
                 cv::Vec3f out;
@@ -870,12 +873,14 @@ static cv::Mat_<cv::Vec3d> surftrack_genpoints_hr(SurfTrackerData &data, cv::Mat
                 for(int sx=0;sx<=step;sx++) {
                     const int y = j*step+sy;
                     const int x = i*step+sx;
+                    if (inpainted_hr && filled_cell) (*inpainted_hr)(y,x) = 255;
                     if (!counts_hr(y,x) && rejected_hr(y,x)) {
                         float fx = sx/step;
                         float fy = sy/step;
                         const cv::Vec3d c = position(fx, fy);
                         points_hr(y,x) = c;
                         counts_hr(y,x) = 1;
+                        if (inpainted_hr) (*inpainted_hr)(y,x) = 255;
                     }
                 }
             if (!counts_hr(j*step+1,i*step+1) && inpaint) {
@@ -887,6 +892,7 @@ static cv::Mat_<cv::Vec3d> surftrack_genpoints_hr(SurfTrackerData &data, cv::Mat
                             const cv::Vec3d c = position(fx, fy);
                             points_hr(j*step+sy,i*step+sx) = c;
                             counts_hr(j*step+sy,i*step+sx) = 1;
+                            if (inpainted_hr) (*inpainted_hr)(j*step+sy,i*step+sx) = 255;
                         }
                     }
             }
@@ -895,10 +901,14 @@ static cv::Mat_<cv::Vec3d> surftrack_genpoints_hr(SurfTrackerData &data, cv::Mat
 #pragma omp parallel for
     for(int j=0;j<points_hr.rows;j++)
         for(int i=0;i<points_hr.cols;i++)
-            if (counts_hr(j,i))
+            if (counts_hr(j,i)) {
                 points_hr(j,i) /= counts_hr(j,i);
-            else
+                if (inpainted_hr && !std::isfinite(points_hr(j,i)[0] + points_hr(j,i)[1] + points_hr(j,i)[2])) (*inpainted_hr)(j,i) = 0;
+            }
+            else {
                 points_hr(j,i) = {-1,-1,-1};
+                if (inpainted_hr) (*inpainted_hr)(j,i) = 0;
+            }
 
     return points_hr;
 }
@@ -1097,9 +1107,11 @@ static void optimize_surface_mapping(SurfTrackerData &data, cv::Mat_<uint8_t> &s
     std::cout << "optimizer: rms " << sqrt(summary.final_cost/summary.num_residual_blocks) << " count " << summary.num_residual_blocks << std::endl;
 
     if (debug_images && !tgt_dir.empty()) {
-        cv::Mat_<cv::Vec3d> points_hr_inp = surftrack_genpoints_hr(data, new_state, points_inpainted, used_area, step, src_step, true);
+        cv::Mat_<uint8_t> inpainted_hr;
+        cv::Mat_<cv::Vec3d> points_hr_inp = surftrack_genpoints_hr(data, new_state, points_inpainted, used_area, step, src_step, true, &state, &inpainted_hr);
         try {
             auto dbg_surf = new QuadSurface(points_hr_inp(used_area_hr), {1/src_step,1/src_step});
+            dbg_surf->setChannel("inpainted", inpainted_hr(used_area_hr));
             std::string uuid = std::string(Z_DBG_GEN_PREFIX)+"inp_hr";
             dbg_surf->saveAsNew(tgt_dir / uuid, true);
             delete dbg_surf;
@@ -1316,9 +1328,11 @@ static void optimize_surface_mapping(SurfTrackerData &data, cv::Mat_<uint8_t> &s
     data.seed_coord = points(seed);
 
     if (debug_images && !tgt_dir.empty()) {
-        cv::Mat_<cv::Vec3d> points_hr_inp = surftrack_genpoints_hr(data, state, points, used_area, step, src_step, true);
+        cv::Mat_<uint8_t> inpainted_hr;
+        cv::Mat_<cv::Vec3d> points_hr_inp = surftrack_genpoints_hr(data, state, points, used_area, step, src_step, true, &state, &inpainted_hr);
         try {
             auto dbg_surf = new QuadSurface(points_hr_inp(used_area_hr), {1/src_step,1/src_step});
+            dbg_surf->setChannel("inpainted", inpainted_hr(used_area_hr));
             std::string uuid = std::string(Z_DBG_GEN_PREFIX)+"opt_inp_hr";
             dbg_surf->saveAsNew(tgt_dir / uuid, true);
             delete dbg_surf;
