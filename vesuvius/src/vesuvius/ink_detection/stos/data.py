@@ -130,6 +130,24 @@ def _attach_shared_buffer(name: str, nbytes: int) -> tuple[mmap.mmap | SharedMem
     return shm, shm.buf
 
 
+_OPEN_RDONLY_BINARY = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    if hasattr(os, "pread"):
+        return os.pread(fd, size, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks) if len(chunks) != 1 else chunks[0]
+
+
 class RawZarrVolume:
     def __init__(
         self,
@@ -174,12 +192,12 @@ class RawZarrVolume:
                     ox0, ox1 = gx0 - bx0, gx1 - bx0
                     path = self._chunk_path(cz, cy, cx)
                     try:
-                        fd = os.open(path, os.O_RDONLY)
+                        fd = os.open(path, _OPEN_RDONLY_BINARY)
                     except FileNotFoundError:
                         out_DHW[oz0:oz1, oy0:oy1, ox0:ox1] = 0
                         continue
                     try:
-                        raw = os.pread(fd, slab_bytes, slab_offset)
+                        raw = _pread_exact(fd, slab_bytes, slab_offset)
                     finally:
                         os.close(fd)
                     if len(raw) != slab_bytes:
@@ -232,7 +250,7 @@ class RawZarrVolume:
             for (cz, cy, cx), items in by_chunk.items():
                 path = self._chunk_path(cz, cy, cx)
                 try:
-                    fd = os.open(path, os.O_RDONLY)
+                    fd = os.open(path, _OPEN_RDONLY_BINARY)
                 except FileNotFoundError:
                     continue
                 try:
@@ -241,7 +259,7 @@ class RawZarrVolume:
                         z_off = lz * plane_bytes
                         hit = False
                         for ly in range(ly0, ly1):
-                            buf = os.pread(fd, n_bytes, z_off + ly * row_bytes + lx0 * item)
+                            buf = _pread_exact(fd, n_bytes, z_off + ly * row_bytes + lx0 * item)
                             if any(buf):
                                 hit = True
                                 break
@@ -307,7 +325,7 @@ class RawZarrVolume:
             cz, cy, cx = int(cz_M[first]), int(cy_M[first]), int(cx_M[first])
             path = self._chunk_path(cz, cy, cx)
             try:
-                fd = os.open(path, os.O_RDONLY)
+                fd = os.open(path, _OPEN_RDONLY_BINARY)
             except FileNotFoundError:
                 continue
             lz_Q = z_M[sub_Q] - cz * c0
@@ -317,7 +335,7 @@ class RawZarrVolume:
             lz1 = int(lz_Q.max()) + 1
             slab_bytes = (lz1 - lz0) * plane_bytes
             try:
-                raw = os.pread(fd, slab_bytes, lz0 * plane_bytes)
+                raw = _pread_exact(fd, slab_bytes, lz0 * plane_bytes)
             finally:
                 os.close(fd)
             if len(raw) != slab_bytes:
