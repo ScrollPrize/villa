@@ -220,7 +220,9 @@ double cutUnsupportedEnds(WindingSection& surface, std::span<const float> reach,
 // sheet itself, in steps. The result is read through that map backwards, and its size comes out of it. `flatRate`,
 // `flatSurfaceRate`: an unknown's step at most, in node spacings of its grid, for the surfaces' maps and the result's
 // (its nodes: the plane's points). A result's point is read from the surface whose it is, in a band from both where
-// the two meet.
+// the two meet. `flatPiece` over 0 (points): the result's map is solved in pieces of that many columns of the plane, each
+// `flatOverlap` columns into the one before, under grids with nodes `flatCoarse` points apart over the whole plane,
+// `flatRounds` times (for planes too large for one descent over all points).
 // `device` >= 0: seams and flattening run on that CUDA device, where the surfaces are put once.
 struct WindingStitchOptions {
     std::int64_t stride = 4, pad = 128;
@@ -229,6 +231,8 @@ struct WindingStitchOptions {
     std::int64_t flatCell = 4, flatStart = 128;
     int flatSteps = 800, flatSurfaceSteps = 200;
     double flatRate = .01, flatSurfaceRate = .001, flatSmooth = 100;
+    std::int64_t flatPiece = 0, flatOverlap = 256, flatCoarse = 4;
+    int flatRounds = 1;
     int device = -1;
     std::size_t workers = 32;
     std::function<void(const std::string&)> tell;

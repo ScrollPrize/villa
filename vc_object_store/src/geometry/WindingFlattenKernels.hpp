@@ -19,7 +19,8 @@
 //   partly (the share there is nearly nothing or nearly all) by what the map between the nodes is off the seam's.
 // - The output's map (FlatSheetShapes): where on the flat output every point of the frame with a point of the
 //   stitched surface lies, fitted so that the frame's triangles have on the output the shape they have on the stitched
-//   surface, in steps. The output is read through it backwards; its size comes out of the map.
+//   surface, in steps. The output is read through it backwards; its size comes out of the map. For a large frame it
+//   is solved in pieces (FlatPieces).
 // - The corrections' fit and the moves are each a pyramid of grids (geometry/WindingPyramidKernels.hpp), all
 //   unknowns of one descent.
 // - The stitched surface at a point of the frame (FlatMaps::point): every section read at its own map's place; of
@@ -31,6 +32,8 @@
 // Passes over the nodes for a backend (geometry/WindingFieldKernels.hpp: HostBackend, CudaBackend).
 #include "geometry/WindingSeamKernels.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -256,6 +259,20 @@ VC_WINDING_FIELD_FN double flatCorner(const double* x, const double* y, const do
     }
     return trace * (1 + 1 / area);
 }
+// The nodes of the sections' maps' fit (FlatFit): a node's position is `base` and, where not held (`rule`: 1 held or
+// 0, then 1 pulled or 0), what the descent moved it by (`moved`); a pulled node is pulled to `ref`.
+struct FlatFrameNodes {
+    using Number = double;
+    const double* base; const double* moved; const double* rule; const double* ref;
+    VC_WINDING_FIELD_FN bool held(int64_t n) const { return rule[2*n] > 0; }
+    VC_WINDING_FIELD_FN double pulled(int64_t n) const { return rule[2*n + 1]; }
+    VC_WINDING_FIELD_FN void position(int64_t n, double* x) const { for (int i = 0; i < 2; ++i) x[i] = base[2*n + i] + (rule[2*n] > 0 ? 0. : moved[2*n + i]); }
+    // The same of a node whose row and column in its part are known.
+    VC_WINDING_FIELD_FN bool held(int64_t n, int64_t) const { return held(n); }
+    VC_WINDING_FIELD_FN void position(int64_t n, int64_t, int64_t, double* x) const { position(n, x); }
+    // What a position of the node is off where it is pulled to.
+    VC_WINDING_FIELD_FN void off(int64_t n, const double* x, double* by) const { by[0] = x[0] - ref[2*n]; by[1] = x[1] - ref[2*n + 1]; }
+};
 // The nodes of a quad (its first, the next along the row, the next along the column, across) that each of its four
 // corners is of: the corner's, its first edge's end, its second edge's end. Corner 0 is the quad's first node with
 // the edges to the next node along the row and to the next along the column; 1 the node across with the edges back
@@ -267,26 +284,26 @@ VC_WINDING_FIELD_FN int flatCornerNode(int which, int i) { return (which == 0 ? 
 // product of the two, the squared length of the second; false where there is no such corner) that the nodes'
 // positions should have under the metric of their space (`Shapes::metric`: of two rows, a row and a column, two
 // columns; the corners: flatCornerNode). A corner's energy is flatCorner's (without bound as the corner closes, so
-// none turns over while the steps are small). A node's position is `base` and, where not held
-// (`rule`: 1 held or 0, then 1 pulled or 0), what the descent moved it by (`moved`); a pulled node is pulled to
-// `ref` with `pull` times the squared distance under the metric. `smooth`: the weight of how much the positions'
+// none turns over while the steps are small). Where a node is, whether it is held or pulled, and what it is off
+// where it is pulled to: its nodes' (`at`: Shapes::Nodes; FlatFrameNodes, FlatSheetNodes); a pulled node is pulled
+// with `pull` times the squared distance under the metric. `smooth`: the weight of how much the positions'
 // step changes from one node to the next: of every three nodes next to each other along a row or a column (not all
 // held or pulled: where they are pulled to is not the fit's) the squared length, under the metric, of the middle one's position twice less the two others' (the step from
 // the first to the middle less the one from the middle to the last), so that a stretch comes in over many nodes and
 // does not start at once where the held nodes end.
 template<class Shapes> struct FlatFit {
-    Shapes shapes; const FlatPart* parts; int64_t count; const double* base; const double* moved; const double* rule; const double* ref; double pull, smooth;
+    Shapes shapes; const FlatPart* parts; int64_t count; typename Shapes::Nodes at; double pull, smooth;
     // What three nodes' positions bend by: the first's and the last's less twice the middle's. False where all three
     // are held or pulled.
     VC_WINDING_FIELD_FN bool bend(int64_t first, int64_t middle, int64_t last, double* by) const {
-        const auto given = [&](int64_t n) { return rule[2*n] > 0 || rule[2*n + 1] > 0; };
+        const auto given = [&](int64_t n) { return at.held(n) || at.pulled(n) > 0; };
         if (given(first) && given(middle) && given(last)) return false;
         double a[2], b[2], c[2];
         position(first, a); position(middle, b); position(last, c);
         by[0] = a[0] - 2 * b[0] + c[0]; by[1] = a[1] - 2 * b[1] + c[1];
         return true;
     }
-    VC_WINDING_FIELD_FN void position(int64_t n, double* x) const { for (int i = 0; i < 2; ++i) x[i] = base[2*n + i] + (rule[2*n] > 0 ? 0. : moved[2*n + i]); }
+    VC_WINDING_FIELD_FN void position(int64_t n, double* x) const { at.position(n, x); }
     // The nodes of corner `which` of section k's quad (r, c): the corner's, its first edge's, its second edge's.
     VC_WINDING_FIELD_FN void nodes(int64_t k, int64_t r, int64_t c, int which, int64_t* of) const {
         const int64_t columns = parts[k].grid.columns, n = parts[k].first + r * columns + c, quad[4] = {n, n + 1, n + columns, n + columns + 1};
@@ -301,28 +318,33 @@ template<class Shapes> struct FlatFit {
         int64_t of[3];
         if (r < 0 || c < 0 || r + 1 >= g.rows || c + 1 >= g.columns || !shapes.shape(k, r, c, which, t)) return -1;
         nodes(k, r, c, which, of);
-        if (rule[2 * of[0]] > 0 && rule[2 * of[1]] > 0 && rule[2 * of[2]] > 0) return -1;
+        // The nodes' rows and columns: the quad's first node's and one more or not (flatCornerNode).
+        const int a = flatCornerNode(which, 0), b = flatCornerNode(which, 1), d = flatCornerNode(which, 2);
+        if (at.held(of[0], c + (a & 1)) && at.held(of[1], c + (b & 1)) && at.held(of[2], c + (d & 1))) return -1;
         double x[2], y[2], z[2];
-        position(of[0], x); position(of[1], y); position(of[2], z);
+        at.position(of[0], r + (a >> 1), c + (a & 1), x); at.position(of[1], r + (b >> 1), c + (b & 1), y); at.position(of[2], r + (d >> 1), c + (d & 1), z);
         return flatCorner(x, y, z, shapes.metric(k), t, role, slope, turned);
     }
 };
-// The slope of a fit's energy at its nodes (nothing at those held).
+// The slope of a fit's energy at its nodes (nothing at those held). `seen` (one number; none: not told) is set to 1
+// where a corner of a node not held is closed or turned over.
 template<class Shapes> struct FlatFitSlope {
-    FlatFit<Shapes> fit; double* out;
+    FlatFit<Shapes> fit; typename Shapes::Nodes::Number* out; double* seen = nullptr;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const int64_t k = flatPart(fit.parts, fit.count, n), local = n - fit.parts[k].first, r = local / fit.parts[k].grid.columns, c = local % fit.parts[k].grid.columns;
         out[2*n] = out[2*n + 1] = 0;
-        if (fit.rule[2*n] > 0) return;
+        if (fit.at.held(n, c)) return;
         double slope[2] = {0, 0}, x[2];
         // The node's part in each corner of the four quads it is a node of (as their first, next along the row, next
         // along the column, across): -1 none.
         const int roles[4][4] = {{0, -1, 2, 1}, {1, 2, 0, -1}, {2, 1, -1, 0}, {-1, 0, 1, 2}};
         for (int as = 0; as < 4; ++as) for (int which = 0; which < 4; ++which) {
             bool turned;
-            if (roles[as][which] >= 0) fit.corner(k, r - as / 2, c - as % 2, which, roles[as][which], slope, &turned);
+            if (roles[as][which] < 0) continue;
+            fit.corner(k, r - as / 2, c - as % 2, which, roles[as][which], slope, &turned);
+            if (turned && seen) *seen = 1;
         }
-        fit.position(n, x);
+        fit.at.position(n, r, c, x);
         const double* m = fit.shapes.metric(k);
         // The node's part in the threes it is of along its column (axis 0) and its row: their middle node is `on` on.
         if (fit.smooth > 0) for (int axis = 0; axis < 2; ++axis) for (int on = -1; on <= 1; ++on) {
@@ -333,8 +355,11 @@ template<class Shapes> struct FlatFitSlope {
             const double weight = fit.smooth * (on ? 2. : -4.);
             slope[0] += weight * (m[0] * bend[0] + m[1] * bend[1]); slope[1] += weight * (m[1] * bend[0] + m[2] * bend[1]);
         }
-        const double off[2] = {x[0] - fit.ref[2*n], x[1] - fit.ref[2*n + 1]}, pull = fit.pull * fit.rule[2*n + 1];
-        out[2*n] = slope[0] + 2 * pull * (m[0] * off[0] + m[1] * off[1]); out[2*n + 1] = slope[1] + 2 * pull * (m[1] * off[0] + m[2] * off[1]);
+        using Number = typename Shapes::Nodes::Number;
+        double off[2];
+        fit.at.off(n, x, off);
+        const double pull = fit.pull * fit.at.pulled(n);
+        out[2*n] = Number(slope[0] + 2 * pull * (m[0] * off[0] + m[1] * off[1])); out[2*n + 1] = Number(slope[1] + 2 * pull * (m[1] * off[0] + m[2] * off[1]));
     }
 };
 // Of the corners (not all of whose nodes are held) of the quad a node is the first of: `what` 0 their energies over 4
@@ -359,14 +384,15 @@ template<class Shapes> struct FlatFitEnergy {
             return total;
         }
         if (what >= 4) {
-            if (fit.rule[2*n] > 0) return 0;
-            if (what == 5) return fit.moved[2*n] * fit.moved[2*n] + fit.moved[2*n + 1] * fit.moved[2*n + 1];
+            if (fit.at.held(n)) return 0;
+            if (what == 5) return double(fit.at.moved[2*n]) * double(fit.at.moved[2*n]) + double(fit.at.moved[2*n + 1]) * double(fit.at.moved[2*n + 1]);
             if (what == 6) return 1;
             const double* m = fit.shapes.metric(k);
             fit.position(n, none);
-            const double off[2] = {none[0] - fit.ref[2*n], none[1] - fit.ref[2*n + 1]};
-            if (what == 7) return fit.rule[2*n + 1] > 0 && off[0] * off[0] + off[1] * off[1] > flatNear * flatNear ? 1. : 0.;
-            return fit.pull * fit.rule[2*n + 1] * (m[0] * off[0] * off[0] + 2 * m[1] * off[0] * off[1] + m[2] * off[1] * off[1]);
+            double off[2];
+            fit.at.off(n, none, off);
+            if (what == 7) return fit.at.pulled(n) > 0 && off[0] * off[0] + off[1] * off[1] > flatNear * flatNear ? 1. : 0.;
+            return fit.pull * fit.at.pulled(n) * (m[0] * off[0] * off[0] + 2 * m[1] * off[0] * off[1] + m[2] * off[1] * off[1]);
         }
         for (int which = 0; which < 4; ++which) {
             bool turned;
@@ -386,10 +412,11 @@ template<class Shapes> struct FlatFitWhere {
 template<class Shapes> struct FlatFitFar {
     FlatFit<Shapes> fit;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        if (!(fit.rule[2*n + 1] > 0)) return 0;
-        double x[2];
+        if (!(fit.at.pulled(n) > 0)) return 0;
+        double x[2], off[2];
         fit.position(n, x);
-        return -((x[0] - fit.ref[2*n]) * (x[0] - fit.ref[2*n]) + (x[1] - fit.ref[2*n + 1]) * (x[1] - fit.ref[2*n + 1]));
+        fit.at.off(n, x, off);
+        return -(off[0] * off[0] + off[1] * off[1]);
     }
 };
 // A node's number where the quad it is the first of has a corner, all its nodes pulled, that is closed or turned over
@@ -404,8 +431,8 @@ template<class Shapes> struct FlatFitSeamTurned {
             int64_t of[3];
             bool turned;
             fit.nodes(k, r, c, which, of);
-            if (!(fit.rule[2 * of[0] + 1] > 0) || !(fit.rule[2 * of[1] + 1] > 0) || !(fit.rule[2 * of[2] + 1] > 0) || !fit.shapes.shape(k, r, c, which, t)) continue;
-            flatCorner(fit.ref + 2 * of[0], fit.ref + 2 * of[1], fit.ref + 2 * of[2], fit.shapes.metric(k), t, -1, none, &turned);
+            if (!(fit.at.pulled(of[0]) > 0) || !(fit.at.pulled(of[1]) > 0) || !(fit.at.pulled(of[2]) > 0) || !fit.shapes.shape(k, r, c, which, t)) continue;
+            flatCorner(fit.at.ref + 2 * of[0], fit.at.ref + 2 * of[1], fit.at.ref + 2 * of[2], fit.shapes.metric(k), t, -1, none, &turned);
             if (turned) return double(n);
         }
         return 1e300;
@@ -417,12 +444,13 @@ template<class Shapes> struct FlatFitOff {
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         double x[2];
         fit.position(n, x);
-        out[2*n] = x[0] - fit.ref[2*n]; out[2*n + 1] = x[1] - fit.ref[2*n + 1];
+        fit.at.off(n, x, out + 2*n);
     }
 };
 // The sections' maps' shapes: the frame's quads between the nodes (`spacing` flat points a side), on the sections'
 // own grids under their metrics.
 struct FlatFrameShapes {
+    using Nodes = FlatFrameNodes;
     const FlatSection* sections; double spacing;
     VC_WINDING_FIELD_FN bool shape(int64_t, int64_t, int64_t, int, double* t) const { t[0] = t[2] = spacing * spacing; t[1] = 0; return true; }
     VC_WINDING_FIELD_FN const double* metric(int64_t k) const { return sections[k].metric; }
@@ -466,28 +494,36 @@ struct FlatMapChecked { int64_t corners[2] = {0, 0}, off[2] = {0, 0}, turned[2] 
 
 // The most flat points between the nodes of the finest grids.
 constexpr int64_t flatCell = 4;
-// The frame's points (`columns` a row): the stitched surface at them; `valid`: what each is read from (flatJoined), 0
-// where there is none.
+// Points of the frame, every `every`-th along its rows and columns (`grid`: those; its columns from the `first`-th such
+// on): the stitched surface at them; `valid`: what each is read from (flatJoined), 0 where there is none or the point
+// is beyond the frame (`frame`: its rows and columns).
 struct FlatRead {
-    FlatMaps maps; int64_t columns; float* xyz; uint8_t* valid;
+    FlatMaps maps; SeamGrid grid; int64_t every, first; SeamGrid frame; float* xyz; uint8_t* valid;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const double flat[2] = {double(n / columns), double(n % columns)};
+        const int64_t r = n / grid.columns * every, c = (first + n % grid.columns) * every;
+        const double flat[2] = {double(r), double(c)};
         double p[3];
         uint8_t source = 0;
-        valid[n] = maps.point(flat, p, &source) ? source : 0;
+        valid[n] = r < frame.rows && c < frame.columns && maps.point(flat, p, &source) ? source : 0;
         for (int k = 0; k < 3; ++k) xyz[3*n + k] = valid[n] ? float(p[k]) : 0.f;
     }
 };
-// The output's map: the unknowns are where on the output every point of the frame
-// with a point of the stitched surface lies (rows and columns of the output, from the frame's own). It is a FlatFit
-// over the frame's grid: a corner's true shape is the one of its three points on the stitched surface, in steps
-// (none where the three are not joined: flatJoined), the positions' metric the plain one. The set of nodes and of
-// corners is the same at every step, a node at the surface's end only has fewer corners; the output has no size
-// while the fit runs.
-struct FlatSheetShapes {
-    SeamGrid flat; const float* xyz; const uint8_t* valid; double step; double plain[3];
+// The output's map: the unknowns are where on the output every point of the frame with a point of the stitched
+// surface lies (rows and columns of the output, from the frame's own). It is a FlatFit over a grid of the frame's
+// points: a corner's true shape is the one of its three points on the stitched surface, in steps (none where the
+// three are not joined: flatJoined), the positions' metric the plain one. The set of nodes and of corners is the same
+// at every step, a node at the surface's end only has fewer corners; the output has no size while the fit runs.
+// The stitched surface is read once, at all of the frame's points (`xyz`, `valid`: FlatRead's, `wide` columns a row):
+// the sections and their maps are not read after that. The grid's nodes are every `every`-th of those points along
+// the rows and the columns, its columns from the `first`-th such on.
+template<class T> struct FlatSheetNodes;
+template<class T> struct FlatSheetShapes {
+    using Nodes = FlatSheetNodes<T>;
+    SeamGrid grid; int64_t every, first, wide; const float* xyz; const uint8_t* valid; double step; double plain[3];
+    // The frame's point (of `xyz`, `valid`) that node n is.
+    VC_WINDING_FIELD_FN int64_t point(int64_t n) const { return n / grid.columns * every * wide + (first + n % grid.columns) * every; }
     VC_WINDING_FIELD_FN bool shape(int64_t, int64_t r, int64_t c, int which, double* t) const {
-        const int64_t n = r * flat.columns + c, quad[4] = {n, n + 1, n + flat.columns, n + flat.columns + 1};
+        const int64_t n = r * every * wide + (first + c) * every, quad[4] = {n, n + every, n + every * wide, n + every * wide + every};
         int64_t of[3];
         for (int i = 0; i < 3; ++i) of[i] = quad[flatCornerNode(which, i)];
         if (!flatJoined(valid[of[0]], valid[of[1]]) || !flatJoined(valid[of[0]], valid[of[2]]) || !flatJoined(valid[of[1]], valid[of[2]])) return false;
@@ -500,10 +536,33 @@ struct FlatSheetShapes {
     }
     VC_WINDING_FIELD_FN const double* metric(int64_t) const { return plain; }
 };
-// A frame's points themselves (row, column), two numbers per point.
-struct FlatSheetBase {
-    int64_t columns; double* out;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[2*n] = double(n / columns); out[2*n + 1] = double(n % columns); }
+// The nodes of the output's map's fit (`columns` a row; `every`, `first`: FlatSheetShapes'): a node's position is its
+// own place on the frame, what the descent moved it by (`moved`, in T) and `origin` (two numbers; none: nothing): in
+// single precision a part of the frame has its moves less those of a place near it, which is `origin`. The nodes of
+// the first `fixed` columns are held where they are. None is pulled.
+template<class T> struct FlatSheetNodes {
+    using Number = T;
+    int64_t columns, every, first, fixed; const T* moved; const double* origin;
+    VC_WINDING_FIELD_FN bool held(int64_t n) const { return fixed > 0 && n % columns < fixed; }
+    VC_WINDING_FIELD_FN bool held(int64_t, int64_t c) const { return c < fixed; }
+    VC_WINDING_FIELD_FN double pulled(int64_t) const { return 0; }
+    VC_WINDING_FIELD_FN void position(int64_t n, double* x) const { position(n, n / columns, n % columns, x); }
+    VC_WINDING_FIELD_FN void position(int64_t n, int64_t r, int64_t c, double* x) const {
+        const double own[2] = {double(r * every), double((first + c) * every)};
+        for (int i = 0; i < 2; ++i) x[i] = own[i] + (origin ? origin[i] : 0.) + double(moved[2*n + i]);
+    }
+    VC_WINDING_FIELD_FN void off(int64_t, const double*, double* by) const { by[0] = by[1] = 0; }
+};
+// The output's map's fit over a part of the frame with all its points, in single precision.
+using FlatSheet = FlatFit<FlatSheetShapes<float>>;
+// Two numbers per node, of `columns` columns of every row: from `in` (`from` columns a row, from its column `fromFirst`
+// on) to `out` (`to` columns a row, from `toFirst` on), less `less` (two numbers; none: nothing).
+template<class In, class Out> struct FlatColumns {
+    const In* in; int64_t from, fromFirst; Out* out; int64_t to, toFirst, columns; const In* less = nullptr;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        const int64_t r = n / columns, c = n % columns;
+        for (int x = 0; x < 2; ++x) out[2 * (r * to + toFirst + c) + x] = Out(in[2 * (r * from + fromFirst + c) + x] - (less ? less[x] : In(0)));
+    }
 };
 // The most rows or columns of the output a triangle of the output's map may span (more: an error).
 constexpr int64_t flatReach = 16;
@@ -517,8 +576,8 @@ VC_WINDING_FIELD_FN bool flatWeights(const double (*x)[2], const double* point, 
 }
 // The two triangles (corners 0 and 1) of the quad a node of the output's map is the first of, on the output: the
 // corners' nodes and positions; false where the stitched surface has no such triangle (no shape, or one without size).
-VC_WINDING_FIELD_FN bool flatSheetTriangle(const FlatFit<FlatSheetShapes>& fit, int64_t n, int which, int64_t* of, double (*x)[2]) {
-    const SeamGrid g = fit.shapes.flat;
+VC_WINDING_FIELD_FN bool flatSheetTriangle(const FlatSheet& fit, int64_t n, int which, int64_t* of, double (*x)[2]) {
+    const SeamGrid g = fit.shapes.grid;
     const int64_t r = n / g.columns, c = n % g.columns;
     double t[3];
     if (r + 1 >= g.rows || c + 1 >= g.columns || !fit.shapes.shape(0, r, c, which, t) || !(t[0] * t[2] - t[1] * t[1] > 0)) return false;
@@ -529,15 +588,16 @@ VC_WINDING_FIELD_FN bool flatSheetTriangle(const FlatFit<FlatSheetShapes>& fit, 
 // Of the output's map at a node. `what` 0: of the node and the next along its row and along its column, where joined,
 // the squared difference from 1 of their distance on the stitched surface, in steps, over their distance on the
 // output; 1: how many such pairs. 2 to 5, where the node has a point (else more than any): its output row, less it,
-// its output column, less it. 6: less the most rows or columns its two triangles span on the output.
+// its output column, less it. 6: less the most rows or columns its two triangles span on the output. `owned`: 0 and 1
+// are nothing at the nodes from that column on (they are another part's).
 struct FlatSheetTold {
-    FlatFit<FlatSheetShapes> fit; int what;
+    FlatSheet fit; int what; int64_t owned;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        const SeamGrid g = fit.shapes.flat;
-        const int64_t r = n / g.columns, c = n % g.columns;
+        const SeamGrid g = fit.shapes.grid;
+        const int64_t r = n / g.columns, c = n % g.columns, here = fit.shapes.point(n);
         double x[3][2];
         if (what >= 2 && what <= 5) {
-            if (!fit.shapes.valid[n]) return 1e300;
+            if (!fit.shapes.valid[here]) return 1e300;
             fit.position(n, x[0]);
             return (what & 1 ? -1. : 1.) * x[0][what / 2 - 1];
         }
@@ -549,13 +609,16 @@ struct FlatSheetTold {
             return -most;
         }
         double total = 0;
+        if (c >= owned) return 0;
         fit.position(n, x[0]);
         for (int way = 0; way < 2; ++way) {
             const int64_t m = n + (way ? g.columns : 1);
-            if ((way ? r + 1 >= g.rows : c + 1 >= g.columns) || !flatJoined(fit.shapes.valid[n], fit.shapes.valid[m])) continue;
+            if (way ? r + 1 >= g.rows : c + 1 >= g.columns) continue;
+            const int64_t there = fit.shapes.point(m);
+            if (!flatJoined(fit.shapes.valid[here], fit.shapes.valid[there])) continue;
             fit.position(m, x[1]);
             double length = 0;
-            for (int i = 0; i < 3; ++i) length += (double(fit.shapes.xyz[3*n + i]) - double(fit.shapes.xyz[3*m + i])) * (double(fit.shapes.xyz[3*n + i]) - double(fit.shapes.xyz[3*m + i]));
+            for (int i = 0; i < 3; ++i) length += (double(fit.shapes.xyz[3*here + i]) - double(fit.shapes.xyz[3*there + i])) * (double(fit.shapes.xyz[3*here + i]) - double(fit.shapes.xyz[3*there + i]));
             const double flat = sqrt((x[1][0] - x[0][0]) * (x[1][0] - x[0][0]) + (x[1][1] - x[0][1]) * (x[1][1] - x[0][1]));
             if (!(flat > 1e-12)) continue;
             const double off = sqrt(length) / (fit.shapes.step * flat) - 1;
@@ -565,10 +628,12 @@ struct FlatSheetTold {
     }
 };
 // The output's points (`window` rows and columns from row `low[0]`, column `low[1]` on) that lie in the triangles of
-// the quad a node of the output's map is the first of: `owner` there is 1 + twice the node + the triangle (0: none).
-// A point on the edge of two triangles is either's: the map is the same on both.
+// the quad a node of the output's map is the first of: the stitched surface there (`xyz`: between the triangle's
+// three points as the map is) and what it is read from (`valid`: the nearest of the three's, flatJoined; 0 is left
+// where no triangle has the point). A point on the edge of two triangles is either's: the map and the surface are
+// the same on both.
 struct FlatSheetOwn {
-    FlatFit<FlatSheetShapes> fit; SeamGrid window; int64_t low[2]; int64_t* owner;
+    FlatSheet fit; SeamGrid window; int64_t low[2]; float* xyz; uint8_t* valid;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         int64_t of[3];
         double x[3][2], w[3];
@@ -583,27 +648,12 @@ struct FlatSheetOwn {
             }
             for (int64_t i = first[0]; i <= last[0]; ++i) for (int64_t j = first[1]; j <= last[1]; ++j) {
                 const double point[2] = {double(low[0] + i), double(low[1] + j)};
-                if (flatWeights(x, point, w)) owner[i * window.columns + j] = 1 + 2 * n + which;
+                if (!flatWeights(x, point, w)) continue;
+                const int64_t at = i * window.columns + j, from[3] = {fit.shapes.point(of[0]), fit.shapes.point(of[1]), fit.shapes.point(of[2])};
+                for (int k = 0; k < 3; ++k) xyz[3*at + k] = float(w[0] * double(fit.shapes.xyz[3*from[0] + k]) + w[1] * double(fit.shapes.xyz[3*from[1] + k]) + w[2] * double(fit.shapes.xyz[3*from[2] + k]));
+                valid[at] = fit.shapes.valid[from[w[0] >= w[1] && w[0] >= w[2] ? 0 : w[1] >= w[2] ? 1 : 2]];
             }
         }
-    }
-};
-// The output's points from `first` on (row by row, of `window`): the stitched surface where on the frame the point's
-// triangle (`owner`: FlatSheetOwn) has it; `valid`: what each is read from (flatJoined), 0 where there is none.
-struct FlatSheetRead {
-    FlatMaps maps; FlatFit<FlatSheetShapes> fit; SeamGrid window; int64_t low[2]; const int64_t* owner; int64_t first; float* xyz; uint8_t* valid;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        const int64_t at = first + n, own = owner[at];
-        valid[n] = 0; xyz[3*n] = xyz[3*n + 1] = xyz[3*n + 2] = 0.f;
-        int64_t of[3];
-        double x[3][2], w[3], p[3], flat[2] = {0, 0};
-        const double point[2] = {double(low[0] + at / window.columns), double(low[1] + at % window.columns)};
-        if (!own || !flatSheetTriangle(fit, (own - 1) / 2, int((own - 1) % 2), of, x) || !flatWeights(x, point, w)) return;
-        for (int i = 0; i < 3; ++i) { flat[0] += w[i] * fit.base[2 * of[i]]; flat[1] += w[i] * fit.base[2 * of[i] + 1]; }
-        uint8_t source = 0;
-        if (!maps.point(flat, p, &source)) return;
-        valid[n] = source;
-        for (int k = 0; k < 3; ++k) xyz[3*n + k] = float(p[k]);
     }
 };
 
@@ -613,8 +663,10 @@ struct FlatSheetRead {
 // node spacings of its grid at most (the output's map's nodes: the frame's points) (coming in over a stage's first tenth, then less from step to step, nothing at
 // its last). `step`: voxels between the flat
 // output's points. `smooth`: the sections' maps' weight of the change of their step from node to node
-// (FlatFit::smooth). `workers`: threads of the sections' maps' setting up. `start`: not in use.
-struct FlatOptions { int64_t cell = 4, start = 128; int spanSteps = 800, surfaceSteps = 200; double rate = .01, surfaceRate = .001, step = 1, smooth = 100; int workers = 1; };
+// (FlatFit::smooth). `workers`: threads of the sections' maps' setting up. `start`: not in use. `piece` over 0: the output's
+// map is solved in pieces (FlatPieces) of that many columns of the frame, each `overlap` columns into the one before,
+// under grids with nodes `coarse` points apart over the whole frame, `rounds` times.
+struct FlatOptions { int64_t cell = 4, start = 128; int spanSteps = 800, surfaceSteps = 200; double rate = .01, surfaceRate = .001, step = 1, smooth = 100; int workers = 1; int64_t piece = 0, overlap = 256, coarse = 4; int rounds = 1; };
 // A stage: points between the nodes of the finest grids in use, those nodes; `surface`: the output's map (else the
 // sections' maps). Before and after: `off`, the root mean square of, for the sections' maps, the pairs' squared
 // lengths off the frame's (in squared spacings), for the output's, the lengths between the output's points off a step
@@ -658,68 +710,298 @@ inline int64_t flatUnjoined(SeamGrid grid, std::vector<uint8_t>& source)
     return int64_t(out.size());
 }
 
-// The output's map solved and the output read through it (FlatSheetShapes): `maps` the sections' maps,
-// `flat` the frame's rows and columns. From the frame's own points; a corner that closes or
-// turns over on the way: again with half the rate, flatTries times, then an error. Fills `here` (lengths: the
-// distances of points next to each other on the stitched surface, in steps, over those on the output) and `xyz`,
-// `valid`: the output over all the map has points at; returns its rows and columns.
-template<class B> SeamGrid flatOutput(B& backend, const FlatMaps& maps, SeamGrid flat, const FlatOptions& options, FlatStage& here,
-                                      const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid)
+// What is done with a part of a solved output's map: its fit, its grid, the columns that are its own
+// (FlatSheetTold::owned), and which part it is (from 0 on). FlatWanted: whether a part is visited at all.
+using FlatVisit = std::function<void(const FlatSheet&, SeamGrid, int64_t, int64_t)>;
+using FlatWanted = std::function<bool(int64_t)>;
+
+// Whether a slope pass met a corner closed or turned over (FlatFitSlope::seen).
+template<class B> struct FlatSeen {
+    B& backend; typename B::template Array<double> flag;
+    explicit FlatSeen(B& backend) : backend(backend), flag(backend.template array<double>(1)) {}
+    void clear() { backend.each(1, FlattenFill<double>{flag.data(), 0.}); }
+    bool any() { double saw = 0; backend.fetch(flag, 1, &saw); return saw > 0; }
+};
+
+// A fit of the stitched surface's shapes (`fit`, whose nodes are `cell` points apart) as a pyramid, from the frame's
+// own points: `steps` Adam steps at `rate`; a corner that closes or turns over on the way (told by the slope pass of
+// the step after): again with half the rate, flatTries times, then an error. `before`: called once the fit stands at
+// the start. Returns the pyramid, whose places are the fit's `moved`.
+template<class B, class T> std::unique_ptr<Pyramid<B, T>> flatSheetFit(B& backend, FlatFit<FlatSheetShapes<T>>& fit, int64_t cell, int steps, double& rate, const std::string& name,
+                                                                       const std::function<void()>& before, const std::function<void(const std::string&)>& tell)
 {
-    const int64_t points = flat.rows * flat.columns;
-    auto sheet = backend.template array<float>(3 * points);
-    auto source = backend.template array<uint8_t>(points);
-    backend.each(points, FlatRead{maps, flat.columns, sheet.data(), source.data()});
-    auto base = backend.template array<double>(2 * points);
-    const auto free = backend.template array<double>(2 * points);
-    backend.each(points, FlatSheetBase{flat.columns, base.data()});
-    const auto part = backend.upload(std::vector<FlatPart>{{0, {flat.rows, flat.columns}}});
-    FlatFit<FlatSheetShapes> fit{{flat, sheet.data(), source.data(), options.step, {1, 0, 1}}, part.data(), 1, base.data(), nullptr, free.data(), base.data(), 0., 0.};
-    const auto sum = [&](int what) { return backend.sum(points, FlatFitEnergy<FlatSheetShapes>{fit, what}); };
-    const auto off = [&] { return std::sqrt(backend.sum(points, FlatSheetTold{fit, 0}) / std::max(1., backend.sum(points, FlatSheetTold{fit, 1}))); };
-    const auto shapes = [&] { const double corners = sum(1); return std::to_string(sum(0) / std::max(1., corners)) + " a corner (of " + std::to_string(int64_t(corners)) + "; " + std::to_string(int64_t(sum(2))) + " off by 1 or more)"; };
-    here.spacing = 1; here.nodes = points; here.surface = true;
-    std::unique_ptr<Pyramid<B>> levels;
-    double rate = options.surfaceRate;
+    const SeamGrid grid = fit.shapes.grid;
+    const int64_t nodes = grid.rows * grid.columns;
+    FlatSeen<B> seen(backend);
+    const auto turned = [&] { return backend.sum(nodes, FlatFitEnergy<FlatSheetShapes<T>>{fit, 3}); };
     for (int tried = 1;; ++tried) {
-        levels = std::make_unique<Pyramid<B>>(backend, std::vector<FlattenGrid>{{flat.rows, flat.columns}}, 1);
-        fit.moved = (*levels)[0].places.data();
+        auto levels = std::make_unique<Pyramid<B, T>>(backend, std::vector<FlattenGrid>{{grid.rows, grid.columns}}, cell);
+        fit.parts = (*levels)[0].parts.data(); fit.at.moved = (*levels)[0].places.data();
         levels->integrate(0);
         if (tried == 1) {
-            if (sum(3) > 0) throw std::runtime_error("flattenSections: the stitched surface has triangles closed or turned over on the frame before the output's map");
-            here.off[0] = off();
-            if (tell) tell("flatten: output's map, " + std::to_string(points) + " nodes, before: shapes off " + shapes());
+            if (turned() > 0) throw std::runtime_error("flattenSections: the stitched surface has triangles closed or turned over on the frame before the " + name);
+            if (before) before();
         }
-        const int done = levels->descend(0, options.surfaceSteps, rate, false, [&] { backend.each(points, FlatFitSlope<FlatSheetShapes>{fit, (*levels)[0].slope.data()}); }, 1e300,
-                                         [&](int steps) { return steps % 10 == 0 && sum(3) > 0; });
-        const double turned = sum(3);
-        if (done == options.surfaceSteps && !(turned > 0)) break;
-        const std::string why = std::to_string(int64_t(turned)) + " corners closed or turned over by step " + std::to_string(done) + " at rate " + std::to_string(rate);
-        if (tried >= flatTries) throw std::runtime_error("flattenSections: the output's map was not found in " + std::to_string(flatTries) + " tries; the last: " + why);
-        if (tell) tell("flatten: output's map, try " + std::to_string(tried) + ": " + why + "; again with half the rate");
+        const int done = levels->descend(0, steps, rate, false, [&] { seen.clear(); backend.each(nodes, FlatFitSlope<FlatSheetShapes<T>>{fit, (*levels)[0].slope.data(), seen.flag.data()}); }, 1e300,
+                                         [&](int) { return seen.any(); });
+        const double now = turned();
+        if (done == steps && !(now > 0)) return levels;
+        const std::string why = std::to_string(int64_t(now)) + " corners closed or turned over by step " + std::to_string(done) + " at rate " + std::to_string(rate);
+        if (tried >= flatTries) throw std::runtime_error("flattenSections: the " + name + " was not found in " + std::to_string(flatTries) + " tries; the last: " + why);
+        if (tell) tell("flatten: " + name + ", try " + std::to_string(tried) + ": " + why + "; again with half the rate");
         rate *= .5;
     }
-    here.steps = options.surfaceSteps; here.off[1] = off();
-    if (tell) tell("flatten: output's map, rate " + std::to_string(rate) + ", after: shapes off " + shapes() + ", none closed or turned over");
+}
+
+// How many columns at the start of a piece of the output's map are held at what the piece before left, in spacings of
+// the coarse grids' nodes.
+constexpr int64_t flatHeld = 2;
+// The output's map in pieces (FlatOptions::piece), for a frame too large for all its points to be unknowns of one
+// descent. The map is the same sum of a pyramid of grids, split at the level whose nodes are `coarse` points apart:
+// - the levels from there on (`wide`, in double) are over the whole frame. They are solved first against the frame's
+//   points that are their finest nodes alone (the triangles between those), then again against all points, range by
+//   range of the frame's columns: each step takes the slope from every range in turn;
+// - the levels below (`fine`: what each adds, in single precision, over the whole frame) are solved piece by piece
+//   under the wide ones as they stand: a piece is `piece` columns of the frame, `overlap` of them or more the piece
+//   before's, whose first flatHeld * coarse columns stay as that one left them.
+// A round: the pieces, then the wide levels against all points; `rounds` of them. Every pass lowers the same energy.
+// The frame is taken up to the next coarse node (`padded`: no points there); `xyz`, `valid`: the stitched surface at
+// its points (FlatSheetShapes). What a pass needs beyond those and the levels is one range's places and slopes (`work`).
+template<class B> struct FlatPieces {
+    B& backend; SeamGrid flat; const float* xyz; const uint8_t* valid; FlatOptions options; std::function<void(const std::string&)> tell;
+    size_t depth = 0; SeamGrid padded; std::vector<FlattenGrid> grids;
+    std::vector<typename B::template Array<float>> fine;
+    std::unique_ptr<Pyramid<B, double>> wide;
+    FlatSeen<B> seen;
+
+    // `columns` columns of the frame with all points, from a coarse node on (at): the places there, from the levels
+    // below the coarse ones as they stand, read where they are stored (`own`: copied, to be stepped, and stored
+    // again), and the wide ones' places.
+    struct Range {
+        SeamGrid grid; bool own; Pyramid<B, float> levels; int64_t first = 0; FlatSheet fit{};
+        Range(FlatPieces& of, int64_t columns, bool own) : grid{of.padded.rows, columns}, own(own), levels(of.backend, {FlattenGrid{of.padded.rows, columns}}, 1, of.depth + 1, own ? 0 : of.depth) {
+            if (levels.size() != of.depth + 1) throw std::logic_error("FlatPieces: a range without its coarse level");
+        }
+        // The columns from `from` on, the first `fixed` of them held.
+        void at(FlatPieces& of, int64_t from, int64_t fixed) {
+            first = from;
+            for (size_t l = 0; l < of.depth; ++l) {
+                const FlattenGrid g = levels[l].host[0].grid;
+                if (own) of.backend.each(g.rows * g.columns, FlatColumns<float, float>{of.fine[l].data(), of.grids[l].columns, first >> l, levels[l].own.data(), g.columns, 0, g.columns});
+                else levels.lend(l, of.fine[l].data(), of.grids[l].columns, first >> l);
+            }
+            // The origin: the wide levels' place at the range's first column, in the middle row.
+            const FlattenGrid coarse = of.grids[of.depth];
+            const double* origin = (*of.wide)[0].places.data() + 2 * (coarse.rows / 2 * coarse.columns + (first >> of.depth));
+            fit = FlatSheet{{grid, 1, first, of.padded.columns, of.xyz, of.valid, of.options.step, {1, 0, 1}}, levels[0].parts.data(), 1, {grid.columns, 1, first, fixed, levels[0].places.data(), origin}, 0., 0.};
+            levels.holdColumns(fixed);
+            under(of);
+        }
+        // The wide levels' places as they are now.
+        void under(FlatPieces& of) {
+            const FlattenGrid g = levels[of.depth].host[0].grid;
+            of.backend.each(g.rows * g.columns, FlatColumns<double, float>{(*of.wide)[0].places.data(), of.grids[of.depth].columns, first >> of.depth, levels[of.depth].own.data(), g.columns, 0, g.columns, fit.at.origin});
+            levels.integrate(0);
+        }
+        void store(FlatPieces& of) {
+            for (size_t l = 0; l < of.depth; ++l) {
+                const FlattenGrid g = levels[l].host[0].grid;
+                of.backend.each(g.rows * g.columns, FlatColumns<float, float>{levels[l].own.data(), g.columns, 0, of.fine[l].data(), of.grids[l].columns, first >> l, g.columns});
+            }
+        }
+    };
+    std::unique_ptr<Range> work;
+    Range& range(int64_t columns, bool own) {
+        if (!work || work->grid.columns != columns || work->own != own) { work.reset(); work = std::make_unique<Range>(*this, columns, own); }
+        return *work;
+    }
+
+    // The frame up to the next coarse node.
+    static SeamGrid whole(SeamGrid flat, const FlatOptions& options) {
+        if (options.coarse < 2 || (options.coarse & (options.coarse - 1)) || options.piece % options.coarse || options.overlap % options.coarse || options.overlap < 2 * flatHeld * options.coarse || options.piece < 2 * options.overlap || options.rounds < 1)
+            throw std::invalid_argument("flattenSections: the output's map's pieces: the coarse nodes are a power of two points apart (2 or more), pieces and overlaps whole numbers of that, an overlap " +
+                                        std::to_string(2 * flatHeld) + " of them or more, a piece two overlaps or more, and one round or more");
+        return {(flat.rows + options.coarse - 2) / options.coarse * options.coarse + 1, (flat.columns + options.coarse - 2) / options.coarse * options.coarse + 1};
+    }
+    FlatPieces(B& backend, SeamGrid flat, const float* xyz, const uint8_t* valid, const FlatOptions& options, const std::function<void(const std::string&)>& tell)
+        : backend(backend), flat(flat), xyz(xyz), valid(valid), options(options), tell(tell), padded(whole(flat, options)), seen(backend) {
+        while ((int64_t(1) << depth) < options.coarse) ++depth;
+        grids.push_back({padded.rows, padded.columns});
+        for (size_t l = 0; l < depth; ++l) { fine.push_back(backend.template array<float>(2 * grids[l].rows * grids[l].columns)); grids.push_back(flattenCoarser(grids[l])); }
+        wide = std::make_unique<Pyramid<B, double>>(backend, std::vector<FlattenGrid>{grids[depth]}, options.coarse);
+        wide->integrate(0);
+    }
+    // The ranges of columns that make up the frame, each with the first column of the next (the last: all its columns
+    // are its own); those `wanted` (all without it).
+    void each(const FlatVisit& visit, const FlatWanted& wanted = {}) {
+        int64_t index = 0;
+        for (int64_t first = 0;; ++index) {
+            const int64_t last = std::min(first + options.piece, padded.columns - 1);
+            if (!wanted || wanted(index)) {
+                Range& here = range(last - first + 1, false);
+                here.at(*this, first, 0);
+                visit(here.fit, here.grid, last == padded.columns - 1 ? here.grid.columns : here.grid.columns - 1, index);
+            }
+            if (last == padded.columns - 1) return;
+            first = last;
+        }
+    }
+    double turned() { double total = 0; each([&](const FlatSheet& fit, SeamGrid g, int64_t, int64_t) { total += backend.sum(g.rows * g.columns, FlatFitEnergy<FlatSheetShapes<float>>{fit, 3}); }); return total; }
+    // The wide levels against the frame's points at their finest nodes alone.
+    void thin() {
+        const SeamGrid grid{grids[depth].rows, grids[depth].columns};
+        FlatFit<FlatSheetShapes<double>> fit{{grid, options.coarse, 0, padded.columns, xyz, valid, options.step, {1, 0, 1}}, nullptr, 1, {grid.columns, options.coarse, 0, 0, nullptr, nullptr}, 0., 0.};
+        double rate = options.surfaceRate;
+        wide = flatSheetFit(backend, fit, options.coarse, options.surfaceSteps, rate, "output's map's coarse grids", {}, tell);
+    }
+    // The levels below the coarse ones, piece by piece (all pieces as many columns: the last starts where it ends at
+    // the frame's end). Returns how many pieces.
+    int pieces() {
+        const int64_t size = std::min(options.piece, padded.columns - 1);
+        int count = 0;
+        for (int64_t first = 0;; ++count) {
+            const int64_t last = first + size, held = first > 0 ? flatHeld * options.coarse : 0;
+            double rate = options.surfaceRate;
+            for (int tried = 1;; ++tried) {
+                Range& here = range(size + 1, true);
+                here.at(*this, first, held);
+                const int64_t nodes = here.grid.rows * here.grid.columns;
+                const auto turned = [&] { return backend.sum(nodes, FlatFitEnergy<FlatSheetShapes<float>>{here.fit, 3}); };
+                const int done = here.levels.descend(0, options.surfaceSteps, rate, true, [&] { seen.clear(); backend.each(nodes, FlatFitSlope<FlatSheetShapes<float>>{here.fit, here.levels[0].slope.data(), seen.flag.data()}); },
+                                                     1e300, [&](int) { return seen.any(); }, depth);
+                const double now = turned();
+                if (done == options.surfaceSteps && !(now > 0)) { here.store(*this); break; }
+                const std::string why = std::to_string(int64_t(now)) + " corners closed or turned over by step " + std::to_string(done) + " at rate " + std::to_string(rate);
+                if (tried >= flatTries) throw std::runtime_error("flattenSections: the output's map's piece from column " + std::to_string(first) + " was not found in " + std::to_string(flatTries) + " tries; the last: " + why);
+                if (tell) tell("flatten: output's map's piece from column " + std::to_string(first) + ", try " + std::to_string(tried) + ": " + why + "; again with half the rate");
+                rate *= .5;
+            }
+            if (last == padded.columns - 1) return count + 1;
+            first = std::min(last - options.overlap, padded.columns - 1 - size);
+        }
+    }
+    // The wide levels against all points: a step's slope at the coarse nodes comes range by range (all ranges as many
+    // columns), from the points up to a coarse spacing either side of the coarse columns that are the range's. The
+    // slope pass tells of the corners closed or turned over as the step before left them.
+    void all() {
+        const FlattenGrid coarse = grids[depth];
+        const int64_t columns = options.piece / options.coarse, cells = std::min(columns + 1, coarse.columns - 1);
+        std::vector<typename B::template Array<double>> start;
+        for (size_t l = 0; l < wide->size(); ++l) { start.push_back(backend.template array<double>(2 * (*wide)[l].nodes)); backend.each(2 * (*wide)[l].nodes, FlattenCopy<double>{(*wide)[l].own.data(), start[l].data()}); }
+        double rate = options.surfaceRate;
+        for (int tried = 1;; ++tried) {
+            const int done = wide->descend(0, options.surfaceSteps, rate, false, [&] {
+                seen.clear();
+                for (int64_t from = 0; from < coarse.columns; from += columns) {
+                    const int64_t to = std::min(from + columns, coarse.columns), first = std::clamp<int64_t>(from - 1, 0, coarse.columns - 1 - cells);
+                    Range& here = range(cells * options.coarse + 1, false);
+                    here.at(*this, first * options.coarse, 0);
+                    backend.each(here.grid.rows * here.grid.columns, FlatFitSlope<FlatSheetShapes<float>>{here.fit, here.levels[0].slope.data(), seen.flag.data()});
+                    for (size_t l = 1; l <= depth; ++l) backend.each(here.levels[l].nodes, FlattenRestrict<float>{here.levels[l - 1].parts.data(), here.levels[l].parts.data(), 1, here.levels[l - 1].slope.data(), here.levels[l].slope.data()});
+                    backend.each(coarse.rows * (to - from), FlatColumns<float, double>{here.levels[depth].slope.data(), here.levels[depth].host[0].grid.columns, from - first, (*wide)[0].slope.data(), coarse.columns, from, to - from});
+                }
+            }, 1e300, [&](int) { return seen.any(); });
+            const double now = turned();
+            if (done == options.surfaceSteps && !(now > 0)) return;
+            const std::string why = std::to_string(int64_t(now)) + " corners closed or turned over by step " + std::to_string(done) + " at rate " + std::to_string(rate);
+            if (tried >= flatTries) throw std::runtime_error("flattenSections: the output's map's coarse grids against all points were not found in " + std::to_string(flatTries) + " tries; the last: " + why);
+            if (tell) tell("flatten: output's map's coarse grids against all points, try " + std::to_string(tried) + ": " + why + "; again with half the rate");
+            rate *= .5;
+            for (size_t l = 0; l < wide->size(); ++l) backend.each(2 * (*wide)[l].nodes, FlattenCopy<double>{start[l].data(), (*wide)[l].own.data()});
+            wide->integrate(0);
+        }
+    }
+};
+
+// The output's map solved and the output read through it (FlatSheetShapes). The stitched surface is read at all of
+// the frame's points first (`maps`: the sections' maps; `flat`: the frame's rows and columns); then `release` is
+// called: neither the maps nor the sections are read after it. All of the frame's points are unknowns of one descent
+// (flatSheetFit), or the map is solved in pieces (FlatPieces). Fills `here` (lengths: the distances of points next to
+// each other on the stitched surface, in steps, over those on the output) and `xyz`, `valid`: the output over all the
+// map has points at; returns its rows and columns.
+template<class B> SeamGrid flatOutput(B& backend, const FlatMaps& maps, SeamGrid flat, const FlatOptions& options, FlatStage& here,
+                                      const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid, const std::function<void()>& release)
+{
+    const SeamGrid frame = options.piece > 0 ? FlatPieces<B>::whole(flat, options) : flat;
+    auto sheet = backend.template array<float>(3 * frame.rows * frame.columns);
+    auto source = backend.template array<uint8_t>(frame.rows * frame.columns);
+    backend.each(frame.rows * frame.columns, FlatRead{maps, frame, 1, 0, flat, sheet.data(), source.data()});
+    // The pass is through before what it reads is let go.
+    uint8_t none = 0;
+    backend.fetch(source, 1, &none);
+    if (release) release();
+
+    std::function<void(const FlatVisit&, const FlatWanted&)> each;
+    const auto sum = [&](int what) { double total = 0; each([&](const FlatSheet& fit, SeamGrid g, int64_t, int64_t) { total += backend.sum(g.rows * g.columns, FlatFitEnergy<FlatSheetShapes<float>>{fit, what}); }, {}); return total; };
+    const auto told = [&](int what) { double total = 0; each([&](const FlatSheet& fit, SeamGrid g, int64_t owned, int64_t) { total += backend.sum(g.rows * g.columns, FlatSheetTold{fit, what, owned}); }, {}); return total; };
+    const auto off = [&] { return std::sqrt(told(0) / std::max(1., told(1))); };
+    const auto shapes = [&] { const double corners = sum(1); return std::to_string(sum(0) / std::max(1., corners)) + " a corner (of " + std::to_string(int64_t(corners)) + "; " + std::to_string(int64_t(sum(2))) + " off by 1 or more)"; };
+    const auto before = [&] {
+        here.off[0] = off();
+        if (tell) tell("flatten: output's map, " + std::to_string(flat.rows * flat.columns) + " nodes, before: shapes off " + shapes());
+    };
+    here.spacing = 1; here.nodes = flat.rows * flat.columns; here.surface = true; here.steps = options.surfaceSteps;
+    FlatSheet whole{{flat, 1, 0, flat.columns, sheet.data(), source.data(), options.step, {1, 0, 1}}, nullptr, 1, {flat.columns, 1, 0, 0, nullptr, nullptr}, 0., 0.};
+    std::unique_ptr<Pyramid<B, float>> levels; std::unique_ptr<FlatPieces<B>> pieces;
+    if (options.piece > 0) {
+        pieces = std::make_unique<FlatPieces<B>>(backend, flat, sheet.data(), source.data(), options, tell);
+        each = [&](const FlatVisit& visit, const FlatWanted& wanted) { pieces->each(visit, wanted); };
+        before();
+        const auto timed = [&](const std::string& what, const std::function<void()>& pass) {
+            const auto began = std::chrono::steady_clock::now();
+            pass();
+            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            if (tell) tell("flatten: output's map, " + what + ": " + std::to_string(took) + " s; lengths off " + std::to_string(off()) + ", shapes off " + shapes());
+        };
+        timed("coarse grids (nodes " + std::to_string(options.coarse) + " points apart) against their own points", [&] { pieces->thin(); });
+        for (int round = 1; round <= options.rounds; ++round) {
+            int count = 0;
+            timed("round " + std::to_string(round) + ", pieces", [&] { count = pieces->pieces(); });
+            if (tell) tell("flatten: output's map, round " + std::to_string(round) + ": " + std::to_string(count) + " pieces of " + std::to_string(std::min(options.piece, pieces->padded.columns - 1)) + " columns, " + std::to_string(options.overlap) + " or more shared");
+            timed("round " + std::to_string(round) + ", coarse grids against all points", [&] { pieces->all(); });
+        }
+    } else {
+        each = [&](const FlatVisit& visit, const FlatWanted& wanted) { if (!wanted || wanted(0)) visit(whole, flat, flat.columns, 0); };
+        double rate = options.surfaceRate;
+        levels = flatSheetFit(backend, whole, 1, options.surfaceSteps, rate, "output's map", before, tell);
+    }
+    here.off[1] = off();
+    if (tell) tell("flatten: output's map, after: shapes off " + shapes() + ", " + std::to_string(int64_t(sum(3))) + " closed or turned over");
+    // Where on the output the map's parts lie (`ends`: per part its first and last row and column there), and the
+    // most rows or columns a triangle spans.
+    std::vector<std::array<double, 4>> ends;
+    double span = 0;
+    each([&](const FlatSheet& fit, SeamGrid g, int64_t owned, int64_t) {
+        ends.push_back({});
+        for (int what = 2; what <= 5; ++what) ends.back()[size_t(what - 2)] = (what & 1 ? -1. : 1.) * backend.least(g.rows * g.columns, FlatSheetTold{fit, what, owned});
+        span = std::max(span, -backend.least(g.rows * g.columns, FlatSheetTold{fit, 6, owned}));
+    }, {});
+    if (span > double(flatReach)) throw std::runtime_error("flattenSections: a triangle of the output's map spans " + std::to_string(span) + " rows or columns of the output");
     SeamGrid window; int64_t low[2];
     for (int axis = 0; axis < 2; ++axis) {
-        const double first = backend.least(points, FlatSheetTold{fit, 2 + 2 * axis}), last = -backend.least(points, FlatSheetTold{fit, 3 + 2 * axis});
+        double first = 1e300, last = -1e300;
+        for (const auto& of : ends) if (of[size_t(2 * axis)] <= of[size_t(2 * axis + 1)]) { first = std::min(first, of[size_t(2 * axis)]); last = std::max(last, of[size_t(2 * axis + 1)]); }
         if (!(first <= last)) throw std::runtime_error("flattenSections: the maps have no point of the surfaces");
         low[axis] = int64_t(std::ceil(first));
         (axis ? window.columns : window.rows) = int64_t(std::floor(last)) - low[axis] + 1;
     }
-    if (const double span = -backend.least(points, FlatSheetTold{fit, 6}); span > double(flatReach))
-        throw std::runtime_error("flattenSections: a triangle of the output's map spans " + std::to_string(span) + " rows or columns of the output");
-    const int64_t out = window.rows * window.columns, chunk = std::min<int64_t>(out, int64_t(1) << 26);
-    auto owner = backend.template array<int64_t>(out);
-    backend.each(points, FlatSheetOwn{fit, window, {low[0], low[1]}, owner.data()});
+    // The output is read by chunks of its columns, each from the parts that reach it.
+    const int64_t out = window.rows * window.columns, chunk = std::max<int64_t>(1, (int64_t(1) << 26) / window.rows);
     xyz.resize(size_t(3 * out)); valid.resize(size_t(out));
-    auto some = backend.template array<float>(3 * chunk);
-    auto someValid = backend.template array<uint8_t>(chunk);
-    for (int64_t first = 0; first < out; first += chunk) {
-        const int64_t count = std::min(chunk, out - first);
-        backend.each(count, FlatSheetRead{maps, fit, window, {low[0], low[1]}, owner.data(), first, some.data(), someValid.data()});
-        backend.fetch(some, size_t(3 * count), xyz.data() + 3 * first); backend.fetch(someValid, size_t(count), valid.data() + first);
+    std::vector<float> some; std::vector<uint8_t> someValid;
+    for (int64_t first = 0; first < window.columns; first += chunk) {
+        const SeamGrid part{window.rows, std::min(chunk, window.columns - first)};
+        const int64_t count = part.rows * part.columns;
+        auto read = backend.template array<float>(3 * count);
+        auto readValid = backend.template array<uint8_t>(count);
+        each([&](const FlatSheet& fit, SeamGrid g, int64_t, int64_t) { backend.each(g.rows * g.columns, FlatSheetOwn{fit, part, {low[0], low[1] + first}, read.data(), readValid.data()}); },
+             [&](int64_t index) { const auto& of = ends[size_t(index)]; return of[2] <= of[3] && of[3] >= double(low[1] + first) - 1 && of[2] <= double(low[1] + first + part.columns); });
+        some.resize(size_t(3 * count)); someValid.resize(size_t(count));
+        backend.fetch(read, some.size(), some.data()); backend.fetch(readValid, someValid.size(), someValid.data());
+        for (int64_t r = 0; r < part.rows; ++r) {
+            std::copy_n(some.data() + 3 * r * part.columns, size_t(3 * part.columns), xyz.data() + 3 * (r * window.columns + first));
+            std::copy_n(someValid.data() + r * part.columns, size_t(part.columns), valid.data() + r * window.columns + first);
+        }
     }
     return window;
 }
@@ -728,9 +1010,11 @@ template<class B> SeamGrid flatOutput(B& backend, const FlatMaps& maps, SeamGrid
 // columns. `xyz`, `valid`: the output, the part with points of the stitched surface (to the next `cell`-th point),
 // less the points left out between sections that do not overlap (flatUnjoined; how many: the last stage's `unjoined`);
 // returns its rows and columns. `checked`: per section, the check of its map (FlatMapCheck); a map with corners off
-// is told as a warning, one with corners closed or turned over is an error.
+// is told as a warning, one with corners closed or turned over is an error. `release`: called once the stitched
+// surface is read at the frame's points: the sections on the backend are not read after it (flatOutput), and may go.
 template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sections, const std::vector<FlatSection>& known, SeamGrid flat, const FlatOptions& options,
-                                           std::vector<FlatStage>& stages, std::vector<FlatMapChecked>& checked, const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid)
+                                           std::vector<FlatStage>& stages, std::vector<FlatMapChecked>& checked, const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid,
+                                           const std::function<void()>& release = {})
 {
     if (options.cell < 1 || options.cell > flatCell) throw std::invalid_argument("flattenSections: the finest grids' nodes are not 1 to 4 points apart");
     const int64_t count = int64_t(known.size());
@@ -751,7 +1035,7 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
     // turned over: an error at once (no map has them).
     std::vector<FlattenGrid> windows; std::vector<FlatPart> grids; int64_t total = 0;
     for (const FlatSection& s : known) { const SeamGrid finest = seamNodeGrid(s.window, options.cell); windows.push_back({finest.rows, finest.columns}); grids.push_back({total, windows.back()}); total += finest.rows * finest.columns; }
-    const auto parts = backend.upload(grids);
+    auto parts = backend.upload(grids);
     auto places = backend.template array<double>(2 * total);
     std::vector<uint8_t> inSeam(size_t(total), 0);
     {
@@ -778,8 +1062,8 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
         });
         const auto affine = backend.upload(ref); const auto to = backend.upload(target); const auto rules = backend.upload(rule); const auto rulesHeld = backend.upload(ruleHeld);
         // The pulled fit: from the affine map, pulled to the seam's places. The held one: the seam's nodes at their places.
-        FlatFit<FlatFrameShapes> pulled{{sections, double(options.cell)}, parts.data(), count, affine.data(), nullptr, rules.data(), to.data(), 0., options.smooth};
-        FlatFit<FlatFrameShapes> fit{{sections, double(options.cell)}, parts.data(), count, to.data(), nullptr, rulesHeld.data(), affine.data(), 0., options.smooth};
+        FlatFit<FlatFrameShapes> pulled{{sections, double(options.cell)}, parts.data(), count, {affine.data(), nullptr, rules.data(), to.data()}, 0., options.smooth};
+        FlatFit<FlatFrameShapes> fit{{sections, double(options.cell)}, parts.data(), count, {to.data(), nullptr, rulesHeld.data(), affine.data()}, 0., options.smooth};
         if (const double first = backend.least(total, FlatFitSeamTurned<FlatFrameShapes>{pulled}); first < double(total)) {
             const int64_t n = int64_t(first), k = flatPart(grids.data(), count, n), local = n - grids[size_t(k)].first;
             throw std::runtime_error("flattenSections: the seam's places of section " + std::to_string(k) + " (in order) are closed or turned over: no map has them; first at frame row " +
@@ -788,7 +1072,7 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
         int steps = std::max(5, options.spanSteps); double rate = options.rate;
         for (int tried = 1;; ++tried) {
             Pyramid<B> levels(backend, windows, options.cell);
-            pulled.moved = fit.moved = levels[0].places.data();
+            pulled.at.moved = fit.at.moved = levels[0].places.data();
             levels.hold(rules.data(), 2);
             levels.integrate(0);
             const auto sum = [&](const FlatFit<FlatFrameShapes>& of, int what) { return backend.sum(total, FlatFitEnergy<FlatFrameShapes>{of, what}); };
@@ -829,7 +1113,7 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
         }
     }
     const double apart = 0;
-    const auto shared = backend.upload(inSeam);
+    auto shared = backend.upload(inSeam);
     const FlatMaps maps{sections, parts.data(), count, places.data(), double(options.cell), shared.data()};
 
     {
@@ -861,7 +1145,10 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
     const auto began = std::chrono::steady_clock::now();
     FlatStage here;
     here.apart[0] = here.apart[1] = apart;
-    const SeamGrid window = flatOutput(backend, maps, flat, options, here, tell, xyz, valid);
+    const SeamGrid window = flatOutput(backend, maps, flat, options, here, tell, xyz, valid, [&] {
+        places = backend.template array<double>(0); parts = backend.template array<FlatPart>(0); shared = backend.template array<uint8_t>(0);
+        if (release) release();
+    });
     done(here, began);
     stages.back().unjoined = flatUnjoined(window, valid);
     if (tell) tell("flatten: " + std::to_string(stages.back().unjoined) + " points left out between sections that do not overlap");

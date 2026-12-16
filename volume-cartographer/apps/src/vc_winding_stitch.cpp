@@ -19,6 +19,8 @@
 //              points)
 //   flat_steps, flat_surface_steps, flat_rate, flat_surface_rate, flat_smooth   WindingStitchOptions::flatSteps,
 //              flatSurfaceSteps, flatRate, flatSurfaceRate, flatSmooth
+//   flat_piece, flat_overlap, flat_coarse   voxels (0: the result's map in one descent; 4096; 64), flat_rounds (1)
+//              WindingStitchOptions::flatPiece, flatOverlap, flatCoarse, flatRounds
 //   support_cut   voxels (256; 0: no cut): the parts at each section's first and last rows whose support
 //              (vc_winding_unwrap `support`: sections/<k>/support_<rows>x<columns>.f32, support.json) is over this
 //              are cut off before the seams (cutUnsupportedEnds); support_close (128), support_smooth (256): voxels
@@ -121,7 +123,9 @@ int run(const Json& cfg)
     stitch.flatCell = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_cell", double(stitch.flatCell) * step) / step)));
     stitch.flatStart = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_start", double(stitch.flatStart) * step) / step)));
     stitch.flatSteps = cfg.value("flat_steps", stitch.flatSteps); stitch.flatSurfaceSteps = cfg.value("flat_surface_steps", stitch.flatSurfaceSteps);
-    stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatSmooth = cfg.value("flat_smooth", stitch.flatSmooth); stitch.tell = tell;
+    stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatSmooth = cfg.value("flat_smooth", stitch.flatSmooth);
+    const auto points = [&](const char* key, std::int64_t& value) { value = std::int64_t(std::llround(cfg.value(key, double(value) * step) / step)); };
+    points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.tell = tell;
     vc::geometry::WindingStitchReport stitched;
     const auto flat = vc::geometry::stitchWindingSurfaces(surfaces, first, step, stitch, &stitched);
     report["seconds"] = {{"seam_fit", stitched.fitSeconds}, {"seam_line", stitched.lineSeconds}, {"affine_start", stitched.placeSeconds}, {"flatten", stitched.flatSeconds}};

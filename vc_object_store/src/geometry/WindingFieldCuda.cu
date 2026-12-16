@@ -66,6 +66,7 @@ StitchCuda::~StitchCuda() = default;
 std::vector<SeamOutcome> StitchCuda::fit(const std::vector<SeamStrip>& seams, const SeamOptions& options) const
 {
     // Several seams at a time, each from its own thread (its own stream).
+    if (held_->there.size() <= seams.size()) throw std::logic_error("StitchCuda::fit: the sections are gone (flatten)");
     std::vector<SeamOutcome> out(seams.size());
     objects::parallelFor(seams.size(), 8, [&](size_t k) {
         check(cudaSetDevice(device_), "cudaSetDevice");
@@ -91,8 +92,12 @@ SeamGrid StitchCuda::flatten(std::vector<FlatSection> sections, const std::vecto
         seams.push_back(backend.upload(meet[k])); sections[k].meet = seams.back().data();
         seams.push_back(backend.upload(cut[k])); sections[k].cut = seams.back().data();
     }
-    const auto there = backend.upload(sections);
-    const SeamGrid out = flattenSections(backend, there.data(), sections, flat, options, stages, checked, tell, xyz, valid);
+    auto there = backend.upload(sections);
+    // The sections go once the stitched surface is read from them: the output's map has that alone.
+    const SeamGrid out = flattenSections(backend, there.data(), sections, flat, options, stages, checked, tell, xyz, valid, [&] {
+        seams.clear(); there = Buffer<FlatSection>();
+        held_->there.clear(); held_->xyz.clear(); held_->valid.clear();
+    });
     check(cudaGetLastError(), "winding flatten kernels");
     return out;
 }
