@@ -7,6 +7,10 @@ objective as the `vc_wgraph` sign stage's wrapped IRLS (see
 without torch, CUDA or a GPU-manager grant, so the Fiber Map and other
 interactive callers can run a sign solve in process.
 
+It is meant for sparse data only, the scaffold's few hundred fibers: `vc_fiber_sign` refuses a graph of more
+than `max_fibers` (default 100,000) fibers. Full-volume and crop sign solves use the production GPU stage
+(`python -m vesuvius.wgraph sign`), which also has the region, fold weighting and sign consensus options.
+
 ## The problem
 
 Every fiber carries one sign-free normal axis field. A perpendicular crossing

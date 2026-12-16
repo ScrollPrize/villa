@@ -46,14 +46,12 @@ namespace vc::fiber_tracer
 
 // One perpendicular crossing: the two fibers' node indices, the dot product of
 // their normal axes there (sign-free evidence in [-1, 1]) and the measured
-// winding distance in turns (NaN when the extraction measured none). `scale`
-// multiplies the crossing's weight (e.g. down where it lies in a fold).
+// winding distance in turns (NaN when the extraction measured none).
 struct FiberSignEvent {
     std::int64_t a = 0;
     std::int64_t b = 0;
     double dot = 0.0;
     double windingDistance = std::numeric_limits<double>::quiet_NaN();
-    double scale = 1.0;
 };
 
 enum class FiberSignBackend { Irls, Ceres };

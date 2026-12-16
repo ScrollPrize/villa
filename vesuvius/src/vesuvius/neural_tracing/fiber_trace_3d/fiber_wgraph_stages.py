@@ -280,9 +280,22 @@ def _run_direct_stage(stage, config):
         else:raise ValueError('classification must be run or record')
         if not np.isin(keep,[0,1]).all():raise ValueError('Classification enabled mask is not binary')
         if not keep.any():raise ValueError('No enabled H/V fibers for sign alignment')
+        from . import fiber_sign_region as region
+        box=region.region_box(config);points=None;fold_report=None
+        if box is not None:
+            # A region solve: its crossings and the fibres they join (fiber_sign_region).
+            fibers,events,points=region.select_region(config,base,graph,keep,box)
+            graph=graph.subset(fibers,events);keep=keep[fibers]
+            prior=dict(prior,source_ids=np.asarray(prior['source_ids'],dtype=str)[fibers],
+                       agreement=np.asarray(prior['agreement'],np.float32)[fibers])
+            if config.get('distance_override'):raise ValueError('region does not support distance_override (it indexes the whole graph)')
         settings.update(database=str(base),fixed_keep=True)
         data,stats=normal.prepare(settings,graph=graph,return_arrays=True,prior=prior)
         data['keep']=keep
+        if config.get('folds'):
+            scale,fold_report=region.fold_scale(config,box,points)
+            position=np.searchsorted(np.asarray(graph.event_ids),data['event_ids'])
+            data['scale']=scale[position].astype(np.float32)
         expected_ids=graph.ids
         first_pass=None
         if settings.get('crossing_filter'):
@@ -295,11 +308,20 @@ def _run_direct_stage(stage, config):
             signs=np.where(keep>.5,first['normal_sign'],0)
             data,stats=normal.prepare(settings,graph=graph,return_arrays=True,prior=prior,signs=signs)
             data['keep']=keep
+            if config.get('folds'):
+                position=np.searchsorted(np.asarray(graph.event_ids),data['event_ids'])
+                data['scale']=scale[position].astype(np.float32)
             print(json.dumps(dict(stage='sign_second_pass',crossing_filter_dropped=stats['crossing_filter_dropped'],
                                   crossing_filter_replaced=stats['crossing_filter_replaced'])),flush=True)
-        del graph,prior,classifications
+        del prior,classifications
         summary,saved=solve_stage(settings,'normal_sign',data=data,stats=stats,return_solution=True)
         if first_pass is not None:summary=dict(summary,first_pass=first_pass)
+        if box is not None:summary=dict(summary,region=box)
+        if fold_report is not None:summary=dict(summary,folds=fold_report)
+        if config.get('consensus_output'):
+            summary=dict(summary,consensus=region.write_consensus(config,graph,data,points,saved))
+            print(json.dumps(dict(stage='sign_consensus',**summary['consensus'])),flush=True)
+        del graph
         if not np.array_equal(saved['broken'],keep<=.5):raise RuntimeError('Sign alignment changed classification')
         ids=saved['ids']
         if not np.array_equal(ids,expected_ids):raise ValueError('Normal-sign output fiber identities differ')

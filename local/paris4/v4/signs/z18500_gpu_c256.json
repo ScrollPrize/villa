@@ -1,0 +1,33 @@
+{
+ "version": 1,
+ "common": {
+  "workers": 32
+ },
+ "stages": {
+  "sign": {
+   "classification": "run",
+   "devices": "4",
+   "gpu_manager": {
+    "exclusive": false,
+    "vram_bytes_per_gpu": 34359738368,
+    "socket": "/home/hendrik/.local/run/villa-gpu-manager-wgraph/manager.sock",
+    "cpu_cores": 16
+   },
+   "workers": 32,
+   "priors": "/home/hendrik/villa_super/features/wgraph-lemon/local/paris4/v3/pass1/priors.json",
+   "winding_distance_weight": "inverse_square",
+   "crossing_filter": false,
+   "region": [
+    0,
+    0,
+    18500,
+    40000,
+    40000,
+    19500
+   ],
+   "consensus_output": "vis/z18500_gpu_c256",
+   "consensus_cell": 256,
+   "consensus_min_crossings": 1
+  }
+ }
+}

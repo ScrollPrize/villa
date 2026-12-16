@@ -86,6 +86,8 @@ def solve_stage(config, stage, *, data=None, stats=None, return_solution=False):
         power=float(config.get('normal_dot_weight_power',2.))
         if power<1.:raise ValueError('normal_dot_weight_power must be >= 1')
         factor=factor*evidence.abs().clamp_min(1e-12)**(power-1.)
+        # scale (optional, per crossing): a factor the stage derived, e.g. 1 - fold probability
+        if 'scale' in d:factor=factor*tensor(np.asarray(d['scale'],np.float32))
         weight=evidence.abs()*factor
         weight=weight/weight.sum().clamp_min(1e-12)
         modes=['uniform']
@@ -150,6 +152,7 @@ def solve_stage(config, stage, *, data=None, stats=None, return_solution=False):
                     broken_probability=(1-k).cpu().numpy(),normal_sign=torch.where(h>=0,1,-1).cpu().numpy().astype(np.int8),
                     broken=(k<=.5).cpu().numpy(),sign_logit=h.cpu().numpy(),broken_logit=b.cpu().numpy()))
                 saved['wrapped_phase']=torch.remainder(x+1,2).cpu().numpy()  # Saved normal gauge is inward.
+                saved['event_weight']=(evidence.abs()*factor).cpu().numpy()  # per crossing, unnormalised
                 if config.get('write_result_store',True):
                     rows=[dict(fiber_uuid=str(fid),normal_sign=int(s),enabled=int(not b),sign_probability=float(p),p_broken=float(pb))
                           for fid,s,b,p,pb in zip(saved['ids'],saved['normal_sign'],saved['broken'],saved['sign_probability'],saved['broken_probability'])]

@@ -189,7 +189,28 @@ written to `surface_windings.json` in the run's work directory; the result rows 
 
 ### Sign stage weights
 
-The sign stage uses the perpendicular crossings only. Each crossing's weight is `|dot|^normal_dot_weight_power` of its two normal axes (default power 2, so well-aligned crossings dominate) times a winding-distance factor: `winding_distance_weight: inverse_square` (default) multiplies by `min(1, 1/d^2)` of the measured winding distance, so crossings more than one winding apart still count but only decide a sign when nothing closer does; `none` disables the factor. The run records both settings. Besides the weighted disagreement, every run reports the strict internal metric `strict_disagreement_percent`: the unweighted share of disagreeing crossings among those whose axes are within 30 degrees and whose winding distance is below 1. On the PHerc0332 traced volume (1.86 M crossings) the defaults lowered that metric from 0.074% (`|dot|` weights, no distance factor) to 0.054%. The same objective also exists as a native CPU solver (wrapped IRLS and a Ceres backend, no GPU) for interactive callers: see [native CPU normal-sign solve](../../volume-cartographer/docs/fiber_normal_sign.md). It is not a backend of this stage.
+The sign stage uses the perpendicular crossings only. Each crossing's weight is `|dot|^normal_dot_weight_power` of its two normal axes (default power 2, so well-aligned crossings dominate) times a winding-distance factor: `winding_distance_weight: inverse_square` (default) multiplies by `min(1, 1/d^2)` of the measured winding distance, so crossings more than one winding apart still count but only decide a sign when nothing closer does; `none` disables the factor. The run records both settings. Besides the weighted disagreement, every run reports the strict internal metric `strict_disagreement_percent`: the unweighted share of disagreeing crossings among those whose axes are within 30 degrees and whose winding distance is below 1. On the PHerc0332 traced volume (1.86 M crossings) the defaults lowered that metric from 0.074% (`|dot|` weights, no distance factor) to 0.054%. The same objective also exists as a native CPU solver (wrapped IRLS and a Ceres backend, no GPU) for interactive callers: see [native CPU normal-sign solve](../../volume-cartographer/docs/fiber_normal_sign.md). It is not a backend of this stage and is meant for sparse data only (the scaffold's few hundred fibers; `vc_fiber_sign` refuses graphs above 100,000 fibers): every full-volume or crop sign solve uses this stage.
+
+### Sign stage: region, fold weighting, consensus view
+
+Options of the `sign` stage (native geometry in vc_object_store `objects/FiberSignRegion.hpp`, glue in `fiber_sign_region.py`):
+
+| key | effect |
+|---|---|
+| `region` | `[x0, y0, z0, x1, y1, z1]` volume voxels: only the sign-eligible crossings (perpendicular, both normals valid, both fibers enabled) whose midpoint lies in the box, and the fibers they join. A crossing's two points are its fibers' extraction strip samples at its arcs (the graph stores arcs only). The whole graph is still read; the selection follows. |
+| `folds` | `{path, dilate, cell}` (needs `region`): every crossing's weight times `1 - p`, `p` the largest fold probability (a uint8 array on a grid of `cell` voxels, default 32, `p = v / 255`, e.g. the `fold` channel of a fold-detection export) along the segment between its two points, the array max-dilated by `dilate` cells first. |
+| `consensus_output` | prefix (needs `region`): a debug view of the solved signs. Every crossing gives two signed normals (solved sign times measured axis) with half its solve weight each, binned by its midpoint into cells of `consensus_cell` voxels (default 128); the principal axis of a cell's weighted `n n^T` splits them into two sides. `<prefix>_cells.tsv`: per cell with at least `consensus_min_crossings` (default 3) crossings both sides' weight shares and mean directions, contradiction when the smaller side holds more than `consensus_contradiction` (default 0.2); `<prefix>_arrows.obj` (+ `.mtl`): one arrow per side, grey or red. |
+
+Measured on PHercParis4 v3 pass 1 (2026-12-16), z 18500-19500, all of x/y: 382,146 of the 24.3 M sign-eligible crossings (1.6 %), 74,640 fibers; the solve converges in 6 s, the whole stage takes 210 s (the whole-graph read and the crossing points, 40 s, dominate). Consensus on 256-voxel cells (minimum 1 crossing, 20,819 cells):
+
+| `folds.dilate` | crossings with p >= 0.5 | mean factor | fibers flipped vs no fold weighting | contradiction cells |
+|---|---|---|---|---|
+| none | - | 1 | - | 1.37 % |
+| 0 | 3.6 % | 0.92 | 1.14 % | 1.23 % |
+| 1 | 10.9 % | 0.84 | 1.11 % | 1.12 % |
+| 2 | 19.4 % | 0.76 | 1.11 % | 1.23 % |
+
+The flipped fibers form one compact group (a block between two fold planes), not scattered cells; the contradictions stay along the fold planes. These self-consistency numbers cannot choose the setting (removing evidence lowers them by itself): an independent score is open. The stage gives the same signs (100 % of fibers) and the same consensus cells as the CPU solver did on these inputs.
 
 A crossing's evidence weight is its type weight times `|dot|^normal_dot_weight_power` times the separation damping, so the same crossing can be weighed here exactly as the sign stage weighs it. The packaged `default` profile sets power 2 and the inverse-square damping (with parallel 0.1, perpendicular 1, sign 3: the full-volume solve's settings); a configuration that names neither a profile value nor its own gets the flat per-type weights (power 0, damping off, sign 0). Each run records both settings (`normal_dot_weight_power`, `winding_distance_damped`).
 

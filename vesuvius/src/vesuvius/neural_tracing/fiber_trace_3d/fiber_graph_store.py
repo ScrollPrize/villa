@@ -280,6 +280,22 @@ class FiberGraph:
             setattr(result, name, np.load(root/(name+'.npy'), mmap_mode='r', allow_pickle=False))
         return result
 
+    def subset(self, fibers, events):
+        """The graph of the fibres and crossings two boolean masks select (every selected crossing's fibres must be
+        selected), endpoints renumbered; in memory."""
+        fibers=np.asarray(fibers,bool);events=np.asarray(events,bool)
+        if len(fibers)!=len(self.ids) or len(events)!=len(self.event_ids):raise ValueError('Subset masks differ from the graph')
+        if not (fibers[self.i[events]].all() and fibers[self.j[events]].all()):raise ValueError('Subset crossing outside its fibres')
+        result=object.__new__(type(self));result.__dict__.update(self.__dict__)
+        renumber=np.cumsum(fibers)-1
+        for name in ('ids','uuid_bytes','lengths'):setattr(result,name,np.ascontiguousarray(np.asarray(getattr(self,name))[fibers]))
+        result.i=renumber[self.i[events]].astype(self.i.dtype);result.j=renumber[self.j[events]].astype(self.j.dtype)
+        for name in ('event_ids','edge_uuid_bytes','arc_a','arc_b','normal_a','normal_b','connector','distance','parallel',
+                     'valid_a','valid_b','valid_connector','crossing_findings','crossing_alternative'):
+            value=getattr(self,name,None)
+            if value is not None and len(value)==len(events):setattr(result,name,np.ascontiguousarray(np.asarray(value)[events]))
+        return result
+
     def indices(self, ids):
         index = np.searchsorted(self.ids, ids)
         if np.any(index >= len(self.ids)) or not np.array_equal(self.ids[index], ids):
