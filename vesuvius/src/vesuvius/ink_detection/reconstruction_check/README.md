@@ -110,9 +110,9 @@ The check measures mesh distance, not "same ink": 1–20 voxels can also be the 
 - **PHerc0172** (old meshes, 19 training segments, our training tiles and evaluation areas): reproduces our
   earlier check exactly: 4 864 training patches, 25 % within 20 voxels of a test surface, but only 0–1.4 % of each
   evaluation area (closest 10.9 voxels). A naive split (test = 11 windings ≡ 0 mod 4, train = all other 42 segments)
-  gives 65–92 % of every test segment within 20 voxels, closest 0.02–0.15 voxels. Checking our 76 training tiles
-  against the **whole** test segments (not only the evaluation crops) found 0.1–2.3 % per segment, 5 of 11 above 1 %,
-  closest 0.04 voxels – small, but by the rule of thumb not clean, which we had missed before.
+  gives 65–92 % of every test segment within 20 voxels, closest 0.02–0.15 voxels. **The tool found a leak in our own split
+  that we had missed:** our 76 training tiles against the **whole** test segments (not only the evaluation crops) give
+  0.1–2.3 % per segment, 5 of 11 above 1 %, closest 0.04 voxels. Re-evaluating the full-segment comparison without those spots changed no verdict (all medians within 0.5 points).
 - **PHerc0139** (meshes on `20250728140407`, `--mesh-tag 9.362um.tifxyz`; 37 segments with a winding number,
   one listed segment without mesh files left out): test = 9 windings ≡ 0 mod 4.
   - naive split (train = the other 28): 69–96 % of each test surface within 20 voxels, closest 0.03–0.17 voxels;
