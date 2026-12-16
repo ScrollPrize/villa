@@ -50,7 +50,8 @@
 //   obj        true: obj/section_<k>/ spiral.obj (the section's start from the spiral, placed points), start.obj (filled),
 //              stage_<cell>_start.obj and stage_<cell>.obj (each stage's surface before and after its fit, points in the
 //              field, coloured by the distance from the level set: blue on it, red half a step and more off), fibers_h_sheet / fibers_h_other / fibers_v.obj
-//   render     optional {volume (CT OME-Zarr), cache_dir, level (default: nearest the pixel size), widest (65000)}:
+//   render     optional {volume (CT OME-Zarr), cache_dir, level (default: nearest the pixel size), widest (65000),
+//              height (pixels; default one pixel a point, or every stride-th within `widest`)}:
 //              surface.jpg, the CT at the surface's points, one pixel per point (every n-th to stay within `widest`)
 //   debug      true: section_<k>_start.txt (x y z valid per start point), section_<k>_samples.txt (x y z value per H sample)
 //              and map_error.txt (x y z, own turn, |map - own|, weight per point of the map check)

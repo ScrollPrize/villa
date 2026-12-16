@@ -51,15 +51,18 @@ template<class S> nlohmann::json edgeStats(const S& s)
     return nlohmann::json::array({edges[edges.size() / 100], edges[edges.size() / 2], edges[edges.size() * 99 / 100], edges.back()});
 }
 
-// The CT on the surface as a JPEG, one pixel per `stride` points (the least stride that keeps it within `widest`
-// pixels), from pyramid level `level` (default: the one nearest the pixel size), grey levels stretched from the
-// 0.5th to the 99.5th percentile; no value: black. Returns the image's width, height, stride and level.
+// The CT on the surface as a JPEG: one pixel per `stride` points (the least stride that keeps it within `widest`
+// pixels), or with `height` that many pixels high (the surface's points between its own taken linearly, the width as
+// the surface's; wider than `widest`: several files, <name>_<n>.jpg, left to right). From pyramid level `level`
+// (default: the one nearest the pixel size), grey levels stretched from the 0.5th to the 99.5th percentile; no
+// value: black. Returns the image's width, height, the points a pixel, the level and the files.
 template<class S> nlohmann::json render(const S& s, double step, const nlohmann::json& cfg, const std::filesystem::path& path)
 {
     const int64_t widest = cfg.value("widest", int64_t{65000});
-    const int64_t stride = std::max<int64_t>(1, (s.columns + widest - 1) / widest);
-    const int width = int((s.columns + stride - 1) / stride), height = int((s.rows + stride - 1) / stride);
-    const int level = cfg.value("level", std::clamp(int(std::lround(std::log2(step * double(stride)))), 0, 5));
+    const bool scaled = cfg.contains("height");
+    const double per = scaled ? double(s.rows - 1) / double(std::max<int64_t>(2, cfg.at("height").get<int64_t>()) - 1) : double(std::max<int64_t>(1, (s.columns + widest - 1) / widest));
+    const int width = int(double(s.columns - 1) / per) + 1, height = int(double(s.rows - 1) / per) + 1;
+    const int level = cfg.value("level", std::clamp(int(std::lround(std::log2(step * per))), 0, 5));
     vcr::zarr::OpenOptions open;
     if (cfg.contains("cache_dir")) open.cacheDirs = {cfg.at("cache_dir").get<std::string>()};
     auto ct = vcr::zarr::openPyramidLevel(cfg.at("volume").get<std::string>(), level, open);
@@ -67,9 +70,19 @@ template<class S> nlohmann::json render(const S& s, double step, const nlohmann:
     request.levels = {vcr::zarr::gridLevel(ct)};
     std::vector<float> xyz(std::size_t(3) * std::size_t(width) * std::size_t(height), NAN);
     for (int r = 0; r < height; ++r) for (int c = 0; c < width; ++c) {
-        const auto i = std::size_t(int64_t(r) * stride * s.columns + int64_t(c) * stride);
-        if (!s.valid[i]) continue;
-        for (int a = 0; a < 3; ++a) xyz[3 * (std::size_t(r) * std::size_t(width) + std::size_t(c)) + std::size_t(a)] = float(s.xyz[3 * i + std::size_t(a)]);
+        // The pixel's place among the surface's points, and the four around it: a point where all that count are.
+        const double u = double(r) * per, v = double(c) * per;
+        const int64_t i0 = std::clamp<int64_t>(int64_t(u), 0, std::max<int64_t>(0, s.rows - 2)), j0 = std::clamp<int64_t>(int64_t(v), 0, std::max<int64_t>(0, s.columns - 2));
+        const double fu = u - double(i0), fv = v - double(j0), weights[4] = {(1 - fu) * (1 - fv), (1 - fu) * fv, fu * (1 - fv), fu * fv};
+        double at[3] = {0, 0, 0};
+        bool has = true;
+        for (int k = 0; k < 4 && has; ++k) {
+            if (!(weights[k] > 0)) continue;
+            const auto i = std::size_t((i0 + k / 2) * s.columns + j0 + k % 2);
+            has = s.valid[i];
+            for (int a = 0; a < 3; ++a) at[a] += weights[k] * double(s.xyz[3 * i + std::size_t(a)]);
+        }
+        if (has) for (int a = 0; a < 3; ++a) xyz[3 * (std::size_t(r) * std::size_t(width) + std::size_t(c)) + std::size_t(a)] = float(at[a]);
     }
     vcr::grid::Points points;
     points.xyz = xyz.data(); points.width = width; points.height = height;
@@ -86,7 +99,17 @@ template<class S> nlohmann::json render(const S& s, double step, const nlohmann:
     std::vector<uint8_t> image(std::size_t(width) * std::size_t(height), 0);
     for (std::size_t p = 0; p < image.size(); ++p)
         if (std::isfinite(sampled.values[p])) image[p] = uint8_t(std::clamp(255.f * (sampled.values[p] - low) / (high - low), 0.f, 255.f));
-    vcr::sources::writeImage(path, {image.data(), "|u1", height, width, 1}, 90);
-    return {{"width", width}, {"height", height}, {"stride", stride}, {"level", level}, {"path", path}};
+    nlohmann::json files = nlohmann::json::array();
+    const int pieces = int((int64_t(width) + widest - 1) / widest);
+    for (int k = 0; k < pieces; ++k) {
+        const int from = int(int64_t(k) * width / pieces), to = int(int64_t(k + 1) * width / pieces);
+        std::filesystem::path file = path;
+        if (pieces > 1) file.replace_filename(path.stem().string() + "_" + std::to_string(k) + path.extension().string());
+        std::vector<uint8_t> piece(std::size_t(to - from) * std::size_t(height));
+        for (int r = 0; r < height; ++r) std::copy_n(image.data() + std::size_t(r) * std::size_t(width) + std::size_t(from), std::size_t(to - from), piece.data() + std::size_t(r) * std::size_t(to - from));
+        vcr::sources::writeImage(file, {piece.data(), "|u1", height, to - from, 1}, 90);
+        files.push_back(file);
+    }
+    return {{"width", width}, {"height", height}, {"points_per_pixel", per}, {"level", level}, {"files", files}};
 }
 
