@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 namespace vcr { class Array; }
+namespace vcr::zarr { struct LevelPlacement; }
 class SurfaceQuerySet;
 
 QuadSurface *grow_surf_from_surfs(QuadSurface *seed, const std::vector<QuadSurface*> &surfs_v, const nlohmann::json &params, float voxelsize = 1.0);
@@ -17,7 +18,19 @@ QuadSurface *grow_surf_from_surfs(QuadSurface *seed, const std::vector<QuadSurfa
 // allowed_growth_mask normally only limits growth. Manual Add also sets
 // repair_selected_exclusions=true to make its selected input-grid cells
 // repairable, without clearing exclusions outside the selection.
-QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize = 1.0, QuadSurface* resume_surf = nullptr, const std::filesystem::path& tgt_path = "", const nlohmann::json& meta_params = {}, const PointCollections &corrections = PointCollections(), const cv::Mat* allowed_growth_mask = nullptr);
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
+                    float voxelsize = 1.0, QuadSurface* resume_surf = nullptr,
+                    const std::filesystem::path& tgt_path = "", const nlohmann::json& meta_params = {},
+                    const PointCollections& corrections = PointCollections(),
+                    const cv::Mat* allowed_growth_mask = nullptr);
+
+// Supply the opened CT placement for guides on a different grid. The original
+// entry point uses level-zero coordinates.
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
+                    float voxelsize, QuadSurface* resume_surf,
+                    const std::filesystem::path& tgt_path, const nlohmann::json& meta_params,
+                    const PointCollections& corrections, const cv::Mat* allowed_growth_mask,
+                    const vcr::zarr::LevelPlacement& ctPlacement);
 
 // Values of the "inpaint_support" channel that tracer inpaint (resume with
 // "inpaint": true and normal grids) writes: how close each filled cell lies to
