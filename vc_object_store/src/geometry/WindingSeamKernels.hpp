@@ -649,20 +649,24 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out)
     }
     const auto step = [](double t) { t = std::clamp(t, 0., 1.); return t * t * (3 - 2 * t); };
     std::vector<float> away(size_t(N), std::numeric_limits<float>::infinity()), half(size_t(N), 0.f);
+    // A sample is of its nearest point of the line: in the band where it is nearer than that point's half width (as
+    // the cost has the band: across the line at every point, not around the wider points beside it).
+    double widest = 0;
+    for (const Dense& d : dense) widest = std::max(widest, d.half);
     for (size_t k = 0; k < dense.size(); ++k) {
         const Dense& d = dense[k];
-        if (!(d.half >= 1)) continue;
-        const int64_t reach = int64_t(d.half) + 2;
+        const int64_t reach = int64_t(widest) + 2;
         for (int64_t i = std::max<int64_t>(0, int64_t(d.row) - reach); i <= std::min(R - 1, int64_t(d.row) + reach + 1); ++i)
             for (int64_t j = std::max<int64_t>(0, int64_t(d.column) - reach); j <= std::min(C - 1, int64_t(d.column) + reach + 1); ++j) {
                 const double far = std::hypot(double(i) - d.row, double(j) - d.column);
                 // The band ends at the line's ends, straight across.
                 if ((double(i) - dense.front().row) * dense.front().tr + (double(j) - dense.front().column) * dense.front().tc < -.25 ||
                     (double(i) - dense.back().row) * dense.back().tr + (double(j) - dense.back().column) * dense.back().tc > .25) continue;
-                if (far < d.half && far < double(away[size_t(i * C + j)])) { away[size_t(i * C + j)] = float(far); half[size_t(i * C + j)] = float(d.half); }
+                if (far < double(away[size_t(i * C + j)])) { away[size_t(i * C + j)] = float(far); half[size_t(i * C + j)] = float(d.half); }
             }
     }
     out.share.assign(size_t(N), 0.); out.cut.assign(size_t(N), 0);
+    for (int64_t n = 0; n < N; ++n) if (!(half[size_t(n)] >= 1) || !(away[size_t(n)] < half[size_t(n)])) half[size_t(n)] = 0;
     for (int64_t n = 0; n < N; ++n)
         out.share[size_t(n)] = half[size_t(n)] > 0 ? step(.5 * ((second[size_t(n)] ? 1. : -1.) * double(away[size_t(n)]) / double(half[size_t(n)]) + 1)) : second[size_t(n)] ? 1. : 0.;
     // The cuts beyond the two ends: as wide as the band there with the margin, one sample on at least where

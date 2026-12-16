@@ -211,9 +211,10 @@ double cutUnsupportedEnds(WindingSection& surface, std::span<const float> reach,
 // pyramid of grids that are all unknowns of one descent. The affine maps: by each surface's mean metric on the sheet,
 // turned and moved to meet the surface before in the band where the stitched surface goes from one to the other,
 // chained from the middle surface. The maps of neighbours are tied in those bands only, by the seam's shift there,
-// and every map is pinned to its affine one in the surface's middle (`flatTie`: the weight of both against the
-// lengths). The corrections' grids come into use one by one, from those `flatStart` points apart on, each for
-// `flatSteps` steps in which a surface's own grid is held as long as the flat one. The maps then stay, and a map of
+// and every map is its affine one from the surface's middle on. Between, a map starts as the affine one and is
+// pulled to the seam's places in the band ever more (`flatSteps` steps at first, `flatRate`; more steps and a lower
+// rate again where a quad closes on the way), its quads keeping their shape and its step changing little from node
+// to node (`flatSmooth`: that weight against the shapes). The maps then stay, and a map of
 // the result onto that common plane (a pyramid as well, all grids at once) is solved for `flatSurfaceSteps` steps:
 // the result's points are held `step` apart on the sheet itself. `flatRate`, `flatSurfaceRate`: an unknown's step
 // at most, in node spacings of its grid, for the surfaces' maps and the result's. A result's point is read from
@@ -224,8 +225,8 @@ struct WindingStitchOptions {
     int seamSteps = 300;
     double seamRate = .02, smooth = 16;
     std::int64_t flatCell = 4, flatStart = 128;
-    int flatSteps = 100, flatSurfaceSteps = 200;
-    double flatRate = .002, flatSurfaceRate = .001, flatTie = 100;
+    int flatSteps = 800, flatSurfaceSteps = 200;
+    double flatRate = .01, flatSurfaceRate = .001, flatSmooth = 100;
     int device = -1;
     std::size_t workers = 32;
     std::function<void(const std::string&)> tell;

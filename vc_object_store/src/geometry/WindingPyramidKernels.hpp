@@ -150,7 +150,8 @@ template<class B> struct Pyramid {
     }
     // Adam on the grids from level `fine` on; `slope` fills that level's. `whole` false: the coarsest grid (one
     // part's) does not move as a whole. `most`: no level's step is longer than this many of the finest one's.
-    void descend(size_t fine, int steps, double rate, bool whole, const std::function<void()>& slope, double most = 1e300) {
+    // `stop`: asked after every step (how many are done); true ends the descent there. Returns the steps done.
+    int descend(size_t fine, int steps, double rate, bool whole, const std::function<void()>& slope, double most = 1e300, const std::function<bool(int)>& stop = {}) {
         const int64_t parts = int64_t(levels[0].host.size());
         for (size_t l = fine; l < levels.size(); ++l) { levels[l].mean = backend.template array<double>(2 * levels[l].nodes); levels[l].square = backend.template array<double>(2 * levels[l].nodes); }
         double c1 = 1, c2 = 1;
@@ -170,7 +171,9 @@ template<class B> struct Pyramid {
             for (size_t l = fine; l < levels.size(); ++l)
                 backend.each(2 * levels[l].nodes, FlattenAdam{levels[l].slope.data(), levels[l].mean.data(), levels[l].square.data(), levels[l].own.data(), now * std::min(double(cell << l), most * double(cell)), 1 - c1, 1 - c2});
             integrate(fine);
+            if (stop && stop(step + 1)) return step + 1;
         }
+        return steps;
     }
 };
 

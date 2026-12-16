@@ -17,8 +17,8 @@
 //   seam_smooth   WindingStitchOptions::smooth in voxels (16 points)
 //   flat_cell, flat_start   the nodes of the map's finest grid and of the grid it starts on, voxels apart (4 and 128
 //              points)
-//   flat_steps, flat_surface_steps, flat_rate, flat_surface_rate, flat_tie   WindingStitchOptions::flatSteps,
-//              flatSurfaceSteps, flatRate, flatSurfaceRate, flatTie
+//   flat_steps, flat_surface_steps, flat_rate, flat_surface_rate, flat_smooth   WindingStitchOptions::flatSteps,
+//              flatSurfaceSteps, flatRate, flatSurfaceRate, flatSmooth
 //   support_cut   voxels (256; 0: no cut): the parts at each section's first and last rows whose support
 //              (vc_winding_unwrap `support`: sections/<k>/support_<rows>x<columns>.f32, support.json) is over this
 //              are cut off before the seams (cutUnsupportedEnds); support_close (128), support_smooth (256): voxels
@@ -119,7 +119,7 @@ int run(const Json& cfg)
     stitch.flatCell = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_cell", double(stitch.flatCell) * step) / step)));
     stitch.flatStart = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_start", double(stitch.flatStart) * step) / step)));
     stitch.flatSteps = cfg.value("flat_steps", stitch.flatSteps); stitch.flatSurfaceSteps = cfg.value("flat_surface_steps", stitch.flatSurfaceSteps);
-    stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatTie = cfg.value("flat_tie", stitch.flatTie); stitch.tell = tell;
+    stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatSmooth = cfg.value("flat_smooth", stitch.flatSmooth); stitch.tell = tell;
     vc::geometry::WindingStitchReport stitched;
     const auto flat = vc::geometry::stitchWindingSurfaces(surfaces, first, step, stitch, &stitched);
     report["seconds"] = {{"seam_fit", stitched.fitSeconds}, {"seam_line", stitched.lineSeconds}, {"affine_start", stitched.placeSeconds}, {"flatten", stitched.flatSeconds}};
