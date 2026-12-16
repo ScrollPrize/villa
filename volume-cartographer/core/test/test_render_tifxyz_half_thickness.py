@@ -9,7 +9,7 @@ front edge.
 import json, subprocess, sys, tempfile, unittest
 from pathlib import Path
 try:
-    import numpy as np, tifffile, imagecodecs  # noqa: F401  imagecodecs: the renderer writes LZW
+    import numpy as np, tifffile
 except ImportError as error:
     print(f"SKIP: {error}")
     sys.exit(77)
@@ -51,11 +51,25 @@ class HalfThicknessTest(unittest.TestCase):
         return mesh
 
     def render(self, mesh, *args):
-        out = self.root / f"out-{len(list(self.root.iterdir()))}"
+        """The rendered layers (an uncompressed zarr, read without a zarr library), borders cut."""
+        out = self.root / f"out-{len(list(self.root.iterdir()))}.zarr"
         subprocess.run([RENDERER, "-v", str(self.vol), "-s", str(mesh), "-g", "0", "--scale", "1",
-                        "--surface-interpolation", "linear", "--pyramid", "0", "--tif-output", str(out), *args],
-                       check=True, capture_output=True)
-        return [tifffile.imread(p).astype(int)[10:-10, 10:-10] for p in sorted(out.glob("*.tif"))]
+                        "--surface-interpolation", "linear", "--pyramid", "0", "--zarr-output", str(out),
+                        "--zarr-compressor", "none", *args], check=True, capture_output=True)
+        meta = json.loads((out / "0" / ".zarray").read_text())
+        shape, chunks = meta["shape"], meta["chunks"]
+        self.assertEqual(meta["dtype"], "|u1")
+        sep = meta.get("dimension_separator", ".")
+        layers = np.zeros(shape, np.uint8)
+        for cy in range(0, shape[1], chunks[1]):
+            for cx in range(0, shape[2], chunks[2]):
+                path = out / "0" / sep.join(("0", str(cy // chunks[1]), str(cx // chunks[2])))
+                if not path.exists():  # an empty chunk is not written
+                    continue
+                block = np.frombuffer(path.read_bytes(), np.uint8).reshape(chunks)
+                h, w = min(chunks[1], shape[1] - cy), min(chunks[2], shape[2] - cx)
+                layers[:, cy:cy + h, cx:cx + w] = block[:, :h, :w]
+        return [layer.astype(int)[10:-10, 10:-10] for layer in layers]
 
     def assertUniform(self, image, value):
         self.assertEqual(int(image.min()), value)

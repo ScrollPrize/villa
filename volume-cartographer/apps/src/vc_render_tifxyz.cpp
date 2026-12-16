@@ -1732,8 +1732,7 @@ int main(int argc, char *argv[])
             tifWriters.clear();
             if (slabClamp) {
                 const long long samples = slabClamp->samples, clamped = slabClamp->clamped;
-                logPrintf(stdout, "Half-thickness clamp: dropped %lld of %lld samples (%.2f%%); %lld of %lld pixel sides had no half thickness (fixed slab)
-",
+                logPrintf(stdout, "Half-thickness clamp: dropped %lld of %lld samples (%.2f%%); %lld of %lld pixel sides had no half thickness (fixed slab)\n",
                           clamped, samples, samples > 0 ? 100.0 * double(clamped) / double(samples) : 0.0,
                           (long long)slabClamp->unknownSides, 2 * (long long)slabClamp->pixels);
             }
