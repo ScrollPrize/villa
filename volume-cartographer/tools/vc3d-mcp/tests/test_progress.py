@@ -231,6 +231,28 @@ class WaitAndProgressTest(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertEqual(request["params"]["rngSeed"], value)
 
+        self.fake_server.grow_rng_seed_supported = False
+        for value in (0, 42):
+            self.fake_server.received_requests.clear()
+            with self.assertRaisesRegex(ToolError, "does not support rng_seed"):
+                await core.mcp.call_tool(
+                    "vc3d_grow_surface_from_seed", {"seed": seed, "rng_seed": value}
+                )
+            self.assertEqual(
+                [r["method"] for r in self.fake_server.received_requests], ["rpc.describe"]
+            )
+            self.assertEqual(
+                self.fake_server.received_requests[0]["params"],
+                {"prefix": "segmentation.grow_surface_from_seed"},
+            )
+        self.fake_server.received_requests.clear()
+        await core.mcp.call_tool("vc3d_grow_surface_from_seed", {"seed": seed})
+        self.assertEqual(
+            [r["method"] for r in self.fake_server.received_requests],
+            ["segmentation.grow_surface_from_seed"],
+        )
+        self.assertNotIn("rngSeed", self.fake_server.received_requests[-1]["params"])
+
     async def test_run_trace_no_wait_returns_job_id(self) -> None:
         result = await vc3d_run_trace("seg-1", wait=False)
         self.assertEqual(result["jobId"], "job-5")

@@ -163,8 +163,18 @@ async def vc3d_grow_surface_from_seed(
     wait: if true (MCP-server-side only), block until the job finishes
     (30-minute cap) and return the terminal job.status inline.
     """
+    method = "segmentation.grow_surface_from_seed"
+    if rng_seed is not None:
+        # Older bridges accept and ignore undeclared params, so check first.
+        described = await _call("rpc.describe", {"prefix": method})
+        params = described.get("methods", {}).get(method, {}).get("params", {})
+        if "rngSeed" not in params.get("properties", {}):
+            raise RuntimeError(
+                "The connected VC3D does not support rng_seed. "
+                "Upgrade VC3D or omit rng_seed for automatic seeding."
+            )
     result = await _call(
-        "segmentation.grow_surface_from_seed",
+        method,
         _strip_none(
             {
                 "seed": seed,
