@@ -114,10 +114,12 @@ different API.
 For monorepo development, `uv sync --extra models`, `uv sync --extra all`, and
 `uv sync --all-extras` build the local `volume-cartographer` and `vc-object-store`
 Python bindings from C++ source. Install their [native build prerequisites](../volume-cartographer/README.md#python-source-builds)
-first, including **Qt6 Core development files** (`qt6-base-dev` on Ubuntu/Debian,
-`qt` in Homebrew), even for headless use. `uv` does not install these system
-libraries. This requirement does not apply to the base `vesuvius` installation
-shown above.
+first, including **Qt6 Core development files** (`qt6-base-dev` on Ubuntu/Debian),
+even for headless use. `uv` does not install these system libraries. On macOS,
+Apple Clang cannot compile the bindings: from `volume-cartographer/` run
+`scripts/build_macos.sh --install-deps --deps-only`, then
+`eval "$(../volume-cartographer/scripts/macos_python_env.sh)"` before `uv sync`.
+This requirement does not apply to the base `vesuvius` installation shown above.
 
 To run the neural Copy script (`vesuvius.neural_tracing.inference.infer_rowcol_triplet_wraps`)
 without building `volume-cartographer` (for example on Windows), skip that package:

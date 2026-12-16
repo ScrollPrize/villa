@@ -2,6 +2,22 @@ cmake_minimum_required(VERSION 3.28 FATAL_ERROR)
 
 project(VC3D VERSION 1.0.0)
 
+# AppleClang reports as AppleClang, not Clang, so it misses both the Linux
+# OpenMP stub and the Homebrew LLVM OpenMP path below and dies in
+# find_package(OpenMP). Even with that stub forced on, it cannot compile
+# std::jthread (SheetWalk.cpp). Fail here so `uv sync` / a default cmake
+# does not look like an OpenMP packaging bug. See README.md#python-source-builds.
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    message(FATAL_ERROR
+        "Apple Clang cannot build volume-cartographer (OpenMP + std::jthread).\n"
+        "Use Homebrew LLVM, not the Xcode/CLT compiler.\n"
+        "  cd volume-cartographer\n"
+        "  scripts/build_macos.sh --install-deps --deps-only\n"
+        "  eval \"$(scripts/macos_python_env.sh)\"\n"
+        "  uv pip install .\n"
+        "For the VC3D app: scripts/build_macos.sh --install-deps")
+endif()
+
 # We don't use C++20/23 modules. CMake 3.28+ would otherwise invoke
 # clang-scan-deps on every C++ source to discover module imports, which
 # requires the `clang-tools-N` package that isn't part of Ubuntu 24.04's
