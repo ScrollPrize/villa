@@ -665,3 +665,50 @@ TEST_CASE("A masked generation survives rewind without limiting later growth")
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
+
+TEST_CASE("A reference surface with its clearance disabled builds no index and changes nothing")
+{
+    // The reference loss is only the clearance residual. With a positive penalty_weight
+    // but min_clearance or clearance_weight 0 there is no residual to add: no index is
+    // built and the grow is the same as without a reference. With both positive, the
+    // clearance acts (the reference is the same sheet, so the grow differs).
+    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
+    REQUIRE(tool);
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-reference-off-" + util::newUuid());
+    writeSheets(dir, {64});
+    const std::string base = std::string("\"") + tool + "\" --volume \"" + (dir / "volume.zarr").string() +
+        "\" --rng-seed 1 --seed 64 64 64";
+    const auto grow = [&](const std::string& name, nlohmann::json params) {
+        params.update(nlohmann::json{{"generations", 6}, {"thread_limit", 1}, {"min_area_cm", 0}});
+        std::ofstream(dir / (name + ".json")) << params.dump();
+        const fs::path log = dir / (name + ".log");
+        const int status = std::system((base + " --params \"" + (dir / (name + ".json")).string() + "\" --target-dir \"" +
+                                        (dir / name).string() + "\" --segment-name " + name + " > \"" + log.string() +
+                                        "\" 2>&1").c_str());
+        std::stringstream output;
+        output << std::ifstream(log).rdbuf();
+        INFO(output.str());
+        REQUIRE(status == 0);
+        return std::make_pair(load_quad_from_tifxyz(dir / name), output.str());
+    };
+    const auto [plain, plainLog] = grow("plain", nlohmann::json::object());
+    const std::string reference = (dir / "plain").string();
+    for (const auto& [name, off] : {std::make_pair(std::string("no_weight"), nlohmann::json{{"clearance_weight", 0.0}}),
+                                     std::make_pair(std::string("no_clearance"), nlohmann::json{{"min_clearance", 0.0}})}) {
+        CAPTURE(name);
+        nlohmann::json ref{{"path", reference}, {"penalty_weight", 1.0}};
+        ref.update(off);
+        const auto [grown, log] = grow(name, nlohmann::json{{"reference_surface", ref}});
+        CHECK(log.find("Reference surface clearance disabled") != std::string::npos);
+        CHECK(log.find("Reference surface clearance enabled") == std::string::npos);
+        REQUIRE(grown->rawPointsPtr()->size() == plain->rawPointsPtr()->size());
+        CHECK(cv::norm(*grown->rawPointsPtr(), *plain->rawPointsPtr(), cv::NORM_INF) == 0);
+    }
+    const auto [kept, keptLog] =
+        grow("clearance", nlohmann::json{{"reference_surface", {{"path", reference}, {"penalty_weight", 1.0}}}});
+    CHECK(keptLog.find("Reference surface clearance enabled") != std::string::npos);
+    CHECK((kept->rawPointsPtr()->size() != plain->rawPointsPtr()->size() ||
+           cv::norm(*kept->rawPointsPtr(), *plain->rawPointsPtr(), cv::NORM_INF) > 0));
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}

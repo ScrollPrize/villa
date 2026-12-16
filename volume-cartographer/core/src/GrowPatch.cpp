@@ -701,8 +701,12 @@ struct LossSettings {
         double clearance_weight = 1.0;
     } reference_raycast;
 
+    // The reference loss is only the clearance residual: without a positive weight,
+    // min_clearance and clearance_weight there is nothing to add, so no index is built
+    // and no vertex is looked up.
     bool reference_raycast_enabled() const {
-        return reference_raycast.surface && w[LossType::REFERENCE_RAY] > 0.0f;
+        return reference_raycast.surface && w[LossType::REFERENCE_RAY] > 0.0f &&
+               reference_raycast.min_clearance > 0.0 && reference_raycast.clearance_weight > 0.0;
     }
 
     void applyJsonWeights(const nlohmann::json& params) {
@@ -1088,14 +1092,12 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
     if (!settings.reference_raycast.index->nearest(candidate_f, max_distance))
         return 0;
 
-    if (settings.reference_raycast.clearance_weight > 0.0 &&
-        settings.reference_raycast.min_clearance > 0.0) {
-        problem.AddResidualBlock(new ReferenceClearanceCost(settings.reference_raycast.index.get(),
-                                                            settings.reference_raycast.min_clearance,
-                                                            settings.reference_raycast.clearance_weight * static_cast<double>(w)),
-                                 nullptr, &params.dpoints(p)[0]);
-    }
-
+    // reference_raycast_enabled() checked min_clearance and clearance_weight: one block
+    // is added, and only then is it counted.
+    problem.AddResidualBlock(new ReferenceClearanceCost(settings.reference_raycast.index.get(),
+                                                        settings.reference_raycast.min_clearance,
+                                                        settings.reference_raycast.clearance_weight * static_cast<double>(w)),
+                             nullptr, &params.dpoints(p)[0]);
     return 1;
 }
 
@@ -2095,6 +2097,11 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             else
                 std::cout << "none";
             std::cout << ", " << ref.index->patchCount() << " patches)" << std::endl;
+        } else if (loss_settings.reference_raycast.surface) {
+            const auto& ref = loss_settings.reference_raycast;
+            std::cout << "Reference surface clearance disabled (weight=" << loss_settings.w[LossType::REFERENCE_RAY]
+                      << ", min_clearance=" << ref.min_clearance << ", clearance_weight=" << ref.clearance_weight
+                      << "): no reference loss, no index" << std::endl;
         }
     }
     TraceParameters trace_params;
