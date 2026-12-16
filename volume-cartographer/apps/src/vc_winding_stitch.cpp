@@ -176,10 +176,16 @@ int run(const Json& cfg)
     }
     report["section_maps_checked"] = maps;
     const double placed = double(std::count(flat.valid.begin(), flat.valid.end(), 1)), unjoined = stitched.stages.empty() ? 0. : double(stitched.stages.back().unjoined);
-    report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"placed", placed / double(flat.valid.size())}, {"rows", flat.rows}, {"columns", flat.columns},
+    const auto since = [](std::chrono::steady_clock::time_point from) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
+    auto began = std::chrono::steady_clock::now();
+    report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat, workers)}, {"placed", placed / double(flat.valid.size())}, {"rows", flat.rows}, {"columns", flat.columns},
                            {"left_out_between_sections_that_do_not_overlap", unjoined / std::max(1., placed + unjoined)}};
-    tell("flattened: " + report["flattened"].dump());
-    writeSurface(out / "flattened", flat, step);
+    report["seconds"]["edge_statistics"] = since(began);
+    tell("flattened: " + report["flattened"].dump() + ", " + std::to_string(since(began)) + " s");
+    began = std::chrono::steady_clock::now();
+    writeSurface(out / "flattened", flat, step, workers);
+    report["seconds"]["write"] = since(began);
+    tell("written: " + std::to_string(since(began)) + " s");
     if (cfg.contains("render")) { report["render"] = render(flat, step, cfg.at("render"), out / "flattened.jpg"); tell("rendered " + report["render"].dump()); }
     std::ofstream(out / "report.json") << report.dump(1);
     return 0;

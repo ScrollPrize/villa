@@ -1,6 +1,7 @@
 #pragma once
 // Winding surfaces as tifxyz, their edge statistics and their CT render (shared by the winding apps).
 
+#include <vc_object_store/ParallelFor.hpp>
 #include <vc_object_store/geometry/WindingSlab.hpp>
 #include <vc_reader/grid.hpp>
 #include <vc_reader/image_write.hpp>
@@ -14,41 +15,68 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <vector>
 
 template<class T> vc::geometry::Point pointOf(const std::vector<T>& xyz, std::size_t i) { return {double(xyz[3 * i]), double(xyz[3 * i + 1]), double(xyz[3 * i + 2])}; }
 
-// A surface (WindingSurface, WindingSection) as tifxyz at `step` voxels per point.
-template<class S> void writeSurface(const std::filesystem::path& path, const S& s, double step)
+// A surface (WindingSurface, WindingSection) as tifxyz at `step` voxels per point, not compressed (points in single
+// precision shrink by a seventh at most and take many times as long to write).
+template<class S> void writeSurface(const std::filesystem::path& path, const S& s, double step, std::size_t workers = 16)
 {
     vcr::tifxyz::Metadata metadata;
     metadata.scale = {1 / step, 1 / step};
     std::vector<float> xyz(s.xyz.size());
-    for (std::size_t i = 0; i < s.valid.size(); ++i)
-        for (int a = 0; a < 3; ++a) xyz[3 * i + a] = s.valid[i] ? float(s.xyz[3 * i + a]) : -1.f;
+    const std::size_t rows = std::size_t(s.rows), columns = std::size_t(s.columns);
+    vc::objects::parallelFor(rows, workers, [&](std::size_t r) {
+        for (std::size_t i = r * columns; i < (r + 1) * columns; ++i)
+            for (int a = 0; a < 3; ++a) xyz[3 * i + a] = s.valid[i] ? float(s.xyz[3 * i + a]) : -1.f;
+    });
     vcr::tifxyz::Surface grid(s.rows, s.columns, std::move(xyz), s.valid, metadata);
     vcr::tifxyz::WriteOptions options;
     options.overwrite = true;
+    options.compression = "none";
     vcr::tifxyz::write(path, grid, options);
 }
 
-// Edge lengths of the valid points' grid: p1, median, p99, max, voxels.
-template<class S> nlohmann::json edgeStats(const S& s)
+// Edge lengths of the valid points' grid: p1, median, p99 (each to 1/1024 voxel: from a histogram; over 256 voxels:
+// 256), max, voxels.
+template<class S> nlohmann::json edgeStats(const S& s, std::size_t workers = 16)
 {
-    std::vector<double> edges;
-    for (int64_t r = 0; r < s.rows; ++r) for (int64_t c = 0; c < s.columns; ++c) {
-        const auto i = std::size_t(r * s.columns + c);
-        if (!s.valid[i]) continue;
-        const auto at = pointOf(s.xyz, i);
-        for (const auto j : {c + 1 < s.columns ? i + 1 : i, r + 1 < s.rows ? i + std::size_t(s.columns) : i}) {
-            if (j == i || !s.valid[j]) continue;
-            const auto b = pointOf(s.xyz, j);
-            edges.push_back(std::sqrt((at[0] - b[0]) * (at[0] - b[0]) + (at[1] - b[1]) * (at[1] - b[1]) + (at[2] - b[2]) * (at[2] - b[2])));
+    constexpr std::size_t bins = std::size_t(256) * 1024, block = 64;
+    std::vector<std::uint64_t> all(bins + 1, 0);
+    double longest = 0;
+    std::mutex merge;
+    const std::size_t rows = std::size_t(s.rows), columns = std::size_t(s.columns);
+    vc::objects::parallelFor((rows + block - 1) / block, workers, [&](std::size_t part) {
+        std::vector<std::uint64_t> here(bins + 1, 0);
+        double most = 0;
+        for (std::size_t r = part * block; r < std::min(rows, (part + 1) * block); ++r) for (std::size_t c = 0; c < columns; ++c) {
+            const std::size_t i = r * columns + c;
+            if (!s.valid[i]) continue;
+            for (const std::size_t j : {c + 1 < columns ? i + 1 : i, r + 1 < rows ? i + columns : i}) {
+                if (j == i || !s.valid[j]) continue;
+                double square = 0;
+                for (int a = 0; a < 3; ++a) { const double d = double(s.xyz[3 * i + a]) - double(s.xyz[3 * j + a]); square += d * d; }
+                const double length = std::sqrt(square);
+                ++here[std::min(bins, std::size_t(length * 1024))];
+                most = std::max(most, length);
+            }
         }
-    }
-    if (edges.empty()) return nullptr;
-    std::sort(edges.begin(), edges.end());
-    return nlohmann::json::array({edges[edges.size() / 100], edges[edges.size() / 2], edges[edges.size() * 99 / 100], edges.back()});
+        const std::lock_guard<std::mutex> lock(merge);
+        for (std::size_t n = 0; n <= bins; ++n) all[n] += here[n];
+        longest = std::max(longest, most);
+    });
+    std::uint64_t edges = 0;
+    for (const auto n : all) edges += n;
+    if (!edges) return nullptr;
+    // The length the `rank`-th shortest edge's bin starts at.
+    const auto at = [&](std::uint64_t rank) {
+        std::uint64_t before = 0;
+        for (std::size_t n = 0; n <= bins; ++n) { before += all[n]; if (before > rank) return double(n) / 1024; }
+        return double(bins) / 1024;
+    };
+    return nlohmann::json::array({at(edges / 100), at(edges / 2), at(edges / 100 * 99), longest});
 }
 
 // The CT on the surface as a JPEG: one pixel per `stride` points (the least stride that keeps it within `widest`
