@@ -258,10 +258,15 @@ struct WindingStitchSeam {
 // in the seams' bands (grid points). Seconds. `unjoined`, of the sheet's stage: the result's points left out so that
 // no quad of it spans a gap between two surfaces that do not overlap there.
 struct WindingStitchStage { std::int64_t spacing = 0, nodes = 0; bool surface = false; int steps = 0; std::array<double, 2> off{}, apart{}; double seconds = 0; std::int64_t unjoined = 0; };
+// The check of a surface's map where the result is read through it (the first surface's is the affine one, not
+// checked): the corners of the map's quads in the seam's part and in the fitted part, how many of them are off
+// (turned over or stretched by about 1.6 or more) and how many turned over; the result's rows and columns (before
+// the flattening moves it) the corners off lie in, -1 without any.
+struct WindingStitchMap { std::array<std::int64_t, 2> corners{}, off{}, turned{}, rows{-1, -1}, columns{-1, -1}; };
 // `metric`: per surface, the squared flat length of a step along its rows, the product of the two, along its columns
 // (by its affine map). Seconds: of the seams' fit, their lines, the affine maps and the start, the flattening.
 struct WindingStitchReport {
-    std::vector<WindingStitchSeam> seams; std::vector<std::array<double, 3>> metric; std::vector<WindingStitchStage> stages;
+    std::vector<WindingStitchSeam> seams; std::vector<std::array<double, 3>> metric; std::vector<WindingStitchStage> stages; std::vector<WindingStitchMap> maps;
     double fitSeconds = 0, lineSeconds = 0, placeSeconds = 0, flatSeconds = 0;
 };
 WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<std::int64_t>& first, double step,

@@ -18,6 +18,9 @@
 // The shift: passes over the nodes for a backend (geometry/WindingFieldKernels.hpp: HostBackend, CudaBackend).
 #include "geometry/WindingPyramidKernels.hpp"
 
+#include <queue>
+#include <unordered_map>
+
 namespace vc::geometry::winding_field {
 
 struct SeamGrid { int64_t rows = 0, columns = 0; };
@@ -150,8 +153,9 @@ struct SeamOptions { int steps = 300; double rate = .02, smooth = 16, step = 1; 
 // shared part's first sample column (from the second surface's first column on), the share, the samples without
 // room for the share's margin (seamShare), the samples cut for it (1; they are -3 in `apart`), and the samples at
 // which the stitched surface ends at the samples' side (`ends`: 1 in the first column where the first surface has
-// nothing, in the last where the second has nothing: no surface goes on beyond).
-struct SeamOutcome { std::vector<double> shift, apart, share; double plain[2] = {0, 0}; int64_t from = 0, tight = 0, tightRows[2] = {-1, -1}; std::vector<uint8_t> cut, ends; };
+// nothing, in the last where the second has nothing: no surface goes on beyond). `line`: the seam line's points
+// (sample row, sample column, half width in samples each); `cost`: its cost after the search and after the descent.
+struct SeamOutcome { std::vector<double> shift, apart, share; double plain[2] = {0, 0}; int64_t from = 0, tight = 0, tightRows[2] = {-1, -1}; std::vector<uint8_t> cut, ends; std::vector<double> line; double cost[2] = {0, 0}; };
 
 template<class B> SeamOutcome fitSeam(B& backend, const SeamSamples& a, const SeamSamples& b, const SeamStrip& seam, const SeamOptions& options)
 {
@@ -192,56 +196,143 @@ inline void seamShared(const SeamSamples& a, const SeamSamples& b, const SeamStr
 
 // Samples around a sample only one surface has within which the other's share is gone (seamShare).
 constexpr int64_t seamMargin = 2;
-// What the share is held at, per sample, from `out.apart` (SeamApart): 0 at every sample at which the first surface
-// alone can stand and the samples up to seamMargin around; 1 at every one of the second's and those around; -1
-// elsewhere. A sample within the margin of both kinds, or with an end of each surface around it, has no room for a
-// surface's share to be gone before its points end: it is not held, and listed in `tight`.
-inline std::vector<int8_t> seamHeld(SeamGrid grid, const SeamOutcome& out, std::vector<int64_t>& tight)
+// The seam line (seamShare; local/seam_line_task.md has the design). Half widths in samples.
+// An end part of the line is cut off where its band costs more than one of this half width at the median distance.
+constexpr int64_t seamCutHalf = 8;
+// The usual band, at the median distance: what the costs of a turn and of a change of the width are counted in.
+constexpr int64_t seamUsualHalf = 32;
+constexpr int64_t seamWidest = 128;
+// The search's nodes are on every seamPace-th sample; a step is 2 seamPace samples down or across.
+constexpr int64_t seamPace = 4;
+// A change of direction (one of 16) costs this many samples of the usual band's length, a change of the width to
+// the next value seamWiden of them; a cut toward a side, and a sample of the shared area's border left on the wrong
+// side, seamSideCut times a cut toward the top or the bottom.
+constexpr double seamTurn = 16, seamWiden = 4, seamSideCut = 4;
+// The 16 directions (rows, columns), each a whole number of samples: a step of the search is seamPace of them.
+constexpr int seamWays[16][2] = {{2, 0}, {2, 1}, {2, 2}, {1, 2}, {0, 2}, {-1, 2}, {-2, 2}, {-2, 1}, {-2, 0}, {-2, -1}, {-2, -2}, {-1, -2}, {0, -2}, {1, -2}, {2, -2}, {2, -1}};
+// The half widths the search knows.
+constexpr int64_t seamHalves[] = {2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
+constexpr int64_t seamHalvesCount = int64_t(sizeof(seamHalves) / sizeof(seamHalves[0]));
+
+// The samples of a seam as the line sees them, and a band's cross-section on them.
+struct SeamGround {
+    int64_t R = 0, C = 0; const double* apart = nullptr; double floor2 = 1;
+    // Per sample: how far the nearest sample is that only one surface has or that is an end of each (the columns
+    // before the first and after the last are such), samples (seamClear).
+    const float* clear = nullptr;
+    // What is at a sample: 0 nothing (also above and below the samples), 1 both surfaces, 2 the first alone, 3 the
+    // second alone, 4 an end of each; before the first column the first surface goes on alone, after the last the
+    // second.
+    int at(int64_t i, int64_t j) const
+    {
+        if (i < 0 || i >= R) return 0;
+        if (j < 0) return 2;
+        if (j >= C) return 3;
+        const double e = apart[i * C + j];
+        return e >= 0 ? 1 : e == -1 ? 2 : e == -2 ? 3 : e == -4 ? 4 : 0;
+    }
+    // Out from (row, column) to both sides along the unit vector (nr, nc), `reach` samples: per distance the summed
+    // apart^2 + floor^2 and the number of the samples placed in both, and the number of samples with a point of the
+    // first and of the second surface, the middle sample included.
+    struct Across { double sum[seamWidest + seamMargin + 1], both[seamWidest + seamMargin + 1]; int32_t first[seamWidest + seamMargin + 1], second[seamWidest + seamMargin + 1]; };
+    void across(double row, double column, double nr, double nc, int64_t reach, Across& out) const
+    {
+        double sum = 0, both = 0; int32_t first = 0, second = 0;
+        for (int64_t x = 0; x <= reach; ++x) {
+            for (int side = x ? -1 : 1; side <= 1; side += 2) {
+                const int64_t i = int64_t(std::floor(row + double(side * x) * nr + .5)), j = int64_t(std::floor(column + double(side * x) * nc + .5));
+                const int what = at(i, j);
+                if (what == 1) { const double e = apart[i * C + j]; sum += e * e + floor2; both += 1; }
+                first += what == 1 || what == 2 || what == 4; second += what == 1 || what == 3 || what == 4;
+            }
+            out.sum[x] = sum; out.both[x] = both; out.first[x] = first; out.second[x] = second;
+        }
+    }
+    // What a unit of the line's length costs at (row, column) with a band of half width `half` across (nr, nc): the
+    // mean of apart^2 + floor^2 over the band times the slope of the share's step (0.6 / half width). The band is as
+    // wide as the place is clear with the margin (`got`: that half width: the band drawn around the place then keeps
+    // the margin from every sample of one surface alone, in every direction); without room for a half width of 1,
+    // or off the samples placed in both, what a band of half width 1 costs and more.
+    double band(double row, double column, double nr, double nc, double half, double* got = nullptr) const
+    {
+        Across a;
+        const int64_t reach = std::min<int64_t>(int64_t(std::ceil(half)) + seamMargin, seamWidest + seamMargin);
+        across(row, column, nr, nc, reach, a);
+        const bool on = at(int64_t(std::floor(row + .5)), int64_t(std::floor(column + .5))) == 1;
+        const double fits = on ? std::min(half, double(clear[int64_t(std::floor(row + .5)) * C + int64_t(std::floor(column + .5))]) - double(seamMargin)) : 0.;
+        if (got) *got = std::max(fits, 0.);
+        if (fits < 1) return (a.both[0] > 0 ? a.sum[0] : 100 * floor2) * .6 * (2 - std::max(fits, 0.) + (on ? 0. : 8.));
+        const int64_t whole = int64_t(fits);
+        return a.sum[whole] / a.both[whole] * .6 / fits;
+    }
+};
+
+// Per sample of a seam the distance (samples) of the nearest sample that only one surface has or that is an end of
+// each; the columns before the first and after the last count as such. Exact (the squared distances' lower envelope
+// along the rows, then along the columns).
+inline std::vector<float> seamClear(int64_t R, int64_t C, const double* apart)
 {
-    const int64_t R = grid.rows, C = grid.columns, N = R * C;
-    const auto& apart = out.apart;
-    // What a sample is by itself: 0 the first surface's alone, 1 the second's alone, -1 neither.
-    std::vector<int8_t> kind(size_t(N), -1), fixed(size_t(N), -1);
-    for (int64_t n = 0; n < N; ++n) {
-        if (apart[size_t(n)] == -1) kind[size_t(n)] = 0;
-        else if (apart[size_t(n)] == -2) kind[size_t(n)] = 1;
+    const int64_t W = C + 2;
+    const double far = double(R + W) * double(R + W);
+    std::vector<double> d(size_t(R * W), far);
+    for (int64_t i = 0; i < R; ++i) for (int64_t j = 0; j < W; ++j) {
+        const double e = j == 0 || j == W - 1 ? -1 : apart[i * C + j - 1];
+        if (e == -1 || e == -2 || e == -4) d[size_t(i * W + j)] = 0;
     }
-    // Within the margin of a sample of either kind.
-    std::vector<uint8_t> near[2] = {std::vector<uint8_t>(size_t(N), 0), std::vector<uint8_t>(size_t(N), 0)}, along(static_cast<size_t>(N));
-    for (int which = 0; which < 2; ++which) {
-        for (int64_t n = 0; n < N; ++n) {
-            const int64_t i = n / C, j = n % C;
-            along[size_t(n)] = 0;
-            for (int64_t m = std::max<int64_t>(0, j - seamMargin); m <= std::min(C - 1, j + seamMargin); ++m) along[size_t(n)] |= kind[size_t(i * C + m)] == which;
+    // One line of the transform: g[q] = min over p of f[p] + (q - p)^2.
+    std::vector<double> f, g; std::vector<int64_t> v; std::vector<double> z;
+    const auto line = [&](int64_t n) {
+        v.assign(size_t(n), 0); z.assign(size_t(n) + 1, 0); g.resize(size_t(n));
+        int64_t k = 0;
+        z[0] = -far; z[1] = far;
+        for (int64_t q = 1; q < n; ++q) {
+            double s;
+            while ((s = ((f[size_t(q)] + double(q * q)) - (f[size_t(v[size_t(k)])] + double(v[size_t(k)] * v[size_t(k)]))) / double(2 * q - 2 * v[size_t(k)])) <= z[size_t(k)]) --k;
+            ++k; v[size_t(k)] = q; z[size_t(k)] = s; z[size_t(k) + 1] = far;
         }
-        for (int64_t n = 0; n < N; ++n) {
-            const int64_t i = n / C, j = n % C;
-            for (int64_t m = std::max<int64_t>(0, i - seamMargin); m <= std::min(R - 1, i + seamMargin); ++m) near[which][size_t(n)] |= along[size_t(m * C + j)];
+        k = 0;
+        for (int64_t q = 0; q < n; ++q) {
+            while (z[size_t(k) + 1] < double(q)) ++k;
+            g[size_t(q)] = double((q - v[size_t(k)]) * (q - v[size_t(k)])) + f[size_t(v[size_t(k)])];
         }
-    }
-    tight.clear();
-    for (int64_t n = 0; n < N; ++n) {
-        const bool zero = near[0][size_t(n)], one = near[1][size_t(n)];
-        if (kind[size_t(n)] >= 0) fixed[size_t(n)] = kind[size_t(n)];
-        else if (zero != one) fixed[size_t(n)] = one ? 1 : 0;
-        else if (zero || apart[size_t(n)] == -4) tight.push_back(n);
-    }
-    return fixed;
+    };
+    f.resize(size_t(W));
+    for (int64_t i = 0; i < R; ++i) { for (int64_t j = 0; j < W; ++j) f[size_t(j)] = d[size_t(i * W + j)]; line(W); for (int64_t j = 0; j < W; ++j) d[size_t(i * W + j)] = g[size_t(j)]; }
+    f.resize(size_t(R));
+    std::vector<float> out(size_t(R * C));
+    for (int64_t j = 1; j + 1 < W; ++j) { for (int64_t i = 0; i < R; ++i) f[size_t(i)] = d[size_t(i * W + j)]; line(R); for (int64_t i = 0; i < R; ++i) out[size_t(i * C + j - 1)] = float(std::sqrt(g[size_t(i)])); }
+    return out;
 }
-// The no-room samples (`tight`, seamHeld) that do not lie at an end of the surfaces: from which, over the samples
-// neither surface has and those within the margin of a no-room one (what a cut around them takes), neither the
-// first or the last sample row is reached nor a sample at the samples' side at which the stitched surface ends
-// (`out.ends`; elsewhere a side is no end: the other surface goes on there). A cut there would be a hole.
+
+// Sample rows `first` to `last` of a seam drawn, a sample a letter: `.` neither surface, `#` cut, `a` the first alone,
+// `b` the second alone, `x` an end of each; both: `0` the first's, `1` the second's, `~` blended.
+inline std::string seamDrawn(SeamGrid grid, const SeamOutcome& out, int64_t first, int64_t last)
+{
+    std::string drawn;
+    for (int64_t i = std::max<int64_t>(0, first); i <= std::min(grid.rows - 1, last); ++i) {
+        drawn += "\n  row " + std::to_string(i) + ": ";
+        for (int64_t j = 0; j < grid.columns; ++j) {
+            const size_t n = size_t(i * grid.columns + j);
+            const double e = out.apart[n], share = out.share[n];
+            drawn += out.cut[n] ? '#' : e == -3 ? '.' : e == -1 ? 'a' : e == -2 ? 'b' : e == -4 ? 'x' : share <= 0 ? '0' : share >= 1 ? '1' : '~';
+        }
+    }
+    return drawn;
+}
+// The cut samples (`tight`: seamShare's) that do not lie at an end of the surfaces: from which, over the samples
+// neither surface has, those both end in and those within the margin of a cut one, neither the first or the last
+// sample row is reached nor a sample at the samples' side at which the stitched surface ends (`out.ends`;
+// elsewhere a side is no end: the other surface goes on there). A cut there would be a hole.
 inline std::vector<int64_t> seamTightInside(SeamGrid grid, const SeamOutcome& out, const std::vector<int64_t>& tight)
 {
     const int64_t R = grid.rows, C = grid.columns, N = R * C;
     std::vector<uint8_t> open(size_t(N), 0), seen(size_t(N), 0);
-    for (int64_t n = 0; n < N; ++n) open[size_t(n)] = out.apart[size_t(n)] == -3;
+    for (int64_t n = 0; n < N; ++n) open[size_t(n)] = out.apart[size_t(n)] == -3 || out.apart[size_t(n)] == -4;
     for (const int64_t n : tight)
         for (int64_t i = std::max<int64_t>(0, n / C - seamMargin); i <= std::min(R - 1, n / C + seamMargin); ++i)
             for (int64_t j = std::max<int64_t>(0, n % C - seamMargin); j <= std::min(C - 1, n % C + seamMargin); ++j) open[size_t(i * C + j)] = 1;
     std::vector<int64_t> front;
-    for (int64_t n = 0; n < N; ++n) if (open[size_t(n)] && (n / C == 0 || n / C == R - 1 || out.ends[size_t(n)])) { seen[size_t(n)] = 1; front.push_back(n); }
+    for (int64_t n = 0; n < N; ++n) if (n / C == 0 || n / C == R - 1 || out.ends[size_t(n)]) { seen[size_t(n)] = 1; front.push_back(n); }
     while (!front.empty()) {
         const int64_t n = front.back(); front.pop_back();
         for (int di = -1; di <= 1; ++di) for (int dj = -1; dj <= 1; ++dj) {
@@ -254,63 +345,368 @@ inline std::vector<int64_t> seamTightInside(SeamGrid grid, const SeamOutcome& ou
     for (const int64_t n : tight) if (!seen[size_t(n)]) inside.push_back(n);
     return inside;
 }
-// The share from `out.apart`: the field over the samples that adds the least slope to the stitched surface - the sum
-// over neighbouring samples of (apart^2 + floor^2) (share difference)^2, `floor` the median distance of the samples
-// placed in both - held as seamHeld says; then a smooth step of it. So a surface's share is gone a margin before its
-// points end, in every direction, and the two blend over all they share. The samples without room for that are left
-// to the field and counted (`tight`; `tightRows`: the first and last sample row with one).
+// The share from `out.apart`: a seam line, its width, and what is cut for it (`out.cut`; -3 in `out.apart` then).
+// The first surface is taken on the line's one side, the second on its other. Across the line the two are blended
+// in a band: the share is a smooth step by a sample's distance to the line over the line's half width there; nothing
+// beyond the band on the first surface's side, all beyond it on the second's.
+// The line, its half widths and its ends are those that cost least together:
+// - a unit of the line's length: SeamGround::band (the slope the band adds: less the wider it is and the nearer the
+//   surfaces are in it; the band is across the line, on samples placed in both with the margin to anything else);
+// - a change of direction and a change of the width along the line (seamTurn, seamWiden);
+// - at each end what is cut: beyond its end the line goes on straight as a cut as wide as the band (with the
+//   margin) while both surfaces have points there, and one sample at least where anything is; a unit of its length
+//   costs a band of half width seamCutHalf at the median distance (seamSideCut times that toward a side). And what
+//   the end leaves on the wrong side: the border of the samples placed in both has a part where the first surface
+//   goes on alone and one where the second does; the line starts between the two at one side and ends between them
+//   at the other, or pays seamSideCut for every border sample of the one kind in the other's part.
+// Found by a search (Dijkstra) over (sample, direction, half width) on every seamPace-th sample, 16 directions and
+// seamHalves, a step turning by one direction and changing the width to the next value at most, its cost taken at
+// every sample along it; then the points of that route are moved and their widths changed by a descent on the same
+// cost (with the line's bending for the turns), the ends staying where the search put them.
+// After the line: of two neighbouring samples that are one surface's and the other's without a blend, one is cut. A
+// cut that does not reach an end of the surfaces (seamTightInside) is an error, as is no line at all.
 inline void seamShare(SeamGrid grid, SeamOutcome& out)
 {
-    const int64_t R = grid.rows, C = grid.columns, N = R * C;
-    const auto& apart = out.apart;
+    const int64_t R = grid.rows, C = grid.columns, N = R * C, W = seamHalvesCount;
+    auto& apart = out.apart;
     std::vector<double> both;
     for (const double e : apart) if (e >= 0) both.push_back(e);
     double floor = 1;
     if (!both.empty()) { std::nth_element(both.begin(), both.begin() + ptrdiff_t(both.size() / 2), both.end()); floor = std::max(both[both.size() / 2], 1e-3); }
-    std::vector<int64_t> tight;
-    const std::vector<int8_t> fixed = seamHeld(grid, out, tight);
-    out.tight = int64_t(tight.size()); out.tightRows[0] = tight.empty() ? -1 : tight.front() / C; out.tightRows[1] = tight.empty() ? -1 : tight.back() / C;
-    int64_t held[2] = {0, 0};
-    for (int64_t n = 0; n < N; ++n) if (fixed[size_t(n)] >= 0) ++held[fixed[size_t(n)]];
-    if (!held[0] || !held[1]) throw std::runtime_error("the shared part has no sample of only one surface on one of its sides");
-    // The field: conjugate gradients on the free samples, the held ones' values on the right side.
-    std::vector<double> cost(static_cast<size_t>(N)), x(static_cast<size_t>(N)), r(size_t(N), 0.), z(size_t(N), 0.), p(size_t(N), 0.), q(static_cast<size_t>(N)), diagonal(size_t(N), 0.);
-    for (int64_t n = 0; n < N; ++n) {
-        cost[size_t(n)] = (apart[size_t(n)] > 0 ? apart[size_t(n)] * apart[size_t(n)] : 0.) + floor * floor;
-        x[size_t(n)] = fixed[size_t(n)] >= 0 ? double(fixed[size_t(n)]) : std::clamp(double(n % C - out.from) / double(std::max<int64_t>(1, C - 1 - out.from)), 0., 1.);
-    }
-    // out = the energy's slope at the free samples for the values v (halved), nothing at the held ones.
-    const auto slope = [&](const std::vector<double>& v, std::vector<double>& to) {
-        for (int64_t n = 0; n < N; ++n) {
-            to[size_t(n)] = 0;
-            if (fixed[size_t(n)] >= 0) continue;
-            const int64_t i = n / C, j = n % C;
-            const int64_t beside[4] = {i > 0 ? n - C : -1, i + 1 < R ? n + C : -1, j > 0 ? n - 1 : -1, j + 1 < C ? n + 1 : -1};
-            for (const int64_t m : beside) if (m >= 0) to[size_t(n)] += .5 * (cost[size_t(n)] + cost[size_t(m)]) * (v[size_t(n)] - v[size_t(m)]);
-        }
+    const std::vector<float> clear = seamClear(R, C, apart.data());
+    const SeamGround ground{R, C, apart.data(), floor * floor, clear.data()};
+    const double never = std::numeric_limits<double>::infinity();
+    // A cut's measure: what a band costs on the average shared sample (apart^2 + floor^2), so that a cut weighs
+    // against the bands there are, outliers included, not against the best ground. Turns and width changes are
+    // measured on the median distance (`usual`).
+    double ground2 = ground.floor2;
+    for (const double e : both) ground2 += e * e / double(std::max<size_t>(1, both.size()));
+    const double usual = 2 * ground.floor2 * .6 / double(seamUsualHalf), cutting = ground2 * .6 / double(seamCutHalf);
+    const auto fail = [&](const std::string& what, int64_t row) {
+        out.share.assign(size_t(N), 0.); out.cut.assign(size_t(N), 0);
+        throw std::runtime_error(what + " (. neither surface, # cut, a first alone, b second alone, x an end of each, 0 the first's, 1 the second's, ~ blended):" + seamDrawn(grid, out, row - 8, row + 8));
     };
-    for (int64_t n = 0; n < N; ++n) {
-        const int64_t i = n / C, j = n % C;
-        const int64_t beside[4] = {i > 0 ? n - C : -1, i + 1 < R ? n + C : -1, j > 0 ? n - 1 : -1, j + 1 < C ? n + 1 : -1};
-        for (const int64_t m : beside) if (m >= 0) diagonal[size_t(n)] += .5 * (cost[size_t(n)] + cost[size_t(m)]);
+    // Per sample, line direction (two opposite ones are one) and half width: what a unit of the line's length costs
+    // (never: no room), and whether the first (1) and the second surface (2) have points across the band and its
+    // margin.
+    std::vector<float> costs(size_t(N * 8 * W), std::numeric_limits<float>::infinity());
+    std::vector<uint8_t> points(size_t(N * 8 * W), 0);
+    double normal[8][2], length[16];
+    for (int t = 0; t < 16; ++t) length[t] = std::hypot(double(seamWays[t][0]), double(seamWays[t][1]));
+    for (int o = 0; o < 8; ++o) { normal[o][0] = -double(seamWays[o][1]) / length[o]; normal[o][1] = double(seamWays[o][0]) / length[o]; }
+    for (int64_t n = 0; n < N; ++n) for (int o = 0; o < 8; ++o) {
+        SeamGround::Across a;
+        ground.across(double(n / C), double(n % C), normal[o][0], normal[o][1], seamWidest + seamMargin, a);
+        for (int64_t w = 0; w < W; ++w) {
+            const int64_t h = seamHalves[w];
+            points[size_t((n * 8 + o) * W + w)] = uint8_t((a.first[h + seamMargin] > 0) | ((a.second[h + seamMargin] > 0) << 1));
+            if (apart[size_t(n)] >= 0 && clear[size_t(n)] >= float(h + seamMargin)) costs[size_t((n * 8 + o) * W + w)] = float(a.sum[h] / a.both[h] * .6 / double(h));
+        }
     }
-    slope(x, r);
-    double left = 0;
-    for (int64_t n = 0; n < N; ++n) { r[size_t(n)] = -r[size_t(n)]; z[size_t(n)] = r[size_t(n)] / diagonal[size_t(n)]; p[size_t(n)] = z[size_t(n)]; left += r[size_t(n)] * z[size_t(n)]; }
-    const double enough = 1e-14 * left;
-    for (int pass = 0; pass < 20000 && left > enough && left > 0; ++pass) {
-        slope(p, q);
-        double along2 = 0;
-        for (int64_t n = 0; n < N; ++n) along2 += p[size_t(n)] * q[size_t(n)];
-        if (!(along2 > 0)) break;
-        const double by = left / along2;
-        double next = 0;
-        for (int64_t n = 0; n < N; ++n) { x[size_t(n)] += by * p[size_t(n)]; r[size_t(n)] -= by * q[size_t(n)]; z[size_t(n)] = r[size_t(n)] / diagonal[size_t(n)]; next += r[size_t(n)] * z[size_t(n)]; }
-        for (int64_t n = 0; n < N; ++n) p[size_t(n)] = z[size_t(n)] + next / left * p[size_t(n)];
-        left = next;
+    // The border of the samples placed in both (of the largest part of them that hangs together), once around: from
+    // its top left sample along the top, down the far side, back along the bottom and up the near side.
+    const int around[8][2] = {{0, -1}, {-1, -1}, {-1, 0}, {-1, 1}, {0, 1}, {1, 1}, {1, 0}, {1, -1}};
+    std::vector<int32_t> part(size_t(N), -1);
+    int64_t start = -1;
+    {
+        int64_t most = 0; int32_t parts = 0;
+        std::vector<int64_t> front;
+        for (int64_t n = 0; n < N; ++n) if (apart[size_t(n)] >= 0 && part[size_t(n)] < 0) {
+            int64_t size = 0;
+            part[size_t(n)] = parts; front.assign(1, n);
+            while (!front.empty()) {
+                const int64_t m = front.back(); front.pop_back(); ++size;
+                for (const auto& d : around) {
+                    const int64_t i = m / C + d[0], j = m % C + d[1];
+                    if (i < 0 || i >= R || j < 0 || j >= C || !(apart[size_t(i * C + j)] >= 0) || part[size_t(i * C + j)] >= 0) continue;
+                    part[size_t(i * C + j)] = parts; front.push_back(i * C + j);
+                }
+            }
+            if (size > most) { most = size; start = n; }
+            ++parts;
+        }
+        if (start < 0) fail("the two surfaces share no sample", 0);
     }
-    out.share.resize(size_t(N));
-    for (int64_t n = 0; n < N; ++n) { const double t = std::clamp(x[size_t(n)], 0., 1.); out.share[size_t(n)] = t * t * (3 - 2 * t); }
+    const auto inside = [&](int64_t i, int64_t j) { return i >= 0 && i < R && j >= 0 && j < C && part[size_t(i * C + j)] == part[size_t(start)]; };
+    std::vector<int64_t> border{start};
+    for (int64_t at = start, back = 0, turns = 0; turns < 8 * N; ++turns) {
+        int found = -1;
+        for (int k = 1; k <= 8 && found < 0; ++k) if (inside(at / C + around[(back + k) % 8][0], at % C + around[(back + k) % 8][1])) found = int((back + k) % 8);
+        if (found < 0) break;
+        const int64_t before[2] = {at / C + around[(found + 7) % 8][0], at % C + around[(found + 7) % 8][1]};
+        at = (at / C + around[found][0]) * C + at % C + around[found][1];
+        for (int k = 0; k < 8; ++k) if (at / C + around[k][0] == before[0] && at % C + around[k][1] == before[1]) back = k;
+        if (at == start && back == 0) break;
+        border.push_back(at);
+    }
+    // A border sample's kind: 1 the first surface goes on alone next to it, 2 the second, 3 both.
+    const int64_t B = int64_t(border.size());
+    std::vector<uint8_t> kind(static_cast<size_t>(B), 0);
+    for (int64_t q = 0; q < B; ++q) for (const auto& d : around) {
+        const int what = ground.at(border[size_t(q)] / C + d[0], border[size_t(q)] % C + d[1]);
+        kind[size_t(q)] |= uint8_t(what == 2 ? 1 : what == 3 ? 2 : 0);
+    }
+    {   // Counted from the middle of the first surface's part: the border sample of its kind farthest from the second's.
+        std::vector<int64_t> far(size_t(B), B);
+        for (int pass = 0; pass < 2; ++pass) for (int64_t k = 0, run = B; k < 2 * B; ++k) {
+            const int64_t q = pass ? (2 * B - 1 - k) % B : k % B;
+            run = kind[size_t(q)] & 2 ? 0 : std::min(B, run + 1);
+            far[size_t(q)] = std::min(far[size_t(q)], run);
+        }
+        int64_t origin = 0, most = -1;
+        for (int64_t q = 0; q < B; ++q) if ((kind[size_t(q)] & 1) && far[size_t(q)] > most) { most = far[size_t(q)]; origin = q; }
+        std::rotate(border.begin(), border.begin() + ptrdiff_t(origin), border.end());
+        std::rotate(kind.begin(), kind.begin() + ptrdiff_t(origin), kind.end());
+    }
+    // What an end at a border sample leaves on the wrong side, as the line's start and as its end, and every
+    // sample's nearest border sample.
+    std::vector<double> starts(static_cast<size_t>(B)), stops(static_cast<size_t>(B));
+    std::vector<int32_t> nearby(size_t(N), -1);
+    {
+        int64_t firsts = 0, seconds = 0, first = 0, second = 0;
+        for (int64_t q = 0; q < B; ++q) { firsts += kind[size_t(q)] & 1; seconds += (kind[size_t(q)] >> 1) & 1; }
+        std::vector<int64_t> front;
+        for (int64_t q = 0; q < B; ++q) {
+            first += kind[size_t(q)] & 1; second += (kind[size_t(q)] >> 1) & 1;
+            starts[size_t(q)] = cutting * seamSideCut * double(second + firsts - first); stops[size_t(q)] = cutting * seamSideCut * double(first - firsts + seconds - second + firsts);
+            if (nearby[size_t(border[size_t(q)])] < 0) { nearby[size_t(border[size_t(q)])] = int32_t(q); front.push_back(border[size_t(q)]); }
+        }
+        for (size_t k = 0; k < front.size(); ++k) for (const auto& d : around) {
+            const int64_t i = front[k] / C + d[0], j = front[k] % C + d[1];
+            if (i < 0 || i >= R || j < 0 || j >= C || nearby[size_t(i * C + j)] >= 0) continue;
+            nearby[size_t(i * C + j)] = nearby[size_t(front[k])]; front.push_back(i * C + j);
+        }
+    }
+    // Per sample, direction and half width: how many of the direction's shortest whole steps on from it both
+    // surfaces have points across the band (what a cut from an end before it goes through).
+    int ahead[16][2];
+    for (int t = 0; t < 16; ++t) { const int most = std::max(std::abs(seamWays[t][0]), std::abs(seamWays[t][1])), least = std::min(std::abs(seamWays[t][0]), std::abs(seamWays[t][1])); const int by = least == 1 ? 1 : most; ahead[t][0] = seamWays[t][0] / by; ahead[t][1] = seamWays[t][1] / by; }
+    std::vector<uint16_t> runs(size_t(N * 16 * W), 0);
+    for (int t = 0; t < 16; ++t) for (int64_t k = 0; k < N; ++k) {
+        const int64_t n = ahead[t][0] > 0 || (!ahead[t][0] && ahead[t][1] > 0) ? N - 1 - k : k, i = n / C + ahead[t][0], j = n % C + ahead[t][1];
+        for (int64_t w = 0; w < W; ++w) if (points[size_t((n * 8 + t % 8) * W + w)] == 3)
+            runs[size_t((n * 16 + t) * W + w)] = uint16_t(std::min<int64_t>(65535, 1 + (i >= 0 && i < R && j >= 0 && j < C ? int64_t(runs[size_t(((i * C + j) * 16 + t) * W + w)]) : 0)));
+    }
+    // What an end of the line at sample n costs, the line going on in direction t beyond it: the cut, and what it
+    // leaves on the wrong side (`as`: 0 the line's start, 1 its end).
+    const auto ending = [&](int64_t n, int t, int64_t w, int as) {
+        int64_t i = n / C + ahead[t][0], j = n % C + ahead[t][1], steps = 0;
+        if (i >= 0 && i < R && j >= 0 && j < C && points[size_t(((i * C + j) * 8 + t % 8) * W + w)]) {
+            steps = 1;
+            const int64_t i1 = i + ahead[t][0], j1 = j + ahead[t][1];
+            if (i1 >= 0 && i1 < R && j1 >= 0 && j1 < C) steps += runs[size_t(((i1 * C + j1) * 16 + t) * W + w)];
+        }
+        i = std::clamp<int64_t>(n / C + (steps + 1) * ahead[t][0], 0, R - 1); j = std::clamp<int64_t>(n % C + (steps + 1) * ahead[t][1], 0, C - 1);
+        const int32_t q = nearby[size_t(i * C + j)];
+        return cutting * double(steps) * std::hypot(double(ahead[t][0]), double(ahead[t][1])) * (std::abs(ahead[t][0]) < std::abs(ahead[t][1]) ? seamSideCut : 1.) + (as ? stops : starts)[size_t(q)];
+    };
+    // The search. A state: ((lattice row, lattice column), direction, width).
+    struct Point { double row, column, half; };
+    std::vector<Point> line;
+    {
+        const int64_t LR = (R - 1) / seamPace + 1, LC = (C - 1) / seamPace + 1, S = LR * LC * 16 * W;
+        std::vector<double> total(size_t(S), never);
+        std::vector<int32_t> came(size_t(S), -1);
+        std::priority_queue<std::pair<double, int32_t>, std::vector<std::pair<double, int32_t>>, std::greater<>> queue;
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t w = s % W, n = (s / W / 16 / LC) * seamPace * C + (s / W / 16 % LC) * seamPace; const int t = int(s / W % 16);
+            if (!(costs[size_t((n * 8 + t % 8) * W + w)] < never)) continue;
+            total[size_t(s)] = ending(n, (t + 8) % 16, w, 0); queue.push({total[size_t(s)], int32_t(s)});
+        }
+        double least = never; int32_t last = -1;
+        while (!queue.empty()) {
+            const auto [sum, s] = queue.top(); queue.pop();
+            if (sum > total[size_t(s)]) continue;
+            if (!(sum < least)) break;
+            const int64_t w = s % W, li = s / W / 16 / LC, lj = s / W / 16 % LC, n = li * seamPace * C + lj * seamPace; const int t = int(s / W % 16);
+            if (const double all = sum + ending(n, t, w, 1); all < least) { least = all; last = s; }
+            for (int turn = -1; turn <= 1; ++turn) {
+                const int to = (t + turn + 16) % 16;
+                const int64_t i = li + seamWays[to][0], j = lj + seamWays[to][1];
+                if (i < 0 || i >= LR || j < 0 || j >= LC) continue;
+                // The step's samples: 2 seamPace of them, half a direction apart.
+                double halves[3][2]; bool fits[3] = {true, true, true};
+                for (int widen = -1; widen <= 1; ++widen) {
+                    halves[widen + 1][0] = halves[widen + 1][1] = 0;
+                    const int64_t v = w + widen;
+                    if (v < 0 || v >= W) { fits[widen + 1] = false; continue; }
+                    for (int64_t m = 1; m <= 2 * seamPace; ++m) {
+                        const int64_t at = int64_t(std::floor(double(n / C) + .5 * double(m * seamWays[to][0]) + .5)) * C + int64_t(std::floor(double(n % C) + .5 * double(m * seamWays[to][1]) + .5));
+                        halves[widen + 1][m > seamPace] += double(costs[size_t((at * 8 + to % 8) * W + v)]) * .5 * length[to];
+                    }
+                }
+                for (int widen = -1; widen <= 1; ++widen) {
+                    if (!fits[widen + 1]) continue;
+                    const double step = sum + halves[1][0] + halves[widen + 1][1] + (turn ? seamTurn * usual : 0.) + (widen ? seamWiden * usual : 0.);
+                    const int64_t next = ((i * LC + j) * 16 + to) * W + w + widen;
+                    if (step < total[size_t(next)]) { total[size_t(next)] = step; came[size_t(next)] = s; queue.push({step, int32_t(next)}); }
+                }
+            }
+        }
+        if (last < 0) fail("no seam line fits the samples the two surfaces share", R / 2);
+        for (int32_t s = last; s >= 0; s = came[size_t(s)]) line.push_back({double(s / W / 16 / LC * seamPace), double(s / W / 16 % LC * seamPace), double(seamHalves[s % W])});
+        std::reverse(line.begin(), line.end());
+        // A start or an end alone has its direction from the state: keep a second point one step back so that the
+        // line has a direction there.
+        if (line.size() == 1) { const int t = int(last / W % 16); line.insert(line.begin(), {line[0].row - double(seamPace * seamWays[t][0]), line[0].column - double(seamPace * seamWays[t][1]), line[0].half}); }
+        out.cost[0] = least;
+    }
+    // The descent on the points between the ends and on their half widths (the ends keep their place and their half
+    // width: the cuts beyond them are as the search priced them).
+    const int64_t P = int64_t(line.size());
+    const auto piece = [&](const Point& a, const Point& b) {
+        const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
+        if (!(far > 1e-9)) return 0.;
+        const int64_t steps = std::max<int64_t>(1, int64_t(std::ceil(far)));
+        double sum = 0;
+        for (int64_t m = 0; m < steps; ++m) { const double at = (double(m) + .5) / double(steps); sum += ground.band(a.row + at * dr, a.column + at * dc, -dc / far, dr / far, a.half + at * (b.half - a.half)) * far / double(steps); }
+        return sum + seamWiden * usual * 6.25 * std::pow((b.half - a.half) / (.5 * (a.half + b.half)), 2);
+    };
+    const auto bend = [&](const std::vector<Point>& of, int64_t k) {
+        if (k < 1 || k + 1 >= P) return 0.;
+        const double r = of[size_t(k - 1)].row - 2 * of[size_t(k)].row + of[size_t(k + 1)].row, c = of[size_t(k - 1)].column - 2 * of[size_t(k)].column + of[size_t(k + 1)].column;
+        const double before = std::hypot(of[size_t(k)].row - of[size_t(k - 1)].row, of[size_t(k)].column - of[size_t(k - 1)].column), after = std::hypot(of[size_t(k + 1)].row - of[size_t(k)].row, of[size_t(k + 1)].column - of[size_t(k)].column);
+        return usual * seamTurn / 16 * (r * r + c * c) + usual * (after - before) * (after - before);
+    };
+    const auto near = [&](const std::vector<Point>& of, int64_t k) {
+        double sum = 0;
+        for (int64_t m = std::max<int64_t>(0, k - 1); m <= std::min(P - 1, k + 1); ++m) sum += bend(of, m);
+        if (k > 0) sum += piece(of[size_t(k - 1)], of[size_t(k)]);
+        if (k + 1 < P) sum += piece(of[size_t(k)], of[size_t(k + 1)]);
+        return sum;
+    };
+    const auto whole = [&](const std::vector<Point>& of) {
+        double sum = 0;
+        for (int64_t k = 0; k < P; ++k) sum += bend(of, k) + (k + 1 < P ? piece(of[size_t(k)], of[size_t(k + 1)]) : 0.);
+        return sum;
+    };
+    {
+        std::vector<Point> at = line, best = line;
+        std::vector<double> slope(size_t(3 * P)), mean(size_t(3 * P), 0.), spread(size_t(3 * P), 0.);
+        const double started = whole(line);
+        double least = started;
+        for (int step = 1; step <= 120; ++step) {
+            for (int64_t k = 0; k < P; ++k) for (int x = 0; x < 3; ++x) {
+                slope[size_t(3 * k + x)] = 0;
+                if (k == 0 || k == P - 1) continue;
+                Point& p = at[size_t(k)];
+                double& value = x == 0 ? p.row : x == 1 ? p.column : p.half;
+                const double kept = value;
+                value = kept + 1; const double up = near(at, k);
+                value = kept - 1; const double down = near(at, k);
+                value = kept;
+                slope[size_t(3 * k + x)] = .5 * (up - down);
+            }
+            for (int64_t k = 0; k < P; ++k) for (int x = 0; x < 3; ++x) {
+                const size_t u = size_t(3 * k + x);
+                mean[u] = .9 * mean[u] + .1 * slope[u]; spread[u] = .999 * spread[u] + .001 * slope[u] * slope[u];
+                const double move = .25 * (mean[u] / (1 - std::pow(.9, step))) / (std::sqrt(spread[u] / (1 - std::pow(.999, step))) + 1e-12 * usual);
+                Point& p = at[size_t(k)];
+                if (x == 0) p.row -= move; else if (x == 1) p.column -= move; else p.half = std::clamp(p.half - 4 * move, 1., double(seamWidest));
+            }
+            if (step % 10 == 0) if (const double now = whole(at); now < least) { least = now; best = at; }
+        }
+        line = best;
+        out.cost[1] = out.cost[0] - started + least;
+    }
+    // The line as points half a sample apart, with the half width the place has room for; then every sample's side
+    // (by the nearest point of the line gone on straight beyond its ends) and, in the band, its distance.
+    struct Dense { double row, column, tr, tc, half; };
+    std::vector<Dense> dense;
+    for (int64_t k = 0; k + 1 < P; ++k) {
+        const Point& a = line[size_t(k)]; const Point& b = line[size_t(k + 1)];
+        const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
+        if (!(far > 1e-9)) continue;
+        const int64_t steps = std::max<int64_t>(1, int64_t(std::ceil(2 * far)));
+        for (int64_t m = 0; m < steps + (k + 2 == P); ++m) {
+            const double at = double(m) / double(steps);
+            Dense d{a.row + at * dr, a.column + at * dc, dr / far, dc / far, 0};
+            ground.band(d.row, d.column, -d.tc, d.tr, a.half + at * (b.half - a.half), &d.half);
+            dense.push_back(d);
+        }
+    }
+    if (dense.size() < 2) fail("the seam line has no length", int64_t(line[0].row));
+    out.line.clear();
+    for (const Point& p : line) out.line.insert(out.line.end(), {p.row, p.column, p.half});
+    std::vector<uint8_t> second(size_t(N), 0);
+    {
+        // The line's pieces and, beyond its ends, straight on to past the samples.
+        std::vector<Dense> ends{dense.front(), dense.back()};
+        for (int64_t n = 0; n < N; ++n) {
+            const double row = double(n / C), column = double(n % C);
+            double least = never, side = 0;
+            const auto piece = [&](double r0, double c0, double r1, double c1) {
+                const double dr = r1 - r0, dc = c1 - c0, along = std::clamp(((row - r0) * dr + (column - c0) * dc) / (dr * dr + dc * dc), 0., 1.);
+                const double away = std::hypot(row - r0 - along * dr, column - c0 - along * dc);
+                if (away < least) { least = away; side = dr * (column - c0) - dc * (row - r0); }
+            };
+            for (int64_t k = 0; k + 1 < P; ++k) piece(line[size_t(k)].row, line[size_t(k)].column, line[size_t(k + 1)].row, line[size_t(k + 1)].column);
+            const double far = double(R + C);
+            piece(ends[0].row - far * ends[0].tr, ends[0].column - far * ends[0].tc, ends[0].row, ends[0].column);
+            piece(ends[1].row, ends[1].column, ends[1].row + far * ends[1].tr, ends[1].column + far * ends[1].tc);
+            second[size_t(n)] = side >= 0;
+        }
+    }
+    const auto step = [](double t) { t = std::clamp(t, 0., 1.); return t * t * (3 - 2 * t); };
+    std::vector<float> away(size_t(N), std::numeric_limits<float>::infinity()), half(size_t(N), 0.f);
+    for (size_t k = 0; k < dense.size(); ++k) {
+        const Dense& d = dense[k];
+        if (!(d.half >= 1)) continue;
+        const int64_t reach = int64_t(d.half) + 2;
+        for (int64_t i = std::max<int64_t>(0, int64_t(d.row) - reach); i <= std::min(R - 1, int64_t(d.row) + reach + 1); ++i)
+            for (int64_t j = std::max<int64_t>(0, int64_t(d.column) - reach); j <= std::min(C - 1, int64_t(d.column) + reach + 1); ++j) {
+                const double far = std::hypot(double(i) - d.row, double(j) - d.column);
+                // The band ends at the line's ends, straight across.
+                if ((double(i) - dense.front().row) * dense.front().tr + (double(j) - dense.front().column) * dense.front().tc < -.25 ||
+                    (double(i) - dense.back().row) * dense.back().tr + (double(j) - dense.back().column) * dense.back().tc > .25) continue;
+                if (far < d.half && far < double(away[size_t(i * C + j)])) { away[size_t(i * C + j)] = float(far); half[size_t(i * C + j)] = float(d.half); }
+            }
+    }
+    out.share.assign(size_t(N), 0.); out.cut.assign(size_t(N), 0);
+    for (int64_t n = 0; n < N; ++n)
+        out.share[size_t(n)] = half[size_t(n)] > 0 ? step(.5 * ((second[size_t(n)] ? 1. : -1.) * double(away[size_t(n)]) / double(half[size_t(n)]) + 1)) : second[size_t(n)] ? 1. : 0.;
+    // The cuts beyond the two ends: as wide as the band there with the margin, one sample on at least where
+    // anything is, and on while both surfaces have points across.
+    for (int end = 0; end < 2; ++end) {
+        const Dense& d = end ? dense.back() : dense.front();
+        const double way = end ? 1 : -1, wide = d.half + double(seamMargin);
+        for (int64_t k = 1; k < R + C; ++k) {
+            std::vector<int64_t> across;
+            bool first = false, here = false, other = false;
+            for (double on = double(k); on < double(k) + .75; on += .5) for (double x = -wide; x <= wide; x += .5) {
+                const int64_t i = int64_t(std::floor(d.row + way * on * d.tr - x * d.tc + .5)), j = int64_t(std::floor(d.column + way * on * d.tc + x * d.tr + .5));
+                if (i < 0 || i >= R || j < 0 || j >= C) continue;
+                here = true;
+                const int what = ground.at(i, j);
+                if (!what) continue;
+                across.push_back(i * C + j); first = first || what != 3; other = other || what != 2;
+            }
+            if (!here || (k > 1 && !(first && other))) break;
+            for (const int64_t n : across) if (!(half[size_t(n)] > 0)) out.cut[size_t(n)] = 1;
+        }
+    }
+    // Of two neighbours of which one is the first surface's and the other the second's, or one is blended and the
+    // other only one surface's: the one only one surface has, else the second's.
+    const auto owner = [&](int64_t n) {   // 0 none, 1 the first's, 2 the second's, 3 blended
+        const double e = apart[size_t(n)];
+        if (out.cut[size_t(n)] || e == -3 || e == -4) return 0;
+        if (e == -1) return 1;
+        if (e == -2) return 2;
+        return out.share[size_t(n)] <= 0 ? 1 : out.share[size_t(n)] >= 1 ? 2 : 3;
+    };
+    for (int64_t n = 0; n < N; ++n) for (int k = 4; k < 8; ++k) {
+        const int64_t i = n / C + around[k][0], j = n % C + around[k][1], m = i * C + j;
+        if (i < 0 || i >= R || j < 0 || j >= C) continue;
+        const int a = owner(n), b = owner(m);
+        if (!a || !b || a == b || (a == 3 && apart[size_t(m)] >= 0) || (b == 3 && apart[size_t(n)] >= 0)) continue;
+        out.cut[size_t(!(apart[size_t(n)] >= 0) ? n : !(apart[size_t(m)] >= 0) ? m : a == 2 ? n : m)] = 1;
+    }
+    std::vector<int64_t> cut;
+    for (int64_t n = 0; n < N; ++n) if (out.cut[size_t(n)]) cut.push_back(n);
+    if (const std::vector<int64_t> within = seamTightInside(grid, out, cut); !within.empty())
+        throw std::runtime_error("the seam line cuts " + std::to_string(within.size()) + " samples away from the surfaces' ends (a hole); the first at sample row " + std::to_string(within[0] / C) + ", column " + std::to_string(within[0] % C) +
+                                 " (. neither surface, # cut, a first alone, b second alone, x an end of each, 0 the first's, 1 the second's, ~ blended):" + seamDrawn(grid, out, within[0] / C - 8, within[0] / C + 8));
+    for (const int64_t n : cut) apart[size_t(n)] = -3;
 }
 
 }

@@ -245,7 +245,7 @@ void surfaceThroughItself()
 // near the patch, and the grid's edges keep their lengths.
 void surfacesStitched(int device)
 {
-    const int64_t rows = 257, columns = 400, firstColumn = 240;
+    const int64_t rows = 257, columns = 400, firstColumn = 160;
     const double step = 4, radius = 2000;
     const auto bump = [&](double u, double v) { const double d = std::hypot(u - 310 * step, v - 128 * step) / (20 * step); return d < 1 ? 3 * (1 - d * d) * (1 - d * d) : 0.; };
     const auto grid = [&](bool second) {
@@ -271,6 +271,7 @@ void surfacesStitched(int device)
     require(std::llabs(seam.shift[0] - 9) <= 2 && std::llabs(seam.shift[1]) <= 3, "the stitched shift is not the grids'");
     require(seam.matched > .9 && seam.apart[0] < .05 && seam.apart[2] > 2.5 && seam.apart[2] < 3.2, "the surfaces are not as far apart as made");
     require(!report.stages.empty() && report.stages.back().surface && report.stages.back().off[1] < .01 && report.stages.back().apart[1] < .5, "the flattening did not bring the sheet's lengths to a step");
+    require(report.maps.size() == 2 && report.maps[1].corners[0] > 0 && report.maps[1].corners[1] > 0 && report.maps[1].off[0] + report.maps[1].off[1] == 0, "the second surface's map is off");
     // The second grid's columns are 1.01 steps apart and sheared: flattened, all points are a step apart along the rows
     // and the columns, and on the cylinder (or the second's bump).
     int64_t placed = 0, edges = 0, off = 0;

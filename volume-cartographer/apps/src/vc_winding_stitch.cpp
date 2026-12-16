@@ -157,6 +157,13 @@ int run(const Json& cfg)
         stages.push_back({{"node_spacing_voxels", double(stage.spacing) * step}, {"nodes", stage.nodes}, {"against", stage.surface ? "sheet" : "section grids"}, {"steps", stage.steps},
                           {"lengths_off_rms_first_last", stage.off}, {"sections_apart_in_bands_rms_points_first_last", stage.apart}, {"seconds", stage.seconds}});
     report["section_metric"] = metric; report["flatten_stages"] = stages;
+    Json maps = Json::array();
+    for (std::size_t k = 1; k < stitched.maps.size(); ++k) {
+        const auto& m = stitched.maps[k];
+        maps.push_back({{"section", sections[k].number}, {"seam_part_corners_off_turned", {m.corners[0], m.off[0], m.turned[0]}}, {"fitted_part_corners_off_turned", {m.corners[1], m.off[1], m.turned[1]}},
+                        {"off_at_output_rows", m.rows}, {"off_at_output_columns", m.columns}});
+    }
+    report["section_maps_checked"] = maps;
     const double placed = double(std::count(flat.valid.begin(), flat.valid.end(), 1)), unjoined = stitched.stages.empty() ? 0. : double(stitched.stages.back().unjoined);
     report["flattened"] = {{"edges_p1_median_p99_max", edgeStats(flat)}, {"placed", placed / double(flat.valid.size())}, {"rows", flat.rows}, {"columns", flat.columns},
                            {"left_out_between_sections_that_do_not_overlap", unjoined / std::max(1., placed + unjoined)}};
