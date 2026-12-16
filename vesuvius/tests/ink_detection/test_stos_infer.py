@@ -333,3 +333,18 @@ def test_surface_band_npz_cli_and_offset_sign(tmp_path: Path, monkeypatch) -> No
     with np.load(legacy) as result:
         assert result.files == ["prob_HW"]
         np.testing.assert_array_equal(result["prob_HW"], xyz[..., 2] * 2, strict=True)
+
+
+def test_surface_band_single_row_keeps_zero_offset(tmp_path: Path) -> None:
+    from vc_reader import tifxyz
+
+    model = stos(stos_config(widths=(4,) * 6, blocks=(1,) * 6, stem="strided", field_width=8, field_stride=4, view_side=64)).eval()
+    vol = _ArrayVolume(np.random.default_rng(3).integers(1, 240, size=(64, 64, 64), dtype=np.uint8))
+    kwargs = dict(scale=1.0, batch_size=2, step=32, device=torch.device("cpu"), use_autocast=False)
+    line = np.array([[[10 + 3 * c, 20, 30] for c in range(4)]], np.float32)
+    for i, xyz in enumerate((line, line.swapaxes(0, 1))):
+        tifxyz.write(str(tmp_path / str(i)), tifxyz.Surface(xyz, scale=(1.0, 1.0)), mask=False)
+        center = infer_surface(model, vol, tmp_path / str(i), **kwargs)
+        actual = infer_surface(model, vol, tmp_path / str(i), offsets=(0, 1), **kwargs)
+        np.testing.assert_array_equal(actual[0], center)
+        assert np.isfinite(center).all() and np.isnan(actual[1]).all()

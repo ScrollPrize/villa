@@ -368,6 +368,8 @@ def infer_surface_band(
 def _surface_tangent(xyz, axis):
     """Use the centered difference, or the one remaining edge along this axis."""
     p = xyz.swapaxes(0, axis)
+    if len(p) < 2:
+        return np.full_like(xyz, np.nan)
     edge = np.diff(p, axis=0)
     tangent = np.empty_like(p)
     tangent[0], tangent[-1] = edge[0], edge[-1]
@@ -401,8 +403,6 @@ def infer_surface(
     # every original point, even when its neighboring tangents are missing.
     normals = None
     if offsets is not None and any(offsets):
-        if min(points_HW.shape) < 2:
-            raise ValueError("Expected at least two rows and two columns for surface normals")
         xyz_HW3[~points_HW] = np.nan
         normals = np.cross(_surface_tangent(xyz_HW3, 1), _surface_tangent(xyz_HW3, 0))
         with np.errstate(invalid="ignore", divide="ignore"):
