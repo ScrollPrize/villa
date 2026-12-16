@@ -55,6 +55,34 @@ def test_half_thicknesses_are_distances_to_the_half_winding_points():
     assert (half[keep, 1] > half[keep, 0]).all()
 
 
+class Twist:
+    """Rotates each radius r about the z axis by K * r: a shear that keeps every winding a circle of its spiral
+    radius but moves the half-winding points of a vertex sideways, off its normal (which stays radial)."""
+    K = 0.02
+
+    def inv(self, points):
+        yx = points[:, 1:].double()
+        a = self.K * torch.linalg.norm(yx, dim=-1, keepdim=True)
+        c, s = torch.cos(a), torch.sin(a)
+        y, x = yx[:, :1], yx[:, 1:]
+        return torch.cat([points[:, :1].double(), y * c - x * s, y * s + x * c], dim=-1).to(points.dtype)
+
+
+def test_half_thicknesses_are_reaches_along_the_normal_under_shear():
+    yxs = torch.cat(get_spiral_yxs(8, torch.tensor(DR), STEP, group_by_winding=True, device='cpu')[3:]).double()
+    spiral = torch.cat([torch.full((yxs.shape[0], 1), 7.0, dtype=torch.float64), yxs], dim=-1)
+    half = half_thickness.half_thicknesses(Twist(), spiral, Twist().inv(spiral), torch.tensor(DR)).double()
+    r = torch.linalg.norm(yxs, dim=-1)
+    turn = torch.cos(torch.tensor(Twist.K * DR / 2, dtype=torch.float64))
+    # the half point at radius r -/+ dr/2 is turned by K dr/2 against the vertex: its radial reach is r' cos(K dr/2)
+    assert torch.allclose(half[:, 0], r - (r - DR / 2) * turn, rtol=1e-4, atol=1e-3)
+    assert torch.allclose(half[:, 1], (r + DR / 2) * turn - r, rtol=1e-4, atol=1e-3)
+    # the straight distances to the half points are longer: the sideways move is not reach
+    straight = torch.linalg.norm(Twist().inv(half_thickness.half_winding_points(spiral, torch.tensor(DR))[1])
+                                 - Twist().inv(spiral), dim=-1)
+    assert (straight > half[:, 1] * 1.05).all()
+
+
 def test_save_mesh_writes_the_channels_in_written_voxels(tmp_path):
     cfg = {'shell_outer_winding_idx': None, 'output_step_size': STEP, 'model_flow_bounds_z_margin': 0,
            'fit_volume_level': 1}

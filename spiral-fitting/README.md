@@ -265,10 +265,14 @@ Each per-winding mesh (`wNNN`, `wNNN_spliced`) also gets two float32 channels
 beside x/y/z, unless `output_half_thickness` is off: `half_in.tif` and
 `half_out.tif`, the vertex's half thickness towards the umbilicus and away
 from it. For a vertex placed at spiral point (sz, theta) of winding w, they
-are the scroll-space distances from the vertex (its spliced position in the
-`_spliced` meshes) to the fitted mid-surfaces between this winding and
-windings w - 1 and w + 1, that is to the inverse transform of the spiral
-points with the same sz and theta at radius - / + dr/2 (`half_thickness.py`).
+are the reaches along the surface normal from the vertex (its spliced
+position in the `_spliced` meshes) to the fitted mid-surfaces between this
+winding and windings w - 1 and w + 1: the normal components of the offsets
+to the inverse transform of the spiral points with the same sz and theta at
+radius - / + dr/2 (`half_thickness.py`; the normal from the transform's
+tangents along z and the winding). Where the fit shears, those points lie off
+the normal and their straight distance would overstate how far a slab along
+the normal may go.
 They are in the voxels x/y/z are written in (full-resolution scan voxels),
 about half the local winding spacing, and correct where the spacing to the
 two neighbours differs; a sheet's 3D ink lies within `half_in` inward and
