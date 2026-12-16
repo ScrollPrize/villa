@@ -414,6 +414,9 @@ NormalSweepResult sampleFiberNormalSweep(
     struct SweepStats {
         size_t samples=0,flips=0,endpointFlips=0,invalid=0,invalidEndpoints=0,invalidFibers=0;
         double sampleSeconds=0.;
+        // Twist: the oriented normal's rotation about the fiber axis between consecutive valid regular samples,
+        // after transporting the earlier normal along the axis' own turn (bending is not twist); degrees.
+        double twistAbs=0.,twistNetAbs=0.,twistLength=0.;
         std::vector<std::pair<size_t,std::string>> invalidReasons;
     };
     const auto sweepStarted=Clock::now();
@@ -527,6 +530,15 @@ NormalSweepResult sampleFiberNormalSweep(
         const size_t end=std::min(begin+fiberBatch,lines.size());
         for(size_t f=begin;f<end;++f) {
             FiberNormalOrientationSweep sweep;size_t good=0;
+            double fiberNet=0.;bool havePrevious=false;cv::Vec3d previousNormal,previousTangent;size_t previousIndex=0;
+            const auto tangentAt=[&](size_t j){
+                size_t lo=j,hi=j;
+                while(lo>offsets[f]&&!(cv::norm(ordered[lo].point-ordered[j].point)>0))--lo;
+                while(hi+1<offsets[f+1]&&!(cv::norm(ordered[hi].point-ordered[j].point)>0))++hi;
+                if(lo>offsets[f])--lo;if(hi+1<offsets[f+1])++hi;
+                const cv::Vec3d d=ordered[hi].point-ordered[lo].point;const double l=cv::norm(d);
+                return l>0?cv::Vec3d(d/l):cv::Vec3d(0,0,0);
+            };
             const auto firstSample=curveSamples;
             for(size_t j=offsets[f];j<offsets[f+1];++j) {
                 auto n=sampledNormals[j];const bool ok=sampledValid[j];
@@ -534,6 +546,25 @@ NormalSweepResult sampleFiberNormalSweep(
                     throw std::runtime_error("Non-unit valid normal");
                 const bool flipped=sweep.orient(n,ok);
                 stats.flips+=flipped;stats.invalid+=!ok;good+=ok;
+                if(ordered[j].slot==regular){
+                    if(ok){
+                        const cv::Vec3d t=tangentAt(j);
+                        if(havePrevious&&cv::norm(t)>0&&cv::norm(previousTangent)>0){
+                            // the minimal rotation taking the previous tangent to this one, applied to the previous normal
+                            const cv::Vec3d axis=previousTangent.cross(t);const double sine=cv::norm(axis),cosine=previousTangent.dot(t);
+                            cv::Vec3d m=previousNormal;
+                            if(sine>1e-12){const cv::Vec3d k=axis/sine;
+                                m=previousNormal*cosine+k.cross(previousNormal)*sine+k*(k.dot(previousNormal))*(1.-cosine);}
+                            m-=t*t.dot(m);const cv::Vec3d nn=n-t*t.dot(n);
+                            if(cv::norm(m)>0&&cv::norm(nn)>0){
+                                const double angle=std::atan2(t.dot(m.cross(nn)),m.dot(nn))*180./CV_PI;
+                                stats.twistAbs+=std::abs(angle);fiberNet+=angle;
+                                stats.twistLength+=ordered[j].arc-ordered[previousIndex].arc;
+                            }
+                        }
+                        havePrevious=true;previousNormal=n;previousTangent=t;previousIndex=j;
+                    } else havePrevious=false;
+                }
                 if(priorUmbilicus && ok && ordered[j].weight>0.) {
                     const cv::Vec3f p(ordered[j].point);
                     const cv::Vec3d radial(-priorUmbilicus->vector_to_umbilicus(p));
@@ -558,6 +589,7 @@ NormalSweepResult sampleFiberNormalSweep(
                     ++curveSamples;
                 }
             }
+            stats.twistNetAbs+=std::abs(fiberNet);
             if(exportNormalCurves)curveIndex.push_back({sourceIds[f],firstSample,curveSamples-firstSample});
             stats.invalidFibers+=good==0;
         }
@@ -575,7 +607,9 @@ NormalSweepResult sampleFiberNormalSweep(
     if(sweepFailure)std::rethrow_exception(sweepFailure);
     size_t samplesTotal=0,flips=0,endpointFlips=0,invalid=0,invalidEndpoints=0,invalidFibers=0;
     double sampleSeconds=std::accumulate(readSeconds.begin(),readSeconds.end(),0.);
+    double twistAbs=0.,twistNetAbs=0.,twistLength=0.;
     for(const auto& s:sweepStats){samplesTotal+=s.samples;flips+=s.flips;endpointFlips+=s.endpointFlips;
+        twistAbs+=s.twistAbs;twistNetAbs+=s.twistNetAbs;twistLength+=s.twistLength;
         invalid+=s.invalid;invalidEndpoints+=s.invalidEndpoints;invalidFibers+=s.invalidFibers;sampleSeconds+=s.sampleSeconds;}
 
     const double sweepSeconds=std::chrono::duration<double>(Clock::now()-sweepStarted).count();
@@ -591,6 +625,8 @@ NormalSweepResult sampleFiberNormalSweep(
     result.validArcWeight=std::move(priorWeight);
     result.statistics={{"fibers",lines.size()},{"constraints",events},{"samples",samplesTotal},
         {"regular_samples",samplesTotal-attachmentSamples},{"attachment_samples",attachmentSamples},
+        {"twist_abs_degrees_per_100_voxels",twistLength>0?100.*twistAbs/twistLength:0.},
+        {"twist_net_degrees_per_100_voxels",twistLength>0?100.*twistNetAbs/twistLength:0.},{"twist_length_voxels",twistLength},
         {"flipped_samples",flips},{"flipped_endpoints",endpointFlips},{"invalid_samples",invalid},
         {"invalid_endpoints",invalidEndpoints},{"fibers_without_valid_normals",invalidFibers},
         {"sample_spacing_base",sampleSpacing},{"sampling_seconds",sampleSeconds},

@@ -261,6 +261,40 @@ void bindFiberWinding(nb::module_& module){
              "a"_a,"b"_a,"arc_a"_a,"arc_b"_a,"directions"_a=nb::none(),"workers"_a=32)
         .def("fixed_target_columns",&windingTargets<double>,"owners"_a,"labels"_a.noconvert(),
              "a"_a,"b"_a,"arc_a"_a,"arc_b"_a,"directions"_a=nb::none(),"workers"_a=32)
+        .def("crossing_sides",[](const PyPackedWindingGeometry& self,WindingI64 a,WindingI64 b,WindingI64 family,
+            WindingI64 signs,WindingArc arcA,WindingArc arcB,WindingArc distance,WindingXYZ connector,WindingXYZ normalA,
+            WindingXYZ normalB,double offset,size_t workers){
+            const size_t n=a.shape(0);
+            if(b.shape(0)!=n||arcA.shape(0)!=n||arcB.shape(0)!=n||distance.shape(0)!=n||connector.shape(0)!=n||
+               normalA.shape(0)!=n||normalB.shape(0)!=n||connector.shape(1)!=3||normalA.shape(1)!=3||normalB.shape(1)!=3)
+                throw std::invalid_argument("crossing_sides columns differ in length");
+            std::vector<int64_t> transport(n),plus(n),minus(n);std::vector<int8_t> orderA(n),orderB(n);std::vector<uint8_t> decidable(n);
+            {nb::gil_scoped_release release;
+                vc::objects::parallelFor((n+65535)/65536,std::max<size_t>(1,workers),[&](size_t task){
+                    for(size_t k=task*65536;k<std::min(n,(task+1)*65536);++k){
+                        const auto arc=[](const WindingArc& v,size_t i){return v.data()[i*size_t(v.stride(0))];};
+                        const auto xyz=[](const WindingXYZ& v,size_t i){return vc::geometry::Point{v.data()[3*i],v.data()[3*i+1],v.data()[3*i+2]};};
+                        vc::geometry::WindingEvent e;e.a=a.data()[k];e.b=b.data()[k];
+                        e.familyA=family.data()[e.a];e.familyB=family.data()[e.b];e.signA=signs.data()[e.a];e.signB=signs.data()[e.b];
+                        e.arcA=arc(arcA,k);e.arcB=arc(arcB,k);e.distance=arc(distance,k);
+                        e.connector=xyz(connector,k);e.normalA=xyz(normalA,k);e.normalB=xyz(normalB,k);
+                        e.perpendicularOffset=offset;
+                        const auto r=vc::geometry::windingCrossingSides(self.geometry,e);
+                        transport[k]=r.transport;plus[k]=r.plus;minus[k]=r.minus;orderA[k]=r.orderA;orderB[k]=r.orderB;decidable[k]=r.decidable;
+                    }
+                });}
+            nb::dict out;
+            const auto column=[](auto&& values){using T=typename std::decay_t<decltype(values)>::value_type;
+                auto* raw=new std::vector<T>(std::move(values));
+                nb::capsule owner(raw,[](void* q)noexcept{delete static_cast<std::vector<T>*>(q);});
+                return nb::ndarray<T,nb::numpy,nb::ndim<1>>(raw->data(),{raw->size()},owner);};
+            out["transport"]=column(std::move(transport));out["plus"]=column(std::move(plus));out["minus"]=column(std::move(minus));
+            out["order_a"]=column(std::move(orderA));out["order_b"]=column(std::move(orderB));out["decidable"]=column(std::move(decidable));
+            return out;
+        },"a"_a,"b"_a,"family"_a,"signs"_a,"arc_a"_a,"arc_b"_a,"distance"_a,"connector"_a,"normal_a"_a,"normal_b"_a,
+          "perpendicular_offset"_a=.5,"workers"_a=32,
+          "Per raw perpendicular crossing (a, b: catalog indices) each side's own order, the integer steps for either "
+          "order and the seam transport (FiberWindingGraph.hpp windingCrossingSides).")
         .def("prepare_winding_graph",[](const PyPackedWindingGeometry& self,WindingIndexView a,WindingIndexView b,
             WindingI64 graphToCatalog,WindingI64 family,WindingI64 signs,WindingArc arcA,WindingArc arcB,
             WindingArc distance,WindingFlag parallel,WindingXYZ normalA,WindingXYZ normalB,WindingXYZ connector,

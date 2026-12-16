@@ -320,6 +320,39 @@ struct WindingEventConstraints {
 };
 // `event` states the crossing as measured: its `distance` is unscaled, and
 // its weight, enclosure flag and perpendicular offset are set here.
+// One raw perpendicular crossing judged from each side alone (the crossing eval): each fiber's signed normal
+// states on its own which side the other fiber lies on (fiberSignedOrder's rule with one normal: +1 a inside,
+// -1 b inside, 0 too oblique to the connector); the integer steps the measured separation gives for either
+// order (`plus`: a inside, `minus`: b inside) and the seam transport, so a solve's w_b - w_a compares with
+// transport + plus or transport + minus. `decidable`: a finite separation whose two steps differ.
+struct WindingCrossingSides {
+    int64_t transport=0,plus=0,minus=0;
+    int8_t orderA=0,orderB=0;
+    bool decidable=false;
+};
+inline WindingCrossingSides windingCrossingSides(const PackedFiberGeometry& geometry,const WindingEvent& event,
+    double cosineMinimum=.1)
+{
+    using namespace winding_graph_detail;
+    WindingCrossingSides out;
+    const auto& c=event.connector;
+    const double length=std::sqrt((c[0]*c[0]+c[1]*c[1])+c[2]*c[2]);
+    if(!(length>0))return out;
+    const auto side=[&](const Point& n,int64_t sign){
+        const double v=-((c[0]*n[0]+c[1]*n[1])+c[2]*n[2])*double(sign)/length;
+        return int8_t(v>=cosineMinimum?1:v<=-cosineMinimum?-1:0);
+    };
+    out.orderA=side(event.normalA,event.signA);out.orderB=side(event.normalB,event.signB);
+    if(!std::isfinite(event.distance))return out;
+    const int delta=int(event.familyB-event.familyA);
+    out.plus=integerTarget(event.distance,1,delta,false,event.perpendicularOffset);
+    out.minus=integerTarget(event.distance,-1,delta,false,event.perpendicularOffset);
+    out.decidable=out.plus!=out.minus;
+    const auto start=geometry.sample(event.a,event.arcA),finish=geometry.sample(event.b,event.arcB);
+    out.transport=(int64_t(geometry.seam().transport(start.point,finish.point))-finish.turn)+start.turn;
+    return out;
+}
+
 inline WindingEventConstraints windingEventConstraints(const PackedFiberGeometry& geometry,WindingEvent event,
     const WindingConstraintOptions& options)
 {
