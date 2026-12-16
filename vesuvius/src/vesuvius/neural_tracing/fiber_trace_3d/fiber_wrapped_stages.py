@@ -173,7 +173,7 @@ def solve_stage(config, stage, *, data=None, stats=None, return_solution=False):
             if config.get('write_result_store',True):
                 write_results(root/f'solution_{name}.vcobj',[config['database']],stage,'wrapped_irls',{'fibers':rows},
                               settings=dict(options,broken_penalty=float(penalty),prior_weight=weak,cost_mode=mode,
-                                            winding_distance_weight=mode,fixed_signs=config.get('fixed_signs'),fixed_sign_count=fixed_count,
+                                            winding_distance_weight=config.get('winding_distance_weight','inverse_square') if stage=='normal_sign' else None,fixed_signs=config.get('fixed_signs'),fixed_sign_count=fixed_count,
                                             normal_dot_weight_power=float(config.get('normal_dot_weight_power',2.))))
     summary=dict(config=config,input=stats,runs=runs,gpu=torch.cuda.get_device_name(),
         backend='wrapped_irls',peak_allocated_bytes=max(r['peak_allocated_bytes'] for r in runs),

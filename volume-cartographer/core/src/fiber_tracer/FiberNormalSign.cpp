@@ -350,13 +350,15 @@ Problem build(const std::vector<double>& agreement, const std::vector<FiberSignE
             throw std::invalid_argument("event fiber index out of range");
         if (!std::isfinite(event.dot) || std::abs(event.dot) > 1.000001)
             throw std::invalid_argument("event dot product outside [-1, 1]");
+        if (!(event.scale >= 0.0) || !std::isfinite(event.scale))
+            throw std::invalid_argument("event weight scale must be finite and >= 0");
         const double dot = std::clamp(event.dot, -1.0, 1.0);
         problem.ea[e] = event.a;
         problem.eb[e] = event.b;
         problem.dot[e] = dot;
         problem.distance[e] = event.windingDistance;
         problem.target[e] = dot < 0.0 ? 1.0 : 0.0;
-        problem.rawWeight[e] = fiberSignEventWeight(dot, event.windingDistance, options);
+        problem.rawWeight[e] = fiberSignEventWeight(dot, event.windingDistance, options) * event.scale;
         total += problem.rawWeight[e];
         if (event.a == event.b) ++result.selfEvents;
         if (std::isfinite(event.windingDistance)) ++result.eventsWithWindingDistance;
