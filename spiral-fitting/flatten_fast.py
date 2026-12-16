@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-"""flatten_fast.py CONCAT OUT_FLAT: flatten_coarse.py's method without its dead weight, plus options.
+"""flatten_fast.py MESHES_DIR | CONCAT [OUT_FLAT]: flatten the full-scroll concat of a spiral export.
 
-Same solver (lasagna/fit.py forward flattener, run in-process) on a decimated copy of the concat, same bilinear
-upsampling of the map to every source vertex (flatten_coarse.upsample_map), same output lattice. Differences:
+Given a meshes directory (the per-winding _spliced tifxyz of an export) it first builds render_ink's full
+concat (concat/wLLL-HHH) if missing; given a concat tifxyz it uses that. OUT_FLAT defaults to CONCAT_flat.
 
-  * lasagna runs without --out-dir, so it never computes its per-stage snapshot states or model_final.pt
-    (each is a full CPU cKDTree inversion of the map plus a 34 GB torch.save: ~50 min each, 4 per run on the
-    full scroll, and none is used: flatten_coarse re-inverts on the full-resolution concat anyway). The solved
-    map is taken from the model in memory (map.pt, ~8 B per solver vertex, is kept next to the output).
-  * the final inversion is raster_invert.rasterize (GPU scanline, minutes) instead of lasagna's CPU cKDTree
-    inversion (3 h on the full scroll).
-  * --levels F1,F2,..: coarse-to-fine; each level is solved on every F-th row/col with the previous level's map
-    (bilinearly upsampled) as initial map; --steps-scale per level scales the stage step counts.
-  * --init grid (lasagna's: grid index x measured mean edge, one scale for rows and columns) | aniso (separate
-    median row and column steps): initial map of the first level.
+The flatten map (source vertex -> output UV) is solved with the lasagna forward flattener (lasagna/fit.py, run
+in-process) on decimated copies of the concat, because the solver's GPU state (~180 B per source cell) does not
+fit one GPU for a full scroll at full resolution. The map is smooth, so it is solved coarse to fine on every
+F-th row and column (--levels, default 8,4,2; each level starts from the previous level's map, bilinearly
+upsampled; --steps-scale scales the stage step counts per level), then bilinearly upsampled to every source
+vertex. The output is rasterised from the full-resolution concat (raster_invert.rasterize, GPU scanline), so
+output geometry is never taken from a decimated mesh. A level of 1 solves at full resolution where it fits.
+
+  * lasagna runs without --out-dir, so it computes no per-stage snapshots; the solved map is taken from the
+    model in memory (map.pt is kept in the work dir and can be reused with --reuse-map).
+  * --init aniso (default): the first level starts from separate median row and column steps; grid is
+    lasagna's own start (grid index x mean edge, one scale for rows and columns).
+
   * the concat's half_in / half_out channels (half_thickness.py), when it has them, are carried to the output:
     interpolated with the rasteriser's xyz weights over valid (!= -1) source values only, -1 where none.
 
-  CUDA_VISIBLE_DEVICES=6 $PY flatten_fast.py CONCAT OUT_FLAT [--levels 2] [--config CFG] [--init grid]
+  CUDA_VISIBLE_DEVICES=6 $PY flatten_fast.py MESHES_DIR [--metric]
 """
 import nohuge  # noqa: F401
 import argparse
@@ -38,8 +41,8 @@ for p in (HERE, LASAGNA):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import flatten_coarse as fc  # noqa: E402  (decimate_tifxyz, map_from_checkpoint, upsample_map, map_stats)
 import half_thickness  # noqa: E402
+import render_ink as ri  # noqa: E402
 import raster_invert as rv  # noqa: E402
 
 T0 = time.time()
@@ -60,6 +63,81 @@ class timed:
     def __exit__(self, *a):
         TIMES[self.name] = TIMES.get(self.name, 0) + round(time.time() - self.t, 1)
         log(f'{self.name}: {time.time() - self.t:.1f} s')
+
+
+def decimate_tifxyz(src, dst, f):
+    os.makedirs(dst + '.tmp', exist_ok=True)
+    for c in 'xyz':
+        a = tifffile.imread(os.path.join(src, c + '.tif'))
+        tifffile.imwrite(os.path.join(dst + '.tmp', c + '.tif'), np.ascontiguousarray(a[::f, ::f]),
+                         compression='zlib')
+    with open(os.path.join(src, 'meta.json')) as fh:
+        meta = json.load(fh)
+    meta['scale'] = [float(s) / f for s in meta['scale']]
+    meta['uuid'] = str(uuidlib.uuid4())
+    meta['source'] = f'every {f}th row/col of {os.path.basename(src)} (flatten_fast.py)'
+    for k in ('area_vx2', 'area_cm2'):
+        meta.pop(k, None)
+    with open(os.path.join(dst + '.tmp', 'meta.json'), 'w') as fh:
+        json.dump(meta, fh, indent=4)
+    os.rename(dst + '.tmp', dst)
+
+
+def map_from_checkpoint(st):
+    import model
+    n = len([k for k in st if k.startswith('flatten_map_ms.')])
+    levels = [st[f'flatten_map_ms.{i}'].float() for i in range(n)]
+    flat = model.Model3D._integrate_pyramid_3d(levels, pyramid_d=False)
+    return flat[:, 0].permute(1, 2, 0).contiguous()  # (H, W, 2) as Model3D.flatten_map
+
+
+def upsample_map(uv_dec, valid_dec, f, H, W):
+    """uv at full vertex (i, j) = bilinear uv_dec at (i/f, j/f); linear extrapolation past the last
+    decimated row/col. ok marks vertices whose stencil uses only valid decimated vertices."""
+    H2, W2 = uv_dec.shape[:2]
+    hh, ww = (H2 - 1) * f + 1, (W2 - 1) * f + 1
+    uv = torch.nn.functional.interpolate(uv_dec.permute(2, 0, 1)[None], size=(hh, ww), mode='bilinear', align_corners=True)[0]
+    vd = valid_dec.float()[None, None]
+    ok = torch.nn.functional.interpolate(vd, size=(hh, ww), mode='bilinear', align_corners=True)[0, 0] > 1 - 1e-4
+    if H > hh:
+        g = (uv[:, -1:] - uv[:, -1 - f:-f]) / f
+        uv = torch.cat([uv] + [uv[:, -1:] + k * g for k in range(1, H - hh + 1)], 1)
+        okr = ok[-1:] & ok[-1 - f:-f]
+        ok = torch.cat([ok] + [okr] * (H - hh), 0)
+    if W > ww:
+        g = (uv[:, :, -1:] - uv[:, :, -1 - f:-f]) / f
+        uv = torch.cat([uv] + [uv[:, :, -1:] + k * g for k in range(1, W - ww + 1)], 2)
+        okc = ok[:, -1:] & ok[:, -1 - f:-f]
+        ok = torch.cat([ok] + [okc] * (W - ww), 1)
+    return uv.permute(1, 2, 0).contiguous(), ok
+
+
+def map_stats(uv, xyz, valid, out_step, cols=8192):
+    """Per valid cell: edge stretch |dxyz| / (|duv| * out_step) along both grid axes (1 = isometric)
+    and the sign of the UV Jacobian (flipped = orientation against the majority)."""
+    H, W = valid.shape
+    rs, dets = [], []
+    for c0 in range(0, W - 1, cols):
+        c1 = min(W, c0 + cols + 1)
+        u = uv[:, c0:c1].double()
+        p = xyz[:, c0:c1].double()
+        v = valid[:, c0:c1]
+        cv = v[:-1, :-1] & v[1:, :-1] & v[:-1, 1:] & v[1:, 1:]
+        du_h = u[1:, :-1] - u[:-1, :-1]
+        du_w = u[:-1, 1:] - u[:-1, :-1]
+        dp_h = p[1:, :-1] - p[:-1, :-1]
+        dp_w = p[:-1, 1:] - p[:-1, :-1]
+        for dp, du in ((dp_h, du_h), (dp_w, du_w)):
+            r = dp.norm(dim=-1) / (du.norm(dim=-1) * out_step).clamp_min(1e-12)
+            rs.append(r[cv].float())
+        dets.append((du_h[..., 0] * du_w[..., 1] - du_h[..., 1] * du_w[..., 0])[cv].float())
+    r = torch.cat(rs)
+    d = torch.cat(dets)
+    sgn = 1.0 if (d > 0).sum() >= (d < 0).sum() else -1.0
+    q = torch.quantile(r[torch.randperm(r.numel())[:10_000_000]], torch.tensor([0.01, 0.05, 0.5, 0.95, 0.99]))
+    return {'cells': int(d.numel()), 'flipped_cells': int((d * sgn <= 0).sum()),
+            'stretch_p01_p05_p50_p95_p99': [round(float(x), 4) for x in q],
+            'stretch_mean_abs_log': round(float(r.clamp_min(1e-6).log().abs().mean()), 5)}
 
 
 def edge_medians(xyz, valid):
@@ -126,7 +204,7 @@ def solve_level(dec_path, cfg_path, device, init_uv=None, steps_scale=1.0, out_c
         optimizer.optimize = orig
     mdl = captured['model']
     st = {f'flatten_map_ms.{i}': p.detach().cpu() for i, p in enumerate(mdl.flatten_map_ms)}
-    uv = fc.map_from_checkpoint(st)
+    uv = map_from_checkpoint(st)
     valid = mdl.flatten_source_valid.detach().cpu().bool()
     info = {'optimize_s': round(captured['optimize_s'], 1), 'shape': list(valid.shape),
             'steps': [s['steps'] for s in cfg['stages']],
@@ -182,15 +260,33 @@ def write_tifxyz(path, xyz, mask, meta_extra, channels=None, names=()):
     return [int(mask.shape[0]), int(mask.shape[1])], [int(r1 - r0), int(c1 - c0)]
 
 
+def build_concat(meshes_dir):
+    """render_ink's full concat of an export's _spliced winding meshes (built if missing); returns its path."""
+    meshes_dir = os.path.abspath(meshes_dir)
+    meshes = sorted((ri.winding_idx(n), n) for n in os.listdir(meshes_dir)
+                    if '_spliced' in n and ri.winding_idx(n) is not None
+                    and ri.is_tifxyz(os.path.join(meshes_dir, n)))
+    if not meshes:
+        raise SystemExit(f'{meshes_dir} is neither a tifxyz nor a dir of _spliced tifxyz meshes')
+    concat_dir = os.path.join(meshes_dir, 'concat')
+    concat = os.path.join(concat_dir, f'w{meshes[0][0]:03d}-{meshes[-1][0]:03d}')
+    if not ri.is_tifxyz(concat):
+        os.makedirs(concat_dir, exist_ok=True)
+        with timed('build_concat'):
+            step_size, voxel_size_um = ri.read_step_and_voxel(os.path.join(meshes_dir, meshes[0][1], 'meta.json'))
+            ri.build_full_concat(meshes_dir, meshes, concat_dir, step_size, voxel_size_um)
+    return concat
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument('concat')
-    ap.add_argument('out')
-    ap.add_argument('--levels', default='2', help='comma list of decimation factors, coarse to fine')
-    ap.add_argument('--steps-scale', default='1', help='comma list (one per level) scaling the stage steps')
+    ap.add_argument('concat', help='concat tifxyz, or an export meshes dir (its concat is built if missing)')
+    ap.add_argument('out', nargs='?', default=None, help='default CONCAT_flat')
+    ap.add_argument('--levels', default='8,4,2', help='comma list of decimation factors, coarse to fine')
+    ap.add_argument('--steps-scale', default='1,0.5,0.3', help='comma list (one per level) scaling the stage steps')
     ap.add_argument('--config', default=os.path.join(LASAGNA, 'configs', 'flatten_fast_nofilter_nosnap.json'))
     ap.add_argument('--configs', default=None, help='comma list of per-level configs (overrides --config)')
-    ap.add_argument('--init', choices=('grid', 'aniso'), default='grid')
+    ap.add_argument('--init', choices=('grid', 'aniso'), default='aniso')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--work', default=None, help='scratch dir for decimated copies (default OUT.work)')
     ap.add_argument('--stretch-vox', type=float, default=40.0,
@@ -201,6 +297,11 @@ def main():
     ap.add_argument('--reuse-map', default=None, help='skip the solve: map.pt of an earlier run')
     a = ap.parse_args()
     torch.set_num_threads(32)
+    if not ri.is_tifxyz(a.concat):
+        a.concat = build_concat(a.concat)
+    a.out = a.out or a.concat.rstrip('/') + '_flat'
+    if os.path.exists(a.out) and not a.no_write:
+        raise SystemExit(f'{a.out} exists; remove it to rebuild')
     from tifxyz_io import load_tifxyz
     import model as lmodel
 
@@ -233,13 +334,13 @@ def main():
                 if f == 1:
                     dec = a.concat
                 elif not os.path.exists(dec):
-                    fc.decimate_tifxyz(a.concat, dec, f)
+                    decimate_tifxyz(a.concat, dec, f)
             hf, wf = (H + f - 1) // f, (W + f - 1) // f
             init = None
             with timed(f'init_f{f}'):
                 if uv_prev is not None:
                     r = f_prev // f
-                    init, _ = fc.upsample_map(uv_prev, valid_prev, r, hf, wf)
+                    init, _ = upsample_map(uv_prev, valid_prev, r, hf, wf)
                 elif a.init != 'grid':
                     init, iinfo = init_map(xyz[::f, ::f].contiguous(), valid[::f, ::f].contiguous(), out_step)
                     rec['init_info'] = iinfo
@@ -253,11 +354,11 @@ def main():
         torch.save({'uv': uv_prev, 'valid': valid_prev, 'factor': f_prev}, os.path.join(work, 'map.pt'))
 
     with timed('upsample'):
-        uv, ok = fc.upsample_map(uv_prev, valid_prev, f_prev, H, W) if f_prev > 1 else (uv_prev, valid_prev)
+        uv, ok = upsample_map(uv_prev, valid_prev, f_prev, H, W) if f_prev > 1 else (uv_prev, valid_prev)
         used = valid & ok
         cell = used[:-1, :-1] & used[1:, :-1] & used[:-1, 1:] & used[1:, 1:]
     with timed('map_stats'):
-        rec['map_stats'] = fc.map_stats(uv, xyz, used, out_step)
+        rec['map_stats'] = map_stats(uv, xyz, used, out_step)
         log(f'map stats {rec["map_stats"]}')
     with timed('measured_step'):
         ms = float(lmodel.Model3D._measured_flatten_target_step(xyz, used, fallback=20.0, cell_valid=cell))
