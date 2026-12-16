@@ -9,6 +9,17 @@ Two questions come up whenever a scroll gets a new reconstruction (for example t
 For sharpness and noise of the reconstructions themselves, use the Fourier shell correlation tool from
 `foundation/vc_tomography/evaluation/shell_correlation.py` (#2881); this package does not repeat it.
 
+## Install
+
+CPU only, no model extras needed (numpy, scipy, tifffile; pytest for the tests). From `villa/vesuvius`:
+
+```bash
+python -m venv .venv-check
+.venv-check/bin/pip install -e . scipy tifffile pytest      # or: uv pip install --python .venv-check/bin/python -e . scipy tifffile pytest
+.venv-check/bin/python -m pytest tests/ink_detection/test_reconstruction_check.py
+```
+Running your ink model on the surface volumes (step 2 below) uses the normal villa ink inference and its own environment.
+
 ## 1. `compare`: same model, two reconstructions, paired per segment
 
 1. Pick segments that exist on both reconstructions (same UV surface, rendered from each volume).
