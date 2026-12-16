@@ -14,7 +14,7 @@ import numpy as np
 
 from .. import _reader
 from ._indexing import parse_index
-from .auth import resolve_access
+from .auth import is_remote, resolve_access
 from .zarr_reader import ZarrReader
 
 
@@ -323,14 +323,14 @@ class ZarrWriteGroup:
         """A child array: the arguments of :meth:`ZarrWriter.create`."""
         kwargs.setdefault("version", self.version)
         kwargs.setdefault("auth", self._access)
-        return ZarrWriter.create(os.path.join(self.path, name), **kwargs)
+        return ZarrWriter.create(self._child(name), **kwargs)
 
     def create_group(self, name: str) -> ZarrWriteGroup:
         """A child group, kept when it exists."""
-        return create_group(os.path.join(self.path, name), version=self.version, auth=self._access)
+        return create_group(self._child(name), version=self.version, auth=self._access)
 
     def _child(self, name: str) -> str:
-        return os.path.join(self.path, name)
+        return self.path.rstrip("/") + "/" + name if is_remote(self.path) else os.path.join(self.path, name)
 
     def _node(self, name: str):
         return _reader.Store(self._child(name), self._access, 1)
