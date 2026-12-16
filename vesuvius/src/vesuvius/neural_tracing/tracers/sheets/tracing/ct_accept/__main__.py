@@ -53,7 +53,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--direction", choices=("+", "-"), default="+")
     ap.add_argument("--mode", choices=("accepted", "refit"), default="accepted")
     ap.add_argument("--threshold", type=float, default=0.92, help="Acceptance threshold for --mode accepted")
-    ap.add_argument("--voxel-size", type=float, default=None, help="Native voxel size in um for meta.json area_cm2")
+    ap.add_argument("--voxel-size", type=float, default=None, help="Level-0 voxel size (um) of --volume for area_cm2 (default: its meta.json voxelsize, else no area_cm2)")
     ap.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     ap.add_argument("--compare", action="store_true", help="Also write the default Villa 0.50 surface")
     ap.add_argument("--overwrite", action="store_true")
@@ -84,7 +84,6 @@ def main(argv: list[str] | None = None) -> None:
         meta = Path(args.volume) / "meta.json"
         if meta.is_file():
             voxel_size = json.loads(meta.read_text()).get("voxelsize")
-    voxel_size = voxel_size or pipeline.cfg.data.voxel_size_um
 
     result = pipeline.extend(volume, points, direction, mode=args.mode)
     out.mkdir(parents=True, exist_ok=args.overwrite)
