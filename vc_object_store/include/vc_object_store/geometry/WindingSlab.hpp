@@ -250,7 +250,10 @@ struct WindingStitchSeam {
     // surface's share to be gone before its points end): the stitched surface has no point around them; the samples
     // still so after the cuts (none), the first and last row with one (rows of the first surface's grid; -1: none).
     std::int64_t cut = 0, tight = 0; std::array<std::int64_t, 2> tightRows{-1, -1};
-    std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
+    // Per sample of the shared part (rows x columns, from the first surface's column firstColumn): the distance between
+    // the two surfaces (voxels; -1 the first alone, -2 the second alone, -3 neither, -4 an end of each), the second's
+    // share, whether cut.
+    std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt; std::vector<std::uint8_t> cutAt;
 };
 // A stage of the flattening: points between the nodes of the finest grids in use, those nodes (all surfaces');
 // `surface`: the stage of the sheet itself; its steps. Before and after: `off`, the root mean square of what the

@@ -199,6 +199,10 @@ constexpr int64_t seamMargin = 2;
 // The seam line (seamShare; local/seam_line_task.md has the design). Half widths in samples.
 // An end part of the line is cut off where its band costs more than one of this half width at the median distance.
 constexpr int64_t seamCutHalf = 8;
+// After the search and the descent each end of the line is taken back along the line, sample by sample, while a unit
+// of its band there costs more than this many times the median unit of the line's bands (farther apart or narrower
+// than the seam's usual band): up to the first sample that does not, so never past a good part of the line.
+constexpr double seamCutWorse = 2;
 // The usual band, at the median distance: what the costs of a turn and of a change of the width are counted in.
 constexpr int64_t seamUsualHalf = 32;
 constexpr int64_t seamWidest = 128;
@@ -362,7 +366,8 @@ inline std::vector<int64_t> seamTightInside(SeamGrid grid, const SeamOutcome& ou
 // Found by a search (Dijkstra) over (sample, direction, half width) on every seamPace-th sample, 16 directions and
 // seamHalves, a step turning by one direction and changing the width to the next value at most, its cost taken at
 // every sample along it; then the points of that route are moved and their widths changed by a descent on the same
-// cost (with the line's bending for the turns), the ends staying where the search put them.
+// cost (with the line's bending for the turns), the ends staying where the search put them; then the ends are
+// taken back while their band is worse than the line's usual one (seamCutWorse), the cut going on straight from there.
 // After the line: of two neighbouring samples that are one surface's and the other's without a blend, one is cut. A
 // cut that does not reach an end of the surfaces (seamTightInside) is an error, as is no line at all.
 inline void seamShare(SeamGrid grid, SeamOutcome& out)
@@ -553,7 +558,7 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out)
     }
     // The descent on the points between the ends and on their half widths (the ends keep their place and their half
     // width: the cuts beyond them are as the search priced them).
-    const int64_t P = int64_t(line.size());
+    int64_t P = int64_t(line.size());
     const auto piece = [&](const Point& a, const Point& b) {
         const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
         if (!(far > 1e-9)) return 0.;
@@ -608,6 +613,34 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out)
         }
         line = best;
         out.cost[1] = out.cost[0] - started + least;
+    }
+    {   // The ends taken back (seamCutWorse).
+        struct Unit { size_t piece; double from, to, cost; };
+        std::vector<Unit> along;
+        for (size_t k = 0; k + 1 < line.size(); ++k) {
+            const Point& a = line[k]; const Point& b = line[k + 1];
+            const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
+            if (!(far > 1e-9)) continue;
+            const int64_t steps = std::max<int64_t>(1, int64_t(std::ceil(far)));
+            for (int64_t m = 0; m < steps; ++m) { const double at = (double(m) + .5) / double(steps); along.push_back({k, double(m) / double(steps), double(m + 1) / double(steps), ground.band(a.row + at * dr, a.column + at * dc, -dc / far, dr / far, a.half + at * (b.half - a.half))}); }
+        }
+        if (along.size() > 2) {
+            std::vector<double> sorted;
+            for (const Unit& u : along) sorted.push_back(u.cost);
+            std::nth_element(sorted.begin(), sorted.begin() + ptrdiff_t(sorted.size() / 2), sorted.end());
+            const double most = seamCutWorse * sorted[sorted.size() / 2];
+            size_t first = 0, last = along.size() - 1;
+            while (first < last && along[first].cost > most) ++first;
+            while (last > first && along[last].cost > most) --last;
+            if (first > 0 || last + 1 < along.size()) {
+                const auto point = [&](size_t k, double at) { const Point& a = line[k]; const Point& b = line[k + 1]; return Point{a.row + at * (b.row - a.row), a.column + at * (b.column - a.column), a.half + at * (b.half - a.half)}; };
+                std::vector<Point> kept{point(along[first].piece, along[first].from)};
+                for (size_t k = along[first].piece + 1; k <= along[last].piece; ++k) kept.push_back(line[k]);
+                kept.push_back(point(along[last].piece, along[last].to));
+                line = std::move(kept);
+                P = int64_t(line.size());
+            }
+        }
     }
     // The line as points half a sample apart, with the half width the place has room for; then every sample's side
     // (by the nearest point of the line gone on straight beyond its ends) and, in the band, its distance.

@@ -28,15 +28,17 @@
 //   device     CUDA device of the seams and the flattening (-1: the host)
 //   render     optional, as vc_winding_unwrap's: flattened.jpg
 //   workers    32
-// Output: flattened/ (tifxyz), seam_<a>_<b>.png (per sample of the shared part, left: the distance between the two
-// surfaces, voxels, 0 black to 32 and more white, grey 128 where one is unplaced; right: the share of the second
-// surface, 0 black to 1 white), report.json (per seam the shift, the shared columns, the distances between the two
+// Output: flattened/ (tifxyz), seam_<a>_<b>.png (per sample of the shared part: grey, the distance between the two
+// surfaces where one alone is read, voxels, 0 black to 32 and more white; the band, where both are read, yellow where
+// they are the same to red where 32 voxels and more apart; cyan the seam line (the second surface's share passes a
+// half); magenta cut; blue the first surface alone, green the second alone, dark grey neither), report.json (per seam the shift, the shared columns, the distances between the two
 // over the shared part and where the stitched surface goes over, the width of the going over; per section its flat
 // metric; the flattening's stages; the flat surface's edge lengths).
 #include "WindingSurfaceIo.hpp"
 
 #include <vc_object_store/ParallelFor.hpp>
 
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -128,7 +130,7 @@ int run(const Json& cfg)
     for (std::size_t k = 0; k < stitched.seams.size(); ++k) {
         const auto& seam = stitched.seams[k];
         seams.push_back({{"sections", {sections[k].number, sections[k + 1].number}}, {"finest_cells", {sections[k].finest, sections[k + 1].finest}}, {"shift_rows_columns", seam.shift},
-                         {"shift_off_median_rows_columns_most", seam.warp}, {"shared_arc_voxels", double(seam.shared) * step}, {"placed_in_both", seam.matched},
+                         {"shift_off_median_rows_columns_most", seam.warp}, {"shared_arc_voxels", double(seam.shared) * step}, {"shared_from_column_of_the_first", seam.firstColumn}, {"placed_in_both", seam.matched},
                          {"apart_voxels_median_p99_max", seam.apart}, {"at_seam_voxels_median_p99_max", seam.atSeam},
                          {"seam_width_voxels_least_median_most", {seam.width[0] * step, seam.width[1] * step, seam.width[2] * step}}, {"added_slope_most", seam.slope / step}, {"affine_maps_leave_rms_points", seam.left},
                          {"no_room_for_the_margin", {{"samples_cut", seam.cut}, {"samples_left", seam.tight}, {"first_last_row_voxels", {double(seam.tightRows[0]) * step, double(seam.tightRows[1]) * step}}}},
@@ -137,13 +139,18 @@ int run(const Json& cfg)
                                   " or more voxels apart (most " + std::to_string(seam.costlyMost) + " voxels), between " + std::to_string(double(seam.costlyRows[0]) * step) + " and " + std::to_string(double(seam.costlyRows[1]) * step) + " voxels down section " + std::to_string(sections[k].number));
         if (seam.tight > 0) tell("WARNING: seam " + std::to_string(sections[k].number) + "|" + std::to_string(sections[k + 1].number) + ": " + std::to_string(seam.tight) + " samples have no room for the share's margin (an end of each section within it), between " +
                                  std::to_string(double(seam.tightRows[0]) * step) + " and " + std::to_string(double(seam.tightRows[1]) * step) + " voxels down section " + std::to_string(sections[k].number));
-        std::vector<uint8_t> picture(std::size_t(seam.rows * 2 * seam.columns));
+        std::vector<uint8_t> picture(std::size_t(3 * seam.rows * seam.columns));
         for (int64_t r = 0; r < seam.rows; ++r) for (int64_t c = 0; c < seam.columns; ++c) {
             const auto n = std::size_t(r * seam.columns + c);
-            picture[std::size_t(r * 2 * seam.columns + c)] = seam.apartAt[n] < 0 ? 128 : uint8_t(std::clamp(8 + 247 * double(seam.apartAt[n]) / 32, 8., 255.));
-            picture[std::size_t(r * 2 * seam.columns + seam.columns + c)] = uint8_t(std::clamp(255 * double(seam.shareAt[n]), 0., 255.));
+            const float apart = seam.apartAt[n], share = seam.shareAt[n];
+            const auto far = uint8_t(std::clamp(255 * double(apart) / 32, 0., 255.));
+            const bool line = apart >= 0 && ((c + 1 < seam.columns && seam.apartAt[n + 1] >= 0 && (share < .5f) != (seam.shareAt[n + 1] < .5f)) ||
+                                             (r + 1 < seam.rows && seam.apartAt[n + std::size_t(seam.columns)] >= 0 && (share < .5f) != (seam.shareAt[n + std::size_t(seam.columns)] < .5f)));
+            const std::array<uint8_t, 3> colour = seam.cutAt[n] ? std::array<uint8_t, 3>{255, 0, 255} : apart == -1 ? std::array<uint8_t, 3>{40, 60, 150} : apart == -2 ? std::array<uint8_t, 3>{40, 130, 60} : apart < 0 ? std::array<uint8_t, 3>{50, 50, 50} :
+                                                 line ? std::array<uint8_t, 3>{0, 255, 255} : share > 0 && share < 1 ? std::array<uint8_t, 3>{255, uint8_t(255 - far), 0} : std::array<uint8_t, 3>{far, far, far};
+            for (std::size_t x = 0; x < 3; ++x) picture[3 * n + x] = colour[x];
         }
-        vcr::sources::writeImage(out / ("seam_" + std::to_string(sections[k].number) + "_" + std::to_string(sections[k + 1].number) + ".png"), {picture.data(), "|u1", int(seam.rows), int(2 * seam.columns), 1}, 90);
+        vcr::sources::writeImage(out / ("seam_" + std::to_string(sections[k].number) + "_" + std::to_string(sections[k + 1].number) + ".png"), {picture.data(), "|u1", int(seam.rows), int(seam.columns), 3}, 90);
     }
     for (std::size_t k = 0; k + 1 < sections.size(); ++k)
         if (sections[k + 1].columns[0] > sections[k].columns[1] || sections[k + 1].columns[1] <= sections[k].columns[1]) throw std::runtime_error("sections " + std::to_string(sections[k].number) + " and " + std::to_string(sections[k + 1].number) + " do not follow each other");

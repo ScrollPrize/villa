@@ -1158,7 +1158,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
             }
             told.left = std::sqrt(left / total);
             told.rows = samples.rows; told.columns = samples.columns; told.firstColumn = origin;
-            told.apartAt.assign(seam.apart.begin(), seam.apart.end()); told.shareAt.assign(seam.share.begin(), seam.share.end());
+            told.apartAt.assign(seam.apart.begin(), seam.apart.end()); told.shareAt.assign(seam.share.begin(), seam.share.end()); told.cutAt.assign(seam.cut.begin(), seam.cut.end());
             report->seams.push_back(std::move(told));
         }
         shifts[k].assign(seam.shift.begin(), seam.shift.end());
