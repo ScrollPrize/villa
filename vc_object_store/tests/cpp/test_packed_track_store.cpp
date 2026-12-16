@@ -14,14 +14,26 @@ namespace fs = std::filesystem;
 namespace {
 std::int64_t fileMtimeNs(const fs::path& path)
 {
+#if defined(_MSVC_STL_VERSION)
+    // MSVC's file_clock has to_utc/from_utc but no to_sys/from_sys.
+    const auto modified = std::chrono::clock_cast<std::chrono::system_clock>(fs::last_write_time(path));
+#else
     const auto modified = std::chrono::file_clock::to_sys(fs::last_write_time(path));
+#endif
     return std::chrono::duration_cast<std::chrono::nanoseconds>(modified.time_since_epoch()).count();
 }
 
 void setFileMtimeNs(const fs::path& path, std::int64_t nanoseconds)
 {
     const std::chrono::sys_time<std::chrono::nanoseconds> stamp{std::chrono::nanoseconds{nanoseconds}};
+#if defined(_MSVC_STL_VERSION)
+    // Narrow to file_time_type's 100 ns ticks before changing epoch: a
+    // nanosecond count since 1601 overflows int64.
+    fs::last_write_time(path, std::chrono::clock_cast<std::chrono::file_clock>(
+        std::chrono::time_point_cast<fs::file_time_type::duration>(stamp)));
+#else
     fs::last_write_time(path, std::chrono::file_clock::from_sys(stamp));
+#endif
     require(fileMtimeNs(path) == nanoseconds, "filesystem did not keep the requested mtime");
 }
 
