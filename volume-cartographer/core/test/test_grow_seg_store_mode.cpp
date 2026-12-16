@@ -709,6 +709,15 @@ TEST_CASE("A reference surface with its clearance disabled builds no index and c
     CHECK(keptLog.find("Reference surface clearance enabled") != std::string::npos);
     CHECK((kept->rawPointsPtr()->size() != plain->rawPointsPtr()->size() ||
            cv::norm(*kept->rawPointsPtr(), *plain->rawPointsPtr(), cv::NORM_INF) > 0));
+    // The retired ray-occlusion keys are reported as obsolete and change nothing.
+    const auto [old, oldLog] = grow("old_keys", nlohmann::json{{"reference_surface", {{"path", reference},
+                                                                                     {"penalty_weight", 1.0},
+                                                                                     {"voxel_threshold", 1.0},
+                                                                                     {"sample_step", 1.0}}}});
+    CHECK(oldLog.find("reference_surface.voxel_threshold is obsolete") != std::string::npos);
+    CHECK(oldLog.find("reference_surface.sample_step is obsolete") != std::string::npos);
+    REQUIRE(old->rawPointsPtr()->size() == kept->rawPointsPtr()->size());
+    CHECK(cv::norm(*old->rawPointsPtr(), *kept->rawPointsPtr(), cv::NORM_INF) == 0);
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }

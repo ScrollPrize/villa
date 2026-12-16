@@ -2071,9 +2071,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             // Keep JSON key the same, but store it into the REFERENCE_RAY loss weight exclusively.
             // (This is effectively the same knob as reference_ray_weight.)
             loss_settings.w[LossType::REFERENCE_RAY] = static_cast<float>(read_double("penalty_weight", static_cast<double>(loss_settings.w[LossType::REFERENCE_RAY])));
+            // Retired with the ray-occlusion term (#1914); saved configurations may delete them.
             for (const char* key : {"voxel_threshold", "sample_step"}) {
                 if (ref_cfg.contains(key))
-                    std::cout << "reference_surface." << key << " is ignored (no occlusion term)" << std::endl;
+                    std::cout << "reference_surface." << key
+                              << " is obsolete and ignored (the ray-occlusion term was removed); "
+                                 "it can be deleted from the configuration" << std::endl;
             }
             loss_settings.reference_raycast.max_distance    = read_double("max_distance",    loss_settings.reference_raycast.max_distance);
             loss_settings.reference_raycast.min_clearance   = read_double("min_clearance",   loss_settings.reference_raycast.min_clearance);
