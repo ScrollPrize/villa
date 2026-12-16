@@ -109,6 +109,7 @@ def test_the_tool_and_the_python_api_agree(tmp_path, acquisition):
     r = HelicalRecon(proj, cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=geometry), log=lambda *a: None)
     s = m["slices"][0]
     assert s["view_height"] == r.slice_info(0.5).view_height and m["params"] == r.params
+    assert r.params["quadratic_overlap"] and r.info["quadratic_overlap"]
     img = r.reconstruct_heights(s["view_height"], s["view_height"] + 1)[0]
     assert np.isfinite(img).all() and img.max() > 1                              # (the synthetic sample)
     np.testing.assert_array_equal(tifffile.imread(tmp_path / "f" / "slice_f0.5000.tiff"), img)
@@ -214,6 +215,7 @@ def test_one_scan_alone(tmp_path, acquisition):
     for which in ("main", "companion"):
         r.set_params(only_scan=which)
         assert r.info["merged_width"] == COLS and r.info["projections"] == [600]   # that scan's columns and frames, no others
+        assert not r.info["quadratic_overlap"]
         sizes[which] = r.info["grid_size"]
     assert sizes == {"main": 2 * round(axis - 70) + 1, "companion": 421}        # twice each scan's own axis column, + 1
     slices = {}
@@ -247,8 +249,11 @@ def test_a_lone_helix(tmp_path, acquisition):
     assert m["params"]["sharpness_weighting"] == "auto"                       # the regular defaults
     r = HelicalRecon(lone[0], cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=lone[1], grid_size=161), log=lambda *a: None)
     assert r.info["merged_width"] == COLS and r.info["projections"] == [600]
+    assert not r.info["quadratic_overlap"]
     h = m["slices"][0]["view_height"]
     img = r.reconstruct_heights(h, h + 1)[0]
+    r.set_params(quadratic_overlap=False)
+    np.testing.assert_array_equal(img, r.reconstruct_heights(h, h + 1)[0])
     np.testing.assert_array_equal(tifffile.imread(tmp_path / "f" / "slice_f0.5000.tiff"), img)
     with pytest.raises(ValueError, match="no companion"):
         r._r.companion

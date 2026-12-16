@@ -971,6 +971,13 @@ std::optional<TetraName> parse_tetra_name(const std::string& name) {
     return t;
 }
 
+bool is_helical_pair(const std::vector<Scan>& scans) {
+    if (scans.size() != 2 || scans[0].z_translation_m.empty() || scans[1].z_translation_m.empty()) return false;
+    const auto a = parse_tetra_name(scans[0].name), b = parse_tetra_name(scans[1].name);
+    return a && b && a->kind == "HA" && b->kind == "TA" &&
+           !at_one_height(scans[0]) && !at_one_height(scans[1]);
+}
+
 std::vector<std::vector<int>> group_companions(const std::vector<Scan>& scans) {
     std::map<std::pair<std::string, std::string>, std::vector<std::pair<int, int>>> families;  // (base, suffix) -> (rank, scan)
     std::vector<int> untagged;

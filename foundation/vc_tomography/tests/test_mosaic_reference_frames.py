@@ -174,6 +174,9 @@ def test_mosaic_reconstruct_reuses_joint_calibration(acquisition, tmp_path):
     want = mosaic.canvas_reconstruction(proj, cal, device="cpu", log=None).reconstruct(h, h + 1)
     auto = mosaic.canvas_reconstruction(proj, tile_family="sample_2.4", cache_dir=cache, device="cpu", log=None)
     np.testing.assert_allclose(auto.reconstruct(h, h + 1), want, atol=1e-6)
+    off = mosaic.canvas_reconstruction(proj, cal, params={"quadratic_overlap": False}, device="cpu", log=None)
+    assert json.loads(auto.info())["quadratic_overlap"] == json.loads(auto.info())["exposure_weighted"]
+    assert not json.loads(off.info())["quadratic_overlap"]
     np.testing.assert_allclose(tifffile.imread(tmp_path / "auto" / f"slice_{h:05d}.tiff"), want[0], atol=1e-6)
     conflict = subprocess.run([*cmd, "--tag", "both", "--set", f"geometry={cal}"], capture_output=True, text=True)
     assert conflict.returncode != 0 and "choose either" in conflict.stdout + conflict.stderr

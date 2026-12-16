@@ -121,6 +121,9 @@ struct TetraName {
 };
 std::optional<TetraName> parse_tetra_name(const std::string& name);
 
+// A named HA and TA, both travelling in height.
+bool is_helical_pair(const std::vector<Scan>& scans);
+
 // The families of an extended field of view among `scans` (indices into it), each the main scan first.
 // Scans whose names carry a kind (HA, TA, ...) are grouped by base and number and ordered HA, TA, TA2, ...
 // (crash-postfixed names are left out). Scans without one are grouped by geometry: the same frame, pixel size,

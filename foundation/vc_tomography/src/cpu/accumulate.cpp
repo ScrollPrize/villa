@@ -5,6 +5,7 @@
 #include "common/accumulate_core.hpp"
 #include "common/interp_core.hpp"
 #include "vc_tomography/accumulate.hpp"
+#include "common/overlap.hpp"
 #include "vc_tomography/sino.hpp"
 #include "../common/elementwise_core.hpp"
 #include "each.hpp"
@@ -251,6 +252,27 @@ void luminosity_apply(float* R, const float* RW, const float* W_prev, const floa
             const std::size_t o = static_cast<std::size_t>(q) * NX;
             for (int x = 0; x < NX; ++x) R[o + x] += d * W_prev[o + x] - dfin * RW[o + x];
         }
+}
+
+void fit_overlap(overlap::Span span, overlap::Channel ch, int rows, int nx, const float* saved, overlap::Fit* fits) {
+#pragma omp parallel for
+    for (int q = 0; q < rows; ++q) {
+        overlap::Moments m{};
+        for (int t = 0; t < span.count(); ++t)
+            overlap::observe(m, span, ch, std::size_t(q) * nx, t, saved[std::size_t(q) * span.count() + t]);
+        fits[q] = m.fit(span);
+    }
+}
+
+void apply_overlap(overlap::Span span, overlap::Channel ch, int rows, int nx, int height, const float* gz, int radius,
+                   const overlap::Fit* fits) {
+#pragma omp parallel for
+    for (int q = 0; q < rows; ++q) {
+        if (!fits[q].valid) continue;
+        const auto fit = overlap::smooth(fits, q, height, gz, radius);
+        const float d = overlap::offset(ch, q);
+        for (int t = 0; t < span.width; ++t) overlap::adjust(span, fit, t, std::size_t(q) * nx, ch, d);
+    }
 }
 
 void add_into(float* R, const float* A, std::size_t n) { each(n, elementwise::AddInto{R, A}); }

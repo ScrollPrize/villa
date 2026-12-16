@@ -371,3 +371,32 @@ def test_exposure_reuses_ordinary_tile_levels(device):
         solved.append(c.levels(0))
     assert abs(solved[0][1]) > .01
     np.testing.assert_array_equal(*solved)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_exposure_quadratic_overlap(device):
+    # Angle zero puts the second detector 40 columns to the right.
+    angles = ANGLES[::8].copy()
+    tiles = [(RC, 0., 0., COLS), (RC, 40., 0., COLS)]
+    x = np.arange(COLS, dtype=np.float32)
+    values = np.broadcast_to(.03 + .0001 * x + .000003 * x**2, (len(angles), COLS)).copy()
+
+    def run(**options):
+        c = _core.MosaicCanvas(len(angles), tiles, PIXEL_M, device=device, exposure_gates=[.07, .05], **options)
+        c.begin(1)
+        for k in range(2):
+            c.add(k, 0, .4 + k * values, np.ones_like(values), angles)
+        out = c.slice(0, roi=(c.half - 5, c.half + 5, c.half - 5, c.half + 5), debug=True)
+        np.testing.assert_array_equal(out["slice"], c.slice(0, roi=(c.half - 5, c.half + 5, c.half - 5, c.half + 5)))
+        return out, c.levels(0), c.half
+
+    a, levels, half = run(quadratic_overlap=False)
+    b, fitted, _ = run()
+    np.testing.assert_array_equal(levels, fitted)
+    np.testing.assert_array_equal(a["weights"], b["weights"])
+    start = half - int(RC) + 40
+    delta = b["sino"][0, start:start + 120] - a["sino"][0, start:start + 120]
+    residual = values[0, :120] + levels[1] - levels[0]
+    np.testing.assert_allclose(delta, (np.linspace(0., 1., 120) - .5) * residual, atol=2e-6)
+    disabled = run(levels=False)[0]
+    np.testing.assert_array_equal(disabled["slice"], run(levels=False, quadratic_overlap=False)[0]["slice"])

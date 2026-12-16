@@ -199,6 +199,7 @@ struct CanvasConfig {
     // frame hold what a filter of the projections (a phase filter) made of the cut
     int taper = 0;
     bool levels = true;      // one additive level per tile and slice from the rays two tiles share (false: none)
+    bool quadratic_overlap = true;  // local residuals for exposure-weighted mosaics without a reference
     int level_step = 25;     // every level_step-th angle is compared
     float mend_threshold = 1e-4f;   // as ReconConfig::mend_threshold, of the canvas' summed weights
     int anchor = 0;          // the tile whose level is 0

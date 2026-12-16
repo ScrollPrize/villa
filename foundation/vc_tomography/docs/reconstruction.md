@@ -247,7 +247,8 @@ changed with `--set paganin.delta_beta=500`.
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
 | `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. |
-| `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam; `0` disables it |
+| `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam. Set to `0` to disable brightness matching |
+| `quadratic_overlap` | `true` | correct column-dependent transmission differences in helical HA/TA and exposure-weighted mosaic overlaps |
 | `only_scan` | all scans | reconstruct one scan alone (`main`, `companion`, `companion2`, or `HA`, `TA`, `TA2`, ...) |
 | `angle_subset` | all | `I/N`: the `I`-th of `N` interleaved subsets of the angles. `0/2` and `1/2` give two reconstructions with independent noise, for resolution measurements. |
 | `noise_split` | none | add noise to the raw frames to make denoiser training pairs (below) |
@@ -276,6 +277,15 @@ Not available for reduced or binned frames or in `legacy_reference` mode.
 [row time](calibration.md#row-time) from a storage-ring refill or from matching views a full turn
 or half a turn apart within a helix. With multiple scans, the brightness of each scan after the
 first is matched to its neighbour at the seam.
+
+For a helical HA/TA pair, the reconstructor also fits a quadratic to the difference in
+transmission across the overlap for each view and row. It excludes 10 columns at each end
+from the fit and smooths the coefficients over the same 25 rows as the seam offset.
+Both sharpness bands use the same fit. View weights and detector taper stay unchanged.
+Overlaps narrower than 45 columns and rows with gaps in the fit keep the constant offset.
+Use `--set quadratic_overlap=false` for constant matching alone. Setting
+`--set luminosity_repartition=0` disables both steps for the pair. Single scans, grids,
+families with more than two scans and legacy reference mode skip the quadratic fit.
 
 **Diamond I12 grid of circular scans.** Make the geometry calibration first with the options in
 [Calibration and alignment](calibration.md#diamond-i12-grid-of-circular-scans) and pass it with `--set geometry=FILE`. Use
@@ -323,7 +333,14 @@ travel for fine detail. The blend happens in the ramp-filtered detector rows bef
 - `--set tile_taper=N` sets the stored columns at either end of a tile's rows over which its weight falls to
   nothing. The default is 0 (off). Use `--set tile_taper=200` for a 200-column taper. This setting leaves the
   regional crossfade and reference taper unchanged. `--set tile_levels=false` disables the per-tile, per-slice level
-  adjustment computed from rays that two tiles share.
+  adjustment computed from rays that two tiles share and the overlap fit.
+- For exposure-weighted mosaics without a reference, the canvas fits the remaining difference
+  between aligned line integrals across each pair of tiles at each view. It applies the quadratic
+  correction to both the ordinary and regional reconstructions. Where three or more tiles share
+  a ray, each tile receives the mean correction from its supported pairs. The fit uses the
+  same 10-column exclusion and 45-column minimum as HA/TA. Set `--set quadratic_overlap=false`
+  to keep just the per-tile levels. Other mosaic modes use the per-tile levels alone.
+  The manifest records the resolved `quadratic_overlap` setting.
 - `filters`, `z_interp`, `x_interp` and `backprojector=fbp(...)` are taken as for any scan. The filters act on
   each tile's frames, before the rows are joined. Only `fbp` is available.
 - Whole-canvas FBP sets each tile's `angle_interp` to `nearest`, including when the input requests `views`.

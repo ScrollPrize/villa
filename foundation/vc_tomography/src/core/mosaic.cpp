@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 
+#include "common/overlap.hpp"
 #include "common/interp_core.hpp"
 #include "io/json.hpp"
 #include "io/json_values.hpp"
@@ -195,6 +196,7 @@ struct MosaicCanvas::Impl {
     CanvasRebin plan_rebin(const CanvasTile& tile, const float* angles, Made& slice,
                            const std::vector<int>& native_first, std::vector<int>& target_first);
     void direct_angles(int y);
+    void match_overlaps(int y);
     void make(int y);
     void filter(int y, float* sums, float* weights, Array<float>& filtered, CanvasDebug* debug);
     void project(int y, SliceRoi region, const float* filtered, Array<float>& image);
@@ -271,6 +273,8 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
         if (!(I.cfg.exposure_fade > 0)) throw Error("mosaic canvas: expected a positive regional taper");
         I.highpass = make_fourier_filter(I.cfg.device, band_filter_spec(1, 1, I.size, .04, .10));
     }
+    I.cfg.quadratic_overlap = I.cfg.quadratic_overlap && I.highpass && I.cfg.levels &&
+                              !I.cfg.reference.cols && I.n >= overlap::Span::min_width;
     I.bp.rot_center = static_cast<float>(I.half);
     I.bp.center = static_cast<float>(I.half);
     I.bp.scale = static_cast<float>(1.0 / (I.cfg.pixel_size_m * 1e2));
@@ -957,6 +961,66 @@ static std::vector<CanvasOpposite> opposite_plan(const std::vector<double>& angl
     return plan;
 }
 
+// Unlike the two fixed detectors of a helical pair, the common columns of
+// two tiles move with every view. Solve all pairs on the same unchanged rows
+// retained by the exposure blend, alongside the host solve for tile levels.
+void MosaicCanvas::Impl::match_overlaps(int y) {
+    auto& K = kept[y];
+    const auto& levels = made[y].levels;
+    const int T = static_cast<int>(K.size()), neighbours = T - 1;
+    std::vector<std::vector<overlap::TileMatch>> matches(T);
+    for (auto& v : matches) v.resize(std::size_t(NG) * neighbours);
+#pragma omp parallel for
+    for (int r = 0; r < NG; ++r) {
+        const auto row = std::size_t(r) * stride, slot = std::size_t(r) * neighbours;
+        for (int i = 0; i < T; ++i) {
+            const Kept& a = K[i];
+            if (!a.have) continue;
+            for (int j = i + 1; j < T; ++j) {
+                const Kept& b = K[j];
+                if (!b.have || a.first[r] == b.first[r]) continue;
+                const int left = std::max(a.first[r], b.first[r]);
+                const int width = n - std::abs(a.first[r] - b.first[r]);
+                if (width < overlap::Span::min_width) continue;
+                const overlap::Span sa{left - a.first[r], width, a.first[r] > b.first[r]};
+                const overlap::Span sb{left - b.first[r], width, !sa.main_right};
+                overlap::Moments m{};
+                for (int t = 0; t < sa.count(); ++t) {
+                    const auto x = row + sa.first + overlap::Span::guard + t;
+                    const auto z = row + sb.first + overlap::Span::guard + t;
+                    if (!(a.w[x] > 0.f && b.w[z] > 0.f)) break;
+                    const float d = float(b.signal[z] / b.w[z] + levels[j] - a.signal[x] / a.w[x] - levels[i]);
+                    if (!std::isfinite(d)) break;
+                    m.sample(sa, t, d);
+                }
+                const auto fit = m.fit(sa);
+                if (!fit.valid) continue;
+                // Each row omits its own tile from the neighbour list.
+                matches[i][slot + j - 1] = {sa, fit};
+                matches[j][slot + i] = {sb, {-fit.offset, -fit.slope, -fit.curve, 1.f}};
+            }
+        }
+    }
+    Array<overlap::TileMatch> plan(cfg.device);
+    float* canvas = slice_of(G, y);
+    for (int k = 0; k < T; ++k) {
+        Kept& tile = K[k];
+        if (!tile.have) continue;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+        if (cfg.device == Device::CUDA) {
+            plan.put(matches[k].data(), matches[k].size());
+            first.put(tile.first.data(), NG);
+            ws.put(tile.signal.data(), tile.signal.size());
+            ww.put(tile.w.data(), tile.w.size());
+            cuda::apply_tile_matches(NG, {plan.data(), neighbours, n, stride, size, first.data(), ww.data(), ws.data(), canvas});
+            ws.get(tile.signal.data(), tile.signal.size());
+        } else
+#endif
+            cpu::apply_tile_matches(NG, {matches[k].data(), neighbours, n, stride, size, tile.first.data(),
+                                         tile.w.data(), tile.signal.data(), canvas});
+    }
+}
+
 void MosaicCanvas::Impl::make(int y) {
     Made& M = made[static_cast<std::size_t>(y)];
     std::vector<Kept>& K = kept[static_cast<std::size_t>(y)];
@@ -980,6 +1044,7 @@ void MosaicCanvas::Impl::make(int y) {
                 cpu::place_rows(ww.data(), first.data(), level, true, NG, n, stride, Gy, size);
         }
     }
+    if (cfg.quadratic_overlap) match_overlaps(y);
     if (referenced) {
         // the reference enters the weighted mean, its values through the relation
         const CanvasRelation& r = M.relation;
@@ -1549,6 +1614,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     c.bp_interp = asked.bp_interp, c.bp_oversample = asked.bp_oversample;
     c.ramp_filter_name = asked.ramp_filter_name, c.ramp_filter_par = asked.ramp_filter_par;
     c.taper = std::max(0, I.options.taper / I.factor);
+    c.quadratic_overlap = io::truth(member(I.params, "quadratic_overlap"));
     c.levels = I.options.levels;
     c.exposure_fade = 600. / I.factor;
     c.anchor = I.anchor;
@@ -1802,6 +1868,7 @@ std::string MosaicReconstruction::info_json() const {
         .set("row_origin", Json::of(I.row_origin))
         .set("anchor", Json::of(I.tiles[static_cast<std::size_t>(I.anchor)].pub.name))
         .set("taper", Json::whole_number(c.taper))
+        .set("quadratic_overlap", Json::of_bool(c.quadratic_overlap))
         .set("levels", Json::of_bool(c.levels))
         .set("rebin_angles", Json::of_bool(c.rebin_angles))
         .set("rebin_kernel", Json::of(c.rebin_angles ? c.rebin_kernel : "direct"))

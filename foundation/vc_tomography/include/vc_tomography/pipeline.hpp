@@ -45,6 +45,7 @@ struct ReconConfig {
     int n_grid = 0;                     // <=0: round(360 / mean step) of the main scan
     double angular_tolerance_steps = 5;
     float luminosity_repartition = 100.f;
+    bool quadratic_overlap = false;  // set by Reconstruction for a helical HA/TA pair
     // fractional column offset of a scan in the merged frame: "sinc" (default) = each projection row delayed by the
     // offset exactly (a phase ramp on its transform; the gridding of measured pixels only, for the iterative methods,
     // uses lanczos3, and reads exactly a scan with a lateral registration or the lateral part of a detector map:

@@ -43,9 +43,10 @@ void bind_mosaic(nb::module_& m) {
                              "tiles: (rot_center, ax, ay, cols) of each, the axis' column in its rows and where the axis passes through the canvas.")
         .def("__init__",
              [](MosaicCanvas* self, int n_angles, const std::vector<std::array<double, 4>>& tiles, double pixel_size_m, const std::string& device, int half, int taper, bool levels,
-                int level_step, const std::string& bp_interp, int bp_oversample, const std::string& ramp_filter_name, const std::vector<float>& ramp_filter_par, int anchor, bool rebin_angles, const std::vector<std::vector<float>>& fans, const std::string& rebin_kernel, const std::vector<double>& exposure_gates, double exposure_fade, const nb::object& reference) {
+                int level_step, const std::string& bp_interp, int bp_oversample, const std::string& ramp_filter_name, const std::vector<float>& ramp_filter_par, int anchor, bool rebin_angles, const std::vector<std::vector<float>>& fans, const std::string& rebin_kernel, const std::vector<double>& exposure_gates, double exposure_fade, const nb::object& reference, bool quadratic_overlap) {
                  CanvasConfig c;
                  c.device = parse_device(device);
+                 c.quadratic_overlap = quadratic_overlap;
                  c.n_angles = n_angles, c.half = half, c.pixel_size_m = pixel_size_m, c.taper = taper, c.levels = levels, c.level_step = level_step;
                  c.bp_interp = bp_interp, c.bp_oversample = bp_oversample, c.ramp_filter_name = ramp_filter_name, c.ramp_filter_par = ramp_filter_par, c.anchor = anchor;
                  std::vector<CanvasTile> t;
@@ -83,7 +84,7 @@ void bind_mosaic(nb::module_& m) {
                  new (self) MosaicCanvas(c, std::move(t));
              },
              "n_angles"_a, "tiles"_a, "pixel_size_m"_a, "device"_a = "cpu", "half"_a = 0, "taper"_a = 0, "levels"_a = true, "level_step"_a = 25, "bp_interp"_a = "bspline3",
-             "bp_oversample"_a = 2, "ramp_filter_name"_a = "ramlak", "ramp_filter_par"_a = std::vector<float>{}, "anchor"_a = 0, "rebin_angles"_a = true, "fans"_a = std::vector<std::vector<float>>{}, "rebin_kernel"_a = "exposure", "exposure_gates"_a = std::vector<double>{}, "exposure_fade"_a = 600., "reference"_a = nb::none())
+             "bp_oversample"_a = 2, "ramp_filter_name"_a = "ramlak", "ramp_filter_par"_a = std::vector<float>{}, "anchor"_a = 0, "rebin_angles"_a = true, "fans"_a = std::vector<std::vector<float>>{}, "rebin_kernel"_a = "exposure", "exposure_gates"_a = std::vector<double>{}, "exposure_fade"_a = 600., "reference"_a = nb::none(), "quadratic_overlap"_a = true)
         .def_prop_ro("size", &MosaicCanvas::size, "pixels a side")
         .def_prop_ro("exposure_weighted", &MosaicCanvas::exposure_weighted)
         .def_prop_ro("half", &MosaicCanvas::half, "the middle pixel: the anchor's rotation axis")

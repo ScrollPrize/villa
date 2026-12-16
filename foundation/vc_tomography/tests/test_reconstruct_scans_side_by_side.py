@@ -85,6 +85,7 @@ def test_three_scans_from_the_detectors_files(tmp_path, acquisition):
     r = HelicalRecon(root / "projections", cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=str(path), sharpness_weighting="off"), log=lambda *a: None)
     assert [s.name for s in r.scans] == [name + "_0001" for name in NAMES] and r.cal.scans == [name + "_0001" for name in NAMES]
     assert r.cal.merged_width == COLS + 140 and r.cal.rot_center == 280.0 and r.info["grid_size"] == 561
+    assert not r.info["quadratic_overlap"]
     assert {k: r.cal.apodisation[k] for k in r.cal.scans} == {"s_B_HA_0001": (50.0, 100.0), "s_B_TA_0001": (50.0, 50.0), "s_C_TA2_0001": (0.0, 50.0)}
     h = (r.lo + r.hi) // 2
     img = r.reconstruct_heights(h, h + 1)[0]

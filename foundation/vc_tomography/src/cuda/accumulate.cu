@@ -4,6 +4,7 @@
 #include "common/accumulate_core.hpp"
 #include "cuda_utils.cuh"
 #include "vc_tomography/accumulate.hpp"
+#include "common/overlap.hpp"
 #include "vc_tomography/sino.hpp"
 #include "../common/elementwise_core.hpp"
 
@@ -250,6 +251,56 @@ void accumulate(const AccumScanView& view, const ContributorList& c, const Accum
         VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
     }
     VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(st));
+}
+
+namespace {
+constexpr int fit_threads = 256;
+
+__global__ void fit_overlap_kernel(overlap::Span span, overlap::Channel ch, int nx, const float* saved, overlap::Fit* fits) {
+    const int q = blockIdx.x, lane = threadIdx.x;
+    __shared__ overlap::Moments sums[fit_threads];
+    overlap::Moments m{};
+    for (int t = lane; t < span.count(); t += fit_threads)
+        overlap::observe(m, span, ch, std::size_t(q) * nx, t, saved[std::size_t(q) * span.count() + t]);
+    sums[lane] = m;
+    for (int step = fit_threads / 2; step; step /= 2) {
+        __syncthreads();
+        if (lane < step) {
+            auto& a = sums[lane];
+            const auto b = sums[lane + step];
+            a.a += b.a;
+            a.b += b.b;
+            a.c += b.c;
+            a.supported += b.supported;
+        }
+    }
+    if (!lane) fits[q] = sums[0].fit(span);
+}
+
+__global__ void apply_overlap_kernel(overlap::Span span, overlap::Channel ch, int nx, int height, const float* gz,
+                                     int radius, const overlap::Fit* fits) {
+    const int q = blockIdx.x;
+    if (!fits[q].valid) return;
+    __shared__ overlap::Fit fit;
+    __shared__ float d;
+    if (!threadIdx.x) {
+        fit = overlap::smooth(fits, q, height, gz, radius);
+        d = overlap::offset(ch, q);
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < span.width; t += fit_threads) overlap::adjust(span, fit, t, std::size_t(q) * nx, ch, d);
+}
+}  // namespace
+
+void fit_overlap(overlap::Span span, overlap::Channel ch, int rows, int nx, const float* saved, overlap::Fit* fits) {
+    fit_overlap_kernel<<<rows, fit_threads>>>(span, ch, nx, saved, fits);
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_overlap(overlap::Span span, overlap::Channel ch, int rows, int nx, int height, const float* gz, int radius,
+                   const overlap::Fit* fits) {
+    apply_overlap_kernel<<<rows, fit_threads>>>(span, ch, nx, height, gz, radius, fits);
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
 }
 
 void luminosity_sums(const float* R, const float* RW, int L, int H, int NX, int cx, const LuminosityKernel& k,

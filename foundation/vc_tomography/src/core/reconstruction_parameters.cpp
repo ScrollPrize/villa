@@ -70,13 +70,13 @@ Json shared(const char* backprojector, const char* x_interp, const char* z_inter
 Json defaults_json() {
     Json d = Json::dict().set("mode", text("corrected")).set("filters", Json::list());
     for (auto& kv : shared("fbp", "sinc", "lanczos8", "views", "auto", true).object) d.object.push_back(kv);
-    return d.set("geometry", text("")).set("row_time_us", text(""));
+    return d.set("quadratic_overlap", Json::of_bool(true)).set("geometry", text("")).set("row_time_us", text(""));
 }
 
 Json legacy_json() {
     Json d = Json::dict().set("filters", reference_chain());
     for (auto& kv : shared("ghbp", "linear", "linear", "linear", "", false).object) d.object.push_back(kv);
-    return d;
+    return d.set("quadratic_overlap", Json::of_bool(false));
 }
 
 using io::lower;

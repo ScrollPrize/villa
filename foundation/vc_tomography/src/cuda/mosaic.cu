@@ -1,11 +1,15 @@
 // vc_tomography/mosaic.hpp: the kernels that join a mosaic's tiles in one sinogram, on CUDA.
 #include "cuda_utils.cuh"
 #include "vc_tomography/mosaic.hpp"
+#include "common/overlap.hpp"
 #include "../common/mosaic_rebin.hpp"
 #include "../common/elementwise_core.hpp"
 
 namespace vc_tomography::cuda {
 
+void apply_tile_matches(int rows, overlap::ApplyTileMatches op) {
+    each(static_cast<std::size_t>(rows) * op.n, op, nullptr);
+}
 void tile_rows(const float* s, const float* w, const float* gain, int n_rows, int n, int stride, float* out_s, float* out_w, void* stream) {
     each(static_cast<std::size_t>(n_rows) * n, elementwise::TileRows{s, w, gain, n, stride, out_s, out_w}, as_stream(stream));
 }

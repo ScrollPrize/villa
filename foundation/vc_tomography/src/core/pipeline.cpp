@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "vc_tomography/accumulate.hpp"
+#include "common/overlap.hpp"
 #include "vc_tomography/band.hpp"
 #include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/tomo.hpp"
@@ -245,6 +246,7 @@ struct SliceReconstructor::Impl {
     // shares with the nearest earlier scan at its own height); -1: no earlier scan at its height (the first scan,
     // and the first of every further row of a grid), which is not taken to anyone's level
     std::vector<int> seam;
+    overlap::Span common_columns;
     LuminosityKernel lum = luminosity_kernel();
     // per-chunk invariants (built on first use)
     std::vector<float> angles;             // grid angles (radians)
@@ -330,6 +332,8 @@ struct SliceReconstructor::Impl {
     }
     cuda::DeviceBuffer<float> R, RW, Wp, Aha, Bha, Atot, Btot, S, W, row, wrow, pad, slice, arc_d;
     cuda::DeviceBuffer<float> R2, RW2, Wp2, Aha2, Bha2, Atot2, Btot2, W2, w2row, brow;   // (band-dependent weights)
+    cuda::DeviceBuffer<float> saved_overlap, overlap_gz;
+    cuda::DeviceBuffer<overlap::Fit> overlap_fits;
     cuda::DeviceBuffer<float> Rr, RWr, R2r, RW2r;   // one row of scans' sums (rows of scans with the luminosity step)
     cuda::PinnedBuffer<float> slice_host;   // staging of the slices' download
     cuda::DeviceBuffer<std::uint8_t> slice_u8, slice_mask;
@@ -350,6 +354,9 @@ struct SliceReconstructor::Impl {
     // The steps of run() written once for both backends (Ops: CpuOps or CudaOps below; pointers of its memory).
     struct GridBuffers {   // a block of grid angles (L, H, NX): sums, weights, and the luminosity step's scratch
         float *R, *RW, *R2, *RW2, *Rr, *RWr, *R2r, *RW2r, *Wp, *Wp2, *Aha, *Bha, *Atot, *Btot, *Aha2, *Bha2, *Atot2, *Btot2;
+        float* saved;
+        overlap::Fit* fits;
+        const float* gz;
     };
     // grid angles [g0, g0 + L) of every scan into b.R / b.RW (and the second weighting's), the luminosity step, the
     // division, mending and the band combination. accumulate(s, R, RW, R2, RW2): scan s's projections added;
@@ -457,6 +464,7 @@ struct SliceReconstructor::Impl {
         R.reset(); RW.reset(); Wp.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
         row.reset(); wrow.reset(); pad.reset(); slice.reset(); arc_d.reset();
         R2.reset(); RW2.reset(); Wp2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
+        saved_overlap.reset(); overlap_fits.reset(); overlap_gz.reset();
         Rr.reset(); RWr.reset(); R2r.reset(); RW2r.reset();
         slice_host.reset(); slice_u8.reset(); slice_mask.reset(); slice_u8_host.reset();
         ghbp.reset();
@@ -838,6 +846,15 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         if (I.rows_of_scans && I.cfg.luminosity_repartition != 0.f && I.scan_row[s] != I.scan_row[s - 1] && found)
             throw Error("scans above each other (a grid) with the luminosity step: the scans of one row must follow each other in the list of scans");
     }
+    if (I.cfg.quadratic_overlap && !I.cfg.legacy_reference && I.cfg.luminosity_repartition != 0.f &&
+        I.scans.size() == 2 && !I.rows_of_scans && I.seam[1] >= 0) {
+        const auto& t = I.scans[1].traj;
+        const int first = std::max({0, m.shift_x, t.shift_x});
+        const int end = std::min({I.NX, m.shift_x + m.det_cols, t.shift_x + t.det_cols});
+        // Require at least as many supported columns as the existing luminosity window.
+        if (m.shift_x != t.shift_x && end - first >= overlap::Span::min_width)
+            I.common_columns = {first, end - first, m.shift_x > t.shift_x};
+    }
     if (I.cfg.sld.enabled()) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode has no scintillator diffusion correction");
         if (I.cfg.sld.stride < 1) throw Error("sld: stride must be >= 1");
@@ -916,6 +933,7 @@ std::string SliceReconstructor::info_json() const {
         .set("margin", Json::whole_number(margin()))
         .set("n_grid", Json::whole_number(n_grid()))
         .set("grid_size", Json::whole_number(grid_size()))
+        .set("quadratic_overlap", Json::of_bool(impl_->common_columns.width > 0))
         .set("merged_width", Json::whole_number(merged_width()))
         .set("mend_domain", Json::list().add(Json::whole_number(mx0)).add(Json::whole_number(mx1)))
         .set("legacy_reference", Json::of_bool(c.legacy_reference))
@@ -1408,6 +1426,7 @@ namespace {
     static decltype(auto) name(A&&... a) { return ns::name(std::forward<A>(a)...); }
 #define VC_TOMOGRAPHY_BACKEND_OPS(ns)                                                                              \
     VC_TOMOGRAPHY_FORWARD(ns, add_into) VC_TOMOGRAPHY_FORWARD(ns, luminosity_sums)                                 \
+    VC_TOMOGRAPHY_FORWARD(ns, fit_overlap) VC_TOMOGRAPHY_FORWARD(ns, apply_overlap)                              \
     VC_TOMOGRAPHY_FORWARD(ns, luminosity_apply) VC_TOMOGRAPHY_FORWARD(ns, divide)                                  \
     VC_TOMOGRAPHY_FORWARD(ns, extend_filter_context) VC_TOMOGRAPHY_FORWARD(ns, prepare_measured)                \
     VC_TOMOGRAPHY_FORWARD(ns, mend_null_weights)                                                               \
@@ -1423,6 +1442,10 @@ namespace {
 // run()'s array operations on host memory
 struct CpuOps {
     VC_TOMOGRAPHY_BACKEND_OPS(cpu)
+    static void save_overlap(float* dst, const float* src, int rows, int nx, int count) {
+#pragma omp parallel for
+        for (int q = 0; q < rows; ++q) copy(dst + std::size_t(q) * count, src + std::size_t(q) * nx, count);
+    }
     static void zero(float* p, std::size_t n) { std::fill(p, p + n, 0.f); }
     static void copy(float* dst, const float* src, std::size_t n) { std::memcpy(dst, src, n * sizeof(float)); }
     static void to_host(float* dst, const float* src, std::size_t n) { copy(dst, src, n); }
@@ -1442,6 +1465,10 @@ struct CpuOps {
 // the same on the device (the default stream)
 struct CudaOps {
     VC_TOMOGRAPHY_BACKEND_OPS(cuda)
+    static void save_overlap(float* dst, const float* src, int rows, int nx, int count) {
+        const auto bytes = count * sizeof(float);
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy2DAsync(dst, bytes, src, nx * sizeof(float), bytes, rows, cudaMemcpyDeviceToDevice));
+    }
     static void zero(float* p, std::size_t n) { VC_TOMOGRAPHY_CUDA_CHECK(cudaMemsetAsync(p, 0, n * sizeof(float))); }
     static void copy(float* dst, const float* src, std::size_t n) {
         VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -1508,6 +1535,8 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
         if (joins) {
             Ops::luminosity_sums(aR, aRW, L, H, NX, seam[s], this->lum, b.Aha, b.Bha);
             Ops::copy(b.Wp, aRW, n_el);
+            if (common_columns.width)
+                Ops::save_overlap(b.saved, aR + common_columns.first + overlap::Span::guard, L * H, NX, common_columns.count());
             if (sharp) {
                 Ops::luminosity_sums(aR2, aRW2, L, H, NX, seam[s], this->lum, b.Aha2, b.Bha2);
                 Ops::copy(b.Wp2, aRW2, n_el);
@@ -1518,12 +1547,15 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
         done(s);
         tick("accumulate");
         if (joins) {
-            Ops::luminosity_sums(aR, aRW, L, H, NX, seam[s], this->lum, b.Atot, b.Btot);
-            Ops::luminosity_apply(aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
-        }
-        if (sharp && joins) {
-            Ops::luminosity_sums(aR2, aRW2, L, H, NX, seam[s], this->lum, b.Atot2, b.Btot2);
-            Ops::luminosity_apply(aR2, aRW2, b.Wp2, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
+            const overlap::Channel main{aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot};
+            if (common_columns.width) Ops::fit_overlap(common_columns, main, L * H, NX, b.saved, b.fits);
+            const auto match = [&](overlap::Channel ch) {
+                Ops::luminosity_sums(ch.sum, ch.weight, L, H, NX, seam[s], this->lum, ch.total_a, ch.total_b);
+                Ops::luminosity_apply(ch.sum, ch.weight, ch.previous, ch.a, ch.b, ch.total_a, ch.total_b, L, H, NX, cfg.luminosity_repartition);
+                if (common_columns.width) Ops::apply_overlap(common_columns, ch, L * H, NX, H, b.gz, lum.radius, b.fits);
+            };
+            match(main);
+            if (sharp) match({aR2, aRW2, b.Wp2, b.Aha2, b.Bha2, b.Atot2, b.Btot2});
         }
         tick("luminosity");
         before = true;
@@ -1778,8 +1810,11 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         std::vector<float> R2(sharp ? blk : 0), RW2(sharp ? blk : 0), Wp2(sharp ? blk : 0), Aha2(sharp ? lum_n : 0), Bha2(Aha2.size()),
             Atot2(Aha2.size()), Btot2(Aha2.size());
         std::vector<float> Rr(by_row ? blk : 0), RWr(by_row ? blk : 0), R2r(by_row && sharp ? blk : 0), RW2r(by_row && sharp ? blk : 0);
+        std::vector<float> saved_overlap(lum_n * common_columns.count());
+        std::vector<overlap::Fit> overlap_fits(common_columns.width ? lum_n : 0);
         const GridBuffers gb{R.data(), RW.data(), R2.data(), RW2.data(), Rr.data(), RWr.data(), R2r.data(), RW2r.data(), Wp.data(), Wp2.data(),
-                             Aha.data(), Bha.data(), Atot.data(), Btot.data(), Aha2.data(), Bha2.data(), Atot2.data(), Btot2.data()};
+                             Aha.data(), Bha.data(), Atot.data(), Btot.data(), Aha2.data(), Bha2.data(), Atot2.data(), Btot2.data(),
+                             saved_overlap.data(), overlap_fits.data(), lum.gz.data()};
         for (int g0 = 0; g0 < NR; g0 += BL) {
             const int g1 = std::min(NR, g0 + BL), L = g1 - g0;
             const auto accumulate = [&](std::size_t s, float* aR, float* aRW, float* aR2, float* aRW2) {
@@ -2016,8 +2051,15 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         Rr.ensure(blk); RWr.ensure(blk);
         if (sharp) R2r.ensure(blk), RW2r.ensure(blk);
     }
+    if (common_columns.width) {
+        const auto rows = static_cast<std::size_t>(BL) * H;
+        saved_overlap.ensure(rows * common_columns.count());
+        overlap_fits.ensure(rows);
+        if (!overlap_gz.size()) overlap_gz.upload(lum.gz.data(), lum.gz.size());
+    }
     const GridBuffers gb{R.data(), RW.data(), R2.data(), RW2.data(), Rr.data(), RWr.data(), R2r.data(), RW2r.data(), Wp.data(), Wp2.data(),
-                         Aha.data(), Bha.data(), Atot.data(), Btot.data(), Aha2.data(), Bha2.data(), Atot2.data(), Btot2.data()};
+                         Aha.data(), Bha.data(), Atot.data(), Btot.data(), Aha2.data(), Bha2.data(), Atot2.data(), Btot2.data(),
+                         saved_overlap.data(), overlap_fits.data(), overlap_gz.data()};
     S.ensure(sino_n); W.ensure(sino_n);
     // sweeps: one Fourier step per chain -> cache the spectra (filter + inverse per chain); else the intensity
     bool spectral = K > 1;

@@ -889,6 +889,7 @@ class PySliceReconstructor {
         f("n_grid", cfg.n_grid);
         f("angular_tolerance_steps", cfg.angular_tolerance_steps);
         f("luminosity_repartition", cfg.luminosity_repartition);
+        f("quadratic_overlap", cfg.quadratic_overlap);
         f("x_interp", cfg.x_interp);
         f("sharpness_weighting", cfg.sharpness_weighting);
         f("sharp_f", cfg.sharp_f);
