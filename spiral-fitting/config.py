@@ -26,6 +26,8 @@ _ENUMS = {
     "loss_gap_fine_residual_norm": ["l2", "l1"],
     "loss_gap_surface_smoothness_space": ["table", "slice"],
     "dt_target_mode": ["strip_median", "whole_object_quantile"],
+    "loss_flow_strain_hinge_mode": ["eig", "zz", "map", "sv"],
+    "optimizer_flow_shared_second_moment_mode": ["stage", "channel", "tensor"],
     "spiral_outward_sense": ["CW", "ACW"],
 }
 
@@ -418,6 +420,31 @@ class Config:
         self.optimizer_flow_lazy_moments = False
         self.optimizer_flow_shared_second_moment = False
         self.optimizer_flow_shared_second_moment_clip_quantile = 0.99
+        # Sharing blocks of the shared second moment: "stage" (per flow slab,
+        # all components; the original behaviour), "channel" (per slab and
+        # vector component) or "tensor" (whole lattice); and a step gain.
+        self.optimizer_flow_shared_second_moment_mode = "stage"
+        self.optimizer_flow_shared_second_moment_gain = 1.0
+        # Exponential moving average of the model parameters (decay 0 = off),
+        # updated after every optimizer step from the start step on; the final
+        # checkpoint and outputs use the averaged weights and the raw final
+        # weights are saved as checkpoint_<suffix>_raw.ckpt.
+        self.optimizer_flow_ema_decay = 0.0
+        self.optimizer_flow_ema_start_step = 0
+        # Coarse-to-fine schedule of the along-sheet smoothing width: from the
+        # initial width (0 = no schedule) geometrically down to
+        # optimizer_flow_grad_smoothing_sigma_voxels at schedule_steps.
+        self.optimizer_flow_grad_smoothing_initial_sigma_voxels = 0.0
+        self.optimizer_flow_grad_smoothing_schedule_steps = 0
+        # Extra Gaussian smoothing of the z-component gradient only, along z,
+        # around rings and across rings (0 = off); applied after the regular
+        # smoothing, independent of optimizer_flow_grad_smoothing.
+        self.optimizer_flow_grad_smoothing_z_channel_sigma_voxels = 0.0
+        # Coarse-first schedule: for the first N steps the low-resolution
+        # lattice trains at optimizer_flow_coarse_first_lr_scale and the
+        # high-resolution one is frozen (0 = off).
+        self.optimizer_flow_coarse_first_steps = 0
+        self.optimizer_flow_coarse_first_lr_scale = 0.2
         self.optimizer_flow_grad_clip_median_multiple = 0.0
         self.model_num_flow_integration_steps = 3
         self.model_flow_integration_solver = "rk4"
@@ -578,6 +605,27 @@ class Config:
         self.dense_normals_finite_difference_epsilon = 8.0
         self.fiber_directions_finite_difference_epsilon = 8.0
         self.model_sym_dirichlet_finite_difference_epsilon = 4.0
+        # 'hard': per-sample energy clamped at 100 (no gradient past it); 'log': logarithmic growth past 100.
+        self.loss_sym_dirichlet_cap_mode = "hard"
+        # Scale the flow field's z-channel optimiser step by (radial flow extent / z flow extent), so a step
+        # moves a point the same number of voxels along z as radially whatever the z window.
+        self.optimizer_flow_z_step_isotropic = False
+        self.optimizer_flow_z_step_factor = 1.0
+        # Targeted dead-zone penalty on extreme flow strain rate (flow_strain.py): mean over random flow-cylinder
+        # points of relu(|rate| - threshold)^2, rate = eigenvalues of the symmetric physical velocity gradient
+        # per slab ('eig') or d u_z / d z ('zz'), in 1/unit flow time (a rate r held over a slab is a factor exp(r)
+        # local stretch). 0 weight disables it.
+        self.loss_weight_flow_strain_hinge = 0.0
+        self.loss_flow_strain_hinge_threshold = 1.5
+        self.loss_flow_strain_hinge_mode = "zz"
+        self.loss_flow_strain_hinge_fd_epsilon = 1.0
+        self.loss_flow_strain_hinge_z_margin = 64.0
+        self.sample_count_flow_strain_hinge_points = 32768
+        # mode 'map': hinge on |log(d sz / d z)| of the integrated slice -> spiral map (central difference of
+        # loss_flow_strain_hinge_map_epsilon voxels) beyond loss_flow_strain_hinge_map_threshold; mode 'sv': the same
+        # hinge on |log sigma_i|, sigma_i the singular values of the flow diffeomorphism's Jacobian (rotation-invariant).
+        self.loss_flow_strain_hinge_map_threshold = 2.0
+        self.loss_flow_strain_hinge_map_epsilon = 0.5
         self.optimizer_weight_decay_gap_expander = 0.01
         self.optimizer_weight_decay_flow_field = 0.0
         self.loss_start_patch_dt = 25000

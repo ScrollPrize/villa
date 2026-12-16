@@ -122,6 +122,14 @@ class LazyMomentAdamW(torch.optim.AdamW):
     of the active gradients' mean square. Full per-entry moments remain
     stored; sharing the denominator does not reduce optimizer-state memory.
 
+    ``shared_second_moment_mode`` chooses the sharing blocks: 'stage' (the
+    default above: one denominator per leading slab, all components),
+    'channel' (one per slab and vector component, so a component whose
+    gradients are systematically larger, e.g. the box-normalised z channel of
+    a tall flow box, is not stepped faster than the others) or 'tensor' (one
+    for the whole parameter). ``shared_second_moment_gain`` multiplies the
+    shared-denominator update (1 = none).
+
     After a custom step, ``conditioning_stats[param]`` holds device tensors:
     ``scale`` (the shared bias-corrected denominator per slab, or None),
     ``update_rms`` (RMS over nonzero gradient updates per slab/component,
@@ -187,9 +195,20 @@ class LazyMomentAdamW(torch.optim.AdamW):
         self._custom_step(group, param, grad, masked=True, shared=False)
 
     @staticmethod
-    def _shared_second_moment(exp_avg_sq, quantile):
-        """Winsorised mean over positive second-moment entries, per slab."""
-        planes = _stage_view(exp_avg_sq)
+    def _shared_second_moment(exp_avg_sq, quantile, mode='stage'):
+        """Winsorised mean over positive second-moment entries, per sharing
+        block: per slab ('stage'), per slab and component ('channel', the
+        result reshaped [stages, components]) or one block ('tensor')."""
+        if mode == 'channel':
+            stages = _stage_view(exp_avg_sq).shape[0]
+            components = _num_components(exp_avg_sq)
+            planes = exp_avg_sq.reshape(stages * components, -1)
+        elif mode == 'tensor':
+            planes = exp_avg_sq.reshape(1, -1)
+        elif mode == 'stage':
+            planes = _stage_view(exp_avg_sq)
+        else:
+            raise ValueError(f'unknown shared_second_moment_mode {mode!r}')
         stride = _subsample_stride(planes.shape[1])
         hi = float_hi(planes.device)
         shared_sq = torch.zeros(planes.shape[0], dtype=hi, device=planes.device)
@@ -213,6 +232,8 @@ class LazyMomentAdamW(torch.optim.AdamW):
                     chunk = torch.minimum(chunk, cap)
                 total += chunk.sum(dtype=hi)
             shared_sq[index] = total / count.clamp(min=1.0)
+        if mode == 'channel':
+            return shared_sq.view(stages, components)
         return shared_sq
 
     def _custom_step(self, group, param, grad, masked, shared):
@@ -258,18 +279,28 @@ class LazyMomentAdamW(torch.optim.AdamW):
         cells = numel // (stages * components)
 
         shared_denom = None
+        mode = group.get('shared_second_moment_mode', 'stage') or 'stage'
         if shared:
             shared_sq = self._shared_second_moment(
                 state['exp_avg_sq'],
-                group.get('shared_second_moment_clip_quantile', DEFAULT_CLIP_QUANTILE))
+                group.get('shared_second_moment_clip_quantile', DEFAULT_CLIP_QUANTILE),
+                mode)
             shared_denom = (shared_sq.sqrt() / bias_correction2_sqrt + eps).to(param.dtype)
+            gain = float(group.get('shared_second_moment_gain', 1.0))
+            if gain != 1.0:
+                shared_denom = shared_denom / gain
+            if mode == 'tensor':
+                shared_denom = shared_denom.expand(stages)
 
         hi = float_hi(param.device)
         update_sumsq = torch.zeros(stages, components, dtype=hi, device=param.device)
         update_count = torch.zeros_like(update_sumsq, dtype=count_dtype(param.device))
         for stage in range(stages):
-            denom_scalar = None if shared_denom is None else shared_denom[stage]
+            denom_stage = None if shared_denom is None else shared_denom[stage]
             for component in range(components):
+                denom_scalar = denom_stage
+                if denom_stage is not None and denom_stage.dim() == 1:
+                    denom_scalar = denom_stage[component]
                 base = (stage * components + component) * cells
                 for start in range(base, base + cells, _CHUNK_ELEMENTS):
                     stop = min(start + _CHUNK_ELEMENTS, base + cells)

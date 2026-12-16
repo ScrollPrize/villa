@@ -1252,3 +1252,26 @@ class BSplineCylindricalFlowField(CylindricalFlowField):
         weights = wz[:, None, None, :] * wp[None] * wr[None, None]  # 4z, 4p, 4r, n
         sampled = (values * weights[None]).sum(dim=(1, 2, 3))  # 3, n local components
         return _cylindrical_local_to_cartesian(sampled, phi, orig_shape)
+
+
+def smooth_z_component_grad_(field, sigma_hr_cells):
+    """Gaussian-smooth only the z component (component 0) of both lattices'
+    gradients in place, at ``sigma_hr_cells`` nominal high-resolution cells
+    (coarse cells are spatial_scale_factor times larger). Cylindrical
+    lattices are smoothed along z, around each ring and across rings at that
+    one width (flow_grad_smoothing.smooth_cylindrical_); Cartesian / B-spline
+    lattices isotropically. Each slab is smoothed separately."""
+    cylindrical = isinstance(field, CylindricalFlowField)
+    if cylindrical:
+        tables = ((field._lr_num_phi, field._lr_offsets), (field._hr_num_phi, field._hr_offsets))
+    for level, flow in enumerate(field.flows):
+        if flow.grad is None:
+            continue
+        width = float(sigma_hr_cells) / (field.spatial_scale_factor if level == 0 else 1)
+        for stage in range(flow.grad.shape[0]):
+            component = flow.grad[stage, 0:1]  # contiguous view
+            if cylindrical:
+                num_phi, offsets = tables[level]
+                flow_grad_smoothing.smooth_cylindrical_(component, num_phi, offsets, width, width)
+            else:
+                flow_grad_smoothing.smooth_cartesian_(component, width)
