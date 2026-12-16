@@ -44,6 +44,8 @@ to protect the four vertices two cells from (25, 17), use
 
 Each pair is a zero-based **[column, row]** on the input surface grid, before
 padding. Use a small set of visible vertices you have checked against the scan.
+In a registered volume, X or Y can be negative. GrowPatch treats a coordinate
+of exactly -1 or a nonpositive Z as missing in the output grid.
 The solver can still move the rest of the patch. A nearby fixed vertex can
 limit how closely the patch fits a correction, so check the result in section.
 

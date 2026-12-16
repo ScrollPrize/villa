@@ -2983,12 +2983,13 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                         throw std::invalid_argument("protected_vertices needs integer [column, row] pairs in the input grid");
                     const cv::Point input(cell[0].get<int>(), cell[1].get<int>());
                     const auto work = input + resume_area.tl();
-                    if ((!mask.empty() && !mask(input)) || (!marker.empty() && marker(input)) ||
-                        !(trace_params.state(work) & STATE_LOC_VALID))
-                        throw std::invalid_argument("protected_vertices cannot include masked or missing vertices");
                     auto& point = trace_params.dpoints(work);
+                    // A registered input can be visible but fail the output mask in finish_resume_surface.
+                    if ((!mask.empty() && !mask(input)) || (!marker.empty() && marker(input)) ||
+                        !(trace_params.state(work) & STATE_LOC_VALID) || !vc::geometry::validSurfacePoint(point))
+                        throw std::invalid_argument("protected_vertices cannot include masked or missing vertices");
                     auto& vertex = trace_data.protected_vertices.emplace_back();
-                    vertex.configure({point[0], point[1], point[2]});
+                    vertex.configure({point[0], point[1], point[2]}, false);
                     vertex.bind(point.val);
                 }
             }

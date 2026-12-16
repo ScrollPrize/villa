@@ -641,6 +641,29 @@ TEST_CASE("A correction can hold selected input vertices while its neighbors mov
     params["protected_vertices"] = {{excluded.x, excluded.y}};
     CHECK_THROWS_AS(std::unique_ptr<QuadSurface>(tracer(*volume.array, 1.f, {64, 64, 64}, params,
                                                       1.f, &marked, {}, {}, corrections)), std::invalid_argument);
+    // A registered view can place valid vertices at negative coordinates.
+    cv::Mat_<cv::Vec3f> registered = original.clone();
+    for (auto& point : registered)
+        if (point[0] != -1) point[0] -= 52.5f;
+    QuadSurface view(registered, {0.25f, 0.25f});
+    view.id = "registered";
+    view.setChannel("generations", cv::Mat_<uint16_t>(original.size(), uint16_t(1)));
+    PointCollections pull;
+    pull.addCollection("pull");
+    pull.addPoint("pull", {-4.5f, 44.f, 70.f});
+    params["protected_vertices"] = {{pin.x, pin.y}};
+    std::unique_ptr<QuadSurface> fromView(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, &view, {}, {}, pull));
+    REQUIRE(fromView);
+    CHECK(fromView->rawPoints()(shifted(*fromView, pin)) == registered(pin));
+    CHECK(fromView->vertexMask()(shifted(*fromView, pin)) == 255);
+    // A transform can also give a visible input coordinates that the output
+    // mask would discard. Never report such a vertex as protected.
+    for (const auto& point : {cv::Vec3f(52, -1, 64), cv::Vec3f(52, 44, 0), cv::Vec3f(52, 44, -0.5f)}) {
+        (*view.rawPointsPtr())(pin) = point;
+        view.invalidateCache();
+        CHECK_THROWS_AS(std::unique_ptr<QuadSurface>(tracer(*volume.array, 1.f, {64, 64, 64}, params,
+                                                          1.f, &view, {}, {}, pull)), std::invalid_argument);
+    }
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
