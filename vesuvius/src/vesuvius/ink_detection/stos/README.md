@@ -112,3 +112,5 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--tifxyz /path/to/segment \
 	--out /path/to/pred.tif
 ```
+
+Pass `--blend-window {gaussian,hann,uniform}` (default `gaussian`) to control how overlapping 3D windows are weighted during stitching; `hann` tapers tile borders with a 3D Hann window to reduce tile-boundary seams, and `uniform` weights all overlapping predictions equally.

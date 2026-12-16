@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,9 @@ from torch.nn import functional as F
 from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity, try_open_raw_zarr
 from vesuvius.ink_detection.stos.model import ink_logits, load_checkpoint, sample_field
 from vesuvius.ink_detection.volume_io import open_volume, read_bboxes_with_padding
+
+BLEND_WINDOWS = ("gaussian", "hann", "uniform")
+HANN_AXIS_EPS = 1e-4
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -25,6 +29,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--step", type=int, default=None)
+    parser.add_argument("--blend-window", choices=BLEND_WINDOWS, default="gaussian")
     parser.add_argument("--precision", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--cache-max-gb", type=float, default=None)
@@ -46,6 +51,64 @@ def gaussian_window_3d(
     axis_N = centers_N - (side - 1) / 2.0
     g_N = torch.exp(-(axis_N**2) / (2.0 * sigma**2))
     return g_N[:, None, None] * g_N[None, :, None] * g_N[None, None, :]
+
+
+def hann_window_3d(reach_side: int, device: torch.device) -> torch.Tensor:
+    """Return a strictly positive 3D symmetric Hann blending window."""
+    if reach_side < 1:
+        raise ValueError(f"reach_side must be >= 1, got {reach_side}")
+    if reach_side == 1:
+        return torch.ones((1, 1, 1), dtype=torch.float32, device=device)
+    t_N = torch.arange(reach_side, dtype=torch.float32, device=device) / float(reach_side - 1)
+    # Clamp the 1D Hann taper away from zero while keeping the 3D product separable
+    # (corner floor HANN_AXIS_EPS**3 = 1e-12 > 0 in float32) so outer faces/corners
+    # covered by only a single tile still get valid predictions without boosting
+    # edge-to-center weight ratios near bounding-box borders.
+    h_N = (0.5 * (1.0 - torch.cos(2.0 * math.pi * t_N))).clamp(min=HANN_AXIS_EPS)
+    return h_N[:, None, None] * h_N[None, :, None] * h_N[None, None, :]
+
+
+def blend_window_3d(
+    kind: str,
+    side: int,
+    reach_side: int,
+    device: torch.device,
+    *,
+    output_stride: int = 1,
+) -> torch.Tensor:
+    """Build a 3D blending weight volume for bbox tile stitching."""
+    if kind == "gaussian":
+        return gaussian_window_3d(side, reach_side, device, output_stride=output_stride)
+    if kind == "hann":
+        return hann_window_3d(reach_side, device)
+    if kind == "uniform":
+        if reach_side < 1:
+            raise ValueError(f"reach_side must be >= 1, got {reach_side}")
+        return torch.ones((reach_side, reach_side, reach_side), dtype=torch.float32, device=device)
+    raise ValueError(f"blend_window {kind!r}: expected one of {BLEND_WINDOWS}")
+
+
+def surface_blend_weights(
+    kind: str,
+    vox_S3: np.ndarray,
+    *,
+    side: int,
+    reach_scalar: float,
+) -> np.ndarray:
+    """Compute per-point blending weights inside a window for surface inference."""
+    if kind == "gaussian":
+        sigma = side / 8.0
+        half = (side - 1) / 2.0
+        return np.exp(-((vox_S3.astype(np.float64) - half) ** 2) / (2.0 * sigma**2)).prod(axis=-1)
+    if kind == "hann":
+        if reach_scalar <= 0.0:
+            return np.ones(len(vox_S3), dtype=np.float64)
+        u_S3 = np.clip(vox_S3.astype(np.float64) / reach_scalar, 0.0, 1.0)
+        h_S3 = np.maximum(0.5 * (1.0 - np.cos(2.0 * np.pi * u_S3)), HANN_AXIS_EPS)
+        return h_S3.prod(axis=-1)
+    if kind == "uniform":
+        return np.ones(len(vox_S3), dtype=np.float64)
+    raise ValueError(f"blend_window {kind!r}: expected one of {BLEND_WINDOWS}")
 
 
 def tile_starts(start: int, stop: int, span: int, step: int) -> list[int]:
@@ -128,7 +191,10 @@ def infer_bbox(
     device: torch.device,
     use_autocast: bool,
     output_stride: int = 1,
+    blend_window: str = "gaussian",
 ) -> np.ndarray:
+    if blend_window not in BLEND_WINDOWS:
+        raise ValueError(f"blend_window {blend_window!r}: expected one of {BLEND_WINDOWS}")
     z0, y0, x0, z1, y1, x1 = bbox_6
     side = model.config.view_side
     field_stride = model.config.field_stride
@@ -163,7 +229,13 @@ def infer_bbox(
 
     total_DHW = np.zeros(shape_3, dtype=np.float32)
     weight_DHW = np.zeros(shape_3, dtype=np.float32)
-    win_np_DHW = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
+    win_np_DHW = blend_window_3d(
+        blend_window,
+        side,
+        out_span,
+        device,
+        output_stride=output_stride,
+    ).cpu().numpy()
 
     with torch.no_grad():
         for i in range(0, len(grid_origins), batch_size):
@@ -220,7 +292,10 @@ def infer_surface(
     step: int,
     device: torch.device,
     use_autocast: bool,
+    blend_window: str = "gaussian",
 ) -> np.ndarray:
+    if blend_window not in BLEND_WINDOWS:
+        raise ValueError(f"blend_window {blend_window!r}: expected one of {BLEND_WINDOWS}")
     from vc_reader import tifxyz
 
     surface = tifxyz.read(tifxyz_dir, mask=False)
@@ -292,8 +367,6 @@ def infer_surface(
 
     total_P = np.zeros(P, dtype=np.float64)
     weight_P = np.zeros(P, dtype=np.float64)
-    sigma = side / 8.0
-    half = (side - 1) / 2.0
 
     with torch.no_grad():
         for i in range(0, len(windows_U3), batch_size):
@@ -342,9 +415,14 @@ def infer_surface(
                 vox_S3 = vox_I3[seen_I]
                 feat_SC = sample_field(field_BCDHW[k], vox_S3, stride)
                 logit_S = ink_logits(model.ink, feat_SC).cpu().numpy().astype(np.float64)
-                gauss_S = np.exp(-((vox_np_I3[seen_np_I].astype(np.float64) - half) ** 2) / (2.0 * sigma**2)).prod(axis=-1)
-                total_P[idx_S] += gauss_S * logit_S
-                weight_P[idx_S] += gauss_S
+                weights_S = surface_blend_weights(
+                    blend_window,
+                    vox_np_I3[seen_np_I],
+                    side=side,
+                    reach_scalar=reach_scalar,
+                )
+                total_P[idx_S] += weights_S * logit_S
+                weight_P[idx_S] += weights_S
 
     prob_HW = np.full(defined_HW.shape, np.nan, dtype=np.float32)
     seen_P = weight_P > 0
@@ -419,6 +497,7 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             use_autocast=use_autocast,
             output_stride=args.output_stride,
+            blend_window=args.blend_window,
         )
         out_u8_DHW = np.rint(np.clip(prob_DHW, 0.0, 1.0) * 255.0).astype(np.uint8)
         if args.out.suffix == ".npz":
@@ -445,6 +524,7 @@ def main(argv: list[str] | None = None) -> None:
         step=step,
         device=device,
         use_autocast=use_autocast,
+        blend_window=args.blend_window,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.suffix == ".npz":
