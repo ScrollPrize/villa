@@ -257,6 +257,13 @@ WindingSurface traceWindingSurface(const WindingField& field, const Point& seed,
 
 // How many pairs of the surface's triangles pass through each other: an edge of one pierces the other. Each quad
 // of four placed points is two triangles, split from its first point; triangles with a common point do not count.
+// `part` and the field it lies in (WindingField::under) as one field on the part's grid: the part's nodes, and at
+// the places of the blocks (8 a side) within `reach` cells of the surface's points the part's own values, elsewhere
+// the other field's between its nodes. With `fresh`, the places there that neither has a field at (two or more from
+// the box's border) get nodes too: the field's continuation, each from the nearest node with a field and that node's
+// slope, then those nodes alone solved for the least squared second differences, the others fixed. No samples take part.
+WindingField continuedWindingField(const WindingField& part, const WindingSurface& surface, int64_t reach, bool fresh, std::size_t workers);
+
 int64_t windingSurfaceSelfIntersections(const WindingSurface& surface, std::size_t workers);
 
 // How far from a point the samples are that hold the field there: the support of the field at the point, voxels.

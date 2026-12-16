@@ -12,8 +12,19 @@
 // either side as the slab is thick, and the sheets lie flat in it; the samples elsewhere are left out.
 #include "vc_object_store/geometry/WindingField.hpp"
 #include <functional>
+#include <span>
+#include <string>
 
 namespace vc::geometry {
+
+// The holes of a surface of `rows` x `columns` points: the points not placed (`valid` 0) that are not joined to its
+// border over such points. `points`: how many; the rows and columns they span; `first`: one of them (-1: none).
+struct WindingHoles {
+    std::int64_t points = 0, first = -1, rows[2] = {-1, -1}, columns[2] = {-1, -1}, across = 0;
+    // "<points> points not placed inside it, in rows ... columns ...; the first at row ..., column ...".
+    std::string told() const;
+};
+WindingHoles windingSurfaceHoles(std::int64_t rows, std::int64_t columns, std::span<const std::uint8_t> valid);
 
 struct WindingSlabOptions {
     double cell = 20;      // spacing of the base nodes, level-0 voxels
@@ -62,7 +73,9 @@ WindingSurface cylinderSection(std::span<const double> xyz, const std::function<
 // `firm` more on what of it is past that of a cell with sides `band` of the step longer.
 // `stall`: the fit ends once its energy has fallen by less than this share of itself over five steps.
 // `stretch`, `pullLine`: the fit's steps (geometry/WindingSurfaceFitKernels.hpp, SurfaceFit).
-struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1, stall = 3e-3; bool stretch = false, pullLine = true; };
+// `edge` > 0, cells of the field: the fit ends where a point comes that near to the end of the field's nodes, but
+// one that starts there (WindingSurfaceFitReport::edge), for its caller to build the nodes anew around the surface and fit on.
+struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1, stall = 3e-3; bool stretch = false, pullLine = true; double edge = 0; };
 
 // `start` with its points moved within it until its cells are squares of side `step`, as nearly as the sheet's
 // shape lets them (the least symmetric Dirichlet energy). Its unplaced points are continued from the placed ones.
@@ -89,6 +102,8 @@ struct WindingSurfaceFitReport {
     std::int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
     std::int64_t passes = 0, regionSteps = 0, regionTaken = 0;  // region passes, their tiles' steps, of those taken
     std::int64_t stretched = 0;  // steps taken longer than whole (WindingSurfaceCells::stretch)
+    std::int64_t edge = 0;  // > 0: the fit ended at the end of the field's nodes (WindingSurfaceCells::edge), that many points there
+    std::int64_t rebuilt = 0;  // solveWindingBand: how often a stage's fit had its nodes built anew
 };
 WindingSurface evenWindingSurface(const WindingSurface& start, double step, std::size_t workers,
                                   const WindingField* field = nullptr, double level = 0, double spacing = 0, double pull = 0,
@@ -119,6 +134,10 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
 // voxels toward rising windings and `firstBandUnder` toward falling ones), then refines the surface twofold (but after
 // the last) and fits it to the field's level set 0 (evenWindingSurface with `pull`, `bend`, `fold`, `reach` in cells
 // and `surface` cell weights). The field's own terms: `bendChange`, `twist`, `twistFree`, `tolerance`.
+// After the first stage the nodes follow the surface through the fit: where a point comes within two cells of the
+// end of its field's nodes the fit stops, the nodes missing within eight cells of those points are added as the
+// field's continuation (continuedWindingField: no samples take part), and the fit goes on. A point no nodes can be
+// added for (the box's border) does not stop the fit.
 struct WindingBandOptions {
     int stages = 4, levels = 2;
     double cells = 4, firstBand = 0, firstBandUnder = 0;

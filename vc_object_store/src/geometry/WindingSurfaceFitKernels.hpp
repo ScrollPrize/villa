@@ -41,10 +41,16 @@ struct SurfaceFit {
     bool pullLine = false;
     int sweeps = 0;  // region sweeps after each Newton step (see fitSurface); 0: none
     const uint8_t* held = nullptr;  // rows x columns, host: nonzero where a point stays where it is (none: all move)
+    // > 0, cells of the field: the fit ends before the step at which a point that moves has no nodes at its place or
+    // that far from it along an axis (SurfaceFitOutcome::edge), so its caller builds the nodes anew around the surface
+    // and fits on. A step moves a point by a cell at most. Where the lattice ends (its rim of two cells) does not count, nor does a
+    // point that is there at the fit's start: the nodes as built do not reach it.
+    double edge = 0;
     const uint8_t* slide = nullptr;  // rows x columns, host: nonzero where a point moves only within the surface (none: freely)
 };
 struct SurfaceFitOutcome {
     int64_t steps = 0, iterations = 0; double energy = 0; bool settled = true;
+    int64_t edge = 0;  // > 0: ended at the end of the field's nodes (SurfaceFit::edge), that many points there
     // Of the Newton steps: taken whole, taken shortened by the line search, taken as the whole step scaled to the limits,
     // down the slope alone, not taken; and the mean share of the points the per-point limits held back.
     int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
@@ -182,6 +188,28 @@ struct InField {
         out[i] = (!among || among[i] > 0) && sampleField(lattice, places, values, x + 3*i, value, gradient) ? 1. : 0.;
     }
 };
+// 1 where point i moves and the field's nodes end at it or within `cells` cells of it along an axis (SurfaceFit::edge).
+struct AtEdge {
+    Lattice lattice; Places places; const double* values; const uint8_t* held; const double* x; double cells;
+    VC_WINDING_FIELD_FN double operator()(int64_t i) const {
+        if (held && held[i]) return 0.;
+        for (int probe = 0; probe < 7; ++probe) {
+            double p[3] = {x[3*i], x[3*i + 1], x[3*i + 2]}, value, gradient[3];
+            if (probe) p[(probe - 1) / 2] += (probe & 1 ? 1. : -1.) * cells * lattice.cell;
+            if (sampleField(lattice, places, values, p, value, gradient)) continue;
+            bool beyond = false;
+            for (int a = 0; a < 3; ++a) {
+                const double g = a == 2 ? lattice.layer(p[a]) : (p[a] - lattice.origin[a]) / lattice.cell;
+                beyond = beyond || !(g >= 2) || !(g < double(lattice.shape[a] - 3));  // the lattice's rim has no nodes
+            }
+            if (!beyond) return 1.;
+        }
+        return 0.;
+    }
+};
+// AtEdge of every point, and of the points that `start` has none at.
+struct MarkEdge { AtEdge of; double* out; VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[i] = of(i); } };
+struct NewEdge { AtEdge of; const double* start; VC_WINDING_FIELD_FN double operator()(int64_t i) const { return start[i] > 0 ? 0. : of(i); } };
 // The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
 struct PullSlope {
     Lattice lattice; Places places; const double* values; double level, near, pull, reach; const double* pulled; const double* x; double* slope; double* rise; double* share;
@@ -835,6 +863,10 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // A tile settles when its full step's predicted drop is below `converge` of the energy per tile.
     constexpr int stallCycles = 5;
     constexpr double converge = 1e-3;
+    // The points at the end of the field's nodes as the fit starts (SurfaceFit::edge).
+    const AtEdge atEdge{lattice, places, values.data(), fit.held ? held.data() : nullptr, at.data(), fit.edge};
+    auto edgeStart = backend.template array<double>(fit.edge > 0 ? count : 0);
+    if (fit.edge > 0) backend.each(count, MarkEdge{atEdge, edgeStart.data()});
     const double stallDrop = fit.stall;
     std::vector<double> was;  // the energy before each cycle
     for (;; ++outcome.steps) {
@@ -846,6 +878,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
             now = backend.sum(count, Both{shareShape.data(), sharePull.data()});
         }
         was.push_back(now);
+        if (fit.edge > 0) if (const double there = backend.sum(count, NewEdge{atEdge, edgeStart.data()}); there > 0) { outcome.edge = int64_t(there); break; }
         if (outcome.steps >= stallCycles && was[size_t(outcome.steps - stallCycles)] - now <= stallDrop * std::abs(now)) break;
         globalStep();
         if (regional) {

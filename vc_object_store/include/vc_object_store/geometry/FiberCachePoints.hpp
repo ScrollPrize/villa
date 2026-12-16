@@ -29,5 +29,8 @@ struct FiberCachePoints {
 // lifted as far as a lift reaches, can fall in are not read.
 FiberCachePoints fiberCachePoints(const FiberCacheView& view, const WindingSeam& seam, const Point& low, const Point& high, bool unlifted = false,
                                   std::size_t workers = 1, bool normals = false);
+// All the points of the view's `blocks` (indices of its block table), H by block then V by block.
+FiberCachePoints fiberCachePoints(const FiberCacheView& view, const WindingSeam& seam, std::span<const int64_t> blocks, bool unlifted = false,
+                                  std::size_t workers = 1, bool normals = false);
 
 }  // namespace vc::geometry

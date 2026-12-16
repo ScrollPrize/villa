@@ -8,8 +8,10 @@
 // fibers of the windings around the section's own, the surface fitted to its level set 0. No section knows of another,
 // so they run in any order and in separate processes (`first`, `count`); vc_winding_stitch joins them in the overlaps.
 //
-// Fibers: the cache's points (FiberCachePoints.hpp; V points also without a lift), each weighted by its fiber's
-// contradiction of the map (windingMapFiberWeights). A point's winding relative to the section's sheet: its turn
+// Fibers: the cache's points (FiberCachePoints.hpp; V points also without a lift; read section by section, each its own
+// box of the cache: no point arrays of the whole scroll), each weighted by its fiber's
+// contradiction of the map: the weight the map's run wrote for it (vc_winding_map with fiber_weights: fibers.csv beside
+// map.npz, levels/fibers_<cell>.csv beside levels/map_<cell>.npz; without that file the run fails). A point's winding relative to the section's sheet: its turn
 // (winding + map offset + phase) less the section's turn at its phase; H points within `windings` hold the field at
 // that value, V points bound it between their layer and the next (at the traced point and `v_clearance` of the way to
 // the lifted one), as vc_winding_surface's.
@@ -30,7 +32,6 @@
 //              windings (2.5), map_limit (none: with it, sections only where the map's median error per turn is at most this,
 //              windings; a section with a turn over 0.5 is told in any case; the unwrap starts at the first turn within
 //              the limit whose radius is beyond the first stage's band and a cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface}
-//   weights    {width (3), window (192)}: the fibers' weights (WindingMapOptions fiberWidth, fiberWindow)
 //   field      as vc_winding_surface's (WindingOptionsJson.hpp), and v_clearance (0.1), v_weight (1), v_offset_weight (1)
 //   band       as vc_winding_surface's (stages, levels, cells, pull, ...)
 //   device     CUDA device of the field solves and fits (-1: CPU), workers (32)
@@ -73,6 +74,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -116,12 +118,8 @@ int run(const Json& cfg)
     const auto host = vc::geometry::readFiberCache(cfg.at("cache").get<std::string>(), workers);
     const auto seam = vc::objects::fiberCacheSeam(host.info);
     const double interval = host.info.interval;
-    const Point everywhere{1e300, 1e300, 1e300};
     // With a crop: the sheet through the box's centre, where it is in the box.
     std::array<double, 2> cropTurns{}, cropHeights{};
-    // The part of the cache that is read: with a crop its sheet and as far around it as its sections take samples from
-    // (the fibers' weights and the map's error by turn are then of those points alone).
-    Point readLow{-1e300, -1e300, -1e300}, readHigh = everywhere;
     if (cfg.contains("crop")) {
         // Its heights, and the turns around the centre's
         // over which the spiral (at the centre's height, in steps of 1/1000 turn) stays in the box's x and y.
@@ -153,103 +151,111 @@ int run(const Json& cfg)
         while (b + 1 < probe.size() && inside(b + 1)) ++b;
         cropTurns = {ring.coils[a], ring.coils[b]};
         cropHeights = {centre[2] - size, centre[2] + size};
-        // The sheet in the volume (the map is not isometric: not the box), and around it the sections' margin and the windings they take samples of.
-        const double across = sectionCfg.value("margin", 300.) + (sectionCfg.value("windings", 2.5) + 3) * map.pitch;
-        const auto sheet = map.spiral(std::vector<double>(probe.begin() + std::ptrdiff_t(a), probe.begin() + std::ptrdiff_t(b) + 1), {cropHeights[0], centre[2], cropHeights[1]}, workers);
-        readLow = everywhere; readHigh = {-1e300, -1e300, -1e300};
-        for (const auto& p : sheet.vertices) if (finite(p)) for (std::size_t axis = 0; axis < 3; ++axis) {
-            readLow[axis] = std::min(readLow[axis], p[axis] - across); readHigh[axis] = std::max(readHigh[axis], p[axis] + across);
-        }
         tell("crop: turn " + std::to_string(ring.coils[nearest]) + " nearest the centre (" + std::to_string(best) + " voxels off), turns " + std::to_string(cropTurns[0]) + " to " + std::to_string(cropTurns[1]) + ", z " +
              std::to_string(cropHeights[0]) + " to " + std::to_string(cropHeights[1]));
     }
-    auto points = vc::geometry::fiberCachePoints(host.view(), seam, readLow, readHigh, true, workers);
-    // With a turn range or a crop: only the points that can be samples of its sections (their fibers' weights then from
-    // those alone).
-    if (cfg.contains("turn_range") || cfg.contains("crop")) {
-        const bool crop = cfg.contains("crop");
-        const double from = (crop ? cropTurns[0] : cfg.at("turn_range").at(0).get<double>()) - sectionCfg.value("windings", 2.5) - 3;
-        const double to = (crop ? cropTurns[1] : cfg.at("turn_range").at(1).get<double>()) + sectionCfg.value("windings", 2.5) + 3;
-        std::vector<std::size_t> kept;
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            const double c = points.winding[i] + double(map.offset) + points.phase[i];
-            if (c >= from && c <= to) kept.push_back(i);
-        }
-        points = points.select(kept);
-    }
-    const std::size_t count = points.size();
-    tell("cache loaded: " + std::to_string(count) + " points");
+    const auto cache = host.view();
+    tell("cache read: " + std::to_string(cache.hCount) + " H and " + std::to_string(cache.vCount) + " V points in " + std::to_string(cache.blockCount) + " blocks");
     Json report{{"map", cfg.at("map")}, {"cache", cfg.at("cache")}, {"interval", interval}, {"step", step}, {"coarse_step", coarseStep}};
 
-    // The fibers' weights against the map, from the points as the map takes them (H and lifted V); a V point without
-    // a lift has its fiber's.
-    std::vector<double> weight(count, 1.);
+    // The fibers' weights against the map, as the map's run wrote them: fibers.csv beside map.npz, fibers_<cell>.csv
+    // beside map_<cell>.npz (its lines: fiber, points, weight, ...), by the cache's fiber. A fiber the map's run had
+    // no point of has 1.
+    std::vector<float> fiberWeight;
+    const auto weightOf = [&](int64_t fiber) { return fiber >= 0 && std::size_t(fiber) < fiberWeight.size() ? double(fiberWeight[std::size_t(fiber)]) : 1.; };
     {
-        std::vector<std::size_t> lifted;
-        for (std::size_t i = 0; i < count; ++i) if (points.lifted[i]) lifted.push_back(i);
-        std::vector<double> xyz(3 * lifted.size()), winding(lifted.size()), phase(lifted.size());
-        std::vector<int64_t> fiber(lifted.size());
-        for (std::size_t k = 0; k < lifted.size(); ++k) {
-            const auto i = lifted[k];
-            std::copy(points.xyz.begin() + std::ptrdiff_t(3 * i), points.xyz.begin() + std::ptrdiff_t(3 * i + 3), xyz.begin() + std::ptrdiff_t(3 * k));
-            winding[k] = points.winding[i]; phase[k] = points.phase[i]; fiber[k] = points.fiber[i];
-        }
-        vc::geometry::WindingMapOptions o;
-        const Json w = cfg.value("weights", Json::object());
-        o.fiberWidth = w.value("width", o.fiberWidth); o.fiberWindow = w.value("window", o.fiberWindow); o.workers = workers;
-        Json weighed;
-        const auto liftedWeight = vc::geometry::windingMapFiberWeights(map, xyz, winding, phase, fiber, o, &weighed);
-        std::unordered_map<int64_t, double> ofFiber;
-        for (std::size_t k = 0; k < lifted.size(); ++k) { weight[lifted[k]] = liftedWeight[k]; ofFiber[fiber[k]] = liftedWeight[k]; }
-        for (std::size_t i = 0; i < count; ++i)
-            if (!points.lifted[i]) if (const auto f = ofFiber.find(points.fiber[i]); f != ofFiber.end()) weight[i] = f->second;
+        const std::filesystem::path mapFile = cfg.at("map").get<std::string>();
+        const std::string stem = mapFile.stem().string();
+        if (stem.rfind("map", 0) != 0) throw std::runtime_error("the map " + mapFile.string() + " is not named map[_<cell>].npz: its fibers' weights have no file");
+        const auto weightsPath = mapFile.parent_path() / ("fibers" + stem.substr(3) + ".csv");
+        std::ifstream file(weightsPath, std::ios::binary | std::ios::ate);
+        if (!file) throw std::runtime_error("the map's fiber weights " + weightsPath.string() + " are missing (vc_winding_map with fiber_weights writes them)");
+        std::string text(std::size_t(file.tellg()), '\0');
+        file.seekg(0); file.read(text.data(), std::streamsize(text.size()));
+        // In parts on the threads, each from the first line that starts in it.
+        const std::size_t parts = 4 * workers, each = text.size() / parts + 1;
+        std::vector<std::vector<std::pair<int64_t, float>>> read(parts);
+        std::vector<uint8_t> bad(parts, 0);
+        vc::objects::parallelFor(parts, workers, [&](std::size_t part) {
+            const char* const end = text.data() + text.size();
+            const char* at = text.data() + std::min(text.size(), part * each);
+            const char* const stop = text.data() + std::min(text.size(), (part + 1) * each);
+            const auto line = [&] { while (at < end && *at != '\n') ++at; if (at < end) ++at; };
+            if (!part || at[-1] != '\n') line();  // the header, or the line the part before reads
+            for (; at < stop; line()) {
+                int64_t id, number; float w;
+                auto got = std::from_chars(at, end, id);
+                if (got.ec == std::errc() && got.ptr < end) got = std::from_chars(got.ptr + 1, end, number);
+                if (got.ec == std::errc() && got.ptr < end) got = std::from_chars(got.ptr + 1, end, w);
+                if (got.ec != std::errc() || id < 0) { bad[part] = 1; return; }
+                read[part].push_back({id, w}); at = got.ptr;
+            }
+        });
+        if (std::any_of(bad.begin(), bad.end(), [](uint8_t b) { return b != 0; })) throw std::runtime_error("the map's fiber weights " + weightsPath.string() + ": a line is not fiber,points,weight,...");
+        int64_t most = -1; std::size_t fibers = 0;
+        for (const auto& part : read) { fibers += part.size(); for (const auto& [id, w] : part) most = std::max(most, id); }
+        fiberWeight.assign(std::size_t(most + 1), 1.f);
+        for (const auto& part : read) for (const auto& [id, w] : part) fiberWeight[std::size_t(id)] = w;
+        const Json weighed{{"file", weightsPath.string()}, {"fibers", fibers}};
         report["fiber_weights"] = weighed;
         tell("fiber weights: " + weighed.dump());
     }
 
-    // Each point's turn (winding + offset + phase), and the points by turn: in bins of 1/64 turn (a counting sort).
-    std::vector<double> coil(count);
-    double coilMin = HUGE_VAL, coilMax = -HUGE_VAL;
-    for (std::size_t i = 0; i < count; ++i) {
-        coil[i] = points.winding[i] + double(map.offset) + points.phase[i];
-        coilMin = std::min(coilMin, coil[i]); coilMax = std::max(coilMax, coil[i]);
-    }
-    constexpr double perCoil = 64;
-    const auto binOf = [&](double c) { return std::size_t(std::clamp(std::floor((c - coilMin) * perCoil), 0., (coilMax - coilMin) * perCoil)); };
-    std::vector<std::size_t> binStart(binOf(coilMax) + 2, 0), byCoil(count);
-    for (std::size_t i = 0; i < count; ++i) ++binStart[binOf(coil[i]) + 1];
-    for (std::size_t b = 1; b < binStart.size(); ++b) binStart[b] += binStart[b - 1];
-    {
-        auto next = binStart;
-        for (std::size_t i = 0; i < count; ++i) byCoil[next[binOf(coil[i])]++] = i;
-    }
-    // The points whose turn may be in [low, high]: those of the bins over it.
-    const auto coilRange = [&](double low, double high) {
-        const std::size_t a = low <= coilMin ? 0 : binOf(low), b = high >= coilMax ? binStart.size() - 1 : binOf(high) + 1;
-        return std::pair{binStart[a], binStart[b]};
-    };
-
-    // How well the map's spiral represents the fibers, per turn: of every 64th trusted H point (weight >= 1/2) the map's
-    // turn at it less the point's own; per whole turn the median |difference| (windings). A section with a turn over
-    // half a winding is told (the spiral may be no start for its fit there); with `map_limit`, one over that is left out.
+    // One pass over the cache's points, by block on the threads: per block the turns (winding + offset + phase) and
+    // phases of its points as traced (a section reads the blocks its samples can be in); the trusted H ones (weight
+    // >= 1/2) counted by whole turn, and how well the map's spiral represents the fibers, per turn: of every 64th
+    // trusted H point the map's turn at it less the point's own; per whole turn the median |difference| (windings).
+    // A section with a turn over half a winding is told (the spiral may be no start for its fit there); with
+    // `map_limit`, one over that is left out.
     const double mapLimit = sectionCfg.value("map_limit", HUGE_VAL);
     std::vector<double> mapError;  // per whole turn from 0: the median |difference|, NaN without points
+    constexpr int64_t turnsBelow = 64;  // the trusted counts start at turn -turnsBelow
+    std::vector<int64_t> trustedByTurn;
+    struct BlockTurns { float coilLow = HUGE_VALF, coilHigh = -HUGE_VALF, phaseLow = HUGE_VALF, phaseHigh = -HUGE_VALF; };
+    std::vector<BlockTurns> blockTurns(std::size_t(cache.blockCount));
     {
-        std::vector<std::size_t> sampled;
-        for (std::size_t i = 0; i < count; i += 64) if (!points.vertical[i] && weight[i] >= .5) sampled.push_back(i);
-        std::vector<double> difference(sampled.size(), NAN);
-        vc::objects::parallelFor(sampled.size(), workers, [&](std::size_t k) {
-            Point q;
-            const auto i = sampled[k];
-            if (map.canonical(points.at(i), q) && !map.hollow(points.at(i), q)) difference[k] = std::abs(map.coil(q) - coil[i]);
+        struct Sample { Point at; double coil, difference, weight; };
+        struct Part { std::vector<int64_t> trusted; std::vector<Sample> sampled; };
+        const std::size_t parts = std::min<std::size_t>(std::size_t(cache.blockCount), 16 * workers);
+        std::vector<Part> scanned(parts);
+        vc::objects::parallelFor(parts, workers, [&](std::size_t part) {
+            Part& my = scanned[part];
+            for (auto b = std::size_t(cache.blockCount) * part / parts; b < std::size_t(cache.blockCount) * (part + 1) / parts; ++b) {
+                const auto& block = cache.blocks[b];
+                BlockTurns& turns = blockTurns[b];
+                const auto place = [&](const uint16_t* xyz, const int16_t* winding, int64_t i, Point& at) {
+                    float p[3];
+                    vc::geometry::FiberCacheView::position(block, xyz, i, p);
+                    at = {p[0], p[1], p[2]};
+                    const double phase = seam.windingPhase(at), coil = double(winding[i]) + double(map.offset) + phase;
+                    turns.coilLow = std::min(turns.coilLow, float(coil)); turns.coilHigh = std::max(turns.coilHigh, float(coil));
+                    turns.phaseLow = std::min(turns.phaseLow, float(phase)); turns.phaseHigh = std::max(turns.phaseHigh, float(phase));
+                    return coil;
+                };
+                Point at;
+                for (int64_t i = block.vFirst; i < block.vFirst + block.vCount; ++i) place(cache.vXyz, cache.vWinding, i, at);
+                for (int64_t i = block.hFirst; i < block.hFirst + block.hCount; ++i) {
+                    const double coil = place(cache.hXyz, cache.hWinding, i, at);
+                    const double w = weightOf(cache.hFiber[i]);
+                    if (w < .5) continue;
+                    const auto turn = std::size_t(std::max<int64_t>(0, int64_t(std::floor(coil)) + turnsBelow));
+                    if (my.trusted.size() <= turn) my.trusted.resize(turn + 1, 0);
+                    ++my.trusted[turn];
+                    if (i % 64 || coil < 0) continue;
+                    Point q;
+                    if (map.canonical(at, q) && !map.hollow(at, q)) my.sampled.push_back({at, coil, std::abs(map.coil(q) - coil), w});
+                }
+            }
         });
-        std::vector<std::vector<double>> byTurn(std::size_t(std::max(0., std::ceil(coilMax))) + 1);
-        for (std::size_t k = 0; k < sampled.size(); ++k)
-            if (!std::isnan(difference[k]) && coil[sampled[k]] >= 0) byTurn[std::size_t(coil[sampled[k]])].push_back(difference[k]);
+        for (const Part& my : scanned) {
+            if (trustedByTurn.size() < my.trusted.size()) trustedByTurn.resize(my.trusted.size(), 0);
+            for (std::size_t t = 0; t < my.trusted.size(); ++t) trustedByTurn[t] += my.trusted[t];
+        }
+        std::vector<std::vector<double>> byTurn(std::size_t(std::max<int64_t>(1, int64_t(trustedByTurn.size()) - turnsBelow)) + 1);
+        for (const Part& my : scanned) for (const Sample& one : my.sampled) byTurn[std::size_t(one.coil)].push_back(one.difference);
         if (cfg.value("debug", false)) {
             std::ofstream file(out / "map_error.txt");
-            for (std::size_t k = 0; k < sampled.size(); ++k)
-                if (const auto p = points.at(sampled[k]); !std::isnan(difference[k])) file << p[0] << ' ' << p[1] << ' ' << p[2] << ' ' << coil[sampled[k]] << ' ' << difference[k] << ' ' << weight[sampled[k]] << '\n';
+            for (const Part& my : scanned) for (const Sample& one : my.sampled) file << one.at[0] << ' ' << one.at[1] << ' ' << one.at[2] << ' ' << one.coil << ' ' << one.difference << ' ' << one.weight << '\n';
         }
         mapError.assign(byTurn.size(), NAN);
         Json table = Json::array();
@@ -292,10 +298,16 @@ int run(const Json& cfg)
     if (cfg.contains("crop")) { coilLow = cropTurns[0]; coilHigh = cropTurns[1]; heightLow = cropHeights[0]; heightHigh = cropHeights[1]; }
     else if (cfg.contains("turn_range")) { coilLow = cfg.at("turn_range").at(0).get<double>(); coilHigh = cfg.at("turn_range").at(1).get<double>(); }
     else {
-        std::vector<double> trusted;
-        for (std::size_t i = 0; i < count; ++i) if (!points.vertical[i] && weight[i] >= .5) trusted.push_back(coil[i]);
-        std::sort(trusted.begin(), trusted.end());
-        coilLow = std::floor(trusted[trusted.size() / 10000]); coilHigh = std::ceil(trusted[trusted.size() - 1 - trusted.size() / 10000]);
+        // The whole turns of the trusted H points, without a ten-thousandth of them at either end.
+        int64_t all = 0;
+        for (const auto n : trustedByTurn) all += n;
+        if (!all) throw std::runtime_error("the cache has no trusted H point");
+        const auto turnOfRank = [&](int64_t rank) {
+            std::size_t t = 0;
+            for (int64_t before = 0; before + trustedByTurn[t] <= rank; ++t) before += trustedByTurn[t];
+            return double(int64_t(t) - turnsBelow);
+        };
+        coilLow = turnOfRank(all / 10000); coilHigh = turnOfRank(all - 1 - all / 10000) + 1;
     }
     coilLow = std::max(coilLow, firstTurn);
     if (!(coilHigh > coilLow)) throw std::runtime_error("the turns lie inside the first turn " + std::to_string(firstTurn));
@@ -479,6 +491,7 @@ int run(const Json& cfg)
     tell("unwrapped surface: " + std::to_string(fine.rows) + " x " + std::to_string(allColumns) + " points in " + std::to_string(layout.size()) + " sections, " +
          std::to_string(wanted.size()) + " of them in this run");
     Json sections = Json::array();
+    std::string holed;
     for (const int64_t section : wanted) {
         const auto sectionStarted = Clock::now();
         const int64_t from = layout[std::size_t(section)][0], to = layout[std::size_t(section)][1];
@@ -552,10 +565,27 @@ int run(const Json& cfg)
         if (const double off = mapOff(low, high); off > .5)
             tell("section " + std::to_string(section) + ": warning: the map is off by " + std::to_string(off) + " windings (a turn's median) in its turns " + std::to_string(low) + "-" +
                  std::to_string(high) + ": the spiral may be a poor start there");
-        const auto [first, last] = coilRange(low - windings - 2., high + windings + 2.);
         // Over the heights of its start surface.
         double zLow = HUGE_VAL, zHigh = -HUGE_VAL;
         for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) { zLow = std::min(zLow, start.xyz[3 * i + 2]); zHigh = std::max(zHigh, start.xyz[3 * i + 2]); }
+        const double centrePhase = centre - std::floor(centre);
+        // The cache's points of the blocks its samples can be in: by their points' turns (a sample's is within
+        // `windings` and a half of the sheet's at its phase), phases (within `half` of the centre's) and heights (as
+        // traced), with a turn and a twentieth of one to spare for a V point's lift.
+        const auto points = [&] {
+            std::vector<int64_t> blocks;
+            for (int64_t b = 0; b < cache.blockCount; ++b) {
+                const BlockTurns& turns = blockTurns[std::size_t(b)];
+                if (!(turns.coilHigh >= centre - half - windings - 2) || !(turns.coilLow <= centre + half + windings + 2)) continue;
+                const double z = double(cache.blocks[b].iz) * vc::geometry::kFiberCacheBlockSize;
+                if (z + vc::geometry::kFiberCacheBlockSize < zLow - margin || z > zHigh + margin) continue;
+                const double wide = .5 * double(turns.phaseHigh - turns.phaseLow) + .05;
+                double d = .5 * double(turns.phaseHigh + turns.phaseLow) - centrePhase;
+                d -= std::round(d);
+                if (std::abs(d) <= half + wide) blocks.push_back(b);
+            }
+            return vc::geometry::fiberCachePoints(cache, seam, blocks, true, workers);
+        }();
         // The parts of the points in turn, each part's picks put after one another in order (the cache has millions
         // of points in a section's turns).
         struct Picked {
@@ -563,21 +593,19 @@ int run(const Json& cfg)
             std::vector<std::size_t> hSource, vSource;
             Point low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
         };
-        const double centrePhase = centre - std::floor(centre);
         const std::size_t grain = 65536;
-        std::vector<Picked> picked((std::size_t(last - first) + grain - 1) / grain);
+        std::vector<Picked> picked((points.size() + grain - 1) / grain);
         vc::objects::parallelFor(picked.size(), workers, [&](std::size_t part) {
             Picked& my = picked[part];
             const auto widen = [&](const Point& p) { for (int a = 0; a < 3; ++a) { my.low[a] = std::min(my.low[a], p[a]); my.high[a] = std::max(my.high[a], p[a]); } };
-            for (auto k = first + part * grain; k < std::min<decltype(first)>(last, first + (part + 1) * grain); ++k) {
-                const auto i = byCoil[k];
+            for (auto i = part * grain; i < std::min(points.size(), (part + 1) * grain); ++i) {
                 double d = points.phase[i] - centrePhase;
                 d -= std::round(d);
                 if (std::abs(d) > half) continue;
-                const double label = std::round(coil[i] - (centre + d));
+                const double label = std::round(points.winding[i] + double(map.offset) + points.phase[i] - (centre + d));
                 const Point at = points.at(i);
                 if (points.traced[i][2] < zLow - margin || points.traced[i][2] > zHigh + margin) continue;
-                const double w = interval * weight[i];
+                const double w = interval * weightOf(points.fiber[i]);
                 if (!points.vertical[i]) {
                     if (std::abs(label) > windings) continue;
                     my.xyz.insert(my.xyz.end(), at.begin(), at.end()); my.value.push_back(label); my.sampleWeight.push_back(w); my.hSource.push_back(i);
@@ -956,6 +984,11 @@ int run(const Json& cfg)
                  {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / double(onSheet.size())},
                  {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(inField.size())}, {"seconds", seconds(sectionStarted)},
                  {"prepare_seconds", preparedSeconds}, {"solve_seconds", solvedSeconds - preparedSeconds}, {"readout_seconds", readoutSeconds}};
+        // A section with a hole is written, as an error: it is not to be worked with.
+        const auto holes = vc::geometry::windingSurfaceHoles(surface.rows, surface.columns, inField);
+        one["holes"] = {{"points", holes.points}, {"rows", holes.rows}, {"columns", holes.columns}};
+        one["error"] = holes.points ? Json("the surface has holes: " + holes.told()) : Json(nullptr);
+        if (holes.points) { holed += "\n  section " + std::to_string(section) + ": " + holes.told(); tell("ERROR: section " + std::to_string(section) + " has holes: " + holes.told()); }
         sections.push_back(one);
         {
             const auto folder = out / "sections" / std::to_string(section);
@@ -977,6 +1010,7 @@ int run(const Json& cfg)
     report["seconds"] = seconds(started);
     std::ofstream(out / "report.json") << report.dump(1);
     tell("unwrapped: " + std::to_string(sections.size()) + " sections");
+    if (!holed.empty()) throw std::runtime_error("sections with holes (written, each marked with its `error`):" + holed);
     return 0;
 }
 

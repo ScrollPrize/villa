@@ -494,6 +494,7 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
         winding_field::SurfaceFit fit;
         fit.rows = rows; fit.columns = m; fit.step = step; fit.level = level; fit.spacing = spacing; fit.pull = pull; fit.bend = bend; fit.fold = fold; fit.reach = reach;
         fit.sizeShape = sizes.shape; fit.sizeSoft = sizes.soft; fit.sizeFirm = sizes.firm; fit.sizeBand = sizes.band; fit.stall = sizes.stall; fit.stretch = sizes.stretch; fit.pullLine = sizes.pullLine;
+        fit.edge = sizes.edge;
         fit.held = held ? held->data() : nullptr;
         fit.slide = slide ? slide->data() : nullptr;
         if (device >= 0) {
@@ -512,7 +513,7 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
             report->whole = outcome.whole; report->shortened = outcome.shortened; report->scaled = outcome.scaled;
             report->downhill = outcome.downhill; report->missed = outcome.missed; report->limited = outcome.limited;
             report->passes = outcome.passes; report->regionSteps = outcome.regionSteps; report->regionTaken = outcome.regionTaken;
-            report->stretched = outcome.stretched;
+            report->stretched = outcome.stretched; report->edge = outcome.edge;
         }
         for (size_t i = 0; i < at.size(); ++i) std::copy(xyz.begin() + 3*i, xyz.begin() + 3*i + 3, at[i].begin());
         if (onSheet) {
@@ -704,59 +705,6 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     return out;
 }
 
-namespace {
-// A field of a part and the field it lies in (WindingField::under) as one field on the part's grid, at the places
-// within `reach` cells of the surface's points: the part's own values, elsewhere the other field's between its nodes.
-WindingField mergedField(const WindingField& part, const WindingSurface& surface, int64_t reach, size_t workers)
-{
-    WindingField out;
-    out.origin = part.origin; out.cell = part.cell; out.shape = part.shape; out.blocks = part.blocks;
-    const size_t blocks = size_t(part.blocks[0] * part.blocks[1] * part.blocks[2]);
-    const int32_t none = int32_t(part.values.size()) - 1;
-    std::vector<uint8_t> wanted(blocks, 0);
-    for (size_t b = 0; b < blocks; ++b) wanted[b] = part.block[b] >= 0;
-    for (size_t p = 0; p < surface.valid.size(); ++p) {
-        if (!surface.valid[p]) continue;
-        int64_t low[3], high[3];
-        for (size_t a = 0; a < 3; ++a) {
-            const double at = (surface.xyz[3 * p + a] - part.origin[a]) / part.cell;
-            low[a] = std::clamp<int64_t>((int64_t(std::floor(at)) - reach) >> 3, 0, part.blocks[a] - 1);
-            high[a] = std::clamp<int64_t>((int64_t(std::floor(at)) + reach + 1) >> 3, 0, part.blocks[a] - 1);
-        }
-        for (int64_t k = low[2]; k <= high[2]; ++k) for (int64_t j = low[1]; j <= high[1]; ++j) for (int64_t i = low[0]; i <= high[0]; ++i)
-            wanted[size_t((k * part.blocks[1] + j) * part.blocks[0] + i)] = 1;
-    }
-    std::vector<size_t> listed;
-    for (size_t b = 0; b < blocks; ++b) if (wanted[b]) listed.push_back(b);
-    std::vector<double> at(listed.size() * 512, std::numeric_limits<double>::quiet_NaN());
-    each(listed.size(), workers, [&](size_t n) {
-        const int64_t b = int64_t(listed[n]), bi = b % part.blocks[0], bj = b / part.blocks[0] % part.blocks[1], bk = b / (part.blocks[0] * part.blocks[1]);
-        for (int local = 0; local < 512; ++local) {
-            const int64_t i = 8 * bi + (local & 7), j = 8 * bj + (local >> 3 & 7), k = 8 * bk + (local >> 6);
-            if (i >= part.shape[0] || j >= part.shape[1] || k >= part.shape[2]) continue;
-            if (part.block[size_t(b)] >= 0) if (const int32_t own = part.slot[size_t(part.block[size_t(b)]) * 512 + size_t(local)]; own != none) { at[n * 512 + size_t(local)] = part.values[size_t(own)]; continue; }
-            double value; Point gradient;
-            if (part.under && part.under->sample(Point{part.origin[0] + part.cell * double(i), part.origin[1] + part.cell * double(j), part.origin[2] + part.cell * double(k)}, value, gradient))
-                at[n * 512 + size_t(local)] = value;
-        }
-    });
-    out.block.assign(blocks, -1);
-    for (size_t n = 0; n < listed.size(); ++n) {
-        const double* values = at.data() + n * 512;
-        if (std::all_of(values, values + 512, [](double v) { return std::isnan(v); })) continue;
-        out.block[listed[n]] = int32_t(out.slot.size() / 512);
-        out.slot.resize(out.slot.size() + 512, -1);
-        for (int local = 0; local < 512; ++local) {
-            if (std::isnan(values[local])) continue;
-            out.slot[out.slot.size() - 512 + size_t(local)] = int32_t(out.values.size());
-            out.values.push_back(values[local]);
-        }
-    }
-    for (auto& slot : out.slot) if (slot < 0) slot = int32_t(out.values.size());
-    out.values.push_back(0.);
-    return out;
-}
-}
 
 WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
                                 std::span<const double> boundXyz, std::span<const double> boundLow, std::span<const double> boundHigh,
@@ -833,9 +781,13 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
         if (hooks.hold) hooks.hold(info);
         const bool holding = std::any_of(held.begin(), held.end(), [](uint8_t h) { return h != 0; });
         if (!idle) {
-            // A tiled stage: the tiles' field and the field before as one, eight cells around the surface, and the
-            // points beyond the tiles and their rings only slide.
-            const WindingField merged = tiled ? mergedField(field, reference, 8, workers) : WindingField{};
+            // The nodes follow the surface (WindingBandOptions): the fit ends where a point is within `edgeCells` of
+            // the end of its field's nodes, and goes on with the nodes missing within `builtCells` of such points
+            // added as the field's continuation (continuedWindingField).
+            constexpr double edgeCells = 2;
+            constexpr int64_t builtCells = 8;
+            cells.edge = firstStage ? 0 : edgeCells;
+            // A tiled stage: the points beyond the tiles and their rings only slide.
             std::vector<uint8_t> sliding;
             if (tiled) {
                 const int64_t side = tileSide * (stage > 0 ? 2 : 1), ring = std::llround(band.tileRing / info.step);
@@ -845,8 +797,54 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
                         for (int64_t tc = std::max<int64_t>(0, (c - ring) / side); tc <= std::min(tileColumns - 1, (c + ring) / side); ++tc)
                             if (tileActive[size_t(tr * tileColumns + tc)]) { sliding[size_t(r * reference.columns + c)] = 0; break; }
             }
-            reference = evenWindingSurface(reference, info.step, workers, tiled ? &merged : &field, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,
-                                           cells, &onSheet, fieldOptions.device, holding ? &held : nullptr, &info.fit, tiled ? &sliding : nullptr);
+            // What the fit is against: the stage's field, or (a tiled stage, and once nodes were added) that field
+            // on one grid around the surface, the tiles' field and the field before as one.
+            const std::shared_ptr<const WindingField> whole(std::shared_ptr<void>(), &field);  // the stage's field, not owned
+            WindingField fitted;
+            bool built = false, grown = false;
+            if (tiled) { fitted = continuedWindingField(field, reference, builtCells, false, workers); built = true; }
+            WindingSurfaceFitReport total;
+            for (;;) {
+                WindingSurfaceFitReport one;
+                reference = evenWindingSurface(reference, info.step, workers, built ? &fitted : &field, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,
+                                               cells, &onSheet, fieldOptions.device, holding ? &held : nullptr, &one, tiled ? &sliding : nullptr);
+                total.evenSeconds += one.evenSeconds; total.fitSeconds += one.fitSeconds; total.steps += one.steps; total.iterations += one.iterations;
+                total.whole += one.whole; total.shortened += one.shortened; total.scaled += one.scaled; total.downhill += one.downhill; total.missed += one.missed;
+                total.limited = one.limited; total.passes += one.passes; total.regionSteps += one.regionSteps; total.regionTaken += one.regionTaken; total.stretched += one.stretched;
+                if (!one.edge) break;
+                ++total.rebuilt;
+                const auto addStarted = std::chrono::steady_clock::now();
+                const size_t nodesBefore = (built ? fitted : field).values.size();
+                // Around the points at the end of the nodes alone (as the fit finds them: no node at the point or
+                // `edgeCells` from it along an axis).
+                WindingSurface ends = reference;
+                {
+                    const WindingField& against = built ? fitted : field;
+                    each(ends.valid.size(), workers, [&](size_t i) {
+                        bool end = false;
+                        for (int probe = 0; probe < 7 && !end; ++probe) {
+                            Point p{reference.xyz[3*i], reference.xyz[3*i + 1], reference.xyz[3*i + 2]}, gradient; double at;
+                            if (probe) p[size_t(probe - 1) / 2] += (probe & 1 ? 1. : -1.) * edgeCells * options.cell;
+                            end = !against.sample(p, at, gradient);
+                        }
+                        ends.valid[i] = end;
+                    });
+                }
+                // What was added before stays; elsewhere the stage's field, where it has nodes.
+                if (built) fitted.under = whole;
+                fitted = continuedWindingField(built ? fitted : field, ends, builtCells, true, workers);
+                built = grown = true;
+                if (fieldOptions.progress)
+                    fieldOptions.progress("winding band: " + std::to_string(int64_t(options.cell)) + "-voxel fit: " + std::to_string(one.edge) + " points at the end of its nodes after " + std::to_string(total.steps) +
+                                          " steps, nodes around the surface " + std::to_string(nodesBefore) + " -> " + std::to_string(fitted.values.size()) + " in " +
+                                          std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - addStarted).count()) + " s");
+            }
+            // With nodes added the stage's field is that one, over what it was.
+            if (grown) {
+                if (tiled) fitted.under = std::make_shared<const WindingField>(std::move(field));
+                field = std::move(fitted);
+            }
+            info.fit = total;
         } else {
             // No tile off the sheet: the surface stays, measured against the field before.
             onSheet.assign(reference.valid.size(), 0);
@@ -917,33 +915,43 @@ double cutUnsupportedEnds(WindingSection& surface, std::span<const float> reach,
     return placed ? double(cut) / double(placed) : 0.;
 }
 
+std::string WindingHoles::told() const
+{
+    return std::to_string(points) + " points not placed inside it, in rows " + std::to_string(rows[0]) + " to " + std::to_string(rows[1]) + ", columns " + std::to_string(columns[0]) + " to " + std::to_string(columns[1]) +
+           "; the first at row " + std::to_string(first / across) + ", column " + std::to_string(first % across);
+}
+
+WindingHoles windingSurfaceHoles(std::int64_t R, std::int64_t C, std::span<const std::uint8_t> valid)
+{
+    if (R < 1 || C < 1 || int64_t(valid.size()) != R * C) throw std::invalid_argument("windingSurfaceHoles: the surface is not of its rows and columns");
+    std::vector<uint8_t> seen(size_t(R * C), 0);
+    std::vector<int64_t> front;
+    for (int64_t n = 0; n < R * C; ++n) if (!valid[size_t(n)] && (n / C == 0 || n / C == R - 1 || n % C == 0 || n % C == C - 1)) { seen[size_t(n)] = 1; front.push_back(n); }
+    while (!front.empty()) {
+        const int64_t n = front.back(); front.pop_back();
+        for (int di = -1; di <= 1; ++di) for (int dj = -1; dj <= 1; ++dj) {
+            const int64_t i = n / C + di, j = n % C + dj;
+            if (i < 0 || i >= R || j < 0 || j >= C || valid[size_t(i * C + j)] || seen[size_t(i * C + j)]) continue;
+            seen[size_t(i * C + j)] = 1; front.push_back(i * C + j);
+        }
+    }
+    WindingHoles out;
+    out.across = C; out.rows[0] = R; out.columns[0] = C;
+    for (int64_t n = 0; n < R * C; ++n) if (!valid[size_t(n)] && !seen[size_t(n)]) {
+        if (!out.points++) out.first = n;
+        out.rows[0] = std::min(out.rows[0], n / C); out.rows[1] = std::max(out.rows[1], n / C); out.columns[0] = std::min(out.columns[0], n % C); out.columns[1] = std::max(out.columns[1], n % C);
+    }
+    return out;
+}
+
 WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<int64_t>& first, double step,
                                      const WindingStitchOptions& options, WindingStitchReport* report)
 {
-    {   // A surface with a hole is an error: points not placed that are not joined to its border over such points.
+    {   // A surface with a hole is an error.
         std::string holes;
-        for (size_t k = 0; k < surfaces.size(); ++k) {
-            const WindingSection& s = *surfaces[k];
-            const int64_t R = s.rows, C = s.columns;
-            std::vector<uint8_t> seen(size_t(R * C), 0);
-            std::vector<int64_t> front;
-            for (int64_t n = 0; n < R * C; ++n) if (!s.valid[size_t(n)] && (n / C == 0 || n / C == R - 1 || n % C == 0 || n % C == C - 1)) { seen[size_t(n)] = 1; front.push_back(n); }
-            while (!front.empty()) {
-                const int64_t n = front.back(); front.pop_back();
-                for (int di = -1; di <= 1; ++di) for (int dj = -1; dj <= 1; ++dj) {
-                    const int64_t i = n / C + di, j = n % C + dj;
-                    if (i < 0 || i >= R || j < 0 || j >= C || s.valid[size_t(i * C + j)] || seen[size_t(i * C + j)]) continue;
-                    seen[size_t(i * C + j)] = 1; front.push_back(i * C + j);
-                }
-            }
-            int64_t inside = 0, at = -1, rows[2] = {R, -1}, columns[2] = {C, -1};
-            for (int64_t n = 0; n < R * C; ++n) if (!s.valid[size_t(n)] && !seen[size_t(n)]) {
-                if (!inside++) at = n;
-                rows[0] = std::min(rows[0], n / C); rows[1] = std::max(rows[1], n / C); columns[0] = std::min(columns[0], n % C); columns[1] = std::max(columns[1], n % C);
-            }
-            if (inside) holes += "\n  surface " + std::to_string(k) + " (of those given): " + std::to_string(inside) + " points not placed inside it, in rows " + std::to_string(rows[0]) + " to " + std::to_string(rows[1]) +
-                                 ", columns " + std::to_string(columns[0]) + " to " + std::to_string(columns[1]) + "; the first at row " + std::to_string(at / C) + ", column " + std::to_string(at % C);
-        }
+        for (size_t k = 0; k < surfaces.size(); ++k)
+            if (const WindingHoles found = windingSurfaceHoles(surfaces[k]->rows, surfaces[k]->columns, surfaces[k]->valid); found.points)
+                holes += "\n  surface " + std::to_string(k) + " (of those given): " + found.told();
         if (!holes.empty()) throw std::runtime_error("stitchWindingSurfaces: surfaces with holes are not stitched:" + holes);
     }
     using winding_field::SeamGrid; using winding_field::SeamNodes; using winding_field::SeamSamples;

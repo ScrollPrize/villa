@@ -79,6 +79,9 @@ int run(const Json& cfg)
             s.surface.xyz = grid.xyz();
             s.surface.valid = grid.valid();
             if (s.surface.rows != s.rows[1] - s.rows[0] + 1 || s.surface.columns != s.columns[1] - s.columns[0] + 1) throw std::runtime_error("section " + std::to_string(s.number) + ": its surface is not of its rows and columns");
+            // A section with a hole is not worked with, wherever the hole is (the end cut would take some away).
+            if (const auto holes = vc::geometry::windingSurfaceHoles(s.surface.rows, s.surface.columns, s.surface.valid); holes.points)
+                throw std::runtime_error("section " + std::to_string(s.number) + " has holes: " + holes.told());
             if (const double limit = cfg.value("support_cut", 256.); limit > 0) {
                 std::ifstream supportIn(at / "support.json");
                 if (!supportIn) throw std::runtime_error("section " + std::to_string(s.number) + " has no support (vc_winding_unwrap `support`); support_cut 0 stitches without");
@@ -92,7 +95,9 @@ int run(const Json& cfg)
             }
         } catch (const std::exception& e) { failed[k] = e.what(); }
     });
-    for (const auto& why : failed) if (!why.empty()) throw std::runtime_error(why);
+    std::string whys;
+    for (const auto& why : failed) if (!why.empty()) whys += "\n  " + why;
+    if (!whys.empty()) throw std::runtime_error("sections that cannot be stitched:" + whys);
     const double step = steps.empty() ? 0. : steps[0];
     for (const double here : steps) if (std::abs(here - step) > 1e-6 * step) throw std::runtime_error("the sections' steps differ");
     if (sections.size() < 2) throw std::runtime_error("fewer than two sections");
