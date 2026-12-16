@@ -160,6 +160,9 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
         const auto stored = std::find_if(revision->arrays.begin(), revision->arrays.end(),
                                          [](const auto& array) { return array.name == "points"; });
         if (stored == revision->arrays.end() || stored->shape[0] != points.rows || stored->shape[1] != points.cols) {
+            // A resize can shift the corrections' grid anchors, so it keeps the
+            // loaded guard: refused, like their write, after other commits.
+            request.expectedCommitSequence = loaded;
             auto data = quad_surface_geometry(surface);
             if(transformed) {
                 vc::geometry::Surface desired;
@@ -242,6 +245,8 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
                 if constexpr (std::is_same_v<T, PutGeometryOp> || std::is_same_v<T, EditGeometryOp> || std::is_same_v<T, SetSurfaceChannelsOp>)
                     edit.relationships.insert(edit.relationships.end(), corrections.begin(), corrections.end());
             }, operation);
+            for (const auto& collection : _collections->collections)
+                if (collection.mapping) request.operations.push_back(*collection.mapping);
         }
     });
     // A save of unchanged channels still submits its checks and records the draft as saved.

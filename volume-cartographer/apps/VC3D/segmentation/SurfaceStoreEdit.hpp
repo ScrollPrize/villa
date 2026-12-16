@@ -53,9 +53,9 @@ public:
     const std::optional<vc::objects::ViewFrame>& view() const { return _view; }
     // One editor owns both the surface and its loaded attached collections.
     // All its writes share the loaded membership guard and repin together;
-    // a surface save, which re-reads the membership, is guarded at that read
-    // while the membership is the loaded one, so commits to other objects do
-    // not refuse it.
+    // a surface save that keeps the grid size, which re-reads the membership,
+    // is guarded at that read while the membership is the loaded one, so
+    // commits to other objects do not refuse it.
     void watchAttachedCollections(const vc::objects::AttachedCollectionsSnapshot&);
     void saveAttachedCollections(vc::objects::AttachedCollectionsSnapshot&,
         const std::vector<vc::objects::AttachedCollection>&, const nlohmann::json& coordinates);

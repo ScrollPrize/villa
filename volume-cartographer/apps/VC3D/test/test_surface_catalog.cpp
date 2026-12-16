@@ -341,19 +341,20 @@ void checkSavesAfterUnrelatedCommits(const fs::path& directory)
         points(1, 1)[2] = 3;
         editor.save(*opened.surface, {0, 0, 2, 2});
 
+        // A resize can shift the corrections' anchors, which cannot be written now.
         phase = "growth save after another surface";
         ObjectRecord other; other.uuid = util::newUuid(); other.kind = "surface";
         other.meta = record.meta;
         storeSurface(*session, attachment, other, quad_surface_geometry(initial));
         auto grown = grid(3);
-        (*grown.rawPointsPtr())(0, 0)[2] = 2;
-        (*grown.rawPointsPtr())(1, 1)[2] = 3;
-        (*grown.rawPointsPtr())(2, 2)[2] = 4;
-        editor.save(grown, {0, 0, 3, 3});
+        bool rejected = false;
+        try { editor.save(grown, {0, 0, 3, 3}); }
+        catch (const TransactionConflict&) { rejected = true; }
+        require(rejected, "a growth save after unrelated commits keeps the loaded guard");
         phase = "stored";
         const auto stored = SurfaceCatalog::open(session, attachment, volume, record.uuid).surface->rawPoints();
-        require(stored.rows == 3 && stored.cols == 3 && stored(0, 0)[2] == 2 && stored(1, 1)[2] == 3 && stored(2, 2)[2] == 4,
-                "every save after unrelated commits is stored");
+        require(stored.rows == 2 && stored.cols == 2 && stored(0, 0)[2] == 2 && stored(1, 1)[2] == 3,
+                "every edit save after unrelated commits is stored");
         const auto attached = vc3d::corrections::read(*session, attachment, record.uuid).baseline.collections;
         require(attached.size() == 1 && attached.front().uuid == corrections.baseline.collections.front().uuid,
                 "the loaded correction stays attached through the saves");
@@ -361,7 +362,7 @@ void checkSavesAfterUnrelatedCommits(const fs::path& directory)
         phase = "loaded corrections after unrelated commits";
         auto edited = corrections.collections;
         edited.at(1)["points"]["7"]["p"] = {2., 3., 4.};
-        bool rejected = false;
+        rejected = false;
         try { vc3d::corrections::write(*session, attachment, corrections, edited, volume, &editor); }
         catch (const TransactionConflict&) { rejected = true; }
         require(rejected, "the surface's saves do not hide other writers' commits from its loaded corrections");
@@ -375,9 +376,9 @@ void checkSavesAfterUnrelatedCommits(const fs::path& directory)
         withTheirs.emplace(2, nlohmann::json{{"uuid", util::newUuid()}, {"name", "theirs"},
             {"points", {{"9", {{"p", {1., 1., 1.}}}}}}});
         vc3d::corrections::write(*session, attachment, theirs, withTheirs, volume);
-        (*grown.rawPointsPtr())(0, 1)[2] = 5;
+        points(0, 1)[2] = 5;
         rejected = false;
-        try { editor.save(grown, {0, 0, 3, 3}); }
+        try { editor.save(*opened.surface, {0, 0, 2, 2}); }
         catch (const TransactionConflict&) { rejected = true; }
         require(rejected && SurfaceCatalog::open(session, attachment, volume, record.uuid).surface->rawPoints()(0, 1)[2] == 1,
                 "a save over another writer's change to the surface's corrections is refused");
@@ -466,6 +467,47 @@ void checkSavesOverInheritedCorrections(const fs::path& directory)
             throw std::runtime_error("inherited corrections: history=" + std::to_string(history) + " phase=" + phase + ": " + error.what());
         }
     }
+}
+
+// A registration change that moves the loaded corrections (stored in another
+// volume) refuses a save, although the surface's own mapping is unchanged.
+void checkSaveAfterCorrectionRegistrationChange(const fs::path& directory)
+{
+    OpenOptions options; options.author = "correction-registration-test";
+    const auto path = directory / "correction-registration.vcobj";
+    { auto store = ObjectStore::create(path, options); }
+    auto session = std::make_shared<ObjectStoreSession>();
+    const auto attachment = session->attach(path, options);
+    const VolumeVoxels volume{"volume", 1}, other{"other", 1};
+    cv::Mat_<cv::Vec3f> grid(2, 2);
+    for (int r = 0; r < 2; ++r)
+        for (int c = 0; c < 2; ++c) grid(r, c) = {float(c), float(r), 1.f};
+    QuadSurface initial(grid, {1.f, 1.f});
+    ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface";
+    record.meta = nlohmann::json{{"coordinates", volumeCoordinates("volume", 1)}}.dump();
+    storeSurface(*session, attachment, record, quad_surface_geometry(initial));
+    const auto registration = registerVolumeTransform(*session, attachment, other.volume, volume.volume,
+        VolumeAffine::identity(), "identity");
+    auto first = vc3d::corrections::read(*session, attachment, record.uuid,
+        SurfaceCatalog::open(session, attachment, other, record.uuid).view);
+    const std::map<uint64_t, nlohmann::json> fix{{1, {{"uuid", util::newUuid()}, {"name", "fix"},
+        {"points", {{"7", {{"p", {1., 1., 1.}}}}}}}}};
+    vc3d::corrections::write(*session, attachment, first, fix, other);
+
+    const auto opened = SurfaceCatalog::open(session, attachment, volume, record.uuid);
+    SurfaceStoreEdit editor(session, opened.pin, opened.view);
+    editor.watchAttachedCollections(vc3d::corrections::read(*session, attachment, record.uuid, opened.view).baseline);
+    VolumeAffine moved; moved(0, 3) = 8;
+    session->editCurrent(attachment, {registration}, [&](const StoreReader& reader, const std::string& uuid) {
+        return std::vector<TransactionOperation>{UpdateObjectOp{objectRecordJson(
+            volumeTransformRecord(reader.currentObject(uuid)->record, other.volume, volume.volume, moved, "moved"))}};
+    });
+    (*opened.surface->rawPointsPtr())(1, 1)[2] = 2;
+    bool rejected = false;
+    try { editor.save(*opened.surface, {0, 0, 2, 2}); }
+    catch (const TransactionConflict&) { rejected = true; }
+    require(rejected && SurfaceCatalog::open(session, attachment, volume, record.uuid).surface->rawPoints()(1, 1)[2] == 1,
+            "a save over moved corrections is refused");
 }
 
 #ifdef VC3D_TEST_HOSTED
@@ -1670,6 +1712,7 @@ int main(int argc, char** argv)
         checkCorrectionSnapshots(fs::path(dir.path().toStdString()));
         checkSavesAfterUnrelatedCommits(fs::path(dir.path().toStdString()));
         checkSavesOverInheritedCorrections(fs::path(dir.path().toStdString()));
+        checkSaveAfterCorrectionRegistrationChange(fs::path(dir.path().toStdString()));
 #ifdef VC3D_TEST_HOSTED
         checkHostedSavesAfterUnrelatedCommits(fs::path(dir.path().toStdString()));
 #endif
