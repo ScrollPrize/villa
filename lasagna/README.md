@@ -7,6 +7,27 @@ Python 3.14. The recommended installer creates an editable virtual environment,
 selects a driver-compatible official PyTorch build, and installs the fit
 service, downloader, and full 2D/3D preprocessing stack.
 
+The bootstrap compiles the sibling `volume-cartographer`, `vc_reader` and
+`vc_object_store` packages from C++ source, and `uv` does not install system
+C++ libraries. Install them first. On Ubuntu 24.04, with the Universe
+component enabled (as root, for example in a container, run the commands
+without `sudo`):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends build-essential ca-certificates \
+  curl git ninja-build pkg-config python3 libblosc-dev libblosc2-dev \
+  libboost-dev libceres-dev libconcurrentqueue-dev libcurl4-openssl-dev \
+  libeigen3-dev libjpeg-dev liblz4-dev libopencv-contrib-dev libopencv-dev \
+  libpng-dev libsqlite3-dev libssl-dev libsuitesparse-dev libtiff-dev \
+  libzstd-dev nlohmann-json3-dev qt6-base-dev zlib1g-dev
+```
+
+The C++ build takes about half an hour on a 16-thread CPU, and one compiler
+process can use more than 4 GiB of memory. If the build is killed for lack of
+memory, set `CMAKE_BUILD_PARALLEL_LEVEL` to a lower job count (for example `6`)
+in the environment before running the bootstrap.
+
 ```bash
 cd /path/to/villa/lasagna
 python3 scripts/bootstrap_venv.py --venv .venv

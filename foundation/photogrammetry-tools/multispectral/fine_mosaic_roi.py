@@ -37,6 +37,7 @@ id where it has several cuboids), and with `all` OUT/case_views_ir/stacked_fine_
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -61,6 +62,16 @@ C_COL = (255, 60, 160)       # RGB, the enabled columns
 C_OTHER = (165, 165, 165)    # neighbouring columns of the lattice, not enabled
 C_NEED_A = (90, 0, 150)
 C_NEED_B = (0, 150, 60)
+
+
+def results(outdir, fid, name):
+    """This fragment's result files OUT/fine_mosaic_roi/<id>[_box<n>]_fine_mosaic_<name>.json, one per cuboid."""
+    folder = outdir / "fine_mosaic_roi"
+    found = sorted(p for p in folder.glob(f"{fid}*_fine_mosaic_{name}.json")
+                   if re.fullmatch(rf"{fid}(_box\d+)?_fine_mosaic_{re.escape(name)}", p.stem))
+    if not found:
+        raise SystemExit(f"{folder}/{fid}_fine_mosaic_{name}.json is missing: run fine_mosaic_roi.py for {fid} first")
+    return found
 
 
 def lattice_around(origin, lo, hi, reach):

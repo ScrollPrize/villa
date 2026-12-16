@@ -1541,47 +1541,61 @@ bool SegmentationModule::finishManualAdd(bool apply)
 
     if (apply) {
         const bool extending = _manualAddTool->extensionActive();
-        if (!extending &&
-            _manualAddTool->config().interpolationMode == ManualAddTool::InterpolationMode::TracerRestrictedToFill) {
-            if (!_editManager || !_editManager->hasPendingChanges()) {
-                emit statusMessageRequested(tr("Manual Add tracer preview is not ready yet."), kStatusMedium);
-                return false;
-            }
-        } else if (_editManager) {
-            std::optional<cv::Rect> bounds;
-            if (!_editManager->setPreviewPointsOnly(_manualAddTool->previewPoints(),
-                                                    _manualAddTool->changedVertices(),
-                                                    true,
-                                                    &bounds)) {
-                emit statusMessageRequested(tr("Manual Add final preview update failed."), kStatusMedium);
-                return false;
-            }
-            if (_state && _editManager->previewSurface()) {
-                _state->setSurface("segmentation", _editManager->previewSurface(), false, true);
+        if (extending && _manualAddTool->changedVertices().empty()) {
+            if (_editManager) {
+                _editManager->restorePreviewSnapshot(_manualAddTool->entrySnapshotPoints());
+                undoManualAddGridPadding();
+                if (_state && _editManager->previewSurface()) {
+                    _state->setSurface("segmentation", _editManager->previewSurface(), false, true);
+                }
             }
             emitPendingChanges();
-            refreshOverlay();
+            emit statusMessageRequested(
+                tr("Manual Add extension had no traced vertices; nothing was saved."),
+                kStatusMedium);
+        } else {
+            if (!extending &&
+                _manualAddTool->config().interpolationMode == ManualAddTool::InterpolationMode::TracerRestrictedToFill) {
+                if (!_editManager || !_editManager->hasPendingChanges()) {
+                    emit statusMessageRequested(tr("Manual Add tracer preview is not ready yet."), kStatusMedium);
+                    return false;
+                }
+            } else if (_editManager) {
+                std::optional<cv::Rect> bounds;
+                if (!_editManager->setPreviewPointsOnly(_manualAddTool->previewPoints(),
+                                                        _manualAddTool->changedVertices(),
+                                                        true,
+                                                        &bounds)) {
+                    emit statusMessageRequested(tr("Manual Add final preview update failed."), kStatusMedium);
+                    return false;
+                }
+                if (_state && _editManager->previewSurface()) {
+                    _state->setSurface("segmentation", _editManager->previewSurface(), false, true);
+                }
+                emitPendingChanges();
+                refreshOverlay();
+            }
+            // Older undo entries follow their vertices into the grown grid, so the
+            // extension and everything before it stay undoable.
+            _undoHistory.padGrid(_manualAddGridPadding.top,
+                                 _manualAddGridPadding.bottom,
+                                 _manualAddGridPadding.left,
+                                 _manualAddGridPadding.right);
+            if (_manualAddGridPadding.any()) {
+                _autosaveFullSurfaceNeeded = true;
+                // The anchors moved with the grown grid.
+                saveCorrections();
+            }
+            _manualAddGridPadding = {};
+            if (_editManager && _editManager->hasPendingChanges()) {
+                applyEdits();
+            } else if (_autosaveFullSurfaceNeeded) {
+                markAutosaveNeeded(true);
+            }
+            emit statusMessageRequested(extending ? tr("Manual Add extension applied and saved.")
+                                                  : tr("Manual Add applied and saved."),
+                                        kStatusMedium);
         }
-        // Older undo entries follow their vertices into the grown grid, so the
-        // extension and everything before it stay undoable.
-        _undoHistory.padGrid(_manualAddGridPadding.top,
-                             _manualAddGridPadding.bottom,
-                             _manualAddGridPadding.left,
-                             _manualAddGridPadding.right);
-        if (_manualAddGridPadding.any()) {
-            _autosaveFullSurfaceNeeded = true;
-            // The anchors moved with the grown grid.
-            saveCorrections();
-        }
-        _manualAddGridPadding = {};
-        if (_editManager && _editManager->hasPendingChanges()) {
-            applyEdits();
-        } else if (_autosaveFullSurfaceNeeded) {
-            markAutosaveNeeded(true);
-        }
-        emit statusMessageRequested(extending ? tr("Manual Add extension applied and saved.")
-                                              : tr("Manual Add applied and saved."),
-                                    kStatusMedium);
     } else {
         if (_editManager) {
             _editManager->restorePreviewSnapshot(_manualAddTool->entrySnapshotPoints());
@@ -1792,9 +1806,20 @@ bool SegmentationModule::followSheetForManualAdd()
             return normals->normalAt(world, job.options.continuousNormals());
         };
         // Advance one coherent edge at a time; integrate each step in parallel.
-        ManualAddTool::walkSheetExtension(job, fill, normal, guess, workers);
-        return guess;
-    }).then(this, [this, id = job.extensionId, volume, surface](std::vector<cv::Vec3f> guess) {
+        vcr::Array* volumeArray = normals ? normals->volume().get() : nullptr;
+        const auto untraced = ManualAddTool::walkSheetExtension(job, fill, normal, guess, workers, volumeArray);
+        std::vector<std::uint8_t> untracedMask;
+        if (job.options.mode == ManualAddTool::SheetWalkMode::FoldBridge) {
+            untracedMask.resize(untraced.size());
+            for (std::size_t i = 0; i < untraced.size(); ++i) {
+                untracedMask[i] = untraced[i] ? 1U : 0U;
+            }
+        }
+        return std::pair{std::move(guess), std::move(untracedMask)};
+    }).then(this, [this, id = job.extensionId, volume, surface](
+                      std::pair<std::vector<cv::Vec3f>, std::vector<std::uint8_t>> walked) {
+        auto& [guess, untracedMask] = walked;
+        const auto total = guess.size();
         if (!_manualAddMode || !_manualAddTool || !_editManager) {
             setSheetWalkRunning(false);
             return;
@@ -1804,7 +1829,8 @@ bool SegmentationModule::followSheetForManualAdd()
             return;
         }
         std::string status;
-        if (!_manualAddTool->applySheetWalk(id, std::move(guess), &status)) {
+        const std::vector<std::uint8_t>* untracedPtr = untracedMask.empty() ? nullptr : &untracedMask;
+        if (!_manualAddTool->applySheetWalk(id, std::move(guess), &status, untracedPtr)) {
             failSheetWalk(QString::fromStdString(status));
             return;
         }
@@ -1823,8 +1849,16 @@ bool SegmentationModule::followSheetForManualAdd()
         // Only now may the completed surface and its editable overlay appear.
         setSheetWalkRunning(false);
         refreshOverlay();
-        emit statusMessageRequested(tr("The extension now follows the sheet. Shift+click where it still misses."),
-                                    kStatusMedium);
+        const std::size_t accepted = _manualAddTool->changedVertices().size();
+        const std::size_t skipped = total >= accepted ? (total - accepted) : 0;
+        emit statusMessageRequested(
+            skipped > 0
+                ? (accepted == 0
+                       ? tr("FoldBridge could not trace any coherent vertices on this edge; no extension points were added.")
+                       : tr("FoldBridge skipped %1 of %2 untraced or incoherent vertices. Shift+click where "
+                            "the extension misses.").arg(skipped).arg(total))
+                : tr("The extension now follows the sheet. Shift+click where it still misses."),
+            kStatusMedium);
     }).onFailed(this, [this]() {
         failSheetWalk(tr("Sheet following failed. No extension was added; please retry."));
     });
@@ -1900,7 +1934,8 @@ bool SegmentationModule::addManualAddConstraintAtWorld(const cv::Vec3f& world, f
     double bestDistSq = static_cast<double>(radius) * static_cast<double>(radius);
     std::optional<SegmentationEditManager::GridKey> best;
     for (const auto& key : _manualAddTool->fillVertices()) {
-        if (key.row < 0 || key.row >= preview.rows || key.col < 0 || key.col >= preview.cols) {
+        if (key.row < 0 || key.row >= preview.rows || key.col < 0 || key.col >= preview.cols ||
+            !vc::geometry::validSurfacePoint(preview(key.row, key.col))) {
             continue;
         }
         const cv::Vec3f delta = preview(key.row, key.col) - world;

@@ -771,6 +771,13 @@ public:
     // points and referenced versions. A proposal, not a reservation: commit
     // under an expected object version and ordinary structural validation.
     int64_t nextGeometryPointId(const Txn&, const std::string& objectUuid, const std::string& arrayName) const;
+    // The IDs this revision's own descriptor records as allocated (its live
+    // ones and those it knows were given out and deleted), ascending. Given
+    // as meta.source "<array>_allocated_ids" when the geometry is first
+    // written in another store, they stay allocated there. Not the object's
+    // whole retained set: allocations known only to other revisions (as
+    // after a restore) are not in it, though nextGeometryPointId counts them.
+    std::vector<int64_t> geometryAllocatedPointIds(const Txn&, const std::string& revisionUuid, const std::string& arrayName) const;
     // The same, or nullopt as soon as the values read exceed maxBytes encoded
     // (reading stops there: at most one value beyond the budget is unpacked).
     std::optional<nlohmann::json> geometryPointAnnotationsWithin(const Txn&, const std::string& revisionUuid,

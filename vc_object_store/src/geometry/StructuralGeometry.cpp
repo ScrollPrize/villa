@@ -92,6 +92,14 @@ nlohmann::json ObjectStore::geometryPointAnnotations(const Txn& txn,const std::s
     GeometryReader reader(txn,revision);
     return annotations(txn,*r,reader,name);
 }
+std::vector<int64_t> ObjectStore::geometryAllocatedPointIds(const Txn& txn,const std::string& revision,const std::string& name) const {
+    const auto r=geometryRevision(txn,revision);
+    if(!r)throw std::invalid_argument("geometry revision not found");
+    if(sequenceIdArray(r->kind,name).empty())throw std::invalid_argument("sequence has no stable point IDs");
+    MetadataCacheScope cache;
+    GeometryReader reader(txn,revision);
+    return allocatedIds(ObjectStoreImplAccess::conn(txn),reader.manifest().at("sequences").at(name));
+}
 int64_t ObjectStore::nextGeometryPointId(const Txn& txn,const std::string& object,const std::string& array) const {
     const auto current=objectByUuid(txn,object);
     if(current&&sequenceIdArray(current->kind,array).empty())throw std::invalid_argument("sequence has no stable point IDs");

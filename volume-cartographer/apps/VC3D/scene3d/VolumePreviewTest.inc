@@ -5,9 +5,10 @@ static void testVolumePreview(const std::filesystem::path& root)
 {
     using namespace vc3d::scene3d;
     auto require=[](bool ok, const char* message) { if (!ok) throw std::runtime_error(message); };
-    // A fresh memory cache each time: the fixtures are rewritten between samples.
+    // Every volume reads through the process caches, so a fixture is written
+    // once: another case gets a volume of its own, never a rewritten one.
     auto sample=[](Volume& volume, auto&&... args) {
-        OpenedVolumes opened(std::size_t(1)<<26);
+        OpenedVolumes opened;
         return sampleVolume(opened,volume,args...);
     };
     vc3d::test::VolumeSpec spec;
@@ -35,9 +36,10 @@ static void testVolumePreview(const std::filesystem::path& root)
     try { sample(*volume,0,budget,stop); } catch (const std::runtime_error&) { rejected=true; }
     require(rejected,"preview sampling can be cancelled");
     stop=false;
+    auto empty=vc3d::test::createVolume(root/"empty.zarr",spec);
     coarse.fill(0);
-    vc3d::test::writeZYX(*volume,coarse,{0,0,0},2);
-    require(!sample(*volume,2,budget,stop),"empty CT produces no visible preview");
+    vc3d::test::writeZYX(*empty,coarse,{0,0,0},2);
+    require(!sample(*empty,2,budget,stop),"empty CT produces no visible preview");
 
     // A noisy, single-level volume previously generated excessive contour
     // geometry. It must now render with no pyramid and a tiny texture budget.

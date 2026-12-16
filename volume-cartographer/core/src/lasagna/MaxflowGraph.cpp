@@ -184,10 +184,11 @@ void checkDirectedEdges(uint64_t value)
 
 // The pred_dt channel, bound as every Lasagna channel is: uint8, (Z,Y,X) or packed
 // (C,Z,Y,X), with working point p at channel voxel p / spacing.
-[[nodiscard]] LasagnaChannelBinding bindPredDt(const LasagnaDatasetManifest& manifest)
+[[nodiscard]] LasagnaChannelBinding bindPredDt(const LasagnaDataset& dataset)
 {
-    LasagnaGroupArrays arrays(std::shared_ptr<vcr::MemoryCache>{});
-    return bindLasagnaChannel(manifest, "pred_dt", arrays);
+    // The crop is read once, in one region read: nothing is kept in memory.
+    auto arrays = LasagnaGroupArrays::uncached(dataset);
+    return bindLasagnaChannel(arrays, "pred_dt");
 }
 
 } // namespace
@@ -308,13 +309,14 @@ MaxflowGraph buildMaxflowGraphFromPassability(
 }
 
 MaxflowPredDtVolume loadPredDtPassability(
-    const LasagnaDatasetManifest& manifest,
+    const LasagnaDataset& dataset,
     const MaxflowManifestBuildOptions& options)
 {
+    const LasagnaDatasetManifest& manifest = dataset.manifest();
     if (options.marginBaseVoxels < 0) {
         throw std::runtime_error("margin-base-voxels must be non-negative");
     }
-    const LasagnaChannelBinding binding = bindPredDt(manifest);
+    const LasagnaChannelBinding binding = bindPredDt(dataset);
     MaxflowPredDtVolume volume;
     volume.zarrPath = binding.group->zarrPath;
     volume.shapeZYX = binding.shapeZYX;
@@ -439,7 +441,7 @@ MaxflowGraphBuildReport buildMaxflowGraphFromManifest(
     auto dataset = LasagnaDataset::open(
         manifestPath, LasagnaDatasetOpenOptions{options.workingToBaseScale});
     report.manifest = dataset.manifest();
-    report.predDt = loadPredDtPassability(report.manifest, options);
+    report.predDt = loadPredDtPassability(dataset, options);
     const std::array<size_t, 3> cropShapeZYX{
         static_cast<size_t>(report.predDt.cropPredXYZ.end.z - report.predDt.cropPredXYZ.begin.z),
         static_cast<size_t>(report.predDt.cropPredXYZ.end.y - report.predDt.cropPredXYZ.begin.y),

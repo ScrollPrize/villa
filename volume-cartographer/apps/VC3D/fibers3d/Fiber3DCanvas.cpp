@@ -57,7 +57,7 @@ uniform vec2 viewport;
 uniform float width, selectedWidthBoost, selectedFiber, otherOpacity;
 uniform bool showAnnotations, selectedAnnotationsOnly, showGaps, hideSelected, highlightSelection;
 uniform int colorMode, directionMode;
-uniform vec3 customColor, horizontalColor, verticalColor, selectedColor;
+uniform vec3 customColor, horizontalColor, verticalColor, selectedColor, tailColor;
 uniform sampler2D palette;
 uniform vec2 lengthRange;
 noperspective out vec2 positionPx;
@@ -88,6 +88,7 @@ void main() {
         ramp(lengthRange.y > lengthRange.x ?
              (info.x - lengthRange.x) / (lengthRange.y - lengthRange.x) : 0.5);
     if (selected && highlightSelection) c = selectedColor;
+    if (info.z == 4.0) c = tailColor; // SpanStyle::Tail: beyond the outermost control points
     color = vec4(c, selectedFiber < 0.0 || selected ? 1.0 : otherOpacity);
     vec4 p = mvp * vec4(a, 1.0), q = mvp * vec4(b, 1.0);
     float nearA = p.z + p.w, nearB = q.z + q.w;
@@ -806,6 +807,7 @@ void Fiber3DCanvas::paintGL()
         program.setUniformValue("horizontalColor", rgb(s.horizontal));
         program.setUniformValue("verticalColor", rgb(s.vertical));
         program.setUniformValue("selectedColor", rgb(vc3d::selectedFiberColor()));
+        program.setUniformValue("tailColor", rgb(vc3d::fiberTailColor()));
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, d->paletteTexture);
         if (d->uploadedPalette != int(s.palette)) {

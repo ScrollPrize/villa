@@ -13,6 +13,7 @@
 #include "ObjectStoreArtifacts.hpp"
 #include <vc_object_store/geometry/Geometry.hpp>
 #include "LineAnnotationController.hpp"
+#include "DataActivity.hpp"
 #include <QTemporaryDir>
 #include <vc_reader/zarr.hpp>
 #include "vc/fiber_tracer/FiberDisplay.hpp"
@@ -1373,11 +1374,15 @@ LineAnnotationController::OptimizationTaskResult optimizeLineFromManifest(
     int activeStart,
     int activeEnd,
     double rayTailDistanceBaseVoxels,
+    std::shared_ptr<vcr::ActivityMeter> activity,
     const std::atomic<bool>* cancelFlag = nullptr)
 {
+    // A fresh open on the worker: the caller says which stream it reads.
+    vc::lasagna::LasagnaDatasetOpenOptions openOptions;
+    openOptions.workingToBaseScale = workingToBaseScale;
+    openOptions.activity = std::move(activity);
     vc::lasagna::LasagnaDataset dataset =
-        vc::lasagna::LasagnaDataset::open(
-            manifestPath, {workingToBaseScale});
+        vc::lasagna::LasagnaDataset::open(manifestPath, std::move(openOptions));
     vc::lasagna::LasagnaNormalSampler sampler(dataset);
     return optimizeLineWithSampler(std::move(manifestPath),
                                    std::move(controlPoints),
@@ -3700,6 +3705,15 @@ void LineAnnotationController::runDialogAutoLink(const DialogAutoLinkCapture& c)
 {
     namespace al = vc3d::fiber_map::autolink;
     const QPointer<LineAnnotationController> alive(this);
+    // The other fiber is solved through a session without a pane: this tab,
+    // which asked for the link, shows that work in its pane frames.
+    const QPointer<LineAnnotationDialog> previousActivityOwner = _solveActivityOwner;
+    if (auto* linkPane = paneForSurface(c.surfaceName))
+        _solveActivityOwner = linkPane->dialog;
+    const auto restoreActivityOwner = qScopeGuard([&]() {
+        if (alive)
+            _solveActivityOwner = previousActivityOwner;
+    });
     const auto refuse = [&](const QString& message) {
         Logger()->warn("Line annotation auto-link refused: {}", message.toStdString());
         if (alive) {
@@ -5993,7 +6007,8 @@ void LineAnnotationController::handleLineSeed(const std::string& surfaceName,
         if (session.fiberOptimizationMode ==
                 vc3d::line_annotation::FiberOptimizationMode::NativeFiberTrace3d &&
             (session.modelOnly || fiberFollowEnabled())) {
-            if (!ensureFiberFollowService(session.suppressErrorDialogs, pane->dialog)) {
+            if (!ensureFiberFollowService(session.suppressErrorDialogs, pane->dialog, {},
+                                          FiberFollowPurpose::RequestedSolve)) {
                 return;
             }
             session.nativeSeedTracePending = true;
@@ -8458,18 +8473,18 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
                     if (approximatelyEqual(scale, session.workingToBaseScale)) return true;
                 }
                 vc::lasagna::LasagnaDatasetOpenOptions options;
-                options.remoteCacheRoot = vc3d::remoteCachePathFs();
+                options.activity = vc3d::dataActivity().fiber;  // normals read from the fibre dataset
                 const auto location = vcr::zarr::isRemote(fiberLocation)
                     ? fiberLocation : vc::project::resolveLocalPath(
                         fiberLocation, vpkg->path().parent_path()).string();
                 const auto opened = vc::lasagna::LasagnaDataset::openLocation(location, options);
                 if (vc3d::line_annotation::usePredictedFiberNormals(opened.manifest(), normalPreference)) {
-                    auto manifest = vc::lasagna::fiberNormalManifest(opened.manifest());
                     // Annotation points are in the displayed volume's grid. A
                     // compound pyramid can start below the model's base/L0.
-                    manifest.workingToBaseScale = vc3d::line_annotation::resolveFiberNormalCoordinateScales(
-                        manifest.baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
-                    auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(std::move(manifest));
+                    auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
+                        vc::lasagna::fiberSheetNormalDataset(opened).atWorkingScale(
+                            vc3d::line_annotation::resolveFiberNormalCoordinateScales(
+                                opened.manifest().baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase));
                     auto sampler = makeNormalSampler(*dataset);
                     session.dataset = std::move(dataset);
                     session.normalSampler = std::move(sampler);
@@ -8542,16 +8557,14 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
     auto openSelectedDataset = [&](const std::string& location) {
         vc::lasagna::LasagnaDatasetOpenOptions options;
         options.workingToBaseScale = workingToBaseScale;
-        options.remoteCacheRoot = vc3d::remoteCachePathFs();
+        options.activity = vc3d::dataActivity().lasagna;
         const std::string resolved =
             vcr::zarr::isRemote(location) ? location : vc::project::resolveLocalPath(location, vpkg->path().parent_path()).string();
         auto opened = vc::lasagna::LasagnaDataset::openLocation(resolved, options);
         if (annotationShapeZYX(_state) && opened.manifest().baseShapeZYX) {
-            auto manifest = opened.manifest();
             workingToBaseScale = vc3d::line_annotation::resolveFiberNormalCoordinateScales(
-                manifest.baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
-            manifest.workingToBaseScale = workingToBaseScale;
-            return vc::lasagna::LasagnaDataset(std::move(manifest));
+                opened.manifest().baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
+            return opened.atWorkingScale(workingToBaseScale);
         }
         return opened;
     };
@@ -8881,7 +8894,6 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
             manifestPath = vc::project::resolveLocalPath(selected, vpkg->path().parent_path());
         try {
             vc::lasagna::LasagnaDatasetOpenOptions options;
-            options.remoteCacheRoot = vc3d::remoteCachePathFs();
             const std::string resolved = vcr::zarr::isRemote(selected)
                 ? selected
                 : vc::project::resolveLocalPath(
@@ -8903,6 +8915,8 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
                     headless);
                 return false;
             }
+            // The attached volumes are fibre data from here on.
+            _state->publishVolumeStreams();
             // Picked here, so it is the user's choice, not the default. Other
             // sessions follow it; this one resolves its fields below.
             vpkg->setSelectedFiberInferenceDataset(selected);
@@ -8919,21 +8933,19 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
         session.selectedFiberInferenceDatasetLocation != selected) {
         try {
             vc::lasagna::LasagnaDatasetOpenOptions options;
-            options.remoteCacheRoot = vc3d::remoteCachePathFs();
             const std::string resolved = vcr::zarr::isRemote(selected)
                 ? selected
                 : vc::project::resolveLocalPath(
                       selected, vpkg->path().parent_path()).string();
+            options.activity = vc3d::dataActivity().fiber;  // the prediction volume
             auto openedDataset = vc::lasagna::LasagnaDataset::openLocation(
                 resolved, options);
             manifestPath = openedDataset.manifest().manifestPath;
             const auto traceScales =
                 vc::fiber_tracer::resolveFiberPredictionTraceScales(
                     openedDataset.manifest());
-            auto predictionManifest = openedDataset.manifest();
-            predictionManifest.workingToBaseScale = traceScales.traceToBaseScale;
             auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(predictionManifest));
+                openedDataset.atWorkingScale(traceScales.traceToBaseScale));
             auto field = std::make_shared<vc::fiber_tracer::FiberPredictionField>(*dataset);
             session.fiberInferenceDataset = std::move(dataset);
             session.fiberPredictionField = std::move(field);
@@ -8969,18 +8981,20 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
         try {
             vc::lasagna::LasagnaDatasetOpenOptions options;
             options.workingToBaseScale = session.fiberTraceToBaseScale;
-            options.remoteCacheRoot = vc3d::remoteCachePathFs();
+            // Opened here only for Lasagna normals; fibre normals reuse the
+            // session's fibre dataset and its meter.
+            options.activity = vc3d::dataActivity().lasagna;
             const std::string normalLocation =
                 vcr::zarr::isRemote(session.selectedDatasetLocation)
                     ? session.selectedDatasetLocation
                     : vc::project::resolveLocalPath(
                           session.selectedDatasetLocation,
                           vpkg->path().parent_path()).string();
-            auto manifest = session.usingFiberNormals
-                ? session.dataset->manifest()
-                : vc::lasagna::LasagnaDataset::openLocation(normalLocation, options).manifest();
-            manifest.workingToBaseScale = traceToNormalBase;
-            auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(std::move(manifest));
+            auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
+                (session.usingFiberNormals
+                     ? *session.dataset
+                     : vc::lasagna::LasagnaDataset::openLocation(normalLocation, options))
+                    .atWorkingScale(traceToNormalBase));
             auto sampler =
                 std::make_shared<vc::lasagna::LasagnaNormalSampler>(*dataset);
             session.traceNormalDataset = std::move(dataset);
@@ -9948,6 +9962,20 @@ void LineAnnotationController::setSessionOptimizationState(
     refreshSessionOptimizationStatus(session);
 }
 
+void LineAnnotationController::noteLineSolveStopped(const LineAnnotationSession& session)
+{
+    // Pane frames only: a solve that just left Running must not read as
+    // optimizing behind an error dialog or a successor's preparation. The
+    // full report (syncDialogLineSolveActivity) follows where it always did.
+    if (session.taskState == LineAnnotationSession::TaskState::Running) {
+        return;
+    }
+    auto* pane = paneForSurface(session.surfaceName);
+    if (pane && pane->dialog) {
+        pane->dialog->noteLineSolveStopped();
+    }
+}
+
 void LineAnnotationController::syncDialogLineSolveActivity(const LineAnnotationSession& session)
 {
     auto* pane = paneForSurface(session.surfaceName);
@@ -9971,6 +9999,7 @@ bool LineAnnotationController::applyOptimizationTaskResult(LineAnnotationSession
     if (!task.ok) {
         session.taskState = LineAnnotationSession::TaskState::Failed;
         session.error = task.error;
+        noteLineSolveStopped(session);
         showError(tr("Line optimization failed: %1")
                       .arg(QString::fromStdString(task.error)),
                   session.suppressErrorDialogs);
@@ -9983,6 +10012,9 @@ bool LineAnnotationController::applyOptimizationTaskResult(LineAnnotationSession
     const double previousFocusedLinePosition = session.focusedLinePosition;
     vc::lasagna::LineModel previousLine = session.optimizedLine;
     session.taskState = LineAnnotationSession::TaskState::Succeeded;
+    // What follows can show errors or prepare a successor before the solve's
+    // end is reported to the dialog.
+    noteLineSolveStopped(session);
     session.lineWasOptimized = true;
     session.seedPoint = task.seedPoint;
     session.selectedManifestPath = task.manifestPath;
@@ -10276,7 +10308,8 @@ bool LineAnnotationController::ensureSessionSolveBackends(
     if (needsTrace && (session.modelOnly || (fiberFollowEnabled() && !rayOnly))) {
         auto* pane = paneForSurface(session.surfaceName);
         if (!ensureFiberFollowService(session.suppressErrorDialogs,
-                                      pane ? pane->dialog.data() : nullptr, stillValid))
+                                      pane ? pane->dialog.data() : nullptr, stillValid,
+                                      FiberFollowPurpose::RequestedSolve))
             return false;
         if (stillValid && !stillValid()) {
             return false;
@@ -10327,6 +10360,12 @@ LineAnnotationController::runFiberModeSolveSynchronously(
     task.eventName = eventName;
     task.seedPoint = session.seedPoint;
     task.focusBoundsBase = _state ? _state->activeFocusBounds() : std::nullopt;
+    // This solve blocks the GUI thread and never passes through taskState:
+    // the tab it belongs to (its own, or the one that asked for a link to a
+    // fiber without a pane) shows it in its pane frames for its duration.
+    const auto* solvePane = paneForSurface(session.surfaceName);
+    const LineAnnotationDialog::SynchronousSolveScope solveShown(
+        solvePane && solvePane->dialog ? solvePane->dialog.data() : _solveActivityOwner.data());
     try {
         auto request = makeFiberModeOptimizationRequest(session, false, std::move(dirtySegments));
         if (solveAsLasagna) {
@@ -10576,6 +10615,9 @@ void LineAnnotationController::startOptimization(LineAnnotationSession& session,
                : vc3d::settings::line_annotation::INITIAL_CENTERLINE_LENGTH_VX_DEFAULT);
     auto dataset = session.dataset;
     auto normalSampler = session.normalSampler;
+    // The worker's own open of the manifest reads what the session's normals are.
+    const auto manifestActivity = vc3d::dataActivity().meter(
+        session.usingFiberNormals ? vc3d::DataStream::Fiber : vc3d::DataStream::Lasagna);
     auto cancelFlag = session.runningSolveCancel;
     const auto focusBoundsBase = _state ? _state->activeFocusBounds()
                                         : std::nullopt;
@@ -10595,6 +10637,7 @@ void LineAnnotationController::startOptimization(LineAnnotationSession& session,
                                            workingToBaseScale,
                                            dataset,
                                            normalSampler,
+                                           manifestActivity,
                                            cancelFlag,
                                            focusBoundsBase,
                                            rayTailDistanceBaseVoxels]() mutable {
@@ -10625,6 +10668,7 @@ void LineAnnotationController::startOptimization(LineAnnotationSession& session,
                                             activeStart,
                                             activeEnd,
                                             rayTailDistanceBaseVoxels,
+                                            manifestActivity,
                                             cancelFlag.get());
         }
         task.focusBoundsBase = focusBoundsBase;
@@ -10735,10 +10779,24 @@ bool LineAnnotationController::fiberFollowEnabled()
 
 bool LineAnnotationController::ensureFiberFollowService(bool headless,
                                                         LineAnnotationDialog* dialog,
-                                                        const std::function<bool()>& stillValid)
+                                                        const std::function<bool()>& stillValid,
+                                                        FiberFollowPurpose purpose)
 {
     QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
     QMetaObject::Connection progress;
+    // Preparing the model for a requested solve is part of that solve: the
+    // tab that asked for it shows it in its pane frames until this returns or,
+    // on failure, before the error dialog opens. A warm-up shows nothing.
+    const QPointer<LineAnnotationDialog> activityDialog(
+        purpose == FiberFollowPurpose::RequestedSolve
+            ? (dialog ? dialog : _solveActivityOwner.data())
+            : nullptr);
+    if (activityDialog)
+        activityDialog->setFiberModelPreparing(true);
+    auto donePreparing = qScopeGuard([&]() {
+        if (activityDialog)
+            activityDialog->setFiberModelPreparing(false);
+    });
     if (dialog) {
         dialog->setFiberTraceStatus(tr("Fiber follow: preparing model…"), QStringLiteral(""), true);
         progress = connect(&FiberFollowService::instance(), &FiberFollowService::statusMessage,
@@ -10766,6 +10824,9 @@ bool LineAnnotationController::ensureFiberFollowService(bool headless,
     }
     if (dialogGuard)
         dialogGuard->setFiberTraceStatus(tr("Fiber follow: model could not start — %1").arg(error), error, false, true);
+    donePreparing.dismiss();
+    if (activityDialog)
+        activityDialog->setFiberModelPreparing(false);
     showError(tr("Fiber-follow model: %1").arg(error), headless);
     return false;
 }
@@ -10990,7 +11051,8 @@ void LineAnnotationController::startFiberModeOptimization(
     if (needsTrace && (session.modelOnly || (fiberFollowEnabled() && !rayOnly))) {
         auto* tracePane = paneForSurface(session.surfaceName);
         if (!ensureFiberFollowService(session.suppressErrorDialogs,
-                                      tracePane ? tracePane->dialog.data() : nullptr)) {
+                                      tracePane ? tracePane->dialog.data() : nullptr, {},
+                                      FiberFollowPurpose::RequestedSolve)) {
             return;
         }
     } else if (needsTrace && !rayOnly &&
@@ -11048,8 +11110,8 @@ void LineAnnotationController::startFiberModeOptimization(
     const std::string surfaceName = session.surfaceName;
     auto* pane = paneForSurface(surfaceName);
     if (pane && pane->dialog) {
-        // Passive badge, not the input-swallowing overlay: control points
-        // can keep being placed while this solve runs; edits coalesce.
+        // Not the input-swallowing overlay: control points can keep being
+        // placed while this solve runs (the pane frames show it); edits coalesce.
         pane->dialog->setOptimizationBusy(true, false);
     }
     syncDialogLineSolveActivity(session);
@@ -11300,7 +11362,26 @@ void LineAnnotationController::finishOptimization(const std::string& surfaceName
     if (!currentStoreRevision) {
         session.watcher = nullptr; watcher->deleteLater();
         session.suppressFiberSave = true;
+        // The solve is over and its result discarded: retire it, so nothing
+        // reads this session as still solving while the refresh below
+        // replaces it (or leaves it, when there is nothing to reopen). The
+        // whole line stays owed; finishSolve consumes pending work, so the
+        // request is recorded after it.
+        session.runningSolveCancel.reset();
+        session.runningSolveDirtySegments.clear();
+        session.runningSolveControlMap.reset();
+        session.runningSolveEditedSpans.clear();
+        session.runningSolveConfigChanged = false;
+        session.nativeSeedTracePending = false;
+        (void)session.solveQueue.finishSolve();
+        session.taskState = LineAnnotationSession::TaskState::Idle;
         session.solveQueue.addPending({},true);
+        if (pane->dialog) pane->dialog->setOptimizationBusy(false, false);
+        // A trace's progress strip stops with the solve it belonged to.
+        if (pane->dialog && !task.fiberTraceSummary.isEmpty())
+            pane->dialog->setFiberTraceStatus(
+                tr("Fiber follow: result discarded, the fiber changed"), task.fiberTraceDetails, false, true);
+        syncDialogLineSolveActivity(session);
         QTimer::singleShot(0,this,[this] { refreshChangedStoreFibers(); });
         showError(tr("The fiber changed while optimization was running. Its result was discarded; outstanding work will restart from the current revision."),session.suppressErrorDialogs);
         return;
@@ -11309,7 +11390,7 @@ void LineAnnotationController::finishOptimization(const std::string& surfaceName
     session.runningSolveCancel.reset();
     applyFocusBoundsToOptimizationTask(task);
 
-    // Keep the outcome visible after the busy badge disappears, but never
+    // Keep the outcome visible after the solve ends, but never
     // overwrite a successor solve's progress with the previous result.
     const QString traceSummary = task.fiberTraceSummary;
     const QString traceDetails = task.fiberTraceDetails;
@@ -11367,6 +11448,7 @@ void LineAnnotationController::finishOptimization(const std::string& surfaceName
         session.runningSolveDirtySegments.clear();
         session.nativeSeedTracePending = false;
         session.taskState = LineAnnotationSession::TaskState::Idle;
+        noteLineSolveStopped(session);
         auto pending = session.solveQueue.finishSolve();
         session.detachedPendingWork = pending.requested;
         if (pending.requested) {
@@ -12780,7 +12862,6 @@ LineAnnotationController::resolveFiberOptimizationInputs(
     }
     auto vpkg = _state->vpkg();
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = vc3d::remoteCachePathFs();
     const auto resolveLocation = [vpkg](const std::string& location) {
         return vcr::zarr::isRemote(location)
             ? location
@@ -12796,14 +12877,14 @@ LineAnnotationController::resolveFiberOptimizationInputs(
     for (const auto& candidate : fiberCandidates) {
         if (candidate.empty() || result.fiberDataset) continue;
         try {
+            auto fiberOptions = options;
+            fiberOptions.activity = vc3d::dataActivity().fiber;  // the prediction volume
             auto opened = vc::lasagna::LasagnaDataset::openLocation(
-                resolveLocation(candidate), options);
+                resolveLocation(candidate), fiberOptions);
             const auto scales =
                 vc::fiber_tracer::resolveFiberPredictionTraceScales(opened.manifest());
-            auto manifest = opened.manifest();
-            manifest.workingToBaseScale = scales.traceToBaseScale;
             auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(manifest));
+                opened.atWorkingScale(scales.traceToBaseScale));
             auto predictions =
                 std::make_shared<vc::fiber_tracer::FiberPredictionField>(*dataset);
             result.fiberManifestLocation = candidate;
@@ -12836,29 +12917,30 @@ LineAnnotationController::resolveFiberOptimizationInputs(
         if (candidate.empty() || result.normalDataset || !result.fiberDataset)
             continue;
         try {
-            auto normalManifest = predictedNormals
-                ? vc::lasagna::fiberNormalManifest(result.fiberDataset->manifest())
+            // Every dataset here reads through the application's caches, linked
+            // when it was opened; the samplers are rebuilt per request and reuse
+            // what the process already decoded.
+            // Predicted normals inherit the fibre dataset's meter with its manifest.
+            auto lasagnaOptions = options;
+            lasagnaOptions.activity = vc3d::dataActivity().lasagna;
+            const auto normalSource = predictedNormals
+                ? vc::lasagna::fiberSheetNormalDataset(*result.fiberDataset)
                 : vc::lasagna::LasagnaDataset::openLocation(
-                    resolveLocation(candidate), options).manifest();
+                    resolveLocation(candidate), lasagnaOptions);
+            const auto& normalManifest = normalSource.manifest();
             const auto coordinateScales =
                 vc3d::line_annotation::resolveFiberNormalCoordinateScales(
                     normalManifest.baseShapeZYX,
                     annotationShapeZYX(_state).has_value() ? annotationShapeZYX(_state) : result.fiberDataset->manifest().baseShapeZYX,
                     result.traceToBaseScale);
 
-            auto baseManifest = normalManifest;
-            baseManifest.workingToBaseScale =
-                coordinateScales.fiberBaseToNormalBase;
             auto baseDataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(baseManifest));
+                normalSource.atWorkingScale(coordinateScales.fiberBaseToNormalBase));
             auto baseSampler =
                 std::make_shared<vc::lasagna::LasagnaNormalSampler>(*baseDataset);
 
-            auto traceManifest = normalManifest;
-            traceManifest.workingToBaseScale =
-                coordinateScales.traceToNormalBase;
             auto traceDataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(traceManifest));
+                normalSource.atWorkingScale(coordinateScales.traceToNormalBase));
             auto traceSampler =
                 std::make_shared<vc::lasagna::LasagnaNormalSampler>(*traceDataset);
 
@@ -12914,7 +12996,7 @@ void LineAnnotationController::optimizeAndSaveFiberHeadless(
     // extended by the Line Annotation extrapolation distance; otherwise the
     // native tracer keeps the drawn controls as the fiber's bounds.
     const bool fiberFollow = fiberFollowEnabled();
-    if (fiberFollow && !ensureFiberFollowService(true)) {
+    if (fiberFollow && !ensureFiberFollowService(true, nullptr, {}, FiberFollowPurpose::RequestedSolve)) {
         fail(tr("The fiber-follow model could not start; see the log."));
         return;
     }
@@ -15704,7 +15786,8 @@ bool LineAnnotationController::prepareSessionLineModel(LineAnnotationSession& se
     // the fiber is model-only - is what display-normal inheritance and the
     // solve read. The dataset (normalSampler) must already be resolved.
     if (session.modelOnly) {
-        if (!ensureFiberFollowService(session.suppressErrorDialogs, nullptr, stillValid)) {
+        if (!ensureFiberFollowService(session.suppressErrorDialogs, nullptr, stillValid,
+                                      FiberFollowPurpose::RequestedSolve)) {
             return false;
         }
         if (stillValid && !stillValid()) {

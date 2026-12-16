@@ -95,7 +95,7 @@ bool isDirectRemoteZarrLocation(std::string location)
     location = asciiLower(std::move(location));
     const auto query = location.find('?');
     if (query != std::string::npos) location.erase(query);
-    while (!location.empty() && location.back() == '/') location.pop_back();
+    location = vcr::withoutTrailingSlashes(std::move(location));
     constexpr std::string_view suffix = ".zarr";
     return location.size() >= suffix.size()
         && location.compare(location.size() - suffix.size(), suffix.size(), suffix) == 0;

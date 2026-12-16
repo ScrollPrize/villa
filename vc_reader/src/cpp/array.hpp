@@ -281,12 +281,9 @@ private:
 struct LayerSpec {
     // "array": the array itself (a local store; an absent chunk is not stored).
     // "decoded": vc_reader / vesuvius decoded cache (<key>.missing markers).
-    // "vc3d-mirror": VC3D source mirror (<key>.empty markers).
-    // "vc3d-delta3d": VC3D Delta3D cache (<empty_root>/<key>.empty markers).
     std::string kind;
     std::string root;
     std::string codec;       // how this layer stores chunks: "" (raw), "blosc", "vc-delta3d"
-    std::string empty_root;  // vc3d-delta3d only
     bool allow_lossy = false;
 };
 
@@ -305,6 +302,7 @@ struct ArraySpec {
     std::vector<LayerSpec> layers;
     int write_layer = -1;            // index into layers, or -1
     std::string remote_url;          // "" for a purely local array
+    std::shared_ptr<ActivityMeter> activity;  // reports this array's reads (vc_reader/activity.hpp); may be null
     std::string remote_codec;
     std::string source_root, source_prefix;  // v3 physical objects; cache keys stay logical
     Index shard_chunks;
@@ -362,11 +360,11 @@ public:
             codecs_.push_back(parse_chunk_codec(l.codec));
         remote_codec_ = parse_chunk_codec(spec_.remote_codec);
         if (!spec_.remote_url.empty() && !spec_.offline)
-            http_ = std::make_unique<HttpClient>(spec_.http);
+            http_ = httpClient(spec_.http);
         if (!spec_.source_root.empty() && !spec_.offline)
             source_ = std::make_unique<ZarrStorage>(spec_.source_root, spec_.source_prefix, spec_.separator,
                 spec_.shard_chunks, spec_.shard_index_end, spec_.shard_index_crc, chunk_bytes_, http_.get(),
-                stats_.remote_fetches, stats_.remote_bytes);
+                stats_.remote_fetches, stats_.remote_bytes, spec_.activity.get());
         if (spec_.compute && (!spec_.remote_url.empty() || !spec_.source_root.empty()))
             throw std::invalid_argument("a computed array has no remote or stored source");
         if (spec_.caller_thread_only && spec_.threads != 0)
@@ -432,18 +430,13 @@ public:
     void parallel_for(std::size_t n, const std::function<void(std::size_t)>& fn) { pool_->parallel_for(n,fn); }
     std::size_t itemsize() const noexcept { return spec_.itemsize; }
 
-    // Credentials for later fetches (e.g. refreshed temporary keys).
-    void set_auth(Auth auth)
-    {
-        if (http_)
-            http_->set_auth(std::move(auth));
-    }
-
     enum class Bounds { Fill, Strict };
 
-    // Reads every region [start, start+size) into its C-order output buffer.
-    // Parts outside the array, and chunks that are not stored, read as fill. A null
-    // output only brings the region's chunks into the caches (nothing is copied).
+    // Reads every region into its C-order output buffer: element t of region r on axis i
+    // is source index starts[r][i] + t * steps[r][i] (steps: empty, or one positive step
+    // per axis for each region; unit steps otherwise). Only chunks holding a sampled
+    // index are read. Parts outside the array, and chunks that are not stored, read as
+    // fill. A null output only brings the region's chunks into the caches (nothing is copied).
     // `stream`: raw local chunks missing from the memory cache are copied straight
     // into the outputs without being read whole and inserted (callers with their
     // own cache, e.g. the CUDA reader). Memory-cache hits are still used.
@@ -454,9 +447,9 @@ public:
     void read_many(const std::vector<Index>& starts, const std::vector<Index>& sizes,
                    const std::vector<std::uint8_t*>& outs, const BoxOutput* output = nullptr,
                    bool stream = false, const std::atomic<bool>* cancel = nullptr,
-                   std::vector<std::uint8_t>* complete = nullptr)
+                   std::vector<std::uint8_t>* complete = nullptr, const std::vector<Index>& steps = {})
     {
-        read_many(starts, sizes, outs, Bounds::Fill, output, stream, cancel, complete);
+        read_many(starts, sizes, outs, Bounds::Fill, output, stream, cancel, complete, steps);
     }
 
     // Strict reads reject nonempty regions outside the array before touching
@@ -464,11 +457,14 @@ public:
     void read_many(const std::vector<Index>& starts, const std::vector<Index>& sizes,
                    const std::vector<std::uint8_t*>& outs, Bounds bounds,
                    const BoxOutput* output = nullptr, bool stream = false,
-                   const std::atomic<bool>* cancel = nullptr, std::vector<std::uint8_t>* complete = nullptr)
+                   const std::atomic<bool>* cancel = nullptr, std::vector<std::uint8_t>* complete = nullptr,
+                   const std::vector<Index>& steps = {})
     {
         const std::size_t nd = spec_.shape.size();
         if (starts.size() != sizes.size() || starts.size() != outs.size())
             throw std::invalid_argument("region starts, sizes and outputs must have equal counts");
+        if (!steps.empty() && steps.size() != starts.size())
+            throw std::invalid_argument("steps must be empty or match the regions");
         if (bounds == Bounds::Strict) {
             for (std::size_t r = 0; r < starts.size(); ++r) {
                 const auto& start = starts[r];
@@ -477,15 +473,22 @@ public:
                     continue;
                 if (start.size() != nd || size.size() != nd)
                     throw std::invalid_argument("region rank does not match the array");
-                for (std::size_t i = 0; i < nd; ++i)
-                    if (start[i] < 0 || size[i] < 0 || start[i] > spec_.shape[i] ||
-                        size[i] > spec_.shape[i] - start[i])
+                for (std::size_t i = 0; i < nd; ++i) {
+                    // Invalid steps are rejected below; check them here as unit steps.
+                    const std::int64_t st = steps.empty() || steps[r].size() != nd || steps[r][i] <= 0 ? 1 : steps[r][i];
+                    if (start[i] < 0 || size[i] < 0 || start[i] >= spec_.shape[i] ||
+                        size[i] - 1 > (spec_.shape[i] - 1 - start[i]) / st)
                         throw std::out_of_range("region outside the array: " + spec_.identity);
+                }
             }
         }
         std::vector<Index> out_strides(starts.size());
         std::map<std::int64_t, std::size_t> slot;  // linear chunk index -> work item (ordered: locality)
         std::vector<Work> work;
+        // Per axis: the chunks holding sampled indices, the first output index each supplies,
+        // how many, and the first sampled index inside the chunk.
+        struct Span { std::int64_t chunk, t0, count, src_lo; };
+        std::vector<std::vector<Span>> spans(nd);
         for (std::size_t r = 0; r < starts.size(); ++r) {
             const Index& start = starts[r];
             const Index& size = sizes[r];
@@ -493,41 +496,50 @@ public:
                 continue;
             if (start.size() != nd || size.size() != nd)
                 throw std::invalid_argument("region rank does not match the array");
+            const Index step = steps.empty() ? Index(nd, 1) : steps[r];
+            if (step.size() != nd || std::any_of(step.begin(), step.end(), [](std::int64_t v) { return v <= 0; }))
+                throw std::invalid_argument("steps must hold one positive step per axis");
+            const bool unit = std::all_of(step.begin(), step.end(), [](std::int64_t v) { return v == 1; });
             out_strides[r] = c_strides(size, output ? output->itemsize : spec_.itemsize);
             if (std::any_of(size.begin(), size.end(), [](std::int64_t n) { return n <= 0; }))
                 continue;  // nothing to read or fill
-            Index lo(nd), hi(nd);
             bool empty = false, clipped = false;
-            for (std::size_t i = 0; i < nd; ++i) {
-                lo[i] = std::max<std::int64_t>(start[i], 0);
-                hi[i] = std::min<std::int64_t>(start[i] + size[i], spec_.shape[i]);
-                empty |= hi[i] <= lo[i];
-                clipped |= lo[i] != start[i] || hi[i] != start[i] + size[i];
+            for (std::size_t i = 0; i < nd && !empty; ++i) {
+                // Output indices t whose source index lies inside the array.
+                const std::int64_t s0 = start[i], st = step[i], n = spec_.shape[i];
+                std::int64_t t_lo = s0 >= 0 ? 0 : (-s0 + st - 1) / st;
+                std::int64_t t_hi = s0 > n - 1 ? -1 : std::min(size[i] - 1, (n - 1 - s0) / st);
+                empty |= t_hi < t_lo;
+                clipped |= t_lo != 0 || t_hi != size[i] - 1;
+                spans[i].clear();
+                for (std::int64_t t = t_lo; t <= t_hi;) {
+                    const std::int64_t v = s0 + t * st, c = v / spec_.chunks[i], base = c * spec_.chunks[i];
+                    const std::int64_t t_end = std::min(t_hi, (base + spec_.chunks[i] - 1 - s0) / st);
+                    spans[i].push_back(Span{c, t, t_end - t + 1, v - base});
+                    t = t_end + 1;
+                }
             }
             if ((empty || clipped) && outs[r])  // outside the array reads as fill; the inside is overwritten below
                 fill_box(outs[r], out_strides[r], size, output ? output->fill : spec_.fill);
             if (empty)
                 continue;
-            Index c0(nd), c1(nd);
-            for (std::size_t i = 0; i < nd; ++i) {
-                c0[i] = lo[i] / spec_.chunks[i];
-                c1[i] = (hi[i] - 1) / spec_.chunks[i];
-            }
-            Index idx = c0;
-            do {
+            std::vector<std::size_t> k(nd, 0);
+            for (;;) {
                 std::int64_t linear = 0;
                 Piece p;
                 p.region = r;
                 p.src_lo.resize(nd);
                 p.extent.resize(nd);
-                Index dst_lo(nd);
+                if (!unit)
+                    p.step = step;
+                Index dst_lo(nd), idx(nd);
                 for (std::size_t i = 0; i < nd; ++i) {
-                    linear = linear * grid_[i] + idx[i];
-                    const std::int64_t base = idx[i] * spec_.chunks[i];
-                    const std::int64_t a = std::max(lo[i], base), b = std::min(hi[i], base + spec_.chunks[i]);
-                    p.src_lo[i] = a - base;
-                    p.extent[i] = b - a;
-                    dst_lo[i] = a - start[i];
+                    const Span& sp = spans[i][k[i]];
+                    idx[i] = sp.chunk;
+                    linear = linear * grid_[i] + sp.chunk;
+                    p.src_lo[i] = sp.src_lo;
+                    p.extent[i] = sp.count;
+                    dst_lo[i] = sp.t0;
                 }
                 auto [it, fresh] = slot.emplace(linear, work.size());
                 if (fresh)
@@ -536,7 +548,15 @@ public:
                     p.dst = outs[r] + offset_of(dst_lo, out_strides[r]);
                     work[it->second].pieces.push_back(std::move(p));
                 }
-            } while (next_index(idx, c0, c1));
+                std::size_t ax = nd;
+                while (ax-- > 0) {
+                    if (++k[ax] < spans[ax].size())
+                        break;
+                    k[ax] = 0;
+                }
+                if (ax == static_cast<std::size_t>(-1))
+                    break;
+            }
         }
         std::vector<Work> ordered;  // chunk order: locality
         ordered.reserve(work.size());
@@ -557,10 +577,11 @@ public:
     }
 
     void read_many_float(const std::vector<Index>& starts, const std::vector<Index>& sizes,
-                         const std::vector<std::uint8_t*>& outs, const ElementType& type, bool out64)
+                         const std::vector<std::uint8_t*>& outs, const ElementType& type, bool out64,
+                         const std::vector<Index>& steps = {})
     {
         auto output = out64 ? BoxOutput::make<double>(type, spec_.fill) : BoxOutput::make<float>(type, spec_.fill);
-        read_many(starts, sizes, outs, &output);
+        read_many(starts, sizes, outs, Bounds::Fill, &output, false, nullptr, nullptr, steps);
     }
 
     // Reads the elements at `n` points into `out` (one element each, in order).
@@ -813,17 +834,6 @@ public:
     }
 
 private:
-    // Advances idx through the box [c0, c1] in C order; false after the last index.
-    static bool next_index(Index& idx, const Index& c0, const Index& c1)
-    {
-        for (std::size_t ax = idx.size(); ax-- > 0;) {
-            if (++idx[ax] <= c1[ax])
-                return true;
-            idx[ax] = c0[ax];
-        }
-        return false;
-    }
-
     static constexpr std::size_t kPointBatch = std::size_t{1} << 20;  // points per plan: bounds its memory
     static constexpr std::size_t kPlanGrain = std::size_t{1} << 14;   // points per planning segment, at least
     static constexpr std::size_t kMaxSampleDims = 16;
@@ -836,6 +846,7 @@ private:
     struct Piece {
         std::size_t region = 0;
         Index src_lo, extent;
+        Index step;  // source step per axis; empty: unit steps
         std::uint8_t* dst = nullptr;
     };
     // Built in place, field by field: a temporary copied into a vector costs store-forwarding
@@ -1615,6 +1626,7 @@ private:
         for (std::size_t li = 0; !decoded && li < spec_.layers.size(); ++li) {
             const auto& layer = spec_.layers[li];
             if (cached_only && layer.kind == "array") { skipped_store = true; continue; }
+            const DiskActivity disk(spec_.activity.get());  // this layer's local read only
             const auto path = layer.root+"/"+k;
             File file = [&]{diagnostics::Scope io(diagnostics::Io);return File::open_read(path);}();
             if (!file) {
@@ -1635,7 +1647,7 @@ private:
                     std::size_t(st.size),[&](auto off, auto size, auto* dst) {
                         pread_exact(file.fd(),dst,size,std::int64_t(off),path);
                     });
-                if (decoded) ++stats_.disk_hits;
+                if (decoded) disk_hit();
             } catch (const std::system_error&) {
                 throw;
             } catch (const std::exception& error) {
@@ -1660,17 +1672,20 @@ private:
                 if (!random_access || missing.size() == std::size_t(spec_.chunks[0]))
                     decoded = split(fetch_now(k));
                 else try {
-                    if (source_) decoded = source_->read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant);
-                    else {
+                    if (source_) {
+                        // A source without a client is a local store: a disk read.
+                        const DiskActivity disk(http_ ? nullptr : spec_.activity.get());
+                        decoded = source_->read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant);
+                    } else {
                         ZarrStorage remote(spec_.remote_url,"",spec_.separator,{},true,false,chunk_bytes_,
-                                           http_.get(),stats_.remote_fetches,stats_.remote_bytes);
+                                           http_.get(),stats_.remote_fetches,stats_.remote_bytes,spec_.activity.get());
                         decoded = remote.read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant);
                     }
                     if (!decoded) {
                         ++stats_.remote_missing;
                         queue_write(k,nullptr,64,[this,k] { store_missing(k); });
                     }
-                    else if (!http_) ++stats_.disk_hits;
+                    else if (!http_) disk_hit();
                 } catch (const ChannelDecodeError& error) {
                     corrupt((source_ ? spec_.source_root : spec_.remote_url)+"/"+k,error);
                     decoded = split(nullptr);
@@ -1788,10 +1803,6 @@ private:
     {
         if (l.kind == "decoded")
             return l.root + "/" + k + ".missing";
-        if (l.kind == "vc3d-mirror")
-            return l.root + "/" + k + ".empty";
-        if (l.kind == "vc3d-delta3d")
-            return l.empty_root + "/" + k + ".empty";
         return {};
     }
 
@@ -1800,7 +1811,7 @@ private:
     {
         Index last(p.extent.size());
         for (std::size_t i = 0; i < last.size(); ++i)
-            last[i] = p.src_lo[i] + p.extent[i] - 1;
+            last[i] = p.src_lo[i] + (p.extent[i] - 1) * (p.step.empty() ? 1 : p.step[i]);
         const std::int64_t first = offset_of(p.src_lo, chunk_strides_);
         return {first, offset_of(last, chunk_strides_) + static_cast<std::int64_t>(spec_.itemsize) - first};
     }
@@ -1839,6 +1850,16 @@ private:
     void copy_piece(const std::uint8_t* src, const Piece& p, const std::vector<Index>& strides,
                     const BoxOutput* output)
     {
+        if (!p.step.empty()) {
+            Index ss(chunk_strides_.size());
+            for (std::size_t i = 0; i < ss.size(); ++i)
+                ss[i] = chunk_strides_[i] * p.step[i];
+            if (output)
+                output->copy_stepped(src, ss, ss.back(), p.dst, strides[p.region], p.extent);
+            else
+                copy_strided_box(src, ss, ss.back(), p.dst, strides[p.region], p.extent, spec_.itemsize);
+            return;
+        }
         if (output) {
             output->copy(src, chunk_strides_, p.dst, strides[p.region], p.extent);
         } else {
@@ -2068,6 +2089,7 @@ private:
             {
                 Found found;
                 try {
+                    const DiskActivity disk(spec_.activity.get());
                     found = read_raw_pieces(l.root + "/" + k, w, out_strides, op, output);
                 } catch (const std::runtime_error& error) {  // the wrong size: corrupt
                     corrupt(l.root + "/" + k, error);
@@ -2078,7 +2100,7 @@ private:
                     continue;
                 }
                 if (found == Found::Copied) {
-                    ++stats_.disk_hits;
+                    disk_hit();
                     return;
                 }
                 if (l.kind == "array" || exists(marker_path(l, k))) {
@@ -2128,8 +2150,8 @@ private:
                 bool skipped_store=false;
                 for(std::size_t li=0;li<spec_.layers.size();++li) {
                     if(cached_only&&spec_.layers[li].kind=="array"){skipped_store=true;continue;}
-                    if(auto value=read_layer_chunk(li,k)) {
-                        ++stats_.disk_hits;
+                    if(auto value=[&]{const DiskActivity disk(spec_.activity.get());return read_layer_chunk(li,k);}()) {
+                        disk_hit();
                         if(cache_)cache_->put(ck,*value);
                         return chunk_result(true,*value);
                     }
@@ -2168,15 +2190,26 @@ private:
         }
     }
 
+    // A chunk came from a local file (a cache layer or a local store).
+    void disk_hit()
+    {
+        ++stats_.disk_hits;
+        if (auto* meter = spec_.activity.get()) ++meter->disk_completed;
+    }
+
     ChunkPtr fetch_now(const std::string& k)
     {
         std::vector<std::uint8_t> body;
         bool found;
         if (source_) {
+            // A source without a client is a local store: a disk read. A remote
+            // one accounts for its own requests.
+            const DiskActivity disk(http_ ? nullptr : spec_.activity.get());
             found = source_->read(k, body);
-            if (!http_ && found) ++stats_.disk_hits;
+            if (!http_ && found) disk_hit();
         } else {
             ++stats_.remote_fetches;
+            const NetworkActivity net(spec_.activity.get());
             found = http_->get(joinLocation(spec_.remote_url, k), body, chunk_bytes_);
             stats_.remote_bytes += body.size();
         }
@@ -2231,9 +2264,7 @@ private:
         const LayerSpec& l = spec_.layers[spec_.write_layer];
         try {
             const std::string path = l.root + "/" + k;
-            if (l.kind == "vc3d-mirror") {
-                store_bytes(path, payload.data(), payload.size());  // the source's bytes, verbatim
-            } else if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded / VC3D Delta3D
+            if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded cache
                 const std::array<int, 3> shape{static_cast<int>(spec_.chunks[0]), static_cast<int>(spec_.chunks[1]),
                                                static_cast<int>(spec_.chunks[2])};
                 auto enc = encode_delta3d(decoded.data(), decoded.size(), shape, spec_.itemsize);
@@ -2296,7 +2327,7 @@ private:
     std::shared_ptr<MemoryCache> cache_;
     std::shared_ptr<ThreadPool> pool_;  // shared with arrays asking for as many workers
     MapCache maps_;
-    std::unique_ptr<HttpClient> http_;
+    std::shared_ptr<HttpClient> http_;
     std::vector<ChunkCodec> codecs_;
     ChunkCodec remote_codec_;
     Index chunk_strides_, grid_;

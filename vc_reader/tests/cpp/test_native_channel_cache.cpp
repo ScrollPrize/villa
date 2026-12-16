@@ -52,7 +52,7 @@ struct Fixture {
         spec.itemsize = 1;
         spec.fill = {9};
         spec.threads = 2;
-        spec.layers.push_back({"array",root.string(),codec,"",false});
+        spec.layers.push_back({"array",root.string(),codec,false});
         for (int block = 0; block < 2; ++block) {
             auto decoded = chunk(block);
             vcr::EncodeOptions options;

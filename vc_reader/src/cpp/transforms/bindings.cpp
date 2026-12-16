@@ -44,6 +44,7 @@ static Scalar scalar(nb::handle value) {
     if (nb::isinstance<Uniform>(value)) return nb::cast<Uniform>(value);
     if (nb::isinstance<Normal>(value)) return nb::cast<Normal>(value);
     if (nb::isinstance<Choice>(value)) return nb::cast<Choice>(value);
+    if (nb::isinstance<BalancedContrast>(value)) return nb::cast<BalancedContrast>(value);
     if (nb::isinstance<Named>(value)) return nb::cast<Named>(value);
     if (nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value)) {
         auto values = nb::cast<std::vector<double>>(value); require(values.size() == 2, "range needs two bounds"); return Uniform{values[0], values[1]};
@@ -243,6 +244,7 @@ NB_MODULE(_transforms, m) {
     nb::class_<Uniform>(m, "Uniform").def(nb::init<double, double>(), "low"_a, "high"_a);
     nb::class_<Normal>(m, "Normal").def(nb::init<double, double>(), "mean"_a = 0., "std"_a = .1);
     nb::class_<Choice>(m, "Choice").def(nb::init<std::vector<double>>(), "values"_a);
+    nb::class_<BalancedContrast>(m, "BalancedContrast").def(nb::init<double, double>(), "low"_a = .75, "high"_a = 1.25);
     nb::class_<Named>(m, "Param").def(nb::init<std::string>(), "name"_a);
     nb::class_<Target>(m, "Target");
     m.def("default_targets", &default_targets);
@@ -328,7 +330,7 @@ NB_MODULE(_transforms, m) {
     bind<Rotate90>(m, "Rotate90", [](auto& t, auto& a) { t.planes = a.get("planes", t.planes); auto turns = a.take("turns", nb::cast(t.turns)); t.turns = nb::isinstance<Choice>(turns) ? nb::cast<Choice>(turns) : Choice{nb::cast<std::vector<double>>(turns)}; t.resize = a.get("resize", t.resize); });
     bind<Transpose>(m, "Transpose", [](auto& t, auto& a) { t.order = a.get("order", t.order); });
     bind<CropPad>(m, "CropPad", [](auto& t, auto& a) { t.shape = a.get("shape", t.shape); t.random = a.get("random", t.random); });
-    bind<Affine>(m, "Affine", [](auto& t, auto& a) { t.degrees = parameter(a, "degrees", t.degrees); t.scale = parameter(a, "scale", t.scale); t.translate = parameter(a, "translate", t.translate); t.shear = parameter(a, "shear", t.shear); t.rotation_axes = a.get("rotation_axes", t.rotation_axes); t.shared_scale = a.get("shared_scale", t.shared_scale); t.border = a.get("border", t.border); t.shape = a.get("shape", t.shape); });
+    bind<Affine>(m, "Affine", [](auto& t, auto& a) { t.degrees = parameter(a, "degrees", t.degrees); t.scale = parameter(a, "scale", t.scale); t.scale_factors = a.get("scale_factors", t.scale_factors); for (double value : t.scale_factors) require(std::isfinite(value) && value > 0, "scale_factors must be finite and positive"); t.translate = parameter(a, "translate", t.translate); t.shear = parameter(a, "shear", t.shear); t.rotation_axes = a.get("rotation_axes", t.rotation_axes); t.shared_scale = a.get("shared_scale", t.shared_scale); t.border = a.get("border", t.border); t.shape = a.get("shape", t.shape); });
     bind<Elastic>(m, "Elastic", [](auto& t, auto& a) { t.sigma = parameter(a, "sigma", t.sigma); t.magnitude = parameter(a, "magnitude", t.magnitude); t.border = a.get("border", t.border); });
     bind<SheetCompression>(m, "SheetCompression", [](auto& t, auto& a) { t.strength = parameter(a, "strength", t.strength); t.intensity_sigma = parameter(a, "intensity_sigma", t.intensity_sigma); t.smoothing = parameter(a, "smoothing", t.smoothing); t.axes = a.get("axes", t.axes); t.image = a.get("image", t.image); t.threshold = a.get("threshold", t.threshold); });
     bind<LowResolution>(m, "LowResolution", [](auto& t, auto& a) { t.scale = parameter(a, "scale", t.scale); t.axes = a.get("axes", t.axes); t.shared_axes = a.get("shared_axes", t.shared_axes); });
@@ -419,6 +421,11 @@ NB_MODULE(_transforms, m) {
             return run_device(p,inputs,0,false,false,&plan);
         })
 #endif
+        .def("map_points", [](const Pipeline& p, const std::map<std::string, Input>& inputs, Shape shape, std::uint64_t seed) {
+            RunResult result;
+            { nb::gil_scoped_release release; result = p.map_points(import_sample(p, inputs), std::move(shape), seed); }
+            return export_result(std::move(result), false, inputs);
+        }, "inputs"_a, "shape"_a, "seed"_a)
         .def("load_plan", [](const Pipeline& p, nb::bytes bytes) { return load_plan(p.program(), std::string(bytes.c_str(), bytes.size())); })
         .def("run", [](const Pipeline& p, const std::map<std::string, Input>& inputs, std::uint64_t seed, bool record, bool inplace, const NamedValues& params) {
             if (inplace) writable_inputs(inputs);

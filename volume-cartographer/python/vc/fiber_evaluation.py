@@ -205,18 +205,18 @@ def evaluate(config, *, base_directory=".", control=None, progress=None):
     source_identity = cfg["source_identity"]
     if not isinstance(source_identity, str) or not source_identity:
         raise ValueError("source_identity must identify immutable prediction/normal data")
-    cache_bytes = cfg.get("cache_bytes", 512 << 20)
-    remote = location(cfg["remote_cache_root"]) if cfg.get("remote_cache_root") else None
-    field = ft.open_prediction_field(location(cfg["prediction_manifest"]), cache_bytes=cache_bytes,
-        scaledown_power=cfg.get("scaledown_power", 0), remote_cache_root=remote,
-        enable_width=cfg.get("enable_width", False))
-    normals = (ft.open_normal_sampler(location(cfg["normal_manifest"]), field.trace_to_base_scale,
-        cache_bytes=cache_bytes, remote_cache_root=remote) if cfg.get("normal_manifest") else
-        ft.open_fiber_normal_sampler(field, cache_bytes=cache_bytes))
+    # One memory budget and one remote cache root for the process: every
+    # dataset below is linked to them when it is opened.
+    ft.configure_caches(memory_bytes=cfg.get("cache_bytes"),
+        remote_cache_root=location(cfg["remote_cache_root"]) if cfg.get("remote_cache_root") else None)
+    field = ft.open_prediction_field(location(cfg["prediction_manifest"]),
+        scaledown_power=cfg.get("scaledown_power", 0), enable_width=cfg.get("enable_width", False))
+    normals = (ft.open_normal_sampler(location(cfg["normal_manifest"]), field.trace_to_base_scale)
+        if cfg.get("normal_manifest") else ft.open_fiber_normal_sampler(field))
     evaluation_normals = normals
     if cfg.get("evaluation_normal_manifest"):
         evaluation_normals = ft.open_normal_sampler(location(cfg["evaluation_normal_manifest"]),
-            field.trace_to_base_scale, cache_bytes=cache_bytes, remote_cache_root=remote)
+            field.trace_to_base_scale)
     trace = dict(parallel_threads=1, step_voxels=16 / field.trace_to_base_scale,
                  trace_to_base_scale=field.trace_to_base_scale)
     trace.update(cfg.get("trace", {}))

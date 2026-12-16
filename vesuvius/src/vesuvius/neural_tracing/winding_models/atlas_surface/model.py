@@ -1,0 +1,834 @@
+"""Unified full-cube Atlas v14 architecture (full 192³ and slim 96³ decoder variants).
+
+Architecture (100% standardized to `(z, y, x)` channel and coordinate order):
+  CT (192^3)
+    -> DINOvol deeper_embed 3D CNN (`backbone.down_projection`, optionally frozen)
+       -> skip0 (192^3, 32), skip1 (96^3, 64), skip2 (48^3, 128)
+       -> 10x 3D ViT Blocks @ 24^3 (480 ch; full or plane_axial/pkv2 attention)
+    -> Clean acyclic trilinear shared 3D U-Net decoder (widths 256 -> 128 -> 64 [-> 32]):
+       - @ 24^3 (256 ch): 480->256 + 2x ResBlock -> phi_24 (FP32, zero-centered phi_24_c)
+       - @ 48^3 (128 ch): trilinear_up(proj_24->128) + skip2(128->128) -> 1x ResBlock -> delta_phi_48
+       - @ 96^3 ( 64 ch): trilinear_up(proj_48->64)  + skip1(64->64)   -> 1x ResBlock -> delta_phi_96 -> phi_96
+       - @ 192^3 (32 ch, omitted when decoder_96_only=True):
+           -> band (192^3 logits; PixelShuffle3dBandHead @ 96^3 when decoder_96_only=True)
+           -> Q    (5 ch traceless symmetric orientation tensor n n^T - I/3)
+           -> PooledPhasorHead (16^3 smooth B-spline phase refinement -> phi_192)
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+from dinovol_2.model.backbone import build_backbone
+from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
+    BACKBONE,
+    Block,
+    base_backbone_weights,
+    standardise,
+)
+from vesuvius.neural_tracing.winding_models.triton_kernels import (
+    ConvGNSiLU3d,
+    ConvGNSiLUConv3d,
+    convert_conv3d_to_channels_last_3d,
+    patch_fast_channel_norm,
+    patch_fast_vit_attention,
+    patch_fused_rms_norm,
+    phasor_demod_pool_3d,
+    sample_grouped_3d_fast,
+    trilinear_upsample_3d,
+)
+
+DECODER_WIDTHS = (256, 128, 64, 32)
+
+
+# ---------------------------------------------------------------------------
+# Shared 5-ch traceless symmetric orientation tensor Q = n n^T - (1/3) I helpers
+# Packing order (100% ZYX): (q_zz, q_yy, q_zy, q_zx, q_yx), with q_xx = -(q_zz + q_yy)
+# ---------------------------------------------------------------------------
+
+
+def normal_to_Q(n_zyx: torch.Tensor, *, channel_dim: int = 1) -> torch.Tensor:
+    """Convert unit normal vector(s) in `(z, y, x)` order to 5-ch traceless symmetric `Q = n n^T - I/3`."""
+    n = F.normalize(n_zyx.float(), dim=channel_dim, eps=1e-6)
+    nz, ny, nx = n.unbind(dim=channel_dim)
+    third = 1.0 / 3.0
+    q_zz = nz * nz - third
+    q_yy = ny * ny - third
+    q_zy = nz * ny
+    q_zx = nz * nx
+    q_yx = ny * nx
+    return torch.stack((q_zz, q_yy, q_zy, q_zx, q_yx), dim=channel_dim)
+
+
+def Q_to_matrix(Q: torch.Tensor, *, channel_dim: int = 1, add_identity_third: bool = False) -> torch.Tensor:
+    """Unpack 5-ch `(q_zz, q_yy, q_zy, q_zx, q_yx)` into a `(..., 3, 3)` symmetric matrix."""
+    q_zz, q_yy, q_zy, q_zx, q_yx = Q.float().unbind(dim=channel_dim)
+    q_xx = -(q_zz + q_yy)
+    if add_identity_third:
+        third = 1.0 / 3.0
+        q_zz = q_zz + third
+        q_yy = q_yy + third
+        q_xx = q_xx + third
+    r0 = torch.stack((q_zz, q_zy, q_zx), dim=-1)
+    r1 = torch.stack((q_zy, q_yy, q_yx), dim=-1)
+    r2 = torch.stack((q_zx, q_yx, q_xx), dim=-1)
+    return torch.stack((r0, r1, r2), dim=-2)
+
+
+def matrix_to_Q(M: torch.Tensor, *, channel_dim: int = 1) -> torch.Tensor:
+    """Pack symmetric traceless `(..., 3, 3)` matrix into 5-ch `(q_zz, q_yy, q_zy, q_zx, q_yx)`."""
+    q_zz = M[..., 0, 0]
+    q_yy = M[..., 1, 1]
+    q_zy = M[..., 0, 1]
+    q_zx = M[..., 0, 2]
+    q_yx = M[..., 1, 2]
+    return torch.stack((q_zz, q_yy, q_zy, q_zx, q_yx), dim=channel_dim)
+
+
+def eigendecomp_Q_3x3(
+    Q: torch.Tensor, *, channel_dim: int = 1
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact closed-form vectorized 3x3 symmetric eigendecomposition of `T = Q + (1/3)I`.
+
+    Args:
+        Q: 5-ch traceless symmetric tensor `(q_zz, q_yy, q_zy, q_zx, q_yx)` along `channel_dim`.
+
+    Returns:
+        eigvec_zyx: unit principal eigenvector of `T` in `(z, y, x)` order (same layout as `Q`, size 3 on `channel_dim`)
+        aniso: `clamp(lam1 - lam2, 0, 1)` (shape = `Q` with `channel_dim` removed)
+        lam1: largest eigenvalue of `T = Q + (1/3)I`
+        lam2: second-largest eigenvalue of `T = Q + (1/3)I`
+    """
+    q_zz, q_yy, q_zy, q_zx, q_yx = Q.float().unbind(dim=channel_dim)
+    q_xx = -(q_zz + q_yy)
+
+    # Cardano trigonometric closed form for traceless 3x3 symmetric Q:
+    #   p2 = ||Q||_F^2, p = sqrt(p2 / 6), B = Q / p, det(B) / 2 in [-1, 1]
+    p2 = q_zz * q_zz + q_yy * q_yy + q_xx * q_xx + 2.0 * (q_zy * q_zy + q_zx * q_zx + q_yx * q_yx)
+    p = torch.sqrt((p2 * (1.0 / 6.0)).clamp_min(1e-14))
+    inv_p = 1.0 / p
+    b00 = q_zz * inv_p
+    b11 = q_yy * inv_p
+    b22 = q_xx * inv_p
+    b01 = q_zy * inv_p
+    b02 = q_zx * inv_p
+    b12 = q_yx * inv_p
+
+    det_b = (
+        b00 * (b11 * b22 - b12 * b12)
+        - b01 * (b01 * b22 - b12 * b02)
+        + b02 * (b01 * b12 - b11 * b02)
+    )
+    r = (0.5 * det_b).clamp(-1.0, 1.0)
+    phi = torch.acos(r) * (1.0 / 3.0)
+
+    # Sorted eigenvalues of Q: mu1 >= mu2 >= mu3 (since phi in [0, pi/3])
+    mu1 = 2.0 * p * torch.cos(phi)
+    mu3 = 2.0 * p * torch.cos(phi + (2.0 * math.pi / 3.0))
+    mu2 = -(mu1 + mu3)
+
+    # Handle exact zero / isotropic Q gracefully
+    is_iso = p2 < 1e-12
+    mu1 = torch.where(is_iso, torch.zeros_like(mu1), mu1)
+    mu2 = torch.where(is_iso, torch.zeros_like(mu2), mu2)
+
+    third = 1.0 / 3.0
+    lam1 = mu1 + third
+    lam2 = mu2 + third
+    aniso = (mu1 - mu2).clamp(0.0, 1.0)
+
+    # Nullspace of M = Q - mu1 * I via largest-norm cross product of the 3 row pairs (complete pivoting)
+    m00 = q_zz - mu1
+    m11 = q_yy - mu1
+    m22 = q_xx - mu1
+    r0 = torch.stack((m00, q_zy, q_zx), dim=-1)
+    r1 = torch.stack((q_zy, m11, q_yx), dim=-1)
+    r2 = torch.stack((q_zx, q_yx, m22), dim=-1)
+
+    c0 = torch.cross(r0, r1, dim=-1)
+    c1 = torch.cross(r0, r2, dim=-1)
+    c2 = torch.cross(r1, r2, dim=-1)
+    n0 = (c0 * c0).sum(dim=-1, keepdim=True)
+    n1 = (c1 * c1).sum(dim=-1, keepdim=True)
+    n2 = (c2 * c2).sum(dim=-1, keepdim=True)
+
+    best = torch.where(n0 >= n1, c0, c1)
+    best_n = torch.maximum(n0, n1)
+    best = torch.where(n2 > best_n, c2, best)
+    best_n = torch.maximum(best_n, n2)
+
+    # Fallback unit vector (1, 0, 0) when completely isotropic (best_n == 0)
+    fb = torch.zeros_like(best)
+    fb[..., 0] = 1.0
+    vec = torch.where(best_n > 1e-18, best / torch.sqrt(best_n.clamp_min(1e-18)), fb)
+
+    # Move vector dimension (-1) to requested channel_dim
+    if channel_dim != -1 and channel_dim != vec.ndim - 1:
+        vec = vec.movedim(-1, channel_dim)
+    return vec, aniso, lam1, lam2
+
+
+# ---------------------------------------------------------------------------
+# Exact O_h 3D group transforms & inverses (100% ZYX)
+# ---------------------------------------------------------------------------
+
+
+def apply_oh_to_vol(
+    vol: torch.Tensor, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]
+) -> torch.Tensor:
+    """Apply 3D spatial flip + axis permutation `(perm)` to `(..., Z, Y, X)` tensor."""
+    ndim = vol.ndim
+    spatial_start = ndim - 3
+    out = vol
+    flip_dims = [spatial_start + a for a, f in enumerate(flips) if f]
+    if flip_dims:
+        out = torch.flip(out, dims=flip_dims)
+    if perm != (0, 1, 2):
+        order = list(range(spatial_start)) + [spatial_start + p for p in perm]
+        out = out.permute(*order)
+    return out.contiguous()
+
+
+def invert_oh_to_vol(
+    vol: torch.Tensor, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]
+) -> torch.Tensor:
+    """Exact inverse of `apply_oh_to_vol(x, flips, perm)` (zero interpolation)."""
+    ndim = vol.ndim
+    spatial_start = ndim - 3
+    out = vol
+    if perm != (0, 1, 2):
+        inv_perm = [0, 0, 0]
+        for dst, src in enumerate(perm):
+            inv_perm[src] = dst
+        order = list(range(spatial_start)) + [spatial_start + p for p in inv_perm]
+        out = out.permute(*order)
+    flip_dims = [spatial_start + a for a, f in enumerate(flips) if f]
+    if flip_dims:
+        out = torch.flip(out, dims=flip_dims)
+    return out.contiguous()
+
+
+def apply_oh_to_Q(
+    Q: torch.Tensor, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]
+) -> torch.Tensor:
+    """Apply exact `O_h` equivariant transform `Q'(x') = P Q(x) P^T` to `(..., 5, Z, Y, X)` tensor."""
+    spatial_q = apply_oh_to_vol(Q, flips, perm)
+    c_dim = spatial_q.ndim - 4
+    M = Q_to_matrix(spatial_q, channel_dim=c_dim, add_identity_third=False)  # (..., Z, Y, X, 3, 3)
+    # Build orthogonal matrix P corresponding to flips followed by perm: v'_i = s_{perm[i]} v_{perm[i]}
+    P = torch.zeros((3, 3), device=M.device, dtype=M.dtype)
+    for dst, src in enumerate(perm):
+        P[dst, src] = -1.0 if flips[src] else 1.0
+    M_rot = torch.einsum("ij,...jk,lk->...il", P, M, P)
+    return matrix_to_Q(M_rot, channel_dim=c_dim).contiguous()
+
+
+# ---------------------------------------------------------------------------
+# Sparse align_corners=False 3D sampling & ridge-weighted circular alignment
+# ---------------------------------------------------------------------------
+
+
+def sample_volume_points(
+    vol: torch.Tensor,
+    pts_zyx: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int] | None = None,
+    padding_mode: str = "border",
+) -> torch.Tensor:
+    """Exact `align_corners=False` trilinear sampling of `vol (B, C, D, H, W)` at `pts_zyx (B, N, 3)` -> `(B, N, C)`.
+
+    Matches `trilinear_upsample_3d` identically across all pyramid scales (`24^3`, `48^3`, `96^3`, `192^3`).
+    """
+    b, _, d, h, w = vol.shape
+    n = pts_zyx.shape[1]
+    cd, ch, cw = (
+        (float(coord_shape[0]), float(coord_shape[1]), float(coord_shape[2]))
+        if coord_shape is not None
+        else (float(d), float(h), float(w))
+    )
+    z = (pts_zyx[..., 0] + 0.5) / max(cd, 1.0) * 2.0 - 1.0
+    y = (pts_zyx[..., 1] + 0.5) / max(ch, 1.0) * 2.0 - 1.0
+    x = (pts_zyx[..., 2] + 0.5) / max(cw, 1.0) * 2.0 - 1.0
+    grid = torch.stack((x, y, z), dim=-1).view(b, n, 1, 1, 3)
+    sampled = F.grid_sample(
+        vol.float(), grid, mode="bilinear", padding_mode=padding_mode, align_corners=False
+    )
+    return sampled[:, :, :, 0, 0].transpose(1, 2)
+
+
+def sample_grouped_3d(
+    vol: torch.Tensor,
+    cube_idx: torch.Tensor,
+    pts_zyx: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int] | None = None,
+    padding_mode: str = "border",
+) -> torch.Tensor:
+    """Sample `vol (B, C, D, H, W)` at `M` sheets `pts_zyx (M, N, 3)` belonging to `cube_idx (M,)` -> `(M, N, C)`."""
+    fast = sample_grouped_3d_fast(
+        vol, cube_idx, pts_zyx, coord_shape=coord_shape, padding_mode=padding_mode
+    )
+    if fast is not None:
+        return fast
+    m, n, _ = pts_zyx.shape
+    c = vol.shape[1]
+    if m == 0:
+        return vol.new_empty((0, n, c), dtype=torch.float32)
+    out = vol.new_empty((m, n, c), dtype=torch.float32)
+    for bi in range(vol.shape[0]):
+        sel = cube_idx == bi
+        if not bool(sel.any()):
+            continue
+        p_b = pts_zyx[sel].reshape(1, -1, 3)
+        s_b = sample_volume_points(
+            vol[bi : bi + 1], p_b, coord_shape=coord_shape, padding_mode=padding_mode
+        )
+        out[sel] = s_b.reshape(-1, n, c)
+    return out
+
+
+def phase_band_weights(band_p: torch.Tensor, band_thresh: float = .5) -> torch.Tensor:
+    """Detached ridge weights for both crop and local phase estimates."""
+    return (band_p.detach().float() - float(band_thresh)).clamp_min(0.0).square()
+
+
+def align_phase_circular_3d(
+    phi: torch.Tensor,
+    band_p: torch.Tensor,
+    *,
+    band_thresh: float = 0.50,
+    direct: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ridge-weighted per-cube circular phase alignment (`w = (band_p - 0.5).clamp_min(0)^2`).
+
+    Removes asymmetric-spacing slab bias while preserving all relative differences and gradients.
+    Returns `(phi_aligned, c_cube, circ_R)`. For direct phase only measure
+    concentration, preserving the predicted integer levels unchanged.
+    """
+    ph_f = phi.float()
+    bp = band_p.detach().float()
+    if bp.shape[2:] != ph_f.shape[2:]:
+        bp = F.interpolate(bp, size=ph_f.shape[2:], mode="trilinear", align_corners=False)
+    w = phase_band_weights(bp, band_thresh)
+    w_sum = w.sum(dim=(2, 3, 4), keepdim=True)
+    ang = (2.0 * math.pi) * ph_f.detach()
+    sin_m = (w * torch.sin(ang)).sum(dim=(2, 3, 4), keepdim=True)
+    cos_m = (w * torch.cos(ang)).sum(dim=(2, 3, 4), keepdim=True)
+    res_mag = torch.hypot(sin_m, cos_m)
+    circ_r = (res_mag / w_sum.clamp_min(1e-6)).reshape(-1)
+    if direct:
+        return ph_f, torch.zeros_like(circ_r), circ_r
+    has_band = w_sum > 1e-4
+    c_cube = torch.where(has_band, torch.atan2(sin_m, cos_m) / (2.0 * math.pi), torch.zeros_like(sin_m)).detach()
+    return ph_f - c_cube, c_cube.reshape(-1), circ_r
+
+
+# ---------------------------------------------------------------------------
+# Clean Acyclic Trilinear 3D U-Net Decoder & Unified 3-Head AtlasV9Model
+# ---------------------------------------------------------------------------
+
+
+def _proj1x1(in_ch: int, out_ch: int) -> ConvGNSiLU3d:
+    return ConvGNSiLU3d(nn.Conv3d(in_ch, out_ch, 1, bias=False), nn.GroupNorm(8, out_ch), nn.SiLU())
+
+
+class PixelShuffle3dBandHead(nn.Module):
+    """Half-res (96³) 3D Conv + 2×2×2 pixel shuffle with lightweight zero-init 192³ skip0 fusion."""
+
+    def __init__(self, in_channels: int, skip0_channels: int = 32, refine_channels: int = 16):
+        super().__init__()
+        self.net = ConvGNSiLUConv3d(
+            nn.Conv3d(in_channels, in_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(8, in_channels),
+            nn.SiLU(),
+            nn.Conv3d(in_channels, 8, 1),
+            fp32_out=True,
+        )
+        # Lightweight 192³ skip0+CT edge refinement as a zero-init residual on top of pixel-shuffled logits.
+        # Additive 1x1x1 projections avoid allocating a concatenated 34-ch 192³ tensor.
+        self.skip_proj = nn.Conv3d(skip0_channels, refine_channels, 1, bias=True)
+        self.ct_proj = nn.Conv3d(1, refine_channels, 1, bias=False)
+        self.base_proj = nn.Conv3d(1, refine_channels, 1, bias=False)
+        self.skip_refine = ConvGNSiLUConv3d(
+            nn.Conv3d(refine_channels, refine_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(4, refine_channels),
+            nn.SiLU(),
+            nn.Conv3d(refine_channels, 1, 1),
+            fp32_out=False,
+        )
+        nn.init.zeros_(self.skip_refine[3].weight)
+        nn.init.zeros_(self.skip_refine[3].bias)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        skip0: torch.Tensor | None = None,
+        ct_std: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        y = self.net(x).float()  # (B, 8, D/2, H/2, W/2)
+        b, _, d2, h2, w2 = y.shape
+        base = (
+            y.view(b, 1, 2, 2, 2, d2, h2, w2)
+            .permute(0, 1, 5, 2, 6, 3, 7, 4)
+            .reshape(b, 1, d2 * 2, h2 * 2, w2 * 2)
+        )
+        if skip0 is None:
+            return base
+        h = self.skip_proj(skip0) + self.base_proj(base.to(skip0.dtype))
+        if ct_std is not None:
+            h = h + self.ct_proj(ct_std.to(skip0.dtype))
+        return base + self.skip_refine(F.silu(h)).float()
+
+
+class CleanTrilinearDecoder(nn.Module):
+    """Acyclic checkerboard-free 3D U-Net decoder with pre-upsample 1x1x1 projections.
+
+    Widths: `(256, 128, 64, 32)` at `(24^3, 48^3, 96^3, 192^3)`.
+    Returns multi-scale features `(y_24, y_48, y_96, feat_192)` cleanly.
+    When `decoder_96_only=True`, omits the entire 192³ stage (`feat_192` is always `None`).
+    """
+
+    def __init__(
+        self,
+        widths: tuple[int, int, int, int] = DECODER_WIDTHS,
+        *,
+        decoder_96_only: bool = False,
+    ):
+        super().__init__()
+        c3, c2, c1, c0 = widths  # (256, 128, 64, 32)
+        self.decoder_96_only = bool(decoder_96_only)
+        self.tokens_proj = _proj1x1(480, c3)
+        self.bottom1 = Block(c3, c3)
+        self.bottom2 = Block(c3, c3)
+
+        self.proj_24 = _proj1x1(c3, c2)
+        self.skip2_proj = _proj1x1(128, c2)
+        self.block_48 = Block(2 * c2, c2)
+
+        self.proj_48 = _proj1x1(c2, c1)
+        self.skip1_proj = _proj1x1(64, c1)
+        self.block_96 = Block(2 * c1, c1)
+
+        if not self.decoder_96_only:
+            self.proj_96 = _proj1x1(c1, c0)
+            self.skip0_proj = _proj1x1(32 + 1, c0)
+            self.block_192 = Block(2 * c0, c0)
+
+    def forward(
+        self,
+        ct_std: torch.Tensor,
+        tokens: torch.Tensor,
+        skips: list[torch.Tensor],
+        *,
+        use_ckpt: bool = False,
+        phase_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        _, _, d, h, w = ct_std.shape
+        y_24 = self.bottom2(self.bottom1(self.tokens_proj(tokens)))
+
+        up_48 = trilinear_upsample_3d(self.proj_24(y_24), (d // 4, h // 4, w // 4))
+        s2 = self.skip2_proj(skips[2])
+        y_48 = self.block_48(torch.cat((up_48, s2), dim=1))
+
+        def _stage_96(a: torch.Tensor, s1_raw: torch.Tensor) -> torch.Tensor:
+            up = trilinear_upsample_3d(self.proj_48(a), (d // 2, h // 2, w // 2))
+            return self.block_96(torch.cat((up, self.skip1_proj(s1_raw)), dim=1))
+
+        def _stage_192(a: torch.Tensor, s0_raw: torch.Tensor, ct_in: torch.Tensor) -> torch.Tensor:
+            up = trilinear_upsample_3d(self.proj_96(a), (d, h, w))
+            s0 = self.skip0_proj(torch.cat((s0_raw, ct_in.to(s0_raw.dtype)), dim=1))
+            return self.block_192(torch.cat((up, s0), dim=1))
+
+        if use_ckpt:
+            y_96 = checkpoint(_stage_96, y_48, skips[1], use_reentrant=False)
+        else:
+            y_96 = _stage_96(y_48, skips[1])
+        # The EMA multiview target (and decoder_96_only) ends at 96³.
+        if phase_only or self.decoder_96_only:
+            return y_24, y_48, y_96, None
+        if use_ckpt:
+            feat = checkpoint(_stage_192, y_96, skips[0], ct_std, use_reentrant=False)
+        else:
+            feat = _stage_192(y_96, skips[0], ct_std)
+
+        return y_24, y_48, y_96, feat
+
+
+def _spline_samples(knots: torch.Tensor) -> torch.Tensor:
+    """Tensor-product cardinal cubic B-spline at integer sites, extended by endpoint values."""
+    for dim in (-3, -2, -1):
+        n = knots.shape[dim]
+        lo = torch.cat((knots.narrow(dim, 0, 1), knots.narrow(dim, 0, n - 1)), dim=dim)
+        hi = torch.cat((knots.narrow(dim, 1, n - 1), knots.narrow(dim, n - 1, 1)), dim=dim)
+        knots = (lo + 4. * knots + hi) / 6.
+    return knots
+
+
+class PooledPhasorHead(nn.Module):
+    """Low-frequency 3D pooled-phasor localizer with cubic B-spline knot smoothing.
+
+    Demodulates full-resolution band/CT cues and linearly projected decoder channels
+    against the detached aligned base phase `(cos(2π·base), sin(2π·base))`, pools onto
+    a coarse `grid³` lattice (e.g. 16³), resolves wrap-boundary offsets with a small
+    global-context 3D U-Net, smooths via a cardinal cubic B-spline, and upsamples to 96³.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        grid: int = 16,
+        *,
+        k_ev: int = 12,
+        width: int = 48,
+        max_turns: float = 0.55,
+    ):
+        super().__init__()
+        if type(grid) is not int or grid < 4 or grid % 2:
+            raise ValueError("PooledPhasorHead grid must be an even integer >= 4")
+        if not (math.isfinite(max_turns) and max_turns > 0):
+            raise ValueError("PooledPhasorHead max_turns must be finite and positive")
+        self.grid = grid
+        self.k_ev = int(k_ev)
+        self.max_turns = float(max_turns)
+        self.ev_proj = nn.Conv3d(channels, self.k_ev, 1, bias=True)
+        # 4 basic (re, im, mag) + k_ev learned (re, im, mag) + 4 basic means + 3 coarse grad + 1 fg
+        in_ch = 12 + 3 * self.k_ev + 8
+        self.e0 = Block(in_ch, width)
+        self.e1 = Block(width, width * 2)
+        self.u0 = Block(width * 2 + width, width)
+        self.out_proj = nn.Conv3d(width, 1, 1)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    # Keep chunked 192³->G³ pooling and torch.gradient out of DDPOptimizer subgraphs
+    # (PyTorch 2.11 DDPOptimizer fails when a subgraph boundary carries Python ints).
+    @torch.compiler.disable
+    def forward(
+        self,
+        feat: torch.Tensor,
+        ct_std: torch.Tensor,
+        ct_raw: torch.Tensor,
+        base_192: torch.Tensor,
+        base_96: torch.Tensor,
+        bp: torch.Tensor,
+    ) -> torch.Tensor:
+        _, _, d, h, w = base_192.shape
+        _, _, df, hf, wf = feat.shape
+        g = self.grid
+        s = df // g
+        step_cells = max(1, g // 4)
+        ct_fg_raw = ct_raw[:, None] if ct_raw.ndim == 4 else ct_raw
+
+        with torch.amp.autocast(device_type=feat.device.type, enabled=False):
+            if (df, hf, wf) == (d, h, w):
+                ct_std_in = ct_std
+                ct_raw_in = ct_fg_raw
+                base_in = base_192
+                bp_in = bp
+            else:
+                # Half-res (96³) demodulation directly on y_96
+                scale = d // df
+                with torch.no_grad():
+                    ct_std_in = F.avg_pool3d(ct_std.detach().float(), scale, scale)
+                    ct_raw_in = (F.avg_pool3d((ct_fg_raw > 0).float(), scale, scale) > 0.5).to(torch.uint8)
+                    bp_in = F.avg_pool3d(bp.detach().float(), scale, scale)
+                    base_in = base_96 if base_96.shape[2:] == (df, hf, wf) else F.avg_pool3d(base_192.detach().float(), scale, scale)
+
+            pooled = phasor_demod_pool_3d(feat, ct_std_in, ct_raw_in, base_in, bp_in, g)
+            if pooled is not None:
+                re_b, im_b, m_b, fg, re_f, im_f = pooled
+                ev_w = self.ev_proj.weight.float()
+                ev_b = self.ev_proj.bias.float()
+                re_k = F.conv3d(re_f, ev_w, None) + ev_b[None, :, None, None, None] * re_b[:, 3:4]
+                im_k = F.conv3d(im_f, ev_w, None) + ev_b[None, :, None, None, None] * im_b[:, 3:4]
+            else:
+                re_b_chunks, im_b_chunks, m_b_chunks, fg_chunks = [], [], [], []
+                re_k_chunks, im_k_chunks = [], []
+                for cell0 in range(0, g, step_cells):
+                    c_cells = min(step_cells, g - cell0)
+                    z0, z1 = cell0 * s, (cell0 + c_cells) * s
+                    with torch.no_grad():
+                        bp_c = bp_in[:, :, z0:z1].detach().float()
+                        ct_c = ct_std_in[:, :, z0:z1].detach().float()
+                        ang = math.tau * base_in[:, :, z0:z1].detach().float()
+                        c_ang = ang.cos()
+                        s_ang = ang.sin()
+                        ev_b = torch.cat(
+                            ((bp_c - 0.5).clamp_min(0.0).square(), bp_c, ct_c, torch.ones_like(bp_c)),
+                            dim=1,
+                        )
+                        re_b_chunks.append(F.avg_pool3d(ev_b * c_ang, s, s))
+                        im_b_chunks.append(F.avg_pool3d(ev_b * s_ang, s, s))
+                        m_b_chunks.append(F.avg_pool3d(ev_b, s, s))
+                        fg_chunks.append(F.avg_pool3d((ct_raw_in[:, :, z0:z1] > 0).float(), s, s))
+                    ev_k = self.ev_proj(feat[:, :, z0:z1].float())
+                    re_k_chunks.append(F.avg_pool3d(ev_k * c_ang, s, s))
+                    im_k_chunks.append(F.avg_pool3d(ev_k * s_ang, s, s))
+
+                re_b = torch.cat(re_b_chunks, dim=2)
+                im_b = torch.cat(im_b_chunks, dim=2)
+                m_b = torch.cat(m_b_chunks, dim=2)
+                fg = torch.cat(fg_chunks, dim=2)
+                re_k = torch.cat(re_k_chunks, dim=2)
+                im_k = torch.cat(im_k_chunks, dim=2)
+
+            with torch.no_grad():
+                bg = F.interpolate(base_96.detach().float(), size=(g, g, g), mode="area")
+                grad_g = torch.cat(torch.gradient(bg, dim=(2, 3, 4)), dim=1) * (float(g) / 24.0)
+
+            mag_b = (re_b.square() + im_b.square() + 1e-6).sqrt()
+            mag_k = (re_k.square() + im_k.square() + 1e-6).sqrt()
+            x = torch.cat(
+                (
+                    re_b / (mag_b + 0.05),
+                    im_b / (mag_b + 0.05),
+                    mag_b,
+                    re_k / (mag_k + 0.05),
+                    im_k / (mag_k + 0.05),
+                    mag_k,
+                    m_b,
+                    grad_g,
+                    fg,
+                ),
+                dim=1,
+            )
+
+            h0 = self.e0(x)
+            h1 = self.e1(F.avg_pool3d(h0, 2))
+            # Share context across opposite faces to unwrap smoothly without branch cuts.
+            h1 = h1 + h1.mean(dim=(2, 3, 4), keepdim=True)
+            u0 = self.u0(torch.cat((trilinear_upsample_3d(h1, h0.shape[2:]), h0), dim=1))
+            knots = self.max_turns * torch.tanh(self.out_proj(u0))
+            knots_smooth = _spline_samples(knots)
+            return trilinear_upsample_3d(knots_smooth, (d // 2, h // 2, w // 2))
+
+
+class AtlasV9Model(nn.Module):
+    """Full-cube Atlas v14 winding surface model (192³ and slim 96³ decoder variants)."""
+
+    def __init__(
+        self,
+        *,
+        init_backbone: str = "dinovol",
+        grad_checkpointing: bool = False,
+        pooled_phasor_grid: int = 0,
+        pooled_phasor_max_turns: float = 0.55,
+        widths: tuple[int, int, int, int] = DECODER_WIDTHS,
+        vit_attention_mode: str = "full",
+        freeze_down_projection: bool = False,
+        decoder_96_only: bool = False,
+    ):
+        super().__init__()
+        self.grad_checkpointing = bool(grad_checkpointing)
+        if type(pooled_phasor_grid) is not int or pooled_phasor_grid < 0:
+            raise ValueError("pooled_phasor_grid must be 0 or an even integer >= 4")
+        if pooled_phasor_grid and (pooled_phasor_grid < 4 or pooled_phasor_grid % 2):
+            raise ValueError("pooled_phasor_grid must be an even integer >= 4")
+        self.pooled_phasor_grid = pooled_phasor_grid
+        self.decoder_96_only = bool(decoder_96_only)
+        self.widths = tuple(int(v) for v in widths)
+        c3, c2, c1, c0 = self.widths
+
+        # Base DINOvol with fused Triton LayerNormNd ("auto")
+        bb_cfg = dict(
+            BACKBONE,
+            deeper_embed_norm_backend="auto",
+            grad_checkpointing=self.grad_checkpointing,
+        )
+        self.backbone = build_backbone(bb_cfg)
+        if str(init_backbone).lower() == "dinovol":
+            self.backbone.load_state_dict(base_backbone_weights(), strict=True)
+        elif str(init_backbone).lower() != "none":
+            raise ValueError(f"Unsupported init_backbone={init_backbone!r}; expected 'dinovol' or 'none'")
+        patch_fused_rms_norm(self.backbone)
+        patch_fast_channel_norm(self.backbone)
+        self.vit_attention_mode = str(vit_attention_mode).lower().strip()
+        self.freeze_down_projection = bool(freeze_down_projection)
+        if self.vit_attention_mode != "full":
+            patch_fast_vit_attention(self.backbone, mode=self.vit_attention_mode)
+        self.backbone.return_embed_skips = True
+        self.backbone.embed_skip_grid_start = 0
+
+        # Freeze entire backbone first, then enable ONLY down_projection (unless frozen) + all 10 ViT blocks + norm
+        # (leaving unused mask_token, local_cls_norm, cls_norm, cls_token, storage_tokens frozen
+        # so DDP never hits unused-parameter errors).
+        self.backbone.requires_grad_(False)
+        if not self.freeze_down_projection:
+            self.backbone.down_projection.requires_grad_(True)
+        for blk in self.backbone.blocks:
+            blk.requires_grad_(True)
+        self.backbone.norm.requires_grad_(True)
+        self.backbone.eval()
+
+        self.decoder = CleanTrilinearDecoder(
+            widths=self.widths,
+            decoder_96_only=self.decoder_96_only,
+        )
+
+        self.heads = nn.ModuleDict()
+        head_ch = c1 if self.decoder_96_only else c0
+        self.heads["band"] = PixelShuffle3dBandHead(c1) if self.decoder_96_only else nn.Conv3d(c0, 1, 1)
+        self.heads["Q"] = ConvGNSiLUConv3d(
+            nn.Conv3d(head_ch, head_ch, 3, padding=1, bias=False),
+            nn.GroupNorm(8, head_ch),
+            nn.SiLU(),
+            nn.Conv3d(head_ch, 5, 1),
+            fp32_out=True,
+        )
+        self.heads["phi_24"] = nn.Conv3d(c3, 1, 1, bias=False)
+        self.heads["delta_phi_48"] = nn.Conv3d(c2, 1, 1, bias=False)
+        self.heads["delta_phi_96"] = nn.Conv3d(c1, 1, 1, bias=False)
+        nn.init.normal_(self.heads["phi_24"].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.heads["delta_phi_48"].weight)
+        nn.init.zeros_(self.heads["delta_phi_96"].weight)
+        if pooled_phasor_grid:
+            self.heads["phasor"] = PooledPhasorHead(
+                head_ch, grid=pooled_phasor_grid, max_turns=pooled_phasor_max_turns,
+            )
+
+        self._channels_last_3d = False
+        self._compiled_forward = None
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        # Always keep DINOvol backbone in eval() (disables drop_path=0.3 and RoPE jitter;
+        # down_projection uses stateless LayerNormNd with zero BatchNorm).
+        self.backbone.eval()
+        return self
+
+    def enable_channels_last_3d(self) -> None:
+        """Convert 3D decoder and head Conv3d weights to channels_last_3d (zero numeric change)."""
+        convert_conv3d_to_channels_last_3d(self.decoder)
+        convert_conv3d_to_channels_last_3d(self.heads)
+        self._channels_last_3d = True
+
+    def parameter_groups(
+        self,
+        *,
+        down_projection_lr: float = 3.0e-5,
+        backbone_lr: float = 2.0e-5,
+        decoder_lr: float = 2.0e-4,
+        head_lr: float = 3.0e-4,
+        localizer_lr: float = 3.0e-4,
+    ) -> list[dict]:
+        """Group trainable parameters by learning rate and clipping domain."""
+        dp_params = [p for p in self.backbone.down_projection.parameters() if p.requires_grad]
+        bb_params = [
+            p for blk in self.backbone.blocks for p in blk.parameters() if p.requires_grad
+        ] + [p for p in self.backbone.norm.parameters() if p.requires_grad]
+        dec_params = [p for p in self.decoder.parameters() if p.requires_grad]
+        head_params = [p for p in self.heads.parameters() if p.requires_grad]
+
+        # Sanity invariant: exact disjoint partition of all trainable params
+        grouped_ids = {id(p) for p in (dp_params + bb_params + dec_params + head_params)}
+        all_req_ids = {id(p) for p in self.parameters() if p.requires_grad}
+        assert grouped_ids == all_req_ids, (
+            f"Parameter group mismatch: missing={len(all_req_ids - grouped_ids)}, "
+            f"extra={len(grouped_ids - all_req_ids)}"
+        )
+
+        groups = [
+            {"name": "down_projection", "params": dp_params, "lr": float(down_projection_lr)},
+            {"name": "backbone", "params": bb_params, "lr": float(backbone_lr)},
+            {"name": "decoder", "params": dec_params, "lr": float(decoder_lr)},
+            {"name": "heads", "params": head_params, "lr": float(head_lr)},
+        ]
+        if self.pooled_phasor_grid:
+            refinement = [p for p in self.heads["phasor"].parameters() if p.requires_grad]
+            refinement_ids = {id(p) for p in refinement}
+            groups[-1]["params"] = [p for p in head_params if id(p) not in refinement_ids]
+            groups.append({"name": "refinement", "params": refinement, "lr": float(localizer_lr)})
+        return [g for g in groups if g["params"]]
+
+    def forward(self, ct: torch.Tensor, *, phase_only: bool = False) -> dict[str, torch.Tensor]:
+        """Forward pass on `ct: (B, Z, Y, X)` or `(B, 1, Z, Y, X)` (sides divisible by 8).
+
+        With phase_only=True, return just phi_96 (skips 192³ decoder stage and heads).
+        """
+        x = standardise(ct)
+        b, _, d, h, w = x.shape
+        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
+        if self.pooled_phasor_grid and (
+            d != h or h != w or d < 2 * self.pooled_phasor_grid or d % self.pooled_phasor_grid
+        ):
+            raise ValueError(
+                f"pooled_phasor_grid={self.pooled_phasor_grid} needs a cubic input of side >= "
+                f"{2 * self.pooled_phasor_grid} divisible by {self.pooled_phasor_grid}"
+            )
+
+        features = self.backbone.forward_features(x)
+        tokens = (
+            features["x_norm_patchtokens"]
+            .transpose(1, 2)
+            .reshape(b, 480, d // 8, h // 8, w // 8)
+        )
+        skips = features["embed_skips"][:3]
+        x_dec = x
+        if self._channels_last_3d and x.is_cuda:
+            tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
+            skip0_unused = phase_only
+            skips = [
+                s if skip0_unused and i == 0 else s.contiguous(memory_format=torch.channels_last_3d)
+                for i, s in enumerate(skips)
+            ]
+            x_dec = x.contiguous(memory_format=torch.channels_last_3d)
+
+        y_24, y_48, y_96, feat = self.decoder(
+            x_dec, tokens, skips, use_ckpt=use_ckpt, phase_only=phase_only
+        )
+
+        head_feat = y_96 if self.decoder_96_only else feat
+        if not phase_only and head_feat is not None:
+            if self.decoder_96_only:
+                band = self.heads["band"](head_feat, skips[0], x_dec).float()
+            else:
+                band = self.heads["band"](head_feat).float()
+            Q_raw = self.heads["Q"](head_feat).float()
+            Q = trilinear_upsample_3d(Q_raw, (d, h, w)) if self.decoder_96_only else Q_raw
+
+        # Explicit FP32 coarse-to-fine residual phase pyramid (autocast disabled on heads & upsamples)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            phi_24 = self.heads["phi_24"](y_24.float())
+            phi_24_c = phi_24 - phi_24.mean(dim=(2, 3, 4), keepdim=True)
+
+            delta_phi_48 = self.heads["delta_phi_48"](y_48.float())
+            phi_48 = trilinear_upsample_3d(phi_24, (d // 4, h // 4, w // 4)) + delta_phi_48
+
+            delta_phi_96 = self.heads["delta_phi_96"](y_96.float())
+            phi_96_raw = trilinear_upsample_3d(phi_48, (d // 2, h // 2, w // 2)) + delta_phi_96
+            phi_96 = phi_96_raw - phi_96_raw.mean(dim=(2, 3, 4), keepdim=True)
+
+        if phase_only or head_feat is None:
+            return {"phi_96": phi_96}
+        out = {
+            "band": band,
+            "Q": Q,
+            "phi_24_c": phi_24_c,
+            "delta_phi_48": delta_phi_48,
+            "delta_phi_96": delta_phi_96,
+            "phi_96": phi_96,
+        }
+        if self.pooled_phasor_grid:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                bp = band.sigmoid().detach()
+                base_192, c_cube, _ = align_phase_circular_3d(
+                    trilinear_upsample_3d(phi_96.detach(), (d, h, w)), bp
+                )
+                base_192 = base_192.detach()
+                base_96 = (phi_96.detach() - c_cube.view(-1, 1, 1, 1, 1)).detach()
+            delta_96 = self.heads["phasor"](head_feat, x_dec, ct, base_192, base_96, bp)
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                delta_192 = trilinear_upsample_3d(delta_96, (d, h, w))
+                refined = base_192 + delta_192
+            out.update(
+                base_192=base_192,
+                base_96=base_96,
+                phasor_delta_96=delta_96,
+                phi_192=refined,
+                delta_phi_192=delta_192,
+            )
+        return out

@@ -1,5 +1,5 @@
 find_package(Threads REQUIRED)
-find_package(CURL REQUIRED)
+find_package(CURL 7.65 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(BLOSC REQUIRED IMPORTED_TARGET blosc)
 pkg_check_modules(BLOSC2 REQUIRED IMPORTED_TARGET blosc2>=2.13)
@@ -69,6 +69,7 @@ target_sources(vc_reader_native PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/layers.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/open.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/pyramid.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/source_documents.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/store.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/store_metadata.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/writer.cpp")

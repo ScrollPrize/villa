@@ -6,6 +6,8 @@
 #include "OpenDataResourceSelection.hpp"
 #include "VCSettings.hpp"
 #include "OpenedVolumes.hpp"
+#include "vc/core/util/Logging.hpp"
+#include <vc_reader/cache.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -268,8 +270,14 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         const auto gpuGib = settings.value(perf::RENDER_CUDA, perf::RENDER_CUDA_DEFAULT).toBool()
             ? settings.value(perf::RENDER_GPU_CACHE_GB, perf::RENDER_GPU_CACHE_GB_DEFAULT).toULongLong()
             : 0;
-        _openedVolumes = std::make_shared<OpenedVolumes>(cacheBytes ? cacheBytes : std::size_t(gib) << 30,
-                                                         std::size_t(gpuGib) << 30);
+        // The RAM cache setting is the budget of the process memory cache that
+        // every volume and Lasagna dataset opened from here on shares.
+        try {
+            vcr::cache::configureProcessCaches({.memoryBytes = cacheBytes ? cacheBytes : std::size_t(gib) << 30});
+        } catch (const std::logic_error& error) {
+            Logger()->warn("The memory cache keeps the budget it was created with: {}", error.what());
+        }
+        _openedVolumes = std::make_shared<OpenedVolumes>(std::size_t(gpuGib) << 30);
     }
     // Open Data surfaces are fetched from the catalog on the first read reaching them.
     if (!objectStoreOwner)
@@ -620,6 +628,29 @@ void CState::pollObjectStoreChanges()
 
 std::shared_ptr<VolumePkg> CState::vpkg() const { return _vpkg; }
 
+void CState::publishVolumeStreams()
+{
+    // The owning state's project decides; a workspace state borrows that
+    // project and shares its opened volumes, and never overwrites the map.
+    if (_objectStoreOwner || !_openedVolumes) {
+        return;
+    }
+    auto streams = std::make_shared<vc3d::VolumeStreams>();
+    if (_vpkg) {
+        std::vector<std::string> fiberManifests;
+        for (const auto& entry : _vpkg->fiberInferenceDatasetEntries()) {
+            fiberManifests.push_back(entry.location);
+        }
+        for (const auto& id : _vpkg->volumeIDs()) {
+            const auto stream = vc3d::streamForTags(_vpkg->volumeTags(id), fiberManifests);
+            if (stream != vc3d::DataStream::Raw) {
+                streams->emplace(id, stream);
+            }
+        }
+    }
+    _openedVolumes->setVolumeStreams(std::move(streams));
+}
+
 void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
 {
     const bool changed = _vpkg != pkg;
@@ -631,6 +662,9 @@ void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
         _storeReferences.clear();
     }
     _vpkg = std::move(pkg);
+    // Before anything is told of the project: readers opened from here on
+    // report into the right stream.
+    publishVolumeStreams();
     if (changed && !_objectStoreOwner) {
         restoreStoreRoutes();
         pollObjectStoreChanges();

@@ -232,6 +232,9 @@ signals:
     void surfaceActivationRequested(const std::string& surfaceId);
     // Aggregated per-viewer cache statistics (RAM / disk / network).
     void sharedCacheStatsChanged(const QStringList& items);
+    // Once per status tick (every 250 ms), viewers or not: the clock other
+    // status items sample from.
+    void statusTicked();
     void overlayWindowChanged(float low, float high);
     void volumeWindowChanged(float low, float high);
     void overlayVolumeAvailabilityChanged(bool hasOverlay);

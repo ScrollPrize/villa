@@ -117,11 +117,11 @@ def test_winding_centerlines_declares_zero_translation_on_all_levels(monkeypatch
         monkeypatch.setitem(sys.modules, "tqdm", fake_tqdm)
     monkeypatch.delitem(
         sys.modules,
-        "vesuvius.neural_tracing.winding_models.winding_centerlines",
+        "vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.winding_centerlines",
         raising=False,
     )
 
-    mod = importlib.import_module("vesuvius.neural_tracing.winding_models.winding_centerlines")
+    mod = importlib.import_module("vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.winding_centerlines")
     writer = mod.OmeZarrWriter(
         path=tmp_path / "centerlines.ome.zarr",
         shape=(64, 64, 64),

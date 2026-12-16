@@ -49,8 +49,16 @@ namespace vc::core::util {
             std::string lastFetchError;
         };
 
+        // How a streamed store's slices are read: as configured (range reads
+        // when VC_NORMAL_GRID_RANGE_READS=1), or always whole, for a reader
+        // that reads every path of the slices it visits, which range reads
+        // cannot save anything for.
+        enum class Reads { AsConfigured, Whole };
+
         explicit NormalGridVolume(const std::string& path);
         NormalGridVolume(const std::string& path, int level);
+        NormalGridVolume(const std::string& path, Reads reads);
+        NormalGridVolume(const std::string& path, int level, Reads reads);
         ~NormalGridVolume();
         NormalGridVolume(NormalGridVolume&&) noexcept;
         NormalGridVolume& operator=(NormalGridVolume&&) noexcept;
@@ -73,6 +81,14 @@ namespace vc::core::util {
                                                   bool* fetch_failed = nullptr) const;
         CacheStats cacheStats() const;
         void resetCacheStats() const;
+        // With range reads, reads of slices that failed for good: a region that
+        // could not be fetched, a slice that changed since it was first read,
+        // or one read whole (it has no exact version) whose download failed.
+        // The query answered with no paths then, and a caller must not take
+        // that for an empty region: GrowPatch checks this before it saves a
+        // patch, and the tools that publish results from normal grids check it
+        // before they publish.
+        uint64_t readFailures() const;
         double coordinateScale() const;
         // Distance between the stored slices of a plane, in grid coordinates
         // (divide by coordinateScale() for voxels).

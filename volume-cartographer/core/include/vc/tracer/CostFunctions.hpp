@@ -314,9 +314,16 @@ struct NormalConstraintPlane {
          T payload_;
          const vc::core::util::NormalGridVolume* grid_source = nullptr;
          int slice_idx = -1;
+         // The slice store's generation() when the payload was read: a slice
+         // read a part at a time changes it when its answers may change (a
+         // failed read), so the payload is read again. A slice evicted and
+         // reloaded unchanged starts again where it was (generation 0), so its
+         // results stay the same whenever eviction happens.
+         uint64_t grid_generation = 0;
 
-         bool valid(const cv::Point2f& p1, const cv::Point2f& p2, float th, const vc::core::util::NormalGridVolume* current_grid_source, int current_slice) const {
+         bool valid(const cv::Point2f& p1, const cv::Point2f& p2, float th, const vc::core::util::NormalGridVolume* current_grid_source, int current_slice, uint64_t current_generation) const {
              if (grid_source == nullptr || grid_source != current_grid_source || slice_idx != current_slice) return false;
+             if (grid_generation != current_generation) return false;
              cv::Point2f d1 = p1 - p1_;
              cv::Point2f d2 = p2 - p2_;
              return (d1.dot(d1) + d2.dot(d2)) < th * th;
@@ -324,12 +331,14 @@ struct NormalConstraintPlane {
 
          const T& get() const { return payload_; }
 
-         void put(const cv::Point2f& p1, const cv::Point2f& p2, T payload, const vc::core::util::NormalGridVolume* new_grid_source, int current_slice) {
+         void put(const cv::Point2f& p1, const cv::Point2f& p2, T payload, const vc::core::util::NormalGridVolume* new_grid_source, int current_slice, uint64_t generation) {
+             // `generation`: the store's generation() read before the payload's query.
              p1_ = p1;
              p2_ = p2;
              payload_ = std::move(payload);
              grid_source = new_grid_source;
              slice_idx = current_slice;
+             grid_generation = generation;
          }
      };
 
@@ -449,6 +458,10 @@ struct NormalConstraintPlane {
 
         if (z_min != -1 && query_point.z < z_min) return true;
         if (z_max != -1 && query_point.z > z_max) return true;
+        // Once a read has failed for good the patch is not saved (tracer() refuses
+        // it), so no more grids are read for it: in an outage, retrying every
+        // evaluation would only delay that answer.
+        if (normal_grid_volume.readFailures()) return true;
 
         // auto grid_query = normal_grid_volume.query(query_point, plane_idx);
         // if (!grid_query) {
@@ -593,11 +606,12 @@ struct NormalConstraintPlane {
 
         auto& path_cache = path_caches_[grid_idx];
 
-        if (!path_cache.valid(p1_cv, p2_cv, cache_radius_normal_, &normal_grid_volume, current_slice)) {
+        if (!path_cache.valid(p1_cv, p2_cv, cache_radius_normal_, &normal_grid_volume, current_slice, normal_grid.generation())) {
             cv::Point2f midpoint_cv = 0.5f * (p1_cv + p2_cv);
+            const uint64_t generation = normal_grid.generation();
             auto raw_paths = normal_grid.get(midpoint_cv, query_radius_);
             auto filtered_paths = filter_and_split_paths(raw_paths, p1_cv, p2_cv);
-            path_cache.put(p1_cv, p2_cv, std::move(filtered_paths), &normal_grid_volume, current_slice);
+            path_cache.put(p1_cv, p2_cv, std::move(filtered_paths), &normal_grid_volume, current_slice, generation);
             // Invalidate snapping cache whenever the path cache is updated
             snap_loss_caches_[grid_idx] = {};
         }
@@ -653,7 +667,7 @@ struct NormalConstraintPlane {
             return T(w_normal)*normal_loss;
 
         auto& snap_cache = snap_loss_caches_[grid_idx];
-        if (!snap_cache.valid(p1_cv, p2_cv, cache_radius_snap_, &normal_grid_volume, current_slice)) {
+        if (!snap_cache.valid(p1_cv, p2_cv, cache_radius_snap_, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation)) {
             SnapLossPayload payload;
             float closest_dist_norm = std::numeric_limits<float>::max();
  
@@ -691,7 +705,7 @@ struct NormalConstraintPlane {
                      }
                  }
              }
-            snap_cache.put(p1_cv, p2_cv, payload, &normal_grid_volume, current_slice);
+            snap_cache.put(p1_cv, p2_cv, payload, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation);
         }
 
         const auto& snap_payload = snap_cache.get();

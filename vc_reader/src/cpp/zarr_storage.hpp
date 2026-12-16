@@ -4,6 +4,7 @@
 #include "http.hpp"
 #include "shard_index.hpp"
 #include "channel_decode.hpp"
+#include "vc_reader/activity.hpp"
 #include <array>
 #include <atomic>
 #include <limits>
@@ -20,10 +21,11 @@ class ZarrStorage {
 public:
     ZarrStorage(std::string root, std::string prefix, std::string separator, Index shards,
                 bool index_end, bool index_crc, std::size_t chunk_bytes, HttpClient* http,
-                std::atomic<std::uint64_t>& requests, std::atomic<std::uint64_t>& bytes)
+                std::atomic<std::uint64_t>& requests, std::atomic<std::uint64_t>& bytes,
+                ActivityMeter* activity = nullptr)
         : root_(std::move(root)), prefix_(std::move(prefix)), separator_(std::move(separator)),
           layout_(std::move(shards), index_end, index_crc, chunk_bytes), http_(http),
-          requests_(requests), bytes_(bytes)
+          requests_(requests), bytes_(bytes), activity_(activity)
     {}
 
     bool read(const std::string& key, std::vector<std::uint8_t>& body)
@@ -32,6 +34,7 @@ public:
         if (layout_.ratios.empty()) {
             if (http_) {
                 ++requests_;
+                const NetworkActivity net(activity_);
                 auto result = http_->get_stream(path, [&] { body.clear(); }, [&](const char* p, std::size_t n) {
                     if (n > layout_.maxPayload-body.size()) throw std::runtime_error("encoded chunk exceeds bounded payload size");
                     body.insert(body.end(), p, p+n);
@@ -48,6 +51,7 @@ public:
         if (!entry) return false;
         const auto [offset, length] = *entry;
         ++requests_;
+        const NetworkActivity net(activity_);
         auto response = http_->get_range(path, body, std::to_string(offset)+"-"+std::to_string(offset+length-1),
                                          length, index->etag);
         bytes_ += response.bytes;
@@ -94,6 +98,7 @@ public:
             // is also the complete codec header, reused by the range planner.
             const std::size_t probe = codec == Codec::Blosc ? BLOSC_MIN_HEADER_LENGTH : 1;
             ++requests_;
+            const NetworkActivity net(activity_);
             auto response = http_->get_range(path, prefix, "0-"+std::to_string(probe-1), probe);
             bytes_ += response.bytes;
             if (response.status == 404) return std::nullopt;
@@ -113,6 +118,7 @@ public:
                 if (!size) return;
                 std::vector<std::uint8_t> body;
                 ++requests_;
+                const NetworkActivity net(activity_);
                 auto response = http_->get_range(path, body, std::to_string(base+offset)+"-"+
                     std::to_string(base+offset+size-1), size, etag);
                 bytes_ += response.bytes;
@@ -181,6 +187,7 @@ private:
         if (cached_path_ == path && cached_index_) return cached_index_;
         auto index = std::make_shared<IndexData>();
         ++requests_;
+        const NetworkActivity net(activity_);
         auto response = http_->get_range(path, index->bytes,
             layout_.indexEnd ? "-"+std::to_string(layout_.indexBytes) : "0-"+std::to_string(layout_.indexBytes-1), layout_.indexBytes);
         bytes_ += response.bytes;
@@ -205,6 +212,7 @@ private:
     HttpClient* http_;
     std::atomic<std::uint64_t>& requests_;
     std::atomic<std::uint64_t>& bytes_;
+    ActivityMeter* activity_ = nullptr;  // the owning array's; may be null
     std::mutex index_mutex_;
     std::string cached_path_;
     std::shared_ptr<const IndexData> cached_index_;

@@ -125,11 +125,11 @@ Prizes will be awarded to any team or individual that fully digitally unrolls an
 
 * Pipeline fully reproducible and code shared under an open source license (e.g. MIT), published publicly on GitHub. It does not have to be open source at the time of submission, but you have to make it open source under a permissive license, publicly on GitHub, to accept the prize.
 * Pipeline should be seamlessly integrated in the [VC3D](https://github.com/ScrollPrize/villa/tree/main/volume-cartographer) software.
-* 100% of the papyrus recto surface unrolled. If the scroll possesses flakes or detached patches, they should also be segmented and unrolled either in a single or in a sequence of separate tifxyz meshes. It is permissible to skip disconnected outer patches if they constitute less than 10% of the total scroll surface.
+* 100% of the papyrus recto surface unrolled. If the scroll possesses flakes or detached patches, they should also be segmented and unrolled either in a single or in a sequence of separate tifxyz meshes. It is permissible to skip disconnected outer patches if, in aggregate, they constitute less than 10% of the total scroll surface.
 * Ink detection or renders with ink should be produced from or on top of the flattened images. Columns of text should be visible everywhere. Verify that at least 70% of each counted column's preserved characters are legible. Legible characters only count as legible when identified on a letter-by-letter basis without papyrological interpolation. If text is not displayed, that area will be counted as "non legible" unless an explanation for the lack of ink is provided — an explanation is valid only if the Vesuvius Challenge Team acknowledges it as valid.
-* No overlap between training and prediction regions. Overlap leads to the memorization of annotated labels — ink model outputs should not overlap with any training data used.
+* No overlap between training and prediction regions, for every learned stage of the pipeline: ink detection, surface prediction, fiber prediction or anything else. Overlap leads to the memorization of annotated labels, so no model's outputs may overlap with any data used to train it.
 * In case multiple eligible submissions are concurrently evaluated, a ranking will be determined counting the number of legible lines in the submitted images, abiding by the legibility criteria defined before.
-* You may use any information or resource that is publicly available (published scholarship, other scrolls' data, segments, or models, third-party pretrained models, etc.), provided that use is permitted by that resource's own license or terms. Data derived from higher resolution scans of the submitted scroll volume cannot be used.
+* You may use any information or resource that is publicly available (published scholarship, other scrolls' data, segments, or models, third-party pretrained models, etc.), provided that use is permitted by that resource's own license or terms. Higher resolution scans of the submitted scroll volume, and data derived from them, cannot be used.
 
 **Compute and data conditions**
 
@@ -210,29 +210,37 @@ This is a big prize, and it breaks into two stages: first **segmentation** (unro
 
 **<span className="vc-money">\$150,000</span> for the best model that detects ink directly in the 3D CT volume, without relying on a segmentation.**
 
-Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for one model that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
+Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for a method that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
 
-We evaluate submissions on the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), so these regions may not be used for training in any form. The model that recovers the most readable text there wins.
+We evaluate submissions on the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), so these regions may not be used for training in any form. The method that recovers the most readable text there wins.
 
 <details>
 <summary>Submission criteria and requirements</summary>
 
 **Model requirements**
 
-* Your method must take a single 3D crop of the volume as input, at most 2.5 mm on each side (so 256×256×256 voxels at 9 µm is fine), and output an ink prediction for that crop.
-* Inference must not depend on a segmentation, mesh or any information from outside the crop.
-* You may predict intermediate quantities (e.g. surfaces or fibres) from the same crop.
+* During inference, your method must take a single 3D crop of the volume as input, at most 2.5 mm on each side (so 256×256×256 voxels at 9 µm is fine), and output an ink prediction for that crop. Note that the 2.5 mm limit applies only during inference: you may train on larger patches.
+* Inference must not depend on a segmentation, mesh or any information from outside the crop, with the two exceptions below.
+* You may predict intermediate quantities (e.g. surfaces or fibers) from the same crop.
 * Similarly, any post-processing may only use information from within the current crop.
-* The one exception is simple blending of overlapping predictions from adjacent crops during inference (e.g. averaging or weighted tiling), which is allowed.
-* You must submit a single model, with one set of weights and settings, applied unchanged to every evaluation scroll. Per-scroll fine-tuning or per-scroll parameter choices are not allowed.
+* Exception 1: an umbilicus file, giving the centre of the scroll on each z-slice, may be used as an extra input to your method.
+* Exception 2: simple blending of overlapping predictions from adjacent crops during inference (e.g. averaging or weighted tiling) is allowed.
+* Your method, including any model weights and settings, must be applied unchanged to every evaluation scroll. Per-scroll fine-tuning or per-scroll parameter choices are not allowed.
 
 **Judging**
 
-The reserved evaluation regions are the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. The one exception is the [DINOVOL](https://github.com/ScrollPrize/villa/tree/main/dinovol) checkpoints released by the Vesuvius Challenge team on [Hugging Face](https://huggingface.co/scrollprize): you may use them in any of these ways even if they were trained on reserved regions. You may run your model on the reserved regions during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
+The reserved evaluation regions are the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. The following are specific exceptions, which you may use in any of these ways. They were trained or produced partly using reserved data, but without information about ink:
 
-We expect a winning model to detect legible text in at least 5 of the reserved scroll regions, in each revealing at least ten consecutive letters on a single line or across two consecutive lines. If no submission reaches this bar, we may still award all or part of the prize to the strongest submissions, at our discretion.
+* the [DINOVOL](https://github.com/ScrollPrize/villa/tree/main/dinovol) checkpoints released by the Vesuvius Challenge team on [Hugging Face](https://huggingface.co/scrollprize);
+* the [ATLAS-15k dataset](https://huggingface.co/datasets/Qualzz20/ATLAS-15k) (revision `fabd0c5`), restricted to its patches outside the reserved regions. It contains surface geometry only.
 
-Among submissions that meet this bar, the prize goes to the model that recovers the most total readable text on our evaluation data, as judged by our papyrology experts. Complete words, sentences and columns carry more weight than isolated characters.
+You may run your model on the reserved regions during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
+
+As a consequence of these rules, popular team and community models are allowed, alongside DINOVOL: for example [reader-v3](https://github.com/DomRusso2/reader-v3), [reader-v4](https://github.com/DomRusso2/reader-v4), [ink_9um](https://huggingface.co/scrollprize/ink_9um) and the [m7 surface prediction model](https://huggingface.co/scrollprize/surface_m7_nnunet). Weights pretrained on non-scroll data by third parties are allowed too, for example ImageNet-pretrained backbones. A non-commercial license on a model or its training data (e.g. CC BY-NC) does not by itself make a submission ineligible, but you are responsible for making sure your use complies with each resource's license.
+
+We expect a winning method to detect legible text in at least 5 of the reserved scroll regions, in each revealing at least ten consecutive letters on a single line or across two consecutive lines. If no submission reaches this bar, we may still award all or part of the prize to the strongest submissions, at our discretion.
+
+Among submissions that meet this bar, the prize goes to the method that recovers the most total readable text on our evaluation data, as judged by our papyrology experts. Complete words, sentences and columns carry more weight than isolated characters.
 
 We evaluate predictions within a thin slab around the recto, and strongly favour ink that is well localised to a single sheet, without bleeding onto neighbouring sheets.
 
@@ -240,7 +248,9 @@ We evaluate predictions within a thin slab around the recto, and strongly favour
 
 * Submit via the [submission form](https://docs.google.com/forms/d/e/1FAIpQLSfrtktdthBIsrDoNmh5yY64Fu0MLX1EgkDoOph2WaaYP9v2hA/viewform) before the deadline.
 * Include: code, model weights, a script that runs inference on a whole volume or on a z-range of one (z-ROI), instructions for running it, and a short write-up of your method. List every volume and region used in training, with coordinates, so we can verify none overlaps a reserved region.
-* Your submission does not need to be open source when you submit it, but to be eligible, your code, model weights and training data must be publicly released under an open license by the deadline.
+* You don't need to find or point us to the letters yourself: we run your inference script on the evaluation data and look for text there. You don't need to submit segments or regions of interest to evaluate on (but do list your training data, as above).
+* You may state a preferred slab thickness around the recto for rendering your predictions. We'll use it, but may also try others.
+* Your submission does not need to be open source when you submit it, but to be eligible, your code, model weights and training data must be publicly released under an open license by the deadline. Non-commercial licenses such as CC BY-NC 4.0 are fine.
 * The general [Terms and Conditions](#terms-and-conditions) at the bottom of this page also apply.
 
 </details>
@@ -365,14 +375,14 @@ The prizes above feel too ambitious? There are plenty of other ways to contribut
 <div className="vc-deadline">
 
 {/* progress-prizes:deadline:start */}
-Submissions are evaluated monthly, and multiple submissions/awards per month are permitted. The next deadline is 11:59pm Pacific, November 30th, 2026!
+Submissions are evaluated monthly, and multiple submissions/awards per month are permitted. The next deadline is 11:59pm Pacific, December 31st, 2026!
 {/* progress-prizes:deadline:end */}
 
 </div>
 <div className="vc-submit">
 
 {/* progress-prizes:form:start */}
-[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSeB6MC_--4UCCEGc3zalX57-uE4puRcE_vJoYJCrEt4uYaaaw/viewform)
+[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSf79zOCx905RYLP0LnlKZpOrlQfCu1oI7hApFwiQAPDJSwiew/viewform)
 {/* progress-prizes:form:end */}
 
 </div>
@@ -389,7 +399,8 @@ Beyond that, progress prizes will be awarded at a range of levels based on the s
 We favor submissions that:
 * Are **released or open-sourced early**. Tools released earlier have a higher chance of being used for reading the scrolls than those released the last day of the month. This includes releasing model weights and training data where applicable.
 * Actually **get used**. We’ll look for signals from the community: questions, comments, bug reports, feature requests. Our Annotation Team will publicly provide comments on tools they use.
-* Improve results quantitatively and/or qualitatively on **real data**. If you are working on [ink detection](/data_datasets#ink-labels-2026-07) or [surface prediction](/data_datasets#surface-labels-2026-07) your method should be evaluated on our public datasets. If you are working on virtual unwrapping, show visually that papyrus fibers are visible on your output surface, and it doesn't jump across sheets in cross-section.
+* Improve results quantitatively on **real data**. If you are working on [ink detection](/data_datasets#ink-labels-2026-07) or [surface prediction](/data_datasets#surface-labels-2026-07) your method should be evaluated on our public datasets. If you are generating inputs for the [spiral fit](/tutorial_spiral#what-goes-in), compare against our existing ones: our [fiber traces](https://github.com/ScrollPrize/villa/tree/main/vesuvius/src/vesuvius/neural_tracing/tracers/fibers) and [winding inference model](https://huggingface.co/scrollprize/winding_surface_model).
+* **Show side-by-side comparisons with existing methods** on real data, as images (for example in your submission's README). Your submission needs to *sell* your method: convince us that it works better than what already exists, on diverse real data, not just on one cherry-picked region. For ink detection, show before/after examples on several different scrolls. For virtual unwrapping, show your output surface (covering a significant area, with papyrus fibers visible) and the same region in XY cross-section, showing that it doesn't jump across sheets — alongside surfaces generated by alternative methods for the same region.
 * Resolve outstanding **bugs in tools that people are using**, and that you are using yourself, evidenced by before/after screenshots, logs, etc. Fixes for issues that are theoretically wrong but rarely or never cause problems in practice are unlikely to be awarded.
 * Are **well documented**. It helps a lot if relevant documentation, walkthroughs, images, tutorials or similar are included with the work so that others can use it!
 
@@ -420,4 +431,4 @@ If you make multiple small contributions in a month, for example improvements to
 
 ## Terms and Conditions
 
-Prizes are awarded at the sole discretion of Scroll Prize, Inc. and are subject to review by our Technical Team, Annotation Team, and Papyrological Team. We may issue more or fewer awards based on the spirit of the prize and the received submissions. You agree to make your method open source if you win a prize. It does not have to be open source at the time of submission, but you have to make it open source under a permissive license to accept the prize. Submissions for milestone prizes will close once the winner is announced and their methods are open sourced. Scroll Prize, Inc. reserves the right to modify prize terms at any time in order to more accurately reflect the spirit of the prize as designed. Prize winner must provide payment information to Scroll Prize, Inc. within 30 days of prize announcement to receive prize.
+Prizes are awarded at the sole discretion of Scroll Prize, Inc. and are subject to review by our Technical Team, Annotation Team, and Papyrological Team. We may issue more or fewer awards based on the spirit of the prize and the received submissions. You agree to make your method open source if you win a prize. It does not have to be open source at the time of submission, but you have to make it open source under a permissive license to accept the prize. This does not apply to the [3D Ink Detection Prize](#3d-ink-detection-prize), which has its own rule: code, weights and training data must be openly released by its deadline, and non-commercial licenses are fine. Submissions for milestone prizes will close once the winner is announced and their methods are open sourced. Scroll Prize, Inc. reserves the right to modify prize terms at any time in order to more accurately reflect the spirit of the prize as designed. Prize winner must provide payment information to Scroll Prize, Inc. within 30 days of prize announcement to receive prize.

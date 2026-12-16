@@ -15,7 +15,7 @@ import numpy as np
 from .. import _reader
 from ._indexing import parse_index
 from .auth import resolve_access
-from .zarr_reader import ZarrReader
+from .zarr_reader import ZarrReader, _make_settings
 
 
 def _plain(value: Any) -> Any:
@@ -279,7 +279,9 @@ class ZarrWriter:
     def __getitem__(self, key: Any) -> np.ndarray:
         """What is stored now, by the indexing of :class:`ZarrReader`."""
         if self._reader is None:
-            self._reader = ZarrReader.open(self.path, read_mode="slab", auth=self._access)
+            # The writer's own reader: the store as it is, never the caches.
+            settings, _ = _make_settings(self.path, cache_writes=False, read_mode="slab", auth=self._access)
+            self._reader = ZarrReader(settings, None, self._native.open_reader())
         return self._reader[key]
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
@@ -296,6 +298,10 @@ class ZarrWriter:
 
     def chunk_exists(self, chunk: Sequence[int]) -> bool:
         return self._native.chunk_exists([int(n) for n in chunk])
+
+    def chunks_exist(self, first: Sequence[int], last: Sequence[int]) -> bool:
+        """Whether every chunk in the inclusive box of chunk-grid indices exists."""
+        return self._native.chunks_exist(first, last)
 
     def stored_chunks(self) -> list[tuple[int, ...]]:
         """Every stored chunk's index, in order, from a listing of the store."""
