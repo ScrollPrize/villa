@@ -124,7 +124,7 @@ The check measures mesh distance, not "same ink": 1–20 voxels can also be the 
 - **PHerc0139** (meshes on `20250728140407`, `--mesh-tag 9.362um.tifxyz`; 37 segments with a winding number,
   one listed segment without mesh files left out): test = 9 windings ≡ 0 mod 4.
   - naive split (train = the other 28): 69–96 % of each test surface within 20 voxels, closest 0.03–0.17 voxels;
-  - leaving out direct neighbours (train = 9 windings ≡ 2 mod 4): still 9–55 %, closest 0.1–1.3 voxels – the surfaces
+  - leaving out direct neighbours (train = 9 windings ≡ 2 mod 4): still 8–55 %, closest 0.1–1.3 voxels – the surfaces
     come close. The split that raised no flag in the PHerc0172 evaluation areas is flagged on PHerc0139, so check every scroll.
 
 Tests: `pytest tests/ink_detection/test_reconstruction_check.py` (synthetic maps and sheets, CPU only).
