@@ -7,7 +7,7 @@
   points are its fibers' strip samples at its arcs (the graph stores arcs only).
 - ``folds`` {path, dilate, cell} (sign stage, needs ``region``): each crossing's weight times 1 - p, p the largest
   fold probability (a uint8 array on a grid of ``cell`` voxels, default 32; p = v / 255) along the segment between
-  its two points, the array max-dilated by ``dilate`` cells first.
+  its two points, the array max-dilated by ``dilate`` cells first (default 1).
 - ``consensus_output`` (sign stage, prefix, needs ``region``): the solved signs' local consensus per cell of
   ``consensus_cell`` voxels (default 128), contradiction above ``consensus_contradiction`` (0.2), cells with at least
   ``consensus_min_crossings`` (3) crossings: <prefix>_cells.tsv and <prefix>_arrows.obj.
@@ -74,7 +74,7 @@ def fold_scale(config, box, points):
     """Per crossing 1 - p (see the module doc), and a summary."""
     from vc_object_store import crossing_grid_max
     from vc_reader.reader import open_zarr
-    folds = config['folds']; dilate = int(folds.get('dilate', 0)); cell = float(folds.get('cell', 32.))
+    folds = config['folds']; dilate = int(folds.get('dilate', 1)); cell = float(folds.get('cell', 32.))
     started = time.monotonic()
     array = open_zarr(folds['path'])
     shape = np.asarray(array.shape[-3:], np.int64)

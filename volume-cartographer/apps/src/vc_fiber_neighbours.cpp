@@ -18,7 +18,7 @@
 //   cell_size       cell size of the output's spatial index (default: the input's)
 //   workers         default 32
 //   folds           {path, dilate, cell}: a fold-detection uint8 array (p = v / 255) on a grid of `cell` voxels
-//                   (default 32), max-dilated by `dilate` cells (default 0); each neighbour sample's weight times
+//                   (default 32), max-dilated by `dilate` cells (default 1); each neighbour sample's weight times
 //                   1 - p of the largest value on the segment from the query sample to it (across a fold: less)
 //
 // Every signed fiber is a query; it leaves out its strict crossing partners
@@ -196,7 +196,7 @@ Json run(const Json& cfg)
     if (cfg.contains("folds")) {
         const auto& f = cfg.at("folds");
         const double cell = f.value("cell", 32.);
-        const int dilate = f.value("dilate", 0);
+        const int dilate = f.value("dilate", 1);
         std::array<double, 3> lo{1e300, 1e300, 1e300}, hi{-1e300, -1e300, -1e300};
         for (const auto o : queries)
             if (const auto s = reader.samples(o))

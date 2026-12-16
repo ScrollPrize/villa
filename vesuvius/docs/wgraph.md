@@ -198,19 +198,29 @@ Options of the `sign` stage, `region` also of `winding` and the crossing eval (n
 | key | effect |
 |---|---|
 | `region` | `[x0, y0, z0, x1, y1, z1]` volume voxels, also a `winding` stage and crossing-eval (`winding` settings) option: the graph of the crossings whose midpoint lies in the box and the fibers they join. The read is filtered natively: the fibers with extraction strip samples near the box (`strip_fibers_in_box`), and only constraints between two of them are decoded and ordered (the scan stays whole). A crossing's two points are its fibers' strip samples at its arcs (the graph stores arcs only). The stages look up the classification, sign and prior rows by fiber id, so a winding run on a region needs a sign run of the same region (or a whole one). Not together with `distance_override`. |
-| `folds` | `{path, dilate, cell}` (needs `region`): every crossing's weight times `1 - p`, `p` the largest fold probability (a uint8 array on a grid of `cell` voxels, default 32, `p = v / 255`, e.g. the `fold` channel of a fold-detection export) along the segment between its two points, the array max-dilated by `dilate` cells first. |
+| `folds` | `{path, dilate, cell}` (needs `region`): every crossing's weight times `1 - p`, `p` the largest fold probability (a uint8 array on a grid of `cell` voxels, default 32, `p = v / 255`, e.g. the `fold` channel of a fold-detection export) along the segment between its two points, the array max-dilated by `dilate` cells first (default 1, the tested setting). |
 | `consensus_output` | prefix (needs `region`): a debug view of the solved signs. Every crossing gives two signed normals (solved sign times measured axis) with half its solve weight each, binned by its midpoint into cells of `consensus_cell` voxels (default 128); the principal axis of a cell's weighted `n n^T` splits them into two sides. `<prefix>_cells.tsv`: per cell with at least `consensus_min_crossings` (default 3) crossings both sides' weight shares and mean directions, contradiction when the smaller side holds more than `consensus_contradiction` (default 0.2); `<prefix>_arrows.obj` (+ `.mtl`): one arrow per side, grey or red. |
 
 Measured on PHercParis4 v3 pass 1 (2026-12-16), z 18500-19500, all of x/y: 382,146 of the 24.3 M sign-eligible crossings (1.6 %), 74,640 fibers; the solve converges in 6 s. The region read takes 75 s (fibers near the box 15 s, filtered graph read 32 s instead of 183 s for the whole graph, crossing points 29 s); a sign or winding stage about 2 minutes. Consensus on 256-voxel cells (minimum 1 crossing, 20,819 cells):
 
-| `folds.dilate` | crossings with p >= 0.5 | mean factor | fibers flipped vs no fold weighting | contradiction cells |
-|---|---|---|---|---|
-| none | - | 1 | - | 1.37 % |
-| 0 | 3.6 % | 0.92 | 1.14 % | 1.23 % |
-| 1 | 10.9 % | 0.84 | 1.11 % | 1.12 % |
-| 2 | 19.4 % | 0.76 | 1.11 % | 1.23 % |
+| variant | normals disagree | \|dot\|-weighted | sides met: both / one / none | contradiction cells | exact d<=0 / d<=1 | twist total / net (deg per 100 voxels) |
+|---|---|---|---|---|---|---|
+| fused pass 1, no fold weighting | 0.22 % | 0.16 % | 99.5 / 0.2 / 0.3 % | 1.37 % | 94.1 / 73.1 % | 2.33 / 0.88 |
+| fused pass 1, dilate 0 | 0.24 % | 0.18 % | 99.5 / 0.2 / 0.2 % | 1.23 % | 94.1 / 73.1 % | 2.33 / 0.88 |
+| fused pass 1, dilate 1 | 0.24 % | 0.18 % | 99.5 / 0.2 / 0.3 % | 1.12 % | 94.2 / 73.2 % | 2.33 / 0.88 |
+| fused pass 1, dilate 2 | 0.24 % | 0.18 % | 99.5 / 0.2 / 0.3 % | 1.23 % | 94.2 / 73.1 % | 2.33 / 0.88 |
+| geometry normals, dilate 1 | 0.64 % | 0.21 % | 99.2 / 0.5 / 0.3 % | 1.00 % | 93.7 / 73.1 % | 1.70 / 0.26 |
+| fiber normals, dilate 1 | 0.22 % | 0.17 % | 99.6 / 0.2 / 0.2 % | 1.23 % | 94.3 / 73.1 % | 14.94 / 1.53 |
+| fused pass 2 (fold-aware neighbours, dilate 1), dilate 1 | 0.20 % | 0.14 % | 99.6 / 0.2 / 0.3 % | 1.11 % | 94.1 / 73.0 % | 2.73 / 1.11 |
 
-The flipped fibers form one compact group (a block between two fold planes), not scattered cells; the contradictions stay along the fold planes. These self-consistency numbers cannot choose the setting (removing evidence lowers them by itself): an independent score is open. The stage gives the same signs (100 % of fibers) and the same consensus cells as the CPU solver did on these inputs.
+Normals disagree: raw perpendicular crossings (382,146) whose two signed normals point opposite ways. Sides met:
+per crossing, whether the winding solve puts the other fiber on the side each fiber's signed normal states (partly
+circular: the winding solve uses those sign constraints). Contradiction cells use each run's own weights (fold factor
+included), so they are no fair score across fold settings. Exact: crossings the winding solve satisfies exactly per
+distance cut. Twist: the normals' rotation about the fiber axis (crossing eval `raw_signs`, normals-only pass
+statistics). The normal variants are normals-only passes (`vc_fiber_constraints` `renormal_database`) over the pass 1
+extraction; fused pass 2 = the neighbours stage (`vc_fiber_neighbours`, `folds`) on the dilate-1 signs, then the
+fused normals with `neighbour_normals`.
 
 A crossing's evidence weight is its type weight times `|dot|^normal_dot_weight_power` times the separation damping, so the same crossing can be weighed here exactly as the sign stage weighs it. The packaged `default` profile sets power 2 and the inverse-square damping (with parallel 0.1, perpendicular 1, sign 3: the full-volume solve's settings); a configuration that names neither a profile value nor its own gets the flat per-type weights (power 0, damping off, sign 0). Each run records both settings (`normal_dot_weight_power`, `winding_distance_damped`).
 

@@ -12,20 +12,30 @@ its signs (`r_<name>_winding.vcobj`) and the crossing eval of that solve (`r_<na
 | variant | fold weighting |
 |---|---|
 | `base` | none |
+| `fused1` (= pass 1 normals), `geometry`, `fiber`, `fused2` | normals-only passes in `renormal/` (configs `renormal/<name>_config.json`), sign stage with dilate 1 |
 | `d0`, `d1`, `d2` | weight x (1 - p), p = the largest fold probability (`fold` channel of `/data/shared/hendrik/PHercParis4-folds-2026-12-15/folds.zarr`) along the crossing's connector, max-dilated by 0, 1, 2 cells of 32 voxels |
 
-Results (2026-12-16; 78,566 fibres, 2.27 M constraints of which 413,734 perpendicular; 20,819 cells). Exact =
-share of crossings whose rounded winding residual is 0, per distance cut (about 12,100 / 138,900 / 247,900
-crossings); contradiction cells use each run's own weights (fold factor included), so they are not a fair score:
+Results (2026-12-16, all on 382,146 raw perpendicular crossings):
 
-| variant | crossings with p >= 0.5 | fibres flipped vs base | contradiction cells | exact d<=0 | d<=1 | d<=2 | winding weighted L1 |
-|---|---|---|---|---|---|---|---|
-| base | - | - | 1.37 % | 94.1 % | 73.1 % | 66.2 % | 95,456 |
-| d0 | 2.7 % | 1.08 % | 1.23 % | 94.1 % | 73.1 % | 66.2 % | 95,419 |
-| d1 | 9.5 % | 1.06 % | 1.12 % | 94.2 % | 73.2 % | 66.2 % | 95,429 |
-| d2 | 18.0 % | 1.05 % | 1.23 % | 94.2 % | 73.1 % | 66.2 % | 95,429 |
+| variant | normals disagree | \|dot\|-weighted | sides met: both / one / none | contradiction cells | exact d<=0 / d<=1 | twist total / net (deg per 100 voxels) |
+|---|---|---|---|---|---|---|
+| fused pass 1, no fold weighting | 0.22 % | 0.16 % | 99.5 / 0.2 / 0.3 % | 1.37 % | 94.1 / 73.1 % | 2.33 / 0.88 |
+| fused pass 1, dilate 0 | 0.24 % | 0.18 % | 99.5 / 0.2 / 0.2 % | 1.23 % | 94.1 / 73.1 % | 2.33 / 0.88 |
+| fused pass 1, dilate 1 | 0.24 % | 0.18 % | 99.5 / 0.2 / 0.3 % | 1.12 % | 94.2 / 73.2 % | 2.33 / 0.88 |
+| fused pass 1, dilate 2 | 0.24 % | 0.18 % | 99.5 / 0.2 / 0.3 % | 1.23 % | 94.2 / 73.1 % | 2.33 / 0.88 |
+| geometry normals, dilate 1 | 0.64 % | 0.21 % | 99.2 / 0.5 / 0.3 % | 1.00 % | 93.7 / 73.1 % | 1.70 / 0.26 |
+| fiber normals, dilate 1 | 0.22 % | 0.17 % | 99.6 / 0.2 / 0.2 % | 1.23 % | 94.3 / 73.1 % | 14.94 / 1.53 |
+| fused pass 2 (fold-aware neighbours, dilate 1), dilate 1 | 0.20 % | 0.14 % | 99.6 / 0.2 / 0.3 % | 1.11 % | 94.1 / 73.0 % | 2.73 / 1.11 |
 
-The flipped fibres are one compact block between two fold planes; the whole-region eval does not separate the
-settings. Render (drawing only): `$PY render.py vis/<run>_cells.tsv vis/<run> 19000 3 256 [vis/<base>_cells.tsv]`
+Normals disagree: raw perpendicular crossings (382,146) whose two signed normals point opposite ways. Sides met:
+per crossing, whether the winding solve puts the other fiber on the side each fiber's signed normal states (partly
+circular: the winding solve uses those sign constraints). Contradiction cells use each run's own weights (fold factor
+included), so they are no fair score across fold settings. Exact: crossings the winding solve satisfies exactly per
+distance cut. Twist: the normals' rotation about the fiber axis (crossing eval `raw_signs`, normals-only pass
+statistics). The normal variants are normals-only passes (`vc_fiber_constraints` `renormal_database`) over the pass 1
+extraction; fused pass 2 = the neighbours stage (`vc_fiber_neighbours`, `folds`) on the dilate-1 signs, then the
+fused normals with `neighbour_normals`.
+
+Render (drawing only): `$PY render.py vis/<run>_cells.tsv vis/<run> 19000 3 256 [vis/<base>_cells.tsv]`
 (`vis/<run>_z19000.tif`: GIMP layers ct | fold | arrows; white agrees, red contradiction, yellow reversed against
 the base).
