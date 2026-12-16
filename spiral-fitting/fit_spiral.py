@@ -145,7 +145,13 @@ from spiral_progress import ProgressReporter, progress_or_null
 configure_torch_threads_from_env()
 
 
-_HEADLESS_AUTOSAVE_INTERVAL = AUTOSAVE_INTERVAL_ITERATIONS
+# FIT_SPIRAL_AUTOSAVE_INTERVAL overrides how often the headless fitter refreshes its
+# resumable checkpoint (iterations; default AUTOSAVE_INTERVAL_ITERATIONS). Each save
+# writes the full model + optimizer state and pauses training while it does.
+_HEADLESS_AUTOSAVE_INTERVAL = int(
+    os.environ.get('FIT_SPIRAL_AUTOSAVE_INTERVAL') or AUTOSAVE_INTERVAL_ITERATIONS)
+if _HEADLESS_AUTOSAVE_INTERVAL < 1:
+    raise ValueError('FIT_SPIRAL_AUTOSAVE_INTERVAL must be a positive integer')
 
 
 class InputReplacementRefused(RuntimeError):
