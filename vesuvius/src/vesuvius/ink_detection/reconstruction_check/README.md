@@ -11,32 +11,39 @@ For sharpness and noise of the reconstructions themselves, use the Fourier shell
 
 ## Install
 
-CPU only, no model extras needed (numpy, scipy, tifffile; pytest for the tests). From `villa/vesuvius`:
+CPU only, no model extras needed. Python ≥ 3.14 (as for the rest of `vesuvius`). From `villa/vesuvius`:
 
 ```bash
-python -m venv .venv-check
-.venv-check/bin/pip install -e . scipy tifffile pytest      # or: uv pip install --python .venv-check/bin/python -e . scipy tifffile pytest
+uv venv .venv-check                       # or: python -m venv .venv-check (needs ensurepip)
+uv pip install --python .venv-check/bin/python -e . scipy tifffile imagecodecs pytest
 .venv-check/bin/python -m pytest tests/ink_detection/test_reconstruction_check.py
 ```
+`imagecodecs` is needed to read the LZW-compressed mesh TIFFs from the open-data bucket.
 Running your ink model on the surface volumes (step 2 below) uses the normal villa ink inference and its own environment.
 
 ## 1. `compare`: same model, two reconstructions, paired per segment
 
 1. Pick segments that exist on both reconstructions (same UV surface, rendered from each volume).
 2. Run your model with the normal villa ink inference on both surface volumes of each segment.
-3. Write `pairs.csv` (paths relative to the CSV):
+3. Write `pairs.csv` (paths relative to the CSV; `../other_dir/...` and absolute paths work; maps as 2D TIFF or `.npy`, uint8 0–255 or float 0–1):
 
    ```csv
    segment,a,b,labels,valid
    w052,old/w052.tif,vctomo/w052.tif,labels/w052.tif,
    ```
-   `a` = reference reconstruction, `b` = candidate. `labels` is optional (ink ≥ 0.5, background ≤ 0.3, 0 = ignore;
-   a 0–255 map is scaled). `valid` is optional (pixels > 0 are used).
+   `a` = reference reconstruction, `b` = candidate. `valid` is optional (pixels > 0 are used).
+   `labels` is optional: ink = value ≥ 0.5, background = value ≤ 0.3 (0–255 maps are scaled), and **0 means "ignore"** –
+   so encode e.g. 255 = ink, 1 = background, 0 = unlabeled. Plain binary labels (0 = background, 1/255 = ink) need
+   `--zero-is-background`; without it the tool warns that the AUC is undefined.
+   **Use at least 8 segments:** with p < 0.01 a verdict needs ≥ 8 segments that all agree; with fewer the result is always
+   "no clear difference" (the tool warns).
 4. Run
    ```bash
    python -m vesuvius.ink_detection.reconstruction_check.compare --pairs pairs.csv --out report/
    ```
-   `report/segments.csv` has one row per segment; `report/summary.json` has the paired verdicts.
+   `report/segments.csv` has one row per segment (sep_a/b, auc_a/b, delta_sep, delta_auc, block and label pixel counts);
+   `report/summary.json` has the paired verdicts. Memory: ~20 bytes per pixel of the largest segment; our 11 PHerc0172
+   segments (up to 200 Mpx each) needed 3.7 GB RAM and ~75 s.
 
 What it measures:
 - **Separation** (no labels needed): 4×4-pixel block means; blocks in the top 5 % of *both* maps count as ink, blocks in the bottom 50 % of *both* maps as background; separation = (ink mean − background mean) / pooled SD, per map.
@@ -64,13 +71,13 @@ labels = team predictions on old (ink ≥ 0.5, background ≤ 0.3, eroded), vali
 
 | Comparison | Separation | AUC (both maps > 0) |
 |---|---|---|
-| old-trained model: old (a) vs vctomo (b) | 7 better / 4 worse, +1.1 %, no clear difference | 0/11 better, −0.3 %, no clear difference (mean 0.889 → 0.886) |
-| old-trained on old (a) vs vctomo-trained on vctomo (b) | 2/9, −3.2 %, p 0.065, no clear difference | 3/8, −0.2 %, no clear difference |
+| old-trained model: old (a) vs vctomo (b) | 7 better / 4 worse, +1.1 %, no clear difference | 0/11 better, p 0.001, but only −0.4 % (< 5 %) → no clear difference (mean 0.920 → 0.916) |
+| old-trained on old (a) vs vctomo-trained on vctomo (b) | 2/9, −3.1 %, p 0.065, no clear difference | 2/9, −0.2 %, no clear difference (0.920 → 0.918) |
 
 Read with the table above: the old-trained model works on vctomo about as well as on old, and retraining on vctomo
 does not beat it, so for this scroll and model there is no reason to switch or retrain. (The two team models, by
 contrast, lose ~35 % separation on vctomo without retraining.) These numbers reproduce our earlier per-segment
-analysis exactly (separation; AUC identical to 1e-16 on the same mask).
+analysis exactly (separation and AUC per segment).
 
 **Only tested on PHerc0172.** Public vctomo reconstructions currently exist for PHerc0125, PHerc0172 and PHerc0306B;
 PHerc0125 has no public segments yet, so the ink part could not be tested on a second scroll.
@@ -83,10 +90,16 @@ python -m vesuvius.ink_detection.reconstruction_check.leakage \
 ```
 - `train.txt` / `test.txt`: one segment name per line. Meshes come from the open-data bucket (or `--local-meshes DIR`).
   If a segment has several meshes on the volume (e.g. a `-t2` variant), choose one with `--mesh-tag 9.362um.tifxyz`.
+- Needs internet access unless `--local-meshes` is used; meshes are cached in `--cache` (default `./mesh_cache`,
+  ~1–10 MB per segment).
 - `--patch` = your training patch size (default 128). Only specific training tiles / evaluation areas:
   `--train-tiles` / `--test-regions` (JSON list of `{"seg", "y0", "x0", "size"}` in surface-volume pixels).
-- Read `leak/test_per_segment.csv`: share of each test surface within 20 voxels (S2) of training patches, and
-  the closest distance. `leak/train_per_segment.csv` shows which training segments cause it.
+- `--step-train` / `--step-test` (default 5 / 10 px): mesh sampling; distances are accurate to ~0.7 × step, larger
+  steps are faster (use `--step-train 10` for whole segments).
+- Outputs: `test_per_segment.csv` (per test segment: `share_S1`, `share_S2` = share of its surface within S1 = patch size /
+  S2 = 20 voxels of a training patch, `min_dist`); `train_per_segment.csv` (per training segment: patches, `below_S1`,
+  `below_S2`, shares, `min_dist` – which segments cause the overlap); `train_patches.csv` (every patch, its distance and
+  nearest test segment); `summary.json` (totals and `max_test_share_S2`).
 
 Rule of thumb (ours, not a standard): a test share within 20 voxels above ~1 %, or a closest distance below ~1 voxel,
 means train and test contain the same papyrus. Remove the causing training segments (usually the direct neighbour
@@ -97,7 +110,9 @@ The check measures mesh distance, not "same ink": 1–20 voxels can also be the 
 - **PHerc0172** (old meshes, 19 training segments, our training tiles and evaluation areas): reproduces our
   earlier check exactly: 4 864 training patches, 25 % within 20 voxels of a test surface, but only 0–1.4 % of each
   evaluation area (closest 10.9 voxels). A naive split (test = 11 windings ≡ 0 mod 4, train = all other 42 segments)
-  gives 65–92 % of every test segment within 20 voxels, closest 0.02–0.15 voxels.
+  gives 65–92 % of every test segment within 20 voxels, closest 0.02–0.15 voxels. Checking our 76 training tiles
+  against the **whole** test segments (not only the evaluation crops) found 0.1–2.3 % per segment, 5 of 11 above 1 %,
+  closest 0.04 voxels – small, but by the rule of thumb not clean, which we had missed before.
 - **PHerc0139** (meshes on `20250728140407`, `--mesh-tag 9.362um.tifxyz`; 37 segments with a winding number,
   one listed segment without mesh files left out): test = 9 windings ≡ 0 mod 4.
   - naive split (train = the other 28): 69–96 % of each test surface within 20 voxels, closest 0.03–0.17 voxels;

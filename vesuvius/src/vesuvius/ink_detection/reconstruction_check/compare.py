@@ -8,9 +8,13 @@ Run the SAME ink model on the SAME segment surfaces rendered from two reconstruc
 pairs.csv columns: segment, a, b [, labels] [, valid]
     a, b    prediction maps (2D TIFF, uint8 0-255 or float 0-1) of the same model on the same surface,
             a = reference reconstruction (e.g. old), b = candidate (e.g. vctomo). Same pixel grid.
-    labels  optional: ink labels or a probability map on the same grid (> 1 is read as 0-255).
-            With labels, ink = labels >= --ink-thr, background = labels <= --bg-thr; AUC per map is reported.
+    labels  optional: labels or a probability map on the same grid, TIFF or .npy, 0-1 or 0-255 (> 1 is read as 0-255).
+            ink = label >= --ink-thr, background = label <= --bg-thr; label value 0 means "ignore" by default,
+            so encode e.g. 255 = ink, 1 = background, 0 = unlabeled. For plain binary labels (0 = background) pass
+            --zero-is-background. AUC per map is reported.
     valid   optional: mask of pixels to use (> 0).
+Maps: 2D TIFF or .npy; uint8 0-255 or float 0-1. Paths are relative to the CSV (../other_dir/x.tif and absolute paths work).
+Memory: about 20 bytes per pixel of the largest segment (a 200 Mpx segment needs ~4 GB).
 
 Per segment it reports
     sep_a, sep_b  consensus separation (no labels needed): 4x4-pixel block means; "ink" blocks are in the top 5 %
@@ -52,8 +56,16 @@ def read_map(path: str | Path) -> np.ndarray:
 
 
 def to_unit(a: np.ndarray) -> np.ndarray:
-    a = a.astype(np.float64)
-    return a / 255.0 if a.max(initial=0) > 1.0 else a
+    a = a.astype(np.float32)
+    return a / np.float32(255.0) if a.max(initial=0) > 1.0 else a
+
+
+def to_levels(a: np.ndarray) -> np.ndarray:
+    """Scores as integer levels for the histogram AUC: uint8 maps unchanged (exact), float 0-1 maps -> 0..65535."""
+    if a.dtype == np.uint8:
+        return a
+    u = to_unit(a)
+    return np.clip(np.rint(u * 65535), 0, 65535).astype(np.uint16)
 
 
 def blocks4(a: np.ndarray) -> np.ndarray:
@@ -63,14 +75,14 @@ def blocks4(a: np.ndarray) -> np.ndarray:
 
 def consensus_separation(a: np.ndarray, b: np.ndarray, valid: np.ndarray | None = None) -> dict:
     """Separation of consensus ink vs consensus background blocks, on map a and on map b."""
-    va, vb = blocks4(to_unit(a)), blocks4(to_unit(b))
+    va, vb = blocks4(a), blocks4(b)  # raw values: separation is scale-invariant (a and b come from the same model)
     ok = (va > 0).all(axis=(1, 3)) & (vb > 0).all(axis=(1, 3))
     if valid is not None:
         ok &= blocks4(valid > 0).all(axis=(1, 3))
     out = dict(blocks=int(ok.sum()), ink_blocks=0, bg_blocks=0, sep_a=math.nan, sep_b=math.nan)
     if ok.sum() < 40:
         return out
-    ma, mb = va.mean(axis=(1, 3)), vb.mean(axis=(1, 3))
+    ma, mb = va.mean(axis=(1, 3), dtype=np.float64), vb.mean(axis=(1, 3), dtype=np.float64)
     ink = ok & (ma >= np.percentile(ma[ok], 95)) & (mb >= np.percentile(mb[ok], 95))
     bg = ok & (ma <= np.percentile(ma[ok], 50)) & (mb <= np.percentile(mb[ok], 50))
     out.update(ink_blocks=int(ink.sum()), bg_blocks=int(bg.sum()))
@@ -83,8 +95,19 @@ def consensus_separation(a: np.ndarray, b: np.ndarray, valid: np.ndarray | None 
     return out
 
 
+def auc_levels(levels: np.ndarray, positive: np.ndarray, negative: np.ndarray) -> float:
+    """ROC-AUC on integer score levels via histograms (ties count half); exact for integer scores, low memory."""
+    n = int(levels.max(initial=0)) + 1
+    hp = np.bincount(levels[positive].ravel(), minlength=n).astype(np.float64)
+    hn = np.bincount(levels[negative].ravel(), minlength=n).astype(np.float64)
+    if hp.sum() == 0 or hn.sum() == 0:
+        return math.nan
+    below = np.cumsum(hn) - hn
+    return float((hp * (below + 0.5 * hn)).sum() / (hp.sum() * hn.sum()))
+
+
 def auc(score: np.ndarray, positive: np.ndarray, negative: np.ndarray) -> float:
-    """ROC-AUC with ties counted half (rank-sum)."""
+    """ROC-AUC with ties counted half (rank-sum on the exact values; reference implementation for small inputs)."""
     s = np.concatenate([score[positive], score[negative]]).astype(np.float64)
     y = np.concatenate([np.ones(int(positive.sum()), bool), np.zeros(int(negative.sum()), bool)])
     if y.all() or not y.any():
@@ -136,6 +159,7 @@ def main(argv=None) -> int:
     ap.add_argument("--bg-thr", type=float, default=0.3)
     ap.add_argument("--p", type=float, default=0.01)
     ap.add_argument("--min-change", type=float, default=0.05)
+    ap.add_argument("--zero-is-background", action="store_true", help="label value 0 = background (default: 0 = ignore)")
     a = ap.parse_args(argv)
     a.out.mkdir(parents=True, exist_ok=True)
     base = a.pairs.parent
@@ -151,12 +175,19 @@ def main(argv=None) -> int:
                 print(f"warning: {r['segment']}: map shapes differ {pa.shape} vs {pb.shape}, cropping to {h}x{w}")
             pa, pb = pa[:h, :w], pb[:h, :w]
             lab = None if lab is None else to_unit(lab[:h, :w]); val = None if val is None else val[:h, :w]
+            if lab is not None and a.zero_is_background:
+                lab = np.where(lab == 0, np.float32(min(a.bg_thr, 1e-6)) if a.bg_thr > 0 else np.float32(0), lab)
             row = dict(segment=r["segment"], **consensus_separation(pa, pb, val))
             if lab is not None:
-                use = (pa > 0) & (pb > 0) & (lab > 0) if val is None else (pa > 0) & (pb > 0) & (val > 0)
+                use = (pa > 0) & (pb > 0) & (lab > 0)
+                if val is not None:
+                    use &= val > 0
                 pos, neg = use & (lab >= a.ink_thr), use & (lab <= a.bg_thr)
+                if not pos.any() or not neg.any():
+                    print(f"WARNING: {r['segment']}: {int(pos.sum())} ink / {int(neg.sum())} background label pixels - AUC undefined. "
+                          "Check the label encoding (0 = ignore unless --zero-is-background).")
                 row.update(label_ink_px=int(pos.sum()), label_bg_px=int(neg.sum()),
-                           auc_a=auc(to_unit(pa), pos, neg), auc_b=auc(to_unit(pb), pos, neg))
+                           auc_a=auc_levels(to_levels(pa), pos, neg), auc_b=auc_levels(to_levels(pb), pos, neg))
             row["delta_sep"] = rel(row["sep_a"], row["sep_b"])
             if "auc_a" in row:
                 row["delta_auc"] = rel(row["auc_a"], row["auc_b"])
@@ -166,7 +197,11 @@ def main(argv=None) -> int:
     keys = sorted({k for r in rows for k in r}, key=lambda k: (k != "segment", k))
     with open(a.out / "segments.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(rows)
-    summary = dict(pairs=str(a.pairs), p_max=a.p, min_change=a.min_change,
+    n_min = next(n for n in range(1, 60) if sign_test(n, 0) < a.p)
+    if len(rows) < n_min:
+        print(f"WARNING: {len(rows)} segments; with p < {a.p} a verdict needs at least {n_min} segments that all agree, "
+              "so the result will always be 'no clear difference'.")
+    summary = dict(pairs=str(a.pairs), p_max=a.p, min_change=a.min_change, min_segments_for_verdict=n_min,
                    separation=verdict([r["delta_sep"] for r in rows], a.p, a.min_change))
     if any("delta_auc" in r for r in rows):
         summary["auc"] = verdict([r.get("delta_auc", math.nan) for r in rows], a.p, a.min_change)

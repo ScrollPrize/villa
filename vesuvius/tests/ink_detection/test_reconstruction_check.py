@@ -80,3 +80,25 @@ def test_leakage_rejects_segment_in_both_sets():
     meshes = {"a": _sheet(0.0)}
     with pytest.raises(ValueError):
         leakage.check(meshes, ["a"], ["a"])
+
+
+def test_histogram_auc_equals_rank_auc_for_uint8():
+    rng = np.random.default_rng(2)
+    s = rng.integers(0, 256, 5000).astype(np.uint8)
+    pos = rng.random(5000) < 0.3
+    neg = ~pos
+    assert compare.auc_levels(s, pos, neg) == pytest.approx(compare.auc(s, pos, neg), abs=1e-12)
+
+
+def test_binary_labels_need_flag(tmp_path, capsys):
+    rng = np.random.default_rng(3)
+    a, truth = _ink_map(rng, 120, 25)
+    b, _ = _ink_map(rng, 120, 5)
+    np.save(tmp_path / "a.npy", a); np.save(tmp_path / "b.npy", b); np.save(tmp_path / "l.npy", truth.astype(np.uint8))
+    (tmp_path / "pairs.csv").write_text("segment,a,b,labels\ns0,a.npy,b.npy,l.npy\n")
+    compare.main(["--pairs", str(tmp_path / "pairs.csv"), "--out", str(tmp_path / "o1")])
+    assert "AUC undefined" in capsys.readouterr().out
+    compare.main(["--pairs", str(tmp_path / "pairs.csv"), "--out", str(tmp_path / "o2"), "--zero-is-background"])
+    s = json.load(open(tmp_path / "o2" / "summary.json"))
+    assert s["auc"]["mean_auc_b"] > 0.9
+    assert s["min_segments_for_verdict"] == 8
