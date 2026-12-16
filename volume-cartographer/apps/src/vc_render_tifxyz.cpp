@@ -269,12 +269,12 @@ static cv::Mat toImage(const vcr::grid::Result& result, int layer)
 // segmentation's half_in / half_out channels (spiral-fitting's half_thickness.py: the
 // distance, in the voxels of the vertex coordinates, from the vertex to the mid-surface
 // towards the previous winding, inward, and towards the next one, outward; -1 where
-// unknown). `front` is the half thickness on the side the surface normal points to
-// (before --flip-normals), `back` the one on the other side. A sample at signed offset
-// s along that normal is kept when -back <= s <= front; a side whose half thickness is
-// unknown keeps the fixed slab.
+// unknown). Under the standard segment orientation, rendered the right way round
+// (--flip-normals = not left_handed_coordinates), render offsets grow inward, towards
+// the umbilicus: a sample at render offset o is kept when -half_out <= o <= half_in. A
+// side whose half thickness is unknown keeps the fixed slab.
 struct SlabClamp {
-    cv::Mat_<float> front, back;
+    cv::Mat_<float> halfIn, halfOut;
     float lengthScale = 1.0f;  // vertex-coordinate voxels -> rendered-level voxels (offset units), times --half-thickness-scale
     mutable std::atomic<long long> samples{0}, clamped{0}, unknownSides{0}, pixels{0};
 };
@@ -301,8 +301,8 @@ static float interpolateHalfThickness(const cv::Mat_<float>& channel, double col
     return weight > 0.0 ? float(sum / weight) : std::numeric_limits<float>::infinity();
 }
 
-// Drops (sets to NaN) the layers of `result` whose render offset (before --flip-normals
-// negates it, as sampleTile does) falls outside each pixel's slab.
+// Drops (sets to NaN) the layers of `result` whose render offset falls outside each
+// pixel's slab.
 static void clampLayers(vcr::grid::Result& result, const vcr::grid::Raster& raster,
                         const std::vector<float>& offsets, const SlabClamp& clamp)
 {
@@ -319,12 +319,10 @@ static void clampLayers(vcr::grid::Result& result, const vcr::grid::Raster& rast
             ++pixels;
             const double col = raster.x0 + i * raster.sx + j * raster.kx;
             const double row = raster.y0 + i * raster.ky + j * raster.sy;
-            const float front = interpolateHalfThickness(clamp.front, col, row) * clamp.lengthScale;
-            const float back = interpolateHalfThickness(clamp.back, col, row) * clamp.lengthScale;
-            unknown += int(std::isinf(front)) + int(std::isinf(back));
-            // The sample at render offset o lies at s = (flip ? -o : o) along the normal.
-            const float lo = g_flipNormals ? -front : -back;
-            const float hi = g_flipNormals ? back : front;
+            const float inward = interpolateHalfThickness(clamp.halfIn, col, row) * clamp.lengthScale;
+            const float outward = interpolateHalfThickness(clamp.halfOut, col, row) * clamp.lengthScale;
+            unknown += int(std::isinf(inward)) + int(std::isinf(outward));
+            const float lo = -outward, hi = inward;
             for (std::size_t k = 0; k < offsets.size(); ++k) {
                 float& v = result.values[k * n + p];
                 if (std::isnan(v)) continue;
@@ -966,10 +964,9 @@ int main(int argc, char *argv[])
             "(distances, in the voxels of its coordinates, to the mid-surfaces towards the previous and next "
             "winding; -1 where unknown): the slab set by --num-slices/--slice-step/--accum (or the composite "
             "range) stays the maximum, and samples beyond the half thickness on their side are dropped from "
-            "every reduction (a layer left without samples reads 0). Needs --half-in-direction.")
-        ("half-in-direction", po::value<std::string>(),
-            "With --half-thickness-clamp: 'normal' if the surface normal (before --flip-normals) points "
-            "inward, towards the umbilicus (the side half_in measures), 'opposite' if it points outward.")
+            "every reduction (a layer left without samples reads 0). half_in bounds the positive render "
+            "offsets and half_out the negative ones: offsets grow inward under the standard segment "
+            "orientation rendered the right way round (--flip-normals = not left_handed_coordinates).")
         ("half-thickness-scale", po::value<float>()->default_value(1.0f),
             "With --half-thickness-clamp: fraction of each half thickness the slab may reach (1 = up to the mid-surface).")
         // How the surface itself is resampled, as opposed to how the volume is
@@ -1214,20 +1211,13 @@ int main(int argc, char *argv[])
     g_flipNormals = parsed["flip-normals"].as<bool>();
     const bool halfThicknessClamp = parsed["half-thickness-clamp"].as<bool>();
     const float halfThicknessScale = parsed["half-thickness-scale"].as<float>();
-    bool halfInAlongNormal = false;
     if (halfThicknessClamp) {
-        const std::string direction = parsed.count("half-in-direction") ? parsed["half-in-direction"].as<std::string>() : "";
-        if (direction != "normal" && direction != "opposite") {
-            logPrintf(stderr, "Error: --half-thickness-clamp needs --half-in-direction normal|opposite\n");
-            return EXIT_FAILURE;
-        }
-        halfInAlongNormal = direction == "normal";
         if (!std::isfinite(halfThicknessScale) || halfThicknessScale <= 0.0f) {
             logPrintf(stderr, "Error: --half-thickness-scale must be positive\n");
             return EXIT_FAILURE;
         }
-    } else if (parsed.count("half-in-direction") || !parsed["half-thickness-scale"].defaulted()) {
-        logPrintf(stderr, "Warning: --half-in-direction / --half-thickness-scale have no effect without --half-thickness-clamp\n");
+    } else if (!parsed["half-thickness-scale"].defaulted()) {
+        logPrintf(stderr, "Warning: --half-thickness-scale has no effect without --half-thickness-clamp\n");
     }
     const bool quickTif = parsed["quick-tif"].as<bool>();
 
@@ -1534,21 +1524,20 @@ int main(int argc, char *argv[])
                 }
                 channel.convertTo(half[s], CV_32F);
             }
-            // half_in measures towards the umbilicus: on the normal's side when it points inward.
-            slabClamp->front = halfInAlongNormal ? half[0] : half[1];
-            slabClamp->back = halfInAlongNormal ? half[1] : half[0];
+            slabClamp->halfIn = half[0];
+            slabClamp->halfOut = half[1];
             // Vertex coordinates become rendered-level indices through --scale-segmentation, the
             // affine and the level placement (renderSurface); offsets are in those indices.
             slabClamp->lengthScale = float(double(scale_seg) * sA * double(ds_scale)) * halfThicknessScale;
-            logPrintf(stdout, "Half-thickness clamp: half_in on the %s side of the normal%s, x%g to rendered voxels (scale %g)\n",
-                      halfInAlongNormal ? "positive" : "negative", g_flipNormals ? " (before --flip-normals)" : "",
-                      double(slabClamp->lengthScale), double(halfThicknessScale));
+            logPrintf(stdout, "Half-thickness clamp: half_in bounds the positive render offsets, half_out the negative "
+                      "(flip-normals %s), x%g to rendered voxels (scale %g)\n",
+                      g_flipNormals ? "on" : "off", double(slabClamp->lengthScale), double(halfThicknessScale));
         }
 
         vcr::zarr::Json halfThicknessAttrs = nullptr;
         if (slabClamp)
             halfThicknessAttrs = {{"channels", {"half_in", "half_out"}},
-                                  {"half_in_direction", halfInAlongNormal ? "normal" : "opposite"},
+                                  {"half_in_bounds", "positive render offsets"},
                                   {"flip_normals", g_flipNormals},
                                   {"scale", halfThicknessScale},
                                   {"voxels_per_vertex_unit", double(slabClamp->lengthScale) / double(halfThicknessScale)}};

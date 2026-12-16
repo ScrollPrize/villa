@@ -4,7 +4,7 @@ Run with: python test_render_tifxyz_half_thickness.py /path/to/vc_render_tifxyz
 
 A flat mesh at x = 60 whose normal points to +x, in a volume whose value is 2 * x, so a
 sample's value says how far along the normal it lies: the max over a slab reads its
-front edge.
+edge on the +x side. half_in bounds the positive render offsets, half_out the negative.
 """
 import json, subprocess, sys, tempfile, unittest
 from pathlib import Path
@@ -75,25 +75,21 @@ class HalfThicknessTest(unittest.TestCase):
         self.assertEqual(int(image.min()), value)
         self.assertEqual(int(image.max()), value)
 
-    def test_composite_max_reads_the_front_half_thickness(self):
+    def test_composite_max_reads_the_half_thickness_of_the_positive_side(self):
         mesh = self.mesh("m1", 7.0, 4.0)
         composite = ["--composite-collapse", "--accum-type", "max", "--composite-start", "-20", "--composite-end", "20"]
+        clamp = ["--half-thickness-clamp"]
         self.assertUniform(self.render(mesh, *composite)[0], 2 * (X + 20))
-        # half_in (7) on the normal's side, half_out (4) on the other.
-        self.assertUniform(self.render(mesh, *composite, "--half-thickness-clamp", "--half-in-direction", "normal")[0],
-                           2 * (X + 7))
-        self.assertUniform(self.render(mesh, *composite, "--half-thickness-clamp", "--half-in-direction", "opposite")[0],
-                           2 * (X + 4))
-        # Flipping the normals reverses the offsets, not the sides the half thicknesses measure.
-        self.assertUniform(self.render(mesh, *composite, "--flip-normals", "--half-thickness-clamp",
-                                       "--half-in-direction", "normal")[0], 2 * (X + 7))
-        self.assertUniform(self.render(mesh, *composite, "--half-thickness-clamp", "--half-in-direction", "normal",
-                                       "--half-thickness-scale", "0.5")[0], 2 * (X + 3))
+        # half_in (7) bounds the positive render offsets, here along the normal (+x).
+        self.assertUniform(self.render(mesh, *composite, *clamp)[0], 2 * (X + 7))
+        # With --flip-normals the positive offsets run to -x: +x is half_out's side (4).
+        self.assertUniform(self.render(mesh, *composite, "--flip-normals", *clamp)[0], 2 * (X + 4))
+        self.assertUniform(self.render(mesh, *composite, *clamp, "--half-thickness-scale", "0.5")[0], 2 * (X + 3))
 
     def test_unknown_half_thickness_keeps_the_fixed_slab(self):
         mesh = self.mesh("m2", -1.0, -1.0)
         composite = ["--composite-collapse", "--accum-type", "max", "--composite-start", "-20", "--composite-end", "20"]
-        self.assertUniform(self.render(mesh, *composite, "--half-thickness-clamp", "--half-in-direction", "normal")[0],
+        self.assertUniform(self.render(mesh, *composite, "--half-thickness-clamp")[0],
                            2 * (X + 20))
 
     def test_accumulated_layers_drop_their_samples_beyond_the_slab(self):
@@ -101,7 +97,7 @@ class HalfThicknessTest(unittest.TestCase):
         # 41 layers at offsets -20..20, each the max of samples at +0, +0.25, +0.5, +0.75.
         layers = ["--num-slices", "41", "--slice-step", "1", "--accum", "0.25", "--accum-type", "max"]
         plain = self.render(mesh, *layers)
-        clamped = self.render(mesh, *layers, "--half-thickness-clamp", "--half-in-direction", "normal")
+        clamped = self.render(mesh, *layers, "--half-thickness-clamp")
         self.assertEqual(len(plain), 41)
         self.assertEqual(len(clamped), 41)
         for zi in range(41):
