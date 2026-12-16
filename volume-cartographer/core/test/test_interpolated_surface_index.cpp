@@ -34,13 +34,15 @@ struct Truth {
 
 // Dense sampling of coord() over every valid cell: an upper bound on the true
 // nearest distance, within a small fraction of a voxel of it.
-Truth bruteForce(QuadSurface& surface, const cv::Vec3f& q)
+// `cells` limits the search to those cells (by default all of them).
+Truth bruteForce(QuadSurface& surface, const cv::Vec3f& q, cv::Rect cells = {})
 {
     const auto* points = surface.rawPointsPtr();
+    if (cells.empty()) cells = {0, 0, points->cols - 1, points->rows - 1};
     Truth best;
     constexpr int n = 80;
-    for (int r = 0; r + 1 < points->rows; ++r)
-        for (int c = 0; c + 1 < points->cols; ++c) {
+    for (int r = cells.y; r < cells.y + cells.height; ++r)
+        for (int c = cells.x; c < cells.x + cells.width; ++c) {
             if (!surface.isQuadValid(r, c)) continue;
             for (int j = 0; j < n; ++j)
                 for (int i = 0; i < n; ++i) {
@@ -276,5 +278,51 @@ TEST_CASE("pointers far from the grid's origin: the retry checks the sample, not
         checkConsistent(surface, *hit, q);
         // the pointer's own resolution here: ~1e-4 of a cell, 2e-3 voxels
         CHECK(hit->distance <= truth + 1e-2f);
+    }
+}
+
+TEST_CASE("wide and tall grids: cells beside holes keep their patches, and the fit uses the sampled positions")
+{
+    // From column (or row) 16384 on, a float has 1/512 of a cell of resolution, so a
+    // fitting position 1/1024 short of a cell's far edge rounds onto that edge and
+    // reads the next cell. Where that cell is a hole the valid cell was dropped, and
+    // elsewhere the net was fitted to the wrong positions. A 3x3 block of curved,
+    // valid cells with holes all around, near the origin and far out on each axis.
+    constexpr float spacing = 20.f;
+    for (const int far : {16, 16384, 40000}) {
+        for (const bool alongRows : {false, true}) {
+            CAPTURE(far);
+            CAPTURE(alongRows);
+            const int c0 = alongRows ? 1 : far - 1, r0 = alongRows ? far - 1 : 1;
+            cv::Mat_<cv::Vec3f> points(r0 + 5, c0 + 5, cv::Vec3f(-1.f, -1.f, -1.f));
+            for (int r = r0; r < r0 + 4; ++r)
+                for (int c = c0; c < c0 + 4; ++c) {
+                    const float x = float(c - c0), y = float(r - r0);
+                    points(r, c) = {spacing * x, spacing * y, 100.f + 3.f * (x - 1.5f) * (x - 1.5f) - 2.f * x * y};
+                }
+            QuadSurface surface(points, {1, 1});
+            InterpolatedSurfaceIndex index(surface);
+            REQUIRE(index.patchCount() == 9);
+            int checked = 0;
+            for (int j = 0; j < 3; ++j)
+                for (int i = 0; i < 3; ++i)
+                    for (const cv::Vec2f uv : {cv::Vec2f(0.5f, 0.5f), cv::Vec2f(0.97f, 0.5f), cv::Vec2f(0.5f, 0.97f),
+                                               cv::Vec2f(0.99f, 0.99f), cv::Vec2f(0.3f, 0.8f)}) {
+                        const cv::Vec3f on =
+                            surface.coord(surface.gridToPtr({float(c0 + i) + uv[0], float(r0 + j) + uv[1]}));
+                        REQUIRE(on != cv::Vec3f(-1, -1, -1));
+                        const cv::Vec3f q = on + cv::Vec3f(0.3f, -0.2f, 1.5f);
+                        CAPTURE(q);
+                        const Truth truth = bruteForce(surface, q, {c0, r0, 3, 3});  // the only valid cells
+                        const auto hit = index.nearest(q, 4.0f);
+                        REQUIRE(hit);
+                        checkConsistent(surface, *hit, q);
+                        // A net fitted at the nominal offsets instead of the sampled ones is up
+                        // to 8e-4 voxel off here at 40000; the sampled offsets give 0.
+                        CHECK(hit->distance <= truth.distance + 2e-4f);
+                        ++checked;
+                    }
+            CHECK(checked == 45);
+        }
     }
 }

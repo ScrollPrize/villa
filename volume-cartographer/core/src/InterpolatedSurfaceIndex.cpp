@@ -11,8 +11,9 @@ namespace {
 
 using Net = std::array<cv::Vec3d, 16>;  // control point (a, b) at a + 4 * b; a along columns, b along rows
 
-// The control net is fitted to the patch at these parameters along each direction.
-// The last one stays inside the cell: at exactly 1, sampling reads the next cell.
+// The control net is fitted to the patch at these parameters along each direction
+// (nominally; see cellNodes). The last one stays inside the cell: at exactly 1,
+// sampling reads the next cell.
 constexpr double kNodes[4] = {0.0, 1.0 / 3.0, 2.0 / 3.0, 1023.0 / 1024.0};
 // Patches are split no further once their control net spans less than this (voxels).
 constexpr double kLeafSize = 0.05;
@@ -43,19 +44,35 @@ void bernstein(double t, double b[4], double db[4])
     }
 }
 
-// The inverse of the Bernstein matrix at kNodes: control points from samples.
-const cv::Matx44d& fitMatrix()
+// The fitting positions along one axis of the cell [lower, lower + 1], as the floats
+// the grid is sampled at, and their exact offsets from `lower`. Far from the origin a
+// float cannot hold lower + kNodes: from 16384 on, lower + 1023/1024 rounds to lower + 1,
+// which reads the next cell (a hole beside a valid cell dropped the cell). The last
+// position is kept one float short of the far edge, and the fit uses the offsets that
+// were really sampled. False if the positions do not stay distinct (beyond 2^21 or so).
+bool cellNodes(int lower, float position[4], double offset[4])
 {
-    static const cv::Matx44d inverse = [] {
-        cv::Matx44d m;
-        for (int i = 0; i < 4; ++i) {
-            double b[4];
-            bernstein(kNodes[i], b, nullptr);
-            for (int j = 0; j < 4; ++j) m(i, j) = b[j];
-        }
-        return m.inv(cv::DECOMP_LU);
-    }();
-    return inverse;
+    const float edge = static_cast<float>(lower) + 1.0f;
+    for (int i = 0; i < 4; ++i) {
+        float p = static_cast<float>(lower + kNodes[i]);
+        if (p >= edge) p = std::nextafter(edge, -std::numeric_limits<float>::infinity());
+        position[i] = p;
+        offset[i] = double(p) - double(lower);
+        if (i > 0 && !(offset[i] > offset[i - 1])) return false;
+    }
+    return true;
+}
+
+// The inverse of the Bernstein matrix at the offsets `t`: control points from samples.
+bool fitMatrix(const double t[4], cv::Matx44d& inverse)
+{
+    cv::Matx44d m;
+    for (int i = 0; i < 4; ++i) {
+        double b[4];
+        bernstein(t[i], b, nullptr);
+        for (int j = 0; j < 4; ++j) m(i, j) = b[j];
+    }
+    return cv::invert(m, inverse, cv::DECOMP_LU) != 0.0;
 }
 
 void evaluate(const Net& net, double u, double w, cv::Vec3d& s, cv::Vec3d& su, cv::Vec3d& sw)
@@ -228,29 +245,33 @@ InterpolatedSurfaceIndex::~InterpolatedSurfaceIndex() = default;
 
 bool InterpolatedSurfaceIndex::controlNet(int col, int row, Net& net) const
 {
+    float px[4], py[4];
+    double tu[4], tw[4];
+    if (!cellNodes(col, px, tu) || !cellNodes(row, py, tw)) return false;
+    cv::Matx44d mu, mw;
+    if (!fitMatrix(tu, mu) || !fitMatrix(tw, mw)) return false;
     float xy[32], xyz[48];
     for (int b = 0; b < 4; ++b)
         for (int a = 0; a < 4; ++a) {
-            xy[2 * (a + 4 * b)] = static_cast<float>(col + kNodes[a]);
-            xy[2 * (a + 4 * b) + 1] = static_cast<float>(row + kNodes[b]);
+            xy[2 * (a + 4 * b)] = px[a];
+            xy[2 * (a + 4 * b) + 1] = py[b];
         }
     grid_->pointsAt(xy, 16, xyz, nullptr);
     for (float v : xyz)
         if (!std::isfinite(v)) return false;
-    const auto& m = fitMatrix();
-    // net = M^-1 * samples * M^-T, per coordinate.
+    // net = Mu^-1 * samples * Mw^-T, per coordinate.
     for (int k = 0; k < 3; ++k) {
         double tmp[16];
         for (int i = 0; i < 4; ++i)        // control index along u
             for (int b = 0; b < 4; ++b) {  // sample index along w
                 double sum = 0;
-                for (int a = 0; a < 4; ++a) sum += m(i, a) * xyz[3 * (a + 4 * b) + k];
+                for (int a = 0; a < 4; ++a) sum += mu(i, a) * xyz[3 * (a + 4 * b) + k];
                 tmp[i + 4 * b] = sum;
             }
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 4; ++j) {
                 double sum = 0;
-                for (int b = 0; b < 4; ++b) sum += m(j, b) * tmp[i + 4 * b];
+                for (int b = 0; b < 4; ++b) sum += mw(j, b) * tmp[i + 4 * b];
                 net[i + 4 * j][k] = sum;
             }
     }
