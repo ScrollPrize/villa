@@ -999,13 +999,6 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         try {
             winding_field::seamShared(on[k], on[k + 1], strips[k], g, stride, seam);
             winding_field::seamShare(g, seam);
-            if (const char* dir = std::getenv("FLAT_SEAM_DRAWN"))   // TEMPORARY READ-OUT: the seam's samples as letters (seamDrawn)
-            {
-                std::ofstream told(std::string(dir) + "/seam_" + std::to_string(k) + ".txt");
-                told << "cost after the search " << seam.cost[0] << ", after the descent " << seam.cost[1] << "; the line's points (sample row, sample column, half width in samples):";
-                for (size_t p = 0; p + 2 < seam.line.size(); p += 3) told << " (" << seam.line[p] << ", " << seam.line[p + 1] << ", " << seam.line[p + 2] << ")";
-                told << winding_field::seamDrawn(g, seam, 0, g.rows - 1) << "\n";
-            }
         }
         catch (const std::exception& e) { failed[k] = "the seam of surfaces " + std::to_string(k) + " and " + std::to_string(k + 1) + " (of those given): " + e.what(); }
     });
@@ -1096,19 +1089,6 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         Affine& m = across[k];
         m.l[0][0] = m.l[1][1] = std::cos(turn); m.l[1][0] = std::sin(turn); m.l[0][1] = -m.l[1][0];
         for (int x = 0; x < 2; ++x) m.o[x] = mean[0][x] - m.l[x][0] * mean[1][0] - m.l[x][1] * mean[1][1];
-        if (const char* dir = std::getenv("FLAT_SEAM_DUMP")) {   // TEMPORARY READ-OUT: per sample with both surfaces: row, column, first's flat point, second's flat point turned and moved, weight
-            std::vector<double> rows;
-            for (int64_t i = 0; i < samples.rows; ++i) for (int64_t j = 0; j < samples.columns; ++j) {
-                const size_t n = size_t(i * samples.columns + j);
-                if (!(seam.apart[n] >= 0)) continue;
-                const double* shift = seam.shift.data() + 2 * (i * stride * strips[k].strip.columns + j * stride);
-                const double ownA[2] = {double(i * stride), double(origin + j * stride)}, ownB[2] = {ownA[0] + shift[0], double(j * stride) + strips[k].ahead + shift[1]};
-                double fa[2], fb[2], moved[2];
-                apply(flatOf[k], ownA, fa); apply(flatOf[k + 1], ownB, fb); apply(m, fb, moved);
-                rows.insert(rows.end(), {double(i), double(j), fa[0], fa[1], moved[0], moved[1], double(meets[k][n]), ownB[0], ownB[1], seam.apart[n]});
-            }
-            std::ofstream(std::string(dir) + "/seam_" + std::to_string(k) + ".f64", std::ios::binary).write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.size() * sizeof(double)));
-        }
         if (report) {
             WindingStitchSeam told;
             told.shift = {int64_t(seam.plain[0]), int64_t(seam.plain[1])}; told.shared = surfaces[k]->columns - (origin + seam.from * stride);

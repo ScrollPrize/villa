@@ -214,11 +214,13 @@ double cutUnsupportedEnds(WindingSection& surface, std::span<const float> reach,
 // and every map is its affine one from the surface's middle on. Between, a map starts as the affine one and is
 // pulled to the seam's places in the band ever more (`flatSteps` steps at first, `flatRate`; more steps and a lower
 // rate again where a quad closes on the way), its quads keeping their shape and its step changing little from node
-// to node (`flatSmooth`: that weight against the shapes). The maps then stay, and a map of
-// the result onto that common plane (a pyramid as well, all grids at once) is solved for `flatSurfaceSteps` steps:
-// the result's points are held `step` apart on the sheet itself. `flatRate`, `flatSurfaceRate`: an unknown's step
-// at most, in node spacings of its grid, for the surfaces' maps and the result's. A result's point is read from
-// the surface whose it is, in a band from both where the two meet.
+// to node (`flatSmooth`: that weight against the shapes). The maps then stay, and where on
+// the result every point of that common plane's grid with a point of the stitched surface lies is solved (a pyramid as
+// well, all grids at once) for `flatSurfaceSteps` steps: its triangles get on the result the shape they have on the
+// sheet itself, in steps. The result is read through that map backwards, and its size comes out of it. `flatRate`,
+// `flatSurfaceRate`: an unknown's step at most, in node spacings of its grid, for the surfaces' maps and the result's
+// (its nodes: the plane's points). A result's point is read from the surface whose it is, in a band from both where
+// the two meet.
 // `device` >= 0: seams and flattening run on that CUDA device, where the surfaces are put once.
 struct WindingStitchOptions {
     std::int64_t stride = 4, pad = 128;

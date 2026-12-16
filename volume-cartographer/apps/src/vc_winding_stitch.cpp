@@ -5,9 +5,9 @@
 // grids: each has slid along the sheet on its own. Every pair's seam is solved on its own (geometry/WindingSlab.hpp,
 // stitchWindingSurfaces): the smooth shift between the two grids over the shared part, and how much of each the
 // stitched surface takes there, going over fast where the two agree and over a long way where they are apart. The
-// flat surface is then a map from its points to each section's own grid, solved in scale space (from the sections'
-// chained affine maps, neighbours tied in the seams' bands; first against the sections' own grids, at the last against
-// the lengths on the sheet itself), and read through the maps: the stitched surface is never stored.
+// sections are then put on one plane by maps to each section's own grid, solved in scale space (from the sections'
+// chained affine maps, neighbours tied in the seams' bands), and where on the flat surface every point of that plane
+// lies is solved against the shapes on the sheet itself; the flat surface is read through both.
 //
 // Keys:
 //   sections   the sections' folders (vc_winding_unwrap's sections/<k>/: surface/, section.json), any order; they must
