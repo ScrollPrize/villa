@@ -37,10 +37,8 @@ def _sorted(xyz, normals, offsets, device):
     points = torch.cat(planes)
     dst = torch.cat(indices)
     del planes, indices
-    if len(points) == 0:
-        raise ValueError("No defined surface points")
     # Three 21-bit nonnegative cell indices fit in a signed 64-bit key.
-    if points.max() >= STEP * (1 << 21):
+    if len(points) and points.max() >= STEP * (1 << 21):
         raise ValueError("Point outside the supported coordinate range")
     cells = (points / STEP).int()
     keys = (cells[:, 0].long() << 42) | (cells[:, 1].long() << 21) | cells[:, 2]
@@ -160,6 +158,8 @@ class Windows:
 
 def stream(volume, origins, batch_size, device, cache_mib):
     """Prefetch one batch. Fence the host slot until its asynchronous copy completes."""
+    if not origins:
+        return
     reader = Windows(volume, cache_mib)
     size = min(len(origins), batch_size)
     slots = [

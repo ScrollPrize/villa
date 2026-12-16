@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from vesuvius.ink_detection.stos.stream import __main__ as cli
-from vesuvius.ink_detection.stos.stream.windows import Windows, plan
+from vesuvius.ink_detection.stos.stream.windows import Windows, plan, stream
 
 torch = pytest.importorskip("torch")
 
@@ -188,6 +188,13 @@ def test_distinct_windows_and_all_contributors(batch):
     valid = {(o, i) for i in ij for o in _brute_origins([a[i]])}
     got = {(o, i) for o, i in used if np.min(a[i, ::-1] - o) >= 0 and np.max(a[i, ::-1] - o) <= 124}
     assert got == valid
+
+
+def test_no_sampleable_points_yields_no_windows():
+    x = np.array([[5.0, 5, 5], [6, 5, 5], [7, 5, 5]])
+    p = plan(x, cli.normals(x[None], np.ones((1, 3), bool))[0], (2.0,), 4, torch.device("cpu"))
+    assert len(p.points) == 0 and p.origins == [] and p.blocks == ()
+    assert list(stream(_MockVolume(), p.origins, 4, torch.device("cpu"), 0)) == []
 
 
 def test_reject_other_models_and_cpu_without_mutating_model():
