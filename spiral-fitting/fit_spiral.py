@@ -1524,6 +1524,16 @@ class FitContext:
         path = os.path.abspath(os.path.expanduser(path))
         return {'exclude_fiber_uuids': read_fiber_uuid_list(path), 'exclude_source': path}
 
+    def _fiber_weights(self):
+        """FiberCCLoss's weight arguments from fiber_weights_path (none when
+        it is empty)."""
+        path = self.config.get('fiber_weights_path') or ''
+        if not path:
+            return {}
+        from fiber_solve_inputs import read_fiber_weights
+        path = os.path.abspath(os.path.expanduser(path))
+        return {'fiber_weights': read_fiber_weights(path), 'weights_source': path}
+
     def _measure_fiber_seam_offset(self):
         """c, the solve's seam against Spiral's theta = 0 under the step-0
         transform, and w_s at the kept fiber points (set_seam_offset); then
@@ -1539,7 +1549,7 @@ class FitContext:
         log = self.input_log if self.dist.is_main_process else (lambda line: None)
         log(line)
         self.fiber_cc_loss = FiberCCLoss.build(
-            self.fiber_solve, self.config, self.device, log=log)
+            self.fiber_solve, self.config, self.device, log=log, **self._fiber_weights())
 
     def _report_fiber_winding_consistency(self):
         """Log the windings the fiber labels claim in the z range beside the

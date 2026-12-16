@@ -703,6 +703,16 @@ run and how many vertices that removed. For a fit, put it in
 `pin_gap_table.py` pass `--exclude-fibers FILE`. A checkpoint records the
 dropped set; one fitted to another set resumes with a notice.
 
+`fiber_weights_path` names an `.npz` of per-fiber fiber-loss weights:
+`fiber_uuid` (uint8 `[N, 16]`, the stored bytes) and `weight` (`[N]`, finite,
+`>= 0`, no UUID repeated). Each sampled point's term is multiplied by its
+fiber's weight (1 when not listed) and the step's loss is the weighted mean;
+sampling, the components' references, the health metrics and the satisfaction
+pass stay unweighted. The startup log says how many listed fibers the loss
+kept and the mean weight. It is set like `fiber_exclude_uuids_path` (for a
+refit in `--overrides`) and is saved in the checkpoint's configuration, so
+stages loading that checkpoint keep it.
+
 ### Gap-table regularisation and re-fitting the gap table alone
 
 Options for the gap expander, all off by default:

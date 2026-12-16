@@ -37,6 +37,11 @@ The CCs are the solve's, or those left after cutting the crossings the
 solve violates by more than fiber_constraint_cut_turns
 (fiber_constraint_cut), which takes a mislabelled group out of the largest.
 
+With fiber_weights_path, each sampled point's term is weighted by its
+fiber's weight (1 when not listed) and the step's loss is the weighted mean;
+sampling, the references (median, T_CC), the metrics and the satisfaction
+pass stay unweighted.
+
 The gauge: per fiber, its sheet labels lie in [floor(w_min - c),
 floor(w_max - c)] (whole fiber). As a backstop after the cut, largest-CC
 fibers whose minimum lies more than fiber_outlier_margin_turns below the
@@ -73,6 +78,9 @@ METRIC_SAMPLES = 8192
 METRIC_SEED = 0x5F1BE2
 # Points transformed per chunk by the DT-target refresh.
 CHUNK = 65536
+# With fiber_weights_path, the floor of a step's summed point weights (the
+# unweighted mean's floor of 1 would shrink a step of fractional weights).
+WEIGHT_SUM_EPS = 1e-12
 
 
 def branch_target(w_cont, phi):
@@ -297,7 +305,7 @@ class FiberCCLoss:
     fibers the gauge did not drop.
     """
 
-    def __init__(self, solve, config, device, log=print):
+    def __init__(self, solve, config, device, log=print, fiber_weights=None, weights_source=''):
         self.device = device
         self.log = log
         gauge = largest_cc_gauge(solve, config)
@@ -348,9 +356,28 @@ class FiberCCLoss:
         self.offset = None
         self.has_offsets = False
         self.refill_vertical_offsets(config)
+        self.point_weight = None
+        self.weights = None
+        if fiber_weights is not None:
+            self._set_weights(solve, fiber_local, *fiber_weights, weights_source)
+
+    def _set_weights(self, solve, fiber_local, listed_uuid, listed_weight, source):
+        """Per-point loss weights from per-fiber ones (read_fiber_weights):
+        a kept fiber's listed weight, 1 for one not listed."""
+        from fiber_constraint_cut import _align
+        at = _align(listed_uuid, self.fiber_uuid)
+        fiber_weight = np.where(at >= 0, np.asarray(listed_weight, np.float64)[at], 1.0)
+        point_weight = fiber_weight[fiber_local]
+        self.point_weight = torch.as_tensor(point_weight, dtype=torch.float32, device=self.device)
+        in_solve = int((_align(solve.fiber_uuid, listed_uuid) >= 0).sum())
+        matched = int((at >= 0).sum())
+        self.weights = {'source': source, 'listed': int(len(listed_uuid)), 'matched': matched,
+                        'not_kept': in_solve - matched, 'not_in_run': len(listed_uuid) - in_solve,
+                        'mean_fiber': float(fiber_weight.mean()) if len(fiber_weight) else 1.0,
+                        'mean_point': float(point_weight.mean()) if len(point_weight) else 1.0}
 
     @classmethod
-    def build(cls, solve, config, device, log=print):
+    def build(cls, solve, config, device, log=print, **weights):
         """The loss for a solve whose c is measured, or None (logged) when no
         fiber point lies in the z window."""
         if solve is None:
@@ -358,7 +385,7 @@ class FiberCCLoss:
         if solve.c is None:
             log('fiber loss: off for this run: no fiber point in the z window')
             return None
-        loss = cls(solve, config, device, log=log)
+        loss = cls(solve, config, device, log=log, **weights)
         for line in loss.report():
             log(line)
         if loss.num_points == 0:
@@ -383,7 +410,14 @@ class FiberCCLoss:
             f'minimum at n_low: {gauge["at_n_low"]}, at n_low + 1: {gauge["at_n_low_plus_1"]}',
             f'fiber loss: {self.num_points:,} points of {int(self.cc_fiber_count.sum()):,} '
             f'fibers in {self.num_cc:,} components ({largest:,} fibers in the largest), '
-            f'{self.pairs.size:,} consecutive pairs']
+            f'{self.pairs.size:,} consecutive pairs',
+            *([] if self.weights is None else [
+                f'fiber loss: weights {self.weights["source"] or "(given)"}: '
+                f'{self.weights["listed"]:,} fibers listed, {self.weights["matched"]:,} of them kept '
+                f'({self.weights["not_kept"]:,} in the run but not kept, '
+                f'{self.weights["not_in_run"]:,} not in the run); mean weight '
+                f'{self.weights["mean_fiber"]:.4g} over kept fibers, '
+                f'{self.weights["mean_point"]:.4g} over their points'])]
 
     def refill_vertical_offsets(self, config):
         """Per-point outward offsets from each fiber's family and the current
@@ -503,7 +537,11 @@ class FiberCCLoss:
                          + (1.0 - pull) * _huber_abs(outer, delta))
             per_point = torch.where(self.vertical[index], one_sided, per_point)
         weight = valid.to(per_point.dtype)
-        loss = (per_point * weight).sum() / weight.sum().clamp(min=1)
+        if self.point_weight is None:
+            loss = (per_point * weight).sum() / weight.sum().clamp(min=1)
+        else:
+            weight = weight * self.point_weight[index]
+            loss = (per_point * weight).sum() / weight.sum().clamp(min=WEIGHT_SUM_EPS)
         if diagnostics_enabled():
             # The target radius: the point's own radius moved by the error
             # (the offset times its stretch is part of both).

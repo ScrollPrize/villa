@@ -354,6 +354,36 @@ def read_fiber_uuid_list(path):
                          dtype=np.uint8).reshape(-1, 16).copy()
 
 
+def read_fiber_weights(path):
+    """``(fiber_uuid, weight)`` of a per-fiber weights .npz (fiber_weights_path):
+    its ``fiber_uuid`` (uint8 [N, 16], the stored bytes) and ``weight`` ([N],
+    finite, >= 0) arrays, sorted by UUID byte order (uint8 [N, 16], float64
+    [N]). A malformed file, a repeated UUID or a NaN, infinite or negative
+    weight is refused (WindingSolveError)."""
+    with np.load(path, allow_pickle=False) as data:
+        if 'fiber_uuid' not in data or 'weight' not in data:
+            raise WindingSolveError(f'{path}: needs arrays fiber_uuid and weight')
+        fiber_uuid, weight = data['fiber_uuid'], data['weight']
+    if (fiber_uuid.dtype != np.uint8 or fiber_uuid.ndim != 2 or fiber_uuid.shape[1] != 16
+            or weight.shape != (len(fiber_uuid),) or weight.dtype.kind not in 'fiu'):
+        raise WindingSolveError(
+            f'{path}: fiber_uuid must be uint8 [N, 16] and weight numeric [N] '
+            f'(got {fiber_uuid.dtype} {fiber_uuid.shape}, {weight.dtype} {weight.shape})')
+    weight = weight.astype(np.float64)
+    bad = ~np.isfinite(weight) | (weight < 0)
+    if bad.any():
+        raise WindingSolveError(f'{path}: {int(bad.sum())} weights are not finite and >= 0 '
+                                f'(e.g. {weight[bad][0]!r})')
+    keys = np.ascontiguousarray(fiber_uuid).view('S16').reshape(-1)
+    order = np.argsort(keys, kind='stable')
+    repeated = keys[order][1:] == keys[order][:-1]
+    if repeated.any():
+        first = fiber_uuid[order][1:][repeated][0]
+        raise WindingSolveError(f'{path}: {int(repeated.sum())} repeated fiber UUIDs '
+                                f'(e.g. {first.tobytes().hex()})')
+    return np.ascontiguousarray(fiber_uuid[order]), weight[order]
+
+
 def _exclusion_identity(matched_uuids):
     """What identifies an exclusion in a checkpoint: the fibers of the run it
     dropped (their count and the SHA-256 of their sorted UUID bytes), not the
