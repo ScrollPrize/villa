@@ -17,6 +17,9 @@
 //   batch_fibers    query fibers per region batch (default 20000)
 //   cell_size       cell size of the output's spatial index (default: the input's)
 //   workers         default 32
+//   folds           {path, dilate, cell}: a fold-detection uint8 array (p = v / 255) on a grid of `cell` voxels
+//                   (default 32), max-dilated by `dilate` cells (default 0); each neighbour sample's weight times
+//                   1 - p of the largest value on the segment from the query sample to it (across a fold: less)
 //
 // Every signed fiber is a query; it leaves out its strict crossing partners
 // (perpendicular, both normals valid, |dot| > cos 30 deg, |winding distance| < 1,
@@ -28,7 +31,10 @@
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 #include "vc/fiber_tracer/FiberStripStore.hpp"
 #include <vc_object_store/objects/FiberConstraintGraph.hpp>
+#include <vc_object_store/objects/FiberGraphRegion.hpp>
 #include <vc_object_store/objects/FiberGraphSolveExtension.hpp>
+#include <vc_reader/array.hpp>
+#include <vc_reader/zarr.hpp>
 #include <vc_object_store/objects/FiberStripSamples.hpp>
 #include <vc_object_store/objects/ObjectCollection.hpp>
 #include <vc_object_store/objects/ObjectStore.hpp>
@@ -82,7 +88,35 @@ FiberNeighbourVariant parseVariant(const Json& v)
     return variant;
 }
 
-
+// The uint8 fold grid over [lo, hi) (xyz voxels) plus `margin` cells, nearest samples of the array's cells.
+std::pair<std::vector<uint8_t>, vo::FiberUint8Grid> readFoldGrid(const std::string& path, const std::array<double, 3>& lo,
+                                                                 const std::array<double, 3>& hi, const double cell, const int margin)
+{
+    auto opened = vcr::zarr::openArray(path, {});
+    if (opened.meta.shape.size() != 3 || opened.meta.dtype != "|u1") throw std::invalid_argument("folds must be a 3D uint8 array");
+    std::array<int64_t, 3> first{}, count{};  // zyx cells
+    for (int a = 0; a < 3; ++a) {
+        const int axis = 2 - a;  // zyx index a <-> xyz axis
+        first[a] = std::max<int64_t>(0, int64_t(std::floor(lo[axis] / cell)) - margin);
+        const int64_t end = std::min<int64_t>(int64_t(opened.meta.shape[a]), int64_t(std::ceil(hi[axis] / cell)) + margin);
+        count[a] = std::max<int64_t>(0, end - first[a]);
+    }
+    const size_t plane = size_t(count[1] * count[2]);
+    std::vector<uint8_t> values(size_t(count[0]) * plane, 0);
+    std::vector<double> zyx(3 * plane);
+    for (int64_t z = 0; z < count[0]; ++z) {
+        size_t k = 0;
+        for (int64_t y = 0; y < count[1]; ++y)
+            for (int64_t x = 0; x < count[2]; ++x, k += 3) {
+                zyx[k] = double(first[0] + z);
+                zyx[k + 1] = double(first[1] + y);
+                zyx[k + 2] = double(first[2] + x);
+            }
+        opened.array->sample_nearest(zyx.data(), plane, values.data() + size_t(z) * plane);
+    }
+    vo::FiberUint8Grid grid{{}, count, {double(first[2]) * cell, double(first[1]) * cell, double(first[0]) * cell}, cell};
+    return {std::move(values), grid};
+}
 
 Json run(const Json& cfg)
 {
@@ -123,7 +157,12 @@ Json run(const Json& cfg)
     size_t strict = 0;
     {
         const double cos30 = std::cos(M_PI / 6.);
-        for (const auto& c : vo::readCompactFiberConstraintGraph(store, txn, workers)) {
+        // Only constraints between two signed fibers matter: a filtered read of their graph.
+        std::vector<vo::FiberGraphUuid> signedFibers;
+        for (size_t o = 0; o < n; ++o)
+            if (sign[o]) signedFibers.push_back(fibers[o]);
+        std::sort(signedFibers.begin(), signedFibers.end());
+        for (const auto& c : vo::readCompactFiberConstraintGraph(store, txn, workers, {}, &signedFibers)) {
             if (c.parallel || !c.validA || !c.validB || !std::isfinite(c.windingDistance) || !(std::abs(c.windingDistance) < 1.)) continue;
             const double dot = c.normalA[0] * c.normalB[0] + c.normalA[1] * c.normalB[1] + c.normalA[2] * c.normalB[2];
             if (!(std::abs(dot) > cos30)) continue;
@@ -148,6 +187,29 @@ Json run(const Json& cfg)
         for (const auto key : keys)
             for (const auto o : reader.cells().at(key))
                 if (!placed[o] && sign[o]) { placed[o] = 1; queries.push_back(o); }
+    }
+
+    // folds: the fold grid around the query fibers' samples (plus the radius).
+    std::vector<uint8_t> foldValues;
+    std::optional<vo::FiberDilatedGrid> fold;
+    Json foldReport;
+    if (cfg.contains("folds")) {
+        const auto& f = cfg.at("folds");
+        const double cell = f.value("cell", 32.);
+        const int dilate = f.value("dilate", 0);
+        std::array<double, 3> lo{1e300, 1e300, 1e300}, hi{-1e300, -1e300, -1e300};
+        for (const auto o : queries)
+            if (const auto s = reader.samples(o))
+                for (const auto& x : s->samples)
+                    for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], x.point[a]); hi[a] = std::max(hi[a], x.point[a]); }
+        const auto foldStarted = Clock::now();
+        auto [values, grid] = readFoldGrid(f.at("path").get<std::string>(), lo, hi, cell, dilate + 1 + int(std::ceil(variant.radius / cell)));
+        foldValues = std::move(values);
+        grid.values = foldValues;
+        fold.emplace(grid, dilate, workers);
+        foldReport = Json{{"path", f.at("path")}, {"dilate_cells", dilate}, {"cell_voxels", cell},
+                          {"grid_zyx", grid.shape}, {"seconds", std::chrono::duration<double>(Clock::now() - foldStarted).count()}};
+        std::cout << Json{{"stage", "neighbour_folds"}, {"folds", foldReport}}.dump() << std::endl;
     }
 
     std::vector<vo::StripFiberSamples> inferred;
@@ -229,7 +291,7 @@ Json run(const Json& cfg)
                     if (std::binary_search(members.begin(), members.end(), e)) skip.insert(position(e));
                 const auto& own = field.fiber(self);
                 vc::fiber_tracer::FiberNeighbourCounts counts;
-                const auto estimates = field.infer(own, variants, int64_t(self), &skip, &counts);
+                const auto estimates = field.infer(own, variants, int64_t(self), &skip, &counts, fold ? &*fold : nullptr);
                 auto& result = out[size_t(qi)];
                 result.fiber = fibers[o];
                 result.spacing = batchSamples[size_t(qi)].spacing;
@@ -288,7 +350,7 @@ Json run(const Json& cfg)
         result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::StripFibers).name, rows.fibers);
         write.commit();
     }
-    return {{"run_uuid", runUuid}, {"sign_run", signRun}, {"extraction_run", stripRun}, {"fibers", n},
+    return {{"run_uuid", runUuid}, {"folds", foldReport}, {"sign_run", signRun}, {"extraction_run", stripRun}, {"fibers", n},
             {"signed_fibers", queries.size()}, {"fibers_with_inferred_normals", inferred.size()},
             {"query_samples", querySamples.load()}, {"inferred_samples", inferredSamples.load()},
             {"strict_crossings_left_out", strict}, {"frame_fallbacks", frameFallbacks.load()}, {"batches", batches},

@@ -1,4 +1,5 @@
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
+#include <vc_object_store/objects/FiberGraphRegion.hpp>
 
 #include "vc/core/util/SpatialBatches.hpp"
 
@@ -168,7 +169,8 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
                                                                const std::span<const FiberNeighbourVariant> variants,
                                                                const std::int64_t self,
                                                                const std::set<std::uint32_t>* excluded,
-                                                               FiberNeighbourCounts* counts) const
+                                                               FiberNeighbourCounts* counts,
+                                                               const vc::objects::FiberDilatedGrid* fold) const
 {
     const std::size_t V = variants.size(), Q = query.size();
     bool anyFiber = false;
@@ -256,10 +258,24 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
             est.effectiveFibers = fiber2 > 0. ? est.weight * est.weight / fiber2 : 0.;
             return est;
         };
+        // Fold factor per neighbour sample (1 without a fold grid).
+        std::vector<double> across;
+        if (fold) {
+            across.resize(near.size());
+            const std::array<double, 3> q{query[s].point[0], query[s].point[1], query[s].point[2]};
+            for (std::size_t k = 0; k < near.size(); ++k) {
+                const auto& x = sample_[near[k].index]->point;
+                across[k] = 1. - double(fold->segmentMax(q, {x[0], x[1], x[2]})) / 255.;
+            }
+        }
+        const auto applyFold = [&](std::vector<double>& weight) {
+            for (std::size_t k = 0; k < across.size(); ++k) weight[k] *= across[k];
+        };
         cv::Vec3d firstAxis{0, 0, 0};
         if (firstSigma > 0.) {
             w.assign(near.size(), 0.);
             for (std::size_t k = 0; k < near.size(); ++k) w[k] = std::exp(-0.5 * near[k].distance * near[k].distance / (firstSigma * firstSigma));
+            applyFold(w);
             firstAxis = estimate(w).axis;
         }
         for (std::size_t v = 0; v < V; ++v) {
@@ -305,6 +321,7 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
                     if (sum > 0.) for (std::size_t k = a; k < c; ++k) w[k] *= top / sum;
                     a = c;
                 }
+            applyFold(w);
             out[s * V + v] = estimate(w);
         }
     }

@@ -313,7 +313,9 @@ def _read_winding_inputs(config,input_source,selected,*,stage,modes=None):
     config=dict(config,classification_run_uuid=selected['classification'],normal_sign_run_uuid=selected['normal_sign'])
     timings={};phase=time.monotonic()
     prior_source=None
-    if selected['classification'] is None and selected['normal_sign'] is not None:
+    # The graph is the one the signs were solved on: the normal-sign run's input (a store over the extraction
+    # whose normals may differ, e.g. a normals-only pass), else the classification's extraction.
+    if selected['normal_sign'] is not None:
         rows=[row for row in _run_inputs(config['database'],selected['normal_sign']) if row['role']=='input_0']
         if len(rows)!=1:raise ValueError('Normal-sign run must pin its geometry input')
         prior_source=dict(store_uuid=_uuid(rows[0]['store_uuid']),generation=_uuid(rows[0]['generation_uuid']),

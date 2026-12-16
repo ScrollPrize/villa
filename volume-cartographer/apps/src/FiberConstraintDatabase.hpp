@@ -126,6 +126,16 @@ nlohmann::json writeFiberConstraintDatabase(
 void verifyFiberConstraintDatabaseMeasurements(const std::filesystem::path& path,
     const vc::fiber_tracer::FiberTraceConstraintReport& report,const std::vector<std::string>& sourceIds);
 
+// Normals-only pass over an existing extraction (`input`): the constraints whose two fibers are both loaded get
+// new normal_a/normal_b, swept along each whole fiber as the extraction does, from `strips` (normal_source
+// geometry/fused) or the sampler (lasagna/fiber); written to `output` as rows over `input` (same keys, crossings
+// and arcs), with the outward priors of the new normals at `priorOutput`, pinned to `output`.
+nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& input,const std::filesystem::path& output,
+    const std::filesystem::path& priorOutput,const std::vector<std::string>& sourceIds,
+    const std::vector<vc::fiber_tracer::FiberletCropTraceLine>& lines,const vc::lasagna::LasagnaNormalSampler& normals,
+    const std::vector<std::vector<cv::Vec3d>>* strips,int threads,double sampleSpacing,const nlohmann::json& provenance,
+    const vc::core::util::Umbilicus& umbilicus);
+
 nlohmann::json orientFiberConstraintDatabase(
     const std::filesystem::path& input, const std::filesystem::path& output,
     const std::vector<std::string>& sourceIds,

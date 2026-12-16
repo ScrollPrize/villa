@@ -45,8 +45,24 @@ struct FiberUint8Grid {
     std::array<double, 3> origin{};  // xyz voxels of cell (0, 0, 0)'s corner
     double cell = 1.;
 };
-// Per crossing the largest value along the segment between its two points (sampled every quarter cell), the grid
-// max-dilated by `dilate` cells first; 0 outside the grid or for a non-finite point.
+// The grid max-dilated by `dilate` cells (built once), queried for the largest value along segments.
+class FiberDilatedGrid {
+public:
+    FiberDilatedGrid(const FiberUint8Grid&, int dilate, size_t workers);
+    // The value of the cell holding `xyz`; 0 outside the grid or for a non-finite point.
+    [[nodiscard]] uint8_t at(const std::array<double, 3>& xyz) const;
+    // The largest value along the segment a-b, sampled every quarter cell.
+    [[nodiscard]] uint8_t segmentMax(const std::array<double, 3>& a, const std::array<double, 3>& b) const;
+    [[nodiscard]] double cell() const { return cell_; }
+
+private:
+    std::vector<uint8_t> values_;
+    std::array<int64_t, 3> shape_{};
+    std::array<double, 3> origin_{};
+    double cell_ = 1.;
+};
+
+// Per crossing the largest value along the segment between its two points (FiberDilatedGrid::segmentMax).
 std::vector<uint8_t> crossingGridMax(const FiberUint8Grid&, std::span<const std::array<double, 6>> points, int dilate,
                                      size_t workers);
 

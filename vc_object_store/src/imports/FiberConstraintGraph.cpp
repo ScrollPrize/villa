@@ -207,8 +207,8 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
     report("complete",result.size(),parts.size());return result;
 }
 std::vector<CompactFiberConstraint> readCompactFiberConstraintGraph(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
-    const std::function<void(const char*,size_t,size_t)>& progress){
-    return readCompactFiberConstraintGraphImpl(store,txn,workers,progress);
+    const std::function<void(const char*,size_t,size_t)>& progress,const std::vector<FiberGraphUuid>* fibers){
+    return readCompactFiberConstraintGraphImpl(store,txn,workers,progress,nullptr,nullptr,nullptr,fibers);
 }
 
 FiberGraphColumns readFiberGraphColumns(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,

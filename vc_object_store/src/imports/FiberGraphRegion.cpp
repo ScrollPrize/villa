@@ -127,50 +127,61 @@ std::vector<std::array<double, 6>> crossingStripPoints(const ObjectCollection& s
     return out;
 }
 
-std::vector<uint8_t> crossingGridMax(const FiberUint8Grid& grid, std::span<const std::array<double, 6>> points,
-                                     const int dilate, const size_t workers)
+FiberDilatedGrid::FiberDilatedGrid(const FiberUint8Grid& grid, const int dilate, const size_t workers)
+    : values_(grid.values.begin(), grid.values.end()), shape_(grid.shape), origin_(grid.origin), cell_(grid.cell)
 {
-    const auto [nz, ny, nx] = grid.shape;
+    const auto [nz, ny, nx] = shape_;
     if (nz < 0 || ny < 0 || nx < 0 || size_t(nz * ny * nx) != grid.values.size())
         throw std::invalid_argument("grid values do not match its shape");
-    if (!(grid.cell > 0.)) throw std::invalid_argument("grid cell must be positive");
+    if (!(cell_ > 0.)) throw std::invalid_argument("grid cell must be positive");
     if (dilate < 0) throw std::invalid_argument("dilate must be >= 0");
     // separable max filter of radius `dilate` along x, y, z
-    std::vector<uint8_t> values(grid.values.begin(), grid.values.end());
     const std::array<int64_t, 3> stride{ny * nx, nx, 1}, length{nz, ny, nx};
     for (int axis = 2; axis >= 0 && dilate > 0; --axis) {
-        const auto source = values;
-        parallelFor((source.size() + 65535) / 65536, workers, [&](size_t task) {
+        const auto source = values_;
+        parallelFor((source.size() + 65535) / 65536, std::max<size_t>(1, workers), [&](size_t task) {
             for (size_t i = task * 65536; i < std::min(source.size(), (task + 1) * 65536); ++i) {
                 const int64_t c = (int64_t(i) / stride[axis]) % length[axis];
                 uint8_t m = 0;
                 for (int64_t d = std::max<int64_t>(-dilate, -c); d <= std::min<int64_t>(dilate, length[axis] - 1 - c); ++d)
                     m = std::max(m, source[size_t(int64_t(i) + d * stride[axis])]);
-                values[i] = m;
+                values_[i] = m;
             }
         });
     }
-    const auto at = [&](const Vec3& x) -> uint8_t {
-        const int64_t t[3] = {int64_t(std::floor((x[2] - grid.origin[2]) / grid.cell)),
-                              int64_t(std::floor((x[1] - grid.origin[1]) / grid.cell)),
-                              int64_t(std::floor((x[0] - grid.origin[0]) / grid.cell))};
-        if (t[0] < 0 || t[0] >= nz || t[1] < 0 || t[1] >= ny || t[2] < 0 || t[2] >= nx) return 0;
-        return values[size_t((t[0] * ny + t[1]) * nx + t[2])];
-    };
+}
+
+uint8_t FiberDilatedGrid::at(const std::array<double, 3>& x) const
+{
+    if (!std::isfinite(x[0]) || !std::isfinite(x[1]) || !std::isfinite(x[2])) return 0;
+    const int64_t t[3] = {int64_t(std::floor((x[2] - origin_[2]) / cell_)), int64_t(std::floor((x[1] - origin_[1]) / cell_)),
+                          int64_t(std::floor((x[0] - origin_[0]) / cell_))};
+    if (t[0] < 0 || t[0] >= shape_[0] || t[1] < 0 || t[1] >= shape_[1] || t[2] < 0 || t[2] >= shape_[2]) return 0;
+    return values_[size_t((t[0] * shape_[1] + t[1]) * shape_[2] + t[2])];
+}
+
+uint8_t FiberDilatedGrid::segmentMax(const std::array<double, 3>& a, const std::array<double, 3>& b) const
+{
+    const double length = std::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
+    if (!std::isfinite(length)) return 0;
+    const int steps = std::max(1, int(std::ceil(length / (cell_ / 4))));
+    uint8_t m = 0;
+    for (int k = 0; k <= steps && m < 255; ++k) {
+        const double t = double(k) / steps;
+        m = std::max(m, at({a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])}));
+    }
+    return m;
+}
+
+std::vector<uint8_t> crossingGridMax(const FiberUint8Grid& grid, std::span<const std::array<double, 6>> points,
+                                     const int dilate, const size_t workers)
+{
+    const FiberDilatedGrid dilated(grid, dilate, workers);
     std::vector<uint8_t> out(points.size(), 0);
     parallelFor((points.size() + 65535) / 65536, workers, [&](size_t task) {
         for (size_t e = task * 65536; e < std::min(points.size(), (task + 1) * 65536); ++e) {
             const auto& p = points[e];
-            if (!std::all_of(p.begin(), p.end(), [](double v) { return std::isfinite(v); })) continue;
-            const double length = std::sqrt((p[3] - p[0]) * (p[3] - p[0]) + (p[4] - p[1]) * (p[4] - p[1]) +
-                                            (p[5] - p[2]) * (p[5] - p[2]));
-            const int steps = std::max(1, int(std::ceil(length / (grid.cell / 4))));
-            uint8_t m = 0;
-            for (int k = 0; k <= steps; ++k) {
-                const double t = double(k) / steps;
-                m = std::max(m, at({p[0] + t * (p[3] - p[0]), p[1] + t * (p[4] - p[1]), p[2] + t * (p[5] - p[2])}));
-            }
-            out[e] = m;
+            out[e] = dilated.segmentMax({p[0], p[1], p[2]}, {p[3], p[4], p[5]});
         }
     });
     return out;

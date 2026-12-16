@@ -42,7 +42,7 @@ struct FiberGraphColumns {
 // source indices/endpoint XYZ are not part of the compact persisted format.
 std::vector<CompactFiberConstraint> readCompactFiberConstraintGraph(
     const ObjectCollection&,const CollectionTxn&,size_t workers=32,
-    const std::function<void(const char*,size_t,size_t)>& progress={});
+    const std::function<void(const char*,size_t,size_t)>& progress={},const std::vector<FiberGraphUuid>* fibers=nullptr);
 // One coherent numeric snapshot, including the extraction-selected fibers and
 // their lengths in the measurement frame. UUID joins and all corpus loops are
 // native; endpoints are dense indices, never repeated UUID text columns.

@@ -25,6 +25,8 @@
 // tangent), signed by their weighted majority. The query fiber need not be one
 // of the field's fibers: a manually annotated fiber is given its normal and
 // facing from the automatic fibers around it this way.
+namespace vc::objects { class FiberDilatedGrid; }
+
 namespace vc::fiber_tracer
 {
 
@@ -97,11 +99,14 @@ public:
     // samples are consecutive along its fiber, ascending in arc. `self` is the
     // field fiber the query is (never its own source), -1 for a foreign fiber;
     // `excluded` names further field fibers to leave out.
+    // `fold` (optional): each neighbour sample's weight times 1 - p / 255, p the largest fold value on the segment
+    // from the query sample to it (a fold-detection grid), so neighbours across a fold count less.
     [[nodiscard]] std::vector<FiberNeighbourEstimate> infer(std::span<const FiberStripSample> query,
                                                             std::span<const FiberNeighbourVariant> variants,
                                                             std::int64_t self = -1,
                                                             const std::set<std::uint32_t>* excluded = nullptr,
-                                                            FiberNeighbourCounts* counts = nullptr) const;
+                                                            FiberNeighbourCounts* counts = nullptr,
+                                                            const vc::objects::FiberDilatedGrid* fold = nullptr) const;
 
     // The crossings of the query fiber by the field's fibers: every contact
     // (a local minimum of a field fiber's gap to the query, as in the fiber

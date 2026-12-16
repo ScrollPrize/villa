@@ -8,6 +8,7 @@
 #include <vc_object_store/geometry/ArrayBytes.hpp>
 #include "FiberConstraintDatabase.hpp"
 #include "FiberConstraintChunks.hpp"
+#include "FiberConstraintStripNormals.hpp"
 #include "FiberConstraintParallelism.hpp"
 #include "FiberNormalSamplingBenchmark.hpp"
 #include "FiberConstraintSources.hpp"
@@ -858,6 +859,29 @@ int runFiberConstraintExtraction(int argc, char** argv)
             std::cout<<"axial features complete fibers="<<lines.size()<<" seconds="<<seconds(started)<<std::endl;
             return 0;
         }
+    }
+    if(cfg.contains("renormal_database")) {
+        // Normals-only pass: the crossings of renormal_database (an extraction, or a store over one) keep their
+        // rows and arcs; their normals are swept again from this config's normal_source (strip normals for
+        // geometry/fused, with neighbour_normals and normal_anchors as in an extraction) for the loaded fibers.
+        // Out: `database` (the rewritten rows over renormal_database) and normal_prior_output.
+        if(repetitions!=1||cfg.contains("compare_database")||cfg.contains("orient_database"))
+            throw std::invalid_argument("renormal_database is one normals-only pass");
+        const auto axis=loadAxis();
+        const auto source=cfg.value("normal_source",std::string("lasagna"));
+        std::optional<ExtractionStripNormals> strips;
+        if(source=="geometry"||source=="fused"){
+            strips=solveExtractionStripNormals(cfg,ids,lines,normals,presence?&*presence:nullptr,size_t(threads));
+            result["strip_normals"]=strips->metadata;
+            std::cout<<"strip normals "<<strips->metadata.dump()<<std::endl;
+        }
+        result["renormal"]=renormalFiberConstraintDatabase(cfg.at("renormal_database").get<std::string>(),
+            cfg.at("database").get<std::string>(),cfg.at("normal_prior_output").get<std::string>(),ids,lines,normals,
+            strips?&strips->strips:nullptr,threads,cfg.value("normal_sample_spacing",spacing),result,axis);
+        result["wall_seconds"]=seconds(started);
+        vcr::zarr::atomicWrite(output,result.dump(2)+"\n");
+        std::cout<<"renormal complete "<<result["renormal"].dump()<<std::endl;
+        return 0;
     }
     if(cfg.contains("orient_database")) {
         if(repetitions!=1 || cfg.contains("compare_database"))

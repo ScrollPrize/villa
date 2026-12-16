@@ -1,4 +1,5 @@
 #include "FiberConstraintDatabase.hpp"
+#include "FiberConstraintStripNormals.hpp"
 #include <vc_object_store/objects/FiberStripSamples.hpp>
 #include "vc/fiber_tracer/FiberNormalOrientation.hpp"
 #include "vc/fiber_tracer/PolylineGeometry.hpp"
@@ -398,7 +399,7 @@ NormalSweepResult sampleFiberNormalSweep(
     const std::vector<std::vector<NormalEndpoint>>& endpoints,size_t events,
     const vc::lasagna::LasagnaNormalSampler& normals,int threads,double sampleSpacing,
     const vc::core::util::Umbilicus* priorUmbilicus,std::ofstream* curveOutput=nullptr,
-    const FiberNormalBatchOptions& batching={}) {
+    const FiberNormalBatchOptions& batching={},const StripNormals* strips=nullptr) {
     using namespace vc::fiber_tracer;
     if(threads<1 || !(sampleSpacing>0.) || !std::isfinite(sampleSpacing) ||
        sourceIds.size()!=lines.size() || endpoints.size()!=lines.size() ||
@@ -468,6 +469,22 @@ NormalSweepResult sampleFiberNormalSweep(
     std::vector<ReadScratch> readScratch(readWorkers);
     std::atomic<size_t> donePoints{0};
     std::atomic<double> lastReadLog{0.};std::mutex readLogMutex;
+    if(strips){
+        // Strip normals: each sample is its fiber's solved normal at its arc, no volume read.
+        if(strips->size()!=lines.size())throw std::invalid_argument("strip normals do not match the fibers");
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic,64) num_threads(threads)
+#endif
+        for(std::ptrdiff_t f=0;f<static_cast<std::ptrdiff_t>(lines.size());++f){
+            const auto geometry=makePolylineArcGeometry(lines[f].pointsBaseXYZ);
+            for(size_t j=offsets[f];j<offsets[f+1];++j){
+                const auto value=stripNormalAt(*strips,size_t(f),geometry,ordered[j].arc);
+                sampledNormals[j]=value.normal;sampledValid[j]=value.valid;
+                if(!value.valid&&ordered[j].slot!=regular)readReasons[0].emplace(j,value.reason);
+            }
+        }
+        donePoints=ordered.size();
+    } else
     vc::core::util::parallelSpatialBatches(plan.batches.size(),threads,[&](size_t job,size_t worker,int innerWorkers){
         auto& points=readScratch[worker].points;auto& sampled=readScratch[worker].sampled;
             const auto [begin,end,weight]=plan.batches[job];points.resize(end-begin);
@@ -766,4 +783,81 @@ nlohmann::json orientFiberConstraintDatabase(const std::filesystem::path& input,
     stats["updated_constraints"]=changed;stats["run_uuid"]=run;stats["path"]=result.path.string();
     stats["ingestion_seconds"]=result.ingestionSeconds;stats["persistence_seconds"]=result.persistenceSeconds;
     stats["total_seconds"]=std::chrono::duration<double>(Clock::now()-started).count();return stats;
+}
+
+nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& input,const std::filesystem::path& output,
+    const std::filesystem::path& priorOutput,const std::vector<std::string>& sourceIds,
+    const std::vector<vc::fiber_tracer::FiberletCropTraceLine>& lines,const vc::lasagna::LasagnaNormalSampler& normals,
+    const StripNormals* strips,int threads,double sampleSpacing,const Json& provenance,const vc::core::util::Umbilicus& umbilicus){
+    using namespace vc::fiber_tracer;
+    const auto started=Clock::now();
+    if(sampleSpacing<=0||!std::isfinite(sampleSpacing)||threads<1||lines.size()!=sourceIds.size())
+        throw std::invalid_argument("Invalid normal sampling configuration");
+    if(std::filesystem::exists(output)||std::filesystem::exists(priorOutput))throw std::runtime_error("Output already exists");
+    vo::OpenOptions options;options.readOnly=true;
+    auto store=vo::ObjectCollection::open(input,options);auto txn=store.read();const auto pin=snapshot(store,txn);
+    // The constraints of the loaded fibers only: both fibers loaded (a row with one outside keeps its normals).
+    std::vector<vo::FiberGraphUuid> loaded;loaded.reserve(sourceIds.size());
+    for(const auto& id:sourceIds)loaded.push_back(vo::fiberGraphUuid(id));
+    std::vector<size_t> order(loaded.size());std::iota(order.begin(),order.end(),size_t{0});
+    std::sort(order.begin(),order.end(),[&](size_t a,size_t b){return loaded[a]<loaded[b];});
+    std::vector<vo::FiberGraphUuid> sorted;for(auto i:order)sorted.push_back(loaded[i]);
+    if(std::adjacent_find(sorted.begin(),sorted.end())!=sorted.end())throw std::runtime_error("Duplicate source fiber");
+    const auto graphStarted=Clock::now();
+    const auto records=vo::readCompactFiberConstraintGraph(store,txn,size_t(threads),{},&sorted);
+    const size_t events=records.size();
+    const double graphSeconds=std::chrono::duration<double>(Clock::now()-graphStarted).count();
+    std::cout<<"read constraint graph of the loaded fibers events="<<events<<" seconds="<<graphSeconds<<std::endl;
+    std::vector<std::vector<NormalEndpoint>> endpoints(sourceIds.size());
+    for(size_t e=0;e<events;++e)for(int side=0;side<2;++side){
+        const auto& u=side?records[e].b:records[e].a;
+        const auto at=std::lower_bound(sorted.begin(),sorted.end(),u);
+        endpoints[order[size_t(at-sorted.begin())]].push_back({2*e+size_t(side),side?records[e].arcB:records[e].arcA});
+    }
+    auto sweep=sampleFiberNormalSweep(sourceIds,lines,endpoints,events,normals,threads,sampleSpacing,&umbilicus,nullptr,{},strips);
+    const auto& baked=sweep.data.endpoints;const auto& valid=sweep.data.valid;
+    // Rewrite exactly these rows: the stored row with its normals replaced (invalid: the zero direction).
+    const auto schemas=store.extensionTables(txn);
+    const auto spec=std::find_if(schemas.begin(),schemas.end(),[](const auto& t){return t.name==vo::kFiberConstraintTable;});
+    if(spec==schemas.end())throw std::runtime_error("Missing measurement definition");
+    std::unordered_map<std::string,size_t> names;for(size_t i=0;i<spec->columns.size();++i)names[spec->columns[i].name]=i;
+    auto importing=importOptions(input,fiberConstraintDatabaseOptions(provenance.at("config")));
+    vo::ExtensionTable measured;measured.name=spec->name;measured.extension=spec->extension;measured.formatVersion=spec->formatVersion;
+    measured.provisioning=spec->provisioning;measured.basedOn={pin};measured.columns=spec->columns;measured.primaryKey=spec->primaryKey;
+    measured.indexes=spec->indexes;measured.keySpace=spec->keySpace;
+    importing.extensions.push_back(measured);resultDefinitions(importing,pin);
+    vo::imports::ParallelImportOptions queueOptions;queueOptions.shards=importing.shards.size();queueOptions.batchRows=4096;
+    vo::imports::StreamFailure failure;
+    vo::imports::ShardQueues<vo::ExtensionRow> queues(queueOptions.shards,queueOptions.queueBytes/queueOptions.shards,failure);
+    std::atomic<size_t> rows{0},validEndpoints{0};
+    auto scan=vo::prepareFiberConstraintMeasurementScan(store,txn,records,threads,[&](vo::FiberMeasurementBatch&& batch){
+        vo::imports::ShardEmitter<vo::ExtensionRow> emitter(queues,failure,queueOptions);
+        for(auto& [e,row]:batch){
+            for(int side=0;side<2;++side){
+                const auto& n=baked[2*e+side];const bool ok=valid[2*e+side];validEndpoints+=ok;
+                std::get<std::vector<uint8_t>>(row[names.at(side?"normal_b":"normal_a")])=
+                    vo::encodeFiberDirection(ok?std::array<double,3>{n[0],n[1],n[2]}:std::array<double,3>{0.,0.,0.});
+            }
+            emitter.emit(std::move(row),row.size()*sizeof(vo::ExtensionValue),vo::fiberGraphUuid(records[e].uuid));++rows;
+        }
+        emitter.finish();
+    });
+    const auto run=vo::util::newUuid();
+    std::filesystem::create_directories(output.parent_path());
+    auto producer=std::async(std::launch::async,[&]{try{scan();queues.close();}catch(...){failure.fail(std::current_exception());throw;}});
+    vo::InitialImportResult result;
+    try{result=vo::importInitialCollection(output,importing,[&](size_t shard,auto& writer){
+        if(shard==0)appendRun(writer,run,"normal_renormal",pin,{{"sample_spacing_base",sampleSpacing},{"strip_normals",strips!=nullptr}});
+        std::vector<vo::ExtensionRow> batch;
+        while(queues.pop(shard,batch,[&]{writer.checkCancelled();}))writer.appendExtensionRows(vo::kFiberConstraintTable,batch);
+    });producer.get();}catch(...){failure.fail(std::current_exception());if(producer.valid())producer.wait();throw;}
+    // Priors of the new normals, pinned to the new store (the graph source of the stages that read it).
+    auto written=vo::ObjectCollection::open(result.path,options);auto writtenTxn=written.read();const auto own=snapshot(written,writtenTxn);
+    writeFiberConstraintOutwardPriors(priorOutput,sourceIds,sweep.data,
+        {{"store_uuid",own.storeUuid},{"generation",own.generation},{"commit_sequence",own.commitSequence}},provenance);
+    auto stats=sweep.data.statistics;
+    stats["rewritten_constraints"]=rows.load();stats["valid_endpoints_percent"]=rows?100.*double(validEndpoints)/double(2*rows):0.;
+    stats["run_uuid"]=run;stats["path"]=result.path.string();stats["graph_read_seconds"]=graphSeconds;
+    stats["total_seconds"]=std::chrono::duration<double>(Clock::now()-started).count();
+    return stats;
 }
