@@ -13,10 +13,7 @@ upsampling of the map to every source vertex (flatten_coarse.upsample_map), same
   * --levels F1,F2,..: coarse-to-fine; each level is solved on every F-th row/col with the previous level's map
     (bilinearly upsampled) as initial map; --steps-scale per level scales the stage step counts.
   * --init grid (lasagna's: grid index x measured mean edge, one scale for rows and columns) | aniso (separate
-    median row and column steps) | arclen (least-squares arc-length coordinates along rows and columns,
-    export_arclength.lsq_reparam): initial map of the first level.
-  * --fitted-resample CKPT: task B (fitted_resample.py), output pixels inside source cells with an edge longer
-    than --stretch-vox take their xyz from the fitted spiral map.
+    median row and column steps): initial map of the first level.
 
   CUDA_VISIBLE_DEVICES=6 $PY flatten_fast.py CONCAT OUT_FLAT [--levels 2] [--config CFG] [--init grid]
 """
@@ -72,39 +69,13 @@ def edge_medians(xyz, valid):
     return float(sub(er).median()), float(sub(ec).median())
 
 
-def init_map(kind, xyz, valid, out_step, lam=1.0):
-    """(H, W, 2) initial UV (output pixels, y = row direction) for --init aniso|arclen."""
+def init_map(xyz, valid, out_step):
+    """(H, W, 2) initial UV (output pixels, y = row direction) for --init aniso: separate row and column steps."""
     H, W = valid.shape
     sh, sw = edge_medians(xyz, valid)
-    if kind == 'aniso':
-        yy = torch.arange(H, dtype=torch.float64)[:, None].expand(H, W) * sh
-        xx = torch.arange(W, dtype=torch.float64)[None, :].expand(H, W) * sw
-        return torch.stack([yy, xx], -1).float() / out_step, {'row_step': sh, 'col_step': sw}
-    saved = list(sys.path)
-    from export_arclength import lsq_reparam
-    sys.path[:] = saved          # export_arclength puts code-d first; lasagna must keep its own modules
-    er = (xyz[1:] - xyz[:-1]).norm(dim=-1).double()
-    ok = valid[1:] & valid[:-1]
-    Lr = torch.where(ok, er, torch.full_like(er, sh)).numpy()
-    ec = (xyz[:, 1:] - xyz[:, :-1]).norm(dim=-1).double()
-    ok = valid[:, 1:] & valid[:, :-1]
-    Lc = torch.where(ok, ec, torch.full_like(ec, sw)).numpy()
-    V = lsq_reparam(Lr, H // 2, lam)                 # (H, W): row coordinate along each column
-    if kind == 'arclen_rows':
-        # columns: one global step (no accumulation along the 10^5-column strip, so no shear, no flips)
-        U = np.broadcast_to(np.arange(W, dtype=np.float64)[None] * sw, (H, W)).copy()
-    else:
-        U = lsq_reparam(np.ascontiguousarray(Lc.T), W // 2, lam).T     # (H, W): along each row
-    for A, ax, med in ((V, 0, sh), (U, 1, sw)):
-        # steps floored at a quarter of the median edge: near-zero source edges (collapsed rows) would
-        # otherwise give near-degenerate initial cells that dominate the symmetric Dirichlet mean
-        D = np.maximum(np.diff(A, axis=ax), 0.25 * med)
-        if ax == 0:
-            A[1:] = A[0:1] + np.cumsum(D, 0)
-        else:
-            A[:, 1:] = A[:, 0:1] + np.cumsum(D, 1)
-    uv = torch.from_numpy(np.stack([V, U], -1)).float() / out_step
-    return uv, {'row_step': sh, 'col_step': sw, 'lam': lam}
+    yy = torch.arange(H, dtype=torch.float64)[:, None].expand(H, W) * sh
+    xx = torch.arange(W, dtype=torch.float64)[None, :].expand(H, W) * sw
+    return torch.stack([yy, xx], -1).float() / out_step, {'row_step': sh, 'col_step': sw}
 
 
 def solve_level(dec_path, cfg_path, device, init_uv=None, steps_scale=1.0, out_cfg=None):
@@ -189,17 +160,12 @@ def main():
     ap.add_argument('--steps-scale', default='1', help='comma list (one per level) scaling the stage steps')
     ap.add_argument('--config', default=os.path.join(LASAGNA, 'configs', 'flatten_fast_nofilter_nosnap.json'))
     ap.add_argument('--configs', default=None, help='comma list of per-level configs (overrides --config)')
-    ap.add_argument('--init', choices=('grid', 'aniso', 'arclen', 'arclen_rows'), default='grid')
-    ap.add_argument('--init-lam', type=float, default=1.0)
+    ap.add_argument('--init', choices=('grid', 'aniso'), default='grid')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--work', default=None, help='scratch dir for decimated copies (default OUT.work)')
-    ap.add_argument('--fitted-resample', default=None, metavar='CKPT')
-    ap.add_argument('--windings', type=int, nargs=2, default=None)
     ap.add_argument('--stretch-vox', type=float, default=40.0,
-                    help='cells with an edge longer than this (scan voxels; nominal step 20) are resampled')
-    ap.add_argument('--row-param', choices=('sz', 'arclen'), default='arclen',
-                    help='inside long row intervals: sz = fitted point at the linearly interpolated height '
-                         'coordinate; arclen = at the same fraction of the fitted curve\'s arc length')
+                    help='--metric reports cells next to a source row interval longer than this (scan voxels; '
+                         'nominal step 20) as a separate group')
     ap.add_argument('--no-write', action='store_true')
     ap.add_argument('--metric', action='store_true', help='run flat_metric on the result')
     ap.add_argument('--reuse-map', default=None, help='skip the solve: map.pt of an earlier run')
@@ -216,7 +182,7 @@ def main():
     work = a.work or a.out + '.work'
     os.makedirs(work, exist_ok=True)
     rec = {'concat': os.path.abspath(a.concat), 'levels': levels, 'steps_scale': scales, 'configs': cfgs,
-           'init': a.init, 'init_lam': a.init_lam, 'level_info': []}
+           'init': a.init, 'level_info': []}
     with timed('load_concat'):
         xyz, valid, meta = load_tifxyz(a.concat, device='cpu')
     H, W = valid.shape
@@ -242,8 +208,7 @@ def main():
                     r = f_prev // f
                     init, _ = fc.upsample_map(uv_prev, valid_prev, r, hf, wf)
                 elif a.init != 'grid':
-                    init, iinfo = init_map(a.init, xyz[::f, ::f].contiguous(), valid[::f, ::f].contiguous(),
-                                           out_step, a.init_lam)
+                    init, iinfo = init_map(xyz[::f, ::f].contiguous(), valid[::f, ::f].contiguous(), out_step)
                     rec['init_info'] = iinfo
             with timed(f'solve_f{f}'):
                 uv_prev, valid_prev, info = solve_level(dec, cfg, a.device, init, sc,
@@ -266,21 +231,7 @@ def main():
         min_shape = lmodel.Model3D._flatten_output_shape_for_source(H, W, source_step=ms, output_step=out_step)
     with timed('rasterize'):
         r = rv.rasterize(uv, xyz, cell, min_shape, margin=0.0, device=a.device, want_src=True)
-    import fitted_resample as fr
-    long_row = fr.long_rows(xyz, a.stretch_vox, device=a.device)
     rec['output_pixels'] = int(r['mask'].sum())
-    if a.fitted_resample:
-        from spiral_surface import ConcatSurface
-        with timed('fitted_resample'):
-            if a.windings is None:      # concat named wLLL-HHH (render_ink)
-                lo_w, hi_w = os.path.basename(os.path.abspath(a.concat)).lstrip('w').split('-')
-                a.windings = [int(lo_w), int(hi_w)]
-            S = ConcatSurface(a.fitted_resample, a.windings, (H, W), device=a.device)
-            stretched = fr.stretched_cells(xyz, cell, a.stretch_vox, device=a.device)
-            rec['fitted_resample'] = fr.resample(r['xyz'], r['src'], r['mask'], xyz, stretched, S, apply=True,
-                                                 device=a.device, row_param=a.row_param, long_row=long_row)
-            rec['fitted_resample'].update(checkpoint=a.fitted_resample, stretch_vox=a.stretch_vox)
-            log(f'fitted resample: {rec["fitted_resample"]}')
     rec['times_s'] = TIMES
     rec['output_step'] = out_step
     if not a.no_write:
@@ -298,7 +249,7 @@ def main():
             src = r['src'][sl]
             rr_ = np.clip(np.floor(src[ys, xs, 0]).astype(np.int64), 0, H - 2)
             cc_ = np.clip(np.floor(src[ys, xs, 1]).astype(np.int64), 0, W - 2)
-            lr = long_row.numpy()
+            lr = flat_metric.long_rows(xyz, a.stretch_vox, device=a.device).numpy()
             tp = np.zeros(sub.shape[:2], bool)
             tp[ys, xs] = lr[rr_, cc_] | lr[rr_, cc_ + 1]
             tc = tp[:-1, :-1] | tp[1:, :-1] | tp[:-1, 1:] | tp[1:, 1:]

@@ -35,6 +35,18 @@ LOGR = (-4.0, 4.0, 8000)          # log ratio histogram range / bins
 SHR = (0.0, 90.0, 9000)
 
 
+
+@torch.no_grad()
+def long_rows(concat_xyz, thr_vox, device='cuda', cols=16384):
+    """bool (H-1, W): row intervals (vertical edges) longer than thr_vox."""
+    H, W = concat_xyz.shape[:2]
+    out = torch.zeros(H - 1, W, dtype=torch.bool)
+    for c0 in range(0, W, cols):
+        P = concat_xyz[:, c0:c0 + cols].to(device)
+        v = (P[..., 0] != -1)
+        out[:, c0:c0 + cols] = (((P[1:] - P[:-1]).norm(dim=-1) > thr_vox) & v[1:] & v[:-1]).cpu()
+    return out
+
 def load_tifxyz_np(path):
     a = [tifffile.imread(os.path.join(path, c + '.tif'), maxworkers=8) for c in 'xyz']
     return a
