@@ -42,7 +42,8 @@ def test_configured_optimizer_and_model_settings_are_used(tmp_path):
     optimizer = trainer._get_optimizer(torch.nn.Linear(2, 2))
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
     assert optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.01)
-    assert list(mgr.model_config["patch_embed_size"]) == [16, 16, 16]
+    # Primus only supports an 8-voxel patch embedding
+    assert list(mgr.model_config["patch_embed_size"]) == [8, 8, 8]
     assert mgr.model_config["patch_drop_rate"] == pytest.approx(0.6)
     assert mgr.model_config["drop_path_rate"] == pytest.approx(0.1)
 

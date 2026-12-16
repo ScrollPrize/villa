@@ -55,7 +55,7 @@ class TrainEVAMAE(BaseTrainer):
             trc = getattr(mgr, 'tr_configs', None) or {}
             model_cfg = getattr(mgr, 'model_config', None) or {}
             self.mask_ratio = getattr(mgr, 'mask_ratio', model_cfg.get('patch_drop_rate', self.mask_ratio))
-            self.vit_patch_size = getattr(mgr, 'vit_patch_size', model_cfg.get('patch_embed_size', self.vit_patch_size))
+            self.vit_patch_size = getattr(mgr, 'vit_patch_size', self.vit_patch_size)
             self.drop_path_rate = model_cfg.get('drop_path_rate', self.drop_path_rate)
             self.attention_drop_rate = model_cfg.get('attn_drop_rate', self.attention_drop_rate)
             if 'initial_lr' in trc:
@@ -91,7 +91,8 @@ class TrainEVAMAE(BaseTrainer):
         
         self.training_stage = None
         self.current_epoch = 0
-        self._is_mae_training = True  # Flag to keep model in training mode during validation
+        self._is_mae_training = True
+        self._validate_in_train_mode = True
         
     def _build_loss(self):
         """Build MAE loss function."""

@@ -20,7 +20,7 @@ class _Trainer(BaseTrainer):
     """Runs the real BaseTrainer.train() loop for one step and records the
     mode of the model handed to the first validation step."""
 
-    def __init__(self, mae: bool, ckpt_dir):
+    def __init__(self, flags, ckpt_dir):
         mgr = SimpleNamespace(
             gpu_ids=None,
             use_ddp=False,
@@ -37,8 +37,8 @@ class _Trainer(BaseTrainer):
             wandb_project=None,
         )
         super().__init__(mgr=mgr, verbose=False)
-        if mae:
-            self._is_mae_training = True
+        for name in flags:
+            setattr(self, name, True)
         self.ckpt_dir = str(ckpt_dir)
         self.val_model_training = None
 
@@ -78,11 +78,16 @@ class _Trainer(BaseTrainer):
         raise _StopAfterValidationStep()
 
 
-@pytest.mark.parametrize("mae, expected_training", [(True, True), (False, False)])
-def test_mae_trainers_validate_in_train_mode(tmp_path, mae, expected_training):
-    # MAE trainers (primus_mae, unet_mae) set _is_mae_training so that validation
-    # masks the input like training does; other trainers validate in eval mode.
-    trainer = _Trainer(mae=mae, ckpt_dir=tmp_path)
+@pytest.mark.parametrize(
+    "flags, expected_training",
+    [
+        ((), False),
+        (("_is_mae_training",), False),  # unet_mae masks outside the model
+        (("_is_mae_training", "_validate_in_train_mode"), True),  # primus_mae
+    ],
+)
+def test_validation_mode(tmp_path, flags, expected_training):
+    trainer = _Trainer(flags, ckpt_dir=tmp_path)
     with pytest.raises(_StopAfterValidationStep):
         trainer.train()
     assert trainer.val_model_training is expected_training

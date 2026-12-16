@@ -2310,9 +2310,8 @@ class BaseTrainer:
 
                     val_pbar = tqdm(range(num_val_iters), desc=f'Validation {epoch + 1}')
                     validation_model = self._get_validation_model(model)
-                    if hasattr(self, '_is_mae_training'):
-                        # MAE validation masks the input the same way as training; Primus
-                        # only drops patches (and returns its mask) in train mode.
+                    if getattr(self, '_validate_in_train_mode', False):
+                        # Primus only drops patches (and returns its mask) in train mode.
                         validation_model.train()
                     else:
                         validation_model.eval()
