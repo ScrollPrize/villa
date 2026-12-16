@@ -261,6 +261,27 @@ are in the written grid, outermost winding first. `left_handed_coordinates` does
 direction of its cross-product normal, which renders correct with
 `flip-normals = not left_handed_coordinates`.
 
+Each per-winding mesh (`wNNN`, `wNNN_spliced`) also gets two float32 channels
+beside x/y/z, unless `output_half_thickness` is off: `half_in.tif` and
+`half_out.tif`, the vertex's half thickness towards the umbilicus and away
+from it. For a vertex placed at spiral point (sz, theta) of winding w, they
+are the scroll-space distances from the vertex (its spliced position in the
+`_spliced` meshes) to the fitted mid-surfaces between this winding and
+windings w - 1 and w + 1, that is to the inverse transform of the spiral
+points with the same sz and theta at radius - / + dr/2 (`half_thickness.py`).
+They are in the voxels x/y/z are written in (full-resolution scan voxels),
+about half the local winding spacing, and correct where the spacing to the
+two neighbours differs; a sheet's 3D ink lies within `half_in` inward and
+`half_out` outward of its surface. Invalid vertices (-1 in x/y/z) and
+non-finite distances are -1. At the innermost and outermost exported
+windings the half-winding points are evaluated with the fitted transform's
+own extension past them. `render_ink.py`'s full-scroll concat
+(`concat/wLLL-HHH`) concatenates the channels like x/y/z (padding -1);
+`flatten_fast.py` carries them into the flat mesh, interpolating valid
+values with the rasteriser's xyz weights (-1 where none), and chunking or
+trimming tools that crop every grid-sized sibling `.tif` keep them in step.
+The combined interactive preview does not carry them.
+
 Optional `base_shape_zyx`: the fit volume's shape in its own voxels, a ZYX
 list of three positive integers (the catalog `metadata.json` shape of a
 full-resolution volume). Exports record it, and the fit derives the Lasagna

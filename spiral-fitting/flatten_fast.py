@@ -14,6 +14,8 @@ upsampling of the map to every source vertex (flatten_coarse.upsample_map), same
     (bilinearly upsampled) as initial map; --steps-scale per level scales the stage step counts.
   * --init grid (lasagna's: grid index x measured mean edge, one scale for rows and columns) | aniso (separate
     median row and column steps): initial map of the first level.
+  * the concat's half_in / half_out channels (half_thickness.py), when it has them, are carried to the output:
+    interpolated with the rasteriser's xyz weights over valid (!= -1) source values only, -1 where none.
 
   CUDA_VISIBLE_DEVICES=6 $PY flatten_fast.py CONCAT OUT_FLAT [--levels 2] [--config CFG] [--init grid]
 """
@@ -37,6 +39,7 @@ for p in (HERE, LASAGNA):
         sys.path.insert(0, p)
 
 import flatten_coarse as fc  # noqa: E402  (decimate_tifxyz, map_from_checkpoint, upsample_map, map_stats)
+import half_thickness  # noqa: E402
 import raster_invert as rv  # noqa: E402
 
 T0 = time.time()
@@ -133,7 +136,32 @@ def solve_level(dec_path, cfg_path, device, init_uv=None, steps_scale=1.0, out_c
     return uv, valid, info
 
 
-def write_tifxyz(path, xyz, mask, meta_extra):
+def load_channels(concat, shape):
+    """The concat's half-thickness channels as one (H, W, C) float32 tensor, NaN where invalid, and their names;
+    (None, []) without them."""
+    names = [n for n in half_thickness.CHANNELS if os.path.exists(os.path.join(concat, f'{n}.tif'))]
+    if not names:
+        return None, []
+    ch = np.empty(tuple(shape) + (len(names),), np.float32)
+    for i, n in enumerate(names):
+        a = tifffile.imread(os.path.join(concat, f'{n}.tif'), maxworkers=8)
+        if a.shape != tuple(shape):
+            raise SystemExit(f'{n}.tif {a.shape} does not match the concat grid {tuple(shape)}')
+        a[a == half_thickness.INVALID] = np.nan
+        ch[..., i] = a
+        del a
+    return torch.from_numpy(ch), names
+
+
+def write_channels(path, channels, names, mask):
+    """<name>.tif (BigTIFF float32) for each rasterised channel, -1 (half_thickness.INVALID) where invalid."""
+    for i, n in enumerate(names):
+        a = np.ascontiguousarray(channels[..., i])
+        a[~(mask & np.isfinite(a))] = half_thickness.INVALID
+        tifffile.imwrite(os.path.join(path, f'{n}.tif'), a, bigtiff=True)
+
+
+def write_tifxyz(path, xyz, mask, meta_extra, channels=None, names=()):
     rows = np.flatnonzero(mask.any(1))
     cols = np.flatnonzero(mask.any(0))
     r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
@@ -142,6 +170,8 @@ def write_tifxyz(path, xyz, mask, meta_extra):
     for i, a in enumerate('xyz'):
         tifffile.imwrite(os.path.join(path + '.tmp', f'{a}.tif'), np.ascontiguousarray(sub[..., i]), bigtiff=True)
     v = mask[r0:r1, c0:c1]
+    if channels is not None:
+        write_channels(path + '.tmp', channels[r0:r1, c0:c1], names, v)
     pts = sub[v]
     meta = {'uuid': str(uuidlib.uuid4()), 'name': os.path.basename(path), 'type': 'seg', 'format': 'tifxyz',
             'scale': [1.0 / meta_extra['output_step']] * 2,
@@ -187,6 +217,9 @@ def main():
         xyz, valid, meta = load_tifxyz(a.concat, device='cpu')
     H, W = valid.shape
     out_step = 20.0
+    with timed('load_channels'):
+        channels, channel_names = load_channels(a.concat, (H, W))
+    rec['channels'] = channel_names
 
     if a.reuse_map:
         m = torch.load(a.reuse_map)
@@ -230,13 +263,15 @@ def main():
         ms = float(lmodel.Model3D._measured_flatten_target_step(xyz, used, fallback=20.0, cell_valid=cell))
         min_shape = lmodel.Model3D._flatten_output_shape_for_source(H, W, source_step=ms, output_step=out_step)
     with timed('rasterize'):
-        r = rv.rasterize(uv, xyz, cell, min_shape, margin=0.0, device=a.device, want_src=True)
+        r = rv.rasterize(uv, xyz, cell, min_shape, margin=0.0, device=a.device, want_src=True, channels=channels)
+    del channels
     rec['output_pixels'] = int(r['mask'].sum())
     rec['times_s'] = TIMES
     rec['output_step'] = out_step
     if not a.no_write:
         with timed('write'):
-            rec['shape_before_after_trim'] = write_tifxyz(a.out, r['xyz'], r['mask'], rec)
+            rec['shape_before_after_trim'] = write_tifxyz(a.out, r['xyz'], r['mask'], rec,
+                                                          r['channels'], channel_names)
     if a.metric:
         import flat_metric
         with timed('metric'):

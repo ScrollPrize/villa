@@ -10,7 +10,8 @@ source triangle into the few output pixels its UV bounding box covers. Same cont
   * output lattice: lo = min of valid-cell corners (minus margin * span), shape max(min_shape, extent),
     lo shifted by half the difference, pixel (oy, ox) = UV point lo + (oy, ox);
   * clamped, renormalised barycentric weights give the output xyz and the fractional source coordinates
-    src_r = row + w10 + w11, src_c = col + w01 + w11.
+    src_r = row + w10 + w11, src_c = col + w01 + w11; optional per-vertex channels are interpolated with the
+    same weights over their finite corners only (renormalised; NaN where no corner with weight is finite).
 
 Differences (all confined to pixels on shared edges or inside overlapping triangles):
   * a pixel covered by several triangles takes the one whose cell centre is nearest in UV (lasagna: the
@@ -71,16 +72,19 @@ def valid_cells(uv, xyz, cell_valid, eps=1e-10):
 
 @torch.no_grad()
 def rasterize(uv, xyz, cell_valid, min_shape, *, margin=0.0, device='cuda', col_chunk=4096,
-              max_cand=30_000_000, want_src=True, log=None):
-    """uv (H,W,2) float32 CPU tensor (output pixels), xyz (H,W,3) float32 CPU, cell_valid (H-1,W-1) bool CPU.
+              max_cand=30_000_000, want_src=True, log=None, channels=None):
+    """uv (H,W,2) float32 CPU tensor (output pixels), xyz (H,W,3) float32 CPU, cell_valid (H-1,W-1) bool CPU,
+    channels (H,W,C) float32 CPU (NaN = invalid) or None.
 
     Returns dict(xyz (oh,ow,3) float32 numpy (-1 where empty), mask (oh,ow) bool, src (oh,ow,2) float32
-    (fractional source row/col, -1 where empty) if want_src, lo, shape)."""
+    (fractional source row/col, -1 where empty) if want_src, channels (oh,ow,C) float32 (NaN where empty or
+    invalid) if channels is given, lo, shape)."""
     dev = torch.device(device)
     H, W = uv.shape[:2]
     lo, oh, ow = output_lattice(uv, xyz, cell_valid, min_shape, margin, device=dev)
     out_xyz = np.full((oh, ow, 3), -1.0, np.float32)
     out_src = np.full((oh, ow, 2), -1.0, np.float32) if want_src else None
+    out_ch = np.full((oh, ow, channels.shape[-1]), np.nan, np.float32) if channels is not None else None
     out_d = np.full((oh, ow), np.inf, np.float64)     # winning centre distance^2 (for cross-chunk merge)
     out_id = np.full((oh, ow), np.iinfo(np.int64).max, np.int64)
     lo_t = torch.tensor(lo, dtype=torch.float64, device=dev)
@@ -170,6 +174,14 @@ def rasterize(uv, xyz, cell_valid, min_shape, *, margin=0.0, device='cuda', col_
         r, c = rr[ti], cc[ti]
         P = (wts[:, 0, None] * X[r, c] + wts[:, 1, None] * X[r + 1, c]
              + wts[:, 2, None] * X[r, c + 1] + wts[:, 3, None] * X[r + 1, c + 1])
+        if channels is not None:
+            Q = channels[:, c0:c1 + 1].to(dev, torch.float64)
+            corners = torch.stack((Q[r, c], Q[r + 1, c], Q[r, c + 1], Q[r + 1, c + 1]), 1)   # (n, 4, C)
+            cw = wts[:, :, None] * torch.isfinite(corners)
+            cs = cw.sum(1)
+            CH = torch.where(cs > 0, (cw * torch.nan_to_num(corners)).sum(1) / cs.clamp_min(1e-12),
+                             torch.full_like(cs, float('nan')))
+            del Q, corners, cw, cs
         sr = r.double() + wts[:, 1] + wts[:, 3]
         sc = (c + c0).double() + wts[:, 2] + wts[:, 3]
         # merge into the global arrays on the GPU, window by window (pixels shared with an earlier chunk
@@ -191,10 +203,15 @@ def rasterize(uv, xyz, cell_valid, min_shape, *, margin=0.0, device='cuda', col_
             ws[pt] = torch.stack([sr, sc], -1)[take].float()
             out_src[y0:y1, x0:x1] = ws.view(hh, ww, 2).cpu().numpy()
             del ws
+        if channels is not None:
+            wch = torch.from_numpy(out_ch[y0:y1, x0:x1]).to(dev).reshape(-1, out_ch.shape[-1])
+            wch[pt] = CH[take].float()
+            out_ch[y0:y1, x0:x1] = wch.view(hh, ww, -1).cpu().numpy()
+            del wch, CH
         del wd, wi, wx
         n_pix += int(take.sum())
         if log:
             log(f'raster cols {c0}-{c1}: {rr.numel()} cells -> window {hh}x{ww}, {int(take.sum())} px')
         del U, X, best_d, best_id, pix, ti, tr, b1, b2, P
     mask = np.isfinite(out_d)
-    return dict(xyz=out_xyz, mask=mask, src=out_src, lo=lo, shape=(oh, ow), cell_id=out_id)
+    return dict(xyz=out_xyz, mask=mask, src=out_src, lo=lo, shape=(oh, ow), cell_id=out_id, channels=out_ch)

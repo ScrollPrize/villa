@@ -54,6 +54,7 @@ Image.MAX_IMAGE_PIXELS = None
 
 from surface_orientation import METADATA_KEY as LAYOUT_METADATA_KEY
 from tifxyz import load_tifxyz, save_tifxyz
+import half_thickness
 
 
 def default_lasagna_dir(script_path=__file__):
@@ -120,6 +121,13 @@ def concat_meshes(mesh_paths):
     the -1 invalid sentinel so heights match. Meshes written outermost wrap first are
     concatenated outermost winding first, so the result keeps their layout. Returns
     the combined zyxs array in zyx order and their layout record."""
+    mesh_paths, layout = _concat_order(mesh_paths)
+    grids = [load_tifxyz(p).zyxs.cpu().numpy() for p in mesh_paths]
+    return _concat_padded(grids, -1.0), layout
+
+
+def _concat_order(mesh_paths):
+    """concat_meshes' left-to-right order of ``mesh_paths`` and their layout record."""
     layout = mesh_layout_metadata(mesh_paths[0])
     mixed = [p for p in mesh_paths if mesh_layout_metadata(p) != layout]
     if mixed:
@@ -127,14 +135,31 @@ def concat_meshes(mesh_paths):
             f'Cannot concatenate meshes written in different layouts: {mesh_paths[0]} vs {mixed[0]}')
     if layout is not None:
         mesh_paths = list(reversed(mesh_paths))
-    grids = [load_tifxyz(p).zyxs.cpu().numpy() for p in mesh_paths]
+    return mesh_paths, layout
+
+
+def _concat_padded(grids, fill):
+    """Grids side by side along axis 1, shorter ones padded at the end with ``fill``."""
     max_h = max(g.shape[0] for g in grids)
     padded = [
         g if g.shape[0] == max_h
-        else np.pad(g, ((0, max_h - g.shape[0]), (0, 0), (0, 0)), constant_values=-1.0)
+        else np.pad(g, ((0, max_h - g.shape[0]),) + ((0, 0),) * (g.ndim - 1), constant_values=fill)
         for g in grids
     ]
-    return np.concatenate(padded, axis=1).astype(np.float32), layout
+    return np.concatenate(padded, axis=1).astype(np.float32)
+
+
+def concat_channels(mesh_paths, names=half_thickness.CHANNELS, fill=half_thickness.INVALID):
+    """The ``names`` channels (``<name>.tif``) of the meshes, concatenated exactly as
+    concat_meshes concatenates their xyz (padding with ``fill``). A channel is left
+    out unless every mesh has it. Returns {name: (rows, cols) float32}."""
+    mesh_paths, _ = _concat_order(mesh_paths)
+    out = {}
+    for name in names:
+        files = [os.path.join(p, f'{name}.tif') for p in mesh_paths]
+        if all(os.path.exists(f) for f in files):
+            out[name] = _concat_padded([np.array(Image.open(f), dtype=np.float32) for f in files], fill)
+    return out
 
 
 def clean_concat_zyxs(zyxs, erode_cells, keep_largest):
@@ -214,8 +239,8 @@ def set_tifxyz_id(tifxyz_path, new_id):
 
 def build_full_concat(meshes_dir, meshes, concat_dir, step_size, voxel_size_um):
     """Concatenate *every* _spliced winding mesh (see concat_meshes for the order) into a
-    single full-scroll tifxyz written to concat/, named `wLLL-HHH`. Returns
-    (name, concat_path, width_px)."""
+    single full-scroll tifxyz written to concat/, named `wLLL-HHH`, with the meshes'
+    half-thickness channels (concat_channels). Returns (name, concat_path, width_px)."""
     ordered = sorted(meshes, key=lambda wc: wc[0])
     lo, hi = ordered[0][0], ordered[-1][0]
     name = f'w{lo:03d}-{hi:03d}'
@@ -229,6 +254,7 @@ def build_full_concat(meshes_dir, meshes, concat_dir, step_size, voxel_size_um):
         voxel_size_um=voxel_size_um,
         source=f'render_ink full-scroll concat {os.path.basename(meshes_dir.rstrip("/"))}',
         layout_metadata=layout,
+        channels=concat_channels(mesh_paths),
     )
     return name, os.path.join(concat_dir, name), int(concat_zyxs.shape[1])
 

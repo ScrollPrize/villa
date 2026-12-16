@@ -10,6 +10,7 @@ from fit_session import fit_level_scale
 from sample_spiral import get_spiral_yxs, get_theta_and_radii
 from surface_orientation import GridLayout, export_metadata
 from tifxyz import save_tifxyz, save_combined_tifxyz
+import half_thickness
 
 
 def patch_intersects_z_roi(patch, z_begin, z_end):
@@ -557,10 +558,13 @@ def _rasterize_triangles_into_mesh(
     scroll_zyxs,
     winding_offsets_t,
     num_thetas_t,
+    written=None,
 ):
     """Write the triangles' interpolated scroll points into the grid cells
     they cover. The work runs on the triangles' device; ``scroll_zyxs`` may
-    live elsewhere (the host), and only the cells written are copied to it."""
+    live elsewhere (the host), and only the cells written are copied to it.
+    ``written`` (optional flat bool tensor over the grid's cells) is set
+    where a cell was written."""
     device = tri_uvs.device
     T = tri_uvs.shape[0]
     if T == 0:
@@ -651,6 +655,8 @@ def _rasterize_triangles_into_mesh(
         cell_zyxs[cell_slots] = interp.reshape(-1, 3)[sel]
         scroll_zyxs.view(-1, 3)[target_cells.to(scroll_zyxs.device)] = \
             cell_zyxs.to(scroll_zyxs.device)
+        if written is not None:
+            written[target_cells.to(written.device)] = True
 
 
 @torch.inference_mode()
@@ -665,9 +671,11 @@ def _build_spliced_overlay(
     patch_evaluation,
     *,
     first_winding=0,
+    written=None,
 ):
     """Overwrite ``scroll_zyxs`` with patch geometry wherever a patch that
-    passes the splicing profile covers the grid.
+    passes the splicing profile covers the grid (``written``, an optional
+    flat bool tensor over its cells, is set where it did).
 
     ``scroll_zyxs`` is ``[z, theta, 3]`` over the windings
     ``first_winding .. first_winding + len(num_thetas_by_winding) - 1``
@@ -758,7 +766,7 @@ def _build_spliced_overlay(
             quad_repeat[:, None].expand(-1, 3), tri_indices]
         _rasterize_triangles_into_mesh(
             tri_uvs, tri_scrolls, quad_target_w[quad_repeat],
-            scroll_zyxs, winding_offsets_t, num_thetas_t)
+            scroll_zyxs, winding_offsets_t, num_thetas_t, written)
         unique_vertex_total += unique_ids_cpu.numel()
         batch_count += 1
     elapsed = time.perf_counter() - started
@@ -789,7 +797,8 @@ def save_mesh(
     progress=None,
 ):
     """Write one tifxyz per winding in the export layout (surface_orientation)
-    for ``z_direction_is_top_to_bottom``."""
+    for ``z_direction_is_top_to_bottom``. Unless ``output_half_thickness`` is
+    off, each also gets the half_in / half_out channels (half_thickness.py)."""
     min_winding_idx, max_winding_idx = winding_range
     if cfg['shell_outer_winding_idx'] is not None:
         max_winding_idx = min(max_winding_idx, cfg['shell_outer_winding_idx'])
@@ -808,6 +817,17 @@ def save_mesh(
     num_zs, num_thetas_total = spiral_zs.shape[0], spiral_yxs.shape[0]
     scroll_zyxs = torch.empty((num_zs, num_thetas_total, 3), dtype=torch.float32)
     flat_scroll_zyxs = scroll_zyxs.view(-1, 3)
+    # Half thicknesses (fit voxels) of the same grid, filled chunk by chunk.
+    with_half_thickness = bool(cfg.get('output_half_thickness', True))
+    half = (torch.empty((num_zs, num_thetas_total, 2), dtype=torch.float32)
+            if with_half_thickness else None)
+    flat_half = half.view(-1, 2) if half is not None else None
+
+    def spiral_points(flat_ids):
+        return torch.cat([
+            spiral_zs[flat_ids // num_thetas_total, None],
+            spiral_yxs[flat_ids % num_thetas_total]], dim=-1)
+
     chunk = 65536
     transform_chunk_total = (
         flat_scroll_zyxs.shape[0] + chunk - 1) // chunk
@@ -819,13 +839,14 @@ def save_mesh(
             range(0, flat_scroll_zyxs.shape[0], chunk), start=1):
         flat_ids = torch.arange(
             start, min(start + chunk, flat_scroll_zyxs.shape[0]), device=spiral_yxs.device)
-        spiral_chunk = torch.cat([
-            spiral_zs[flat_ids // num_thetas_total, None],
-            spiral_yxs[flat_ids % num_thetas_total]], dim=-1)
+        spiral_chunk = spiral_points(flat_ids)
         scroll_chunk = slice_to_spiral_transform.inv(spiral_chunk)
         out_of_roi = (scroll_chunk[:, 0] < z_begin) | (scroll_chunk[:, 0] >= z_end)
         scroll_chunk[out_of_roi] = -1.0
         flat_scroll_zyxs[start:start + scroll_chunk.shape[0]] = scroll_chunk.cpu()
+        if flat_half is not None:
+            flat_half[start:start + scroll_chunk.shape[0]] = half_thickness.half_thicknesses(
+                slice_to_spiral_transform, spiral_chunk, scroll_chunk, dr_per_winding).cpu()
         if progress is not None:
             progress.update(chunk_number)
 
@@ -844,11 +865,24 @@ def save_mesh(
     for uuid_suffix in ['', '_spliced']:
         if uuid_suffix == '_spliced':
             # The plain windings are written: splice into the same grid.
+            written = (torch.zeros(flat_scroll_zyxs.shape[0], dtype=torch.bool)
+                       if flat_half is not None else None)
             _build_spliced_overlay(
                 scroll_zyxs, num_thetas_by_winding, z0, grid_spacing,
                 slice_to_spiral_transform, dr_per_winding,
                 patch_atlas, patch_satisfaction_evaluation,
+                written=written,
             )
+            if written is not None:
+                # Spliced vertices moved: measure them from where they are now.
+                spliced_ids = torch.nonzero(written).squeeze(1)
+                for begin in range(0, spliced_ids.numel(), chunk):
+                    ids = spliced_ids[begin:begin + chunk]
+                    flat_half[ids] = half_thickness.half_thicknesses(
+                        slice_to_spiral_transform,
+                        spiral_points(ids.to(spiral_yxs.device)),
+                        flat_scroll_zyxs[ids].to(spiral_yxs.device),
+                        dr_per_winding).cpu()
         offset = 0
         for winding_idx, num_thetas in enumerate(tqdm(
                 num_thetas_by_winding,
@@ -859,6 +893,11 @@ def save_mesh(
                 invalid_mask = (winding_slice == -1.0).all(dim=-1).cpu().numpy()
                 winding_zyxs = winding_slice.cpu().numpy().astype(np.float32)
                 winding_zyxs[invalid_mask] = -1.0
+                channels = None
+                if half is not None:
+                    channels = half_thickness.written_channels(
+                        half[:, offset:offset + num_thetas],
+                        fit_level_scale(cfg), layout)
                 save_tifxyz(
                     layout.apply(winding_zyxs),
                     out_dir,
@@ -868,6 +907,7 @@ def save_mesh(
                     source=f'fit_spiral {name}{uuid_suffix}',
                     layout_metadata=layout_metadata,
                     coordinate_scale=fit_level_scale(cfg),
+                    channels=channels,
                 )
             offset += num_thetas
             output_done += 1

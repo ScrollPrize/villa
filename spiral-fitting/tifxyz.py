@@ -248,7 +248,7 @@ def _to_written_voxels(zyxs, step_size, voxel_size_um, coordinate_scale):
 
 
 def save_tifxyz(zyxs, path, uuid, step_size, voxel_size_um, source, *, layout_metadata=None,
-                coordinate_scale=1):
+                coordinate_scale=1, channels=None):
     """Write a NEW tifxyz surface to ``path/uuid``.
 
     ``uuid`` names the directory only; meta.json gets a fresh random
@@ -256,7 +256,9 @@ def save_tifxyz(zyxs, path, uuid, step_size, voxel_size_um, source, *, layout_me
     the export layout of the supplied grid. ``zyxs``, ``step_size`` and
     ``voxel_size_um`` are in fit voxels; the surface is written in the
     voxels of the volume ``coordinate_scale`` times finer (the fit volume's
-    own, for a fit at one of its pyramid levels).
+    own, for a fit at one of its pyramid levels). ``channels`` maps extra
+    channel names to grids of the surface's shape, written verbatim as
+    ``<name>.tif`` (float32) beside x/y/z.
     """
     zyxs, step_size, voxel_size_um = _to_written_voxels(
         zyxs, step_size, voxel_size_um, coordinate_scale)
@@ -265,6 +267,11 @@ def save_tifxyz(zyxs, path, uuid, step_size, voxel_size_um, source, *, layout_me
     Image.fromarray(np.asarray(zyxs[..., 2], dtype=np.float32)).save(f'{path}/x.tif')
     Image.fromarray(np.asarray(zyxs[..., 1], dtype=np.float32)).save(f'{path}/y.tif')
     Image.fromarray(np.asarray(zyxs[..., 0], dtype=np.float32)).save(f'{path}/z.tif')
+    for name, grid in (channels or {}).items():
+        grid = np.asarray(grid, dtype=np.float32)
+        if grid.shape != zyxs.shape[:2] or name in ('x', 'y', 'z', 'mask'):
+            raise ValueError(f'channel {name!r} {grid.shape} does not fit the {zyxs.shape[:2]} grid')
+        Image.fromarray(grid).save(f'{path}/{name}.tif')
     valid_vertex = np.any(zyxs != -1, axis=-1)
     valid_quad = valid_vertex[:-1, :-1] & valid_vertex[1:, :-1] & valid_vertex[:-1, 1:] & valid_vertex[1:, 1:]
     area_vx2 = int(valid_quad.sum()) * step_size ** 2

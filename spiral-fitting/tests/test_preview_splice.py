@@ -10,6 +10,7 @@ from unittest import mock
 
 import torch
 
+import half_thickness
 import spiral_helpers
 from sample_spiral import get_spiral_yxs
 from surface_orientation import GridLayout
@@ -161,7 +162,8 @@ def test_final_mesh_matches_whole_grid_reference(tmp_path):
     """save_mesh transforms the grid chunk by chunk into a host grid and
     splices in place after writing the plain windings; every written grid
     equals the whole-grid computation (the same 65536-point transform chunks,
-    ROI mask, spliced copy)."""
+    ROI mask, spliced copy), and so do its half-thickness channels (spliced
+    vertices measured from their spliced positions)."""
     # The overlapping patches write some cells twice; on one thread the last
     # write wins, in save_mesh and in the reference alike.
     threads = torch.get_num_threads()
@@ -187,9 +189,11 @@ def check_final_mesh_matches_whole_grid_reference(tmp_path):
     cfg = {"shell_outer_winding_idx": None, "output_step_size": STEP,
            "model_flow_bounds_z_margin": margin}
     written = {}
+    channels = {}
 
     def capture(zyxs, path, uuid, **kwargs):
         written[uuid] = zyxs.copy()
+        channels[uuid] = kwargs["channels"]
 
     with mock.patch.object(spiral_helpers, "save_tifxyz", side_effect=capture):
         spiral_helpers.save_mesh(
@@ -221,12 +225,24 @@ def check_final_mesh_matches_whole_grid_reference(tmp_path):
     for count in num_thetas:
         offsets.append(offsets[-1] + count)
     expected_windings = [w for w in range(2, 13) if num_thetas[w] >= 2]
+    def half_reference(grid):
+        return half_thickness.half_thicknesses(
+            transform, flat, grid.reshape(-1, 3), dr).reshape(spiral.shape[:2] + (2,))
+
+    half_plain, half_spliced = half_reference(plain), half_reference(spliced)
     layout = GridLayout.export(None)
     assert sorted(written) == sorted(
         [f"w{w:03d}" for w in expected_windings]
         + [f"w{w:03d}_spliced" for w in expected_windings])
     for winding in expected_windings:
         columns = slice(offsets[winding], offsets[winding + 1])
-        for suffix, reference in (("", plain), ("_spliced", spliced)):
+        for suffix, reference, half in (("", plain, half_plain),
+                                        ("_spliced", spliced, half_spliced)):
             assert torch.equal(torch.from_numpy(written[f"w{winding:03d}{suffix}"]),
                                layout.apply(reference[:, columns]))
+            for index, name in enumerate(half_thickness.CHANNELS):
+                assert torch.equal(
+                    torch.from_numpy(channels[f"w{winding:03d}{suffix}"][name]),
+                    layout.apply(half[:, columns, index]))
+    changed = (spliced != plain).any(dim=-1)
+    assert not torch.equal(half_plain[changed], half_spliced[changed])

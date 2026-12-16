@@ -592,6 +592,7 @@ class Config:
         self.output_first_winding = 10
         self.output_winding_margin = 4
         self.output_step_size = 20
+        self.output_half_thickness = True
         self.shell_outer_winding_idx = 130
         self.shell_outer_winding_margin = 10
         self.shell_num_theta_bins = 720
