@@ -608,3 +608,32 @@ def test_sheet_graph_sync_3side_monodromy_and_convex_solver():
     assert stats["intra_merge_pct"] == 0.0 and stats["intra_inv_count"] == 0
 
 
+def test_infer_volume_sheet_graph_phase_runs_end_to_end(tmp_path):
+    """sheet_graph_phase=True with default half-res Q/phase must finish Stage 3."""
+    vol_shape = (55, 57, 59)
+    half_shape = tuple((v + 1) // 2 for v in vol_shape)
+    zpath, ct, _fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(
+        tmp_path, vol_shape
+    )
+
+    out_sg = tmp_path / "out_sg"
+    model = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
+    summary = IV.run_volume_inference(
+        volume=str(zpath),
+        out_dir=out_sg,
+        model_override=model,
+        volume_scale=0,
+        side=32,
+        overlap=8,
+        chunk_size=16,
+        gpus=None,
+        batch_size=2,
+        emit_tifxyz=False,
+        sheet_graph_phase=True,
+        overwrite=True,
+    )
+    assert summary["q_phase_half_res"] is True
+    rp = np.asarray(open_zarr(str(out_sg / "fields.zarr/phase"))[:])
+    assert rp.shape == half_shape and rp.dtype == np.float32
+    # Stage 3 is the only writer of the phase zarr (created with fill 0.0).
+    assert np.isfinite(rp).all() and np.count_nonzero(rp) > 0
