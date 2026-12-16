@@ -19,6 +19,7 @@
 #include <QSaveFile>
 #include <QUuid>
 #include <vc_object_store/objects/ObjectStoreSession.hpp>
+#include <vc_reader/file_ownership.hpp>
 
 #include <cmath>
 #include <utility>
@@ -28,7 +29,8 @@ namespace {
 
 bool acceptRenderPublication(const QString& outputPath, const QString& attempt, const QString& surface)
 {
-    if (!QFileInfo(outputPath).isDir()) return false;
+    const auto lease = vcr::ownFile(outputPath.toStdString());
+    if (!lease || !QFileInfo(outputPath).isDir()) return false;
     QFile receipt(outputPath + QStringLiteral(".publication.json"));
     if (!receipt.open(QIODevice::ReadOnly)) return false;
     const QByteArray bytes = receipt.read(64 << 20);

@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -19,6 +21,8 @@ except ImportError as error:
 
 if not sys.platform.startswith(("darwin", "linux")):
     sys.exit(77)
+
+import resource
 
 RENDERER = str(Path(sys.argv.pop(1)).resolve())
 
@@ -63,11 +67,18 @@ class RenderPublicationTest(unittest.TestCase):
                     "--volume-uuid", "ct", "--num-slices", "3", "--group-idx", "0",
                     "--scale", "1", "--rotate", "90", "--flip", "1", "--zarr-output"]
 
-            def render(revision="v1"):
-                attempt = str(uuid.uuid4())
+            def launch_options(attempt, revision):
                 env = dict(os.environ, VC3D_PUBLICATION_ATTEMPT=attempt,
                            VC3D_RENDER_VOLUME_REVISION=revision)
-                subprocess.run([*args, str(output)], env=env, check=True, stdout=subprocess.DEVNULL)
+                return [*args, str(output)], dict(env=env, stdout=subprocess.DEVNULL)
+
+            def launch(attempt, revision="v1", **kwargs):
+                command, options = launch_options(attempt, revision)
+                return subprocess.run(command, **options, **kwargs)
+
+            def render(revision="v1"):
+                attempt = str(uuid.uuid4())
+                launch(attempt, revision, check=True)
                 reference = root / attempt
                 plain = os.environ.copy()
                 plain.pop("VC3D_PUBLICATION_ATTEMPT", None)
@@ -83,9 +94,79 @@ class RenderPublicationTest(unittest.TestCase):
 
             base = render()
             self.assertIsNone(base["parent"])
+            def kill_on_write(limit, writing_receipt):
+                attempt = str(uuid.uuid4())
+                workspace = root / f"export.zarr.render-stage-{attempt}"
+                old_receipt, old_marker, old_output = receipt.read_bytes(), marker.read_bytes(), manifest(output)
+
+                command, options = launch_options(attempt, "v1")
+                with subprocess.Popen(command, **options) as child:
+                    try:
+                        # Limit writes only after input setup and the owner
+                        # record, so SIGXFSZ interrupts the intended stage.
+                        deadline = time.monotonic() + 10
+                        owner = workspace / "owner"
+                        while not (owner.is_file() and owner.stat().st_size):
+                            if child.poll() is not None or time.monotonic() >= deadline:
+                                self.fail("Renderer did not create staging workspace")
+                            time.sleep(.001)
+                        child.send_signal(signal.SIGSTOP)
+                        resource.prlimit(child.pid, resource.RLIMIT_FSIZE, (limit, limit))
+                        if writing_receipt:
+                            contender = launch(str(uuid.uuid4()), stderr=subprocess.PIPE, timeout=10)
+                            self.assertNotEqual(contender.returncode, 0)
+                            self.assertIn(b"Another render is using this Zarr destination", contender.stderr)
+                            self.assertTrue(owner.is_file())
+                        child.send_signal(signal.SIGCONT)
+                        self.assertEqual(child.wait(timeout=10), -signal.SIGXFSZ)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                self.assertTrue((workspace / "owner").is_file())
+                temporary_receipt = workspace / "receipt.json"
+                self.assertEqual(temporary_receipt.exists(), writing_receipt)
+                if writing_receipt:
+                    self.assertEqual(manifest(workspace / "zarr"), old_output)
+                    self.assertEqual(temporary_receipt.stat().st_size, limit)
+                self.assertEqual(manifest(output), old_output)
+                self.assertEqual(receipt.read_bytes(), old_receipt)
+                self.assertEqual(marker.read_bytes(), old_marker)
+                return workspace
+
+            recovered = base
+            if hasattr(resource, "prlimit"):
+                staged = kill_on_write(100, writing_receipt=False)
+                retry = render()
+                self.assertFalse(staged.exists())
+                self.assertEqual(retry["parent"], base["attempt"])
+
+                largest_zarr_file = max((output / path).stat().st_size for path in retry["native_sha256"])
+                self.assertLess(largest_zarr_file, receipt.stat().st_size)
+                staged = kill_on_write(largest_zarr_file, writing_receipt=True)
+                after_receipt = render()
+                self.assertFalse(staged.exists())
+                self.assertEqual(after_receipt["parent"], retry["attempt"])
+
+                staged = kill_on_write(largest_zarr_file, writing_receipt=True)
+                # Recreate the interrupted exchange state. Another publication has
+                # since installed its own receipt. Cleanup must use the staging
+                # identity, and preserve the previous export now at that path.
+                staged_zarr = staged / "zarr"
+                original_zarr = staged / "old"
+                output.rename(original_zarr)
+                staged_zarr.rename(output)
+                original_zarr.rename(staged_zarr)
+                receipt.write_text(json.dumps({**after_receipt, "attempt": str(uuid.uuid4())}))
+                recovered = render()
+                self.assertIsNone(recovered["parent"])
+                self.assertFalse(staged.exists())
+                backups = list(root.glob("export.zarr.previous-*"))
+                self.assertEqual(len(backups), 2)  # Interrupted swap and unaccepted replacement.
+                self.assertTrue(all(manifest(backup) == base["native_sha256"] for backup in backups))
+
             edit([128, 128, 10])
             changed = render()
-            self.assertEqual(changed["parent"], base["attempt"])
+            self.assertEqual(changed["parent"], recovered["attempt"])
             self.assertNotEqual(changed["native_sha256"], base["native_sha256"])
             self.assertTrue(changed["inherited"])
             edit(points[16, 16])
@@ -97,8 +178,31 @@ class RenderPublicationTest(unittest.TestCase):
             self.assertIsNone(render()["parent"])
             (output / changed["inherited"][0]).write_bytes(b"broken")
             self.assertIsNone(render()["parent"])
-            (output / "0/.zarray").unlink()
-            self.assertIsNone(render()["parent"])
+            (output / "0/.zarray").write_bytes(b"")
+            for path in (".zattrs", ".zgroup"):
+                (output / path).unlink()
+            repaired = render()
+            self.assertIsNone(repaired["parent"])
+            self.assertEqual(repaired["inherited"], [])
+            self.assertEqual(repaired["native_sha256"], base["native_sha256"])
+
+            # Old sidecars (and a plausible filename) cannot authorize
+            # replacing a directory containing unrelated bytes.
+            original = root / "original.zarr"
+            output.rename(original)
+            foreign = output / changed["inherited"][0]
+            foreign.parent.mkdir(parents=True)
+            foreign.write_text("unrelated")
+            rejected = launch(str(uuid.uuid4()), stderr=subprocess.PIPE)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"Choose a fresh Zarr output directory", rejected.stderr)
+            self.assertEqual(foreign.read_text(), "unrelated")
+            foreign.unlink()
+            for parent in foreign.parents:
+                parent.rmdir()
+                if parent == output:
+                    break
+            original.rename(output)
             self.assertIsNone(render("v2")["parent"])
 
             # A new recipe cannot inherit even from the same surface revision.

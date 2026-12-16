@@ -2,6 +2,7 @@
 
 #include <vc_object_store/Uuid.hpp>
 #include <vc_object_store/objects/TransactionJson.hpp>
+#include <vc_reader/file_ownership.hpp>
 #include <vc_reader/grid.hpp>
 #include <vc_reader/publication.hpp>
 #include <nlohmann/json.hpp>
@@ -19,6 +20,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/stat.h>
+#endif
 
 // One VC3D Zarr publication. Only the last accepted export at this destination
 // can be a parent. A revision UUID identifies a saved edit, but doesn't prove
@@ -48,17 +53,66 @@ inline std::string fileDigest(const fs::path& file)
     return hash.finish();
 }
 
-inline Manifest manifest(const fs::path& root)
+inline Manifest manifest(const fs::path& root, bool allowEmptyFiles = false)
 {
     Manifest result;
     for (const auto& entry : fs::recursive_directory_iterator(root)) {
         const auto status = entry.symlink_status();
         if (fs::is_directory(status)) continue;
-        if (!fs::is_regular_file(status) || !entry.file_size())
+        if (!fs::is_regular_file(status) || (!allowEmptyFiles && !entry.file_size()))
             throw std::runtime_error("Invalid Zarr file " + entry.path().string());
         result.emplace(entry.path().lexically_relative(root).generic_string(), fileDigest(entry.path()));
     }
     return result;
+}
+
+// Record the directory identity before rendering. An atomic exchange puts the
+// old export at the staging path, where it must never look like scratch data.
+inline std::string directoryIdentity(const fs::path& path)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode))
+        return std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino);
+#endif
+    return {};
+}
+
+inline void recoverStage(const fs::path& workspace, const fs::path& output,
+                         const Manifest& previousFiles = {})
+{
+    if (!fs::is_directory(fs::symlink_status(workspace))) return;
+    const auto stage = workspace / "zarr";
+    const auto owner = workspace / "owner";
+    if (!fs::is_regular_file(fs::symlink_status(owner)) || fs::file_size(owner) > 100) {
+        // The process may have stopped before writing the owner record.
+        if (fs::is_directory(fs::symlink_status(stage)) && fs::is_empty(stage))
+            fs::remove(stage);
+        if (fs::is_empty(workspace)) fs::remove(workspace);
+        return;
+    }
+    std::ifstream in(owner);
+    std::string identity;
+    std::getline(in, identity);
+    if (fs::exists(fs::symlink_status(stage))) {
+        const auto actual = directoryIdentity(stage);
+        if (actual.empty()) throw std::runtime_error("Invalid render staging directory");
+        bool discard = (in && actual == identity) || fs::is_empty(stage);
+        if (!discard && !previousFiles.empty()) {
+            try { discard = manifest(stage) == previousFiles; }
+            catch (const std::exception&) {} // Preserve unreadable previous exports.
+        }
+        if (discard) {
+            fs::remove_all(stage);
+        } else {
+            const fs::path backup = output.string() + ".previous-" + vc::objects::util::newUuid();
+            vcr::files::publishPath(stage, backup, false);
+            std::cerr << "Retained previous Zarr directory at " << backup << '\n';
+        }
+    }
+    fs::remove(workspace / "receipt.json");
+    fs::remove(owner);
+    fs::remove(workspace); // Refuse to delete unexpected contents.
 }
 
 // resampleRect narrows to float before selecting a cell. Include both corners,
@@ -93,7 +147,9 @@ class Publication {
         std::string key, fingerprint;
         bool copied = false;
     };
-    fs::path output, stage;
+    fs::path output, workspace, stage;
+    std::shared_ptr<void> lease;
+    std::string outputIdentity;
     std::string attempt, recipe, revision, surface;
     Manifest priorFiles, priorTiles;
     Json parent = nullptr;
@@ -101,11 +157,18 @@ class Publication {
 
     void readParent()
     {
-        if (!fs::exists(output)) return;
-        if (!fs::is_directory(fs::symlink_status(output)) ||
-            (!fs::is_empty(output) && !fs::is_regular_file(output / "0/.zarray") &&
-             !(fs::is_regular_file(output / ".zgroup") && fs::is_regular_file(output / ".zattrs"))))
-            throw std::runtime_error("Choose a fresh Zarr output directory");
+        if (!fs::exists(fs::symlink_status(output))) return;
+        outputIdentity = directoryIdentity(output);
+        if (outputIdentity.empty()) throw std::runtime_error("Choose a fresh Zarr output directory");
+        bool renderDestination = fs::is_empty(output) ||
+            (fs::is_regular_file(fs::symlink_status(output / ".zgroup")) &&
+             fs::is_regular_file(fs::symlink_status(output / ".zattrs")));
+        readAccepted(renderDestination);
+        if (!renderDestination) throw std::runtime_error("Choose a fresh Zarr output directory");
+    }
+
+    void readAccepted(bool& renderDestination)
+    {
         try {
             const auto receipt = output.string() + ".publication.json";
             if (fs::file_size(receipt) > (64u << 20) ||
@@ -120,7 +183,25 @@ class Publication {
                 !vc::objects::util::isUuid(record.at("attempt").get<std::string>()) ||
                 !vc::objects::util::isUuid(record.at("geometry_revision").get<std::string>())) return;
             auto files = record.at("native_sha256").get<Manifest>();
-            if (files.empty() || files != manifest(output)) return;
+            if (files.empty()) return;
+            renderDestination = fs::is_empty(output);
+            const auto current = manifest(output, true);
+            if (files != current) {
+                // All surviving paths must be known, with either a matching
+                // data chunk or both matching group metadata files.
+                bool matchingChunk = false;
+                for (const auto& [path, sha] : current) {
+                    const auto old = files.find(path);
+                    if (old == files.end()) return;
+                    if (path.starts_with("0/0/") && sha == old->second) matchingChunk = true;
+                }
+                const auto matchingFile = [&](const std::string& path) {
+                    return current.contains(path) && files.contains(path) && current.at(path) == files.at(path);
+                };
+                renderDestination |= matchingChunk || (matchingFile(".zgroup") && matchingFile(".zattrs"));
+                return;
+            }
+            renderDestination = true;
             priorFiles = std::move(files);
             if (record.at("recipe_sha256") != recipe || record.at("surface") != surface) return;
             auto inputs = record.at("tile_sha256").get<Manifest>();
@@ -140,15 +221,32 @@ public:
         : output(fs::absolute(destination).lexically_normal()), attempt(std::move(id)),
           recipe(digest(settings.dump())), revision(std::move(geometry)), surface(std::move(uuid)), tiles(count)
     {
+        lease = vcr::ownFile(output.string());
+        if (!lease) throw std::runtime_error("Another render is using this Zarr destination");
+        const auto prefix = output.filename().string() + ".render-stage-";
+        for (const auto& entry : fs::directory_iterator(output.parent_path())) {
+            const auto name = entry.path().filename().string();
+            if (name.starts_with(prefix) && vc::objects::util::isUuid(name.substr(prefix.size())))
+                recoverStage(entry.path(), output);
+        }
         readParent();
-        stage = output.string() + ".stage-" + vc::objects::util::newUuid();
-        if (!fs::create_directory(stage)) throw std::runtime_error("Cannot stage Zarr render");
+        workspace = output.parent_path() / (prefix + attempt);
+        stage = workspace / "zarr";
+        if (!fs::create_directory(workspace) || !fs::create_directory(stage))
+            throw std::runtime_error("Cannot stage Zarr render");
+        const auto identity = directoryIdentity(stage);
+        if (identity.empty()) throw std::runtime_error("Cannot identify render staging directory");
+        std::ofstream owner;
+        owner.exceptions(std::ios::failbit | std::ios::badbit);
+        owner.open(workspace / "owner");
+        owner << identity << '\n';
+        owner.close();
     }
 
     ~Publication()
     {
-        std::error_code ignored;
-        if (!stage.empty()) fs::remove_all(stage, ignored);
+        try { recoverStage(workspace, output); }
+        catch (const std::exception&) {} // Retry recovery on the next render.
     }
     const fs::path& directory() const { return stage; }
 
@@ -193,27 +291,20 @@ public:
                               {"native_sha256", files}};
         const auto bytes = receipt.dump();
         if (bytes.size() > (64u << 20)) throw std::runtime_error("Render receipt too large");
-        const auto temp = stage.string() + ".json";
+        const auto temp = workspace / "receipt.json";
         std::ofstream out;
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out.open(temp, std::ios::binary);
         out << bytes;
         out.close();
-        // Atomic exchange leaves the old directory in stage. Keep anything we
-        // cannot prove was the accepted render (including unrelated user files).
-        vcr::files::publishPath(stage, output, true);
-        const auto previous = std::exchange(stage, {});
+        if (directoryIdentity(output) != outputIdentity)
+            throw std::runtime_error("Zarr destination changed during render");
+        vcr::files::publishPath(stage, output, !outputIdentity.empty());
         vcr::files::replaceFile(temp, output.string() + ".publication.json");
-        // Cleanup is best effort. A concurrent change to the previous directory
-        // must neither delete unverified files nor invalidate the new output.
-        try {
-            if (!fs::exists(previous)) return;
-            if (fs::is_empty(previous) || (!priorFiles.empty() && manifest(previous) == priorFiles)) {
-                fs::remove_all(previous);
-                return;
-            }
-        } catch (const std::exception&) {}
-        std::cerr << "Retained previous Zarr directory at " << previous << '\n';
+        try { recoverStage(workspace, output, priorFiles); }
+        catch (const std::exception& error) {
+            std::cerr << "Could not clean up completed render: " << error.what() << '\n';
+        }
     }
 };
 } // namespace render
