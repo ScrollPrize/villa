@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <vc_object_store/objects/StoreReader.hpp>
+#include <vc_object_store/objects/SurfaceCreate.hpp>
 #include <doctest/doctest.h>
 
 #include <vc_reader/zarr.hpp>
@@ -301,14 +302,41 @@ TEST_CASE("vc_objrefine refines a stored surface into a new object or in place")
     const std::string tail = " \"" + (f.dir / "params.json").string() + "\"";
     const std::string volume = " \"" + (f.dir / "volume.zarr").string() + "\" ";
     run(bin + volume + "\"" + f.tifxyz.string() + "\" \"" + (f.dir / "refined").string() + "\"" + tail, f.dir / "file.log");
+    OpenOptions options; options.author = "tool-store-test";
+    {
+        // Inpaint flags and summary scored on the vertices the refiner moves.
+        auto db = ObjectStore::open(f.store, options);
+        auto write = db.write();
+        auto record = *db.objectByUuid(write, f.uuid);
+        auto meta = nlohmann::json::parse(record.meta);
+        meta["source"]["inpaint_support"] = {{"status", "scored"}};
+        record.meta = meta.dump();
+        db.upsertObject(write, record);
+        db.updateSurfaceChannels(write, f.uuid, {{"inpaint_support", "|u1", {12, 16}, std::vector<uint8_t>(12 * 16, 1)}}, {},
+                                 db.currentGeometry(write, f.uuid)->uuid);
+        write.commit();
+    }
     const std::string store = bin + " " + f.storeArgs();
+    const auto hasSupport = [](const auto& geometry) {
+        return std::any_of(geometry.arrays.begin(), geometry.arrays.end(),
+                           [](const auto& array) { return array.name == "inpaint_support"; });
+    };
+    std::ofstream(f.dir / "noop.json") << R"({"refine":false,"scale_group":"0","reader_scale":1})";
+    run(store + volume + "\"" + (f.dir / "noop.json").string() + "\"", f.dir / "noop.log");
+    {
+        auto db = ObjectStore::open(f.store, options);
+        auto txn = db.read();
+        CHECK(surfaceInpaintSupport(nlohmann::json::parse(db.objectByUuid(txn, f.uuid)->meta)).at("status") == "scored");
+        CHECK(hasSupport(*db.currentGeometry(txn, f.uuid)));
+    }
     const auto created = surfaceUuid(run(store + " --name refined" + volume + tail, f.dir / "store.log"));
     run(store + volume + tail, f.dir / "inplace.log");
-    OpenOptions options; options.author = "tool-store-test";
     auto db = ObjectStore::open(f.store, options);
     auto txn = db.read();
     const auto files = load_quad_from_tifxyz(f.dir / "refined");
     for (const auto& uuid : {created, f.uuid}) {
+        CHECK(surfaceInpaintSupport(nlohmann::json::parse(db.objectByUuid(txn, uuid)->meta)).is_null());
+        CHECK_FALSE(hasSupport(*db.currentGeometry(txn, uuid)));
         const auto stored = load_quad_from_store(vc::objects::LocalStoreReader(db, txn), uuid);
         REQUIRE(stored->rawPointsPtr()->size() == files->rawPointsPtr()->size());
         CHECK(cv::norm(*stored->rawPointsPtr(), *files->rawPointsPtr(), cv::NORM_INF) == 0);
