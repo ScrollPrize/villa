@@ -87,12 +87,15 @@ public:
     // `signs[f]` signs fiber f's sample normals; 0 leaves the fiber out as a
     // source (it can still be queried). `radius` bounds every later variant's radius.
     FiberNeighbourField(std::vector<std::vector<FiberStripSample>> samples, std::vector<int> signs, double radius);
+    // The same with every fiber's samples in one array: fiber f's at [begin[f], begin[f + 1]).
+    FiberNeighbourField(std::vector<FiberStripSample> samples, std::vector<std::size_t> begin, std::vector<int> signs,
+                        double radius);
 
-    [[nodiscard]] std::size_t fibers() const { return samples_.size(); }
+    [[nodiscard]] std::size_t fibers() const { return begin_.size() - 1; }
     [[nodiscard]] std::size_t sampleCount() const { return owner_.size(); }
     [[nodiscard]] std::size_t signedSampleCount() const { return keyed_.size(); }
     [[nodiscard]] double radius() const { return cell_; }
-    [[nodiscard]] const std::vector<FiberStripSample>& fiber(std::size_t f) const { return samples_.at(f); }
+    [[nodiscard]] std::span<const FiberStripSample> fiber(std::size_t f) const;
     [[nodiscard]] int sign(std::size_t f) const { return signs_.at(f); }
 
     // One estimate per (query sample, variant), sample-major. The query's
@@ -100,13 +103,15 @@ public:
     // field fiber the query is (never its own source), -1 for a foreign fiber;
     // `excluded` names further field fibers to leave out.
     // `fold` (optional): each neighbour sample's weight times 1 - p / 255, p the largest fold value on the segment
-    // from the query sample to it (a fold-detection grid), so neighbours across a fold count less.
+    // between the centres of the grid cells of the query sample and of it (a fold-detection grid, sampled every
+    // `foldStep` voxels, <= 0: a quarter cell; once per cell pair), so neighbours across a fold count less.
     [[nodiscard]] std::vector<FiberNeighbourEstimate> infer(std::span<const FiberStripSample> query,
                                                             std::span<const FiberNeighbourVariant> variants,
                                                             std::int64_t self = -1,
                                                             const std::set<std::uint32_t>* excluded = nullptr,
                                                             FiberNeighbourCounts* counts = nullptr,
-                                                            const vc::objects::FiberDilatedGrid* fold = nullptr) const;
+                                                            const vc::objects::FiberDilatedGrid* fold = nullptr,
+                                                            double foldStep = 0.) const;
 
     // The crossings of the query fiber by the field's fibers: every contact
     // (a local minimum of a field fiber's gap to the query, as in the fiber
@@ -120,30 +125,33 @@ public:
 private:
     // One signed sample near a query sample.
     struct Near { std::uint32_t owner, index; double distance; };
-    // The contacts of a query with the field's fibers: per field sample near
-    // the query its nearest query sample and gap (`nearest`), those samples in
-    // index order (`samples`), and their runs of consecutive samples of one
-    // fiber (`runs`: first and one past the last position in `samples`).
-    struct Contacts {
-        std::unordered_map<std::uint32_t, std::pair<double, std::size_t>> nearest;
-        std::vector<std::uint32_t> samples;
-        std::vector<std::pair<std::size_t, std::size_t>> runs;
-        // The local gap minima of one run, as positions in `samples`.
-        [[nodiscard]] std::vector<std::size_t> minima(std::size_t first, std::size_t last) const;
-    };
-    [[nodiscard]] std::uint64_t key(const cv::Vec3d& p, int dx = 0, int dy = 0, int dz = 0) const;
-    [[nodiscard]] std::vector<std::vector<Near>> gather(std::span<const FiberStripSample> query, std::int64_t self,
-                                                        const std::set<std::uint32_t>* excluded) const;
-    [[nodiscard]] Contacts contacts(const std::vector<std::vector<Near>>& gathered) const;
+    // The search grid's cell (voxels), independent of the radius.
+    static constexpr double kGatherCell = 64.;
+    // A neighbour sample's contact: own arc at it, gap, partner arc, and whether the fibers cross there.
+    struct Contact { double ownArc, gap, partnerArc; bool crossing; };
+    struct Scratch;
+    static Scratch& scratch();
+    FiberNeighbourField(std::vector<FiberStripSample> samples, std::vector<std::size_t> begin, std::vector<int> signs,
+                        double radius, std::vector<std::vector<FiberStripSample>>* nested);
+    // Grid key of cell indices (z last: a column of cells is one key range), and of a point's cell.
+    [[nodiscard]] static std::uint64_t pack(std::int64_t x, std::int64_t y, std::int64_t z);
+    [[nodiscard]] static std::uint64_t key(const cv::Vec3d& p);
+    // The neighbours of every query sample, into the scratch.
+    void gather(std::span<const FiberStripSample> query, std::int64_t self, const std::set<std::uint32_t>* excluded,
+                Scratch&) const;
+    // The contacts of a query with the field's fibers: per field sample near the query its nearest query sample and
+    // gap, those samples in index order, and their runs of consecutive samples of one fiber.
+    void contacts(Scratch&) const;
+    // The local gap minima of one run, as positions in the scratch's samples.
+    static void minima(Scratch&, std::size_t first, std::size_t last);
 
-    std::vector<std::vector<FiberStripSample>> samples_;
+    std::vector<FiberStripSample> samples_;
     std::vector<int> signs_;
     double cell_ = 0.;
     std::vector<std::size_t> begin_;
-    std::vector<const FiberStripSample*> sample_;
     std::vector<std::uint32_t> owner_;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> keyed_;
-    std::unordered_map<std::uint64_t, std::pair<std::size_t, std::size_t>> cells_;
+    std::unordered_map<std::uint64_t, std::pair<std::size_t, std::size_t>> columns_;  // (x, y) -> range of keyed_
 };
 
 // Signed soft targets of a strip solve from inferred normals (`inferred`

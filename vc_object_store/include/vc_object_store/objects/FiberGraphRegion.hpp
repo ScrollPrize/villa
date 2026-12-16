@@ -51,9 +51,13 @@ public:
     FiberDilatedGrid(const FiberUint8Grid&, int dilate, size_t workers);
     // The value of the cell holding `xyz`; 0 outside the grid or for a non-finite point.
     [[nodiscard]] uint8_t at(const std::array<double, 3>& xyz) const;
-    // The largest value along the segment a-b, sampled every quarter cell.
-    [[nodiscard]] uint8_t segmentMax(const std::array<double, 3>& a, const std::array<double, 3>& b) const;
+    // The largest value along the segment a-b, sampled at both ends and every `step` voxels at most between
+    // (step <= 0: a quarter cell).
+    [[nodiscard]] uint8_t segmentMax(const std::array<double, 3>& a, const std::array<double, 3>& b, double step = 0.) const;
     [[nodiscard]] double cell() const { return cell_; }
+    // The grid cell (x, y, z indices) holding `xyz`, and segmentMax between the centres of two cells.
+    [[nodiscard]] std::array<int64_t, 3> cellOf(const std::array<double, 3>& xyz) const;
+    [[nodiscard]] uint8_t cellPathMax(const std::array<int64_t, 3>& a, const std::array<int64_t, 3>& b, double step = 0.) const;
 
 private:
     std::vector<uint8_t> values_;

@@ -160,17 +160,38 @@ uint8_t FiberDilatedGrid::at(const std::array<double, 3>& x) const
     return values_[size_t((t[0] * shape_[1] + t[1]) * shape_[2] + t[2])];
 }
 
-uint8_t FiberDilatedGrid::segmentMax(const std::array<double, 3>& a, const std::array<double, 3>& b) const
+uint8_t FiberDilatedGrid::segmentMax(const std::array<double, 3>& a, const std::array<double, 3>& b, const double step) const
 {
     const double length = std::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
-    if (!std::isfinite(length)) return 0;
-    const int steps = std::max(1, int(std::ceil(length / (cell_ / 4))));
+    if (!std::isfinite(length) || !std::isfinite(a[0]) || !std::isfinite(a[1]) || !std::isfinite(a[2])) return 0;
+    const int steps = std::max(1, int(std::ceil(length / (step > 0. ? step : cell_ / 4))));
+    const auto [nz, ny, nx] = shape_;
     uint8_t m = 0;
     for (int k = 0; k <= steps && m < 255; ++k) {
+        // The same cell as at() of the point a + t (b - a).
         const double t = double(k) / steps;
-        m = std::max(m, at({a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])}));
+        const int64_t x = int64_t(std::floor((a[0] + t * (b[0] - a[0]) - origin_[0]) / cell_)),
+                      y = int64_t(std::floor((a[1] + t * (b[1] - a[1]) - origin_[1]) / cell_)),
+                      z = int64_t(std::floor((a[2] + t * (b[2] - a[2]) - origin_[2]) / cell_));
+        if (z < 0 || z >= nz || y < 0 || y >= ny || x < 0 || x >= nx) continue;
+        m = std::max(m, values_[size_t((z * ny + y) * nx + x)]);
     }
     return m;
+}
+
+std::array<int64_t, 3> FiberDilatedGrid::cellOf(const std::array<double, 3>& x) const
+{
+    return {int64_t(std::floor((x[0] - origin_[0]) / cell_)), int64_t(std::floor((x[1] - origin_[1]) / cell_)),
+            int64_t(std::floor((x[2] - origin_[2]) / cell_))};
+}
+
+uint8_t FiberDilatedGrid::cellPathMax(const std::array<int64_t, 3>& a, const std::array<int64_t, 3>& b, const double step) const
+{
+    const auto centre = [&](const std::array<int64_t, 3>& c) {
+        return std::array<double, 3>{origin_[0] + (double(c[0]) + .5) * cell_, origin_[1] + (double(c[1]) + .5) * cell_,
+                                     origin_[2] + (double(c[2]) + .5) * cell_};
+    };
+    return segmentMax(centre(a), centre(b), step);
 }
 
 std::vector<uint8_t> crossingGridMax(const FiberUint8Grid& grid, std::span<const std::array<double, 6>> points,

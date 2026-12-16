@@ -164,10 +164,10 @@ ExtensionRow stretchRow(const ExtensionValue& run, int64_t cell, uint32_t ordina
 }
 
 
-StripStretch decodeStretch(const ExtensionRow& row)
+// Decodes into `out`, reusing its buffers.
+void decodeStretchInto(const ExtensionRow& row, StripStretch& out)
 {
     if (row.size() != 10) throw std::invalid_argument("strip samples: row has the wrong column count");
-    StripStretch out;
     out.ordinal = uint32_t(std::get<int64_t>(row[2]));
     out.first = uint32_t(std::get<int64_t>(row[3]));
     const auto n = size_t(std::get<int64_t>(row[4]));
@@ -182,7 +182,12 @@ StripStretch decodeStretch(const ExtensionRow& row)
     const auto* normals = column(7, 2 * n, 2, "normals");
     const auto* predictions = column(8, 2 * n, 2, "predictions");
     const auto at = [](const uint8_t* data, size_t i, auto value) { std::memcpy(&value, data + i * sizeof value, sizeof value); return value; };
-    if (!std::holds_alternative<std::monostate>(row[9])) out.weights = values<float>(row[9], n, "weights");
+    out.weights.clear();
+    if (!std::holds_alternative<std::monostate>(row[9])) {
+        const auto* w = column(9, n, 4, "weights");
+        out.weights.resize(n);
+        for (size_t i = 0; i < n; ++i) out.weights[i] = at(w, i, float{});
+    }
     out.samples.resize(n);
     for (size_t i = 0; i < n; ++i) {
         auto& s = out.samples[i];
@@ -191,6 +196,12 @@ StripStretch decodeStretch(const ExtensionRow& row)
         s.normal = decodeStripDirection({at(normals, 2 * i, int16_t{}), at(normals, 2 * i + 1, int16_t{})});
         s.prediction = decodeStripDirection({at(predictions, 2 * i, int16_t{}), at(predictions, 2 * i + 1, int16_t{})});
     }
+}
+
+StripStretch decodeStretch(const ExtensionRow& row)
+{
+    StripStretch out;
+    decodeStretchInto(row, out);
     return out;
 }
 
@@ -239,49 +250,77 @@ FiberRow decodeFiberRow(const ExtensionRow& row)
 }
 }  // namespace
 
-StripRows stripRows(const std::string& runUuid, double cellSize, std::span<const StripFiberSamples> fibers)
+StripShardRows stripShardRows(const std::string& runUuid, double cellSize, std::span<const StripFiberSamples> fibers,
+                              size_t shards, size_t workers)
 {
     if (!(cellSize > 0.)) throw std::invalid_argument("strip samples: cell size must be positive");
+    if (!shards || !workers) throw std::invalid_argument("strip samples: shards and workers must be positive");
     std::vector<size_t> order(fibers.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return fibers[a].fiber < fibers[b].fiber; });
-    StripRows rows;
+    for (size_t k = 1; k < order.size(); ++k)
+        if (fibers[order[k]].fiber == fibers[order[k - 1]].fiber) throw std::invalid_argument("strip samples: fiber listed twice");
     const auto run = extensionUuid(runUuid);
-    struct Key { int64_t cell; uint32_t ordinal, first; size_t row; };
-    std::vector<Key> keys;
-    std::vector<ExtensionRow> strips;
-    for (uint32_t ordinal = 0; ordinal < order.size(); ++ordinal) {
+    // Per fiber (ordinal = position in UUID order) its row and its stretch rows with their cells, in parallel.
+    StripShardRows rows;
+    rows.fibers.resize(order.size());
+    std::vector<std::vector<std::pair<int64_t, ExtensionRow>>> stretches(order.size());
+    parallelFor(order.size(), workers, [&](size_t ordinal) {
         const auto& fiber = fibers[order[ordinal]];
-        if (ordinal && fiber.fiber == fibers[order[ordinal - 1]].fiber) throw std::invalid_argument("strip samples: fiber listed twice");
         if (!(fiber.spacing > 0.)) throw std::invalid_argument("strip samples: spacing must be positive");
         const auto n = fiber.samples.size();
         if (!fiber.weights.empty() && fiber.weights.size() != n) throw std::invalid_argument("strip samples: one weight per sample");
         for (size_t i = 1; i < n; ++i)
             if (!(fiber.samples[i].arc > fiber.samples[i - 1].arc)) throw std::invalid_argument("strip samples: arcs must ascend");
-        std::vector<uint8_t> stretches;
+        std::vector<uint8_t> list;
+        auto& out = stretches[ordinal];
         for (size_t i = 0; i < n;) {
             const auto cell = stripCellKey(fiber.samples[i].point, cellSize);
             size_t j = i + 1;
             while (j < n && stripCellKey(fiber.samples[j].point, cellSize) == cell) ++j;
             const auto first = uint32_t(i);
-            const auto at = stretches.size();
-            stretches.resize(at + kStretchBytes);
-            std::memcpy(stretches.data() + at, &cell, 8);
-            std::memcpy(stretches.data() + at + 8, &first, 4);
-            keys.push_back({cell, ordinal, first, strips.size()});
-            strips.push_back(stretchRow(run, cell, ordinal, first, std::span(fiber.samples).subspan(i, j - i),
+            const auto at = list.size();
+            list.resize(at + kStretchBytes);
+            std::memcpy(list.data() + at, &cell, 8);
+            std::memcpy(list.data() + at + 8, &first, 4);
+            out.emplace_back(cell, stretchRow(run, cell, uint32_t(ordinal), first, std::span(fiber.samples).subspan(i, j - i),
                 fiber.weights.empty() ? std::span<const float>{} : std::span(fiber.weights).subspan(i, j - i)));
             i = j;
         }
-        rows.fibers.push_back({run, int64_t(ordinal), uuidValue(fiber.fiber), fiber.spacing, int64_t(n), cellSize,
-                               std::move(stretches)});
-    }
-    std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
-        return std::tie(a.cell, a.ordinal, a.first) < std::tie(b.cell, b.ordinal, b.first);
+        rows.fibers[ordinal] = {run, int64_t(ordinal), uuidValue(fiber.fiber), fiber.spacing, int64_t(n), cellSize, std::move(list)};
     });
-    rows.strips.reserve(keys.size());
-    for (const auto& key : keys) rows.strips.push_back(std::move(strips[key.row]));
+    // Shard bounds: the cells at equal quantiles of the stretch rows.
+    std::vector<int64_t> cells;
+    for (const auto& list : stretches) for (const auto& [cell, row] : list) cells.push_back(cell);
+    std::vector<int64_t> bounds;  // shard s holds cells in [bounds[s - 1], bounds[s]) (open ends)
+    if (shards > 1 && !cells.empty()) {
+        std::sort(cells.begin(), cells.end());
+        for (size_t s = 1; s < shards; ++s) bounds.push_back(cells[cells.size() * s / shards]);
+    }
+    std::vector<int64_t>().swap(cells);
+    const auto shardOf = [&](int64_t cell) { return size_t(std::upper_bound(bounds.begin(), bounds.end(), cell) - bounds.begin()); };
+    // Each shard collects its rows (disjoint) and sorts them by key, in parallel.
+    rows.strips.resize(shards);
+    parallelFor(shards, workers, [&](size_t shard) {
+        struct Key { int64_t cell; uint32_t ordinal, first; ExtensionRow* row; };
+        std::vector<Key> keys;
+        for (size_t ordinal = 0; ordinal < stretches.size(); ++ordinal)
+            for (auto& [cell, row] : stretches[ordinal])
+                if (shardOf(cell) == shard) keys.push_back({cell, uint32_t(ordinal), uint32_t(std::get<int64_t>(row[3])), &row});
+        std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
+            return std::tie(a.cell, a.ordinal, a.first) < std::tie(b.cell, b.ordinal, b.first);
+        });
+        auto& out = rows.strips[shard];
+        out.reserve(keys.size());
+        for (const auto& key : keys) out.push_back(std::move(*key.row));
+    });
     return rows;
+}
+
+StripRows stripRows(const std::string& runUuid, double cellSize, std::span<const StripFiberSamples> fibers)
+{
+    auto sharded = stripShardRows(runUuid, cellSize, fibers, 1, 1);
+    return {std::move(sharded.fibers), std::move(sharded.strips.front())};
 }
 
 StripSampleReader::StripSampleReader(const ObjectCollection& store, const CollectionTxn& txn, const std::string& runUuid)
@@ -600,7 +639,7 @@ std::vector<StripPiece> StripSampleReader::region(std::span<const std::array<dou
     return assemblePieces(store_, txn_, run_, scanStretches(store_, txn_, run_, ranges, workers), nullptr, workers);
 }
 
-std::vector<StripPiece> StripSampleReader::all(size_t workers) const
+std::vector<std::pair<int64_t, int64_t>> StripSampleReader::wholeRanges(size_t workers) const
 {
     const std::pair<int64_t, int64_t> everything{std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
     std::vector<std::pair<int64_t, int64_t>> ranges;
@@ -619,10 +658,78 @@ std::vector<StripPiece> StripSampleReader::all(size_t workers) const
         }
         ranges.emplace_back(high + 1, everything.second);
     }
+    return ranges;
+}
+
+std::vector<StripPiece> StripSampleReader::all(size_t workers) const
+{
+    const auto ranges = wholeRanges(workers);
     std::vector<FiberRow> rows;
     auto found = scanStretches(store_, txn_, run_, ranges, workers, &rows, fibers().size());
     if (rows.size() != fibers().size()) throw std::invalid_argument("strip samples: fiber ordinals not dense");
     return assemblePieces(store_, txn_, run_, std::move(found), &rows, workers);
+}
+
+size_t StripSampleReader::fiberCount() const
+{
+    if (!fibers_.empty()) return fibers_.size();
+    // Ordinals are dense: the count is the first ordinal without a row (doubling, then bisection).
+    const auto has = [&](uint64_t o) {
+        const std::vector<std::vector<ExtensionValue>> prefix{{extensionUuid(run_), int64_t(o)}};
+        bool found = false;
+        store_.lookupExtensionRows(txn_, fiberGraphSolveTable(FiberGraphTable::StripFibers).name, prefix,
+            [&](size_t, const ExtensionRow&) { found = true; return false; });
+        return found;
+    };
+    if (!has(0)) return 0;
+    uint64_t lo = 0, hi = 1;  // has(lo); hi unknown
+    while (has(hi)) { lo = hi; hi *= 2; }
+    while (hi - lo > 1) {
+        const auto mid = lo + (hi - lo) / 2;
+        (has(mid) ? lo : hi) = mid;
+    }
+    return size_t(hi);
+}
+
+std::vector<StripFiberIndex> StripSampleReader::index(size_t workers) const
+{
+    const auto count = fiberCount();
+    std::vector<FiberRow> rows;
+    scanStretches(store_, txn_, run_, {}, workers, &rows, count);
+    if (rows.size() != count) throw std::invalid_argument("strip samples: fiber ordinals not dense");
+    std::vector<StripFiberIndex> out(count);
+    for (size_t o = 0; o < count; ++o) out[o] = {rows[o].fiber, rows[o].spacing, rows[o].count};
+    if (fibers_.empty()) {
+        fibers_.resize(count);
+        for (size_t o = 0; o < count; ++o) fibers_[o] = rows[o].fiber;
+    }
+    return out;
+}
+
+void StripSampleReader::forEachStretch(size_t workers, const StretchSink& sink) const
+{
+    const auto ranges = wholeRanges(workers);
+    const std::vector<ExtensionValue> prefix{extensionUuid(run_)};
+    const auto table = fiberGraphSolveTable(FiberGraphTable::Strips).name;
+    const auto scan = [&](const ObjectCollection& on, const CollectionTxn& snapshot, std::span<const std::pair<int64_t, int64_t>> part) {
+        StripStretch buffer;
+        on.scanExtensionRanges(snapshot, table, prefix, part, [&](const ExtensionRow& row) {
+            decodeStretchInto(row, buffer);
+            sink(buffer.ordinal, buffer.first, buffer.samples, buffer.weights);
+            return true;
+        });
+    };
+    workers = std::max<size_t>(1, std::min(workers, ranges.size()));
+    if (workers == 1) {
+        scan(store_, txn_, ranges);
+        return;
+    }
+    auto readers = store_.openReaders(txn_, workers);
+    std::atomic<size_t> next{0};
+    parallelFor(workers, workers, [&](size_t) {
+        const auto snapshot = readers.read();
+        for (size_t t; (t = next++) < ranges.size();) scan(readers, snapshot, std::span(ranges).subspan(t, 1));
+    });
 }
 
 std::vector<uint32_t> StripSampleReader::fibersNear(std::span<const std::array<double, 3>> points, double radius) const
