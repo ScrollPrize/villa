@@ -12,7 +12,8 @@ pairs.csv columns: segment, a, b [, labels] [, valid]
             ink = label >= --ink-thr, background = label <= --bg-thr; label value 0 means "ignore" by default,
             so encode e.g. 255 = ink, 1 = background, 0 = unlabeled. For plain binary labels (0 = background) pass
             --zero-is-background. AUC per map is reported.
-    valid   optional: mask of pixels to use (> 0).
+    valid   optional: mask of pixels to use (> 0). Without it, pixels where either map is 0 are left out
+            (villa inference writes 0 outside the surface, but also for probabilities < 1/255).
 Maps: 2D TIFF or .npy; uint8 0-255 or float 0-1. Paths are relative to the CSV (../other_dir/x.tif and absolute paths work).
 Memory: about 20 bytes per pixel of the largest segment (a 200 Mpx segment needs ~4 GB).
 
@@ -22,7 +23,8 @@ Per segment it reports
                   (mean ink - mean background) / pooled standard deviation, computed on each map.
     auc_a, auc_b  ROC-AUC against the labels (only with labels).
 Paired summary over segments: delta = (b - a) / a; verdict "b better" / "a better" only if a two-sided sign test gives
-p < --p (default 0.01) AND |median delta| >= --min-change (default 0.05); otherwise "no clear difference".
+p < --p (default 0.01) AND |median delta| >= --min-change (default 0.05); "insufficient data" if fewer segments
+have a usable value than a verdict needs; otherwise "no clear difference" (inconclusive, not evidence of equality).
 Fix the thresholds before you look at the numbers.
 """
 from __future__ import annotations
@@ -76,9 +78,10 @@ def blocks4(a: np.ndarray) -> np.ndarray:
 def consensus_separation(a: np.ndarray, b: np.ndarray, valid: np.ndarray | None = None) -> dict:
     """Separation of consensus ink vs consensus background blocks, on map a and on map b."""
     va, vb = blocks4(a), blocks4(b)  # raw values: separation is scale-invariant (a and b come from the same model)
-    ok = (va > 0).all(axis=(1, 3)) & (vb > 0).all(axis=(1, 3))
-    if valid is not None:
-        ok &= blocks4(valid > 0).all(axis=(1, 3))
+    if valid is None:
+        ok = (va > 0).all(axis=(1, 3)) & (vb > 0).all(axis=(1, 3))
+    else:
+        ok = blocks4(valid > 0).all(axis=(1, 3))
     out = dict(blocks=int(ok.sum()), ink_blocks=0, bg_blocks=0, sep_a=math.nan, sep_b=math.nan)
     if ok.sum() < 40:
         return out
@@ -133,18 +136,33 @@ def sign_test(n_better: int, n_worse: int) -> float:
     return min(1.0, 2 * p)
 
 
+def min_segments(p_max: float) -> int:
+    return next(n for n in range(1, 60) if sign_test(n, 0) < p_max)
+
+
 def verdict(deltas: list[float], p_max: float, min_change: float) -> dict:
     d = np.array([x for x in deltas if not math.isnan(x)])
     nb, nw = int((d > 0).sum()), int((d < 0).sum())
     p = sign_test(nb, nw)
-    med = float(np.median(d)) if len(d) else math.nan
-    if p < p_max and med >= min_change:
+    med = float(np.median(d)) if len(d) else None
+    if len(d) < min_segments(p_max):
+        v = "insufficient data"
+    elif p < p_max and med >= min_change:
         v = "b better"
     elif p < p_max and med <= -min_change:
         v = "a better"
     else:
         v = "no clear difference"
     return dict(segments=int(len(d)), b_better=nb, b_worse=nw, p=p, median_change=med, verdict=v)
+
+
+def grid_of(path: Path):
+    """Pixel grid of a villa ink inference ROI output (its .roi.json sidecar), None for a map without one."""
+    p = Path(str(path) + ".roi.json")
+    if not p.exists():
+        return None
+    m = json.loads(p.read_text())
+    return str(m.get("input_resolution")), tuple(m.get("parent_shape_yx") or ()), tuple(m["roi_row_start_stop_col_start_stop"])
 
 
 def rel(a: float, b: float) -> float:
@@ -169,19 +187,16 @@ def main(argv=None) -> int:
             pa, pb = read_map(base / r["a"]), read_map(base / r["b"])
             lab = read_map(base / r["labels"]) if r.get("labels") else None
             val = read_map(base / r["valid"]) if r.get("valid") else None
-            h = min(x.shape[0] for x in (pa, pb, lab, val) if x is not None)
-            w = min(x.shape[1] for x in (pa, pb, lab, val) if x is not None)
-            if (pa.shape != pb.shape):
-                print(f"warning: {r['segment']}: map shapes differ {pa.shape} vs {pb.shape}, cropping to {h}x{w}")
-            pa, pb = pa[:h, :w], pb[:h, :w]
-            lab = None if lab is None else to_unit(lab[:h, :w]); val = None if val is None else val[:h, :w]
+            shapes = [x.shape for x in (pa, pb, lab, val) if x is not None]
+            grids = [grid_of(base / r[k]) for k in ("a", "b", "labels", "valid") if r.get(k)]
+            if len(set(shapes)) > 1 or grids[0] != grids[1] or len({g for g in grids if g is not None}) > 1:
+                raise ValueError(f"{r['segment']}: maps are not on the same pixel grid (shapes {shapes}, ROI grids {grids})")
+            lab = None if lab is None else to_unit(lab)
             if lab is not None and a.zero_is_background:
                 lab = np.where(lab == 0, np.float32(min(a.bg_thr, 1e-6)) if a.bg_thr > 0 else np.float32(0), lab)
             row = dict(segment=r["segment"], **consensus_separation(pa, pb, val))
             if lab is not None:
-                use = (pa > 0) & (pb > 0) & (lab > 0)
-                if val is not None:
-                    use &= val > 0
+                use = (lab > 0) & ((pa > 0) & (pb > 0) if val is None else val > 0)
                 pos, neg = use & (lab >= a.ink_thr), use & (lab <= a.bg_thr)
                 if not pos.any() or not neg.any():
                     print(f"WARNING: {r['segment']}: {int(pos.sum())} ink / {int(neg.sum())} background label pixels - AUC undefined. "
@@ -197,16 +212,17 @@ def main(argv=None) -> int:
     keys = sorted({k for r in rows for k in r}, key=lambda k: (k != "segment", k))
     with open(a.out / "segments.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(rows)
-    n_min = next(n for n in range(1, 60) if sign_test(n, 0) < a.p)
+    n_min = min_segments(a.p)
     if len(rows) < n_min:
         print(f"WARNING: {len(rows)} segments; with p < {a.p} a verdict needs at least {n_min} segments that all agree, "
-              "so the result will always be 'no clear difference'.")
+              "so the result will always be 'insufficient data'.")
     summary = dict(pairs=str(a.pairs), p_max=a.p, min_change=a.min_change, min_segments_for_verdict=n_min,
                    separation=verdict([r["delta_sep"] for r in rows], a.p, a.min_change))
     if any("delta_auc" in r for r in rows):
         summary["auc"] = verdict([r.get("delta_auc", math.nan) for r in rows], a.p, a.min_change)
-        summary["auc"]["mean_auc_a"] = float(np.nanmean([r.get("auc_a", math.nan) for r in rows]))
-        summary["auc"]["mean_auc_b"] = float(np.nanmean([r.get("auc_b", math.nan) for r in rows]))
+        for k in ("auc_a", "auc_b"):
+            v = [r[k] for r in rows if not math.isnan(r.get(k, math.nan))]
+            summary["auc"][f"mean_{k}"] = float(np.mean(v)) if v else None
     json.dump(summary, open(a.out / "summary.json", "w"), indent=1)
     print(json.dumps(summary, indent=1))
     return 0

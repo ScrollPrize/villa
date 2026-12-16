@@ -1,5 +1,6 @@
 import csv
 import json
+import math
 
 import numpy as np
 import pytest
@@ -39,6 +40,7 @@ def test_sign_test_and_verdict():
     assert compare.verdict([-0.1] * 10, 0.01, 0.05)["verdict"] == "a better"
     assert compare.verdict([0.01] * 10, 0.01, 0.05)["verdict"] == "no clear difference"  # consistent but < 5 %
     assert compare.verdict([0.2, -0.2] * 5, 0.01, 0.05)["verdict"] == "no clear difference"
+    assert compare.verdict([math.nan] * 8 + [0.1] * 7, 0.01, 0.05)["verdict"] == "insufficient data"
 
 
 def test_compare_cli_end_to_end(tmp_path):
@@ -74,6 +76,16 @@ def test_leakage_flags_touching_sheets_and_not_distant_ones():
     assert by["far"]["share_S2"] == 0.0 and by["far"]["min_dist"] > 50
     assert test_rows[0]["share_S2"] == pytest.approx(1.0)
     assert test_rows[0]["min_dist"] == pytest.approx(0.5, abs=0.01)
+
+
+def test_leakage_test_regions_scope_both_directions():
+    meshes = {"test": _sheet(100.0, n=200), "touch": _sheet(100.5, n=200)}
+    tiles = [dict(seg="touch", y0=0, x0=0, size=40)]
+    regions = [dict(seg="test", y0=300, x0=300, size=40)]
+    _, _, test_rows, summary = leakage.check(meshes, ["touch"], ["test"], patch=40, step_train=4, train_tiles=tiles, test_regions=regions)
+    assert summary["below_S2"] == 0 and test_rows[0]["share_S2"] == 0.0
+    with pytest.raises(ValueError):
+        leakage.check(meshes, ["touch"], ["test"], patch=40, test_regions=[])
 
 
 def test_leakage_rejects_segment_in_both_sets():

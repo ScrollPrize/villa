@@ -9,7 +9,7 @@ and for every test segment the share of its surface that lies close to training 
         --scroll PHerc0172 --volume 20241024131838 --train @train.txt --test @test.txt --out leak/
 
 Inputs: tifxyz meshes (x.tif, y.tif, z.tif, meta.json with "scale"), either from the public open-data bucket
-(<scroll>/segments/<segment>/mesh/<id>-on-<volume>-*.tifxyz/) or local (--local-meshes DIR/<segment>/).
+(<scroll>/segments/<segment>/mesh/<id>-on-<volume>-*.tifxyz/) or local (--local-meshes DIR/<segment>/, optional mask.tif).
 When a segment has several meshes on that volume (e.g. a "-t2" variant), pick one with --mesh-tag.
 --train / --test: segment names, comma-separated or @file with one name per line.
 Optional --train-tiles / --test-regions: JSON list of {"seg", "y0", "x0", "size"} (or size_y/size_x) in
@@ -65,41 +65,54 @@ def mesh_url(scroll: str, seg: str, volume: str, tag: str | None = None) -> str:
     return BUCKET + cands[0]
 
 
+def _finish(p: np.ndarray, meta: dict):
+    """Invalid vertices (negative or non-finite, as vc_reader's tifxyz) -> -1; scale (x, y in meta.json) -> (y, x)."""
+    p = p.astype(np.float32)
+    p[~(np.isfinite(p) & (p >= 0)).all(-1)] = -1
+    sx, sy = meta["scale"]
+    return p, (float(sy), float(sx))
+
+
 def load_mesh(scroll: str, seg: str, volume: str, cache: Path, local: Path | None, tag: str | None = None):
-    f = cache / f"{seg}.npz"
-    if f.exists():
-        a = np.load(f)
-        return a["p"], float(a["scale"])
     if local is not None:
         d = local / seg
         p = np.stack([_imread(d / f"{k}.tif") for k in "xyz"], -1)
-        scale = json.loads((d / "meta.json").read_text())["scale"][0]
-    else:
-        base = mesh_url(scroll, seg, volume, tag)
-        p = np.stack([_imread(_get(base + f"{k}.tif")) for k in "xyz"], -1)
-        scale = json.loads(_get(base + "meta.json"))["scale"][0]
-    p = p.astype(np.float32)
+        if (d / "mask.tif").exists():
+            m = _imread(d / "mask.tif")
+            m = m[0] if m.ndim == 3 else m
+            (h, w), (fy, fx) = p.shape[:2], (m.shape[0] // p.shape[0], m.shape[1] // p.shape[1])
+            if m.shape != (h * fy, w * fx):
+                raise ValueError(f"{d / 'mask.tif'}: shape {m.shape} does not match the coordinate grid {(h, w)}")
+            p = np.where((m.reshape(h, fy, w, fx) != 0).all((1, 3))[..., None], p, -1)
+        return _finish(p, json.loads((d / "meta.json").read_text()))
+    f = cache / (re.sub(r"[^\w.-]", "_", "_".join([scroll, seg, volume, tag or ""])) + ".npz")
+    if f.exists():
+        a = np.load(f)
+        return a["p"], tuple(float(v) for v in a["scale"])
+    base = mesh_url(scroll, seg, volume, tag)
+    p, scale = _finish(np.stack([_imread(_get(base + f"{k}.tif")) for k in "xyz"], -1), json.loads(_get(base + "meta.json")))
     cache.mkdir(parents=True, exist_ok=True)
     np.savez(f, p=p, scale=scale)
-    return p, float(scale)
+    return p, scale
 
 
-_VALID: dict[int, np.ndarray] = {}
+def extent(m: np.ndarray, scale) -> tuple[int, int]:
+    sy, sx = np.broadcast_to(scale, 2)
+    return int(m.shape[0] / sy), int(m.shape[1] / sx)
 
 
-def sample(m: np.ndarray, scale: float, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
-    """Surface-volume pixels -> 3D points (bilinear); a point is dropped if any grid neighbour is invalid (<= 0)."""
-    gy, gx = ys * scale, xs * scale
-    key = id(m)
-    if key not in _VALID:
-        _VALID[key] = (m > 0).all(-1).astype(np.float32)
-    valid = ndimage.map_coordinates(_VALID[key], [gy, gx], order=1, cval=0) > 0.999
+def sample(m: np.ndarray, scale, valid: np.ndarray, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+    """Surface-volume pixels -> 3D points (bilinear); a point is dropped if any grid neighbour is invalid."""
+    sy, sx = np.broadcast_to(scale, 2)
+    gy, gx = ys * sy, xs * sx
+    valid = ndimage.map_coordinates(valid, [gy, gx], order=1, cval=0) > 0.999
     p = np.stack([ndimage.map_coordinates(m[..., k], [gy, gx], order=1, mode="nearest") for k in range(3)], -1)
     return p[valid]
 
 
 def grid(y0, y1, x0, x1, step):
-    yy, xx = np.meshgrid(np.arange(y0, y1, step) + step / 2, np.arange(x0, x1, step) + step / 2, indexing="ij")
+    yy, xx = np.meshgrid(np.clip(np.arange(y0, y1, step) + step / 2, y0, y1 - 1),
+                         np.clip(np.arange(x0, x1, step) + step / 2, x0, x1 - 1), indexing="ij")
     return yy.ravel(), xx.ravel()
 
 
@@ -119,26 +132,34 @@ def check(meshes: dict, train: list[str], test: list[str], patch: int = 128, s1:
     s1 = s1 or patch
     if set(train) & set(test):
         raise ValueError(f"segments in both train and test: {sorted(set(train) & set(test))}")
-    tp, tl = [], []
-    for j, s in enumerate(test):
-        m, sc = meshes[s]
-        H, W = int(m.shape[0] / sc), int(m.shape[1] / sc)
-        p = sample(m, sc, *grid(0, H, 0, W, step_test))
-        tp.append(p); tl.append(np.full(len(p), j))
-    tp, tl = np.concatenate(tp), np.concatenate(tl)
-    tree = cKDTree(tp)
+    meshes = {s: (m, sc, (m >= 0).all(-1).astype(np.float32)) for s, (m, sc) in meshes.items()}
+    tp, empty = [], []
+    for s in test:
+        m, sc, v = meshes[s]
+        boxes = ([(r["y0"], r["x0"], r.get("size_y", r.get("size")), r.get("size_x", r.get("size"))) for r in test_regions if r["seg"] == s]
+                 if test_regions is not None else [(0, 0, *extent(m, sc))])
+        step = step_train if test_regions is not None else step_test
+        pts = [sample(m, sc, v, *grid(y0, y0 + hy, x0, x0 + hx, step)) for (y0, x0, hy, hx) in boxes]
+        empty += [dict(seg=s, y0=b[0], x0=b[1], size_y=b[2], size_x=b[3]) for b, p in zip(boxes, pts) if not len(p)]
+        tp.append(np.concatenate(pts or [np.empty((0, 3), np.float32)]))
+    if not any(len(p) for p in tp):
+        raise ValueError("no valid test mesh samples" + (" in --test-regions" if test_regions is not None else "")
+                         + "; nothing to measure")
+    tl = np.concatenate([np.full(len(p), j) for j, p in enumerate(tp)])
+    tree = cKDTree(np.concatenate(tp))
     if train_tiles is None:
         train_tiles = []
         for s in train:
-            m, sc = meshes[s]
-            train_tiles.append(dict(seg=s, y0=0, x0=0, size_y=int(m.shape[0] / sc), size_x=int(m.shape[1] / sc)))
+            m, sc, _ = meshes[s]
+            hy, hx = extent(m, sc)
+            train_tiles.append(dict(seg=s, y0=0, x0=0, size_y=hy, size_x=hx))
     prow, trp = [], []
     for t in train_tiles:
-        m, sc = meshes[t["seg"]]
+        m, sc, v = meshes[t["seg"]]
         hy, hx = t.get("size_y", t.get("size")), t.get("size_x", t.get("size"))
         for y0 in range(t["y0"], t["y0"] + hy - patch + 1, patch):
             for x0 in range(t["x0"], t["x0"] + hx - patch + 1, patch):
-                p = sample(m, sc, *grid(y0, y0 + patch, x0, x0 + patch, step_train))
+                p = sample(m, sc, v, *grid(y0, y0 + patch, x0, x0 + patch, step_train))
                 if not len(p):
                     continue
                 d, k = tree.query(p, distance_upper_bound=4 * s1)
@@ -157,23 +178,20 @@ def check(meshes: dict, train: list[str], test: list[str], patch: int = 128, s1:
         trows.append(e)
     rtree = cKDTree(np.concatenate(trp)) if trp else None
     test_rows = []
-    for s in test:
-        m, sc = meshes[s]
-        boxes = ([(r["y0"], r["x0"], r.get("size_y", r.get("size")), r.get("size_x", r.get("size"))) for r in test_regions if r["seg"] == s]
-                 if test_regions else [(0, 0, int(m.shape[0] / sc), int(m.shape[1] / sc))])
-        step = step_train if test_regions else step_test
-        pts = [sample(m, sc, *grid(y0, y0 + hy, x0, x0 + hx, step)) for (y0, x0, hy, hx) in boxes]
-        pts = [p for p in pts if len(p)]
-        if not pts or rtree is None:
-            test_rows.append(dict(seg=s, points=0, share_S1=np.nan, share_S2=np.nan, min_dist=np.nan)); continue
-        d = np.concatenate([rtree.query(p, distance_upper_bound=4 * s1)[0] for p in pts])
+    for s, pts in zip(test, tp):
+        if not len(pts) or rtree is None:
+            test_rows.append(dict(seg=s, points=len(pts), share_S1=np.nan, share_S2=np.nan, min_dist=np.nan)); continue
+        d = rtree.query(pts, distance_upper_bound=4 * s1)[0]
         test_rows.append(dict(seg=s, points=len(d), share_S1=float((d < s1).mean()), share_S2=float((d < s2).mean()), min_dist=float(d.min())))
     n = len(prow)
-    summary = dict(patch=patch, S1=s1, S2=s2, train=len(train), test=len(test), patches=n,
+    summary = dict(patch=patch, S1=s1, S2=s2, train=len(train), test=len(test),
+                   test_scope="regions" if test_regions is not None else "whole segments", patches=n,
                    below_S1=sum(r["min_dist"] < s1 for r in prow), below_S2=sum(r["min_dist"] < s2 for r in prow))
-    summary["share_S1"] = summary["below_S1"] / n if n else np.nan
-    summary["share_S2"] = summary["below_S2"] / n if n else np.nan
-    summary["max_test_share_S2"] = max((r["share_S2"] for r in test_rows if not np.isnan(r["share_S2"])), default=np.nan)
+    summary["share_S1"] = summary["below_S1"] / n if n else None
+    summary["share_S2"] = summary["below_S2"] / n if n else None
+    summary["max_test_share_S2"] = max((r["share_S2"] for r in test_rows if not np.isnan(r["share_S2"])), default=None)
+    summary["test_without_samples"] = [r["seg"] for r in test_rows if not r["points"]]
+    summary["empty_test_areas"] = empty
     return prow, trows, test_rows, summary
 
 
