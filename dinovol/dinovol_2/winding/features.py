@@ -176,16 +176,15 @@ def main(argv=None):
             earlier[name] = (data['index'], data['features'])
     crossings = Crossings.load(args.labels)
     train, test = z_band_split(crossings, args.test_band, args.margin)
-    usable = crossings.usable()
     labels, heads = crossings.labels['label'], crossings.labels['head']
     if earlier:
-        chosen = dict(train=balanced(np.flatnonzero(train & usable), labels, heads, args.train_per_class, args.seed,
+        chosen = dict(train=balanced(np.flatnonzero(train), labels, heads, args.train_per_class, args.seed,
                                      len(crossings.heads), len(crossings.classes), keep=earlier['train'][0]),
                       test=earlier['test'][0])
     else:
-        chosen = dict(train=balanced(np.flatnonzero(train & usable), labels, heads, args.train_per_class, args.seed,
+        chosen = dict(train=balanced(np.flatnonzero(train), labels, heads, args.train_per_class, args.seed,
                                      len(crossings.heads), len(crossings.classes)),
-                      test=balanced(np.flatnonzero(test & usable), labels, heads, args.test_per_class, args.seed,
+                      test=balanced(np.flatnonzero(test), labels, heads, args.test_per_class, args.seed,
                                     len(crossings.heads), len(crossings.classes)))
     # What the devices compute: the chosen crossings an extended run does not have yet.
     splits = {name: np.setdiff1d(indices, earlier[name][0]) if earlier else indices

@@ -365,7 +365,6 @@ def main(argv=None):
     like = json.loads((Path(args.like) / 'settings.json').read_text())
     test = np.load(Path(args.like) / 'test.npz')['index']
     train, _ = z_band_split(crossings, like['test_band'], like['margin'])
-    train &= crossings.usable()
     z = L['anchor_inner'][:, 2]
     lo, hi = args.val_band
     val = train & (z >= lo) & (z < hi)

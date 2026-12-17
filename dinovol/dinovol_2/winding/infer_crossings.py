@@ -7,17 +7,16 @@ token-crop transformer). Both go through one pipeline: the native ``FiberCrossin
 z slabs and fills pinned buffers on a background thread (pools or token crops, whichever the run was trained on),
 while the GPU classifies the previous batch.
 
-Only crossings whose anchors are at least the training minimum apart are classified (``Crossings.usable``).
-
 The crossing set states its kind by its classes: perpendicular crossings (``fiber_winding_labels --order sign``) or
 parallel constraints (``--kind parallel``), each with a run trained on that kind. ``--gpu-pooling`` computes the
 pooled features on ``--device`` instead of the CPU (vc_object_store built with CUDA): the CPU then only reads the
 embedding and prepares the mask geometry, ahead of the GPU. One line a minute reports the crossings classified.
 
 Output ``--out`` (npz), per classified crossing: ``row`` (the constraint-graph row), ``head`` (index into ``heads``), ``probability``
-(3 classes), ``predicted`` and ``distance`` - the winding stage's ``distance_override``: the nearest class's
-separation (perpendicular ``direct`` 0.5 turns, parallel ``same`` 0), one turn more for one over, and NaN for farther:
-a crossing classed farther keeps its sign constraint only, no distance. No measured (lasagna) distance enters; a
+(the run's classes), ``predicted`` and ``distance`` - the winding stage's ``distance_override``: per predicted integer
+winding distance d (every class but the last, open one) the separation in the solve's convention (perpendicular
+d + 0.5 turns, parallel d), and NaN for the last class: a crossing classed farther keeps its sign constraint only, no
+distance. No measured (lasagna) distance enters; a
 solve with these distances uses no other source of distances (``constraint_distances``). A JSON summary with the
 timing is printed.
 """
@@ -34,20 +33,22 @@ import torch
 from dinovol_2.winding.crossings import Crossings
 from dinovol_2.winding.dense_features import crossing_stream, level_placement
 
-NEAREST_DISTANCE = dict(direct=0.5, same=0.0)  # turns of class 0; class 1 is one more; farther: no distance
+OFFSET = dict(perpendicular=0.5, parallel=0.0)  # the solve's separation of distance 0 (perpendicular half-turn offset)
 
 
 class Classifier:
     """A trained run as one batch function: its stream features (pools or crops) -> logits of each crossing's head."""
 
     def __init__(self, run, heads, classes, device):
+        """`classes`: the crossing set's; a ``train`` run has its own distance classes (``class_names``)."""
         run = Path(run)
-        self.device, self.heads, self.classes = device, heads, len(classes)
+        self.device, self.heads, self.class_names = device, heads, tuple(classes)
         if (run / 'heads.pt').exists():
             from dinovol_2.winding.train import trained_heads
             saved = torch.load(run / 'heads.pt', map_location=device, weights_only=False)
-            if tuple(saved['classes']) != tuple(classes):
-                raise SystemExit(f'{run}: classes {saved["classes"]} differ from the crossings\' {classes}')
+            if tuple(saved['heads']) != tuple(heads):
+                raise SystemExit(f'{run}: heads {tuple(saved["heads"])} differ from the crossings\' {heads}')
+            self.class_names = tuple(saved['classes'])
             self.masks, self.models = trained_heads(saved, device)
             features = json.loads((Path(saved['settings']['features'][0]) / 'settings.json').read_text())
             self.kind, self.window, self.embedding = 'pools', features['window'], features['embedding']
@@ -79,7 +80,7 @@ class Classifier:
         if self.kind == 'pools':
             # Training saw the pools as float16 (dense_features), so they are rounded the same way.
             x = features[0].to(d, non_blocking=True).reshape(len(head), -1).half().float()
-            out = torch.empty(len(head), self.classes, device=d)
+            out = torch.empty(len(head), len(self.class_names), device=d)
             for k, name in enumerate(self.heads):
                 at = head == k
                 if at.any():
@@ -104,18 +105,17 @@ def main(argv=None):
     parser.add_argument('--reader-threads', type=int, default=8, help='threads decoding a slab')
     parser.add_argument('--slab-chunk-rows', type=int, default=8, help='chunk rows of window starts per slab')
     parser.add_argument('--gpu-pooling', action='store_true', help='pool the features on --device (CUDA build)')
-    parser.add_argument('--limit', type=int, default=0, help='only the first N usable crossings (for timing)')
+    parser.add_argument('--limit', type=int, default=0, help='only the first N crossings (for timing)')
     args = parser.parse_args(argv)
     started = time.monotonic()
     device = torch.device(args.device)
     torch.cuda.set_device(device)
     crossings = Crossings.load(args.crossings)
-    HEADS, CLASSES = crossings.heads, crossings.classes
-    classifier = Classifier(args.run, HEADS, CLASSES, device)
+    HEADS = crossings.heads
+    classifier = Classifier(args.run, HEADS, crossings.classes, device)
+    CLASSES = classifier.class_names
     embedding = args.embedding or classifier.embedding
-    index = np.flatnonzero(crossings.usable())
-    if args.limit:
-        index = index[:args.limit]
+    index = np.arange(args.limit or len(crossings))
     stream = crossing_stream(crossings, index, embedding=embedding,
                              placement=level_placement(embedding, args.volume, args.cache_dir),
                              workers=args.workers, reader_threads=args.reader_threads,
@@ -167,8 +167,7 @@ def main(argv=None):
     seconds = time.monotonic() - opened
 
     predicted = probability[index].argmax(1)
-    nearest = NEAREST_DISTANCE[str(CLASSES[0])]
-    distance = np.where(predicted < 2, nearest + predicted, np.nan)
+    distance = np.where(predicted < len(CLASSES) - 1, OFFSET[crossings.meta['kind']] + predicted, np.nan)
     np.savez(args.out, row=crossings.labels['row'][index], head=crossings.labels['head'][index],
              probability=probability[index], predicted=predicted, distance=distance, crossing=index,
              classes=np.array(CLASSES), heads=np.array(HEADS), run=np.array(str(args.run)))

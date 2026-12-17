@@ -13,11 +13,11 @@ and pools each crossing from memory on its own workers.
 Input: a ``dinovol-embeddings/1`` zarr (``embed_volume``) of the scan the fibers
 live in. ``crossing_stream`` is the native stream itself (pools or token crops, into caller
 buffers), shared with ``infer_crossings``. Splits: the test crossings of an earlier `features` run (``--like``),
-training that run's too or with ``--all-train`` every usable crossing outside its
-test band and margin, or with ``--band`` only every usable crossing in that test
+training that run's too or with ``--all-train`` every crossing outside its
+test band and margin, or with ``--band`` only every crossing in that test
 band (``band.npz``, for scoring); or, for a label set of its own (``--test-band``,
 ``--margin``, ``--test-per-class``), a balanced test sample (per head and class)
-in the band and every usable crossing outside band and margin for training.
+in the band and every crossing outside band and margin for training.
 ``--train-limit`` pools only a random sample of the training crossings (large scrolls).
 """
 import argparse
@@ -77,9 +77,13 @@ def pooled(crossings, index, *, embedding, placement, window, masks, workers, re
                              cuda_device=cuda_device)
     out = np.empty((len(index), len(masks), stream.channels), np.float32)
     order = np.empty(len(index), np.int64)
-    at = 0
+    at, started = 0, time.monotonic()
+    reported = started
     while n := stream.next_pools(order[at:at + batch], out[at:at + batch]):
         at += n
+        if time.monotonic() - reported >= 60:
+            reported = time.monotonic()
+            print(json.dumps(dict(pooled=at, of=int(len(index)), seconds=round(reported - started))), flush=True)
     if at != len(index):
         raise RuntimeError(f'the stream returned {at} of {len(index)} crossings')
     half = np.empty(out.shape, np.float16)
@@ -99,9 +103,9 @@ def main(argv=None):
     split.add_argument('--like', help='an earlier features run: its test crossings (and train, see --all-train)')
     split.add_argument('--test-band', type=float, nargs=2, help='level-0 z range of the test crossings')
     parser.add_argument('--all-train', action='store_true',
-                        help="train on every usable crossing outside the --like run's test band and margin")
+                        help="train on every crossing outside the --like run's test band and margin")
     parser.add_argument('--band', action='store_true',
-                        help="only every usable crossing in the --like run's test band, to band.npz")
+                        help="only every crossing in the --like run's test band, to band.npz")
     parser.add_argument('--margin', type=float, help='with --test-band: level-0 voxels kept out of training around it')
     parser.add_argument('--test-per-class', type=int, help='with --test-band: test crossings per head and class')
     parser.add_argument('--train-limit', type=int,
@@ -126,19 +130,18 @@ def main(argv=None):
         if args.all_train:
             settings = json.loads((like / 'settings.json').read_text())
             train, _ = z_band_split(crossings, settings['test_band'], settings['margin'])
-            splits['train'] = np.flatnonzero(train & crossings.usable())
+            splits['train'] = np.flatnonzero(train)
         if args.band:
             settings = json.loads((like / 'settings.json').read_text())
             _, band = z_band_split(crossings, settings['test_band'], settings['margin'])
-            splits = dict(band=np.flatnonzero(band & crossings.usable()))
+            splits = dict(band=np.flatnonzero(band))
     else:
         if args.margin is None or args.test_per_class is None or args.all_train or args.band:
             raise ValueError('--test-band takes --margin and --test-per-class (training is every crossing outside)')
         train, test = z_band_split(crossings, args.test_band, args.margin)
-        usable = crossings.usable()
-        splits = dict(test=balanced(np.flatnonzero(test & usable), crossings.labels['label'], crossings.labels['head'],
+        splits = dict(test=balanced(np.flatnonzero(test), crossings.labels['label'], crossings.labels['head'],
                                     args.test_per_class, args.seed, len(crossings.heads), len(crossings.classes)),
-                      train=np.flatnonzero(train & usable))
+                      train=np.flatnonzero(train))
     if args.train_limit and len(splits.get('train', ())) > args.train_limit:
         rng = np.random.default_rng(args.seed)
         splits['train'] = np.sort(rng.choice(splits['train'], args.train_limit, replace=False))

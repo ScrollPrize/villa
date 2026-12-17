@@ -1,4 +1,4 @@
-"""Score trained pooled-feature heads (``train`` runs, MLP or pool transformer) on every usable crossing of a test band.
+"""Score trained pooled-feature heads (``train`` runs, MLP or pool transformer) on every crossing of a test band.
 
 The features are a ``dense_features --band`` output (``band.npz``) with the same pools as the run's features; per run
 and head the error over all crossings, the class-balanced error and the confusion matrix go to
@@ -30,7 +30,8 @@ def main(argv=None):
         if not set(used) <= set(pools):
             raise SystemExit(f'{run}: its pools are not all in {args.band}')
         crossings = Crossings.load(json.loads((Path(args.band).parent / 'settings.json').read_text())['labels'])
-        x, y, h, _ = split(args.band, crossings.labels['label'], crossings.labels['head'], used)
+        labels = np.minimum(crossings.distance(), len(saved['classes']) - 1)
+        x, y, h, _ = split(args.band, labels, crossings.labels['head'], used)
         confusions = {}
         for head, model in models.items():
             at = h == crossings.heads.index(head)

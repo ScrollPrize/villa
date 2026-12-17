@@ -1,10 +1,11 @@
-"""Train the two 3-class heads (hv, vh) on pooled crossing features.
+"""Train the two heads (hv, vh) on pooled crossing features, classifying the winding distance.
 
 The training data can come from several sources (scrolls): one label file and features directory each, with the
 same heads and classes; the test error is then reported per source too.
 
 Each head is an MLP over the concatenated pools; the heads and classes are the
-label file's (perpendicular: hv / vh, parallel: h / v). With ``--val-band`` the
+label file's (perpendicular: hv / vh, parallel: h / v). The classes are integer winding distances
+(``Crossings.distance``): ``--classes N`` gives 0 .. N - 2 and ``N-1+`` (that distance or more). With ``--val-band`` the
 training crossings whose inner anchor lies in that level-0 z range are held
 out for validation (and those within ``--val-margin`` of it dropped): every
 epoch is scored on them, the epoch with the lowest validation loss is kept,
@@ -23,7 +24,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from dinovol_2.winding.crossings import Crossings
+from dinovol_2.winding.crossings import Crossings, distance_classes
 
 
 
@@ -100,6 +101,8 @@ def main(argv=None):
     parser.add_argument('--features', required=True, nargs='+',
                         help='per label file, the directory with its train.npz and test.npz')
     parser.add_argument('--pools', nargs='+', help='pools to use (default: all in the files)')
+    parser.add_argument('--classes', type=int, default=3,
+                        help='distance classes: 0 .. N - 2 and N-1+ (that distance or more)')
     parser.add_argument('--model', choices=('mlp', 'transformer'), default='mlp')
     parser.add_argument('--hidden', type=int, default=512, help='MLP hidden width, transformer token width')
     parser.add_argument('--layers', type=int, default=1)
@@ -129,9 +132,10 @@ def main(argv=None):
     train, test, kinds = [], [], set()
     for k, (path, root) in enumerate(zip(args.labels, map(Path, args.features))):
         crossings = Crossings.load(path)
-        kinds.add((crossings.heads, crossings.classes))
+        kinds.add((crossings.heads, crossings.meta['kind']))
         labels = crossings.labels
-        y_all, h_all, z_all = labels['label'], labels['head'], labels['anchor_inner'][:, 2]
+        y_all = np.minimum(crossings.distance(), args.classes - 1)
+        h_all, z_all = labels['head'], labels['anchor_inner'][:, 2]
         x, y, h, i = split(root / 'train.npz', y_all, h_all, args.pools)
         if args.exclude:
             keep = ~np.isin(i, np.load(args.exclude)['index'])
@@ -147,8 +151,9 @@ def main(argv=None):
         x, y, h, _ = split(root / 'test.npz', y_all, h_all, args.pools)
         test.append((x, y, h, np.full(len(y), k)))
     if len(kinds) != 1:
-        raise SystemExit('the label files differ in heads or classes')
-    (HEADS, CLASSES), = kinds
+        raise SystemExit('the label files differ in heads or kind')
+    (HEADS, KIND), = kinds
+    CLASSES = distance_classes(args.classes)
     xtr, ytr, htr, val = (np.concatenate(c) for c in zip(*train))
     xte, yte, hte, ste = (np.concatenate(c) for c in zip(*test))
     del train, test
@@ -230,7 +235,7 @@ def main(argv=None):
         report[head] = entry
         state[head] = model.state_dict()
     writer.close()
-    torch.save(dict(heads=state, pools=args.pools, classes=CLASSES, settings=vars(args)), out / 'heads.pt')
+    torch.save(dict(heads=state, pools=args.pools, classes=CLASSES, kind=KIND, settings=vars(args)), out / 'heads.pt')
     (out / 'report.json').write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
 

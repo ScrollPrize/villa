@@ -1,4 +1,4 @@
-"""Score trained streaming classifiers (``train_stream`` runs) on every usable crossing of their test band.
+"""Score trained streaming classifiers (``train_stream`` runs) on every crossing of their test band.
 
 The runs' test set is balanced (a fixed number per head and class); this scores the whole band of the ``--like``
 features run instead - the crossings as they occur there. Per run and head: the error over all crossings, the
@@ -40,7 +40,7 @@ def main(argv=None):
     sampler, _, value_scale = open_sampler(first, crossings)
     like = json.loads((Path(first.like) / 'settings.json').read_text())
     _, band = z_band_split(crossings, like['test_band'], like['margin'])
-    band = np.flatnonzero(band & crossings.usable())
+    band = np.flatnonzero(band)
     labels = np.asarray(L['label'], np.int64)
     heads = np.asarray(L['head'], np.int64)
     loss_fn = [nn.CrossEntropyLoss() for _ in HEADS]

@@ -25,9 +25,6 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-# Anchors closer than this (level-0 voxels) state no direction for crop z.
-MIN_ANCHOR_DISTANCE = 5.0
-
 
 @dataclass
 class Crossings:
@@ -51,9 +48,12 @@ class Crossings:
     def __len__(self):
         return len(self.labels['row'])
 
-    def usable(self):
-        d = np.linalg.norm(self.labels['anchor_outer'] - self.labels['anchor_inner'], axis=1)
-        return d >= MIN_ANCHOR_DISTANCE
+    def distance(self):
+        """Per crossing the integer winding distance the solve put between its two fibers: 0 direct neighbours
+        (perpendicular) or the same winding (parallel), one more per sheet between (the label's ``separation``
+        without the perpendicular half-turn offset)."""
+        offset = 0.5 if self.meta['kind'] == 'perpendicular' else 0.0
+        return np.rint(np.asarray(self.labels['separation']) - offset).astype(np.int64)
 
     def polyline(self, fiber):
         """Points and arc lengths of fiber `fiber` (a position in the fiber table)."""
@@ -64,6 +64,8 @@ class Crossings:
         """(centre, axes) of crossing `k`: axes rows are crop x, y, z as level-0 XYZ unit vectors."""
         centre = self.labels['anchor_inner'][k].astype(np.float64)
         ez = self.labels['anchor_outer'][k] - centre
+        if not np.linalg.norm(ez) > 0:
+            raise ValueError(f'Crossing {k}: the anchors coincide, no direction for crop z')
         ez = ez / np.linalg.norm(ez)
         xyz, arc = self.polyline(self.labels['inner'][k])
         at = float(self.labels['arc_inner'][k])
@@ -132,6 +134,11 @@ def token_masks(segment_sets, grid, patch, sigma, device):
         w = torch.exp(-d2 / (2 * sigma * sigma))
         out.append((w / w.sum()).reshape(grid))
     return torch.stack(out)
+
+
+def distance_classes(count):
+    """Names of `count` distance classes: distances 0 .. count - 2, then ``count-1+`` (that distance or more)."""
+    return tuple(map(str, range(count - 1))) + (f'{count - 1}+',)
 
 
 def z_band_split(crossings, band, margin):
