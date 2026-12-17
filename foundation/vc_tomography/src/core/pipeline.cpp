@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <fstream>
 #include <unistd.h>
 
@@ -2021,12 +2022,15 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     std::vector<char> complete(nsc, prefetched ? 1 : 0);
     std::vector<std::size_t> need(nsc, 0);
     if (!prefetched) {
+        // (sized for the most projections a chunk of this height has only where chunks follow: an isolated one
+        // pins its own)
         for (std::size_t s = 0; s < nsc; ++s) {
             const auto& c = chunks[s].cs;
-            need[s] = std::max(static_cast<std::size_t>(c.p1 - c.p0), raw_capacity(s, DY, m)) * per[s];
+            need[s] = std::max(static_cast<std::size_t>(c.p1 - c.p0), next_hi > next_lo ? raw_capacity(s, DY, m) : 0) * per[s];
             shared[s] = movable(s, c, h_lo, m, per[s], need[s]);
         }
         held.m = -1;   // (held again once `pinned` is complete)
+        if (timing) dbg->stats["pinned_raw_gb"] = static_cast<double>(std::accumulate(need.begin(), need.end(), std::size_t{0})) * sizeof(uint16_t) / 1e9;
     }
     for (std::size_t s = 0; s < nsc; ++s) {
         const auto& c = chunks[s].cs;

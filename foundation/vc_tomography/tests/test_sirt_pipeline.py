@@ -246,6 +246,24 @@ def test_new_rows_read_ahead(tmp_path, device, monkeypatch):
     vc_tomography.release_pinned_memory()
 
 
+def test_isolated_chunk_pins_its_own_windows(tmp_path, device):
+    """a chunk that no other follows asks page-locked memory for its own raw windows alone; one with a next chunk for
+    the most projections any chunk of its height has (the read-ahead's buffers swap)"""
+    if device != "cuda":
+        pytest.skip("only the CUDA path holds the raw windows")
+    scan, *_ = helical_scan(tmp_path)
+    r = recon(scan, device, backprojector="fbp")
+    lo, hi = r.info["doable"]
+    asked = []
+    for h in reversed(range(lo, hi - 1)):   # (descending: no chunk is the one read ahead before it)
+        alone = r.reconstruct(h, h + 1, timing=True)["seconds"]["stat_pinned_raw_gb"]
+        ahead = r.reconstruct(h, h + 1, next=(h + 1, h + 2), timing=True)["seconds"]["stat_pinned_raw_gb"]
+        asked.append((alone, ahead))
+    assert all(0 < a <= b for a, b in asked) and any(a < b for a, b in asked), asked
+    del r
+    vc_tomography.release_pinned_memory()
+
+
 def test_stream_plan_holds_at_most_max_held(tmp_path, device):
     """the frame files a stream plan holds take at most max_held bytes of the stream directory at once, also where
     the next chunk is read ahead (CUDA: a file is fetched while the chunk before its first one computes, and let go
