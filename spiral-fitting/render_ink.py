@@ -233,6 +233,20 @@ def build_full_concat(meshes_dir, meshes, concat_dir, step_size, voxel_size_um):
     return name, os.path.join(concat_dir, name), int(concat_zyxs.shape[1])
 
 
+def resolve_lasagna_device(requested=''):
+    """The --device the full-scroll lasagna flatten runs on.
+
+    An explicit request passes through unchanged (lasagna checks it). Otherwise
+    the first of CUDA, Apple's MPS and the CPU that is available, as the spiral
+    fit picks its own device (devices.fit_device, so FIT_SPIRAL_DEVICE overrides
+    it). lasagna's own --device default is cuda, which it refuses without CUDA.
+    """
+    if requested:
+        return requested
+    from devices import fit_device  # imports torch; only the full-scroll flatten needs it
+    return str(fit_device())
+
+
 def lasagna_flatten(concat_path, flat_path, lasagna_dir, lasagna_config, lasagna_fit_script, device):
     """Flatten a (large, all-windings) concat tifxyz with the lasagna forward flattener and
     write the result as a top-level tifxyz at `flat_path` (meta.json + x/y/z.tif directly).
@@ -483,7 +497,7 @@ def publish_render_tifs(per_mesh_ink, tif_paths):
 @click.option('--lasagna-dir', default='', help='Path to the lasagna repo dir (holds fit.py). Default: <this script>/../lasagna')
 @click.option('--lasagna-config', default='', help='Base lasagna flatten config json. Default: <lasagna-dir>/configs/flatten_fast_nofilter.json')
 @click.option('--lasagna-fit-script', default='', help='Lasagna fit entrypoint run for the full-scroll flatten. Default: _run_flatten_threaded.py if present, else fit.py')
-@click.option('--lasagna-device', default='cuda', show_default=True, help='--device passed to the lasagna flattener for the full-scroll flatten')
+@click.option('--lasagna-device', default='', help='--device passed to the lasagna flattener for the full-scroll flatten. Default: CUDA if available, else the Apple GPU (MPS), else the CPU; FIT_SPIRAL_DEVICE overrides the default')
 def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentation, group_idx, num_slices, num_processes,
          flatten, flatboi_bin, flatten_keep,
          flatten_iters, flatten_energy, flatten_tol, flatten_inpaint, pre_erode,
@@ -607,16 +621,17 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
         else:
             threaded = os.path.join(l_dir, '_run_flatten_threaded.py')
             l_fit = threaded if os.path.exists(threaded) else os.path.join(l_dir, 'fit.py')
+        l_device = resolve_lasagna_device(lasagna_device)
 
         full_name, full_concat, width = build_full_concat(
             meshes_dir, meshes, concat_dir, step_size, voxel_size_um)
         print(f'wrote {full_concat} full-scroll concat '
               f'({len(meshes)} windings, {width}px wide tifxyz mesh)')
-        print(f'Lasagna-flattening full-scroll concat via {l_fit} (config {l_cfg})')
+        print(f'Lasagna-flattening full-scroll concat via {l_fit} (config {l_cfg}, device {l_device})')
         flat_name = full_name + '_flat'
         flat_dest = os.path.join(concat_dir, flat_name)
         try:
-            flat_path = lasagna_flatten(full_concat, flat_dest, l_dir, l_cfg, l_fit, lasagna_device)
+            flat_path = lasagna_flatten(full_concat, flat_dest, l_dir, l_cfg, l_fit, l_device)
             print(f'lasagna-flattened {full_name} -> {flat_path}')
         except subprocess.CalledProcessError as e:
             print(f'{full_name}: WARNING lasagna flatten failed ({e.cmd[0]} exit '
