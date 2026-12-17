@@ -1,0 +1,39 @@
+"""flatten_fast's first-level start (--init profile / aniso) on a synthetic grid whose column spacing drifts."""
+import torch
+
+import flatten_fast
+
+
+def drifting_grid(H=12, W=40):
+    """Flat grid, rows 3 apart, column j to j+1 spaced 2 + 0.1 j apart; one invalid vertex."""
+    cs = 2.0 + 0.1 * torch.arange(W - 1, dtype=torch.float64)
+    x = torch.cat([torch.zeros(1, dtype=torch.float64), cs.cumsum(0)])
+    y = 3.0 * torch.arange(H, dtype=torch.float64)
+    xyz = torch.stack([x[None].expand(H, W), y[:, None].expand(H, W), torch.zeros(H, W, dtype=torch.float64)], -1).float()
+    valid = torch.ones(H, W, dtype=torch.bool)
+    valid[4, 7] = False
+    return xyz, valid, cs
+
+
+def test_profile_start_is_isometric_where_spacing_drifts():
+    xyz, valid, cs = drifting_grid()
+    uv, info = flatten_fast.init_map(xyz, valid, out_step=2.0, profile=True)
+    assert torch.allclose(uv[:, 1:, 1] - uv[:, :-1, 1], (cs / 2.0).float()[None].expand(12, -1), atol=1e-4)
+    assert torch.allclose(uv[1:, :, 0] - uv[:-1, :, 0], torch.full((11, 40), 1.5), atol=1e-4)
+    assert (uv[:, :, 0] == uv[:, :1, 0]).all() and (uv[:, :, 1] == uv[:1, :, 1]).all()   # separable: cannot fold
+    assert info['col_step_p01_p50_p99'][0] < info['col_step_p01_p50_p99'][2]
+
+
+def test_aniso_start_uses_one_step_per_axis():
+    xyz, valid, cs = drifting_grid()
+    uv, info = flatten_fast.init_map(xyz, valid, out_step=2.0, profile=False)
+    d = uv[:, 1:, 1] - uv[:, :-1, 1]
+    assert torch.allclose(d, torch.full_like(d, info['col_step'] / 2.0), atol=1e-4)
+
+
+def test_interval_without_valid_edges_takes_the_median():
+    xyz, valid, cs = drifting_grid()
+    valid[:, 20] = False                       # column intervals 19 and 20 have no valid edge
+    rs, cc = flatten_fast.edge_profiles(xyz, valid)
+    assert not cc.isnan().any() and cc[19] == cc[20]
+    assert abs(float(cc[5]) - float(cs[5])) < 1e-4
