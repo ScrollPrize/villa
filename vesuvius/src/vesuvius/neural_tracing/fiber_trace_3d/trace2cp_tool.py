@@ -5249,6 +5249,12 @@ def fuse_forward_reverse_traces(
     target_zyx: np.ndarray,
     step_voxels: float,
 ) -> NativeTraceFusionResult:
+    """Fuse the paths and report contact between their samples before warping.
+
+    Samples within one tracing step count as overlap. The arc-length score
+    can select a wider gap even when the traces approach elsewhere. In that
+    case the fusion reason describes the bridge at the selected join.
+    """
     start = np.asarray(start_zyx, dtype=np.float32)
     target = np.asarray(target_zyx, dtype=np.float32)
     axis = _unit(target - start)
@@ -5322,6 +5328,7 @@ def fuse_forward_reverse_traces(
     reverse_lengths = reverse_arclengths[reverse_valid_indices].astype(np.float64, copy=False)
 
     gap_factor = 2.0
+    reached_overlap = False
     best: tuple[float, float, float, float, int, int] | None = None
     # Keep the pairwise gap matrix bounded while still vectorizing each chunk.
     max_gap_values = 2_000_000
@@ -5334,6 +5341,8 @@ def fuse_forward_reverse_traces(
             forward_chunk[:, None, :] - reverse_points[None, :, :],
             axis=2,
         )
+        if not reached_overlap:
+            reached_overlap = bool(np.min(gaps) <= step_voxels)
         combined_lengths = forward_length_chunk[:, None] + reverse_lengths[None, :]
         scores = gap_factor * gaps + combined_lengths
         finite_scores = np.isfinite(scores)
@@ -5437,8 +5446,8 @@ def fuse_forward_reverse_traces(
         closest_midpoint_zyx=midpoint.astype(np.float32),
         closest_forward_zyx=closest_forward.astype(np.float32),
         closest_reverse_zyx=closest_reverse.astype(np.float32),
-        reached_overlap=True,
-        reason="pairwise_arc_length_meeting",
+        reached_overlap=reached_overlap,
+        reason="pairwise_arc_length_meeting" if raw_gap <= step_voxels else "pairwise_arc_length_bridge",
     )
 
 
