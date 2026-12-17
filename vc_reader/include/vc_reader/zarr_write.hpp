@@ -303,4 +303,8 @@ Json omeMultiscales(const MultiscalesOptions& options);
 // {"ome": {"version": "0.5", "multiscales": [...]}} for 0.5.
 Json omeZarrAttributes(const MultiscalesOptions& options);
 
+// The vc-delta3d version this build encodes with ("0.3.2"); empty when the build could not tell (an embedding
+// build that brings its own vc-delta3d target).
+std::string delta3dVersion();
+
 }  // namespace vcr::zarr

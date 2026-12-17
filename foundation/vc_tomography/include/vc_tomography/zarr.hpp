@@ -116,8 +116,10 @@ struct AssembledVolume {
 // voxel size also at the top, where readers look for a store's) with every member of the
 // group's attributes but the OME ones ("vc_tomography", "vc_tomography_calibration", the window, the reference
 // volume, whatever the caller's attrs_json adds, and for a volume written in parts "vc_tomography_parts"), the voxel
-// size, the array's origin in the full volume (voxels, z y x) and its shape.
-std::string vc_tomography_record(const std::string& group_attrs_json, double voxel_size_um, const ZarrIndex& origin, const ZarrIndex& shape);
+// size, the array's origin in the full volume (voxels, z y x), its shape and, for vc-delta3d chunks, the codec's
+// version ("vc_delta3d_version"; left out when empty).
+std::string vc_tomography_record(const std::string& group_attrs_json, double voxel_size_um, const ZarrIndex& origin, const ZarrIndex& shape,
+                                 const std::string& delta3d_version = {});
 
 AssembledVolume assemble_parts(const std::string& path, bool allow_gaps = false, bool plan_only = false, int threads = 16,
                                const std::function<void(const std::string&)>& log = {});

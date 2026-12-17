@@ -148,7 +148,7 @@ int usage() {
     return 2;
 }
 
-std::string now_iso() { return command_line::now(command_line::kIso); }
+std::string now_iso() { return command_line::now_utc_iso(); }
 std::string now_tag() { return command_line::now(command_line::kTag); }
 double since(std::chrono::steady_clock::time_point t0) { return command_line::seconds_since(t0); }
 

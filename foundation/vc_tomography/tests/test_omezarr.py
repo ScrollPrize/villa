@@ -1,4 +1,5 @@
 import os
+import re
 
 import numpy as np
 import pytest
@@ -204,6 +205,10 @@ def test_atlas_layout(tmp_path, compression):
     from vc_reader.reader import ZarrReader                    # (a store no catalog knows yet)
     assert ZarrReader.open(str(root), level=1).voxel_size == pytest.approx(4.0)
     record = metadata["vc_tomography_record"]
+    if compression == "vc-delta3d":                         # the codec's version: part of the store's identity
+        assert re.fullmatch(r"\d+\.\d+\.\d+", record["vc_delta3d_version"])
+    else:
+        assert "vc_delta3d_version" not in record
     assert record["origin_zyx"] == [100, 3, 5] and record["voxel_size_um"] == 2.0 and record["shape_zyx"] == list(vol.shape)
     assert record["vc_tomography_calibration"] == {"geometry": "g"}
     if compression == "none":                               # the shards as another reader sees them
@@ -249,5 +254,6 @@ def test_atlas_layout_in_parts_is_the_volume_written_whole(tmp_path):
     metadata = json.loads((merged / "metadata.json").read_text())
     assert metadata["voxel_size_um"] == 2.0
     record = metadata["vc_tomography_record"]
+    assert ("vc_delta3d_version" in record) == (compression == "vc-delta3d")   # (from the parts' records)
     assert [p["z"] for p in record["vc_tomography_parts"]] == [[0, 32], [32, 64], [64, 70]]
     assert record["origin_zyx"] == [100, 3, 5]

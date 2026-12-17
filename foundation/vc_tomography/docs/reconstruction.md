@@ -216,8 +216,10 @@ layout. vc-delta3d is always written lossless (`quant 1`): there is no lossy set
   array's place in the full volume (`origin_zyx`) is in `metadata.json`.
 - `metadata.json` is written last and marks the volume complete. It holds `vc_tomography_record`: every
   `vc_tomography*` attribute (the run, its calibration, the uint8 window, the reference volume, the parts), the
-  voxel size, the origin and the shape. The voxel size is also at the top (`voxel_size_um`), where readers such
-  as vc_reader's `ZarrReader.voxel_size` look for it.
+  voxel size, the origin, the shape and, for vc-delta3d chunks, the codec's version (`vc_delta3d_version`, part
+  of the store's identity in the atlas). The voxel size is also at the top (`voxel_size_um`), where readers such
+  as vc_reader's `ZarrReader.voxel_size` look for it. `vc_tomography.created` is UTC with its zone
+  (`2026-12-08T15:51:49Z`).
 - Parts start on multiples of 2048 slices of the published array, after any z-crop. Then every shard of levels
   0 to 5 lies inside one part and has one writer, and only levels 6 and 7 are left to `vc_tomography_assemble`.
   A part that does not start on a level-0 shard (1024 slices) is refused.

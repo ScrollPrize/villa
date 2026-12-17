@@ -444,6 +444,8 @@ void OmeZarrWriter::close(const std::function<std::function<void()>(int, std::in
             I.skipped += gz * per_slab - kept;
         }
     }
+    // the codec's version, which the stores' identity names (empty: not vc-delta3d)
+    const std::string delta3d_version = I.opt.compression == "vc-delta3d" ? vz::delta3dVersion() : std::string();
     if (I.in_parts) {
         // the record of a part that is in: assemble_parts takes the parts from these
         const vz::Json record{{"part", {I.opt.part[0], I.opt.part[1]}},
@@ -453,6 +455,7 @@ void OmeZarrWriter::close(const std::function<std::function<void()>(int, std::in
                               {"voxel_size_um", I.opt.voxel_size_um},
                               {"origin", {I.opt.origin[0], I.opt.origin[1], I.opt.origin[2]}},
                               {"metadata_json", I.opt.metadata_json},
+                              {"vc_delta3d_version", delta3d_version},
                               {"attrs", vz::Json::parse(I.attrs_text)}};
         const fs::path dir = fs::path(I.path) / kParts;
         fs::create_directories(dir);
@@ -460,17 +463,19 @@ void OmeZarrWriter::close(const std::function<std::function<void()>(int, std::in
         io::write_text_atomic(file.string(), record.dump(1));
     } else if (I.opt.metadata_json) {
         io::write_text_atomic((fs::path(I.path) / "metadata.json").string(),
-                              vc_tomography_record(I.attrs_text, I.opt.voxel_size_um, I.opt.origin, I.shape));
+                              vc_tomography_record(I.attrs_text, I.opt.voxel_size_um, I.opt.origin, I.shape, delta3d_version));
     }
 }
 
-std::string vc_tomography_record(const std::string& group_attrs_json, double voxel_size_um, const ZarrIndex& origin, const ZarrIndex& shape) {
+std::string vc_tomography_record(const std::string& group_attrs_json, double voxel_size_um, const ZarrIndex& origin, const ZarrIndex& shape,
+                                 const std::string& delta3d_version) {
     vz::Json record = vz::Json::parse(group_attrs_json);
     record.erase("ome");
     record.erase("multiscales");
     record["voxel_size_um"] = voxel_size_um;
     record["origin_zyx"] = {origin[0], origin[1], origin[2]};
     record["shape_zyx"] = {shape[0], shape[1], shape[2]};
+    if (!delta3d_version.empty()) record["vc_delta3d_version"] = delta3d_version;
     // voxel_size_um also at the top: readers take a store's voxel size from there (vc_reader's storeMetadata)
     return vz::Json{{"voxel_size_um", voxel_size_um}, {"vc_tomography_record", std::move(record)}}.dump(1) + "\n";
 }
@@ -488,6 +493,7 @@ AssembledVolume assemble_parts(const std::string& path, bool allow_gaps, bool pl
         double voxel_size_um = 0;
         ZarrIndex origin{0, 0, 0};
         bool metadata_json = false;
+        std::string delta3d_version;
     };
     std::vector<Part> parts;
     vcr::Index shape;
@@ -502,6 +508,7 @@ AssembledVolume assemble_parts(const std::string& path, bool allow_gaps, bool pl
             p.voxel_size_um = r.value("voxel_size_um", 0.0);
             if (r.contains("origin")) p.origin = r.at("origin").get<ZarrIndex>();
             p.metadata_json = r.value("metadata_json", false);
+            p.delta3d_version = r.value("vc_delta3d_version", std::string());
             const vcr::Index s = r.at("shape").get<vcr::Index>();
             if (!parts.empty() && s != shape) throw Error("its volume's shape is not the other parts'");
             shape = s;
@@ -592,7 +599,8 @@ AssembledVolume assemble_parts(const std::string& path, bool allow_gaps, bool pl
     if (parts[0].metadata_json) {
         // last: the record (the parts' records are in it, and in the group's attributes: their files go)
         io::write_text_atomic((fs::path(path) / "metadata.json").string(),
-                              vc_tomography_record(attrs.dump(), parts[0].voxel_size_um, parts[0].origin, {shape[0], shape[1], shape[2]}));
+                              vc_tomography_record(attrs.dump(), parts[0].voxel_size_um, parts[0].origin, {shape[0], shape[1], shape[2]},
+                                                   parts[0].delta3d_version));
         fs::remove_all(fs::path(path) / kParts);
         say("metadata.json written");
     }

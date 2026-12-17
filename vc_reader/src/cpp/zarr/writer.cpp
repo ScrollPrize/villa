@@ -769,6 +769,11 @@ void Writer::writeRegion(const Index& start, const Index& shape, const std::uint
     }
 }
 
+#ifndef VC_READER_DELTA3D_VERSION
+#define VC_READER_DELTA3D_VERSION ""
+#endif
+std::string delta3dVersion() { return VC_READER_DELTA3D_VERSION; }
+
 std::optional<std::vector<std::uint8_t>> Writer::encodeChunk(const std::uint8_t* data, std::size_t size) const
 {
     const auto& meta = impl_->meta;
