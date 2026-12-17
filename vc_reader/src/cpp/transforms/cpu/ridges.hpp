@@ -9,20 +9,22 @@ template<class T> VCR_HD inline T derivative(const T* v, std::size_t i, std::siz
     if (x+1 == n) return T(1.5)*v[i] - T(2)*v[i-stride] + T(.5)*v[i-2*stride];
     return (v[i+stride]-v[i-stride])*T(.5);
 }
-VCR_HD inline double response(double* h, int d, double sigma, double gamma, double beta1, double beta2) {
-    double trace=0; for(int j=0;j<d;++j)trace+=h[j*d+j];
-    if(trace==0)return 0;
-    for(int j=0;j<d*d;++j)h[j]*=sigma*sigma;
-    double values[3], vectors[9]; vcr::math::symmetric_eigen(h,d,values,vectors);
-    for(int j=0;j<d;++j)for(int k=j+1;k<d;++k)if(fabs(values[k])<fabs(values[j])) {double tmp=values[j];values[j]=values[k];values[k]=tmp;}
-    if(values[d-1]>0)return 0;
-    double norm=0;for(int j=0;j<d;++j)norm+=values[j]*values[j];
-    const double largest=fabs(values[d-1]), second=fabs(values[d-2]);
-    const double ra=second/(largest==0?1e-10:largest);
-    const double denominator=d==2?largest:sqrt(second*largest);
-    const double rb=fabs(values[0])/(denominator==0?1e-10:denominator);
-    const double beta=d==2?beta1:beta2;
-    return (1-exp(-.5*norm/(gamma*gamma)))*exp(-.5*rb*rb/(beta*beta))*(d==2?1:exp(-.5*ra*ra/(beta1*beta1)));
+template<class T> VCR_HD inline T response(T* h, int d, T sigma, T gamma, T beta1, T beta2) {
+    T trace=0; for(int j=0;j<d;++j)trace+=h[j*d+j];
+    if(trace==T(0))return T(0);
+    const T s2=sigma*sigma;
+    for(int j=0;j<d*d;++j)h[j]*=s2;
+    T values[3]; vcr::math::symmetric_eigenvalues(h,d,values);
+    for(int j=0;j<d;++j)for(int k=j+1;k<d;++k)if(std::fabs(values[k])<std::fabs(values[j])) {T tmp=values[j];values[j]=values[k];values[k]=tmp;}
+    if(values[d-1]>T(0))return T(0);
+    T norm=0;for(int j=0;j<d;++j)norm+=values[j]*values[j];
+    const T largest=std::fabs(values[d-1]), second=std::fabs(values[d-2]);
+    const T ra=second/(largest==T(0)?T(1e-10):largest);
+    const T denominator=d==2?largest:std::sqrt(second*largest);
+    const T rb=std::fabs(values[0])/(denominator==T(0)?T(1e-10):denominator);
+    const T beta=d==2?beta1:beta2;
+    const T shape_exp=rb*rb/(beta*beta)+(d==2?T(0):ra*ra/(beta1*beta1));
+    return (T(1)-std::exp(T(-.5)*norm/(gamma*gamma)))*std::exp(T(-.5)*shape_exp);
 }
 }
 inline Parameters sample(const Ridges& t, const Sample& s, Random& r) {
