@@ -903,10 +903,15 @@ def select_native_inference_weights(
 def _load_native_model(payload, config, args) -> NativeModelBundle:
     """Build a native target model from checkpoint configuration and weights."""
 
+    from vesuvius.models.build.build_network_from_config import (
+        skip_pretrained_backbone_loading,
+    )
+
     _, state = select_native_inference_weights(
         payload, source=args.checkpoint
     )
-    base_model = make_model(config)
+    with skip_pretrained_backbone_loading():
+        base_model = make_model(config)
     load_model_state(base_model, state)
     model = TargetModel(
         base_model.eval(),

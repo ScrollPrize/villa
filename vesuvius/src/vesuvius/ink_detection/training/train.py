@@ -22,6 +22,7 @@ from vesuvius.ink_detection.models.checkpoint import (
     restore_training_state,
 )
 from vesuvius.ink_detection.config import (
+    InkConfig,
     InkDataConfig,
     TrainingConfig,
     resolve_training_mapping,
@@ -81,10 +82,18 @@ def stage_training_request(
             value = dynamic_label.get(key)
             if value in (None, ""):
                 continue
-            path = Path(os.path.expanduser(str(value)))
-            if not path.is_absolute():
-                path = config_path.parent / path
-            dynamic_label[key] = str(path)
+            raw_value = str(value)
+            path = Path(os.path.expanduser(raw_value))
+            resolved_candidate = path if path.is_absolute() else config_path.parent / path
+            if key == "dino_ckpt" and not resolved_candidate.exists():
+                from vesuvius.models.build.pretrained_backbones.dinov2 import (
+                    _resolve_pretrained_spec,
+                )
+
+                if _resolve_pretrained_spec(raw_value) is not None:
+                    dynamic_label[key] = raw_value
+                    continue
+            dynamic_label[key] = str(resolved_candidate)
         authored["dynamic_label"] = dynamic_label
     config = TrainingConfig.from_mapping(resolve_training_mapping(authored))
     checkpoint_path = resolve_checkpoint_path(
@@ -309,6 +318,67 @@ def create_training_scheduler(optimizer, config: TrainingConfig):
     )
 
 
+def resolve_ink_config_for_checkpoint_reload(
+    ink_config: InkConfig, checkpoint: Any
+) -> tuple[InkConfig, bool]:
+    """Hydrate saved ``backbone_model_config`` when resuming/reloading a checkpoint offline."""
+
+    if not isinstance(checkpoint, Mapping):
+        return ink_config, False
+
+    from vesuvius.models.build.build_network_from_config import (
+        checkpoint_has_pretrained_encoders,
+    )
+
+    ckpt_state = checkpoint.get("model")
+    if not checkpoint_has_pretrained_encoders(
+        ckpt_state, ink_config.model.model_config
+    ):
+        return ink_config, False
+
+    if (
+        ink_config.model.pretrained_backbone is not None
+        and "backbone_model_config" not in ink_config.model.model_config
+    ):
+        ckpt_cfg = checkpoint.get("config")
+        ckpt_mc = (
+            ckpt_cfg.get("model_config")
+            if isinstance(ckpt_cfg, Mapping)
+            else checkpoint.get("model_config")
+        )
+        saved_bb_name = (
+            ckpt_mc.get("pretrained_backbone")
+            if isinstance(ckpt_mc, Mapping)
+            else None
+        )
+        if (
+            isinstance(ckpt_mc, Mapping)
+            and ckpt_mc.get("backbone_model_config") is not None
+            and (
+                saved_bb_name is None
+                or str(saved_bb_name) == str(ink_config.model.pretrained_backbone)
+            )
+        ):
+            merged_top = ink_config.to_mapping()
+            merged_mc = dict(merged_top.get("model_config") or {})
+            merged_mc["backbone_model_config"] = deepcopy(
+                dict(ckpt_mc["backbone_model_config"])
+            )
+            for decoder_key in (
+                "pretrained_decoder_type",
+                "pretrained_decoder_blocks",
+                "pretrained_decoder_skips",
+            ):
+                if ckpt_mc.get(decoder_key) is not None:
+                    merged_mc.setdefault(
+                        decoder_key, deepcopy(ckpt_mc[decoder_key])
+                    )
+            merged_top["model_config"] = merged_mc
+            ink_config = InkConfig.from_mapping(merged_top)
+
+    return ink_config, True
+
+
 def initialize_training_model(model, config: TrainingConfig) -> None:
     """Apply He initialization only when no pretrained backbone is configured."""
 
@@ -356,6 +426,26 @@ def build_training_checkpoint_payload(
     validation_metrics: Mapping | None = None,
 ) -> dict:
     canonical = config.to_mapping()
+    canonical.setdefault("mixed_precision", config.mixed_precision)
+    unwrapped_model = (
+        accelerator.unwrap_model(model)
+        if hasattr(accelerator, "unwrap_model")
+        else model
+    )
+    inner_network = getattr(unwrapped_model, "network", unwrapped_model)
+    final_cfg = getattr(inner_network, "final_config", None) or {}
+    backbone_model_config = final_cfg.get("backbone_model_config")
+    if backbone_model_config is not None:
+        model_cfg = dict(canonical.get("model_config") or {})
+        model_cfg["backbone_model_config"] = deepcopy(dict(backbone_model_config))
+        for decoder_key in (
+            "pretrained_decoder_type",
+            "pretrained_decoder_blocks",
+            "pretrained_decoder_skips",
+        ):
+            if final_cfg.get(decoder_key) is not None:
+                model_cfg.setdefault(decoder_key, deepcopy(final_cfg[decoder_key]))
+        canonical["model_config"] = model_cfg
     run = None if wandb_module is None else wandb_module.run
     payload = {
         "model": accelerator.get_state_dict(model),
@@ -597,7 +687,15 @@ def _run_training(request: TrainingRequest) -> int:
         **dataloader_kwargs,
     )
 
-    model = make_model(config.ink)
+    from vesuvius.models.build.build_network_from_config import (
+        skip_pretrained_backbone_loading,
+    )
+
+    ink_for_build, skip_backbone_load = resolve_ink_config_for_checkpoint_reload(
+        config.ink, request.checkpoint
+    )
+    with skip_pretrained_backbone_loading(enabled=skip_backbone_load):
+        model = make_model(ink_for_build)
     optimizer = create_training_optimizer(model, config)
     scheduler = create_training_scheduler(optimizer, config)
     initialize_training_model(model, config)

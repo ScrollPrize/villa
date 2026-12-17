@@ -24,7 +24,10 @@ from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 from vesuvius.data.vc_dataset import VCDataset
 from vc_reader.reader import ObjectStore, ZarrWriter, open_zarr
 from pathlib import Path
-from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+from vesuvius.models.build.build_network_from_config import (
+    NetworkFromConfig,
+    skip_pretrained_backbone_loading,
+)
 from vesuvius.models.run.external_models.load_resnet import try_load_external_resnet34_model
 from vesuvius.models.run.tta import infer_with_tta
 from vesuvius.models.run.patch_writer import BoundedPatchWriter
@@ -80,6 +83,12 @@ def _normalize_train_py_model_config(checkpoint_data):
     else:
         model_config.setdefault('enable_deep_supervision', False)
 
+    if 'autoconfigure' in legacy_config:
+        model_config.setdefault('autoconfigure', bool(legacy_config['autoconfigure']))
+
+    if 'freeze_encoder' in legacy_config:
+        model_config.setdefault('freeze_encoder', bool(legacy_config['freeze_encoder']))
+
     return model_config
 
 
@@ -99,16 +108,83 @@ def _select_train_py_state_dict(checkpoint_data):
     return checkpoint_data.get('model', checkpoint_data), 'model'
 
 
+_LEGACY_NORMALIZATION_STRING_ALIASES = {
+    'mad': 'robust_mad',
+    'min_max': 'minmax',
+    'percentile_min_max': 'percentile_minmax',
+    'clipped_minmax': 'percentile_minmax',
+    'clipped_min_max': 'percentile_minmax',
+    'robust_percentile': 'robust_percentile_span',
+    'percentile_span': 'robust_percentile_span',
+    'identity': 'none',
+}
+
+
+from collections.abc import Mapping
+
+_INK_CHECKPOINT_MODES = frozenset({'flat', 'full_3d', 'full_3d_single_wrap'})
+
+
+def _resolve_inferer_amp_dtype(requested: str | None, checkpoint_data=None) -> tuple[bool, torch.dtype | None]:
+    mode = 'auto' if requested is None else str(requested).strip().lower()
+    if mode in ('none', 'no', 'off', 'false', 'fp32', 'float32'):
+        return False, None
+    if mode in ('default', 'fp16', 'float16', 'half'):
+        return True, torch.float16
+    if mode in ('bf16', 'bfloat16'):
+        return True, torch.bfloat16
+    if mode != 'auto':
+        raise ValueError(
+            f"Invalid amp_dtype {requested!r}. Must be one of: auto, default, fp16, bf16, none."
+        )
+    if isinstance(checkpoint_data, dict):
+        cfg = checkpoint_data.get('config')
+        if isinstance(cfg, dict) and cfg.get('mixed_precision') is not None:
+            mp = str(cfg['mixed_precision']).strip().lower()
+            if mp in ('bf16', 'bfloat16'):
+                return True, torch.bfloat16
+            if mp in ('fp16', 'float16', 'half'):
+                return True, torch.float16
+            if mp in ('no', 'none', 'off', 'false', 'disabled'):
+                return False, None
+    return True, torch.float16
+
+
 def _checkpoint_normalization_scheme(checkpoint_data):
     if 'normalization_scheme' in checkpoint_data:
         return checkpoint_data['normalization_scheme']
     legacy_config = checkpoint_data.get('config')
     if not isinstance(legacy_config, dict):
         return None
-    image_normalization = legacy_config.get('image_normalization')
-    if image_normalization == 'percentile_minmax':
-        return 'percentile_minmax'
-    return image_normalization
+    if 'image_normalization' in legacy_config and legacy_config['image_normalization'] is not None:
+        image_normalization = legacy_config['image_normalization']
+        if isinstance(image_normalization, str):
+            norm_str = image_normalization.strip().lower()
+            return _LEGACY_NORMALIZATION_STRING_ALIASES.get(norm_str, norm_str)
+        if isinstance(image_normalization, Mapping):
+            raw_mode = str(image_normalization.get('mode', 'robust_mad')).strip().lower()
+            mode = _LEGACY_NORMALIZATION_STRING_ALIASES.get(raw_mode, raw_mode)
+            if mode == 'robust':
+                mode = 'robust_mad'
+            lower = float(image_normalization.get('percentile_lower', 1.0))
+            upper = float(image_normalization.get('percentile_upper', 99.0))
+            if mode in ('none', 'minmax'):
+                return mode
+            if (
+                mode in ('robust_mad', 'percentile_minmax', 'robust_percentile_span')
+                and lower == 1.0
+                and upper == 99.0
+            ):
+                return mode
+            return dict(image_normalization)
+        return image_normalization
+    if (
+        str(legacy_config.get('mode', '')).strip().lower() in _INK_CHECKPOINT_MODES
+        and 'model_type' in legacy_config
+        and 'targets' in legacy_config
+    ):
+        return 'robust_mad'
+    return None
 
 
 _NNUNET_NORMALIZATION_MAP = {
@@ -351,6 +427,7 @@ class Inferer():
                  bbox: [list, tuple] = None,
                  chunk_cache_mb: int = 0,
                  in_memory_blend: dict = None,
+                 amp_dtype: str = 'auto',
                  ):
         print(f"Initializing Inferer with output_dir: '{output_dir}'")
         if output_dir and not output_dir.strip():
@@ -386,6 +463,8 @@ class Inferer():
         self.max_patches = max_patches
         self.bbox = tuple(bbox) if bbox is not None else None
         self.chunk_cache_mb = chunk_cache_mb
+        self.amp_dtype = 'auto' if amp_dtype is None else str(amp_dtype).strip().lower()
+        self._autocast_enabled, self._autocast_dtype = _resolve_inferer_amp_dtype(self.amp_dtype, None)
         # When set, patches are blended in RAM and written straight to
         # in_memory_blend['output_path'] instead of to logits_part_*.zarr (see InMemoryBlender).
         self.in_memory_blend = dict(in_memory_blend) if in_memory_blend else None
@@ -653,6 +732,10 @@ class Inferer():
             raise ValueError("No model configuration found in checkpoint")
         
         # Extract normalization info if present
+        if isinstance(checkpoint_data, dict):
+            self._autocast_enabled, self._autocast_dtype = _resolve_inferer_amp_dtype(
+                getattr(self, 'amp_dtype', 'auto'), checkpoint_data
+            )
         checkpoint_normalization = _checkpoint_normalization_scheme(checkpoint_data)
         if checkpoint_normalization:
             self.model_normalization_scheme = checkpoint_normalization
@@ -683,8 +766,9 @@ class Inferer():
         
         mgr = MinimalConfigManager(model_config)
         
-        # Build model using NetworkFromConfig
-        model = NetworkFromConfig(mgr)
+        # Build model using NetworkFromConfig (skip SSL weight download since full state_dict is loaded next)
+        with skip_pretrained_backbone_loading():
+            model = NetworkFromConfig(mgr)
         model = model.to(self.device)
         
         # Load weights
@@ -884,7 +968,12 @@ class Inferer():
             # (float) should be the same". Ask for the dtype the model can
             # actually consume.
             return_as_type=(
-                "np.float16" if self.device.type == "cuda"
+                "np.float16"
+                if (
+                    self.device.type == "cuda"
+                    and getattr(self, "_autocast_enabled", True)
+                    and getattr(self, "_autocast_dtype", torch.float16) == torch.float16
+                )
                 else "np.float32"
             ),
         )
@@ -1191,8 +1280,15 @@ class Inferer():
                     if non_empty_indices:
                         non_empty_input = input_batch[non_empty_indices]
 
+                        use_autocast = (
+                            self.device.type == 'cuda'
+                            and getattr(self, '_autocast_enabled', True)
+                        )
+                        autocast_dtype = getattr(self, '_autocast_dtype', torch.float16)
                         with torch.inference_mode(), torch.amp.autocast(
-                                self.device.type, enabled=(self.device.type == 'cuda')):
+                                self.device.type,
+                                dtype=autocast_dtype if use_autocast else None,
+                                enabled=use_autocast):
                             if self.do_tta:
                                 non_empty_output = infer_with_tta(
                                     self.model,
@@ -1355,9 +1451,12 @@ def build_parser():
     parser.add_argument('--batch_size', type=int, default=1, help='Batch size for inference')
     parser.add_argument('--patch_size', type=str, default=None, 
                       help='Optional: Override patch size, comma-separated (e.g., "192,192,192"). If not provided, uses the model\'s default patch size.')
+    parser.add_argument('--amp_dtype', type=str, default='auto',
+                      choices=['auto', 'default', 'fp16', 'bf16', 'none'],
+                      help='CUDA autocast precision: auto (follow checkpoint mixed_precision, else fp16), fp16, bf16, or none.')
     parser.add_argument('--save_softmax', action='store_true', help='Save softmax outputs')
     parser.add_argument('--normalization', type=str, default='instance_zscore',
-                      help='Normalization scheme (instance_zscore, global_zscore, instance_minmax, percentile_minmax, ct, none)')
+                      help='Normalization scheme (instance_zscore, global_zscore, instance_minmax, minmax, rescale_to_01, divide, percentile_minmax, robust, robust_mad, ct, none)')
     parser.add_argument('--device', type=str, default=None,
                         help='Device to use (cuda, mps, cpu). Default: cuda, then mps, then cpu')
     parser.add_argument('--num_workers', type=int, default=4,
@@ -1485,38 +1584,44 @@ def main():
         }
 
     print("\n--- Initializing Inferer ---")
-    inferer = Inferer(
-        model_path=args.model_path,
-        input_dir=args.input_dir,
-        output_dir=args.output_dir,
-        tta_type=args.tta_type,
-        do_tta=not args.disable_tta,
-        num_parts=args.num_parts,
-        part_id=args.part_id,
-        overlap=args.overlap,
-        batch_size=args.batch_size,
-        patch_size=patch_size,  # Will use model's patch size if None
-        save_softmax=args.save_softmax,
-        normalization_scheme=args.normalization,
-        device=args.device,
-        num_dataloader_workers=args.num_workers,
-        writer_workers=args.writer_workers,
-        verbose=args.verbose,
-        skip_empty_patches=args.skip_empty_patches,  # Skip empty patches flag
-        # Pass Volume-specific parameters to VCDataset
-        # Pass Zarr compression settings
-        compressor_name=args.zarr_compressor,
-        compression_level=args.zarr_compression_level,
-        # Pass Hugging Face parameters
-        hf_token=args.hf_token,
-        model_type=args.model_type,
-        input_anon=args.input_anon,
-        model_cache_dir=args.model_cache_dir,
-        max_patches=args.max_patches,
-        bbox=bbox,
-        chunk_cache_mb=args.chunk_cache_mb,
-        in_memory_blend=in_memory_blend,
-    )
+    try:
+        inferer = Inferer(
+            model_path=args.model_path,
+            input_dir=args.input_dir,
+            output_dir=args.output_dir,
+            tta_type=args.tta_type,
+            do_tta=not args.disable_tta,
+            num_parts=args.num_parts,
+            part_id=args.part_id,
+            overlap=args.overlap,
+            batch_size=args.batch_size,
+            patch_size=patch_size,  # Will use model's patch size if None
+            save_softmax=args.save_softmax,
+            normalization_scheme=args.normalization,
+            device=args.device,
+            num_dataloader_workers=args.num_workers,
+            writer_workers=args.writer_workers,
+            verbose=args.verbose,
+            skip_empty_patches=args.skip_empty_patches,  # Skip empty patches flag
+            # Pass Volume-specific parameters to VCDataset
+            # Pass Zarr compression settings
+            compressor_name=args.zarr_compressor,
+            compression_level=args.zarr_compression_level,
+            # Pass Hugging Face parameters
+            hf_token=args.hf_token,
+            model_type=args.model_type,
+            input_anon=args.input_anon,
+            model_cache_dir=args.model_cache_dir,
+            max_patches=args.max_patches,
+            bbox=bbox,
+            chunk_cache_mb=args.chunk_cache_mb,
+            in_memory_blend=in_memory_blend,
+            amp_dtype=args.amp_dtype,
+        )
+    except ValueError as init_e:
+        print(f"\n--- Inference Initialization Failed ---")
+        print(f"Error: {init_e}", file=sys.stderr)
+        return 1
 
     try:
         print("\n--- Starting Inference ---")
