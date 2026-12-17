@@ -231,6 +231,12 @@ def load_model(
         model.to(device)
         incompat = model.load_state_dict(state_dict, strict=False)
         if incompat.missing_keys or incompat.unexpected_keys:
+            if os.getenv("ALLOW_PARTIAL_CHECKPOINT", "0") != "1":
+                raise RuntimeError(
+                    f"Checkpoint does not match the model: {len(incompat.missing_keys)} missing keys "
+                    f"(first {incompat.missing_keys[:3]}), {len(incompat.unexpected_keys)} unexpected keys "
+                    f"(first {incompat.unexpected_keys[:3]}). Set ALLOW_PARTIAL_CHECKPOINT=1 to load anyway."
+                )
             logger.warning(
                 "Checkpoint load completed with %s missing and %s unexpected keys",
                 len(incompat.missing_keys),
