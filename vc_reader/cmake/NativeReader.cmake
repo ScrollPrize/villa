@@ -11,8 +11,15 @@ find_package(ZLIB REQUIRED)
 find_package(TIFF REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
+# The vc-delta3d version the reader encodes with is stated in the stores it writes (vcr::zarr::delta3dVersion()):
+# an installed package's version, else the fetched source's own project() version; unknown ("") when an embedding
+# build brings its own target.
+set(VC_READER_DELTA3D_VERSION "")
 if(NOT TARGET vc_delta3d::vc_delta3d)
     find_package(vc_delta3d 0.3.2 CONFIG QUIET)
+    if(vc_delta3d_FOUND)
+        set(VC_READER_DELTA3D_VERSION "${vc_delta3d_VERSION}")
+    endif()
 endif()
 if(NOT TARGET vc_delta3d::vc_delta3d)
     include(FetchContent)
@@ -24,6 +31,9 @@ if(NOT TARGET vc_delta3d::vc_delta3d)
         GIT_TAG v0.3.2)
     include("${CMAKE_CURRENT_LIST_DIR}/FetchDelta3D.cmake")
     vc_fetch_delta3d()
+    FetchContent_GetProperties(vc_delta3d SOURCE_DIR _vc_delta3d_source)
+    file(STRINGS "${_vc_delta3d_source}/CMakeLists.txt" _vc_delta3d_project REGEX "^project\\(vc_delta3d VERSION [0-9.]+")
+    string(REGEX REPLACE ".*VERSION ([0-9.]+).*" "\\1" VC_READER_DELTA3D_VERSION "${_vc_delta3d_project}")
 endif()
 if(TARGET vc_delta3d)
     set_target_properties(vc_delta3d PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -73,6 +83,7 @@ target_sources(vc_reader_native PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/store.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/store_metadata.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/cpp/zarr/writer.cpp")
+target_compile_definitions(vc_reader_native PRIVATE "VC_READER_DELTA3D_VERSION=\"${VC_READER_DELTA3D_VERSION}\"")
 # CPU and CUDA composites evaluate the same unfused float32 formulas (the kernels
 # build with --fmad=false). Every translation unit holding a copy of the shared inline
 # surface math (grid/points.hpp) is unfused too: the linker keeps any one copy, and a
