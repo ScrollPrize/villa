@@ -51,13 +51,13 @@ class Classifier:
             self.class_names = tuple(saved['classes'])
             self.masks, self.models = trained_heads(saved, device)
             features = json.loads((Path(saved['settings']['features'][0]) / 'settings.json').read_text())
-            self.kind, self.window, self.embedding = 'pools', features['window'], features['embedding']
+            self.kind, self.window = 'pools', features['window']
         else:
             from dinovol_2.winding.train_stream import trained_model
             s, self.model = trained_model(run, len(heads), len(classes), device)
             if s.input != 'tokens':
                 raise SystemExit(f'{run}: only token-crop runs stream (input {s.input})')
-            self.kind, self.crop, self.sigma_tokens, self.embedding = 'crops', s.crop, s.sigma_tokens, s.embedding
+            self.kind, self.crop, self.sigma_tokens = 'crops', s.crop, s.sigma_tokens
 
     def stream_options(self):
         if self.kind == 'pools':
@@ -95,7 +95,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('run', help='a train run (heads.pt) or train_stream run (model.pt)')
     parser.add_argument('--crossings', required=True, help='fiber_winding_labels --order sign output (directory)')
-    parser.add_argument('--embedding', help="dinovol-embeddings/1 zarr of the scan (default: the run's)")
+    parser.add_argument('--embedding', required=True, help='dinovol-embeddings/1 zarr of the scan the crossings are in')
     parser.add_argument('--volume', required=True, help='the scan the embedding was computed from (level placement)')
     parser.add_argument('--cache-dir', required=True)
     parser.add_argument('--out', required=True)
@@ -114,7 +114,7 @@ def main(argv=None):
     HEADS = crossings.heads
     classifier = Classifier(args.run, HEADS, crossings.classes, device)
     CLASSES = classifier.class_names
-    embedding = args.embedding or classifier.embedding
+    embedding = args.embedding
     index = np.arange(args.limit or len(crossings))
     stream = crossing_stream(crossings, index, embedding=embedding,
                              placement=level_placement(embedding, args.volume, args.cache_dir),
