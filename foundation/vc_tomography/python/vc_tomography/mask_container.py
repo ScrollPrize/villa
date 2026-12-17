@@ -57,7 +57,11 @@ def geom(full_manifest, preview_manifest, B=None):
     return dict(B=B, lo_s=lo_s, hi_s=hi_s, n_s=n_s, lo_b=lo_b, hi_b=hi_b, n_b=n_b, v_um=v_um,
                 tz=B * lo_b + (B - 1) / 2 - lo_s, txy=(n_s - 1) / 2 - B * (n_b - 1) / 2,
                 rot_s=f["provenance"].get("resolved_rot_center"), rot_b=b["provenance"].get("resolved_rot_center"),
-                fp_s=f.get("calibration", {}).get("fingerprint"), fp_b=b.get("calibration", {}).get("fingerprint"))
+                # the geometry's identity is the sha256 of its file as read (a preview made with --set geometry=FILE
+                # records the full run's); calibration.fingerprint is the intensity calibration's, which a binned
+                # preview makes from its own darks and flats
+                fp_s=f["provenance"].get("geometry", {}).get("sha256"), fp_b=b["provenance"].get("geometry", {}).get("sha256"),
+                ifp_s=f.get("calibration", {}).get("fingerprint"), ifp_b=b.get("calibration", {}).get("fingerprint"))
 
 
 def binned_shape(g):
@@ -93,6 +97,9 @@ def write(out, fin, g, provenance=None):
     """Write the container (replacing anything at `out`); returns its .zattrs."""
     fin = np.asarray(fin)
     assert fin.shape == binned_shape(g), (fin.shape, binned_shape(g))
+    if g.get("fp_s") and g.get("fp_b") and g["fp_s"] != g["fp_b"]:
+        # the placement holds only for one geometry: a mask from a preview of another one lands in the wrong place
+        raise ValueError(f"the preview was reconstructed with geometry {g['fp_b']}, the full run with {g['fp_s']}")
     B, v = g["B"], g["v_um"]
     if os.path.exists(out):
         shutil.rmtree(out)
@@ -129,6 +136,7 @@ def write(out, fin, g, provenance=None):
                                                              f"({B}k+{g['tz']}, {B}i+{g['txy']}, {B}j+{g['txy']})"},
                     "semantics": "nearest (every binned slice stored)", "values": "uint8 1 = keep, 0 = masked out",
                     "geometry_fingerprint_full": g.get("fp_s"), "geometry_fingerprint_preview": g.get("fp_b"),
+                    "intensity_fingerprint_full": g.get("ifp_s"), "intensity_fingerprint_preview": g.get("ifp_b"),
                     "kept_voxels_binned": int(u8.sum()), **(provenance or {})}}
     _dump(attrs, f"{out}/.zattrs", indent=1)
     return attrs
