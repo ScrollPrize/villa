@@ -172,6 +172,32 @@ def scaffold_reference_settings(config):
     return dict(constraints=reference['constraints'],windings=reference['windings'],file_weights=weights,weights=own,pieces=pieces)
 
 
+def read_scaffold_reference(reference):
+    """The scaffold side of a ``scaffold_reference``: the cross-constraint rows of ``constraints`` (the
+    ``field_comparison`` dump of ``vc_scaffold_solve``, 11 float64 columns: scaffold fiber, volume fiber, kind
+    (SCAFFOLD_REFERENCE_KINDS), target, weight, winding distance, placed, step, residual, two arcs), the volume
+    fiber ids its column 1 indexes, the scaffold's windings, and each scaffold fiber's piece: -1 outside the
+    scaffold's largest component, pieces numbered from the one with the most fibers (the origin of the
+    scaffold's numbering)."""
+    constraints=Path(reference['constraints'])
+    names=json.loads(Path(str(constraints)+'.json').read_text())
+    solved=json.loads(Path(reference['windings']).read_text())
+    if list(solved['ids'])!=list(names['scaffold']):raise ValueError('scaffold_reference: the windings and the constraints name different scaffold fibers')
+    winding=np.asarray(solved['selected_winding'],np.int64);component=np.asarray(solved['component'],np.int64)
+    largest=np.bincount(component-component.min()).argmax()+component.min()
+    group=np.zeros(len(winding),np.int64)
+    if reference.get('pieces')=='fibers':group=np.arange(len(winding))
+    elif reference.get('pieces'):
+        grouped=json.loads(Path(reference['pieces']).read_text())
+        if list(grouped['ids'])!=list(solved['ids']):raise ValueError('scaffold_reference: pieces and windings name different scaffold fibers')
+        group=np.asarray(grouped['component'],np.int64)
+    labels,inverse,size=np.unique(group[component==largest],return_inverse=True,return_counts=True)
+    rank=np.empty(len(labels),np.int64);rank[np.argsort(-size,kind='stable')]=np.arange(len(labels))
+    piece=np.full(len(winding),-1,np.int64);piece[component==largest]=rank[inverse]
+    return dict(rows=np.fromfile(constraints).reshape(-1,11),volume=list(names['volume']),scaffold=list(solved['ids']),
+                winding=winding,piece=piece,pieces=int(len(labels)))
+
+
 def scaffold_reference_arcs(reference,ids,weights):
     """The scaffold's cross constraints as arcs to the scaffold's nodes (indices from ``len(ids)``): one
     node, or with ``pieces`` one per piece (``report['nodes']`` of them; ``report['piece']`` is each
@@ -180,37 +206,22 @@ def scaffold_reference_arcs(reference,ids,weights):
     The scaffold is solved: fiber s sits at winding w_s, so "volume fiber v is t windings from s"
     states the step from the node of s to v as w_s + t, an equation or one-sided as the crossing
     is. The evidence of each crossing stays; its type weight becomes this stage's."""
-    constraints=Path(reference['constraints'])
-    names=json.loads(Path(str(constraints)+'.json').read_text())
-    solved=json.loads(Path(reference['windings']).read_text())
-    if list(solved['ids'])!=list(names['scaffold']):raise ValueError('scaffold_reference: the windings and the constraints name different scaffold fibers')
-    winding=np.asarray(solved['selected_winding'],np.int64);component=np.asarray(solved['component'],np.int64)
-    largest=np.bincount(component-component.min()).argmax()+component.min()
-    rows=np.fromfile(constraints).reshape(-1,11)
+    scaffold_side=read_scaffold_reference(reference)
+    rows,winding,piece=scaffold_side['rows'],scaffold_side['winding'],scaffold_side['piece']
     scaffold=rows[:,0].astype(np.int64);kind=rows[:,2].astype(np.int64)
     position={str(fiber):index for index,fiber in enumerate(np.asarray(ids).tolist())}
-    node=np.array([position.get(fiber,-1) for fiber in names['volume']],np.int64)[rows[:,1].astype(np.int64)]
+    node=np.array([position.get(fiber,-1) for fiber in scaffold_side['volume']],np.int64)[rows[:,1].astype(np.int64)]
     K=SCAFFOLD_REFERENCE_KINDS;written=reference['file_weights'];weights={**weights,**reference.get('weights',{})}
     scale=np.zeros(len(rows))
     for name,code,type_weight in (('perpendicular',K['perpendicular'],weights['perpendicular']),('parallel',K['parallel'],weights['parallel']),
                                   ('sign',K['sign_at_least'],weights['sign']),('sign',K['sign_at_most'],weights['sign'])):
         if written[name]>0:scale[kind==code]=type_weight/written[name]
-    use=(component[scaffold]==largest)&(node>=0)&(scale>0)
+    use=(piece[scaffold]>=0)&(node>=0)&(scale>0)
     side=np.where(kind==K['sign_at_least'],1,np.where(kind==K['sign_at_most'],-1,0))
-    report=dict(scaffold_fibers=int((component==largest).sum()),constraints=int(len(rows)),used=int(use.sum()),
+    report=dict(scaffold_fibers=int((piece>=0).sum()),constraints=int(len(rows)),used=int(use.sum()),
                 equations=int((use&(side==0)).sum()),sign_constraints=int((use&(side!=0)).sum()),
-                volume_fibers=int(len(np.unique(node[use]))),outside_graph=int((node<0).sum()))
-    group=np.zeros(len(winding),np.int64)
-    if reference.get('pieces')=='fibers':group=np.arange(len(winding))
-    elif reference.get('pieces'):
-        grouped=json.loads(Path(reference['pieces']).read_text())
-        if list(grouped['ids'])!=list(solved['ids']):raise ValueError('scaffold_reference: pieces and windings name different scaffold fibers')
-        group=np.asarray(grouped['component'],np.int64)
-    # Pieces numbered from the one with the most fibers (the origin of the scaffold's numbering).
-    labels,inverse,size=np.unique(group[component==largest],return_inverse=True,return_counts=True)
-    rank=np.empty(len(labels),np.int64);rank[np.argsort(-size,kind='stable')]=np.arange(len(labels))
-    piece=np.full(len(winding),-1,np.int64);piece[component==largest]=rank[inverse]
-    report.update(nodes=int(len(labels)),piece=piece.tolist())
+                volume_fibers=int(len(np.unique(node[use]))),outside_graph=int((node<0).sum()),
+                nodes=scaffold_side['pieces'],piece=piece.tolist())
     return dict(a=len(ids)+piece[scaffold[use]],b=node[use],target=(winding[scaffold]+rows[:,3].astype(np.int64))[use],
                 weight=(rows[:,4]*scale)[use],side=side[use]),report
 
