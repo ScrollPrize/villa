@@ -37,6 +37,13 @@ void blend_region(const CanvasDisc* discs, int count, int focus, SliceRoi region
     each(static_cast<std::size_t>(region.y1 - region.y0) * (region.x1 - region.x0),
          elementwise::BlendRegion{discs, count, focus, region, output, image, result}, as_stream(stream));
 }
+void reference_rows(const ReferenceView* views, const float* s, const float* w, const float* fan, double fan_rows, int n_ref, int n, double rot_center, double per_pixel, int taper,
+                    int n_rows, int width, float part, float* out_s, float* out_w, void* stream) {
+    each(static_cast<std::size_t>(n_rows) * width, elementwise::ReferenceRows{views, s, w, fan, fan_rows, n_ref, n, rot_center, per_pixel, taper, width, part, out_s, out_w}, as_stream(stream));
+}
+void place_reference(const float* ref_s, const float* ref_w, float air, float gain, float curve, float share, std::size_t count, float* sums, float* weights, void* stream) {
+    each(count, elementwise::PlaceReference{ref_s, ref_w, air, gain, curve, share, sums, weights}, as_stream(stream));
+}
 void fold_opposite(float* S, int n_rows, int width, void* stream) {
     each(static_cast<std::size_t>(n_rows / 2) * width, elementwise::FoldOpposite{S, n_rows / 2, width}, as_stream(stream));
 }

@@ -65,6 +65,7 @@ vc::fiber_tracer::FiberTraceConstraintConfig extractionOptions(
     options.localMovingProjectionWindows=cfg.value("moving_projection_windows",true);
     options.localPerpendicularProjectionIterations=cfg.value("perpendicular_iterations",16u);
     options.pairOwnedGeometry=cfg.value("pair_owned_geometry",false);
+    options.maximumDistanceBaseVoxels=cfg.value("maximum_distance_base_voxels",options.maximumDistanceBaseVoxels);
     return options;
 }
 

@@ -25,6 +25,18 @@ def mirror(w, rot):
     return out
 
 
+@pytest.mark.parametrize("start", [3, 15])
+def test_consecutive_missing_views_interpolate_across_turn_boundary(device, start):
+    n = 16
+    values = np.broadcast_to(np.arange(n, dtype=np.float32)[:, None, None], (n, 1, 5)).copy()
+    weights = np.ones_like(values)
+    gap = (start + np.arange(3)) % n
+    weights[gap] = 0
+    signal, _ = _core.rebalance_turns(values, weights, n, 2., device=device)
+    donors = [(start - 1) % n, (start + 3) % n]
+    np.testing.assert_array_equal(signal[gap, 0, 2], np.linspace(*donors, 5)[1:-1])
+
+
 def test_rebalance_turns(device):
     rng = np.random.default_rng(1)
     turn, n_proj, rows, cols, rot = 8, 21, 3, 11, 6.0
@@ -35,13 +47,14 @@ def test_rebalance_turns(device):
     W[12] = 0                                    # a row without anything, whose angle rows 4 and 20 record
     W[[5, 13]] = 0                               # an angle nothing records (row 21 would be the third)
     r, w = _core.rebalance_turns(R, W, turn, rot, device=device)
-    # the empty angle: its first row takes the mean of the rows of the angles either side, of each angle the row with
-    # the largest weight in its mid-row
-    peak = W[:, rows // 2].max(1)
-    best = lambda angle: max((i for i in range(angle, n_proj, turn) if peak[i] > 0), key=lambda i: (peak[i], -i))
-    assert best(4) in (4, 20) and best(6) in (6, 14)
+    # At each height the empty angle takes the mean of its strongest left and right neighbours.
     Rf, Wf = R.copy(), W.copy()
-    Rf[5], Wf[5] = 0.5 * (R[best(4)] + R[best(6)]), 0.5 * (W[best(4)] + W[best(6)])
+    for y in range(rows):
+        peaks = W[:, y].max(axis=1)
+        left = 4 + turn * np.argmax(peaks[4::turn])
+        right = 6 + turn * np.argmax(peaks[6::turn])
+        Rf[5, y] = 0.5 * (R[left, y] + R[right, y])
+        Wf[5, y] = 0.5 * (W[left, y] + W[right, y])
     np.testing.assert_allclose(r[5], Rf[5], rtol=1e-6)
     # samples without weight take the value of the row whole turns away whose weight there is largest
     ref = Rf.copy()
@@ -113,7 +126,7 @@ def smooth_border(nr=NR, nd=ND, rows=5.0):
     return np.repeat((0.5 - 0.5 * np.cos(np.pi * t))[:, None], nd, 1).astype(np.float32)
 
 
-def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), gain=1.0, name="blobs", weight=None, nr=NR):
+def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), gain=1.0, name="blobs", weight=None, nr=NR, exposure=0.):
     """Gaussian blobs, the same at every height, in a helix of `per_turn` projections per turn that travels `travel`
     rows per turn: a slice is seen during nr / travel turns. Row v of a frame was recorded shutter x (v - middle) /
     (nr - 1) steps from the frame's angle. Returns the scan and the slice."""
@@ -123,10 +136,16 @@ def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), 
     coord = np.arange(ND) - (ND - 1) / 2
     v = (np.arange(nr) - (nr - 1) / 2) / max(nr - 1, 1)
     theta = -np.deg2rad(angles[:, None] + shutter * (360.0 / per_turn) * v[None])[:, :, None]
-    line = np.zeros((len(p), nr, ND))
-    for x0, y0, s, a in BLOBS:
-        line += a * np.sqrt(2 * np.pi) * s * np.exp(-.5 * ((coord[None, None] - (x0 * np.cos(theta) + y0 * np.sin(theta))) / s) ** 2)
-    raw = np.rint(50000 * gain * np.exp(-line)).astype(np.uint16)
+    def transmission(angle):
+        line = np.zeros((len(p), nr, ND))
+        for x0, y0, s, a in BLOBS:
+            line += a * np.sqrt(2 * np.pi) * s * np.exp(-.5 * ((coord[None, None] - (x0 * np.cos(angle) + y0 * np.sin(angle))) / s) ** 2)
+        return np.exp(-line)
+
+    # Integrate intensity over a moving exposure, before quantisation and log.
+    offsets = exposure * (2 * np.pi / per_turn) * np.arange(-4, 5) / 9
+    signal = sum(transmission(theta + dt) for dt in offsets) / len(offsets) if exposure else transmission(theta)
+    raw = np.rint(50000 * gain * signal).astype(np.uint16)
     scan = raw_scan(tmp_path / f"{name}_{per_turn}_{shutter}_{travel}_{len(skip)}_{gain}_{nr}.h5", raw, angles, z * .01,
                     weight=smooth_border(nr) if weight is None else weight)
     yy, xx = np.mgrid[:ND, :ND] - (ND - 1) / 2
@@ -144,6 +163,68 @@ def recon(scan, device, **kw):
 def middle(r):
     lo, hi = r.info["doable"]
     return (lo + hi) // 2
+
+
+def test_merged_width_includes_staggered_upper_scan(tmp_path):
+    raw = np.full((NG, NR, ND), 40000, np.uint16)
+    scans = [raw_scan(tmp_path / f"{x}.h5", raw, np.arange(NG) * 360 / NG,
+                      shift_x=x, z_readjustment=z, x_readjustment=dx)
+             for x, z, dx in ((16, 0, 0.), (0, 0, 0.), (17, 10, -.25))]
+    assert recon(scans, "cpu").info["merged_width"] == ND + 18
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_missing_frame_preserves_inferred_grid(tmp_path, device, direction):
+    p = np.delete(np.arange(NG), NG // 2)
+    scan = raw_scan(tmp_path / "gap.h5", np.full((len(p), NR, ND), 35000, np.uint16),
+                    direction * p * (360. / NG))
+    r = recon(scan, device, n_grid=0)
+    assert r.info["n_grid"] == NG
+    dbg = r.reconstruct(10, 11, debug=True)
+    assert np.isfinite(dbg["slices"]).all()
+    assert np.count_nonzero(dbg["weights"][:, 0, ND // 2]) == NG - 1
+
+
+@pytest.mark.parametrize("per_turn, binning, expected", [(129, 1, 130), (130, 2, 66)])
+def test_auto_fbp_grid_pairs_opposite_angles(tmp_path, device, per_turn, binning, expected):
+    scan, truth = blob_scan(tmp_path, per_turn)
+    r = recon(scan, device, angle_bin=binning, n_grid=0)
+    assert r.info["n_grid"] == expected
+    h = middle(r)
+    # The coarser, binned phantom has a larger angular sampling error.
+    max_error = .002 if binning == 1 else .01
+    assert error(r.reconstruct(h, h + 1)[0], truth) < max_error
+
+
+@pytest.mark.parametrize("interp, per_turn, shutter", [("views", NG, 0), ("views", NG + .3, .7), ("nearest", NG, 0), ("linear", NG, 0)])
+def test_missing_helical_views_are_filled_at_each_slice_height(tmp_path, device, interp, per_turn, shutter):
+    scan, _ = blob_scan(tmp_path, per_turn, shutter=shutter, travel=18, skip=range(220, 227))
+    r = recon(scan, device, angle_interp=interp, rolling_shutter=shutter)
+    chunk = r.reconstruct(19, 45)
+    for h in (19, 29, 38, 44):
+        np.testing.assert_allclose(chunk[h - 19], r.reconstruct(h, h + 1)[0], atol=2e-6, rtol=2e-5)
+
+
+def test_rolling_shutter_uses_contributing_scan_speed(tmp_path, device):
+    step = 360 / NG
+    raw = np.full((NG, NR, ND), 35000, np.uint16)
+    anchor = raw_scan(tmp_path / "anchor.h5", raw, np.arange(NG) * step,
+                      weight=np.zeros((NR, ND), np.float32))
+    donor = raw_scan(tmp_path / "reverse.h5", raw, -np.arange(NG) * step)
+    kw = dict(rolling_shutter=1., angle_interp="nearest")
+    separate = recon(donor, device, **kw).nearest_view_angles(20, 21)
+    merged = recon([anchor, donor], device, **kw).nearest_view_angles(20, 21)
+    np.testing.assert_allclose(merged, separate, atol=1e-6)
+
+
+def test_coarse_nearest_grid_covers_the_turn(tmp_path, device):
+    theta = np.arange(NG) * (360. / NG)
+    raw = np.full((NG, NR, ND), 40000, np.uint16)
+    scan = raw_scan(tmp_path / "coarse.h5", raw, theta)
+    result = recon(scan, device, n_grid=NG // 4, angle_interp="nearest").reconstruct(10, 11, debug=True)
+    assert np.all(result["weights"][:, 0, ND // 2] > 0)
+    # Interior bins contain four frames from two steps below their centre to one step above.
+    np.testing.assert_allclose(np.rad2deg(result["angles"][0, 1:]), theta[4::4] - .5 * 360 / NG, atol=3e-5)
 
 
 def error(sl, truth):
@@ -200,6 +281,39 @@ def test_views_a_turn_apart_keep_their_angles(tmp_path, device, per_turn, shutte
         np.testing.assert_allclose(chunk, r.reconstruct(h, h + 2), atol=2e-6, rtol=2e-4)
 
 
+def test_view_arc_recovers_short_exposure(tmp_path, device):
+    def image(exposure, correction):
+        scan, _ = blob_scan(tmp_path, NG + .4, shutter=-.8, exposure=exposure, name=f"exposure{exposure}")
+        r = recon(scan, device, rolling_shutter=-.8, exposure_arc=correction)
+        h = middle(r)
+        return r.reconstruct(h, h + 1)[0]
+
+    target = image(0., 0.)
+    blurred = image(.91, 0.)
+    corrected = image(.91, .91)
+    assert np.linalg.norm(corrected - target) < .5 * np.linalg.norm(blurred - target)
+
+
+def test_view_arc_preserves_gaps_and_linear_signals(device):
+    t = np.arange(60, dtype=float)
+    t += .02 * np.sin(.7 * t)
+    f = .31
+    truth = np.sin(2 * np.pi * f * t)
+    signal = np.stack([truth * np.sinc(.91 * f), t / 60, np.ones_like(t)], axis=1).astype('f')
+    support = np.ones_like(signal)
+    support[40, 0] = 0
+    t[20] = np.nan
+    g = _core.arc_deblur_taps(.91)
+    out = _core.angular_fir(signal, g, support, device=device, view_bins=t.tolist())
+    good = np.ones(len(t), bool)
+    good[:4] = good[-4:] = good[16:25] = good[36:45] = False
+    np.testing.assert_array_equal(out[~good, 0], signal[~good, 0])
+    np.testing.assert_allclose(out[:, 1:], signal[:, 1:], atol=2e-7)
+    assert np.linalg.norm(out[good, 0] - truth[good]) < .25 * np.linalg.norm(signal[good, 0] - truth[good])
+    with pytest.raises(Exception, match="one position"):
+        _core.angular_fir(signal, g, view_bins=t[:-1].tolist())
+
+
 def test_views_with_the_other_corrections(tmp_path, device):
     scan, truth = blob_scan(tmp_path, NG + 0.4)
     base = recon(scan, device)
@@ -221,10 +335,14 @@ def test_views_with_the_other_corrections(tmp_path, device):
                 np.testing.assert_allclose(r.reconstruct(mid, mid + 5)[2], n.reconstruct(mid, mid + 5)[2], atol=5e-7)
             else:
                 assert error(sl, truth) < 0.9 * error(ref, truth), (skip, error(sl, truth), error(ref, truth))
-    # the exposure arc is not deconvolved with a row per view
     arc = recon(scan, device, exposure_arc=0.9)
-    assert arc.info["exposure_arc_bins"] == 0 and abs(recon(scan, device, exposure_arc=0.9, angle_interp="nearest").info["exposure_arc_bins"] - 0.9) < 0.01
-    np.testing.assert_array_equal(arc.reconstruct(h, h + 1)[0], plain)
+    assert arc.info["exposure_arc_bins"] == pytest.approx(.9, abs=.01)
+    corrected = arc.reconstruct(h, h + 1)[0]
+    assert np.max(np.abs(corrected - plain)) > 1e-5
+    np.testing.assert_allclose(corrected, arc.reconstruct(h - 1, h + 2)[1], atol=1e-6)
+    if device == "cuda":
+        cpu = recon(scan, "cpu", exposure_arc=.9)
+        np.testing.assert_allclose(corrected, cpu.reconstruct(h, h + 1)[0], atol=2e-6)
     # a phase filter with context rows, the band-dependent weights
     for kw in (dict(filters=[{"type": "paganin", "delta_beta": 50.}], pixel_size_m=1e-5),
                dict(sharpness_weighting="0:0:0:0:1.5:0", sharp_band="0.15:0.30")):

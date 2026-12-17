@@ -159,9 +159,9 @@ class Calibration {
     // calibration does not hold stay at zero.
     Poses own_poses(std::size_t scan, const std::vector<double>& angles_deg, const std::vector<double>& heights_rows) const;
 
-    // The frame the scans are merged in (scan_poses): the medians over the frames of the first scan's helix the
-    // calibration was made on of the axis' column in each scan and of every other scan's rows against the first's at
-    // equal frames. The frame is a nominal one: every projection's own axis and row are in its terms, which are
+    // The frame the scans are merged in (scan_poses): each axis is the median over that scan's calibrated helix
+    // frames. Relative rows use equal frame indices within the part of both helices on disk.
+    // The frame is a nominal one: every projection's own axis and row are in its terms, which are
     // counted from it, so the rounding moves nothing; it fixes the slices' grid. first_frame[s]: the first frame of scan s the reconstruction is given, from which
     // its record's heights count there (none: every scan's first). Scans without a helix (circular scans, which may
     // differ by a frame) are each placed by the medians over their own frames: a scan at another height has its
