@@ -113,8 +113,11 @@ def _export(config, root, kind, workers, by_winding):
         main = placed & (component == np.bincount(component[placed]).argmax())
         at = np.searchsorted(solved['ids'], ids)
         found = (at < len(solved['ids'])) & (solved['ids'][np.minimum(at, len(solved['ids']) - 1)] == ids)
-        if not found[events['fiber_a']].all() or not found[events['fiber_b']].all():
-            raise ValueError('The solve has no result row for a fiber of its own crossings')
+        # A solve of another extraction of the same fibers (e.g. a shorter gap limit) has no row for the fibers
+        # that only this one connects: their crossings get no label (not in the main component).
+        unsolved = ~(found[events['fiber_a']] & found[events['fiber_b']])
+        print(json.dumps(dict(stage='crossings_without_solved_fiber', crossings=int(unsolved.sum()),
+                              of=int(len(unsolved)), fibers=int((~found).sum()), of_fibers=int(len(found)))), flush=True)
         at = np.where(found, at, 0)
         solve = dict(winding=np.ascontiguousarray(np.where(found, solved['selected_winding'][at], 0), np.int64),
                      main=np.ascontiguousarray(found & main[at]))

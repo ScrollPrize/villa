@@ -42,8 +42,8 @@ def workflow_volume(config):
             table=next((t for t in store.extension_tables() if t['name']==PREFIX+'constraints'),None)
         if table is None:raise ValueError('Store has no fiber constraint measurements')
         frame=table['provisioning'].get('coordinate_space')
-        if table['format_version']!=4 or not frame:
-            raise ValueError('Compact format-4 measurements must name their coordinate space; convert older inputs explicitly')
+        if table['format_version'] not in (4,5) or not frame:
+            raise ValueError('Compact format-4 or -5 measurements must name their coordinate space; convert older inputs explicitly')
         measured=frame.rsplit('/',1)[-1]
         if volume is not None and volume!=measured:
             raise ValueError('Working volume differs from constraint measurement frame')
