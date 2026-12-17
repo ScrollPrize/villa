@@ -23,6 +23,7 @@ if not sys.platform.startswith(("darwin", "linux")):
     sys.exit(77)
 
 import resource
+import shutil
 
 RENDERER = str(Path(sys.argv.pop(1)).resolve())
 
@@ -76,13 +77,20 @@ class RenderPublicationTest(unittest.TestCase):
                 command, options = launch_options(attempt, revision)
                 return subprocess.run(command, **options, **kwargs)
 
+            plain = os.environ.copy()
+            plain.pop("VC3D_PUBLICATION_ATTEMPT", None)
+            plain.pop("VC3D_RENDER_VOLUME_REVISION", None)
+
             def render(revision="v1"):
                 attempt = str(uuid.uuid4())
+                previous = manifest(output) if output.exists() else None
                 launch(attempt, revision, check=True)
+                # Until VC3D accepts the receipt, the previous export stays complete.
+                workspace = root / f"export.zarr.render-stage-{attempt}"
+                if previous is not None:
+                    kept = [workspace / "zarr", *root.glob("export.zarr.previous-*")]
+                    self.assertIn(previous, [manifest(path) for path in kept])
                 reference = root / attempt
-                plain = os.environ.copy()
-                plain.pop("VC3D_PUBLICATION_ATTEMPT", None)
-                plain.pop("VC3D_RENDER_VOLUME_REVISION", None)
                 subprocess.run([*args, str(reference)], env=plain, check=True, stdout=subprocess.DEVNULL)
                 data = receipt.read_bytes()
                 result = json.loads(data)
@@ -90,6 +98,7 @@ class RenderPublicationTest(unittest.TestCase):
                 self.assertEqual(result["native_sha256"], manifest(output))
                 self.assertEqual(manifest(output), manifest(reference))
                 marker.write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n")
+                shutil.rmtree(workspace)
                 return result
 
             base = render()
@@ -116,6 +125,12 @@ class RenderPublicationTest(unittest.TestCase):
                             contender = launch(str(uuid.uuid4()), stderr=subprocess.PIPE, timeout=10)
                             self.assertNotEqual(contender.returncode, 0)
                             self.assertIn(b"Another render is using this Zarr destination", contender.stderr)
+                            for parts in ([], ["--num-parts", "2", "--part-id", "0"]):
+                                ordinary = subprocess.run([*args, str(output), *parts], env=plain,
+                                                          stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                          timeout=10)
+                                self.assertNotEqual(ordinary.returncode, 0)
+                                self.assertIn(b"Another render is using this Zarr destination", ordinary.stderr)
                             self.assertTrue(owner.is_file())
                         child.send_signal(signal.SIGCONT)
                         self.assertEqual(child.wait(timeout=10), -signal.SIGXFSZ)
@@ -175,7 +190,9 @@ class RenderPublicationTest(unittest.TestCase):
             self.assertEqual(undo["native_sha256"], base["native_sha256"])
             self.assertEqual(undo["inherited"], changed["inherited"])
             marker.unlink()
+            (output / "notes.txt").write_text("notes")
             self.assertIsNone(render()["parent"])
+            self.assertTrue(any((path / "notes.txt").is_file() for path in root.glob("export.zarr.previous-*")))
             (output / changed["inherited"][0]).write_bytes(b"broken")
             self.assertIsNone(render()["parent"])
             (output / "0/.zarray").write_bytes(b"")

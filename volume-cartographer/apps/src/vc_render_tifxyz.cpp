@@ -1578,6 +1578,7 @@ int main(int argc, char *argv[])
         outputOptions.level = zarrCompressionLevel;
 
         std::unique_ptr<render::Publication> publication;
+        std::shared_ptr<void> destinationLease;
         if (wantZarr) {
             const auto* attempt = std::getenv("VC3D_PUBLICATION_ATTEMPT");
             const auto* revision = std::getenv("VC3D_RENDER_VOLUME_REVISION");
@@ -1594,6 +1595,15 @@ int main(int argc, char *argv[])
                 publication = std::make_unique<render::Publication>(
                     outFilePath, attempt, recipe, geometryRevision, seg_folder.string(), tilesY * tilesX);
                 outFilePath = publication->directory();
+            } else {
+                // A receipt must not be accepted for files another render replaced.
+                // Workers of one multipart render share the destination.
+                auto destination = std::filesystem::absolute(outFilePath).lexically_normal();
+                if (!destination.has_filename()) destination = destination.parent_path();
+                destinationLease = numParts == 1 ? vcr::ownFile(destination.string())
+                                                 : vcr::shareFile(destination.string());
+                if (!destinationLease) throw std::runtime_error("Another render is using this Zarr destination");
+                std::filesystem::remove(destination.string() + ".publication.json");
             }
 
             if (pre_flag) {

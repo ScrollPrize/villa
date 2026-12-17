@@ -47,7 +47,11 @@ bool acceptRenderPublication(const QString& outputPath, const QString& attempt, 
 
     QSaveFile marker(outputPath + QStringLiteral(".accepted.sha256"));
     const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() + '\n';
-    return marker.open(QIODevice::WriteOnly) && marker.write(digest) == digest.size() && marker.commit();
+    if (!marker.open(QIODevice::WriteOnly) || marker.write(digest) != digest.size() || !marker.commit())
+        return false;
+    // The renderer leaves only a verified copy of the previous export there.
+    QDir(outputPath + QStringLiteral(".render-stage-") + attempt).removeRecursively();
+    return true;
 }
 
 } // namespace

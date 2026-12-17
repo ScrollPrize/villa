@@ -78,8 +78,14 @@ inline std::string directoryIdentity(const fs::path& path)
     return {};
 }
 
-inline void recoverStage(const fs::path& workspace, const fs::path& output,
-                         const Manifest& previousFiles = {})
+inline void retain(const fs::path& stage, const fs::path& output)
+{
+    const fs::path backup = output.string() + ".previous-" + vc::objects::util::newUuid();
+    vcr::files::publishPath(stage, backup, false);
+    std::cerr << "Retained previous Zarr directory at " << backup << '\n';
+}
+
+inline void recoverStage(const fs::path& workspace, const fs::path& output)
 {
     if (!fs::is_directory(fs::symlink_status(workspace))) return;
     const auto stage = workspace / "zarr";
@@ -97,17 +103,10 @@ inline void recoverStage(const fs::path& workspace, const fs::path& output,
     if (fs::exists(fs::symlink_status(stage))) {
         const auto actual = directoryIdentity(stage);
         if (actual.empty()) throw std::runtime_error("Invalid render staging directory");
-        bool discard = (in && actual == identity) || fs::is_empty(stage);
-        if (!discard && !previousFiles.empty()) {
-            try { discard = manifest(stage) == previousFiles; }
-            catch (const std::exception&) {} // Preserve unreadable previous exports.
-        }
-        if (discard) {
+        if ((in && actual == identity) || fs::is_empty(stage)) {
             fs::remove_all(stage);
         } else {
-            const fs::path backup = output.string() + ".previous-" + vc::objects::util::newUuid();
-            vcr::files::publishPath(stage, backup, false);
-            std::cerr << "Retained previous Zarr directory at " << backup << '\n';
+            retain(stage, output);
         }
     }
     fs::remove(workspace / "receipt.json");
@@ -301,10 +300,15 @@ public:
             throw std::runtime_error("Zarr destination changed during render");
         vcr::files::publishPath(stage, output, !outputIdentity.empty());
         vcr::files::replaceFile(temp, output.string() + ".publication.json");
-        try { recoverStage(workspace, output, priorFiles); }
-        catch (const std::exception& error) {
-            std::cerr << "Could not clean up completed render: " << error.what() << '\n';
+        // VC3D deletes the workspace on acceptance, so it may only keep the
+        // previous export if that matches its accepted receipt.
+        bool verified = !fs::exists(fs::symlink_status(stage)) || fs::is_empty(stage);
+        if (!verified && !priorFiles.empty()) {
+            try { verified = manifest(stage) == priorFiles; }
+            catch (const std::exception&) {}
         }
+        if (!verified) retain(stage, output);
+        workspace.clear();
     }
 };
 } // namespace render

@@ -393,6 +393,7 @@ case "$VC3D_TEST_PUBLICATION_MODE" in
   invalid-revision) revision=invalid ;;
 esac
 test "$VC3D_RENDER_VOLUME_REVISION" = ct-v1 || exit 5
+mkdir -p "$out.render-stage-$VC3D_PUBLICATION_ATTEMPT/zarr"
 printf '{"attempt":"%s","output":"%s","surface":"%s","geometry_revision":"%s","inherited":[],"tile_sha256":{"0/0/0/0":"tile"},"native_sha256":{"0/0/0/0":"mock"}}\n' \
   "$VC3D_PUBLICATION_ATTEMPT" "${receipt_out:-$out}" \
   "${surface:-surface-uuid}" "${revision:-47454378-c8c7-4e67-824c-0307ab61e199}" > "$out.publication.json"
@@ -424,6 +425,7 @@ esac
         QFile marker(output + ".accepted.sha256");
         QCOMPARE(marker.exists(), accepted);
         if (accepted) {
+            QVERIFY(QDir(temp.filePath("original")).entryList({"render.zarr.render-stage-*"}).isEmpty());
             QFile receipt(output + ".publication.json");
             QVERIFY(receipt.open(QIODevice::ReadOnly));
             QVERIFY(marker.open(QIODevice::ReadOnly));
