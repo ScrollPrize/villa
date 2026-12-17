@@ -1,4 +1,5 @@
 #include "calibration/blur_model.hpp"
+#include "vc_tomography/calibration/transfer.hpp"
 #include "calibration/util.hpp"
 #include <ceres/ceres.h>
 #include <cmath>
@@ -9,6 +10,14 @@ int main() {
     const std::vector<double> time = {1e12,1e12+1,1e12+2};
     const std::vector<double> invalid = {1,std::numeric_limits<double>::quiet_NaN(),3};
     if (vc_tomography::calibration::fit_line(time,invalid,0,time.size()).usable) return 1;
+    // A single large outlier must not pull the robust smear fit to its lower bound.
+    using namespace vc_tomography::calibration;
+    const std::vector<double> frequencies{.1, .2, .3, .4, .5}, smear{.98, .94, .86, .76, 3.};
+    SolveOptions robust;
+    robust.huber = .01;
+    const auto ordinary = fit_smear(frequencies, smear);
+    const auto resistant = fit_smear(frequencies, smear, robust);
+    if (!ordinary.usable || !resistant.usable || ordinary.x[0] > .1 || resistant.x[0] < .8) return 1;
     using vc_tomography::calibration::fitting::BlurFieldProblem;
     BlurFieldProblem model;
     model.tiles = 9; model.bins = 8;

@@ -19,11 +19,11 @@ def find_tool(name):
 
 
 def raw_scan(path, raw, angles_deg, z_m=None, *, shift_x=0, x_readjustment=0.0, z_readjustment=0.0, control_A=None,
-             dark=0.0, flats=50000.0, weight=None, pixel_size_m=0.01, **terms):
+             dark=0.0, flats=50000.0, flat_angles_deg=(0.,), weight=None, pixel_size_m=0.01, **terms):
     """A ScanData (_core.make_scan_data) of the frames `raw` (n, rows, cols) written to the HDF5 file `path` (dataset
     "data", one chunk per frame), or of the frames already there when `raw` is None. Every frame is its own projection
     (file index 0, frame index k) at 0.2 A unless `control_A` says otherwise; the dark (a value or a frame) and one
-    flat series `flats` (a value, a frame or (1, rows, cols)) at angle 0; weight: ones. `terms`: the rest of
+    flat series by default. Multiple flats have shape (series, rows, cols) in flat_angles_deg order. `terms`: the rest of
     make_scan_data's keywords (registration terms, map, lit rows)."""
     import h5py
     import numpy as np
@@ -42,7 +42,7 @@ def raw_scan(path, raw, angles_deg, z_m=None, *, shift_x=0, x_readjustment=0.0, 
     flats = np.broadcast_to(flats, (1, nr, nd)).copy() if flats.ndim < 3 else flats
     return _core.make_scan_data(angles, z, pixel_size_m, nr, nd, shift_x, x_readjustment, z_readjustment,
                                 np.full(n, 0.2) if control_A is None else np.asarray(control_A, np.float64),
-                                np.array([0], np.float32), frame(dark), flats, frame(1.0) if weight is None else weight,
+                                np.asarray(flat_angles_deg, np.float32), frame(dark), flats, frame(1.0) if weight is None else weight,
                                 _core.RawReader([str(path)], "data", nr, nd), np.zeros(n, np.int32), np.arange(n, dtype=np.int32),
                                 **terms)
 
@@ -76,10 +76,13 @@ class s3_server:
     server in this process from answering). For remote locations (vc_tomography/remote.hpp):
     `with s3_server(root) as url:` gives "http://127.0.0.1:PORT", and url + "/sub/folder" is the location of
     root/sub/folder. Listings come in pages of `page` entries. `requests` lists the file requests so far:
-    (path, the Range header or None). `delay`: seconds before each file request is answered."""
+    (path, the Range header or None). `delay`: seconds before each file request is answered.
+    With `bucket`, a private bucket of that name addressed path-style (url + "/" + bucket + "/key"), whose requests
+    must be signed with keys it issues as STS (POST url + "/", AssumeRoleWithWebIdentity), each valid for
+    `key_life` seconds; `signed` lists the access key id of each file request, `issued` the keys issued so far."""
 
-    def __init__(self, root, page=3, delay=0.0):
-        self._root, self._page, self._delay = str(root), page, delay
+    def __init__(self, root, page=3, delay=0.0, bucket="", key_life=3600.0):
+        self._root, self._page, self._delay, self._bucket, self._key_life = str(root), page, delay, bucket, key_life
 
     def __enter__(self):
         import os
@@ -89,14 +92,27 @@ class s3_server:
         fd, self._log = tempfile.mkstemp(suffix=".log")
         os.close(fd)
         self._process = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "s3_server.py"),
-                                          self._root, str(self._page), self._log, str(self._delay)], stdout=subprocess.PIPE, text=True)
+                                          self._root, str(self._page), self._log, str(self._delay)]
+                                         + ([self._bucket, str(self._key_life)] if self._bucket else []), stdout=subprocess.PIPE, text=True)
         return f"http://127.0.0.1:{int(self._process.stdout.readline())}"
 
     @property
     def requests(self):
         import json
         with open(self._log) as f:
-            return [tuple(json.loads(line)) for line in f]
+            return [tuple(json.loads(line))[:2] for line in f if not line.startswith('["sts"')]
+
+    @property
+    def signed(self):
+        import json
+        with open(self._log) as f:
+            return [json.loads(line)[2] for line in f if not line.startswith('["sts"')]
+
+    @property
+    def issued(self):
+        import json
+        with open(self._log) as f:
+            return [json.loads(line)[2] for line in f if line.startswith('["sts"')]
 
     def __exit__(self, *exc):
         import os
