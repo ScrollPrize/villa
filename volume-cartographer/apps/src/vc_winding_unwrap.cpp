@@ -298,9 +298,9 @@ int run(const Json& cfg)
 
     // The spiral, from the inside out, and flattened.
     double coilLow, coilHigh;
-    const auto [lowest, highest] = std::minmax_element(map.values[2].begin(), map.values[2].end());
-    double heightLow = cfg.contains("z_range") ? cfg.at("z_range").at(0).get<double>() : *lowest;
-    double heightHigh = cfg.contains("z_range") ? cfg.at("z_range").at(1).get<double>() : *highest;
+    const auto [lowest, highest] = map.heights();
+    double heightLow = cfg.contains("z_range") ? cfg.at("z_range").at(0).get<double>() : lowest;
+    double heightHigh = cfg.contains("z_range") ? cfg.at("z_range").at(1).get<double>() : highest;
     if (cfg.contains("crop")) { coilLow = cropTurns[0]; coilHigh = cropTurns[1]; heightLow = cropHeights[0]; heightHigh = cropHeights[1]; }
     else if (cfg.contains("turn_range")) { coilLow = cfg.at("turn_range").at(0).get<double>(); coilHigh = cfg.at("turn_range").at(1).get<double>(); }
     else {

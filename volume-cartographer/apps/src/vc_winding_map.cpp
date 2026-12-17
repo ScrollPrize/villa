@@ -4,7 +4,7 @@
 // Keys: cache (fiber cache file), out (directory). The umbilicus and the handedness are the cache's own (its key and
 // provenance). Points (selectPoints, the one selection for the fit and everything reported): every H point of the cache and every V point lifted onto the H layer of its winding (V points
 // without a lift are left out), inside `box`, and of those only the ones at least near_axis from the umbilicus; how densely a fiber is sampled is the cache's spacing. Solve keys as WindingMapOptions: cells, axis_smooth,
-// near_axis, bend, anchor, floors, soft, barrier, huber, max_rounds, coarse, fiber_weights ({from, width, window}), core ({margin, height, rank}), time_limit, converge,
+// near_axis, bend, bend_scale ({from, power}), anchor, floors, soft, barrier, huber, max_rounds, coarse, centre ({below, windings}), fiber_weights ({from, width, window}), core ({margin, height, rank}), time_limit, converge,
 // iterations, tolerance, workers, device.
 // `box` ([[x, y, z], [x, y, z]], optional): only the points inside it, here and in the residuals.
 // `cut` ({half: 100, spacing: 40}, optional): cut/winding_<w>.obj, every winding's sheet within `half` voxels of canonical
@@ -16,6 +16,8 @@
 // `map` (optional): a map .npz to load instead of solving. `weights` (optional): a levels/weights_<cell>.f32 of a run on
 // the same cache and box: the residuals of the points with fiber weight >= 1/2, and per fiber fibers.csv (fiberStats) (levels/: map_<cell>.npz, and with
 // fiber_weights weights_<cell>.f32 and fibers_<cell>.csv, per point its fiber's weight, float32, in point order: H then lifted V, by block). `sheets_every` (1): only every n-th winding's sheet.
+// `sheet_windings` ([first, last], counted from the points' lowest winding): only those windings' sheets. `sheet_slices` ({z: [...], half: 32, spacing: 16}): slices_obj/z_<z>/winding_<w>.obj,
+// those sheets within `half` voxels of each canonical height. Sheet OBJs have quads where all four corners are.
 // `samples` ({volume: CT OME-Zarr, level: 1, cache_dir, with_v: false, least: 10, count: 6, separation: 3000, half: 750, thickness: 8,
 // whole: false, planes: [fiber, x, y, z], at: [[x, y, z], ...]}, optional): samples/sample_<k>/, layered TIFF slices around the points farthest from their
 // sheets, or with `at` around the H points nearest those given (writeSamples).
@@ -47,6 +49,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 
 namespace {
 
@@ -167,36 +170,48 @@ std::string describeTrusted(const Json& t)
            ", max " + std::to_string(t["max"].get<double>()) + " windings; " + std::to_string(100. * t["within_half_winding"].get<double>()) + " % within half a winding";
 }
 
-// |residual| of the points: percentiles and the fraction within half a winding, per family.
+// |residual| of the points: percentiles and the fraction within half a winding, per family, and of the H points by
+// how many windings their sheet is above the hollow core at their height (WindingMap::coreCoil).
 Json residuals(const WindingMap& map, const Points& points, std::size_t workers)
 {
     constexpr std::size_t bins = 2001;  // 1/100 windings, to 20
-    std::vector<std::array<std::vector<uint64_t>, 2>> parts(workers);
-    for (auto& p : parts) for (auto& h : p) h.assign(bins, 0);
-    std::vector<std::array<uint64_t, 2>> outside(workers, {0, 0});
-    std::vector<std::array<double, 2>> sums(workers, {0., 0.}), most(workers, {0., 0.});
+    constexpr std::array<double, 6> bands{-HUGE_VAL, 5., 10., 20., 40., HUGE_VAL};  // windings above the core
+    constexpr std::size_t groups = 2 + bands.size() - 1;
+    struct Part { std::array<std::vector<uint64_t>, groups> h; std::array<uint64_t, groups> outside{}; std::array<double, groups> sum{}, most{}; };
+    std::vector<Part> parts(workers);
+    for (auto& p : parts) for (auto& h : p.h) h.assign(bins, 0);
     const std::size_t per = (points.size() + workers - 1) / workers;
     vc::objects::parallelFor(workers, workers, [&](std::size_t w) {
+        auto& part = parts[w];
         for (std::size_t i = w * per; i < std::min(points.size(), (w + 1) * per); ++i) {
-            const std::size_t f = points.vertical[i];
+            const Point x = points.at(i);
+            std::size_t of[2] = {points.vertical[i], groups};
+            if (!points.vertical[i]) {
+                const double above = points.winding[i] + double(map.offset) + points.phase[i] - map.coreCoil(x[2]);
+                for (std::size_t band = 0; band + 1 < bands.size(); ++band) if (above >= bands[band] && above < bands[band + 1]) of[1] = 2 + band;
+            }
             Point q;
-            if (!map.canonical(points.at(i), q)) { ++outside[w][f]; continue; }
-            const double r = std::abs(points.residual(map, i));
-            ++parts[w][f][std::min(bins - 1, std::size_t(r * 100.))];
-            sums[w][f] += r;
-            most[w][f] = std::max(most[w][f], r);
+            const bool inside = map.canonical(x, q);
+            const double r = inside ? std::abs(points.residual(map, i)) : 0.;
+            for (const auto g : of) {
+                if (g == groups) continue;
+                if (!inside) { ++part.outside[g]; continue; }
+                ++part.h[g][std::min(bins - 1, std::size_t(r * 100.))];
+                part.sum[g] += r;
+                part.most[g] = std::max(part.most[g], r);
+            }
         }
     });
-    Json out{{"unit", "windings from the sheet of the point's winding; percentiles of |residual|"}};
-    for (int f = 0; f < 2; ++f) {
+    Json out{{"unit", "windings from the sheet of the point's winding; percentiles of |residual|"}, {"h_by_windings_above_core", Json::array()}};
+    for (std::size_t g = 0; g < groups; ++g) {
         std::vector<uint64_t> h(bins, 0);
         uint64_t total = 0, beyond = 0, within = 0;
         double sum = 0, largest = 0;
-        for (std::size_t w = 0; w < workers; ++w) {
-            sum += sums[w][std::size_t(f)];
-            largest = std::max(largest, most[w][std::size_t(f)]);
-            for (std::size_t k = 0; k < bins; ++k) h[k] += parts[w][std::size_t(f)][k];
-            beyond += outside[w][std::size_t(f)];
+        for (const auto& part : parts) {
+            sum += part.sum[g];
+            largest = std::max(largest, part.most[g]);
+            for (std::size_t k = 0; k < bins; ++k) h[k] += part.h[g][k];
+            beyond += part.outside[g];
         }
         for (const auto c : h) total += c;
         for (std::size_t k = 0; k < 50; ++k) within += h[k];
@@ -205,23 +220,22 @@ Json residuals(const WindingMap& map, const Points& points, std::size_t workers)
             for (std::size_t k = 0; k < bins; ++k) if ((seen += h[k]) >= uint64_t(fraction * double(total))) return double(k) / 100.;
             return 20.;
         };
-        out[f ? "v_lifted" : "h"] = {{"points", total}, {"outside_lattice", beyond}, {"mean", total ? sum / double(total) : 0.},
-                                     {"p50", at(.5)}, {"p90", at(.9)}, {"p99", at(.99)}, {"max", largest},
-                                     {"within_half_winding", total ? double(within) / double(total) : 0.}};
+        Json stats{{"points", total}, {"outside_lattice", beyond}, {"mean", total ? sum / double(total) : 0.},
+                   {"p50", at(.5)}, {"p90", at(.9)}, {"p99", at(.99)}, {"max", largest},
+                   {"within_half_winding", total ? double(within) / double(total) : 0.}};
+        if (g < 2) out[g ? "v_lifted" : "h"] = stats;
+        else {
+            stats["from"] = g == 2 ? Json(nullptr) : Json(bands[g - 2]);
+            stats["to"] = g + 1 == groups ? Json(nullptr) : Json(bands[g - 1]);
+            out["h_by_windings_above_core"].push_back(stats);
+        }
     }
     return out;
 }
 
-std::pair<Point, Point> extent(const WindingMap& map)
-{
-    Point low, high;
-    for (int a = 0; a < 3; ++a) { low[a] = map.origin[a]; high[a] = map.origin[a] + double(map.shape[a] - 1) * map.cell; }
-    return {low, high};
-}
-
 Json writeField(const WindingMap& map, const std::filesystem::path& dir, double cell, std::size_t workers)
 {
-    const auto [low, high] = extent(map);
+    const auto [low, high] = map.extent();
     std::array<int64_t, 3> size;
     for (int a = 0; a < 3; ++a) size[a] = int64_t(std::floor((high[a] - low[a]) / cell)) + 1;
     std::vector<float> field(std::size_t(size[0] * size[1] * size[2]));
@@ -243,7 +257,7 @@ Json writeField(const WindingMap& map, const std::filesystem::path& dir, double 
 
 void writeSlice(const WindingMap& map, const Points& points, double z, double scale, const std::filesystem::path& path, std::size_t workers)
 {
-    const auto [low, high] = extent(map);
+    const auto [low, high] = map.extent();
     const int width = int(std::ceil((high[0] - low[0]) / scale)), height = int(std::ceil((high[1] - low[1]) / scale));
     cv::Mat3b image(height, width, cv::Vec3b(40, 40, 40));
     vc::objects::parallelFor(std::size_t(height), workers, [&](std::size_t r) {
@@ -275,6 +289,7 @@ Json writeSheets(const WindingMap& map, double lowest, double highest, const std
     std::filesystem::create_directories(dir);
     Json out = Json::array();
     std::vector<double> edges, areas;
+    std::array<std::vector<double>, 2> turns;  // degrees: along the turn (columns), along the height (rows)
     uint64_t folded = 0, triangles = 0;
     for (int64_t k = std::max<int64_t>(0, int64_t(std::floor(lowest))); k <= int64_t(std::floor(highest)); ++k) {
         if ((k - map.offset) % every) continue;
@@ -290,10 +305,11 @@ Json writeSheets(const WindingMap& map, double lowest, double highest, const std
                 obj << "v " << grid.vertices[v][0] << ' ' << grid.vertices[v][1] << ' ' << grid.vertices[v][2] << '\n';
             }
         uint64_t sheetTriangles = 0, sheetFolded = 0;
-        const auto triangle = [&](int64_t r0, int64_t c0, int64_t r1, int64_t c1, int64_t r2, int64_t c2) {
+        // (faces: a quad where all four corners are, else the triangles there are)
+        const auto triangle = [&](int64_t r0, int64_t c0, int64_t r1, int64_t c1, int64_t r2, int64_t c2, bool face) {
             const Point a = at(r0, c0), b = at(r1, c1), c = at(r2, c2);
             if (!good(a) || !good(b) || !good(c)) return;
-            obj << "f " << index[std::size_t(r0 * grid.columns + c0)] << ' ' << index[std::size_t(r1 * grid.columns + c1)] << ' '
+            if (face) obj << "f " << index[std::size_t(r0 * grid.columns + c0)] << ' ' << index[std::size_t(r1 * grid.columns + c1)] << ' '
                 << index[std::size_t(r2 * grid.columns + c2)] << '\n';
             const double u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, w[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
             const double n[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
@@ -312,9 +328,24 @@ Json writeSheets(const WindingMap& map, double lowest, double highest, const std
         };
         for (int64_t r = 0; r + 1 < grid.rows; ++r)
             for (int64_t c = 0; c + 1 < grid.columns; ++c) {
-                triangle(r, c, r, c + 1, r + 1, c + 1);
-                triangle(r, c, r + 1, c + 1, r + 1, c);
+                const bool quad = good(at(r, c)) && good(at(r, c + 1)) && good(at(r + 1, c + 1)) && good(at(r + 1, c));
+                if (quad)
+                    obj << "f " << index[std::size_t(r * grid.columns + c)] << ' ' << index[std::size_t(r * grid.columns + c + 1)] << ' '
+                        << index[std::size_t((r + 1) * grid.columns + c + 1)] << ' ' << index[std::size_t((r + 1) * grid.columns + c)] << '\n';
+                triangle(r, c, r, c + 1, r + 1, c + 1, !quad);
+                triangle(r, c, r + 1, c + 1, r + 1, c, !quad);
             }
+        // How far the sheet turns from one grid step to the next: the angle between the two steps at a vertex.
+        for (int along = 0; along < 2; ++along)
+            for (int64_t r = along; r + along < grid.rows; ++r)
+                for (int64_t c = 1 - along; c + 1 - along < grid.columns; ++c) {
+                    const Point a = at(r - along, c - 1 + along), b = at(r, c), d = at(r + along, c + 1 - along);
+                    if (!good(a) || !good(b) || !good(d)) continue;
+                    const double u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, w[3] = {d[0] - b[0], d[1] - b[1], d[2] - b[2]};
+                    const double cross[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
+                    turns[std::size_t(along)].push_back(57.29577951308232 * std::atan2(std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]),
+                                                                                      u[0] * w[0] + u[1] * w[1] + u[2] * w[2]));
+                }
         triangles += sheetTriangles;
         out.push_back({{"winding", k - map.offset}, {"vertices", vertices}, {"grid_vertices", grid.vertices.size()},
                        {"triangles", sheetTriangles}, {"folded", sheetFolded}});
@@ -324,7 +355,7 @@ Json writeSheets(const WindingMap& map, double lowest, double highest, const std
         if (v.empty()) return nullptr;
         std::sort(v.begin(), v.end());
         const auto at = [&](double f) { return v[std::min(v.size() - 1, std::size_t(f * double(v.size())))]; };
-        return {{"min", v.front()}, {"p01", at(.01)}, {"p50", at(.5)}, {"p99", at(.99)}, {"max", v.back()}};
+        return {{"min", v.front()}, {"p01", at(.01)}, {"p50", at(.5)}, {"p90", at(.9)}, {"p99", at(.99)}, {"max", v.back()}};
     };
     // Folded: triangles whose orientation differs from the sheet's own majority, counted below per sheet.
     uint64_t minority = 0;
@@ -335,6 +366,8 @@ Json writeSheets(const WindingMap& map, double lowest, double highest, const std
     }
     (void)folded;
     return {{"spacing_voxels", spacing}, {"triangles", triangles}, {"folded_triangles", minority},
+            {"turn_angle_degrees", {{"unit", "angle between consecutive grid steps of a sheet, at every vertex"},
+                                    {"along_turn", stats(std::move(turns[0]))}, {"along_height", stats(std::move(turns[1]))}}},
             {"edge_length_voxels", stats(std::move(edges))}, {"triangle_area_voxels2", stats(std::move(areas))}, {"per_winding", out}};
 }
 
@@ -437,7 +470,7 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
     request.levels = {vcr::zarr::gridLevel(ct)};
     const double pixel = ct.placement.scale[2];  // level-0 voxels per pixel (one pixel per voxel of the level)
     const bool whole = cfg.value("whole", false);
-    const auto [latticeLow, latticeHigh] = extent(map);
+    const auto [latticeLow, latticeHigh] = map.extent();
     Json out = Json::array();
     for (std::size_t k = 0; k < taken.size(); ++k) {
         const auto& f = taken[k];
@@ -656,12 +689,21 @@ int run(const Json& cfg)
     }
     o.bend = cfg.value("bend", o.bend);
     o.anchor = cfg.value("anchor", o.anchor);
+    if (cfg.contains("bend_scale")) {
+        o.bendFrom = cfg.at("bend_scale").value("from", o.bendFrom);
+        o.bendPower = cfg.at("bend_scale").value("power", o.bendPower);
+    }
     o.floors = cfg.value("floors", o.floors);
     o.soft = cfg.value("soft", o.soft);
     o.barrier = cfg.value("barrier", o.barrier);
     o.huber = cfg.value("huber", o.huber);
     o.maxRounds = cfg.value("max_rounds", o.maxRounds);
     o.coarse = cfg.value("coarse", o.coarse);
+    if (cfg.contains("centre")) {
+        const auto& c = cfg.at("centre");
+        o.centreBelow = c.value("below", o.centreBelow);
+        o.centreWindings = c.value("windings", o.centreWindings);
+    }
     if (cfg.contains("fiber_weights")) {
         const auto& w = cfg.at("fiber_weights");
         o.fiberFrom = w.value("from", o.fiberFrom); o.fiberWidth = w.value("width", o.fiberWidth);
@@ -688,6 +730,20 @@ int run(const Json& cfg)
     if (cfg.contains("box")) { box.low = cfg.at("box").at(0).get<Point>(); box.high = cfg.at("box").at(1).get<Point>(); }
     const Points points = selectPoints(v, seam, box, o);
     Json report{{"cache", cachePath}, {"points", points.size()}, {"spacing", host.info.interval}};
+    // The H points per winding: how many, of how many fibers, and how much of the height they cover (bins of 500 voxels with a point).
+    {
+        struct Of { uint64_t points = 0; std::set<int64_t> fibers, heights; };
+        std::map<int64_t, Of> by;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            if (points.vertical[i]) continue;
+            auto& of = by[int64_t(std::llround(points.winding[i]))];
+            ++of.points; of.fibers.insert(points.fiber[i]); of.heights.insert(int64_t(std::floor(points.at(i)[2] / 500.)));
+        }
+        Json list = Json::array();
+        for (const auto& [winding, of] : by)
+            list.push_back({{"winding", winding}, {"points", of.points}, {"fibers", of.fibers.size()}, {"height_bins_500", of.heights.size()}});
+        report["h_points_by_winding"] = list;
+    }
     Json fit, levels = Json::array();
     // Each level's outputs are written on a thread of their own while the solve goes on (one level at a time, in
     // order: a level's writing waits for the one before); it gets half the workers, the solve the other half.
@@ -752,7 +808,27 @@ int run(const Json& cfg)
     report["field"] = writeField(map, out, cfg.value("field_cell", 64.), o.workers);
     {
         at = Clock::now();
-        const auto [least, most] = std::minmax_element(points.winding.begin(), points.winding.end());
+        const auto [leastPoint, mostPoint] = std::minmax_element(points.winding.begin(), points.winding.end());
+        // `sheet_windings` ([first, last], counted from the points' lowest winding): only those windings' sheets.
+        double leastWinding = *leastPoint, mostWinding = *mostPoint;
+        if (cfg.contains("sheet_windings")) {
+            mostWinding = std::min(mostWinding, leastWinding + cfg.at("sheet_windings").at(1).get<double>());
+            leastWinding += cfg.at("sheet_windings").at(0).get<double>();
+        }
+        const double* const least = &leastWinding;
+        const double* const most = &mostWinding;
+        // `sheet_slices` ({z: [...], half: 32, spacing: 16}): per height slices_obj/z_<z>/winding_<w>.obj, every such
+        // winding's sheet within `half` voxels of that canonical height.
+        if (cfg.contains("sheet_slices")) {
+            const auto& slice = cfg.at("sheet_slices");
+            const double half = slice.value("half", 32.);
+            report["sheet_slices"] = Json::array();
+            for (const double z : slice.at("z").get<std::vector<double>>())
+                report["sheet_slices"].push_back(writeSheets(map, *least + double(map.offset), *most + double(map.offset), out / "slices_obj" / ("z_" + std::to_string(int64_t(z))),
+                            slice.value("spacing", 16.), o.workers, z - half, z + half));
+            for (auto& one : report["sheet_slices"]) one.erase("per_winding");
+            o.progress("sheet slices written");
+        }
         report["sheets"] = writeSheets(map, *least + double(map.offset), *most + double(map.offset), out / "sheets",
                                        cfg.value("sheet_spacing", map.cell), o.workers, NAN, NAN, cfg.value("sheets_every", int64_t(1)));
         report["sheets_seconds"] = seconds(at);
@@ -779,7 +855,7 @@ int run(const Json& cfg)
         o.progress("samples written: " + std::to_string(report["samples"]["samples"].size()) + " of " +
                    std::to_string(report["samples"]["beyond_least"].get<uint64_t>()) + " points beyond " + std::to_string(report["samples"]["least"].get<double>()) + " windings");
     }
-    const auto [low, high] = extent(map);
+    const auto [low, high] = map.extent();
     const int slices = cfg.value("slices", 3);
     for (int s = 1; s <= slices; ++s) {
         const double z = std::round(low[2] + (high[2] - low[2]) * s / (slices + 1));

@@ -509,10 +509,10 @@ struct Difference {
     const double* b; const double* applied; double* r;
     VC_WINDING_FIELD_FN void operator()(int64_t e) const { r[e] = b[e] - applied[e]; }
 };
-// Every entry of a node (not `none`): 1.
+// Every entry of a node (not `none`) that is solved (not `fixed`, per node, or none given): 1.
 struct MapMark {
-    int64_t slots; Index* mark;
-    VC_WINDING_FIELD_FN void operator()(int64_t e) const { mark[e] = e % slots == slots - 1 ? 0 : 1; }
+    int64_t slots; Index* mark; const Index* fixed = nullptr;
+    VC_WINDING_FIELD_FN void operator()(int64_t e) const { mark[e] = e % slots == slots - 1 || (fixed && fixed[e % slots]) ? 0 : 1; }
 };
 
 // Values in [-1, 1) per entry, of the node's place and the component.
@@ -803,6 +803,7 @@ struct MapLevelInput : PlacedNodes {
     std::vector<Index> touchedNode, touchedStart, entrySlot;  // the cells transposed: per entry, its slots (cell x 24 + k)
     std::vector<Index> children;            // the coarser level's cells x 8: the cells here inside them (-1 none); empty first
     std::vector<Index> hollow;              // cells: 1 in the hollow core (MapCells::hollow), or empty: none
+    std::vector<Index> fixed;               // nodes: 1 where the node keeps its start (never solved), or empty: none
 };
 struct MapSolveOptions {
     MapShape shape{};
@@ -865,7 +866,10 @@ struct MapRegions : RegionGrid {
         touched = build(pairs);
         exists.assign(size_t(regions), 0);
         for (int64_t q = 0; q < regions; ++q) {
-            if (nodes.start[size_t(q + 1)] == nodes.start[size_t(q)]) continue;
+            bool solved = false;
+            for (Index i = nodes.start[size_t(q)]; i < nodes.start[size_t(q + 1)] && !solved; ++i)
+                solved = in.fixed.empty() || !in.fixed[size_t(nodes.items[size_t(i)])];
+            if (!solved) continue;
             for (const int64_t other : around(q)) if (pointed[size_t(other)]) exists[size_t(q)] = 1;
             existing += exists[size_t(q)];
         }
@@ -916,10 +920,22 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     state.beside = backend.template array<Index>(nearby * slots);
     backend.each(slots, Beside{state.places(), state.beside.data()});
     const Net near = state.near();
+    // The solved entries: those of the nodes that are not fixed. `every` lists the entries of all nodes (the
+    // curvature's energy is over all of them: a fixed node's rows have the solved ones in them).
+    const auto fixedNode = backend.upload(in.fixed);
+    const Index* const fixedOf = in.fixed.empty() ? nullptr : fixedNode.data();
+    const int64_t fixedNodes = int64_t(std::count_if(in.fixed.begin(), in.fixed.end(), [](Index f) { return f != 0; }));
     rung.mark = backend.template array<Index>(entries);
-    backend.each(entries, MapMark{slots, rung.mark.data()});
-    backend.select(entries, rung.mark, 3 * nodes, rung.list);
-    const int64_t count = rung.free = 3 * nodes;
+    typename B::template Array<Index> everyList;
+    if (fixedNodes) {
+        backend.each(entries, MapMark{slots, rung.mark.data()});
+        backend.select(entries, rung.mark, 3 * nodes, everyList);
+    }
+    backend.each(entries, MapMark{slots, rung.mark.data(), fixedOf});
+    backend.select(entries, rung.mark, 3 * (nodes - fixedNodes), rung.list);
+    const int64_t count = rung.free = 3 * (nodes - fixedNodes);
+    if (!count) throw std::runtime_error("a winding map level has no node to solve");
+    const Index* const every = fixedNodes ? everyList.data() : rung.list.data();
     const auto on = [&](auto f) { return rung.on(f); };
     const auto start = backend.upload(in.start);
     auto x = backend.upload(in.start);
@@ -946,6 +962,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     auto& partial = rung.packed;
     auto b = backend.template array<double>(entries), r = backend.template array<double>(entries), p = backend.template array<double>(entries),
          ap = backend.template array<double>(entries), step = backend.template array<double>(entries), trial = backend.template array<double>(entries);
+    backend.each(entries, Copy{x.data(), trial.data()});  // (the fixed entries: no step writes them)
     // The coarser rungs carry this level's system: its cells projected (every step, below), the curvature in node
     // units alike, the anchor on 8 times the nodes per level down. The coarsest sweeps.
     if (ladder.size() > 1) {
@@ -988,9 +1005,9 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         backend.each(rung.pooled, MapPoolFill{shape, x.data(), rung.blocks(), rung.poolCells.data(), rung.pool.data()});
     };
     const auto energy = [&](const double* at, const MapCells& with) {
-        backend.each(count, on(MapCurve{near, rung.bend, slots, 0., at, ap.data()}));
+        backend.each(3 * nodes, Listed<MapCurve>{every, MapCurve{near, rung.bend, slots, 0., at, ap.data()}});
         backend.each(rows, MapRows{with, at, residual.data(), nullptr});
-        return .5 * backend.sum(count, on(Dot{at, ap.data()})) + backend.sum(count, on(MapAnchor{o.anchor, at, start.data()})) +
+        return .5 * backend.sum(3 * nodes, Listed<Dot>{every, Dot{at, ap.data()}}) + backend.sum(count, on(MapAnchor{o.anchor, at, start.data()})) +
                backend.sum(rows, MapRowSum{residual.data(), with.rowWeight, 0, with.huber, with.rowFactor}) + backend.sum(cells, MapCellBarrier{with, at});
     };
     // z = a V-cycle down the ladder for r (the first level alone: the dense inverse when small, else sweeps),
@@ -1001,7 +1018,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
     if (!(outcome.leastDet > o.floor)) throw std::runtime_error("the winding map starts with a determinant bound at or below its floor");
     outcome.startSeconds = since(started);
     if (o.progress)
-        o.progress(level + ": " + std::to_string(nodes) + " nodes, " + std::to_string(cells) + " cells, " + std::to_string(rows) +
+        o.progress(level + ": " + std::to_string(nodes) + " nodes (" + std::to_string(fixedNodes) + " fixed), " + std::to_string(cells) + " cells, " + std::to_string(rows) +
                    " rows in " + std::to_string(chunks) + " chunks; on the device,  in " + fixed(outcome.startSeconds, 2) + " s");
     const auto solving = Clock::now();
     // Trust region Newton steps: the system damped by lambda times its diagonal, plus a local trust region: the
@@ -1042,7 +1059,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
         if (!rung.regional) return;
         rung.regional = false;
         rung.free = count;
-        backend.each(entries, MapMark{slots, rung.mark.data()});
+        backend.each(entries, MapMark{slots, rung.mark.data(), fixedOf});
     };
     // One pass: the active regions of one colour, each its own step (length, verdict, damping).
     const auto regionPass = [&](int colour) {
@@ -1055,6 +1072,7 @@ template<class B> MapOutcome solveMapLevel(B& backend, const MapLevelInput& in, 
             const size_t region = size_t(chosen[q]);
             for (int64_t c = 0; c < 3; ++c)
                 for (Index i = plan.nodes.start[region]; i < plan.nodes.start[region + 1]; ++i) {
+                    if (fixedNodes && in.fixed[size_t(plan.nodes.items[size_t(i)])]) continue;
                     list.push_back(Index(c * slots + plan.nodes.items[size_t(i)]));
                     entryRegion.push_back(Index(q));
                 }

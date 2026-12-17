@@ -12,6 +12,10 @@
 // barrier keeps the Jacobian's determinant above a floor everywhere (on its Bernstein bounds in every cell), so the
 // map does not fold however far it bends the scroll. The coarsest level starts as the umbilicus taken out (each height shifted
 // onto the axis, by a smoothed umbilicus); each finer level starts as the coarser one's map.
+//
+// The finest levels may cover the scroll's centre only (WindingMapOptions::centreBelow): such a level's map lies on
+// top of the coarser one (`outer`), which serves everywhere else; the nodes on its border keep the coarser map's
+// values, so the two meet without a step.
 #include "vc_object_store/geometry/FiberWinding.hpp"
 
 #include <nlohmann/json.hpp>
@@ -21,6 +25,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -44,10 +49,18 @@ struct WindingMap {
     // there, less WindingMapOptions::coreMargin); per height from coreZ0, every coreStep voxels (linear between).
     double coreZ0 = 0., coreStep = 1.;
     std::vector<double> core;
+    // A centre level's coarser map: psi wherever this lattice has no cell (its pitch, offset, seam and core are
+    // this map's too). None: this lattice is the whole map.
+    std::shared_ptr<const WindingMap> outer;
 
     // psi(x) (trilinear; beyond the box continued linearly from its border cells), with its Jacobian (row-major,
     // d psi_r / d x_c) when `jacobian` is given. False outside the box, and where its cell is not in the map (q NaN).
+    // With `outer`: its psi wherever this lattice has no cell.
     bool canonical(const Point& x, Point& q, double* jacobian = nullptr) const;
+    // The box of the whole map (of the outermost lattice): its low and high corners.
+    std::pair<Point, Point> extent() const;
+    // The least and largest canonical height of the map's nodes.
+    std::pair<double, double> heights() const;
     // The node at place (i, j, k), -1 where there is none.
     int64_t node(int64_t i, int64_t j, int64_t k) const;
     void index();
@@ -78,14 +91,19 @@ struct WindingMap {
     double spiralArc(double coil) const;
     double spiralCoil(double arc) const;
     // The `count` cells whose bound on the Jacobian's determinant (the least Bernstein coefficient) is least: each
-    // cell's centre and bound, least first.
+    // cell's centre and bound, least first. (Of `outer`, the cells whose centre no cell of this lattice holds.)
     std::vector<std::pair<Point, double>> leastBoundCells(std::size_t count, std::size_t workers) const;
 
-    // As a NumPy .npz (origin, cell, shape, nodes, values (3 x nodes), pitch, offset, seam_angle, handedness, core_*).
+    // As a NumPy .npz (origin, cell, shape, nodes, values (3 x nodes), pitch, offset, seam_angle, handedness, core_*;
+    // `outer`'s as outer_origin, ..., its own outer's as outer_outer_origin, ...).
     void write(const std::filesystem::path&) const;
     static WindingMap read(const std::filesystem::path&);
 
 private:
+    // canonical on this lattice alone; `inside`: whether x is in its box.
+    bool own(const Point& x, Point& q, double* jacobian, bool& inside) const;
+    // The node (of this lattice or an outer one) whose value is nearest q, if nearer than `best`: its place into x.
+    void nearest(const Point& q, double& best, Point& x) const;
     std::array<int64_t, 3> blocks_{};  // the box in blocks of 8^3 places
     std::vector<int32_t> block_;       // per block: its first entry in slot_ / 512, -1 where none
     std::vector<int32_t> slot_;        // per block and place in it: the node, -1 where none
@@ -97,6 +115,11 @@ struct WindingMapOptions {
     double nearAxis = 200.;                   // points nearer the umbilicus are left out, voxels
     double bend = .1;                         // weight of the curvature, in pitches, per node (relative to the mean row)
     double anchor = 1e-6;                     // weight of the pull toward the start, in pitches, per node
+    // The curvature is of the nodes' values (second differences, per node of the box): for one shape in the volume
+    // its energy falls 16-fold with every halving of the cell. On the levels of a cell below bendFrom voxels
+    // (0: none) the weight is times (bendFrom / cell)^bendPower: at 4, the stiffness in the volume stays that of
+    // the level of cell bendFrom.
+    double bendFrom = 0., bendPower = 4.;
     // The bound on the determinant (canonical over scan volume: below 1, windings lie farther apart in the scan than
     // the pitch; at 0 the map folds) that no step goes below, per level, coarse to fine; one value: the coarsest
     // level's, halved at each finer one. Lower at every finer level: a level starts where the coarser one ended
@@ -124,6 +147,12 @@ struct WindingMapOptions {
     // The lattice is sparse: per level the cells within `margin` voxels (at least 2 cells) of a cell with points, and
     // of those only the ones inside the coarser level's cells.
     double margin = 1000.;
+    // Centre levels: the levels of a cell below centreBelow voxels (0: none; the first level is never one) cover
+    // only the scroll's centre: of the cells inside the coarser level's, those whose centre lies (in the coarser
+    // map) less than centreWindings windings outside the innermost data winding at its height. The nodes on the
+    // border of these cells keep the coarser map's values, the points outside them are left out, and the level's
+    // map has the coarser one as its `outer`. The weights are those of a level over the whole scroll.
+    double centreBelow = 0., centreWindings = 20.;
     // The hollow core. Per height bin of coreHeight voxels the innermost data winding is the coil of its coreRank-th
     // lowest point (bins without points take their nearest's); the winding offset puts the lowest of these at
     // coreMargin, and in every level the cells whose corners all lie below the innermost data winding at their
