@@ -866,11 +866,13 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
                 cells.edge = 2;
                 cells.grow = [&](const std::vector<double>& ends) {
                     const auto started = std::chrono::steady_clock::now();
-                    const int64_t added = growWindingField(fitted, ends, builtCells, workers);
+                    std::vector<int64_t> changed;
+                    const int64_t added = growWindingField(fitted, ends, builtCells, workers, &changed);
                     if (fieldOptions.progress)
                         fieldOptions.progress("winding band: " + std::to_string(int64_t(options.cell)) + "-voxel fit: " + std::to_string(ends.size() / 3) + " points at the end of its nodes, " +
                                               std::to_string(added) + " nodes added to " + std::to_string(fitted.values.size() - size_t(added)) + " in " +
                                               std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()) + " s");
+                    return changed;
                 };
             }
             reference = evenWindingSurface(reference, info.step, workers, &fitted, 0, fieldOptions.spacing, band.pull, band.bend, band.fold, band.reach * options.cell,

@@ -554,8 +554,9 @@ WindingField mergedWindingField(const WindingField& part, const WindingSurface& 
     return out;
 }
 
-int64_t growWindingField(WindingField& field, std::span<const double> points, int64_t reach, size_t workers)
+int64_t growWindingField(WindingField& field, std::span<const double> points, int64_t reach, size_t workers, std::vector<int64_t>* changed)
 {
+    if (changed) changed->clear();
     // The blocks around the points.
     std::vector<size_t> around;
     for (size_t p = 0; p < points.size() / 3; ++p) {
@@ -624,6 +625,7 @@ int64_t growWindingField(WindingField& field, std::span<const double> points, in
         if (field.values.size() >= size_t(std::numeric_limits<int32_t>::max())) throw std::runtime_error("the winding field has too many nodes");
         field.slot[size_t(field.block[b]) * 512 + size_t(local)] = int32_t(field.values.size());
         field.values.push_back(at[e]);
+        if (changed && (changed->empty() || changed->back() != int64_t(b))) changed->push_back(int64_t(b));
         ++count;
     }
     return count;

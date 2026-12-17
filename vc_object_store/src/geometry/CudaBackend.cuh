@@ -76,6 +76,14 @@ struct CudaBackend {
         if (!host.empty()) check(cudaMemcpy(out.data(), host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
         return out;
     }
+    template<class T> void write(Array<T>& to, size_t offset, const T* from, size_t count) const {
+        if (count) check(cudaMemcpy(to.data() + offset, from, count * sizeof(T), cudaMemcpyHostToDevice), "upload");
+    }
+    template<class T> void extend(Array<T>& array, size_t kept, size_t size) const {
+        Array<T> out(size);
+        if (kept) check(cudaMemcpy(out.data(), array.data(), kept * sizeof(T), cudaMemcpyDeviceToDevice), "copy");
+        array = std::move(out);
+    }
     void download(const Array<double>& from, std::vector<double>& to) const {
         to.resize(from.size());
         if (!to.empty()) check(cudaMemcpy(to.data(), from.data(), to.size() * sizeof(double), cudaMemcpyDeviceToHost), "download");

@@ -269,7 +269,8 @@ WindingField mergedWindingField(const WindingField& part, const WindingSurface& 
 // (WindingField::under) where that has one, else as the field's continuation: each from the nearest node with a
 // field and that node's slope, then those nodes alone solved for the least squared second differences, the others
 // fixed. No samples take part. Returns the nodes added.
-std::int64_t growWindingField(WindingField& field, std::span<const double> points, std::int64_t reach, std::size_t workers);
+std::int64_t growWindingField(WindingField& field, std::span<const double> points, std::int64_t reach, std::size_t workers,
+                              std::vector<std::int64_t>* changed = nullptr);
 
 int64_t windingSurfaceSelfIntersections(const WindingSurface& surface, std::size_t workers);
 

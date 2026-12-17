@@ -283,6 +283,11 @@ struct Copy {
     const double* in; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = in[n]; }
 };
+// out[at] = in
+template<class T> struct Scatter {
+    const int64_t* at; const T* in; T* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[at[n]] = in[n]; }
+};
 // out = a + scale * b
 struct Combine {
     const double* a; double scale; const double* b; double* out;
@@ -1562,6 +1567,9 @@ struct HostBackend {
     void replay(const Recorded& what) const { what.body(); }
     template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
     template<class T> Array<T> upload(const std::vector<T>& host) const { return host; }
+    // `count` of `from` into an array from `offset` on; an array made `size` long, its first `kept` kept.
+    template<class T> void write(Array<T>& to, size_t offset, const T* from, size_t count) const { std::copy_n(from, count, to.begin() + std::ptrdiff_t(offset)); }
+    template<class T> void extend(Array<T>& array, size_t, size_t size) const { array.resize(size); }
     void download(const Array<double>& from, std::vector<double>& to) const { to = from; }
     // The first `count` of an array.
     template<class T> void fetch(const Array<T>& from, size_t count, T* to) const { std::copy_n(from.begin(), count, to); }

@@ -44,11 +44,12 @@ struct SurfaceFit {
     const uint8_t* held = nullptr;  // rows x columns, host: nonzero where a point stays where it is (none: all move)
     // > 0, cells of the field: before a step, a point that moves and has no nodes at its place or that far from it
     // along an axis is at the end of the field's nodes. `grow` is then given those points' places (x, y, z each) and
-    // adds nodes to the field (the vectors FieldNodes points at, in place); the fit takes the field anew and goes on.
+    // adds nodes to the field (the vectors FieldNodes points at, in place: after those there are) and gives the blocks
+    // (numbers in FieldNodes::block) it added nodes to; the fit adds them to its own copy of the field and goes on.
     // A step moves a point by a cell at most. Where the lattice ends (its rim of two cells) does not count, nor does
     // a point that is there at the fit's start or after `grow`: no nodes reach it.
     double edge = 0;
-    std::function<void(const std::vector<double>&)> grow;
+    std::function<std::vector<int64_t>(const std::vector<double>&)> grow;
     const uint8_t* slide = nullptr;  // rows x columns, host: nonzero where a point moves only within the surface (none: freely)
     // rows x columns, host: nonzero where the field pulls a point (none: all); the others have the surface's own terms
     // alone and no part in `edge`. `activity`, when given, is called every eighth step and after the last with the
@@ -248,6 +249,16 @@ struct Admit {
         double value, gradient[3];
         if (wanting[i] > 0 && sampleField(lattice, places, values, x + 3*i, value, gradient)) { pulled[i] = 1; wanting[i] = 0; }
     }
+};
+// The points nodes are asked for (marked in either), and the places of the listed ones.
+struct AskFor {
+    const double* a; const double* b; Index* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[i] = (a && a[i] > 0) || (b && b[i] > 0) ? 1 : 0; }
+};
+struct Asked { const Index* mark; VC_WINDING_FIELD_FN double operator()(int64_t i) const { return double(mark[i]); } };
+struct PlacesOf {
+    const Index* list; const double* x; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { for (int a = 0; a < 3; ++a) out[3*n + a] = x[3*int64_t(list[n]) + a]; }
 };
 // The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
 struct PullSlope {
@@ -937,19 +948,52 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     // The field's nodes added to (SurfaceFit::grow) around the points at their end and around the points that are to
     // be pulled and have none: those are pulled where they have nodes now (the others' field is as before: the nodes
     // they had are untouched). Whether any were asked for.
+    // The places of the points marked in either, in the points' order: those alone are fetched.
+    auto ask = backend.template array<Index>(growing ? count : 0);
+    const auto asking = [&](const double* a, const double* b) {
+        backend.each(count, AskFor{a, b, ask.data()});
+        const auto listed = int64_t(backend.sum(count, Asked{ask.data()}));
+        std::vector<double> around(size_t(3 * listed));
+        if (!listed) return around;
+        decltype(ask) list;
+        backend.select(count, ask, listed, list);
+        auto picked = backend.template array<double>(3 * listed);
+        backend.each(listed, PlacesOf{list.data(), at.data(), picked.data()});
+        backend.fetch(picked, around.size(), around.data());
+        return around;
+    };
+    // The nodes `grow` added, added to the field here: their values and their blocks' slots after those there are
+    // (with room for an eighth more when there is none left), the slots of the blocks there were in place.
+    size_t valuesHad = field.values->size(), slotsHad = field.slot->size();
+    const auto take = [&](const std::vector<int64_t>& changed) {
+        if (changed.empty()) return;
+        std::vector<int64_t> slotAt, blockAt;
+        std::vector<Index> slotNow, blockNow;
+        for (const int64_t b : changed) {
+            const size_t first = size_t((*field.block)[size_t(b)]) * 512;
+            if (first >= slotsHad) { blockAt.push_back(b); blockNow.push_back((*field.block)[size_t(b)]); continue; }
+            for (size_t e = first; e < first + 512; ++e) { slotAt.push_back(int64_t(e)); slotNow.push_back((*field.slot)[e]); }
+        }
+        const auto more = [&](auto& device, const auto& host, size_t& had) {
+            if (host.size() > device.size()) backend.extend(device, had, host.size() + host.size() / 8);
+            backend.write(device, had, host.data() + had, host.size() - had);
+            had = host.size();
+        };
+        more(values, *field.values, valuesHad); more(slot, *field.slot, slotsHad);
+        const auto put = [&](const std::vector<int64_t>& where, const std::vector<Index>& what, Index* to) {
+            if (where.empty()) return;
+            const auto whereOn = backend.upload(where); const auto whatOn = backend.upload(what);
+            backend.each(int64_t(where.size()), Scatter<Index>{whereOn.data(), whatOn.data(), to});
+        };
+        put(slotAt, slotNow, slot.data()); put(blockAt, blockNow, block.data());
+        places.block = block.data(); places.slot = slot.data();
+    };
     const auto serve = [&] {
         const bool ends = backend.sum(count, NewEdge{atEdge(), edgeStart.data()}) > 0;
         const bool waiting = fit.activity && backend.sum(count, Both{wanting.data(), wanting.data()}) > 0;
         if (!ends && !waiting) return false;
-        std::vector<double> marked, wants, where, around;
-        if (ends) { backend.each(count, MarkNewEdge{NewEdge{atEdge(), edgeStart.data()}, edgeNew.data()}); backend.download(edgeNew, marked); }
-        if (waiting) backend.download(wanting, wants);
-        backend.download(at, where);
-        for (int64_t i = 0; i < count; ++i)
-            if ((ends && marked[size_t(i)] > 0) || (waiting && wants[size_t(i)] > 0)) around.insert(around.end(), where.begin() + 3*i, where.begin() + 3*i + 3);
-        fit.grow(around);
-        values = backend.upload(*field.values); block = backend.upload(*field.block); slot = backend.upload(*field.slot);
-        places.block = block.data(); places.slot = slot.data();
+        if (ends) backend.each(count, MarkNewEdge{NewEdge{atEdge(), edgeStart.data()}, edgeNew.data()});
+        take(fit.grow(asking(ends ? edgeNew.data() : nullptr, waiting ? wanting.data() : nullptr)));
         if (fit.activity) {
             // The nodes are continued from those there are, a few cells at a time: again for the points still
             // without, while that gives more of them nodes.
@@ -958,12 +1002,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
                 return backend.sum(count, Both{wanting.data(), wanting.data()});
             };
             for (double before = HUGE_VAL, now = left(); now > 0 && now < before; before = now, now = left()) {
-                backend.download(wanting, wants);
-                around.clear();
-                for (int64_t i = 0; i < count; ++i) if (wants[size_t(i)] > 0) around.insert(around.end(), where.begin() + 3*i, where.begin() + 3*i + 3);
-                fit.grow(around);
-                values = backend.upload(*field.values); block = backend.upload(*field.block); slot = backend.upload(*field.slot);
-                places.block = block.data(); places.slot = slot.data();
+                take(fit.grow(asking(nullptr, wanting.data())));
             }
             // One that still has none is where no nodes can be (beyond the field's box): it is not asked for again.
             backend.each(count, Fill{wanting.data(), 0.});

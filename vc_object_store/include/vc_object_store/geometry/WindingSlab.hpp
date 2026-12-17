@@ -77,7 +77,7 @@ WindingSurface cylinderSection(std::span<const double> xyz, const std::function<
 // given those points' places (x, y, z each) and adds nodes to the field in place; the fit goes on with them.
 struct WindingSurfaceCells {
     double shape = 1, soft = .2, firm = 20, band = .1, stall = 3e-3; bool stretch = false, pullLine = true;
-    double edge = 0; std::function<void(const std::vector<double>&)> grow;
+    double edge = 0; std::function<std::vector<std::int64_t>(const std::vector<double>&)> grow;
     // The points the field pulls (none: all), one per point, and their changes during the fit: SurfaceFit::active, activity.
     const std::vector<std::uint8_t>* active = nullptr;
     std::function<bool(const std::vector<double>&, std::vector<double>&)> activity;
