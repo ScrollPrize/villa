@@ -4,6 +4,7 @@ turn; 200 x 240 frames) with a joint geometry calibration made up for it (helper
 modes and formats, uint8 alone, the reference volume's mask, previews, the config file, and what is refused."""
 import json
 import os
+import shutil
 import subprocess
 
 import numpy as np
@@ -394,3 +395,22 @@ def test_projections_from_a_remote_location(tmp_path, acquisition):
             a = tifffile.imread(tmp_path / "disk" / ("block" if tag == "named" else tag) / name)
             assert np.isfinite(a).all() and a.std() > 0.005                      # (a slice with content)
             np.testing.assert_array_equal(tifffile.imread(tmp_path / "remote" / tag / name), a)
+
+
+def test_a_refused_overwrite_leaves_the_volume(tmp_path, acquisition):
+    """--overwrite replaces a volume only once the run is sure to go ahead: a rerun refused for want of room in the
+    stream directory (a directory of a filesystem with nothing free: /proc, or macOS's /dev) leaves the stores as they were."""
+    full = next((d for d in ("/proc", "/dev") if os.path.isdir(d) and shutil.disk_usage(d).free < 1 << 30), None)
+    if full is None:
+        pytest.skip("no directory with less than 1 GiB free")
+    proj, geometry = acquisition
+    block = ("--z", "100", "106", "--roi", "100", "164", "90", "150", "--chunk", "2", "--uint8", "--u8_compression", "none", "--tag", "v")
+    _run(tmp_path, acquisition, *block)
+    out = tmp_path / "v"
+    before = {p.relative_to(out): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file() and p.name != "config.json"}
+    assert any(p.parts[:2] == ("volume.zarr", "0") and not p.name.startswith(".") and p.name != "zarr.json" for p in before)   # (a chunk)
+    with s3_server(proj.parent) as url:
+        p = _run(tmp_path, (url + "/projections", geometry), *block, "--overwrite", "--stream_dir", full, check=False)
+    assert p.returncode and f"the stream directory {full} has 0 GiB free" in p.stderr, p.stdout[-2000:] + p.stderr[-2000:]
+    after = {p.relative_to(out): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file() and p.name != "config.json"}
+    assert after.keys() == before.keys() and all(after[k] == before[k] for k in before)
