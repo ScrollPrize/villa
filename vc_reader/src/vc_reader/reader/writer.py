@@ -14,7 +14,7 @@ import numpy as np
 
 from .. import _reader
 from ._indexing import parse_index
-from .auth import is_remote, resolve_access
+from .auth import resolve_access
 from .zarr_reader import ZarrReader
 
 
@@ -330,7 +330,7 @@ class ZarrWriteGroup:
         return create_group(self._child(name), version=self.version, auth=self._access)
 
     def _child(self, name: str) -> str:
-        return self.path.rstrip("/") + "/" + name if is_remote(self.path) else os.path.join(self.path, name)
+        return self.path.rstrip("/") + "/" + name if _reader.is_remote(self.path) else os.path.join(self.path, name)
 
     def _node(self, name: str):
         return _reader.Store(self._child(name), self._access, 1)
