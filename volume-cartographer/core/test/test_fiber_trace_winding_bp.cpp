@@ -246,7 +246,7 @@ TEST_CASE("Extraction progress observes stages without changing constraints")
             CHECK(p.completed<=p.total);
             last[std::string(p.phase)]=p;
         });
-    for(const auto* phase:{"prepare","spatial_index","search","candidate_order","score_batches","finalize"}) {
+    for(const auto* phase:{"prepare","spatial_index","stream","score_batches","finalize"}) {
         REQUIRE(last.contains(phase));
         CHECK(last.at(phase).completed==last.at(phase).total);
     }
