@@ -40,6 +40,22 @@ import AwardedTotal from '@site/src/components/AwardedTotal';
 
 Vesuvius Challenge has awarded **<AwardedTotal />** in prizes since the competition started in 2023! This page lists all the prizes awarded so far.
 
+### \$50,000 First Letters: PHerc. 358 (December, 2026)
+
+**Goal:** Find 10 letters within a 4 cm² area of a scroll where nothing has been read yet.
+
+<div className="flex flex-row flex-wrap">
+  <PrizeCard
+    href="https://scrollprize.substack.com/p/first-letters-discovered-in-pherc"
+    prizeAmount="$50,000"
+    title="Winners"
+    description="The Greek Library Team (Jules Deret, Thibault Wagret and Luc Pommeret) found writing in PHerc. 358, possibly including “ἡ̣ δ̣ικαία”, “the righteous …”"
+    mediaSrc="/img/firstletters/pherc0358-greek-library.webp"
+    mediaAlt="Ink detected in PHerc. 358 by the Greek Library Team, four rows of letters with the partial reading ἡ δικαία"
+    wide
+  />
+</div>
+
 ### \$38,000 Progress Prizes (November 2026)
 
 **Goal:** Improve the tools and training methods needed to read the scrolls.
