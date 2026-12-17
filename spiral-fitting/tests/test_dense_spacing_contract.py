@@ -103,6 +103,23 @@ class TestModeContract:
                         validate_session_request(replace(paths, lasagna=str(manifest)), run)}
             assert ('grad_mag' in messages.get('lasagna', '')) is refused
 
+    def test_projected_grad_mag_requires_normals_without_the_normals_loss(self, tmp_path):
+        config = {
+            'dense_spacing_mode': 'grad_mag',
+            'loss_weight_dense_spacing': 12.0,
+            'dense_spacing_project_on_normal': True,
+        }
+        manifest = tmp_path / 's.lasagna.json'
+        manifest.write_text(json.dumps({'version': 2, 'groups': {'grad_mag': {
+            'zarr': 's_grad_mag.ome.zarr/4', 'scaledown': 4, 'channels': ['grad_mag']}}}))
+        paths, run = self.base_request(tmp_path, config)
+        messages = {error['field']: error['message'] for error in
+                    validate_session_request(replace(paths, lasagna=str(manifest)), run)}
+        assert 'nx' in messages['lasagna'] and 'input_use_normals' not in messages
+        paths, run = self.base_request(tmp_path, {**config, 'input_use_normals': False})
+        fields = {error['field'] for error in validate_session_request(paths, run)}
+        assert 'input_use_normals' in fields
+
     def test_zero_weight_grad_mag_is_not_required(self, tmp_path):
         paths, run = self.base_request(tmp_path, {
             'dense_spacing_mode': 'grad_mag',

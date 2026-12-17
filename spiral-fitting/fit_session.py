@@ -377,9 +377,14 @@ def _dense_spacing_mode(config: Mapping[str, Any]) -> str | None:
     return mode if mode in ("grad_mag", "winding_model") else None
 
 
+def _projected_spacing_enabled(config: Mapping[str, Any]) -> bool:
+    return _grad_mag_required(config) and bool(config.get("dense_spacing_project_on_normal", False))
+
+
 def _normals_required(config: Mapping[str, Any]) -> bool:
     return (input_source_enabled(config, "normals")
-            and float(config.get("loss_weight_dense_normals", 100.0)) > 0)
+            and (float(config.get("loss_weight_dense_normals", 100.0)) > 0
+                 or _projected_spacing_enabled(config)))
 
 
 def fiber_directions_required(config: Mapping[str, Any]) -> bool:
@@ -1777,6 +1782,9 @@ def validate_fit_inputs(
     if _dense_spacing_mode(config) is None:
         errors.append({"field": "dense_spacing_mode",
                        "message": "Must be grad_mag or winding_model"})
+    if _projected_spacing_enabled(config) and not input_source_enabled(config, "normals"):
+        errors.append({"field": "input_use_normals",
+                       "message": "dense_spacing_project_on_normal needs the Lasagna normals"})
 
     for spec in FIT_INPUT_CATALOG:
         if spec.kind == "lasagna":
