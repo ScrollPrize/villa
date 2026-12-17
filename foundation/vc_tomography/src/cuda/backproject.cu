@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "common/interp_core.hpp"
+#include "common/motion_core.hpp"
 #include "cuda_utils.cuh"
 #include "vc_tomography/kernels.hpp"
 
@@ -46,8 +47,9 @@ struct FanHead {
 constexpr int kFanBins = 48;   // columns of the fan staged per angle: a tile's extent along a row (44 at most) and its ends
 // bytes of an angle in shared memory beside its window of the row: its heads, of this pass and of the next, and its
 // window of the fan
-template <bool FAN>
-constexpr int kHeadBytes = 2 * static_cast<int>(sizeof(AngleHead)) + (FAN ? 2 * static_cast<int>(sizeof(FanHead)) + kFanBins * static_cast<int>(sizeof(float)) : 0);
+template <bool FAN, bool MOTION = false>
+constexpr int kHeadBytes = 2 * static_cast<int>(sizeof(AngleHead)) + (FAN ? 2 * static_cast<int>(sizeof(FanHead)) +
+    (MOTION ? 3 : 1) * kFanBins * static_cast<int>(sizeof(float)) : 0);
 
 // What the heads of an angle are made from, the same for every tile (angle_consts, on the host in double precision).
 // Positions are 64-bit integers in units of kUnit of a bin (or of a column): the first pixel of the tile (bx, by) lies
@@ -106,12 +108,16 @@ __device__ __forceinline__ void angle_heads(const AngleConst& q, int bx, int by,
 // pixels of the pass before it.
 // FAN: a diverging beam (BackprojectParams::fan; `fan` its n_fan columns on the device): the columns of the table
 // that the tile reads at the angle are staged as well (FanHead), times the bins per column.
-template <int K, bool FAN>
+// MOTION adds a shared column offset and TA fraction to the fan table.
+// Z reuses the same ray and interpolation weights for the six neighbouring
+// row differences. Tiles without axial displacement run with Z=false.
+template <int K, bool FAN, bool MOTION, bool Z>
 __global__ void backproject_kernel(const float* __restrict__ sino, const AngleConst* __restrict__ consts,
                                    float* __restrict__ slice, int n_angles, int n_det, int ny, int nx,
                                    float scale, float c, int x0, int y0, bool clip,
                                    float r2, float us, const int32_t* __restrict__ tiles, int ntx, int tx0, int ty0,
-                                   const float* __restrict__ fan, int n_fan, int G, int W) {
+                                   const float* __restrict__ fan, int n_fan, int G, int W,
+                                   motion::Rays rays, motion::Neighbours neighbours) {
     constexpr bool poly = K == interp_core::BSpline3;
     constexpr int E = poly ? 4 : 1;     // floats staged per bin
     // (2, G) AngleHead; a fan: (2, G) FanHead, (G, kFanBins) the fan's windows; (G, W) the rows' windows
@@ -119,7 +125,10 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
     AngleHead* const s_head = reinterpret_cast<AngleHead*>(s_mem);
     FanHead* const s_fhead = reinterpret_cast<FanHead*>(s_head + 2 * G);
     float* const s_fwin = reinterpret_cast<float*>(s_fhead + (FAN ? 2 * G : 0));
-    float* const s_win = reinterpret_cast<float*>(s_mem + (static_cast<size_t>(G) * kHeadBytes<FAN> + sizeof(float4) - 1) / sizeof(float4));
+    float* const s_win = reinterpret_cast<float*>(s_mem + (static_cast<size_t>(G) * kHeadBytes<FAN, MOTION> + sizeof(float4) - 1) / sizeof(float4));
+    float* const s_adj = s_win + G * W * E;
+    constexpr int nz = 2 * motion::radius;
+    const int Wz = W + (poly ? 3 : 0);
     // the block's tile: (blockIdx.x, blockIdx.y) of the slice's tiles (BackprojectTiles), or entry blockIdx.x of the
     // tile list; its first pixel in the grid
     const int bx = tiles ? tiles[blockIdx.x] % ntx : blockIdx.x, by = tiles ? tiles[blockIdx.x] / ntx : blockIdx.y;
@@ -131,6 +140,8 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
     float dx[kPix], dy[kPix], acc[kPix];   // the thread's pixels from the tile's first one; their sums
     ptrdiff_t at[kPix];                    // their places in the slice (-1: outside it)
     unsigned inside = 0;                   // bit j: pixel j is computed
+    motion::Displacement disp[kPix]{};
+    float sums[kPix][nz]{};
 #pragma unroll
     for (int j = 0; j < kPix; ++j) {
         const int ox = px + (j % kPX) * kTX, oy = py + (j / kPX) * kTY;
@@ -142,6 +153,7 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
         dx[j] = static_cast<float>(ox);
         dy[j] = static_cast<float>(oy);
         acc[j] = 0.f;
+        if (MOTION && in_slice) disp[j] = motion::at(rays, gx + ox, gy + oy);
     }
     const bool any = inside != 0;
     // (the same for every thread of the block: no pixel of the tile is computed)
@@ -165,12 +177,13 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
     const auto heads = [&](int a, int slot) {   // of angle a, into `slot` of the heads
         AngleHead h;
         FanHead f;
-        angle_heads<K, FAN>(consts[a], bx, by, xa, ya, reach_lo, reach_end, h, f);
+        angle_heads<K, FAN>(consts[a], MOTION ? bx + tx0 : bx, MOTION ? by + ty0 : by, xa, ya, reach_lo, reach_end, h, f);
         s_head[slot] = h;
         if (FAN) s_fhead[slot] = f;
     };
     if (tid < min(G, n_angles)) heads(tid, tid);
     const float inv_w = 1.f / static_cast<float>(W);
+    const float inv_z = 1.f / static_cast<float>(Wz);
     for (int a0 = 0, cur = 0; a0 < n_angles; a0 += G, cur ^= G) {   // (cur: where this pass's heads are, 0 or G)
         const int na = min(G, n_angles - a0);
         __syncthreads();   // (the heads of this pass are there, and the pixels of the pass before are done)
@@ -187,12 +200,30 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
                 s_win[i] = interp_core::tap(row, n_det, b);
             }
         }
+        if (Z) {
+            for (int i = tid; i < na * Wz; i += kThreads) {
+                const int k = static_cast<int>((static_cast<float>(i) + 0.5f) * inv_z);
+                const int start = s_head[cur + k].first;
+                if (start == kNoWindow) continue;
+                const int b = start + i - k * Wz - (poly ? 1 : 0);
+                const size_t at = static_cast<size_t>(a0 + k) * n_det;
+#pragma unroll
+                for (int z = 0; z < nz; ++z) s_adj[z * G * Wz + i] = interp_core::tap(neighbours.delta[z] + at, n_det, b);
+            }
+        }
         if (FAN) {
             for (int i = tid; i < na * kFanBins; i += kThreads) {   // (the ends' values beyond the table: fan_column)
                 const int k = i / kFanBins;
                 if (s_head[cur + k].first == kNoWindow) continue;
                 const int col = s_fhead[cur + k].col0 + (i - k * kFanBins);
-                s_fwin[i] = fan[col < 0 ? 0 : (col >= n_fan ? n_fan - 1 : col)] * us;
+                const int j = col < 0 ? 0 : (col >= n_fan ? n_fan - 1 : col);
+                if (MOTION) {
+                    const auto m = rays.columns[j];
+                    const auto v = rays.views[a0 + k];
+                    s_fwin[i] = (fan[j] - (v.angle + m.share * v.ta_angle)) * us;
+                    s_fwin[i + G * kFanBins] = (m.shift + v.shift + m.share * v.ta_shift) * us;
+                    s_fwin[i + 2 * G * kFanBins] = m.share * us;
+                } else s_fwin[i] = fan[j] * us;
             }
         }
         __syncthreads();
@@ -210,7 +241,12 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
                 if (FAN) {
                     const float d = __fmaf_rn(dx[j], h.a, __fmul_rn(dy[j], h.b));    // its column from the first pixel's
                     const float e = __fmaf_rn(dx[j], h.b, -__fmul_rn(dy[j], h.a));   // its place along the beam
-                    u = __fmaf_rn(fw[static_cast<int>(f.f0 + d)], f.p0 + e, __fmaf_rn(d, us, h.u0));
+                    const int col = static_cast<int>(f.f0 + d);
+                    u = __fmaf_rn(fw[col], f.p0 + e, __fmaf_rn(d, us, h.u0));
+                    if (MOTION) {
+                        u += fw[col + G * kFanBins];
+                        u += fw[col + 2 * G * kFanBins] * __fmaf_rn(disp[j].x, h.a, __fmul_rn(disp[j].y, h.b));
+                    }
                 } else {
                     u = __fmaf_rn(dx[j], h.a, __fmaf_rn(dy[j], h.b, h.u0));
                 }
@@ -222,12 +258,26 @@ __global__ void backproject_kernel(const float* __restrict__ sino, const AngleCo
                 } else {
                     acc[j] += interp_core::combine_taps<K>(win + i, w);
                 }
+                if (Z) {
+                    float weights[6];
+                    interp_core::tap_weights<K>(w, weights);
+#pragma unroll
+                    for (int z = 0; z < nz; ++z) {
+                        const float* adj = s_adj + (z * G + k) * Wz + i;
+                        float a = 0;
+#pragma unroll
+                        for (int t = 0; t < interp_core::tap_count<K>(); ++t) a += adj[t] * weights[t];
+                        sums[j][z] += a;
+                    }
+                }
             }
         }
     }
 #pragma unroll
-    for (int j = 0; j < kPix; ++j)
+    for (int j = 0; j < kPix; ++j) {
+        if (Z && disp[j].z != 0) acc[j] = motion::vertical(acc[j], sums[j], disp[j].z);
         if (at[j] >= 0) slice[at[j]] = (inside >> j & 1u) ? acc[j] * scale : 0.f;
+    }
 }
 
 // AngleConst of every angle: `b` for the grid's tile that holds the slice's first pixel, (p.x0, p.y0) of a grid centred at c
@@ -268,18 +318,51 @@ std::vector<AngleConst> angle_consts(const float* angles, int n_angles, const Ba
 // (the largest fan x the farthest pixel of the slice's tiles from the axis), and the rounding of the position where it
 // is not computed operation by operation as the tile's corners are. (backproject and backproject_adjoint: the windows
 // and the bins the positions are counted from depend on it)
-float position_guard(const BackprojectParams& p, const BackprojectTiles& all, float c) {
+float position_guard(const BackprojectParams& p, const BackprojectTiles& all, float c, motion::Rays rays = {}, int count = 0) {
     double far = 0, fan_max = 0;
     for (int q = 0; q < 4; ++q)
         far = std::max(far, std::hypot(static_cast<double>((all.tx0 + (q & 1 ? all.ntx : 0)) * kSide) - c, static_cast<double>((all.ty0 + (q & 2 ? all.nty : 0)) * kSide) - c));
     for (int i = 0; i < (p.fan ? p.n_fan : 0); ++i) fan_max = std::max(fan_max, std::fabs(static_cast<double>(p.fan[i])));
+    double extra = 0;
+    if (rays.views) {
+        double angular = 0, horizontal = 0, column = 0, displacement = 0;
+        for (int i = 0; i < count; ++i) {
+            const auto v = rays.views[i];
+            angular = std::max(angular, double(std::abs(v.angle) + std::abs(v.ta_angle)));
+            horizontal = std::max(horizontal, double(std::abs(v.shift) + std::abs(v.ta_shift)));
+        }
+        for (int i = 0; i < p.n_fan; ++i) column = std::max(column, std::abs(double(rays.columns[i].shift)));
+        for (int i = 0; i < rays.pitch * rays.pitch; ++i)
+            displacement = std::max(displacement, std::hypot(double(rays.field[i].x), double(rays.field[i].y)));
+        extra = angular * far + horizontal + column + displacement;
+    }
     const double reach = (far + std::fabs(static_cast<double>(p.rot_center)) + fan_max * far) * p.u_scale;
-    return static_cast<float>(fan_max * far * p.u_scale + 16 * 1.2e-7 * reach + 0.01);
+    return static_cast<float>((fan_max * far + extra) * p.u_scale + 16 * 1.2e-7 * reach + 0.01);
+}
+
+// Partition the requested tiles once on the host. A bilinear field that
+// vanishes at all the nodes touching a tile vanishes throughout that tile.
+// The single-row kernel needs less shared memory and fewer registers.
+int axial_tiles(const BackprojectTiles& all, const int32_t* tiles, motion::Rays rays, std::vector<int32_t>& order) {
+    static_assert(kSide % motion::spacing == 0);
+    constexpr int cells = kSide / motion::spacing;
+    int first = 0, last = int(order.size());
+    for (int i = 0; i < int(order.size()); ++i) {
+        const int tile = tiles ? tiles[i] : i;
+        const int x = (tile % all.ntx + all.tx0) * cells;
+        const int y = (tile / all.ntx + all.ty0) * cells;
+        bool active = false;
+        for (int a = y; a <= y + cells && a < rays.pitch; ++a)
+            for (int b = x; b <= x + cells && b < rays.pitch; ++b)
+                active |= rays.field[a * rays.pitch + b].z != 0;
+        order[active ? first++ : --last] = tile;
+    }
+    return first;
 }
 }  // namespace
 
-void backproject(const float* sino, const float* angles_host, float* slice, int n_angles,
-                 int n_det, int ny, int nx, const BackprojectParams& p, void* stream) {
+static void project(const float* sino, const float* angles_host, float* slice, int n_angles, int n_det, int ny, int nx,
+                    const BackprojectParams& p, void* stream, motion::Rays rays, motion::Neighbours neighbours) {
     const float c = p.center >= 0.f ? p.center : 0.5f * static_cast<float>(std::max(nx, ny) - 1);
     const float r = p.clip_radius >= 0.f ? p.clip_radius : c;
     cudaStream_t s = as_stream(stream);
@@ -297,44 +380,93 @@ void backproject(const float* sino, const float* angles_host, float* slice, int 
     const int ntx = all.ntx, nty = all.nty;
     dim3 block(kTX, kTY), grid(ntx, nty);
     const int32_t* tiles = nullptr;
-    if (p.tiles) {   // the listed tiles alone; the others are 0
-        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemsetAsync(slice, 0, static_cast<size_t>(ny) * nx * sizeof(float), s));
-        if (p.n_tiles <= 0) {
+    std::vector<int32_t> ordered;
+    int axial = 0;
+    if (p.tiles || neighbours.delta[0]) {
+        if (p.tiles) VC_TOMOGRAPHY_CUDA_CHECK(cudaMemsetAsync(slice, 0, static_cast<size_t>(ny) * nx * sizeof(float), s));
+        const int count = p.tiles ? p.n_tiles : ntx * nty;
+        if (count <= 0) {
             VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(s));
             return;
         }
-        d_tiles.ensure(static_cast<size_t>(p.n_tiles));
-        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_tiles.data(), p.tiles, p.n_tiles * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        const int32_t* host = p.tiles;
+        if (neighbours.delta[0]) {
+            ordered.resize(count);
+            axial = axial_tiles(all, p.tiles, rays, ordered);
+            host = ordered.data();
+        }
+        d_tiles.ensure(count);
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_tiles.data(), host, count * sizeof(int32_t), cudaMemcpyHostToDevice, s));
         tiles = d_tiles.data();
-        grid = dim3(p.n_tiles, 1);
+        grid = dim3(count, 1);
     }
-    const float guard = position_guard(p, all, c);
+    // Fit, validation patches and output crops must use the same window
+    // origins. Changing the guard changes rounding of the fractional bin.
+    auto origin = p;
+    if (rays.views) origin.x0 = origin.y0 = 0;
+    const int n = rays.views ? int(2 * c + 1) : 0;
+    const float guard = position_guard(p, rays.views ? BackprojectTiles(n, n, 0, 0) : all, c, rays, n_angles);
+    if (rays.views) {
+        thread_local DeviceBuffer<motion::Column> columns;
+        thread_local DeviceBuffer<motion::View> views;
+        thread_local DeviceBuffer<motion::Displacement> field;
+        thread_local DeviceBuffer<motion::Weights> weights;
+        thread_local ThreadScratch storage(columns, views, field, weights);
+        columns.upload(rays.columns, p.n_fan, s);
+        views.upload(rays.views, n_angles, s);
+        if (rays.field) {
+            field.upload(rays.field, rays.pitch * rays.pitch, s);
+            weights.upload(rays.weights, motion::spacing * motion::spacing, s);
+        }
+        rays = {columns.data(), views.data(), rays.field ? field.data() : nullptr, rays.pitch, weights.data()};
+    }
     if (!(p.u_scale > 0.f) || !std::isfinite(guard)) throw Error("backproject: a row scale that is not positive, or a fan that is not finite");
-    const std::vector<AngleConst> consts = angle_consts(angles_host, n_angles, p, c, guard);
+    const std::vector<AngleConst> consts = angle_consts(angles_host, n_angles, origin, c, guard);
     d_cs.ensure(consts.size());
     VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_cs.data(), consts.data(), consts.size() * sizeof(AngleConst), cudaMemcpyHostToDevice, s));
-#define VC_TOMOGRAPHY_BP_OF(K, FAN) \
-    do { \
-        const int W = window_bins<K>(p.u_scale, guard); \
-        const int per_angle = kHeadBytes<FAN> + W * (K == interp_core::BSpline3 ? 4 : 1) * static_cast<int>(sizeof(float)); \
-        const int G = std::min(kMaxAngles, (kSharedBytes - static_cast<int>(sizeof(float4))) / per_angle); \
-        if (G < 1) throw Error("backproject: the beam's divergence moves a pixel by more bins of a row than a tile can stage"); \
-        const size_t shared = (static_cast<size_t>(G) * kHeadBytes<FAN> + sizeof(float4) - 1) / sizeof(float4) * sizeof(float4) + \
-                              static_cast<size_t>(G) * (per_angle - kHeadBytes<FAN>); \
-        backproject_kernel<K, FAN><<<grid, block, shared, s>>>(sino, d_cs.data(), slice, n_angles, n_det, ny, nx, \
-                                           p.scale, c, p.x0, p.y0, p.clip_outer_circle, r * r, p.u_scale, \
-                                           tiles, ntx, all.tx0, all.ty0, p.fan ? d_fan.data() : nullptr, p.n_fan, G, W); \
-    } while (0)
-#define VC_TOMOGRAPHY_BP(K) \
-    do { \
-        if (p.fan) VC_TOMOGRAPHY_BP_OF(K, true); \
-        else VC_TOMOGRAPHY_BP_OF(K, false); \
-    } while (0)
-    interp_core::dispatch_interp(p.interp, "backproject", [&](auto k) { VC_TOMOGRAPHY_BP(decltype(k)::value); });
-#undef VC_TOMOGRAPHY_BP
-#undef VC_TOMOGRAPHY_BP_OF
+    const auto launch = [&](auto kernel, auto use_fan, auto motion_mode, auto vertical) {
+        constexpr int K = decltype(kernel)::value;
+        constexpr bool fan = decltype(use_fan)::value, moves = decltype(motion_mode)::value, z = decltype(vertical)::value;
+        constexpr int header = kHeadBytes<fan, moves>, bytes = z ? 32 << 10 : kSharedBytes;
+        const int W = window_bins<K>(p.u_scale, guard);
+        const int bins = W * (K == interp_core::BSpline3 ? 4 : 1) + (z ? 2 * motion::radius * (W + (K == interp_core::BSpline3 ? 3 : 0)) : 0);
+        const int per_angle = header + bins * int(sizeof(float));
+        const int G = std::min(kMaxAngles, (bytes - int(sizeof(float4))) / per_angle);
+        if (G < 1) throw Error("backproject: the beam's divergence moves a pixel by more bins of a row than a tile can stage");
+        const size_t shared = (static_cast<size_t>(G) * header + sizeof(float4) - 1) / sizeof(float4) * sizeof(float4) +
+                              static_cast<size_t>(G) * (per_angle - header);
+        backproject_kernel<K, fan, moves, z><<<grid, block, shared, s>>>(sino, d_cs.data(), slice, n_angles, n_det, ny, nx,
+            p.scale, c, p.x0, p.y0, p.clip_outer_circle, r * r, p.u_scale, tiles, ntx, all.tx0, all.ty0,
+            p.fan ? d_fan.data() : nullptr, p.n_fan, G, W, rays, neighbours);
+    };
+    interp_core::dispatch_interp(p.interp, "backproject", [&](auto k) {
+        constexpr std::true_type yes{};
+        constexpr std::false_type no{};
+        if (axial) {
+            const int remaining = int(grid.x) - axial;
+            grid.x = axial;
+            launch(k, yes, yes, yes);
+            if (!remaining) return;
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+            grid.x = remaining;
+            tiles += axial;
+        }
+        if (rays.views) launch(k, yes, yes, no);
+        else if (p.fan) launch(k, yes, no, no);
+        else launch(k, no, no, no);
+    });
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
     VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(s));  // the slice is complete on return
+}
+
+void backproject(const float* sino, const float* angles, float* slice, int n_angles,
+                 int n_det, int ny, int nx, const BackprojectParams& p, void* stream) {
+    project(sino, angles, slice, n_angles, n_det, ny, nx, p, stream, {}, {});
+}
+
+void motion_backproject(const float* sino, const float* angles, float* slice, int na, int nd, int ny, int nx,
+                        const BackprojectParams& bp, motion::Rays rays, motion::Neighbours neighbours) {
+    project(sino, angles, slice, na, nd, ny, nx, bp, nullptr, rays, neighbours);
 }
 
 // ------------------------------------------------------------ the transpose
