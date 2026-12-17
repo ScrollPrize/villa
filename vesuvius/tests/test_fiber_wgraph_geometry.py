@@ -13,26 +13,24 @@ def test_linear_irls_recovers_integer_chain_without_wrapping():
     a=np.array([0,1,2,0]);b=np.array([1,2,3,3])
     target=np.array([1.,2.,-1.,2.1]);weight=np.array([1.,1.,1.,.1])
     x,residual=solve_l1(4,a,b,target,weight,np.zeros(4),1e-5,
-                      dev='cpu',irls=5,cg_iters=3,log=lambda _:None)
+                      dev='cpu',irls=5,cg_tolerance=1e-9,log=lambda _:None)
     assert np.isfinite(x).all() and np.isfinite(residual).all()
     # Historic epsilon=.05 smoothing distributes .005 to each strong edge.
     np.testing.assert_allclose(np.diff(x),target[:3]+.005,atol=2e-6)
     np.testing.assert_allclose(residual,np.abs(x[b]-x[a]-target),atol=1e-6)
 
 
-def test_linear_irls_reports_and_refuses_an_unconverged_solve():
-    # A chain of 200 nodes cannot be solved in two CG iterations.
+def test_linear_irls_runs_the_cg_until_every_node_is_within_the_tolerance():
+    # A chain of 200 nodes needs about 200 CG iterations; no iteration limit holds it short.
     n=200;a=np.arange(n-1);b=a+1;target=np.ones(n-1);weight=np.ones(n-1)
-    with pytest.raises(RuntimeError,match='did not converge'):
-        solve_l1(n,a,b,target,weight,np.zeros(n),1e-6,dev='cpu',irls=2,cg_iters=2,log=lambda _:None)
     stats={}
-    x,_=solve_l1(n,a,b,target,weight,np.zeros(n),1e-6,dev='cpu',irls=2,cg_iters=400,log=lambda _:None,stats=stats)
+    x,_=solve_l1(n,a,b,target,weight,np.zeros(n),1e-6,dev='cpu',irls=2,cg_tolerance=1e-6,check_every=10,log=lambda _:None,stats=stats)
     assert x.dtype==np.float64
-    assert len(stats['node_update'])==3 and stats['largest_node_update']<=.05
+    assert len(stats['node_update'])==3 and stats['largest_node_update']<=1e-6
+    assert stats['largest_cg_iterations']>=100 and stats['total_cg_iterations']==sum(stats['cg_iterations'])
     assert stats['largest_solution_range']==pytest.approx(n-1,abs=.1)
-    stats={}
-    solve_l1(n,a,b,target,weight,np.zeros(n),1e-6,dev='cpu',irls=2,cg_iters=2,log=lambda _:None,max_node_update=None,stats=stats)
-    assert stats['largest_node_update']>.05
+    with pytest.raises(ValueError,match='cg_tolerance'):
+        solve_l1(n,a,b,target,weight,np.zeros(n),1e-6,dev='cpu',irls=1,cg_tolerance=0,log=lambda _:None)
 
 
 def test_uv_can_explicitly_retain_all_components():
@@ -232,7 +230,7 @@ def test_winding_stage_uses_typed_inputs_and_writes_referenced_results(tmp_path,
     def solve(*args,**kwargs):
         assert args[0]==2
         np.testing.assert_array_equal(args[1],[0]);np.testing.assert_array_equal(args[2],[1])
-        kwargs['stats'].update(largest_node_update=0.,largest_solution_range=.01)
+        kwargs['stats'].update(largest_node_update=0.,largest_solution_range=.01,largest_cg_iterations=1,total_cg_iterations=1)
         return np.array([4.01,4.02]),np.array([.01])
     def forbidden(*args,**kwargs):raise AssertionError('Production winding arrays must not pass through tensor files')
     monkeypatch.setattr(adapter,'_read_winding_inputs',inputs)
@@ -318,8 +316,8 @@ def test_linear_irls_cuda_matches_cpu():
     if not torch.cuda.is_available():pytest.skip('CUDA is unavailable in this managed environment')
     args=(4,np.array([0,1,2,0]),np.array([1,2,3,3]),np.array([1.,2.,-1.,2.1]),
           np.array([1.,1.,1.,.1]),np.zeros(4),1e-5)
-    cpu,cr=solve_l1(*args,dev='cpu',irls=5,cg_iters=3,log=lambda _:None)
-    gpu,gr=solve_l1(*args,dev='cuda',irls=5,cg_iters=3,log=lambda _:None)
+    cpu,cr=solve_l1(*args,dev='cpu',irls=5,cg_tolerance=1e-9,log=lambda _:None)
+    gpu,gr=solve_l1(*args,dev='cuda',irls=5,cg_tolerance=1e-9,log=lambda _:None)
     assert np.isfinite(gpu).all() and np.isfinite(gr).all()
     # The global additive gauge is immaterial; compare all relative positions.
     np.testing.assert_allclose(gpu-gpu.mean(),cpu-cpu.mean(),atol=5e-5,rtol=5e-5)
