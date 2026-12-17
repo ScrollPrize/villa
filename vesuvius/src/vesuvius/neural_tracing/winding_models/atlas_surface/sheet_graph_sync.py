@@ -96,6 +96,11 @@ def q_principal_evec(q5: np.ndarray) -> np.ndarray:
     return evecs[..., :, 2]
 
 
+def _gradient3(a: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`np.gradient` per axis, zero along an axis with a single sample (a thin clipped tile)."""
+    return tuple(np.gradient(a, axis=i) if a.shape[i] > 1 else np.zeros_like(a) for i in range(3))
+
+
 def compute_tile_q_align(
     u_raw: np.ndarray,
     q5_tile: np.ndarray | None,
@@ -107,7 +112,7 @@ def compute_tile_q_align(
     q_sub = q5_tile[:, ::2, ::2, ::2].astype(np.float32) / 127.0
     nq2 = q_principal_evec(q_sub)
     nq = np.repeat(np.repeat(np.repeat(nq2, 2, axis=0), 2, axis=1), 2, axis=2)[:vd, :vh, :vw]
-    gz, gy, gx = np.gradient(u_raw)
+    gz, gy, gx = _gradient3(u_raw)
     gmag = np.sqrt(gz * gz + gy * gy + gx * gx)
     inv = 1.0 / np.maximum(gmag, 1e-6)
     dot = np.abs(gz * inv * nq[..., 0] + gy * inv * nq[..., 1] + gx * inv * nq[..., 2])
@@ -664,6 +669,9 @@ def _worker_step1_extract(items: list[tuple[int, tuple[int, int, int], tuple[int
             continue
 
         phi96, band96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
+        # Saved tiles are padded to the full tile size; keep only the valid extent so a tile
+        # clipped by the bbox or the volume edge lines up with its Q read below.
+        phi96, band96, fg96 = phi96[:vd, :vh, :vw], band96[:vd, :vh, :vw], fg96[:vd, :vh, :vw]
         u_full = float(sgn) * phi96
         if q_arr is not None:
             q5_tile = np.asarray(q_arr[:, oz : oz + vd, oy : oy + vh, ox : ox + vw])
@@ -777,7 +785,7 @@ def _worker_afv_band_fill(sub_band: tuple[int, int]):
         if oz0 >= oz1:
             continue
         u_t, q_t, n_t = _load_cache_tile(cache_tiles_dir / f"t{tid:07d}.sgt")
-        gz_t, gy_t, gx_t = np.gradient(u_t)
+        gz_t, gy_t, gx_t = _gradient3(u_t)
         sl_z = slice(oz0 - iz0, oz1 - iz0)
         n1 = n_t[sl_z]
         u1 = u_t[sl_z]
