@@ -1115,15 +1115,19 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
     std::size_t most = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 64));
     if (!any_remote(file_index, n)) most = std::min(most, static_cast<std::size_t>(nt));
     if (omp_in_parallel()) most = 1;
+    // Each stream holds a batch of stored rows while it reads: together at most 512 MiB (64 of 8 MiB), fewer streams
+    // where frames are larger. (Uninitialised: read_rows_impl writes every value.)
+    const std::size_t held = std::min(batch, n) * stored_frame;
+    most = std::min(most, std::max<std::size_t>(1, (std::size_t{512} << 20) / (held * sizeof(T))));
     const int streams = static_cast<int>(std::min(n_batches, most));
     const int nt_stream = std::max(1, nt / streams);
     in_streams(n_batches, streams, [&](const auto& take) {
-        std::vector<T> stored(std::min(batch, n) * stored_frame);
+        const std::unique_ptr<T[]> stored(new T[held]);
         std::vector<int32_t> stored_row0(std::min(batch, n));
         for (std::size_t b; (b = take()) < n_batches;) {
             const std::size_t i0 = b * batch, m = std::min(batch, n - i0);
             for (std::size_t j = 0; j < m; ++j) stored_row0[j] = row0[i0 + j] * B;
-            read_rows_impl(file_index + i0, frame_index + i0, stored_row0.data(), m, nrows * B, stored.data(), nt_stream, 0);
+            read_rows_impl(file_index + i0, frame_index + i0, stored_row0.data(), m, nrows * B, stored.get(), nt_stream, 0);
             for (std::size_t j = 0; j < m; ++j)
                 for (int r = 0; r < nrows; ++r) {
                     T* o = out + (i0 + j) * out_stride + static_cast<std::size_t>(r) * C;
@@ -1132,7 +1136,7 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
                         std::fill(o, o + C, T(0));
                         continue;
                     }
-                    bin_rows(stored.data() + j * stored_frame + static_cast<std::size_t>(r) * B * cols_, 1, cols_, B, o, C);
+                    bin_rows(stored.get() + j * stored_frame + static_cast<std::size_t>(r) * B * cols_, 1, cols_, B, o, C);
                 }
         }
     });
