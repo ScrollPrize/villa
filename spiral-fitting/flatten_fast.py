@@ -14,8 +14,11 @@ output geometry is never taken from a decimated mesh. A level of 1 solves at ful
 
   * lasagna runs without --out-dir, so it computes no per-stage snapshots; the solved map is taken from the
     model in memory (map.pt is kept in the work dir and can be reused with --reuse-map).
-  * --init aniso (default): the first level starts from separate median row and column steps; grid is
-    lasagna's own start (grid index x mean edge, one scale for rows and columns).
+  * --init profile (default): the first level starts from the measured step of every row and every column
+    (median edge length over its valid edges, accumulated), so output length follows the surface where the
+    export's row or column spacing drifts along the scroll; the solve does not remove such long-range scale
+    drift by itself. aniso starts from one median row step and one median column step; grid is lasagna's own
+    start (grid index x mean edge, one scale for rows and columns).
 
   * the concat's half_in / half_out channels (half_thickness.py), when it has them, are carried to the output:
     interpolated with the rasteriser's xyz weights over valid (!= -1) source values only, -1 where none.
@@ -150,13 +153,35 @@ def edge_medians(xyz, valid):
     return float(sub(er).median()), float(sub(ec).median())
 
 
-def init_map(xyz, valid, out_step):
-    """(H, W, 2) initial UV (output pixels, y = row direction) for --init aniso: separate row and column steps."""
+def edge_profiles(xyz, valid):
+    """median row-edge length per row interval (H-1,) and column-edge length per column interval (W-1,), float64;
+    an interval without valid edges takes the median of the others."""
+    def profile(e, ok, dim):
+        e = e.double()
+        e[~ok] = float('nan')
+        m = e.nanmedian(dim=dim).values
+        return torch.where(m.isnan(), m.nanmedian(), m)
+    rows = profile((xyz[1:] - xyz[:-1]).norm(dim=-1), valid[1:] & valid[:-1], 1)
+    cols = profile((xyz[:, 1:] - xyz[:, :-1]).norm(dim=-1), valid[:, 1:] & valid[:, :-1], 0)
+    return rows, cols
+
+
+def init_map(xyz, valid, out_step, profile=True):
+    """(H, W, 2) initial UV (output pixels, y = row direction). profile: each row and column interval gets its own
+    median edge length (--init profile); otherwise one median row step and one median column step (aniso)."""
     H, W = valid.shape
     sh, sw = edge_medians(xyz, valid)
-    yy = torch.arange(H, dtype=torch.float64)[:, None].expand(H, W) * sh
-    xx = torch.arange(W, dtype=torch.float64)[None, :].expand(H, W) * sw
-    return torch.stack([yy, xx], -1).float() / out_step, {'row_step': sh, 'col_step': sw}
+    info = {'row_step': sh, 'col_step': sw}
+    if profile:
+        rs, cs = edge_profiles(xyz, valid)
+        zero = torch.zeros(1, dtype=torch.float64)
+        y, x = torch.cat([zero, rs.cumsum(0).cpu()]), torch.cat([zero, cs.cumsum(0).cpu()])
+        q = torch.tensor([0.01, 0.5, 0.99], dtype=torch.float64)
+        info.update(row_step_p01_p50_p99=[round(float(t), 3) for t in torch.quantile(rs.cpu(), q)],
+                    col_step_p01_p50_p99=[round(float(t), 3) for t in torch.quantile(cs.cpu(), q)])
+    else:
+        y, x = torch.arange(H, dtype=torch.float64) * sh, torch.arange(W, dtype=torch.float64) * sw
+    return torch.stack([y[:, None].expand(H, W), x[None, :].expand(H, W)], -1).float() / out_step, info
 
 
 def solve_level(dec_path, cfg_path, device, init_uv=None, steps_scale=1.0, out_cfg=None):
@@ -286,7 +311,7 @@ def main():
     ap.add_argument('--steps-scale', default='1,0.5,0.3', help='comma list (one per level) scaling the stage steps')
     ap.add_argument('--config', default=os.path.join(LASAGNA, 'configs', 'flatten_fast_nofilter_nosnap.json'))
     ap.add_argument('--configs', default=None, help='comma list of per-level configs (overrides --config)')
-    ap.add_argument('--init', choices=('grid', 'aniso'), default='aniso')
+    ap.add_argument('--init', choices=('grid', 'aniso', 'profile'), default='profile')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--work', default=None, help='scratch dir for decimated copies (default OUT.work)')
     ap.add_argument('--stretch-vox', type=float, default=40.0,
@@ -342,7 +367,8 @@ def main():
                     r = f_prev // f
                     init, _ = upsample_map(uv_prev, valid_prev, r, hf, wf)
                 elif a.init != 'grid':
-                    init, iinfo = init_map(xyz[::f, ::f].contiguous(), valid[::f, ::f].contiguous(), out_step)
+                    init, iinfo = init_map(xyz[::f, ::f].contiguous(), valid[::f, ::f].contiguous(), out_step,
+                                           a.init == 'profile')
                     rec['init_info'] = iinfo
             with timed(f'solve_f{f}'):
                 uv_prev, valid_prev, info = solve_level(dec, cfg, a.device, init, sc,
