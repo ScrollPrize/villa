@@ -94,7 +94,7 @@ def constraint_distances(config,graph,counts=None):
 
 def override_columns(config,graph,counts=None):
     """``constraint_distances`` and, per row, whether the override classes it "farther" (its ``farther``
-    column, or ``predicted == 2`` of a classifier result): those keep their measured distance, which the
+    column; a classifier's predicted class is never read as one): those keep their measured distance, which the
     native assembly floors at the class (two steps beyond the adjacent one). None without an override."""
     if not config.get('distance_override'):return graph.distance,None
     override=np.load(config['distance_override'])
@@ -105,7 +105,6 @@ def override_columns(config,graph,counts=None):
     distance=np.full(len(graph.distance),np.nan);distance[rows]=values
     farther=np.zeros(len(graph.distance),bool)
     if 'farther' in override.files:farther[rows]=np.asarray(override['farther'],bool)
-    elif 'predicted' in override.files:farther[rows]=np.asarray(override['predicted'])==2
     # "Farther" keeps its measured distance, floored at its class by the native assembly (the approved use).
     distance[farther]=np.asarray(graph.distance,np.float64)[farther]
     if counts is not None:counts['distance_override']=dict(rows=int(len(rows)),with_distance=int(np.isfinite(values).sum()),

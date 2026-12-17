@@ -150,7 +150,7 @@ or a winding classifier's. Every stage and input that uses a distance follows th
   parallel same 0 and one over 1. A crossing classed "farther" keeps its measured (lasagna) distance - the one
   approved use of it besides sign-stage weighting (user, 2026-12-11) - floored in steps at its class: two steps
   beyond the adjacent one on its side, i.e. from the H fiber V outside at least 2, V inside at least 3, parallel
-  at least 2 (`minimumStep`; the override's `farther` column, or `predicted == 2` of a classifier result).
+  at least 2 (`minimumStep`; the override's `farther` column only - a predicted class is never read as "farther").
   Crossings the classifier does not classify (anchors too close) get no distance and a plain sign constraint.
 - `distance_calibration` (`{"v_outside": {"scale", "offset"}, "h_outside": {...}, "farther_only": false}`): a
   measured perpendicular separation d is read as scale * d + offset (never below 0) per signed class, before it

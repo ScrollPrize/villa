@@ -260,17 +260,15 @@ def scaffold_distance_override(crossings, inferred):
     """A classifier's distances (``infer_crossings`` result, by ``row``) for scaffold crossings, as the scaffold
     solve's ``constraints.distance_override`` (or ``field_comparison.distance_override``): the crossings'
     identities and their distances in turns. `crossings` is a crossing set (directory) with a ``crossing``
-    column. A crossing without a distance is left out, so the solve keeps none for it; those classed "farther"
-    are listed (``farther``): they keep their measured separation, floored at their class (two steps beyond the
-    adjacent one)."""
+    column. A crossing without a distance (the classifier's open last class, e.g. "4+") is left out, so the solve
+    keeps only its sign constraint; ``farther`` is empty (a predicted class is never read as "farther")."""
     columns, _, _ = read_crossings(crossings)
     inferred = np.load(inferred)
     at = _positions(np.asarray(columns['row']), inferred['row'])
     distance = np.asarray(inferred['distance'], float)
     stated = np.isfinite(distance)
-    farther = np.asarray(inferred['predicted']) == 2
     names = np.asarray(columns['crossing'])[at]
-    return dict(crossing=names[stated].tolist(), distance=distance[stated].tolist(), farther=names[farther].tolist())
+    return dict(crossing=names[stated].tolist(), distance=distance[stated].tolist(), farther=[])
 
 
 def _positions(ids, names):
