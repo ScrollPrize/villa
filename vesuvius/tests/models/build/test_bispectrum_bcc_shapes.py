@@ -12,6 +12,7 @@ from vesuvius.models.build.bispectrum_bcc_wrapper import (
     _build_orth19_sh9_basis,
 )
 from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+from vesuvius.models.training.train import BaseTrainer
 
 
 def _make_mgr(
@@ -80,6 +81,9 @@ def test_network_from_config_bispectrum_bcc_deep_supervision_multiscale():
     assert out["ink"][1].shape == (1, 2, 8, 16, 16)
     assert out["ink"][2].shape == (1, 2, 4, 8, 8)
     assert out["ink"][3].shape == (1, 2, 2, 4, 4)
+
+    scales = BaseTrainer._get_deep_supervision_scales(None, model)
+    assert [[16 * s[0], 32 * s[1], 32 * s[2]] for s in scales] == [list(o.shape[2:]) for o in out["ink"]]
 
 
 def test_network_from_config_bispectrum_bcc_z_projection_2d_ink():
