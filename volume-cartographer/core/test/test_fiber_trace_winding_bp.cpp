@@ -7493,3 +7493,43 @@ TEST_CASE("fixed strip targets set the fiber's sign and override the free axes' 
     const auto flipped=solveFiberStripNormals(points,options,&targets);
     for(const auto& n:flipped.normals){CHECK(n[1]>0.99);}
 }
+
+TEST_CASE("Crossing kinds split at 45 degrees, the angle is stored, parallel events thin per pair")
+{
+    using namespace vc::fiber_tracer;
+    std::vector<FiberletCropTraceLine> lines(4);
+    lines[0].pointsBaseXYZ={{0,0,0},{2048,0,0}};
+    lines[1].pointsBaseXYZ={{0,0,20},{2048,0,20}};
+    const auto through=[](double degrees,double z) {
+        const double r=degrees*std::acos(-1.)/180.;
+        return std::vector<cv::Vec3d>{{1024-400*std::cos(r),-400*std::sin(r),z},{1024+400*std::cos(r),400*std::sin(r),z}};
+    };
+    lines[2].pointsBaseXYZ=through(40.,40.);  // in the old 30-60 band: parallel at 45
+    lines[3].pointsBaseXYZ=through(50.,-40.); // in the old band: perpendicular at 45
+    const auto sampler=[](const cv::Vec3d&,const cv::Vec3d&,double){return .5;};
+    FiberTraceConstraintConfig cfg;
+    cfg.localEvents=true;cfg.localKeepWholeFibers=true;cfg.parallelThreads=4;
+    const auto between=[](const FiberTraceConstraintReport& r,size_t a,size_t b) {
+        std::vector<FiberTraceConstraint> out;
+        for(const auto& c:r.constraints){const auto x=r.pieces[c.pieceA].traceIndex,y=r.pieces[c.pieceB].traceIndex;
+            if((x==a&&y==b)||(x==b&&y==a))out.push_back(c);}
+        return out;
+    };
+    const auto banded=extractFiberTraceConstraints(lines,cfg,sampler);
+    CHECK(between(banded,0,2).empty());CHECK(between(banded,0,3).empty());
+    cfg.localAngularToleranceDegrees=45.;
+    const auto split=extractFiberTraceConstraints(lines,cfg,sampler);
+    const auto at40=between(split,0,2),at50=between(split,0,3),straight=between(split,0,1);
+    REQUIRE(!at40.empty());REQUIRE(!at50.empty());REQUIRE(straight.size()>2);
+    for(const auto& c:at40){CHECK(c.parallelScore==1.);CHECK(c.crossingAngleDegrees==doctest::Approx(40.).epsilon(.01));}
+    for(const auto& c:at50){CHECK(c.perpendicularScore==1.);CHECK(c.crossingAngleDegrees==doctest::Approx(50.).epsilon(.01));}
+    for(const auto& c:straight)CHECK(c.crossingAngleDegrees==doctest::Approx(0.).epsilon(1e-6));
+    cfg.localParallelSpacingBaseVoxels=512.;
+    const auto thinned=between(extractFiberTraceConstraints(lines,cfg,sampler),0,1);
+    REQUIRE(!thinned.empty());CHECK(thinned.size()<straight.size());
+    std::vector<double> arcs;for(const auto& c:thinned)arcs.push_back(c.arcABaseVoxels);
+    std::sort(arcs.begin(),arcs.end());
+    for(size_t i=1;i<arcs.size();++i)CHECK(arcs[i]-arcs[i-1]>=512.);
+    CHECK(thinned.front().arcABaseVoxels==doctest::Approx(std::min_element(straight.begin(),straight.end(),
+        [](const auto& a,const auto& b){return a.arcABaseVoxels<b.arcABaseVoxels;})->arcABaseVoxels));
+}

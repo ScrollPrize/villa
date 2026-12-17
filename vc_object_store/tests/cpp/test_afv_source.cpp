@@ -39,7 +39,8 @@ void compactProvisioning()
     require(Json::parse(constraints.provisioning)==Json({{"fiber_source_uuid",uuid},{"constraint_count",17},
         {"length_units","base_voxels"},{"winding_units","turns"},{"endpoint_order","canonical"},
         {"arc_encoding","float32-le"},{"direction_encoding","lasagna-xy-u8-hemisphere-i8"},
-        {"connector_direction","a_to_b"},{"winding_scale",16},{"winding_code_offset",1},{"winding_invalid_code",0}}),
+        {"connector_direction","a_to_b"},{"winding_scale",16},{"winding_code_offset",1},{"winding_invalid_code",0},
+        {"angle_units","degrees"},{"angle_scale",2},{"angle_code_offset",1},{"angle_invalid_code",0}}),
         "constraint provenance does not pretend the parent fiber UUID identifies the AFC file");
     require(fibers.basedOn.empty()&&constraints.basedOn.empty(),"external files do not fabricate vcobj source commits");
     require(Json::parse(fiberSourceExtension({uuid}).provisioning)==Json({{"source_uuid",uuid}}),

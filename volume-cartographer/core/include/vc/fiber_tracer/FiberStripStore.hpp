@@ -10,6 +10,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <array>
 #include <span>
 #include <filesystem>
@@ -36,12 +38,24 @@ inline FiberStripSample toFiberStripSample(const vc::objects::StripSample& s)
             {s.prediction[0], s.prediction[1], s.prediction[2]}};
 }
 
+// The samples of many fibers in one array: fiber i's at [begin[i], begin[i + 1]).
+struct StoredStripSamples {
+    std::vector<FiberStripSample> samples;
+    std::vector<std::size_t> begin{0};
+    [[nodiscard]] std::size_t fibers() const { return begin.size() - 1; }
+    [[nodiscard]] std::span<const FiberStripSample> fiber(std::size_t i) const
+    {
+        return {samples.data() + begin.at(i), begin.at(i + 1) - begin.at(i)};
+    }
+};
+
 // The samples of the one `stage` run of `store` (or `run`) for every fiber of
 // `ids`, in that order (empty where the run has none); `unknownFibers` counts the
-// run's fibers that `ids` does not list.
-inline std::vector<std::vector<FiberStripSample>> readStoredStripSamples(const std::filesystem::path& store,
+// run's fibers that `ids` does not list. The run is read once on `workers`
+// connections, every stretch decoded straight into its place.
+inline StoredStripSamples readStoredStripSamples(const std::filesystem::path& store,
     const std::string& stage, const std::optional<std::string>& run, const std::vector<std::string>& ids,
-    std::size_t& unknownFibers, StoredStripRun* used = nullptr)
+    std::size_t& unknownFibers, StoredStripRun* used = nullptr, std::size_t workers = 32)
 {
     vc::objects::OpenOptions options;
     options.readOnly = true;
@@ -49,17 +63,36 @@ inline std::vector<std::vector<FiberStripSample>> readStoredStripSamples(const s
     const auto txn = collection.read();
     const auto selected = vc::objects::selectFiberGraphRun(collection, txn, stage, run);
     vc::objects::StripSampleReader reader(collection, txn, selected);
-    reader.preload();
-    std::vector<std::vector<FiberStripSample>> out(ids.size());
+    workers = std::max<std::size_t>(1, workers);
+    const auto index = reader.index(workers);
+    // The run's ordinal -> position in `ids`.
+    std::vector<std::int64_t> slot(index.size(), -1);
+    StoredStripSamples out;
+    out.begin.assign(ids.size() + 1, 0);
     std::size_t matched = 0;
     for (std::size_t i = 0; i < ids.size(); ++i) {
-        const auto samples = reader.samples(vc::objects::fiberGraphUuid(ids[i]));
-        if (!samples) continue;
-        ++matched;
-        out[i].reserve(samples->samples.size());
-        for (const auto& s : samples->samples) out[i].push_back(toFiberStripSample(s));
+        if (const auto o = reader.ordinal(vc::objects::fiberGraphUuid(ids[i]))) {
+            if (slot[*o] >= 0) throw std::invalid_argument("stored strip samples: a fiber is listed twice");
+            slot[*o] = std::int64_t(i);
+            out.begin[i + 1] = index[*o].count;
+            ++matched;
+        }
+        out.begin[i + 1] += out.begin[i];
     }
-    unknownFibers = reader.fibers().size() - matched;
+    out.samples.resize(out.begin.back());
+    std::vector<std::atomic<std::uint32_t>> written(ids.size());
+    std::atomic<bool> bad{false};
+    reader.forEachStretch(workers, [&](std::uint32_t o, std::uint32_t first, std::span<const vc::objects::StripSample> samples,
+                                       std::span<const float>) {
+        if (o >= slot.size() || slot[o] < 0) return;
+        const auto i = std::size_t(slot[o]);
+        if (first + samples.size() > out.begin[i + 1] - out.begin[i]) { bad = true; return; }
+        for (std::size_t k = 0; k < samples.size(); ++k) out.samples[out.begin[i] + first + k] = toFiberStripSample(samples[k]);
+        written[i] += std::uint32_t(samples.size());
+    });
+    for (std::size_t i = 0; i < ids.size() && !bad; ++i) bad = written[i] != out.begin[i + 1] - out.begin[i];
+    if (bad) throw std::runtime_error("stored strip samples: a fiber's stretches do not tile it");
+    unknownFibers = index.size() - matched;
     if (used) {
         const auto status = collection.provisioning(txn);
         *used = {selected, {collection.uuid(txn), status.generation, status.commitSequence}};

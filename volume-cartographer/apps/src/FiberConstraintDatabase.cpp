@@ -3,6 +3,7 @@
 #include <vc_object_store/objects/FiberStripSamples.hpp>
 #include "vc/fiber_tracer/FiberNormalOrientation.hpp"
 #include "vc/fiber_tracer/PolylineGeometry.hpp"
+#include "vc/fiber_tracer/FiberRibbonCrossings.hpp"
 #include "vc/core/util/SpatialBatches.hpp"
 #include <vc_object_store/objects/InitialImport.hpp>
 #include <vc_object_store/objects/FiberConstraintGraph.hpp>
@@ -88,6 +89,38 @@ std::string normalSourceIdentity(const Json& metadata){
         {"manifest",metadata.at("normal_manifest")},
         {"provenance",metadata.at("normal_provenance")}});
 }
+}
+
+void requireRenormalFindings(const std::filesystem::path& input,const bool findings){
+    // The overlay keeps the base's definition. Findings it carries must be the new normals' own: a base with findings
+    // gets them recomputed (findings required), a base without them cannot gain them in an overlay.
+    vo::OpenOptions options;options.readOnly=true;
+    auto store=vo::ObjectCollection::open(input,options);auto txn=store.read();
+    const auto tables=store.extensionTables(txn);
+    const auto base=std::find_if(tables.begin(),tables.end(),[](const auto& t){return t.name==vo::kFiberConstraintTable;});
+    if(base==tables.end())throw std::runtime_error("Missing measurement definition");
+    const bool stored=Json::parse(base->provisioning.empty()?"{}":base->provisioning).value("crossing_findings",false);
+    if(stored&&!findings)throw std::invalid_argument("renormal_database stores crossing findings: the normals-only pass must "
+        "recompute them (crossing_findings with a strip normal source), or its rows would keep findings of the old normals");
+    if(findings&&!stored)throw std::invalid_argument("renormal_database stores no crossing findings (its extraction ran without "
+        "crossing_findings): an overlay cannot add them; run that extraction with crossing_findings, or set crossing_findings false");
+}
+
+bool crossingFindingsEnabled(const nlohmann::json& cfg){
+    const auto source=cfg.value("normal_source",std::string("lasagna"));
+    return cfg.value("crossing_findings",source=="geometry"||source=="fused");
+}
+
+void configureCrossingFindings(const nlohmann::json& cfg,FiberConstraintDatabaseOptions& options,
+    const std::vector<std::vector<vc::fiber_tracer::FiberStripSample>>* samples){
+    // Every perpendicular crossing is followed through its two fibers' normal surfaces and the findings are
+    // stored with its constraint row.
+    options.crossingSamples=samples;
+    options.crossingSurface.halfHeight=cfg.value("crossing_surface_half_height",options.crossingSurface.halfHeight);
+    options.crossingEncounterArcGap=cfg.value("crossing_encounter_arc_gap",options.crossingEncounterArcGap);
+    options.crossingFilter.matchTolerance=cfg.value("crossing_match_tolerance",options.crossingFilter.matchTolerance);
+    options.crossingFilter.minimumDot=cfg.value("crossing_minimum_dot",options.crossingFilter.minimumDot);
+    options.crossingFilter.nearHeight=cfg.value("crossing_near_height",options.crossingFilter.nearHeight);
 }
 
 FiberConstraintDatabaseOptions fiberConstraintDatabaseOptions(const nlohmann::json& cfg){
@@ -265,6 +298,7 @@ nlohmann::json streamFiberConstraintDatabase(const std::filesystem::path& output
                 data.values={c.arcABaseVoxels,c.arcBBaseVoxels,c.parallelScore,c.perpendicularScore,
                     c.windingDistance,c.parallelWindingDistance,c.evidenceWeight};
                 data.measuredPoints=measuredPoints;
+                if(std::isfinite(c.crossingAngleDegrees))data.angle=c.crossingAngleDegrees;
                 if(settings.crossingSamples&&!parallel&&data.normals[0].valid.value_or(0)&&data.normals[1].valid.value_or(0)){
                     const auto found=vc::fiber_tracer::fiberCrossingFindings(settings.crossingSamples->at(a),settings.crossingSamples->at(b),
                         c.arcABaseVoxels,c.arcBBaseVoxels,settings.crossingSurface,settings.crossingFilter,settings.crossingEncounterArcGap);
@@ -824,14 +858,18 @@ nlohmann::json orientFiberConstraintDatabase(const std::filesystem::path& input,
 nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& input,const std::filesystem::path& output,
     const std::filesystem::path& priorOutput,const std::vector<std::string>& sourceIds,
     const std::vector<vc::fiber_tracer::FiberletCropTraceLine>& lines,const vc::lasagna::LasagnaNormalSampler& normals,
-    const StripNormals* strips,int threads,double sampleSpacing,const Json& provenance,const vc::core::util::Umbilicus& umbilicus){
+    const StripNormals* strips,int threads,double sampleSpacing,const Json& provenance,const vc::core::util::Umbilicus& umbilicus,
+    const FiberConstraintDatabaseOptions* findings){
     using namespace vc::fiber_tracer;
+    if(findings&&(!findings->crossingSamples||findings->crossingSamples->size()!=sourceIds.size()))
+        throw std::invalid_argument("crossing findings need the strip samples of every loaded fiber");
     const auto started=Clock::now();
     if(sampleSpacing<=0||!std::isfinite(sampleSpacing)||threads<1||lines.size()!=sourceIds.size())
         throw std::invalid_argument("Invalid normal sampling configuration");
     if(std::filesystem::exists(output)||std::filesystem::exists(priorOutput))throw std::runtime_error("Output already exists");
     vo::OpenOptions options;options.readOnly=true;
     auto store=vo::ObjectCollection::open(input,options);auto txn=store.read();const auto pin=snapshot(store,txn);
+    requireRenormalFindings(input,findings!=nullptr);
     // The constraints of the loaded fibers only: both fibers loaded (a row with one outside keeps its normals).
     std::vector<vo::FiberGraphUuid> loaded;loaded.reserve(sourceIds.size());
     for(const auto& id:sourceIds)loaded.push_back(vo::fiberGraphUuid(id));
@@ -845,10 +883,12 @@ nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& inpu
     const double graphSeconds=std::chrono::duration<double>(Clock::now()-graphStarted).count();
     std::cout<<"read constraint graph of the loaded fibers events="<<events<<" seconds="<<graphSeconds<<std::endl;
     std::vector<std::vector<NormalEndpoint>> endpoints(sourceIds.size());
+    std::vector<uint32_t> fiberOf(2*events);  // per row and side its fiber's index in sourceIds
     for(size_t e=0;e<events;++e)for(int side=0;side<2;++side){
         const auto& u=side?records[e].b:records[e].a;
         const auto at=std::lower_bound(sorted.begin(),sorted.end(),u);
-        endpoints[order[size_t(at-sorted.begin())]].push_back({2*e+size_t(side),side?records[e].arcB:records[e].arcA});
+        fiberOf[2*e+size_t(side)]=uint32_t(order[size_t(at-sorted.begin())]);
+        endpoints[fiberOf[2*e+size_t(side)]].push_back({2*e+size_t(side),side?records[e].arcB:records[e].arcA});
     }
     auto sweep=sampleFiberNormalSweep(sourceIds,lines,endpoints,events,normals,threads,sampleSpacing,&umbilicus,nullptr,{},strips);
     const auto& baked=sweep.data.endpoints;const auto& valid=sweep.data.valid;
@@ -865,7 +905,8 @@ nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& inpu
     vo::imports::ParallelImportOptions queueOptions;queueOptions.shards=importing.shards.size();queueOptions.batchRows=4096;
     vo::imports::StreamFailure failure;
     vo::imports::ShardQueues<vo::ExtensionRow> queues(queueOptions.shards,queueOptions.queueBytes/queueOptions.shards,failure);
-    std::atomic<size_t> rows{0},validEndpoints{0};
+    std::atomic<size_t> rows{0},validEndpoints{0},crossingsAsked{0},crossingsStored{0};
+    const auto extraColumn=names.at("extra");
     auto scan=vo::prepareFiberConstraintMeasurementScan(store,txn,records,threads,[&](vo::FiberMeasurementBatch&& batch){
         vo::imports::ShardEmitter<vo::ExtensionRow> emitter(queues,failure,queueOptions);
         for(auto& [e,row]:batch){
@@ -873,6 +914,23 @@ nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& inpu
                 const auto& n=baked[2*e+side];const bool ok=valid[2*e+side];validEndpoints+=ok;
                 std::get<std::vector<uint8_t>>(row[names.at(side?"normal_b":"normal_a")])=
                     vo::encodeFiberDirection(ok?std::array<double,3>{n[0],n[1],n[2]}:std::array<double,3>{0.,0.,0.});
+            }
+            if(findings){
+                // The findings of the new normals replace the row's, as the extraction computes them: perpendicular
+                // crossings with two valid normals; a single passage stores nothing.
+                auto& extraValue=row[extraColumn];
+                Json extra=std::holds_alternative<std::string>(extraValue)?Json::parse(std::get<std::string>(extraValue)):Json::object();
+                extra.erase("crossing");
+                const auto& r=records[e];
+                if(!r.parallel&&valid[2*e]&&valid[2*e+1]){
+                    const auto found=fiberCrossingFindings(findings->crossingSamples->at(fiberOf[2*e]),findings->crossingSamples->at(fiberOf[2*e+1]),
+                        r.arcA,r.arcB,findings->crossingSurface,findings->crossingFilter,findings->crossingEncounterArcGap);
+                    if((found.findings&~vc::geometry::crossing_finding::Matched)||found.alternative>0.){
+                        extra["crossing"]=Json::array({int64_t(found.findings),found.alternative});++crossingsStored;
+                    }
+                    ++crossingsAsked;
+                }
+                extraValue=extra.empty()?vo::ExtensionValue{}:vo::ExtensionValue{extra.dump()};
             }
             emitter.emit(std::move(row),row.size()*sizeof(vo::ExtensionValue),vo::fiberGraphUuid(records[e].uuid));++rows;
         }
@@ -892,7 +950,8 @@ nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& inpu
     writeFiberConstraintOutwardPriors(priorOutput,sourceIds,sweep.data,
         {{"store_uuid",own.storeUuid},{"generation",own.generation},{"commit_sequence",own.commitSequence}},provenance);
     auto stats=sweep.data.statistics;
-    stats["rewritten_constraints"]=rows.load();stats["valid_endpoints_percent"]=rows?100.*double(validEndpoints)/double(2*rows):0.;
+    stats["rewritten_constraints"]=rows.load();
+    if(findings)stats["crossing_findings"]=Json{{"asked",crossingsAsked.load()},{"stored",crossingsStored.load()}};stats["valid_endpoints_percent"]=rows?100.*double(validEndpoints)/double(2*rows):0.;
     stats["run_uuid"]=run;stats["path"]=result.path.string();stats["graph_read_seconds"]=graphSeconds;
     stats["total_seconds"]=std::chrono::duration<double>(Clock::now()-started).count();
     return stats;

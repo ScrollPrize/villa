@@ -1,3 +1,4 @@
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include "vc/core/util/CudaSampling.hpp"
 #include "vc/fiber_tracer/FiberAnchors.hpp"
 #include <vc_reader/zarr.hpp>
@@ -56,7 +57,6 @@ struct CliOptions {
     std::filesystem::path anchorArtifact;
     std::string normalManifestLocation;
     std::filesystem::path outputDirectory;
-    std::filesystem::path remoteCacheDirectory;
     vc::fiber_tracer::FiberAnchorConfig anchors;
     vc::fiber_tracer::FiberletPathConfig paths;
     std::optional<vc::fiber_tracer::FiberAnchorCrop> baseCrop;
@@ -85,7 +85,7 @@ void usage(const char* executable) {
     std::cerr << "Usage:\n  " << executable << " anchors MANIFEST OUTPUT [--crop X,Y,Z,W,H,D]\n"
               << "  " << executable << " paths MANIFEST ANCHORS_JSON OUTPUT --normal-manifest MANIFEST\n"
               << "  " << executable << " preprocess-volume MANIFEST OUTPUT --normal-manifest MANIFEST\n"
-              << "Common: --threads N --cache-gib N --remote-cache-dir DIR --stats\n"
+              << "Common: --threads N --cache-gib N --stats\n"
               << "Preprocess: --anchor-cache DIR --fiberlet-cache DIR --source-context JSON --storage-chunk-side N\n"
               << "Fit: --cell-size N --falloff N --peak-sigma N --axial-sigma N --peak-step N\n"
               << "     --gradient-weight N --window N --presence-floor N --minimum-support N\n"
@@ -176,7 +176,7 @@ CliOptions parseArgs(int argc, char** argv) {
                 fail("--cache-gib must be in (0, 1024]");
             options.decodedCacheBytes = static_cast<size_t>(gib * 1024.0 * 1024.0 * 1024.0);
         } else if (argument == "--remote-cache-dir") {
-            options.remoteCacheDirectory = valueAfter(index, argc, argv, "remote-cache-dir");
+            vc::settings::rejectCacheRootSetting("--remote-cache-dir");
         } else if (argument == "--source-context" &&
                    isWholeVolumeCommand(options.command)) {
             options.sourceContextPath =
@@ -981,10 +981,10 @@ int main(int argc, char** argv) {
     vc::cuda::applyToolOptions(argc, argv);
     try {
         CliOptions options = parseArgs(argc, argv);
-        // --cache-gib and --remote-cache-dir set the process caches every
+        // --cache-gib sets the process memory cache (remote data under the global VC3D cache root) every
         // dataset below is linked to.
         vcr::cache::configureProcessCaches(
-            {.memoryBytes = options.decodedCacheBytes, .diskRoot = options.remoteCacheDirectory});
+            {.memoryBytes = options.decodedCacheBytes});
         const auto dataset = vc::lasagna::LasagnaDataset::openLocation(options.manifestLocation);
         const vc::fiber_tracer::FiberPredictionField field(dataset, vc::fiber_tracer::FiberPredictionFieldBindingMode::CanonicalStoredGrid);
         const auto grid = field.storedGridInfo();

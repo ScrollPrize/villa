@@ -373,7 +373,8 @@ void validateConfig(const FiberTraceConstraintConfig& config)
          !(config.localTangentSpanBaseVoxels > 0.) || !std::isfinite(config.localTangentSpanBaseVoxels) ||
          !(config.localParallelSpanBaseVoxels >= 2.*config.localTangentSpanBaseVoxels) || !std::isfinite(config.localParallelSpanBaseVoxels) ||
          !(config.localReciprocalToleranceBaseVoxels > 0.) || !std::isfinite(config.localReciprocalToleranceBaseVoxels) ||
-         !(config.localAngularToleranceDegrees > 0. && config.localAngularToleranceDegrees < 45.) ||
+         !(config.localAngularToleranceDegrees > 0. && config.localAngularToleranceDegrees <= 45.) ||
+         !(config.localParallelSpacingBaseVoxels >= 0.) || !std::isfinite(config.localParallelSpacingBaseVoxels) ||
          !(config.localDistanceTolerance > 0.) || !std::isfinite(config.localDistanceTolerance) ||
          config.localRefinementRounds > 4 || config.localPerpendicularProjectionIterations<1 ||
          config.localPerpendicularProjectionIterations>256 || !config.extraPieceCutsBaseVoxels.empty()))
@@ -795,7 +796,11 @@ ScoredCandidate scoreLocalCandidate(
     auto ta=tangent(ga,a,1);if(!ta)ta=tangent(ga,a,-1);
     auto tb=tangent(gb,b,1);if(!tb)tb=tangent(gb,b,-1);
     const int orientation = ta->dot(*tb) < 0. ? -1 : 1;
+    const auto centred=[&](const auto& g,double arc) {
+        return normalizedOrZero(samplePolylineArc(g,std::min(g.length(),arc+h)).point-samplePolylineArc(g,std::max(0.,arc-h)).point);
+    };
     FiberTraceConstraint c;
+    c.crossingAngleDegrees=std::acos(std::clamp(std::abs(centred(ga,a).dot(centred(gb,b))),0.,1.))*180./std::acos(-1.);
     c.pieceA=candidate.pieces.a; c.pieceB=candidate.pieces.b;
     c.arcABaseVoxels=a; c.arcBBaseVoxels=b;
     c.pointABaseXYZ=pointA; c.pointBBaseXYZ=pointB;
@@ -1184,6 +1189,30 @@ std::size_t deduplicateLocalEvents(std::span<ScoredCandidate> scored, FiberTrace
     }
     if(progress)progress({"deduplicate",scored.size(),scored.size(),unique});
     return unique;
+}
+
+// One parallel event per `spacing` of arc along A per piece pair, kept in arc
+// order from the pair's first event, so every pair keeps at least one. The
+// dropped ones are rejected as "parallel_spacing" (counted with the outcomes).
+void thinLocalParallelEvents(std::span<ScoredCandidate> scored,double spacing)
+{
+    if(!(spacing>0.))return;
+    std::vector<std::size_t> ids;
+    for(std::size_t i=0;i<scored.size();++i)
+        if(scored[i].constraint && scored[i].constraint->parallelScore>.5)ids.push_back(i);
+    std::sort(ids.begin(),ids.end(),[&](auto x,auto y) {
+        const auto& a=*scored[x].constraint;const auto& b=*scored[y].constraint;
+        return std::tie(a.pieceA,a.pieceB,a.arcABaseVoxels,a.arcBBaseVoxels,x)<std::tie(b.pieceA,b.pieceB,b.arcABaseVoxels,b.arcBBaseVoxels,y);
+    });
+    const FiberTraceConstraint* last=nullptr;
+    for(auto i:ids) {
+        const auto& c=*scored[i].constraint;
+        if(last && last->pieceA==c.pieceA && last->pieceB==c.pieceB && c.arcABaseVoxels-last->arcABaseVoxels<spacing) {
+            scored[i].constraint=nullptr;scored[i].rejection=RejectReason::Consistency;scored[i].failureCheck="parallel_spacing";
+            continue;
+        }
+        last=&c;
+    }
 }
 
 void appendContinuity(FiberTraceConstraintReport& report,
@@ -2321,6 +2350,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
                 for(const auto& candidate:extra)score(candidate,true);
                 if(!extra.empty())dedup();
             }
+            thinLocalParallelEvents(values,config.localParallelSpacingBaseVoxels);
             retained[shard]=values.size();
             for(auto& value:values)if(!value.constraint)
                 appendOutcomes(std::span<ScoredCandidate>(&value,1),audit);
@@ -2476,6 +2506,10 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
             });
             scored=std::move(merged);ranges=std::move(next);deduplicate(scored,ranges);
         }
+        if(config.localEvents)parallel(ranges.size(),[&](std::size_t p,std::size_t){
+            const auto [begin,end]=ranges[p];
+            thinLocalParallelEvents(std::span<ScoredCandidate>(scored).subspan(begin,end-begin),config.localParallelSpacingBaseVoxels);
+        });
         retainedTotal+=scored.size();
         // Rejected scores are counted now; accepted ones move to the retained arenas.
         std::vector<std::size_t> offsets(ranges.size()+1,0);

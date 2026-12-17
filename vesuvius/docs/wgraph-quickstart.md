@@ -17,7 +17,8 @@ vc_wgraph sign settings.json -i classes.vcobj -o signs.vcobj
 # Optional neighbour normals: extract with strip_samples above, then
 #   vc_wgraph neighbours settings.json -i signs.vcobj -o neighbours.vcobj
 #   vc_fiber_constraints renormal.json   # normals-only pass: renormal_database classes.vcobj,
-#                                        # neighbour_normals neighbours.vcobj -> renormal.vcobj
+#                                        # neighbour_normals neighbours.vcobj -> renormal.vcobj (recomputes the
+#                                        # crossing findings; the extraction must store them: crossing_findings)
 #   vc_wgraph sign settings.json -i renormal.vcobj -o signs.vcobj
 # No second extraction or hvb: the constraints and the H/V classification do not depend on the normals.
 vc_wgraph winding settings.json -i signs.vcobj -o windings.vcobj

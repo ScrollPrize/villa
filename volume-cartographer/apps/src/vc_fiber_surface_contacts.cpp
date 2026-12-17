@@ -21,7 +21,7 @@
 //   surface_tag        only the surfaces with this tag (default: every surface)
 //   volume             volume the surfaces are read in (default: the extraction's volume)
 //   winding.manifest   Lasagna dataset with the grad_mag winding density
-//   caches             memory_bytes, remote_cache (the process caches)
+//   caches             memory_bytes (the process memory cache; remote data under the global VC3D cache root)
 //   sample_step        voxels of arc between asked samples (default 64; a multiple of the samples' spacing)
 //   radius             search radius in voxels (default 128, the extraction's maximum distance)
 //   min_cosine         default 0.1 (the crossings' signed-order minimum)
@@ -36,6 +36,7 @@
 //                      second surface, first column, first row, second column, second row, x, y, z;
 //                      `<output>.json`: fiber and surface UUIDs, the samples' statement, the
 //                      settings and counts.
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 #include "vc/fiber_tracer/FiberStripStore.hpp"
 #include "vc/lasagna/Dataset.hpp"
@@ -109,7 +110,7 @@ int run(const std::string& configPath)
         const auto section = cfg.value("caches", Json::object());
         vcr::cache::ProcessCacheSettings settings;
         if (section.contains("memory_bytes")) settings.memoryBytes = section.at("memory_bytes").get<std::size_t>();
-        if (section.contains("remote_cache")) settings.diskRoot = section.at("remote_cache").get<std::string>();
+        if (section.contains("remote_cache")) vc::settings::rejectCacheRootSetting("caches.remote_cache");
         vcr::cache::configureProcessCaches(settings);
     }
 

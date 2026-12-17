@@ -42,6 +42,8 @@ struct FiberWindingGraphInput {
     std::span<const double> crossingAlternative;
     // A classifier's "farther" per row (WindingEvent::farther); empty: none.
     std::span<const bool> farther;
+    // A classifier's open last class per row (WindingEvent::atLeast, turns, NaN: none); empty: none.
+    std::span<const double> atLeast;
 };
 // Per-type constraint weights. A zero weight omits that type's arcs; the
 // enclosure pass derives exact H->V relations from signed perpendicular
@@ -210,6 +212,11 @@ struct WindingEvent {
     // floored there in steps: V outside at least 2, V inside at least 3 (from
     // the H fiber), parallel at least 2.
     bool farther=false;
+    // A classifier's open last class ("k or more"): no distance is known (distance NaN), only this lower bound on
+    // the separation, in turns as `distance` would be. It becomes a one-sided bound on the step at that floor, on
+    // the side the normals state, weighted like a measured crossing at the floor (type weight, |dot|^power and,
+    // with the damping, min(1, 1/floor^2)); the crossing's own sign constraint stays as it is. NaN: none.
+    double atLeast=std::numeric_limits<double>::quiet_NaN();
 };
 // What one event contributes: its signed order, the arcs of the fractional
 // target expansion in node order (a < b) and its enclosure bound.
@@ -313,7 +320,8 @@ struct WindingEventConstraints {
     double weight=0;
     bool hasSign=false;
     WindingSignConstraint sign{};
-    // The one-sided parts of the separation (WindingConstraintOptions::fartherApartFactor).
+    // The one-sided parts of the separation (WindingConstraintOptions::fartherApartFactor) and the floor of an
+    // open class (WindingEvent::atLeast).
     std::vector<WindingSignConstraint> bounds;
     // The crossing filter took the crossing out (WindingConstraintOptions::crossingFilter).
     bool filtered=false;
@@ -409,6 +417,20 @@ inline WindingEventConstraints windingEventConstraints(const PackedFiberGeometry
         split(r.lower);
         if(r.hasUpper)split(r.upper);
     }
+    if(std::isnan(event.distance)&&std::isfinite(event.atLeast)&&!options.stepCosts){
+        // The open class's floor: the relation a crossing at that separation would state, every arc of it one-sided
+        // (as fartherApartFactor 0 would split it), on the side the normals give.
+        if(event.atLeast<0)throw std::invalid_argument("invalid winding separation floor");
+        WindingEvent floor=event;floor.distance=event.atLeast;floor.enclosure=false;
+        floor.weight=(event.parallel?options.parallelWeight:options.perpendicularWeight)*fiberCrossingDotWeight(dot,options.dotWeightPower)
+                    *(options.dampByWindingDistance?fiberCrossingDistanceFactor(event.atLeast):1.);
+        const auto r=windingEventRelation(geometry,floor);
+        if(r.usable&&r.sign!=0){
+            const int side=r.sign*(event.a>event.b?-1:1);
+            out.bounds.push_back({r.lower.a,r.lower.b,r.lower.target,r.lower.weight,side});
+            if(r.hasUpper)out.bounds.push_back({r.upper.a,r.upper.b,r.upper.target,r.upper.weight,side});
+        }
+    }
     if(out.relation.hasEnclosure&&options.signWeight>0){
         // The H -> V step is at least its bound (the V fiber outside) or at
         // most it; stated in node order.
@@ -475,7 +497,7 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
        in.normalA.size()!=m*3||in.normalB.size()!=m*3||in.connector.size()!=m*3||in.normalSign.size()!=n||
        in.a.stride<1||in.b.stride<1||in.arcA.stride<1||in.arcB.stride<1||in.distance.stride<1||
        (!in.crossingFindings.empty()&&in.crossingFindings.size()!=m)||in.crossingAlternative.size()!=in.crossingFindings.size()||
-       (!in.farther.empty()&&in.farther.size()!=m))
+       (!in.farther.empty()&&in.farther.size()!=m)||(!in.atLeast.empty()&&in.atLeast.size()!=m))
         throw std::invalid_argument("winding graph input columns differ");
     vc::objects::parallelFor((n+4095)/4096,options.workers,[&](size_t block){
         for(size_t i=block*4096;i<std::min(n,(block+1)*4096);++i)
@@ -518,6 +540,7 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
                 event.normalA=point(in.normalA,k);event.normalB=point(in.normalB,k);
                 if(!in.crossingFindings.empty()){event.crossingFindings=in.crossingFindings[k];event.crossingAlternative=in.crossingAlternative[k];}
                 event.farther=!in.farther.empty()&&in.farther[k];
+                if(!in.atLeast.empty())event.atLeast=in.atLeast[k];
                 const auto constraints=windingEventConstraints(geometry,event,shared);
                 if(constraints.filtered){++part.crossingFiltered;continue;}
                 const auto& relation=constraints.relation;

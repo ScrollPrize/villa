@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <limits>
 #include <future>
 #include <memory_resource>
 #include <mutex>
@@ -38,10 +39,16 @@ std::span<const uint8_t> blob(const detail::Statement& row,int column,size_t siz
         throw std::invalid_argument("invalid compact fiber measurement BLOB size/type");
     return {static_cast<const uint8_t*>(sqlite3_column_blob(row.value,column)),size};
 }
-void requireFormat(const ExtensionTableInfo& info){
-    const auto expected=fiberConstraintExtension({});
-    if(info.formatVersion!=kFiberConstraintFormat||info.columns!=expected.columns||info.primaryKey!=expected.primaryKey||info.keySpace!=expected.keySpace||info.versioned)
-        throw std::invalid_argument("unsupported fiber measurement format; explicitly convert to compact format 4");
+// Format 5, or format 4 (the same without the `angle` column: angles read as NaN).
+// Returns whether the rows carry the angle.
+bool requireFormat(const ExtensionTableInfo& info){
+    auto expected=fiberConstraintExtension({});
+    const bool angle=info.formatVersion==kFiberConstraintFormat;
+    if(!angle)std::erase_if(expected.columns,[](const auto& c){return c.name=="angle";});
+    if((!angle&&info.formatVersion!=kFiberConstraintFormatWithoutAngle)||info.columns!=expected.columns||
+       info.primaryKey!=expected.primaryKey||info.keySpace!=expected.keySpace||info.versioned)
+        throw std::invalid_argument("unsupported fiber measurement format; explicitly convert to compact format 5");
+    return angle;
 }
 }
 static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
@@ -168,7 +175,9 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
     }
     parallelFor(parts.size(),workers,[&](size_t n){if(!data[n].schema)return;auto* db=parts[n].db;auto& rows=data[n].rows;
         if(!filter){Statement count(db,std::string("SELECT count(*) FROM ")+kFiberConstraintTable);count.row();rows.reserve(count.i64(0));}
-        Statement scan(db,std::string("SELECT edge_uuid,arc_a,arc_b,normal_a,normal_b,connector,winding_distance,extra FROM ")+kFiberConstraintTable);size_t local=0;
+        const bool angle=data[n].schema->formatVersion==kFiberConstraintFormat;
+        Statement scan(db,std::string("SELECT edge_uuid,arc_a,arc_b,normal_a,normal_b,connector,winding_distance,extra")+
+            (angle?",angle":"")+" FROM "+kFiberConstraintTable);size_t local=0;
         while(scan.row()){
             CompactFiberConstraint r;r.uuid=scan.blob16(0);r.measurementPartition=n;const auto [owner,edge]=edgeOwner(r.uuid);(void)owner;
             if(filter&&!edge){if(++local%1000000==0)report("measurements",readRows.fetch_add(1000000)+1000000,n);continue;}
@@ -182,6 +191,7 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
             r.validA=a[2]!=0;r.validB=b[2]!=0;r.validConnector=c[2]!=0;
             // Byte 0 is a relation without a winding distance (NaN), still a graph edge.
             const auto distance=blob(scan,6,1);r.windingDistance=decodeFiberWindingDistance(distance);
+            r.angle=angle?decodeFiberAngle(blob(scan,8,1)):std::numeric_limits<double>::quiet_NaN();
             if(!scan.isNull(7)){
                 // The row's optional extra object; `crossing` is [finding bits, alternative |dot|].
                 const auto extra=nlohmann::json::parse(scan.text(7));
@@ -226,6 +236,7 @@ FiberGraphColumns readFiberGraphColumns(const ObjectCollection& store,const Coll
     out.parallel=std::make_unique_for_overwrite<uint8_t[]>(m);out.validA=std::make_unique_for_overwrite<uint8_t[]>(m);
     out.validB=std::make_unique_for_overwrite<uint8_t[]>(m);out.validConnector=std::make_unique_for_overwrite<uint8_t[]>(m);
     out.crossingFindings=std::make_unique_for_overwrite<uint8_t[]>(m);out.crossingAlternative=std::make_unique_for_overwrite<double[]>(m);
+    out.angle=std::make_unique_for_overwrite<double[]>(m);
     parallelFor((n+4095)/4096,workers,[&](size_t task){
         for(size_t i=task*4096;i<std::min(n,(task+1)*4096);++i){out.fiberUuids[i]=nodes[i].uuid;out.lengths[i]=nodes[i].length;}
     });
@@ -239,7 +250,7 @@ FiberGraphColumns readFiberGraphColumns(const ObjectCollection& store,const Coll
             out.edgeUuids[i]=r.uuid;out.eventIds[i]=int64_t(r.runtimeIndex);out.endpoints[i]={index(r.a),index(r.b)};
             out.arcs[i]={r.arcA,r.arcB};out.normalA[i]=r.normalA;out.normalB[i]=r.normalB;out.connector[i]=r.connector;
             out.distance[i]=r.windingDistance;out.parallel[i]=r.parallel;out.validA[i]=r.validA;out.validB[i]=r.validB;out.validConnector[i]=r.validConnector;
-            out.crossingFindings[i]=r.crossingFindings;out.crossingAlternative[i]=r.crossingAlternative;
+            out.crossingFindings[i]=r.crossingFindings;out.crossingAlternative[i]=r.crossingAlternative;out.angle[i]=r.angle;
         }
     });
     if(progress)progress("columns_complete",m,workers);

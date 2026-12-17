@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <exception>
 #include <optional>
@@ -102,7 +103,13 @@ struct FiberTraceConstraintConfig {
     // False reproduces historical seed-fixed refinement for saved benchmarks.
     bool localMovingProjectionWindows = true;
     std::size_t localPerpendicularProjectionIterations = 16;
+    // Parallel needs every tangent pair within this angle, perpendicular every
+    // pair beyond 90 minus it; 45 splits all crossings into the two kinds
+    // (none dropped by angle), smaller values drop the band between.
     double localAngularToleranceDegrees = 30.0;
+    // One parallel event per this much arc along fibre A per fibre pair, in arc
+    // order from the pair's first event (so every pair keeps one). 0 keeps all.
+    double localParallelSpacingBaseVoxels = 0.0;
     double localDistanceTolerance = 0.25;
     std::size_t localRefinementRounds = 2;
     // Optional arc boundaries per input trace; geometry/continuity is preserved.
@@ -174,6 +181,9 @@ struct FiberTraceConstraint {
     double parallelMeanConnectorLengthChangeFraction = 0.0;
     double parallelMeanConnectorDirectionChange = 0.0;
     double parallelLimitHitFraction = 0.0;
+    // Acute angle between the two fibres' tangents at the event (degrees,
+    // 0-90; centred over the tangent span); NaN when not measured.
+    double crossingAngleDegrees = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct FiberTraceConstraintReport {

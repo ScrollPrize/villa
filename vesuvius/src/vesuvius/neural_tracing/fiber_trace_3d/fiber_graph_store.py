@@ -14,7 +14,7 @@ from vc_object_store import CollectionReader, fiber_graph_solve_table, fiber_gra
 PREFIX = 'ext_fiber_graph_solve_'
 CACHE_FORMAT = 3
 CACHE_COLUMNS = ('ids','uuid_bytes','lengths','event_ids','edge_uuid_bytes','i','j','arc_a','arc_b',
-                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector')
+                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector','angle')
 
 
 def configure_solver_sqlite(config):
@@ -230,6 +230,8 @@ class FiberGraph:
         # recorded it with the constraints (vc_object_store geometry/FiberCrossingFilter.hpp).
         self.has_crossing_findings=bool(data['has_crossing_findings'])
         self.crossing_findings=data['crossing_findings'];self.crossing_alternative=data['crossing_alternative']
+        # The acute angle between the fibres' tangents at each crossing (degrees); NaN in stores without it.
+        self.angle=data['angle']
 
     @property
     def fiber_a(self):return _IndexedFiberIds(self.ids,self.i)
@@ -292,7 +294,7 @@ class FiberGraph:
         for name in ('ids','uuid_bytes','lengths'):setattr(result,name,np.ascontiguousarray(np.asarray(getattr(self,name))[fibers]))
         result.i=renumber[self.i[events]].astype(self.i.dtype);result.j=renumber[self.j[events]].astype(self.j.dtype)
         for name in ('event_ids','edge_uuid_bytes','arc_a','arc_b','normal_a','normal_b','connector','distance','parallel',
-                     'valid_a','valid_b','valid_connector','crossing_findings','crossing_alternative'):
+                     'valid_a','valid_b','valid_connector','crossing_findings','crossing_alternative','angle'):
             value=getattr(self,name,None)
             if value is not None and len(value)==len(events):setattr(result,name,np.ascontiguousarray(np.asarray(value)[events]))
         return result

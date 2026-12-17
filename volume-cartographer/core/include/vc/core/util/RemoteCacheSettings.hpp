@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 
 #include <vc_reader/zarr.hpp>
 
@@ -37,6 +38,10 @@ enum class RemoteOffline { Off, On, Fill };
 // once on first use; changes written to VC3D.ini take effect after the
 // process restarts.
 [[nodiscard]] std::filesystem::path remoteCachePath();
+// Remote data is cached under the one global VC3D cache root (VC3D cache.json, see remoteCachePath()), shared by
+// VC3D and every tool, so it is never duplicated or hidden in a per-run directory. A tool given its own cache
+// directory (`setting`, as the config or command line names it) fails with this.
+[[noreturn]] void rejectCacheRootSetting(const std::string& setting);
 [[nodiscard]] bool remoteCacheDelta3dEnabled();
 // The byte limit of the remote cache root; nullopt means unlimited.
 [[nodiscard]] std::optional<std::int64_t> remoteCacheMaxBytes();

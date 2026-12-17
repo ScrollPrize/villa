@@ -149,7 +149,26 @@ def _graph(config, base):
     read_seconds=time.monotonic()-started
     print(json.dumps(dict(stage='native_graph_read_complete',seconds=read_seconds,
                           fibers=len(graph.ids),constraints=len(graph.event_ids))),flush=True)
-    return graph
+    return _angle_band(config,graph)
+
+
+ANGLE_BAND=(30.,60.)
+
+
+def _angle_band(config, graph):
+    """Drop the crossings whose stored angle (degrees between the fibres' tangents) lies strictly inside
+    ``angle_band`` (default 30-60: the band the extraction dropped before it stored the angle; null keeps every
+    row). Rows without an angle (stores before format 5) are kept. Every stage reading through `_graph` sees the
+    same rows, so row positions (classifier listings, distance overrides) agree between stages of one config."""
+    band=config.get('angle_band',ANGLE_BAND)
+    if band is None:return graph
+    low,high=map(float,band)
+    if not 0<=low<=high<=90:raise ValueError('angle_band must be [low, high] degrees within 0-90')
+    angle=getattr(graph,'angle',None)
+    drop=np.zeros(len(graph.event_ids),bool) if angle is None else (np.asarray(angle)>low)&(np.asarray(angle)<high)
+    print(json.dumps(dict(stage='angle_band',band=[low,high],dropped=int(drop.sum()),
+                          without_angle=0 if angle is None else int(np.isnan(np.asarray(angle)).sum()))),flush=True)
+    return graph.subset(np.ones(len(graph.ids),bool),~drop) if drop.any() else graph
 
 
 def _solver_config(config, root):

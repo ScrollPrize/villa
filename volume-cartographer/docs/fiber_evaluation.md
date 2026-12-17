@@ -148,14 +148,14 @@ the same selection without opening volumes or running traces.
 Relative paths resolve against the config's directory (or `base_directory` in
 the callable API); URLs are preserved. Optional `evaluation_normal_manifest`
 separates acceptance normals from tracing normals; omitted uses the same normals.
-`remote_cache_root` and `cache_bytes` configure the caches of the process
-(`ft.configure_caches`): the remote disk cache root and the one decoded-chunk
+`cache_bytes` configures the memory cache of the process
+(`ft.configure_caches`): the one decoded-chunk
 memory budget that the prediction, the normals and every other dataset the
 process opens share. A later evaluation in the same process may resize the
 budget but not name another remote cache root. Chunk
 path cache identity must cover immutable predictions, normals and transforms.
 Use a distinct directory/identity if any of those data change. No coordination
-between separate processes writing a chunk-path directory is added.
+between separate processes writing a chunk-path directory is added. Remote data is cached under the global VC3D cache root (VC3D `cache.json`); `remote_cache_root` is an error.
 
 `trace` uses `TraceConfig` field names. `chunks` and `replay` use `ChunkConfig`
 and `ChunkReplayConfig` names described in [chunk tracing](fiber_chunk_tracing.md).

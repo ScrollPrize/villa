@@ -90,6 +90,15 @@ struct FiberConstraintDatabaseOptions {
     std::vector<vcr::catalog::Affine> baseToStored;
 };
 FiberConstraintDatabaseOptions fiberConstraintDatabaseOptions(const nlohmann::json& config);
+// Whether the crossings' normal-surface findings are computed: cfg crossing_findings, by default on with a strip
+// normal source (normal_source geometry or fused), which they need.
+bool crossingFindingsEnabled(const nlohmann::json& cfg);
+// A normals-only pass over `input` with (`findings`) or without recomputed findings is valid: the overlay keeps
+// `input`'s table definition, so findings are required when `input` stores them and impossible when it does not.
+void requireRenormalFindings(const std::filesystem::path& input,bool findings);
+// The crossings' normal-surface findings (crossing_findings) from `samples` (borrowed) with cfg's crossing_* settings.
+void configureCrossingFindings(const nlohmann::json& cfg,FiberConstraintDatabaseOptions& options,
+    const std::vector<std::vector<vc::fiber_tracer::FiberStripSample>>* samples);
 
 // Ordered source cursor: calls are serialized only to claim coarse batches
 // and assign stable event IDs. Sampling/encoding runs on parallel import workers.
@@ -129,12 +138,15 @@ void verifyFiberConstraintDatabaseMeasurements(const std::filesystem::path& path
 // Normals-only pass over an existing extraction (`input`): the constraints whose two fibers are both loaded get
 // new normal_a/normal_b, swept along each whole fiber as the extraction does, from `strips` (normal_source
 // geometry/fused) or the sampler (lasagna/fiber); written to `output` as rows over `input` (same keys, crossings
-// and arcs), with the outward priors of the new normals at `priorOutput`, pinned to `output`.
+// and arcs), with the outward priors of the new normals at `priorOutput`, pinned to `output`. With `findings`
+// (its crossingSamples: the new strip samples) every perpendicular crossing's normal-surface findings are computed
+// again from the new normals and replace the row's. The overlay keeps `input`'s table definition, so `findings` is
+// required when `input` stores findings and rejected when it does not.
 nlohmann::json renormalFiberConstraintDatabase(const std::filesystem::path& input,const std::filesystem::path& output,
     const std::filesystem::path& priorOutput,const std::vector<std::string>& sourceIds,
     const std::vector<vc::fiber_tracer::FiberletCropTraceLine>& lines,const vc::lasagna::LasagnaNormalSampler& normals,
     const std::vector<std::vector<cv::Vec3d>>* strips,int threads,double sampleSpacing,const nlohmann::json& provenance,
-    const vc::core::util::Umbilicus& umbilicus);
+    const vc::core::util::Umbilicus& umbilicus,const FiberConstraintDatabaseOptions* findings=nullptr);
 
 nlohmann::json orientFiberConstraintDatabase(
     const std::filesystem::path& input, const std::filesystem::path& output,

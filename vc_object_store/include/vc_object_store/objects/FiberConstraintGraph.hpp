@@ -15,6 +15,8 @@ struct CompactFiberConstraint {
     // zero when the row carries none.
     uint8_t crossingFindings=0;
     double crossingAlternative=0;
+    // The crossing angle (degrees); NaN when the row has none (format 4).
+    double angle=0;
 };
 struct FiberGraphNodeColumn {
     FiberGraphUuid uuid{};
@@ -37,6 +39,7 @@ struct FiberGraphColumns {
     bool hasCrossingFindings=false;
     std::unique_ptr<uint8_t[]> crossingFindings;
     std::unique_ptr<double[]> crossingAlternative;
+    std::unique_ptr<double[]> angle;
 };
 // Numeric projection only. Output is UUID ordered and gets dense runtime indices;
 // source indices/endpoint XYZ are not part of the compact persisted format.

@@ -33,6 +33,11 @@ struct ExtractionStripNormals {
 };
 // The configured strip solve (cfg normal_source "geometry" or "fused", strip_* and fused_* settings,
 // normal_anchors, neighbour_normals); `presence` is required for "fused".
+// The solved normals at every `step` of arc along each fiber (its strip samples: the run's strip samples and the
+// crossings' normal-surface findings); with "fused" targets each also carries the unit prediction axis of its
+// nearest chain node (zero where the node has none). `strips` are `solved`'s (the caller may have moved them out).
+std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> extractionStripSamples(const ExtractionStripNormals& solved,
+    const StripNormals& strips,const std::vector<vc::fiber_tracer::PolylineArcGeometry>& geometries,double step);
 ExtractionStripNormals solveExtractionStripNormals(const nlohmann::json& cfg,const std::vector<std::string>& ids,
     const std::vector<vc::fiber_tracer::FiberletCropTraceLine>& lines,const vc::lasagna::LasagnaNormalSampler& normals,
     const vc::lasagna::LasagnaChannelBinding* presence,size_t workers);

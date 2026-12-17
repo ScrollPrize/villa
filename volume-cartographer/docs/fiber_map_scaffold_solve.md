@@ -560,7 +560,7 @@ vc_scaffold_solve config.json
 | `neighbours.weight`, `.sigma`, `.minimum_coverage` | `300`, `32`, `0.25` | the signed target's weight, its arc sigma, and the share of a fiber the field must cover to face it |
 | `normals.axis_weight`, `.presence_floor`, `.presence_full` | `100`, `0`, `128` | the fused axis term and its presence mapping |
 | `prediction.manifest` | — | the fiber-inference dataset a fused run reads |
-| `caches.memory_bytes`, `caches.remote_cache` | 2 GiB, VC's remote cache directory | the one decoded-chunk memory budget and remote disk cache root of the run; every dataset it opens shares them |
+| `caches.memory_bytes` | 2 GiB | the one decoded-chunk memory budget of the run; every dataset it opens shares it. Remote data is cached under the global VC3D cache root (VC3D `cache.json`); `caches.remote_cache` is an error |
 | `sign.solve`, `sign.backend` | `true`, `irls` | decide unanchored signs; `irls` or `ceres` |
 | `normals.prediction_chunk` | `65536` | vertices per call into the prediction sampler; changes no result |
 | `include_untagged` | `false` | load the fibers without an H/V tag too |

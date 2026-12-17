@@ -119,6 +119,12 @@ def test_scaffold_reference_states_cross_constraints_against_one_extra_node(tmp_
     assert list(arcs['target']) == [5 + 2, 7 - 1] and list(arcs['side']) == [0, 1]
     assert list(arcs['weight']) == [.5, 50. * 4 / 100]
     assert report['nodes'] == 1 and report['piece'] == [0, 0, -1]
+    # Own weights for the scaffold's rows: sign 30 instead of the stage's 4; perpendicular keeps the stage's.
+    own = scaffold_reference_settings(dict(scaffold_reference=dict(constraints=str(tmp_path / 'cross.bin'), windings=str(tmp_path / 'windings.json'), weights=dict(sign=30.))))
+    arcs, _ = scaffold_reference_arcs(own, ['v1', 'v0'], dict(perpendicular=1., parallel=.1, sign=4.))
+    assert list(arcs['weight']) == [.5, 50. * 30 / 100]
+    with pytest.raises(ValueError, match='Unknown scaffold_reference weights'):
+        scaffold_reference_settings(dict(scaffold_reference=dict(constraints='a', windings='b', weights=dict(manual=1.))))
     # Floating: every fiber of the largest component its own node, or the pieces a grouping names (largest first).
     floating = scaffold_reference_settings(dict(scaffold_reference=dict(constraints=str(tmp_path / 'cross.bin'), windings=str(tmp_path / 'windings.json'), pieces='fibers')))
     arcs, report = scaffold_reference_arcs(floating, ['v1', 'v0'], dict(perpendicular=1., parallel=.1, sign=4.))
@@ -152,3 +158,39 @@ def test_a_distance_override_replaces_every_measured_distance(tmp_path):
     np.savez(tmp_path / 'bad.npz', row=np.array([1]), distance=np.array([-1.0]))
     with pytest.raises(ValueError, match='NaN or finite'):
         constraint_distances(dict(distance_override=str(tmp_path / 'bad.npz')), graph)
+
+
+def test_at_least_bounds_read_the_overrides_floor_column(tmp_path):
+    # With at_least_bounds, the override's at_least column per graph row (NaN: none); a row with a floor has no distance.
+    from types import SimpleNamespace
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_geometry import override_at_least
+    graph = SimpleNamespace(distance=np.array([0.4, 1.2, 2.6, 3.1]))
+    np.savez(tmp_path / 'o.npz', row=np.array([0, 2, 3]), distance=np.array([0.5, np.nan, np.nan]), at_least=np.array([np.nan, 4.5, np.nan]))
+    assert override_at_least(dict(distance_override=str(tmp_path / 'o.npz')), graph) is None
+    counts = {}
+    got = override_at_least(dict(distance_override=str(tmp_path / 'o.npz'), at_least_bounds=True), graph, counts)
+    assert np.isnan(got[[0, 1, 3]]).all() and got[2] == 4.5 and counts['distance_override']['at_least'] == 1
+    np.savez(tmp_path / 'bad.npz', row=np.array([0]), distance=np.array([0.5]), at_least=np.array([4.5]))
+    with pytest.raises(ValueError, match='states no distance'):
+        override_at_least(dict(distance_override=str(tmp_path / 'bad.npz'), at_least_bounds=True), graph)
+    np.savez(tmp_path / 'none.npz', row=np.array([0]), distance=np.array([0.5]))
+    with pytest.raises(ValueError, match='no at_least column'):
+        override_at_least(dict(distance_override=str(tmp_path / 'none.npz'), at_least_bounds=True), graph)
+
+
+def test_angle_band_drops_the_band_and_keeps_rows_without_angle():
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_stages import _angle_band
+
+    class Graph:
+        ids = np.array(['a', 'b'])
+        event_ids = np.arange(5)
+        angle = np.array([10., 30., 45., np.nan, 60.])
+
+        def subset(self, fibers, events):
+            self.kept = events
+            return self
+
+    assert _angle_band({}, Graph()).kept.tolist() == [True, True, False, True, True]
+    assert _angle_band({'angle_band': [20, 50]}, Graph()).kept.tolist() == [True, False, False, True, True]
+    graph = Graph()
+    assert _angle_band({'angle_band': None}, graph) is graph and not hasattr(graph, 'kept')

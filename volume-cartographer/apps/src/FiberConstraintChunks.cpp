@@ -13,6 +13,7 @@ using vc::fiber_tracer::FiberStripSample;
 #include <vc_reader/zarr_write.hpp>
 #include <vc_object_store/objects/InitialImport.hpp>
 #include <vc_object_store/objects/FiberGraphSolveExtension.hpp>
+#include <vc_object_store/objects/FiberImportExtension.hpp>
 #include <algorithm>
 #include <fstream>
 #include <atomic>
@@ -243,35 +244,12 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
 #endif
             std::cout<<Json{{"event","normal_cache_released"},{"released_bytes",cached},{"rss_bytes",residentBytes()}}.dump()<<std::endl;
         }
-        if(cfg.value("strip_samples",false)||cfg.value("crossing_findings",false)){
+        if(cfg.value("strip_samples",false)||crossingFindingsEnabled(cfg)){
             // The solved normals at a regular arc spacing: stored as the run's strip
             // samples (strip_samples, for the neighbours stage) and for the crossings'
             // normal-surface findings.
-            const double step=cfg.value("strip_samples_spacing",16.);
-            if(!(step>0.))throw std::invalid_argument("strip_samples_spacing must be positive");
-            // With the fused prediction, each sample also carries the unit prediction axis
-            // of its nearest chain node (zero where the node has none).
-            stripSamples=std::make_unique<std::vector<std::vector<FiberStripSample>>>(lines.size());
-            auto& samples=*stripSamples;
-            cv::parallel_for_(cv::Range(0,int(lines.size())),[&](const cv::Range& range){
-                for(int fi=range.start;fi<range.end;++fi){
-                    const size_t i=size_t(fi);const auto& g=geometries[i];
-                    vc::fiber_tracer::FiberStripChain chain;
-                    if(targets)chain=vc::fiber_tracer::fiberStripChain(polylines[i],options);
-                    for(double arc=0.;arc<=g.length();arc+=step){
-                        const auto n=stripNormalAt(*strips,i,g,arc);
-                        if(!n.valid)continue;
-                        cv::Vec3d prediction{0,0,0};
-                        if(targets&&!chain.arc.empty()&&chain.arc.size()==(*targets)[i].size()){
-                            const auto k=size_t(std::lower_bound(chain.arc.begin(),chain.arc.end(),arc)-chain.arc.begin());
-                            const size_t near=k==0?0:k>=chain.arc.size()?chain.arc.size()-1:(arc-chain.arc[k-1]<chain.arc[k]-arc?k-1:k);
-                            const auto& t=(*targets)[i][near];
-                            if(t.weight>0.&&cv::norm(t.axis)>0.)prediction=t.axis/cv::norm(t.axis);
-                        }
-                        samples[i].push_back({arc,samplePolylineArc(g,arc).point,n.normal,prediction});
-                    }
-                }
-            },fiberStripes);
+            stripSamples=std::make_unique<std::vector<std::vector<FiberStripSample>>>(
+                extractionStripSamples(*stripSolve,*strips,geometries,cfg.value("strip_samples_spacing",16.)));
         }
         if(cfg.contains("strip_targets_output")){
             // Diagnostic: every chain node's targets next to the solved normal. Doubles per
@@ -337,24 +315,20 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
         databaseOptions.stripCellSize=cfg.value("strip_cell_size",128.);
         if(!(databaseOptions.stripCellSize>0.))throw std::invalid_argument("strip_cell_size must be positive");
     }
-    if(cfg.value("crossing_findings",false)){
+    if(crossingFindingsEnabled(cfg)){
         // Every perpendicular crossing is followed through its two fibers' normal
         // surfaces and the findings are stored with its constraint row.
         if(!stripSamples)throw std::invalid_argument("crossing_findings needs solved strip normals (a strip normal source)");
-        databaseOptions.crossingSamples=stripSamples.get();
-        databaseOptions.crossingSurface.halfHeight=cfg.value("crossing_surface_half_height",databaseOptions.crossingSurface.halfHeight);
-        databaseOptions.crossingEncounterArcGap=cfg.value("crossing_encounter_arc_gap",databaseOptions.crossingEncounterArcGap);
-        databaseOptions.crossingFilter.matchTolerance=cfg.value("crossing_match_tolerance",databaseOptions.crossingFilter.matchTolerance);
-        databaseOptions.crossingFilter.minimumDot=cfg.value("crossing_minimum_dot",databaseOptions.crossingFilter.minimumDot);
-        databaseOptions.crossingFilter.nearHeight=cfg.value("crossing_near_height",databaseOptions.crossingFilter.nearHeight);
+        configureCrossingFindings(cfg,databaseOptions,stripSamples.get());
     }
     std::promise<void> framesDone;auto framesReady=framesDone.get_future().share();
     std::vector<size_t> fusionInvalidated(databaseOptions.workers);
     // Per-piece frame bookkeeping is TEMP-only and removed by the transfer API.
+    const auto stagedWidth=vc::objects::fiberConstraintExtension({}).columns.size()+1; // the row and its staged payload
     databaseOptions.finalizeMeasurements=[&](size_t shard,vc::objects::InitialShardImport& writer) {
         framesReady.get();
         return writer.transferStagedExtensionRows(vc::objects::kFiberConstraintTable,[&](vc::objects::ExtensionRow& row) {
-            if(row.size()!=9)throw std::runtime_error("Missing transient normal-frame attachment payload");
+            if(row.size()!=stagedWidth)throw std::runtime_error("Missing transient normal-frame attachment payload");
             const auto& payload=std::get<std::vector<uint8_t>>(row.back());
             std::array<uint64_t,4> transient;
             if(payload.size()!=sizeof(transient))throw std::runtime_error("Invalid normal-frame attachment payload");

@@ -1,3 +1,4 @@
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include "vc/core/util/CudaSampling.hpp"
 #include "FiberTraceEvaluationCli.hpp"
 #include <vc_reader/zarr.hpp>
@@ -26,7 +27,6 @@ struct CliOptions {
     std::string fiberManifest;
     std::filesystem::path fiberJson;
     std::string normalManifest;
-    std::filesystem::path remoteCacheDir;
     std::optional<double> voxelSizeUm;
     double errorThresholdBaseVoxels = 20.0;
     size_t cacheBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -48,7 +48,6 @@ void printUsage(const char* argv0)
         << " --normal-manifest <lasagna.lasagna.json> [options]\n\n"
         << "Options:\n"
         << "  --normal-manifest PATH          required Lasagna normal manifest for tangent/normal smoothness\n"
-        << "  --remote-cache-dir PATH         disk cache root of remote data [VC's remote cache directory]\n"
         << "  --voxel-size-um N               base-voxel size in micrometers for err/m output\n"
         << "  --inference-scaledown-power N   prediction output scaledown relative to trace voxels, as 2^N [2]\n"
         << "  --step-voxels N                 trace step in manifest trace voxels [4]\n"
@@ -140,8 +139,7 @@ CliOptions parseArgs(int argc, char** argv)
             options.normalManifest =
                 requireValue(i, argc, argv, "normal-manifest");
         } else if (arg == "--remote-cache-dir") {
-            options.remoteCacheDir =
-                requireValue(i, argc, argv, "remote-cache-dir");
+            vc::settings::rejectCacheRootSetting("--remote-cache-dir");
         } else if (arg == "--voxel-size-um") {
             options.voxelSizeUm =
                 parseDouble(requireValue(i, argc, argv, "voxel-size-um"),
@@ -321,9 +319,9 @@ int main(int argc, char** argv)
             return runFiberTraceEvaluationCli(argc, argv);
         const CliOptions options = parseArgs(argc, argv);
 
-        // --cache-gib and --remote-cache-dir set the process caches every
-        // dataset below is linked to.
-        vcr::cache::configureProcessCaches({.memoryBytes = options.cacheBytes, .diskRoot = options.remoteCacheDir});
+        // --cache-gib sets the process memory cache every dataset below is
+        // linked to; remote data is cached under the global VC3D cache root.
+        vcr::cache::configureProcessCaches({.memoryBytes = options.cacheBytes});
         vc::lasagna::LasagnaDatasetOpenOptions datasetOptions;
 
         const auto openedDataset = vc::lasagna::LasagnaDataset::openLocation(

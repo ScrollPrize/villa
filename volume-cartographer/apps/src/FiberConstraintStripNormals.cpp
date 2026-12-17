@@ -246,19 +246,27 @@ ExtractionStripNormals solveExtractionStripNormals(const Json& cfg,const std::ve
             size_t unknown=0;
             vc::fiber_tracer::StoredStripRun used;
             const auto inferred=vc::fiber_tracer::readStoredStripSamples(cfg.at("neighbour_normals").get<std::string>(),"neighbours",
-                cfg.contains("neighbour_run")?std::optional<std::string>(cfg.at("neighbour_run").get<std::string>()):std::nullopt,ids,unknown,&used);
+                cfg.contains("neighbour_run")?std::optional<std::string>(cfg.at("neighbour_run").get<std::string>()):std::nullopt,ids,unknown,&used,
+                workers);
             out.neighbourRun=used;
             std::atomic<size_t> nodesTotal{0};
             cv::parallel_for_(cv::Range(0,int(lines.size())),[&](const cv::Range& range){
                 for(int fi=range.start;fi<range.end;++fi){
                     const size_t i=size_t(fi);
-                    nodesTotal+=vc::fiber_tracer::setFiberNeighbourTargets(chains[i],inferred[i],neighbourWeight,sigma,(*targets)[i]);
+                    nodesTotal+=vc::fiber_tracer::setFiberNeighbourTargets(chains[i],inferred.fiber(i),neighbourWeight,sigma,(*targets)[i]);
                 }
             },fiberStripes);
             fusion["neighbours"]=Json{{"weight",neighbourWeight},{"sigma",sigma},{"nodes",nodesTotal.load()},{"for_unknown_fibers",unknown}};
         }
     }
-    const auto solved=vc::fiber_tracer::solveFiberStripNormals(polylines,options,int(workers),targets.get());
+    // Progress: a line whenever another 2 % of the fibers is solved.
+    const auto solveStarted=Clock::now();
+    const auto solved=vc::fiber_tracer::solveFiberStripNormals(polylines,options,int(workers),targets.get(),
+        [&](std::int64_t done,std::int64_t total){
+            if(done*50/total!=(done-1)*50/total||done==total)
+                std::cout<<Json{{"event","strip_solve_progress"},{"fibers",done},{"total",total},
+                    {"elapsed_seconds",elapsed(solveStarted)}}.dump()<<std::endl;
+        });
     out.strips.assign(lines.size(),{});
     size_t degenerate=0,unconverged=0;double cost=0;
     for(size_t i=0;i<lines.size();++i){out.strips[i]=solved[i].normals;degenerate+=solved[i].normals.empty();unconverged+=!solved[i].normals.empty()&&!solved[i].converged;cost+=solved[i].finalCost;}
@@ -268,4 +276,31 @@ ExtractionStripNormals solveExtractionStripNormals(const Json& cfg,const std::ve
         {"unconverged_fibers",unconverged},{"final_cost",cost},{"seconds",elapsed(stripStarted)}};
     if(!fusion.is_null())out.metadata["fusion"]=fusion;
     return out;
+}
+
+std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> extractionStripSamples(const ExtractionStripNormals& solved,
+    const StripNormals& strips,const std::vector<vc::fiber_tracer::PolylineArcGeometry>& geometries,const double step){
+    if(!(step>0.))throw std::invalid_argument("strip_samples_spacing must be positive");
+    const auto& targets=solved.targets;
+    std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> samples(geometries.size());
+    cv::parallel_for_(cv::Range(0,int(geometries.size())),[&](const cv::Range& range){
+        for(int fi=range.start;fi<range.end;++fi){
+            const size_t i=size_t(fi);const auto& g=geometries[i];
+            vc::fiber_tracer::FiberStripChain chain;
+            if(targets)chain=vc::fiber_tracer::fiberStripChain(solved.polylines[i],solved.options);
+            for(double arc=0.;arc<=g.length();arc+=step){
+                const auto n=stripNormalAt(strips,i,g,arc);
+                if(!n.valid)continue;
+                cv::Vec3d prediction{0,0,0};
+                if(targets&&!chain.arc.empty()&&chain.arc.size()==(*targets)[i].size()){
+                    const auto k=size_t(std::lower_bound(chain.arc.begin(),chain.arc.end(),arc)-chain.arc.begin());
+                    const size_t near=k==0?0:k>=chain.arc.size()?chain.arc.size()-1:(arc-chain.arc[k-1]<chain.arc[k]-arc?k-1:k);
+                    const auto& t=(*targets)[i][near];
+                    if(t.weight>0.&&cv::norm(t.axis)>0.)prediction=t.axis/cv::norm(t.axis);
+                }
+                samples[i].push_back({arc,vc::fiber_tracer::samplePolylineArc(g,arc).point,n.normal,prediction});
+            }
+        }
+    },std::max(1.,double(geometries.size())/64.));
+    return samples;
 }

@@ -113,6 +113,26 @@ def override_columns(config,graph,counts=None):
     return distance,farther
 
 
+def override_at_least(config,graph,counts=None):
+    """With ``at_least_bounds``: the ``at_least`` column of the ``distance_override`` per graph row (turns, in the
+    distance's convention; NaN: none) - a classifier's open last class ("k or more"), whose row has no distance. Each
+    such row states a one-sided bound at that floor on the side its normals give, weighted like a crossing at the floor
+    (type weight, |dot|^power, min(1, 1/floor^2) with inverse_square damping); its own sign constraint is unchanged.
+    None without the option."""
+    if not config.get('at_least_bounds'):return None
+    if not config.get('distance_override'):raise ValueError('at_least_bounds needs a distance_override with an at_least column')
+    override=np.load(config['distance_override'])
+    if 'at_least' not in override.files:raise ValueError('at_least_bounds: the distance_override has no at_least column')
+    rows=np.asarray(override['row'],np.int64);floor=np.asarray(override['at_least'],np.float64)
+    if len(floor)!=len(rows):raise ValueError('distance_override at_least must have one value per row')
+    if (floor<0).any() or np.isinf(floor).any():raise ValueError('distance_override at_least must be NaN or finite and >= 0')
+    if (np.isfinite(floor)&np.isfinite(np.asarray(override['distance'],np.float64))).any():
+        raise ValueError('distance_override: a row with at_least states no distance')
+    out=np.full(len(graph.distance),np.nan);out[rows]=floor
+    if counts is not None:counts.setdefault('distance_override',{})['at_least']=int(np.isfinite(floor).sum())
+    return out
+
+
 def scaffold_reference_settings(config):
     """``scaffold_reference``: a separately solved scaffold that takes part as one fixed object, through
     the crossings between its fibers and the volume's (no union graph).
@@ -121,6 +141,10 @@ def scaffold_reference_settings(config):
     ``.json`` of fiber ids), ``windings`` that run's ``windings_output``. Only the scaffold's largest
     component is used. ``file_weights`` states the perpendicular / parallel / sign weights the dump
     was written with (default 1 / 0 / 100), so its rows can be re-weighted with this stage's own.
+
+    ``weights`` (optional) gives the scaffold's cross constraints their own type weights (``perpendicular``,
+    ``parallel``, ``sign``; a type left out keeps this stage's weight), e.g. to hold the volume to the scaffold
+    more strongly than to its own crossings.
 
     ``pieces`` (optional) lets the scaffold float in pieces: each piece is one node of the solve, rigid
     in itself at the windings ``windings`` gives its fibers, and placed by its own cross constraints.
@@ -131,7 +155,7 @@ def scaffold_reference_settings(config):
     if reference is None:return None
     if config.get('fixed_object') is not None:
         raise ValueError('scaffold_reference and fixed_object are two ways of fixing the scaffold; use one')
-    unknown=set(reference)-{'constraints','windings','file_weights','pieces'}
+    unknown=set(reference)-{'constraints','windings','file_weights','weights','pieces'}
     if unknown:raise ValueError('Unknown scaffold_reference settings: '+', '.join(sorted(unknown)))
     for key in ('constraints','windings'):
         if not isinstance(reference.get(key),str) or not reference[key]:
@@ -140,7 +164,12 @@ def scaffold_reference_settings(config):
     pieces=reference.get('pieces')
     if pieces is not None and (not isinstance(pieces,str) or not pieces):
         raise ValueError('scaffold_reference pieces is a windings JSON path or "fibers"')
-    return dict(constraints=reference['constraints'],windings=reference['windings'],file_weights=weights,pieces=pieces)
+    own=dict(reference.get('weights') or {})
+    bad=set(own)-{'perpendicular','parallel','sign'}
+    if bad:raise ValueError('Unknown scaffold_reference weights: '+', '.join(sorted(bad)))
+    if any(not isinstance(v,(int,float)) or v<0 for v in own.values()):
+        raise ValueError('scaffold_reference weights must be non-negative numbers')
+    return dict(constraints=reference['constraints'],windings=reference['windings'],file_weights=weights,weights=own,pieces=pieces)
 
 
 def scaffold_reference_arcs(reference,ids,weights):
@@ -161,7 +190,7 @@ def scaffold_reference_arcs(reference,ids,weights):
     scaffold=rows[:,0].astype(np.int64);kind=rows[:,2].astype(np.int64)
     position={str(fiber):index for index,fiber in enumerate(np.asarray(ids).tolist())}
     node=np.array([position.get(fiber,-1) for fiber in names['volume']],np.int64)[rows[:,1].astype(np.int64)]
-    K=SCAFFOLD_REFERENCE_KINDS;written=reference['file_weights']
+    K=SCAFFOLD_REFERENCE_KINDS;written=reference['file_weights'];weights={**weights,**reference.get('weights',{})}
     scale=np.zeros(len(rows))
     for name,code,type_weight in (('perpendicular',K['perpendicular'],weights['perpendicular']),('parallel',K['parallel'],weights['parallel']),
                                   ('sign',K['sign_at_least'],weights['sign']),('sign',K['sign_at_most'],weights['sign'])):
@@ -485,6 +514,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
     from .fiber_packed_priors import _geometry
     weights=settings['weights'];parts=[];counts={}
     distance,farther=(None,None) if graph is None else override_columns(config,graph,counts)  # no graph: manual links alone
+    at_least=None if graph is None else override_at_least(config,graph,counts)
     def part(a,b,target,weight,side=None):
         a=np.asarray(a,np.int64)
         parts.append(dict(a=a,b=np.asarray(b,np.int64),target=np.asarray(target,np.int64),weight=np.asarray(weight,np.float64),
@@ -504,6 +534,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
             graph.normal_a,graph.normal_b,graph.connector,graph.valid_a,graph.valid_b,graph.valid_connector,
             crossing_findings=findings,crossing_alternative=alternative,
             farther=None if farther is None else np.ascontiguousarray(farther),
+            at_least=None if at_least is None else np.ascontiguousarray(at_least),
             lasagna_winding_scale=float(config.get('lasagna_winding_scale',1.)),
             perpendicular_offset=float(config.get('perpendicular_offset',.5)),
             parallel_weight=weights['parallel'],perpendicular_weight=weights['perpendicular'],
