@@ -402,10 +402,11 @@ struct Run {
         auto rec = r->reconstructor();
         std::vector<std::pair<int, int>> chunks;
         for (int c0 = h0; c0 < h1; c0 += chunk) chunks.emplace_back(c0, std::min(h1, c0 + chunk));
+        // The plan also bounds raw staging for a local range.
+        const SliceReconstructor::StreamPlan held = rec->plan(chunks);
         std::size_t held_files = 0;
         if (is_remote(a.text("projections"))) {
             // what of the remote frames this run reads again in a later chunk is held on disk until then
-            const SliceReconstructor::StreamPlan held = rec->plan(chunks);
             held_files = held.files;
             const auto gib = [](std::int64_t b) { return static_cast<double>(b) / (1 << 30); };
             if (held.files) {

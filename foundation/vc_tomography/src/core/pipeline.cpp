@@ -6,6 +6,7 @@
 #include "motion_stack.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <map>
 #include <cmath>
 #include <cstring>
@@ -70,6 +72,35 @@ struct ScanChunk {  // host data of one scan for the current chunk
     int win_rows = 0;
     std::vector<int32_t> win0;   // first raw row of each projection's window (row0 - vertical kernel context)
     std::vector<float> z_w;      // vertical kernel weights (z_kernel_weights)
+
+    std::size_t window_size(const ScanData& scan) const { return std::size_t(win_rows) * scan.traj.det_cols; }
+    void read(const ScanData& scan, int first, int end, uint16_t* dst) const {
+        if (first == end) return;
+        const int p = cs.p0 + first;
+        scan.reader->read_rows(scan.file_index.data() + p, scan.frame_index.data() + p, win0.data() + first,
+                               end - first, win_rows, dst);
+    }
+};
+
+// The windows needed by one angular block in acquisition order. Consecutive
+// projections are one read. The same compact slots address CPU and GPU data.
+struct RawBlock {
+    std::vector<int32_t> slot;
+    std::vector<std::pair<int, int>> ranges;
+    std::size_t count = 0;
+    RawBlock() = default;
+    RawBlock(const ContributorList& list, int n) {
+        std::vector<int32_t> projections;
+        contributor_slots(list, n, slot, projections);
+        count = projections.size();
+        for (int p : projections) {
+            if (!ranges.empty() && ranges.back().second == p) ++ranges.back().second;
+            else ranges.emplace_back(p, p + 1);
+        }
+    }
+    void read(const ScanData& scan, const ScanChunk& chunk, uint16_t* dst) const {
+        for (auto [a, b] : ranges) chunk.read(scan, a, b, dst + slot[a] * chunk.window_size(scan));
+    }
 };
 
 std::vector<int32_t> window_rows(const ChunkScan& c, int z_pad) {
@@ -306,25 +337,33 @@ struct SliceReconstructor::Impl {
     };
     std::vector<DevScan> dev;
     // persistent GPU work buffers (grow-only), pinned raw staging, copy stream
-    std::vector<cuda::PinnedBuffer<uint16_t>> pinned;           // whole chunk raw windows, per scan
+    std::vector<cuda::PinnedBuffer<uint16_t>> pinned;           // raw windows per scan, by block or whole chunk
     std::vector<cuda::DeviceBuffer<uint16_t>> d_raw[2];         // per-block projection subsets (ring of 2), per scan
     std::vector<cuda::DeviceBuffer<int32_t>> d_slot[2];         // projection -> slot in d_raw, per scan
     cudaEvent_t ev_up[2] = {nullptr, nullptr}, ev_done[2] = {nullptr, nullptr};
-    // read-ahead of the next chunk's raw windows (background thread, second pinned set)
+    // Next chunk's raw windows. Motion runs can reuse the current pinned set.
     std::vector<cuda::PinnedBuffer<uint16_t>> pinned_next;
     // the chunk whose raw windows `pinned` holds (its 2m + 1 bottom rows are the next chunk's top rows)
     struct Held { int lo = 0, hi = 0, m = -1; std::vector<int> p0, p1; std::vector<std::vector<int32_t>> row0; };
     Held held;
     bool reuse_overlap = true;
-    // Projections the raw buffers are sized for: the most any chunk of this height has. Growing a page-locked buffer
-    // of GBs mid-run stalls every CUDA call for seconds, and chunks along a scan see different numbers of projections.
+    // Reserve for the requested range. The ends of a helix can require
+    // many more projections than any chunk of an interior range.
     int cap_rows = -1, cap_m = -1;
     std::vector<std::size_t> cap_proj;
     std::size_t raw_capacity(std::size_t s, int rows, int m) {
         if (rows != cap_rows || m != cap_m) {
+            int lo = doable.second, hi = doable.first;
+            for (auto [a, b] : plan_chunks) {
+                if (a >= doable.first && b <= doable.second && b > a) {
+                    lo = std::min(lo, a);
+                    hi = std::max(hi, b);
+                }
+            }
+            if (lo >= hi) std::tie(lo, hi) = doable;
             cap_proj.assign(scans.size(), 0);
             for (std::size_t i = 0; i < scans.size(); ++i)
-                cap_proj[i] = static_cast<std::size_t>(max_chunk_projections(scans[i].traj, spans[i], doable.first, doable.second,
+                cap_proj[i] = static_cast<std::size_t>(max_chunk_projections(scans[i].traj, spans[i], lo, hi,
                                                                              rows, m, full_context, !measured, rows_of_scans));
             cap_rows = rows;
             cap_m = m;
@@ -334,7 +373,7 @@ struct SliceReconstructor::Impl {
     std::thread pf_thread;
     int pf_lo = 0, pf_hi = 0, pf_m = -1;
     std::exception_ptr pf_err;
-    void start_prefetch(int lo, int hi, int m);
+    void start_prefetch(int lo, int hi, int m, bool recycle);
     bool take_prefetch(int lo, int hi, int m);  // true: pinned now holds that chunk's raw windows
     ~Impl() {
         if (pf_thread.joinable()) pf_thread.join();
@@ -1013,6 +1052,9 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
         for (std::size_t s = 0; s < I.scans.size(); ++s)
             if (I.scans[s].reader) I.scans[s].reader->release(I.plan_release[j][s]);
     I.plan_chunks = chunks;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+    I.cap_rows = -1;
+#endif
     I.plan_release.assign(chunks.size(), std::vector<std::vector<int>>(I.scans.size()));
     I.plan_at = 0;
     StreamPlan out;
@@ -1375,14 +1417,21 @@ SliceReconstructor::Impl::ChunkGlare SliceReconstructor::Impl::chunk_glare(std::
 }
 
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
-void SliceReconstructor::Impl::start_prefetch(int lo, int hi, int m) {
+void SliceReconstructor::Impl::start_prefetch(int lo, int hi, int m, bool recycle) {
     if (pf_thread.joinable()) pf_thread.join();
     pf_lo = lo; pf_hi = hi; pf_m = m; pf_err = nullptr;
     if (pinned_next.size() != scans.size()) pinned_next.resize(scans.size());
     const bool chained = reuse_overlap && held.m == m && held.hi == lo && held.p0.size() == scans.size();
     std::vector<std::size_t> cap(scans.size());
-    for (std::size_t s = 0; s < scans.size(); ++s) cap[s] = raw_capacity(s, hi - lo, m);
-    pf_thread = std::thread([this, lo, hi, m, chained, cap] {
+    for (std::size_t s = 0; s < scans.size(); ++s) {
+        cap[s] = raw_capacity(s, hi - lo, m);
+        const auto win = std::size_t(hi - lo + 2 * m + 1 + 2 * z_pad);
+        if (cap[s] * win * scans[s].traj.det_cols > pinned[s].size()) recycle = false;
+    }
+    // Once the uploads have completed, the current windows can be
+    // advanced in place while the GPU fits and projects this chunk.
+    if (recycle) pinned.swap(pinned_next);
+    pf_thread = std::thread([this, lo, hi, m, chained, cap, recycle] {
         try {
             for (std::size_t s = 0; s < scans.size(); ++s) {
                 const auto& sd = scans[s];
@@ -1391,24 +1440,36 @@ void SliceReconstructor::Impl::start_prefetch(int lo, int hi, int m) {
                 const int n = c.p1 - c.p0, win = hi - lo + 2 * m + 1 + 2 * z_pad, cols = sd.traj.det_cols;
                 const std::vector<int32_t> win0 = window_rows(c, z_pad);
                 const std::size_t per = static_cast<std::size_t>(win) * cols;
-                pinned_next[s].ensure(std::max(static_cast<std::size_t>(n), cap[s]) * per);
+                const auto need = std::max(static_cast<std::size_t>(n), cap[s]) * per;
+                const bool preserve = chained && (!recycle || need <= pinned_next[s].size());
+                pinned_next[s].ensure(need);
                 uint16_t* dst = pinned_next[s].data();
                 // projections shared with the held chunk: copy its bottom 2m + 1 rows, read only the new rows
                 int a = c.p0, b = c.p0;  // shared range [a, b)
                 const int dy_old = held.hi - held.lo, ov = 2 * m + 1 + 2 * z_pad, win_old = dy_old + ov;
-                if (chained) {
-                    a = std::max(c.p0, held.p0[s]);
+                if (preserve) {
+                    a = std::clamp(held.p0[s], c.p0, c.p1);
                     b = std::max(a, std::min(c.p1, held.p1[s]));
                     for (int k = a; k < b; ++k)
                         if (c.row0[k - c.p0] != held.row0[s][k - held.p0[s]] + dy_old) { a = b = c.p0; break; }
                 }
-                const uint16_t* src = pinned[s].data();
                 if (b > a) {
+                    const uint16_t* src = recycle ? dst : pinned[s].data();
+                    const auto from = [&](int k) { return src + (std::size_t(k - held.p0[s]) * win_old + dy_old) * cols; };
+                    const auto to = [&](int k) { return dst + std::size_t(k - c.p0) * per; };
+                    const auto bytes = std::size_t(ov) * cols * sizeof(uint16_t);
+                    if (recycle) {
+                        // Both sequences are ordered and internally disjoint.
+                        // Move left-going ranges from the left and right-going
+                        // ranges from the right, even for a shorter last chunk.
+                        for (int k = a; k < b; ++k)
+                            if (to(k) < from(k)) std::memmove(to(k), from(k), bytes);
+                        for (int k = b - 1; k >= a; --k)
+                            if (to(k) > from(k)) std::memmove(to(k), from(k), bytes);
+                    } else {
 #pragma omp parallel for schedule(static) num_threads(8)
-                    for (int k = a; k < b; ++k)
-                        std::memcpy(dst + static_cast<std::size_t>(k - c.p0) * per,
-                                    src + (static_cast<std::size_t>(k - held.p0[s]) * win_old + dy_old) * cols,
-                                    static_cast<std::size_t>(ov) * cols * sizeof(uint16_t));
+                        for (int k = a; k < b; ++k) std::memcpy(to(k), from(k), bytes);
+                    }
                     std::vector<int32_t> r0(b - a);
                     for (int k = a; k < b; ++k) r0[k - a] = win0[k - c.p0] + ov;
                     sd.reader->read_rows(sd.file_index.data() + a, sd.frame_index.data() + a, r0.data(), b - a,
@@ -1436,9 +1497,10 @@ bool SliceReconstructor::Impl::take_prefetch(int lo, int hi, int m) {
     pf_thread.join();
     const bool match = pf_lo == lo && pf_hi == hi && pf_m == m && !pf_err;
     pf_m = -1;
-    if (!match) return false;
-    std::swap(pinned, pinned_next);
-    return true;
+    // A mask can skip the predicted chunk. Reclaim the borrowed buffer
+    // even then, but only use its contents on a successful match.
+    if (match || cfg.motion_3d) std::swap(pinned, pinned_next);
+    return match;
 }
 #endif
 
@@ -1896,16 +1958,18 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
 
     if (!gpu) {
         // ============================================================ CPU
-        for (std::size_t s = 0; s < I.scans.size(); ++s) {
-            const auto& sd = I.scans[s];
-            auto& ch = chunks[s];
-            const int n = ch.cs.p1 - ch.cs.p0;
-            ch.raw.resize(static_cast<std::size_t>(n) * ch.win_rows * sd.traj.det_cols);
-            if (!n) continue;  // (a scan at another height: the chunk holds none of it)
-            sd.reader->read_rows(sd.file_index.data() + ch.cs.p0, sd.frame_index.data() + ch.cs.p0, ch.win0.data(),
-                                 n, ch.win_rows, ch.raw.data());
+        // A measured view contributes to exactly one block. Read its raw
+        // window only when that block is about to use it.
+        if (!views) {
+            for (std::size_t s = 0; s < I.scans.size(); ++s) {
+                const auto& sd = I.scans[s];
+                auto& ch = chunks[s];
+                const int n = ch.cs.p1 - ch.cs.p0;
+                ch.raw.resize(n * ch.window_size(sd));
+                ch.read(sd, 0, n, ch.raw.data());
+            }
+            tick("read_raw");
         }
-        tick("read_raw");
         step("grid");
         std::vector<float> S(sino_n), Wc(sino_n), Wc2(sharp ? sino_n : 0);
         const bool by_row = I.rows_of_scans && cfg.luminosity_repartition != 0.f;
@@ -1924,13 +1988,21 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             const int g1 = std::min(NR, g0 + BL), L = g1 - g0;
             const auto accumulate = [&](std::size_t s, float* aR, float* aRW, float* aR2, float* aRW2) {
                 const auto& sd = I.scans[s];
-                const auto& ch = chunks[s];
+                auto& ch = chunks[s];
                 const auto& c = ch.cs;
                 const auto contrib = make_contributors(c.j0.data(), c.p1 - c.p0, NR, g0, g1, !I.nearest);
+                RawBlock block;
+                if (views) {
+                    block = RawBlock(contrib, c.p1 - c.p0);
+                    ch.raw.resize(block.count * ch.window_size(sd));
+                    block.read(sd, ch, ch.raw.data());
+                    tick("read_raw");
+                }
                 auto view = make_view(sd, ch, ch.raw.data(), sd.dark.data(), sd.flats.data(), sd.weight.data(),
                                       c.row0.data(), c.fract_v.data(), c.alpha.data(), c.current_div.data(),
                                       c.weight_factor.data(), c.flat_frac.data(), c.flat_i0.data(), c.flat_i1.data(),
                                       I.x_kernel, I.x_exact);
+                if (views) view.raw_slot = block.slot.data();
                 view.weight_vertical_padding = cfg.legacy_reference;
                 set_noise_split(view, cfg, cfg.noise_split_scale != 0.f ? I.split_salt[s] : 0U, c.p0);
                 set_z_kernel(view, I.z_pad, I.z_ctx, ch.z_w.data());
@@ -1968,13 +2040,17 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
     // ================================================================ CUDA
     I.ensure_device();
-    // raw windows of the whole chunk -> pinned host memory; then, per block of grid angles, only the projections
-    // contributing to that block go to the GPU (ring of two buffers: block b + 1 uploads while block b computes)
+    // Block b + 1 uploads while block b computes. For an independent
+    // measured-view chunk, keep two blocks for these uploads and one for
+    // the reader. Chained chunks retain the full windows for row reuse.
     const std::size_t nsc = I.scans.size();
     if (pinned.size() != nsc) pinned.resize(nsc);
     if (d_raw[0].size() != nsc)
         for (int r = 0; r < 2; ++r) { d_raw[r].resize(nsc); d_slot[r].resize(nsc); }
     const bool prefetched = take_prefetch(h_lo, h_hi, m);
+    const bool want_next = next_hi > next_lo && next_lo >= I.doable.first && next_hi <= I.doable.second;
+    constexpr int host_slots = 3;
+    const bool stream_raw = views && !prefetched && !want_next && NR > host_slots * BL;
     tick("read_wait");
     if (prefetched) step("grid");
     struct DevChunk {
@@ -1983,11 +2059,12 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     };
     std::vector<DevChunk> dc(nsc);
     std::vector<std::size_t> per(nsc);
-    for (std::size_t s = 0; s < nsc; ++s) per[s] = static_cast<std::size_t>(chunks[s].win_rows) * I.scans[s].traj.det_cols;
+    for (std::size_t s = 0; s < nsc; ++s) per[s] = chunks[s].window_size(I.scans[s]);
     for (std::size_t s = 0; s < nsc; ++s) {
         const auto& c = chunks[s].cs;
-        if (!prefetched) {
-            pinned[s].ensure(std::max(static_cast<std::size_t>(c.p1 - c.p0), next_hi > next_lo ? raw_capacity(s, h_hi - h_lo, m) : 0) * per[s]);
+        if (!prefetched && !stream_raw) {
+            const auto capacity = want_next ? raw_capacity(s, h_hi - h_lo, m) : 0;
+            pinned[s].ensure(std::max(static_cast<std::size_t>(c.p1 - c.p0), capacity) * per[s]);
             tick("alloc");
         }
         dc[s].row0.upload(c.row0.data(), c.row0.size());
@@ -2018,9 +2095,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     struct BlockPlan {
         int g0, g1;
         std::vector<ContributorList> contrib;
-        std::vector<std::vector<std::pair<int, int>>> ranges;
-        std::vector<std::vector<int32_t>> slot;
-        std::vector<std::size_t> count;
+        std::vector<RawBlock> raw;
     };
     std::vector<BlockPlan> plans;
     std::vector<std::size_t> max_count(nsc, 0);
@@ -2032,21 +2107,8 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             const auto& c = chunks[s].cs;
             const int n = c.p1 - c.p0;
             bpl.contrib.push_back(make_contributors(c.j0.data(), n, NR, bpl.g0, bpl.g1, !I.nearest));
-            std::vector<char> used(n, 0);
-            for (int32_t k : bpl.contrib.back().proj) used[k] = 1;
-            std::vector<std::pair<int, int>> rg_;
-            std::vector<int32_t> slot(n, -1);
-            std::size_t cnt = 0;
-            for (int k = 0; k < n;) {
-                if (!used[k]) { ++k; continue; }
-                const int a0 = k;
-                while (k < n && used[k]) slot[k++] = static_cast<int32_t>(cnt++);
-                rg_.push_back({a0, k});
-            }
-            bpl.ranges.push_back(std::move(rg_));
-            bpl.slot.push_back(std::move(slot));
-            bpl.count.push_back(cnt);
-            max_count[s] = std::max(max_count[s], cnt);
+            bpl.raw.emplace_back(bpl.contrib.back(), n);
+            max_count[s] = std::max(max_count[s], bpl.raw.back().count);
         }
         plans.push_back(std::move(bpl));
     }
@@ -2055,7 +2117,25 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             d_raw[r][s].ensure(std::max<std::size_t>(1, max_count[s]) * per[s]);
             d_slot[r][s].ensure(static_cast<std::size_t>(chunks[s].cs.p1 - chunks[s].cs.p0));
         }
-    held.lo = h_lo; held.hi = h_hi; held.m = m;
+    std::vector<std::array<std::size_t, host_slots + 1>> offsets(nsc);
+    if (stream_raw) {
+        // A scan may contribute to just a few blocks. Size each slot
+        // separately so their total never exceeds the scan's windows.
+        for (std::size_t s = 0; s < nsc; ++s) {
+            auto& off = offsets[s];
+            for (std::size_t b = 0; b < plans.size(); ++b) {
+                auto& size = off[b % host_slots + 1];
+                size = std::max(size, plans[b].raw[s].count * per[s]);
+            }
+            for (int i = 0; i < host_slots; ++i) off[i + 1] += off[i];
+            pinned[s].ensure(off.back());
+        }
+        tick("alloc");
+    }
+    const auto host_block = [&](std::size_t b, std::size_t s) {
+        return pinned[s].data() + offsets[s][b % host_slots];
+    };
+    held.lo = h_lo; held.hi = h_hi; held.m = stream_raw ? -1 : m;
     held.p0.resize(nsc); held.p1.resize(nsc); held.row0.resize(nsc);
     for (std::size_t s = 0; s < nsc; ++s) {
         held.p0[s] = chunks[s].cs.p0; held.p1[s] = chunks[s].cs.p1;
@@ -2066,11 +2146,24 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     struct RawRead {
         std::mutex m;
         std::condition_variable cv;
-        std::size_t done = 0;
+        std::size_t done = 0, released = 0;
+        bool stop = false;
         std::exception_ptr err;
         std::thread t;
         ~RawRead() {
-            if (t.joinable()) t.join();
+            if (!t.joinable()) return;
+            { std::lock_guard<std::mutex> lock(m); stop = true; }
+            cv.notify_all();
+            t.join();
+        }
+        bool acquire(std::size_t b) {
+            std::unique_lock<std::mutex> lock(m);
+            cv.wait(lock, [&] { return b < released + host_slots || stop; });
+            return !stop;
+        }
+        void release(std::size_t b) {
+            { std::lock_guard<std::mutex> lock(m); released = b + 1; }
+            cv.notify_all();
         }
         void wait(std::size_t b) {
             std::unique_lock<std::mutex> lock(m);
@@ -2082,26 +2175,29 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         raw_read.t = std::thread([&] {
             try {
                 std::vector<std::vector<char>> got(nsc);
-                for (std::size_t s = 0; s < nsc; ++s) got[s].assign(chunks[s].cs.p1 - chunks[s].cs.p0, 0);
+                if (!stream_raw)
+                    for (std::size_t s = 0; s < nsc; ++s) got[s].assign(chunks[s].cs.p1 - chunks[s].cs.p0, 0);
                 // Stream each block's projections directly into pinned[s] on this background thread (no duplicate
                 // prefetch_rows buffer or extra host-to-host memcpy).
                 auto read = [&](std::size_t s, int a0, int e0) {   // the unread projections of [a0, e0)
-                    const auto& sd = I.scans[s];
-                    const auto& c = chunks[s].cs;
                     for (int k = a0; k < e0;) {
                         if (got[s][k]) { ++k; continue; }
                         const int k0 = k;
                         while (k < e0 && !got[s][k]) got[s][k++] = 1;
-                        sd.reader->read_rows(sd.file_index.data() + c.p0 + k0, sd.frame_index.data() + c.p0 + k0,
-                                             chunks[s].win0.data() + k0, k - k0, chunks[s].win_rows,
-                                             pinned[s].data() + static_cast<std::size_t>(k0) * per[s]);
+                        chunks[s].read(I.scans[s], k0, k, pinned[s].data() + k0 * per[s]);
                     }
                 };
                 for (std::size_t b = 0; b <= plans.size(); ++b) {
+                    if (stream_raw && b < plans.size() && !raw_read.acquire(b)) return;
                     for (std::size_t s = 0; s < nsc; ++s) {
-                        if (b == plans.size()) read(s, 0, static_cast<int>(got[s].size()));   // (any no block uses)
-                        else
-                            for (auto [a0, e0] : plans[b].ranges[s]) read(s, a0, e0);
+                        if (b == plans.size()) {
+                            if (!stream_raw) read(s, 0, static_cast<int>(got[s].size()));   // any no block uses
+                        } else if (stream_raw) {
+                            const auto& block = plans[b].raw[s];
+                            if (block.count) block.read(I.scans[s], chunks[s], host_block(b, s));
+                        } else {
+                            for (auto [a0, e0] : plans[b].raw[s].ranges) read(s, a0, e0);
+                        }
                     }
                     {
                         std::lock_guard<std::mutex> lock(raw_read.m);
@@ -2117,29 +2213,38 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                 raw_read.cv.notify_all();
             }
         });
-    // the next chunk's raw windows are read while this one computes (its rows shared with this chunk are copied from
-    // `pinned`: once that is complete)
-    const bool want_next = next_hi > next_lo && next_lo >= I.doable.first && next_hi <= I.doable.second;
-    if (want_next && prefetched) start_prefetch(next_lo, next_hi, m);
+    // A second buffer can fill immediately. Reusing the current one must
+    // wait for the last upload, and overlaps the motion fit and FBP.
+    const bool recycle = want_next && I.cfg.motion_3d;
+    if (want_next && prefetched && !recycle) start_prefetch(next_lo, next_hi, m, false);
     cudaStream_t cs = copy->get();
     auto issue_upload = [&](std::size_t b) {
         const int r = static_cast<int>(b & 1);
+        if (stream_raw && b >= 2) {
+            // Before re-recording this event, retire the upload from the
+            // previous use. Only now may the reader overwrite its host slot.
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaEventSynchronize(ev_up[r]));
+            raw_read.release(b - 2);
+        }
         if (!prefetched) {
             raw_read.wait(b);
             tick("read_raw");
         }
         VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamWaitEvent(cs, ev_done[r], 0));  // ring slot free (block b - 2 done)
         for (std::size_t s = 0; s < nsc; ++s) {
-            std::size_t off = 0;
-            for (auto [a0, e0] : plans[b].ranges[s]) {
-                const std::size_t q = static_cast<std::size_t>(e0 - a0);
-                VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_raw[r][s].data() + off * per[s], pinned[s].data() + a0 * per[s],
-                                                   q * per[s] * sizeof(uint16_t), cudaMemcpyHostToDevice, cs));
-                off += q;
+            const auto& block = plans[b].raw[s];
+            if (stream_raw) {
+                if (block.count)
+                    VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_raw[r][s].data(), host_block(b, s), block.count * per[s] * sizeof(uint16_t),
+                                                            cudaMemcpyHostToDevice, cs));
+            } else {
+                for (auto [a0, e0] : block.ranges)
+                    VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_raw[r][s].data() + block.slot[a0] * per[s], pinned[s].data() + a0 * per[s],
+                                                            (e0 - a0) * per[s] * sizeof(uint16_t), cudaMemcpyHostToDevice, cs));
             }
-            if (!plans[b].slot[s].empty())  // (a scan at another height: the chunk holds none of it)
-                VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_slot[r][s].data(), plans[b].slot[s].data(),
-                                                   plans[b].slot[s].size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
+            if (!block.slot.empty())
+                VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_slot[r][s].data(), block.slot.data(),
+                                                        block.slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
         }
         VC_TOMOGRAPHY_CUDA_CHECK(cudaEventRecord(ev_up[r], cs));
     };
@@ -2234,8 +2339,9 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     if (!prefetched) {
         raw_read.wait(plans.size());
         raw_read.t.join();
-        if (want_next) start_prefetch(next_lo, next_hi, m);
     }
+    if (recycle) VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(cs));
+    if (want_next && (!prefetched || recycle)) start_prefetch(next_lo, next_hi, m, recycle);
     if (progress) {
         // the gridding and filtering queued above finish here rather than inside the first slice's download, so
         // that the step shown is the one running

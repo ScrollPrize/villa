@@ -36,3 +36,40 @@ def test_fallback_keeps_unmodified_slices_and_debug_arrays(tmp_path, device, cou
     for override in (dict(angle_interp="nearest"), dict(fan_per_column=0.), dict(margin=0)):
         unsupported = recon(scans, device, **(cfg | override), motion_3d=True)
         assert not unsupported.info["motion_3d"]
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_motion_windows_and_read_ahead(tmp_path, device, direction):
+    # Holes at the same phase on every turn exercise the per-height angle
+    # updates. The detector cannot support a complete motion observation,
+    # so the underlying filtered rows must match the ordinary pipeline.
+    p = np.arange(570)
+    p = p[p % 128 != 31]
+    z = direction * (p - 285) * .36
+    angles = p * (360. / 128)
+    rng = np.random.default_rng(71)
+    scans = [raw_scan(tmp_path / f"{i}.h5", rng.integers(24000, 47000, (len(p), 84, 160), dtype=np.uint16),
+                      angles, .01 * z, shift_x=shift) for i, shift in enumerate([24, 0])]
+    cfg = dict(backprojector="fbp", angle_interp="views", n_grid=128, grid_size=161, margin=32,
+               fan_per_column=1.e-6, rot_center=91.5, rolling_shutter=-.6, exposure_arc=.8,
+               sharpness_weighting=".01:0:0:.01:0:0", block_angles=23)
+    same = recon(scans, device, motion_3d=False, **cfg)
+    ahead = recon(scans, device, motion_3d=True, **cfg)
+    mid = sum(ahead.info["doable"]) // 2
+    # Vary the packing stride both ways while keeping the first allocation.
+    split = mid + (1 if direction < 0 else 3)
+    chunks = [(mid - 4, mid), (mid, split), (split, mid + 4)]
+    ahead.plan(chunks)
+    for i, (lo, hi) in enumerate(chunks):
+        expected = same.reconstruct(lo, hi, debug=True)
+        result = ahead.reconstruct(lo, hi, debug=True, next=chunks[i + 1] if i + 1 < len(chunks) else None)
+        assert result["motion_3d"] == ["incomplete_turn"] * (hi - lo)
+        for key, data in expected.items():
+            if isinstance(data, np.ndarray):
+                np.testing.assert_array_equal(result[key], data, err_msg=key)
+    if direction < 0:
+        # A caller can skip a predicted range. Its staging buffer must
+        # be refilled even though the allocation itself is reusable.
+        ahead.reconstruct(*chunks[0], next=chunks[1])
+        after_skip = ahead.reconstruct(*chunks[2], next=chunks[0])
+        np.testing.assert_array_equal(after_skip, expected["slices"])

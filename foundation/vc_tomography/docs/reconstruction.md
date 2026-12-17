@@ -312,6 +312,12 @@ other backprojectors. Single helices and mosaics keep their own geometry.
 The high-level `Reconstruction` API identifies the pair from the acquisition.
 Callers constructing `ReconConfig` directly must set `motion_3d` for an HA/TA pair.
 
+For a single chunk, measured views stream through memory in angular blocks.
+For a range of chunks, CUDA keeps raw detector rows that the next chunk can reuse.
+On the motion path it advances that window in place when the next chunk fits.
+For a few consecutive slices, fitting them in one chunk can therefore use less
+host memory than processing them one at a time.
+
 Use `--set motion_3d=false` to reproduce the previous HA/TA geometry. In Python use
 `params={"motion_3d": False}`. The reconstructor's `info["motion_3d"]` reports eligibility.
 For eligible runs the manifest records `motion_3d` in slice order for a range, or on each

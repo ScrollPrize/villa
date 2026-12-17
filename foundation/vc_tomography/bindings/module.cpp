@@ -1531,8 +1531,8 @@ NB_MODULE(_core, m) {
             nb::dict d;
             d["files"] = p.files, d["bytes"] = p.bytes, d["peak_bytes"] = p.peak_bytes;
             return d;
-        }, "chunks"_a, "Remote frames: the chunks (h_lo, h_hi) that will be reconstructed, in order. Frame files the plan reads a good part of "
-           "are fetched whole when first needed and deleted after the last chunk that reads them; the rest is read by byte ranges.")
+        }, "chunks"_a, "Plan half-open (h_lo, h_hi) ranges in reconstruction order. CUDA sizes read-ahead buffers for these heights. "
+           "For remote data the plan chooses between byte ranges and whole files. Whole files are cached from first to last use.")
         .def(nb::init<std::vector<ScanData>, const nb::dict&>(), "scans"_a, "config"_a)
         .def("nearest_view_angles", &PySliceReconstructor::nearest_view_angles, "h_lo"_a, "h_hi"_a)
         .def_prop_ro("info", &PySliceReconstructor::info)

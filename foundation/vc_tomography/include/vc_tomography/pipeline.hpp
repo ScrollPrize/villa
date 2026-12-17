@@ -292,8 +292,9 @@ class SliceReconstructor {
     // (GHBP computes whole slices and crops; FBP computes only the ROI)
     // [next_lo, next_hi): the chunk that will follow; its raw windows are read in the background (CUDA)
     // progress: advanced by one per slice, with the step in hand ("read", "grid", "backproject") as its postfix
-    // Remote frames (vc_tomography/remote.hpp): the chunks [lo, hi) of view heights the caller is going to
-    // reconstruct, in the order it will. Unplanned, every remote read is by byte ranges and nothing is kept. With a
+    // The chunks [lo, hi) of view heights the caller will reconstruct, in order. CUDA uses the planned range
+    // to size the raw windows for read-ahead, including for local scans.
+    // Remote frames (vc_tomography/remote.hpp): unplanned, every remote read is by byte ranges and nothing is kept. With a
     // plan, a frame file is fetched whole into the stream directory when it is first needed, and deleted when the
     // last planned chunk that reads it is done, if reading it by ranges would cost more: the rows the plan reads of
     // it, counted once, plus a mebibyte for each request (a frame's rows in a chunk), come to its size or more. A

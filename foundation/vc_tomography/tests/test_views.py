@@ -165,6 +165,22 @@ def middle(r):
     return (lo + hi) // 2
 
 
+def test_streamed_view_windows_match_single_block(tmp_path, device):
+    # A swapped pair crosses a block boundary, a gap leaves a block
+    # empty, and the final block is short. Reuse each reader slot.
+    p = np.delete(np.arange(2 * NG), np.s_[51:68])
+    p[[16, 17]] = p[[17, 16]]
+    raw = np.random.default_rng(87).integers(24000, 47000, (len(p), NR, ND), dtype=np.uint16)
+    scan = raw_scan(tmp_path / "blocks.h5", raw, p * (360. / NG))
+    def run(block):
+        r = recon(scan, device, block_angles=block, margin=0)
+        return r.reconstruct(9, 11, debug=True)
+    whole, streamed = run(2 * NG), run(17)
+    for key, data in whole.items():
+        if isinstance(data, np.ndarray):
+            np.testing.assert_array_equal(streamed[key], data, err_msg=key)
+
+
 def test_merged_width_includes_staggered_upper_scan(tmp_path):
     raw = np.full((NG, NR, ND), 40000, np.uint16)
     scans = [raw_scan(tmp_path / f"{x}.h5", raw, np.arange(NG) * 360 / NG,
