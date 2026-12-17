@@ -1162,9 +1162,16 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
     auto* out = static_cast<std::uint8_t*>(output);
     if (!out_stride) out_stride = static_cast<std::size_t>(nrows) * cols_;
     out_stride *= sample_bytes_;
-    // group requests by file so each file is opened once
+    // group requests by file so each file is opened once. A window wholly above or below the frame is zeros, its file
+    // left alone: not inspected, nor fetched whole if it is to be held (keep_whole) for a later chunk.
     std::map<int, std::vector<std::size_t>> by_file;
-    for (std::size_t i = 0; i < n; ++i) by_file[file_index[i]].push_back(i);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (row0[i] >= rows_ || row0[i] + nrows <= 0) {
+            std::memset(out + i * out_stride, 0, static_cast<std::size_t>(nrows) * cols_ * sample_bytes_);
+            continue;
+        }
+        by_file[file_index[i]].push_back(i);
+    }
     {
         std::vector<int> all;
         for (const auto& fv : by_file) all.push_back(fv.first);

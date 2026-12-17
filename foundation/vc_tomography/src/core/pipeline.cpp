@@ -1074,13 +1074,10 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
             const auto [lo, hi] = chunks[j];
             if (lo < I.doable.first || hi > I.doable.second || hi <= lo) continue;
             const ChunkScan c = I.chunk_geometry(s, lo, hi, m);
-            const int win = hi - lo + 2 * m + 1 + 2 * z_pad;
-            for (int k = c.p0; k < c.p1; ++k) {
+            const auto use = [&](int k, int a, int b) {   // chunk j reads rows [a, b) of projection k
                 const int f = sd.file_index[static_cast<std::size_t>(k)];
-                if (!sd.reader->remote(f)) continue;
-                const int w0 = c.row0[static_cast<std::size_t>(k - c.p0)] - z_pad;
-                const int a = std::max(0, w0), b = std::min(rows, w0 + win);
-                if (b <= a) continue;
+                a = std::max(0, a), b = std::min(rows, b);
+                if (!sd.reader->remote(f) || b <= a) return;
                 std::pair<int, int>& have = seen[static_cast<std::size_t>(k)];
                 int fresh = b - a;
                 if (have.second > have.first && a <= have.second && b >= have.first) {
@@ -1092,6 +1089,20 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
                 if (first[f] < 0) first[f] = static_cast<int>(j);
                 last[f] = static_cast<int>(j);
                 if (fresh) cost[f] += fresh * row_bytes + request_cost;
+            };
+            const int win = hi - lo + 2 * m + 1 + 2 * z_pad;
+            for (int k = c.p0; k < c.p1; ++k) {
+                const int w0 = c.row0[static_cast<std::size_t>(k - c.p0)] - z_pad;
+                use(k, w0, w0 + win);
+            }
+            // the glare's sample frames, read whole (chunk_glare): up to a stride beyond the chunk's projections, in
+            // a file a later chunk may hold, which is then fetched for this one
+            if (I.cfg.sld.enabled() && c.p1 > c.p0) {
+                const int stride = I.cfg.sld.stride, end = static_cast<int>(sd.traj.n()) - 1;
+                for (int p = (c.p0 / stride) * stride;; p += stride) {
+                    use(std::min(p, end), 0, rows);
+                    if (std::min(p, end) >= c.p1 - 1) break;
+                }
             }
         }
         planned.push_back(s);

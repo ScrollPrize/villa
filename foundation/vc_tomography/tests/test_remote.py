@@ -146,8 +146,13 @@ def test_frames_by_byte_ranges_and_from_held_files(tmp_path, no_stream_directory
         vc_tomography.set_stream_directory(str(stream))
         r.keep_whole([1, 3])
         before = vc_tomography.remote_counts()
-        assert np.array_equal(r.read_rows(fi, fr, row0, 20, 4), want)
         held = lambda: sorted(str(p.relative_to(stream)).split("/", 1)[1] for p in stream.rglob("*.h5"))
+        # windows wholly above or below their frames are zeros, their files untouched (one held for later rows is
+        # not fetched for them)
+        n_before = len(server.requests)
+        assert not r.read_rows(fi[2:4], fr[2:4], np.array([-20, 96], np.int32), 20, 4).any()
+        assert len(server.requests) == n_before and held() == [] and vc_tomography.remote_counts()["files"] == before["files"]
+        assert np.array_equal(r.read_rows(fi, fr, row0, 20, 4), want)
         assert held() == ["scan/det3_0001.h5", "scan/det3_0003.h5"]
         counts = vc_tomography.remote_counts()
         assert counts["files"] - before["files"] == 2 and counts["held_bytes"] == 2 * size
