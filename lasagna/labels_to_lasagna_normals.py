@@ -209,6 +209,7 @@ def _replace_when_complete(output: Path, write) -> None:
     the next run (whether it succeeds or fails) first moves it back to `output`.
     """
     _restore_interrupted_output(output)
+    output.parent.mkdir(parents=True, exist_ok=True)   # a first conversion may name a new directory
     tag = uuid.uuid4().hex
     d = {"tool": _JOURNAL_TOOL, "state": "writing",
          "partial": f"{output.name}.partial-{tag}", "previous": f"{output.name}.previous-{tag}"}

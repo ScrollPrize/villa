@@ -449,19 +449,35 @@ class OptInExportTest(unittest.TestCase):
 		import json
 		return out, json.loads((out / ".zattrs").read_text())["preprocess_params"]
 
+	@staticmethod
+	def _read(out):
+		"""The converter's array, read back through vc_reader as the fitter reads it."""
+		from vc_reader.reader import open_zarr
+		r = open_zarr(str(out))
+		return np.stack([np.asarray(r[c, :, :, :]) for c in range(int(r.shape[0]))])
+
+	def test_new_output_directory_is_created(self) -> None:
+		import pathlib, tempfile
+		from labels_to_lasagna_normals import _replace_when_complete
+		with tempfile.TemporaryDirectory() as root:
+			out = pathlib.Path(root) / "new" / "subdir" / "normals.zarr"
+			_replace_when_complete(out, lambda p: (p.mkdir(), (p / "layout").write_text("v1")))
+			self.assertEqual((out / "layout").read_text(), "v1")
+			self.assertEqual(sorted(x.name for x in out.parent.iterdir()), ["normals.zarr"])
+
 	def test_default_layout_is_unchanged(self) -> None:
 		import tempfile
 		with tempfile.TemporaryDirectory() as root:
 			out, pp = self._convert(root, export=False)
 			self.assertEqual(pp["channels"], ["cos", "grad_mag", "nx", "ny", "pred_dt"])
-			self.assertEqual(np.load(out / "data.npy").shape[0], 5)
+			self.assertEqual(self._read(out).shape[0], 5)
 
 	def test_flag_appends_normal_valid_last(self) -> None:
 		import tempfile
 		with tempfile.TemporaryDirectory() as root:
 			out, pp = self._convert(root, export=True)
 			self.assertEqual(pp["channels"], ["cos", "grad_mag", "nx", "ny", "pred_dt", "normal_valid"])
-			a = np.load(out / "data.npy")
+			a = self._read(out)
 			self.assertEqual(a[4].tolist(), np.full((2, 4, 4), 3).tolist())     # pred_dt keeps slot 4
 			self.assertEqual(sorted(np.unique(a[5]).tolist()), [0, 255])
 
@@ -498,9 +514,8 @@ class ManifestExampleTest(unittest.TestCase):
 		import json, pathlib, re, shutil, tempfile
 		from lasagna_volume import LasagnaVolume
 		doc = (pathlib.Path(ROOT) / "docs" / "labels_to_fit_pipeline.md").read_text()
-		block = re.search(r"```json\n(\{.*?\})\n```", doc, re.S)
-		self.assertIsNotNone(block)
-		manifest = json.loads(block.group(1))
+		blocks = [json.loads(b) for b in re.findall(r"```json\n(\{.*?\})\n```", doc, re.S)]
+		manifest = next(b for b in blocks if "groups" in b)
 		with tempfile.TemporaryDirectory() as root:
 			out, pp = OptInExportTest._convert(None, root, export=True)
 			path = pathlib.Path(root) / "normals.lasagna.json"
@@ -516,6 +531,35 @@ class ManifestExampleTest(unittest.TestCase):
 			reader = open_zarr(src.zarr_path)
 			fit_data._validate_group_zarr_shape(vol=vol, group_name=name, group=group, zarr_path=src.zarr_path,
 												shape=tuple(reader.shape), attrs=lambda: reader.attrs)
+
+	def test_documented_fit_command_parses_and_runs_the_normal_loss(self) -> None:
+		"""The guide's stage config loads, its stage weights the normal loss, and its fit.py command
+		parses with the config file it names (cannot run a fit here: no volume)."""
+		import json, pathlib, re, shlex, tempfile
+		import cli_json, fit, optimizer
+		doc = (pathlib.Path(ROOT) / "docs" / "labels_to_fit_pipeline.md").read_text()
+		stage_cfg = next(json.loads(b) for b in re.findall(r"```json\n(\{.*?\})\n```", doc, re.S) if "stages" in b)
+		stages = optimizer.load_stages_cfg(dict(stage_cfg))
+		self.assertTrue(stages)
+		cmd = next(c for c in re.findall(r"```bash\n(.*?)\n```", doc, re.S)
+				   if "normal_fit.json" in c and "--normal-mask-zero 1" in c)
+		argv = shlex.split(cmd.replace("\\\n", " "))
+		self.assertEqual(argv[:2], ["python", "lasagna/fit.py"])
+		with tempfile.TemporaryDirectory() as root:
+			cfg_path = pathlib.Path(root) / "normal_fit.json"
+			cfg_path.write_text(json.dumps(stage_cfg))
+			argv = [str(cfg_path) if a == "normal_fit.json" else a for a in argv[2:]]
+			self.assertFalse(any(a.endswith(".json") and not pathlib.Path(a).exists()
+								 for a in argv if a != "normals.lasagna.json"))
+			parser = fit._build_parser()
+			cfg_paths, rest = cli_json.split_cfg_argv(argv, parser)
+			cfg = cli_json.merge_cfgs([str(p) for p in cfg_paths])
+			cli_json.apply_defaults_from_cfg_args(parser, cfg)
+			args = parser.parse_args(rest)
+		self.assertEqual(args.model_init, "model")
+		self.assertEqual(args.normal_mask_zero, 1)
+		self.assertEqual(args.input, "normals.lasagna.json")
+		self.assertEqual(args.model_input, "model.pt")
 
 
 if __name__ == "__main__":

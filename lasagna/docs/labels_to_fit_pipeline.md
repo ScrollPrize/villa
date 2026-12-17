@@ -106,14 +106,29 @@ python lasagna/labels_to_lasagna_normals.py \
 - `grad_mag_encode_scale` is the converter's `--density`, so `grad_mag` reads as 1 inside the prediction.
 - `channels` is the array's `preprocess_params.channels`; with `--no-pred-dt`, drop `"pred_dt"`.
 
-Then pass the manifest and turn masking on:
+Then refit a model already placed on this region (for example the `--model-output` checkpoint of an
+earlier `fit.py` run) against the labels, with masking on. `normal_fit.json` is a single stage
+driven by the normal loss:
+
+```json
+{
+  "args": {"model-init": "model"},
+  "base": {"normal": 1.0, "step": 10.0, "smooth": 10.0},
+  "stages": [
+    {"name": "normal", "steps": 500, "lr": 0.01, "params": ["mesh_ms"]}
+  ]
+}
+```
 
 ```bash
-python lasagna/fit.py lasagna/vc3d_configs/vc3d_labels_3d_straight.json \
+python lasagna/fit.py normal_fit.json \
     --input normals.lasagna.json --normal-mask-zero 1 \
-    --seed <cx> <cy> <cz> --model-w <width> --model-h <height> --depth <n> \
-    --out-dir work/fit_output --model-output work/fit_output/model.pt
+    --model-input model.pt --model-output work/fit_output/model_masked.pt \
+    --out-dir work/fit_output --device cpu
 ```
+
+Use `--device cuda` on a GPU. With `--normal-mask-zero 0` the same command fits without reading
+`normal_valid`.
 
 The other examples on this page that pass `--input normals.zarr` need the same manifest.
 
