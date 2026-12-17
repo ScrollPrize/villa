@@ -33,7 +33,7 @@
 // Output: flattened/ (tifxyz), seam_<a>_<b>.png (per sample of the shared part: grey, the distance between the two
 // surfaces where one alone is read, voxels, 0 black to 32 and more white; the band, where both are read, yellow where
 // they are the same to red where 32 voxels and more apart; cyan the seam line (the second surface's share passes a
-// half); magenta cut; blue the first surface alone, green the second alone, dark grey neither), report.json (per seam the shift, the shared columns, the distances between the two
+// half); magenta cut; blue the first surface alone, green the second alone, dark grey neither), seam_<a>_<b>_<rows>x<columns>.f32 (the picture's values), report.json (per seam the shift, the shared columns, the distances between the two
 // over the shared part and where the stitched surface goes over, the width of the going over; per section its flat
 // metric; the flattening's stages; the flat surface's edge lengths).
 #include "WindingSurfaceIo.hpp"
@@ -160,6 +160,16 @@ int run(const Json& cfg)
             for (std::size_t x = 0; x < 3; ++x) picture[3 * n + x] = colour[x];
         }
         vcr::sources::writeImage(out / ("seam_" + std::to_string(sections[k].number) + "_" + std::to_string(sections[k + 1].number) + ".png"), {picture.data(), "|u1", int(seam.rows), int(seam.columns), 3}, 90);
+        // The picture's values: seam_<a>_<b>_<rows>x<columns>.f32, three planes of float32 row by row: the distance
+        // (voxels; -1 the first surface alone, -2 the second alone, other negatives neither), the second surface's
+        // share, 1 where cut.
+        {
+            std::vector<float> raw(seam.apartAt.begin(), seam.apartAt.end());
+            raw.insert(raw.end(), seam.shareAt.begin(), seam.shareAt.end());
+            for (const auto cut : seam.cutAt) raw.push_back(cut ? 1.f : 0.f);
+            std::ofstream(out / ("seam_" + std::to_string(sections[k].number) + "_" + std::to_string(sections[k + 1].number) + "_" + std::to_string(seam.rows) + "x" + std::to_string(seam.columns) + ".f32"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size() * sizeof(float)));
+        }
     }
     for (std::size_t k = 0; k + 1 < sections.size(); ++k)
         if (sections[k + 1].columns[0] > sections[k].columns[1] || sections[k + 1].columns[1] <= sections[k].columns[1]) throw std::runtime_error("sections " + std::to_string(sections[k].number) + " and " + std::to_string(sections[k + 1].number) + " do not follow each other");
