@@ -25,13 +25,21 @@ bound its queues and staged uploads; a full queue answers 503 with
 `Retry-After`, which clients retry. `--max-command-mib` (default 16) bounds
 one transaction or command body; a larger one answers 413 with the limit in
 bytes. A link refresh over many objects, which sends every object's expected
-version in one request, may need more. A `link_objects` request
+version in one request, may need more. `--max-connections` (default 64) caps
+the open connections of all clients together: a connection beyond it is
+closed unanswered, and a client's default retries back off for 7.75 s in
+total (plus the attempts' own durations) before giving up.
+`--idle-timeout` (default 30 s) closes a connection that waits longer for a
+request header, its first or its next one, so idle kept-alive connections
+give their place back. `--request-deadline` (default 300 s) bounds reading a
+request body, each upload chunk, and writing a reply; no server deadline
+applies while a request is being worked on. A `link_objects` request
 ([graph edges](graph-edges.md#linking-as-a-checked-request-link_objects))
 runs its detectors on a read worker and queues only their commit to the
-writer; it answers when the detection is done, so `--request-deadline`
-(default 300 s) and the client's link timeout (`HostedStoreOptions::linkTimeoutS`,
-Python `link_timeout_s`, default 300 s) must both exceed the longest link,
-and `--strip-cache DIR` keeps the fiber strips between such requests. A
+writer; it answers when the detection is done, so the client's link timeout
+(`HostedStoreOptions::linkTimeoutS`, Python `link_timeout_s`, default 300 s)
+must exceed the longest link, and `--strip-cache DIR` keeps the fiber
+strips between such requests. A
 retry of a link request in flight (same UUID) waits for the running
 detection instead of starting another. `GET /v1/service` reports connection,
 queue, staging, link-request, and WAL-checkpoint state. In VC3D: Stores → Attach Hosted
@@ -95,10 +103,10 @@ same `TransactionConflict`. Transport failures, 429, and 5xx are retried with
 the **same request UUID**, so a lost reply is answered by the saved receipt;
 when retries run out the outcome is unknown — recover it with `receipt()` or
 by resubmitting the identical request, never under a new UUID. A
-`link_objects` request is sent with `linkTimeoutS` (default 300 s, the
-server's default `--request-deadline`) in place of `stallTimeoutS`, since
-its reply waits for the detection; a retry of one joins the detection the
-server is already running. If a request's
+`link_objects` request is sent with `linkTimeoutS` (default 300 s) in place
+of `stallTimeoutS`, since its reply waits for the detection; giving up does
+not cancel the detection, and a retry of one joins the detection the server
+is already running. If a request's
 payloads have expired from server staging and no receipt answers it, the
 server names the missing hashes; upload them and resubmit identically.
 

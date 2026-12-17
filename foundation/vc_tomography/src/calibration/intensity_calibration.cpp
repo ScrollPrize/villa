@@ -168,7 +168,7 @@ std::array<double, 2> solve_2x2(double a11, double a12, double a21, double a22, 
 
 // ---------------------------------------------------------------- darks and flats
 
-DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress) {
+DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress, std::size_t last_flats) {
     DarksFlats out;
     out.rows = scan.rows;
     out.cols = scan.cols;
@@ -180,10 +180,28 @@ DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::si
     for (std::size_t k = 0; k < scan.flats.size(); ++k) {
         const FrameList& r = scan.flats[k];
         RawReader reader(r.files, r.dataset, scan.rows, scan.cols);
-        const auto f = mean_frames(reader, r.file_index.data(), r.frame_index.data(), r.size(), out.dark.data(), scan.flats_control_A[k].data(), kNominalCurrentA, progress);
+        const std::size_t first = last_flats && last_flats < r.size() ? r.size() - last_flats : 0;
+        const auto f = mean_frames(reader, r.file_index.data() + first, r.frame_index.data() + first, r.size() - first, out.dark.data(),
+                                   scan.flats_control_A[k].data() + first, kNominalCurrentA, progress);
         out.flats.insert(out.flats.end(), f.begin(), f.end());
     }
     return out;
+}
+
+bool replace_occluded_flats(DarksFlats& d, const std::string& label, const std::string& scan_name, const Log& log) {
+    const std::size_t n = d.series(), pixels = static_cast<std::size_t>(d.rows) * d.cols;
+    if (n < 2) return false;
+    std::vector<const float*> ptrs(n);
+    for (std::size_t i = 0; i < n; ++i) ptrs[i] = d.flats.data() + i * pixels;
+    const FlatCheck chk = check_occluded_flats(ptrs, d.dark.data(), pixels);
+    for (const OccludedFlat& bad : chk.occluded) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "[%s] flat series %zu of %s is occluded (ratio to series %zu: p5=%.3f, p95=%.3f); replaced by series %zu",
+                      label.c_str(), bad.index, scan_name.c_str(), chk.reference, bad.p5, bad.p95, chk.reference);
+        say(log, msg);
+        std::copy_n(ptrs[chk.reference], pixels, d.flats.data() + bad.index * pixels);
+    }
+    return !chk.occluded.empty();
 }
 
 DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, const Log& log, const std::function<void(std::size_t)>& progress) {
@@ -370,6 +388,7 @@ std::string acquisition_fingerprint(const std::vector<const Scan*>& scans) {
                               .set("est_cor", num(sc->estimated_cor_from_motor_pix));
         h.update(meta.text());
         for (const auto* v : {&sc->unwrapped_angles_deg, &sc->z_translation_m, &sc->control_A, &sc->flats_unwrapped_angles_deg}) hash_values(h, *v);
+        for (const auto& currents : sc->flats_control_A) hash_values(h, currents);
         h.update(file_state(sc->master));
         for (const std::string& f : sc->referenced_files()) h.update(file_state(f));
     }
@@ -481,9 +500,9 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             const std::string group = projection_store_tile_group(projection_store, scans[k]->sample_name.empty() ? scans[k]->name : scans[k]->sample_name);
             say(log, "[" + tag(k) + "] darks and flats of " + scans[k]->name + " from " + group + " at 1/" + std::to_string(f));
             cal.reduced[k] = store_darks_flats(*scans[k], group, reduce);
-            if (cal.reduced[k].rows != main.rows / f || cal.reduced[k].cols != main.cols / f) throw Error(group + ": the store's darks and flats are not of the level's size");
+            if (cal.reduced[k].rows != grid.size(main.rows) || cal.reduced[k].cols != grid.size(main.cols)) throw Error(group + ": the store's darks and flats are not of the level's size");
         }
-        cal.rows = main.rows / f, cal.cols = main.cols / f;
+        cal.rows = grid.size(main.rows), cal.cols = grid.size(main.cols);
     } else if (binned) {
         // each scan's darks and flats reduced as stored (kept in cache_dir by scan), then binned as the frames are
         cal.fingerprint = acquisition_fingerprint(scans);
@@ -545,22 +564,8 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
     // Replace any flat series occluded by the sample or its case (e.g. a post-scan flat that did not clear the beam)
     // with the unoccluded open-beam reference series, and recompute the weight map if any cached flat was repaired.
     bool repaired_flats = false;
-    for (std::size_t k = 0; k < S; ++k) {
-        DarksFlats& d = cal.reduced[k];
-        const std::size_t n = d.series();
-        if (n < 2) continue;
-        std::vector<const float*> ptrs(n);
-        for (std::size_t i = 0; i < n; ++i) ptrs[i] = d.flats.data() + i * R * C;
-        const FlatCheck chk = check_occluded_flats(ptrs, d.dark.data(), R * C);
-        for (const OccludedFlat& bad : chk.occluded) {
-            char msg[256];
-            std::snprintf(msg, sizeof(msg), "[%s] flat series %zu of %s is occluded (ratio to series %zu: p5=%.3f, p95=%.3f); replaced by series %zu",
-                          tag(k).c_str(), bad.index, scans[k]->name.c_str(), chk.reference, bad.p5, bad.p95, chk.reference);
-            say(log, msg);
-            std::copy_n(d.flats.data() + chk.reference * R * C, R * C, d.flats.data() + bad.index * R * C);
-            repaired_flats = true;
-        }
-    }
+    for (std::size_t k = 0; k < S; ++k)
+        if (replace_occluded_flats(cal.reduced[k], tag(k), scans[k]->name, log)) repaired_flats = true;
     if (repaired_flats) cal.weight_map.clear();
     // the rows the beam lights, in every scan: of each scan's flats (their mean) less its dark
     cal.lit = {0, cal.rows};
@@ -626,7 +631,14 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             if (side != 0 && (columns(k) < 0) != (side < 0)) throw Error("scans on both sides of the main scan are not supported");
             side = columns(k);
         }
-        if (side == 0) {  // a scan alone, or scans above each other alone: no apodisation across the beam
+        if (side == 0 && S == 1) {
+            // a scan alone (a lone helix, a mosaic's tile): the main scan's apodisation, as with a companion on the side
+            // away from its rotation axis: the slope across the lines it records twice, beyond the axis, and a border
+            // taper at its far edge (where a tile reconstructed alone has them)
+            const double offset = cal.cor_main_detector - (cal.cols - 1) / 2.0;   // (the calibrated axis, of the frames read)
+            const ApodisationWidths aw = apodisation_widths(cal.cols, offset, offset >= 0 ? -1.0 : 1.0, 1000.0 / f, borders);
+            cal.apodisation[0] = {aw.main_left, aw.main_right};
+        } else if (side == 0) {  // scans above each other alone: no apodisation across the beam
             for (std::size_t k = 0; k < S; ++k) cal.apodisation[k] = {0.0, 0.0};
         } else {
             const ApodisationWidths aw = apodisation_widths(cal.cols, main.estimated_cor_from_motor_pix / f, side, 1000.0 / f, borders);
@@ -661,7 +673,9 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             io::write_text_atomic(json_path, cal.json());
         }
     }
-    if (S == 2)
+    if (S == 1)
+        say(log, "one scan: rotation axis " + fmt("%.3f", cal.rot_center) + " of " + std::to_string(cal.merged_width) + " columns");
+    else if (S == 2)
         say(log, "merged frame: rotation axis " + fmt("%.3f", cal.cor_main_detector) + " in the main scan's columns, companion at (" + python_repr(cal.vector[0]) + ", " +
                      python_repr(cal.vector[1]) + ") (rows, columns): axis " + fmt("%.3f", cal.rot_center) + " of " + std::to_string(cal.merged_width) + " merged columns");
     else {

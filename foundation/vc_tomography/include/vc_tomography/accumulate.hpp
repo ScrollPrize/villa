@@ -168,6 +168,7 @@ struct AccumScanView {
     float split_flat_frames = 0;
     std::uint32_t split_key = 0;
     int split_proj0 = 0;
+    bool weight_vertical_padding = true;  // reference-mode weights for repeated detector-edge rows
 };
 
 // Kernel of the fractional column offset of a scan: `interp` linear (the reference splat; x_taps = 0), cubic (Keys,
@@ -256,6 +257,8 @@ void divide(float* R, const float* RW, std::size_t n);
 void add_into(float* R, const float* A, std::size_t n);
 // nabuxx mend_null_weights (row-wise nearest valid replacement) on the usable merged columns [x0, x1)
 void mend_null_weights(float* R, const float* RW, int L, int H, int NX, float threshold, int x0, int x1);
+// Extend filter values from the nearest supported row. With fill_columns, also fill gaps across each row.
+void extend_filter_context(float* R, const float* RW, int L, int H, int NX, float empty, bool fill_columns);
 // Remove unreliable measured support; optionally fill only unsupported values for filter context.
 // Filling never changes RW, so these values cannot become equations in an iterative solver.
 void prepare_measured(float* R, float* RW, int L, int H, int NX, float threshold, bool fill, float empty);
@@ -271,6 +274,7 @@ void divide(float* R, const float* RW, std::size_t n, void* stream = nullptr);
 void add_into(float* R, const float* A, std::size_t n, void* stream = nullptr);
 void mend_null_weights(float* R, const float* RW, int L, int H, int NX, float threshold, int x0, int x1,
                        void* stream = nullptr);
+void extend_filter_context(float* R, const float* RW, int L, int H, int NX, float empty, bool fill_columns, void* stream = nullptr);
 void prepare_measured(float* R, float* RW, int L, int H, int NX, float threshold, bool fill, float empty,
                       void* stream = nullptr);
 }  // namespace cuda

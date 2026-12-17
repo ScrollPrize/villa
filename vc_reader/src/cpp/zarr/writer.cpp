@@ -567,19 +567,45 @@ fs::path Writer::chunkPath(const Index& chunk) const
 
 bool Writer::chunkExists(const Index& chunk) const
 {
-    const auto key = impl_->chunkKey(chunk);
-    if (impl_->shards) {
-        TemporaryFile local;
-        if (impl_->store->remote()) {
-            const auto stored = impl_->store->read(key);
-            if (!stored) return false;
-            atomicWrite(local.path, *stored);
+    return chunksExist(chunk, chunk);
+}
+
+bool Writer::chunksExist(const Index& first, const Index& last) const
+{
+    impl_->chunkKey(last);  // validate rank and bounds before inspecting any files
+    if (first.size() != last.size())
+        throw std::invalid_argument("chunk box rank mismatch");
+    for (std::size_t i = 0; i < first.size(); ++i)
+        if (first[i] > last[i]) throw std::invalid_argument("empty chunk box");
+
+    std::string previous;
+    std::optional<TemporaryFile> local;
+    std::optional<LocalShard> shard;
+    Index chunk = first;
+    do {
+        const auto key = impl_->chunkKey(chunk);
+        if (!impl_->shards) {
+            if (!impl_->store->exists(key)) return false;
+            continue;
         }
-        LocalShard shard(impl_->store->remote() ? local.path : impl_->path / key, *impl_->shards);
-        return !shard.index.empty() &&
-               impl_->shards->entry(shard.index, impl_->shards->locate(chunk).second, shard.total).has_value();
-    }
-    return impl_->store->exists(key);
+        if (!shard || previous != key) {
+            fs::path file = impl_->path / key;
+            if (impl_->store->remote()) {
+                const auto stored = impl_->store->read(key);
+                if (!stored) return false;
+                shard.reset();
+                if (!local) local.emplace();
+                atomicWrite(local->path, *stored);
+                file = local->path;
+            }
+            shard.emplace(file, *impl_->shards);
+            if (shard->index.empty()) return false;
+            previous = key;
+        }
+        const auto position = impl_->shards->locate(chunk).second;
+        if (!impl_->shards->entry(shard->index, position, shard->total)) return false;
+    } while (nextIndex(chunk, first, last));
+    return true;
 }
 
 std::vector<Index> Writer::storedChunks(bool strict) const

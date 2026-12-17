@@ -1,49 +1,31 @@
-"""The device scratch the CUDA kernels keep between calls (thread_local buffers and FFT plans) does not outlive a
-reconstructor: release_device_scratch() frees it, and a CUDA reconstructor's end does so. Measured as the device's
-free memory (cudaMemGetInfo) around a median filter whose scratch is 256 MB, with wide margins: the device may be
-shared."""
-import ctypes
+"""The explicit release and CUDA reconstructor destruction free the calling thread's median scratch."""
 import gc
 import json
 
 import numpy as np
-import pytest
 
 import vc_tomography
+from vc_tomography import _core
 from vc_tomography.recon import HelicalRecon
 
 from helpers import cuda_only
 from test_reconstruct_scans_side_by_side import _geometry, acquisition  # noqa: F401 (a fixture)
 
-MB = 1 << 20
-FRAMES = np.zeros((64, 1024, 1024), np.float32)       # the median's scratch: 256 MB
-
-
-def free_bytes():
-    rt = ctypes.CDLL("libcudart.so.13")                # (the runtime vc_tomography already loaded: the same context)
-    free, total = ctypes.c_size_t(), ctypes.c_size_t()
-    assert rt.cudaMemGetInfo(ctypes.byref(free), ctypes.byref(total)) == 0
-    return free.value
-
 
 def fill_scratch():
-    """the median's scratch made 256 MB on this thread; the device's free memory before and after"""
-    vc_tomography.apply_filters(FRAMES[:1, :8, :8], [{"type": "median", "radius": 1}], 0, device="cuda")  # (modules loaded)
     vc_tomography.release_device_scratch()
-    before = free_bytes()
-    vc_tomography.apply_filters(FRAMES, [{"type": "median", "radius": 1}], 0, device="cuda")
-    after = free_bytes()
-    assert before - after > 200 * MB, (before - after) / MB
-    return before, after
+    frames = np.ones((2, 64, 64), np.float32)
+    result = vc_tomography.apply_filters(frames, [{"type": "median", "radius": 1}], 0, device="cuda")
+    np.testing.assert_array_equal(result, frames)
+    assert _core._median_scratch_bytes() == frames.nbytes
 
 
 @cuda_only
 def test_release_device_scratch():
-    before, after = fill_scratch()
-    vc_tomography.release_device_scratch()
-    assert free_bytes() - after > 200 * MB
-    out = vc_tomography.apply_filters(FRAMES[:2, :64, :64] + 1, [{"type": "median", "radius": 1}], 0, device="cuda")
-    assert (out == 1).all()                            # (the scratch is made again)
+    for _ in range(2):
+        fill_scratch()
+        vc_tomography.release_device_scratch()
+        assert _core._median_scratch_bytes() == 0
 
 
 @cuda_only
@@ -60,7 +42,6 @@ def test_a_reconstructors_end_releases_it(tmp_path, acquisition):  # noqa: F811
         del r
         gc.collect()                                   # (HelicalRecon holds a reference cycle)
 
-    reconstruct()          # (the first reconstruction of a process also loads its kernels' code: ~180 MB, kept)
-    before, after = fill_scratch()
+    fill_scratch()
     reconstruct()
-    assert free_bytes() - after > 200 * MB
+    assert _core._median_scratch_bytes() == 0

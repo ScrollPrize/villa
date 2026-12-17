@@ -9,8 +9,8 @@ be known:
 - **Intensity**: the dark and flat images that convert raw counts to transmission, and the weights that blend
   overlapping scans.
 
-Both are measured from the scans' own frames. Nothing has to be entered by hand, except the camera's row time
-when the data do not contain it (see [Row time](#row-time)).
+Both are measured from the scans' own frames. A helix can supply the camera's [row time](#row-time)
+from overlapping views even when the scan contains no ring refill.
 
 `vc_tomography_reconstruct` runs both steps on first use and caches the results. Run them yourself with
 `vc_tomography_calibration` to inspect the results, to reuse one geometry for several reconstructions, or when the
@@ -36,7 +36,9 @@ its field of view comes first; the other scans follow in the order they lie acro
 
 All parameters are solved together in one least-squares problem (Ceres, with a robust Huber loss):
 
-- **Detector map**: a third-order polynomial displacement of every pixel (lens distortion). `--order 0` disables it.
+- **Detector map**: a polynomial displacement of detector pixels. A single helix defaults to the
+  [observable detector map](#observable-detector-map). Helical pairs and mosaics default to a cubic map.
+  `--order 0` disables distortion correction.
 - **Per scan**: the rotation axis column, its slope along the vertical travel, the axial scale (the actual helical
   pitch relative to the recorded one), and the scan's position and height relative to the first scan (the anchor).
 - **Per scan, after the main solve**: the small tilt of the sample between scans (tens to hundreds of
@@ -52,7 +54,8 @@ All parameters are solved together in one least-squares problem (Ceres, with a r
 1. **Layout.** From the acquisition record and a few frames: frames per turn, which stretches of frames are on
    disk, the direction of the rows relative to the vertical stage, a coarse axis column per scan, and the rows
    that hold the sample mount (which are excluded).
-2. **Row time.** Fitted to the intensity dips of a storage-ring refill, if one happened during a stretch on disk.
+2. **Row time.** Fit the intensity dips of a storage-ring refill when available. Otherwise measure
+   timing from the comparisons in the next step before solving the geometry.
 3. **Comparisons.** Blocks of frames that record the same lines through the sample on different parts of the
    detector are registered against each other to a fraction of a pixel. These are: opposite views (half a turn
    apart) within the rest turns and the helix, the helix against itself one turn later, rest turns against the
@@ -69,7 +72,7 @@ Registration runs on CUDA when a GPU is present (`--device cpu|cuda|auto`).
 - At least one scan with the rotation axis inside its field of view.
 - Either a helix whose travel per turn is less than the detector height, or circular scans at several heights
   (a grid). Rest turns before and after the helix are used if they are on disk but are not required.
-- For the row time: a ring refill during a stretch on disk, a grid read from the middle row outward
+- For the row time: a usable ring refill, overlapping views within a helix, a grid read from the middle row outward
   (`--rows-from-middle`), or the value given with `--row-time-us`.
 
 A BLISS record can end one exposure short of its frames: every frame has its trigger, and the angle and height
@@ -98,6 +101,18 @@ The scans may be given as remote locations (a public S3 bucket; see
 request the rows they compare by byte ranges and write no frame to disk.
 
 ### Commands by scan type
+
+#### Single helix
+
+```bash
+vc_tomography_calibration geometry HA.h5 --out geometry.json
+```
+
+The [row time](#row-time) is measured automatically. The default fit uses the helix and any stationary
+end turns recorded in the same scan. It needs no other master. The log and `solution.map_rank` give
+the number of distortion modes fitted.
+An explicit `--order 3` selects the previous cubic fit. `--radial-map` and `--share-detector-with`
+keep their usual meanings.
 
 #### BM18 helical pair
 
@@ -142,7 +157,7 @@ vc_tomography_calibration geometry r1c1.nxs r1c2.nxs r1c3.nxs r2c1.nxs r2c2.nxs 
 #### BM18 mosaic tiles
 
 ```bash
-vc_tomography_calibration geometry T0-01.h5 T1-01.h5 T1-02.h5 ... --out geometry.json --row-time-us -3.5
+vc_tomography_calibration geometry T0-01.h5 T1-01.h5 T1-02.h5 --out geometry.json
 ```
 
 The first file is the reference tile: its rotation axis is the origin of the tiles' places. For a mosaic the step
@@ -167,8 +182,11 @@ The file then holds every tile's place (`parameters.scans[k].d`), height and `co
 tile, and a `tiles` entry with the number of neighbouring pairs, the orientation taken and its scores. Both ways of
 reconstructing a mosaic read this file (see [Reconstructing a scan](reconstruction.md#notes-by-scan-type)).
 
-- **Detector map.** Only its four terms of a radial displacement are solved: a mosaic's comparisons do not tell a
-  general map from the roll. `--order 0` leaves the map out. `--radial-map` has no effect on a mosaic.
+- **Detector map.** Both joint solves fit one full cubic detector map across the tiles by default.
+  As with HA/TA pairs, the solver holds poorly constrained terms at their starting values when their
+  absolute correlation with another unknown exceeds 0.95. The middle solve holds the entire map fixed.
+  Use `--radial-map` to fit only the four independent radial terms or `--order 0` to disable the map.
+  Reconstruction uses the map in the supplied geometry file. Recalibrate to change an existing map.
 - **Row time.** No refill is needed if the value is given. −3.5 µs per stored row is the value measured for the
   PHercParis4 mosaic's camera configuration.
 - **Pitch.** The tilt of the rotation axis towards the beam is measured from the tiles at equal angle and stored in
@@ -176,22 +194,105 @@ reconstructing a mosaic read this file (see [Reconstructing a scan](reconstructi
   sample origin. Rays still have a depth-dependent height within the specimen.
 - **Not solved.** The tiles' rotations against each other, and the beam's divergence.
 
-On the 19 tiles of PHercParis4 at a quarter from a projection store (`--reduce 2 --projections projections.zarr`,
+With `--radial-map` on the 19 tiles of PHercParis4 at a quarter from a projection store (`--reduce 2 --projections projections.zarr`,
 RTX 5090) the step takes 4 minutes 42 seconds: 19 098 patches of the tiles' own views, 96 437 patches between 42
 pairs of neighbours, 82 unknowns. The tiles lie up to 42 stored pixels from the motors' places.
 
 From Python the parts are `geometry.places_from_motors`, `geometry.neighbours`, `geometry.plan_tiles`,
-`geometry.measure_tiles` and `geometry.solve_tiles`.
+`geometry.measure_tiles` and `geometry.solve_tiles`. Call `geometry.solve_tiles` without a map argument for
+the cubic fit. Passing `radial_map=True` fits the four radial terms. Passing `radial_map=False` to this
+low-level function keeps the supplied map fixed.
+
+#### A reference scan against a mosaic
+
+A scan of the whole sample on another detector at a coarser pixel can complete a mosaic's unrecorded rays (see
+[Reconstructing a scan](reconstruction.md#notes-by-scan-type)). Its own geometry calibration is made from it alone
+(`vc_tomography_calibration geometry <reference.h5> --out reference.json`). Where it stands against the mosaic is
+not in either file, and the records do not hold it: the motors give its place to tens of the mosaic's pixels, the
+pixel sizes are nominal, and nothing says which height one detector's rows see against the other's. It is
+measured:
+
+```
+vc_tomography_calibration reference mosaic.json reference.json --projections DIR --z 3110 6220 9330 \
+    --set "filters=paganin(delta_beta=1000)" --out mosaic_with_reference.json
+```
+
+- **What is measured.** The reference's place on the mosaic's canvas (`ax`, `ay`: where its rotation axis passes,
+  in the mosaic's pixels), its pixel over the mosaic's (`pixel_ratio`) and its heights against the mosaic's
+  (`height_um`), at each of the mosaic's slices given with `--z`.
+- **Heights.** A scan's slices count the rows its sample travels, and its calibration's `axial_scale` says how
+  many of those a row of the record is. A slice is therefore pixel / (1 + `axial_scale`) of the stage's travel, and
+  z = (slice + row origin) × that is a height of the stage the two scans share up to where their detectors stand:
+  z of the reference = z of the mosaic + `height_um`. The mosaic's `axial_scale` is its anchor's.
+- **How.** The tiles' rows of the slice and the reference's rows are brought onto the canvas' rays as the
+  reconstruction does. Over the rays a tile and the reference both recorded, the reconstruction relates the two
+  scans' values by a gain and a curve for the pair and a level per tile; what that leaves (the relation's
+  residual) is least where the reference stands right.
+  - *Height.* The reference's whole slices either side of where the records put it (`--rows`, default 24 of its
+    rows) are compared one by one, and the height is the minimum of a parabola through the squared residual at the
+    lowest and its two neighbours. The search moves on if the lowest is at an end.
+  - *Place and pixel ratio.* Gauss-Newton steps at that height: a ray's residual changes with the place by the
+    slope of the reference's rows along the columns. A step is kept when the residual falls and halved when not,
+    until it moves less than 0.01 px. `--no-ratio` leaves the pixel ratio as the records have it.
+  - The two are repeated until the height stays within 0.05 of the reference's rows.
+- **Where it starts.** From `--place AX AY` and `--height UM` if given, else from a `reference` entry the mosaic's
+  file already has, else from the records. The place may move `--slack` pixels (default 200) from there.
+- **The output file.** The mosaic's calibration, unchanged, with a `reference` entry: the scan it is of, the mean
+  over the slices of `ax`, `ay`, `pixel_ratio` and `height_um`, and under `slices` each slice's values, residual
+  before and after, relation and whether it settled. Nothing is written if a slice did not settle. A mosaic
+  opened on this file with that reference takes it from where it was measured.
+- **Settings.** `--set` takes the mosaic's settings and the reconstruction's parameters as `vc_tomography_reconstruct`
+  does. Measure with the projection filters the slices will be made with: the rows compared are the filtered ones.
+- **Checking it.** The slices should agree. On PHerc. 0608 three slices 7.5 mm apart, each started from the
+  records, give the place within 1.0 px, the pixel ratio within 0.00011 (3.39673, the records' 3.39691) and the
+  height within 0.45 µm (2300.05 µm); the records' place is 21 px and their height 7.8 µm (one row of the
+  reference) from that, and the residual falls from 0.0078–0.0088 at the records' place to 0.0056–0.0061. A
+  residual that falls little from the starting place, or slices that disagree by more than a row of the
+  reference, mean the sample gives the two scans too little in common at that height.
+
+On PHerc. 0608 (four tiles at 2.396 µm, a helix at 8.139 µm, GB10) a slice whose frames are local takes 3.5
+minutes, 1.5 of them reading the tiles' frames, and up to 68 GB. From Python:
+`vc_tomography.mosaic.measure_reference`; from C++: `MosaicReconstruction::measure_reference` and
+`calibration_with_reference` (`include/vc_tomography/mosaic.hpp`).
+
+### Sharing a detector map between independent helices
+
+For two full-resolution BLISS helices acquired with the same camera, optics, ROI, readout and timing,
+choose scans with the rotation axis at different detector columns. Each needs opposite views.
+Timing is measured from the primary scan before fitting the shared map.
+
+```bash
+vc_tomography_calibration geometry primary.h5 --share-detector-with other.h5 --out geometry.json
+```
+
+The two scans may have different views per turn. Each contributes only internal patch comparisons.
+The initial fit shares the map, roll and stage harmonics. The final fit keeps the map fixed and estimates
+the primary's motion and roll from its own views. Only the primary enters the reconstruction. Repeat
+with the masters exchanged for the other scan. Inspect `shared_detector.undetermined`, the opposite
+and full-turn residuals, and the image-derived row time before transferring the calibration.
+The per-scan `full_turn` report estimates the signed row time from the median angular residual
+in frames divided by each patch's signed timing separation in rows, subtracted from the model time.
+It needs at least eight same-scan turn matches spanning at least 16 timing rows each on the calibration
+grid. For split readout the separation uses distances from the middle. A discrepancy of 0.1 frame or
+more at the median absolute separation logs a warning. When the same patches supplied the timing,
+this report checks consistency only. The opposite views provide a separate check.
+
+The Python equivalent is `geometry.calibrate_geometry([primary], share_detector_with=other)`.
+
+On partial mirrors, expose only detector files with verified complete byte coverage. A sparse placeholder
+can exist at the expected size and return zeros. Use a range-aware source or a separate directory with
+the master and links to complete files in the original relative layout.
 
 ### Options
 
 | Option | Meaning |
 |---|---|
 | `--out FILE` | output file (required) |
-| `--row-time-us US` | row time in microseconds per stored row, signed. `0` means unknown: solve without it. If omitted, it is measured from a ring refill. |
+| `--row-time-us US` | override automatic timing with signed microseconds per stored row. `0` disables the rolling shutter correction. |
 | `--rows-from-middle` | the camera reads both halves at once from the middle row |
-| `--order N` | polynomial order of the detector map (default 3; 0 for none) |
-| `--radial-map` | fit the map as one radial distortion |
+| `--order N` | explicit polynomial order (0 disables the map, 3 selects the cubic fit) |
+| `--radial-map` | fit four independent radial terms for mosaics or one radial coefficient for other acquisitions |
+| `--share-detector-with MASTER` | estimate a polynomial map of order ≥ 2 with an independent full-resolution scan |
 | `--patch N` | patch size in stored pixels (default 128) |
 | `--reduce 1\|2` | measure on frames at 1/2 or 1/4 resolution |
 | `--bin B` | measure on frames read in bins of B × B stored pixels (their mean); not with `--reduce` |
@@ -205,16 +306,33 @@ The detectors used read their rows one after another, so each row of a frame is 
 rotation angle. Ignored, this rotates each frame slightly from its first row to its last: on the Paris4 mosaic,
 by 0.9 to 1.6 px at the edge of a tile's field.
 
-The row time is measured from a ring refill when one falls in the data. Otherwise give it with `--row-time-us`
-(or `--set row_time_us=` on `vc_tomography_reconstruct`). It is a property of the camera's configuration, not of
-the scan, so a value measured on one scan holds for other scans recorded with the same settings. The sign gives
-the reading direction. The value is per stored row, whatever `--reduce` is.
+Calibration uses a ring refill when its intensity dips identify the delay. Otherwise, for a helical scan,
+the same ray appears at different rows one turn apart. The recorded angle difference, corrected for the
+beam fan, tells how far the two exposures fall from a full turn. Calibration converts that difference to
+frames and divides by the signed row separation. It uses the median correction across patches. When a
+full turn leaves too little overlap or the estimate fails the checks below, the same calculation uses
+mirrored views half a turn apart. Only matches within the same moving stretch contribute.
+
+Each estimate needs at least eight matches separated by at least 16 rows on the calibration grid.
+Both the absolute delay and the robust patch spread (1.4826 times the median absolute deviation) must
+fit within one frame period across the detector. Calibration stops if neither set gives a usable value.
+Trajectory and registration errors can bias the estimate. The spread describes variation among
+matches that can share frames. The uncertainty of the median may differ.
+See `row_time.measured` for the source, patch count, spread and delay.
+
+The sign gives the reading direction. Values are per stored row even with `--reduce` or `--bin`.
+To override the measurement, use `--row-time-us US` or `--set row_time_us=US` on the reconstruction command.
+Joint calibration compares stretches acquired in the same rotation direction with a common frame period.
+Their median periods must agree within 0.1%. Split readout (`--rows-from-middle`) uses a refill or
+comparisons between scans at different heights.
 
 ### Reduced resolution
 
 With `--reduce 1` or `--reduce 2` the step reads frames at a half or a quarter of the detector's resolution: from
 the JPEG 2000 files' own lower resolutions or from a projection store. The result is still written in stored
-(full-resolution) pixels. The patches cover the same area of the detector, so they contain fewer pixels.
+(full-resolution) pixels. With JPEG 2000, the dark and flat use the projection codestream's wavelet,
+reversible 5/3 or irreversible 9/7. Each detector dimension rounds up at the reduced resolution.
+The patches cover the same area of the detector, so they contain fewer pixels.
 
 With `--bin B` the step reads any stored frames in bins of B × B pixels, each the bin's mean, with the darks and
 flats binned the same way. Binned pixel q sits at stored position B q + (B − 1) / 2. The result is written in stored
@@ -238,6 +356,7 @@ The step does not run at 1/8: the overlap strips become too narrow.
 | Key | Content |
 |---|---|
 | `scans` | the master files the calibration was made from. The reconstruction refuses a calibration of other scans. |
+| `scan_identities` | sample name and acquisition start time for verifying a relocated master with the same filename. Older files use the original master to verify a move. |
 | `layout` | detector size, frames per turn, pixel size, fan, lit rows, and per scan its stretches, coarse axis and place |
 | `row_time` | seconds per row and how it was found |
 | `map` | the detector map's polynomial coefficients |
@@ -245,6 +364,7 @@ The step does not run at 1/8: the overlap strips become too narrow.
 | `solution` | how the solve ended, residuals per kind of comparison, held (`undetermined`) and strongly correlated unknowns |
 | `report` | per scan: what is left of its opposite views (mean, once and twice per turn) and the row time those views imply; spread of axis, slope and axial scale over the scans; per pair of scans: residuals in frames, rows and columns |
 | `comparisons` | number of blocks, patch size, accepted patches per kind |
+| `reference` | only after `vc_tomography_calibration reference`: where a scan of the whole sample at a coarser pixel stands against this mosaic |
 
 ### Checking a calibration
 
@@ -266,11 +386,52 @@ The stages are also available one by one (`_core.CalibrationSession`, `_core.geo
 `geometry.measure_comparisons`, `geometry.solve_geometry`, `geometry.report`), and `solve_geometry` can hold or
 free unknowns by name (`held=`, `freed=`).
 
+### Observable detector map
+
+With one helical scan, `geometry.calibrate_geometry([master])` and new automatic reconstruction
+calibrations select this model by default. Pass `order=3` for the previous cubic fit or `order=0`
+to disable the map. Other acquisition types and shared-detector fits retain their defaults.
+
+For the low-level joint solve, pass `observable_map=True` with nominal axis columns in the
+acquisition. Supply the estimated row timing in the acquisition or the starting geometry, and
+leave the starting map empty. This option constructs and frees the detector map itself.
+
+```python
+solution = geometry.solve_geometry(acquisition, comparisons, start=start,
+                                   observable_map=True, tilts_after=True)
+print(solution["map_rank"], solution["map_spectrum"], solution["map_perturbation"])
+```
+
+The low-level C++ equivalent is `GeometryOptions::observable_map`, off by default. This mode excludes
+lens patches, moved-stage mosaics, other map constraints and individually held or freed map
+terms. The ordinary detector polynomial in the result can be used for reconstruction.
+
+The model ties the three coefficients of horizontal decentering and permits the vertical scale
+to vary cubically across the detector. At the initial geometry the solver removes the free motion
+columns from the map Jacobian by orthogonal projection. It compares two designs, one using the
+nominal second column of each match from symmetry or the scan displacement, the other using
+the measured column. Singular values of the nominal design above the spectral norm of the
+difference and the numerical rank tolerance give the retained dimension. The same subspace
+is used during the optional tilt solve. Among maps with identical retained coordinates, the
+solver chooses the one with minimum integrated squared second derivatives across the detector.
+
+The perturbation measures sensitivity to column registration and the nominal axes. It is not
+a statistical error bar. Limited overlap can allow different maps to predict the observed
+rays equally well. Even an invertible map can be inaccurate outside that overlap. Check held-out
+positions, especially the outermost mirrored columns and any independently measured seam.
+
 ## Intensity calibration
 
 ```bash
 vc_tomography_calibration intensity HA TA [TA2 ...] --geometry geometry.json --out CAL
 ```
+
+BLISS scans use synchronous current samples for stationary frames and interpolate the N.2 monitor at
+N.1 trigger epochs for fly scans. Frames without usable timestamps fall back to the reference conversion's
+wall-clock estimate. `bliss.open_scan(path, monitor_epochs=False)` and `mode=legacy_reference` select that
+estimate for every frame. For a late-flat comparison, pass the result of
+`calibration.reduce_darks_flats(scan, last_flats=100)` as `reduced` to `mosaic.tile_reconstructor`.
+This uses the last 100 frames of each series and leaves the standard all-frame cache intact.
 
 The scans are master files or scan directories, in the order of the geometry calibration. The step computes:
 
