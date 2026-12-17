@@ -990,6 +990,12 @@ RawReader::Storage RawReader::storage(int file) {
     return st;
 }
 
+bool RawReader::any_remote(const int32_t* files, std::size_t n) const {
+    for (std::size_t i = 0; i < n; ++i)
+        if (files[i] >= 0 && static_cast<std::size_t>(files[i]) < remote_.size() && remote_[files[i]]) return true;
+    return false;
+}
+
 void RawReader::read_rows(const int32_t* files, const int32_t* frames, const int32_t* row0, std::size_t n,
                           int nrows, uint16_t* out, int threads, std::size_t stride) {
     if (sample_bytes_ != 2) throw Error("RawReader: output type does not match reader dtype");
@@ -1100,12 +1106,16 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
     // from S3); independent streams keep the connections busy. PHerc1482 8.139 um, bin 8, one chunk of 128 (44 GB):
     // 1 x 256 MiB 170-193 s, 8 x 32 MiB 118 s, 16 x 16 MiB 102 s, 32 x 8 MiB 57 s, 64 x 8 MiB 37 s (up to 2.2 GB/s),
     // all with identical output. VC_TOMOGRAPHY_BIN_STREAMS (default 64) and VC_TOMOGRAPHY_BIN_BATCH_MB (default 8)
-    // set them; 1 and 256 give the former behaviour.
+    // set them; 1 and 256 give the former behaviour. Streams wait on the network: local files are read by no more
+    // streams than the caller's threads, and a call from a parallel region (one of many at once) by one.
     const std::size_t stored_frame = static_cast<std::size_t>(nrows) * B * static_cast<std::size_t>(cols_);
     const std::size_t batch_bytes = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_BATCH_MB", 8, 1, 4096)) << 20;
     const std::size_t batch = std::max<std::size_t>(1, batch_bytes / (stored_frame * sizeof(T)));
     const std::size_t n_batches = (n + batch - 1) / batch;
-    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 64))));
+    std::size_t most = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 64));
+    if (!any_remote(file_index, n)) most = std::min(most, static_cast<std::size_t>(nt));
+    if (omp_in_parallel()) most = 1;
+    const int streams = static_cast<int>(std::min(n_batches, most));
     const int nt_stream = std::max(1, nt / streams);
     in_streams(n_batches, streams, [&](const auto& take) {
         std::vector<T> stored(std::min(batch, n) * stored_frame);

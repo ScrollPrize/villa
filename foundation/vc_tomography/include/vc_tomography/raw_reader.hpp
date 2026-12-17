@@ -173,6 +173,7 @@ class RawReader {
     bool ranged(int file);                        // a remote file read by byte ranges (inspected)
     bool is_whole(int file);                      // a remote file explicitly held whole (keep_whole)
     std::vector<std::uint8_t> remote_, whole_;    // per file: remote; to be held whole (under Sync::modes)
+    bool any_remote(const int32_t* files, std::size_t n) const;   // a request reads a remote file
 
     void decode_chunk(int fd, int file, const FileInfo& fi, std::size_t at,
                       std::vector<std::uint8_t>& raw, void* tile,
