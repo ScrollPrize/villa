@@ -15,6 +15,10 @@ def set_mask_zero_normals(enabled: bool) -> None:
 	_mask_zero_normals = enabled
 
 
+def mask_zero_normals_enabled() -> bool:
+	return _mask_zero_normals
+
+
 def _vertex_normals(xyz_lr: torch.Tensor) -> torch.Tensor:
 	"""Compute unit vertex normals from quad mesh grid.
 

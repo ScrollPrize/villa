@@ -120,12 +120,15 @@ class ModelForwardNeeds:
 		)
 
 	def with_normal_validity(self, data: fit_data.FitData3D) -> "ModelForwardNeeds":
-		"""Sample and prefetch normal_valid wherever LR normals are sampled, if the volume has it.
+		"""Sample and prefetch normal_valid wherever LR normals are sampled, if the volume has it and
+		--normal-mask-zero is on (the only reader), so declaring the channel costs nothing otherwise.
 
 		It may live in its own array (its own streaming cache), so it has to be named here for the
 		optimizer's cache selection and prefetch, not only where the model samples it.
 		"""
-		if "nx" not in self.lr_data_channels or not data.has_channel("normal_valid"):
+		import opt_loss_dir   # here, not at module level: opt_loss_dir imports model
+		if (not opt_loss_dir.mask_zero_normals_enabled() or "nx" not in self.lr_data_channels
+				or not data.has_channel("normal_valid")):
 			return self
 		return self.merged(ModelForwardNeeds(
 			lr_data_channels=frozenset({"normal_valid"}),

@@ -160,6 +160,8 @@ class LayoutTest(unittest.TestCase):
 
 	def test_separate_normal_valid_array_is_selected_prefetched_and_sampled(self) -> None:
 		import model as fit_model
+		opt_loss_dir.set_mask_zero_normals(True)
+		self.addCleanup(opt_loss_dir.set_mask_zero_normals, False)
 		data = self._streaming({"normals": _FakeCache(["grad_mag", "nx", "ny"], 128),
 								"validity": _FakeCache(["normal_valid"], 255)})
 		needs = fit_model.ModelForwardNeeds(lr_data_channels=frozenset({"grad_mag", "nx", "ny"})).with_normal_validity(data)
@@ -267,7 +269,8 @@ class MetadataTest(unittest.TestCase):
 
 
 class ReplaceWhenCompleteTest(unittest.TestCase):
-	"""An interrupted regeneration must leave the previous volume readable (villa-review on e2c69fc)."""
+	"""An interrupted regeneration must leave the previous volume readable (villa-review on e2c69fc), and
+	the converter may only remove staging / backup directories it created (review on b14c773)."""
 
 	def _volume(self, root: str, tag: str):
 		import pathlib
@@ -275,6 +278,31 @@ class ReplaceWhenCompleteTest(unittest.TestCase):
 		out.mkdir()
 		(out / "layout").write_text(tag)
 		return out
+
+	def _interrupted(self, root: str, state: str):
+		"""The converter's own journal and directories, as a killed run leaves them."""
+		import json, pathlib
+		out = pathlib.Path(root) / "normals.zarr"
+		tag = "0123456789abcdef0123456789abcdef"
+		part, prev = out.with_name(f"normals.zarr.partial-{tag}"), out.with_name(f"normals.zarr.previous-{tag}")
+		out.with_name("normals.zarr.replace-journal.json").write_text(json.dumps(
+			{"tool": "labels_to_lasagna_normals", "state": state, "partial": part.name, "previous": prev.name}))
+		return out, part, prev
+
+	def _user_siblings(self, root: str):
+		"""Directories the user made with the names earlier versions of this converter used."""
+		import pathlib
+		made = []
+		for name in ("normals.zarr.previous", "normals.zarr.partial"):
+			d = pathlib.Path(root) / name
+			d.mkdir()
+			(d / "mine").write_text("user backup")
+			made.append(d)
+		return made
+
+	def _complete(self, path):
+		path.mkdir()
+		(path / "layout").write_text("cos,grad_mag,nx,ny,normal_valid")
 
 	def test_failed_write_leaves_the_previous_volume_untouched(self) -> None:
 		import tempfile
@@ -290,27 +318,20 @@ class ReplaceWhenCompleteTest(unittest.TestCase):
 			with self.assertRaises(KeyboardInterrupt):
 				_replace_when_complete(out, crash_before_metadata)
 			self.assertEqual((out / "layout").read_text(), "cos,grad_mag,nx,ny,pred_dt")
-			self.assertFalse((out / "data").exists())
+			self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["normals.zarr"])
 
-			def complete(path):
-				path.mkdir()
-				(path / "layout").write_text("cos,grad_mag,nx,ny,normal_valid")
-
-			_replace_when_complete(out, complete)   # the next run clears the stale .partial and swaps in
+			_replace_when_complete(out, self._complete)
 			self.assertEqual((out / "layout").read_text(), "cos,grad_mag,nx,ny,normal_valid")
 			self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["normals.zarr"])
 
-
 	def test_a_stop_between_the_renames_is_restored_even_if_the_retry_fails(self) -> None:
-		import pathlib, tempfile
+		import tempfile
 		from labels_to_lasagna_normals import _replace_when_complete
 		with tempfile.TemporaryDirectory() as root:
-			out = pathlib.Path(root) / "normals.zarr"
+			out, part, prev = self._interrupted(root, "swapping")
 			# state after `output.rename(previous)` and before `partial.rename(output)`
-			prev = self._volume(root, "cos,grad_mag,nx,ny,pred_dt").rename(out.with_name("normals.zarr.previous"))
-			part = out.with_name("normals.zarr.partial")
-			part.mkdir()
-			(part / "layout").write_text("cos,grad_mag,nx,ny,normal_valid")
+			self._volume(root, "cos,grad_mag,nx,ny,pred_dt").rename(prev)
+			self._complete(part)
 			self.assertFalse(out.exists())
 
 			def crash(path):
@@ -320,13 +341,9 @@ class ReplaceWhenCompleteTest(unittest.TestCase):
 			with self.assertRaises(KeyboardInterrupt):
 				_replace_when_complete(out, crash)
 			self.assertEqual((out / "layout").read_text(), "cos,grad_mag,nx,ny,pred_dt")
-			self.assertFalse(prev.exists())
+			self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["normals.zarr"])
 
-			def complete(path):
-				path.mkdir()
-				(path / "layout").write_text("cos,grad_mag,nx,ny,normal_valid")
-
-			_replace_when_complete(out, complete)
+			_replace_when_complete(out, self._complete)
 			self.assertEqual((out / "layout").read_text(), "cos,grad_mag,nx,ny,normal_valid")
 			self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["normals.zarr"])
 
@@ -334,10 +351,10 @@ class ReplaceWhenCompleteTest(unittest.TestCase):
 		import tempfile
 		from labels_to_lasagna_normals import _replace_when_complete
 		with tempfile.TemporaryDirectory() as root:
-			out = self._volume(root, "new")
-			old = out.with_name("normals.zarr.previous")
-			old.mkdir()
-			(old / "layout").write_text("old")
+			out, _, prev = self._interrupted(root, "swapping")
+			self._volume(root, "new")
+			prev.mkdir()
+			(prev / "layout").write_text("old")
 
 			def crash(path):
 				raise KeyboardInterrupt
@@ -345,20 +362,160 @@ class ReplaceWhenCompleteTest(unittest.TestCase):
 			with self.assertRaises(KeyboardInterrupt):
 				_replace_when_complete(out, crash)
 			self.assertEqual((out / "layout").read_text(), "new")
-			self.assertFalse(old.exists())
-
+			self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["normals.zarr"])
 
 	def test_a_retry_that_fails_before_writing_still_restores_the_volume(self) -> None:
 		import pathlib, tempfile
 		import labels_to_lasagna_normals as conv
 		with tempfile.TemporaryDirectory() as root:
-			out = pathlib.Path(root) / "normals.zarr"
-			self._volume(root, "cos,grad_mag,nx,ny,pred_dt").rename(out.with_name("normals.zarr.previous"))
-			with self.assertRaises(Exception):     # the label TIFF does not exist: fails while reading input
+			out, _, prev = self._interrupted(root, "swapping")
+			self._volume(root, "cos,grad_mag,nx,ny,pred_dt").rename(prev)
+			with self.assertRaises(FileNotFoundError):     # the label TIFF does not exist: fails while reading input
 				conv.main(["--input", str(pathlib.Path(root) / "missing.tif"), "--work-dir", str(pathlib.Path(root) / "work"),
 						   "--output", str(out)])
 			self.assertEqual((out / "layout").read_text(), "cos,grad_mag,nx,ny,pred_dt")
-			self.assertFalse(out.with_name("normals.zarr.previous").exists())
+			self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["normals.zarr", "work"])
+
+	def test_user_created_siblings_are_preserved(self) -> None:
+		"""The reviewer's case: a user's own normals.zarr.previous survives a failed and a successful run."""
+		import pathlib, tempfile
+		import labels_to_lasagna_normals as conv
+		with tempfile.TemporaryDirectory() as root:
+			out = self._volume(root, "cos,grad_mag,nx,ny,pred_dt")
+			mine = self._user_siblings(root)
+			with self.assertRaises(FileNotFoundError):
+				conv.main(["--input", str(pathlib.Path(root) / "missing.tif"), "--work-dir", str(pathlib.Path(root) / "work"),
+						   "--output", str(out)])
+
+			def crash(path):
+				path.mkdir()
+				raise KeyboardInterrupt
+
+			with self.assertRaises(KeyboardInterrupt):
+				conv._replace_when_complete(out, crash)
+			conv._replace_when_complete(out, self._complete)
+			self.assertEqual((out / "layout").read_text(), "cos,grad_mag,nx,ny,normal_valid")
+			for d in mine:
+				self.assertEqual((d / "mine").read_text(), "user backup", d.name)
+			self.assertEqual(sorted(p.name for p in out.parent.iterdir()),
+							 ["normals.zarr", "normals.zarr.partial", "normals.zarr.previous", "work"])
+
+	def test_user_siblings_are_preserved_when_an_interrupted_swap_is_restored(self) -> None:
+		import tempfile
+		from labels_to_lasagna_normals import _restore_interrupted_output
+		with tempfile.TemporaryDirectory() as root:
+			out, part, prev = self._interrupted(root, "swapping")
+			self._volume(root, "old").rename(prev)
+			self._complete(part)
+			mine = self._user_siblings(root)
+			_restore_interrupted_output(out)
+			self.assertEqual((out / "layout").read_text(), "old")
+			self.assertEqual(sorted(p.name for p in out.parent.iterdir()),
+							 ["normals.zarr", "normals.zarr.partial", "normals.zarr.previous"])
+			for d in mine:
+				self.assertEqual((d / "mine").read_text(), "user backup", d.name)
+
+	def test_a_journal_the_converter_did_not_write_stops_before_touching_anything(self) -> None:
+		import json, tempfile
+		from labels_to_lasagna_normals import _replace_when_complete
+		with tempfile.TemporaryDirectory() as root:
+			out = self._volume(root, "old")
+			mine = self._user_siblings(root)
+			for body in ("not json", json.dumps({"tool": "labels_to_lasagna_normals", "state": "swapping",
+												  "partial": "normals.zarr.partial", "previous": "normals.zarr.previous"})):
+				out.with_name("normals.zarr.replace-journal.json").write_text(body)
+				with self.assertRaises(RuntimeError):
+					_replace_when_complete(out, self._complete)
+				self.assertEqual((out / "layout").read_text(), "old")
+				for d in mine:
+					self.assertEqual((d / "mine").read_text(), "user backup", d.name)
+
+
+class OptInExportTest(unittest.TestCase):
+	"""normal_valid is written only with --export-normal-valid, and read only under --normal-mask-zero 1."""
+
+	def _convert(self, root: str, export: bool, pred_dt: bool = True):
+		import pathlib
+		from unittest import mock
+		import labels_to_lasagna_normals as conv
+		ng = {"x/0": np.full((2, 4, 4), 128, np.uint8), "y/0": np.full((2, 4, 4), 128, np.uint8),
+			  "z/0": np.where(np.arange(32).reshape(2, 4, 4) % 2, 255, 128).astype(np.uint8)}
+		out = pathlib.Path(root) / "normals.zarr"
+		binary = np.ones((8, 16, 16), np.uint8)
+		with mock.patch.object(conv, "open_group", lambda _p: ng):
+			conv._write_lasagna_zarr(pathlib.Path(root) / "ngrids", binary, out, step=4, density=128, chunk_size=4,
+									 pred_dt_u8=np.full((2, 4, 4), 3, np.uint8) if pred_dt else None,
+									 export_normal_valid=export)
+		import json
+		return out, json.loads((out / ".zattrs").read_text())["preprocess_params"]
+
+	def test_default_layout_is_unchanged(self) -> None:
+		import tempfile
+		with tempfile.TemporaryDirectory() as root:
+			out, pp = self._convert(root, export=False)
+			self.assertEqual(pp["channels"], ["cos", "grad_mag", "nx", "ny", "pred_dt"])
+			self.assertEqual(np.load(out / "data.npy").shape[0], 5)
+
+	def test_flag_appends_normal_valid_last(self) -> None:
+		import tempfile
+		with tempfile.TemporaryDirectory() as root:
+			out, pp = self._convert(root, export=True)
+			self.assertEqual(pp["channels"], ["cos", "grad_mag", "nx", "ny", "pred_dt", "normal_valid"])
+			a = np.load(out / "data.npy")
+			self.assertEqual(a[4].tolist(), np.full((2, 4, 4), 3).tolist())     # pred_dt keeps slot 4
+			self.assertEqual(sorted(np.unique(a[5]).tolist()), [0, 255])
+
+	def test_cli_flag_reaches_the_writer(self) -> None:
+		import labels_to_lasagna_normals as conv
+		from unittest import mock
+		seen = {}
+		with mock.patch.object(conv, "_write_lasagna_zarr", lambda *a, **k: seen.update(k)), \
+				mock.patch.object(conv.images, "read", lambda _p: np.ones((4, 4, 4), np.uint8)), \
+				mock.patch.object(conv, "_compute_pred_dt", lambda *a: None):
+			for argv, want in (([], False), (["--export-normal-valid"], True)):
+				conv.main(["--input", "x.tif", "--work-dir", "unused", "--output", "unused.zarr",
+						   "--skip-gen-normalgrids", "--skip-fit-normals"] + argv)
+				self.assertIs(seen["export_normal_valid"], want)
+
+	def test_validity_is_sampled_and_prefetched_only_under_mask_zero(self) -> None:
+		import model as fit_model
+		data = LayoutTest._streaming(None, {"normals": _FakeCache(["grad_mag", "nx", "ny", "normal_valid"], 128)})
+		base = fit_model.ModelForwardNeeds(lr_data_channels=frozenset({"grad_mag", "nx", "ny"}))
+		before = opt_loss_dir.mask_zero_normals_enabled()
+		try:
+			opt_loss_dir.set_mask_zero_normals(False)
+			self.assertIs(base.with_normal_validity(data), base)
+			opt_loss_dir.set_mask_zero_normals(True)
+			self.assertIn("normal_valid", base.with_normal_validity(data).prefetch_channels())
+		finally:
+			opt_loss_dir.set_mask_zero_normals(before)
+
+
+class ManifestExampleTest(unittest.TestCase):
+	"""The converter-to-fitter manifest in docs/labels_to_fit_pipeline.md loads against the converter's output."""
+
+	def test_documented_manifest_matches_the_converter_output(self) -> None:
+		import json, pathlib, re, shutil, tempfile
+		from lasagna_volume import LasagnaVolume
+		doc = (pathlib.Path(ROOT) / "docs" / "labels_to_fit_pipeline.md").read_text()
+		block = re.search(r"```json\n(\{.*?\})\n```", doc, re.S)
+		self.assertIsNotNone(block)
+		manifest = json.loads(block.group(1))
+		with tempfile.TemporaryDirectory() as root:
+			out, pp = OptInExportTest._convert(None, root, export=True)
+			path = pathlib.Path(root) / "normals.lasagna.json"
+			path.write_text(json.dumps(manifest))
+			vol = LasagnaVolume.load(path)
+			(name, group), = vol.groups.items()
+			self.assertEqual(group.sd_fac, pp["scaledown"])                       # --step 4 -> scaledown 2
+			self.assertEqual(vol.grad_mag_encode_scale / vol.grad_mag_factor, pp["grad_mag_encode_scale"])
+			self.assertEqual(group.channels, pp["channels"])
+			src = fit_data.resolve_streaming_zarr_source(vol, group)
+			self.assertEqual(pathlib.Path(src.zarr_path).resolve(), out.resolve())
+			from vc_reader.reader import open_zarr
+			reader = open_zarr(src.zarr_path)
+			fit_data._validate_group_zarr_shape(vol=vol, group_name=name, group=group, zarr_path=src.zarr_path,
+												shape=tuple(reader.shape), attrs=lambda: reader.attrs)
 
 
 if __name__ == "__main__":

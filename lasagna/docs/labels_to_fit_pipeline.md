@@ -40,7 +40,7 @@ This runs five substeps internally:
 2. **vc_gen_normalgrids** — generates normal grid volumes from the binary mask.
 3. **vc_ngrids --fit-normals** — fits local 3D normals, writes ngrids zarr with `x/0`, `y/0`, `z/0` (hemisphere-encoded uint8 normals).
 4. **Compute pred_dt** — euclidean distance transform of inverted binary mask at full resolution (distance from each voxel to nearest foreground surface; 0 on surface, increasing away), mean-pooled to step resolution, raw distance clamped to 255 uint8.
-5. **Assemble lasagna zarr** — Python reads ngrids `x/0`, `y/0` + binary prediction + pred_dt, writes a flat `zarr.Array` (6, Z, Y, X) uint8 (5 with `--no-pred-dt`):
+5. **Assemble lasagna zarr** — Python reads ngrids `x/0`, `y/0` + binary prediction + pred_dt, writes a flat `zarr.Array` (5, Z, Y, X) uint8 (4 with `--no-pred-dt`, one more with `--export-normal-valid`):
 
 This flat CZYX array is an older Lasagna preprocessing/fit intermediate. It is
 consumed by the Python fitting workflow below; it is not a VC3D project volume.
@@ -54,19 +54,68 @@ OME-Zarr volumes before attaching the data to a VC3D project.
 | 2       | nx       | ngrids `x/0` (hemisphere-encoded)                  |
 | 3       | ny       | ngrids `y/0` (hemisphere-encoded)                  |
 | 4       | pred_dt  | distance to nearest foreground surface in voxels, clamped to 255 |
-| last    | normal_valid | 255 where vc_ngrids produced a normal, 0 where it wrote none (128, 128, 128); read by `--normal-mask-zero 1` |
+| last    | normal_valid | only with `--export-normal-valid`: 255 where vc_ngrids produced a normal, 0 where it wrote none (128, 128, 128); read by `--normal-mask-zero 1` |
+
+`normal_valid` is opt-in because it is only useful with `--normal-mask-zero 1`, and it has to be
+written by the converter: once nz is dropped, a missing normal and a valid normal along z both store
+`(nx, ny) = (128, 128)`. Without the channel, `--normal-mask-zero 1` falls back to dropping stored
+`(nx, ny) = (0, 0)`, which also drops valid normals along z. The fitter samples and prefetches the
+channel only when `--normal-mask-zero 1` is set, so declaring it costs nothing otherwise.
 
 `normal_valid` is always the last channel, so a manifest written for the older layout still reads
-`cos` ... `pred_dt` correctly; it just does not see `normal_valid`, and `--normal-mask-zero 1` then
-falls back to dropping stored `(nx, ny) = (0, 0)`, which also drops valid normals along z. To use the
-channel, add `"normal_valid"` as the last entry of that group's `channels` in the manifest.
+`cos` ... `pred_dt` correctly; it just does not see `normal_valid`. To use the channel, add
+`"normal_valid"` as the last entry of that group's `channels` in the manifest.
 
 This holds only while the regenerated volume keeps the same `--no-pred-dt` setting. The converter
 records its channel order in the array's `preprocess_params.channels`, and both loaders compare the
 manifest against it: a manifest that is that list or a leading part of it loads, and any other
 declaration stops before fitting with the list to put in the manifest.
 
-Optional flags: `--step` (default 4), `--density` (default 128), `--skip-gen-normalgrids`, `--skip-fit-normals`, `--no-pred-dt`, `--winding-volume` (path to winding zarr at `--step` resolution; zeroes grad_mag where wv < 1).
+Optional flags: `--step` (default 4), `--density` (default 128), `--skip-gen-normalgrids`, `--skip-fit-normals`, `--no-pred-dt`, `--export-normal-valid`, `--winding-volume` (path to winding zarr at `--step` resolution; zeroes grad_mag where wv < 1).
+
+### Fitting the converter output with `normal_valid`
+
+`fit.py --input` takes a `.lasagna.json` manifest (or a compact volume with an embedded one), not
+the bare array, so write one next to the converter's output. For the default `--step 4` and
+`--density 128`:
+
+```bash
+python lasagna/labels_to_lasagna_normals.py \
+    --input labels.tif --work-dir work --output normals.zarr --export-normal-valid
+```
+
+`normals.lasagna.json`, in the same directory as `normals.zarr`:
+
+```json
+{
+  "version": 2,
+  "source_to_base": 1.0,
+  "grad_mag_encode_scale": 128,
+  "groups": {
+    "normals": {
+      "zarr": "normals.zarr",
+      "scaledown": 2,
+      "channels": ["cos", "grad_mag", "nx", "ny", "pred_dt", "normal_valid"]
+    }
+  }
+}
+```
+
+- `scaledown` is a pyramid level: the array has one voxel per `2^scaledown` label voxels, so
+  `--step 4` is `scaledown` 2 (and `--step 2` is 1).
+- `grad_mag_encode_scale` is the converter's `--density`, so `grad_mag` reads as 1 inside the prediction.
+- `channels` is the array's `preprocess_params.channels`; with `--no-pred-dt`, drop `"pred_dt"`.
+
+Then pass the manifest and turn masking on:
+
+```bash
+python lasagna/fit.py lasagna/vc3d_configs/vc3d_labels_3d_straight.json \
+    --input normals.lasagna.json --normal-mask-zero 1 \
+    --seed <cx> <cy> <cz> --model-w <width> --model-h <height> --depth <n> \
+    --out-dir work/fit_output --model-output work/fit_output/model.pt
+```
+
+The other examples on this page that pass `--input normals.zarr` need the same manifest.
 
 ## Step 3 — Fitting
 

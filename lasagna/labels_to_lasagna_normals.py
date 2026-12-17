@@ -2,8 +2,8 @@
 vc_ngrids --fit-normals → Python lasagna zarr assembly → fit.py.
 
 The lasagna-format zarr is a flat Zarr array (C, Z, Y, X) uint8 with channels
-[cos, grad_mag, nx, ny, pred_dt, normal_valid] and preprocess_params metadata
-(normal_valid always last, so manifests written for the older layout keep their indices),
+[cos, grad_mag, nx, ny, pred_dt] (+ normal_valid with --export-normal-valid) and preprocess_params
+metadata (normal_valid always last, so manifests written for the older layout keep their indices),
 ready to be consumed by fit_data.load_3d().
 
 Usage
@@ -18,8 +18,12 @@ Usage
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -133,54 +137,111 @@ def _hemisphere_encode(
     return nx_u8, ny_u8, int((flip < 0).sum()), ~missing
 
 
-def _restore_interrupted_output(output: Path) -> Path:
-    """Undo a run that stopped between the two renames in _replace_when_complete.
+_JOURNAL_TOOL = "labels_to_lasagna_normals"
+
+
+def _journal_path(output: Path) -> Path:
+    return output.with_name(output.name + ".replace-journal.json")
+
+
+def _read_journal(output: Path) -> dict | None:
+    """The converter's record of a replacement in progress, or None.
+
+    Only directories named in this journal are the converter's own. Any other sibling, including a
+    user's own `<output>.previous` or `<output>.partial`, is never read, moved or deleted. A journal
+    file this converter did not write stops the run before anything is touched.
+    """
+    journal = _journal_path(output)
+    if not journal.exists():
+        return None
+    pattern = re.escape(output.name) + r"\.(partial|previous)-[0-9a-f]{32}"
+    try:
+        d = json.loads(journal.read_text(encoding="utf-8"))
+        ok = (isinstance(d, dict) and d.get("tool") == _JOURNAL_TOOL and d.get("state") in ("writing", "swapping")
+              and isinstance(d.get("partial"), str) and re.fullmatch(pattern, d["partial"]) is not None
+              and isinstance(d.get("previous"), str) and re.fullmatch(pattern, d["previous"]) is not None)
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        raise RuntimeError(f"{journal} exists but was not written by {_JOURNAL_TOOL}; nothing was changed. "
+                           "Move it away and run again.")
+    return d
+
+
+def _write_journal(output: Path, d: dict) -> None:
+    journal = _journal_path(output)
+    tmp = journal.with_name(f".{journal.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    tmp.write_text(json.dumps(d) + "\n", encoding="utf-8")
+    os.replace(tmp, journal)
+
+
+def _restore_interrupted_output(output: Path) -> None:
+    """Finish or undo a replacement that a previous run of this converter did not complete.
 
     main() calls this before any preprocessing, so even a retry that fails while reading its input
-    leaves the last complete volume back at the path saved manifests use. Returns <output>.previous.
+    leaves the last complete volume at the path saved manifests use. It acts only on the staging and
+    backup directories named in the converter's journal (see _read_journal).
     """
-    previous = output.with_name(output.name + ".previous")
-    if previous.exists():
+    d = _read_journal(output)
+    if d is None:
+        return
+    partial, previous = output.with_name(d["partial"]), output.with_name(d["previous"])
+    if d["state"] == "swapping" and previous.exists():
         if output.exists():
             shutil.rmtree(previous)          # the swap finished; only the cleanup was missed
         else:
             previous.rename(output)          # stopped between the renames: put the old volume back
-    return previous
+    if partial.exists():
+        shutil.rmtree(partial)               # never complete, or already superseded by the restore above
+    _journal_path(output).unlink()
 
 
 def _replace_when_complete(output: Path, write) -> None:
-    """Run `write` into <output>.partial and move the result to `output` only once it has returned,
+    """Run `write` into a staging directory and move the result to `output` only once it has returned,
     i.e. once both the channel data and preprocess_params (the layout the loaders check) are on disk.
 
     A run that fails or is interrupted leaves an existing `output` exactly as it was, so a saved
     manifest keeps reading the previous, consistent volume instead of a half-written one whose slot 4
-    may hold a different channel. The one moment `output` is absent is between the two renames below;
-    the complete old volume is then at <output>.previous, and the next run (whether it succeeds or
-    fails) first moves it back to `output`. <output>.previous is deleted only while a complete
-    `output` exists, so the last complete volume is never deleted before its replacement is in place.
+    may hold a different channel. The staging (<output>.partial-<id>) and backup (<output>.previous-<id>)
+    directories get fresh names and are recorded in <output>.replace-journal.json before they exist, so
+    the converter only ever removes directories it created. The one moment `output` is absent is
+    between the two renames below; the complete old volume is then at the journal's backup path, and
+    the next run (whether it succeeds or fails) first moves it back to `output`.
     """
-    partial = output.with_name(output.name + ".partial")
-    previous = _restore_interrupted_output(output)
-    if partial.exists():
-        shutil.rmtree(partial)               # never complete: it is only moved to `output` once write() returns
-    write(partial)
+    _restore_interrupted_output(output)
+    tag = uuid.uuid4().hex
+    d = {"tool": _JOURNAL_TOOL, "state": "writing",
+         "partial": f"{output.name}.partial-{tag}", "previous": f"{output.name}.previous-{tag}"}
+    partial, previous = output.with_name(d["partial"]), output.with_name(d["previous"])
+    _write_journal(output, d)
+    try:
+        write(partial)
+    except BaseException:
+        if partial.exists():
+            shutil.rmtree(partial)
+        _journal_path(output).unlink()
+        raise
+    _write_journal(output, dict(d, state="swapping"))
     if output.exists():
         output.rename(previous)
     partial.rename(output)
     if previous.exists():
         shutil.rmtree(previous)
+    _journal_path(output).unlink()
 
 
 def _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch, pred_dt_ch, nvalid_ch):
-    """Channel arrays and names in file order. normal_valid is always LAST: existing manifests list
-    [cos, grad_mag, nx, ny(, pred_dt)], and those indices must keep meaning the same thing."""
+    """Channel arrays and names in file order. normal_valid (only with --export-normal-valid) is always
+    LAST: existing manifests list [cos, grad_mag, nx, ny(, pred_dt)], and those indices must keep
+    meaning the same thing."""
     channels = [cos_ch, grad_mag_ch, nx_ch, ny_ch]
     channel_names = ["cos", "grad_mag", "nx", "ny"]
     if pred_dt_ch is not None:
         channels.append(pred_dt_ch)
         channel_names.append("pred_dt")
-    channels.append(nvalid_ch)
-    channel_names.append("normal_valid")
+    if nvalid_ch is not None:
+        channels.append(nvalid_ch)
+        channel_names.append("normal_valid")
     return channels, channel_names
 
 
@@ -192,6 +253,7 @@ def _write_lasagna_zarr(
     density: int,
     chunk_size: int,
     pred_dt_u8: np.ndarray | None = None,
+    export_normal_valid: bool = False,
 ) -> None:
     """Read ngrids x/0, y/0, z/0 + binary pred + ignore mask → write flat lasagna Zarr array."""
     # Read normals from ngrids output (raw, NOT hemisphere-encoded)
@@ -228,9 +290,10 @@ def _write_lasagna_zarr(
     nx_ch = nx_vol.astype(np.uint8)
     ny_ch = ny_vol.astype(np.uint8)
 
-    # normal_valid: 255 where vc_ngrids produced a normal, 0 where it did not. Only the
-    # direction loss reads it (--normal-mask-zero 1); density above stays positive.
-    nvalid_ch = np.where(nvalid, np.uint8(255), np.uint8(0))
+    # normal_valid (opt-in): 255 where vc_ngrids produced a normal, 0 where it did not. Only the
+    # direction loss reads it (--normal-mask-zero 1); density above stays positive. It has to be
+    # captured here, while nz is still known: (nx, ny) alone cannot tell a missing normal from one along z.
+    nvalid_ch = np.where(nvalid, np.uint8(255), np.uint8(0)) if export_normal_valid else None
 
     channels, channel_names = _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch,
                                              None if pred_dt_u8 is None else pred_dt_u8[:dz, :dy, :dx],
@@ -280,6 +343,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="Skip vc_ngrids --fit-normals (reuse existing ngrids zarr)")
     p.add_argument("--no-pred-dt", action="store_true",
                     help="Skip computing pred_dt channel (distance transform)")
+    p.add_argument("--export-normal-valid", action="store_true",
+                    help="Append a normal_valid channel (255 = vc_ngrids produced a normal) for fit.py "
+                         "--normal-mask-zero 1, which then keeps valid normals along z")
     args = p.parse_args(argv)
 
     input_path = Path(args.input)
@@ -350,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         ngrids_zarr_path, binary, output_path,
         args.step, args.density, args.chunk_size,
         pred_dt_u8=pred_dt_u8,
+        export_normal_valid=args.export_normal_valid,
     )
 
     print(f"{TAG} pipeline complete: {output_path}", flush=True)
