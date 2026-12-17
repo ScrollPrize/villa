@@ -22,6 +22,7 @@ public:
     }
     const cv::Mat_<cv::Vec3f>& rawPoints() const {return points_;}
     const cv::Mat_<cv::Vec3f>* rawPointsPtr() const {return &points_;}
+    std::span<const uint8_t> rawValidity() const {return valid_;}
     bool valid(int row,int col) const {
         const auto& p=points_(row,col);
         return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
