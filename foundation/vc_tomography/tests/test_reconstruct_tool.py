@@ -4,6 +4,7 @@ turn; 200 x 240 frames) with a joint geometry calibration made up for it (helper
 modes and formats, uint8 alone, the reference volume's mask, previews, the config file, and what is refused."""
 import json
 import os
+import re
 import subprocess
 
 import numpy as np
@@ -140,6 +141,7 @@ def test_a_scan_alone_is_reconstructed(tmp_path, lone_scan, acquisition):
     p = _run(tmp_path, lone_scan, "--fractions", "0.5", "--tag", "lone")
     assert "scans: s_HA_0001 (600 projections)" in p.stdout + p.stderr
     m = json.loads((tmp_path / "lone" / "manifest.json").read_text())
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", m["created"])   # UTC, with its zone
     img = tifffile.imread(tmp_path / "lone" / "slice_f0.5000.tiff")
     assert np.isfinite(img).all() and img.max() > 1
     proj, geometry = acquisition
