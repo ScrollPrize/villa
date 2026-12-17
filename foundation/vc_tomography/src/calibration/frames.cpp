@@ -179,7 +179,7 @@ SeriesStats series_stats(Frames& frames, int stretch) {
     return st;
 }
 
-FlatField make_flat_field(Frames& frames) {
+FlatField make_flat_field(Frames& frames, std::vector<double>* mean_flat) {
     const Record& rec = frames.record();
     FlatField ff;
     ff.rows = frames.rows();
@@ -232,8 +232,11 @@ FlatField make_flat_field(Frames& frames) {
         for (std::size_t p = 0; p < np; ++p) flat[p] += st.mean[p] * static_cast<double>(st.n);
     }
     ff.gain.resize(np);
-    for (std::size_t p = 0; p < np; ++p)
-        ff.gain[p] = static_cast<float>(std::max(1.0, flat[p] / n_flat - dark[p] / n_dark));
+    for (std::size_t p = 0; p < np; ++p) {
+        flat[p] /= n_flat;
+        ff.gain[p] = static_cast<float>(std::max(1.0, flat[p] - dark[p] / n_dark));
+    }
+    if (mean_flat) *mean_flat = std::move(flat);
     return ff;
 }
 

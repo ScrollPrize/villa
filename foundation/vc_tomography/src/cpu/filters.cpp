@@ -1,3 +1,5 @@
+#include <omp.h>
+
 #include <algorithm>
 #include <vector>
 
@@ -8,7 +10,9 @@ namespace vc_tomography::cpu {
 // (2r+1)^2 median per frame, coordinates clamped at the edges
 void median_frames(float* frames, int n_frames, int H, int W, int r) {
     const std::size_t plane = static_cast<std::size_t>(H) * W;
-#pragma omp parallel
+    if (!plane || !n_frames) return;
+    const int workers = std::min(n_frames, omp_get_max_threads());
+#pragma omp parallel num_threads(workers)
     {
         std::vector<float> win((2 * r + 1) * (2 * r + 1)), src(plane);
 #pragma omp for schedule(static)

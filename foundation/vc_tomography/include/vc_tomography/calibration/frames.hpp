@@ -99,7 +99,8 @@ struct FlatField {
     std::vector<SeriesStats> series;  // statistics of each dark and flat stretch, in record order
     std::vector<int> series_stretch;  // the stretch index of each
 };
-FlatField make_flat_field(Frames& frames);
+// mean_flat receives the accepted flat counts before gain clipping, for nonlinear reduction.
+FlatField make_flat_field(Frames& frames, std::vector<double>* mean_flat = nullptr);
 
 // -ln((raw - dark) / gain) for rows [row0[i], row0[i] + nrows) x columns [col0, col0 + ncols) of n frames;
 // raw: (n, nrows, cols) as returned by Frames::read_rows; out: (n, nrows, ncols). `flip_cols`: columns reversed.

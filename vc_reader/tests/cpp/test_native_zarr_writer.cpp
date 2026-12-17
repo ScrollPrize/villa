@@ -360,6 +360,7 @@ void shardEditing(const fs::path& root)
         for (int z = 1; z < 4; ++z) for (int y = 2; y < 5; ++y) for (int x = 3; x < 7; ++x)
             expected[(z * 7 + y) * 9 + x] = 253;
         require(read(w.reader(), {0, 0, 0}, o.shape, 1) == expected, "region patch crosses chunks and shards");
+        require(w.chunksExist({0, 0, 0}, {2, 2, 2}), "complete chunk box spans shards");
         require(w.chunkPath({0, 0, 0}) == w.chunkPath({1, 1, 1}), "chunks share physical shard path");
         const auto& v3 = *w.meta().v3;
         const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
@@ -367,6 +368,7 @@ void shardEditing(const fs::path& root)
         require(vcr::LocalShard(w.chunkPath({0, 0, 1}), layout).readEntry(1, before), "encoded neighbor exists");
         std::vector<uint8_t> fill(w.meta().chunkBytes(), 3);
         require(!w.writeChunkSkipEmpty({0, 0, 0}, fill.data(), fill.size()), "fill chunk omitted within shard");
+        require(!w.chunksExist({0, 0, 0}, {2, 2, 2}), "partially populated shard makes box incomplete");
         require(!w.chunkExists({0, 0, 0}) && w.chunkExists({0, 0, 1}), "chunk existence uses index");
         require(vcr::LocalShard(w.chunkPath({0, 0, 1}), layout).readEntry(1, after) && after == before,
                 "neighbor's encoded bytes survive editing unchanged");
