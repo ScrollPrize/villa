@@ -265,6 +265,7 @@ struct WindingStitchOptions {
     std::int64_t stride = 4, pad = 128;
     int seamSteps = 300;
     double seamRate = .02, smooth = 16;
+    bool seamHoles = false;  // a seam line may cut samples away from the surfaces' ends (holes of the stitched surface): no error
     std::int64_t flatCell = 4, flatStart = 128;
     int flatSteps = 800, flatSurfaceSteps = 200;
     double flatRate = .01, flatSurfaceRate = .001, flatSmooth = 100;

@@ -369,8 +369,8 @@ inline std::vector<int64_t> seamTightInside(SeamGrid grid, const SeamOutcome& ou
 // cost (with the line's bending for the turns), the ends staying where the search put them; then the ends are
 // taken back while their band is worse than the line's usual one (seamCutWorse), the cut going on straight from there.
 // After the line: of two neighbouring samples that are one surface's and the other's without a blend, one is cut. A
-// cut that does not reach an end of the surfaces (seamTightInside) is an error, as is no line at all.
-inline void seamShare(SeamGrid grid, SeamOutcome& out)
+// cut that does not reach an end of the surfaces (seamTightInside) is an error (not with `holes`), as is no line at all.
+inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
 {
     const int64_t R = grid.rows, C = grid.columns, N = R * C, W = seamHalvesCount;
     auto& apart = out.apart;
@@ -692,9 +692,13 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out)
         for (int64_t i = std::max<int64_t>(0, int64_t(d.row) - reach); i <= std::min(R - 1, int64_t(d.row) + reach + 1); ++i)
             for (int64_t j = std::max<int64_t>(0, int64_t(d.column) - reach); j <= std::min(C - 1, int64_t(d.column) + reach + 1); ++j) {
                 const double far = std::hypot(double(i) - d.row, double(j) - d.column);
-                // The band ends at the line's ends, straight across.
-                if ((double(i) - dense.front().row) * dense.front().tr + (double(j) - dense.front().column) * dense.front().tc < -.25 ||
-                    (double(i) - dense.back().row) * dense.back().tr + (double(j) - dense.back().column) * dense.back().tc > .25) continue;
+                // The band ends at the line's ends, straight across: beside each end (within the band's reach of it),
+                // not behind the end's whole plane, which the line itself may come back to elsewhere.
+                const auto beyond = [&](const Dense& end, double way) {
+                    return std::hypot(double(i) - end.row, double(j) - end.column) <= double(reach) + 1 &&
+                           way * ((double(i) - end.row) * end.tr + (double(j) - end.column) * end.tc) > .25;
+                };
+                if (beyond(dense.front(), -1) || beyond(dense.back(), 1)) continue;
                 if (far < double(away[size_t(i * C + j)])) { away[size_t(i * C + j)] = float(far); half[size_t(i * C + j)] = float(d.half); }
             }
     }
@@ -740,7 +744,7 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out)
     }
     std::vector<int64_t> cut;
     for (int64_t n = 0; n < N; ++n) if (out.cut[size_t(n)]) cut.push_back(n);
-    if (const std::vector<int64_t> within = seamTightInside(grid, out, cut); !within.empty())
+    if (const std::vector<int64_t> within = seamTightInside(grid, out, cut); !holes && !within.empty())
         throw std::runtime_error("the seam line cuts " + std::to_string(within.size()) + " samples away from the surfaces' ends (a hole); the first at sample row " + std::to_string(within[0] / C) + ", column " + std::to_string(within[0] % C) +
                                  " (. neither surface, # cut, a first alone, b second alone, x an end of each, 0 the first's, 1 the second's, ~ blended):" + seamDrawn(grid, out, within[0] / C - 8, within[0] / C + 8));
     for (const int64_t n : cut) apart[size_t(n)] = -3;

@@ -15,13 +15,14 @@
 //   out        output directory
 //   seam_stride, seam_pad, seam_steps, seam_rate   WindingStitchOptions (seamSteps, seamRate)
 //   seam_smooth   WindingStitchOptions::smooth in voxels (16 points)
+//   seam_holes    true: a seam line that cuts samples away from the surfaces' ends (a hole of the stitched surface) is no error (false)
 //   flat_cell, flat_start   the nodes of the map's finest grid and of the grid it starts on, voxels apart (4 and 128
 //              points)
 //   flat_steps, flat_surface_steps, flat_rate, flat_surface_rate, flat_smooth   WindingStitchOptions::flatSteps,
 //              flatSurfaceSteps, flatRate, flatSurfaceRate, flatSmooth
 //   flat_piece, flat_overlap, flat_coarse   voxels (0: the result's map in one descent; 4096; 64), flat_rounds (1)
 //              WindingStitchOptions::flatPiece, flatOverlap, flatCoarse, flatRounds
-//   support_cut   voxels (256; 0: no cut): the parts at each section's first and last rows whose support
+//   support_cut   voxels (0: no cut, the sections are cut in the seams only): the parts at each section's first and last rows whose support
 //              (vc_winding_unwrap `support`: sections/<k>/support_<rows>x<columns>.f32, support.json) is over this
 //              are cut off before the seams (cutUnsupportedEnds); support_close (128), support_smooth (256): voxels
 //              its `close` and `smooth` stand for
@@ -82,9 +83,9 @@ int run(const Json& cfg)
             // A section with a hole is not worked with, wherever the hole is (the end cut would take some away).
             if (const auto holes = vc::geometry::windingSurfaceHoles(s.surface.rows, s.surface.columns, s.surface.valid); holes.points)
                 throw std::runtime_error("section " + std::to_string(s.number) + " has holes: " + holes.told());
-            if (const double limit = cfg.value("support_cut", 256.); limit > 0) {
+            if (const double limit = cfg.value("support_cut", 0.); limit > 0) {
                 std::ifstream supportIn(at / "support.json");
-                if (!supportIn) throw std::runtime_error("section " + std::to_string(s.number) + " has no support (vc_winding_unwrap `support`); support_cut 0 stitches without");
+                if (!supportIn) throw std::runtime_error("section " + std::to_string(s.number) + " has no support (vc_winding_unwrap `support`), which support_cut needs");
                 const auto support = Json::parse(supportIn);
                 const int64_t stride = support.at("stride").get<int64_t>(), rows = support.at("rows").get<int64_t>(), columns = support.at("columns").get<int64_t>();
                 std::vector<float> reach(std::size_t(rows * columns));
@@ -124,6 +125,7 @@ int run(const Json& cfg)
     vc::geometry::WindingStitchOptions stitch;
     stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.pad = cfg.value("seam_pad", stitch.pad); stitch.seamSteps = cfg.value("seam_steps", stitch.seamSteps); stitch.seamRate = cfg.value("seam_rate", stitch.seamRate);
     stitch.smooth = cfg.value("seam_smooth", stitch.smooth * step) / step;
+    stitch.seamHoles = cfg.value("seam_holes", false);
     stitch.device = cfg.value("device", -1); stitch.workers = workers;
     stitch.flatCell = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_cell", double(stitch.flatCell) * step) / step)));
     stitch.flatStart = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_start", double(stitch.flatStart) * step) / step)));

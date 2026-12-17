@@ -1043,7 +1043,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         auto& seam = solved[k];
         try {
             winding_field::seamShared(on[k], on[k + 1], strips[k], g, stride, seam);
-            winding_field::seamShare(g, seam);
+            winding_field::seamShare(g, seam, options.seamHoles);
         }
         catch (const std::exception& e) { failed[k] = "the seam of surfaces " + std::to_string(k) + " and " + std::to_string(k + 1) + " (of those given): " + e.what(); }
     });
