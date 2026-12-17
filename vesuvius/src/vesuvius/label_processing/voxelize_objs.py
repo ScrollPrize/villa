@@ -472,7 +472,7 @@ def main():
     )
     parser.add_argument(
         "--transform",
-        help="Path to JSON file containing an affine transform (3x4 or 4x4, row-major)",
+        help='Path to a JSON file whose "transformation_matrix" holds an affine transform (3x4 or 4x4, row-major)',
     )
     parser.add_argument(
         "--transform-axis-order",
