@@ -118,16 +118,19 @@ eval "$(scripts/macos_python_env.sh)"
 uv pip install .
 ```
 
-From `vesuvius/`, eval the same script (adjust the path) before
-`uv sync --extra models`. A default `uv sync` with Apple Clang now fails at
-the start of configure with this recipe instead of the OpenMP error.
+The `vesuvius` `models` environment locks a PyTorch with macOS wheels for
+Apple Silicon only. On Apple Silicon, run
+`eval "$(../volume-cartographer/scripts/macos_python_env.sh)"` and then
+`uv sync --extra models` from `vesuvius/`. A default `uv sync` with Apple
+Clang now fails at the start of configure with this recipe instead of the
+OpenMP error.
 
 `vc.grid_raycast` stays serial on macOS so it can load next to torch.
 `vc.volume`, `NormalSampler`, and `vc.fiber_trace` still pull Homebrew
 `libomp` through OpenCV/Ceres; importing them in the same process as a
 PyPI torch wheel aborts with `OMP: Error #15` unless that process sees a
 single runtime, for example
-`DYLD_LIBRARY_PATH=/opt/homebrew/opt/libomp/lib`. Flat ink inference does
+`DYLD_LIBRARY_PATH="$(brew --prefix libomp)/lib"`. Flat ink inference does
 not import those modules.
 
 #### Windows

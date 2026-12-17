@@ -15,6 +15,9 @@ if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
         "  scripts/build_macos.sh --install-deps --deps-only\n"
         "  eval \"$(scripts/macos_python_env.sh)\"\n"
         "  uv pip install .\n"
+        "From vesuvius/ (Apple Silicon), after the build_macos.sh step:\n"
+        "  eval \"$(../volume-cartographer/scripts/macos_python_env.sh)\"\n"
+        "  uv sync --extra models\n"
         "For the VC3D app: scripts/build_macos.sh --install-deps")
 endif()
 
