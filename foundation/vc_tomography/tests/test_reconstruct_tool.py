@@ -279,7 +279,7 @@ def test_a_mosaic_is_not_written_in_parts(tmp_path):
     geometry.write_text(json.dumps({"layout": {"scans": [{"name": "tile_A", "moved_on_stage": False}, {"name": "tile_B", "moved_on_stage": True}]}}))
     for extra in (["--part_of_z", "0", "8"], ["--scans", "tile_A"]):
         p = subprocess.run([str(TOOL), str(tmp_path / "projections"), "--set", f"geometry={geometry}", "--device", "cpu", "--z", "0", "4",
-                            *extra, "--out_root", str(tmp_path / "out"), "--tag", "t"],
+                            *extra, "--out_root", str(tmp_path / "out"), "--tag", extra[0][2:]],   # (a tag each: a refused run leaves its folder)
                            capture_output=True, text=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
         assert p.returncode and "a mosaic takes no --part_of_z or --scans" in p.stderr, p.stderr[-2000:]
 
