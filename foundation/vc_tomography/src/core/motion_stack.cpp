@@ -8,7 +8,6 @@
 
 namespace vc_tomography::motion {
 namespace {
-constexpr int depth = 2 * radius + 1;
 constexpr int subsample = 8;
 static_assert(side % kBackprojectTile == 0 && side % subsample == 0);
 
@@ -20,10 +19,8 @@ std::vector<double> scores(const std::vector<Site>& sites, const std::vector<flo
 }
 }  // namespace
 
-Stack::Stack(Device d, Pair p)
-    : device(d), pair(p), main_strip(d), other_strip(d), image(d), patches(d), differences(d), scratch(d), positions(d) {
-    for (int i = 0; i < depth; ++i) ring.emplace_back(d);
-}
+Stack::Stack(Device d, Pair p, std::vector<char> keep)
+    : device(d), pair(p), needed(std::move(keep)), main_strip(d), other_strip(d), image(d), patches(d), differences(d), positions(d) {}
 
 void Stack::prepare(int nr, int slices, int nx, int margin, const ChunkScan& main, const ChunkScan& other,
                     const std::vector<AngleBins>& bins, long first_bin) {
@@ -56,6 +53,7 @@ void Stack::prepare(int nr, int slices, int nx, int margin, const ChunkScan& mai
     // The even-sized FFT samples [-height/2, height/2). Require common
     // support symmetrically on both sides, including +height/2.
     const int rows = height + slices;
+    overlaps.resize(slices);
     const auto n = std::size_t(count) * rows * width;
     main_strip.ensure(n);
     other_strip.ensure(n);
@@ -68,8 +66,33 @@ void Stack::capture(int scan, int first, int n, const float* sums, const float* 
                          margin - height / 2, pair.seam - width / 2);
 }
 
-void Stack::store(int y, const float* data) { ring[y % depth].copy(data, std::size_t(count) * cols); }
-float* Stack::row(int y) { return ring[y % depth].data(); }
+// Keep the compact crossing measurements and release both detector
+// strips before the ramp and FBP allocate their working space.
+void Stack::finish_capture(const float* angles) {
+    for (std::size_t y = 0; y < overlaps.size(); ++y)
+        if (needed.empty() || needed[y])
+            overlaps[y] = measure(device, strips, int(y), count, angles + y * count, pair.advance);
+    strips = {};
+    main_strip.reset();
+    other_strip.reset();
+}
+
+void Stack::use_filtered(float* data, std::span<float> halo_weights, std::span<float> second_weights,
+                         std::span<float> ramp_padding) {
+    filtered = data;
+    halo = halo_weights;
+    second = second_weights;
+    padding = ramp_padding;
+}
+float* Stack::row(int y) { return filtered + std::size_t(y) * count * cols; }
+
+// The patch renders and unscaled neighbour differences never overlap in
+// time. The padding is at least one unscaled sinogram.
+float* Stack::temporary_image(std::size_t n) {
+    if (n <= padding.size()) return padding.data();
+    image.ensure(n);
+    return image.data();
+}
 
 std::vector<Site> Stack::candidates(const float* angles, const float* data, BackprojectParams bp) {
     // Only the survey is coarse. All fits, checks and output sample the
@@ -105,17 +128,17 @@ std::vector<float> Stack::render(const Plane& p, const std::vector<Site>& sites,
     bp.x0 = bp.y0 = 0;
     bp.tiles = tiles.data();
     bp.n_tiles = int(tiles.size());
-    image.ensure(std::size_t(n) * n);
+    auto* out = temporary_image(std::size_t(n) * n);
     const int nd = cols * int(bp.u_scale);
     if (g.views.empty()) {
-        VC_TOMOGRAPHY_ON(device, backproject, centre, p.angles, image.data(), count, nd, n, n, bp);
+        VC_TOMOGRAPHY_ON(device, backproject, centre, p.angles, out, count, nd, n, n, bp);
     } else {
-        VC_TOMOGRAPHY_ON(device, motion_backproject, centre, p.angles, image.data(), count, nd, n, n, bp, g.rays(), neighbours);
+        VC_TOMOGRAPHY_ON(device, motion_backproject, centre, p.angles, out, count, nd, n, n, bp, g.rays(), neighbours);
     }
     std::vector<float> host(sites.size() * side * side);
     positions.put(sites.data(), sites.size());
     patches.ensure(host.size());
-    VC_TOMOGRAPHY_ON(device, motion_patches, image.data(), n, positions.data(), int(sites.size()), patches.data());
+    VC_TOMOGRAPHY_ON(device, motion_patches, out, n, positions.data(), int(sites.size()), patches.data());
     patches.get(host.data(), host.size());
     return host;
 }
@@ -127,11 +150,18 @@ Neighbours Stack::neighbours(int y, const Geometry& g, const BackprojectParams& 
     const std::size_t samples = std::size_t(count) * cols;
     detail::Array<Column> columns(device);
     columns.put(g.columns.data(), cols);
-    differences.ensure(2 * radius * samples * os);
-    if (os > 1 || degree) scratch.ensure(samples);
+    // Each interpolated neighbour needs a contiguous plane. With the
+    // default 2x oversampling and sharpness weighting three fit in each
+    // weight buffer. Allocate only the shortfall for other settings.
+    const auto plane = samples * os;
+    const auto first = std::min<std::size_t>(2 * radius, halo.size() / plane);
+    const auto both = std::min<std::size_t>(2 * radius, first + second.size() / plane);
+    differences.ensure((2 * radius - both) * plane);
     for (int i = 0; i < 2 * radius; ++i) {
-        auto* dst = differences.data() + i * samples * os;
-        auto* diff = os > 1 || degree ? scratch.data() : dst;
+        const auto j = std::size_t(i);
+        auto* dst = j < first ? halo.data() + j * plane :
+                    j < both ? second.data() + (j - first) * plane : differences.data() + (j - both) * plane;
+        auto* diff = os > 1 || degree ? padding.data() : dst;
         VC_TOMOGRAPHY_ON(device, motion_difference, diff, row(y + i + int(i >= radius)), row(y + radius),
                          columns.data(), count, cols);
         result.delta[i] = detail::fbp_rows(device, diff, dst, count, cols, os, degree);
@@ -146,8 +176,8 @@ const char* Stack::project(int y, const float* angles, const float* weights, con
         VC_TOMOGRAPHY_ON(device, backproject, centre, angles, dst, count, nd, ny, nx, bp);
         return reason;
     };
-    if (!strips.main) return unchanged("insufficient_overlap");
-    const auto overlap = measure(device, strips, y, count, angles, pair.advance);
+    if (!active()) return unchanged("insufficient_overlap");
+    const auto& overlap = overlaps[y];
     if (overlap.samples.empty()) return unchanged("incomplete_turn");
     const auto sites = candidates(angles, row(y + radius), bp);
     std::vector<Site> test;

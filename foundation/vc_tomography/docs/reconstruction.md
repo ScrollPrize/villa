@@ -239,6 +239,7 @@ changed with `--set paganin.delta_beta=500`.
 | Key | Default | Meaning |
 |---|---|---|
 | `geometry` | `geometry.json` in the cache | the geometry calibration file to use |
+| `block_angles` | `500` | maximum angles gridded at once. Lower this to reduce temporary memory without dropping views. The reconstructor also limits the count by the number of detector rows and caps it at 128 during 3D motion calibration. |
 | `row_time_us` | measured | the camera's signed row time. Changing it regenerates cached geometry. An explicit geometry file takes precedence |
 | `sld` | none | correction for the scintillator's long-range glare, e.g. `fraction=0.43,length=170,outside=lit`, or `json=FILE` for a BM18 calibration file. The values must be measured for the detector (`evaluation/calibrate_sld.py`). |
 | `beam_divergence` | `true` | FBP follows the beam's divergence within the slice, when the calibration knows the source distance |
@@ -300,12 +301,15 @@ reconstruction, so an existing `geometry.json` can be reused without modificatio
 
 The fit supports equal-size detectors with TA on the left of HA in the merged
 projection. It needs a continuous turn of overlapping angular windows, each with
-128 views, 128 common columns and 32 detector rows of context on each side. It uses
-three neighbouring filtered rows on each side for vertical interpolation. This costs extra
-memory and reconstruction time, including for a cropped output. Explicitly short
-margins, missing beam geometry, split or binned angles, noise splits, band sampling
-and other backprojectors skip the fit. Single helices and mosaics keep their own
-geometry. The high-level `Reconstruction` API identifies the pair from the acquisition.
+128 views, 128 common columns and 32 detector rows of context on each side. Once the
+crossings are measured, the reconstructor releases the overlap strips and applies
+the ramp filter in place. Vertical interpolation uses three neighbouring filtered
+rows on each side and reuses the weight buffers for temporary storage. The extra
+rows still cost memory and reconstruction time, including for a cropped output.
+The fit is skipped if you specify a shorter margin or the beam geometry is missing.
+It is also disabled for split or binned angles, noise splits, band sampling and
+other backprojectors. Single helices and mosaics keep their own geometry.
+The high-level `Reconstruction` API identifies the pair from the acquisition.
 Callers constructing `ReconConfig` directly must set `motion_3d` for an HA/TA pair.
 
 Use `--set motion_3d=false` to reproduce the previous HA/TA geometry. In Python use

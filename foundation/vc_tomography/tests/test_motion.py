@@ -24,6 +24,15 @@ def test_fallback_keeps_unmodified_slices_and_debug_arrays(tmp_path, device, cou
     for k in ref:
         if isinstance(ref[k], np.ndarray):
             np.testing.assert_array_equal(ref[k], test[k], err_msg=k)
+    if count == 449:
+        # Measurements made before the ramp must stay indexed by height
+        # when the output mask skips the middle slice.
+        mask = np.ones(test["slices"].shape, dtype=np.uint8)
+        mask[1] = 0
+        kw = dict(mask=mask, uint8=(-.06, .29, True), float32=False)
+        masked = b.reconstruct(40, 43, timing=True, **kw)
+        assert masked["motion_3d"] == [reason, "empty", reason]
+        np.testing.assert_array_equal(masked["uint8"], a.reconstruct(40, 43, **kw))
     for override in (dict(angle_interp="nearest"), dict(fan_per_column=0.), dict(margin=0)):
         unsupported = recon(scans, device, **(cfg | override), motion_3d=True)
         assert not unsupported.info["motion_3d"]

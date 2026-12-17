@@ -54,8 +54,15 @@ std::pair<int, int> weight_vanishing_margins(const std::vector<float>& w, int ro
 // recordings of a line, two per turn, are then at most the rebalance's table: sino.hpp)
 constexpr int kMaxViewTurns = 16;
 
-// rows of the merged frame gridded at once (grid angles x rows of the stack): see Impl::run
-constexpr int kBlockRows = 24000;
+// Bound both angular workspaces and the reader's blocks. The motion
+// stack keeps six extra sinogram planes per weighting throughout gridding.
+// On full-width HA/TA pairs 128 views retained the throughput of larger
+// blocks while reducing the peak. This never changes the set of views.
+int block_angles(const ReconConfig& cfg, int height, bool motion) {
+    constexpr int kBlockRows = 24000;
+    const int limit = motion ? std::min(128, cfg.block_angles) : cfg.block_angles;
+    return std::max(1, std::min(limit, std::max(16, kBlockRows / std::max(1, height))));
+}
 
 struct ScanChunk {  // host data of one scan for the current chunk
     ChunkScan cs;
@@ -221,7 +228,7 @@ struct SliceReconstructor::Impl {
         return nearest ? slice_fbp_angles.data() + static_cast<std::size_t>(y) * chunk_rows : fbp_angles.data();
     }
     ChunkScan chunk_geometry(std::size_t s, int lo, int hi, int margin);
-    void set_filled_angles(const TurnHoles& holes);
+    void set_filled_angles(const TurnHoles& holes, int first_y = 0);
     void set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m);
     // exposure arc: taps of its inverse along the angle (empty: none), and the arc in grid angles
     std::vector<float> arc_taps;
@@ -333,8 +340,8 @@ struct SliceReconstructor::Impl {
         if (pf_thread.joinable()) pf_thread.join();
         if (cfg.device == Device::CUDA) release_device_scratch();   // (the kernels' thread_local scratch: see common.hpp)
     }
-    cuda::DeviceBuffer<float> R, RW, Wp, Aha, Bha, Atot, Btot, S, W, row, wrow, pad, slice, arc_d;
-    cuda::DeviceBuffer<float> R2, RW2, Wp2, Aha2, Bha2, Atot2, Btot2, W2, w2row, brow;   // (band-dependent weights)
+    cuda::DeviceBuffer<float> R, Aha, Bha, Atot, Btot, S, W, row, wrow, pad, slice, arc_d;
+    cuda::DeviceBuffer<float> RW2, Wp2, Aha2, Bha2, Atot2, Btot2, W2, w2row, brow;   // (band-dependent weights)
     cuda::DeviceBuffer<float> saved_overlap, overlap_gz;
     cuda::DeviceBuffer<overlap::Fit> overlap_fits;
     cuda::DeviceBuffer<float> Rr, RWr, R2r, RW2r;   // one row of scans' sums (rows of scans with the luminosity step)
@@ -373,15 +380,15 @@ struct SliceReconstructor::Impl {
     void filter_block(const FilterPipeline& P, float* R, int L, int H, int fm, const AccumParams& ap, Tick&& tick);
     // the chunk's sinogram (NR, DY, NX) and weights balanced: holes filled, opposite views weighted
     template <class Ops>
-    void balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only);
+    void balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only, int first_y);
     struct SliceBuffers {   // (NR, NX) rows of one slice, the padded rows, scratch
         float *row, *wrow, *w2row, *brow, *pad, *arc, *start, *start_w;
         const int32_t* opposite;   // slice_opposite in the backend's memory (views)
     };
     // the slices of the chunk for chain k: ramp filter x balanced weights per slice -> sink(k, y, row, wrow)
     template <class Ops, class Tick>
-    void slices(int k, const float* S, const float* W, const float* W2, int NR, int DY, int NX, bool sharp, const RampGeometry& rg,
-                const SliceBuffers& b, ChunkDebug* keep_filtered, bool measured_only,
+    void slices(int k, float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, const RampGeometry& rg,
+                SliceBuffers b, ChunkDebug* keep_filtered, bool measured_only,
                 const std::function<void(int, int, float*, float*)>& sink, Tick&& tick, motion::Stack* stack);
     bool raw_rows = false;  // sinks get the unfiltered rows (external backprojectors that filter themselves)
     // An external backprojector that starts from the slice's FBP (ExternalBackprojector::fbp_start; 0: none). run()
@@ -461,9 +468,9 @@ struct SliceReconstructor::Impl {
         }
         pinned.clear();
         pinned_next.clear();
-        R.reset(); RW.reset(); Wp.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
+        R.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
         row.reset(); wrow.reset(); pad.reset(); slice.reset(); arc_d.reset();
-        R2.reset(); RW2.reset(); Wp2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
+        RW2.reset(); Wp2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
         saved_overlap.reset(); overlap_fits.reset(); overlap_gz.reset();
         Rr.reset(); RWr.reset(); R2r.reset(); RW2r.reset();
         slice_host.reset(); slice_u8.reset(); slice_mask.reset(); slice_u8_host.reset();
@@ -899,7 +906,7 @@ void SliceReconstructor::prefetch_start(int h_lo, int h_hi) {
     auto& I = *impl_;
     if (h_hi <= h_lo || h_lo < I.doable.first || h_hi > I.doable.second) return;
     const int DY = h_hi - h_lo, m = I.margin, H = DY + 2 * m;
-    const int BL = std::max(1, std::min(I.cfg.block_angles, std::max(16, kBlockRows / std::max(1, H))));
+    const int BL = block_angles(I.cfg, H, I.cfg.motion_3d);
     const int NR = I.n_grid;
     constexpr std::size_t kMaxBytes = std::size_t{512} << 20;
     for (std::size_t s = 0; s < I.scans.size(); ++s) {
@@ -1169,13 +1176,13 @@ void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& c
 
 // A synthetic view belongs to the gap between its measured neighbours, even if its storage
 // slot is in another turn. Interpolate the neighbours' angular residuals across the gap.
-void SliceReconstructor::Impl::set_filled_angles(const TurnHoles& holes) {
+void SliceReconstructor::Impl::set_filled_angles(const TurnHoles& holes, int first_y) {
     const double step = 2 * M_PI / n_grid;
     for (std::size_t i = 0; i < holes.dst.size(); ++i) {
-        float* angles = slice_fbp_angles.data() + static_cast<std::size_t>(holes.height[i]) * chunk_rows;
+        float* angles = slice_fbp_angles.data() + static_cast<std::size_t>(first_y + holes.height[i]) * chunk_rows;
         const int dst = holes.dst[i], left = holes.left[i], right = holes.right[i];
         if (!arc_taps.empty())
-            arc_positions[static_cast<std::size_t>(holes.height[i]) * chunk_rows + dst] = std::numeric_limits<double>::quiet_NaN();
+            arc_positions[static_cast<std::size_t>(first_y + holes.height[i]) * chunk_rows + dst] = std::numeric_limits<double>::quiet_NaN();
         const int from_left = (dst - left % n_grid + n_grid) % n_grid;
         const int to_right = (right % n_grid - dst + n_grid) % n_grid;
         const double a = -angles[left] + from_left * step;
@@ -1606,11 +1613,11 @@ void SliceReconstructor::Impl::filter_block(const FilterPipeline& P, float* R, i
 }
 
 template <class Ops>
-void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only) {
+void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only, int first_y) {
     if (views) {
         TurnHoles holes;
         Ops::rebalance_turns(S, W, NR, DY, NX, n_grid, cfg.rot_center, holes);
-        set_filled_angles(holes);
+        set_filled_angles(holes, first_y);
     } else if (!measured_only) Ops::rebalance(S, W, NR, DY, NX, cfg.rot_center, cfg.legacy_reference);
     if (!sharp) return;
     // the balanced weights of the second set (the sinogram's holes are filled already)
@@ -1631,8 +1638,8 @@ void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, in
 }
 
 template <class Ops, class Tick>
-void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, const float* W2, int NR, int DY, int NX, bool sharp,
-                                      const RampGeometry& rg, const SliceBuffers& b, ChunkDebug* keep_filtered, bool measured_only,
+void SliceReconstructor::Impl::slices(int k, float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp,
+                                      const RampGeometry& rg, SliceBuffers b, ChunkDebug* keep_filtered, bool measured_only,
                                       const std::function<void(int, int, float*, float*)>& sink, Tick&& tick, motion::Stack* stack) {
     const std::size_t rown = static_cast<std::size_t>(NR) * NX;
     const int halo = stack ? motion::radius : 0;
@@ -1642,9 +1649,15 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
             for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -fbp_angles_of(y + halo)[i];
     }
     for (int y = 0; y < DY; ++y) {
-        Ops::gather(b.row, S, y, NR, DY, NX);
-        Ops::gather(b.wrow, W, y, NR, DY, NX);
-        if (sharp) Ops::gather(b.w2row, W2, y, NR, DY, NX);
+        if (stack) {   // already contiguous, so filter directly in the sinogram
+            b.row = S + y * rown;
+            b.wrow = W + y * rown;
+            if (sharp) b.w2row = W2 + y * rown;
+        } else {
+            Ops::gather(b.row, S, y, NR, DY, NX);
+            Ops::gather(b.wrow, W, y, NR, DY, NX);
+            if (sharp) Ops::gather(b.w2row, W2, y, NR, DY, NX);
+        }
         tick("ramp_gather");
         if (!arc_taps.empty()) {
             const int radius = static_cast<int>(arc_taps.size()) - 1;
@@ -1684,15 +1697,23 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
         }
         tick("ramp");
         if (stack) {
-            stack->store(y, b.row);
-            if (y < 2 * halo) continue;
-            Ops::gather(b.wrow, W, y - halo, NR, DY, NX);
-            sink(k, y - 2 * halo, stack->row(y - halo), b.wrow);
-        } else {
-            sink(k, y, b.row, b.wrow);
+            // Retain the requested weights at the front, freeing the
+            // halo planes at the end. All reads of earlier rows are done.
+            if (y >= halo && y < DY - halo) Ops::copy(W + (y - halo) * rown, b.wrow, rown);
+            continue;
         }
+        sink(k, y, b.row, b.wrow);
         start_rows = nullptr;
         tick("backproject");
+    }
+    if (stack) {
+        const int slices = DY - 2 * halo;
+        stack->use_filtered(S, {W + slices * rown, 2 * halo * rown}, {W2, sharp ? DY * rown : 0},
+                            {b.pad, std::size_t(NR) * rg.npad});
+        for (int y = 0; y < slices; ++y) {
+            sink(k, y, stack->row(y + halo), W + y * rown);
+            tick("backproject");
+        }
     }
 }
 
@@ -1819,22 +1840,58 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     // arrays of block angles x H rows x NX, with the raw windows and the rows' cache) stay about kBlockRows rows of
     // the merged frame whatever the chunk. (Measured on an RTX 5090, 102 rows of 3372 columns: 250 angles a block
     // take the time of 500 and 3.2 GB less of the device; 125 take 2.5 % longer.)
-    const int BL = std::max(1, std::min(cfg.block_angles, std::max(16, kBlockRows / std::max(1, H))));
+    const int BL = block_angles(cfg, H, stack != nullptr);
     const std::size_t blk = static_cast<std::size_t>(BL) * H * NX;
+    const std::size_t rown = static_cast<std::size_t>(NR) * NX;
+    const std::size_t pad_n = static_cast<std::size_t>(NR) * rg.npad;
     const std::size_t sino_n = static_cast<std::size_t>(NR) * DY * NX;
     const std::size_t output_n = static_cast<std::size_t>(NR) * (h_hi - h_lo) * NX;
+    // Motion needs several filtered sinograms simultaneously. Store each
+    // slice contiguously during gridding, so the ramp can overwrite its
+    // input and the motion fit can borrow those planes without a copy.
+    const auto crop = [&](auto ops, float* dst, const float* src, int g0, int L) {
+        if (!stack) return ops.crop(dst, src, g0, L, H, DY, m, NX);
+        for (int y = 0; y < DY; ++y)
+            ops.gather(dst + (std::size_t(y) * NR + g0) * NX, src, m - halo + y, L, H, NX);
+    };
     const auto keep = [&](std::vector<float>& dst, const float* src) {
         dst.resize(output_n);
         const auto span = std::size_t(h_hi - h_lo) * NX;
-        src += halo * NX;
+        if (stack) {   // debug arrays always use (angle, slice, column)
+            for (int y = 0; y < h_hi - h_lo; ++y) {
+                auto* target = dst.data() + std::size_t(y) * NX;
+                const auto* row = src + std::size_t(y + halo) * NR * NX;
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (gpu) {
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy2D(dst.data(), span * sizeof(float), src, std::size_t(DY) * NX * sizeof(float),
-                                                 span * sizeof(float), NR, cudaMemcpyDeviceToHost));
+                if (gpu) {
+                    VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy2D(target, span * sizeof(float), row, NX * sizeof(float),
+                                                         NX * sizeof(float), NR, cudaMemcpyDeviceToHost));
+                    continue;
+                }
+#endif
+                for (int i = 0; i < NR; ++i) std::copy_n(row + std::size_t(i) * NX, NX, target + i * span);
+            }
             return;
         }
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+        if (gpu) return CudaOps::to_host(dst.data(), src, output_n);
 #endif
-        for (int i = 0; i < NR; ++i) std::copy_n(src + std::size_t(i) * DY * NX, span, dst.data() + i * span);
+        CpuOps::to_host(dst.data(), src, output_n);
+    };
+    const auto rebalance = [&](auto ops, float* sino, float* weights, float* second) {
+        if (dbg && dbg->keep) { keep(dbg->sino, sino); keep(dbg->weights, weights); }
+        // Opposite-view balancing is independent at each height. Track
+        // the original height when filling gaps in the angular table.
+        const int rows = stack ? 1 : DY;
+        for (int y = 0; y < DY; y += rows) {
+            const auto off = std::size_t(y) * NR * NX;
+            balance<decltype(ops)>(sino + off, weights + off, sharp ? second + off : nullptr, NR, rows, NX, sharp, ap.measured_only, y);
+        }
+        if (dbg && dbg->keep) { keep(dbg->wbal, weights); dbg->filtered.resize(output_n); }
+        tick("rebalance");
+        if (stack) {
+            stack->finish_capture(fbp_angles_of(halo));
+            tick("motion_overlap");
+        }
     };
 
     if (!gpu) {
@@ -1853,8 +1910,9 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         std::vector<float> S(sino_n), Wc(sino_n), Wc2(sharp ? sino_n : 0);
         const bool by_row = I.rows_of_scans && cfg.luminosity_repartition != 0.f;
         const std::size_t lum_n = static_cast<std::size_t>(BL) * H;
-        std::vector<float> R(blk), RW(blk), Wp(blk), Aha(lum_n), Bha(lum_n), Atot(lum_n), Btot(lum_n);
-        std::vector<float> R2(sharp ? blk : 0), RW2(sharp ? blk : 0), Wp2(sharp ? blk : 0), Aha2(sharp ? lum_n : 0), Bha2(Aha2.size()),
+        // The ramp reuses RW for padding and R2 for the high band.
+        std::vector<float> R(blk), RW(std::max(blk, pad_n)), Wp(blk), Aha(lum_n), Bha(lum_n), Atot(lum_n), Btot(lum_n);
+        std::vector<float> R2(sharp ? std::max(blk, rown) : 0), RW2(sharp ? blk : 0), Wp2(sharp ? blk : 0), Aha2(sharp ? lum_n : 0), Bha2(Aha2.size()),
             Atot2(Aha2.size()), Btot2(Aha2.size());
         std::vector<float> Rr(by_row ? blk : 0), RWr(by_row ? blk : 0), R2r(by_row && sharp ? blk : 0), RW2r(by_row && sharp ? blk : 0);
         std::vector<float> saved_overlap(lum_n * common_columns.count());
@@ -1887,18 +1945,17 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             };
             grid_block<CpuOps>(L, H, chunks, gb, sharp, by_row, ap, filter_context, accumulate, [](std::size_t) {}, [] {}, tick);
             filter_block<CpuOps>(*sets[0], R.data(), L, H, fm, ap, tick);
-            CpuOps::crop(S.data(), R.data(), g0, L, H, DY, m - halo, NX);
-            CpuOps::crop(Wc.data(), RW.data(), g0, L, H, DY, m - halo, NX);
-            if (sharp) CpuOps::crop(Wc2.data(), RW2.data(), g0, L, H, DY, m - halo, NX);
+            crop(CpuOps{}, S.data(), R.data(), g0, L);
+            crop(CpuOps{}, Wc.data(), RW.data(), g0, L);
+            if (sharp) crop(CpuOps{}, Wc2.data(), RW2.data(), g0, L);
             tick("sino_crop");
         }
         for (auto& ch : chunks) std::vector<uint16_t>().swap(ch.raw);
-        if (dbg && dbg->keep) { keep(dbg->sino, S.data()); keep(dbg->weights, Wc.data()); }
-        balance<CpuOps>(S.data(), Wc.data(), Wc2.data(), NR, DY, NX, sharp, ap.measured_only);
-        if (dbg && dbg->keep) { keep(dbg->wbal, Wc.data()); dbg->filtered.resize(output_n); }
-        tick("rebalance");
-        const std::size_t rown = static_cast<std::size_t>(NR) * NX;
-        std::vector<float> row(rown), wrow(rown), w2row(sharp ? rown : 0), brow(sharp ? rown : 0), padded(static_cast<std::size_t>(NR) * rg.npad);
+        rebalance(CpuOps{}, S.data(), Wc.data(), Wc2.data());
+        const auto gather_n = stack ? 0 : rown;
+        std::vector<float> row(gather_n), wrow(gather_n), w2row(sharp ? gather_n : 0);
+        auto& padded = RW;
+        auto& brow = R2;
         arc_h.resize(arc_taps.empty() ? 0 : rown);
         if (I.fbp_start && raw_rows) I.start_h.resize(rown), I.start_wh.resize(rown);
         step("backproject");
@@ -2087,6 +2144,11 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         VC_TOMOGRAPHY_CUDA_CHECK(cudaEventRecord(ev_up[r], cs));
     };
     tick("upload_issue");
+    // Gridding finishes before any ramp or FBP. Even sweeps need only
+    // R again, so reuse the three later workspaces for this phase.
+    auto& RW = pad;
+    auto& Wp = up_d;
+    auto& R2 = brow;
     R.ensure(blk); RW.ensure(blk); Wp.ensure(blk);
     if (sharp) {
         R2.ensure(blk); RW2.ensure(blk); Wp2.ensure(blk); W2.ensure(sino_n);
@@ -2163,10 +2225,10 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                                                n_el * sizeof(float), cudaMemcpyDeviceToDevice));
         } else {
             filter_block<CudaOps>(*sets[0], R.data(), L, H, fm, ap, tick);
-            CudaOps::crop(S.data(), R.data(), g0, L, H, DY, m - halo, NX);
+            crop(CudaOps{}, S.data(), R.data(), g0, L);
         }
-        CudaOps::crop(W.data(), RW.data(), g0, L, H, DY, m - halo, NX);
-        if (sharp) CudaOps::crop(W2.data(), RW2.data(), g0, L, H, DY, m - halo, NX);
+        crop(CudaOps{}, W.data(), RW.data(), g0, L);
+        if (sharp) crop(CudaOps{}, W2.data(), RW2.data(), g0, L);
         tick("sino_crop");
     }
     if (!prefetched) {
@@ -2181,10 +2243,14 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         VC_TOMOGRAPHY_CUDA_CHECK(cudaDeviceSynchronize());
         step("backproject");
     }
-    const std::size_t rown = static_cast<std::size_t>(NR) * NX;
-    row.ensure(rown); wrow.ensure(rown); pad.ensure(static_cast<std::size_t>(NR) * rg.npad);
+    if (K == 1) rebalance(CudaOps{}, S.data(), W.data(), W2.data());
+    if (!stack) {
+        row.ensure(rown); wrow.ensure(rown);
+        if (sharp) w2row.ensure(rown);
+    }
+    pad.ensure(pad_n);
     if (views) d_opposite.upload(I.slice_opposite.data(), I.slice_opposite.size());
-    if (sharp) { w2row.ensure(rown); brow.ensure(rown); }
+    if (sharp) brow.ensure(rown);
     if (!arc_taps.empty()) arc_d.ensure(rown);
     if (I.fbp_start && raw_rows) I.start_d.ensure(rown), I.start_wd.ensure(rown);
     const SliceBuffers sb{row.data(), wrow.data(), w2row.data(), brow.data(), pad.data(), arc_d.data(), I.start_d.data(), I.start_wd.data(),
@@ -2193,20 +2259,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         slices<CudaOps>(k, S.data(), W.data(), W2.data(), NR, DY, NX, sharp, rg, sb, dbg && dbg->keep && K == 1 ? dbg : nullptr,
                         ap.measured_only, sink, tick, stack);
     };
-    if (K == 1) {
-        if (dbg && dbg->keep) {
-            keep(dbg->sino, S.data());
-            keep(dbg->weights, W.data());
-        }
-        balance<CudaOps>(S.data(), W.data(), W2.data(), NR, DY, NX, sharp, ap.measured_only);
-        if (dbg && dbg->keep) {
-            keep(dbg->wbal, W.data());
-            dbg->filtered.resize(output_n);
-        }
-        tick("rebalance");
-        chain_slices(0);
-        return;
-    }
+    if (K == 1) return chain_slices(0);
     // ---- sweep: shared weights, then per set: phase / log / crop from the cached intensity, slices
     std::vector<std::pair<int, int>> holes;
     TurnHoles tholes;
@@ -2504,7 +2557,13 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
         held.e = I.cfg.external.get();
     };
     std::unique_ptr<motion::Stack> stack;
-    if (I.cfg.motion_3d) stack = std::make_unique<motion::Stack>(I.cfg.device, I.pair);
+    if (I.cfg.motion_3d) {
+        // Skip the overlap FFTs for slices with no requested output.
+        std::vector<char> needed;
+        if (mask_tiles)
+            for (int y = 0; y < n; ++y) needed.push_back(set_tiles(y));
+        stack = std::make_unique<motion::Stack>(I.cfg.device, I.pair, std::move(needed));
+    }
     auto project = [&](int y, float* row, float* wrow, float* dst) {
         const float* centre = I.fbp_rows(row);
         if (stack) {

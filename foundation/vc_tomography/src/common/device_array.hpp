@@ -15,6 +15,12 @@ template <class T>
 class Array {
   public:
     explicit Array(Device device) : dev_(device) {}
+    void reset() {
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+        d_.reset();
+#endif
+        std::vector<T>().swap(h_);
+    }
     void ensure(std::size_t n) {
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         if (dev_ == Device::CUDA) {
