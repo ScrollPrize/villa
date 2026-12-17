@@ -89,6 +89,22 @@ Results are grouped by distance cut (`|round(measured separation)| <= 0, 1,
 Only the largest connected component is scored unless
 `largest_component_only` is false.
 
+### Scaffold evaluation
+
+`vc_wgraph scaffold CONFIG` scores solved windings against a solved scaffold
+through the scaffold x volume cross constraints (the `field_comparison` dump of
+`vc_scaffold_solve`). `reference` takes the `constraints`, `windings` and
+`pieces` of a `scaffold_reference`; `solves` maps labels to result stores;
+optional are `bands` (`[[lo, hi], ...]`, inclusive), `per_winding`, `search`
+(default 12) and `output` (JSON). A scaffold in pieces numbers every piece on
+its own, so each piece is scored at its own best offset: within `search`
+windings of its most frequent perpendicular residual, the offset that meets
+most of its sign constraints. Reported per solve: sign constraints met,
+perpendicular steps exact / off by one / off by more, each piece's offset
+against the largest piece, and sign constraints met by the scaffold fiber's
+placed winding (its scaffold winding plus its piece's offset). Volume fibers
+outside the solve's largest component are not scored.
+
 The store chain is `import → extract → hvb → sign → winding → uv`. `winding` consumes typed classification and normal-sign runs from its input store references, builds the existing fractional-target L1 graph, and runs the historic linear GPU IRLS solver (15 reweighting rounds, each CG run to convergence, epsilon .05 unless explicitly overridden). It records integer readout, continuous potential, connected component and residual metrics. These are point estimates, not calibrated winding probabilities. The IRLS solve runs in double precision: in single precision the CG loses the true residual once weakly attached groups (total weight far below 1) sit next to strongly weighted ones, as with `scaffold_reference`, and leaves those groups hundreds of windings off. Double precision costs about 200 MiB more GPU memory and 20 % more solve time on the full PHerc0332 graph (6.4 million constraints: 505 MiB, 7.7 s); a mixed scheme (double solution and residual, single-precision CG corrections) gave the same result at the same memory, so this choice is open to revisit for consumer GPUs. Every reweighting round's CG runs until its solution is within `cg_tolerance` (default `1e-4` windings) of solving its linear system, with no iteration limit: every 100 iterations it takes the true residual divided by the diagonal, the distance in windings one more Jacobi step would move a fiber, and stops once no fiber is further than that. A weakly attached group left behind shows there while it vanishes in the residual norm (full PHerc0332 graph with `scaffold_reference`: up to 6 windings per round in single precision). The recurrence residual is replaced by the true one at each check. A fixed iteration count either stopped rounds short of convergence or failed the solve (PHercParis4 dist5 free solve: 4,000 iterations left a fiber 0.11 windings off in round 5). The run records the largest node update, the largest solution range and the largest and total CG iteration counts (`irls_largest_node_update`, `irls_largest_solution_range`, `irls_largest_cg_iterations`, `irls_total_cg_iterations`). The former settings `cg` and `max_node_update` are rejected. No GT labels, spiral reference solution or external solver-source file is required. The measured geometry and umbilicus working-coordinate binding remain required inputs for seam transport.
 
 ### Winding inputs and weights

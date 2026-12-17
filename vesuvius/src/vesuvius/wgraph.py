@@ -152,6 +152,9 @@ def parser() -> argparse.ArgumentParser:
     crossings = subcommands.add_parser('crossings', help='score solved windings against the crossing measurements')
     crossings.add_argument('profile', metavar='JSON',
                            help='JSON with graph_store, winding settings, solves {label: store} and optional focus/output')
+    scaffold = subcommands.add_parser('scaffold', help='score solved windings against a solved scaffold, every piece at its own best offset')
+    scaffold.add_argument('profile', metavar='JSON',
+                          help='JSON with reference {constraints, windings, pieces}, solves {label: store}, optional bands/per_winding/search/output')
     handed = subcommands.add_parser('handedness', help="show or tag the scroll's winding direction on a store's umbilicus object")
     handed.add_argument('-i', '--input', dest='input_path', metavar='FILE', required=True, help='vcobj store with an umbilicus object')
     handed.add_argument('--set', dest='value', type=int, choices=(1, -1), help='tag the umbilicus with this winding handedness')
@@ -171,6 +174,11 @@ def main(argv=None) -> int:
         for label, report in evaluate(settings).items():
             print(tables(report, title=label))
             print()
+        return 0
+    if args.stage == 'scaffold':
+        from vesuvius.neural_tracing.fiber_trace_3d.fiber_scaffold_eval import run as evaluate, tables
+        settings = json.loads(Path(args.profile).read_text() if Path(args.profile).exists() else args.profile)
+        print(tables(evaluate(settings)))
         return 0
     if args.stage == 'handedness':
         from vesuvius.neural_tracing.fiber_trace_3d.fiber_graph_store import tag_store_handedness, store_handedness
