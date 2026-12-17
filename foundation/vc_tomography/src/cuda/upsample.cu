@@ -289,6 +289,21 @@ void resample_rows(float* rows, int n_rows, int n, const ResampleRow* row, const
     resample_rows_at(rows, n_rows, n, nullptr, row, g, stream);
 }
 
+__global__ void bspline_prefilter_adjoint_kernel(const float* in, float* out, int n_rows, int n, int degree) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_rows) return;
+    float* o = out + static_cast<size_t>(r) * n;
+    const float* i = in + static_cast<size_t>(r) * n;
+    if (o != i)
+        for (int k = 0; k < n; ++k) o[k] = i[k];
+    interp_core::bspline_prefilter_row_adjoint(o, n, degree);
+}
+
+void bspline_prefilter_adjoint(const float* in, float* out, int n_rows, int n, int degree, void* stream) {
+    bspline_prefilter_adjoint_kernel<<<(n_rows + 63) / 64, 64, 0, as_stream(stream)>>>(in, out, n_rows, n, degree);
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void bspline_prefilter_kernel(const float* in, float* out, int n_rows, int n, int degree) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_rows) return;
@@ -327,6 +342,63 @@ void upsample_rows(const float* in, float* out, int n_rows, int n, int os, void*
         cufft_check(cufftExecC2R(P.inv.bind(s), B, b), "C2R");
         crop_scale_kernel<<<grid_for(static_cast<size_t>(nr) * n * os), 256, 0, s>>>(b, out + static_cast<size_t>(r0) * n * os, nr, n * os, L * os,
                                                                                   1.f / static_cast<float>(L));
+    }
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+// the first nc bins of each row's spectrum (nco bins a row)
+__global__ void truncate_spectrum_kernel(const cufftComplex* B, cufftComplex* A, int n_rows, int nc, int nco, int L) {
+    const size_t total = static_cast<size_t>(n_rows) * nc;
+    VC_TOMOGRAPHY_GRID_STRIDE(k, total) {
+        cufftComplex v = B[(k / nc) * nco + k % nc];
+        if (k % nc == static_cast<size_t>(nc - 1) && (nc - 1) * 2 == L) v.y = 0.f;   // (the Nyquist bin of an even L: its real part alone)
+        A[k] = v;
+    }
+}
+struct UpsamplerAdjoint {
+    int L = 0, os = 0;
+    struct Plans { int rows = 0; CufftPlan fwd, inv; };
+    std::vector<Plans> plans;
+    Plans& plans_for(int rows, int l, int o) {
+        if (l != L || o != os) plans.clear();
+        L = l; os = o;
+        for (auto& p : plans)
+            if (p.rows == rows) return p;
+        if (plans.size() >= 2) plans.erase(plans.begin());
+        Plans p;
+        p.rows = rows;
+        int nl = L, nlo = L * os;
+        p.fwd.make(1, &nlo, CUFFT_R2C, rows, "plan R2C (upsample adjoint)");
+        p.inv.make(1, &nl, CUFFT_C2R, rows, "plan C2R (upsample adjoint)");
+        plans.push_back(std::move(p));
+        return plans.back();
+    }
+};
+}  // namespace
+
+void upsample_rows_adjoint(const float* in, float* out, int n_rows, int n, int os, void* stream) {
+    cudaStream_t s = as_stream(stream);
+    if (os == 1) {
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(out, in, sizeof(float) * n_rows * n, cudaMemcpyDeviceToDevice, s));
+        return;
+    }
+    thread_local UpsamplerAdjoint U;
+    thread_local ThreadScratch scratch(U);
+    const int L = upsample_fft_length(n), Lo = L * os, nc = L / 2 + 1, nco = Lo / 2 + 1;
+    FftScratch& scratch_fft = fft_scratch();
+    for (int r0 = 0; r0 < n_rows; r0 += kUpsampleBatch) {
+        const int nr = std::min(kUpsampleBatch, n_rows - r0);
+        UpsamplerAdjoint::Plans& P = U.plans_for(nr, L, os);
+        float* const b = grown(scratch_fft.real[1], static_cast<size_t>(nr) * Lo);
+        float* const a = grown(scratch_fft.real[0], static_cast<size_t>(nr) * L);
+        cufftComplex* const B = grown(scratch_fft.cplx[1], static_cast<size_t>(nr) * nco);
+        cufftComplex* const A = grown(scratch_fft.cplx[0], static_cast<size_t>(nr) * nc);
+        pad_rows_kernel<<<grid_for(static_cast<size_t>(nr) * Lo), 256, 0, s>>>(in + static_cast<size_t>(r0) * n * os, b, nr, n * os, Lo);
+        cufft_check(cufftExecR2C(P.fwd.bind(s), b, B), "R2C (upsample adjoint)");
+        truncate_spectrum_kernel<<<grid_for(static_cast<size_t>(nr) * nc), 256, 0, s>>>(B, A, nr, nc, nco, L);
+        cufft_check(cufftExecC2R(P.inv.bind(s), A, a), "C2R (upsample adjoint)");
+        crop_scale_kernel<<<grid_for(static_cast<size_t>(nr) * n), 256, 0, s>>>(a, out + static_cast<size_t>(r0) * n, nr, n, L, 1.f / static_cast<float>(L));
     }
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
 }

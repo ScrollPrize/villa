@@ -26,7 +26,8 @@ def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origi
     darks and flats by the ring current, a weight map from the flats with a taper at the detector's far edge and
     across the axis), and nothing knows yet that every ray passes through sample the tile does not see.
 
-    params: reconstruction parameters over the defaults here (fbp, the ramp filter alone).
+    params: reconstruction parameters over the defaults here (fbp, the ramp filter alone, sharpness weighting auto:
+    measured from the raw flats, off with a store's flats or reduced or binned frames).
     row_origin: moves the slices' numbering (rows); None numbers the slices from the record's height of this tile's middle
     frame on disk (the slice (rows - 1) / 2 is then about what the middle row saw there). Tiles that are to be
     compared slice by slice must be given one value (the result's "row_origin" of the first).
@@ -38,8 +39,8 @@ def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origi
     lower resolution (RawReader(reduce=): decoding 3.4, 12 and 44 times faster), the darks and flats taken
     through the same low-pass (calibration.at_resolution), and the whole geometry divided by 2^reduce, nothing
     added: slice h of a reduced reconstruction is slice h 2^reduce of the full one, and its pixel at (x, y) from
-    the axis is the full one's at (x, y) 2^reduce from the axis. The result's rot_center, where the axis lies in
-    the slice, is in reduced pixels. row_origin stays in stored rows.
+    the axis is the full one's at (x, y) 2^reduce from the axis. The result's rot_center is the detector column
+    of the axis in reduced pixels. The default slice extends to the farther detector edge. row_origin stays in stored rows.
     projections: the tile's group of a projection store (STORE.zarr/<tile>, made by vc_tomography_projections_zarr): the
     helix frames are read from its level `reduce` instead of the detector's files (values within one count of those). Darks
     and flats are read from the detector's files where those are on disk, and otherwise from the store's level.
@@ -57,19 +58,41 @@ def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origi
                                     int(reduce), log, str(projections or ""), int(bin))     # vc_tomography::tile_reconstructor
 
 
-def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0, projection_store=None, cache_dir=None, taper=200, levels=True, keep_tiles=False, log=print, rebin_angles="exposure", bin=1):
+def measure_reference(projections, cal, reference, slices, out=None, slack=200, rows=24, ratio=True, iterations=30, **kw):
+    """Where a reference stands against a mosaic (canvas_reconstruction's `reference`), measured at the mosaic's
+    `slices` from the tiles' rows and its own: its place, its pixel ratio and its height are those at which the
+    relation between its values and the tiles' leaves the least residual (MosaicReconstruction::measure_reference in
+    vc_tomography/mosaic.hpp). It starts from what `reference` gives, else `cal` holds, else the records say; slack:
+    how far its place may move from there [px of the mosaic's frames]; rows: heights of the reference tried either
+    side of where it starts. kw: as canvas_reconstruction takes (params: the projection filters the slices will be
+    reconstructed with).
+
+    Returns {"slices": one measurement per slice, "calibration": the mosaic's calibration text with the mean written
+    into it as "reference"}; with `out` that text is written there, and canvas_reconstruction(projections, out,
+    reference=dict(cal=...)) then takes the reference from where it was measured."""
+    from . import _core
+    rec = canvas_reconstruction(projections, cal, reference=dict(reference, slack=slack), **kw)
+    found = rec.measure_reference([int(h) for h in slices], int(rows), bool(ratio), int(iterations))
+    if out is not None:
+        _core.geometry_calibration_save(found["calibration"], str(out))
+    return found
+
+
+def canvas_reconstruction(projections, cal=None, device="cuda", params=None, reduce=0, projection_store=None, cache_dir=None, taper=0, levels=True, keep_tiles=False, log=print, rebin_angles="exposure", bin=1,
+                          reference=None, tile_family=None):
     """Reconstruct the whole mosaic with full-width filtered backprojection.
     Each tile's pipeline supplies measured rows in calibrated coordinates. The default uses all tiles
     for coarse structure and weights their fine detail by the exposure travel at each region's centre.
 
     cal: the joint geometry calibration of the mosaic's tiles (vc_tomography_calibration geometry on all of them:
     every scan's d and height against the anchor; a file with every place at nothing is refused), as text, a dict
-    or a path.
+    or a path. Omit cal and give tile_family and cache_dir to calibrate all <tile_family>_T<ring>-<position>
+    folders together and reuse their geometry.json on subsequent runs.
     projections: the folder of the tiles' scan folders (a master is taken from there when the calibration names it
     elsewhere). params: reconstruction parameters (filters, backprojector="fbp(...)", z_interp, ...). reduce,
     projection_store: frames at a half, a quarter or an eighth, from a projection store. bin: b > 1 reads every tile's
     frames in bins of b x b stored pixels, their mean (tile_reconstructor's bin). taper: stored columns at either
-    end of a tile's rows over which its weight falls to nothing. levels: one additive level per tile and slice from the
+    end of a tile's rows over which its weight falls to nothing (default 0, off). levels: one additive level per tile and slice from the
     rays two tiles share. keep_tiles: every tile's reconstructor kept between chunks (faster; each holds device memory).
 
     Each tile uses angle_interp="nearest" even if params specifies "views". Repeated turns contribute to
@@ -81,6 +104,18 @@ def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0
     "exposure" uses this grid and preferentially weights views with short exposure travel for
     fine detail in each tile disc. It uses ordinary measured-angle FBP when gates are unavailable.
 
+    reference: a scan of the whole sample on another detector at a coarser pixel, recorded in the same session, whose
+    rays complete the tiles' (vc_tomography/mosaic.hpp, "a reference"): a dict with `cal` (its own joint geometry
+    calibration: text, a dict or a path) and optionally `projections` (the folder of its scan folder), `scan` (its
+    name in that calibration; default its anchor), and where it stands: `ax`, `ay` (where its rotation axis passes
+    through the canvas [px of the mosaic's frames]), `pixel_ratio` (its pixel over the mosaic's), `height_um` (its
+    heights against the mosaic's). What is not given of these is taken from `cal` where measure_reference wrote it
+    ("reference"), else from the records, which do not measure it (the motors, the pixel sizes, the two detectors'
+    middle rows at one height). Further `slack` (how far measure_reference may move its place [px]), `taper` (columns
+    at either end of its rows), `share` (its weight, of a tile's), `curve` (False: a gain alone relates it to the
+    tiles), `air`. Frames at full resolution, rebin_angles "measured" or "exposure". Where it stands and what relates
+    its values to the tiles' are in .info() and .relations (per slice of the last chunk).
+
     Returns the reconstruction: .doable (slices [lo, hi)), .size (canvas pixels a side), .pixel_size_m, .info() (JSON
     text: the tiles' places on the canvas among it), .reconstruct(h_lo, h_hi, roi=None, debug=False) -> (n, ny, nx)
     float32 in 1 / cm with pixel (row, col) = (half + Y, half + X), and of the last chunk .levels and .angle_spread."""
@@ -88,13 +123,27 @@ def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0
     import os
 
     from . import _core
-    if isinstance(cal, dict):
+    if cal is None:
+        text = ""
+    elif isinstance(cal, dict):
         text = json.dumps(cal, default=float)
     elif isinstance(cal, (str, os.PathLike)) and os.path.exists(cal):
         with open(cal) as f:
             text = f.read()
     else:
         text = str(cal)
+    if reference is not None:
+        reference = dict(reference)
+        rcal = reference.pop("cal")
+        if isinstance(rcal, dict):
+            reference["geometry"] = json.dumps(rcal, default=float)
+        elif isinstance(rcal, (str, os.PathLike)) and os.path.exists(rcal):
+            with open(rcal) as f:
+                reference["geometry"] = f.read()
+        else:
+            reference["geometry"] = str(rcal)
+        if "projections" in reference:
+            reference["projections"] = str(reference["projections"])
     return _core.MosaicReconstruction(str(projections), text, device, json.dumps(params or {}, default=float), int(reduce), str(projection_store or ""), str(cache_dir or ""),
                                       int(taper), bool(levels), bool(keep_tiles), log, bool(rebin_angles),
-                                      rebin_angles if isinstance(rebin_angles, str) else "two_pass", int(bin))
+                                      rebin_angles if isinstance(rebin_angles, str) else "two_pass", int(bin), reference, str(tile_family or ""))

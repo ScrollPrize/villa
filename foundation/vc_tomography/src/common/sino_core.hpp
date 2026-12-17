@@ -35,6 +35,24 @@ HR_HD float angular_fir_at(const float* in, const float* support, int n_proj, in
     return v;
 }
 
+// A missing ray anywhere in the stencil leaves its centre unfiltered.
+// The centre plus differences preserves a constant exactly.
+HR_HD float view_fir_at(const float* in, const float* support, int n_proj, int n_cols, std::size_t i, const float* weights, int radius) {
+    const float centre = in[i];
+    const int j = static_cast<int>(i / n_cols);
+    if (j < radius || j >= n_proj - radius || (support && !(support[i] > 0.f))) return centre;
+    const float* w = weights + static_cast<std::size_t>(j) * (2 * radius);
+    float v = centre;
+    for (int k = 1; k <= radius; ++k) {
+        if (w[2 * k - 2] == 0.f && w[2 * k - 1] == 0.f) continue;
+        const std::size_t d = static_cast<std::size_t>(k) * n_cols;
+        if (support && (!(support[i - d] > 0.f) || !(support[i + d] > 0.f))) return centre;
+        v = add(v, mul(w[2 * k - 2], in[i - d] - centre));
+        v = add(v, mul(w[2 * k - 1], in[i + d] - centre));
+    }
+    return v;
+}
+
 // fill_from_turns (sino.hpp): the row whose sample k of the plane replaces that of row i (whose weight is 0): of the
 // rows a whole number of turns away, the one with the largest weight there (the nearest of equal ones, i + d before
 // i - d); -1: none has a weight

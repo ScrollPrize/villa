@@ -8,15 +8,21 @@
 #include "vc/core/util/PlaneSurface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 
+#include <vc_reader/zarr.hpp>
+#include <vc_reader/zarr_write.hpp>
+
 #include <opencv2/core.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <optional>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -87,6 +93,8 @@ private slots:
     void autoExtendGrowsAlongTheSheet();
     void autoExtendPreservesLazyChannelsWithoutResizing();
     void autoExtendReportsNormalFailures();
+    void foldBridgeSkipsUntracedAndGuardsGridJoins();
+    void foldBridgeManualGrowMatchesCliAndReportsRejectedVertices();
 };
 
 void TestManualAddExtend::paddingCoversOnlyTheMissingRoom()
@@ -703,7 +711,9 @@ void TestManualAddExtend::autoExtendGrowsAlongTheSheet()
     }
     for (const auto& step : result->steps) {
         QCOMPARE(step.stepsWithoutNormal, 0);
+        QCOMPARE(step.rejectedVertices, 0);
     }
+    QCOMPARE(result->rejectedVertices, 0);
 
     // Without normals every step counts as missing and the lines run straight.
     QuadSurface flat(flatSheet(6, 10, cv::Rect(0, 0, 10, 6)), cv::Vec2f(0.5f, 0.5f));
@@ -714,6 +724,8 @@ void TestManualAddExtend::autoExtendGrowsAlongTheSheet()
     QVERIFY2(none, status.c_str());
     // Each vertex queries the front normal and then the projection midpoint.
     QCOMPARE(none->steps[0].stepsWithoutNormal, 2 * 6 * 5);
+    QCOMPARE(none->steps[0].rejectedVertices, 0);
+    QCOMPARE(none->rejectedVertices, 0);
     QVERIFY(distance((*flat.rawPointsPtr())(3, 14), cv::Vec3f(14 * kSpacing, 3 * kSpacing, 100.0f)) < 1e-3f);
 }
 
@@ -1014,6 +1026,210 @@ void TestManualAddExtend::autoExtendReportsNormalFailures()
             QVERIFY(retry);
             QCOMPARE(retry->added, points.rows * options.cells);
         }
+    }
+}
+
+void TestManualAddExtend::foldBridgeSkipsUntracedAndGuardsGridJoins()
+{
+    // Base grid: 10 rows x 6 cols, valid on rows 5..9 across cols 0..5, plus col 0
+    // already extended in a prior round up through rows 2..4 (spacing 20 vx).
+    // Keep all coordinates strictly positive (>= 100) so row 0 lands well above z = 0.
+    cv::Mat_<cv::Vec3f> points(10, 6, kInvalid);
+    for (int row = 5; row < 10; ++row) {
+        for (int col = 0; col < 6; ++col) {
+            points(row, col) = cv::Vec3f(100.0f + col * 20.0f, 100.0f, 100.0f + row * 20.0f);
+        }
+    }
+    for (int row = 2; row < 5; ++row) {
+        points(row, 0) = cv::Vec3f(100.0f, 100.0f, 100.0f + row * 20.0f);
+    }
+
+    ManualAddTool::Config config = splineConfig();
+    config.sheetWalk.mode = ManualAddTool::SheetWalkMode::FoldBridge;
+    ManualAddTool tool;
+    QVERIFY(tool.begin(points, config));
+    QVERIFY(tool.beginExtension(ManualAddTool::ExtendSide::Up, 2));
+
+    const auto walk = tool.sheetWalk();
+    QVERIFY(walk.has_value());
+    const auto& fill = tool.fillVertices();
+    QCOMPARE(fill.size(), walk->origins.size() * static_cast<std::size_t>(walk->cells));
+
+    std::vector<cv::Vec3f> guess(fill.size());
+    std::vector<std::uint8_t> untraced(fill.size(), 0U);
+    for (std::size_t i = 0; i < walk->origins.size(); ++i) {
+        for (int k = 0; k < walk->cells; ++k) {
+            const std::size_t idx = i * static_cast<std::size_t>(walk->cells) + static_cast<std::size_t>(k);
+            guess[idx] = walk->origins[i] + walk->steps[i] * static_cast<float>(k + 1);
+            // Simulate a 248-vx tear on col 1 at k=1 against already-saved col 0 at row 3.
+            if (fill[idx].col == 1 && k == 1) {
+                guess[idx][1] += 248.0f;
+            }
+            // Mark col 5 explicitly untraced (e.g., FoldBridge rejected bend tail).
+            if (fill[idx].col == 5) {
+                untraced[idx] = 1U;
+            }
+        }
+    }
+
+    std::string status;
+    QVERIFY2(tool.applySheetWalk(walk->extensionId, guess, &status, &untraced), status.c_str());
+
+    const auto& preview = tool.previewPoints();
+    // Explicitly untraced col 5 must remain invalid and omitted from changedVertices().
+    for (int row = 3; row < 5; ++row) {
+        QVERIFY(!vc::geometry::validSurfacePoint(preview(row, 5)));
+    }
+    // Col 1 at row 3 (k=1) tore by 248 vx against already-saved (3, 0): must be omitted,
+    // while clean col 1 at row 4 (k=0) and clean cols 2..4 remain valid.
+    QVERIFY(vc::geometry::validSurfacePoint(preview(4, 1)));
+    QVERIFY(!vc::geometry::validSurfacePoint(preview(3, 1)));
+    QVERIFY(vc::geometry::validSurfacePoint(preview(3, 2)));
+    QVERIFY(vc::geometry::validSurfacePoint(preview(3, 3)));
+    QVERIFY(vc::geometry::validSurfacePoint(preview(3, 4)));
+
+    // changedVertices() must exclude all 3 omitted cells (2 on col 5 + 1 torn on col 1).
+    QCOMPARE(tool.changedVertices().size(), fill.size() - 3);
+    for (const auto& key : tool.changedVertices()) {
+        QVERIFY(vc::geometry::validSurfacePoint(preview(key.row, key.col)));
+    }
+}
+
+void TestManualAddExtend::foldBridgeManualGrowMatchesCliAndReportsRejectedVertices()
+{
+    // Build a small synthetic sparse surface-prediction Zarr volume (Z=120, Y=260, X=320)
+    // containing a clean horizontal ridge at y = 130 across all in-volume Z slices.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto volPath = std::filesystem::path(dir.path().toStdString()) / "foldbridge_vol";
+    constexpr int kZ = 120;
+    constexpr int kY = 260;
+    constexpr int kX = 320;
+    std::vector<std::uint8_t> voxels(static_cast<std::size_t>(kZ) * kY * kX, 0);
+    std::vector<std::uint8_t> slice2d(static_cast<std::size_t>(kY) * kX, 0);
+    for (int y = 0; y < kY; ++y) {
+        const float sdL1 = 0.5f * (static_cast<float>(y) - 130.0f);
+        const float val = 255.0f * std::exp(-0.5f * (sdL1 / 1.1f) * (sdL1 / 1.1f));
+        const auto byteVal = static_cast<std::uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+        if (byteVal != 0) {
+            std::fill_n(slice2d.data() + static_cast<std::size_t>(y) * kX, kX, byteVal);
+        }
+    }
+    for (int z = 0; z < kZ; ++z) {
+        std::copy(slice2d.begin(), slice2d.end(),
+                  voxels.begin() + static_cast<std::size_t>(z) * kY * kX);
+    }
+    vcr::zarr::CreateOptions create;
+    create.shape = {kZ, kY, kX};
+    create.chunks = {64, 64, 64};
+    create.compressor = "";
+    create.overwrite = true;
+    auto writer = vcr::zarr::Writer::create(volPath, create);
+    writer.writeRegion({0, 0, 0}, {kZ, kY, kX}, voxels.data());
+    auto opened = vcr::zarr::openArray(volPath.string(), {});
+    QVERIFY(opened.array != nullptr);
+
+    // Construct one partially rejected edge exercising all three rejection paths:
+    //  - row 0 (prior extension cols 5..10, diverging to y = 240 on cols 6..10):
+    //    extends into empty void at y = 240 -> 5/5 rejected by tracing;
+    //  - row 1 (col 4 -> cols 5..9 at z = 36): col 5 joins cleanly beside (0, 5),
+    //    while cols 6..9 tear by ~111 vx against (0, 6..9) -> 1 accepted, 4 rejected
+    //    by guardFoldBridgeFillJoins;
+    //  - rows 2..5 (col 4 -> cols 5..9 at z = 52..100): cleanly on ridge -> 20/20 accepted;
+    //  - row 6 (col 4 -> cols 5..9 at z = 136 >= 120): out of volume -> 5/5 rejected.
+    cv::Mat_<cv::Vec3f> initial(7, 11, kInvalid);
+    for (int row = 0; row < 7; ++row) {
+        const float z = (row == 6) ? 136.0f : (20.0f + 16.0f * static_cast<float>(row));
+        for (int col = 0; col < 5; ++col) {
+            initial(row, col) = cv::Vec3f(60.0f + 20.0f * static_cast<float>(col), 130.0f, z);
+        }
+    }
+    initial(0, 5) = cv::Vec3f(160.0f, 130.0f, 20.0f);
+    for (int col = 6; col <= 10; ++col) {
+        initial(0, col) = cv::Vec3f(60.0f + 20.0f * static_cast<float>(col), 240.0f, 20.0f);
+    }
+
+    constexpr int kCells = 5;
+    // 1. CLI path (autoExtendSurface)
+    QuadSurface cliSurface(initial.clone(), cv::Vec2f(0.5f, 0.5f));
+    segmentation::AutoExtendOptions cliOpts;
+    cliOpts.sides = {ManualAddTool::ExtendSide::Right};
+    cliOpts.cells = kCells;
+    cliOpts.rounds = 1;
+    cliOpts.threads = 2;
+    cliOpts.sheetWalk.mode = ManualAddTool::SheetWalkMode::FoldBridge;
+    cliOpts.sheetWalk.foldBridgePreset = ManualAddTool::FoldBridgePreset::Auto;
+    std::string cliStatus;
+    const auto cliResult = segmentation::autoExtendSurface(
+        cliSurface, {}, cliOpts, &cliStatus, opened.array.get());
+    QVERIFY2(cliResult.has_value(), cliStatus.c_str());
+    QCOMPARE(static_cast<int>(cliResult->steps.size()), 1);
+    const auto& step = cliResult->steps[0];
+    QCOMPARE(step.lines, 7);
+    QCOMPARE(step.stepsWithoutNormal, 0);
+    QCOMPARE(step.added, 21);
+    QCOMPARE(step.rejectedVertices, 14);
+    QCOMPARE(cliResult->added, 21);
+    QCOMPARE(cliResult->rejectedVertices, 14);
+
+    // 2. Manual Grow path (ManualAddTool + walkSheetExtension + applySheetWalk)
+    const auto padding = ManualAddTool::paddingForExtension(initial, ManualAddTool::ExtendSide::Right, kCells);
+    const auto padded = ManualAddTool::padPoints(initial, padding);
+    ManualAddTool::Config manualCfg = splineConfig();
+    manualCfg.sheetWalk = cliOpts.sheetWalk;
+    ManualAddTool tool;
+    QVERIFY(tool.begin(padded, manualCfg));
+    std::string manualStatus;
+    QVERIFY2(tool.beginExtension(ManualAddTool::ExtendSide::Right, kCells, std::nullopt, &manualStatus),
+             manualStatus.c_str());
+    const auto walk = tool.sheetWalk();
+    QVERIFY(walk.has_value());
+    const auto& fill = tool.fillVertices();
+    std::vector<cv::Vec3f> guess(fill.size());
+    const auto untracedBool = ManualAddTool::walkSheetExtension(
+        *walk, fill, {}, guess, 2u, opened.array.get());
+    std::vector<std::uint8_t> untracedMask(untracedBool.size(), 0U);
+    for (std::size_t i = 0; i < untracedBool.size(); ++i) {
+        untracedMask[i] = untracedBool[i] ? 1U : 0U;
+    }
+    QVERIFY2(tool.applySheetWalk(walk->extensionId, std::move(guess), &manualStatus, &untracedMask),
+             manualStatus.c_str());
+
+    // 3. Exact cell-for-cell parity between Manual Grow preview and CLI saved surface.
+    const auto& manualPoints = tool.previewPoints();
+    const auto& cliPoints = *cliSurface.rawPointsPtr();
+    QCOMPARE(manualPoints.size(), cliPoints.size());
+    QCOMPARE(static_cast<int>(tool.changedVertices().size()), step.added);
+    QCOMPARE(static_cast<int>(fill.size() - tool.changedVertices().size()), step.rejectedVertices);
+
+    for (int row = 0; row < cliPoints.rows; ++row) {
+        for (int col = 0; col < cliPoints.cols; ++col) {
+            const bool manualValid = vc::geometry::validSurfacePoint(manualPoints(row, col));
+            const bool cliValid = vc::geometry::validSurfacePoint(cliPoints(row, col));
+            QCOMPARE(manualValid, cliValid);
+            if (cliValid) {
+                QCOMPARE(manualPoints(row, col), cliPoints(row, col));
+            }
+        }
+    }
+
+    // Spot-check the specific accepted and rejected cells on both outputs:
+    // row 0 void tail rejected, row 1 col 5 kept / cols 6..9 rejected by join guard,
+    // rows 2..5 cols 5..9 accepted, row 6 out-of-volume rejected.
+    for (int col = 11; col <= 15; ++col) {
+        QVERIFY(!vc::geometry::validSurfacePoint(cliPoints(0, col)));
+    }
+    QVERIFY(vc::geometry::validSurfacePoint(cliPoints(1, 5)));
+    for (int col = 6; col <= 9; ++col) {
+        QVERIFY(!vc::geometry::validSurfacePoint(cliPoints(1, col)));
+    }
+    for (int row = 2; row <= 5; ++row) {
+        for (int col = 5; col <= 9; ++col) {
+            QVERIFY(vc::geometry::validSurfacePoint(cliPoints(row, col)));
+        }
+    }
+    for (int col = 5; col <= 9; ++col) {
+        QVERIFY(!vc::geometry::validSurfacePoint(cliPoints(6, col)));
     }
 }
 

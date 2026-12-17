@@ -11,6 +11,17 @@
 
 namespace vc_tomography::io {
 
+// a parameter as text (as Python's str() of it)
+inline std::string text_of(const Json& v) {
+    switch (v.type) {
+        case Json::String: return v.string;
+        case Json::Bool: return v.boolean ? "1" : "0";
+        case Json::Number: return v.whole ? v.text() : python_repr(v.number);
+        case Json::Null: return std::string();
+        default: return v.text();
+    }
+}
+
 // str.strip(): without leading and trailing whitespace
 inline std::string strip(const std::string& s) {
     const std::size_t a = s.find_first_not_of(" \t\n\r\f\v");

@@ -431,7 +431,7 @@ void Session::set_darks_flats_cache(const std::string& directory) { impl_->darks
 namespace {
 // The stored frames' dark and gain from the scan's reduced darks and flats (reduced_darks_flats, in `cache_dir`):
 // the gain the mean of the flat series that are not occluded, less the dark (at least 1, as make_flat_field's).
-FlatField flat_field_of(const DarksFlats& d) {
+FlatField flat_field_of(const DarksFlats& d, std::vector<double>* mean_flat) {
     FlatField ff;
     ff.rows = d.rows, ff.cols = d.cols;
     const std::size_t np = static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols), n = d.series();
@@ -451,7 +451,11 @@ FlatField flat_field_of(const DarksFlats& d) {
         kept += 1;
         for (std::size_t p = 0; p < np; ++p) flat[p] += d.flats[k * np + p];
     }
-    for (std::size_t p = 0; p < np; ++p) ff.gain[p] = static_cast<float>(std::max(1.0, flat[p] / kept - d.dark[p]));
+    for (std::size_t p = 0; p < np; ++p) {
+        flat[p] /= kept;
+        ff.gain[p] = static_cast<float>(std::max(1.0, flat[p] - d.dark[p]));
+    }
+    if (mean_flat) *mean_flat = std::move(flat);
     return ff;
 }
 }  // namespace
@@ -461,12 +465,12 @@ const FlatField& Session::flat_field(int scan) {
     if (ff) return *ff;
     // the stored frames' dark and gain: from the shared cache of reduced darks and flats where one is set, else
     // from every dark and flat frame (constructing a full-resolution Frames only when actually reading raw darks/flats)
-    const auto stored_flat_field = [&](Frames* stored) {
+    const auto stored_flat_field = [&](Frames* stored, std::vector<double>* mean_flat = nullptr) {
         if (!impl_->darks_flats_cache.empty())
-            return flat_field_of(reduced_darks_flats(open_scan(record(scan).path), impl_->darks_flats_cache));
-        if (stored) return make_flat_field(*stored);
+            return flat_field_of(reduced_darks_flats(open_scan(record(scan).path), impl_->darks_flats_cache), mean_flat);
+        if (stored) return make_flat_field(*stored, mean_flat);
         Frames full_frames(record(scan), impl_->threads);
-        return make_flat_field(full_frames);
+        return make_flat_field(full_frames, mean_flat);
     };
     if (impl_->bin > 1) {
         // binned: the dark and mean flat of the stored frames (of the store's level 0 where the frames are a store's),
@@ -498,19 +502,27 @@ const FlatField& Session::flat_field(int scan) {
     // At a reduced resolution: the stored dark and mean flat through the low-pass the frames' codestreams have
     // (darks and flats may be stored plain, and a flat reduced as the frames are divides their fixed pattern out).
     const Record& rec = record(scan);
-    int chunk_rows = 0;
+    int chunk_rows = 0, bit_depth = 16;
+    bool reversible = false;
     for (std::size_t i = 0; i < rec.stretches.size() && !chunk_rows; ++i) {
         if (rec.stretches[i].role != Role::Projection) continue;
         const Frames::Stored how = frames(scan).stored(static_cast<int>(i));
-        if (how.on_disk && how.compressed) chunk_rows = how.chunk_rows;
+        if (how.on_disk && how.compressed) {
+            chunk_rows = how.chunk_rows;
+            reversible = how.reversible;
+            bit_depth = how.bit_depth;
+        }
     }
     if (!chunk_rows) throw Error("calibration session: no projection stretch of " + rec.path + " is on disk as JPEG 2000: its frames hold no lower resolution");
-    const FlatField full = stored_flat_field(nullptr);
-    const std::vector<double> dark(full.dark.begin(), full.dark.end()), gain(full.gain.begin(), full.gain.end());
+    // Integer lifting is nonlinear. Reduce the flat counts and subtract the reduced dark.
+    std::vector<double> flat_or_gain;
+    const FlatField full = stored_flat_field(nullptr, reversible ? &flat_or_gain : nullptr);
+    const std::vector<double> dark(full.dark.begin(), full.dark.end());
+    if (!reversible) flat_or_gain.assign(full.gain.begin(), full.gain.end());
     FlatField reduced;
-    reduced.dark = at_resolution(dark.data(), 1, full.rows, full.cols, impl_->reduce, chunk_rows, &reduced.rows, &reduced.cols);
-    reduced.gain = at_resolution(gain.data(), 1, full.rows, full.cols, impl_->reduce, chunk_rows);
-    for (float& g : reduced.gain) g = std::max(1.0f, g);
+    reduced.dark = at_resolution(dark.data(), 1, full.rows, full.cols, impl_->reduce, chunk_rows, &reduced.rows, &reduced.cols, reversible, bit_depth);
+    reduced.gain = at_resolution(flat_or_gain.data(), 1, full.rows, full.cols, impl_->reduce, chunk_rows, nullptr, nullptr, reversible, bit_depth);
+    for (std::size_t i = 0; i < reduced.gain.size(); ++i) reduced.gain[i] = std::max(1.f, reduced.gain[i] - (reversible ? reduced.dark[i] : 0.f));
     if (reduced.rows != frames(scan).rows() || reduced.cols != frames(scan).cols()) throw Error("calibration session: the reduced dark and flat are not of the reduced frames' size");
     ff = std::make_unique<FlatField>(std::move(reduced));  // (the series' statistics are of the stored frames and are not kept)
     return *ff;

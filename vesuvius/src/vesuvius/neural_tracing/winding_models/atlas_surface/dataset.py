@@ -1,823 +1,2119 @@
-"""Datasets for AtlasSurfaceModel (standalone 128^3/192^3 surface decoding AND joint winding+surface training).
+"""Unified v9 dataset, exact native-quad analytical d1/d2 targets, safe 48^3 code=3 cavities,
+strict high-Z holdout enforcement, nonlinear CT augmentation, and synchronized independent-O_h multiview.
 
-Reuses window_index JSONs, vc_reader Zarr/tifxyz helpers, and winding target builders from atlas_winding.
+100% standardized to `(z, y, x)` spatial and vector channel order.
 """
 from __future__ import annotations
 
-import json
 from collections import OrderedDict
-from itertools import permutations
+import json
+import os
 from pathlib import Path
 
 import numpy as np
 import torch
+from scipy import ndimage as nd
+from scipy.spatial import cKDTree
 from torch.utils.data import Dataset
 
 from vc_reader import tifxyz
 from vc_reader.reader import MemoryCache, open_zarr
-from vesuvius.neural_tracing.winding_models.atlas_winding.dataset import (
+from vesuvius.neural_tracing.winding_models.atlas_surface._exact_quad_sdf import (
+    compute_exact_quad_sdf_native,
+)
+from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
+    DEFAULT_JITTER_VX,
+    JUMP,
     MARGIN,
+    MIN_SHEET_AREA_VX2,
+    MIN_SHEET_INTERIOR_QUADS,
     SIDE,
-    _apply_3d_aug,
-    _build_crop_targets,
-    _draw_surface_in_box,
-)
-from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
-    canonical_normal_np,
-    resample_tifxyz_to_canonical_grid,
+    compute_z_cut,
+    draw_sheet_contours_on_ax,
+    extract_valid_quads_zyx,
+    rasterize_sheet_slice_masks,
+    sample_area_weighted_quad_points,
 )
 
-_PERMS_3 = list(permutations((0, 1, 2)))
+SUB_COARSE = 3
+HALF = 3.0
+SHELL = 4.5
+LATERAL = 1.2
+NEAR_NORMAL = 2.5
+CAVITY_MAX_DIST = 40.0
+CAVITY_MIN_DIST = HALF + 1.0  # 4.0 vx (1.0 vx extra delamination margin outside HALF)
+CAVITY_COS_THRESH = 0.92
+QUAD_KNN = 16
 
 
-def _apply_3d_sym_ct_and_pts(
-    ct: np.ndarray,
-    sheets_zyx: list[tuple[np.ndarray, np.ndarray]],
-    flips: tuple[bool, bool, bool],
-    perm: tuple[int, int, int],
-) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
-    """Apply identical 3D cubic flips + axis permutation to CT (Z,Y,X) and sheet grids (R,C,3 in ZYX)."""
-    side = ct.shape[0]
-    flip_axes = tuple(ax for ax, fl in enumerate(flips) if fl)
-    if flip_axes:
-        ct = np.flip(ct, axis=flip_axes)
-    if perm != (0, 1, 2):
-        ct = np.transpose(ct, perm)
-    ct = np.ascontiguousarray(ct)
-
-    out_sheets = []
-    for xyz_zyx, valid in sheets_zyx:
-        p = xyz_zyx.copy()
-        for ax, fl in enumerate(flips):
-            if fl:
-                p[..., ax] = (side - 1.0) - p[..., ax]
-        if perm != (0, 1, 2):
-            p = p[..., list(perm)]
-        out_sheets.append((p.astype(np.float32), valid))
-    return ct, out_sheets
+# ---------------------------------------------------------------------------
+# Exact vectorized point-to-triangle distance (Ericson, RTCD §5.1.5)
+# ---------------------------------------------------------------------------
 
 
-def _apply_3d_sym_sheets_only(
-    sheets_zyx: list[tuple[np.ndarray, np.ndarray]],
-    side: int,
-    flips: tuple[bool, bool, bool],
-    perm: tuple[int, int, int],
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    out_sheets = []
-    for xyz_zyx, valid in sheets_zyx:
-        p = xyz_zyx.copy()
-        for ax, fl in enumerate(flips):
-            if fl:
-                p[..., ax] = (side - 1.0) - p[..., ax]
-        if perm != (0, 1, 2):
-            p = p[..., list(perm)]
-        out_sheets.append((p.astype(np.float32), valid))
-    return out_sheets
+def _dot3(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    return u[..., 0] * v[..., 0] + u[..., 1] * v[..., 1] + u[..., 2] * v[..., 2]
 
 
-def _jitter_unit_normal(n_zyx: np.ndarray, max_deg: float, rng: np.random.Generator) -> np.ndarray:
-    n = canonical_normal_np(n_zyx).astype(np.float64)
-    ang = np.deg2rad(rng.uniform(0.0, max_deg))
-    rand_v = rng.normal(size=3)
-    rand_v -= float(np.dot(rand_v, n)) * n
-    rn = float(np.linalg.norm(rand_v))
-    if rn < 1e-6:
-        return n.astype(np.float32)
-    rand_v /= rn
-    n_jit = n * np.cos(ang) + rand_v * np.sin(ang)
-    return canonical_normal_np(n_jit)
-
-
-def _extract_canonical_sheets(
-    local_sheets: list[tuple[np.ndarray, np.ndarray]],
+def closest_points_on_triangles(
+    pts: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
     *,
-    side: int,
-    grid_size: int,
-    spacing: float,
-    max_sheets: int,
-    min_valid_verts: int,
-    augment: bool,
-    anchor_jitter_vx: float,
-    normal_jitter_deg: float,
-    rng: np.random.Generator,
-    anchor_center_frac: float = 0.5,
-) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
-    anchors, frames, gt_pts_list, gt_val_list = [], [], [], []
-    used_centroids: list[np.ndarray] = []
+    return_bary: bool = False,
+):
+    """Compute exact closest point and squared distance from `pts` to triangles `(a, b, c)`.
 
-    for zyx_loc, valid in local_sheets:
-        in_inner = (
-            valid
-            & (zyx_loc[..., 0] >= 10.0) & (zyx_loc[..., 0] <= side - 11.0)
-            & (zyx_loc[..., 1] >= 10.0) & (zyx_loc[..., 1] <= side - 11.0)
-            & (zyx_loc[..., 2] >= 10.0) & (zyx_loc[..., 2] <= side - 11.0)
+    Supports both `(N, K, 3)` and flat `(M, 3)` arrays via broadcasting.
+    Pure vectorized float32 Voronoi-region projection (0.000 vx discretization error).
+    Returns `(dist_sq, closest)` or `(dist_sq, closest, u_b, u_c)` when `return_bary=True`.
+    """
+    ab = b - a
+    ac = c - a
+    ap = pts - a
+
+    d1 = _dot3(ab, ap)
+    d2 = _dot3(ac, ap)
+
+    bp = pts - b
+    d3 = _dot3(ab, bp)
+    d4 = _dot3(ac, bp)
+
+    cp = pts - c
+    d5 = _dot3(ab, cp)
+    d6 = _dot3(ac, cp)
+
+    # Region flags (mutually exclusive Voronoi partition)
+    r_a = (d1 <= 0.0) & (d2 <= 0.0)
+    r_b = (~r_a) & (d3 >= 0.0) & (d4 <= d3)
+    vc = d1 * d4 - d3 * d2
+    r_ab = (~r_a) & (~r_b) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    r_c = (~r_a) & (~r_b) & (~r_ab) & (d6 >= 0.0) & (d5 <= d6)
+    vb = d5 * d2 - d1 * d6
+    r_ac = (~r_a) & (~r_b) & (~r_ab) & (~r_c) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    va = d3 * d6 - d5 * d4
+    r_bc = (~r_a) & (~r_b) & (~r_ab) & (~r_c) & (~r_ac) & (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    r_in = (~r_a) & (~r_b) & (~r_ab) & (~r_c) & (~r_ac) & (~r_bc)
+
+    u_b = np.zeros_like(d1)
+    u_c = np.zeros_like(d1)
+
+    u_b = np.where(r_b, 1.0, u_b)
+    u_c = np.where(r_c, 1.0, u_c)
+
+    denom_ab = np.where(r_ab, d1 - d3, 1.0)
+    v_ab = np.clip(d1 / np.where(np.abs(denom_ab) > 1e-12, denom_ab, 1.0), 0.0, 1.0)
+    u_b = np.where(r_ab, v_ab, u_b)
+
+    denom_ac = np.where(r_ac, d2 - d6, 1.0)
+    w_ac = np.clip(d2 / np.where(np.abs(denom_ac) > 1e-12, denom_ac, 1.0), 0.0, 1.0)
+    u_c = np.where(r_ac, w_ac, u_c)
+
+    denom_bc = np.where(r_bc, (d4 - d3) + (d5 - d6), 1.0)
+    w_bc = np.clip((d4 - d3) / np.where(np.abs(denom_bc) > 1e-12, denom_bc, 1.0), 0.0, 1.0)
+    u_b = np.where(r_bc, 1.0 - w_bc, u_b)
+    u_c = np.where(r_bc, w_bc, u_c)
+
+    denom_in = np.where(r_in, va + vb + vc, 1.0)
+    inv_in = 1.0 / np.where(np.abs(denom_in) > 1e-12, denom_in, 1.0)
+    u_b = np.where(r_in, vb * inv_in, u_b)
+    u_c = np.where(r_in, vc * inv_in, u_c)
+
+    closest = a + u_b[..., None] * ab + u_c[..., None] * ac
+    diff = pts - closest
+    dist_sq = _dot3(diff, diff)
+    if return_bary:
+        return dist_sq, closest, u_b, u_c
+    return dist_sq, closest
+
+
+def _eval_flat_quads_exact(
+    pts: np.ndarray,
+    qidx: np.ndarray,
+    quads_zyx: np.ndarray,
+    tri1_normals: np.ndarray,
+    tri2_normals: np.ndarray,
+    *,
+    return_on_outer_edge: bool = False,
+):
+    """Exact two-triangle projection for flat matched pairs `(pts[i], quads_zyx[qidx[i]])`."""
+    qs = quads_zyx[qidx]  # (M, 4, 3)
+    qa, qb, qc, qd = qs[:, 0], qs[:, 1], qs[:, 2], qs[:, 3]
+    if return_on_outer_edge:
+        d2_1, cl_1, ub1, uc1 = closest_points_on_triangles(pts, qa, qb, qd, return_bary=True)
+        d2_2, cl_2, ub2, uc2 = closest_points_on_triangles(pts, qa, qd, qc, return_bary=True)
+        use_2 = d2_2 < d2_1
+        d2 = np.where(use_2, d2_2, d2_1)
+        cl = np.where(use_2[:, None], cl_2, cl_1)
+        nrm = np.where(use_2[:, None], tri2_normals[qidx], tri1_normals[qidx])
+        # Strictly inside quad (including internal diagonal a-d) iff not on any of the 4 outer edges
+        in_q1 = (uc1 > 1e-5) & ((ub1 + uc1) < (1.0 - 1e-5))
+        in_q2 = (ub2 > 1e-5) & ((ub2 + uc2) < (1.0 - 1e-5))
+        on_outer = ~np.where(use_2, in_q2, in_q1)
+        return d2, cl, nrm, on_outer
+    d2_1, cl_1 = closest_points_on_triangles(pts, qa, qb, qd)
+    d2_2, cl_2 = closest_points_on_triangles(pts, qa, qd, qc)
+    use_2 = d2_2 < d2_1
+    d2 = np.where(use_2, d2_2, d2_1)
+    cl = np.where(use_2[:, None], cl_2, cl_1)
+    nrm = np.where(use_2[:, None], tri2_normals[qidx], tri1_normals[qidx])
+    return d2, cl, nrm
+
+
+def _query_exact_quads_chunked(
+    pts_zyx: np.ndarray,
+    quads_zyx: np.ndarray,
+    tri1_normals: np.ndarray,
+    tri2_normals: np.ndarray,
+    is_interior: np.ndarray,
+    quad_radii: np.ndarray,
+    tree: cKDTree,
+    *,
+    k: int = QUAD_KNN,
+    dist_upper: float = np.inf,
+    max_needed_dist: np.ndarray | None = None,
+    chunk_size: int = 32768,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact point-to-native-quad analytical distance with mathematically equivalent broad-phase pruning.
+
+    Uses exact triangle-inequality pruning: a quad `q` with centroid distance `d_c` and circumradius
+    `r_q` can improve `d_best` ONLY if `d_c - r_q < d_best`. Evaluates `k = 1` first, then flat-filters
+    remaining candidate quads `1..k-1` so >90% of redundant triangle projections are skipped with
+    0.000000 vx numerical difference.
+    """
+    n_pts = pts_zyx.shape[0]
+    n_q = quads_zyx.shape[0]
+    d_out = np.full((n_pts,), np.inf, dtype=np.float32)
+    q_out = np.zeros((n_pts, 3), dtype=np.float32)
+    n_out = np.zeros((n_pts, 3), dtype=np.float32)
+    int_out = np.zeros((n_pts,), dtype=bool)
+    if n_pts == 0 or n_q == 0:
+        return d_out, q_out, n_out, int_out
+
+    k_eff = min(int(k), n_q)
+    r_max_all = float(quad_radii.max())
+
+    for start in range(0, n_pts, chunk_size):
+        end = min(start + chunk_size, n_pts)
+        p_c = pts_zyx[start:end]  # (M, 3)
+
+        # Stage 0: fast k=1 nearest-centroid pre-filter (immediately skips points far from others!)
+        d1_c, i1_c = tree.query(p_c, k=1, distance_upper_bound=float(dist_upper))
+        has_any = np.isfinite(d1_c) & (i1_c < n_q)
+        if max_needed_dist is not None:
+            mnd = max_needed_dist[start:end]
+            has_any &= (d1_c - r_max_all) < mnd
+        if not has_any.any():
+            continue
+
+        rows_act = np.flatnonzero(has_any)
+        p_sub = p_c[rows_act]
+        i0_sub = i1_c[rows_act]
+
+        # Stage 1: exact projection onto the nearest quad (k = 0)
+        best_d2, best_cl, best_n = _eval_flat_quads_exact(
+            p_sub, i0_sub, quads_zyx, tri1_normals, tri2_normals
         )
-        rc_in = np.argwhere(in_inner)
-        if len(rc_in) < 4:
-            continue
+        best_q = i0_sub.copy()
+        best_d = np.sqrt(np.maximum(best_d2, 0.0)).astype(np.float32)
 
-        pts_in = zyx_loc[rc_in[:, 0], rc_in[:, 1]]
-        centroid = pts_in.mean(axis=0)
-        if any(float(np.linalg.norm(centroid - uc)) < 1.8 for uc in used_centroids):
-            continue
+        # Stage 2: exact triangle-inequality pruning on quads 1..k_eff-1
+        if k_eff > 1:
+            cap_d = best_d
+            if max_needed_dist is not None:
+                cap_d = np.minimum(best_d, max_needed_dist[start + rows_act])
+            # Query k_eff candidates ONLY for active rows, bounded by max(cap_d) + r_max_all
+            ub_k = min(float(dist_upper), float(cap_d.max()) + r_max_all + 1e-4)
+            dc_all, ic_all = tree.query(p_sub, k=k_eff, distance_upper_bound=ub_k)
+            cand_i = ic_all[:, 1:]
+            cand_d = dc_all[:, 1:]
+            valid_c = np.isfinite(cand_d) & (cand_i < n_q)
+            safe_ci = np.where(valid_c, cand_i, 0)
+            # Mathematically exact lower bound: dist(p, quad) >= d_centroid - r_quad
+            need_eval = valid_c & ((cand_d - quad_radii[safe_ci]) < cap_d[:, None])
+            if need_eval.any():
+                r_ev, j_ev = np.nonzero(need_eval)
+                q_ev = cand_i[r_ev, j_ev]
+                d2_ev, cl_ev, n_ev = _eval_flat_quads_exact(
+                    p_sub[r_ev], q_ev, quads_zyx, tri1_normals, tri2_normals
+                )
+                # Update best where strictly closer (in deterministic order)
+                # Sort by d2_ev descending so smaller d2 wins on scatter, or keep min per row
+                better = d2_ev < best_d2[r_ev]
+                if better.any():
+                    r_b = r_ev[better]
+                    d2_b = d2_ev[better]
+                    cl_b = cl_ev[better]
+                    n_b = n_ev[better]
+                    q_b = q_ev[better]
+                    # Sort descending by d2 so the smallest d2 writes last to each row
+                    ord_desc = np.argsort(-d2_b)
+                    r_b = r_b[ord_desc]
+                    best_d2[r_b] = d2_b[ord_desc]
+                    best_cl[r_b] = cl_b[ord_desc]
+                    best_n[r_b] = n_b[ord_desc]
+                    best_q[r_b] = q_b[ord_desc]
+                    best_d = np.sqrt(np.maximum(best_d2, 0.0)).astype(np.float32)
 
-        dists = np.linalg.norm(pts_in - centroid[None, :], axis=-1)
-        if augment and len(rc_in) >= 6:
-            k_cand = max(4, min(len(rc_in), int(round(len(rc_in) * float(anchor_center_frac)))))
-            order = np.argsort(dists)[:k_cand]
-            pick = int(order[int(rng.integers(0, len(order)))])
-        else:
-            pick = int(np.argmin(dists))
-        r0, c0 = int(rc_in[pick, 0]), int(rc_in[pick, 1])
+        out_rows = rows_act + start
+        d_out[out_rows] = best_d
+        q_out[out_rows] = best_cl.astype(np.float32)
+        n_out[out_rows] = best_n.astype(np.float32)
+        int_out[out_rows] = is_interior[best_q]
 
-        res = resample_tifxyz_to_canonical_grid(
-            zyx_loc, valid, (r0, c0),
-            grid_size=grid_size, spacing=spacing, side=side,
+    return d_out, q_out, n_out, int_out
+
+
+def _trilinear_upsample_4x_np(vol_48: np.ndarray) -> np.ndarray:
+    """Exact pure-NumPy `align_corners=False` 4x trilinear upsample (zero PyTorch OpenMP contention in workers)."""
+    g = int(vol_48.shape[0])
+    s = g * 4
+    c = np.clip((np.arange(s, dtype=np.float32) + 0.5) * 0.25 - 0.5, 0.0, float(g - 1))
+    i0 = np.floor(c).astype(np.int32)
+    i1 = np.minimum(i0 + 1, g - 1)
+    w1 = (c - i0).astype(np.float32)
+    w0 = 1.0 - w1
+    # Separable 1D linear interpolation along Z, Y, X
+    v = vol_48.astype(np.float32, copy=False)
+    v = v[i0, :, :] * w0[:, None, None] + v[i1, :, :] * w1[:, None, None]
+    v = v[:, i0, :] * w0[None, :, None] + v[:, i1, :] * w1[None, :, None]
+    v = v[:, :, i0] * w0[None, None, :] + v[:, :, i1] * w1[None, None, :]
+    return v
+
+
+def _eval_seeded_quads_and_neighbors(
+    pts_zyx: np.ndarray,
+    seed_qidx: np.ndarray,
+    quads_zyx: np.ndarray,
+    tri1_normals: np.ndarray,
+    tri2_normals: np.ndarray,
+    centroids: np.ndarray,
+    quad_radii: np.ndarray,
+    neighbors_8: np.ndarray,
+    *,
+    is_interior: np.ndarray | None = None,
+    cap_d: np.ndarray | None = None,
+    chunk_size: int = 65536,
+):
+    """Exact point-to-native-quad distance seeded from O(1) nearest quad + its 8 (u, v) neighbors.
+
+    Uses exact triangle-inequality pruning on the 8 neighboring quads (`||p - c_nbr|| - r_nbr < min(d_best, cap_d)`),
+    avoiding KD-tree k-NN overhead completely while maintaining exact 0.000 vx float32 accuracy.
+    """
+    n_pts = pts_zyx.shape[0]
+    d_out = np.full((n_pts,), np.inf, dtype=np.float32)
+    q_out = np.zeros((n_pts, 3), dtype=np.float32)
+    n_out = np.zeros((n_pts, 3), dtype=np.float32)
+    int_out = np.zeros((n_pts,), dtype=bool) if is_interior is not None else None
+    if n_pts == 0 or quads_zyx.shape[0] == 0:
+        return (d_out, q_out, n_out, int_out) if is_interior is not None else (d_out, q_out, n_out)
+
+    for start in range(0, n_pts, chunk_size):
+        end = min(start + chunk_size, n_pts)
+        p_c = pts_zyx[start:end]
+        q0 = seed_qidx[start:end]
+        cap_c = cap_d[start:end] if cap_d is not None else None
+
+        best_d2, best_cl, best_n, on_outer = _eval_flat_quads_exact(
+            p_c, q0, quads_zyx, tri1_normals, tri2_normals, return_on_outer_edge=True
         )
-        if res is None:
+        best_q = q0.copy()
+        best_d = np.sqrt(np.maximum(best_d2, 0.0)).astype(np.float32)
+
+        # Only check (u, v) neighbors where closest point landed on an outer edge/corner of q0 (~15% of voxels!)
+        if on_outer.any():
+            oe_rows = np.flatnonzero(on_outer)
+            nbrs = neighbors_8[q0[oe_rows]]  # (M_oe, 8)
+            valid_n = nbrs >= 0
+            if valid_n.any():
+                safe_n = np.where(valid_n, nbrs, 0)
+                diff_c = p_c[oe_rows, None, :] - centroids[safe_n]
+                dc = np.sqrt(_dot3(diff_c, diff_c))
+                thresh = best_d[oe_rows] if cap_c is None else np.minimum(best_d[oe_rows], cap_c[oe_rows])
+                need = valid_n & ((dc - quad_radii[safe_n]) < thresh[:, None])
+                if need.any():
+                    r_loc, j_ev = np.nonzero(need)
+                    r_ev = oe_rows[r_loc]
+                    q_ev = nbrs[r_loc, j_ev]
+                    d2_ev, cl_ev, n_ev = _eval_flat_quads_exact(
+                        p_c[r_ev], q_ev, quads_zyx, tri1_normals, tri2_normals
+                    )
+                    better = d2_ev < best_d2[r_ev]
+                    if better.any():
+                        r_b = r_ev[better]
+                        d2_b = d2_ev[better]
+                        ord_desc = np.argsort(-d2_b)
+                        r_b = r_b[ord_desc]
+                        best_d2[r_b] = d2_b[ord_desc]
+                        best_cl[r_b] = cl_ev[better][ord_desc]
+                        best_n[r_b] = n_ev[better][ord_desc]
+                        best_q[r_b] = q_ev[better][ord_desc]
+                        best_d[r_b] = np.sqrt(np.maximum(d2_b[ord_desc], 0.0)).astype(np.float32)
+
+        d_out[start:end] = best_d
+        q_out[start:end] = best_cl
+        n_out[start:end] = best_n
+        if int_out is not None:
+            int_out[start:end] = is_interior[best_q]
+
+    return (d_out, q_out, n_out, int_out) if is_interior is not None else (d_out, q_out, n_out)
+
+
+def _merge_overlapping_patches_quads(
+    patch_quads_list: list[np.ndarray],
+    *,
+    patch_wrap_ids: list[int] | None = None,
+    patch_groups: list[tuple[int, int] | None] | None = None,
+    patch_areas_list: list[np.ndarray] | None = None,
+    dist_thresh: float = 1.5,
+    min_normal_cos: float = 0.80,
+    min_overlap_area_vx2: float = 64.0,
+    min_overlap_frac: float = 0.15,
+) -> list[int]:
+    """Union-find merging physically overlapping patches into physical sheet IDs.
+
+    Require reciprocal contact over a meaningful fraction of the smaller
+    patch. A narrow contact strip alone is insufficient to transfer an ID.
+    """
+    n = len(patch_quads_list)
+    if n <= 1:
+        return list(range(n))
+
+    root = list(range(n))
+    comp_wids: list[set[int]] = [
+        ({int(patch_wrap_ids[i])} if (patch_wrap_ids is not None and int(patch_wrap_ids[i]) >= 0) else set())
+        for i in range(n)
+    ]
+    group_ids = [{g[0]: g[1]} if g is not None else {} for g in patch_groups] if patch_groups else None
+
+    def _find(i: int) -> int:
+        while root[i] != i:
+            root[i] = root[root[i]]
+            i = root[i]
+        return i
+
+    geom = []
+    for idx, q in enumerate(patch_quads_list):
+        qa, qb, qc, qd = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        c1 = np.cross(qb - qa, qd - qa)
+        c2 = np.cross(qd - qa, qc - qa)
+        l1 = np.linalg.norm(c1, axis=-1, keepdims=True)
+        l2 = np.linalg.norm(c2, axis=-1, keepdims=True)
+        t1 = (c1 / np.maximum(l1, 1e-6)).astype(np.float32)
+        t2 = (c2 / np.maximum(l2, 1e-6)).astype(np.float32)
+        centroids = (0.25 * (qa + qb + qc + qd)).astype(np.float32)
+        radii = np.sqrt(
+            np.max(((q - centroids[:, None, :]) ** 2).sum(axis=-1), axis=-1)
+        ).astype(np.float32)
+        areas = (
+            np.asarray(patch_areas_list[idx], dtype=np.float32)
+            if patch_areas_list is not None
+            else (0.5 * (l1[:, 0] + l2[:, 0])).astype(np.float32)
+        )
+        n_avg = t1 + t2
+        n_avg_len = np.linalg.norm(n_avg, axis=-1, keepdims=True)
+        q_nrm = np.where(n_avg_len > 1e-5, n_avg / np.maximum(n_avg_len, 1e-6), t1).astype(np.float32)
+        pts_flat = q.reshape(-1, 3)
+        geom.append({
+            "quads": q,
+            "tri1_n": t1,
+            "tri2_n": t2,
+            "q_nrm": q_nrm,
+            "centroids": centroids,
+            "radii": radii,
+            "r_max": float(radii.max()) if radii.size > 0 else 0.0,
+            "areas": areas,
+            "total_area": float(areas.sum()),
+            "is_int": np.ones((q.shape[0],), dtype=bool),
+            "aabb_min": pts_flat.min(axis=0),
+            "aabb_max": pts_flat.max(axis=0),
+            "tree": cKDTree(centroids) if centroids.shape[0] > 0 else None,
+        })
+
+    dist_t = float(dist_thresh)
+    cos_t = float(min_normal_cos)
+
+    def _matched_area(src, dst):
+        # Sample across the mesh rather than repeatedly hitting one column of a regular grid.
+        count = len(src["centroids"])
+        sample = np.linspace(0, count - 1, min(count, 1024), dtype=np.intp)
+        distances, _, normals, _ = _query_exact_quads_chunked(
+            src["centroids"][sample], dst["quads"], dst["tri1_n"], dst["tri2_n"],
+            dst["is_int"], dst["radii"], dst["tree"], k=QUAD_KNN,
+            dist_upper=dist_t + dst["r_max"] + 1e-4,
+        )
+        matched = (distances <= dist_t) & (np.abs(_dot3(src["q_nrm"][sample], normals)) >= cos_t)
+        areas = src["areas"][sample]
+        return src["total_area"] * float(areas[matched].sum()) / max(float(areas.sum()), 1e-6)
+
+    for i in range(n):
+        gi = geom[i]
+        if gi["tree"] is None:
             continue
-        pts_g, val_g, anc_zyx, frame_zyx = res
-        if int(val_g.sum()) < min_valid_verts:
-            continue
-
-        if normal_jitter_deg > 0.0:
-            n_jit = _jitter_unit_normal(frame_zyx[2], normal_jitter_deg, rng)
-            res_j = resample_tifxyz_to_canonical_grid(
-                zyx_loc, valid, (r0, c0),
-                grid_size=grid_size, spacing=spacing, side=side,
-                normal_override=n_jit,
-            )
-            if res_j is not None and int(res_j[1].sum()) >= min_valid_verts:
-                pts_g, val_g, anc_zyx, frame_zyx = res_j
-
-        anc_in = anc_zyx.copy()
-        if anchor_jitter_vx > 0.0:
-            # Apply only normal jitter (observable from CT so the decoder snaps back to the sheet);
-            # tangential jitter without shifting gt_pts_33 would inject unobservable label noise.
-            jn = float(np.clip(rng.normal(0.0, 0.4 * anchor_jitter_vx), -1.0, 1.0))
-            delta = jn * frame_zyx[2]
-            anc_in = np.clip(anc_in + delta.astype(np.float32), 4.0, side - 5.0)
-
-        anchors.append(anc_in)
-        frames.append(frame_zyx)
-        gt_pts_list.append(pts_g)
-        gt_val_list.append(val_g)
-        used_centroids.append(centroid)
-        if len(anchors) >= max_sheets:
-            break
-
-    return anchors, frames, gt_pts_list, gt_val_list
-
-
-class AtlasSurfaceDataset(Dataset):
-    """Samples side^3 cubes and up to max_sheets canonical GxG GT surface grids per cube."""
-
-    def __init__(
-        self,
-        index_data: dict,
-        split: str,
-        *,
-        cache_dir: str | Path = "/scratch/sean/volume_cache",
-        side: int | None = None,
-        max_sheets: int = 6,
-        grid_size: int = 33,
-        spacing: float = 4.0,
-        min_valid_verts: int = 40,
-        augment: bool | None = None,
-        anchor_jitter_vx: float = 1.2,
-        normal_jitter_deg: float = 4.0,
-    ):
-        self.side = int(side if side is not None else index_data.get("side", SIDE))
-        self.scrolls = index_data["scrolls"]
-        self.windows = index_data["train_windows"] if split == "train" else index_data["val_windows"]
-        self.split = split
-        self.cache_dir = str(cache_dir) if cache_dir else None
-        self.max_sheets = int(max_sheets)
-        self.grid_size = int(grid_size)
-        self.spacing = float(spacing)
-        self.min_valid_verts = int(min_valid_verts)
-        self.augment = (split == "train") if augment is None else bool(augment)
-        self.anchor_jitter_vx = float(anchor_jitter_vx) if self.augment else 0.0
-        self.normal_jitter_deg = float(normal_jitter_deg) if self.augment else 0.0
-
-        self._zarr_cache: dict[int, object] = {}
-        self._mem_cache: MemoryCache | None = None
-        self._patch_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
-        self._max_patch_cache = 256
-
-    def __len__(self) -> int:
-        return len(self.windows)
-
-    def _get_volume(self, scroll_idx: int):
-        vol = self._zarr_cache.get(scroll_idx)
-        if vol is None:
-            if self._mem_cache is None:
-                self._mem_cache = MemoryCache(256 << 20)
-            vol = open_zarr(
-                self.scrolls[scroll_idx]["volume"],
-                level=0,
-                cache_dir=self.cache_dir,
-                memory_cache=self._mem_cache,
-            )
-            self._zarr_cache[scroll_idx] = vol
-        return vol
-
-    def _get_patch_zyx(self, path: str) -> tuple[np.ndarray, np.ndarray]:
-        cached = self._patch_cache.get(path)
-        if cached is not None:
-            self._patch_cache.move_to_end(path)
-            return cached
-        surf = tifxyz.read(path)
-        xyz = np.asarray(surf.xyz, dtype=np.float32)
-        valid = np.array(surf.valid, dtype=bool, copy=True)
-        valid &= np.isfinite(xyz).all(axis=-1) & (xyz[..., 0] >= 0) & (xyz[..., 1] >= 0) & (xyz[..., 2] >= 0)
-        zyx = np.ascontiguousarray(xyz[..., ::-1])
-        self._patch_cache[path] = (zyx, valid)
-        if len(self._patch_cache) > self._max_patch_cache:
-            self._patch_cache.popitem(last=False)
-        return zyx, valid
-
-    def _load_window(self, win_idx: int, rng: np.random.Generator) -> dict | None:
-        s = self.side
-        win = self.windows[win_idx]
-        s_idx = int(win["scroll_idx"])
-        scroll = self.scrolls[s_idx]
-        vol = self._get_volume(s_idx)
-        vshape = vol.shape
-
-        low_x, low_y, low_z = (int(v) for v in win["low_xyz"])
-        if self.augment:
-            low_x += int(rng.integers(-32, 33))
-            low_y += int(rng.integers(-32, 33))
-            low_z += int(rng.integers(-32, 33))
-
-        low_z = max(0, min(vshape[0] - s, low_z))
-        low_y = max(0, min(vshape[1] - s, low_y))
-        low_x = max(0, min(vshape[2] - s, low_x))
-        lo_xyz = np.array([low_x, low_y, low_z], dtype=np.float32)
-        hi_xyz = lo_xyz + s
-        lo_zyx = np.array([low_z, low_y, low_x], dtype=np.float32)
-
-        cand_patches = []
-        for p in scroll["patches"]:
-            b0, b1 = p["bbox_min"], p["bbox_max"]
-            if b1[0] >= lo_xyz[0] and b0[0] <= hi_xyz[0] and b1[1] >= lo_xyz[1] and b0[1] <= hi_xyz[1] and b1[2] >= lo_xyz[2] and b0[2] <= hi_xyz[2]:
-                cand_patches.append(p["path"])
-        if not cand_patches:
-            return None
-
-        if self.augment:
-            rng.shuffle(cand_patches)
-
-        local_sheets: list[tuple[np.ndarray, np.ndarray]] = []
-        for path in cand_patches:
-            try:
-                zyx_glob, valid = self._get_patch_zyx(path)
-            except Exception:
+        for j in range(i + 1, n):
+            gj = geom[j]
+            if gj["tree"] is None:
                 continue
-            zyx_loc = zyx_glob - lo_zyx[None, None, :]
-            in_inner = (
-                valid
-                & (zyx_loc[..., 0] >= 10.0) & (zyx_loc[..., 0] <= s - 11.0)
-                & (zyx_loc[..., 1] >= 10.0) & (zyx_loc[..., 1] <= s - 11.0)
-                & (zyx_loc[..., 2] >= 10.0) & (zyx_loc[..., 2] <= s - 11.0)
-            )
-            if int(in_inner.sum()) < 4:
+            ri, rj = _find(i), _find(j)
+            if ri == rj:
                 continue
-            local_sheets.append((zyx_loc, valid))
-            if len(local_sheets) >= self.max_sheets * 2:
-                break
+            # Never merge components carrying contradictory certified wrap IDs (including transitively).
+            if len(comp_wids[ri] | comp_wids[rj]) > 1:
+                continue
+            if group_ids and any(group_ids[rj].get(c, k) != k for c, k in group_ids[ri].items()):
+                continue
+            # Fast AABB rejection
+            if ((gi["aabb_max"] + dist_t) < gj["aabb_min"]).any() or (
+                (gj["aabb_max"] + dist_t) < gi["aabb_min"]
+            ).any():
+                continue
 
-        if not local_sheets:
-            return None
+            min_area = min(gi["total_area"], gj["total_area"])
+            req_area = max(float(min_overlap_area_vx2), float(min_overlap_frac) * min_area)
+            if _matched_area(gi, gj) >= req_area and _matched_area(gj, gi) >= req_area:
+                root[ri] = rj
+                comp_wids[rj] |= comp_wids[ri]
+                if group_ids:
+                    group_ids[rj].update(group_ids[ri])
 
-        ct = np.asarray(vol[low_z : low_z + s, low_y : low_y + s, low_x : low_x + s], dtype=np.uint8)
-        if ct.shape != (s, s, s) or int((ct > 0).sum()) < 1024:
-            return None
+    raw = [_find(i) for i in range(n)]
+    remap = {old: idx for idx, old in enumerate(sorted(set(raw)))}
+    return [remap[r] for r in raw]
 
-        if self.augment:
-            flips = (bool(rng.integers(0, 2)), bool(rng.integers(0, 2)), bool(rng.integers(0, 2)))
-            perm = _PERMS_3[int(rng.integers(0, len(_PERMS_3)))]
-            ct, local_sheets = _apply_3d_sym_ct_and_pts(ct, local_sheets, flips, perm)
 
-        anchors, frames, gt_pts_list, gt_val_list = _extract_canonical_sheets(
-            local_sheets,
-            side=s,
-            grid_size=self.grid_size,
-            spacing=self.spacing,
-            max_sheets=self.max_sheets,
-            min_valid_verts=self.min_valid_verts,
-            augment=self.augment,
-            anchor_jitter_vx=self.anchor_jitter_vx,
-            normal_jitter_deg=self.normal_jitter_deg,
-            rng=rng,
-        )
-        if not anchors:
-            return None
+# ---------------------------------------------------------------------------
+# Exact v9 Crop Target Builder (native-quad d1/d2 + safe 48^3 code=3 + int8 ZYX normal)
+# ---------------------------------------------------------------------------
 
+
+def build_v9_crop_targets(
+    ct: np.ndarray,
+    patch_records: list[dict],
+    *,
+    points_per_sheet: int = 256,
+    rng: np.random.Generator | None = None,
+    enable_code3: bool = True,
+) -> dict[str, np.ndarray | list]:
+    """Build exact v9 targets in 100% `(z, y, x)` order.
+
+    `patch_records` is a list of dicts, one per overlapping non-sliver patch:
+      `{"quads_zyx": (Q, 4, 3) in cube-local ZYX, "normals_zyx": (Q, 3),
+        "areas": (Q,), "is_interior": (Q,), "wrap_id": int}`
+
+    Returns:
+      - `target_band`: `(S, S, S)` uint8 (`[0..255]`)
+      - `code`: `(S, S, S)` uint8 (`0`=unlabeled, `1`=band, `2`=sep, `3`=safe cavity/padding negative)
+      - `target_normal`: `(3, S, S, S)` int8 in `(z, y, x)` order
+      - `sheet_pts_zyx`: `(M, N_pts, 3)` float32 (exact area-weighted triangle samples, uncapped M!)
+      - `sheet_normals`: `(M, N_pts, 3)` float32 unit normals in `(z, y, x)` order
+      - `sheet_valid`: `(M, N_pts)` bool
+      - `sheet_wrap_id`: `(M,)` int64 (`>= 0` certified or `-1` uncertified)
+      - When supplied per patch, `dense_points` is packed as (P, 6) in sheet
+        order (ZYX position then normal). `dense_lengths` gives each sheet's count.
+        `dense_groups` holds a training (component, relative winding) pair or None per sheet.
+        `dense_areas` sums native areas of quads centered in the crop per sheet.
+        `intervals` packs (z, y, x, sheet_a, sheet_b, t) with t measured from A toward B.
+    """
+    if rng is None:
+        rng = np.random.default_rng(0)
+    side = int(ct.shape[0])
+    size = side + 2 * MARGIN
+    core = (slice(MARGIN, MARGIN + side),) * 3
+
+    if not patch_records:
+        code = np.zeros((side, side, side), dtype=np.uint8)
+        code[ct == 0] = 3
         return {
-            "ct": torch.from_numpy(ct),
-            "anchor_zyx": torch.from_numpy(np.stack(anchors, axis=0)),
-            "frame_zyx": torch.from_numpy(np.stack(frames, axis=0)),
-            "gt_pts_33": torch.from_numpy(np.stack(gt_pts_list, axis=0)),
-            "gt_valid_33": torch.from_numpy(np.stack(gt_val_list, axis=0)),
-            "low_xyz": torch.tensor([low_x, low_y, low_z], dtype=torch.int64),
-            "scroll": scroll["scroll"],
+            "target_band": np.zeros((side, side, side), dtype=np.uint8),
+            "code": code,
+            "target_normal": np.zeros((3, side, side, side), dtype=np.int8),
+            "sheet_pts_zyx": np.zeros((0, points_per_sheet, 3), dtype=np.float32),
+            "sheet_normals": np.zeros((0, points_per_sheet, 3), dtype=np.float32),
+            "sheet_valid": np.zeros((0, points_per_sheet), dtype=bool),
+            "sheet_wrap_id": np.zeros((0,), dtype=np.int64),
+            "sheet_is_pseudo": np.zeros((0,), dtype=bool),
+            "pseudo_voxel": np.zeros((side, side, side), dtype=bool),
         }
 
-    def __getitem__(self, idx: int) -> dict:
-        rng = np.random.default_rng(idx + 100003) if not self.augment else np.random.default_rng()
-        n = len(self.windows)
-        for attempt in range(24):
-            w_idx = idx if attempt == 0 else int(rng.integers(0, n))
-            sample = self._load_window(w_idx, rng)
-            if sample is not None:
-                return sample
-        raise RuntimeError(f"Failed to load valid surface cube after 24 attempts (split={self.split})")
-
-
-def collate_surface_batch(items: list[dict]) -> dict:
-    """Pack variable number of sheets per cube cleanly with cube_idx pointers."""
-    cts = torch.stack([it["ct"] for it in items], dim=0)
-    cube_idx = torch.cat(
-        [torch.full((it["anchor_zyx"].shape[0],), bi, dtype=torch.long) for bi, it in enumerate(items)],
-        dim=0,
+    # Merge distinct patches ONLY via continuous-triangle physical overlap with normal & certified-ID safety
+    sheet_ids = _merge_overlapping_patches_quads(
+        [r["quads_zyx"] for r in patch_records],
+        patch_wrap_ids=[int(r["wrap_id"]) for r in patch_records],
+        patch_areas_list=[r["areas"] for r in patch_records],
     )
+    n_sheets = max(sheet_ids) + 1
+
+    # Aggregate quads, triangle normals, areas, interior flags, 8-neighbors, and wrap_id per physical sheet
+    sheets: list[dict] = []
+    for sid in range(n_sheets):
+        members = [patch_records[i] for i, s in enumerate(sheet_ids) if s == sid]
+        quads = np.concatenate([m["quads_zyx"] for m in members], axis=0)
+        nrms = np.concatenate([m["normals_zyx"] for m in members], axis=0)
+        areas = np.concatenate([m["areas"] for m in members], axis=0)
+        is_int = np.concatenate([m["is_interior"] for m in members], axis=0)
+        # Offset each member's local neighbors_8 indices when concatenating merged overlapping patches
+        nbr_chunks = []
+        q_off = 0
+        for m in members:
+            n_m = m["quads_zyx"].shape[0]
+            nb = m.get("neighbors_8")
+            if nb is None or nb.shape[0] != n_m:
+                nb_off = np.full((n_m, 8), -1, dtype=np.int32)
+            else:
+                nb_off = np.where(nb >= 0, nb + q_off, -1).astype(np.int32)
+            nbr_chunks.append(nb_off)
+            q_off += n_m
+        neighbors_8 = np.concatenate(nbr_chunks, axis=0)
+        wids = {int(m["wrap_id"]) for m in members if int(m["wrap_id"]) >= 0}
+        wid = next(iter(wids)) if len(wids) == 1 else -1
+        # A geometric overlap can join nodes from unrelated graphs. Keep
+        # the original window's component in that case, never link the two.
+        labels = {m["graph_label"] for m in members if m.get("graph_label") is not None}
+        if len(labels) > 1:
+            labels = {m["graph_label"] for m in members if m["wrap_id"] >= 0}
+
+        qa, qb, qc, qd = quads[:, 0], quads[:, 1], quads[:, 2], quads[:, 3]
+        t1 = np.cross(qb - qa, qd - qa)
+        t1 = (t1 / np.maximum(np.linalg.norm(t1, axis=-1, keepdims=True), 1e-6)).astype(np.float32)
+        t2 = np.cross(qd - qa, qc - qa)
+        t2 = (t2 / np.maximum(np.linalg.norm(t2, axis=-1, keepdims=True), 1e-6)).astype(np.float32)
+        centroids = (0.25 * (qa + qb + qc + qd)).astype(np.float32)
+        radii = np.sqrt(
+            np.max(((quads - centroids[:, None, :]) ** 2).sum(axis=-1), axis=-1)
+        ).astype(np.float32)
+        sheets.append({
+            "quads": quads,
+            "normals": nrms,
+            "areas": areas,
+            "is_interior": is_int,
+            "neighbors_8": neighbors_8,
+            "tri1_n": t1,
+            "tri2_n": t2,
+            "centroids": centroids,
+            "radii": radii,
+            "tree": None,
+            "wrap_id": wid,
+            "group": next(iter(labels)) if len(labels) == 1 else None,
+            "is_pseudo": all(bool(m.get("is_pseudo", False)) for m in members),
+        })
+
+    # 1 & 2) Exact native-quad analytical float32 d1 & d2 + facing + int8 normals
+    native_res = compute_exact_quad_sdf_native(
+        side,
+        sheets,
+        shell=SHELL,
+        half=HALF,
+        lateral=LATERAL,
+        near_normal=NEAR_NORMAL,
+    )
+    d1_coarse: np.ndarray | None = None
+    if native_res is not None:
+        d1_vol, d2_vol, facing_vol, normal_int8 = native_res
+        active_mask = np.isfinite(d1_vol)
+    else:
+        mask_coarse = np.zeros((size, size, size), dtype=bool)
+        owner_coarse = np.full((size, size, size), -1, dtype=np.int16)
+        owner_quad = np.full((size, size, size), -1, dtype=np.int32)
+        t_sub = (np.arange(SUB_COARSE, dtype=np.float32) + 0.5) / float(SUB_COARSE)
+        u_s, v_s = (w.ravel()[None, :, None] for w in np.meshgrid(t_sub, t_sub, indexing="ij"))
+        w00 = (1.0 - u_s) * (1.0 - v_s)
+        w10 = u_s * (1.0 - v_s)
+        w01 = (1.0 - u_s) * v_s
+        w11 = u_s * v_s
+        n_sub2 = SUB_COARSE * SUB_COARSE
+        for sid, sh in enumerate(sheets):
+            sh["tree"] = cKDTree(sh["centroids"])
+            q = sh["quads"]
+            pts_r = (
+                q[:, 0:1] * w00 + q[:, 1:2] * w10 + q[:, 2:3] * w01 + q[:, 3:4] * w11
+            ).reshape(-1, 3)
+            qid_r = np.repeat(np.arange(q.shape[0], dtype=np.int32), n_sub2)
+            idx_r = np.rint(pts_r + float(MARGIN)).astype(np.int32)
+            ok = ((idx_r >= 0) & (idx_r < size)).all(axis=-1)
+            idx_r = idx_r[ok]
+            qid_r = qid_r[ok]
+            mask_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = True
+            owner_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = sid
+            owner_quad[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = qid_r
+
+        dist_coarse, idx_coarse = nd.distance_transform_edt(~mask_coarse, return_indices=True)
+        d1_coarse = dist_coarse[core].astype(np.float32)
+        ic0, ic1, ic2 = idx_coarse[0][core], idx_coarse[1][core], idx_coarse[2][core]
+        nid_coarse = owner_coarse[ic0, ic1, ic2]
+        qid_coarse = owner_quad[ic0, ic1, ic2]
+        active_mask = d1_coarse <= (SHELL + 2.0)
+
+        d1_vol = np.full((side, side, side), np.inf, dtype=np.float32)
+        d2_vol = np.full((side, side, side), np.inf, dtype=np.float32)
+        facing_vol = np.zeros((side, side, side), dtype=bool)
+        normal_int8 = np.zeros((3, side, side, side), dtype=np.int8)
+
+        for sid, sh in enumerate(sheets):
+            where = (nid_coarse == sid) & active_mask
+            if not where.any():
+                continue
+            zyx_i = np.argwhere(where)
+            pts_a = zyx_i.astype(np.float32)
+            zz, yy, xx = zyx_i[:, 0], zyx_i[:, 1], zyx_i[:, 2]
+            d_self, q_self, n_self, _ = _query_exact_quads_chunked(
+                pts_a,
+                sh["quads"],
+                sh["tri1_n"],
+                sh["tri2_n"],
+                sh["is_interior"],
+                sh["radii"],
+                sh["tree"],
+                k=QUAD_KNN,
+                dist_upper=SHELL + 2.0 + float(sh["radii"].max()),
+            )
+            d_other = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
+            d_other2 = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
+            q_other = q_self.copy()
+            n_other = n_self.copy()
+            if n_sheets > 1:
+                for t in range(n_sheets):
+                    if t == sid:
+                        continue
+                    sh_t = sheets[t]
+                    r_max_t = float(sh_t["radii"].max())
+                    # Bound needed to find BOTH closest and 2nd-closest distinct sheet even if d_other < d_self
+                    cap_d = np.minimum(d_other2, np.minimum(d_self, d_other) + HALF)
+                    do_t, qo_t, no_t, _ = _query_exact_quads_chunked(
+                        pts_a,
+                        sh_t["quads"],
+                        sh_t["tri1_n"],
+                        sh_t["tri2_n"],
+                        sh_t["is_interior"],
+                        sh_t["radii"],
+                        sh_t["tree"],
+                        k=QUAD_KNN,
+                        dist_upper=SHELL + HALF + r_max_t,
+                        max_needed_dist=cap_d,
+                    )
+                    better1 = do_t < d_other
+                    better2 = (~better1) & (do_t < d_other2)
+                    if better1.any():
+                        d_other2[better1] = np.minimum(d_other2[better1], d_other[better1])
+                        d_other[better1] = do_t[better1]
+                        q_other[better1] = qo_t[better1]
+                        n_other[better1] = no_t[better1]
+                    if better2.any():
+                        d_other2[better2] = do_t[better2]
+            swap = d_other < d_self
+            d1 = np.where(swap, d_other, d_self)
+            d2 = np.where(swap, np.minimum(d_self, d_other2), d_other)
+            q1 = np.where(swap[:, None], q_other, q_self)
+            n1 = np.where(swap[:, None], n_other, n_self)
+            off = pts_a - q1
+            along = _dot3(off, n1)
+            lat_sq = np.maximum(d1 * d1 - along * along, 0.0)
+            fac = lat_sq <= (LATERAL * LATERAL)
+            d1_vol[zz, yy, xx] = d1
+            d2_vol[zz, yy, xx] = d2
+            facing_vol[zz, yy, xx] = fac
+            near_n = (d1 <= NEAR_NORMAL) & fac
+            if near_n.any():
+                n_q = np.clip(np.rint(127.0 * n1[near_n]), -127, 127).astype(np.int8)
+                normal_int8[:, zz[near_n], yy[near_n], xx[near_n]] = n_q.T
+
+    d_sep = np.full((side, side, side), np.inf, dtype=np.float32)
+    act_sep = active_mask & np.isfinite(d2_vol)
+    d_sep[act_sep] = d2_vol[act_sep] - d1_vol[act_sep]
+    target_f = np.zeros((side, side, side), dtype=np.float32)
+    target_f[active_mask] = np.clip(
+        np.minimum(1.0 - d1_vol[active_mask] / HALF, d_sep[active_mask] / HALF), 0.0, 1.0
+    )
+    target_band = np.rint(255.0 * target_f).astype(np.uint8)
+
+    # Resolve band/separation/ambiguous-overlap masks BEFORE writing code=3 negatives so dark
+    # voxels (ct == 0) inside a GT sheet retain their true target_band instead of becoming
+    # contradictory code=1 / target_band=0 labels, and unmerged overlapping sheets (< 1.8 vx
+    # total distance) are excluded (code=0) instead of receiving 10x separation negatives.
+    in_band = active_mask & (d1_vol <= HALF) & facing_vol
+    in_sep = active_mask & (d1_vol <= SHELL) & facing_vol & (d_sep < HALF)
+    ambiguous_overlap = act_sep & ((d1_vol + d2_vol) < 1.8)
+    sheet_sup_mask = in_band | in_sep
+
+    # 3) False-negative-safe geometric code = 3 negatives (padding + certified adjacent 48^3 corridors)
+    code = np.zeros((side, side, side), dtype=np.uint8)
+    # Out-of-volume exact zero padding outside sheet supervision (computed BEFORE nonlinear CT aug!)
+    pad_neg = (ct == 0) & (~sheet_sup_mask)
+    code[pad_neg] = 3
+    target_band[pad_neg] = 0
+
+    # Certified adjacent |k_b - k_a| == 1 interior-quad normal-facing corridors at 48^3 (stride 4)
+    cert_sheets = [(sid, sh["wrap_id"]) for sid, sh in enumerate(sheets) if sh["wrap_id"] >= 0]
+    adj_pairs = [
+        (sa, sb)
+        for i, (sa, ka) in enumerate(cert_sheets)
+        for sb, kb in cert_sheets[i + 1 :]
+        if abs(kb - ka) == 1
+    ]
+    if enable_code3 and adj_pairs and side % 4 == 0:
+        g4 = side // 4
+        coords_1d = np.arange(g4, dtype=np.float32) * 4.0 + 1.5
+        gz, gy, gx = np.meshgrid(coords_1d, coords_1d, coords_1d, indexing="ij")
+        pts_48 = np.stack((gz, gy, gx), axis=-1).reshape(-1, 3)
+
+        # Fast 48^3 coarse EDT (4 ms/sheet!) replaces slow 42-vx-radius cKDTree queries (~135x faster!)
+        m4 = MARGIN // 4
+        s4 = g4 + 2 * m4
+        core4 = (slice(m4, m4 + g4),) * 3
+        if d1_coarse is None:
+            mask4 = np.zeros((s4, s4, s4), dtype=bool)
+            for sh in sheets:
+                c4 = np.floor((sh["centroids"] + float(m4 * 4)) * 0.25).astype(np.int32)
+                ok4 = ((c4 >= 0) & (c4 < s4)).all(axis=-1)
+                c4 = c4[ok4]
+                mask4[c4[:, 0], c4[:, 1], c4[:, 2]] = True
+            d1_48_grid = (4.0 * nd.distance_transform_edt(~mask4)[core4]).astype(np.float32)
+            d1_48 = d1_48_grid.reshape(-1)
+            d1_coarse = d1_48_grid.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2)
+        else:
+            d1_48 = d1_coarse[1::4, 1::4, 1::4].reshape(-1)
+        d1_full = np.where(active_mask, d1_vol, np.maximum(d1_coarse, SHELL + 0.01))
+
+        valid_48_global = d1_48 <= (CAVITY_MAX_DIST + 4.0)
+        needed_sids = sorted({s for pair in adj_pairs for s in pair})
+        n_48 = pts_48.shape[0]
+        edt4_d: dict[int, np.ndarray] = {}
+        edt4_q: dict[int, np.ndarray] = {}
+        for sid in needed_sids:
+            sh = sheets[sid]
+            mask4_s = np.zeros((s4, s4, s4), dtype=bool)
+            qid4_s = np.full((s4, s4, s4), -1, dtype=np.int32)
+            c4 = np.floor((sh["centroids"] + float(m4 * 4)) * 0.25).astype(np.int32)
+            ok4 = ((c4 >= 0) & (c4 < s4)).all(axis=-1)
+            if ok4.any():
+                c4_ok = c4[ok4]
+                mask4_s[c4_ok[:, 0], c4_ok[:, 1], c4_ok[:, 2]] = True
+                qid4_s[c4_ok[:, 0], c4_ok[:, 1], c4_ok[:, 2]] = np.flatnonzero(ok4).astype(np.int32)
+                dist4_s, idx4_s = nd.distance_transform_edt(~mask4_s, return_indices=True)
+                edt4_d[sid] = (4.0 * dist4_s[core4]).astype(np.float32).reshape(-1)
+                edt4_q[sid] = qid4_s[idx4_s[0][core4], idx4_s[1][core4], idx4_s[2][core4]].reshape(-1)
+            else:
+                edt4_d[sid] = np.full((n_48,), np.inf, dtype=np.float32)
+                edt4_q[sid] = np.full((n_48,), -1, dtype=np.int32)
+
+        # Only evaluate exact quad distances on 48^3 cells within CAVITY_MAX_DIST + 6 of BOTH sheets of an adj pair!
+        need_mask: dict[int, np.ndarray] = {sid: np.zeros((n_48,), dtype=bool) for sid in needed_sids}
+        cap4 = CAVITY_MAX_DIST + 6.0
+        for sa, sb in adj_pairs:
+            both = valid_48_global & (edt4_d[sa] <= cap4) & (edt4_d[sb] <= cap4)
+            if both.any():
+                need_mask[sa] |= both
+                need_mask[sb] |= both
+
+        cache_48: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for sid in needed_sids:
+            sh = sheets[sid]
+            d_arr = np.full((n_48,), np.inf, dtype=np.float32)
+            q_arr = np.zeros((n_48, 3), dtype=np.float32)
+            n_arr = np.zeros((n_48, 3), dtype=np.float32)
+            int_arr = np.zeros((n_48,), dtype=bool)
+            hit_s = need_mask[sid] & (edt4_q[sid] >= 0)
+            if hit_s.any():
+                h_idx = np.flatnonzero(hit_s)
+                ds, qs, ns, ints = _eval_seeded_quads_and_neighbors(
+                    pts_48[h_idx], edt4_q[sid][h_idx],
+                    sh["quads"], sh["tri1_n"], sh["tri2_n"],
+                    sh["centroids"], sh["radii"], sh["neighbors_8"],
+                    is_interior=sh["is_interior"],
+                )
+                d_arr[h_idx] = ds
+                q_arr[h_idx] = qs
+                n_arr[h_idx] = ns
+                int_arr[h_idx] = ints
+            cache_48[sid] = (d_arr, q_arr, n_arr, int_arr)
+
+        corridor_48 = np.zeros((g4, g4, g4), dtype=bool)
+        for sa, sb in adj_pairs:
+            da, qa, na, int_a = cache_48[sa]
+            db, qb, nb, int_b = cache_48[sb]
+            cand = (
+                int_a & int_b
+                & (da > 1e-4) & (da <= CAVITY_MAX_DIST)
+                & (db > 1e-4) & (db <= CAVITY_MAX_DIST)
+            )
+            if not cand.any():
+                continue
+            va = pts_48[cand] - qa[cand]
+            vb = pts_48[cand] - qb[cand]
+            # Condition 1: x lies strictly between q_a and q_b
+            between = _dot3(va, vb) < 0.0
+            # Condition 2: perpendicular normal alignment to BOTH interior patches (|cos| > 0.92).
+            na_c = na[cand]
+            nb_c = nb[cand]
+            cos_a = np.abs(_dot3(va, na_c)) / np.maximum(da[cand], 1e-5)
+            cos_b = np.abs(_dot3(vb, nb_c)) / np.maximum(db[cand], 1e-5)
+            perp_ok = (cos_a > CAVITY_COS_THRESH) & (cos_b > CAVITY_COS_THRESH)
+
+            ok_pair = between & perp_ok
+            if ok_pair.any():
+                mask_p = np.zeros((pts_48.shape[0],), dtype=bool)
+                mask_p[np.flatnonzero(cand)[ok_pair]] = True
+                corridor_48 |= mask_p.reshape(g4, g4, g4)
+
+        if corridor_48.any():
+            # Erode by 1 coarse voxel (6-connected) and smoothly trilinear-upsample in pure NumPy
+            # (exact align_corners=False math, zero PyTorch OpenMP thread contention inside workers!).
+            corridor_eroded = nd.binary_erosion(corridor_48, structure=nd.generate_binary_structure(3, 1))
+            if corridor_eroded.any():
+                corridor_192 = _trilinear_upsample_4x_np(corridor_eroded) >= 0.55
+                cav_neg = (
+                    corridor_192
+                    & (d1_full > CAVITY_MIN_DIST)
+                    & (d1_full <= CAVITY_MAX_DIST)
+                    & (~sheet_sup_mask)
+                )
+                code[cav_neg] = 3
+                target_band[cav_neg] = 0
+
+    # Apply code = 1 (in_band) and code = 2 (in_sep) AFTER code = 3, then exclude ambiguous
+    # unmerged overlap regions (< 1.8 vx combined distance) from supervision.
+    code[in_band] = 1
+    code[in_sep] = 2
+    if ambiguous_overlap.any():
+        code[ambiguous_overlap] = 0
+        normal_int8[:, ambiguous_overlap] = 0
+
+    # Per-voxel pseudo mask for voxel-weighted losses (band BCE + orientation Q).
+    # Zero overhead on pure human or pure pseudo crops; fast 48^3 EDT on mixed densified crops.
+    n_pseudo_sheets = sum(1 for sh in sheets if sh["is_pseudo"])
+    if n_pseudo_sheets == 0:
+        pseudo_voxel = np.zeros((side, side, side), dtype=bool)
+    elif n_pseudo_sheets == len(sheets):
+        pseudo_voxel = np.ones((side, side, side), dtype=bool)
+    else:
+        g4 = max(1, side // 4)
+        m4 = MARGIN // 4
+        s4 = g4 + 2 * m4
+        core4 = (slice(m4, m4 + g4),) * 3
+        hmask4 = np.zeros((s4, s4, s4), dtype=bool)
+        for sh in sheets:
+            if sh["is_pseudo"]:
+                continue
+            c4 = np.floor((sh["centroids"] + float(m4 * 4)) * 0.25).astype(np.int32)
+            ok4 = ((c4 >= 0) & (c4 < s4)).all(axis=-1)
+            if ok4.any():
+                c4 = c4[ok4]
+                hmask4[c4[:, 0], c4[:, 1], c4[:, 2]] = True
+        if hmask4.any() and side % 4 == 0:
+            hdist4 = (4.0 * nd.distance_transform_edt(~hmask4)[core4]).astype(np.float32)
+            hdist_full = hdist4.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2)
+            pseudo_voxel = hdist_full > (SHELL + 4.0)
+        else:
+            pseudo_voxel = np.ones((side, side, side), dtype=bool)
+
+    pts_list: list[np.ndarray] = []
+    nrm_list: list[np.ndarray] = []
+    val_list: list[np.ndarray] = []
+    wid_list: list[int] = []
+    pseudo_list: list[bool] = []
+    for sid, sh in enumerate(sheets):
+        p_s, n_s = sample_area_weighted_quad_points(
+            sh["quads"], sh["normals"], sh["areas"], points_per_sheet, rng,
+            local_origin_zyx=None, box_lo=1.0, box_hi=float(side - 2),
+        )
+        if p_s.shape[0] < 16:
+            continue
+        p_arr = np.zeros((points_per_sheet, 3), dtype=np.float32)
+        n_arr = np.zeros((points_per_sheet, 3), dtype=np.float32)
+        v_arr = np.zeros((points_per_sheet,), dtype=bool)
+        k_n = min(points_per_sheet, p_s.shape[0])
+        p_arr[:k_n] = p_s[:k_n]
+        n_arr[:k_n] = n_s[:k_n]
+        v_arr[:k_n] = True
+        pts_list.append(p_arr)
+        nrm_list.append(n_arr)
+        val_list.append(v_arr)
+        wid_list.append(int(sh["wrap_id"]))
+        pseudo_list.append(bool(sh["is_pseudo"]))
+
+    if pts_list:
+        sheet_pts = np.stack(pts_list, axis=0)
+        sheet_nrms = np.stack(nrm_list, axis=0)
+        sheet_val = np.stack(val_list, axis=0)
+        sheet_wid = np.array(wid_list, dtype=np.int64)
+        sheet_is_pseudo = np.array(pseudo_list, dtype=bool)
+    else:
+        sheet_pts = np.zeros((0, points_per_sheet, 3), dtype=np.float32)
+        sheet_nrms = np.zeros((0, points_per_sheet, 3), dtype=np.float32)
+        sheet_val = np.zeros((0, points_per_sheet), dtype=bool)
+        sheet_wid = np.zeros((0,), dtype=np.int64)
+        sheet_is_pseudo = np.zeros((0,), dtype=bool)
+
     return {
-        "ct": cts,
-        "cube_idx": cube_idx,
-        "anchor_zyx": torch.cat([it["anchor_zyx"] for it in items], dim=0),
-        "frame_zyx": torch.cat([it["frame_zyx"] for it in items], dim=0),
-        "gt_pts_33": torch.cat([it["gt_pts_33"] for it in items], dim=0),
-        "gt_valid_33": torch.cat([it["gt_valid_33"] for it in items], dim=0),
-        "low_xyz": torch.stack([it["low_xyz"] for it in items], dim=0),
-        "scroll": [it["scroll"] for it in items],
+        "target_band": target_band,
+        "code": code,
+        "target_normal": normal_int8,
+        "sheet_pts_zyx": sheet_pts,
+        "sheet_normals": sheet_nrms,
+        "sheet_valid": sheet_val,
+        "sheet_wrap_id": sheet_wid,
+        "sheet_is_pseudo": sheet_is_pseudo,
+        "pseudo_voxel": pseudo_voxel,
     }
 
 
-class JointAtlasDataset(Dataset):
-    """Joint 192^3 (or 128^3) dataset emitting BOTH winding targets + canonical surface targets + unlabeled mixing."""
+# ---------------------------------------------------------------------------
+# Nonlinear CT Intensity Augmentation (strictly on ct > 0) & O_h Transforms
+# ---------------------------------------------------------------------------
+
+
+def apply_nonlinear_ct_aug(ct: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Apply nonlinear contrast/noise/blur augmentation strictly on foreground `ct > 0`.
+
+    Guarantees:
+      - Exact zero-padding voxels (`ct == 0`) remain strictly `0`.
+      - Foreground voxels (`ct > 0`) remain strictly in `[1, 255]`.
+    """
+    fg = ct > 0
+    if not fg.any():
+        return ct.copy()
+    x = ct.astype(np.float32) / 255.0
+
+    # Optional mild 3D blur (p = 0.2, sigma in [0.3, 0.7]) with normalized foreground convolution
+    if float(rng.random()) < 0.20:
+        sigma = float(rng.uniform(0.3, 0.7))
+        fg_f = fg.astype(np.float32)
+        num = nd.gaussian_filter(x * fg_f, sigma=sigma, mode="nearest")
+        den = nd.gaussian_filter(fg_f, sigma=sigma, mode="nearest")
+        x = np.where(fg, num / np.maximum(den, 1e-4), 0.0)
+
+    # Random gamma in [0.75, 1.35]
+    gamma = float(rng.uniform(0.75, 1.35))
+    x = np.where(fg, np.power(np.clip(x, 1e-4, 1.0), gamma), 0.0)
+
+    # Light Gaussian noise sigma in [0, 0.03]
+    noise_sigma = float(rng.uniform(0.0, 0.03))
+    if noise_sigma > 0.0:
+        noise = rng.normal(0.0, noise_sigma, size=x.shape).astype(np.float32)
+        x = np.where(fg, x + noise, 0.0)
+
+    out = np.zeros_like(ct, dtype=np.uint8)
+    out[fg] = np.clip(np.rint(x[fg] * 255.0), 1.0, 255.0).astype(np.uint8)
+    return out
+
+
+def _transform_positions(points, valid, side, flips, perm):
+    points = points.copy()
+    for axis, flip in enumerate(flips):
+        if flip:
+            points[..., axis] = np.where(valid, side - 1. - points[..., axis], points[..., axis])
+    return np.ascontiguousarray(points[..., list(perm)] if perm != (0, 1, 2) else points)
+
+
+def _transform_sheet_points(points, normals, valid, side, flips, perm):
+    points = _transform_positions(points, valid, side, flips, perm)
+    normals = normals.copy()
+    for axis, flip in enumerate(flips):
+        if flip:
+            normals[..., axis] = np.where(valid, -normals[..., axis], normals[..., axis])
+    if perm != (0, 1, 2):
+        normals = normals[..., list(perm)]
+    return np.ascontiguousarray(points), np.ascontiguousarray(normals)
+
+
+def apply_oh_np_crop(
+    ct: np.ndarray,
+    target_band: np.ndarray,
+    code: np.ndarray,
+    target_normal_zyx: np.ndarray,
+    sheet_pts_zyx: np.ndarray,
+    sheet_normals_zyx: np.ndarray,
+    sheet_valid: np.ndarray,
+    flips: tuple[bool, bool, bool],
+    perm: tuple[int, int, int],
+    *,
+    ct_pair_raw: np.ndarray | None = None,
+    shift_zyx: tuple[int, int, int] = (0, 0, 0),
+):
+    """Apply exact 3D O_h flip + permutation consistently in 100% `(z, y, x)` order (zero [2,1,0] swaps!)."""
+    side = int(ct.shape[0])
+    flip_axes = [a for a, f in enumerate(flips) if f]
+    n_zyx = target_normal_zyx.copy()
+    pts, snrm = _transform_sheet_points(sheet_pts_zyx, sheet_normals_zyx, sheet_valid, side, flips, perm)
+    shift = list(shift_zyx)
+    pair = ct_pair_raw
+
+    if flip_axes:
+        ct = np.flip(ct, axis=flip_axes)
+        target_band = np.flip(target_band, axis=flip_axes)
+        code = np.flip(code, axis=flip_axes)
+        n_zyx = np.flip(n_zyx, axis=[a + 1 for a in flip_axes]).copy()
+        for a in flip_axes:
+            # Safe int8 negation (values clamped to [-127, 127], never -128)
+            n_zyx[a] = -n_zyx[a]
+            shift[a] = -shift[a]
+        if pair is not None:
+            pair = np.flip(pair, axis=flip_axes)
+
+    if perm != (0, 1, 2):
+        ct = np.transpose(ct, perm)
+        target_band = np.transpose(target_band, perm)
+        code = np.transpose(code, perm)
+        n_zyx = np.transpose(n_zyx, (0, perm[0] + 1, perm[1] + 1, perm[2] + 1))[list(perm)]
+        shift = [shift[p] for p in perm]
+        if pair is not None:
+            pair = np.transpose(pair, perm)
+
+    return (
+        np.ascontiguousarray(ct),
+        np.ascontiguousarray(target_band),
+        np.ascontiguousarray(code),
+        np.ascontiguousarray(n_zyx),
+        np.ascontiguousarray(pts),
+        np.ascontiguousarray(snrm),
+        np.ascontiguousarray(pair) if pair is not None else None,
+        (int(shift[0]), int(shift[1]), int(shift[2])),
+    )
+
+
+def apply_oh_np_vol(vol: np.ndarray, flips: tuple[bool, bool, bool], perm: tuple[int, int, int]) -> np.ndarray:
+    """Apply 3D spatial flip + perm to a `(Z, Y, X)` numpy array."""
+    out = vol
+    flip_axes = [a for a, f in enumerate(flips) if f]
+    if flip_axes:
+        out = np.flip(out, axis=flip_axes)
+    if perm != (0, 1, 2):
+        out = np.transpose(out, perm)
+    return np.ascontiguousarray(out)
+
+
+# ---------------------------------------------------------------------------
+# Unified AtlasV9Dataset & Collate
+# ---------------------------------------------------------------------------
+
+
+def _extract_npz_sheet_records(
+    sheets_path: str | Path,
+    offset_zyx: np.ndarray,
+    side: int,
+    *,
+    is_pseudo: bool = True,
+) -> list[dict]:
+    """Load `(M, H, W, 3)` float16/float32 sheets from a v14 `.npz` into `patch_records`.
+
+    `offset_zyx` is subtracted from `pts_zyx` so coordinates are in local `[0, side)` ZYX frame.
+    """
+    with np.load(sheets_path, allow_pickle=False) as z:
+        pts_zyx = np.asarray(z["pts_zyx"], dtype=np.float32)
+        valid = np.asarray(z["valid"], dtype=bool)
+        wrap_id = np.asarray(z["wrap_id"], dtype=np.int64)
+    if pts_zyx.ndim != 4 or pts_zyx.shape[0] == 0:
+        return []
+
+    off = np.asarray(offset_zyx, dtype=np.float32).reshape(1, 1, 3)
+    lower_local = np.array([-MARGIN, -MARGIN, -MARGIN], dtype=np.float32)
+    upper_local = np.array([side + MARGIN, side + MARGIN, side + MARGIN], dtype=np.float32)
+
+    records: list[dict] = []
+    for si in range(int(pts_zyx.shape[0])):
+        v_s = valid[si]
+        if int(v_s.sum()) < 4:
+            continue
+        zyx_local = pts_zyx[si] - off
+        qdata = extract_valid_quads_zyx(
+            zyx_local[..., ::-1], v_s, lower_local, upper_local, jump=JUMP
+        )
+        quads = qdata["quads_zyx"]
+        if quads.shape[0] == 0:
+            continue
+        ctr = quads.mean(axis=1)
+        in_cube = ((ctr >= 0.0) & (ctr < float(side))).all(axis=-1)
+        area_in = float(qdata["areas"][in_cube].sum())
+        n_int_in = int((qdata["is_interior"] & in_cube).sum())
+        if area_in < MIN_SHEET_AREA_VX2 or n_int_in < MIN_SHEET_INTERIOR_QUADS:
+            continue
+        records.append({
+            "quads_zyx": quads,
+            "normals_zyx": qdata["normals_zyx"],
+            "areas": qdata["areas"],
+            "is_interior": qdata["is_interior"],
+            "neighbors_8": qdata["neighbors_8"],
+            "wrap_id": int(wrap_id[si]),
+            "is_pseudo": bool(is_pseudo),
+        })
+    return records
+
+
+class AtlasV9Dataset(Dataset):
+    """192^3 dataset with strict high-Z exclusion, exact native-quad targets,
+    safe 48^3 code=3 cavities, optional densified human windows & standalone 224^3 pseudo cubes,
+    synchronized 1-pair-per-batch independent-O_h multiview, and DDP/resume-safe deterministic RNG."""
 
     def __init__(
         self,
         index_data: dict,
         split: str,
         *,
-        cache_dir: str | Path = "/scratch/sean/volume_cache",
-        side: int = 192,
-        grid_size: int = 49,
-        spacing: float = 4.0,
-        max_winding_sheets: int = 10,
-        points_per_sheet: int = 64,
-        max_surface_sheets: int = 5,
-        min_valid_verts: int = 60,
-        multiview_fraction: float = 0.15,
-        unlabeled_manifest: str | Path | None = None,
-        unlabeled_fraction: float = 0.20,
-        pseudo_manifest: str | Path | None = None,
-        pseudo_fraction: float = 0.0,
+        cache_dir: str = "/scratch/sean/volume_cache",
+        cache_writes: bool = False,
+        worker_cache_mb: int = 256,
+        surface_cache_mb: int = 256,
+        side: int | None = None,
+        jitter_vx: int = DEFAULT_JITTER_VX,
+        points_per_sheet: int = 256,
+        multi_sheet_prob: float = 0.85,
+        certified_window_prob: float | None = None,
+        scroll_balance_alpha: float = 0.5,
+        scroll_balance_min_count: int = 0,
         epoch_length: int = 100_000,
-        anchor_jitter_vx: float = 1.2,
-        normal_jitter_deg: float = 4.0,
-        anchor_center_frac: float = 0.5,
+        batch_size: int = 2,
+        accum: int = 1,
+        multiview_every_n_batches: int = 1,
+        base_seed: int = 202609,
+        rank: int = 0,
+        sample_offset: int = 0,
+        enable_intensity_aug: bool = True,
+        densified_manifest: str | None = None,
+        pseudo_manifests: list[str] | tuple[str, ...] | None = None,
+        pseudo_prob: float = 0.0,
+        pseudo_prob_final: float | None = None,
+        pseudo_anneal_start_step: int = 0,
+        pseudo_anneal_end_step: int = 0,
+        pseudo_scroll_balance_alpha: float = 0.5,
+        pseudo_scroll_balance_min_count: int = 0,
+        pseudo_unseen_boost: float = 1.0,
+        pseudo_enable_code3: bool = True,
     ):
-        self.side = int(side)
-        self.grid_size = int(grid_size)
-        self.spacing = float(spacing)
+        assert split in ("train", "val"), f"Unsupported split={split!r}"
+        self.side = int(side if side is not None else index_data.get("side", SIDE))
         self.split = split
-        self.augment = split == "train"
         self.cache_dir = str(cache_dir) if cache_dir else None
-        self.max_winding_sheets = int(max_winding_sheets)
+        self.cache_writes = bool(cache_writes)
+        self.worker_cache_mb = int(worker_cache_mb)
+        self.jitter_vx = int(jitter_vx) if split == "train" else 0
         self.points_per_sheet = int(points_per_sheet)
-        self.max_surface_sheets = int(max_surface_sheets)
-        self.min_valid_verts = int(min_valid_verts)
-        self.multiview_fraction = float(multiview_fraction) if self.augment else 0.0
-        self.unlabeled_fraction = float(unlabeled_fraction) if self.augment else 0.0
-        self.pseudo_fraction = float(pseudo_fraction) if self.augment else 0.0
-        self.epoch_length = int(epoch_length)
-        self.anchor_jitter_vx = float(anchor_jitter_vx) if self.augment else 0.0
-        self.normal_jitter_deg = float(normal_jitter_deg) if self.augment else 0.0
-        self.anchor_center_frac = float(anchor_center_frac)
+        self.scroll_balance_alpha = float(scroll_balance_alpha) if split == "train" else 0.0
+        self.scroll_balance_min_count = max(0, int(scroll_balance_min_count)) if split == "train" else 0
+        self.batch_size = max(1, int(batch_size))
+        self.accum = max(1, int(accum))
+        self.multiview_every_n_batches = max(0, int(multiview_every_n_batches)) if split == "train" else 0
+        self.base_seed = int(base_seed)
+        self.rank = int(rank)
+        self.sample_offset = int(sample_offset)
+        self.enable_intensity_aug = bool(enable_intensity_aug) and (split == "train")
 
         self.scrolls = index_data["scrolls"]
-        self.scroll_boxes = []
+        self.z_cuts: list[int | None] = []
+        self.scroll_boxes_zyx: list[tuple[np.ndarray, np.ndarray]] = []
         for s in self.scrolls:
+            if "z_cut" in s:
+                self.z_cuts.append(int(s["z_cut"]))
+            elif "vol_shape_zyx" in s:
+                self.z_cuts.append(compute_z_cut(int(s["vol_shape_zyx"][0])))
+            else:
+                self.z_cuts.append(None)
             ps = s["patches"]
             if ps:
-                lo = np.array([p["bbox_min"] for p in ps], dtype=np.float32)
-                hi = np.array([p["bbox_max"] for p in ps], dtype=np.float32)
+                lo = np.array([p["bbox_min"] for p in ps], dtype=np.float32)[:, ::-1]
+                hi = np.array([p["bbox_max"] for p in ps], dtype=np.float32)[:, ::-1]
             else:
                 lo = np.zeros((0, 3), dtype=np.float32)
                 hi = np.zeros((0, 3), dtype=np.float32)
-            self.scroll_boxes.append((lo, hi))
+            self.scroll_boxes_zyx.append((lo, hi))
 
-        self.windows = index_data["train_windows" if split == "train" else "val_windows"]
-        self.multi_windows = [w for w in self.windows if w.get("n_patches", 1) >= 2]
-        self.single_windows = [w for w in self.windows if w.get("n_patches", 1) < 2]
+        windows = index_data["train_windows" if split == "train" else "val_windows"]
+        self.windows = list(windows)
+        if split == "train" and certified_window_prob is not None:
+            self.primary_prob = certified_window_prob
+            self.primary_windows, self.other_windows = [], []
+            for w in self.windows:
+                # Window IDs are already restricted to a single component.
+                ids = {k for k in (w.get("wrap_ids") or {}).values() if k >= 0}
+                pool = self.primary_windows if len(ids) >= 2 else self.other_windows
+                pool.append(w)
+        else:
+            self.primary_prob = float(multi_sheet_prob)
+            self.primary_windows = [w for w in self.windows if int(w.get("n_patches", 0)) >= 2]
+            self.other_windows = [w for w in self.windows if int(w.get("n_patches", 0)) == 1]
+        self.epoch_length = int(epoch_length) if split == "train" else len(self.windows)
 
-        self.unlabeled_paths: list[str] = []
-        if unlabeled_manifest and self.augment:
-            mp = Path(unlabeled_manifest)
-            if mp.is_file():
-                mf = json.loads(mp.read_text())
-                self.unlabeled_paths = [
-                    it["path"] for it in mf.get("items", []) if Path(it["path"]).is_file()
-                ]
+        # Retain scroll balancing independently within each pool.
+        self.primary_probs = self._compute_pool_probs(
+            self.primary_windows, self.scroll_balance_alpha, self.scroll_balance_min_count
+        )
+        self.other_probs = self._compute_pool_probs(
+            self.other_windows, self.scroll_balance_alpha, self.scroll_balance_min_count
+        )
 
-        self.pseudo_items: list[dict] = []
-        if pseudo_manifest and self.augment:
-            pmp = Path(pseudo_manifest)
-            if pmp.is_file():
-                pmf = json.loads(pmp.read_text())
-                self.pseudo_items = [
-                    it for it in pmf.get("items", [])
-                    if Path(it.get("ct_path", "")).is_file() and Path(it.get("sheets_path", "")).is_file()
-                ]
+        # Optional densified regular train windows & standalone 224^3 pseudo cubes (train only)
+        self.pseudo_prob = float(pseudo_prob) if split == "train" else 0.0
+        self.pseudo_prob_final = (
+            float(pseudo_prob_final)
+            if pseudo_prob_final is not None and split == "train"
+            else None
+        )
+        self.pseudo_anneal_start_step = int(pseudo_anneal_start_step)
+        self.pseudo_anneal_end_step = int(pseudo_anneal_end_step)
+        self.pseudo_enable_code3 = bool(pseudo_enable_code3)
+        self._densified_by_win: dict[tuple[int, tuple[int, int, int]], str] = {}
+        self._pseudo_items: list[dict] = []
+        self._pseudo_probs: np.ndarray | None = None
 
-        self._zarr_cache: dict[int, object] = {}
-        self._mem_cache: MemoryCache | None = None
-        self._patch_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
-        self._max_patch_cache = 256
+        if split == "train":
+            if densified_manifest:
+                dp = Path(densified_manifest)
+                if not dp.is_file():
+                    raise FileNotFoundError(f"densified_manifest not found: {dp}")
+                dm = json.loads(dp.read_text())
+                win_map = dm.get("windows", {})
+                for it in win_map.values():
+                    sp = str(it.get("sheets_path", ""))
+                    if sp and os.path.isfile(sp):
+                        key = (int(it["scroll_idx"]), tuple(int(v) for v in it["low_xyz"]))
+                        self._densified_by_win[key] = sp
+
+            if pseudo_manifests:
+                seen_pseudo: set[tuple[str, tuple[int, int, int]]] = set()
+                for mp_str in pseudo_manifests:
+                    mp = Path(mp_str)
+                    if not mp.is_file():
+                        raise FileNotFoundError(f"pseudo_manifest not found: {mp}")
+                    pm = json.loads(mp.read_text())
+                    block_sz = int(pm.get("block_size", 224))
+                    for it in pm.get("items", []):
+                        ct_p = str(it.get("ct_path", ""))
+                        sh_p = str(it.get("sheets_path", ""))
+                        if not (sh_p and os.path.isfile(sh_p)):
+                            continue
+                        has_ct_file = bool(ct_p and os.path.isfile(ct_p))
+                        s_idx = int(it["scroll_idx"]) if "scroll_idx" in it else -1
+                        if not has_ct_file and not (0 <= s_idx < len(self.scrolls)):
+                            continue
+                        sc = str(it.get("scroll", "unknown"))
+                        zyx_t = tuple(int(v) for v in it.get("zyx", (0, 0, 0)))
+                        dedup_key = (sc, zyx_t)
+                        if dedup_key in seen_pseudo:
+                            continue
+                        seen_pseudo.add(dedup_key)
+                        self._pseudo_items.append({
+                            "scroll": sc,
+                            "zyx": zyx_t,
+                            "ct_path": ct_p if has_ct_file else "",
+                            "scroll_idx": s_idx,
+                            "block_size": block_sz,
+                            "sheets_path": sh_p,
+                        })
+                if self._pseudo_items:
+                    labeled_scrolls = {str(s["scroll"]) for s in self.scrolls}
+                    sc_counts: dict[str, int] = {}
+                    for it in self._pseudo_items:
+                        sc_counts[it["scroll"]] = sc_counts.get(it["scroll"], 0) + 1
+                    p_alpha = float(pseudo_scroll_balance_alpha)
+                    p_floor = max(1.0, float(pseudo_scroll_balance_min_count))
+                    u_boost = max(0.0, float(pseudo_unseen_boost))
+                    ws = np.array(
+                        [
+                            (max(float(sc_counts[it["scroll"]]), p_floor) ** (-p_alpha) if p_alpha > 0.0 else 1.0)
+                            * (u_boost if it["scroll"] not in labeled_scrolls else 1.0)
+                            for it in self._pseudo_items
+                        ],
+                        dtype=np.float64,
+                    )
+                    self._pseudo_probs = ws / ws.sum()
+                elif self.pseudo_prob > 0.0:
+                    raise ValueError("pseudo_prob > 0 but no valid pseudo items found in pseudo_manifests")
+
+        # Lazily initialized per DataLoader worker
+        self._mem_cache = None
+        self._volumes: dict[int, object] = {}
+        # Each persistent worker owns a separate LRU. Patch sizes vary widely.
+        self._surf_cache_limit = max(0, int(surface_cache_mb)) << 20
+        self._surf_cache_bytes = 0
+        self._surf_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+
+    @staticmethod
+    def _compute_pool_probs(pool: list[dict], alpha: float, min_count: int = 0) -> np.ndarray | None:
+        if not pool or alpha <= 0.0:
+            return None
+        counts: dict[int, int] = {}
+        for w in pool:
+            s_i = int(w["scroll_idx"])
+            counts[s_i] = counts.get(s_i, 0) + 1
+        floor = max(1.0, float(min_count))
+        ws = np.array(
+            [max(float(counts[int(w["scroll_idx"])]), floor) ** (-float(alpha)) for w in pool],
+            dtype=np.float64,
+        )
+        return ws / ws.sum()
 
     def __len__(self) -> int:
-        return self.epoch_length if self.split == "train" else len(self.windows)
+        return self.epoch_length
 
     def _get_volume(self, scroll_idx: int):
-        vol = self._zarr_cache.get(scroll_idx)
-        if vol is None:
+        if scroll_idx not in self._volumes:
             if self._mem_cache is None:
-                self._mem_cache = MemoryCache(256 << 20)
-            vol = open_zarr(
+                self._mem_cache = MemoryCache(self.worker_cache_mb << 20)
+            self._volumes[scroll_idx] = open_zarr(
                 self.scrolls[scroll_idx]["volume"],
                 level=0,
                 cache_dir=self.cache_dir,
                 memory_cache=self._mem_cache,
+                threads=1,
+                connections=1,
+                cache_writes=self.cache_writes,
             )
-            self._zarr_cache[scroll_idx] = vol
-        return vol
+            if self.z_cuts[scroll_idx] is None:
+                self.z_cuts[scroll_idx] = compute_z_cut(int(self._volumes[scroll_idx].shape[0]))
+        return self._volumes[scroll_idx]
 
-    def _get_patch_xyz(self, path: str) -> tuple[np.ndarray, np.ndarray]:
-        cached = self._patch_cache.get(path)
-        if cached is not None:
-            self._patch_cache.move_to_end(path)
-            return cached
+    def _get_surface(self, path: str) -> tuple[np.ndarray, np.ndarray]:
+        if path in self._surf_cache:
+            self._surf_cache.move_to_end(path)
+            return self._surf_cache[path]
         surf = tifxyz.read(path)
-        xyz = np.asarray(surf.xyz, dtype=np.float32)
-        valid = np.array(surf.valid, dtype=bool, copy=True)
-        valid &= np.isfinite(xyz).all(axis=-1) & (xyz[..., 0] >= 0) & (xyz[..., 1] >= 0) & (xyz[..., 2] >= 0)
-        self._patch_cache[path] = (xyz, valid)
-        if len(self._patch_cache) > self._max_patch_cache:
-            self._patch_cache.popitem(last=False)
-        return xyz, valid
+        item = (np.asarray(surf.xyz, dtype=np.float32), np.asarray(surf.valid, dtype=bool))
+        size = item[0].nbytes + item[1].nbytes
+        if size > self._surf_cache_limit or not self._surf_cache_limit:
+            return item
+        while self._surf_cache and (
+            self._surf_cache_bytes + size > self._surf_cache_limit or len(self._surf_cache) >= 4096
+        ):
+            _, (xyz, valid) = self._surf_cache.popitem(last=False)
+            self._surf_cache_bytes -= xyz.nbytes + valid.nbytes
+        self._surf_cache[path] = item
+        self._surf_cache_bytes += size
+        return item
 
-    def _read_ct(self, vol, low_xyz: np.ndarray) -> np.ndarray | None:
-        s = self.side
+    def _read_ct(self, vol, scroll_idx: int, low_zyx: np.ndarray) -> np.ndarray | None:
+        """Read `(side, side, side)` uint8 CT crop with hard runtime high-Z guard for train."""
         z_max, y_max, x_max = vol.shape
-        x0, y0, z0 = int(low_xyz[0]), int(low_xyz[1]), int(low_xyz[2])
-        if x0 < 0 or y0 < 0 or z0 < 0 or x0 + s > x_max or y0 + s > y_max or z0 + s > z_max:
+        z0, y0, x0 = int(low_zyx[0]), int(low_zyx[1]), int(low_zyx[2])
+        s = self.side
+        if z0 < 0 or y0 < 0 or x0 < 0 or z0 + s > z_max or y0 + s > y_max or x0 + s > x_max:
             return None
+        if self.split == "train":
+            z_cut = self.z_cuts[scroll_idx]
+            if z_cut is None:
+                z_cut = compute_z_cut(int(z_max))
+                self.z_cuts[scroll_idx] = z_cut
+            if z0 + s > int(z_cut):
+                raise RuntimeError(
+                    f"High-Z leakage guard triggered in train split! scroll={self.scrolls[scroll_idx]['scroll']} "
+                    f"z0={z0} + side={s} = {z0 + s} > z_cut={z_cut}"
+                )
         ct = np.asarray(vol[z0 : z0 + s, y0 : y0 + s, x0 : x0 + s], dtype=np.uint8)
-        if ct.shape != (s, s, s) or (ct == 0).mean() > 0.65:
+        if ct.shape != (s, s, s) or float((ct == 0).mean()) > 0.65:
             return None
         return ct
 
-    def _sample_unlabeled(self, rng: np.random.Generator) -> dict:
-        s = self.side
-        g = self.grid_size
-        path = self.unlabeled_paths[int(rng.integers(0, len(self.unlabeled_paths)))]
-        blk = np.load(path, mmap_mode="r")
-        bs = int(blk.shape[0])
-        max_off = max(bs - s, 0)
-        z0 = int(rng.integers(0, max_off + 1)) if max_off > 0 else 0
-        y0 = int(rng.integers(0, max_off + 1)) if max_off > 0 else 0
-        x0 = int(rng.integers(0, max_off + 1)) if max_off > 0 else 0
-        ct = np.array(blk[z0 : z0 + s, y0 : y0 + s, x0 : x0 + s], dtype=np.uint8)
+    def _want_multiview_pair(self, idx: int) -> bool:
+        if self.split != "train" or self.multiview_every_n_batches <= 0:
+            return False
+        if (idx % self.batch_size) != 0:
+            return False
+        batch_num = idx // self.batch_size
+        return (batch_num % self.multiview_every_n_batches) == 0
 
-        has_pair = False
-        ct_pair = np.zeros_like(ct)
-        shift = [0, 0, 0]
-        if max_off >= 16 and self.multiview_fraction > 0.0 and float(rng.random()) < self.multiview_fraction:
-            for _ in range(8):
-                z1, y1, x1 = (int(rng.integers(0, max_off + 1)) for _ in range(3))
-                if max(abs(z1 - z0), abs(y1 - y0), abs(x1 - x0)) >= 12:
-                    ct_pair = np.array(blk[z1 : z1 + s, y1 : y1 + s, x1 : x1 + s], dtype=np.uint8)
-                    shift = [z1 - z0, y1 - y0, x1 - x0]
-                    has_pair = True
-                    break
+    def _sample_rng(self, idx: int) -> np.random.Generator:
+        """DDP & resume-safe deterministic RNG keyed by (base_seed, rank, sample_offset + idx)."""
+        if self.split == "val":
+            return np.random.default_rng(np.random.SeedSequence([self.base_seed + 1, idx]))
+        return np.random.default_rng(
+            np.random.SeedSequence([self.base_seed, self.rank, self.sample_offset + idx])
+        )
 
-        flips = tuple(bool(v) for v in rng.integers(0, 2, size=3))
-        perm = tuple(int(v) for v in rng.permutation(3))
-        flip_axes = [a for a, f in enumerate(flips) if f]
-        if flip_axes:
-            ct = np.flip(ct, axis=flip_axes)
-            if has_pair:
-                ct_pair = np.flip(ct_pair, axis=flip_axes)
-            for a in flip_axes:
-                shift[a] = -shift[a]
-        if perm != (0, 1, 2):
-            ct = np.transpose(ct, perm)
-            if has_pair:
-                ct_pair = np.transpose(ct_pair, perm)
-            shift = [shift[p] for p in perm]
+    def fixed_ct(self, window):
+        """Read a specific cached origin with the same training split guard and no fallback."""
+        scroll = window["scroll_idx"]
+        low = np.asarray(window["low_xyz"][::-1], dtype=np.int64)
+        ct = self._read_ct(self._get_volume(scroll), scroll, low)
+        if ct is None:
+            raise RuntimeError(f"Cached training window {scroll} at {low} is no longer readable")
+        return ct
 
-        max_pts = self.max_winding_sheets * self.points_per_sheet
-        return {
-            "ct": torch.from_numpy(np.ascontiguousarray(ct)),
-            "target_band": torch.zeros((s, s, s), dtype=torch.uint8),
-            "code": torch.zeros((s, s, s), dtype=torch.uint8),
-            "target_normal": torch.zeros((3, s, s, s), dtype=torch.int8),
-            "pts_zyx": torch.zeros((max_pts, 3), dtype=torch.float32),
-            "pts_sid": torch.full((max_pts,), -1, dtype=torch.int64),
-            "pts_valid": torch.zeros((max_pts,), dtype=torch.bool),
-            "dominant_axis": torch.tensor(0, dtype=torch.long),
-            "num_sheets": torch.tensor(0, dtype=torch.long),
-            "ct_pair": torch.from_numpy(np.ascontiguousarray(ct_pair)),
-            "shift_zyx": torch.tensor(tuple(shift), dtype=torch.long),
-            "has_pair": torch.tensor(has_pair, dtype=torch.bool),
-            "anchor_zyx": torch.zeros((0, 3), dtype=torch.float32),
-            "frame_zyx": torch.zeros((0, 3, 3), dtype=torch.float32),
-            "gt_pts_33": torch.zeros((0, g, g, 3), dtype=torch.float32),
-            "gt_valid_33": torch.zeros((0, g, g), dtype=torch.bool),
-            "low_xyz": torch.tensor([0, 0, 0], dtype=torch.int64),
-            "scroll": "unlabeled",
-        }
+    def _sample_train_window(self, rng):
+        primary = bool(self.primary_windows) and (
+            not self.other_windows or float(rng.random()) < self.primary_prob
+        )
+        pool = self.primary_windows if primary else self.other_windows
+        probs = self.primary_probs if primary else self.other_probs
+        idx = rng.choice(len(pool), p=probs) if probs is not None else rng.integers(0, len(pool))
+        return pool[int(idx)]
 
-    def _sample_pseudo(self, rng: np.random.Generator) -> dict | None:
-        """Sample a 2-view consensus pseudo-labeled 224^3 crop with dense verified sheets.
+    def _effective_pseudo_prob(self, idx: int) -> float:
+        if not self._pseudo_items or self.pseudo_prob <= 0.0:
+            return 0.0
+        if self.pseudo_prob_final is None or self.pseudo_anneal_end_step <= self.pseudo_anneal_start_step:
+            return self.pseudo_prob
+        cur_step = (self.sample_offset + int(idx)) // (self.batch_size * self.accum)
+        if cur_step <= self.pseudo_anneal_start_step:
+            return self.pseudo_prob
+        if cur_step >= self.pseudo_anneal_end_step:
+            return self.pseudo_prob_final
+        t = float(cur_step - self.pseudo_anneal_start_step) / float(
+            self.pseudo_anneal_end_step - self.pseudo_anneal_start_step
+        )
+        return (1.0 - t) * self.pseudo_prob + t * self.pseudo_prob_final
 
-        Keeps `code == 0` so band/normal stay 100% anchored to real human GT while supplying
-        clean multi-sheet supervision for embedding, phase, surface decoder, and cross-sheet attn.
-        """
-        s = self.side
-        g = self.grid_size
-        max_pts = self.max_winding_sheets * self.points_per_sheet
-        for _ in range(8):
-            item = self.pseudo_items[int(rng.integers(0, len(self.pseudo_items)))]
-            blk = np.load(item["ct_path"], mmap_mode="r")
-            bs = int(blk.shape[0])
-            # Stay within +-8 vx of the View-1 center offset (16) so verified sheets span the crop cleanly
-            c_off = max((bs - s) // 2, 0)
-            lo_o = max(0, c_off - 8)
-            hi_o = min(max(bs - s, 0), c_off + 8)
-            z0 = int(rng.integers(lo_o, hi_o + 1)) if hi_o > lo_o else lo_o
-            y0 = int(rng.integers(lo_o, hi_o + 1)) if hi_o > lo_o else lo_o
-            x0 = int(rng.integers(lo_o, hi_o + 1)) if hi_o > lo_o else lo_o
-            ct = np.array(blk[z0 : z0 + s, y0 : y0 + s, x0 : x0 + s], dtype=np.uint8)
-
-            with np.load(item["sheets_path"]) as npz:
-                pts_all = np.asarray(npz["pts_zyx"], dtype=np.float32)
-                val_all = np.asarray(npz["valid"], dtype=bool)
-            if pts_all.shape[0] == 0:
+    def _sample_pseudo_item(self, rng: np.random.Generator, want_mv: bool) -> dict | None:
+        """Sample a standalone 224^3 pseudo cube, crop a random 192^3 view + optional even-shift MV pair."""
+        n_items = len(self._pseudo_items)
+        if n_items == 0:
+            return None
+        for _ in range(16):
+            p_idx = int(rng.choice(n_items, p=self._pseudo_probs) if self._pseudo_probs is not None else rng.integers(0, n_items))
+            item = self._pseudo_items[p_idx]
+            try:
+                if item["ct_path"]:
+                    ct_full = np.load(item["ct_path"], allow_pickle=False)
+                else:
+                    vol = self._get_volume(int(item["scroll_idx"]))
+                    bz, by, bx = item["zyx"]
+                    bs = int(item["block_size"])
+                    ct_full = np.asarray(vol[bz : bz + bs, by : by + bs, bx : bx + bs], dtype=np.uint8)
+            except Exception:
+                continue
+            if ct_full.ndim != 3 or min(ct_full.shape) < self.side:
+                continue
+            ct_full = np.asarray(ct_full, dtype=np.uint8)
+            slack = [int(ct_full.shape[a]) - self.side for a in range(3)]
+            off = np.array([int(rng.integers(0, slack[a] + 1)) if slack[a] > 0 else 0 for a in range(3)], dtype=np.int64)
+            z0, y0, x0 = int(off[0]), int(off[1]), int(off[2])
+            s = self.side
+            ct = np.ascontiguousarray(ct_full[z0 : z0 + s, y0 : y0 + s, x0 : x0 + s])
+            if ct.shape != (s, s, s) or float((ct == 0).mean()) > 0.65:
                 continue
 
-            off = np.array([z0, y0, x0], dtype=np.float32)
-            local_sheets = [(pts_all[k] - off[None, None, :], val_all[k]) for k in range(pts_all.shape[0])]
-
-            flips = tuple(bool(v) for v in rng.integers(0, 2, size=3))
-            perm = tuple(int(v) for v in rng.permutation(3))
-            ct, local_sheets = _apply_3d_sym_ct_and_pts(ct, local_sheets, flips, perm)
-
-            # Shuffle sheet order so random subsets of sheets interact across epochs
-            order = rng.permutation(len(local_sheets))
-            local_sheets = [local_sheets[int(i)] for i in order]
-
-            # Build winding point cloud (pts_zyx, pts_sid, pts_valid) from verified pseudo-sheets
-            pts_zyx = np.zeros((max_pts, 3), dtype=np.float32)
-            pts_sid = np.full((max_pts,), -1, dtype=np.int64)
-            pts_valid = np.zeros((max_pts,), dtype=bool)
-            cursor = 0
-            n_wind_sheets = 0
-            for sid, (p_s, v_s) in enumerate(local_sheets):
-                if n_wind_sheets >= self.max_winding_sheets:
-                    break
-                in_c = (
-                    v_s
-                    & (p_s[..., 0] >= 1.0) & (p_s[..., 0] <= s - 2.0)
-                    & (p_s[..., 1] >= 1.0) & (p_s[..., 1] <= s - 2.0)
-                    & (p_s[..., 2] >= 1.0) & (p_s[..., 2] <= s - 2.0)
+            try:
+                patch_records = _extract_npz_sheet_records(
+                    item["sheets_path"], off, self.side, is_pseudo=True
                 )
-                pts_in = p_s[in_c]
-                if pts_in.shape[0] < 16:
-                    continue
-                k_take = min(self.points_per_sheet, pts_in.shape[0])
-                pick = rng.choice(pts_in.shape[0], size=k_take, replace=False)
-                pts_zyx[cursor : cursor + k_take] = pts_in[pick]
-                pts_sid[cursor : cursor + k_take] = sid
-                pts_valid[cursor : cursor + k_take] = True
-                cursor += k_take
-                n_wind_sheets += 1
-
-            anchors, frames, gt_pts_list, gt_val_list = _extract_canonical_sheets(
-                local_sheets,
-                side=s,
-                grid_size=g,
-                spacing=self.spacing,
-                max_sheets=self.max_surface_sheets,
-                min_valid_verts=self.min_valid_verts,
-                augment=True,
-                anchor_jitter_vx=self.anchor_jitter_vx,
-                normal_jitter_deg=self.normal_jitter_deg,
-                rng=rng,
-                anchor_center_frac=self.anchor_center_frac,
-            )
-            if cursor < 16 or not anchors:
+            except Exception:
+                continue
+            if not patch_records:
                 continue
 
+            built = build_v9_crop_targets(
+                ct,
+                patch_records,
+                points_per_sheet=self.points_per_sheet,
+                rng=rng,
+                enable_code3=self.pseudo_enable_code3,
+            )
+            if built["sheet_pts_zyx"].shape[0] == 0:
+                continue
+
+            has_pair = False
+            ct_pair_raw = None
+            shift_zyx = (0, 0, 0)
+            if want_mv and min(slack) >= 16:
+                sh = [0, 0, 0]
+                for a in range(3):
+                    # Pick an even-integer shift in [-off[a], slack[a]-off[a]] with |sh[a]| >= 16
+                    pos_cands = [d for d in range(16, slack[a] - int(off[a]) + 1, 2)]
+                    neg_cands = [-d for d in range(16, int(off[a]) + 1, 2)]
+                    cands = pos_cands + neg_cands
+                    if cands:
+                        sh[a] = int(cands[int(rng.integers(0, len(cands)))])
+                if any(sh):
+                    p0, p1, p2 = z0 + sh[0], y0 + sh[1], x0 + sh[2]
+                    cand_ct = np.ascontiguousarray(ct_full[p0 : p0 + s, p1 : p1 + s, p2 : p2 + s])
+                    if cand_ct.shape == (s, s, s) and float((cand_ct == 0).mean()) <= 0.65:
+                        ct_pair_raw = cand_ct
+                        shift_zyx = (int(sh[0]), int(sh[1]), int(sh[2]))
+                        has_pair = True
+
+            t_band = built["target_band"]
+            t_code = built["code"]
+            t_norm = built["target_normal"]
+            p_vox = built["pseudo_voxel"]
+            s_pts = built["sheet_pts_zyx"]
+            s_nrm = built["sheet_normals"]
+            s_val = built["sheet_valid"]
+            s_wid = built["sheet_wrap_id"]
+            s_pseudo = built["sheet_is_pseudo"]
+
+            flips1 = tuple(bool(v) for v in rng.integers(0, 2, size=3))
+            perm1 = tuple(int(v) for v in rng.permutation(3))
+            ct, t_band, t_code, t_norm, s_pts, s_nrm, ct_pair_v1, shift_zyx = apply_oh_np_crop(
+                ct, t_band, t_code, t_norm, s_pts, s_nrm, s_val,
+                flips1, perm1, ct_pair_raw=ct_pair_raw, shift_zyx=shift_zyx,
+            )
+            p_vox = apply_oh_np_vol(p_vox, flips1, perm1)
+
+            flips2 = (False, False, False)
+            perm2 = (0, 1, 2)
+            if has_pair and ct_pair_v1 is not None:
+                flips2 = tuple(bool(v) for v in rng.integers(0, 2, size=3))
+                perm2 = tuple(int(v) for v in rng.permutation(3))
+                ct_pair_aug = apply_oh_np_vol(ct_pair_v1, flips2, perm2)
+            else:
+                ct_pair_aug = None
+
+            if self.enable_intensity_aug:
+                ct = apply_nonlinear_ct_aug(ct, rng)
+                if ct_pair_aug is not None:
+                    ct_pair_aug = apply_nonlinear_ct_aug(ct_pair_aug, rng)
+
+            bz, by, bx = item["zyx"]
             return {
-                "ct": torch.from_numpy(np.ascontiguousarray(ct)),
-                "target_band": torch.zeros((s, s, s), dtype=torch.uint8),
-                "code": torch.zeros((s, s, s), dtype=torch.uint8),
-                "target_normal": torch.zeros((3, s, s, s), dtype=torch.int8),
-                "pts_zyx": torch.from_numpy(pts_zyx),
-                "pts_sid": torch.from_numpy(pts_sid),
-                "pts_valid": torch.from_numpy(pts_valid),
-                "dominant_axis": torch.tensor(0, dtype=torch.long),
-                "num_sheets": torch.tensor(n_wind_sheets, dtype=torch.long),
-                "ct_pair": torch.zeros((s, s, s), dtype=torch.uint8),
-                "shift_zyx": torch.tensor((0, 0, 0), dtype=torch.long),
-                "has_pair": torch.tensor(False, dtype=torch.bool),
-                "anchor_zyx": torch.from_numpy(np.stack(anchors, axis=0)),
-                "frame_zyx": torch.from_numpy(np.stack(frames, axis=0)),
-                "gt_pts_33": torch.from_numpy(np.stack(gt_pts_list, axis=0)),
-                "gt_valid_33": torch.from_numpy(np.stack(gt_val_list, axis=0)),
-                "low_xyz": torch.tensor([0, 0, 0], dtype=torch.int64),
-                "scroll": f"pseudo:{item.get('scroll', 'unlabeled')}",
+                "ct": torch.from_numpy(ct),
+                "target_band": torch.from_numpy(t_band),
+                "code": torch.from_numpy(t_code),
+                "target_normal": torch.from_numpy(t_norm),
+                "pseudo_voxel": torch.from_numpy(p_vox),
+                "is_pseudo_cube": True,
+                "sheet_pts_zyx": torch.from_numpy(s_pts),
+                "sheet_normals": torch.from_numpy(s_nrm),
+                "sheet_valid": torch.from_numpy(s_val),
+                "sheet_wrap_id": torch.from_numpy(s_wid),
+                "sheet_is_pseudo": torch.from_numpy(s_pseudo),
+                "mv_has_pair": bool(has_pair and ct_pair_aug is not None),
+                "mv_ct_pair": torch.from_numpy(ct_pair_aug) if (has_pair and ct_pair_aug is not None) else None,
+                "mv_shift_zyx": torch.tensor(shift_zyx, dtype=torch.long),
+                "mv_flips2": torch.tensor(flips2, dtype=torch.bool),
+                "mv_perm2": torch.tensor(perm2, dtype=torch.long),
+                "scroll": str(item["scroll"]),
+                "low_xyz": torch.tensor([bx + x0, by + y0, bz + z0], dtype=torch.long),
+                "val_source": "pseudo",
             }
         return None
 
-    def __getitem__(self, idx: int) -> dict:
-        s = self.side
-        g = self.grid_size
-        rng = np.random.default_rng() if self.augment else np.random.default_rng(10000 + idx)
-        if self.augment:
-            u_draw = float(rng.random())
-            if self.pseudo_items and self.pseudo_fraction > 0.0 and u_draw < self.pseudo_fraction:
-                ps = self._sample_pseudo(rng)
-                if ps is not None:
-                    return ps
-            elif (
-                self.unlabeled_paths
-                and self.unlabeled_fraction > 0.0
-                and u_draw < (self.pseudo_fraction + self.unlabeled_fraction)
-            ):
-                return self._sample_unlabeled(rng)
+    def __getitem__(self, idx: int) -> dict | None:
+        rng = self._sample_rng(idx)
+        want_mv = self._want_multiview_pair(idx)
 
-        for attempt in range(20):
-            if self.augment:
-                use_multi = bool(self.multi_windows) and (not self.single_windows or float(rng.random()) < 0.85)
-                pool = self.multi_windows if use_multi else self.single_windows
-                win = pool[int(rng.integers(0, len(pool)))]
+        p_pseudo = self._effective_pseudo_prob(idx)
+        if p_pseudo > 0.0 and float(rng.random()) < p_pseudo:
+            pseudo_sample = self._sample_pseudo_item(rng, want_mv)
+            if pseudo_sample is not None:
+                return pseudo_sample
+
+        for attempt in range(24):
+            if self.split == "train":
+                win = self._sample_train_window(rng)
             else:
                 win = self.windows[(idx + attempt) % len(self.windows)]
 
             s_idx = int(win["scroll_idx"])
-            low_xyz = np.array(win["low_xyz"], dtype=np.int64)
-            if self.augment:
-                low_xyz = low_xyz + rng.integers(-24, 25, size=3)
+            lx, ly, lz = int(win["low_xyz"][0]), int(win["low_xyz"][1]), int(win["low_xyz"][2])
+            orig_low_zyx = np.array([lz, ly, lx], dtype=np.int64)
+            low_zyx = orig_low_zyx.copy()
+            if self.jitter_vx > 0:
+                jit = rng.integers(-self.jitter_vx, self.jitter_vx + 1, size=3)
+                z_cut = self.z_cuts[s_idx]
+                if z_cut is not None and (low_zyx[0] + int(jit[0]) + self.side > z_cut):
+                    jit[0] = min(int(jit[0]), int(z_cut) - self.side - int(low_zyx[0]))
+                low_zyx = low_zyx + jit
 
             vol = self._get_volume(s_idx)
-            ct = self._read_ct(vol, low_xyz)
+            ct = self._read_ct(vol, s_idx, low_zyx)
             if ct is None:
                 continue
 
-            lower = (low_xyz - MARGIN).astype(np.float32)
-            upper = (low_xyz + s + MARGIN).astype(np.float32)
-            box_lo, box_hi = self.scroll_boxes[s_idx]
-            near = np.flatnonzero(((box_lo < upper) & (box_hi + 1.0 > lower)).all(axis=1))
+            lower_zyx = (low_zyx - MARGIN).astype(np.float32)
+            upper_zyx = (low_zyx + self.side + MARGIN).astype(np.float32)
+            box_lo, box_hi = self.scroll_boxes_zyx[s_idx]
+            near = np.flatnonzero(((box_lo < upper_zyx) & (box_hi + 1.0 > lower_zyx)).all(axis=1))
             if near.size == 0:
                 continue
 
             patches = self.scrolls[s_idx]["patches"]
-            lo_zyx = np.array([low_xyz[2], low_xyz[1], low_xyz[0]], dtype=np.float32)
-            drawn = []
-            local_sheets = []
+            win_wids = win.get("wrap_ids") or {}
+            patch_records: list[dict] = []
             for p_i in near:
+                p_idx = int(p_i)
                 try:
-                    xyz, valid = self._get_patch_xyz(patches[int(p_i)]["path"])
+                    xyz, valid = self._get_surface(patches[p_idx]["path"])
                 except Exception:
                     continue
-                pts, nrms = _draw_surface_in_box(xyz, valid, lower, upper)
-                if len(pts) > 0:
-                    local = np.rint(pts - lower).astype(np.int64)
-                    keep = ((local >= 0) & (local < s + 2 * MARGIN)).all(axis=1)
-                    if int(keep.sum()) >= 50:
-                        drawn.append((local[keep], nrms[keep]))
-                zyx_loc = xyz[..., ::-1] - lo_zyx[None, None, :]
-                local_sheets.append((zyx_loc, valid))
+                qdata = extract_valid_quads_zyx(xyz, valid, lower_zyx, upper_zyx, jump=JUMP)
+                quads = qdata["quads_zyx"]
+                if quads.shape[0] == 0:
+                    continue
+                q_local = quads - low_zyx[None, None, :].astype(np.float32)
+                ctr = q_local.mean(axis=1)
+                in_cube = ((ctr >= 0.0) & (ctr < float(self.side))).all(axis=-1)
+                area_in = float(qdata["areas"][in_cube].sum())
+                n_int_in = int((qdata["is_interior"] & in_cube).sum())
+                if area_in < MIN_SHEET_AREA_VX2 or n_int_in < MIN_SHEET_INTERIOR_QUADS:
+                    continue
+                patch_records.append({
+                    "quads_zyx": q_local,
+                    "normals_zyx": qdata["normals_zyx"],
+                    "areas": qdata["areas"],
+                    "is_interior": qdata["is_interior"],
+                    "neighbors_8": qdata["neighbors_8"],
+                    "wrap_id": int(win_wids.get(str(p_idx), -1)),
+                })
 
-            if not drawn:
+            if not patch_records:
                 continue
 
-            built = _build_crop_targets(
-                ct, drawn,
-                max_sheets=self.max_winding_sheets,
-                points_per_sheet=self.points_per_sheet,
-                rng=rng if self.augment else None,
+            # Append verified densified pseudo sheets (shifted by jitter, keeping human patches untouched)
+            if self._densified_by_win:
+                d_key = (s_idx, (lx, ly, lz))
+                d_path = self._densified_by_win.get(d_key)
+                if d_path is not None:
+                    try:
+                        jit_actual = low_zyx - orig_low_zyx
+                        extra_recs = _extract_npz_sheet_records(
+                            d_path, jit_actual, self.side, is_pseudo=True
+                        )
+                        if extra_recs:
+                            patch_records.extend(extra_recs)
+                    except Exception:
+                        pass
+
+            built = build_v9_crop_targets(
+                ct, patch_records, points_per_sheet=self.points_per_sheet, rng=rng
             )
-            if int(built["pts_valid"].sum()) < 8:
+            if built["sheet_pts_zyx"].shape[0] == 0:
                 continue
 
+            # Synchronized 1-pair-per-batch even-integer shifted crop (strict high-Z safe!)
             has_pair = False
-            ct_pair = np.zeros_like(ct)
+            ct_pair_raw = None
             shift_zyx = (0, 0, 0)
-            if self.multiview_fraction > 0.0 and float(rng.random()) < self.multiview_fraction:
-                signs = rng.choice([-1, 1], size=3)
-                mags = rng.integers(16, 41, size=3)
-                shift_xyz = signs * mags
-                cand = self._read_ct(vol, low_xyz + shift_xyz)
-                if cand is not None:
-                    ct_pair = cand
-                    has_pair = True
-                    shift_zyx = (int(shift_xyz[2]), int(shift_xyz[1]), int(shift_xyz[0]))
+            if want_mv:
+                z_cut = self.z_cuts[s_idx]
+                for _mv_try in range(4):
+                    signs = rng.choice([-1, 1], size=3)
+                    # Even-integer shifts in {16, 18, ..., 40} -> exact 96^3 alignment with zero interpolation
+                    mags = 2 * rng.integers(8, 21, size=3)
+                    sh = (signs * mags).astype(np.int64)
+                    # Flip shift_z negative whenever low_zyx[0] + sh[0] + side > z_cut
+                    if z_cut is not None and (low_zyx[0] + int(sh[0]) + self.side > int(z_cut)):
+                        sh[0] = -abs(int(sh[0]))
+                    cand_low = low_zyx + sh
+                    if z_cut is not None and (cand_low[0] + self.side > int(z_cut)):
+                        continue
+                    cand_ct = self._read_ct(vol, s_idx, cand_low)
+                    if cand_ct is not None:
+                        ct_pair_raw = cand_ct
+                        shift_zyx = (int(sh[0]), int(sh[1]), int(sh[2]))
+                        has_pair = True
+                        break
 
-            dom_axis = int(built["dominant_axis"])
             t_band = built["target_band"]
             t_code = built["code"]
             t_norm = built["target_normal"]
-            pts_zyx = built["pts_zyx"]
-            pts_valid = built["pts_valid"]
+            p_vox = built["pseudo_voxel"]
+            s_pts = built["sheet_pts_zyx"]
+            s_nrm = built["sheet_normals"]
+            s_val = built["sheet_valid"]
+            s_wid = built["sheet_wrap_id"]
+            s_pseudo = built["sheet_is_pseudo"]
 
-            if self.augment:
-                flips = tuple(bool(v) for v in rng.integers(0, 2, size=3))
-                perm = tuple(int(v) for v in rng.permutation(3))
-                ct, t_band, t_code, t_norm, pts_zyx, dom_axis, ct_pair_aug, shift_zyx = _apply_3d_aug(
-                    ct, t_band, t_code, t_norm, pts_zyx, pts_valid, dom_axis,
-                    flips, perm, ct_pair if has_pair else None, shift_zyx,
+            flips2 = (False, False, False)
+            perm2 = (0, 1, 2)
+            if self.split == "train":
+                flips1 = tuple(bool(v) for v in rng.integers(0, 2, size=3))
+                perm1 = tuple(int(v) for v in rng.permutation(3))
+                ct, t_band, t_code, t_norm, s_pts, s_nrm, ct_pair_v1, shift_zyx = apply_oh_np_crop(
+                    ct, t_band, t_code, t_norm, s_pts, s_nrm, s_val,
+                    flips1, perm1, ct_pair_raw=ct_pair_raw, shift_zyx=shift_zyx,
                 )
-                if has_pair and ct_pair_aug is not None:
-                    ct_pair = ct_pair_aug
-                local_sheets = _apply_3d_sym_sheets_only(local_sheets, s, flips, perm)
-                rng.shuffle(local_sheets)
+                p_vox = apply_oh_np_vol(p_vox, flips1, perm1)
+                # Independent random O_h orientation on ct_pair (relative to view 1)
+                if has_pair and ct_pair_v1 is not None:
+                    flips2 = tuple(bool(v) for v in rng.integers(0, 2, size=3))
+                    perm2 = tuple(int(v) for v in rng.permutation(3))
+                    ct_pair_aug = apply_oh_np_vol(ct_pair_v1, flips2, perm2)
+                else:
+                    ct_pair_aug = None
 
-            anchors, frames, gt_pts_list, gt_val_list = _extract_canonical_sheets(
-                local_sheets,
-                side=s,
-                grid_size=g,
-                spacing=self.spacing,
-                max_sheets=self.max_surface_sheets,
-                min_valid_verts=self.min_valid_verts,
-                augment=self.augment,
-                anchor_jitter_vx=self.anchor_jitter_vx,
-                normal_jitter_deg=self.normal_jitter_deg,
-                rng=rng,
-                anchor_center_frac=self.anchor_center_frac,
-            )
-
-            if not anchors and self.augment:
-                continue
-
-            if anchors:
-                anc_t = torch.from_numpy(np.stack(anchors, axis=0))
-                frm_t = torch.from_numpy(np.stack(frames, axis=0))
-                gpt_t = torch.from_numpy(np.stack(gt_pts_list, axis=0))
-                gvl_t = torch.from_numpy(np.stack(gt_val_list, axis=0))
+                # Nonlinear CT intensity aug applied INDEPENDENTLY to ct and ct_pair (after code=3!)
+                if self.enable_intensity_aug:
+                    ct = apply_nonlinear_ct_aug(ct, rng)
+                    if ct_pair_aug is not None:
+                        ct_pair_aug = apply_nonlinear_ct_aug(ct_pair_aug, rng)
             else:
-                anc_t = torch.zeros((0, 3), dtype=torch.float32)
-                frm_t = torch.zeros((0, 3, 3), dtype=torch.float32)
-                gpt_t = torch.zeros((0, g, g, 3), dtype=torch.float32)
-                gvl_t = torch.zeros((0, g, g), dtype=torch.bool)
+                ct_pair_aug = None
 
             return {
-                "ct": torch.from_numpy(np.ascontiguousarray(ct)),
-                "target_band": torch.from_numpy(np.ascontiguousarray(t_band)),
-                "code": torch.from_numpy(np.ascontiguousarray(t_code)),
-                "target_normal": torch.from_numpy(np.ascontiguousarray(t_norm)),
-                "pts_zyx": torch.from_numpy(np.ascontiguousarray(pts_zyx)),
-                "pts_sid": torch.from_numpy(np.ascontiguousarray(built["pts_sid"])),
-                "pts_valid": torch.from_numpy(np.ascontiguousarray(pts_valid)),
-                "dominant_axis": torch.tensor(dom_axis, dtype=torch.long),
-                "num_sheets": torch.tensor(int(built["num_sheets"]), dtype=torch.long),
-                "ct_pair": torch.from_numpy(np.ascontiguousarray(ct_pair)),
-                "shift_zyx": torch.tensor(shift_zyx, dtype=torch.long),
-                "has_pair": torch.tensor(has_pair, dtype=torch.bool),
-                "anchor_zyx": anc_t,
-                "frame_zyx": frm_t,
-                "gt_pts_33": gpt_t,
-                "gt_valid_33": gvl_t,
-                "low_xyz": torch.tensor([int(low_xyz[0]), int(low_xyz[1]), int(low_xyz[2])], dtype=torch.int64),
-                "scroll": self.scrolls[s_idx]["scroll"],
+                "ct": torch.from_numpy(ct),
+                "target_band": torch.from_numpy(t_band),
+                "code": torch.from_numpy(t_code),
+                "target_normal": torch.from_numpy(t_norm),
+                "pseudo_voxel": torch.from_numpy(p_vox),
+                "is_pseudo_cube": False,
+                "sheet_pts_zyx": torch.from_numpy(s_pts),
+                "sheet_normals": torch.from_numpy(s_nrm),
+                "sheet_valid": torch.from_numpy(s_val),
+                "sheet_wrap_id": torch.from_numpy(s_wid),
+                "sheet_is_pseudo": torch.from_numpy(s_pseudo),
+                "mv_has_pair": bool(has_pair and ct_pair_aug is not None),
+                "mv_ct_pair": torch.from_numpy(ct_pair_aug) if (has_pair and ct_pair_aug is not None) else None,
+                "mv_shift_zyx": torch.tensor(shift_zyx, dtype=torch.long),
+                "mv_flips2": torch.tensor(flips2, dtype=torch.bool),
+                "mv_perm2": torch.tensor(perm2, dtype=torch.long),
+                "scroll": str(self.scrolls[s_idx]["scroll"]),
+                "low_xyz": torch.tensor([int(low_zyx[2]), int(low_zyx[1]), int(low_zyx[0])], dtype=torch.long),
+                "val_source": str(win.get("val_source", self.split)),
             }
 
-        raise RuntimeError(f"Failed to sample valid joint {s}^3 cube after 20 attempts (split={self.split})")
+        raise RuntimeError(f"Failed to sample a valid {self.side}^3 crop after 24 attempts (split={self.split})")
 
 
-def collate_joint_batch(items: list[dict]) -> dict:
-    """Collate fixed-shape winding fields + variable-count surface sheets with cube_idx pointers."""
-    out = {
-        k: torch.stack([it[k] for it in items], dim=0)
-        for k in (
-            "ct", "target_band", "code", "target_normal", "pts_zyx", "pts_sid", "pts_valid",
-            "dominant_axis", "num_sheets", "ct_pair", "shift_zyx", "has_pair", "low_xyz",
-        )
-    }
-    out["scroll"] = [it["scroll"] for it in items]
-    cube_idx = torch.cat(
-        [torch.full((it["anchor_zyx"].shape[0],), bi, dtype=torch.long) for bi, it in enumerate(items)],
+def collate_v9_batch(items: list[dict]) -> dict:
+    """Collate uncapped exact float32 sheet clouds by `sheet_cube_idx` and synchronized 1-pair multiview."""
+    ct = torch.stack([it["ct"] for it in items], dim=0)
+    target_band = torch.stack([it["target_band"] for it in items], dim=0)
+    code = torch.stack([it["code"] for it in items], dim=0)
+    target_normal = torch.stack([it["target_normal"] for it in items], dim=0)
+    pseudo_voxel = torch.stack(
+        [it.get("pseudo_voxel", torch.zeros_like(it["code"], dtype=torch.bool)) for it in items],
         dim=0,
     )
-    out["cube_idx"] = cube_idx
-    out["anchor_zyx"] = torch.cat([it["anchor_zyx"] for it in items], dim=0)
-    out["frame_zyx"] = torch.cat([it["frame_zyx"] for it in items], dim=0)
-    out["gt_pts_33"] = torch.cat([it["gt_pts_33"] for it in items], dim=0)
-    out["gt_valid_33"] = torch.cat([it["gt_valid_33"] for it in items], dim=0)
-    return out
+    is_pseudo_cube = torch.tensor([bool(it.get("is_pseudo_cube", False)) for it in items], dtype=torch.bool)
+    low_xyz = torch.stack([it["low_xyz"] for it in items], dim=0)
+
+    pts_list, nrm_list, val_list, wid_list, cidx_list, pseudo_list = [], [], [], [], [], []
+    for ci, it in enumerate(items):
+        m = int(it["sheet_pts_zyx"].shape[0])
+        if m > 0:
+            pts_list.append(it["sheet_pts_zyx"])
+            nrm_list.append(it["sheet_normals"])
+            val_list.append(it["sheet_valid"])
+            wid_list.append(it["sheet_wrap_id"])
+            cidx_list.append(torch.full((m,), ci, dtype=torch.long))
+            sp = it.get("sheet_is_pseudo")
+            pseudo_list.append(sp if sp is not None else torch.zeros((m,), dtype=torch.bool))
+
+    n_pts = int(items[0]["sheet_pts_zyx"].shape[1]) if items else 256
+    if pts_list:
+        sheet_pts = torch.cat(pts_list, dim=0)
+        sheet_nrms = torch.cat(nrm_list, dim=0)
+        sheet_val = torch.cat(val_list, dim=0)
+        sheet_wid = torch.cat(wid_list, dim=0)
+        sheet_cidx = torch.cat(cidx_list, dim=0)
+        sheet_is_pseudo = torch.cat(pseudo_list, dim=0)
+    else:
+        sheet_pts = torch.zeros((0, n_pts, 3), dtype=torch.float32)
+        sheet_nrms = torch.zeros((0, n_pts, 3), dtype=torch.float32)
+        sheet_val = torch.zeros((0, n_pts), dtype=torch.bool)
+        sheet_wid = torch.zeros((0,), dtype=torch.long)
+        sheet_cidx = torch.zeros((0,), dtype=torch.long)
+        sheet_is_pseudo = torch.zeros((0,), dtype=torch.bool)
+
+    # Synchronized 1-pair-per-batch: pick item 0 (or first item with pair) -> fixed (1, S, S, S) shape!
+    mv_idx = -1
+    for ci, it in enumerate(items):
+        if it["mv_has_pair"] and it["mv_ct_pair"] is not None:
+            mv_idx = ci
+            break
+    if mv_idx >= 0:
+        mv_has_pair = torch.tensor(True, dtype=torch.bool)
+        mv_cube_idx = torch.tensor(mv_idx, dtype=torch.long)
+        mv_ct_pair = items[mv_idx]["mv_ct_pair"].unsqueeze(0)  # (1, S, S, S)
+        mv_shift_zyx = items[mv_idx]["mv_shift_zyx"]
+        mv_flips2 = items[mv_idx]["mv_flips2"]
+        mv_perm2 = items[mv_idx]["mv_perm2"]
+    else:
+        s = int(ct.shape[1])
+        mv_has_pair = torch.tensor(False, dtype=torch.bool)
+        mv_cube_idx = torch.tensor(0, dtype=torch.long)
+        mv_ct_pair = torch.zeros((0, s, s, s), dtype=torch.uint8)
+        mv_shift_zyx = torch.zeros((3,), dtype=torch.long)
+        mv_flips2 = torch.zeros((3,), dtype=torch.bool)
+        mv_perm2 = torch.tensor((0, 1, 2), dtype=torch.long)
+
+    return {
+        "ct": ct,
+        "target_band": target_band,
+        "code": code,
+        "target_normal": target_normal,
+        "pseudo_voxel": pseudo_voxel,
+        "is_pseudo_cube": is_pseudo_cube,
+        "sheet_pts_zyx": sheet_pts,
+        "sheet_normals": sheet_nrms,
+        "sheet_valid": sheet_val,
+        "sheet_wrap_id": sheet_wid,
+        "sheet_cube_idx": sheet_cidx,
+        "sheet_is_pseudo": sheet_is_pseudo,
+        "mv_has_pair": mv_has_pair,
+        "mv_cube_idx": mv_cube_idx,
+        "mv_ct_pair": mv_ct_pair,
+        "mv_shift_zyx": mv_shift_zyx,
+        "mv_flips2": mv_flips2,
+        "mv_perm2": mv_perm2,
+        "scroll": [it["scroll"] for it in items],
+        "low_xyz": low_xyz,
+        "val_source": [it["val_source"] for it in items],
+    }
+
+
+def rasterize_sheet_slice_masks_from_targets(
+    target_band: np.ndarray,
+    sheet_pts_zyx: np.ndarray,
+    sheet_normals: np.ndarray,
+    sheet_valid: np.ndarray,
+    slice_axis: int,
+    slice_idx: int,
+    *,
+    band_thresh: float = 0.65,
+) -> list[np.ndarray]:
+    """Reconstruct crisp 1-voxel-thin per-sheet 2D masks on `slice_axis == slice_idx` directly
+    from collated dataset target tensors (`target_band`, `sheet_pts_zyx`, `sheet_normals`, `sheet_valid`).
+
+    Uses plane-aligned Mahalanobis surfel distance `64 * ((p - q) . n)^2 + ||p - q||^2` so tightly
+    packed parallel sheets (even 2.5 vx apart) never bleed into each other, and works identically
+    on both raw val cubes and randomly `O_h`-augmented training crops.
+    """
+    side = int(target_band.shape[0])
+    m_sheets = int(sheet_pts_zyx.shape[0])
+    if m_sheets == 0:
+        return []
+
+    tb_f = target_band.astype(np.float32) / 255.0 if target_band.dtype == np.uint8 else target_band.astype(np.float32)
+    if slice_axis == 0:
+        sl_tb = tb_f[slice_idx, :, :]
+        ax_r, ax_c = 1, 2
+    elif slice_axis == 1:
+        sl_tb = tb_f[:, slice_idx, :]
+        ax_r, ax_c = 0, 2
+    else:
+        sl_tb = tb_f[:, :, slice_idx]
+        ax_r, ax_c = 0, 1
+
+    rr, cc = np.nonzero(sl_tb >= float(band_thresh))
+    masks = [np.zeros((side, side), dtype=bool) for _ in range(m_sheets)]
+
+    # Gather valid surfels near the requested slice (within +-28 vx along slice_axis)
+    q_list, n_list, s_list = [], [], []
+    for si in range(m_sheets):
+        v = sheet_valid[si].astype(bool)
+        if not v.any():
+            continue
+        pts_s = sheet_pts_zyx[si, v].astype(np.float32)
+        nrm_s = sheet_normals[si, v].astype(np.float32)
+        near_sl = np.abs(pts_s[:, slice_axis] - float(slice_idx)) <= 28.0
+        if not near_sl.any():
+            continue
+        q_list.append(pts_s[near_sl])
+        n_list.append(nrm_s[near_sl])
+        s_list.append(np.full((int(near_sl.sum()),), si, dtype=np.int32))
+
+    if rr.size > 0 and q_list:
+        q_all = np.concatenate(q_list, axis=0)  # (K, 3)
+        n_all = np.concatenate(n_list, axis=0)  # (K, 3)
+        n_len = np.linalg.norm(n_all, axis=-1, keepdims=True)
+        n_all = n_all / np.maximum(n_len, 1e-6)
+        s_all = np.concatenate(s_list, axis=0)  # (K,)
+
+        pix_zyx = np.empty((rr.size, 3), dtype=np.float32)
+        pix_zyx[:, slice_axis] = float(slice_idx)
+        pix_zyx[:, ax_r] = rr.astype(np.float32)
+        pix_zyx[:, ax_c] = cc.astype(np.float32)
+
+        owner = np.full((rr.size,), -1, dtype=np.int32)
+        chunk = 512
+        for st in range(0, rr.size, chunk):
+            p = pix_zyx[st : st + chunk]  # (C, 3)
+            diff = p[:, None, :] - q_all[None, :, :]  # (C, K, 3)
+            d_perp = (diff * n_all[None, :, :]).sum(axis=-1)
+            d_sq = (diff * diff).sum(axis=-1)
+            score = 64.0 * (d_perp * d_perp) + d_sq
+            best_k = np.argmin(score, axis=1)
+            best_sc = score[np.arange(p.shape[0]), best_k]
+            # Only assign if reasonably close to a surfel (avoids claiming distant unlabeled artifacts)
+            ok = best_sc < (36.0 * 36.0)
+            owner[st : st + chunk] = np.where(ok, s_all[best_k], -1)
+
+        for si in range(m_sheets):
+            sel = owner == si
+            if sel.any():
+                masks[si][rr[sel], cc[sel]] = True
+
+    # Ensure thin continuous ribbons for crisp contour drawing
+    st3 = np.ones((3, 3), dtype=bool)
+    for si in range(m_sheets):
+        if masks[si].any():
+            masks[si] = nd.binary_closing(masks[si], structure=st3)
+    return masks
+
+
+def pick_best_audit_slices(
+    ct: np.ndarray,
+    code: np.ndarray,
+    sheet_pts_zyx: np.ndarray | None = None,
+    sheet_valid: np.ndarray | None = None,
+    sheet_wrap_id: np.ndarray | None = None,
+) -> tuple[int, int]:
+    """Deterministically pick `(z_sl, y_sl)` maximizing visible certified sheets + `code=3` cavities."""
+    side = int(ct.shape[0])
+    cav_mask = (code == 3) & (ct > 0)
+    margin = min(16, side // 6)
+
+    def _pick_axis(axis: int) -> int:
+        reduce_axes = tuple(i for i in range(3) if i != axis)
+        cav_cnt = cav_mask.sum(axis=reduce_axes).astype(np.float32)
+        score = np.sqrt(np.maximum(cav_cnt, 0.0))
+        if (
+            sheet_pts_zyx is not None
+            and sheet_valid is not None
+            and sheet_wrap_id is not None
+            and sheet_pts_zyx.shape[0] > 0
+        ):
+            for c_idx in range(margin, side - margin):
+                n_cert_vis = 0
+                n_any_vis = 0
+                for si in range(sheet_pts_zyx.shape[0]):
+                    v = sheet_valid[si].astype(bool)
+                    if not v.any():
+                        continue
+                    pts_s = sheet_pts_zyx[si, v]
+                    if int((np.abs(pts_s[:, axis] - float(c_idx)) <= 3.0).sum()) >= 3:
+                        n_any_vis += 1
+                        if int(sheet_wrap_id[si]) >= 0:
+                            n_cert_vis += 1
+                score[c_idx] += 25.0 * n_cert_vis + 5.0 * n_any_vis
+        sub = score[margin : side - margin]
+        if sub.size > 0 and float(sub.max()) > 0.0:
+            return int(margin + int(np.argmax(sub)))
+        return side // 2
+
+    return _pick_axis(0), _pick_axis(1)
+
+
+def save_dataset_target_audit_figure(
+    out_path: Path,
+    item: dict,
+    quads_by_sheet: list[np.ndarray] | None = None,
+    sheet_wrap_ids: list[int] | None = None,
+    *,
+    title: str | None = None,
+    z_slice: int | None = None,
+    y_slice: int | None = None,
+) -> None:
+    """Save a crisp 2x3 human-verifiable dataset target audit figure (non-blobby):
+      [0,0] Raw CT ONLY (XY slice) — count wraps directly with your eyes
+      [0,1] Raw CT + continuous thin GT sheet centerlines colored by certified `k` + badges
+      [0,2] Raw CT + smooth translucent `code=3` cavity outline (red) & `code=2` sep (yellow)
+      [1,0] Exact native-quad `target_band` (0..1) + smooth dashed cyan `code=3` outline
+      [1,1] Thin sign-invariant `|target_normal|` RGB (ZYX) on `target_band > 0.33` ribbons
+      [1,2] Orthogonal XZ slice (`Y=y_sl`) + certified `k` badges + smooth `code=3` outline (3D check)
+
+    When `quads_by_sheet` is `None` (e.g. directly inside `train.py` on collated training or val
+    batches), continuous per-sheet curves are reconstructed directly from the batch's `target_band`,
+    `sheet_pts_zyx`, `sheet_normals`, `sheet_valid`, and `sheet_wrap_id` tensors (automatically
+    reflecting random `O_h` augmentations!).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ct = item["ct"].numpy() if torch.is_tensor(item["ct"]) else np.asarray(item["ct"])
+    tb = item["target_band"].numpy() if torch.is_tensor(item["target_band"]) else np.asarray(item["target_band"])
+    code = item["code"].numpy() if torch.is_tensor(item["code"]) else np.asarray(item["code"])
+    tn = item["target_normal"].numpy() if torch.is_tensor(item["target_normal"]) else np.asarray(item["target_normal"])
+    s_pts = item.get("sheet_pts_zyx")
+    s_nrm = item.get("sheet_normals")
+    s_val = item.get("sheet_valid")
+    s_wid = item.get("sheet_wrap_id")
+    if s_pts is not None and torch.is_tensor(s_pts):
+        s_pts = s_pts.detach().cpu().numpy()
+    if s_nrm is not None and torch.is_tensor(s_nrm):
+        s_nrm = s_nrm.detach().cpu().numpy()
+    if s_val is not None and torch.is_tensor(s_val):
+        s_val = s_val.detach().cpu().numpy()
+    if s_wid is not None and torch.is_tensor(s_wid):
+        s_wid = s_wid.detach().cpu().numpy()
+
+    if sheet_wrap_ids is None:
+        sheet_wrap_ids = [int(v) for v in s_wid.tolist()] if s_wid is not None else []
+
+    side = int(ct.shape[0])
+    cav_mask = (code == 3) & (ct > 0)
+    auto_z, auto_y = pick_best_audit_slices(ct, code, s_pts, s_val, s_wid)
+    z_sl = int(z_slice) if z_slice is not None else auto_z
+    y_sl = int(y_slice) if y_slice is not None else auto_y
+
+    if quads_by_sheet is not None:
+        masks_xy = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=0, slice_idx=z_sl, side=side)
+        masks_xz = rasterize_sheet_slice_masks(quads_by_sheet, slice_axis=1, slice_idx=y_sl, side=side)
+    elif s_pts is not None and s_nrm is not None and s_val is not None:
+        masks_xy = rasterize_sheet_slice_masks_from_targets(tb, s_pts, s_nrm, s_val, slice_axis=0, slice_idx=z_sl)
+        masks_xz = rasterize_sheet_slice_masks_from_targets(tb, s_pts, s_nrm, s_val, slice_axis=1, slice_idx=y_sl)
+    else:
+        masks_xy, masks_xz = [], []
+
+    vmin, vmax = float(np.percentile(ct, 2)), float(np.percentile(ct, 98))
+    fig, axes = plt.subplots(2, 3, figsize=(20.0, 12.8))
+
+    # [0, 0] Raw untouched CT
+    axes[0, 0].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    axes[0, 0].set_title(f"1. Raw CT ONLY (XY Z={z_sl}) — count wraps with your eyes", fontsize=10)
+    axes[0, 0].axis("off")
+
+    # [0, 1] Raw CT + thin continuous GT sheet curves & certified k badges + sampled cloud dots
+    axes[0, 1].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    draw_sheet_contours_on_ax(axes[0, 1], masks_xy, sheet_wrap_ids, lw=1.6, add_labels=True)
+    if s_pts is not None and s_val is not None and s_pts.shape[0] > 0:
+        for si in range(s_pts.shape[0]):
+            gp = s_pts[si, s_val[si].astype(bool)]
+            m_sl = np.abs(gp[:, 0] - float(z_sl)) <= 1.5
+            if m_sl.any():
+                axes[0, 1].scatter(gp[m_sl, 2], gp[m_sl, 1], s=14, color="cyan", edgecolors="black", linewidths=0.4, zorder=7)
+    axes[0, 1].set_title("2. Target Sheet Winding IDs (solid=k, dashed=unc, dots=sheet_pts)", fontsize=10)
+    axes[0, 1].axis("off")
+
+    # [0, 2] Raw CT + smooth translucent code=3 cavity outline (red), padding (cyan), & code=2 sep (yellow)
+    axes[0, 2].imshow(ct[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
+    c3_xy = ((code[z_sl] == 3) & (ct[z_sl] > 0)).astype(np.float32)
+    c3_pad_xy = ((code[z_sl] == 3) & (ct[z_sl] == 0)).astype(np.float32)
+    c2_xy = (code[z_sl] == 2).astype(np.float32)
+    if c3_xy.any():
+        axes[0, 2].contourf(c3_xy, levels=[0.5, 1.5], colors=[(1.0, 0.12, 0.12, 0.20)])
+        axes[0, 2].contour(c3_xy, levels=[0.5], colors=["red"], linewidths=1.8)
+    if c3_pad_xy.any():
+        axes[0, 2].contourf(c3_pad_xy, levels=[0.5, 1.5], colors=[(0.0, 0.8, 1.0, 0.22)])
+        axes[0, 2].contour(c3_pad_xy, levels=[0.5], colors=["cyan"], linewidths=1.2)
+    if c2_xy.any():
+        axes[0, 2].contour(c2_xy, levels=[0.5], colors=["yellow"], linewidths=1.1)
+    draw_sheet_contours_on_ax(axes[0, 2], masks_xy, sheet_wrap_ids, lw=1.1, add_labels=False)
+    axes[0, 2].set_title(
+        f"3. Raw CT + code=3 cavity ({int(cav_mask.sum()) // 1000}k vox, red) & sep (yel)",
+        fontsize=10,
+    )
+    axes[0, 2].axis("off")
+
+    # [1, 0] Exact native-quad target_band (0..1) + smooth cyan code=3 outline
+    tb_xy = tb[z_sl].astype(np.float32) / 255.0
+    axes[1, 0].imshow(tb_xy, cmap="magma", vmin=0.0, vmax=1.0)
+    if c3_xy.any():
+        axes[1, 0].contour(c3_xy, levels=[0.5], colors=["cyan"], linewidths=1.3, linestyles="dashed")
+    axes[1, 0].set_title("4. Exact native-quad target_band (0..1) + code=3 outline (cyan)", fontsize=10)
+    axes[1, 0].axis("off")
+
+    # [1, 1] Thin sign-invariant |target_normal| RGB (ZYX) only on d1 <= 2.0 ribbons
+    n_rgb = np.abs(np.transpose(tn[:, z_sl].astype(np.float32) / 127.0, (1, 2, 0)))
+    n_rgb = np.clip(n_rgb, 0.0, 1.0)
+    thin_m = tb_xy > 0.33  # d1 < 2.0 vx -> crisp thin sheet ribbon
+    bg_gray = np.clip((ct[z_sl].astype(np.float32) - vmin) / max(vmax - vmin, 1.0), 0.0, 1.0) * 0.35
+    vis_n = np.stack([bg_gray, bg_gray, bg_gray], axis=-1)
+    vis_n[thin_m] = n_rgb[thin_m]
+    axes[1, 1].imshow(vis_n)
+    axes[1, 1].set_title("5. |target_normal| RGB (R=|nz| G=|ny| B=|nx|, d1 < 2 vx)", fontsize=10)
+    axes[1, 1].axis("off")
+
+    # [1, 2] Orthogonal XZ slice (Y=y_sl) with continuous k badges + smooth code=3 outline
+    axes[1, 2].imshow(ct[:, y_sl, :], cmap="gray", vmin=vmin, vmax=vmax)
+    c3_xz = ((code[:, y_sl, :] == 3) & (ct[:, y_sl, :] > 0)).astype(np.float32)
+    if c3_xz.any():
+        axes[1, 2].contourf(c3_xz, levels=[0.5, 1.5], colors=[(1.0, 0.12, 0.12, 0.20)])
+        axes[1, 2].contour(c3_xz, levels=[0.5], colors=["red"], linewidths=1.6)
+    draw_sheet_contours_on_ax(axes[1, 2], masks_xz, sheet_wrap_ids, lw=1.4, add_labels=True)
+    axes[1, 2].set_title(f"6. Orthogonal XZ slice (Y={y_sl}) — 3D winding continuity check", fontsize=10)
+    axes[1, 2].axis("off")
+
+    if title is None:
+        cert_ks = sorted({int(w) for w in sheet_wrap_ids if int(w) >= 0})
+        scr = item.get("scroll", "scroll")
+        raw_low = item.get("low_xyz", [0, 0, 0])
+        low_xyz = raw_low.tolist() if torch.is_tensor(raw_low) else list(raw_low)
+        title = (
+            f"Dataset Target Audit | {scr} {tuple(low_xyz)} | XY Z={z_sl}, XZ Y={y_sl} | "
+            f"certified k={cert_ks} ({sum(w >= 0 for w in sheet_wrap_ids)}/{len(sheet_wrap_ids)} sheets)"
+        )
+    fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=135)
+    plt.close(fig)

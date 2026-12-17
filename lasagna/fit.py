@@ -1541,6 +1541,80 @@ def _run_flatten_mode(
 	return 0
 
 
+def _normalize_arg_key(key: object) -> str:
+	return str(key).lstrip("-").replace("_", "-")
+
+
+def _init_mode_set_while_seed(cfg_paths: list[str]) -> bool | None:
+	"""Whether the last config to set ``init-mode`` set it while ``model-init`` was seed.
+
+	JSON configs merge left to right. ``init-mode`` counts as set while seed when
+	the ``model-init`` in force after that config's own ``args`` is seed (or never
+	set, which defaults to seed). A preset's ``shell-dir-crop`` default is set that
+	way, so a later config or the CLI may move ``model-init`` away from seed and
+	take the default with it. A config that pairs ``shell-dir-crop`` with a
+	non-seed ``model-init`` in the same ``args``, or sets it after an earlier
+	config chose a non-seed source, set it explicitly for that source. Repeating
+	the source in a later config does not change that.
+
+	Returns ``None`` when no config sets ``init-mode``.
+	"""
+	model_init = "seed"
+	while_seed: bool | None = None
+	for path in cfg_paths:
+		layer_args = cli_json.merge_cfgs([path]).get("args")
+		if not isinstance(layer_args, dict):
+			continue
+		layer = {_normalize_arg_key(key): value for key, value in layer_args.items()}
+		if "model-init" in layer:
+			model_init = str(layer["model-init"]).strip().lower()
+		if "init-mode" in layer:
+			while_seed = model_init == "seed"
+	return while_seed
+
+
+def _parse_args_with_cfg(
+	parser: argparse.ArgumentParser,
+	cfg: dict,
+	argv_rest: list[str] | None,
+	init_mode_set_while_seed: bool | None = None,
+) -> argparse.Namespace:
+	"""Parse the CLI on top of the config's ``args`` defaults.
+
+	A config can default ``init-mode`` to ``shell-dir-crop`` next to
+	``model-init: seed`` (``init.json``, ``init_snap.json``). That default is only
+	meaningful when the model starts from a seed. If the effective ``model-init``,
+	after the merged configs and the CLI, is ``ext`` or ``model``, the config's
+	``init-mode`` default is dropped back to the parser's own default instead of
+	failing the ``init-mode=shell-dir-crop requires args.model-init=seed`` check.
+	If the effective ``model-init`` is seed, the configured ``init-mode`` stays.
+
+	An ``--init-mode`` given on the CLI, or an ``init-mode`` that a config set
+	explicitly for a non-seed ``model-init`` (see ``_init_mode_set_while_seed``),
+	is left alone and still hits that check. Without ``init_mode_set_while_seed``
+	the single merged ``cfg`` decides: its own ``model-init`` must be seed.
+	"""
+	cli_only = parser.parse_args(argv_rest or [])
+	stock_init_mode = parser.get_default("init_mode")
+	cli_json.apply_defaults_from_cfg_args(parser, cfg)
+	if init_mode_set_while_seed is None:
+		init_mode_set_while_seed = str(parser.get_default("model_init")).strip().lower() == "seed"
+	args = parser.parse_args(argv_rest or [])
+	if (
+		str(args.model_init).strip().lower() != "seed"
+		and init_mode_set_while_seed
+		and str(args.init_mode).strip().lower() == "shell-dir-crop"
+		and str(cli_only.init_mode).strip().lower() != "shell-dir-crop"
+	):
+		print(
+			f"[fit] model-init={args.model_init}: ignoring the config default init-mode=shell-dir-crop "
+			"(it applies only to model-init=seed)",
+			flush=True,
+		)
+		args.init_mode = stock_init_mode
+	return args
+
+
 def main(argv: list[str] | None = None, *, lifecycle_fn=None,
 		 state_sink: dict | None = None) -> int:
 	# state_sink: optional dict that receives the flatten checkpoint state as
@@ -1556,8 +1630,7 @@ def main(argv: list[str] | None = None, *, lifecycle_fn=None,
 	cfg_paths = [str(x) for x in cfg_paths]
 	cfg = cli_json.merge_cfgs(cfg_paths)
 	fit_config = copy.deepcopy(cfg)
-	cli_json.apply_defaults_from_cfg_args(parser, cfg)
-	args = parser.parse_args(argv_rest or [])
+	args = _parse_args_with_cfg(parser, cfg, argv_rest, _init_mode_set_while_seed(cfg_paths))
 
 	model_cfg = cli_model.from_args(args)
 	requested_model_depth = int(model_cfg.depth)

@@ -170,6 +170,42 @@ HostOut backproject_py(HostIn sino, HostIn angles, int ny, int nx, float rot_cen
     return out;
 }
 
+HostOut backproject_adjoint_py(HostIn slice, HostIn angles, int n_det, float rot_center, float scale,
+                               float center, int x0, int y0, bool clip_outer_circle, float clip_radius,
+                               const std::string& device, int interp, float u_scale, std::optional<std::vector<std::int32_t>> tiles,
+                               std::optional<std::vector<float>> fan) {
+    require(slice.ndim() == 2, "slice must be (ny, nx)");
+    require(n_det > 0, "n_det must be positive");
+    const int ny = static_cast<int>(slice.shape(0)), nx = static_cast<int>(slice.shape(1));
+    const int n_angles = static_cast<int>(angles.size());
+    HostOut out = new_array({static_cast<std::size_t>(n_angles), static_cast<std::size_t>(n_det)});
+    BackprojectParams p;
+    p.rot_center = rot_center; p.scale = scale; p.center = center; p.x0 = x0; p.y0 = y0;
+    p.clip_outer_circle = clip_outer_circle; p.clip_radius = clip_radius;
+    p.interp = interp; p.u_scale = u_scale;
+    if (fan) {
+        require(!fan->empty(), "fan: the fan [rad] of every column, at least one");
+        p.fan = fan->data();
+        p.n_fan = static_cast<int>(fan->size());
+    }
+    if (tiles) {
+        const int n_tiles = BackprojectTiles(ny, nx, x0, y0).count();
+        std::vector<char> seen(static_cast<std::size_t>(std::max(n_tiles, 0)), 0);
+        for (std::int32_t t : *tiles) {
+            require(t >= 0 && t < n_tiles && !seen[t], "tiles: indices of the slice's tiles, each once");
+            seen[t] = 1;
+        }
+        static const std::int32_t none = 0;
+        p.tiles = tiles->empty() ? &none : tiles->data();
+        p.n_tiles = static_cast<int>(tiles->size());
+    }
+    const Device dev = parse_device(device);
+    nb::gil_scoped_release nogil;
+    staged(dev, [&](const float* sl, float* o) { VC_TOMOGRAPHY_ON(dev, backproject_adjoint, sl, angles.data(), o, n_angles, n_det, ny, nx, p); },
+           to_device(slice.data(), slice.size()), from_device(data(out), static_cast<std::size_t>(n_angles) * n_det));
+    return out;
+}
+
 // Python-facing FourierFilter: owns a CPU or CUDA implementation.
 class PyFourierFilter {
   public:
@@ -435,7 +471,8 @@ HostOut minus_log_py(HostIn x, float clip_min, float clip_max, const std::string
     return out;
 }
 
-HostOut angular_fir_py(HostIn sino, const std::vector<float>& taps, std::optional<HostIn> support, const std::string& device) {
+HostOut angular_fir_py(HostIn sino, const std::vector<float>& taps, std::optional<HostIn> support, const std::string& device,
+                       const std::optional<std::vector<double>>& view_bins) {
     require(sino.ndim() == 2, "sino must be (n_proj, n_cols)");
     require(!taps.empty(), "taps: g[0..radius]");
     require(!support || (support->ndim() == 2 && support->size() == sino.size()), "support must have sino's shape");
@@ -445,7 +482,18 @@ HostOut angular_fir_py(HostIn sino, const std::vector<float>& taps, std::optiona
     const float* sup = support ? static_cast<const float*>(support->data()) : nullptr;
     const Device dev = parse_device(device);
     nb::gil_scoped_release nogil;
-    staged(dev, [&](const float* i, float* o, const float* su) { VC_TOMOGRAPHY_ON(dev, angular_fir, i, o, np, nc, taps.data(), radius, sup ? su : nullptr); },
+    std::vector<float> weights;
+    if (view_bins) {
+        if (view_bins->size() != static_cast<std::size_t>(np)) throw Error("view_bins must have one position per view");
+        weights = view_fir_weights(view_bins->data(), np, taps.data(), radius);
+    }
+    staged(dev, [&](const float* i, float* o, const float* su) {
+               if (view_bins) {
+                   VC_TOMOGRAPHY_ON(dev, view_angular_fir, i, o, np, nc, weights.data(), radius, sup ? su : nullptr);
+               } else {
+                   VC_TOMOGRAPHY_ON(dev, angular_fir, i, o, np, nc, taps.data(), radius, sup ? su : nullptr);
+               }
+           },
            to_device(in, sino.size()), from_device(data(out), sino.size()), to_device(sup, sup ? sino.size() : 0));
     return out;
 }
@@ -1076,6 +1124,7 @@ NB_MODULE(_core, m) {
     m.def("release_device_scratch", &release_device_scratch,
           "free the device scratch the CUDA kernels keep between calls on this thread (done by a reconstructor's end)");
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
+    m.def("_median_scratch_bytes", &cuda::median_scratch_bytes);
     m.attr("built_with_cuda") = true;
 #else
     m.attr("built_with_cuda") = false;
@@ -1093,6 +1142,27 @@ NB_MODULE(_core, m) {
           "sampled u_scale times per bin. tiles: only these 32 x 32 pixel tiles are computed, the others are 0; the tiles are the "
           "grid's, cut from its pixel (0, 0), and are numbered ty * ntx + tx from the one that holds the slice's first "
           "pixel (x0, y0), ntx of them along x (kernels.hpp, BackprojectTiles)");
+    m.def("backproject_adjoint", &backproject_adjoint_py, "slice"_a, "angles"_a, "n_det"_a, "rot_center"_a,
+          "scale"_a = 1.f, "center"_a = -1.f, "x0"_a = 0, "y0"_a = 0, "clip_outer_circle"_a = false,
+          "clip_radius"_a = -1.f, "device"_a = "cpu", "interp"_a = 0, "u_scale"_a = 1.f, "tiles"_a = nb::none(), "fan"_a = nb::none(),
+          "The transpose (adjoint) of backproject with the same arguments: a slice (ny, nx) -> rows (n_angles, n_det), "
+          "every pixel backproject computes spread onto the taps it reads there, by their weights, at the same positions; "
+          "<backproject(rows), slice> = <rows, backproject_adjoint(slice)> to rounding. With interp bspline3/5 it is the "
+          "transpose for B-spline coefficients (follow it by bspline_prefilter_adjoint). CUDA: sums in 64-bit fixed "
+          "point, the same on every run; the slice's values must be finite");
+    m.def("upsample_rows_adjoint",
+          [](HostIn rows, int n, int os, const std::string& device) {
+              require(rows.ndim() == 2, "rows must be (n_rows, n * os)");
+              require(os >= 1 && n >= 1 && rows.shape(1) == static_cast<std::size_t>(n) * os, "rows must be (n_rows, n * os)");
+              const int nr = static_cast<int>(rows.shape(0));
+              HostOut out = new_array({static_cast<std::size_t>(nr), static_cast<std::size_t>(n)});
+              nb::gil_scoped_release nogil;
+              const Device dev = parse_device(device);
+              staged(dev, [&](const float* i, float* o) { VC_TOMOGRAPHY_ON(dev, upsample_rows_adjoint, i, o, nr, n, os); },
+                     to_device(rows.data(), rows.size()), from_device(data(out), out.size()));
+              return out;
+          },
+          "rows"_a, "n"_a, "os"_a, "device"_a = "cpu", "the transpose of upsample_rows: (n_rows, n * os) -> (n_rows, n)");
     m.def("upsample_rows",
           [](HostIn rows, int os, const std::string& device) {
               require(rows.ndim() == 2, "rows must be (n_rows, n)");
@@ -1210,6 +1280,19 @@ NB_MODULE(_core, m) {
               return out;
           },
           "rows"_a, "degree"_a, "device"_a = "cpu", "rows -> B-spline coefficients (degree 3 or 5, zero-extended rows)");
+    m.def("bspline_prefilter_adjoint",
+          [](HostIn rows, int degree, const std::string& device) {
+              require(rows.ndim() == 2, "rows must be (n_rows, n)");
+              require(degree == 3 || degree == 5, "degree must be 3 or 5");
+              const int nr = static_cast<int>(rows.shape(0)), n = static_cast<int>(rows.shape(1));
+              HostOut out = new_array({static_cast<std::size_t>(nr), static_cast<std::size_t>(n)});
+              nb::gil_scoped_release nogil;
+              const Device dev = parse_device(device);
+              staged(dev, [&](const float* i, float* o) { VC_TOMOGRAPHY_ON(dev, bspline_prefilter_adjoint, i, o, nr, n, degree); },
+                     to_device(rows.data(), rows.size()), from_device(data(out), out.size()));
+              return out;
+          },
+          "rows"_a, "degree"_a, "device"_a = "cpu", "the transpose of bspline_prefilter: the coefficients' gradient -> the samples'");
 
     nb::class_<PyFourierFilter>(m, "FourierFilter",
         "Padded real FFT filter: pad -> rfft (2D, or 1D per row) -> * filter -> irfft -> crop")
@@ -1572,19 +1655,19 @@ NB_MODULE(_core, m) {
         "geometry_calibration_file",
         [](const std::string& given, const std::string& cache_dir, const std::vector<std::string>& masters, const std::string& row_time_us, const std::string& device,
            std::optional<std::function<void(const std::string&)>> log,
-           std::optional<std::function<std::string(std::vector<std::string>, std::optional<double>, std::string, int)>> make, int reduce, int bin) {
+           std::optional<std::function<std::string(std::vector<std::string>, std::optional<double>, std::string)>> make, int reduce, int bin) {
             std::function<void(const std::string&)> say;
             if (log) say = [log](const std::string& line) { (*log)(line); };
             GeometryMaker maker;
             if (make)
                 maker = [make](const std::vector<std::string>& m, const calibration::geometry_calibration::Options& o) {
-                    return (*make)(m, std::isnan(o.row_time) ? std::nullopt : std::optional<double>(o.row_time), o.device == Device::CUDA ? "cuda" : "cpu", o.order);
+                    return (*make)(m, std::isnan(o.row_time) ? std::nullopt : std::optional<double>(o.row_time), o.device == Device::CUDA ? "cuda" : "cpu");
                 };
             const auto r = geometry_calibration_file(given, cache_dir, masters, row_time_us, parse_device(device), say, maker, "", reduce, bin);
             return nb::make_tuple(r.first, r.second);
         },
         "given"_a, "cache_dir"_a, "masters"_a, "row_time_us"_a = "", "device"_a = "cpu", "log"_a = nb::none(), "make"_a = nb::none(), "reduce"_a = 0, "bin"_a = 1,
-        "(path, text) of the geometry calibration: given, or geometry.json of cache_dir made by make(masters, row_time_s, device, map_order) (default: the "
+        "(path, text) of the geometry calibration: given, or geometry.json of cache_dir made by make(masters, row_time_s, device) (default: the "
         "geometry calibration step, on the frames read at reduce or in bins of bin) when absent, of other scans or made on frames read otherwise "
         "(its frames' reduce and bin; vc_tomography::geometry_calibration_file)");
 
@@ -1979,9 +2062,9 @@ NB_MODULE(_core, m) {
                     "postfix"_a = "", "width"_a = 80, "unicode"_a = true, "the meter text");
     m.def("arc_deblur_taps", &arc_deblur_taps, "arc"_a, "radius"_a = 4,
           "Taps g[0..radius] of the inverse of an exposure arc of `arc` grid angles (1 / sinc(arc f), unit sum)");
-    m.def("angular_fir", &angular_fir_py, "sino"_a, "taps"_a, "support"_a = nb::none(), "device"_a = "cpu",
-          "Symmetric periodic FIR along the angle of a sinogram (n_proj, n_cols); with support, only where every tap "
-          "has support > 0");
+    m.def("angular_fir", &angular_fir_py, "sino"_a, "taps"_a, "support"_a = nb::none(), "device"_a = "cpu", "view_bins"_a = nb::none(),
+          "Periodic angular FIR. Supply view_bins (increasing unwrapped grid positions, NaN for missing) for a "
+          "nonperiodic unit-gain exposure filter. Every tap must have positive support.");
     m.def("rebalance_turns", &rebalance_turns_py, "R"_a, "W"_a, "turn"_a, "rot_center"_a, "device"_a = "cpu",
           "rebalance for a sinogram with one row per view over more than one turn (`turn` rows per turn): empty angles "
           "filled, samples without weight taken from the rows whole turns away, weights balanced over every recording "
