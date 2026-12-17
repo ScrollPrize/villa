@@ -31,7 +31,7 @@
 //              (layout.json) this run solves, in that order, less those its output has already, count (0: all): at most this many,
 //              windings (2.5), map_limit (none: with it, sections only where the map's median error per turn is at most this,
 //              windings; a section with a turn over 0.5 is told in any case; the unwrap starts at the first turn within
-//              the limit whose radius is beyond the first stage's band and a cell, so that no band reaches the centre; first_turn: that turn in place of the band's), margin (300): voxels of the field box around the samples and the surface,
+//              the limit; first_turn (0): no turn inside this one), margin (300): voxels of the field box around the samples and the surface,
 //              spare (0.05): this share of a section's diagonal more rows and columns on every side. Those points are solved with
 //              the surface's own terms alone while they are outside what the section's own start covers of the map's
 //              plane (the arc along the turn, the height: its target), and are
@@ -60,6 +60,11 @@
 //   render     optional {volume (CT OME-Zarr), cache_dir, level (default: nearest the pixel size), widest (65000),
 //              height (pixels; default one pixel a point, or every stride-th within `widest`)}:
 //              surface.jpg, the CT at the surface's points, one pixel per point (every n-th to stay within `widest`)
+//   fibers     true: spiral_fibers_h_<count>.f32 and spiral_fibers_v_<count>.f32, per trusted H and V point of the cache that has a place on the flattened spiral
+//              (flat/), in the cache's order, float32: its column and row there (on the sheet of its solved winding:
+//              the column whose turn, the spiral point's sheet plus the map's phase there, is the point's winding with the map's phase at
+//              it, the row nearest to it there; never the sheet merely nearest to it), its fiber, its own turn less
+//              the map's turn where it lies, its distance from that place, voxels, its x, y, z and its winding
 //   debug      true: section_<k>_start.txt (x y z valid per start point), section_<k>_samples.txt (x y z value per H sample)
 //              and map_error.txt (x y z, own turn, |map - own|, weight per point of the map check)
 // Output: flat/ (tifxyz, the flattened spiral at the coarse step), spiral.bin (the same, exact, to be read back), layout.json (every section's columns and turns),
@@ -87,7 +92,6 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
-#include <unordered_map>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -289,11 +293,9 @@ int run(const Json& cfg)
         return most;
     };
     const auto mapFits = [&](double low, double high) { return mapOff(low, high) <= mapLimit; };
-    // The innermost turns are left out: the unwrap starts at the first turn whose first stage's band (and a cell) stays
-    // off the centre and at which the map fits (later turns the map does not fit are skipped section by section).
-    // With `first_turn` that turn in place of the band's.
-    double firstTurn = sectionCfg.contains("first_turn") ? sectionCfg.at("first_turn").get<double>()
-                                                         : (std::max(band.cells * coarseStep, band.firstBand) + coarseStep) / map.pitch;
+    // The unwrap starts at the innermost turn of the data at which the map fits (later turns the map does not fit are
+    // skipped section by section); with `first_turn` not inside that turn.
+    double firstTurn = sectionCfg.value("first_turn", 0.);
     while (firstTurn < double(mapError.size()) && !mapFits(firstTurn, firstTurn)) firstTurn = std::floor(firstTurn) + 1;
     if (firstTurn >= double(mapError.size())) throw std::runtime_error("the map fits no turn");
     report["first_turn"] = firstTurn;
@@ -447,6 +449,130 @@ int run(const Json& cfg)
     }
     writeSurface(out / "flat", flat, coarseStep);
     tell("flattened: edges p1/median/p99/max " + report["flat"]["edges_p1_median_p99_max"].dump() + " voxels");
+    if (cfg.value("fibers", false)) {
+        // The turn of every placed point of the spiral: its sheet (the map's turn there less its phase, whole) plus the
+        // map's phase there, so that a turn names a sheet and a place around it. The turn of every column: their median.
+        std::vector<double> coilAt(flat.valid.size(), NAN);
+        vc::objects::parallelFor(flat.valid.size(), workers, [&](std::size_t k) {
+            Point q;
+            if (flat.valid[k] && map.canonical(pointOf(flat.xyz, k), q)) coilAt[k] = std::round(map.coil(q) - map.phase(q)) + map.phase(q);
+        });
+        std::vector<double> turnOf(std::size_t(flat.columns), NAN);
+        vc::objects::parallelFor(std::size_t(flat.columns), workers, [&](std::size_t c) {
+            std::vector<double> here;
+            for (int64_t r = 0; r < flat.rows; ++r) {
+                const auto k = std::size_t(r * flat.columns) + c;
+                if (coilAt[k] == coilAt[k]) here.push_back(coilAt[k]);
+                Point q;
+                if (flat.valid[k] && map.canonical(pointOf(flat.xyz, k), q)) here.push_back(map.coil(q));
+            }
+            if (here.empty()) return;
+            std::nth_element(here.begin(), here.begin() + std::ptrdiff_t(here.size() / 2), here.end());
+            turnOf[c] = here[here.size() / 2];
+        });
+        std::vector<std::pair<double, int64_t>> byTurn;  // the columns that have a turn, by it
+        for (int64_t c = 0; c < flat.columns; ++c) if (turnOf[std::size_t(c)] == turnOf[std::size_t(c)]) byTurn.emplace_back(turnOf[std::size_t(c)], c);
+        std::sort(byTurn.begin(), byTurn.end());
+        if (byTurn.size() < 2) throw std::runtime_error("fibers: the flattened spiral has no two columns with a turn");
+        const std::size_t parts = std::min<std::size_t>(std::size_t(cache.blockCount), 16 * workers);
+        std::vector<std::vector<float>> placed[2] = {std::vector<std::vector<float>>(parts), std::vector<std::vector<float>>(parts)};  // H, V
+        vc::objects::parallelFor(parts, workers, [&](std::size_t part) {
+            for (auto b = std::size_t(cache.blockCount) * part / parts; b < std::size_t(cache.blockCount) * (part + 1) / parts; ++b) {
+                const auto& block = cache.blocks[b];
+                for (int family = 0; family < 2; ++family) {
+                auto& my = placed[family][part];
+                const uint16_t* xyz = family ? cache.vXyz : cache.hXyz;
+                const int16_t* winding = family ? cache.vWinding : cache.hWinding;
+                const int32_t* fiber = family ? cache.vFiber : cache.hFiber;
+                const int64_t first = family ? block.vFirst : block.hFirst, last = first + (family ? block.vCount : block.hCount);
+                for (int64_t i = first; i < last; ++i) {
+                    if (weightOf(fiber[i]) < .5) continue;
+                    float f[3];
+                    vc::geometry::FiberCacheView::position(block, xyz, i, f);
+                    const Point at{f[0], f[1], f[2]};
+                    // Its turn: its solved winding with the map's phase at it. The column of that turn, the row of
+                    // that column nearest to it, then in that row the column whose own turn at the row is its turn,
+                    // and the row once more: the place on the sheet of its winding, whichever sheet is nearest to it.
+                    Point q;
+                    if (!map.canonical(at, q)) continue;
+                    const double angle = seam.windingPhase(at);
+                    double shift = map.phase(q) - angle;
+                    shift -= std::round(shift);
+                    const double coil = double(winding[i]) + double(map.offset) + angle + shift;
+                    if (coil < byTurn.front().first || coil > byTurn.back().first) continue;
+                    auto next = std::lower_bound(byTurn.begin(), byTurn.end(), std::make_pair(coil, int64_t{-1}));
+                    if (next != byTurn.begin() && coil - (next - 1)->first < next->first - coil) --next;
+                    int64_t c = next->second, r = -1;
+                    const auto rowOf = [&](int64_t column) {
+                        double least = HUGE_VAL; int64_t best = -1;
+                        for (int64_t row = 0; row < flat.rows; ++row) {
+                            const auto k = std::size_t(row * flat.columns + column);
+                            if (coilAt[k] != coilAt[k]) continue;
+                            const auto p = pointOf(flat.xyz, k);
+                            const double d = (at[0] - p[0]) * (at[0] - p[0]) + (at[1] - p[1]) * (at[1] - p[1]) + (at[2] - p[2]) * (at[2] - p[2]);
+                            if (d < least) { least = d; best = row; }
+                        }
+                        return best;
+                    };
+                    r = rowOf(c);
+                    if (r < 0) continue;
+                    for (int round = 0; round < 2; ++round) {
+                        double least = HUGE_VAL; int64_t best = c;
+                        for (int64_t other = std::max<int64_t>(0, c - 16); other <= std::min(flat.columns - 1, c + 16); ++other) {
+                            const double d = std::abs(coilAt[std::size_t(r * flat.columns + other)] - coil);
+                            if (d < least) { least = d; best = other; }
+                        }
+                        c = best;
+                        const int64_t row = rowOf(c);
+                        if (row < 0) break;
+                        r = row;
+                    }
+                    const auto k = std::size_t(r * flat.columns + c);
+                    if (coilAt[k] != coilAt[k]) continue;
+                    const auto p = pointOf(flat.xyz, k);
+                    // Within the cell: along the row by the turn, along the column by the point's place on the edge.
+                    double column = double(c), row = double(r);
+                    Point place = p;
+                    for (const int64_t side : {int64_t{1}, int64_t{-1}}) {
+                        if (c + side < 0 || c + side >= flat.columns) continue;
+                        const double there = coilAt[k + std::size_t(side)];
+                        if (there != there || there == coilAt[k]) continue;
+                        const double share = (coil - coilAt[k]) / (there - coilAt[k]);
+                        if (share < 0 || share > .5) continue;
+                        const auto e = pointOf(flat.xyz, k + std::size_t(side));
+                        column += double(side) * share;
+                        for (int a = 0; a < 3; ++a) place[a] += share * (e[a] - p[a]);
+                        break;
+                    }
+                    for (const int64_t side : {int64_t{1}, int64_t{-1}}) {
+                        if (r + side < 0 || r + side >= flat.rows) continue;
+                        const auto o = std::size_t((r + side) * flat.columns + c);
+                        if (coilAt[o] != coilAt[o]) continue;
+                        const auto e = pointOf(flat.xyz, o);
+                        double ee = 0, de = 0;
+                        for (int a = 0; a < 3; ++a) { ee += (e[a] - p[a]) * (e[a] - p[a]); de += (at[a] - place[a]) * (e[a] - p[a]); }
+                        const double share = ee > 0 ? de / ee : -1;
+                        if (share < 0 || share > .5) continue;
+                        row += double(side) * share;
+                        for (int a = 0; a < 3; ++a) place[a] += share * (e[a] - p[a]);
+                        break;
+                    }
+                    const double away = std::sqrt((at[0] - place[0]) * (at[0] - place[0]) + (at[1] - place[1]) * (at[1] - place[1]) + (at[2] - place[2]) * (at[2] - place[2]));
+                    for (const double value : {column, row, double(fiber[i]), coil - map.coil(q), away, at[0], at[1], at[2], double(winding[i])}) my.push_back(float(value));
+                }
+                }
+            }
+        });
+        for (int family = 0; family < 2; ++family) {
+            std::size_t count = 0;
+            for (const auto& my : placed[family]) count += my.size() / 9;
+            std::ofstream file(out / ((family ? "spiral_fibers_v_" : "spiral_fibers_h_") + std::to_string(count) + ".f32"), std::ios::binary);
+            for (const auto& my : placed[family]) file.write(reinterpret_cast<const char*>(my.data()), std::streamsize(my.size() * sizeof(float)));
+            if (!file) throw std::runtime_error("the fibers on the spiral could not be written");
+            report[family ? "spiral_fibers_v" : "spiral_fibers_h"] = count;
+            tell(std::string("fibers on the flattened spiral: ") + std::to_string(count) + (family ? " V points" : " H points"));
+        }
+    }
 
     const int64_t allColumns = (flat.columns - 1) * factor + 1;  // of the unwrapped spiral at the finest step
     const double width = sectionCfg.value("width", 1e12), maxTurn = sectionCfg.value("turn", .75), overlap = sectionCfg.value("overlap", 2048.);
