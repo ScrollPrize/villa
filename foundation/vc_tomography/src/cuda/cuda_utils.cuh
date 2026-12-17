@@ -223,6 +223,13 @@ class PinnedBuffer {
         n_ = 0;
         bytes_ = 0;
     }
+    // freed outright, not kept in the pool (memory a budget lets go of)
+    void drop() {
+        if (ptr_) PinnedPool::get().drop(ptr_);
+        ptr_ = nullptr;
+        n_ = 0;
+        bytes_ = 0;
+    }
     T* data() { return ptr_; }
     std::size_t size() const { return n_; }
 

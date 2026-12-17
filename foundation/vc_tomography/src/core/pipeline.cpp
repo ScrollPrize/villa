@@ -359,18 +359,27 @@ struct SliceReconstructor::Impl {
         }
         return cap_proj[s];
     }
+    // the values a page-locked buffer of `size` holds after ensure(need) (it grows by a quarter at least)
+    static std::size_t after_ensure(std::size_t size, std::size_t need) { return need <= size ? size : std::max(need, size + size / 4); }
+    static std::size_t values(const std::vector<cuda::PinnedBuffer<uint16_t>>& v, std::size_t s) { return s < v.size() ? v[s].size() : 0; }
+    static void let_go(std::vector<cuda::PinnedBuffer<uint16_t>>& v) {   // (freed: the pool would keep it locked)
+        for (auto& b : v) b.drop();
+        v.clear();
+    }
     // Whether reading a chunk of `rows` ahead keeps `pinned` and `pinned_next` together within ReconConfig::
-    // read_ahead_gb; if not, pinned_next is let go
+    // read_ahead_gb. If so pinned_new is let go (that read-ahead needs none), else pinned_next.
     bool read_ahead_fits(int rows, int m) {
         const std::size_t budget = read_ahead_budget(cfg.read_ahead_gb);
         std::size_t bytes = 0;
         for (std::size_t s = 0; s < scans.size(); ++s) {
             const std::size_t per = static_cast<std::size_t>(rows + 2 * m + 1 + 2 * z_pad) * scans[s].traj.det_cols;
-            bytes += (s < pinned.size() ? pinned[s].size() : 0) +
-                     std::max(s < pinned_next.size() ? pinned_next[s].size() : 0, raw_capacity(s, rows, m) * per);
+            bytes += values(pinned, s) + after_ensure(values(pinned_next, s), raw_capacity(s, rows, m) * per);
         }
-        if (bytes * sizeof(uint16_t) <= budget) return true;
-        pinned_next.clear();
+        if (bytes * sizeof(uint16_t) <= budget) {
+            let_go(pinned_new);
+            return true;
+        }
+        let_go(pinned_next);
         return false;
     }
     // How many of a chunk's first projections (scan s, the chunk from `lo`, margin m, `per` raw values a projection)
@@ -1524,13 +1533,16 @@ void SliceReconstructor::Impl::start_prefetch_rows(int lo, int hi, int m) {
                 const ChunkScan& c = cs.back();
                 const int n = c.p1 - c.p0;
                 const std::size_t cols = sd.traj.det_cols, per = static_cast<std::size_t>(win) * cols;
-                const int sh = movable(s, c, lo, m, per, std::max(static_cast<std::size_t>(n), cap[s]) * per);
+                const std::size_t need = std::max(static_cast<std::size_t>(n), cap[s]) * per;
+                const int sh = movable(s, c, lo, m, per, need);
                 pf_shared[s] = sh; pf_p0[s] = c.p0; pf_n[s] = n;
                 size[s] = static_cast<std::size_t>(sh) * (win - ov) * cols + static_cast<std::size_t>(n - sh) * per;
-                total += (s < pinned.size() ? pinned[s].size() : 0) + (s < pinned_next.size() ? pinned_next[s].size() : 0) + size[s];
+                // (`pinned` as the next run() grows it, at most, where the scan's rows are not moved: pinned_new is
+                // full then)
+                total += after_ensure(values(pinned, s), need) + values(pinned_next, s) + after_ensure(values(pinned_new, s), size[s]);
             }
             if (total * sizeof(uint16_t) > read_ahead_budget(cfg.read_ahead_gb)) {
-                pinned_new.clear();
+                let_go(pinned_new);
                 pf_over = true;
                 return;
             }
