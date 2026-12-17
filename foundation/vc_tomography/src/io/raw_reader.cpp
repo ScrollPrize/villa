@@ -1142,13 +1142,15 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
     });
 }
 
-// read_rows of a reader without a bin: batches of frames (about VC_TOMOGRAPHY_READ_BATCH_MB, default 8 MiB, of
-// rows) read through read_rows_impl by VC_TOMOGRAPHY_READ_STREAMS (default 64) streams, as read_binned's. One call
-// for all frames made its requests together but then waited for the slowest of them, and calls of a few hundred
-// frames (a chunk's block of projections) kept few requests in flight; 1 stream gives the former behaviour.
+// read_rows of a reader without a bin: where it reads remote files, batches of frames (about
+// VC_TOMOGRAPHY_READ_BATCH_MB, default 8 MiB, of rows) read through read_rows_impl by VC_TOMOGRAPHY_READ_STREAMS
+// (default 64) streams, as read_binned's. One call for all frames made its requests together but then waited for the
+// slowest of them, and calls of a few hundred frames (a chunk's block of projections) kept few requests in flight;
+// 1 stream gives the former behaviour. Local files are read by one call with the caller's threads, as before.
 void RawReader::read_streamed(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n,
                               int nrows, void* out, int n_threads, std::size_t out_stride) {
-    if (nrows <= 0 || n == 0) return read_rows_impl(file_index, frame_index, row0, n, nrows, out, n_threads, out_stride);
+    if (nrows <= 0 || n == 0 || !any_remote(file_index, n))
+        return read_rows_impl(file_index, frame_index, row0, n, nrows, out, n_threads, out_stride);
     const std::size_t frame_bytes = static_cast<std::size_t>(nrows) * cols_ * sample_bytes_;
     const std::size_t batch_bytes = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_READ_BATCH_MB", 8, 1, 4096)) << 20;
     const std::size_t batch = std::max<std::size_t>(1, batch_bytes / frame_bytes);
