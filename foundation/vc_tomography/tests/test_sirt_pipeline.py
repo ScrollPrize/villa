@@ -59,16 +59,16 @@ def test_invalid_sirt_parameters(params):
         _core.tomo_reconstruct(np.ones((4, 8), np.float32), None, np.zeros(4, np.float32), 7, 3.5, "sirt", params)
 
 
-def helical_scan(tmp_path, *, corrupt=False, holes=False, row_pattern=False, gain=1., url=None):
+def helical_scan(tmp_path, *, corrupt=False, holes=False, row_pattern=False, gain=1., url=None, pitch=.06, files=1):
     """Analytic 3D Gaussian with linearly varying z amplitude, fractional z/x/angle positions.
 
     Raw HDF5 is written in the detector format consumed by the existing RawReader (url: tmp_path's remote location,
-    which the reader then reads the file from).
+    which the reader then reads the file from). pitch: rows a projection rises; files: raw_scan's.
     """
     nr, nd, ngrid = 12, 24, 64
     p = np.arange(193)
     angles = p * (360 / ngrid) + (0 if row_pattern else .17 * 360 / ngrid)
-    z = p * .06
+    z = p * pitch
     if holes:
         keep = ~np.isin(p % ngrid, [13, 14, 15, 16])
         angles, z = angles[keep], z[keep]
@@ -86,9 +86,9 @@ def helical_scan(tmp_path, *, corrupt=False, holes=False, row_pattern=False, gai
         weight[:, 5] = 0
         if corrupt:
             raw[:, :, 5] = 0
-    name = f"scan_{corrupt}_{holes}_{row_pattern}_{gain}.h5"
+    name = f"scan_{corrupt}_{holes}_{row_pattern}_{gain}_{pitch}_{files}.h5"
     scan = raw_scan(tmp_path / name, raw, angles, z * .01, x_readjustment=-horizontal, weight=weight,
-                    location=url and f"{url}/{name}")
+                    location=url and f"{url}/{name}", files=files)
     return scan, angles, z, raw
 
 
@@ -243,6 +243,47 @@ def test_new_rows_read_ahead(tmp_path, device, monkeypatch):
                     seen.add("whole")
             assert seen == {"rows", "whole"}, (where, seen)   # (budgets with new rows ahead, and with whole windows)
     vc_tomography.set_stream_directory("")
+    vc_tomography.release_pinned_memory()
+
+
+def test_stream_plan_holds_at_most_max_held(tmp_path, device):
+    """the frame files a stream plan holds take at most max_held bytes of the stream directory at once, also where
+    the next chunk is read ahead (CUDA: a file is fetched while the chunk before its first one computes, and let go
+    after its last): a helix in eight remote files, two chunks at its bottom then two at its top (which read other
+    files), limits of one file to all of those worth holding"""
+    vc_tomography.set_stream_directory("")
+    with s3_server(tmp_path) as url:
+        scan, *_ = helical_scan(tmp_path, url=url, pitch=.125, files=8)
+        size = max(f.stat().st_size for f in tmp_path.glob("scan_*.h5"))
+        r = recon(scan, device, backprojector="fbp")
+        lo, hi = r.info["doable"]
+        assert hi - lo >= 8, (lo, hi)
+        chunks = [(lo, lo + 1), (lo + 1, lo + 2), (hi - 2, hi - 1), (hi - 1, hi)]
+        following = lambda i: chunks[i + 1] if i + 1 < len(chunks) else None
+        wanted = r.plan(chunks)["wanted_files"]
+        assert wanted >= 4, wanted
+        held = []
+        for k in range(1, wanted + 1):
+            vc_tomography.set_stream_directory(str(tmp_path / f"stream{k}"))   # (held_peak counts from here)
+            plan = r.plan(chunks, max_held=k * size)
+            assert plan["peak_bytes"] <= k * size, (k, plan)
+            for i, c in enumerate(chunks):
+                r.reconstruct(*c, next=following(i))
+            counts = vc_tomography.remote_counts()
+            assert counts["held_peak"] <= k * size and counts["held_bytes"] == 0, (k, size, plan, counts)
+            held.append(plan["files"])
+            vc_tomography.set_stream_directory("")
+        assert held[-1] == wanted, held
+        # On CUDA the plan counts the files the read-ahead fetches while the chunk before theirs computes: the bottom
+        # chunks' and the top chunks' at once. (The peak measured above cannot show it alone: these small chunks
+        # compute before the next chunk's files have arrived.)
+        if device == "cuda":
+            cpu = recon(scan, "cpu", backprojector="fbp")
+            assert r.plan(chunks)["peak_bytes"] > cpu.plan(chunks)["peak_bytes"]
+            cpu.plan([])   # (the scan's reader is shared: its files are let go)
+            r.plan([])
+            del cpu
+        del r
     vc_tomography.release_pinned_memory()
 
 

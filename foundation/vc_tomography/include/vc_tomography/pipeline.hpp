@@ -304,7 +304,8 @@ class SliceReconstructor {
     // file is thus held only while later chunks of the same plan are going to read it. The plan steers what is
     // held, never what is computed: chunks may differ from it, and are then read by ranges where nothing is held.
     // At most `max_held` bytes are held at once: of the files worth holding, those that save the most transfer per
-    // byte held go first, each only if the bytes held while it is fit (the others are read by ranges).
+    // byte held go first, each only if the bytes held while it is fit (the others are read by ranges). On CUDA a file
+    // counts from the chunk before its first one, while which it is fetched for the read-ahead (next_lo, next_hi).
     // Returns what will be held: the files, their bytes, and the most bytes held at once; and the files worth holding
     // (`wanted_*`, what an unlimited plan would hold). A new plan replaces the old one (files it held are released).
     struct StreamPlan {

@@ -19,24 +19,30 @@ def find_tool(name):
 
 
 def raw_scan(path, raw, angles_deg, z_m=None, *, shift_x=0, x_readjustment=0.0, z_readjustment=0.0, control_A=None,
-             dark=0.0, flats=50000.0, flat_angles_deg=(0.,), weight=None, pixel_size_m=0.01, location=None, **terms):
+             dark=0.0, flats=50000.0, flat_angles_deg=(0.,), weight=None, pixel_size_m=0.01, location=None, files=1, **terms):
     """A ScanData (_core.make_scan_data) of the frames `raw` (n, rows, cols) written to the HDF5 file `path` (dataset
     "data", one chunk per frame), or of the frames already there when `raw` is None. Every frame is its own projection
     (file index 0, frame index k) at 0.2 A unless `control_A` says otherwise; the dark (a value or a frame) and one
     flat series by default. Multiple flats have shape (series, rows, cols) in flat_angles_deg order. `terms`: the rest of
     make_scan_data's keywords (registration terms, map, lit rows). location: where the reader finds the file (a URL of
-    it, say); `path` by default."""
+    it, say); `path` by default. files: the frames in that many files of consecutive frames instead, `path` and
+    `location` with .0, .1, ... before their suffix."""
+    import os
+
     import h5py
     import numpy as np
 
     from vc_tomography import _core
-    if raw is not None:
-        with h5py.File(path, "w") as f:
-            f.create_dataset("data", data=np.ascontiguousarray(raw), chunks=(1, *raw.shape[1:]))
-    with h5py.File(path, "r") as f:
-        nr, nd = f["data"].shape[1:]
     angles = np.asarray(angles_deg, np.float64)
     n = len(angles)
+    part = lambda p, i: str(p) if files == 1 else "{0}.{2}{1}".format(*os.path.splitext(str(p)), i)
+    frames = np.array_split(np.arange(n), files)
+    if raw is not None:
+        for i, k in enumerate(frames):
+            with h5py.File(part(path, i), "w") as f:
+                f.create_dataset("data", data=np.ascontiguousarray(raw[k]), chunks=(1, *raw.shape[1:]))
+    with h5py.File(part(path, 0), "r") as f:
+        nr, nd = f["data"].shape[1:]
     z = np.zeros(n) if z_m is None else np.asarray(z_m, np.float64)
     frame = lambda v: np.broadcast_to(np.asarray(v, np.float32), (nr, nd)).copy()
     flats = np.asarray(flats, np.float32)
@@ -44,7 +50,9 @@ def raw_scan(path, raw, angles_deg, z_m=None, *, shift_x=0, x_readjustment=0.0, 
     return _core.make_scan_data(angles, z, pixel_size_m, nr, nd, shift_x, x_readjustment, z_readjustment,
                                 np.full(n, 0.2) if control_A is None else np.asarray(control_A, np.float64),
                                 np.asarray(flat_angles_deg, np.float32), frame(dark), flats, frame(1.0) if weight is None else weight,
-                                _core.RawReader([str(location or path)], "data", nr, nd), np.zeros(n, np.int32), np.arange(n, dtype=np.int32),
+                                _core.RawReader([part(location or path, i) for i in range(files)], "data", nr, nd),
+                                np.concatenate([np.full(len(k), i, np.int32) for i, k in enumerate(frames)]),
+                                np.concatenate([np.arange(len(k), dtype=np.int32) for k in frames]),
                                 **terms)
 
 

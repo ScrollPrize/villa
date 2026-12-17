@@ -995,6 +995,7 @@ void set_stream_directory(const std::string& directory) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.files.empty() || !s.fetching.empty()) throw Error("the stream directory cannot change while it holds files of a run");
     s.stream_directory = directory.empty() ? std::string() : io::abspath(directory);
+    s.counts.held_peak = s.counts.held_bytes;
 }
 
 std::string stream_directory() {

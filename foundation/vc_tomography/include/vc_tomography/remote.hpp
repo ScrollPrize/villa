@@ -48,7 +48,7 @@ struct RemoteCounts {
     std::uint64_t files = 0;        // frame files fetched whole
     std::uint64_t file_bytes = 0;   // their bytes (among `bytes`)
     std::uint64_t held_bytes = 0;   // bytes in the stream directory now
-    std::uint64_t held_peak = 0;    // the most it held at once
+    std::uint64_t held_peak = 0;    // the most it held at once (since set_stream_directory)
 };
 RemoteCounts remote_counts();
 

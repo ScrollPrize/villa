@@ -1108,10 +1108,13 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
     std::stable_sort(wanted.begin(), wanted.end(), [](const Wanted& a, const Wanted& b) {
         return static_cast<double>(a.gain) / static_cast<double>(a.size) > static_cast<double>(b.gain) / static_cast<double>(b.size);
     });
-    std::vector<std::int64_t> held(chunks.size(), 0);   // bytes held while chunk j is reconstructed
+    // bytes held while chunk j is reconstructed. A file is let go when its last chunk ends (chunk_done), and on CUDA
+    // fetched while the chunk before its first one computes (run() reads the next chunk ahead): held from there.
+    std::vector<std::int64_t> held(chunks.size(), 0);
+    const int ahead = I.cfg.device == Device::CUDA ? 1 : 0;
     std::vector<std::vector<int>> keep(I.scans.size());
     for (const Wanted& w : wanted) {
-        const auto from = held.begin() + w.first, to = held.begin() + w.last + 1;
+        const auto from = held.begin() + std::max(0, w.first - ahead), to = held.begin() + w.last + 1;
         if (*std::max_element(from, to) > max_held - w.size) continue;
         for (auto it = from; it != to; ++it) *it += w.size;
         keep[w.s].push_back(w.f);
