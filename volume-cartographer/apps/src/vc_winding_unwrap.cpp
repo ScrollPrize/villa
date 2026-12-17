@@ -31,7 +31,7 @@
 //              (layout.json) this run solves, in that order, less those its output has already, count (0: all): at most this many,
 //              windings (2.5), map_limit (none: with it, sections only where the map's median error per turn is at most this,
 //              windings; a section with a turn over 0.5 is told in any case; the unwrap starts at the first turn within
-//              the limit whose radius is beyond the first stage's band and a cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface,
+//              the limit whose radius is beyond the first stage's band and a cell, so that no band reaches the centre; first_turn: that turn in place of the band's), margin (300): voxels of the field box around the samples and the surface,
 //              spare (0.05): this share of a section's diagonal more rows and columns on every side. Those points are solved with
 //              the surface's own terms alone while they are outside what the section's own start covers of the map's
 //              plane (the arc along the turn, the height: its target), and are
@@ -64,7 +64,8 @@
 //              and map_error.txt (x y z, own turn, |map - own|, weight per point of the map check)
 // Output: flat/ (tifxyz, the flattened spiral at the coarse step), spiral.bin (the same, exact, to be read back), layout.json (every section's columns and turns),
 // sections/<k>/ (surface/: tifxyz of the section alone at `step`, section.json: its columns, rows, turns, finest stage,
-// failure, stages and timings; support_<rows>x<columns>.f32: the support of every `stride`-th point, float32 row by
+// failure, stages and timings, start_step (the step its solve started at: a start that fails is tried again one stage
+// finer, failed_starts); support_<rows>x<columns>.f32: the support of every `stride`-th point, float32 row by
 // row, not a number where the point is not placed, and support.json: stride, rows, columns, quantiles), surface.jpg (render): the CT at its points), surface/ (tifxyz, this run's sections on one surface where they are
 // consecutive, a later one over an earlier in the overlap), report.json.
 #include "WindingOptionsJson.hpp"
@@ -290,7 +291,9 @@ int run(const Json& cfg)
     const auto mapFits = [&](double low, double high) { return mapOff(low, high) <= mapLimit; };
     // The innermost turns are left out: the unwrap starts at the first turn whose first stage's band (and a cell) stays
     // off the centre and at which the map fits (later turns the map does not fit are skipped section by section).
-    double firstTurn = (std::max(band.cells * coarseStep, band.firstBand) + coarseStep) / map.pitch;
+    // With `first_turn` that turn in place of the band's.
+    double firstTurn = sectionCfg.contains("first_turn") ? sectionCfg.at("first_turn").get<double>()
+                                                         : (std::max(band.cells * coarseStep, band.firstBand) + coarseStep) / map.pitch;
     while (firstTurn < double(mapError.size()) && !mapFits(firstTurn, firstTurn)) firstTurn = std::floor(firstTurn) + 1;
     if (firstTurn >= double(mapError.size())) throw std::runtime_error("the map fits no turn");
     report["first_turn"] = firstTurn;
@@ -742,9 +745,11 @@ int run(const Json& cfg)
         // The first stage starts as the map: its spiral coordinate less the section's at that phase, in windings, on
         // nodes half the first stage's step apart (the solve's nodes lie between them) near the start, where the map has
         // the point, outside its hollow core.
-        vc::geometry::WindingField initial;
-        {
-            const double cell = coarseStep / 2;
+        // (`firstStep`: the first stage's step; a start one stage finer than the run's has its own.)
+        const WindingSurface fieldStart = start;  // the start's points as they are here: `target` is theirs
+        const auto mapField = [&](double firstStep) {
+            vc::geometry::WindingField initial;
+            const double cell = firstStep / 2;
             for (int a = 0; a < 3; ++a) {
                 initial.origin[a] = std::floor(boxLow[a] / cell) * cell - 2 * cell;
                 initial.shape[a] = int64_t(std::ceil((boxHigh[a] - initial.origin[a]) / cell)) + 3;
@@ -753,14 +758,14 @@ int run(const Json& cfg)
             initial.cell = cell;
             // Only the blocks (8 places a side) the first stage's band reaches: within its cells and six more of a start
             // point, and the start points' spacing.
-            const double near = (band.cells + 6) * coarseStep + coarseStep;
+            const double near = (band.cells + 6) * firstStep + coarseStep;
             std::vector<uint8_t> wanted(std::size_t(initial.blocks[0] * initial.blocks[1] * initial.blocks[2]), 0);
-            for (std::size_t p = 0; p < start.valid.size(); ++p) {
+            for (std::size_t p = 0; p < fieldStart.valid.size(); ++p) {
                 if (!target[p]) continue;
                 int64_t lo[3], hi[3];
                 for (int a = 0; a < 3; ++a) {
-                    lo[a] = std::clamp<int64_t>(int64_t(std::floor((start.xyz[3 * p + std::size_t(a)] - near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
-                    hi[a] = std::clamp<int64_t>(int64_t(std::floor((start.xyz[3 * p + std::size_t(a)] + near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
+                    lo[a] = std::clamp<int64_t>(int64_t(std::floor((fieldStart.xyz[3 * p + std::size_t(a)] - near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
+                    hi[a] = std::clamp<int64_t>(int64_t(std::floor((fieldStart.xyz[3 * p + std::size_t(a)] + near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
                 }
                 for (int64_t bk = lo[2]; bk <= hi[2]; ++bk) for (int64_t bj = lo[1]; bj <= hi[1]; ++bj) for (int64_t bi = lo[0]; bi <= hi[0]; ++bi)
                     wanted[std::size_t((bk * initial.blocks[1] + bj) * initial.blocks[0] + bi)] = 1;
@@ -777,6 +782,8 @@ int run(const Json& cfg)
                     const Point x{initial.origin[0] + double(i) * cell, initial.origin[1] + double(j) * cell, initial.origin[2] + double(k) * cell};
                     Point q;
                     if (!map.canonical(x, q) || map.hollow(x, q)) continue;
+                    // Not at the umbilicus (the nodes of the cells it runs through): no winding there.
+                    if (const auto radial = seam.relative(x); std::hypot(radial[0], radial[1]) < cell) continue;
                     double d = map.phase(q) - centrePhase;
                     d -= std::round(d);
                     // Not around to the far side, where d jumps by a turn (and past the centre).
@@ -799,7 +806,9 @@ int run(const Json& cfg)
             for (auto& slot : initial.slot) if (slot < 0) slot = int32_t(initial.values.size());
             initial.values.push_back(0.);
             tell("section " + std::to_string(section) + ": the map's field on " + std::to_string(initial.values.size() - 1) + " nodes of " + std::to_string(int64_t(cell)) + " voxels");
-        }
+            return initial;
+        };
+        vc::geometry::WindingField initial = mapField(coarseStep);
         // With `slice` {centre [x,y,z], half, step}: a field on the three axis planes through the centre,
         // slice_<name>_<xy|xz|yz>.f32 (float32, n x n with n = 2 half / step + 1, rows along the plane's second axis,
         // windings relative to the sheet's, not a number outside the field); here the map's, slice_start_*.
@@ -1101,11 +1110,33 @@ int run(const Json& cfg)
         };
         auto sectionBand = band;
         if (spareRows || spareColumns) sectionBand.outside = outside;
-        try {
-            surface = vc::geometry::solveWindingBand(xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight, {}, {}, {}, boxLow, boxHigh,
-                                                     start, nullptr, &initial, step, fieldOptions, sectionBand, hooks);
-        } catch (const std::exception& e) {
-            failure = e.what();
+        // A start that fails is tried again one stage finer (the start surface refined twofold, the map's field on that
+        // stage's nodes), down to two stages (one alone would need the map's field on the finest nodes over the whole band):
+        // near the centre the coarse stages cannot hold the turn. The last start's
+        // failure is the section's.
+        Json failedStarts = Json::array();
+        for (;;) {
+            try {
+                surface = vc::geometry::solveWindingBand(xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight, {}, {}, {}, boxLow, boxHigh,
+                                                         start, nullptr, &initial, step, fieldOptions, sectionBand, hooks);
+                failure.clear();
+                break;
+            } catch (const std::exception& e) {
+                failure = e.what();
+                if (sectionBand.stages == 2 || cfg.contains("stop_cell")) break;
+                const double firstStep = step * double(int64_t(1) << (sectionBand.stages - 1));
+                failedStarts.push_back({{"step", firstStep}, {"failure", failure}, {"finest_cell", lastCell}});
+                tell("section " + std::to_string(section) + ": the start at " + std::to_string(int64_t(firstStep)) + " voxels failed, starting at " +
+                     std::to_string(int64_t(firstStep / 2)) + ": " + failure);
+                --sectionBand.stages;
+                start = vc::geometry::refineWindingSurface(start, 2);
+                initial = mapField(firstStep / 2);
+                stages = Json::array();
+                onSheet.clear(); inField.clear(); lastField.clear();
+                lastFit = {}; lastCell = 0; lastStep = 0;
+            }
+        }
+        if (!failure.empty()) {
             if (!(lastCell > 0)) {
                 tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " failed, left unplaced: " + failure);
                 sections.push_back({{"section", section}, {"columns", {from, to}}, {"turns", {low, high}}, {"failed", failure}});
@@ -1149,6 +1180,7 @@ int run(const Json& cfg)
         WindingSurface placed = surface;
         placed.valid = inField;
         Json one{{"section", section}, {"finest_cell", lastCell}, {"failure", failure.empty() ? Json(nullptr) : Json(failure)}, {"columns", {gridFrom, gridTo}}, {"rows", {fineRowFrom, fineRowFrom + surface.rows - 1}}, {"turns", {low, high}},
+                 {"start_step", step * double(int64_t(1) << (sectionBand.stages - 1))}, {"failed_starts", failedStarts},
                  {"target_columns", {from, to}}, {"spare", {{"share", spare}, {"rows", spareRows * factor}, {"columns", spareColumns * factor}, {"used_up", usedUp}}},
                  {"samples", value.size()}, {"bounds", boundLow.size()}, {"box", {boxLow, boxHigh}}, {"stages", stages},
                  {"edges_p1_median_p99_max", edgeStats(placed)},
