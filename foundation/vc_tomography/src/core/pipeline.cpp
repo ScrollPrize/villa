@@ -2,6 +2,7 @@
 
 #include "common/interp_core.hpp"
 #include "common/output_core.hpp"
+#include "fbp_rows.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -407,15 +408,11 @@ struct SliceReconstructor::Impl {
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         if (cfg.device == Device::CUDA) {
             up_d.ensure(n);
-            if (os > 1) cuda::upsample_rows(row, up_d.data(), chunk_rows, NX, os);
-            if (deg) cuda::bspline_prefilter(os > 1 ? up_d.data() : row, up_d.data(), chunk_rows, NX * os, deg);
-            return up_d.data();
+            return detail::fbp_rows(cfg.device, row, up_d.data(), chunk_rows, NX, os, deg);
         }
 #endif
         up_h.resize(n);
-        if (os > 1) cpu::upsample_rows(row, up_h.data(), chunk_rows, NX, os);
-        if (deg) cpu::bspline_prefilter(os > 1 ? up_h.data() : row, up_h.data(), chunk_rows, NX * os, deg);
-        return up_h.data();
+        return detail::fbp_rows(cfg.device, row, up_h.data(), chunk_rows, NX, os, deg);
     }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
     cuda::DeviceBuffer<float> Icache;   // sweeps: pre-filter intensity of the chunk, or (one Fourier step) its spectra

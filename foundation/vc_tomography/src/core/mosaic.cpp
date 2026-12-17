@@ -17,6 +17,8 @@
 #include <string>
 #include <thread>
 
+#include "common/device_array.hpp"
+#include "fbp_rows.hpp"
 #include "common/overlap.hpp"
 #include "common/interp_core.hpp"
 #include "io/json.hpp"
@@ -42,88 +44,7 @@ namespace vc_tomography {
 namespace {
 
 
-// an array in the memory of a device: the host's for the CPU kernels, the GPU's for the CUDA ones
-template <class T>
-class Array {
-  public:
-    explicit Array(Device device) : dev_(device) {}
-    void ensure(std::size_t n) {
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (dev_ == Device::CUDA) {
-            d_.ensure(n);
-            return;
-        }
-#endif
-        if (h_.size() < n) h_.resize(n);
-    }
-    T* data() {
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (dev_ == Device::CUDA) return d_.data();
-#endif
-        return h_.data();
-    }
-    void zero(std::size_t n) {
-        ensure(n);
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (dev_ == Device::CUDA) {
-            if (n) VC_TOMOGRAPHY_CUDA_CHECK(cudaMemset(d_.data(), 0, n * sizeof(T)));
-            return;
-        }
-#endif
-        std::fill(h_.begin(), h_.begin() + static_cast<std::ptrdiff_t>(n), T(0));
-    }
-    // n elements from `from` on set to 0 (within what the array holds)
-    void zero_at(std::size_t from, std::size_t n) {
-        if (!n) return;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (dev_ == Device::CUDA) {
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemset(d_.data() + from, 0, n * sizeof(T)));
-            return;
-        }
-#endif
-        std::fill(h_.begin() + static_cast<std::ptrdiff_t>(from), h_.begin() + static_cast<std::ptrdiff_t>(from + n), T(0));
-    }
-    // n elements taken from memory of the array's own device
-    void copy(const T* same_device, std::size_t n) {
-        ensure(n);
-        if (!n) return;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (dev_ == Device::CUDA) {
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(d_.data(), same_device, n * sizeof(T), cudaMemcpyDeviceToDevice));
-            return;
-        }
-#endif
-        std::memcpy(h_.data(), same_device, n * sizeof(T));
-    }
-    void put(const T* host, std::size_t n) {
-        ensure(n);
-        if (!n) return;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (dev_ == Device::CUDA) {
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(d_.data(), host, n * sizeof(T), cudaMemcpyHostToDevice));
-            return;
-        }
-#endif
-        std::memcpy(h_.data(), host, n * sizeof(T));
-    }
-    void get(T* host, std::size_t n, std::size_t from = 0) {
-        if (!n) return;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-        if (dev_ == Device::CUDA) {
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(host, d_.data() + from, n * sizeof(T), cudaMemcpyDeviceToHost));
-            return;
-        }
-#endif
-        std::memcpy(host, h_.data() + from, n * sizeof(T));
-    }
-
-  private:
-    Device dev_;
-    std::vector<T> h_;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-    cuda::DeviceBuffer<T> d_;
-#endif
-};
+using detail::Array;
 
 const Json& member(const Json& j, const char* key) {
     const Json* v = j.find(key);
@@ -1155,33 +1076,8 @@ void MosaicCanvas::Impl::project(int y, SliceRoi R, const float* filtered, Array
     image.ensure(static_cast<std::size_t>(ny) * nx);
     BackprojectParams bp = this->bp;
     bp.x0 = R.x0, bp.y0 = R.y0;
-    const float* rows = nullptr;
-#ifdef VC_TOMOGRAPHY_WITH_CUDA
-    if (cfg.device == Device::CUDA) {
-        rows = filtered;
-        if (os > 1) {
-            cuda::upsample_rows(filtered, up.data(), bp_views, size, os);
-            rows = up.data();
-        }
-        if (degree) {
-            cuda::bspline_prefilter(rows, up.data(), bp_views, size * os, degree);
-            rows = up.data();
-        }
-        cuda::backproject(rows, M.angles.data(), image.data(), bp_views, size * os, ny, nx, bp);
-    } else
-#endif
-    {
-        rows = filtered;
-        if (os > 1) {
-            cpu::upsample_rows(filtered, up.data(), bp_views, size, os);
-            rows = up.data();
-        }
-        if (degree) {
-            cpu::bspline_prefilter(rows, up.data(), bp_views, size * os, degree);
-            rows = up.data();
-        }
-        cpu::backproject(rows, M.angles.data(), image.data(), bp_views, size * os, ny, nx, bp);
-    }
+    const float* rows = detail::fbp_rows(cfg.device, filtered, up.data(), bp_views, size, os, degree);
+    VC_TOMOGRAPHY_ON(cfg.device, backproject, rows, M.angles.data(), image.data(), bp_views, size * os, ny, nx, bp);
 }
 
 void MosaicCanvas::Impl::exposure_regions(int y, SliceRoi output) {
