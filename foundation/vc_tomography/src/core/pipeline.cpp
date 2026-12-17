@@ -3,6 +3,7 @@
 #include "common/interp_core.hpp"
 #include "common/output_core.hpp"
 #include "fbp_rows.hpp"
+#include "motion_stack.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -248,6 +249,7 @@ struct SliceReconstructor::Impl {
     // and the first of every further row of a grid), which is not taken to anyone's level
     std::vector<int> seam;
     overlap::Span common_columns;
+    motion::Pair pair{};
     LuminosityKernel lum = luminosity_kernel();
     // per-chunk invariants (built on first use)
     std::vector<float> angles;             // grid angles (radians)
@@ -351,7 +353,8 @@ struct SliceReconstructor::Impl {
     // margin_rows: context rows read either side of the chunk; filter_rows: the margin of single-step filter chains
     // (their horizontal padding; <= margin_rows, which may add the luminosity window's rows)
     void run(int h_lo, int h_hi, ChunkDebug* dbg, const std::vector<const FilterPipeline*>& sets, int margin_rows,
-             int filter_rows, const std::function<void(int, int, float*, float*)>& sink, int next_lo = 0, int next_hi = 0);
+             int filter_rows, const std::function<void(int, int, float*, float*)>& sink, int next_lo = 0, int next_hi = 0,
+             motion::Stack* stack = nullptr);
     // The steps of run() written once for both backends (Ops: CpuOps or CudaOps below; pointers of its memory).
     struct GridBuffers {   // a block of grid angles (L, H, NX): sums, weights, and the luminosity step's scratch
         float *R, *RW, *R2, *RW2, *Rr, *RWr, *R2r, *RW2r, *Wp, *Wp2, *Aha, *Bha, *Atot, *Btot, *Aha2, *Bha2, *Atot2, *Btot2;
@@ -379,7 +382,7 @@ struct SliceReconstructor::Impl {
     template <class Ops, class Tick>
     void slices(int k, const float* S, const float* W, const float* W2, int NR, int DY, int NX, bool sharp, const RampGeometry& rg,
                 const SliceBuffers& b, ChunkDebug* keep_filtered, bool measured_only,
-                const std::function<void(int, int, float*, float*)>& sink, Tick&& tick);
+                const std::function<void(int, int, float*, float*)>& sink, Tick&& tick, motion::Stack* stack);
     bool raw_rows = false;  // sinks get the unfiltered rows (external backprojectors that filter themselves)
     // An external backprojector that starts from the slice's FBP (ExternalBackprojector::fbp_start; 0: none). run()
     // then makes, beside the rows the sink gets, the rows the exact backprojector takes of that slice, from a copy
@@ -852,6 +855,21 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         if (m.shift_x != t.shift_x && end - first >= overlap::Span::min_width)
             I.common_columns = {first, end - first, m.shift_x > t.shift_x};
     }
+    // Motion needs the signed, unwrapped views of a pair and a full strip
+    // centred on the common columns. Leave explicit short margins alone.
+    if (I.cfg.motion_3d && I.views && !I.rows_of_scans && I.scans.size() == 2 && !I.fan.empty() && std::isfinite(I.cfg.fan_per_column) &&
+        I.cfg.angle_subsets == 1 && I.cfg.angle_bin == 1 && I.cfg.noise_split_scale == 0 &&
+        (I.cfg.margin < 0 || I.margin >= motion::height / 2)) {
+        const auto& t = I.scans[1].traj;
+        const double shift = double(m.shift_x) - m.x_readjustment;
+        if (shift > 0 && t.shift_x == t.x_readjustment && m.det_cols == t.det_cols &&
+            m.det_rows == t.det_rows && m.det_rows >= motion::height && I.grid_size >= motion::side &&
+            I.seam[1] - motion::width / 2 >= m.shift_x && I.seam[1] + motion::width / 2 <= t.det_cols) {
+            I.pair = {m.det_rows, m.det_cols, I.seam[1], I.grid_size, I.n_grid, shift, 0., I.cfg.fan_per_column};
+            I.margin = std::max(I.margin, motion::height / 2);
+        }
+    }
+    I.cfg.motion_3d = I.pair.turn > 0;
     if (I.cfg.sld.enabled()) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode has no scintillator diffusion correction");
         if (I.cfg.sld.stride < 1) throw Error("sld: stride must be >= 1");
@@ -931,6 +949,7 @@ std::string SliceReconstructor::info_json() const {
         .set("n_grid", Json::whole_number(n_grid()))
         .set("grid_size", Json::whole_number(grid_size()))
         .set("quadratic_overlap", Json::of_bool(impl_->common_columns.width > 0))
+        .set("motion_3d", Json::of_bool(c.motion_3d))
         .set("merged_width", Json::whole_number(merged_width()))
         .set("mend_domain", Json::list().add(Json::whole_number(mx0)).add(Json::whole_number(mx1)))
         .set("legacy_reference", Json::of_bool(c.legacy_reference))
@@ -1614,12 +1633,13 @@ void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, in
 template <class Ops, class Tick>
 void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, const float* W2, int NR, int DY, int NX, bool sharp,
                                       const RampGeometry& rg, const SliceBuffers& b, ChunkDebug* keep_filtered, bool measured_only,
-                                      const std::function<void(int, int, float*, float*)>& sink, Tick&& tick) {
+                                      const std::function<void(int, int, float*, float*)>& sink, Tick&& tick, motion::Stack* stack) {
     const std::size_t rown = static_cast<std::size_t>(NR) * NX;
+    const int halo = stack ? motion::radius : 0;
     if (keep_filtered) {
-        keep_filtered->angles.resize(static_cast<std::size_t>(DY) * NR);
-        for (int y = 0; y < DY; ++y)
-            for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -fbp_angles_of(y)[i];
+        keep_filtered->angles.resize(static_cast<std::size_t>(DY - 2 * halo) * NR);
+        for (int y = 0; y < DY - 2 * halo; ++y)
+            for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -fbp_angles_of(y + halo)[i];
     }
     for (int y = 0; y < DY; ++y) {
         Ops::gather(b.row, S, y, NR, DY, NX);
@@ -1649,7 +1669,8 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
                 Ops::multiply(b.row, b.wrow, rown);
             }
         }
-        if (keep_filtered) Ops::to_host(&keep_filtered->filtered[static_cast<std::size_t>(y) * rown], b.row, rown);
+        if (keep_filtered && y >= halo && y < DY - halo)
+            Ops::to_host(&keep_filtered->filtered[static_cast<std::size_t>(y - halo) * rown], b.row, rown);
         if (fbp_start && raw_rows) {   // the method's start: this slice's rows as the exact backprojector takes them
             Ops::copy(b.start, b.row, rown);
             Ops::copy(b.start_w, b.wrow, rown);
@@ -1662,7 +1683,14 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
             start_rows = b.start;
         }
         tick("ramp");
-        sink(k, y, b.row, b.wrow);
+        if (stack) {
+            stack->store(y, b.row);
+            if (y < 2 * halo) continue;
+            Ops::gather(b.wrow, W, y - halo, NR, DY, NX);
+            sink(k, y - 2 * halo, stack->row(y - halo), b.wrow);
+        } else {
+            sink(k, y, b.row, b.wrow);
+        }
         start_rows = nullptr;
         tick("backproject");
     }
@@ -1670,13 +1698,13 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
 
 void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const std::vector<const FilterPipeline*>& sets,
                                    int margin_rows, int filter_rows,
-                                   const std::function<void(int, int, float*, float*)>& sink, int next_lo, int next_hi) {
+                                   const std::function<void(int, int, float*, float*)>& sink, int next_lo, int next_hi, motion::Stack* stack) {
     auto& I = *this;
     if (h_lo < I.doable.first || h_hi > I.doable.second || h_hi <= h_lo)
         throw Error("reconstruct: heights outside the doable span");
     const int K = static_cast<int>(sets.size());
     if (K < 1) throw Error("reconstruct: no parameter set");
-    const int DY = h_hi - h_lo, m = margin_rows, H = DY + 2 * m, NX = I.NX, NG = I.n_grid;
+    const int m = margin_rows, H = h_hi - h_lo + 2 * m, NX = I.NX, NG = I.n_grid;
     const bool gpu = cfg.device == Device::CUDA;
     if (K > 1 && !gpu) throw Error("parameter sweeps need device='cuda'");
     const bool timing = dbg && dbg->timing;
@@ -1738,12 +1766,20 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     }
     const int NR = I.chunk_rows;
     const bool views = I.views;
+    if (dbg) dbg->motion_3d.assign(stack ? h_hi - h_lo : 0, "empty");
+    if (stack) {
+        stack->prepare(NR, h_hi - h_lo, NX, m, chunks[0].cs, chunks[1].cs, bins, I.row_base);
+        // A short overlap needs no additional sinograms or ramp filtering.
+        if (!stack->active()) stack = nullptr;
+    }
+    const int halo = stack ? motion::radius : 0;
+    const int DY = h_hi - h_lo + 2 * halo;  // keep adjacent rows within the existing gridded context
     RampGeometry rg = I.rg;   // (the chunk's rows)
     rg.n_proj = NR;
     if (I.nearest) {
         std::vector<ChunkScan*> cs;
         for (auto& ch : chunks) cs.push_back(&ch.cs);
-        set_slice_angles(cs, DY, m);
+        set_slice_angles(cs, DY, m - halo);
     }
     if (dbg) {
         dbg->n_rows = NR;
@@ -1786,6 +1822,20 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     const int BL = std::max(1, std::min(cfg.block_angles, std::max(16, kBlockRows / std::max(1, H))));
     const std::size_t blk = static_cast<std::size_t>(BL) * H * NX;
     const std::size_t sino_n = static_cast<std::size_t>(NR) * DY * NX;
+    const std::size_t output_n = static_cast<std::size_t>(NR) * (h_hi - h_lo) * NX;
+    const auto keep = [&](std::vector<float>& dst, const float* src) {
+        dst.resize(output_n);
+        const auto span = std::size_t(h_hi - h_lo) * NX;
+        src += halo * NX;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+        if (gpu) {
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy2D(dst.data(), span * sizeof(float), src, std::size_t(DY) * NX * sizeof(float),
+                                                 span * sizeof(float), NR, cudaMemcpyDeviceToHost));
+            return;
+        }
+#endif
+        for (int i = 0; i < NR; ++i) std::copy_n(src + std::size_t(i) * DY * NX, span, dst.data() + i * span);
+    };
 
     if (!gpu) {
         // ============================================================ CPU
@@ -1833,18 +1883,19 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                     set_glare(view, *I.glare[s], cg[s].maps.data(), cg[s].i0.data(), cg[s].i1.data(), cg[s].frac.data(),
                               cg[s].rows, cg[s].row0.empty() ? nullptr : cg[s].row0.data());
                 cpu::accumulate(view, contrib, ap, aR, aRW, aR2 ? I.weight2[s].data() : nullptr, aR2, aRW2);
+                if (stack) stack->capture(int(s), g0, L, aR, aRW, H, m);
             };
             grid_block<CpuOps>(L, H, chunks, gb, sharp, by_row, ap, filter_context, accumulate, [](std::size_t) {}, [] {}, tick);
             filter_block<CpuOps>(*sets[0], R.data(), L, H, fm, ap, tick);
-            CpuOps::crop(S.data(), R.data(), g0, L, H, DY, m, NX);
-            CpuOps::crop(Wc.data(), RW.data(), g0, L, H, DY, m, NX);
-            if (sharp) CpuOps::crop(Wc2.data(), RW2.data(), g0, L, H, DY, m, NX);
+            CpuOps::crop(S.data(), R.data(), g0, L, H, DY, m - halo, NX);
+            CpuOps::crop(Wc.data(), RW.data(), g0, L, H, DY, m - halo, NX);
+            if (sharp) CpuOps::crop(Wc2.data(), RW2.data(), g0, L, H, DY, m - halo, NX);
             tick("sino_crop");
         }
         for (auto& ch : chunks) std::vector<uint16_t>().swap(ch.raw);
-        if (dbg && dbg->keep) { dbg->sino = S; dbg->weights = Wc; }
+        if (dbg && dbg->keep) { keep(dbg->sino, S.data()); keep(dbg->weights, Wc.data()); }
         balance<CpuOps>(S.data(), Wc.data(), Wc2.data(), NR, DY, NX, sharp, ap.measured_only);
-        if (dbg && dbg->keep) { dbg->wbal = Wc; dbg->filtered.resize(static_cast<std::size_t>(DY) * NR * NX); }
+        if (dbg && dbg->keep) { keep(dbg->wbal, Wc.data()); dbg->filtered.resize(output_n); }
         tick("rebalance");
         const std::size_t rown = static_cast<std::size_t>(NR) * NX;
         std::vector<float> row(rown), wrow(rown), w2row(sharp ? rown : 0), brow(sharp ? rown : 0), padded(static_cast<std::size_t>(NR) * rg.npad);
@@ -1854,7 +1905,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         slices<CpuOps>(0, S.data(), Wc.data(), Wc2.data(), NR, DY, NX, sharp, rg,
                        SliceBuffers{row.data(), wrow.data(), w2row.data(), brow.data(), padded.data(), arc_h.data(), I.start_h.data(),
                                     I.start_wh.data(), I.slice_opposite.data()},
-                       dbg && dbg->keep ? dbg : nullptr, ap.measured_only, sink, tick);
+                       dbg && dbg->keep ? dbg : nullptr, ap.measured_only, sink, tick, stack);
         return;
     }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
@@ -1879,7 +1930,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     for (std::size_t s = 0; s < nsc; ++s) {
         const auto& c = chunks[s].cs;
         if (!prefetched) {
-            pinned[s].ensure(std::max(static_cast<std::size_t>(c.p1 - c.p0), next_hi > next_lo ? raw_capacity(s, DY, m) : 0) * per[s]);
+            pinned[s].ensure(std::max(static_cast<std::size_t>(c.p1 - c.p0), next_hi > next_lo ? raw_capacity(s, h_hi - h_lo, m) : 0) * per[s]);
             tick("alloc");
         }
         dc[s].row0.upload(c.row0.data(), c.row0.size());
@@ -2092,6 +2143,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                 set_glare(view, *I.glare[s], dc[s].glare.data(), dc[s].gi0.data(), dc[s].gi1.data(), dc[s].gfrac.data(),
                           cg[s].rows, cg[s].row0.empty() ? nullptr : dc[s].grow0.data());
             cuda::accumulate(view, plans[b].contrib[s], ap, aR, aRW, nullptr, aR2 ? I.dev[s].weight2.data() : nullptr, aR2, aRW2);
+            if (stack) stack->capture(int(s), g0, L, aR, aRW, H, m);
         };
         // (the ring slot is free once the last scan's gridding of this block is queued)
         const auto done = [&](std::size_t s) {
@@ -2111,10 +2163,10 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                                                n_el * sizeof(float), cudaMemcpyDeviceToDevice));
         } else {
             filter_block<CudaOps>(*sets[0], R.data(), L, H, fm, ap, tick);
-            CudaOps::crop(S.data(), R.data(), g0, L, H, DY, m, NX);   // rows [m, m + DY) of each grid angle -> the sinogram
+            CudaOps::crop(S.data(), R.data(), g0, L, H, DY, m - halo, NX);
         }
-        CudaOps::crop(W.data(), RW.data(), g0, L, H, DY, m, NX);
-        if (sharp) CudaOps::crop(W2.data(), RW2.data(), g0, L, H, DY, m, NX);
+        CudaOps::crop(W.data(), RW.data(), g0, L, H, DY, m - halo, NX);
+        if (sharp) CudaOps::crop(W2.data(), RW2.data(), g0, L, H, DY, m - halo, NX);
         tick("sino_crop");
     }
     if (!prefetched) {
@@ -2139,19 +2191,17 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                           d_opposite.data()};
     const auto chain_slices = [&](int k) {
         slices<CudaOps>(k, S.data(), W.data(), W2.data(), NR, DY, NX, sharp, rg, sb, dbg && dbg->keep && K == 1 ? dbg : nullptr,
-                        ap.measured_only, sink, tick);
+                        ap.measured_only, sink, tick, stack);
     };
     if (K == 1) {
         if (dbg && dbg->keep) {
-            dbg->sino.resize(sino_n); dbg->weights.resize(sino_n);
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(dbg->sino.data(), S.data(), sino_n * sizeof(float), cudaMemcpyDeviceToHost));
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(dbg->weights.data(), W.data(), sino_n * sizeof(float), cudaMemcpyDeviceToHost));
+            keep(dbg->sino, S.data());
+            keep(dbg->weights, W.data());
         }
         balance<CudaOps>(S.data(), W.data(), W2.data(), NR, DY, NX, sharp, ap.measured_only);
         if (dbg && dbg->keep) {
-            dbg->wbal.resize(sino_n);
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(dbg->wbal.data(), W.data(), sino_n * sizeof(float), cudaMemcpyDeviceToHost));
-            dbg->filtered.resize(sino_n);
+            keep(dbg->wbal, W.data());
+            dbg->filtered.resize(output_n);
         }
         tick("rebalance");
         chain_slices(0);
@@ -2453,6 +2503,18 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
         I.cfg.external->set_start(image);
         held.e = I.cfg.external.get();
     };
+    std::unique_ptr<motion::Stack> stack;
+    if (I.cfg.motion_3d) stack = std::make_unique<motion::Stack>(I.cfg.device, I.pair);
+    auto project = [&](int y, float* row, float* wrow, float* dst) {
+        const float* centre = I.fbp_rows(row);
+        if (stack) {
+            const int halo = stack->active() ? motion::radius : 0;
+            const char* result = stack->project(y, I.fbp_angles_of(y + halo), wrow, centre, dst, bh, bw, bp);
+            if (dbg) dbg->motion_3d[y] = result;
+        } else {
+            VC_TOMOGRAPHY_ON(I.cfg.device, backproject, centre, I.fbp_angles_of(y), dst, I.chunk_rows, nd, bh, bw, bp);
+        }
+    };
     if (I.cfg.device == Device::CPU) {
         std::vector<float> full(use_ghbp ? N2 : 0);
         const auto P = I.pipeline(I.cfg.filters);
@@ -2469,12 +2531,12 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
                         std::memcpy(dst + static_cast<std::size_t>(r) * bw,
                                     full.data() + static_cast<std::size_t>(computed.y0 + r) * N + computed.x0, bw * sizeof(float));
                 } else if (set_tiles(y)) {
-                    cpu::backproject(I.fbp_rows(row), I.fbp_angles_of(y), dst, I.chunk_rows, nd, bh, bw, bp);
+                    project(y, row, wrow, dst);
                 } else {
                     std::fill(dst, dst + block_plane, 0.f);
                 }
             });
-        });
+        }, 0, 0, stack.get());
         return;
     }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
@@ -2503,7 +2565,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
             dev += static_cast<std::size_t>(computed.y0) * N + computed.x0;
             pitch = static_cast<std::size_t>(N);
         } else if (set_tiles(y)) {
-            cuda::backproject(I.fbp_rows(row), I.fbp_angles_of(y), I.slice.data(), I.chunk_rows, nd, bh, bw, bp);
+            project(y, row, wrow, I.slice.data());
         } else {   // nothing kept: an empty slice
             if (out.u8) clear_outside(u8_of(y), ry, rx, Block{});
             to_sinks(y, nullptr, nullptr);
@@ -2537,7 +2599,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
         }
         to_sinks(y, host, host8);
         if (progress) progress->update(1);
-    }, next_lo, next_hi);
+    }, next_lo, next_hi, stack.get());
 #endif
 }
 

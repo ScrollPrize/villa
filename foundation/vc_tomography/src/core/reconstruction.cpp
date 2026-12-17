@@ -538,8 +538,9 @@ struct Reconstruction::Impl {
             width = d.traj.det_cols;
             data.push_back(std::move(d));
         }
-        cfg.quadratic_overlap = !legacy_mode && data.size() == 2 && truth(member(params, "quadratic_overlap")) &&
-                                calibration::is_helical_pair(scans);
+        const bool helical_pair = !legacy_mode && data.size() == 2 && calibration::is_helical_pair(scans);
+        cfg.quadratic_overlap = helical_pair && truth(member(params, "quadratic_overlap"));
+        cfg.motion_3d = helical_pair && truth(member(params, "motion_3d"));
         if (!cfg.grid_size) cfg.grid_size = full_slice_size(axis, width);
         cfg.exposure_arc = exposure_arc();
         cfg.sharpness_weighting = legacy_mode ? std::string() : sharpness_weighting();

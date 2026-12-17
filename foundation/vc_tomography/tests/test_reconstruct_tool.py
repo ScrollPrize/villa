@@ -4,6 +4,7 @@ turn; 200 x 240 frames) with a joint geometry calibration made up for it (helper
 modes and formats, uint8 alone, the reference volume's mask, previews, the config file, and what is refused."""
 import json
 import os
+from pathlib import Path
 import subprocess
 
 import numpy as np
@@ -110,6 +111,8 @@ def test_the_tool_and_the_python_api_agree(tmp_path, acquisition):
     s = m["slices"][0]
     assert s["view_height"] == r.slice_info(0.5).view_height and m["params"] == r.params
     assert r.params["quadratic_overlap"] and r.info["quadratic_overlap"]
+    assert r.params["motion_3d"] and not r.info["motion_3d"]  # no fan in this calibration
+    assert "motion_3d" not in s
     img = r.reconstruct_heights(s["view_height"], s["view_height"] + 1)[0]
     assert np.isfinite(img).all() and img.max() > 1                              # (the synthetic sample)
     np.testing.assert_array_equal(tifffile.imread(tmp_path / "f" / "slice_f0.5000.tiff"), img)
@@ -120,6 +123,30 @@ def test_the_tool_and_the_python_api_agree(tmp_path, acquisition):
     _run(tmp_path, acquisition, "--config", str(tmp_path / "f" / "config.json"), "--tag", "again", "--previews")
     np.testing.assert_array_equal(tifffile.imread(tmp_path / "again" / "slice_f0.5000.tiff"), img)
     assert (tmp_path / "again" / "preview" / "slice_f0.5000.png").exists() and (tmp_path / "again" / "contact_sheet.png").exists()
+
+
+def test_motion_default_and_opt_out(tmp_path, acquisition):
+    proj, geometry = acquisition
+    cal = json.loads(Path(geometry).read_text())
+    cal["layout"]["fan"] = 1.e-5
+    path = tmp_path / "geometry.json"
+    path.write_text(json.dumps(cal))
+    source = proj, str(path)
+    r = HelicalRecon(proj, cache_dir=str(tmp_path / "cache"), device="cpu",
+                     params=dict(geometry=str(path)), log=lambda *a: None)
+    assert r.info["motion_3d"]
+    _run(tmp_path, source, "--fractions", "0.5", "--tag", "auto")
+    result = json.loads((tmp_path / "auto" / "manifest.json").read_text())
+    # The two helices advance 150 rows per turn on a 200-row detector.
+    # No slice has enough common views of the 65-row strip.
+    assert result["slices"][0]["motion_3d"] in ("incomplete_turn", "insufficient_overlap")
+    _run(tmp_path, source, "--fractions", "0.5", "--tag", "off", "--set", "motion_3d=false")
+    off = json.loads((tmp_path / "off" / "manifest.json").read_text())
+    assert not off["params"]["motion_3d"] and "motion_3d" not in off["slices"][0]
+    r.set_params(motion_3d=False)
+    assert not r.info["motion_3d"] and r.info["quadratic_overlap"]
+    a, b = (tifffile.imread(tmp_path / tag / "slice_f0.5000.tiff") for tag in ("auto", "off"))
+    np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize("fmt", ["zarr", "tiff"])
@@ -249,7 +276,7 @@ def test_a_lone_helix(tmp_path, acquisition):
     assert m["params"]["sharpness_weighting"] == "auto"                       # the regular defaults
     r = HelicalRecon(lone[0], cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=lone[1], grid_size=161), log=lambda *a: None)
     assert r.info["merged_width"] == COLS and r.info["projections"] == [600]
-    assert not r.info["quadratic_overlap"]
+    assert not r.info["quadratic_overlap"] and not r.info["motion_3d"]
     h = m["slices"][0]["view_height"]
     img = r.reconstruct_heights(h, h + 1)[0]
     r.set_params(quadratic_overlap=False)

@@ -23,6 +23,8 @@
 //   geometry             "" (default): geometry.json in the cache directory, made there by the geometry calibration
 //                        on first use or when it is other scans' | the path of one made before
 //   row_time_us          override the measured time of a stored row, microseconds (signed, 0 disables correction)
+//   motion_3d            true (default): validate per-slice residual geometry on eligible HA/TA measured-view
+//                        FBP runs. ChunkDebug::motion_3d reports the fit used or the reason for fallback.
 //   sharpness_weighting  "auto" (default: the intensity calibration's blur field, none if nothing significant) |
 //                        "off" | "a11:a12:a21:a22:c1:c2"
 //   exposure_arc         0 (default) | "auto" (the scan's recorded fraction) | a fraction

@@ -284,7 +284,8 @@ struct Run {
             o.u8_zero_outside = false;  // (single slices keep their values outside the reconstruction disk)
             if (reference) o.u8_mask = reference->read(z, z + 1, area);
             o.region = bbox;
-            rec->reconstruct(si.view_height, si.view_height + 1, o, nullptr, &area, 0, 0, &bar);
+            ChunkDebug debug;
+            rec->reconstruct(si.view_height, si.view_height + 1, o, &debug, &area, 0, 0, &bar);
             const double dt = since(t0);
             bar.set_postfix("write");
             char name[64];
@@ -297,6 +298,7 @@ struct Run {
                              .set("nabu_index", Json::whole_number(si.nabu_index))
                              .set("height_mm", Json::of(si.height_mm))
                              .set("seconds", Json::of(std::round(dt * 100) / 100));
+            if (!debug.motion_3d.empty()) entry.put("motion_3d", Json::of(debug.motion_3d.front()));
             std::string path;
             if (!uint8_only) {
                 path = out + "/" + name + ".tiff";
@@ -433,6 +435,7 @@ struct Run {
         std::vector<float> vol;
         std::vector<std::uint8_t> vol8;
         Preview mid;
+        Json motion = Json::list();
         const int h_mid = (h0 + h1) / 2;
         {
             ProgressBar bar(static_cast<std::uint64_t>(n), "reconstruct", "slice");
@@ -458,7 +461,9 @@ struct Run {
                 o.sink_z = c0 - h0;
                 o.region = bbox;
                 const int next_lo = i + 1 < chunks.size() ? chunks[i + 1].first : 0, next_hi = i + 1 < chunks.size() ? chunks[i + 1].second : 0;
-                rec->reconstruct(c0, c1, o, nullptr, &area, next_lo, next_hi, &bar);
+                ChunkDebug debug;
+                rec->reconstruct(c0, c1, o, &debug, &area, next_lo, next_hi, &bar);
+                for (const auto& result : debug.motion_3d) motion.add(Json::of(result));
                 bar.set_postfix("write");
                 if (format != "zarr") {
                     for (int k = 0; k < c1 - c0; ++k) {
@@ -494,6 +499,7 @@ struct Run {
             level_bar.reset();
             written.set(kind, Json::dict().set("written", Json::whole_number(w->n_written())).set("skipped_empty", Json::whole_number(w->n_skipped())));
         }
+        if (!motion.array.empty()) manifest.put("motion_3d", motion);
         if (!writers.empty()) manifest.put("chunks_written", written);
         if (!writers.empty() && a.flag("previews")) {  // the middle slice, as stored
             const int k = h_mid - h0;

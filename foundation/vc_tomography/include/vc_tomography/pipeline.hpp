@@ -171,6 +171,7 @@ struct ReconConfig {
     // 2 rot_center, mending over the merged columns the scans cover, the fixed unit-DC Paganin kernel.
     // (vc_tomography.recon pins every other parameter of the reference when this mode is selected.)
     bool legacy_reference = false;
+    bool motion_3d = false;  // Reconstruction enables residual geometry on eligible HA/TA pairs
 };
 
 // Optional intermediate outputs (filled when requested)
@@ -189,6 +190,7 @@ struct ChunkDebug {
     bool timing = false;
     std::map<std::string, double> seconds;
     std::map<std::string, double> stats;  // sizes of the chunk (with timing on)
+    std::vector<std::string> motion_3d;  // per requested slice when enabled: 3d, global, or reason for fallback
 };
 
 struct SliceRoi {   // [x0, x1) x [y0, y1) of the (N, N) slice

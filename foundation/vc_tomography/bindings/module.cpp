@@ -890,6 +890,7 @@ class PySliceReconstructor {
         f("angular_tolerance_steps", cfg.angular_tolerance_steps);
         f("luminosity_repartition", cfg.luminosity_repartition);
         f("quadratic_overlap", cfg.quadratic_overlap);
+        f("motion_3d", cfg.motion_3d);
         f("x_interp", cfg.x_interp);
         f("sharpness_weighting", cfg.sharpness_weighting);
         f("sharp_f", cfg.sharp_f);
@@ -1034,6 +1035,7 @@ class PySliceReconstructor {
         if (o.f32) d["slices"] = f32;
         if (o.u8) d["uint8"] = u8;
         if (timing) d["seconds"] = sec;
+        if (!dbg.motion_3d.empty()) d["motion_3d"] = nb::cast(dbg.motion_3d);
         if (!debug) return d;
         // (the sinogram's rows: the grid angles, or with angle_interp views the bins the chunk's projections span,
         // row r being bin first_bin + r)

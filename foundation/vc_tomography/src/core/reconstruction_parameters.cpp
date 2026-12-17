@@ -70,13 +70,13 @@ Json shared(const char* backprojector, const char* x_interp, const char* z_inter
 Json defaults_json() {
     Json d = Json::dict().set("mode", text("corrected")).set("filters", Json::list());
     for (auto& kv : shared("fbp", "sinc", "lanczos8", "views", "auto", true).object) d.object.push_back(kv);
-    return d.set("quadratic_overlap", Json::of_bool(true)).set("geometry", text("")).set("row_time_us", text(""));
+    return d.set("quadratic_overlap", Json::of_bool(true)).set("motion_3d", Json::of_bool(true)).set("geometry", text("")).set("row_time_us", text(""));
 }
 
 Json legacy_json() {
     Json d = Json::dict().set("filters", reference_chain());
     for (auto& kv : shared("ghbp", "linear", "linear", "linear", "", false).object) d.object.push_back(kv);
-    return d.set("quadratic_overlap", Json::of_bool(false));
+    return d.set("quadratic_overlap", Json::of_bool(false)).set("motion_3d", Json::of_bool(false));
 }
 
 using io::lower;
@@ -323,6 +323,7 @@ std::string mode_conventions(const std::string& mode) {
         .set("row_position", text("z_interp kernel (lanczos8 by default); linear next to unmeasured rows"))
         .set("angular_gridding", text("angle_interp (views by default: a sinogram row per projection, each at its measured angle; nearest: one bin of one turn, the "
                                       "bin's mean measured angle; ghbp and linear: two-bin splat)"))
+        .set("motion_3d", text("validated per-slice geometry from an HA/TA pair's overlap and texture, for measured-view FBP"))
         .set("exposure_arc", text("off by default; exposure_arc=auto deconvolves the scan's recorded arc along the angle"))
         .set("beam", text("beam_divergence (on by default): fbp backprojects along the diverging rays of the geometry calibration's fan, in the slice (not along "
                           "the axis); a calibration without a source distance, the other backprojectors and beam_divergence=off: parallel"))

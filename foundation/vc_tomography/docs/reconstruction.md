@@ -249,6 +249,7 @@ changed with `--set paganin.delta_beta=500`.
 | `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. |
 | `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam. Set to `0` to disable brightness matching |
 | `quadratic_overlap` | `true` | correct column-dependent transmission differences in helical HA/TA and exposure-weighted mosaic overlaps |
+| `motion_3d` | `true` | estimate residual geometry from the current HA/TA acquisition for measured-view FBP |
 | `only_scan` | all scans | reconstruct one scan alone (`main`, `companion`, `companion2`, or `HA`, `TA`, `TA2`, ...) |
 | `angle_subset` | all | `I/N`: the `I`-th of `N` interleaved subsets of the angles. `0/2` and `1/2` give two reconstructions with independent noise, for resolution measurements. |
 | `noise_split` | none | add noise to the raw frames to make denoiser training pairs (below) |
@@ -286,6 +287,35 @@ Overlaps narrower than 45 columns and rows with gaps in the fit keep the constan
 Use `--set quadratic_overlap=false` for constant matching alone. Setting
 `--set luminosity_repartition=0` disables both steps for the pair. Single scans, grids,
 families with more than two scans and legacy reference mode skip the quadratic fit.
+
+**HA/TA motion calibration.** With measured-view FBP, the reconstructor checks each
+slice for residual motion. It uses the unmerged HA and TA projections, the beam fan
+and the existing calibration. No shared detector map or reference volume is required.
+An initial fit uses the average asymmetry of small, dark features in bright material.
+This assumes the features as a group have no preferred one-sided halo. Two crossings
+of the overlap then constrain the local horizontal and vertical displacement of TA
+relative to HA. The correction changes where FBP samples the data. The selected
+filters and view weights stay the same. Each slice gets its own fit during
+reconstruction, so an existing `geometry.json` can be reused without modification.
+
+The fit supports equal-size detectors with TA on the left of HA in the merged
+projection. It needs a continuous turn of overlapping angular windows, each with
+128 views, 128 common columns and 32 detector rows of context on each side. It uses
+three neighbouring filtered rows on each side for vertical interpolation. This costs extra
+memory and reconstruction time, including for a cropped output. Explicitly short
+margins, missing beam geometry, split or binned angles, noise splits, band sampling
+and other backprojectors skip the fit. Single helices and mosaics keep their own
+geometry. The high-level `Reconstruction` API identifies the pair from the acquisition.
+Callers constructing `ReconConfig` directly must set `motion_3d` for an HA/TA pair.
+
+Use `--set motion_3d=false` to reproduce the previous HA/TA geometry. In Python use
+`params={"motion_3d": False}`. The reconstructor's `info["motion_3d"]` reports eligibility.
+For eligible runs the manifest records `motion_3d` in slice order for a range, or on each
+entry for fraction outputs. `3d` includes the local displacement and `global` uses only
+the fitted detector and view corrections. Other values describe why the original
+geometry was retained. Both fits are checked on patches excluded from the fit.
+The same statuses are available in `ChunkDebug::motion_3d` and in Python's
+`SliceReconstructor.reconstruct(..., timing=True)` result.
 
 **Diamond I12 grid of circular scans.** Make the geometry calibration first with the options in
 [Calibration and alignment](calibration.md#diamond-i12-grid-of-circular-scans) and pass it with `--set geometry=FILE`. Use

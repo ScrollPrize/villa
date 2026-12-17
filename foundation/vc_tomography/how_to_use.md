@@ -21,6 +21,9 @@ The TIFF is written to `OUT/PHerc1592p/z04000/`.
 ## HA/TA pair — PHerc0125
 
 The reconstruction finds both scans in the acquisition folder and merges them into one slice.
+It checks the pair for 3D motion automatically. The `motion_3d` entry in `manifest.json`
+records the correction used for each eligible slice. Add `--set motion_3d=false` to
+use the previous HA/TA geometry.
 
 ```bash
 .venv/bin/vc_tomography_reconstruct \
