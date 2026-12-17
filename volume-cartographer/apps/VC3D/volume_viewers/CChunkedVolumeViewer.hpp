@@ -318,6 +318,11 @@ private:
     void notifyNormalOffsetChanged();
     void setZOffset(float value);
     void openLevels();
+    // The shown volume's box in the world (the project's reference voxels),
+    // and the size of a world voxel (0 when unknown).
+    Rect3D worldBounds() const;
+    double worldVoxelSizeUm() const;
+    void onReferenceFrameChanged();
     // Starts the background read of what the last frames could not sample from
     // the caches (see ViewerLoad), unless one is running.
     void startPendingLoad();
@@ -371,6 +376,9 @@ private:
         OverlayCompositeSettings overlayComposite;
         std::uint64_t loadedDataEpoch = 0;
         std::uint64_t surfaceGeometryEpoch = 0;
+        // The measurement overlays need this frame's measurement mask (see
+        // RenderResult::measureMask): which values the sampler read from inside the volume.
+        bool measure = false;
         // Effective launch-time bounds. Null for disabled bounds and for view
         // types outside the supported plane/annotation scope.
         std::optional<Rect3D> focusBoundsBase;
@@ -438,6 +446,8 @@ private:
     vc3d::volumetric::CameraParams volumetricPointMapCamera() const;
     float volumetricHalfSpan() const;
     std::optional<cv::Vec3f> cursorVolumePosition(const QPointF& scenePos) const;
+    // The presented frame for the measurement overlays, or why it cannot be measured.
+    CVolumeViewerView::FrameResult measurementFrame() const;
     void refreshCursorPositionAt(const QPointF& scenePos);
     // projected=true draws the greyed-out variant used when a linked cursor
     // point lies off this pane's plane (e.g. after a normal-offset scroll).

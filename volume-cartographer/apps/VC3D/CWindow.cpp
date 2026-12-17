@@ -1,4 +1,7 @@
 #include "CWindow.hpp"
+#include "DataActivity.hpp"
+#include "elements/DataActivityIndicator.hpp"
+#include <QHBoxLayout>
 
 #include <vc_reader/array.hpp>
 #include <vc_reader/zarr.hpp>
@@ -9,6 +12,7 @@
 #include <vc_object_store/objects/GeometryCoordinates.hpp>
 #include <vc_object_store/objects/VolumeTransforms.hpp>
 #include "vc/core/util/RemoteUrl.hpp"
+#include "vc/lasagna/ProjectVolumes.hpp"
 
 #include "StatusDockPanelHost.hpp"
 
@@ -26,6 +30,7 @@
 #include "VCSettings.hpp"
 #include "SessionDrafts.hpp"
 #include "Keybinds.hpp"
+#include "CommandCatalog.hpp"
 #include "OpenDataNormalGrids.hpp"
 #include "viewer_controls/panels/ViewerCompositePanel.hpp"
 #include "viewer_controls/panels/ViewerInkDetectionPanel.hpp"
@@ -42,6 +47,9 @@
 #include <QMdiSubWindow>
 #include <QApplication>
 #include <QGuiApplication>
+#include <QBrush>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QStyleHints>
 #include <QWindow>
 #include <QScreen>
@@ -908,6 +916,14 @@ CWindow::CWindow(size_t cacheSizeGB) :
     if (auto* tabBar = _workspaceTabs->tabBar()) {
         tabBar->setTabButton(fiberMapIndex, QTabBar::RightSide, nullptr);
     }
+    connect(_fiberMapWorkspace, &FiberMapWorkspace::dockLayoutChanged, this, &CWindow::scheduleWindowStateSave);
+    connect(_fiberMapWorkspace, &FiberMapWorkspace::openFiberApprovalRequested,
+            this, [this](uint64_t fiberId, QString runUuid, double lineFrom, double lineTo, int controlFrom, int controlTo) {
+                if (_fiberWidget) _fiberWidget->selectFiber(fiberId);
+                if (_lineAnnotationController)
+                    _lineAnnotationController->openFiberApproval(fiberId, runUuid.toStdString(), lineFrom, lineTo,
+                                                                 controlFrom, controlTo, {});
+            });
     connect(_fiberMapWorkspace, &FiberMapWorkspace::openFiberAtControlPointRequested,
             this, [this](uint64_t fiberId, int controlPointIndex) {
                 if (_fiberWidget) {
@@ -975,10 +991,48 @@ CWindow::CWindow(size_t cacheSizeGB) :
     _hostedStatusLabel->setContentsMargins(8, 0, 8, 0);
     _hostedStatusLabel->hide();
     statusBar()->addPermanentWidget(_hostedStatusLabel);
+
+    // Shown while a surface growth runs. It takes its place in the bar now,
+    // hidden, so that the icons added after it stay the right-most items.
+    _segmentationGrowthWarning = new QLabel(statusBar());
+    _segmentationGrowthWarning->setObjectName(QStringLiteral("segmentationGrowthWarning"));
+    _segmentationGrowthWarning->setStyleSheet(QStringLiteral("color: #c62828; font-weight: 600;"));
+    _segmentationGrowthWarning->setContentsMargins(8, 0, 8, 0);
+    _segmentationGrowthWarning->setAlignment(Qt::AlignCenter);
+    _segmentationGrowthWarning->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    _segmentationGrowthWarning->setMinimumWidth(260);
+    _segmentationGrowthWarning->hide();
+    statusBar()->addPermanentWidget(_segmentationGrowthWarning, 1);
+
+    // Right-most: what is being read right now, per data stream. Sampled on
+    // the viewer manager's status clock.
+    {
+        auto* group = new QWidget(statusBar());
+        group->setObjectName(QStringLiteral("dataActivityIndicators"));
+        auto* row = new QHBoxLayout(group);
+        row->setContentsMargins(6, 0, 6, 0);
+        row->setSpacing(4);
+        const vc3d::DataStream streams[] = {vc3d::DataStream::Raw, vc3d::DataStream::Fiber,
+                                            vc3d::DataStream::Lasagna};
+        for (std::size_t i = 0; i < _dataActivityIndicators.size(); ++i) {
+            _dataActivityIndicators[i] = new DataActivityIndicator(streams[i], group);
+            row->addWidget(_dataActivityIndicators[i]);
+        }
+        group->setFixedWidth(group->sizeHint().width());
+        statusBar()->addPermanentWidget(group);
+        // The icons are watched from the Line Annotation window, while this
+        // window is inactive. Qt reads this attribute from the tooltip
+        // widget's window, so it is set here and covers this window's tooltips.
+        setAttribute(Qt::WA_AlwaysShowToolTips, true);
+        connect(_viewerManager.get(), &ViewerManager::statusTicked,
+                this, &CWindow::updateDataActivityIndicators);
+    }
     auto* hostedStatusTimer = new QTimer(this);
     hostedStatusTimer->setInterval(1000);
     connect(hostedStatusTimer, &QTimer::timeout, this, &CWindow::updateHostedStatus);
     connect(_state, &CState::storeRoutesChanged, this, &CWindow::updateHostedStatus);
+    // The selectors mark volumes no registration places in the reference frame.
+    connect(_state, &CState::referenceFrameChanged, this, [this]() { refreshVolumeSelectionUi(); });
     hostedStatusTimer->start();
 
     _persistentCacheSpaceTimer = new QTimer(this);
@@ -1064,6 +1118,8 @@ CWindow::CWindow(size_t cacheSizeGB) :
     _axisAlignedSliceController->setViewerManager(_viewerManager.get());
 
     _volumeOverlay = std::make_unique<VolumeOverlayController>(_viewerManager.get(), this);
+    _volumeOverlay->setPlacementIssue([this](const Volume& volume) { return _state->volumePlacement(volume).issue; });
+    connect(_state, &CState::referenceFrameChanged, _volumeOverlay.get(), &VolumeOverlayController::refreshVolumeOptions);
     _volumeOverlay->setViewerManagers(
         {_viewerManager.get(), _spiralWorkspace ? _spiralWorkspace->viewerManager() : nullptr});
     connect(_volumeOverlay.get(), &VolumeOverlayController::requestStatusMessage, this,
@@ -1111,6 +1167,7 @@ CWindow::CWindow(size_t cacheSizeGB) :
     _storeImportController = std::make_unique<StoreImportController>(this);
 
     // create menus/actions controller
+    _commandCatalog = new CommandCatalog(this);
     _menuController = std::make_unique<MenuActionController>(this);
     _menuController->populateMenus(menuBar());
     connect(_menuController.get(), &MenuActionController::growTrackPatchesFromMenuRequested,
@@ -1269,6 +1326,17 @@ CWindow::CWindow(size_t cacheSizeGB) :
                 geometry.sync();
             }
         }
+        // The Fiber Map's own docks. A failure here is not the main window's:
+        // only this key is dropped, and the map opens with its default docks.
+        const QByteArray savedFiberMapState =
+            geometry.value(vc3d::settings::window::FIBER_MAP_STATE).toByteArray();
+        if (!savedFiberMapState.isEmpty()) {
+            if (!_fiberMapWorkspace || !_fiberMapWorkspace->restoreState(savedFiberMapState)) {
+                Logger()->warn("Failed to restore the Fiber Map dock layout; clearing it");
+                geometry.remove(vc3d::settings::window::FIBER_MAP_STATE);
+                geometry.sync();
+            }
+        }
     }
     if (allowRestore) {
         QTimer::singleShot(1500, this, [currentScreenSignature, currentQtVersion, currentAppVersion]() {
@@ -1388,6 +1456,7 @@ CWindow::CWindow(size_t cacheSizeGB) :
                                   static_cast<QDockWidget*>(_wrapAnnotationWidget),
                                   static_cast<QDockWidget*>(_fiberWidget)}) {
             _statusDockPanelHost->addDock(dock);
+            _commandCatalog->addPanel(dock, _statusDockPanelHost->openAction(dock));
         }
     }
 
@@ -1434,18 +1503,16 @@ CWindow::CWindow(size_t cacheSizeGB) :
     }
 
     // Create application-wide keyboard shortcuts
-    fCompositeViewShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::CompositeView), this);
-    fCompositeViewShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fCompositeViewShortcut, &QShortcut::activated, [this]() {
+    fCompositeViewShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::CompositeView, this);
+    connect(fCompositeViewShortcut, &QAction::triggered, [this]() {
         if (_viewerCompositePanel) {
             _viewerCompositePanel->toggleSegmentationComposite();
         }
     });
 
     // Toggle surface normals visualization (Ctrl+N)
-    fSurfaceNormalsShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::SurfaceNormals), this);
-    fSurfaceNormalsShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fSurfaceNormalsShortcut, &QShortcut::activated, [this]() {
+    fSurfaceNormalsShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::SurfaceNormals, this);
+    connect(fSurfaceNormalsShortcut, &QAction::triggered, [this]() {
         using namespace vc3d::settings;
         QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
         bool current = settings.value(viewer::SHOW_SURFACE_NORMALS, viewer::SHOW_SURFACE_NORMALS_DEFAULT).toBool();
@@ -1457,18 +1524,16 @@ CWindow::CWindow(size_t cacheSizeGB) :
         showStatusBarMessage(next ? tr("Surface normals: ON") : tr("Surface normals: OFF"), 2000);
     });
 
-    fAxisAlignedSlicesShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::AxisAlignedSlices), this);
-    fAxisAlignedSlicesShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fAxisAlignedSlicesShortcut, &QShortcut::activated, [this]() {
+    fAxisAlignedSlicesShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::AxisAlignedSlices, this);
+    connect(fAxisAlignedSlicesShortcut, &QAction::triggered, [this]() {
         if (chkAxisAlignedSlices) {
             chkAxisAlignedSlices->toggle();
         }
     });
 
     // Raw points overlay shortcut (P key)
-    auto* rawPointsShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::RawPointsOverlay), this);
-    rawPointsShortcut->setContext(Qt::ApplicationShortcut);
-    connect(rawPointsShortcut, &QShortcut::activated, [this]() {
+    auto* rawPointsShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::RawPointsOverlay, this);
+    connect(rawPointsShortcut, &QAction::triggered, [this]() {
         if (_rawPointsOverlay) {
             bool newEnabled = !_rawPointsOverlay->isEnabled();
             _rawPointsOverlay->setEnabled(newEnabled);
@@ -1481,26 +1546,23 @@ CWindow::CWindow(size_t cacheSizeGB) :
     // Zoom shortcuts (Shift+= for zoom in, Shift+- for zoom out)
     // Use 15% steps for smooth, proportional zooming - only affects active viewer
     constexpr float ZOOM_FACTOR = 1.15f;
-    fZoomInShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ZoomIn), this);
-    fZoomInShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fZoomInShortcut, &QShortcut::activated, [this]() {
+    fZoomInShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ZoomIn, this);
+    connect(fZoomInShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustZoomByFactor(ZOOM_FACTOR);
         }
     });
 
-    fZoomOutShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ZoomOut), this);
-    fZoomOutShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fZoomOutShortcut, &QShortcut::activated, [this]() {
+    fZoomOutShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ZoomOut, this);
+    connect(fZoomOutShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustZoomByFactor(1.0f / ZOOM_FACTOR);
         }
     });
 
     // Reset view shortcut (m to fit surface in view and reset all offsets)
-    fResetViewShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ResetView), this);
-    fResetViewShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fResetViewShortcut, &QShortcut::activated, [this]() {
+    fResetViewShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ResetView, this);
+    connect(fResetViewShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->resetSurfaceOffsets();
             viewer->fitSurfaceInView();
@@ -1510,9 +1572,8 @@ CWindow::CWindow(size_t cacheSizeGB) :
 
     // Zoom-to-fit shortcut (Ctrl+0): fit the current segment in the flattened
     // segmentation viewer, adjusting pan and zoom to its full extent.
-    fZoomToFitShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ZoomToFit), this);
-    fZoomToFitShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fZoomToFitShortcut, &QShortcut::activated, [this]() {
+    fZoomToFitShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ZoomToFit, this);
+    connect(fZoomToFitShortcut, &QAction::triggered, [this]() {
         VolumeViewerBase* viewer = _viewerManager ? _viewerManager->segmentationViewer() : nullptr;
         if (viewer) {
             viewer->resetViewForCurrentContent();
@@ -1520,26 +1581,23 @@ CWindow::CWindow(size_t cacheSizeGB) :
     });
 
     // Z offset: Ctrl+. = +Z (further/deeper), Ctrl+, = -Z (closer)
-    fWorldOffsetZPosShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::WorldOffsetZPos), this);
-    fWorldOffsetZPosShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fWorldOffsetZPosShortcut, &QShortcut::activated, [this]() {
+    fWorldOffsetZPosShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::WorldOffsetZPos, this);
+    connect(fWorldOffsetZPosShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustSurfaceOffset(1.0f);
         }
     });
 
-    fWorldOffsetZNegShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::WorldOffsetZNeg), this);
-    fWorldOffsetZNegShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fWorldOffsetZNegShortcut, &QShortcut::activated, [this]() {
+    fWorldOffsetZNegShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::WorldOffsetZNeg, this);
+    connect(fWorldOffsetZNegShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustSurfaceOffset(-1.0f);
         }
     });
 
     // Segment cycling shortcuts (] for next, [ for previous)
-    fCycleNextSegmentShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::CycleNextSegment), this);
-    fCycleNextSegmentShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fCycleNextSegmentShortcut, &QShortcut::activated, [this]() {
+    fCycleNextSegmentShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::CycleNextSegment, this);
+    connect(fCycleNextSegmentShortcut, &QAction::triggered, [this]() {
         if (!_surfacePanel) {
             return;
         }
@@ -1558,9 +1616,8 @@ CWindow::CWindow(size_t cacheSizeGB) :
         }
     });
 
-    fCyclePrevSegmentShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::CyclePrevSegment), this);
-    fCyclePrevSegmentShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fCyclePrevSegmentShortcut, &QShortcut::activated, [this]() {
+    fCyclePrevSegmentShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::CyclePrevSegment, this);
+    connect(fCyclePrevSegmentShortcut, &QAction::triggered, [this]() {
         if (!_surfacePanel) {
             return;
         }
@@ -1579,18 +1636,16 @@ CWindow::CWindow(size_t cacheSizeGB) :
         }
     });
 
-    fApplyApprovedTagShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ApplyApprovedTag), this);
-    fApplyApprovedTagShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fApplyApprovedTagShortcut, &QShortcut::activated, [this]() {
+    fApplyApprovedTagShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ApplyApprovedTag, this);
+    connect(fApplyApprovedTagShortcut, &QAction::triggered, [this]() {
         if (_surfacePanel &&
             _surfacePanel->setTagChecked(SurfacePanelController::Tag::Approved, true)) {
             showStatusBarMessage(tr("Applied Approved tag"), 2000);
         }
     });
 
-    fApplyDefectiveTagShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ApplyDefectiveTag), this);
-    fApplyDefectiveTagShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fApplyDefectiveTagShortcut, &QShortcut::activated, [this]() {
+    fApplyDefectiveTagShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ApplyDefectiveTag, this);
+    connect(fApplyDefectiveTagShortcut, &QAction::triggered, [this]() {
         if (_surfacePanel &&
             _surfacePanel->setTagChecked(SurfacePanelController::Tag::Defective, true)) {
             showStatusBarMessage(tr("Applied Defective tag"), 2000);
@@ -1598,18 +1653,15 @@ CWindow::CWindow(size_t cacheSizeGB) :
     });
 
     // Focused view toggle (Shift+Ctrl+F) - hides dock widgets, keeps all viewers
-    fFocusedViewShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::FocusedView), this);
-    fFocusedViewShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fFocusedViewShortcut, &QShortcut::activated, this, &CWindow::toggleFocusedView);
+    fFocusedViewShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::FocusedView, this);
+    connect(fFocusedViewShortcut, &QAction::triggered, this, &CWindow::toggleFocusedView);
 
-    fOpenLasagnaWorkspaceShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+L")), this);
-    fOpenLasagnaWorkspaceShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fOpenLasagnaWorkspaceShortcut, &QShortcut::activated,
+    fOpenLasagnaWorkspaceShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::OpenLasagnaWorkspace, this);
+    connect(fOpenLasagnaWorkspaceShortcut, &QAction::triggered,
             this, &CWindow::switchToLasagnaWorkspace);
 
-    fRepeatLasagnaActionShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")), this);
-    fRepeatLasagnaActionShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fRepeatLasagnaActionShortcut, &QShortcut::activated,
+    fRepeatLasagnaActionShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::RepeatLasagnaAction, this);
+    connect(fRepeatLasagnaActionShortcut, &QAction::triggered,
             this, &CWindow::repeatLastLasagnaAction);
 }
 
@@ -2331,28 +2383,17 @@ void CWindow::clearSurfaceSelection()
 
 void CWindow::setVolume(std::shared_ptr<Volume> newvol)
 {
-    const bool hadVolume = static_cast<bool>(_state->currentVolume());
-    const auto previousVoxels = _state->annotationVolume();
-    // Another volume, or the same at another working level: other voxels.
-    const auto targetVoxels = newvol ? std::optional(vc::project::annotationVolume(_state->vpkg().get(), *newvol))
-                                     : std::nullopt;
-    const auto navigationTransform =
-        (hadVolume && previousVoxels && targetVoxels &&
-         vc::objects::VolumeVoxels(*previousVoxels) != vc::objects::VolumeVoxels(*targetVoxels))
-            ? volumeTransformForSwitch(*previousVoxels, *targetVoxels)
-            : std::optional<vcr::catalog::Affine>{};
-
     // Switch both independent states before revalidating the canonical overlay.
     // This prevents an incompatible base-volume transition from clearing only
     // one viewer fleet while the other still reports the previous coordinates.
     if (_volumeOverlay) _volumeOverlay->beginBaseVolumeUpdate();
     if (_viewerManager) {
-        _viewerManager->switchVolume(newvol, navigationTransform);
+        _viewerManager->switchVolume(newvol);
     } else {
         _state->setCurrentVolume(newvol);
     }
     if (_spiralWorkspace) {
-        _spiralWorkspace->synchronizeVolume(newvol, navigationTransform);
+        _spiralWorkspace->synchronizeVolume(newvol);
     }
     if (_volumeOverlay) _volumeOverlay->endBaseVolumeUpdate();
     if (_state->currentVolume() && !_state->currentVolumeId().empty()) {
@@ -2403,6 +2444,8 @@ void CWindow::refreshCurrentVolumePackageUi(const QString& preferredVolumeId)
     if (!_state || !_state->vpkg()) {
         return;
     }
+    // Volumes or datasets were attached or detached: their streams first.
+    _state->publishVolumeStreams();
 
     if (_segmentationWidget) {
         _segmentationWidget->setVolumePackagePath(_state->projectDirectory());
@@ -2426,6 +2469,9 @@ void CWindow::refreshCurrentVolumePackageUi(const QString& preferredVolumeId)
 
     if (_projectWorkspace) {
         _projectWorkspace->refresh();
+    }
+    if (_lineAnnotationController) {
+        _lineAnnotationController->syncAnnotationInputsWithProject();
     }
 }
 
@@ -2544,7 +2590,9 @@ void CWindow::openLineAnnotationWorkspace(LineAnnotationDialog* dialog, const QS
         escapeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(escapeShortcut, &QShortcut::activated, dialog, &QWidget::close);
         QWidget* tabWidget = dialog;
-        connect(dialog, &QObject::destroyed, this, [this, tabWidget]() {
+        // An approval window is opened from the fiber map and closes back to it.
+        const bool backToFiberMap = dialog->approvalMode();
+        connect(dialog, &QObject::destroyed, this, [this, tabWidget, backToFiberMap]() {
             if (_destroyingWindow) {
                 return;
             }
@@ -2556,7 +2604,10 @@ void CWindow::openLineAnnotationWorkspace(LineAnnotationDialog* dialog, const QS
                     const bool wasCurrent = _workspaceTabs->currentIndex() == i;
                     _workspaceTabs->removeTab(i);
                     if (wasCurrent) {
-                        switchToMainWorkspace();
+                        const int fiberMap = backToFiberMap && _fiberMapWorkspace
+                            ? _workspaceTabs->indexOf(_fiberMapWorkspace) : -1;
+                        if (fiberMap >= 0) _workspaceTabs->setCurrentIndex(fiberMap);
+                        else switchToMainWorkspace();
                     }
                     break;
                 }
@@ -2867,11 +2918,7 @@ void CWindow::CreateWidgets(void)
                     normal = cv::Vec3f(0, 0, 1);
                 }
                 if (auto vol = _state->currentVolume()) {
-                    auto [w, h, d] = vol->shapeXyz();
-                    cv::Vec3f clamped = focusPoint->world;
-                    clamped[0] = std::clamp(clamped[0], 0.0f, static_cast<float>(w - 1));
-                    clamped[1] = std::clamp(clamped[1], 0.0f, static_cast<float>(h - 1));
-                    clamped[2] = std::clamp(clamped[2], 0.0f, static_cast<float>(d - 1));
+                    const cv::Vec3f clamped = _state->clampedToVolume(*vol, focusPoint->world);
                     POI* poi = new POI;
                     poi->p = clamped;
                     poi->n = normal;
@@ -2957,8 +3004,27 @@ void CWindow::CreateWidgets(void)
     _segmentationOverlay = std::make_unique<SegmentationOverlayController>(_state, this);
     _segmentationOverlay->setViewerManager(_viewerManager.get());
     _surfaceRotationOverlay = std::make_unique<SurfaceRotationOverlayController>(_state, this);
-    _surfaceRotationOverlay->setSaver([this](QuadSurface* surface) {
-        return _segmentationModule && _segmentationModule->saveSurface(surface);
+    _surfaceRotationOverlay->setSaver([this](QuadSurface* surface, const std::optional<std::string>& geometryRevision) {
+        return _segmentationModule && _segmentationModule->saveSurface(surface, true, {}, geometryRevision);
+    });
+    // Apply saves only over the geometry revision Rotate transformed: the one the segment's
+    // edits continue from when Rotate opens, and still the stored one.
+    _surfaceRotationOverlay->setSourceRevisionReader([this](QuadSurface* surface) -> std::optional<std::string> {
+        const auto pin = _segmentationModule ? _segmentationModule->storePin(surface) : std::nullopt;
+        return pin ? pin->geometryRevision : std::nullopt;
+    });
+    _surfaceRotationOverlay->setRevisionReader([this](const std::string& id) -> std::optional<std::string> {
+        const auto* row = _surfaceCatalog ? _surfaceCatalog->row(id) : nullptr;
+        if (!row) return std::nullopt;
+        try {
+            const auto head = _surfaceCatalog->session()->currentObject(row->source, id);
+            return head ? head->geometryRevision : std::nullopt;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    });
+    _surfaceRotationOverlay->setReopener([this](const std::string& id) {
+        return _surfacePanel && _surfacePanel->activateSurfaceById(id);
     });
     _surfaceRotationOverlay->setViewerManager(_viewerManager.get());
 
@@ -3311,6 +3377,28 @@ void CWindow::CreateWidgets(void)
                         widget->setKnownTags(tags);
                         widget->setNextPageAvailable(morePages);
                     });
+                    // The fiber map lists the same fibers before it has a
+                    // layout: the store knows them, Update only places them.
+                    if (_fiberMapWorkspace) {
+                        std::vector<FiberMapWorkspace::StoreFiberRow> listed;
+                        listed.reserve(rows.size());
+                        for (const auto& row : rows) {
+                            FiberMapWorkspace::StoreFiberRow listedRow;
+                            listedRow.id = _lineAnnotationController->fiberIdForUuid(row.record.uuid);
+                            listedRow.label = _lineAnnotationController->fiberDisplayName(listedRow.id);
+                            if (const auto& fiber = row.record.fiber) {
+                                // The store's family is a word ("horizontal");
+                                // the map's column is its initial.
+                                listedRow.hvTag = fiber->family.empty()
+                                    ? '?'
+                                    : char(std::toupper(static_cast<unsigned char>(fiber->family.front())));
+                                listedRow.lengthVx = row.record.volumeLength.value_or(fiber->length);
+                            }
+                            listedRow.links = row.links;
+                            listed.push_back(std::move(listedRow));
+                        }
+                        _fiberMapWorkspace->setStoreFibers(std::move(listed));
+                    }
                 });
         connect(collection, &FiberCollectionController::fiberRevealed, this,
                 [withFiberWidget, catalogEntry](const FiberCollectionController::CatalogRow& row) {
@@ -3962,6 +4050,9 @@ void CWindow::saveWindowState()
     if (_segmentWorkspaceWindow) {
         settings.setValue(vc3d::settings::window::STATE, _segmentWorkspaceWindow->saveState());
     }
+    if (_fiberMapWorkspace) {
+        settings.setValue(vc3d::settings::window::FIBER_MAP_STATE, _fiberMapWorkspace->saveState());
+    }
     if (_workspaceTabs) {
         settings.setValue(WORKSPACE_TAB_SETTING, _workspaceTabs->currentIndex());
         if (auto* workspace = _workspaceTabs->currentWidget())
@@ -4141,17 +4232,8 @@ void CWindow::onSegmentationGrowthStatusChanged(bool running)
     }
 
     if (running) {
-        if (!_segmentationGrowthWarning) {
-            _segmentationGrowthWarning = new QLabel(statusBar());
-            _segmentationGrowthWarning->setObjectName(QStringLiteral("segmentationGrowthWarning"));
-            _segmentationGrowthWarning->setStyleSheet(QStringLiteral("color: #c62828; font-weight: 600;"));
-            _segmentationGrowthWarning->setContentsMargins(8, 0, 8, 0);
-            _segmentationGrowthWarning->setAlignment(Qt::AlignCenter);
-            _segmentationGrowthWarning->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-            _segmentationGrowthWarning->setMinimumWidth(260);
-            _segmentationGrowthWarning->hide();
-            statusBar()->addPermanentWidget(_segmentationGrowthWarning, 1);
-        }
+        // Created with the status bar (before the data activity icons, which
+        // stay right-most); only shown here.
         _segmentationGrowthStatusText = tr("Surface growth in progress - surface selection locked");
         _segmentationGrowthWarning->setText(_segmentationGrowthStatusText);
         _segmentationGrowthWarning->setVisible(true);
@@ -4186,11 +4268,8 @@ void CWindow::updateFiberLengthUnits()
     if (_destroyingWindow) {
         return;
     }
-    // Fiber lengths are in the open volume's voxels.
-    std::optional<double> voxelSizeUm;
-    if (const auto volume = _state ? _state->currentVolume() : nullptr; volume && volume->voxelSize() > 0) {
-        voxelSizeUm = volume->voxelSize();
-    }
+    // Fiber lengths are in reference voxels.
+    const std::optional<double> voxelSizeUm = _state ? _state->referenceVoxelSizeUm() : std::nullopt;
     if (_fiberWidget) {
         _fiberWidget->setAnnotationVoxelSizeUm(voxelSizeUm);
     }
@@ -4214,10 +4293,8 @@ void CWindow::updateLineAnnotationLengthLabel()
         _lineAnnotationLengthLabel->hide();
         return;
     }
-    // Fiber lengths are in the open volume's voxels, as in the Fibers dock.
-    const auto volume = _state->currentVolume();
-    const std::optional<double> voxelSizeUm =
-        volume && volume->voxelSize() > 0 ? std::optional(volume->voxelSize()) : std::nullopt;
+    // Fiber lengths are in reference voxels, as in the Fibers dock.
+    const std::optional<double> voxelSizeUm = _state->referenceVoxelSizeUm();
     _lineAnnotationLengthLabel->setText(
         tr("Fiber length %1").arg(vc3d::fiber_length::formatLength(summary->annotatedLengthVx, voxelSizeUm)));
     _lineAnnotationLengthLabel->show();
@@ -4483,20 +4560,6 @@ void CWindow::rememberCurrentVolumeForPackage(const QString& volumeId) const
     settings.setValue(key, volumeId);
 }
 
-std::optional<vcr::catalog::Affine> CWindow::volumeTransformForSwitch(const vc::objects::VolumeVoxels& from,
-                                                                      const vc::objects::VolumeVoxels& to) const
-{
-    // The store's resolution (catalog registrations, its own and its route
-    // choices); without a store, the cached catalog's registrations.
-    vc::objects::VolumeTransforms transforms;
-    if (const auto attachment = _state->storeFor("volume_transform")) {
-        transforms = _state->objectStoreSession()->volumeTransforms(*attachment);
-    } else if (const auto catalog = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)))) {
-        transforms.graph.addCatalog(*catalog);
-    }
-    return transforms.toVolume(nlohmann::json{{"coordinates", vc::objects::volumeCoordinates(from)}}, to.volume, to.scale);
-}
-
 void CWindow::setVolumeLevel(int level)
 {
     const auto volume = _state->currentVolume();
@@ -4523,23 +4586,9 @@ void CWindow::setVolumeLevel(int level)
         }
         if (_segmentationModule->hasActiveSession()) _segmentationModule->endEditingSession();
     }
-    const auto navigation = _viewerManager ? _viewerManager->captureNavigation() : nullptr;
-    const auto oldVoxels = _state->annotationVolume().value_or(
-        vc::project::annotationVolume(_state->vpkg().get(), *volume));
-    std::optional<SurfaceCatalog::Opened> reopened;
-    std::optional<vcr::catalog::Affine> transform;
+    // The world is the project's reference frame: another working level only
+    // changes which arrays are sampled, so no geometry or view is remapped.
     try {
-        // Prepare geometry before persisting the new level: a failed surface
-        // read must leave both the project and the current view untouched.
-        auto nextVoxels = vc::objects::VolumeVoxels(oldVoxels);
-        nextVoxels.scale *= std::ldexp(1.0, volume->baseScaleLevel() - level);
-        transform = volumeTransformForSwitch(oldVoxels, nextVoxels);
-        if (_surfacePanel && _surfacePanel->opened() && _state->surface("segmentation")) {
-            const auto& opened = *_surfacePanel->opened();
-            reopened = SurfaceCatalog::open(_state->objectStoreSession(), opened.pin.attachment,
-                                            nextVoxels, opened.surface->id,
-                                            opened.current ? std::nullopt : std::optional(opened.pin.reference()));
-        }
         _state->vpkg()->setVolumeLevel(volume->id(), level);
     } catch (const std::exception& error) {
         QMessageBox::warning(this, tr("Working Level"),
@@ -4548,23 +4597,7 @@ void CWindow::setVolumeLevel(int level)
         syncVolumeLevelControl();
         return;
     }
-    // Drop the old-frame draft before changing the frame it is declared in.
-    if (reopened) _state->setSurface("segmentation", nullptr);
     setVolume(_state->vpkg()->volume(volume->id()));
-    if (reopened) {
-        const auto surface = reopened->surface;
-        _surfacePanel->replaceOpenedSurface(std::move(*reopened));
-        _state->setActiveSurface(surface->id, surface);
-        _state->setSurface("segmentation", surface, false, true);
-        if (_segmentationModule) {
-            try { _segmentationModule->onActiveSegmentChanged(surface.get()); }
-            catch (const std::exception& error) {
-                statusBar()->showMessage(tr("Correction editor kept: %1").arg(QString::fromUtf8(error.what())), 8000);
-            }
-        }
-        _axisAlignedSliceController->applyOrientation(surface.get());
-    }
-    if (navigation && transform) _viewerManager->restoreNavigation(navigation, *transform);
     refreshVolumeSelectionUi(QString::fromStdString(volume->id()));
 }
 
@@ -4586,7 +4619,17 @@ QWidget* CWindow::createAnnotationVolumeSelector(QWidget* parent)
         combo->setMinimumWidth(130);
         combo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         _annotationVolumeSelects.push_back(QPointer<QComboBox>(combo));
-        connectVolumeSelector(combo);
+        // The annotation views' own volume, not the main one.
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, combo](int index) {
+            const auto vpkg = _state->vpkg();
+            if (!vpkg || index < 0 || !_viewerManager) return;
+            try {
+                _viewerManager->setAnnotationDisplayVolume(vpkg->volume(combo->currentData().toString().toStdString()));
+            } catch (const std::out_of_range&) {
+                QMessageBox::warning(this, "Error", "Could not load volume.");
+            }
+            syncVolumeSelectionControls();
+        });
     }
     refreshVolumeSelectionUi();
     return volumeSelector;
@@ -4599,11 +4642,18 @@ void CWindow::syncVolumeSelectionControls(const QString& activeVolumeId)
         targetId = QString::fromStdString(_state->currentVolumeId());
     }
 
+    // The annotation views keep a volume of their own.
+    const auto annotationVolume = _viewerManager ? _viewerManager->annotationDisplayVolume() : nullptr;
+    const QString annotationId = annotationVolume ? QString::fromStdString(annotationVolume->id()) : targetId;
     for (QComboBox* selector : volumeSelectionControls()) {
         if (!selector) {
             continue;
         }
-        const int index = targetId.isEmpty() ? -1 : selector->findData(targetId);
+        const bool annotationSelector =
+            std::any_of(_annotationVolumeSelects.begin(), _annotationVolumeSelects.end(),
+                        [selector](const QPointer<QComboBox>& known) { return known.data() == selector; });
+        const QString& wanted = annotationSelector ? annotationId : targetId;
+        const int index = wanted.isEmpty() ? -1 : selector->findData(wanted);
         if (index >= 0 && selector->currentIndex() != index) {
             const QSignalBlocker blocker(selector);
             selector->setCurrentIndex(index);
@@ -4618,8 +4668,11 @@ void CWindow::refreshVolumeSelectionUi(const QString& preferredVolumeId)
     if (selectors.empty() || !_state || !_state->vpkg()) {
         return;
     }
+    // Volumes may have been added or removed: place them before listing them.
+    _state->refreshReferenceFrame();
 
     QVector<QPair<QString, QString>> volumeEntries;
+    QHash<QString, QString> placementIssues;  // by volume id
     QVector<QPair<QString, QString>> openDataVolumeIdMap;
     std::set<QString> preferredOpenDataSourceIds;
     std::vector<QString> orderedIds;
@@ -4668,7 +4721,9 @@ void CWindow::refreshVolumeSelectionUi(const QString& preferredVolumeId)
                 volumeSuffixes.value(idStr));
 
             orderedIds.push_back(idStr);
+            // A volume no registration places in the reference frame is marked.
             volumeEntries.append({idStr, label});
+            placementIssues.insert(idStr, _state->volumePlacement(*vol).issue);
             // A catalog volume id maps to a loaded volume showing it, its
             // own zarr at level 0 first.
             if (const auto view = _state->vpkg()->catalogView(id)) {
@@ -4733,10 +4788,8 @@ void CWindow::refreshVolumeSelectionUi(const QString& preferredVolumeId)
         const QSignalBlocker blocker{selector};
         selector->clear();
         for (const auto& [id, label] : volumeEntries) {
-            selector->addItem(label, QVariant(id));
-            const int row = selector->count() - 1;
-            const auto sourcePath = vc3d::volumeDisplayPath(*_state->vpkg(), id.toStdString());
-            selector->setItemData(row, sourcePath, Qt::ToolTipRole);
+            vc3d::addVolumeComboItem(selector, label, id, vc3d::volumeDisplayPath(*_state->vpkg(), id.toStdString()),
+                                     placementIssues.value(id));
         }
         if (activeCandidate.isEmpty()) {
             if (selector->count() > 0) {
@@ -4938,11 +4991,7 @@ void CWindow::onSurfaceActivated(const QString& surfaceId, const std::shared_ptr
                     && worldCenter[0] >= 0.0f;
                 if (centerValid) {
                     if (auto vol = _state->currentVolume()) {
-                        auto [w, h, d] = vol->shapeXyz();
-                        cv::Vec3f clamped = worldCenter;
-                        clamped[0] = std::clamp(clamped[0], 0.0f, static_cast<float>(w - 1));
-                        clamped[1] = std::clamp(clamped[1], 0.0f, static_cast<float>(h - 1));
-                        clamped[2] = std::clamp(clamped[2], 0.0f, static_cast<float>(d - 1));
+                        const cv::Vec3f clamped = _state->clampedToVolume(*vol, worldCenter);
                         POI* poi = new POI;
                         poi->p = clamped;
                         poi->n = cv::Vec3f(0, 0, 0);
@@ -5129,9 +5178,11 @@ void CWindow::onManualLocationChanged()
     }
 
     // Clamp values to physical volume bounds
-    auto [w, h, d] = _state->currentVolume()->shapeXyz();
-    int cx0 = 0, cy0 = 0, cz0 = 0;
-    int cx1 = w - 1, cy1 = h - 1, cz1 = d - 1;
+    const auto volumeBox = _state->volumeBounds(*_state->currentVolume());
+    const int cx0 = int(std::ceil(volumeBox.low[0])), cy0 = int(std::ceil(volumeBox.low[1])),
+              cz0 = int(std::ceil(volumeBox.low[2]));
+    const int cx1 = int(std::floor(volumeBox.high[0])), cy1 = int(std::floor(volumeBox.high[1])),
+              cz1 = int(std::floor(volumeBox.high[2]));
 
     x = std::max(cx0, std::min(x, cx1));
     y = std::max(cy0, std::min(y, cy1));
@@ -5162,11 +5213,7 @@ void CWindow::refreshFocusBoundsUi()
 
     std::optional<Rect3D> bounds = _state ? _state->focusBounds() : std::nullopt;
     if (!bounds && _state && _state->currentVolume()) {
-        const auto [width, height, depth] = _state->currentVolume()->shapeXyz();
-        bounds = Rect3D{{0.0f, 0.0f, 0.0f},
-                        {static_cast<float>(std::max(0, width - 1)),
-                         static_cast<float>(std::max(0, height - 1)),
-                         static_cast<float>(std::max(0, depth - 1))}};
+        bounds = _state->volumeBounds(*_state->currentVolume());
     }
 
     const QSignalBlocker checkBlocker(ui.chkFocusBBox);
@@ -5223,14 +5270,10 @@ void CWindow::onFocusBoundsEdited()
         return;
     }
 
-    const auto [width, height, depth] = _state->currentVolume()->shapeXyz();
-    const cv::Vec3f volumeHigh{
-        static_cast<float>(std::max(0, width - 1)),
-        static_cast<float>(std::max(0, height - 1)),
-        static_cast<float>(std::max(0, depth - 1))};
+    const auto volumeBox = _state->volumeBounds(*_state->currentVolume());
     for (int axis = 0; axis < 3; ++axis) {
-        (*low)[axis] = std::clamp((*low)[axis], 0.0f, volumeHigh[axis]);
-        (*high)[axis] = std::clamp((*high)[axis], 0.0f, volumeHigh[axis]);
+        (*low)[axis] = std::clamp((*low)[axis], volumeBox.low[axis], volumeBox.high[axis]);
+        (*high)[axis] = std::clamp((*high)[axis], volumeBox.low[axis], volumeBox.high[axis]);
     }
     _state->setFocusBounds(Rect3D{*low, *high});
     refreshFocusBoundsUi();
@@ -5405,9 +5448,14 @@ void CWindow::onSegmentationEditingModeChanged(bool enabled)
 
     if (enabled) {
         auto activeSurfaceShared = std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation"));
+        // While Rotate is open the viewer can show its unsaved preview: edits and their autosave
+        // would publish the preview's geometry outside Apply.
+        const bool rotating = _surfaceRotationOverlay && _surfaceRotationOverlay->isOpen();
 
-        if (!_segmentationModule->beginEditingSession(activeSurfaceShared)) {
-            showStatusBarMessage(tr("Unable to start segmentation editing"), 3000);
+        if (rotating || !_segmentationModule->beginEditingSession(activeSurfaceShared)) {
+            showStatusBarMessage(rotating ? tr("Apply Rotate or select the segment again before editing it")
+                                          : tr("Unable to start segmentation editing"),
+                                 3000);
             if (_segmentationWidget && _segmentationWidget->isEditingEnabled()) {
                 QSignalBlocker blocker(_segmentationWidget);
                 _segmentationWidget->setEditingEnabled(false);
@@ -5673,6 +5721,22 @@ std::vector<vc::objects::AttachmentIdentity> openStores(const CState& state)
     for (const auto& attached : state.attachedStores()) stores.push_back(attached);
     return stores;
 }
+}
+
+void CWindow::updateDataActivityIndicators()
+{
+    if (_destroyingWindow) {
+        return;
+    }
+    const auto& meters = vc3d::dataActivity();
+    const vcr::ActivityMeter* streams[] = {meters.raw.get(), meters.fiber.get(), meters.lasagna.get()};
+    const auto now = vc3d::DataActivityTracker::Clock::now();
+    for (std::size_t i = 0; i < _dataActivityIndicators.size(); ++i) {
+        if (_dataActivityIndicators[i]) {
+            _dataActivityIndicators[i]->setState(_dataActivityTrackers[i].sample(
+                vc3d::DataActivityTracker::read(*streams[i]), now));
+        }
+    }
 }
 
 void CWindow::updateHostedStatus()

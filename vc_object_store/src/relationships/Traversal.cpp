@@ -3,6 +3,7 @@
 #include "geometry/GeometryToken.hpp"
 #include "internal/RecordResolver.hpp"
 #include "internal/ObjectScan.hpp"
+#include "internal/JsonFields.hpp"
 #include "geometry/GeometryDelta.hpp"
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
 #include "vc_object_store/objects/EdgeKinds.hpp"
@@ -298,7 +299,7 @@ GraphReadView ObjectStore::geometryReadViewImpl(const Txn& txn,const ObjectSelec
         scanVisibleObjectRows(db,physical,trustedCurrent?ObjectFields(std::set<std::string>{"meta","storage_kind","storage_ref","data_checksum"}):std::nullopt,
             [&](ObjectRecord&& row,std::optional<SelectedGeometryHead> head){
             if(selection.volume){
-                const auto metadata=nlohmann::json::parse(row.meta);
+                const auto metadata=detail::parseObjectCoordinates(row.meta);
                 if(!geometryScaleToVolume(metadata,*selection.volume)){
                     if(!transforms)transforms=volumeTransforms(txn);
                     if(!transforms->toVolume(metadata,*selection.volume,selection.targetScale))return true;

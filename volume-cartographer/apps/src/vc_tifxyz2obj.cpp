@@ -1,4 +1,5 @@
 // vc_tifxyz2obj.cpp
+#include <opencv2/imgproc.hpp>
 #include <opencv2/core.hpp>  // operator<<(ostream, cv::Size) for the debug prints below
 
 #include "vc/core/util/Geometry.hpp"
@@ -10,12 +11,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <cmath>
 #include <algorithm>
+#include <string>
 #include <vc_object_store/Uuid.hpp>
 #include <limits>
 
@@ -48,9 +52,33 @@ static inline cv::Vec3f fd_fallback_normal(const cv::Mat_<cv::Vec3f>& P, int y, 
 }
 // ---------------------------------------------------------------------------
 
+// The OBJ text is built in a string with to_chars: the same text as an ofstream
+// with std::fixed and setprecision(6) ("%.6f"), without the per-value stream cost.
+static void append_float(std::string& out, float value)
+{
+    char text[64];
+    out.append(text, std::to_chars(text, text + sizeof text, double(value), std::chars_format::fixed, 6).ptr);
+}
+
+static void append_index(std::string& out, int value)
+{
+    char text[16];
+    out.append(text, std::to_chars(text, text + sizeof text, value).ptr);
+}
+
+static void append_line(std::string& out, const char* tag, std::initializer_list<float> values)
+{
+    out += tag;
+    for (const float value : values) {
+        out += ' ';
+        append_float(out, value);
+    }
+    out += '\n';
+}
+
 // Writes the OBJ lines of one mesh vertex: v, vt (grid position scaled, or
 // normalized) and vn.
-static void write_vertex(std::ofstream& out,
+static void write_vertex(std::string& out,
                          const cv::Mat_<cv::Vec3f>& points,
                          const cv::Mat_<cv::Vec3f>& normals,
                          cv::Vec2i loc,
@@ -59,12 +87,12 @@ static void write_vertex(std::ofstream& out,
                          float uv_fac_y)
 {
     const cv::Vec3f p = points(loc);
-    out << "v " << p[0] << " " << p[1] << " " << p[2] << '\n';
+    append_line(out, "v", {p[0], p[1], p[2]});
 
     // UVs: scaled by SCALE = 20
     const float u = normalize_uv ? float(loc[1]) / float(points.cols - 1) : float(loc[1]) * uv_fac_x;
     const float v = normalize_uv ? float(loc[0]) / float(points.rows - 1) : float(loc[0]) * uv_fac_y;
-    out << "vt " << u << " " << v << '\n';
+    append_line(out, "vt", {u, v});
 
     // Prefer precomputed per-vertex normal; validate; then fallback.
     cv::Vec3f n = normals(loc);
@@ -74,35 +102,54 @@ static void write_vertex(std::ofstream& out,
     if (!ok || (n[0] == 0.f && n[1] == 0.f && n[2] == 0.f)) {
         n = fd_fallback_normal(points, loc[0], loc[1]);
     }
-    out << "vn " << n[0] << " " << n[1] << " " << n[2] << '\n';
+    append_line(out, "vn", {n[0], n[1], n[2]});
+}
+
+// Two full-resolution quads share OBJ geometry if they meet even at a single
+// vertex. Label complete quads with 8-connectivity, then read the component
+// touching each sampled vertex. A vertex with no incident full quad has no
+// full-resolution OBJ representation.
+static cv::Mat_<int> sampled_components(const cv::Mat_<cv::Vec3f>& full, int stride)
+{
+    cv::Mat_<int> sampled((full.rows + stride - 1) / stride,
+                          (full.cols + stride - 1) / stride, 0);
+    if (full.rows < 2 || full.cols < 2) return sampled;
+    cv::Mat1b quads(full.rows - 1, full.cols - 1);
+    for (int row = 0; row < quads.rows; ++row)
+        for (int col = 0; col < quads.cols; ++col)
+            quads(row, col) = loc_valid(full, cv::Vec2d(row, col));
+    cv::Mat1i components;
+    cv::connectedComponents(quads, components, 8, CV_32S);
+    for (int row = 0; row < sampled.rows; ++row) {
+        for (int col = 0; col < sampled.cols; ++col) {
+            int r = row * stride, c = col * stride;
+            for (int y = std::max(0, r - 1); y <= std::min(r, quads.rows - 1); ++y)
+                for (int x = std::max(0, c - 1); x <= std::min(c, quads.cols - 1); ++x)
+                    sampled(row, col) = std::max(sampled(row, col), components(y, x));
+        }
+    }
+    return sampled;
+}
+
+static bool supported_face(const cv::Mat1i& components, const vc::meshing::GridMesh& mesh, const cv::Vec3i& face)
+{
+    if (components.empty()) return true;
+    int a = components(mesh.cells[face[0]]);
+    return a > 0 && a == components(mesh.cells[face[1]]) && a == components(mesh.cells[face[2]]);
 }
 
 static cv::Mat_<cv::Vec3f> build_vertex_normals_from_faces(
-        const cv::Mat_<cv::Vec3f>& P)
+        const cv::Mat_<cv::Vec3f>& P, const vc::meshing::GridMesh& mesh, const cv::Mat1i& components)
 {
     cv::Mat_<cv::Vec3f> nsum(P.size(), cv::Vec3f(0,0,0));
-    cv::Mat_<int>       ncnt(P.size(), 0);
-
-    for (int j = 0; j < P.rows - 1; ++j) {
-        for (int i = 0; i < P.cols - 1; ++i) {
-            if (!loc_valid(P, cv::Vec2d(j, i))) continue;
-
-            const cv::Vec3f p00 = P(j,   i  );
-            const cv::Vec3f p01 = P(j,   i+1);
-            const cv::Vec3f p10 = P(j+1, i  );
-            const cv::Vec3f p11 = P(j+1, i+1);
-
-            // Face winding matches your 'f' lines:
-            // f c10 c00 c01   and   f c10 c01 c11
-            const cv::Vec3f n1 = (p00 - p10).cross(p01 - p10); // (c10,c00,c01)
-            const cv::Vec3f n2 = (p01 - p10).cross(p11 - p10); // (c10,c01,c11)
-
-            auto add = [&](int y, int x, const cv::Vec3f& n) {
-                nsum(y,x) += n;
-                ncnt(y,x) += 1;
-            };
-            add(j+1,i, n1); add(j,i, n1); add(j,i+1, n1);
-            add(j+1,i, n2); add(j,i+1, n2); add(j+1,i+1, n2);
+    for (const auto& f : mesh.faces) {
+        if (!supported_face(components, mesh, f)) continue;
+        const auto& a = mesh.cells[f[0]];
+        const auto& b = mesh.cells[f[1]];
+        const auto& c = mesh.cells[f[2]];
+        const cv::Vec3f n = (P(b)-P(a)).cross(P(c)-P(a));
+        for (const auto& cell : {a, b, c}) {
+            nsum(cell) += n;
         }
     }
 
@@ -111,7 +158,7 @@ static cv::Mat_<cv::Vec3f> build_vertex_normals_from_faces(
         for (int x = 0; x < P.cols; ++x) {
             cv::Vec3f n = nsum(y,x);
             float L2 = n.dot(n);
-            if (ncnt(y,x) > 0 && std::isfinite(L2) && L2 > 1e-20f)
+            if (std::isfinite(L2) && L2 > 1e-20f)
                 nsum(y,x) = n / std::sqrt(L2);
             else
                 nsum(y,x) = cv::Vec3f(0,0,1); // safe default (rarely used now)
@@ -120,7 +167,7 @@ static cv::Mat_<cv::Vec3f> build_vertex_normals_from_faces(
     return nsum;
 }
 
-static void surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_fn, bool normalize_uv, bool align_grid, float keep_percent, bool clean_surface, float clean_sigma_k, bool inpaint_holes)
+static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_fn, bool normalize_uv, bool align_grid, float keep_percent, bool clean_surface, float clean_sigma_k, bool inpaint_holes)
 {
     cv::Mat_<cv::Vec3f> points = surf->rawPoints();
     
@@ -159,15 +206,20 @@ static void surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         }
     }
     
+    cv::Mat1i components;
     // Apply decimation if requested: one pass, stride derived from the
     // requested keep fraction (decimationStride: round(1/sqrt(p))). Skip
     // when keep_percent >= 100 (no decimation).
+    int stride = 1;
     if (keep_percent > 0.0f && keep_percent < 100.0f) {
         std::cout << "Original grid: " << points.rows << " x " << points.cols
                   << " (" << (points.rows * points.cols) << " points)" << std::endl;
         const float ratio = keep_percent / 100.0f;
         const int rows = points.rows, cols = points.cols;
-        const int stride = vc::meshing::decimationStride(ratio);
+        stride = vc::meshing::decimationStride(ratio);
+        // Explicit inpainting permits inferred geometry. The ordinary export
+        // may only join vertices belonging to the same full-resolution mesh.
+        if (!inpaint_holes) components = sampled_components(points, stride);
         points = vc::meshing::decimateGrid(points, stride);
         float actual_ratio = float(points.rows * points.cols) / float(rows * cols);
         std::cout << "Decimation with ratio " << ratio << " (stride=" << stride << "): "
@@ -187,14 +239,37 @@ static void surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         }
     }
 
+    const auto mesh = vc::meshing::meshGrid(points);
+    std::size_t removed = 0;
+    if (!components.empty()) {
+        for (const auto& face : mesh.faces)
+            removed += !supported_face(components, mesh, face);
+    }
+    if (removed == mesh.faces.size() && removed != 0) {
+        std::cerr << "error: every coarse face crossed a gap in the source mesh; increase --keep\n";
+        return false;
+    }
+    std::vector<int> face_ids;
+    if (removed != 0) {
+        std::cerr << "warning: skipped " << removed << " coarse face(s) without full-resolution support\n";
+        face_ids.assign(mesh.cells.size(), -1);
+        for (const auto& face : mesh.faces) {
+            if (!supported_face(components, mesh, face)) continue;
+            for (int corner = 0; corner < 3; ++corner)
+                face_ids[face[corner]] = 0;
+        }
+        int next_id = 0;
+        for (auto& id : face_ids)
+            if (id == 0) id = next_id++;
+    }
+
     std::ofstream out(out_fn);
     if (!out) {
         std::cerr << "Failed to open for write: " << out_fn << "\n";
-        return;
+        return false;
     }
-    out << std::fixed << std::setprecision(6);
 
-    cv::Mat_<cv::Vec3f> normals = build_vertex_normals_from_faces(points);
+    cv::Mat_<cv::Vec3f> normals = build_vertex_normals_from_faces(points, mesh, components);
 
     std::cout << "Point dims: " << points.size()
               << " cols: " << points.cols
@@ -206,35 +281,53 @@ static void surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
 
     // Derive UV scale from meta: surf->scale() is typically micrometers-per-pixel (or similar).
     // You asked to use the reciprocal (1/scale) as the multiplier.
+    // A decimated cell (r, c) sits at (r, c) * stride in the source grid: the
+    // stride keeps a decimated export's UVs in the units of a full one.
     cv::Vec2f s = surf->scale();           // [sx, sy]
-    float uv_fac_x = (std::isfinite(s[0]) && s[0] > 0.f) ? 1.0f / s[0] : 1.0f;
-    float uv_fac_y = (std::isfinite(s[1]) && s[1] > 0.f) ? 1.0f / s[1] : 1.0f;
+    float uv_fac_x = float(stride) * ((std::isfinite(s[0]) && s[0] > 0.f) ? 1.0f / s[0] : 1.0f);
+    float uv_fac_y = float(stride) * ((std::isfinite(s[1]) && s[1] > 0.f) ? 1.0f / s[1] : 1.0f);
     if (normalize_uv) {
         std::cout << "UVs: normalized to [0,1]\n";
     } else {
-        std::cout << "UVs: scaled by 1/scale from meta.json  (u*= " << uv_fac_x
+        std::cout << "UVs: scaled by stride/scale from meta.json  (u*= " << uv_fac_x
                   << ", v*= " << uv_fac_y << " )\n";
         std::cout << "      (meta scale = [" << s[0] << ", " << s[1] << "])\n";
     }
 
-    // Each quad's new vertices precede its two faces.
-    const auto mesh = vc::meshing::meshGrid(points);
+    // Each quad's new vertices precede its retained faces.
+    std::string text;
+    const auto write_face = [&](const cv::Vec3i& face) {
+        if (!supported_face(components, mesh, face)) return;
+        // same index for v/vt/vn (1-based)
+        text += 'f';
+        for (int corner = 0; corner < 3; ++corner) {
+            const int id = (face_ids.empty() ? face[corner] : face_ids[face[corner]]) + 1;
+            text += ' ';
+            for (int part = 0; part < 3; ++part) {
+                if (part) text += '/';
+                append_index(text, id);
+            }
+        }
+        text += '\n';
+    };
     std::size_t written = 0;
     for (std::size_t f = 0; f + 1 < mesh.faces.size(); f += 2) {
         const cv::Vec3i& a = mesh.faces[f];
         const cv::Vec3i& b = mesh.faces[f + 1];
         const std::size_t last = std::max({a[0], a[1], a[2], b[2]});
-        for (; written <= last; ++written)
-            write_vertex(out, points, normals, mesh.cells[written], normalize_uv, uv_fac_x, uv_fac_y);
-        // faces unchanged: use same index for v/vt/vn (1-based)
-        out << "f " << a[0] + 1 << "/" << a[0] + 1 << "/" << a[0] + 1 << " "
-                   << a[1] + 1 << "/" << a[1] + 1 << "/" << a[1] + 1 << " "
-                   << a[2] + 1 << "/" << a[2] + 1 << "/" << a[2] + 1 << '\n';
-
-        out << "f " << b[0] + 1 << "/" << b[0] + 1 << "/" << b[0] + 1 << " "
-                   << b[1] + 1 << "/" << b[1] + 1 << "/" << b[1] + 1 << " "
-                   << b[2] + 1 << "/" << b[2] + 1 << "/" << b[2] + 1 << '\n';
+        for (; written <= last; ++written) {
+            if (!face_ids.empty() && face_ids[written] < 0) continue;
+            write_vertex(text, points, normals, mesh.cells[written], normalize_uv, uv_fac_x, uv_fac_y);
+        }
+        write_face(a);
+        write_face(b);
+        if (text.size() >= (std::size_t(1) << 20)) {
+            out.write(text.data(), std::streamsize(text.size()));
+            text.clear();
+        }
     }
+    out.write(text.data(), std::streamsize(text.size()));
+    return true;
 }
 
 int main(int argc, char *argv[])
@@ -359,7 +452,13 @@ int main(int argc, char *argv[])
         }
     }
 
-    surf_write_obj(surf.get(), obj_path, normalize_uv, align_grid, keep_percent, clean_surface, clean_sigma_k, inpaint_holes);
+    if (!surf_write_obj(surf.get(), obj_path, normalize_uv, align_grid, keep_percent, clean_surface, clean_sigma_k, inpaint_holes)) {
+        if (store_options) {
+            std::error_code ignored;
+            std::filesystem::remove_all(scratch, ignored);
+        }
+        return EXIT_FAILURE;
+    }
     if (store_options) {
         int status = EXIT_SUCCESS;
         try {

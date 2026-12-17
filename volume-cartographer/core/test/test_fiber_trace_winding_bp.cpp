@@ -9,6 +9,7 @@
 #include "vc/fiber_tracer/LasagnaNormalAlignment.hpp"
 #include "vc/fiber_tracer/FiberNormalOrientation.hpp"
 #include "vc/fiber_tracer/FiberAxialAlignment.hpp"
+#include "vc/fiber_tracer/FiberStripNormals.hpp"
 #include "vc/fiber_tracer/PolylineGeometry.hpp"
 #include "vc/core/util/OrderedBatchQueue.hpp"
 #include <future>
@@ -245,7 +246,7 @@ TEST_CASE("Extraction progress observes stages without changing constraints")
             CHECK(p.completed<=p.total);
             last[std::string(p.phase)]=p;
         });
-    for(const auto* phase:{"prepare","spatial_index","search","candidate_order","score_batches","finalize"}) {
+    for(const auto* phase:{"prepare","spatial_index","stream","score_batches","finalize"}) {
         REQUIRE(last.contains(phase));
         CHECK(last.at(phase).completed==last.at(phase).total);
     }
@@ -7409,3 +7410,126 @@ TEST_CASE("Spatial chunk ownership retains original arc grid and emits boundary 
 }
 
 }  // namespace
+
+TEST_CASE("Geometry-only extraction keeps every relation without a winding distance") {
+    using namespace vc::fiber_tracer;
+    std::vector<FiberletCropTraceLine> lines(16);
+    for(int i=0;i<8;++i) {
+        lines[i].pointsBaseXYZ={{0.,64.*i,0.},{512.,64.*i,0.}};
+        lines[8+i].pointsBaseXYZ={{64.*i,0.,20.},{64.*i,512.,20.}};
+    }
+    FiberTraceConstraintConfig cfg;
+    cfg.localEvents=true;cfg.localKeepWholeFibers=true;cfg.parallelThreads=4;
+    cfg.certifyWinding=false;cfg.enforceMaximumWindingDistance=false;cfg.candidateBatchSize=64;
+    const auto sampler=[](const auto&,const auto&,double){return .5;};
+    const auto measured=extractFiberTraceConstraints(lines,cfg,sampler);
+    // Without a sampler the measured mode refuses; the geometry-only mode does not need one.
+    CHECK_THROWS(extractFiberTraceConstraints(lines,cfg,{}));
+    FiberTraceConstraintConfig geometryOnly=cfg;geometryOnly.measureWindingDistances=false;
+    const auto unmeasured=extractFiberTraceConstraints(lines,geometryOnly,{});
+    CHECK(unmeasured.constraints.size()==measured.constraints.size());
+    CHECK(unmeasured.rejectedWinding==0);
+    for(size_t i=0;i<unmeasured.constraints.size();++i) {
+        const auto& a=measured.constraints[i];const auto& b=unmeasured.constraints[i];
+        CHECK(a.pieceA==b.pieceA);CHECK(a.pieceB==b.pieceB);
+        CHECK(a.arcABaseVoxels==b.arcABaseVoxels);CHECK(a.arcBBaseVoxels==b.arcBBaseVoxels);
+        CHECK(a.parallelScore==b.parallelScore);CHECK(a.perpendicularScore==b.perpendicularScore);
+        CHECK(std::isnan(b.windingDistance));CHECK(std::isnan(b.parallelWindingDistance));
+        CHECK_FALSE(b.signedWindingDelta.has_value());
+    }
+}
+
+TEST_CASE("strip normals follow a sign-free predicted axis and bridge nodes without one")
+{
+    using namespace vc::fiber_tracer;
+    // A straight fiber along x: geometry alone cannot choose the normal's angle.
+    std::vector<cv::Vec3d> points;
+    for(int i=0;i<=64;++i)points.push_back({double(i)*4.,0.,0.});
+    FiberStripNormalOptions options;
+    options.smoothingSigma=0.;options.resampleSpacing=8.;options.twistWeight=1000.;options.lateralWeight=1.;options.axisWeight=1.;
+    const auto chain=fiberStripChain(points,options);
+    REQUIRE(chain.points.size()>8);
+    // Axis targets alternate sign along the chain and are absent on the middle third.
+    std::vector<FiberStripAxisTarget> targets(chain.points.size());
+    const size_t a=chain.points.size()/3,b=2*chain.points.size()/3;
+    for(size_t k=0;k<targets.size();++k){
+        if(k>=a&&k<b)continue;
+        const double sign=k%2?-1.:1.;
+        targets[k]={cv::Vec3d(0.,sign*std::cos(0.3),sign*std::sin(0.3)),0.5};
+    }
+    const auto result=solveFiberStripNormals(points,options,&targets);
+    REQUIRE(result.normals.size()==points.size());
+    const cv::Vec3d axis(0.,std::cos(0.3),std::sin(0.3));
+    for(size_t i=0;i+1<result.normals.size();++i){
+        CHECK(std::abs(result.normals[i].dot(axis))>0.99);            // follows the axis everywhere, including the gap
+        CHECK(result.normals[i].dot(result.normals[i+1])>0.99);         // one consistent sign along the fiber
+        CHECK(std::abs(result.normals[i][0])<1e-6);                     // perpendicular to the fiber
+    }
+    // Without targets the straight fiber keeps its default angle; the axis term is what moved it.
+    const auto plain=solveFiberStripNormals(points,options);
+    CHECK(std::abs(plain.normals[32].dot(axis))<0.99);
+    std::vector<FiberStripAxisTarget> wrong(chain.points.size()-1);
+    CHECK_THROWS_AS(solveFiberStripNormals(points,options,&wrong),std::invalid_argument);
+}
+
+TEST_CASE("fixed strip targets set the fiber's sign and override the free axes' orientation")
+{
+    using namespace vc::fiber_tracer;
+    std::vector<cv::Vec3d> points;
+    for(int i=0;i<=64;++i)points.push_back({double(i)*4.,0.,0.});
+    FiberStripNormalOptions options;
+    options.smoothingSigma=0.;options.resampleSpacing=8.;options.twistWeight=1000.;options.lateralWeight=1.;options.axisWeight=1.;
+    const auto chain=fiberStripChain(points,options);
+    std::vector<FiberStripAxisTarget> targets(chain.points.size());
+    for(size_t k=0;k<targets.size();++k)targets[k]={cv::Vec3d(0.,1.,0.),0.5,false};
+    // Two signed anchors pointing to -y near the ends.
+    targets[1]={cv::Vec3d(0.,-1.,0.),50.,true};
+    targets[targets.size()-2]={cv::Vec3d(0.,-1.,0.),50.,true};
+    const auto result=solveFiberStripNormals(points,options,&targets);
+    REQUIRE(result.normals.size()==points.size());
+    for(const auto& n:result.normals){CHECK(n[1]<-0.99);}
+    // The same anchors pointing to +y give the opposite sign; the free targets never decide it.
+    targets[1].axis=cv::Vec3d(0.,1.,0.);targets[targets.size()-2].axis=cv::Vec3d(0.,1.,0.);
+    const auto flipped=solveFiberStripNormals(points,options,&targets);
+    for(const auto& n:flipped.normals){CHECK(n[1]>0.99);}
+}
+
+TEST_CASE("Crossing kinds split at 45 degrees, the angle is stored, parallel events thin per pair")
+{
+    using namespace vc::fiber_tracer;
+    std::vector<FiberletCropTraceLine> lines(4);
+    lines[0].pointsBaseXYZ={{0,0,0},{2048,0,0}};
+    lines[1].pointsBaseXYZ={{0,0,20},{2048,0,20}};
+    const auto through=[](double degrees,double z) {
+        const double r=degrees*std::acos(-1.)/180.;
+        return std::vector<cv::Vec3d>{{1024-400*std::cos(r),-400*std::sin(r),z},{1024+400*std::cos(r),400*std::sin(r),z}};
+    };
+    lines[2].pointsBaseXYZ=through(40.,40.);  // in the old 30-60 band: parallel at 45
+    lines[3].pointsBaseXYZ=through(50.,-40.); // in the old band: perpendicular at 45
+    const auto sampler=[](const cv::Vec3d&,const cv::Vec3d&,double){return .5;};
+    FiberTraceConstraintConfig cfg;
+    cfg.localEvents=true;cfg.localKeepWholeFibers=true;cfg.parallelThreads=4;
+    const auto between=[](const FiberTraceConstraintReport& r,size_t a,size_t b) {
+        std::vector<FiberTraceConstraint> out;
+        for(const auto& c:r.constraints){const auto x=r.pieces[c.pieceA].traceIndex,y=r.pieces[c.pieceB].traceIndex;
+            if((x==a&&y==b)||(x==b&&y==a))out.push_back(c);}
+        return out;
+    };
+    const auto banded=extractFiberTraceConstraints(lines,cfg,sampler);
+    CHECK(between(banded,0,2).empty());CHECK(between(banded,0,3).empty());
+    cfg.localAngularToleranceDegrees=45.;
+    const auto split=extractFiberTraceConstraints(lines,cfg,sampler);
+    const auto at40=between(split,0,2),at50=between(split,0,3),straight=between(split,0,1);
+    REQUIRE(!at40.empty());REQUIRE(!at50.empty());REQUIRE(straight.size()>2);
+    for(const auto& c:at40){CHECK(c.parallelScore==1.);CHECK(c.crossingAngleDegrees==doctest::Approx(40.).epsilon(.01));}
+    for(const auto& c:at50){CHECK(c.perpendicularScore==1.);CHECK(c.crossingAngleDegrees==doctest::Approx(50.).epsilon(.01));}
+    for(const auto& c:straight)CHECK(c.crossingAngleDegrees==doctest::Approx(0.).epsilon(1e-6));
+    cfg.localParallelSpacingBaseVoxels=512.;
+    const auto thinned=between(extractFiberTraceConstraints(lines,cfg,sampler),0,1);
+    REQUIRE(!thinned.empty());CHECK(thinned.size()<straight.size());
+    std::vector<double> arcs;for(const auto& c:thinned)arcs.push_back(c.arcABaseVoxels);
+    std::sort(arcs.begin(),arcs.end());
+    for(size_t i=1;i<arcs.size();++i)CHECK(arcs[i]-arcs[i-1]>=512.);
+    CHECK(thinned.front().arcABaseVoxels==doctest::Approx(std::min_element(straight.begin(),straight.end(),
+        [](const auto& a,const auto& b){return a.arcABaseVoxels<b.arcABaseVoxels;})->arcABaseVoxels));
+}

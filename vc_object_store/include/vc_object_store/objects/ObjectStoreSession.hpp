@@ -294,6 +294,10 @@ public:
     // The attachment's volume transforms: recorded registrations and choices
     // (and, locally, the client catalog's unrecorded registrations).
     VolumeTransforms volumeTransforms(const AttachmentIdentity&);
+    // Replace the client registrations of every attached local store
+    // (ObjectStore::setCatalogTransforms). Hosted attachments resolve on
+    // their service and take none.
+    void setCatalogTransforms(const std::shared_ptr<const vcr::catalog::RegistrationGraph>& graph);
     // Artifacts (objects/Artifacts.hpp) on any attachment: the manifest of an
     // object's current version, a numbered version of its current owner, or a
     // complete reference (exclusive with version/generation). Complete refs
@@ -415,9 +419,11 @@ public:
                   const std::optional<AttachmentIdentity>& attachment = std::nullopt,
                   const std::optional<ObjectVersion>& base = std::nullopt);
     // Replace a rows x columns rectangle (row-major) of a draft's vertices at
-    // row, column, and their valid channel unless `validity` is empty.
+    // row, column, and their valid channel unless `validity` is empty. Provide
+    // coordinatePresence for display-frame points; otherwise stored XYZ rules apply.
     void updateDraft(const std::string& objectUuid, int64_t row, int64_t column, int64_t rows, int64_t columns,
-                     std::span<const vc::geometry::SurfacePoint> points, std::span<const uint8_t> validity = {});
+                     std::span<const vc::geometry::SurfacePoint> points, std::span<const uint8_t> validity = {},
+                     std::span<const uint8_t> coordinatePresence = {});
     // Drop a draft (e.g. after committing it, or abandoning the edit). No-op without one.
     void clearDraft(const std::string& objectUuid);
     bool hasDraft(const std::string& objectUuid) const;

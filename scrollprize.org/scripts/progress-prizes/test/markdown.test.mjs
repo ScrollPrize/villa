@@ -10,7 +10,7 @@ import {
   assertPublicResponderUri,
   parseProgressPrizeMarkdown,
   updateProgressPrizeMarkdown,
-} from '../index.mjs';
+} from '../markdown.mjs';
 
 const oldUri = 'https://forms.gle/OldForm_123';
 const newUri = 'https://docs.google.com/forms/d/e/NewForm_456/viewform';

@@ -203,8 +203,7 @@ void SurfacePanelController::setItemRow(SurfaceTreeWidgetItem* item, const Surfa
     item->setText(SURFACE_LONG_ID_COLUMN, longId);
     // The store's area (stored units squared) in the open volume, in cm²: "-"
     // without geometry, a mapping or a voxel size.
-    const auto volume = _catalog ? _catalog->volume() : nullptr;
-    const double voxelUm = volume ? volume->voxelSize() : 0.0;
+    const double voxelUm = _state ? _state->referenceVoxelSizeUm().value_or(0.0) : 0.0;
     const bool areaKnown = row.record.surface && row.record.surface->area > 0 && row.mapping && voxelUm > 0;
     const double areaCm2 = areaKnown
         ? row.record.surface->area * std::pow(row.mapping->lengthScale(), 2) * voxelUm * voxelUm * 1e-8 : 0.0;

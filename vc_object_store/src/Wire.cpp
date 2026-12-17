@@ -287,7 +287,7 @@ Json selectionJson(const ObjectSelection& s)
     return Json{{"kind", opt(s.kind)}, {"tag", opt(s.tag)}, {"connected_to", opt(s.connectedTo)}, {"uuids", s.uuids},
                 {"edge_kinds", s.edgeKinds}, {"limit", opt(s.limit)}, {"offset", s.offset}, {"bbox", opt(s.bbox)},
                 {"family", opt(s.family)}, {"min_length", opt(s.minLength)}, {"order_by", s.orderBy},
-                {"after_uuid", opt(s.afterUuid)}, {"after_length", opt(s.afterLength)},
+                {"after_uuid", opt(s.afterUuid)}, {"after_length", opt(s.afterLength)}, {"uuid_range", opt(s.uuidRange)},
                 {"include_retired", s.includeRetired}, {"coordinates", opt(s.coordinates)}, {"volume", opt(s.volume)},
                 {"target_scale", s.targetScale}, {"include_unbound", s.includeUnbound}, {"tag_groups", s.tagGroups},
                 {"without_tags", s.withoutTags}};
@@ -296,14 +296,14 @@ Json selectionJson(const ObjectSelection& s)
 ObjectSelection selectionFrom(const Json& j)
 {
     requireKeys(j, {"kind", "tag", "connected_to", "uuids", "edge_kinds", "limit", "offset", "bbox", "family",
-                    "min_length", "order_by", "after_uuid", "after_length", "include_retired", "coordinates", "volume",
-                    "target_scale", "include_unbound", "tag_groups", "without_tags"}, "object selection");
+                    "min_length", "order_by", "after_uuid", "after_length", "uuid_range", "include_retired", "coordinates",
+                    "volume", "target_scale", "include_unbound", "tag_groups", "without_tags"}, "object selection");
     ObjectSelection s;
     read(j, "kind", s.kind); read(j, "tag", s.tag); read(j, "connected_to", s.connectedTo);
     read(j, "uuids", s.uuids); read(j, "edge_kinds", s.edgeKinds); read(j, "limit", s.limit);
     read(j, "offset", s.offset); read(j, "bbox", s.bbox); read(j, "family", s.family);
     read(j, "min_length", s.minLength); read(j, "order_by", s.orderBy); read(j, "after_uuid", s.afterUuid);
-    read(j, "after_length", s.afterLength); read(j, "include_retired", s.includeRetired);
+    read(j, "after_length", s.afterLength); read(j, "uuid_range", s.uuidRange); read(j, "include_retired", s.includeRetired);
     read(j, "coordinates", s.coordinates); read(j, "volume", s.volume); read(j, "target_scale", s.targetScale);
     read(j, "include_unbound", s.includeUnbound); read(j, "tag_groups", s.tagGroups);
     read(j, "without_tags", s.withoutTags);

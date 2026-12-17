@@ -5,7 +5,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/fiber_tracer/FiberDisplay.hpp"
 #include <QTemporaryDir>
-#include <QTest>
+#include "support/QtTestCompat.hpp"
 
 using namespace vc3d::fibers3d;
 
@@ -144,7 +144,7 @@ private slots:
                 for (int x = 0; x < 16; ++x)
                     data(z, y, x) = uint8_t(x + 2 * y + (z % 100));
         vc3d::test::writeZYX(*volume, data, {0, 0, 0});
-        OpenedVolumes opened(std::size_t(1) << 26);
+        OpenedVolumes opened;
         Fiber f;
         f.runs = {Run{{{8, 8, 1}, {8, 8, 1098}}}};
         auto frames = ribbon::makeFrames(f, {}, [](const cv::Vec3d&) { return cv::Vec3d(1, 0, 0); });

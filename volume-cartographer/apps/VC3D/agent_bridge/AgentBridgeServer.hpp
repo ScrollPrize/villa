@@ -153,6 +153,7 @@ private:
     // viewerRenderSettingsJson() builds the shared get/set reply body.
     QJsonObject handleViewerGetRenderSettings(const QJsonValue& params);
     QJsonObject handleViewerSetRenderSettings(const QJsonValue& params);
+    QJsonObject handleViewerSetHud(const QJsonValue& params);
     QJsonObject viewerRenderSettingsJson() const;
     // Overlay-volume controls and per-viewer intersection sets.
     QJsonObject handleViewerGetOverlay(const QJsonValue& params);
@@ -235,6 +236,8 @@ private:
     QJsonObject handleFiberSave(const QJsonValue& params);
     QJsonObject handleFiberDelete(const QJsonValue& params);
     QJsonObject handleFiberSetTag(const QJsonValue& params);
+    QJsonObject handleFiberOpenApproval(const QJsonValue& params);
+    QJsonObject handleFiberApprovalEdit(const QJsonValue& params);
     QJsonObject handleFiberExport(const QJsonValue& params);
     // Object stores (AgentBridgeHandlers_stores.cpp): importing source files
     // into a project store and exporting one object as native files, as jobs.

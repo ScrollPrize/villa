@@ -17,13 +17,13 @@ if (const char* source = std::getenv("VC3D_COMPOUND_TEST_VOLUME")) {
     require(state.vpkg()->selectedLasagnaDataset().empty(), "no Lasagna selected");
     require(state.vpkg()->lasagnaDatasetEntries().empty(), "no Lasagna attached");
 
-    require(state.vpkg()->annotationNormalSource() == "fiber", "attachment initializes project normal source");
+    require(state.vpkg()->annotationNormalSource() == "fiber", "fiber normals are the default");
     const cv::Vec3d seed{6160.2939453125, 8019.69580078125, 26137.80859375};
     const cv::Vec3d direction{0.2243, 0.0238, -0.9740};
     // Exercise the same attachment + progressive scalar display as VC3D. There
     // is no physical level zero in this compound, and presence is packed CZYX.
     const bool testCuda = std::getenv("VC3D_COMPOUND_TEST_CUDA") != nullptr;
-    OpenedVolumes openedVolumes(64 * 1024 * 1024, testCuda ? 64 * 1024 * 1024 : 0);
+    OpenedVolumes openedVolumes(testCuda ? 64 * 1024 * 1024 : 0);
     const auto viewer = vc3d::openViewerLevels(openedVolumes, *volumes.front().volume);
     // This OME pyramid's display coordinate frame is its finest stored grid.
     const double displayScale = double(dataset.manifest().baseShapeZYX.value()[0]) / volumes.front().volume->shape()[0];
@@ -66,9 +66,9 @@ if (const char* source = std::getenv("VC3D_COMPOUND_TEST_VOLUME")) {
         require(std::abs(cpu.values[0]-rendered.values[0])<1.e-3f,"real compound viewer CPU/CUDA parity");
         std::cout << "compound_gui PASS: CUDA packed presence display" << std::endl;
         vc::cuda::enableForTool(64 * 1024 * 1024);
-        vc::lasagna::LasagnaGroupArrays arrays(64 * 1024 * 1024);
+        vc::lasagna::LasagnaGroupArrays arrays(dataset);
         for (const auto& channel : dataset.manifest().groups.front().channels) {
-            auto binding=vc::lasagna::bindLasagnaChannel(dataset.manifest(),channel,arrays);
+            auto binding=vc::lasagna::bindLasagnaChannel(arrays,channel);
             require(binding.cuda != nullptr,"packed tool channel creates CUDA reader");
             const auto gpuValue=vc::lasagna::sampleLasagnaChannel(binding,seed);
             binding.cuda=nullptr;
@@ -252,6 +252,11 @@ if (const char* source = std::getenv("VC3D_COMPOUND_TEST_VOLUME")) {
     controller.handleLasagnaDatasetSelectionChanged(secondNormalLocation);
     require(controller._fiberMetricsGeneration == generation && live->normalSampler == compoundSampler,
             "changing inactive Lasagna selection does not invalidate predicted normals");
+    // The Lasagna choice belongs to one fiber dataset; make it for both here.
+    state.vpkg()->setSelectedFiberInferenceDataset(source);
+    state.vpkg()->setAnnotationNormalSource("lasagna");
+    state.vpkg()->setSelectedFiberInferenceDataset(secondFiberLocation);
+    require(state.vpkg()->annotationNormalSource() == "fiber", "another fiber dataset's Lasagna choice does not carry over");
     controller.handleNormalSourceSelectionChanged("lasagna");
     require(controller._fiberMetricsGeneration == generation + 1 && !live->normalSampler &&
             live->fiberPredictionField == compoundPredictions, "normal-source switch preserves predictions but invalidates normals");

@@ -1,5 +1,6 @@
 // JSON-lines interface: keep native datasets warm across a collection, and use
 // exactly the normal sampler and display corrections used by VC3D.
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include <iostream>
 #include <map>
 #include <memory>
@@ -21,11 +22,12 @@ int main(int argc, char** argv)
             const auto fiber = parseVc3dFiberJson(document, "normal baking");
             const auto indices = vc3dControlPointLineIndices(fiber, "normal baking");
             const auto manifest = request.at("manifest").get<std::string>();
-            const auto cache = request.value("cache_root", std::string{});
-            const auto key = manifest + '\n' + cache;
+            // Remote data is cached under the global VC3D cache root only.
+            if (request.contains("cache_root"))
+                vc::settings::rejectCacheRootSetting("cache_root");
+            const auto& key = manifest;
             if (!datasets.contains(key)) {
                 vc::lasagna::LasagnaDatasetOpenOptions options;
-                options.remoteCacheRoot = cache;
                 options.workingToBaseScale = 1.0;
                 datasets[key] = std::make_unique<vc::lasagna::LasagnaDataset>(
                     vc::lasagna::LasagnaDataset::openLocation(manifest, options));

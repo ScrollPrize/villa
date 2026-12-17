@@ -1,5 +1,6 @@
 #include "vc_object_store/objects/PackedStore.hpp"
 #include "vc_object_store/Uuid.hpp"
+#include "vc_object_store/SqliteRuntime.hpp"
 #include "internal/Publication.hpp"
 #include "internal/Artifacts.hpp"
 #include "internal/Sqlite.hpp"
@@ -7,6 +8,11 @@
 #include "internal/JsonFields.hpp"
 #include "geometry/GeometryInternal.hpp"
 #include <vc_reader/native/platform_io.hpp>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
 #include <openssl/sha.h>
@@ -25,6 +31,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace vc::objects {
@@ -49,16 +56,58 @@ std::uint64_t checkedEnd(std::uint64_t offset, std::uint64_t bytes)
     return offset + bytes;
 }
 
+// A read-only file mapped once per process and shared by every handle on it
+// (keyed by device, inode, size and modification time, so a replaced file gets a
+// mapping of its own): reads are copies from the kernel's page cache without a
+// system call, and SQLite fetches pages from it without copying (fetchFile).
+struct ReadMapping {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    ~ReadMapping() { if (data) vcr::platform::unmap(data, size); }
+};
+std::shared_ptr<const ReadMapping> sharedReadMapping(const std::string& path)
+{
+    const int fd = vcr::platform::open_file(path, O_RDONLY);
+    if (fd < 0) throw std::runtime_error("open packed backing file " + path + " for reading: " + std::strerror(errno));
+    const auto closeFd = [&] {
+#ifdef _WIN32
+        _close(fd);
+#else
+        ::close(fd);
+#endif
+    };
+    vcr::platform::FileStat stat;
+    if (vcr::platform::fstat(fd, stat) != 0 || !stat.regular) { closeFd(); throw std::runtime_error("stat packed backing file " + path); }
+    using Key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::int64_t, std::int64_t>;
+    const Key key{stat.device, stat.inode, stat.size, stat.modified.seconds, stat.modified.nanoseconds};
+    static std::mutex mutex;
+    static std::map<Key, std::weak_ptr<const ReadMapping>> mappings;
+    const std::lock_guard lock(mutex);
+    if (auto existing = mappings[key].lock()) { closeFd(); return existing; }
+    auto mapping = std::make_shared<ReadMapping>();
+    mapping->size = std::size_t(stat.size);
+    mapping->data = mapping->size ? vcr::platform::map_read(fd, mapping->size) : nullptr;
+    closeFd();
+    if (mapping->size && !mapping->data) throw std::runtime_error("map packed backing file " + path);
+    std::erase_if(mappings, [](const auto& entry) { return entry.second.expired(); });
+    mappings[key] = mapping;
+    return mapping;
+}
+
 // Use SQLite's platform VFS instead of a second OS-specific file I/O layer.
 class PhysicalFile {
     std::string path_;
     std::vector<std::max_align_t> storage_;
     sqlite3_file* file_ = nullptr;
     std::mutex mutex_;
+    // Read-only: the process-wide mapping, read without the mutex. A published
+    // pack is read by every worker of a parallel read at once.
+    std::shared_ptr<const ReadMapping> mapping_;
 public:
     PhysicalFile(const std::filesystem::path& path, bool writable, bool create = false)
         : path_((create ? std::filesystem::absolute(path) : std::filesystem::canonical(path)).string())
     {
+        applySqliteRuntimeDefaults();  // before SQLite's first use (the VFS lookup initializes it)
         auto* vfs = sqlite3_vfs_find(nullptr);
         if (!vfs) throw std::runtime_error("no default SQLite VFS");
         storage_.resize((vfs->szOsFile + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
@@ -79,11 +128,24 @@ public:
                 + ", errno " + std::to_string(openErrno) + " (" + std::strerror(openErrno)
                 + ") " + detail.data());
         }
+        if (!writable) mapping_ = sharedReadMapping(path_);
     }
     ~PhysicalFile() { if (file_) file_->pMethods->xClose(file_); }
+    // The read-only mapping's bytes from `offset`, or null (writable, or out of range).
+    const std::uint8_t* mapped(std::uint64_t offset, std::size_t count) const
+    {
+        if (!mapping_ || offset > mapping_->size || count > mapping_->size - offset) return nullptr;
+        return mapping_->data + offset;
+    }
     void read(void* data, std::size_t count, std::uint64_t offset)
     {
         checkedEnd(offset, count);
+        if (mapping_) {
+            const auto* source = mapped(offset, count);
+            if (!source) throw std::runtime_error("read packed backing file " + path_ + ": beyond its end");
+            std::memcpy(data, source, count);
+            return;
+        }
         std::lock_guard lock(mutex_);
         auto* p = static_cast<char*>(data);
         while (count) {
@@ -719,11 +781,26 @@ int controlFile(sqlite3_file* raw, int op, void* value)
     }
     return SQLITE_NOTFOUND;
 }
+// SQLite's memory-mapped page access (PRAGMA mmap_size): a published contiguous
+// member hands out pointers into the shared mapping; anything else declines and
+// SQLite reads the page instead.
+int fetchFile(sqlite3_file* raw, sqlite3_int64 offset, int amount, void** out)
+{
+    *out = nullptr;
+    auto& f = cast(raw);
+    if (!f.published || f.build || !f.member.contiguous || offset < 0 || amount < 0 ||
+        std::uint64_t(offset) + std::uint64_t(amount) > f.member.size)
+        return SQLITE_OK;
+    *out = const_cast<std::uint8_t*>(f.published->file->mapped(f.member.offsets.front() + std::uint64_t(offset), std::size_t(amount)));
+    return SQLITE_OK;
+}
+int unfetchFile(sqlite3_file*, sqlite3_int64, void*) { return SQLITE_OK; }
 int sectorFile(sqlite3_file*) { return 4096; }
 int characteristicsFile(sqlite3_file* raw) { return cast(raw).published ? SQLITE_IOCAP_IMMUTABLE : 0; }
-const sqlite3_io_methods methods = {1, closeFile, readFile, writeFile, truncateFile, syncFile, sizeFile,
+// Version 3 for xFetch; no shared memory (packed databases never use WAL).
+const sqlite3_io_methods methods = {3, closeFile, readFile, writeFile, truncateFile, syncFile, sizeFile,
     lockFile, unlockFile, reservedFile, controlFile, sectorFile, characteristicsFile,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    nullptr, nullptr, nullptr, nullptr, fetchFile, unfetchFile};
 
 int openFile(sqlite3_vfs*, const char* name, sqlite3_file* raw, int flags, int* actual)
 {
@@ -829,6 +906,7 @@ struct PackedStoreBuilder::Impl {
 
 const char* packedStoreVfs()
 {
+    applySqliteRuntimeDefaults();
     static sqlite3_vfs vfs{};
     static std::once_flag once;
     std::call_once(once, [] {

@@ -226,11 +226,22 @@ namespace viewer_cache {
 namespace window {
     constexpr auto GEOMETRY = "mainWin/geometry";
     constexpr auto STATE = "mainWin/state";
+    // The Fiber Map workspace is a main window of its own inside the tab, so
+    // its docks are saved separately from the segmentation workspace's.
+    constexpr auto FIBER_MAP_STATE = "mainWin/fiber_map_state";
     constexpr auto RESTORE_IN_PROGRESS = "mainWin/restore_in_progress";
     constexpr auto RESTORE_DISABLED = "mainWin/restore_disabled";
     constexpr auto STATE_META_SCREEN_SIGNATURE = "mainWin/state_meta/screen_signature";
     constexpr auto STATE_META_QT_VERSION = "mainWin/state_meta/qt_version";
     constexpr auto STATE_META_APP_VERSION = "mainWin/state_meta/app_version";
+}
+
+// -----------------------------------------------------------------------------
+// Command Palette
+// -----------------------------------------------------------------------------
+namespace command_palette {
+    // Ids of the commands last run from the palette, most recent first.
+    constexpr auto RECENT = "commandPalette/recent";
 }
 
 namespace line_annotation {

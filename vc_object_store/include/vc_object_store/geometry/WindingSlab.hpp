@@ -1,0 +1,225 @@
+#pragma once
+// The winding field (WindingField.hpp) on a grid that follows the sheets.
+//
+// The base is a quad grid near the target sheet: first a section of a cylinder around the scroll axis fitted
+// to the sheet's samples, then the sheet of the field solved on the slab over the base before. The slab is a stack
+// of layers to either side of the base, each the one before moved a step along its own normals, taken over about
+// two sheet spacings; where those run together on the inside of a bend the layer is rounded off, so the lines
+// through the layers' nodes do not cross however thick the slab. Its coordinates are (column, row, height): the
+// grid position times the node spacing, and the layer times the step between layers; between the nodes it is linear.
+// The same field is then solved in these coordinates: its grid's two first axes run along the sheets and
+// the third across them. Its nodes are those over the base where the sheet is taken to be (`valid`), as far to
+// either side as the slab is thick, and the sheets lie flat in it; the samples elsewhere are left out.
+#include "vc_object_store/geometry/WindingField.hpp"
+#include <functional>
+
+namespace vc::geometry {
+
+struct WindingSlabOptions {
+    double cell = 20;      // spacing of the base nodes, level-0 voxels
+    int refine = 8;        // base nodes per cell of the start surface
+    double thick = 0;      // the slab reaches this far to either side of the base, voxels; 0: as far as the samples do
+    std::size_t workers = 32;
+};
+
+struct WindingSlab {
+    int64_t rows = 0, columns = 0; // the base's nodes, the seed at its centre
+    int64_t coarse = 1;           // base nodes per cell of the start surface
+    double cell = 0;
+    std::size_t workers = 1;      // threads of `surface`
+    std::vector<double> xyz;      // the base: rows x columns x 3
+    // The layers: 2*half + 1 of them, `rise` apart in height toward rising windings, the base the middle one.
+    int64_t layers = 0, half = 0;
+    double rise = 0;
+    std::vector<double> stack;    // layers x rows x columns x 3
+    // (layers - 1) x (rows - 1) x (columns - 1): the cells between two layers that could not be kept from
+    // crossing; no point of the volume is in one
+    std::vector<uint8_t> torn;
+    // rows x columns: where the sheet is taken to be, between samples of winding 0 along a row or a column of the
+    // base, or enclosed by such nodes
+    std::vector<uint8_t> valid;
+    WindingField field;           // in slab coordinates
+    int64_t outside = 0;          // samples and bounds not in the slab, left out
+    // The slab coordinates of p; false when p is not in the slab.
+    bool locate(const Point& p, Point& slab) const;
+    // The level-0 point at slab coordinates.
+    Point place(const Point& slab) const;
+    // The winding number and its level-0 gradient at p; false off the base or the field's nodes.
+    bool sample(const Point& p, double& value, Point& gradient) const;
+    // The sheet of winding `level` at the base nodes within `rowRadius` rows and `columnRadius` columns of the
+    // centre: at the `valid` ones, or with `everywhere` at all the field reaches.
+    WindingSurface surface(int64_t rowRadius, int64_t columnRadius, double level = 0, bool everywhere = false) const;
+};
+
+// A section of the circular cylinder around the scroll axis at the mean distance of `xyz`, points of one sheet, from it: a grid of
+// 2*rowRadius + 1 rows along Z and 2*columnRadius + 1 columns around the axis (counter-clockwise seen along
+// -Z), `step` apart, its centre at the angle and Z of `seed`. `relative` gives a point's X and Y from the axis at its Z.
+WindingSurface cylinderSection(std::span<const double> xyz, const std::function<std::array<double,2>(const Point&)>& relative,
+                               const Point& seed, double step, int64_t rowRadius, int64_t columnRadius);
+
+// The weights of a fitted surface's cells: `shape` on what keeps them square (less lets them shear, which a sheet
+// bent two ways at a place needs to be covered), and of their sizes: `soft` on the squared logarithm of a cell's area over the step's,
+// `firm` more on what of it is past that of a cell with sides `band` of the step longer.
+// `stall`: the fit ends once its energy has fallen by less than this share of itself over five steps.
+// `stretch`, `pullLine`: the fit's steps (geometry/WindingSurfaceFitKernels.hpp, SurfaceFit).
+struct WindingSurfaceCells { double shape = 1, soft = .2, firm = 20, band = .1, stall = 3e-3; bool stretch = false, pullLine = true; };
+
+// `start` with its points moved within it until its cells are squares of side `step`, as nearly as the sheet's
+// shape lets them (the least symmetric Dirichlet energy). Its unplaced points are continued from the placed ones.
+// With `field` instead: the points move freely in space, all together, to the least of one energy (Newton steps
+// solved for all points at once): the cells' cost against squares of side `step` (`cells`: each cell holds its
+// square shape firmly, and its size softly up to `band` of the step and firmly past it, so the surface a place of
+// the sheet needs comes from many cells around, each a little, not from a few stretched ones), `pull`
+// times the squared distance of each point from the level set `level` of the field (in steps: the field's difference
+// to the level there, windings `spacing` apart), `bend` times the squared second differences of the points along
+// the rows and columns (in steps), and `fold` times the folding of the quads beside each other: next to none for a
+// turn up to a right angle, without bound where a quad lies folded over on the next. A sharp crease is free; a
+// surface folded onto itself is not. `reach` > 0 (voxels): the pull lets go of a point farther than that from the
+// level set, so where the level set has a shape that the grid cannot take without tearing or folding the points
+// are left to the grid's shape, and are on the level set everywhere else. A point where the field has no nodes is not pulled: it goes with
+// the points beside it. `onSheet`, when given, takes which points ended within half a step of the level set.
+// `device` >= 0: that fit runs on the CUDA device. `held` (one per point, nonzero: held): those points stay where they
+// are in `start` (placed ones), with the field or without; the others move around them.
+// `report`, when given, takes the seconds of the evening on the sheet and of the fit, and the fit's Newton steps and
+// conjugate gradient iterations.
+// Of the Newton steps: taken whole, shortened by the line search, scaled as a whole to the limits, down the slope
+// alone, not taken; `limited`: the mean share of the points the per-point limits held back.
+struct WindingSurfaceFitReport {
+    double evenSeconds = 0, fitSeconds = 0; std::int64_t steps = 0, iterations = 0;
+    std::int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
+    std::int64_t passes = 0, regionSteps = 0, regionTaken = 0;  // region passes, their tiles' steps, of those taken
+    std::int64_t stretched = 0;  // steps taken longer than whole (WindingSurfaceCells::stretch)
+};
+WindingSurface evenWindingSurface(const WindingSurface& start, double step, std::size_t workers,
+                                  const WindingField* field = nullptr, double level = 0, double spacing = 0, double pull = 0,
+                                  double bend = 0, double fold = 0, double reach = 0, const WindingSurfaceCells& cells = {},
+                                  std::vector<std::uint8_t>* onSheet = nullptr, int device = -1, const std::vector<std::uint8_t>* held = nullptr,
+                                  WindingSurfaceFitReport* report = nullptr, const std::vector<std::uint8_t>* slide = nullptr);
+
+// `start` with `factor` points per cell, on the smooth (Catmull-Rom) surface through its points; its holes are
+// closed and its unplaced points continued first.
+WindingSurface refineWindingSurface(const WindingSurface& start, int factor);
+
+// `surface` with all its points placed: the unplaced ones where the squared second differences along the rows and
+// the columns are least, the placed ones kept (smooth across holes, straight on beyond the edges). Unlike closing and
+// continuing point by point from the points placed before, this stays bounded however wide the gaps are. Throws if no
+// point is placed.
+WindingSurface filledWindingSurface(WindingSurface surface);
+
+// The field of solveWindingField through the same samples and bounds, on the slab over `start`: the target
+// sheet placed roughly, a grid of `slab.cell * slab.refine` spacing whose normals point to rising windings.
+WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
+                             std::span<const double> boundXyz, std::span<const double> boundLow,
+                             std::span<const double> boundHigh, std::span<const double> boundWeight,
+                             const WindingSurface& start, const WindingSlabOptions& slab, const WindingFieldOptions& options);
+
+// The band solve (the field on the volume's own grid in a band around one surface carried from coarse to fine): `stages`
+// stages, each with half the cell of the one before down to `field.cell`, of `levels` levels. A stage solves the field
+// over the nodes within `cells` of its cells of the surface (the first stage, with `firstBand` > 0: within that many
+// voxels toward rising windings and `firstBandUnder` toward falling ones), then refines the surface twofold (but after
+// the last) and fits it to the field's level set 0 (evenWindingSurface with `pull`, `bend`, `fold`, `reach` in cells
+// and `surface` cell weights). The field's own terms: `bendChange`, `twist`, `twistFree`, `tolerance`.
+struct WindingBandOptions {
+    int stages = 4, levels = 2;
+    double cells = 4, firstBand = 0, firstBandUnder = 0;
+    // After the first stage: the band is around the level set 0 of the stage before's field in place of the surface
+    // (`levelBand`), so it is centred anew at every stage; with `joint` its `levels` are one system
+    // (WindingFieldOptions::joint).
+    bool levelBand = false, joint = false, movingGuide = false;  // movingGuide: WindingFieldOptions
+    // > 0: the stages of a cell of at most `tileCell` refine only where the stage before left the surface off the sheet.
+    // The surface is cut into tiles of `tile` voxels a side; a tile with a point farther than half a step from the
+    // sheet is refined: the stage's field has nodes around those tiles only (the field before holds elsewhere,
+    // WindingField::under), and in the stage's fit (of all points, against both fields as one) only the points of
+    // those tiles and within `tileRing` voxels of them move freely; every other point moves within the surface alone
+    // (evenWindingSurface's `slide`), so the grid still evens out across the whole surface.
+    double tileCell = 16, tile = 512, tileRing = 256;
+    // The stages of a cell of at most `fitStallCell` end their fits at `fitStall` in place of `surface.stall`: the last
+    // stage's fit to where it has settled (the coarser ones only have to get near).
+    double fitStallCell = 16, fitStall = 3e-5;
+    // A pocket of a stage's field fails the stage only within this many windings of the sheet (WindingFieldOptions::pocketReach).
+    double pocketReach = .5;
+    // The change of the curvature (`bendChange`) only on the stages of a cell of at least `bendChangeCell`: the joined
+    // levels need it, a single level with the coarser field held around it solves in a few iterations without.
+    double bendChangeCell = 0;
+    double bendChange = 3e-4, twist = .1, twistFree = 0, twistLesser = 0, tolerance = .1;
+    double pull = .3, bend = 1, fold = 10, reach = 1;
+    WindingSurfaceCells surface;
+};
+// What a band stage hands its hooks: its field's cell, the surface's step after the fit, the field, the surface (with
+// `held`: the points the fit keeps) and, after the fit, which points are on the sheet.
+struct WindingBandStage {
+    int stage = 0;
+    double cell = 0, step = 0, solveSeconds = 0, fitSeconds = 0;  // fitSeconds: the refinement and the fit
+    double refineSeconds = 0;
+    WindingSurfaceFitReport fit;
+    const WindingField* field = nullptr;
+    WindingSurface* surface = nullptr;
+    std::vector<std::uint8_t>* held = nullptr;
+    const std::vector<std::uint8_t>* onSheet = nullptr;
+};
+struct WindingBandHooks {
+    std::function<void(const WindingBandStage&)> refined;    // after the twofold refinement (not after the last stage)
+    std::function<void(const WindingBandStage&)> hold;       // before the fit: may set held points (their place and mark)
+    std::function<void(const WindingBandStage&)> fitted;     // after the fit
+};
+// The surface of the band solve from `start` (grid normals, columns x rows, toward rising windings), its step
+// `step * 2^(stages - 1)`; `first`, when given, is the first stage's start sheet in place of `start`; `initial`, when
+// given, the first stage's field before (WindingFieldOptions::before: it starts as that, and has nodes only where that
+// has). The samples and bounds as solveWindingField's, on the box [low, high]. `field` (if given) receives the last
+// stage's field.
+WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
+                                std::span<const double> boundXyz, std::span<const double> boundLow, std::span<const double> boundHigh,
+                                std::span<const double> boundWeight, std::span<const double> normalXyz, std::span<const double> normal,
+                                std::span<const double> normalWeight, const Point& low, const Point& high, const WindingSurface& start,
+                                const WindingSurface* first, const WindingField* initial, double step, const WindingFieldOptions& fieldOptions,
+                                const WindingBandOptions& band, const WindingBandHooks& hooks = {}, WindingField* field = nullptr);
+
+// Surfaces of one sheet that follow each other along it, each sharing a part of the sheet with the next at different
+// places of their grids (each has slid along the sheet on its own), stitched into one. `first[k]`: the column of
+// surface k that surface k + 1's column 0 is to be at (the layout's; where it really is, is found).
+// A seam, per pair, on samples of the two (every `stride`-th point, the layout's overlap and `pad` points beyond):
+// - the shift: for every place of surface k the place of the same point of the sheet on surface k + 1, smooth (nodes
+//   `nodes` samples apart, solved in scale space over `levels` lattices of `rounds` rounds). Surface k + 1 is laid on
+//   the joined grid by the shift's median (whole points), so it is taken as it is beyond the shared part; over the
+//   shared part's columns the joined grid goes from surface k's to surface k + 1's (a smooth step of what the shift
+//   differs from its median by), and each of its points is the same point of the sheet on both.
+// - the share of surface k + 1 in the joined points: per row a smooth step from 0 to 1 around a seam line over a
+//   width, line and widths those of the least slope the going over adds (the distance of the two surfaces times the
+//   change of the share): wide where the two are evenly apart, ending before a part where they disagree.
+//   Where one of the two is unplaced the other's points stand.
+// `device` >= 0: the seams are solved on that CUDA device (geometry/WindingSeamKernels.hpp).
+struct WindingStitchOptions {
+    std::int64_t stride = 4, nodes = 8, pad = 128;
+    int levels = 3, rounds = 6;
+    int device = -1;
+    std::size_t workers = 32;
+};
+// A seam: the shift's median (rows, columns: points) and the most the shift differs from it; the shared part's columns
+// (points); of its samples placed in the first surface, those placed in the second too; how far the two are apart
+// there (voxels: median, 99th percentile, most) and where the share is between 0.05 and 0.95 (`atSeam`); over the
+// rows, the columns the share takes from 0.05 to 0.95 (least, median, most); the most slope the going over adds
+// (voxels per point). `apartAt` (voxels; negative: not placed in both) and `shareAt`: per sample of the first surface
+// from `firstColumn` on, `rows` x `columns`.
+struct WindingStitchSeam {
+    std::array<std::int64_t, 2> shift{}; std::array<double, 2> warp{};
+    std::int64_t shared = 0; double matched = 0;
+    std::array<double, 3> apart{}, atSeam{}, width{}; double slope = 0;
+    std::int64_t rows = 0, columns = 0, firstColumn = 0; std::vector<float> apartAt, shareAt;
+};
+struct WindingStitchReport { std::vector<WindingStitchSeam> seams; double sampleSeconds = 0, fitSeconds = 0, lineSeconds = 0, joinSeconds = 0; };
+WindingSurface stitchWindingSurfaces(const std::vector<const WindingSurface*>& surfaces, const std::vector<std::int64_t>& first,
+                                     const WindingStitchOptions& options = {}, WindingStitchReport* report = nullptr);
+
+// `surface` (points `step` voxels apart, nearly even already) flattened as a whole: laid out anew so that its points
+// are `step` apart along the rows and the columns everywhere, whatever it takes over a long way (a bend of the whole
+// strip, sections of it sheared against each other). Every `coarse`-th point of its rows and columns takes a flat
+// place at which the edges and diagonals between those points are as long in the plane as on the surface (solved in
+// scale space on `device`, -1: on the host; geometry/WindingFlattenKernels.hpp), and the surface is read again on the
+// even grid of that plane (between its points), so what lies between the taken points keeps its shape.
+// The report: the pyramid's levels, the energy before and after (the squared differences of the squared lengths, in
+// units of the coarse step), seconds of the solve and of the reading.
+struct WindingFlattenOptions { std::int64_t coarse = 8; int steps = 2000; double rate = .02; int device = -1; std::size_t workers = 32; std::function<void(const std::string&)> tell; };
+struct WindingFlattenReport { int levels = 0; double first = 0, last = 0, solveSeconds = 0, readSeconds = 0; std::int64_t points = 0; };
+WindingSurface flattenWindingSurface(const WindingSurface& surface, double step, const WindingFlattenOptions& options = {}, WindingFlattenReport* report = nullptr);
+
+}

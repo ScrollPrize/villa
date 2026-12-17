@@ -15,6 +15,7 @@ add_library(vc_core
         src/OutputDirectory.cpp
         src/TexturedMesh.cpp
         src/GridStore.cpp
+        src/RemoteGridFile.cpp
         src/NormalGridVolume.cpp
         src/normalgridtools.cpp
         src/Volume.cpp
@@ -158,6 +159,15 @@ add_library(vc_fiber_tracer
     src/fiber_tracer/FiberTraceSeed.cpp
     src/fiber_tracer/FiberTraceBeliefPropagation.cpp
     src/fiber_tracer/FiberTraceConstraints.cpp
+    src/fiber_tracer/FiberStripNormals.cpp
+    src/fiber_tracer/FiberNeighbourNormals.cpp
+    src/fiber_tracer/FiberCrossingAxes.cpp
+    src/fiber_tracer/FiberNormalSign.cpp
+    src/fiber_tracer/FiberUvSolve.cpp
+    src/fiber_tracer/FiberSignSupport.cpp
+    src/fiber_tracer/FiberBendSeeds.cpp
+    src/fiber_tracer/FiberPredictionNormals.cpp
+    src/fiber_tracer/FiberRibbonCrossings.cpp
     src/fiber_tracer/FiberTraceWindingBeliefPropagation.cpp
     src/fiber_tracer/FiberTraceWindingLeastSquares.cpp
     src/fiber_tracer/FiberTraceWindingOrderedCuts.cpp
@@ -197,6 +207,28 @@ add_library(vc_fiber_tracer
 )
 target_link_libraries(vc_fiber_tracer PUBLIC vc_core vc_lasagna PRIVATE Eigen3::Eigen Ceres::ceres)
 target_link_libraries(vc_fiber_tracer PRIVATE ${CMAKE_DL_LIBS})
+
+# Scaffold winding solves for the fiber map: store loading, manual link and
+# measured arc assembly, the LEMON min-cost-flow solve and its residual
+# analysis. No Qt, no sampling; VC3D and the CLI call the same library.
+add_library(vc_fiber_graph_solve
+    src/fiber_graph/ScaffoldGraph.cpp
+    src/fiber_graph/ScaffoldCache.cpp
+    src/fiber_graph/ScaffoldNormals.cpp
+    src/fiber_graph/ScaffoldConstraints.cpp
+    src/fiber_graph/ScaffoldFieldComparison.cpp
+    src/fiber_graph/ScaffoldWindingSolve.cpp
+    src/fiber_graph/ScaffoldUv.cpp
+    src/fiber_graph/CrossingPlanes.cpp
+    src/fiber_graph/ScaffoldCycles.cpp
+    src/fiber_graph/ScaffoldSolveRuns.cpp
+    src/fiber_graph/FiberCacheBuild.cpp
+)
+target_include_directories(vc_fiber_graph_solve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(vc_fiber_graph_solve PUBLIC cxx_std_20)
+target_link_libraries(vc_fiber_graph_solve PUBLIC vc_core vc_fiber_tracer vc_object_store::vc_geometry
+    PRIVATE nlohmann_json::nlohmann_json Eigen3::Eigen vc_reader::catalog)
+set_target_properties(vc_fiber_graph_solve PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Optional backend; CPU builds do not need a CUDA toolkit.
 option(VC_BUILD_FIBER_CHUNK_CUDA "Build resident CUDA chunk tracing backend" OFF)

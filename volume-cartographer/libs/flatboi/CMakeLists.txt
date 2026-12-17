@@ -8,11 +8,23 @@ include(FetchContent)
 # 2.5–3× and runs ~8× faster end-to-end. Pulled via FetchContent because no
 # distro currently packages PaStiX 6.
 set(FLATBOI_PASTIX_TAG "v6.4.0" CACHE STRING "PaStiX tag to fetch")
-FetchContent_Declare(pastix
-    GIT_REPOSITORY https://gitlab.inria.fr/solverstack/pastix.git
-    GIT_TAG        ${FLATBOI_PASTIX_TAG}
-    GIT_SUBMODULES_RECURSE TRUE
-)
+if(FLATBOI_PASTIX_TAG STREQUAL "v6.4.0")
+    # The official release includes spm and the recursive CMake submodules.
+    # Use its verified HTTPS archive so unattended builds do not depend on
+    # the Git server's availability. Keep the same solver version.
+    FetchContent_Declare(pastix
+        URL https://files.inria.fr/pastix/releases/v6/pastix-6.4.0.tar.gz
+        URL_HASH SHA256=891d426188eed56c1075fb34d2d80132593a1536ffc05cf333567f68a4811e55
+        TLS_VERIFY TRUE
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+else()
+    FetchContent_Declare(pastix
+        GIT_REPOSITORY https://gitlab.inria.fr/solverstack/pastix.git
+        GIT_TAG        ${FLATBOI_PASTIX_TAG}
+        GIT_SUBMODULES_RECURSE TRUE
+    )
+endif()
 set(PASTIX_INT64           OFF CACHE BOOL "" FORCE)
 set(PASTIX_WITH_PARSEC     OFF CACHE BOOL "" FORCE)
 set(PASTIX_WITH_STARPU     OFF CACHE BOOL "" FORCE)

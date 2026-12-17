@@ -13,6 +13,14 @@ set(srcs
     CState.hpp
     Keybinds.cpp
     Keybinds.hpp
+    KeybindsSheet.cpp
+    KeybindsSheet.hpp
+    CommandCatalog.cpp
+    CommandCatalog.hpp
+    CommandPalette.cpp
+    CommandPalette.hpp
+    StoreCommands.cpp
+    StoreCommands.hpp
     CWindow.cpp
     FiberCollectionGenerator.cpp
     FiberCollectionGeneratorDialog.cpp
@@ -68,6 +76,7 @@ set(srcs
     LineAnnotationFiberDeletion.hpp
     FiberNameDisplay.cpp
     FiberNameDisplay.hpp
+    FiberMapBenchmark.cpp
     FiberMapWorkspace.cpp
     FiberMapWorkspace.hpp
     ProjectWorkspace.cpp
@@ -80,6 +89,10 @@ set(srcs
     FiberMapGapField.hpp
     FiberMapKollesis.cpp
     FiberMapKollesis.hpp
+    FiberMapScaffoldSolve.cpp
+    FiberMapScaffoldSolve.hpp
+    FiberMapScaffoldRanking.cpp
+    FiberMapScaffoldRanking.hpp
     FiberNetworkLayout.cpp
     FiberMapAutoLink.cpp
     FiberNetworkLayout.hpp
@@ -141,8 +154,13 @@ set(srcs
     elements/ViewerStatsBar.cpp
     elements/ViewerStatsBar.hpp
     elements/GrowOnlyLabel.hpp
+    elements/PaneBorder.hpp
+    elements/DataActivityIndicator.hpp
+    elements/SpinBoxFit.hpp
     elements/ViewerSplitGrid.cpp
     elements/ViewerSplitGrid.hpp
+    SettingsFilter.cpp
+    SettingsFilter.hpp
     SettingsDialog.cpp
     SurfaceTreeWidget.hpp
     SurfaceTreeWidget.cpp
@@ -428,6 +446,7 @@ target_link_libraries(vc3d_app PUBLIC
     vc_fiber_view
     vc_lasagna
     vc_fiber_tracer
+    vc_fiber_graph_solve
     vc_tracer
     Ceres::ceres
     Qt6::Core

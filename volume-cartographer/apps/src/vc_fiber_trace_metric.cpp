@@ -1,3 +1,4 @@
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include "vc/core/util/CudaSampling.hpp"
 #include "FiberTraceEvaluationCli.hpp"
 #include <vc_reader/zarr.hpp>
@@ -26,7 +27,6 @@ struct CliOptions {
     std::string fiberManifest;
     std::filesystem::path fiberJson;
     std::string normalManifest;
-    std::filesystem::path remoteCacheDir;
     std::optional<double> voxelSizeUm;
     double errorThresholdBaseVoxels = 20.0;
     size_t cacheBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -48,7 +48,6 @@ void printUsage(const char* argv0)
         << " --normal-manifest <lasagna.lasagna.json> [options]\n\n"
         << "Options:\n"
         << "  --normal-manifest PATH          required Lasagna normal manifest for tangent/normal smoothness\n"
-        << "  --remote-cache-dir PATH         required for remote HTTP/S3 Lasagna manifests\n"
         << "  --voxel-size-um N               base-voxel size in micrometers for err/m output\n"
         << "  --inference-scaledown-power N   prediction output scaledown relative to trace voxels, as 2^N [2]\n"
         << "  --step-voxels N                 trace step in manifest trace voxels [4]\n"
@@ -70,7 +69,7 @@ void printUsage(const char* argv0)
         << "  --cumulative-smoothness-tangent-weight N cumulative tangent smoothing weight [2]\n"
         << "  --max-step-factor N             max steps as factor of CP span [3]\n"
         << "  --error-threshold-base-voxels N restart threshold at target plane [20]\n"
-        << "  --cache-gib N                   per-channel memory-cache budget [8]\n"
+        << "  --cache-gib N                   decoded-chunk memory budget of the run [8]\n"
         << "  --quiet                         suppress progress line\n"
         << vc::cuda::toolOptionsHelp();
 }
@@ -140,8 +139,7 @@ CliOptions parseArgs(int argc, char** argv)
             options.normalManifest =
                 requireValue(i, argc, argv, "normal-manifest");
         } else if (arg == "--remote-cache-dir") {
-            options.remoteCacheDir =
-                requireValue(i, argc, argv, "remote-cache-dir");
+            vc::settings::rejectCacheRootSetting("--remote-cache-dir");
         } else if (arg == "--voxel-size-um") {
             options.voxelSizeUm =
                 parseDouble(requireValue(i, argc, argv, "voxel-size-um"),
@@ -280,12 +278,6 @@ CliOptions parseArgs(int argc, char** argv)
             "--normal-manifest is required; pass the Lasagna normal manifest used for "
             "tangent/normal smoothness");
     }
-    const bool usesRemoteManifest =
-        vcr::zarr::isRemote(options.fiberManifest) ||
-        vcr::zarr::isRemote(options.normalManifest);
-    if (usesRemoteManifest && options.remoteCacheDir.empty()) {
-        failOption("remote Lasagna manifests require --remote-cache-dir");
-    }
     return options;
 }
 
@@ -327,8 +319,10 @@ int main(int argc, char** argv)
             return runFiberTraceEvaluationCli(argc, argv);
         const CliOptions options = parseArgs(argc, argv);
 
+        // --cache-gib sets the process memory cache every dataset below is
+        // linked to; remote data is cached under the global VC3D cache root.
+        vcr::cache::configureProcessCaches({.memoryBytes = options.cacheBytes});
         vc::lasagna::LasagnaDatasetOpenOptions datasetOptions;
-        datasetOptions.remoteCacheRoot = options.remoteCacheDir;
 
         const auto openedDataset = vc::lasagna::LasagnaDataset::openLocation(
             options.fiberManifest,
@@ -338,24 +332,17 @@ int main(int argc, char** argv)
                 openedDataset.manifest(),
                 options.inferenceScaledownPower);
         const double workingToBaseScale = traceScales.traceToBaseScale;
-        auto predictionManifest = openedDataset.manifest();
-        predictionManifest.workingToBaseScale = workingToBaseScale;
-        const vc::lasagna::LasagnaDataset dataset(std::move(predictionManifest));
-        const vc::fiber_tracer::FiberPredictionField predictions(
-            dataset,
-            options.cacheBytes);
+        const vc::lasagna::LasagnaDataset dataset = openedDataset.atWorkingScale(workingToBaseScale);
+        const vc::fiber_tracer::FiberPredictionField predictions(dataset);
 
         std::optional<vc::lasagna::LasagnaDataset> normalDataset;
         std::optional<vc::lasagna::LasagnaNormalSampler> normalSampler;
         vc::lasagna::LasagnaDatasetOpenOptions normalDatasetOptions;
         normalDatasetOptions.workingToBaseScale = workingToBaseScale;
-        normalDatasetOptions.remoteCacheRoot = options.remoteCacheDir;
         normalDataset.emplace(vc::lasagna::LasagnaDataset::openLocation(
             options.normalManifest,
             normalDatasetOptions));
-        normalSampler.emplace(
-            *normalDataset,
-            vc::lasagna::LasagnaNormalSamplerOptions{options.cacheBytes});
+        normalSampler.emplace(*normalDataset);
         const vc::lasagna::NormalSampler* normalSamplerPtr = &*normalSampler;
 
         const auto fiber = vc::fiber_tracer::loadFiberJson(options.fiberJson);

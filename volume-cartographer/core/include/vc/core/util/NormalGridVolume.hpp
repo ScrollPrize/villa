@@ -6,6 +6,7 @@
 #include <optional>
 #include <filesystem>
 
+#include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <nlohmann/json.hpp>
 
@@ -48,8 +49,16 @@ namespace vc::core::util {
             std::string lastFetchError;
         };
 
+        // How a streamed store's slices are read: as configured (range reads
+        // when VC_NORMAL_GRID_RANGE_READS=1), or always whole, for a reader
+        // that reads every path of the slices it visits, which range reads
+        // cannot save anything for.
+        enum class Reads { AsConfigured, Whole };
+
         explicit NormalGridVolume(const std::string& path);
         NormalGridVolume(const std::string& path, int level);
+        NormalGridVolume(const std::string& path, Reads reads);
+        NormalGridVolume(const std::string& path, int level, Reads reads);
         ~NormalGridVolume();
         NormalGridVolume(NormalGridVolume&&) noexcept;
         NormalGridVolume& operator=(NormalGridVolume&&) noexcept;
@@ -62,10 +71,28 @@ namespace vc::core::util {
 
         std::optional<GridQueryResult> query(const cv::Point3f& point, int plane_idx) const;
         std::shared_ptr<const GridStore> query_nearest(const cv::Point3f& point, int plane_idx) const;
-        std::shared_ptr<const GridStore> get_grid(int plane_idx, int slice_idx) const;
+        // The slice query_nearest reads for this point (-1 for a bad plane).
+        // A slice's grid is immutable, so (volume, plane, slice) identifies its
+        // contents even when the cache evicts and reloads the GridStore.
+        int nearest_slice_index(const cv::Point3f& point, int plane_idx) const;
+        // Null when the store lacks the slice or fetching it failed; `fetch_failed`
+        // tells the two apart, also for a failure cached earlier.
+        std::shared_ptr<const GridStore> get_grid(int plane_idx, int slice_idx,
+                                                  bool* fetch_failed = nullptr) const;
         CacheStats cacheStats() const;
         void resetCacheStats() const;
+        // With range reads, reads of slices that failed for good: a region that
+        // could not be fetched, a slice that changed since it was first read,
+        // or one read whole (it has no exact version) whose download failed.
+        // The query answered with no paths then, and a caller must not take
+        // that for an empty region: GrowPatch checks this before it saves a
+        // patch, and the tools that publish results from normal grids check it
+        // before they publish.
+        uint64_t readFailures() const;
         double coordinateScale() const;
+        // Distance between the stored slices of a plane, in grid coordinates
+        // (divide by coordinateScale() for voxels).
+        int sliceSpacing() const;
         double outputSpiralStep() const;
         int level() const;
 
@@ -76,5 +103,22 @@ namespace vc::core::util {
         struct pimpl;
         std::unique_ptr<pimpl> pimpl_;
     };
+
+// Distance, in voxels, from each valid cell to the nearest sheet line the
+// normal grids hold in the stored slices within max_dist of it (the smallest
+// over the XY, XZ and YZ planes; the distance includes the cell's offset from
+// the slice). Small where the scan's surface prediction runs through the cell,
+// large where it predicts nothing nearby (damage, cracks, gaps between wraps).
+// Cells farther than max_dist, and invalid cells, get max_dist. Only cells
+// with mask != 0 are measured when a mask is given.
+// A slice that could not be read (a failed fetch, a damaged file) is not the
+// same as a slice without sheets: when one lies nearer a cell than the
+// distance found for it, `error` (if given) receives that failure, and the
+// distances are then not meaningful. Without `error`, it is thrown after the loop.
+cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
+                                     const NormalGridVolume& normal_grids,
+                                     float max_dist = 16.f,
+                                     const cv::Mat_<uchar>& mask = cv::Mat_<uchar>(),
+                                     std::string* error = nullptr);
 
 } // namespace vc::core::util

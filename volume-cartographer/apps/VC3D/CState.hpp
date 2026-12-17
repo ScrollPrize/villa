@@ -54,7 +54,14 @@ class CState : public QObject
     Q_OBJECT
 
 public:
-    // cacheBytes sizes the opened volumes' memory cache (0: the RAM cache setting).
+    // Store readers one bulk read (a fiber read's decode) may work on at
+    // once. Stores are opened with this many reader connections beyond the
+    // store's own default, so those workers never wait on the viewer's.
+    static constexpr std::size_t kStoreReadWorkers = 8;
+    // cacheBytes is the budget of the process memory cache (0: the RAM cache
+    // setting), set by the first state of the process; every volume and
+    // Lasagna dataset the application opens shares that cache
+    // (vcr::cache::processMemoryCache).
     explicit CState(QObject* parent = nullptr, CState* objectStoreOwner = nullptr, std::size_t cacheBytes = 0);
     ~CState();
 
@@ -62,6 +69,11 @@ public:
     std::shared_ptr<vc::objects::ObjectStoreSession> objectStoreSession() const { return _objectStoreSession; }
     // The opened volume levels the tools sample, shared with the object-store owner's windows.
     std::shared_ptr<OpenedVolumes> openedVolumes() const { return _openedVolumes; }
+    // Tell the opened volumes which data stream (raw, Lasagna, fibre) each
+    // project volume is, from its tags and the project's datasets. Call after
+    // any change to the project's volumes, their tags or its datasets, before
+    // a reader can be acquired for the changed state. GUI thread.
+    void publishVolumeStreams();
     // Decoded surface geometry kept for every store VC3D opens (all workspaces),
     // up to the surface geometry cache setting; re-read after Settings change.
     static std::shared_ptr<vc::objects::SurfaceTileCache> surfaceGeometryCache();
@@ -70,8 +82,21 @@ public:
     static QString storeAuthor();
     // Whether the username setting names an author (set, and not "anon").
     static bool storeAuthorConfigured();
+    // Every registration the stores of this project resolve through besides
+    // their own records: the cached catalog's and the project's Lasagna
+    // base-shape relations. Rebuilt when the project changes; null when there
+    // is nothing to add. The one graph: nothing else assembles registrations.
+    [[nodiscard]] std::shared_ptr<const vcr::catalog::RegistrationGraph> registrationGraph() const
+    {
+        return _registrationGraph;
+    }
     // Open Options for attaching stores to the viewer's session.
-    static vc::objects::OpenOptions storeOpenOptions(const QString& author, bool readOnly);
+    // `registrations`: the graph the store resolves through besides its own
+    // records (CState::registrationGraph()). Null opens with the cached
+    // catalog alone, which is right for a store opened outside a project.
+    static vc::objects::OpenOptions storeOpenOptions(
+        const QString& author, bool readOnly,
+        const std::shared_ptr<const vcr::catalog::RegistrationGraph>& registrations = {});
     static vc::objects::HostedSessionOptions hostedOptions(const QString& author);
 
     // Project references are stable IDs; attachments exist only for available stores.
@@ -121,11 +146,41 @@ public:
     std::shared_ptr<Volume> currentVolume() const;
     std::string currentVolumeId() const;
     void setCurrentVolume(std::shared_ptr<Volume> vol);
-    // The volume the current volume's annotations are kept in
-    // (vc::project::annotationVolume); nothing without a volume.
+    // --- Reference frame ---
+    // The project's reference frame (vc::project::referenceVolume): the
+    // full-resolution voxels of its highest-resolution volume. The world of
+    // every view, the target of every store query and the coordinates of new
+    // objects - whichever volume is shown; nothing without a project volume.
     const std::optional<vc::project::AnnotationVolume>& annotationVolume() const { return _annotationVolume; }
+    // Where a project volume lies in the reference frame.
+    struct VolumePlacement {
+        // Reference voxels to the volume's working voxels.
+        vcr::catalog::Affine fromReference;
+        // Why no registration places the volume (it is then shown at the
+        // identity); empty for a placed volume.
+        QString issue;
+    };
+    VolumePlacement volumePlacement(const Volume& volume) const;
+    // The box of the volume's voxels in the reference frame.
+    Rect3D volumeBounds(const Volume& volume) const;
+    // `point` (reference voxels) kept inside that box.
+    cv::Vec3f clampedToVolume(const Volume& volume, cv::Vec3f point) const;
+    // The size of a reference voxel, when the reference volume states one:
+    // what every length shown in physical units is derived from.
+    std::optional<double> referenceVoxelSizeUm() const
+    {
+        return _annotationVolume ? _annotationVolume->voxelSizeUm : std::nullopt;
+    }
+    // The transforms every placement and store read of this project resolves
+    // through: the store's (its records, route choices and the registration
+    // graph it was opened with), else the registration graph alone.
+    vc::objects::VolumeTransforms volumeTransforms() const;
+    // Follow the project's volumes after one was added, removed or reopened:
+    // rebuild the registration graph the stores resolve through when the
+    // volumes changed, and place every volume in the reference frame.
+    void refreshReferenceFrame() { updateReferenceFrame(); }
 
-    // Public bounds use current-volume XYZ; storage uses annotation-volume XYZ.
+    // Focus bounds, in reference voxels.
     std::optional<Rect3D> focusBounds() const;
     std::optional<Rect3D> activeFocusBounds() const;
     // The active bounds in the annotation volume's voxels.
@@ -160,7 +215,9 @@ public:
     void closeAll(const std::function<void()>& afterSave = {});
 
     // --- Surfaces (inlined from CSurfaceCollection) ---
-    void setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend = false, bool isEditUpdate = false);
+    enum class SurfaceDraftMode { Automatic, Full, KeepExisting };
+    void setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend = false,
+                    bool isEditUpdate = false, SurfaceDraftMode draftMode = SurfaceDraftMode::Automatic);
     // While an edit session publishes the open surface's changed rectangles to
     // its draft itself, edit updates do not re-draft the whole surface.
     void setActiveSurfaceEditing(bool editing) { _activeSurfaceEditing = editing; }
@@ -193,6 +250,8 @@ signals:
     // The stores beside the project, or the store a kind is routed to, changed.
     void storeRoutesChanged();
     void vpkgChanged(std::shared_ptr<VolumePkg> vpkg);
+    // The reference frame or a volume's placement in it changed.
+    void referenceFrameChanged();
     // An umbilicus was committed, or a store was attached or detached.
     void umbilicusChanged();
     // The open surface has a draft recovered from an earlier session; it
@@ -209,16 +268,18 @@ signals:
     void poiChanged(std::string, POI*);
 
 private:
-    void updateAnnotationVolume();
+    void updateReferenceFrame();
     // The open ("segmentation") surface is in memory: while open it is a
     // draft of the session (in the current volume's voxels), so store
     // queries read it there rather than from its store.
     // `saved`: the surface holds its committed geometry (just opened), so its
     // draft needs no checkpoint until it changes.
-    void draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved = false);
+    void draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved = false, bool fullChannels = false);
     std::string _activeSurfaceDraft;
     SessionDrafts* _sessionDrafts = nullptr;
     bool _activeSurfaceEditing = false;
+    // A blocked transform is displayed without replacing its source draft.
+    bool _segmentationPreviewOnly = false;
 
     void restoreStoreRoutes();
     std::optional<vc::objects::AttachmentIdentity> attachedAt(const std::filesystem::path& path) const;
@@ -229,9 +290,13 @@ private:
     std::map<std::string, vc::objects::AttachmentIdentity> _storeReferences;
     QString _objectStoreObservationError;
     std::shared_ptr<VolumePkg> _vpkg;
+    std::shared_ptr<const vcr::catalog::RegistrationGraph> _registrationGraph;
+    // The project volumes _registrationGraph was built from.
+    std::string _registrationGraphVolumes;
     std::shared_ptr<Volume> _currentVolume;
 
     std::optional<vc::project::AnnotationVolume> _annotationVolume;
+    std::map<std::string, VolumePlacement> _volumePlacements;  // by volume id
     std::optional<Rect3D> _focusBounds; // In the annotation volume, independent of pyramid level.
     bool _focusBoundsEnabled = false;
     uint64_t _focusBoundsRevision = 0;

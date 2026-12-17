@@ -1,0 +1,69 @@
+{
+ "version": 1,
+ "common": {
+  "workers": 32
+ },
+ "stages": {
+  "sign": {
+   "classification": "run",
+   "devices": "4",
+   "gpu_manager": {
+    "exclusive": false,
+    "vram_bytes_per_gpu": 34359738368,
+    "socket": "/home/hendrik/.local/run/villa-gpu-manager-wgraph/manager.sock",
+    "cpu_cores": 16
+   },
+   "workers": 32,
+   "priors": "/home/hendrik/villa_super/features/wgraph-lemon/local/paris4/v4/signs/renormal/fused1_priors.json",
+   "winding_distance_weight": "inverse_square",
+   "crossing_filter": false,
+   "region": [
+    0,
+    0,
+    18500,
+    40000,
+    40000,
+    19500
+   ],
+   "consensus_output": "vis/r_fused1",
+   "consensus_cell": 256,
+   "consensus_min_crossings": 1,
+   "folds": {
+    "path": "/data/shared/hendrik/PHercParis4-folds-2026-12-15/folds.zarr/fold",
+    "dilate": 1
+   }
+  },
+  "winding": {
+   "optimizer": "irls",
+   "classification": "run",
+   "normal_sign": "run",
+   "umbilicus": "/home/hendrik/villa_super/features/wgraph-lemon/local/paris4/umbilicus_paris4.vc_umbilicus.json",
+   "weights": {
+    "parallel": 0.1,
+    "perpendicular": 1.0,
+    "sign": 3.0,
+    "enclosure": 0.0,
+    "manual": 0.0
+   },
+   "normal_dot_weight_power": 2,
+   "winding_distance_weight": "inverse_square",
+   "devices": "4",
+   "gpu_manager": {
+    "exclusive": false,
+    "vram_bytes_per_gpu": 34359738368,
+    "socket": "/home/hendrik/.local/run/villa-gpu-manager-wgraph/manager.sock",
+    "cpu_cores": 16
+   },
+   "workers": 32,
+   "crossing_filter": false,
+   "region": [
+    0,
+    0,
+    18500,
+    40000,
+    40000,
+    19500
+   ]
+  }
+ }
+}

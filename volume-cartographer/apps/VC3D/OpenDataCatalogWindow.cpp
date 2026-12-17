@@ -67,6 +67,10 @@ constexpr int kSampleTableInitialWidth = 940;
 constexpr int kDetailsInitialWidth = 520;
 constexpr int kRepresentationVolumeIndexRole = Qt::UserRole;
 constexpr int kRepresentationArtifactIndexRole = Qt::UserRole + 1;
+// Volumes tree: every row carries its volume index; an encoding child row also
+// carries its artifact index.
+constexpr int kVolumeIndexRole = Qt::UserRole;
+constexpr int kVolumeArtifactIndexRole = Qt::UserRole + 1;
 
 class OverviewPhotoLabel : public QLabel {
 public:
@@ -274,14 +278,68 @@ QString representationParameters(const vcr::catalog::OpenDataArtifact& artifact)
     return details.empty() ? QStringLiteral("—") : qstr(details.dump());
 }
 
+// How a source volume's chunks are published: "raw", or the Delta3D codec with
+// its version, predictor, quantization and chunk size.
+QString sourceVolumeEncoding(const vcr::catalog::OpenDataArtifact& artifact)
+{
+    const auto codec = vcr::catalog::sourceVolumeCodec(artifact);
+    if (codec.empty()) return QObject::tr("raw");
+    QStringList parts{QString::fromUtf8(codec.data(), int(codec.size()))};
+    if (!artifact.delta3dVersion.empty()) parts.push_back("v" + qstr(artifact.delta3dVersion));
+    if (!artifact.predictor.empty()) parts.push_back(qstr(artifact.predictor));
+    if (artifact.quant) parts.push_back(QObject::tr("quant %1").arg(*artifact.quant));
+    if (artifact.chunkSize) parts.push_back(QObject::tr("chunk %1").arg(*artifact.chunkSize));
+    return parts.join(QStringLiteral(", "));
+}
+
+// The published name of a source volume: the last component of its URL.
+QString sourceVolumeFilename(const vcr::catalog::OpenDataArtifact& artifact)
+{
+    auto url = qstr(artifact.url());
+    while (url.endsWith('/')) url.chop(1);
+    return url.mid(url.lastIndexOf('/') + 1);
+}
+
+constexpr int kVolumeColumns = 11;
+constexpr int kVolumeEncodingColumn = 7;
+constexpr int kVolumeNormalGridsColumn = 8;
+constexpr int kVolumeExportDateColumn = 9;
+constexpr int kVolumeSourceFilenameColumn = 10;
+
 QStringList volumeCells(const std::filesystem::path& remoteRoot,
                         const vcr::catalog::OpenDataSample& sample, const vcr::catalog::OpenDataVolume& volume)
 {
+    const auto sources = vcr::catalog::sourceVolumeArtifacts(volume);
+    const QString encoding = sources.size() >= 2 ? QObject::tr("%n encodings", nullptr, int(sources.size()))
+                           : sources.size() == 1 ? sourceVolumeEncoding(volume.artifacts[sources.front()])
+                                                 : QStringLiteral("—");
     return {qstr(volume.id), qstr(volume.scanId), qstr(volume.suffix),
             optionalNumber(volume.pixelSizeUm), optionalNumber(volume.energyKeV, 'f', 1),
-            optionalNumber(volume.detectorDistanceMm, 'f', 1), qstr(volume.dataFormat),
+            optionalNumber(volume.detectorDistanceMm, 'f', 1), qstr(volume.dataFormat), encoding,
             normalGridsStatusDisplay(remoteRoot, sample.id, volume), qstr(volume.createdAt),
             volumeSourceFilename(volume)};
+}
+
+// A child row under a volume published in several encodings: only what differs
+// between them (codec, encoding parameters, export date, published name).
+QStringList sourceVolumeCells(const vcr::catalog::OpenDataArtifact& artifact)
+{
+    QStringList cells(kVolumeColumns);
+    const auto codec = vcr::catalog::sourceVolumeCodec(artifact);
+    cells[0] = codec.empty() ? QObject::tr("raw zarr") : QString::fromUtf8(codec.data(), int(codec.size()));
+    cells[kVolumeEncodingColumn] = sourceVolumeEncoding(artifact);
+    cells[kVolumeExportDateColumn] = artifact.creation.date.empty() ? QStringLiteral("—") : qstr(artifact.creation.date);
+    cells[kVolumeSourceFilenameColumn] = sourceVolumeFilename(artifact);
+    return cells;
+}
+
+template <typename Parent>
+QTreeWidgetItem* treeRow(Parent* parent, const QStringList& cells)
+{
+    auto* row = new QTreeWidgetItem(parent, cells);
+    for (int col = 0; col < cells.size(); ++col)
+        row->setToolTip(col, cells[col]);
+    return row;
 }
 
 QStringList representationCells(const vcr::catalog::OpenDataVolume& volume, const vcr::catalog::OpenDataArtifact& artifact,
@@ -375,10 +433,16 @@ QString catalogTabStyle(const QPalette& palette)
 } // namespace
 
 OpenDataCatalogWindow::OpenDataCatalogWindow(QWidget* parent)
-    : QDialog(parent)
+    : OpenDataCatalogWindow(std::string(vcr::catalog::kDefaultManifestUrl), parent)
+{
+}
+
+OpenDataCatalogWindow::OpenDataCatalogWindow(std::string manifestUrl, QWidget* parent)
+    : QDialog(parent), _manifestUrl(std::move(manifestUrl))
 {
     buildUi();
-    loadCachedManifestIfAvailable();
+    if (const auto cached = vcr::catalog::cachedManifest(_cacheFile))
+        applyManifest(*cached, QString::fromUtf8(_cacheFile.u8string().c_str()), true);
     reloadManifest();
 }
 
@@ -427,7 +491,7 @@ void OpenDataCatalogWindow::setRefreshSampleHandler(RefreshSampleHandler handler
 
 void OpenDataCatalogWindow::createSelectedProject()
 {
-    if (_manifestRefreshPending || !selectedSample() || !_createProjectHandler) return;
+    if (!projectActionsReady() || !selectedSample() || !_createProjectHandler) return;
     // Snapshot indices and metadata while the modal dialog is open.
     const auto sample = *selectedSample();
     const auto remoteRoot = vc3d::remoteCachePathFs();
@@ -462,24 +526,28 @@ void OpenDataCatalogWindow::createSelectedProject()
     layout->addLayout(form);
     auto* tabs = new QTabWidget(&dialog);
     layout->addWidget(tabs, 1);
-    auto makeTree = [&](const QString& label, const QTableWidget* catalog) {
+    // A checkbox tree with the catalog view's columns, in its order and widths.
+    auto makeTree = [&](const QString& label, const QStringList& headers, const QHeaderView* catalog) {
         auto* tree = new QTreeWidget(tabs);
-        QStringList headers;
-        for (int i = 0; i < catalog->columnCount(); ++i)
-            headers.push_back(catalog->horizontalHeaderItem(i)->text());
         tree->setHeaderLabels(headers);
         tree->header()->setStretchLastSection(false);
-        for (int visual = 0; visual < catalog->columnCount(); ++visual) {
-            const int logical = catalog->horizontalHeader()->logicalIndex(visual);
+        for (int visual = 0; visual < headers.size(); ++visual) {
+            const int logical = catalog->logicalIndex(visual);
             tree->header()->moveSection(tree->header()->visualIndex(logical), visual);
-            tree->setColumnWidth(logical, std::clamp(catalog->columnWidth(logical), 90, 360));
+            tree->setColumnWidth(logical, std::clamp(catalog->sectionSize(logical), 90, 360));
         }
         tree->setColumnWidth(0, 260);
         tabs->addTab(tree, label);
         return tree;
     };
-    auto* volumeTree = makeTree(tr("Volumes"), _volumesTable);
-    auto* representationTree = makeTree(tr("Representations"), _representationsTable);
+    QStringList volumeHeaders, representationHeaders;
+    for (int i = 0; i < _volumesTree->columnCount(); ++i)
+        volumeHeaders.push_back(_volumesTree->headerItem()->text(i));
+    for (int i = 0; i < _representationsTable->columnCount(); ++i)
+        representationHeaders.push_back(_representationsTable->horizontalHeaderItem(i)->text());
+    auto* volumeTree = makeTree(tr("Volumes"), volumeHeaders, _volumesTree->header());
+    auto* representationTree =
+        makeTree(tr("Representations"), representationHeaders, _representationsTable->horizontalHeader());
     auto group = [](QTreeWidget* tree, const QString& label) {
         auto* item = new QTreeWidgetItem(tree, {label});
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsAutoTristate);
@@ -495,6 +563,9 @@ void OpenDataCatalogWindow::createSelectedProject()
         return item;
     };
     std::vector<std::pair<QTreeWidgetItem*, std::string>> volumes;
+    // The checkbox that stands for each source artifact: its own child row when
+    // the volume is published in several encodings, else the volume's row.
+    std::vector<std::pair<QTreeWidgetItem*, OpenDataSourceArtifactRef>> sourceArtifacts;
     std::vector<std::pair<QTreeWidgetItem*, vcr::catalog::OpenDataRepresentationRef>> representations;
     auto* sourceGroup = group(volumeTree, tr("Source volumes"));
     for (std::size_t row = 0; row < sample.volumes.size(); ++row) {
@@ -502,7 +573,18 @@ void OpenDataCatalogWindow::createSelectedProject()
         if (std::none_of(volume.artifacts.begin(), volume.artifacts.end(),
                         [](const auto& a) { return !vcr::catalog::classifyDerivedRepresentation(a) && a.hasResolvedUrl(); }))
             continue;
-        volumes.emplace_back(leaf(sourceGroup, volumeCells(remoteRoot, sample, volume)), volume.id);
+        auto* volumeItem = leaf(sourceGroup, volumeCells(remoteRoot, sample, volume));
+        volumes.emplace_back(volumeItem, volume.id);
+        const auto sources = vcr::catalog::sourceVolumeArtifacts(volume);
+        if (sources.size() >= 2) {
+            volumeItem->setFlags(volumeItem->flags() | Qt::ItemIsAutoTristate);
+            for (const auto index : sources)
+                sourceArtifacts.emplace_back(leaf(volumeItem, sourceVolumeCells(volume.artifacts[index])),
+                                             OpenDataSourceArtifactRef{row, index});
+        } else {
+            for (const auto index : sources)
+                sourceArtifacts.emplace_back(volumeItem, OpenDataSourceArtifactRef{row, index});
+        }
     }
     QMap<QString, QTreeWidgetItem*> groups;
     const auto refs = vcr::catalog::derivedRepresentations(sample);
@@ -563,9 +645,13 @@ void OpenDataCatalogWindow::createSelectedProject()
     if (dialog.exec() != QDialog::Accepted) return;
     OpenDataResourceSelection selection;
     selection.rawVolumeIds.emplace();
+    selection.rawVolumeArtifacts.emplace();
     selection.representations.emplace();
+    // A volume with some of its encodings checked is partially checked.
     for (const auto& [item, id] : volumes)
-        if (item->checkState(0) == Qt::Checked) selection.rawVolumeIds->push_back(id);
+        if (item->checkState(0) != Qt::Unchecked) selection.rawVolumeIds->push_back(id);
+    for (const auto& [item, ref] : sourceArtifacts)
+        if (item->checkState(0) == Qt::Checked) selection.rawVolumeArtifacts->push_back(ref);
     for (const auto& [item, ref] : representations)
         if (item->checkState(0) == Qt::Checked) selection.representations->push_back(ref);
     const OpenDataNewProject project{QFileInfo(path->text()).absoluteFilePath().toStdString(),
@@ -587,6 +673,7 @@ void OpenDataCatalogWindow::buildUi()
     _segmentsOnlyCheck = new QCheckBox(tr("Segments"), this);
     _inkOnlyCheck = new QCheckBox(tr("Ink"), this);
     _refreshButton = new QPushButton(tr("Refresh"), this);
+    _refreshButton->setObjectName("refreshCatalog");
     _refreshButton->setToolTip(tr("Refresh the open-data catalog manifest from the remote source."));
     _refreshButton->setStatusTip(tr("Refreshes the open-data catalog listing, including samples, scans, volumes, representations, and segments."));
     topRow->addWidget(_searchEdit, 1);
@@ -597,6 +684,7 @@ void OpenDataCatalogWindow::buildUi()
 
     auto* splitter = new QSplitter(Qt::Horizontal, this);
     _sampleTable = new QTableWidget(splitter);
+    _sampleTable->setObjectName("catalogSamples");
     _sampleTable->setColumnCount(5);
     _sampleTable->setHorizontalHeaderLabels({
         tr("Sample ID"),
@@ -649,9 +737,12 @@ void OpenDataCatalogWindow::buildUi()
 
     auto* volumesPage = new QWidget(_tabs);
     auto* volumesLayout = new QVBoxLayout(volumesPage);
-    _volumesTable = new QTableWidget(volumesPage);
-    _volumesTable->setColumnCount(10);
-    _volumesTable->setHorizontalHeaderLabels({
+    // One row per catalog volume; a volume published in several encodings (raw
+    // and Delta3D) has a child row per encoding.
+    _volumesTree = new QTreeWidget(volumesPage);
+    _volumesTree->setObjectName("catalogVolumes");
+    _volumesTree->setColumnCount(kVolumeColumns);
+    _volumesTree->setHeaderLabels({
         tr("Volume ID"),
         tr("Scan ID"),
         tr("Suffix"),
@@ -659,16 +750,17 @@ void OpenDataCatalogWindow::buildUi()
         tr("Energy (keV)"),
         tr("Detector distance"),
         tr("Format"),
+        tr("Encoding"),
         tr("Normal grids"),
         tr("Export date"),
         tr("Source filename")
     });
-    _volumesTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    _volumesTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    _volumesTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    _volumesTable->horizontalHeader()->setStretchLastSection(true);
-    _volumesTable->horizontalHeader()->moveSection(9, 2);
-    _volumesTable->verticalHeader()->hide();
+    _volumesTree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    _volumesTree->setSelectionBehavior(QAbstractItemView::SelectRows);
+    _volumesTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    _volumesTree->setUniformRowHeights(true);
+    _volumesTree->header()->setStretchLastSection(true);
+    _volumesTree->header()->moveSection(kVolumeSourceFilenameColumn, 2);
     auto* volumeActions = new QHBoxLayout;
     _downloadNormalGridsButton = new QPushButton(tr("Download Normal Grids"), volumesPage);
     _downloadNormalGridsButton->setToolTip(
@@ -682,7 +774,7 @@ void OpenDataCatalogWindow::buildUi()
     volumeActions->addWidget(_copyVolumeUrlButton);
     volumeActions->addWidget(_attachVolumeButton);
     volumeActions->addWidget(_openVolumeUrlButton);
-    volumesLayout->addWidget(_volumesTable, 1);
+    volumesLayout->addWidget(_volumesTree, 1);
     volumesLayout->addLayout(volumeActions);
     _tabs->addTab(volumesPage, tr("Volumes"));
 
@@ -773,6 +865,7 @@ void OpenDataCatalogWindow::buildUi()
     _refreshSampleButton->setToolTip(tr("Re-read the published catalog into this sample's surface store: new and "
                                         "republished surfaces. Locally edited surfaces are preserved."));
     _openSampleButton = new QPushButton(tr("Open Sample"), this);
+    _openSampleButton->setObjectName("openCatalogSample");
     _createProjectButton = new QPushButton(tr("Create Project..."), this);
     _createProjectButton->setToolTip(tr("Choose resources for a new project"));
     QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
@@ -800,7 +893,7 @@ void OpenDataCatalogWindow::buildUi()
             });
     connect(_sampleTable->selectionModel(), &QItemSelectionModel::selectionChanged,
             this, &OpenDataCatalogWindow::updateSelectedSample);
-    connect(_volumesTable->selectionModel(), &QItemSelectionModel::selectionChanged,
+    connect(_volumesTree->selectionModel(), &QItemSelectionModel::selectionChanged,
             this, &OpenDataCatalogWindow::updateActionButtons);
     connect(_representationsTable->selectionModel(),
             &QItemSelectionModel::selectionChanged,
@@ -823,7 +916,7 @@ void OpenDataCatalogWindow::buildUi()
     connect(_attachRepresentationButton, &QPushButton::clicked, this, [this]() {
         const auto* sample = selectedSample();
         const auto ref = selectedRepresentation();
-        if (_manifestRefreshPending || !sample || !ref || !_attachRepresentationHandler ||
+        if (!projectActionsReady() || !sample || !ref || !_attachRepresentationHandler ||
             !canAttachRepresentation(*sample, *ref))
             return;
         // The full sample gives the attach its catalog context (source volumes,
@@ -872,14 +965,13 @@ void OpenDataCatalogWindow::reloadManifest()
     connect(_fetchWatcher, &QFutureWatcher<ManifestLoadResult>::finished,
             this, &OpenDataCatalogWindow::onFetchFinished);
 
-    const auto manifestUrl = std::string(vcr::catalog::kDefaultManifestUrl);
-    _fetchWatcher->setFuture(QtConcurrent::run([manifestUrl]() {
+    _fetchWatcher->setFuture(QtConcurrent::run([manifestUrl = _manifestUrl, cacheFile = _cacheFile]() {
         ManifestLoadResult result;
         result.sourceLabel = QString::fromStdString(manifestUrl);
         try {
-            auto loaded = vcr::catalog::loadCatalog(manifestUrl,
-                {vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)), true});
+            auto loaded = vcr::catalog::loadCatalog(manifestUrl, {cacheFile, true});
             result.manifest = std::move(loaded.manifest);
+            result.browseOnly = !loaded.onDisk;
             if (loaded.fromCache) result.sourceLabel += QStringLiteral(" (cached)");
             if (!loaded.warning.empty()) result.sourceLabel += QStringLiteral(": ") + QString::fromStdString(loaded.warning);
         } catch (const std::exception& e) {
@@ -895,42 +987,52 @@ void OpenDataCatalogWindow::onFetchFinished()
 {
     QFutureWatcher<ManifestLoadResult>* watcher = _fetchWatcher;
     _fetchWatcher = nullptr;
-    const ManifestLoadResult result = watcher->result();
+    ManifestLoadResult result = watcher->result();
     watcher->deleteLater();
+    if (result.error.isEmpty() && !result.browseOnly) {
+        applyManifest(std::move(result.manifest), result.sourceLabel, false);
+    } else {
+        // Project actions resolve through the current cache file. It may have
+        // changed or disappeared since the dialog last loaded it.
+        const auto cached = vcr::catalog::cachedManifest(_cacheFile);
+        if (cached) {
+            applyManifest(*cached, QString::fromUtf8(_cacheFile.u8string().c_str()), true);
+            setStatus(result.error.isEmpty()
+                ? tr("Using cached catalog. Live catalog from %1").arg(result.sourceLabel)
+                : tr("Using cached catalog. Live refresh failed: %1").arg(result.error));
+        } else if (result.error.isEmpty()) {
+            applyManifest(std::move(result.manifest), result.sourceLabel, false, true);
+        } else {
+            _browseOnly = _manifest.has_value();
+            auto status = tr("Live catalog refresh failed: %1").arg(result.error);
+            if (_browseOnly)
+                status += tr(". Showing previously loaded data in browse-only mode.");
+            setStatus(status);
+        }
+    }
     _manifestRefreshPending = false;
     setLoading(false);
-    if (!result.error.isEmpty()) {
-        if (_manifest) {
-            setStatus(tr("Using cached catalog. Live refresh failed: %1").arg(result.error));
-        } else {
-            setStatus(tr("Live catalog refresh failed: %1").arg(result.error));
-        }
-        return;
-    }
-
-    applyManifest(result.manifest, result.sourceLabel, false);
 }
 
-void OpenDataCatalogWindow::loadCachedManifestIfAvailable()
-{
-    const auto path = vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl));
-    if (!std::filesystem::is_regular_file(path)) {
-        return;
-    }
-    if (const auto manifest = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl))))
-        applyManifest(*manifest, qstr(path.string()), true);
-    else
-        setStatus(tr("Could not parse cached open-data manifest %1").arg(qstr(path.string())));
-}
-
-void OpenDataCatalogWindow::applyManifest(vcr::catalog::OpenDataManifest manifest, QString sourceLabel, bool fromCache)
+void OpenDataCatalogWindow::applyManifest(vcr::catalog::OpenDataManifest manifest, QString sourceLabel, bool fromCache,
+                                          bool browseOnly)
 {
     _manifest = std::move(manifest);
+    _browseOnly = browseOnly;
     populateSamples();
-    setStatus(tr("%1 catalog: %2 samples. Source: %3")
-                  .arg(fromCache ? tr("Cached") : tr("Live"))
-                  .arg(_manifest->samples.size())
-                  .arg(sourceLabel));
+    auto status = tr("%1 catalog: %2 samples. Source: %3")
+                      .arg(fromCache ? tr("Cached") : tr("Live"))
+                      .arg(_manifest->samples.size())
+                      .arg(sourceLabel);
+    if (_browseOnly)
+        status += tr(". Browse only: projects cannot be opened or changed until the catalog can be cached.");
+    setStatus(status);
+    updateActionButtons();
+}
+
+bool OpenDataCatalogWindow::projectActionsReady() const
+{
+    return !_manifestRefreshPending && !_browseOnly;
 }
 
 void OpenDataCatalogWindow::setStatus(const QString& text)
@@ -1050,14 +1152,24 @@ void OpenDataCatalogWindow::populateDetails(const vcr::catalog::OpenDataSample* 
     }
     _scansTable->resizeColumnsToContents();
 
-    _volumesTable->setRowCount(static_cast<int>(sample->volumes.size()));
-    for (int row = 0; row < static_cast<int>(sample->volumes.size()); ++row) {
-        const auto& volume = sample->volumes[static_cast<std::size_t>(row)];
-        setCatalogRow(_volumesTable, row, volumeCells(remoteRoot, *sample, volume));
-        _volumesTable->item(row, 0)->setData(Qt::UserRole, row);
+    _volumesTree->clear();
+    for (std::size_t row = 0; row < sample->volumes.size(); ++row) {
+        const auto& volume = sample->volumes[row];
+        auto* volumeItem = treeRow(_volumesTree, volumeCells(remoteRoot, *sample, volume));
+        volumeItem->setData(0, kVolumeIndexRole, static_cast<qulonglong>(row));
+        const auto sources = vcr::catalog::sourceVolumeArtifacts(volume);
+        if (sources.size() < 2) continue;
+        for (const auto index : sources) {
+            auto* child = treeRow(volumeItem, sourceVolumeCells(volume.artifacts[index]));
+            child->setData(0, kVolumeIndexRole, static_cast<qulonglong>(row));
+            child->setData(0, kVolumeArtifactIndexRole, static_cast<qulonglong>(index));
+        }
     }
-    _volumesTable->resizeColumnsToContents();
-    _volumesTable->setColumnWidth(9, std::min(_volumesTable->columnWidth(9), 420));
+    _volumesTree->expandAll();
+    for (int col = 0; col < _volumesTree->columnCount(); ++col)
+        _volumesTree->resizeColumnToContents(col);
+    _volumesTree->setColumnWidth(kVolumeSourceFilenameColumn,
+                                 std::min(_volumesTree->columnWidth(kVolumeSourceFilenameColumn), 420));
 
     _representationsTable->setRowCount(static_cast<int>(representations.size()));
     for (int row = 0; row < static_cast<int>(representations.size()); ++row) {
@@ -1107,8 +1219,8 @@ void OpenDataCatalogWindow::clearDetails()
     if (_scansTable) {
         _scansTable->setRowCount(0);
     }
-    if (_volumesTable) {
-        _volumesTable->setRowCount(0);
+    if (_volumesTree) {
+        _volumesTree->clear();
     }
     if (_representationsTable) {
         _representationsTable->setRowCount(0);
@@ -1159,9 +1271,8 @@ void OpenDataCatalogWindow::loadOverviewPhoto(const vcr::catalog::OpenDataSample
         result.sampleId = sampleId;
         result.url = url;
         try {
-            vcr::HttpClient http{vcr::HttpOptions{}};
             std::vector<std::uint8_t> received;
-            http.get(url.toStdString(), received);
+            vcr::httpClient()->get(url.toStdString(), received);
             const auto* bytes = reinterpret_cast<const std::byte*>(received.data());
             result.image = imageFromBytes(std::vector<std::byte>(bytes, bytes + received.size()));
             if (result.image.isNull()) {
@@ -1242,19 +1353,29 @@ const vcr::catalog::OpenDataSample* OpenDataCatalogWindow::selectedSample() cons
 const vcr::catalog::OpenDataVolume* OpenDataCatalogWindow::selectedVolume() const
 {
     const auto* sample = selectedSample();
-    if (!sample || !_volumesTable || _volumesTable->currentRow() < 0) {
+    const auto* row = _volumesTree ? _volumesTree->currentItem() : nullptr;
+    if (!sample || !row) {
         return nullptr;
     }
-    const int row = _volumesTable->currentRow();
-    const auto* idItem = _volumesTable->item(row, 0);
-    if (!idItem) {
-        return nullptr;
-    }
-    const int volumeIndex = idItem->data(Qt::UserRole).toInt();
-    if (volumeIndex < 0 || volumeIndex >= static_cast<int>(sample->volumes.size())) {
+    const auto volumeIndex = row->data(0, kVolumeIndexRole).toULongLong();
+    if (volumeIndex >= sample->volumes.size()) {
         return nullptr;
     }
     return &sample->volumes[static_cast<std::size_t>(volumeIndex)];
+}
+
+const vcr::catalog::OpenDataArtifact* OpenDataCatalogWindow::selectedVolumeArtifact() const
+{
+    const auto* volume = selectedVolume();
+    if (!volume) {
+        return nullptr;
+    }
+    const auto artifactIndex = _volumesTree->currentItem()->data(0, kVolumeArtifactIndexRole);
+    if (!artifactIndex.isValid()) {
+        return vcr::catalog::preferredVolumeArtifact(*volume);
+    }
+    const auto index = artifactIndex.toULongLong();
+    return index < volume->artifacts.size() ? &volume->artifacts[static_cast<std::size_t>(index)] : nullptr;
 }
 
 std::optional<vcr::catalog::OpenDataRepresentationRef> OpenDataCatalogWindow::selectedRepresentation() const
@@ -1302,15 +1423,8 @@ const vcr::catalog::OpenDataSegment* OpenDataCatalogWindow::selectedSegment() co
 
 QString OpenDataCatalogWindow::selectedVolumeUrl() const
 {
-    const auto* volume = selectedVolume();
-    if (!volume) {
-        return {};
-    }
-    const auto* artifact = vcr::catalog::preferredVolumeArtifact(*volume);
-    if (!artifact) {
-        return {};
-    }
-    return qstr(artifact->url());
+    const auto* artifact = selectedVolumeArtifact();
+    return artifact ? qstr(artifact->url()) : QString{};
 }
 
 QString OpenDataCatalogWindow::selectedRepresentationUrl() const
@@ -1337,12 +1451,13 @@ QString OpenDataCatalogWindow::selectedSegmentUrl() const
 void OpenDataCatalogWindow::updateActionButtons()
 {
     const bool manifestReady = !_manifestRefreshPending;
+    const bool projectReady = projectActionsReady();
     const bool hasVolumeUrl = !selectedVolumeUrl().isEmpty();
     const bool hasRepresentationUrl = !selectedRepresentationUrl().isEmpty();
     if (_attachRepresentationButton) {
         const auto* sample = selectedSample();
         const auto representation = selectedRepresentation();
-        _attachRepresentationButton->setEnabled(manifestReady && sample && representation &&
+        _attachRepresentationButton->setEnabled(projectReady && sample && representation &&
                                                 bool(_attachRepresentationHandler) &&
                                                 canAttachRepresentation(*sample, *representation));
     }
@@ -1352,14 +1467,14 @@ void OpenDataCatalogWindow::updateActionButtons()
     const auto remoteRoot = vc3d::remoteCachePathFs();
     const bool canOpenSample = sample != nullptr &&
                                static_cast<bool>(_openSampleHandler) &&
-                               manifestReady;
+                               projectReady;
     if (_openSampleButton) {
         _openSampleButton->setEnabled(canOpenSample);
     }
     if (_createProjectButton)
-        _createProjectButton->setEnabled(manifestReady && sample && bool(_createProjectHandler));
+        _createProjectButton->setEnabled(projectReady && sample && bool(_createProjectHandler));
     if (_refreshSampleButton)
-        _refreshSampleButton->setEnabled(manifestReady && sample && sample->surfaceSegmentCount() > 0 &&
+        _refreshSampleButton->setEnabled(projectReady && sample && sample->surfaceSegmentCount() > 0 &&
                                          bool(_refreshSampleHandler));
     if (_downloadNormalGridsButton) {
         const auto* volume = selectedVolume();
@@ -1380,7 +1495,7 @@ void OpenDataCatalogWindow::updateActionButtons()
         _copyVolumeUrlButton->setEnabled(hasVolumeUrl);
     }
     if (_attachVolumeButton) {
-        _attachVolumeButton->setEnabled(manifestReady && hasVolumeUrl);
+        _attachVolumeButton->setEnabled(projectReady && hasVolumeUrl);
     }
     if (_openVolumeUrlButton) {
         _openVolumeUrlButton->setEnabled(hasVolumeUrl);
@@ -1404,7 +1519,7 @@ void OpenDataCatalogWindow::updateActionButtons()
 void OpenDataCatalogWindow::openSelectedSample()
 {
     const auto* sample = selectedSample();
-    if (_manifestRefreshPending || !sample || !_openSampleHandler) {
+    if (!projectActionsReady() || !sample || !_openSampleHandler) {
         return;
     }
     if (_openSampleHandler(*sample)) {
@@ -1458,7 +1573,7 @@ void OpenDataCatalogWindow::downloadSelectedVolumeNormalGrids()
     }
     const auto remoteRoot = vc3d::remoteCachePathFs();
     const QString volumeLabel = qstr(volume->id);
-    const int volumeRow = _volumesTable ? _volumesTable->currentRow() : -1;
+    const auto volumeIndex = static_cast<qulonglong>(volume - sample->volumes.data());
 
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     auto* dialog = new QProgressDialog(
@@ -1554,10 +1669,15 @@ void OpenDataCatalogWindow::downloadSelectedVolumeNormalGrids()
     }
 
     // Refresh the volume's status cell and the button state.
-    if (_volumesTable && volumeRow >= 0 && volumeRow < _volumesTable->rowCount() &&
-        selectedSample() == sample) {
-        _volumesTable->setItem(
-            volumeRow, 7, item(normalGridsStatusDisplay(remoteRoot, sample->id, *volume)));
+    if (_volumesTree && selectedSample() == sample) {
+        for (int i = 0; i < _volumesTree->topLevelItemCount(); ++i) {
+            auto* row = _volumesTree->topLevelItem(i);
+            if (row->data(0, kVolumeIndexRole).toULongLong() != volumeIndex) continue;
+            const auto status = normalGridsStatusDisplay(remoteRoot, sample->id, *volume);
+            row->setText(kVolumeNormalGridsColumn, status);
+            row->setToolTip(kVolumeNormalGridsColumn, status);
+            break;
+        }
     }
     updateActionButtons();
 }
@@ -1582,7 +1702,7 @@ void OpenDataCatalogWindow::openSelectedSegmentUrl()
 void OpenDataCatalogWindow::refreshSelectedSample()
 {
     const auto* sample = selectedSample();
-    if (!sample || !_refreshSampleHandler) return;
+    if (!projectActionsReady() || !sample || !_refreshSampleHandler) return;
     setStatus(tr("Refreshing %1 from Open Data...").arg(qstr(sample->id)));
     setStatus(_refreshSampleHandler(*sample));
 }

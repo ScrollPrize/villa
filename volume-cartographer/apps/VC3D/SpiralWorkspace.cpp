@@ -311,13 +311,13 @@ SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
         [this]() {
             const auto pkg = _state->vpkg();
             if (!pkg) throw std::runtime_error("no project is open");
-            return vc3d::spiral::projectLasagna(*pkg, vc3d::remoteCachePathFs());
+            return vc3d::spiral::projectLasagna(*pkg);
         },
         [this](const std::optional<vc3d::spiral::ProjectLasagna>& lasagna) {
             const auto pkg = _state->vpkg();
             if (!pkg) throw std::runtime_error("no project is open");
             return vc3d::spiral::projectBlock(pkg->name(), vc3d::spiral::projectVolumeFacts(*pkg), lasagna,
-                                              vc3d::spiral::projectFiberInference(*pkg, vc3d::remoteCachePathFs()),
+                                              vc3d::spiral::projectFiberInference(*pkg),
                                               _state->objectStoreSession().get(),
                                               _state->storeFor("umbilicus"));
         });
@@ -901,7 +901,6 @@ SpiralWorkspace::resolveFiberBaseShape(QString* errorMessage) const
     if (!selected.isEmpty()) candidates.push_back(selected);
 
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = vc3d::remoteCachePathFs();
     QStringList failures;
     for (const QString& candidate : candidates) {
         try {
@@ -1380,9 +1379,7 @@ QComboBox* SpiralWorkspace::volumeSelectionControl() const
     return _panel ? _panel->volumeSelectionControl() : nullptr;
 }
 
-void SpiralWorkspace::synchronizeVolume(
-    const std::shared_ptr<Volume>& volume,
-    const std::optional<vcr::catalog::Affine>& navigationTransform)
+void SpiralWorkspace::synchronizeVolume(const std::shared_ptr<Volume>& volume)
 {
     const auto package = _mainState ? _mainState->vpkg() : nullptr;
     if (_state->vpkg() != package) {
@@ -1394,7 +1391,7 @@ void SpiralWorkspace::synchronizeVolume(
         return;
     }
     const bool hadFocus = _state->poi("focus") != nullptr;
-    _viewerManager->switchVolume(volume, navigationTransform);
+    _viewerManager->switchVolume(volume);
     if (volume && !hadFocus) {
         // switchVolume created a volume-center default; prefer the preview
         // focus when one is already loaded.

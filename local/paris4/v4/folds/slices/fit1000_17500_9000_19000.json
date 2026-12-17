@@ -1,0 +1,51 @@
+{
+  "centre": [
+    17500.0,
+    9000.0,
+    19000.0
+  ],
+  "ct_level": 3,
+  "ct_root": "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr",
+  "fit": {
+    "rms_cos_normal_to_slice_normal": 0.20978878464133197,
+    "sigma": 1000.0,
+    "weighted_mean_n_nT_eigenvalues": [
+      0.8008999036897559,
+      0.15508876214895714,
+      0.04401133416128716
+    ]
+  },
+  "height_px": 3730,
+  "mode": "fit1000",
+  "normal": [
+    0.772741103196685,
+    0.07515908337218188,
+    0.6302557414391586
+  ],
+  "origin": [
+    26505.99903774495,
+    6937.352892733213,
+    8203.939736628789
+  ],
+  "pages": [
+    "ct",
+    "fold",
+    "nofold",
+    "undefined"
+  ],
+  "pixel_to_voxel": "xyz = origin + col * voxels_per_px * u + row * voxels_per_px * v (level-0 voxels)",
+  "sign_store": "../../v3/pass1/signs.vcobj",
+  "tif": "fit1000_17500_9000_19000.tif",
+  "u": [
+    -0.0968061361194688,
+    0.9953032563041373,
+    7.826951693607343e-18
+  ],
+  "v": [
+    -0.627295591758773,
+    -0.06101262309583593,
+    0.7763875967472539
+  ],
+  "voxels_per_px": 8.0,
+  "width_px": 2749
+}

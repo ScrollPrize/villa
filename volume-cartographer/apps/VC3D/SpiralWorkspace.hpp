@@ -70,8 +70,7 @@ public:
     ViewerManager* viewerManager() const { return _viewerManager.get(); }
     ViewerSplitGrid* viewerGrid() const { return _grid; }
     QComboBox* volumeSelectionControl() const;
-    void synchronizeVolume(const std::shared_ptr<Volume>& volume,
-                           const std::optional<vcr::catalog::Affine>& navigationTransform = std::nullopt);
+    void synchronizeVolume(const std::shared_ptr<Volume>& volume);
 
     // Cross-panel entry points for "Add to current spiral fit".
     void addPatchToCurrentFit(const QString& tifxyzDirectory,

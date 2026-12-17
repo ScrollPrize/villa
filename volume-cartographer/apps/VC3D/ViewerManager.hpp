@@ -14,6 +14,7 @@
 #include <vc_reader/affine.hpp>
 
 #include "vc/core/util/Compositing.hpp"
+#include "volume_viewers/ViewerHud.hpp"
 
 
 class QMdiArea;
@@ -86,6 +87,12 @@ public:
     void setOverlayVolume(std::shared_ptr<Volume> volume, const std::string& volumeId);
     std::shared_ptr<Volume> overlayVolume() const { return _overlayVolume; }
     std::shared_ptr<Volume> currentVolume() const;
+    // The volume the annotation views show: a choice of their own, independent
+    // of the main volume (which they show until one is made). Only the image
+    // differs - every view is in the project's reference frame. Passing null
+    // returns to the main volume.
+    std::shared_ptr<Volume> annotationDisplayVolume() const;
+    void setAnnotationDisplayVolume(const std::shared_ptr<Volume>& volume);
     std::string currentVolumeId() const;
 
     void setOverlayOpacity(float opacity);
@@ -154,21 +161,25 @@ public:
     void setSurfacePicker(SurfacePicker picker) { _surfacePicker = std::move(picker); }
 
     // --- Volume-switch policy shared by all workspaces ---
-    // Snapshot of per-viewer cameras and view centers, retargetable through an
-    // affine coordinate transform after a volume switch.
-    struct ViewerNavigationSnapshot;
-    std::shared_ptr<ViewerNavigationSnapshot> captureNavigation() const;
-    void restoreNavigation(const std::shared_ptr<ViewerNavigationSnapshot>& snapshot,
-                           const vcr::catalog::Affine& transform);
-    // Set the volume on the state, re-derive the focus POI (volume-centered
-    // when new/absent, clamped otherwise, transformed when a coordinate
-    // transform is supplied) and retarget the captured viewer navigation.
-    void switchVolume(std::shared_ptr<Volume> volume,
-                      const std::optional<vcr::catalog::Affine>& navigationTransform = std::nullopt);
+    // Set the volume on the state and re-derive the focus POI: centred in the
+    // volume when there was none, clamped to the volume otherwise. The world
+    // is the project's reference frame, so nothing moves with the volume.
+    void switchVolume(std::shared_ptr<Volume> volume);
 
     // --- Fleet setters: apply a viewer preference to every viewer ---
     void setShowSurfaceNormals(bool show);
     void setShowCoordinateFrames(bool show);
+    // Measurement overlays: histogram, line profile, volume grid, loupe. They are
+    // switched for every manager at once (setFleetHudOptions), from the View menu and
+    // the agent bridge alike; setHudOptions applies them to this manager's viewers.
+    void setHudOptions(const vc3d::hud::Options& options);
+    const vc3d::hud::Options& hudOptions() const { return _hudOptions; }
+    static const vc3d::hud::Options& fleetHudOptions();
+    static void setFleetHudOptions(const vc3d::hud::Options& options);
+    // Turn the line profile on and arm every slice view for one left drag that draws it.
+    static void armFleetProfileLine();
+    // Disarm every slice view (a drag started in one of them, or Escape).
+    static void disarmFleetProfileLine();
     void setPlaneIntersectionLinesVisible(bool visible);
 
     // --- Reset-view-on-surface-change policy ---
@@ -206,11 +217,13 @@ public:
                                                        float tolerance) const;
 
 signals:
+    void hudOptionsChanged(const vc3d::hud::Options& options);
     // Request the shared Composite View mode from another viewer control.
     void volumetricModeRequested(bool enabled);
     void baseViewerCreated(VolumeViewerBase* viewer);
     void baseViewerClosing(VolumeViewerBase* viewer);
     void currentVolumeChanged();
+    void annotationDisplayVolumeChanged(std::shared_ptr<Volume> volume);
     // Emitted whenever the user explicitly places the focus (Ctrl+click,
     // focus-on-cursor key, point activation, ...).
     void focusCenteredByUser(const cv::Vec3f& position);
@@ -219,6 +232,9 @@ signals:
     void surfaceActivationRequested(const std::string& surfaceId);
     // Aggregated per-viewer cache statistics (RAM / disk / network).
     void sharedCacheStatsChanged(const QStringList& items);
+    // Once per status tick (every 250 ms), viewers or not: the clock other
+    // status items sample from.
+    void statusTicked();
     void overlayWindowChanged(float low, float high);
     void volumeWindowChanged(float low, float high);
     void overlayVolumeAvailabilityChanged(bool hasOverlay);
@@ -273,9 +289,15 @@ private:
     VolumeViewerBase* _pendingLinkedCursorSource{nullptr};
     std::optional<cv::Vec3f> _pendingLinkedCursorPoint;
     bool _showCoordinateFrames{true};
+    vc3d::hud::Options _hudOptions;
     double _zScrollSensitivity{1.0};
 
 
     VolumeOverlayController* _volumeOverlay{nullptr};
     InkDetectionOverlayController* _inkDetectionOverlay{nullptr};
+    // The annotation views' own volume, by id (empty: the main volume), and
+    // what they were last told to show.
+    std::string _annotationDisplayVolumeId;
+    std::weak_ptr<Volume> _annotationDisplayVolumeShown;
+    void publishAnnotationDisplayVolume();
 };

@@ -1,4 +1,6 @@
 #include "CState.hpp"
+
+#include "vc/lasagna/ProjectVolumes.hpp"
 #include <vc_object_store/Uuid.hpp>
 #include "PointCollectionSync.hpp"
 #include "SessionDrafts.hpp"
@@ -6,6 +8,8 @@
 #include "OpenDataResourceSelection.hpp"
 #include "VCSettings.hpp"
 #include "OpenedVolumes.hpp"
+#include "vc/core/util/Logging.hpp"
+#include <vc_reader/cache.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -57,12 +61,48 @@ vc::objects::AttachmentIdentity connectHostedStore(
     return connection.get();
 }
 
-std::shared_ptr<const vcr::catalog::RegistrationGraph> catalogTransformSnapshot()
+// Every registration a store resolves through besides its own records: the
+// cached catalog's, and the project's Lasagna base-shape relations. A Lasagna
+// group is nobody's registered volume - its frame is its manifest's base
+// shape scaled down - so without these a fiber cannot be read in one. The
+// graph is built here and nowhere else: every store opened with these options
+// resolves the same edges, whichever reader asks.
+// What the Lasagna relations of catalogTransformSnapshot depend on: the
+// project's volumes, the frame each is in and its tags.
+std::string registrationVolumesKey(const VolumePkg* pkg)
 {
-    const auto catalog=vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)));
-    if(!catalog)return {};
+    std::string key;
+    if (!pkg) return key;
+    for (const auto& volume : vc::project::projectVolumes(*pkg)) {
+        const auto own = vc::project::annotationVolume(pkg, *volume);
+        const auto shape = volume->shape();
+        key += volume->id() + '|' + own.volume + '|' + std::to_string(own.scale) + '|' + std::to_string(shape[0]) +
+               'x' + std::to_string(shape[1]) + 'x' + std::to_string(shape[2]);
+        for (const auto& tag : pkg->volumeTags(volume->id())) key += '|' + tag;
+        key += '\n';
+    }
+    return key;
+}
+
+std::shared_ptr<const vcr::catalog::RegistrationGraph> catalogTransformSnapshot(const VolumePkg* pkg)
+{
     auto graph=std::make_shared<vcr::catalog::RegistrationGraph>();
-    graph->addCatalog(*catalog);
+    bool any=false;
+    if(const auto catalog=vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)))) {
+        graph->addCatalog(*catalog);
+        any=true;
+    }
+    if(pkg) {
+        for(auto& registration:vc::lasagna::lasagnaProjectRegistrations(*pkg)) {
+            try {
+                graph->add(std::move(registration));
+                any=true;
+            } catch(const std::exception&) {
+                // A duplicate or degenerate edge: what is already there says it.
+            }
+        }
+    }
+    if(!any)return {};
     return graph;
 }
 
@@ -72,9 +112,12 @@ std::shared_ptr<const vcr::catalog::RegistrationGraph> catalogTransformSnapshot(
 vc::objects::OpenOptions viewerOpenOptions()
 {
     vc::objects::OpenOptions options;
-    options.catalogTransforms = catalogTransformSnapshot();
     options.geometryCacheBytes = size_t(256) << 20;
     options.surfaceTiles = CState::surfaceGeometryCache();
+    // The store's own readers, plus one for every worker of a fiber read:
+    // those hold a reader each while the read that started them holds its
+    // own, and must never wait on the readers the rest of the viewer uses.
+    options.readerPoolSize += int(CState::kStoreReadWorkers);
     return options;
 }
 
@@ -235,11 +278,7 @@ std::unique_ptr<POI> createSegmentationFocusPoi(CState* state, QuadSurface& surf
         return nullptr;
     }
 
-    auto [w, h, d] = vol->shapeXyz();
-    cv::Vec3f clamped = focusPoint->world;
-    clamped[0] = std::clamp(clamped[0], 0.0f, static_cast<float>(w - 1));
-    clamped[1] = std::clamp(clamped[1], 0.0f, static_cast<float>(h - 1));
-    clamped[2] = std::clamp(clamped[2], 0.0f, static_cast<float>(d - 1));
+    const cv::Vec3f clamped = state->clampedToVolume(*vol, focusPoint->world);
 
     auto poi = std::make_unique<POI>();
     poi->p = clamped;
@@ -268,8 +307,14 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         const auto gpuGib = settings.value(perf::RENDER_CUDA, perf::RENDER_CUDA_DEFAULT).toBool()
             ? settings.value(perf::RENDER_GPU_CACHE_GB, perf::RENDER_GPU_CACHE_GB_DEFAULT).toULongLong()
             : 0;
-        _openedVolumes = std::make_shared<OpenedVolumes>(cacheBytes ? cacheBytes : std::size_t(gib) << 30,
-                                                         std::size_t(gpuGib) << 30);
+        // The RAM cache setting is the budget of the process memory cache that
+        // every volume and Lasagna dataset opened from here on shares.
+        try {
+            vcr::cache::configureProcessCaches({.memoryBytes = cacheBytes ? cacheBytes : std::size_t(gib) << 30});
+        } catch (const std::logic_error& error) {
+            Logger()->warn("The memory cache keeps the budget it was created with: {}", error.what());
+        }
+        _openedVolumes = std::make_shared<OpenedVolumes>(std::size_t(gpuGib) << 30);
     }
     // Open Data surfaces are fetched from the catalog on the first read reaching them.
     if (!objectStoreOwner)
@@ -301,6 +346,11 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         std::make_shared<PlaneSurface>(cv::Vec3f{2000,2000,2000}, cv::Vec3f{0,1,0}));
     setSurface("yz plane",
         std::make_shared<PlaneSurface>(cv::Vec3f{2000,2000,2000}, cv::Vec3f{1,0,0}));
+    // The volumes are placed through the store's registrations.
+    connect(this, &CState::objectStoreChanged, this, [this](const vc::objects::StoreSessionEvent& event) {
+        if (event.touches({"volume_transform", "volume_transform_choice"})) updateReferenceFrame();
+    });
+    connect(this, &CState::storeRoutesChanged, this, &CState::updateReferenceFrame);
     connect(this, &CState::objectStoreChanged, this, [this](const vc::objects::StoreSessionEvent& event) {
         // The umbilicus is read through the store's volume mapping, so a
         // registration change moves it too.
@@ -366,9 +416,11 @@ vc::objects::AttachmentIdentity CState::attachHostedStore(const std::string& end
 
 bool CState::storeAuthorConfigured() { return namesAuthor(configuredAuthor()); }
 
-vc::objects::OpenOptions CState::storeOpenOptions(const QString& author, bool readOnly)
+vc::objects::OpenOptions CState::storeOpenOptions(
+    const QString& author, bool readOnly, const std::shared_ptr<const vcr::catalog::RegistrationGraph>& registrations)
 {
     auto options = viewerOpenOptions();
+    options.catalogTransforms = registrations ? registrations : catalogTransformSnapshot(nullptr);
     options.author = author.toStdString();
     options.readOnly = readOnly;
     return options;
@@ -410,7 +462,7 @@ vc::objects::AttachmentIdentity CState::prepareStore(const std::filesystem::path
 {
     if (_objectStoreOwner) return _objectStoreOwner->prepareStore(path, author, readOnly);
     if (const auto existing = attachedAt(path)) return *existing;
-    return _objectStoreSession->attach(path, storeOpenOptions(author, readOnly));
+    return _objectStoreSession->attach(path, storeOpenOptions(author, readOnly, _registrationGraph));
 }
 void CState::releasePreparedStore(const vc::objects::AttachmentIdentity& attachment)
 {
@@ -620,6 +672,29 @@ void CState::pollObjectStoreChanges()
 
 std::shared_ptr<VolumePkg> CState::vpkg() const { return _vpkg; }
 
+void CState::publishVolumeStreams()
+{
+    // The owning state's project decides; a workspace state borrows that
+    // project and shares its opened volumes, and never overwrites the map.
+    if (_objectStoreOwner || !_openedVolumes) {
+        return;
+    }
+    auto streams = std::make_shared<vc3d::VolumeStreams>();
+    if (_vpkg) {
+        std::vector<std::string> fiberManifests;
+        for (const auto& entry : _vpkg->fiberInferenceDatasetEntries()) {
+            fiberManifests.push_back(entry.location);
+        }
+        for (const auto& id : _vpkg->volumeIDs()) {
+            const auto stream = vc3d::streamForTags(_vpkg->volumeTags(id), fiberManifests);
+            if (stream != vc3d::DataStream::Raw) {
+                streams->emplace(id, stream);
+            }
+        }
+    }
+    _openedVolumes->setVolumeStreams(std::move(streams));
+}
+
 void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
 {
     const bool changed = _vpkg != pkg;
@@ -631,12 +706,20 @@ void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
         _storeReferences.clear();
     }
     _vpkg = std::move(pkg);
+    // Before anything is told of the project: readers opened from here on
+    // report into the right stream.
+    publishVolumeStreams();
+    // Before the stores are attached below: they are opened with this graph.
+    if (changed) {
+        _registrationGraph = catalogTransformSnapshot(_vpkg.get());
+        _registrationGraphVolumes = registrationVolumesKey(_vpkg.get());
+    }
     if (changed && !_objectStoreOwner) {
         restoreStoreRoutes();
         pollObjectStoreChanges();
         emit storeRoutesChanged();
     }
-    updateAnnotationVolume();
+    updateReferenceFrame();
     if (changed) {
         // Restore without invoking setters: switching projects must not persist
         // the previous project's bounds into either project.
@@ -668,7 +751,7 @@ void CState::setCurrentVolume(std::shared_ptr<Volume> vol)
         return;
     }
     _currentVolume = std::move(vol);
-    updateAnnotationVolume();
+    updateReferenceFrame();
     // Reopening the project returns to it.
     if (_vpkg && _currentVolume && !_objectStoreOwner) {
         try { _vpkg->setCurrentVolumeId(_currentVolume->id()); } catch (const std::exception&) {}
@@ -681,10 +764,129 @@ void CState::setCurrentVolume(std::shared_ptr<Volume> vol)
     emit focusBoundsChanged();
 }
 
-void CState::updateAnnotationVolume()
+vc::objects::VolumeTransforms CState::volumeTransforms() const
 {
-    _annotationVolume.reset();
-    if (_currentVolume) _annotationVolume = vc::project::annotationVolume(_vpkg.get(), *_currentVolume);
+    vc::objects::VolumeTransforms transforms;
+    if (const auto attachment = storeFor("volume_transform"))
+        transforms = _objectStoreSession->volumeTransforms(*attachment);
+    // A hosted store answers with its recorded registrations alone: the
+    // project's own relations apply to it all the same.
+    if (_registrationGraph) {
+        for (const auto& registration : _registrationGraph->registrations()) {
+            try {
+                transforms.graph.add(registration);
+            } catch (const std::exception&) {
+                // Already there (a local store resolves through this graph).
+            }
+        }
+    }
+    return transforms;
+}
+
+void CState::updateReferenceFrame()
+{
+    const auto previousFrame = _annotationVolume;
+    const auto previousPlacements = _volumePlacements;
+    // The stores resolve through the project's Lasagna relations: rebuild
+    // them when its volumes changed, and hand them to the open stores.
+    bool registrationsRebuilt = false;
+    if (const auto key = registrationVolumesKey(_vpkg.get()); _vpkg && key != _registrationGraphVolumes) {
+        _registrationGraphVolumes = key;
+        _registrationGraph = catalogTransformSnapshot(_vpkg.get());
+        _objectStoreSession->setCatalogTransforms(_registrationGraph);
+        registrationsRebuilt = true;
+    }
+    // The project's volumes, and the shown one when it is not among them.
+    std::vector<std::shared_ptr<Volume>> volumes;
+    if (_vpkg) volumes = vc::project::projectVolumes(*_vpkg);
+    if (_currentVolume && std::none_of(volumes.begin(), volumes.end(), [this](const auto& volume) {
+            return volume->id() == _currentVolume->id();
+        }))
+        volumes.push_back(_currentVolume);
+    _annotationVolume = vc::project::referenceVolume(_vpkg.get(), volumes);
+    _volumePlacements.clear();
+    std::map<std::string, vcr::catalog::Affine> world;
+    if (_annotationVolume) {
+        vc::objects::VolumeTransforms transforms;
+        QString transformsError;
+        try {
+            transforms = volumeTransforms();
+        } catch (const std::exception& error) {
+            transformsError = QString::fromUtf8(error.what());
+        }
+        const auto reference = QString::fromStdString(_annotationVolume->volume);
+        for (const auto& volume : volumes) {
+            const auto id = volume->id();
+            const auto own = vc::project::annotationVolume(_vpkg.get(), *volume);
+            VolumePlacement placement;
+            if (own.volume == _annotationVolume->volume) {
+                placement.fromReference = vcr::catalog::Affine::scale(own.scale);
+            } else if (!transformsError.isEmpty()) {
+                placement.issue = tr("The registrations could not be read (%1), so this volume is shown "
+                                     "unplaced: its voxels are taken as those of the reference volume %2.")
+                                      .arg(transformsError, reference);
+            } else {
+                const auto resolution = transforms.resolve(_annotationVolume->volume, own.volume);
+                if (resolution.status == vcr::catalog::TransformStatus::Resolved) {
+                    placement.fromReference = vcr::catalog::Affine::scale(own.scale) * resolution.resolved().forward;
+                } else if (resolution.status == vcr::catalog::TransformStatus::Ambiguous) {
+                    placement.issue = tr("Several different registrations lead from the reference volume %1 to this "
+                                         "volume. Choose one in Volume Registrations. Until then it is shown "
+                                         "unplaced: its voxels are taken as those of the reference volume.")
+                                          .arg(reference);
+                } else {
+                    placement.issue = tr("No registration links this volume to the reference volume %1. Add one in "
+                                         "Volume Registrations. Until then it is shown unplaced: its voxels are "
+                                         "taken as those of the reference volume.")
+                                          .arg(reference);
+                }
+            }
+            world[id] = placement.fromReference;
+            _volumePlacements[id] = std::move(placement);
+        }
+    }
+    _openedVolumes->setWorldPlacements(std::move(world));
+    const auto same = [](const VolumePlacement& a, const VolumePlacement& b) {
+        return a.fromReference == b.fromReference && a.issue == b.issue;
+    };
+    const bool changed =
+        previousFrame.has_value() != _annotationVolume.has_value() ||
+        (previousFrame && (vc::objects::VolumeVoxels(*previousFrame) != vc::objects::VolumeVoxels(*_annotationVolume) ||
+                           previousFrame->voxelSizeUm != _annotationVolume->voxelSizeUm)) ||
+        !std::equal(previousPlacements.begin(), previousPlacements.end(), _volumePlacements.begin(),
+                    _volumePlacements.end(),
+                    [&](const auto& a, const auto& b) { return a.first == b.first && same(a.second, b.second); });
+    if (changed) emit referenceFrameChanged();
+    // Objects are read through the same registrations.
+    if (registrationsRebuilt) emit storeRoutesChanged();
+}
+
+cv::Vec3f CState::clampedToVolume(const Volume& volume, cv::Vec3f point) const
+{
+    const auto bounds = volumeBounds(volume);
+    for (int axis = 0; axis < 3; ++axis) point[axis] = std::clamp(point[axis], bounds.low[axis], bounds.high[axis]);
+    return point;
+}
+
+CState::VolumePlacement CState::volumePlacement(const Volume& volume) const
+{
+    const auto found = _volumePlacements.find(volume.id());
+    return found == _volumePlacements.end() ? VolumePlacement{} : found->second;
+}
+
+Rect3D CState::volumeBounds(const Volume& volume) const
+{
+    const auto shape = volume.shapeXyz();
+    const auto box = vc::objects::transformBounds(
+        {0, 0, 0, double(std::max(0, shape[0] - 1)), double(std::max(0, shape[1] - 1)),
+         double(std::max(0, shape[2] - 1))},
+        volumePlacement(volume).fromReference.inverse());
+    Rect3D bounds;
+    for (int axis = 0; axis < 3; ++axis) {
+        bounds.low[axis] = float(box[std::size_t(axis)]);
+        bounds.high[axis] = float(box[std::size_t(axis) + 3]);
+    }
+    return bounds;
 }
 
 std::optional<Rect3D> CState::focusBounds() const
@@ -818,11 +1020,13 @@ void CState::closeAll(const std::function<void()>& afterSave)
 
 // --- Surface methods (from CSurfaceCollection) ---
 
-void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend, bool isEditUpdate)
+void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend, bool isEditUpdate,
+                        SurfaceDraftMode draftMode)
 {
+    const bool fullDraft = draftMode == SurfaceDraftMode::Full;
     auto it = _surfs.find(name);
     const bool sameSurface = it != _surfs.end() && it->second == surf;
-    if (sameSurface && !isEditUpdate && surf != nullptr) {
+    if (sameSurface && !isEditUpdate && !fullDraft && surf != nullptr) {
         return;
     }
     if (_surfaceBatchDepth == 0 && it != _surfs.end() && it->second &&
@@ -850,9 +1054,13 @@ void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, 
     }
 
     _surfs[name] = surf;
-    if (name == "segmentation" && (!sameSurface || (isEditUpdate && !_activeSurfaceEditing))) {
-        // A surface newly set without an edit is the one opened from its store.
-        draftActiveSurface(std::dynamic_pointer_cast<QuadSurface>(surf), !sameSurface && !isEditUpdate);
+    if (name == "segmentation") {
+        if (!sameSurface || draftMode != SurfaceDraftMode::Automatic)
+            _segmentationPreviewOnly = draftMode == SurfaceDraftMode::KeepExisting;
+        if (fullDraft || !sameSurface || (isEditUpdate && !_activeSurfaceEditing)) {
+            // A new surface without an edit is the one opened from its store.
+            draftActiveSurface(std::dynamic_pointer_cast<QuadSurface>(surf), !fullDraft && !sameSurface && !isEditUpdate, fullDraft);
+        }
     }
     if (!sameSurface) {
         // Edit updates re-set the same pointer every frame; only a mapping
@@ -876,10 +1084,11 @@ void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, 
     }
 }
 
-void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved)
+void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved, bool fullChannels)
 {
+    // Display-only previews must also survive volume changes without replacing a draft.
     // Workspaces sharing the main session draft their own surfaces.
-    if (_objectStoreOwner || !_objectStoreSession) {
+    if (_segmentationPreviewOnly || _objectStoreOwner || !_objectStoreSession) {
         return;
     }
     if (!_activeSurfaceDraft.empty() && (!surface || surface->id != _activeSurfaceDraft)) {
@@ -896,7 +1105,7 @@ void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, boo
         QMetaObject::invokeMethod(this, [this, uuid] { emit recoveredDraftFound(uuid); }, Qt::QueuedConnection);
         return;
     }
-    _objectStoreSession->setDraft(surface->id, quad_surface_grid(*surface),
+    _objectStoreSession->setDraft(surface->id, SessionDrafts::surfaceForDraft(*surface, fullChannels),
                                   vc::objects::volumeCoordinates(*_annotationVolume));
     if (saved) _objectStoreSession->markDraftSaved(surface->id, _objectStoreSession->draftRevision(surface->id));
     _activeSurfaceDraft = surface->id;

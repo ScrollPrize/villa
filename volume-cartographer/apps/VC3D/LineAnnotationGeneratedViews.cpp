@@ -182,6 +182,29 @@ QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
                                         static_cast<float>(surfacePoint[1]));
 }
 
+std::optional<QPointF> generatedStripCrossSectionPointToScene(
+    CChunkedVolumeViewer* viewer, QuadSurface* surface, double linePosition,
+    const vc::lasagna::LineStripPositionMap* positionMap, const cv::Vec3f& volumePoint)
+{
+    const auto* points = viewer && surface ? surface->rawPointsPtr() : nullptr;
+    if (!points || points->rows < 2 || points->cols < 1) return std::nullopt;
+    const double gridColumn = positionMap && positionMap->valid()
+        ? positionMap->originalPositionToStripGridColumn(linePosition)
+        : linePosition;
+    if (!std::isfinite(gridColumn)) return std::nullopt;
+    const int column = std::clamp(static_cast<int>(std::lround(gridColumn)), 0, points->cols - 1);
+    const cv::Vec3f first = (*points)(0, column), last = (*points)(points->rows - 1, column);
+    if (first[0] == -1.f || last[0] == -1.f) return std::nullopt;
+    const cv::Vec3f across = last - first;
+    const double length2 = across.dot(across);
+    if (!(length2 > 0.0)) return std::nullopt;
+    // Rows from the first row, along the strip's own direction there.
+    const double row = (volumePoint - first).dot(across) / length2 * static_cast<double>(points->rows - 1);
+    if (!std::isfinite(row)) return std::nullopt;
+    const cv::Vec2d surfacePoint = surface->gridToSurface({gridColumn, row});
+    return viewer->surfaceCoordsToScene(static_cast<float>(surfacePoint[0]), static_cast<float>(surfacePoint[1]));
+}
+
 double generatedStripGridColumnFromScene(CChunkedVolumeViewer* viewer, const QPointF& scenePoint)
 {
     if (!viewer) {
@@ -311,6 +334,11 @@ GeneratedOverlay makeGeneratedCrossSliceControlOverlayForPlane(
     return overlay;
 }
 
+QColor approvalMarkedColor()
+{
+    return QColor(255, 64, 200);
+}
+
 std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                                   const std::string& surfaceName,
                                   const GeneratedOverlay& overlay)
@@ -355,9 +383,16 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
     // A damaged span: the same dashes in the pastel pink.
     ViewerOverlayControllerBase::OverlayStyle damagedLineStyle = gapLineStyle;
     damagedLineStyle.penColor = generatedDamagedColor(230);
+    // Outside the open approval piece: the fiber's line at half intensity.
+    ViewerOverlayControllerBase::OverlayStyle dimmedLineStyle = lineStyle;
+    dimmedLineStyle.penColor = QColor(lineStyle.penColor.red() / 2, lineStyle.penColor.green() / 2,
+                                      lineStyle.penColor.blue() / 2, lineStyle.penColor.alpha());
     // Which of the fiber's span styles a stretch of line takes.
-    enum class SpanStyle { Line, Gap, Damaged };
+    enum class SpanStyle { Line, Gap, Damaged, Dimmed };
     const auto spanStyleAt = [&overlay](double previousLinePosition, double currentLinePosition) {
+        if (generatedLineSegmentInGap(previousLinePosition, currentLinePosition, overlay.dimmedLineRanges)) {
+            return SpanStyle::Dimmed;
+        }
         if (generatedLineSegmentInGap(previousLinePosition, currentLinePosition, overlay.gapLineRanges)) {
             return SpanStyle::Gap;
         }
@@ -384,6 +419,10 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
             primitives.push_back(ViewerOverlayControllerBase::LineStripPrimitive{
                 std::move(points), false, lineStyle});
             break;
+        case SpanStyle::Dimmed:
+            primitives.push_back(ViewerOverlayControllerBase::LineStripPrimitive{
+                std::move(points), false, dimmedLineStyle});
+            break;
         }
     };
     const auto pushStyledSurfaceStrip = [&](float x0, float x1, float y, SpanStyle spanStyle) {
@@ -400,6 +439,10 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
         case SpanStyle::Line:
             primitives.push_back(ViewerOverlayControllerBase::SurfaceLineStripPrimitive{
                 points, false, lineStyle});
+            break;
+        case SpanStyle::Dimmed:
+            primitives.push_back(ViewerOverlayControllerBase::SurfaceLineStripPrimitive{
+                points, false, dimmedLineStyle});
             break;
         }
     };
@@ -658,7 +701,37 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                 };
                 collectPieces(overlay.gapLineRanges, SpanStyle::Gap);
                 collectPieces(overlay.damagedLineRanges, SpanStyle::Damaged);
-                std::sort(pieces.begin(), pieces.end());
+                // Dimmed pieces come first at equal x so they win the cursor
+                // sweep over a gap or damaged span they contain.
+                collectPieces(overlay.dimmedLineRanges, SpanStyle::Dimmed);
+                // Outside the open piece the strip itself is shaded, not just
+                // its line: what can be edited and approved is the part that
+                // stayed bright. The quad spans the strip's full height in
+                // surface units (its rows over the surface's row scale).
+                if (!overlay.dimmedLineRanges.empty() && scale[1] != 0.0f) {
+                    const float halfHeight = static_cast<float>(points->rows) / (2.0f * scale[1]);
+                    ViewerOverlayControllerBase::OverlayStyle shadeStyle;
+                    shadeStyle.penColor = Qt::transparent;
+                    shadeStyle.penWidth = 0.0;
+                    shadeStyle.brushColor = QColor(0, 0, 0, 120);
+                    shadeStyle.z = lineStyle.z - 1.0;
+                    for (const auto& [first, second] : overlay.dimmedLineRanges) {
+                        const float x0 = surfaceXForLinePosition(std::clamp(first, 0.0, maximumLinePosition));
+                        const float x1 = surfaceXForLinePosition(std::clamp(second, 0.0, maximumLinePosition));
+                        if (!std::isfinite(x0) || !std::isfinite(x1) || x1 <= x0) continue;
+                        const float left = std::clamp(x0, lineStartX, lineEndX);
+                        const float right = std::clamp(x1, lineStartX, lineEndX);
+                        if (right <= left) continue;
+                        primitives.push_back(ViewerOverlayControllerBase::SurfaceLineStripPrimitive{
+                            {cv::Vec2f(left, surfaceY - halfHeight), cv::Vec2f(right, surfaceY - halfHeight),
+                             cv::Vec2f(right, surfaceY + halfHeight), cv::Vec2f(left, surfaceY + halfHeight)},
+                            true, shadeStyle});
+                    }
+                }
+                std::stable_sort(pieces.begin(), pieces.end(), [](const StyledPiece& a, const StyledPiece& b) {
+                    if (a.x0 != b.x0) return a.x0 < b.x0;
+                    return a.spanStyle == SpanStyle::Dimmed && b.spanStyle != SpanStyle::Dimmed;
+                });
                 float cursorX = lineStartX;
                 for (const auto& piece : pieces) {
                     if (piece.x0 > cursorX) {
@@ -862,6 +935,18 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                                        : (intersection.projectedBranchLink
                                               ? linkXStyle
                                               : fiberIntersectionStyle));
+    }
+
+    for (const auto& crossing : overlay.constraintCrossings) {
+        const QPointF scenePoint = viewer->volumeToScene(crossing.point);
+        if (!finiteScenePoint(scenePoint)) continue;
+        auto style = fiberIntersectionStyle;
+        if (crossing.marked) {
+            style.penColor = approvalMarkedColor();
+            style.penWidth = 2.5;
+        }
+        primitives.push_back(ViewerOverlayControllerBase::CirclePrimitive{
+            scenePoint, crossing.marked ? 9.0 : 7.0, false, style});
     }
 
     if (!overlay.useSurfaceCenterLine) {
@@ -1254,6 +1339,11 @@ struct ClickLocationActions {
             !options.newLinkedToCandidateLabel.isEmpty()) {
             newLinkedLineAnnotation = menu.addAction(options.newLinkedToCandidateLabel);
             newLinkedLineAnnotation->setEnabled(canSampleClickedVolume);
+        }
+        if (!options.windowActions.empty() && options.parent) {
+            menu.addSeparator();
+            for (const auto& [label, run] : options.windowActions)
+                QObject::connect(menu.addAction(label), &QAction::triggered, options.parent, run, Qt::QueuedConnection);
         }
     }
 

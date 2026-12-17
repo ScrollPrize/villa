@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -64,6 +65,7 @@ namespace vc::fiber_tracer { class FiberPredictionField; }
 
 // LineAnnotationController::beginFiberMapSnapshot's state, opaque to other headers.
 struct FiberMapSnapshotDecodeState;
+namespace vc::fiber_graph { class ScaffoldRunMonitor; }
 
 class LineAnnotationController : public QObject
 {
@@ -176,6 +178,8 @@ public:
         bool adjacent = false;
         // Mirrors FiberBranchRef::autoLink (an unreviewed automatic link).
         bool autoLink = false;
+        // The store edge this link is: how a saved solve names it.
+        std::string edgeUuid;
     };
 
     struct FiberMapFiber {
@@ -184,6 +188,12 @@ public:
         // Stable identity across loads; anything acted on later is resolved
         // from this.
         std::string fileName;
+        // The store object's UUID, which is how store-side results (solve
+        // runs, approvals) name this fiber. Empty for a fiber that has never
+        // been stored.
+        std::string uuid;
+        // The store version this geometry was read at; 0 when unknown.
+        std::int64_t version = 0;
         // "<file prefix>-<sequence>", e.g. "kb-604".
         QString label;
         char hvTag = '?';
@@ -239,6 +249,19 @@ public:
         // bare guessed factor. Carries the stamp-mismatch and registered-volume
         // notes when either check fires. Empty when no umbilicus was applied.
         QString umbilicusLabel;
+        // The winding direction the store's umbilicus states
+        // (meta.winding_handedness); nullopt when it states none. The map's
+        // first authority on the winding sense, as it is the solve's.
+        std::optional<int> umbilicusHandedness;
+        // The umbilicus' store identity: the object and the version read.
+        std::string umbilicusUuid;
+        std::int64_t umbilicusVersion = 0;
+        // Which precondition a holder found missing when there are no fibers:
+        // a current volume to lay them out in, and a fiber store to read.
+        // Without these the snapshot is empty for a reason that has nothing to
+        // do with the annotation, and saying "no fibers" would mislead.
+        bool hasAnnotationVolume = false;
+        bool hasFiberStore = false;
     };
 
     // One-line umbilicus availability summary for workspace status bars:
@@ -348,6 +371,135 @@ public:
     // points against.
     [[nodiscard]] std::optional<std::vector<cv::Vec3d>> fiberMapLinePoints(uint64_t fiberId) const;
     void openFiberSpan(uint64_t fiberId, int firstControlIndex, int secondControlIndex);
+    // Opens the fiber in the approval window (docs/fiber_approval_workflow.md)
+    // on the scaffold solve `runUuid`, whose normals must have been handed
+    // over with setSolverLineNormals. The fiber is never changed there: only
+    // normal points and the states of stretches are, stored in the fiber's
+    // approval layer. The stretch to start on is a range of stored line
+    // points, or of control points when that is -1; all -1 selects the
+    // annotated line. `marks`: what the window points at (ApprovalMarks).
+    // Returns the window's surface name (approvalWindowClosed names it),
+    // empty when nothing was opened.
+    struct ApprovalMarks;
+    std::string openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom, double lineTo,
+                                  int controlFrom, int controlTo, ApprovalMarks marks);
+    struct ApprovalCycleStretch;
+    // Opens a cycle of the solve `runUuid` for approval in one approval
+    // window: its strips run along the stretches in the order given, one
+    // fiber after the other with a blank gap between two, and the cycle's
+    // relations are marked. Every fiber needs its solve normals handed over,
+    // as for openFiberApproval; every change is stored in the layer of the
+    // fiber it is made on.
+    void openCycleApproval(const std::string& runUuid, const std::vector<ApprovalCycleStretch>& stretches);
+    // Whether the fiber has a current approval layer (stretch states or
+    // normal points) that editing it would invalidate.
+    bool fiberHasApproval(const std::string& fiberUuid) const;
+    // The approval window's edits by fiber (its most recent approval window),
+    // as the window's own gestures make them; true when the layer was stored.
+    // A normal point without a normal holds what is shown there; `remove`
+    // deletes the normal point nearest the position.
+    bool setFiberApprovalNormalPoint(uint64_t fiberId, double linePosition, std::optional<cv::Vec3d> normal,
+                                     bool remove = false);
+    // aspect: 0 geometry, 1 normals; state: 0 undefined, 1 approved, 2 broken.
+    bool setFiberApprovalState(uint64_t fiberId, double from, double to, int aspect, int state);
+    // The normals a scaffold solve used along a fiber, in the active volume:
+    // one per point of the line the solve read, pointing away from the scroll
+    // centre. While set, every session of that fiber takes them as its
+    // baseline normals instead of the sampled sheet normals - the views, and
+    // the interpolation of manual normals on top of them (displayFieldForSession).
+    // Null clears them.
+    struct SolverLineNormals {
+        std::vector<cv::Vec3f> points, normals;
+    };
+    void setSolverLineNormals(uint64_t fiberId, std::shared_ptr<const SolverLineNormals> normals);
+    // The stretches the fiber map's approval list holds for a fiber, as ranges
+    // of its stored line points: what "Open this stretch" in the
+    // approval window chooses from.
+    using ApprovalStretchProvider = std::function<std::vector<std::pair<double, double>>(uint64_t fiberId)>;
+    void setApprovalStretchProvider(ApprovalStretchProvider provider);
+    // The crossings of a fiber with other fibers in the selected solve, for
+    // the approval window's neighbour dropdowns, and the store write of one's
+    // state (0 undefined, 1 direct neighbour, 2 distant); the write returns
+    // an empty text when the store took it.
+    struct ApprovalCrossing {
+        // The crossing's identity (ScaffoldEvent::crossing); empty for a
+        // marked relation that is a map link.
+        std::string crossing;
+        double linePosition = 0;  // on the fiber's stored line points
+        double arc = 0, otherArc = 0;
+        std::string otherUuid;
+        QString otherLabel;
+        int estimateHalves = 0;  // 1: 0.5 windings, 3: 1.5, ...; 0: not measured
+        bool signKnown = false;
+        int state = 0;
+        // The crossing's winding cost in the solve (ApprovalDisplay::Crossing).
+        double windingCost = 0;
+        // Where the other fiber crosses (volume); NaN when it cannot be read.
+        cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        // A relation of the cycle the window was opened for.
+        bool cycle = false;
+        // A relation of that cycle that is no crossing of the solve (a map
+        // link): it is shown, named by `kind`, and has no state to set.
+        bool marker = false;
+        QString kind;
+    };
+    // What an approval window is opened to point at.
+    struct ApprovalMarks {
+        // Relations on the fiber marked like a cycle's: the cycle's own, or
+        // the violations iterative annotation points at.
+        std::vector<ApprovalCrossing> relations;
+        // A line of costs shown in the window (iterative annotation: the
+        // solve's and the stretch's); empty for none.
+        QString costs;
+        // The state dropdowns to set, framed like the marked relations while
+        // the selection is not approved in that aspect.
+        bool geometry = false, normals = false;
+        // A step of iterative annotation: the window offers to stop it.
+        bool iterative = false;
+    };
+    // One stretch of a cycle opened for approval: a range of the fiber's
+    // stored line points, its length, and the cycle's relations that end on
+    // this fiber (arc, other fiber and other arc as the solve states them,
+    // placed like the crossings are).
+    struct ApprovalCycleStretch {
+        uint64_t fiberId = 0;
+        double lineFrom = 0, lineTo = 0;
+        double lengthVx = 0;
+        QString label;  // the fiber's name, for the stretch's heading
+        std::vector<ApprovalCrossing> relations;
+    };
+    using ApprovalCrossingProvider = std::function<std::vector<ApprovalCrossing>(uint64_t fiberId)>;
+    using ApprovalCrossingWriter = std::function<QString(uint64_t fiberId, const ApprovalCrossing&, int state)>;
+    void setApprovalCrossingAccess(ApprovalCrossingProvider provider, ApprovalCrossingWriter writer);
+    // The stored fiber's control points as (index, stable id); empty when
+    // the fiber is not stored.
+    struct StoredControlSummary { size_t index = 0; int64_t storeId = -1; };
+    [[nodiscard]] std::vector<StoredControlSummary> storedControlSummaries(uint64_t fiberId) const;
+    // The stored fiber's line index nearest an arc position on its annotated
+    // line (first to last control point; a tail is never named), the measure
+    // every scaffold anchor arc is stated in. `frameLength` is the fiber's
+    // annotated length in the frame the arc is stated in, when that is not the
+    // open volume's (a solve's frame): the arc is scaled by the ratio. Nullopt
+    // when the fiber or its line is missing, or the arc lies past the last
+    // control point - never clamped onto one.
+    [[nodiscard]] std::optional<int> storedLineIndexAtArc(uint64_t fiberId, double arc, double frameLength = 0.0) const;
+    // The same as an exact position: the line point index before the arc and
+    // the fraction of the way to the next one.
+    [[nodiscard]] std::optional<double> storedLinePositionAtArc(uint64_t fiberId, double arc,
+                                                                double frameLength = 0.0) const;
+    // A stored fiber's annotated line with its arc lengths, read once: what
+    // the lookups above answer from, for a caller with many arcs of a fiber.
+    struct StoredLineArcs {
+        size_t begin = 0;                // line point index of points[0]
+        std::vector<cv::Vec3d> points;   // the annotated line
+        std::vector<double> walked;      // arc length at each of them
+        [[nodiscard]] std::optional<double> position(double arc, double frameLength = 0.0) const;
+        [[nodiscard]] std::optional<cv::Vec3f> point(double arc, double frameLength = 0.0) const;
+    };
+    [[nodiscard]] std::optional<StoredLineArcs> storedLineArcs(uint64_t fiberId) const;
+    // The stored line point there (same arguments).
+    [[nodiscard]] std::optional<cv::Vec3f> storedLinePointAtArc(uint64_t fiberId, double arc,
+                                                               double frameLength = 0.0) const;
     // Stored fibers open read-only unless the user's Open fibers editable
     // setting is on. Enables editing in the most recent pane of this fiber
     // (as its Enable editing button does); false when it cannot.
@@ -396,6 +548,10 @@ public:
     // throws when the project or fiber store changed since begin.
     using FiberMapSnapshotDecode = ::FiberMapSnapshotDecodeState;
     [[nodiscard]] std::shared_ptr<FiberMapSnapshotDecode> beginFiberMapSnapshot() const;
+    // Watch the decode: the read reports the fibers it has decoded and stops
+    // at the next one when the monitor was cancelled.
+    static void watchFiberMapSnapshot(FiberMapSnapshotDecode&,
+                                      std::shared_ptr<vc::fiber_graph::ScaffoldRunMonitor>);
     static void decodeFiberMapSnapshot(FiberMapSnapshotDecode& decode);
     [[nodiscard]] FiberMapSnapshot finishFiberMapSnapshot(FiberMapSnapshotDecode& decode) const;
     // The current volume's stored umbilicus for a status line only; nothing is
@@ -477,6 +633,22 @@ public:
             const std::string& fallbackNormalLocation,
             const std::string& fallbackFiberLocation,
             QString* errorMessage = nullptr) const;
+    // The same in two steps, for callers that must not block the GUI: what
+    // the project says to open is captured on the GUI thread (cheap), and the
+    // datasets - possibly remote manifests - are opened on any thread.
+    struct FiberOptimizationInputSources {
+        bool loaded = false;
+        std::filesystem::path projectDirectory;
+        std::string fiberDataset, lasagnaDataset, normalSource;
+        std::optional<std::array<std::size_t, 3>> annotationShapeZYX;
+    };
+    [[nodiscard]] FiberOptimizationInputSources fiberOptimizationInputSources() const;
+    [[nodiscard]] static std::optional<ResolvedFiberOptimizationInputs>
+        resolveFiberOptimizationInputs(
+            const FiberOptimizationInputSources& sources,
+            const std::string& fallbackNormalLocation,
+            const std::string& fallbackFiberLocation,
+            QString* errorMessage = nullptr);
     void optimizeAndSaveFiberHeadless(HeadlessFiberOptimizationRequest request,
                                       HeadlessFiberCompletion completion);
 
@@ -493,9 +665,22 @@ public:
     // flows call this before replacing the package, and must not replace it
     // when this returns false: an optimization is running, or a finalization
     // failed, and the workspace is left intact for the user to resolve.
+    // After the project's datasets change outside the annotation menus (an
+    // attachment): invalidates open sessions when the fiber dataset or the
+    // normal source in effect changed, as a menu selection would. While a
+    // solve runs this waits until none does, as the menus refuse changes then.
+    void syncAnnotationInputsWithProject();
     [[nodiscard]] bool prepareForPackageSwitch();
 
 signals:
+    // The approval layer of a fiber changed while its approval window was
+    // open; emitted once, when that window closes.
+    void fiberApprovalChanged(QString fiberUuid);
+    // An approval window closed; fiberApprovalChanged follows when it changed
+    // an approval layer.
+    void approvalWindowClosed(QString surfaceName);
+    // The window's "Stop iterative" was pressed; it closes right after.
+    void iterativeAnnotationStopRequested(QString surfaceName);
     void volumeOverlayToggleRequested();
     void lineAnnotationWorkspaceRequested(LineAnnotationDialog* dialog, const QString& title);
     // Store fibers changed: a commit, an external change or a new attachment.
@@ -531,6 +716,19 @@ private:
     // state private prevents external code from mutating controlPoints/branches
     // without the branch metadata synchronization hook.
     struct LineAnnotationSession;
+    struct ApprovalOpen {
+        std::string runUuid;
+        // The stretch as positions on the stored line points (a point index
+        // and a fraction: a stretch's ends are not rounded to line points).
+        double lineFrom = -1, lineTo = -1;
+        int controlFrom = -1, controlTo = -1;
+        // A stretch of a cycle (openCycleApproval): the session is prepared
+        // and handed back here instead of getting a window of its own.
+        std::shared_ptr<LineAnnotationSession>* prepared = nullptr;
+        ApprovalMarks marks;
+        // Receives the window's surface name when it opened.
+        std::string* launched = nullptr;
+    };
     struct FiberMetricsTaskResult;
     struct ControlSpanRecord {
         int spanIndex = 0;
@@ -757,7 +955,39 @@ private:
                                    std::optional<int> controlPointIndex,
                                    std::optional<int> linePointIndex = std::nullopt,
                                    std::optional<std::pair<int, int>> spanControlIndices = std::nullopt,
-                                   bool collectionInspection = false);
+                                   bool collectionInspection = false,
+                                   const ApprovalOpen* approval = nullptr);
+    // Approval window internals (LineAnnotationController.cpp, "Approval window").
+    bool loadApprovalLayer(LineAnnotationSession& session, const ApprovalOpen& open, QString* error);
+    void connectApprovalEditing(LineAnnotationDialog* dialog, const std::string& surfaceName);
+    void approvalPlaceNormalPoint(const std::string& surfaceName, double linePosition,
+                                  std::optional<cv::Vec3d> normal);
+    void approvalDeleteNormalPoint(const std::string& surfaceName, double linePosition);
+    void approvalSetSelectionBound(const std::string& surfaceName, int bound, double linePosition);
+    void approvalSetState(const std::string& surfaceName, int aspect, int state);
+    void approvalSetCrossingState(const std::string& surfaceName, int index, int state);
+    bool saveApprovalLayer(LineAnnotationSession& session);
+    bool refreshApprovalViews(LineAnnotationSession& session);
+    void pushApprovalDisplay(LineAnnotationSession& session);
+    // What an approval session shows of its own fiber's layer and crossings.
+    [[nodiscard]] vc3d::line_annotation::ApprovalDisplay approvalDisplayOf(LineAnnotationSession& session);
+    // The edits behind the window's requests, on the session of the fiber
+    // they are about (in a cycle's window: the stretch under the position).
+    void approvalPlaceNormalPointOn(const std::shared_ptr<LineAnnotationSession>& session, double linePosition,
+                                    std::optional<cv::Vec3d> normal);
+    // Sets the state of the session's selected stretch; false with `error`
+    // when it was not stored.
+    bool approvalApplyState(LineAnnotationSession& session, int aspect, int state, QString& error);
+    // A cycle's window (LineAnnotationSession::cycleParts): the stretch
+    // holding a position of the joined line, and the views of all of them.
+    struct CycleTarget {
+        std::shared_ptr<LineAnnotationSession> session;
+        double linePosition = 0;
+    };
+    [[nodiscard]] std::optional<CycleTarget> cycleTargetAt(const LineAnnotationSession& window,
+                                                           double joinedPosition) const;
+    bool materializeCycleViews(LineAnnotationSession& window, const std::function<bool()>& stillValid,
+                               const LineAnnotationSession* changed);
     // seedTags: per-control-point tags the seed keeps (a reopened
     // single-point fiber's stored tags); empty for a new placement.
     void handleLineSeed(const std::string& surfaceName,
@@ -774,6 +1004,12 @@ private:
                                      std::optional<cv::Vec3f> lineAnchor = std::nullopt,
                                      std::optional<cv::Vec3d> displayNormal = std::nullopt,
                                      std::optional<cv::Vec3d> direction = std::nullopt);
+    // A normal set in the cross view is checked until it is seen in the
+    // rebuilt views: stored on its control point as a manual normal, and
+    // shown there. Anything else is reported, never dropped in silence.
+    void armNormalCheck(const std::string& surfaceName, const cv::Vec3d& point, const cv::Vec3d& normal,
+                        std::optional<size_t> placedIndex);
+    void verifyNormalCheck(const std::string& surfaceName, bool viewsRebuilt);
     void handleGeneratedControlPointDelete(const std::string& surfaceName,
                                            double linePosition,
                                            cv::Vec3f volumePoint);
@@ -1099,6 +1335,22 @@ private:
     void handleNormalSourceSelectionChanged(const std::string& source);
     bool canChangeAnnotationInputs();
     void invalidateAnnotationInputs(bool predictionsChanged, bool normalsChanged);
+    // The project inputs open sessions were last resolved against.
+    struct AnnotationInputs {
+        const void* project = nullptr;
+        std::string fiberDataset, normalSource, lasagnaDataset;
+        bool operator==(const AnnotationInputs&) const = default;
+    };
+    std::optional<AnnotationInputs> _annotationInputs;
+    // Inputs changed while a solve ran; applied once no solve is running.
+    bool _annotationInputsSyncDeferred = false;
+    [[nodiscard]] AnnotationInputs currentAnnotationInputs() const;
+    // Whether the Lasagna dataset may supply the normals: everywhere except a
+    // fiber dataset known to have predicted normals (an unattached one falls
+    // back to Lasagna when its manifest has none).
+    [[nodiscard]] bool lasagnaMaySupplyNormals() const;
+    // After a solve lands (or is dropped): apply input changes it held back.
+    void scheduleDeferredAnnotationInputsSync();
     bool needsFinalOptimization(const LineAnnotationSession& session) const;
     // stillValid (optional): forwarded to the backend helpers and checked
     // once more after the solve, before the result is applied.
@@ -1111,6 +1363,7 @@ private:
     // Tells the pane's dialog whether a solve is running and whether edits
     // are queued (the overview bar's settled-layout gate).
     void syncDialogLineSolveActivity(const LineAnnotationSession& session);
+    void noteLineSolveStopped(const LineAnnotationSession& session);
     // Source of LineControlPoint::identity (see controlMarkersForSession).
     mutable uint64_t _nextControlIdentity = 1;
     bool placementAllowedByFocusBounds(const cv::Vec3d& point,
@@ -1194,8 +1447,16 @@ private:
     [[nodiscard]] static bool fiberFollowEnabled();
     // GUI thread: starts the fiber-follow service if needed; false (error
     // shown unless headless) when it cannot run.
+    // WarmUp loads the model ahead of use (settings change, reopening a
+    // model-only fiber); RequestedSolve is preparation for a solve or trace the
+    // user asked for, which the asking tab's pane frames show as optimizing.
+    enum class FiberFollowPurpose { WarmUp, RequestedSolve };
     bool ensureFiberFollowService(bool headless, LineAnnotationDialog* dialog = nullptr,
-                                  const std::function<bool()>& stillValid = {});
+                                  const std::function<bool()>& stillValid = {},
+                                  FiberFollowPurpose purpose = FiberFollowPurpose::WarmUp);
+    // The tab whose pane frames show solve work done on a session that has no
+    // pane of its own (the other fiber of an interactive link).
+    QPointer<LineAnnotationDialog> _solveActivityOwner;
     // Points the request's tail extrapolation and Trace spans at the running
     // fiber-follow service. familyHint: "H", "V" or empty (from the direction).
     void installFiberFollowTracer(vc3d::line_annotation::FiberModeOptimizationRequest& request,
@@ -1220,6 +1481,9 @@ private:
         std::vector<cv::Vec3f> centers;  // scaled into the fibers' frame, z-sorted
         QString label;                   // the umbilicus' name; empty when refused
         QString message;                 // why there is none; empty on success
+        std::optional<int> handedness;   // meta.winding_handedness, when stated
+        std::string uuid;                // the store object read
+        std::int64_t version = 0;        // and its version
     };
     [[nodiscard]] SnapshotUmbilicus umbilicusForSnapshot(const std::string& annotationVolume) const;
     void onActiveVolumeChanged();
@@ -1233,12 +1497,22 @@ private:
     // Per-line-point sampled sheet normals, sign-oriented away from the
     // scroll center (umbilicus when available, volume XY center otherwise);
     // NaN entries mark invalid samples.
+    std::map<uint64_t, std::shared_ptr<const SolverLineNormals>> _solverLineNormals;
+    ApprovalStretchProvider _approvalStretchProvider;
+    ApprovalCrossingProvider _approvalCrossingProvider;
+    ApprovalCrossingWriter _approvalCrossingWriter;
     [[nodiscard]] std::vector<cv::Vec3f> orientedLineNormalsForSession(
         const LineAnnotationSession& session);
     [[nodiscard]] vc::fiber_tracer::FiberDisplayField displayFieldForSession(
         const LineAnnotationSession& session, const std::vector<cv::Vec3f>& orientedNormals) const;
     // stillValid (optional): the normal-reset warning inside is modal;
     // false right after it returns false without publishing anything.
+    struct SessionLineViews;
+    [[nodiscard]] std::optional<SessionLineViews> buildSessionLineViews(LineAnnotationSession& session,
+                                                                        const std::function<bool()>& stillValid);
+    bool installGeneratedViews(LineAnnotationSession& session, vc3d::line_annotation::GeneratedViews generatedViews);
+    // Unwrapped winding angle of each line point about the scroll center.
+    [[nodiscard]] std::vector<double> generatedWindingAngles(const std::vector<cv::Vec3f>& linePoints) const;
     bool materializeGeneratedViews(LineAnnotationSession& session,
                                    const std::function<bool()>& stillValid = {});
     void handleShowAsMesh(const std::string& surfaceName);
@@ -1335,6 +1609,9 @@ private:
     static std::vector<StoredFiber> readStoredFibersInContext(
         FiberReadContext&, const std::optional<std::vector<std::string>>&, bool, FiberDependencies*);
     // One attempt: throws FiberGraphMoved when the store committed during it.
+    // Tests: the number of store readers a fiber read decodes on, whatever
+    // the fiber count; 0 lets the read decide.
+    static inline std::size_t fiberReadTestWorkers = 0;
     struct FiberGraphMoved : std::runtime_error {
         using std::runtime_error::runtime_error;
     };
@@ -1810,6 +2087,15 @@ private:
     uint64_t _fiberDataGeneration = 1;
     // See packageGeneration(); starts at 1 for the same reason.
     uint64_t _packageGeneration = 1;
+    // The normal sources opened in this package, by location, volume and
+    // scale: sessions that read the same one share its dataset and sampler
+    // instead of each opening it again. Dropped with the package.
+    struct NormalSource {
+        std::shared_ptr<vc::lasagna::LasagnaDataset> dataset;
+        std::shared_ptr<vc::lasagna::LasagnaNormalSampler> sampler;
+        std::filesystem::path manifestPath;
+    };
+    std::map<std::string, NormalSource> _normalSources;
     // Invalidates structural-edit captures when the store attachment changes.
     uint64_t _attachmentSequence = 0;
     // Total failed save jobs; callers compare before/after a

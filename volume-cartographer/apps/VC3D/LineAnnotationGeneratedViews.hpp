@@ -210,6 +210,10 @@ struct GeneratedOverlay {
     // Same, for spans carrying the damaged span tag: drawn as alternating
     // amber and red dashes in place of the fiber's own line.
     std::vector<std::pair<double, double>> damagedLineRanges;
+    // Dimmed line-position ranges (outside the approval window's selected
+    // stretch): drawn at half intensity in place of the fiber's own line
+    // (outranks gap and damaged).
+    std::vector<std::pair<double, double>> dimmedLineRanges;
     cv::Vec3f seedPoint{std::numeric_limits<float>::quiet_NaN(),
                         std::numeric_limits<float>::quiet_NaN(),
                         std::numeric_limits<float>::quiet_NaN()};
@@ -221,6 +225,16 @@ struct GeneratedOverlay {
     std::vector<ControlPointMarker> controlPoints;
     std::vector<BranchLinkMarker> branchLinks;
     std::vector<FiberIntersectionMarker> fiberIntersections;
+    // An approval window's crossings of the selected solve near a cut plane:
+    // where the other fiber is, circled - the X above is only where a fiber
+    // passes through the strip. `marked`: a relation the window was opened for.
+    struct ConstraintCrossingMarker {
+        cv::Vec3f point{std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN()};
+        bool marked = false;
+    };
+    std::vector<ConstraintCrossingMarker> constraintCrossings;
     double currentLinePosition = std::numeric_limits<double>::quiet_NaN();
     GeneratedCurrentLineMarkerState currentLineMarkerState =
         GeneratedCurrentLineMarkerState::Neutral;
@@ -312,6 +326,13 @@ struct GeneratedViews {
     int seedLineIndex = -1;
     int initialCenterIndex = 0;
     std::optional<std::pair<double, double>> initialStripLinePositionRange;
+    // Line-position ranges drawn dimmed in the strips and cuts
+    // (LineAnnotationDialog::setLineRangeDisplay).
+    std::vector<std::pair<double, double>> dimmedLineRanges;
+    // A line joined from stretches of several lines (a cycle's approval
+    // window): the points after which the next line starts. Between such a
+    // point and the next one lies a gap that belongs to no line.
+    std::vector<size_t> lineBreaks;
     // Fit the complete line in both strips once instead of restoring saved zooms.
     bool initialFitWholeLine = false;
     bool initialCurrentCutFollowsStripMouse = true;
@@ -334,6 +355,48 @@ inline void replaceGeneratedBranchOverlayData(
     views.fiberIntersections.clear();
     views.spanAlignmentMetrics = std::move(spanAlignmentMetrics);
 }
+
+// The colour of what an approval window was opened for: a cycle's
+// relations, the marked violations of a stretch, the states to set.
+[[nodiscard]] QColor approvalMarkedColor();
+
+// What an approval window shows of the approval layer and the crossings of
+// the line it is on (LineAnnotationDialog::setApprovalDisplay).
+struct ApprovalDisplay {
+    std::optional<std::pair<double, double>> selection;  // line positions
+    std::vector<std::pair<double, double>> approvedGeometry, approvedNormals, broken, stale;
+    // State of the selection per aspect: 0 undefined, 1 approved, 2 broken, -1 mixed.
+    int geometryState = 0, normalsState = 0;
+    int normalPoints = 0;
+    // A line of costs (the solve's and the stretch's); empty for none.
+    QString costs;
+    // The state dropdowns framed in the approval colour: the ones to set.
+    bool markGeometry = false, markNormals = false;
+    // The window is a step of iterative annotation: it offers to stop it.
+    bool iterative = false;
+    // The fiber's crossings with other fibers, in line order: a dropdown
+    // each between the two strips, at the crossing's position.
+    struct Crossing {
+        double linePosition = 0;
+        QString other;
+        int estimateHalves = 0;  // 1: 0.5 windings, 3: 1.5, ...; 0: not measured
+        bool signKnown = false;
+        int state = 0;  // 0 undefined, 1 direct neighbour, 2 distant neighbour
+        // Where the other fiber crosses (volume); NaN when unknown.
+        cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        // What the crossing's winding steps cost in the solve (its sign bound
+        // not counted); 0 when they hold or the crossing is decided.
+        double windingCost = 0;
+        // A relation of the cycle this window was opened for: drawn in a
+        // colour of its own, fatter, and placed before the others.
+        bool cycle = false;
+        // Not a crossing with a neighbour state (a map link of the
+        // cycle): shown as a named mark, without the dropdown.
+        bool marker = false;
+        QString kind;  // what a marker is, e.g. "link"
+    };
+    std::vector<Crossing> crossings;
+};
 
 struct GeneratedControlPointLinePositionIndex {
     std::vector<size_t> sortedControlIndices;
@@ -1050,24 +1113,85 @@ inline float generatedDisplayTangentSign(const std::vector<cv::Vec3f>& linePoint
     return 1.0f;
 }
 
-inline std::optional<std::pair<double, double>> generatedControlLinePositionRange(
-    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints)
+// The position a control is drawn at on the displayed line: its displayed
+// position while a provisional update is shown, otherwise its live one.
+inline double generatedShownLinePosition(const GeneratedOverlay::ControlPointMarker& control)
+{
+    return std::isfinite(control.displayedLinePosition) ? control.displayedLinePosition
+                                                        : control.linePosition;
+}
+
+template <typename Position>
+inline std::optional<std::pair<double, double>> generatedControlPositionRange(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints,
+    Position&& positionOf)
 {
     double first = std::numeric_limits<double>::infinity();
     double last = -std::numeric_limits<double>::infinity();
     int finiteCount = 0;
     for (const auto& control : controlPoints) {
-        if (!std::isfinite(control.linePosition)) {
+        const double position = positionOf(control);
+        if (!std::isfinite(position)) {
             continue;
         }
         ++finiteCount;
-        first = std::min(first, control.linePosition);
-        last = std::max(last, control.linePosition);
+        first = std::min(first, position);
+        last = std::max(last, position);
     }
     if (finiteCount < 2 || !std::isfinite(first) || !std::isfinite(last) || first >= last) {
         return std::nullopt;
     }
     return std::make_pair(first, last);
+}
+
+// Whether two control lists give the Fibers 3D snapshot of the line the same
+// tails, gap/damaged spans and markers. Span ranges filter and order by the
+// live position and end at the shown one, so both take part. Non-finite
+// values of a field equal each other: an unchanged invalid control is no change.
+inline bool generatedControls3DEqual(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& a,
+    const std::vector<GeneratedOverlay::ControlPointMarker>& b)
+{
+    const auto same = [](double x, double y) {
+        return (!std::isfinite(x) && !std::isfinite(y)) || x == y;
+    };
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto& l = a[i];
+        const auto& r = b[i];
+        for (int k = 0; k < 3; ++k) {
+            if (!same(l.point[k], r.point[k])) {
+                return false;
+            }
+        }
+        if (!same(l.linePosition, r.linePosition) ||
+            !same(generatedShownLinePosition(l), generatedShownLinePosition(r)) ||
+            l.isBreak != r.isBreak || l.isKollesisTermination != r.isKollesisTermination ||
+            l.hasGapToNext != r.hasGapToNext || l.hasDamagedToNext != r.hasDamagedToNext) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The outermost control points' live line positions.
+inline std::optional<std::pair<double, double>> generatedControlLinePositionRange(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints)
+{
+    return generatedControlPositionRange(
+        controlPoints, [](const GeneratedOverlay::ControlPointMarker& control) {
+            return control.linePosition;
+        });
+}
+
+// The outermost control points' positions on the DISPLAYED line (indices into
+// GeneratedViews::linePoints), which is what a snapshot of that line needs.
+inline std::optional<std::pair<double, double>> generatedShownControlLinePositionRange(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints)
+{
+    return generatedControlPositionRange(controlPoints, generatedShownLinePosition);
 }
 
 inline std::vector<double> finiteGeneratedControlPointLinePositions(
@@ -1785,6 +1909,7 @@ inline GeneratedOverlay makeGeneratedStripOverlay(
     overlay.controlPoints = views.controlPoints;
     overlay.gapLineRanges = generatedGapLineRanges(views.controlPoints);
     overlay.damagedLineRanges = generatedDamagedLineRanges(views.controlPoints);
+    overlay.dimmedLineRanges = views.dimmedLineRanges;
     overlay.currentLineMarkerState = generatedBlockedLineMarkerState(
         views.controlPoints, overlay.gapLineRanges, currentLinePosition);
     overlay.markerLinePositions = markerLinePositions;
@@ -1803,6 +1928,7 @@ inline GeneratedOverlay makeGeneratedStaticStripOverlay(const GeneratedViews& vi
     overlay.controlPoints = views.controlPoints;
     overlay.gapLineRanges = generatedGapLineRanges(views.controlPoints);
     overlay.damagedLineRanges = generatedDamagedLineRanges(views.controlPoints);
+    overlay.dimmedLineRanges = views.dimmedLineRanges;
     overlay.stripPositionMap = views.stripPositionMap;
     return overlay;
 }
@@ -1837,6 +1963,7 @@ inline GeneratedOverlay makeGeneratedCrossSliceOverlay(
     // the nearby controls.
     overlay.gapLineRanges = generatedGapLineRanges(views.controlPoints);
     overlay.damagedLineRanges = generatedDamagedLineRanges(views.controlPoints);
+    overlay.dimmedLineRanges = views.dimmedLineRanges;
     overlay.currentLineMarkerState = generatedBlockedLineMarkerState(
         views.controlPoints, overlay.gapLineRanges, linePosition);
     overlay.pointMarker = emphasized && finiteGeneratedPoint(views.focusPoint)
@@ -2144,11 +2271,6 @@ inline bool generatedFiniteSortedTable(const std::vector<double>& table)
     return true;
 }
 
-inline double generatedShownLinePosition(const GeneratedOverlay::ControlPointMarker& control)
-{
-    return std::isfinite(control.displayedLinePosition) ? control.displayedLinePosition
-                                                        : control.linePosition;
-}
 
 // The strip grid column at an arc length along the centre line, from the
 // map's per-column arc lengths (nondecreasing); clamped to the strip.
@@ -3250,6 +3372,9 @@ struct GeneratedControlPointContextMenuOptions {
                                   std::numeric_limits<float>::quiet_NaN()};
     // Shown only while a link candidate is designated (empty label = hidden).
     QString newLinkedToCandidateLabel;
+    // Further entries of the window that owns the views, at the end of every
+    // menu; each runs after the menu has closed.
+    std::vector<std::pair<QString, std::function<void()>>> windowActions;
     // Fiber file stem for menu labels, resolved when the menu opens.
     std::function<QString(uint64_t)> fiberDisplayNameForId;
     std::function<void(double, cv::Vec3f)> deleteControlPoint;
@@ -3311,6 +3436,15 @@ QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
                                           QuadSurface* surface,
                                           double linePosition,
                                           const vc::lasagna::LineStripPositionMap* positionMap = nullptr);
+// Where a volume point lies in the strip's cross-section at a line position:
+// the strip's own column there, at the point's offset along the strip's rows.
+// Unlike a search for the point on the whole strip this never leaves the
+// column, so it holds on a strip joined from several lines, where the point
+// may lie on another stretch of the same strip. Nothing where the strip has
+// no surface.
+std::optional<QPointF> generatedStripCrossSectionPointToScene(
+    CChunkedVolumeViewer* viewer, QuadSurface* surface, double linePosition,
+    const vc::lasagna::LineStripPositionMap* positionMap, const cv::Vec3f& volumePoint);
 double generatedLinePositionFromStripScene(CChunkedVolumeViewer* viewer,
                                            const QPointF& scenePoint,
                                            const vc::lasagna::LineStripPositionMap* positionMap = nullptr);

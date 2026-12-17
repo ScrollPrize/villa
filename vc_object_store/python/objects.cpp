@@ -9,6 +9,7 @@
 #include "FiberWindingBindings.hpp"
 #include "FiberUvEventBindings.hpp"
 #include "FiberUvExportBindings.hpp"
+#include "FiberGraphRegionBindings.hpp"
 #include "FiberAxialBindings.hpp"
 #include "TypedGeometryBindings.hpp"
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
@@ -35,6 +36,7 @@
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
 #include "vc_object_store/objects/FiberJson.hpp"
 #include <mutex>
+#include "vc_reader/zarr.hpp"
 using namespace vc::python;
 namespace {
 nb::list collectionsToPy(const std::vector<vo::AttachedCollection>& collections)
@@ -749,16 +751,16 @@ void bindSessionOperations(nb::class_<vo::ObjectStoreSession> session)
         }, nb::arg("attachment"), nb::arg("query"),
            "Every record the query (wire form, as HostedStore.select_objects; complete without a limit) selects in one read.")
         .def("read_geometry_arrays", [](Session& self, const vo::AttachmentIdentity& attachment,
-                                        const std::vector<std::string>& revisions, const std::string& name) {
+                                        const std::vector<std::string>& revisions, const std::string& name, bool includeTails) {
             std::shared_ptr<vo::PackedGeometryArray> packed;
             {
                 nb::gil_scoped_release release;
                 self.readStore(attachment, [&](const vo::StoreReader& reader, const auto&) {
-                    packed = std::make_shared<vo::PackedGeometryArray>(reader.readGeometryArrays(revisions, name));
+                    packed = std::make_shared<vo::PackedGeometryArray>(reader.readGeometryArrays(revisions, name, includeTails));
                 });
             }
             return PyPackedGeometryArray{std::move(packed)};
-        }, nb::arg("attachment"), nb::arg("revision_uuids"), nb::arg("array_name"),
+        }, nb::arg("attachment"), nb::arg("revision_uuids"), nb::arg("array_name"), nb::arg("include_tails") = false,
            "Read homogeneous arrays into one verified packed buffer with row offsets (as ObjectStore.read_geometry_arrays).")
         .def("location", &Session::location, nb::arg("attachment"), "The store file of a local attachment, or a hosted one's endpoint.")
         .def("geometry_revision", [](Session& self, const vo::AttachmentIdentity& attachment, const std::string& revision) {
@@ -1019,6 +1021,15 @@ void bindSessionOperations(nb::class_<vo::ObjectStoreSession> session)
 
 NB_MODULE(_native, m)
 {
+    // This module links its own copy of vc_reader and had no translator for it, so a
+    // missing Zarr group reached Python as RuntimeError. Map it as vc_reader's module does.
+    nb::register_exception_translator([](const std::exception_ptr& p, void*) {
+        try {
+            std::rethrow_exception(p);
+        } catch (const vcr::zarr::NotFound& e) {
+            PyErr_SetString(PyExc_FileNotFoundError, e.what());
+        }
+    });
     m.def("fitting_relationship_inputs", [](const nb::list& entries, const std::map<std::string, std::string>& kinds, bool approvedOnly) {
         nb::list selected; std::map<std::string, int64_t> exclusions;
         for (size_t index = 0; index < entries.size(); ++index) {
@@ -1195,7 +1206,7 @@ NB_MODULE(_native, m)
 
     m.def("configure_sqlite_runtime",&vo::configureSqliteRuntime,
         nb::arg("memory_statistics")=nb::none(),nb::arg("pagecache_bulk_bytes")=0,
-        "Explicit process-startup allocator configuration before any SQLite initialization. Never closes or reconfigures active connections.");
+        "Explicit process-startup allocator configuration before any SQLite initialization. Memory statistics are off unless asked for here or by VC_SQLITE_MEMORY_STATISTICS=1. Never closes or reconfigures active connections.");
 
     m.def("enable_history", [](const std::filesystem::path& path) {
         nb::gil_scoped_release release; vo::changeHistoryMode(path, vo::HistoryMode::On);
@@ -1209,6 +1220,7 @@ NB_MODULE(_native, m)
     bindFiberWinding(m);
     bindFiberUvEvents(m);
     bindFiberUvExport(m);
+    bindFiberGraphRegion(m);
     bindFiberAxial(m);
     bindGeometryRegion(m);
     bindHostedStore(m);
@@ -1365,12 +1377,13 @@ NB_MODULE(_native, m)
         .def("read_geometry_array", readMethod<&vo::ObjectStore::readGeometryArray, true>(), nb::arg("revision_uuid"), nb::arg("array_name"),
              nb::arg("byte_offset") = 0, nb::arg("byte_count") = std::nullopt)
         .def("read_geometry_arrays", [](PyObjectStore& self, const std::vector<std::string>& revisions,
-                                       const std::string& name) {
+                                       const std::string& name, bool includeTails) {
             return PyPackedGeometryArray{self.withRead<true>([&](auto& db, auto& txn) {
-                return std::make_shared<vo::PackedGeometryArray>(db.readGeometryArrays(txn, revisions, name));
+                return std::make_shared<vo::PackedGeometryArray>(db.readGeometryArrays(txn, revisions, name, includeTails));
             })};
-        }, nb::arg("revision_uuids"), nb::arg("array_name"),
-           "Read homogeneous arrays into one verified packed buffer with row offsets.")
+        }, nb::arg("revision_uuids"), nb::arg("array_name"), nb::arg("include_tails") = false,
+           "Read homogeneous arrays into one verified packed buffer with row offsets; "
+           "fiber line_points are the annotated lines (no tails) unless include_tails=True.")
         .def("read_geometry_rectangle", readMethod<&vo::ObjectStore::readGeometryRectangle, true>(), nb::arg("revision_uuid"), nb::arg("array_name"), nb::arg("row"), nb::arg("column"),
              nb::arg("rows"), nb::arg("columns"), "Read a dense row-major surface rectangle, preserving native dtype and component bytes.")
         .def("read_geometry_rectangles", readMethod<&vo::ObjectStore::readGeometryRectangles, true>(), nb::arg("revision_uuid"), nb::arg("array_name"), nb::arg("rectangles"),

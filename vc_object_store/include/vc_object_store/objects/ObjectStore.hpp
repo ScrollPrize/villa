@@ -32,7 +32,7 @@ struct FiberDetail {
     bool manualFamily = false;
     int64_t controlPointCount = 0;
     int64_t linePointCount = 0;
-    double length = 0.0;       // full polyline arclength in source voxels
+    double length = 0.0;       // annotated line arclength (no tails) in source voxels
     double width = 0.0;
     double widthGapFraction = 0.2;
     std::string optimizationMode;
@@ -346,6 +346,9 @@ struct ObjectSelection {
     std::string orderBy = "uuid"; // or "length_desc", UUID tie break
     std::optional<std::string> afterUuid;
     std::optional<double> afterLength; // paired with afterUuid for length_desc
+    // UUIDs in [first, before): a key range of the object index, which parallel
+    // readers split the store's objects into without listing them first.
+    std::optional<std::array<std::string, 2>> uuidRange;
     bool includeRetired = false;
     // Exact declared coordinate system (JSON volume_uuid/scale_factor).
     // Missing declarations compare as null; absent filter matches all frames.
@@ -411,6 +414,8 @@ struct PackedGeometryArray {
     std::vector<int64_t> shape{0};
     std::vector<uint64_t> offsets{0};
     std::vector<uint8_t> data;
+    // Read mapped to a volume: per object, stored coordinates -> volume voxels.
+    std::vector<VolumeAffine> toVolume;
 };
 // Conservative bounds from one snapshot. start/shape index vertices, excluding XYZ;
 // adjacent tiles/blocks share boundary vertices. Empty arrayName/start/shape means
@@ -512,12 +517,28 @@ public:
     // The extension owns its SQL layout and semantics; core owns registration,
     // transactions and commit stamps. No automatic history of extension rows.
     void createExtensionTable(WriteTxn&, const ExtensionTable&);
+    // Remove a table of this store with all its rows and its registration.
+    // For retired extensions only (the vc_object_extensions tool): nothing
+    // records what was in it. Throws std::invalid_argument when this store
+    // registers no such table.
+    void dropExtensionTable(WriteTxn&, const std::string& name);
     std::vector<ExtensionTableInfo> extensionTables(const Txn&) const;
     void appendExtensionRows(WriteTxn&, const std::string& table, std::span<const ExtensionRow>);
     // Stream in primary-key order; optional equality prefix uses the PK index.
     void scanExtensionRows(const Txn&, const std::string& table,
         const std::function<bool(const ExtensionRow&)>&, std::span<const ExtensionValue> keyPrefix = {},
         const ExtensionKeyFilter& keyFilter = {}) const;
+    // The rows under each of many equality prefixes of the primary key (all of one
+    // length), prefix by prefix in the given order, each in primary-key order; the
+    // visitor gets the prefix index. One prepared statement per source serves the
+    // whole batch: use it instead of a scan per key for sparse reads.
+    void lookupExtensionRows(const Txn&, const std::string& table, std::span<const std::vector<ExtensionValue>> prefixes,
+        const std::function<bool(size_t, const ExtensionRow&)>&) const;
+    // The rows of an immutable table under an equality prefix of its key whose next
+    // key column (INTEGER) lies in one of `ranges` (inclusive), range by range, each
+    // in primary-key order: a spatial region keyed by Morton cells is a few such ranges.
+    void scanExtensionRanges(const Txn&, const std::string& table, std::span<const ExtensionValue> prefix,
+        std::span<const std::pair<int64_t, int64_t>> ranges, const std::function<bool(const ExtensionRow&)>&) const;
     void replaceExtensionRows(WriteTxn&, const std::string& table, const std::string& ownerUuid, std::span<const ExtensionRow>);
     void scanExtensionRowsAtVersion(const Txn&, const std::string& table, const ObjectVersion&,
         const std::function<bool(const ExtensionRow&)>&) const;
@@ -536,6 +557,10 @@ public:
     ~ObjectStore();
     ReadTxn read() const;
     VolumeTransforms volumeTransforms(const Txn&) const;
+    // Replace the registrations this open store resolves through besides its
+    // own records (OpenOptions::catalogTransforms), e.g. after the volumes of
+    // the project using it changed. Reads started afterwards see the new graph.
+    void setCatalogTransforms(std::shared_ptr<const vcr::catalog::RegistrationGraph> graph);
     std::vector<vcr::catalog::TransformResolution> availableTransforms(const Txn&, const std::string& objectUuid) const;
     // Exact polyline length after mapping to target voxels; reads bounded chunks.
     double geometryLengthInVolume(const Txn&, const std::string& objectUuid, const std::string& target, double targetScale=1) const;
@@ -727,15 +752,23 @@ public:
     // exist in the selection. Selection ordering must be UUID ascending.
     std::string selectedReferenceDigest(const Txn&, const ObjectSelection&,
                                         const std::string& domain) const;
+    // The current visible references of a selection (UUID, version, owner) in UUID
+    // order: an object listing that reads no record fields and no metadata.
+    std::vector<ObjectVersion> selectObjectReferences(const Txn&, const ObjectSelection&) const;
 
     // One packed buffer, caller revision order (including duplicates).
     // Dtype and trailing dimensions must match. All chunks remain verified.
+    // Fiber line_points are each fiber's annotated line (no tails, see
+    // vc::geometry::annotatedLineRange); includeTails returns the raw rows.
     PackedGeometryArray readGeometryArrays(const Txn&, const std::vector<std::string>& revisionUuids,
-        const std::string& arrayName) const;
+        const std::string& arrayName, bool includeTails = false) const;
     // Captured selected metadata and payload identities stay paired. Optional
     // mapping currently supports fiber line_points and returns float64 XYZ.
+    // Fiber line_points are each fiber's annotated line (no tails, see
+    // vc::geometry::annotatedLineRange); includeTails returns the raw rows.
     PackedGeometryArray readSelectedGeometryArrays(const Txn&, std::span<const ObjectRevision>,
-        const std::string& arrayName, const std::optional<std::string>& volume = std::nullopt) const;
+        const std::string& arrayName, const std::optional<std::string>& volume = std::nullopt,
+        bool includeTails = false) const;
 
     // Owned pinned payload with an explicit aggregate byte bound. Reads are
     // chunked; callers needing larger objects should use ranges/rectangles.
@@ -947,7 +980,7 @@ private:
     GraphReadView geometryReadViewImpl(const Txn&,const ObjectSelection&,
         const std::optional<StoreStatus>&,bool trustedCurrent) const;
     PackedGeometryArray readSelectedGeometryArraysImpl(const Txn&,std::span<const ObjectRevision>,
-        const std::string&,const std::optional<std::string>&,bool trustedCurrent) const;
+        const std::string&,const std::optional<std::string>&,bool trustedCurrent,bool includeTails) const;
     std::optional<ObjectRevision> objectRevision(const Txn&, const std::string& revisionUuid) const;
     RevisionSelection revisionSelectionAt(const Txn&, int64_t publishedAtUs, bool includeRetired) const;
     // Explicit, closed selection: omitted endpoints are not selected. null

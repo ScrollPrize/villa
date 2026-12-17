@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -140,8 +141,7 @@ public:
         const std::string& manifestLocation,
         std::vector<std::string> manifestTags,
         bool fiberInference,
-        const std::vector<PreparedVolumeAttachment>& preparedVolumes,
-        bool updateSelection = true);
+        const std::vector<PreparedVolumeAttachment>& preparedVolumes);
     bool removeEntry(const std::string& location);
     // Reopen a loaded remote volume at working level `level` (its entry's
     // #vc-base-scale), keeping its ID; false when it is already there.
@@ -150,12 +150,16 @@ public:
     [[nodiscard]] std::string selectedLasagnaDataset() const;
     void setSelectedLasagnaDataset(std::string location);
     void clearSelectedLasagnaDataset();
+    // The user's choice, else the first attached fiber dataset with predicted
+    // normals, else the first attached one.
     [[nodiscard]] std::string selectedFiberInferenceDataset() const;
     void setSelectedFiberInferenceDataset(std::string location);
     void clearSelectedFiberInferenceDataset();
+    [[nodiscard]] bool hasPredictedFiberNormals(const std::string& fiberDataset) const;
 
-    // Project-scoped explicit choice. Unset legacy projects use Lasagna;
-    // attaching a dataset initializes the choice once, never at sampling time.
+    // "fiber" when the selected fiber dataset has predicted normals, unless the
+    // user explicitly chose Lasagna normals for it; "lasagna" otherwise. The
+    // choice is stored per fiber dataset; attaching or selecting never makes it.
     [[nodiscard]] std::string annotationNormalSource() const;
     void setAnnotationNormalSource(std::string source);
 
@@ -187,9 +191,6 @@ public:
     [[nodiscard]] const std::shared_ptr<const vcr::catalog::OpenDataManifest>& catalog() const { return opts_.catalog; }
     // What a loaded remote volume shows in that catalog; nullopt for other volumes.
     [[nodiscard]] std::optional<vcr::catalog::OpenDataVolumeView> catalogView(const std::string& volumeId) const;
-    // An overlay samples in the base volume's voxels; refused only when the
-    // catalog places the two on different grids (catalog volume and level).
-    [[nodiscard]] bool overlayCompatible(const std::string& baseId, const std::string& overlayId) const;
 
     [[nodiscard]] bool isRemote() const;
 
@@ -209,7 +210,8 @@ private:
     std::vector<vc::project::Entry> lasagnaDatasets_;
     std::optional<std::string> selectedLasagnaDataset_;
     std::optional<std::string> selectedFiberInferenceDataset_;
-    std::optional<std::string> annotationNormalSource_;
+    // Fiber datasets the user explicitly chose Lasagna normals for.
+    std::set<std::string> lasagnaNormalChoices_;
     std::optional<Rect3D> focusBounds_;
     bool focusBoundsEnabled_ = false;
     std::string currentVolumeId_;
@@ -239,4 +241,14 @@ namespace vc::project {
 // Where `volume`'s annotations are kept (AnnotationVolume), from `pkg`'s
 // catalog when it has one.
 AnnotationVolume annotationVolume(const VolumePkg* pkg, const Volume& volume);
+// The reference frame of a set of volumes shown together: the full-resolution
+// voxels (scale 1) of the highest-resolution one - the smallest
+// full-resolution voxel size; among equals, and when none states a voxel
+// size, the first given. Views, queries and new objects are all in this frame,
+// whichever volume is shown; every other volume is placed in it by a
+// registration. Nothing without a volume.
+std::optional<AnnotationVolume> referenceVolume(const VolumePkg* pkg,
+                                                const std::vector<std::shared_ptr<Volume>>& volumes);
+// The readable volumes of a project, by volume id.
+std::vector<std::shared_ptr<Volume>> projectVolumes(const VolumePkg& pkg);
 }

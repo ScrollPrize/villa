@@ -27,6 +27,7 @@
 
 #include <opencv2/core.hpp>
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -195,6 +196,31 @@ auto main(int argc, char* argv[]) -> int
     vc::crash::install();
     raiseOpenFileLimit();
 
+    // A headless benchmark is not the user's session: it runs on a copy of
+    // their settings in a config directory of its own, so the window layout
+    // it restores and saves (on an offscreen display) never reaches theirs.
+    // The copy still names the same remote cache, which stays shared.
+    if (hasCliFlag(argc, argv, "--bench-fiber-map") && std::getenv("VC3D_CONFIG_DIR") == nullptr) {
+        try {
+            const auto settings = vc::settings::settingsFilePath();
+            const auto cache = vc::settings::remoteCachePath();
+            const auto benchDirectory = settings.parent_path() / "bench-config";
+            std::filesystem::create_directories(benchDirectory);
+            std::filesystem::copy_file(settings, benchDirectory / settings.filename(),
+                                       std::filesystem::copy_options::overwrite_existing);
+            {
+                QSettings copy(QString::fromStdString((benchDirectory / settings.filename()).string()),
+                               QSettings::IniFormat);
+                copy.setValue(vc::settings::kRemoteCacheDirectory, QString::fromStdString(cache.string()));
+            }
+            qputenv("VC3D_CONFIG_DIR", QByteArray::fromStdString(benchDirectory.string()));
+            std::cout << "bench: settings copied to " << benchDirectory.string() << std::endl;
+        } catch (const std::exception& problem) {
+            std::cerr << "bench: could not set up its own settings: " << problem.what() << std::endl;
+            return 2;
+        }
+    }
+
 #ifndef __linux__
     // On non-Linux, preinit_array is unavailable so set env vars at start of main.
     // This may be too late for some libraries that init in static constructors.
@@ -236,6 +262,16 @@ auto main(int argc, char* argv[]) -> int
     // parallel regions. dlsym avoids weak-symbol issues under LTO.
     if (auto fn = reinterpret_cast<void(*)(int)>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime")))
         fn(0);
+
+    // omp_set_num_threads(1) below only binds the main thread: a QThreadPool
+    // worker that reaches a parallel region would still get a team of every
+    // core. LLVM OpenMP can set the process-wide default instead, so worker
+    // threads stay at one thread too and explicit num_threads clauses still
+    // apply. Child processes do not inherit this default; the tools VC3D starts
+    // get the OMP_NUM_THREADS that setThreadPoliciesEarly() exports, unless
+    // their dialog sets a thread count.
+    if (auto fn = reinterpret_cast<void(*)(const char*)>(dlsym(RTLD_DEFAULT, "kmp_set_defaults")))
+        fn("OMP_NUM_THREADS=1");
 
     // Also call openblas_set_num_threads(1) at runtime in case the env var
     // was too late for this particular build's init order.
@@ -282,6 +318,28 @@ auto main(int argc, char* argv[]) -> int
     QSurfaceFormat::setDefaultFormat(glFormat);
 
     QApplication app(argc, argv);
+    // Headless timing of the fiber map's Update, for measuring the stages and
+    // re-measuring them after a change (FiberMapBenchmark.cpp).
+    if (hasCliFlag(argc, argv, "--bench-fiber-map")) {
+        extern int runFiberMapBenchmark(const QString& project, bool followSolve, int runs,
+                                        const QString& solveNormals);
+        QString project, solveNormals;
+        int runs = 1;
+        for (int i = 1; i < argc; ++i) {
+            const QString argument = QString::fromLocal8Bit(argv[i]);
+            if (argument == QLatin1String("--bench-fiber-map") && i + 1 < argc)
+                project = QString::fromLocal8Bit(argv[++i]);
+            else if (argument == QLatin1String("--runs") && i + 1 < argc)
+                runs = QString::fromLocal8Bit(argv[++i]).toInt();
+            else if (argument == QLatin1String("--solve") && i + 1 < argc)
+                solveNormals = QString::fromLocal8Bit(argv[++i]);
+        }
+        const bool follow = hasCliFlag(argc, argv, "--follow-solve");
+        const int result = runFiberMapBenchmark(project, follow, std::max(1, runs), solveNormals);
+        std::cout.flush();
+        std::cerr.flush();
+        std::_Exit(result);
+    }
 #ifdef VC_TESTING
     if (hasCliFlag(argc, argv, "--test-viewer-regressions")) {
         extern int runViewerRegressionTests();

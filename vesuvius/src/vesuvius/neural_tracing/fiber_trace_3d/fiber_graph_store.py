@@ -14,7 +14,7 @@ from vc_object_store import CollectionReader, fiber_graph_solve_table, fiber_gra
 PREFIX = 'ext_fiber_graph_solve_'
 CACHE_FORMAT = 3
 CACHE_COLUMNS = ('ids','uuid_bytes','lengths','event_ids','edge_uuid_bytes','i','j','arc_a','arc_b',
-                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector')
+                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector','angle')
 
 
 def configure_solver_sqlite(config):
@@ -49,6 +49,93 @@ def workflow_volume(config):
             raise ValueError('Working volume differs from constraint measurement frame')
         volume=measured
     return volume if volume is not None else fiber_volume(config['fibers'])
+
+
+HANDEDNESS_META_KEY='winding_handedness'
+HANDEDNESS_SOURCE_META_KEY='winding_handedness_source'  # who states it: 'manual' or 'catalog <sample>/<volume>'
+
+
+def catalog_handedness(volume):
+    """The open-data catalog's winding sense for ``volume``, or None when it does not orient it.
+
+    Same reading as VC3D's fiber map: the catalog describes one spiral seen
+    from the top, so the sense is -1 when exactly one of
+    ``z_direction_is_top_to_bottom`` and ``left_handed_coordinates`` holds."""
+    try:
+        from vc_reader import Catalog
+        record=Catalog.load().samples.volumes.get(id=str(volume)).record
+    except Exception as error:  # offline or unknown volume: the catalog states nothing
+        print(json.dumps(dict(stage='catalog_handedness_unavailable',volume=str(volume),error=str(error)[:200])),flush=True)
+        return None
+    if record is None:return None
+    top=record.z_direction_is_top_to_bottom;left=record.left_handed_coordinates
+    if top is None or left is None:return None
+    return -1 if bool(top)!=bool(left) else 1
+
+
+def store_handedness(path, volume):
+    """``winding_handedness`` stated on the store's umbilicus object for ``volume``, or None."""
+    with CollectionReader(str(path)) as store:
+        objects=[r for r in store.objects('umbilicus')
+                 if volume is None or ((r.get('meta') or {}).get('coordinates') or {}).get('volume_uuid') in (None,str(volume))]
+    values={int((r.get('meta') or {})[HANDEDNESS_META_KEY]) for r in objects if HANDEDNESS_META_KEY in (r.get('meta') or {})}
+    if len(values)>1:raise ValueError('Store umbilicus objects state different winding handedness values')
+    return values.pop() if values else None
+
+
+def tag_store_handedness(path, value):
+    """Record the scroll's winding direction on the store's umbilicus object (a writable, unsealed store)."""
+    if value not in (1,-1):raise ValueError('handedness must be +1 or -1')
+    from vc_object_store import ObjectStore
+    with CollectionReader(str(path)) as reader:objects=reader.objects('umbilicus')
+    if len(objects)!=1:raise ValueError('Store must contain exactly one umbilicus object to tag, found %d'%len(objects))
+    with ObjectStore.open(str(path),author='vc_wgraph') as store:
+        store.set_meta(objects[0]['uuid'],HANDEDNESS_META_KEY,int(value))
+        store.set_meta(objects[0]['uuid'],HANDEDNESS_SOURCE_META_KEY,'manual')
+
+
+def winding_handedness(config, path, volume):
+    """The scroll's winding direction (+1/-1) for seam transport; never inferred.
+
+    Precedence: explicit ``handedness`` setting, the store umbilicus object's
+    ``winding_handedness`` meta, the open-data catalog orientation. A missing
+    value is an error so that mirrored solves cannot happen silently."""
+    explicit=config.get('handedness')
+    if explicit is not None:
+        if explicit not in (1,-1):raise ValueError('handedness must be +1 or -1')
+        return int(explicit)
+    stated=store_handedness(path,volume)
+    if stated is not None:
+        if stated not in (1,-1):raise ValueError('Store winding_handedness must be +1 or -1')
+        return stated
+    catalog=catalog_handedness(volume)
+    if catalog is not None:return catalog
+    raise ValueError(f'Winding handedness unknown for volume {volume}: set handedness in the stage settings, '
+                     f'tag the store umbilicus with {HANDEDNESS_META_KEY} (vc_wgraph handedness --set), '
+                     'or orient the volume in the open-data catalog')
+
+
+def fiber_families_from_record(path, ids, mode='any'):
+    """H(0)/V(1) families from the fibers' stored annotation tags, -1 otherwise.
+
+    ``mode`` selects ``any`` tag, only ``manual`` tags or only ``automatic``
+    tags (the store's ``manual_family`` flag). Returns the family column
+    aligned with ``ids`` and tag-source counts.
+    """
+    if mode not in ('any','manual','automatic'):raise ValueError('tags must be any, manual or automatic')
+    with CollectionReader(str(path)) as store:
+        records={record['uuid']:record.get('fiber') or {} for record in store.objects('fiber')}
+    ids=np.asarray(ids,dtype=str)
+    family=np.full(len(ids),-1,np.int64);counts=dict(manual=0,automatic=0,untagged=0,unknown=0,filtered=0)
+    for i,fiber in enumerate(ids):
+        detail=records.get(str(fiber))
+        if detail is None:counts['unknown']+=1;continue
+        label=detail.get('family') or '';manual=bool(detail.get('manual_family',False))
+        if label not in ('H','V'):counts['untagged']+=1;continue
+        if (mode=='manual' and not manual) or (mode=='automatic' and manual):counts['filtered']+=1;continue
+        counts['manual' if manual else 'automatic']+=1
+        family[i]=0 if label=='H' else 1
+    return family,counts
 
 
 def store_digest(path):
@@ -120,13 +207,14 @@ class _BinaryUuids:
 
 class FiberGraph:
     """One immutable graph snapshot, joined by UUID in C++, decoded once."""
-    def __init__(self, path, workers=32, progress=False):
+    def __init__(self, path, workers=32, progress=False, fibers=None):
+        """`fibers` ([N,16] uint8 UUIDs, optional): the graph of those fibers only (a region's, fiber_graph_region)."""
         with CollectionReader(str(path)) as store:
             self.source = store.source
             tables = store.extension_tables()
             self.tables = {t['name']: t for t in tables}
             self.measurement_info = self.tables[PREFIX+'constraints']
-            data = store.fiber_graph_columns(workers,progress)
+            data = store.fiber_graph_columns(workers,progress,fibers)
         # Constant column adaptation only. Native code resolves selected nodes,
         # maps lengths, decodes measurements and joins binary UUID endpoints.
         self.ids=data['fiber_uuid_ascii'].view('S36').reshape(-1).astype('U36')
@@ -138,6 +226,12 @@ class FiberGraph:
         self.distance=data['distance'];self.parallel=data['parallel'].view(bool)
         self.valid_a=data['valid_a'].view(bool);self.valid_b=data['valid_b'].view(bool)
         self.valid_connector=data['valid_connector'].view(bool)
+        # What the fibers' normal surfaces found about each crossing, when the extraction
+        # recorded it with the constraints (vc_object_store geometry/FiberCrossingFilter.hpp).
+        self.has_crossing_findings=bool(data['has_crossing_findings'])
+        self.crossing_findings=data['crossing_findings'];self.crossing_alternative=data['crossing_alternative']
+        # The acute angle between the fibres' tangents at each crossing (degrees); NaN in stores without it.
+        self.angle=data['angle']
 
     @property
     def fiber_a(self):return _IndexedFiberIds(self.ids,self.i)
@@ -187,6 +281,22 @@ class FiberGraph:
         result.measurement_info=info['measurement_info'];result.tables={PREFIX+'constraints':result.measurement_info}
         for name in info['columns']:
             setattr(result, name, np.load(root/(name+'.npy'), mmap_mode='r', allow_pickle=False))
+        return result
+
+    def subset(self, fibers, events):
+        """The graph of the fibres and crossings two boolean masks select (every selected crossing's fibres must be
+        selected), endpoints renumbered; in memory."""
+        fibers=np.asarray(fibers,bool);events=np.asarray(events,bool)
+        if len(fibers)!=len(self.ids) or len(events)!=len(self.event_ids):raise ValueError('Subset masks differ from the graph')
+        if not (fibers[self.i[events]].all() and fibers[self.j[events]].all()):raise ValueError('Subset crossing outside its fibres')
+        result=object.__new__(type(self));result.__dict__.update(self.__dict__)
+        renumber=np.cumsum(fibers)-1
+        for name in ('ids','uuid_bytes','lengths'):setattr(result,name,np.ascontiguousarray(np.asarray(getattr(self,name))[fibers]))
+        result.i=renumber[self.i[events]].astype(self.i.dtype);result.j=renumber[self.j[events]].astype(self.j.dtype)
+        for name in ('event_ids','edge_uuid_bytes','arc_a','arc_b','normal_a','normal_b','connector','distance','parallel',
+                     'valid_a','valid_b','valid_connector','crossing_findings','crossing_alternative','angle'):
+            value=getattr(self,name,None)
+            if value is not None and len(value)==len(events):setattr(result,name,np.ascontiguousarray(np.asarray(value)[events]))
         return result
 
     def indices(self, ids):
