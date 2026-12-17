@@ -19,7 +19,7 @@
 // `sheet_windings` ([first, last], counted from the points' lowest winding): only those windings' sheets. `sheet_slices` ({z: [...], half: 32, spacing: 16}): slices_obj/z_<z>/winding_<w>.obj,
 // those sheets within `half` voxels of each canonical height. Sheet OBJs have quads where all four corners are.
 // `samples` ({volume: CT OME-Zarr, level: 1, cache_dir, with_v: false, least: 10, count: 6, separation: 3000, half: 750, thickness: 8,
-// whole: false, planes: [fiber, x, y, z], at: [[x, y, z], ...]}, optional): samples/sample_<k>/, layered TIFF slices around the points farthest from their
+// whole: false, planes: [fiber, x, y, z], at: [[x, y, z], ...], surfaces: [{name, path (tifxyz)}, ...]}, optional): samples/sample_<k>/, layered TIFF slices around the points farthest from their
 // sheets, or with `at` around the H points nearest those given (writeSamples).
 
 #include <vc_object_store/ParallelFor.hpp>
@@ -36,6 +36,7 @@
 
 #include <vc_reader/grid.hpp>
 #include <vc_reader/image_write.hpp>
+#include <vc_reader/tifxyz.hpp>
 #include <vc_reader/zarr.hpp>
 
 #include <nlohmann/json.hpp>
@@ -382,7 +383,8 @@ Json writeSheets(const WindingMap& map, double lowest, double highest, const std
 // (its canonical point moved radially by its residual, mapped back, projected into the plane), in its winding's colour.
 // With `at` the samples are the H points nearest the points given instead, with `fibers` (ids) each fiber's point
 // farthest from its sheet. The sample's own fiber is drawn projected into every plane (all its points, ringed); the
-// umbilicus at the point's height is a cyan diamond on the residual page. sample.json: the point, its winding and
+// umbilicus at the point's height is a cyan diamond on the residual page. With `surfaces`, a page more per surface:
+// where it crosses the plane, white. `own_fiber` false: the sample's own fiber is not projected and ringed. sample.json: the point, its winding and
 // residual.
 // Colours by winding: one hue per winding (golden-ratio steps), the same in every layer and sample.
 cv::Vec4b windingColour(int64_t winding)
@@ -409,6 +411,7 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
     const double least = cfg.value("least", 10.), separation = cfg.value("separation", 3000.), half = cfg.value("half", 750.),
                  thickness = cfg.value("thickness", 8.);
     const int count = cfg.value("count", 6), families = cfg.value("with_v", false) ? 2 : 1;
+    const bool showOwn = cfg.value("own_fiber", true);
     // The points beyond `least`, worst first.
     struct Far { double r; std::size_t point; };
     std::vector<std::vector<Far>> found(workers);
@@ -462,6 +465,15 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
         bool apart = true;
         for (const auto& p : places) if (std::hypot(x[0] - p[0], x[1] - p[1], x[2] - p[2]) < separation) apart = false;
         if (apart) { taken.push_back(f); places.push_back(x); }
+    }
+    // `surfaces` ([{name, path}], tifxyz): one more page each, the surface where it crosses the plane.
+    struct Shown { std::string name; int64_t rows, columns; std::vector<float> xyz; std::vector<uint8_t> valid; };
+    std::vector<Shown> shown;
+    for (const auto& one : cfg.value("surfaces", Json::array())) {
+        const auto grid = vcr::tifxyz::read(one.at("path").get<std::string>());
+        const auto& xyz = grid.xyz();
+        const auto& valid = grid.valid();
+        shown.push_back({one.at("name").get<std::string>(), int64_t(grid.rows()), int64_t(grid.cols()), {xyz.begin(), xyz.end()}, {valid.begin(), valid.end()}});
     }
     vcr::zarr::OpenOptions openOptions;
     if (cfg.contains("cache_dir")) openOptions.cacheDirs = {cfg.at("cache_dir").get<std::string>()};
@@ -604,7 +616,7 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
                     u += d[a] * dx[std::size_t(a)];
                     w += d[a] * dy[std::size_t(a)];
                 }
-                const bool ownFiber = points.fiber[i] == points.fiber[self];  // drawn wherever it is: projected
+                const bool ownFiber = showOwn && points.fiber[i] == points.fiber[self];  // drawn wherever it is: projected
                 if (std::abs(off) > thickness && !ownFiber) continue;
                 const int col = int(std::lround(u / pixel)), row = int(std::lround(w / pixel));
                 if (col < 0 || row < 0 || col >= width || row >= height) continue;
@@ -643,13 +655,46 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
             }
             cv::drawMarker(errorPage, cv::Point(int(std::lround(au / pixel)), int(std::lround(aw / pixel))), cv::Vec4b(0, 255, 255, 255), cv::MARKER_DIAMOND, 25, 2);
             vcr::sources::TiffOptions tiff;
-            tiff.compression = "lzw"; tiff.pages = 5; tiff.alpha = true; tiff.pixelUm = 2.4 * pixel;
+            // The surfaces: per quad the line between the two places its edges cross the plane.
+            std::vector<cv::Mat_<cv::Vec4b>> surfacePages;
+            for (const auto& surface : shown) {
+                cv::Mat_<cv::Vec4b> page(height, width, cv::Vec4b(0, 0, 0, 0));
+                const auto corner = [&](int64_t r, int64_t c, double& off, double& u, double& w) {
+                    const auto i = std::size_t(r * surface.columns + c);
+                    if (!surface.valid[i]) return false;
+                    off = u = w = 0;
+                    for (int a = 0; a < 3; ++a) {
+                        const double p = surface.xyz[3 * i + std::size_t(a)];
+                        off += (p - x[std::size_t(a)]) * nrm[std::size_t(a)];
+                        u += (p - origin[std::size_t(a)]) * dx[std::size_t(a)];
+                        w += (p - origin[std::size_t(a)]) * dy[std::size_t(a)];
+                    }
+                    return true;
+                };
+                for (int64_t r = 0; r + 1 < surface.rows; ++r)
+                    for (int64_t c = 0; c + 1 < surface.columns; ++c) {
+                        double off[4], u[4], w[4];
+                        if (!corner(r, c, off[0], u[0], w[0]) || !corner(r, c + 1, off[1], u[1], w[1]) || !corner(r + 1, c + 1, off[2], u[2], w[2]) ||
+                            !corner(r + 1, c, off[3], u[3], w[3])) continue;
+                        std::vector<cv::Point> crossings;
+                        for (int e = 0; e < 4; ++e) {
+                            const int f = (e + 1) % 4;
+                            if ((off[e] < 0) == (off[f] < 0)) continue;
+                            const double t = off[e] / (off[e] - off[f]);
+                            crossings.emplace_back(int(std::lround((u[e] + t * (u[f] - u[e])) / pixel)), int(std::lround((w[e] + t * (w[f] - w[e])) / pixel)));
+                        }
+                        if (crossings.size() == 2) cv::line(page, crossings[0], crossings[1], cv::Vec4b(255, 255, 255, 255), 1, cv::LINE_AA);
+                    }
+                surfacePages.push_back(page);
+            }
+            tiff.compression = "lzw"; tiff.pages = 5 + int(shown.size()); tiff.alpha = true; tiff.pixelUm = 2.4 * pixel;
             vcr::sources::TiffWriter writer(sampleDir / (frame.name + ".tif"), "|u1", height, width, 4, tiff);
             writer.writePage(ctPage.data, "ct");
             writer.writePage(modelPage.data, "map sheets");
             writer.writePage(fibersPage.data, "fibers by winding");
             writer.writePage(errorPage.data, "fibers by residual");
             writer.writePage(movesPage.data, "moves to own sheet");
+            for (std::size_t n = 0; n < shown.size(); ++n) writer.writePage(surfacePages[n].data, shown[n].name);
             writer.finish();
             double tu = 0, tw = 0;
             for (int a = 0; a < 3; ++a) {
