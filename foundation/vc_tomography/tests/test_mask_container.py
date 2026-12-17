@@ -16,7 +16,8 @@ def manifests(B, lo_s, hi_s, n_s, lo_b, hi_b, n_b, pixel_um=8.0):
     """the parts of a full-resolution and a bin-B preview manifest.json that geom reads"""
     def one(lo, hi, n, um):
         return {"doable_view_heights": [lo, hi], "calibration": {"fingerprint": f"fp{n}"},
-                "provenance": {"reconstructor": {"grid_size": n}, "pixel_size_m": um * 1e-6, "resolved_rot_center": n / 2}}
+                "provenance": {"reconstructor": {"grid_size": n}, "pixel_size_m": um * 1e-6, "resolved_rot_center": n / 2,
+                               "geometry": {"sha256": "geo"}}}
     return one(lo_s, hi_s, n_s, pixel_um), one(lo_b, hi_b, n_b, B * pixel_um)
 
 
@@ -25,7 +26,8 @@ def test_geom_reproduces_known_placements():
     g = mc.geom(*manifests(8, 999, 7250, 6467, 125, 904, 808, 8.139))
     assert (g["B"], g["tz"], g["txy"]) == (8, 4.5, 5.0)
     assert mc.binned_shape(g) == (779, 808, 808) and g["hi_s"] - g["lo_s"] == 6251
-    assert g["v_um"] == pytest.approx(8.139) and (g["fp_s"], g["fp_b"]) == ("fp6467", "fp808")
+    assert g["v_um"] == pytest.approx(8.139) and (g["fp_s"], g["fp_b"]) == ("geo", "geo")
+    assert (g["ifp_s"], g["ifp_b"]) == ("fp6467", "fp808")
     # half a voxel in xy as well (PHerc0125's placement): an even full grid, 8 n_b + 4 wide
     g = mc.geom(*manifests(8, 801, 6400, 5604, 100, 800, 700))
     assert (g["B"], g["tz"], g["txy"]) == (8, 2.5, 5.5)
@@ -130,3 +132,11 @@ def test_a_slab_run_is_masked_at_the_intended_voxels(tmp_path, acquisition):
         assert (keep & (plain != 0)).sum() > 100 and (~keep & (plain != 0)).sum() > 100     # both sides seen
         np.testing.assert_array_equal(masked, np.where(keep, plain, 0))
         assert json.loads((tmp_path / tag / "manifest.json").read_text())["reference_volume"]["level_shape"] == list(fin.shape)
+
+
+def test_a_preview_of_another_geometry_is_refused(tmp_path):
+    full, preview = manifests(8, 801, 6400, 5604, 100, 800, 700)
+    preview["provenance"]["geometry"]["sha256"] = "other"
+    g = mc.geom(full, preview)
+    with pytest.raises(ValueError, match="geometry other"):
+        mc.write(str(tmp_path / "mask.zarr"), np.ones(mc.binned_shape(g), bool), g)
