@@ -272,6 +272,17 @@ def test_what_is_refused(tmp_path, acquisition):
     assert p.returncode and "exists" in p.stderr
 
 
+def test_a_mosaic_is_not_written_in_parts(tmp_path):
+    """A mosaic's store is written whole by one run: --part_of_z and --scans are refused, not ignored (a geometry with a scan moved
+    on the stage is a mosaic's; the refusal comes before any tile is read)."""
+    geometry = tmp_path / "geometry.json"
+    geometry.write_text(json.dumps({"layout": {"scans": [{"name": "tile_A", "moved_on_stage": False}, {"name": "tile_B", "moved_on_stage": True}]}}))
+    for extra in (["--part_of_z", "0", "8"], ["--scans", "tile_A"]):
+        p = subprocess.run([str(TOOL), str(tmp_path / "projections"), "--set", f"geometry={geometry}", "--device", "cpu", "--z", "0", "4",
+                            *extra, "--out_root", str(tmp_path / "out"), "--tag", "t"],
+                           capture_output=True, text=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+        assert p.returncode and "a mosaic takes no --part_of_z or --scans" in p.stderr, p.stderr[-2000:]
+
 def test_bbox_computes_part_of_the_slice(tmp_path, acquisition):
     _run(tmp_path, acquisition, "--fractions", "0.5", "--tag", "whole")
     _run(tmp_path, acquisition, "--fractions", "0.5", "--bbox", "150", "250", "180", "260", "--tag", "box")

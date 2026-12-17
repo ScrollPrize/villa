@@ -20,9 +20,10 @@ bit-reproducible between runs) are noted in [Reconstructing a scan](docs/reconst
 Frames can also be read at 1/2, 1/4 or 1/8 resolution, either from the JPEG 2000 files directly or from a
 projection store (a multiscale Zarr copy of the frames).
 
-The scans can be read straight from a public S3 bucket (`s3://...` or its https address) instead of a folder:
-frames are requested by byte ranges, and a run keeps a frame file on disk only while its later slices still read
-it. See [Reconstructing a scan](docs/reconstruction.md#reading-the-scans-from-a-public-s3-bucket).
+The scans can be read straight from an S3 bucket (`s3://...` or its https address; a private one with the
+process's AWS credentials) instead of a folder: frames are requested by byte ranges, and a run keeps a frame file
+on disk only while its later slices still read it. See
+[Reconstructing a scan](docs/reconstruction.md#reading-the-scans-from-s3).
 
 ## Apps
 
@@ -30,6 +31,7 @@ it. See [Reconstructing a scan](docs/reconstruction.md#reading-the-scans-from-a-
 |---|---|
 | `vc_tomography_calibration` | Calibrates an acquisition: `geometry` measures the detector distortion and the position of every scan, `intensity` reduces darks and flats and builds the weight maps, `reference` measures where a coarser scan of the whole sample stands against a mosaic, `check-record` checks the acquisition record against itself and the frames. |
 | `vc_tomography_reconstruct` | Reconstructs single slices or a range of slices to TIFF or OME-Zarr. |
+| `vc_tomography_assemble` | Completes a volume that several runs wrote in parts (`--part_of_z`). |
 | `vc_tomography_composite` | Renders max and mean composites along a tifxyz surface, from a reconstructed volume or directly from the projections. |
 | `vc_tomography_download_projections` | Downloads the frames for a slab of a scan, optionally at reduced resolution, optionally straight into a projection store. |
 | `vc_tomography_projections_zarr` | Combines downloaded reduced-resolution copies into one multiscale projection store. |
