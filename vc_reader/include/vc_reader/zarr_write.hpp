@@ -155,6 +155,8 @@ public:
     // individual chunk's index entry, not merely the presence of this file.
     std::filesystem::path chunkPath(const Index& chunk) const;
     bool chunkExists(const Index& chunk) const;
+    // Whether every chunk in the inclusive box of chunk-grid indices exists.
+    bool chunksExist(const Index& first, const Index& last) const;
     // Every stored chunk, in index order, from a listing of the store: the grid is not scanned,
     // except inside a shard, whose index is read per chunk.
     // strict rejects unexpected files, escaping chunk symlinks and out-of-range keys.

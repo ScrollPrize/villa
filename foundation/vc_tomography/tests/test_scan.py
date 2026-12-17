@@ -117,6 +117,21 @@ def _expected_current():
     return np.interp(ft, kt, [v for _, v in items]), np.array(kinds)
 
 
+def test_monitor_epochs_override_overlapping_entry_times(tmp_path):
+    master = _write_scan(tmp_path, "epoch_HA")
+    with h5py.File(master, "r+") as f:
+        f["4.1/measurement/epoch_trig"] = np.arange(10) + 100.5
+        f["4.2/measurement/epoch"] = [100., 101., 103., 104., 109., 110.]
+        f["5.1/measurement/epoch"] = [108., 109., 110., 111.]
+    scan = bliss.open_scan(str(master))
+    legacy = bliss.open_scan(str(master), monitor_epochs=False)
+    current, kinds = _expected_current()
+    np.testing.assert_array_equal(legacy.control_A, current[kinds == 0])
+    expected = np.interp(np.arange(10) + 100.5, [100, 101, 103, 104, 109, 110], ENTRIES[3][6])
+    np.testing.assert_allclose(scan.control_A, expected * .001, atol=1e-15)
+    np.testing.assert_allclose(scan.flats_control_A[1], np.array(ENTRIES[4][6]) * .001, atol=1e-15)
+
+
 def test_open_scan(tmp_path):
     master = _write_scan(tmp_path, "sample_HA")
     for path in (master, master.parent, master.parent.parent):   # the master, its scan directory, the directory above

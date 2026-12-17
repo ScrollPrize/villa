@@ -418,34 +418,35 @@ def _mosaic_cal(masters):
     })
 
 
-def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
+def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory, device):
     """MosaicReconstruction works over remote HTTP URLs (no std::filesystem::path mangling) and with angle_subset
-    (including odd subsetted n_grid rounded to even and synchronized angle_grid_phase across tiles)."""
+    (including odd measured-view counts and synchronized angle_grid_phase across tiles), and one reconstruction
+    asked for slices again after its tiles have let go of the device."""
     from vc_tomography import mosaic
 
     bucket = tmp_path / "bucket" / "mosaic"
-    # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> tests odd-to-even rounding!
+    # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> preserve all 31 measured angles.
     m0 = _mosaic_tile(bucket, "tile_A", 62, angle_offset_deg=0.0)
     m1 = _mosaic_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
 
     local_cal = _mosaic_cal([str(m0), str(m1)])
-    local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device="cpu", taper=4, log=None)
+    local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device=device, taper=4, log=None)
     lo, hi = local_rec.doable
     mid = (lo + hi) // 2
     local_slice = local_rec.reconstruct(mid, mid + 1)
 
     with s3_server(tmp_path / "bucket") as url:
         remote_cal = _mosaic_cal([f"{url}/mosaic/tile_A/tile_A_0001/tile_A_0001.h5", f"{url}/mosaic/tile_B/tile_B_0001/tile_B_0001.h5"])
-        remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, log=None)
+        remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device=device, taper=4, log=None)
         assert remote_rec.doable == local_rec.doable
         remote_slice = remote_rec.reconstruct(mid, mid + 1)
         np.testing.assert_allclose(remote_slice, local_slice, atol=1e-6)
 
-        # angle_subset="0/2" on 62 angles/turn -> 31 -> rounded to even 30, with synchronized phases across both tiles
+        # angle_subset="0/2" on 62 angles/turn -> 31 measured angles, with synchronized phases across both tiles
         progress_logs: list[str] = []
-        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
+        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device=device, taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
         sub_info = json.loads(sub_rec.info())
-        assert sub_info["n_angles"] % 2 == 0 and sub_info["n_angles"] == 30
+        assert sub_info["n_angles"] == 31
         progress_logs.clear()
         sub_slice = sub_rec.reconstruct(mid, mid + 1)
         assert any("tile 1/2" in line and "left" in line for line in progress_logs)
@@ -456,7 +457,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
 
         # Explicit preview margin override on MosaicReconstruction (measured_only=True) must not throw
         marg_rec = mosaic.canvas_reconstruction(
-            f"{url}/mosaic", remote_cal, device="cpu", taper=4,
+            f"{url}/mosaic", remote_cal, device=device, taper=4,
             params={"angle_subset": "0/2", "filters": "paganin(delta_beta=1000)+unsharp(sigma=1.2,coeff=4)", "margin": 4},
             log=None,
         )
@@ -465,14 +466,14 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
 
         # 2x2x2 pre-binning (bin=2 spatial + angle_bin=2 temporal) + multi-slice chunking invariance
         bin_rec = mosaic.canvas_reconstruction(
-            f"{url}/mosaic", remote_cal, device="cpu", taper=4, bin=2,
+            f"{url}/mosaic", remote_cal, device=device, taper=4, bin=2,
             params={"angle_bin": 2},
             log=None,
         )
         bin_info = json.loads(bin_rec.info())
         assert bin_info["bin"] == 2
         assert bin_info["angle_bin"] == 2
-        assert bin_info["n_angles"] % 2 == 0 and bin_info["n_angles"] == 30
+        assert bin_info["n_angles"] == 31
         assert bin_rec.max_chunk > 1
         blo, bhi = bin_rec.doable
         bmid = (blo + bhi) // 2
@@ -483,18 +484,20 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
     # Also test vc_tomography_reconstruct CLI on the local mosaic with OME-Zarr (float32 + vc-delta3d uint8),
     # --bin 2, --set angle_bin=2, --levels 2, and --previews
     import subprocess
-    from tests.helpers import find_tool
+    from vc_reader import images
+    from vc_reader.reader import open_zarr
+    from helpers import find_tool
 
     tool = find_tool("vc_tomography_reconstruct")
     if tool is not None:
         cal_path = tmp_path / "local_mosaic_geometry.json"
         cal_path.write_text(local_cal)
-        local_bin = mosaic.canvas_reconstruction(str(bucket), str(cal_path), device="cpu", taper=4, bin=2, params={"angle_bin": 2}, log=None)
+        local_bin = mosaic.canvas_reconstruction(str(bucket), str(cal_path), device=device, taper=4, bin=2, params={"angle_bin": 2}, log=None)
         blo, bhi = local_bin.doable
         out_root = tmp_path / "mosaic_zarr_out"
         cmd = [
             str(tool), str(bucket),
-            "--device", "cpu",
+            "--device", device,
             "--bin", "2",
             "--set", f"geometry={cal_path}",
             "--set", "tile_taper=4",
@@ -523,13 +526,11 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         assert (run_dir / "preview_mid.png").is_file()
         # preview_mid.png is read back from volume_uint8.zarr (decoding vc-delta3d!):
         # corner pixel (0, 0) lies outside both tile discs -> exact 0 even though u8_window[0] = -50 < 0!
-        Image = pytest.importorskip("PIL.Image")                          # (Pillow: the previews extra, not the test one)
-        mid_png = np.asarray(Image.open(run_dir / "preview_mid.png"))
+        mid_png = images.read(run_dir / "preview_mid.png")
         assert mid_png.shape == tuple(manifest["shape_zyx"][1:])
         assert int(mid_png[0, 0]) == 0
         assert int(mid_png.max()) > 0
-        zarr = pytest.importorskip("zarr")
-        f32_arr = zarr.open(str(run_dir / "volume.zarr" / "0"), mode="r")[:]
+        f32_arr = open_zarr(str(run_dir / "volume.zarr" / "0"))[:]
         assert f32_arr.shape == tuple(manifest["shape_zyx"])
         assert np.isfinite(f32_arr).all()
 

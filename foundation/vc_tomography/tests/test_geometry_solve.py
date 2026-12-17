@@ -198,6 +198,44 @@ def test_rays_are_the_points_lines():
     assert np.allclose(back[:, 0] - got[:, 0], -(fanned[:, 0] - got[:, 0]), atol=1e-12) and np.array_equal(back[:, 1:], got[:, 1:])
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_column_fan_is_constant_across_an_encoder_gap(direction):
+    scan = Scan([("rest1", 101)])
+    angles = direction * np.delete(np.arange(102), 51)
+    scan.stretches[0]["angle_deg"] = angles
+    acq = dict(rows=ROWS, cols=COLS, fan=.01, per_turn=360, scans=[scan.layout()])
+    frames = np.array([20, 50, 51])
+    sightings = [[0, 0, t, (ROWS - 1) / 2, (COLS - 1) / 2 + 10] for t in frames]
+    rays = G.rays(acq, scan.parameters(), sightings)
+    np.testing.assert_allclose(rays[:, 0] - angles[frames], .1, atol=1e-12)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_shutter_timing_across_dropped_exposures(direction):
+    periods = np.array([0., 1., 2., 8., 9., 10.])
+    scan = Scan([("helix", len(periods))], axis=50.)
+    scan.stretches[0].update(angle_deg=direction * periods, rows=2 * periods)
+    acq = dict(rows=101, cols=101, row_time=.01, per_turn=360, scans=[scan.layout()])
+    sightings = [[0, 0, 2, 75, 50], [0, 0, 3, 25, 50]]
+    times = np.array([2.25, 7.75])
+    rays = G.rays(acq, scan.parameters(), sightings)
+    np.testing.assert_allclose(rays[:, 0], direction * times)
+    np.testing.assert_allclose(rays[:, 2], [75, 25] - 2 * times)
+    # Pooled detector fit with another scan's step as the default.
+    pooled = dict(acq, per_turn=720, scans=[dict(scan.layout(), frames_per_turn=360)])
+    np.testing.assert_allclose(G.rays(pooled, scan.parameters(), sightings), rays)
+
+    layout = dict(rows=101, cols=101, frames_per_turn=360, row_sign=-1., scans=[dict(
+        name="scan", coarse_axis=50., stretches=[dict(name="helix", helix=True, frames=len(periods), offset=0)])])
+    params = scan.parameters()
+    params["scans"][0]["mid_height"] = 0.
+    cal = dict(step="geometry", model="joint", layout=layout, parameters=params, map=G.empty_map(101, 101, 0),
+               row_time=dict(seconds_per_row=.0003, frame_period_s=.03, frames_per_row=.01))
+    poses, _ = G.scan_poses(cal, [direction * periods], [2 * periods])
+    np.testing.assert_allclose(poses[0]["angle_deg_per_row"], direction * .01)
+    np.testing.assert_allclose(poses[0]["row_scale"], -.02)
+
+
 def _helix_comparisons(rng, scan, stretch, n, noise):
     out = []
     for p, t in _points(rng, scan, stretch, 4 * n):
@@ -218,6 +256,15 @@ def test_a_helix_alone_gives_its_own_parameters():
     comparisons = _helix_comparisons(rng, scan, 0, 1500, 0.004)
     kinds = {c["kind"] for c in comparisons}
     assert kinds == {"opposite", "turn"} and len(comparisons) > 1000
+    turns = [c for c in comparisons if c["kind"] == "turn"]
+    unknown = G.acquisition(dict(rows=ROWS, cols=COLS, period_s=.01, row_time=0., scans=[scan.layout()]))
+    timing = G.report(unknown, scan.parameters(), turns)["scans"][0]["full_turn"]
+    assert timing["n"] == len(turns)
+    assert timing["row_time_seconds_per_row"] == pytest.approx(.01 * TRUTH["row_time"], rel=.01)
+    assert timing["timing_mismatch_frames"] == pytest.approx(.60, abs=.01)
+    assert timing["median_abs_frames"] == pytest.approx(.60, abs=.01)
+    assert G.report(acq, scan.parameters(), turns)["scans"][0]["full_turn"]["timing_mismatch_frames"] < .001
+    assert "full_turn" not in G.report(unknown, scan.parameters(), turns[:7])["scans"][0]
     # under the truth the comparisons leave the noise
     exact = G.solve_geometry(acq, comparisons, start=scan.parameters(), huber=0)
     assert all(l["rms"][1] < 0.01 and l["rms"][2] < 0.01 for l in exact["left"])
@@ -848,6 +895,33 @@ def _layout(rows, cols, per_turn, travel, axis, stretches, sense=-1.0, second_ax
     return G.acquisition(dict(rows=rows, cols=cols, per_turn=per_turn, row_sign=sense, fan=1e-5, width=512, scans=scans))
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("fan", [-.002, .002])
+def test_opposite_views_match_the_fan_in_both_sweep_directions(direction, fan):
+    frames = np.arange(1080)
+    stretch = dict(name="helix", helix=True, angle_deg=direction * frames, rows=-frames / 10.)
+    scans = [dict(name="main", axis=512., stretches=[stretch]),
+             dict(name="tile", axis=512., stretches=[stretch], moved_on_stage=True, on_stage=[128., 0.])]
+    acq = dict(rows=1024, cols=1024, per_turn=360, width=128, fan=fan, scans=scans)
+    places = dict(scans=[dict(axis=512.), dict(axis=512., d=[128., 0.])])
+    for plan in [G.plan_comparisons(acq), G.plan_tiles(acq, places, [(0, 1)])]:
+        mirrored = [p for p in plan if p["mirror"]]
+        assert mirrored
+        # A step across mirrored columns contributes opposite fan angles to the two rays.
+        for p in mirrored:
+            assert direction * p["frame_shear"] - fan == pytest.approx(fan)
+
+
+@pytest.mark.parametrize("origin,stored_rows,lit,expected", [
+    (0.5, 2048, [100, 900], [200, 1800]), (0., 2047, [100, 1024], [200, 2047]),
+])
+def test_stored_calibration_scales_lit_row_boundaries(origin, stored_rows, lit, expected):
+    stretch = dict(name="helix", helix=True, angle_deg=[0., 1.], rows=[0., 0.])
+    acq = dict(rows=1024, cols=1024, lit_rows=lit, scans=[dict(name="main", axis=512., stretches=[stretch])])
+    _, layout = G.to_stored_pixels(acq, dict(scans=[dict(axis=512.)]), stored_rows, 2048, 2, origin)
+    assert layout["lit_rows"] == expected
+
+
 def test_plan_of_a_helix_alone_stays_in_the_strip():
     """Paris4's layout: a helix of which three turns are on disk, the axis 306 columns from the detector's edge, a
     turn's travel 65 rows short of the detector's height."""
@@ -1003,17 +1077,18 @@ def test_plan_of_scans_above_each_other_sharing_few_rows():
         assert lit[0] <= p["row_a"] + up - 40 and p["row_a"] + up + p["rows"] + 40 <= lit[1]
 
 
-def test_plan_of_tiles_follows_their_places():
+@pytest.mark.parametrize("encoder_turns", [0, -10, 10])
+def test_plan_of_tiles_follows_their_places(encoder_turns):
     """Two tiles of a mosaic as Paris4's at a quarter: 1736 px apart, the axis 77 columns from the detector's edge.
     At equal angle the second holds the first's rays (d_k - d_j) . (cos th, sin th) columns further on, which leaves
     a window on both detectors only about the two angles at which the tiles line up along the beam; elsewhere the
     second is taken half a turn on, mirrored."""
     rows, cols, N, W, axis = 592, 1104, 10000, 64, 1027.6
     f = np.arange(3 * N + 600)
-    stretch = lambda: dict(name="helix", helix=True, angle_deg=f * 360.0 / N, rows=-f * 575.8 / N, first=300, end=3 * N + 300)
+    stretch = lambda turns=0: dict(name="helix", helix=True, angle_deg=f * 360.0 / N + 360 * turns, rows=-f * 575.8 / N, first=300, end=3 * N + 300)
     d = (1500.0, -874.0)
     acq = G.acquisition(dict(rows=rows, cols=cols, per_turn=N, row_sign=-1.0, fan=1e-5, width=W, scans=[
-        dict(name="T0", axis=axis, on_stage=[0.0, 0.0], stretches=[stretch()]), dict(name="T1", axis=axis + 0.4, on_stage=list(d), moved_on_stage=True, stretches=[stretch()])]))
+        dict(name="T0", axis=axis, on_stage=[0.0, 0.0], stretches=[stretch()]), dict(name="T1", axis=axis + 0.4, on_stage=list(d), moved_on_stage=True, stretches=[stretch(encoder_turns)])]))
     places = dict(scans=[dict(axis=axis), dict(axis=axis + 0.4, d=list(d), height=5.0)])
     plan = G.plan_tiles(acq, places, [(0, 1)])
     kinds = {p["kind"] for p in plan}
@@ -1241,6 +1316,45 @@ def test_places_from_the_motors_under_the_eight_orientations():
         G.places_from_motors(unnamed, start)
 
 
+def test_the_motors_plane_is_told_by_the_tiles_it_places_apart():
+    """The orientation of the motors' plane from a trial of the eight: the patches each of the anchor's edges
+    accepted under each. ESRF's 2026 mosaics put three tiles on a ring about the anchor, two of them along one motor
+    (u = 0): (v, -u) and (v, u) place those two alike and differ in the third alone. Those two edges accept as many
+    under both, so the totals are close (57 against 38); the edge they place apart, 19 against nothing, tells them."""
+    f = np.arange(2 * PER_TURN)
+    stretch = lambda: dict(name="helix", helix=True, angle_deg=f * 360.0 / PER_TURN, rows=-f * 300.0 / PER_TURN)
+    motors = [(0.0, 0.0), (0.0, 1746.0), (-1512.0, 873.0), (0.0, -1746.0)]           # test2's T0-01, T1-01, T1-02, T1-04 [px]
+    scans = [dict(name=f"T{k}", axis=301.3, on_stage=list(m), moved_on_stage=k > 0, stretches=[stretch()]) for k, m in enumerate(motors)]
+    acq = G.acquisition(dict(rows=ROWS, cols=COLS, per_turn=PER_TURN, scans=scans))
+    start = dict(scans=[dict(axis=300.0) for _ in motors])
+    edges = [(0, 1), (0, 2), (0, 3)]
+    def trial(o0, o1):
+        return [o0, o1] + [[0, 0, 0]] * 6
+    got = G.choose_motor_orientation(acq, start, edges, trial([20, 19, 18], [20, 0, 18]))
+    assert got == dict(orientation=0, clear=True, most=57, against=1, apart=19, rival=0)
+    # the edge they place apart registers under both: nothing tells them apart
+    got = G.choose_motor_orientation(acq, start, edges, trial([20, 19, 18], [20, 19, 18]))
+    assert not got["clear"] and (got["against"], got["apart"], got["rival"]) == (1, 19, 19)
+    # ... or too little under either
+    assert not G.choose_motor_orientation(acq, start, edges, trial([20, 5, 18], [20, 0, 18]))["clear"]
+    # the other, where the record is mirrored
+    got = G.choose_motor_orientation(acq, start, edges, trial([20, 0, 18], [20, 19, 18]))
+    assert got["orientation"] == 1 and got["clear"] and got["against"] == 0
+    # nothing much at all
+    assert not G.choose_motor_orientation(acq, start, edges, trial([5, 4, 3], [5, 0, 3]))["clear"]
+    # the tile they place apart is in none of the edges tried: the trial cannot tell
+    got = G.choose_motor_orientation(acq, start, [(0, 1), (0, 3)], [[20, 18], [20, 18]] + [[0, 0]] * 6)
+    assert not got["clear"] and got["against"] == 1
+    # tiles in a line along one motor: (v, -u) and (v, u) are the same orientation for them
+    line = G.acquisition(dict(rows=ROWS, cols=COLS, per_turn=PER_TURN, scans=[scans[0], scans[1], scans[3]]))
+    got = G.choose_motor_orientation(line, dict(scans=[dict(axis=300.0)] * 3), [(0, 1), (0, 2)], [[20, 18], [20, 18]] + [[0, 0]] * 6)
+    assert got["clear"] and got["orientation"] == 0 and got["against"] >= 2 and got["rival"] == 0
+    with pytest.raises(ValueError, match="one count per orientation"):
+        G.choose_motor_orientation(acq, start, edges, trial([20, 19, 18], [20, 0, 18])[:7])
+    with pytest.raises(ValueError, match="one count per edge"):
+        G.choose_motor_orientation(acq, start, edges, trial([20, 19], [20, 0, 18]))
+
+
 def test_a_mosaics_tiles_are_placed_from_the_motors_in_three_solves():
     """Three tiles whose images differ in scale across the beam, the record's motors off their true places by a few
     pixels. What the geometry step does for a mosaic: each tile's own views solved, the places taken from the
@@ -1281,11 +1395,34 @@ def test_a_mosaics_tiles_are_placed_from_the_motors_in_three_solves():
     for a, b in zip(alone["scans"], got["scans"]):
         assert a["axis"] == pytest.approx(b["axis"], abs=1e-4)
     # with the map's radial terms free (a detector without distortion): they come back as nothing, the places the same
-    radial = G.solve_tiles(acq, own, between, start)
+    radial = G.solve_tiles(acq, own, between, start, radial_map=True)
     assert sorted(n for n in radial["free"] if n.startswith("map.")) == ["map.eu.i1j2", "map.eu.i3j0", "map.ev.i0j3", "map.ev.i2j1"]
     assert max(abs(v) for v in radial["map"]["eu"] + radial["map"]["ev"]) < 0.05
     for k, (s, d) in enumerate(zip(radial["scans"], places)):
         assert s["d"] == pytest.approx(list(d), abs=0.05), k
+
+
+def test_mosaic_default_fits_nonradial_distortion():
+    """A quadratic displacement and a mixed cubic term cannot be expressed by the four radial terms alone."""
+    rng = np.random.default_rng(151)
+    m = G.empty_map(ROWS, COLS, 3)
+    terms = list(zip(m["i"], m["j"]))
+    m["eu"][terms.index((2, 0))] = 0.48
+    m["ev"][terms.index((1, 2))] = -0.25
+    offsets = [(0, 0), (335, 0), (167, 290), (-335, 0)]
+    scans = [Scan([("helix", 4 * PER_TURN)], index=i, axis=385 + i * 0.2, d=d, moved=i > 0, map=m, roll=0.0004, height=i * 0.5)
+             for i, d in enumerate(offsets)]
+    acq = _acquisition(*scans)
+    own = [c for s in scans for c in _helix_comparisons(rng, s, 0, 200, 0.004)]
+    pairs = [(0, 1), (0, 2), (0, 3), (1, 2)]
+    between = _tile_comparisons(rng, scans, pairs, 130)
+    start = dict(scans=[dict(axis=s.t["axis"], d=s.t["d"]) for s in scans])
+    got = G.solve_tiles(acq, own, between, start)
+    assert {"map.eu.i2j0", "map.ev.i1j2"} <= set(got["free"])
+    assert max(i + j for i, j in zip(got["map"]["i"], got["map"]["j"])) == 3
+    unseen = _tile_comparisons(rng, scans, pairs, 100, noise=0)
+    rms = np.sqrt(np.mean(G.residuals(acq, got, unseen)[:, 1:] ** 2, axis=0))
+    assert np.all(rms < 0.01), rms
 
 
 def test_the_tilt_of_a_scan_moved_sideways_is_solved_after_the_rest():
@@ -1569,7 +1706,54 @@ def test_unknowns_the_lens_hardly_tells_apart_are_listed():
     assert wide["correlated"] == []
 
 
+@pytest.mark.parametrize("kwargs", [dict(order=0), dict(radial_map=True), dict(bin=2), dict(projections="store")])
+def test_shared_detector_requires_polynomial_and_raw_frames(kwargs):
+    with pytest.raises(Exception, match="shared detector"):
+        G.calibrate_geometry(["primary.h5"], share_detector_with="donor.h5", device="cpu", **kwargs)
+
+
 def test_calibrate_geometry_preset_validation():
     with pytest.raises(ValueError, match="preset must be 'default' or 'fast'"):
         G.calibrate_geometry(["unused.h5"], preset="invalid", device="cpu")
 
+
+
+def test_observable_map_recovers_decentering_without_another_scan():
+    m = G.empty_map(ROWS, COLS, 3)
+    terms = list(zip(m["i"], m["j"]))
+    rho, p = m["vs"] / m["cs"], 0.22
+    m["eu"][terms.index((2, 0))] = 3 * p
+    m["eu"][terms.index((0, 2))] = rho**2 * p
+    m["ev"][terms.index((1, 1))] = 2 * rho * p
+    m["eu"][terms.index((3, 0))] = -0.55
+    scan = Scan([("helix", 5 * PER_TURN)], axis=388.0, map=m, roll=0.0003)
+    cc = _helix_comparisons(np.random.default_rng(53), scan, 0, 300, 0)
+    start = dict(scans=[dict(axis=388.0)])
+    got = G.solve_geometry(_acquisition(scan), cc, start, observable_map=True)
+    assert len(got["map_spectrum"]) == 12
+    assert sum(k.startswith("map.mode") for k in got["free"]) == 12
+    assert min(got["map_spectrum"]) > got["map_perturbation"]
+    for key in ("eu", "ev"):
+        np.testing.assert_allclose(got["map"][key], m[key] + [0.0], atol=2e-4)
+
+
+def test_observable_map_does_not_infer_column_distortion_from_registration_noise():
+    scan = Scan([("helix", 5 * PER_TURN)], axis=458.0)
+    rng = np.random.default_rng(74)
+    cc = _helix_comparisons(rng, scan, 0, 500, 0)
+    # All opposite patches have the same nominal radius. Turns share a column.
+    # The measured second column includes registration error in both cases.
+    for c in cc:
+        if c["opposite"]:
+            radius = rng.choice([-40.0, 40.0])
+            c["a"][4], c["b"][4] = scan.t["axis"] + radius, scan.t["axis"] - radius
+        c["b"][4] += rng.normal(0, 0.05)
+    acq, start = _acquisition(scan), dict(scans=[dict(axis=458.0)])
+    got = G.solve_geometry(acq, cc, start, observable_map=True)
+    assert sum(k.startswith("map.mode") for k in got["free"]) == 10
+    assert got["map_spectrum"][-2] < got["map_perturbation"] < got["map_spectrum"][-3]
+    cubic = list(zip(got["map"]["i"], got["map"]["j"])).index((3, 0))
+    assert abs(got["map"]["eu"][cubic]) < 1e-8
+    assert max(abs(x) for x in got["map"]["eu"] + got["map"]["ev"]) < 1
+    with pytest.raises(ValueError, match="observable map"):
+        G.solve_geometry(acq, cc, start, observable_map=True, radial_map=True)

@@ -634,6 +634,8 @@ def test_frames_at_reduced_resolution(tmp_path):
             want = np.concatenate([np.swapaxes(_low_band_53(np.swapaxes(want[:, a:a + (chunk >> _)], 1, 2)), 1, 2) for a in range(0, want.shape[1], chunk >> _)], 1)
             want = _low_band_53(want)
         assert np.array_equal(got, want), r
+        from vc_tomography import calibration
+        np.testing.assert_array_equal(calibration.at_resolution(data, r, chunk, reversible=True), got)
         inner = (slice(4, chunk // f - 4), slice(4, -4))                        # where no edge of the chunk is felt
         assert np.array_equal(got[0][inner], data[0, ::f, ::f][inner])          # not the mean of f x f pixels (that would be 24 (f - 1) more)
         rd.set_cache_bytes(1 << 24)
@@ -647,13 +649,36 @@ def test_frames_at_reduced_resolution(tmp_path):
             _core.RawReader([str(tmp_path / "plain.h5")], dataset, rows, cols, reduce=r).read_frames(zero[:1], zero[:1])
     with pytest.raises(Exception, match="reduce must be"):
         _core.RawReader([str(tmp_path / "j.h5")], dataset, rows, cols, reduce=4)
-    with pytest.raises(Exception, match="not multiples"):
-        _core.RawReader([str(tmp_path / "j.h5")], dataset, rows, cols + 2, reduce=2)
+    # The low band includes the even sample at the last odd-sized edge of a frame.
+    odd = data[:1, :253, :151].copy()
+    _write_frames(tmp_path / "odd.h5", odd, chunk_rows=128)
+    reader = _core.RawReader([str(tmp_path / "odd.h5")], dataset, *odd.shape[1:], reduce=2)
+    decoded = reader.read_frames(zero[:1], zero[:1])
+    expected = calibration.at_resolution(odd, 2, 128, reversible=True)
+    np.testing.assert_array_equal(expected, decoded)
     # a codestream of small chunks has fewer levels than asked for
     small = rng.integers(1000, 60000, (1, 64, 96)).astype(np.uint16)
     _write_frames(tmp_path / "small.h5", small, chunk_rows=32)
     with pytest.raises(Exception, match="levels"):
         _core.RawReader([str(tmp_path / "small.h5")], dataset, 64, 96, reduce=1).read_frames(zero[:1], zero[:1])
+
+
+def test_open_beam_at_reversible_reduced_resolution(tmp_path, monkeypatch):
+    if not _core.jpeg2000_frames_supported():
+        pytest.skip("built without OpenJPEG")
+    monkeypatch.setitem(globals(), "ROWS", 127)
+    monkeypatch.setitem(globals(), "COLS", 129)
+    rng = np.random.default_rng(591)
+    flat = rng.integers(16000, 24000, (ROWS, COLS), dtype=np.uint16)
+    dark = rng.integers(300, 500, (ROWS, COLS), dtype=np.uint16)
+    # Dead pixels have flat counts below dark. Clip the gain only after the wavelet transform.
+    flat[20::10, 30::10] = 100
+    frames = {entry: np.broadcast_to(image, (n, ROWS, COLS))
+              for entry, image, n in [("2.1", dark, 4), ("3.1", flat, 4), ("7.1", flat, 4), ("4.1", flat, PER_TURN)]}
+    master = _write_record(tmp_path, rng, compressed=("4.1",), chunk_rows=64, frames=frames)
+    session = _core.CalibrationSession([str(master)], reduce=1)
+    raw = session.read_rows(0, 2, np.array([0], np.int64), 0, (ROWS + 1) // 2)[0]
+    np.testing.assert_array_equal(np.maximum(1, raw - session.dark(0)), session.gain(0))
 
 
 def test_session_at_reduced_resolution(tmp_path, monkeypatch):
@@ -785,6 +810,13 @@ def test_images_at_reduced_resolution():
             inner = (slice(a + 8, a + 256 // f - 8), slice(8, 160 // f - 8))
             assert np.allclose(got[inner], ramp[::f, ::f][inner], atol=2e-3), r
         assert np.allclose(calibration.at_resolution(np.full((2, 512, 160), 41.0), r, 256), 41.0, atol=1e-4)      # a stack, and unit gain
+    for reversible in (False, True):
+        for r in (1, 2, 3):
+            odd = ramp[:125, :113]
+            got = calibration.at_resolution(odd, r, 64, reversible=reversible)
+            padded = np.pad(odd, ((0, 3), (0, 0)))
+            expected = calibration.at_resolution(padded, r, 64, reversible=reversible)
+            np.testing.assert_array_equal(got, expected[:len(odd[::1 << r])])
     one = calibration.at_resolution(ramp, 1, 256)
     assert np.allclose(one[:128], calibration.at_resolution(ramp[:256], 1, 256), atol=1e-4)   # a chunk does not see the next
     part = calibration.at_resolution(np.full((48, 80), 100.0), 1, 32)                          # 48 rows in chunks of 32: 16 rows of zeros below
@@ -1096,6 +1128,22 @@ def test_ceres_peak_curvature_inactive_axis_and_no_texture(device):
         assert not reg.run(field[:,16:-16,16:-16].copy(),field)["converged"]
 
 
+@pytest.mark.parametrize("mismatch", ["frame period", "rotation direction"])
+def test_joint_calibration_requires_compatible_stretches(tmp_path, monkeypatch, mismatch):
+    monkeypatch.setitem(globals(), "PER_TURN", 66)
+    master = _write_record(tmp_path, np.random.default_rng(42))
+    with h5py.File(master, "r+") as f:
+        inst = f["5.1/instrument"]
+        if mismatch == "frame period":
+            inst["timer_period/data"][:] *= 2
+        else:
+            for motor in ("mrsrot_trig", "mrsrot_delta"):
+                inst[motor + "/data"][:] *= -1
+    sess = _core.CalibrationSession([str(master)], 2)
+    with pytest.raises(ValueError, match=mismatch):
+        _core.geometry_read_acquisition(sess, "cpu")
+
+
 def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     """A 2x2-binned 2208-column BM18 pair (PHerc0125 geometry): HA's rotation axis is 73.5 px from the detector's
     edge (147-column opposite-view strip) and TA overlaps HA by 147 columns. least_in_common(2208) must not skip
@@ -1109,7 +1157,9 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "COLS", cols)
     monkeypatch.setattr(module, "PER_TURN", n)
     rng = np.random.default_rng(77)
-    angles = np.arange(n, dtype=np.float64) * (2 * np.pi / n)
+    frame_steps = np.arange(n)
+    frame_steps[n // 2:] += 6  # missing exposures between opposite views
+    angles = frame_steps * (2 * np.pi / n)
     # Parallel-beam scatterers distributed across the full sample disk (no artificial hollow ring in TA)
     r_inner = rng.uniform(8.0, 68.0, 40)
     p_inner = rng.uniform(0.0, 2 * np.pi, 40)
@@ -1141,6 +1191,8 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
             "4.1": rest, "5.1": np.zeros((1, rows, cols), np.uint16), "6.1": np.zeros((1, rows, cols), np.uint16),
         })
         with h5py.File(master, "r+") as f:
+            trigger = f["4.1/instrument/mrsrot_trig/data"]
+            trigger[:] = trigger[0] + np.rad2deg(angles)
             for e in ("4.1", "5.1", "6.1"):
                 for where in ("positioners_start", "positioners_end"):
                     f[f"{e}/instrument/{where}/yrot"][...] = yrot_mm
@@ -1157,3 +1209,72 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     assert summary["anchor"] == 0 and summary["window_columns"] == 32
     assert summary["scans"][0]["axis_in_field"] and summary["scans"][0]["coarse_axis"] == pytest.approx(axis_ha, abs=1.0)
     assert not summary["scans"][1]["axis_in_field"] and summary["scans"][1]["coarse_axis"] == pytest.approx(axis_ta, abs=2.0)
+
+
+def _repeating_helix(tmp_path, monkeypatch, rows=256, cols=256, per_turn=200):
+    rng = np.random.default_rng(47)
+    monkeypatch.setitem(globals(), "ROWS", rows)
+    monkeypatch.setitem(globals(), "COLS", cols)
+    monkeypatch.setitem(globals(), "PER_TURN", per_turn)
+    # The record travels 200 rows per turn. Mirror every half turn and reuse
+    # the same texture at each angle and height, including the end turns.
+    half = PER_TURN // 2
+    strip = rng.integers(8000, 17000, (half, ROWS + 400, COLS), dtype=np.uint16)
+    strip += rng.integers(0, 3000, (half, 1, COLS), dtype=np.uint16)
+    frames = {}
+    for entry, size in [("4.1", PER_TURN), ("5.1", 2 * PER_TURN), ("6.1", PER_TURN)]:
+        images = np.empty((size, ROWS, COLS), np.uint16)
+        for i in range(size):
+            z = {"4.1": 0, "5.1": round(i * 200 / PER_TURN), "6.1": 400}[entry]
+            images[i] = strip[i % half, z:z + ROWS, ::-1 if (i // half) % 2 else 1]
+        frames[entry] = images
+    return _write_record(tmp_path, rng, frames=frames)
+
+
+@pytest.mark.parametrize("rows, cols, per_turn, binning, delay, source", [
+    (320, 320, 240, 1, .0015, "full_turn"),
+    (512, 320, 240, 2, .0015, "full_turn"),
+    (256, 256, 200, 1, -.0015, "opposite_views"),  # too little overlap for a full-turn patch
+    (448, 256, 200, 1, .0024, None),  # the implied readout takes longer than a frame
+])
+def test_helix_row_time_without_refill(tmp_path, monkeypatch, rows, cols, per_turn, binning, delay, source):
+    from vc_tomography import geometry
+
+    master = _repeating_helix(tmp_path, monkeypatch, rows, cols, per_turn)
+    # Matched frames are N apart and their rows differ by -200. Their exposure
+    # times are therefore N - 200 * delay frame periods apart for one revolution.
+    with h5py.File(master, "r+") as f:
+        trigger = f["5.1/instrument/mrsrot_trig/data"]
+        trigger[:] = trigger[0] + (trigger[:] - trigger[0]) / (1 - delay * 200 / per_turn)
+    options = dict(device="cpu", preset="fast", threads=2, check_blocked=False, log=None, bin=binning)
+    if source is None:
+        with pytest.raises(ValueError, match="no usable refill or reliable helix row time"):
+            geometry.calibrate_geometry([master], **options)
+        return
+    cal = geometry.calibrate_geometry([master], **options)
+    timing = cal["row_time"]
+    assert timing["measured"]["from"] == source
+    assert timing["measured"]["patches"] >= 8
+    assert timing["measured"]["median_abs_rows_apart"] == pytest.approx(200 if source == "full_turn" else 100, abs=.01)
+    assert timing["measured"]["seconds_per_row"] == timing["seconds_per_row"]
+    assert timing["seconds_per_row"] == pytest.approx(.033 * delay, rel=.001)
+    assert cal["layout"]["row_time"] == timing["frames_per_row"]
+    assert cal["report"]["scans"][0]["opposite_views"]["row_time_frames_per_row"] == pytest.approx(delay, rel=.001)
+
+
+def test_single_helix_default_map_and_explicit_orders(tmp_path, monkeypatch):
+    """End turns belong to one helix. An explicit polynomial order overrides the default map."""
+    from vc_tomography import geometry
+
+    master = _repeating_helix(tmp_path, monkeypatch)
+
+    def fit(**kwargs):
+        return geometry.calibrate_geometry([master], row_time=0, device="cpu", preset="fast", threads=2, check_blocked=False, log=None, **kwargs)
+
+    auto = fit()
+    assert auto["row_time"]["measured"] is None and auto["row_time"]["seconds_per_row"] == 0
+    assert auto["comparisons"]["accepted"]["resthelix"] > 0
+    assert 0 < auto["solution"]["map_rank"] <= len(auto["solution"]["map_spectrum"])
+    cubic = fit(order=3)
+    assert "map_rank" not in cubic["solution"] and cubic["map"]["eu"]
+    assert not fit(order=0)["map"]["eu"]

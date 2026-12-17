@@ -221,8 +221,9 @@ def test_range_outputs(tmp_path, acquisition, fmt, flags, kinds):
                 N = m["provenance"]["reconstructor"]["grid_size"]
                 np.testing.assert_array_equal(u, _core.to_uint8(f, 0, 0.1, (N, 100, 90)))   # 0 outside the reconstruction disk
     else:
-        for k in kinds:   # (the arrays' own metadata: the test needs no zarr package)
-            assert json.loads((out / names[k] / "0" / ".zarray").read_text())["shape"] == [3, 60, 64]
+        from vc_reader.reader import open_zarr
+        for k in kinds:
+            assert open_zarr(str(out / names[k] / "0")).shape == (3, 60, 64)
 
 
 def test_binned_frames(tmp_path, acquisition):
@@ -308,6 +309,39 @@ def test_one_scan_alone(tmp_path, acquisition):
     assert agree("main", "companion") > 0.99 and agree("main", "") > 0.995 and agree("companion", "") > 0.995
     with pytest.raises(ValueError, match="only_scan must be"):
         r.set_params(only_scan="first")
+
+
+def test_a_lone_helix(tmp_path, acquisition):
+    """An acquisition of one scan (a lone helix, or one tile of a mosaic) is reconstructed as a pair is, its family of
+    one, with the same defaults: the tool and the Python API agree, and the slice is that scan's in the pair
+    reconstructed alone (only_scan) on the same grid."""
+    root = tmp_path / "lone"
+    N = 100
+    angles = np.arange(6 * N) * 3.6 + 0.3
+    heights = np.concatenate([np.zeros(N), 0.5 + 150.0 * np.arange(4 * N) / N, np.full(N, 0.5 + 4 * 150.0)])
+    master = _write(root / "projections", "s_HA", angles, heights, 20.5)
+    cal = joint_calibration([master], [(COLS - 1) / 2 + 20.5], heights, rows=ROWS, cols=COLS, frames_per_turn=N, pixel_um=PIXEL_UM)
+    (root / "geometry.json").write_text(json.dumps(cal, default=float))
+    lone = (root / "projections", str(root / "geometry.json"))
+    p = _run(tmp_path, lone, "--fractions", "0.5", "--set", "grid_size=161", "--tag", "f")
+    assert "one scan: rotation axis" in p.stdout + p.stderr
+    m = json.loads((tmp_path / "f" / "manifest.json").read_text())
+    assert m["params"]["sharpness_weighting"] == "auto"                       # the regular defaults
+    r = HelicalRecon(lone[0], cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=lone[1], grid_size=161), log=lambda *a: None)
+    assert r.info["merged_width"] == COLS and r.info["projections"] == [600]
+    h = m["slices"][0]["view_height"]
+    img = r.reconstruct_heights(h, h + 1)[0]
+    np.testing.assert_array_equal(tifffile.imread(tmp_path / "f" / "slice_f0.5000.tiff"), img)
+    with pytest.raises(ValueError, match="no companion"):
+        r._r.companion
+    # the same scan in the pair, alone
+    pair = HelicalRecon(acquisition[0], cache_dir=str(tmp_path / "pair_cache"), device="cpu", params=dict(geometry=acquisition[1], only_scan="main", grid_size=161),
+                        log=lambda *a: None)
+    alone = pair.reconstruct_heights(h, h + 1)[0]
+    yy, xx = np.mgrid[:161, :161] - 80.0
+    inside = np.hypot(yy, xx) < 75
+    assert np.isfinite(img).all() and img.max() > 1
+    assert np.corrcoef(img[inside], alone[inside])[0, 1] > 0.995
 
 
 def test_projections_from_a_remote_location(tmp_path, acquisition):

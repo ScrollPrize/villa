@@ -2300,6 +2300,17 @@ class FitContext:
             self.theta_crossing_map.force_refresh(
                 self.slice_to_spiral_transform)
 
+    def _bind_transform_to_current_parameters(self):
+        """Rebuild the cached transform from the current parameters.
+
+        step() builds it from copies taken before its optimiser update, so
+        readers outside step() call this to see the checkpointed state.
+        """
+        with torch.no_grad():
+            self.slice_to_spiral_transform = \
+                self.spiral_and_transform.get_slice_to_spiral_transform()
+            self.dr_per_winding = self.spiral_and_transform.get_dr_per_winding()
+
     def _build_theta_crossing_map(self):
         """Rebuild, refresh, and validate shared patch/PCL theta topology."""
         started_at = time.perf_counter()
@@ -4100,6 +4111,7 @@ class FitContext:
             # Exclusions are judged afresh for these inputs (the report
             # lists those of the inputs installed now).
             self.non_liftable_patch_ids = set()
+            self._bind_transform_to_current_parameters()
             warnings = self._build_theta_crossing_map()
             self._write_non_liftable_patch_report()
             if getattr(self, 'dt_target_cache_manager', None) is not None:
@@ -4232,6 +4244,8 @@ class FitContext:
 
         suffix = 'fitted'
         if self.dist.is_main_process:
+            # Export the state the checkpoint saves, not the last step's.
+            self._bind_transform_to_current_parameters()
             progress.begin(
                 'saving_checkpoint', 'Saving final checkpoint',
                 detail=f'checkpoint_{suffix}.ckpt')

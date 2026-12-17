@@ -810,6 +810,7 @@ NB_MODULE(_reader, m)
         }, "chunk"_a, "data"_a, "skip_empty"_a = false)
         .def("open_reader", &Writer::openReader, nb::call_guard<nb::gil_scoped_release>())
         .def("chunk_exists", &Writer::chunkExists, "chunk"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def("chunks_exist", &Writer::chunksExist, "first"_a, "last"_a, nb::call_guard<nb::gil_scoped_release>())
         .def("stored_chunks", &Writer::storedChunks, "strict"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("remove_chunk", &Writer::removeChunk, "chunk"_a, nb::call_guard<nb::gil_scoped_release>())
         .def("set_fill_value", [](Writer& w, const nb::object& value) {

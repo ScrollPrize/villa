@@ -51,6 +51,12 @@ the desired ones using sparse deltas — surface arrays are compared in 1 MiB
 windows, so surfaces of any size update without reading the whole revision —
 sequences keep their stable point identities, auxiliary channels are
 preserved exactly, and optional replacement per-point annotations ride along.
+A desired point ID the object held in an earlier revision and no longer holds
+is restored from the revision that last held it (the historical slice the
+stable-ID rules below ask for) and then given its desired values; without
+supplied annotations it keeps the one it had. An ID the object never held is
+a new row. An ID it held that no readable revision shows (a store without
+history) fails, as a new row under a used ID does.
 Every affected relationship is decided one way: `affected="retain"` or
 `affected="keep_recorded"`. A failure rolls back all of its arrays and blocks
 the enclosing commit. Grid/channel schema changes keep their dedicated APIs
@@ -84,7 +90,31 @@ surface is the same edit: `vc_object_ingest --surface-channel UUID NAME TIFF`
 
 ## Structural sequence edits
 
-C++ editors use `StoreReader::assignGeometryPointIds(uuid, array, ids)` to fill negative or duplicate IDs, or `ObjectStore::nextGeometryPointId(txn, uuid, array)` for the next available value. Both account for retained allocations across referenced stores and restored-away revisions, even when the selected current revision predates its geometry. IDs are proposals, not reservations: submit them under the expected object version. Do not keep a separate high-water counter in restorable object metadata.
+C++ editors use `StoreReader::assignGeometryPointIds(uuid, array, ids)` to fill negative or duplicate IDs, or `ObjectStore::nextGeometryPointId(txn, uuid, array)` for the next available value. Python: `store.next_geometry_point_id(uuid, array)`. Both account for retained allocations across referenced stores and restored-away revisions, even when the selected current revision predates its geometry. IDs are proposals, not reservations: submit them under the expected object version. Do not keep a separate high-water counter in restorable object metadata.
+
+A geometry written whole into another store (`upsert_object` then
+`put_geometry`) starts with only its live IDs allocated. To keep the IDs the
+source gave out and has since deleted, read them with
+`store.geometry_allocated_point_ids(revision_uuid, array)` (C++
+`ObjectStore::geometryAllocatedPointIds`) and give them in the new object's
+`meta.source` as `"<array>_allocated_ids"` (`control_points_allocated_ids` for
+a fiber, `points_allocated_ids` for a point collection), beside the per-point
+annotations. Writing the geometry consumes the key: the IDs stay allocated
+there, a new point cannot take one, and two stores holding the same set store
+the same allocation descriptor. Create the record and its geometry in one transaction so
+the list is never published as metadata. Any `meta.source` key ending in
+`_allocated_ids` is reserved for this: it is refused for an array without
+stable IDs, for values that are not whole numbers from 0 to 2^63-1, once the object
+has geometry, in a source handed to ingestion, and for an attached
+collection. The read is available on a local store only. The list is that one revision's own record: an ID known
+only to a revision that was restored away is not in it, although
+`next_geometry_point_id` in the source still counts it. As for every ID,
+the reservation is kept by structural edits and by `next_geometry_point_id`;
+a caller that restores an object to a version without geometry and then
+writes a whole geometry with IDs of its own choosing is not checked against
+it. `vc_object_sync` and
+`readObjectCopy` do not carry the list, and an older library or server keeps
+the key as plain metadata without reserving anything.
 
 `edit_geometry_sequence` splices rows of `points` (point collections, tracks),
 `control_points`, or `line_points` (fibers). `start` and `erase_count` select

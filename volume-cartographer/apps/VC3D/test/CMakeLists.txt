@@ -986,3 +986,11 @@ target_link_libraries(test_service_endpoint PRIVATE Qt6::Core Qt6::Network Qt6::
 add_test(NAME service_endpoint COMMAND test_service_endpoint)
 vc_register_test_target(test_service_endpoint)
 vc_register_ctest(service_endpoint test_service_endpoint)
+
+add_executable(test_overlay_placement test_overlay_placement.cpp ../OpenedVolumes.cpp ../volume_viewers/ViewerSampling.cpp)
+set_target_properties(test_overlay_placement PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+target_include_directories(test_overlay_placement PRIVATE ${PROJECT_SOURCE_DIR}/apps/VC3D)
+target_link_libraries(test_overlay_placement PRIVATE Qt6::Core Qt6::Gui Qt6::Test vc_core)
+add_test(NAME overlay_placement COMMAND test_overlay_placement)
+vc_register_test_target(test_overlay_placement)
+vc_register_ctest(overlay_placement test_overlay_placement)
