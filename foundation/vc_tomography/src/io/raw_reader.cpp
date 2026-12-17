@@ -1105,14 +1105,14 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
     // One stream with a large batch waited for the slowest request of every batch with the others idle (0.2-0.5 GB/s
     // from S3); independent streams keep the connections busy. PHerc1482 8.139 um, bin 8, one chunk of 128 (44 GB):
     // 1 x 256 MiB 170-193 s, 8 x 32 MiB 118 s, 16 x 16 MiB 102 s, 32 x 8 MiB 57 s, 64 x 8 MiB 37 s (up to 2.2 GB/s),
-    // all with identical output. VC_TOMOGRAPHY_BIN_STREAMS (default 64) and VC_TOMOGRAPHY_BIN_BATCH_MB (default 8)
-    // set them; 1 and 256 give the former behaviour. Streams wait on the network: local files are read by no more
-    // streams than the caller's threads, and a call from a parallel region (one of many at once) by one.
+    // all with identical output. VC_TOMOGRAPHY_BIN_STREAMS (default 64, up to 256) and VC_TOMOGRAPHY_BIN_BATCH_MB
+    // (default 8) set them; 1 and 256 give the former behaviour. Streams wait on the network: local files are read by
+    // no more streams than the caller's threads, and a call from a parallel region (one of many at once) by one.
     const std::size_t stored_frame = static_cast<std::size_t>(nrows) * B * static_cast<std::size_t>(cols_);
     const std::size_t batch_bytes = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_BATCH_MB", 8, 1, 4096)) << 20;
     const std::size_t batch = std::max<std::size_t>(1, batch_bytes / (stored_frame * sizeof(T)));
     const std::size_t n_batches = (n + batch - 1) / batch;
-    std::size_t most = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 64));
+    std::size_t most = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 256));
     if (!any_remote(file_index, n)) most = std::min(most, static_cast<std::size_t>(nt));
     if (omp_in_parallel()) most = 1;
     // Each stream holds a batch of stored rows while it reads: together at most 512 MiB (64 of 8 MiB), fewer streams
@@ -1144,9 +1144,10 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
 
 // read_rows of a reader without a bin: where it reads remote files, batches of frames (about
 // VC_TOMOGRAPHY_READ_BATCH_MB, default 8 MiB, of rows) read through read_rows_impl by VC_TOMOGRAPHY_READ_STREAMS
-// (default 64) streams, as read_binned's. One call for all frames made its requests together but then waited for the
-// slowest of them, and calls of a few hundred frames (a chunk's block of projections) kept few requests in flight;
-// 1 stream gives the former behaviour. Local files are read by one call with the caller's threads, as before.
+// (default 64, up to 256) streams, as read_binned's. One call for all frames made its requests together but then
+// waited for the slowest of them, and calls of a few hundred frames (a chunk's block of projections) kept few
+// requests in flight; 1 stream gives the former behaviour. Local files are read by one call with the caller's
+// threads, as before.
 void RawReader::read_streamed(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n,
                               int nrows, void* out, int n_threads, std::size_t out_stride) {
     if (nrows <= 0 || n == 0 || !any_remote(file_index, n))
@@ -1155,7 +1156,7 @@ void RawReader::read_streamed(const int32_t* file_index, const int32_t* frame_in
     const std::size_t batch_bytes = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_READ_BATCH_MB", 8, 1, 4096)) << 20;
     const std::size_t batch = std::max<std::size_t>(1, batch_bytes / frame_bytes);
     const std::size_t n_batches = (n + batch - 1) / batch;
-    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_READ_STREAMS", 64, 1, 64))));
+    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_READ_STREAMS", 64, 1, 256))));
     // (a call from a parallel region, one of many at once, keeps to itself)
     if (streams <= 1 || omp_in_parallel()) return read_rows_impl(file_index, frame_index, row0, n, nrows, out, n_threads, out_stride);
     const int nt = n_threads > 0 ? n_threads : std::min(32, omp_get_max_threads());

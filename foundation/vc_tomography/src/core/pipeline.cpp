@@ -68,18 +68,36 @@ struct ScanChunk {  // host data of one scan for the current chunk
 };
 
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
-// The memory the process may use [bytes]: its cgroup's limit (v2 memory.max, v1 memory.limit_in_bytes), else the
+// The memory the process may use [bytes]: the least limit of its cgroup and those above it (v2 memory.max, v1
+// memory.limit_in_bytes; the cgroup as /proc/self/cgroup names it, and the root of the namespace's), else the
 // machine's (0: not known)
 std::size_t usable_memory() {
-    std::size_t machine = 0;
+    std::size_t least = 0;
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page > 0) machine = static_cast<std::size_t>(pages) * static_cast<std::size_t>(page);
-    for (const char* path : {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}) {
+    if (pages > 0 && page > 0) least = static_cast<std::size_t>(pages) * static_cast<std::size_t>(page);
+    const auto limit = [&](const std::string& path) {
         std::ifstream f(path);
         unsigned long long v = 0;
-        if (f >> v && v > 0 && (machine == 0 || v < machine)) return static_cast<std::size_t>(v);   // ("max": none)
+        if (f >> v && v > 0 && (least == 0 || v < least)) least = static_cast<std::size_t>(v);   // ("max": none)
+    };
+    std::ifstream self("/proc/self/cgroup");
+    for (std::string line; std::getline(self, line);) {   // "0::/path" (v2), "N:...memory...:/path" (v1)
+        const std::size_t a = line.find(':'), b = a == std::string::npos ? a : line.find(':', a + 1);
+        if (b == std::string::npos) continue;
+        const std::string controllers = "," + line.substr(a + 1, b - a - 1) + ",";
+        std::string path = line.substr(b + 1), root, file;
+        if (controllers == ",,") root = "/sys/fs/cgroup", file = "/memory.max";
+        else if (controllers.find(",memory,") != std::string::npos) root = "/sys/fs/cgroup/memory", file = "/memory.limit_in_bytes";
+        else continue;
+        while (!path.empty() && path[0] == '/') {   // the cgroup, then each one above it
+            limit(root + (path == "/" ? std::string() : path) + file);
+            if (path == "/") break;
+            const std::size_t cut = path.rfind('/');
+            path = cut == 0 ? std::string("/") : path.substr(0, cut);
+        }
     }
-    return machine;
+    for (const char* path : {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}) limit(path);
+    return least;
 }
 
 // ReconConfig::read_ahead_gb resolved [bytes]
@@ -404,9 +422,10 @@ struct SliceReconstructor::Impl {
     std::exception_ptr pf_err;
     void start_prefetch(int lo, int hi, int m);
     void start_prefetch_rows(int lo, int hi, int m);
-    // 0: nothing read ahead for that chunk; 1: pinned now holds its raw windows; 2: pinned_new holds its new rows;
-    // 3: its new rows were not read (over read_ahead_gb)
-    int take_prefetch(int lo, int hi, int m);
+    // what was read ahead for that chunk: nothing; its raw windows (now in `pinned`); its new rows (in pinned_new);
+    // none, its new rows being over read_ahead_gb
+    enum class Ahead { nothing, windows, new_rows, over_budget };
+    Ahead take_prefetch(int lo, int hi, int m);
     ~Impl() {
         if (pf_thread.joinable()) pf_thread.join();
         if (cfg.device == Device::CUDA) release_device_scratch();   // (the kernels' thread_local scratch: see common.hpp)
@@ -1569,15 +1588,15 @@ void SliceReconstructor::Impl::start_prefetch_rows(int lo, int hi, int m) {
     });
 }
 
-int SliceReconstructor::Impl::take_prefetch(int lo, int hi, int m) {
-    if (!pf_thread.joinable()) return 0;
+SliceReconstructor::Impl::Ahead SliceReconstructor::Impl::take_prefetch(int lo, int hi, int m) {
+    if (!pf_thread.joinable()) return Ahead::nothing;
     pf_thread.join();
     const bool match = pf_lo == lo && pf_hi == hi && pf_m == m && !pf_err;
     pf_m = -1;
-    if (!match) return 0;
-    if (pf_rows) return pf_over ? 3 : 2;
+    if (!match) return Ahead::nothing;
+    if (pf_rows) return pf_over ? Ahead::over_budget : Ahead::new_rows;
     std::swap(pinned, pinned_next);
-    return 1;
+    return Ahead::windows;
 }
 #endif
 
@@ -2014,8 +2033,8 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     if (pinned.size() != nsc) pinned.resize(nsc);
     if (d_raw[0].size() != nsc)
         for (int r = 0; r < 2; ++r) { d_raw[r].resize(nsc); d_slot[r].resize(nsc); }
-    const int took = take_prefetch(h_lo, h_hi, m);
-    const bool prefetched = took == 1;
+    const Ahead took = take_prefetch(h_lo, h_hi, m);
+    const bool prefetched = took == Ahead::windows;
     tick("read_wait");
     if (prefetched) step("grid");
     struct DevChunk {
@@ -2058,7 +2077,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             if (timing) dbg->stats["overlap_reused"] += shared[s];
             pinned[s].ensure(need[s]);
             const int n = c.p1 - c.p0, sh = shared[s];
-            if (took == 2 && s < pf_shared.size() && pf_p0[s] == c.p0 && pf_n[s] == n && pf_shared[s] == sh) {
+            if (took == Ahead::new_rows && s < pf_shared.size() && pf_p0[s] == c.p0 && pf_n[s] == n && pf_shared[s] == sh) {
                 const std::size_t fresh = (chunks[s].win_rows - ov) * cols;
                 const uint16_t* q = pinned_new[s].data();
                 uint16_t* p = pinned[s].data();
@@ -2095,7 +2114,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             dc[s].gfrac.upload(cg[s].frac.data(), cg[s].frac.size());
         }
     }
-    if (timing && took == 3) dbg->stats["rows_ahead_skipped"] = 1;
+    if (timing && took == Ahead::over_budget) dbg->stats["rows_ahead_skipped"] = 1;
     // `pinned` holds the whole chunk (read ahead): the next chunk's read-ahead starts before this one computes
     const bool ready = std::all_of(complete.begin(), complete.end(), [](char v) { return v != 0; });
     // block plans: contributors, contiguous projection ranges, projection -> slot maps
