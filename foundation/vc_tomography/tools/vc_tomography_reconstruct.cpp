@@ -26,8 +26,9 @@
 // bucket's browser page shows; vc_tomography/remote.hpp). Nothing is downloaded beforehand: frames are requested by
 // byte ranges, and the frame files a range of slices comes back to chunk after chunk are held in --stream_dir
 // (default OUT/stream) only while later chunks of the run still read them: as many as fit at once in 70 % of its free
-// space (the rest for the output, other users of the disk and a kubelet's eviction threshold, 10 % of a node's disk
-// by default), or --stream_max_gb GIB (those that save the most transfer first; the others are read by byte ranges).
+// space less the slices still to be written on its disk (the rest for other users of the disk and a kubelet's
+// eviction threshold, 10 % of a node's disk by default), or --stream_max_gb GIB, no more than that free space (those
+// that save the most transfer first; the others are read by byte ranges).
 // While a chunk waits for its frames, a line every --fetch_report SECONDS (default 30; 0: none) says what has been
 // fetched.
 // --projection_store STORE.zarr --reduce R: the frames, darks and flats are read from a projection store at its
@@ -64,6 +65,8 @@
 #include <optional>
 #include <set>
 #include <thread>
+
+#include <sys/stat.h>
 
 #include "vc_tomography/kernels.hpp"
 #include "vc_tomography/mosaic.hpp"
@@ -407,21 +410,35 @@ struct Run {
         std::size_t held_files = 0;
         if (is_remote(a.text("projections"))) {
             // what of the remote frames this run reads again in a later chunk is held on disk until then, as much as
-            // the stream directory takes: 70 % of its free space, or --stream_max_gb. (Free space less 2 GiB filled a
-            // node's disk past the kubelet's eviction threshold, with the slices still to be written beside it.)
-            std::int64_t room = INT64_MAX;
+            // the stream directory takes: 70 % of its free space, less the slices still to be written where they share
+            // its disk, or --stream_max_gb (no more than that). (Free space less 2 GiB filled a node's disk past the
+            // kubelet's eviction threshold, with the slices still to be written beside it.)
+            std::error_code ec;
+            fs::create_directories(stream_directory(), ec);
+            const fs::space_info space = fs::space(stream_directory(), ec);
+            struct stat at_out {}, at_stream {};
+            const bool beside = ::stat(out.c_str(), &at_out) == 0 && ::stat(stream_directory().c_str(), &at_stream) == 0 &&
+                                at_out.st_dev == at_stream.st_dev;
+            // (uncompressed, with a pyramid's levels: at most 8/7 of the first)
+            const double slices = static_cast<double>(n) * ny * nx * ((uint8_only ? 0 : 4) + (uint8 || uint8_only ? 1 : 0)) *
+                                  (format == "zarr" && a.number("levels") > 1 ? 8.0 / 7.0 : 1.0);
+            const double spare = ec ? 0.0 : std::max(0.0, static_cast<double>(space.available) - (beside ? slices : 0.0));
+            const auto gib_text = [](double b) { return std::to_string(static_cast<long long>(b / (1 << 30))); };
+            std::int64_t room = 0;
             std::string where;
             if (a.get("stream_max_gb")) {
-                room = static_cast<std::int64_t>(a.number("stream_max_gb") * static_cast<double>(std::int64_t{1} << 30));
+                const double gb = a.number("stream_max_gb");
+                if (!(gb >= 0 && gb <= 1e9)) fail("--stream_max_gb must be a number of GiB from 0 to 1e9");
+                room = static_cast<std::int64_t>(gb * static_cast<double>(std::int64_t{1} << 30));
+                if (!ec && static_cast<double>(room) > spare)
+                    fail("--stream_max_gb " + gib_text(static_cast<double>(room)) + " GiB is more than the stream directory " + stream_directory() + " has free (" +
+                         gib_text(spare) + " GiB" + (beside ? ", less the slices still to be written on its disk)" : ")"));
                 where = "--stream_max_gb";
             } else {
-                std::error_code ec;
-                fs::create_directories(stream_directory(), ec);
-                const fs::space_info space = fs::space(stream_directory(), ec);
-                if (!ec) {
-                    room = static_cast<std::int64_t>(0.7 * static_cast<double>(space.available));
-                    where = "70 % of the stream directory's free space";
-                }
+                if (ec)
+                    fail("cannot tell the free space of the stream directory " + stream_directory() + " (" + ec.message() + "): give --stream_max_gb");
+                room = static_cast<std::int64_t>(0.7 * spare);
+                where = beside ? "70 % of the stream directory's free space less the slices" : "70 % of the stream directory's free space";
             }
             const SliceReconstructor::StreamPlan held = rec->plan(chunks, room);
             held_files = held.files;

@@ -301,6 +301,10 @@ def test_projections_from_a_remote_location(tmp_path, acquisition):
             assert len(disk) == 6
             for f in disk:
                 np.testing.assert_array_equal(tifffile.imread(tmp_path / "remote" / tag / f.relative_to(tmp_path / "disk" / "block")), tifffile.imread(f))
+        # a limit beyond the stream directory's free space, or no number of GiB, is refused
+        for i, (gb, says) in enumerate((("1e9", "is more than the stream directory"), ("-1", "--stream_max_gb must be"))):
+            p = _run(tmp_path / "remote", remote, *block[:-1], f"refused{i}", "--stream_max_gb", gb, check=False)
+            assert p.returncode and says in p.stdout + p.stderr, p.stdout[-2000:] + p.stderr[-2000:]
     # While a chunk waits for its frames the log says what has arrived (--fetch_report): on a slow connection, lines
     # of the files fetched whole and of the bytes, none of them once the slices come.
     with s3_server(proj.parent, delay=0.25) as url:
