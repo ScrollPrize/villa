@@ -509,28 +509,16 @@ int run(const Json& cfg)
             valid = flat.valid[flatAt];
             return flat.xyz.data() + 3 * flatAt;
         };
-        // Over the rows (coarse) of which at least half is placed, and two more on either side, an even count of cells:
-        // beyond them the start would be all continued from its edge, and folded where those continuations meet. Of
-        // those rows the run (gaps of at most two rows) with the most placed points: a strip cut off from it (the
-        // scroll's ends) would be joined to it across the gap by extrapolation, which grows without bound.
+        // Over the rows (coarse) from the first to the last with a placed point: the target is cut to what the map
+        // covers by the points' activity, not here.
         int64_t rowFrom = flat.rows, rowTo = -1;
-        {
-            int64_t runFrom = -1, runTo = -1, runPlaced = 0, bestPlaced = 0;
-            for (int64_t r = 0; r <= flat.rows; ++r) {
-                int64_t placed = 0;
-                if (r < flat.rows) for (int64_t j = 0; j < columns; ++j) { bool v; startAt(r, j, v); placed += v; }
-                const bool half = r < flat.rows && 2 * placed >= columns;
-                if (half && runFrom >= 0 && r - runTo <= 3) { runTo = r; runPlaced += placed; continue; }
-                if (runFrom >= 0 && runPlaced > bestPlaced) { bestPlaced = runPlaced; rowFrom = runFrom; rowTo = runTo; }
-                if (half) { runFrom = runTo = r; runPlaced = placed; } else if (runFrom >= 0 && r - runTo > 3) runFrom = -1;
-            }
-        }
+        for (int64_t r = 0; r < flat.rows; ++r)
+            for (int64_t j = 0; j < columns; ++j) { bool v; startAt(r, j, v); if (v) { rowFrom = std::min(rowFrom, r); rowTo = r; break; } }
         if (rowTo < 0) {
-            tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " have no row with half its start placed: left unplaced");
+            tell("section " + std::to_string(section) + ": columns " + std::to_string(from) + "-" + std::to_string(to) + " have no placed start point: left unplaced");
             sections.push_back({{"section", section}, {"columns", {from, to}}, {"skipped", true}});
             continue;
         }
-        rowFrom = std::max<int64_t>(0, rowFrom - 2); rowTo = std::min(flat.rows - 1, rowTo + 2);
         if ((rowTo - rowFrom) % 2) { if (rowTo + 1 < flat.rows) ++rowTo; else if (rowFrom > 0) --rowFrom; }
         if (rowTo - rowFrom < 2) throw std::runtime_error("a section has fewer than three rows");
         // With spare rows and columns around it (`spare` of its diagonal on every side; an even count of coarse cells): the spiral's where it has
@@ -1181,6 +1169,10 @@ int run(const Json& cfg)
             const std::string name = "section_" + std::to_string(section) + "_placed_" + std::to_string(surface.rows) + "x" + std::to_string(surface.columns);
             std::ofstream(out / (name + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(far.data()), std::streamsize(far.size() * sizeof(float)));
             std::ofstream(out / (name + ".u8"), std::ios::binary).write(reinterpret_cast<const char*>(bits.data()), std::streamsize(bits.size()));
+            // section_<k>_samples_outside_<count>.f32: the same distance per H sample, in the order of samples_<count>.f64.
+            std::vector<float> sampleFar(value.size());
+            vc::objects::parallelFor(sampleFar.size(), workers, [&](std::size_t i) { sampleFar[i] = float(outside(pointOf(xyz, i))); });
+            std::ofstream(out / ("section_" + std::to_string(section) + "_samples_outside_" + std::to_string(sampleFar.size()) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(sampleFar.data()), std::streamsize(sampleFar.size() * sizeof(float)));
         }
         if (holes.points) { holed += "\n  section " + std::to_string(section) + ": " + holes.told(); tell("ERROR: section " + std::to_string(section) + " has holes: " + holes.told()); }
         sections.push_back(one);
