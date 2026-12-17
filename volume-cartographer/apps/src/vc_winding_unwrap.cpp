@@ -736,7 +736,8 @@ int run(const Json& cfg)
             fibers("fibers_h_other", hSource, false, [&](std::size_t k) { return value[k] != 0; });
             fibers("fibers_v", vSource, true, [](std::size_t) { return true; });
         }
-        for (std::size_t i = 0; i < start.valid.size(); ++i) if (target[i] && start.valid[i]) widen(pointOf(start.xyz, i));
+        // With the spare points: the surface may move that far, and the field has no nodes beyond its box.
+        for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) widen(pointOf(start.xyz, i));
         for (int a = 0; a < 3; ++a) { boxLow[a] -= margin; boxHigh[a] += margin; }
         // The first stage starts as the map: its spiral coordinate less the section's at that phase, in windings, on
         // nodes half the first stage's step apart (the solve's nodes lie between them) near the start, where the map has

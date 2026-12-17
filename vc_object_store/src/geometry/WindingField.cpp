@@ -674,12 +674,6 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
 #endif
         // The levels, coarsest first, each set up on its share of the workers.
         const size_t levels = size_t(options.levels);
-        // The box of the samples and bounds: a level's grid covers no more of [low, high] than its nodes can reach from it.
-        Point sampleLow = pointAt(xyz, 0), sampleHigh = sampleLow;
-        for (const auto& points : {xyz, boundXyz})
-            for (size_t i = 0; i < points.size(); ++i) {
-                sampleLow[i % 3] = std::min(sampleLow[i % 3], points[i]); sampleHigh[i % 3] = std::max(sampleHigh[i % 3], points[i]);
-            }
         // The start sheet's placed points with their normals.
         std::vector<double> sheetPoints, sheetNormals;
         std::vector<uint8_t> sheetRim;  // the point is at the edge of the placed part
@@ -849,10 +843,9 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                     grid.origin[2] = heights.front(); grid.shape[2] = int64_t(heights.size());
                     continue;
                 }
-                // The box as far as the nodes reach from the samples, its low side kept on every coarser level's nodes.
-                const double margin = double(reach + 1) * cell;
-                const double from = low[a] + 2 * cell * std::max(0., std::floor((sampleLow[a] - margin - low[a]) / (2 * cell)));
-                const double to = std::max(from + cell, std::min(high[a], sampleHigh[a] + margin));
+                // The whole box, not as far as the nodes reach from the samples alone: nodes are added later
+                // (growWindingField) wherever the surface goes in the box, and there are none beyond the lattice.
+                const double from = low[a], to = std::max(from + cell, high[a]);
                 // Two shell nodes without a field on each side, outside the box.
                 grid.origin[a] = from - 2*cell;
                 grid.shape[a] = int64_t(std::ceil((to - from) / cell)) + 6;
