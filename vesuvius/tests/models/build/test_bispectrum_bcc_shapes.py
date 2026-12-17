@@ -85,8 +85,11 @@ def test_network_from_config_bispectrum_bcc_deep_supervision_multiscale():
 def test_network_from_config_bispectrum_bcc_z_projection_2d_ink():
     model = NetworkFromConfig(_make_mgr(z_projection_mode="max"))
     out = model(torch.randn(1, 1, 16, 32, 32))
-
     assert out["ink"].shape == (1, 2, 32, 32)
+
+    model_mlp = NetworkFromConfig(_make_mgr(z_projection_mode="learned_mlp"))
+    out_mlp = model_mlp(torch.randn(1, 1, 16, 32, 32))
+    assert out_mlp["ink"].shape == (1, 2, 32, 32)
 
 
 def test_bispectrum_bcc_rejects_2d_patch():
@@ -107,29 +110,15 @@ def test_bispectrum_bcc_wrapper_standalone_contract():
 def test_bispectrum_invariants_so2_and_zflip_symmetry():
     torch.manual_seed(0)
     _, _, sh_bank = _build_orth19_sh9_basis()
-    mod = BispectrumMultipoleInvariants3D(16, sh_bank)
-    xs = torch.randn(1, 4, 12, 12, 12)
+    mod = BispectrumMultipoleInvariants3D(16, sh_bank).eval()
+    x = torch.randn(1, 16, 12, 12, 12)
 
-    def _invs(t: torch.Tensor):
-        B, _, D, H, W = t.shape
-        sh = torch.nn.functional.conv3d(t, mod.sh_bank, padding=1, groups=mod.cs).view(B, mod.cs, 9, D, H, W)
-        gz, gy, gx = sh[:, :, 1], sh[:, :, 2], sh[:, :, 3]
-        q_zz, q_x2y2, q_xy, q_xz, q_yz = sh[:, :, 4], sh[:, :, 5], sh[:, :, 6], sh[:, :, 7], sh[:, :, 8]
-        g_xy2 = gx * gx + gy * gy
-        e_dz = torch.sqrt(gz * gz + 1e-6)
-        e_xy = torch.sqrt(g_xy2 + 1e-6)
-        a_fib = torch.sqrt(q_x2y2 * q_x2y2 + q_xy * q_xy + 1e-6)
-        a_tilt = torch.sqrt(q_xz * q_xz + q_yz * q_yz + 1e-6)
-        g2_c, g2_s = gx * gx - gy * gy, 2.0 * gx * gy
-        inv_g2 = 1.0 / (g_xy2 + 0.1)
-        phi_par = (g2_c * q_x2y2 + g2_s * q_xy) * inv_g2
-        phi_cross = (g2_c * q_xy - g2_s * q_x2y2) * inv_g2
-        psi_crust = gz * (gx * q_xz + gy * q_yz) / (e_xy * a_tilt + 0.1)
-        return (e_dz, e_xy, q_zz, a_fib, a_tilt, phi_par, phi_cross, psi_crust)
+    with torch.no_grad():
+        base = mod(x)
+        rot = mod(torch.rot90(x, k=1, dims=(3, 4)))
+        zfl = mod(torch.flip(x, dims=(2,)))
 
-    base = _invs(xs)
-    rot = _invs(torch.rot90(xs, k=1, dims=(3, 4)))
-    zfl = _invs(torch.flip(xs, dims=(2,)))
-    for a, b, c in zip(base, rot, zfl):
-        assert (torch.rot90(a, 1, (3, 4))[:, :, 2:-2, 2:-2, 2:-2] - b[:, :, 2:-2, 2:-2, 2:-2]).abs().max() < 1e-5
-        assert (torch.flip(a, (2,))[:, :, 2:-2, 2:-2, 2:-2] - c[:, :, 2:-2, 2:-2, 2:-2]).abs().max() < 1e-5
+    err_rot = (torch.rot90(base, 1, (3, 4))[:, :, 2:-2, 2:-2, 2:-2] - rot[:, :, 2:-2, 2:-2, 2:-2]).abs().max()
+    err_zfl = (torch.flip(base, (2,))[:, :, 2:-2, 2:-2, 2:-2] - zfl[:, :, 2:-2, 2:-2, 2:-2]).abs().max()
+    assert err_rot < 1e-5, f"rot90-xy equivariance error {err_rot}"
+    assert err_zfl < 1e-5, f"z-flip equivariance error {err_zfl}"
