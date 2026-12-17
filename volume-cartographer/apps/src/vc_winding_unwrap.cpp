@@ -31,7 +31,13 @@
 //              (layout.json) this run solves, in that order, less those its output has already, count (0: all): at most this many,
 //              windings (2.5), map_limit (none: with it, sections only where the map's median error per turn is at most this,
 //              windings; a section with a turn over 0.5 is told in any case; the unwrap starts at the first turn within
-//              the limit whose radius is beyond the first stage's band and a cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface}
+//              the limit whose radius is beyond the first stage's band and a cell, so that no band reaches the centre), margin (300): voxels of the field box around the samples and the surface,
+//              spare (0.05): this share of a section's diagonal more rows and columns on every side. Those points are solved with
+//              the surface's own terms alone while they are outside what the section's own start covers of the map's
+//              plane (the arc along the turn, the height: its target), and are
+//              fitted to the sheet once they move into it (WindingBandOptions::outside), so that the surface covers the
+//              target wherever the fit moves it along the sheet; only the points in the target are placed. A section
+//              whose target reaches the grid's border is told: its spare is used up, run it with more}
 //   field      as vc_winding_surface's (WindingOptionsJson.hpp), and v_clearance (0.1), v_weight (1), v_offset_weight (1)
 //   band       as vc_winding_surface's (stages, levels, cells, pull, ...)
 //   device     CUDA device of the field solves and fits (-1: CPU), workers (32)
@@ -441,7 +447,8 @@ int run(const Json& cfg)
 
     const int64_t allColumns = (flat.columns - 1) * factor + 1;  // of the unwrapped spiral at the finest step
     const double width = sectionCfg.value("width", 1e12), maxTurn = sectionCfg.value("turn", .75), overlap = sectionCfg.value("overlap", 2048.);
-    const double windings = sectionCfg.value("windings", 2.5), margin = sectionCfg.value("margin", 300.);
+    const double windings = sectionCfg.value("windings", 2.5), margin = sectionCfg.value("margin", 300.), spare = sectionCfg.value("spare", .05);
+    if (!(spare >= 0)) throw std::runtime_error("sections.spare is a share, 0 or more");
     const int64_t most = sectionCfg.value("count", int64_t{0});
     const double vClearance = fieldCfg.value("v_clearance", .1), vWeight = fieldCfg.value("v_weight", 1.), vOffsetWeight = fieldCfg.value("v_offset_weight", 1.);
     // A fine column's turn (between the coarse columns').
@@ -526,16 +533,42 @@ int run(const Json& cfg)
         rowFrom = std::max<int64_t>(0, rowFrom - 2); rowTo = std::min(flat.rows - 1, rowTo + 2);
         if ((rowTo - rowFrom) % 2) { if (rowTo + 1 < flat.rows) ++rowTo; else if (rowFrom > 0) --rowFrom; }
         if (rowTo - rowFrom < 2) throw std::runtime_error("a section has fewer than three rows");
-        const int64_t fineRowFrom = rowFrom * factor;
+        // With spare rows and columns around it (`spare` of its diagonal on every side; an even count of coarse cells): the spiral's where it has
+        // them, beyond it unplaced (filled below). `target`: the section's own points.
+        const int64_t spareRows = 2 * int64_t(std::ceil(spare * std::hypot(double(rowTo - rowFrom), double(columns - 1)) / 2)), spareColumns = spareRows;
+        const int64_t fineRowFrom = (rowFrom - spareRows) * factor, gridFrom = from - spareColumns * factor, gridTo = to + spareColumns * factor;
         WindingSurface start;
-        start.rows = rowTo - rowFrom + 1; start.columns = columns;
-        start.xyz.resize(std::size_t(3 * start.rows * columns)); start.valid.resize(std::size_t(start.rows * columns));
-        for (int64_t r = 0; r < start.rows; ++r) for (int64_t j = 0; j < columns; ++j) {
-            const auto i = std::size_t(r * columns + j);
-            bool v;
-            const double* p = startAt(rowFrom + r, j, v);
-            std::copy(p, p + 3, start.xyz.begin() + std::ptrdiff_t(3 * i));
-            start.valid[i] = v;
+        start.rows = rowTo - rowFrom + 1 + 2 * spareRows; start.columns = columns + 2 * spareColumns;
+        start.xyz.assign(std::size_t(3 * start.rows * start.columns), 0.); start.valid.assign(std::size_t(start.rows * start.columns), 0);
+        std::vector<uint8_t> target(start.valid.size(), 0);
+        for (int64_t r = 0; r < start.rows; ++r) for (int64_t j = 0; j < start.columns; ++j) {
+            const auto i = std::size_t(r * start.columns + j);
+            const int64_t flatRow = rowFrom - spareRows + r, flatColumn = from / factor + j - spareColumns;
+            target[i] = r >= spareRows && r < start.rows - spareRows && j >= spareColumns && j < start.columns - spareColumns;
+            if (flatRow < 0 || flatRow >= flat.rows || flatColumn < 0 || flatColumn >= flat.columns) continue;
+            const auto flatAt = std::size_t(flatRow * flat.columns + flatColumn);
+            std::copy_n(flat.xyz.begin() + std::ptrdiff_t(3 * flatAt), 3, start.xyz.begin() + std::ptrdiff_t(3 * i));
+            start.valid[i] = flat.valid[flatAt];
+        }
+        // Its unplaced border (the spare beyond the spiral, and the spiral's own unplaced rim): each line's straight
+        // continuation from its outermost placed points (by the slope over four of them), first along the rows, then
+        // along the columns. (What is left unplaced is filled below.)
+        {
+            const auto carry = [&](int64_t count, int64_t stride, int64_t line) {
+                const auto at = [&](int64_t k) { return std::size_t(line + k * stride); };
+                for (const int64_t inward : {int64_t{1}, int64_t{-1}}) {
+                    int64_t edge = inward > 0 ? 0 : count - 1;
+                    while (edge >= 0 && edge < count && !start.valid[at(edge)]) edge += inward;
+                    const int64_t other = edge + 4 * inward;
+                    if (edge < 0 || edge >= count || other < 0 || other >= count || !start.valid[at(other)]) continue;
+                    for (int64_t k = edge - inward; k >= 0 && k < count; k -= inward) {
+                        for (std::size_t e = 0; e < 3; ++e) start.xyz[3 * at(k) + e] = start.xyz[3 * at(edge) + e] + (start.xyz[3 * at(edge) + e] - start.xyz[3 * at(other) + e]) / 4 * double(std::abs(k - edge));
+                        start.valid[at(k)] = 1;
+                    }
+                }
+            };
+            for (int64_t j = 0; j < start.columns; ++j) carry(start.rows, start.columns, j);
+            for (int64_t r = 0; r < start.rows; ++r) carry(start.columns, 1, r * start.columns);
         }
         const int64_t coarseRows = start.rows;
         // The samples: the points of the windings around the section's sheet, at the phases it spans.
@@ -548,7 +581,7 @@ int run(const Json& cfg)
             double least = low - middle, most = high - middle;
             for (std::size_t i = 0; i < start.valid.size(); ++i) {
                 Point q;
-                if (!start.valid[i] || !map.canonical(pointOf(start.xyz, i), q)) continue;
+                if (!target[i] || !start.valid[i] || !map.canonical(pointOf(start.xyz, i), q)) continue;
                 double d = map.phase(q) - middlePhase;
                 d -= std::round(d);
                 least = std::min(least, d); most = std::max(most, d);
@@ -567,7 +600,7 @@ int run(const Json& cfg)
                  std::to_string(high) + ": the spiral may be a poor start there");
         // Over the heights of its start surface.
         double zLow = HUGE_VAL, zHigh = -HUGE_VAL;
-        for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) { zLow = std::min(zLow, start.xyz[3 * i + 2]); zHigh = std::max(zHigh, start.xyz[3 * i + 2]); }
+        for (std::size_t i = 0; i < start.valid.size(); ++i) if (target[i] && start.valid[i]) { zLow = std::min(zLow, start.xyz[3 * i + 2]); zHigh = std::max(zHigh, start.xyz[3 * i + 2]); }
         const double centrePhase = centre - std::floor(centre);
         // The cache's points of the blocks its samples can be in: by their points' turns (a sample's is within
         // `windings` and a half of the sheet's at its phase), phases (within `half` of the centre's) and heights (as
@@ -715,7 +748,7 @@ int run(const Json& cfg)
             fibers("fibers_h_other", hSource, false, [&](std::size_t k) { return value[k] != 0; });
             fibers("fibers_v", vSource, true, [](std::size_t) { return true; });
         }
-        for (std::size_t i = 0; i < start.valid.size(); ++i) if (start.valid[i]) widen(pointOf(start.xyz, i));
+        for (std::size_t i = 0; i < start.valid.size(); ++i) if (target[i] && start.valid[i]) widen(pointOf(start.xyz, i));
         for (int a = 0; a < 3; ++a) { boxLow[a] -= margin; boxHigh[a] += margin; }
         // The first stage starts as the map: its spiral coordinate less the section's at that phase, in windings, on
         // nodes half the first stage's step apart (the solve's nodes lie between them) near the start, where the map has
@@ -734,6 +767,7 @@ int run(const Json& cfg)
             const double near = (band.cells + 6) * coarseStep + coarseStep;
             std::vector<uint8_t> wanted(std::size_t(initial.blocks[0] * initial.blocks[1] * initial.blocks[2]), 0);
             for (std::size_t p = 0; p < start.valid.size(); ++p) {
+                if (!target[p]) continue;
                 int64_t lo[3], hi[3];
                 for (int a = 0; a < 3; ++a) {
                     lo[a] = std::clamp<int64_t>(int64_t(std::floor((start.xyz[3 * p + std::size_t(a)] - near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
@@ -832,6 +866,7 @@ int run(const Json& cfg)
         std::vector<uint8_t> inField;
         // The last stage fitted: kept (refined to the step) if a finer one fails.
         WindingSurface lastFit;
+        std::vector<uint8_t> lastField;   // its points the field has nodes for
         double lastCell = 0, lastStep = 0;
         double readoutSeconds = 0;  // the stages' readouts below, not part of the solve
         hooks.fitted = [&](const vc::geometry::WindingBandStage& info) {
@@ -840,7 +875,10 @@ int run(const Json& cfg)
             // Placed where the field reaches (beyond the data it has no nodes).
             const std::vector<double> sheetOff = fieldAt(info);
             inField.assign(onSheet.size(), 0);
-            for (std::size_t i = 0; i < inField.size(); ++i) inField[i] = !std::isnan(sheetOff[i]);
+            lastField.assign(inField.size(), 0);
+            for (std::size_t i = 0; i < inField.size(); ++i) { lastField[i] = !std::isnan(sheetOff[i]); inField[i] = lastField[i] && (!info.active || (*info.active)[i]); }
+            const double wantedPoints = std::max(1., info.active ? double(std::count(info.active->begin(), info.active->end(), 1)) : double(onSheet.size()));
+            for (std::size_t i = 0; info.active && i < onSheet.size(); ++i) onSheet[i] = onSheet[i] && (*info.active)[i];
             lastFit = *info.surface;
             lastFit.valid = inField;
             lastCell = info.cell; lastStep = info.step;
@@ -915,8 +953,8 @@ int run(const Json& cfg)
             static const vc::geometry::WindingFieldLevelReport none;
             const auto& level = info.field->levels.empty() ? none : info.field->levels.back();
             stages.push_back({{"cell", info.cell}, {"solve_seconds", info.solveSeconds}, {"fit_seconds", info.fitSeconds},
-                              {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / double(std::max<std::size_t>(1, onSheet.size()))},
-                              {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(std::max<std::size_t>(1, inField.size()))},
+                              {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / wantedPoints},
+                              {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / wantedPoints},
                               {"surface_off_voxels_median", sheetMedian},
                               {"solved_nodes", info.field->levels.empty() ? 0 : info.field->levels.back().solvedNodes},
                               {"samples_in_field", reached}, {"sample_off_windings_median", offMedian}, {"samples_within_half_winding", offWithin},
@@ -952,9 +990,131 @@ int run(const Json& cfg)
         WindingSurface surface;
         std::string failure;
         const double preparedSeconds = seconds(sectionStarted);
+        // The section's target: what its own start points cover of the map's plane (the arc along the turn from the
+        // section's middle, at its radius, and the height), on a grid of 64 voxels: one part, without gaps and without
+        // bays narrower than eight cells. `outside`: how far outside it a
+        // place is, voxels (inside: less than 0), from the distances on that grid.
+        const double targetArc = turnArc(centre), targetCell = 64;
+        const auto planeOf = [&](const Point& p, double& arc) {
+            Point q;
+            if (!map.canonical(p, q)) return false;
+            double d = map.phase(q) - centrePhase;
+            d -= std::round(d);
+            arc = d * targetArc;
+            return true;
+        };
+        double arcLow = HUGE_VAL, arcHigh = -HUGE_VAL, heightLow = HUGE_VAL, heightHigh = -HUGE_VAL;
+        std::vector<double> planeArc(start.valid.size(), NAN);
+        for (std::size_t i = 0; i < start.valid.size(); ++i) {
+            if (!target[i] || !planeOf(pointOf(start.xyz, i), planeArc[i])) { planeArc[i] = NAN; continue; }
+            arcLow = std::min(arcLow, planeArc[i]); arcHigh = std::max(arcHigh, planeArc[i]);
+            heightLow = std::min(heightLow, start.xyz[3 * i + 2]); heightHigh = std::max(heightHigh, start.xyz[3 * i + 2]);
+        }
+        const int64_t planePad = 16, planeClose = 4;
+        const int64_t planeColumns = int64_t((arcHigh - arcLow) / targetCell) + 2 * planePad + 2, planeRows = int64_t((heightHigh - heightLow) / targetCell) + 2 * planePad + 2;
+        const double planeArcFrom = arcLow - double(planePad) * targetCell, planeHeightFrom = heightLow - double(planePad) * targetCell;
+        std::vector<float> planeFar(std::size_t(planeRows * planeColumns));
+        {
+            std::vector<uint8_t> covered(planeFar.size(), 0);
+            for (int64_t r = 0; r + 1 < start.rows; ++r) for (int64_t j = 0; j + 1 < start.columns; ++j) {
+                const std::size_t corner[4] = {std::size_t(r * start.columns + j), std::size_t(r * start.columns + j + 1), std::size_t((r + 1) * start.columns + j), std::size_t((r + 1) * start.columns + j + 1)};
+                if (std::isnan(planeArc[corner[0]]) || std::isnan(planeArc[corner[1]]) || std::isnan(planeArc[corner[2]]) || std::isnan(planeArc[corner[3]])) continue;
+                // As many places along a side as cover its longest in the plane twice per cell.
+                double longest = 0;
+                for (const auto& side : {std::array<int, 2>{0, 1}, {2, 3}, {0, 2}, {1, 3}, {0, 3}, {1, 2}})
+                    longest = std::max(longest, std::hypot(planeArc[corner[side[0]]] - planeArc[corner[side[1]]], start.xyz[3 * corner[side[0]] + 2] - start.xyz[3 * corner[side[1]] + 2]));
+                const int parts = std::max(1, int(std::ceil(2 * longest / targetCell)));
+                for (int a = 0; a <= parts; ++a) for (int b = 0; b <= parts; ++b) {
+                    const double u = double(a) / parts, v = double(b) / parts, w[4] = {(1 - u) * (1 - v), (1 - u) * v, u * (1 - v), u * v};
+                    double arc = 0, height = 0;
+                    for (int k = 0; k < 4; ++k) { arc += w[k] * planeArc[corner[k]]; height += w[k] * start.xyz[3 * corner[k] + 2]; }
+                    covered[std::size_t(int64_t((height - planeHeightFrom) / targetCell) * planeColumns + int64_t((arc - planeArcFrom) / targetCell))] = 1;
+                }
+            }
+            // One part with no gaps: of the covered cells the largest connected part, and with it every cell that
+            // part encloses.
+            const auto reached = [&](const std::vector<std::size_t>& from, bool through) {
+                std::vector<uint8_t> seen(covered.size(), 0);
+                std::vector<std::size_t> queue;
+                for (const auto n : from) if (bool(covered[n]) == through && !seen[n]) { seen[n] = 1; queue.push_back(n); }
+                for (std::size_t head = 0; head < queue.size(); ++head) {
+                    const int64_t r = int64_t(queue[head]) / planeColumns, c = int64_t(queue[head]) % planeColumns;
+                    for (const auto& step : {std::array<int64_t, 2>{0, 1}, {0, -1}, {1, 0}, {-1, 0}}) {
+                        const int64_t r1 = r + step[0], c1 = c + step[1];
+                        if (r1 < 0 || r1 >= planeRows || c1 < 0 || c1 >= planeColumns) continue;
+                        const auto n = std::size_t(r1 * planeColumns + c1);
+                        if (bool(covered[n]) == through && !seen[n]) { seen[n] = 1; queue.push_back(n); }
+                    }
+                }
+                return std::pair{seen, queue.size()};
+            };
+            {
+                std::vector<uint8_t> best, done(covered.size(), 0);
+                std::size_t most = 0;
+                for (std::size_t n = 0; n < covered.size(); ++n) {
+                    if (!covered[n] || done[n]) continue;
+                    auto [seen, size] = reached({n}, true);
+                    for (std::size_t k = 0; k < seen.size(); ++k) done[k] = done[k] || seen[k];
+                    if (size > most) { most = size; best = std::move(seen); }
+                }
+                if (best.empty()) throw std::runtime_error("section " + std::to_string(section) + ": its start covers nothing of the map's plane");
+                covered = best;
+            }
+            const auto enclose = [&] {
+                std::vector<std::size_t> border;
+                for (int64_t c = 0; c < planeColumns; ++c) { border.push_back(std::size_t(c)); border.push_back(std::size_t((planeRows - 1) * planeColumns + c)); }
+                for (int64_t r = 0; r < planeRows; ++r) { border.push_back(std::size_t(r * planeColumns)); border.push_back(std::size_t(r * planeColumns + planeColumns - 1)); }
+                const auto open = reached(border, false).first;
+                for (std::size_t n = 0; n < covered.size(); ++n) covered[n] = !open[n];
+            };
+            enclose();
+            // The distance to the nearest covered cell, and to the nearest one not covered (two passes over the 8 neighbours).
+            const auto distances = [&](bool to) {
+                std::vector<float> far(covered.size());
+                for (std::size_t n = 0; n < far.size(); ++n) far[n] = bool(covered[n]) == to ? 0.f : 1e9f;
+                const float diagonal = std::sqrt(2.f);
+                const auto take = [&](int64_t r, int64_t c, int64_t dr, int64_t dc, float cost) {
+                    if (r + dr < 0 || r + dr >= planeRows || c + dc < 0 || c + dc >= planeColumns) return;
+                    float& here = far[std::size_t(r * planeColumns + c)];
+                    here = std::min(here, far[std::size_t((r + dr) * planeColumns + c + dc)] + cost);
+                };
+                for (int64_t r = 0; r < planeRows; ++r) for (int64_t c = 0; c < planeColumns; ++c) { take(r, c, 0, -1, 1); take(r, c, -1, 0, 1); take(r, c, -1, -1, diagonal); take(r, c, -1, 1, diagonal); }
+                for (int64_t r = planeRows - 1; r >= 0; --r) for (int64_t c = planeColumns - 1; c >= 0; --c) { take(r, c, 0, 1, 1); take(r, c, 1, 0, 1); take(r, c, 1, 1, diagonal); take(r, c, 1, -1, diagonal); }
+                return far;
+            };
+            // No narrow bays in its outline (the points are kept in the part a little beyond it, which would close a
+            // bay's mouth and leave its inside as a gap of the surface): closed by `planeClose` cells, grown by that
+            // many and shrunk again.
+            {
+                const std::vector<float> grown = distances(true);
+                for (std::size_t n = 0; n < covered.size(); ++n) covered[n] = grown[n] <= float(planeClose);
+                const std::vector<float> shrunk = distances(false);
+                for (std::size_t n = 0; n < covered.size(); ++n) covered[n] = shrunk[n] > float(planeClose);
+                enclose();
+            }
+            const std::vector<float> toCovered = distances(true), toOpen = distances(false);
+            for (std::size_t n = 0; n < planeFar.size(); ++n) planeFar[n] = float(targetCell) * (covered[n] ? .5f - toOpen[n] : toCovered[n] - .5f);
+        }
+        // With `debug`: target_<rows>x<columns>.f32 in the output folder, the distances (rows: height, columns: arc).
+        if (cfg.value("debug", false))
+            std::ofstream(out / ("section_" + std::to_string(section) + "_target_" + std::to_string(planeRows) + "x" + std::to_string(planeColumns) + ".f32"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(planeFar.data()), std::streamsize(planeFar.size() * sizeof(float)));
+        const auto outside = [&](const Point& p) {
+            double arc;
+            if (!planeOf(p, arc)) return double(NAN);  // the map does not have the place
+            // Between the cells' middles; beyond the grid its border's, and how far beyond.
+            const double x = (arc - planeArcFrom) / targetCell - .5, y = (p[2] - planeHeightFrom) / targetCell - .5;
+            const double cx = std::clamp(x, 0., double(planeColumns - 1)), cy = std::clamp(y, 0., double(planeRows - 1));
+            const int64_t c = std::min<int64_t>(int64_t(cx), planeColumns - 2), r = std::min<int64_t>(int64_t(cy), planeRows - 2);
+            const double u = cx - double(c), v = cy - double(r);
+            const auto at = [&](int64_t dr, int64_t dc) { return double(planeFar[std::size_t((r + dr) * planeColumns + c + dc)]); };
+            return (1 - v) * ((1 - u) * at(0, 0) + u * at(0, 1)) + v * ((1 - u) * at(1, 0) + u * at(1, 1)) + targetCell * std::hypot(x - cx, y - cy);
+        };
+        auto sectionBand = band;
+        if (spareRows || spareColumns) sectionBand.outside = outside;
         try {
             surface = vc::geometry::solveWindingBand(xyz, value, sampleWeight, boundXyz, boundLow, boundHigh, boundWeight, {}, {}, {}, boxLow, boxHigh,
-                                                     start, nullptr, &initial, step, fieldOptions, band, hooks);
+                                                     start, nullptr, &initial, step, fieldOptions, sectionBand, hooks);
         } catch (const std::exception& e) {
             failure = e.what();
             if (!(lastCell > 0)) {
@@ -969,25 +1129,59 @@ int run(const Json& cfg)
         }
         const double solvedSeconds = seconds(sectionStarted);
         // Into the run's surface (over what a section before it has put there) and, for the stitching, its own folder.
-        if (onSheet.size() != surface.valid.size() || surface.rows != (coarseRows - 1) * factor + 1 || surface.columns != to - from + 1) throw std::runtime_error("the section's surface is not of its rows and columns");
+        if (onSheet.size() != surface.valid.size() || surface.rows != (coarseRows - 1) * factor + 1 || surface.columns != gridTo - gridFrom + 1) throw std::runtime_error("the section's surface is not of its rows and columns");
+        // Placed: in the field and in the target. A target that reaches the grid's border has used up the spare there.
+        std::vector<uint8_t> wanted(surface.valid.size(), 1);
+        Json usedUp = nullptr;
+        if (sectionBand.outside) {
+            wanted = vc::geometry::windingSurfacePart(surface, outside, workers);
+            for (std::size_t i = 0; i < wanted.size(); ++i) { inField[i] = (lastField.size() == wanted.size() ? lastField[i] : inField[i]) && wanted[i]; onSheet[i] = onSheet[i] && wanted[i]; }
+            int64_t used[4] = {};
+            for (int64_t c = 0; c < surface.columns; ++c) { used[0] += wanted[std::size_t(c)]; used[1] += wanted[std::size_t((surface.rows - 1) * surface.columns + c)]; }
+            for (int64_t r = 0; r < surface.rows; ++r) { used[2] += wanted[std::size_t(r * surface.columns)]; used[3] += wanted[std::size_t(r * surface.columns + surface.columns - 1)]; }
+            if (used[0] || used[1] || used[2] || used[3]) {
+                usedUp = {{"first_row", double(used[0]) / double(surface.columns)}, {"last_row", double(used[1]) / double(surface.columns)},
+                          {"first_column", double(used[2]) / double(surface.rows)}, {"last_column", double(used[3]) / double(surface.rows)}};
+                tell("WARNING: section " + std::to_string(section) + ": its spare is used up: its target reaches the grid's border (share of the first row, last row, first column, last column in it: " +
+                     std::to_string(100. * double(used[0]) / double(surface.columns)) + ", " + std::to_string(100. * double(used[1]) / double(surface.columns)) + ", " +
+                     std::to_string(100. * double(used[2]) / double(surface.rows)) + ", " + std::to_string(100. * double(used[3]) / double(surface.rows)) + " %): run it with a larger sections.spare (" + std::to_string(spare) + ")");
+            }
+        }
+        const double wantedPoints = std::max(1., double(std::count(wanted.begin(), wanted.end(), 1)));
         for (int64_t r = 0; together && r < surface.rows; ++r) for (int64_t j = 0; j < surface.columns; ++j) {
-            const auto i = std::size_t(r * surface.columns + j), f = std::size_t((fineRowFrom + r) * fine.columns + from - windowFrom + j);
+            const int64_t fineRow = fineRowFrom + r, fineColumn = gridFrom - windowFrom + j;
+            const auto i = std::size_t(r * surface.columns + j);
+            if (!inField[i] || fineRow < 0 || fineRow >= fine.rows || fineColumn < 0 || fineColumn >= fine.columns) continue;
+            const auto f = std::size_t(fineRow * fine.columns + fineColumn);
             std::copy(surface.xyz.begin() + std::ptrdiff_t(3 * i), surface.xyz.begin() + std::ptrdiff_t(3 * i + 3), fine.xyz.begin() + std::ptrdiff_t(3 * f));
-            fine.valid[f] = inField[i];
+            fine.valid[f] = 1;
         }
         // Edges between placed points alone.
         WindingSurface placed = surface;
         placed.valid = inField;
-        Json one{{"section", section}, {"finest_cell", lastCell}, {"failure", failure.empty() ? Json(nullptr) : Json(failure)}, {"columns", {from, to}}, {"rows", {fineRowFrom, fineRowFrom + surface.rows - 1}}, {"turns", {low, high}},
+        Json one{{"section", section}, {"finest_cell", lastCell}, {"failure", failure.empty() ? Json(nullptr) : Json(failure)}, {"columns", {gridFrom, gridTo}}, {"rows", {fineRowFrom, fineRowFrom + surface.rows - 1}}, {"turns", {low, high}},
+                 {"target_columns", {from, to}}, {"spare", {{"share", spare}, {"rows", spareRows * factor}, {"columns", spareColumns * factor}, {"used_up", usedUp}}},
                  {"samples", value.size()}, {"bounds", boundLow.size()}, {"box", {boxLow, boxHigh}}, {"stages", stages},
                  {"edges_p1_median_p99_max", edgeStats(placed)},
-                 {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / double(onSheet.size())},
-                 {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / double(inField.size())}, {"seconds", seconds(sectionStarted)},
+                 {"on_sheet", double(std::count(onSheet.begin(), onSheet.end(), 1)) / wantedPoints},
+                 {"in_field", double(std::count(inField.begin(), inField.end(), 1)) / wantedPoints}, {"seconds", seconds(sectionStarted)},
                  {"prepare_seconds", preparedSeconds}, {"solve_seconds", solvedSeconds - preparedSeconds}, {"readout_seconds", readoutSeconds}};
         // A section with a hole is written, as an error: it is not to be worked with.
         const auto holes = vc::geometry::windingSurfaceHoles(surface.rows, surface.columns, inField);
         one["holes"] = {{"points", holes.points}, {"rows", holes.rows}, {"columns", holes.columns}};
         one["error"] = holes.points ? Json("the surface has holes: " + holes.told()) : Json(nullptr);
+        // With `debug`: section_<k>_placed_<rows>x<columns>.f32 in the output folder, per point how far outside the
+        // target it is (voxels), and .u8: 1 the field has nodes for it, 2 in the target.
+        if (cfg.value("debug", false) && sectionBand.outside && lastField.size() == wanted.size()) {
+            std::vector<float> far(wanted.size());
+            std::vector<uint8_t> bits(wanted.size());
+            vc::objects::parallelFor(far.size(), workers, [&](std::size_t i) { far[i] = float(outside(pointOf(surface.xyz, i))); bits[i] = uint8_t(lastField[i] | (wanted[i] << 1) | (surface.valid[i] << 2)); });
+            std::vector<float> where(surface.xyz.begin(), surface.xyz.end());
+            std::ofstream(out / ("section_" + std::to_string(section) + "_points_" + std::to_string(surface.rows) + "x" + std::to_string(surface.columns) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(where.data()), std::streamsize(where.size() * sizeof(float)));
+            const std::string name = "section_" + std::to_string(section) + "_placed_" + std::to_string(surface.rows) + "x" + std::to_string(surface.columns);
+            std::ofstream(out / (name + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(far.data()), std::streamsize(far.size() * sizeof(float)));
+            std::ofstream(out / (name + ".u8"), std::ios::binary).write(reinterpret_cast<const char*>(bits.data()), std::streamsize(bits.size()));
+        }
         if (holes.points) { holed += "\n  section " + std::to_string(section) + ": " + holes.told(); tell("ERROR: section " + std::to_string(section) + " has holes: " + holes.told()); }
         sections.push_back(one);
         {

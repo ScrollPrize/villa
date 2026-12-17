@@ -486,86 +486,57 @@ static std::array<int64_t,2> continueStart(const winding_field::PlacedNodes& whe
     return {int64_t(nodes.size()), iterations};
 }
 
-WindingField continuedWindingField(const WindingField& part, const WindingSurface& surface, int64_t reach, bool fresh, size_t workers)
+namespace {
+// Place `local` of block `b` of a field's blocks.
+std::array<int64_t,3> blockPlace(const WindingField& field, size_t b, int local)
+{
+    const int64_t bi = int64_t(b) % field.blocks[0], bj = int64_t(b) / field.blocks[0] % field.blocks[1], bk = int64_t(b) / (field.blocks[0] * field.blocks[1]);
+    return {8 * bi + (local & 7), 8 * bj + (local >> 3 & 7), 8 * bk + (local >> 6)};
+}
+// The blocks within `reach` cells of point p of `points`: low and high along each axis.
+void blocksAround(const WindingField& field, const double* p, int64_t reach, int64_t low[3], int64_t high[3])
+{
+    for (size_t a = 0; a < 3; ++a) {
+        const double at = (p[a] - field.origin[a]) / field.cell;
+        low[a] = std::clamp<int64_t>((int64_t(std::floor(at)) - reach) >> 3, 0, field.blocks[a] - 1);
+        high[a] = std::clamp<int64_t>((int64_t(std::floor(at)) + reach + 1) >> 3, 0, field.blocks[a] - 1);
+    }
+}
+// A block's 512 values, not a number where the field and the one it lies in have none; `own`: the field's own nodes.
+void blockValues(const WindingField& field, size_t b, double* at, uint8_t* own)
+{
+    const int32_t none = int32_t(field.none >= 0 ? field.none : int64_t(field.values.size()) - 1);
+    for (int local = 0; local < 512; ++local) {
+        at[local] = std::numeric_limits<double>::quiet_NaN();
+        if (own) own[local] = 0;
+        const auto ijk = blockPlace(field, b, local);
+        if (ijk[0] >= field.shape[0] || ijk[1] >= field.shape[1] || ijk[2] >= field.shape[2]) continue;
+        if (field.block[b] >= 0) if (const int32_t node = field.slot[size_t(field.block[b]) * 512 + size_t(local)]; node != none) { at[local] = field.values[size_t(node)]; if (own) own[local] = 1; continue; }
+        double value; Point gradient;
+        if (field.under && field.under->sample(Point{field.origin[0] + field.cell * double(ijk[0]), field.origin[1] + field.cell * double(ijk[1]), field.origin[2] + field.cell * double(ijk[2])}, value, gradient))
+            at[local] = value;
+    }
+}
+}  // namespace
+
+WindingField mergedWindingField(const WindingField& part, const WindingSurface& surface, int64_t reach, size_t workers)
 {
     WindingField out;
-    out.origin = part.origin; out.cell = part.cell; out.shape = part.shape; out.blocks = part.blocks; out.heights = part.heights; out.levels = part.levels;
+    out.origin = part.origin; out.cell = part.cell; out.shape = part.shape; out.blocks = part.blocks; out.heights = part.heights;
     const size_t blocks = size_t(part.blocks[0] * part.blocks[1] * part.blocks[2]);
-    const int32_t none = int32_t(part.values.size()) - 1;
-    std::vector<uint8_t> wanted(blocks, 0), around(blocks, 0);
+    std::vector<uint8_t> wanted(blocks, 0);
     for (size_t b = 0; b < blocks; ++b) wanted[b] = part.block[b] >= 0;
     for (size_t p = 0; p < surface.valid.size(); ++p) {
         if (!surface.valid[p]) continue;
         int64_t low[3], high[3];
-        for (size_t a = 0; a < 3; ++a) {
-            const double at = (surface.xyz[3 * p + a] - part.origin[a]) / part.cell;
-            low[a] = std::clamp<int64_t>((int64_t(std::floor(at)) - reach) >> 3, 0, part.blocks[a] - 1);
-            high[a] = std::clamp<int64_t>((int64_t(std::floor(at)) + reach + 1) >> 3, 0, part.blocks[a] - 1);
-        }
+        blocksAround(part, surface.xyz.data() + 3 * p, reach, low, high);
         for (int64_t k = low[2]; k <= high[2]; ++k) for (int64_t j = low[1]; j <= high[1]; ++j) for (int64_t i = low[0]; i <= high[0]; ++i)
-            wanted[size_t((k * part.blocks[1] + j) * part.blocks[0] + i)] = around[size_t((k * part.blocks[1] + j) * part.blocks[0] + i)] = 1;
+            wanted[size_t((k * part.blocks[1] + j) * part.blocks[0] + i)] = 1;
     }
     std::vector<size_t> listed;
     for (size_t b = 0; b < blocks; ++b) if (wanted[b]) listed.push_back(b);
-    const auto placeOf = [&](size_t b, int local) {
-        const int64_t bi = int64_t(b) % part.blocks[0], bj = int64_t(b) / part.blocks[0] % part.blocks[1], bk = int64_t(b) / (part.blocks[0] * part.blocks[1]);
-        return std::array<int64_t,3>{8 * bi + (local & 7), 8 * bj + (local >> 3 & 7), 8 * bk + (local >> 6)};
-    };
-    std::vector<double> at(listed.size() * 512, std::numeric_limits<double>::quiet_NaN());
-    objects::parallelFor(listed.size(), workers, [&](size_t n) {
-        const size_t b = listed[n];
-        for (int local = 0; local < 512; ++local) {
-            const auto ijk = placeOf(b, local);
-            if (ijk[0] >= part.shape[0] || ijk[1] >= part.shape[1] || ijk[2] >= part.shape[2]) continue;
-            if (part.block[b] >= 0) if (const int32_t own = part.slot[size_t(part.block[b]) * 512 + size_t(local)]; own != none) { at[n * 512 + size_t(local)] = part.values[size_t(own)]; continue; }
-            double value; Point gradient;
-            if (part.under && part.under->sample(Point{part.origin[0] + part.cell * double(ijk[0]), part.origin[1] + part.cell * double(ijk[1]), part.origin[2] + part.cell * double(ijk[2])}, value, gradient))
-                at[n * 512 + size_t(local)] = value;
-        }
-    });
-    if (fresh) {
-        // The places without a field in the blocks around the surface, two or more inside the box (continueStart
-        // looks two nodes along every axis).
-        const auto inside = [&](const std::array<int64_t,3>& ijk) { for (size_t a = 0; a < 3; ++a) if (ijk[a] < 2 || ijk[a] >= part.shape[a] - 2) return false; return true; };
-        std::vector<int64_t> where(blocks, -1);
-        for (size_t n = 0; n < listed.size(); ++n) where[listed[n]] = int64_t(n);
-        std::vector<uint8_t> lacking(listed.size(), 0), taken(listed.size(), 0);
-        objects::parallelFor(listed.size(), workers, [&](size_t n) {
-            if (!around[listed[n]]) return;
-            for (int local = 0; local < 512 && !lacking[n]; ++local) lacking[n] = std::isnan(at[n * 512 + size_t(local)]) && inside(placeOf(listed[n], local));
-        });
-        // With them the nodes of their blocks and of the blocks beside those: what they are continued from.
-        for (size_t n = 0; n < listed.size(); ++n) {
-            if (!lacking[n]) continue;
-            const int64_t b = int64_t(listed[n]), bi = b % part.blocks[0], bj = b / part.blocks[0] % part.blocks[1], bk = b / (part.blocks[0] * part.blocks[1]);
-            for (int64_t k = std::max<int64_t>(0, bk - 1); k <= std::min(part.blocks[2] - 1, bk + 1); ++k) for (int64_t j = std::max<int64_t>(0, bj - 1); j <= std::min(part.blocks[1] - 1, bj + 1); ++j)
-                for (int64_t i = std::max<int64_t>(0, bi - 1); i <= std::min(part.blocks[0] - 1, bi + 1); ++i)
-                    if (const int64_t m = where[size_t((k * part.blocks[1] + j) * part.blocks[0] + i)]; m >= 0) taken[size_t(m)] = 1;
-        }
-        std::vector<winding_field::Place> places;
-        std::vector<double> value;
-        std::vector<uint8_t> added;
-        std::vector<size_t> back;
-        for (size_t n = 0; n < listed.size(); ++n) {
-            if (!taken[n]) continue;
-            for (int local = 0; local < 512; ++local) {
-                const auto ijk = placeOf(listed[n], local);
-                if (!inside(ijk)) continue;
-                const double v = at[n * 512 + size_t(local)];
-                const bool lacks = std::isnan(v);
-                if (lacks && !(lacking[n] && around[listed[n]])) continue;
-                places.push_back((ijk[2] * part.shape[1] + ijk[1]) * part.shape[0] + ijk[0]);
-                value.push_back(lacks ? 0. : v); added.push_back(lacks); back.push_back(n * 512 + size_t(local));
-            }
-        }
-        if (std::any_of(added.begin(), added.end(), [](uint8_t a) { return a != 0; })) {
-            winding_field::PlacedNodes placed;
-            placed.place(part.shape.data(), places, workers);
-            const std::vector<uint8_t> active(places.size(), 1);
-            continueStart(placed, places, active, added, {1, part.shape[0], part.shape[0] * part.shape[1]}, value, workers);
-            for (size_t c = 0; c < places.size(); ++c) if (added[c]) at[back[c]] = value[c];
-        }
-    }
+    std::vector<double> at(listed.size() * 512);
+    objects::parallelFor(listed.size(), workers, [&](size_t n) { blockValues(part, listed[n], at.data() + n * 512, nullptr); });
     out.block.assign(blocks, -1);
     for (size_t n = 0; n < listed.size(); ++n) {
         const double* values = at.data() + n * 512;
@@ -581,6 +552,81 @@ WindingField continuedWindingField(const WindingField& part, const WindingSurfac
     for (auto& slot : out.slot) if (slot < 0) slot = int32_t(out.values.size());
     out.values.push_back(0.);
     return out;
+}
+
+int64_t growWindingField(WindingField& field, std::span<const double> points, int64_t reach, size_t workers)
+{
+    // The blocks around the points.
+    std::vector<size_t> around;
+    for (size_t p = 0; p < points.size() / 3; ++p) {
+        int64_t low[3], high[3];
+        blocksAround(field, points.data() + 3 * p, reach, low, high);
+        for (int64_t k = low[2]; k <= high[2]; ++k) for (int64_t j = low[1]; j <= high[1]; ++j) for (int64_t i = low[0]; i <= high[0]; ++i)
+            around.push_back(size_t((k * field.blocks[1] + j) * field.blocks[0] + i));
+    }
+    std::sort(around.begin(), around.end());
+    around.erase(std::unique(around.begin(), around.end()), around.end());
+    if (around.empty()) return 0;
+    std::vector<double> at(around.size() * 512);
+    std::vector<uint8_t> own(at.size());
+    objects::parallelFor(around.size(), workers, [&](size_t n) { blockValues(field, around[n], at.data() + n * 512, own.data() + n * 512); });
+    // The places without a field, two or more inside the box (continueStart looks two nodes along every axis), with
+    // the nodes of their blocks and of the blocks beside those: what they are continued from.
+    const auto inside = [&](const std::array<int64_t,3>& ijk) { for (size_t a = 0; a < 3; ++a) if (ijk[a] < 2 || ijk[a] >= field.shape[a] - 2) return false; return true; };
+    std::vector<winding_field::Place> places;
+    std::vector<double> value;
+    std::vector<uint8_t> added;
+    std::vector<size_t> back;
+    std::vector<size_t> beside;
+    for (size_t n = 0; n < around.size(); ++n) {
+        bool lacking = false;
+        for (int local = 0; local < 512; ++local) {
+            const auto ijk = blockPlace(field, around[n], local);
+            if (!inside(ijk)) continue;
+            const double v = at[n * 512 + size_t(local)];
+            lacking = lacking || std::isnan(v);
+            places.push_back((ijk[2] * field.shape[1] + ijk[1]) * field.shape[0] + ijk[0]);
+            value.push_back(std::isnan(v) ? 0. : v); added.push_back(std::isnan(v)); back.push_back(n * 512 + size_t(local));
+        }
+        if (!lacking) continue;
+        const int64_t b = int64_t(around[n]), bi = b % field.blocks[0], bj = b / field.blocks[0] % field.blocks[1], bk = b / (field.blocks[0] * field.blocks[1]);
+        for (int64_t k = std::max<int64_t>(0, bk - 1); k <= std::min(field.blocks[2] - 1, bk + 1); ++k) for (int64_t j = std::max<int64_t>(0, bj - 1); j <= std::min(field.blocks[1] - 1, bj + 1); ++j)
+            for (int64_t i = std::max<int64_t>(0, bi - 1); i <= std::min(field.blocks[0] - 1, bi + 1); ++i)
+                if (const auto other = size_t((k * field.blocks[1] + j) * field.blocks[0] + i); !std::binary_search(around.begin(), around.end(), other)) beside.push_back(other);
+    }
+    if (std::any_of(added.begin(), added.end(), [](uint8_t a) { return a != 0; })) {
+        std::sort(beside.begin(), beside.end());
+        beside.erase(std::unique(beside.begin(), beside.end()), beside.end());
+        const size_t none = std::numeric_limits<size_t>::max();
+        for (const size_t b : beside) {
+            double values[512];
+            blockValues(field, b, values, nullptr);
+            for (int local = 0; local < 512; ++local) {
+                const auto ijk = blockPlace(field, b, local);
+                if (std::isnan(values[local]) || !inside(ijk)) continue;
+                places.push_back((ijk[2] * field.shape[1] + ijk[1]) * field.shape[0] + ijk[0]);
+                value.push_back(values[local]); added.push_back(0); back.push_back(none);
+            }
+        }
+        winding_field::PlacedNodes placed;
+        placed.place(field.shape.data(), places, workers);
+        const std::vector<uint8_t> active(places.size(), 1);
+        continueStart(placed, places, active, added, {1, field.shape[0], field.shape[0] * field.shape[1]}, value, workers);
+        for (size_t c = 0; c < places.size(); ++c) if (added[c]) at[back[c]] = value[c];
+    }
+    // Added after the nodes there are: the number of a place without a node stays.
+    if (field.none < 0) field.none = int64_t(field.values.size()) - 1;
+    int64_t count = 0;
+    for (size_t n = 0; n < around.size(); ++n) for (int local = 0; local < 512; ++local) {
+        const size_t e = n * 512 + size_t(local), b = around[n];
+        if (own[e] || std::isnan(at[e])) continue;
+        if (field.block[b] < 0) { field.block[b] = int32_t(field.slot.size() / 512); field.slot.resize(field.slot.size() + 512, int32_t(field.none)); }
+        if (field.values.size() >= size_t(std::numeric_limits<int32_t>::max())) throw std::runtime_error("the winding field has too many nodes");
+        field.slot[size_t(field.block[b]) * 512 + size_t(local)] = int32_t(field.values.size());
+        field.values.push_back(at[e]);
+        ++count;
+    }
+    return count;
 }
 
 WindingField solveWindingField(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,

@@ -105,8 +105,9 @@ VC_WINDING_FIELD_FN bool sampleField(const Lattice& lattice, const Places& place
 struct FieldNodes {
     Lattice lattice; int64_t blocks[3];
     const std::vector<double>* values; const std::vector<Index>* block; const std::vector<Index>* slot;
+    Index none;  // the number in `slot` of a place without a node (WindingField::none)
     Places places() const {
-        return {{lattice.shape[0], lattice.shape[1], lattice.shape[2]}, {blocks[0], blocks[1], blocks[2]}, nullptr, block->data(), slot->data(), Index(values->size() - 1)};
+        return {{lattice.shape[0], lattice.shape[1], lattice.shape[2]}, {blocks[0], blocks[1], blocks[2]}, nullptr, block->data(), slot->data(), none};
     }
 };
 // Those of a WindingField (geometry/WindingField.hpp).
@@ -116,6 +117,7 @@ template<class Field> FieldNodes fieldNodes(const Field& field)
     for (int a = 0; a < 3; ++a) { out.lattice.origin[a] = field.origin[size_t(a)]; out.lattice.shape[a] = field.shape[size_t(a)]; out.blocks[a] = field.blocks[size_t(a)]; }
     out.lattice.cell = field.cell; out.lattice.heights = field.heights.empty() ? nullptr : field.heights.data();
     out.values = &field.values; out.block = &field.block; out.slot = &field.slot;
+    out.none = Index(field.none >= 0 ? field.none : int64_t(field.values.size()) - 1);
     return out;
 }
 // The neighbours of a node: `beside` has the 18 that are one node from it along one axis or two. First the 6 along

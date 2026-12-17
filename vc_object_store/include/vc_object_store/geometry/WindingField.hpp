@@ -209,6 +209,9 @@ struct WindingField {
     std::vector<double> values;
     std::vector<int32_t> block, slot;
     std::array<int64_t,3> blocks{};
+    // >= 0: the number in `slot` of a place without a node is this one (its value 0) and not the last: nodes were
+    // added after it (growWindingField).
+    std::int64_t none = -1;
     std::vector<double> heights;    // with graded layers: Z of layer k, in place of origin[2] + cell * k
     std::vector<WindingFieldLevelReport> levels;
     // A field of a part (the tiles a stage refined): the coarser field it lies in, which holds wherever this one has
@@ -259,10 +262,14 @@ WindingSurface traceWindingSurface(const WindingField& field, const Point& seed,
 // of four placed points is two triangles, split from its first point; triangles with a common point do not count.
 // `part` and the field it lies in (WindingField::under) as one field on the part's grid: the part's nodes, and at
 // the places of the blocks (8 a side) within `reach` cells of the surface's points the part's own values, elsewhere
-// the other field's between its nodes. With `fresh`, the places there that neither has a field at (two or more from
-// the box's border) get nodes too: the field's continuation, each from the nearest node with a field and that node's
-// slope, then those nodes alone solved for the least squared second differences, the others fixed. No samples take part.
-WindingField continuedWindingField(const WindingField& part, const WindingSurface& surface, int64_t reach, bool fresh, std::size_t workers);
+// the other field's between its nodes.
+WindingField mergedWindingField(const WindingField& part, const WindingSurface& surface, int64_t reach, std::size_t workers);
+// Adds nodes to `field`, in place, at the places of the blocks (8 a side) within `reach` cells of `points` (x, y, z
+// each) that it has none at, two or more from the box's border: with the value of the field it lies in
+// (WindingField::under) where that has one, else as the field's continuation: each from the nearest node with a
+// field and that node's slope, then those nodes alone solved for the least squared second differences, the others
+// fixed. No samples take part. Returns the nodes added.
+std::int64_t growWindingField(WindingField& field, std::span<const double> points, std::int64_t reach, std::size_t workers);
 
 int64_t windingSurfaceSelfIntersections(const WindingSurface& surface, std::size_t workers);
 

@@ -22,6 +22,7 @@
 #include "geometry/RegionalSolve.hpp"
 #include "geometry/WindingFieldKernels.hpp"
 
+#include <functional>
 #include <numeric>
 
 namespace vc::geometry::winding_field {
@@ -41,16 +42,26 @@ struct SurfaceFit {
     bool pullLine = false;
     int sweeps = 0;  // region sweeps after each Newton step (see fitSurface); 0: none
     const uint8_t* held = nullptr;  // rows x columns, host: nonzero where a point stays where it is (none: all move)
-    // > 0, cells of the field: the fit ends before the step at which a point that moves has no nodes at its place or
-    // that far from it along an axis (SurfaceFitOutcome::edge), so its caller builds the nodes anew around the surface
-    // and fits on. A step moves a point by a cell at most. Where the lattice ends (its rim of two cells) does not count, nor does a
-    // point that is there at the fit's start: the nodes as built do not reach it.
+    // > 0, cells of the field: before a step, a point that moves and has no nodes at its place or that far from it
+    // along an axis is at the end of the field's nodes. `grow` is then given those points' places (x, y, z each) and
+    // adds nodes to the field (the vectors FieldNodes points at, in place); the fit takes the field anew and goes on.
+    // A step moves a point by a cell at most. Where the lattice ends (its rim of two cells) does not count, nor does
+    // a point that is there at the fit's start or after `grow`: no nodes reach it.
     double edge = 0;
+    std::function<void(const std::vector<double>&)> grow;
     const uint8_t* slide = nullptr;  // rows x columns, host: nonzero where a point moves only within the surface (none: freely)
+    // rows x columns, host: nonzero where the field pulls a point (none: all); the others have the surface's own terms
+    // alone and no part in `edge`. `activity`, when given, is called every eighth step and after the last with the
+    // points' places and tells the changes (per point > 0: pulled from here on, < 0: no longer; true: there are some).
+    // With `grow`, every point to be pulled has nodes: one without (as the fit starts, or as it comes to be pulled) is
+    // given to `grow` like the points at the nodes' end, when the points are looked at or with those, and is pulled
+    // from then on.
+    const uint8_t* active = nullptr;
+    std::function<bool(const std::vector<double>&, std::vector<double>&)> activity;
 };
 struct SurfaceFitOutcome {
     int64_t steps = 0, iterations = 0; double energy = 0; bool settled = true;
-    int64_t edge = 0;  // > 0: ended at the end of the field's nodes (SurfaceFit::edge), that many points there
+    int64_t grown = 0;  // how often the field's nodes were added to (SurfaceFit::grow)
     // Of the Newton steps: taken whole, taken shortened by the line search, taken as the whole step scaled to the limits,
     // down the slope alone, not taken; and the mean share of the points the per-point limits held back.
     int64_t whole = 0, shortened = 0, scaled = 0, downhill = 0, missed = 0; double limited = 0;
@@ -190,9 +201,9 @@ struct InField {
 };
 // 1 where point i moves and the field's nodes end at it or within `cells` cells of it along an axis (SurfaceFit::edge).
 struct AtEdge {
-    Lattice lattice; Places places; const double* values; const uint8_t* held; const double* x; double cells;
+    Lattice lattice; Places places; const double* values; const uint8_t* held; const double* x; double cells; const double* active = nullptr;
     VC_WINDING_FIELD_FN double operator()(int64_t i) const {
-        if (held && held[i]) return 0.;
+        if ((held && held[i]) || (active && !(active[i] > 0))) return 0.;
         for (int probe = 0; probe < 7; ++probe) {
             double p[3] = {x[3*i], x[3*i + 1], x[3*i + 2]}, value, gradient[3];
             if (probe) p[(probe - 1) / 2] += (probe & 1 ? 1. : -1.) * cells * lattice.cell;
@@ -210,6 +221,34 @@ struct AtEdge {
 // AtEdge of every point, and of the points that `start` has none at.
 struct MarkEdge { AtEdge of; double* out; VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[i] = of(i); } };
 struct NewEdge { AtEdge of; const double* start; VC_WINDING_FIELD_FN double operator()(int64_t i) const { return start[i] > 0 ? 0. : of(i); } };
+struct MarkNewEdge { NewEdge of; double* out; VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[i] = of(i); } };
+// SurfaceFit::activity's changes: a point that is pulled from here on is, where the field has nodes (else it is
+// `wanting` them); one that is not, is not.
+struct Activate {
+    Lattice lattice; Places places; const double* values; const double* x; const double* change; double* active; double* pulled; double* wanting;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        if (change[i] < 0) { active[i] = 0; pulled[i] = 0; wanting[i] = 0; }
+        else if (change[i] > 0) {
+            double value, gradient[3];
+            active[i] = 1;
+            pulled[i] = sampleField(lattice, places, values, x + 3*i, value, gradient) ? 1. : 0.;
+            wanting[i] = 1 - pulled[i];
+        }
+    }
+};
+// The points that are to be pulled and are not (the field has no nodes for them): wanting.
+struct Want {
+    const double* active; const double* pulled; double* wanting;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { wanting[i] = active[i] > 0 && !(pulled[i] > 0) ? 1. : 0.; }
+};
+// The wanting points the field has nodes for now: pulled.
+struct Admit {
+    Lattice lattice; Places places; const double* values; const double* x; double* wanting; double* pulled;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        double value, gradient[3];
+        if (wanting[i] > 0 && sampleField(lattice, places, values, x + 3*i, value, gradient)) { pulled[i] = 1; wanting[i] = 0; }
+    }
+};
 // The energy that pulls point i to the level set, its slope, and the field's slope there (none where the field has no nodes).
 struct PullSlope {
     Lattice lattice; Places places; const double* values; double level, near, pull, reach; const double* pulled; const double* x; double* slope; double* rise; double* share;
@@ -547,8 +586,8 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     const double perStep = 1 / (fit.step * fit.step), near = fit.spacing / fit.step, stiff = 2 * fit.pull * near * near;
     const CellWeights cells{fit.sizeShape, fit.sizeSoft, fit.sizeFirm, 2 * std::log(1 + fit.sizeBand)};
     const double damping = 1e-3 * 16 * perStep;  // a little of the step itself in the curvature
-    const auto values = backend.upload(*field.values);
-    const auto block = backend.upload(*field.block), slot = backend.upload(*field.slot);
+    auto values = backend.upload(*field.values);
+    auto block = backend.upload(*field.block), slot = backend.upload(*field.slot);
     Places places = field.places();
     places.block = block.data(); places.slot = slot.data();
     auto at = backend.upload(xyz);
@@ -576,7 +615,13 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
         backend.each(count, SlideNormal{fit.rows, fit.columns, nullptr, at.data(), pullLine.data()});
     };
     if (fit.pullLine) lines();
-    backend.each(count, InField{lattice, places, values.data(), at.data(), pulled.data()});
+    // The points the field may pull (SurfaceFit::active) and those of them waiting for nodes.
+    std::vector<double> activeHost(fit.active || fit.activity ? size_t(count) : 0, 1.);
+    for (int64_t i = 0; fit.active && i < count; ++i) activeHost[size_t(i)] = fit.active[i] ? 1. : 0.;
+    auto active = backend.upload(activeHost);
+    auto wanting = backend.template array<double>(fit.activity ? count : 0);
+    if (fit.activity) backend.each(count, Fill{wanting.data(), 0.});
+    backend.each(count, InField{lattice, places, values.data(), at.data(), pulled.data(), activeHost.empty() ? nullptr : active.data()});
     const auto energy = [&](const double* x, double* toShape, double* toPull, double* rising) {
         backend.each(count, ShapeSlope{fit.rows, fit.columns, perStep, fit.bend, fit.fold, cells, x, toShape, shareShape.data()});
         backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, pulled.data(), x, toPull, rising, sharePull.data(), fit.pullLine ? anchor.data() : nullptr, fit.pullLine ? pullLine.data() : nullptr});
@@ -864,21 +909,88 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     constexpr int stallCycles = 5;
     constexpr double converge = 1e-3;
     // The points at the end of the field's nodes as the fit starts (SurfaceFit::edge).
-    const AtEdge atEdge{lattice, places, values.data(), fit.held ? held.data() : nullptr, at.data(), fit.edge};
-    auto edgeStart = backend.template array<double>(fit.edge > 0 ? count : 0);
-    if (fit.edge > 0) backend.each(count, MarkEdge{atEdge, edgeStart.data()});
+    const bool growing = fit.edge > 0 && fit.grow;
+    const auto atEdge = [&] { return AtEdge{lattice, places, values.data(), fit.held ? held.data() : nullptr, at.data(), fit.edge, activeHost.empty() ? nullptr : active.data()}; };
+    auto edgeStart = backend.template array<double>(growing ? count : 0), edgeNew = backend.template array<double>(growing ? count : 0);
+    if (growing) backend.each(count, MarkEdge{atEdge(), edgeStart.data()});
     const double stallDrop = fit.stall;
     std::vector<double> was;  // the energy before each cycle
+    constexpr int64_t activityEvery = 8;
+    // SurfaceFit::activity asked, its changes taken: whether there are some.
+    const auto look = [&] {
+        std::vector<double> where, change;
+        backend.download(at, where);
+        if (!fit.activity(where, change)) return false;
+        const auto changes = backend.upload(change);
+        backend.each(count, Activate{lattice, places, values.data(), at.data(), changes.data(), active.data(), pulled.data(), wanting.data()});
+        return true;
+    };
+    // The energy and its slopes anew after such a change (or nodes for the points that waited for them): it is another
+    // one. What it fell before the change still says whether the fit has settled, less the change's own step: the
+    // energies before are moved by it.
+    const auto anew = [&] {
+        const double before = now;
+        if (fit.pullLine) lines();
+        now = energy(at.data(), slopeShape.data(), slopePull.data(), rise.data());
+        for (double& w : was) w += now - before;
+    };
+    // The field's nodes added to (SurfaceFit::grow) around the points at their end and around the points that are to
+    // be pulled and have none: those are pulled where they have nodes now (the others' field is as before: the nodes
+    // they had are untouched). Whether any were asked for.
+    const auto serve = [&] {
+        const bool ends = backend.sum(count, NewEdge{atEdge(), edgeStart.data()}) > 0;
+        const bool waiting = fit.activity && backend.sum(count, Both{wanting.data(), wanting.data()}) > 0;
+        if (!ends && !waiting) return false;
+        std::vector<double> marked, wants, where, around;
+        if (ends) { backend.each(count, MarkNewEdge{NewEdge{atEdge(), edgeStart.data()}, edgeNew.data()}); backend.download(edgeNew, marked); }
+        if (waiting) backend.download(wanting, wants);
+        backend.download(at, where);
+        for (int64_t i = 0; i < count; ++i)
+            if ((ends && marked[size_t(i)] > 0) || (waiting && wants[size_t(i)] > 0)) around.insert(around.end(), where.begin() + 3*i, where.begin() + 3*i + 3);
+        fit.grow(around);
+        values = backend.upload(*field.values); block = backend.upload(*field.block); slot = backend.upload(*field.slot);
+        places.block = block.data(); places.slot = slot.data();
+        if (fit.activity) {
+            // The nodes are continued from those there are, a few cells at a time: again for the points still
+            // without, while that gives more of them nodes.
+            const auto left = [&] {
+                backend.each(count, Admit{lattice, places, values.data(), at.data(), wanting.data(), pulled.data()});
+                return backend.sum(count, Both{wanting.data(), wanting.data()});
+            };
+            for (double before = HUGE_VAL, now = left(); now > 0 && now < before; before = now, now = left()) {
+                backend.download(wanting, wants);
+                around.clear();
+                for (int64_t i = 0; i < count; ++i) if (wants[size_t(i)] > 0) around.insert(around.end(), where.begin() + 3*i, where.begin() + 3*i + 3);
+                fit.grow(around);
+                values = backend.upload(*field.values); block = backend.upload(*field.block); slot = backend.upload(*field.slot);
+                places.block = block.data(); places.slot = slot.data();
+            }
+            // One that still has none is where no nodes can be (beyond the field's box): it is not asked for again.
+            backend.each(count, Fill{wanting.data(), 0.});
+        }
+        backend.each(count, MarkEdge{atEdge(), edgeStart.data()});
+        ++outcome.grown;
+        return true;
+    };
+    // As the fit starts: the points to be pulled that the field has no nodes for.
+    if (growing && fit.activity) {
+        backend.each(count, Want{active.data(), pulled.data(), wanting.data()});
+        if (serve()) anew();
+    }
     for (;; ++outcome.steps) {
-        // The pull's lines anew, and with them the usual energy here.
-        if (fit.pullLine && outcome.steps > 0) {
+        // The points pulled, anew (SurfaceFit::activity), and nodes for those of them that have none; nodes for the
+        // points at their end.
+        bool changed = fit.activity && outcome.steps > 0 && outcome.steps % activityEvery == 0 && look();
+        if (growing && serve()) changed = changed || fit.activity;
+        if (changed) anew();
+        else if (fit.pullLine && outcome.steps > 0) {
+            // The pull's lines anew, and with them the usual energy here.
             // The shape's part is as the step left it: the pull's alone again.
             lines();
             backend.each(count, PullSlope{lattice, places, values.data(), fit.level, near, fit.pull, fit.reach / fit.step, pulled.data(), at.data(), slopePull.data(), rise.data(), sharePull.data(), anchor.data(), pullLine.data()});
             now = backend.sum(count, Both{shareShape.data(), sharePull.data()});
         }
         was.push_back(now);
-        if (fit.edge > 0) if (const double there = backend.sum(count, NewEdge{atEdge, edgeStart.data()}); there > 0) { outcome.edge = int64_t(there); break; }
         if (outcome.steps >= stallCycles && was[size_t(outcome.steps - stallCycles)] - now <= stallDrop * std::abs(now)) break;
         globalStep();
         if (regional) {
@@ -907,6 +1019,7 @@ template<class B> SurfaceFitOutcome fitSurface(B& backend, const FieldNodes& fie
     outcome.energy = now;
     outcome.limited /= double(std::max<int64_t>(1, outcome.steps + 1));
     backend.download(at, xyz);
+    if (fit.activity) { std::vector<double> change; fit.activity(xyz, change); }
     return outcome;
 }
 
