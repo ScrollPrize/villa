@@ -85,9 +85,6 @@ struct Options {
 // JSON text ("model": "joint"; vc_tomography/geometry.hpp reads a pair's); it is an error if the rows' timing is not
 // given and nothing measures it (a refill, helical views or, with Options::rows_from_middle, scans at two heights).
 std::string calibrate_geometry(const std::vector<std::string>& scans, const Options& options = {});
-// The order of the map the step solves for `scans` scans: `order` if it is 0 or above; else 0 for a scan alone (its
-// own views do not determine a map: one fitted to them can be too steep to invert) and 3 for more scans.
-int map_order(int order, std::size_t scans);
 // The text written whole or not at all (a reconstruction may be reading the file).
 void save_text(const std::string& text, const std::string& path);
 

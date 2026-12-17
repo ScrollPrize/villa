@@ -478,7 +478,7 @@ void bind_geometry_calibration(nb::module_& m) {
             opt.row_time = row_time ? *row_time : std::nan("");
             opt.rows_from_middle = rows_from_middle, opt.radial_map = radial_map;
             opt.device = parse_device(device, true);
-            opt.order = order ? *order : -1, opt.threads = threads, opt.patch = patch, opt.reduce = reduce, opt.bin = bin, opt.projections = projections, opt.cache_dir = cache_dir;
+            opt.order = order, opt.threads = threads, opt.patch = patch, opt.reduce = reduce, opt.bin = bin, opt.projections = projections, opt.cache_dir = cache_dir;
             opt.fast = (preset == "fast");
             opt.check_blocked = check_blocked;
             opt.share_detector_with = share_detector_with;
