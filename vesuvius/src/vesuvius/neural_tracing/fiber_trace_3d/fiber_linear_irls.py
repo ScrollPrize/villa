@@ -4,6 +4,8 @@ Single precision is not enough: with weakly attached groups next to strongly wei
 true residual and leaves those groups at arbitrary windings. Every round's CG therefore runs until its true
 residual, per node, says no node is more than `cg_tolerance` windings from its linear solution; there is no
 iteration limit."""
+import time
+
 import numpy as np
 import torch
 
@@ -34,7 +36,7 @@ def solve_l1(n, a, b, d, wt, prior, prior_w, dev='cuda', irls=15, cg_tolerance=1
     pw = torch.from_numpy(np.broadcast_to(np.asarray(prior_w, dtype=np.float64), (n,)).copy()).to(dev)
     x = prior.clone()
     iq = torch.zeros_like(d, dtype=torch.bool) if ineq is None else torch.from_numpy(ineq).to(dev)
-    residuals = []; ranges = []; iterations = []
+    residuals = []; ranges = []; iterations = []; started = time.monotonic()
     for it in range(irls + 1):
         r = x[b] - x[a] - d
         c = wt if it == 0 else wt / torch.clamp(r.abs(), min=eps)
@@ -67,8 +69,8 @@ def solve_l1(n, a, b, d, wt, prior, prior_w, dev='cuda', irls=15, cg_tolerance=1
                          largest_cg_iterations=max(iterations), total_cg_iterations=sum(iterations))
         res = (x[b] - x[a] - d)
         res = torch.where(iq, torch.relu(-res), res.abs())
-        if it % 5 == 0 or it == irls:
-            log(f'  IRLS {it}: weighted L1 {float((wt * res).sum()):.0f}, edges off by >0.5: {float((res > 0.5).double().mean()):.4f}, '
-                f'CG iterations {done}, largest node update {reached:.1e}, solution range {ranges[-1]:.0f}')
+        log(f'  IRLS {it}/{irls} ({time.monotonic() - started:.0f} s): weighted L1 {float((wt * res).sum()):.0f}, '
+            f'edges off by >0.5: {float((res > 0.5).double().mean()):.4f}, CG iterations {done}, '
+            f'largest node update {reached:.1e}, solution range {ranges[-1]:.0f}')
     rr = x[b] - x[a] - d
     return x.cpu().numpy(), torch.where(iq, torch.relu(-rr), rr.abs()).cpu().numpy()
