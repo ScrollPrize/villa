@@ -1129,6 +1129,9 @@ def reconstruct_sheet_graph_phase_zarr(
                 tiles_meta.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, nid_cnt, lnid))
                 nid_cnt += lnid
         N = nid_cnt
+        # Writers break score ties by the first tile seen, so they take tiles in tile-id order,
+        # not in pool order (which depends on the worker count).
+        tiles_by_id = sorted(tiles_meta, key=lambda tm: tm[0])
         print(
             f"[SheetGraph Step 1] {len(tiles_meta):,} tiles -> {N:,} sheet-branch nodes, "
             f"{len(intra_edges):,} intra-tile edges in {time.perf_counter()-t1:.1f}s",
@@ -1348,7 +1351,7 @@ def reconstruct_sheet_graph_phase_zarr(
 
         n_cz = (D + chunk_size - 1) // chunk_size
         zchunk_tiles: list[list[tuple[Any, ...]]] = [[] for _ in range(n_cz)]
-        for tm in tiles_meta:
+        for tm in tiles_by_id:
             cz0 = max(0, tm[8] // chunk_size)
             cz1 = min(n_cz - 1, (tm[9] - 1) // chunk_size)
             for cz in range(cz0, cz1 + 1):
