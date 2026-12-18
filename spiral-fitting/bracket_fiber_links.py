@@ -161,6 +161,19 @@ def load_fibers(fibers_dir: str, umbilicus, **kwargs) -> dict[str, Fiber]:
     return fibers
 
 
+def load_other_documents(fibers_dir: str, fibers: dict[str, Fiber]) -> dict[str, tuple[str, dict]]:
+    others = {}
+    for entry in sorted(os.listdir(fibers_dir)):
+        if not entry.endswith('.json') or entry in fibers:
+            continue
+        path = os.path.join(fibers_dir, entry)
+        with open(path, 'rt') as fp:
+            data = json.load(fp)
+        if data.get('type') == 'vc3d_fiber':
+            others[entry] = (path, data)
+    return others
+
+
 # ---------------------------------------------------------------------------
 # Bracket detection
 # ---------------------------------------------------------------------------
@@ -471,7 +484,7 @@ def build_branch(local: Fiber, local_index: int, target: Fiber, target_index: in
     return entry
 
 
-def plan_edits(fibers: dict[str, Fiber], links: list[PlannedLink], *, pending: bool):
+def plan_edits(fibers: dict[str, Fiber], links: list[PlannedLink], *, pending: bool, others=None):
     """Return {basename: new json document} for every file that must change."""
     new_points: dict[str, set[int]] = {}
     for link in links:
@@ -486,10 +499,12 @@ def plan_edits(fibers: dict[str, Fiber], links: list[PlannedLink], *, pending: b
         promoted[name] = (controls, index_map, line_to_control)
 
     docs: dict[str, dict] = {}
+    sources = {name: fiber.data for name, fiber in fibers.items()}
+    sources.update({name: data for name, (_, data) in (others or {}).items()})
 
     def doc(name):
         if name not in docs:
-            docs[name] = copy.deepcopy(fibers[name].data)
+            docs[name] = copy.deepcopy(sources[name])
         return docs[name]
 
     # Files with promoted control points, and files whose branches point into them.
@@ -498,9 +513,9 @@ def plan_edits(fibers: dict[str, Fiber], links: list[PlannedLink], *, pending: b
         d['control_points'] = controls
         for br in d.get('branches') or []:
             br['control_point_index'] = index_map[int(br['control_point_index'])]
-    for name, fiber in fibers.items():
+    for name, data in sources.items():
         targets = {os.path.basename(br.get('branch_file') or '')
-                   for br in fiber.data.get('branches') or []}
+                   for br in data.get('branches') or []}
         if not targets & set(promoted):
             continue
         for entry in doc(name)['branches']:
@@ -525,10 +540,11 @@ def plan_edits(fibers: dict[str, Fiber], links: list[PlannedLink], *, pending: b
     return docs
 
 
-def verify_documents(docs: dict[str, dict], fibers: dict[str, Fiber]):
+def verify_documents(docs: dict[str, dict], fibers: dict[str, Fiber], others=None):
     """Structural checks mirroring VC3D's fiber loader."""
     from vc3d_fiber_format_adapter import parse_vc3d_fiber_format
     all_docs = {name: fibers[name].data for name in fibers}
+    all_docs.update({name: data for name, (_, data) in (others or {}).items()})
     all_docs.update(docs)
     problems = []
     for name, d in docs.items():
@@ -556,7 +572,9 @@ def verify_documents(docs: dict[str, dict], fibers: dict[str, Fiber]):
     return problems
 
 
-def _write_documents(docs, fibers, fibers_dir, apply, backup_dir):
+def _write_documents(docs, fibers, fibers_dir, apply, backup_dir, others=None):
+    paths = {name: fiber.path for name, fiber in fibers.items()}
+    paths.update({name: path for name, (path, _) in (others or {}).items()})
     if not apply:
         print('dry run: nothing written (pass --apply to write)')
         return
@@ -568,13 +586,13 @@ def _write_documents(docs, fibers, fibers_dir, apply, backup_dir):
         backup_dir = os.path.join(os.path.dirname(fibers_dir), f'fibers_backup_{stamp}')
     os.makedirs(backup_dir, exist_ok=True)
     for name in docs:
-        shutil.copy2(fibers[name].path, os.path.join(backup_dir, name))
+        shutil.copy2(paths[name], os.path.join(backup_dir, name))
     print(f'backed up {len(docs)} files to {backup_dir}')
     for name, d in docs.items():
-        tmp = fibers[name].path + '.tmp'
+        tmp = paths[name] + '.tmp'
         with open(tmp, 'wt') as fp:
             json.dump(d, fp, indent=2)
-        os.replace(tmp, fibers[name].path)
+        os.replace(tmp, paths[name])
     print(f'wrote {len(docs)} files')
 
 
@@ -663,14 +681,15 @@ def main(fibers_dir, umbilicus_path, coordinate_scale, theta_bin, z_tolerance, m
               f'rev {link.revolution}, z={link.z:.0f}, gap={link.gap:.1f}, '
               f'behind by {link.behind_by:.1f}, in front of outer by {link.in_front_of_outer_by:.1f}')
 
-    docs = plan_edits(fibers, links, pending=pending) if links else {}
+    others = load_other_documents(fibers_dir, fibers)
+    docs = plan_edits(fibers, links, pending=pending, others=others) if links else {}
     print(f'files to modify: {len(docs)}')
     for name in sorted(docs):
-        before = fibers[name].data
+        before = fibers[name].data if name in fibers else others[name][1]
         after = docs[name]
         print(f'  {name}: control points {len(before["control_points"])} -> {len(after["control_points"])}, '
               f'branches {len(before.get("branches") or [])} -> {len(after.get("branches") or [])}')
-    problems = verify_documents(docs, fibers) if docs else []
+    problems = verify_documents(docs, fibers, others) if docs else []
     for p in problems:
         print('PROBLEM:', p)
 
@@ -694,7 +713,7 @@ def main(fibers_dir, umbilicus_path, coordinate_scale, theta_bin, z_tolerance, m
         return
     if problems:
         raise click.ClickException('refusing to write: verification problems above')
-    _write_documents(docs, fibers, fibers_dir, apply, backup_dir)
+    _write_documents(docs, fibers, fibers_dir, apply, backup_dir, others)
 
 
 if __name__ == '__main__':
