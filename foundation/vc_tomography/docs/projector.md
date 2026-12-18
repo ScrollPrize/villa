@@ -1,0 +1,1339 @@
+# 3D projection and geometry refinement
+
+Use `vc_tomography::projection` or `vc_tomography.projector` for measurements in the original detector frame.
+Each observation retains its own scan, exposure, detector row and column. A single volume can be observed by
+several scans in one [joint calibration](calibration.md). The operator supports rectangular patches, an
+individual pixel and disjoint windows of the same shape. It does no turn merging or angle binning.
+
+## Predict a measurement
+
+The following function predicts one flat-fielded measurement from a volume whose attenuation is in
+inverse centimetres. Supply the position of the centre of `volume[0,0,0]` and the signed voxel steps in
+stored pixels, and a sighting `(scan, stretch, frame, row, col)`. The example uses 2.396 µm pixels.
+
+```python
+from pathlib import Path
+import numpy as np
+from vc_tomography import projector as P
+
+def predict_one(path, masters, volume, origin_xyz, spacing_xyz, sighting):
+    acquisition, geometry, gates = P.from_calibration(Path(path).read_text(), masters)
+    density = np.ascontiguousarray(volume, dtype=np.float32)
+    grid = P.Grid(density.shape, origin_xyz, spacing=spacing_xyz, length_unit=2.396e-4)
+    detector = P.Detector([sighting], (1, 1), samples=(2, 2, 3), exposure=gates)
+    plan = P.Projector(acquisition, geometry, grid, detector, device="auto")
+    return plan.transmission(density)[0, 0, 0]
+```
+
+The optional master paths relocate a calibration in its original scan order. Loading the calibration
+reads encoder records and checks scan identity, detector shape, pixel size and recorded frame ranges.
+A stretch marked as helical requires per-frame axial encoder positions in the master. A turn at
+rest can use the recorded fixed motor position.
+It needs no projection intensities. For a synthetic acquisition, pass the same acquisition and
+parameter dictionaries as `vc_tomography.geometry.rays`. `P.rays(acquisition, geometry, sightings)`
+returns the instantaneous 3D point and direction for every sighting, with shape `(N, 2, 3)`.
+
+* All indices are zero based. Scan and stretch index the calibration layout. Frame is local to
+  that stretch. The stretch's `index` field selects a series in the raw master and can differ from
+  its position in the layout.
+* Volume shape is `(Z, Y, X)`. Origin and spacing are `(X, Y, Z)` in the calibrated sample frame.
+  At zero encoder angle a ray goes along positive Y towards the source and increasing detector column
+  goes along positive X. Increasing detector row goes along positive Z before roll and tilt.
+  Account for the sign of each array axis when using an existing reconstruction.
+* To fit one geometry at separated heights, use `Grid(..., slab_origins=[z0, z1, ...])`. Pack
+  equal-depth slabs consecutively along array Z. For example, shape `(48, 512, 512)` and three
+  origins describe three 16-plane slabs. Each origin is the physical Z coordinate of a first plane
+  in stored pixels. The first equals `origin[2]`. The rest follow the sign of `spacing[2]` without
+  overlap. Gaps are empty. The projector integrates through every slab intersected by a ray before
+  exponentiating for transmission. Allow enough margin around each band of measured rows to include
+  the full path through the sample. A gap cutting through the sample along a measured ray biases
+  the prediction.
+* Detector data are `(window, row, column)`. Row and column in a sighting give the centre of the
+  first sample. `step=(row_step, col_step)` gives the bin size and spacing. For 2 by 4 binning
+  beginning at the detector edge, start at `(0.5, 1.5)` and use `step=(2, 4)`.
+* `samples=(row, column, time)` selects midpoint quadrature within each bin and exposure.
+  The default `(1, 1, 1)` is one ray at the centre time. Use at least two time samples to
+  integrate over the shutter gate. Each supplied gate is a fraction of a frame period for one scan.
+  The loader uses the median valid exposure duration from the master, or zero if unavailable.
+  For binned data use one sample per original row to include each row's own timing.
+* `forward` averages line integrals. `adjoint` applies its transpose with the same quadrature.
+  `transmission` averages the exponential of each **negative** integral, which can differ from
+  exponentiating the mean. It predicts contact-plane intensity relative to an open beam.
+  Dark level, gain, scatter and noise require separate modelling or preprocessing.
+  `predict` returns both quantities as `(line_integrals, transmission)` in one traversal.
+  Supply attenuation per stored pixel with `length_unit=1` or per physical length with
+  `length_unit` equal to the pixel pitch in that unit.
+
+## Propagation and detector blur
+
+For a homogeneous object, apply the optional first-order phase-contrast response to a window
+of native transmission measurements. The following example uses a Gaussian point spread with
+a standard deviation of 1.5 pixels. Use the effective propagation distance, object-space pixel
+size and energy of the acquisition and a separately estimated optical response.
+
+```python
+response = P.detector_response((64, 512), energy_kev=76, distance_m=0.25,
+                               pixel_size_m=2.396e-6, delta_beta=1000,
+                               sigma=1.5, device="auto")
+propagated = response.apply(transmission)  # float32 array of shape (windows, 64, 512)
+```
+
+The C++ function `detector_response_spec` in `vc_tomography/filters.hpp` returns a
+`FourierFilterSpec` for `make_fourier_filter` on either device. Set `det_rows` and
+`det_cols` to the window dimensions. Both APIs use the discrete five-point Laplacian of the
+Paganin model, followed by an optional detector modulation transfer function. Use `sigma` in
+pixels or the `mtf_paganin` radial table format for `mtf`. Omitting both gives unit detector gain.
+This response assumes one energy, one ratio of refractive decrement to absorption index
+and one detector response across the stack. It operates on intensity, before taking logarithms.
+It can amplify noise and voxel interpolation artifacts. Values are left unclipped.
+
+Padding uses symmetric extension. Include real neighbouring pixels in the projection and discard
+the affected edges for individual pixel comparisons. Choose padding and physical margins large
+enough for the spread of the response. With a rolling shutter, applying a spatial filter after
+gate integration approximates propagation across rows sampled at different times.
+
+### Calibrating an asymmetric column response
+
+A lateral offset that depends on spatial frequency can bias geometry fits. To test for it,
+compare same-direction overlaps and horizontally reversed, near-opposite views. Use training
+frames only. For a helical scan, predict the row and column of the second patch from the
+two recorded poses at the same object height and assumed feature depth. Remove the predicted
+subpixel offset from the cross spectrum. With matching object projections and a common
+response `H`, the phase of the first spectrum times the conjugate of the reversed second
+spectrum is twice the part of the phase of `H` that is odd in horizontal frequency.
+Parallax, evolution of the sample and residual geometry errors can also affect this estimate.
+
+The optional `column_phase` parameter models that part of the phase using displaced Gaussian
+lobes. Each slash-separated entry gives `weight:dx:sigma_x:sigma_y`. Weights are positive,
+spreads are nonnegative and lengths are in native detector pixels. Positive `dx` shifts content
+towards larger column indices. The parameters below illustrate the format.
+
+```python
+from vc_tomography import FourierFilter
+
+phase = dict(column_phase="1:-0.2:0:0/0.4:1.2:1.7:0.8", phase_cutoff=0.3)
+physical = dict(energy_kev=76., distance_m=0.25, pixel_size_m=2.4e-6)
+response = P.detector_response((64, 512), delta_beta=1000., **physical, **phase)
+chain = [dict(type="correct_column_phase", **phase), dict(type="paganin", delta_beta=1000.)]
+recovery = FourierFilter.from_chain(chain, 192, 512, det_rows=192, det_cols=512, **physical)
+```
+
+For spatial frequencies `u, v` in cycles per pixel, the forward multiplier has unit modulus
+and the phase of the sum of
+`weight * exp(-2π² ((sigma_x u)² + (sigma_y v)²) - 2πi u dx)`.
+The magnitude of the detector transfer must be estimated separately. Use lobes with a
+well-defined phase over the passband. A raised cosine tapers the phase to zero between
+`phase_cutoff` (default 0.3) and column Nyquist. The reconstruction filter removes the same
+phase on intensity, with a fixed vertical kernel truncated to the available margin. It fuses
+with adjacent intensity Fourier filters. Use the same calibration at prediction time.
+Compare both raw and phase-retrieved errors on excluded exposures. A constant column shift
+can trade off with the rotation axis, so an apparent improvement alone cannot establish
+absolute ray positions.
+
+As a separate check, register overlapping patches of the measured intensities using the
+same geometry before and after correction. Apply the inverse to each image in its original
+detector frame **before** flipping the second image. Use the same patch positions, report
+how many matches pass the acceptance cuts in each case and compare the subset that passes
+both times. Include same-direction tile overlaps as a control. A reduction in the pooled
+phase error can coexist with larger displacements of individual features. Check signed
+offsets by tile pair, angle and spatial frequency before enabling the correction for
+reconstruction. An opposing pair measures a two-view separation, and its error cannot in
+general be divided by two to obtain the error of either ray.
+
+The native `calibration::fit_column_phase` in `vc_tomography/calibration/transfer.hpp`
+fits a point lobe and two wider lobes to paired spectra. The first weight is one and the
+first spreads are zero. A common amplitude or symmetric blur cancels in the phase. Select
+the frequencies and bounds for your experiment. The following example takes accumulated
+spectra of equally sized, windowed intensity patches. For each pair, subtract the weighted
+mean, apply the same taper and form `A * conj(B)`. If the expected match in the reversed
+patch is at `(row + dy, column + dx)`, multiply that cross spectrum by
+`exp(-2πi (u dx + v dy))` before summing. The power arrays sum `abs(A)**2` and
+`abs(B)**2` on the same bins. Exclude poorly correlated bands and the column Nyquist bin.
+
+```python
+def fit_phase(u, v, cross, power_a, power_b):
+    radius = np.hypot(u, v)
+    scale = np.sqrt(power_a * power_b)
+    keep = (u > 0) & (radius >= .015) & (radius <= .26) & (scale > 0) & (abs(cross) >= .2*scale)
+    bins = np.stack([a[keep] for a in (u, v, cross.real, cross.imag, power_a, power_b)], axis=1)
+    result = P.fit_column_phase(
+        bins, start=[-.8, .9, .5, .95, .6, .6, 2.4, 2.5, 3.],
+        lower=[-1.25] + [.01, -1.25, .03, .03]*2, upper=[1.25] + [4., 5., 6., 6.]*2,
+    )
+    if not result["usable"]:
+        raise ValueError(result["message"])
+    return dict(column_phase=result["column_phase"], phase_cutoff=.3)
+```
+
+The fitted residual is the wrapped phase of the measured cross spectrum relative to
+`H²`, weighted by the square root of cross-spectrum magnitude times coherence, with
+mean squared weight one. `rms` is in radians. The fit checks the rank of the nine-parameter
+Jacobian before and after optimization. Include vertical as well as horizontal frequencies.
+The bounded problem can have local minima. Check performance on a separate validation set
+before fixing parameters for a held-out comparison.
+
+## Native interface
+
+```cpp
+#include <vc_tomography/projection_matching.hpp>
+
+namespace p = vc_tomography::projection;
+
+void predict(const p::AcquisitionData& data, const p::Grid& grid, p::View sighting,
+             const float* volume, float* value) {
+    p::Detector detector{{sighting}, 1, 1};
+    detector.exposure = data.exposure;
+    detector.time_samples = 3;
+    p::Projector plan(data.acquisition, data.geometry, grid, detector);
+    plan.forward(volume, value);
+}
+```
+
+`p::from_calibration(json_text, masters)` creates the acquisition data. A plan takes CPU pointers by
+default. With `vc_tomography::Device::CUDA` it takes device pointers. Use distinct contiguous float32
+input and output buffers. Reuse a plan for repeated projections with fixed geometry. The Python wrapper
+accepts host NumPy arrays and stages CUDA transfers. Native `refine`, `joint_reconstruct` and `score` take host arrays on both
+backends. The CGLS iteration keeps its volume and detector buffers on the selected device.
+
+## Fast slice estimate for a 3D solve
+
+`p::slice_rows` and `P.slice_rows` use the same calibrated ray geometry to gather parallel
+rows for filtered backprojection (FBP). Supply native, unit-step detector windows with at
+least two rows and columns, one midpoint sample per axis, and heights in the projector's
+sample coordinates. Include enough rows to cover the detector displacement and interpolation
+support. Each input row uses its own shutter time and the corresponding angular and axial
+encoder positions. The two views a half-turn apart usually require different detector rows.
+
+At each angle the gather intersects the 3D rays with the vertical plane through
+`reference_xy` normal to the central beam's horizontal direction. It inverts that mapping to
+find the detector position for each output column and height. The gather interpolates measured
+line integrals bilinearly. Missing, non-finite and unresolved samples have zero weight.
+The resulting 2D backprojection neglects changes in direction and height away from the plane.
+The error grows with beam tilt, divergence and distance from the plane. Use the full 3D
+projector for prediction and assess positioning on unseen exposures.
+
+The following example assumes a complete turn in angular order, one window of full detector
+width beginning at column zero per exposure, equal counts per tile, tile-major order and a
+common sector ordering. The input line integrals already include intensity corrections.
+Use the acquisition's pixel pitch in metres.
+
+```python
+from vc_tomography import MosaicCanvas
+
+def preview(acq, g, detector, measurements, height, reference_xy, pixel_m, roi, device):
+    rows = P.slice_rows(acq, g, detector, measurements, [height],
+                        reference_xy=reference_xy, device=device)
+    tiles = [(s["axis"], -s["d"][0], s["d"][1], measurements.shape[2])
+             for s in g["scans"]]
+    angles = rows.angles[0].reshape(len(tiles), -1)
+    n = angles.shape[1]
+    canvas = MosaicCanvas(n, tiles, pixel_m, device=device, levels=False,
+                          rebin_kernel="measured", clip_to_tiles=False)
+    canvas.begin(1)
+    for angle in angles:
+        canvas.add_view_angles(0, angle)
+    for k, angle in enumerate(angles):
+        group = slice(k * n, (k + 1) * n)
+        canvas.add(k, 0, rows.values[0, group], rows.weights[0, group], angle)
+    return canvas.slice(0, roi=roi), canvas.half
+```
+
+Canvas coordinates are `(column, row) = (half + X, half - Y)` in the projector's
+sample frame. For an ROI `(x0, x1, y0, y1)` and an ascending stack starting at height
+`z0`, use origin `(x0 - half, half - y0, z0)` and spacing `(1, -1, dz)`. The
+usual canvas mask sets pixels outside the tiles' coverage discs to zero.
+`clip_to_tiles=False` retains estimates there for reprojection. Treat those pixels as
+partially constrained. Check that the ROI includes the material along the rays.
+For several heights, gather all rows in one call and reuse the canvas. Bound
+host and device memory by gathering batches of exposures.
+
+For repeated Paganin filtering of strips, reuse the native `FilterPipeline` and a
+`make_fourier_filter` built from its `step_spec`. In Python,
+`FourierFilter.from_chain(chain, h, w, margin, **context, device=device)`
+prepares one fused intensity Fourier step. Apply the same instance to each
+stack of shape `(..., h, w)` with `filter.apply(stack)`. Supply the original
+detector dimensions in `context`. Discard the margin rows after filtering.
+
+### Filter raw strips along a helix
+
+When a calibration session provides raw counts, keep the full detector dark,
+gain and filter on the selected device. Pass the first physical row for
+**each** exposure to both the reader and the filter. This avoids taking
+the logarithm and immediately exponentiating it before phase retrieval.
+
+```python
+# session is a CalibrationSession. Build this once per detector.
+f = FourierFilter.from_chain(chain, h, w, margin, **context, device=device)
+strips = f.for_detector(session.dark(scan), session.gain(scan), margin)
+starts = np.ascontiguousarray(first_rows, dtype=np.int32)
+raw = session.read_rows(scan, stretch, frames, starts, h)
+lines = strips.apply(raw, starts, scale=frame_scale, level=level, column_offset=offsets)
+```
+
+The input is a contiguous uint16 array of shape `(n, h, w)`. Use full detector
+width and in-bounds strips. The returned float32 array has shape
+`(n, h - 2*margin, w)` and starts at detector rows `starts + margin`.
+The filter computes `max((raw - dark) / gain, 1e-6)`, multiplies by an
+optional positive per-frame scale of shape `(n,)`, runs the intensity
+filter, crops and takes the negative logarithm. Nonpositive filtered
+intensities yield non-finite values. Check the returned values before use.
+The optional scalar level and `(n, w)` column offsets are then subtracted
+in log space. All corrections must be in the original detector order.
+Taking the logarithm only at the end can change floating-point rounding.
+The C++ entry point is `calibration::StripFilter` in
+`vc_tomography/calibration/strip_filter.hpp`. Reuse each plan sequentially.
+
+If a coarse solve estimates an additive correction to a fine FBP, use
+`vc_tomography.add_resampled(correction, m, volume, interp="linear", device=device)` to
+apply it in place. Both arrays must be disjoint C-contiguous float32 volumes. The output
+must be writable. The 3 by 4 affine matrix maps output indices `(z, y, x, 1)` to correction
+indices in the same axis order. For instance, if each coarse voxel averages a 4 by 24 by 24
+block and both grids start at the same voxel **edge**, use:
+
+```python
+scale = 1 / np.array([4., 24., 24.])
+m = np.column_stack((np.diag(scale), 0.5 * (scale - 1)))
+```
+
+This gives the result of `volume += resample_affine(correction, m, volume.shape, "linear", device)`
+without storing a second full volume. Samples outside the correction grid are zero. Include a
+coarse halo if necessary. C++ has `cpu::add_resampled`, `cuda::add_resampled` (device volumes)
+and `cuda::add_resampled_host` in `block_spectra.hpp`. The last stages up to 64 MiB of output at
+a time and uploads the complete input once.
+
+## Reconstruct a shared volume from different scans
+
+Use `projection::joint_reconstruct` in `vc_tomography/projection_matching.hpp` or
+`P.joint_reconstruct` with one `JointScan` for each fixed projector. This solves for a
+single 3D array. Each step projects a search direction into every detector and sums
+the weighted backprojections of the residuals. The scans can have different detector
+sizes, frame counts, trajectories, pitches and exposure quadrature. All plans must
+use the same device and describe the same voxel indices in the same order.
+
+Register the scans before constructing the projectors. For example, suppose the
+voxel centres are 2.396 µm apart along each positive axis, the acquisition axes are
+aligned, and the voxel at index zero has known coordinates in each scan. Use
+`P.Grid(shape, origin_hi, length_unit=2.396e-4)` for the 2.396 µm scan and
+`P.Grid(shape, origin_lo, spacing=(2.396 / 8.139,) * 3, length_unit=8.139e-4)`
+for the 8.139 µm scan, with attenuation in inverse centimetres. Each origin is
+in that scan's stored pixel units. Account for axis directions and orientation
+in the grids and calibrations. Shape checks alone cannot verify registration.
+Use each scan's encoder positions, including the axial motion between views.
+Choose detector quadrature that resolves the voxel grid across each footprint.
+
+For a scan whose detector pitch is several times the reconstruction pitch, the
+optional `P.Projector(..., xy_bin=3)` projects transverse 3 × 3 block averages.
+In C++ pass the block width after the device argument. The block width defaults
+to one and must divide both X and Y sizes. The plan traces rays through the
+block centres, retains the original Z spacing and distributes each transposed
+value equally over the contributing fine voxels. Its public input and output
+shapes stay the same. Use this approximation only on the coarser acquisition.
+With a 2.396 µm reconstruction, the effective XY pitch of that projector is
+7.188 µm. A block mean approximates part of the detector footprint and changes
+the forward model. Validate it against unbinned projection with finer detector
+quadrature, particularly near sharp edges or with large tilt.
+
+The following example uses unmasked line integrals and gives the sparse scan
+60% of the total measurement weight, independent of the number of pixels acquired.
+
+```python
+def reconstruct_pair(high_plan, high, low_plan, low, share=0.6):
+    high = np.ascontiguousarray(high, dtype=np.float32)
+    low = np.ascontiguousarray(low, dtype=np.float32)
+    total = high.size + low.size
+    scans = [
+        P.JointScan(high_plan, high, weight=total * share / high.size),
+        P.JointScan(low_plan, low, weight=total * (1 - share) / low.size),
+    ]
+    return P.joint_reconstruct(scans, iterations=6, ramp_limit=16.)
+```
+
+For plan `A_s`, data `b_s`, scan multiplier `a_s`, pixel weights `w_s` and initial
+volume `x0`, the objective is
+`sum_s a_s * sum_i w_s[i] * (A_s x - b_s)[i]^2 + ridge * ||x - x0||²`.
+Weights default to one and the initial volume defaults to zero. A zero pixel
+weight masks even a non-finite measurement. Each scan must have positive total
+weight. Omit a scan to exclude it. To use per-pixel weights in the example,
+pass them as `weights=` and replace each pixel count by the sum of that array.
+Keeping the total fixed preserves the strength of a given ridge penalty.
+The optional ramp preconditioner uses the first plan's grid.
+
+The caller supplies line integrals on a common attenuation scale and handles
+energy, phase and detector response differences. For a local solve, subtract
+the predicted exterior from each scan or solve for a correction to a fixed full
+volume by subtracting its entire projection and adding the correction back once.
+The returned `training_rms` and per-input `scan_rms` exclude the ridge penalty.
+For validation, reserve entire exposures before calibration, registration and
+reconstruction, then forward project the solution into separate held-out plans.
+
+### Fourier projection for nearly parallel beams
+
+The default projector traces individual rays. On a wide, shallow slab the cost
+of walking the length of every ray can dominate a solve. Select the approximate
+Fourier-slice operator by giving one integer direction group per detector
+window. For instance, when several windows in an exposure share a nominal
+direction, use the following with the **training** detector.
+
+```python
+def spectral_plan(acq, geometry, grid, detector, direction_ids, xy_bin=1, device="auto"):
+    _, groups = np.unique(direction_ids, return_inverse=True)
+    return P.Projector(acq, geometry, grid, detector, device=device,
+                       xy_bin=xy_bin, fourier_groups=groups.tolist())
+```
+
+Use a one-dimensional list of dense, zero-based IDs. By default, assign
+distinct groups to opposite directions. In C++ pass the group vector after
+`xy_bin` to `projection::Projector`. An empty vector selects ray tracing.
+
+With `fourier_bidirectional=True`, two nearly antiparallel groups can
+share an ID. In C++ pass `true` after the tap count. Both traversals
+sample the same line of the transverse spectrum in reverse order. The
+plan gives the group a common orientation and keeps the signed depth
+derivative of each ray. Each subray retains its own encoder position,
+row time, distortion, detector offset, beam direction and helical height.
+Keep both sets of measurements. Never fold the acquisition trajectory
+modulo 180 degrees or assume that two frames half a turn apart match.
+Choose candidate groups from calibrated beam directions. Check errors
+against separate groups since sharing a line between slightly different
+headings changes the approximation. The same drift limit applies in both
+directions.
+
+Each Z plane needs one padded transverse FFT. Kaiser–Bessel interpolation
+samples its spectrum on the radial lines. First and second directional
+derivatives give the linear and quadratic moments along the beam. They let the
+projector interpolate between three depth samples of the calibrated detector
+response. At each sample, the projector interpolates across columns and heights.
+The adjoint transposes these steps, including binning, padding and weighting.
+CPU and CUDA use the same gridding rules. A plan caches the Z support of each
+detector row and skips planes that no subray reaches.
+
+The default uses six taps per axis with at least 1.5× padding. To reduce the
+cost of applying a fitted filter to a correction, set `fourier_taps=4` when
+constructing the plan. In C++ pass `4` after the group vector. This samples
+16 grid points per frequency with at least 1.375× padding, compared with
+36 in the default. Both use the same arithmetic precision, depth moments
+and deterministic sums. The shorter kernel increases interpolation error,
+especially near the field boundary. Keep the same operator in both halves
+of a forward/transpose pair. Check predictions and representative images
+before transferring a fit between kernels.
+
+This approximation supports line integrals on a contiguous slab. Use the ray
+operator for transmission, packed disjoint slabs and geometry refinement.
+The plan rejects a group if the transverse and axial drift from the central
+to either outer depth sample exceeds two grid cells in Euclidean distance.
+That guard does **not** bound positioning error. Subdivide groups or use ray
+tracing if divergence or tilt is appreciable. Discretization and the radial
+Nyquist cutoff change the response near sharp edges. Validate predictions
+with the original ray operator at the measured, excluded detector locations.
+
+### Fourier backprojection of a dense starting slice
+
+After gathering rows for a physical sample height with `slice_rows`, a
+`MosaicCanvas` can use a simpler inverse for its parallel, ramp-filtered
+rows. Set `CanvasConfig::bp_interp` in C++ or pass the corresponding
+constructor option in Python.
+
+```python
+canvas = MosaicCanvas(n_angles, tiles, pixel_size_m, device=device,
+                      rebin_angles=True, rebin_kernel="measured",
+                      bp_interp="fourier6")
+```
+
+Supply the same measured angles, values and weights as for spatial FBP.
+The canvas keeps its original angular quadrature, completion, filtering
+and coverage rules. Each filtered row contributes one Fourier line at
+its actual output angle. The lines share the projector's gridding and
+integer summation. One inverse transform and a correction for the
+gridding window produce the slice. Each stencil sums to one so that
+the center retains the sum of the central row samples, up to numerical
+rounding. The input still needs the helical row selection for each
+exposure. This optimization only applies after that step.
+
+`fourier6` uses a six-sample kernel on each axis. `fourier4` uses
+a smaller transform and four samples. Both approximate band-limited
+interpolation, ignore `bp_oversample` and can change edge ringing and
+fine detail. For either mode even a small crop uses the full canvas FFT
+so that its pixels agree with the corresponding full image. Spatial
+FBP remains the default and can be preferable for small crops. Compare
+the final projections on excluded views when changing how a dense
+starting volume is reconstructed.
+
+For a finer in-plane grid, set `CanvasConfig::output_pixel_size_m` or
+pass the same keyword to `MosaicCanvas`. For example, this evaluates
+the filtered rows of an 8.139 µm scan directly at 4 µm intervals.
+
+```python
+canvas = MosaicCanvas(n_angles, tiles, pixel_size_m=8.139e-6,
+                      output_pixel_size_m=4e-6, device=device,
+                      rebin_kernel="measured", bp_interp="fourier6")
+```
+
+Both Fourier kernels and their ROI modes support this on CPU and CUDA.
+Zero (the default) preserves the input pitch. A specified pitch must be
+positive and at most the detector pitch. The input `half`, tile coordinates,
+exposure fade and `sinogram_size` stay in detector pixels. The returned
+`half`, `size` and slice ROI use output pixels. With a pitch ratio
+`step = output_pixel_size_m / pixel_size_m`, the output half-width is
+`floor(half / step)` and the rotation axis remains on the central pixel.
+This changes neither the helical height nor the detector bandwidth.
+For a fixed field, full-canvas FFT storage scales approximately with the
+inverse square of the output pitch.
+
+For a rectangular field much smaller than the canvas, set
+`bp_interp="fourier6_roi"` or `"fourier4_roi"`. The canvas still assembles
+and ramp-filters the full detector rows. Let `(dx, dy)` be the displacement
+of the rectangle's center from the sinogram center in canvas pixels. A
+Fourier sample at signed frequency `f` cycles per pixel along direction
+`(c, s)` gets a phase factor `exp(2π i f (c dx + s dy))`. This translates
+the output coordinates before gridding. The inverse FFT and gridding
+window then need only cover the requested rectangle, with the original
+oversampling factor. Sensor pitch, detector support, exposure times and
+individual helical heights stay unchanged.
+
+The shift is exact for the sampled trigonometric series. Interpolation
+onto a different grid changes numerical errors, particularly near the
+edges of each rectangle. Use the full-canvas modes for identically
+matching pixels between overlapping crops. Repeated rectangles of one
+size reuse the transform plans even when the center moves.
+
+To weight the measured lines by frequency, pass `ramp_gain` to the
+constructor or set `CanvasConfig::ramp_gain` in C++. This table multiplies
+the chosen ramp and its window once at setup, before backprojection, with
+no extra FFT. It works with spatial and Fourier interpolation. A nonempty
+table has at least two finite values, linearly interpolated from DC
+to the sinogram Nyquist frequency. For example, `[0, 0, 1, 1, 0]`
+suppresses low frequencies and tapers the highest ones. With frequencies
+in cycles/mm and spacing in mm, evaluate a calibrated response at
+`np.linspace(0, 0.5 / spacing, count)`. Check the spacing of each scan
+before transferring a response between grids.
+
+In an ideal parallel scan a radial weighting on an image is equivalent
+to weighting each projection line at the same physical frequencies.
+Complementary gains therefore give a direct approximation for combining
+registered scans. They are also useful on measured projection residuals.
+Truncation, spatial warps, incomplete coverage and the variation of a
+helical beam across a row break the exact equivalence. Use independent
+detector predictions to test these approximations.
+
+### Fewer angles in a coarse correction
+
+A dense starting volume can use every training view in FBP and a smaller
+angular system for a subsequent low-resolution correction. First predict
+each original window at its own calibrated helical pose. For an initial
+estimate `x0` and measured line integrals `y_i`, form `r_i = y_i - A_i x0`.
+If the same linear operator `B` applies to a group of `m` residuals, then
+
+```text
+sum_i ||B d - r_i||² = m ||B d - mean(r)||² + sum_i ||r_i - mean(r)||².
+```
+
+The last term is independent of the correction `d`. Replacing nearby
+operators by one representative is an approximation. Compare the result
+on original, excluded detector windows before increasing the group size.
+
+```python
+def correct_dense_start(acq, geometry, grid, detector, observed, x0,
+                        group_size, max_angle, max_height, iterations, device):
+    original = P.Projector(acq, geometry, grid, detector, device=device)
+    r = observed - original.forward(x0)
+    group = P.group_residuals(acq, geometry, detector, r, group_size,
+                              max_angle=max_angle, max_height=max_height, device=device)
+    coarse = P.Projector(acq, geometry, grid, group.detector, device=device)
+    data = P.JointScan(coarse, group.values, group.weights)
+    update = P.joint_reconstruct([data], iterations=iterations, ramp_limit=4.)
+    return x0 + update["volume"]
+```
+
+In C++ use `projection::group_residuals` from `vc_tomography/projector.hpp`.
+Both interfaces expect finite, equal-variance residuals without masks.
+The windows must start at a common column on one scan and stretch, in
+increasing frame order. Detector rows can follow the helical trajectory.
+The output uses the measured frame nearest the mean beam direction in
+each consecutive group. A fractional row adjustment matches the mean
+height of the central rays where they pass closest to the rotation axis.
+Read back the selected windows with `group.detector.views`.
+
+The caller sets limits on angular span in radians (less than π) and
+central-ray height span in stored pixels. The angle check also includes
+recorded encoder travel across skipped frames. The code rejects a group
+outside the limits. Accumulation uses double precision on CPU and CUDA.
+Each output pixel has weight equal to its group's actual count, including
+the last partial group. This preserves the scale of the data term relative
+to regularization. The reported training RMS is for grouped residuals.
+Always evaluate the final volume using the original detector and geometry.
+
+### A calibrated single-pass estimate
+
+For a fixed geometry the joint normal equation is
+`(sum A_s.T W_s A_s + ridge I) delta = sum A_s.T W_s b_s`, with the scan
+multiplier included in `W_s`. Here `b_s` is the residual after projecting a
+fixed background. Complete parallel-beam coverage with shift-invariant
+sampling would allow frequency-wise inversion. Finite tiles, varying
+sensitivity, helical motion and detector masks couple frequencies in a real
+scan. The direct estimator approximates that inverse by one radial filter
+per scan and one scalar per detector window. It requires no iterative solve
+when applying a fitted model.
+
+```python
+def calibrate_direct(training_scans, patch_origins, ridge, ramp_limit):
+    ref = P.joint_reconstruct(training_scans, iterations=4,
+                              ridge=ridge, ramp_limit=ramp_limit)["volume"]
+    return P.fit_backprojection(training_scans, ref, patch_origins,
+                                side=512, updates=3, regularization=3.e-4)
+
+def reconstruct_direct(scans, model, background):
+    correction = P.joint_backproject(scans, **model)
+    return background + correction
+```
+
+Both sets of scans use Fourier plans and measured residuals. Supply only
+the **correction** as the reference. Choose representative square patches
+by their integer `(z, y, x)` origins and an even side length of at least eight.
+Fitting removes each patch's weighted mean, applies a Hann window and solves
+a regularized least-squares problem across scans in each radial frequency
+band. The optional updates compare projections of the reference and the
+trial estimate to compensate for uneven sensitivity. They use the training
+data and masks. The fit regularization is relative to each channel's spectral
+power and is separate from the reconstruction ridge.
+
+In C++ call `projection::fit_backprojection` and pass the resulting
+`BackprojectionModel` fields to `projection::joint_backproject(scans,
+model.gains, model.view_weights)`. Python returns a dictionary with those two
+fields. Each filter samples DC through 0.5 cycles per **binned** transverse
+voxel at equal intervals. For a single plan, `filtered_backproject` applies
+the filter during the adjoint. Without filters or view multipliers,
+`joint_backproject(scans)` returns the weighted right-hand side alone.
+To reuse a host buffer across slabs, supply a writable, C-contiguous
+float32 array of the grid shape as `out=` in Python or use
+`projection::joint_backproject_into` in C++. Put the unbinned scan first
+to let subsequent binned scans add directly into the fine volume.
+
+Reuse a fit only with corresponding detector windows in the same order,
+comparable angular and axial coverage, and unchanged attenuation units,
+pitch, preprocessing and weighting. Recompute the ray geometry and residuals
+at each height. Check edge planes, distant heights and withheld exposures
+before using one fit for a long helix. Report calibration separately from
+application time. For weakly constrained fine structure, compare with the
+iterative reconstruction and independent high-resolution exposures.
+
+### Balance the two scans by prediction error
+
+With the geometry, detector filters, masks and view weights fixed, a
+direct backprojection is linear in its gridded line gains. Choose a small
+set of additive changes to these gains, such as three overlapping bands
+on the sparse scan and one multiplier on the dense scan. For calibration,
+reconstruct the fixed term and each component and project them onto
+separate development views in both scans. Include the background only
+in the fixed term. For an affine operation such as `CoarseBackground`,
+subtract the zero-gain result from each component. Keep the final test
+exposures out of this calculation.
+
+For each scan form columns `[r, p1, ..., pk]`, where `r` is the fixed
+prediction minus the observations, and `pj` is a component prediction.
+Apply any linear detector response or within-row difference consistently
+to the predictions and observations. Accumulate their weighted inner
+products in a small Gram matrix, normalized by a positive reference
+squared error from that scan. For example, use paired valid samples
+and a reference reconstruction evaluated on the same development views.
+
+```python
+def prediction_gram(blocks):
+    gram, energy = 0., 0.
+    for residual, components, weights, reference_residual in blocks:
+        w = np.asarray(weights, dtype=np.float64).ravel()
+        if not np.isfinite(w).all() or (w < 0).any():
+            raise ValueError("expected finite, nonnegative weights")
+        use = w > 0
+        cols = np.stack([x.ravel()[use] for x in (residual, *components)])
+        a = cols.astype(np.float64) * np.sqrt(w[use])
+        gram += a @ a.T
+        ref = reference_residual.ravel()[use].astype(np.float64)
+        energy += (w[use] * ref) @ ref
+    if not np.isfinite(energy) or energy <= 0:
+        raise ValueError("expected positive reference error")
+    return gram / energy
+
+fit = P.fit_projection_gains(prediction_gram(sparse_blocks),
+                             prediction_gram(dense_blocks))
+# With gains for each scan arranged as (components, line frequencies)
+gains = [fixed + np.asarray(fit["gains"]) @ bands
+         for fixed, bands in zip(fixed_gains, component_gains, strict=True)]
+result = P.joint_backproject(scans, **dict(model, gains=gains))
+```
+
+In C++ pass the two square matrices in row-major order to
+`projection::fit_projection_gains`. With `v = [1, gains...]`, each
+normalized squared error equals `v.T @ gram @ v`. A fixed
+`sparse_weight` between zero and one selects a weighted mean of these
+errors. By default the solver minimizes the larger error. Both objectives
+include `regularization * sum((gains - 1)**2)`, with positive
+regularization. The solver checks the endpoints and bisects the weight
+until the two errors match at the weighted minimum. This solves the
+small convex problem on the CPU. The expensive backprojections and
+forward projections can use either device and are independent of the
+weight. Changing a weight reuses both Gram matrices. Report the time
+to build those matrices separately. The optimum applies only to the
+chosen components and calibration data.
+
+To retune an existing filter while keeping its finest band fixed, use the
+current lower bands as the components. Let `e` be the complete current
+prediction minus the observations. For each adjustable band, compute
+`pj` with that band's original amplitude and without the fixed background.
+The new error is `e + sum((gj - 1) * pj)`. Use `e - sum(pj)` as the first
+column of the Gram matrix. This keeps the finest band and the background
+in the fixed term, and centers the penalty on the original response. Fold
+the fitted multipliers back into the line filter before applying it to
+other planes. The number of backprojections per plane stays the same.
+Rebuild the components if the starting volume, geometry or data weights
+change, and check a combined reconstruction against the quadratic prediction.
+
+To prioritize sparse detail while limiting dense error, use
+`fit_projection_gains(h, l, dense_limit=1., regularization=.002)`
+with the same normalized Gram matrices. This minimizes the sparse
+squared error plus the penalty, subject to the dense squared error
+plus the **same penalty** staying at or below the bound. With the
+normalization above, a bound of one uses the dense reference error
+as the budget. The returned `squared_errors` omit the penalty.
+The solver finds the largest feasible sparse weight by bisection.
+Regularized dense error increases monotonically along this curve
+and regularized sparse error decreases. A bound below the minimum
+regularized dense error raises an exception. Omit `sparse_weight`
+when specifying a bound. This is a constraint on the development
+views alone. Check both errors separately on excluded views.
+
+### Split the filter across detector rows and Fourier lines
+
+For complete, uniformly sampled parallel rays, multiplication by a radial
+response in the image spectrum corresponds to the same one-dimensional
+response on each projection line. In that idealization a positive factor
+`C(f)` can be applied to a measured line and divided out of its gridded
+line filter. A rising `C` emphasizes detail before interpolation. Masks,
+finite windows, spatially varying weights and calibrated ray positions
+break the equivalence. Changing the split can change both signal and noise.
+Treat it as a new estimator and check it on excluded measurements.
+
+Use `detector_gains` to set the initial measured-row filters independently
+of `gains`. The following example splits the first scan's response using
+a smooth ramp with a finite inverse at zero frequency. Both pitches are
+in micrometres, including the applicable binning. The detector pitch is
+the sample spacing projected into object coordinates. The voxel pitch
+is the spacing on the transverse Fourier grid before padding. Use
+`projection::split_backprojection_filter` in C++ or
+`P.split_backprojection_filter` in Python. The returned tables are
+ready for either CPU or CUDA. In the example we convert both pitches
+to millimetres so the knee and transition use cycles/mm.
+
+```python
+def split_response(model, width, detector_pitch_um, voxel_pitch_um, knee_per_mm,
+                   fine_gain=1.):
+    lines = list(model["gains"])
+    rows = [[] for _ in lines]
+    fg = np.linspace(0., 500. / voxel_pitch_um, len(lines[0]))
+    transition = .5 - .5 * np.cos(np.pi * np.clip((fg - 40.) / 15., 0., 1.))
+    scale = 1. + (fine_gain - 1.) * transition
+    lines[0], rows[0] = P.split_backprojection_filter(
+        lines[0], width, detector_pitch=detector_pitch_um / 1000.,
+        voxel_pitch=voxel_pitch_um / 1000., knee=knee_per_mm, factors=scale)
+    return dict(model, gains=lines, detector_gains=rows)
+
+# scans[0] uses native transverse sampling and a Fourier plan.
+filters = split_response(model, scans[0].values.shape[-1], 2.396, 2.396, 6.)
+correction = P.joint_backproject(scans, **filters)
+```
+
+With the default `fine_gain=1.` the split preserves the ideal response.
+An optional `fine_gain=1.5` raises the first scan's response smoothly from
+1× at 40 cycles/mm to 1.5× above 55 cycles/mm. These example frequencies
+depend on the acquisition. Test the effect on excluded angles from both scans.
+
+Supply one entry per scan or omit the whole table. An empty entry disables
+that detector filter. For a row of width `W` use `W+1` finite real gains at
+nonnegative frequencies of a symmetric extension to `2*W`. Zero-weight
+samples are masked before filtering, then pixel, view and scan weights
+are applied to the cropped result. The C++ functions take
+`detector_gains` after the optional residual pass. This initial filter
+affects only the first backprojection. Any residual update uses the
+original measurements and its own optional detector filter.
+
+To calibrate a single fine-band multiplier, freeze all geometry, masks,
+view weights, detector filters and other line gains. Let `t` range
+smoothly from zero below the band to one inside it. Use factors
+`1 - t` and `1` to reconstruct the endpoints. Project each endpoint
+onto a separate set of development rays. Apply the same linear
+response and frequency mask to both predictions and the measurements.
+Call the results `p0`, `p1` and `y`. With `d = p1 - p0`, the real
+least-squares multiplier in [0, 1] is
+
+```text
+clip(real(d* W (y - p0)) / real(d* W d), 0, 1)
+```
+
+Here `*` denotes conjugate transpose. A zero denominator means the
+measurements contain no information about this multiplier. Apply a
+fitted multiplier `a` as `factors=1 + (a - 1) * t`. It changes the
+line filter with no further projection pass at application time.
+This formula assumes a linear measurement model. Exponential
+transmission and geometry updates invalidate the affine interpolation.
+Verify the final reconstruction on different exposures, including both
+the target band and the full detector signal.
+
+### Limit the coarse contribution to its measured bandwidth
+
+Upsampling a coarse volume or expanding a binned adjoint can introduce
+high-frequency replicas. For a direct estimate around a registered coarse
+volume, pass `CoarseBackground` to filter that component in the reconstruction
+plane. Given the resampled prior `p`, fine update `h`, coarse update `l` and
+filter `R`, the result is `h + R(p + l)`. The high-resolution measurements
+can still supply frequencies outside the coarse grid's passband.
+
+```python
+def reconstruct_with_band_limit(scans, model, coarse_grid, registered_prior):
+    # Scans contain residual line integrals relative to the registered prior.
+    background = P.CoarseBackground(scan=1, grid=coarse_grid, values=registered_prior)
+    return P.joint_backproject(scans, **model, background=background)
+```
+
+`scan` indexes the coarse measurement block in `scans`, starting at zero.
+Describe the prior with a contiguous grid in that block's coordinates and
+length units. Signed spacing accounts for axis reversal. Apply any other
+registration beforehand. The prior and output buffers must be disjoint.
+In C++ pass a pointer to `projection::CoarseBackground` after the view weights.
+
+When the dense reconstruction is already available, its update can be
+omitted entirely. Pass `scan=None` in Python or `std::nullopt` in C++.
+Use the coordinate system of the first remaining scan for the prior.
+The result is `h + R(p)` for one sparse residual block. All supplied
+adjoints are outside the taper. Form the sparse residuals relative to the
+registered prior as before. This still requires projecting the prior
+at the calibrated sparse poses. It avoids forming and backprojecting
+the dense residual. With filters fitted for this restricted estimator,
+the call becomes
+
+```python
+fixed = P.CoarseBackground(None, registered_grid, registered_prior)
+volume = P.joint_backproject([sparse_residual], background=fixed, **sparse_model)
+```
+
+To evaluate this restriction from a linear calibration, remove the
+dense update column and its corresponding Gram row from **both** scans'
+calibration products. Keep the dense validation observations. The
+omission is exact for zero dense residuals. For real data it changes
+the estimator. Compare predictions on both scans before reusing it.
+
+The solver linearly samples the prior onto the fine grid. A separable cosine
+taper covers the last `transition` fraction of the coarse Nyquist interval
+on each transverse axis, defaulting to 0.08. The FFT uses symmetric padding.
+`padded=(height, width)` can override the automatic FFT dimensions. Processing
+uses one fine plane at a time on the plan's device. This defines a sampling
+limit. Detector resolving power must be measured separately.
+
+To reduce the cost of expanding the coarse branch, set
+`CoarseBackground.spatial_radius` to a positive number of fine pixels.
+For example, `background._replace(spatial_radius=96)` selects a finite
+filter in Python. The default of zero keeps the full 2D FFT. The finite
+filter uses the same one-dimensional passbands. It truncates each impulse
+to lags from `-radius` through `radius`, applies a raised cosine over
+the outer third and normalizes its sum to one. When overriding `padded`,
+allow at least `radius` pixels of padding on each edge.
+
+This works because the transverse filter and both interpolation operators
+are separable. The solver combines their coefficients before reading voxels.
+It mixes heights on the registered grid, processes the two coarse inputs
+along X and sums the Y results directly into the output. CPU and CUDA
+use the same coefficient tables. The finite response changes the frequency
+roll-off and allows some leakage. Compare against the default with the
+actual pitch ratio, taper, edges and excluded measurements. A narrower
+transition or coarser source grid generally needs a longer filter.
+
+The default result includes the background. For checking predictions against
+separately projected background rays, set `correction_only=True` to return
+`h + R(p + l) - p`. This keeps the interpolation correction in the residual.
+Apply the same convention when comparing held-out detector errors.
+
+### Correct the remaining sparse detector error
+
+Use `ResidualPass` for an extra forward and filtered transpose on the
+high-resolution acquisition. Given the current estimate of the correction
+`x`, its training measurements `b` and its projector `A`, add the filtered
+transpose of `W (b - A x)`. This reuses the calibrated scan, window and
+pixel weights. Pass the complete filter response for this update. For example,
+the following helper keeps the fitted gain above a chosen frequency and
+smoothly tapers the low frequencies to zero.
+
+```python
+def detail_pass(scans, model, background, pitch_um, low, high):
+    # Scan 0 has xy_bin=1 and square transverse voxels. Frequencies are cycles/mm.
+    gain = np.asarray(model["gains"][0])
+    f = np.linspace(0., 500. / pitch_um, len(gain))
+    if not 0 <= low < high <= f[-1]:
+        raise ValueError("expected ordered frequencies within the passband")
+    w = .5 - .5 * np.cos(np.pi * np.clip((f - low) / (high - low), 0., 1.))
+    update = P.ResidualPass(0, (gain * w).tolist())
+    return P.joint_backproject(scans, **model, background=background, residual=update)
+```
+
+Alternatively, select the band on the measured detector rows before
+weighting and gridding. This order matters for nonuniform or truncated
+detector windows. The optional third field `detector_gain` takes one real
+coefficient per nonnegative frequency on a symmetric extension of each
+row from `W` to `2*W` samples. Use the detector pitch, including column
+binning, for this filter. The original `gain` still applies on the gridded
+lines in units of the transverse voxel spacing.
+
+```python
+def detector_detail_pass(scans, model, background, detector_pitch_um, low, high):
+    width = scans[0].values.shape[-1]
+    f = np.fft.rfftfreq(2 * width, d=detector_pitch_um / 1000.)
+    if not 0 <= low < high <= f[-1]:
+        raise ValueError("expected ordered detector frequencies within the passband")
+    w = .5 - .5 * np.cos(np.pi * np.clip((f - low) / (high - low), 0., 1.))
+    update = P.ResidualPass(0, model["gains"][0], detector_gain=w.tolist())
+    return P.joint_backproject(scans, **model, background=background, residual=update)
+```
+
+The solver masks zero-weight samples before filtering and applies the
+weights after filtering. Each row is independent. Edges of windows and
+gaps in coverage can affect the result within the filter's support.
+
+Set `iterations=2` on `ResidualPass` to apply two corrections after the
+initial joint estimate. The default is one. Each iteration projects the
+updated volume, forms a new residual from the original measurements and
+applies the same filters. The solver reuses the plans and volume storage.
+Large gains or repeated updates can amplify noise or diverge. Compare the
+iteration counts on development views before evaluating reserved angles.
+
+The chosen scan must use a Fourier plan and differ from the background
+scan. In C++, pass a pointer to `projection::ResidualPass` as the last
+argument of `joint_backproject` or `joint_backproject_into`. Either path
+reuses the detector storage and accumulates the filtered update directly
+into the existing volume. With a background, the forward step uses only
+the correction. The default output restores the resampled prior once,
+after the last update. Set `correction_only` to retain the correction alone.
+Select the transition and gain on development angles. Check independent
+detector errors for each acquisition, since improving one can worsen the other.
+
+## Reconstruct, refine and predict unseen exposures
+
+Split **whole exposures** before computing any geometry or intensity correction from projection pixels.
+Use a separate calibration acquisition, or exclude test frames and the support of any registration
+patches that touch them. With several tiles, consider withholding the corresponding angles in every tile.
+Keep a validation set for selecting bounds, iteration counts, preprocessing and voxel size. Only after
+those choices are frozen should the final test images be read.
+
+Check the open beam and corresponding rays on overlapping tiles for intensity changes during
+storage-ring refills. A delayed beam-current monitor can affect many columns at once. A measured
+delay can be applied to the complete current trace with
+[`calibration.align_monitor_current`](calibration.md#intensity-calibration) before sparse sampling.
+This timing correction is separate from the rolling shutter delay between detector rows.
+
+In this example the caller supplies disjoint view tables, measured training line integrals and the volume
+grid. `load_test` reads the hidden observations in the same order and applies the same fixed intensity
+corrections as for the training data.
+
+```python
+def evaluate(data, grid, train_views, test_views, train_values, load_test):
+    acquisition, initial, gates = data
+    windows = train_values.shape[1:]
+    train = P.Detector(train_views, windows, samples=(1, 1, 3), exposure=gates)
+    test = P.Detector(test_views, windows, samples=(1, 1, 3), exposure=gates)
+    fit = P.refine(
+        acquisition, initial, grid, train,
+        np.ascontiguousarray(train_values, dtype=np.float32),
+        bounds={"scan0.axis": 0.5, "row_time": 0.00005, "pitch": 0.00002},
+        held_out=test, cycles=3, iterations=12, matching_steps=2,
+        samples=32768, prior=0.02, device="auto",
+    )
+    observed = np.ascontiguousarray(load_test(test_views), dtype=np.float32)
+    before, after = [
+        P.score(test, fit[key], observed, margin=4)
+        for key in ("initial_prediction", "prediction")
+    ]
+    common = before["accepted"] & after["accepted"]
+    for score in (before, after):
+        print(score["rms"], score["relative_rms"], score["bias"])
+        print("accepted", score["accepted"].sum(), "of", len(test_views))
+        if common.any():
+            shifts = score["shifts"][common]
+            distances = np.linalg.norm(shifts, axis=1)
+            print("paired windows", len(shifts), "mean row and column", shifts.mean(axis=0))
+            print("median and p95 distance", np.percentile(distances, [50, 95]))
+    return fit, before, after
+```
+
+The example bounds are illustrative. Choose them using motor, timing and detector uncertainties.
+The train and test windows can have different sampling and dimensions. `refine` refuses any common
+`(scan, stretch, frame)` even at different rows or columns. It never takes the held-out measurements.
+It cannot check the provenance of a user-supplied initial model, flat field, preprocessing or choice of
+field of view. Independently calibrated intensity data are useful here. Include the full attenuating
+support of the rays in the grid. A truncated volume or unmodelled propagation contrast can bias the fit.
+
+Each cycle starts from the same estimate with weighted conjugate gradients for least squares (CGLS).
+The default is zero. For a faster start, pass a finite float32 `initial_volume` on the reconstruction
+grid, computed exclusively from training data. Every cycle reprojects this estimate under its
+current geometry and solves for an additive correction. The result includes both terms.
+The caller is responsible for keeping the starting estimate independent of held-out frames. An optional
+nonnegative array of inverse variances has the training shape. A zero weight excludes a sample, including
+a missing value. The optional `ridge` multiplies the squared Euclidean norm of the correction. The solver
+permits signed densities. Early stopping matters in sparse data. With `cycles=0, bounds={}` this gives
+a fixed-geometry reconstruction.
+
+For a full-resolution FBP stack, geometry fitting alone can be much cheaper than
+iterating over the entire volume. Set `initial_volume=stack, cycles=1, iterations=0`
+and use the training windows directly for matching. Leave `matching`, `ridge` and
+`ramp_limit` at their defaults. The solver traces only the sampled training rays
+and any requested held-out rays. It keeps the volume fixed and skips the CGLS buffers.
+The input is unchanged. The returned `volume` is empty in C++ and `None` in Python.
+Use `steps` for the sampled matching cost. There is no full `training_rms` in this mode.
+To alternate, rebuild the stack from training data with the returned geometry and
+repeat. Bounds are relative to the start of each call and must account for updates
+already made if the experiment has a fixed total correction budget.
+
+For large transverse grids, `ramp_limit` above 1 enables a positive Fourier preconditioner on
+each XY plane of the CGLS gradient. The gain rises from 1 at DC as
+`sqrt(1 + (2 L f)^2)`, capped at `ramp_limit`, where L is the longer padded side and f is the
+radial spatial frequency in reciprocal length units. This changes the sequence of iterates.
+It preserves the objective and its unique solution when the normal matrix is positive definite.
+Use validation views to select both the cap and stopping point. Aggressive high-frequency gain
+can amplify sparse-view artifacts. The default of 1 skips the FFT.
+
+Geometry updates use a fixed, deterministic stratified sample of the positive-weight training pixels.
+To update geometry at native resolution while solving the volume on binned training data, pass
+`matching=P.Measurements(detector, values, weights)` to `P.refine`. These additional training windows
+can have their own shape, exposure quadrature and optional weights. For example, use native rows
+from the centre of the slab, keeping extra rows for reconstruction to reduce boundary effects.
+Only the matching step uses these values. The held-out frames must be disjoint from both sets.
+The native call is `p::refine(acq, geometry, grid, {train, values, weights}, options, held, device, matching)`
+where `matching` points to a `p::Measurements` or is null.
+
+### Constrain overlapping tiles
+
+If a feature is visible in two training exposures at nearly the same or opposite angle, its
+two rays should agree at the feature depth. This constrains relative tile alignment even when a
+coarse reconstruction loses some of the feature's contrast. Supply the measured, subpixel
+sightings in two N by 5 tables. The last argument gives an estimate of the feature's sample
+position in the transverse plane, either one shared `(x, y)` or an N by 2 array.
+
+```python
+pairs = P.RayPairs(first_views, second_views, (centre_x, centre_y))
+offsets = P.pair_offsets(acquisition, initial, pairs)
+fit = P.refine(acquisition, initial, grid, train, train_values, held_out=test,
+               bounds={"scan1.height": 1., "scan1.d0": 1., "scan1.d1": 1.},
+               pairs=pairs, pair_scale=.003, pair_huber=.25)
+```
+
+The comparison plane is vertical, through the given point and normal to the bisector of the
+two horizontal ray directions after aligning their signs. `pair_offsets` returns signed differences
+of the second ray from the first in height and transverse position in pixels. Vary the depth
+estimate to check sensitivity to parallax. For very different angles, an incorrect depth can
+dominate the residual. A common shift of both views can cancel, so small differences alone cannot
+establish absolute accuracy.
+
+For a helix, a half-turn is only an angular search hint. The stage translates during the
+rotation. Use the actual encoder height, angle and detector row of each sighting. In the
+ideal parallel, untilted case, sample height is `row - H`, where `H` is the signed stage
+coordinate in detector pixels. A stage change of −20 rows takes a feature from row 23
+to row 3. In the calibrated model use both 3D rays to find the overlapping patch at the
+estimated depth. Compare only common support. If reversing columns for registration,
+convert the measured shift back to the original detector orientation. Beam pitch,
+divergence and row timing can make the two lines disagree away from the comparison
+plane. The forward projector evaluates both measurements independently.
+
+One way to obtain the sightings from two overlapping tiles is to register equal-sized patches
+at the same angle in both directions. The following example assumes unit detector steps,
+aligned patch axes and equal image orientation. The tables give the upper left pixel centres
+of the patches. Keep both images of each pair in the training split.
+
+```python
+def register_overlaps(view_a, view_b, a, b, xy):
+    shape = a.shape[1:]
+    ab = P.score(P.Detector(view_a, shape), a, b, margin=8, min_correlation=.7)
+    ba = P.score(P.Detector(view_b, shape), b, a, margin=8, min_correlation=.7)
+    keep = ab["accepted"] & ba["accepted"]
+    keep &= np.linalg.norm(ab["shifts"] + ba["shifts"], axis=1) <= .25
+    if not keep.any():
+        raise ValueError("No reliable overlapping features")
+    centre = (np.asarray(shape) - 1) / 2
+    first = np.asarray(view_a, dtype=float)[keep]
+    second = np.asarray(view_b, dtype=float)[keep]
+    first[:, 3:] += centre
+    second[:, 3:] += centre + .5 * (ab["shifts"] - ba["shifts"])[keep]
+    return P.RayPairs(first, second, np.broadcast_to(xy, (len(keep), 2))[keep])
+```
+
+Use textured patches with enough surrounding area for the expected shift. The agreement of
+reciprocal registrations measures repeatability. The illustrative rejection threshold of
+0.25 pixels on this sum does not measure the positioning error of the fitted rays.
+
+In C++, populate `MatchOptions::pairs` with `RayPair` records. Both endpoints are subject to the
+held-out exposure check. Leave pairs empty and `pair_scale` at zero to disable this term.
+Otherwise, `pair_scale` sets the equivalent line integral error for one pixel. The objective adds
+its square times the **mean** Huber loss of the two-dimensional offset lengths to the weighted
+mean loss on the image samples. The example scale is illustrative. Choose it on validation views.
+The pair threshold `pair_huber` is in pixels. Step diagnostics include the unscaled RMS separation
+in `pair_before` and `pair_after`. The overall robust RMS includes the scaled pair term.
+
+### Matching loss and diagnostics
+
+For projections with uncertain per-row levels, `column_lag=L` with a positive integer L matches
+differences of samples L columns apart in the same window and row. Both endpoints need positive
+weight. Their variances add. A constant additive row offset cancels in this matching step.
+Reconstruction and prediction scoring still use the individual measurements.
+For each subray the projector differentiates the integrated value with respect to its intercept and
+direction. Central differences of the geometry alone map these derivatives to the requested controls.
+The fit uses damped Gauss–Newton steps with backtracking, optional Huber threshold `huber` in line
+integrals and an independent quadratic prior on each displacement divided by its bound. The cost at one
+bound is `prior**2` times the initial matching cost. An active-set solve accounts for the effect
+of a saturated parameter on the remaining free controls. The bounds limit **total** movement from the input.
+After the last accepted change, reconstruction runs again with the same iteration budget as the baseline.
+
+Inspect `training_rms`, `steps`, `changes` and the predictions. Each step records the robust matching
+residual at fixed volume and the numerical rank of the column-normalized Jacobian before damping.
+Full rank at a fixed volume cannot establish identifiability when the volume also changes. A parameter
+at its limit, weak angular coverage, or a loss of agreement on unseen data warrants investigation.
+`fit["geometry"]` can be saved with `json.dumps` and reused with the same acquisition. The native
+equivalents are `p::geometry_json` and `p::parse_geometry`. This parameter object includes projector-specific
+motion and divergence. Keep the original joint calibration for acquisition metadata and slice FBP.
+
+Motion parameters whose time intervals affect disjoint residuals share a pair of finite
+difference evaluations. The support check includes the full range of row times and shutter
+offsets, and both endpoints of each matched pair. Each residual in such a group sees at
+most one perturbed parameter. The normal equations still include all requested parameters.
+
+## Run a held-out experiment from files
+
+From the project directory with the Python package on the import path, run
+
+```bash
+python evaluation/projector_holdout.py experiment.json results --device auto --save-volume
+```
+
+Paths in the JSON are relative to its directory. Use a new output directory. Store each view
+table as an N by 5 NumPy array in sighting order, and each data or optional training weights
+array as C-contiguous float32 `.npy` with shape `(N, rows, columns)`. A possible configuration
+for a small slab is
+
+```json
+{
+  "calibration": "geometry.json",
+  "grid": {
+    "shape": [48, 512, 512],
+    "origin": [-255.5, -255.5, -23.5],
+    "length_unit": 0.0002396
+  },
+  "train": {
+    "views": "train_views.npy",
+    "data": "train.npy",
+    "shape": [32, 512],
+    "samples": [1, 1, 3]
+  },
+  "held_out": {
+    "views": "test_views.npy",
+    "data": "test.npy",
+    "shape": [32, 512],
+    "samples": [1, 1, 3]
+  },
+  "fit": {"bounds": {"scan0.axis": 0.5}, "cycles": 2, "iterations": 12},
+  "score": {"margin": 4, "min_correlation": 0.5, "pooled": true}
+}
+```
+
+Set the grid for the sample and the actual stage height. For separated slabs include
+`slab_origins` in `grid` and supply all the corresponding views in each detector table.
+Optional `masters` relocates the raw
+masters, `geometry` points to an initial projector parameter file, and `train.weights` names a
+weights array. Optional `train.initial_volume` names a training-only NumPy array with the grid shape.
+An optional `matching` entry supplies matching windows, data and optional weights. Each detector accepts
+its own `step`. For matched training features, add `"pairs": {"a": "a.npy", "b": "b.npy", "xy": [0, 0]}`
+at the top level and a positive `pair_scale` in `fit`. The `xy` entry can also name an N by 2
+NumPy file. The evaluator writes `before.npy`, `after.npy`,
+`projector_geometry.json`, `fit.json` and optionally `volume.npy` before opening the test measurements.
+It then saves per-window diagnostics with their view tables in `before_windows.npz` and
+`after_windows.npz`. In `score.json`, intensity errors cover all windows. Per-window displacement
+statistics cover the paired subset that passed registration in both runs. The optional
+`pooled_shift` estimate uses all windows in a group, including those without individual matches.
+
+Each scan's `quarters` reports separate breakdowns by encoder
+angle (modulo 360°), detector row and column. Positions use window centres. For registered
+patches the evaluator averages signed shifts for each exposure, then weights those exposures
+equally. `bias_distance` is the length of that mean vector in stored pixels. `shift_std`
+reports dispersion across exposures. Inspect paired exposure counts, including empty groups.
+On a helix, repeated angles can cover different heights. Each scan's `turns` also reports
+the angle quarters separately for each stretch and each 360° interval of the cumulative
+encoder angle. The signed turn index is `floor(angle_deg / 360)`. The frame range and the
+stage height range in rows identify the portion of the trajectory. The quarter's `rms`
+includes every predicted window, including windows with no reliable registration.
+For custom height or time intervals, `held_out_coordinates.npz` records the encoder angles,
+stage heights in rows, fractional detector positions and pixel pitch in µm in the same view order.
+
+To compare both line integrals and detector intensities, set `held_out.transmission` to the path
+of an additional float32 array of open-beam-normalized measurements at exactly the same pixels.
+The evaluator saves `before_transmission.npy` and `after_transmission.npy` alongside the line
+integrals before opening either set of observations. Each score then includes a `transmission`
+entry with unregistered intensity errors. Setting `score.pooled` also computes pooled shifts
+for the transmission and optional propagated predictions. This requires no additional ray tracing. In the native
+and Python refinement APIs, set `predict_transmission=true` or `predict_transmission=True`,
+respectively. The reconstruction and matching objectives still use line integrals.
+
+For an additional comparison with phase contrast, include a `response` object in `held_out`
+alongside `transmission`. It takes the keyword arguments of `P.detector_response` except
+`device`. Use native detector steps. The `before_propagated.npy` and `after_propagated.npy`
+predictions are compared to the same normalized intensity observations. The evaluator scores
+the whole window, including its edges.
+
+For a blind test, use `--predict-only` before making the held-out measurements available.
+The evaluator saves the experiment configuration, the ordered held-out view table and
+`forecasts.sha256.json`. Keep a separate copy of the manifest if you need an independent record.
+Run the same command with `--score-only` after supplying the measurements. Before reading
+any observations it checks the configuration and view order and verifies the SHA-256 digests
+of all forecasts, the saved geometry, fit and coordinates. Scoring needs no training data, masters
+or volume. Neither stage checks which exposures were used upstream for calibration.
+
+## Coordinates and controls
+
+For encoder angle θ, the across-beam direction is `(cos θ, sin θ, 0)` and the direction towards the
+source is `(-sin θ, cos θ, -pitch)` before divergence and tile rotation. The intercept uses the joint
+calibration's roll, detector map, stage lift, axis trajectory, stretch height and scan placement. The
+beam direction changes by minus `divergence` times the full transverse offset from the principal ray.
+All rays at one instant meet at the same source when divergence is nonzero. The sample transform is
+inverted with the full axis-angle rotation around `(0, 0, about_height)`. The camera model uses the
+joint calibration's small-angle convention for roll and pitch. Per-scan opposite-view lift coefficients
+are nuisance terms of pair registration and do not enter physical rays.
+
+The row clock uses the stored row before distortion correction. It can run from the middle outwards.
+Fractional exposure times follow the recorded unwrapped angles and heights, accounting for gaps between
+stored frames. Times just beyond the recorded series use the end velocity. Use the following names in
+`bounds`. Only named terms move.
+
+| Parameter | Units and interpretation |
+| --- | --- |
+| `roll`, `pitch` | Slopes in pixels per pixel, approximately radians for small angles |
+| `divergence` | Signed inverse source distance per pixel, zero for parallel rays. Defaults to the calibrated fan in radians per column or `per_depth` when no fan is given |
+| `row_time` | Signed frame periods per detector row |
+| `map.eu.i2j0`, `map.ev.i1j1`, … | Existing polynomial coefficients in pixels. Powers refer to normalized column and row. The horizontal linear scale `map.eu.i1j0` stays fixed |
+| `stage.height_once_cos`, `stage.height_once_sin` | Lift in rows once per turn |
+| `stage.axis_twice_cos`, `stage.axis_twice_sin` | Axis displacement in columns twice per turn |
+| `scan0.axis`, `scan0.axis_slope`, `scan0.axial_scale` | Axis column at mid-height, columns per stage row and fractional axial scale correction |
+| `scan1.d0`, `scan1.d1`, `scan1.height` | Tile placement in pixels relative to the fixed anchor |
+| `scan1.tilt_x`, `scan1.tilt_y`, `scan1.spin` | Relative rotation vector components in radians |
+| `scan1.column_scale` | Fractional correction to sample distance per detector column relative to the anchor |
+| `scan1.magnification` | Isotropic image magnification ratio about the detector centre. Defaults to 1. A larger ratio reduces both sample-space pixel steps |
+| `scan0.NAME.height` | Non-reference stretch height in rows, using the layout's stretch name |
+| `motion.0.column`, `motion.0.row`, `motion.0.angle` | Residual axis, lift and encoder angle at knot 0, in pixels, pixels and radians |
+| `motion.0.roll`, `motion.0.log_magnification` | Residual detector rotation in radians and natural log of a relative image magnification at knot 0 |
+| `motion.0.radial`, `motion.0.decenter_x`, `motion.0.decenter_y` | Changes to radial and decentering distortion coefficients at knot 0, in pixels |
+
+To fit a residual trajectory, supply `geometry["motion"]` as a list of dictionaries ordered by
+`(scan, stretch, frame)`. Each must contain those three integer keys. The motion components
+are optional and default to zero. Motion interpolates linearly in fractional frame within each stretch and
+holds the nearest value outside its knot range. Use well-spaced knots and anchor at least one by
+leaving it out of `bounds`. Avoid freeing both a constant trajectory offset and its equivalent scan
+offset. Choose independent controls appropriate to the coverage. The anchor's placement, rotation
+and both scale terms remain fixed. The isotropic ratio multiplies image size on top of the
+calibrated horizontal scale. It can be hard to separate from axial scale and tile height on a
+single thin slab. Free only the combinations supported by the calibration and the data.
+
+When independent measurements indicate a changing slope across the detector, the two extra motion
+controls can describe small changes of the detector basis about the principal ray. Positive roll
+rotates increasing columns toward increasing rows. Effective magnification is the scan ratio times
+`exp(log_magnification)`. These changes preserve the source position and row clock. Bound the
+corrections using the largest plausible displacement at the detector edge. For example, 0.0001 rad
+of roll moves a point 2,000 columns from the centre by about 0.2 row. The measurements may admit
+several physical explanations for a slope. Verify any improvement on separate exposures.
+
+If shifts vary nonlinearly across the detector, the three optional lens coefficients can
+describe a slowly changing correction to the shared detector map. Let `v = (x, y)` be the
+stored column and row relative to the map centre, both divided by its **column** scale.
+With no map terms, use the detector centre and half the number of columns. The additional
+displacement in (column, row) pixels is
+
+```text
+r2 = dot(v, v)
+d = (decenter_x, decenter_y)
+delta = radial * r2 * v + r2 * d + 2 * dot(d, v) * v
+```
+
+The coefficients interpolate at each row's exposure time. The lens displacement is added
+before applying the detector basis and beam divergence. It vanishes along with its first
+derivative at the map centre. The geometry check bounds the combined displacement gradient
+to guard against folds. Choose small bounds in terms of the largest plausible change at
+the edge. At `(1, 0)`, for example, the change is `(radial + 3 * decenter_x, decenter_y)`.
+These terms can absorb other effects including sample motion. On a thin helical slab,
+row and exposure time are closely related. Include independent heights and check whether
+the result is stable across disjoint training subsets before interpreting a change as
+an optical effect.
+
+## Interpret the test
+
+* `score` computes unregistered RMS, relative RMS (relative to measured RMS), mean prediction
+  minus observation, and per-window RMS on **all** finite inputs. It applies no gain, bias or
+  alignment correction. Nonfinite arrays are rejected.
+* `margin=0` skips the separate local registration. With `margin >= 2`, each window needs at
+  least `3 * margin + 4` rows and columns. The band-passed correlation estimates the displacement
+  from prediction to observation, in stored `(row, column)` pixels. Margins are in detector samples.
+  Only converged interior matches meeting `min_correlation` enter the summary. Check coverage,
+  paired windows and rejected regions. Flat, aliased or truncated regions may give misleading shifts.
+* Group signed offsets by tile, detector position, angle and scan height. Report group sizes and
+  dispersion as well as median and tail magnitudes. Opposite biases can cancel in a global average.
+  A displacement of 0.1–0.25 pixel at 2.396 µm corresponds to 0.24–0.60 µm. Treat this as an
+  experimental target. Apparent shifts include model, reconstruction and registration errors.
+  Check known shifts and independent fiducials before interpreting them as physical accuracy.
+
+### Checking a physical positioning target
+
+Use an independently measured object, for example a set of fiducials with known 3D
+centres at several depths, to distinguish absolute positioning from agreement between
+views. Match the scan's optics, pixel pitch, shutter settings and stage motion. Retain
+the encoder trajectories, exposure timing, flat and dark frames and the original detector
+coordinates. Cover the tile overlaps and edges as well as the central field.
+
+If the object pose is unknown, determine a rigid pose using a subset of the markers and
+training frames. Freeze that pose and the geometry. Reserve separate markers and frames
+for evaluation. For a marker centre `c` and the ray `(p, d)` from its measured detector
+position, the transverse vector from the ray to the marker is
+`(c - p) - d * dot(d, c - p) / dot(d, d)`. Use a common physical coordinate system for
+this calculation. Report the marker metrology, pose and localization uncertainties
+alongside the observed offsets. For comparison in detector pixels, account for the
+local magnification and distortion. A constant pixel pitch alone only converts a
+distance measured in the corresponding pixel plane.
+
+### Common displacement across windows
+
+With `pooled=True`, the scorer also computes the gradient and negative Hessian of the
+correlation of image gradients at zero shift. Each window must have at least 9 rows and
+9 columns. Combine the five terms across windows that should have a common small displacement.
+For example, use the same tile and a narrow range of angles and heights.
+
+```python
+s = P.score(detector, prediction, observation, pooled=True, device="auto")
+terms = s["correlation_terms"]          # (windows, 5)
+dr, dc = P.pooled_shift(terms[mask])    # predicted to observed, stored pixels
+```
+
+In C++, add the five entries of `PredictionScore::correlation_terms` componentwise across
+the selected windows and call `pooled_shift` on the total. Their order is row and column
+gradient followed by the row-row, row-column and column-column entries of the negative Hessian.
+The gradient images use centred differences at ±2 samples. Each correlation compares
+the prediction at −half the displacement to the observation at +half the displacement,
+using a four-sample inset for the derivatives. The local quadratic estimate weights strong
+edges more heavily and can combine features that constrain different directions. A flat
+or indefinite peak returns NaNs (`null` in the JSON report). This approximation can be
+inaccurate for large displacements, weak texture or inconsistent motion within a group.
+The estimated displacement is diagnostic. It never changes the predicted values.
+
+## Numerical behaviour and scale
+
+The projector traverses the fastest-changing voxel index of each ray, using bilinear tent weights
+on the other two axes (Joseph projection) and zero outside the grid. The path element includes the
+physical voxel spacing. Geometry and ray sums use double precision. The transpose scatters the same
+weights using deterministic 64-bit fixed-point sums, scaled from the input and an upper bound on
+path length. Allow for floating-point and fixed-point rounding in adjoint checks. The derivative is
+piecewise smooth between voxel knots and changes of traversal axis.
+
+For a reconstruction with V voxels and N training measurements, allow roughly 20 V + 12 N bytes on
+the selected device, plus 4 N for weights when present, per-row geometry, matching storage and output
+buffers. The dense matching Jacobian uses 8 bytes per sampled pixel per free parameter on the host.
+The optional ramp preconditioner adds 4 V bytes and FFT plans and work buffers.
+Each additional quadrature point costs another ray. Use representative slabs with sufficient margin
+for tilt, beam divergence, tile offsets and motion. Only the volume and active windows need to fit.
+Check sensitivity to grid spacing, field of view, quadrature and regularization before attributing
+a prediction error to geometry.

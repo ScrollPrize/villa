@@ -1,0 +1,379 @@
+"""Predict stored detector samples from an attenuation volume in the joint calibration frame."""
+from __future__ import annotations
+
+from typing import NamedTuple
+
+import numpy as np
+
+from . import _core
+from .geometry import acquisition, _text
+
+Grid = _core.ProjectionGrid
+
+
+class AcquisitionData(NamedTuple):
+    acquisition: _core.GeometryAcquisition
+    geometry: dict
+    exposure: list[float]
+
+
+class Measurements(NamedTuple):
+    """Detector windows, measured values and optional pixel weights."""
+    detector: _core.ProjectionDetector
+    values: np.ndarray
+    weights: np.ndarray | None = None
+
+
+class JointScan(NamedTuple):
+    """Training line integrals and optional per-pixel and per-scan weights."""
+    plan: _core.VolumeProjector
+    values: np.ndarray
+    weights: np.ndarray | None = None
+    weight: float = 1.
+
+
+class CoarseBackground(NamedTuple):
+    """Registered starting volume for band-limited direct reconstruction.
+
+    scan indexes the coarse JointScan. Its fine output grid and this grid
+    share a coordinate system. The transition is a fraction of the background
+    Nyquist frequency on each transverse axis. The default returns the
+    physical estimate. Set correction_only for residual reprojection.
+    A positive spatial_radius (fine pixels) approximates the FFT filter
+    by a finite, separable response composed with the two resamplers.
+    Each padded edge must cover the radius when specified explicitly.
+    Set scan=None for a fixed background in the first scan's coordinates.
+    Only the prior is tapered in that mode.
+    """
+    scan: int | None
+    grid: Grid
+    values: np.ndarray
+    transition: float = .08
+    padded: tuple[int, int] = (0, 0)
+    correction_only: bool = False
+    spatial_radius: int = 0
+
+
+class ResidualPass(NamedTuple):
+    """Filtered updates from a Fourier scan's detector residual.
+
+    Supply the entire gain curve for this pass, including its scale.
+    Optional detector_gain filters the residual before weighting and
+    regridding. For W detector columns use W+1 real samples from DC to
+    detector Nyquist. The selected scan must differ from the background.
+    Each iteration projects the latest estimate with the same scan and gains.
+    """
+    scan: int
+    gain: list[float]
+    detector_gain: list[float] | tuple[float, ...] = ()
+    iterations: int = 1
+
+
+def from_calibration(calibration, masters=()):
+    """Restore a joint geometry dict or JSON text and its recorded encoder trajectories.
+
+    The optional relocated master paths are in calibration order. No projection
+    pixels are read. Exposure widths are fractions of one frame period.
+    """
+    return AcquisitionData(*_core.projection_calibration(_text(calibration), [str(p) for p in masters]))
+
+
+def Detector(views, shape, *, step=(1., 1.), samples=(1, 1, 1), exposure=()):
+    """Windows of shape (rows, cols) beginning at the given pixel centres.
+
+    Each view is (scan, stretch, local frame, row, col). Step is the bin
+    width and pitch in stored (row, col) pixels. Samples is the number of
+    midpoint quadrature points along (row, col, time) within each bin.
+    Exposure is the gate width per scan, in frame periods. The views
+    property returns an independent copy of the five-column table.
+    """
+    return _core.ProjectionDetector(np.ascontiguousarray(views, dtype=np.float64), shape, step, samples, exposure)
+
+
+def rays(acq, geometry, views):
+    """Return (point, direction) in calibrated XYZ for each stored pixel, shape (n, 2, 3)."""
+    return _core.projection_rays(acquisition(acq), _text(geometry), np.ascontiguousarray(views, dtype=np.float64))
+
+
+def group_residuals(acq, geometry, detector, residuals, group_size, *, max_angle, max_height, device="auto"):
+    """Group nearby training residuals for a coarse, approximate correction.
+
+    Subtract the projection of the starting volume at each original pose
+    before grouping. Use complete, equal-variance windows in frame order
+    from one scan and stretch, with a common column origin. The returned
+    Measurements use a real frame near each mean direction, a fractional
+    row matching the mean beam height at the axis and a weight equal to
+    the number of views. The last group may be shorter.
+
+    max_angle is the allowed angular span in radians and max_height is
+    the allowed range of center-ray heights in stored pixels. Groups
+    exceeding either bound raise an error. Use the original detector
+    for prediction and geometry fitting.
+    """
+    return Measurements(*_core.projection_group_residuals(
+        acquisition(acq), _text(geometry), detector, residuals, group_size, max_angle, max_height, device))
+
+
+class SliceRows(NamedTuple):
+    values: np.ndarray
+    weights: np.ndarray
+    angles: np.ndarray
+
+
+def slice_rows(acq, geometry, detector, measurements, heights, *, reference_xy=(0., 0.), device="auto"):
+    """Gather approximate parallel rows at calibrated sample heights for slice FBP.
+
+    For each z, return values and weights shaped (view, column), and angles
+    in radians for MosaicCanvas. Row times and positions follow the full 3D
+    calibration. The approximation treats rays as parallel away from the
+    plane through reference_xy. Out-of-band samples have zero weight.
+    """
+    return SliceRows(*_core.projection_slice_rows(acquisition(acq), _text(geometry), detector,
+                                                 measurements, heights, reference_xy, device))
+
+
+def fit_column_phase(bins, *, start, lower, upper):
+    """Fit a three-lobe detector phase from training-only near-opposite spectra.
+
+    Each row contains horizontal and vertical cycles/pixel, real and imaginary
+    parts of sum(A conj(B)), then sum(|A|²) and sum(|B|²). Reverse the second
+    view in columns and remove the predicted pose offset before accumulating.
+    Use coherent frequencies with positive horizontal component below the taper.
+    Each parameter vector contains the first lobe's dx, then two groups of
+    (weight, dx, sigma_x, sigma_y). Set strictly positive weight and spread bounds.
+    Check result["usable"] before passing result["column_phase"] to detector_response.
+    """
+    return _core.calibration_fit_column_phase(np.ascontiguousarray(bins, dtype=np.float64), start, lower, upper)
+
+
+def detector_response(shape, *, energy_kev, distance_m, pixel_size_m, delta_beta, sigma=0., mtf=None,
+                      column_phase=None, phase_cutoff=None, padding=16, device="auto"):
+    """Reusable first-order phase contrast and detector blur on native transmission windows.
+
+    Call .apply(transmission) on float32 windows of shape (..., rows, columns).
+    Supply an optional Gaussian sigma in pixels or a radial 'nu:M/nu:M/...' table.
+    column_phase='weight:dx:sigma_x:sigma_y/...' adds the phase of shifted Gaussian
+    lobes (pixels, positive dx towards increasing column) without changing the MTF.
+    Phase tapers from phase_cutoff (default 0.3 cycles/pixel) to zero at Nyquist.
+    The response assumes a single material and a common propagation distance.
+    Symmetric padding extends the window, so include real margins for edge measurements.
+    """
+    params = dict(delta_beta=delta_beta, sigma=sigma)
+    if mtf is not None:
+        params["mtf"] = mtf
+    if column_phase is not None:
+        params["column_phase"] = column_phase
+    if phase_cutoff is not None:
+        params["phase_cutoff"] = phase_cutoff
+    h, w = shape
+    return _core.projection_response(h, w, energy_kev, distance_m, pixel_size_m, params, padding, device)
+
+
+class RayPairs(NamedTuple):
+    """Two (N, 5) view tables of registered features and one or N approximate (x, y) positions."""
+    a: np.ndarray
+    b: np.ndarray
+    xy: np.ndarray | tuple[float, float]
+
+
+def _pair_data(pairs):
+    a, b, xy = pairs
+    if np.shape(xy) == (2,):
+        xy = np.broadcast_to(xy, (len(a), 2))
+    return tuple(np.ascontiguousarray(t, dtype=np.float64) for t in (a, b, xy))
+
+
+def pair_offsets(acq, geometry, pairs: RayPairs):
+    """Signed B minus A ray positions (height, across beam) at each specified depth in stored pixels."""
+    return _core.projection_pair_offsets(acquisition(acq), _text(geometry), _pair_data(pairs))
+
+
+def Projector(acq, geometry, grid, detector, *, device="auto", xy_bin=1, fourier_groups=(), fourier_taps=6,
+              fourier_bidirectional=False):
+    """Reusable CPU or CUDA plan with forward, adjoint and transmission methods.
+
+    Both operators take contiguous float32 arrays. Volume is (z, y, x) and
+    data is (view, row, col). Transmission averages exp(-line integral).
+    Adjoint is the transpose of forward, the average of the line integrals.
+    predict returns (forward, transmission) in one traversal.
+    With xy_bin=b, project means of b by b transverse blocks. The adjoint
+    distributes back to the fine grid. Both transverse sizes must divide by b.
+    Nonempty fourier_groups selects an approximate Fourier-slice forward and
+    adjoint for line integrals only. Give one zero-based direction group per
+    view. Group nearly parallel rays only. With fourier_bidirectional=True
+    nearly antiparallel rays may use the same line. Their detector samples,
+    row timing and helical heights stay independent. Six taps per axis use 1.5x
+    padding. Set fourier_taps=4 for a less accurate interpolation on a
+    1.375x padded grid. Use the ray projector for independent prediction.
+    """
+    return _core.VolumeProjector(acquisition(acq), _text(geometry), grid, detector, device, xy_bin, fourier_groups,
+                                 fourier_taps, fourier_bidirectional)
+
+
+def split_backprojection_filter(gain, width, *, detector_pitch, voxel_pitch, knee, factors=()):
+    """Return (line_gain, detector_gain) for one scan in joint_backproject.
+
+    Both pitches are in the same object-space units, including binning.
+    At frequency f the detector filter multiplies by hypot(1, f / knee)
+    and the line filter divides by that factor. Give knee in cycles per
+    pitch unit. Optional factors multiply the input gain at each line bin.
+    Masks and interpolation break exact cancellation in real data.
+    """
+    return _core.projection_split_filter(gain, width, detector_pitch, voxel_pitch, knee, factors)
+
+
+def joint_backproject(scans, *, gains=(), view_weights=(), detector_gains=(), background=None, residual=None, out=None):
+    """Sum weighted adjoints, optionally correcting one scan's remaining error.
+
+    The default returns sum(A.T @ W @ b). For a direct estimate, supply one
+    line filter per Fourier plan. Give equally spaced, finite gains from DC
+    to 0.5 cycles per transverse voxel after xy_bin. An empty filter skips
+    filtering for that scan. Optional view_weights gives one nonnegative
+    multiplier per view for each scan. Choose normalization and density compensation
+    for the actual acquisition, coverage and voxel units. No additional
+    scaling or iterative least-squares solve is applied. Optionally pass a
+    writable, C-contiguous float32 volume as out to reuse its storage.
+
+    Optional detector_gains gives one response per scan, applied before
+    weighting and gridding on the original detector rows. Use [] to skip a
+    scan or provide width + 1 real gains from DC to detector Nyquist on a
+    symmetric extension. Masked samples are zeroed before and after filtering.
+    Subsequent residuals still use the original unfiltered measurements.
+
+    With a CoarseBackground, supply residuals in each scan. Resample the
+    background linearly, add the specified scan's update, then taper to
+    zero at the background's transverse Nyquist frequencies before adding
+    the remaining contributions. With scan=None, add the filtered prior
+    to the sum of all contributions. The filter uses symmetric padding.
+
+    With residual=ResidualPass(i, gain), project the first estimate back to
+    scan i and add its filtered, weighted residual backprojection. Each
+    update reuses all three measurement weights. An optional detector_gain
+    acts along each symmetrically extended detector row. Masked residuals
+    are zeroed before and after this filter. With a background the forward
+    step projects only the correction and adds the prior once for physical output.
+    """
+    if background is not None:
+        background = CoarseBackground(*background)
+    if residual is not None:
+        residual = ResidualPass(*residual)
+    return _core.projection_joint_backproject(list(scans), list(gains), list(view_weights), out, background, residual,
+                                             list(detector_gains))
+
+
+def fit_backprojection(scans, reference, patches, *, side=512, updates=3, regularization=.0003):
+    """Fit a direct estimator from training measurements and a reference correction.
+
+    Use Fourier plans and a training-only iterative volume on the same grid.
+    For a solve around a fixed background, pass the residual measurements
+    and the correction alone. Specify representative patch origins (z, y, x)
+    and an even side length. A small regularized least-squares problem per
+    frequency band estimates one radial filter per scan. Optional updates
+    compensate for uneven coverage of detector windows.
+
+    Pass the returned dictionary as **model to joint_backproject. Keep the
+    same pitch, detector window order, scan weights and measurement scale.
+    Validate on excluded projections at other heights before reusing a fit.
+    """
+    return _core.projection_fit_backprojection(list(scans), reference, list(patches), side, updates, regularization)
+
+
+def fit_projection_gains(sparse_gram, dense_gram, *, sparse_weight=None, regularization=.002, dense_limit=None):
+    """Balance a linear combination of filter components on two calibration sets.
+
+    Supply normalized Gram matrices of the weighted columns [fixed prediction
+    minus measurements, prediction of component 1, ...]. The function minimizes
+    the larger squared error plus regularization times sum((gains - 1)**2).
+    Set sparse_weight in [0, 1] for a fixed weighted mean. Alternatively set
+    dense_limit to minimize regularized sparse error subject to an upper
+    bound on regularized dense squared error. An infeasible bound raises
+    ValueError. The returned sparse_weight in that mode is the weight at
+    the constrained optimum. The result also contains gains and squared_errors
+    in sparse, dense order.
+    The reported errors exclude regularization. Reserve separate test angles.
+    """
+    return _core.projection_fit_gains(np.ascontiguousarray(sparse_gram, dtype=np.float64),
+                                      np.ascontiguousarray(dense_gram, dtype=np.float64),
+                                      sparse_weight, regularization, dense_limit)
+
+
+def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None):
+    """Estimate one volume from JointScan inputs using weighted CGLS.
+
+    Each plan maps the same voxel indices into its own acquisition coordinates.
+    Use the same device and volume shape for all plans. Detector shapes, pitches
+    and quadrature may differ. Calibrate the line integrals to a common scale
+    before fitting. Exclude validation and test frames from every input.
+
+    The scalar weight multiplies per-pixel inverse variances (default one).
+    A zero pixel weight excludes even a non-finite observation. Ridge penalizes
+    differences from initial_volume (default zero). A ramp_limit above one
+    enables the transverse preconditioner on the first plan's grid.
+    Returns volume, weighted training_rms and one scan_rms per input.
+    """
+    return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit, initial_volume, log)
+
+
+def refine(acq, geometry, grid, train, measurements, *, bounds, held_out=None, weights=None,
+           cycles=3, iterations=12, matching_steps=2, samples=32768, ridge=0., huber=0., prior=0.01,
+           column_lag=0, ramp_limit=1., matching: Measurements | None = None,
+           pairs: RayPairs | None = None, pair_scale=0., pair_huber=.25,
+           predict_transmission=False, device="auto", log=None, initial_volume=None):
+    """Alternate weighted CGLS reconstruction and bounded projection matching.
+
+    Supply training line integrals only. Optional same-shaped inverse variance
+    weights exclude pixels where zero. Each bound is a maximum absolute change
+    from the input value, in that parameter's native units. The returned dict
+    includes the refined geometry, volume, parameter changes and fit diagnostics.
+    Positive column_lag matches differences between two samples of one row
+    that many columns apart. Reconstruction still uses all unmasked values.
+    ramp_limit > 1 enables a capped, positive XY Fourier preconditioner for CGLS.
+    matching=Measurements(detector, values, weights) uses separate training
+    windows for the geometry updates, e.g. unbinned rows with gate integration.
+    With registered pairs at similar angles, pair_scale sets the line integral
+    equivalent of one pixel of separation. pair_huber is a threshold in pixels.
+    None of the inputs may share an exposure with held_out.
+    Pass log=print to show progress through the CGLS and matching steps.
+    initial_volume is an optional training-only estimate on grid, such as
+    filtered backprojection. Each reconstruction solves for a correction
+    to this same estimate (zero by default). Ridge penalizes the correction.
+    For geometry matching at a fixed initial_volume, set iterations=0 and
+    cycles=1. Pass matching data directly as train and measurements. This
+    traces only sampled training and held-out rays, skips CGLS and returns
+    volume=None and an empty training_rms. See steps for matching errors.
+    If held_out is a separate Detector, initial_prediction and prediction hold
+    its line integrals before and after fitting with equal CGLS budgets.
+    Set predict_transmission to include initial_transmission and transmission.
+    """
+    return _core.projection_refine(acquisition(acq), _text(geometry), grid, train, measurements, weights,
+                                   held_out, bounds, cycles, iterations, matching_steps, samples,
+                                   ridge, huber, prior, column_lag, ramp_limit, matching,
+                                   _pair_data(pairs) if pairs is not None else None, pair_scale, pair_huber,
+                                   predict_transmission, device, log, initial_volume)
+
+
+def score(detector, predicted, measured, *, margin=0, min_correlation=0.5, device="cpu", pooled=False):
+    """Unregistered prediction RMS, relative RMS and bias across all measured pixels.
+
+    With margin >= 2, also register each window separately. Shifts are the
+    (row, column) displacement from predicted to observed in stored pixels.
+    Only converged, interior matches above the correlation threshold enter
+    the mean shift and median distance. Check the returned acceptance mask.
+    Use pooled=True to also return additive correlation_terms for pooled_shift.
+    This independent diagnostic needs at least nine rows and nine columns.
+    """
+    return _core.projection_score(detector, predicted, measured, margin, min_correlation, device, pooled)
+
+
+def pooled_shift(terms):
+    """Common near-zero offset in stored pixels from a group of windows.
+
+    Pass the (..., windows, 5) correlation_terms from score(..., pooled=True).
+    Returns (..., 2) offsets in row, column order. Flat or saddle-shaped peaks
+    return NaNs. Strong edges carry more weight. Use on roughly aligned images.
+    """
+    t = np.asarray(terms, dtype=np.float64)
+    if t.ndim < 2 or t.shape[-1] != 5:
+        raise ValueError("expected correlation terms of shape (..., windows, 5)")
+    totals = t.sum(axis=-2).reshape(-1, 5)
+    return _core.projection_pooled_shift(totals).reshape(*t.shape[:-2], 2)

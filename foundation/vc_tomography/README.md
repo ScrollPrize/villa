@@ -6,7 +6,19 @@ writes slices or OME-Zarr volumes.
 
 It is a C++20 library with Python bindings (nanobind). Every image operation has a CPU implementation
 (OpenMP, FFTW) and a CUDA implementation (cuFFT) that agree; the exceptions (such as the CUDA gridrec, which is not
-bit-reproducible between runs) are noted in [Reconstructing a scan](docs/reconstruction.md). Least-squares fitting uses Ceres.
+bit-reproducible between runs) are noted in [Reconstructing a scan](docs/reconstruction.md). Calibration uses Ceres.
+
+The [3D projector](docs/projector.md) predicts individual detector measurements in the recorded geometry.
+Its matched transpose supports iterative volume reconstruction, bounded geometry refinement and prediction
+tests on withheld frames, from both C++ and Python. The [joint reconstruction API](docs/projector.md#reconstruct-a-shared-volume-from-different-scans)
+fits one volume to registered scans with different detector pitches, trajectories and weights.
+For nearly parallel beams, opt into [Fourier projection](docs/projector.md#fourier-projection-for-nearly-parallel-beams)
+or [a calibrated single-pass estimate](docs/projector.md#a-calibrated-single-pass-estimate).
+The direct estimator can [balance two scans by prediction error](docs/projector.md#balance-the-two-scans-by-prediction-error),
+[split a filter across detector rows and Fourier lines](docs/projector.md#split-the-filter-across-detector-rows-and-fourier-lines)
+and optionally [correct the remaining sparse detector error](docs/projector.md#correct-the-remaining-sparse-detector-error).
+For the dense starting volume, the mosaic canvas also supports
+[Fourier backprojection of calibrated parallel rows](docs/projector.md#fourier-backprojection-of-a-dense-starting-slice).
 
 ## Scans it can reconstruct
 
@@ -45,6 +57,7 @@ measure resolution.
 - [Building and testing](docs/build.md)
 - [Reconstructing a scan](docs/reconstruction.md)
 - [Calibration and alignment](docs/calibration.md)
+- [3D projection and geometry refinement](docs/projector.md)
 - [Denoising](docs/denoising.md)
 - Worked examples, one real scan each, as standalone HTML pages (open them in a browser): [helical pair](docs/explained/helical_pair.html),
   [multi-column scan](docs/explained/multi_column.html), [I12 grid](docs/explained/i12_grid.html), [mosaic](docs/explained/mosaic.html)
