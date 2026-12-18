@@ -210,6 +210,21 @@ nb::class_<Collection<T>> bindCollection(nb::module_& m, const char* name)
     auto cls = nb::class_<C>(m, name);
     cls.def("__iter__", [](const C& c) { return nb::iter(nb::cast(c.visible())); })
         .def("__len__", &C::size)
+        .def("__contains__", [](const C& c, std::optional<nb::object> maybe) {
+            if (!maybe) return false;
+            nb::handle value = *maybe;
+            // Membership by ID, as __getitem__ is: an ID string or an entity of
+            // this collection's type. Entities are fresh wrappers per lookup, so
+            // identity comparison (the iteration fallback) is always False.
+            // Matches iteration: superseded entries count only when included.
+            std::optional<std::string> id;
+            if (PyUnicode_Check(value.ptr())) id = nb::cast<std::string>(value);
+            else if (nb::isinstance<T>(value)) id = nb::cast<const T&>(value).id();
+            else return false;
+            for (const auto& item : c.visible())
+                if (item.id() == *id) return true;
+            return false;
+        }, "Whether an ID or entity is in this collection (as iterated; superseded entries only when included).")
         .def("__bool__", [](const C& c) { return !c.empty(); })
         .def("__getitem__", [](const C& c, const std::string& id) { return c.at(id); })
         .def_prop_ro("include_superseded", &C::includeSuperseded)
