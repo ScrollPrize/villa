@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -70,15 +71,16 @@ struct TriangleHash {
     const std::vector<float>* xyz = nullptr;
     const std::vector<uint8_t>* valid = nullptr;
     float cell = 32;
-    std::vector<uint64_t> keys;  // sorted cell keys, one per (cell, quad)
-    std::vector<uint32_t> quads;  // quad index r * (cols - 1) + c beside each key
+    std::vector<std::pair<uint64_t, uint32_t>> entries;  // sorted (cell key, quad index r * (cols - 1) + c)
 
     static uint64_t key(int64_t i, int64_t j, int64_t k) { return (uint64_t(i & 0x1fffff) << 42) | (uint64_t(j & 0x1fffff) << 21) | uint64_t(k & 0x1fffff); }
     V3 at(int64_t r, int64_t c) const { const auto n = std::size_t(3 * (r * cols + c)); return {(*xyz)[n], (*xyz)[n + 1], (*xyz)[n + 2]}; }
     bool ok(int64_t r, int64_t c) const { return (*valid)[std::size_t(r * cols + c)] != 0; }
 
-    void build(std::size_t workers)
+    void build(std::size_t workers, const std::function<void(const std::string&)>& tell)
     {
+        const auto started = std::chrono::steady_clock::now();
+        const auto since = [&] { return std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()); };
         const int64_t qc = cols - 1, nq = (rows - 1) * qc;
         if (nq > int64_t(std::numeric_limits<uint32_t>::max())) throw std::runtime_error("grid too large for the triangle hash");
         std::vector<std::vector<std::pair<uint64_t, uint32_t>>> parts(workers);
@@ -95,13 +97,11 @@ struct TriangleHash {
                         for (int64_t k = int64_t(std::floor(lo[2] / cell)); k <= int64_t(std::floor(hi[2] / cell)); ++k) mine.emplace_back(key(i, j, k), uint32_t(q));
             }
         });
+        tell("triangle hash: entries listed after " + since() + " s");
         std::vector<std::vector<std::pair<uint64_t, uint32_t>>*> pointers;
         for (auto& p : parts) pointers.push_back(&p);
-        const auto all = vc::objects::parallelSortedConcat(pointers, std::less<std::pair<uint64_t, uint32_t>>{}, workers);
-        keys.resize(all.size()); quads.resize(all.size());
-        vc::objects::parallelFor(workers, workers, [&](std::size_t w) {
-            for (std::size_t n = w; n < all.size(); n += workers) { keys[n] = all[n].first; quads[n] = all[n].second; }
-        });
+        entries = vc::objects::parallelSortedConcat(pointers, std::less<std::pair<uint64_t, uint32_t>>{}, workers);
+        tell("triangle hash: sorted after " + since() + " s");
     }
 
     // Möller-Trumbore; t along the unit direction, (u, v) barycentric of b and c.
@@ -138,9 +138,9 @@ struct TriangleHash {
         while (tCell <= reach) {
             Hit best;
             const uint64_t k = key(idx[0], idx[1], idx[2]);
-            auto it = std::lower_bound(keys.begin(), keys.end(), k);
-            for (auto n = std::size_t(it - keys.begin()); n < keys.size() && keys[n] == k; ++n) {
-                const int64_t q = quads[n], r = q / qc, c = q % qc;
+            auto it = std::lower_bound(entries.begin(), entries.end(), std::pair<uint64_t, uint32_t>{k, 0});
+            for (; it != entries.end() && it->first == k; ++it) {
+                const int64_t q = it->second, r = q / qc, c = q % qc;
                 if (std::abs(r - ownR) <= own && std::abs(c - ownC) <= own) continue;
                 const V3 p00 = at(r, c), p01 = at(r, c + 1), p10 = at(r + 1, c), p11 = at(r + 1, c + 1);
                 float t, u, v;
@@ -229,10 +229,13 @@ int run(const Json& cfg)
 
     // Normals at the vertices.
     std::vector<float> uv(std::size_t(2 * rows * cols)), pos(std::size_t(3 * rows * cols)), nrm(std::size_t(3 * rows * cols));
-    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < cols; ++c) { uv[std::size_t(2 * (r * cols + c))] = float(c); uv[std::size_t(2 * (r * cols + c) + 1)] = float(r); }
+    (void)surface.interpolator(vcr::grid::Interpolation::Bicubic);
+    tell("bicubic interpolator built");
     vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+        for (int64_t c = 0; c < cols; ++c) { uv[2 * (r * std::size_t(cols) + std::size_t(c))] = float(c); uv[2 * (r * std::size_t(cols) + std::size_t(c)) + 1] = float(r); }
         surface.pointsAt(&uv[2 * r * std::size_t(cols)], std::size_t(cols), vcr::grid::Interpolation::Bicubic, &pos[3 * r * std::size_t(cols)], &nrm[3 * r * std::size_t(cols)]);
     });
+    tell("vertex normals");
     const auto& valid = surface.valid();
     const auto P = [&](int64_t r, int64_t c) { const auto n = std::size_t(3 * (r * cols + c)); return V3{surface.xyz()[n], surface.xyz()[n + 1], surface.xyz()[n + 2]}; };
     const auto N = [&](int64_t r, int64_t c) { const auto n = std::size_t(3 * (r * cols + c)); return V3{nrm[n], nrm[n + 1], nrm[n + 2]}; };
@@ -248,8 +251,8 @@ int run(const Json& cfg)
     TriangleHash hash;
     hash.rows = rows; hash.cols = cols; hash.xyz = &surface.xyz(); hash.valid = &valid;
     hash.cell = float(cfg.value("hash_cell", 2 * spacing));
-    hash.build(workers);
-    tell("triangle hash: " + std::to_string(hash.keys.size()) + " cell entries");
+    hash.build(workers, tell);
+    tell("triangle hash: " + std::to_string(hash.entries.size()) + " cell entries");
 
     const int64_t stride = cfg.value("seed_stride", int64_t{8}), own = cfg.value("own_radius", int64_t{8}), back = cfg.value("back_radius", int64_t{4});
     const float reach = float(cfg.value("max_reach", 400.)), cosMax = float(std::cos(cfg.value("angle_max", 30.) * M_PI / 180));
@@ -447,103 +450,44 @@ int run(const Json& cfg)
     for (const auto v : solvable) validCount += v;
     const auto pctOf = [&](double k) { return validCount > 0 ? 100 * k / validCount : 0.; };
 
-    // Measuring the solved pairs. Per side and vertex: the half thickness h = n_P . (Q - P) / 2 and why it is not
-    // used: NoPartner (partner cell not valid, or Q not on that side), or unreliable (sheets touching or crossing):
-    // Gap (full gap below min_gap voxels), Turn (column offset off the side's overall turn length by more than
-    // band_share of it), Inverse (|d_s(u) + d_-s(u + d_s(u))| above inverse_tol cells), Fold (det(I + grad d) below fold_floor).
-    enum : uint8_t { NoPartner = 1, Gap = 2, Turn = 4, Inverse = 8, Fold = 16 };
-    const double minGap = cfg.value("min_gap", 4.), inverseTol = cfg.value("inverse_tol", 8.);
-    const int64_t dilate = cfg.value("unreliable_dilate", int64_t{4});
-    struct Measured { std::array<std::vector<float>, 2> h; std::array<std::vector<uint8_t>, 2> why; };
-    const auto measure = [&]() {
-        Measured m;
-        for (int side = 0; side < 2; ++side) {
-            const float sign = side ? -1.f : 1.f;
-            auto& h = m.h[std::size_t(side)]; auto& why = m.why[std::size_t(side)];
-            h.assign(nv, 0.f); why.assign(nv, 0);
-            const auto& d = offsets[std::size_t(side)];
-            const auto& other = offsets[std::size_t(1 - side)];
-            const double turn = overall[side ? -1 : 1];
-            std::vector<float> xy(2 * nv), q(3 * nv);
-            for (std::size_t i = 0; i < nv; ++i) { xy[2 * i] = float(int64_t(i) % cols) + d[2 * i]; xy[2 * i + 1] = float(int64_t(i) / cols) + d[2 * i + 1]; }
-            vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
-                const std::size_t o = r * std::size_t(cols);
-                surface.pointsAt(&xy[2 * o], std::size_t(cols), vcr::grid::Interpolation::Linear, &q[3 * o]);
-                for (std::size_t i = o; i < o + std::size_t(cols); ++i) {
-                    if (!solvable[i]) continue;
-                    const int64_t c = int64_t(i - o);
-                    const V3 qq{q[3 * i], q[3 * i + 1], q[3 * i + 2]};
-                    const float along = finite(qq) ? dot(sub(qq, P(int64_t(r), c)), N(int64_t(r), c)) * sign : 0.f;
-                    if (!(along > 0)) { why[i] = NoPartner; continue; }
-                    h[i] = along / 2;
-                    uint8_t bad = 0;
-                    if (along < minGap) bad |= Gap;
-                    if (!(d[2 * i] * turn > 0) || std::abs(d[2 * i] - turn) > share * std::abs(turn)) bad |= Turn;
-                    // The other side's offset at the partner, bilinear over valid vertices.
-                    const float x = xy[2 * i], y = xy[2 * i + 1];
-                    const int64_t x0 = std::clamp<int64_t>(int64_t(std::floor(x)), 0, cols - 2), y0 = std::clamp<int64_t>(int64_t(std::floor(y)), 0, rows - 2);
-                    const float fx = x - float(x0), fy = y - float(y0);
-                    const auto at = [&](int64_t yy, int64_t xx, int k) { return other[std::size_t(2 * (yy * cols + xx) + k)]; };
-                    float back[2];
-                    for (int k = 0; k < 2; ++k) back[k] = (1 - fy) * ((1 - fx) * at(y0, x0, k) + fx * at(y0, x0 + 1, k)) + fy * ((1 - fx) * at(y0 + 1, x0, k) + fx * at(y0 + 1, x0 + 1, k));
-                    if (std::hypot(d[2 * i] + back[0], d[2 * i + 1] + back[1]) > inverseTol) bad |= Inverse;
-                    if (c + 1 < cols && int64_t(r) + 1 < rows && solvable[i + 1] && solvable[i + std::size_t(cols)]) {
-                        const float a = 1 + d[2 * (i + 1)] - d[2 * i], b = d[2 * (i + std::size_t(cols))] - d[2 * i];
-                        const float cc = d[2 * (i + 1) + 1] - d[2 * i + 1], e = 1 + d[2 * (i + std::size_t(cols)) + 1] - d[2 * i + 1];
-                        if (a * e - b * cc < float(po.foldFloor)) bad |= Fold;
-                    }
-                    why[i] = bad;
-                }
-            });
-        }
-        return m;
-    };
-    // Unreliable (any reason but NoPartner), dilated by `dilate` cells (square window).
-    const auto unreliable = [&](const std::vector<uint8_t>& why) {
-        std::vector<uint8_t> a(nv), b(nv, 0);
-        for (std::size_t i = 0; i < nv; ++i) a[i] = (why[i] & ~NoPartner) ? 1 : 0;
-        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
-            int64_t count = 0;
-            const std::size_t o = r * std::size_t(cols);
-            for (int64_t c = 0; c < std::min(cols, dilate); ++c) count += a[o + std::size_t(c)];
-            for (int64_t c = 0; c < cols; ++c) {
-                if (c + dilate < cols) count += a[o + std::size_t(c + dilate)];
-                if (c - dilate - 1 >= 0) count -= a[o + std::size_t(c - dilate - 1)];
-                b[o + std::size_t(c)] = count > 0;
-            }
-        });
-        vc::objects::parallelFor(std::size_t(cols), workers, [&](std::size_t c) {
-            int64_t count = 0;
-            for (int64_t r = 0; r < std::min(rows, dilate); ++r) count += b[std::size_t(r * cols) + c];
-            for (int64_t r = 0; r < rows; ++r) {
-                if (r + dilate < rows) count += b[std::size_t((r + dilate) * cols) + c];
-                if (r - dilate - 1 >= 0) count -= b[std::size_t((r - dilate - 1) * cols) + c];
-                a[std::size_t(r * cols) + c] = count > 0;
-            }
-        });
-        return a;
-    };
-    const auto measureReport = [&](const Measured& m) {
+    // Measuring the solved pairs on the device (vc::geometry::measureSheetPairs): per side and vertex the half
+    // thickness and why it is not used: NoPartner, or unreliable (sheets touching or crossing) for Gap (full gap
+    // below min_gap voxels), Turn (column offset off the side's overall turn length by more than band_share of it),
+    // Inverse (inverse_tol cells), Fold (fold_floor); unreliable dilated by unreliable_dilate cells.
+    using vc::geometry::NoPartner;
+    vc::geometry::SheetMeasureOptions mo;
+    mo.device = po.device;
+    mo.minGap = cfg.value("min_gap", mo.minGap); mo.inverseTol = cfg.value("inverse_tol", mo.inverseTol);
+    mo.foldFloor = po.foldFloor; mo.turnShare = share; mo.turn = {overall[1], overall[-1]};
+    mo.dilate = cfg.value("unreliable_dilate", mo.dilate);
+    const auto measure = [&]() { return vc::geometry::measureSheetPairs(rows, cols, surface.xyz(), unitNormals, solvable, valid, offsets, mo); };
+    // Per side: the share of the solvable vertices per reason, in parallel over rows.
+    const auto measureReport = [&](const vc::geometry::SheetMeasure& m) {
         Json j;
         for (int side = 0; side < 2; ++side) {
             const auto& why = m.why[std::size_t(side)];
-            const auto dil = unreliable(why);
-            double partnerless = 0, gap = 0, turnOff = 0, inv = 0, fold = 0, anyBad = 0, dilated = 0, used = 0;
-            for (std::size_t i = 0; i < nv; ++i) {
-                if (!solvable[i]) continue;
-                const uint8_t w = why[i];
-                partnerless += (w & NoPartner) != 0; gap += (w & Gap) != 0; turnOff += (w & Turn) != 0; inv += (w & Inverse) != 0; fold += (w & Fold) != 0;
-                anyBad += (w & ~NoPartner) != 0; dilated += dil[i]; used += !(w & NoPartner) && !dil[i];
-            }
-            j[side ? "minus_normal" : "plus_normal"] = {{"no_partner_percent", pctOf(partnerless)}, {"gap_below_min_percent", pctOf(gap)}, {"off_turn_percent", pctOf(turnOff)},
-                {"inverse_off_percent", pctOf(inv)}, {"fold_percent", pctOf(fold)}, {"unreliable_percent", pctOf(anyBad)}, {"unreliable_dilated_percent", pctOf(dilated)},
-                {"measured_used_percent", pctOf(used)}};
+            const auto& dil = m.dilated[std::size_t(side)];
+            std::vector<std::array<double, 8>> perRow(static_cast<std::size_t>(rows));
+            vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+                auto& t = perRow[r];
+                t.fill(0);
+                for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) {
+                    if (!solvable[i]) continue;
+                    const uint8_t w = why[i];
+                    t[0] += (w & NoPartner) != 0; t[1] += (w & vc::geometry::Gap) != 0; t[2] += (w & vc::geometry::Turn) != 0; t[3] += (w & vc::geometry::Inverse) != 0;
+                    t[4] += (w & vc::geometry::Fold) != 0; t[5] += (w & ~NoPartner) != 0; t[6] += dil[i]; t[7] += !(w & NoPartner) && !dil[i];
+                }
+            });
+            std::array<double, 8> t{};
+            for (const auto& row : perRow) for (int k = 0; k < 8; ++k) t[std::size_t(k)] += row[std::size_t(k)];
+            j[side ? "minus_normal" : "plus_normal"] = {{"no_partner_percent", pctOf(t[0])}, {"gap_below_min_percent", pctOf(t[1])}, {"off_turn_percent", pctOf(t[2])},
+                {"inverse_off_percent", pctOf(t[3])}, {"fold_percent", pctOf(t[4])}, {"unreliable_percent", pctOf(t[5])}, {"unreliable_dilated_percent", pctOf(t[6])},
+                {"measured_used_percent", pctOf(t[7])}};
         }
         return j;
     };
 
     vc::geometry::SheetPairingReport solved;
-    const auto startOffsets = offsets;
     vc::geometry::solveSheetPairing(rows, cols, surface.xyz(), unitNormals, solvable, offsets, po, &solved);
     report["pairing"] = solveReport(solved);
     tell("pairing solved in " + std::to_string(solved.seconds) + " s");
@@ -553,10 +497,10 @@ int run(const Json& cfg)
     // Second solve: no data terms where the pairs are unreliable (dilated); the offsets there follow the smoothness.
     {
         std::vector<uint8_t> noData(nv, 0);
-        for (int side = 0; side < 2; ++side) {
-            const auto dil = unreliable(measured.why[std::size_t(side)]);
-            for (std::size_t i = 0; i < nv; ++i) if (dil[i]) noData[i] |= uint8_t(1 << side);
-        }
+        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+            for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
+                noData[i] = uint8_t((measured.dilated[0][i] ? 1 : 0) | (measured.dilated[1][i] ? 2 : 0));
+        });
         vc::geometry::SheetPairingReport again;
         vc::geometry::solveSheetPairing(rows, cols, surface.xyz(), unitNormals, solvable, offsets, po, &again, noData);
         report["pairing_without_unreliable"] = solveReport(again);
@@ -566,92 +510,64 @@ int run(const Json& cfg)
     report["support"] = measureReport(measured);
     tell("support: " + report["support"].dump());
 
-    // Thicknesses as the total gap T = h_in + h_out and the split rho = h_in / T. Data: T where a side is used (both:
-    // their sum, one: twice its h), rho where both are. Each blurred (normalised Gaussian, sigma smooth_cells), filled
-    // by push-pull where no data reaches; rho then returns to 1/2 with the distance d (cells) from its data:
-    // rho = 1/2 + (rho - 1/2) exp(-d / ratio_decay).
+    // Thicknesses on the device (vc::geometry::halfThicknessFields): total gap T = h_in + h_out and split
+    // rho = h_in / T, blurred (smooth_cells), push-pull filled, rho back to 1/2 over ratio_decay cells from its data.
     const bool plusIsIn = report["inward"]["inward_side"] == "+normal";
     const std::size_t inSide = plusIsIn ? 0 : 1, outSide = 1 - inSide;
-    std::array<std::vector<uint8_t>, 2> used;
-    for (int side = 0; side < 2; ++side) {
-        const auto dil = unreliable(measured.why[std::size_t(side)]);
-        used[std::size_t(side)].assign(nv, 0);
-        for (std::size_t i = 0; i < nv; ++i) used[std::size_t(side)][i] = solvable[i] && !(measured.why[std::size_t(side)][i] & NoPartner) && !dil[i];
-    }
-    std::vector<float> T(nv, 0.f), Tw(nv, 0.f), rho(nv, 0.f), rw(nv, 0.f);
-    for (std::size_t i = 0; i < nv; ++i) {
-        const bool a = used[inSide][i], b = used[outSide][i];
-        const float hi = measured.h[inSide][i], ho = measured.h[outSide][i];
-        if (a && b) { T[i] = hi + ho; Tw[i] = 1; rho[i] = hi / (hi + ho); rw[i] = 1; }
-        else if (a) { T[i] = 2 * hi; Tw[i] = 1; }
-        else if (b) { T[i] = 2 * ho; Tw[i] = 1; }
-    }
-    const double sigma = cfg.value("smooth_cells", 2.), decay = cfg.value("ratio_decay", 64.);
-    const auto blurFill = [&](std::vector<float>& v, const std::vector<float>& w) {
-        const int64_t rad = int64_t(std::ceil(3 * sigma));
-        std::vector<float> kern(std::size_t(2 * rad + 1));
-        for (int64_t k = -rad; k <= rad; ++k) kern[std::size_t(k + rad)] = sigma > 0 ? float(std::exp(-double(k * k) / (2 * sigma * sigma))) : (k == 0 ? 1.f : 0.f);
-        std::vector<float> num(nv), den(nv), num2(nv), den2(nv);
-        for (std::size_t i = 0; i < nv; ++i) { num[i] = v[i] * w[i]; den[i] = w[i]; }
-        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
-            for (int64_t c = 0; c < cols; ++c) {
-                float a = 0, b = 0;
-                for (int64_t k = -rad; k <= rad; ++k) {
-                    const int64_t cc = c + k;
-                    if (cc < 0 || cc >= cols) continue;
-                    const std::size_t j = r * std::size_t(cols) + std::size_t(cc);
-                    a += kern[std::size_t(k + rad)] * num[j]; b += kern[std::size_t(k + rad)] * den[j];
-                }
-                num2[r * std::size_t(cols) + std::size_t(c)] = a; den2[r * std::size_t(cols) + std::size_t(c)] = b;
-            }
-        });
-        vc::objects::parallelFor(std::size_t(cols), workers, [&](std::size_t c) {
-            for (int64_t r = 0; r < rows; ++r) {
-                float a = 0, b = 0;
-                for (int64_t k = -rad; k <= rad; ++k) {
-                    const int64_t rr = r + k;
-                    if (rr < 0 || rr >= rows) continue;
-                    const std::size_t j = std::size_t(rr * cols) + c;
-                    a += kern[std::size_t(k + rad)] * num2[j]; b += kern[std::size_t(k + rad)] * den2[j];
-                }
-                num[std::size_t(r * cols) + c] = a; den[std::size_t(r * cols) + c] = b;
-            }
-        });
-        // Where the blur reaches data (more than 1 % of a full kernel's weight), its normalised value; elsewhere push-pull.
-        const float full = [&] { float t = 0; for (const float k : kern) t += k; return t * t; }();
-        std::vector<float> fw(nv, 0.f);
-        for (std::size_t i = 0; i < nv; ++i) if (den[i] > .01f * full) { v[i] = num[i] / den[i]; fw[i] = 1; }
-        pushPull(v, fw, rows, cols, 1, workers);
-    };
-    blurFill(T, Tw);
-    blurFill(rho, rw);
-    {
-        // Manhattan distance (cells, vc_reader; saturates at 255) to the nearest rho datum.
-        std::vector<uint8_t> foreground(nv), manhattan(nv);
-        for (std::size_t i = 0; i < nv; ++i) foreground[i] = rw[i] > 0 ? 0 : 1;
-        vcr::distance::manhattan(foreground.data(), manhattan.data(), {std::size_t(rows), std::size_t(cols)});
-        std::vector<float> dist(nv);
-        for (std::size_t i = 0; i < nv; ++i) dist[i] = float(manhattan[i]);
-        for (std::size_t i = 0; i < nv; ++i) rho[i] = 0.5f + (rho[i] - 0.5f) * float(std::exp(-double(dist[i]) / decay));
-    }
+    std::array<std::vector<uint8_t>, 2> used{std::vector<uint8_t>(nv), std::vector<uint8_t>(nv)};
+    std::vector<uint8_t> noRatio(nv);  // 0 where both sides are used (rho data), for its distance
+    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+        for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) {
+            for (std::size_t side = 0; side < 2; ++side) used[side][i] = solvable[i] && !(measured.why[side][i] & NoPartner) && !measured.dilated[side][i];
+            noRatio[i] = used[0][i] && used[1][i] ? 0 : 1;
+        }
+    });
+    // Manhattan distance (cells, vc_reader; saturates at 255) to the nearest rho datum.
+    std::vector<uint8_t> ratioDistance(nv);
+    vcr::distance::manhattan(noRatio.data(), ratioDistance.data(), {std::size_t(rows), std::size_t(cols)});
+    vc::geometry::HalfThicknessOptions ho;
+    ho.device = po.device; ho.inSide = int(inSide);
+    ho.sigma = cfg.value("smooth_cells", ho.sigma); ho.decay = cfg.value("ratio_decay", ho.decay);
+    std::vector<float> T, rho;
+    vc::geometry::halfThicknessFields(rows, cols, measured.h, used, ratioDistance, ho, T, rho);
     std::vector<float> halfIn(nv), halfOut(nv);
     std::vector<uint8_t> mask(nv, 0);
-    for (std::size_t i = 0; i < nv; ++i) {
-        if (!solvable[i]) { halfIn[i] = halfOut[i] = -1; continue; }
-        halfIn[i] = rho[i] * T[i]; halfOut[i] = (1 - rho[i]) * T[i];
-        const auto dilIn = measured.why[inSide][i], dilOut = measured.why[outSide][i];
-        mask[i] = uint8_t(((dilIn & ~NoPartner) ? 1 : 0) | ((dilOut & ~NoPartner) ? 2 : 0) | ((dilIn & NoPartner) ? 4 : 0) | ((dilOut & NoPartner) ? 8 : 0));
-    }
+    std::vector<std::array<double, 2>> usedRows(static_cast<std::size_t>(rows));
+    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+        usedRows[r] = {0, 0};
+        for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) {
+            if (!solvable[i]) { halfIn[i] = halfOut[i] = -1; continue; }
+            halfIn[i] = rho[i] * T[i]; halfOut[i] = (1 - rho[i]) * T[i];
+            const auto whyIn = measured.why[inSide][i], whyOut = measured.why[outSide][i];
+            mask[i] = uint8_t(((whyIn & ~NoPartner) ? 1 : 0) | ((whyOut & ~NoPartner) ? 2 : 0) | ((whyIn & NoPartner) ? 4 : 0) | ((whyOut & NoPartner) ? 8 : 0));
+            const bool a = used[inSide][i], b = used[outSide][i];
+            usedRows[r][0] += a && b; usedRows[r][1] += a != b;
+        }
+    });
     {
-        const auto q3 = [&](const std::vector<float>& f) { std::vector<double> v; for (std::size_t i = 0; i < nv; ++i) if (solvable[i]) v.push_back(f[i]); return Json{quantile(v, .01), quantile(v, .5), quantile(v, .99)}; };
+        // p1, median, p99 over the solvable vertices; the four fields in parallel.
+        const std::array<const std::vector<float>*, 4> fields{&T, &rho, &halfIn, &halfOut};
+        std::array<Json, 4> q3;
+        vc::objects::parallelFor(4, 4, [&](std::size_t f) {
+            std::vector<float> v;
+            v.reserve(nv);
+            for (std::size_t i = 0; i < nv; ++i) if (solvable[i]) v.push_back((*fields[f])[i]);
+            if (v.empty()) { q3[f] = Json{nullptr, nullptr, nullptr}; return; }
+            Json out = Json::array();
+            for (const double q : {.01, .5, .99}) {
+                const auto k = std::size_t(q * double(v.size() - 1));
+                std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(k), v.end());
+                out.push_back(double(v[k]));
+            }
+            q3[f] = out;
+        });
         double both = 0, one = 0;
-        for (std::size_t i = 0; i < nv; ++i) { both += rw[i] > 0; one += Tw[i] > 0 && !(rw[i] > 0); }
+        for (const auto& u : usedRows) { both += u[0]; one += u[1]; }
         report["half_thickness"] = {{"inward_normal_side", plusIsIn ? "+n" : "-n"}, {"both_sides_used_percent", pctOf(both)}, {"one_side_used_percent", pctOf(one)},
-                                    {"total_gap_voxels_p1_median_p99", q3(T)}, {"split_in_share_p1_median_p99", q3(rho)},
-                                    {"half_in_voxels_p1_median_p99", q3(halfIn)}, {"half_out_voxels_p1_median_p99", q3(halfOut)}};
+                                    {"total_gap_voxels_p1_median_p99", q3[0]}, {"split_in_share_p1_median_p99", q3[1]},
+                                    {"half_in_voxels_p1_median_p99", q3[2]}, {"half_out_voxels_p1_median_p99", q3[3]}};
         tell("half thicknesses: " + report["half_thickness"].dump());
     }
-    (void)startOffsets;
 
     {
         std::vector<float> raw(std::size_t(4 * rows * cols));

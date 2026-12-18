@@ -53,4 +53,38 @@ void solveSheetPairing(std::int64_t rows, std::int64_t cols, const std::vector<f
                        const std::vector<std::uint8_t>& valid, std::array<std::vector<float>, 2>& offsets, const SheetPairingOptions& options,
                        SheetPairingReport* report = nullptr, const std::vector<std::uint8_t>& noData = {});
 
+// Measuring solved pairs (CUDA). Per side s and vertex: h = n_P . (Q - P) / 2 with Q the surface at u + d_s(u), and
+// why bits: NoPartner (Q's cell not valid, or Q not on side s), else unreliable for Gap (2h below minGap voxels),
+// Turn (column offset not of turn[s]'s sign or off it by more than turnShare of it), Inverse
+// (|d_s(u) + d_-s(u + d_s(u))| above inverseTol cells), Fold (det(I + grad d_s) below foldFloor). dilated: any
+// unreliable bit within `dilate` cells (square window).
+enum SheetPairFlags : std::uint8_t { NoPartner = 1, Gap = 2, Turn = 4, Inverse = 8, Fold = 16 };
+struct SheetMeasureOptions {
+    int device = -1;
+    double minGap = 4, inverseTol = 8, foldFloor = 0.2, turnShare = 0.25;
+    std::array<double, 2> turn{};  // per side: its overall column offset (one turn length, signed)
+    int dilate = 4;
+};
+struct SheetMeasure {
+    std::array<std::vector<float>, 2> h;
+    std::array<std::vector<std::uint8_t>, 2> why, dilated;
+};
+// valid: vertices measured (position and normal); surfaceValid: vertices with a position (partner cells).
+SheetMeasure measureSheetPairs(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<float>& normals,
+                               const std::vector<std::uint8_t>& valid, const std::vector<std::uint8_t>& surfaceValid,
+                               const std::array<std::vector<float>, 2>& offsets, const SheetMeasureOptions& options);
+
+// Total gap T and split rho from the used half thicknesses (CUDA). Data: T where a side is used (both: their sum,
+// one: twice its h), rho = h_in / T where both are. Each blurred (normalised Gaussian, sigma cells; kept where the
+// blur has more than 1 % of a full kernel's weight), the rest filled by push-pull; then
+// rho = 1/2 + (rho - 1/2) exp(-distance / decay), distance (cells) from rho's data.
+struct HalfThicknessOptions {
+    int device = -1;
+    double sigma = 2, decay = 64;
+    int inSide = 1;  // the side (0: +n, 1: -n) towards the umbilicus
+};
+void halfThicknessFields(std::int64_t rows, std::int64_t cols, const std::array<std::vector<float>, 2>& h,
+                         const std::array<std::vector<std::uint8_t>, 2>& used, const std::vector<std::uint8_t>& distance,
+                         const HalfThicknessOptions& options, std::vector<float>& T, std::vector<float>& rho);
+
 }

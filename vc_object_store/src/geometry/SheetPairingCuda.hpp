@@ -7,4 +7,11 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
                const std::vector<std::uint8_t>& valid, std::array<std::vector<float>, 2>& offsets, const SheetPairingOptions& options,
                SheetPairingReport* report, const std::vector<std::uint8_t>& noData);
 
+SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<float>& normals,
+                         const std::vector<std::uint8_t>& valid, const std::vector<std::uint8_t>& surfaceValid,
+                         const std::array<std::vector<float>, 2>& offsets, const SheetMeasureOptions& options);
+void halfThicknessCuda(std::int64_t rows, std::int64_t cols, const std::array<std::vector<float>, 2>& h,
+                       const std::array<std::vector<std::uint8_t>, 2>& used, const std::vector<std::uint8_t>& distance,
+                       const HalfThicknessOptions& options, std::vector<float>& T, std::vector<float>& rho);
+
 }
