@@ -13,12 +13,48 @@
 #include <QMessageBox>
 #include <QClipboard>
 #include <QApplication>
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QUuid>
 #include <vc_object_store/objects/ObjectStoreSession.hpp>
+#include <vc_reader/file_ownership.hpp>
 
 #include <cmath>
 #include <utility>
 
 
+namespace {
+
+bool acceptRenderPublication(const QString& outputPath, const QString& attempt, const QString& surface)
+{
+    const auto lease = vcr::ownFile(outputPath.toStdString());
+    if (!lease || !QFileInfo(outputPath).isDir()) return false;
+    QFile receipt(outputPath + QStringLiteral(".publication.json"));
+    if (!receipt.open(QIODevice::ReadOnly)) return false;
+    const QByteArray bytes = receipt.read(64 << 20);
+    if (!receipt.atEnd()) return false;
+    const auto record = QJsonDocument::fromJson(bytes).object();
+    if (record.value(QStringLiteral("attempt")).toString() != attempt ||
+        record.value(QStringLiteral("output")).toString() != outputPath ||
+        record.value(QStringLiteral("surface")).toString() != surface ||
+        QUuid(record.value(QStringLiteral("geometry_revision")).toString()).isNull() ||
+        record.value(QStringLiteral("tile_sha256")).toObject().isEmpty() ||
+        !record.value(QStringLiteral("inherited")).isArray() ||
+        record.value(QStringLiteral("native_sha256")).toObject().isEmpty())
+        return false;
+
+    QSaveFile marker(outputPath + QStringLiteral(".accepted.sha256"));
+    const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() + '\n';
+    if (!marker.open(QIODevice::WriteOnly) || marker.write(digest) != digest.size() || !marker.commit())
+        return false;
+    // The renderer leaves only a verified copy of the previous export there.
+    QDir(outputPath + QStringLiteral(".render-stage-") + attempt).removeRecursively();
+    return true;
+}
+
+} // namespace
 
 CommandLineToolRunner::CommandLineToolRunner(
     QStatusBar* statusBar,
@@ -241,6 +277,21 @@ bool CommandLineToolRunner::execute(Tool tool, ExecutionOptions options)
     auto launch = launchFor(tool);
     launch.tool = toolCmd;
     launch.ompThreads = ompThreads;
+    QString publicationAttempt;
+    QString publicationOutput;
+    const QString publicationSurface = _surfaceUuid;
+    // Only this launch can opt in, even if VC3D inherited a tool environment.
+    if (tool == Tool::RenderTifXYZ && qEnvironmentVariableIsSet("VC3D_PUBLICATION_ATTEMPT"))
+        launch.environment.insert(QStringLiteral("VC3D_PUBLICATION_ATTEMPT"), QString{});
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+    if (tool == Tool::RenderTifXYZ && _renderOutputFormat == RenderOutputFormat::Zarr &&
+        !_includeTifs && !_renderVolumeRevision.isEmpty()) {
+        launch.environment.insert(QStringLiteral("VC3D_RENDER_VOLUME_REVISION"), _renderVolumeRevision);
+        publicationAttempt = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        publicationOutput = QFileInfo(_outputPattern).absoluteFilePath();
+        launch.environment.insert(QStringLiteral("VC3D_PUBLICATION_ATTEMPT"), publicationAttempt);
+    }
+#endif
     const QString toolLabel = isCustom && !_customLabel.isEmpty() ? _customLabel : QFileInfo(toolCmd).baseName();
     launch.logPath = QStringLiteral("%1/%2_%3.txt")
         .arg(QDir::tempPath(), QFileInfo(toolCmd).baseName(),
@@ -258,11 +309,14 @@ bool CommandLineToolRunner::execute(Tool tool, ExecutionOptions options)
     connect(_run, &vc3d::ToolProcess::line, this, [this](const QString& line) {
         if (line.trimmed().startsWith(QStringLiteral("obj:"))) _exportedObj = line.trimmed().mid(4).trimmed();
     });
-    connect(_run, &vc3d::ToolProcess::finished, this, [this, toolLabel](const vc3d::ToolProcess::Result& result) {
+    connect(_run, &vc3d::ToolProcess::finished, this, [this, toolLabel, publicationAttempt, publicationOutput, publicationSurface](const vc3d::ToolProcess::Result& result) {
         _createdSurfaces = result.surfaces;
-        if (result.ok) {
+        const bool publicationOk = publicationAttempt.isEmpty() ||
+            (result.ok && acceptRenderPublication(publicationOutput, publicationAttempt, publicationSurface));
+        if (result.ok && publicationOk) {
             const QString message = tr("%1 completed successfully").arg(toolLabel);
-            const QString outputPath = getOutputPath();
+            const QString outputPath = publicationAttempt.isEmpty()
+                ? getOutputPath() : QFileInfo(publicationOutput).dir().path();
             // A render's output directory goes to the clipboard to open it quickly.
             const bool copyToClipboard = _currentTool == Tool::RenderTifXYZ;
             if (copyToClipboard) QApplication::clipboard()->setText(outputPath);
@@ -271,7 +325,8 @@ bool CommandLineToolRunner::execute(Tool tool, ExecutionOptions options)
             finishExecution(true, message, outputPath, copyToClipboard);
             return;
         }
-        const QString message = result.cancelled ? tr("%1 cancelled").arg(toolLabel) : result.error;
+        const QString message = result.ok ? tr("Render publication could not be verified")
+            : (result.cancelled ? tr("%1 cancelled").arg(toolLabel) : result.error);
         _consoleOutput->appendOutput(message);
         if (_executionOptions.showConsole) showConsoleOutput();
         if (_progressUtil) _progressUtil->stopAnimation(tr("Process failed"));

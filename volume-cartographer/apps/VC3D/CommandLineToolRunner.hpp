@@ -127,6 +127,7 @@ public:
     
     void showConsoleOutput();
     void setIncludeTifs(bool include);
+    void setRenderVolumeRevision(const QString& revision) { _renderVolumeRevision = revision.trimmed(); }
     // Applies to the next execute() attempt only.
     void setNextOmpThreads(int threads);
 
@@ -195,6 +196,7 @@ private:
     double _rotateDeg{0.0};
     int _flipAxis{-1};
     bool _includeTifs{false};
+    QString _renderVolumeRevision;
 
     // vc_tifxyz2obj options
     bool _optNormalizeUV{false};

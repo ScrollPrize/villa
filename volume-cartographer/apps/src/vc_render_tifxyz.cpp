@@ -1,3 +1,4 @@
+#include "RenderPublication.hpp"
 #include <vc_reader/display.hpp>
 #include <iostream>
 #include "vc/core/util/CudaSampling.hpp"
@@ -15,7 +16,7 @@
 #include <vc_reader/zarr.hpp>
 #include <vc_reader/zarr_write.hpp>
 #include <vc_reader/zarr_metadata.hpp>
-#include <vc_reader/array.hpp>
+#include <vc_reader/cache.hpp>
 #include <nlohmann/json.hpp>
 #include <vc_reader/affine.hpp>
 
@@ -191,6 +192,7 @@ static LevelMap mapToLevel(const vcr::zarr::LevelPlacement& working, const vcr::
 // rendered-level voxels.
 struct RenderSurface {
     cv::Mat_<cv::Vec3f> vertices;
+    std::vector<std::uint8_t> valid;
     std::unique_ptr<vcr::grid::Surface> grid;
 };
 
@@ -198,8 +200,7 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
                                    bool hasAffine, const Affine& aff, const LevelMap& level)
 {
     RenderSurface r;
-    std::vector<std::uint8_t> valid;
-    surf.gridVertices(valid);
+    (void)surf.gridVertices(r.valid);
     r.vertices = surf.rawPointsPtr()->clone();
     for (auto& v : r.vertices) {
         if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) {
@@ -221,7 +222,7 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
     options.vertexNormals = interpolation == vcr::grid::Interpolation::Linear;
     r.grid = std::make_unique<vcr::grid::Surface>(
         vcr::grid::Vertices{reinterpret_cast<const float*>(r.vertices.ptr()), r.vertices.rows, r.vertices.cols,
-                            r.vertices.step1(), nullptr, valid.data()},
+                            r.vertices.step1(), nullptr, r.valid.data()},
         std::move(options));
     return r;
 }
@@ -420,7 +421,7 @@ static void renderTiles(
     size_t CH, size_t CW, size_t tilesX, uint32_t rowStart, uint32_t rowEnd,
     vcr::zarr::Writer* dsOut,                 // null: no zarr output
     std::vector<std::unique_ptr<vcr::sources::TiffWriter>>* tifWriters,      // null: no TIFF output
-    bool quickTif, bool resume)
+    bool quickTif, bool resume, render::Publication* publication)
 {
     const auto allOffsets = buildOffsetList(numSlices, sliceStep, accumOffsets);
     const std::size_t sps = std::max<std::size_t>(1, accumOffsets.size());
@@ -468,6 +469,10 @@ static void renderTiles(
             const auto raster = surf.gridRaster(double(u0 / renderScale), double(v0 / renderScale), renderScale,
                                                 src.size());
 
+            if (publication && publication->inherit(i, ty, tx, raster, surface.vertices, surface.valid)) {
+                ++done;
+                continue;
+            }
             std::vector<cv::Mat> slices;
             if (isComposite) {
                 // Composite mode: nearest voxels, always u8 (the caller rejects uint16 sources).
@@ -1429,10 +1434,11 @@ int main(int argc, char *argv[])
         }
 
         std::unique_ptr<QuadSurface> surf;
+        std::string geometryRevision;
         // The affine the store applied to this surface's stored coordinates (identity for tifxyz input).
         vcr::catalog::Affine toVolume = vcr::catalog::Affine::identity();
         try {
-            surf = store_mode ? StoreSurfaces(store_options->store, "vc_render_tifxyz").load(seg_folder.string(), true, view_volume, &toVolume)
+            surf = store_mode ? StoreSurfaces(store_options->store, "vc_render_tifxyz").load(seg_folder.string(), true, view_volume, &toVolume, &geometryRevision)
                               : load_quad_from_tifxyz(seg_folder);
         }
         catch (...) { logPrintf(stderr, "Error loading: %s\n", seg_folder.string().c_str()); return false; }
@@ -1571,8 +1577,34 @@ int main(int argc, char *argv[])
         outputOptions.separator = zarrSeparator;
         outputOptions.level = zarrCompressionLevel;
 
+        std::unique_ptr<render::Publication> publication;
+        std::shared_ptr<void> destinationLease;
         if (wantZarr) {
-            outFilePath = zarrOutputArg;
+            const auto* attempt = std::getenv("VC3D_PUBLICATION_ATTEMPT");
+            const auto* revision = std::getenv("VC3D_RENDER_VOLUME_REVISION");
+            if (attempt && vc::objects::util::isUuid(attempt) && revision && *revision &&
+                store_mode && !wantTif && !resumeFlag && !pre_flag && numParts == 1 &&
+                zarrSeparator == "/" && wantPyramid) {
+                // The same destination, store, surface, volume revision and full
+                // launch recipe are required. Never put raw URLs in the receipt.
+                const Json recipe = {{"schema", 1}, {"args", std::vector<std::string>(argv + 1, argv + argc)},
+                                     {"ct", revision}, {"source_shape", source->meta.shape},
+                                     {"shape", shape0}, {"chunks", chunks0}, {"dtype", outputOptions.dtype},
+                                     {"grid", {raw_points->rows, raw_points->cols}},
+                                     {"components", surf->gridOptions().components}};
+                publication = std::make_unique<render::Publication>(
+                    outFilePath, attempt, recipe, geometryRevision, seg_folder.string(), tilesY * tilesX);
+                outFilePath = publication->directory();
+            } else {
+                // A receipt must not be accepted for files another render replaced.
+                // Workers of one multipart render share the destination.
+                auto destination = std::filesystem::absolute(outFilePath).lexically_normal();
+                if (!destination.has_filename()) destination = destination.parent_path();
+                destinationLease = numParts == 1 ? vcr::ownFile(destination.string())
+                                                 : vcr::shareFile(destination.string());
+                if (!destinationLease) throw std::runtime_error("Another render is using this Zarr destination");
+                std::filesystem::remove(destination.string() + ".publication.json");
+            }
 
             if (pre_flag) {
                 logPrintf(stdout, "[pre] creating zarr + all levels...\n");
@@ -1682,14 +1714,14 @@ int main(int argc, char *argv[])
                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
                     compositeMethod, rotQuad, flip_axis, cvType,
                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
-                    dsOut.get(), tifs, quickTif, resumeFlag);
+                    dsOut.get(), tifs, quickTif, resumeFlag, publication.get());
             else
                 renderTiles<uint8_t>(*surf, surface, volume, sourceType,
                     full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
                     compositeMethod, rotQuad, flip_axis, cvType,
                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
-                    dsOut.get(), tifs, quickTif, resumeFlag);
+                    dsOut.get(), tifs, quickTif, resumeFlag, publication.get());
             for (auto& writer : tifWriters) writer->finish();
             tifWriters.clear();
         }
@@ -1719,6 +1751,10 @@ int main(int argc, char *argv[])
                                accum_type_str, accumOffsets.size(), outXY, baseZ, CH, CW,
                                render_level_voxel_size, zarr_voxel_unit, tgt_scale);
             }
+        }
+        if (publication) {
+            dsOut.reset();
+            publication->publish(1 + kRenderPyramid.levels);
         }
         return true;
     };
