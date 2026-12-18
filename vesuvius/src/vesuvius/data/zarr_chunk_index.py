@@ -6,8 +6,8 @@ build a boolean numpy array over the chunk grid marking which chunks actually
 exist on disk/S3. This lets callers pre-filter patches that fall entirely in
 empty regions of a sparse input volume without ever reading the underlying data.
 
-Also provides a disk cache keyed by the array's `.zarray` ETag (S3) or mtime
-(local), so repeat runs pay no listing cost after the first.
+Also provides a disk cache keyed by the array's `.zarray` ETag, so repeat runs
+on remote arrays pay no listing cost after the first. Local arrays are always listed.
 
 Cache lookup order (read): explicit override URL (env var
 ``VESUVIUS_CHUNK_OCCUPANCY_URL``) → sidecar next to the input array →
@@ -106,9 +106,9 @@ def deserialize_bitmap(blob: bytes, expected_sig: str, expected_grid: Tuple[int,
 
 
 def _read_cache_blob(url: str) -> Optional[bytes]:
-    """Read raw bytes from a cache URL, or None on miss. Never uses anon."""
+    """Read raw bytes from a cache URL, or None on miss. Plain HTTP(S) is read anonymously."""
     try:
-        return _read_url(url)
+        return _read_url(url, anon=url.startswith(("http://", "https://")))
     except Exception as e:
         warnings.warn(f"Failed to read chunk occupancy cache at {url}: {e}")
         return None
@@ -164,12 +164,15 @@ def _load_cached(
     return None, None
 
 
-def _save_cached(array_url: str, sig: str, bitmap: np.ndarray) -> None:
-    """Write override URL first, then sidecar, then per-host local fallback."""
+def _save_cached(array_url: str, sig: str, bitmap: np.ndarray, *, write_override: bool = True) -> None:
+    """Write override URL first, then sidecar, then per-host local fallback.
+
+    With ``write_override=False`` the override URL is skipped.
+    """
     blob = serialize_bitmap(bitmap, sig)
 
     override = _override_cache_url()
-    if override:
+    if override and write_override:
         if _write_cache_blob(override, blob):
             print(f"  Chunk occupancy cache SAVED to override: {override}")
             return
@@ -216,6 +219,7 @@ def build_chunk_occupancy(
     verbose: bool = False,
     use_cache: bool = True,
     anon: bool = False,
+    publish_override: bool = False,
 ) -> Optional[np.ndarray]:
     """
     Build a boolean bitmap over the spatial chunk grid of a zarr v2 array.
@@ -230,6 +234,9 @@ def build_chunk_occupancy(
         anon: Use unsigned S3 requests when reading the input array. The
             override cache URL (``VESUVIUS_CHUNK_OCCUPANCY_URL``) is always
             accessed with default credentials and never inherits this flag.
+        publish_override: Write a bitmap listed from a local array to the
+            override cache. Routine local relists never write it, since a
+            partial local copy can share the source's .zarray.
 
     Returns:
         A boolean numpy array over the *spatial* chunk grid (leading channel
@@ -259,7 +266,11 @@ def build_chunk_occupancy(
         return None
 
     sig = _zarray_signature(array_url, anon=anon) if use_cache else None
-    if sig is not None:
+    # The signature only covers .zarray, so it cannot see chunks written after the
+    # cache was saved (e.g. a local copy still being filled in). Listing a local
+    # array is cheap, so only remote arrays read the cache.
+    is_local = "://" not in array_url
+    if sig is not None and not is_local:
         cached, source = _load_cached(array_url, sig, grid_dims)
         if cached is not None:
             occ = int(cached.sum())
@@ -275,6 +286,8 @@ def build_chunk_occupancy(
                 _save_cached(array_url, sig, cached)
             return cached
         print(f"  Chunk occupancy cache MISS for {array_url} (will build and cache)")
+    elif sig is not None:
+        print(f"  Chunk occupancy cache not read for local array {array_url} (listing it)")
     elif use_cache:
         print(
             f"  Chunk occupancy cache skipped for {array_url} "
@@ -369,7 +382,12 @@ def build_chunk_occupancy(
         )
 
     if use_cache and sig is not None:
-        _save_cached(array_url, sig, occupancy)
+        _save_cached(
+            array_url,
+            sig,
+            occupancy,
+            write_override=publish_override or not is_local,
+        )
 
     return occupancy
 
