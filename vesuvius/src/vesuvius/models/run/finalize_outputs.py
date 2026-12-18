@@ -313,7 +313,10 @@ def finalize_logits(
 
     
     if num_workers is None:
-        num_workers = max(1, mp.cpu_count() // 2)
+        # Half the CPU count, but no more than the CPUs this process may run on (CPU affinity,
+        # e.g. a Slurm allocation; process_cpu_count is Python 3.13+).
+        usable = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+        num_workers = max(1, min(mp.cpu_count() // 2, usable))
     
     print(f"Using {num_workers} worker processes")
 
@@ -606,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--chunk_size', type=str, default=None,
                       help='Spatial chunk size (Z,Y,X) for output Zarr. Comma-separated. If not specified, input chunks will be used.')
     parser.add_argument('--num_workers', type=int, default=None,
-                      help='Number of worker processes for parallel processing. Default: CPU_COUNT // 2')
+                      help='Number of worker processes for parallel processing. Default: CPU_COUNT // 2, at most the CPUs this process may run on')
     parser.add_argument('--quiet', dest='quiet', action='store_true',
                       help='Suppress verbose output')
     parser.add_argument('--num_parts', type=int, default=1,

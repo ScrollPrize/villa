@@ -166,7 +166,7 @@ vesuvius.blend_logits /tmp/logits /tmp/merged_logits.zarr \
 | `output_path` | Destination Zarr for the merged logits.
 | `--sigma_scale` | Controls Gaussian falloff (`patch_size / sigma_scale`, default `8.0`).
 | `--chunk_size` | Spatial chunk size (`Z,Y,X`) for the merged Zarr. Leave unset to auto-pick.
-| `--num_workers` | Number of worker processes. Defaults to `CPU_COUNT - 1`.
+| `--num_workers` | Number of worker processes. Defaults to half the CPU count, at most the CPUs the process may run on (its CPU affinity, e.g. a Slurm allocation or `taskset`). A CPU quota alone (`docker --cpus`, a Kubernetes CPU limit) does not lower it.
 | `--compression_level` | Zarr compression level (0–9, default `1`).
 | `--quiet` | Suppress verbose logging.
 | `--patch_cache_mb` | Memory (MiB) each worker may use to reuse decoded patches across neighbouring chunks, e.g. `256` (default `0`, off). The output is the same either way.
@@ -197,7 +197,7 @@ vesuvius.finalize_outputs /tmp/merged_logits.zarr /tmp/final_output.zarr \
 | `--threshold_value T` | Override the `--threshold` cutoff with `T` in `(0, 1)`. Requires `--threshold`. Binary mode only — rejected in `multiclass` since argmax ignores the cutoff.
 | `--delete_intermediates` | Remove the source logits after a successful run.
 | `--chunk_size` | Spatial chunk size for the output store (`Z,Y,X`). Defaults to the logits chunking.
-| `--num_workers` | Worker processes for finalization (defaults to half of CPU cores).
+| `--num_workers` | Worker processes for finalization. Defaults to half the CPU count, at most the CPUs the process may run on (its CPU affinity, e.g. a Slurm allocation or `taskset`). A CPU quota alone (`docker --cpus`, a Kubernetes CPU limit) does not lower it.
 | `--quiet` | Suppress verbose logging.
 
 Without `--threshold`, binary mode outputs a single softmax foreground channel; multiclass mode writes one channel per class plus an argmax channel. `surface_frame` mode bypasses thresholding entirely and stores orthonormal 9-channel frames in float32.
