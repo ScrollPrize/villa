@@ -66,6 +66,13 @@ Json nativeMetadata(const StoreReader& reader, const ObjectRecord& object, const
         result["family"] = object.track->family;
     }
     if (object.kind == "surface") {
+        // GrowPatch writes these on the selected record. Imports keep them in source.
+        for (const char* key : {"max_gen", "elapsed_time_s"}) {
+            if (const auto value = metadata.find(key); value != metadata.end()) {
+                if (value->is_null()) result.erase(key);
+                else result[key] = *value;
+            }
+        }
         // GrowPatch reads this marker when resuming from a TIFXYZ surface.
         if (const auto anchor = metadata.find("seed_anchor"); anchor != metadata.end())
             result["seed_anchor"] = *anchor;
