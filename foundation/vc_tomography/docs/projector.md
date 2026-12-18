@@ -430,6 +430,12 @@ voxel interpolation. By default the integration skips lines more than six
 standard deviations from a centre. Rendering uses the corresponding point
 cutoff. Set `cutoff=0` for untruncated reference calculations and derivative
 checks. Without a cutoff every component visits every ray or voxel.
+For repeated evaluations, `cached_float=True` on the loss or fit stores
+24 additional bytes per detector subray. It recentres calibrated lines in
+double precision, then evaluates their geometry and exponential in float32.
+Detector sums use fixed-point accumulation and the gradient reduction uses
+double precision. Use the default double-precision evaluation to check
+held-out predictions, especially on large grids or with very narrow axes.
 
 ### Fourier projection for nearly parallel beams
 

@@ -81,6 +81,9 @@ def test_gaussian_quadrature_gradient_and_mask(device):
     y[w == 0] = np.nan
     scans = [P.JointScan(op, y, w, .75), P.JointScan(op, np.zeros_like(y), weight=.25)]
     cost, grad = P.gaussian_loss(scans, g, cutoff=0)
+    cached, approx = P.gaussian_loss(scans, g, cutoff=0, cached_float=True)
+    assert cached == pytest.approx(cost, rel=2.e-6)
+    np.testing.assert_allclose(approx, grad, atol=1.e-7, rtol=2.e-5)
     expect = .5 * np.sum(.75*w*np.nan_to_num(full-y)**2 + .25*full**2, dtype="d")
     assert cost == pytest.approx(expect, rel=2.e-7)
     np.testing.assert_array_equal(grad, P.gaussian_loss(scans, g, cutoff=0)[1])

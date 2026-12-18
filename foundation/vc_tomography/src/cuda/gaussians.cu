@@ -3,6 +3,7 @@
 
 namespace vc_tomography::projection::kernel::gauss::cuda {
 using vc_tomography::cuda::each;
+void run(Cache f, std::size_t n) { each(n, f); }
 void run(Prepare f, std::size_t n) { each(n, f); }
 void run(Forward f, std::size_t n) { each(n, f); }
 void run(Residual f, std::size_t n) { each(n, f); }

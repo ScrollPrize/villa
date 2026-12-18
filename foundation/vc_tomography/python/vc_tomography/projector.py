@@ -309,17 +309,17 @@ def gaussian_volume(grid, components, *, device="auto", cutoff=6.):
     return _core.projection_gaussian_volume(grid, np.ascontiguousarray(components, dtype=np.float64), device, cutoff)
 
 
-def gaussian_loss(scans, components, *, cutoff=6.):
+def gaussian_loss(scans, components, *, cutoff=6., cached_float=False):
     """Return half the weighted sum of squared line errors and its (n, 10) gradient.
 
     Use JointScan inputs with unbinned ray plans. The derivative treats
     the active set at the cutoff as fixed. Use cutoff=0 for smooth checks.
     """
-    return _core.projection_gaussian_loss(list(scans), np.ascontiguousarray(components, dtype=np.float64), cutoff)
+    return _core.projection_gaussian_loss(list(scans), np.ascontiguousarray(components, dtype=np.float64), cutoff, cached_float)
 
 
 def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2., shape_limit=1.,
-                  peak_scale=1., positive=False):
+                  peak_scale=1., positive=False, cached_float=False):
     """Fit an anisotropic Gaussian mixture directly to one or more JointScan inputs.
 
     Use the component layout in gaussian_volume and registered, unbinned ray
@@ -328,11 +328,13 @@ def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2.
     in standard deviations. shape_limit bounds local log scales and shears.
     Set either limit to zero to freeze that group. Signed peaks use a step
     scale of peak_scale. For nonnegative attenuation use positive=True with
-    positive seeds. Returns components, initial_cost, cost, iterations,
+    positive seeds. cached_float stores 24 bytes per subray and evaluates
+    recentered lines in float32. Use the default for reference accuracy.
+    Returns components, initial_cost, cost, iterations,
     evaluations and termination from a limited-memory BFGS solve.
     """
     return _core.projection_fit_gaussians(list(scans), np.ascontiguousarray(initial, dtype=np.float64),
-                                          iterations, cutoff, position_limit, shape_limit, peak_scale, positive)
+                                          iterations, cutoff, position_limit, shape_limit, peak_scale, positive, cached_float)
 
 
 def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None):

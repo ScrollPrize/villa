@@ -20,7 +20,8 @@ struct GaussianLoss {
     double cost = 0;  // half the weighted sum of squared line residuals
     std::vector<Gaussian> gradient;  // derivatives in the input layout
 };
-GaussianLoss gaussian_loss(std::span<const JointScan>, std::span<const Gaussian>, double cutoff = 6);
+GaussianLoss gaussian_loss(std::span<const JointScan>, std::span<const Gaussian>, double cutoff = 6,
+                           bool cached_float = false);
 
 struct GaussianOptions {
     int iterations = 20;
@@ -33,6 +34,9 @@ struct GaussianOptions {
     // peak_scale. Positive mode uses a relative parameter and positive seeds.
     double peak_scale = 1;
     bool positive = false;
+    // Optionally cache recentered, normalized rays and evaluate the line
+    // kernel in float32 (24 bytes per subray). Sums remain double or fixed.
+    bool cached_float = false;
 };
 struct GaussianResult {
     std::vector<Gaussian> components;

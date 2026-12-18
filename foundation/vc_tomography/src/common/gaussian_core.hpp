@@ -6,23 +6,27 @@ namespace vc_tomography::projection::kernel::gauss {
 
 constexpr double sqrt_tau = 2.5066282746310005024;
 
-struct Vector {
-    double x, y, z;
-    HR_HD Vector operator-(Vector b) const { return {x - b.x, y - b.y, z - b.z}; }
-    HR_HD Vector operator*(double a) const { return {a * x, a * y, a * z}; }
-    HR_HD double dot(Vector b) const { return x * b.x + y * b.y + z * b.z; }
-    HR_HD double norm2() const { return dot(*this); }
-    HR_HD Vector cross(Vector b) const { return {y*b.z-z*b.y, z*b.x-x*b.z, x*b.y-y*b.x}; }
+template <class T> struct Vec {
+    T x, y, z;
+    HR_HD Vec operator-(Vec b) const { return {x - b.x, y - b.y, z - b.z}; }
+    HR_HD Vec operator*(T a) const { return {a * x, a * y, a * z}; }
+    HR_HD T dot(Vec b) const { return x * b.x + y * b.y + z * b.z; }
+    HR_HD T norm2() const { return dot(*this); }
+    HR_HD Vec cross(Vec b) const { return {y*b.z-z*b.y, z*b.x-x*b.z, x*b.y-y*b.x}; }
 };
+
+using Vector = Vec<double>;
+using Local = Vec<float>;
+HR_HD Local local(Vector a) { return {float(a.x), float(a.y), float(a.z)}; }
 
 HR_HD Vector vec(const double* a) { return {a[0], a[1], a[2]}; }
 
 struct Component {
     Gaussian g;
     double inverse[6]; // triangular L^-1
-    HR_HD Vector whiten(Vector b) const {
+    template <class T> HR_HD Vec<T> whiten(Vec<T> b) const {
         const auto* m = inverse;
-        return {m[0]*b.x, m[1]*b.x + m[2]*b.y, m[3]*b.x + m[4]*b.y + m[5]*b.z};
+        return {T(m[0])*b.x, T(m[1])*b.x + T(m[2])*b.y, T(m[3])*b.x + T(m[4])*b.y + T(m[5])*b.z};
     }
     HR_HD double radius(Vector axis) const {
         const auto* l = g.v + 4;
@@ -78,6 +82,25 @@ HR_HD Range clipped(double lo, double hi, int n) {
     return {int(::fmax(0., ::fmin(double(n), ::floor(lo)))), int(::fmax(0., ::fmin(double(n), ::ceil(hi) + 1)))};
 }
 
+// Optional cache for repeated fits. Re-centre on the grid in double
+// precision before converting to local float coordinates. Store the
+// closest point to that centre and the direction per unit physical path.
+struct LocalRay { Local p, d; };
+struct Cache {
+    Rays rays;
+    Vector spacing, origin;
+    LocalRay* lines;
+    HR_HD void operator()(std::size_t j) const {
+        const auto i = j / rays.across;
+        const auto pixel = (i / rays.cols / rays.along) * rays.cols + i % rays.cols;
+        const int sample = int(i / rays.cols % rays.along) * rays.across + int(j % rays.across);
+        const Ray r = subray(rays, pixel, sample);
+        const auto p = vec(r.p) - origin, d = vec(r.d);
+        const Vector ds{d.x * spacing.x, d.y * spacing.y, d.z * spacing.z};
+        lines[j] = {local(p - d * (p.dot(d) / d.norm2())), local(d * (1 / ::sqrt(ds.norm2())))};
+    }
+};
+
 struct Projection {
     Rays rays;
     const Frame* frames;
@@ -88,6 +111,8 @@ struct Projection {
     Sum* sums;
     double unit;
     const double* error;
+    Vector origin;
+    const LocalRay* lines;
 
     HR_HD Range span(const Component& c, std::size_t i, Vector center) const {
         const Range all{0, rays.cols};
@@ -111,36 +136,58 @@ struct Projection {
     // unit direction n. Along the line the normalized density is N(h, nn^T).
     // Its first and second raw moments suffice for all nine shape/pose
     // derivatives. Apply L^-T to the accumulated moments once on the host.
+    template <bool Gradient, class T>
+    HR_HD void add(const Component& c, std::size_t pixel, Gaussian& m, Vec<T> offset,
+                   Vec<T> direction, T step2) const {
+        const auto w = c.whiten(offset), d = c.whiten(direction);
+        const T inv = T(1) / d.norm2();
+        const auto h = w - d * (w.dot(d) * inv);
+        const T q = h.norm2();
+        if (cutoff && q > T(cutoff * cutoff)) return;
+        T value;
+        if constexpr (sizeof(T) == sizeof(float)) value = ::sqrtf(step2 * inv) * ::expf(-.5f * q);
+        else value = ::sqrt(step2 * inv) * ::exp(-.5 * q);
+        const double b = length * value;
+        if constexpr (!Gradient) {
+            scatter(sums + pixel, c.g.v[0] * b / unit);
+        } else {
+            const double s = b * error[pixel];
+            m.v[0] += s;
+            m.v[1] += s * h.x; m.v[2] += s * h.y; m.v[3] += s * h.z;
+            m.v[4] += s * (h.x*h.x + d.x*d.x*inv);
+            m.v[5] += s * (h.y*h.x + d.y*d.x*inv);
+            m.v[6] += s * (h.y*h.y + d.y*d.y*inv);
+            m.v[7] += s * (h.z*h.x + d.z*d.x*inv);
+            m.v[8] += s * (h.z*h.y + d.z*d.y*inv);
+            m.v[9] += s * (h.z*h.z + d.z*d.z*inv);
+        }
+    }
+
     template <bool Gradient>
     HR_HD void row(const Component& c, std::size_t i, Gaussian& m) const {
         const Vector center = vec(c.g.v + 1);
         const auto range = span(c, i, center - vec(rays.rows[i].p));
         const auto offset = (i / rays.along) * rays.cols;
         const int sample = int(i % rays.along) * rays.across;
-        for (int j = range.begin; j < range.end; ++j) {
-            const auto pixel = offset + j;
-            if constexpr (Gradient) if (!error[pixel]) continue;
-            for (int k = 0; k < rays.across; ++k) {
-                const auto r = subray(rays, pixel, sample + k);
-                const auto w = c.whiten(vec(r.p) - center), d = c.whiten(vec(r.d));
-                const double inv = 1. / d.norm2();
-                const Vector h = w - d * (w.dot(d) * inv);
-                const double q = h.norm2();
-                if (cutoff && q > cutoff * cutoff) continue;
-                const Vector step{r.d[0]*spacing.x, r.d[1]*spacing.y, r.d[2]*spacing.z};
-                const double b = length * ::sqrt(step.norm2() * inv) * ::exp(-.5 * q);
-                if constexpr (!Gradient) {
-                    scatter(sums + pixel, c.g.v[0] * b / unit);
-                } else {
-                    const double s = b * error[pixel];
-                    m.v[0] += s;
-                    m.v[1] += s * h.x; m.v[2] += s * h.y; m.v[3] += s * h.z;
-                    m.v[4] += s * (h.x*h.x + d.x*d.x*inv);
-                    m.v[5] += s * (h.y*h.x + d.y*d.x*inv);
-                    m.v[6] += s * (h.y*h.y + d.y*d.y*inv);
-                    m.v[7] += s * (h.z*h.x + d.z*d.x*inv);
-                    m.v[8] += s * (h.z*h.y + d.z*d.y*inv);
-                    m.v[9] += s * (h.z*h.z + d.z*d.z*inv);
+        if (lines) {
+            const auto relative = local(center - origin);
+            const auto first = i * rays.cols;
+            for (int j = range.begin; j < range.end; ++j) {
+                const auto pixel = offset + j;
+                if constexpr (Gradient) if (!error[pixel]) continue;
+                for (int k = 0; k < rays.across; ++k) {
+                    const auto r = lines[(first + j) * rays.across + k];
+                    add<Gradient>(c, pixel, m, r.p - relative, r.d, 1.f);
+                }
+            }
+        } else {
+            for (int j = range.begin; j < range.end; ++j) {
+                const auto pixel = offset + j;
+                if constexpr (Gradient) if (!error[pixel]) continue;
+                for (int k = 0; k < rays.across; ++k) {
+                    const auto r = subray(rays, pixel, sample + k);
+                    const Vector step{r.d[0]*spacing.x, r.d[1]*spacing.y, r.d[2]*spacing.z};
+                    add<Gradient>(c, pixel, m, vec(r.p) - center, vec(r.d), step.norm2());
                 }
             }
         }
@@ -197,6 +244,7 @@ struct Render {
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
 void run(Prepare, std::size_t);
+void run(Cache, std::size_t);
 void run(Forward, std::size_t);
 void run(Residual, std::size_t);
 void run(Render, std::size_t);
