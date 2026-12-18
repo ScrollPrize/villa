@@ -687,16 +687,28 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
         std::vector<Dense> ends{dense.front(), dense.back()};
         for (int64_t n = 0; n < N; ++n) {
             const double row = double(n / C), column = double(n % C);
-            double least = never, side = 0;
-            const auto piece = [&](double r0, double c0, double r1, double c1) {
+            double least = never, side = 0, nearAlong = 0;
+            int64_t nearPiece = -1;
+            const auto piece = [&](double r0, double c0, double r1, double c1, int64_t k) {
                 const double dr = r1 - r0, dc = c1 - c0, along = std::clamp(((row - r0) * dr + (column - c0) * dc) / (dr * dr + dc * dc), 0., 1.);
                 const double away = std::hypot(row - r0 - along * dr, column - c0 - along * dc);
-                if (away < least) { least = away; side = dr * (column - c0) - dc * (row - r0); }
+                if (away < least) { least = away; side = dr * (column - c0) - dc * (row - r0); nearPiece = k; nearAlong = along; }
             };
-            for (int64_t k = 0; k + 1 < P; ++k) piece(line[size_t(k)].row, line[size_t(k)].column, line[size_t(k + 1)].row, line[size_t(k + 1)].column);
+            for (int64_t k = 0; k + 1 < P; ++k) piece(line[size_t(k)].row, line[size_t(k)].column, line[size_t(k + 1)].row, line[size_t(k + 1)].column, k);
             const double far = double(R + C);
-            piece(ends[0].row - far * ends[0].tr, ends[0].column - far * ends[0].tc, ends[0].row, ends[0].column);
-            piece(ends[1].row, ends[1].column, ends[1].row + far * ends[1].tr, ends[1].column + far * ends[1].tc);
+            piece(ends[0].row - far * ends[0].tr, ends[0].column - far * ends[0].tc, ends[0].row, ends[0].column, -1);
+            piece(ends[1].row, ends[1].column, ends[1].row + far * ends[1].tr, ends[1].column + far * ends[1].tc, -1);
+            // Nearest to a corner of the line (a point two of its pieces share): the corner's side, by the sum of the
+            // two pieces' unit normals. One piece's side alone splits what lies beyond a sharp corner in two, and the
+            // half on its wrong side would be a finger of the other surface's samples out from the corner.
+            if (const int64_t v = nearPiece < 0 ? -1 : nearAlong <= 0 ? nearPiece : nearAlong >= 1 ? nearPiece + 1 : -1; v > 0 && v + 1 < P) {
+                const Point& a = line[size_t(v - 1)]; const Point& b = line[size_t(v)]; const Point& c = line[size_t(v + 1)];
+                const double l0 = std::hypot(b.row - a.row, b.column - a.column), l1 = std::hypot(c.row - b.row, c.column - b.column);
+                if (l0 > 1e-9 && l1 > 1e-9) {
+                    const double nr = -(b.column - a.column) / l0 - (c.column - b.column) / l1, nc = (b.row - a.row) / l0 + (c.row - b.row) / l1;
+                    if (std::hypot(nr, nc) > 1e-9) side = nr * (row - b.row) + nc * (column - b.column);
+                }
+            }
             second[size_t(n)] = side >= 0;
         }
     }
