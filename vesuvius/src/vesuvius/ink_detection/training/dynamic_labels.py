@@ -88,7 +88,9 @@ def load_frozen_ink_model(
 
     source = Path(checkpoint_path)
     payload = load_checkpoint(source)
-    config = config_from_checkpoint(payload, source=source)
+    # The teacher only predicts, so a stored loss this version cannot train
+    # with must not stop it loading (same rule as flat and native inference).
+    config = config_from_checkpoint(payload, source=source, for_inference=True)
     model = make_model(config)
     _, state = select_inference_weights(payload, source=source)
     load_model_state(model, state)
