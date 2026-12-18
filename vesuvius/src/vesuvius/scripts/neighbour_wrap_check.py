@@ -189,8 +189,9 @@ def batch(root: Path | str, out: Path | str, voxel_um: float, pad_vx: float = 30
 
     Neighbours: when every folder name carries a winding label (wNNN), the windings at +-step, with step = 1 if any two
     labels are consecutive, else 2; otherwise every other surface whose bounding box overlaps (padded by `pad_vx`).
-    coincident = nearest neighbour <= 4 vx; patch = 8-connected coincident nodes >= 2.5 mm2. dup_of = the neighbour
-    sharing the most patch area, dup_pct = that area / the surface's area (a lower bound), dup_flag = DUP at >= 50 %.
+    coincident = nearest neighbour <= 4 vx; patch = 8-connected coincident nodes >= 2.5 mm2. Duplicates are per pair:
+    for each neighbour alone, the surface's coincident patches with it are summed; dup_of = the neighbour with the largest
+    share, dup_pct = that area / the surface's area (a lower bound), dup_flag = DUP at >= 50 %.
     Writes batch.csv, patches.csv and duplicates.csv into `out`.
     """
     root, out = Path(root), Path(out)
@@ -228,16 +229,21 @@ def batch(root: Path | str, out: Path | str, voxel_um: float, pad_vx: float = 30
         dist, _, which = neighbour_offsets(G, valid, [trees[t] for t in nb])
         sx, sy = node_spacing(G, valid)
         cell_mm2 = sx * sy * (voxel_um * 1e-3) ** 2
+        shared: Counter = Counter()  # per pair: patches (>= 2.5 mm2) of s coincident with t ALONE, so one region touching two
+        for t in nb:                 # neighbours is not credited twice or to the wrong one
+            d_t, _, _ = neighbour_offsets(G, valid, [trees[t]])
+            lab_t, n_t = label((d_t <= COINCIDENT_VX) & valid, structure=np.ones((3, 3)))
+            if n_t:
+                sizes = np.bincount(lab_t.ravel())[1:] * cell_mm2
+                shared[t] = float(sizes[sizes >= MIN_PATCH_MM2].sum())
         co = (dist <= COINCIDENT_VX) & valid
         lab, n = label(co, structure=np.ones((3, 3)))
-        shared: Counter = Counter()
         for k in range(1, n + 1):
             m = lab == k
             area = m.sum() * cell_mm2
             if area < MIN_PATCH_MM2:
                 continue
-            t = nb[Counter(which[m]).most_common(1)[0][0]]
-            shared[t] += area
+            t = nb[Counter(which[m]).most_common(1)[0][0]]  # patches.csv: the nearest neighbour over most of the patch
             rr, cc = np.argwhere(m).mean(0)
             x, y, z = G[m].mean(0)
             patches.append(dict(segment=s, row=round(float(rr), 1), col=round(float(cc), 1), area_mm2=round(float(area), 2),

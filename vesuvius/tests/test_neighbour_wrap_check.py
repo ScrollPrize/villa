@@ -86,3 +86,17 @@ def test_batch_refuses_mixed_sets(tmp_path):
     _write_tifxyz(root / "B_w002", G + 14.0 * nwc.surface_normals(G))
     with pytest.raises(SystemExit):
         nwc.batch(root, tmp_path / "o", voxel_um=8.0)
+
+
+def test_batch_dup_share_is_per_pair(tmp_path):
+    """One mesh touching two others in the same region must not credit the union to one pair."""
+    G = _curved_sheet()
+    N = nwc.surface_normals(G)
+    root = tmp_path / "set"
+    root.mkdir()
+    _write_tifxyz(root / "a", G)
+    _write_tifxyz(root / "b", G[:, :40] + 1.0 * N[:, :40])   # left half of a, 1 vx away
+    _write_tifxyz(root / "c", G[:, 30:] - 1.0 * N[:, 30:])   # right part of a, 1 vx away, overlapping b's region
+    a = {r["segment"]: r for r in nwc.batch(root, tmp_path / "out", voxel_um=8.0)}["a"]
+    assert a["coinc_pct"] > 95
+    assert 40 <= a["dup_pct"] <= 70 and a["dup_of"] == "c"
