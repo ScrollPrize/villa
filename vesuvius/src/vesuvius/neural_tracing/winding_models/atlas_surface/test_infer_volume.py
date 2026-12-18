@@ -785,3 +785,56 @@ def test_normalize_ct_and_infer_training_parity(tmp_path):
 
 
 
+def test_sheet_graph_sync_phase_does_not_depend_on_tile_order(tmp_path, monkeypatch):
+    """The written phase must not change with the order the tiles come in (worker count, spec order)."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    vol, side, overlap = (192, 500, 500), 192, 38
+    specs = IV.build_tile_specs(vol, (0, 0, 0) + vol, side=side, stride=side - overlap, chunk_size=128)
+    assert len(specs) > 1
+    rng = np.random.default_rng(0)
+    h, w = vol[1] // 2, vol[2] // 2
+    cy, cx = h / 2 + 0.3, w / 2 - 0.2
+    tdir = tmp_path / "tiles"
+    tdir.mkdir()
+    for sp in specs:
+        (oz, oy, ox), _ = IV._half_tile_geom(sp)
+        zz, yy, xx = np.meshgrid(
+            np.arange(96) + oz, np.arange(96) + oy, np.arange(96) + ox, indexing="ij"
+        )
+        r = np.hypot(yy - cy, xx - cx)
+        th = np.mod(np.arctan2(yy - cy, xx - cx), 2.0 * math.pi)
+        # One spiral; each tile carries its own integer winding offset, as real tiles do.
+        u = (-r / 7.0 + th / (2.0 * math.pi) + 0.01 * zz / 96).astype(np.float32)
+        u = u + np.float32(rng.integers(-3, 4))
+        band = np.exp(-0.5 * (np.sin(math.pi * u) / 0.25) ** 2)
+        fg = (r >= 8) & (r <= min(h, w) / 2 - 4)
+        IV._save_phase_tile(tdir / f"t{sp.idx:07d}.bin", u, (band * 255).astype(np.uint8), fg)
+
+    solve = SGS.solve_convex_sheet_graph
+    windings: list[dict[int, list[int]]] = []
+
+    def solve_and_record(*args, **kwargs):
+        out = solve(*args, **kwargs)
+        w_n = np.asarray(out[0])
+        windings.append(
+            {int(t[0]): w_n[t[14] : t[14] + t[15]].tolist() for t in SGS._F_CTX["tiles_meta"]}
+        )
+        return out
+
+    monkeypatch.setattr(SGS, "solve_convex_sheet_graph", solve_and_record)
+
+    def run(tag, sp_list):
+        out = tmp_path / f"{tag}.zarr"
+        SGS.reconstruct_sheet_graph_phase_zarr(
+            sp_list, {"signs": {}, "active_tile_ids": []}, tdir, None, out,
+            vol_shape=vol, side=side, overlap=overlap, workers=1, work_dir=tmp_path / f"wd_{tag}",
+        )
+        return np.asarray(open_zarr(str(out))[:])
+
+    forward = run("forward", specs)
+    backward = run("backward", specs[::-1])
+    # Same windings per tile, so any difference below comes from writing the phase.
+    assert windings[0] == windings[1]
+    assert np.count_nonzero(forward) > 0
+    assert np.array_equal(forward, backward), f"{np.count_nonzero(forward != backward)} samples differ"
