@@ -194,6 +194,9 @@ inline void seamShared(const SeamSamples& a, const SeamSamples& b, const SeamStr
     out.from = std::clamp<int64_t>(int64_t(std::ceil((-seam.ahead - out.plain[1]) / double(stride))), 0, samples.columns - 3);
 }
 
+// The version of the seams' results (fitSeam, seamShared, seamShare and what they take) in the seam cache
+// (WindingStitchOptions::seamCache): raised with every change of what they compute, so that no older result is read.
+constexpr std::uint64_t seamCacheVersion = 1;
 // Samples around a sample only one surface has within which the other's share is gone (seamShare).
 constexpr int64_t seamMargin = 2;
 // The seam line (seamShare; local/seam_line_task.md has the design). Half widths in samples.

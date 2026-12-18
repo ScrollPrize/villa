@@ -280,7 +280,17 @@ struct WindingStitchOptions {
     double flatRate = .01, flatSurfaceRate = .001, flatSmooth = 100;
     std::int64_t flatPiece = 0, flatOverlap = 256, flatCoarse = 4;
     int flatRounds = 1;
+    // Where the flattening finds a seam's places closed or turned over (no map of the second surface has them), or
+    // the pull leaves the second's map more than flatNear from them, those places are not held and the seam's samples
+    // around them are cut (holes of the stitched surface, told per seam: WindingStitchSeam::turnedCut, farCut); false:
+    // the first an error, the second tried again.
+    bool flatCutSeam = true;
     int device = -1;
+    // A folder of the seams' results (`fit_<key>.seam`: a seam's shift and distances; `line_<key>.seam`: also its line,
+    // share and cuts), each keyed by what it is computed from (its surfaces' points, their overlap, the options and
+    // the seam code's version, seamCacheVersion): a seam found there is read, not computed again; one computed is
+    // written there. Empty: none.
+    std::string seamCache;
     std::size_t workers = 32;
     std::function<void(const std::string&)> tell;
 };
@@ -303,6 +313,9 @@ struct WindingStitchSeam {
     // surface's share to be gone before its points end): the stitched surface has no point around them; the samples
     // still so after the cuts (none), the first and last row with one (rows of the first surface's grid; -1: none).
     std::int64_t cut = 0, tight = 0; std::array<std::int64_t, 2> tightRows{-1, -1};
+    // The samples cut where the seam's places on the second surface were closed or turned over, or left too far by
+    // the pull (flatCutSeam).
+    std::int64_t turnedCut = 0, farCut = 0;
     // Per sample of the shared part (rows x columns, from the first surface's column firstColumn): the distance between
     // the two surfaces (voxels; -1 the first alone, -2 the second alone, -3 neither, -4 an end of each), the second's
     // share, whether cut.
@@ -325,6 +338,7 @@ struct WindingStitchMap { std::array<std::int64_t, 2> corners{}, off{}, turned{}
 struct WindingStitchReport {
     std::vector<WindingStitchSeam> seams; std::vector<std::array<double, 3>> metric; std::vector<WindingStitchStage> stages; std::vector<WindingStitchMap> maps;
     double fitSeconds = 0, lineSeconds = 0, placeSeconds = 0, flatSeconds = 0;
+    std::int64_t fitsRead = 0, fitsComputed = 0, linesRead = 0, linesComputed = 0;  // WindingStitchOptions::seamCache
 };
 WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<std::int64_t>& first, double step,
                                      const WindingStitchOptions& options = {}, WindingStitchReport* report = nullptr);

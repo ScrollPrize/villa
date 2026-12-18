@@ -29,14 +29,17 @@ class StitchCuda {
 public:
     StitchCuda(const std::vector<SeamSurface>& surfaces, int device);
     ~StitchCuda();
-    // fitSeam (geometry/WindingSeamKernels.hpp) of every seam: seam k is of surfaces k and k + 1.
-    std::vector<SeamOutcome> fit(const std::vector<SeamStrip>& seams, const SeamOptions& options) const;
+    // fitSeam (geometry/WindingSeamKernels.hpp) of every seam (`only` not empty: of those it marks; the others are left
+    // empty): seam k is of surfaces k and k + 1.
+    std::vector<SeamOutcome> fit(const std::vector<SeamStrip>& seams, const SeamOptions& options, const std::vector<uint8_t>& only = {}) const;
     // flattenSections (geometry/WindingFlattenKernels.hpp): section k is surface k; `shift`, `share`, `meet` and `cut`: seam
-    // k's (FlatSection's), put on the device here.
+    // k's (FlatSection's), put on the device here; `cutSeam` (flattenSections) is told of the samples cut, which are
+    // cut on the device here.
     // The surfaces leave the device once the stitched surface is read from them: nothing else of this after it.
     SeamGrid flatten(std::vector<FlatSection> sections, const std::vector<std::vector<float>>& shift, const std::vector<std::vector<float>>& share,
                      const std::vector<std::vector<float>>& meet, const std::vector<std::vector<float>>& cut, SeamGrid flat, const FlatOptions& options, std::vector<FlatStage>& stages, std::vector<FlatMapChecked>& checked,
-                     const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid) const;
+                     const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid,
+                     const std::function<void(const FlatSamples&, int)>& cutSeam = {}) const;
 private:
     struct Held;
     std::unique_ptr<Held> held_;

@@ -40,9 +40,31 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace vc::geometry::winding_field {
+
+// Progress of a stage told through `tell` (at most every `every` seconds, and at its end): how many of how many,
+// the seconds so far and about how many more at the rate so far. Callable from several threads.
+struct FlatProgress {
+    std::function<void(const std::string&)> tell; std::string what; int64_t total = 0; double every = 30;
+    std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now(), last = began;
+    std::mutex lock;
+    FlatProgress(std::function<void(const std::string&)> tell, std::string what, int64_t total) : tell(std::move(tell)), what(std::move(what)), total(total) {}
+    void operator()(int64_t done) {
+        if (!tell) return;
+        const std::lock_guard<std::mutex> held(lock);
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - last).count() < every && done < total) return;
+        last = now;
+        const double so = std::chrono::duration<double>(now - began).count();
+        tell("progress: " + what + ": " + std::to_string(done) + " of " + std::to_string(total) + ", " + std::to_string(int64_t(so)) + " s so far, about " +
+             std::to_string(int64_t(done > 0 ? so / double(done) * double(total - done) : 0.)) + " s left");
+    }
+};
 
 // A section: its points; its affine map (the place on its grid of a flat point: `back` times the point and
 // `backAt`); its metric (rows x rows, rows x columns, columns x columns: the squared flat length of a step along its
@@ -242,7 +264,7 @@ struct FlatHeld {
 // The sections' maps: the weight the nodes of the part shared are pulled to the seam's places with, at the start and
 // at the end of the pull; how far (points of the section's grid) the pull may leave a node from its place before it
 // is held there; how often the fit is tried.
-constexpr double flatPull[2] = {1e-6, 1e5}, flatNear = .01;
+constexpr double flatPull[2] = {1e-6, 1e5}, flatNear = .05;
 constexpr int flatTries = 4;
 // Points before the first node of a row (and of the rows as near) in the next seam's band from which a section's map is held.
 constexpr int64_t flatHeldBefore = 8;
@@ -454,6 +476,18 @@ template<class Shapes> struct FlatFitSeamTurned {
         return 1e300;
     }
 };
+// How far a pulled node is from where it is pulled to (points; 0 at the others).
+template<class Shapes> struct FlatFitFarAt {
+    FlatFit<Shapes> fit; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = sqrt(-FlatFitFar<Shapes>{fit}(n)); }
+};
+// 1 at the nodes FlatFitSeamTurned finds, else 0.
+template<class Shapes> struct FlatFitSeamTurnedAt {
+    FlatFit<Shapes> fit; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = FlatFitSeamTurned<Shapes>{fit}(n) < 1e300 ? 1. : 0.; }
+};
+// Seams' samples: per sample its seam and its number among that seam's samples.
+using FlatSamples = std::vector<std::pair<int64_t, int64_t>>;
 // The fitted positions less `ref`.
 template<class Shapes> struct FlatFitOff {
     FlatFit<Shapes> fit; double* out;
@@ -873,7 +907,9 @@ template<class B> struct FlatPieces {
     // The levels below the coarse ones, piece by piece (all pieces as many columns: the last starts where it ends at
     // the frame's end). Returns how many pieces.
     int pieces() {
-        const int64_t size = std::min(options.piece, padded.columns - 1);
+        const int64_t size = std::min(options.piece, padded.columns - 1), span = padded.columns - 1;
+        const int64_t expected = span <= size ? 1 : 1 + (span - size + (size - options.overlap) - 1) / (size - options.overlap);
+        FlatProgress progress(tell, "output's map's pieces, steps", expected * options.surfaceSteps);
         int count = 0;
         for (int64_t first = 0;; ++count) {
             const int64_t last = first + size, held = first > 0 ? flatHeld * options.coarse : 0;
@@ -883,7 +919,8 @@ template<class B> struct FlatPieces {
                 here.at(*this, first, held);
                 const int64_t nodes = here.grid.rows * here.grid.columns;
                 const auto turned = [&] { return backend.sum(nodes, FlatFitEnergy<FlatSheetShapes<float>>{here.fit, 3}); };
-                const int done = here.levels.descend(0, options.surfaceSteps, rate, true, [&] { seen.clear(); backend.each(nodes, FlatFitSlope<FlatSheetShapes<float>>{here.fit, here.levels[0].slope.data(), seen.flag.data()}); },
+                int64_t step = 0;
+                const int done = here.levels.descend(0, options.surfaceSteps, rate, true, [&] { progress(int64_t(count) * options.surfaceSteps + step++); seen.clear(); backend.each(nodes, FlatFitSlope<FlatSheetShapes<float>>{here.fit, here.levels[0].slope.data(), seen.flag.data()}); },
                                                      1e300, [&](int) { return seen.any(); }, depth);
                 const double now = turned();
                 if (done == options.surfaceSteps && !(now > 0)) { here.store(*this); break; }
@@ -906,7 +943,10 @@ template<class B> struct FlatPieces {
         for (size_t l = 0; l < wide->size(); ++l) { start.push_back(backend.template array<double>(2 * (*wide)[l].nodes)); backend.each(2 * (*wide)[l].nodes, FlattenCopy<double>{(*wide)[l].own.data(), start[l].data()}); }
         double rate = options.surfaceRate;
         for (int tried = 1;; ++tried) {
+            FlatProgress progress(tell, "output's map's coarse grids against all points, try " + std::to_string(tried) + ", steps", options.surfaceSteps);
+            int64_t step = 0;
             const int done = wide->descend(0, options.surfaceSteps, rate, false, [&] {
+                progress(step++);
                 seen.clear();
                 for (int64_t from = 0; from < coarse.columns; from += columns) {
                     const int64_t to = std::min(from + columns, coarse.columns), first = std::clamp<int64_t>(from - 1, 0, coarse.columns - 1 - cells);
@@ -1028,9 +1068,11 @@ template<class B> SeamGrid flatOutput(B& backend, const FlatMaps& maps, SeamGrid
 // returns its rows and columns. `checked`: per section, the check of its map (FlatMapCheck); a map with corners off
 // is told as a warning, one with corners closed or turned over is an error. `release`: called once the stitched
 // surface is read at the frame's points: the sections on the backend are not read after it (flatOutput), and may go.
+// `cutSeam`: cuts seams' samples where their places are closed or turned over, or where the pull leaves nodes too far
+// from them (see below; the reason: 0, 1); none: the first an error, the second tried again.
 template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sections, const std::vector<FlatSection>& known, SeamGrid flat, const FlatOptions& options,
                                            std::vector<FlatStage>& stages, std::vector<FlatMapChecked>& checked, const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid,
-                                           const std::function<void()>& release = {})
+                                           const std::function<void()>& release = {}, const std::function<void(const FlatSamples&, int)>& cutSeam = {})
 {
     if (options.cell < 1 || options.cell > flatCell) throw std::invalid_argument("flattenSections: the finest grids' nodes are not 1 to 4 points apart");
     const int64_t count = int64_t(known.size());
@@ -1112,15 +1154,59 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
             if (!all.empty()) throw std::runtime_error(all);
             if (tell && !rooms.empty()) tell("flatten: sections' maps, least room between the seam before and the part held for the next seam, points, per section between two seams: " + rooms);
         }
-        const auto affine = backend.upload(ref); const auto to = backend.upload(target); const auto rules = backend.upload(rule); const auto rulesHeld = backend.upload(ruleHeld);
+        // Seam's nodes taken out of the seam (`cutSeam`, its reason: 0 closed or turned over, 1 too far): neither
+        // pulled nor held there, free as the nodes beyond the seam; and the samples of the seam before around them
+        // (those FlatSection::gone reads there) cut (cutSeam marks them in the seams' cuts: the stitched surface has no
+        // point there).
+        const auto drop = [&](const std::vector<int64_t>& nodes, int reason) {
+            const FlatMaps none{};
+            FlatSamples samples;
+            for (const int64_t n : nodes) {
+                if (!inSeam[size_t(n)]) continue;
+                inSeam[size_t(n)] = 0;
+                for (int x = 0; x < 2; ++x) target[2*n + x] = ref[2*n + x];
+                rule[2*n] = ruleHeld[2*n] = rule[2*n + 1] = ruleHeld[2*n + 1] = 0.;
+                const int64_t s = flatPart(grids.data(), count, n), local = n - grids[size_t(s)].first, columns = grids[size_t(s)].grid.columns;
+                const FlatSection& a = known[size_t(s - 1)];
+                const double flat[2] = {double(known[size_t(s)].low[0] + local / columns * options.cell), double(known[size_t(s)].low[1] + local % columns * options.cell)};
+                double theirs[2];
+                none.affine(a, flat, theirs);
+                if (!(theirs[0] >= 0) || !(theirs[1] >= double(a.origin)) || theirs[0] > double((a.samples.rows - 1) * a.stride) || theirs[1] > double(a.origin + (a.samples.columns - 1) * a.stride)) continue;
+                const int64_t i = a.around(theirs);
+                for (const int64_t j : {i, i + 1, i + a.samples.columns, i + a.samples.columns + 1}) samples.push_back({s - 1, j});
+            }
+            std::sort(samples.begin(), samples.end());
+            samples.erase(std::unique(samples.begin(), samples.end()), samples.end());
+            cutSeam(samples, reason);
+        };
+        // The seam's places closed or turned over (no map has them; FlatFitSeamTurned on the places as targets): with
+        // `cutSeam`, every node of such a quad taken out of the seam (drop) before the fit. A quad counts only where all
+        // its nodes are the seam's, so none is left. Else an error.
+        {
+            const auto targets = backend.upload(target), bases = backend.upload(ref), pulls = backend.upload(rule);
+            const FlatFit<FlatFrameShapes> placed{{sections, double(options.cell)}, parts.data(), count, {bases.data(), nullptr, pulls.data(), targets.data()}, 0., options.smooth};
+            if (const double first = backend.least(total, FlatFitSeamTurned<FlatFrameShapes>{placed}); first < double(total)) {
+                if (!cutSeam) {
+                    const int64_t n = int64_t(first), k = flatPart(grids.data(), count, n), local = n - grids[size_t(k)].first;
+                    throw std::runtime_error("flattenSections: the seam's places of section " + std::to_string(k) + " (in order) are closed or turned over: no map has them; first at frame row " +
+                                             std::to_string(known[size_t(k)].low[0] + local / grids[size_t(k)].grid.columns * options.cell) + ", column " + std::to_string(known[size_t(k)].low[1] + local % grids[size_t(k)].grid.columns * options.cell));
+                }
+                auto found = backend.template array<double>(total);
+                backend.each(total, FlatFitSeamTurnedAt<FlatFrameShapes>{placed, found.data()});
+                std::vector<double> turned(static_cast<size_t>(total));
+                backend.fetch(found, turned.size(), turned.data());
+                std::vector<int64_t> nodes;
+                for (int64_t m = 0; m < total; ++m) if (turned[size_t(m)] > 0) {
+                    const int64_t columns = grids[size_t(flatPart(grids.data(), count, m))].grid.columns;
+                    for (const int64_t n : {m, m + 1, m + columns, m + columns + 1}) nodes.push_back(n);
+                }
+                drop(nodes, 0);
+            }
+        }
+        auto affine = backend.upload(ref), to = backend.upload(target), rules = backend.upload(rule), rulesHeld = backend.upload(ruleHeld);
         // The pulled fit: from the affine map, pulled to the seam's places. The held one: the seam's nodes at their places.
         FlatFit<FlatFrameShapes> pulled{{sections, double(options.cell)}, parts.data(), count, {affine.data(), nullptr, rules.data(), to.data()}, 0., options.smooth};
         FlatFit<FlatFrameShapes> fit{{sections, double(options.cell)}, parts.data(), count, {to.data(), nullptr, rulesHeld.data(), affine.data()}, 0., options.smooth};
-        if (const double first = backend.least(total, FlatFitSeamTurned<FlatFrameShapes>{pulled}); first < double(total)) {
-            const int64_t n = int64_t(first), k = flatPart(grids.data(), count, n), local = n - grids[size_t(k)].first;
-            throw std::runtime_error("flattenSections: the seam's places of section " + std::to_string(k) + " (in order) are closed or turned over: no map has them; first at frame row " +
-                                     std::to_string(known[size_t(k)].low[0] + local / grids[size_t(k)].grid.columns * options.cell) + ", column " + std::to_string(known[size_t(k)].low[1] + local % grids[size_t(k)].grid.columns * options.cell));
-        }
         int steps = std::max(5, options.spanSteps); double rate = options.rate;
         for (int tried = 1;; ++tried) {
             Pyramid<B> levels(backend, windows, options.cell);
@@ -1138,17 +1224,34 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
             };
             const int ramp = steps * 4 / 5, after = std::max(5, steps / 4);
             int step = 0;
+            FlatProgress progress(tell, "sections' maps, try " + std::to_string(tried) + ", steps of the pull and the hold", steps + after);
             int done = levels.descend(0, steps, rate, true, [&] {
+                progress(step);
                 pulled.pull = flatPull[0] * std::pow(flatPull[1] / flatPull[0], std::min(1., double(step++) / double(ramp)));
                 backend.each(total, FlatFitSlope<FlatFrameShapes>{pulled, levels[0].slope.data()});
             }, 1e300, closed(pulled));
             double far = 0;
             if (done < steps || sum(pulled, 3) > 0) { corner = true; why = "a corner closed or turned over by step " + std::to_string(done) + " of the pull" + where(pulled, 3); }
-            else if (far = std::sqrt(-backend.least(total, FlatFitFar<FlatFrameShapes>{pulled})); far > flatNear) why = "the pull left a node " + std::to_string(far) + " points from the seam's place" + where(pulled, 7);
+            else if (far = std::sqrt(-backend.least(total, FlatFitFar<FlatFrameShapes>{pulled})); far > flatNear) {
+                // With `cutSeam`: the nodes the pull left more than flatNear from their places taken out of the seam
+                // (drop), at once; else again.
+                if (cutSeam) {
+                    auto found = backend.template array<double>(total);
+                    backend.each(total, FlatFitFarAt<FlatFrameShapes>{pulled, found.data()});
+                    std::vector<double> off(static_cast<size_t>(total));
+                    backend.fetch(found, off.size(), off.data());
+                    std::vector<int64_t> nodes;
+                    for (int64_t n = 0; n < total; ++n) if (off[size_t(n)] > flatNear) nodes.push_back(n);
+                    drop(nodes, 1);
+                    to = backend.upload(target); rules = backend.upload(rule); rulesHeld = backend.upload(ruleHeld);
+                    pulled.at.rule = rules.data(); pulled.at.ref = to.data(); fit.at.base = to.data(); fit.at.rule = rulesHeld.data();
+                    far = std::sqrt(-backend.least(total, FlatFitFar<FlatFrameShapes>{pulled}));
+                } else why = "the pull left a node " + std::to_string(far) + " points from the seam's place" + where(pulled, 7);
+            }
             if (why.empty()) {
                 levels.hold(rulesHeld.data(), 2);
                 if (sum(fit, 3) > 0) { corner = true; why = "a corner closed or turned over as the seam's nodes were held" + where(fit, 3); }
-                else if (done = levels.descend(0, after, rate, true, [&] { backend.each(total, FlatFitSlope<FlatFrameShapes>{fit, levels[0].slope.data()}); }, 1e300, closed(fit)); done < after || sum(fit, 3) > 0) { corner = true; why = "a corner closed or turned over by step " + std::to_string(done) + " with the seam's nodes held" + where(fit, 3); }
+                else if (done = levels.descend(0, after, rate, true, [&] { progress(step++); backend.each(total, FlatFitSlope<FlatFrameShapes>{fit, levels[0].slope.data()}); }, 1e300, closed(fit)); done < after || sum(fit, 3) > 0) { corner = true; why = "a corner closed or turned over by step " + std::to_string(done) + " with the seam's nodes held" + where(fit, 3); }
             }
             const std::string with = std::to_string(steps) + " steps, rate " + std::to_string(rate);
             if (why.empty()) {

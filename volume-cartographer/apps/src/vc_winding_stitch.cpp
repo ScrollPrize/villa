@@ -16,11 +16,15 @@
 //   seam_stride, seam_pad, seam_steps, seam_rate   WindingStitchOptions (seamSteps, seamRate)
 //   seam_smooth   WindingStitchOptions::smooth in voxels (16 points)
 //   seam_holes    true: a seam line that cuts samples away from the surfaces' ends (a hole of the stitched surface) is no error (false)
+//   seam_cache    a folder of the seams' results, each keyed by what it is computed from: a seam found there is read,
+//                 not computed again; one computed is written there (WindingStitchOptions::seamCache; none)
 //   flat_cell, flat_start   the nodes of the map's finest grid and of the grid it starts on, voxels apart (4 and 128
 //              points)
 //   flat_steps, flat_surface_steps, flat_rate, flat_surface_rate, flat_smooth   WindingStitchOptions::flatSteps,
 //              flatSurfaceSteps, flatRate, flatSurfaceRate, flatSmooth
 //   flat_piece, flat_overlap, flat_coarse   voxels (0: the result's map in one descent; 4096; 64), flat_rounds (1)
+//   flat_cut_seam true: seam samples whose places on the second section are closed or turned over, or that the
+//                 flattening's pull leaves too far, are cut (holes), told per seam as flatten_samples_cut (true)
 //              WindingStitchOptions::flatPiece, flatOverlap, flatCoarse, flatRounds
 //   support_cut   voxels (0: no cut, the sections are cut in the seams only): the parts at each section's first and last rows whose support
 //              (vc_winding_unwrap `support`: sections/<k>/support_<rows>x<columns>.f32, support.json) is over this
@@ -126,6 +130,7 @@ int run(const Json& cfg)
     stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.pad = cfg.value("seam_pad", stitch.pad); stitch.seamSteps = cfg.value("seam_steps", stitch.seamSteps); stitch.seamRate = cfg.value("seam_rate", stitch.seamRate);
     stitch.smooth = cfg.value("seam_smooth", stitch.smooth * step) / step;
     stitch.seamHoles = cfg.value("seam_holes", false);
+    stitch.seamCache = cfg.value("seam_cache", std::string());
     stitch.seamGap = std::int64_t(std::llround(cfg.value("seam_gap", double(stitch.seamGap) * step) / step));
     stitch.device = cfg.value("device", -1); stitch.workers = workers;
     stitch.flatCell = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_cell", double(stitch.flatCell) * step) / step)));
@@ -133,7 +138,7 @@ int run(const Json& cfg)
     stitch.flatSteps = cfg.value("flat_steps", stitch.flatSteps); stitch.flatSurfaceSteps = cfg.value("flat_surface_steps", stitch.flatSurfaceSteps);
     stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatSmooth = cfg.value("flat_smooth", stitch.flatSmooth);
     const auto points = [&](const char* key, std::int64_t& value) { value = std::int64_t(std::llround(cfg.value(key, double(value) * step) / step)); };
-    points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.tell = tell;
+    points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.flatCutSeam = cfg.value("flat_cut_seam", true); stitch.tell = tell;
     vc::geometry::WindingStitchReport stitched;
     Json seams = Json::array();
     // The seams' report, pictures and values: written also when the flattening fails (the seams are what it failed on).
@@ -145,6 +150,7 @@ int run(const Json& cfg)
                          {"apart_voxels_median_p99_max", seam.apart}, {"at_seam_voxels_median_p99_max", seam.atSeam},
                          {"seam_width_voxels_least_median_most", {seam.width[0] * step, seam.width[1] * step, seam.width[2] * step}}, {"added_slope_most", seam.slope / step}, {"affine_maps_leave_rms_points", seam.left},
                          {"no_room_for_the_margin", {{"samples_cut", seam.cut}, {"samples_left", seam.tight}, {"first_last_row_voxels", {double(seam.tightRows[0]) * step, double(seam.tightRows[1]) * step}}}},
+                         {"flatten_samples_cut", {{"places_turned", seam.turnedCut}, {"pull_too_far", seam.farCut}}},
                          {"band_over_a_step_apart", {{"share_of_rows", seam.costly}, {"first_last_row_voxels", {double(seam.costlyRows[0]) * step, double(seam.costlyRows[1]) * step}}, {"most_voxels", seam.costlyMost}}}});
         if (seam.costly > 0) tell("WARNING: seam " + std::to_string(sections[k].number) + "|" + std::to_string(sections[k + 1].number) + ": in " + std::to_string(100 * seam.costly) + " % of the rows the band lies on samples " + std::to_string(int64_t(step)) +
                                   " or more voxels apart (most " + std::to_string(seam.costlyMost) + " voxels), between " + std::to_string(double(seam.costlyRows[0]) * step) + " and " + std::to_string(double(seam.costlyRows[1]) * step) + " voxels down section " + std::to_string(sections[k].number));
@@ -178,6 +184,7 @@ int run(const Json& cfg)
         try { return vc::geometry::stitchWindingSurfaces(surfaces, first, step, stitch, &stitched); }
         catch (...) { writeSeams(); throw; }
     }();
+    report["seam_cache"] = {{"fits_read", stitched.fitsRead}, {"fits_computed", stitched.fitsComputed}, {"lines_read", stitched.linesRead}, {"lines_computed", stitched.linesComputed}};
     report["seconds"] = {{"seam_fit", stitched.fitSeconds}, {"seam_line", stitched.lineSeconds}, {"affine_start", stitched.placeSeconds}, {"flatten", stitched.flatSeconds}};
     tell("stitched and flattened: " + report["seconds"].dump());
     writeSeams();

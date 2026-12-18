@@ -9,6 +9,11 @@
 #include "geometry/WindingFieldCuda.hpp"
 #endif
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <fstream>
+#include <filesystem>
+#include <cstring>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -1005,6 +1010,49 @@ WindingHoles windingSurfaceHoles(std::int64_t R, std::int64_t C, std::span<const
     return out;
 }
 
+// The seam cache's keys (WindingStitchOptions::seamCache): a 64-bit hash of bytes, eight at a time.
+static uint64_t seamKeyBytes(const void* data, size_t size, uint64_t h)
+{
+    const auto* p = static_cast<const unsigned char*>(data);
+    const auto mix = [&](uint64_t w) { h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; };
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); mix(w); }
+    uint64_t w = 0;
+    if (i < size) std::memcpy(&w, p + i, size - i);
+    mix(w); mix(uint64_t(size));
+    return h;
+}
+template<class T> static uint64_t seamKey(T value, uint64_t h) { return seamKeyBytes(&value, sizeof value, h); }
+// A seam's result in the seam cache and back (false: not there, or of another seamCacheVersion). Written to a file of
+// its own first, then renamed: a file there is whole.
+static void writeSeamOutcome(const std::filesystem::path& to, const winding_field::SeamOutcome& s)
+{
+    const auto part = std::filesystem::path(to.string() + ".part");
+    {
+        std::ofstream o(part, std::ios::binary);
+        const auto put = [&](const void* data, size_t size) { o.write(static_cast<const char*>(data), std::streamsize(size)); };
+        const auto list = [&](const auto& v) { const uint64_t n = v.size(); put(&n, 8); put(v.data(), n * sizeof(v[0])); };
+        put(&winding_field::seamCacheVersion, 8);
+        list(s.shift); list(s.apart); list(s.share); put(s.plain, sizeof s.plain); put(&s.from, 8); put(&s.tight, 8); put(s.tightRows, sizeof s.tightRows);
+        list(s.cut); list(s.ends); list(s.line); put(s.cost, sizeof s.cost);
+        if (!o) throw std::runtime_error("the seam cache: cannot write " + part.string());
+    }
+    std::filesystem::rename(part, to);
+}
+static bool readSeamOutcome(const std::filesystem::path& from, winding_field::SeamOutcome& s)
+{
+    std::ifstream in(from, std::ios::binary);
+    if (!in) return false;
+    const auto get = [&](void* data, size_t size) { in.read(static_cast<char*>(data), std::streamsize(size)); };
+    const auto list = [&](auto& v) { uint64_t n = 0; get(&n, 8); if (!in || n > (uint64_t(1) << 34)) { in.setstate(std::ios::failbit); return; } v.resize(n); get(v.data(), n * sizeof(v[0])); };
+    uint64_t version = 0;
+    get(&version, 8);
+    if (!in || version != winding_field::seamCacheVersion) return false;
+    list(s.shift); list(s.apart); list(s.share); get(s.plain, sizeof s.plain); get(&s.from, 8); get(&s.tight, 8); get(s.tightRows, sizeof s.tightRows);
+    list(s.cut); list(s.ends); list(s.line); get(s.cost, sizeof s.cost);
+    return bool(in);
+}
+
 WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& surfaces, const std::vector<int64_t>& first, double step,
                                      const WindingStitchOptions& options, WindingStitchReport* report)
 {
@@ -1036,7 +1084,41 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
     }
     // A change of the shift over `smooth` points is held as much as it is fitted.
     const winding_field::SeamOptions seamOptions{options.seamSteps, options.seamRate, options.smooth / (2 * std::numbers::pi), step};
-    std::vector<winding_field::SeamOutcome> solved;
+    // The seam cache (WindingStitchOptions::seamCache): a seam's fit is keyed by its two surfaces, their overlap and
+    // the fit's options; its line by its fit's key, the next seam's (whose shared part it keeps off) and the line's
+    // options. A seam's fit is wanted for its own line and for the line of the seam before it.
+    std::vector<winding_field::SeamOutcome> fitted(seams), solved(seams);
+    std::vector<uint64_t> fitKey(seams), lineKey(seams);
+    std::vector<uint8_t> fitWanted(seams, 1), fitRead(seams, 0), lineRead(seams, 0), toFit(seams, 1);
+    const auto cached = [&](const char* kind, uint64_t key) {
+        char name[64];
+        std::snprintf(name, sizeof name, "%s_%016llx.seam", kind, static_cast<unsigned long long>(key));
+        return std::filesystem::path(options.seamCache) / name;
+    };
+    if (!options.seamCache.empty()) {
+        std::filesystem::create_directories(options.seamCache);
+        std::vector<uint64_t> surfaceKey(surfaces.size());
+        objects::parallelFor(surfaces.size(), options.workers, [&](size_t k) {
+            const auto& s = *surfaces[k];
+            const uint64_t h = seamKeyBytes(s.xyz.data(), s.xyz.size() * sizeof(float), seamKey(s.columns, seamKey(s.rows, winding_field::seamCacheVersion)));
+            surfaceKey[k] = seamKeyBytes(s.valid.data(), s.valid.size(), h);
+        });
+        for (size_t k = 0; k < seams; ++k) {
+            uint64_t h = seamKey(uint64_t(1), winding_field::seamCacheVersion);
+            for (const int64_t v : {int64_t(surfaceKey[k]), int64_t(surfaceKey[k + 1]), first[k], stride, options.pad, int64_t(options.seamSteps)}) h = seamKey(v, h);
+            for (const double v : {options.seamRate, options.smooth, step}) h = seamKey(v, h);
+            fitKey[k] = h;
+        }
+        for (size_t k = 0; k < seams; ++k) {
+            uint64_t h = seamKey(uint64_t(2), fitKey[k]);
+            for (const int64_t v : {int64_t(k + 1 < seams ? fitKey[k + 1] : 0), options.seamGap, int64_t(options.seamHoles)}) h = seamKey(v, h);
+            lineKey[k] = h;
+        }
+        objects::parallelFor(seams, options.workers, [&](size_t k) { lineRead[k] = readSeamOutcome(cached("line", lineKey[k]), solved[k]); });
+        for (size_t k = 0; k < seams; ++k) fitWanted[k] = !lineRead[k] || (k > 0 && !lineRead[k - 1]);
+        objects::parallelFor(seams, options.workers, [&](size_t k) { if (fitWanted[k]) fitRead[k] = readSeamOutcome(cached("fit", fitKey[k]), fitted[k]); });
+        for (size_t k = 0; k < seams; ++k) toFit[k] = fitWanted[k] && !fitRead[k];
+    }
 #ifdef VC_OBJECT_STORE_HAS_CUDA
     std::unique_ptr<winding_field::StitchCuda> device;
 #endif
@@ -1045,15 +1127,18 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         std::vector<winding_field::SeamSurface> all;
         for (const auto* s : surfaces) all.push_back({{s->rows, s->columns}, &s->xyz, &s->valid});
         device = std::make_unique<winding_field::StitchCuda>(all, options.device);
-        solved = device->fit(strips, seamOptions);
+        if (std::any_of(toFit.begin(), toFit.end(), [](uint8_t t) { return t != 0; })) {
+            auto got = device->fit(strips, seamOptions, toFit);
+            for (size_t k = 0; k < seams; ++k) if (toFit[k]) fitted[k] = std::move(got[k]);
+        }
 #else
         throw std::runtime_error("this build has no CUDA winding seams (VC_OBJECT_STORE_WITH_CUDA)");
 #endif
     } else {
-        solved.resize(seams);
         objects::parallelFor(seams, options.workers, [&](size_t k) {
+            if (!toFit[k]) return;
             winding_field::HostBackend host{1};
-            solved[k] = winding_field::fitSeam(host, on[k], on[k + 1], strips[k], seamOptions);
+            fitted[k] = winding_field::fitSeam(host, on[k], on[k + 1], strips[k], seamOptions);
         });
     }
     if (report) report->fitSeconds = since(started);
@@ -1072,7 +1157,11 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         for (const auto& f : failed) if (!f.empty()) all += (all.empty() ? "" : "\n") + f;
         if (!all.empty()) throw std::runtime_error(all);
     };
-    each([&](size_t k) { winding_field::seamShared(on[k], on[k + 1], strips[k], sampled[k], stride, solved[k]); });
+    each([&](size_t k) {
+        if (!toFit[k]) return;
+        winding_field::seamShared(on[k], on[k + 1], strips[k], sampled[k], stride, fitted[k]);
+        if (!options.seamCache.empty()) writeSeamOutcome(cached("fit", fitKey[k]), fitted[k]);
+    });
     // A seam keeps off the next one: the second surface is the next seam's first, and its map goes from this seam's
     // band to the next one's (flattenSections), so the two bands may not meet. A sample placed in both whose place
     // on the second surface is within `seamGap` points of that surface's first column placed in both of the next
@@ -1082,15 +1171,19 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
         const int64_t none = std::numeric_limits<int64_t>::max(), gap = std::max<int64_t>(0, options.seamGap), reach = gap / stride;
         std::vector<std::vector<int64_t>> starts(seams);
         objects::parallelFor(seams, options.workers, [&](size_t k) {
+            if (!fitWanted[k]) return;
             const SeamGrid g = sampled[k];
             std::vector<int64_t> own(size_t(g.rows), none);
             std::vector<int32_t> part;
-            const int64_t largest = winding_field::seamLargestPart(g, solved[k].apart.data(), part);
+            const int64_t largest = winding_field::seamLargestPart(g, fitted[k].apart.data(), part);
             if (largest >= 0) for (int64_t i = 0; i < g.rows; ++i) for (int64_t j = 0; j < g.columns; ++j) if (part[size_t(i * g.columns + j)] == part[size_t(largest)]) { own[size_t(i)] = strips[k].origin + j * stride; break; }
             starts[k].assign(size_t(g.rows), none);
             for (int64_t i = 0; i < g.rows; ++i) for (int64_t d = std::max<int64_t>(0, i - reach); d <= std::min(g.rows - 1, i + reach); ++d) starts[k][size_t(i)] = std::min(starts[k][size_t(i)], own[size_t(d)]);
         });
-        objects::parallelFor(seams > 0 ? seams - 1 : 0, options.workers, [&](size_t k) {
+        objects::parallelFor(seams, options.workers, [&](size_t k) {
+            if (lineRead[k]) return;
+            solved[k] = fitted[k];
+            if (k + 1 >= seams) return;
             const SeamGrid g = sampled[k];
             const winding_field::SeamNodes nodes{strips[k].strip, 1., solved[k].shift.data()};
             for (int64_t i = 0; i < g.rows; ++i) for (int64_t j = 0; j < g.columns; ++j) {
@@ -1103,7 +1196,20 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
             }
         });
     }
-    each([&](size_t k) { winding_field::seamShare(sampled[k], solved[k], options.seamHoles); });
+    fitted.clear();
+    int64_t lines = 0;
+    for (size_t k = 0; k < seams; ++k) lines += !lineRead[k];
+    winding_field::FlatProgress lineProgress(options.tell, "seam lines computed (the others read from the seam cache)", lines);
+    std::atomic<int64_t> linesDone{0};
+    each([&](size_t k) {
+        if (lineRead[k]) return;
+        winding_field::seamShare(sampled[k], solved[k], options.seamHoles);
+        lineProgress(++linesDone);
+        if (!options.seamCache.empty()) writeSeamOutcome(cached("line", lineKey[k]), solved[k]);
+    });
+    if (report) {
+        for (size_t k = 0; k < seams; ++k) { report->fitsRead += fitRead[k]; report->fitsComputed += toFit[k]; report->linesRead += lineRead[k]; report->linesComputed += !lineRead[k]; }
+    }
     if (report) report->lineSeconds = since(started);
     started = std::chrono::steady_clock::now();
     // Every section's affine map to the flat grid (in points of `step` voxels): by its mean metric on the sheet (the
@@ -1291,13 +1397,28 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
     SeamGrid window;
     std::vector<winding_field::FlatStage> stages;
     std::vector<winding_field::FlatMapChecked> checked;
+    // Seams' samples whose places are closed or turned over, or that the pull leaves too far: cut (flatCutSeam,
+    // flattenSections), told per seam and reason.
+    std::vector<std::array<int64_t, 2>> seamCut(seams, {0, 0});
+    std::function<void(const winding_field::FlatSamples&, int)> cutSeam;
+    if (options.flatCutSeam) cutSeam = [&](const winding_field::FlatSamples& samples, int reason) {
+        std::vector<int64_t> now(seams, 0);
+        for (const auto& [k, n] : samples) if (cuts[size_t(k)][size_t(n)] < 1) { cuts[size_t(k)][size_t(n)] = 1; ++now[size_t(k)]; }
+        std::string told;
+        for (size_t k = 0; k < seams; ++k) if (now[k]) { seamCut[k][size_t(reason)] += now[k]; told += (told.empty() ? "" : ", ") + std::to_string(k) + ": " + std::to_string(now[k]); }
+        if (options.tell) options.tell(std::string("WARNING: flatten: seams' places ") + (reason ? "the pull left too far from them" : "closed or turned over") + "; samples cut around them (holes), per seam (of those given): " + told);
+    };
     if (options.device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-        window = device->flatten(sections, shifts, shares, meets, cuts, flat, flatOptions, stages, checked, options.tell, out.xyz, out.valid);
+        window = device->flatten(sections, shifts, shares, meets, cuts, flat, flatOptions, stages, checked, options.tell, out.xyz, out.valid, cutSeam);
 #endif
     } else {
         winding_field::HostBackend host{options.workers};
-        window = winding_field::flattenSections(host, sections.data(), sections, flat, flatOptions, stages, checked, options.tell, out.xyz, out.valid);
+        window = winding_field::flattenSections(host, sections.data(), sections, flat, flatOptions, stages, checked, options.tell, out.xyz, out.valid, {}, cutSeam);
+    }
+    if (report) for (size_t k = 0; k < seams && k < report->seams.size(); ++k) {
+        report->seams[k].turnedCut = seamCut[k][0]; report->seams[k].farCut = seamCut[k][1];
+        for (size_t n = 0; n < cuts[k].size(); ++n) if (cuts[k][n] >= 1) report->seams[k].cutAt[n] = 1;
     }
     out.rows = window.rows; out.columns = window.columns;
     if (report) {
