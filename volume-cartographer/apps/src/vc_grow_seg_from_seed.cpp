@@ -1,3 +1,4 @@
+#include <cstring>
 #include <iostream>
 #include <random>
 
@@ -398,6 +399,35 @@ static int run_main(int argc, char *argv[])
     
     std::string mode = params.value("mode", std::string("seed"));
     
+    // resume_freeze_old (opt-in, off by default): only the tifxyz resume path re-reads and checks its
+    // output, so refuse the option everywhere else instead of ignoring it.
+    bool freeze_old = false;
+    {
+        auto requested = [](const Json& p) {
+            const auto it = p.find("resume_freeze_old");
+            if (it == p.end()) return false;
+            if (!it->is_boolean()) throw std::invalid_argument("resume_freeze_old must be true or false");
+            return it->get<bool>();
+        };
+        std::string why;
+        try {
+            freeze_old = requested(params);
+            const auto refine = params.find("refine");
+            if (refine != params.end() && refine->is_object() && requested(*refine))
+                why = "it is not supported in gen_neighbor \"refine\"";
+        } catch (const std::exception& e) {
+            why = e.what();
+        }
+        if (why.empty() && freeze_old) {
+            if (!resuming || mode == "expansion" || mode == "gen_neighbor") why = "it needs a plain --resume run";
+            else if (store) why = "it is not supported with --store (the stored surface is not re-read)";
+        }
+        if (!why.empty()) {
+            std::cerr << "ERROR: resume_freeze_old: " << why << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+
     std::cout << "mode: " << mode << std::endl;
     std::cout << "step size: " << params.value("step_size", 20.0f) << std::endl;
     std::cout << "min_area_cm: " << min_area_cm << std::endl;
@@ -1621,6 +1651,63 @@ static int run_main(int argc, char *argv[])
     std::cout << "saving " << seg_dir.string() << std::endl;
     surf->saveAsNew(seg_dir, true);
     surf->path = seg_dir;
+    if (freeze_old) {
+        // resume_freeze_old: read the saved surface back. Every point must come back as the format stores it:
+        // unchanged when valid, (-1,-1,-1) otherwise. The loader drops what validSurfacePoint rejects and what
+        // tifxyz does not keep (vertexValid: any negative or non-finite coordinate), which new points
+        // extrapolated past the volume edge may be.
+        std::string problem;
+        int n = 0;
+        try {
+            auto reread = load_quad_from_tifxyz(seg_dir);
+            const cv::Mat_<cv::Vec3f> saved = surf->rawPoints();
+            const cv::Mat_<cv::Vec3f> back = reread->rawPoints();
+            if (saved.size() != back.size()) {
+                problem = "size differs: " + std::to_string(saved.cols) + "x" + std::to_string(saved.rows) +
+                          " traced vs " + std::to_string(back.cols) + "x" + std::to_string(back.rows) + " re-read";
+            } else {
+                const cv::Vec3f invalid(-1, -1, -1);
+                int bad = 0;
+                for (int r = 0; r < saved.rows; ++r)
+                    for (int c = 0; c < saved.cols; ++c) {
+                        if (saved(r, c)[0] == -1) continue;
+                        const bool valid = vc::geometry::validSurfacePoint(saved(r, c)) && vcr::tifxyz::vertexValid(saved(r, c).val);
+                        n += valid;
+                        const cv::Vec3f& expect = valid ? saved(r, c) : invalid;
+                        if (std::memcmp(&expect, &back(r, c), sizeof(cv::Vec3f)) != 0) ++bad;
+                    }
+                if (bad) problem = std::to_string(bad) + " points differ";
+            }
+        } catch (const std::exception& e) {
+            problem = std::string("could not re-read it: ") + e.what();
+        }
+        if (!problem.empty()) {
+            // Do not leave a surface that looks valid: move it aside, and clean the staging directory.
+            std::filesystem::path failed = seg_dir.lexically_normal();
+            if (failed.filename().empty()) failed = failed.parent_path();
+            failed += ".freeze_failed";
+            std::error_code ec;
+            if (std::filesystem::exists(failed, ec)) ec = std::make_error_code(std::errc::file_exists);
+            else std::filesystem::rename(seg_dir, failed, ec);
+            std::cerr << "ERROR: resume_freeze_old: the saved surface differs from the traced one after re-reading ("
+                      << problem << "); " << (ec ? "left in " + seg_dir.string() : "moved to " + failed.string())
+                      << std::endl;
+            remove_staging();
+            delete surf;
+            for (auto sm : surfs_v) {
+                delete sm;
+            }
+#if defined(_WIN32)
+            // See end of main(): skip CRT teardown, worker threads deadlock it.
+            std::cout.flush();
+            std::cerr.flush();
+            std::_Exit(EXIT_FAILURE);
+#else
+            return EXIT_FAILURE;
+#endif
+        }
+        std::cout << "resume_freeze_old: re-read check OK, " << n << " valid points identical" << std::endl;
+    }
     remove_staging();
 
     delete surf;
