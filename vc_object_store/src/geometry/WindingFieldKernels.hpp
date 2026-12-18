@@ -1566,6 +1566,7 @@ struct HostBackend {
     template<class F> void record(Recorded& to, F body) const { to.body = body; }
     void replay(const Recorded& what) const { what.body(); }
     template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
+    template<class T> Array<T> far(int64_t count) const { return array<T>(count); }  // CudaBackend::far
     template<class T> Array<T> upload(const std::vector<T>& host) const { return host; }
     // `count` of `from` into an array from `offset` on; an array made `size` long, its first `kept` kept.
     template<class T> void write(Array<T>& to, size_t offset, const T* from, size_t count) const { std::copy_n(from, count, to.begin() + std::ptrdiff_t(offset)); }

@@ -20,14 +20,30 @@ public:
         check(cudaMalloc(&data_, std::max<size_t>(1, count) * sizeof(T)), "cudaMalloc");
         check(cudaMemset(data_, 0, std::max<size_t>(1, count) * sizeof(T)), "cudaMemset");
     }
-    Buffer(Buffer&& other) noexcept : data_(std::exchange(other.data_, nullptr)), count_(std::exchange(other.count_, 0)) {}
-    Buffer& operator=(Buffer&& other) noexcept { std::swap(data_, other.data_); std::swap(count_, other.count_); return *this; }
-    ~Buffer() { cudaFree(data_); }
+    // On another device (`device`), read and written from the current one over the link between them (peer access,
+    // CudaBackend::far).
+    Buffer(size_t count, int device) : count_(count), device_(device) {
+        int current = 0;
+        check(cudaGetDevice(&current), "cudaGetDevice");
+        check(cudaSetDevice(device), "cudaSetDevice");
+        check(cudaMalloc(&data_, std::max<size_t>(1, count) * sizeof(T)), "cudaMalloc (another device)");
+        check(cudaMemset(data_, 0, std::max<size_t>(1, count) * sizeof(T)), "cudaMemset");
+        check(cudaDeviceSynchronize(), "cudaMemset");
+        check(cudaSetDevice(current), "cudaSetDevice");
+    }
+    Buffer(Buffer&& other) noexcept : data_(std::exchange(other.data_, nullptr)), count_(std::exchange(other.count_, 0)), device_(std::exchange(other.device_, -1)) {}
+    Buffer& operator=(Buffer&& other) noexcept { std::swap(data_, other.data_); std::swap(count_, other.count_); std::swap(device_, other.device_); return *this; }
+    ~Buffer() {
+        if (device_ < 0) { cudaFree(data_); return; }
+        int current = 0;
+        cudaGetDevice(&current); cudaSetDevice(device_); cudaFree(data_); cudaSetDevice(current);
+    }
     T* data() const { return data_; }
     size_t size() const { return count_; }
 private:
     T* data_ = nullptr;
     size_t count_ = 0;
+    int device_ = -1;
 };
 
 // A CUDA graph, instantiated.
@@ -71,6 +87,28 @@ struct CudaBackend {
     std::vector<double> hostPartial;
 
     template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
+    // Other devices for large arrays (`far`; none: on this one), and what was put on each so far (bytes).
+    std::vector<int> spill; mutable std::vector<size_t> spilled;
+    // The devices of `spill` made readable and writable from this one (peer access).
+    void spillTo(const std::vector<int>& devices) {
+        spill = devices; spilled.assign(devices.size(), 0);
+        int current = 0;
+        check(cudaGetDevice(&current), "cudaGetDevice");
+        for (const int d : devices) {
+            int can = 0;
+            check(cudaDeviceCanAccessPeer(&can, current, d), "cudaDeviceCanAccessPeer");
+            if (!can) throw std::runtime_error("CudaBackend: device " + std::to_string(current) + " cannot reach device " + std::to_string(d) + " (peer access)");
+            if (const auto e = cudaDeviceEnablePeerAccess(d, 0); e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) check(e, "cudaDeviceEnablePeerAccess");
+            cudaGetLastError();
+        }
+    }
+    // A large array: on the device of `spill` with the least put on it so far (none: on this one).
+    template<class T> Array<T> far(int64_t count) const {
+        if (spill.empty()) return array<T>(count);
+        const size_t i = size_t(std::min_element(spilled.begin(), spilled.end()) - spilled.begin());
+        spilled[i] += size_t(count) * sizeof(T);
+        return Array<T>(size_t(count), spill[i]);
+    }
     template<class T> Array<T> upload(const std::vector<T>& host) const {
         Array<T> out(host.size());
         if (!host.empty()) check(cudaMemcpy(out.data(), host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");

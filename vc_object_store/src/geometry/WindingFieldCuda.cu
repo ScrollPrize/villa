@@ -85,6 +85,7 @@ SeamGrid StitchCuda::flatten(std::vector<FlatSection> sections, const std::vecto
 {
     check(cudaSetDevice(device_), "cudaSetDevice");
     CudaBackend backend;
+    backend.spillTo(options.spill);
     std::vector<Buffer<float>> seams;
     for (size_t k = 0; k < sections.size(); ++k) {
         sections[k].on = held_->there[k];

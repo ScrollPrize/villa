@@ -25,6 +25,7 @@
 //   flat_piece, flat_overlap, flat_coarse   voxels (0: the result's map in one descent; 4096; 64), flat_rounds (1)
 //   flat_cut_seam true: seam samples whose places on the second section are closed or turned over, or that the
 //                 flattening's pull leaves too far, are cut (holes), told per seam as flatten_samples_cut (true)
+//   flat_spill_devices  other GPUs for the output's map's whole-frame arrays, read over the links between the GPUs ([])
 //              WindingStitchOptions::flatPiece, flatOverlap, flatCoarse, flatRounds
 //   support_cut   voxels (0: no cut, the sections are cut in the seams only): the parts at each section's first and last rows whose support
 //              (vc_winding_unwrap `support`: sections/<k>/support_<rows>x<columns>.f32, support.json) is over this
@@ -138,7 +139,7 @@ int run(const Json& cfg)
     stitch.flatSteps = cfg.value("flat_steps", stitch.flatSteps); stitch.flatSurfaceSteps = cfg.value("flat_surface_steps", stitch.flatSurfaceSteps);
     stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatSmooth = cfg.value("flat_smooth", stitch.flatSmooth);
     const auto points = [&](const char* key, std::int64_t& value) { value = std::int64_t(std::llround(cfg.value(key, double(value) * step) / step)); };
-    points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.flatCutSeam = cfg.value("flat_cut_seam", true); stitch.tell = tell;
+    points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.flatCutSeam = cfg.value("flat_cut_seam", true); stitch.flatSpill = cfg.value("flat_spill_devices", std::vector<int>{}); stitch.tell = tell;
     vc::geometry::WindingStitchReport stitched;
     Json seams = Json::array();
     // The seams' report, pictures and values: written also when the flattening fails (the seams are what it failed on).

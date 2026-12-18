@@ -285,6 +285,8 @@ struct WindingStitchOptions {
     // around them are cut (holes of the stitched surface, told per seam: WindingStitchSeam::turnedCut, farCut); false:
     // the first an error, the second tried again.
     bool flatCutSeam = true;
+    // Other GPUs for the output's map's whole-frame arrays, read over the link between the GPUs (FlatOptions::spill).
+    std::vector<int> flatSpill;
     int device = -1;
     // A folder of the seams' results (`fit_<key>.seam`: a seam's shift and distances; `line_<key>.seam`: also its line,
     // share and cuts), each keyed by what it is computed from (its surfaces' points, their overlap, the options and

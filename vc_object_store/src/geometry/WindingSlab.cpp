@@ -1392,7 +1392,7 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
     }
     if (report) report->placeSeconds = since(started);
     started = std::chrono::steady_clock::now();
-    const winding_field::FlatOptions flatOptions{options.flatCell, options.flatStart, options.flatSteps, options.flatSurfaceSteps, options.flatRate, options.flatSurfaceRate, step, options.flatSmooth, int(std::min<size_t>(32, std::max<size_t>(1, options.workers))), options.flatPiece, options.flatOverlap, options.flatCoarse, options.flatRounds};
+    const winding_field::FlatOptions flatOptions{options.flatCell, options.flatStart, options.flatSteps, options.flatSurfaceSteps, options.flatRate, options.flatSurfaceRate, step, options.flatSmooth, int(std::min<size_t>(32, std::max<size_t>(1, options.workers))), options.flatPiece, options.flatOverlap, options.flatCoarse, options.flatRounds, options.flatSpill};
     WindingSection out;
     SeamGrid window;
     std::vector<winding_field::FlatStage> stages;
