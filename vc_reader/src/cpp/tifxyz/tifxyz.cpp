@@ -674,16 +674,18 @@ BandWriter::~BandWriter()
 
 std::int64_t BandWriter::tile() const { return state_->tile; }
 
-void BandWriter::writeColumns(std::int64_t col, std::int64_t width, const float* xyz, const std::uint8_t* valid, const std::vector<const void*>& channels)
+void BandWriter::writeColumns(std::int64_t col, std::int64_t width, const float* xyz, const std::uint8_t* valid, const std::vector<const void*>& channels, std::int64_t pitch)
 {
     auto& s = *state_;
+    if (pitch == 0) pitch = width;
+    if (pitch < width) throw std::invalid_argument("tifxyz band pitch is below its width");
     if (s.finished) throw std::logic_error("tifxyz BandWriter is finished");
     if (col < 0 || width <= 0 || col + width > s.cols || col % s.tile || (width % s.tile && col + width != s.cols))
         throw std::invalid_argument("tifxyz band columns are outside the grid or not whole tiles");
     if (channels.size() != s.channels.size()) throw std::invalid_argument("tifxyz band needs one buffer per channel");
     for (std::int64_t r = 0; r < s.rows; ++r)
         for (std::int64_t c = 0; c < width; ++c) {
-            const auto i = std::size_t(r * width + c);
+            const auto i = std::size_t(r * pitch + c);
             if (!valid[i]) continue;
             const float* p = xyz + 3 * i;
             if (!s.bounds) s.bounds = Bounds{p[0], p[1], p[2], p[0], p[1], p[2]};
@@ -703,7 +705,7 @@ void BandWriter::writeColumns(std::int64_t col, std::int64_t width, const float*
                 const std::int64_t tr = std::min(T, s.rows - r0), tc = std::min(T, width - c0);
                 for (std::int64_t r = 0; r < tr; ++r)
                     for (std::int64_t c = 0; c < tc; ++c) {
-                        const auto i = std::size_t((r0 + r) * width + c0 + c);
+                        const auto i = std::size_t((r0 + r) * pitch + c0 + c);
                         auto* to = tile.data() + std::size_t(r * tc + c) * item;
                         if (k < 3) std::memcpy(to, xyz + 3 * i + k, sizeof(float));
                         else if (k == 3 && s.options.mask) *to = valid[i] ? 255 : 0;

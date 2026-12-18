@@ -214,7 +214,8 @@ public:
     BandWriter(const BandWriter&) = delete;
     BandWriter& operator=(const BandWriter&) = delete;
     [[nodiscard]] std::int64_t tile() const;
-    void writeColumns(std::int64_t col, std::int64_t width, const float* xyz, const std::uint8_t* valid, const std::vector<const void*>& channels);
+    // The buffers hold rows of `pitch` vertices (0: width), the band's columns first.
+    void writeColumns(std::int64_t col, std::int64_t width, const float* xyz, const std::uint8_t* valid, const std::vector<const void*>& channels, std::int64_t pitch = 0);
     void finish();
 
 private:
