@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.DS_Store
+.venv/
+.test_artifacts/
+*.o
+cache_zarr/
+out_tifxyz/
+*.npz
+_smoke_*/
