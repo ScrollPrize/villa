@@ -316,16 +316,16 @@ def test_a_catalog_download_retries_after_a_partial_transfer(tmp_path):
             else:
                 self.wfile.write(body)
 
-            def log_message(self, *args):
-                pass
-    
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            c = Catalog.load(f'http://127.0.0.1:{server.server_port}/catalog.json',
-                             cache_dir=tmp_path / 'cache')
-            assert c.samples['PHerc0009B'].id == 'PHerc0009B'
-            assert len(requests) >= 2
-        finally:
-            server.shutdown()
-            server.server_close()
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        c = Catalog.load(f'http://127.0.0.1:{server.server_port}/catalog.json',
+                         cache_dir=tmp_path / 'cache')
+        assert c.samples['PHerc0009B'].id == 'PHerc0009B'
+        assert len(requests) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
