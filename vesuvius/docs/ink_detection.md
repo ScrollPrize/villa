@@ -379,6 +379,7 @@ Optimization, execution, and artifact controls:
 | `scheduler.max_lr`, `scheduler.total_steps`, `scheduler.pct_start`, `scheduler.final_div_factor` | One-cycle fields. |
 | `grad_acc_steps`, `grad_clip`, `max_steps` | Accumulation, clipping, and the optimizer-step horizon used by the scheduler. |
 | `mixed_precision` | Accelerate precision setting, such as `fp16`, `bf16`, or `no`. |
+| `cudnn_benchmark` | Default false. True sets `torch.backends.cudnn.benchmark`; on ROCm it also sets `MIOPEN_DEBUG_GROUP_CONV_IMPLICIT_GEMM_HIP_WRW_XDLOPS=0` unless already set. The first run on AMD spends extra time filling the MIOpen find database. |
 | `dataloader_workers`, `pin_memory`, `prefetch_factor` | DataLoader controls. |
 | `ddp_find_unused_parameters`, `ddp_broadcast_buffers` | DDP controls. |
 | `stitch_factor`, `use_stitched_forward`, `stitched_gradient_checkpointing` | Flat stitched-forward controls; native modes disable stitching. |

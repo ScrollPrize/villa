@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
+import torch
 
 import vesuvius.ink_detection.training.train as train_module
 from vesuvius.ink_detection.config import (
@@ -238,6 +240,33 @@ def test_pin_memory_distinguishes_absence_from_explicit_null():
 
     assert absent.pin_memory is None
     assert _parse_training(explicit).pin_memory is False
+
+
+def test_cudnn_benchmark_is_opt_in():
+    authored = _training_mapping()
+    assert _parse_training(authored).cudnn_benchmark is False
+
+    authored["cudnn_benchmark"] = True
+    assert _parse_training(authored).cudnn_benchmark is True
+
+
+@pytest.mark.parametrize("hip", [None, "7.0"])
+def test_cudnn_benchmark_turns_off_the_miopen_wrw_solver_only_on_rocm(
+    monkeypatch, hip
+):
+    variable = "MIOPEN_DEBUG_GROUP_CONV_IMPLICIT_GEMM_HIP_WRW_XDLOPS"
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    monkeypatch.delenv(variable, raising=False)
+
+    train_module.enable_cudnn_benchmark()
+
+    assert torch.backends.cudnn.benchmark is True
+    assert os.environ.get(variable) == (None if hip is None else "0")
+
+    monkeypatch.setenv(variable, "1")
+    train_module.enable_cudnn_benchmark()
+    assert os.environ[variable] == "1"
 
 
 @pytest.mark.parametrize("targets", [None, {}, {"other": {}}])

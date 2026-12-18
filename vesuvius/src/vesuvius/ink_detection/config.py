@@ -1469,6 +1469,7 @@ class TrainingConfig:
         "val_loss", "val_balanced_accuracy"
     ] | None
     mixed_precision: str
+    cudnn_benchmark: bool
     ddp_find_unused_parameters: bool
     ddp_broadcast_buffers: bool
     dataloader_workers: int
@@ -1607,6 +1608,7 @@ class TrainingConfig:
             val_steps=int(canonical.get("val_steps", 10)),
             best_checkpoint_metric=best_metric,
             mixed_precision=str(canonical.get("mixed_precision", "fp16")),
+            cudnn_benchmark=bool(canonical.get("cudnn_benchmark", False)),
             ddp_find_unused_parameters=bool(
                 canonical.get("ddp_find_unused_parameters", False)
             ),

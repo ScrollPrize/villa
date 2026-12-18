@@ -383,6 +383,21 @@ def _write_json_replace(path: Path, value: Mapping) -> None:
     os.replace(temporary, path)
 
 
+def enable_cudnn_benchmark() -> None:
+    """Let cuDNN or MIOpen time convolution algorithms and keep the fastest."""
+
+    # On ROCm, benchmark mode lets MIOpen pick ConvHipImplicitGemmGroupWrwXdlops
+    # for fp16 weight gradients. On gfx1201 with MIOpen 3.6.1 that solver
+    # returns wrong gradients once a shape repeats and training stops
+    # learning, so switch it off unless the user set the variable. MIOpen
+    # reads it at the first convolution, so this must run before the model.
+    if torch.version.hip is not None:
+        os.environ.setdefault(
+            "MIOPEN_DEBUG_GROUP_CONV_IMPLICIT_GEMM_HIP_WRW_XDLOPS", "0"
+        )
+    torch.backends.cudnn.benchmark = True
+
+
 def _run_training(request: TrainingRequest) -> int:
     try:
         import accelerate
@@ -411,6 +426,8 @@ def _run_training(request: TrainingRequest) -> int:
 
     config = request.config
     canonical = config.to_mapping()
+    if config.cudnn_benchmark:
+        enable_cudnn_benchmark()
     # Only CUDA gets non_blocking, and Accelerate places batches on CUDA only
     # when torch.cuda.is_available(). On torch 2.11/2.12 an MPS copy can read a
     # host batch after the loader frees it (pytorch/pytorch#189690).
