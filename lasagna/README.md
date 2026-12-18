@@ -48,6 +48,21 @@ and `/dev/dri` (usually membership of the `render` and `video` groups), and
 runs a smoke kernel on the default GPU, reporting GPU and wheel gfx targets
 if the kernel fails.
 
+On AMD, `predict3d` runs MIOpen in immediate mode, which can pick slow Conv3d
+kernels on a machine that has never tuned them. Tuning is saved per user in
+MIOpen's find-DB (`~/.config/miopen`, or `MIOPEN_USER_DB_PATH`), and later runs
+use it without any flag, so it is worth doing once per machine: run one job with
+`torch.backends.cudnn.benchmark = True`, for example
+
+```bash
+python -c 'import runpy, sys, torch; torch.backends.cudnn.benchmark = True; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
+    preprocess_cos_omezarr.py predict3d ...
+```
+
+On an R9700 this took one 187 s run, after which a 2048^3 `predict3d` job went
+from 105 s to 56 s. Keep the DB on persistent storage in a container. Results are
+not byte-identical to an untuned run, since MIOpen picks different kernels.
+
 Verify the selected PyTorch build and GPU access:
 
 ```bash
