@@ -1,0 +1,174 @@
+// Check the six ray sensitivities used by projection matching against
+// independent finite differences of the forward operator, for all major axes.
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <random>
+#include <vector>
+#include "common/projector_core.hpp"
+#include "common/projector_plan.hpp"
+#include "vc_tomography/projection_matching.hpp"
+
+// A second exposure repeats the first. With four samples of length 1/2,
+// A A^T is the identity, giving a closed-form weighted ridge prediction.
+static bool repeated_exposure() {
+    using namespace vc_tomography::projection;
+    Acquisition a;
+    a.rows = 2;
+    a.cols = 3;
+    a.per_turn = 8;
+    a.scans.resize(1);
+    auto& st = a.scans.front().stretches.emplace_back();
+    st.name = "rest";
+    st.course.angle_deg = {0, 0};
+    st.course.rows = {0, 0};
+    st.end = 2;
+    Geometry g;
+    g.parameters = empty_parameters(a);
+    const auto restored = parse_geometry(a, geometry_json(a, g));
+    const Grid grid{{2, 4, 3}, {0, 0, 0}, {1, 1, 1}, .5};
+    const Detector train{{{0, 0, 0}}, 2, 3}, test{{{0, 0, 1}}, 2, 3};
+    const float obs[] = {1, 2, 3, 4, 5, 6}, weights[] = {2, 2, 2, 2, 2, 2};
+    MatchOptions options;
+    options.cycles = 0;
+    options.iterations = 1;
+    options.ridge = .5;
+    const auto result = refine(a, restored, grid, {train, obs, weights}, options, test);
+    if (result.prediction.size() != test.pixels() || result.prediction != result.initial_prediction) return false;
+    for (std::size_t i = 0; i < test.pixels(); ++i)
+        if (std::abs(result.prediction[i] - .8 * obs[i]) > 3e-7) return false;
+
+    // Fit two disagreeing measurements with the same rays. Pixel and scan
+    // weights give A x = (2 * obs + 0.5 * other) / (2 + 0.5 + 1.5).
+    const Projector first(a, restored, grid, train), second(a, restored, grid, test);
+    const float other[] = {6, 5, 4, 3, 2, 1};
+    // Two distinct frames on identical rays have a sufficient statistic:
+    // their average and a precision of two, even with a nonzero ridge.
+    const Detector both{{{0, 0, 0}, {0, 0, 1}}, 2, 3};
+    std::vector<float> residuals(std::begin(obs), std::end(obs));
+    residuals.insert(residuals.end(), std::begin(other), std::end(other));
+    const auto grouped = group_residuals(a, restored, both, residuals, 2, 0., 0.);
+    if (grouped.detector.views.size() != 1 || grouped.detector.views[0].frame != 0 ||
+        grouped.values != std::vector<float>(6, 3.5f) || grouped.weights != std::vector<float>(6, 2.f)) return false;
+    const Projector reduced(a, restored, grid, grouped.detector);
+    const JointScan original[] = {{first, obs}, {second, other}};
+    const JointScan compressed[] = {{reduced, grouped.values, grouped.weights}};
+    const JointOptions opt{.iterations = 1, .ridge = 1.5};
+    if (joint_reconstruct(original, opt).volume != joint_reconstruct(compressed, opt).volume) return false;
+
+    const JointScan scans[] = {{first, obs, weights}, {second, other, {}, .5}};
+    const auto joint = joint_reconstruct(scans, {.iterations = 1, .ridge = 1.5});
+    if (joint.volume.size() != grid.voxels() || joint.scan_rms.size() != 2) return false;
+    std::vector<float> prediction(test.pixels());
+    second.forward(joint.volume.data(), prediction.data());
+    for (std::size_t i = 0; i < prediction.size(); ++i)
+        if (std::abs(prediction[i] - (.5 * obs[i] + .125 * other[i])) > 3e-7) return false;
+    // An identity response cancels the detector weight if the view is
+    // downweighted by its reciprocal. Check the native direct interface.
+    const Grid wide{{2, 8, 8}, {-2, -4, 0}, {1, 1, 1}, .5};
+    const Projector spectral(a, restored, wide, train, vc_tomography::Device::CPU, 1, {0});
+    const JointScan data[] = {{spectral, obs, weights}};
+    const std::vector<float> identity[] = {{1.f, 1.f}}, half[] = {{.5f}};
+    const auto rhs = joint_backproject(data, identity, half);
+    std::vector<float> reference(wide.voxels());
+    spectral.adjoint(obs, reference.data());
+    if (rhs != reference) return false;
+    // Check the fused pass against the explicit A^T (y - A x) update.
+    const ResidualPass update{0, identity[0]};
+    const auto corrected = joint_backproject(data, identity, half, nullptr, &update);
+    spectral.forward(rhs.data(), prediction.data());
+    for (std::size_t i = 0; i < prediction.size(); ++i) prediction[i] = obs[i] - prediction[i];
+    std::vector<float> delta(wide.voxels());
+    spectral.adjoint(prediction.data(), delta.data());
+    for (std::size_t i = 0; i < delta.size(); ++i)
+        if (corrected[i] != rhs[i] + delta[i]) return false;
+    // A DC-only filter on a symmetric extension gives the mean of each
+    // independent detector row, including for an odd number of columns.
+    const float pass_dc[] = {1, 0, 0, 0};
+    const std::vector<float> detector_gains[] = {{1, 0, 0, 0}};
+    const auto filtered = joint_backproject(data, identity, half, nullptr, nullptr, detector_gains);
+    const float row_means[] = {2, 2, 2, 5, 5, 5};
+    spectral.adjoint(row_means, delta.data());
+    for (std::size_t i = 0; i < delta.size(); ++i)
+        if (std::abs(filtered[i] - delta[i]) > 2e-6f) return false;
+    const ResidualPass row_update{0, identity[0], pass_dc};
+    const auto smoothed = joint_backproject(data, identity, half, nullptr, &row_update);
+    for (std::size_t i = 0; i < prediction.size(); i += 3) {
+        const auto mean = (prediction[i] + prediction[i + 1] + prediction[i + 2]) / 3;
+        std::fill_n(prediction.data() + i, 3, mean);
+    }
+    spectral.adjoint(prediction.data(), delta.data());
+    for (std::size_t i = 0; i < delta.size(); ++i)
+        if (std::abs(smoothed[i] - (rhs[i] + delta[i])) > 2e-6f) return false;
+    const ResidualPass repeat{0, identity[0], {}, 2};
+    const auto twice = joint_backproject(data, identity, half, nullptr, &repeat);
+    spectral.forward(corrected.data(), prediction.data());
+    for (std::size_t i = 0; i < prediction.size(); ++i) prediction[i] = obs[i] - prediction[i];
+    spectral.adjoint(prediction.data(), delta.data());
+    for (std::size_t i = 0; i < delta.size(); ++i)
+        if (twice[i] != corrected[i] + delta[i]) return false;
+    const std::array<int, 3> patches[] = {{0, 0, 0}, {1, 0, 0}};
+    const auto fitted = fit_backprojection(data, reference, patches, 8, 1);
+    const auto estimate = joint_backproject(data, fitted.gains, fitted.view_weights);
+    if (estimate.size() != reference.size() || !std::all_of(estimate.begin(), estimate.end(),
+        [](float v) { return std::isfinite(v); }) || *std::max_element(estimate.begin(), estimate.end()) <= 0) return false;
+    return true;
+}
+
+int main() {
+    using namespace vc_tomography::projection;
+    // Squared errors (g - 3)^2 and (g - 1)^2 meet at g = 2.
+    const std::array<double, 4> sparse{9, -3, -3, 1}, dense{1, -1, -1, 1};
+    const auto mix = fit_projection_gains(sparse, dense, {}, .1);
+    if (mix.gains.size() != 1 || std::abs(mix.gains.front() - 2.) > 1.e-12 ||
+        std::abs(mix.sparse_weight - .55) > 1.e-12 || std::abs(mix.squared_errors[0] - 1.) > 1.e-12 ||
+        std::abs(mix.squared_errors[1] - 1.) > 1.e-12) {
+        std::cerr << "two-scan prediction fit did not balance the calibration errors\n";
+        return 1;
+    }
+    const auto limited = fit_projection_gains(sparse, dense, {}, .1, .275);
+    if (limited.gains.size() != 1 || std::abs(limited.gains.front() - 1.5) > 1.e-12 ||
+        std::abs(limited.sparse_weight - .275) > 1.e-12 ||
+        std::abs(limited.squared_errors[1] - .25) > 1.e-12) {
+        std::cerr << "constraint did not select the feasible sparse optimum\n";
+        return 1;
+    }
+    if (!repeated_exposure()) {
+        std::cerr << "weighted CGLS or filtered backprojection failed the repeated-exposure check\n";
+        return 1;
+    }
+    const Grid grid{{13, 14, 15}, {0, 0, 0}, {1.2, -0.75, 1.65}, 0.17};
+    std::vector<float> x(grid.voxels());
+    std::mt19937 rng(7);
+    for (auto& v : x) v = std::generate_canonical<float, 24>(rng);
+    vc_tomography::detail::Array<double> offsets(vc_tomography::Device::CPU);
+    const auto g = kernel::lattice(grid, offsets);
+    for (int axis = 0; axis < 3; ++axis) {
+        for (double sign : {-1., 1.}) {
+            kernel::Ray r{{6.38, 4.27, 7.53}, {0.229, -0.437, 0.15}};
+            r.d[axis] = sign * 1.031;
+            kernel::Differential d;
+            kernel::Differentiate{g, &r, x.data(), &d}(0);
+            const auto project = [&](kernel::Ray ray) {
+                return kernel::trace<false>(g, ray, x.data(), nullptr, 0);
+            };
+            if (d.value != project(r) || d.value <= 0) return 1;
+            for (int j = 0; j < 6; ++j) {
+                const auto component = [j](kernel::Ray& ray) -> double& {
+                    return j < 3 ? ray.p[j] : ray.d[j - 3];
+                };
+                auto a = r, b = r;
+                constexpr double h = 1e-6;
+                component(a) -= h;
+                component(b) += h;
+                const double difference = (project(b) - project(a)) / (2 * h);
+                if (std::abs(component(d.gradient) - difference) > 1e-8) {
+                    std::cerr << "direction " << axis << " component " << j << " analytic " << component(d.gradient)
+                              << " numeric " << difference << '\n';
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}

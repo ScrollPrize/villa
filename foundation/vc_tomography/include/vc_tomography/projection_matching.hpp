@@ -7,6 +7,66 @@
 
 namespace vc_tomography::projection {
 
+// Two detector positions registered to the same feature at nearly equal
+// (or opposite) angles. The vertical comparison plane passes through xy in
+// the sample frame. Use an estimate of the feature depth for divergent rays.
+struct RayPair {
+    View a, b;
+    std::array<double, 2> xy{};
+};
+// B minus A in height and across-beam position, in stored pixels.
+std::vector<std::array<double, 2>> pair_offsets(const Acquisition&, const Geometry&, const std::vector<RayPair>&);
+
+struct MatchOptions {
+    // Only named parameters can move. Each value is the maximum absolute
+    // departure from the supplied calibration over the ENTIRE fit, in that
+    // parameter's own units. The reference tile's pose and scale stay fixed.
+    std::map<std::string, double> bounds;
+    int cycles = 3;            // geometry updates, plus one final reconstruction
+    int iterations = 12;       // CGLS steps, or 0 to match at a fixed initial_volume (cycles = 1)
+    int matching_steps = 2;    // damped Gauss-Newton steps at a fixed volume
+    std::size_t samples = 32768;  // stratified positive-weight detector samples for matching
+    double ridge = 0;          // coefficient of ||volume - initial_volume||^2
+    double huber = 0;          // threshold in line integrals, 0 for squared loss
+    double prior = 0.01;       // cost at one bound = prior^2 times the initial robust data cost
+    int column_lag = 0;        // >0 matches differences within a row, in detector samples
+    double ramp_limit = 1;     // maximum gain of the optional XY ramp preconditioner (1 disables)
+    bool predict_transmission = false;  // also forecast open-beam-normalized intensity on held-out views
+    calibration::geometry_calibration::Log log;  // optional reconstruction and matching progress
+    std::vector<RayPair> pairs;  // optional registered training features in overlapping tiles
+    double pair_scale = 0;      // line integral equivalent of one pixel of pair error
+    double pair_huber = 0.25;   // robust threshold on the length of the offset, in pixels
+    // Host volume on the reconstruction grid. Empty means zero. The
+    // estimate must itself be independent of every held-out exposure.
+    std::span<const float> initial_volume{};
+};
+
+struct MatchStep {
+    int cycle = 0, rank = 0;   // numerical rank before damping and prior
+    double before = 0, after = 0;  // robust RMS at fixed volume, including scaled pairs when present
+    double pair_before = 0, pair_after = 0;  // unweighted RMS ray separation, in pixels
+    double fraction = 0;      // fraction of the bounded step accepted, zero if rejected
+};
+
+struct MatchResult {
+    Geometry geometry;
+    std::vector<float> volume;  // empty for fixed-volume matching, as is training_rms
+    std::vector<float> initial_prediction, prediction;  // for held_out only
+    std::vector<float> initial_transmission, transmission;  // optional, before detector blur and phase effects
+    std::vector<double> training_rms;                   // weighted, after each reconstruction
+    std::vector<MatchStep> steps;
+    std::map<std::string, double> changes;
+    std::size_t samples = 0;
+};
+
+// Host arrays of detector.pixels() line integrals and optional non-negative
+// inverse variances (0 excludes the measurement, even if non-finite).
+struct Measurements {
+    const Detector& detector;
+    const float* values;
+    const float* weights = nullptr;
+};
+
 // One calibrated acquisition of a common voxel array. The plan expresses
 // the shared voxel centres in this acquisition's coordinate system. Supply
 // measured line integrals on a common attenuation scale in host memory.
@@ -128,5 +188,44 @@ struct ProjectionGainFit {
 ProjectionGainFit fit_projection_gains(std::span<const double> sparse_gram, std::span<const double> dense_gram,
                                        std::optional<double> sparse_weight = {}, double regularization = .002,
                                        std::optional<double> dense_limit = {});
+
+// By default both steps use train. Optional separate matching data can keep
+// native detector sampling during geometry updates on a coarser reconstruction.
+// Entire held-out exposures are excluded from BOTH inputs. Keep the initial
+// calibration independent too. Reconstruction workspace stays on the device.
+// To match an external reconstruction without CGLS, use iterations = 0,
+// cycles = 1 and supply initial_volume. Match directly against train.
+// Only the sampled training rays and optional held_out rays are traced.
+MatchResult refine(const Acquisition&, const Geometry&, const Grid&, const Measurements& train,
+                   const MatchOptions&, const Detector& held_out = {}, Device device = Device::CPU,
+                   const Measurements* matching = nullptr);
+
+struct PositionError {
+    double row = 0, col = 0;  // displacement from prediction to observation, stored pixels
+    double correlation = 0;
+    bool accepted = false;
+};
+// Gradient and negative Hessian of the gradient-image correlation at zero
+// displacement, in detector pixel coordinates (row, col, rr, rc, cc).
+// Add these across the desired windows BEFORE locating the common peak.
+using CorrelationTerms = std::array<double, 5>;
+// Near-zero estimate in stored pixels. Both values are NaN if the quadratic
+// has no well-defined maximum, for example in a patch without texture.
+std::array<double, 2> pooled_shift(const CorrelationTerms& total);
+
+struct PredictionScore {
+    double rms = 0, relative_rms = 0, bias = 0;  // unregistered, all measurements
+    std::vector<double> view_rms;
+    std::vector<PositionError> positions;        // one per window when margin > 0
+    std::vector<CorrelationTerms> correlation_terms;  // one per window when pooled is true
+    std::size_t accepted = 0;
+    double mean_row = NAN, mean_col = NAN, median_distance = NAN;
+};
+// Compare the two host arrays without fitting any scale, offset or geometry.
+// Optional separate subpixel registration of each detector window. Use margin
+// >= 2 (in samples) to enable it. Independently, pooled enables additive
+// subpixel correlation statistics on windows of at least 9 by 9 samples.
+PredictionScore score(const Detector&, const float* predicted, const float* measured, int margin = 0,
+                      double min_correlation = 0.5, Device device = Device::CPU, bool pooled = false);
 
 }  // namespace vc_tomography::projection
