@@ -708,11 +708,33 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
 }
 
 
-std::vector<uint8_t> windingSurfacePart(const WindingSurface& surface, const std::function<double(const Point&)>& outside, size_t workers)
+// Of the points `part` marks on a grid of `rows` x `m`, those connected (4-neighbour, through such points) to one
+// within `own` (WindingBandOptions::own); the others are unmarked.
+static void keepOwnPart(std::vector<uint8_t>& part, int64_t rows, int64_t m, const std::array<double, 4>& own)
+{
+    const auto share = [](int64_t k, int64_t count) { return count > 1 ? double(k) / double(count - 1) : 0.; };
+    std::vector<uint8_t> reached(part.size(), 0);
+    std::vector<int64_t> queue;
+    for (int64_t r = 0; r < rows; ++r) {
+        if (share(r, rows) < own[0] || share(r, rows) > own[1]) continue;
+        for (int64_t c = 0; c < m; ++c)
+            if (const int64_t i = r * m + c; part[size_t(i)] && share(c, m) >= own[2] && share(c, m) <= own[3]) { reached[size_t(i)] = 1; queue.push_back(i); }
+    }
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const int64_t i = queue[head], r = i / m, c = i % m;
+        for (const int64_t j : {c > 0 ? i - 1 : -1, c + 1 < m ? i + 1 : -1, r > 0 ? i - m : -1, r + 1 < rows ? i + m : -1})
+            if (j >= 0 && part[size_t(j)] && !reached[size_t(j)]) { reached[size_t(j)] = 1; queue.push_back(j); }
+    }
+    part = std::move(reached);
+}
+
+std::vector<uint8_t> windingSurfacePart(const WindingSurface& surface, const std::function<double(const Point&)>& outside,
+                                        std::array<double, 4> own, size_t workers)
 {
     const int64_t rows = surface.rows, m = surface.columns;
     std::vector<uint8_t> part(surface.valid.size());
     each(part.size(), workers, [&](size_t i) { part[i] = outside(Point{surface.xyz[3*i], surface.xyz[3*i + 1], surface.xyz[3*i + 2]}) <= 0; });
+    keepOwnPart(part, rows, m, own);
     // What the points in it enclose: all but the points reached from the grid's border through points not in it.
     std::vector<uint8_t> open(part.size(), 0);
     std::vector<int64_t> queue;
@@ -741,7 +763,7 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
     const size_t workers = std::max<size_t>(1, fieldOptions.workers);
     // WindingBandOptions::outside: the surface's points in the wanted part, and the surface with those alone placed.
     std::vector<uint8_t> active;
-    const auto judge = [&] { active = windingSurfacePart(reference, band.outside, workers); };
+    const auto judge = [&] { active = windingSurfacePart(reference, band.outside, band.own, workers); };
     const auto wanted = [&] {
         WindingSurface part = reference;
         for (size_t i = 0; i < active.size(); ++i) part.valid[i] = part.valid[i] && active[i];
@@ -848,12 +870,14 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
                 cells.active = &active;
                 cells.activity = [&, keep = 2 * options.cell](const std::vector<double>& at, std::vector<double>& change) {
                     change.assign(active.size(), 0.);
+                    std::vector<uint8_t> in(active);
                     each(active.size(), workers, [&](size_t i) {
                         const double d = band.outside(Point{at[3*i], at[3*i + 1], at[3*i + 2]});
                         if (std::isnan(d)) return;  // not known there: as it was
-                        const bool in = active[i] ? d <= keep : d <= 0;
-                        if (in != bool(active[i])) { change[i] = in ? 1. : -1.; active[i] = in; }
+                        in[i] = active[i] ? d <= keep : d <= 0;
                     });
+                    keepOwnPart(in, reference.rows, reference.columns, band.own);
+                    for (size_t i = 0; i < active.size(); ++i) if (in[i] != active[i]) { change[i] = in[i] ? 1. : -1.; active[i] = in[i]; }
                     return std::any_of(change.begin(), change.end(), [](double c) { return c != 0; });
                 };
             }

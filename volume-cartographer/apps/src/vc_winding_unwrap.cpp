@@ -1236,6 +1236,9 @@ int run(const Json& cfg)
         };
         auto sectionBand = band;
         if (spareRows || spareColumns) sectionBand.outside = outside;
+        // The own target (without the spare): the part is what is connected to it on the grid (WindingBandOptions::own).
+        sectionBand.own = {double(spareRows) / double(start.rows - 1), double(start.rows - 1 - spareRows) / double(start.rows - 1),
+                           double(spareColumns) / double(start.columns - 1), double(start.columns - 1 - spareColumns) / double(start.columns - 1)};
         // A start that fails is tried again one stage finer (the start surface refined twofold, the map's field on that
         // stage's nodes), down to two stages (one alone would need the map's field on the finest nodes over the whole band):
         // near the centre the coarse stages cannot hold the turn. The last start's
@@ -1280,7 +1283,7 @@ int run(const Json& cfg)
         std::vector<uint8_t> wanted(surface.valid.size(), 1);
         Json usedUp = nullptr;
         if (sectionBand.outside) {
-            wanted = vc::geometry::windingSurfacePart(surface, outside, workers);
+            wanted = vc::geometry::windingSurfacePart(surface, outside, sectionBand.own, workers);
             for (std::size_t i = 0; i < wanted.size(); ++i) { inField[i] = (lastField.size() == wanted.size() ? lastField[i] : inField[i]) && wanted[i]; onSheet[i] = onSheet[i] && wanted[i]; }
             int64_t used[4] = {};
             for (int64_t c = 0; c < surface.columns; ++c) { used[0] += wanted[std::size_t(c)]; used[1] += wanted[std::size_t((surface.rows - 1) * surface.columns + c)]; }

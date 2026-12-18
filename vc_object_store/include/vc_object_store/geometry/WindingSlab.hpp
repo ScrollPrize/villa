@@ -11,6 +11,7 @@
 // the third across them. Its nodes are those over the base where the sheet is taken to be (`valid`), as far to
 // either side as the slab is thick, and the sheets lie flat in it; the samples elsewhere are left out.
 #include "vc_object_store/geometry/WindingField.hpp"
+#include <array>
 #include <functional>
 #include <span>
 #include <string>
@@ -176,11 +177,18 @@ struct WindingBandOptions {
     // points at their nodes' end are (growWindingField), in every stage.
     // Not a number: not known for that place (it does not change what the point is).
     std::function<double(const Point&)> outside;
+    // The grid's own target, as shares of its rows and columns (0: the first, 1: the last): {first row, last row,
+    // first column, last column}. The wanted part is what of the places in it (`outside`) is connected on the grid to
+    // such places within the own target: near the centre the spare reaches around onto the part's own sheet again,
+    // a second wrap of the grid at places in the part, cut off from the own target by the far side's places.
+    std::array<double, 4> own{0., 1., 0., 1.};
 };
-// The surface's points in the part `outside` tells (WindingBandOptions::outside: <= 0; not a number: not in it), and
-// those they enclose on the grid: the part has no gaps (where the surface runs back across the part's outline, or a
-// place is not known, points would be left out inside it).
-std::vector<std::uint8_t> windingSurfacePart(const WindingSurface& surface, const std::function<double(const Point&)>& outside, std::size_t workers);
+// The surface's points in the part `outside` tells (WindingBandOptions::outside: <= 0; not a number: not in it) that
+// are connected on the grid to such points within `own` (WindingBandOptions::own), and those they enclose on the grid:
+// the part has no gaps (where the surface runs back across the part's outline, or a place is not known, points would
+// be left out inside it).
+std::vector<std::uint8_t> windingSurfacePart(const WindingSurface& surface, const std::function<double(const Point&)>& outside,
+                                             std::array<double, 4> own, std::size_t workers);
 // What a band stage hands its hooks: its field's cell, the surface's step after the fit, the field, the surface (with
 // `held`: the points the fit keeps) and, after the fit, which points are on the sheet.
 struct WindingBandStage {
