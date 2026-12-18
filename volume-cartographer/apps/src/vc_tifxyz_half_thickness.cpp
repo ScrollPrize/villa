@@ -11,9 +11,10 @@
 //   hash_cell      edge of the triangle hash cells, voxels (2 x vertex spacing)
 //   angle_max      largest angle between the two normals of a kept pair, degrees (30)
 //   back_radius    the ray back from the hit must land within this many grid cells of the vertex (4)
-//   band_columns   columns per band of the offset estimate (64)
+//   band_columns   columns per tile of the offset estimate (64)
+//   band_rows      rows per tile of the offset estimate (64)
 //   offset_tol     largest grid offset from the band's median offset, cells, rows and columns (16)
-//   band_share     a band counts when its median column offset has its side's overall sign and lies within this share
+//   band_share     a tile counts when its median column offset has its side's overall sign and lies within this share
 //                  of the side's overall median (0.25); the pairs of other bands are not kept
 //   device         CUDA device of the pairing solve (required)
 //   pairing        SheetPairingOptions: levels, steps, rate, side, normal, smooth, fold, fold_floor, inverse, report_every
@@ -203,7 +204,10 @@ int run(const Json& cfg)
     std::filesystem::create_directories(out);
     const std::size_t workers = cfg.value("workers", std::size_t{32});
 
-    vcr::tifxyz::Reader reader(cfg.at("input").get<std::string>());
+    // The grid is held whole in memory anyway: no cap on the decode scratch (stitched grids are single-strip TIFFs).
+    vcr::sources::SourceReader::Settings readSettings;
+    readSettings.maxDecodeBytes = std::numeric_limits<std::size_t>::max();
+    vcr::tifxyz::Reader reader(cfg.at("input").get<std::string>(), true, readSettings);
     const auto metadata = reader.metadata();
     if (std::abs(metadata.scale[0] - metadata.scale[1]) > 1e-9 * metadata.scale[0]) throw std::runtime_error("the grid's row and column scales differ");
     const double spacing = 1 / metadata.scale[0];  // voxels between neighbouring vertices
@@ -241,7 +245,10 @@ int run(const Json& cfg)
 
     const int64_t stride = cfg.value("seed_stride", int64_t{8}), own = cfg.value("own_radius", int64_t{8}), back = cfg.value("back_radius", int64_t{4});
     const float reach = float(cfg.value("max_reach", 400.)), cosMax = float(std::cos(cfg.value("angle_max", 30.) * M_PI / 180));
-    const int64_t band = cfg.value("band_columns", int64_t{64});
+    const int64_t band = cfg.value("band_columns", int64_t{64}), bandRows = cfg.value("band_rows", int64_t{64});
+    const int64_t rowTiles = (rows + bandRows - 1) / bandRows;
+    // The offset estimate's tile of grid position (column, row).
+    const auto tileOf = [&](float c, float r) { return (int64_t(c) / band) * rowTiles + int64_t(r) / bandRows; };
     const double tol = cfg.value("offset_tol", 16.);
 
     struct Seed { float c, r, side, qc, qr, dist, angle, flags, centreSign; };
@@ -274,10 +281,10 @@ int run(const Json& cfg)
     });
     tell("cast " + std::to_string(seeds.size()) + " rays from " + std::to_string(at.size()) + " seed vertices");
 
-    // Offset gate: per side and column band, the median grid offset of the pairs that passed the angle and back gates.
+    // Offset gate: per side and tile, the median grid offset of the pairs that passed the angle and back gates.
     std::map<std::pair<int, int64_t>, std::pair<std::vector<double>, std::vector<double>>> bandOffsets;
     for (const auto& s : seeds) if (int(s.flags) & Angle && int(s.flags) & Back) {
-        auto& o = bandOffsets[{int(s.side), int64_t(s.c) / band}];
+        auto& o = bandOffsets[{int(s.side), tileOf(s.c, s.r)}];
         o.first.push_back(s.qc - s.c); o.second.push_back(s.qr - s.r);
     }
     std::map<std::pair<int, int64_t>, std::array<double, 2>> median;
@@ -296,14 +303,14 @@ int run(const Json& cfg)
         if (!(m * g > 0) || std::abs(m - g) > share * std::abs(g)) { it = median.erase(it); ++bandsDropped; } else ++it;
     }
     for (auto& s : seeds) if (int(s.flags) & Angle && int(s.flags) & Back) {
-        const auto found = median.find({int(s.side), int64_t(s.c) / band});
+        const auto found = median.find({int(s.side), tileOf(s.c, s.r)});
         if (found == median.end()) continue;
         const auto& m = found->second;
         if (std::abs(s.qc - s.c - m[0]) <= tol && std::abs(s.qr - s.r - m[1]) <= tol) s.flags = float(int(s.flags) | Offset);
     }
 
     // In/out cue of the kept pairs: the centre of the vertex's turn, as the centroid of the valid vertices of its row
-    // within half a turn length to either side (turn length: the band's median column offset, both sides averaged);
+    // within half a turn length to either side (turn length: the tile's median column offset, both sides averaged);
     // +1 when it lies along +n. Left 0 when the turn does not fit into the grid or fewer than half its vertices are valid.
     std::vector<double> rowSum(std::size_t(rows * (cols + 1) * 3), 0.);
     std::vector<int64_t> rowCount(std::size_t(rows * (cols + 1)), 0);
@@ -318,7 +325,7 @@ int run(const Json& cfg)
     });
     for (auto& s : seeds) {
         if ((int(s.flags) & 15) != 15) continue;
-        const int64_t b = int64_t(s.c) / band;
+        const int64_t b = tileOf(s.c, s.r);
         const auto plus = median.find({1, b}), minus = median.find({-1, b});
         double length = 0; int counted = 0;
         if (plus == median.end() && minus == median.end()) continue;
