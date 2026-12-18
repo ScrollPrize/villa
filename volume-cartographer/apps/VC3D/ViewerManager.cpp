@@ -35,7 +35,6 @@
 
 #include "vc/core/util/PlaneSurface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
-#include "vc/core/util/SurfaceQuerySet.hpp"
 
 Q_LOGGING_CATEGORY(lcViewerManager, "vc.viewer.manager")
 
@@ -190,6 +189,8 @@ void ViewerManager::onStatusTick()
         if (v)
             v->refreshStatus();
     }
+    // Each kept index holds a copy of its surface's grid.
+    _surfaceLocators.dropIdle(std::chrono::minutes(2));
     emit statusTicked();
 }
 
@@ -656,18 +657,11 @@ std::vector<std::optional<ViewerManager::SurfaceLocation>> ViewerManager::locate
                                                                                  const std::vector<cv::Vec3f>& points,
                                                                                  float tolerance) const
 {
-    std::vector<std::optional<SurfaceLocation>> result(points.size());
-    if (points.empty()) return result;
-    if (!std::isfinite(tolerance) || tolerance < 0) return result;
     // Query the displayed geometry, including historical surfaces and drafts.
-    // The borrowed identity cannot outlive this call; the index copies its grid.
-    SurfaceQuerySet index;
-    index.rebuild({SurfaceQuerySet::SurfacePtr(const_cast<QuadSurface*>(&surface), [](QuadSurface*) {})});
-    for (size_t i = 0; i < points.size(); ++i) {
-        if (!std::isfinite(points[i][0]) || !std::isfinite(points[i][1]) || !std::isfinite(points[i][2])) continue;
-        if (const auto hit = index.locate({points[i], tolerance, {}}))
-            result[i] = SurfaceLocation{hit->ptr, hit->distance};
-    }
+    std::vector<std::optional<SurfaceLocation>> result(points.size());
+    const auto hits = _surfaceLocators.locate(surface, points, tolerance);
+    for (size_t i = 0; i < points.size(); ++i)
+        if (hits[i]) result[i] = SurfaceLocation{hits[i]->ptr, hits[i]->distance};
     return result;
 }
 

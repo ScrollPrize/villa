@@ -14,6 +14,7 @@
 #include <vc_reader/affine.hpp>
 
 #include "vc/core/util/Compositing.hpp"
+#include "vc/core/util/SurfaceLocator.hpp"
 #include "volume_viewers/ViewerHud.hpp"
 
 
@@ -205,9 +206,8 @@ public:
     void setIntersectionThickness(float thickness);
     float intersectionThickness() const { return _intersectionThickness; }
 
-    // Where `point` (voxels of the open volume) lies on `surface` (by its id:
-    // a session draft or a surface of an attached store) within `tolerance`:
-    // its pointer and distance. Nothing without a volume or hit.
+    // Where `point` (in the frame of the surface's points) lies on `surface`
+    // within `tolerance`: its pointer and distance. Nothing for bad input or no hit.
     struct SurfaceLocation {
         cv::Vec3f ptr;
         float distance = 0;
@@ -216,6 +216,8 @@ public:
     // The same for each of `points`, in one read.
     std::vector<std::optional<SurfaceLocation>> locate(const QuadSurface& surface, const std::vector<cv::Vec3f>& points,
                                                        float tolerance) const;
+    // For tests.
+    const SurfaceLocatorCache& surfaceLocators() const { return _surfaceLocators; }
 
 signals:
     void hudOptionsChanged(const vc3d::hud::Options& options);
@@ -295,4 +297,7 @@ private:
 
     VolumeOverlayController* _volumeOverlay{nullptr};
     InkDetectionOverlayController* _inkDetectionOverlay{nullptr};
+
+    // locate() runs per cursor move and repaint: the index is kept, not rebuilt.
+    mutable SurfaceLocatorCache _surfaceLocators;
 };

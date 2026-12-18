@@ -7,6 +7,11 @@
 #include <opencv2/core.hpp>
 class QuadSurface;
 
+// A resident copy of `surface`'s grid for spatial queries; nothing without points.
+std::shared_ptr<vc::object_links::SurfaceGrid> residentSurfaceGrid(const QuadSurface& surface);
+// The surface pointer of a hit at `grid` (column, row), given gridToPtr({0,0}).
+inline cv::Vec3f residentHitPtr(const cv::Vec3f& origin, const cv::Vec2f& grid) { return origin + cv::Vec3f(grid[0], grid[1], 0); }
+
 // Associates application surfaces with immutable resident geometry. The store owns
 // the spatial queries; this set owns application identity and ptr-space conversion.
 class SurfaceQuerySet {
