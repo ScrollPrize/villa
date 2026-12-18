@@ -16,26 +16,32 @@ crossing: the signed offset is sampled on a +-R node grid (default 5 nodes,
   STABLE   a steady neighbour (p10-p90 spread <= 0.5 x |median|);
   WOBBLY   the offset swings (fit noise or curvature).
 With --ct it writes raw-CT crops of the same 3D spot on every surface.
+With --batch DIR it tables every surface in a folder of one volume's windings (adjacent wNNN, or all overlapping
+pairs for unlabelled sets) and flags likely duplicate traces (>= 50 % of a surface within 4 vx of one other).
 
 Example:
   python neighbour_wrap_check.py \
       --target PHerc0172_w064 --neighbours PHerc0172_w063 PHerc0172_w065 \
       --out ./nwc_w064 --spots 427,115 \
       --ct https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0172/volumes/20241024131838-7.910um-53keV-masked.zarr
+  python neighbour_wrap_check.py --batch ./PHerc0172_windings --voxel-um 7.91 --out ./nwc_batch
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import re
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from collections import Counter
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import map_coordinates, zoom
+from scipy.ndimage import label, map_coordinates, zoom
 from scipy.spatial import cKDTree
 
 CONTACT_VX = 6.0
@@ -163,17 +169,122 @@ def _crop(G, valid, rc, half_nodes, up=8):
     return P, ok
 
 
+COINCIDENT_VX = 4.0
+MIN_PATCH_MM2 = 2.5
+DUP_FLAG_PCT = 50.0
+
+
+def winding_label(name: str):
+    """wNNN in a folder name -> NNN, else None."""
+    m = re.search(r"(?:^|[^a-z])w(\d{2,4})(?:[^0-9]|$)", name.lower())
+    return int(m.group(1)) if m else None
+
+
+def _is_tifxyz(d: Path) -> bool:
+    return all((d / f).exists() for f in ("x.tif", "y.tif", "z.tif"))
+
+
+def batch(root: Path | str, out: Path | str, voxel_um: float, pad_vx: float = 30.0) -> List[dict]:
+    """Per-surface neighbour / duplicate table for every tifxyz folder directly under `root` (one volume).
+
+    Neighbours: when every folder name carries a winding label (wNNN), the windings at +-step, with step = 1 if any two
+    labels are consecutive, else 2; otherwise every other surface whose bounding box overlaps (padded by `pad_vx`).
+    coincident = nearest neighbour <= 4 vx; patch = 8-connected coincident nodes >= 2.5 mm2. dup_of = the neighbour
+    sharing the most patch area, dup_pct = that area / the surface's area (a lower bound), dup_flag = DUP at >= 50 %.
+    Writes batch.csv, patches.csv and duplicates.csv into `out`.
+    """
+    root, out = Path(root), Path(out)
+    dirs = sorted(d for d in root.iterdir() if d.is_dir() and _is_tifxyz(d))
+    if len(dirs) < 2:
+        raise SystemExit(f"--batch needs >= 2 tifxyz folders in {root}, found {len(dirs)}")
+    names = [d.name for d in dirs]
+    W = {n: winding_label(n) for n in names}
+    labelled = all(w is not None for w in W.values())
+    if labelled and len({re.split(r"(?i)w\d{2,4}", n)[0] for n in names}) > 1:
+        raise SystemExit(f"--batch: {root} mixes surface sets; put one scroll / volume per directory")
+    ws = sorted(set(W.values())) if labelled else []
+    step = 1 if labelled and any(w + 1 in ws for w in ws) else 2
+    M = {n: load_tifxyz(root / n) for n in names}
+    box = {n: (M[n][0][M[n][1]].min(0), M[n][0][M[n][1]].max(0)) for n in names}
+    order = sorted(names, key=lambda n: W[n]) if labelled else names
+    trees: Dict[str, tuple] = {}
+    rows: List[dict] = []
+    patches: List[dict] = []
+    for s in order:
+        G, valid = M[s]
+        if labelled:
+            nb = [t for t in order if W[t] in (W[s] - step, W[s] + step)]
+            for t in [t for t in trees if W[t] < W[s] - step]:  # never needed again
+                del trees[t]
+        else:
+            lo, hi = box[s][0] - pad_vx, box[s][1] + pad_vx
+            nb = [t for t in names if t != s and np.all(box[t][1] >= lo) and np.all(box[t][0] <= hi)]
+        if not nb:
+            rows.append(dict(segment=s, winding=W[s], note="no neighbour"))
+            continue
+        for t in nb:
+            if t not in trees:
+                trees[t] = densified_tree(*M[t])
+        dist, _, which = neighbour_offsets(G, valid, [trees[t] for t in nb])
+        sx, sy = node_spacing(G, valid)
+        cell_mm2 = sx * sy * (voxel_um * 1e-3) ** 2
+        co = (dist <= COINCIDENT_VX) & valid
+        lab, n = label(co, structure=np.ones((3, 3)))
+        shared: Counter = Counter()
+        for k in range(1, n + 1):
+            m = lab == k
+            area = m.sum() * cell_mm2
+            if area < MIN_PATCH_MM2:
+                continue
+            t = nb[Counter(which[m]).most_common(1)[0][0]]
+            shared[t] += area
+            rr, cc = np.argwhere(m).mean(0)
+            x, y, z = G[m].mean(0)
+            patches.append(dict(segment=s, row=round(float(rr), 1), col=round(float(cc), 1), area_mm2=round(float(area), 2),
+                                x=round(float(x), 1), y=round(float(y), 1), z=round(float(z), 1), neighbour=t))
+        v = dist[valid]
+        total = valid.sum() * cell_mm2
+        dup_of, dup_mm2 = shared.most_common(1)[0] if shared else ("", 0.0)
+        dup_pct = round(100 * dup_mm2 / total, 1) if total else 0.0
+        rows.append(dict(segment=s, winding=W[s], neighbours=" ".join(str(W[t]) if labelled else t for t in nb),
+                         area_cm2=round(total / 100, 2), nearest_median_vx=round(float(np.median(v)), 1),
+                         pct_within15=round(100 * float(np.mean(v <= 15)), 1), coinc_cm2=round(co.sum() * cell_mm2 / 100, 3),
+                         coinc_pct=round(100 * co.sum() / valid.sum(), 2), n_patches=sum(1 for p in patches if p["segment"] == s),
+                         dup_of=dup_of, dup_pct=dup_pct, dup_flag="DUP" if dup_pct >= DUP_FLAG_PCT else "", note=""))
+        print(f"{s}: coincident {rows[-1]['coinc_pct']} %, dup_of {dup_of or '-'} {dup_pct} % {rows[-1]['dup_flag']}", flush=True)
+    out.mkdir(parents=True, exist_ok=True)
+    cols = ["segment", "winding", "neighbours", "area_cm2", "nearest_median_vx", "pct_within15", "coinc_cm2", "coinc_pct",
+            "n_patches", "dup_of", "dup_pct", "dup_flag", "note"]
+    for fname, fields, data in (("batch.csv", cols, rows),
+                                ("patches.csv", ["segment", "row", "col", "area_mm2", "x", "y", "z", "neighbour"], patches),
+                                ("duplicates.csv", ["segment", "dup_of", "dup_pct", "area_cm2"], [r for r in rows if r.get("dup_flag")])):
+        with open(out / fname, "w", newline="") as f:
+            w = csv.DictWriter(f, fields, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(data)
+    return rows
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--target", required=True, help="tifxyz directory of the surface to check")
-    ap.add_argument("--neighbours", nargs="+", required=True, help="tifxyz directories of neighbouring wraps")
+    ap.add_argument("--target", help="tifxyz directory of the surface to check")
+    ap.add_argument("--neighbours", nargs="+", help="tifxyz directories of neighbouring wraps")
     ap.add_argument("--out", required=True)
     ap.add_argument("--spots", nargs="*", default=[], help="row,col target grid nodes to examine")
     ap.add_argument("--grid", type=int, default=5, help="half-width of the spot grid, in nodes")
     ap.add_argument("--ct", help="CT zarr URL/path (level dirs inside) for same-spot crops")
     ap.add_argument("--level", type=int, default=1)
     ap.add_argument("--crop-nodes", type=int, default=12)
+    ap.add_argument("--batch", metavar="DIR", help="table for every tifxyz folder in DIR (one volume; wNNN names pair adjacent windings)")
+    ap.add_argument("--voxel-um", type=float, help="voxel size in um, for areas in --batch mode")
     a = ap.parse_args(argv)
+    if a.batch:
+        if not a.voxel_um:
+            ap.error("--batch needs --voxel-um")
+        batch(a.batch, a.out, a.voxel_um)
+        return 0
+    if not (a.target and a.neighbours):
+        ap.error("--target and --neighbours are required (or use --batch DIR)")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()

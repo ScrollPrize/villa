@@ -60,3 +60,29 @@ def test_cli_writes_report(tmp_path):
     report = (tmp_path / "o" / "report.txt").read_text()
     assert "spot 0" in report and "STABLE" in report
     assert (tmp_path / "o" / "dist_map.npz").exists()
+
+
+def test_batch_flags_the_duplicate(tmp_path):
+    G = _curved_sheet()
+    N = nwc.surface_normals(G)
+    root = tmp_path / "windings"
+    root.mkdir()
+    _write_tifxyz(root / "demo_w001", G)
+    _write_tifxyz(root / "demo_w002", G + 14.0 * N)
+    _write_tifxyz(root / "demo_w003", G + 15.0 * N)  # 1 vx from w002: a duplicate trace
+    rows = {r["segment"]: r for r in nwc.batch(root, tmp_path / "out", voxel_um=8.0)}
+    assert rows["demo_w003"]["dup_of"] == "demo_w002" and rows["demo_w003"]["dup_flag"] == "DUP"
+    assert rows["demo_w003"]["dup_pct"] > 80
+    assert rows["demo_w001"]["dup_flag"] == "" and rows["demo_w001"]["neighbours"] == "2"
+    for f in ("batch.csv", "patches.csv", "duplicates.csv"):
+        assert (tmp_path / "out" / f).exists()
+
+
+def test_batch_refuses_mixed_sets(tmp_path):
+    G = _curved_sheet()
+    root = tmp_path / "mix"
+    root.mkdir()
+    _write_tifxyz(root / "A_w001", G)
+    _write_tifxyz(root / "B_w002", G + 14.0 * nwc.surface_normals(G))
+    with pytest.raises(SystemExit):
+        nwc.batch(root, tmp_path / "o", voxel_um=8.0)
