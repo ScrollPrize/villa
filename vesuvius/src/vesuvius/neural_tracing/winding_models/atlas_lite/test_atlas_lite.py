@@ -88,6 +88,39 @@ def test_vit_trunk_has_the_same_outputs():
     assert float(out["delta_phi_192"].abs().max()) <= 0.5
 
 
+def test_v9_simple_keeps_the_trunk_and_swaps_the_phase_stack():
+    from vesuvius.neural_tracing.winding_models.atlas_lite.train import parameter_groups
+    from vesuvius.neural_tracing.winding_models.atlas_lite.v9_simple import AtlasV9SimplePhase
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model
+
+    torch.manual_seed(0)
+    v9 = AtlasV9Model(init_backbone="none", pooled_phasor_grid=4).eval()
+    ct = torch.rand(1, 1, 32, 32, 32) * 255
+    with torch.no_grad():
+        before = v9(ct)
+    coarse = v9.heads["phi_24"].weight.clone()
+    model = AtlasV9SimplePhase(v9, detail_max=0.5).eval()
+    assert not any(k.startswith(("v9.heads.phi_24", "v9.heads.delta_phi", "v9.heads.phasor")) for k in model.state_dict())
+    with torch.no_grad():
+        out = model(ct)
+    # Band and orientation are the regular model's own; the ramp starts as its 1/8 phase head, the detail at zero.
+    assert torch.equal(out["band"], before["band"]) and torch.equal(out["Q"], before["Q"])
+    assert torch.equal(model.ramp.weight, coarse) and float(out["delta_phi_192"].abs().max()) == 0.0
+    centred = out["phi_24_c"] - out["phi_24_c"].mean()
+    assert torch.allclose(centred, before["phi_24_c"], atol=1e-5)
+    assert out["phi_192"].shape == (1, 1, 32, 32, 32) and out["phi_96"].shape == (1, 1, 16, 16, 16)
+    new = {id(model.ramp.weight), id(model.ramp.bias), id(model.detail.weight), id(model.detail.bias)}
+    frozen = parameter_groups(model, 0.0)
+    assert len(frozen) == 1 and {id(p) for p in frozen[0]["params"]} == new
+    assert not any(p.requires_grad for p in model.v9.parameters())
+    both = parameter_groups(model, 0.1)
+    assert [g["lr_scale"] for g in both] == [1.0, 0.1] and {id(p) for p in both[0]["params"]} == new
+    never_used = [n for n, p in model.named_parameters() if not p.requires_grad]
+    assert never_used == ["v9.backbone.mask_token", "v9.backbone.local_cls_norm.weight", "v9.backbone.local_cls_norm.bias"]
+    fresh = AtlasV9SimplePhase(AtlasV9Model(init_backbone="none", pooled_phasor_grid=4), ramp_init="fresh")
+    assert float(fresh.ramp.weight.abs().max()) < 0.1
+
+
 def test_distill_loss_is_zero_on_the_teacher_up_to_whole_wraps():
     from vesuvius.neural_tracing.winding_models.atlas_lite.distill import distill_loss
 

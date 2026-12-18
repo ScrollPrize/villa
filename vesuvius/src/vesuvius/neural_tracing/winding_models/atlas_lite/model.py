@@ -60,24 +60,26 @@ def _make_heads(module: nn.Module, full: int, eighth: int, detail_max: float) ->
     nn.init.zeros_(module.detail.bias)
 
 
+def read_phase(
+    ramp_head: nn.Module, detail_head: nn.Module, detail_max: float, y: torch.Tensor, y_ramp: torch.Tensor,
+    size: tuple[int, ...],
+) -> dict[str, torch.Tensor]:
+    """The phase outputs from full-resolution features `y` and 1/8-resolution features `y_ramp`, in fp32: the ramp
+    spans several wraps and sheets sit at its integers."""
+    with torch.amp.autocast(device_type=y.device.type, enabled=False):
+        ramp = ramp_head(y_ramp.float())
+        base = trilinear_upsample_3d(ramp, size)
+        detail = detail_max * torch.tanh(detail_head(y.float()))
+        phi = base + detail
+    return {"phi_24_c": ramp, "base_192": base, "delta_phi_192": detail, "phi_192": phi, "phi_96": F.avg_pool3d(phi, 2)}
+
+
 def _read_heads(module: nn.Module, y: torch.Tensor, y_ramp: torch.Tensor, size: tuple[int, ...]) -> dict[str, torch.Tensor]:
     """Outputs from full-resolution features `y` and 1/8-resolution features `y_ramp`."""
-    band = module.band(y).float()
-    q = module.orient(y).float()
-    # Phase heads and their upsampling run in fp32: the ramp spans several wraps and sheets sit at its integers.
-    with torch.amp.autocast(device_type=y.device.type, enabled=False):
-        ramp = module.ramp(y_ramp.float())
-        base = trilinear_upsample_3d(ramp, size)
-        detail = module.detail_max * torch.tanh(module.detail(y.float()))
-        phi = base + detail
     return {
-        "band": band,
-        "Q": q,
-        "phi_24_c": ramp,
-        "base_192": base,
-        "delta_phi_192": detail,
-        "phi_192": phi,
-        "phi_96": F.avg_pool3d(phi, 2),
+        "band": module.band(y).float(),
+        "Q": module.orient(y).float(),
+        **read_phase(module.ramp, module.detail, module.detail_max, y, y_ramp, size),
     }
 
 
@@ -198,9 +200,14 @@ class AtlasLiteViT(nn.Module):
 
 
 def build_lite_model(arch: str = "unet", **kwargs) -> nn.Module:
-    """The model for a checkpoint's `lite` settings: `arch` is "unet" (AtlasLiteModel, the default) or "vit"."""
+    """The model for a checkpoint's `lite` settings: `arch` is "unet" (AtlasLiteModel, the default), "vit"
+    (AtlasLiteViT) or "v9_simple" (the regular model with the lite phase heads, see v9_simple.py)."""
     if arch == "unet":
         return AtlasLiteModel(**kwargs)
     if arch == "vit":
         return AtlasLiteViT(**kwargs)
+    if arch == "v9_simple":
+        from vesuvius.neural_tracing.winding_models.atlas_lite.v9_simple import build_v9_simple
+
+        return build_v9_simple(**kwargs)
     raise ValueError(f"unknown lite arch {arch!r}")

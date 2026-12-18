@@ -29,16 +29,22 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.train import build_v9_
 TEACHER_KEYS = ("band", "Q", "phi_192")
 
 
-def load_teacher(ckpt_path: str | Path, device: torch.device) -> tuple[torch.nn.Module, int]:
-    """Frozen AtlasV9Model with the checkpoint's own architecture settings and its EMA weights; returns (model, step)."""
+def load_v9_checkpoint(ckpt_path: str | Path) -> tuple[torch.nn.Module, int]:
+    """AtlasV9Model on the CPU with the checkpoint's own architecture settings and its EMA weights; returns (model, step)."""
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     model = build_v9_model(ck["cfg"], init_backbone="none", grad_checkpointing=False)
     weights = ck["ema_model"] if "ema_model" in ck else ck["model"]
     model.load_state_dict({k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in weights.items()})
+    return model, int(ck["step"])
+
+
+def load_teacher(ckpt_path: str | Path, device: torch.device) -> tuple[torch.nn.Module, int]:
+    """Frozen AtlasV9Model with the checkpoint's own architecture settings and its EMA weights; returns (model, step)."""
+    model, step = load_v9_checkpoint(ckpt_path)
     model = model.to(device).eval().requires_grad_(False)
     if device.type == "cuda":
         model.enable_channels_last_3d()
-    return model, int(ck["step"])
+    return model, step
 
 
 @torch.no_grad()

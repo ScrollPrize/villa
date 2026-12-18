@@ -47,7 +47,10 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.train import (
 
 # Settings of this trainer; every other key (data, batch, steps, validation, EMA, seed) is an atlas_surface key.
 LITE_DEFAULTS = {
-    "lite_arch": "unet",            # "unet" (AtlasLiteModel) or "vit" (AtlasLiteViT: patches -> transformer -> U-Net decoder)
+    "lite_arch": "unet",            # "unet" (AtlasLiteModel), "vit" (AtlasLiteViT) or "v9_simple" (v9_simple.py)
+    "lite_v9_ckpt": "",             # v9_simple: the atlas_surface checkpoint whose trunk, decoder, band and Q heads are kept
+    "lite_ramp_init": "pyramid",    # v9_simple: "pyramid" (ramp starts from the removed 1/8 phase head) or "fresh"
+    "lite_pretrained_lr_scale": 1.0,  # learning rate of weights the model reports as pretrained, relative to lite_lr; 0 freezes them
     "lite_vit_dim": 384,            # vit: token width
     "lite_vit_blocks": 6,           # vit: transformer blocks
     "lite_width": 16,               # channels at full resolution, doubled per level
@@ -92,7 +95,29 @@ def load_lite_config(cfg_path: Path, *, resume: str = "") -> dict:
     return cfg
 
 
+def parameter_groups(model: torch.nn.Module, pretrained_lr_scale: float) -> list[dict]:
+    """Optimizer groups, each with `lr_scale` (its learning rate relative to the schedule's). Weights the model lists in
+    `pretrained_parameters()` get `pretrained_lr_scale`; at 0 they are frozen and left out."""
+    pretrained = list(model.pretrained_parameters()) if hasattr(model, "pretrained_parameters") else []
+    ids = {id(p) for p in pretrained}
+    for p in pretrained:
+        p.requires_grad_(pretrained_lr_scale > 0)
+    groups = [{"params": [p for p in model.parameters() if id(p) not in ids and p.requires_grad], "lr_scale": 1.0}]
+    if pretrained and pretrained_lr_scale > 0:
+        groups.append({"params": pretrained, "lr_scale": float(pretrained_lr_scale)})
+    return groups
+
+
 def model_kwargs(cfg: dict) -> dict:
+    if cfg["lite_arch"] == "v9_simple":
+        if not cfg["lite_v9_ckpt"]:
+            raise ValueError("lite_arch 'v9_simple' needs lite_v9_ckpt")
+        return {
+            "arch": "v9_simple",
+            "ckpt": str(cfg["lite_v9_ckpt"]),
+            "detail_max": float(cfg["lite_detail_max"]),
+            "ramp_init": str(cfg["lite_ramp_init"]),
+        }
     if cfg["lite_arch"] == "vit":
         return {
             "arch": "vit",
@@ -105,7 +130,7 @@ def model_kwargs(cfg: dict) -> dict:
             "ct_norm": str(cfg["ct_norm"]),
         }
     if cfg["lite_arch"] != "unet":
-        raise ValueError(f"lite_arch must be 'unet' or 'vit', got {cfg['lite_arch']!r}")
+        raise ValueError(f"lite_arch must be 'unet', 'vit' or 'v9_simple', got {cfg['lite_arch']!r}")
     return {
         "width": int(cfg["lite_width"]),
         "depth": int(cfg["lite_depth"]),
@@ -193,7 +218,8 @@ def main() -> None:
     model = build_lite_model(**model_kwargs(cfg)).to(device)
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     opt = torch.optim.AdamW(
-        model.parameters(), lr=float(cfg["lite_lr"]), weight_decay=float(cfg["lite_weight_decay"]), fused=on_cuda
+        parameter_groups(model, float(cfg["lite_pretrained_lr_scale"])),
+        lr=float(cfg["lite_lr"]), weight_decay=float(cfg["lite_weight_decay"]), fused=on_cuda,
     )
     start_step, best_score, known_err = 0, 999.0, float("nan")
     if cfg["resume"]:
@@ -315,7 +341,7 @@ def main() -> None:
         data_t += time.time() - t_data
         lr = float(cfg["lite_lr"]) * lr_scale(step, total_steps, int(cfg["lite_warmup_steps"]), int(cfg["lite_lr_decay_steps"]))
         for group in opt.param_groups:
-            group["lr"] = lr
+            group["lr"] = lr * group.get("lr_scale", 1.0)
         snap = 0.0 if math.isnan(known_err) else snap_scale(known_err, float(cfg["snap_gate"]))
 
         ct = batch["ct"].to(device, non_blocking=True)

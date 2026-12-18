@@ -812,11 +812,7 @@ class AtlasV9Model(nn.Module):
 
         With phase_only=True, return just phi_96 (skips 192³ decoder stage and heads).
         """
-        x = normalize_ct(ct, mode=self.ct_norm)
-        if self._channels_last_3d and x.is_cuda:
-            x = x.contiguous(memory_format=torch.channels_last_3d)
-        b, _, d, h, w = x.shape
-        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
+        d, h, w = ct.shape[-3:]
         feat_side = d // 2 if self.decoder_96_only else d
         if self.pooled_phasor_grid and (
             d != h or h != w or feat_side < self.pooled_phasor_grid or feat_side % self.pooled_phasor_grid
@@ -825,6 +821,20 @@ class AtlasV9Model(nn.Module):
                 f"pooled_phasor_grid={self.pooled_phasor_grid} needs a cubic input with feat_side={feat_side} >= "
                 f"{self.pooled_phasor_grid} divisible by {self.pooled_phasor_grid}"
             )
+        x_dec, skips, (y_24, y_48, y_96, feat) = self.decode(ct, phase_only=phase_only)
+        x = x_dec
+        return self._heads_forward(ct, x, x_dec, skips, y_24, y_48, y_96, feat, phase_only)
+
+    def decode(
+        self, ct: torch.Tensor, *, phase_only: bool = False
+    ) -> tuple[torch.Tensor, list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]]:
+        """Trunk and decoder: the normalised input, the conv encoder's skips and the decoder features
+        `(y_24, y_48, y_96, feat)` at 1/8, 1/4, 1/2 and full resolution (`feat` is None when the 192³ stage is skipped)."""
+        x = normalize_ct(ct, mode=self.ct_norm)
+        if self._channels_last_3d and x.is_cuda:
+            x = x.contiguous(memory_format=torch.channels_last_3d)
+        b, _, d, h, w = x.shape
+        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
 
         features = self.backbone.forward_features(x)
         tokens = (
@@ -843,10 +853,10 @@ class AtlasV9Model(nn.Module):
             ]
             x_dec = x.contiguous(memory_format=torch.channels_last_3d)
 
-        y_24, y_48, y_96, feat = self.decoder(
-            x_dec, tokens, skips, use_ckpt=use_ckpt, phase_only=phase_only
-        )
+        return x_dec, skips, self.decoder(x_dec, tokens, skips, use_ckpt=use_ckpt, phase_only=phase_only)
 
+    def _heads_forward(self, ct, x, x_dec, skips, y_24, y_48, y_96, feat, phase_only: bool) -> dict[str, torch.Tensor]:
+        d, h, w = x.shape[2:]
         head_feat = y_96 if self.decoder_96_only else feat
         if not phase_only and head_feat is not None:
             if self.decoder_96_only:
