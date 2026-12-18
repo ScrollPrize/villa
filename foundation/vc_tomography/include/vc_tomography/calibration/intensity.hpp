@@ -40,6 +40,13 @@ std::vector<float> apodisation_mask(int Lx, float w_left, float w_right, float m
 std::vector<float> weight_border_v(int L, double transition_width, int crop_top = 0, int crop_bottom = 0);
 
 // ---------------------------------------------------------------- darks, flats and weights
+// One uniformly sampled stretch of the recorded ring current, in amperes.
+// A positive delay means the monitor reports a change AFTER the detector.
+// Average over +/- radius frames, then take sample i + delay for exposure i.
+// Both operations replicate the end values. Apply before selecting sparse
+// exposures, separately for stretches with different clocks or interruptions.
+std::vector<double> align_monitor_current(const double* current_A, std::size_t n, int delay_frames, int radius = 0);
+
 // The mean of n frames read through `reader` (uint16 frames), as nx2etf reduces darks and flats: every frame taken
 // to float32 and added in the order given, the sum divided by n. With `dark` and `control_A` (one ring current
 // per frame), each frame F enters as dark + (F - dark) nominal_A / control_A: a flat at the nominal current.

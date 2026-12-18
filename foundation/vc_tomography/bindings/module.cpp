@@ -1306,6 +1306,15 @@ NB_MODULE(_core, m) {
         .def("apply", &PyFourierFilter::apply, "stack"_a)
         .def_prop_ro("info", &PyFourierFilter::info);
 
+    m.def("projection_response",
+          [](int h, int w, double energy, double distance, double pixel, nb::dict params, int padding,
+             const std::string& device) {
+              FilterParams p;
+              for (auto [key, value] : params) p.values[nb::cast<std::string>(key)] = to_text(value);
+              nb::gil_scoped_release nogil;
+              return PyFourierFilter(detector_response_spec({energy, distance, pixel, h, w}, p, padding), device);
+          });
+
     m.def("tomo_algorithms", &tomo_algorithms, "whole-slice methods (backprojectors sirt, mlem, gridrec)");
     m.def("chord_project",
           [](HostIn img, HostIn angles, int n_det, float rot, const std::string& device, const std::string& projector) {

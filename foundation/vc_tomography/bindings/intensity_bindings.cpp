@@ -263,7 +263,33 @@ void bind_intensity(nb::module_& m) {
         { nb::gil_scoped_release release; fit = calibration::fit_smear(frequency,ratio); }
         return curve(fit);
     }, "frequency"_a, "ratio"_a);
+    m.def("calibration_fit_column_phase", [curve](Arr<double> bins,
+            const calibration::ColumnPhaseParameters& start, const calibration::ColumnPhaseParameters& lower,
+            const calibration::ColumnPhaseParameters& upper) {
+        require(bins.ndim() == 2 && bins.shape(1) == 6, "column_phase: expected (n, 6) spectral bins");
+        calibration::ColumnPhaseFit fit;
+        {
+            nb::gil_scoped_release release;
+            std::vector<calibration::OpposedBin> rows(bins.shape(0));
+            for (std::size_t i = 0; i < rows.size(); ++i)
+                std::copy_n(bins.data() + 6*i, 6, rows[i].begin());
+            fit = calibration::fit_column_phase(rows, start, lower, upper);
+        }
+        auto d = curve(fit);
+        d["column_phase"] = fit.column_phase;
+        return d;
+    }, "bins"_a, "start"_a, "lower"_a, "upper"_a);
     m.def("calibration_transfer_model", &calibration::transfer_model, "parameters"_a, "frequency"_a);
+    m.def("align_monitor_current", [](Arr<double> current, int delay, int radius) {
+        require(current.ndim() == 1, "align_monitor_current: expected a vector of frame currents");
+        auto out = new_array_t<double>({current.shape(0)});
+        {
+            nb::gil_scoped_release release;
+            const auto values = calibration::align_monitor_current(current.data(), current.shape(0), delay, radius);
+            std::copy(values.begin(), values.end(), out.data());
+        }
+        return out;
+    }, "current_A"_a, "delay_frames"_a, "radius"_a = 0);
     m.def(
         "mean_frames",
         [](RawReader& reader, IntIn file_index, IntIn frame_index, std::optional<Arr<float>> dark, std::optional<Arr<double>> control_A, double nominal_A,

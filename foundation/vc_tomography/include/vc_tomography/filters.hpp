@@ -18,6 +18,8 @@
 //                                            not renormalised: DC < 1, chunk-height dependent)
 //   unsharp  sigma, coeff, method=gaussian   (1 + c) - c G   (method log: 1 + c Lap G)
 //   gaussian sigma                           Gaussian blur (periodic, as unsharp's G)
+//   correct_column_phase column_phase,       remove the calibrated column phase on intensities, retaining the MTF
+//            phase_cutoff=0.3                (see detector_response_spec). Fuses with Paganin and other Fourier steps.
 //   butterworth cutoff, order=4              low-pass 1 / (1 + (f / cutoff)^(2 order)), f the frequency's length in
 //                                            cycles per pixel, the same along the columns and the rows: keeps the
 //                                            reconstruction from carrying frequencies beyond those the detector holds
@@ -74,6 +76,15 @@ struct FilterParams {
     double num(const std::string& k, double def) const;
     std::string str(const std::string& k, const std::string& def) const;
 };
+
+// Predict propagated, flat-field-normalized intensity from contact-plane
+// transmission. Use the native detector window as det_rows x det_cols.
+// Parameters: delta_beta and optional sigma or mtf as for mtf_paganin. Optional
+// column_phase="weight:column_shift:sigma_x:sigma_y/..." adds the phase of
+// displaced Gaussian lobes (pixels). Positive shift moves content right.
+// Above phase_cutoff cycles/pixel the column phase tapers to zero at Nyquist.
+// Use make_fourier_filter to apply the response to CPU or CUDA arrays.
+FourierFilterSpec detector_response_spec(const FilterContext&, const FilterParams&, int padding = 16);
 
 struct FilterSpec {
     std::string type;

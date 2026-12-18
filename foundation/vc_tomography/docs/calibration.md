@@ -435,6 +435,24 @@ estimate for every frame. For a late-flat comparison, pass the result of
 `calibration.reduce_darks_flats(scan, last_flats=100)` as `reduced` to `mosaic.tile_reconstructor`.
 This uses the last 100 frames of each series and leaves the standard all-frame cache intact.
 
+For a monitor with a measured reporting delay, use `calibration.align_monitor_current` on the
+complete, uniformly sampled current trace for **one continuous fly scan** before selecting sparse
+views. The C++ function of the same name is in `vc_tomography/calibration/intensity.hpp`.
+Choose the delay and averaging radius on separate calibration data or training exposures.
+A positive delay uses later readings to estimate the current at the exposure. The function
+averages over `2 * radius + 1` frames, then shifts the result, extending endpoints at each step.
+It leaves the scan record and default calibration unchanged.
+
+```python
+aligned = calibration.align_monitor_current(current_A, delay_frames, radius)
+transmission *= (current_A / aligned)[selected, None, None]
+```
+
+This example assumes transmission already scaled inversely with the recorded current and
+`selected` indexes frames in that stretch. For negative log transmission, add
+`log(aligned / current_A)` instead. Apply the correction once. Avoid averaging across
+acquisition gaps, flats or a change of frame period.
+
 The scans are master files or scan directories, in the order of the geometry calibration. The step computes:
 
 - the darks and flats of every scan, each flat scaled to the nominal ring current of 0.2 A, reduced as

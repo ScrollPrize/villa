@@ -9,6 +9,43 @@
 
 namespace vc_tomography::calibration {
 
+std::vector<double> align_monitor_current(const double* current_A, std::size_t n, int delay_frames, int radius) {
+    const std::int64_t lag = delay_frames, r = radius;
+    if (!current_A || !n || radius < 0 || std::size_t(r) >= n || std::size_t(std::abs(lag)) >= n)
+        throw Error("align_monitor_current: need one stretch longer than the delay and averaging radius");
+    for (std::size_t i = 0; i < n; ++i)
+        if (!(current_A[i] > 0 && std::isfinite(current_A[i])))
+            throw Error("align_monitor_current: expected finite positive current");
+    const auto clamp = [last = static_cast<std::int64_t>(n - 1)](std::int64_t i) {
+        return std::clamp<std::int64_t>(i, 0, last);
+    };
+    std::vector<double> out(n);
+    // This is a short trajectory on the host, independent of detector size.
+    // Restart the running sum every window to limit drift on long recordings.
+    const auto width = 2*r + 1;
+    std::int64_t prev = -1;
+    double sum = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto m = clamp(static_cast<std::int64_t>(i) + lag);
+        if (!r) {
+            out[i] = current_A[m];
+            continue;
+        }
+        if (m != prev) {
+            if (prev < 0 || m % width == 0) {
+                sum = 0;
+                for (auto j = m - r; j <= m + r; ++j) sum += current_A[clamp(j)];
+            } else {
+                sum += current_A[clamp(m + r)] - current_A[clamp(prev - r)];
+            }
+            prev = m;
+        }
+        out[i] = sum / static_cast<double>(width);
+        if (!(out[i] > 0 && std::isfinite(out[i]))) throw Error("align_monitor_current: invalid averaged current");
+    }
+    return out;
+}
+
 std::vector<float> mean_frames(RawReader& reader, const int32_t* file_index, const int32_t* frame_index, std::size_t n, const float* dark,
                                const double* control_A, double nominal_A, const std::function<void(std::size_t)>& progress) {
     if (!n) throw Error("mean_frames: no frames");

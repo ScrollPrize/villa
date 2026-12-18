@@ -14,6 +14,29 @@ from test_scan import COLS, ENTRIES, ROWS, _expected_current, _write_scan  # noq
 LAYOUT = dict(cor_main_detector=3.25, vectors=[(1.0, -2.5)], measured=[(5.8, -0.97)], axis_first_scan=3.3, quantum=0.25)
 
 
+@pytest.mark.parametrize("lag,radius", [(0, 0), (0, 1), (2, 0), (-1, 2), (145, 52), (-210, 209)])
+def test_align_monitor_current(lag, radius):
+    data = np.linspace(0.08, 0.077, 500)
+    data[198:] += 0.017
+    current = data[::2]
+    saved = current.copy()
+    aligned = calibration.align_monitor_current(current, lag, radius)
+    smoothed = np.convolve(np.pad(current, radius, mode="edge"), np.ones(2 * radius + 1), mode="valid")
+    expected = (smoothed / (2 * radius + 1))[np.clip(np.arange(len(current)) + lag, 0, len(current) - 1)]
+    np.testing.assert_allclose(aligned, expected, rtol=1e-13, atol=0)
+    np.testing.assert_array_equal(current, saved)
+    assert not np.shares_memory(current, aligned)
+
+
+@pytest.mark.parametrize("series,delay,radius", [
+    ([], 0, 0), ([[1]], 0, 0), ([0], 0, 0), ([-0.1], 0, 0), ([np.nan], 0, 0),
+    ([np.inf], 0, 0), ([1], 0, -1), ([1], 0, 1), ([1], 1, 0), ([1], -1, 0),
+])
+def test_align_monitor_current_rejects_invalid_input(series, delay, radius):
+    with pytest.raises(ValueError, match="align_monitor_current"):
+        calibration.align_monitor_current(series, delay, radius)
+
+
 def _pair(tmp_path):
     _write_scan(tmp_path, "s_HA", yrot_mm=0.00864)      # the axis a pixel right of the middle
     _write_scan(tmp_path, "s_TA", yrot_mm=0.03)

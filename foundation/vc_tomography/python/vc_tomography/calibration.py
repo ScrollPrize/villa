@@ -27,6 +27,17 @@ Calibration = _core.IntensityCalibration
 ScanPlacement = _core.ScanPlacement
 
 
+def align_monitor_current(current_A, delay_frames, radius=0):
+    """Align one continuous stretch of current readings to the detector clock.
+
+    Supply all frame currents before thinning. A positive delay means that
+    the monitor reports changes late. Exposure i uses reading i + delay_frames
+    after a centred average over 2*radius + 1 frames. The end values extend
+    outside the range. This returns a new array and leaves scan metadata intact.
+    """
+    return _core.align_monitor_current(np.asarray(current_A, dtype=np.float64, order="C"), delay_frames, radius)
+
+
 def reduce_darks_flats(scan, progress=None, *, last_flats=0):
     """dark (rows, cols) and flats (n_series, rows, cols) exactly as nx2etf stores them. progress(k): called as k more
     of the scan's dark and flat frames are done. last_flats > 0 selects the final N frames of each flat series. (vc_tomography::calibration::reduce_darks_flats)"""

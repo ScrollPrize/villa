@@ -4,15 +4,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <complex>
 #include <fstream>
+#include <locale>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <vector>
 
 #include "../io/json.hpp"
+#include "calibration/model_math.hpp"
 #include "io/text_file.hpp"
 #include "cpu/fftw_plan.hpp"
 
@@ -197,6 +200,81 @@ std::vector<cplx> fixed_kernel_spectrum(std::vector<cplx> P, int Nr, int N0, int
     return Q;
 }
 
+// Phase of a positive mixture of laterally displaced Gaussian PSFs. Opposite views identify
+// the odd part of the transfer phase but do not measure its magnitude. Leave the MTF alone.
+class ColumnPhase final : public ProjectionFilter {
+    struct Lobe { double weight, shift, sx, sy; };
+    std::vector<Lobe> lobes_;
+    double cutoff_, weight_ = 0;
+    int margin_ = 0;
+
+  public:
+    explicit ColumnPhase(const FilterParams& p) : cutoff_(p.num("phase_cutoff", .3)) {
+        if (stage_of(p) != FilterStage::Intensity || !(cutoff_ > 0 && cutoff_ < .5))
+            throw Error("column_phase: need the intensity stage and 0 < phase_cutoff < 0.5");
+        std::istringstream in(p.str("column_phase", ""));
+        in.imbue(std::locale::classic());
+        for (;;) {
+            Lobe l;
+            char a, b, c;
+            if (!(in >> l.weight >> a >> l.shift >> b >> l.sx >> c >> l.sy) || a != ':' || b != ':' || c != ':' ||
+                !(l.weight > 0 && l.sx >= 0 && l.sy >= 0) || !std::isfinite(weight_ + l.weight))
+                throw Error("column_phase: expected weight:shift:sigma_x:sigma_y entries separated by '/'");
+            const double extent = 4 * std::max(l.sx, l.sy) + std::abs(l.shift);
+            if (!(extent < INT_MAX / 16)) throw Error("column_phase: invalid kernel extent");
+            weight_ += l.weight;
+            lobes_.push_back(l);
+            if (!(in >> a)) break;
+            if (a != '/') throw Error("column_phase: expected '/' between lobes");
+        }
+        // A common, positive Gaussian factor cancels. Remove it before evaluating
+        // the phase so even a broad common blur cannot create a numerical zero.
+        double sx = lobes_[0].sx, sy = lobes_[0].sy;
+        for (const auto& l : lobes_) {
+            sx = std::min(sx, l.sx);
+            sy = std::min(sy, l.sy);
+        }
+        for (auto& l : lobes_) {
+            l.sx = std::sqrt((l.sx - sx) * (l.sx + sx));
+            l.sy = std::sqrt((l.sy - sy) * (l.sy + sy));
+            const double extent = 4 * std::max(l.sx, l.sy) + std::abs(l.shift);
+            margin_ = std::max(margin_, static_cast<int>(std::ceil(extent)));
+        }
+    }
+    bool fourier() const override { return true; }
+    int margin_rows() const override { return margin_; }
+    cplx forward(double fx, double fy) const {
+        if (fx == 0 || std::abs(fx) == .5) return 1.;
+        double real = 0, imag = 0;
+        for (const auto& l : lobes_)
+            calibration::fitting::add_column_lobe(fx, fy, l.weight, l.shift, l.sx, l.sy, real, imag);
+        const cplx z(real, imag);
+        if (std::abs(z) <= 1.e-10 * weight_) throw Error("column_phase: undefined phase at a transfer zero");
+        // Smoothly return to a real, unit multiplier at the column Nyquist frequency.
+        if (std::abs(fx) <= cutoff_) return z / std::abs(z);
+        const double taper = .5 + .5 * std::cos(M_PI * (std::abs(fx) - cutoff_) / (.5 - cutoff_));
+        return std::polar(1., taper * std::arg(z));
+    }
+    void multiply_response(std::vector<cplx>& K, int n0, int n1, int margin) const override {
+        const int m = margin < 0 ? margin_ : std::min(margin_, margin);
+        const int nr = next_smooth_power(std::max(64, 8 * m));
+        std::vector<cplx> H(static_cast<std::size_t>(nr) * n1);
+        for (int i = 0; i <= nr / 2; ++i) {
+            for (int j = 0; j <= n1 / 2; ++j) {
+                const cplx z = forward(double(j) / n1, double(i) / nr);
+                // Remove the measured phase on native intensities before reconstruction.
+                const auto row = static_cast<std::size_t>(i) * n1;
+                H[row + j] = std::conj(z);
+                if (j > 0) H[row + n1 - j] = z;
+            }
+            if (i > 0 && 2 * i < nr)
+                std::copy_n(H.data() + std::size_t(i) * n1, n1, H.data() + std::size_t(nr - i) * n1);
+        }
+        const auto inverse = fixed_kernel_spectrum(std::move(H), nr, n0, n1, m);
+        for (std::size_t k = 0; k < K.size(); ++k) K[k] *= inverse[k];
+    }
+};
+
 // ------------------------------------------------------------------ paganin
 // nabuxx paganin_filter.cpp (pag_version 2): H = 1 / (1 + (2 - cos f0 - cos f1) pfact), pfact = 2 (l/px / 2 pi)^2,
 // l = sqrt(lambda D delta/beta pi); real-space kernel truncated vertically to dy in [-m, m-1] (m = step margin)
@@ -218,6 +296,9 @@ class Paganin final : public ProjectionFilter {
     }
     // H = 1 / (1 + pfact (2 - cos f0 - cos f1)) = 1 / (1 - (pfact / 2) lap), lap: the 5-point Laplacian
     double pfact() const { return 2.0 * std::pow(static_cast<double>(l_over_px()) / (2 * M_PI), 2); }
+    static double phase_gain(double c0, double c1, double pfact) {
+        return 1.0 + (2 - c0 - c1) * pfact;
+    }
     // nabu PaganinPhaseRetrieval(shape, margin=None): padded = next_power(2n), float64 filter,
     // conv kernel = irfft2(filter); margin = first row with |k[r,0]| < k[0,0]/1000
     int margin_rows() const override {
@@ -252,7 +333,7 @@ class Paganin final : public ProjectionFilter {
             const double c0 = std::cos(2 * M_PI * signed_index(i, n0) / n0);
             for (int j = 0; j < n1; ++j) {
                 const double c1 = std::cos(2 * M_PI * signed_index(j, n1) / n1);
-                P[static_cast<std::size_t>(i) * n1 + j] = 1.0 / (1.0 + (2 - c0 - c1) * pfact);
+                P[static_cast<std::size_t>(i) * n1 + j] = 1.0 / phase_gain(c0, c1, pfact);
             }
         }
         return P;
@@ -723,6 +804,10 @@ class Median final : public ProjectionFilter {
 
 std::map<std::string, FilterFactory>& registry() {
     static std::map<std::string, FilterFactory> r = {
+        {"correct_column_phase", [](const FilterParams& p, const FilterContext&) -> std::unique_ptr<ProjectionFilter> {
+             check_keys("correct_column_phase", p, {"column_phase", "phase_cutoff"});
+             return std::make_unique<ColumnPhase>(p);
+         }},
         {"paganin", [](const FilterParams& p, const FilterContext& c) -> std::unique_ptr<ProjectionFilter> {
              check_keys("paganin", p, {"delta_beta"});
              return std::make_unique<Paganin>(p, c);
@@ -795,6 +880,56 @@ std::vector<std::string> filter_types() {
     std::vector<std::string> out;
     for (const auto& [k, v] : registry()) out.push_back(k);
     return out;
+}
+
+FourierFilterSpec detector_response_spec(const FilterContext& c, const FilterParams& p, int padding) {
+    check_keys("detector_response", p, {"delta_beta", "sigma", "mtf", "column_phase", "phase_cutoff"});
+    const double db = p.num("delta_beta"), sigma = p.num("sigma", 0);
+    if (stage_of(p) != FilterStage::Intensity || !(db >= 0 && sigma >= 0) ||
+        !(c.energy_kev > 0 && c.distance_m >= 0 && c.pixel_size_m > 0) ||
+        !std::isfinite(db + sigma + c.energy_kev + c.distance_m + c.pixel_size_m))
+        throw Error("detector_response: invalid propagation or detector parameters");
+    FourierFilterSpec s;
+    s.h = c.det_rows;
+    s.w = c.det_cols;
+    if (s.h < 1 || s.w < 1 || padding < 1 || padding > (INT_MAX - std::max(s.h, s.w)) / 2)
+        throw Error("detector_response: need positive window dimensions and padding");
+    s.ph = next_smooth_power(s.h + 2 * padding);
+    s.pw = next_smooth_power(s.w + 2 * padding);
+    if (s.ph > INT_MAX / s.pw) throw Error("detector_response: padded window too large");
+    s.pad_top = (s.ph - s.h) / 2;
+    s.pad_left = (s.pw - s.w) / 2;
+    s.mode = PadMode::Symmetric;
+    // M / P is the forward response. Use the physical gain directly,
+    // without the truncation and regularization of the inverse filter.
+    const double factor = Paganin(p, c).pfact();
+    std::unique_ptr<MtfPaganin> optics;
+    if (sigma > 0 || p.has("mtf")) optics = std::make_unique<MtfPaganin>(p, c);
+    const int cols = s.pw / 2 + 1;
+    s.filter.resize(std::size_t(s.ph) * cols);
+    std::unique_ptr<ColumnPhase> phase;
+    if (p.has("column_phase") || p.has("phase_cutoff")) {
+        phase = std::make_unique<ColumnPhase>(p);
+        s.filter_imag.resize(s.filter.size());
+    }
+    for (int i = 0; i < s.ph; ++i) {
+        const double fy = double(signed_index(i, s.ph)) / s.ph, cy = std::cos(2 * M_PI * fy);
+        for (int j = 0; j < cols; ++j) {
+            const double fx = double(j) / s.pw;
+            const double m = optics ? optics->mtf(std::hypot(fx, fy)) : 1;
+            const float gain = static_cast<float>(m * Paganin::phase_gain(cy, std::cos(2 * M_PI * fx), factor));
+            if (!std::isfinite(gain)) throw Error("detector_response: non-finite transfer function");
+            const auto k = std::size_t(i) * cols + j;
+            if (phase) {
+                const cplx z = phase->forward(fx, fy) * static_cast<double>(gain);
+                s.filter[k] = static_cast<float>(z.real());
+                s.filter_imag[k] = static_cast<float>(z.imag());
+            } else {
+                s.filter[k] = gain;
+            }
+        }
+    }
+    return s;
 }
 
 // ================================================================== pipeline
