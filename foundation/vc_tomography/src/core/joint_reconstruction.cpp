@@ -208,28 +208,8 @@ void joint_backproject_into(std::span<const JointScan> scans, std::span<float> o
 }
 
 JointResult joint_reconstruct(std::span<const JointScan> scans, const JointOptions& opt) {
-    const auto count = kernel::check_scans(scans);
-    if (opt.iterations < 1 || !(std::isfinite(opt.ridge) && opt.ridge >= 0) ||
-        !(std::isfinite(opt.ramp_limit) && opt.ramp_limit >= 1))
-        throw Error("projector: invalid joint reconstruction options");
-    const auto& grid = scans.front().plan.grid();
-    const Device device = scans.front().plan.device();
-    kernel::check_initial(opt.initial_volume, grid.voxels());
-    kernel::Reconstruction solve(device, grid, count, opt.ramp_limit);
-    const auto sums = kernel::put_scans(scans, count, [&](std::size_t i, const float* y, const float* w, std::size_t n) {
-        solve.put(i, y, w, n);
-    });
-    const double total = std::accumulate(sums.begin(), sums.end(), 0.);
-    JointResult result;
-    result.training_rms = solve.solve(kernel::Stacked(scans), opt, total, 0, 0);
-    std::size_t offset = 0;
-    for (std::size_t i = 0; i < scans.size(); ++i) {
-        const auto n = scans[i].values.size();
-        result.scan_rms.push_back(solve.rms(offset, n, sums[i]));
-        offset += n;
-    }
-    solve.get(result.volume);
-    return result;
+    const auto count = kernel::check_joint(scans, opt);
+    return kernel::solve_stack(scans, count, opt, scans.front().plan.grid(), kernel::Stacked(scans));
 }
 
 }  // namespace vc_tomography::projection

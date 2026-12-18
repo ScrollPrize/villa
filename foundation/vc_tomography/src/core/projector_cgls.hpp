@@ -107,7 +107,7 @@ class Reconstruction {
         return std::sqrt(squared(residual.data() + offset, w ? w + offset : nullptr, count) / sum_weight);
     }
     template <class Plan, class Options>
-    double solve(const Plan& plan, const Options& opt, double sum_weight, int cycle, int cycles) {
+    double solve(Plan&& plan, const Options& opt, double sum_weight, int cycle, int cycles) {
         volume.zero(nx);
         residual.copy(data.data(), ny);
         // The direction buffer is free before and after the solve. Reuse
