@@ -5,6 +5,7 @@
 #include "cpu/each.hpp"
 #include <Eigen/Core>
 #include <ceres/gradient_problem.h>
+#include <exception>
 
 namespace vc_tomography::projection {
 namespace kernel::gauss {
@@ -286,11 +287,28 @@ class Objective {
 // The initial L sets the local coordinate scale. Parameterize trial factors
 // as L0 * B with a positive diagonal of B. This removes rotation gauges
 // and keeps every line-search trial positive definite.
-class Fit final : public ceres::FirstOrderFunction {
+class Fit final : public ceres::FirstOrderFunction, public ceres::IterationCallback {
   public:
     Fit(std::span<const JointScan> scans, std::span<const Gaussian> seed, const GaussianOptions& o)
         : initial(seed), opt(o), objective(scans, o.cutoff, o.cached_float, o.sampled, o.footprint), g(seed.size()), gradient(seed.size()) {}
     int NumParameters() const override { return int(10 * initial.size()); }
+    // The last trial evaluated by a line search need not be the accepted
+    // point. Read the state that Ceres explicitly published for this step.
+    const double* accepted = nullptr;
+    std::exception_ptr callback_error;
+    ceres::CallbackReturnType operator()(const ceres::IterationSummary& step) override {
+        if (!step.iteration || !step.step_is_successful || !opt.checkpoints.requested(step.iteration))
+            return ceres::SOLVER_CONTINUE;
+        try {
+            unpack(accepted);
+            if (!opt.checkpoints.visit(step.iteration, step.cost / scale, g))
+                return ceres::SOLVER_TERMINATE_SUCCESSFULLY;
+        } catch (...) {
+            callback_error = std::current_exception();
+            return ceres::SOLVER_ABORT;
+        }
+        return ceres::SOLVER_CONTINUE;
+    }
     void unpack(const double* x) const {
         for (std::size_t i = 0; i < initial.size(); ++i, x += 10) {
             const auto* b = initial[i].v;
@@ -377,6 +395,7 @@ GaussianResult fit_gaussians(std::span<const JointScan> scans, std::span<const G
                              const GaussianOptions& opt) {
     kernel::check_scans(scans);
     gauss::check(initial, opt.cutoff);
+    opt.checkpoints.validate(opt.iterations);
     if (opt.iterations < 1 || !(opt.position_limit >= 0 && std::isfinite(opt.position_limit)) ||
         !(opt.shape_limit >= 0 && opt.shape_limit <= 10) || !(opt.peak_scale > 0 && std::isfinite(opt.peak_scale)))
         throw Error("invalid Gaussian fitting options");
@@ -390,8 +409,14 @@ GaussianResult fit_gaussians(std::span<const JointScan> scans, std::span<const G
     opts.max_num_iterations = opt.iterations;
     opts.function_tolerance = 1.e-10;
     std::vector<double> x(fit->NumParameters(), 0.);
+    if (opt.checkpoints.visit) {
+        fit->accepted = x.data();
+        opts.update_state_every_iteration = true;
+        opts.callbacks.push_back(fit);
+    }
     ceres::GradientProblemSolver::Summary status;
     ceres::Solve(opts, problem, x.data(), &status);
+    if (fit->callback_error) std::rethrow_exception(fit->callback_error);
     const auto s = calibration::fitting::summary(status);
     if (!s.usable) throw Error("Gaussian optimization failed: " + s.message);
     fit->unpack(x.data());

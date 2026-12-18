@@ -52,6 +52,9 @@ struct GaussianOptions {
     // transpose. Supports Fourier plans. Incompatible with cached_float.
     bool sampled = false;
     bool footprint = false;
+    // One-based iteration, cost in measurement units and the current
+    // components. The span is valid for the duration of the callback.
+    IterationCheckpoints<std::span<const Gaussian>> checkpoints{};
 };
 struct GaussianResult {
     std::vector<Gaussian> components;

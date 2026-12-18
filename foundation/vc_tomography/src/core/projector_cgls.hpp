@@ -112,7 +112,8 @@ class Reconstruction {
         return std::sqrt(squared(residual.data() + offset, w ? w + offset : nullptr, count) / sum_weight);
     }
     template <class Plan, class Options>
-    double solve(Plan&& plan, const Options& opt, double sum_weight, int cycle, int cycles) {
+    double solve(Plan&& plan, const Options& opt, double sum_weight, int cycle, int cycles,
+                 const IterationCheckpoints<std::vector<float>>& checkpoints = {}) {
         volume.zero(nx);
         residual.copy(data.data(), ny);
         // The direction buffer is free before and after the solve. Reuse
@@ -162,6 +163,15 @@ class Reconstruction {
             const double alpha = gamma / denominator;
             add(volume.data(), direction.data(), alpha, nx);
             add(residual.data(), work.data(), -alpha, ny);
+            if (checkpoints.requested(i + 1)) {
+                // Keep both the correction and the conjugate direction on
+                // the device untouched. The reported iterate includes x0.
+                std::vector<float> snapshot;
+                get(snapshot);
+                if (!opt.initial_volume.empty())
+                    for (std::size_t j = 0; j < nx; ++j) snapshot[j] += opt.initial_volume[j];
+                if (!checkpoints.visit(i + 1, rms(0, ny, sum_weight), std::move(snapshot))) break;
+            }
         }
         if (!opt.initial_volume.empty()) {
             direction.put(opt.initial_volume.data(), nx);

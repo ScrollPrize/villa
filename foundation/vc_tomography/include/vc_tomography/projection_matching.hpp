@@ -1,8 +1,11 @@
 #pragma once
 // Alternating 3D reconstruction and refinement in the measured detector frame.
+#include <algorithm>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
+#include "vc_tomography/common.hpp"
 #include "vc_tomography/projector.hpp"
 
 namespace vc_tomography::projection {
@@ -86,12 +89,36 @@ struct GramOptions {
     std::array<int, 2> tiles{1, 1};  // overlapping local models in Y, X order
 };
 
+// Synchronous after accepted steps, never on line-search trials. With a
+// visitor, an empty schedule selects every step. Return false to stop at
+// this iterate. No extra snapshots or reductions when disabled.
+template<class Snapshot>
+struct IterationCheckpoints {
+    std::vector<int> steps;
+    std::function<bool(int, double, Snapshot)> visit;
+
+    void validate(int limit) const {
+        if (!steps.empty() && !visit) throw Error("checkpoint steps require a callback");
+        int last = 0;
+        for (int step : steps) {
+            if (step <= last || step > limit)
+                throw Error("checkpoint steps must be strictly increasing and in [1, iterations]");
+            last = step;
+        }
+    }
+    bool requested(int step) const {
+        return visit && (steps.empty() || std::binary_search(steps.begin(), steps.end(), step));
+    }
+};
+
 struct JointOptions {
     int iterations = 12;
     double ridge = 0, ramp_limit = 1;
     std::span<const float> initial_volume{};
     calibration::geometry_calibration::Log log;
     GramOptions gram{};
+    // One-based step, training RMS and owned density on the output grid.
+    IterationCheckpoints<std::vector<float>> checkpoints{};
 };
 
 struct JointResult {

@@ -21,7 +21,7 @@ std::vector<Gaussian> components(Table table) {
     for (std::size_t i = 0; i < out.size(); ++i) std::copy_n(table.data() + 10*i, 10, out[i].v);
     return out;
 }
-auto component_table(const std::vector<Gaussian>& g) {
+auto component_table(std::span<const Gaussian> g) {
     auto out = py::new_array_t<double>({g.size(), 10});
     for (std::size_t i = 0; i < g.size(); ++i) std::copy_n(g[i].v, 10, out.data() + 10*i);
     return out;
@@ -58,6 +58,22 @@ nb::object array(std::vector<float>&& values, const std::vector<std::size_t>& di
     auto* data = new std::vector<float>(std::move(values));
     nb::capsule owner(data, [](void* p) noexcept { delete static_cast<std::vector<float>*>(p); });
     return nb::cast(py::HostOut(data->data(), dims.size(), dims.data(), owner), nb::rv_policy::move);
+}
+
+template<class Snapshot, class Pack>
+IterationCheckpoints<Snapshot> checkpoints(const std::vector<int>& steps, const nb::object& callback, Pack pack) {
+    IterationCheckpoints<Snapshot> result{steps, {}};
+    if (callback.is_none()) return result;
+    py::require(nb::isinstance<nb::callable>(callback), "checkpoint must be a callable");
+    // The binding owns the callable for the full synchronous solve. Keep
+    // a borrowed handle so native option copies never touch Python refcounts.
+    result.visit = [fn = nb::handle(callback), pack](int step, double score, Snapshot snapshot) {
+        nb::gil_scoped_acquire acquire;
+        nb::object action = fn(step, score, pack(std::move(snapshot)));
+        if (action.is_none()) return true;
+        return nb::cast<bool>(action);
+    };
+    return result;
 }
 
 struct Operator {
@@ -187,13 +203,15 @@ void bind_projector(nb::module_& m) {
         return nb::make_tuple(result.cost, component_table(result.gradient));
     });
     m.def("projection_fit_gaussians", [blocks](const std::vector<Scan>& inputs, Table table, int iterations,
-        double cutoff, double position, double shape, double peak, bool positive, bool cached_float, bool sampled, bool footprint) {
+        double cutoff, double position, double shape, double peak, bool positive, bool cached_float, bool sampled, bool footprint,
+        const std::vector<int>& steps, const nb::object& callback) {
         const auto scans = blocks(inputs);
+        GaussianOptions options{iterations, cutoff, position, shape, peak, positive, cached_float, sampled, footprint};
+        options.checkpoints = checkpoints<std::span<const Gaussian>>(steps, callback, component_table);
         GaussianResult result;
         {
             nb::gil_scoped_release release;
-            result = fit_gaussians(scans, components(table),
-                                   {iterations, cutoff, position, shape, peak, positive, cached_float, sampled, footprint});
+            result = fit_gaussians(scans, components(table), options);
         }
         nb::dict out;
         out["components"] = component_table(result.components);
@@ -203,7 +221,9 @@ void bind_projector(nb::module_& m) {
         out["evaluations"] = result.evaluations;
         out["termination"] = result.termination;
         return out;
-    });
+    }, "scans"_a, "initial"_a, "iterations"_a, "cutoff"_a, "position_limit"_a, "shape_limit"_a,
+       "peak_scale"_a, "positive"_a, "cached_float"_a, "sampled"_a, "footprint"_a,
+       "checkpoint_steps"_a = std::vector<int>{}, "checkpoint"_a = nb::none());
     using Tables = std::vector<std::vector<float>>;
     using Output = nb::ndarray<nb::numpy, float, nb::c_contig, nb::device::cpu>;
     using Background = std::tuple<std::optional<std::size_t>, Grid, py::HostIn, double, std::array<int, 2>, bool, int>;
@@ -275,11 +295,14 @@ void bind_projector(nb::module_& m) {
     m.def("projection_joint_reconstruct", [blocks](const std::vector<Scan>& inputs, int iterations, double ridge, double limit,
             const std::optional<py::HostIn>& initial, const std::optional<py::LogFn>& log,
             const std::optional<int>& pitch, double width, const Grid* output_grid, int gram_steps, int gram_rank,
-            const std::array<int, 2>& gram_tiles) {
+            const std::array<int, 2>& gram_tiles, const std::vector<int>& steps, const nb::object& callback) {
         const auto scans = blocks(inputs);
         py::require(!output_grid || pitch, "output_grid requires a Gaussian lattice");
         const auto dims = shape(output_grid ? *output_grid : scans.front().plan.grid());
         JointOptions options{iterations, ridge, limit, {}, py::python_log(log), {gram_steps, gram_rank, gram_tiles}};
+        options.checkpoints = checkpoints<std::vector<float>>(steps, callback, [dims](std::vector<float>&& v) {
+            return array(std::move(v), dims);
+        });
         if (initial) {
             py::require(py::shape_of(*initial) == dims, "projector: wrong initial volume shape");
             options.initial_volume = {initial->data(), initial->size()};
@@ -297,7 +320,8 @@ void bind_projector(nb::module_& m) {
         return out;
     }, "scans"_a, "iterations"_a, "ridge"_a, "ramp_limit"_a, "initial_volume"_a, "log"_a,
        "pitch"_a = nb::none(), "width"_a = .6, "output_grid"_a = nb::none(),
-       "gram_steps"_a = 0, "gram_rank"_a = 3, "gram_tiles"_a = std::array<int, 2>{1, 1});
+       "gram_steps"_a = 0, "gram_rank"_a = 3, "gram_tiles"_a = std::array<int, 2>{1, 1},
+       "checkpoint_steps"_a = std::vector<int>{}, "checkpoint"_a = nb::none());
 
     m.def("projection_rays", [](const Acquisition& a, const std::string& text, Table table) {
         const auto v = views(table);

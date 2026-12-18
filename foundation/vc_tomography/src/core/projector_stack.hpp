@@ -75,6 +75,7 @@ inline std::size_t check_joint(std::span<const JointScan> scans, const JointOpti
         throw Error("projector: invalid joint reconstruction options");
     if (opt.gram.steps < 0 || opt.gram.rank < 1 || opt.gram.tiles[0] < 1 || opt.gram.tiles[1] < 1)
         throw Error("Gram filtering requires nonnegative steps, positive rank and positive tile counts");
+    opt.checkpoints.validate(opt.iterations);
     const auto& grid = output_grid ? *output_grid : scans.front().plan.grid();
     check_initial(opt.initial_volume, grid.voxels());
     return count;
@@ -90,7 +91,7 @@ JointResult solve_stack(std::span<const JointScan> scans, std::size_t count, con
     });
     const double total = std::accumulate(sums.begin(), sums.end(), 0.);
     JointResult result;
-    result.training_rms = solve.solve(plan, opt, total, 0, 0);
+    result.training_rms = solve.solve(plan, opt, total, 0, 0, opt.checkpoints);
     std::size_t offset = 0;
     for (std::size_t i = 0; i < scans.size(); ++i) {
         const auto n = scans[i].values.size();

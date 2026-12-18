@@ -220,11 +220,21 @@ JointResult gaussian_lattice_reconstruct(std::span<const JointScan> scans, int p
         coefficients.reset();
         opt.initial_volume = initial;
     }
+    auto expand = [&](std::vector<float>& values) {
+        coefficients.put(values.data(), size);
+        values.resize(full.voxels());
+        plan.expand(coefficients.data());
+        plan.field.get(values.data(), values.size());
+    };
+    if (options.checkpoints.visit) {
+        opt.checkpoints.visit = [&](int step, double rms, std::vector<float> values) {
+            expand(values);
+            coefficients.reset();
+            return options.checkpoints.visit(step, rms, std::move(values));
+        };
+    }
     auto result = kernel::solve_stack(scans, count, opt, grid, plan, filter.get());
-    coefficients.put(result.volume.data(), size);
-    result.volume.resize(full.voxels());
-    plan.expand(coefficients.data());
-    plan.field.get(result.volume.data(), result.volume.size());
+    expand(result.volume);
     return result;
 }
 }  // namespace vc_tomography::projection

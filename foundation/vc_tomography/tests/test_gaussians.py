@@ -220,6 +220,90 @@ def test_reconstruct_gaussians_from_helical_lines(device):
     assert signed["cost"] < signed["initial_cost"]
 
 
+@pytest.mark.parametrize("device", tomo.devices())
+@pytest.mark.parametrize("mode", ["voxel", "lattice", "continuous", "sampled", "analytic"])
+def test_checkpoints_match_uninterrupted_fit(mode, device):
+    ac, geom = complex_geometry()
+    v = grid()
+    d = P.Detector(views([1, 6, 18, 30, 41, 45]), (16, 44))
+    coeff = mode == "continuous"
+    plan = P.Projector(ac, geom, P.gaussian_lattice_grid(v, 2) if coeff else v, d,
+                       device=device, **(dict(fourier_groups=list(range(len(d.views))),
+                                              fourier_gaussian=(.6, 0, .6, 0, 0, .6)) if coeff else {}))
+    rng = np.random.default_rng(991)
+    y = rng.normal(0., .025, d.shape).astype("f")
+    scans = [P.JointScan(plan, y, rng.uniform(.1, 1., d.shape).astype("f"))]
+    nonlinear = mode in ("sampled", "analytic")
+    start = rng.normal(0., .02, v.shape).astype("f")
+    field, metric = ("components", "cost") if nonlinear else ("volume", "training_rms")
+
+    def solve(steps, **kwargs):
+        if nonlinear:
+            return P.fit_gaussians(scans, mixture(), sampled=mode == "sampled", iterations=steps, **kwargs)
+        options = dict(initial_volume=start, ridge=.003, ramp_limit=4, iterations=steps, **kwargs)
+        if mode == "voxel":
+            return P.joint_reconstruct(scans, **options)
+        return P.gaussian_lattice_reconstruct(scans, 2, output_grid=v if coeff else None, **options)
+
+    visits = {}
+
+    def keep(step, score, value):
+        assert step not in visits
+        visits[step] = score, value
+
+    observed = solve(5, checkpoint=keep, checkpoint_steps=[1, 3, 5])
+    assert list(visits) == [1, 3, 5]
+    for i, (metric_value, x) in visits.items():
+        control = solve(i)
+        assert metric_value == control[metric]
+        np.testing.assert_array_equal(x, control[field])
+        if nonlinear:
+            cost, _ = P.gaussian_loss(scans, x, sampled=mode == "sampled")
+            assert cost == pytest.approx(metric_value, rel=2.e-13)
+    np.testing.assert_array_equal(observed[field], control[field])
+    assert observed[metric] == control[metric]
+
+    steps = []
+
+    def stop(i, _, snapshot):
+        steps.append(i)
+        snapshot.fill(0)  # Clients can keep or change their copy.
+        return i < 3
+
+    ended = solve(5, checkpoint=stop)
+    assert steps == [1, 2, 3]
+    np.testing.assert_array_equal(ended[field], visits[3][1])
+    assert ended[metric] == visits[3][0]
+    if nonlinear:
+        assert ended["termination"] == "USER_SUCCESS"
+
+
+@pytest.mark.parametrize("nonlinear", [False, True])
+def test_checkpoint_validation_and_exceptions(nonlinear):
+    ac, geom = complex_geometry()
+    d = P.Detector(views([3, 18]), (16, 44))
+    op = P.Projector(ac, geom, grid(), d)
+    scans = [P.JointScan(op, np.ones(d.shape, "f"))]
+
+    def solve(**options):
+        if nonlinear:
+            return P.fit_gaussians(scans, mixture(), iterations=3, **options)
+        return P.joint_reconstruct(scans, iterations=3, **options)
+
+    def failure(*args):
+        raise LookupError("checkpoint failure")
+
+    with pytest.raises(LookupError, match="checkpoint failure"):
+        solve(checkpoint=failure)
+    with pytest.raises(ValueError, match="callback"):
+        solve(checkpoint_steps=[1])
+    with pytest.raises(ValueError, match="callable"):
+        solve(checkpoint=42)
+    for bad in ([0], [3, 1], [2, 2], [4]):
+        with pytest.raises(ValueError, match="checkpoint steps"):
+            solve(checkpoint=failure, checkpoint_steps=bad)
+
+
 def test_gaussian_validation():
     ac, geom = complex_geometry()
     d = P.Detector(views([11]), (8, 22))

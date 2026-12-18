@@ -325,7 +325,8 @@ def gaussian_loss(scans, components, *, cutoff=6., cached_float=False, sampled=F
 
 
 def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2., shape_limit=1.,
-                  peak_scale=1., positive=False, cached_float=False, sampled=False, footprint=False):
+                  peak_scale=1., positive=False, cached_float=False, sampled=False, footprint=False,
+                  checkpoint=None, checkpoint_steps=()):
     """Fit an anisotropic Gaussian mixture directly to one or more JointScan inputs.
 
     Use the component layout in gaussian_volume and registered plans.
@@ -342,12 +343,16 @@ def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2.
     footprint=True caches 12 bytes per subray and evaluates float32
     offsets from each projected centre. It requires a positive cutoff
     and cannot be combined with sampled or cached_float.
+    checkpoint(step, cost, components) receives an independent component
+    array after selected accepted iterations. Return False to stop or
+    None to continue. checkpoint_steps is an increasing sequence of
+    one-based steps, empty for every accepted step.
     Returns components, initial_cost, cost, iterations,
     evaluations and termination from a limited-memory BFGS solve.
     """
     return _core.projection_fit_gaussians(list(scans), np.ascontiguousarray(initial, dtype=np.float64),
                                           iterations, cutoff, position_limit, shape_limit, peak_scale, positive,
-                                          cached_float, sampled, footprint)
+                                          cached_float, sampled, footprint, checkpoint_steps, checkpoint)
 
 
 def gaussian_lattice_grid(grid, pitch):
@@ -357,7 +362,7 @@ def gaussian_lattice_grid(grid, pitch):
 
 def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge=0., ramp_limit=1.,
                                  initial_volume=None, log=None, output_grid=None, gram_steps=0, gram_rank=3,
-                                 gram_tiles=(1, 1)):
+                                 gram_tiles=(1, 1), checkpoint=None, checkpoint_steps=()):
     """Fit signed strengths on a fixed, overlapping 3D Gaussian lattice.
 
     Pitch is a positive integer in grid voxels. The Gaussian standard
@@ -373,17 +378,18 @@ def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge
     the number of shared spatial filters. gram_tiles=(ny, nx) selects
     overlapping local models. iterations still counts full
     projection/backprojection pairs with the supplied plans.
-    Scans, weights and returned fields follow joint_reconstruct.
+    Scans, weights, checkpoints and returned fields follow joint_reconstruct.
+    Checkpoints contain the expanded density on the output grid.
     """
     if pitch is None:
         raise ValueError("pitch must be a positive integer")
     return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit,
                                               initial_volume, log, pitch, width, output_grid, gram_steps, gram_rank,
-                                              gram_tiles)
+                                              gram_tiles, checkpoint_steps, checkpoint)
 
 
 def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None,
-                      gram_steps=0, gram_rank=3, gram_tiles=(1, 1)):
+                      gram_steps=0, gram_rank=3, gram_tiles=(1, 1), checkpoint=None, checkpoint_steps=()):
     """Estimate one volume from JointScan inputs using weighted CGLS.
 
     Each plan maps the same voxel indices into its own acquisition coordinates.
@@ -400,10 +406,15 @@ def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_
     gram_rank limits its number of shared XY filters. gram_tiles=(ny, nx)
     uses overlapping local models across the field. Each outer step still
     uses the specified plans to update the measured residual.
+    checkpoint(step, training_rms, volume) receives an independent density
+    array including the initial volume. Return False to stop or None to
+    continue. checkpoint_steps selects strictly increasing one-based steps.
+    An empty sequence with a callback selects every completed step.
     Returns volume, weighted training_rms and one scan_rms per input.
     """
     return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit, initial_volume, log,
-                                              gram_steps=gram_steps, gram_rank=gram_rank, gram_tiles=gram_tiles)
+                                              gram_steps=gram_steps, gram_rank=gram_rank, gram_tiles=gram_tiles,
+                                              checkpoint_steps=checkpoint_steps, checkpoint=checkpoint)
 
 
 def refine(acq, geometry, grid, train, measurements, *, bounds, held_out=None, weights=None,

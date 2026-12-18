@@ -494,6 +494,50 @@ exposures. `held_ray_plan.forward_gaussians` gives a separate check of the
 continuous model. The sampled path does not use the subray cache, so
 combining it with `cached_float=True` raises an error.
 
+#### Choose a stopping point on validation exposures
+
+`fit_gaussians`, `joint_reconstruct` and `gaussian_lattice_reconstruct`
+can expose intermediate solutions from an uninterrupted solve. This
+preserves the L-BFGS history or the CGLS direction across checkpoints.
+Use a separate validation plan to select an iteration. Keep the final
+test exposures out of the initialization, geometry fit, solver and
+stopping decision.
+
+```python
+history = []
+
+def measure(step, training_rms, volume):
+    residual = validation_plan.forward(volume) - validation_values
+    validation_rms = np.sqrt(np.mean(np.square(residual, dtype=np.float64)))
+    history.append((step, training_rms, validation_rms))
+
+result = P.joint_reconstruct(train_scans, initial_volume=start, iterations=64,
+                             checkpoint_steps=[4, 8, 16, 32, 64], checkpoint=measure)
+```
+
+Supply strictly increasing one-based steps within the iteration limit.
+With a callback and an empty schedule, every completed step is reported.
+Convergence can end the solve before a requested step. Returning `False`
+stops at the current solution. Returning `True` or `None` continues.
+Without a callback the solver skips checkpoint work.
+
+Both CGLS paths report the weighted training RMS and the complete
+float32 density on the output grid, including any starting density in
+the chosen basis. The nonlinear Gaussian callback receives the original
+half weighted sum of squared residuals and an `(n, 10)` component table
+after an accepted step. It skips the initial state and line search trials.
+For a sampled fit, render this table with the original grid and cutoff.
+Add any fixed background before checking the full measurements.
+Python snapshots own their data and can be retained. Reporting a volume
+requires a full device-to-host copy on CUDA, so choose the schedule to
+fit the available time and memory.
+
+In C++, set `options.checkpoints.steps` and `options.checkpoints.visit`
+on `JointOptions` or `GaussianOptions`. Return a boolean to continue.
+The CGLS visitor receives an owned vector. The Gaussian visitor receives
+a read-only span valid during the call. Both run synchronously on the
+calling thread.
+
 #### Linear reconstruction on a fixed 3D Gaussian lattice
 
 Use `projection::gaussian_lattice_reconstruct(scans, pitch, width, options)`
