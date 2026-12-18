@@ -328,3 +328,21 @@ def check_batched_splice_matches_one_pass(tmp_path):
     differs = [name for name in one_pass if name.endswith("_spliced")
                and not np.array_equal(one_pass[name][0], one_pass[name[:-len("_spliced")]][0])]
     assert differs == ["w007_spliced", "w011_spliced"]
+
+
+def test_a_cell_hit_more_than_once_takes_the_last_hit():
+    """Overlapping triangles write a shared cell in triangle order: the last
+    one wins, however many threads scatter them."""
+    corners = torch.tensor([[0.0, 0.0], [0.0, 6.0], [6.0, 0.0]])
+    count = 50
+    tri_uvs = corners[None].expand(count, -1, -1).contiguous()
+    tri_scrolls = torch.arange(count, dtype=torch.float32)[:, None, None].expand(-1, 3, 3).contiguous()
+    grid = torch.full((8, 8, 3), -1.0)
+    written = torch.zeros(64, dtype=torch.bool)
+    spiral_helpers._rasterize_triangles_into_mesh(
+        tri_uvs, tri_scrolls, torch.zeros(count, dtype=torch.long), grid,
+        torch.tensor([0, 8]), torch.tensor([8]), written)
+    hit = written.view(8, 8)
+    assert hit.sum() > 10
+    assert torch.allclose(grid[hit], torch.tensor(count - 1.0))
+    assert (grid[~hit] == -1).all()

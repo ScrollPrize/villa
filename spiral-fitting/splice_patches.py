@@ -21,8 +21,8 @@ read, evaluated and spliced --batch-size patches at a time (object_store_inputs.
 satisfaction_metrics.splice_patch_batches), with --workers processes
 materializing batches ahead of the evaluation, so the number of patches is
 not bounded by memory. The outputs are those of one pass over all of them (a
-grid cell several patches cover keeps the last write either way), except the
-PNG overlay, which is not written. ``splice_inputs.json`` in the run directory
+grid cell several patches cover takes the last in UUID order either way),
+except the PNG overlay, which is not written. ``splice_inputs.json`` in the run directory
 records the patch store, its pinned position and the selection.
 """
 import argparse

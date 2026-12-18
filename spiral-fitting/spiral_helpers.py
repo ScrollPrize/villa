@@ -648,12 +648,16 @@ def _rasterize_triangles_into_mesh(
         target_v_local = vs.reshape(-1)[sel]
         target_w_flat = tri_target_w[s:e][:, None, None].expand(-1, max_h, max_w).reshape(-1)[sel]
         target_v_global = winding_offsets_t[target_w_flat] + target_v_local
-        # Cells hit more than once resolve on the triangles' device as a
-        # direct write would; each written cell then goes to the grid once.
+        # A cell hit more than once takes its last hit in triangle order, as
+        # sequential writes would leave it (a parallel scatter of duplicate
+        # indices leaves an arbitrary one); each written cell then goes to
+        # the grid once.
         target_cells, cell_slots = torch.unique(
             target_u * scroll_zyxs.shape[1] + target_v_global, return_inverse=True)
-        cell_zyxs = interp.new_empty((target_cells.shape[0], 3))
-        cell_zyxs[cell_slots] = interp.reshape(-1, 3)[sel]
+        last_hit = torch.full((target_cells.shape[0],), -1, dtype=torch.long, device=device)
+        last_hit.scatter_reduce_(0, cell_slots, torch.arange(cell_slots.shape[0], device=device),
+                                 reduce='amax')
+        cell_zyxs = interp.reshape(-1, 3)[sel][last_hit]
         scroll_zyxs.view(-1, 3)[target_cells.to(scroll_zyxs.device)] = \
             cell_zyxs.to(scroll_zyxs.device)
         if written is not None:

@@ -742,8 +742,8 @@ def splice_patch_batches(patch_batches, slice_to_spiral_transform, dr_per_windin
     iterable of ``(patches, counts)``) one batch at a time into the export
     grid of windings 0 .. ``num_windings`` - 1, built first. Only one batch
     is resident at a time. Every patch's results are those of a single
-    pass; a cell several batches write keeps the last write, as a cell
-    several quad batches of one pass write does. Returns a StreamedSplice."""
+    pass, and so is the grid: in both, a cell several patches cover takes
+    the last in patch order. Returns a StreamedSplice."""
     started = time.perf_counter()
     device = dr_per_winding.device
     grid = build_mesh_grid(slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_end,

@@ -805,8 +805,8 @@ batches ahead of the evaluation, so a store of millions of patches never has
 to be resident at once. The export grid is built first, up to the winding cap
 `save_mesh` applies (`shell_outer_winding_idx`), and the winding range written
 is the one a single pass would write. The outputs equal a single pass's (a
-grid cell several patches cover keeps the last write either way), except that
-the PNG satisfaction overlay is not drawn. `satisfaction_metrics_fitted.json`
+grid cell several patches cover takes the last in UUID order either way),
+except that the PNG satisfaction overlay is not drawn. `satisfaction_metrics_fitted.json`
 also counts `splice_eligible_patches`, the patches the splice used (those
 passing the splicing profile, whole or along their boundary).
 
