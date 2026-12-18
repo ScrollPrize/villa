@@ -58,12 +58,14 @@ void solveSheetPairing(std::int64_t rows, std::int64_t cols, const std::vector<f
 // Measuring solved pairs (CUDA). Per side s and vertex: h = n_P . (Q - P) / 2 with Q the surface at u + d_s(u), and
 // why bits: NoPartner (Q's cell not valid, or Q not on side s), else unreliable for Gap (2h below minGap voxels),
 // Turn (column offset not of turn[s]'s sign or off it by more than turnShare of it), Inverse
-// (|d_s(u) + d_-s(u + d_s(u))| above inverseTol cells), Fold (det(I + grad d_s) below foldFloor). dilated: any
-// unreliable bit within `dilate` cells (square window).
-enum SheetPairFlags : std::uint8_t { NoPartner = 1, Gap = 2, Turn = 4, Inverse = 8, Fold = 16 };
+// (|d_s(u) + d_-s(u + d_s(u))| above inverseTol cells), Fold (det(I + grad d_s) below foldFloor), Crossing (the
+// sheets cross: P not on side -s of Q along Q's own normal, or `crossed` set at the vertex, both sides; `crossed` empty
+// or one byte per vertex), Sideways (Q off P's normal line by more than sidewaysMax times 2h). dilated: any unreliable
+// bit within `dilate` cells (square window).
+enum SheetPairFlags : std::uint8_t { NoPartner = 1, Gap = 2, Turn = 4, Inverse = 8, Fold = 16, Crossing = 32, Sideways = 64 };
 struct SheetMeasureOptions {
     int device = -1;
-    double minGap = 4, inverseTol = 8, foldFloor = 0.2, turnShare = 0.25;
+    double minGap = 4, inverseTol = 8, foldFloor = 0.2, turnShare = 0.25, sidewaysMax = 0.5;
     std::array<double, 2> turn{};  // per side: its overall column offset (one turn length, signed)
     int dilate = 4;
 };
@@ -74,7 +76,8 @@ struct SheetMeasure {
 // valid: vertices measured (position and normal); surfaceValid: vertices with a position (partner cells, normals).
 SheetMeasure measureSheetPairs(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz,
                                const std::vector<std::uint8_t>& valid, const std::vector<std::uint8_t>& surfaceValid,
-                               const std::array<std::vector<float>, 2>& offsets, const SheetMeasureOptions& options);
+                               const std::array<std::vector<float>, 2>& offsets, const std::vector<std::uint8_t>& crossed,
+                               const SheetMeasureOptions& options);
 
 // Total gap T and split rho from the used half thicknesses, blurred (CUDA). Data: T where a side is used (both:
 // their sum, one: twice its h), rho = h_in / T where both are. Each blurred (normalised Gaussian, sigma cells); where

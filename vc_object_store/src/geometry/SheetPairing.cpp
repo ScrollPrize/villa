@@ -29,16 +29,19 @@ void solveSheetPairing(std::int64_t rows, std::int64_t cols, const std::vector<f
 
 SheetMeasure measureSheetPairs(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz,
                                const std::vector<std::uint8_t>& valid, const std::vector<std::uint8_t>& surfaceValid,
-                               const std::array<std::vector<float>, 2>& offsets, const SheetMeasureOptions& options)
+                               const std::array<std::vector<float>, 2>& offsets, const std::vector<std::uint8_t>& crossed,
+                               const SheetMeasureOptions& options)
 {
     const auto n = std::size_t(rows * cols);
     if (rows < 2 || cols < 2) throw std::invalid_argument("sheet measure: the grid needs at least 2 x 2 vertices");
     if (xyz.size() != 3 * n || valid.size() != n || surfaceValid.size() != n || offsets[0].size() != 2 * n || offsets[1].size() != 2 * n)
         throw std::invalid_argument("sheet measure: arrays are not of the grid's size");
+    if (!crossed.empty() && crossed.size() != n) throw std::invalid_argument("sheet measure: crossed is not of the grid's size");
     if (options.dilate < 0) throw std::invalid_argument("sheet measure: dilate must not be negative");
+    if (!(options.sidewaysMax > 0)) throw std::invalid_argument("sheet measure: sidewaysMax must be positive");
     if (options.device < 0) throw std::invalid_argument("sheet measure runs on a CUDA device: set its device");
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-    return sheet_pairing::measureCuda(rows, cols, xyz, valid, surfaceValid, offsets, options);
+    return sheet_pairing::measureCuda(rows, cols, xyz, valid, surfaceValid, offsets, crossed, options);
 #else
     throw std::runtime_error("this build has no CUDA sheet pairing (VC_OBJECT_STORE_WITH_CUDA)");
 #endif

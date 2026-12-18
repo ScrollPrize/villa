@@ -300,8 +300,9 @@ struct MeasureGrid {
     const float* d[2];
     float* h[2];
     uint8_t* why[2];
+    const uint8_t* crossed;  // null: none
 };
-struct MeasureParams { float minGap, inverseTol, foldFloor, share; float turn[2]; };
+struct MeasureParams { float minGap, inverseTol, foldFloor, share; float turn[2]; float sidewaysMax; };
 
 __global__ void measure(MeasureGrid g, MeasureParams p)
 {
@@ -318,11 +319,22 @@ __global__ void measure(MeasureGrid g, MeasureParams p)
         const float x = float(c) + dc, y = float(r) + dr;
         int64_t i[4];
         float w[4];
-        const float along = cellAt(g.rows, g.cols, g.surfaceValid, x, y, i, w) ? dot3(blend(g.xyz, i, w) - P, N) * sign : 0.f;
-        if (!(along > 0)) { g.why[k][n] = NoPartner; continue; }
+        const uint8_t crossed = g.crossed && g.crossed[n] ? Crossing : 0;
+        const bool inCell = cellAt(g.rows, g.cols, g.surfaceValid, x, y, i, w);
+        const float3 Q = inCell ? blend(g.xyz, i, w) : P;
+        const float along = inCell ? dot3(Q - P, N) * sign : 0.f;
+        if (!(along > 0)) { g.why[k][n] = NoPartner | crossed; continue; }
         g.h[k][n] = along / 2;
-        uint8_t bad = 0;
+        uint8_t bad = crossed;
+        // Mutual side: the partner sees P on its own -s side; otherwise the sheets cross between them.
+        if (!(dot3(Q - P, blend(g.nrm, i, w)) * sign > 0)) bad |= Crossing;
         if (along < p.minGap) bad |= Gap;
+        {
+            const float3 off = Q - P;
+            const float a = dot3(off, N);
+            const float s2 = dot3(off, off) - a * a;
+            if (s2 > p.sidewaysMax * p.sidewaysMax * along * along) bad |= Sideways;
+        }
         if (!(dc * p.turn[k] > 0) || fabsf(dc - p.turn[k]) > p.share * fabsf(p.turn[k])) bad |= Turn;
         // The other side's offset at the partner, bilinear (cell clamped into the grid).
         const int64_t x0 = min(max(int64_t(floorf(x)), int64_t(0)), g.cols - 2), y0 = min(max(int64_t(floorf(y)), int64_t(0)), g.rows - 2);
@@ -411,12 +423,14 @@ __global__ void blurCols(const float* num, const float* den, const float* kern, 
 
 SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz,
                          const std::vector<std::uint8_t>& valid, const std::vector<std::uint8_t>& surfaceValid,
-                         const std::array<std::vector<float>, 2>& offsets, const SheetMeasureOptions& o)
+                         const std::array<std::vector<float>, 2>& offsets, const std::vector<std::uint8_t>& crossed, const SheetMeasureOptions& o)
 {
     check(cudaSetDevice(o.device), "cudaSetDevice");
     const int64_t n = rows * cols;
     winding_field::CudaBackend backend;
     auto dXyz = backend.upload(xyz);
+    Buffer<uint8_t> dCrossed;
+    if (!crossed.empty()) dCrossed = backend.upload(crossed);
     auto dNrm = normalsOn(dXyz, surfaceValid, rows, cols);
     auto dValid = backend.upload(valid);
     auto dSurface = backend.upload(surfaceValid);
@@ -424,8 +438,8 @@ SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector
     auto d1 = backend.upload(offsets[1]);
     Buffer<float> h0{static_cast<size_t>(n)}, h1{static_cast<size_t>(n)};
     Buffer<uint8_t> why0{static_cast<size_t>(n)}, why1{static_cast<size_t>(n)}, rowsDilated{static_cast<size_t>(n)}, dilated{static_cast<size_t>(n)};
-    const MeasureGrid g{rows, cols, dXyz.data(), dNrm.data(), dValid.data(), dSurface.data(), {d0.data(), d1.data()}, {h0.data(), h1.data()}, {why0.data(), why1.data()}};
-    const MeasureParams p{float(o.minGap), float(o.inverseTol), float(o.foldFloor), float(o.turnShare), {float(o.turn[0]), float(o.turn[1])}};
+    const MeasureGrid g{rows, cols, dXyz.data(), dNrm.data(), dValid.data(), dSurface.data(), {d0.data(), d1.data()}, {h0.data(), h1.data()}, {why0.data(), why1.data()}, crossed.empty() ? nullptr : dCrossed.data()};
+    const MeasureParams p{float(o.minGap), float(o.inverseTol), float(o.foldFloor), float(o.turnShare), {float(o.turn[0]), float(o.turn[1])}, float(o.sidewaysMax)};
     measure<<<blocksFor(n), threads, 0, winding_field::stream>>>(g, p);
     SheetMeasure m;
     for (int k = 0; k < 2; ++k) {

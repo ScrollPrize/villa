@@ -24,6 +24,7 @@
 //   min_gap        full gaps below this many voxels are unreliable (touching / crossing sheets) (4)
 //   inverse_tol    pairs whose inverse misses by more than this many cells are unreliable (8)
 //   unreliable_dilate  unreliable areas grow by this many cells (4)
+//   sideways_max   pairs whose partner lies off the normal line by more than this times the full gap are unreliable (0.5)
 //   smooth_cells   sigma of the blur of the total gap and the split, cells (2)
 //   ratio_decay    distance from two-sided data over which the split returns to 1:1, cells (64)
 //   workers        threads (32)
@@ -360,6 +361,21 @@ int run(const Json& cfg)
         if (std::abs(s.qc - s.c - m[0]) <= tol && std::abs(s.qr - s.r - m[1]) <= tol) s.flags = float(int(s.flags) | Offset);
     }
 
+    // Crossing seeds: a ray whose first hit lies on the other neighbouring turn (column offset of the other side's turn,
+    // within band_share of it): that turn crosses this sheet there. The seed's stride x stride block is crossed (both sides).
+    std::vector<uint8_t> crossed(std::size_t(rows * cols), 0);
+    int64_t crossingSeeds = 0, hitSeeds = 0;
+    for (const auto& sd : seeds) {
+        if (!(int(sd.flags) & Hit)) continue;
+        ++hitSeeds;
+        const double other = overall[-int(sd.side)], off = sd.qc - sd.c;
+        if (!(off * other > 0) || std::abs(off - other) > share * std::abs(other)) continue;
+        ++crossingSeeds;
+        const int64_t r = int64_t(sd.r), c = int64_t(sd.c);
+        for (int64_t rr = std::max<int64_t>(0, r - stride / 2); rr < std::min(rows, r + (stride + 1) / 2); ++rr)
+            for (int64_t cc = std::max<int64_t>(0, c - stride / 2); cc < std::min(cols, c + (stride + 1) / 2); ++cc) crossed[std::size_t(rr * cols + cc)] = 1;
+    }
+
     // In/out cue of the kept pairs: the centre of the vertex's turn, as the centroid of the valid vertices of its row
     // within half a turn length to either side (turn length: the tile's median column offset, both sides averaged);
     // +1 when it lies along +n. Left 0 when the turn does not fit into the grid or fewer than half its vertices are valid.
@@ -398,7 +414,8 @@ int run(const Json& cfg)
 
     // Report: per side, the share of rays passing each gate in turn, and of the kept pairs the distance, angle and offsets.
     Json report{{"rows", rows}, {"columns", cols}, {"window", window}, {"spacing_voxels", spacing}, {"seed_vertices", at.size()},
-                {"overall_median_column_offset_plus_minus", {overall[1], overall[-1]}}, {"bands_dropped", bandsDropped}, {"bands_kept", median.size()}};
+                {"overall_median_column_offset_plus_minus", {overall[1], overall[-1]}}, {"bands_dropped", bandsDropped}, {"bands_kept", median.size()},
+                {"crossing_rays_of_hits_percent", hitSeeds > 0 ? 100. * double(crossingSeeds) / double(hitSeeds) : 0.}};
     std::array<int64_t, 2> towards{}, cued{};  // per side (+n, -n): kept pairs with a turn-centre cue, of them towards the centre
     for (int sideIndex = 0; sideIndex < 2; ++sideIndex) {
         const float side = sideIndex ? -1.f : 1.f;
@@ -497,20 +514,23 @@ int run(const Json& cfg)
     // Measuring the solved pairs on the device (vc::geometry::measureSheetPairs): per side and vertex the half
     // thickness and why it is not used: NoPartner, or unreliable (sheets touching or crossing) for Gap (full gap
     // below min_gap voxels), Turn (column offset off the side's overall turn length by more than band_share of it),
-    // Inverse (inverse_tol cells), Fold (fold_floor); unreliable dilated by unreliable_dilate cells.
+    // Inverse (inverse_tol cells), Fold (fold_floor), Crossing (the partner sees the vertex on the wrong side of its own
+    // normal, or a crossing seed ray's block), Sideways (partner off the normal line by more than sideways_max times
+    // the full gap); unreliable dilated by unreliable_dilate cells.
     using vc::geometry::NoPartner;
     vc::geometry::SheetMeasureOptions mo;
     mo.device = po.device;
     mo.minGap = cfg.value("min_gap", mo.minGap); mo.inverseTol = cfg.value("inverse_tol", mo.inverseTol);
     mo.foldFloor = po.foldFloor; mo.turnShare = share; mo.turn = {overall[1], overall[-1]};
     mo.dilate = cfg.value("unreliable_dilate", mo.dilate);
+    mo.sidewaysMax = cfg.value("sideways_max", mo.sidewaysMax);
     // Per side: the share of the solvable vertices per reason, in parallel over rows.
     const auto measureReport = [&](const vc::geometry::SheetMeasure& m) {
         Json j;
         for (int side = 0; side < 2; ++side) {
             const auto& why = m.why[std::size_t(side)];
             const auto& dil = m.dilated[std::size_t(side)];
-            std::vector<std::array<double, 8>> perRow(static_cast<std::size_t>(rows));
+            std::vector<std::array<double, 10>> perRow(static_cast<std::size_t>(rows));
             vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
                 auto& t = perRow[r];
                 t.fill(0);
@@ -518,13 +538,13 @@ int run(const Json& cfg)
                     if (!solvable[i]) continue;
                     const uint8_t w = why[i];
                     t[0] += (w & NoPartner) != 0; t[1] += (w & vc::geometry::Gap) != 0; t[2] += (w & vc::geometry::Turn) != 0; t[3] += (w & vc::geometry::Inverse) != 0;
-                    t[4] += (w & vc::geometry::Fold) != 0; t[5] += (w & ~NoPartner) != 0; t[6] += dil[i]; t[7] += !(w & NoPartner) && !dil[i];
+                    t[4] += (w & vc::geometry::Fold) != 0; t[8] += (w & vc::geometry::Crossing) != 0; t[9] += (w & vc::geometry::Sideways) != 0; t[5] += (w & ~NoPartner) != 0; t[6] += dil[i]; t[7] += !(w & NoPartner) && !dil[i];
                 }
             });
-            std::array<double, 8> t{};
-            for (const auto& row : perRow) for (int k = 0; k < 8; ++k) t[std::size_t(k)] += row[std::size_t(k)];
+            std::array<double, 10> t{};
+            for (const auto& row : perRow) for (int k = 0; k < 10; ++k) t[std::size_t(k)] += row[std::size_t(k)];
             j[side ? "minus_normal" : "plus_normal"] = {{"no_partner_percent", pctOf(t[0])}, {"gap_below_min_percent", pctOf(t[1])}, {"off_turn_percent", pctOf(t[2])},
-                {"inverse_off_percent", pctOf(t[3])}, {"fold_percent", pctOf(t[4])}, {"unreliable_percent", pctOf(t[5])}, {"unreliable_dilated_percent", pctOf(t[6])},
+                {"inverse_off_percent", pctOf(t[3])}, {"fold_percent", pctOf(t[4])}, {"crossing_percent", pctOf(t[8])}, {"sideways_percent", pctOf(t[9])}, {"unreliable_percent", pctOf(t[5])}, {"unreliable_dilated_percent", pctOf(t[6])},
                 {"measured_used_percent", pctOf(t[7])}};
         }
         return j;
@@ -604,7 +624,7 @@ int run(const Json& cfg)
             TileArrays at{rows, cols, t.a, t.b, workers, {}, {}};
             std::array<std::vector<float>, 2> copied;
             if (!at.whole()) copied = {columnsOf(offsets[0], rows, cols, 2, t.a, t.b, workers), columnsOf(offsets[1], rows, cols, 2, t.a, t.b, workers)};
-            auto part = vc::geometry::measureSheetPairs(rows, w, at.of(surface.xyz(), 3), at.of(solvable, 1), at.of(valid, 1), at.whole() ? offsets : copied, mo);
+            auto part = vc::geometry::measureSheetPairs(rows, w, at.of(surface.xyz(), 3), at.of(solvable, 1), at.of(valid, 1), at.whole() ? offsets : copied, at.of(crossed, 1), mo);
             if (at.whole()) return part;
             for (std::size_t s = 0; s < 2; ++s) {
                 m.h[s].resize(nv); m.why[s].resize(nv); m.dilated[s].resize(nv);
@@ -682,7 +702,9 @@ int run(const Json& cfg)
             if (!solvable[i]) { halfIn[i] = halfOut[i] = -1; continue; }
             halfIn[i] = rho[i] * T[i]; halfOut[i] = (1 - rho[i]) * T[i];
             const auto whyIn = measured.why[inSide][i], whyOut = measured.why[outSide][i];
-            mask[i] = uint8_t(((whyIn & ~NoPartner) ? 1 : 0) | ((whyOut & ~NoPartner) ? 2 : 0) | ((whyIn & NoPartner) ? 4 : 0) | ((whyOut & NoPartner) ? 8 : 0));
+            mask[i] = uint8_t(((whyIn & ~NoPartner) ? 1 : 0) | ((whyOut & ~NoPartner) ? 2 : 0) | ((whyIn & NoPartner) ? 4 : 0) | ((whyOut & NoPartner) ? 8 : 0) |
+                             (((whyIn | whyOut) & vc::geometry::Crossing) ? 16 : 0) |
+                             (((whyIn | whyOut) & vc::geometry::Sideways) ? 32 : 0));
             const bool a = used[inSide][i], b = used[outSide][i];
             usedRows[r][0] += a && b; usedRows[r][1] += a != b;
         }
@@ -721,10 +743,12 @@ int run(const Json& cfg)
         std::ofstream(out / ("offsets_" + std::to_string(rows) + "x" + std::to_string(cols) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size() * sizeof(float)));
     }
     // unreliable.tif: bit 1 in side unreliable (touching / crossing / off turn / fold, before dilation), bit 2 out side
-    // unreliable, bit 4 in side without partner, bit 8 out side without partner.
+    // unreliable, bit 4 in side without partner, bit 8 out side without partner, bit 16 sheets crossing (either side),
+    // bit 32 partner off the normal (either side).
     vcr::tifxyz::WriteOptions wo;
     wo.channels = {{"half_in", halfIn.data(), "<f4", rows, cols, 1}, {"half_out", halfOut.data(), "<f4", rows, cols, 1}, {"unreliable", mask.data(), "|u1", rows, cols, 1}};
     wo.overwrite = true;
+    wo.compression = "none";  // as the spiral fit writes its channels; faster to write and read
     vcr::tifxyz::write(out / "surface", surface, wo);
     tell("written " + (out / "surface").string());
     std::ofstream(out / "report.json") << report.dump(1) << "\n";
