@@ -26,11 +26,13 @@ import torch
 import torch.nn.functional as F
 from vc_reader import images
 from vc_reader.reader import create_group, open_group
+from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 
 from train_unet_3d import (
     FittedZarrDataset,
     build_model,
     compute_targets_3d,
+    default_device,
     _encode_dir,
     MaskedMSE,
     _CHANNEL_NAMES,
@@ -405,7 +407,7 @@ def main() -> None:
     parser.add_argument("--w-dir", type=float, default=1.0)
     args = parser.parse_args()
 
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = args.device or default_device()
     tile_size = args.tile_size or args.patch_size
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -426,6 +428,9 @@ def main() -> None:
         args.patch_size, device, weights=args.checkpoint,
     )
     model.eval()
+    # On Apple GPUs, run the 3D convolutions through MPS's faster 2D kernels
+    # (no-op elsewhere, or with VESUVIUS_MPS_NATIVE_CONV3D=1).
+    speed_up_3d_convs_on_mps(model, device)
     print(f"[eval] output_sigmoid={output_sigmoid}, norm={norm_type}, "
           f"upsample={upsample_mode}, precision={args.precision}")
 
