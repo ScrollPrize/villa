@@ -24,6 +24,7 @@
 //   min_gap        full gaps below this many voxels are unreliable (touching / crossing sheets) (4)
 //   inverse_tol    pairs whose inverse misses by more than this many cells are unreliable (8)
 //   unreliable_dilate  unreliable areas grow by this many cells (4)
+//   outlier_factor h more than this factor above or below its local (16 x 16 cell) median is not used (3)
 //   sideways_max   pairs whose partner lies off the normal line by more than this times the full gap are unreliable (0.5)
 //   smooth_cells   sigma of the blur of the total gap and the split, cells (2)
 //   ratio_decay    distance from two-sided data over which the split returns to 1:1, cells (64)
@@ -49,6 +50,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <tuple>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -661,30 +663,80 @@ int run(const Json& cfg)
     std::array<std::vector<uint8_t>, 2> used{std::vector<uint8_t>(nv), std::vector<uint8_t>(nv)};
     std::vector<uint8_t> noRatio(nv);  // 0 where both sides are used (rho data), for its distance
     vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
-        for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) {
+        for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
             for (std::size_t side = 0; side < 2; ++side) used[side][i] = solvable[i] && !(measured.why[side][i] & NoPartner) && !measured.dilated[side][i];
-            noRatio[i] = used[0][i] && used[1][i] ? 0 : 1;
-        }
     });
+    // Outliers: a side's h more than outlier_factor above or below its local median (medians of 16 x 16 cell blocks
+    // with at least 16 used values, bilinear between block centres) is not used.
+    const double outlierFactor = cfg.value("outlier_factor", 3.);
+    if (!(outlierFactor > 1)) throw std::runtime_error("outlier_factor must be above 1");
+    std::array<std::vector<uint8_t>, 2> outlier{std::vector<uint8_t>(nv, 0), std::vector<uint8_t>(nv, 0)}, bend{std::vector<uint8_t>(nv, 0), std::vector<uint8_t>(nv, 0)};
+    {
+        constexpr int64_t B = 16;
+        const int64_t br = (rows + B - 1) / B, bc = (cols + B - 1) / B;
+        for (std::size_t side = 0; side < 2; ++side) {
+            std::vector<float> med(std::size_t(br * bc), NAN);
+            vc::objects::parallelFor(std::size_t(br), workers, [&](std::size_t y) {
+                std::vector<float> v;
+                for (int64_t x = 0; x < bc; ++x) {
+                    v.clear();
+                    for (int64_t r = int64_t(y) * B; r < std::min(rows, int64_t(y + 1) * B); ++r)
+                        for (int64_t c = x * B; c < std::min(cols, (x + 1) * B); ++c) {
+                            const auto i = std::size_t(r * cols + c);
+                            if (used[side][i]) v.push_back(measured.h[side][i]);
+                        }
+                    if (int64_t(v.size()) < B) continue;
+                    std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(v.size() / 2), v.end());
+                    med[y * std::size_t(bc) + std::size_t(x)] = v[v.size() / 2];
+                }
+            });
+            vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+                const float fy = (float(r) + .5f) / float(B) - .5f;
+                const int64_t y0 = std::clamp<int64_t>(int64_t(std::floor(fy)), 0, std::max<int64_t>(0, br - 2)), y1 = std::min(br - 1, y0 + 1);
+                const float wy = std::clamp(fy - float(y0), 0.f, 1.f);
+                for (int64_t c = 0; c < cols; ++c) {
+                    const auto i = r * std::size_t(cols) + std::size_t(c);
+                    if (!used[side][i]) continue;
+                    const float fx = (float(c) + .5f) / float(B) - .5f;
+                    const int64_t x0 = std::clamp<int64_t>(int64_t(std::floor(fx)), 0, std::max<int64_t>(0, bc - 2)), x1 = std::min(bc - 1, x0 + 1);
+                    const float wx = std::clamp(fx - float(x0), 0.f, 1.f);
+                    float sum = 0, weight = 0;
+                    for (const auto& [yy, xx, ww] : {std::tuple{y0, x0, (1 - wy) * (1 - wx)}, std::tuple{y0, x1, (1 - wy) * wx}, std::tuple{y1, x0, wy * (1 - wx)}, std::tuple{y1, x1, wy * wx}}) {
+                        const float m = med[std::size_t(yy * bc + xx)];
+                        if (std::isfinite(m) && ww > 0) { sum += ww * m; weight += ww; }
+                    }
+                    if (!(weight > 0)) continue;
+                    const double ref = sum / weight, h = measured.h[side][i];
+                    if (h > outlierFactor * ref || h * outlierFactor < ref) { outlier[side][i] = 1; used[side][i] = 0; }
+                }
+            });
+        }
+    }
     vc::geometry::HalfThicknessBlurOptions ho;
     ho.device = po.device; ho.inSide = int(inSide);
     ho.sigma = cfg.value("smooth_cells", ho.sigma);
     const double decay = cfg.value("ratio_decay", 64.);
     if (!(decay > 0)) throw std::runtime_error("ratio_decay must be positive");
-    std::vector<float> T, Tfilled, rho, rhoFilled;
-    for (const auto& t : tilesFor(int64_t(std::ceil(3 * ho.sigma)))) {
-        const int64_t w = t.b - t.a;
-        TileArrays at{rows, cols, t.a, t.b, workers, {}, {}};
-        if (at.whole()) { vc::geometry::blurHalfThickness(rows, cols, measured.h, used, ho, T, Tfilled, rho, rhoFilled); break; }
-        if (T.empty()) { T.resize(nv); Tfilled.resize(nv); rho.resize(nv); rhoFilled.resize(nv); }
-        std::vector<float> pT, pTf, pR, pRf;
-        vc::geometry::blurHalfThickness(rows, w, {at.of(measured.h[0], 1), at.of(measured.h[1], 1)}, {at.of(used[0], 1), at.of(used[1], 1)}, ho, pT, pTf, pR, pRf);
-        putColumns(T, pT, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(Tfilled, pTf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
-        putColumns(rho, pR, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(rhoFilled, pRf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
-    }
-    pushPull(T, std::move(Tfilled), rows, cols, 1, workers);
-    pushPull(rho, std::move(rhoFilled), rows, cols, 1, workers);
-    {
+    std::vector<float> T, rho;
+    // T and rho from the used half thicknesses.
+    const auto thicknessFields = [&]() {
+        std::vector<float> Tfilled, rhoFilled;
+        T.clear(); rho.clear();
+        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+            for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) noRatio[i] = used[0][i] && used[1][i] ? 0 : 1;
+        });
+        for (const auto& t : tilesFor(int64_t(std::ceil(3 * ho.sigma)))) {
+            const int64_t w = t.b - t.a;
+            TileArrays at{rows, cols, t.a, t.b, workers, {}, {}};
+            if (at.whole()) { vc::geometry::blurHalfThickness(rows, cols, measured.h, used, ho, T, Tfilled, rho, rhoFilled); break; }
+            if (T.empty()) { T.resize(nv); Tfilled.resize(nv); rho.resize(nv); rhoFilled.resize(nv); }
+            std::vector<float> pT, pTf, pR, pRf;
+            vc::geometry::blurHalfThickness(rows, w, {at.of(measured.h[0], 1), at.of(measured.h[1], 1)}, {at.of(used[0], 1), at.of(used[1], 1)}, ho, pT, pTf, pR, pRf);
+            putColumns(T, pT, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(Tfilled, pTf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
+            putColumns(rho, pR, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(rhoFilled, pRf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
+        }
+        pushPull(T, std::move(Tfilled), rows, cols, 1, workers);
+        pushPull(rho, std::move(rhoFilled), rows, cols, 1, workers);
         // Manhattan distance (cells, vc_reader; saturates at 255) to the nearest rho datum.
         std::vector<uint8_t> ratioDistance(nv);
         vcr::distance::manhattan(noRatio.data(), ratioDistance.data(), {std::size_t(rows), std::size_t(cols)});
@@ -692,6 +744,56 @@ int run(const Json& cfg)
             for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
                 rho[i] = 0.5f + (rho[i] - 0.5f) * float(std::exp(-double(ratioDistance[i]) / decay));
         });
+    };
+    thicknessFields();
+    // Bends: where a mid-surface M = P + h n_side (h = rho T or (1 - rho) T) folds, its cell area against the sheet's
+    // below fold_floor (forward differences), the side's pairs within unreliable_dilate cells are not used; T and rho
+    // once more without them.
+    {
+        const auto inN = [&](int64_t r, int64_t c) { const V3 n = N(r, c); return plusIsIn ? n : mul(n, -1); };
+        const auto mid = [&](std::size_t k, int64_t r, int64_t c) {
+            const auto i = std::size_t(r * cols + c);
+            const float h = k == inSide ? rho[i] * T[i] : -(1 - rho[i]) * T[i];
+            return add(P(r, c), mul(inN(r, c), h));
+        };
+        std::array<std::vector<uint8_t>, 2> folded{std::vector<uint8_t>(nv, 0), std::vector<uint8_t>(nv, 0)};
+        vc::objects::parallelFor(std::size_t(std::max<int64_t>(0, rows - 1)), workers, [&](std::size_t rr) {
+            const auto r = int64_t(rr);
+            for (int64_t c = 0; c + 1 < cols; ++c) {
+                const auto i = std::size_t(r * cols + c);
+                if (!solvable[i] || !solvable[i + 1] || !solvable[i + std::size_t(cols)]) continue;
+                const V3 n = N(r, c);
+                if (!finite(n)) continue;
+                const float area = dot(cross(sub(P(r, c + 1), P(r, c)), sub(P(r + 1, c), P(r, c))), n);
+                if (!(std::abs(area) > 0)) continue;
+                for (std::size_t k = 0; k < 2; ++k) {
+                    const V3 m = mid(k, r, c);
+                    const float ratio = dot(cross(sub(mid(k, r, c + 1), m), sub(mid(k, r + 1, c), m)), n) / area;
+                    if (ratio < float(po.foldFloor)) folded[k][i] = 1;
+                }
+            }
+        });
+        // Square dilation by unreliable_dilate cells (rows, then columns).
+        const int64_t rad = mo.dilate;
+        bool any = false;
+        for (std::size_t k = 0; k < 2; ++k) {
+            std::vector<uint8_t> tmp(nv, 0);
+            vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+                for (int64_t c = 0; c < cols; ++c)
+                    for (int64_t q = std::max<int64_t>(0, c - rad); q <= std::min(cols - 1, c + rad); ++q)
+                        if (folded[k][r * std::size_t(cols) + std::size_t(q)]) { tmp[r * std::size_t(cols) + std::size_t(c)] = 1; break; }
+            });
+            vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+                for (int64_t c = 0; c < cols; ++c) {
+                    const auto i = r * std::size_t(cols) + std::size_t(c);
+                    for (int64_t q = std::max<int64_t>(0, int64_t(r) - rad); q <= std::min(rows - 1, int64_t(r) + rad); ++q)
+                        if (tmp[std::size_t(q) * std::size_t(cols) + std::size_t(c)]) { bend[k][i] = folded[k][i] ? 1 : 2; break; }
+                }
+            });
+            // The mid-surface on side k: in side (k == inSide) is the pairs of side inSide.
+            for (std::size_t i = 0; i < nv; ++i) if (bend[k][i] && used[k][i]) { used[k][i] = 0; any = true; }
+        }
+        if (any) thicknessFields();
     }
     std::vector<float> halfIn(nv), halfOut(nv);
     std::vector<uint8_t> mask(nv, 0);
@@ -704,7 +806,8 @@ int run(const Json& cfg)
             const auto whyIn = measured.why[inSide][i], whyOut = measured.why[outSide][i];
             mask[i] = uint8_t(((whyIn & ~NoPartner) ? 1 : 0) | ((whyOut & ~NoPartner) ? 2 : 0) | ((whyIn & NoPartner) ? 4 : 0) | ((whyOut & NoPartner) ? 8 : 0) |
                              (((whyIn | whyOut) & vc::geometry::Crossing) ? 16 : 0) |
-                             (((whyIn | whyOut) & vc::geometry::Sideways) ? 32 : 0));
+                             (((whyIn | whyOut) & vc::geometry::Sideways) ? 32 : 0) | ((outlier[0][i] | outlier[1][i]) ? 64 : 0) |
+                             ((bend[0][i] == 1 || bend[1][i] == 1) ? 128 : 0));
             const bool a = used[inSide][i], b = used[outSide][i];
             usedRows[r][0] += a && b; usedRows[r][1] += a != b;
         }
@@ -728,7 +831,10 @@ int run(const Json& cfg)
         });
         double both = 0, one = 0;
         for (const auto& u : usedRows) { both += u[0]; one += u[1]; }
-        report["half_thickness"] = {{"inward_normal_side", plusIsIn ? "+n" : "-n"}, {"both_sides_used_percent", pctOf(both)}, {"one_side_used_percent", pctOf(one)},
+        double outliers[2] = {0, 0}, bends[2] = {0, 0};
+        for (std::size_t k = 0; k < 2; ++k) for (std::size_t i = 0; i < nv; ++i) { outliers[k] += outlier[k][i]; bends[k] += bend[k][i] == 1; }
+        report["half_thickness"] = {{"inward_normal_side", plusIsIn ? "+n" : "-n"}, {"outlier_percent_plus_minus", {pctOf(outliers[0]), pctOf(outliers[1])}},
+                                    {"mid_surface_fold_percent_plus_minus", {pctOf(bends[0]), pctOf(bends[1])}}, {"both_sides_used_percent", pctOf(both)}, {"one_side_used_percent", pctOf(one)},
                                     {"total_gap_voxels_p1_median_p99", q3[0]}, {"split_in_share_p1_median_p99", q3[1]},
                                     {"half_in_voxels_p1_median_p99", q3[2]}, {"half_out_voxels_p1_median_p99", q3[3]}};
         tell("half thicknesses: " + report["half_thickness"].dump());
@@ -744,7 +850,8 @@ int run(const Json& cfg)
     }
     // unreliable.tif: bit 1 in side unreliable (touching / crossing / off turn / fold, before dilation), bit 2 out side
     // unreliable, bit 4 in side without partner, bit 8 out side without partner, bit 16 sheets crossing (either side),
-    // bit 32 partner off the normal (either side).
+    // bit 32 partner off the normal (either side), bit 64 h outlier against its local median (either side), bit 128 a
+    // mid-surface folds there (either side, before dilation).
     vcr::tifxyz::WriteOptions wo;
     wo.channels = {{"half_in", halfIn.data(), "<f4", rows, cols, 1}, {"half_out", halfOut.data(), "<f4", rows, cols, 1}, {"unreliable", mask.data(), "|u1", rows, cols, 1}};
     wo.overwrite = true;
