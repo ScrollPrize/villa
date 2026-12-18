@@ -730,6 +730,29 @@ def _invalidate_stale_mmap_sidecar(cache_path: Path) -> None:
         shutil.rmtree(sidecar, ignore_errors=True)
 
 
+def _resolve_metadata_path(
+    metadata_path: str | Path | None,
+    cache_dir: str | Path | None,
+) -> str | Path | None:
+    if metadata_path is None:
+        candidates = []
+        if cache_dir is not None:
+            candidates.append(Path(cache_dir) / "metadata.json")
+        candidates.extend([
+            Path("/ephemeral/sean/dinovol_perf/mesh_cache_8_9um/metadata.json"),
+            Path("/ephemeral/sean/dinovol_perf/tmp/vesuvius_metadata.json"),
+            Path("/tmp/vesuvius_metadata.json"),
+        ])
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+    path_str = str(metadata_path)
+    if not path_str.startswith(("http://", "https://", "s3://")) and not Path(path_str).is_file():
+        return None
+    return metadata_path
+
+
 def load_or_build_volume_meshes(
     volume_path: str,
     volume_scale: int,
@@ -743,9 +766,11 @@ def load_or_build_volume_meshes(
     s3_storage_options: dict[str, Any] | None = None,
 ) -> list[MeshSegment]:
     """Load pre-cached MeshSegments for a volume, or build & cache them from metadata.json."""
+    resolved_metadata = _resolve_metadata_path(metadata_path, cache_dir)
+
     if mesh_cache_path is not None and Path(mesh_cache_path).is_file():
         explicit_cache = Path(mesh_cache_path)
-        if _is_current_mesh_cache(explicit_cache) or (metadata_path is None and cache_dir is None):
+        if _is_current_mesh_cache(explicit_cache) or resolved_metadata is None:
             return mmap_mesh_segments(explicit_cache)
         _invalidate_stale_mmap_sidecar(explicit_cache)
 
@@ -763,31 +788,14 @@ def load_or_build_volume_meshes(
         cache_file = Path(cache_dir) / f"{prefix}_scale{int(volume_scale)}.npz"
 
     if cache_file is not None and cache_file.is_file():
-        if _is_current_mesh_cache(cache_file):
+        if _is_current_mesh_cache(cache_file) or resolved_metadata is None:
             return mmap_mesh_segments(cache_file)
         _invalidate_stale_mmap_sidecar(cache_file)
 
-    if metadata_path is None:
-        candidates = []
-        if cache_dir is not None:
-            candidates.append(Path(cache_dir) / "metadata.json")
-        candidates.extend([
-            Path("/ephemeral/sean/dinovol_perf/mesh_cache_8_9um/metadata.json"),
-            Path("/ephemeral/sean/dinovol_perf/tmp/vesuvius_metadata.json"),
-            Path("/tmp/vesuvius_metadata.json"),
-        ])
-        for cand in candidates:
-            if cand.is_file():
-                metadata_path = cand
-                break
-        if metadata_path is None:
-            return []
-
-    path_str = str(metadata_path)
-    if not path_str.startswith(("http://", "https://", "s3://")) and not Path(path_str).is_file():
+    if resolved_metadata is None:
         return []
 
-    metadata = _load_metadata_json(metadata_path)
+    metadata = _load_metadata_json(resolved_metadata)
     raw_samples = metadata.get("samples", {})
     samples_iter = raw_samples.values() if isinstance(raw_samples, Mapping) else raw_samples
 

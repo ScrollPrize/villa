@@ -170,6 +170,47 @@ class TifxyzNormalizedDownscaleTests(unittest.TestCase):
             del rebuilt
             gc.collect()
 
+    def test_unversioned_cache_is_preserved_when_metadata_unavailable(self):
+        selected_shape = (18946, 8174, 8174)
+        zyx = np.array([[[4005.0, 1191.0, 1288.0], [9200.0, 3800.0, 4400.0]]], dtype=np.float32)
+        valid = np.ones((1, 2), dtype=bool)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache_file = cache_dir / "PHerc0841_20250929022814_scale0.npz"
+            np.savez_compressed(
+                cache_file,
+                n_segments=np.asarray(1, dtype=np.int32),
+                seg_0_id=np.asarray("seg0"),
+                seg_0_zyx=zyx,
+                seg_0_valid=np.packbits(valid, axis=-1),
+                seg_0_shape=np.asarray([1, 2], dtype=np.int32),
+                seg_0_ink=np.zeros((1, 2), dtype=np.int8),
+                seg_0_bbox_lo=zyx.min(axis=(0, 1)),
+                seg_0_bbox_hi=zyx.max(axis=(0, 1)),
+            )
+            pre_mapped = object_labels.mmap_mesh_segments(cache_file)
+            sidecar = cache_dir / "PHerc0841_20250929022814_scale0.npz.mmap"
+            self.assertTrue(sidecar.is_dir())
+            del pre_mapped
+            import gc
+            gc.collect()
+
+            with mock.patch.object(object_labels, "_resolve_metadata_path", return_value=None):
+                kept = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHerc0841/volumes/20250929022814.zarr",
+                    volume_scale=0,
+                    selected_shape=selected_shape,
+                    sample_id="PHerc0841",
+                    volume_id="20250929022814",
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(kept), 1)
+            self.assertTrue(sidecar.is_dir())
+            np.testing.assert_allclose(kept[0].zyx, zyx, atol=1e-4)
+            del kept
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
