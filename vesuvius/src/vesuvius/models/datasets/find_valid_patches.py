@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
 import logging
+import os
 import time
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -267,6 +270,217 @@ def check_patch_chunk(
     return valid_positions
 
 
+def _is_zero_fill_value(fill_value) -> bool:
+    if fill_value is None or fill_value is False:
+        return True
+    if isinstance(fill_value, np.ndarray):
+        if fill_value.size != 1 or fill_value.dtype.kind not in ("b", "i", "u", "f"):
+            return False
+        scalar = fill_value.reshape(-1)[0]
+        if fill_value.dtype.kind == "f" and bool(np.isnan(scalar)):
+            return False
+        return float(scalar) == 0.0
+    if isinstance(fill_value, (int, float, np.number)):
+        if isinstance(fill_value, (float, np.floating)) and np.isnan(fill_value):
+            return False
+        return float(fill_value) == 0.0
+    return False
+
+
+def _build_zero_fill_chunk_occupancy(
+    array_obj,
+    spatial_ndim: int,
+) -> Optional[Tuple[np.ndarray, Tuple[int, ...]]]:
+    """Build a spatial chunk-occupancy bitmap for sparse zero-fill Zarr arrays.
+
+    Returns ``(bitmap, spatial_chunks)`` when the array uses zero fill and its
+    allocated chunks can be enumerated without reading voxel payloads, else ``None``.
+    Supports ``vc_reader.reader.ZarrReader`` (``.location``), ``ZarrWriter``
+    (``.stored_chunks()``), and ``zarr`` v2 / v3 local directory stores (including
+    sharded Zarr v3 arrays via ``chunk_grid.configuration.chunk_shape``).
+    """
+    if array_obj is None or not _is_zero_fill_value(getattr(array_obj, "fill_value", 0)):
+        return None
+    chunks = getattr(array_obj, "chunks", None)
+    shape = getattr(array_obj, "shape", None)
+    if not chunks or not shape or len(chunks) < spatial_ndim or len(shape) < spatial_ndim:
+        return None
+    spatial_chunks = tuple(int(c) for c in chunks[:spatial_ndim])
+    spatial_shape = tuple(int(s) for s in shape[:spatial_ndim])
+    if any(c <= 0 for c in spatial_chunks) or any(s <= 0 for s in spatial_shape):
+        return None
+    grid_shape = tuple((s + c - 1) // c for s, c in zip(spatial_shape, spatial_chunks))
+    ndim = len(shape)
+
+    stored_fn = getattr(array_obj, "stored_chunks", None)
+    if callable(stored_fn):
+        bitmap = np.zeros(grid_shape, dtype=bool)
+        for ck in stored_fn():
+            if len(ck) < spatial_ndim:
+                return None
+            coords = tuple(int(ck[i]) for i in range(spatial_ndim))
+            if all(0 <= coords[i] < grid_shape[i] for i in range(spatial_ndim)):
+                bitmap[coords] = True
+        return bitmap, spatial_chunks
+
+    array_dir: Optional[str] = None
+    loc = getattr(array_obj, "location", None)
+    if isinstance(loc, (str, os.PathLike)):
+        loc_str = os.fspath(loc)
+        if os.path.isdir(loc_str):
+            array_dir = loc_str
+    if array_dir is None:
+        store = getattr(array_obj, "store", None)
+        store_root = getattr(store, "path", None)
+        if store_root is None:
+            store_root = getattr(store, "root", None)
+        if store_root is not None and isinstance(store_root, (str, os.PathLike)):
+            arr_rel = str(getattr(array_obj, "path", "") or "").strip("/\\")
+            rel_parts = [p for p in arr_rel.replace("\\", "/").split("/") if p]
+            cand = (
+                os.path.join(os.fspath(store_root), *rel_parts)
+                if rel_parts
+                else os.fspath(store_root)
+            )
+            if os.path.isdir(cand):
+                array_dir = cand
+    if array_dir is None:
+        return None
+
+    zarray_path = os.path.join(array_dir, ".zarray")
+    has_zarray = os.path.isfile(zarray_path)
+    zarr_json_path = os.path.join(array_dir, "zarr.json")
+    has_zarr_json = os.path.isfile(zarr_json_path)
+    if not (has_zarray or has_zarr_json):
+        return None
+
+    if has_zarray:
+        with open(zarray_path, "rb") as zf:
+            z2_meta = json.loads(zf.read().decode("utf-8"))
+        if not isinstance(z2_meta, dict) or not _is_zero_fill_value(z2_meta.get("fill_value", 0)):
+            return None
+
+    if has_zarr_json and not has_zarray:
+        with open(zarr_json_path, "rb") as zf:
+            z3_meta = json.loads(zf.read().decode("utf-8"))
+        if (
+            not isinstance(z3_meta, dict)
+            or z3_meta.get("node_type") != "array"
+            or not _is_zero_fill_value(z3_meta.get("fill_value", 0))
+        ):
+            return None
+        cg_cfg = (z3_meta.get("chunk_grid") or {}).get("configuration") or {}
+        disk_chunks = cg_cfg.get("chunk_shape")
+        if not isinstance(disk_chunks, list) or len(disk_chunks) < spatial_ndim:
+            return None
+        spatial_chunks = tuple(int(c) for c in disk_chunks[:spatial_ndim])
+        if any(c <= 0 for c in spatial_chunks):
+            return None
+        grid_shape = tuple((s + c - 1) // c for s, c in zip(spatial_shape, spatial_chunks))
+
+    bitmap = np.zeros(grid_shape, dtype=bool)
+    prefix_len = len(array_dir.rstrip("/\\")) + 1
+
+    def _raise(err):
+        raise err
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(array_dir, onerror=_raise, followlinks=True):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            rel_dir = dirpath[prefix_len:] if len(dirpath) >= prefix_len else ""
+            dir_parts = [p for p in rel_dir.replace("\\", "/").split("/") if p]
+            if dirnames and len(dir_parts) >= ndim:
+                return None
+            for fn in filenames:
+                if fn.startswith(".") or fn == "zarr.json":
+                    continue
+                parts = dir_parts + [fn]
+                if len(parts) == 1 and "." in parts[0]:
+                    parts = parts[0].split(".")
+                if has_zarr_json and parts and parts[0] == "c":
+                    parts = parts[1:]
+                if len(parts) != ndim or not all(p.isdigit() for p in parts):
+                    return None
+                coords = tuple(int(parts[i]) for i in range(spatial_ndim))
+                if all(0 <= coords[i] < grid_shape[i] for i in range(spatial_ndim)):
+                    bitmap[coords] = True
+    except OSError:
+        return None
+    return bitmap, spatial_chunks
+
+
+def _region_has_stored_chunk(
+    occ_info: Optional[Tuple[np.ndarray, Tuple[int, ...]]],
+    starts: Tuple[int, ...],
+    stops: Tuple[int, ...],
+) -> bool:
+    if occ_info is None:
+        return True
+    bitmap, spatial_chunks = occ_info
+    slices = []
+    for ax, (s0, s1, c) in enumerate(zip(starts, stops, spatial_chunks)):
+        if s1 <= 0 or s1 <= s0:
+            return False
+        c0 = max(0, s0 // c)
+        c1 = max(c0, (s1 - 1) // c + 1)
+        if c0 >= bitmap.shape[ax]:
+            return False
+        slices.append(slice(c0, min(bitmap.shape[ax], c1)))
+    return bool(np.any(bitmap[tuple(slices)]))
+
+
+def _value_matches_label(arr: np.ndarray, target_val: Union[int, float]) -> np.ndarray:
+    if isinstance(target_val, (float, np.floating)) and np.isnan(target_val):
+        return np.isnan(arr)
+    return np.asarray(arr == target_val)
+
+
+def _find_bg_patch_indices(
+    block_scalar: np.ndarray,
+    *,
+    grid_lens: Tuple[int, ...],
+    patch_dims: Tuple[int, ...],
+    ignore_label: Union[int, float],
+    fg_mask: np.ndarray,
+    precomputed_ignore_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Identify per-patch BG-only indices inside a spatial block.
+
+    A patch qualifies as BG-only when it contains background (0) and ignore_label
+    voxels, and no voxel of ``fg_mask``, the foreground scan's mask for the block.
+    """
+    is_bg = np.asarray(block_scalar == 0)
+    if not np.any(is_bg):
+        return np.empty((0, len(grid_lens)), dtype=np.int64)
+    is_ignore = (
+        precomputed_ignore_mask
+        if precomputed_ignore_mask is not None
+        else _value_matches_label(block_scalar, ignore_label)
+    )
+    if not np.any(is_ignore):
+        return np.empty((0, len(grid_lens)), dtype=np.int64)
+
+    ndim = len(grid_lens)
+    view_shape = grid_lens + patch_dims
+    patch_axes = tuple(range(ndim, 2 * ndim))
+    full_shape = tuple(g * p for g, p in zip(grid_lens, patch_dims))
+
+    def _patch_any(mask: np.ndarray) -> np.ndarray:
+        # Zarr clips reads at the array edge when a scan bound lies beyond it.
+        if mask.shape != full_shape:
+            mask = np.pad(mask, [(0, f - s) for f, s in zip(full_shape, mask.shape)])
+        mask_c = np.ascontiguousarray(mask)
+        st = mask_c.strides
+        outer_st = tuple(st[i] * patch_dims[i] for i in range(ndim))
+        view = as_strided(mask_c, shape=view_shape, strides=outer_st + st, writeable=False)
+        return view.any(axis=patch_axes)
+
+    bg_mask = _patch_any(is_bg) & _patch_any(is_ignore) & (~_patch_any(fg_mask))
+    if not np.any(bg_mask):
+        return np.empty((0, ndim), dtype=np.int64)
+    return np.argwhere(bg_mask)
+
+
 def _resolve_resolution(array_obj, level_key):
     """Return the array for ``level_key`` of a multiscale group, or ``None``.
 
@@ -305,6 +519,7 @@ def _collect_unlabeled_fg_from_image_only(
     max_x: Optional[int],
     unlabeled_fg_threshold: float,
     unlabeled_fg_bbox_threshold: float,
+    num_workers: int = 1,
 ) -> List[Dict[str, object]]:
     """
     Collect unlabeled foreground patches from a volume with no labels.
@@ -408,6 +623,8 @@ def _collect_unlabeled_fg_from_image_only(
         chunk_shape = actual_downsampled_patch_size + (0,) * (max(0, 3 - spatial_ndim))
 
     block_start = time.perf_counter()
+    image_occ = _build_zero_fill_chunk_occupancy(downsampled_image, spatial_ndim)
+    effective_workers = max(1, int(num_workers)) if num_workers is not None else 1
 
     if is_2d:
         chunk_y_patches = max(1, chunk_shape[0] // dpY)
@@ -416,15 +633,25 @@ def _collect_unlabeled_fg_from_image_only(
         chunk_x_patches = min(chunk_x_patches, len(x_starts))
 
         y_blocks = list(range(0, len(y_starts), chunk_y_patches))
-        for yi in tqdm(y_blocks, desc=f"  {label_name} (unlabeled)", position=1, leave=False):
+
+        def _scan_unlabeled_y_block(yi: int) -> List[Dict[str, object]]:
+            slab_out: List[Dict[str, object]] = []
             y_group = y_starts[yi: yi + chunk_y_patches]
             y_start = y_group[0]
             y_stop = y_group[-1] + dpY
+            if not _region_has_stored_chunk(
+                image_occ,
+                (y_start, x_starts[0]),
+                (y_stop, x_starts[-1] + dpX),
+            ):
+                return slab_out
 
             for xi in range(0, len(x_starts), chunk_x_patches):
                 x_group = x_starts[xi: xi + chunk_x_patches]
                 x_start = x_group[0]
                 x_stop = x_group[-1] + dpX
+                if not _region_has_stored_chunk(image_occ, (y_start, x_start), (y_stop, x_stop)):
+                    continue
 
                 image_block = np.asarray(downsampled_image[y_start:y_stop, x_start:x_stop])
                 if image_block.ndim > 2:
@@ -453,7 +680,6 @@ def _collect_unlabeled_fg_from_image_only(
                 img_nonzero_counts = img_patches_flat.sum(axis=-1)
                 img_fraction = img_nonzero_counts / patch_volume
 
-                # Compute image bbox coverage (2D)
                 img_y_any = img_patches_view.any(axis=-1)
                 img_x_any = img_patches_view.any(axis=-2)
                 img_y_has = img_y_any.any(axis=-1)
@@ -466,7 +692,6 @@ def _collect_unlabeled_fg_from_image_only(
                 img_x_width = np.where(img_x_has, (img_x_last - img_x_first + 1), 0)
                 img_bbox_fraction = (img_y_width * img_x_width) / patch_volume
 
-                # Find patches meeting thresholds
                 valid_mask = (
                     (img_fraction >= unlabeled_fg_threshold) &
                     (img_bbox_fraction >= unlabeled_fg_bbox_threshold)
@@ -479,11 +704,26 @@ def _collect_unlabeled_fg_from_image_only(
                         pos_x = x_group[xx]
                         full_res_y = pos_y * actual_downsample_factor
                         full_res_x = pos_x * actual_downsample_factor
-                        unlabeled_fg_patches.append({
+                        slab_out.append({
                             'volume_idx': vol_idx,
                             'volume_name': label_name,
                             'start_pos': [full_res_y, full_res_x],
                         })
+            return slab_out
+
+        if effective_workers > 1 and len(y_blocks) > 1:
+            with ThreadPoolExecutor(max_workers=min(effective_workers, len(y_blocks))) as pool:
+                for slab_res in tqdm(
+                    pool.map(_scan_unlabeled_y_block, y_blocks),
+                    total=len(y_blocks),
+                    desc=f"  {label_name} (unlabeled)",
+                    position=1,
+                    leave=False,
+                ):
+                    unlabeled_fg_patches.extend(slab_res)
+        else:
+            for yi in tqdm(y_blocks, desc=f"  {label_name} (unlabeled)", position=1, leave=False):
+                unlabeled_fg_patches.extend(_scan_unlabeled_y_block(yi))
     else:
         # 3D case
         chunk_z_patches = max(1, chunk_shape[0] // dpZ)
@@ -494,20 +734,40 @@ def _collect_unlabeled_fg_from_image_only(
         chunk_x_patches = min(chunk_x_patches, len(x_starts))
 
         z_blocks = list(range(0, len(z_starts), chunk_z_patches))
-        for zi in tqdm(z_blocks, desc=f"  {label_name} (unlabeled)", position=1, leave=False):
+
+        def _scan_unlabeled_z_block(zi: int) -> List[Dict[str, object]]:
+            slab_out: List[Dict[str, object]] = []
             z_group = z_starts[zi: zi + chunk_z_patches]
             z_start = z_group[0]
             z_stop = z_group[-1] + dpZ
+            if not _region_has_stored_chunk(
+                image_occ,
+                (z_start, y_starts[0], x_starts[0]),
+                (z_stop, y_starts[-1] + dpY, x_starts[-1] + dpX),
+            ):
+                return slab_out
 
             for yi in range(0, len(y_starts), chunk_y_patches):
                 y_group = y_starts[yi: yi + chunk_y_patches]
                 y_start = y_group[0]
                 y_stop = y_group[-1] + dpY
+                if not _region_has_stored_chunk(
+                    image_occ,
+                    (z_start, y_start, x_starts[0]),
+                    (z_stop, y_stop, x_starts[-1] + dpX),
+                ):
+                    continue
 
                 for xi in range(0, len(x_starts), chunk_x_patches):
                     x_group = x_starts[xi: xi + chunk_x_patches]
                     x_start = x_group[0]
                     x_stop = x_group[-1] + dpX
+                    if not _region_has_stored_chunk(
+                        image_occ,
+                        (z_start, y_start, x_start),
+                        (z_stop, y_stop, x_stop),
+                    ):
+                        continue
 
                     image_block = np.asarray(
                         downsampled_image[z_start:z_stop, y_start:y_stop, x_start:x_stop]
@@ -541,7 +801,6 @@ def _collect_unlabeled_fg_from_image_only(
                     img_nonzero_counts = img_patches_flat.sum(axis=-1)
                     img_fraction = img_nonzero_counts / patch_volume
 
-                    # Compute image bbox coverage (3D)
                     img_z_any = img_patches_view.any(axis=(4, 5))
                     img_y_any = img_patches_view.any(axis=(3, 5))
                     img_x_any = img_patches_view.any(axis=(3, 4))
@@ -559,7 +818,6 @@ def _collect_unlabeled_fg_from_image_only(
                     img_x_width = np.where(img_x_has, (img_x_last - img_x_first + 1), 0)
                     img_bbox_fraction = (img_z_width * img_y_width * img_x_width) / patch_volume
 
-                    # Find patches meeting thresholds
                     valid_mask = (
                         (img_fraction >= unlabeled_fg_threshold) &
                         (img_bbox_fraction >= unlabeled_fg_bbox_threshold)
@@ -574,11 +832,26 @@ def _collect_unlabeled_fg_from_image_only(
                             full_res_z = pos_z * actual_downsample_factor
                             full_res_y = pos_y * actual_downsample_factor
                             full_res_x = pos_x * actual_downsample_factor
-                            unlabeled_fg_patches.append({
+                            slab_out.append({
                                 'volume_idx': vol_idx,
                                 'volume_name': label_name,
                                 'start_pos': [full_res_z, full_res_y, full_res_x],
                             })
+            return slab_out
+
+        if effective_workers > 1 and len(z_blocks) > 1:
+            with ThreadPoolExecutor(max_workers=min(effective_workers, len(z_blocks))) as pool:
+                for slab_res in tqdm(
+                    pool.map(_scan_unlabeled_z_block, z_blocks),
+                    total=len(z_blocks),
+                    desc=f"  {label_name} (unlabeled)",
+                    position=1,
+                    leave=False,
+                ):
+                    unlabeled_fg_patches.extend(slab_res)
+        else:
+            for zi in tqdm(z_blocks, desc=f"  {label_name} (unlabeled)", position=1, leave=False):
+                unlabeled_fg_patches.extend(_scan_unlabeled_z_block(zi))
 
     elapsed = time.perf_counter() - block_start
     logger.info(
@@ -718,17 +991,6 @@ def find_valid_patches(
                     label_name,
                     vol_idx,
                 )
-                # Debug: check what type of object image_array is
-                logger.info(
-                    "DEBUG: image_array type=%s, hasattr(keys)=%s, hasattr(shape)=%s",
-                    type(image_array).__name__,
-                    hasattr(image_array, 'keys'),
-                    hasattr(image_array, 'shape'),
-                )
-                if hasattr(image_array, 'keys'):
-                    logger.info("DEBUG: image_array keys=%s", list(image_array.keys())[:6])
-                if hasattr(image_array, 'shape'):
-                    logger.info("DEBUG: image_array shape=%s", image_array.shape)
                 # Process this volume using only image data for unlabeled FG detection
                 # All patches are considered unlabeled since there are no labels
                 unlabeled_only_patches = _collect_unlabeled_fg_from_image_only(
@@ -743,6 +1005,7 @@ def find_valid_patches(
                     max_z=max_z, max_y=max_y, max_x=max_x,
                     unlabeled_fg_threshold=unlabeled_fg_threshold,
                     unlabeled_fg_bbox_threshold=unlabeled_fg_bbox_threshold,
+                    num_workers=num_workers,
                 )
                 all_unlabeled_fg_patches.extend(unlabeled_only_patches)
                 print(f"Found {len(unlabeled_only_patches)} unlabeled foreground patches in '{label_name}'")
@@ -901,6 +1164,21 @@ def find_valid_patches(
                 should_collect_unlabeled_fg = False
 
         block_start = time.perf_counter()
+        can_skip_zero_label_chunks = (
+            (valid_patch_value is None or valid_patch_value != 0)
+            and (not should_collect_bg or ignore_label != 0)
+        )
+        label_occ = (
+            _build_zero_fill_chunk_occupancy(downsampled_array, spatial_ndim)
+            if can_skip_zero_label_chunks
+            else None
+        )
+        image_occ = (
+            _build_zero_fill_chunk_occupancy(downsampled_image_array, spatial_ndim)
+            if should_collect_unlabeled_fg and downsampled_image_array is not None
+            else None
+        )
+        effective_workers = max(1, int(num_workers)) if num_workers is not None else 1
 
         if is_2d:
             chunk_y_patches = max(1, chunk_shape[0] // dpY)
@@ -909,58 +1187,88 @@ def find_valid_patches(
             chunk_x_patches = min(chunk_x_patches, len(x_starts))
 
             y_blocks = list(range(0, len(y_starts), chunk_y_patches))
-            for yi in tqdm(y_blocks, desc=f"  {label_name} blocks", position=1, leave=False):
+
+            def _scan_y_block(yi: int):
+                slab_valid = []
+                slab_bg = []
+                slab_unlabeled = []
                 y_group = y_starts[yi: yi + chunk_y_patches]
                 y_start = y_group[0]
                 y_stop = y_group[-1] + dpY
+                if not _region_has_stored_chunk(
+                    label_occ,
+                    (y_start, x_starts[0]),
+                    (y_stop, x_starts[-1] + dpX),
+                ):
+                    return slab_valid, slab_bg, slab_unlabeled
 
                 for xi in range(0, len(x_starts), chunk_x_patches):
                     x_group = x_starts[xi: xi + chunk_x_patches]
                     x_start = x_group[0]
                     x_stop = x_group[-1] + dpX
+                    if not _region_has_stored_chunk(label_occ, (y_start, x_start), (y_stop, x_stop)):
+                        continue
 
                     block = np.asarray(downsampled_array[y_start:y_stop, x_start:x_stop])
+                    single_scalar_fastpath = (block.ndim == 2 or selector is not None)
+                    block_scalar_pre = (
+                        reduce_block_to_scalar(block, spatial_ndim=2, channel_selector=selector)
+                        if (single_scalar_fastpath or should_collect_bg or (ignore_label is not None and should_collect_unlabeled_fg))
+                        else None
+                    )
+                    ignore_mask_pre = (
+                        _value_matches_label(block_scalar_pre, ignore_label)
+                        if (ignore_label is not None and block_scalar_pre is not None)
+                        else None
+                    )
 
-                    # Check if block contains ONLY ignore label (before zeroing)
-                    # Used to identify patches that should be treated as unlabeled FG
                     block_is_ignore_only = False
-                    if ignore_label is not None and should_collect_unlabeled_fg:
-                        block_scalar_pre = reduce_block_to_scalar(
-                            block, spatial_ndim=2, channel_selector=selector
-                        )
-                        # Check: all non-zero values are the ignore label
+                    if ignore_label is not None and should_collect_unlabeled_fg and block_scalar_pre is not None:
                         nonzero_mask_pre = block_scalar_pre != 0
                         if np.any(nonzero_mask_pre):
-                            ignore_mask_pre = block_scalar_pre == ignore_label
-                            block_is_ignore_only = np.all(nonzero_mask_pre == ignore_mask_pre)
+                            block_is_ignore_only = bool(np.all(nonzero_mask_pre == ignore_mask_pre))
 
-                    # Check BG criteria on original block before zeroing ignore labels
-                    if should_collect_bg:
-                        block_for_bg = reduce_block_to_scalar(
-                            block, spatial_ndim=2, channel_selector=selector
-                        )
-                        has_fg = np.any(block_for_bg == valid_patch_value)
-                        has_ignore = np.any(block_for_bg == ignore_label)
-                        has_bg = np.any(block_for_bg == 0)
-                        if has_ignore and has_bg and not has_fg:
-                            for yy in range(len(y_group)):
-                                for xx in range(len(x_group)):
-                                    bg_positions_vol.append((y_group[yy], x_group[xx]))
-                    if ignore_label is not None:
-                        block = zero_ignore_labels(block, ignore_label)
-                    block = reduce_block_to_scalar(
-                        block,
-                        spatial_ndim=2,
-                        channel_selector=selector,
-                    )
-                    if valid_patch_value is not None:
-                        block_mask = np.asarray(block == valid_patch_value)
+                    if single_scalar_fastpath:
+                        if ignore_label is not None and ignore_mask_pre is not None and np.any(ignore_mask_pre):
+                            block_clean = block_scalar_pre.copy()
+                            block_clean[ignore_mask_pre] = 0
+                        else:
+                            block_clean = block_scalar_pre
                     else:
-                        block_mask = np.asarray(block != 0)
+                        block_zeroed = zero_ignore_labels(block, ignore_label) if ignore_label is not None else block
+                        block_clean = reduce_block_to_scalar(
+                            block_zeroed,
+                            spatial_ndim=2,
+                            channel_selector=selector,
+                        )
+
+                    if valid_patch_value is not None:
+                        block_mask = _value_matches_label(block_clean, valid_patch_value)
+                    else:
+                        block_mask = np.asarray(block_clean != 0)
+
+                    if should_collect_bg and block_scalar_pre is not None:
+                        bg_ignore_mask = ignore_mask_pre
+                        if not single_scalar_fastpath:
+                            bg_ignore_mask = _value_matches_label(block, ignore_label).any(axis=tuple(range(2, block.ndim)))
+                        bg_idx = _find_bg_patch_indices(
+                            block_scalar_pre,
+                            grid_lens=(len(y_group), len(x_group)),
+                            patch_dims=(dpY, dpX),
+                            ignore_label=ignore_label,
+                            fg_mask=block_mask,
+                            precomputed_ignore_mask=bg_ignore_mask,
+                        )
+                        for (yy, xx) in bg_idx:
+                            slab_bg.append((y_group[yy], x_group[xx]))
+
                     if not np.any(block_mask):
-                        # Block has no valid labels after ignore masking
-                        # If block was ignore-only, check image data for unlabeled FG
-                        if block_is_ignore_only and should_collect_unlabeled_fg and downsampled_image_array is not None:
+                        if (
+                            block_is_ignore_only
+                            and should_collect_unlabeled_fg
+                            and downsampled_image_array is not None
+                            and _region_has_stored_chunk(image_occ, (y_start, x_start), (y_stop, x_stop))
+                        ):
                             y_len = len(y_group)
                             x_len = len(x_group)
                             image_block = np.asarray(
@@ -986,7 +1294,6 @@ def find_valid_patches(
                                 img_nonzero_counts = img_patches_flat.sum(axis=-1)
                                 img_fraction = img_nonzero_counts / patch_volume
 
-                                # Compute image bbox coverage
                                 img_y_any = img_patches_view.any(axis=-1)
                                 img_x_any = img_patches_view.any(axis=-2)
                                 img_y_has = img_y_any.any(axis=-1)
@@ -999,7 +1306,6 @@ def find_valid_patches(
                                 img_x_width = np.where(img_x_has, (img_x_last - img_x_first + 1), 0)
                                 img_bbox_fraction = (img_y_width * img_x_width) / patch_volume
 
-                                # All positions in ignore-only block are unlabeled FG candidates
                                 unlabeled_fg_mask = (
                                     (img_fraction >= unlabeled_fg_threshold) &
                                     (img_bbox_fraction >= unlabeled_fg_bbox_threshold)
@@ -1007,9 +1313,7 @@ def find_valid_patches(
                                 if np.any(unlabeled_fg_mask):
                                     unlabeled_fg_idx = np.argwhere(unlabeled_fg_mask)
                                     for (yy, xx) in unlabeled_fg_idx:
-                                        pos_y = y_group[yy]
-                                        pos_x = x_group[xx]
-                                        unlabeled_fg_positions_vol.append((pos_y, pos_x))
+                                        slab_unlabeled.append((y_group[yy], x_group[xx]))
                         continue
 
                     block_mask = np.ascontiguousarray(block_mask)
@@ -1042,27 +1346,23 @@ def find_valid_patches(
                     x_width = np.where(x_has, (x_last - x_first + 1), 0)
 
                     bbox_fraction = (y_width * x_width) / patch_volume
-
                     valid_mask = (label_fraction >= label_threshold) & (bbox_fraction >= bbox_threshold)
 
-                    # Collect valid (labeled) patches
                     if np.any(valid_mask):
                         valid_idx = np.argwhere(valid_mask)
                         for (yy, xx) in valid_idx:
-                            pos_y = y_group[yy]
-                            pos_x = x_group[xx]
-                            valid_positions_vol.append((pos_y, pos_x))
+                            slab_valid.append((y_group[yy], x_group[xx]))
 
-                    # Collect unlabeled foreground patches (labels fail, but image has data)
-                    if should_collect_unlabeled_fg and downsampled_image_array is not None:
-                        # Patches that are effectively unlabeled (fail label threshold)
+                    if (
+                        should_collect_unlabeled_fg
+                        and downsampled_image_array is not None
+                        and _region_has_stored_chunk(image_occ, (y_start, x_start), (y_stop, x_stop))
+                    ):
                         unlabeled_mask = ~valid_mask
                         if np.any(unlabeled_mask):
-                            # Load corresponding image block
                             image_block = np.asarray(
                                 downsampled_image_array[y_start:y_stop, x_start:x_stop]
                             )
-                            # Reduce to scalar (handle multi-channel)
                             if image_block.ndim > 2:
                                 image_block = image_block.reshape(image_block.shape[-2:])
                             image_nonzero = np.asarray(image_block != 0)
@@ -1083,7 +1383,6 @@ def find_valid_patches(
                                 img_nonzero_counts = img_patches_flat.sum(axis=-1)
                                 img_fraction = img_nonzero_counts / patch_volume
 
-                                # Compute image bbox coverage
                                 img_y_any = img_patches_view.any(axis=-1)
                                 img_x_any = img_patches_view.any(axis=-2)
                                 img_y_has = img_y_any.any(axis=-1)
@@ -1096,7 +1395,6 @@ def find_valid_patches(
                                 img_x_width = np.where(img_x_has, (img_x_last - img_x_first + 1), 0)
                                 img_bbox_fraction = (img_y_width * img_x_width) / patch_volume
 
-                                # Unlabeled FG: unlabeled AND image has data
                                 unlabeled_fg_mask = (
                                     unlabeled_mask &
                                     (img_fraction >= unlabeled_fg_threshold) &
@@ -1105,9 +1403,27 @@ def find_valid_patches(
                                 if np.any(unlabeled_fg_mask):
                                     unlabeled_fg_idx = np.argwhere(unlabeled_fg_mask)
                                     for (yy, xx) in unlabeled_fg_idx:
-                                        pos_y = y_group[yy]
-                                        pos_x = x_group[xx]
-                                        unlabeled_fg_positions_vol.append((pos_y, pos_x))
+                                        slab_unlabeled.append((y_group[yy], x_group[xx]))
+                return slab_valid, slab_bg, slab_unlabeled
+
+            if effective_workers > 1 and len(y_blocks) > 1:
+                with ThreadPoolExecutor(max_workers=min(effective_workers, len(y_blocks))) as pool:
+                    for s_val, s_bg, s_unl in tqdm(
+                        pool.map(_scan_y_block, y_blocks),
+                        total=len(y_blocks),
+                        desc=f"  {label_name} blocks",
+                        position=1,
+                        leave=False,
+                    ):
+                        valid_positions_vol.extend(s_val)
+                        bg_positions_vol.extend(s_bg)
+                        unlabeled_fg_positions_vol.extend(s_unl)
+            else:
+                for yi in tqdm(y_blocks, desc=f"  {label_name} blocks", position=1, leave=False):
+                    s_val, s_bg, s_unl = _scan_y_block(yi)
+                    valid_positions_vol.extend(s_val)
+                    bg_positions_vol.extend(s_bg)
+                    unlabeled_fg_positions_vol.extend(s_unl)
         else:
             chunk_z_patches = max(1, chunk_shape[0] // dpZ)
             chunk_y_patches = max(1, chunk_shape[1] // dpY)
@@ -1117,66 +1433,109 @@ def find_valid_patches(
             chunk_x_patches = min(chunk_x_patches, len(x_starts))
 
             z_blocks = list(range(0, len(z_starts), chunk_z_patches))
-            for zi in tqdm(z_blocks, desc=f"  {label_name} blocks", position=1, leave=False):
+
+            def _scan_z_block(zi: int):
+                slab_valid = []
+                slab_bg = []
+                slab_unlabeled = []
                 z_group = z_starts[zi: zi + chunk_z_patches]
                 z_start = z_group[0]
                 z_stop = z_group[-1] + dpZ
+                if not _region_has_stored_chunk(
+                    label_occ,
+                    (z_start, y_starts[0], x_starts[0]),
+                    (z_stop, y_starts[-1] + dpY, x_starts[-1] + dpX),
+                ):
+                    return slab_valid, slab_bg, slab_unlabeled
 
                 for yi in range(0, len(y_starts), chunk_y_patches):
                     y_group = y_starts[yi: yi + chunk_y_patches]
                     y_start = y_group[0]
                     y_stop = y_group[-1] + dpY
+                    if not _region_has_stored_chunk(
+                        label_occ,
+                        (z_start, y_start, x_starts[0]),
+                        (z_stop, y_stop, x_starts[-1] + dpX),
+                    ):
+                        continue
 
                     for xi in range(0, len(x_starts), chunk_x_patches):
                         x_group = x_starts[xi: xi + chunk_x_patches]
                         x_start = x_group[0]
                         x_stop = x_group[-1] + dpX
+                        if not _region_has_stored_chunk(
+                            label_occ,
+                            (z_start, y_start, x_start),
+                            (z_stop, y_stop, x_stop),
+                        ):
+                            continue
 
                         block = np.asarray(
                             downsampled_array[z_start:z_stop, y_start:y_stop, x_start:x_stop]
                         )
+                        single_scalar_fastpath = (block.ndim == 3 or selector is not None)
+                        block_scalar_pre = (
+                            reduce_block_to_scalar(block, spatial_ndim=3, channel_selector=selector)
+                            if (single_scalar_fastpath or should_collect_bg or (ignore_label is not None and should_collect_unlabeled_fg))
+                            else None
+                        )
+                        ignore_mask_pre = (
+                            _value_matches_label(block_scalar_pre, ignore_label)
+                            if (ignore_label is not None and block_scalar_pre is not None)
+                            else None
+                        )
 
-                        # Check if block contains ONLY ignore label (before zeroing)
-                        # Used to identify patches that should be treated as unlabeled FG
                         block_is_ignore_only = False
-                        if ignore_label is not None and should_collect_unlabeled_fg:
-                            block_scalar_pre = reduce_block_to_scalar(
-                                block, spatial_ndim=3, channel_selector=selector
-                            )
-                            # Check: all non-zero values are the ignore label
+                        if ignore_label is not None and should_collect_unlabeled_fg and block_scalar_pre is not None:
                             nonzero_mask_pre = block_scalar_pre != 0
                             if np.any(nonzero_mask_pre):
-                                ignore_mask_pre = block_scalar_pre == ignore_label
-                                block_is_ignore_only = np.all(nonzero_mask_pre == ignore_mask_pre)
+                                block_is_ignore_only = bool(np.all(nonzero_mask_pre == ignore_mask_pre))
 
-                        # Check BG criteria on original block before zeroing ignore labels
-                        if should_collect_bg:
-                            block_for_bg = reduce_block_to_scalar(
-                                block, spatial_ndim=3, channel_selector=selector
-                            )
-                            has_fg = np.any(block_for_bg == valid_patch_value)
-                            has_ignore = np.any(block_for_bg == ignore_label)
-                            has_bg = np.any(block_for_bg == 0)
-                            if has_ignore and has_bg and not has_fg:
-                                for zz in range(len(z_group)):
-                                    for yy in range(len(y_group)):
-                                        for xx in range(len(x_group)):
-                                            bg_positions_vol.append((z_group[zz], y_group[yy], x_group[xx]))
-                        if ignore_label is not None:
-                            block = zero_ignore_labels(block, ignore_label)
-                        block = reduce_block_to_scalar(
-                            block,
-                            spatial_ndim=3,
-                            channel_selector=selector,
-                        )
-                        if valid_patch_value is not None:
-                            block_mask = np.asarray(block == valid_patch_value)
+                        if single_scalar_fastpath:
+                            if ignore_label is not None and ignore_mask_pre is not None and np.any(ignore_mask_pre):
+                                block_clean = block_scalar_pre.copy()
+                                block_clean[ignore_mask_pre] = 0
+                            else:
+                                block_clean = block_scalar_pre
                         else:
-                            block_mask = np.asarray(block != 0)
+                            block_zeroed = zero_ignore_labels(block, ignore_label) if ignore_label is not None else block
+                            block_clean = reduce_block_to_scalar(
+                                block_zeroed,
+                                spatial_ndim=3,
+                                channel_selector=selector,
+                            )
+
+                        if valid_patch_value is not None:
+                            block_mask = _value_matches_label(block_clean, valid_patch_value)
+                        else:
+                            block_mask = np.asarray(block_clean != 0)
+
+                        if should_collect_bg and block_scalar_pre is not None:
+                            bg_ignore_mask = ignore_mask_pre
+                            if not single_scalar_fastpath:
+                                bg_ignore_mask = _value_matches_label(block, ignore_label).any(axis=tuple(range(3, block.ndim)))
+                            bg_idx = _find_bg_patch_indices(
+                                block_scalar_pre,
+                                grid_lens=(len(z_group), len(y_group), len(x_group)),
+                                patch_dims=(dpZ, dpY, dpX),
+                                ignore_label=ignore_label,
+                                fg_mask=block_mask,
+                                precomputed_ignore_mask=bg_ignore_mask,
+                            )
+                            for (zz, yy, xx) in bg_idx:
+                                slab_bg.append((z_group[zz], y_group[yy], x_group[xx]))
+
                         if not np.any(block_mask):
-                            # Block has no valid labels after ignore masking
-                            # If block was ignore-only, check image data for unlabeled FG
-                            if block_is_ignore_only and should_collect_unlabeled_fg and downsampled_image_array is not None:
+                            if (
+                                block_is_ignore_only
+                                and should_collect_unlabeled_fg
+                                and downsampled_image_array is not None
+                                and _region_has_stored_chunk(
+                                    image_occ,
+                                    (z_start, y_start, x_start),
+                                    (z_stop, y_stop, x_stop),
+                                )
+                            ):
                                 z_len = len(z_group)
                                 y_len = len(y_group)
                                 x_len = len(x_group)
@@ -1205,7 +1564,6 @@ def find_valid_patches(
                                     img_nonzero_counts = img_patches_flat.sum(axis=-1)
                                     img_fraction = img_nonzero_counts / patch_volume
 
-                                    # Compute image bbox coverage (3D)
                                     img_z_any = img_patches_view.any(axis=(4, 5))
                                     img_y_any = img_patches_view.any(axis=(3, 5))
                                     img_x_any = img_patches_view.any(axis=(3, 4))
@@ -1223,7 +1581,6 @@ def find_valid_patches(
                                     img_x_width = np.where(img_x_has, (img_x_last - img_x_first + 1), 0)
                                     img_bbox_fraction = (img_z_width * img_y_width * img_x_width) / patch_volume
 
-                                    # All positions in ignore-only block are unlabeled FG candidates
                                     unlabeled_fg_mask = (
                                         (img_fraction >= unlabeled_fg_threshold) &
                                         (img_bbox_fraction >= unlabeled_fg_bbox_threshold)
@@ -1231,10 +1588,7 @@ def find_valid_patches(
                                     if np.any(unlabeled_fg_mask):
                                         unlabeled_fg_idx = np.argwhere(unlabeled_fg_mask)
                                         for (zz, yy, xx) in unlabeled_fg_idx:
-                                            pos_z = z_group[zz]
-                                            pos_y = y_group[yy]
-                                            pos_x = x_group[xx]
-                                            unlabeled_fg_positions_vol.append((pos_z, pos_y, pos_x))
+                                            slab_unlabeled.append((z_group[zz], y_group[yy], x_group[xx]))
                             continue
 
                         block_mask = np.ascontiguousarray(block_mask)
@@ -1281,30 +1635,29 @@ def find_valid_patches(
                         x_width = np.where(x_has, (x_last - x_first + 1), 0)
 
                         bbox_fraction = (z_width * y_width * x_width) / patch_volume
-
                         valid_mask = (label_fraction >= label_threshold) & (
                             bbox_fraction >= bbox_threshold
                         )
 
-                        # Collect valid (labeled) patches
                         if np.any(valid_mask):
                             valid_idx = np.argwhere(valid_mask)
                             for (zz, yy, xx) in valid_idx:
-                                pos_z = z_group[zz]
-                                pos_y = y_group[yy]
-                                pos_x = x_group[xx]
-                                valid_positions_vol.append((pos_z, pos_y, pos_x))
+                                slab_valid.append((z_group[zz], y_group[yy], x_group[xx]))
 
-                        # Collect unlabeled foreground patches (labels fail, but image has data)
-                        if should_collect_unlabeled_fg and downsampled_image_array is not None:
-                            # Patches that are effectively unlabeled (fail label threshold)
+                        if (
+                            should_collect_unlabeled_fg
+                            and downsampled_image_array is not None
+                            and _region_has_stored_chunk(
+                                image_occ,
+                                (z_start, y_start, x_start),
+                                (z_stop, y_stop, x_stop),
+                            )
+                        ):
                             unlabeled_mask = ~valid_mask
                             if np.any(unlabeled_mask):
-                                # Load corresponding image block
                                 image_block = np.asarray(
                                     downsampled_image_array[z_start:z_stop, y_start:y_stop, x_start:x_stop]
                                 )
-                                # Reduce to scalar (handle multi-channel)
                                 if image_block.ndim > 3:
                                     image_block = image_block.reshape(image_block.shape[-3:])
                                 image_nonzero = np.asarray(image_block != 0)
@@ -1327,7 +1680,6 @@ def find_valid_patches(
                                     img_nonzero_counts = img_patches_flat.sum(axis=-1)
                                     img_fraction = img_nonzero_counts / patch_volume
 
-                                    # Compute image bbox coverage (3D)
                                     img_z_any = img_patches_view.any(axis=(4, 5))
                                     img_y_any = img_patches_view.any(axis=(3, 5))
                                     img_x_any = img_patches_view.any(axis=(3, 4))
@@ -1345,7 +1697,6 @@ def find_valid_patches(
                                     img_x_width = np.where(img_x_has, (img_x_last - img_x_first + 1), 0)
                                     img_bbox_fraction = (img_z_width * img_y_width * img_x_width) / patch_volume
 
-                                    # Unlabeled FG: unlabeled AND image has data
                                     unlabeled_fg_mask = (
                                         unlabeled_mask &
                                         (img_fraction >= unlabeled_fg_threshold) &
@@ -1354,10 +1705,27 @@ def find_valid_patches(
                                     if np.any(unlabeled_fg_mask):
                                         unlabeled_fg_idx = np.argwhere(unlabeled_fg_mask)
                                         for (zz, yy, xx) in unlabeled_fg_idx:
-                                            pos_z = z_group[zz]
-                                            pos_y = y_group[yy]
-                                            pos_x = x_group[xx]
-                                            unlabeled_fg_positions_vol.append((pos_z, pos_y, pos_x))
+                                            slab_unlabeled.append((z_group[zz], y_group[yy], x_group[xx]))
+                return slab_valid, slab_bg, slab_unlabeled
+
+            if effective_workers > 1 and len(z_blocks) > 1:
+                with ThreadPoolExecutor(max_workers=min(effective_workers, len(z_blocks))) as pool:
+                    for s_val, s_bg, s_unl in tqdm(
+                        pool.map(_scan_z_block, z_blocks),
+                        total=len(z_blocks),
+                        desc=f"  {label_name} blocks",
+                        position=1,
+                        leave=False,
+                    ):
+                        valid_positions_vol.extend(s_val)
+                        bg_positions_vol.extend(s_bg)
+                        unlabeled_fg_positions_vol.extend(s_unl)
+            else:
+                for zi in tqdm(z_blocks, desc=f"  {label_name} blocks", position=1, leave=False):
+                    s_val, s_bg, s_unl = _scan_z_block(zi)
+                    valid_positions_vol.extend(s_val)
+                    bg_positions_vol.extend(s_bg)
+                    unlabeled_fg_positions_vol.extend(s_unl)
 
         elapsed = time.perf_counter() - block_start
         logger.info(
