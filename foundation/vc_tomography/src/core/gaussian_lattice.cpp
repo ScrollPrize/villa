@@ -32,12 +32,15 @@ struct Table {
 
 class Axis {
   public:
-    Axis(Device dev, int n, int pitch, double width, std::size_t stride, std::size_t lines)
-        : device(dev), fine(n), coarse(1 + (n-1)/pitch), stride(stride), lines(lines), up(dev), down(dev) {
+    Axis(Device dev, int n, int pitch, double width, std::size_t stride, std::size_t lines, bool shared)
+        : device(dev), fine(n), coarse(1 + (n-1)/pitch), stride(stride), lines(lines),
+          up(dev), down(dev), peaks(dev), transpose_peaks(dev) {
         const double sigma = pitch * width;
         const double offset = .5 * (n-1 - (coarse-1)*pitch);
         std::vector<std::vector<float>> columns(coarse), rows(n);
         std::vector<int> first(coarse), start(n);
+        std::vector<std::vector<float>> mixing(shared ? coarse : 0), transposed(mixing.size());
+        std::vector<int> mix_first(mixing.size()), transpose_first(mixing.size());
         for (int i = 0; i < coarse; ++i) {
             // Remove the projection onto the preceding 16 overlapping
             // columns, then normalize. This triangular change of basis
@@ -55,7 +58,19 @@ class Axis {
             }
             Eigen::LLT<Eigen::MatrixXd> chol(b.transpose()*b);
             if (chol.info() != Eigen::Success) throw Error("singular Gaussian lattice");
-            const Eigen::VectorXd q = b * chol.matrixU().solve(Eigen::VectorXd::Unit(m,m-1));
+            const Eigen::VectorXd amplitudes = chol.matrixU().solve(Eigen::VectorXd::Unit(m,m-1));
+            const Eigen::VectorXd q = b * amplitudes;
+            if (shared) {
+                // q = B * amplitudes. The Fourier operator already applies
+                // B analytically, so only mix the nearby peaks here.
+                mix_first[i] = i;
+                transpose_first[i] = left;
+                for (int j = 0; j < m; ++j) {
+                    const auto weight = float(amplitudes[j]);
+                    mixing[left+j].push_back(weight);
+                    transposed[i].push_back(weight);
+                }
+            }
             first[i] = lo;
             for (int k = lo; k <= hi; ++k) {
                 if (rows[k].empty()) start[k] = i;
@@ -66,6 +81,10 @@ class Axis {
         }
         up.load(rows, start);
         down.load(columns, first);
+        if (shared) {
+            peaks.load(mixing, mix_first);
+            transpose_peaks.load(transposed, transpose_first);
+        }
     }
     void apply(const float* x, float* y, bool transpose) {
         auto& table = transpose ? down : up;
@@ -73,25 +92,31 @@ class Axis {
                          transpose ? fine : coarse, transpose ? coarse : fine};
         VC_TOMOGRAPHY_ON(device, run, pass, lines * pass.to);
     }
+    void mix(const float* x, float* y, bool transpose, std::size_t size) {
+        auto& table = transpose ? transpose_peaks : peaks;
+        LatticePass pass{table.rows.data(), table.weights.data(), x, y, stride, coarse, coarse};
+        VC_TOMOGRAPHY_ON(device, run, pass, size);
+    }
   private:
     Device device;
     int fine, coarse;
     std::size_t stride, lines;
-    Table up, down;
+    Table up, down, peaks, transpose_peaks;
 };
 
 // Synthesize Z, Y, X in order of increasing array sizes. Reuse the
 // full field for the first intermediate in both directions.
 class Lattice {
   public:
-    Lattice(std::span<const JointScan> scans, const Grid& grid, int pitch, double width)
-        : stack(scans), field(scans.front().plan.device()), scratch(scans.front().plan.device()) {
-        const auto& shape = scans.front().plan.grid().shape;
+    Lattice(std::span<const JointScan> scans, const Grid& grid, const Grid& full, int pitch, double width, bool shared)
+        : stack(scans), field(scans.front().plan.device()), scratch(scans.front().plan.device()),
+          peaks(shared ? grid.voxels() : 0) {
+        const auto& shape = full.shape;
         std::size_t outer = 1;
         for (int i = 0; i < 3; ++i) {
             std::size_t stride = 1;
             for (int j = i+1; j < 3; ++j) stride *= grid.shape[j];
-            axes.emplace_back(scans.front().plan.device(), shape[i], pitch, width, stride, outer*stride);
+            axes.emplace_back(scans.front().plan.device(), shape[i], pitch, width, stride, outer*stride, shared);
             outer *= shape[i];
         }
         field.ensure(outer);
@@ -108,32 +133,68 @@ class Lattice {
         axes[0].apply(field.data(), x, true);
     }
     void forward(const float* x, float* y) {
-        expand(x);
+        if (peaks) {
+            axes[0].mix(x, field.data(), false, peaks);
+            axes[1].mix(field.data(), scratch.data(), false, peaks);
+            axes[2].mix(scratch.data(), field.data(), false, peaks);
+        } else expand(x);
         stack.forward(field.data(), y);
     }
     void adjoint(const float* y, float* x) {
         stack.adjoint(y, field.data());
-        reduce(x);
+        if (peaks) {
+            axes[2].mix(field.data(), scratch.data(), true, peaks);
+            axes[1].mix(scratch.data(), field.data(), true, peaks);
+            axes[0].mix(field.data(), x, true, peaks);
+        } else reduce(x);
     }
     Stacked stack;
     Array<float> field, scratch;
+    std::size_t peaks;
     std::vector<Axis> axes;
 };
 }  // namespace
 }  // namespace kernel::gauss
 
+Grid gaussian_lattice_grid(const Grid& full, int pitch) {
+    full.voxels();
+    if (pitch < 1 || full.slab_origins.size() > 1)
+        throw Error("Gaussian lattice requires positive pitch and a contiguous grid");
+    Grid grid{full.shape, full.origin, full.spacing, full.length_unit, {}};
+    for (int i = 0; i < 3; ++i) {
+        const int n = full.shape[2-i];
+        grid.shape[2-i] = 1+(n-1)/pitch;
+        grid.origin[i] += .5 * ((n-1)%pitch) * grid.spacing[i];
+        grid.spacing[i] *= pitch;
+    }
+    grid.voxels();
+    return grid;
+}
+
 JointResult gaussian_lattice_reconstruct(std::span<const JointScan> scans, int pitch, double width,
-                                         const JointOptions& options) {
-    const auto count = kernel::check_joint(scans, options);
+                                         const JointOptions& options, const Grid* output_grid) {
+    const auto count = kernel::check_joint(scans, options, output_grid);
     if (pitch < 1 || !(width >= .25 && width <= .8))
         throw Error("Gaussian lattice requires positive pitch and sigma/pitch between 0.25 and 0.8");
-    for (const auto& s : scans)
+    const auto& first = scans.front().plan.grid();
+    const auto& full = output_grid ? *output_grid : first;
+    const auto centres = gaussian_lattice_grid(full, pitch);
+    if (output_grid && (first.shape != centres.shape || first.origin != centres.origin ||
+                        first.spacing != centres.spacing || first.length_unit != centres.length_unit))
+        throw Error("Gaussian lattice plan must use the centre grid derived from output_grid");
+    const std::array<double, 6> expected{width, 0, width, 0, 0, width};
+    for (const auto& s : scans) {
         if (s.plan.grid().slab_origins.size() > 1) throw Error("Gaussian lattice requires a contiguous grid");
-    const auto& full = scans.front().plan.grid();
+        const auto factor = kernel::GaussianAccess::factor(s.plan);
+        if (output_grid ? !std::equal(factor.begin(), factor.end(), expected.begin(), expected.end()) : !factor.empty())
+            throw Error("Gaussian lattice requires output_grid and matching isotropic fourier_gaussian plans together");
+    }
+    // Use the same coefficient-space ramp as the sampled solver, including
+    // the original floating-point spacing arithmetic, in both modes.
     Grid grid = full;
-    for (auto& n : grid.shape) n = 1+(n-1)/pitch;
+    grid.shape = centres.shape;
     const auto size = grid.voxels();
-    kernel::gauss::Lattice plan(scans, grid, pitch, width);
+    kernel::gauss::Lattice plan(scans, grid, full, pitch, width, output_grid != nullptr);
     detail::Array<float> coefficients(scans.front().plan.device());
     JointOptions opt = options;
     std::vector<float> initial;

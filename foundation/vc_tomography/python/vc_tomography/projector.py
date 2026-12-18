@@ -350,20 +350,29 @@ def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2.
                                           cached_float, sampled, footprint)
 
 
+def gaussian_lattice_grid(grid, pitch):
+    """Centre a regular lattice of integer voxel pitch on the given grid."""
+    return _core.projection_gaussian_lattice_grid(grid, pitch)
+
+
 def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge=0., ramp_limit=1.,
-                                 initial_volume=None, log=None):
+                                 initial_volume=None, log=None, output_grid=None):
     """Fit signed strengths on a fixed, overlapping 3D Gaussian lattice.
 
     Pitch is a positive integer in grid voxels. The Gaussian standard
     deviation is width times pitch in each axis (0.25 <= width <= 0.8).
     The initial volume is mapped into the lattice before fitting. The
     ridge acts on changes in the locally orthogonalized coordinates.
+    To project continuous Gaussians, use plans on gaussian_lattice_grid
+    with fourier_gaussian=(width, 0, width, 0, 0, width) and pass the
+    original first scan grid as output_grid. The starting and returned
+    volumes both use this original grid. Otherwise use voxel plans.
     Scans, weights and returned fields follow joint_reconstruct.
     """
     if pitch is None:
         raise ValueError("pitch must be a positive integer")
     return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit,
-                                              initial_volume, log, pitch, width)
+                                              initial_volume, log, pitch, width, output_grid)
 
 
 def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None):

@@ -239,12 +239,61 @@ def test_gaussian_validation():
         P.Projector(ac, geom, grid(), d, device="cpu", fourier_groups=[0, 1]).forward_gaussians(g)
 
 
-def lattice_basis(size, pitch):
+def lattice_columns(size, pitch):
     centers = np.arange(0, size, pitch)
     centers = centers + .5 * (size - 1 - centers[-1])
     t = (np.arange(size)[:, None] - centers) / (.6 * pitch)
-    q, _ = np.linalg.qr(np.where(abs(t) <= 6., np.exp(-.5*t*t), 0.))
-    return q
+    return np.where(abs(t) <= 6., np.exp(-.5*t*t), 0.)
+
+
+def lattice_basis(size, pitch):
+    return np.linalg.qr(lattice_columns(size, pitch))[0]
+
+
+@pytest.mark.parametrize("device", tomo.devices())
+def test_continuous_lattice_solve(device):
+    ac, geom = complex_geometry()
+    full = P.Grid((13, 16, 19), (-8., 7., 1.), spacing=(1., -1., 1.1), length_unit=.037)
+    pitch = 2
+    centres = P.gaussian_lattice_grid(full, pitch)
+    np.testing.assert_array_equal(centres.shape, (7, 8, 10))
+    np.testing.assert_allclose(centres.origin, (-8., 6.5, 1.))
+    np.testing.assert_allclose(centres.spacing, (2., -2., 2.2))
+    assert centres.length_unit == full.length_unit
+    d = P.Detector(views([1, 8, 23, 32, 45]), (16, 44))
+    plan = P.Projector(ac, geom, centres, d, device=device, fourier_groups=list(range(len(d.views))),
+                       fourier_gaussian=(.6, 0, .6, 0, 0, .6))
+    rng = np.random.default_rng(204)
+    x = rng.normal(size=full.shape).astype("f")
+    y = rng.normal(size=d.shape).astype("f")
+    weights = rng.uniform(.01, 1., d.shape).astype("f")
+    scans = [P.JointScan(plan, y, weights)]
+    result = P.gaussian_lattice_reconstruct(scans, pitch, initial_volume=x, iterations=1,
+                                            ridge=.03, output_grid=full)
+
+    # Dense pseudoinverses map voxel data into actual Gaussian peaks.
+    # In these coordinates the gradient is preconditioned by (B'B)^-1.
+    def apply(a, transforms):
+        for i, t in enumerate(transforms):
+            a = np.moveaxis(np.tensordot(t, a, (1, i)), 0, i)
+        return a.astype("f")
+
+    basis = [lattice_columns(size, pitch) for size in full.shape]
+    initial = apply(x, [np.linalg.pinv(b) for b in basis])
+    r = y - plan.forward(initial)
+    grad = plan.adjoint(weights * r)
+    direction = apply(grad, [np.linalg.inv(b.T @ b) for b in basis])
+    norm2 = np.vdot(grad.astype("d"), direction)
+    step = norm2 / (np.sum(weights * plan.forward(direction).astype("d")**2) + .03*norm2)
+    fitted = initial + step*direction
+    np.testing.assert_allclose(result["volume"], apply(fitted, basis), atol=5.e-6, rtol=3.e-6)
+    rms = np.sqrt(np.average((y - plan.forward(fitted.astype("f")))**2, weights=weights))
+    assert result["training_rms"] == pytest.approx(rms, rel=1.e-6)
+    for opts in ({}, dict(output_grid=centres), dict(output_grid=full, width=.7)):
+        with pytest.raises(ValueError, match="output_grid"):
+            P.gaussian_lattice_reconstruct(scans, pitch, **opts)
+    with pytest.raises(ValueError, match="pitch"):
+        P.gaussian_lattice_grid(full, 0)
 
 
 @pytest.mark.parametrize("device", tomo.devices())

@@ -500,7 +500,7 @@ Use `projection::gaussian_lattice_reconstruct(scans, pitch, width, options)`
 or the Python function below to fit signed amplitudes on a regular lattice.
 This uses the same weighted CGLS, detector masks and registered scan plans
 as `joint_reconstruct`. It returns a full sampled volume and detector RMS
-values. Each forward pass synthesizes one shared 3D density, and the
+values. By default each forward pass synthesizes one shared 3D density, and the
 transpose accumulates evidence from all scans before mapping it back to
 the lattice. The analytic line integrator is separate.
 
@@ -533,8 +533,41 @@ any voxel field can then be represented. Changing the coordinates alone
 does not increase resolution. The ramp in coefficient coordinates can
 change finite-step results, particularly when the object touches the
 transverse boundaries. For a unit-pitch equivalence check, pad the
-field and set `ramp_limit=1`. Coarser pitches shrink the coefficient
-arrays but still require projection and backprojection on the full grid.
+field and set `ramp_limit=1`. With voxel plans coarser pitches shrink
+the coefficient arrays but projection still uses the full grid.
+
+#### Continuous lattice solve with Fourier plans
+
+For nearly parallel beams the shared-shape Fourier operator can project
+directly from the centres. Use `gaussian_lattice_grid` on each registered
+volume grid, preserving the signs of the spacings and any half-voxel
+margins. Use the same pitch and isotropic width throughout the stack.
+Supply the first original grid as `output_grid` (a pointer in C++).
+
+```python
+pitch, width = 2, .6
+centres = P.gaussian_lattice_grid(grid, pitch)
+plan = P.Projector(acq, geometry, centres, detector, device=device,
+                   fourier_groups=groups.tolist(),
+                   fourier_gaussian=(width, 0., width, 0., 0., width))
+fit = P.gaussian_lattice_reconstruct([P.JointScan(plan, measured, weights)],
+                                      pitch, width, output_grid=grid,
+                                      initial_volume=start, iterations=3,
+                                      ramp_limit=512, ridge=.00016)
+predicted = held_ray_plan.forward(fit["volume"])
+```
+
+This uses the same locally orthogonalized coordinates, initialization
+and ridge as the sampled solver. Between iterations the solver converts
+these coordinates to peak strengths and applies the transpose of this
+conversion on the way back. Only initialization and final rendering
+use the full voxel grid. The training RMS describes the continuous
+Fourier model, including tails beyond the outer centres. The returned
+volume samples the fitted field on the finite output grid. Score it with
+an independent voxel ray plan to compare against other sampled volumes.
+Widths below 0.45 are unsupported in this mode. Oversampled radial lines
+and axial interpolation can cost more than sampled projection on wide
+detectors, so measure throughput on the intended field of view.
 
 ### Fourier projection for nearly parallel beams
 

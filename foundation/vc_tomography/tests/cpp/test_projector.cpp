@@ -91,6 +91,13 @@ static bool repeated_exposure() {
     // An identity response cancels the detector weight if the view is
     // downweighted by its reciprocal. Check the native direct interface.
     const Grid wide{{2, 8, 8}, {-2, -4, 0}, {1, 1, 1}, .5};
+    const auto centres = gaussian_lattice_grid(wide, 2);
+    if (centres.shape != std::array<int, 3>{1, 4, 4} || centres.origin[0] != -1.5) return false;
+    const Projector shared(a, restored, centres, train, vc_tomography::Device::CPU,
+                           1, {0}, 6, false, {.6, 0, .6, 0, 0, .6});
+    const JointScan continuous[] = {{shared, obs, weights}};
+    const auto density = gaussian_lattice_reconstruct(continuous, 2, .6, opt, &wide);
+    if (density.volume.size() != wide.voxels() || !(density.training_rms < std::sqrt(91./6))) return false;
     const Projector spectral(a, restored, wide, train, vc_tomography::Device::CPU, 1, {0});
     const JointScan data[] = {{spectral, obs, weights}};
     const std::vector<float> identity[] = {{1.f, 1.f}}, half[] = {{.5f}};

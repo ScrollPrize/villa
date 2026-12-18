@@ -199,6 +199,7 @@ struct Projector::Impl {
     detail::Array<kernel::Sum> sums;
     detail::Array<float> coarse;
     std::unique_ptr<kernel::spectral::Plan> spectral;
+    std::vector<double> gaussian_factor;
     std::mutex scratch;
 
     Impl(const Acquisition& acq, const Geometry& g, Grid lattice, const Detector& d, Device dev, int xy_bin,
@@ -230,6 +231,7 @@ struct Projector::Impl {
         if (!groups.empty()) {
             if (groups.size() != d.views.size()) throw Error("projector: expected one Fourier group per view");
             spectral = kernel::spectral::make(grid, rays, d.rows, groups, dev, taps, bidirectional, gaussian);
+            gaussian_factor = gaussian;
         }
         rows.put(host.data(), host.size());
         rays.rows = rows.data();
@@ -297,6 +299,9 @@ void Projector::filtered_backproject(const float* y, float* x, std::span<const f
 void Projector::expand_adjoint(const float* y, float* x, std::span<const float> gain, bool add,
                                const CoarseBackground* background) const {
     impl_->backproject(y, x, gain, add, background);
+}
+std::span<const double> kernel::GaussianAccess::factor(const Projector& p) {
+    return p.impl_->gaussian_factor;
 }
 kernel::Rays kernel::GaussianAccess::rays(const Projector& p) {
     if (p.uses_fourier() || p.xy_bin() != 1 || p.grid().slab_origins.size() > 1)

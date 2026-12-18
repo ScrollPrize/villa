@@ -24,11 +24,15 @@ struct GaussianLoss {
 GaussianLoss gaussian_loss(std::span<const JointScan>, std::span<const Gaussian>, double cutoff = 6,
                            bool cached_float = false, bool sampled = false, bool footprint = false);
 
-// Fit signed amplitudes of a regular 3D Gaussian lattice through the
-// sampled plans. Width is sigma in units of pitch. Project initial_volume
-// into the lattice, and return the fitted density on the original grid.
+// Centre a lattice of the given integer pitch on the input voxel grid.
+Grid gaussian_lattice_grid(const Grid&, int pitch);
+
+// Width is sigma in units of pitch. By default use sampled plans on
+// the volume grid. For shared Fourier Gaussians, supply plans on the
+// centre grid and pass the original volume grid of the first scan as
+// output_grid. The initial and returned densities use the volume grid.
 JointResult gaussian_lattice_reconstruct(std::span<const JointScan>, int pitch, double width,
-                                         const JointOptions& = {});
+                                         const JointOptions& = {}, const Grid* output_grid = nullptr);
 
 struct GaussianOptions {
     int iterations = 20;

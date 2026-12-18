@@ -67,12 +67,13 @@ std::vector<double> put_scans(std::span<const JointScan> scans, std::size_t coun
     return sums;
 }
 
-inline std::size_t check_joint(std::span<const JointScan> scans, const JointOptions& opt) {
+inline std::size_t check_joint(std::span<const JointScan> scans, const JointOptions& opt,
+                               const Grid* output_grid = nullptr) {
     const auto count = check_scans(scans);
     if (opt.iterations < 1 || !(std::isfinite(opt.ridge) && opt.ridge >= 0) ||
         !(std::isfinite(opt.ramp_limit) && opt.ramp_limit >= 1))
         throw Error("projector: invalid joint reconstruction options");
-    const auto& grid = scans.front().plan.grid();
+    const auto& grid = output_grid ? *output_grid : scans.front().plan.grid();
     check_initial(opt.initial_volume, grid.voxels());
     return count;
 }
