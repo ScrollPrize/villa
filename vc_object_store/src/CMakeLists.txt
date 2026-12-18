@@ -23,6 +23,7 @@ add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geo
     geometry/WindingField.cpp
     geometry/WindingSlab.cpp
     geometry/WindingMap.cpp
+    geometry/SheetPairing.cpp
     geometry/FiberCache.cpp
     geometry/FiberCachePoints.cpp
     Npz.cpp)
@@ -43,7 +44,7 @@ endif()
 
 if(VC_OBJECT_STORE_WITH_CUDA)
     # The CUDA solve of the local winding field (geometry/WindingField.hpp) and the fiber cache's device copy.
-    add_library(vc_winding_field_cuda STATIC geometry/WindingFieldCuda.cu geometry/WindingMapCuda.cu geometry/WindingFieldSelect.cu geometry/FiberCacheCuda.cu)
+    add_library(vc_winding_field_cuda STATIC geometry/WindingFieldCuda.cu geometry/WindingMapCuda.cu geometry/WindingFieldSelect.cu geometry/FiberCacheCuda.cu geometry/SheetPairingCuda.cu)
     set_target_properties(vc_winding_field_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
     target_include_directories(vc_winding_field_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include")
     target_link_libraries(vc_winding_field_cuda PRIVATE CUDA::cudart)

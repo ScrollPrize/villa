@@ -24,6 +24,8 @@ if(VC_BUILD_FIBERLETS OR VC_BUILD_APPS OR VC_BUILD_PYTHON)
     add_executable(vc_winding_stitch src/vc_winding_stitch.cpp)
     target_link_libraries(vc_winding_stitch PRIVATE vc_object_store::vc_objects vc_object_store::vc_geometry
         vc_reader::reader nlohmann_json::nlohmann_json)
+    add_executable(vc_tifxyz_half_thickness src/vc_tifxyz_half_thickness.cpp)
+    target_link_libraries(vc_tifxyz_half_thickness PRIVATE vc_object_store::vc_objects vc_object_store::vc_geometry vc_reader::reader nlohmann_json::nlohmann_json)
     add_executable(vc_winding_map src/vc_winding_map.cpp)
     target_link_libraries(vc_winding_map PRIVATE vc_object_store::vc_objects vc_object_store::vc_geometry
         vc_reader::reader nlohmann_json::nlohmann_json opencv_core opencv_imgcodecs opencv_imgproc)
