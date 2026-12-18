@@ -33,11 +33,24 @@ std::optional<SurfaceLocator::Hit> SurfaceLocator::locate(const QuadSurface& sur
     return Hit{residentHitPtr(surface.gridToPtr({0, 0}), hit->grid), hit->distance};
 }
 
+void SurfaceLocatorCache::trim(Clock::time_point now, std::size_t incoming) {
+    std::size_t kept = incoming;
+    for (const Entry& e : entries_) kept += e.vertices;
+    while (!entries_.empty() && kept > vertexBudget_) {
+        const auto oldest = std::min_element(entries_.begin(), entries_.end(),
+                                             [](const Entry& a, const Entry& b) { return a.lastUsed < b.lastUsed; });
+        if (now - oldest->lastUsed < busy_) break;
+        kept -= oldest->vertices;
+        entries_.erase(oldest);
+    }
+}
+
 std::shared_ptr<const SurfaceLocator> SurfaceLocatorCache::locatorFor(const QuadSurface& surface) {
     std::lock_guard lock(mutex_);
-    const auto now = Clock::now();
+    const auto now = clock_();
     // Read before the points: a later edit leaves a newer stamp.
     const std::uint64_t stamp = surface.pointsStamp();
+    std::size_t replaced = 0;
     auto entry = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.surface == &surface; });
     if (entry != entries_.end()) {
         // (The scale is a public member and can change without the stamp moving.)
@@ -53,16 +66,21 @@ std::shared_ptr<const SurfaceLocator> SurfaceLocatorCache::locatorFor(const Quad
             return entry->locator;
         }
         // Erased before its replacement is built, which can throw.
+        replaced = entry->vertices;
         entries_.erase(entry);
         entry = entries_.end();
     }
-    if (entries_.size() >= kCapacity)
-        entries_.erase(std::min_element(entries_.begin(), entries_.end(),
-                                        [](const Entry& a, const Entry& b) { return a.lastUsed < b.lastUsed; }));
+    const auto* points = surface.rawPointsPtr();
+    const std::size_t vertices = points ? points->total() : 0;
+    // Only what adds to the kept grids makes room: an edited surface replaces its own.
+    if (vertices > replaced) trim(now, vertices);
     auto locator = std::make_shared<SurfaceLocator>();
     locator->rebuild(surface);
     ++builds_;
-    entries_.push_back({&surface, stamp, surface.scale(), locator, now});
+    // The others waited on this build; it must not age them out of `busy`.
+    const auto spent = clock_() - now;
+    for (Entry& e : entries_) e.lastUsed += spent;
+    if (vertices > 0) entries_.push_back({&surface, stamp, surface.scale(), vertices, locator, now + spent});
     return locator;
 }
 
@@ -81,7 +99,7 @@ std::vector<std::optional<SurfaceLocator::Hit>> SurfaceLocatorCache::locate(cons
 
 void SurfaceLocatorCache::dropIdle(Clock::duration idle) {
     std::lock_guard lock(mutex_);
-    const auto now = Clock::now();
+    const auto now = clock_();
     std::erase_if(entries_, [&](const Entry& e) { return now - e.lastUsed >= idle; });
 }
 

@@ -152,12 +152,61 @@ TEST_CASE("bad input gets nothing; a changed scale or a new surface at an old ad
 
 TEST_CASE("the cache keeps the surfaces used most recently and lets go of idle ones") {
     std::vector<std::shared_ptr<QuadSurface>> surfaces;
-    for (int i = 0; i < int(SurfaceLocatorCache::kCapacity) + 1; ++i)
-        surfaces.push_back(std::make_shared<QuadSurface>(rolledSheet(6, 40 + i), cv::Vec2f(1, 1)));
-    // A B C A D lets go of B, not A.
-    SurfaceLocatorCache cache;
+    for (int i = 0; i < 4; ++i)
+        surfaces.push_back(std::make_shared<QuadSurface>(rolledSheet(6, 40), cv::Vec2f(1, 1)));
+    const std::size_t roomForThree = 3 * 6 * 40;
+    {
+        // One surface too many, all in use: A B C D, twice. None is rebuilt.
+        SurfaceLocatorCache busy(roomForThree, std::chrono::hours(1));
+        for (int round = 0; round < 2; ++round)
+            for (const int i : {0, 1, 2, 3}) CHECK(busy.locatorFor(*surfaces[i])->indexes(*surfaces[i]));
+        CHECK(busy.builds() == 4);
+        CHECK(busy.size() == 4);
+        // The same with slow builds: every reading of the clock is 600 ms later.
+        auto time = SurfaceLocatorCache::Clock::time_point{};
+        SurfaceLocatorCache slow(roomForThree, std::chrono::seconds(2),
+                                 [&] { return time += std::chrono::milliseconds(600); });
+        for (int round = 0; round < 2; ++round)
+            for (const int i : {0, 1, 2, 3}) (void)slow.locatorFor(*surfaces[i]);
+        CHECK(slow.builds() == 4);
+        // After a pause, with a status tick and a surface without points in between, still none is rebuilt.
+        time += std::chrono::seconds(5);
+        slow.dropIdle(std::chrono::hours(1));
+        (void)slow.locatorFor(QuadSurface(cv::Mat_<cv::Vec3f>(), cv::Vec2f(1, 1)));
+        CHECK(slow.size() == 4);
+        for (const int i : {0, 1, 2, 3}) (void)slow.locatorFor(*surfaces[i]);
+        CHECK(slow.builds() == 5);  // the four, and the empty one
+        // Nor after a pause and an edit of one of them: that one alone is rebuilt.
+        time += std::chrono::seconds(5);
+        (*surfaces[0]->rawPointsPtr())(0, 0)[2] += 1.f;
+        for (const int i : {0, 1, 2, 3}) (void)slow.locatorFor(*surfaces[i]);
+        CHECK(slow.builds() == 6);
+        // A new surface after a pause lets go of the two used longest ago.
+        time += std::chrono::seconds(5);
+        (void)slow.locatorFor(QuadSurface(rolledSheet(6, 40), cv::Vec2f(1, 1)));
+        CHECK(slow.size() == 3);
+        (void)slow.locatorFor(*surfaces[2]);
+        (void)slow.locatorFor(*surfaces[3]);
+        CHECK(slow.builds() == 7);
+        // The budget counts vertices: a surface as large as three lets go of three of four.
+        QuadSurface large(rolledSheet(18, 40), cv::Vec2f(1, 1));
+        SurfaceLocatorCache sized(4 * 6 * 40, std::chrono::seconds(0));
+        for (const int i : {0, 1, 2, 3}) (void)sized.locatorFor(*surfaces[i]);
+        CHECK(sized.size() == 4);
+        (void)sized.locatorFor(large);
+        CHECK(sized.size() == 2);
+        (void)sized.locatorFor(*surfaces[3]);
+        CHECK(sized.builds() == 5);
+        // A surface larger than the whole budget is still kept when nothing else is.
+        SurfaceLocatorCache small(10);
+        (void)small.locatorFor(*surfaces[0]);
+        (void)small.locatorFor(*surfaces[0]);
+        CHECK(small.builds() == 1);
+    }
+    // None in use: A B C A D lets go of B, not A.
+    SurfaceLocatorCache cache(roomForThree, std::chrono::seconds(0));
     for (const int i : {0, 1, 2, 0, 3}) (void)cache.locatorFor(*surfaces[i]);
-    CHECK(cache.size() == SurfaceLocatorCache::kCapacity);
+    CHECK(cache.size() == 3);
     CHECK(cache.builds() == 4);
     (void)cache.locatorFor(*surfaces[0]);
     CHECK(cache.builds() == 4);
@@ -166,7 +215,7 @@ TEST_CASE("the cache keeps the surfaces used most recently and lets go of idle o
 
     const auto held = cache.locatorFor(*surfaces[0]);
     cache.dropIdle(std::chrono::hours(1));
-    CHECK(cache.size() == SurfaceLocatorCache::kCapacity);
+    CHECK(cache.size() == 3);
     cache.dropIdle(std::chrono::seconds(0));
     CHECK(cache.size() == 0);
     CHECK(held->indexes(*surfaces[0]));  // one handed out stays usable

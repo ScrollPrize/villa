@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <utility>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -28,30 +30,47 @@ private:
 // index serves at no cost while the surface's pointsStamp() stands. Once the
 // stamp has moved, the grid is compared with the indexed copy: equal, the index
 // is kept; different, it is rebuilt.
+//
+// A locator used within `busy` belongs to a surface on screen and is never let
+// go of, so no number of displayed surfaces makes them rebuild each other's
+// index. The others are let go of, longest unused first, while the kept grids
+// exceed a budget of vertices. Time spent building an index ages no one.
 class SurfaceLocatorCache {
 public:
     using Clock = std::chrono::steady_clock;
+    // Three 20-million-vertex fits, about 260 MB each.
+    static constexpr std::size_t kVertexBudget = 64'000'000;
+    explicit SurfaceLocatorCache(std::size_t vertexBudget = kVertexBudget,
+                                 Clock::duration busy = std::chrono::seconds(1),
+                                 std::function<Clock::time_point()> clock = Clock::now)
+        : vertexBudget_(vertexBudget), busy_(busy), clock_(std::move(clock)) {}
     [[nodiscard]] std::shared_ptr<const SurfaceLocator> locatorFor(const QuadSurface& surface);
     // Where each of `points` lies on `surface`; nothing for non-finite input or a negative tolerance.
     [[nodiscard]] std::vector<std::optional<SurfaceLocator::Hit>> locate(const QuadSurface& surface,
                                                                          const std::vector<cv::Vec3f>& points,
                                                                          float tolerance);
-    // Release the locators not asked for within `idle`.
+    // Release the locators not asked for within `idle`. (Not those over the budget: after a
+    // pause the same surfaces are queried again, and each would then push out the next.)
     void dropIdle(Clock::duration idle);
     // Counters, for tests.
     [[nodiscard]] std::size_t builds() const;
     [[nodiscard]] std::size_t comparisons() const;
     [[nodiscard]] std::size_t size() const;
-    static constexpr std::size_t kCapacity = 3;
 private:
     // `surface` is a key only, never dereferenced; the stamp tells surfaces at one address apart.
     struct Entry {
         const QuadSurface* surface;
         std::uint64_t stamp;
         cv::Vec2f scale;
+        std::size_t vertices;
         std::shared_ptr<const SurfaceLocator> locator;
         Clock::time_point lastUsed;
     };
+    // Let go of locators not in use, longest unused first, while the kept grids and `incoming` exceed the budget.
+    void trim(Clock::time_point now, std::size_t incoming);
+    const std::size_t vertexBudget_;
+    const Clock::duration busy_;
+    const std::function<Clock::time_point()> clock_;
     mutable std::mutex mutex_;
     std::vector<Entry> entries_;
     std::size_t builds_ = 0, comparisons_ = 0;
