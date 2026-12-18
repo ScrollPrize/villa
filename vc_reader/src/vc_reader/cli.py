@@ -36,10 +36,17 @@ def main(argv=None):
             p.add_argument('--label-set')
         if name == 'volumes':
             p.add_argument('--resolution', type=float, help='full-resolution or pyramid-level voxel spacing in micrometers')
-            p.add_argument('--rel-tol', type=float, default=DEFAULT_RESOLUTION_REL_TOL)
+            p.add_argument('--rel-tol', type=float, default=None,
+                           help=f'relative tolerance for --resolution (default {DEFAULT_RESOLUTION_REL_TOL})')
             p.add_argument('--resolve', action='store_true', help='verify candidates against storage headers')
     args = parser.parse_args(argv)
-    try:
+try:
+        if getattr(args, 'resolve', False) and args.resolution is None:
+            raise ValueError('--resolve requires --resolution')
+        if getattr(args, 'rel_tol', None) is not None and args.resolution is None:
+            raise ValueError('--rel-tol requires --resolution')
+        if getattr(args, 'label_set', None) is not None and not args.label_set.strip():
+            raise ValueError('--label-set must not be empty')
         if args.command == 'compress-cache':
             from .reader.cache_conversion import compress_cache
             compress_cache(args.root, workers=args.workers, dry_run=args.dry_run, report=args.report)
@@ -56,7 +63,8 @@ def main(argv=None):
             values = getattr(scroll, args.command).filter(include_superseded=args.include_superseded)
             if args.command == 'volumes':
                 if args.resolution is not None:
-                    values = values.at_resolution(args.resolution, rel_tol=args.rel_tol)
+                    rel_tol = DEFAULT_RESOLUTION_REL_TOL if args.rel_tol is None else args.rel_tol
+                    values = values.at_resolution(args.resolution, rel_tol=rel_tol)
                     if args.resolve:
                         values = [v.resolve() for v in values]
                     rows = [['scroll', 'volume', 'level', 'estimated um', 'verified']]
