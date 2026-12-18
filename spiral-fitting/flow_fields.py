@@ -687,6 +687,35 @@ def _adopt_accumulated_grads_(pairs):
             param.grad.add_(grad)
 
 
+class _GatherCorners(torch.autograd.Function):
+    # Reads the four lattice corners field[:, z, flat] exactly as indexing
+    # does, but its backward adds the incoming gradients into one persistent
+    # accumulator with index_add_, instead of materialising a dense
+    # lattice-sized gradient (fill_ + index_put_ + add_) per indexing call.
+    @staticmethod
+    def forward(ctx, leaf, stage, z_lo, z_hi, flat_lo, flat_hi, acc):
+        slab = leaf[stage]
+        ctx.stage, ctx.acc, ctx.total_phi = stage, acc, slab.shape[-1]
+        ctx.save_for_backward(z_lo, z_hi, flat_lo, flat_hi)
+        return (slab[:, z_lo, flat_lo], slab[:, z_lo, flat_hi],
+                slab[:, z_hi, flat_lo], slab[:, z_hi, flat_hi])
+
+    @staticmethod
+    def backward(ctx, g00, g01, g10, g11):
+        z_lo, z_hi, flat_lo, flat_hi = ctx.saved_tensors
+        # Scatter into the whole buffer, not a view of the stage: before
+        # macOS 15, MPS drops in-place writes to views with a storage offset.
+        acc = ctx.acc
+        channels = acc.shape[1]
+        rows = (ctx.stage * channels
+                + torch.arange(channels, device=acc.device)) * acc[0, 0].numel()
+        flat = acc.view(1, -1)
+        for g, z, f in ((g00, z_lo, flat_lo), (g01, z_lo, flat_hi),
+                        (g10, z_hi, flat_lo), (g11, z_hi, flat_hi)):
+            flat.index_add_(1, (rows[:, None] + (z * ctx.total_phi + f)).view(-1), g.reshape(1, -1))
+        return (None,) * 7
+
+
 class _DirectSampledFlowField(nn.Module):
 
     # Base for flow fields whose parameter lattices are sampled directly at
@@ -874,9 +903,12 @@ class CylindricalFlowField(_DirectSampledFlowField):
         self._lr_scatter_acc = None
         self._hr_scatter_acc = None
         self._pending_fused = False
+        # Persistent leaf-gradient accumulators of the eager backward.
+        self._cyl_accs = None
+        self._cyl_acc_armed = False
 
     @staticmethod
-    def _sample_lattice(field, ring_num_phi, ring_offsets, normalised_zyx):
+    def _sample_lattice(field, ring_num_phi, ring_offsets, normalised_zyx, gather=None):
         # field :: 3, nz, total_phi -- rings packed end-to-end along the last axis
         # ring_num_phi :: nr (long) -- per-ring phi cell counts
         # ring_offsets :: nr+1 (long) -- cumulative ring start offsets in the flat phi axis
@@ -907,10 +939,13 @@ class CylindricalFlowField(_DirectSampledFlowField):
             frac_phi = (phi_cont - phi_lo_floor).unsqueeze(0)
             flat_lo = offset_r + phi_lo
             flat_hi = offset_r + phi_hi
-            v00 = field[:, z_lo, flat_lo]
-            v01 = field[:, z_lo, flat_hi]
-            v10 = field[:, z_hi, flat_lo]
-            v11 = field[:, z_hi, flat_hi]
+            if gather is not None:
+                v00, v01, v10, v11 = gather(z_lo, z_hi, flat_lo, flat_hi)
+            else:
+                v00 = field[:, z_lo, flat_lo]
+                v01 = field[:, z_lo, flat_hi]
+                v10 = field[:, z_hi, flat_lo]
+                v11 = field[:, z_hi, flat_hi]
             v0 = v00 + (v01 - v00) * frac_phi
             v1 = v10 + (v11 - v10) * frac_phi
             return v0 + (v1 - v0) * frac_z
@@ -933,7 +968,25 @@ class CylindricalFlowField(_DirectSampledFlowField):
         n0_hr = int(self._hr_num_phi[0])
         lr_field = torch.cat([torch.zeros_like(lr_field[..., :n0_lr]), lr_field[..., n0_lr:]], dim=-1)
         hr_field = torch.cat([torch.zeros_like(hr_field[..., :n0_hr]), hr_field[..., n0_hr:]], dim=-1)
-        return self._maybe_cut_field_leaves((lr_field, hr_field))
+        leaves = self._maybe_cut_field_leaves((lr_field, hr_field))
+        # Training with this class's own trilinear sampler: the corner reads
+        # scatter their gradients into persistent accumulators (see
+        # _GatherCorners) that become the leaves' gradients in
+        # apply_accumulated_field_grad.
+        # A sampler built under no_grad keeps what an earlier backward left.
+        if torch.is_grad_enabled():
+            self._cyl_acc_armed = False
+        if (torch.is_grad_enabled() and type(self)._sample_lattice is CylindricalFlowField._sample_lattice
+                and leaves[0].requires_grad and leaves[1].requires_grad):
+            accs = self._cyl_accs
+            if accs is None or any((a.shape, a.dtype, a.device) != (l.shape, l.dtype, l.device)
+                                   for a, l in zip(accs, leaves)):
+                self._cyl_accs = tuple(torch.zeros_like(l.detach()) for l in leaves)
+            else:
+                accs[0].zero_()
+                accs[1].zero_()
+            self._cyl_acc_armed = True
+        return leaves
 
     def _make_sampler(self, lr_field, hr_field, stage):
         # Velocity sampler for one slab of the pinned fields: normalised zyx
@@ -945,6 +998,20 @@ class CylindricalFlowField(_DirectSampledFlowField):
         lr_offsets = self._lr_offsets
         hr_num_phi = self._hr_num_phi
         hr_offsets = self._hr_offsets
+
+        if self._cyl_acc_armed and lr_field.requires_grad and hr_field.requires_grad:
+            acc_lr, acc_hr = self._cyl_accs
+
+            def sample_acc(normalised_zyx):
+                g_lr = lambda zl, zh, fl, fh: _GatherCorners.apply(
+                    lr_field, stage, zl, zh, fl, fh, acc_lr)
+                g_hr = lambda zl, zh, fl, fh: _GatherCorners.apply(
+                    hr_field, stage, zl, zh, fl, fh, acc_hr)
+                return (
+                    sample_lattice(lr_slab.detach(), lr_num_phi, lr_offsets, normalised_zyx, g_lr)
+                    + sample_lattice(hr_slab.detach(), hr_num_phi, hr_offsets, normalised_zyx, g_hr)
+                )
+            return sample_acc
 
         def sample(normalised_zyx):
             return (
@@ -1035,6 +1102,10 @@ class CylindricalFlowField(_DirectSampledFlowField):
         return self._lr_scatter_acc, self._hr_scatter_acc
 
     def apply_accumulated_field_grad(self):
+        if self._cyl_acc_armed and self._pending_field_graphs:
+            for (_, leaf), acc in zip(self._pending_field_graphs, self._cyl_accs):
+                leaf.grad = acc
+        self._cyl_acc_armed = False
         if self._pending_fused:
             self._pending_fused = False
             if self._cubic:
