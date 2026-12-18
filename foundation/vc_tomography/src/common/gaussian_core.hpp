@@ -8,6 +8,7 @@ constexpr double sqrt_tau = 2.5066282746310005024;
 
 template <class T> struct Vec {
     T x, y, z;
+    HR_HD Vec operator+(Vec b) const { return {x + b.x, y + b.y, z + b.z}; }
     HR_HD Vec operator-(Vec b) const { return {x - b.x, y - b.y, z - b.z}; }
     HR_HD Vec operator*(T a) const { return {a * x, a * y, a * z}; }
     HR_HD T dot(Vec b) const { return x * b.x + y * b.y + z * b.z; }
@@ -43,10 +44,14 @@ struct Frame {
     Vector u, v, t;
     double shift_lo, shift_hi, v_lo, v_hi;
 };
+struct Site { float u, v, speed; };
 struct Prepare {
     Rays rays;
     Frame* frames;
-    HR_HD void operator()(std::size_t i) const {
+    Site* sites;
+    Vector spacing;
+    HR_HD void operator()(std::size_t i) const { frames[i] = partial(i, 0, 1); }
+    HR_HD Frame partial(std::size_t i, int lane, int stride) const {
         const Row& row = rays.rows[i];
         const auto a = vec(row.dx), b = vec(row.dy), c = vec(row.d);
         const double det = a.dot(b.cross(c));
@@ -55,14 +60,21 @@ struct Prepare {
             f.u = b.cross(c) * (1 / det);
             f.v = c.cross(a) * (1 / det);
             f.t = a.cross(b) * (1 / det);
-            for (int j = 0; j < rays.cols; ++j) {
+            for (int j = lane; j < rays.cols; j += stride) {
                 // Polynomial distortion and the sub-column quadrature
                 // indices are exactly those used by subray().
                 for (int k = 0; k < rays.across; ++k) {
                     const double x = j + ((k + .5) / rays.across - .5);
                     const auto o = detector_offset(rays, row, ::fma(x, rays.step, row.col));
+                    if (sites) {
+                        const auto offset = a * o.u + b * o.v;
+                        const auto dir = c - offset * rays.divergence;
+                        const Vector step{dir.x*spacing.x, dir.y*spacing.y, dir.z*spacing.z};
+                        sites[(i*rays.cols+j)*rays.across+k] = {
+                            float(o.u-(row.col-rays.middle)), float(o.v-row.v), float(::sqrt(step.norm2()))};
+                    }
                     const double shift = j - o.u / rays.step;
-                    if (j == 0 && k == 0) {
+                    if (j == lane && k == 0) {
                         f.shift_lo = f.shift_hi = shift;
                         f.v_lo = f.v_hi = o.v;
                     }
@@ -73,7 +85,7 @@ struct Prepare {
                 }
             }
         }
-        frames[i] = f;
+        return f;
     }
 };
 
@@ -104,8 +116,8 @@ struct Cache {
 // Raw moments in the component's local coordinates. The extra term
 // d d^T inv is the conditional covariance along a line. For a sample
 // at a single voxel only the point contributes.
-template<class T>
-HR_HD void accumulate_moments(Gaussian& m, double s, Vec<T> h, Vec<T> d, T inv) {
+template<class T, class M, class S>
+HR_HD void accumulate_moments(M& m, S s, Vec<T> h, Vec<T> d, T inv) {
     m.v[0] += s;
     m.v[1] += s * h.x; m.v[2] += s * h.y; m.v[3] += s * h.z;
     m.v[4] += s * (h.x*h.x + d.x*d.x*inv);
@@ -128,6 +140,7 @@ struct Projection {
     const double* error;
     Vector origin;
     const LocalRay* lines;
+    const Site* sites;
 
     HR_HD Range span(const Component& c, std::size_t i, Vector center) const {
         const Range all{0, rays.cols};
@@ -170,10 +183,55 @@ struct Projection {
         }
     }
 
+    // At the component's depth the ray through (u0,v0) hits its centre.
+    // Moving (du,dv) on the distorted detector moves this point by
+    // (1-k*t)*s and the direction by -k*s in whitened coordinates.
+    template<bool Gradient>
+    HR_HD bool footprint(const Component& c, std::size_t i, Range range, Gaussian& m, Sum* tile) const {
+        const auto& f = frames[i];
+        const auto& r = rays.rows[i];
+        const auto center = vec(c.g.v+1) - vec(r.p);
+        const double den = 1 - rays.divergence*f.t.dot(center);
+        if (f.t.norm2() == 0 || ::fabs(den) < .01) return false;
+        const double u = f.u.dot(center)/den, v = f.v.dot(center)/den;
+        const float u0 = float(u-(r.col-rays.middle)), v0 = float(v-r.v);
+        const auto dx = vec(r.dx), dy = vec(r.dy);
+        const Local a = local(c.whiten(dx)), b = local(c.whiten(dy));
+        const Local d0 = local(c.whiten(vec(r.d) - (dx*u + dy*v)*rays.divergence));
+        const auto first = sites+i*rays.cols*rays.across;
+        const auto offset = (i/rays.along)*rays.cols;
+        struct { float v[10]; } moment{};
+        const float limit = float(cutoff*cutoff);
+        const double scale = length*c.g.v[0]/unit;
+        for (int j = range.begin; j < range.end; ++j) {
+            const auto pixel = offset+j;
+            if constexpr (Gradient) if (!error[pixel]) continue;
+            float sum = 0;
+            for (int k = 0; k < rays.across; ++k) {
+                const auto site = first[std::size_t(j)*rays.across+k];
+                const auto s = a*(site.u-u0) + b*(site.v-v0);
+                const auto d = d0 - s*float(rays.divergence);
+                const float inv = 1.f / d.norm2();
+                const auto h = (s - d*(s.dot(d)*inv))*float(den);
+                const float q = h.norm2();
+                if (q > limit) continue;
+                const float value = site.speed*::sqrtf(inv)*::expf(-.5f*q);
+                if constexpr (Gradient) accumulate_moments(moment, value*float(error[pixel]), h, d, inv);
+                else sum += value;
+            }
+            if constexpr (!Gradient) if (sum) scatter(tile ? tile+j : sums+pixel,scale*sum);
+        }
+        if constexpr (Gradient)
+            for (int k = 0; k < 10; ++k) m.v[k] += moment.v[k]*length;
+        return true;
+    }
+
     template <bool Gradient>
-    HR_HD void row(const Component& c, std::size_t i, Gaussian& m) const {
+    HR_HD void row(const Component& c, std::size_t i, Gaussian& m, Sum* tile = nullptr) const {
         const Vector center = vec(c.g.v + 1);
         const auto range = span(c, i, center - vec(rays.rows[i].p));
+        if (range.end <= range.begin) return;
+        if (sites && footprint<Gradient>(c,i,range,m,tile)) return;
         const auto offset = (i / rays.along) * rays.cols;
         const int sample = int(i % rays.along) * rays.across;
         if (lines) {

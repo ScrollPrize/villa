@@ -457,6 +457,17 @@ Detector sums use fixed-point accumulation and the gradient reduction uses
 double precision. Use the default double-precision evaluation to check
 held-out predictions, especially on large grids or with very narrow axes.
 
+For overlapping components, `footprint=True` on `forward_gaussians`,
+`gaussian_loss` or `fit_gaussians` caches distorted detector offsets and
+physical ray speeds (12 bytes per subray). It projects each centre into
+each instantaneous row in double precision, then evaluates the line
+integral and partial derivatives using float32 offsets relative to that
+centre. Each column retains its own beam direction. Detector sums use
+fixed-point accumulation and row derivatives are combined in double
+precision. This mode requires a positive cutoff and is mutually exclusive
+with `cached_float` and `sampled`. For widely dispersed components compare
+against `cached_float` on the target workload.
+
 #### Fitting through a sampled 3D volume
 
 For large component counts, set `GaussianOptions::sampled` or pass

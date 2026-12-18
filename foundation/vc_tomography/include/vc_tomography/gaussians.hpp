@@ -13,7 +13,8 @@ struct Gaussian {
 // Analytic integral on each calibrated line, averaged over detector and
 // exposure samples. Each component extends beyond the rendering grid.
 // Skip rays farther than cutoff standard deviations, or use 0 for all rays.
-std::vector<float> project_gaussians(const Projector&, std::span<const Gaussian>, double cutoff = 6);
+std::vector<float> project_gaussians(const Projector&, std::span<const Gaussian>, double cutoff = 6,
+                                     bool cached_float = false, bool footprint = false);
 std::vector<float> gaussian_volume(const Grid&, std::span<const Gaussian>, Device = Device::CPU, double cutoff = 6);
 
 struct GaussianLoss {
@@ -21,7 +22,7 @@ struct GaussianLoss {
     std::vector<Gaussian> gradient;  // derivatives in the input layout
 };
 GaussianLoss gaussian_loss(std::span<const JointScan>, std::span<const Gaussian>, double cutoff = 6,
-                           bool cached_float = false, bool sampled = false);
+                           bool cached_float = false, bool sampled = false, bool footprint = false);
 
 // Fit signed amplitudes of a regular 3D Gaussian lattice through the
 // sampled plans. Width is sigma in units of pitch. Project initial_volume
@@ -46,6 +47,7 @@ struct GaussianOptions {
     // Sample the mixture on the shared grid, then apply each plan and its
     // transpose. Supports Fourier plans. Incompatible with cached_float.
     bool sampled = false;
+    bool footprint = false;
 };
 struct GaussianResult {
     std::vector<Gaussian> components;

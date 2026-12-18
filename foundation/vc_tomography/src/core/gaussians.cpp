@@ -165,13 +165,21 @@ class Sampled {
 // line searches. Only the component table, moments and scalar costs move.
 class Block {
   public:
-    Block(const Projector& plan, double cutoff, bool cached_float = false) : device(plan.device()), pixels(plan.pixels()) {
+    Block(const Projector& plan, double cutoff, bool cached_float = false, bool footprint = false) : device(plan.device()), pixels(plan.pixels()) {
         const auto& grid = plan.grid();
         p.rays = GaussianAccess::rays(plan);
         p.rows = pixels / p.rays.cols * p.rays.along;
         p.spacing = vec(grid.spacing.data());
         p.length = sqrt_tau * grid.length_unit / (p.rays.along * p.rays.across);
         p.cutoff = cutoff;
+        if (footprint) {
+            if (cached_float || !cutoff)
+                throw Error("footprint requires a positive cutoff and cannot use cached_float");
+            const std::size_t samples = p.rays.along * p.rays.across;
+            if (pixels > PTRDIFF_MAX / sizeof(Site) / samples) throw Error("Gaussian footprint cache too large");
+            sites.ensure(pixels * samples);
+            p.sites = sites.data();
+        }
         if (cached_float) {
             const std::size_t samples = p.rays.along * p.rays.across;
             if (pixels > PTRDIFF_MAX / sizeof(LocalRay) / samples) throw Error("Gaussian ray cache too large");
@@ -185,7 +193,7 @@ class Block {
         if (cutoff) {
             frames.ensure(p.rows);
             p.frames = frames.data();
-            VC_TOMOGRAPHY_ON(device, run, Prepare{p.rays, frames.data()}, p.rows);
+            VC_TOMOGRAPHY_ON(device, run, Prepare{p.rays, frames.data(), sites.data(), p.spacing}, p.rows);
         }
     }
     void load(const JointScan& scan) {
@@ -217,8 +225,9 @@ class Block {
         VC_TOMOGRAPHY_ON(device, run, f, lanes);
         if (!gradient.empty()) {
             const auto n = gradient.size();
-            const auto groups = device == Device::CPU ? 64u : 2048u;
-            const int parts = int(std::min({std::size_t(64), (groups+n-1)/n, (p.rows+127)/128}));
+            const bool tiled = p.sites && n >= 128 && device == Device::CUDA;
+            const auto groups = device == Device::CPU ? 64u : (tiled ? 131072u : 2048u);
+            const int parts = int(std::min({std::size_t(64), (groups+n-1)/n, tiled ? (p.rows+7)/8 : (p.rows+127)/128}));
             moments.ensure(n * parts);
             VC_TOMOGRAPHY_ON(device, moments, p, n, parts, moments.data());
             values.resize(n * parts);
@@ -235,6 +244,7 @@ class Block {
     Projection p{};
     double bound;
     Array<Frame> frames{device};
+    Array<Site> sites{device};
     Array<LocalRay> lines{device};
     Array<Sum> sums{device};
     Array<float> target{device}, weight{device};
@@ -246,15 +256,16 @@ class Block {
 
 class Objective {
   public:
-    Objective(std::span<const JointScan> scans, double cutoff, bool cached_float, bool sampled)
+    Objective(std::span<const JointScan> scans, double cutoff, bool cached_float, bool sampled, bool footprint)
         : mix(scans.front().plan.device()) {
         if (sampled) {
+            if (footprint) throw Error("footprint cannot be combined with sampled Gaussian fitting");
             if (cached_float) throw Error("cached_float cannot be combined with sampled Gaussian fitting");
             field = std::make_unique<Sampled>(scans, cutoff);
             return;
         }
         for (const auto& scan : scans) {
-            auto& b = blocks.emplace_back(std::make_unique<Block>(scan.plan, cutoff, cached_float));
+            auto& b = blocks.emplace_back(std::make_unique<Block>(scan.plan, cutoff, cached_float, footprint));
             b->load(scan);
         }
     }
@@ -278,7 +289,7 @@ class Objective {
 class Fit final : public ceres::FirstOrderFunction {
   public:
     Fit(std::span<const JointScan> scans, std::span<const Gaussian> seed, const GaussianOptions& o)
-        : initial(seed), opt(o), objective(scans, o.cutoff, o.cached_float, o.sampled), g(seed.size()), gradient(seed.size()) {}
+        : initial(seed), opt(o), objective(scans, o.cutoff, o.cached_float, o.sampled, o.footprint), g(seed.size()), gradient(seed.size()) {}
     int NumParameters() const override { return int(10 * initial.size()); }
     void unpack(const double* x) const {
         for (std::size_t i = 0; i < initial.size(); ++i, x += 10) {
@@ -338,11 +349,11 @@ static std::vector<float> render(const Grid& grid, std::span<const Gaussian> g, 
 }  // namespace kernel::gauss
 
 namespace gauss = kernel::gauss;
-std::vector<float> project_gaussians(const Projector& plan, std::span<const Gaussian> g, double cutoff) {
+std::vector<float> project_gaussians(const Projector& plan, std::span<const Gaussian> g, double cutoff, bool cached_float, bool footprint) {
     gauss::check(g, cutoff);
     gauss::Mixture m(plan.device());
     m.set(g);
-    gauss::Block block(plan, cutoff);
+    gauss::Block block(plan, cutoff, cached_float, footprint);
     block.forward(m);
     return block.result();
 }
@@ -353,10 +364,10 @@ std::vector<float> gaussian_volume(const Grid& grid, std::span<const Gaussian> g
     return gauss::render(grid, g, device, cutoff);
 }
 GaussianLoss gaussian_loss(std::span<const JointScan> scans, std::span<const Gaussian> g, double cutoff,
-                           bool cached_float, bool sampled) {
+                           bool cached_float, bool sampled, bool footprint) {
     kernel::check_scans(scans);
     gauss::check(g, cutoff);
-    gauss::Objective obj(scans, cutoff, cached_float, sampled);
+    gauss::Objective obj(scans, cutoff, cached_float, sampled, footprint);
     GaussianLoss result;
     result.gradient.resize(g.size());
     result.cost = obj.evaluate(g, result.gradient);

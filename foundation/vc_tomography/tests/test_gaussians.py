@@ -55,6 +55,7 @@ def test_integrals_render_and_support(device):
     ref = analytic(ac, geom, grid(), d, g)
     np.testing.assert_allclose(op.forward_gaussians(g, 0), ref, atol=7.e-9, rtol=7.e-8)
     np.testing.assert_allclose(op.forward_gaussians(g), ref, atol=9.e-9, rtol=7.e-8)
+    np.testing.assert_allclose(op.forward_gaussians(g, footprint=True), ref, atol=2.e-7, rtol=3.e-6)
     np.testing.assert_array_equal(op.forward_gaussians(g), op.forward_gaussians(g))
     xyz = np.indices(grid().shape)[::-1].reshape(3, -1).T
     expected = np.zeros(len(xyz))
@@ -63,6 +64,32 @@ def test_integrals_render_and_support(device):
         expected += row[0] * np.exp(-.5 * np.sum((q @ precision(row)) * q, axis=1))
     vol = P.gaussian_volume(grid(), g, device=device)
     np.testing.assert_allclose(vol, expected.reshape(vol.shape), atol=1.e-8, rtol=1.e-7)
+
+
+@pytest.mark.parametrize("device", tomo.devices())
+def test_footprint_batches(device):
+    ac, geom = complex_geometry()
+    geom["motion"][1].update(roll=.015, log_magnification=.001, radial=.12, decenter_x=.08)
+    d = P.Detector(views(range(0, 64, 5)), (16, 44), samples=(1, 2, 2), exposure=[.65, .83])
+    op = P.Projector(ac, geom, grid(), d, device=device)
+    rng = np.random.default_rng(121)
+    g = mixture()[np.arange(257) % 2]
+    g[:, 1:4] += rng.normal(size=(len(g), 3))
+    measured = rng.normal(size=d.shape).astype("f")
+    weights = rng.uniform(size=d.shape).astype("f")
+    weights[:, :, 4:8] = 0
+    measured[weights == 0] = np.nan
+    scans = [P.JointScan(op, measured, weights)]
+    y = op.forward_gaussians(g, footprint=True)
+    np.testing.assert_array_equal(y, op.forward_gaussians(g, footprint=True))
+    np.testing.assert_allclose(y, op.forward_gaussians(g), atol=4.e-6, rtol=3.e-6)
+    cost, grad = P.gaussian_loss(scans, g)
+    approx, derivative = P.gaussian_loss(scans, g, footprint=True)
+    assert approx == pytest.approx(cost, rel=2.e-6)
+    assert np.linalg.norm(grad-derivative) < 1.e-5 * np.linalg.norm(grad)
+    for invalid in (dict(cutoff=0), dict(cached_float=True), dict(sampled=True)):
+        with pytest.raises(ValueError, match="footprint"):
+            P.gaussian_loss(scans, g, footprint=True, **invalid)
 
 
 @pytest.mark.parametrize("device", tomo.devices())

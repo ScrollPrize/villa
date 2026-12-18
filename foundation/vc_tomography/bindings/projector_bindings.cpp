@@ -130,14 +130,14 @@ void bind_projector(nb::module_& m) {
         .def_prop_ro("uses_fourier", [](const Operator& op) { return op.plan.uses_fourier(); })
         .def_prop_ro("xy_bin", [](const Operator& op) { return op.plan.xy_bin(); })
         .def("forward", [](const Operator& op, py::HostIn x) { return op.apply(x, false, false); }, "volume"_a)
-        .def("forward_gaussians", [](const Operator& op, Table table, double cutoff) {
+        .def("forward_gaussians", [](const Operator& op, Table table, double cutoff, bool cached_float, bool footprint) {
             std::vector<float> out;
             {
                 nb::gil_scoped_release release;
-                out = project_gaussians(op.plan, components(table), cutoff);
+                out = project_gaussians(op.plan, components(table), cutoff, cached_float, footprint);
             }
             return array(std::move(out), op.sinogram);
-        }, "components"_a, "cutoff"_a = 6.)
+        }, "components"_a, "cutoff"_a = 6., "cached_float"_a = false, "footprint"_a = false)
         .def("transmission", [](const Operator& op, py::HostIn x) { return op.apply(x, false, true); }, "volume"_a)
         .def("predict", [](const Operator& op, py::HostIn x) {
             py::require(py::shape_of(x) == op.volume, "projector: input shape does not match plan");
@@ -176,23 +176,23 @@ void bind_projector(nb::module_& m) {
         return array(std::move(out), shape(grid));
     });
     m.def("projection_gaussian_loss", [blocks](const std::vector<Scan>& inputs, Table table, double cutoff,
-                                               bool cached_float, bool sampled) {
+                                               bool cached_float, bool sampled, bool footprint) {
         const auto scans = blocks(inputs);
         GaussianLoss result;
         {
             nb::gil_scoped_release release;
-            result = gaussian_loss(scans, components(table), cutoff, cached_float, sampled);
+            result = gaussian_loss(scans, components(table), cutoff, cached_float, sampled, footprint);
         }
         return nb::make_tuple(result.cost, component_table(result.gradient));
     });
     m.def("projection_fit_gaussians", [blocks](const std::vector<Scan>& inputs, Table table, int iterations,
-        double cutoff, double position, double shape, double peak, bool positive, bool cached_float, bool sampled) {
+        double cutoff, double position, double shape, double peak, bool positive, bool cached_float, bool sampled, bool footprint) {
         const auto scans = blocks(inputs);
         GaussianResult result;
         {
             nb::gil_scoped_release release;
             result = fit_gaussians(scans, components(table),
-                                   {iterations, cutoff, position, shape, peak, positive, cached_float, sampled});
+                                   {iterations, cutoff, position, shape, peak, positive, cached_float, sampled, footprint});
         }
         nb::dict out;
         out["components"] = component_table(result.components);

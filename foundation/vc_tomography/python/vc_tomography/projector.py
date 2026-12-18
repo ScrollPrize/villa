@@ -309,20 +309,21 @@ def gaussian_volume(grid, components, *, device="auto", cutoff=6.):
     return _core.projection_gaussian_volume(grid, np.ascontiguousarray(components, dtype=np.float64), device, cutoff)
 
 
-def gaussian_loss(scans, components, *, cutoff=6., cached_float=False, sampled=False):
+def gaussian_loss(scans, components, *, cutoff=6., cached_float=False, sampled=False, footprint=False):
     """Return half the weighted sum of squared line errors and its (n, 10) gradient.
 
     By default use unbinned ray plans. With sampled=True, evaluate each
     plan on gaussian_volume and differentiate through its adjoint and the
     sampling step. The active set at the cutoff is held fixed. Use
-    cutoff=0 for smooth checks.
+    cutoff=0 for smooth checks. For positive cutoffs, footprint=True
+    reuses projected centres and float32 detector offsets (see fit_gaussians).
     """
     return _core.projection_gaussian_loss(list(scans), np.ascontiguousarray(components, dtype=np.float64),
-                                           cutoff, cached_float, sampled)
+                                           cutoff, cached_float, sampled, footprint)
 
 
 def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2., shape_limit=1.,
-                  peak_scale=1., positive=False, cached_float=False, sampled=False):
+                  peak_scale=1., positive=False, cached_float=False, sampled=False, footprint=False):
     """Fit an anisotropic Gaussian mixture directly to one or more JointScan inputs.
 
     Use the component layout in gaussian_volume and registered plans.
@@ -336,12 +337,15 @@ def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2.
     unbinned ray plans. For large mixtures, sampled=True evaluates the
     density on the grid and accepts Fourier or ray plans. This clips the
     tails at the grid boundary and is incompatible with cached_float.
+    footprint=True caches 12 bytes per subray and evaluates float32
+    offsets from each projected centre. It requires a positive cutoff
+    and cannot be combined with sampled or cached_float.
     Returns components, initial_cost, cost, iterations,
     evaluations and termination from a limited-memory BFGS solve.
     """
     return _core.projection_fit_gaussians(list(scans), np.ascontiguousarray(initial, dtype=np.float64),
                                           iterations, cutoff, position_limit, shape_limit, peak_scale, positive,
-                                          cached_float, sampled)
+                                          cached_float, sampled, footprint)
 
 
 def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge=0., ramp_limit=1.,
