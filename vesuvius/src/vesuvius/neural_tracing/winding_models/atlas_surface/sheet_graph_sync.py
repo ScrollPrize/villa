@@ -1,8 +1,7 @@
 """Pure-unblended 3-side convex sheet-branch graph phase synchronization & reconstruction.
 
 Solves global 3D winding numbers directly from unblended `192^3` (half-res `96^3`)
-Atlas phase tile predictions (`phase_tiles_saved/`, else infer_volume's kept
-`scratch/phase_tiles/`) + `fields.zarr/Q` + optional
+Atlas phase tile predictions (`phase_tiles_saved/`) + `fields.zarr/Q` + optional
 `fibers.afv` centerline constraints — with ZERO `phi_w` phasor blending:
 
 1. Per-tile 3-side (`side in {0, 1, 2}`) sheet-branch extraction covering 100% of
@@ -1393,13 +1392,7 @@ def main() -> None:
     from .infer_volume import _probe_coarse_foreground_mask, build_tile_specs
 
     ap = argparse.ArgumentParser(description="Rebuild fields.zarr/phase via 3-side convex sheet-branch graph sync.")
-    ap.add_argument(
-        "--infer-dir",
-        type=Path,
-        required=True,
-        help="infer_volume output: summary.json, phase_sync.json, fields.zarr/ and phase tiles "
-        "(phase_tiles_saved/, else scratch/phase_tiles/ kept by --keep-scratch)",
-    )
+    ap.add_argument("--infer-dir", type=Path, required=True, help="Directory containing summary.json, phase_sync.json, phase_tiles_saved/, fields.zarr/")
     ap.add_argument("--afv-path", type=Path, default=None, help="Optional fibers.afv SQLite centerline database")
     ap.add_argument("--out-phase-zarr", type=Path, default=None, help="Output phase Zarr path (default: <infer-dir>/fields.zarr/phase)")
     ap.add_argument("--work-dir", type=Path, default=None, help="Temporary cache directory (default: /dev/shm on Linux)")
@@ -1433,14 +1426,10 @@ def main() -> None:
 
     phase_path = args.out_phase_zarr or (args.infer_dir / "fields.zarr" / "phase")
     q_path = args.infer_dir / "fields.zarr" / "Q"
-    phase_tile_dir = args.infer_dir / "phase_tiles_saved"
-    if not phase_tile_dir.is_dir():
-        # infer_volume writes its tiles to scratch/phase_tiles (kept with --keep-scratch)
-        phase_tile_dir = args.infer_dir / "scratch" / "phase_tiles"
     stats = reconstruct_sheet_graph_phase_zarr(
         specs,
         sync,
-        phase_tile_dir,
+        args.infer_dir / "phase_tiles_saved",
         q_path if q_path.exists() else None,
         phase_path,
         vol_shape=vol_shape,
