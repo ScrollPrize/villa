@@ -344,14 +344,14 @@ PATCH_ATLAS_STAGING_BYTES = 256 * (1 << 20)
 class PatchAtlas:
     """Patch (H, W, 3) zyx grids packed for batched lookup.
 
-    CUDA fits keep geometry on the host by default. Set
-    FIT_SPIRAL_HOST_PATCH_ATLAS=0 to keep it on the fit device instead.
-    Appends share unchanged chunks in either mode.
+    Set FIT_SPIRAL_HOST_PATCH_ATLAS=1 to keep CUDA geometry in a packed host
+    copy instead of on the fit device. Appends share unchanged chunks in
+    either mode.
     """
 
     def __init__(self, patches_by_id, device='cuda', *, host_geometry=None):
         if host_geometry is None:
-            host_geometry = os.environ.get('FIT_SPIRAL_HOST_PATCH_ATLAS', '1') != '0'
+            host_geometry = os.environ.get('FIT_SPIRAL_HOST_PATCH_ATLAS', '0') == '1'
         self._prefer_host = bool(host_geometry)
         self._set_device(device)
         offsets = [0]

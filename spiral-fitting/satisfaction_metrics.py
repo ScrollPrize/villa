@@ -150,7 +150,7 @@ class _ListPatchAtlas:
         self.patches = list(patches)
         self.device = torch.device(device)
         if host_geometry is None:
-            host_geometry = os.environ.get('FIT_SPIRAL_HOST_PATCH_ATLAS', '1') != '0'
+            host_geometry = os.environ.get('FIT_SPIRAL_HOST_PATCH_ATLAS', '0') == '1'
         self.host_geometry = bool(host_geometry) and self.device.type == 'cuda'
         self._pool = _PinnedVertexPool() if self.host_geometry else None
         storage = torch.device('cpu') if self.host_geometry else self.device
@@ -209,8 +209,8 @@ def evaluate_patch_satisfaction_packed(
         slice_to_spiral_transform, dr_per_winding, *args, **kwargs):
     """Evaluate all ROI quad centres with two bounded model passes.
 
-    CUDA streams quad batches by default. FIT_SPIRAL_DEVICE_SATISFACTION_QUADS=1
-    retains the device-wide evaluation. Both retry on the host after an OOM."""
+    FIT_SPIRAL_DEVICE_SATISFACTION_QUADS=0 streams CUDA quad batches through
+    host RAM. Both modes retry on the host after an OOM."""
     device = dr_per_winding.device
     try:
         return _evaluate_patch_satisfaction_packed(
@@ -260,7 +260,7 @@ def _evaluate_patch_satisfaction_packed(
         np.asarray(layout['full_valid_counts'], dtype=np.int64))
     count = int(offsets_np[-1]) if len(offsets_np) else 0
     stream = (torch.device(quad_device).type == 'cuda'
-              and os.environ.get('FIT_SPIRAL_DEVICE_SATISFACTION_QUADS', '0') != '1')
+              and os.environ.get('FIT_SPIRAL_DEVICE_SATISFACTION_QUADS', '1') == '0')
     storage = torch.device('cpu') if stream else quad_device
     patch_indices = patch_indices_cpu.to(storage)
     boundary = boundary_cpu.to(storage)
