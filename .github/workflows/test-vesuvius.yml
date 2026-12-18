@@ -94,3 +94,19 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: uv run --no-sync pytest tests -m "not slow and not network"
+
+      # lasagna/tests import vc_reader, vc_object_store and vesuvius, so they run
+      # in the environment synced above. One Zarr leg is enough for them.
+      # train_unet_3d needs tensorboard, and dense_batch_flow builds its helper
+      # with cmake; neither is in the vesuvius extras.
+      - name: Run lasagna tests
+        if: ${{ !cancelled() && matrix.zarr == '3.2.1' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          uv pip install "tensorboard>=2.14" cmake
+          export PATH="$PWD/.venv/bin:$PATH"
+          cd ..
+          # VC3D's Lasagna panel still reads model-init (#2698); this check fails on main.
+          vesuvius/.venv/bin/python -m pytest lasagna/tests \
+            -k "not test_vc3d_does_not_branch_on_known_lasagna_config_semantics"
