@@ -439,14 +439,15 @@ def _sample_patch_batch(key, patches, sampling_probabilities, num_to_sample,
         sample_mask_cpu = (
             torch.arange(point_cap)[None, :] < counts_cpu[:, None])
         target_device = patch_atlas.device
-        # Upload before the atlas lookup so it receives device tensors and
-        # skips its own (pageable, synchronising) transfers.
+        # Return the same device batch even when lookup consumes host indices.
         ijs_gpu = _pinned_to_device(ijs_cpu, target_device)
         idx_gpu = _pinned_to_device(idx_cpu, target_device)
         node_ids_gpu = _pinned_to_device(node_ids_cpu, target_device)
         sample_mask_gpu = _pinned_to_device(sample_mask_cpu, target_device)
+        host = getattr(patch_atlas, 'host_geometry', False)
+        indices = idx_cpu if host else idx_gpu
         slice_zyxs_gpu = patch_atlas.lookup(
-            idx_gpu[:, None].expand(num_to_sample, point_cap), ijs_gpu)
+            indices[:, None].expand(num_to_sample, point_cap), ijs_cpu if host else ijs_gpu)
         return (ijs_gpu, idx_gpu, slice_zyxs_gpu, node_ids_gpu,
                 sample_mask_gpu)
 
@@ -769,11 +770,14 @@ def _sample_requested_patch_rows(patch_indices, point_cap, patch_atlas):
             and hasattr(patch_atlas, 'theta_node_ids_from_ordinals'))
         else patch_atlas.theta_node_ids(row_patch_indices, ijs_np)
     )
-    ijs = _pinned_to_device(torch.from_numpy(ijs_np), patch_atlas.device)
-    patch_indices_t = _pinned_to_device(
-        torch.from_numpy(patch_indices), patch_atlas.device)
+    ijs_cpu = torch.from_numpy(ijs_np)
+    ijs = _pinned_to_device(ijs_cpu, patch_atlas.device)
+    indices = torch.from_numpy(patch_indices)
+    host = getattr(patch_atlas, 'host_geometry', False)
+    if not host:
+        indices = _pinned_to_device(indices, patch_atlas.device)
     zyxs = patch_atlas.lookup(
-        patch_indices_t[:, None].expand(-1, point_cap), ijs)
+        indices[:, None].expand(-1, point_cap), ijs_cpu if host else ijs)
     node_ids = _pinned_to_device(
         torch.from_numpy(np.ascontiguousarray(node_ids_np, dtype=np.int64)),
         patch_atlas.device)

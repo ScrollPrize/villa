@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 
@@ -102,19 +103,71 @@ class PatchSatisfactionEvaluation:
         return outputs
 
 
+MAX_STAGED_VERTICES = 2_000_000
+
+
+class _PinnedVertexPool(threading.local):
+    """Two staging slots per producer. A prefetch stream may still be reading one."""
+
+    def __init__(self):
+        self.slots = [None, None]
+        self.next_slot = 0
+
+    def _transfer(self, ids, device, fill):
+        slot = self.slots[self.next_slot]
+        if slot is not None:
+            buf, ready = slot
+            ready.synchronize()
+        if slot is None or len(buf) < ids.numel():
+            # A slot allocated by an inference-mode preview may later be
+            # filled by a training call outside inference mode.
+            with torch.inference_mode(False):
+                size = min(MAX_STAGED_VERTICES, max(ids.numel(), 65536))
+                buf = torch.empty((size, 3), dtype=torch.float32, pin_memory=True)
+        part = buf[:ids.numel()]
+        fill(ids, part)
+        result = part.to(device, non_blocking=True)
+        ready = torch.cuda.current_stream(device).record_event()
+        self.slots[self.next_slot] = buf, ready
+        self.next_slot ^= 1
+        return result
+
+    def gather(self, ids, device, fill):
+        flat = ids.reshape(-1)
+        if flat.numel() <= MAX_STAGED_VERTICES:
+            return self._transfer(flat, device, fill).view(*ids.shape, 3)
+        out = torch.empty((flat.numel(), 3), dtype=torch.float32, device=device)
+        for start in range(0, len(flat), MAX_STAGED_VERTICES):
+            block = slice(start, start + MAX_STAGED_VERTICES)
+            out[block].copy_(self._transfer(flat[block], device, fill))
+        return out.view(*ids.shape, 3)
+
+
 class _ListPatchAtlas:
     """Compatibility adapter for callers that do not own a resident atlas."""
-    def __init__(self, patches, device):
+
+    def __init__(self, patches, device, *, host_geometry=None):
         self.patches = list(patches)
-        pieces = [patch.zyxs.reshape(-1, 3).to(dtype=torch.float32)
+        self.device = torch.device(device)
+        if host_geometry is None:
+            host_geometry = os.environ.get('FIT_SPIRAL_HOST_PATCH_ATLAS', '1') != '0'
+        self.host_geometry = bool(host_geometry) and self.device.type == 'cuda'
+        self._pool = _PinnedVertexPool() if self.host_geometry else None
+        storage = torch.device('cpu') if self.host_geometry else self.device
+        pieces = [patch.zyxs.reshape(-1, 3).to(dtype=torch.float32,
+                                              device=storage if self.host_geometry else None)
                   for patch in self.patches]
-        self.zyxs_flat = (torch.cat(pieces).to(device=device) if pieces
-                          else torch.empty((0, 3), device=device))
+        self.zyxs_flat = (torch.cat(pieces).to(device=storage) if pieces
+                          else torch.empty((0, 3), device=storage))
         self._native = {}
 
     def vertex_zyxs(self, vertex_ids):
-        return self.zyxs_flat[torch.as_tensor(
-            vertex_ids, dtype=torch.int64, device=self.zyxs_flat.device)]
+        ids = torch.as_tensor(vertex_ids, dtype=torch.int64, device=self.zyxs_flat.device)
+        if self.host_geometry:
+            def gather(indices, out):
+                torch.index_select(self.zyxs_flat, 0, indices, out=out)
+            return self._pool.gather(ids, self.device, gather)
+        return self.zyxs_flat[ids]
 
     def satisfaction_atlas(self, z_begin, z_end):
         key = (float(z_begin), float(z_end))
@@ -156,10 +209,8 @@ def evaluate_patch_satisfaction_packed(
         slice_to_spiral_transform, dr_per_winding, *args, **kwargs):
     """Evaluate all ROI quad centres with two bounded model passes.
 
-    The per-quad-centre tensors (about a dozen values each) live on the fit
-    device. If that runs out of memory (large atlases beside the resident
-    training state), the evaluation reruns with them on the host and only
-    the model batches on the device."""
+    CUDA streams quad batches by default. FIT_SPIRAL_DEVICE_SATISFACTION_QUADS=1
+    retains the device-wide evaluation. Both retry on the host after an OOM."""
     device = dr_per_winding.device
     try:
         return _evaluate_patch_satisfaction_packed(
@@ -208,28 +259,47 @@ def _evaluate_patch_satisfaction_packed(
     full_valid_counts = torch.from_numpy(
         np.asarray(layout['full_valid_counts'], dtype=np.int64))
     count = int(offsets_np[-1]) if len(offsets_np) else 0
-    patch_indices = patch_indices_cpu.to(device=quad_device)
-    boundary = boundary_cpu.to(device=quad_device)
+    stream = (torch.device(quad_device).type == 'cuda'
+              and os.environ.get('FIT_SPIRAL_DEVICE_SATISFACTION_QUADS', '0') != '1')
+    storage = torch.device('cpu') if stream else quad_device
+    patch_indices = patch_indices_cpu.to(storage)
+    boundary = boundary_cpu.to(storage)
     dr_quad = dr.to(device=quad_device)
+    patch_count = len(patches)
+    max_radius = torch.full((patch_count,), -torch.inf, device=quad_device)
+    max_winding = torch.full((patch_count,), -1, dtype=torch.int64, device=quad_device)
+    min_winding = torch.full_like(max_winding, torch.iinfo(torch.int64).max)
 
-    center_scroll = torch.empty(
-        (count, 3), dtype=torch.float32, device=quad_device)
+    def update_extents(indices, radius, shifted):
+        windings = (shifted / dr_quad).round().to(torch.int64).clamp_min(0)
+        max_radius.scatter_reduce_(0, indices, radius.float(), reduce='amax')
+        scatter_reduce_(max_winding, indices, windings, 'amax')
+        scatter_reduce_(min_winding, indices, windings, 'amin')
+
+    # Unwrap still sees the complete patch, including patches spanning batches.
+    center_scroll = torch.empty((count, 3), dtype=torch.float32, device=storage)
     center_spiral = torch.empty_like(center_scroll)
+    if stream:
+        theta = torch.empty(count, dtype=torch.float32, device=storage)
+        shifted = torch.empty_like(theta)
     forward_batches = 0
-    with torch.no_grad():
-        for begin, end in _patch_aligned_chunks(offsets_np):
-            # Gather four-corner geometry only for this bounded batch.  On a
-            # production atlas the packed corner table can describe hundreds
-            # of millions of references; a full device gather would dominate
-            # peak VRAM even though the model itself is chunked.
-            centers = patch_atlas.vertex_zyxs(
-                corners[begin:end].to(device=device)).mean(dim=1)
-            center_scroll[begin:end] = centers.to(device=quad_device)
-            center_spiral[begin:end] = slice_to_spiral_transform(
-                centers).to(device=quad_device)
-            forward_batches += 1
-    theta, radius, shifted = get_theta_and_radii(
-        center_spiral[..., 1:], dr_quad)
+    for begin, end in _patch_aligned_chunks(offsets_np):
+        batch = slice(begin, end)
+        ids = corners[batch]
+        if not getattr(patch_atlas, 'host_geometry', False):
+            ids = ids.to(device=device)
+        centers = patch_atlas.vertex_zyxs(ids).mean(dim=1)
+        spiral = slice_to_spiral_transform(centers)
+        center_scroll[batch].copy_(centers)
+        center_spiral[batch].copy_(spiral)
+        if stream:
+            th, radius, sh = get_theta_and_radii(spiral[..., 1:], dr_quad)
+            update_extents(patch_indices[batch].to(quad_device), radius, sh)
+            theta[batch].copy_(th)
+            shifted[batch].copy_(sh)
+        forward_batches += 1
+    if not stream:
+        theta, radius, shifted = get_theta_and_radii(center_spiral[..., 1:], dr_quad)
 
     unwrap = native_atlas.unwrap_targets(
         np.ascontiguousarray(theta.float().cpu().numpy()),
@@ -246,53 +316,73 @@ def _evaluate_patch_satisfaction_packed(
             print(f'Warning: patch {patch_index} has multiple disconnected '
                   'subrow components; using only the component containing '
                   'the center column')
-    target_raw = target_raw_cpu.to(device=quad_device)
-    target_winding = target_winding_cpu.to(device=quad_device)
-    target_set = target_winding >= 0
-    safe_target_raw = torch.where(target_set, target_raw, shifted)
-    scan_residual = torch.empty(count, dtype=torch.float32, device=quad_device)
-    inverse_batches = 0
-    with torch.no_grad():
-        for begin, end in _patch_aligned_chunks(offsets_np):
-            theta_batch = theta[begin:end].to(device=device)
-            target_radius = (safe_target_raw[begin:end].to(device=device)
-                             + theta_batch / (2 * np.pi) * dr)
-            target_spiral = torch.stack([
-                center_spiral[begin:end, 0].to(device=device),
-                torch.sin(theta_batch) * target_radius,
-                torch.cos(theta_batch) * target_radius,
-            ], dim=-1)
-            target_scroll = slice_to_spiral_transform.inv(target_spiral)
-            scan_residual[begin:end] = torch.linalg.norm(
-                target_scroll - center_scroll[begin:end].to(device=device),
-                dim=-1).to(device=quad_device)
-            inverse_batches += 1
-    spiral_residual = (shifted - safe_target_raw).abs()
-    del center_scroll
+    target_raw = target_raw_cpu.to(storage)
+    target_winding = target_winding_cpu.to(storage)
+    limits = {'strict': metrics_config}
+    if include_splicing:
+        limits['splicing'] = {**metrics_config, **SPLICING_METRICS_CONFIG}
+    packed = {key: torch.empty(count, dtype=torch.bool) for key in limits}
+    boundary_total = torch.zeros(patch_count, dtype=torch.int64, device=quad_device)
+    hits = {key: torch.zeros_like(boundary_total) for key in limits}
+    boundary_hits = {key: torch.zeros_like(boundary_total) for key in limits}
 
-    patch_count = len(patches)
+    def accumulate(batch, indices, valid, radial, distance):
+        edges = boundary[batch].to(quad_device)
+        boundary_total.scatter_add_(0, indices, edges.long())
+        for key, thresholds in limits.items():
+            satisfied = (valid
+                         & (radial <= dr_quad * thresholds['satisfaction_radius_tolerance'])
+                         & (distance <= thresholds['satisfaction_distance_tolerance']))
+            hits[key].scatter_add_(0, indices, satisfied.long())
+            boundary_hits[key].scatter_add_(0, indices, (satisfied & edges).long())
+            packed[key][batch].copy_(satisfied)
+
+    if not stream:
+        target_set = target_winding >= 0
+        safe_target_raw = torch.where(target_set, target_raw, shifted)
+        scan_residual = torch.empty(count, dtype=torch.float32, device=quad_device)
+    inverse_batches = 0
+    for begin, end in _patch_aligned_chunks(offsets_np):
+        batch = slice(begin, end)
+        if stream:
+            valid = target_winding[batch].to(device) >= 0
+            sh = shifted[batch].to(device)
+            safe = torch.where(valid, target_raw[batch].to(device), sh)
+        else:
+            safe = safe_target_raw[batch].to(device)
+        theta_batch = theta[batch].to(device)
+        target_radius = safe + theta_batch / (2 * np.pi) * dr
+        target_spiral = torch.stack([
+            center_spiral[batch, 0].to(device),
+            torch.sin(theta_batch) * target_radius,
+            torch.cos(theta_batch) * target_radius,
+        ], dim=-1)
+        target_scroll = slice_to_spiral_transform.inv(target_spiral)
+        distance = torch.linalg.norm(target_scroll - center_scroll[batch].to(device), dim=-1)
+        if stream:
+            accumulate(batch, patch_indices[batch].to(device), valid,
+                       (sh - safe).abs(), distance)
+        else:
+            scan_residual[batch].copy_(distance)
+        inverse_batches += 1
+    if stream:
+        del center_scroll, shifted
+    else:
+        # Keep the original device-wide order for the resident reference.
+        spiral_residual = (shifted - safe_target_raw).abs()
+        del center_scroll
+        if count:
+            accumulate(slice(None), patch_indices, target_set, spiral_residual, scan_residual)
+
     roi_counts = offsets[1:] - offsets[:-1]
     patch_areas = torch.tensor(
         [float(patch.area) for patch in patches], dtype=torch.float64)
     total_areas = patch_areas * roi_counts.to(torch.float64) / full_valid_counts.clamp_min(1)
 
-    def build_profile(overrides):
-        thresholds = dict(metrics_config)
-        thresholds.update(overrides)
-        satisfied = (target_set
-                     & (spiral_residual <= dr_quad * thresholds['satisfaction_radius_tolerance'])
-                     & (scan_residual <= thresholds['satisfaction_distance_tolerance']))
-        satisfied_counts = torch.zeros(
-            patch_count, dtype=torch.int64, device=quad_device)
-        boundary_counts = torch.zeros_like(satisfied_counts)
-        satisfied_boundary_counts = torch.zeros_like(satisfied_counts)
-        if count:
-            satisfied_counts.scatter_add_(
-                0, patch_indices, satisfied.to(torch.int64))
-            boundary_counts.scatter_add_(
-                0, patch_indices, boundary.to(torch.int64))
-            satisfied_boundary_counts.scatter_add_(
-                0, patch_indices, (satisfied & boundary).to(torch.int64))
+    def build_profile(key, thresholds):
+        satisfied_counts = hits[key]
+        satisfied_boundary_counts = boundary_hits[key]
+        boundary_counts = boundary_total
         compare_on = quad_device
         if torch.device(quad_device).type == 'mps':
             # MPS has no float64: compare on the CPU, where the results go next.
@@ -312,24 +402,15 @@ def _evaluate_patch_satisfaction_packed(
             / full_valid_counts.clamp_min(1))
         return PatchSatisfactionProfile(
             satisfied_patches.cpu(), satisfied_areas, total_areas.clone(),
-            boundary_satisfied.cpu(), satisfied.cpu())
+            boundary_satisfied.cpu(), packed[key])
 
-    profiles = {'strict': build_profile({})}
-    if include_splicing:
-        profiles['splicing'] = build_profile(SPLICING_METRICS_CONFIG)
+    profiles = {key: build_profile(key, thresholds) for key, thresholds in limits.items()}
 
     patch_extents = [(None, None)] * patch_count
     patch_min = patch_max = None
     if count:
-        raw_windings = (shifted / dr_quad).round().to(torch.int64).clamp_min(0)
-        max_radius = torch.full((patch_count,), -torch.inf, device=quad_device)
-        max_winding = torch.full((patch_count,), -1, dtype=torch.int64, device=quad_device)
-        min_winding = torch.full(
-            (patch_count,), torch.iinfo(torch.int64).max,
-            dtype=torch.int64, device=quad_device)
-        max_radius.scatter_reduce_(0, patch_indices, radius.float(), reduce='amax')
-        scatter_reduce_(max_winding, patch_indices, raw_windings, 'amax')
-        scatter_reduce_(min_winding, patch_indices, raw_windings, 'amin')
+        if not stream:
+            update_extents(patch_indices, radius, shifted)
         has_roi = roi_counts > 0
         max_radius_cpu = max_radius.cpu().tolist()
         max_winding_cpu = max_winding.cpu().tolist()

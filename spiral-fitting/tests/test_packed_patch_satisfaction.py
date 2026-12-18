@@ -196,3 +196,71 @@ def test_out_of_memory_reruns_with_host_quads(monkeypatch):
         None, torch.tensor(1.0, device='meta'), [], None, 0, 1)
     assert result == 'evaluation'
     assert calls == ['meta', 'cpu']
+
+
+@pytest.mark.parametrize('device', [
+    'cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason='needs CUDA'))])
+def test_streamed_satisfaction_matches_resident(monkeypatch, device):
+    import satisfaction_metrics as sm
+
+    # Force even a single winding to span several batches and a seam.
+    chunks = sm._patch_aligned_chunks
+    monkeypatch.setattr(sm, '_patch_aligned_chunks', lambda offsets: chunks(offsets, 3))
+    patches = [patch_from_centres([[spiral_point(t, w) for t in (6., 6.2, 6.4, 6.6)]])
+               for w in (3, 4.46, 6.25)]
+    dr = torch.tensor(10., device=device)
+
+    def evaluate(host, stream, z):
+        monkeypatch.setenv('FIT_SPIRAL_DEVICE_SATISFACTION_QUADS', '0' if stream else '1')
+        atlas = _ListPatchAtlas(patches, dr.device, host_geometry=host)
+        return evaluate_patch_satisfaction_packed(
+            CountingIdentityTransform(), dr, patches, atlas, z, z + 2)
+
+    for z in (-1, 2):
+        expected = evaluate(False, False, z)
+        for host, stream in ((True, False), (False, True), (True, True)):
+            actual = evaluate(host, stream, z)
+            for field, value in vars(expected).items():
+                if field == 'profiles':
+                    for key, profile in value.items():
+                        for name, ref in vars(profile).items():
+                            assert torch.equal(ref, getattr(actual.profiles[key], name))
+                elif torch.is_tensor(value):
+                    torch.testing.assert_close(value.cpu(), getattr(actual, field).cpu(),
+                                               atol=0, rtol=0, equal_nan=True)
+                elif field != 'elapsed_seconds':
+                    assert value == getattr(actual, field)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
+def test_streamed_preview_splice_matches_resident(monkeypatch):
+    import spiral_helpers
+
+    thetas = torch.arange(1, 12) * .1
+    # Offset the rows from raster grid lines so adjacent triangles do not
+    # race to write the same preview pixel along a shared horizontal edge.
+    grid = torch.stack([torch.stack([spiral_point(float(t), 11.3, z=z + .37)
+                                     for t in thetas]) for z in range(0, 40, 4)])
+    patch = SimpleNamespace(zyxs=grid, valid_quad_mask=torch.ones(9, 10, dtype=torch.bool),
+                            area=90.)
+    dr = torch.tensor(10., device='cuda')
+    transform = CountingIdentityTransform()
+    monkeypatch.setattr(spiral_helpers, 'save_combined_tifxyz',
+                        lambda grids, *args, **kwargs: grids)
+
+    def render(host):
+        monkeypatch.setenv('FIT_SPIRAL_DEVICE_SATISFACTION_QUADS', '0' if host else '1')
+        atlas = _ListPatchAtlas([patch], dr.device, host_geometry=host)
+        evaluation = evaluate_patch_satisfaction_packed(transform, dr, [patch], atlas, 0, 40)
+        assert evaluation.profiles['splicing'].satisfied_patches.item()
+        return spiral_helpers.save_combined_preview(
+            transform, dr, [patch], [], '/unused',
+            dict(shell_outer_winding_idx=12, output_step_size=2, model_flow_bounds_z_margin=0),
+            0, 40, 9.6, lambda *_: None, surface_id='probe', z_direction_is_top_to_bottom=None,
+            patch_atlas=atlas, patch_satisfaction_evaluation=evaluation)
+
+    expected, actual = render(False), render(True)
+    assert actual.keys() == expected.keys()
+    for key, grid in expected.items():
+        np.testing.assert_array_equal(grid, actual[key])

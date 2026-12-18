@@ -352,6 +352,61 @@ class DevicePatchAtlasTests(unittest.TestCase):
             candidate.lookup(torch.tensor([0, 1]), torch.tensor([[1.5, 2.25]] * 2)),
             expected)
 
+    @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
+    def test_host_geometry_replacement_and_lookup_gradients(self):
+        a, b, c = [self._fake_patch(5 + i, 6 + i, i) for i in range(3)]
+        pair = {'a': a, 'b': b}
+        host = self.PatchAtlas(pair, 'cpu', host_geometry=True).materialize('cuda')
+        gpu = self.PatchAtlas(pair, 'cuda', host_geometry=False).materialize()
+        self.assertTrue(host.host_geometry)
+        self.assertTrue(gpu.zyxs_flat.is_cuda)
+        for patches in (pair, {'b': b, 'a': a}, {'a': a, 'c': c, 'b': b}, {'c': c}):
+            old_host, old_gpu = host, gpu
+            host, gpu = host.replaced(patches), gpu.replaced(patches)
+            for atlas, old in ((host, old_host), (gpu, old_gpu)):
+                self.assertEqual(atlas.host_geometry, old.host_geometry)
+                for key in set(old.id_to_idx) & set(patches):
+                    def storage(owner):
+                        return next(chunk['zyxs_flat'] for chunk in owner._geometry_chunks
+                                    if chunk['patch_start'] <= owner.id_to_idx[key] < chunk['patch_end'])
+                    self.assertIs(storage(atlas), storage(old))
+            self.assertTrue(all(x['zyxs_flat'].device.type == 'cpu'
+                                for x in host._geometry_chunks))
+            ids = torch.arange(host._num_vertices).reshape(-1, 1)
+            flat = torch.cat([p.zyxs.reshape(-1, 3) for p in patches.values()])
+            self.assertTrue(torch.equal(host.vertex_zyxs(ids.cuda()).cpu(), flat[:, None]))
+            rows = torch.arange(len(patches))[:, None].expand(-1, 4)
+            ij = torch.tensor([[[0., 0.], [1.375, 2.125], [h - 1., w - 1.], [-.2, w + .1]]
+                               for h, w, _ in (p.zyxs.shape for p in patches.values())])
+            for on_gpu in (False, True):
+                coords = (ij.cuda() if on_gpu else ij).requires_grad_()
+                actual = host.lookup(rows.cuda() if on_gpu else rows, coords)
+                ref = gpu.lookup(rows, coords)
+                self.assertTrue(torch.equal(actual, ref))
+                grad = lambda y: torch.autograd.grad(y.sum(), coords)[0]
+                self.assertTrue(torch.equal(grad(actual), grad(ref)))
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
+    def test_host_geometry_large_transfer_and_concurrent_streams(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from satisfaction_metrics import MAX_STAGED_VERTICES
+        patches = {'a': self._fake_patch(7, 11, 8)}
+        atlas = self.PatchAtlas(patches, 'cuda', host_geometry=True).materialize()
+        ids = torch.arange(MAX_STAGED_VERTICES + 13) % 77
+        self.assertTrue(torch.equal(atlas.vertex_zyxs(ids).cpu(), atlas.zyxs_flat[ids]))
+
+        def consume(seed):
+            with torch.cuda.stream(torch.cuda.Stream()):
+                batches = [(torch.arange(65537) + seed + i) % 77 for i in range(6)]
+                with torch.inference_mode():
+                    result = [atlas.vertex_zyxs(v) for v in batches[:2]]
+                result.extend(atlas.vertex_zyxs(v) for v in batches[2:])
+                for batch, actual in zip(batches, result):
+                    self.assertTrue(torch.equal(atlas.zyxs_flat[batch], actual.cpu()))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(consume, [1, 29]))
+
     def test_largest_patch_component_uses_eight_connectivity(self):
         mask = np.zeros((8, 10), dtype=bool)
         mask[0:3, 0:3] = True
