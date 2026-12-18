@@ -25,12 +25,38 @@ TAG = "[tifxyz_labels]"
 # CuPy EDT interop
 # ---------------------------------------------------------------------------
 
+def _edt_vc_reader(
+    mask: torch.Tensor, return_indices: bool,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """EDT on the CPU with vc_reader, for tensors that are not on CUDA (MPS, CPU).
+
+    Same convention as the CuPy path (SciPy's ``distance_transform_edt``):
+    distance from each nonzero voxel to the nearest zero voxel, and with
+    ``return_indices`` that voxel's ZYX coordinates. Results go back to
+    ``mask``'s device.
+    """
+    from vc_reader import transforms as A
+
+    background = (mask == 0).detach().cpu().numpy()[None]
+    out = A.DistanceTransform(
+        mode="outside", implicit_background=True,
+        indices="_nearest" if return_indices else None,
+    )({"mask": background})
+    dist = torch.from_numpy(out["mask_sdt"][0]).float().to(mask.device)
+    if not return_indices:
+        return dist
+    return dist, torch.from_numpy(out["mask_nearest"]).long().to(mask.device)
+
+
 def edt_torch(mask: torch.Tensor) -> torch.Tensor:
     """Euclidean distance transform on a CUDA bool/uint8 tensor.
 
     Uses CuPy EDT via zero-copy DLPack round-trip. Input should be a 3D
     tensor on CUDA. Returns a float32 CUDA tensor of the same shape.
+    Tensors on other devices (MPS, CPU) use vc_reader on the CPU instead.
     """
+    if mask.device.type != "cuda":
+        return _edt_vc_reader(mask, return_indices=False)
     import cupy as cp
     from cupyx.scipy.ndimage import distance_transform_edt as cupy_edt
 
@@ -51,7 +77,12 @@ def edt_torch_with_indices(
     Returns:
         dist: (Z, Y, X) float32 — CUDA.
         idx:  (3, Z, Y, X) int64 — CUDA.
+
+    Tensors on other devices (MPS, CPU) use vc_reader on the CPU instead, and
+    the results stay on the input's device.
     """
+    if mask.device.type != "cuda":
+        return _edt_vc_reader(mask, return_indices=True)
     import cupy as cp
     from cupyx.scipy.ndimage import distance_transform_edt as cupy_edt
 

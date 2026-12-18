@@ -13,7 +13,9 @@ For architecture details and design rationale, see
 - CT volumes as OME-Zarr (local, S3, or HTTPS)
 - Tifxyz surface segments (local directories with `x.tif`, `y.tif`, `z.tif`,
   `meta.json`)
-- CUDA GPU (EDT + label derivation runs on GPU)
+- A CUDA GPU (EDT + label derivation run on the GPU, EDT through CuPy). Without
+  CUDA, training runs on an Apple GPU (MPS) or the CPU, and the EDT runs on the
+  CPU through `vc_reader`.
 - Python environment with `vesuvius` installed (`pip install -e ".[all]"` from
   `vesuvius/`)
 
@@ -203,7 +205,7 @@ python lasagna/train_tifxyz.py \
 | `--w-dir` | 1.0 | Loss weight for sparse direction channels |
 | `--w-dir-dense` | 0.1 | Loss weight for dense (slerp-filled) direction channels |
 | `--w-smooth` | 0.1 | Loss weight for direction smoothness penalty |
-| `--device` | auto | `cuda` or `cpu` (auto-detected) |
+| `--device` | auto | `cuda`, `mps` or `cpu` (auto: cuda, else mps, else cpu) |
 | `--verbose` / `-v` | off | Per-sample progress bar with running loss |
 | `--wandb` | off | Enable Weights & Biases logging (alongside TensorBoard) |
 | `--wandb-project` | None | W&B project name |
