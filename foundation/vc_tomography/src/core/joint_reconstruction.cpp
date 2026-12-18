@@ -1,4 +1,5 @@
 #include "core/projector_stack.hpp"
+#include "core/gaussian_gram.hpp"
 #include "common/block_spectra_core.hpp"
 #include <optional>
 
@@ -209,7 +210,15 @@ void joint_backproject_into(std::span<const JointScan> scans, std::span<float> o
 
 JointResult joint_reconstruct(std::span<const JointScan> scans, const JointOptions& opt) {
     const auto count = kernel::check_joint(scans, opt);
-    return kernel::solve_stack(scans, count, opt, scans.front().plan.grid(), kernel::Stacked(scans));
+    const auto& grid = scans.front().plan.grid();
+    std::unique_ptr<kernel::GradientFilter> filter;
+    if (opt.gram.steps > 1) {
+        for (const auto& s : scans)
+            if (s.plan.grid().slab_origins.size() > 1 || !kernel::GaussianAccess::factor(s.plan).empty())
+                throw Error("Joint Gram filtering requires voxel plans on a contiguous grid");
+        filter = kernel::gauss::gram_filter(scans, grid, 1, 0, false, {}, opt);
+    }
+    return kernel::solve_stack(scans, count, opt, grid, kernel::Stacked(scans), filter.get());
 }
 
 }  // namespace vc_tomography::projection

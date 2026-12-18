@@ -1,5 +1,15 @@
 #include "cuda_utils.cuh"
 #include "common/gaussian_core.hpp"
+#include "common/gaussian_gram.hpp"
+
+namespace vc_tomography::projection::kernel::gauss::gram::cuda {
+using vc_tomography::cuda::each;
+void run(elementwise::Fill f, std::size_t n) { each(n, f); }
+void run(Survey f, std::size_t n) { each(n, f); }
+void run(Embed f, std::size_t n) { each(n, f); }
+void run(Expand f, std::size_t n) { each(n, f); }
+void run(Mix f, std::size_t n) { each(n, f); }
+}  // namespace vc_tomography::projection::kernel::gauss::gram::cuda
 
 namespace vc_tomography::projection::kernel::gauss::cuda {
 using vc_tomography::cuda::each;

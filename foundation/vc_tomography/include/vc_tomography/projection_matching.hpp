@@ -77,11 +77,21 @@ struct JointScan {
     double weight = 1;                // multiplier for this scan's squared residuals
 };
 
+// Approximate the local normal operator on a contiguous slab. Fold the
+// inner steps into one fixed positive depth-coupled Fourier filter per
+// outer iteration. Steps 0 and 1 retain the ordinary preconditioner.
+struct GramOptions {
+    int steps = 0;
+    int rank = 3;  // maximum number of shared transverse filters
+    std::array<int, 2> tiles{1, 1};  // overlapping local models in Y, X order
+};
+
 struct JointOptions {
     int iterations = 12;
     double ridge = 0, ramp_limit = 1;
     std::span<const float> initial_volume{};
     calibration::geometry_calibration::Log log;
+    GramOptions gram{};
 };
 
 struct JointResult {

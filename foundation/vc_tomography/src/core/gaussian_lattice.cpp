@@ -1,4 +1,5 @@
 #include "common/gaussian_core.hpp"
+#include "core/gaussian_gram.hpp"
 #include "core/projector_stack.hpp"
 #include "cpu/each.hpp"
 #include <Eigen/Cholesky>
@@ -32,11 +33,13 @@ struct Table {
 
 class Axis {
   public:
-    Axis(Device dev, int n, int pitch, double width, std::size_t stride, std::size_t lines, bool shared)
+    Axis(Device dev, int n, int pitch, double width, std::size_t stride, std::size_t lines, bool shared,
+         std::vector<float>* axial)
         : device(dev), fine(n), coarse(1 + (n-1)/pitch), stride(stride), lines(lines),
           up(dev), down(dev), peaks(dev), transpose_peaks(dev) {
         const double sigma = pitch * width;
         const double offset = .5 * (n-1 - (coarse-1)*pitch);
+        if (axial) axial->resize(std::size_t(shared ? coarse : n) * coarse);
         std::vector<std::vector<float>> columns(coarse), rows(n);
         std::vector<int> first(coarse), start(n);
         std::vector<std::vector<float>> mixing(shared ? coarse : 0), transposed(mixing.size());
@@ -67,6 +70,7 @@ class Axis {
                 transpose_first[i] = left;
                 for (int j = 0; j < m; ++j) {
                     const auto weight = float(amplitudes[j]);
+                    if (axial) (*axial)[std::size_t(left+j)*coarse+i] = weight;
                     mixing[left+j].push_back(weight);
                     transposed[i].push_back(weight);
                 }
@@ -75,6 +79,7 @@ class Axis {
             for (int k = lo; k <= hi; ++k) {
                 if (rows[k].empty()) start[k] = i;
                 const auto weight = float(q[k-lo]);
+                if (axial && !shared) (*axial)[std::size_t(k)*coarse+i] = weight;
                 rows[k].push_back(weight);
                 columns[i].push_back(weight);
             }
@@ -108,7 +113,8 @@ class Axis {
 // full field for the first intermediate in both directions.
 class Lattice {
   public:
-    Lattice(std::span<const JointScan> scans, const Grid& grid, const Grid& full, int pitch, double width, bool shared)
+    Lattice(std::span<const JointScan> scans, const Grid& grid, const Grid& full, int pitch, double width, bool shared,
+            std::vector<float>* axial)
         : stack(scans), field(scans.front().plan.device()), scratch(scans.front().plan.device()),
           peaks(shared ? grid.voxels() : 0) {
         const auto& shape = full.shape;
@@ -116,7 +122,8 @@ class Lattice {
         for (int i = 0; i < 3; ++i) {
             std::size_t stride = 1;
             for (int j = i+1; j < 3; ++j) stride *= grid.shape[j];
-            axes.emplace_back(scans.front().plan.device(), shape[i], pitch, width, stride, outer*stride, shared);
+            axes.emplace_back(scans.front().plan.device(), shape[i], pitch, width, stride, outer*stride, shared,
+                              i == 0 ? axial : nullptr);
             outer *= shape[i];
         }
         field.ensure(outer);
@@ -194,7 +201,13 @@ JointResult gaussian_lattice_reconstruct(std::span<const JointScan> scans, int p
     Grid grid = full;
     grid.shape = centres.shape;
     const auto size = grid.voxels();
-    kernel::gauss::Lattice plan(scans, grid, full, pitch, width, output_grid != nullptr);
+    if (options.gram.steps > 1) kernel::gauss::check_gram_depth(grid.shape[0]);
+    std::vector<float> axial;
+    kernel::gauss::Lattice plan(scans, grid, full, pitch, width, output_grid != nullptr,
+                                options.gram.steps > 1 ? &axial : nullptr);
+    std::unique_ptr<kernel::GradientFilter> filter;
+    if (!axial.empty())
+        filter = kernel::gauss::gram_filter(scans, grid, pitch, width, output_grid != nullptr, axial, options);
     detail::Array<float> coefficients(scans.front().plan.device());
     JointOptions opt = options;
     std::vector<float> initial;
@@ -204,9 +217,10 @@ JointResult gaussian_lattice_reconstruct(std::span<const JointScan> scans, int p
         plan.reduce(coefficients.data());
         initial.resize(size);
         coefficients.get(initial.data(), size);
+        coefficients.reset();
         opt.initial_volume = initial;
     }
-    auto result = kernel::solve_stack(scans, count, opt, grid, plan);
+    auto result = kernel::solve_stack(scans, count, opt, grid, plan, filter.get());
     coefficients.put(result.volume.data(), size);
     result.volume.resize(full.voxels());
     plan.expand(coefficients.data());

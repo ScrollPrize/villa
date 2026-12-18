@@ -7,6 +7,7 @@
 namespace vc_tomography::projection::kernel {
 struct GaussianAccess {
     static Rays rays(const Projector&);
+    static Rays detector(const Projector&);
     static std::span<const double> factor(const Projector&);
 };
 // Half-open range of knots used to interpolate one exposure time.

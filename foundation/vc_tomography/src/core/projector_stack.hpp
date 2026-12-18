@@ -73,6 +73,8 @@ inline std::size_t check_joint(std::span<const JointScan> scans, const JointOpti
     if (opt.iterations < 1 || !(std::isfinite(opt.ridge) && opt.ridge >= 0) ||
         !(std::isfinite(opt.ramp_limit) && opt.ramp_limit >= 1))
         throw Error("projector: invalid joint reconstruction options");
+    if (opt.gram.steps < 0 || opt.gram.rank < 1 || opt.gram.tiles[0] < 1 || opt.gram.tiles[1] < 1)
+        throw Error("Gram filtering requires nonnegative steps, positive rank and positive tile counts");
     const auto& grid = output_grid ? *output_grid : scans.front().plan.grid();
     check_initial(opt.initial_volume, grid.voxels());
     return count;
@@ -80,9 +82,9 @@ inline std::size_t check_joint(std::span<const JointScan> scans, const JointOpti
 
 template<class Plan>
 JointResult solve_stack(std::span<const JointScan> scans, std::size_t count, const JointOptions& opt,
-                        const Grid& grid, Plan&& plan) {
+                        const Grid& grid, Plan&& plan, GradientFilter* filter = nullptr) {
     const Device device = scans.front().plan.device();
-    Reconstruction solve(device, grid, count, opt.ramp_limit);
+    Reconstruction solve(device, grid, count, opt.ramp_limit, filter);
     const auto sums = put_scans(scans, count, [&](std::size_t i, const float* y, const float* w, std::size_t n) {
         solve.put(i, y, w, n);
     });

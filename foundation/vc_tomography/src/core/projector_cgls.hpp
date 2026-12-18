@@ -14,6 +14,13 @@
 
 namespace vc_tomography::projection::kernel {
 
+// A fixed positive symmetric inverse approximation. Input and output are
+// distinct arrays on the reconstruction device, in solver coordinates.
+struct GradientFilter {
+    virtual ~GradientFilter() = default;
+    virtual void apply(const float* input, float* output) = 0;
+};
+
 std::size_t check_scans(std::span<const JointScan> scans);
 float effective_weight(const JointScan&, std::size_t, float view_weight = 1.f);
 
@@ -79,13 +86,11 @@ inline std::unique_ptr<FourierFilter> ramp_preconditioner(Device device, const G
 // particular, recompute its residual whenever the geometry changes.
 class Reconstruction {
   public:
-    Reconstruction(Device dev, const Grid& grid, std::size_t pixels, double limit)
+    Reconstruction(Device dev, const Grid& grid, std::size_t pixels, double limit, GradientFilter* filter = nullptr)
         : device(dev), nx(grid.voxels()), ny(pixels), depth(grid.shape[0]), volume(dev), gradient(dev), direction(dev),
-          residual(dev), work(dev), data(dev), weight(dev), filtered(dev), partial(dev) {
-        if (limit > 1) {
-            ramp = ramp_preconditioner(device, grid, limit);
-            filtered.ensure(nx);
-        }
+          residual(dev), work(dev), data(dev), weight(dev), filtered(dev), custom(filter), partial(dev) {
+        if (!custom && limit > 1) ramp = ramp_preconditioner(device, grid, limit);
+        if (custom || ramp) filtered.ensure(nx);
         data.ensure(ny);
         gradient.ensure(nx);
         direction.ensure(nx);
@@ -130,9 +135,10 @@ class Reconstruction {
             plan.adjoint(rhs, gradient.data());
             if (opt.ridge != 0) add(gradient.data(), volume.data(), -opt.ridge, nx);
             auto* z = gradient.data();
-            if (ramp) {
+            if (custom || ramp) {
                 z = filtered.data();
-                ramp->apply(gradient.data(), z, depth);
+                if (custom) custom->apply(gradient.data(), z);
+                else ramp->apply(gradient.data(), z, depth);
             }
             const double gamma = dot(gradient.data(), z, nullptr, nx);
             if (gamma < 0) throw Error("projector: non-positive preconditioner");
@@ -175,6 +181,7 @@ class Reconstruction {
     int depth;
     detail::Array<float> volume, gradient, direction, residual, work, data, weight, filtered;
     std::unique_ptr<FourierFilter> ramp;
+    GradientFilter* custom;
     const float* w = nullptr;
     detail::Array<double> partial;
     std::vector<double> host;

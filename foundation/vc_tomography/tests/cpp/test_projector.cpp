@@ -7,8 +7,61 @@
 #include <vector>
 #include "common/projector_core.hpp"
 #include "common/projector_plan.hpp"
+#include "core/gaussian_gram.hpp"
 #include "vc_tomography/projection_matching.hpp"
 #include "vc_tomography/gaussians.hpp"
+
+static bool check_gram(const vc_tomography::projection::Acquisition& a,
+                       const vc_tomography::projection::Geometry& restored,
+                       const vc_tomography::projection::Detector& train,
+                       std::span<const float> obs, std::span<const float> weights) {
+    using namespace vc_tomography::projection;
+    // Fractional heights couple both slices, even on a single exposure.
+    // Check symmetry and strict positivity on two axial impulses.
+    const Grid pair{{2, 7, 11}, {-4, -3, -.35}, {1, 1, 1}, .5};
+    const Projector local(a, restored, pair, train);
+    const JointScan weighted[] = {{local, obs, weights}};
+    const float identity_z[] = {1, 0, 0, 1};
+    auto filter = kernel::gauss::gram_filter(weighted, pair, 1, .6, false, identity_z,
+                                              {.ridge = .01, .ramp_limit = 9, .gram = {.steps = 5}});
+    std::vector<float> u(pair.voxels()), v(u), fu(u), fv(u);
+    u[38] = v[38 + 77] = 1;
+    filter->apply(u.data(), fu.data());
+    filter->apply(v.data(), fv.data());
+    if (!(fu[38] > 0 && fv[38 + 77] > 0 && std::abs(fu[38 + 77]) > 1.e-5 &&
+          std::abs(fu[38 + 77] - fv[38]) < 1.e-5 && fu[38] * fv[38 + 77] > fu[38 + 77] * fv[38])) return false;
+    // With no rays at the anchors, no ridge and a unit ramp, the five
+    // polynomial terms are identical. Check every pixel including the
+    // overlap and the uneven edge tiles, independently of the line search.
+    const float zero[6]{};
+    const JointScan empty[] = {{local, obs, zero}};
+    auto tiles = kernel::gauss::gram_filter(empty, pair, 1, 0, false, {},
+                                             {.gram = {.steps = 5, .tiles = {2, 3}}});
+    for (std::size_t i = 0; i < u.size(); ++i) u[i] = float(int(i % 11) - 4) / 6.f;
+    tiles->apply(u.data(), fu.data());
+    for (std::size_t i = 0; i < u.size(); ++i)
+        if (std::abs(fu[i] - 5 * u[i]) > 3.e-6) return false;
+
+    // At the half-row the two quadrature rays have axial weights
+    // (.75, .25) and (.25, .75). Their average annihilates (+1, -1).
+    // Averaging their normal matrices instead would penalize this mode.
+    const Grid layers{{2, 4, 4}, {-.5, -1.5, 0.}, {1, 1, 1}, 1.};
+    Detector gate{{{0, 0, 0, .5, 1.}}, 1, 1};
+    gate.row_samples = 2;
+    const Projector integrated(a, restored, layers, gate);
+    const JointScan average[] = {{integrated, obs.first(1)}};
+    auto coupled = kernel::gauss::gram_filter(average, layers, 1, 0, false, {}, {.gram = {.steps = 5}});
+    std::vector<float> even(layers.voxels(), 1.f), odd(even), result(even);
+    std::fill(odd.begin() + 16, odd.end(), -1.f);
+    float observed;
+    integrated.forward(odd.data(), &observed);
+    if (std::abs(observed) > 1.e-6) return false;
+    coupled->apply(odd.data(), result.data());
+    for (std::size_t i = 0; i < odd.size(); ++i)
+        if (std::abs(result[i] - 5 * odd[i]) > 3.e-6) return false;
+    coupled->apply(even.data(), result.data());
+    return result[0] > 0 && result[0] < 4.99f;
+}
 
 // A second exposure repeats the first. With four samples of length 1/2,
 // A A^T is the identity, giving a closed-form weighted ridge prediction.
@@ -98,6 +151,11 @@ static bool repeated_exposure() {
     const JointScan continuous[] = {{shared, obs, weights}};
     const auto density = gaussian_lattice_reconstruct(continuous, 2, .6, opt, &wide);
     if (density.volume.size() != wide.voxels() || !(density.training_rms < std::sqrt(91./6))) return false;
+    auto accelerated = opt;
+    accelerated.gram.steps = 4;
+    const auto stepped = gaussian_lattice_reconstruct(continuous, 2, .6, accelerated, &wide);
+    if (stepped.volume.size() != wide.voxels() || !(stepped.training_rms < std::sqrt(91./6))) return false;
+    if (!check_gram(a, restored, train, obs, weights)) return false;
     const Projector spectral(a, restored, wide, train, vc_tomography::Device::CPU, 1, {0});
     const JointScan data[] = {{spectral, obs, weights}};
     const std::vector<float> identity[] = {{1.f, 1.f}}, half[] = {{.5f}};

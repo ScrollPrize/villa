@@ -303,6 +303,9 @@ void Projector::expand_adjoint(const float* y, float* x, std::span<const float> 
 std::span<const double> kernel::GaussianAccess::factor(const Projector& p) {
     return p.impl_->gaussian_factor;
 }
+kernel::Rays kernel::GaussianAccess::detector(const Projector& p) {
+    return p.impl_->rays;
+}
 kernel::Rays kernel::GaussianAccess::rays(const Projector& p) {
     if (p.uses_fourier() || p.xy_bin() != 1 || p.grid().slab_origins.size() > 1)
         throw Error("Gaussians require an unbinned ray plan on one contiguous grid");
