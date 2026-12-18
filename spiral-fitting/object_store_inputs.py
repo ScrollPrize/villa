@@ -1490,6 +1490,15 @@ def _limit_worker_threads():
     torch.set_num_threads(1)
 
 
+def _materialize_pickled(config, pins):
+    """materialize_pinned_patches' result in a worker process, pickled by
+    value: the multiprocessing pickler would pass every tensor of every
+    patch as its own shared-memory mapping, and a batch of thousands of
+    patches exhausts the process's mappings."""
+    import pickle
+    return pickle.dumps(materialize_pinned_patches(config, pins), protocol=pickle.HIGHEST_PROTOCOL)
+
+
 class PatchBatches:
     """The patches a configuration selects, pinned once (at the store's head,
     or at object_store_input_position, as load_fit_inputs pins a fit's) and
@@ -1533,17 +1542,18 @@ class PatchBatches:
             return
         import collections
         import multiprocessing
+        import pickle
         from concurrent.futures import ProcessPoolExecutor
         context = multiprocessing.get_context('spawn')
         with ProcessPoolExecutor(self.workers, mp_context=context,
                                  initializer=_limit_worker_threads) as pool:
             pending = collections.deque()
             for pins in self.batch_pins():
-                pending.append(pool.submit(materialize_pinned_patches, self.config, pins))
+                pending.append(pool.submit(_materialize_pickled, self.config, pins))
                 if len(pending) > self.workers:
-                    yield pending.popleft().result()
+                    yield pickle.loads(pending.popleft().result())
             while pending:
-                yield pending.popleft().result()
+                yield pickle.loads(pending.popleft().result())
 
 
 def describe_selection(config):
