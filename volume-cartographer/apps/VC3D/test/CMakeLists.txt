@@ -827,6 +827,28 @@ vc_register_test_target(test_viewer_hud_view)
 vc_register_ctest(viewer_hud_view test_viewer_hud_view)
 set_tests_properties(viewer_hud_view PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# Pointer events away from embedded widgets do not shape-test the contours in a slice view.
+# VC_VIEW_HIT_TEST_BENCH=<points> also prints timings.
+add_executable(test_viewer_view_hit_test
+    test_viewer_view_hit_test.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/volume_viewers/CVolumeViewerView.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/volume_viewers/CVolumeViewerView.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/volume_viewers/ViewerHud.hpp)
+set_target_properties(test_viewer_view_hit_test PROPERTIES
+    AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+target_include_directories(test_viewer_view_hit_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/apps/VC3D)
+target_link_libraries(test_viewer_view_hit_test PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Test
+    vc_core)
+add_test(NAME viewer_view_hit_test COMMAND test_viewer_view_hit_test)
+vc_register_test_target(test_viewer_view_hit_test)
+vc_register_ctest(viewer_view_hit_test test_viewer_view_hit_test)
+set_tests_properties(viewer_view_hit_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 # Line Annotation pane frames and toolbar spin-box sizing: widgets only.
 add_executable(test_line_annotation_pane_widgets test_line_annotation_pane_widgets.cpp)
 target_include_directories(test_line_annotation_pane_widgets PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
