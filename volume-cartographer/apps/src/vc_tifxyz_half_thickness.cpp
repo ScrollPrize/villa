@@ -55,6 +55,8 @@
 #include <tuple>
 #include <filesystem>
 #include <functional>
+#include <future>
+#include <optional>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -255,18 +257,19 @@ double quantile(std::vector<double> v, double q)
     return v[k];
 }
 
-// One column band: the grid's `window` (the band's core columns [core0, core1) of it and their halo), the whole
-// pipeline on it, the core's columns written at column `at` of `writer`. Files of the band are named with `prefix`.
-// A partner reach (columns) above `maxReach` throws: the halo would not hold the core's partners.
-struct BandResult { Json report; std::string inward; };
-BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::tifxyz::Metadata& metadata, double spacing,
-                       const std::array<int64_t, 4>& window, int64_t core0, int64_t core1, double maxReach,
-                       vcr::tifxyz::BandWriter& writer, int64_t at0, const std::string& prefix,
-                       const std::function<void(const std::string&)>& tell)
+// A band's core columns for the output: rows x width, row-major.
+struct BandColumns { int64_t at = 0, width = 0; std::vector<float> xyz, halfIn, halfOut; std::vector<uint8_t> valid, mask; };
+// One column band: `coords`, the grid's `window` (the band's core columns [core0, core1) of it and their halo), the
+// whole pipeline on it; the core's columns (at column `at0` of the output) are returned. `gpuStarts` runs once, as the
+// GPU work begins (the host is free then). Files of the band are named with `prefix`. A partner reach (columns) above
+// `maxReach` throws: the halo would not hold the core's partners.
+struct BandResult { Json report; std::string inward; BandColumns columns; };
+BandResult processBand(const Json& cfg, vcr::tifxyz::Coordinates coords, const vcr::tifxyz::Metadata& metadata, double spacing,
+                       const std::array<int64_t, 4>& window, int64_t core0, int64_t core1, double maxReach, int64_t at0,
+                       const std::function<void()>& gpuStarts, const std::string& prefix, const std::function<void(const std::string&)>& tell)
 {
     const std::filesystem::path out = cfg.at("out").get<std::string>();
     const std::size_t workers = cfg.value("workers", std::size_t{32});
-    auto coords = reader.window(window);
     const int64_t rows = coords.rows, cols = coords.cols;
     vcr::tifxyz::Surface surface(rows, cols, std::move(coords.xyz), std::move(coords.valid), metadata);
     tell("read " + std::to_string(rows) + " x " + std::to_string(cols) + " vertices at " + std::to_string(spacing) + " voxels");
@@ -505,7 +508,13 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::
     };
     const std::size_t nv = valid.size();
     double validCount = 0;
-    for (const auto v : solvable) validCount += v;
+    {
+        std::vector<double> perRow(static_cast<std::size_t>(rows), 0.);
+        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+            for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) perRow[r] += solvable[i];
+        });
+        for (const double v : perRow) validCount += v;
+    }
     const auto pctOf = [&](double k) { return validCount > 0 ? 100 * k / validCount : 0.; };
 
     // Measuring the solved pairs on the device (vc::geometry::measureSheetPairs): per side and vertex the half
@@ -635,6 +644,7 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::
         return m;
     };
 
+    gpuStarts();
     report["pairing"] = solveTiled({}, "pairing");
     auto measured = measure();
     report["support_first_solve"] = measureReport(measured);
@@ -742,7 +752,9 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::
                 rho[i] = 0.5f + (rho[i] - 0.5f) * float(std::exp(-double(ratioDistance[i]) / decay));
         });
     };
+    tell("outliers checked");
     thicknessFields();
+    tell("T and rho");
     // Bends: where a mid-surface M = P + h n_side (h = rho T or (1 - rho) T) folds, its cell area against the sheet's
     // below fold_floor (forward differences), the side's pairs within unreliable_dilate cells are not used; T and rho
     // once more without them.
@@ -788,9 +800,16 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::
                 }
             });
             // The mid-surface on side k: in side (k == inSide) is the pairs of side inSide.
-            for (std::size_t i = 0; i < nv; ++i) if (bend[k][i] && used[k][i]) { used[k][i] = 0; any = true; }
+            std::atomic<bool> dropped{false};
+            vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+                bool here = false;
+                for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) if (bend[k][i] && used[k][i]) { used[k][i] = 0; here = true; }
+                if (here) dropped = true;
+            });
+            any = any || dropped;
         }
-        if (any) thicknessFields();
+        tell("mid-surface folds checked");
+        if (any) { thicknessFields(); tell("T and rho without the folds"); }
     }
     std::vector<float> halfIn(nv), halfOut(nv);
     std::vector<uint8_t> mask(nv, 0);
@@ -813,23 +832,23 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::
         // p1, median, p99 over the solvable vertices; the four fields in parallel.
         const std::array<const std::vector<float>*, 4> fields{&T, &rho, &halfIn, &halfOut};
         std::array<Json, 4> q3;
-        vc::objects::parallelFor(4, 4, [&](std::size_t f) {
-            std::vector<float> v;
-            v.reserve(nv);
-            for (std::size_t i = 0; i < nv; ++i) if (solvable[i]) v.push_back((*fields[f])[i]);
-            if (v.empty()) { q3[f] = Json{nullptr, nullptr, nullptr}; return; }
-            Json out = Json::array();
-            for (const double q : {.01, .5, .99}) {
-                const auto k = std::size_t(q * double(v.size() - 1));
-                std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(k), v.end());
-                out.push_back(double(v[k]));
-            }
-            q3[f] = out;
-        });
+        for (std::size_t f = 0; f < 4; ++f) {
+            const auto& field = *fields[f];
+            const auto q = vc::objects::parallelQuantiles(nv, [&](std::size_t i) { return field[i]; }, [&](std::size_t i) { return solvable[i] != 0; }, {.01, .5, .99}, workers);
+            q3[f] = std::isnan(q[0]) ? Json{nullptr, nullptr, nullptr} : Json{q[0], q[1], q[2]};
+        }
         double both = 0, one = 0;
         for (const auto& u : usedRows) { both += u[0]; one += u[1]; }
         double outliers[2] = {0, 0}, bends[2] = {0, 0};
-        for (std::size_t k = 0; k < 2; ++k) for (std::size_t i = 0; i < nv; ++i) { outliers[k] += outlier[k][i]; bends[k] += bend[k][i] == 1; }
+        {
+            std::vector<std::array<double, 4>> perRow(static_cast<std::size_t>(rows));
+            vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+                perRow[r] = {0, 0, 0, 0};
+                for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
+                    for (std::size_t k = 0; k < 2; ++k) { perRow[r][k] += outlier[k][i]; perRow[r][2 + k] += bend[k][i] == 1; }
+            });
+            for (const auto& t : perRow) { outliers[0] += t[0]; outliers[1] += t[1]; bends[0] += t[2]; bends[1] += t[3]; }
+        }
         report["half_thickness"] = {{"inward_normal_side", plusIsIn ? "+n" : "-n"}, {"outlier_percent_plus_minus", {pctOf(outliers[0]), pctOf(outliers[1])}},
                                     {"mid_surface_fold_percent_plus_minus", {pctOf(bends[0]), pctOf(bends[1])}}, {"both_sides_used_percent", pctOf(both)}, {"one_side_used_percent", pctOf(one)},
                                     {"total_gap_voxels_p1_median_p99", q3[0]}, {"split_in_share_p1_median_p99", q3[1]},
@@ -849,18 +868,13 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::
     // unreliable, bit 4 in side without partner, bit 8 out side without partner, bit 16 sheets crossing (either side),
     // bit 32 partner off the normal (either side), bit 64 h outlier against its local median (either side), bit 128 a
     // mid-surface folds there (either side, before dilation).
+    BandColumns columns;
     {
-        const bool whole = core0 == 0 && core1 == cols;
-        const auto part = [&](const auto& full, int k) { return whole ? full : columnsOf(full, rows, cols, k, core0, core1, workers); };
-        const auto xyz = part(surface.xyz(), 3);
-        const auto ok = part(surface.valid(), 1);
-        const auto hi = part(halfIn, 1), ho = part(halfOut, 1);
-        const auto mk = part(mask, 1);
-        writer.writeColumns(at0, core1 - core0, xyz.data(), ok.data(), {hi.data(), ho.data(), mk.data()});
+        const auto part = [&](const auto& full, int k) { return columnsOf(full, rows, cols, k, core0, core1, workers); };
+        columns = {at0, core1 - core0, part(surface.xyz(), 3), part(halfIn, 1), part(halfOut, 1), part(surface.valid(), 1), part(mask, 1)};
     }
     report["core_columns"] = {core0, core1};
-    tell("written columns " + std::to_string(at0) + " to " + std::to_string(at0 + core1 - core0));
-    return {report, report["inward"]["inward_side"].get<std::string>()};
+    return {report, report["inward"]["inward_side"].get<std::string>(), std::move(columns)};
 }
 
 int run(const Json& cfg)
@@ -906,20 +920,53 @@ int run(const Json& cfg)
         if (core < T) throw std::runtime_error("band_vertices " + std::to_string(bandVertices) + " too small for " + std::to_string(rows) + " rows and band_halo " + std::to_string(bandHalo));
         for (int64_t c0 = 0; c0 < cols; c0 += core) cores.push_back({c0, std::min(cols, c0 + core)});
     }
+    const bool one = cores.size() == 1;
+    // Band k reads columns [a, b): its core and the halo.
+    const auto readRange = [&](std::size_t k) {
+        const auto [c0, c1] = cores[k];
+        return std::pair<int64_t, int64_t>{one ? 0 : std::max<int64_t>(0, c0 - bandHalo), one ? cols : std::min(cols, c1 + bandHalo)};
+    };
+    const auto read = [&](std::size_t k) {
+        const auto [a, b] = readRange(k);
+        auto coords = reader.window({region[0], region[1] + a, rows, b - a});
+        tell("read band " + std::to_string(k + 1) + ": " + std::to_string(coords.rows) + " x " + std::to_string(coords.cols) + " vertices");
+        return coords;
+    };
+    const auto write = [&](const BandColumns& c) {
+        writer.writeColumns(c.at, c.width, c.xyz.data(), c.valid.data(), {c.halfIn.data(), c.halfOut.data(), c.mask.data()});
+        tell("written columns " + std::to_string(c.at) + " to " + std::to_string(c.at + c.width));
+    };
+    // While a band's GPU work runs, one background task writes the band before and reads the band after it.
     Json bands = Json::array();
     std::string inward;
+    std::optional<BandColumns> pending;
+    std::future<vcr::tifxyz::Coordinates> io;
+    vcr::tifxyz::Coordinates coords = read(0);
     for (std::size_t k = 0; k < cores.size(); ++k) {
         const auto [c0, c1] = cores[k];
-        const bool one = cores.size() == 1;
-        const int64_t a = one ? 0 : std::max<int64_t>(0, c0 - bandHalo), b = one ? cols : std::min(cols, c1 + bandHalo);
+        const auto [a, b] = readRange(k);
         tell("band " + std::to_string(k + 1) + "/" + std::to_string(cores.size()) + ": columns " + std::to_string(c0) + " to " + std::to_string(c1) + " (read " + std::to_string(a) + " to " + std::to_string(b) + ")");
-        const auto result = processBand(cfg, reader, metadata, spacing, {region[0], region[1] + a, rows, b - a}, c0 - a, c1 - a,
-                                        one ? std::numeric_limits<double>::infinity() : double(bandHalo - margin), writer, c0,
-                                        one ? std::string() : "band" + std::to_string(k) + "_", tell);
+        bool started = false;
+        const std::function<void()> gpuStarts = [&] {
+            if (started) return;
+            started = true;
+            io = std::async(std::launch::async, [&, k, before = std::move(pending)]() {
+                if (before) write(*before);
+                return k + 1 < cores.size() ? read(k + 1) : vcr::tifxyz::Coordinates{};
+            });
+            pending.reset();
+        };
+        auto result = processBand(cfg, std::move(coords), metadata, spacing, {region[0], region[1] + a, rows, b - a}, c0 - a, c1 - a,
+                                  one ? std::numeric_limits<double>::infinity() : double(bandHalo - margin), c0, gpuStarts,
+                                  one ? std::string() : "band" + std::to_string(k) + "_", tell);
         if (k && result.inward != inward) throw std::runtime_error("band " + std::to_string(k) + " finds the inward side " + result.inward + ", the bands before " + inward);
         inward = result.inward;
         bands.push_back(result.report);
+        if (!started) throw std::logic_error("band without GPU work");
+        coords = io.get();
+        pending = std::move(result.columns);
     }
+    write(*pending);
     writer.finish();
     tell("written " + (out / "surface").string());
     std::ofstream(out / "report.json") << Json{{"window", region}, {"inward_side", inward}, {"bands", bands}}.dump(1) << "\n";

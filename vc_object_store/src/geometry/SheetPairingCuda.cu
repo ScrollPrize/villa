@@ -545,7 +545,7 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
     for (;; ++step) {
         compose<<<blocksFor(un), threads, 0, winding_field::stream>>>(L, urows, ucols, d.data());
         gradient<<<blocksFor(un), threads, 0, winding_field::stream>>>(g, w, d.data(), grad.data(), energy.data(), paired.data());
-        // Every check_every steps: the means, and a stop once their sum changed by less than `tolerance` of it.
+        // Every check_every steps: the means, and a stop once their sum improved by less than `tolerance` of it (or rose).
         if (step % o.checkEvery == 0 || step == o.steps) {
             SheetPairingStep at;
             at.step = step;
@@ -560,7 +560,7 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
                 o.tell("pairing step " + std::to_string(step) + ", weighted means: side " + std::to_string(at.side) + ", normal " + std::to_string(at.normal) + ", inverse " + std::to_string(at.inverse) +
                        " per pair; smooth " + std::to_string(at.smooth) + ", fold " + std::to_string(at.fold) + " per vertex; paired +n " + std::to_string(100 * at.paired[0]) + " %, -n " + std::to_string(100 * at.paired[1]) + " %");
             const double total = at.side + at.normal + at.inverse + at.smooth + at.fold;
-            const bool settled = previous >= 0 && std::abs(previous - total) <= o.tolerance * std::max(std::abs(previous), 1e-30);
+            const bool settled = previous >= 0 && previous - total <= o.tolerance * std::max(std::abs(previous), 1e-30);
             previous = total;
             if (settled || step >= o.steps) break;
         }

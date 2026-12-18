@@ -5,7 +5,7 @@
 // The offsets are solved on a CUDA device from start values (e.g. sparse ray hits, filled) at every `stride`-th vertex
 // (partners still sampled on the whole surface; the result is bilinear back onto every vertex), as pyramid unknowns: d
 // is the sum of every level's bilinear field (level l at 2^l unknown cells), all levels optimised together (Adam),
-// until the sum of the term means changes by less than `tolerance` of it over `checkEvery` steps (at most `steps`). Terms,
+// until the sum of the term means improves by less than `tolerance` of it over `checkEvery` steps (or rises) (at most `steps`). Terms,
 // plain least squares:
 //  - sideways: the part of Q - P perpendicular to the pair's mean normal (voxels^2), Q = S(u + d(u));
 //  - normal:   1 - |n_P . n_Q|;
