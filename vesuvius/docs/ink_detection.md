@@ -453,7 +453,8 @@ the second output.
 | `--output-prefix` | Folder-mode filename prefix, default empty. |
 | `--mask-path` | Optional 2D TIFF; nonzero pixels limit scheduled output. |
 | `--resolution` | Zarr pyramid key, default `0`; bare arrays require level 0. |
-| `--num-workers`, `--workers` | DataLoader workers, default `4`. |
+| `--num-workers`, `--workers` | DataLoader workers, default `4`. A remote (`http(s)://`, `s3://`) input given none of `--num-workers`, `--loader-threads` and `--chunk-cache-size` is read on 4 loader threads instead, through one 512 MiB chunk cache that both directions share, so overlapping patches do not fetch the same chunk again. |
+| `--loader-threads` | Read patches on this many threads instead of spawned workers; default `0` (see `--num-workers` for remote inputs). |
 | `--prefetch-factor` | Per-worker prefetch factor, default `2`. |
 | `--chunk-cache-size` | Decoded source chunks retained per worker; default `0` disables caching. RAM use scales with chunk dimensions, dtype, selected depth, and worker count. Concurrent threads share pending reads. |
 | `--overlap` | Inference overlap fraction in `[0,1)`, default `0.5`. |

@@ -27,8 +27,9 @@ def open_volume_root(
     *,
     cache_dir: str | Path | None = None,
     cache_max_gb: float | None = None,
+    memory_cache: Any = None,
 ):
-    """Open a Zarr root with vc_reader's remote transport and optional disk cache."""
+    """Open a Zarr root with vc_reader's remote transport, optional disk cache and memory cache."""
     path_text = str(path)
     auth: Any = "auto"
     if auth_json_path is not None and path_text.startswith("https://") and _PUBLIC_S3_VOLUME_SUBSTRING not in path_text:
@@ -40,6 +41,7 @@ def open_volume_root(
         auth=auth,
         cache_dir=None if cache_dir is None else str(cache_dir),
         cache_max_bytes=None if cache_max_gb is None else int(float(cache_max_gb) * 1e9),
+        memory_cache=memory_cache,
     )
 
 
@@ -82,6 +84,7 @@ def open_volume(
     *,
     cache_dir: str | Path | None = None,
     cache_max_gb: float | None = None,
+    memory_cache: Any = None,
     root_array_is_requested_level: bool = False,
 ):
     """Open one Zarr pyramid level through the shared root boundary."""
@@ -91,6 +94,7 @@ def open_volume(
         auth_json_path,
         cache_dir=cache_dir,
         cache_max_gb=cache_max_gb,
+        memory_cache=memory_cache,
     )
     return select_volume_level(
         root,
