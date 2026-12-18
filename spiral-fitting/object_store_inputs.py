@@ -1465,6 +1465,89 @@ def load_fit_inputs(config, *, external_frames=None, dist=None,
     return inputs
 
 
+def _patches_only(request):
+    """``request`` selecting its patches alone: no track, no outer shell."""
+    return dataclasses.replace(request, selectors={**request.selectors, 'track': _NONE},
+                               outer_shell='off')
+
+
+def materialize_pinned_patches(config, pins):
+    """The patches ``pins`` select (patch_batches' batch), read from the
+    store ``config`` names and materialized as load_fit_inputs
+    materializes a fit's: ``(patches, counts)``."""
+    request = dataclasses.replace(_patches_only(request_from_config(config)), pins=pins)
+    with open_store(config) as store:
+        snapshot = read_snapshot(store, request)
+        return materialize_patches(
+            store, snapshot, z_begin=config['z_begin'], z_end=config['z_end'],
+            z_margin=config['patch_loss_z_margin'],
+            erode_cells_default=config['patch_erode_patches'],
+            exclude_uuids=config['object_store_patch_exclude_uuids'] or ())
+
+
+def _limit_worker_threads():
+    import torch
+    torch.set_num_threads(1)
+
+
+class PatchBatches:
+    """The patches a configuration selects, pinned once at the store's head
+    and materialized batch by batch, for consumers that never hold them all
+    (splice_patches.py).
+
+    Iterating yields ``(patches, counts)`` (materialize_patches' results)
+    for consecutive batches of at most ``batch_size`` selected patches in
+    UUID order, each read at the pinned versions; together they are the
+    patches load_fit_inputs would materialize for the selection. With
+    ``workers`` > 1, worker processes materialize up to ``workers`` + 1
+    batches ahead of the consumer. ``pins`` and ``lines`` (the pinning
+    report) are set on construction."""
+
+    def __init__(self, config, *, batch_size, workers=1, cache_directory=None):
+        self.config = dict(config)
+        self.batch_size = int(batch_size)
+        self.workers = int(workers)
+        request = _patches_only(request_from_config(self.config))
+        with open_store(self.config, cache_directory=cache_directory) as store:
+            prepared = prepare_position(store, request)
+        self.pins = prepared.pins
+        self.lines = prepared.lines
+
+    @property
+    def uuids(self):
+        return list(self.pins.selection.get('surface', ()))
+
+    def __len__(self):
+        return len(self.uuids)
+
+    def batch_pins(self):
+        """The pins of each batch."""
+        uuids = self.uuids
+        for begin in range(0, len(uuids), self.batch_size):
+            chunk = uuids[begin:begin + self.batch_size]
+            yield InputPins(self.pins.position, {uuid: self.pins.references[uuid] for uuid in chunk},
+                            {'surface': chunk, 'track': []}, None)
+
+    def __iter__(self):
+        if self.workers <= 1:
+            for pins in self.batch_pins():
+                yield materialize_pinned_patches(self.config, pins)
+            return
+        import collections
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+        context = multiprocessing.get_context('spawn')
+        with ProcessPoolExecutor(self.workers, mp_context=context,
+                                 initializer=_limit_worker_threads) as pool:
+            pending = collections.deque()
+            for pins in self.batch_pins():
+                pending.append(pool.submit(materialize_pinned_patches, self.config, pins))
+                if len(pending) > self.workers:
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
+
+
 def describe_selection(config):
     """snapshot_summary of the selection a fit configuration names, read
     from its store as it stands, without materializing anything and

@@ -4156,11 +4156,13 @@ class FitContext:
         if self.dist.is_main_process:
             self.write_final_outputs('fitted')
 
-    def write_final_outputs(self, suffix):
+    def write_final_outputs(self, suffix, patch_batches=None):
         """The end-of-stage outputs of the main process: the final
         checkpoint (completed_iterations = the configured horizon), the fiber
         health metrics, the fiber and patch satisfaction passes and the mesh
-        export."""
+        export. ``patch_batches`` (object_store_inputs.PatchBatches) are
+        evaluated and spliced batch by batch in place of the fit's patches
+        (save_overlay_and_print_satisfaction)."""
         progress = progress_or_null(self.progress)
         # The finished fit is stored (and measured, and exported) as a
         # single-scale table; an interrupted one keeps both levels to resume.
@@ -4226,6 +4228,7 @@ class FitContext:
             progress=progress,
             fiber_windings=self._fiber_range_windings(),
             extra_summary=fiber_summary,
+            patch_batches=patch_batches,
         )
         progress.finish()
         progress.clear()

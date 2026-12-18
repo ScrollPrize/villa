@@ -785,16 +785,30 @@ one) and the largest component's fiber distances in fit voxels per family.
 `splice_patches.py` splices patches into the outputs of a fit trained without
 them (the fibers-only fit, or a checkpoint `pin_gap_table.py` wrote from one),
 whose own `_spliced` meshes equal the plain ones. It loads the finished
-checkpoint with the store's patches selected and writes the end-of-fit outputs
-again (satisfaction passes, meshes and their `_spliced` variants) into a new
-run directory; the patches serve the splice only, nothing is trained and the
-model is unchanged. The patches may come from another store than the fit's
-and be selected by tag:
+checkpoint as it was fitted and writes the end-of-fit outputs again
+(satisfaction passes, meshes and their `_spliced` variants) into a new run
+directory, with the store's patches in place of the fit's own; the patches
+serve the splice only, nothing is trained and the model is unchanged. The
+patches may come from another store than the fit's and be selected by tag:
 
 ```sh
 python splice_patches.py --checkpoint run/checkpoint_fitted.ckpt --inputs spiral-inputs.json \
-  --cache cache-dir --object-store patches.vcobj --patch-tags ws-cov-wc21 --out-dir spliced-run
+  --cache cache-dir --object-store patches.vcobj --patch-tags ws-cov-wc21 --out-dir spliced-run \
+  [--batch-size 20000] [--workers 8]
 ```
+
+The selection is pinned once at the store's head (recorded in the run's
+`splice_inputs.json`) and read, evaluated and spliced `--batch-size` patches
+at a time (`object_store_inputs.PatchBatches`,
+`satisfaction_metrics.splice_patch_batches`), `--workers` processes reading
+batches ahead of the evaluation, so a store of millions of patches never has
+to be resident at once. The export grid is built first, up to the winding cap
+`save_mesh` applies (`shell_outer_winding_idx`), and the winding range written
+is the one a single pass would write. The outputs equal a single pass's (a
+grid cell several patches cover keeps the last write either way), except that
+the PNG satisfaction overlay is not drawn. `satisfaction_metrics_fitted.json`
+also counts `splice_eligible_patches`, the patches the splice used (those
+passing the splicing profile, whole or along their boundary).
 
 ### Frames and units
 

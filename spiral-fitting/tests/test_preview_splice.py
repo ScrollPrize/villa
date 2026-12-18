@@ -8,6 +8,8 @@ import math
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 import torch
 
 import half_thickness
@@ -246,3 +248,83 @@ def check_final_mesh_matches_whole_grid_reference(tmp_path):
                     layout.apply(half[:, columns, index]))
     changed = (spliced != plain).any(dim=-1)
     assert not torch.equal(half_plain[changed], half_spliced[changed])
+
+
+def test_batched_splice_matches_one_pass(tmp_path):
+    """splice_patch_batches (the patches evaluated and spliced one batch at a
+    time into a grid built first, up to the shell cap) writes exactly what
+    save_mesh writes from one evaluation of all of them, and every patch's
+    satisfaction results are the one pass's. The overlapping patches fall in
+    different batches; on one thread the last write wins in both."""
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        check_batched_splice_matches_one_pass(tmp_path)
+    finally:
+        torch.set_num_threads(threads)
+
+
+def check_batched_splice_matches_one_pass(tmp_path):
+    from satisfaction_metrics import splice_patch_batches
+    thetas = [0.1 * step for step in range(1, 20)]
+    zs = [4.0 * step for step in range(18)]
+    patches = {"a": patch_on_spiral(11.3, thetas, zs),
+               "b": patch_on_spiral(11.25, thetas[3:], zs[2:]),
+               "c": patch_on_spiral(7.2, thetas, zs),
+               # Leaning outwards across 1.35 windings: fails the splicing profile.
+               "d": patch_on_spiral(9.0, thetas, zs)}
+    lean = patches["d"].zyxs[..., :1] / zs[-1]
+    patches["d"].zyxs[..., 1:] *= 1 + 0.15 * lean
+    transform = Wobble()
+    dr = torch.tensor(DR)
+    z_begin, z_end = 0, 80
+    cfg = {"shell_outer_winding_idx": 14, "output_step_size": STEP,
+           "model_flow_bounds_z_margin": 3}
+    winding_range = (2, 13)
+
+    def capture_into(store):
+        def capture(zyxs, path, uuid, **kwargs):
+            store[uuid] = (zyxs.copy(), {name: value.copy() for name, value
+                                         in kwargs["channels"].items()})
+        return capture
+
+    patch_list = list(patches.values())
+    atlas = _ListPatchAtlas(patch_list, torch.device("cpu"))
+    evaluation = evaluate_patch_satisfaction_packed(
+        transform, dr, patch_list, atlas, z_begin, z_end, include_splicing=True)
+    one_pass = {}
+    with mock.patch.object(spiral_helpers, "save_tifxyz", side_effect=capture_into(one_pass)):
+        spiral_helpers.save_mesh(
+            transform, dr, patch_list, str(tmp_path), cfg, z_begin, z_end, 9.6,
+            winding_range=winding_range, patch_satisfaction_evaluation=evaluation,
+            patch_atlas=atlas, z_direction_is_top_to_bottom=None)
+
+    batches = [({"a": patches["a"]}, {"patches": 1}),
+               ({}, {"patches": 0}),
+               ({"b": patches["b"], "c": patches["c"], "d": patches["d"]}, {"patches": 3})]
+    streamed = splice_patch_batches(batches, transform, dr, cfg, z_begin, z_end,
+                                    num_windings=cfg["shell_outer_winding_idx"])
+    assert streamed.patch_ids == ["a", "b", "c", "d"]
+    strict, splicing = evaluation.profiles["strict"], evaluation.profiles["splicing"]
+    assert torch.equal(streamed.satisfied_patches, strict.satisfied_patches)
+    assert torch.equal(streamed.satisfied_areas, strict.satisfied_areas)
+    assert torch.equal(streamed.total_areas, strict.total_areas)
+    assert torch.equal(streamed.boundary_satisfied_patches, strict.boundary_satisfied_patches)
+    assert torch.equal(streamed.splice_eligible,
+                       splicing.satisfied_patches | splicing.boundary_satisfied_patches)
+    assert streamed.splice_eligible.tolist() == [True, True, True, False]
+    assert (streamed.patch_winding_min, streamed.patch_winding_max) == (
+        evaluation.patch_winding_min, evaluation.patch_winding_max)
+    batched = {}
+    with mock.patch.object(spiral_helpers, "save_tifxyz", side_effect=capture_into(batched)):
+        streamed.write(str(tmp_path), cfg, 9.6, winding_range=winding_range,
+                       z_direction_is_top_to_bottom=None)
+    assert sorted(batched) == sorted(one_pass)
+    assert any(name.endswith("_spliced") for name in batched)
+    for name, (zyxs, channels) in one_pass.items():
+        assert np.array_equal(batched[name][0], zyxs), name
+        for channel, values in channels.items():
+            assert np.array_equal(batched[name][1][channel], values), (name, channel)
+    differs = [name for name in one_pass if name.endswith("_spliced")
+               and not np.array_equal(one_pass[name][0], one_pass[name[:-len("_spliced")]][0])]
+    assert differs == ["w007_spliced", "w011_spliced"]

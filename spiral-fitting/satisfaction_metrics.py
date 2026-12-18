@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -12,8 +13,16 @@ from sample_spiral import (
     get_theta_crossing_step_adjustments,
 )
 from spiral_helpers import (
+    build_mesh_grid,
+    capped_winding_range,
     compute_winding_range_and_input_extents,
+    mesh_out_dir,
+    MeshGrid,
+    remeasure_half_thickness,
     save_mesh,
+    splice_eligible_patches,
+    splice_mesh_grid,
+    write_mesh_windings,
     _warn_if_inputs_exceed_flow_bounds,
 )
 from tracks import get_track_satisfied_counts_in_chunks
@@ -665,6 +674,132 @@ def get_patch_satisfied_areas(
     return satisfied_patches, satisfied_areas, total_areas, satisfied_quad_masks, boundary_satisfied_patches, target_winding_idx_per_patch
 
 
+def _splice_eligible(evaluation):
+    """The patches of an evaluation the splice uses (splice_eligible_patches)."""
+    return splice_eligible_patches(evaluation).cpu()
+
+
+def _streamed_grid_windings(cfg):
+    """The windings of the grid batches are spliced into before the export's
+    winding range is known: up to the cap save_mesh applies
+    (shell_outer_winding_idx), else the gap expander's capacity, past which
+    no patch's windings are fitted."""
+    if cfg['shell_outer_winding_idx'] is not None:
+        return int(cfg['shell_outer_winding_idx'])
+    return int(cfg.get('model_gap_expander_capacity_windings',
+                       cfg['model_gap_expander_num_windings']))
+
+
+@dataclass
+class StreamedSplice:
+    """Patches evaluated and spliced batch by batch (splice_patch_batches):
+    the per-patch strict-profile results in patch order, the patches the
+    splice used, their winding range, and the export grid before (``plain``)
+    and after (``spliced``) splicing; ``written`` marks the spliced cells."""
+    patch_ids: list
+    satisfied_patches: torch.Tensor
+    satisfied_areas: torch.Tensor
+    total_areas: torch.Tensor
+    boundary_satisfied_patches: torch.Tensor
+    splice_eligible: torch.Tensor
+    patch_winding_min: int
+    patch_winding_max: int
+    plain: MeshGrid
+    spliced: MeshGrid
+    written: torch.Tensor
+    slice_to_spiral_transform: object
+    dr_per_winding: torch.Tensor
+
+    def write(self, out_path, cfg, voxel_size_um, *, winding_range, z_direction_is_top_to_bottom,
+              run_tag=None, name='mesh', progress=None):
+        """save_mesh's outputs for ``winding_range``: the plain and the
+        spliced windings, the spliced cells' half thicknesses measured from
+        their spliced positions."""
+        min_winding_idx, max_winding_idx = capped_winding_range(winding_range, cfg)
+        print(f'save_mesh {name}: winding range [{min_winding_idx}, {max_winding_idx})')
+        out_dir = mesh_out_dir(out_path, name, run_tag)
+        os.makedirs(out_dir, exist_ok=True)
+        if progress is not None:
+            progress.begin(
+                'finalizing', 'Writing final mesh windings',
+                step=0, total_steps=2 * len(self.plain.num_thetas_by_winding), unit='windings')
+        output_done = 0
+        remeasure_half_thickness(self.spliced, self.slice_to_spiral_transform,
+                                 self.dr_per_winding, self.written)
+        for uuid_suffix, grid in (('', self.plain), ('_spliced', self.spliced)):
+            output_done = write_mesh_windings(
+                grid, out_dir, uuid_suffix, cfg, voxel_size_um,
+                winding_range=(min_winding_idx, max_winding_idx),
+                z_direction_is_top_to_bottom=z_direction_is_top_to_bottom,
+                run_tag=run_tag, name=name, progress=progress, output_done=output_done)
+
+
+@torch.inference_mode()
+def splice_patch_batches(patch_batches, slice_to_spiral_transform, dr_per_winding, cfg,
+                         z_begin, z_end, *, num_windings, progress=None):
+    """Evaluate (evaluate_patch_satisfaction_packed, both profiles) and
+    splice (save_mesh's splice) the patches of ``patch_batches`` (an
+    iterable of ``(patches, counts)``) one batch at a time into the export
+    grid of windings 0 .. ``num_windings`` - 1, built first. Only one batch
+    is resident at a time. Every patch's results are those of a single
+    pass; a cell several batches write keeps the last write, as a cell
+    several quad batches of one pass write does. Returns a StreamedSplice."""
+    started = time.perf_counter()
+    device = dr_per_winding.device
+    grid = build_mesh_grid(slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_end,
+                           num_windings, progress=progress)
+    plain = MeshGrid(grid.scroll_zyxs.clone(), None if grid.half is None else grid.half.clone(),
+                     grid.num_thetas_by_winding, grid.spiral_zs, grid.spiral_yxs, grid.z0,
+                     grid.grid_spacing)
+    written = torch.zeros(grid.flat_zyxs.shape[0], dtype=torch.bool)
+    print(f'splice grid: windings [0, {num_windings}), {grid.flat_zyxs.shape[0]:,} cells, '
+          f'built in {time.perf_counter() - started:.0f}s')
+    patch_ids, results = [], {name: [] for name in (
+        'satisfied_patches', 'satisfied_areas', 'total_areas', 'boundary_satisfied_patches',
+        'splice_eligible')}
+    winding_min = winding_max = None
+    counts = Counter()
+    for batch_index, (patches, batch_counts) in enumerate(patch_batches):
+        counts.update(batch_counts)
+        if not patches:
+            continue
+        batch_started = time.perf_counter()
+        patch_list = list(patches.values())
+        atlas = _ListPatchAtlas(patch_list, device)
+        evaluation = evaluate_patch_satisfaction_packed(
+            slice_to_spiral_transform, dr_per_winding, patch_list, atlas,
+            z_begin, z_end, include_splicing=True, verbose=True)
+        strict = evaluation.profiles['strict']
+        patch_ids.extend(patches.keys())
+        results['satisfied_patches'].append(strict.satisfied_patches)
+        results['satisfied_areas'].append(strict.satisfied_areas)
+        results['total_areas'].append(strict.total_areas)
+        results['boundary_satisfied_patches'].append(strict.boundary_satisfied_patches)
+        results['splice_eligible'].append(_splice_eligible(evaluation))
+        if evaluation.patch_winding_min is not None:
+            winding_min = (evaluation.patch_winding_min if winding_min is None
+                           else min(winding_min, evaluation.patch_winding_min))
+            winding_max = (evaluation.patch_winding_max if winding_max is None
+                           else max(winding_max, evaluation.patch_winding_max))
+        splice_mesh_grid(grid, slice_to_spiral_transform, dr_per_winding, atlas, evaluation,
+                         written=written)
+        del atlas, evaluation
+        print(f'patch batch {batch_index}: {len(patch_list):,} patches in '
+              f'{time.perf_counter() - batch_started:.1f}s; {len(patch_ids):,} so far, '
+              f'{int(written.sum()):,} cells spliced, {time.perf_counter() - started:.0f}s',
+              flush=True)
+    print('patch batches: ' + ', '.join(f'{name} {count}' for name, count in sorted(counts.items())))
+    empty = {'satisfied_patches': torch.bool, 'satisfied_areas': torch.float64,
+             'total_areas': torch.float64, 'boundary_satisfied_patches': torch.bool,
+             'splice_eligible': torch.bool}
+    merged = {name: torch.cat(pieces) if pieces else torch.zeros(0, dtype=empty[name])
+              for name, pieces in results.items()}
+    return StreamedSplice(patch_ids, patch_winding_min=winding_min, patch_winding_max=winding_max,
+                          plain=plain, spliced=grid, written=written,
+                          slice_to_spiral_transform=slice_to_spiral_transform,
+                          dr_per_winding=dr_per_winding, **merged)
+
+
 def save_overlay_and_print_satisfaction(
     suffix,
     *,
@@ -696,25 +831,51 @@ def save_overlay_and_print_satisfaction(
     progress=None,
     fiber_windings=None,
     extra_summary=None,
+    patch_batches=None,
 ):
     """The end-of-stage patch (and track) satisfaction pass and its outputs.
 
     ``extra_summary`` (scalars, e.g. the fiber satisfaction pass's) is added
     to satisfaction_metrics_<suffix>.json's summary.
+
+    ``patch_batches`` (an iterable of ``(patches, counts)``, e.g.
+    object_store_inputs.PatchBatches) replaces ``patches_list`` /
+    ``patches_dict`` / ``patch_atlas``: the patches are evaluated and spliced
+    one batch at a time (splice_patch_batches), so no step holds them all.
+    The outputs are those of one pass over the same patches, except the PNG
+    overlay, which needs every patch at once and is skipped.
     """
-    if progress is not None:
-        progress.begin(
-            'finalizing', 'Evaluating verified patches',
-            detail=f'{len(patches_list):,} patches')
-    patch_evaluation = evaluate_patch_satisfaction_packed(
-        slice_to_spiral_transform, dr_per_winding, patches_list, patch_atlas,
-        z_begin, z_end, include_splicing=True, verbose=True,
-    )
-    strict_profile = patch_evaluation.profiles['strict']
-    satisfied_patches = strict_profile.satisfied_patches
-    satisfied_areas = strict_profile.satisfied_areas
-    total_areas = strict_profile.total_areas
-    boundary_satisfied_patches = strict_profile.boundary_satisfied_patches
+    streamed = None
+    if patch_batches is None:
+        if progress is not None:
+            progress.begin(
+                'finalizing', 'Evaluating verified patches',
+                detail=f'{len(patches_list):,} patches')
+        patch_evaluation = evaluate_patch_satisfaction_packed(
+            slice_to_spiral_transform, dr_per_winding, patches_list, patch_atlas,
+            z_begin, z_end, include_splicing=True, verbose=True,
+        )
+        strict_profile = patch_evaluation.profiles['strict']
+        satisfied_patches = strict_profile.satisfied_patches
+        satisfied_areas = strict_profile.satisfied_areas
+        total_areas = strict_profile.total_areas
+        boundary_satisfied_patches = strict_profile.boundary_satisfied_patches
+        splice_eligible = _splice_eligible(patch_evaluation)
+        patch_ids = list(patches_dict.keys())
+        patch_winding_min = patch_evaluation.patch_winding_min
+        patch_winding_max = patch_evaluation.patch_winding_max
+    else:
+        streamed = splice_patch_batches(
+            patch_batches, slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_end,
+            num_windings=_streamed_grid_windings(cfg), progress=progress)
+        satisfied_patches = streamed.satisfied_patches
+        satisfied_areas = streamed.satisfied_areas
+        total_areas = streamed.total_areas
+        boundary_satisfied_patches = streamed.boundary_satisfied_patches
+        splice_eligible = streamed.splice_eligible
+        patch_ids = streamed.patch_ids
+        patch_winding_min = streamed.patch_winding_min
+        patch_winding_max = streamed.patch_winding_max
     satisfied_count = satisfied_patches.sum().item()
     boundary_satisfied_count = boundary_satisfied_patches.sum().item()
     total_count = satisfied_patches.numel()
@@ -732,6 +893,9 @@ def save_overlay_and_print_satisfaction(
     total_area = float(total_areas.sum().item())
     satisfied_area_ratio = satisfied_area / max(total_area, 1e-9)
     print(f'satisfied_area = {satisfied_area:.1f}/{total_area:.1f} ({satisfied_area_ratio * 100:.1f}%)')
+    splice_eligible_count = int(splice_eligible.sum().item())
+    print(f'splice_eligible_patches = {splice_eligible_count}/{total_count} '
+          f'({splice_eligible_count / max(total_count, 1) * 100:.1f}%)')
     satisfaction_summary = {
         'satisfied_patches': int(satisfied_count),
         'total_patches': int(total_count),
@@ -745,6 +909,7 @@ def save_overlay_and_print_satisfaction(
         'satisfied_area': satisfied_area,
         'total_area': total_area,
         'satisfied_area_fraction': satisfied_area_ratio,
+        'splice_eligible_patches': splice_eligible_count,
     }
     if tracks:
         # Free the patch eval tensors before the (much larger) track eval,
@@ -785,7 +950,6 @@ def save_overlay_and_print_satisfaction(
             print('WARNING: skipped satisfied_tracks metric (CUDA OOM during track evaluation)')
     if extra_summary:
         satisfaction_summary.update(extra_summary)
-    patch_ids = list(patches_dict.keys())
     patch_satisfaction_entries = []
     for pid, sat_area_t, tot_area_t in zip(patch_ids, satisfied_areas.tolist(), total_areas.tolist()):
         fraction = sat_area_t / tot_area_t if tot_area_t > 0 else 0.0
@@ -803,8 +967,10 @@ def save_overlay_and_print_satisfaction(
     need_overlay = (save_png_visualizations
                     and os.environ.get('FIT_SPIRAL_SKIP_SAVE_OVERLAY') != '1')
     need_mesh = os.environ.get('FIT_SPIRAL_SKIP_SAVE_MESH') != '1'
+    if need_overlay and streamed is not None:
+        print('WARNING: no satisfaction overlay for patches evaluated in batches')
+        need_overlay = False
     winding_range = None
-    patch_extents = patch_evaluation.patch_extents
     if need_overlay or need_mesh:
         track_range, _ = compute_winding_range_and_input_extents(
             slice_to_spiral_transform, dr_per_winding, [],
@@ -813,12 +979,12 @@ def save_overlay_and_print_satisfaction(
             fiber_windings=fiber_windings,
         )
         winding_range = track_range
-        if patch_evaluation.patch_winding_min is not None:
+        if patch_winding_min is not None:
             margin = cfg['output_winding_margin']
             patch_range = (
-                max(patch_evaluation.patch_winding_min - margin,
+                max(patch_winding_min - margin,
                     cfg['output_first_winding']),
-                patch_evaluation.patch_winding_max + 1 + margin,
+                patch_winding_max + 1 + margin,
             )
             if winding_range[0] == winding_range[1]:
                 winding_range = patch_range
@@ -831,7 +997,7 @@ def save_overlay_and_print_satisfaction(
         if progress is not None:
             progress.begin('finalizing', 'Rendering satisfaction overlay')
         _warn_if_inputs_exceed_flow_bounds(
-            list(patches_dict.keys()), patch_extents,
+            patch_ids, patch_evaluation.patch_extents,
             flow_field_radius,
             cfg,
         )
@@ -864,7 +1030,11 @@ def save_overlay_and_print_satisfaction(
             out_path, suffix,
             render_volume_scale=render_volume_scale,
         )
-    if need_mesh:
+    if need_mesh and streamed is not None:
+        streamed.write(out_path, cfg, voxel_size_um, winding_range=winding_range,
+                       z_direction_is_top_to_bottom=z_direction_is_top_to_bottom,
+                       run_tag=run_tag, name=suffix, progress=progress)
+    elif need_mesh:
         save_mesh(
             slice_to_spiral_transform, dr_per_winding, patches_list,
             out_path, cfg, z_begin, z_end, voxel_size_um,
