@@ -1,4 +1,7 @@
-"""Bounded vc_reader CPU/CUDA readers and paired native augmentations."""
+"""Bounded vc_reader CPU/CUDA readers and paired native augmentations.
+
+Off CUDA (an Apple GPU or the CPU) vc_reader reads and augments on its CPU backend and the
+samples move to the training device."""
 from collections import OrderedDict
 import json
 from pathlib import Path
@@ -28,9 +31,9 @@ class SurfaceData:
         if len(self.crop_size) != 3 or min(self.crop_size) <= 0:
             raise ValueError("crop_size must contain three positive dimensions")
         self.device = torch.device(device)
-        if self.device.type not in ("cpu", "cuda"):
-            raise ValueError("Supported devices are cuda and cpu (smoke tests)")
-        self.backend = self.device.type
+        if self.device.type not in ("cpu", "cuda", "mps"):
+            raise ValueError("Supported devices are cuda, mps and cpu")
+        self.backend = "cuda" if self.device.type == "cuda" else "cpu"
         self.max_open, self.min_valid_fraction = max_open, min_valid_fraction
         self.readers = OrderedDict()
         targets = {"image": A.Image(valid=None), "label": A.Label(fill=2)}
@@ -117,7 +120,7 @@ class SurfaceData:
             sample = self.pipelines[training](
                 {"image": image.reshape((1, *self.crop_size)), "label": label},
                 seed=int(rng.integers(2**63 - 1)), inplace=True)
-            tensors = {k: self._tensor(sample[k]) for k in ("image", "label", "label_skel")}
+            tensors = {k: self._tensor(sample[k]).to(self.device) for k in ("image", "label", "label_skel")}
             return tensors, {"id": case["id"], "origin_zyx": list(origin)}
         raise RuntimeError(f"Could not find a valid crop in {case['id']}; lower --min-valid-fraction")
 

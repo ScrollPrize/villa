@@ -16,7 +16,7 @@ import torch
 from torch._functorch import config as functorch_config
 
 from .data import SurfaceData
-from .model import SurfaceModel, load_encoder
+from .model import SurfaceModel, compile_supported, load_encoder, resolve_device
 from .vesuvius import medial_loss
 
 
@@ -144,7 +144,8 @@ def parser():
     p.add_argument("--data", type=Path, default=Path("evals/kaggle_surfaces/data"))
     p.add_argument("--output", type=Path, default=Path("evals/kaggle_surfaces/runs/frozen_640000"))
     p.add_argument("--vesuvius-source", type=Path, help="Vesuvius src directory; omit for installed package")
-    p.add_argument("--device", default="cuda:0", help="CUDA for training; cpu is available for smoke tests")
+    p.add_argument("--device", default="auto",
+                   help="auto (CUDA, else an Apple GPU, else the CPU), cuda[:N], mps, or cpu (float32 smoke tests)")
     p.add_argument("--precision", choices=["float32", "bfloat16", "float16"], default="bfloat16")
     p.add_argument("--patch-size", type=int, nargs=3, default=[192, 192, 192])
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
@@ -199,14 +200,21 @@ def main(argv=None):
         p.error("lr and clip-grad must be finite and positive; weight-decay must be finite and nonnegative")
     if args.eval_only and not args.resume:
         p.error("--eval-only requires --resume")
-    device = torch.device(args.device)
+    device = resolve_device(args.device)
+    args.device = str(device)
     if device.type == "cuda":
         from vc_reader import cuda
         if not torch.cuda.is_available() or not cuda.is_available():
             raise RuntimeError("Training requires a working CUDA device and CUDA-enabled vc_reader")
         torch.cuda.set_device(device)
+    elif device.type == "mps":
+        if not torch.backends.mps.is_available():
+            raise RuntimeError("--device mps requires an Apple GPU")
     elif device.type != "cpu" or args.precision != "float32":
         p.error("CPU smoke tests require --device cpu --precision float32")
+    if args.compile and not compile_supported(device, args.precision):
+        print(f"--compile with {args.precision} is not supported on {device.type}; running eager", flush=True)
+        args.compile = False
     torch.set_num_threads(args.cpu_threads)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -223,7 +231,7 @@ def main(argv=None):
     criterion = medial_loss(args.vesuvius_source).to(device)
     parameters = [v for v in model.decoder.parameters() if v.requires_grad]
     optimizer = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=args.weight_decay)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and args.precision == "float16")
+    scaler = torch.amp.GradScaler(device.type, enabled=device.type in ("cuda", "mps") and args.precision == "float16")
     manifest_hash = hashlib.sha256((args.data / "manifest.json").read_bytes()).hexdigest()
     signature = {k: getattr(args, k) for k in ("branch", "patch_size", "blocks", "skips", "normalization", "seed",
                                                "batch_size", "lr", "weight_decay", "precision", "min_valid_fraction")}

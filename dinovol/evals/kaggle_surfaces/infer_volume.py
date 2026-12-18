@@ -57,7 +57,7 @@ def axis_starts(lo: int, hi: int, tile: int, stride: int) -> list[int]:
 
 
 class SurfacePredictor:
-    """Surface probability of one uint8 (D, H, W) CUDA tile: robust normalization, flip TTA, softmax."""
+    """Surface probability of one uint8 (D, H, W) device tile: robust normalization, flip TTA, softmax."""
 
     def __init__(self, model, tta: int = 8, dtype=torch.bfloat16):
         self.model, self.flips, self.dtype = model, FLIPS[:tta], dtype
@@ -69,7 +69,7 @@ class SurfacePredictor:
         for axes in self.flips:
             dims = [2 + a for a in axes]
             x = image.flip(dims) if dims else image
-            with torch.autocast("cuda", dtype=self.dtype, enabled=self.dtype != torch.float32):
+            with torch.autocast(tile.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
                 logits = self.model(x)
             p = logits.float().softmax(1)[:, 1:2]
             total += (p.flip(dims) if dims else p)[0, 0]
@@ -93,7 +93,7 @@ def stream(read, predict, *, shape, bbox, tile, stride, write, start_chunk=0, en
            accumulator_device=None, log=print):
     """Blend lattice tiles into chunk slabs.
 
-    read(z0, z1) -> uint8 (z1 - z0, Y, X) CUDA array over the bbox with zero outside the volume.
+    read(z0, z1) -> uint8 (z1 - z0, Y, X) device array over the bbox with zero outside the volume.
     predict(tile) -> float32 probability. write(chunk_index, uint8 CPU slab of that chunk's depth).
     Only chunks [start_chunk, end_chunk) are written; earlier ones were already committed.
 
@@ -212,7 +212,7 @@ def parser():
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--threads", type=int, default=24)
     p.add_argument("--writer-workers", type=int, default=16)
-    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--device", default="auto", help="auto (CUDA, else an Apple GPU, else the CPU), cuda[:N], mps or cpu")
     p.add_argument("--accumulator-device", default="cpu",
                    help="device of the float32 three-chunk blend ring (cpu saves ~3 chunk slabs of GPU memory)")
     g = p.add_mutually_exclusive_group()
@@ -223,10 +223,14 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    from .model import SurfaceModel, load_encoder
+    from .model import SurfaceModel, compile_supported, load_encoder, resolve_device
 
-    device = torch.device(args.device)
-    torch.cuda.set_device(device)
+    device = resolve_device(args.device)
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    if args.compile and not compile_supported(device, args.precision):
+        print(f"--compile with {args.precision} is not supported on {device.type}; running eager", flush=True)
+        args.compile = False
     reader = open_zarr(args.volume, level=args.level, threads=args.threads)
     shape = tuple(int(n) for n in reader.shape)
     stride, tile = args.stride, args.tile

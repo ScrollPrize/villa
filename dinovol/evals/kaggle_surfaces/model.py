@@ -10,6 +10,23 @@ from dinovol_2.training.config import as_legacy_config
 from .vesuvius import components
 
 
+def resolve_device(name):
+    """``--device``: auto picks CUDA (the current GPU), else an Apple GPU (MPS), else the CPU."""
+    if name == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        name = "mps" if torch.backends.mps.is_available() else "cpu"
+    return torch.device(name)
+
+
+def compile_supported(device, precision):
+    """Whether TorchInductor can run the model at this precision on this device.
+
+    On MPS, inductor runs the decoder's ConvTranspose3d in the autocast dtype, which the MPS
+    backend rejects for float16/bfloat16; eager autocast keeps it in float32 and runs."""
+    return device.type != "mps" or precision == "float32"
+
+
 def load_encoder(path, branch="teacher"):
     checkpoint = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
     config = as_legacy_config(checkpoint["config"], legacy_checkpoint=True)["model"]

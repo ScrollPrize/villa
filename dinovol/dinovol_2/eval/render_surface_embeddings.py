@@ -2,7 +2,8 @@
 
 The surface is rendered as a mesh intersection: vc_reader bilinearly interpolates the tifxyz grid at
 every output pixel (``--render-step`` UV pixels apart; by default one pixel per embedding-level voxel)
-and samples each volume there, trilinearly, on CUDA. Embeddings are computed with the same globally
+and samples each volume there, trilinearly, on CUDA (on the CPU without CUDA; ``--device`` picks CUDA,
+an Apple GPU or the CPU for the embeddings). Embeddings are computed with the same globally
 consistent tiling as ``embed_volume`` -- only in a shell of voxels around the surface -- written to a
 sparse zarr, rendered, and deleted unless ``--keep-embeddings`` is given.
 
@@ -50,6 +51,21 @@ FOCUS = ("ink", "tokens_unit")  # embeddings used for the ink-focus image
 STORAGE = {"tokens_unit": "float32", "dense": "unit8", "ink": "unit8"}
 SHELL_DILATION = 2   # voxels around the surface's voxels: covers trilinear support at any render point
 SLAB_CELLS = 4       # lattice cells of z per embedding slab (one unit of GPU work)
+
+
+def _device(name: str) -> torch.device:
+    """``--device``: auto picks CUDA (the first visible GPU), else an Apple GPU, else the CPU."""
+    if name == "auto":
+        name = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    device = torch.device(name)
+    return torch.device("cuda", 0) if device.type == "cuda" else device
+
+
+def _empty_cache(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +199,7 @@ def _open(args):
 
 
 def worker(args) -> None:
-    device = torch.device("cuda", 0)
+    device = _device(args.device)
     torch.backends.cudnn.benchmark = False
     work = Path(args.work)
     plan = json.loads((work / "plan.json").read_text())
@@ -191,7 +207,7 @@ def worker(args) -> None:
     loaded, lattice = _model_and_lattice(args, device)
     transforms = global_normalization(loaded.normalization_scheme, plan["statistics"], loaded.intensity_properties)
     embedder = RegionEmbedder(reader, loaded, transforms=transforms, outputs=OUTPUTS, dense_stride=1,
-                              lattice=lattice, dtypes=STORAGE, strip_device=args.strip_device)
+                              lattice=lattice, dtypes=STORAGE, strip_device=args.strip_device or device.type)
     shell = Shell.load(work / "shell.npz")
     need = shell.need_fn(device)
     sink = ZarrGroupWriter(work / "embeddings.zarr", attrs=None)
@@ -218,7 +234,8 @@ def embed(args, work: Path, shell: Shell, statistics, reader, lattice) -> dict:
     plan = {"slabs": slabs, "array_z": [0, int(reader.shape[0])], "statistics": statistics}
     (work / "plan.json").write_text(json.dumps(plan))
     # Arrays span the volume (z aligned to cells) so slabs write disjoint chunks.
-    loaded = load_backbone_from_checkpoint(args.checkpoint, device=torch.device("cuda", 0))
+    device = _device(args.device)
+    loaded = load_backbone_from_checkpoint(args.checkpoint, device=device)
     embedder = RegionEmbedder(reader, loaded, transforms=[], outputs=OUTPUTS, dense_stride=1, lattice=lattice,
                               dtypes=STORAGE)
     sink = ZarrGroupWriter(work / "embeddings.zarr", attrs={"checkpoint": str(args.checkpoint),
@@ -228,13 +245,14 @@ def embed(args, work: Path, shell: Shell, statistics, reader, lattice) -> dict:
     embedder.create_arrays(sink, (0, int(reader.shape[0])), z_cell=True)
     sink.close()
     del loaded, embedder
-    torch.cuda.empty_cache()
-    gpus = args.gpus.split(",")
+    _empty_cache(device)
+    # One worker per CUDA GPU; a single worker on an Apple GPU or the CPU.
+    gpus = args.gpus.split(",") if device.type == "cuda" else [None]
     procs = []
     for rank, gpu in enumerate(gpus):
         cmd = [sys.executable, "-m", "dinovol_2.eval.render_surface_embeddings", "--worker-rank", str(rank),
-               "--worker-count", str(len(gpus)), "--work", str(work), *sys.argv[1:]]
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu}
+               "--worker-count", str(len(gpus)), "--work", str(work), *sys.argv[1:], "--device", device.type]
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else None
         procs.append(subprocess.Popen(cmd, env=env))
     codes = [p.wait() for p in procs]
     if any(codes):
@@ -278,7 +296,9 @@ def render(args, work: Path, out: Path, name: str, meta, um, tif_level, step, gr
     ct, targets, surface = _sources(args, work, um, tif_level, has_mask)
     sx, sy = meta["scale"]
     H, W = int(math.ceil(grid_shape[0] / sy / step)), int(math.ceil(grid_shape[1] / sx / step))
-    device = torch.device("cuda", 0)
+    # vc_reader samples on CUDA, or on the CPU without it; the render math runs where its results live.
+    backend = "cuda" if _device(args.device).type == "cuda" else "cpu"
+    device = torch.device("cuda", 0) if backend == "cuda" else torch.device("cpu")
     scales = {"dense": 1 / 127, "ink": 1 / 127, "tokens_unit": 1.0}
     tile = args.render_tile
 
@@ -310,7 +330,7 @@ def render(args, work: Path, out: Path, name: str, meta, um, tif_level, step, gr
     focus_samples = {n: {"ink": [], "background": []} for n in FOCUS}
     remote = dict(cache_dir=args.cache_dir, offline=args.offline,
                   cache_writes=not (args.offline or args.no_cache_writes)) if args.cache_dir else {}
-    with open_sample(ct, targets, backend="cuda", device=0, surface_output_bytes=16 << 30,
+    with open_sample(ct, targets, backend=backend, device=0, surface_output_bytes=16 << 30,
                      sampling_cache_bytes=8 << 30, sampling_work_bytes=2 << 30, memory_cache=8 << 30,
                      **remote) as reader:
         # Pass 1: PCA bases (and labelled ink references) from a coarse render (every 8th output pixel).
@@ -371,7 +391,7 @@ def render(args, work: Path, out: Path, name: str, meta, um, tif_level, step, gr
                                               torch.tensor([0.01, 0.99], device=score.device)))
         # The coarse samples reach several GB on large segments; release them before the full-resolution pass.
         del samples, focus_samples, v
-        torch.cuda.empty_cache()
+        _empty_cache(device)
         # Pass 2: full resolution.
         images = {n: np.zeros((H, W, 3), np.uint8) for n in OUTPUTS}
         images["ct"] = np.zeros((H, W), np.uint8)
@@ -445,10 +465,13 @@ def parse_args(argv=None):
     p.add_argument("--offline", action="store_true", help="read only cached chunks; never write the cache")
     p.add_argument("--no-cache-writes", action="store_true",
                    help="read uncached chunks remotely without adding them to --cache-dir")
-    p.add_argument("--gpus", default="0", help="comma-separated GPU ids; one embedding worker per GPU")
+    p.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto",
+                   help="embedding device (default: CUDA, else an Apple GPU, else the CPU)")
+    p.add_argument("--gpus", default="0", help="comma-separated CUDA GPU ids; one embedding worker per GPU")
     p.add_argument("--render-step", type=int, default=None, help="UV pixels between output pixels (default: 1 per voxel)")
     p.add_argument("--render-tile", type=int, default=1024)
-    p.add_argument("--strip-device", default="cuda", help="where pending overlap strips live (cuda or cpu)")
+    p.add_argument("--strip-device", default=None,
+                   help="where pending overlap strips live (cuda, mps or cpu; default: the embedding device)")
     p.add_argument("--slab-cells", type=int, default=SLAB_CELLS,
                    help="lattice cells of z per embedding slab; fewer bounds GPU memory on smaller cards")
     p.add_argument("--normalization-stats", default=None, help="statistics JSON or an embedding group's .zattrs")
@@ -476,13 +499,14 @@ def main(argv=None) -> None:
         tif_level = meta.get("download_coordinates", {}).get("target_level", args.level)
     um = args.voxel_um or float(re.search(r"([\d.]+)um", str(args.volume)).group(1))
     factor = 2.0 ** (tif_level - args.level)
-    device = torch.device("cuda", 0)
+    # Before the first CUDA query, which fixes the visible devices for this process.
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", args.gpus.split(",")[0])
+    device = _device(args.device)
     reader = _open(args)
     loaded, lattice = _model_and_lattice(args, device)
     scheme = loaded.normalization_scheme
     del loaded
-    torch.cuda.empty_cache()
+    _empty_cache(device)
     # Volume-wide statistics from the cached chunks (deterministic for a given cache).
     statistics = None
     if scheme not in ("none", "ct"):
