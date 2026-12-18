@@ -103,7 +103,14 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--out /path/to/pred.ome.zarr
 ```
 
-Predict onto a `.tifxyz` surface:
+Predict onto a `.tifxyz` surface. The output has one pixel per stored vertex of the mesh: for a mesh stored
+every 20 voxels (`scale` 0.05 in `meta.json`), 1/20 of the segment's render size on each axis. Add
+`--full-resolution` to predict every pixel of the surface's full-resolution grid (`full_shape`, the size
+`vc_render_tifxyz` renders); stored vertex `(i, j)` is then pixel `(i / scale, j / scale)`. The surface is then
+processed in 2048 x 2048 pixel tiles, and the whole output is held in memory as float32 before it is written.
+Each stored vertex keeps its prediction, also beside holes and at the mesh edge; other pixels that no complete
+mesh cell covers stay empty. A mesh whose `meta.json` `components` (separate pieces) have valid vertices on both
+sides of a piece boundary is refused, because the points would be interpolated across it.
 
 ```bash
 uv run --extra models python -m vesuvius.ink_detection.stos.infer \
