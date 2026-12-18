@@ -13,7 +13,11 @@ import torch.nn as nn
 from vc_reader import tifxyz as vc_tifxyz
 from vc_reader.reader import ZarrWriter, create_group, open_zarr
 from vesuvius.neural_tracing.winding_models.atlas_surface import infer_volume as IV
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model
+from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+    DEFAULT_CT_NORM,
+    AtlasV9Model,
+    normalize_ct,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     extract_cube_sheet_surfaces,
 )
@@ -137,7 +141,8 @@ class _AnalyticScrollModel(nn.Module):
         b, _, s, _, _ = x.shape
         s2 = s // 2
         d, h, w = self.true_ct.shape
-        ct_u8 = np.rint((x[:, 0].detach().cpu().numpy() * 255.0)).astype(np.uint8)
+        ct_raw = x[:, 0].detach().cpu().numpy()
+        ct_u8 = ct_raw.astype(np.uint8, copy=False) if ct_raw.dtype == np.uint8 else np.rint(ct_raw).astype(np.uint8)
         bands, qs, b96s, d96s, p192s = [], [], [], [], []
         for bi in range(b):
             oz, oy, ox = self._locate_tile(ct_u8[bi])
@@ -655,3 +660,175 @@ def test_resume_from_stage2_without_scratch_refuses_and_keeps_output(tmp_path):
     with pytest.raises(FileNotFoundError, match="keep-scratch"):
         IV.run_volume_inference(**{**kw, "out_dir": missing}, resume_from_stage2=True)
     assert not missing.exists()
+def test_diffeo_phase_sync_stencil_kernels_cpu_and_triton():
+    """Verify exact equivalence of diffeo_phase_sync stencil kernels on CPU (and Triton CUDA if available)."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface import diffeo_phase_sync as DPS
+
+    torch.manual_seed(42)
+    D, H, W = 4, 24, 28
+    v = torch.randn(D, H, W, dtype=torch.float32)
+    wz = torch.rand(D - 1, H, W, dtype=torch.float32)
+    wy = torch.rand(D, H - 1, W, dtype=torch.float32)
+    wx = torch.rand(D, H, W - 1, dtype=torch.float32)
+    diag = torch.rand(D, H, W, dtype=torch.float32) + 0.1
+    dth_y = (torch.rand(D, H - 1, W) - 0.5) * 0.1
+    dth_x = (torch.rand(D, H, W - 1) - 0.5) * 0.1
+    mask = (torch.rand(D, H, W) > 0.3).to(torch.uint8)
+    int8 = torch.zeros((D, H, W), dtype=torch.uint8)
+    int8[:, 1:-1, 1:-1] = 1
+
+    # Always exercise CPU fallback path
+    out3_cpu = DPS.lap3d_mv(v, wz, wy, wx, diag, rho=12.0)
+    out2_cpu = DPS.lap2d_mv_batch(v, wy, wx, diag)
+    psi_cpu = v.clone()
+    DPS.rb_sor_batch_step(psi_cpu, dth_y, dth_x, mask, 1.6, 0)
+    DPS.rb_sor_batch_step(psi_cpu, dth_y, dth_x, mask, 1.6, 1)
+    ext_cpu = DPS.extrema8_batch(psi_cpu, dth_y, dth_x, int8, 1e-5)
+
+    assert out3_cpu.shape == (D, H, W) and torch.isfinite(out3_cpu).all()
+    assert out2_cpu.shape == (D, H, W) and torch.isfinite(out2_cpu).all()
+    assert ext_cpu.dtype == torch.uint8
+
+    # When CUDA + Triton are available, assert bit-tight equivalence
+    if torch.cuda.is_available() and DPS._HAS_TRITON:
+        dev = torch.device("cuda")
+        out3_gpu = DPS.lap3d_mv(v.to(dev), wz.to(dev), wy.to(dev), wx.to(dev), diag.to(dev), rho=12.0).cpu()
+        out2_gpu = DPS.lap2d_mv_batch(v.to(dev), wy.to(dev), wx.to(dev), diag.to(dev)).cpu()
+        assert float((out3_gpu - out3_cpu).abs().max()) < 5e-5
+        assert float((out2_gpu - out2_cpu).abs().max()) < 5e-5
+        psi_gpu = v.to(dev).clone()
+        DPS.rb_sor_batch_step(psi_gpu, dth_y.to(dev), dth_x.to(dev), mask.to(dev), 1.6, 0)
+        DPS.rb_sor_batch_step(psi_gpu, dth_y.to(dev), dth_x.to(dev), mask.to(dev), 1.6, 1)
+        assert float((psi_gpu.cpu() - psi_cpu).abs().max()) < 5e-5
+        ext_gpu = DPS.extrema8_batch(psi_gpu, dth_y.to(dev), dth_x.to(dev), int8.to(dev), 1e-5).cpu()
+        assert int((ext_gpu != ext_cpu).sum()) == 0
+
+
+def test_diffeo_phase_sync_3d_synthetic_scroll_and_chaining():
+    """Verify solve_diffeo_slab_3d recovers exact monotone wraps across an air void and chains cleanly."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface import diffeo_phase_sync as DPS
+
+    Dz, H, W = 4, 64, 64
+    uy, ux = 32.0, 32.0
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    r = np.hypot(yy - uy, xx - ux)
+    # Inward-increasing spiral with exact +1 CCW monodromy: P_true = (30 - r)/4 - theta_ccw
+    th_ccw = (np.mod(np.arctan2(uy - yy, xx - ux), 2.0 * np.pi) / (2.0 * np.pi)).astype(np.float32)
+    P_true = np.empty((Dz, H, W), dtype=np.float32)
+    for k in range(Dz):
+        P_true[k] = (30.0 - r) / 4.0 - th_ccw + 0.05 * float(k)
+
+    fg3 = np.broadcast_to(((r >= 18.0) & (r <= 30.0))[None], (Dz, H, W)).copy()
+    phi3 = (((P_true + 0.5) % 1.0) - 0.5).astype(np.float32)
+    coh3 = np.full((Dz, H, W), 0.95, dtype=np.float32)
+    qa3 = np.full((Dz, H, W), 0.90, dtype=np.float32)
+    # Carve an interior air void (low coherence & low qa) inside one quadrant
+    air = (r >= 22.0) & (r <= 26.0) & (yy < uy - 3.0) & (xx < ux - 3.0)
+    coh3[:, air] = 0.15
+    qa3[:, air] = 0.20
+    phi3[:, air] = 0.0
+
+    umb = np.array([[0.0, uy * 2.0, ux * 2.0], [200.0, uy * 2.0, ux * 2.0]], dtype=np.float64)
+    z_g1 = np.arange(10, 10 + Dz, dtype=np.int32)
+    dev = torch.device("cpu")
+
+    P1, psi1, _, st1 = DPS.solve_diffeo_slab_3d(
+        phi3, coh3, qa3, fg3, z_g1, 0, 0, umb,
+        device=dev, admm_iters=16, polish_iters=10, verbose=False,
+    )
+    assert st1["mono_pap_pct"] >= 99.0
+    assert st1["mono_all_pct"] >= 98.0
+    fg_ok = P1 > 0.0
+    assert fg_ok.any() and float(P1[fg_ok].min()) >= 10.0
+    pap = fg_ok & (~air[None])
+    err = P1[pap] - P_true[pap]
+    err = np.abs(err - np.median(err))
+    assert float(np.median(err)) < 0.06
+
+    # Verify chained overlap slab matches P1 on overlap slices!
+    z_g2 = np.arange(10 + Dz - 2, 10 + 2 * Dz - 2, dtype=np.int32)
+    P_true2 = np.empty((Dz, H, W), dtype=np.float32)
+    for k in range(Dz):
+        P_true2[k] = (30.0 - r) / 4.0 - th_ccw + 0.05 * float(k + Dz - 2)
+    phi3_2 = (((P_true2 + 0.5) % 1.0) - 0.5).astype(np.float32)
+    phi3_2[:, air] = 0.0
+    P2, _, _, st2 = DPS.solve_diffeo_slab_3d(
+        phi3_2, coh3, qa3, fg3, z_g2, 0, 0, umb,
+        device=dev, overlap_psi=psi1[-2:].copy(), overlap_slices=slice(0, 2),
+        admm_iters=14, polish_iters=10, verbose=False,
+    )
+    assert st2["mono_pap_pct"] >= 99.0
+    m_ov = (P1[-2:] > 0.0) & (P2[:2] > 0.0)
+    assert float(np.median(np.abs(P1[-2:][m_ov] - P2[:2][m_ov]))) < 0.05
+
+
+def test_normalize_ct_and_infer_training_parity(tmp_path):
+    """Verify vc_reader CT normalization is consistent across training, inference, uint8/uint16, and checkpoints."""
+    rng = np.random.default_rng(1234)
+    ct_u8 = rng.integers(20, 220, size=(2, 32, 32, 32), dtype=np.uint8)
+    ct_u8[0, :, :, :16] = 0  # 50% exterior zero mask on sample 0
+    ct_u16 = ct_u8.astype(np.uint16) * np.uint16(257)  # exact linear uint16 scaling
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        t_u8 = torch.from_numpy(ct_u8).to(dev)
+        t_u16 = torch.from_numpy(ct_u16).to(dev)
+        n_u8 = normalize_ct(t_u8, mode="zscore_nonzero")
+        n_u16 = normalize_ct(t_u16, mode="zscore_nonzero")
+        assert n_u8.shape == (2, 1, 32, 32, 32)
+        assert n_u8.dtype == torch.float32
+        assert n_u8.device.type == dev.type
+        # Exact zero-padding preservation and unit stats over foreground
+        fg0 = t_u8[0] > 0
+        assert float(n_u8[0, 0][~fg0].abs().max()) == 0.0
+        assert abs(float(n_u8[0, 0][fg0].mean())) < 1e-4
+        assert abs(float(n_u8[0, 0][fg0].std(unbiased=False)) - 1.0) < 1e-4
+        # Exact uint8 <-> uint16 scale invariance
+        assert float((n_u8 - n_u16).abs().max()) < 1e-4
+
+        # Verify masked/all-voxel modes also run cleanly
+        n_all = normalize_ct(t_u8, mode="zscore")
+        n_msk = normalize_ct(t_u8, mode="zscore_masked")
+        assert abs(float(n_all[0, 0].mean())) < 1e-4
+        assert float(n_msk[0, 0][~fg0].mean()) < -1.0
+
+    # End-to-end training vs infer_volume.predict_tile_batch exact parity (uint8 AND uint16)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    net = AtlasV9Model(
+        init_backbone="none",
+        pooled_phasor_grid=4,
+        vit_attention_mode="full",
+        ct_norm=DEFAULT_CT_NORM,
+    ).to(dev).eval()
+    with torch.no_grad():
+        train_out = net(torch.from_numpy(ct_u8).to(dev))
+    inf_u8 = IV.predict_tile_batch(net, ct_u8, dev, use_bf16=False, q_half_res=False, emit_tifxyz=True)
+    inf_u16 = IV.predict_tile_batch(net, ct_u16, dev, use_bf16=False, q_half_res=False, emit_tifxyz=True)
+
+    train_band_u8 = np.clip(np.rint(train_out["band"].float().sigmoid()[:, 0].cpu().numpy() * 255.0), 0, 255).astype(np.uint8)
+    np.testing.assert_array_equal(inf_u8["band_u8"], train_band_u8)
+    np.testing.assert_allclose(inf_u8["Q"], train_out["Q"].float().cpu().numpy(), atol=1e-5)
+    np.testing.assert_allclose(inf_u8["Q"], inf_u16["Q"], atol=1e-4)
+    np.testing.assert_allclose(inf_u8["phi_96"], inf_u16["phi_96"], atol=1e-4)
+
+    # Checkpoint cfg ct_norm roundtrip + legacy checkpoint fallback ("zscore")
+    ckpt_new = tmp_path / "new.pt"
+    torch.save({"step": 10, "cfg": {"pooled_phasor_grid": 4, "ct_norm": "zscore_nonzero"}, "ema_model": net.state_dict()}, ckpt_new)
+    loaded_new, meta_new = IV.load_atlas_checkpoint(ckpt_new, torch.device("cpu"))
+    assert loaded_new.ct_norm == "zscore_nonzero" and meta_new["ct_norm"] == "zscore_nonzero"
+
+    ckpt_legacy = tmp_path / "legacy.pt"
+    torch.save({"step": 25000, "cfg": {"pooled_phasor_grid": 4}, "ema_model": net.state_dict()}, ckpt_legacy)
+    loaded_old, meta_old = IV.load_atlas_checkpoint(ckpt_legacy, torch.device("cpu"))
+    assert loaded_old.ct_norm == "zscore" and meta_old["ct_norm"] == "zscore"
+    loaded_ovr, meta_ovr = IV.load_atlas_checkpoint(ckpt_legacy, torch.device("cpu"), ct_norm_override="zscore_nonzero")
+    assert loaded_ovr.ct_norm == "zscore_nonzero" and meta_ovr["ct_norm"] == "zscore_nonzero"
+
+
+
+
