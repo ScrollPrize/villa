@@ -1,4 +1,5 @@
 
+import contextlib
 import json
 import time
 import queue
@@ -271,6 +272,8 @@ class Inference:
         self.tta_batched = bool(config.get('tta_batched', True))
 
         self.model.eval()
+        # The forward's outer autocast is CUDA's; on Apple GPUs and CPUs the model runs as accelerate prepared it.
+        self._autocast = (lambda: torch.autocast('cuda')) if self.device.type == 'cuda' else contextlib.nullcontext
 
         print(f"loading volume zarr {volume_zarr}...")
         ome_zarr = open_group(volume_zarr)
@@ -337,7 +340,7 @@ class Inference:
         inputs_cpu = torch.empty(
             (batch_size, num_channels, *crop_size_dhw),
             dtype=torch.float32,
-            pin_memory=True,
+            pin_memory=self.device.type == 'cuda',  # for the non_blocking copy to the GPU
         )
         # Channel indices
         CH_VOLUME = 0
@@ -397,7 +400,7 @@ class Inference:
                 return infer_with_tta(forward, model_inputs, self.tta_type, batched=self.tta_batched)
             return forward(model_inputs)
 
-        with torch.no_grad(), torch.autocast('cuda'):
+        with torch.no_grad(), self._autocast():
             logits = run_with_tta(inputs)
             logits = logits.reshape(len(zyx), 2, self.config['step_count'], *crop_size_dhw)  # u/v, step, z, y, x
             probs = torch.sigmoid(logits)
@@ -422,6 +425,8 @@ class Inference:
     def get_blob_coordinates(self, heatmap, min_corner_zyx, threshold=0.5, min_size=8, connectivity=26):
 
         binary = (heatmap > threshold).contiguous()
+        if not binary.is_cuda:
+            binary = binary.cpu()  # label_components takes CUDA or host arrays, not Apple GPU (MPS) tensors
         labels, count = label_components(binary, connectivity=connectivity)
         labels = torch.from_dlpack(labels) if binary.is_cuda else torch.from_numpy(labels)
 
@@ -523,7 +528,7 @@ class Inference:
         print(f"[EDT_BATCH_INFER] Input tensor shape: {inputs.shape}", flush=True)
 
         # Run batched inference
-        with torch.no_grad(), torch.autocast('cuda'):
+        with torch.no_grad(), self._autocast():
             outputs = self.model(inputs)
             dt_batch = outputs['dt']  # [N_valid, 1, D, H, W]
             if isinstance(dt_batch, (list, tuple)):
