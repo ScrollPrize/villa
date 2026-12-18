@@ -13,7 +13,7 @@
 
 #include "calibration/util.hpp"
 #include "calibration/frame_timing.hpp"
-#include "io/json.hpp"
+#include "calibration/geometry_json.hpp"
 #include "io/text_file.hpp"
 
 namespace vc_tomography::geometry {
@@ -24,28 +24,8 @@ constexpr double kPi = 3.141592653589793238462643383279502884;
 inline double radians(double d) { return d * (kPi / 180.0); }
 inline double degrees(double r) { return r * (180.0 / kPi); }
 
-// (the names by value: taken by reference, GCC's -Wdangling-reference supposes the result may refer to them)
-const Json& member(const Json& j, std::string_view key, std::string_view where) {
-    const Json* v = j.find(std::string(key));
-    if (!v) throw Error("geometry: " + std::string(where) + " holds no \"" + std::string(key) + "\"");
-    return *v;
-}
-double number_of(const Json& v, const std::string& what) {
-    if (!v.is(Json::Number)) throw Error("geometry: " + what + " is not a number");
-    return v.number;
-}
-double number(const Json& j, const std::string& key, const std::string& where) {
-    return number_of(member(j, key, where), "\"" + key + "\" of " + where);
-}
-std::vector<double> numbers(const Json& v, const std::string& what) {
-    if (!v.is(Json::Array)) throw Error("geometry: " + what + " is not a list");
-    std::vector<double> out(v.array.size());
-    for (std::size_t k = 0; k < out.size(); ++k) out[k] = number_of(v.array[k], "an entry of " + what);
-    return out;
-}
-std::vector<double> numbers(const Json& j, const std::string& key, const std::string& where) {
-    return numbers(member(j, key, where), "\"" + key + "\" of " + where);
-}
+using namespace joint;
+
 // The travel per frame [rows] as a line through the 33 frames around each (the registration's blocks are 32
 // frames; the encoder's own frame-to-frame differences are noise against a stage that moves steadily). The ends
 // are continued with the first and the last step.
@@ -77,23 +57,18 @@ std::vector<float> to_float(const std::vector<T>& v) {
     return std::vector<float>(v.begin(), v.end());
 }
 
-double period_of(const Json& cal) {
-    const Json& rt = member(cal, "row_time", "the geometry");
-    const Json* p = rt.find("frame_period_s");
-    if (p && p->is(Json::Number) && p->number != 0) return p->number;
-    const Json* m = rt.find("measured");
-    if (m && m->is(Json::Object)) {
-        p = m->find("period_s");
-        if (p && p->is(Json::Number) && p->number != 0) return p->number;
-    }
-    throw Error("the geometry does not say the frame period");
-}
-
 Map map_of(const Json& cal) {
     const Json& m = member(cal, "map", "the geometry");
     Map out;
-    for (double v : numbers(m, "i", "the map")) out.i.push_back(static_cast<int>(v));
-    for (double v : numbers(m, "j", "the map")) out.j.push_back(static_cast<int>(v));
+    const auto powers = [&](const char* key, std::vector<int>& dst) {
+        for (double v : numbers(m, key, "the map")) {
+            if (!(v >= 0 && v <= detector_map_max_power && v == std::floor(v)))
+                throw Error("geometry: invalid detector map powers");
+            dst.push_back(static_cast<int>(v));
+        }
+    };
+    powers("i", out.i);
+    powers("j", out.j);
     out.eu = numbers(m, "eu", "the map");
     out.ev = numbers(m, "ev", "the map");
     out.c0 = number(m, "c0", "the map"), out.cs = number(m, "cs", "the map");
@@ -109,30 +84,6 @@ bool is_joint(const Json& cal) {
     return m && m->is(Json::String) && m->string == "joint";
 }
 
-// a projection stretch of one scan of a joint calibration, as its layout lists it
-struct JointStretch {
-    std::string name;
-    bool helix = false;
-    std::size_t frames = 0, offset = 0;  // its length, and its first frame among the scan's projection frames
-};
-std::vector<JointStretch> joint_stretches(const Json& cal, std::size_t scan) {
-    const Json& scans = member(member(cal, "layout", "the geometry"), "scans", "the layout");
-    if (!scans.is(Json::Array) || scan >= scans.array.size()) throw Error("geometry: the layout does not hold scan " + std::to_string(scan));
-    const Json& list = member(scans.array[scan], "stretches", "a scan of the layout");
-    if (!list.is(Json::Array)) throw Error("geometry: a scan's stretches are not a list");
-    std::vector<JointStretch> out;
-    for (const Json& s : list.array) {
-        JointStretch st;
-        const Json& name = member(s, "name", "a stretch");
-        st.name = name.is(Json::String) ? name.string : std::string();
-        const Json* helix = s.find("helix");
-        st.helix = helix && helix->is(Json::Bool) && helix->boolean;
-        st.frames = static_cast<std::size_t>(number(s, "frames", "a stretch"));
-        st.offset = static_cast<std::size_t>(number(s, "offset", "a stretch"));
-        out.push_back(st);
-    }
-    return out;
-}
 // The stretch a scan is placed by: its helix; of a scan without one (a circular scan: turns at rest alone) its
 // first stretch. main_stretch: which of the scan's stretches that is.
 std::size_t main_stretch(const std::vector<JointStretch>& stretches) {
@@ -145,15 +96,6 @@ std::array<std::size_t, 2> joint_helix(const Json& cal, std::size_t scan) {
     const std::vector<JointStretch> stretches = joint_stretches(cal, scan);
     const JointStretch& st = stretches[main_stretch(stretches)];
     return {st.offset, st.offset + st.frames};
-}
-// the frames of a stretch (as a joint calibration's layout lists it) that were on disk, among the scan's projection
-// frames: [first, end); a stretch that does not say is whole
-std::array<std::size_t, 2> stretch_on_disk(const Json& s) {
-    const std::size_t offset = static_cast<std::size_t>(number(s, "offset", "a stretch"));
-    const Json* first = s.find("first");
-    const Json* end = s.find("end");
-    return {offset + (first && first->is(Json::Number) ? static_cast<std::size_t>(first->number) : 0),
-            offset + static_cast<std::size_t>(end && end->is(Json::Number) ? end->number : number(s, "frames", "a stretch"))};
 }
 double two_numbers(const Json& j, const std::string& key, const std::string& where, std::size_t i) {
     const std::vector<double> v = numbers(j, key, where);

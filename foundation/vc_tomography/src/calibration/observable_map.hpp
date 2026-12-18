@@ -2,6 +2,7 @@
 
 #include <ceres/manifold.h>
 #include <Eigen/Dense>
+#include "calibration/lens_terms.hpp"
 #include "vc_tomography/calibration/geometry_calibration.hpp"
 
 namespace vc_tomography::calibration::geometry_calibration::observable {
@@ -40,16 +41,19 @@ public:
 inline Eigen::MatrixXd decentering(const geometry::Map& m) {
     const int n = static_cast<int>(m.i.size());
     Eigen::MatrixXd u = Eigen::MatrixXd::Zero(2*n, 2*n);
-    const double rho = m.vs/m.cs;
+    const auto terms = lens::decenter_x(m.vs / m.cs);
     int cols = 1;
     for (int k = 0; k < n; ++k) {
         const int i = m.i[k], j = m.j[k];
         if (i == 1 && j == 0) continue;
-        if (i == 2 && j == 0) u(k, 0) = 3;
-        else if (i == 0 && j == 2) u(k, 0) = rho*rho;
-        else if (!(i == 0 && j == 3) && !(i == 3 && j == 1)) u(k, cols++) = 1;
-        if (i == 1 && j == 1) u(n+k, 0) = 2*rho;
-        else u(n+k, cols++) = 1;
+        bool tied[2]{};
+        for (const auto& t : terms) {
+            if (t.i != i || t.j != j) continue;
+            u((t.vertical ? n : 0) + k, 0) = t.coefficient;
+            tied[t.vertical] = true;
+        }
+        if (!tied[0] && !(i == 0 && j == 3) && !(i == 3 && j == 1)) u(k, cols++) = 1;
+        if (!tied[1]) u(n+k, cols++) = 1;
     }
     u.col(0).normalize();
     return u.leftCols(cols);

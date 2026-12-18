@@ -38,17 +38,6 @@ double number(const Json& j, const char* key, double fallback) {
     return v && v->is(Json::Number) ? v->number : fallback;
 }
 
-geometry::Map map_of(const Json& j) {
-    geometry::Map m;
-    for (const Json& v : member(j, "i").array) m.i.push_back(static_cast<int>(v.number));
-    for (const Json& v : member(j, "j").array) m.j.push_back(static_cast<int>(v.number));
-    for (const Json& v : member(j, "eu").array) m.eu.push_back(v.number);
-    for (const Json& v : member(j, "ev").array) m.ev.push_back(v.number);
-    m.c0 = number(j, "c0"), m.cs = number(j, "cs"), m.v0 = number(j, "v0"), m.vs = number(j, "vs");
-    return m;
-}
-geometry::Map map_of(const std::string& text) { return map_of(Json::parse(text)); }
-
 Json whole(long long v) { return Json::whole_number(v); }
 
 using Table = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
@@ -94,44 +83,6 @@ gc::Acquisition acquisition_of(const std::string& text) {
         acq.scans.push_back(std::move(sc));
     }
     return acq;
-}
-
-// as solution_json writes them: {roll, stage: {height_once: [cos, sin], axis_twice: [cos, sin]}, scans: [{axis,
-//  axis_slope, axial_scale, d: [d0, d1], height, height_once: [cos, sin], rotation: [x, y, z], stretch_height: {name: rows}}],
-//  about_height, map: {i, j, eu, ev, c0, cs, v0, vs}}
-gc::Parameters parameters_of(const gc::Acquisition& acq, const std::string& text) {
-    gc::Parameters p = gc::empty_parameters(acq);
-    if (text.empty()) return p;
-    const Json j = Json::parse(text);
-    p.roll = number(j, "roll", 0.0);
-    p.pitch = number(j, "pitch", 0.0);
-    p.row_time = number(j, "row_time", std::nan(""));
-    p.about_height = number(j, "about_height", 0.0);
-    if (const Json* map = j.find("map"); map && map->is(Json::Object)) p.map = map_of(*map);
-    if (const Json* st = j.find("stage")) {
-        const auto pair = [&](const char* key, double* out) {
-            if (const Json* v = st->find(key))
-                for (std::size_t i = 0; i < 2 && i < v->array.size(); ++i) out[i] = v->array[i].number;
-        };
-        pair("height_once", p.stage.height_once), pair("axis_twice", p.stage.axis_twice);
-    }
-    const Json& scans = member(j, "scans");
-    if (scans.array.size() != acq.scans.size()) throw Error("geometry: the parameters and the acquisition differ in their scans");
-    for (std::size_t k = 0; k < scans.array.size(); ++k) {
-        const Json& sj = scans.array[k];
-        gc::ScanParameters& q = p.scans[k];
-        q.axis = number(sj, "axis", 0.0), q.axis_slope = number(sj, "axis_slope", 0.0), q.axial_scale = number(sj, "axial_scale", 0.0);
-        q.height = number(sj, "height", 0.0), q.column_scale = number(sj, "column_scale", 0.0);
-        if (const Json* d = sj.find("d"))
-            for (std::size_t i = 0; i < 2 && i < d->array.size(); ++i) q.d[i] = d->array[i].number;
-        if (const Json* d = sj.find("height_once"))
-            for (std::size_t i = 0; i < 2 && i < d->array.size(); ++i) q.height_once[i] = d->array[i].number;
-        if (const Json* d = sj.find("rotation"))
-            for (std::size_t i = 0; i < 3 && i < d->array.size(); ++i) q.rotation[i] = d->array[i].number;
-        if (const Json* h = sj.find("stretch_height"))
-            for (std::size_t a = 0; a < acq.scans[k].stretches.size(); ++a) q.stretch_height[a] = number(*h, acq.scans[k].stretches[a].name.c_str(), 0.0);
-    }
-    return p;
 }
 
 // a row of a table of sightings: scan, stretch, frame, row, column
@@ -288,7 +239,7 @@ void bind_geometry_calibration(nb::module_& m) {
     m.def(
         "geometry_plan_tiles",
         [](const gc::Acquisition& acq, const std::string& places, const std::vector<std::vector<int>>& pairs, int positions, int angles, int bands, int windows) {
-            return plan_text(gc::plan_tiles(acq, parameters_of(acq, places), pairs_of(pairs), tile_counts(positions, angles, bands, windows)));
+            return plan_text(gc::plan_tiles(acq, gc::parse_parameters(acq, places), pairs_of(pairs), tile_counts(positions, angles, bands, windows)));
         },
         "acquisition"_a, "places"_a, "pairs"_a, "positions"_a = 48, "angles"_a = 24, "bands"_a = 3, "windows"_a = 4,
         "The comparisons of scans at different places on the rotation stage (a mosaic's tiles), placed from the parameters'\n"
@@ -303,7 +254,7 @@ void bind_geometry_calibration(nb::module_& m) {
             std::vector<int> kept;
             std::size_t blocks = 0;
             {
-                const gc::Parameters p = parameters_of(acq, places);
+                const gc::Parameters p = gc::parse_parameters(acq, places);
                 const std::vector<std::array<int, 2>> which = pairs_of(pairs);
                 nb::gil_scoped_release nogil;
                 const std::vector<gc::Planned> planned = gc::plan_tiles(acq, p, which, tile_counts(positions, angles, bands, windows));
@@ -335,7 +286,7 @@ void bind_geometry_calibration(nb::module_& m) {
             opt.undetermined_map = undetermined_map, opt.radial_map = radial_map, opt.observable_map = observable_map;
             gc::GeometrySolution s;
             {
-                const gc::Parameters p0 = parameters_of(acq, start);
+                const gc::Parameters p0 = gc::parse_parameters(acq, start);
                 nb::gil_scoped_release nogil;
                 s = gc::solve_geometry(acq, comparisons, lens, p0, opt);
             }
@@ -352,14 +303,14 @@ void bind_geometry_calibration(nb::module_& m) {
         "frames, rows, columns, the lens patches' (n, 3): x, y, z). (vc_tomography::calibration::geometry_calibration::solve_geometry)");
     m.def(
         "geometry_places_from_motors",
-        [](const gc::Acquisition& acq, const std::string& parameters, int orientation) { return gc::parameters_json(acq, gc::places_from_motors(acq, parameters_of(acq, parameters), orientation)); },
+        [](const gc::Acquisition& acq, const std::string& parameters, int orientation) { return gc::parameters_json(acq, gc::places_from_motors(acq, gc::parse_parameters(acq, parameters), orientation)); },
         "acquisition"_a, "parameters"_a, "orientation"_a = 0,
         "The parameters with every scan's place from the record's motors, under one of the eight orientations of the motors'\n"
         "plane, as JSON text. (vc_tomography::calibration::geometry_calibration::places_from_motors)");
     m.def(
         "geometry_choose_motor_orientation",
         [](const gc::Acquisition& acq, const std::string& parameters, const std::vector<std::array<int, 2>>& edges, const std::vector<std::vector<std::size_t>>& accepted) {
-            const gc::MotorOrientation o = gc::choose_motor_orientation(acq, parameters_of(acq, parameters), edges, accepted);
+            const gc::MotorOrientation o = gc::choose_motor_orientation(acq, gc::parse_parameters(acq, parameters), edges, accepted);
             return nb::make_tuple(o.orientation, o.clear, o.most, o.against, o.apart, o.rival);
         },
         "acquisition"_a, "parameters"_a, "edges"_a, "accepted"_a,
@@ -380,7 +331,7 @@ void bind_geometry_calibration(nb::module_& m) {
             gc::GeometrySolution s;
             std::size_t first = 0;
             {
-                const gc::Parameters p0 = parameters_of(acq, places);
+                const gc::Parameters p0 = gc::parse_parameters(acq, places);
                 nb::gil_scoped_release nogil;
                 if (radial_map.has_value()) s = gc::solve_tiles(acq, own, between, p0, *radial_map, &first);
                 else s = gc::solve_tiles(acq, own, between, p0, gc::Options{}, &first);
@@ -397,7 +348,7 @@ void bind_geometry_calibration(nb::module_& m) {
         "geometry_lens_residuals",
         [](const gc::Acquisition& acq, const std::string& parameters, Table lens_table) {
             const std::vector<gc::LensPatch> lens = lens_of(lens_table);
-            const std::vector<std::array<double, 3>> r = gc::lens_residuals(acq, parameters_of(acq, parameters), lens);
+            const std::vector<std::array<double, 3>> r = gc::lens_residuals(acq, gc::parse_parameters(acq, parameters), lens);
             auto out = vc_tomography::py::new_array_t<double>({lens.size(), std::size_t(3)});
             for (std::size_t i = 0; i < lens.size(); ++i) std::copy(r[i].begin(), r[i].end(), static_cast<double*>(out.data()) + 3 * i);
             return out;
@@ -411,7 +362,7 @@ void bind_geometry_calibration(nb::module_& m) {
             if (a.shape(0) != n || b.shape(0) != n || a.shape(1) != 5 || b.shape(1) != 5) throw Error("geometry_residuals: two sightings (scan, stretch, frame, row, column) and one flag per comparison");
             std::vector<gc::Comparison> comparisons(n);
             for (std::size_t i = 0; i < n; ++i) comparisons[i].a = sighting_of(a.data() + 5 * i), comparisons[i].b = sighting_of(b.data() + 5 * i), comparisons[i].opposite = opposite[i];
-            const std::vector<std::array<double, 3>> r = gc::residuals(acq, parameters_of(acq, parameters), comparisons);
+            const std::vector<std::array<double, 3>> r = gc::residuals(acq, gc::parse_parameters(acq, parameters), comparisons);
             auto out = vc_tomography::py::new_array_t<double>({n, std::size_t(3)});
             for (std::size_t i = 0; i < n; ++i) std::copy(r[i].begin(), r[i].end(), static_cast<double*>(out.data()) + 3 * i);
             return out;
@@ -431,7 +382,7 @@ void bind_geometry_calibration(nb::module_& m) {
                 if (!kinds.empty()) comparisons[i].kind = kinds[i];
             }
             gc::GeometrySolution s;
-            s.parameters = parameters_of(acq, parameters);
+            s.parameters = gc::parse_parameters(acq, parameters);
             nb::gil_scoped_release nogil;
             s.residual = gc::residuals(acq, s.parameters, comparisons);
             return gc::report_json(acq, gc::report(acq, s, comparisons));
@@ -454,7 +405,7 @@ void bind_geometry_calibration(nb::module_& m) {
         "geometry_rays",
         [](const gc::Acquisition& acq, const std::string& parameters, Table sightings) {
             if (sightings.shape(1) != 5) throw Error("geometry_rays: a sighting is scan, stretch, frame, row, column");
-            const gc::Parameters p = parameters_of(acq, parameters);
+            const gc::Parameters p = gc::parse_parameters(acq, parameters);
             const std::size_t n = sightings.shape(0);
             auto out = vc_tomography::py::new_array_t<double>({n, std::size_t(3)});
             double* o = static_cast<double*>(out.data());
@@ -495,7 +446,7 @@ void bind_geometry_calibration(nb::module_& m) {
         [](const gc::Acquisition& acq, const std::string& parameters, int rows, int cols, int f, double origin) {
             gc::Acquisition stored = acq;
             gc::GeometrySolution s;
-            s.parameters = parameters_of(acq, parameters);
+            s.parameters = gc::parse_parameters(acq, parameters);
             gc::GeometryReport told;
             told.scans.resize(acq.scans.size());
             gc::to_stored_pixels(stored, s, told, rows, cols, f, origin);

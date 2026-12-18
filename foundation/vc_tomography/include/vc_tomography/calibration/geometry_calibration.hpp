@@ -375,6 +375,8 @@ inline double timing_rows(const Acquisition& acq, double row) {
 // the frame at whose time the sighting's row was exposed under a rows' timing [frames per row], which counts from
 // the middle row; and the rows' timing the parameters hold, or the acquisition's where they hold none
 double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g);
+// Time within the exposure, relative to its centre, in nominal frame periods.
+double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g, double offset_periods);
 inline double row_time_of(const Acquisition& acq, const Parameters& p) { return std::isfinite(p.row_time) ? p.row_time : acq.row_time; }
 struct Comparison {
     std::string kind;       // "opposite", "turn", "resthelix", "pair", "tiles", "tiles_opposite": what the report groups by
@@ -593,6 +595,9 @@ GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Compariso
 
 // As JSON text: the parameters by name (roll, stage, scans, map).
 std::string parameters_json(const Acquisition& acq, const Parameters& p);
+// The inverse of parameters_json. Missing optional terms retain their defaults.
+// Strict mode requires each axis and checks types and vector dimensions.
+Parameters parse_parameters(const Acquisition& acq, const std::string& text, bool strict = false);
 // As JSON text: the parameters by name, how the solve ended, what is left.
 std::string solution_json(const Acquisition& acq, const GeometrySolution& s);
 

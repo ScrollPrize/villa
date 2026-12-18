@@ -2,6 +2,7 @@
 #include "vc_tomography/detector_map.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 
@@ -17,13 +18,21 @@ double falling(int n, int k) {   // n (n - 1) .. (n - k + 1)
     return f;
 }
 
+using Powers = std::array<double, detector_map_max_power + 1>;
+
+Powers powers(double x, int degree) {
+    Powers p{};
+    for (int i = 0; i <= degree; ++i) p[i] = std::pow(x, i);
+    return p;
+}
+
 // d^a/dx^a d^b/dy^b of sum_k e[k] x^i[k] y^j[k] (normalised coordinates), at (x, y); crude: an upper bound of its
 // magnitude over |x| <= x, |y| <= y (the sum of the terms' magnitudes)
-double derivative(const DetectorMapView& m, const double* e, int a, int b, double x, double y, bool crude) {
+double derivative(const DetectorMapView& m, const double* e, int a, int b, const Powers& x, const Powers& y, bool crude) {
     double s = 0;
     for (int k = 0; k < m.n; ++k) {
         if (m.i[k] < a || m.j[k] < b) continue;
-        const double t = e[k] * falling(m.i[k], a) * std::pow(x, m.i[k] - a) * falling(m.j[k], b) * std::pow(y, m.j[k] - b);
+        const double t = e[k] * falling(m.i[k], a) * x[m.i[k] - a] * falling(m.j[k], b) * y[m.j[k] - b];
         s += crude ? std::fabs(t) : t;
     }
     return s;
@@ -53,14 +62,24 @@ DetectorMapPlan detector_map_plan(const DetectorMapView& m, double max_row_slope
     const double xm = std::max(std::fabs(xa), std::fabs(xb)), ym = std::max(std::fabs(ya), std::fabs(yb));
     const int N = 128;   // grid intervals each way
     const double hx = std::fabs(xb - xa) / N, hy = std::fabs(yb - ya) / N;
+    // The six bounds use the same tensor grid. Evaluate each power at
+    // each coordinate once, preserving pow and the order of the terms.
+    const int nx = *std::max_element(m.i, m.i + m.n), ny = *std::max_element(m.j, m.j + m.n);
+    std::array<Powers, N + 1> x, y;
+    for (int q = 0; q <= N; ++q) {
+        x[q] = powers(xa + (xb - xa) * q / N, nx);
+        y[q] = powers(ya + (yb - ya) * q / N, ny);
+    }
+    const auto x_max = powers(xm, nx), y_max = powers(ym, ny);
     // sup |d^a_x d^b_y E| over the area: the largest value at the grid's nodes, plus what the function can change
     // by within half a step of one (bounded by the terms' magnitudes)
     auto sup = [&](const double* e, int a, int b) {
         double node = 0;
         for (int q = 0; q <= N; ++q)
             for (int r = 0; r <= N; ++r)
-                node = std::max(node, std::fabs(derivative(m, e, a, b, xa + (xb - xa) * q / N, ya + (yb - ya) * r / N, false)));
-        return node + 0.5 * hx * derivative(m, e, a + 1, b, xm, ym, true) + 0.5 * hy * derivative(m, e, a, b + 1, xm, ym, true);
+                node = std::max(node, std::fabs(derivative(m, e, a, b, x[q], y[r], false)));
+        return node + 0.5 * hx * derivative(m, e, a + 1, b, x_max, y_max, true) +
+               0.5 * hy * derivative(m, e, a, b + 1, x_max, y_max, true);
     };
     plan.max_eu = sup(m.eu, 0, 0);
     plan.max_ev = sup(m.ev, 0, 0);

@@ -195,6 +195,19 @@ def test_detector_map_conventions():
     assert abs(scaled[0] - pos[0] - 8e-5 * (3.2023 - 599.5)) < 1e-6    # (v = Y - row_scale (v - scale_row): 0.048 rows lower)
 
 
+def test_detector_map_bound_for_mixed_maximum_powers():
+    # Including the 32-column margin, each normalized coordinate spans
+    # [-1,1]. A monomial attains its maximum at the corners. The extra
+    # half-cell bound is its total degree divided by 128.
+    plan = _core.detector_map_plan(map_i=[8, 2], map_j=[3, 8], map_eu=[.5, 0.], map_ev=[0., -.25],
+                                   map_c0=992., map_cs=-1024., map_v0=512., map_vs=512.,
+                                   det_cols=1985, det_rows=1025)
+    assert plan["max_eu"] == .5 * (1 + 11/128)
+    assert plan["max_ev"] == .25 * (1 + 10/128)
+    assert plan["gradient"] == max(.5 * (8/1024 + 3/512) * (1 + 10/128),
+                                   .25 * (2/1024 + 8/512) * (1 + 9/128))
+
+
 def test_detector_map_inversion():
     """the positions solved for a map with a roll and both scales: the equations hold to 3e-8 px (the columns of
     resample_rows, double precision) and to 1e-6 rows (the rows of the gridding, single precision)"""

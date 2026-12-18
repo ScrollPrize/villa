@@ -8,6 +8,8 @@
 
 #include "calibration/ceres_support.hpp"
 #include "calibration/geometry_model.hpp"
+#include "calibration/geometry_controls.hpp"
+#include "calibration/lens_terms.hpp"
 #include "calibration/observable_map.hpp"
 #include "calibration/frame_timing.hpp"
 #include "calibration/util.hpp"
@@ -99,7 +101,7 @@ void tie_radially(Blocks& b) {
     const double rho = b.shape.vs / b.shape.cs;
     const std::size_t n = static_cast<std::size_t>(nt);
     b.tie.assign(2 * n, 0.0);
-    b.tie[term(3, 0)] = 1.0, b.tie[term(1, 2)] = rho * rho, b.tie[n + term(2, 1)] = rho, b.tie[n + term(0, 3)] = rho * rho * rho;  // K (x, y) (x^2 + y^2)
+    for (const auto& t : lens::radial(rho)) b.tie[(t.vertical ? n : 0) + term(t.i, t.j)] = t.coefficient;
     b.radial = true;
     b.radial_map[0] = b.map[term(3, 0)];
     for (std::size_t k = 0; k < 2 * n; ++k)
@@ -372,8 +374,32 @@ std::array<double, 3> residual_of(const Acquisition& acq, const Parameters& p, B
 
 }  // namespace
 
+Parameters offset_parameters(const Acquisition& acq, const Parameters& start, const std::map<std::string, double>& changes) {
+    auto b = blocks_of(acq, start);
+    const auto slots = slots_of(acq, b, std::vector<std::uint8_t>(acq.scans.size(), 1), true);
+    const auto anchor = "scan" + std::to_string(acq.anchor);
+    std::map<std::string, double*> controls;
+    for (const auto& slot : slots) {
+        if (slot.gauge || slot.tied || (slot.of_volume && names(anchor, slot.name)) || slot.name == anchor + ".column_scale") continue;
+        if (slot.name.starts_with("scan") && (slot.name.find(".height_once_") != std::string::npos ||
+            (slot.name.ends_with(".height") && !slot.of_volume && !slot.free))) continue;
+        if (!controls.emplace(slot.name, slot.block + slot.index).second)
+            throw Error("projector: ambiguous parameter " + slot.name);
+    }
+    for (const auto& [name, change] : changes) {
+        auto it = controls.find(name);
+        if (it == controls.end()) throw Error("projector: unknown or fixed parameter " + name);
+        *it->second += change;
+    }
+    return parameters_of(b);
+}
+
 double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g) {
-    return offset_frame(stretch_of(acq, g).course.angle_deg, exposure_steps(acq, g), g.frame, row_time * timing_rows(acq, g.row));
+    return exposure_frame(acq, row_time, g, 0.);
+}
+
+double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g, double offset_periods) {
+    return offset_frame(stretch_of(acq, g).course.angle_deg, exposure_steps(acq, g), g.frame, row_time * timing_rows(acq, g.row) + offset_periods);
 }
 
 Parameters empty_parameters(const Acquisition& acq) {
@@ -838,6 +864,68 @@ std::string parameters_json(const Acquisition& acq, const Parameters& p) {
     parameters_json(acq, p, out, map);
     out.set("map", map);
     return out.text();
+}
+
+// as solution_json writes them: {roll, stage: {height_once: [cos, sin], axis_twice: [cos, sin]}, scans: [{axis,
+//  axis_slope, axial_scale, d: [d0, d1], height, height_once: [cos, sin], rotation: [x, y, z], stretch_height: {name: rows}}],
+//  about_height, map: {i, j, eu, ev, c0, cs, v0, vs}}
+Parameters parse_parameters(const Acquisition& acq, const std::string& text, bool strict) {
+    Parameters p = empty_parameters(acq);
+    if (!strict && text.empty()) return p;
+    const Json j = Json::parse(text);
+    const auto number = [strict](const Json& object, const char* key, double fallback) {
+        const Json* v = object.find(key);
+        if (strict && v && !v->is(Json::Number)) throw Error(std::string("geometry: expected numeric ") + key);
+        return v && v->is(Json::Number) ? v->number : fallback;
+    };
+    const auto vector = [strict](const Json& object, const char* key, auto& dst) {
+        if (const auto* v = object.find(key)) {
+            if (strict && (!v->is(Json::Array) || v->array.size() != std::size(dst)))
+                throw Error(std::string("geometry: invalid dimensions for ") + key);
+            for (std::size_t i = 0; i < std::min(std::size(dst), v->array.size()); ++i) {
+                if (strict && !v->array[i].is(Json::Number)) throw Error(std::string("geometry: expected numeric ") + key);
+                dst[i] = v->array[i].number;
+            }
+        }
+    };
+    p.roll = number(j, "roll", 0.0);
+    p.pitch = number(j, "pitch", 0.0);
+    p.row_time = number(j, "row_time", std::nan(""));
+    p.about_height = number(j, "about_height", 0.0);
+    if (const Json* map = j.find("map"); map && (strict || map->is(Json::Object))) p.map = geometry::parse_map(map->text());
+    if (const Json* st = j.find("stage")) {
+        if (strict && !st->is(Json::Object)) throw Error("geometry: expected stage parameters");
+        vector(*st, "height_once", p.stage.height_once);
+        vector(*st, "axis_twice", p.stage.axis_twice);
+    }
+    if (!j.find("scans")) throw Error("geometry calibration: no scans given");
+    const Json& scans = *j.find("scans");
+    if (scans.array.size() != acq.scans.size()) throw Error("geometry: the parameters and the acquisition differ in their scans");
+    for (std::size_t k = 0; k < scans.array.size(); ++k) {
+        const Json& sj = scans.array[k];
+        ScanParameters& q = p.scans[k];
+        if (strict && !sj.find("axis")) throw Error("geometry: missing scan axis");
+        if (const auto* name = sj.find("name"); strict && name &&
+            (!name->is(Json::String) || name->string != acq.scans[k].name))
+            throw Error("geometry: scan name does not match the acquisition at index " + std::to_string(k));
+        q.axis = number(sj, "axis", 0.0), q.axis_slope = number(sj, "axis_slope", 0.0), q.axial_scale = number(sj, "axial_scale", 0.0);
+        q.height = number(sj, "height", 0.0), q.column_scale = number(sj, "column_scale", 0.0);
+        vector(sj, "d", q.d);
+        vector(sj, "height_once", q.height_once);
+        vector(sj, "rotation", q.rotation);
+        if (const Json* h = sj.find("stretch_height")) {
+            if (strict && !h->is(Json::Object)) throw Error("geometry: expected stretch heights by name");
+            const auto& stretches = acq.scans[k].stretches;
+            if (strict) {
+                for (const auto& entry : h->object) {
+                    if (std::none_of(stretches.begin(), stretches.end(), [&](const auto& st) { return st.name == entry.first; }))
+                        throw Error("geometry: unknown stretch " + entry.first);
+                }
+            }
+            for (std::size_t a = 0; a < stretches.size(); ++a) q.stretch_height[a] = number(*h, stretches[a].name.c_str(), 0.0);
+        }
+    }
+    return p;
 }
 
 std::string solution_json(const Acquisition& acq, const GeometrySolution& s) {
