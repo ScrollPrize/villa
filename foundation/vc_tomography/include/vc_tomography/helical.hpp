@@ -74,6 +74,8 @@ struct SpanInfo {
 
 // float compare tolerance: angular_tolerance_steps (5 in the reference)
 SpanInfo make_span_info(const ScanTrajectory& t, double angular_tolerance_steps);
+// For a projection subset, keep the full trajectory's vertical origin.
+SpanInfo make_span_info(const ScanTrajectory& t, double angular_tolerance_steps, double z_origin_m);
 
 // intersection over scans (same z direction assumed): [lo, hi) with hi EXCLUSIVE,
 // i.e. heights lo..hi-1 can be reconstructed (the reference never uses the last valid height)
@@ -131,18 +133,17 @@ std::pair<int, int> chunk_projections(const ScanTrajectory& t, const SpanInfo& s
 int max_chunk_projections(const ScanTrajectory& t, const SpanInfo& s, int lo, int hi, int rows, int margin,
                           bool full_context = false, bool padded_rows = false, bool may_miss = false);
 
-// the angle per recorded frame [deg]: the upper median of |a[i+1] - a[i]|, which skipped frames do not stretch;
+// the angle per recorded frame [deg]: total angular travel divided by the inferred number of frame intervals;
 // throws for fewer than two frames
 double recorded_angle_step(const std::vector<double>& angles_deg);
+double signed_recorded_angle_step(const std::vector<double>& angles_deg);
 
-// number of grid angles: round(360 / |mean step|) over the whole scan
+// number of grid angles: round(360 / mean encoder step), counting gaps as multiple steps
 int grid_angle_count(const std::vector<double>& angles_deg);
 
 // Nearest-bin angular gridding. The reference splits every projection between the two grid angles around its own
 // (weights 1 - alpha, alpha): an average of neighbouring views wherever the recorded angles sit off the grid. Here
-// each projection goes whole into one bin, and consecutive projections into consecutive bins:
-//   bin[0] = round(f_0 - phase),  bin[p + 1] = bin[p] + round(f_{p+1} - f_p),   f = angle / (360 / n_grid)
-// (unwrapped; a skipped projection leaves its bin empty, a step below half a bin shares one). `residual` = f - bin is
+// each projection goes whole into round(f - phase), where f = angle * n_grid / 360. The residual f - bin gives
 // where the projection really is, in bins from its bin's nominal angle: the backprojection uses bin + residual.
 // The rule does not depend on the chunk. `phase`: the main scan's angle_grid_phase, so that companions recorded at
 // the same angles get the same bins.
@@ -151,7 +152,9 @@ struct AngleBins {
     std::vector<float> residual;
 };
 double angle_grid_phase(const std::vector<double>& angles_deg, int n_grid);   // f_0 - round(f_0)
-AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0);
+// Native per-view FBP may supply the measured step to number exposures for redundancy weighting.
+// In either case bin + residual is the recorded angle in units of the requested grid.
+AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0, double view_step_deg = 0);
 
 // Angular binning (averaging groups of `angle_bin` temporally adjacent projections along the helix into one bin
 // on an `n_grid`-bin turn): `binned_angle_grid_phase` centers bin 0 on the first `angle_bin` projections so pairs

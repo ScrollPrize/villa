@@ -1,5 +1,7 @@
 {
 	"args": {
+		"model-init": "seed",
+		"init-mode": "shell-dir-crop",
 		"mesh-step": 50.0
 	},
 	"base": {

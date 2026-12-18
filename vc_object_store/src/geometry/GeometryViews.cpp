@@ -487,7 +487,7 @@ geometry::Surface TransformedGeometryView::canonicalSurface(const geometry::Surf
             : desired.coordinatePresence[i] != 0;
         result.points[i]=inverseSurfacePoint(desired.points[i],exists?std::optional(stored.points[r*stored.columns+c]):std::nullopt,
             exists&&stored.valid(r,c),mapping_,inverse,explicitCoordinate,inheritedValidity);
-        if(inheritedValidity&&!result.validity[i]&&geometry::validSurfacePoint(desired.points[i])&&
+        if(inheritedValidity&&!result.validity[i]&&desired.points[i]!=geometry::SurfacePoint{-1,-1,-1}&&
            geometry::validSurfacePoint(result.points[i]))
             result.validity[i]=255;
     }
@@ -525,7 +525,7 @@ std::vector<GeometryArrayEdit> TransformedGeometryView::surfaceEdits(int64_t row
         const bool pointChanged=point!=stored.points[i];
         // Filling a masked vertex unmasks it even when its hidden coordinates already match.
         const bool unmask=!validity&&!retained&&!stored.validity.empty()&&!stored.validity[i]&&
-            geometry::validSurfacePoint(desired[i])&&geometry::validSurfacePoint(point);
+            desired[i]!=geometry::SurfacePoint{-1,-1,-1}&&geometry::validSurfacePoint(point);
         if(!pointChanged&&!unmask)continue;
         if(pointChanged)edits.push_back({"points",offset*3,detail::scalarBytes<float>(point)});
         if(unmask)edits.push_back({"valid",offset,{255}});

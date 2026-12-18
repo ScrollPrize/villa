@@ -41,8 +41,9 @@ TransferFit fit_curve(const std::vector<double>& frequency,const std::vector<dou
     }
     if (distinct.size() < N) throw Error("transfer fit: insufficient distinct positive frequencies");
     ceres::Problem problem;
+    ceres::LossFunction* loss = options.huber > 0 ? new ceres::HuberLoss(options.huber) : nullptr;
     for (std::size_t i = 0; i < data.size(); ++i)
-        problem.AddResidualBlock(new ceres::AutoDiffCostFunction<Residual,1,N>(new Residual{frequency[i],data[i]}),nullptr,initial.data());
+        problem.AddResidualBlock(new ceres::AutoDiffCostFunction<Residual,1,N>(new Residual{frequency[i],data[i]}),loss,initial.data());
     for (int i = 0; i < N; ++i) {
         problem.SetParameterLowerBound(initial.data(),i,lower[i]);
         problem.SetParameterUpperBound(initial.data(),i,upper[i]);

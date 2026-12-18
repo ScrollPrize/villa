@@ -18,7 +18,14 @@ check them yourself.
 `<name>_0001/` with the master file `<name>_0001.h5` and its frame files. The scans of one acquisition are found
 by name: `<base>_HA`, `<base>_TA`, `<base>_TA2`, and so on. The `HA` scan, which has the rotation axis inside its
 field of view, comes first. A column recorded under another sample name (for example `..._C_TA3` beside
-`..._B_HA`, `..._B_TA`, `..._B_TA2`) joins the family it fits.
+`..._B_HA`, `..._B_TA`, `..._B_TA2`) joins the family it fits. A folder that holds one scan alone (a single helix, or one
+tile of a mosaic) is reconstructed as a family of one. A fresh single-helix calibration uses the
+[observable detector map](calibration.md#observable-detector-map) by default.
+
+A folder that holds more than one acquisition, such as a session's `RAW_DATA` with every scan in a folder of its
+own, is given with the acquisition's scan folders: `--scans <base>_HA <base>_TA` (Python: `scans=[...]`). Only
+those folders are searched, so the other acquisitions' masters are not read. A scan recorded alone (an `HA`
+without companions) is one folder: `--scans <base>_HA`, or that folder as `PROJ`.
 
 **Diamond I12 (NeXus NXtomo).** `PROJ` holds the `<n>.nxs` masters and their frame files, plus a file
 `vc_tomography_acquisition.json` that supplies what the masters do not record:
@@ -34,7 +41,7 @@ whose positions add up to it (`["ss1_y1", "ss1_y3"]` for PHerc0051.04.08, where 
 `propagation_distance_m` is needed for Paganin and the other phase filters.
 `fan_sense` is the sign of the divergence relative to the recorded angle (`-1` at I12, `1` at BM18; default `1`).
 
-### Reading the scans from a public S3 bucket
+### Reading the scans from S3
 
 `PROJ` may be a remote location instead of a folder: `s3://bucket/prefix`, the bucket's https address
 (`https://bucket.s3.region.amazonaws.com/prefix`), or the address the bucket's browser page shows
@@ -46,8 +53,15 @@ vc_tomography_reconstruct "https://vesuvius-challenge-open-data.s3.us-east-1.ama
     --z 8000 8128 --uint8 --tag block
 ```
 
-- The location must answer S3 listings (ListObjectsV2), and requests are anonymous: a public bucket. A plain web
-  server is not enough. The Diamond I12 (NeXus) layout is read from disk only.
+- The location must answer S3 listings (ListObjectsV2). A plain web server is not enough. The Diamond I12 (NeXus)
+  layout is read from disk only.
+- A private bucket is read with the AWS credentials the process has, the way the AWS command-line tools find them:
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (`AWS_SESSION_TOKEN`), the profile `AWS_PROFILE` (or `default`) of
+  `~/.aws`, or, in a Kubernetes pod whose service account has a role (IRSA), `AWS_ROLE_ARN` and
+  `AWS_WEB_IDENTITY_TOKEN_FILE` (and the container credentials endpoint of EKS Pod Identity). Temporary keys are
+  renewed before they run out. The bucket's region is asked of S3; `AWS_ENDPOINT_URL_S3` names another endpoint.
+  Requests are signed for any bucket but the open-data one; without credentials they go unsigned, and a private
+  bucket refuses them with an error that says so. Its https address is taken as `s3://bucket/prefix`.
 - Master files are read into memory. Frames are requested by byte ranges, only the rows that are needed; the
   calibrations and single slices (`--fractions`, `-n`) read this way and write no frame to disk.
 - A range of slices (`--z`, `--heights`) comes back to the other rows of the same frames chunk after chunk. The
@@ -87,12 +101,22 @@ python -m vc_tomography.quick_slice MASTER --out DIR [--slice 0.5 ...] [--turns 
 ```
 
 calibrates one scan alone (a helical scan, or one tile of a mosaic) and writes full-resolution slices of it as TIFF
-and PNG; `MASTER` is on disk or remote. The scan may still be being recorded
+and PNG; `MASTER` is on disk or remote. It is a quick look with defaults of its own (below); for a finished
+reconstruction of one scan, give its folder to `vc_tomography_reconstruct`, which treats it as it treats a pair. The scan may still be being recorded
 ([Calibration](calibration.md)). Of a remote scan only `--turns` turns of the helix around the first slice are read.
-The geometry is kept in `DIR/geometry.json` and the reduced darks and flats in `DIR/cal`, so a second call for
-other slices of the same turns reads the slices' rows alone. The rows' timing is taken as none and no detector map
-is solved (`--row-time-us`, `--measure-row-time`, `--map-order` change that): a look at the data, not the
-calibration of a final volume. Measured on a tile of BM18's 1.7 um mosaic (81 400 frames of 1480 x 2528) from
+Quick slice caches geometry in `DIR/geometry.json` (or `DIR/quick_geometry.json` if the former is external)
+and reduced darks and flats in `DIR/cal`. It checks the master, frame count, remote interval and calibration
+options before reuse. `--share-detector-with MASTER` enables a shared cubic map for independent helices.
+Sharpness weighting is `auto` as for a pair: the blur field is measured from the scan's raw flats at full
+resolution, and a weak fit leaves weighting off. With a projection store's flats or reduced or binned frames it is
+off (asked for explicitly there, it is refused). Use `--set exposure_arc=auto` to correct rotational exposure blur.
+Measured views use a symmetric inverse box filter with second differences adjusted for each slice's
+unwrapped angular spacings. The filter leaves a ray unchanged near either endpoint, across missing
+measurements, when a tap has zero support, or when a step differs from nominal by 50% or more.
+This is a local approximation for nearly uniform motion. It can amplify noise. The default is off. Quick slice uses the observable detector map for a single helix.
+Use `--map-order 0` to disable the map or `--map-order 3` for a cubic fit. Quick slice measures row timing
+automatically. Use `--row-time-us` to override it or `--row-time-us 0` to disable correction.
+Measured on a tile of BM18's 1.7 um mosaic (81 400 frames of 1480 x 2528) from
 ESRF: the first slice of a scan 5 min 22 s (calibration 240 s for 20 GB, darks and flats 61 s for 9 GB), every
 further slice 7 to 9 s (0.85 GB); from a local copy the same calibration and slice take 9 s.
 
@@ -125,12 +149,41 @@ time. An existing folder is an error unless `--overwrite` is given.
 
 The calibration cache defaults to `OUT_ROOT/_calibration`. Pass the same `--cache_dir` to every run on one
 acquisition so the calibrations are made once. A geometry calibration the cache holds is reused only for the same
-scans read the same way (`--reduce`, `--bin`); otherwise it is made again and replaced. Runs at several
-resolutions should each have their own cache, or share a `--set geometry=FILE`. The scans' reduced darks and flats
+scans read the same way (`--reduce`, `--bin`) with a matching row time when explicitly requested. Removing a manual
+row time causes calibration to measure it again. An explicit `--set geometry=FILE` always takes precedence. A matching cache from
+an earlier version is still reused. Use a fresh `--cache_dir` to recalibrate with the current defaults.
+Runs at several resolutions should each have their own cache, or share a `--set geometry=FILE`. The scans' reduced darks and flats
 are kept there too and shared by every step given the folder (see
 [Reduced darks and flats](calibration.md#reduced-darks-and-flats)).
 
 Values are linear attenuation in cm⁻¹.
+
+### Writing a volume in parts
+
+A volume too large for one run (or to be made faster on several machines) is written in parts: each run
+reconstructs its own slices into a store laid out as the whole volume's, and the stores are then copied over each
+other and completed once.
+
+```bash
+# on each machine: its slices (here two of the parts of slices 0..15897), on z-chunks of the store (128 slices)
+vc_tomography_reconstruct PROJ --z 0 2048 --part_of_z 0 15897 --uint8_only --tag vol --cache_dir CAL
+vc_tomography_reconstruct PROJ --z 2048 4096 --part_of_z 0 15897 --uint8_only --tag vol --cache_dir CAL
+# every part's OUT_ROOT/vol/volume_uint8.zarr copied into one store (aws s3 sync PART s3://bucket/volume_uint8.zarr), then
+vc_tomography_assemble volume_uint8.zarr
+```
+
+- `--part_of_z A B` names the volume's slices; `--z` gives the run's own, starting and ending on the store's
+  z-chunks counted from `A` (the last part may end at `B`). A run writes its slices of level 0, the chunks of the
+  coarser levels that lie wholly inside them, and a record of the part (`vc_tomography_parts/Z0-Z1.json`). Every
+  chunk file is written by one part only, so the copies do not collide.
+- `vc_tomography_assemble STORE` checks that the parts are of one volume (the same calibration, options and
+  window), do not overlap and leave no slice out (`--allow_gaps` leaves those 0), writes the coarser levels'
+  chunks that lie across parts, and then the group's attributes, with every part's run under
+  `vc_tomography_parts`. A reader finds the volume only then.
+- The parts' chunk files are those one run would write for the whole volume, byte for byte.
+- With parts of 2048 slices, levels 0 to 4 are complete in the parts and only levels 5 and up have chunks across
+  parts. A copy of a store too large to hold needs only the records, the arrays' `.zarray` and the levels from that
+  level less one; `vc_tomography_assemble STORE --plan` prints which level that is.
 
 ## Choosing slices
 
@@ -225,14 +278,14 @@ changed with `--set paganin.delta_beta=500`.
 | Key | Default | Meaning |
 |---|---|---|
 | `geometry` | `geometry.json` in the cache | the geometry calibration file to use |
-| `row_time_us` | measured | the camera's row time, used only when the geometry calibration is made |
+| `row_time_us` | measured | the camera's signed row time. Changing it regenerates cached geometry. An explicit geometry file takes precedence |
 | `sld` | none | correction for the scintillator's long-range glare, e.g. `fraction=0.43,length=170,outside=lit`, or `json=FILE` for a BM18 calibration file. The values must be measured for the detector (`evaluation/calibrate_sld.py`). |
 | `beam_divergence` | `true` | FBP follows the beam's divergence within the slice, when the calibration knows the source distance |
-| `sharpness_weighting` | `auto` | weight the recordings of a ray by the detector's local sharpness at high frequencies. Uses about 5.6 GB more GPU memory per 32-slice chunk; `off` disables it. |
+| `sharpness_weighting` | `auto` | weight the recordings of a ray by the detector's local sharpness at high frequencies. Uses about 5.6 GB more GPU memory per 32-slice chunk; `off` disables it. The default of every scan type, one scan included. It is part of the filtered backprojection's balance, so `sirt`, `mlem` and the mosaic canvas, which take the rows as measured, do not apply it (the run says so). |
 | `angle_interp` | `views` | `views`: every projection backprojected at its own measured angle. `nearest`: projections binned to one turn. |
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
-| `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Requires `angle_interp=nearest`. |
+| `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. |
 | `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam; `0` disables it |
 | `only_scan` | all scans | reconstruct one scan alone (`main`, `companion`, `companion2`, or `HA`, `TA`, `TA2`, ...) |
 | `angle_subset` | all | `I/N`: the `I`-th of `N` interleaved subsets of the angles. `0/2` and `1/2` give two reconstructions with independent noise, for resolution measurements. |
@@ -258,10 +311,10 @@ Not available for reduced or binned frames or in `legacy_reference` mode.
 
 ## Notes by scan type
 
-**BM18 helical pair or multi-column scan.** No extra options are needed. The brightness of each scan after the
-first is matched to its neighbour at the seam. The calibration needs the camera's row time; it is measured from
-a refill of the storage ring if one happened during a scan. If not, give it with
-`--set row_time_us=US` (see [Calibration and alignment](calibration.md#row-time)).
+**BM18 single helix, helical pair or multi-column scan.** Calibration measures the camera's
+[row time](calibration.md#row-time) from a storage-ring refill or from matching views a full turn
+or half a turn apart within a helix. With multiple scans, the brightness of each scan after the
+first is matched to its neighbour at the seam.
 
 **Diamond I12 grid of circular scans.** Make the geometry calibration first with the options in
 [Calibration and alignment](calibration.md#diamond-i12-grid-of-circular-scans) and pass it with `--set geometry=FILE`. Use
@@ -280,12 +333,14 @@ using a geometry calibration made for the tiles (see [Calibration and alignment]
 A tile gives a disc around its own rotation axis. Its rows end inside the sample, so its slice carries a slow
 shading, and neighbouring tiles differ in level where they overlap.
 
-*All tiles as one slice (whole-canvas FBP).* `vc_tomography_reconstruct` takes a mosaic when the geometry
-calibration given with `--set geometry=FILE` is of a mosaic's tiles. It reads every tile's place and height
-against the first tile (`parameters.scans[k].d`, `.height`), which the geometry calibration measures:
+*All tiles as one slice (whole-canvas FBP).* Use `--mosaic NAME` to select the `NAME_T<ring>-<position>`
+folders directly under the acquisition directory. The tool orders them by name, calibrates them jointly
+and saves `geometry.json` in `--cache_dir`. Subsequent runs check the scans, frame sampling and row timing
+before reusing the file. To supply an existing joint calibration, replace `--mosaic NAME` with
+`--set geometry=FILE`. Both paths use each tile's calibrated position and height relative to the anchor.
 
 ```bash
-vc_tomography_reconstruct RAW_DATA --set geometry=geometry.json --fractions 0.5 --tag canvas
+vc_tomography_reconstruct RAW_DATA --mosaic mosaic_2.396um_PHerc_0608 --cache_dir CACHE/PHerc0608_mosaic --fractions 0.5 --tag canvas
 vc_tomography_reconstruct RAW_DATA --set geometry=geometry.json --z 400 432 --chunk 4 --roi 3000 5000 3000 5000 \
     --projection_store projections.zarr --reduce 2 --keep_tiles --tag canvas_block
 ```
@@ -300,14 +355,20 @@ travel for fine detail. The blend happens in the ramp-filtered detector rows bef
   outside every tile's disc are 0.
 - `--keep_tiles` keeps every tile's reconstructor between chunks. It avoids setting each tile up again and needs
   device memory for all of them at once: use it for reduced frames.
+- Slices are reconstructed in batches of at most `max_chunk` (the tool: at most `--chunk`). The batch is sized to a
+  host budget of min(16 GiB, MemAvailable / 3) (`VC_TOMOGRAPHY_MOSAIC_BATCH_BYTES` sets it in bytes) and, on a
+  discrete GPU, half its free memory. A GPU that allocates from system RAM (integrated, e.g. GB10) takes its
+  working set from the host budget.
 - `--set tile_taper=N` sets the stored columns at either end of a tile's rows over which its weight falls to
-  nothing (default 200). `--set tile_levels=false` turns off the level solved per tile and slice from the rays two
-  tiles share.
+  nothing. The default is 0 (off). Use `--set tile_taper=200` for a 200-column taper. This setting leaves the
+  regional crossfade and reference taper unchanged. `--set tile_levels=false` disables the per-tile, per-slice level
+  adjustment computed from rays that two tiles share.
 - `filters`, `z_interp`, `x_interp` and `backprojector=fbp(...)` are taken as for any scan. The filters act on
   each tile's frames, before the rows are joined. Only `fbp` is available.
 - Whole-canvas FBP sets each tile's `angle_interp` to `nearest`, including when the input requests `views`.
   Repeated turns contribute to one row per angular bin. The `tile_rebin` setting controls how the canvas
-  combines those rows across tiles. Standalone FBP with `angle_interp=views` keeps the turns separate.
+  combines those rows across tiles. Measured-angle and exposure-weighted mosaics retain odd view counts
+  after angular subsetting or binning. Standalone FBP with `angle_interp=views` keeps the turns separate.
 - The default is `--set tile_rebin=exposure` (Python `rebin_angles="exposure"`). Each region is centred
   on a tile axis and uses projections from all tiles on the measured-angle grid. For a feature at the
   centre of that region, let `L` be the predicted detector travel in pixels during one recorded exposure.
@@ -345,13 +406,73 @@ travel for fine detail. The blend happens in the ramp-filtered detector rows bef
   (`angle_spread_bins`). All modes reconstruct horizontal slices. The calibrated rotation-axis pitch
   shifts each tile's detector rows to the common sample origin at each view. The variation in ray
   height with depth within the sample and the relative tile rotations remain outside this model.
-- The places come from `vc_tomography_calibration geometry` run on all the tiles (see
-  [Calibration and alignment](calibration.md#bm18-mosaic-tiles)). A file in which every place is 0 is refused.
+- [Joint calibration](calibration.md#bm18-mosaic-tiles) measures the tile positions. The canvas rejects a
+  multi-tile calibration in which all displacements are zero.
 
-From Python: `vc_tomography.mosaic.canvas_reconstruction(projections, cal, ...)` returns an object with `doable`,
-`size` and `reconstruct(h_lo, h_hi, roi=None)`. From C++: `vc_tomography::MosaicReconstruction`
+In Python, call `vc_tomography.mosaic.canvas_reconstruction(projections, tile_family=name, cache_dir=cache)`
+for automatic calibration or pass an existing calibration as the second positional argument. Both return an
+object with `doable`, `size` and `reconstruct(h_lo, h_hi, roi=None)`. In C++, set `MosaicOptions::tile_family`
+and `cache_dir` and pass empty geometry text to `vc_tomography::MosaicReconstruction`
 (`include/vc_tomography/mosaic.hpp`). On the 19 tiles of PHercParis4 at a quarter (RTX 5090) the setup takes 18
 seconds and a slice of 9005 × 9005 pixels 7 seconds.
+
+*A reference for the rays no tile recorded.* A mosaic's tiles leave rays unrecorded wherever the sample is wider
+than they reach; the canvas takes the nearest recorded value of the row for them, which shades the slice slowly
+(most at the rim of a tile that borders unrecorded sample). When a scan of the whole sample on another detector
+at a coarser pixel was recorded in the same session, it can stand in for those rays. Where it stands against the
+mosaic is measured first, once per pair of scans (see
+[Calibration and alignment](calibration.md#a-reference-scan-against-a-mosaic)):
+
+```
+vc_tomography_calibration reference mosaic.json reference.json --projections PROJ --z 3110 6220 9330 \
+    --set "filters=paganin(delta_beta=1000)" --out mosaic_with_reference.json
+vc_tomography_reconstruct PROJ --set geometry=mosaic_with_reference.json --set reference=reference.json \
+    --set "filters=paganin(delta_beta=1000)" --z 6220 6221 --format tiff --tag with_reference
+```
+
+```python
+from vc_tomography import mosaic
+reference = dict(cal="reference.json")
+mosaic.measure_reference(PROJ, "mosaic.json", reference, slices=[3110, 6220, 9330], out="mosaic_with_reference.json",
+                         params={"filters": "paganin(delta_beta=1000)"})
+rec = mosaic.canvas_reconstruction(PROJ, "mosaic_with_reference.json", params={"filters": "paganin(delta_beta=1000)"},
+                                   reference=reference)
+img = rec.reconstruct(6220, 6221)[0]
+rec.relations      # per slice: air, gain, curve, residual, rays
+rec.levels         # per slice: every tile's level, absolute
+```
+
+- The reference is read through its own geometry calibration (`vc_tomography_calibration geometry` on that scan
+  alone) and its own pipeline, under the mosaic's parameters. Its rows are gathered on the canvas' rays and enter
+  the canvas' weighted mean at a small share of a tile's weight (`share`, default 0.01): a tile's rays stay the
+  tile's, and a ray no tile recorded is the reference's. The sinogram is as wide as the reference's field; the
+  canvas and the slices' pixels are unchanged.
+- What relates the two scans' values is solved per slice with the tiles' levels, over the rays a tile and the
+  reference both recorded: tile + level = gain (h - air) + curve (h - air)², one gain and one curve for the pair,
+  one level per tile; `air` is what the reference reads at the outer end of its rows, which must miss the sample.
+  The levels are then absolute (air reads 0), not relative to the anchor. `curve=False` leaves a gain alone.
+- This relation is one for all rays. Two materials whose attenuation changes differently between the two beams
+  (measured on PHerc. 0608 between 76 and 99 keV: papyrus 1.17 to 1.20, its case 1.04 to 1.07) are not told
+  apart by it; `relations[i]["residual"]` is what it leaves.
+- Where it stands: `ax`, `ay` (where its rotation axis passes through the canvas, in the mosaic's pixels),
+  `pixel_ratio` (its pixel over the mosaic's) and `height_um` (its heights against the mosaic's, in the stage's
+  travel). They are taken from the `reference` entry of the mosaic's calibration, which
+  `vc_tomography_calibration reference` writes; a value given in the `reference` dict takes its place. Without
+  either they come from the records (the motors, the nominal pixel sizes, the two detectors' middle rows at one
+  height), which do not measure them: `info()["reference"]["from"]` says which was used.
+- A slice between two of the reference's heights takes both, each by its part. The slices that can be made are
+  those of which the reference holds both heights (`doable`).
+- Tool settings: `--set reference=FILE` (its geometry calibration), `reference_projections=DIR` (default: the
+  mosaic's folder), `reference_scan=NAME`, `reference_taper=N` (columns at either end of its rows over which its
+  weight falls to nothing, default 64).
+- The reference's own fan is taken from its calibration, as a tile's is: the ray one of its columns records is
+  read at that column's parallel-ray direction (`info()["reference"]["fan_per_column"]`).
+- Frames at full resolution only (`reduce=0`, `bin=1`), kernels `measured` and `exposure`.
+
+From C++: `MosaicOptions::reference` (`MosaicReference`), and for rows already in memory `CanvasConfig::reference`
+with `MosaicCanvas::add_reference` (`include/vc_tomography/mosaic.hpp`). On PHerc. 0608 (four tiles at 2.396 µm,
+a helix at 8.139 µm; GB10) a slice of 22 207 × 22 207 pixels takes 170 to 185 s, 9 s of them the reference's two
+slices, and 47 GB.
 
 ## Reconstructing at reduced resolution
 
@@ -452,7 +573,7 @@ vol = r.reconstruct_heights(h, h + 32)                        # 32 slices from v
 `HelicalRecon` takes the same parameters as `--set` (`params={...}`) and the same `projection_store`, `reduce` and
 `bin` options. `vc_tomography.band.BandComposite` computes surface composites from the projections.
 
-`"PROJ"` may be a remote location (see [Reading the scans from a public S3 bucket](#reading-the-scans-from-a-public-s3-bucket)).
+`"PROJ"` may be a remote location (see [Reading the scans from S3](#reading-the-scans-from-s3)).
 From Python every remote read is by byte ranges unless the reconstructor is told what will be asked of it:
 `vc_tomography.set_stream_directory(DIR)`, then `SliceReconstructor.plan([(h_lo, h_hi), ...])` with the chunks in
 the order they will be reconstructed. `vc_tomography.remote_counts()` reports the requests made and what is held.

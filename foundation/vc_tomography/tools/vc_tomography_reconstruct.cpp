@@ -17,6 +17,11 @@
 //   (float32 OME-Zarr, raw chunks), volume_uint8.zarr with --uint8 (window --u8_window, lossless vc-delta3d chunks,
 //   0 outside the reconstruction disk); empty chunks are not written; or float32/ (and uint8/) TIFF stacks with
 //   --format tiff; manifest.json. --uint8_only writes the uint8 version alone.
+//   --part_of_z A B: the run is one part of a volume of slices [A, B) that several runs write (on machines of their
+//   own, say): its stores are laid out as that volume's, hold its own slices (--z, on z-chunks: multiples of the
+//   zarr chunk from A) and the coarser levels' chunks wholly inside them, and a record of the part. Copied over each
+//   other, the parts' stores make one; vc_tomography_assemble then completes it (the levels' chunks across parts, the
+//   group's attributes). The parts must share calibration, options and window (assemble checks).
 //
 // Units: attenuation in cm^-1 by default; --set mode=legacy_reference gives the reference workflow's units (half of
 // it) and conventions. The default uint8 window is the reference one in the run's units.
@@ -27,6 +32,9 @@
 // byte ranges, and the frame files a range of slices comes back to chunk after chunk are held in --stream_dir
 // (default OUT/stream) only while later chunks of the run still read them. While a chunk waits for its frames, a
 // line every --fetch_report SECONDS (default 30; 0: none) says what has been fetched.
+// --scans NAME ...: the scans are taken from these folders below PROJECTIONS alone (each searched for the scans it
+// holds), so that PROJECTIONS may hold more than this acquisition: a session's RAW_DATA, each scan in a folder of
+// its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition.
 // --projection_store STORE.zarr --reduce R: the frames, darks and flats are read from a projection store at its
 // level R (1, 2, 3: a half, a quarter, an eighth of the detector), PROJECTIONS then holding the scans' master files
 // alone; the slices are of those frames (pixels 2^R times the stored ones), and of each scan the frames the
@@ -35,8 +43,8 @@
 // reading; any B, the rows and columns beyond the last whole bin left out), the darks and flats binned the same way;
 // the slices are of the binned frames (pixels B times the stored ones). Not with --reduce. A geometry calibration the
 // run makes in its cache is measured on the binned frames too; one given (--set geometry=FILE) is used as it is.
-// A mosaic (--set geometry=FILE names a joint geometry calibration of tiles: scans at several places on the rotation
-// stage, each with its place): the whole mosaic is reconstructed as one slice by one filtered backprojection
+// A mosaic (--mosaic NAME calibrates NAME_T<ring>-<position> folders together, or --set geometry=FILE supplies
+// their joint geometry): the whole mosaic is reconstructed as one slice by one filtered backprojection
 // (vc_tomography::MosaicReconstruction, vc_tomography/mosaic.hpp). Slices are numbered in doable view heights
 // (--fractions, -n, --z or --heights); ranges write OME-Zarr by default (with --uint8 / --uint8_only zeroed outside
 // the tiles' discs so empty chunks are skipped) or TIFF with --format tiff; --roi crops; --keep_tiles keeps every
@@ -98,8 +106,8 @@ const Spec& option_spec() {
                                {"previews", 0, 'b'},       {"no_preview", 0, 'b'},     {"overwrite", 0, 'b'},       {"set", -2, 's'},
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
                                {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
-                               {"bin", 1, 'i'},
-                               {"fetch_report", 1, 'f'},
+                               {"bin", 1, 'i'},            {"mosaic", 1, 's'},
+                               {"fetch_report", 1, 'f'},   {"part_of_z", 2, 'i'},      {"scans", -1, 's'},
                            },
                            {{"-n", "n_slices"}},
                            "projections",
@@ -116,7 +124,9 @@ int usage() {
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
-                 "                           [--stream_dir DIR] [--fetch_report SECONDS]\n"
+                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--part_of_z A B]\n"
+                 "                           [--scans NAME ...] [--mosaic NAME]\n"
+                 "  --mosaic NAME  Calibrate and merge the NAME_T<ring>-<position> tile folders under PROJECTIONS.\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -339,6 +349,18 @@ struct Run {
             fail("range outside the doable view heights [" + std::to_string(lo) + ", " + std::to_string(hi) + ") (z [0, " + std::to_string(hi - lo) + "))");
         const SliceRoi area = roi ? *roi : SliceRoi{0, N, 0, N};
         const int n = h1 - h0, ny = area.y1 - area.y0, nx = area.x1 - area.x0, z0 = h0 - lo;
+        // one part of a volume of slices [vol0, vol1) (--part_of_z); else the volume is this run's slices
+        int vol0 = z0, vol1 = z0 + n;
+        const bool in_parts = a.get("part_of_z") != nullptr;
+        if (in_parts) {
+            const auto pz = a.ints("part_of_z");
+            vol0 = pz[0], vol1 = pz[1];
+            if (a.text("format") != "zarr") fail("--part_of_z writes Zarr stores (--format zarr)");
+            if (!(0 <= vol0 && vol0 <= z0 && z0 + n <= vol1 && vol1 <= hi - lo))
+                fail("--part_of_z " + std::to_string(vol0) + " " + std::to_string(vol1) + ": the volume must hold this run's slices [" + std::to_string(z0) + ", " +
+                     std::to_string(z0 + n) + ") and lie in [0, " + std::to_string(hi - lo) + ")");
+            manifest.put("part_of_z", ints_json({vol0, vol1}));
+        }
         const int chunk = static_cast<int>(a.number("chunk"));
         const std::string format = a.text("format");
         const bool uint8 = a.flag("uint8"), uint8_only = a.flag("uint8_only");
@@ -368,14 +390,15 @@ struct Run {
             }
             const auto options = [&](const char* dtype, const std::string& compression, const std::string& name, const Json& attrs) {
                 OmeZarrOptions o;
-                o.shape = {n, ny, nx};
+                o.shape = {vol1 - vol0, ny, nx};
                 o.dtype = dtype;
                 o.chunks = chunks;
                 o.voxel_size_um = vox;
-                o.origin = {z0, area.y0, area.x0};
+                o.origin = {vol0, area.y0, area.x0};
                 o.levels = static_cast<int>(a.number("levels"));
                 o.compression = compression;
-                o.name = name;
+                o.name = in_parts ? std::string() : name;  // (a part's: the store's, alike in every part)
+                if (in_parts) o.part = {z0 - vol0, z0 + n - vol0};
                 o.attrs_json = attrs.text();
                 o.overwrite = a.flag("overwrite");
                 return o;
@@ -452,10 +475,9 @@ struct Run {
                     if (u8_to) o.u8_sink = u8_to;
                     else vol8.resize(px), o.u8 = vol8.data();
                     o.u8_lo = window[0], o.u8_hi = window[1];
-                    const Json* clip = Json::parse(r->parameters()).find("clip_outer_circle");
-                    o.u8_zero_outside = clip && clip->is(Json::Bool) && clip->boolean;
+                    o.u8_zero_outside = rec->config().clip_outer_circle;
                 }
-                o.sink_z = c0 - h0;
+                o.sink_z = c0 - h0 + (z0 - vol0);
                 o.region = bbox;
                 const int next_lo = i + 1 < chunks.size() ? chunks[i + 1].first : 0, next_hi = i + 1 < chunks.size() ? chunks[i + 1].second : 0;
                 rec->reconstruct(c0, c1, o, nullptr, &area, next_lo, next_hi, &bar);
@@ -496,7 +518,7 @@ struct Run {
         }
         if (!writers.empty()) manifest.put("chunks_written", written);
         if (!writers.empty() && a.flag("previews")) {  // the middle slice, as stored
-            const int k = h_mid - h0;
+            const int k = h_mid - h0 + (z0 - vol0);
             mid.ny = ny, mid.nx = nx;
             OmeZarrWriter* w = u8_to ? u8_to : f32_to;
             if (u8_to) {
@@ -523,12 +545,16 @@ struct Run {
     }
 };
 
-// The geometry calibration a run names (--set geometry=FILE), if it is of a mosaic's tiles (a scan of it sits elsewhere
-// on the rotation stage than the anchor): its text; else nothing.
-std::optional<std::string> mosaic_geometry(const std::vector<std::string>& sets) {
+// An empty string requests joint calibration. A supplied geometry file selects the mosaic path by its stage moves.
+std::optional<std::string> mosaic_geometry(const Args& a, const std::vector<std::string>& sets) {
     std::string path;
     for (const std::string& s : sets)
         if (s.rfind("geometry=", 0) == 0) path = s.substr(9);
+    if (a.get("mosaic")) {
+        if (a.text("mosaic").empty()) fail("--mosaic needs the common folder name before _T0-01");
+        if (!path.empty()) fail("choose either --mosaic NAME or --set geometry=FILE");
+        return std::string{};
+    }
     if (path.empty() || !fs::exists(path)) return std::nullopt;
     std::ifstream f(path);
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -571,34 +597,19 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
                bool /*format_given*/) {
     const auto t0 = std::chrono::steady_clock::now();
     if (a.get("reference_volume") || a.get("bbox")) fail("a mosaic takes no --reference_volume or --bbox");
+    // (its store is written whole by one run: not yet in parts)
+    if (a.get("part_of_z") || a.get("scans")) fail("a mosaic takes no --part_of_z or --scans");
     const std::string format = a.text("format");
-    // the settings: the geometry is given here; tile_taper and tile_levels are the blend's, the rest every tile's pipeline's
-    MosaicOptions o;
-    std::vector<std::string> rest;
-    for (const std::string& s : sets) {
-        if (s.rfind("geometry=", 0) == 0) continue;
-        if (s.rfind("tile_taper=", 0) == 0) o.taper = std::stoi(s.substr(11));
-        else if (s.rfind("tile_levels=", 0) == 0) o.levels = s.substr(12) != "false" && s.substr(12) != "0";
-        else if (s.rfind("tile_rebin=", 0) == 0) {
-            const auto value = s.substr(11);
-            if (value == "linear" || value == "lanczos3" || value == "measured" || value == "exposure") {
-                o.rebin_angles = true;
-                o.rebin_kernel = value;
-                continue;
-            }
-            o.rebin_kernel = "two_pass";
-            if (value != "true" && value != "false" && value != "1" && value != "0") fail("tile_rebin expects true, false, linear, lanczos3, measured or exposure");
-            o.rebin_angles = value == "true" || value == "1";
-        } else rest.push_back(s);
-    }
+    MosaicOptions o = mosaic_settings(sets);
+    o.tile_family = a.text("mosaic");
     o.device = dev;
-    o.params = parse_settings(rest);
     o.cache_dir = cache;
     o.keep_tiles = a.flag("keep_tiles");
     o.log = say;
     if (a.get("projection_store")) o.projection_store = fs::absolute(a.text("projection_store")).lexically_normal().string();
     if (a.get("reduce")) o.reduce = static_cast<int>(a.number("reduce"));
     if (a.get("bin")) o.bin = static_cast<int>(a.number("bin"));
+    if (!o.reference.geometry.empty() && o.reference.projections.empty()) o.reference.projections = a.text("projections");
     MosaicReconstruction r(a.text("projections"), geometry, o);
     const auto [lo, hi] = r.doable();
     const int N = r.size();
@@ -887,7 +898,7 @@ int run(int argc, char** argv) {
     std::vector<std::string> sets;
     for (const Json& s : a.get("set")->array) sets.push_back(s.string);
 
-    if (const std::optional<std::string> tiles = mosaic_geometry(sets)) return run_mosaic(a, sets, *tiles, outdir, dev, cache, range_mode, given.find("format") != nullptr);
+    if (const auto tiles = mosaic_geometry(a, sets)) return run_mosaic(a, sets, *tiles, outdir, dev, cache, range_mode, given.find("format") != nullptr);
 
     const auto t0 = std::chrono::steady_clock::now();
     Reconstruction::Options opt;
@@ -898,6 +909,8 @@ int run(int argc, char** argv) {
     if (a.get("projection_store")) opt.projection_store = fs::absolute(a.text("projection_store")).lexically_normal().string();
     if (a.get("reduce")) opt.reduce = static_cast<int>(a.number("reduce"));
     if (a.get("bin")) opt.bin = static_cast<int>(a.number("bin"));
+    if (const Json* scans = a.get("scans"))
+        for (const Json& s : scans->array) opt.scans.push_back(s.string);
     Reconstruction r(a.text("projections"), parse_settings(sets), opt);
     Run run;
     run.a = a;
@@ -935,15 +948,21 @@ int run(int argc, char** argv) {
     };
     box("roi", run.roi);
     box("bbox", run.bbox);
+    Json scan_names = Json::list();  // the acquisition's scans, the main scan first (with --scans: of those folders)
+    for (const calibration::Scan& sc : r.scans()) scan_names.add(Json::of(sc.name));
     run.manifest = Json::dict()
                        .set("created", Json::of(now_iso()))
                        .set("projections", Json::of(a.text("projections")))
+                       .set("scans", scan_names)
                        .set("device", Json::of(device))
                        .set("mode", Json::of(r.mode()))
                        .set("params", Json::parse(r.parameters()))
                        .set("provenance", Json::parse(r.provenance()))
                        .set("calibration", Json::parse(r.intensity().json()))
                        .set("uint8_window", Json::list().add(Json::of(run.window[0])).add(Json::of(run.window[1])))
+                       // what can be reconstructed: view heights [lo, hi), slices (z) [0, hi - lo)
+                       .set("doable_view_heights", Json::list().add(Json::whole_number(run.lo)).add(Json::whole_number(run.hi)))
+                       .set("doable_z", Json::list().add(Json::whole_number(0)).add(Json::whole_number(run.hi - run.lo)))
                        .set("slices", Json::list());
     if (range_mode) run.range_mode();
     else run.fractions_mode();
