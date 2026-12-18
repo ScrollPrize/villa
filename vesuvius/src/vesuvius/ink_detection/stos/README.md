@@ -112,3 +112,16 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--tifxyz /path/to/segment \
 	--out /path/to/pred.tif
 ```
+
+To sample several depths, supply signed voxel offsets in the order you want them. The model runs once for a window shared by several depths with the same batch size.
+
+```bash
+uv run --extra models python -m vesuvius.ink_detection.stos.infer \
+	--checkpoint /path/to/checkpoint.pt \
+	--volume /path/to/volume.zarr \
+	--tifxyz /path/to/segment \
+	--surface-offsets -2 -1 0 1 2 \
+	--out /path/to/band.npz
+```
+
+The archive contains `offsets` and a float32 array `prob_DHW`. Plane `i` uses the scaled XYZ position plus `offsets[i]` times the unit normal (column tangent crossed with row tangent). Reversing one mesh axis reverses this sign. At a hole or boundary, the tangent uses the remaining neighbor along that axis. Where either tangent is missing or the cross product is zero, only offset zero can be sampled. Nonzero offsets round to float32 after scaling and shifting. Offset zero keeps the original scaled coordinates. Unseen positions are NaN. Without the flag, surface inference still writes a TIFF or the original `prob_HW` array.
