@@ -143,7 +143,9 @@ class MPSConvTranspose3d(nn.ConvTranspose3d):
 
 
 def _eligible_conv(m: nn.Module) -> bool:
-    return type(m) is nn.Conv3d and m.padding_mode == "zeros" and isinstance(m.padding, tuple)
+    # A Conv3d subclass whose forward is plain Conv3d off its own backend can opt in with ``swap_for_mps = True``.
+    swappable = type(m) is nn.Conv3d or getattr(type(m), "swap_for_mps", False)
+    return swappable and m.padding_mode == "zeros" and isinstance(m.padding, tuple)
 
 
 def _eligible_tconv(m: nn.Module) -> bool:
