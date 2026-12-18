@@ -1242,6 +1242,8 @@ def load_or_build_volume_meshes(
         return None
 
     existing_versions = cache_state[1] if cache_state is not None else {}
+    # Opened before the upgrade, which may leave too little memory to reopen the cache if it fails.
+    existing_segments = _safe_warm_load(cache_file) if has_existing_cache and cache_file is not None else []
 
     def _build_one_segment(seg: dict[str, Any]) -> tuple[str, str, MeshSegment | None]:
         if not isinstance(seg, Mapping):
@@ -1358,7 +1360,7 @@ def load_or_build_volume_meshes(
                 results = list(pool.map(_build_one_segment, raw_segments))
         except (Exception, MemoryError):
             if has_existing_cache and cache_file is not None:
-                return mmap_mesh_segments(cache_file)
+                return existing_segments
             raise
 
     if has_existing_cache and cache_file is not None:
@@ -1371,8 +1373,7 @@ def load_or_build_volume_meshes(
             for status, sid, seg in results
         )
         if had_upgrade_failure or dropped_existing or not rebuilt_by_id:
-            del results, rebuilt_by_id
-            return _safe_warm_load(cache_file)
+            return existing_segments
 
         try:
             with _mesh_cache_lock(cache_file) as locked:
@@ -1387,7 +1388,7 @@ def load_or_build_volume_meshes(
                     del results, rebuilt_by_id, extra_ordered
                     return _safe_warm_load(cache_file)
                 merged_segs, merged_vers, changed = merged_res
-                del results, rebuilt_by_id, extra_ordered
+                del results, rebuilt_by_id, extra_ordered, merged_res
                 if changed:
                     _publish_archive_with_staged_sidecar(
                         cache_file,
@@ -1396,9 +1397,10 @@ def load_or_build_volume_meshes(
                         prefer_alt_sidecar=True,
                     )
                 del merged_segs, merged_vers
-            return _safe_warm_load(cache_file)
         except (OSError, MemoryError):
-            return _safe_warm_load(cache_file)
+            return existing_segments
+        del existing_segments
+        return _safe_warm_load(cache_file)
 
     segments: list[MeshSegment] = []
     segment_versions: list[int] = []
