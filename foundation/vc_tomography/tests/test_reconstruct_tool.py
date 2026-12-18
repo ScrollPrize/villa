@@ -4,6 +4,7 @@ turn; 200 x 240 frames) with a joint geometry calibration made up for it (helper
 modes and formats, uint8 alone, the reference volume's mask, previews, the config file, and what is refused."""
 import json
 import os
+import re
 import subprocess
 
 import numpy as np
@@ -140,6 +141,7 @@ def test_a_scan_alone_is_reconstructed(tmp_path, lone_scan, acquisition):
     p = _run(tmp_path, lone_scan, "--fractions", "0.5", "--tag", "lone")
     assert "scans: s_HA_0001 (600 projections)" in p.stdout + p.stderr
     m = json.loads((tmp_path / "lone" / "manifest.json").read_text())
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", m["created"])   # UTC, with its zone
     img = tifffile.imread(tmp_path / "lone" / "slice_f0.5000.tiff")
     assert np.isfinite(img).all() and img.max() > 1
     proj, geometry = acquisition
@@ -259,6 +261,47 @@ def test_reference_volume_masks_the_uint8_output(tmp_path, acquisition):
     assert json.loads((tmp_path / "masked" / "manifest.json").read_text())["reference_volume"]["level_shape"] == [nz, N, N]
     p = _run(tmp_path, acquisition, *args, "--reference_volume", str(tmp_path / "ref.zarr"), "--tag", "float", check=False)
     assert p.returncode and "--uint8" in p.stderr
+
+
+def test_the_atlas_layout_whole_and_in_parts(tmp_path, acquisition):
+    """The atlas layout's options (docs/reconstruction.md) at a small scale: the store written whole, and in two parts on
+    whole shards that vc_tomography_assemble completes, hold the values of the default (Zarr v2) store at every level."""
+    import shutil
+    from vc_reader.reader import ZarrReader
+    assemble = find_tool("vc_tomography_assemble")
+    if assemble is None:
+        pytest.skip("vc_tomography_assemble is not built")
+    common = ["--roi", "100", "164", "90", "150", "--chunk", "4", "--uint8_only", "--u8_window", "0", "0.1", "--u8_compression", "none",
+              "--zarr_chunks", "4", "4", "4", "--levels", "3"]
+    # level 0's shards are 8 slices, level 1's and 2's hold 16 of level 0: parts of 16 slices leave only level 2 to assemble
+    atlas = ["--zarr_version", "3", "--zarr_shards", "8", "8", "4", "--zarr_name", "/", "--ngff_translation", "pooling", "--metadata_json"]
+    _run(tmp_path, acquisition, "--z", "64", "96", *common, "--tag", "v2")
+    _run(tmp_path, acquisition, "--z", "64", "96", *common, *atlas, "--tag", "whole")
+    merged = tmp_path / "merged.zarr"
+    for tag, z in (("p1", ("80", "96")), ("p0", ("64", "80"))):
+        _run(tmp_path, acquisition, "--z", *z, "--part_of_z", "64", "96", *common, *atlas, "--tag", tag)
+        part = tmp_path / tag / "volume_uint8.zarr"
+        assert not (part / "metadata.json").exists()                              # (written by assemble only)
+        shutil.copytree(part, merged, dirs_exist_ok=True, ignore=lambda d, names: ["zarr.json"] if d == str(part) else [])
+    p = subprocess.run([str(assemble), str(merged)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+    v2 = tmp_path / "v2" / "volume_uint8.zarr"
+    for store in (tmp_path / "whole" / "volume_uint8.zarr", merged):
+        assert json.loads((store / "zarr.json").read_text())["attributes"]["ome"]["version"] == "0.5"
+        metadata = json.loads((store / "metadata.json").read_text())
+        assert set(metadata) == {"voxel_size_um", "vc_tomography_record"} and metadata["voxel_size_um"] == pytest.approx(PIXEL_UM)
+        assert not (store / "vc_tomography_parts").exists()
+        for level, shard in enumerate([8, 8, 4]):
+            meta = json.loads((store / str(level) / "zarr.json").read_text())
+            assert meta["chunk_grid"]["configuration"]["chunk_shape"] == [shard] * 3
+            assert meta["codecs"][0]["name"] == "sharding_indexed" and meta["codecs"][0]["configuration"]["chunk_shape"] == [4, 4, 4]
+        for level in range(3):
+            a, b = ZarrReader.open(str(store), level=level), ZarrReader.open(str(v2), level=level)
+            assert tuple(a.shape) == tuple(b.shape) == (32 >> level, 60 >> level, 64 >> level)
+            np.testing.assert_array_equal(np.asarray(a[0:a.shape[0]]), np.asarray(b[0:b.shape[0]]), err_msg=f"{store.name} level {level}")
+    assert np.asarray(ZarrReader.open(str(v2), level=0)[0:32]).any()               # (the synthetic sample is in the window)
+    p = _run(tmp_path, acquisition, "--z", "68", "80", "--part_of_z", "64", "96", *common, *atlas, "--tag", "off", check=False)
+    assert p.returncode and "shard" in p.stderr, p.stderr[-2000:]               # a part starts on level 0's shards
 
 
 def test_what_is_refused(tmp_path, acquisition):
