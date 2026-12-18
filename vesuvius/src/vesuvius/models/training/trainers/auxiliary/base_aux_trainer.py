@@ -16,6 +16,7 @@ class BaseAuxTrainer(BaseTrainer):
 
     def __init__(self, mgr=None, verbose: bool = True) -> None:
         super().__init__(mgr=mgr, verbose=verbose)
+        self._active_aux_targets: set[str] = set()
         all_aux = {
             name: cfg
             for name, cfg in getattr(self.mgr, "targets", {}).items()
@@ -42,6 +43,17 @@ class BaseAuxTrainer(BaseTrainer):
                 )
 
     # ------------------------------------------------------------------ hooks
+
+    def _update_loss_for_epoch(self, loss_fns, epoch):
+        loss_fns = super()._update_loss_for_epoch(loss_fns, epoch)
+        self._active_aux_targets = {
+            name for name, losses in loss_fns.items()
+            if name in self._aux_target_configs
+            and self._should_include_target_in_loss(name)
+            and self.mgr.targets[name].get("weight", 1.0) != 0
+            and any(weight != 0 for _, weight in losses)
+        }
+        return loss_fns
 
     def _prepare_sample(self, sample: dict, *, is_training: bool) -> dict:
         if not self._aux_target_configs:

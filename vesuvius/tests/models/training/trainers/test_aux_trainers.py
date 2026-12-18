@@ -98,6 +98,22 @@ def test_inplane_direction_trainer_injects_aux():
     assert torch.isfinite(aux).all()
 
 
+@pytest.mark.parametrize(
+    "source_cfg",
+    [{"ignore_label": 2}, {"losses": [{"name": "BCEWithLogitsLoss", "kwargs": {"ignore_index": 2}}]}],
+)
+def test_inplane_direction_trainer_rejects_ignored_source_labels(source_cfg):
+    mgr = _make_mgr("ink_direction", "inplane_direction", {})
+    mgr.targets["ink"].update(source_cfg)
+    trainer = InplaneDirectionTrainer(mgr=mgr, verbose=False)
+    trainer._active_aux_targets = {"ink_direction"}
+
+    sample = _base_sample((8, 8))
+    sample["ink"][0, 0, 0] = 2.0
+    with pytest.raises(ValueError, match="ignore label 2"):
+        trainer._prepare_sample(sample, is_training=True)
+
+
 def test_nearest_component_trainer_injects_aux():
     mgr = _make_mgr("ink_nearest", "nearest_component", {})
     trainer = NearestComponentTrainer(mgr=mgr, verbose=False)
