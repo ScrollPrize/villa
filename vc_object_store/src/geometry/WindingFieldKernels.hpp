@@ -123,7 +123,7 @@ template<class Field> FieldNodes fieldNodes(const Field& field)
 // The neighbours of a node: `beside` has the 18 that are one node from it along one axis or two. First the 6 along
 // one, side 2a before it along axis a, side 2a + 1 after it; then for the axes X-Y, X-Z, Y-Z four each: before or
 // after along the first (+1), before or after along the second (+2). Any other node is looked up by its place.
-constexpr int nearby = 18;
+constexpr int64_t nearby = 18;
 VC_WINDING_FIELD_FN int besideEdge(int pair, bool afterFirst, bool afterSecond) { return sides + 4 * pair + (afterFirst ? 1 : 0) + (afterSecond ? 2 : 0); }
 // The side across the node from a side of `beside`.
 VC_WINDING_FIELD_FN int acrossSide(int side) { return side < sides ? side ^ 1 : sides + 4 * ((side - sides) / 4) + 3 - (side - sides) % 4; }
@@ -537,7 +537,7 @@ VC_WINDING_FIELD_FN double straightDiagonal(const Net& near, int64_t n, const Be
 // differences along X, Y, Z at a node; the mixed ones on the faces XY, XZ, YZ, each stored at the face's lowest
 // node), each with the factor it has there, and of each kind the squared differences between neighbours along the
 // three axes. A difference exists where its nodes do (bit `kind` of `has`), a difference of two where both do.
-constexpr int kinds = 6;
+constexpr int64_t kinds = 6;
 VC_WINDING_FIELD_FN int kindAxis(int kind, int second) { return kind < 3 ? kind : second ? (kind == 3 ? 1 : 2) : (kind == 5 ? 1 : 0); }
 // The factor of the node in the difference of `kind` stored (o[0], o[1], o[2]) nodes from it.
 VC_WINDING_FIELD_FN int kindFactor(int kind, const int o[3])
