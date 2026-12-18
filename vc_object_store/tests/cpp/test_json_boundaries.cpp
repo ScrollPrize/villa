@@ -14,7 +14,9 @@
 #include "vc_object_store/geometry/Geometry.hpp"
 #ifdef VC_TEST_NATIVE_FORMATS
 #include "vc_object_store/objects/CatalogStore.hpp"
+#include "vc_object_store/objects/GeometryExport.hpp"
 #endif
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <openssl/sha.h>
@@ -162,6 +164,128 @@ void persistedAndTopologyBoundaries(const std::filesystem::path& root)
     require(anchor.points.empty(), "valid empty anchor points");
 }
 
+#ifdef VC_TEST_NATIVE_FORMATS
+void nativeSurfaceExport(const std::filesystem::path& root)
+{
+    OpenOptions options; options.author = "test";
+    auto store = ObjectStore::create(root / "native-surface.vcobj", options);
+    const Json coordinates{{"volume_uuid", "test-volume"}, {"scale_factor", 1}};
+    const vc::geometry::Surface surface{2, 2, {0.05f, 0.05f},
+        {{1, 2, 3}, {21, 2, 3}, {1, 22, 3}, {21, 22, 3}}};
+    std::string uuid;
+    {
+        auto write = store.write();
+        ObjectRecord record;
+        record.kind = "surface";
+        record.meta = Json{{"source", "vc_grow_seg_from_seed"}, {"coordinates", coordinates},
+                           {"max_gen", 8}, {"elapsed_time_s", 3.751427125}}.dump();
+        uuid = store.upsertObject(write, record);
+        store.putGeometry(write, uuid, vc::geometry::encode(surface));
+        write.commit();
+    }
+    const auto output = root / "native-surface";
+    exportGeometry(store, uuid, output);
+    std::ifstream file(output / "meta.json");
+    const auto metadata = Json::parse(file);
+    require(metadata.at("source") == "vc_grow_seg_from_seed", "export preserves the native source label");
+    require(metadata.value("max_gen", -1) == 8 && metadata.value("elapsed_time_s", -1.) == 3.751427125,
+            "export preserves native GrowPatch run metadata");
+    require(metadata.at("coordinates") == coordinates, "export preserves the declared volume and scale");
+    require(!metadata.contains("inpaint_support"), "no support summary invented for a new surface");
+    auto reimported = ObjectStore::create(root / "native-surface-round-trip.vcobj", options);
+    const auto report = ingestGeometrySource(reimported, "surface", output);
+    require(report.ingested == 1 && report.problems.empty(), "native surface export reimports");
+    auto originalRead = store.read();
+    auto importedRead = reimported.read();
+    const auto original = store.currentGeometry(originalRead, uuid);
+    const auto imported = reimported.currentGeometry(importedRead, uuid);
+    require(original && imported, "both surface geometries exist");
+    require(store.readGeometryArray(originalRead, original->uuid, "points") ==
+            reimported.readGeometryArray(importedRead, imported->uuid, "points"),
+            "native surface export round-trips exact coordinates");
+}
+
+void inpaintSupportExport(const std::filesystem::path& root)
+{
+    OpenOptions options; options.author = "test"; options.history = HistoryMode::On;
+    auto store = ObjectStore::create(root / "inpaint.vcobj", options);
+    const Json imported{{"status", "scored"}, {"filled_cells", 0}};
+    const Json scored{{"status", "scored"}, {"filled_cells", 1}, {"unsupported_cells", 1}};
+    const Json skipped{{"status", "not_scored"}, {"reason", "growth_scale"}};
+    const Json anchor{{"version", 1}, {"mode", "fixed-vertex"}, {"xyz", {1, 2, 3}}};
+    vc::geometry::Surface surface{2, 2, {1, 1},
+        {{1, 2, 3}, {2, 2, 3}, {1, 3, 3}, {2, 3, 3}}};
+    surface.channels.push_back({"inpaint_support", "|u1", {2, 2}, {0, 0, 0, 0}});
+    std::string uuid;
+    {
+        auto write = store.write();
+        ObjectRecord record;
+        record.kind = "surface";
+        record.name = "punched";
+        record.meta = Json{{"source", {{"inpaint_support", imported}, {"max_gen", 44}, {"elapsed_time_s", 2.236}}},
+                           {"seed_anchor", anchor}}.dump();
+        uuid = store.upsertObject(write, record);
+        store.putGeometry(write, uuid, vc::geometry::encode(surface));
+        write.commit();
+    }
+    auto save = [&](const Json& summary, uint8_t flag) {
+        auto write = store.write();
+        if (surface.channels.front().bytes.back() != flag) {
+            surface.channels.front().bytes.back() = flag;
+            store.updateSurfaceChannels(write, uuid, surface.channels, {}, store.currentGeometry(write, uuid)->uuid);
+        }
+        store.setMeta(write, uuid, "inpaint_support", summary.dump());
+        if (summary == scored) {
+            auto record = store.objectByUuid(write, uuid).value();
+            record.name = "fill";
+            store.upsertObject(write, record);
+            store.setMeta(write, uuid, "max_gen", "0");
+            store.setMeta(write, uuid, "elapsed_time_s", "69.666496079");
+        } else {
+            store.setMeta(write, uuid, "max_gen", "null");
+            store.setMeta(write, uuid, "elapsed_time_s", "null");
+        }
+        write.commit();
+    };
+    auto check = [&](const char* name, const Json& expected, std::optional<ObjectVersion> pin = {}) {
+        const auto output = root / name;
+        const auto selected = exportGeometry(store, uuid, output, pin);
+        const auto decoded = prepareGeometrySource("surface", output);
+        const auto& meta = decoded.at(0).source;
+        require(meta.at("seed_anchor") == anchor, "support edits preserve the seed anchor");
+        require(meta.at("name") == (expected == imported ? "punched" : "fill"), "use the selected record name");
+        if (expected == imported)
+            require(meta.at("max_gen") == 44 && meta.at("elapsed_time_s") == 2.236, "retain imported run metadata");
+        else if (expected == scored)
+            require(meta.at("max_gen") == 0 && meta.at("elapsed_time_s") == 69.666496079,
+                    "selected run metadata overrides the import, including generation zero");
+        else
+            require(!meta.contains("max_gen") && !meta.contains("elapsed_time_s"), "explicit clears suppress imported values");
+        const auto& arrays = decoded.at(0).geometry.arrays;
+        const auto flags = std::find_if(arrays.begin(), arrays.end(),
+                                        [](const auto& a) { return a.name == "inpaint_support"; });
+        const uint8_t expectedFlag = expected == scored ? 3 : 0;
+        require(flags != arrays.end() && flags->bytes == std::vector<uint8_t>{0, 0, 0, expectedFlag},
+                "reimported support flags belong to the same selection as the summary");
+        if (expected.is_null())
+            require(!meta.contains("inpaint_support"), "explicit clear suppresses the imported summary");
+        else
+            require(meta.at("inpaint_support") == expected, "export uses the selected surface's Inpaint summary");
+        return selected;
+    };
+    const auto initial = check("imported", imported);
+    save(scored, 3);
+    const auto edited = check("scored", scored);
+    save(skipped, 0);
+    const auto withheld = check("skipped", skipped);
+    save(nullptr, 0);
+    check("cleared", nullptr);
+    check("historical-skipped", skipped, withheld);
+    check("historical-scored", scored, edited);
+    check("historical-import", imported, initial);
+}
+#endif
+
 void packedDirectoryBoundary(const std::filesystem::path& root)
 {
     const auto path=root/"packed.vcobj";
@@ -199,6 +323,10 @@ int main() try
     TemporaryDirectory dir;
     persistedAndTopologyBoundaries(dir.path);
     packedDirectoryBoundary(dir.path);
+#ifdef VC_TEST_NATIVE_FORMATS
+    nativeSurfaceExport(dir.path);
+    inpaintSupportExport(dir.path);
+#endif
     for (auto history : {HistoryMode::Off, HistoryMode::On}) {
         OpenOptions options; options.author = "test"; options.history = history;
         auto store = ObjectStore::create(dir.path / (history == HistoryMode::On ? "on.vcobj" : "off.vcobj"), options);

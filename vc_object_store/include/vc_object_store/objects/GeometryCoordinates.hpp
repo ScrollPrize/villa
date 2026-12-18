@@ -103,6 +103,8 @@ inline void eraseSourceGeometryCoordinates(CoordinateJson& source)
 inline CoordinateJson geometryTransferMetadata(const CoordinateJson& metadata)
 {
     auto source = metadata.value("source", CoordinateJson::object());
+    // Native producers may store a tool label where importers store source metadata.
+    if (source.is_string()) source = CoordinateJson{{"source", source}};
     eraseSourceGeometryCoordinates(source);
     source.erase("coordinate_binding");
     source["coordinates"] = geometryCoordinates(metadata.value("coordinates", CoordinateJson::object()));
