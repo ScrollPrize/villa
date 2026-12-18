@@ -658,11 +658,7 @@ std::vector<std::optional<ViewerManager::SurfaceLocation>> ViewerManager::locate
                                                                                  float tolerance) const
 {
     // Query the displayed geometry, including historical surfaces and drafts.
-    std::vector<std::optional<SurfaceLocation>> result(points.size());
-    const auto hits = _surfaceLocators.locate(surface, points, tolerance);
-    for (size_t i = 0; i < points.size(); ++i)
-        if (hits[i]) result[i] = SurfaceLocation{hits[i]->ptr, hits[i]->distance};
-    return result;
+    return _surfaceLocators.locate(surface, points, tolerance);
 }
 
 VolumeViewerBase* ViewerManager::segmentationViewer() const

@@ -208,10 +208,7 @@ public:
 
     // Where `point` (in the frame of the surface's points) lies on `surface`
     // within `tolerance`: its pointer and distance. Nothing for bad input or no hit.
-    struct SurfaceLocation {
-        cv::Vec3f ptr;
-        float distance = 0;
-    };
+    using SurfaceLocation = SurfaceLocator::Hit;
     std::optional<SurfaceLocation> locate(const QuadSurface& surface, const cv::Vec3f& point, float tolerance) const;
     // The same for each of `points`, in one read.
     std::vector<std::optional<SurfaceLocation>> locate(const QuadSurface& surface, const std::vector<cv::Vec3f>& points,
