@@ -7,6 +7,7 @@ import torch
 from tqdm import tqdm
 
 from devices import float_hi, scatter_reduce_
+from fiber_trace_geometry import classify_fiber_hv, nearest_fiber_line_indices
 from fit_session import fit_level_scale
 from sample_spiral import get_spiral_yxs, get_theta_and_radii
 from surface_orientation import GridLayout, export_metadata
@@ -155,51 +156,12 @@ def fiber_control_span(control_xyz, line_xyz):
     if not num_control_points:
         return line_xyz, 0, np.empty(0, dtype=np.int64)
     if len(line_xyz) >= num_control_points and num_control_points >= 1:
-        squared_distances = (
-            (line_xyz[None, :, :] - control_xyz[:, None, :]) ** 2).sum(axis=-1)
-        control_line_indices = squared_distances.argmin(axis=1)
+        control_line_indices = nearest_fiber_line_indices(line_xyz, control_xyz)
         span_begin = int(control_line_indices.min())
         span_end = int(control_line_indices.max())
         return (line_xyz[span_begin:span_end + 1], span_begin,
                 control_line_indices)
     return control_xyz, 0, np.arange(num_control_points)
-
-
-def classify_fiber_hv(hv_classification, zyxs, *, min_z_fraction,
-                      min_auto_certainty):
-    """Return 'V', 'H', or None for one fiber polyline.
-
-    Precedence: VC3D's manual H/V tag, then its automatic tag when the
-    recorded certainty (0..1) reaches ``min_auto_certainty``, then a geometric
-    fallback on the polyline itself: the strip is vertical when its z extent
-    covers at least ``min_z_fraction`` of its path length, horizontal when the
-    z extent covers at most ``1 - min_z_fraction`` of it, and untagged
-    otherwise. These tags drive radial offsets.
-    """
-    hv = hv_classification if isinstance(hv_classification, dict) else {}
-    manual = str(hv.get('manual_tag') or '').strip().upper()
-    if manual in ('H', 'V'):
-        return manual
-    automatic = str(hv.get('automatic_tag') or '').strip().upper()
-    if automatic in ('H', 'V'):
-        try:
-            certainty = float(hv.get('automatic_certainty', 0.0))
-        except (TypeError, ValueError):
-            certainty = 0.0
-        if certainty >= min_auto_certainty:
-            return automatic
-    zyxs = np.asarray(zyxs, dtype=np.float64)
-    if zyxs.ndim != 2 or len(zyxs) < 2:
-        return None
-    path_length = float(np.linalg.norm(np.diff(zyxs, axis=0), axis=-1).sum())
-    if path_length <= 0.0:
-        return None
-    z_fraction = float(zyxs[:, 0].max() - zyxs[:, 0].min()) / path_length
-    if z_fraction >= min_z_fraction:
-        return 'V'
-    if z_fraction <= 1.0 - min_z_fraction:
-        return 'H'
-    return None
 
 
 def point_attachments(point):
