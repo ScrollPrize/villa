@@ -11,6 +11,7 @@
 #include "../element_type.hpp"
 #include "../rounding.hpp"
 #include "../platform_io.hpp"
+#include "../thread_pool.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -19,6 +20,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -209,11 +212,15 @@ Coordinates Reader::window(const std::array<std::int64_t, 4>& box)
     out.cols = box[3];
     const auto cells = std::size_t(box[2]) * std::size_t(box[3]);
     out.xyz.resize(cells * 3);
-    for (std::size_t a = 0; a < 3; ++a) {
+    // The three coordinate images decode side by side, each into its own interleaved component.
+    std::array<std::size_t, 3> stored{};
+    ThreadPool pool(2);
+    pool.parallel_for(3, [&](std::size_t a) {
         const auto block = s.xyz[a]->read({box[0], box[1]}, {box[2], box[3]});
-        out.storedBytes += block.nbytes;
+        stored[a] = block.nbytes;
         toFloats(block, out.xyz.data() + a, 3);
-    }
+    });
+    for (const auto bytes : stored) out.storedBytes += bytes;
     out.valid.resize(cells);
     for (std::size_t i = 0; i < cells; ++i) out.valid[i] = vertexValid(out.xyz.data() + i * 3);
     if (s.mask) applyMask(*s.mask, s.maskGrid, box[0], box[1], box[2], box[3], out.valid.data());
@@ -537,33 +544,41 @@ void write(const std::filesystem::path& path, Surface& surface, const WriteOptio
         if (options.tile) tiff.tile = std::array<int, 2>{*options.tile, *options.tile};
         const auto rows = surface.rows(), cols = surface.cols();
         const auto cells = std::size_t(rows) * std::size_t(cols);
-        std::vector<float> component(cells);
+        for (const auto& channel : options.channels)
+            if (channel.name.empty() || channel.name == "." || channel.name == ".." ||
+                channel.name.find_first_of("/\\") != std::string::npos ||
+                channel.name == "x" || channel.name == "y" || channel.name == "z" || !channel.data)
+                throw std::invalid_argument("invalid tifxyz channel name or buffer");
+        // Every image is its own file: x, y, z, the mask and the channels are encoded side by side.
+        std::vector<std::function<void()>> images;
         const char* names[3]{"x.tif", "y.tif", "z.tif"};
-        for (std::size_t a = 0; a < 3; ++a) {
-            for (std::size_t i = 0; i < cells; ++i) component[i] = surface.xyz()[i * 3 + a];
-            sources::writeTiff(temporary / names[a], component.data(), "<f4", rows, cols, 1, tiff);
-        }
+        for (std::size_t a = 0; a < 3; ++a)
+            images.push_back([&, a] {
+                std::vector<float> component(cells);
+                for (std::size_t i = 0; i < cells; ++i) component[i] = surface.xyz()[i * 3 + a];
+                sources::writeTiff(temporary / names[a], component.data(), "<f4", rows, cols, 1, tiff);
+            });
         const auto box = surface.bounds().value_or(Bounds{0, 0, 0, 0, 0, 0});
         json document = metadata.document();
         document["bbox"] = {{box[0], box[1], box[2]}, {box[3], box[4], box[5]}};
         if (!document.contains("type")) document["type"] = "seg";
         if (!document.contains("format")) document["format"] = "tifxyz";
         zarr::atomicWrite(temporary / "meta.json", document.dump(2) + "\n");
-        if (options.mask) {
-            std::vector<std::uint8_t> mask(cells);
-            for (std::size_t i = 0; i < cells; ++i) mask[i] = surface.valid()[i] ? 255 : 0;
-            sources::writeTiff(temporary / "mask.tif", mask.data(), "|u1", rows, cols, 1, tiff);
-        }
-        for (const auto& channel : options.channels) {
-            if (channel.name.empty() || channel.name == "." || channel.name == ".." ||
-                channel.name.find_first_of("/\\") != std::string::npos ||
-                channel.name == "x" || channel.name == "y" || channel.name == "z" || !channel.data)
-                throw std::invalid_argument("invalid tifxyz channel name or buffer");
-            auto settings = tiff;
-            if (channel.components == 2 || channel.components > 4) settings.compression = "lzw";
-            sources::writeTiff(temporary / utf8Path(channel.name + ".tif"), channel.data, channel.dtype,
-                channel.rows, channel.cols, channel.components, settings);
-        }
+        if (options.mask)
+            images.push_back([&] {
+                std::vector<std::uint8_t> mask(cells);
+                for (std::size_t i = 0; i < cells; ++i) mask[i] = surface.valid()[i] ? 255 : 0;
+                sources::writeTiff(temporary / "mask.tif", mask.data(), "|u1", rows, cols, 1, tiff);
+            });
+        for (const auto& channel : options.channels)
+            images.push_back([&] {
+                auto settings = tiff;
+                if (channel.components == 2 || channel.components > 4) settings.compression = "lzw";
+                sources::writeTiff(temporary / utf8Path(channel.name + ".tif"), channel.data, channel.dtype,
+                    channel.rows, channel.cols, channel.components, settings);
+            });
+        ThreadPool pool(images.size() - 1);
+        pool.parallel_for(images.size(), [&](std::size_t k) { images[k](); });
         files::publishDirectory(temporary,path,options.overwrite);
     } catch (...) {
         std::error_code ignored;

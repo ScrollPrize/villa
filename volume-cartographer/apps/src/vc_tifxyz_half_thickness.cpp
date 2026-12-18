@@ -17,7 +17,7 @@
 //   band_share     a tile counts when its median column offset has its side's overall sign and lies within this share
 //                  of the side's overall median (0.25); the pairs of other bands are not kept
 //   device         CUDA device of the pairing solve (required)
-//   pairing        SheetPairingOptions: levels, steps, rate, side, normal, smooth, fold, fold_floor, inverse, report_every
+//   pairing        SheetPairingOptions: stride, levels, steps, tolerance, check_every, rate, side, normal, smooth, fold, fold_floor, inverse
 //   min_gap        full gaps below this many voxels are unreliable (touching / crossing sheets) (4)
 //   inverse_tol    pairs whose inverse misses by more than this many cells are unreliable (8)
 //   unreliable_dilate  unreliable areas grow by this many cells (4)
@@ -30,6 +30,7 @@
 // NaN at invalid vertices), seeds_<n>.f32 and report.json.
 #include <vc_object_store/ParallelFor.hpp>
 #include <vc_object_store/geometry/SheetPairing.hpp>
+#include <vc_reader/distance_transform.hpp>
 #include <vc_reader/grid.hpp>
 #include <vc_reader/tifxyz.hpp>
 
@@ -62,7 +63,8 @@ float dot(const V3& a, const V3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * 
 V3 cross(const V3& a, const V3& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
 bool finite(const V3& a) { return std::isfinite(a[0]) && std::isfinite(a[1]) && std::isfinite(a[2]); }
 
-// The grid's quads, each two triangles, in a uniform hash of cells; rays walk the cells (Amanatides-Woo).
+// The grid's quads, each two triangles, in a uniform hash of cells (built with vc_object_store's parallel sort);
+// rays walk the cells (Amanatides-Woo).
 struct TriangleHash {
     int64_t rows = 0, cols = 0;
     const std::vector<float>* xyz = nullptr;
@@ -93,14 +95,13 @@ struct TriangleHash {
                         for (int64_t k = int64_t(std::floor(lo[2] / cell)); k <= int64_t(std::floor(hi[2] / cell)); ++k) mine.emplace_back(key(i, j, k), uint32_t(q));
             }
         });
-        std::vector<std::pair<uint64_t, uint32_t>> all;
-        std::size_t total = 0;
-        for (const auto& p : parts) total += p.size();
-        all.reserve(total);
-        for (auto& p : parts) { all.insert(all.end(), p.begin(), p.end()); p = {}; }
-        std::sort(all.begin(), all.end());
+        std::vector<std::vector<std::pair<uint64_t, uint32_t>>*> pointers;
+        for (auto& p : parts) pointers.push_back(&p);
+        const auto all = vc::objects::parallelSortedConcat(pointers, std::less<std::pair<uint64_t, uint32_t>>{}, workers);
         keys.resize(all.size()); quads.resize(all.size());
-        for (std::size_t n = 0; n < all.size(); ++n) { keys[n] = all[n].first; quads[n] = all[n].second; }
+        vc::objects::parallelFor(workers, workers, [&](std::size_t w) {
+            for (std::size_t n = w; n < all.size(); n += workers) { keys[n] = all[n].first; quads[n] = all[n].second; }
+        });
     }
 
     // Möller-Trumbore; t along the unit direction, (u, v) barycentric of b and c.
@@ -158,34 +159,41 @@ struct TriangleHash {
 
 // Push-pull fill of a field of `k` channels: values with weight > 0 kept, the others from the weighted pyramid
 // (2 x 2 pulls, bilinear pushes), so every entry gets a value as long as one has a weight.
-void pushPull(std::vector<float>& values, std::vector<float> weights, int64_t rows, int64_t cols, int k)
+void pushPull(std::vector<float>& values, std::vector<float> weights, int64_t rows, int64_t cols, int k, std::size_t workers)
 {
     if (rows <= 1 && cols <= 1) return;
     const int64_t hr = (rows + 1) / 2, hc = (cols + 1) / 2;
     std::vector<float> cv(std::size_t(hr * hc * k), 0.f), cw(std::size_t(hr * hc), 0.f);
-    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < cols; ++c) {
-        const float wt = weights[std::size_t(r * cols + c)];
-        if (!(wt > 0)) continue;
-        const auto o = std::size_t((r / 2) * hc + c / 2);
-        cw[o] += wt;
-        for (int q = 0; q < k; ++q) cv[o * std::size_t(k) + std::size_t(q)] += wt * values[std::size_t((r * cols + c) * k + q)];
-    }
-    for (std::size_t o = 0; o < cw.size(); ++o) if (cw[o] > 0) for (int q = 0; q < k; ++q) cv[o * std::size_t(k) + std::size_t(q)] /= cw[o];
-    pushPull(cv, cw, hr, hc, k);
-    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < cols; ++c) {
-        const float wt = std::min(1.f, weights[std::size_t(r * cols + c)] > 0 ? weights[std::size_t(r * cols + c)] : 0.f);
-        if (wt >= 1) continue;
-        const float y = std::clamp((float(r) - .5f) / 2, 0.f, float(hr - 1)), x = std::clamp((float(c) - .5f) / 2, 0.f, float(hc - 1));
-        const int64_t y0 = std::min<int64_t>(int64_t(y), std::max<int64_t>(hr - 2, 0)), x0 = std::min<int64_t>(int64_t(x), std::max<int64_t>(hc - 2, 0));
-        const int64_t y1 = std::min(y0 + 1, hr - 1), x1 = std::min(x0 + 1, hc - 1);
-        const float fy = y - float(y0), fx = x - float(x0);
-        for (int q = 0; q < k; ++q) {
-            const auto at = [&](int64_t yy, int64_t xx) { return cv[std::size_t((yy * hc + xx) * k + q)]; };
-            const float up = (1 - fy) * ((1 - fx) * at(y0, x0) + fx * at(y0, x1)) + fy * ((1 - fx) * at(y1, x0) + fx * at(y1, x1));
-            float& v = values[std::size_t((r * cols + c) * k + q)];
-            v = wt > 0 ? wt * v + (1 - wt) * up : up;
+    vc::objects::parallelFor(std::size_t(hr), workers, [&](std::size_t y) {
+        for (int64_t r = 2 * int64_t(y); r < std::min(rows, 2 * int64_t(y) + 2); ++r)
+            for (int64_t c = 0; c < cols; ++c) {
+                const float wt = weights[std::size_t(r * cols + c)];
+                if (!(wt > 0)) continue;
+                const auto o = y * std::size_t(hc) + std::size_t(c / 2);
+                cw[o] += wt;
+                for (int q = 0; q < k; ++q) cv[o * std::size_t(k) + std::size_t(q)] += wt * values[std::size_t((r * cols + c) * k + q)];
+            }
+        for (std::size_t o = y * std::size_t(hc); o < (y + 1) * std::size_t(hc); ++o)
+            if (cw[o] > 0) for (int q = 0; q < k; ++q) cv[o * std::size_t(k) + std::size_t(q)] /= cw[o];
+    });
+    pushPull(cv, cw, hr, hc, k, workers);
+    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t rr) {
+        const auto r = int64_t(rr);
+        for (int64_t c = 0; c < cols; ++c) {
+            const float wt = std::min(1.f, weights[std::size_t(r * cols + c)] > 0 ? weights[std::size_t(r * cols + c)] : 0.f);
+            if (wt >= 1) continue;
+            const float y = std::clamp((float(r) - .5f) / 2, 0.f, float(hr - 1)), x = std::clamp((float(c) - .5f) / 2, 0.f, float(hc - 1));
+            const int64_t y0 = std::min<int64_t>(int64_t(y), std::max<int64_t>(hr - 2, 0)), x0 = std::min<int64_t>(int64_t(x), std::max<int64_t>(hc - 2, 0));
+            const int64_t y1 = std::min(y0 + 1, hr - 1), x1 = std::min(x0 + 1, hc - 1);
+            const float fy = y - float(y0), fx = x - float(x0);
+            for (int q = 0; q < k; ++q) {
+                const auto at = [&](int64_t yy, int64_t xx) { return cv[std::size_t((yy * hc + xx) * k + q)]; };
+                const float up = (1 - fy) * ((1 - fx) * at(y0, x0) + fx * at(y0, x1)) + fy * ((1 - fx) * at(y1, x0) + fx * at(y1, x1));
+                float& v = values[std::size_t((r * cols + c) * k + q)];
+                v = wt > 0 ? wt * v + (1 - wt) * up : up;
+            }
         }
-    }
+    });
 }
 
 double quantile(std::vector<double> v, double q)
@@ -395,7 +403,7 @@ int run(const Json& cfg)
             lv[2 * o] = sd.qc - sd.c; lv[2 * o + 1] = sd.qr - sd.r; lw[o] = 1;
         }
         if (std::count(lw.begin(), lw.end(), 1.f) == 0) throw std::runtime_error(std::string("no kept seeds on the ") + (side ? "-" : "+") + "normal side");
-        pushPull(lv, lw, sr, sc, 2);
+        pushPull(lv, lw, sr, sc, 2, workers);
         auto& full = offsets[std::size_t(side)];
         full.assign(std::size_t(2 * rows * cols), 0.f);
         vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
@@ -420,7 +428,7 @@ int run(const Json& cfg)
     po.levels = pc.value("levels", po.levels); po.steps = pc.value("steps", po.steps); po.rate = pc.value("rate", po.rate);
     po.side = pc.value("side", po.side); po.normal = pc.value("normal", po.normal); po.smooth = pc.value("smooth", po.smooth);
     po.fold = pc.value("fold", po.fold); po.foldFloor = pc.value("fold_floor", po.foldFloor); po.inverse = pc.value("inverse", po.inverse);
-    po.reportEvery = pc.value("report_every", po.reportEvery);
+    po.stride = pc.value("stride", po.stride); po.tolerance = pc.value("tolerance", po.tolerance); po.checkEvery = pc.value("check_every", po.checkEvery);
     po.tell = tell;
     std::vector<float> unitNormals(nrm.size());
     for (std::size_t i = 0; i < valid.size(); ++i)
@@ -432,7 +440,7 @@ int run(const Json& cfg)
         for (const auto& st : solved.steps)
             steps.push_back({{"step", st.step}, {"side", st.side}, {"normal", st.normal}, {"smooth", st.smooth}, {"fold", st.fold}, {"inverse", st.inverse},
                              {"paired_plus_minus_percent", {100 * st.paired[0], 100 * st.paired[1]}}});
-        return Json{{"steps", steps}, {"seconds", solved.seconds}};
+        return Json{{"steps", steps}, {"seconds", solved.seconds}, {"stopped_at_step", solved.stoppedAt}};
     };
     const std::size_t nv = valid.size();
     double validCount = 0;
@@ -613,22 +621,17 @@ int run(const Json& cfg)
         const float full = [&] { float t = 0; for (const float k : kern) t += k; return t * t; }();
         std::vector<float> fw(nv, 0.f);
         for (std::size_t i = 0; i < nv; ++i) if (den[i] > .01f * full) { v[i] = num[i] / den[i]; fw[i] = 1; }
-        pushPull(v, fw, rows, cols, 1);
+        pushPull(v, fw, rows, cols, 1, workers);
     };
     blurFill(T, Tw);
     blurFill(rho, rw);
     {
-        // Chamfer distance (cells, 3-4 weights / 3) to the nearest rho datum.
+        // Manhattan distance (cells, vc_reader; saturates at 255) to the nearest rho datum.
+        std::vector<uint8_t> foreground(nv), manhattan(nv);
+        for (std::size_t i = 0; i < nv; ++i) foreground[i] = rw[i] > 0 ? 0 : 1;
+        vcr::distance::manhattan(foreground.data(), manhattan.data(), {std::size_t(rows), std::size_t(cols)});
         std::vector<float> dist(nv);
-        for (std::size_t i = 0; i < nv; ++i) dist[i] = rw[i] > 0 ? 0.f : 1e30f;
-        const auto relax = [&](int64_t r, int64_t c, int64_t dr, int64_t dc, float cost) {
-            const int64_t rr = r + dr, cc = c + dc;
-            if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) return;
-            float& here = dist[std::size_t(r * cols + c)];
-            here = std::min(here, dist[std::size_t(rr * cols + cc)] + cost);
-        };
-        for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < cols; ++c) { relax(r, c, 0, -1, 1); relax(r, c, -1, 0, 1); relax(r, c, -1, -1, 4.f / 3); relax(r, c, -1, 1, 4.f / 3); }
-        for (int64_t r = rows - 1; r >= 0; --r) for (int64_t c = cols - 1; c >= 0; --c) { relax(r, c, 0, 1, 1); relax(r, c, 1, 0, 1); relax(r, c, 1, 1, 4.f / 3); relax(r, c, 1, -1, 4.f / 3); }
+        for (std::size_t i = 0; i < nv; ++i) dist[i] = float(manhattan[i]);
         for (std::size_t i = 0; i < nv; ++i) rho[i] = 0.5f + (rho[i] - 0.5f) * float(std::exp(-double(dist[i]) / decay));
     }
     std::vector<float> halfIn(nv), halfOut(nv);

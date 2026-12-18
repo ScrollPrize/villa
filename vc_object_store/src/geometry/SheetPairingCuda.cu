@@ -19,12 +19,16 @@ unsigned blocksFor(int64_t n) { return unsigned((n + threads - 1) / threads); }
 struct Level { float* u; float* m; float* v; float* g; int64_t rows, cols; int f; };
 struct Levels { Level at[maxLevels]; int count; };
 
+// The surface (full grid) and the unknowns (every s-th vertex of it in rows and columns).
 struct Grid {
-    int64_t rows, cols;
+    int64_t rows, cols;  // surface grid
     const float* xyz;
     const float* nrm;
     const uint8_t* valid;
-    const uint8_t* noData;  // bit s: no data terms on side s; null: none
+    int64_t urows, ucols;  // unknown grid
+    int s;
+    const uint8_t* uvalid;
+    const uint8_t* noData;  // per unknown, bit k: no data terms on side k; null: none
 };
 
 struct Weights { float side, normal, smooth, fold, floor, inverse; };
@@ -35,7 +39,7 @@ __device__ inline float3 operator-(float3 a, float3 b) { return make_float3(a.x 
 __device__ inline float3 operator*(float3 a, float s) { return make_float3(a.x * s, a.y * s, a.z * s); }
 __device__ inline float dot3(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
-// Position and unit normal at a real grid position (bilinear), false unless its cell's four vertices are valid.
+// Position and unit normal at a real surface-grid position (bilinear), false unless its cell's four vertices are valid.
 __device__ bool sample(const Grid& g, float c, float r, float3& q, float3& nq)
 {
     if (!(c >= 0 && r >= 0 && c <= float(g.cols - 1) && r <= float(g.rows - 1))) return false;
@@ -52,7 +56,7 @@ __device__ bool sample(const Grid& g, float c, float r, float3& q, float3& nq)
     return true;
 }
 
-// The pair's data energy for vertex (c, r) at P, n_P on side `sign` with offset (dc, dr); false without a partner.
+// The pair's data energy for surface vertex (c, r) at P, n_P on side `sign` with offset (dc, dr); false without a partner.
 __device__ bool dataEnergy(const Grid& g, const Weights& w, float3 p, float3 np, float sign, float c, float r, float dc, float dr, float& sideE, float& normalE)
 {
     float3 q, nq;
@@ -70,7 +74,7 @@ __device__ bool dataEnergy(const Grid& g, const Weights& w, float3 p, float3 np,
     return true;
 }
 
-// d (4 floats per vertex: +n column, row, -n column, row) = sum over the levels of their bilinear fields.
+// d (4 floats per unknown: +n column, row, -n column, row; surface-grid cells) = sum over the levels of their bilinear fields.
 __global__ void compose(Levels L, int64_t rows, int64_t cols, float* d)
 {
     const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -90,88 +94,88 @@ __global__ void compose(Levels L, int64_t rows, int64_t cols, float* d)
     for (int k = 0; k < 4; ++k) d[4 * n + k] = out[k];
 }
 
-__device__ inline bool ok(const Grid& g, int64_t r, int64_t c) { return r >= 0 && c >= 0 && r < g.rows && c < g.cols && g.valid[r * g.cols + c]; }
+__device__ inline bool uok(const Grid& g, int64_t r, int64_t c) { return r >= 0 && c >= 0 && r < g.urows && c < g.ucols && g.uvalid[r * g.ucols + c]; }
 
-// Fold barrier of the cell at (r, c) of side s: its determinant and the barrier's derivative by it (0 when unbroken).
-__device__ bool cellDet(const Grid& g, const float* d, int s, int64_t r, int64_t c, float floor_, float& det, float& a, float& b, float& cc, float& e)
+// Determinant of I + grad d over the unknown cell at (r, c) of side k (forward differences, per surface cell).
+__device__ bool cellDet(const Grid& g, const float* d, int k, int64_t r, int64_t c, float& det, float& a, float& b, float& cc, float& e)
 {
-    if (!ok(g, r, c) || !ok(g, r, c + 1) || !ok(g, r + 1, c)) return false;
-    const float* d0 = d + 4 * (r * g.cols + c) + 2 * s;
-    const float* dx = d + 4 * (r * g.cols + c + 1) + 2 * s;
-    const float* dy = d + 4 * ((r + 1) * g.cols + c) + 2 * s;
-    a = 1 + dx[0] - d0[0]; b = dy[0] - d0[0]; cc = dx[1] - d0[1]; e = 1 + dy[1] - d0[1];
+    if (!uok(g, r, c) || !uok(g, r, c + 1) || !uok(g, r + 1, c)) return false;
+    const float inv = 1.f / float(g.s);
+    const float* d0 = d + 4 * (r * g.ucols + c) + 2 * k;
+    const float* dx = d + 4 * (r * g.ucols + c + 1) + 2 * k;
+    const float* dy = d + 4 * ((r + 1) * g.ucols + c) + 2 * k;
+    a = 1 + (dx[0] - d0[0]) * inv; b = (dy[0] - d0[0]) * inv; cc = (dx[1] - d0[1]) * inv; e = 1 + (dy[1] - d0[1]) * inv;
     det = a * e - b * cc;
-    (void)floor_;
     return true;
 }
 
-// Per vertex: the gradient of every term by d (4 floats), its energies (side, normal, smooth, fold, inverse) and
+// Per unknown: the gradient of every term by d (4 floats), its energies (side, normal, smooth, fold, inverse) and
 // whether it has a partner on either side.
 __global__ void gradient(Grid g, Weights w, const float* d, float* grad, float* energy, uint8_t* paired)
 {
     const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n >= g.rows * g.cols) return;
-    const int64_t r = n / g.cols, c = n % g.cols;
+    if (n >= g.urows * g.ucols) return;
+    const int64_t r = n / g.ucols, c = n % g.ucols;
+    const int64_t fr = r * g.s, fc = c * g.s, fi = fr * g.cols + fc;
     float gr[4] = {0, 0, 0, 0}, en[5] = {0, 0, 0, 0, 0};
     uint8_t pairedHere = 0;
-    if (g.valid[n]) {
-        const float3 p = f3(g.xyz + 3 * n), np = f3(g.nrm + 3 * n);
-        for (int s = 0; s < 2; ++s) {
-            const float sign = s ? -1.f : 1.f;
-            const float dc = d[4 * n + 2 * s], dr = d[4 * n + 2 * s + 1];
+    if (g.uvalid[n]) {
+        const float3 p = f3(g.xyz + 3 * fi), np = f3(g.nrm + 3 * fi);
+        const float inv = 1.f / float(g.s);
+        for (int k = 0; k < 2; ++k) {
+            const float sign = k ? -1.f : 1.f;
+            const float dc = d[4 * n + 2 * k], dr = d[4 * n + 2 * k + 1];
             float se, ne;
-            const bool partner = !(g.noData && (g.noData[n] >> s) & 1) && dataEnergy(g, w, p, np, sign, float(c), float(r), dc, dr, se, ne);
+            const bool partner = !(g.noData && (g.noData[n] >> k) & 1) && dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc, dr, se, ne);
             if (partner) {
-                pairedHere |= uint8_t(1 << s);
+                pairedHere |= uint8_t(1 << k);
                 en[0] += se; en[1] += ne;
                 const float h = 0.25f;
                 float s1, n1, s2, n2;
-                if (dataEnergy(g, w, p, np, sign, float(c), float(r), dc + h, dr, s1, n1) && dataEnergy(g, w, p, np, sign, float(c), float(r), dc - h, dr, s2, n2))
-                    gr[2 * s] += (s1 + n1 - s2 - n2) / (2 * h);
-                if (dataEnergy(g, w, p, np, sign, float(c), float(r), dc, dr + h, s1, n1) && dataEnergy(g, w, p, np, sign, float(c), float(r), dc, dr - h, s2, n2))
-                    gr[2 * s + 1] += (s1 + n1 - s2 - n2) / (2 * h);
-            }
-            // Inverse consistency against the other side's map, held fixed; only with a partner.
-            if (partner) {
-                const float x = float(c) + dc, y = float(r) + dr;
-                if (x >= 0 && y >= 0 && x <= float(g.cols - 1) && y <= float(g.rows - 1)) {
-                    const int64_t x0 = min(int64_t(x), g.cols - 2), y0 = min(int64_t(y), g.rows - 2);
-                    if (ok(g, y0, x0) && ok(g, y0, x0 + 1) && ok(g, y0 + 1, x0) && ok(g, y0 + 1, x0 + 1)) {
+                if (dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc + h, dr, s1, n1) && dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc - h, dr, s2, n2))
+                    gr[2 * k] += (s1 + n1 - s2 - n2) / (2 * h);
+                if (dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc, dr + h, s1, n1) && dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc, dr - h, s2, n2))
+                    gr[2 * k + 1] += (s1 + n1 - s2 - n2) / (2 * h);
+                // Inverse consistency against the other side's map (on the unknown grid), held fixed.
+                const float x = (float(fc) + dc) * inv, y = (float(fr) + dr) * inv;
+                if (x >= 0 && y >= 0 && x <= float(g.ucols - 1) && y <= float(g.urows - 1)) {
+                    const int64_t x0 = min(int64_t(x), g.ucols - 2), y0 = min(int64_t(y), g.urows - 2);
+                    if (uok(g, y0, x0) && uok(g, y0, x0 + 1) && uok(g, y0 + 1, x0) && uok(g, y0 + 1, x0 + 1)) {
                         const float fx = x - float(x0), fy = y - float(y0);
-                        const int o = 2 * (1 - s);
+                        const int o = 2 * (1 - k);
                         float back[2];
-                        for (int k = 0; k < 2; ++k)
-                            back[k] = (1 - fx) * (1 - fy) * d[4 * (y0 * g.cols + x0) + o + k] + fx * (1 - fy) * d[4 * (y0 * g.cols + x0 + 1) + o + k] +
-                                      (1 - fx) * fy * d[4 * ((y0 + 1) * g.cols + x0) + o + k] + fx * fy * d[4 * ((y0 + 1) * g.cols + x0 + 1) + o + k];
+                        for (int q = 0; q < 2; ++q)
+                            back[q] = (1 - fx) * (1 - fy) * d[4 * (y0 * g.ucols + x0) + o + q] + fx * (1 - fy) * d[4 * (y0 * g.ucols + x0 + 1) + o + q] +
+                                      (1 - fx) * fy * d[4 * ((y0 + 1) * g.ucols + x0) + o + q] + fx * fy * d[4 * ((y0 + 1) * g.ucols + x0 + 1) + o + q];
                         const float rc = dc + back[0], rr = dr + back[1];
                         en[4] += w.inverse * (rc * rc + rr * rr);
-                        gr[2 * s] += 2 * w.inverse * rc; gr[2 * s + 1] += 2 * w.inverse * rr;
+                        gr[2 * k] += 2 * w.inverse * rc; gr[2 * k + 1] += 2 * w.inverse * rr;
                     }
                 }
             }
-            // Membrane smoothness over the edges to the valid neighbours (each edge's energy counted at its lower vertex).
+            // Membrane smoothness over the edges to the valid neighbouring unknowns (each edge's energy counted once).
             const int64_t nb[4][2] = {{r, c + 1}, {r + 1, c}, {r, c - 1}, {r - 1, c}};
-            for (int k = 0; k < 4; ++k) {
-                if (!ok(g, nb[k][0], nb[k][1])) continue;
-                const int64_t m = nb[k][0] * g.cols + nb[k][1];
-                const float ec = dc - d[4 * m + 2 * s], er = dr - d[4 * m + 2 * s + 1];
-                gr[2 * s] += 2 * w.smooth * ec; gr[2 * s + 1] += 2 * w.smooth * er;
-                if (k < 2) en[2] += w.smooth * (ec * ec + er * er);
+            for (int q = 0; q < 4; ++q) {
+                if (!uok(g, nb[q][0], nb[q][1])) continue;
+                const int64_t m = nb[q][0] * g.ucols + nb[q][1];
+                const float ec = dc - d[4 * m + 2 * k], er = dr - d[4 * m + 2 * k + 1];
+                gr[2 * k] += 2 * w.smooth * ec; gr[2 * k + 1] += 2 * w.smooth * er;
+                if (q < 2) en[2] += w.smooth * (ec * ec + er * er);
             }
-            // Fold barrier: the cells at (r, c), (r, c - 1), (r - 1, c) use this vertex.
+            // Fold barrier: the cells at (r, c), (r, c - 1), (r - 1, c) use this unknown.
             float det, a, b, cc, e;
-            if (cellDet(g, d, s, r, c, w.floor, det, a, b, cc, e) && det < w.floor) {
-                const float k = -2 * w.fold * (w.floor - det);
+            if (cellDet(g, d, k, r, c, det, a, b, cc, e) && det < w.floor) {
+                const float q = -2 * w.fold * (w.floor - det) * inv;
                 en[3] += w.fold * (w.floor - det) * (w.floor - det);
-                gr[2 * s] += k * (-e + cc); gr[2 * s + 1] += k * (-a + b);
+                gr[2 * k] += q * (-e + cc); gr[2 * k + 1] += q * (-a + b);
             }
-            if (cellDet(g, d, s, r, c - 1, w.floor, det, a, b, cc, e) && det < w.floor) {
-                const float k = -2 * w.fold * (w.floor - det);
-                gr[2 * s] += k * e; gr[2 * s + 1] += k * (-b);
+            if (cellDet(g, d, k, r, c - 1, det, a, b, cc, e) && det < w.floor) {
+                const float q = -2 * w.fold * (w.floor - det) * inv;
+                gr[2 * k] += q * e; gr[2 * k + 1] += q * (-b);
             }
-            if (cellDet(g, d, s, r - 1, c, w.floor, det, a, b, cc, e) && det < w.floor) {
-                const float k = -2 * w.fold * (w.floor - det);
-                gr[2 * s] += k * (-cc); gr[2 * s + 1] += k * a;
+            if (cellDet(g, d, k, r - 1, c, det, a, b, cc, e) && det < w.floor) {
+                const float q = -2 * w.fold * (w.floor - det) * inv;
+                gr[2 * k] += q * (-cc); gr[2 * k + 1] += q * a;
             }
         }
     }
@@ -180,7 +184,7 @@ __global__ void gradient(Grid g, Weights w, const float* d, float* grad, float* 
     paired[n] = pairedHere;
 }
 
-// A level's gradient: the fine gradient gathered with the bilinear (tent) weights of its upsampling.
+// A level's gradient: the unknowns' gradient gathered with the bilinear (tent) weights of its upsampling.
 __global__ void gather(Level lv, const float* grad, int64_t rows, int64_t cols)
 {
     const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -235,65 +239,97 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
     const auto started = std::chrono::steady_clock::now();
     check(cudaSetDevice(o.device), "cudaSetDevice");
     if (o.levels > maxLevels) throw std::invalid_argument("sheet pairing: at most 12 levels");
-    const int64_t n = rows * cols;
+    if (o.stride < 1) throw std::invalid_argument("sheet pairing: stride must be at least 1");
+    if (o.checkEvery < 1) throw std::invalid_argument("sheet pairing: check_every must be at least 1");
+    const int s = o.stride;
+    const int64_t urows = (rows - 1) / s + 1, ucols = (cols - 1) / s + 1, un = urows * ucols;
+    // The unknowns: every s-th surface vertex; their validity, no-data bits and start offsets.
+    std::vector<uint8_t> uvalid(static_cast<size_t>(un)), unoData(noData.empty() ? size_t{0} : static_cast<size_t>(un));
+    std::vector<float> start(size_t(4 * un));
+    for (int64_t r = 0; r < urows; ++r)
+        for (int64_t c = 0; c < ucols; ++c) {
+            const auto u = size_t(r * ucols + c), f = size_t(r * s * cols + c * s);
+            uvalid[u] = valid[f];
+            if (!noData.empty()) unoData[u] = noData[f];
+            for (int k = 0; k < 2; ++k) for (int q = 0; q < 2; ++q) start[4 * u + size_t(2 * k + q)] = offsets[size_t(k)][2 * f + size_t(q)];
+        }
     winding_field::CudaBackend backend;
     auto dXyz = backend.upload(xyz);
     auto dNrm = backend.upload(normals);
     auto dValid = backend.upload(valid);
-    auto dNoData = backend.upload(noData);
-    Buffer<float> d(size_t(4 * n)), grad(size_t(4 * n)), energy(size_t(5 * n));
-    Buffer<uint8_t> paired{size_t(n)};
-    // The levels; the finest starts as the start values, the others at 0.
+    auto dUvalid = backend.upload(uvalid);
+    auto dNoData = backend.upload(unoData);
+    Buffer<float> d(size_t(4 * un)), grad(size_t(4 * un)), energy(size_t(5 * un));
+    Buffer<uint8_t> paired{size_t(un)};
+    // The levels over the unknown grid; the finest starts as the start values, the others at 0.
     std::vector<Buffer<float>> store;
     Levels L{};
     L.count = o.levels;
     for (int l = 0; l < o.levels; ++l) {
         const int f = 1 << l;
-        const int64_t lr = (rows - 1 + f - 1) / f + 1, lc = (cols - 1 + f - 1) / f + 1;
+        const int64_t lr = (urows - 1 + f - 1) / f + 1, lc = (ucols - 1 + f - 1) / f + 1;
         for (int k = 0; k < 4; ++k) store.emplace_back(size_t(4 * lr * lc));
         L.at[l] = {store[4 * l].data(), store[4 * l + 1].data(), store[4 * l + 2].data(), store[4 * l + 3].data(), lr, lc, f};
     }
-    {
-        std::vector<float> start(size_t(4 * n));
-        for (int64_t i = 0; i < n; ++i)
-            for (int s = 0; s < 2; ++s) for (int k = 0; k < 2; ++k) start[size_t(4 * i + 2 * s + k)] = offsets[size_t(s)][size_t(2 * i + k)];
-        check(cudaMemcpy(L.at[0].u, start.data(), start.size() * sizeof(float), cudaMemcpyHostToDevice), "upload");
-    }
-    const Grid g{rows, cols, dXyz.data(), dNrm.data(), dValid.data(), noData.empty() ? nullptr : dNoData.data()};
+    check(cudaMemcpy(L.at[0].u, start.data(), start.size() * sizeof(float), cudaMemcpyHostToDevice), "upload");
+    const Grid g{rows, cols, dXyz.data(), dNrm.data(), dValid.data(), urows, ucols, s, dUvalid.data(), unoData.empty() ? nullptr : dNoData.data()};
     const Weights w{float(o.side), float(o.normal), float(o.smooth), float(o.fold), float(o.foldFloor), float(o.inverse)};
     double validCount = 0;
-    for (const auto v : valid) validCount += v ? 1 : 0;
+    for (const auto v : uvalid) validCount += v ? 1 : 0;
     const float b1 = 0.9f, b2 = 0.999f;
-    for (int step = 0; step <= o.steps; ++step) {
-        compose<<<blocksFor(n), threads, 0, winding_field::stream>>>(L, rows, cols, d.data());
-        gradient<<<blocksFor(n), threads, 0, winding_field::stream>>>(g, w, d.data(), grad.data(), energy.data(), paired.data());
-        if (step % std::max(1, o.reportEvery) == 0 || step == o.steps) {
+    double previous = -1;
+    int step = 0;
+    for (;; ++step) {
+        compose<<<blocksFor(un), threads, 0, winding_field::stream>>>(L, urows, ucols, d.data());
+        gradient<<<blocksFor(un), threads, 0, winding_field::stream>>>(g, w, d.data(), grad.data(), energy.data(), paired.data());
+        // Every check_every steps: the means, and a stop once their sum changed by less than `tolerance` of it.
+        if (step % o.checkEvery == 0 || step == o.steps) {
             SheetPairingStep at;
             at.step = step;
             double* terms[5] = {&at.side, &at.normal, &at.smooth, &at.fold, &at.inverse};
-            for (int k = 0; k < 5; ++k) *terms[k] = backend.sum(n, EnergyAt{energy.data(), k});
-            for (int s = 0; s < 2; ++s) at.paired[size_t(s)] = backend.sum(n, PairedAt{paired.data(), s}) / std::max(1., validCount);
-            // Means: side, normal and inverse per pair; smooth and fold per valid vertex.
+            for (int k = 0; k < 5; ++k) *terms[k] = backend.sum(un, EnergyAt{energy.data(), k});
+            for (int k = 0; k < 2; ++k) at.paired[size_t(k)] = backend.sum(un, PairedAt{paired.data(), k}) / std::max(1., validCount);
+            // Means: side, normal and inverse per pair; smooth and fold per valid unknown.
             const double pairs = std::max(1., (at.paired[0] + at.paired[1]) * validCount), vertices = std::max(1., validCount);
             at.side /= pairs; at.normal /= pairs; at.inverse /= pairs; at.smooth /= vertices; at.fold /= vertices;
             if (report) report->steps.push_back(at);
             if (o.tell)
                 o.tell("pairing step " + std::to_string(step) + ", weighted means: side " + std::to_string(at.side) + ", normal " + std::to_string(at.normal) + ", inverse " + std::to_string(at.inverse) +
                        " per pair; smooth " + std::to_string(at.smooth) + ", fold " + std::to_string(at.fold) + " per vertex; paired +n " + std::to_string(100 * at.paired[0]) + " %, -n " + std::to_string(100 * at.paired[1]) + " %");
+            const double total = at.side + at.normal + at.inverse + at.smooth + at.fold;
+            const bool settled = previous >= 0 && std::abs(previous - total) <= o.tolerance * std::max(std::abs(previous), 1e-30);
+            previous = total;
+            if (settled || step >= o.steps) break;
         }
-        if (step == o.steps) break;
         const float c1 = 1 - std::pow(b1, float(step + 1)), c2 = 1 - std::pow(b2, float(step + 1));
         for (int l = 0; l < o.levels; ++l) {
-            gather<<<blocksFor(L.at[l].rows * L.at[l].cols), threads, 0, winding_field::stream>>>(L.at[l], grad.data(), rows, cols);
+            gather<<<blocksFor(L.at[l].rows * L.at[l].cols), threads, 0, winding_field::stream>>>(L.at[l], grad.data(), urows, ucols);
             adam<<<blocksFor(4 * L.at[l].rows * L.at[l].cols), threads, 0, winding_field::stream>>>(L.at[l], float(o.rate), b1, b2, c1, c2);
         }
     }
     check(cudaGetLastError(), "sheet pairing kernels");
-    std::vector<float> out(size_t(4 * n));
+    std::vector<float> out(size_t(4 * un));
     check(cudaMemcpy(out.data(), d.data(), out.size() * sizeof(float), cudaMemcpyDeviceToHost), "download");
-    for (int64_t i = 0; i < n; ++i)
-        for (int s = 0; s < 2; ++s) for (int k = 0; k < 2; ++k) offsets[size_t(s)][size_t(2 * i + k)] = out[size_t(4 * i + 2 * s + k)];
-    if (report) report->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    // Back on the surface grid: bilinear over the valid unknowns of each vertex's cell; a vertex with none keeps its start value.
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c) {
+            const float y = float(r) / float(s), x = float(c) / float(s);
+            const int64_t y0 = std::min<int64_t>(int64_t(y), std::max<int64_t>(urows - 2, 0)), x0 = std::min<int64_t>(int64_t(x), std::max<int64_t>(ucols - 2, 0));
+            const int64_t y1 = std::min(y0 + 1, urows - 1), x1 = std::min(x0 + 1, ucols - 1);
+            const float fy = std::min(1.f, y - float(y0)), fx = std::min(1.f, x - float(x0));
+            const int64_t corner[4] = {y0 * ucols + x0, y0 * ucols + x1, y1 * ucols + x0, y1 * ucols + x1};
+            const float weight[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
+            float sum[4] = {0, 0, 0, 0}, total = 0;
+            for (int q = 0; q < 4; ++q) {
+                if (!uvalid[size_t(corner[q])] || weight[q] <= 0) continue;
+                total += weight[q];
+                for (int k = 0; k < 4; ++k) sum[k] += weight[q] * out[size_t(4 * corner[q] + k)];
+            }
+            if (!(total > 0)) continue;
+            const auto f = size_t(r * cols + c);
+            for (int k = 0; k < 2; ++k) for (int q = 0; q < 2; ++q) offsets[size_t(k)][2 * f + size_t(q)] = sum[2 * k + q] / total;
+        }
+    if (report) { report->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(); report->stoppedAt = step; }
 }
 
 }

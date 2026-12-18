@@ -2,8 +2,10 @@
 // Pairing of a multi-turn grid surface with itself: for each vertex u and each side of its normal (+n, -n) a grid
 // offset d(u) (columns, rows) such that u + d(u) is the partner on the neighbouring turn on that side.
 //
-// The offsets are solved on a CUDA device from start values (e.g. sparse ray hits, filled), as pyramid unknowns: d is
-// the sum of every level's bilinear field (level l at 2^l grid cells), all levels optimised together (Adam). Terms,
+// The offsets are solved on a CUDA device from start values (e.g. sparse ray hits, filled) at every `stride`-th vertex
+// (partners still sampled on the whole surface; the result is bilinear back onto every vertex), as pyramid unknowns: d
+// is the sum of every level's bilinear field (level l at 2^l unknown cells), all levels optimised together (Adam),
+// until the sum of the term means changes by less than `tolerance` of it over `checkEvery` steps (at most `steps`). Terms,
 // plain least squares:
 //  - sideways: the part of Q - P perpendicular to the pair's mean normal (voxels^2), Q = S(u + d(u));
 //  - normal:   1 - |n_P . n_Q|;
@@ -22,10 +24,12 @@ namespace vc::geometry {
 struct SheetPairingOptions {
     int device = -1;  // CUDA device; a build or a call without one throws
     int levels = 6;
-    int steps = 2000;
-    double rate = 0.5;  // Adam step, grid cells
-    double side = 1, normal = 1000, smooth = 10, fold = 1000, foldFloor = 0.2, inverse = 10;
-    int reportEvery = 100;
+    int stride = 2;  // unknowns at every stride-th vertex in rows and columns
+    int steps = 1000;  // at most
+    double tolerance = 1e-3;
+    int checkEvery = 50;
+    double rate = 0.1;  // Adam step, surface-grid cells
+    double side = 1. / 256, normal = 10, smooth = 1, fold = 100, foldFloor = 0.2, inverse = 1;
     std::function<void(const std::string&)> tell;
 };
 
@@ -39,6 +43,7 @@ struct SheetPairingStep {
 struct SheetPairingReport {
     std::vector<SheetPairingStep> steps;
     double seconds = 0;
+    int stoppedAt = 0;  // the last step
 };
 
 // xyz, normals: rows * cols * 3 floats (normals unit); valid: rows * cols. offsets[s]: rows * cols * 2 floats
