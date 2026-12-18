@@ -323,15 +323,26 @@ inline std::string seamDrawn(SeamGrid grid, const SeamOutcome& out, int64_t firs
     }
     return drawn;
 }
+// What the stitched surface takes at a sample (by the share, as flattenSections reads it): 0 nothing (neither
+// surface, an end of each, or one surface alone on the other's side or in the band), 1 the first's, 2 the second's,
+// 3 both blended.
+inline int seamOwner(const SeamOutcome& out, size_t n)
+{
+    const double e = out.apart[n], share = out.share[n];
+    if (e == -3 || e == -4) return 0;
+    if (e == -1) return share <= 0 ? 1 : 0;
+    if (e == -2) return share >= 1 ? 2 : 0;
+    return share <= 0 ? 1 : share >= 1 ? 2 : 3;
+}
 // The cut samples (`tight`: seamShare's) that do not lie at an end of the surfaces: from which, over the samples
-// neither surface has, those both end in and those within the margin of a cut one, neither the first or the last
+// the stitched surface takes nothing at (seamOwner), those within the margin of a cut one, neither the first or the last
 // sample row is reached nor a sample at the samples' side at which the stitched surface ends (`out.ends`;
 // elsewhere a side is no end: the other surface goes on there). A cut there would be a hole.
 inline std::vector<int64_t> seamTightInside(SeamGrid grid, const SeamOutcome& out, const std::vector<int64_t>& tight)
 {
     const int64_t R = grid.rows, C = grid.columns, N = R * C;
     std::vector<uint8_t> open(size_t(N), 0), seen(size_t(N), 0);
-    for (int64_t n = 0; n < N; ++n) open[size_t(n)] = out.apart[size_t(n)] == -3 || out.apart[size_t(n)] == -4;
+    for (int64_t n = 0; n < N; ++n) open[size_t(n)] = !seamOwner(out, size_t(n));
     for (const int64_t n : tight)
         for (int64_t i = std::max<int64_t>(0, n / C - seamMargin); i <= std::min(R - 1, n / C + seamMargin); ++i)
             for (int64_t j = std::max<int64_t>(0, n % C - seamMargin); j <= std::min(C - 1, n % C + seamMargin); ++j) open[size_t(i * C + j)] = 1;
@@ -735,15 +746,10 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
             for (const int64_t n : across) if (!(half[size_t(n)] > 0)) out.cut[size_t(n)] = 1;
         }
     }
-    // Of two neighbours of which one is the first surface's and the other the second's, or one is blended and the
-    // other only one surface's: the one only one surface has, else the second's.
-    const auto owner = [&](int64_t n) {   // 0 none, 1 the first's, 2 the second's, 3 blended
-        const double e = apart[size_t(n)];
-        if (out.cut[size_t(n)] || e == -3 || e == -4) return 0;
-        if (e == -1) return 1;
-        if (e == -2) return 2;
-        return out.share[size_t(n)] <= 0 ? 1 : out.share[size_t(n)] >= 1 ? 2 : 3;
-    };
+    // Of two neighbours of which the stitched surface takes one from the first surface and the other from the
+    // second, or one blended and the other from one surface alone (seamOwner): the one only one surface has, else
+    // the second's.
+    const auto owner = [&](int64_t n) { return out.cut[size_t(n)] ? 0 : seamOwner(out, size_t(n)); };
     for (int64_t n = 0; n < N; ++n) for (int k = 4; k < 8; ++k) {
         const int64_t i = n / C + around[k][0], j = n % C + around[k][1], m = i * C + j;
         if (i < 0 || i >= R || j < 0 || j >= C) continue;
