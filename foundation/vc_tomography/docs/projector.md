@@ -371,9 +371,9 @@ reconstruction, then forward project the solution into separate held-out plans.
 The experimental API in `vc_tomography/gaussians.hpp` and
 `vc_tomography.projector` fits a fixed number of anisotropic components on
 the CPU or CUDA. Use the same registered `JointScan` inputs as for CGLS.
-Each plan must use a contiguous grid and the calibrated ray operator with
-`xy_bin=1`. Detector sampling, exposure integration and the helical
-trajectory are shared with the voxel projector.
+Each plan must use a contiguous grid. The default analytic integrals require
+the calibrated ray operator with `xy_bin=1`. Detector sampling, exposure
+integration and the helical trajectory are shared with the voxel projector.
 
 Each row of the float64 component table represents one `projection::Gaussian`.
 The ten entries are peak attenuation, centre X, Y, Z and the lower triangle
@@ -416,6 +416,26 @@ log diagonal and shear entries bounded by `shape_limit` (0 through 10).
 Zero freezes that parameter group. With `positive=True`, the peak is the
 positive initial value times a squared factor, so it can reach zero.
 
+For an overlapping lattice, supply centres in **all three** coordinates.
+The pitch controls the number of unknowns. The width controls overlap.
+For example, on a small 24 × 24 × 24 grid, this gives 64 components at
+pitch 6 or eight at pitch 12. A fixed lattice with signed peaks makes
+the predictions linear in the unknown amplitudes.
+
+```python
+pitch = 6
+xyz = np.indices((24 // pitch,) * 3).reshape(3, -1).T * pitch + (pitch - 1) / 2
+seed = np.zeros((len(xyz), 10), dtype=np.float64)
+seed[:, 1:4] = xyz
+seed[:, [4, 6, 9]] = 0.6 * pitch
+result = P.fit_gaussians(train_scans, seed, position_limit=0, shape_limit=0)
+```
+
+Every detector row and exposure sees the same components along its own
+ray. Include detector rows spanning the depths you intend to estimate.
+The spacing and width are in voxel units, so scale both when comparing
+physical lengths across different grids.
+
 `project_gaussians` integrates the continuous density analytically. For a
 ray with intercept p and direction d, let w and u be the whitened offset
 `solve(L, p - centre)` and direction `solve(L, d)`. The integral equals the
@@ -436,6 +456,32 @@ double precision, then evaluates their geometry and exponential in float32.
 Detector sums use fixed-point accumulation and the gradient reduction uses
 double precision. Use the default double-precision evaluation to check
 held-out predictions, especially on large grids or with very narrow axes.
+
+#### Fitting through a sampled 3D volume
+
+For large component counts, set `GaussianOptions::sampled` or pass
+`sampled=True` to `fit_gaussians` or `gaussian_loss`. Each evaluation samples
+the current mixture once at voxel centres. It then applies each scan's
+voxel projector, including any transverse binning or Fourier approximation.
+The solver backprojects the weighted residual through the same plans and
+differentiates the sampled density with respect to every component's peak,
+three centre coordinates and six shape parameters. The scans share a
+single 3D density. Each ray still uses its own helical height.
+
+```python
+result = P.fit_gaussians(train_scans, seed, sampled=True, positive=True,
+                         position_limit=.7, shape_limit=.42, iterations=6)
+volume = P.gaussian_volume(grid, result["components"], device=device)
+predicted = held_ray_plan.forward(volume)
+```
+
+Use the same cutoff when fitting and rendering. Sampling clips tails at
+the volume boundaries and can miss a peak substantially narrower than a
+voxel. Allow room in all three axes for the largest components near the
+field of interest. Check the result with an independent ray plan on held
+exposures. `held_ray_plan.forward_gaussians` gives a separate check of the
+continuous model. The sampled path does not use the subray cache, so
+combining it with `cached_float=True` raises an error.
 
 ### Fourier projection for nearly parallel beams
 

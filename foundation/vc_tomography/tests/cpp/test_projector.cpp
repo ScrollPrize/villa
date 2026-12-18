@@ -54,6 +54,12 @@ static bool repeated_exposure() {
     fixed.position_limit = fixed.shape_limit = 0;
     const auto fit = fit_gaussians(gaussian_scans, blob, fixed);
     if (std::abs(fit.components[0].v[0] - 1.) > 1.e-6 || fit.cost > 1.e-10) return false;
+    std::vector<float> sampled_lines(first.pixels());
+    first.forward(voxels.data(), sampled_lines.data());
+    const JointScan sampled_scans[] = {{first, sampled_lines}};
+    fixed.sampled = true;
+    const auto sampled_fit = fit_gaussians(sampled_scans, blob, fixed);
+    if (std::abs(sampled_fit.components[0].v[0] - 1.) > 1.e-6 || sampled_fit.cost > 1.e-10) return false;
     const float other[] = {6, 5, 4, 3, 2, 1};
     // Two distinct frames on identical rays have a sufficient statistic:
     // their average and a precision of two, even with a nonzero ridge.

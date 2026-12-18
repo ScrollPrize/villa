@@ -95,6 +95,52 @@ def test_gaussian_quadrature_gradient_and_mask(device):
 
 
 @pytest.mark.parametrize("device", tomo.devices())
+def test_sampled_mixture_with_ray_and_fourier_plans(device):
+    ac, geom = complex_geometry()
+    v = P.Grid((11, 32, 40), (-19., 16., .5), spacing=(1., -1., 1.), length_unit=.037)
+    g = mixture()
+    # The second component crosses the Z boundary. The sampled objective
+    # must clip it in exactly the same way as the public volume renderer.
+    g[1, 3] = 1.1
+    x = P.gaussian_volume(v, g, device=device, cutoff=0)
+    rng = np.random.default_rng(37)
+    scans = []
+    expected, dx = 0., np.zeros(v.shape, dtype="d")
+    for i, frames in enumerate(([3, 19, 35], [9, 22, 47, 51])):
+        d = P.Detector(views(frames), (14, 44))
+        groups = list(range(len(d.views))) if i else []
+        plan = P.Projector(ac, geom, v, d, device=device, fourier_groups=groups)
+        y = rng.normal(0., .02, d.shape).astype("f")
+        weights = rng.uniform(.05, 1., d.shape).astype("f")
+        weights[..., 3] = 0
+        y[..., 3] = np.nan
+        scans.append(P.JointScan(plan, y, weights, .5))
+        residual = np.nan_to_num(plan.forward(x).astype("d") - y)
+        expected += .25 * np.sum(weights * residual**2)
+        dx += plan.adjoint((.5 * weights * residual).astype("f"))
+    cost, grad = P.gaussian_loss(scans, g, sampled=True, cutoff=0)
+    assert cost == pytest.approx(expected, rel=1.e-10)
+    np.testing.assert_array_equal(grad, P.gaussian_loss(scans, g, sampled=True, cutoff=0)[1])
+    xyz = np.indices(v.shape)[::-1].reshape(3, -1).T
+
+    def pairing(component):
+        q = xyz - component[1:4]
+        a = np.exp(-.5 * np.sum((q @ precision(component)) * q, axis=1))
+        return component[0] * np.sum(a * dx.ravel())
+
+    for i, j in np.ndindex(g.shape):
+        step = np.zeros(10)
+        step[j] = 1.e-5
+        diff = pairing(g[i]+step) - pairing(g[i]-step)
+        assert grad[i, j] == pytest.approx(diff / (2*step[j]), rel=5.e-6, abs=2.e-8)
+    result = P.fit_gaussians(scans, g, sampled=True, iterations=4)
+    assert result["cost"] < result["initial_cost"]
+    assert result["cost"] == pytest.approx(P.gaussian_loss(scans, result["components"], sampled=True)[0])
+    with pytest.raises(ValueError, match="cached_float"):
+        P.gaussian_loss(scans, g, sampled=True, cached_float=True)
+
+
+@pytest.mark.parametrize("device", tomo.devices())
 def test_reconstruct_gaussians_from_helical_lines(device):
     ac, geom = complex_geometry()
     truth = mixture()

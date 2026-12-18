@@ -21,7 +21,7 @@ struct GaussianLoss {
     std::vector<Gaussian> gradient;  // derivatives in the input layout
 };
 GaussianLoss gaussian_loss(std::span<const JointScan>, std::span<const Gaussian>, double cutoff = 6,
-                           bool cached_float = false);
+                           bool cached_float = false, bool sampled = false);
 
 struct GaussianOptions {
     int iterations = 20;
@@ -37,6 +37,9 @@ struct GaussianOptions {
     // Optionally cache recentered, normalized rays and evaluate the line
     // kernel in float32 (24 bytes per subray). Sums remain double or fixed.
     bool cached_float = false;
+    // Sample the mixture on the shared grid, then apply each plan and its
+    // transpose. Supports Fourier plans. Incompatible with cached_float.
+    bool sampled = false;
 };
 struct GaussianResult {
     std::vector<Gaussian> components;

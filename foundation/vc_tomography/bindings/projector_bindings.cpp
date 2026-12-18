@@ -175,22 +175,24 @@ void bind_projector(nb::module_& m) {
         }
         return array(std::move(out), shape(grid));
     });
-    m.def("projection_gaussian_loss", [blocks](const std::vector<Scan>& inputs, Table table, double cutoff, bool cached_float) {
+    m.def("projection_gaussian_loss", [blocks](const std::vector<Scan>& inputs, Table table, double cutoff,
+                                               bool cached_float, bool sampled) {
         const auto scans = blocks(inputs);
         GaussianLoss result;
         {
             nb::gil_scoped_release release;
-            result = gaussian_loss(scans, components(table), cutoff, cached_float);
+            result = gaussian_loss(scans, components(table), cutoff, cached_float, sampled);
         }
         return nb::make_tuple(result.cost, component_table(result.gradient));
     });
     m.def("projection_fit_gaussians", [blocks](const std::vector<Scan>& inputs, Table table, int iterations,
-        double cutoff, double position, double shape, double peak, bool positive, bool cached_float) {
+        double cutoff, double position, double shape, double peak, bool positive, bool cached_float, bool sampled) {
         const auto scans = blocks(inputs);
         GaussianResult result;
         {
             nb::gil_scoped_release release;
-            result = fit_gaussians(scans, components(table), {iterations, cutoff, position, shape, peak, positive, cached_float});
+            result = fit_gaussians(scans, components(table),
+                                   {iterations, cutoff, position, shape, peak, positive, cached_float, sampled});
         }
         nb::dict out;
         out["components"] = component_table(result.components);

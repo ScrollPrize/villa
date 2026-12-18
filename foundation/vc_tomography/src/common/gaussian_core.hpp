@@ -101,6 +101,21 @@ struct Cache {
     }
 };
 
+// Raw moments in the component's local coordinates. The extra term
+// d d^T inv is the conditional covariance along a line. For a sample
+// at a single voxel only the point contributes.
+template<class T>
+HR_HD void accumulate_moments(Gaussian& m, double s, Vec<T> h, Vec<T> d, T inv) {
+    m.v[0] += s;
+    m.v[1] += s * h.x; m.v[2] += s * h.y; m.v[3] += s * h.z;
+    m.v[4] += s * (h.x*h.x + d.x*d.x*inv);
+    m.v[5] += s * (h.y*h.x + d.y*d.x*inv);
+    m.v[6] += s * (h.y*h.y + d.y*d.y*inv);
+    m.v[7] += s * (h.z*h.x + d.z*d.x*inv);
+    m.v[8] += s * (h.z*h.y + d.z*d.y*inv);
+    m.v[9] += s * (h.z*h.z + d.z*d.z*inv);
+}
+
 struct Projection {
     Rays rays;
     const Frame* frames;
@@ -151,15 +166,7 @@ struct Projection {
         if constexpr (!Gradient) {
             scatter(sums + pixel, c.g.v[0] * b / unit);
         } else {
-            const double s = b * error[pixel];
-            m.v[0] += s;
-            m.v[1] += s * h.x; m.v[2] += s * h.y; m.v[3] += s * h.z;
-            m.v[4] += s * (h.x*h.x + d.x*d.x*inv);
-            m.v[5] += s * (h.y*h.x + d.y*d.x*inv);
-            m.v[6] += s * (h.y*h.y + d.y*d.y*inv);
-            m.v[7] += s * (h.z*h.x + d.z*d.x*inv);
-            m.v[8] += s * (h.z*h.y + d.z*d.y*inv);
-            m.v[9] += s * (h.z*h.z + d.z*d.z*inv);
+            accumulate_moments(m, b * error[pixel], h, d, inv);
         }
     }
 
@@ -207,13 +214,17 @@ struct Residual {
     const float *target, *weight;
     double *error, *partial;
     std::size_t pixels, lanes;
+    float* sampled = nullptr;  // in-place prediction -> cotangent for the voxel adjoint
     HR_HD void operator()(std::size_t i) const {
         double cost = 0;
         for (std::size_t j = i; j < pixels; j += lanes) {
             const double w = weight ? weight[j] : 1.;
-            const double r = w ? static_cast<long long>(sums[j]) * unit - target[j] : 0.;
-            error[j] = w * r;
-            cost += r * error[j];
+            const double prediction = sampled ? sampled[j] : static_cast<long long>(sums[j]) * unit;
+            const double r = w ? prediction - target[j] : 0.;
+            const double wr = w * r;
+            if (sampled) sampled[j] = float(wr);
+            else error[j] = wr;
+            cost += r * wr;
         }
         partial[i] = .5 * cost;
     }
@@ -223,8 +234,17 @@ struct Render {
     int nx, ny, nz;
     double unit, cutoff;
     Sum* sums;
+    const float* derivative = nullptr;
+    Gaussian* moments = nullptr;
+
     HR_HD void operator()(std::size_t i) const {
+        if (moments) visit<true>(i);
+        else visit<false>(i);
+    }
+    template<bool Gradient>
+    HR_HD void visit(std::size_t i) const {
         const Component& c = components[i];
+        Gaussian m{};
         const auto center = vec(c.g.v + 1);
         const double rx = cutoff * c.radius({1,0,0}), ry = cutoff * c.radius({0,1,0}), rz = cutoff * c.radius({0,0,1});
         const Range x = cutoff ? clipped(center.x - rx, center.x + rx, nx) : Range{0,nx};
@@ -234,10 +254,17 @@ struct Render {
             for (int j = y.begin; j < y.end; ++j)
                 for (int l = x.begin; l < x.end; ++l) {
                     const auto delta = Vector{double(l),double(j),double(k)} - center;
-                    const double q = c.whiten(delta).norm2();
-                    if (!cutoff || q <= cutoff*cutoff)
-                        scatter(sums + (std::size_t(k)*ny+j)*nx+l, c.g.v[0] * ::exp(-.5*q) / unit);
+                    const auto local = c.whiten(delta);
+                    const double q = local.norm2();
+                    if (cutoff && !(q <= cutoff*cutoff)) continue;
+                    const auto at = (std::size_t(k)*ny+j)*nx+l;
+                    const double value = ::exp(-.5*q);
+                    if constexpr (Gradient)
+                        accumulate_moments(m, value * derivative[at], local, Vector{}, 0.);
+                    else
+                        scatter(sums + at, c.g.v[0] * value / unit);
                 }
+        if constexpr (Gradient) moments[i] = m;
     }
 };
 
