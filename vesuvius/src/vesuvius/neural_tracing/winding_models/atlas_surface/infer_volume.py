@@ -2134,7 +2134,7 @@ def run_volume_inference(
     q_phase_half_res: bool = True,
     q_dtype: str = "int8",
     phase_dtype: str = "float32",
-    gpus: list[int] | None = None,
+    gpus: list[int | None] | None = None,
     batch_size: int = 2,
     compile_model: bool = False,
     fp32: bool = False,
@@ -2174,13 +2174,18 @@ def run_volume_inference(
 
     t_all = time.time()
     out_p = Path(out_dir)
-    out_p.mkdir(parents=True, exist_ok=True)
     fields_zarr = out_p / "fields.zarr"
     tifxyz_dir = out_p / "tifxyz"
     scratch_dir = out_p / "scratch"
     phase_tile_dir = scratch_dir / "phase_tiles"
     bq_spill_dir = scratch_dir / "bq_spill"
     ph_spill_dir = scratch_dir / "ph_spill"
+    if resume_from_stage2 and not any(phase_tile_dir.glob("t*.bin")):
+        raise FileNotFoundError(
+            f"--resume-from-stage2 needs the phase tiles in {phase_tile_dir}, but there are none; "
+            "scratch is removed after a run unless it used --keep-scratch"
+        )
+    out_p.mkdir(parents=True, exist_ok=True)
     for d in (phase_tile_dir, bq_spill_dir, ph_spill_dir):
         d.mkdir(parents=True, exist_ok=True)
     if emit_tifxyz:
@@ -2546,7 +2551,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     if str(args.gpus).strip().lower() == "cpu":
-        gpu_list = None
+        gpu_list = [None]  # explicit CPU; None means "auto" and picks cuda:0 when a GPU is visible
     else:
         gpu_list = [int(g.strip()) for g in str(args.gpus).split(",") if g.strip()]
     run_volume_inference(

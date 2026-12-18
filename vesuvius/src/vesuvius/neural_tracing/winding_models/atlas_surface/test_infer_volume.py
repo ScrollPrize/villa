@@ -608,3 +608,50 @@ def test_sheet_graph_sync_3side_monodromy_and_convex_solver():
     assert stats["intra_merge_pct"] == 0.0 and stats["intra_inv_count"] == 0
 
 
+def test_main_gpus_cpu_requests_cpu_not_auto(monkeypatch):
+    """`--gpus cpu` must reach run_volume_inference as an explicit CPU request.
+
+    gpus=None means "auto", which picks cuda:0 whenever a GPU is visible, so `--gpus cpu` ran on the GPU.
+    """
+    seen = {}
+    monkeypatch.setattr(IV, "run_volume_inference", lambda **kw: seen.update(kw))
+    IV.main(["--volume", "v.zarr", "--ckpt", "m.pt", "--out", "o", "--gpus", "cpu"])
+    assert seen["gpus"] == [None]
+
+
+def test_resume_from_stage2_without_scratch_refuses_and_keeps_output(tmp_path):
+    """--resume-from-stage2 on an output whose scratch was removed (the default) must stop
+    before it touches fields.zarr/phase or phase_sync.json."""
+    vol_shape = (55, 57, 59)
+    zpath, ct, fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, vol_shape)
+    out_dir = tmp_path / "out"
+    kw = dict(volume=str(zpath), out_dir=out_dir, volume_scale=0, side=32, overlap=8, chunk_size=16)
+    IV.run_volume_inference(
+        **kw,
+        model_override=_AnalyticScrollModel(ct, phi_true, band_true, Q_true),
+        gpus=None,
+        batch_size=2,
+        emit_tifxyz=False,
+    )
+    assert not (out_dir / "scratch").exists()
+    phase_before = np.asarray(open_zarr(str(out_dir / "fields.zarr/phase"))[:])
+    sync_before = (out_dir / "phase_sync.json").read_text()
+    assert np.abs(phase_before).max() > 0
+
+    with pytest.raises(FileNotFoundError, match="keep-scratch"):
+        IV.run_volume_inference(**kw, resume_from_stage2=True)
+
+    assert np.array_equal(np.asarray(open_zarr(str(out_dir / "fields.zarr/phase"))[:]), phase_before)
+    assert (out_dir / "phase_sync.json").read_text() == sync_before
+
+    # a scratch folder whose phase_tiles is empty is refused the same way
+    (out_dir / "scratch" / "phase_tiles").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="keep-scratch"):
+        IV.run_volume_inference(**kw, resume_from_stage2=True)
+    assert np.array_equal(np.asarray(open_zarr(str(out_dir / "fields.zarr/phase"))[:]), phase_before)
+
+    # a resume into a folder that does not exist creates nothing
+    missing = tmp_path / "missing"
+    with pytest.raises(FileNotFoundError, match="keep-scratch"):
+        IV.run_volume_inference(**{**kw, "out_dir": missing}, resume_from_stage2=True)
+    assert not missing.exists()
