@@ -176,6 +176,7 @@ Homepage = "https://github.com/ScrollPrize/villa"
 "vesuvius.train" = "vesuvius.models.training.train:main"
 "vesuvius.find_patches" = "vesuvius.models.preprocessing.patches.cli:main"
 "vesuvius.fiber_spline_generator" = "vesuvius.fiber_spline_generator.cli:main"
+"vesuvius.fix_airgaps" = "vesuvius.fix_airgaps.cli:main"
 
 [tool.setuptools]
 include-package-data = true
