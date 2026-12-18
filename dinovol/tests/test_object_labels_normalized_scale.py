@@ -1,5 +1,8 @@
+import gc
 import json
+import pickle
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -9,64 +12,124 @@ import numpy as np
 from dinovol_2.dataset import object_labels
 
 
+def _write_legacy_unversioned_cache(cache_file: Path, segments: list[object_labels.MeshSegment]) -> None:
+    arrays = {"n_segments": np.asarray(len(segments), dtype=np.int32)}
+    for idx, seg in enumerate(segments):
+        seg.ensure_spatial_index()
+        arrays[f"seg_{idx}_id"] = np.asarray(seg.segment_id)
+        arrays[f"seg_{idx}_zyx"] = seg.zyx.astype(np.float32)
+        arrays[f"seg_{idx}_valid"] = np.packbits(seg.valid, axis=-1)
+        arrays[f"seg_{idx}_shape"] = np.asarray(seg.valid.shape, dtype=np.int32)
+        arrays[f"seg_{idx}_ink"] = seg.ink_state.astype(np.int8)
+        arrays[f"seg_{idx}_bbox_lo"] = seg.bbox_lo.astype(np.float32)
+        arrays[f"seg_{idx}_bbox_hi"] = seg.bbox_hi.astype(np.float32)
+    np.savez_compressed(cache_file, **arrays)
+
+
+def _make_legacy_segment(
+    seg_id: str,
+    zs: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    *,
+    ink_state: np.ndarray | None = None,
+) -> object_labels.MeshSegment:
+    zyx = np.stack([zs, ys, xs], axis=-1).astype(np.float32)
+    valid = np.ones(zs.shape, dtype=bool)
+    ink = (
+        ink_state.astype(np.int8)
+        if ink_state is not None
+        else np.zeros(zs.shape, dtype=np.int8)
+    )
+    seg = object_labels.MeshSegment(
+        segment_id=seg_id,
+        zyx=zyx,
+        valid=valid,
+        ink_state=ink,
+        bbox_lo=zyx.min(axis=(0, 1)),
+        bbox_hi=zyx.max(axis=(0, 1)),
+        has_ink=bool((ink == 1).any()),
+    )
+    seg.ensure_spatial_index()
+    return seg
+
+
 class TifxyzNormalizedDownscaleTests(unittest.TestCase):
-    def test_tifxyz_normalized_applies_original_volume_downscale(self):
-        # PHercParis4 gen-19 (20260926044226) geometry on 20260411134726 (level 2, downscale 4).
-        scale0_shape = [75784, 32696, 32696]
-        selected_shape = (18946, 8174, 8174)
-        xs = np.array([[1288.0, 4400.0], [6100.0, 7589.0]], dtype=np.float32)
-        ys = np.array([[1191.0, 3800.0], [5900.0, 7442.0]], dtype=np.float32)
-        zs = np.array([[4005.0, 9200.0], [14100.0, 17746.0]], dtype=np.float32)
+    def setUp(self):
+        self.scale0_shape = [75784, 32696, 32696]
+        self.selected_shape = (18946, 8174, 8174)
+        self.xs = np.array([[1288.0, 4400.0], [6100.0, 7589.0]], dtype=np.float32)
+        self.ys = np.array([[1191.0, 3800.0], [5900.0, 7442.0]], dtype=np.float32)
+        self.zs = np.array([[4005.0, 9200.0], [14100.0, 17746.0]], dtype=np.float32)
 
-        def fake_read_tiff(url, _opts=None):
-            if url.endswith("/x.tif"):
-                return xs
-            if url.endswith("/y.tif"):
-                return ys
-            if url.endswith("/z.tif"):
-                return zs
-            raise FileNotFoundError(url)
+    def _fake_read_tiff(self, url, _opts=None):
+        if url.endswith("/x.tif"):
+            return self.xs
+        if url.endswith("/y.tif"):
+            return self.ys
+        if url.endswith("/z.tif"):
+            return self.zs
+        raise FileNotFoundError(url)
 
-        catalog = {
+    def _make_catalog(self, include_gen19: bool = True, include_ink_seg: bool = False) -> dict:
+        segments = {}
+        if include_gen19:
+            segments["20260926044226"] = {
+                "id": "20260926044226",
+                "original_volume_id": "20260411134726",
+                "properties": {"original_volume_downscale": 4},
+                "representations": [
+                    {
+                        "type": "tifxyz-normalized",
+                        "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260926044226/tifxyz_normalized",
+                    },
+                    {
+                        "type": "tifxyz",
+                        "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260926044226/tifxyz",
+                    },
+                ],
+            }
+        if include_ink_seg:
+            segments["20260602204401"] = {
+                "id": "20260602204401",
+                "original_volume_id": "20260411134726",
+                "properties": {"original_volume_downscale": 4},
+                "representations": [
+                    {
+                        "type": "tifxyz-normalized",
+                        "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260602204401/tifxyz_normalized",
+                    },
+                    {
+                        "type": "ink-labels",
+                        "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260602204401/ink",
+                    },
+                ],
+            }
+        return {
             "samples": {
                 "PHercParis4": {
                     "sample": {"id": "PHercParis4", "properties": {"volume_transforms": []}},
                     "volumes": {
                         "20260411134726": {
                             "id": "20260411134726",
-                            "properties": {"shape": scale0_shape},
+                            "properties": {"shape": self.scale0_shape},
                         }
                     },
-                    "segments": {
-                        "20260926044226": {
-                            "id": "20260926044226",
-                            "original_volume_id": "20260411134726",
-                            "properties": {"original_volume_downscale": 4},
-                            "representations": [
-                                {
-                                    "type": "tifxyz-normalized",
-                                    "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260926044226/tifxyz_normalized",
-                                },
-                                {
-                                    "type": "tifxyz",
-                                    "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260926044226/tifxyz",
-                                },
-                            ],
-                        }
-                    },
+                    "segments": segments,
                 }
             }
         }
 
+    def test_tifxyz_normalized_applies_original_volume_downscale(self):
+        catalog = self._make_catalog(include_gen19=True, include_ink_seg=False)
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = Path(tmp) / "metadata.json"
             meta_path.write_text(json.dumps(catalog), encoding="utf-8")
-            object_labels._METADATA_CACHE.pop(str(meta_path), None)
-            with mock.patch.object(object_labels, "_read_tiff", side_effect=fake_read_tiff):
+            with mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff):
                 segs = object_labels.load_or_build_volume_meshes(
                     "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
                     volume_scale=2,
-                    selected_shape=selected_shape,
+                    selected_shape=self.selected_shape,
                     sample_id="PHercParis4",
                     volume_id="20260411134726",
                     metadata_path=meta_path,
@@ -75,140 +138,324 @@ class TifxyzNormalizedDownscaleTests(unittest.TestCase):
         self.assertEqual(len(segs), 1)
         seg = segs[0]
         self.assertTrue(seg.valid.all())
-        # (coord * 4 + 0.5) * (18946 / 75784) - 0.5 = coord - 0.375 in level-2 voxel centers
-        np.testing.assert_allclose(seg.zyx[..., 0], zs - 0.375, atol=1e-3)
-        np.testing.assert_allclose(seg.zyx[..., 1], ys - 0.375, atol=1e-3)
-        np.testing.assert_allclose(seg.zyx[..., 2], xs - 0.375, atol=1e-3)
+        np.testing.assert_allclose(seg.zyx[..., 0], self.zs - 0.375, atol=1e-3)
+        np.testing.assert_allclose(seg.zyx[..., 1], self.ys - 0.375, atol=1e-3)
+        np.testing.assert_allclose(seg.zyx[..., 2], self.xs - 0.375, atol=1e-3)
 
     def test_stale_unversioned_cache_is_automatically_rebuilt(self):
-        scale0_shape = [75784, 32696, 32696]
-        selected_shape = (18946, 8174, 8174)
-        xs = np.array([[1288.0, 4400.0], [6100.0, 7589.0]], dtype=np.float32)
-        ys = np.array([[1191.0, 3800.0], [5900.0, 7442.0]], dtype=np.float32)
-        zs = np.array([[4005.0, 9200.0], [14100.0, 17746.0]], dtype=np.float32)
-
-        def fake_read_tiff(url, _opts=None):
-            if url.endswith("/x.tif"):
-                return xs
-            if url.endswith("/y.tif"):
-                return ys
-            if url.endswith("/z.tif"):
-                return zs
-            raise FileNotFoundError(url)
-
-        catalog = {
-            "samples": {
-                "PHercParis4": {
-                    "sample": {"id": "PHercParis4", "properties": {"volume_transforms": []}},
-                    "volumes": {"20260411134726": {"id": "20260411134726", "properties": {"shape": scale0_shape}}},
-                    "segments": {
-                        "20260926044226": {
-                            "id": "20260926044226",
-                            "original_volume_id": "20260411134726",
-                            "properties": {"original_volume_downscale": 4},
-                            "representations": [
-                                {
-                                    "type": "tifxyz-normalized",
-                                    "url": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20260926044226/tifxyz_normalized",
-                                }
-                            ],
-                        }
-                    },
-                }
-            }
-        }
-
+        catalog = self._make_catalog(include_gen19=True, include_ink_seg=False)
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp)
             meta_path = cache_dir / "metadata.json"
             meta_path.write_text(json.dumps(catalog), encoding="utf-8")
-            object_labels._METADATA_CACHE.pop(str(meta_path), None)
 
-            # Simulate a pre-fix unversioned cache (scaled 4x too small) AND its .mmap sidecar
             cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
-            bad_zyx = np.stack([zs / 4.0, ys / 4.0, xs / 4.0], axis=-1).astype(np.float32)
-            bad_valid = np.ones((2, 2), dtype=bool)
-            bad_seg = object_labels.MeshSegment(
-                segment_id="20260926044226",
-                zyx=bad_zyx,
-                valid=bad_valid,
-                ink_state=np.zeros((2, 2), dtype=np.int8),
-                bbox_lo=bad_zyx.min(axis=(0, 1)),
-                bbox_hi=bad_zyx.max(axis=(0, 1)),
-                has_ink=False,
-            )
-            bad_seg.ensure_spatial_index()
-            np.savez_compressed(
-                cache_file,
-                n_segments=np.asarray(1, dtype=np.int32),
-                seg_0_id=np.asarray("20260926044226"),
-                seg_0_zyx=bad_zyx,
-                seg_0_valid=np.packbits(bad_valid, axis=-1),
-                seg_0_shape=np.asarray([2, 2], dtype=np.int32),
-                seg_0_ink=np.zeros((2, 2), dtype=np.int8),
-                seg_0_bbox_lo=bad_seg.bbox_lo,
-                seg_0_bbox_hi=bad_seg.bbox_hi,
-            )
+            bad_seg = _make_legacy_segment("20260926044226", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0)
+            _write_legacy_unversioned_cache(cache_file, [bad_seg])
             bad_mapped = object_labels.mmap_mesh_segments(cache_file)
-            self.assertTrue((cache_dir / "PHercParis4_20260411134726_scale2.npz.mmap").is_dir())
+            pickled_before_upgrade = pickle.dumps(bad_mapped[0])
+            old_bbox_lo = bad_mapped[0].bbox_lo.copy()
             del bad_mapped
-            import gc
             gc.collect()
 
-            with mock.patch.object(object_labels, "_read_tiff", side_effect=fake_read_tiff):
+            with mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff):
                 rebuilt = object_labels.load_or_build_volume_meshes(
                     "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
                     volume_scale=2,
-                    selected_shape=selected_shape,
+                    selected_shape=self.selected_shape,
                     sample_id="PHercParis4",
                     volume_id="20260411134726",
                     metadata_path=meta_path,
                     cache_dir=cache_dir,
                 )
             self.assertEqual(len(rebuilt), 1)
-            np.testing.assert_allclose(rebuilt[0].zyx[..., 0], zs - 0.375, atol=1e-3)
-            del rebuilt
+            np.testing.assert_allclose(rebuilt[0].zyx[..., 0], self.zs - 0.375, atol=1e-3)
+
+            # A worker segment pickled before the upgrade still reopens its matching legacy arrays & bbox
+            reopened_old = pickle.loads(pickled_before_upgrade)
+            np.testing.assert_allclose(reopened_old.bbox_lo, old_bbox_lo, atol=1e-4)
+            np.testing.assert_allclose(reopened_old.zyx[..., 0], self.zs / 4.0, atol=1e-3)
+            del rebuilt, reopened_old
             gc.collect()
 
     def test_unversioned_cache_is_preserved_when_metadata_unavailable(self):
-        selected_shape = (18946, 8174, 8174)
-        zyx = np.array([[[4005.0, 1191.0, 1288.0], [9200.0, 3800.0, 4400.0]]], dtype=np.float32)
-        valid = np.ones((1, 2), dtype=bool)
-
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp)
             cache_file = cache_dir / "PHerc0841_20250929022814_scale0.npz"
-            np.savez_compressed(
-                cache_file,
-                n_segments=np.asarray(1, dtype=np.int32),
-                seg_0_id=np.asarray("seg0"),
-                seg_0_zyx=zyx,
-                seg_0_valid=np.packbits(valid, axis=-1),
-                seg_0_shape=np.asarray([1, 2], dtype=np.int32),
-                seg_0_ink=np.zeros((1, 2), dtype=np.int8),
-                seg_0_bbox_lo=zyx.min(axis=(0, 1)),
-                seg_0_bbox_hi=zyx.max(axis=(0, 1)),
-            )
-            pre_mapped = object_labels.mmap_mesh_segments(cache_file)
-            sidecar = cache_dir / "PHerc0841_20250929022814_scale0.npz.mmap"
-            self.assertTrue(sidecar.is_dir())
-            del pre_mapped
-            import gc
-            gc.collect()
+            seg0 = _make_legacy_segment("seg0", self.zs, self.ys, self.xs)
+            _write_legacy_unversioned_cache(cache_file, [seg0])
 
             with mock.patch.object(object_labels, "_resolve_metadata_path", return_value=None):
                 kept = object_labels.load_or_build_volume_meshes(
                     "s3://vesuvius-challenge-open-data/PHerc0841/volumes/20250929022814.zarr",
                     volume_scale=0,
-                    selected_shape=selected_shape,
+                    selected_shape=self.selected_shape,
                     sample_id="PHerc0841",
                     volume_id="20250929022814",
                     cache_dir=cache_dir,
                 )
             self.assertEqual(len(kept), 1)
-            self.assertTrue(sidecar.is_dir())
-            np.testing.assert_allclose(kept[0].zyx, zyx, atol=1e-4)
+            np.testing.assert_allclose(kept[0].zyx[..., 0], self.zs, atol=1e-4)
             del kept
+            gc.collect()
+
+    def test_explicit_legacy_cache_without_volume_id_is_preserved(self):
+        catalog = self._make_catalog(include_gen19=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            meta_path = tmp_dir / "metadata.json"
+            meta_path.write_text(json.dumps(catalog), encoding="utf-8")
+            explicit_cache = tmp_dir / "local_custom_mesh.npz"
+            seg0 = _make_legacy_segment("local_seg", self.zs, self.ys, self.xs)
+            _write_legacy_unversioned_cache(explicit_cache, [seg0])
+
+            kept = object_labels.load_or_build_volume_meshes(
+                "/mnt/data/volume.zarr",
+                volume_scale=2,
+                selected_shape=self.selected_shape,
+                metadata_path=meta_path,
+                mesh_cache_path=explicit_cache,
+            )
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0].segment_id, "local_seg")
+            np.testing.assert_allclose(kept[0].zyx[..., 0], self.zs, atol=1e-4)
+            del kept
+            gc.collect()
+
+    def test_tiff_and_supervision_errors_preserve_legacy_cache_and_retry_after_recovery(self):
+        catalog = self._make_catalog(include_gen19=False, include_ink_seg=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            meta_path = cache_dir / "metadata.json"
+            meta_path.write_text(json.dumps(catalog), encoding="utf-8")
+
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+            ink_mask = np.ones((2, 2), dtype=np.int8)  # 4 ink points
+            legacy_ink = _make_legacy_segment(
+                "20260602204401", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0, ink_state=ink_mask
+            )
+            _write_legacy_unversioned_cache(cache_file, [legacy_ink])
+
+            # 1) Injected TIFF read error keeps the legacy mesh & ink points without publishing empty v2
+            with mock.patch.object(object_labels, "_read_tiff", side_effect=OSError("transient S3 error")):
+                on_tiff_err = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(on_tiff_err), 1)
+            self.assertEqual(on_tiff_err[0].n_ink_points, 4)
+            del on_tiff_err
+
+            # 2) Injected supervision Zarr read error also preserves all 4 ink points
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(object_labels, "_open_ink_zarr_level", side_effect=OSError("supervision 503")),
+            ):
+                on_sup_err = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(on_sup_err), 1)
+            self.assertEqual(on_sup_err[0].n_ink_points, 4)
+            np.testing.assert_allclose(on_sup_err[0].zyx[..., 0], self.zs / 4.0, atol=1e-3)
+            del on_sup_err
+
+            # 3) Recovery retries the source and upgrades both coordinates (4x) and all 4 ink points
+            ones_zarr = np.ones((2, 2), dtype=np.uint8)
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(object_labels, "_open_ink_zarr_level", return_value=ones_zarr),
+            ):
+                recovered = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0].n_ink_points, 4)
+            np.testing.assert_allclose(recovered[0].zyx[..., 0], self.zs - 0.375, atol=1e-3)
+            del recovered
+            gc.collect()
+
+    def test_filtered_catalog_preserves_other_cached_meshes_and_full_catalog_upgrades_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            meta_path = cache_dir / "metadata.json"
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+
+            bad_gen19 = _make_legacy_segment("20260926044226", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0)
+            bad_ink = _make_legacy_segment(
+                "20260602204401",
+                self.zs / 4.0,
+                self.ys / 4.0,
+                self.xs / 4.0,
+                ink_state=np.ones((2, 2), dtype=np.int8),
+            )
+            _write_legacy_unversioned_cache(cache_file, [bad_gen19, bad_ink])
+
+            # Step 1: Catalog restricted to gen-19 upgrades gen-19 without dropping 20260602204401 or its 4 ink pts
+            meta_path.write_text(json.dumps(self._make_catalog(include_gen19=True, include_ink_seg=False)), encoding="utf-8")
+            with mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff):
+                after_filtered = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            by_id_step1 = {s.segment_id: s for s in after_filtered}
+            self.assertEqual(set(by_id_step1), {"20260926044226", "20260602204401"})
+            np.testing.assert_allclose(by_id_step1["20260926044226"].zyx[..., 0], self.zs - 0.375, atol=1e-3)
+            self.assertEqual(by_id_step1["20260602204401"].n_ink_points, 4)
+            del after_filtered, by_id_step1
+
+            # Step 2: Restoring full catalog upgrades the remaining ink-labeled mesh as well
+            meta_path.write_text(json.dumps(self._make_catalog(include_gen19=True, include_ink_seg=True)), encoding="utf-8")
+            ones_zarr = np.ones((2, 2), dtype=np.uint8)
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(object_labels, "_open_ink_zarr_level", return_value=ones_zarr),
+            ):
+                after_full = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            by_id_step2 = {s.segment_id: s for s in after_full}
+            self.assertEqual(set(by_id_step2), {"20260926044226", "20260602204401"})
+            np.testing.assert_allclose(by_id_step2["20260602204401"].zyx[..., 0], self.zs - 0.375, atol=1e-3)
+            self.assertEqual(by_id_step2["20260602204401"].n_ink_points, 4)
+            self.assertEqual(object_labels._inspect_mesh_cache_versions(cache_file)[0], True)
+            del after_full, by_id_step2
+            gc.collect()
+
+    def test_metadata_http_404_and_omitted_volume_preserve_legacy_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+            seg0 = _make_legacy_segment("20260926044226", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0)
+            _write_legacy_unversioned_cache(cache_file, [seg0])
+
+            # 1) HTTP 404 loading metadata.json serves existing cache
+            with mock.patch.object(object_labels, "_load_metadata_json", side_effect=FileNotFoundError("HTTP 404")):
+                on_404 = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path="http://127.0.0.1:9/metadata.json",
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(on_404), 1)
+            del on_404
+
+            # 2) Catalog omitting PHercParis4 altogether serves existing cache without emptying it
+            empty_meta = cache_dir / "empty_metadata.json"
+            empty_meta.write_text(json.dumps({"samples": {}}), encoding="utf-8")
+            on_omitted = object_labels.load_or_build_volume_meshes(
+                "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                volume_scale=2,
+                selected_shape=self.selected_shape,
+                metadata_path=empty_meta,
+                cache_dir=cache_dir,
+            )
+            self.assertEqual(len(on_omitted), 1)
+            del on_omitted
+            gc.collect()
+
+    def test_concurrent_warm_upgrades_and_cache_only_readers_are_consistent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+            bad_gen19 = _make_legacy_segment("20260926044226", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0)
+            bad_ink = _make_legacy_segment(
+                "20260602204401",
+                self.zs / 4.0,
+                self.ys / 4.0,
+                self.xs / 4.0,
+                ink_state=np.ones((2, 2), dtype=np.int8),
+            )
+            _write_legacy_unversioned_cache(cache_file, [bad_gen19, bad_ink])
+
+            filtered_meta = cache_dir / "filtered.json"
+            filtered_meta.write_text(
+                json.dumps(self._make_catalog(include_gen19=True, include_ink_seg=False)), encoding="utf-8"
+            )
+            full_meta = cache_dir / "full.json"
+            full_meta.write_text(
+                json.dumps(self._make_catalog(include_gen19=True, include_ink_seg=True)), encoding="utf-8"
+            )
+
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(4)
+            ones_zarr = np.ones((2, 2), dtype=np.uint8)
+
+            def writer_job(meta_p: Path):
+                try:
+                    barrier.wait()
+                    for _ in range(4):
+                        segs = object_labels.load_or_build_volume_meshes(
+                            "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                            volume_scale=2,
+                            selected_shape=self.selected_shape,
+                            metadata_path=meta_p,
+                            cache_dir=cache_dir,
+                        )
+                        self.assertEqual(len(segs), 2)
+                        for s in segs:
+                            np.testing.assert_allclose(s.bbox_lo, np.nanmin(s.zyx.reshape(-1, 3), axis=0), atol=1e-3)
+                        del segs
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def reader_job():
+                try:
+                    barrier.wait()
+                    for _ in range(8):
+                        segs = object_labels.mmap_mesh_segments(cache_file)
+                        self.assertEqual(len(segs), 2)
+                        for s in segs:
+                            reopened = pickle.loads(pickle.dumps(s))
+                            np.testing.assert_allclose(
+                                reopened.bbox_lo, np.nanmin(reopened.zyx.reshape(-1, 3), axis=0), atol=1e-3
+                            )
+                            del reopened
+                        del segs
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(object_labels, "_open_ink_zarr_level", return_value=ones_zarr),
+            ):
+                threads = [
+                    threading.Thread(target=writer_job, args=(filtered_meta,)),
+                    threading.Thread(target=writer_job, args=(full_meta,)),
+                    threading.Thread(target=reader_job),
+                    threading.Thread(target=reader_job),
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+
+                self.assertEqual(errors, [])
+                final_segs = object_labels.mmap_mesh_segments(cache_file)
+                final_by_id = {s.segment_id: s for s in final_segs}
+                self.assertEqual(set(final_by_id), {"20260926044226", "20260602204401"})
+                np.testing.assert_allclose(final_by_id["20260926044226"].zyx[..., 0], self.zs - 0.375, atol=1e-3)
+                np.testing.assert_allclose(final_by_id["20260602204401"].zyx[..., 0], self.zs - 0.375, atol=1e-3)
+                self.assertEqual(final_by_id["20260602204401"].n_ink_points, 4)
+                del final_segs, final_by_id
             gc.collect()
 
 

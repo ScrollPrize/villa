@@ -9,6 +9,7 @@ merged into one. Pairs of objects are marked as different only when that is prov
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import json
 import math
@@ -607,73 +608,192 @@ def build_mesh_segment_from_arrays(
 MESH_CACHE_FORMAT_VERSION = 2
 
 
-def save_mesh_segments_cache(cache_path: str | Path, segments: list[MeshSegment]) -> None:
+@contextlib.contextmanager
+def _mesh_cache_lock(cache_path: Path, timeout_sec: float = 30.0):
+    import os
+    import time
+
+    lock_path = cache_path.with_name(cache_path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout_sec
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}".encode("ascii"))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 300.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _npz_content_fingerprint(fh: Any) -> str:
+    import hashlib
+    import zipfile
+
+    fh.seek(0)
+    digest = hashlib.sha256()
+    with zipfile.ZipFile(fh, "r") as zf:
+        for info in sorted(zf.infolist(), key=lambda item: item.filename):
+            digest.update(f"{info.filename}:{info.CRC:08x}:{info.file_size};".encode("utf-8"))
+    fh.seek(0)
+    return digest.hexdigest()[:24]
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    import os
+    import tempfile
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def save_mesh_segments_cache(
+    cache_path: str | Path,
+    segments: list[MeshSegment],
+    *,
+    segment_versions: list[int] | None = None,
+) -> None:
+    import os
+    import tempfile
+
     path = Path(cache_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    versions = (
+        [int(v) for v in segment_versions]
+        if segment_versions is not None
+        else [MESH_CACHE_FORMAT_VERSION] * len(segments)
+    )
+    top_version = (
+        MESH_CACHE_FORMAT_VERSION
+        if (versions and all(v >= MESH_CACHE_FORMAT_VERSION for v in versions)) or not segments
+        else 1
+    )
     arrays: dict[str, Any] = {
-        "cache_format_version": np.asarray(MESH_CACHE_FORMAT_VERSION, dtype=np.int32),
+        "cache_format_version": np.asarray(top_version, dtype=np.int32),
         "n_segments": np.asarray(len(segments), dtype=np.int32),
     }
     for idx, seg in enumerate(segments):
         arrays[f"seg_{idx}_id"] = np.asarray(seg.segment_id)
+        arrays[f"seg_{idx}_format_version"] = np.asarray(versions[idx], dtype=np.int32)
         arrays[f"seg_{idx}_zyx"] = seg.zyx.astype(np.float32)
         arrays[f"seg_{idx}_valid"] = np.packbits(seg.valid, axis=-1)
         arrays[f"seg_{idx}_shape"] = np.asarray(seg.valid.shape, dtype=np.int32)
         arrays[f"seg_{idx}_ink"] = seg.ink_state.astype(np.int8)
         arrays[f"seg_{idx}_bbox_lo"] = seg.bbox_lo.astype(np.float32)
         arrays[f"seg_{idx}_bbox_hi"] = seg.bbox_hi.astype(np.float32)
-    tmp_path = path.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp_path, **arrays)
-    tmp_path.replace(path)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp.npz", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as tmp_fh:
+            np.savez_compressed(tmp_fh, **arrays)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def mmap_mesh_segments(cache_path: str | Path) -> list[MeshSegment]:
     """Mesh segments of a cache, memory-mapped from an uncompressed sidecar directory.
 
-    ``<cache>.mmap/`` holds one ``.npy`` per array (spatial index included) and is
-    written once from the compressed cache, atomically. Segments loaded this way are
-    read-only and pickle by path (see ``MeshSegment.__getstate__``).
+    Each archive build maps to its own immutable ``<cache>.mmap/builds/<fingerprint>/``
+    directory derived from the open archive handle, so concurrent upgrades and pickled
+    worker segments always observe matching metadata and arrays.
     """
     import shutil
     import tempfile
 
     cache_path = Path(cache_path)
     root = cache_path.with_name(cache_path.name + ".mmap")
-    if not (root / "segments.json").is_file():
-        segments = load_mesh_segments_cache(cache_path)
-        tmp = Path(tempfile.mkdtemp(prefix=root.name + ".", dir=root.parent))
-        records = []
-        for idx, seg in enumerate(segments):
-            directory = tmp / f"{idx:05d}"
-            directory.mkdir()
-            for name in MeshSegment._MAPPED:
-                np.save(directory / f"{name}.npy", np.ascontiguousarray(getattr(seg, name)))
-            records.append(dict(segment_id=seg.segment_id, bbox_lo=seg.bbox_lo.tolist(), bbox_hi=seg.bbox_hi.tolist(),
-                                has_ink=seg.has_ink, tile_size=seg.tile_size, n_valid_points=seg.n_valid_points,
-                                n_ink_points=seg.n_ink_points))
-        (tmp / "segments.json").write_text(json.dumps(records))
-        del segments
-        try:
-            tmp.rename(root)
-        except OSError:  # another process finished it first
-            shutil.rmtree(tmp, ignore_errors=True)
-    records = json.loads((root / "segments.json").read_text())
+    builds_root = root / "builds"
+    with open(cache_path, "rb") as fh:
+        fingerprint = _npz_content_fingerprint(fh)
+        build_dir = builds_root / fingerprint
+        if not (build_dir / "segments.json").is_file():
+            segments = load_mesh_segments_cache(fh)
+            builds_root.mkdir(parents=True, exist_ok=True)
+            tmp = Path(tempfile.mkdtemp(prefix=fingerprint + ".", dir=builds_root))
+            records = []
+            for idx, seg in enumerate(segments):
+                directory = tmp / f"{idx:05d}"
+                directory.mkdir()
+                for name in MeshSegment._MAPPED:
+                    np.save(directory / f"{name}.npy", np.ascontiguousarray(getattr(seg, name)))
+                records.append(dict(
+                    segment_id=seg.segment_id,
+                    bbox_lo=seg.bbox_lo.tolist(),
+                    bbox_hi=seg.bbox_hi.tolist(),
+                    has_ink=seg.has_ink,
+                    tile_size=seg.tile_size,
+                    n_valid_points=seg.n_valid_points,
+                    n_ink_points=seg.n_ink_points,
+                ))
+            records_json = json.dumps(records)
+            (tmp / "segments.json").write_text(records_json, encoding="utf-8")
+            del segments
+            try:
+                tmp.rename(build_dir)
+            except OSError:
+                shutil.rmtree(tmp, ignore_errors=True)
+            if not (root / "segments.json").is_file():
+                try:
+                    _atomic_write_text(root / "segments.json", records_json)
+                except OSError:
+                    pass
+
+    records = json.loads((build_dir / "segments.json").read_text(encoding="utf-8"))
     segments = []
     for idx, record in enumerate(records):
-        directory = root / f"{idx:05d}"
+        directory = build_dir / f"{idx:05d}"
         arrays = {name: np.load(directory / f"{name}.npy", mmap_mode="r") for name in MeshSegment._MAPPED}
         segments.append(MeshSegment(
-            segment_id=record["segment_id"], bbox_lo=np.asarray(record["bbox_lo"], np.float32),
-            bbox_hi=np.asarray(record["bbox_hi"], np.float32), has_ink=record["has_ink"],
-            tile_size=record["tile_size"], n_valid_points=record["n_valid_points"],
-            n_ink_points=record["n_ink_points"], mmap_dir=str(directory), **arrays))
+            segment_id=record["segment_id"],
+            bbox_lo=np.asarray(record["bbox_lo"], np.float32),
+            bbox_hi=np.asarray(record["bbox_hi"], np.float32),
+            has_ink=record["has_ink"],
+            tile_size=record["tile_size"],
+            n_valid_points=record["n_valid_points"],
+            n_ink_points=record["n_ink_points"],
+            mmap_dir=str(directory),
+            **arrays,
+        ))
     return segments
 
 
-def load_mesh_segments_cache(cache_path: str | Path) -> list[MeshSegment]:
-    with np.load(cache_path, allow_pickle=False) as data:
+def _load_mesh_segments_and_versions(cache_source: Any) -> tuple[list[MeshSegment], list[int]]:
+    with np.load(cache_source, allow_pickle=False) as data:
         n_segments = int(data["n_segments"])
+        default_ver = int(data["cache_format_version"]) if "cache_format_version" in data.files else 1
         segments: list[MeshSegment] = []
+        versions: list[int] = []
         for idx in range(n_segments):
             shape = tuple(int(v) for v in data[f"seg_{idx}_shape"])
             valid = np.unpackbits(data[f"seg_{idx}_valid"], axis=-1)[:, :shape[1]].astype(bool)
@@ -681,6 +801,8 @@ def load_mesh_segments_cache(cache_path: str | Path) -> list[MeshSegment]:
             ink_state = data[f"seg_{idx}_ink"].astype(np.int8)
             bbox_lo = data[f"seg_{idx}_bbox_lo"].astype(np.float32)
             bbox_hi = data[f"seg_{idx}_bbox_hi"].astype(np.float32)
+            ver_key = f"seg_{idx}_format_version"
+            seg_ver = int(data[ver_key]) if ver_key in data.files else default_ver
             seg = MeshSegment(
                 segment_id=str(data[f"seg_{idx}_id"]),
                 zyx=zyx,
@@ -692,42 +814,57 @@ def load_mesh_segments_cache(cache_path: str | Path) -> list[MeshSegment]:
             )
             seg.ensure_spatial_index()
             segments.append(seg)
-        return segments
+            versions.append(seg_ver)
+        return segments, versions
 
 
-_METADATA_CACHE: dict[str, dict[str, Any]] = {}
+def load_mesh_segments_cache(cache_path: Any) -> list[MeshSegment]:
+    segments, _ = _load_mesh_segments_and_versions(cache_path)
+    return segments
+
+
+_METADATA_CACHE: dict[Any, dict[str, Any]] = {}
 
 
 def _load_metadata_json(metadata_path: str | Path) -> dict[str, Any]:
-    key = str(metadata_path)
-    if key not in _METADATA_CACHE:
-        if key.startswith(("http://", "https://", "s3://")):
-            parent, _, name = key.rpartition("/")
+    key_str = str(metadata_path)
+    if key_str.startswith(("http://", "https://", "s3://")):
+        cache_key: Any = key_str
+        if cache_key not in _METADATA_CACHE:
+            parent, _, name = key_str.rpartition("/")
             text = ObjectStore(parent, auth=None).read(name)
             if text is None:
-                raise FileNotFoundError(key)
-        else:
-            text = Path(key).read_text(encoding="utf-8")
-        _METADATA_CACHE[key] = json.loads(text)
-    return _METADATA_CACHE[key]
+                raise FileNotFoundError(key_str)
+            _METADATA_CACHE[cache_key] = json.loads(text)
+        return _METADATA_CACHE[cache_key]
+
+    local_path = Path(key_str)
+    st = local_path.stat()
+    cache_key = (key_str, st.st_mtime_ns, st.st_size)
+    if cache_key not in _METADATA_CACHE:
+        _METADATA_CACHE[cache_key] = json.loads(local_path.read_text(encoding="utf-8"))
+    return _METADATA_CACHE[cache_key]
 
 
-def _is_current_mesh_cache(cache_path: Path) -> bool:
+def _inspect_mesh_cache_versions(cache_path: Path) -> tuple[bool, dict[str, int]] | None:
     if not cache_path.is_file():
-        return False
+        return None
     try:
         with np.load(cache_path, allow_pickle=False) as data:
-            return "cache_format_version" in data.files and int(data["cache_format_version"]) == MESH_CACHE_FORMAT_VERSION
+            n_segments = int(data["n_segments"])
+            top_ver = int(data["cache_format_version"]) if "cache_format_version" in data.files else 1
+            seg_versions: dict[str, int] = {}
+            for idx in range(n_segments):
+                sid = str(data[f"seg_{idx}_id"])
+                vkey = f"seg_{idx}_format_version"
+                seg_versions[sid] = int(data[vkey]) if vkey in data.files else top_ver
+            is_complete_v2 = (
+                top_ver >= MESH_CACHE_FORMAT_VERSION
+                and all(v >= MESH_CACHE_FORMAT_VERSION for v in seg_versions.values())
+            )
+            return is_complete_v2, seg_versions
     except Exception:
-        return False
-
-
-def _invalidate_stale_mmap_sidecar(cache_path: Path) -> None:
-    import shutil
-
-    sidecar = cache_path.with_name(cache_path.name + ".mmap")
-    if sidecar.exists():
-        shutil.rmtree(sidecar, ignore_errors=True)
+        return None
 
 
 def _resolve_metadata_path(
@@ -766,36 +903,35 @@ def load_or_build_volume_meshes(
     s3_storage_options: dict[str, Any] | None = None,
 ) -> list[MeshSegment]:
     """Load pre-cached MeshSegments for a volume, or build & cache them from metadata.json."""
-    resolved_metadata = _resolve_metadata_path(metadata_path, cache_dir)
-
-    if mesh_cache_path is not None and Path(mesh_cache_path).is_file():
-        explicit_cache = Path(mesh_cache_path)
-        if _is_current_mesh_cache(explicit_cache) or resolved_metadata is None:
-            return mmap_mesh_segments(explicit_cache)
-        _invalidate_stale_mmap_sidecar(explicit_cache)
-
     parsed_sample, parsed_vol = parse_sample_and_volume_id(volume_path)
     sample_id = sample_id or parsed_sample
     volume_id = volume_id or parsed_vol
-    if not volume_id:
-        return []
 
     cache_file: Path | None = None
     if mesh_cache_path is not None:
         cache_file = Path(mesh_cache_path)
-    elif cache_dir is not None:
+    elif cache_dir is not None and volume_id:
         prefix = f"{sample_id}_{volume_id}" if sample_id else volume_id
         cache_file = Path(cache_dir) / f"{prefix}_scale{int(volume_scale)}.npz"
 
-    if cache_file is not None and cache_file.is_file():
-        if _is_current_mesh_cache(cache_file) or resolved_metadata is None:
-            return mmap_mesh_segments(cache_file)
-        _invalidate_stale_mmap_sidecar(cache_file)
+    cache_state = _inspect_mesh_cache_versions(cache_file) if cache_file is not None else None
+    has_existing_cache = cache_state is not None
+    if cache_state is not None and cache_state[0]:
+        return mmap_mesh_segments(cache_file)  # type: ignore[arg-type]
 
-    if resolved_metadata is None:
+    resolved_metadata = _resolve_metadata_path(metadata_path, cache_dir)
+    if not volume_id or resolved_metadata is None:
+        if has_existing_cache and cache_file is not None:
+            return mmap_mesh_segments(cache_file)
         return []
 
-    metadata = _load_metadata_json(resolved_metadata)
+    try:
+        metadata = _load_metadata_json(resolved_metadata)
+    except Exception:
+        if has_existing_cache and cache_file is not None:
+            return mmap_mesh_segments(cache_file)
+        raise
+
     raw_samples = metadata.get("samples", {})
     samples_iter = raw_samples.values() if isinstance(raw_samples, Mapping) else raw_samples
 
@@ -819,6 +955,8 @@ def load_or_build_volume_meshes(
                 break
 
     if target_sample is None:
+        if has_existing_cache and cache_file is not None:
+            return mmap_mesh_segments(cache_file)
         return []
 
     scale0_shape = None
@@ -864,9 +1002,11 @@ def load_or_build_volume_meshes(
             return f"s3://vesuvius-challenge-open-data/{rel_path}"
         return None
 
-    def _build_one_segment(seg: dict[str, Any]) -> MeshSegment | None:
+    existing_versions = cache_state[1] if cache_state is not None else {}
+
+    def _build_one_segment(seg: dict[str, Any]) -> tuple[str, str, MeshSegment | None]:
         if not isinstance(seg, Mapping):
-            return None
+            return ("skip", "", None)
         seg_id = str(seg.get("id", "unknown"))
         orig_vol = str(seg.get("original_volume_id", ""))
         reps = list(seg.get("data") or seg.get("representations") or [])
@@ -907,7 +1047,10 @@ def load_or_build_volume_meshes(
                 transform_matrix = transforms_to_target[orig_vol]
 
         if tif_url is None:
-            return None
+            return ("skip", seg_id, None)
+
+        if existing_versions.get(seg_id, 0) >= MESH_CACHE_FORMAT_VERSION:
+            return ("already_v2", seg_id, None)
 
         base_url = str(tif_url).rstrip("/")
         try:
@@ -915,14 +1058,16 @@ def load_or_build_volume_meshes(
             y_arr = _read_tiff(f"{base_url}/y.tif", s3_storage_options)
             z_arr = _read_tiff(f"{base_url}/z.tif", s3_storage_options)
         except Exception:
-            return None
+            return ("error", seg_id, None)
 
+        has_ink_rep = False
         ink_arr = sup_arr = None
         for rep in reps:
             if isinstance(rep, Mapping) and rep.get("type") == "ink-labels":
                 ink_base = _extract_s3_url(rep)
                 if not ink_base:
                     continue
+                has_ink_rep = True
                 try:
                     ink_arr = _open_ink_zarr_level(f"{ink_base}/inklabels.zarr", "4", s3_storage_options)
                     sup_arr = _open_ink_zarr_level(f"{ink_base}/supervision.zarr", "4", s3_storage_options)
@@ -931,7 +1076,20 @@ def load_or_build_volume_meshes(
                 if ink_arr is not None and sup_arr is not None:
                     break
 
-        return build_mesh_segment_from_arrays(
+        if has_ink_rep and (ink_arr is None or sup_arr is None):
+            built_no_ink = build_mesh_segment_from_arrays(
+                seg_id,
+                x_arr,
+                y_arr,
+                z_arr,
+                scale0_shape,
+                selected_shape,
+                transform_matrix=transform_matrix,
+                coordinate_scale=coord_scale,
+            )
+            return ("ink_error", seg_id, built_no_ink)
+
+        built = build_mesh_segment_from_arrays(
             seg_id,
             x_arr,
             y_arr,
@@ -943,23 +1101,112 @@ def load_or_build_volume_meshes(
             inklabels=ink_arr,
             supervision=sup_arr,
         )
+        return ("ok", seg_id, built)
 
     raw_segs = target_sample.get("segments") or {}
     raw_segments = list(raw_segs.values()) if isinstance(raw_segs, Mapping) else list(raw_segs)
-    segments: list[MeshSegment] = []
+    results: list[tuple[str, str, MeshSegment | None]] = []
     if raw_segments:
         from concurrent.futures import ThreadPoolExecutor
 
         with ThreadPoolExecutor(max_workers=min(16, len(raw_segments))) as pool:
-            for built in pool.map(_build_one_segment, raw_segments):
-                if built is not None:
-                    segments.append(built)
+            results = list(pool.map(_build_one_segment, raw_segments))
 
-    if cache_file is not None:
-        try:
-            _invalidate_stale_mmap_sidecar(cache_file)
-            save_mesh_segments_cache(cache_file, segments)
+    if has_existing_cache and cache_file is not None:
+        had_upgrade_failure = any(status in ("error", "ink_error") for status, _, _ in results)
+        rebuilt_by_id = {
+            sid: seg for status, sid, seg in results if status == "ok" and seg is not None
+        }
+        dropped_existing = any(
+            status == "ok" and seg is None and sid in existing_versions
+            for status, sid, seg in results
+        )
+        if had_upgrade_failure or dropped_existing or not rebuilt_by_id:
             return mmap_mesh_segments(cache_file)
+
+        try:
+            with _mesh_cache_lock(cache_file):
+                disk_segs, disk_vers = _load_mesh_segments_and_versions(cache_file)
+                disk_by_id = {s.segment_id: (s, v) for s, v in zip(disk_segs, disk_vers)}
+                for sid, new_seg in rebuilt_by_id.items():
+                    old_entry = disk_by_id.get(sid)
+                    if old_entry is not None and (
+                        ((old_entry[0].ink_state != 0).any() and not (new_seg.ink_state != 0).any())
+                        or ((old_entry[0].ink_state == 1).any() and not (new_seg.ink_state == 1).any())
+                    ):
+                        return mmap_mesh_segments(cache_file)
+
+                merged_segs: list[MeshSegment] = []
+                merged_vers: list[int] = []
+                seen_ids: set[str] = set()
+                for old_seg, old_ver in zip(disk_segs, disk_vers):
+                    sid = old_seg.segment_id
+                    seen_ids.add(sid)
+                    if sid in rebuilt_by_id and old_ver < MESH_CACHE_FORMAT_VERSION:
+                        merged_segs.append(rebuilt_by_id[sid])
+                        merged_vers.append(MESH_CACHE_FORMAT_VERSION)
+                    else:
+                        merged_segs.append(old_seg)
+                        merged_vers.append(old_ver)
+                for status, sid, new_seg in results:
+                    if status == "ok" and new_seg is not None and sid not in seen_ids:
+                        seen_ids.add(sid)
+                        merged_segs.append(new_seg)
+                        merged_vers.append(MESH_CACHE_FORMAT_VERSION)
+
+                save_mesh_segments_cache(cache_file, merged_segs, segment_versions=merged_vers)
+            return mmap_mesh_segments(cache_file)
+        except OSError:
+            return mmap_mesh_segments(cache_file)
+
+    segments: list[MeshSegment] = []
+    segment_versions: list[int] = []
+    had_cold_error = False
+    for status, _, seg in results:
+        if status in ("error", "ink_error"):
+            had_cold_error = True
+        if seg is not None:
+            segments.append(seg)
+            segment_versions.append(1 if status == "ink_error" else MESH_CACHE_FORMAT_VERSION)
+
+    if cache_file is not None and (segments or not had_cold_error):
+        try:
+            with _mesh_cache_lock(cache_file):
+                if had_cold_error and segment_versions:
+                    segment_versions = [1] * len(segments)
+                if cache_file.is_file():
+                    disk_segs, disk_vers = _load_mesh_segments_and_versions(cache_file)
+                    if had_cold_error and disk_segs:
+                        pass
+                    else:
+                        new_by_id = {
+                            s.segment_id: (s, v) for s, v in zip(segments, segment_versions)
+                        }
+                        merged_segs = []
+                        merged_vers = []
+                        seen: set[str] = set()
+                        for old_seg, old_ver in zip(disk_segs, disk_vers):
+                            sid = old_seg.segment_id
+                            seen.add(sid)
+                            cand = new_by_id.get(sid)
+                            if cand is not None and cand[1] > old_ver and not (
+                                (old_seg.ink_state != 0).any() and not (cand[0].ink_state != 0).any()
+                            ):
+                                merged_segs.append(cand[0])
+                                merged_vers.append(cand[1])
+                            else:
+                                merged_segs.append(old_seg)
+                                merged_vers.append(old_ver)
+                        for s, v in zip(segments, segment_versions):
+                            if s.segment_id not in seen:
+                                seen.add(s.segment_id)
+                                merged_segs.append(s)
+                                merged_vers.append(v)
+                        save_mesh_segments_cache(cache_file, merged_segs, segment_versions=merged_vers)
+                elif not had_cold_error or segments:
+                    save_mesh_segments_cache(cache_file, segments, segment_versions=segment_versions)
+            if cache_file.is_file():
+                return mmap_mesh_segments(cache_file)
         except OSError:
             pass
     return segments
