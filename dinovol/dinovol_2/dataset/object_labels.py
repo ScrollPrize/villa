@@ -536,48 +536,94 @@ def build_mesh_segment_from_arrays(
     supervision: np.ndarray | None = None,
 ) -> MeshSegment | None:
     """Convert scale-0 (x, y, z) tifxyz arrays and optional ink/supervision masks into a MeshSegment."""
-    x = x_scale0.astype(np.float64)
-    y = y_scale0.astype(np.float64)
-    z = z_scale0.astype(np.float64)
-    valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(z) & (x >= 0.0) & (y >= 0.0) & (z >= 0.0)
-    valid &= ~((x == 0.0) & (y == 0.0) & (z == 0.0))
-    if not valid.any():
+    if x_scale0.ndim != 2:
+        x_scale0 = np.asarray(x_scale0)
+        y_scale0 = np.asarray(y_scale0)
+        z_scale0 = np.asarray(z_scale0)
+    h, w = x_scale0.shape
+    if h == 0 or w == 0:
         return None
 
-    if coordinate_scale != 1.0:
-        x = np.where(valid, x * coordinate_scale, np.nan)
-        y = np.where(valid, y * coordinate_scale, np.nan)
-        z = np.where(valid, z * coordinate_scale, np.nan)
+    row_step = max(1, min(h, (2 * 1024 * 1024) // max(1, w)))
+    mat = np.asarray(transform_matrix, dtype=np.float64) if transform_matrix is not None else None
 
-    xyz = np.stack([x, y, z], axis=-1)
-    if transform_matrix is not None:
-        mat = np.asarray(transform_matrix, dtype=np.float64)
-        valid_pts = xyz[valid]
-        transformed = valid_pts @ mat[:, :3].T + mat[:, 3]
-        xyz = np.full_like(xyz, np.nan)
-        xyz[valid] = transformed
-
-    valid_xyz = xyz[valid]
     if scale0_shape is None:
-        max_zyx = xyz_to_zyx(valid_xyz).max(axis=0)
-        scale0_shape = tuple(int(np.ceil(v)) + 2 for v in max_zyx)
+        max_zyx = np.full(3, -np.inf, dtype=np.float64)
+        found_any = False
+        for r0 in range(0, h, row_step):
+            r1 = min(h, r0 + row_step)
+            xc = x_scale0[r0:r1].astype(np.float64, copy=False)
+            yc = y_scale0[r0:r1].astype(np.float64, copy=False)
+            zc = z_scale0[r0:r1].astype(np.float64, copy=False)
+            v = (
+                np.isfinite(xc)
+                & np.isfinite(yc)
+                & np.isfinite(zc)
+                & (xc >= 0.0)
+                & (yc >= 0.0)
+                & (zc >= 0.0)
+                & ~((xc == 0.0) & (yc == 0.0) & (zc == 0.0))
+            )
+            if not v.any():
+                continue
+            pts = np.stack([xc[v], yc[v], zc[v]], axis=-1)
+            if coordinate_scale != 1.0:
+                pts *= coordinate_scale
+            if mat is not None:
+                pts = pts @ mat[:, :3].T + mat[:, 3]
+            max_zyx = np.maximum(max_zyx, xyz_to_zyx(pts).max(axis=0))
+            found_any = True
+        if not found_any:
+            return None
+        scale0_shape = tuple(int(np.ceil(val)) + 2 for val in max_zyx)
+
     if selected_shape is None:
         selected_shape = scale0_shape
-    mapped_zyx = map_scale0_voxel_centers(xyz_to_zyx(valid_xyz), scale0_shape, selected_shape).astype(np.float32)
-    in_bounds = np.all((mapped_zyx >= 0.0) & (mapped_zyx < np.asarray(selected_shape, dtype=np.float32)), axis=-1)
-    if not in_bounds.any():
+    sel_bounds = np.asarray(selected_shape, dtype=np.float32)
+
+    full_zyx = np.full((h, w, 3), np.nan, dtype=np.float32)
+    final_valid = np.zeros((h, w), dtype=bool)
+    bbox_lo = np.full(3, np.inf, dtype=np.float32)
+    bbox_hi = np.full(3, -np.inf, dtype=np.float32)
+    any_kept = False
+
+    for r0 in range(0, h, row_step):
+        r1 = min(h, r0 + row_step)
+        xc = x_scale0[r0:r1].astype(np.float64, copy=False)
+        yc = y_scale0[r0:r1].astype(np.float64, copy=False)
+        zc = z_scale0[r0:r1].astype(np.float64, copy=False)
+        v = (
+            np.isfinite(xc)
+            & np.isfinite(yc)
+            & np.isfinite(zc)
+            & (xc >= 0.0)
+            & (yc >= 0.0)
+            & (zc >= 0.0)
+            & ~((xc == 0.0) & (yc == 0.0) & (zc == 0.0))
+        )
+        if not v.any():
+            continue
+        pts = np.stack([xc[v], yc[v], zc[v]], axis=-1)
+        if coordinate_scale != 1.0:
+            pts *= coordinate_scale
+        if mat is not None:
+            pts = pts @ mat[:, :3].T + mat[:, 3]
+        mapped = map_scale0_voxel_centers(xyz_to_zyx(pts), scale0_shape, selected_shape).astype(np.float32)
+        del pts
+        in_bounds = np.all((mapped >= 0.0) & (mapped < sel_bounds), axis=-1)
+        if not in_bounds.any():
+            continue
+        any_kept = True
+        kept_zyx = mapped[in_bounds]
+        bbox_lo = np.minimum(bbox_lo, kept_zyx.min(axis=0))
+        bbox_hi = np.maximum(bbox_hi, kept_zyx.max(axis=0))
+        kept_idx = np.argwhere(v)[in_bounds]
+        full_zyx[r0 + kept_idx[:, 0], kept_idx[:, 1]] = kept_zyx
+        final_valid[r0 + kept_idx[:, 0], kept_idx[:, 1]] = True
+
+    if not any_kept:
         return None
 
-    full_zyx = np.full(xyz.shape, np.nan, dtype=np.float32)
-    valid_indices = np.argwhere(valid)
-    kept_indices = valid_indices[in_bounds]
-    kept_zyx = mapped_zyx[in_bounds]
-    full_zyx[kept_indices[:, 0], kept_indices[:, 1]] = kept_zyx
-
-    final_valid = np.zeros(x.shape, dtype=bool)
-    final_valid[kept_indices[:, 0], kept_indices[:, 1]] = True
-
-    h, w = x.shape
     ink_state = np.zeros((h, w), dtype=np.int8)
     if inklabels is not None and supervision is not None:
         sup = np.asarray(supervision)
@@ -589,16 +635,14 @@ def build_mesh_segment_from_arrays(
                        np.clip((np.arange(w) * ink.shape[1]) // max(1, w), 0, ink.shape[1] - 1)[None, :]] > 0
         ink_state = np.where(final_valid & sup_grid, np.where(ink_grid, 1, -1), 0).astype(np.int8)
 
-    bbox_lo = kept_zyx.min(axis=0).astype(np.float32)
-    bbox_hi = kept_zyx.max(axis=0).astype(np.float32)
     has_ink = bool((ink_state == 1).any())
     seg = MeshSegment(
         segment_id=str(segment_id),
         zyx=full_zyx,
         valid=final_valid,
         ink_state=ink_state,
-        bbox_lo=bbox_lo,
-        bbox_hi=bbox_hi,
+        bbox_lo=bbox_lo.astype(np.float32, copy=False),
+        bbox_hi=bbox_hi.astype(np.float32, copy=False),
         has_ink=has_ink,
     )
     seg.ensure_spatial_index()
@@ -606,6 +650,22 @@ def build_mesh_segment_from_arrays(
 
 
 MESH_CACHE_FORMAT_VERSION = 2
+_INPROC_LOCK_GUARD = None
+_INPROC_LOCKS: dict[str, Any] = {}
+
+
+def _get_inproc_lock(key: str):
+    import threading
+
+    global _INPROC_LOCK_GUARD
+    if _INPROC_LOCK_GUARD is None:
+        _INPROC_LOCK_GUARD = threading.Lock()
+    with _INPROC_LOCK_GUARD:
+        lk = _INPROC_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _INPROC_LOCKS[key] = lk
+        return lk
 
 
 @contextlib.contextmanager
@@ -615,77 +675,148 @@ def _mesh_cache_lock(cache_path: Path, timeout_sec: float = 30.0):
 
     lock_path = cache_path.with_name(cache_path.name + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout_sec
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    inproc_lock = _get_inproc_lock(str(lock_path.resolve()))
+    wait_rem = max(0.0, deadline - time.monotonic())
+    if not inproc_lock.acquire(timeout=wait_rem):
+        yield False
+        return
+
     fd: int | None = None
-    while True:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()}".encode("ascii"))
-            break
-        except FileExistsError:
-            try:
-                if time.time() - lock_path.stat().st_mtime > 300.0:
-                    lock_path.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.01)
+    os_locked = False
     try:
-        yield
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    os_locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(min(0.01, max(0.001, deadline - time.monotonic())))
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os_locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(min(0.01, max(0.001, deadline - time.monotonic())))
+        yield os_locked
     finally:
         if fd is not None:
+            if os_locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             try:
                 os.close(fd)
             except OSError:
                 pass
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        inproc_lock.release()
 
 
-def _npz_content_fingerprint(fh: Any) -> str:
+def _npz_fingerprint_and_legacy(fh: Any) -> tuple[str, bool]:
     import hashlib
     import zipfile
 
     fh.seek(0)
     digest = hashlib.sha256()
+    has_version = False
     with zipfile.ZipFile(fh, "r") as zf:
         for info in sorted(zf.infolist(), key=lambda item: item.filename):
+            if info.filename == "cache_format_version.npy":
+                has_version = True
             digest.update(f"{info.filename}:{info.CRC:08x}:{info.file_size};".encode("utf-8"))
     fh.seek(0)
-    return digest.hexdigest()[:24]
+    return digest.hexdigest()[:24], (not has_version)
 
 
-def _atomic_write_text(target: Path, text: str) -> None:
-    import os
+def _sidecar_is_complete(sidecar_dir: Path) -> bool:
+    manifest = sidecar_dir / "segments.json"
+    if not manifest.is_file():
+        return False
+    try:
+        records = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(records, list):
+            return False
+        for idx in range(len(records)):
+            if not (sidecar_dir / f"{idx:05d}" / "zyx.npy").is_file():
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _materialize_sidecar_dir(
+    segments: list[MeshSegment],
+    target_dir: Path,
+    fingerprint: str,
+) -> Path:
+    import shutil
     import tempfile
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
-    tmp_path = Path(tmp_name)
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=target_dir.name + ".", dir=target_dir.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp_path, target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
+        records = []
+        for idx, seg in enumerate(segments):
+            seg.ensure_spatial_index()
+            directory = tmp / f"{idx:05d}"
+            directory.mkdir()
+            for name in MeshSegment._MAPPED:
+                np.save(directory / f"{name}.npy", np.ascontiguousarray(getattr(seg, name)))
+            records.append(dict(
+                segment_id=seg.segment_id,
+                bbox_lo=seg.bbox_lo.tolist(),
+                bbox_hi=seg.bbox_hi.tolist(),
+                has_ink=seg.has_ink,
+                tile_size=seg.tile_size,
+                n_valid_points=seg.n_valid_points,
+                n_ink_points=seg.n_ink_points,
+            ))
+        (tmp / ".fingerprint").write_text(fingerprint, encoding="utf-8")
+        (tmp / "segments.json").write_text(json.dumps(records), encoding="utf-8")
+        try:
+            tmp.rename(target_dir)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not _sidecar_is_complete(target_dir):
+                raise
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
         raise
+    return target_dir
 
 
-def save_mesh_segments_cache(
-    cache_path: str | Path,
+def _write_npz_temp(
+    cache_path: Path,
     segments: list[MeshSegment],
     *,
     segment_versions: list[int] | None = None,
-) -> None:
+) -> Path:
     import os
     import tempfile
 
-    path = Path(cache_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
     versions = (
         [int(v) for v in segment_versions]
         if segment_versions is not None
@@ -703,76 +834,119 @@ def save_mesh_segments_cache(
     for idx, seg in enumerate(segments):
         arrays[f"seg_{idx}_id"] = np.asarray(seg.segment_id)
         arrays[f"seg_{idx}_format_version"] = np.asarray(versions[idx], dtype=np.int32)
-        arrays[f"seg_{idx}_zyx"] = seg.zyx.astype(np.float32)
+        arrays[f"seg_{idx}_zyx"] = seg.zyx.astype(np.float32, copy=False)
         arrays[f"seg_{idx}_valid"] = np.packbits(seg.valid, axis=-1)
         arrays[f"seg_{idx}_shape"] = np.asarray(seg.valid.shape, dtype=np.int32)
-        arrays[f"seg_{idx}_ink"] = seg.ink_state.astype(np.int8)
-        arrays[f"seg_{idx}_bbox_lo"] = seg.bbox_lo.astype(np.float32)
-        arrays[f"seg_{idx}_bbox_hi"] = seg.bbox_hi.astype(np.float32)
+        arrays[f"seg_{idx}_ink"] = seg.ink_state.astype(np.int8, copy=False)
+        arrays[f"seg_{idx}_bbox_lo"] = seg.bbox_lo.astype(np.float32, copy=False)
+        arrays[f"seg_{idx}_bbox_hi"] = seg.bbox_hi.astype(np.float32, copy=False)
 
-    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp.npz", dir=path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=cache_path.name + ".", suffix=".tmp.npz", dir=cache_path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as tmp_fh:
             np.savez_compressed(tmp_fh, **arrays)
-        os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
+
+
+def save_mesh_segments_cache(
+    cache_path: str | Path,
+    segments: list[MeshSegment],
+    *,
+    segment_versions: list[int] | None = None,
+) -> None:
+    import os
+
+    path = Path(cache_path)
+    tmp_path = _write_npz_temp(path, segments, segment_versions=segment_versions)
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _publish_archive_with_staged_sidecar(
+    cache_path: Path,
+    segments: list[MeshSegment],
+    *,
+    segment_versions: list[int] | None = None,
+    prefer_alt_sidecar: bool = False,
+) -> None:
+    import os
+
+    tmp_npz = _write_npz_temp(cache_path, segments, segment_versions=segment_versions)
+    try:
+        with open(tmp_npz, "rb") as fh:
+            fingerprint, _ = _npz_fingerprint_and_legacy(fh)
+        root = cache_path.with_name(cache_path.name + ".mmap")
+        alt = cache_path.with_name(f"{cache_path.name}.{fingerprint}.mmap")
+        if not prefer_alt_sidecar and not root.exists():
+            target_sidecar = root
+        elif _sidecar_is_complete(root) and (root / ".fingerprint").is_file() and (
+            (root / ".fingerprint").read_text(encoding="utf-8").strip() == fingerprint
+        ):
+            target_sidecar = root
+        else:
+            target_sidecar = alt
+        if not _sidecar_is_complete(target_sidecar):
+            _materialize_sidecar_dir(segments, target_sidecar, fingerprint)
+        os.replace(tmp_npz, cache_path)
+    except BaseException:
+        tmp_npz.unlink(missing_ok=True)
         raise
 
 
 def mmap_mesh_segments(cache_path: str | Path) -> list[MeshSegment]:
     """Mesh segments of a cache, memory-mapped from an uncompressed sidecar directory.
 
-    Each archive build maps to its own immutable ``<cache>.mmap/builds/<fingerprint>/``
-    directory derived from the open archive handle, so concurrent upgrades and pickled
-    worker segments always observe matching metadata and arrays.
+    Reuses ``<cache>.mmap/`` directly on fresh builds and legacy archives (maintaining
+    layout compatibility with older readers and zero-write warm reads), and isolates
+    upgraded builds in ``<cache>.<fingerprint>.mmap/`` so existing sidecars remain intact.
     """
-    import shutil
-    import tempfile
-
     cache_path = Path(cache_path)
     root = cache_path.with_name(cache_path.name + ".mmap")
-    builds_root = root / "builds"
     with open(cache_path, "rb") as fh:
-        fingerprint = _npz_content_fingerprint(fh)
-        build_dir = builds_root / fingerprint
-        if not (build_dir / "segments.json").is_file():
-            segments = load_mesh_segments_cache(fh)
-            builds_root.mkdir(parents=True, exist_ok=True)
-            tmp = Path(tempfile.mkdtemp(prefix=fingerprint + ".", dir=builds_root))
-            records = []
-            for idx, seg in enumerate(segments):
-                directory = tmp / f"{idx:05d}"
-                directory.mkdir()
-                for name in MeshSegment._MAPPED:
-                    np.save(directory / f"{name}.npy", np.ascontiguousarray(getattr(seg, name)))
-                records.append(dict(
-                    segment_id=seg.segment_id,
-                    bbox_lo=seg.bbox_lo.tolist(),
-                    bbox_hi=seg.bbox_hi.tolist(),
-                    has_ink=seg.has_ink,
-                    tile_size=seg.tile_size,
-                    n_valid_points=seg.n_valid_points,
-                    n_ink_points=seg.n_ink_points,
-                ))
-            records_json = json.dumps(records)
-            (tmp / "segments.json").write_text(records_json, encoding="utf-8")
-            del segments
-            try:
-                tmp.rename(build_dir)
-            except OSError:
-                shutil.rmtree(tmp, ignore_errors=True)
-            if not (root / "segments.json").is_file():
-                try:
-                    _atomic_write_text(root / "segments.json", records_json)
-                except OSError:
-                    pass
+        fingerprint, is_legacy = _npz_fingerprint_and_legacy(fh)
+        alt = cache_path.with_name(f"{cache_path.name}.{fingerprint}.mmap")
+        chosen_dir: Path | None = None
 
-    records = json.loads((build_dir / "segments.json").read_text(encoding="utf-8"))
+        if _sidecar_is_complete(root):
+            fp_file = root / ".fingerprint"
+            if fp_file.is_file():
+                if fp_file.read_text(encoding="utf-8").strip() == fingerprint:
+                    chosen_dir = root
+            elif is_legacy:
+                chosen_dir = root
+
+        if chosen_dir is None and _sidecar_is_complete(alt):
+            chosen_dir = alt
+
+        if chosen_dir is None:
+            segments = load_mesh_segments_cache(fh)
+            target = root if not root.exists() else alt
+            try:
+                chosen_dir = _materialize_sidecar_dir(segments, target, fingerprint)
+            except OSError:
+                if target == root and root.exists():
+                    fp_file = root / ".fingerprint"
+                    if _sidecar_is_complete(root) and fp_file.is_file() and (
+                        fp_file.read_text(encoding="utf-8").strip() == fingerprint
+                    ):
+                        chosen_dir = root
+                    else:
+                        chosen_dir = _materialize_sidecar_dir(segments, alt, fingerprint)
+                else:
+                    raise
+            del segments
+
+    records = json.loads((chosen_dir / "segments.json").read_text(encoding="utf-8"))
     segments = []
     for idx, record in enumerate(records):
-        directory = build_dir / f"{idx:05d}"
+        directory = chosen_dir / f"{idx:05d}"
         arrays = {name: np.load(directory / f"{name}.npy", mmap_mode="r") for name in MeshSegment._MAPPED}
         segments.append(MeshSegment(
             segment_id=record["segment_id"],
@@ -816,6 +990,71 @@ def _load_mesh_segments_and_versions(cache_source: Any) -> tuple[list[MeshSegmen
             segments.append(seg)
             versions.append(seg_ver)
         return segments, versions
+
+
+def _safe_warm_load(cache_path: Path) -> list[MeshSegment]:
+    try:
+        return mmap_mesh_segments(cache_path)
+    except OSError:
+        return load_mesh_segments_cache(cache_path)
+
+
+def _merge_disk_and_rebuilt_segments(
+    cache_path: Path,
+    rebuilt_by_id: Mapping[str, MeshSegment],
+    extra_ordered: list[tuple[str, MeshSegment]],
+) -> tuple[list[MeshSegment], list[int], bool] | None:
+    """Merge rebuilt v2 segments into `cache_path` without decompressing replaced `zyx` arrays."""
+    with np.load(cache_path, allow_pickle=False) as data:
+        n_segments = int(data["n_segments"])
+        default_ver = int(data["cache_format_version"]) if "cache_format_version" in data.files else 1
+        merged_segs: list[MeshSegment] = []
+        merged_vers: list[int] = []
+        seen_ids: set[str] = set()
+        changed = False
+        for idx in range(n_segments):
+            sid = str(data[f"seg_{idx}_id"])
+            seen_ids.add(sid)
+            ver_key = f"seg_{idx}_format_version"
+            old_ver = int(data[ver_key]) if ver_key in data.files else default_ver
+            if sid in rebuilt_by_id and old_ver < MESH_CACHE_FORMAT_VERSION:
+                new_seg = rebuilt_by_id[sid]
+                old_ink = data[f"seg_{idx}_ink"].astype(np.int8, copy=False)
+                if ((old_ink != 0).any() and not (new_seg.ink_state != 0).any()) or (
+                    (old_ink == 1).any() and not (new_seg.ink_state == 1).any()
+                ):
+                    return None
+                del old_ink
+                merged_segs.append(new_seg)
+                merged_vers.append(MESH_CACHE_FORMAT_VERSION)
+                changed = True
+            else:
+                shape = tuple(int(v) for v in data[f"seg_{idx}_shape"])
+                valid = np.unpackbits(data[f"seg_{idx}_valid"], axis=-1)[:, :shape[1]].astype(bool)
+                zyx = data[f"seg_{idx}_zyx"].astype(np.float32)
+                ink_state = data[f"seg_{idx}_ink"].astype(np.int8)
+                bbox_lo = data[f"seg_{idx}_bbox_lo"].astype(np.float32)
+                bbox_hi = data[f"seg_{idx}_bbox_hi"].astype(np.float32)
+                old_seg = MeshSegment(
+                    segment_id=sid,
+                    zyx=zyx,
+                    valid=valid,
+                    ink_state=ink_state,
+                    bbox_lo=bbox_lo,
+                    bbox_hi=bbox_hi,
+                    has_ink=bool((ink_state == 1).any()),
+                )
+                old_seg.ensure_spatial_index()
+                merged_segs.append(old_seg)
+                merged_vers.append(old_ver)
+
+    for sid, new_seg in extra_ordered:
+        if sid not in seen_ids:
+            seen_ids.add(sid)
+            merged_segs.append(new_seg)
+            merged_vers.append(MESH_CACHE_FORMAT_VERSION)
+            changed = True
+    return merged_segs, merged_vers, changed
 
 
 def load_mesh_segments_cache(cache_path: Any) -> list[MeshSegment]:
@@ -1057,7 +1296,7 @@ def load_or_build_volume_meshes(
             x_arr = _read_tiff(f"{base_url}/x.tif", s3_storage_options)
             y_arr = _read_tiff(f"{base_url}/y.tif", s3_storage_options)
             z_arr = _read_tiff(f"{base_url}/z.tif", s3_storage_options)
-        except Exception:
+        except (Exception, MemoryError):
             return ("error", seg_id, None)
 
         has_ink_rep = False
@@ -1071,13 +1310,26 @@ def load_or_build_volume_meshes(
                 try:
                     ink_arr = _open_ink_zarr_level(f"{ink_base}/inklabels.zarr", "4", s3_storage_options)
                     sup_arr = _open_ink_zarr_level(f"{ink_base}/supervision.zarr", "4", s3_storage_options)
-                except Exception:
+                except (Exception, MemoryError):
                     ink_arr = sup_arr = None
                 if ink_arr is not None and sup_arr is not None:
                     break
 
-        if has_ink_rep and (ink_arr is None or sup_arr is None):
-            built_no_ink = build_mesh_segment_from_arrays(
+        try:
+            if has_ink_rep and (ink_arr is None or sup_arr is None):
+                built_no_ink = build_mesh_segment_from_arrays(
+                    seg_id,
+                    x_arr,
+                    y_arr,
+                    z_arr,
+                    scale0_shape,
+                    selected_shape,
+                    transform_matrix=transform_matrix,
+                    coordinate_scale=coord_scale,
+                )
+                return ("ink_error", seg_id, built_no_ink)
+
+            built = build_mesh_segment_from_arrays(
                 seg_id,
                 x_arr,
                 y_arr,
@@ -1086,22 +1338,14 @@ def load_or_build_volume_meshes(
                 selected_shape,
                 transform_matrix=transform_matrix,
                 coordinate_scale=coord_scale,
+                inklabels=ink_arr,
+                supervision=sup_arr,
             )
-            return ("ink_error", seg_id, built_no_ink)
-
-        built = build_mesh_segment_from_arrays(
-            seg_id,
-            x_arr,
-            y_arr,
-            z_arr,
-            scale0_shape,
-            selected_shape,
-            transform_matrix=transform_matrix,
-            coordinate_scale=coord_scale,
-            inklabels=ink_arr,
-            supervision=sup_arr,
-        )
-        return ("ok", seg_id, built)
+            return ("ok", seg_id, built)
+        except (Exception, MemoryError):
+            return ("error", seg_id, None)
+        finally:
+            del x_arr, y_arr, z_arr, ink_arr, sup_arr
 
     raw_segs = target_sample.get("segments") or {}
     raw_segments = list(raw_segs.values()) if isinstance(raw_segs, Mapping) else list(raw_segs)
@@ -1109,8 +1353,13 @@ def load_or_build_volume_meshes(
     if raw_segments:
         from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=min(16, len(raw_segments))) as pool:
-            results = list(pool.map(_build_one_segment, raw_segments))
+        try:
+            with ThreadPoolExecutor(max_workers=min(16, len(raw_segments))) as pool:
+                results = list(pool.map(_build_one_segment, raw_segments))
+        except (Exception, MemoryError):
+            if has_existing_cache and cache_file is not None:
+                return mmap_mesh_segments(cache_file)
+            raise
 
     if has_existing_cache and cache_file is not None:
         had_upgrade_failure = any(status in ("error", "ink_error") for status, _, _ in results)
@@ -1122,42 +1371,34 @@ def load_or_build_volume_meshes(
             for status, sid, seg in results
         )
         if had_upgrade_failure or dropped_existing or not rebuilt_by_id:
-            return mmap_mesh_segments(cache_file)
+            del results, rebuilt_by_id
+            return _safe_warm_load(cache_file)
 
         try:
-            with _mesh_cache_lock(cache_file):
-                disk_segs, disk_vers = _load_mesh_segments_and_versions(cache_file)
-                disk_by_id = {s.segment_id: (s, v) for s, v in zip(disk_segs, disk_vers)}
-                for sid, new_seg in rebuilt_by_id.items():
-                    old_entry = disk_by_id.get(sid)
-                    if old_entry is not None and (
-                        ((old_entry[0].ink_state != 0).any() and not (new_seg.ink_state != 0).any())
-                        or ((old_entry[0].ink_state == 1).any() and not (new_seg.ink_state == 1).any())
-                    ):
-                        return mmap_mesh_segments(cache_file)
-
-                merged_segs: list[MeshSegment] = []
-                merged_vers: list[int] = []
-                seen_ids: set[str] = set()
-                for old_seg, old_ver in zip(disk_segs, disk_vers):
-                    sid = old_seg.segment_id
-                    seen_ids.add(sid)
-                    if sid in rebuilt_by_id and old_ver < MESH_CACHE_FORMAT_VERSION:
-                        merged_segs.append(rebuilt_by_id[sid])
-                        merged_vers.append(MESH_CACHE_FORMAT_VERSION)
-                    else:
-                        merged_segs.append(old_seg)
-                        merged_vers.append(old_ver)
-                for status, sid, new_seg in results:
-                    if status == "ok" and new_seg is not None and sid not in seen_ids:
-                        seen_ids.add(sid)
-                        merged_segs.append(new_seg)
-                        merged_vers.append(MESH_CACHE_FORMAT_VERSION)
-
-                save_mesh_segments_cache(cache_file, merged_segs, segment_versions=merged_vers)
-            return mmap_mesh_segments(cache_file)
-        except OSError:
-            return mmap_mesh_segments(cache_file)
+            with _mesh_cache_lock(cache_file) as locked:
+                if not locked:
+                    del results, rebuilt_by_id
+                    return _safe_warm_load(cache_file)
+                extra_ordered = [
+                    (sid, seg) for status, sid, seg in results if status == "ok" and seg is not None
+                ]
+                merged_res = _merge_disk_and_rebuilt_segments(cache_file, rebuilt_by_id, extra_ordered)
+                if merged_res is None:
+                    del results, rebuilt_by_id, extra_ordered
+                    return _safe_warm_load(cache_file)
+                merged_segs, merged_vers, changed = merged_res
+                del results, rebuilt_by_id, extra_ordered
+                if changed:
+                    _publish_archive_with_staged_sidecar(
+                        cache_file,
+                        merged_segs,
+                        segment_versions=merged_vers,
+                        prefer_alt_sidecar=True,
+                    )
+                del merged_segs, merged_vers
+            return _safe_warm_load(cache_file)
+        except (OSError, MemoryError):
+            return _safe_warm_load(cache_file)
 
     segments: list[MeshSegment] = []
     segment_versions: list[int] = []
@@ -1171,44 +1412,58 @@ def load_or_build_volume_meshes(
 
     if cache_file is not None and (segments or not had_cold_error):
         try:
-            with _mesh_cache_lock(cache_file):
-                if had_cold_error and segment_versions:
-                    segment_versions = [1] * len(segments)
-                if cache_file.is_file():
-                    disk_segs, disk_vers = _load_mesh_segments_and_versions(cache_file)
-                    if had_cold_error and disk_segs:
-                        pass
-                    else:
-                        new_by_id = {
-                            s.segment_id: (s, v) for s, v in zip(segments, segment_versions)
-                        }
-                        merged_segs = []
-                        merged_vers = []
-                        seen: set[str] = set()
-                        for old_seg, old_ver in zip(disk_segs, disk_vers):
-                            sid = old_seg.segment_id
-                            seen.add(sid)
-                            cand = new_by_id.get(sid)
-                            if cand is not None and cand[1] > old_ver and not (
-                                (old_seg.ink_state != 0).any() and not (cand[0].ink_state != 0).any()
-                            ):
-                                merged_segs.append(cand[0])
-                                merged_vers.append(cand[1])
-                            else:
-                                merged_segs.append(old_seg)
-                                merged_vers.append(old_ver)
-                        for s, v in zip(segments, segment_versions):
-                            if s.segment_id not in seen:
-                                seen.add(s.segment_id)
-                                merged_segs.append(s)
-                                merged_vers.append(v)
-                        save_mesh_segments_cache(cache_file, merged_segs, segment_versions=merged_vers)
-                elif not had_cold_error or segments:
-                    save_mesh_segments_cache(cache_file, segments, segment_versions=segment_versions)
+            with _mesh_cache_lock(cache_file) as locked:
+                if locked:
+                    if had_cold_error and segment_versions:
+                        segment_versions = [1] * len(segments)
+                    if cache_file.is_file():
+                        disk_segs, disk_vers = _load_mesh_segments_and_versions(cache_file)
+                        if not (had_cold_error and disk_segs):
+                            new_by_id = {
+                                s.segment_id: (s, v) for s, v in zip(segments, segment_versions)
+                            }
+                            merged_segs = []
+                            merged_vers = []
+                            seen: set[str] = set()
+                            changed = False
+                            for old_seg, old_ver in zip(disk_segs, disk_vers):
+                                sid = old_seg.segment_id
+                                seen.add(sid)
+                                cand = new_by_id.get(sid)
+                                if cand is not None and cand[1] > old_ver and not (
+                                    (old_seg.ink_state != 0).any() and not (cand[0].ink_state != 0).any()
+                                ):
+                                    merged_segs.append(cand[0])
+                                    merged_vers.append(cand[1])
+                                    changed = True
+                                else:
+                                    merged_segs.append(old_seg)
+                                    merged_vers.append(old_ver)
+                            for s, v in zip(segments, segment_versions):
+                                if s.segment_id not in seen:
+                                    seen.add(s.segment_id)
+                                    merged_segs.append(s)
+                                    merged_vers.append(v)
+                                    changed = True
+                            if changed:
+                                _publish_archive_with_staged_sidecar(
+                                    cache_file,
+                                    merged_segs,
+                                    segment_versions=merged_vers,
+                                    prefer_alt_sidecar=True,
+                                )
+                    elif not had_cold_error or segments:
+                        _publish_archive_with_staged_sidecar(
+                            cache_file,
+                            segments,
+                            segment_versions=segment_versions,
+                            prefer_alt_sidecar=False,
+                        )
             if cache_file.is_file():
                 return mmap_mesh_segments(cache_file)
-        except OSError:
-            pass
+        except (OSError, MemoryError):
+            if cache_file.is_file():
+                return mmap_mesh_segments(cache_file)
     return segments
 
 

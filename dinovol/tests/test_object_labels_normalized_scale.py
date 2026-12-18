@@ -458,6 +458,231 @@ class TifxyzNormalizedDownscaleTests(unittest.TestCase):
                 del final_segs, final_by_id
             gc.collect()
 
+    def test_lock_timeout_leaves_published_archive_intact_without_regressing_v2(self):
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+            bad_gen19 = _make_legacy_segment("20260926044226", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0)
+            bad_ink = _make_legacy_segment(
+                "20260602204401",
+                self.zs / 4.0,
+                self.ys / 4.0,
+                self.xs / 4.0,
+                ink_state=np.ones((2, 2), dtype=np.int8),
+            )
+            _write_legacy_unversioned_cache(cache_file, [bad_gen19, bad_ink])
+
+            filtered_meta = cache_dir / "filtered.json"
+            filtered_meta.write_text(
+                json.dumps(self._make_catalog(include_gen19=True, include_ink_seg=False)), encoding="utf-8"
+            )
+            full_meta = cache_dir / "full.json"
+            full_meta.write_text(
+                json.dumps(self._make_catalog(include_gen19=True, include_ink_seg=True)), encoding="utf-8"
+            )
+
+            ones_zarr = np.ones((2, 2), dtype=np.uint8)
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(object_labels, "_open_ink_zarr_level", return_value=ones_zarr),
+            ):
+                # 1) When lock cannot be acquired (timeout), writer leaves published archive untouched
+                held = threading.Event()
+                release = threading.Event()
+
+                def holder():
+                    with object_labels._mesh_cache_lock(cache_file, timeout_sec=5.0) as ok:
+                        self.assertTrue(ok)
+                        held.set()
+                        release.wait(5.0)
+
+                t = threading.Thread(target=holder)
+                t.start()
+                held.wait(5.0)
+                orig_lock = object_labels._mesh_cache_lock
+                with mock.patch.object(
+                    object_labels,
+                    "_mesh_cache_lock",
+                    side_effect=lambda p, timeout_sec=0.05: orig_lock(p, timeout_sec=0.05),
+                ):
+                    timed_out = object_labels.load_or_build_volume_meshes(
+                        "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                        volume_scale=2,
+                        selected_shape=self.selected_shape,
+                        metadata_path=filtered_meta,
+                        cache_dir=cache_dir,
+                    )
+                release.set()
+                t.join()
+                self.assertEqual(len(timed_out), 2)
+                self.assertFalse(object_labels._inspect_mesh_cache_versions(cache_file)[0])
+                del timed_out
+
+                # 2) Full upgrade completes to v2, then a delayed filtered writer acquires lock and never regresses seg2 to v1
+                full_segs = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=full_meta,
+                    cache_dir=cache_dir,
+                )
+                self.assertTrue(object_labels._inspect_mesh_cache_versions(cache_file)[0])
+                del full_segs
+
+                # Even if a stale paused filtered writer had inspected cache_state earlier when both were v1:
+                stale_state = (False, {"20260926044226": 1, "20260602204401": 1})
+                with mock.patch.object(object_labels, "_inspect_mesh_cache_versions", return_value=stale_state):
+                    late_filtered = object_labels.load_or_build_volume_meshes(
+                        "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                        volume_scale=2,
+                        selected_shape=self.selected_shape,
+                        metadata_path=filtered_meta,
+                        cache_dir=cache_dir,
+                    )
+                self.assertEqual(len(late_filtered), 2)
+                del late_filtered
+                is_v2, vers = object_labels._inspect_mesh_cache_versions(cache_file)
+                self.assertTrue(is_v2)
+                self.assertEqual(vers, {"20260926044226": 2, "20260602204401": 2})
+            gc.collect()
+
+    def test_memory_error_during_rebuild_falls_back_to_warm_cache(self):
+        catalog = self._make_catalog(include_gen19=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            meta_path = cache_dir / "metadata.json"
+            meta_path.write_text(json.dumps(catalog), encoding="utf-8")
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+            seg0 = _make_legacy_segment("20260926044226", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0)
+            _write_legacy_unversioned_cache(cache_file, [seg0])
+
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(object_labels, "build_mesh_segment_from_arrays", side_effect=MemoryError("3.5 GB cap")),
+            ):
+                warm = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(warm), 1)
+            np.testing.assert_allclose(warm[0].zyx[..., 0], self.zs / 4.0, atol=1e-3)
+            self.assertFalse(object_labels._inspect_mesh_cache_versions(cache_file)[0])
+            del warm
+            gc.collect()
+
+    def test_enospc_on_sidecar_write_and_rename_preserves_warm_cache_and_reuses_legacy_sidecar(self):
+        import errno
+
+        catalog = self._make_catalog(include_gen19=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            meta_path = cache_dir / "metadata.json"
+            meta_path.write_text(json.dumps(catalog), encoding="utf-8")
+            cache_file = cache_dir / "PHercParis4_20260411134726_scale2.npz"
+            seg0 = _make_legacy_segment("20260926044226", self.zs / 4.0, self.ys / 4.0, self.xs / 4.0)
+            _write_legacy_unversioned_cache(cache_file, [seg0])
+
+            # Pre-create main-style legacy sidecar (<cache>.mmap/segments.json + 00000/*.npy without .fingerprint)
+            legacy_mmap = cache_dir / "PHercParis4_20260411134726_scale2.npz.mmap"
+            (legacy_mmap / "00000").mkdir(parents=True)
+            for name in object_labels.MeshSegment._MAPPED:
+                np.save(legacy_mmap / "00000" / f"{name}.npy", np.ascontiguousarray(getattr(seg0, name)))
+            (legacy_mmap / "segments.json").write_text(
+                json.dumps([
+                    dict(
+                        segment_id=seg0.segment_id,
+                        bbox_lo=seg0.bbox_lo.tolist(),
+                        bbox_hi=seg0.bbox_hi.tolist(),
+                        has_ink=seg0.has_ink,
+                        tile_size=seg0.tile_size,
+                        n_valid_points=seg0.n_valid_points,
+                        n_ink_points=seg0.n_ink_points,
+                    )
+                ]),
+                encoding="utf-8",
+            )
+
+            enospc = OSError(errno.ENOSPC, "No space left on device")
+
+            # 1) ENOSPC at np.save during upgrade leaves legacy archive & sidecar intact and serves warm cache
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(np, "save", side_effect=enospc),
+            ):
+                warm1 = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+                # Subsequent cache-only load while ENOSPC persists also succeeds with zero disk writes
+                warm_cache_only = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(warm1), 1)
+            self.assertEqual(len(warm_cache_only), 1)
+            self.assertFalse(object_labels._inspect_mesh_cache_versions(cache_file)[0])
+            del warm1, warm_cache_only
+
+            # 2) ENOSPC at sidecar directory Path.rename also does not publish orphan v2 archive
+            orig_rename = Path.rename
+
+            def fail_sidecar_rename(self_path: Path, target: Path):
+                if ".mmap" in target.name:
+                    raise enospc
+                return orig_rename(self_path, target)
+
+            with (
+                mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff),
+                mock.patch.object(Path, "rename", new=fail_sidecar_rename),
+            ):
+                warm2 = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(len(warm2), 1)
+            self.assertFalse(object_labels._inspect_mesh_cache_versions(cache_file)[0])
+            del warm2
+
+            with mock.patch.object(np, "save", side_effect=enospc):
+                warm_after_rename_fail = object_labels.mmap_mesh_segments(cache_file)
+            self.assertEqual(len(warm_after_rename_fail), 1)
+            del warm_after_rename_fail
+            gc.collect()
+
+    def test_fresh_build_uses_root_sidecar_layout_compatible_with_main(self):
+        catalog = self._make_catalog(include_gen19=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            meta_path = cache_dir / "metadata.json"
+            meta_path.write_text(json.dumps(catalog), encoding="utf-8")
+            with mock.patch.object(object_labels, "_read_tiff", side_effect=self._fake_read_tiff):
+                segs = object_labels.load_or_build_volume_meshes(
+                    "s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726.zarr",
+                    volume_scale=2,
+                    selected_shape=self.selected_shape,
+                    metadata_path=meta_path,
+                    cache_dir=cache_dir,
+                )
+            root_mmap = cache_dir / "PHercParis4_20260411134726_scale2.npz.mmap"
+            self.assertTrue((root_mmap / "segments.json").is_file())
+            self.assertTrue((root_mmap / "00000" / "zyx.npy").is_file())
+            self.assertEqual(Path(segs[0].mmap_dir), root_mmap / "00000")
+            del segs
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
