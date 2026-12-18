@@ -126,6 +126,7 @@ int run(const Json& cfg)
     stitch.stride = cfg.value("seam_stride", stitch.stride); stitch.pad = cfg.value("seam_pad", stitch.pad); stitch.seamSteps = cfg.value("seam_steps", stitch.seamSteps); stitch.seamRate = cfg.value("seam_rate", stitch.seamRate);
     stitch.smooth = cfg.value("seam_smooth", stitch.smooth * step) / step;
     stitch.seamHoles = cfg.value("seam_holes", false);
+    stitch.seamGap = std::int64_t(std::llround(cfg.value("seam_gap", double(stitch.seamGap) * step) / step));
     stitch.device = cfg.value("device", -1); stitch.workers = workers;
     stitch.flatCell = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_cell", double(stitch.flatCell) * step) / step)));
     stitch.flatStart = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_start", double(stitch.flatStart) * step) / step)));
@@ -134,10 +135,9 @@ int run(const Json& cfg)
     const auto points = [&](const char* key, std::int64_t& value) { value = std::int64_t(std::llround(cfg.value(key, double(value) * step) / step)); };
     points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.tell = tell;
     vc::geometry::WindingStitchReport stitched;
-    const auto flat = vc::geometry::stitchWindingSurfaces(surfaces, first, step, stitch, &stitched);
-    report["seconds"] = {{"seam_fit", stitched.fitSeconds}, {"seam_line", stitched.lineSeconds}, {"affine_start", stitched.placeSeconds}, {"flatten", stitched.flatSeconds}};
-    tell("stitched and flattened: " + report["seconds"].dump());
     Json seams = Json::array();
+    // The seams' report, pictures and values: written also when the flattening fails (the seams are what it failed on).
+    const auto writeSeams = [&] {
     for (std::size_t k = 0; k < stitched.seams.size(); ++k) {
         const auto& seam = stitched.seams[k];
         seams.push_back({{"sections", {sections[k].number, sections[k + 1].number}}, {"finest_cells", {sections[k].finest, sections[k + 1].finest}}, {"shift_rows_columns", seam.shift},
@@ -173,6 +173,14 @@ int run(const Json& cfg)
                 .write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size() * sizeof(float)));
         }
     }
+    };
+    const auto flat = [&] {
+        try { return vc::geometry::stitchWindingSurfaces(surfaces, first, step, stitch, &stitched); }
+        catch (...) { writeSeams(); throw; }
+    }();
+    report["seconds"] = {{"seam_fit", stitched.fitSeconds}, {"seam_line", stitched.lineSeconds}, {"affine_start", stitched.placeSeconds}, {"flatten", stitched.flatSeconds}};
+    tell("stitched and flattened: " + report["seconds"].dump());
+    writeSeams();
     for (std::size_t k = 0; k + 1 < sections.size(); ++k)
         if (sections[k + 1].columns[0] > sections[k].columns[1] || sections[k + 1].columns[1] <= sections[k].columns[1]) throw std::runtime_error("sections " + std::to_string(sections[k].number) + " and " + std::to_string(sections[k + 1].number) + " do not follow each other");
     report["seams"] = seams;

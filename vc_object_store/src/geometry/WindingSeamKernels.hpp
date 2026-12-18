@@ -349,6 +349,33 @@ inline std::vector<int64_t> seamTightInside(SeamGrid grid, const SeamOutcome& ou
     for (const int64_t n : tight) if (!seen[size_t(n)]) inside.push_back(n);
     return inside;
 }
+// The eight samples around a sample, in turn.
+constexpr int seamAround[8][2] = {{0, -1}, {-1, -1}, {-1, 0}, {-1, 1}, {0, 1}, {1, 1}, {1, 0}, {1, -1}};
+// The parts of a seam's samples placed in both surfaces that hang together (`part`: a part's number per sample, -1
+// elsewhere); returns the first sample of the largest (-1: none).
+inline int64_t seamLargestPart(SeamGrid grid, const double* apart, std::vector<int32_t>& part)
+{
+    const int64_t R = grid.rows, C = grid.columns, N = R * C;
+    part.assign(size_t(N), -1);
+    int64_t start = -1, most = 0; int32_t parts = 0;
+    std::vector<int64_t> front;
+    for (int64_t n = 0; n < N; ++n) if (apart[size_t(n)] >= 0 && part[size_t(n)] < 0) {
+        int64_t size = 0;
+        part[size_t(n)] = parts; front.assign(1, n);
+        while (!front.empty()) {
+            const int64_t m = front.back(); front.pop_back(); ++size;
+            for (const auto& d : seamAround) {
+                const int64_t i = m / C + d[0], j = m % C + d[1];
+                if (i < 0 || i >= R || j < 0 || j >= C || !(apart[size_t(i * C + j)] >= 0) || part[size_t(i * C + j)] >= 0) continue;
+                part[size_t(i * C + j)] = parts; front.push_back(i * C + j);
+            }
+        }
+        if (size > most) { most = size; start = n; }
+        ++parts;
+    }
+    return start;
+}
+
 // The share from `out.apart`: a seam line, its width, and what is cut for it (`out.cut`; -3 in `out.apart` then).
 // The first surface is taken on the line's one side, the second on its other. Across the line the two are blended
 // in a band: the share is a smooth step by a sample's distance to the line over the line's half width there; nothing
@@ -410,28 +437,10 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
     }
     // The border of the samples placed in both (of the largest part of them that hangs together), once around: from
     // its top left sample along the top, down the far side, back along the bottom and up the near side.
-    const int around[8][2] = {{0, -1}, {-1, -1}, {-1, 0}, {-1, 1}, {0, 1}, {1, 1}, {1, 0}, {1, -1}};
-    std::vector<int32_t> part(size_t(N), -1);
-    int64_t start = -1;
-    {
-        int64_t most = 0; int32_t parts = 0;
-        std::vector<int64_t> front;
-        for (int64_t n = 0; n < N; ++n) if (apart[size_t(n)] >= 0 && part[size_t(n)] < 0) {
-            int64_t size = 0;
-            part[size_t(n)] = parts; front.assign(1, n);
-            while (!front.empty()) {
-                const int64_t m = front.back(); front.pop_back(); ++size;
-                for (const auto& d : around) {
-                    const int64_t i = m / C + d[0], j = m % C + d[1];
-                    if (i < 0 || i >= R || j < 0 || j >= C || !(apart[size_t(i * C + j)] >= 0) || part[size_t(i * C + j)] >= 0) continue;
-                    part[size_t(i * C + j)] = parts; front.push_back(i * C + j);
-                }
-            }
-            if (size > most) { most = size; start = n; }
-            ++parts;
-        }
-        if (start < 0) fail("the two surfaces share no sample", 0);
-    }
+    const auto& around = seamAround;
+    std::vector<int32_t> part;
+    const int64_t start = seamLargestPart(grid, apart.data(), part);
+    if (start < 0) fail("the two surfaces share no sample", 0);
     const auto inside = [&](int64_t i, int64_t j) { return i >= 0 && i < R && j >= 0 && j < C && part[size_t(i * C + j)] == part[size_t(start)]; };
     std::vector<int64_t> border{start};
     for (int64_t at = start, back = 0, turns = 0; turns < 8 * N; ++turns) {

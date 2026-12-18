@@ -265,6 +265,7 @@ struct WindingStitchOptions {
     std::int64_t stride = 4, pad = 128;
     int seamSteps = 300;
     double seamRate = .02, smooth = 16;
+    int64_t seamGap = 64;    // points a seam's band stays before the first point the next section shares with the one after it (the next seam's room; the section's map goes from one seam to the other over it)
     bool seamHoles = false;  // a seam line may cut samples away from the surfaces' ends (holes of the stitched surface): no error
     std::int64_t flatCell = 4, flatStart = 128;
     int flatSteps = 800, flatSurfaceSteps = 200;

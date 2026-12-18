@@ -1038,20 +1038,48 @@ WindingSection stitchWindingSurfaces(const std::vector<const WindingSection*>& s
     // stitched surface has no point there, FlatSection::cut). No cut is away from the surfaces' ends (it would be
     // a hole).
     std::vector<std::string> failed(seams);
-    objects::parallelFor(seams, options.workers, [&](size_t k) {
-        const SeamGrid g = sampled[k];
-        auto& seam = solved[k];
-        try {
-            winding_field::seamShared(on[k], on[k + 1], strips[k], g, stride, seam);
-            winding_field::seamShare(g, seam, options.seamHoles);
-        }
-        catch (const std::exception& e) { failed[k] = "the seam of surfaces " + std::to_string(k) + " and " + std::to_string(k + 1) + " (of those given): " + e.what(); }
-    });
-    {   // Every seam's error, not the first one's alone.
+    const auto each = [&](const std::function<void(size_t)>& of) {
+        objects::parallelFor(seams, options.workers, [&](size_t k) {
+            try { of(k); }
+            catch (const std::exception& e) { failed[k] = "the seam of surfaces " + std::to_string(k) + " and " + std::to_string(k + 1) + " (of those given): " + e.what(); }
+        });
+        // Every seam's error, not the first one's alone.
         std::string all;
         for (const auto& f : failed) if (!f.empty()) all += (all.empty() ? "" : "\n") + f;
         if (!all.empty()) throw std::runtime_error(all);
+    };
+    each([&](size_t k) { winding_field::seamShared(on[k], on[k + 1], strips[k], sampled[k], stride, solved[k]); });
+    // A seam keeps off the next one: the second surface is the next seam's first, and its map goes from this seam's
+    // band to the next one's (flattenSections), so the two bands may not meet. A sample placed in both whose place
+    // on the second surface is within `seamGap` points of that surface's first column placed in both of the next
+    // seam (of the largest part of them that hangs together, the one its line is searched on; the first of the rows
+    // within the gap) counts as the second's alone (-2): the line is not searched there.
+    {
+        const int64_t none = std::numeric_limits<int64_t>::max(), gap = std::max<int64_t>(0, options.seamGap), reach = gap / stride;
+        std::vector<std::vector<int64_t>> starts(seams);
+        objects::parallelFor(seams, options.workers, [&](size_t k) {
+            const SeamGrid g = sampled[k];
+            std::vector<int64_t> own(size_t(g.rows), none);
+            std::vector<int32_t> part;
+            const int64_t largest = winding_field::seamLargestPart(g, solved[k].apart.data(), part);
+            if (largest >= 0) for (int64_t i = 0; i < g.rows; ++i) for (int64_t j = 0; j < g.columns; ++j) if (part[size_t(i * g.columns + j)] == part[size_t(largest)]) { own[size_t(i)] = strips[k].origin + j * stride; break; }
+            starts[k].assign(size_t(g.rows), none);
+            for (int64_t i = 0; i < g.rows; ++i) for (int64_t d = std::max<int64_t>(0, i - reach); d <= std::min(g.rows - 1, i + reach); ++d) starts[k][size_t(i)] = std::min(starts[k][size_t(i)], own[size_t(d)]);
+        });
+        objects::parallelFor(seams > 0 ? seams - 1 : 0, options.workers, [&](size_t k) {
+            const SeamGrid g = sampled[k];
+            const winding_field::SeamNodes nodes{strips[k].strip, 1., solved[k].shift.data()};
+            for (int64_t i = 0; i < g.rows; ++i) for (int64_t j = 0; j < g.columns; ++j) {
+                double& apart = solved[k].apart[size_t(i * g.columns + j)];
+                if (!(apart >= 0)) continue;
+                double s[2];
+                nodes.at(double(i * stride), double(j * stride), s);
+                const int64_t start = starts[k + 1][size_t(std::clamp<int64_t>(std::llround((double(i * stride) + s[0]) / double(stride)), 0, sampled[k + 1].rows - 1))];
+                if (start != none && double(j * stride) + strips[k].ahead + s[1] > double(start - gap)) apart = -2;
+            }
+        });
     }
+    each([&](size_t k) { winding_field::seamShare(sampled[k], solved[k], options.seamHoles); });
     if (report) report->lineSeconds = since(started);
     started = std::chrono::steady_clock::now();
     // Every section's affine map to the flat grid (in points of `step` voxels): by its mean metric on the sheet (the

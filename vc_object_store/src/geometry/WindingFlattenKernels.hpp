@@ -13,8 +13,11 @@
 //     part shared to the seam's places ever more, so that no quad is closed or turned over on the way; and the
 //     map's step changes little from node to node (FlatFit::smooth), so that what the seam's places are off the
 //     affine map by comes in as a stretch that grows and goes over many nodes;
-//   - from the middle column on (and in all of the first section) the map is the affine one: it is what the seam
-//     with the next section goes from.
+//   - from the next seam's band on (per row: from flatHeldBefore points before the first node in that band, of the
+//     rows as near; a row without such a node is not held: beyond the line's ends the next section's share is all
+//     or nothing and this section is read through its fitted map up to there; and in all of the first section; in the last section from the middle column on, or flatLastRoom points after its seam's band where that is later) the map
+//     is the affine one: it is what the seam with the next section goes from. A seam keeps off the next one
+//     (stitchWindingSurfaces: seamGap), so the two parts do not meet; where they do it is an error.
 //   The sections agree exactly where two of them are read in a cell wholly in the part shared; in a cell it covers
 //   partly (the share there is nearly nothing or nearly all) by what the map between the nodes is off the seam's.
 // - The output's map (FlatSheetShapes): where on the flat output every point of the frame with a point of the
@@ -147,11 +150,16 @@ struct FlatMaps {
         const FlatSection& a = sections[k - 1];
         double theirs[2];
         affine(a, flat, theirs);
-        if (!(theirs[0] >= 0) || !(theirs[1] >= double(a.origin)) || theirs[0] > double(a.on.grid.rows - 1) || theirs[1] > double(a.on.grid.columns - 1) || a.gone(theirs)) return false;
-        const double share = a.shared(theirs);
-        if (!(share > 0) || !(share < 1) || !(a.sampled(a.meet, theirs) > 0)) return false;
+        if (!inBand(a, theirs)) return false;
         a.next(theirs, uv);
         return true;
+    }
+    // Whether a place of section `a` is in its seam's band with the next section: on its seam's strip, not cut, the
+    // share neither nothing nor all, and the two meet.
+    VC_WINDING_FIELD_FN bool inBand(const FlatSection& a, const double* theirs) const {
+        if (!(theirs[0] >= 0) || !(theirs[1] >= double(a.origin)) || theirs[0] > double(a.on.grid.rows - 1) || theirs[1] > double(a.on.grid.columns - 1) || a.gone(theirs)) return false;
+        const double share = a.shared(theirs);
+        return share > 0 && share < 1 && a.sampled(a.meet, theirs) > 0;
     }
     // Section k's place at a flat point of its window: the seam's (onSeam) where all four nodes around the point are
     // in the part shared with the section before; elsewhere its affine place and the correction between the nodes
@@ -213,9 +221,10 @@ struct FlatMaps {
     }
 };
 
-// What a node of the sections' grids is held at (three numbers: the correction, and 2, 1 or 0): in the part shared
-// with the section before (2) at what the seam's place differs by from the affine one; from the window's middle
-// column on, and in all of the first section (1), at nothing; 0: not held.
+// What a node of the sections' grids is held at (four numbers: the correction, then 2, 1 or 0, then 1 or 0): in the
+// part shared with the section before (2) at what the seam's place differs by from the affine one; in all of the
+// first section (1) at nothing; 0: not held by these. The last: 1 where the node's affine place is in the band of
+// the seam with the next section (the rows' parts held for the next seam come of it, flattenSections).
 struct FlatHeld {
     FlatMaps maps; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
@@ -225,8 +234,9 @@ struct FlatHeld {
         double uv[2], seam[2];
         maps.affine(s, flat, uv);
         const bool on = maps.onSeam(k, flat, seam);
-        out[3*n] = on ? seam[0] - uv[0] : 0.; out[3*n + 1] = on ? seam[1] - uv[1] : 0.;
-        out[3*n + 2] = on ? 2. : k < 1 || !(double(c) * maps.spacing < .5 * double(s.window.columns - 1)) ? 1. : 0.;
+        out[4*n] = on ? seam[0] - uv[0] : 0.; out[4*n + 1] = on ? seam[1] - uv[1] : 0.;
+        out[4*n + 2] = on ? 2. : k < 1 ? 1. : 0.;
+        out[4*n + 3] = k + 1 < maps.count && maps.inBand(s, uv) ? 1. : 0.;
     }
 };
 // The sections' maps: the weight the nodes of the part shared are pulled to the seam's places with, at the start and
@@ -234,6 +244,12 @@ struct FlatHeld {
 // is held there; how often the fit is tried.
 constexpr double flatPull[2] = {1e-6, 1e5}, flatNear = .01;
 constexpr int flatTries = 4;
+// Points before the first node of a row (and of the rows as near) in the next seam's band from which a section's map is held.
+constexpr int64_t flatHeldBefore = 8;
+// The last section has no next seam: its map is held from its window's middle column on, or this many points after
+// its seam's band (that of the rows as many points up and down) where that is later. The other sections' room
+// between the seam before and the part held is measured to the band of the rows as near, too.
+constexpr int64_t flatLastRoom = 64;
 
 // The symmetric Dirichlet energy of a corner: of the map between its true shape (`t`: the squared length of its first
 // edge, the product of the two, the squared length of its second) and the shape its three positions (`x` the
@@ -1025,8 +1041,10 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
                        std::to_string(here.off[0]) + " -> " + std::to_string(here.off[1]) + ", sections apart in the bands " + std::to_string(here.apart[0]) + " -> " + std::to_string(here.apart[1]) + " points, " + std::to_string(here.seconds) + " s");
     };
 
-    // The sections' maps (FlatFit, all grids at once). Held at the affine map: the nodes from a window's middle
-    // column on, and the first section's. The nodes in the part shared with the section before start at the affine
+    // The sections' maps (FlatFit, all grids at once). Held at the affine map: per row the nodes from flatHeldBefore
+    // points before the first one in the next seam's band on (the last section's: from its window's
+    // middle column on, or flatLastRoom points after its seam's band), and the first section's. A node of the part shared with the section before among them (but
+    // in the last section): an error, the two seams' bands meet. The nodes in the part shared with the section before start at the affine
     // map too (no corner is closed at the start, and none closes while the steps are small) and are pulled to the
     // seam's places, with a weight that grows from flatPull[0] to flatPull[1] over the first four fifths of the
     // steps; then they are held at those places for a quarter as many steps more. A corner that closes or turns over,
@@ -1040,26 +1058,60 @@ template<class B> SeamGrid flattenSections(B& backend, const FlatSection* sectio
     std::vector<uint8_t> inSeam(size_t(total), 0);
     {
         const auto began = std::chrono::steady_clock::now();
-        std::vector<double> ref(size_t(2 * total), 0.), target(size_t(2 * total), 0.), rule(size_t(2 * total), 0.), ruleHeld(size_t(2 * total), 0.), at(size_t(3 * total));
+        std::vector<double> ref(size_t(2 * total), 0.), target(size_t(2 * total), 0.), rule(size_t(2 * total), 0.), ruleHeld(size_t(2 * total), 0.), at(size_t(4 * total));
         {
             const auto none = backend.upload(ref);
-            auto held = backend.template array<double>(3 * total);
+            auto held = backend.template array<double>(4 * total);
             backend.each(total, FlatHeld{FlatMaps{sections, parts.data(), count, none.data(), double(options.cell)}, held.data()});
             backend.fetch(held, at.size(), at.data());
         }
+        // Per section: the least room (points) a row leaves between the part shared with the section before and
+        // the part held for the next seam; less than a node's: the row.
+        std::vector<int64_t> room(size_t(count), std::numeric_limits<int64_t>::max()), met(size_t(count), -1);
         objects::parallelFor(size_t(count), size_t(std::max(1, options.workers)), [&](size_t k) {
             const FlatSection& s = known[k];
             const FlattenGrid g = grids[k].grid;
-            for (int64_t r = 0; r < g.rows; ++r) for (int64_t c = 0; c < g.columns; ++c) {
-                const size_t n = size_t(grids[k].first + r * g.columns + c);
-                const double flat[2] = {double(s.low[0] + r * options.cell), double(s.low[1] + c * options.cell)};
-                const bool seam = at[3*n + 2] > 1;
-                inSeam[n] = seam;
-                for (int x = 0; x < 2; ++x) { ref[2*n + x] = s.back[x][0] * flat[0] + s.back[x][1] * flat[1] + s.backAt[x]; target[2*n + x] = ref[2*n + x] + (seam ? at[3*n + x] : 0.); }
-                rule[2*n] = at[3*n + 2] > 0 && !seam ? 1. : 0.; ruleHeld[2*n] = at[3*n + 2] > 0 ? 1. : 0.;
-                rule[2*n + 1] = ruleHeld[2*n + 1] = seam ? 1. : 0.;
+            const bool last = int64_t(k) + 1 == count;
+            // Per row the last node in the seam before, and that of the rows within flatLastRoom points of it.
+            const int64_t near = (flatLastRoom + options.cell - 1) / options.cell;
+            std::vector<int64_t> own(size_t(g.rows), -1), nearby(size_t(g.rows), -1);
+            for (int64_t r = 0; r < g.rows; ++r) for (int64_t c = g.columns; c-- > 0;) if (at[4*size_t(grids[k].first + r * g.columns + c) + 2] > 1) { own[size_t(r)] = c; break; }
+            for (int64_t r = 0; r < g.rows; ++r) for (int64_t d = std::max<int64_t>(0, r - near); d <= std::min(g.rows - 1, r + near); ++d) nearby[size_t(r)] = std::max(nearby[size_t(r)], own[size_t(d)]);
+            // Per row the first node in the next seam's band (the columns: none), of the rows within flatHeldBefore points.
+            const int64_t before = (flatHeldBefore + options.cell - 1) / options.cell;
+            std::vector<int64_t> band(size_t(g.rows), g.columns), held(size_t(g.rows), g.columns);
+            for (int64_t r = 0; r < g.rows; ++r) for (int64_t c = 0; c < g.columns; ++c) if (at[4*size_t(grids[k].first + r * g.columns + c) + 3] > 0) { band[size_t(r)] = c; break; }
+            for (int64_t r = 0; r < g.rows; ++r) for (int64_t d = std::max<int64_t>(0, r - before); d <= std::min(g.rows - 1, r + before); ++d) held[size_t(r)] = std::min(held[size_t(r)], band[size_t(d)]);
+            for (int64_t r = 0; r < g.rows; ++r) {
+                const size_t row = size_t(grids[k].first + r * g.columns);
+                // The row's first node held for the next seam (the columns: none).
+                int64_t from = g.columns; const int64_t shared = nearby[size_t(r)];
+                if (last) from = std::max(int64_t(std::ceil(.5 * double(s.window.columns - 1) / double(options.cell))), shared < 0 ? 0 : shared + near);
+                else if (held[size_t(r)] < g.columns) from = std::max<int64_t>(0, held[size_t(r)] - before);
+                if (!last && k > 0 && shared >= 0 && from < g.columns) {
+                    room[k] = std::min(room[k], (from - shared) * options.cell);
+                    if (from - shared < 2 && met[k] < 0) met[k] = r;
+                }
+                for (int64_t c = 0; c < g.columns; ++c) {
+                    const size_t n = row + size_t(c);
+                    const double flat[2] = {double(s.low[0] + r * options.cell), double(s.low[1] + c * options.cell)};
+                    const bool seam = at[4*n + 2] > 1, held = at[4*n + 2] > 0 || c >= from;
+                    inSeam[n] = seam;
+                    for (int x = 0; x < 2; ++x) { ref[2*n + x] = s.back[x][0] * flat[0] + s.back[x][1] * flat[1] + s.backAt[x]; target[2*n + x] = ref[2*n + x] + (seam ? at[4*n + x] : 0.); }
+                    rule[2*n] = held && !seam ? 1. : 0.; ruleHeld[2*n] = held ? 1. : 0.;
+                    rule[2*n + 1] = ruleHeld[2*n + 1] = seam ? 1. : 0.;
+                }
             }
         });
+        {
+            std::string all, rooms;
+            for (int64_t k = 1; k + 1 < count; ++k) {
+                if (met[size_t(k)] >= 0) all += (all.empty() ? "" : "\n") + std::string("flattenSections: in section ") + std::to_string(k) + " (in order) the band of the seam before meets the part held for the next seam (room " + std::to_string(room[size_t(k)]) + " points at least; first at frame row " + std::to_string(known[size_t(k)].low[0] + met[size_t(k)] * options.cell) + "): the seams are not apart (seamGap)";
+                if (room[size_t(k)] != std::numeric_limits<int64_t>::max()) rooms += (rooms.empty() ? "" : ", ") + std::to_string(room[size_t(k)]);
+            }
+            if (!all.empty()) throw std::runtime_error(all);
+            if (tell && !rooms.empty()) tell("flatten: sections' maps, least room between the seam before and the part held for the next seam, points, per section between two seams: " + rooms);
+        }
         const auto affine = backend.upload(ref); const auto to = backend.upload(target); const auto rules = backend.upload(rule); const auto rulesHeld = backend.upload(ruleHeld);
         // The pulled fit: from the affine map, pulled to the seam's places. The held one: the seam's nodes at their places.
         FlatFit<FlatFrameShapes> pulled{{sections, double(options.cell)}, parts.data(), count, {affine.data(), nullptr, rules.data(), to.data()}, 0., options.smooth};
