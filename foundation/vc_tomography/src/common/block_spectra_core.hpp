@@ -1,7 +1,9 @@
 #pragma once
 // Shared by the CPU and CUDA block cross-spectra and affine resampling (block_spectra.hpp).
+#include <climits>
 #include <cmath>
 
+#include "vc_tomography/common.hpp"
 #include "hd_math.hpp"
 #include "interp_core.hpp"
 
@@ -30,6 +32,28 @@ HR_HD double half_weight(int kz, int ky, int kx, int n) {
 }
 
 // -------------------------------------------------------------------------------------------- resampling
+inline std::size_t volume_size(int z, int y, int x) {
+    // sample_volume permits an eight-voxel halo when forming the integer taps.
+    if (z <= 0 || y <= 0 || x <= 0 || z > INT_MAX - 16 || y > INT_MAX - 16 || x > INT_MAX - 16 ||
+        std::size_t(z) > PTRDIFF_MAX / sizeof(float) / y / x)
+        throw Error("resampling: invalid volume shape");
+    return std::size_t(z) * y * x;
+}
+
+inline bool overlaps(const float* src, std::size_t in_bytes, const float* out, std::size_t out_bytes) {
+    const auto a = reinterpret_cast<std::uintptr_t>(src), b = reinterpret_cast<std::uintptr_t>(out);
+    return a <= b ? b - a < in_bytes : a - b < out_bytes;
+}
+
+inline void check_add(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx) {
+    const auto in_bytes = volume_size(sz, sy, sx) * sizeof(float), out_bytes = volume_size(nz, ny, nx) * sizeof(float);
+    if (!src || !out || !m) throw Error("add_resampled: missing input or output");
+    if (overlaps(src, in_bytes, out, out_bytes))
+        throw Error("add_resampled: source and destination overlap");
+    for (int i = 0; i < 12; ++i)
+        if (!std::isfinite(m[i])) throw Error("add_resampled: expected a finite affine matrix");
+}
+
 HR_HD int resample_taps(int interp) {
     return interp == interp_core::Linear ? 2 : (interp == interp_core::Cubic ? 4 : 6);
 }

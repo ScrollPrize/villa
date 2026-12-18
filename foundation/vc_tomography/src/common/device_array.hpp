@@ -71,14 +71,18 @@ class Array {
     }
     void put(const T* host, std::size_t n) {
         ensure(n);
+        put_at(0, host, n);
+    }
+    // Copy into an already allocated range, without reallocating earlier blocks.
+    void put_at(std::size_t first, const T* host, std::size_t n) {
         if (!n) return;
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         if (dev_ == Device::CUDA) {
-            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(d_.data(), host, n * sizeof(T), cudaMemcpyHostToDevice));
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy(d_.data() + first, host, n * sizeof(T), cudaMemcpyHostToDevice));
             return;
         }
 #endif
-        std::memcpy(h_.data(), host, n * sizeof(T));
+        std::memcpy(h_.data() + first, host, n * sizeof(T));
     }
     void get(T* host, std::size_t n, std::size_t from = 0) {
         if (!n) return;

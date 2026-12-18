@@ -6,6 +6,7 @@
 #include "common/interp_core.hpp"
 #include "common/motion_core.hpp"
 #include "cuda_utils.cuh"
+#include "fixed_sum.cuh"
 #include "vc_tomography/kernels.hpp"
 
 namespace vc_tomography::cuda {
@@ -474,18 +475,6 @@ namespace {
 constexpr int kAdjSharedBytes = 24 << 10;   // a block's shared memory for its angles' windows of sums
 constexpr int kAdjSlack = 8;                // bins of a window beyond W (the taps of its last positions)
 
-// max |v| over n values as the bits of a float (non-negative floats order as their bits), into *out
-__global__ void max_abs_bits_kernel(const float* v, size_t n, unsigned* out) {
-    unsigned m = 0;
-    VC_TOMOGRAPHY_GRID_STRIDE(i, n) m = max(m, __float_as_uint(fabsf(v[i])));
-    for (int o = 16; o > 0; o /= 2) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if ((threadIdx.x & 31) == 0) atomicMax(out, m);
-}
-
-__global__ void fixed_to_float_kernel(const unsigned long long* in, float* out, size_t n, double unit) {
-    VC_TOMOGRAPHY_GRID_STRIDE(i, n) out[i] = static_cast<float>(static_cast<double>(static_cast<long long>(in[i])) * unit);
-}
-
 // backproject_kernel transposed. A block takes the same tile; for each angle of a pass every computed pixel finds its
 // position exactly as backproject_kernel does (the same heads, the same operations) and adds its value x scale x the
 // weight of each tap, in units of `unit` (1 / inv_unit) rounded to integers, into the angle's window of sums in shared
@@ -606,15 +595,8 @@ void backproject_adjoint(const float* slice, const float* angles_host, float* si
     if (n_out == 0) return;
     // the unit of the sums: no row's sum can exceed max|slice| |scale| 2 ny nx (a pixel puts at most one tap on a bin,
     // with a weight below 2), held in 2^62 units
-    d_max.ensure(1);
-    VC_TOMOGRAPHY_CUDA_CHECK(cudaMemsetAsync(d_max.data(), 0, sizeof(unsigned), s));
     const size_t n_pix = static_cast<size_t>(ny) * nx;
-    if (n_pix) max_abs_bits_kernel<<<grid_for(n_pix), 256, 0, s>>>(slice, n_pix, d_max.data());
-    unsigned bits = 0;
-    VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(&bits, d_max.data(), sizeof(unsigned), cudaMemcpyDeviceToHost, s));
-    VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(s));
-    float vmax;
-    std::memcpy(&vmax, &bits, sizeof vmax);
+    const float vmax = max_abs(slice, n_pix, d_max, s);
     if (!std::isfinite(vmax)) throw Error("backproject_adjoint: the slice holds a value that is not finite");
     const double bound = static_cast<double>(vmax) * std::fabs(static_cast<double>(p.scale)) * 2.0 * static_cast<double>(std::max<size_t>(n_pix, 1));
     if (!(bound > 0)) {

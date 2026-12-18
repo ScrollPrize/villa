@@ -12,6 +12,7 @@
 #include "common/tomo_algorithms.hpp"
 #include "common/tomo_core.hpp"
 #include "cuda_utils.cuh"
+#include "transpose.cuh"
 #include "cufft_utils.cuh"
 #include "vc_tomography/tomo.hpp"
 #include "vc_tomography/sino.hpp"
@@ -172,25 +173,6 @@ __global__ void backproject_kernel(const float* __restrict__ y, float* x, const 
     }
 }
 
-__global__ void transpose_kernel(const float* __restrict__ in, float* out, int W, int H) {  // out[ix][iy] = in[iy][ix]
-    __shared__ float t[32][33];
-    const int bx = blockIdx.x * 32, by = blockIdx.y * 32;
-    for (int j = threadIdx.y; j < 32; j += blockDim.y) {
-        const int ix = bx + threadIdx.x, iy = by + j;
-        if (ix < W && iy < H) t[j][threadIdx.x] = in[static_cast<std::size_t>(iy) * W + ix];
-    }
-    __syncthreads();
-    for (int j = threadIdx.y; j < 32; j += blockDim.y) {
-        const int iy = by + threadIdx.x, ix = bx + j;
-        if (ix < W && iy < H) out[static_cast<std::size_t>(ix) * H + iy] = t[threadIdx.x][j];
-    }
-}
-void transpose(const float* in, float* out, int W, int H) {
-    transpose_kernel<<<dim3((W + 31) / 32, (H + 31) / 32), dim3(32, 8)>>>(in, out, W, H);
-    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
-}
-
-
 // ---------------------------------------------------------------- gridrec
 __global__ void pad_complex_kernel(const float* rows, cufftComplex* out, int n_rows, int nd, int pdim) {
     const std::size_t total = static_cast<std::size_t>(n_rows) * pdim;
@@ -321,7 +303,7 @@ struct CudaBackend final : TomoWorkspace {
         const float* xt = nullptr;
         if (n_sel >= 16) {  // columns-walking rays read the transposed box (coalesced)
             xT.ensure(static_cast<std::size_t>(g.W) * g.H);
-            transpose(x, xT.data(), g.W, g.H);
+            transpose_xy(x, xT.data(), g.W, g.H);
             xt = xT.data();
         }
         const std::size_t rays = static_cast<std::size_t>(n_sel) * g.n_det;

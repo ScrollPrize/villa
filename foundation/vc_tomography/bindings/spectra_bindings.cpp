@@ -1,4 +1,5 @@
 // nanobind bindings of the block cross-spectra and the registered reference volume (block_spectra.hpp, reference.hpp)
+#include <climits>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -21,6 +22,7 @@ using namespace vc_tomography::py;
 namespace {
 
 using Vol = nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
+using MutableVol = nb::ndarray<float, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
 using Table = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using Mat = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 
@@ -129,6 +131,21 @@ HostOut resample_py(Vol src, Mat m, std::array<int, 3> shape, const std::string&
     return out;
 }
 
+void add_resampled_py(Vol src, Mat m, MutableVol out, const std::string& interp, const std::string& device) {
+    const auto a = affine_of(m);
+    const int k = resample_interp_from_name(interp);
+    const Device dev = parse_device(device);
+    for (int j = 0; j < 3; ++j)
+        require(src.shape(j) <= INT_MAX && out.shape(j) <= INT_MAX, "add_resampled: invalid volume shape");
+    const int sz = int(src.shape(0)), sy = int(src.shape(1)), sx = int(src.shape(2));
+    const int nz = int(out.shape(0)), ny = int(out.shape(1)), nx = int(out.shape(2));
+    nb::gil_scoped_release nogil;
+    if (dev == Device::CPU) cpu::add_resampled(src.data(), sz, sy, sx, a.data(), out.data(), nz, ny, nx, k);
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+    else cuda::add_resampled_host(src.data(), sz, sy, sx, a.data(), out.data(), nz, ny, nx, k);
+#endif
+}
+
 }  // namespace
 
 void bind_spectra(nb::module_& m) {
@@ -164,6 +181,10 @@ void bind_spectra(nb::module_& m) {
     m.def("resample_affine", &resample_py, "src"_a, "m"_a, "shape"_a, "interp"_a = "lanczos3", "device"_a = "cpu",
           "out[k, j, i] (shape) = the (z, y, x) volume src at (z, y, x) = m (k, j, i, 1), m 3 x 4; interp linear, "
           "cubic or lanczos3; 0 outside the volume");
+    m.def("add_resampled", &add_resampled_py, "src"_a.noconvert(), "m"_a, "out"_a.noconvert(),
+          "interp"_a = "linear", "device"_a = "cpu",
+          "Add resample_affine(src, m, out.shape, interp, device) to out in place. Both volumes must be "
+          "disjoint C-contiguous 3D float32 arrays. The default interpolation is linear.");
 
     m.def("zarr_levels", [](const std::string& location, const std::string& cache_dir) {
               std::vector<io::VolumeLevel> levels;

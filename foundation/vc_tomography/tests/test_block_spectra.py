@@ -153,6 +153,40 @@ def test_resample_affine(device, interp):
                                    vc_tomography.resample_affine(src, m, shape, interp, "cpu"), atol=1e-5)
 
 
+@pytest.mark.parametrize("interp", ["linear", "cubic", "lanczos3"])
+def test_add_resampled(device, interp):
+    rng = np.random.default_rng(223)
+    src = rng.standard_normal((7, 11, 15), dtype=np.float32)
+    src.flags.writeable = False
+    m = np.array([[.41, -.01, 0., 1.1], [0., -.61, .03, 7.23], [-.22, .01, .70, -4.4]])
+    out = rng.standard_normal((17, 29, 37), dtype=np.float32)
+    expected = out + vc_tomography.resample_affine(src, m, out.shape, interp, device)
+    assert vc_tomography.add_resampled(src, m, out, interp, device) is None
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_add_resampled_checks(device):
+    a = np.ones((4, 5, 7), np.float32)
+    b = np.zeros_like(a)
+    m = np.eye(3, 4)
+    for x, y in [(a, a), (a[:-1], a[1:]), (a[1:], a[:-1])]:
+        with pytest.raises(ValueError, match="overlap"):
+            vc_tomography.add_resampled(x, m, y, device=device)
+    for y in (b[:, :, ::2], b.astype(np.float64), b[0]):
+        with pytest.raises(TypeError):
+            vc_tomography.add_resampled(a, m, y, device=device)
+    with pytest.raises(ValueError, match="shape"):
+        vc_tomography.add_resampled(a, m, b[:0], device=device)
+    with pytest.raises(ValueError, match="finite"):
+        vc_tomography.add_resampled(a, m * np.nan, b, device=device)
+    b.flags.writeable = False
+    with pytest.raises(TypeError):
+        vc_tomography.add_resampled(a, m, b, device=device)
+    # Adjacent, disjoint views of one allocation are allowed.
+    vc_tomography.add_resampled(a[:2], m, a[2:], device=device)
+    assert (a[:2] == 1).all() and (a[2:] == 2).all()
+
+
 def test_registered_volume(tmp_path, device):
     """a pyramid twice finer than the grid, offset, read from two of its levels"""
     from vc_tomography.omezarr import OmeZarrWriter

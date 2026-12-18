@@ -105,18 +105,27 @@ ShellCurves shell_curves(const BlockSpectraSpec& spec, const std::vector<double>
 // A (z, y, x) float32 volume sampled on a regular grid of points given by an affine map: out[k, j, i] (nz, ny, nx) is
 // the volume interpolated at (z, y, x) = m (k, j, i, 1), m a 3 x 4 matrix in row-major order (rows z, y, x). interp:
 // "linear", "cubic" (Keys) or "lanczos3"; the volume is 0 outside. CUDA: device pointers.
+// add_resampled adds the same samples to an existing output without a full-size temporary.
+// The contiguous input and output volumes must not overlap. m always resides on the host.
 int resample_interp_from_name(const std::string& name);
 namespace cpu {
 void resample_affine(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
                      int interp);
+void add_resampled(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                   int interp);
 }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
 void resample_affine(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
                      int interp, void* stream = nullptr);
+void add_resampled(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                   int interp, void* stream = nullptr);
 // the same from a volume in host memory (uploaded for the call); out: device
 void resample_affine_host(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
                           int interp);
+// Both volumes on the host. The CUDA staging buffer for out is bounded regardless of its size.
+void add_resampled_host(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                        int interp);
 }
 #endif
 

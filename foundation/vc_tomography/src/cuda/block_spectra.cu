@@ -108,14 +108,16 @@ __global__ void reduce_kernel(const double* __restrict__ part, int n_parts, int 
     out[i] = s;
 }
 
+template <bool Add>
 __global__ void resample_kernel(const float* __restrict__ src, int sz, int sy, int sx, const double* __restrict__ m,
-                                float* __restrict__ out, int nz, int ny, int nx, int interp) {
-    const size_t total = static_cast<size_t>(nz) * ny * nx;
-    VC_TOMOGRAPHY_GRID_STRIDE(q, total) {
+                                float* __restrict__ out, size_t first, size_t count, int ny, int nx, int interp) {
+    VC_TOMOGRAPHY_GRID_STRIDE(t, count) {
+        const size_t q = first + t;
         const int i = static_cast<int>(q % nx), j = static_cast<int>((q / nx) % ny), k = static_cast<int>(q / (static_cast<size_t>(nx) * ny));
         // (as the CPU: the row's base, then the step along x)
         const double bz = m[0] * k + m[1] * j + m[3], by = m[4] * k + m[5] * j + m[7], bx = m[8] * k + m[9] * j + m[11];
-        out[q] = core::sample_volume(src, sz, sy, sx, bz + m[2] * i, by + m[6] * i, bx + m[10] * i, interp);
+        const float value = core::sample_volume(src, sz, sy, sx, bz + m[2] * i, by + m[6] * i, bx + m[10] * i, interp);
+        out[t] = Add ? hd::add(out[t], value) : value;
     }
 }
 
@@ -247,15 +249,27 @@ std::unique_ptr<BlockCorrelator> make_block_correlator(const BlockSpectraSpec& s
     return std::make_unique<CufftBlockCorrelator>(spec);
 }
 
-void resample_affine(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+template <bool Add>
+static void resample(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
                      int interp, void* stream) {
     cudaStream_t s = as_stream(stream);
     DeviceBuffer<double> d_m;
     d_m.upload(m, 12, s);
     const size_t total = static_cast<size_t>(nz) * ny * nx;
-    resample_kernel<<<grid_for(total), 256, 0, s>>>(src, sz, sy, sx, d_m.data(), out, nz, ny, nx, interp);
+    resample_kernel<Add><<<grid_for(total), 256, 0, s>>>(src, sz, sy, sx, d_m.data(), out, 0, total, ny, nx, interp);
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
     VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(s));
+}
+
+void resample_affine(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                     int interp, void* stream) {
+    resample<false>(src, sz, sy, sx, m, out, nz, ny, nx, interp, stream);
+}
+
+void add_resampled(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                   int interp, void* stream) {
+    core::check_add(src, sz, sy, sx, m, out, nz, ny, nx);
+    resample<true>(src, sz, sy, sx, m, out, nz, ny, nx, interp, stream);
 }
 
 void resample_affine_host(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
@@ -263,6 +277,29 @@ void resample_affine_host(const float* src, int sz, int sy, int sx, const double
     DeviceBuffer<float> d_src;
     d_src.upload(src, static_cast<size_t>(sz) * sy * sx);
     resample_affine(d_src.data(), sz, sy, sx, m, out, nz, ny, nx, interp, nullptr);
+}
+
+void add_resampled_host(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                        int interp) {
+    core::check_add(src, sz, sy, sx, m, out, nz, ny, nx);
+    DeviceBuffer<double> d_m;
+    d_m.upload(m, 12);
+    DeviceBuffer<float> d_src;
+    d_src.upload(src, static_cast<size_t>(sz) * sy * sx);
+    const size_t total = static_cast<size_t>(nz) * ny * nx;
+    constexpr size_t chunk = (64u << 20) / sizeof(float);
+    DeviceBuffer<float> tile(std::min(chunk, total));
+    // Retain the global voxel index even when a chunk ends in the middle of a row.
+    for (size_t first = 0; first < total; first += chunk) {
+        const size_t count = std::min(chunk, total - first);
+        const size_t bytes = count * sizeof(float);
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(tile.data(), out + first, bytes, cudaMemcpyHostToDevice));
+        resample_kernel<true><<<grid_for(count), 256>>>(d_src.data(), sz, sy, sx, d_m.data(), tile.data(), first,
+                                                        count, ny, nx, interp);
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(out + first, tile.data(), bytes, cudaMemcpyDeviceToHost));
+    }
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(nullptr));
 }
 
 }  // namespace vc_tomography::cuda

@@ -208,16 +208,30 @@ std::unique_ptr<BlockCorrelator> make_block_correlator(const BlockSpectraSpec& s
     return std::make_unique<FftwBlockCorrelator>(spec);
 }
 
-void resample_affine(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+template <bool Add>
+static void resample(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
                      int interp) {
 #pragma omp parallel for collapse(2) schedule(static)
     for (int k = 0; k < nz; ++k)
         for (int j = 0; j < ny; ++j) {
             float* o = out + (static_cast<std::size_t>(k) * ny + j) * nx;
             const double bz = m[0] * k + m[1] * j + m[3], by = m[4] * k + m[5] * j + m[7], bx = m[8] * k + m[9] * j + m[11];
-            for (int i = 0; i < nx; ++i)
-                o[i] = core::sample_volume(src, sz, sy, sx, bz + m[2] * i, by + m[6] * i, bx + m[10] * i, interp);
+            for (int i = 0; i < nx; ++i) {
+                const float value = core::sample_volume(src, sz, sy, sx, bz + m[2] * i, by + m[6] * i, bx + m[10] * i, interp);
+                o[i] = Add ? hd::add(o[i], value) : value;
+            }
         }
+}
+
+void resample_affine(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                     int interp) {
+    resample<false>(src, sz, sy, sx, m, out, nz, ny, nx, interp);
+}
+
+void add_resampled(const float* src, int sz, int sy, int sx, const double* m, float* out, int nz, int ny, int nx,
+                   int interp) {
+    core::check_add(src, sz, sy, sx, m, out, nz, ny, nx);
+    resample<true>(src, sz, sy, sx, m, out, nz, ny, nx, interp);
 }
 
 }  // namespace vc_tomography::cpu
