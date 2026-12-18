@@ -76,7 +76,29 @@ def sanity_check_zarr_store(store):
 
 
 
-def open_volume_levels(path: str) -> list:
+def _open_zarr_store(path: str, storage_options: dict | None = None):
+    """Open an OME-Zarr store read-only without swallowing transport errors as missing chunks.
+
+    In zarr 2.x (pinned at zarr==2.18.7), ``FSStore.exceptions`` defaults to
+    ``(KeyError, PermissionError, OSError)``. Since Python 3.11, ``asyncio.TimeoutError``
+    is ``TimeoutError`` (a subclass of ``OSError``), so ``FSStore.getitems`` silently
+    treats timed-out or reset chunks as missing and fills them with ``fill_value`` instead
+    of letting ``read_patch`` retry. Restricting ``exceptions`` to
+    ``(KeyError, FileNotFoundError)`` preserves sparse-chunk 404 semantics while failing
+    closed on transient transport failures.
+    """
+    if isinstance(path, str) and "://" in path:
+        fsstore = zarr.storage.FSStore(
+            path,
+            mode="r",
+            exceptions=(KeyError, FileNotFoundError),
+            **(storage_options or {}),
+        )
+        return zarr.open(fsstore, mode="r")
+    return zarr.open(path, mode="r")
+
+
+def open_volume_levels(path: str, *, storage_options: dict | None = None) -> list:
     """Open every resolution level of an OME-Zarr volume, with its downsampling factor.
 
     Returns [(array, scale), ...] finest first, where `scale` is how many level-0 voxels
@@ -84,7 +106,7 @@ def open_volume_levels(path: str) -> list:
     and are dropped; a store with no readable multiscale metadata comes back as level 0
     alone, which is what the callers did before this existed.
     """
-    store = zarr.open(path, mode="r")
+    store = _open_zarr_store(path, storage_options=storage_options)
     sanity_check_zarr_store(store)
     try:
         datasets = store.attrs["multiscales"][0]["datasets"]

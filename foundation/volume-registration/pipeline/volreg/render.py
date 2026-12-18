@@ -131,9 +131,8 @@ def fine_planes(session, patch, to_fine, corner=(0, 0, 0), size=dense.BLOCK):
     if held is None or (held[0] > lo).any() or (hi > held[1]).any():
         read_lo = np.maximum(lo - dense.CACHE_PAD, 0)
         read_hi = np.minimum(hi + dense.CACHE_PAD, np.array(fine_array.shape))
-        data = dense.try_read(fine_array, read_lo, read_hi)
-        if data is None:
-            return None
+        # A failed read raises: a black picture would be judged as an option outside the scan.
+        data = dense.read_patch(fine_array, read_lo, read_hi)
         held = (read_lo, read_hi, data)
         session._fine[patch["id"]] = held
     start, _end, data = held
@@ -180,12 +179,12 @@ def section(session, out, patch):
     (out / patch["id"] / "section.json").write_text(json.dumps(info))
 
 
-def blind_item(session, out, patch, options, grey_anchors):
-    """Render one blind item: the coarse block and the fine side through each option's
-    first candidate (all of an option's candidates place the patch alike)."""
+def blind_item(session, patch, options, grey_anchors):
+    """The PNGs of one blind item, by name: the coarse block and the fine side through each
+    option's first candidate (all of an option's candidates place the patch alike)."""
     block = session.coarse_block(patch["id"])
-    digests = {"coarse": write(out / "coarse.png", png(planes(grey(block, grey_anchors["coarse"]))))}
+    pictures = {"coarse": png(planes(grey(block, grey_anchors["coarse"])))}
     for index, option in enumerate(options):
         cuts = fine_planes(session, patch, session.candidate_map(option[0]))
-        digests[str(index)] = write(out / f"{index}.png", png(strip_of(block, cuts, grey_anchors["fine"])))
-    return digests
+        pictures[str(index)] = png(strip_of(block, cuts, grey_anchors["fine"]))
+    return pictures
