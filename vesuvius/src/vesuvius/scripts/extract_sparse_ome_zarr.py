@@ -361,7 +361,7 @@ def extract_sparse_ome_zarr(
         logger.warning(f"Removing existing {output_zarr}")
         shutil.rmtree(output_zarr)
 
-    root = create_group(output_zarr, overwrite=True, auth=None)
+    root = create_group(output_zarr, version=source.version, overwrite=True, auth=None)
 
     # Create arrays for all levels
     for level in range(num_levels):
