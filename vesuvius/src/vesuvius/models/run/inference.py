@@ -93,6 +93,21 @@ def _legacy_checkpoint_uses_ema_for_inference(checkpoint_data):
     return bool(ema_config.get('validate', False)) and isinstance(checkpoint_data.get('ema_model'), dict)
 
 
+def _load_train_py_checkpoint(checkpoint_path):
+    """Map a train.py checkpoint instead of reading every tensor into RAM.
+
+    These checkpoints also carry the optimizer state (and sometimes an EMA copy of the weights), which inference
+    never reads; with mmap only the tensors that are used get paged in. Files saved in the pre-1.6 (non-zip)
+    format cannot be mapped and are read in full as before.
+    """
+    try:
+        return torch.load(checkpoint_path, map_location='cpu', weights_only=False, mmap=True)
+    except RuntimeError as exc:
+        if "mmap can only be used with files saved with" not in str(exc):
+            raise
+        return torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+
+
 def _select_train_py_state_dict(checkpoint_data):
     if _legacy_checkpoint_uses_ema_for_inference(checkpoint_data):
         return checkpoint_data['ema_model'], 'ema_model'
@@ -645,7 +660,7 @@ class Inferer():
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
         
         # Load checkpoint
-        checkpoint_data = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+        checkpoint_data = _load_train_py_checkpoint(checkpoint_path)
         
         # Extract model configuration
         model_config = _normalize_train_py_model_config(checkpoint_data)
