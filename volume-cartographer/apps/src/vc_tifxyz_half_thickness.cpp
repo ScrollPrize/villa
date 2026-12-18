@@ -727,12 +727,22 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Coordinates coords, const v
     std::vector<float> T, rho;
     // T and rho from the used half thicknesses.
     const auto thicknessFields = [&]() {
+        auto mark = std::chrono::steady_clock::now();
+        std::string parts;
+        const auto lap = [&](const char* what) {
+            const auto now = std::chrono::steady_clock::now();
+            parts += std::string(parts.empty() ? "" : ", ") + what + " " + std::to_string(std::chrono::duration<double>(now - mark).count()).substr(0, 5) + " s";
+            mark = now;
+        };
         std::vector<float> Tfilled, rhoFilled;
         T.clear(); rho.clear();
         vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
             for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i) noRatio[i] = used[0][i] && used[1][i] ? 0 : 1;
         });
-        for (const auto& t : tilesFor(int64_t(std::ceil(3 * ho.sigma)))) {
+        const auto blurTiles = tilesFor(int64_t(std::ceil(3 * ho.sigma)));
+        // One tile: blur and push-pull fill on the device; tiles: blurred per tile, filled on the host.
+        ho.fill = blurTiles.size() == 1;
+        for (const auto& t : blurTiles) {
             const int64_t w = t.b - t.a;
             TileArrays at{rows, cols, t.a, t.b, workers, {}, {}};
             if (at.whole()) { vc::geometry::blurHalfThickness(rows, cols, measured.h, used, ho, T, Tfilled, rho, rhoFilled); break; }
@@ -742,15 +752,22 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Coordinates coords, const v
             putColumns(T, pT, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(Tfilled, pTf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
             putColumns(rho, pR, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(rhoFilled, pRf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
         }
-        pushPull(T, std::move(Tfilled), rows, cols, 1, workers);
-        pushPull(rho, std::move(rhoFilled), rows, cols, 1, workers);
+        lap(ho.fill ? "blur and fill" : "blur");
+        if (!ho.fill) {
+            pushPull(T, std::move(Tfilled), rows, cols, 1, workers);
+            pushPull(rho, std::move(rhoFilled), rows, cols, 1, workers);
+            lap("push-pull");
+        }
         // Manhattan distance (cells, vc_reader; saturates at 255) to the nearest rho datum.
         std::vector<uint8_t> ratioDistance(nv);
         vcr::distance::manhattan(noRatio.data(), ratioDistance.data(), {std::size_t(rows), std::size_t(cols)});
+        lap("distance");
         vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
             for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
                 rho[i] = 0.5f + (rho[i] - 0.5f) * float(std::exp(-double(ratioDistance[i]) / decay));
         });
+        lap("decay");
+        tell("T and rho parts: " + parts);
     };
     tell("outliers checked");
     thicknessFields();
@@ -874,6 +891,7 @@ BandResult processBand(const Json& cfg, vcr::tifxyz::Coordinates coords, const v
         columns = {at0, core1 - core0, part(surface.xyz(), 3), part(halfIn, 1), part(halfOut, 1), part(surface.valid(), 1), part(mask, 1)};
     }
     report["core_columns"] = {core0, core1};
+    tell("core columns copied");
     return {report, report["inward"]["inward_side"].get<std::string>(), std::move(columns)};
 }
 
@@ -963,7 +981,9 @@ int run(const Json& cfg)
         inward = result.inward;
         bands.push_back(result.report);
         if (!started) throw std::logic_error("band without GPU work");
+        tell("band " + std::to_string(k + 1) + " done");
         coords = io.get();
+        tell("background write and read done");
         pending = std::move(result.columns);
     }
     write(*pending);

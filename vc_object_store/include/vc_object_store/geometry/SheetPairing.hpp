@@ -87,6 +87,9 @@ struct HalfThicknessBlurOptions {
     int device = -1;
     double sigma = 2;
     int inSide = 1;  // the side (0: +n, 1: -n) towards the umbilicus
+    // T and rho push-pull filled on the device where filled < 1 (filled values blended in, as a host push-pull of
+    // the filled weights would); the filled outputs are left empty. A global fill: not for tiles of a grid.
+    bool fill = false;
 };
 void blurHalfThickness(std::int64_t rows, std::int64_t cols, const std::array<std::vector<float>, 2>& h,
                        const std::array<std::vector<std::uint8_t>, 2>& used, const HalfThicknessBlurOptions& options,

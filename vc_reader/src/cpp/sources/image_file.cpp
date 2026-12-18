@@ -1068,9 +1068,9 @@ Block ImageFile::region(std::int64_t pageIndex, const std::vector<PageSlice>& sl
     // Many compressed segments: decoded side by side, each worker through its own handle, straight into the region
     // (a whole-image read uses each segment once, so not through the decoded cache).
     if (!raw && layout.bits != 1 && segments.size() >= 16) {
-        const std::size_t parts = std::min<std::size_t>(segments.size(), codecPool().size() + 1);
+        const std::size_t parts = std::min<std::size_t>(segments.size(), bulkPool().size() + 1);
         std::atomic<std::size_t> encoded{0};
-        codecPool().parallel_for(parts, [&](std::size_t part) {
+        bulkPool().parallel_for(parts, [&](std::size_t part) {
             auto own = openTiffHandle(opened.fd, location_);
             if (!TIFFSetSubDirectory(own.get(), tiff_->pages[std::size_t(pageIndex)])) throw ImageFormatError(location_ + ": cannot read a TIFF directory");
             if (layout.compression == COMPRESSION_JPEG && layout.photometric == PHOTOMETRIC_YCBCR) TIFFSetField(own.get(), TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);

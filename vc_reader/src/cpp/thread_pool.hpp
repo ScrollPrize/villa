@@ -241,8 +241,9 @@ inline ThreadPool& samplingPool()
     return *pool.pool;
 }
 
-// TIFF segment decoding and encoding of large images: up to 32 threads with the caller.
-inline ThreadPool& codecPool()
+// Bulk passes over large images (TIFF segment decoding and encoding, distance transforms): up to 32 threads with
+// the caller.
+inline ThreadPool& bulkPool()
 {
     static StaticPool pool(std::min(32u, std::max(1u, std::thread::hardware_concurrency())) - 1);
     return *pool.pool;

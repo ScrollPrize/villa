@@ -243,12 +243,17 @@ Surface::Surface(std::int64_t rows, std::int64_t cols, std::vector<float> xyz, s
     if (xyz_.size() != cells * 3) bad("tifxyz coordinates must hold rows x cols x 3 floats");
     if (!mask.empty() && mask.size() != cells) bad("tifxyz mask shape does not match the coordinate grid");
     valid_.resize(cells);
-    for (std::size_t i = 0; i < cells; ++i) {
-        float* p = xyz_.data() + i * 3;
-        valid_[i] = std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
-            (mask.empty() ? vertexValid(p) : mask[i] != 0);
-        if (!valid_[i] && !keepCoordinates) p[0] = p[1] = p[2] = -1.f;
-    }
+    // In parts on the bulk pool: each vertex on its own.
+    auto& pool = bulkPool();
+    const std::size_t parts = std::min<std::size_t>(cells / 65536 + 1, pool.size() + 1);
+    pool.parallel_for(parts, [&](std::size_t part) {
+        for (std::size_t i = cells * part / parts; i < cells * (part + 1) / parts; ++i) {
+            float* p = xyz_.data() + i * 3;
+            valid_[i] = std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
+                (mask.empty() ? vertexValid(p) : mask[i] != 0);
+            if (!valid_[i] && !keepCoordinates) p[0] = p[1] = p[2] = -1.f;
+        }
+    });
 }
 
 std::array<std::int64_t, 2> Surface::fullShape() const

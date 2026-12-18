@@ -241,11 +241,11 @@ void TiffWriter::writePage(const void* data, const std::string& name)
         const std::size_t tileBytes = std::size_t(s.tile[0]) * std::size_t(s.tile[1]) * s.pixel;
         if (s.compression != COMPRESSION_NONE && count > 1) {
             // Compressed: batches of tiles encoded side by side, written in order.
-            const std::int64_t batch = 4 * std::int64_t(codecPool().size() + 1);
+            const std::int64_t batch = 4 * std::int64_t(bulkPool().size() + 1);
             std::vector<std::vector<std::uint8_t>> encoded(static_cast<std::size_t>(batch));
             for (std::int64_t first = 0; first < count; first += batch) {
                 const std::int64_t here = std::min(batch, count - first);
-                codecPool().parallel_for(std::size_t(here), [&](std::size_t k) {
+                bulkPool().parallel_for(std::size_t(here), [&](std::size_t k) {
                     std::vector<std::uint8_t> tile(tileBytes);
                     tileAt(first + std::int64_t(k), tile);
                     encoded[k] = s.encodedTile(tile.data());

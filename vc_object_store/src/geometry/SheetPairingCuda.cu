@@ -419,6 +419,61 @@ __global__ void blurCols(const float* num, const float* den, const float* kern, 
     else fw[n] = 0;
 }
 
+// Push-pull: a level's 2 x 2 weighted mean (pull), and the bilinear push of the coarser level into the unweighted part.
+__global__ void pull(const float* v, const float* w, int64_t rows, int64_t cols, float* cv, float* cw, int64_t hr, int64_t hc)
+{
+    const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (n >= hr * hc) return;
+    const int64_t y = n / hc, x = n % hc;
+    float sv = 0, sw = 0;
+    for (int64_t r = 2 * y; r < min(rows, 2 * y + 2); ++r)
+        for (int64_t c = 2 * x; c < min(cols, 2 * x + 2); ++c) {
+            const float wt = w[r * cols + c];
+            if (!(wt > 0)) continue;
+            sw += wt; sv += wt * v[r * cols + c];
+        }
+    cv[n] = sw > 0 ? sv / sw : 0.f;
+    cw[n] = sw;
+}
+__global__ void push(float* v, const float* w, int64_t rows, int64_t cols, const float* cv, int64_t hr, int64_t hc)
+{
+    const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (n >= rows * cols) return;
+    const int64_t r = n / cols, c = n % cols;
+    const float wt = fminf(1.f, w[n] > 0 ? w[n] : 0.f);
+    if (wt >= 1) return;
+    const float y = fminf(fmaxf((float(r) - .5f) / 2, 0.f), float(hr - 1)), x = fminf(fmaxf((float(c) - .5f) / 2, 0.f), float(hc - 1));
+    const int64_t y0 = min(int64_t(y), max(hr - 2, int64_t(0))), x0 = min(int64_t(x), max(hc - 2, int64_t(0)));
+    const int64_t y1 = min(y0 + 1, hr - 1), x1 = min(x0 + 1, hc - 1);
+    const float fy = y - float(y0), fx = x - float(x0);
+    const float up = (1 - fy) * ((1 - fx) * cv[y0 * hc + x0] + fx * cv[y0 * hc + x1]) + fy * ((1 - fx) * cv[y1 * hc + x0] + fx * cv[y1 * hc + x1]);
+    v[n] = wt > 0 ? wt * v[n] + (1 - wt) * up : up;
+}
+
+// Push-pull fill of v (weights w) in place on the device: values with weight > 0 kept, the others from the pyramid.
+void pushPullDevice(Buffer<float>& v, const Buffer<float>& w, int64_t rows, int64_t cols)
+{
+    struct Lv { Buffer<float> v, w; int64_t rows, cols; };
+    std::vector<Lv> pyramid;
+    const float* fv = v.data();
+    const float* fwt = w.data();
+    int64_t r = rows, c = cols;
+    while (r > 1 || c > 1) {
+        const int64_t hr = (r + 1) / 2, hc = (c + 1) / 2;
+        Lv next{Buffer<float>(size_t(hr * hc)), Buffer<float>(size_t(hr * hc)), hr, hc};
+        pull<<<blocksFor(hr * hc), threads, 0, winding_field::stream>>>(fv, fwt, r, c, next.v.data(), next.w.data(), hr, hc);
+        pyramid.push_back(std::move(next));
+        fv = pyramid.back().v.data(); fwt = pyramid.back().w.data();
+        r = hr; c = hc;
+    }
+    for (std::size_t l = pyramid.size(); l-- > 0;) {
+        float* lvV = l ? pyramid[l - 1].v.data() : v.data();
+        const float* lvW = l ? pyramid[l - 1].w.data() : w.data();
+        const int64_t lr = l ? pyramid[l - 1].rows : rows, lc = l ? pyramid[l - 1].cols : cols;
+        push<<<blocksFor(lr * lc), threads, 0, winding_field::stream>>>(lvV, lvW, lr, lc, pyramid[l].v.data(), pyramid[l].rows, pyramid[l].cols);
+    }
+}
+
 }  // namespace
 
 SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz,
@@ -483,9 +538,16 @@ void blurHalfThicknessCuda(std::int64_t rows, std::int64_t cols, const std::arra
         check(cudaGetLastError(), "half thickness kernels");
         auto& values = f ? rho : T;
         auto& filled = f ? rhoFilled : Tfilled;
-        values.resize(size_t(n)); filled.resize(size_t(n));
+        values.resize(size_t(n));
+        if (o.fill) {
+            pushPullDevice(field, fw, rows, cols);
+            check(cudaGetLastError(), "half thickness push-pull");
+            filled.clear();
+        } else {
+            filled.resize(size_t(n));
+            backend.fetch(fw, size_t(n), filled.data());
+        }
         backend.fetch(field, size_t(n), values.data());
-        backend.fetch(fw, size_t(n), filled.data());
     }
 }
 
