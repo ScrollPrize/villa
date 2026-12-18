@@ -2,7 +2,8 @@
 vc_ngrids --fit-normals → Python lasagna zarr assembly → fit.py.
 
 The lasagna-format zarr is a flat Zarr array (C, Z, Y, X) uint8 with channels
-[cos, grad_mag, nx, ny, pred_dt] and preprocess_params metadata,
+[cos, grad_mag, nx, ny, pred_dt] (+ normal_valid with --export-normal-valid) and preprocess_params
+metadata (normal_valid always last, so manifests written for the older layout keep their indices),
 ready to be consumed by fit_data.load_3d().
 
 Usage
@@ -17,8 +18,12 @@ Usage
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -108,6 +113,139 @@ def _compute_pred_dt(binary: np.ndarray, step: int) -> np.ndarray:
     return dt_u8
 
 
+def _hemisphere_encode(
+    nx_vol: np.ndarray, ny_vol: np.ndarray, nz_vol: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+    """vc_ngrids uint8 (nx, ny, nz) -> stored uint8 (nx, ny) with nz >= 0, plus normal validity.
+
+    vc_ngrids writes (128, 128, 128) where it has no normal. Once z is dropped
+    that stores as (128, 128), the same pair as a valid normal along z, so
+    validity is taken here, while all three components are still available,
+    and written as its own channel. Valid normals keep their exact encoding.
+
+    Returns (nx_u8, ny_u8, n_flipped, valid) with valid a bool array.
+    """
+    missing = (nx_vol == 128) & (ny_vol == 128) & (nz_vol == 128)
+    nx_f = (nx_vol.astype(np.float32) - 128.0) / 127.0
+    ny_f = (ny_vol.astype(np.float32) - 128.0) / 127.0
+    nz_f = (nz_vol.astype(np.float32) - 128.0) / 127.0
+    flip = np.where(nz_f < 0, np.float32(-1.0), np.float32(1.0))
+    nx_f *= flip
+    ny_f *= flip
+    nx_u8 = np.clip(np.round(nx_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    ny_u8 = np.clip(np.round(ny_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    return nx_u8, ny_u8, int((flip < 0).sum()), ~missing
+
+
+_JOURNAL_TOOL = "labels_to_lasagna_normals"
+
+
+def _journal_path(output: Path) -> Path:
+    return output.with_name(output.name + ".replace-journal.json")
+
+
+def _read_journal(output: Path) -> dict | None:
+    """The converter's record of a replacement in progress, or None.
+
+    Only directories named in this journal are the converter's own. Any other sibling, including a
+    user's own `<output>.previous` or `<output>.partial`, is never read, moved or deleted. A journal
+    file this converter did not write stops the run before anything is touched.
+    """
+    journal = _journal_path(output)
+    if not journal.exists():
+        return None
+    pattern = re.escape(output.name) + r"\.(partial|previous)-[0-9a-f]{32}"
+    try:
+        d = json.loads(journal.read_text(encoding="utf-8"))
+        ok = (isinstance(d, dict) and d.get("tool") == _JOURNAL_TOOL and d.get("state") in ("writing", "swapping")
+              and isinstance(d.get("partial"), str) and re.fullmatch(pattern, d["partial"]) is not None
+              and isinstance(d.get("previous"), str) and re.fullmatch(pattern, d["previous"]) is not None)
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        raise RuntimeError(f"{journal} exists but was not written by {_JOURNAL_TOOL}; nothing was changed. "
+                           "Move it away and run again.")
+    return d
+
+
+def _write_journal(output: Path, d: dict) -> None:
+    journal = _journal_path(output)
+    tmp = journal.with_name(f".{journal.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    tmp.write_text(json.dumps(d) + "\n", encoding="utf-8")
+    os.replace(tmp, journal)
+
+
+def _restore_interrupted_output(output: Path) -> None:
+    """Finish or undo a replacement that a previous run of this converter did not complete.
+
+    main() calls this before any preprocessing, so even a retry that fails while reading its input
+    leaves the last complete volume at the path saved manifests use. It acts only on the staging and
+    backup directories named in the converter's journal (see _read_journal).
+    """
+    d = _read_journal(output)
+    if d is None:
+        return
+    partial, previous = output.with_name(d["partial"]), output.with_name(d["previous"])
+    if d["state"] == "swapping" and previous.exists():
+        if output.exists():
+            shutil.rmtree(previous)          # the swap finished; only the cleanup was missed
+        else:
+            previous.rename(output)          # stopped between the renames: put the old volume back
+    if partial.exists():
+        shutil.rmtree(partial)               # never complete, or already superseded by the restore above
+    _journal_path(output).unlink()
+
+
+def _replace_when_complete(output: Path, write) -> None:
+    """Run `write` into a staging directory and move the result to `output` only once it has returned,
+    i.e. once both the channel data and preprocess_params (the layout the loaders check) are on disk.
+
+    A run that fails or is interrupted leaves an existing `output` exactly as it was, so a saved
+    manifest keeps reading the previous, consistent volume instead of a half-written one whose slot 4
+    may hold a different channel. The staging (<output>.partial-<id>) and backup (<output>.previous-<id>)
+    directories get fresh names and are recorded in <output>.replace-journal.json before they exist, so
+    the converter only ever removes directories it created. The one moment `output` is absent is
+    between the two renames below; the complete old volume is then at the journal's backup path, and
+    the next run (whether it succeeds or fails) first moves it back to `output`.
+    """
+    _restore_interrupted_output(output)
+    output.parent.mkdir(parents=True, exist_ok=True)   # a first conversion may name a new directory
+    tag = uuid.uuid4().hex
+    d = {"tool": _JOURNAL_TOOL, "state": "writing",
+         "partial": f"{output.name}.partial-{tag}", "previous": f"{output.name}.previous-{tag}"}
+    partial, previous = output.with_name(d["partial"]), output.with_name(d["previous"])
+    _write_journal(output, d)
+    try:
+        write(partial)
+    except BaseException:
+        if partial.exists():
+            shutil.rmtree(partial)
+        _journal_path(output).unlink()
+        raise
+    _write_journal(output, dict(d, state="swapping"))
+    if output.exists():
+        output.rename(previous)
+    partial.rename(output)
+    if previous.exists():
+        shutil.rmtree(previous)
+    _journal_path(output).unlink()
+
+
+def _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch, pred_dt_ch, nvalid_ch):
+    """Channel arrays and names in file order. normal_valid (only with --export-normal-valid) is always
+    LAST: existing manifests list [cos, grad_mag, nx, ny(, pred_dt)], and those indices must keep
+    meaning the same thing."""
+    channels = [cos_ch, grad_mag_ch, nx_ch, ny_ch]
+    channel_names = ["cos", "grad_mag", "nx", "ny"]
+    if pred_dt_ch is not None:
+        channels.append(pred_dt_ch)
+        channel_names.append("pred_dt")
+    if nvalid_ch is not None:
+        channels.append(nvalid_ch)
+        channel_names.append("normal_valid")
+    return channels, channel_names
+
+
 def _write_lasagna_zarr(
     ngrids_zarr: Path,
     binary: np.ndarray,
@@ -116,6 +254,7 @@ def _write_lasagna_zarr(
     density: int,
     chunk_size: int,
     pred_dt_u8: np.ndarray | None = None,
+    export_normal_valid: bool = False,
 ) -> None:
     """Read ngrids x/0, y/0, z/0 + binary pred + ignore mask → write flat lasagna Zarr array."""
     # Read normals from ngrids output (raw, NOT hemisphere-encoded)
@@ -127,17 +266,10 @@ def _write_lasagna_zarr(
     # Apply +z hemisphere encoding: flip (nx, ny) where nz < 0
     # vc_ngrids stores raw aligned normals; the optimizer expects hemisphere-encoded
     # (nx, ny) with nz = sqrt(1 - nx² - ny²) >= 0.
-    nx_f = (nx_vol.astype(np.float32) - 128.0) / 127.0
-    ny_f = (ny_vol.astype(np.float32) - 128.0) / 127.0
-    nz_f = (nz_vol.astype(np.float32) - 128.0) / 127.0
-    flip = np.where(nz_f < 0, np.float32(-1.0), np.float32(1.0))
-    nx_f *= flip
-    ny_f *= flip
-    n_flipped = int((flip < 0).sum())
-    print(f"{TAG} hemisphere encoding: flipped {n_flipped}/{flip.size} normals "
-          f"({100.0*n_flipped/max(1,flip.size):.1f}%)", flush=True)
-    nx_vol = np.clip(np.round(nx_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
-    ny_vol = np.clip(np.round(ny_f * 127.0 + 128.0), 0, 255).astype(np.uint8)
+    nx_vol, ny_vol, n_flipped, nvalid = _hemisphere_encode(nx_vol, ny_vol, nz_vol)
+    print(f"{TAG} hemisphere encoding: flipped {n_flipped}/{nx_vol.size} normals "
+          f"({100.0*n_flipped/max(1,nx_vol.size):.1f}%); "
+          f"{int((~nvalid).sum())} voxels without a normal", flush=True)
 
     # Downsample binary prediction to step resolution
     pred_ds = _downsample_any(binary, step)
@@ -146,6 +278,7 @@ def _write_lasagna_zarr(
     dz, dy, dx = pred_ds.shape
     nx_vol = nx_vol[:dz, :dy, :dx]
     ny_vol = ny_vol[:dz, :dy, :dx]
+    nvalid = nvalid[:dz, :dy, :dx]
 
     mask = pred_ds > 0
 
@@ -158,24 +291,28 @@ def _write_lasagna_zarr(
     nx_ch = nx_vol.astype(np.uint8)
     ny_ch = ny_vol.astype(np.uint8)
 
-    channels = [cos_ch, grad_mag_ch, nx_ch, ny_ch]
-    channel_names = ["cos", "grad_mag", "nx", "ny"]
+    # normal_valid (opt-in): 255 where vc_ngrids produced a normal, 0 where it did not. Only the
+    # direction loss reads it (--normal-mask-zero 1); density above stays positive. It has to be
+    # captured here, while nz is still known: (nx, ny) alone cannot tell a missing normal from one along z.
+    nvalid_ch = np.where(nvalid, np.uint8(255), np.uint8(0)) if export_normal_valid else None
 
-    if pred_dt_u8 is not None:
-        pred_dt_u8 = pred_dt_u8[:dz, :dy, :dx]
-        channels.append(pred_dt_u8)
-        channel_names.append("pred_dt")
+    channels, channel_names = _channel_stack(cos_ch, grad_mag_ch, nx_ch, ny_ch,
+                                             None if pred_dt_u8 is None else pred_dt_u8[:dz, :dy, :dx],
+                                             nvalid_ch)
 
     out_vol = np.stack(channels, axis=0)  # (C, Z, Y, X)
 
-    arr = ZarrWriter.create(output, shape=out_vol.shape, chunks=(1, chunk_size, chunk_size, chunk_size),
-                            dtype=np.uint8, overwrite=True)
-    arr[:] = out_vol
-    arr.attrs["preprocess_params"] = {
-        "scaledown": step,
-        "channels": channel_names,
-        "grad_mag_encode_scale": float(density),
-    }
+    def write(path: Path) -> None:
+        arr = ZarrWriter.create(path, shape=out_vol.shape, chunks=(1, chunk_size, chunk_size, chunk_size),
+                                dtype=np.uint8, overwrite=True)
+        arr[:] = out_vol
+        arr.attrs["preprocess_params"] = {
+            "scaledown": step,
+            "channels": channel_names,
+            "grad_mag_encode_scale": float(density),
+        }
+
+    _replace_when_complete(Path(output), write)
     print(
         f"{TAG} lasagna zarr written: {output}  shape={out_vol.shape}  "
         f"pred voxels={int(mask.sum())}",
@@ -207,11 +344,15 @@ def main(argv: list[str] | None = None) -> int:
                     help="Skip vc_ngrids --fit-normals (reuse existing ngrids zarr)")
     p.add_argument("--no-pred-dt", action="store_true",
                     help="Skip computing pred_dt channel (distance transform)")
+    p.add_argument("--export-normal-valid", action="store_true",
+                    help="Append a normal_valid channel (255 = vc_ngrids produced a normal) for fit.py "
+                         "--normal-mask-zero 1, which then keeps valid normals along z")
     args = p.parse_args(argv)
 
     input_path = Path(args.input)
     work_dir = Path(args.work_dir)
     output_path = Path(args.output)
+    _restore_interrupted_output(output_path)   # before anything that can fail
     work_dir.mkdir(parents=True, exist_ok=True)
 
     binary_zarr_path = work_dir / "binary.zarr"
@@ -276,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
         ngrids_zarr_path, binary, output_path,
         args.step, args.density, args.chunk_size,
         pred_dt_u8=pred_dt_u8,
+        export_normal_valid=args.export_normal_valid,
     )
 
     print(f"{TAG} pipeline complete: {output_path}", flush=True)
