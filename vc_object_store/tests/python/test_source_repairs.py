@@ -43,6 +43,52 @@ def add_dangling_branch(directory, name, target="missing.json"):
     path.write_text(json.dumps(document))
 
 
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("namespace", [None, NAMESPACE])
+def test_branch_file_differing_only_in_case_names_no_file(tmp_path, version, namespace):
+    # On a case-insensitive volume the misspelled name would open the peer under
+    # a second name, and so a second identity, importing it twice. It is an
+    # absent peer on every volume.
+    directory = tmp_path / "fibers"
+    names = write_v3_fibers(directory)
+    for i, name in enumerate(names):
+        path = directory / (name + ".json")
+        document = json.loads(path.read_text())
+        document["version"] = version
+        if i == 0:
+            document["branches"][0]["branch_file"] = names[1].upper() + ".json"
+        path.write_text(json.dumps(document))
+    options = {} if namespace is None else dict(uuid_namespace=namespace)
+    with ObjectStore.create(str(tmp_path / "strict.vcobj"), author="test") as store:
+        report = store.ingest_geometry_source("fiber", directory, **options)
+        problems = " ".join(report["problems"])
+        assert report["ingested"] == 0 and "branch target file is absent" in problems, report
+        assert names[1] + ".json differs only in case" in problems, report
+        assert store.object_count("fiber") == 0
+    with ObjectStore.create(str(tmp_path / "dropped.vcobj"), author="test") as store:
+        report = store.ingest_geometry_source("fiber", directory, drop_dangling_branches=True, **options)
+        # One fiber each, linked once by the exactly spelled reciprocal branch.
+        assert report["ingested"] == 2 and report["edges_imported"] == 1 and not report["problems"], report
+        assert store.object_count("fiber") == 2
+
+
+def test_branch_file_naming_a_broken_symlink_dangles(tmp_path):
+    # A directory entry that names nothing readable is an absent peer, as before
+    # exact-name lookup: dropped when asked, not an import failure.
+    names = write_v3_fibers(tmp_path / "fibers")
+    (tmp_path / "fibers" / "broken.json").symlink_to(tmp_path / "nowhere.json")
+    add_dangling_branch(tmp_path / "fibers", names[0], target="broken.json")
+    with ObjectStore.create(str(tmp_path / "strict.vcobj"), author="test") as store:
+        report = store.ingest_geometry_source("fiber", tmp_path / "fibers", uuid_namespace=NAMESPACE)
+        assert report["ingested"] == 0 and "branch target file is absent" in " ".join(report["problems"]), report
+    with ObjectStore.create(str(tmp_path / "dropped.vcobj"), author="test") as store:
+        report = store.ingest_geometry_source("fiber", tmp_path / "fibers", uuid_namespace=NAMESPACE,
+                                              drop_dangling_branches=True)
+        assert report["ingested"] == 2 and report["edges_imported"] == 1 and not report["problems"], report
+        dropped = store.object(derived("fiber:" + names[0]))["meta"]["source"]["dropped_branches"]
+        assert [d["branch_file"] for d in dropped] == ["broken.json"]
+
+
 def test_dangling_branches_fail_unless_dropped(tmp_path):
     names = write_v3_fibers(tmp_path / "fibers")
     add_dangling_branch(tmp_path / "fibers", names[0])
