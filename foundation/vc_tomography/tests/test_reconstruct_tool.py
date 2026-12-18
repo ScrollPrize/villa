@@ -294,6 +294,36 @@ def test_a_lone_helix(tmp_path, acquisition):
     assert np.corrcoef(img[inside], alone[inside])[0, 1] > 0.995
 
 
+def test_shared_projection_cache_reconstructs_offline(tmp_path, acquisition, monkeypatch):
+    proj, geometry = acquisition
+    args = ("--z", "100", "106", "--roi", "100", "164", "90", "150", "--chunk", "2", "--format", "tiff", "--tag", "block")
+    _run(tmp_path / "local", acquisition, *args)
+    monkeypatch.setenv("VC_TOMOGRAPHY_PROJECTION_CACHE", str(tmp_path / "shared"))
+    monkeypatch.setenv("VC_TOMOGRAPHY_CACHE_MIN_FREE_BYTES", "0")
+    monkeypatch.setenv("VC_TOMOGRAPHY_CACHE_OFFLINE", "0")
+    with s3_server(proj.parent) as url:
+        remote = (url + "/projections", geometry)
+        _run(tmp_path / "online", remote, *args)
+    # A new executable, new calibration cache and no server. No temporary whole-file staging.
+    monkeypatch.setenv("VC_TOMOGRAPHY_CACHE_OFFLINE", "1")
+    _run(tmp_path / "offline", remote, *args)
+    for label in ("online", "offline"):
+        out = tmp_path / label / "block"
+        assert not (out / "stream").exists()
+        manifest = json.loads((out / "manifest.json").read_text())
+        assert manifest["remote"]["files_held"] == 0
+        cache = manifest["projection_cache"]
+        assert cache["offline"] == (label == "offline")
+        if label == "offline":
+            assert manifest["remote"]["requests"] == cache["written_bytes"] == cache["fetched_bytes"] == 0
+            assert cache["hit_bytes"] > 0
+        else:
+            assert cache["written_bytes"] == cache["fetched_bytes"] > 0
+        for z in range(100, 106):
+            path = f"float32/z{z:05d}.tiff"
+            np.testing.assert_array_equal(tifffile.imread(out / path), tifffile.imread(tmp_path / "local/block" / path))
+
+
 def test_projections_from_a_remote_location(tmp_path, acquisition):
     """PROJECTIONS as a public S3 location (vc_tomography/remote.hpp): the slices are those of the folder on disk bit
     for bit. Single slices are read by byte ranges and hold nothing on disk; a range of slices holds the frame files

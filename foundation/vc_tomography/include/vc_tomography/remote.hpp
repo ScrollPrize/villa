@@ -7,7 +7,7 @@
 // folders come from S3 listings (ListObjectsV2), so a plain web server that does not answer them cannot be a
 // location. Requests are anonymous. The file names of such a scan (Scan::master, FrameList::files) are https URLs.
 //
-// What is read, and what is kept:
+// Default behaviour without a persistent projection cache:
 //  - A master file is read whole into memory when it is opened. Nothing of it is written to disk.
 //  - Frames are read by byte ranges: only the rows asked for are requested, and nothing is kept. This is how a
 //    calibration reads (a few rows of some frames of most files) and how single slices are reconstructed.
@@ -17,8 +17,8 @@
 //    there, and deleted when the last planned chunk that needs it is done. A file is held only while the same
 //    run is still going to read it; nothing is left when the run ends.
 //
-// Only plain (uncompressed) frames are read by byte ranges. Frames stored compressed (JPEG 2000 chunks) are
-// fetched whole into the stream directory and held until their reader is destroyed.
+// A shared ProjectionCache (projection_cache.hpp) replaces temporary whole HTTP/S3 files with persistent
+// versioned byte ranges, including metadata and compressed chunks. A reader never deletes those bytes.
 #include <cstdint>
 #include <string>
 #include <vector>

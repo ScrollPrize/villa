@@ -38,6 +38,11 @@ whose positions add up to it (`["ss1_y1", "ss1_y3"]` for PHerc0051.04.08, where 
 
 ### Reading the scans from a public S3 bucket
 
+For repeated experiments, set `VC_TOMOGRAPHY_PROJECTION_CACHE` to a directory on local disk.
+The [shared projection cache](projection_cache.md) saves versioned byte ranges across runs, including
+compressed chunks. It replaces whole-file staging for HTTP/S3. The manifest records its activity under
+`projection_cache`. The temporary storage rules below describe the default with this option unset.
+
 `PROJ` may be a remote location instead of a folder: `s3://bucket/prefix`, the bucket's https address
 (`https://bucket.s3.region.amazonaws.com/prefix`), or the address the bucket's browser page shows
 (`https://bucket.s3.region.amazonaws.com/index.html#prefix/`). The layout below it is the one above. Nothing is
@@ -62,7 +67,7 @@ vc_tomography_reconstruct "https://vesuvius-challenge-open-data.s3.us-east-1.ama
   hundred GB at once (the files of every frame that sees the current chunk), so put it on a disk with room.
 - Short ranges are read by byte ranges alone: a file is held only when reading it by ranges would cost more than
   fetching it, counting each request as a mebibyte of transfer.
-- Uncompressed frames only are read by byte ranges; a file of JPEG 2000 frames is fetched whole.
+- Compressed frames can also be read by byte range at the granularity of the stored compressed chunks.
 - While a chunk waits for its frames the progress bar stands still (the first chunk of a run through a helix
   fetches the files of every frame that sees it: 14 minutes for PHerc0306B). A line every `--fetch_report SECONDS`
   (default 30; 0: none) then says what has arrived: `fetching: 152 of 4160 frame files whole, 86.3 GiB received,

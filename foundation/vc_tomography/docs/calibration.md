@@ -97,8 +97,10 @@ a reconstruction uses the frames the calibration placed: after the scan has grow
 remove its `geometry.json`) to use the new frames.
 
 The scans may be given as remote locations (a public S3 bucket; see
-[Reconstructing a scan](reconstruction.md#reading-the-scans-from-a-public-s3-bucket)): the calibrations then
-request the rows they compare by byte ranges and write no frame to disk.
+[Reconstructing a scan](reconstruction.md#reading-the-scans-from-a-public-s3-bucket)). Calibrations then
+request the rows they compare by byte ranges. Enable the [shared projection cache](projection_cache.md)
+to reuse those bytes in subsequent calibrations and reconstructions. Reduced darks and flats remain in
+the calibration directory selected by `--cache_dir`.
 
 ### Commands by scan type
 

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -20,10 +21,12 @@
 #include <thread>
 
 #include "io/paths.hpp"
+#include "io/projection_cache.hpp"
 #include "io/text_file.hpp"
 #include "vc_reader/http.hpp"
 #include "vc_reader/s3_listing.hpp"
 #include "vc_reader/sftp.hpp"
+#include "vc_reader/source_reader.hpp"
 #include "vc_reader/zarr.hpp"
 #include "vc_tomography/common.hpp"
 #include "vc_tomography/remote.hpp"
@@ -43,14 +46,28 @@ constexpr std::int64_t kPiece = std::int64_t{16} << 20;
 constexpr std::int64_t kCoalesceGap = std::int64_t{64} << 10;
 constexpr std::size_t kCoalesceMax = std::size_t{8} << 20;
 
-struct Entry {
-    bool dir = false;
-    std::int64_t size = 0;
-    std::string change;  // the object's ETag, else its time of change
-};
-using Folder = std::map<std::string, Entry>;
+std::shared_ptr<ProjectionCache> configured_cache() {
+    const char* dir = std::getenv("VC_TOMOGRAPHY_PROJECTION_CACHE");
+    const auto option = [](const char* name, std::uint64_t fallback) {
+        const char* env = std::getenv(name);
+        if (!env || !*env) return fallback;
+        const char* end = env + std::strlen(env);
+        std::uint64_t value = 0;
+        const auto parsed = std::from_chars(env, end, value);
+        if (parsed.ec != std::errc() || parsed.ptr != end) throw Error(std::string("invalid unsigned value for ") + name);
+        return value;
+    };
+    const auto offline = option("VC_TOMOGRAPHY_CACHE_OFFLINE", 0);
+    if (offline > 1 || (offline && (!dir || !*dir)))
+        throw Error("VC_TOMOGRAPHY_CACHE_OFFLINE expects 0 or 1 and requires VC_TOMOGRAPHY_PROJECTION_CACHE when enabled");
+    if (!dir || !*dir) return {};
+    return std::make_shared<ProjectionCache>(dir, offline != 0,
+        option("VC_TOMOGRAPHY_CACHE_MAX_BYTES", std::uint64_t{32} << 30),
+        option("VC_TOMOGRAPHY_CACHE_MIN_FREE_BYTES", std::uint64_t{16} << 30));
+}
 
 struct Shared {
+    std::shared_ptr<ProjectionCache> cache = configured_cache();
     std::mutex mutex;
     std::condition_variable changed;
     std::map<std::string, std::shared_ptr<const Folder>> folders;
@@ -482,10 +499,18 @@ void each(std::size_t n, int threads, Run&& run) {
 // what a remote folder holds (every page of its listing), kept for the process
 std::shared_ptr<const Folder> folder(const std::string& location) {
     Shared& s = shared();
+    std::shared_ptr<ProjectionCache> cache;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         const auto it = s.folders.find(location);
         if (it != s.folders.end()) return it->second;
+        cache = s.cache;
+    }
+    if (cache) {
+        if (auto listed = CacheAccess::listing(*cache, location)) {
+            std::lock_guard lock(s.mutex);
+            return s.folders.emplace(location, std::move(listed)).first->second;
+        }
     }
     if (sftp_location(location)) {
         auto listed = sftp_folder(location);
@@ -508,7 +533,8 @@ std::shared_ptr<const Folder> folder(const std::string& location) {
         for (const vcr::s3::Object& o : page.objects) {
             const std::string name = o.key.substr(std::min(o.key.size(), prefix.key.size()));
             if (name.empty() || name.find('/') != std::string::npos) continue;
-            (*out)[name] = {false, static_cast<std::int64_t>(o.size), o.etag.empty() ? o.lastModified : o.etag};
+            (*out)[name] = {false, static_cast<std::int64_t>(o.size), o.etag.empty() ? o.lastModified : o.etag,
+                            !o.etag.empty() && !o.etag.starts_with("W/")};
         }
         for (const std::string& c : page.commonPrefixes) {
             std::string name = c.substr(std::min(c.size(), prefix.key.size()));
@@ -517,6 +543,7 @@ std::shared_ptr<const Folder> folder(const std::string& location) {
         }
         token = page.nextContinuationToken;
     } while (!token.empty());
+    if (cache) CacheAccess::remember(*cache, location, *out);
     std::lock_guard<std::mutex> lock(s.mutex);
     return s.folders.emplace(location, std::move(out)).first->second;
 }
@@ -528,6 +555,75 @@ const Entry* entry(const std::string& location, std::shared_ptr<const Folder>& k
     keep = folder(parent);
     const auto it = keep->find(name);
     return it == keep->end() ? nullptr : &it->second;
+}
+
+struct Merged {
+    const std::string* location;
+    std::int64_t start, end;
+    std::vector<const Range*> parts;
+    std::vector<char> buffer;
+
+    Range target() {
+        if (parts.size() == 1) return *parts.front();
+        buffer.resize(static_cast<std::size_t>(end - start));
+        return {location, start, buffer.size(), buffer.data()};
+    }
+    void scatter() const {
+        if (parts.size() > 1)
+            for (const Range* r : parts) std::memcpy(r->out, buffer.data() + (r->offset - start), r->length);
+    }
+};
+
+// An object may change between listing, metadata and pixel reads. Have vc_reader
+// check each response against the listed ETag before publishing any of the gaps.
+void fetch_pinned(const std::string& location, const Entry& e, const Range& r) {
+    if (!e.strong_etag) return http_get_range_into(location, r.offset, r.length, static_cast<char*>(r.out));
+    static vcr::sources::EncodedFiles files([](const std::string&) {
+        vcr::zarr::OpenOptions options;
+        options.connections = kConnections;
+        return options;
+    });
+    Slot slot;
+    auto result = files.readRanges(request_url(location), {{static_cast<std::uint64_t>(r.offset), r.length}}, e.change);
+    if (result.size != static_cast<std::uint64_t>(e.size) || result.parts.at(0).size() != r.length)
+        throw IoError("projection cache: inconsistent range or object size for " + location);
+    std::memcpy(r.out, result.parts[0].data(), r.length);
+    auto& s = shared();
+    std::lock_guard lock(s.mutex);
+    ++s.counts.requests;
+    s.counts.bytes += r.length;
+}
+
+void cached_read(ProjectionCache& cache, std::vector<Merged>& merged) {
+    std::vector<std::span<Merged>> batches;
+    for (std::size_t i = 0; i < merged.size();) {
+        const auto first = i++;
+        while (i < merged.size() && merged[i].location == merged[first].location) ++i;
+        batches.emplace_back(merged.data() + first, i - first);
+    }
+    const int threads = std::min<std::size_t>(batches.size(), 8);
+    each(batches.size(), threads, [&](std::size_t i) {
+        const auto batch = batches[i];
+        const auto& url = *batch.front().location;
+        std::shared_ptr<const Folder> keep;
+        const auto* info = entry(url, keep);
+        if (!info || info->dir) throw IoError("no such remote file in projection listing: " + url);
+        std::vector<Range> ranges;
+        ranges.reserve(batch.size());
+        for (auto& m : batch) {
+            if (m.end > info->size) throw IoError("range past end of file: " + url);
+            ranges.push_back(m.target());
+        }
+        CacheAccess::read(cache, url, *info, ranges, [&](const std::vector<Range>& missing) {
+            std::vector<Range> pieces;
+            for (const auto& r : missing)
+                for (std::size_t at = 0; at < r.length; at += kPiece)
+                    pieces.push_back({r.location, r.offset + static_cast<std::int64_t>(at),
+                                      std::min<std::size_t>(kPiece, r.length - at), static_cast<char*>(r.out) + at});
+            each(pieces.size(), kPerCall / threads, [&](std::size_t j) { fetch_pinned(url, *info, pieces[j]); });
+        });
+        for (const auto& m : batch) m.scatter();
+    });
 }
 
 std::string stream_file(const std::string& directory, const std::string& location) {
@@ -591,6 +687,19 @@ void fetch(const std::string& location, const std::string& path, std::int64_t by
 bool remote(const std::string& location) {
     return location.rfind("https://", 0) == 0 || location.rfind("http://", 0) == 0 || location.rfind("s3://", 0) == 0 || location.rfind("s3+", 0) == 0 ||
            sftp_location(location);
+}
+
+bool uses_range_cache(const std::string& location) {
+    return remote(location) && !sftp_location(location) && projection_cache() != nullptr;
+}
+
+std::string projection_location(const std::string& location) {
+    if (remote(location)) return absolute(location);
+    if (auto cache = projection_cache()) {
+        auto url = CacheAccess::mirror_url(*cache, location);
+        if (!url.empty()) return url;
+    }
+    return location;
 }
 
 std::string absolute(const std::string& given) {
@@ -692,7 +801,7 @@ std::string whole(const std::string& location) {
     const std::int64_t n = size(location);
     std::string out(static_cast<std::size_t>(n), '\0');
     const std::size_t pieces = static_cast<std::size_t>((n + kPiece - 1) / kPiece);
-    if (sftp_location(location)) {  // (read() splits it over the sessions)
+    if (sftp_location(location) || projection_cache()) {
         if (n) read({Range{&location, 0, static_cast<std::size_t>(n), out.data()}});
         return out;
     }
@@ -705,8 +814,10 @@ std::string whole(const std::string& location) {
 
 void read(const std::vector<Range>& ranges) {
     if (ranges.empty()) return;
+    const auto cache = projection_cache();
     // SFTP: adaptive batch sizing across all active sessions, reusing persistent per-session read handles.
     if (sftp_location(*ranges.front().location)) {
+        if (cache && cache->offline()) throw IoError("SFTP reads are unavailable in projection cache offline mode");
         std::size_t total_bytes = 0;
         for (const Range& r : ranges) total_bytes += r.length;
         const std::size_t active = sftp_sessions();
@@ -735,13 +846,11 @@ void read(const std::vector<Range>& ranges) {
     // HTTP/S3: group by URL, sort by offset, coalesce nearby ranges (gap <= 64 KiB, merged span <= 8 MiB),
     // and stream single-range groups zero-copy directly into Range::out.
     std::map<std::string, std::vector<const Range*>> by_url;
-    for (const Range& r : ranges)
-        if (r.length > 0) by_url[*r.location].push_back(&r);
-    struct Merged {
-        const std::string* location = nullptr;
-        std::int64_t start = 0, end = 0;
-        std::vector<const Range*> parts;
-    };
+    for (const Range& r : ranges) {
+        if (!r.length) continue;
+        if (r.offset < 0 || r.length > static_cast<std::uint64_t>(INT64_MAX - r.offset)) throw IoError("invalid remote byte range");
+        by_url[*r.location].push_back(&r);
+    }
     std::vector<Merged> merged;
     for (auto& [loc, list] : by_url) {
         std::sort(list.begin(), list.end(), [](const Range* a, const Range* b) {
@@ -752,31 +861,32 @@ void read(const std::vector<Range>& ranges) {
             if (!merged.empty() && merged.back().location == &loc) {
                 const std::int64_t new_end = std::max(merged.back().end, r_end);
                 const std::size_t new_span = static_cast<std::size_t>(new_end - merged.back().start);
-                if (r->offset <= merged.back().end + kCoalesceGap && new_span <= kCoalesceMax) {
+                // A gap in a sparse mirror need not exist. Never widen a cache read across one.
+                if (r->offset - merged.back().end <= (cache ? 0 : kCoalesceGap) &&
+                    (new_span <= kCoalesceMax || (cache && r->offset < merged.back().end))) {
                     merged.back().end = new_end;
                     merged.back().parts.push_back(r);
                     continue;
                 }
             }
-            merged.push_back({&loc, r->offset, r_end, {r}});
+            merged.push_back({&loc, r->offset, r_end, {r}, {}});
         }
     }
+    if (cache) {
+        cached_read(*cache, merged);
+        return;
+    }
     each(merged.size(), kPerCall, [&](std::size_t i) {
-        const Merged& m = merged[i];
-        if (m.parts.size() == 1) {
-            const Range* r = m.parts[0];
-            http_get_range_into(*m.location, r->offset, r->length, static_cast<char*>(r->out));
-            return;
-        }
-        const std::size_t span = static_cast<std::size_t>(m.end - m.start);
-        std::vector<char> buf(span);
-        http_get_range_into(*m.location, m.start, span, buf.data());
-        for (const Range* r : m.parts)
-            std::memcpy(r->out, buf.data() + static_cast<std::size_t>(r->offset - m.start), r->length);
+        auto& m = merged[i];
+        const Range r = m.target();
+        http_get_range_into(*m.location, r.offset, r.length, static_cast<char*>(r.out));
+        m.scatter();
     });
 }
 
 int hold(const std::string& location) {
+    if (const auto cache = projection_cache(); cache && (cache->offline() || !sftp_location(location)))
+        throw IoError("projection cache requires range reads for " + location);
     const std::string path = stream_file(stream_directory_in_use(), location);
     Shared& s = shared();
     for (;;) {
@@ -847,6 +957,22 @@ void let_go(const std::string& location) {
 }  // namespace io::source
 
 bool is_remote(const std::string& location) { return io::source::remote(location); }
+
+void set_projection_cache(std::shared_ptr<ProjectionCache> cache) {
+    auto& s = io::source::shared();
+    std::lock_guard lock(s.mutex);
+    if (!s.files.empty() || !s.fetching.empty() || s.in_flight)
+        throw Error("set the projection cache before opening readers");
+    s.whole.clear();
+    s.folders.clear();
+    s.cache = std::move(cache);
+}
+
+std::shared_ptr<ProjectionCache> projection_cache() {
+    auto& s = io::source::shared();
+    std::lock_guard lock(s.mutex);
+    return s.cache;
+}
 
 void hide_remote_files(const std::vector<std::string>& locations) {
     auto& s = io::source::shared();

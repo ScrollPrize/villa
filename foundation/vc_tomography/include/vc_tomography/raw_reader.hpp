@@ -101,7 +101,8 @@ class RawReader {
     // keep_whole: these files will be read again and again (a reconstruction walking through their frames): each is
     // fetched whole into the stream directory when it is next read, and read from there like a file on disk.
     // release: no more reads of these files are expected; the copies are deleted, and a later read is by byte ranges
-    // again. The reader's end releases every file. Frames stored compressed are always fetched whole.
+    // again. The reader's end releases every file. With a shared projection cache HTTP/S3 files
+    // always use byte ranges (including compressed chunks) and keep_whole is ignored.
     // Both are for files of this reader's list by their index; local files are left alone.
     void keep_whole(const std::vector<int>& files);
     void release(const std::vector<int>& files);

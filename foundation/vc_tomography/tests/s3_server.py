@@ -71,7 +71,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             a, b = given.split("=")[1].split("-")
             a, b = int(a), min(int(b), size - 1)
             f.seek(a)
-            return self._send(206, f.read(b - a + 1), extra=(("Content-Range", f"bytes {a}-{b}/{size}"),))
+            st = os.fstat(f.fileno())
+            return self._send(206, f.read(b - a + 1), extra=(("Content-Range", f"bytes {a}-{b}/{size}"),
+                                                             ("ETag", f'"{st.st_size}-{st.st_mtime_ns}"')))
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)

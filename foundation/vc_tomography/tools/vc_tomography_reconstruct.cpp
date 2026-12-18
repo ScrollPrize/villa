@@ -68,6 +68,7 @@
 #include "vc_tomography/reconstruction.hpp"
 #include "vc_tomography/reference.hpp"
 #include "vc_tomography/remote.hpp"
+#include "vc_tomography/projection_cache.hpp"
 #include "vc_tomography/zarr.hpp"
 #include "io/command_line.hpp"
 #include "io/images.hpp"
@@ -118,6 +119,7 @@ int usage() {
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
                  "                           [--stream_dir DIR] [--fetch_report SECONDS] [--mosaic NAME]\n"
                  "  --mosaic NAME  Calibrate and merge the NAME_T<ring>-<position> tile folders under PROJECTIONS.\n"
+                 "  VC_TOMOGRAPHY_PROJECTION_CACHE=DIR shares HTTP/S3 ranges. VC_TOMOGRAPHY_CACHE_OFFLINE=1 uses only cached projections.\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -235,6 +237,27 @@ Json ints_json(const std::vector<int>& v) {
     Json j = Json::list();
     for (int x : v) j.add(Json::whole_number(x));
     return j;
+}
+
+void record_projection_io(Json& manifest, const Args& a) {
+    if (const auto cache = projection_cache()) {
+        const auto c = cache->stats();
+        manifest.put("projection_cache", Json::dict()
+                        .set("offline", Json::of_bool(cache->offline()))
+                        .set("hit_bytes", Json::whole_number(c.hit_bytes))
+                        .set("fetched_bytes", Json::whole_number(c.fetched_bytes))
+                        .set("written_bytes", Json::whole_number(c.written_bytes))
+                        .set("bypassed_bytes", Json::whole_number(c.bypassed_bytes)));
+    }
+    if (is_remote(a.text("projections"))) {
+        const RemoteCounts c = remote_counts();
+        manifest.put("remote", Json::dict()
+                                   .set("requests", Json::of(static_cast<double>(c.requests)))
+                                   .set("bytes", Json::of(static_cast<double>(c.bytes)))
+                                   .set("files_held", Json::of(static_cast<double>(c.files)))
+                                   .set("bytes_of_files_held", Json::of(static_cast<double>(c.file_bytes)))
+                                   .set("most_bytes_held_at_once", Json::of(static_cast<double>(c.held_peak))));
+    }
 }
 
 struct Run {
@@ -420,6 +443,8 @@ struct Run {
                 if (!ec && static_cast<std::int64_t>(space.available) < held.peak_bytes + (std::int64_t{2} << 30))
                     fail("the stream directory " + stream_directory() + " has " + std::to_string(space.available >> 30) + " GiB free and the run holds up to " +
                          std::to_string(held.peak_bytes >> 30) + " GiB of frame files at once: give --stream_dir on a larger disk, or reconstruct fewer slices per run");
+            } else if (io::source::uses_range_cache(a.text("projections"))) {
+                say("Reading frame ranges through the shared projection cache");
             } else {
                 say("streaming: every frame is read by byte ranges; nothing is held on disk");
             }
@@ -517,15 +542,7 @@ struct Run {
         }
         if (!mid.pixels.empty()) write_png(out + "/preview_mid.png", mid.pixels.data(), mid.ny, mid.nx);
         manifest.put("seconds", Json::of(std::round(since(t_all) * 10) / 10));
-        if (is_remote(a.text("projections"))) {
-            const RemoteCounts c = remote_counts();
-            manifest.put("remote", Json::dict()
-                                       .set("requests", Json::of(static_cast<double>(c.requests)))
-                                       .set("bytes", Json::of(static_cast<double>(c.bytes)))
-                                       .set("files_held", Json::of(static_cast<double>(c.files)))
-                                       .set("bytes_of_files_held", Json::of(static_cast<double>(c.file_bytes)))
-                                       .set("most_bytes_held_at_once", Json::of(static_cast<double>(c.held_peak))));
-        }
+        record_projection_io(manifest, a);
         save_manifest();
     }
 };
@@ -737,15 +754,7 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
             }
         }
         manifest.put("seconds", Json::of(std::round(since(t_all) * 10) / 10));
-        if (is_remote(a.text("projections"))) {
-            const RemoteCounts c = remote_counts();
-            manifest.put("remote", Json::dict()
-                                       .set("requests", Json::of(static_cast<double>(c.requests)))
-                                       .set("bytes", Json::of(static_cast<double>(c.bytes)))
-                                       .set("files_held", Json::of(static_cast<double>(c.files)))
-                                       .set("bytes_of_files_held", Json::of(static_cast<double>(c.file_bytes)))
-                                       .set("most_bytes_held_at_once", Json::of(static_cast<double>(c.held_peak))));
-        }
+        record_projection_io(manifest, a);
         write_text(outdir + "/manifest.json", manifest.text());
         say("done in " + fmt("%.0f", since(t0)) + "s -> " + outdir);
         return 0;
@@ -872,7 +881,10 @@ int run(int argc, char** argv) {
             if (!path.empty()) fs::remove(path, ec);
         }
     } own_stream;
-    if (is_remote(a.text("projections"))) {
+    if (io::source::uses_range_cache(a.text("projections"))) {
+        const auto cache = projection_cache();
+        say("Using shared projection cache " + cache->directory() + (cache->offline() ? " (offline)" : ""));
+    } else if (is_remote(a.text("projections"))) {
         if (!a.get("stream_dir")) own_stream.path = outdir + "/stream";
         set_stream_directory(a.get("stream_dir") ? fs::absolute(a.text("stream_dir")).lexically_normal().string() : own_stream.path);
         say("projections are read from " + a.text("projections") + "; frame files a run comes back to are held in " + stream_directory() + " while it does");

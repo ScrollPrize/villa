@@ -29,6 +29,7 @@
 #include "vc_tomography/sino.hpp"
 #include "io/json.hpp"
 #include "io/json_values.hpp"
+#include "io/source.hpp"
 
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 #include "../cuda/cuda_utils.cuh"
@@ -1066,7 +1067,11 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
         if (!sd.reader || sd.file_index.empty()) continue;
         const int n_files = 1 + *std::max_element(sd.file_index.begin(), sd.file_index.end());
         bool any = false;
-        for (int f = 0; f < n_files && !any; ++f) any = sd.reader->remote(f);
+        std::vector<bool> stream(n_files);
+        for (int f = 0; f < n_files; ++f) {
+            stream[f] = sd.reader->remote(f) && !io::source::uses_range_cache(sd.reader->file(f));
+            any |= stream[f];
+        }
         if (!any) continue;
         const int rows = sd.reader->rows();
         const std::int64_t row_bytes = static_cast<std::int64_t>(sd.reader->cols()) * 2;
@@ -1080,7 +1085,7 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
             const int win = hi - lo + 2 * m + 1 + 2 * z_pad;
             for (int k = c.p0; k < c.p1; ++k) {
                 const int f = sd.file_index[static_cast<std::size_t>(k)];
-                if (!sd.reader->remote(f)) continue;
+                if (!stream[f]) continue;
                 const int w0 = c.row0[static_cast<std::size_t>(k - c.p0)] - z_pad;
                 const int a = std::max(0, w0), b = std::min(rows, w0 + win);
                 if (b <= a) continue;

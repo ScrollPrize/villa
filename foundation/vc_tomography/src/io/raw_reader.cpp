@@ -4,7 +4,9 @@
 #include <hdf5.h>
 
 #include "io/h5.hpp"
+#include "vc_tomography/projection_cache.hpp"
 #include "io/source.hpp"
+#include "io/range_file.hpp"
 #include <omp.h>
 #include <unistd.h>
 
@@ -229,7 +231,12 @@ RawReader::RawReader(std::vector<std::string> files, std::string dataset, int ro
     infos_.resize(files_.size());
     remote_.resize(files_.size());
     whole_.assign(files_.size(), 0);
-    for (std::size_t i = 0; i < files_.size(); ++i) remote_[i] = io::source::remote(files_[i]);
+    const auto cache = projection_cache();
+    for (std::size_t i = 0; i < files_.size(); ++i) {
+        auto& path = files_[i];
+        if (cache) path = io::source::projection_location(path);
+        remote_[i] = io::source::remote(path);
+    }
     h5::quiet();
 }
 
@@ -244,7 +251,7 @@ void RawReader::keep_whole(const std::vector<int>& files) {
     std::lock_guard<std::mutex> lock(sync_->modes);
     for (const int f : files) {
         if (f < 0 || static_cast<std::size_t>(f) >= files_.size()) throw Error("RawReader: bad file index");
-        if (remote_[f]) whole_[f] = 1;
+        if (remote_[f] && !io::source::uses_range_cache(files_[f])) whole_[f] = 1;
     }
 }
 
@@ -305,7 +312,13 @@ std::mutex g_layouts_mutex;
 std::map<std::int64_t, std::vector<std::int64_t>> g_layouts;
 
 std::string file_info_key(const std::string& path, const std::string& dataset, const std::string& dtype, int stored_rows, int stored_cols) {
-    return io::source::state(path) + "|" + dataset + "|" + dtype + "|" + std::to_string(stored_rows) + "x" + std::to_string(stored_cols);
+    auto key = io::source::state(path) + "|" + dataset + "|" + dtype + "|" + std::to_string(stored_rows) + "x" + std::to_string(stored_cols);
+    // A layout learned elsewhere must not skip acquiring the header blocks
+    // required to reopen this cache in a fresh process without the server.
+    if (io::source::remote(path))
+        if (const auto cache = projection_cache())
+            key += (cache->offline() ? "|offline:" : "|online:") + cache->directory();
+    return key;
 }
 
 }  // namespace
@@ -347,7 +360,8 @@ void RawReader::prepare(const std::vector<int>& files) {
         if (!has_info && !is_projection_store_scan(files_[f]) && !sync_->vfd_blocks.count(f)) fresh.push_back(f);
         if (whole_[f] && !io::source::held(files_[f])) wholes.push_back(f);
     }
-    if (!fresh.empty()) {
+    // A same-size file's speculative layout may include unrecorded blocks in a sparse mirror.
+    if (const auto cache = projection_cache(); !fresh.empty() && !(cache && cache->offline())) {
         // Discover block layout once per unseen file size (via block-cached VFD), then pre-seed all remaining files in 1 parallel RTT.
         std::vector<std::pair<int, std::int64_t>> sizes;
         sizes.reserve(fresh.size());
@@ -660,20 +674,7 @@ std::shared_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, co
 
 namespace {
 
-void pread_all(int fd, void* buf, std::size_t n, std::int64_t off, const std::string& path) {
-    char* p = static_cast<char*>(buf);
-    while (n > 0) {
-        const ssize_t r = ::pread(fd, p, n, off);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            throw Error("RawReader: read error in " + path + ": " + std::strerror(errno));
-        }
-        if (r == 0) throw Error("RawReader: unexpected end of file in " + path);
-        p += r;
-        n -= static_cast<std::size_t>(r);
-        off += r;
-    }
-}
+using io::pread_all;
 
 // the reading threads of the compressed paths keep one file open each
 struct OpenFile {

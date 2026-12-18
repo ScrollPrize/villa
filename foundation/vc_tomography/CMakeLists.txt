@@ -39,6 +39,7 @@ message(STATUS "vc_tomography: CUDA kernels ${VC_TOMOGRAPHY_WITH_CUDA}")
 
 # ---------------------------------------------------------------- dependencies
 find_package(Ceres 2.2 REQUIRED COMPONENTS EigenSparse)
+find_package(SQLite3 3.24 REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
@@ -118,7 +119,7 @@ if(VC_TOMOGRAPHY_CPU_ARCH)
 endif()
 target_link_libraries(vc_tomography
   PUBLIC OpenMP::OpenMP_CXX Ceres::ceres
-  PRIVATE PkgConfig::FFTW3F PkgConfig::FFTW3 ${FFTW3F_OMP_LIB} HDF5::HDF5 vc_reader::reader)
+  PRIVATE PkgConfig::FFTW3F PkgConfig::FFTW3 ${FFTW3F_OMP_LIB} HDF5::HDF5 vc_reader::reader SQLite::SQLite3)
 # (vc_reader's headers are not written for -Wextra)
 set_source_files_properties(src/io/projection_store.cpp src/io/reference.cpp src/io/zarr.cpp PROPERTIES COMPILE_OPTIONS "-Wno-extra;-Wno-missing-field-initializers")
 set_source_files_properties(src/io/source.cpp PROPERTIES COMPILE_OPTIONS "-Wno-extra;-Wno-missing-field-initializers")

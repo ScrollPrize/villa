@@ -20,9 +20,10 @@ bit-reproducible between runs) are noted in [Reconstructing a scan](docs/reconst
 Frames can also be read at 1/2, 1/4 or 1/8 resolution, either from the JPEG 2000 files directly or from a
 projection store (a multiscale Zarr copy of the frames).
 
-The scans can be read straight from a public S3 bucket (`s3://...` or its https address) instead of a folder:
-frames are requested by byte ranges, and a run keeps a frame file on disk only while its later slices still read
-it. See [Reconstructing a scan](docs/reconstruction.md#reading-the-scans-from-a-public-s3-bucket).
+Scans can be read straight from a [public S3 bucket](docs/reconstruction.md#reading-the-scans-from-a-public-s3-bucket).
+Use a [shared projection cache](docs/projection_cache.md) to reuse detector ranges across calibration,
+reconstruction and separate experiments. Existing sparse mirrors and processed projection strips can be
+indexed in place. Without a cache, a run keeps temporary frame files only while later slices still need them.
 
 ## Apps
 

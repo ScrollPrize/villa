@@ -19,6 +19,7 @@
 #include "io/json.hpp"
 #include "vc_reader/native/sigv4.hpp"
 #include "io/paths.hpp"
+#include "io/scan_identity.hpp"
 #include "io/source.hpp"
 #include "io/text_file.hpp"
 #include "io/json_values.hpp"
@@ -43,32 +44,7 @@ void check_reduce(int reduce) {
 using io::exists;
 using io::read_text;
 
-bool same_acquisition(const Json& doc, std::size_t k, const std::string& saved, const std::string& master,
-                      const calibration::Scan* scan = nullptr) {
-    const bool same_path = io::source::absolute(saved) == io::source::absolute(master);
-    const Json* identities = doc.find("scan_identities");
-    if (!same_path && io::basename(saved) != io::basename(master)) return false;
-    std::string start, sample;
-    if (identities) {
-        if (!identities->is(Json::Array) || k >= identities->array.size()) return false;
-        const auto& id = identities->array[k];
-        const auto* time = id.find("start_time");
-        const auto* name = id.find("sample_name");
-        if (!time || !name || !time->is(Json::String) || !name->is(Json::String)) return false;
-        start = time->string;
-        sample = name->string;
-    } else {
-        if (same_path) return true;
-        if (!io::source::is_file(saved)) return false;
-        const auto original = calibration::read_record(saved, false);
-        start = original.start_time;
-        sample = original.sample_name;
-    }
-    if (!same_path && start.empty()) return false;
-    if (scan) return start == scan->start_time && sample == scan->sample_name;
-    const auto record = calibration::read_record(master, false);
-    return start == record.start_time && sample == record.sample_name;
-}
+using io::same_acquisition;
 
 std::string absolute(const std::string& p) { return std::filesystem::absolute(p).lexically_normal().string(); }
 

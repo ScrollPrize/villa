@@ -12,6 +12,9 @@
 namespace vc_tomography::io::source {
 
 bool remote(const std::string& location);
+bool uses_range_cache(const std::string& location);
+// Normalize remote names and route registered sparse files through verified range reads.
+std::string projection_location(const std::string& location);
 // A path made absolute and normal (io::abspath), or a remote location in its one form: an https URL without a
 // trailing "/", "s3://bucket/key" and a bucket browser's ".../index.html#key/" rewritten to it.
 std::string absolute(const std::string& given);

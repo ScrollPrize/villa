@@ -373,7 +373,9 @@ FlatField store_flat_field(const Record& rec, int reduce, int rows, int cols) {
 
 }  // namespace
 
-Session::Session(const std::vector<std::string>& scans, int threads, int reduce, const std::string& store, int bin) : impl_(std::make_unique<Impl>()) {
+Session::Session(const std::vector<std::string>& given, int threads, int reduce, const std::string& store, int bin) : impl_(std::make_unique<Impl>()) {
+    std::vector<std::string> scans;
+    for (const auto& path : given) scans.push_back(io::source::projection_location(path));
     if (scans.empty()) throw Error("calibration session: no scan");
     if (reduce < 0 || reduce > 3) throw Error("calibration session: reduce is 0, 1, 2 or 3");
     const int factor = FrameGrid::of(reduce, bin).factor;
