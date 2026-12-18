@@ -8,7 +8,8 @@
 //   seed_stride    seed every n-th vertex in rows and columns (8)
 //   max_reach      longest ray, voxels (400)
 //   own_radius     hits within this many grid cells (rows and columns) of the ray's vertex are its own sheet (8)
-//   hash_cell      edge of the triangle hash cells, voxels (2 x vertex spacing)
+//   hash_block     the triangle hash lists blocks of this many quads per edge (4)
+//   hash_cell      edge of the triangle hash cells, voxels (hash_block x vertex spacing)
 //   angle_max      largest angle between the two normals of a kept pair, degrees (30)
 //   back_radius    the ray back from the hit must land within this many grid cells of the vertex (4)
 //   band_columns   columns per tile of the offset estimate (64)
@@ -17,6 +18,8 @@
 //   band_share     a tile counts when its median column offset has its side's overall sign and lies within this share
 //                  of the side's overall median (0.25); the pairs of other bands are not kept
 //   device         CUDA device of the pairing solve (required)
+//   tile_vertices  GPU work in column tiles of at most this many vertices, halos included (500000000)
+//   tile_margin    columns of a tile past its partner reach, and of the blend between solve tiles (512)
 //   pairing        SheetPairingOptions: stride, levels, steps, tolerance, check_every, rate, side, normal, smooth, fold, fold_floor, inverse
 //   min_gap        full gaps below this many voxels are unreliable (touching / crossing sheets) (4)
 //   inverse_tol    pairs whose inverse misses by more than this many cells are unreliable (8)
@@ -24,14 +27,15 @@
 //   smooth_cells   sigma of the blur of the total gap and the split, cells (2)
 //   ratio_decay    distance from two-sided data over which the split returns to 1:1, cells (64)
 //   workers        threads (32)
+//   write_offsets  also write the solved offsets (false)
 //
 // Writes <out>/surface (x/y/z/mask as read, half_in.tif, half_out.tif: float32 voxels, -1 at invalid vertices; unreliable.tif: uint8 bits, see below),
 // <out>/offsets_<rows>x<cols>.f32 (4 float32 per vertex: +n column, row, -n column, row offsets of the solved pairing,
-// NaN at invalid vertices), seeds_<n>.f32 and report.json.
+// NaN at invalid vertices; only with write_offsets: true), seeds_<n>.f32 and report.json.
 #include <vc_object_store/ParallelFor.hpp>
+#include <vc_object_store/geometry/GridNormals.hpp>
 #include <vc_object_store/geometry/SheetPairing.hpp>
 #include <vc_reader/distance_transform.hpp>
-#include <vc_reader/grid.hpp>
 #include <vc_reader/tifxyz.hpp>
 
 #include <nlohmann/json.hpp>
@@ -42,6 +46,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -64,34 +70,41 @@ float dot(const V3& a, const V3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * 
 V3 cross(const V3& a, const V3& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
 bool finite(const V3& a) { return std::isfinite(a[0]) && std::isfinite(a[1]) && std::isfinite(a[2]); }
 
-// The grid's quads, each two triangles, in a uniform hash of cells (built with vc_object_store's parallel sort);
+// The grid's quads, each two triangles, in blocks of block x block quads in a uniform hash of cells (built with vc_object_store's parallel sort);
 // rays walk the cells (Amanatides-Woo).
 struct TriangleHash {
     int64_t rows = 0, cols = 0;
     const std::vector<float>* xyz = nullptr;
     const std::vector<uint8_t>* valid = nullptr;
-    float cell = 32;
-    std::vector<std::pair<uint64_t, uint32_t>> entries;  // sorted (cell key, quad index r * (cols - 1) + c)
+    float cell = 64;
+    int64_t block = 4;  // quads per block edge: the hash lists blocks of block x block quads
+    std::vector<std::pair<uint64_t, uint32_t>> entries;  // sorted (cell key, block index)
 
     static uint64_t key(int64_t i, int64_t j, int64_t k) { return (uint64_t(i & 0x1fffff) << 42) | (uint64_t(j & 0x1fffff) << 21) | uint64_t(k & 0x1fffff); }
     V3 at(int64_t r, int64_t c) const { const auto n = std::size_t(3 * (r * cols + c)); return {(*xyz)[n], (*xyz)[n + 1], (*xyz)[n + 2]}; }
     bool ok(int64_t r, int64_t c) const { return (*valid)[std::size_t(r * cols + c)] != 0; }
+    bool quad(int64_t r, int64_t c) const { return ok(r, c) && ok(r + 1, c) && ok(r, c + 1) && ok(r + 1, c + 1); }
 
     void build(std::size_t workers, const std::function<void(const std::string&)>& tell)
     {
         const auto started = std::chrono::steady_clock::now();
         const auto since = [&] { return std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()); };
-        const int64_t qc = cols - 1, nq = (rows - 1) * qc;
-        if (nq > int64_t(std::numeric_limits<uint32_t>::max())) throw std::runtime_error("grid too large for the triangle hash");
+        const int64_t bc = (cols - 1 + block - 1) / block, nb = ((rows - 1 + block - 1) / block) * bc;
+        if (nb > int64_t(std::numeric_limits<uint32_t>::max())) throw std::runtime_error("grid too large for the triangle hash");
         std::vector<std::vector<std::pair<uint64_t, uint32_t>>> parts(workers);
         vc::objects::parallelFor(workers, workers, [&](std::size_t w) {
             auto& mine = parts[w];
-            for (int64_t q = int64_t(w); q < nq; q += int64_t(workers)) {
-                const int64_t r = q / qc, c = q % qc;
-                if (!ok(r, c) || !ok(r + 1, c) || !ok(r, c + 1) || !ok(r + 1, c + 1)) continue;
+            for (int64_t q = int64_t(w); q < nb; q += int64_t(workers)) {
                 V3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
-                for (const auto& p : {at(r, c), at(r + 1, c), at(r, c + 1), at(r + 1, c + 1)})
-                    for (int d = 0; d < 3; ++d) { lo[d] = std::min(lo[d], p[d]); hi[d] = std::max(hi[d], p[d]); }
+                bool any = false;
+                for (int64_t r = (q / bc) * block; r < std::min(rows - 1, (q / bc + 1) * block); ++r)
+                    for (int64_t c = (q % bc) * block; c < std::min(cols - 1, (q % bc + 1) * block); ++c) {
+                        if (!quad(r, c)) continue;
+                        any = true;
+                        for (const auto& p : {at(r, c), at(r + 1, c), at(r, c + 1), at(r + 1, c + 1)})
+                            for (int d = 0; d < 3; ++d) { lo[d] = std::min(lo[d], p[d]); hi[d] = std::max(hi[d], p[d]); }
+                    }
+                if (!any) continue;
                 for (int64_t i = int64_t(std::floor(lo[0] / cell)); i <= int64_t(std::floor(hi[0] / cell)); ++i)
                     for (int64_t j = int64_t(std::floor(lo[1] / cell)); j <= int64_t(std::floor(hi[1] / cell)); ++j)
                         for (int64_t k = int64_t(std::floor(lo[2] / cell)); k <= int64_t(std::floor(hi[2] / cell)); ++k) mine.emplace_back(key(i, j, k), uint32_t(q));
@@ -125,7 +138,7 @@ struct TriangleHash {
     // The first hit along o + t d, 0 < t <= reach, that is not within `own` grid cells of (ownR, ownC).
     Hit cast(const V3& o, const V3& d, float reach, int64_t ownR, int64_t ownC, int64_t own) const
     {
-        const int64_t qc = cols - 1;
+        const int64_t bc = (cols - 1 + block - 1) / block;
         std::array<int64_t, 3> idx{}, step{};
         std::array<float, 3> tMax{}, tDelta{};
         for (int a = 0; a < 3; ++a) {
@@ -140,12 +153,15 @@ struct TriangleHash {
             const uint64_t k = key(idx[0], idx[1], idx[2]);
             auto it = std::lower_bound(entries.begin(), entries.end(), std::pair<uint64_t, uint32_t>{k, 0});
             for (; it != entries.end() && it->first == k; ++it) {
-                const int64_t q = it->second, r = q / qc, c = q % qc;
-                if (std::abs(r - ownR) <= own && std::abs(c - ownC) <= own) continue;
-                const V3 p00 = at(r, c), p01 = at(r, c + 1), p10 = at(r + 1, c), p11 = at(r + 1, c + 1);
-                float t, u, v;
-                if (triangle(o, d, p00, p01, p10, t, u, v) && t > 0 && t <= reach && (best.t < 0 || t < best.t)) best = {t, float(c) + u, float(r) + v};
-                if (triangle(o, d, p11, p10, p01, t, u, v) && t > 0 && t <= reach && (best.t < 0 || t < best.t)) best = {t, float(c + 1) - u, float(r + 1) - v};
+                const int64_t b = it->second;
+                for (int64_t r = (b / bc) * block; r < std::min(rows - 1, (b / bc + 1) * block); ++r)
+                    for (int64_t c = (b % bc) * block; c < std::min(cols - 1, (b % bc + 1) * block); ++c) {
+                        if ((std::abs(r - ownR) <= own && std::abs(c - ownC) <= own) || !quad(r, c)) continue;
+                        const V3 p00 = at(r, c), p01 = at(r, c + 1), p10 = at(r + 1, c), p11 = at(r + 1, c + 1);
+                        float t, u, v;
+                        if (triangle(o, d, p00, p01, p10, t, u, v) && t > 0 && t <= reach && (best.t < 0 || t < best.t)) best = {t, float(c) + u, float(r) + v};
+                        if (triangle(o, d, p11, p10, p01, t, u, v) && t > 0 && t <= reach && (best.t < 0 || t < best.t)) best = {t, float(c + 1) - u, float(r + 1) - v};
+                    }
             }
             const float tExit = std::min({tMax[0], tMax[1], tMax[2]});
             // A hit counts once the walk has passed it: a nearer one may lie in a later cell only if beyond this cell's exit.
@@ -196,6 +212,36 @@ void pushPull(std::vector<float>& values, std::vector<float> weights, int64_t ro
     });
 }
 
+// Columns [a, b) of a rows x cols grid with k values per vertex.
+template<class T> std::vector<T> columnsOf(const std::vector<T>& full, int64_t rows, int64_t cols, int k, int64_t a, int64_t b, std::size_t workers)
+{
+    const int64_t w = b - a;
+    std::vector<T> part(std::size_t(rows * w * k));
+    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+        std::copy_n(full.begin() + std::ptrdiff_t((int64_t(r) * cols + a) * k), w * k, part.begin() + std::ptrdiff_t(int64_t(r) * w * k));
+    });
+    return part;
+}
+// Columns [from, to) of `part` (columns [a, a + width) of the grid) into the grid.
+template<class T> void putColumns(std::vector<T>& full, const std::vector<T>& part, int64_t rows, int64_t cols, int k, int64_t a, int64_t width, int64_t from, int64_t to, std::size_t workers)
+{
+    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+        std::copy_n(part.begin() + std::ptrdiff_t((int64_t(r) * width + from - a) * k), (to - from) * k, full.begin() + std::ptrdiff_t((int64_t(r) * cols + from) * k));
+    });
+}
+
+// A tile's view of whole-grid arrays: the arrays themselves when the tile is the whole grid, else copies of its
+// columns, held here.
+struct TileArrays {
+    int64_t rows, cols, a, b;
+    std::size_t workers;
+    std::deque<std::vector<float>> floats;
+    std::deque<std::vector<uint8_t>> bytes;
+    bool whole() const { return a == 0 && b == cols; }
+    const std::vector<float>& of(const std::vector<float>& full, int k) { return whole() ? full : floats.emplace_back(columnsOf(full, rows, cols, k, a, b, workers)); }
+    const std::vector<uint8_t>& of(const std::vector<uint8_t>& full, int k) { return whole() ? full : bytes.emplace_back(columnsOf(full, rows, cols, k, a, b, workers)); }
+};
+
 double quantile(std::vector<double> v, double q)
 {
     if (v.empty()) return std::nan("");
@@ -227,18 +273,10 @@ int run(const Json& cfg)
     vcr::tifxyz::Surface surface(rows, cols, std::move(coords.xyz), std::move(coords.valid), metadata);
     tell("read " + std::to_string(rows) + " x " + std::to_string(cols) + " vertices at " + std::to_string(spacing) + " voxels");
 
-    // Normals at the vertices.
-    std::vector<float> uv(std::size_t(2 * rows * cols)), pos(std::size_t(3 * rows * cols)), nrm(std::size_t(3 * rows * cols));
-    (void)surface.interpolator(vcr::grid::Interpolation::Bicubic);
-    tell("bicubic interpolator built");
-    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
-        for (int64_t c = 0; c < cols; ++c) { uv[2 * (r * std::size_t(cols) + std::size_t(c))] = float(c); uv[2 * (r * std::size_t(cols) + std::size_t(c)) + 1] = float(r); }
-        surface.pointsAt(&uv[2 * r * std::size_t(cols)], std::size_t(cols), vcr::grid::Interpolation::Bicubic, &pos[3 * r * std::size_t(cols)], &nrm[3 * r * std::size_t(cols)]);
-    });
-    tell("vertex normals");
     const auto& valid = surface.valid();
     const auto P = [&](int64_t r, int64_t c) { const auto n = std::size_t(3 * (r * cols + c)); return V3{surface.xyz()[n], surface.xyz()[n + 1], surface.xyz()[n + 2]}; };
-    const auto N = [&](int64_t r, int64_t c) { const auto n = std::size_t(3 * (r * cols + c)); return V3{nrm[n], nrm[n + 1], nrm[n + 2]}; };
+    // Vertex normals on the fly (vc::geometry::gridNormal, as the device computes them); NaN where a vertex has none.
+    const auto N = [&](int64_t r, int64_t c) { V3 n{NAN, NAN, NAN}; vc::geometry::gridNormal(surface.xyz().data(), valid.data(), rows, cols, r, c, n.data()); return n; };
     // Normal at a real grid position: bilinear blend of the four vertex normals, renormalised.
     const auto Nat = [&](float c, float r) {
         const int64_t c0 = std::clamp<int64_t>(int64_t(std::floor(c)), 0, cols - 2), r0 = std::clamp<int64_t>(int64_t(std::floor(r)), 0, rows - 2);
@@ -250,7 +288,9 @@ int run(const Json& cfg)
 
     TriangleHash hash;
     hash.rows = rows; hash.cols = cols; hash.xyz = &surface.xyz(); hash.valid = &valid;
-    hash.cell = float(cfg.value("hash_cell", 2 * spacing));
+    hash.block = cfg.value("hash_block", hash.block);
+    hash.cell = float(cfg.value("hash_cell", double(hash.block) * spacing));
+    if (hash.block < 1 || !(hash.cell > 0)) throw std::runtime_error("hash_block must be at least 1, hash_cell positive");
     hash.build(workers, tell);
     tell("triangle hash: " + std::to_string(hash.entries.size()) + " cell entries");
 
@@ -323,11 +363,14 @@ int run(const Json& cfg)
     // In/out cue of the kept pairs: the centre of the vertex's turn, as the centroid of the valid vertices of its row
     // within half a turn length to either side (turn length: the tile's median column offset, both sides averaged);
     // +1 when it lies along +n. Left 0 when the turn does not fit into the grid or fewer than half its vertices are valid.
-    std::vector<double> rowSum(std::size_t(rows * (cols + 1) * 3), 0.);
-    std::vector<int64_t> rowCount(std::size_t(rows * (cols + 1)), 0);
-    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+    // Prefix sums along the seed rows (every stride-th row).
+    const int64_t seedRows = (rows + stride - 1) / stride;
+    std::vector<double> rowSum(std::size_t(seedRows * (cols + 1) * 3), 0.);
+    std::vector<int64_t> rowCount(std::size_t(seedRows * (cols + 1)), 0);
+    vc::objects::parallelFor(std::size_t(seedRows), workers, [&](std::size_t sr) {
+        const std::size_t r = sr * std::size_t(stride);
         for (int64_t c = 0; c < cols; ++c) {
-            const auto o = r * std::size_t(cols + 1) + std::size_t(c);
+            const auto o = sr * std::size_t(cols + 1) + std::size_t(c);
             const bool ok = valid[r * std::size_t(cols) + std::size_t(c)] != 0;
             rowCount[o + 1] = rowCount[o] + (ok ? 1 : 0);
             const V3 p = ok ? P(int64_t(r), c) : V3{0, 0, 0};
@@ -344,7 +387,7 @@ int run(const Json& cfg)
         if (minus != median.end()) { length += std::abs(minus->second[0]); ++counted; }
         const auto half = int64_t(std::llround(length / counted / 2)), c = int64_t(s.c), r = int64_t(s.r);
         if (c - half < 0 || c + half >= cols) continue;
-        const auto o0 = std::size_t(r * (cols + 1) + c - half), o1 = std::size_t(r * (cols + 1) + c + half + 1);
+        const auto o0 = std::size_t((r / stride) * (cols + 1) + c - half), o1 = std::size_t((r / stride) * (cols + 1) + c + half + 1);
         const int64_t n = rowCount[o1] - rowCount[o0];
         if (2 * n < 2 * half + 1) continue;
         V3 centre{};
@@ -433,11 +476,12 @@ int run(const Json& cfg)
     po.fold = pc.value("fold", po.fold); po.foldFloor = pc.value("fold_floor", po.foldFloor); po.inverse = pc.value("inverse", po.inverse);
     po.stride = pc.value("stride", po.stride); po.tolerance = pc.value("tolerance", po.tolerance); po.checkEvery = pc.value("check_every", po.checkEvery);
     po.tell = tell;
-    std::vector<float> unitNormals(nrm.size());
-    for (std::size_t i = 0; i < valid.size(); ++i)
-        for (int d = 0; d < 3; ++d) unitNormals[3 * i + std::size_t(d)] = valid[i] && std::isfinite(nrm[3 * i + std::size_t(d)]) ? nrm[3 * i + std::size_t(d)] : 0.f;
+    po.workers = workers;
+    // Solved and measured: the vertices with a normal.
     std::vector<uint8_t> solvable(valid.size());
-    for (std::size_t i = 0; i < valid.size(); ++i) solvable[i] = valid[i] && finite(V3{nrm[3 * i], nrm[3 * i + 1], nrm[3 * i + 2]}) ? 1 : 0;
+    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+        for (int64_t c = 0; c < cols; ++c) solvable[r * std::size_t(cols) + std::size_t(c)] = finite(N(int64_t(r), c)) ? 1 : 0;
+    });
     const auto solveReport = [&](const vc::geometry::SheetPairingReport& solved) {
         Json steps = Json::array();
         for (const auto& st : solved.steps)
@@ -460,7 +504,6 @@ int run(const Json& cfg)
     mo.minGap = cfg.value("min_gap", mo.minGap); mo.inverseTol = cfg.value("inverse_tol", mo.inverseTol);
     mo.foldFloor = po.foldFloor; mo.turnShare = share; mo.turn = {overall[1], overall[-1]};
     mo.dilate = cfg.value("unreliable_dilate", mo.dilate);
-    const auto measure = [&]() { return vc::geometry::measureSheetPairs(rows, cols, surface.xyz(), unitNormals, solvable, valid, offsets, mo); };
     // Per side: the share of the solvable vertices per reason, in parallel over rows.
     const auto measureReport = [&](const vc::geometry::SheetMeasure& m) {
         Json j;
@@ -487,10 +530,93 @@ int run(const Json& cfg)
         return j;
     };
 
-    vc::geometry::SheetPairingReport solved;
-    vc::geometry::solveSheetPairing(rows, cols, surface.xyz(), unitNormals, solvable, offsets, po, &solved);
-    report["pairing"] = solveReport(solved);
-    tell("pairing solved in " + std::to_string(solved.seconds) + " s");
+    // GPU tiles: column ranges [a, b) around cores [c0, c1) (cores aligned to the solve's coarsest unknown cells);
+    // a grid within tile_vertices is one tile. Solve and measure tiles reach a partner's reach (the start offsets'
+    // largest column offset) plus tile_margin beyond their cores; neighbouring solve tiles are blended linearly over
+    // tile_margin columns around their seam. Measure and blur are per vertex / local, their tiles exact.
+    const int64_t tileVertices = cfg.value("tile_vertices", int64_t{500000000}), margin = cfg.value("tile_margin", int64_t{512});
+    if (margin < 2) throw std::runtime_error("tile_margin must be at least 2 columns");
+    struct Tile { int64_t a, b, c0, c1; };
+    const int64_t align = int64_t(po.stride) << (po.levels - 1);
+    const auto tilesFor = [&](int64_t halo) {
+        if (cols * rows <= tileVertices) return std::vector<Tile>{{0, cols, 0, cols}};
+        const int64_t core = (tileVertices / rows - 2 * halo) / align * align;
+        if (core < align) throw std::runtime_error("tile_vertices " + std::to_string(tileVertices) + " too small for " + std::to_string(rows) + " rows and a reach of " + std::to_string(halo) + " columns");
+        std::vector<Tile> t;
+        for (int64_t c0 = 0; c0 < cols; c0 += core) {
+            const int64_t c1 = std::min(cols, c0 + core);
+            t.push_back({std::max<int64_t>(0, (c0 - halo) / align * align), std::min(cols, c1 + halo), c0, c1});
+        }
+        return t;
+    };
+    float partnerReach = 0;
+    for (const auto& side : offsets) {
+        std::vector<float> most(std::size_t(rows), 0.f);
+        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+            for (int64_t c = 0; c < cols; ++c) most[r] = std::max(most[r], std::abs(side[2 * (r * std::size_t(cols) + std::size_t(c))]));
+        });
+        for (const float m : most) partnerReach = std::max(partnerReach, m);
+    }
+    const int64_t halo = int64_t(std::ceil(partnerReach)) + margin;
+    const auto pairTiles = tilesFor(halo + mo.dilate);
+    report["tiles"] = {{"tile_vertices", tileVertices}, {"reach_columns", partnerReach}, {"halo_columns", halo + mo.dilate}, {"count", pairTiles.size()}};
+    tell("GPU tiles: " + std::to_string(pairTiles.size()) + " (partner reach " + std::to_string(partnerReach) + " columns)");
+    const auto solveTiled = [&](const std::vector<uint8_t>& noData, const std::string& what) {
+        Json out = Json::array();
+        for (std::size_t k = 0; k < pairTiles.size(); ++k) {
+            const auto& t = pairTiles[k];
+            const int64_t w = t.b - t.a;
+            TileArrays at{rows, cols, t.a, t.b, workers, {}, {}};
+            std::array<std::vector<float>, 2> copied;
+            if (!at.whole()) copied = {columnsOf(offsets[0], rows, cols, 2, t.a, t.b, workers), columnsOf(offsets[1], rows, cols, 2, t.a, t.b, workers)};
+            auto& part = at.whole() ? offsets : copied;
+            vc::geometry::SheetPairingReport solvedTile;
+            vc::geometry::solveSheetPairing(rows, w, at.of(surface.xyz(), 3), at.of(valid, 1), at.of(solvable, 1), part, po, &solvedTile, noData.empty() ? noData : at.of(noData, 1));
+            // Written (tiles only): the core and half the margin past it; the band of half a margin either side of the
+            // seam with the previous tile blended linearly.
+            const int64_t half = margin / 2, from = k ? t.c0 - half : 0, to = k + 1 < pairTiles.size() ? t.c1 + half : cols;
+            for (int s = 0; s < 2 && !at.whole(); ++s) {
+                auto& full = offsets[std::size_t(s)];
+                if (k) {
+                    vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+                        for (int64_t c = from; c < t.c0 + half; ++c) {
+                            const float u = (float(c - from) + .5f) / float(2 * half);
+                            for (int q = 0; q < 2; ++q) {
+                                float& v = full[2 * (r * std::size_t(cols) + std::size_t(c)) + std::size_t(q)];
+                                v = (1 - u) * v + u * part[std::size_t(s)][2 * (r * std::size_t(w) + std::size_t(c - t.a)) + std::size_t(q)];
+                            }
+                        }
+                    });
+                }
+                putColumns(full, part[std::size_t(s)], rows, cols, 2, t.a, w, k ? t.c0 + half : 0, to, workers);
+            }
+            Json j = solveReport(solvedTile);
+            j["columns"] = {t.a, t.b};
+            out.push_back(j);
+            tell(what + " tile " + std::to_string(k + 1) + "/" + std::to_string(pairTiles.size()) + " solved in " + std::to_string(solvedTile.seconds) + " s");
+        }
+        return out;
+    };
+    const auto measure = [&]() {
+        vc::geometry::SheetMeasure m;
+        for (const auto& t : pairTiles) {
+            const int64_t w = t.b - t.a;
+            TileArrays at{rows, cols, t.a, t.b, workers, {}, {}};
+            std::array<std::vector<float>, 2> copied;
+            if (!at.whole()) copied = {columnsOf(offsets[0], rows, cols, 2, t.a, t.b, workers), columnsOf(offsets[1], rows, cols, 2, t.a, t.b, workers)};
+            auto part = vc::geometry::measureSheetPairs(rows, w, at.of(surface.xyz(), 3), at.of(solvable, 1), at.of(valid, 1), at.whole() ? offsets : copied, mo);
+            if (at.whole()) return part;
+            for (std::size_t s = 0; s < 2; ++s) {
+                m.h[s].resize(nv); m.why[s].resize(nv); m.dilated[s].resize(nv);
+                putColumns(m.h[s], part.h[s], rows, cols, 1, t.a, w, t.c0, t.c1, workers);
+                putColumns(m.why[s], part.why[s], rows, cols, 1, t.a, w, t.c0, t.c1, workers);
+                putColumns(m.dilated[s], part.dilated[s], rows, cols, 1, t.a, w, t.c0, t.c1, workers);
+            }
+        }
+        return m;
+    };
+
+    report["pairing"] = solveTiled({}, "pairing");
     auto measured = measure();
     report["support_first_solve"] = measureReport(measured);
     tell("support after the first solve: " + report["support_first_solve"].dump());
@@ -501,17 +627,15 @@ int run(const Json& cfg)
             for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
                 noData[i] = uint8_t((measured.dilated[0][i] ? 1 : 0) | (measured.dilated[1][i] ? 2 : 0));
         });
-        vc::geometry::SheetPairingReport again;
-        vc::geometry::solveSheetPairing(rows, cols, surface.xyz(), unitNormals, solvable, offsets, po, &again, noData);
-        report["pairing_without_unreliable"] = solveReport(again);
-        tell("pairing without the unreliable pairs solved in " + std::to_string(again.seconds) + " s");
+        report["pairing_without_unreliable"] = solveTiled(noData, "pairing without the unreliable pairs");
     }
     measured = measure();
     report["support"] = measureReport(measured);
     tell("support: " + report["support"].dump());
 
-    // Thicknesses on the device (vc::geometry::halfThicknessFields): total gap T = h_in + h_out and split
-    // rho = h_in / T, blurred (smooth_cells), push-pull filled, rho back to 1/2 over ratio_decay cells from its data.
+    // Thicknesses: total gap T = h_in + h_out and split rho = h_in / T, blurred on the device in tiles
+    // (vc::geometry::blurHalfThickness, smooth_cells), push-pull filled where the blur reaches no data, rho back to
+    // 1/2 over ratio_decay cells from its data.
     const bool plusIsIn = report["inward"]["inward_side"] == "+normal";
     const std::size_t inSide = plusIsIn ? 0 : 1, outSide = 1 - inSide;
     std::array<std::vector<uint8_t>, 2> used{std::vector<uint8_t>(nv), std::vector<uint8_t>(nv)};
@@ -522,14 +646,33 @@ int run(const Json& cfg)
             noRatio[i] = used[0][i] && used[1][i] ? 0 : 1;
         }
     });
-    // Manhattan distance (cells, vc_reader; saturates at 255) to the nearest rho datum.
-    std::vector<uint8_t> ratioDistance(nv);
-    vcr::distance::manhattan(noRatio.data(), ratioDistance.data(), {std::size_t(rows), std::size_t(cols)});
-    vc::geometry::HalfThicknessOptions ho;
+    vc::geometry::HalfThicknessBlurOptions ho;
     ho.device = po.device; ho.inSide = int(inSide);
-    ho.sigma = cfg.value("smooth_cells", ho.sigma); ho.decay = cfg.value("ratio_decay", ho.decay);
-    std::vector<float> T, rho;
-    vc::geometry::halfThicknessFields(rows, cols, measured.h, used, ratioDistance, ho, T, rho);
+    ho.sigma = cfg.value("smooth_cells", ho.sigma);
+    const double decay = cfg.value("ratio_decay", 64.);
+    if (!(decay > 0)) throw std::runtime_error("ratio_decay must be positive");
+    std::vector<float> T, Tfilled, rho, rhoFilled;
+    for (const auto& t : tilesFor(int64_t(std::ceil(3 * ho.sigma)))) {
+        const int64_t w = t.b - t.a;
+        TileArrays at{rows, cols, t.a, t.b, workers, {}, {}};
+        if (at.whole()) { vc::geometry::blurHalfThickness(rows, cols, measured.h, used, ho, T, Tfilled, rho, rhoFilled); break; }
+        if (T.empty()) { T.resize(nv); Tfilled.resize(nv); rho.resize(nv); rhoFilled.resize(nv); }
+        std::vector<float> pT, pTf, pR, pRf;
+        vc::geometry::blurHalfThickness(rows, w, {at.of(measured.h[0], 1), at.of(measured.h[1], 1)}, {at.of(used[0], 1), at.of(used[1], 1)}, ho, pT, pTf, pR, pRf);
+        putColumns(T, pT, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(Tfilled, pTf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
+        putColumns(rho, pR, rows, cols, 1, t.a, w, t.c0, t.c1, workers); putColumns(rhoFilled, pRf, rows, cols, 1, t.a, w, t.c0, t.c1, workers);
+    }
+    pushPull(T, std::move(Tfilled), rows, cols, 1, workers);
+    pushPull(rho, std::move(rhoFilled), rows, cols, 1, workers);
+    {
+        // Manhattan distance (cells, vc_reader; saturates at 255) to the nearest rho datum.
+        std::vector<uint8_t> ratioDistance(nv);
+        vcr::distance::manhattan(noRatio.data(), ratioDistance.data(), {std::size_t(rows), std::size_t(cols)});
+        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+            for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
+                rho[i] = 0.5f + (rho[i] - 0.5f) * float(std::exp(-double(ratioDistance[i]) / decay));
+        });
+    }
     std::vector<float> halfIn(nv), halfOut(nv);
     std::vector<uint8_t> mask(nv, 0);
     std::vector<std::array<double, 2>> usedRows(static_cast<std::size_t>(rows));
@@ -569,10 +712,12 @@ int run(const Json& cfg)
         tell("half thicknesses: " + report["half_thickness"].dump());
     }
 
-    {
+    if (cfg.value("write_offsets", false)) {
         std::vector<float> raw(std::size_t(4 * rows * cols));
-        for (std::size_t i = 0; i < valid.size(); ++i)
-            for (int s2 = 0; s2 < 2; ++s2) for (int q = 0; q < 2; ++q) raw[4 * i + std::size_t(2 * s2 + q)] = solvable[i] ? offsets[std::size_t(s2)][2 * i + std::size_t(q)] : NAN;
+        vc::objects::parallelFor(std::size_t(rows), workers, [&](std::size_t r) {
+            for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
+                for (int s2 = 0; s2 < 2; ++s2) for (int q = 0; q < 2; ++q) raw[4 * i + std::size_t(2 * s2 + q)] = solvable[i] ? offsets[std::size_t(s2)][2 * i + std::size_t(q)] : NAN;
+        });
         std::ofstream(out / ("offsets_" + std::to_string(rows) + "x" + std::to_string(cols) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size() * sizeof(float)));
     }
     // unreliable.tif: bit 1 in side unreliable (touching / crossing / off turn / fold, before dilation), bit 2 out side
@@ -583,7 +728,10 @@ int run(const Json& cfg)
     vcr::tifxyz::write(out / "surface", surface, wo);
     tell("written " + (out / "surface").string());
     std::ofstream(out / "report.json") << report.dump(1) << "\n";
-    return 0;
+    // Everything is written: leave without freeing the grids (hundreds of GB on whole scrolls).
+    std::cout.flush();
+    std::cerr.flush();
+    std::_Exit(0);
 }
 
 }  // namespace

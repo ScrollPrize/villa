@@ -2,11 +2,13 @@
 #include "vc_reader/image_write.hpp"
 #include "../chunk_io.hpp"
 #include "../utf8_path.hpp"
+#include "../thread_pool.hpp"
 
 #include <tiffio.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -43,6 +45,38 @@ int tileSide(int requested, std::int64_t side)
     return std::max(16, (std::min<int>(requested, int(std::min<std::int64_t>(side, 1 << 30))) / 16) * 16);
 }
 constexpr std::size_t kStripBytes = 256 * 1024;
+
+// An in-memory TIFF file, to encode tiles side by side.
+struct MemoryFile {
+    std::vector<std::uint8_t> bytes;
+    toff_t at = 0;
+};
+tmsize_t memoryRead(thandle_t h, void* to, tmsize_t n)
+{
+    auto& f = *static_cast<MemoryFile*>(h);
+    const auto k = std::min<std::size_t>(std::size_t(n), f.at < f.bytes.size() ? f.bytes.size() - std::size_t(f.at) : 0);
+    std::memcpy(to, f.bytes.data() + f.at, k);
+    f.at += k;
+    return tmsize_t(k);
+}
+tmsize_t memoryWrite(thandle_t h, void* from, tmsize_t n)
+{
+    auto& f = *static_cast<MemoryFile*>(h);
+    if (f.at + std::size_t(n) > f.bytes.size()) f.bytes.resize(std::size_t(f.at) + std::size_t(n));
+    std::memcpy(f.bytes.data() + f.at, from, std::size_t(n));
+    f.at += std::size_t(n);
+    return n;
+}
+toff_t memorySeek(thandle_t h, toff_t offset, int whence)
+{
+    auto& f = *static_cast<MemoryFile*>(h);
+    f.at = whence == SEEK_SET ? offset : whence == SEEK_CUR ? f.at + offset : f.bytes.size() + offset;
+    return f.at;
+}
+int memoryClose(thandle_t) { return 0; }
+toff_t memorySize(thandle_t h) { return static_cast<MemoryFile*>(h)->bytes.size(); }
+int memoryMap(thandle_t, void**, toff_t*) { return 0; }
+void memoryUnmap(thandle_t, void*, toff_t) {}
 }  // namespace
 
 struct TiffWriter::State {
@@ -59,11 +93,11 @@ struct TiffWriter::State {
     std::vector<bool> written;  // tiles of the single page
     std::unique_ptr<TIFF, decltype(&TIFFClose)> tif{nullptr, TIFFClose};
 
-    void tags() const
+    void tags() const { tagsOf(tif.get(), rows, cols); }
+    void tagsOf(TIFF* t, std::int64_t height, std::int64_t width) const
     {
-        TIFF* t = tif.get();
-        TIFFSetField(t, TIFFTAG_IMAGELENGTH, std::uint32_t(rows));
-        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, std::uint32_t(cols));
+        TIFFSetField(t, TIFFTAG_IMAGELENGTH, std::uint32_t(height));
+        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, std::uint32_t(width));
         TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, std::uint16_t(channels));
         TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, sample.bits);
         TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, sample.format);
@@ -85,6 +119,21 @@ struct TiffWriter::State {
     {
         TIFFSetField(tif.get(), TIFFTAG_TILELENGTH, std::uint32_t(tile[0]));
         TIFFSetField(tif.get(), TIFFTAG_TILEWIDTH, std::uint32_t(tile[1]));
+    }
+    // A tile encoded on its own (a one-tile TIFF in memory with these tags): its stored bytes.
+    std::vector<std::uint8_t> encodedTile(const std::uint8_t* tiled) const
+    {
+        MemoryFile file;
+        std::unique_ptr<TIFF, decltype(&TIFFClose)> t(TIFFClientOpen("tile", "w", &file, memoryRead, memoryWrite, memorySeek, memoryClose, memorySize, memoryMap, memoryUnmap), TIFFClose);
+        if (!t) throw std::runtime_error("cannot encode a TIFF tile");
+        tagsOf(t.get(), tile[0], tile[1]);
+        TIFFSetField(t.get(), TIFFTAG_TILELENGTH, std::uint32_t(tile[0]));
+        TIFFSetField(t.get(), TIFFTAG_TILEWIDTH, std::uint32_t(tile[1]));
+        if (TIFFWriteEncodedTile(t.get(), 0, const_cast<std::uint8_t*>(tiled), tmsize_t(std::size_t(tile[0]) * std::size_t(tile[1]) * pixel)) < 0)
+            throw std::runtime_error("encoding a TIFF tile failed");
+        const auto offset = TIFFGetStrileOffset(t.get(), 0), count = TIFFGetStrileByteCount(t.get(), 0);
+        if (!count || offset + count > file.bytes.size()) throw std::runtime_error("encoding a TIFF tile failed");
+        return {file.bytes.begin() + std::ptrdiff_t(offset), file.bytes.begin() + std::ptrdiff_t(offset + count)};
     }
     void encodeTile(std::int64_t row, std::int64_t col, const std::uint8_t* tiled)
     {
@@ -184,12 +233,34 @@ void TiffWriter::writePage(const void* data, const std::string& name)
     if (s.options.tile && s.rows >= 16 && s.cols >= 16) {
         s.tile = {tileSide(s.tile[0], s.rows), tileSide(s.tile[1], s.cols)};
         s.tileTags();
-        std::vector<std::uint8_t> tile(std::size_t(s.tile[0]) * std::size_t(s.tile[1]) * s.pixel);
-        for (std::int64_t r = 0; r < s.rows; r += s.tile[0])
-            for (std::int64_t c = 0; c < s.cols; c += s.tile[1]) {
-                s.copyTile(tile, bytes + std::size_t(r) * line + std::size_t(c) * s.pixel, std::min<std::int64_t>(s.tile[0], s.rows - r), std::min<std::int64_t>(s.tile[1], s.cols - c), line);
-                s.encodeTile(r, c, tile.data());
+        const std::int64_t across = (s.cols + s.tile[1] - 1) / s.tile[1], count = across * ((s.rows + s.tile[0] - 1) / s.tile[0]);
+        const auto tileAt = [&](std::int64_t k, std::vector<std::uint8_t>& tile) {
+            const std::int64_t r = (k / across) * s.tile[0], c = (k % across) * s.tile[1];
+            s.copyTile(tile, bytes + std::size_t(r) * line + std::size_t(c) * s.pixel, std::min<std::int64_t>(s.tile[0], s.rows - r), std::min<std::int64_t>(s.tile[1], s.cols - c), line);
+        };
+        const std::size_t tileBytes = std::size_t(s.tile[0]) * std::size_t(s.tile[1]) * s.pixel;
+        if (s.compression != COMPRESSION_NONE && count > 1) {
+            // Compressed: batches of tiles encoded side by side, written in order.
+            const std::int64_t batch = 4 * std::int64_t(codecPool().size() + 1);
+            std::vector<std::vector<std::uint8_t>> encoded(static_cast<std::size_t>(batch));
+            for (std::int64_t first = 0; first < count; first += batch) {
+                const std::int64_t here = std::min(batch, count - first);
+                codecPool().parallel_for(std::size_t(here), [&](std::size_t k) {
+                    std::vector<std::uint8_t> tile(tileBytes);
+                    tileAt(first + std::int64_t(k), tile);
+                    encoded[k] = s.encodedTile(tile.data());
+                });
+                for (std::int64_t k = 0; k < here; ++k)
+                    if (TIFFWriteRawTile(s.tif.get(), std::uint32_t(first + k), encoded[std::size_t(k)].data(), tmsize_t(encoded[std::size_t(k)].size())) < 0)
+                        throw std::runtime_error("writing a TIFF image failed");
             }
+        } else {
+            std::vector<std::uint8_t> tile(tileBytes);
+            for (std::int64_t k = 0; k < count; ++k) {
+                tileAt(k, tile);
+                s.encodeTile((k / across) * s.tile[0], (k % across) * s.tile[1], tile.data());
+            }
+        }
     } else {
         s.strips(bytes);
     }

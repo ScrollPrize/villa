@@ -30,6 +30,7 @@ struct SheetPairingOptions {
     int checkEvery = 50;
     double rate = 0.1;  // Adam step, surface-grid cells
     double side = 1. / 256, normal = 10, smooth = 1, fold = 100, foldFloor = 0.2, inverse = 1;
+    std::size_t workers = 32;  // host threads around the device work
     std::function<void(const std::string&)> tell;
 };
 
@@ -46,10 +47,11 @@ struct SheetPairingReport {
     int stoppedAt = 0;  // the last step
 };
 
-// xyz, normals: rows * cols * 3 floats (normals unit); valid: rows * cols. offsets[s]: rows * cols * 2 floats
+// xyz: rows * cols * 3 floats; surfaceValid: rows * cols, vertices with a position (the normals, GridNormals.hpp, are
+// computed from them on the device); valid: rows * cols, vertices solved, each with a normal. offsets[s]: rows * cols * 2 floats
 // (column, row) of side s (0: +n, 1: -n), start values in, solved values out. noData: empty, or rows * cols bits
 // (bit s set: no data terms on side s there, the offsets come from the smoothness alone).
-void solveSheetPairing(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<float>& normals,
+void solveSheetPairing(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<std::uint8_t>& surfaceValid,
                        const std::vector<std::uint8_t>& valid, std::array<std::vector<float>, 2>& offsets, const SheetPairingOptions& options,
                        SheetPairingReport* report = nullptr, const std::vector<std::uint8_t>& noData = {});
 
@@ -69,22 +71,22 @@ struct SheetMeasure {
     std::array<std::vector<float>, 2> h;
     std::array<std::vector<std::uint8_t>, 2> why, dilated;
 };
-// valid: vertices measured (position and normal); surfaceValid: vertices with a position (partner cells).
-SheetMeasure measureSheetPairs(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<float>& normals,
+// valid: vertices measured (position and normal); surfaceValid: vertices with a position (partner cells, normals).
+SheetMeasure measureSheetPairs(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz,
                                const std::vector<std::uint8_t>& valid, const std::vector<std::uint8_t>& surfaceValid,
                                const std::array<std::vector<float>, 2>& offsets, const SheetMeasureOptions& options);
 
-// Total gap T and split rho from the used half thicknesses (CUDA). Data: T where a side is used (both: their sum,
-// one: twice its h), rho = h_in / T where both are. Each blurred (normalised Gaussian, sigma cells; kept where the
-// blur has more than 1 % of a full kernel's weight), the rest filled by push-pull; then
-// rho = 1/2 + (rho - 1/2) exp(-distance / decay), distance (cells) from rho's data.
-struct HalfThicknessOptions {
+// Total gap T and split rho from the used half thicknesses, blurred (CUDA). Data: T where a side is used (both:
+// their sum, one: twice its h), rho = h_in / T where both are. Each blurred (normalised Gaussian, sigma cells); where
+// the blur holds more than 1 % of a full kernel's weight its normalised value and filled 1, elsewhere filled 0 (left
+// to a fill). Local (the blur's radius): a grid can be done in overlapping tiles.
+struct HalfThicknessBlurOptions {
     int device = -1;
-    double sigma = 2, decay = 64;
+    double sigma = 2;
     int inSide = 1;  // the side (0: +n, 1: -n) towards the umbilicus
 };
-void halfThicknessFields(std::int64_t rows, std::int64_t cols, const std::array<std::vector<float>, 2>& h,
-                         const std::array<std::vector<std::uint8_t>, 2>& used, const std::vector<std::uint8_t>& distance,
-                         const HalfThicknessOptions& options, std::vector<float>& T, std::vector<float>& rho);
+void blurHalfThickness(std::int64_t rows, std::int64_t cols, const std::array<std::vector<float>, 2>& h,
+                       const std::array<std::vector<std::uint8_t>, 2>& used, const HalfThicknessBlurOptions& options,
+                       std::vector<float>& T, std::vector<float>& Tfilled, std::vector<float>& rho, std::vector<float>& rhoFilled);
 
 }

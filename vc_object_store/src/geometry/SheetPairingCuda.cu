@@ -1,6 +1,9 @@
 // The sheet pairing's solve on a CUDA device (SheetPairing.hpp).
 #include "geometry/SheetPairingCuda.hpp"
 #include "geometry/CudaBackend.cuh"
+#include "vc_object_store/geometry/GridNormals.hpp"
+
+#include "vc_object_store/ParallelFor.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -22,8 +25,7 @@ struct Levels { Level at[maxLevels]; int count; };
 // The surface (full grid) and the unknowns (every s-th vertex of it in rows and columns).
 struct Grid {
     int64_t rows, cols;  // surface grid
-    const float* xyz;
-    const float* nrm;
+    const float4* pk;  // per vertex: position, then unit normal (w unused)
     const uint8_t* valid;
     int64_t urows, ucols;  // unknown grid
     int s;
@@ -55,25 +57,37 @@ __device__ inline float3 blend(const float* v, const int64_t (&i)[4], const floa
     return f3(v + 3 * i[0]) * w[0] + f3(v + 3 * i[1]) * w[1] + f3(v + 3 * i[2]) * w[2] + f3(v + 3 * i[3]) * w[3];
 }
 
-// Position and unit normal at a real surface-grid position (bilinear), false unless its cell's four vertices are valid.
-__device__ bool sample(const Grid& g, float c, float r, float3& q, float3& nq)
+// A partner's surface cell: its corners' positions and normals. A pair's samples (the partner and its finite
+// differences) all use the cell of the partner, its bilinear patch extended a little past its edges.
+struct CellPatch {
+    int64_t c0, r0;
+    float3 p[4], n[4];
+};
+
+// The cell of (c, r); false outside the grid or with an invalid corner.
+__device__ bool loadCell(const Grid& g, float c, float r, CellPatch& k)
 {
-    int64_t i[4];
-    float w[4];
-    if (!cellAt(g.rows, g.cols, g.valid, c, r, i, w)) return false;
-    q = blend(g.xyz, i, w);
-    const float3 n = blend(g.nrm, i, w);
-    const float l = sqrtf(dot3(n, n));
-    if (!(l > 0)) return false;
-    nq = n * (1 / l);
+    if (!(c >= 0 && r >= 0 && c <= float(g.cols - 1) && r <= float(g.rows - 1))) return false;
+    k.c0 = min(int64_t(floorf(c)), g.cols - 2); k.r0 = min(int64_t(floorf(r)), g.rows - 2);
+    const int64_t i[4] = {k.r0 * g.cols + k.c0, k.r0 * g.cols + k.c0 + 1, (k.r0 + 1) * g.cols + k.c0, (k.r0 + 1) * g.cols + k.c0 + 1};
+    if (!g.valid[i[0]] || !g.valid[i[1]] || !g.valid[i[2]] || !g.valid[i[3]]) return false;
+    for (int a = 0; a < 4; ++a) {
+        const float4 p = g.pk[2 * i[a]], n = g.pk[2 * i[a] + 1];
+        k.p[a] = make_float3(p.x, p.y, p.z); k.n[a] = make_float3(n.x, n.y, n.z);
+    }
     return true;
 }
 
-// The pair's data energy for surface vertex (c, r) at P, n_P on side `sign` with offset (dc, dr); false without a partner.
-__device__ bool dataEnergy(const Grid& g, const Weights& w, float3 p, float3 np, float sign, float c, float r, float dc, float dr, float& sideE, float& normalE)
+// The pair's data energy for P, n_P on side `sign` with the partner at (x, y) on the patch; false without a partner.
+__device__ bool dataEnergy(const CellPatch& k, const Weights& w, float3 p, float3 np, float sign, float x, float y, float& sideE, float& normalE)
 {
-    float3 q, nq;
-    if (!sample(g, c + dc, r + dr, q, nq)) return false;
+    const float fc = x - float(k.c0), fr = y - float(k.r0);
+    const float wt[4] = {(1 - fc) * (1 - fr), fc * (1 - fr), (1 - fc) * fr, fc * fr};
+    const float3 q = k.p[0] * wt[0] + k.p[1] * wt[1] + k.p[2] * wt[2] + k.p[3] * wt[3];
+    float3 nq = k.n[0] * wt[0] + k.n[1] * wt[1] + k.n[2] * wt[2] + k.n[3] * wt[3];
+    const float l = sqrtf(dot3(nq, nq));
+    if (!(l > 0)) return false;
+    nq = nq * (1 / l);
     const float3 d = q - p;
     if (dot3(d, np) * sign <= 0) return false;
     const float cosine = dot3(np, nq);
@@ -124,7 +138,7 @@ __device__ bool cellDet(const Grid& g, const float* d, int k, int64_t r, int64_t
 
 // Per unknown: the gradient of every term by d (4 floats), its energies (side, normal, smooth, fold, inverse) and
 // whether it has a partner on either side.
-__global__ void gradient(Grid g, Weights w, const float* d, float* grad, float* energy, uint8_t* paired)
+__global__ void __launch_bounds__(256, 4) gradient(Grid g, Weights w, const float* d, float* grad, float* energy, uint8_t* paired)
 {
     const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (n >= g.urows * g.ucols) return;
@@ -133,21 +147,24 @@ __global__ void gradient(Grid g, Weights w, const float* d, float* grad, float* 
     float gr[4] = {0, 0, 0, 0}, en[5] = {0, 0, 0, 0, 0};
     uint8_t pairedHere = 0;
     if (g.uvalid[n]) {
-        const float3 p = f3(g.xyz + 3 * fi), np = f3(g.nrm + 3 * fi);
+        const float4 p4 = g.pk[2 * fi], n4 = g.pk[2 * fi + 1];
+        const float3 p = make_float3(p4.x, p4.y, p4.z), np = make_float3(n4.x, n4.y, n4.z);
         const float inv = 1.f / float(g.s);
         for (int k = 0; k < 2; ++k) {
             const float sign = k ? -1.f : 1.f;
             const float dc = d[4 * n + 2 * k], dr = d[4 * n + 2 * k + 1];
             float se, ne;
-            const bool partner = !(g.noData && (g.noData[n] >> k) & 1) && dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc, dr, se, ne);
+            CellPatch cell;
+            const float x0 = float(fc) + dc, y0 = float(fr) + dr;
+            const bool partner = !(g.noData && (g.noData[n] >> k) & 1) && loadCell(g, x0, y0, cell) && dataEnergy(cell, w, p, np, sign, x0, y0, se, ne);
             if (partner) {
                 pairedHere |= uint8_t(1 << k);
                 en[0] += se; en[1] += ne;
                 const float h = 0.25f;
                 float s1, n1, s2, n2;
-                if (dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc + h, dr, s1, n1) && dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc - h, dr, s2, n2))
+                if (dataEnergy(cell, w, p, np, sign, x0 + h, y0, s1, n1) && dataEnergy(cell, w, p, np, sign, x0 - h, y0, s2, n2))
                     gr[2 * k] += (s1 + n1 - s2 - n2) / (2 * h);
-                if (dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc, dr + h, s1, n1) && dataEnergy(g, w, p, np, sign, float(fc), float(fr), dc, dr - h, s2, n2))
+                if (dataEnergy(cell, w, p, np, sign, x0, y0 + h, s1, n1) && dataEnergy(cell, w, p, np, sign, x0, y0 - h, s2, n2))
                     gr[2 * k + 1] += (s1 + n1 - s2 - n2) / (2 * h);
                 // Inverse consistency against the other side's map (on the unknown grid), held fixed.
                 const float x = (float(fc) + dc) * inv, y = (float(fr) + dr) * inv;
@@ -197,14 +214,15 @@ __global__ void gradient(Grid g, Weights w, const float* d, float* grad, float* 
     paired[n] = pairedHere;
 }
 
-// A level's gradient: the unknowns' gradient gathered with the bilinear (tent) weights of its upsampling.
-__global__ void gather(Level lv, const float* grad, int64_t rows, int64_t cols)
+// A level's gradient: the gradient of the next finer grid (rows x cols, `f` = 2 of its cells per level cell; the
+// unknowns themselves with f = 1) gathered with the bilinear (tent) weights of the upsampling. Bilinear upsampling by
+// 2^l is l upsamplings by 2, so the levels' gradients follow one from the other.
+__global__ void gather(Level lv, const float* grad, int64_t rows, int64_t cols, int64_t f)
 {
     const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (n >= lv.rows * lv.cols) return;
     const int64_t i = n / lv.cols, j = n % lv.cols;
     float out[4] = {0, 0, 0, 0};
-    const int64_t f = lv.f;
     for (int64_t r = max(int64_t(0), (i - 1) * f + 1); r <= min(rows - 1, (i + 1) * f - 1 + (lv.rows == 1 ? rows : 0)); ++r) {
         const float y = float(r) / float(f);
         const int64_t y0 = min(int64_t(y), lv.rows - 2 < 0 ? 0 : lv.rows - 2);
@@ -242,6 +260,35 @@ struct PairedAt {
     const uint8_t* p; int bit;
     __host__ __device__ double operator()(int64_t n) const { return (p[n] >> bit) & 1 ? 1. : 0.; }
 };
+
+// Unit vertex normals (GridNormals.hpp), 0 where a vertex has none.
+__global__ void vertexNormals(const float* xyz, const uint8_t* valid, int64_t rows, int64_t cols, float* out)
+{
+    const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (n >= rows * cols) return;
+    float v[3] = {0, 0, 0};
+    gridNormal(xyz, valid, rows, cols, n / cols, n % cols, v);
+    for (int k = 0; k < 3; ++k) out[3 * n + k] = v[k];
+}
+// The vertex normals of an uploaded grid.
+Buffer<float> normalsOn(const Buffer<float>& xyz, const std::vector<uint8_t>& surfaceValid, int64_t rows, int64_t cols)
+{
+    winding_field::CudaBackend backend;
+    auto valid = backend.upload(surfaceValid);
+    Buffer<float> out{static_cast<size_t>(3 * rows * cols)};
+    vertexNormals<<<blocksFor(rows * cols), threads, 0, winding_field::stream>>>(xyz.data(), valid.data(), rows, cols, out.data());
+    check(cudaGetLastError(), "vertex normals");
+    return out;
+}
+
+// Position and normal per vertex as two float4.
+__global__ void packVertices(const float* xyz, const float* nrm, int64_t n, float4* pk)
+{
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    pk[2 * i] = make_float4(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2], 0.f);
+    pk[2 * i + 1] = make_float4(nrm[3 * i], nrm[3 * i + 1], nrm[3 * i + 2], 0.f);
+}
 
 // Measuring the solved pairs: per vertex and side its half thickness and why bits (SheetPairing.hpp).
 struct MeasureGrid {
@@ -360,71 +407,9 @@ __global__ void blurCols(const float* num, const float* den, const float* kern, 
     else fw[n] = 0;
 }
 
-// Push-pull: a level's 2 x 2 weighted mean (pull), and the bilinear push of the coarser level into the unweighted part.
-__global__ void pull(const float* v, const float* w, int64_t rows, int64_t cols, float* cv, float* cw, int64_t hr, int64_t hc)
-{
-    const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n >= hr * hc) return;
-    const int64_t y = n / hc, x = n % hc;
-    float sv = 0, sw = 0;
-    for (int64_t r = 2 * y; r < min(rows, 2 * y + 2); ++r)
-        for (int64_t c = 2 * x; c < min(cols, 2 * x + 2); ++c) {
-            const float wt = w[r * cols + c];
-            if (!(wt > 0)) continue;
-            sw += wt; sv += wt * v[r * cols + c];
-        }
-    cv[n] = sw > 0 ? sv / sw : 0.f;
-    cw[n] = sw;
-}
-__global__ void push(float* v, const float* w, int64_t rows, int64_t cols, const float* cv, int64_t hr, int64_t hc)
-{
-    const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n >= rows * cols) return;
-    const int64_t r = n / cols, c = n % cols;
-    const float wt = fminf(1.f, w[n] > 0 ? w[n] : 0.f);
-    if (wt >= 1) return;
-    const float y = fminf(fmaxf((float(r) - .5f) / 2, 0.f), float(hr - 1)), x = fminf(fmaxf((float(c) - .5f) / 2, 0.f), float(hc - 1));
-    const int64_t y0 = min(int64_t(y), max(hr - 2, int64_t(0))), x0 = min(int64_t(x), max(hc - 2, int64_t(0)));
-    const int64_t y1 = min(y0 + 1, hr - 1), x1 = min(x0 + 1, hc - 1);
-    const float fy = y - float(y0), fx = x - float(x0);
-    const float up = (1 - fy) * ((1 - fx) * cv[y0 * hc + x0] + fx * cv[y0 * hc + x1]) + fy * ((1 - fx) * cv[y1 * hc + x0] + fx * cv[y1 * hc + x1]);
-    v[n] = wt > 0 ? wt * v[n] + (1 - wt) * up : up;
-}
-
-__global__ void ratioDecay(float* rho, const uint8_t* distance, int64_t n, float decay)
-{
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    rho[i] = 0.5f + (rho[i] - 0.5f) * expf(-float(distance[i]) / decay);
-}
-
-// Push-pull fill of v (weights w) in place on the device: values with weight > 0 kept, the others from the pyramid.
-void pushPullDevice(Buffer<float>& v, const Buffer<float>& w, int64_t rows, int64_t cols)
-{
-    struct Lv { Buffer<float> v, w; int64_t rows, cols; };
-    std::vector<Lv> pyramid;
-    const float* fv = v.data();
-    const float* fwt = w.data();
-    int64_t r = rows, c = cols;
-    while (r > 1 || c > 1) {
-        const int64_t hr = (r + 1) / 2, hc = (c + 1) / 2;
-        Lv next{Buffer<float>(size_t(hr * hc)), Buffer<float>(size_t(hr * hc)), hr, hc};
-        pull<<<blocksFor(hr * hc), threads, 0, winding_field::stream>>>(fv, fwt, r, c, next.v.data(), next.w.data(), hr, hc);
-        pyramid.push_back(std::move(next));
-        fv = pyramid.back().v.data(); fwt = pyramid.back().w.data();
-        r = hr; c = hc;
-    }
-    for (std::size_t l = pyramid.size(); l-- > 0;) {
-        float* lvV = l ? pyramid[l - 1].v.data() : v.data();
-        const float* lvW = l ? pyramid[l - 1].w.data() : w.data();
-        const int64_t lr = l ? pyramid[l - 1].rows : rows, lc = l ? pyramid[l - 1].cols : cols;
-        push<<<blocksFor(lr * lc), threads, 0, winding_field::stream>>>(lvV, lvW, lr, lc, pyramid[l].v.data(), pyramid[l].rows, pyramid[l].cols);
-    }
-}
-
 }  // namespace
 
-SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<float>& normals,
+SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz,
                          const std::vector<std::uint8_t>& valid, const std::vector<std::uint8_t>& surfaceValid,
                          const std::array<std::vector<float>, 2>& offsets, const SheetMeasureOptions& o)
 {
@@ -432,7 +417,7 @@ SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector
     const int64_t n = rows * cols;
     winding_field::CudaBackend backend;
     auto dXyz = backend.upload(xyz);
-    auto dNrm = backend.upload(normals);
+    auto dNrm = normalsOn(dXyz, surfaceValid, rows, cols);
     auto dValid = backend.upload(valid);
     auto dSurface = backend.upload(surfaceValid);
     auto d0 = backend.upload(offsets[0]);
@@ -455,9 +440,9 @@ SheetMeasure measureCuda(std::int64_t rows, std::int64_t cols, const std::vector
     return m;
 }
 
-void halfThicknessCuda(std::int64_t rows, std::int64_t cols, const std::array<std::vector<float>, 2>& h,
-                       const std::array<std::vector<std::uint8_t>, 2>& used, const std::vector<std::uint8_t>& distance,
-                       const HalfThicknessOptions& o, std::vector<float>& T, std::vector<float>& rho)
+void blurHalfThicknessCuda(std::int64_t rows, std::int64_t cols, const std::array<std::vector<float>, 2>& h,
+                           const std::array<std::vector<std::uint8_t>, 2>& used, const HalfThicknessBlurOptions& o,
+                           std::vector<float>& T, std::vector<float>& Tfilled, std::vector<float>& rho, std::vector<float>& rhoFilled)
 {
     check(cudaSetDevice(o.device), "cudaSetDevice");
     const int64_t n = rows * cols;
@@ -467,7 +452,6 @@ void halfThicknessCuda(std::int64_t rows, std::int64_t cols, const std::array<st
     auto hOut = backend.upload(h[out]);
     auto usedIn = backend.upload(used[in]);
     auto usedOut = backend.upload(used[out]);
-    auto dDistance = backend.upload(distance);
     Buffer<float> dT{static_cast<size_t>(n)}, Tw{static_cast<size_t>(n)}, dRho{static_cast<size_t>(n)}, rw{static_cast<size_t>(n)}, num{static_cast<size_t>(n)}, den{static_cast<size_t>(n)}, fw{static_cast<size_t>(n)};
     thicknessData<<<blocksFor(n), threads, 0, winding_field::stream>>>(hIn.data(), hOut.data(), usedIn.data(), usedOut.data(), n, dT.data(), Tw.data(), dRho.data(), rw.data());
     const int radius = int(std::ceil(3 * o.sigma));
@@ -477,20 +461,21 @@ void halfThicknessCuda(std::int64_t rows, std::int64_t cols, const std::array<st
     for (const float k : kern) full += k;
     full *= full;
     auto dKern = backend.upload(kern);
-    for (auto* field : {&dT, &dRho}) {
-        const Buffer<float>& weight = field == &dT ? Tw : rw;
-        blurRows<<<blocksFor(n), threads, 0, winding_field::stream>>>(field->data(), weight.data(), dKern.data(), radius, rows, cols, num.data(), den.data());
-        blurCols<<<blocksFor(n), threads, 0, winding_field::stream>>>(num.data(), den.data(), dKern.data(), radius, rows, cols, .01f * full, field->data(), fw.data());
-        pushPullDevice(*field, fw, rows, cols);
+    for (int f = 0; f < 2; ++f) {
+        Buffer<float>& field = f ? dRho : dT;
+        const Buffer<float>& weight = f ? rw : Tw;
+        blurRows<<<blocksFor(n), threads, 0, winding_field::stream>>>(field.data(), weight.data(), dKern.data(), radius, rows, cols, num.data(), den.data());
+        blurCols<<<blocksFor(n), threads, 0, winding_field::stream>>>(num.data(), den.data(), dKern.data(), radius, rows, cols, .01f * full, field.data(), fw.data());
+        check(cudaGetLastError(), "half thickness kernels");
+        auto& values = f ? rho : T;
+        auto& filled = f ? rhoFilled : Tfilled;
+        values.resize(size_t(n)); filled.resize(size_t(n));
+        backend.fetch(field, size_t(n), values.data());
+        backend.fetch(fw, size_t(n), filled.data());
     }
-    ratioDecay<<<blocksFor(n), threads, 0, winding_field::stream>>>(dRho.data(), dDistance.data(), n, float(o.decay));
-    check(cudaGetLastError(), "half thickness kernels");
-    T.resize(size_t(n)); rho.resize(size_t(n));
-    backend.fetch(dT, size_t(n), T.data());
-    backend.fetch(dRho, size_t(n), rho.data());
 }
 
-void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<float>& normals,
+void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& xyz, const std::vector<std::uint8_t>& surfaceValid,
                const std::vector<std::uint8_t>& valid, std::array<std::vector<float>, 2>& offsets, const SheetPairingOptions& o,
                SheetPairingReport* report, const std::vector<std::uint8_t>& noData)
 {
@@ -500,20 +485,26 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
     if (o.stride < 1) throw std::invalid_argument("sheet pairing: stride must be at least 1");
     if (o.checkEvery < 1) throw std::invalid_argument("sheet pairing: check_every must be at least 1");
     const int s = o.stride;
-    const int64_t urows = (rows - 1) / s + 1, ucols = (cols - 1) / s + 1, un = urows * ucols;
+    const int64_t n = rows * cols, urows = (rows - 1) / s + 1, ucols = (cols - 1) / s + 1, un = urows * ucols;
     // The unknowns: every s-th surface vertex; their validity, no-data bits and start offsets.
     std::vector<uint8_t> uvalid(static_cast<size_t>(un)), unoData(noData.empty() ? size_t{0} : static_cast<size_t>(un));
     std::vector<float> start(size_t(4 * un));
-    for (int64_t r = 0; r < urows; ++r)
+    vc::objects::parallelFor(size_t(urows), o.workers, [&](size_t rr) {
+        const auto r = int64_t(rr);
         for (int64_t c = 0; c < ucols; ++c) {
             const auto u = size_t(r * ucols + c), f = size_t(r * s * cols + c * s);
             uvalid[u] = valid[f];
             if (!noData.empty()) unoData[u] = noData[f];
             for (int k = 0; k < 2; ++k) for (int q = 0; q < 2; ++q) start[4 * u + size_t(2 * k + q)] = offsets[size_t(k)][2 * f + size_t(q)];
         }
+    });
     winding_field::CudaBackend backend;
-    auto dXyz = backend.upload(xyz);
-    auto dNrm = backend.upload(normals);
+    Buffer<float4> dPk{static_cast<size_t>(2 * n)};
+    {
+        auto dXyz = backend.upload(xyz);
+        auto dNrm = normalsOn(dXyz, surfaceValid, rows, cols);
+        packVertices<<<blocksFor(n), threads, 0, winding_field::stream>>>(dXyz.data(), dNrm.data(), n, dPk.data());
+    }
     auto dValid = backend.upload(valid);
     auto dUvalid = backend.upload(uvalid);
     auto dNoData = backend.upload(unoData);
@@ -530,7 +521,7 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
         L.at[l] = {store[4 * l].data(), store[4 * l + 1].data(), store[4 * l + 2].data(), store[4 * l + 3].data(), lr, lc, f};
     }
     check(cudaMemcpy(L.at[0].u, start.data(), start.size() * sizeof(float), cudaMemcpyHostToDevice), "upload");
-    const Grid g{rows, cols, dXyz.data(), dNrm.data(), dValid.data(), urows, ucols, s, dUvalid.data(), unoData.empty() ? nullptr : dNoData.data()};
+    const Grid g{rows, cols, dPk.data(), dValid.data(), urows, ucols, s, dUvalid.data(), unoData.empty() ? nullptr : dNoData.data()};
     const Weights w{float(o.side), float(o.normal), float(o.smooth), float(o.fold), float(o.foldFloor), float(o.inverse)};
     double validCount = 0;
     for (const auto v : uvalid) validCount += v ? 1 : 0;
@@ -561,7 +552,8 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
         }
         const float c1 = 1 - std::pow(b1, float(step + 1)), c2 = 1 - std::pow(b2, float(step + 1));
         for (int l = 0; l < o.levels; ++l) {
-            gather<<<blocksFor(L.at[l].rows * L.at[l].cols), threads, 0, winding_field::stream>>>(L.at[l], grad.data(), urows, ucols);
+            if (l == 0) gather<<<blocksFor(L.at[0].rows * L.at[0].cols), threads, 0, winding_field::stream>>>(L.at[0], grad.data(), urows, ucols, 1);
+            else gather<<<blocksFor(L.at[l].rows * L.at[l].cols), threads, 0, winding_field::stream>>>(L.at[l], L.at[l - 1].g, L.at[l - 1].rows, L.at[l - 1].cols, 2);
             adam<<<blocksFor(4 * L.at[l].rows * L.at[l].cols), threads, 0, winding_field::stream>>>(L.at[l], float(o.rate), b1, b2, c1, c2);
         }
     }
@@ -569,7 +561,8 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
     std::vector<float> out(size_t(4 * un));
     check(cudaMemcpy(out.data(), d.data(), out.size() * sizeof(float), cudaMemcpyDeviceToHost), "download");
     // Back on the surface grid: bilinear over the valid unknowns of each vertex's cell; a vertex with none keeps its start value.
-    for (int64_t r = 0; r < rows; ++r)
+    vc::objects::parallelFor(size_t(rows), o.workers, [&](size_t rr) {
+        const auto r = int64_t(rr);
         for (int64_t c = 0; c < cols; ++c) {
             const float y = float(r) / float(s), x = float(c) / float(s);
             const int64_t y0 = std::min<int64_t>(int64_t(y), std::max<int64_t>(urows - 2, 0)), x0 = std::min<int64_t>(int64_t(x), std::max<int64_t>(ucols - 2, 0));
@@ -587,6 +580,7 @@ void solveCuda(std::int64_t rows, std::int64_t cols, const std::vector<float>& x
             const auto f = size_t(r * cols + c);
             for (int k = 0; k < 2; ++k) for (int q = 0; q < 2; ++q) offsets[size_t(k)][2 * f + size_t(q)] = sum[2 * k + q] / total;
         }
+    });
     if (report) { report->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(); report->stoppedAt = step; }
 }
 

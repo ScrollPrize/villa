@@ -241,6 +241,13 @@ inline ThreadPool& samplingPool()
     return *pool.pool;
 }
 
+// TIFF segment decoding and encoding of large images: up to 32 threads with the caller.
+inline ThreadPool& codecPool()
+{
+    static StaticPool pool(std::min(32u, std::max(1u, std::thread::hardware_concurrency())) - 1);
+    return *pool.pool;
+}
+
 // The workers of every array asking for `threads` workers: arrays open at the same
 // time share them rather than each adding its own, so many open arrays do not
 // multiply threads. Each parallel_for still gets up to `threads` helpers, and its

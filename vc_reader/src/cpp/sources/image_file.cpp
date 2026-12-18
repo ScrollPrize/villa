@@ -7,8 +7,10 @@
 #include <unistd.h>
 
 #include "../platform_io.hpp"
+#include "../thread_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <csetjmp>
 #include <cstdio>
@@ -234,9 +236,9 @@ Block jpegPixels(int fd, const Raster& raster)
 // ---- TIFF ----
 using TiffHandle = std::unique_ptr<TIFF, void (*)(TIFF*)>;
 
-#ifdef _WIN32
-// Libtiff built with Win32 I/O (MSYS2's) takes a HANDLE, not a descriptor, in
-// TIFFFdOpen, so Windows reads through its own descriptor with positional reads.
+// Every handle reads through its own descriptor with positional reads and its own position: handles of one file
+// can then decode side by side (a dup'd descriptor shares its offset), and libtiff built with Win32 I/O (MSYS2's),
+// which takes a HANDLE rather than a descriptor in TIFFFdOpen, is not involved.
 struct TiffStream {
     int fd = -1;
     std::uint64_t position = 0;
@@ -278,11 +280,9 @@ int tiffClose(thandle_t handle)
 }
 int tiffMap(thandle_t, void**, toff_t*) { return 0; }
 void tiffUnmap(thandle_t, void*, toff_t) {}
-#endif
 
 TiffHandle openTiffHandle(int fd, const std::string& name)
 {
-#ifdef _WIN32
     const int copy = platform::reopen_read(fd);
     if (copy < 0) throw ImageFormatError(name + ": cannot read TIFF");
     const auto handle = reinterpret_cast<thandle_t>(new TiffStream{copy});
@@ -300,25 +300,6 @@ TiffHandle openTiffHandle(int fd, const std::string& name)
         throw ImageFormatError(name + ": cannot read this TIFF");
     }
     return TiffHandle(tif, TIFFClose);
-#else
-    const int copy = ::dup(fd);
-    if (copy < 0) throw ImageFormatError(name + ": cannot read TIFF");
-    ::lseek(copy, 0, SEEK_SET);
-#if TIFFLIB_VERSION >= 20221213
-    TIFFOpenOptions* options = TIFFOpenOptionsAlloc();
-    TIFFOpenOptionsSetErrorHandlerExtR(options, [](TIFF*, void*, const char*, const char*, va_list) { return 1; }, nullptr);
-    TIFFOpenOptionsSetWarningHandlerExtR(options, [](TIFF*, void*, const char*, const char*, va_list) { return 1; }, nullptr);
-    TIFF* tif = TIFFFdOpenExt(copy, name.c_str(), "r", options);
-    TIFFOpenOptionsFree(options);
-#else
-    TIFF* tif = TIFFFdOpen(copy, name.c_str(), "r");
-#endif
-    if (!tif) {
-        ::close(copy);
-        throw ImageFormatError(name + ": cannot read this TIFF");
-    }
-    return TiffHandle(tif, TIFFClose);
-#endif
 }
 
 struct TiffPage {
@@ -1018,74 +999,118 @@ Block ImageFile::region(std::int64_t pageIndex, const std::vector<PageSlice>& sl
     const std::size_t segmentBytes = std::size_t(tileDepth * tileHeight * tileWidth) * pageSamples * itemsize;
     const bool swapped = TIFFIsByteSwapped(tif);
     if (layout.compression == COMPRESSION_JPEG && layout.photometric == PHOTOMETRIC_YCBCR) TIFFSetField(tif, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
+    // The segments overlapping the region, in file order.
+    struct Segment { std::int64_t sample, z, y, x; };
+    std::vector<Segment> segments;
     for (std::int64_t sample = bounds[0].first; sample < bounds[0].second; ++sample)
         for (std::int64_t z = bounds[1].first / tileDepth; z <= (bounds[1].second - 1) / tileDepth; ++z)
             for (std::int64_t y = bounds[2].first / tileHeight; y <= (bounds[2].second - 1) / tileHeight; ++y)
-                for (std::int64_t x = bounds[3].first / tileWidth; x <= (bounds[3].second - 1) / tileWidth; ++x) {
-                    const auto segment = std::uint32_t(((sample * nz + z) * ny + y) * nx + x);
-                    const auto offset = TIFFGetStrileOffset(tif, segment);
-                    const auto count = TIFFGetStrileByteCount(tif, segment);
-                    if (!count || !offset) bad("TIFF page " + std::to_string(pageIndex) + " segment " + std::to_string(segment) + " is missing");
-                    const std::int64_t rowsHere = layout.tiled ? tileHeight : std::min(tileHeight, layout.height - y * tileHeight);
-                    const std::int64_t atZ = z * tileDepth, atY = y * tileHeight, atX = x * tileWidth;
-                    // Overlap of the segment and the region.
-                    const std::int64_t z0 = std::max(bounds[1].first, atZ), z1 = std::min(bounds[1].second, atZ + tileDepth);
-                    const std::int64_t y0 = std::max(bounds[2].first, atY), y1 = std::min(bounds[2].second, atY + rowsHere);
-                    const std::int64_t x0 = std::max(bounds[3].first, atX), x1 = std::min(bounds[3].second, atX + tileWidth);
-                    const std::int64_t s0 = bounds[4].first, s1 = bounds[4].second;
-                    if (z0 >= z1 || y0 >= y1 || x0 >= x1) continue;
-                    const std::int64_t pixel = std::int64_t(pageSamples * itemsize);
-                    const auto target = [&](std::int64_t zz, std::int64_t yy) {
-                        return out.data.get() + (sample - bounds[0].first) * outStrides[0] + (zz - bounds[1].first) * outStrides[1] +
-                               (yy - bounds[2].first) * outStrides[2] + (x0 - bounds[3].first) * outStrides[3];
-                    };
-                    const auto run = std::size_t(x1 - x0) * std::size_t(s1 - s0) * itemsize;
-                    if (raw) {
-                        for (std::int64_t zz = z0; zz < z1; ++zz)
-                            for (std::int64_t yy = y0; yy < y1; ++yy) {
-                                const std::int64_t at = std::int64_t(offset) + ((zz - atZ) * tileHeight + (yy - atY)) * tileWidth * pixel + (x0 - atX) * pixel + s0 * std::int64_t(itemsize);
-                                auto* to = target(zz, yy);
-                                if (platform::pread(opened.fd, to, run, at) != std::int64_t(run)) bad("truncated TIFF segment");
-                                if (swapped) swapElements(to, run, itemsize);
-                                bytesRead_ += run;
-                            }
-                        continue;
-                    }
-                    const auto load = [&] {
-                        const auto stored = TIFFIsTiled(tif) ? TIFFTileSize64(tif) : TIFFStripSize64(tif);
-                        std::vector<std::uint8_t> packed;
-                        const bool bits = layout.bits == 1;
-                        Block block = Block::allocate({tileDepth, rowsHere, tileWidth, std::int64_t(pageSamples)}, info_.dtype);
-                        void* into = block.data.get();
-                        std::size_t capacity = block.nbytes;
-                        if (bits) {
-                            packed.resize(std::size_t(stored));
-                            into = packed.data();
-                            capacity = packed.size();
-                        }
-                        const auto decoded = TIFFIsTiled(tif) ? TIFFReadEncodedTile(tif, segment, into, tmsize_t(capacity)) : TIFFReadEncodedStrip(tif, segment, into, tmsize_t(capacity));
-                        if (decoded < 0) bad("TIFF codec " + std::to_string(layout.compression) + ": cannot decode segment " + std::to_string(segment));
-                        bytesRead_ += std::size_t(count);
-                        if (bits) {
-                            const auto rowBytes = std::size_t(tileWidth + 7) / 8;
-                            const bool whiteZero = layout.photometric == PHOTOMETRIC_MINISWHITE;
-                            for (std::int64_t r = 0; r < rowsHere; ++r)
-                                for (std::int64_t c = 0; c < tileWidth; ++c) {
-                                    const auto byte = packed[std::size_t(r) * rowBytes + std::size_t(c) / 8];
-                                    const bool bit = (byte >> (7 - c % 8)) & 1;
-                                    block.data[std::size_t(r * tileWidth + c)] = bit != whiteZero;
-                                }
-                        }
-                        return block;
-                    };
-                    const auto key = token_ + "|tiff|" + std::to_string(info_.series) + "|" + std::to_string(info_.level) + "|" + std::to_string(pageIndex) + "|" + std::to_string(segment);
-                    auto [tile, lease] = cache.use(key, 8 * segmentBytes + std::size_t(count) + (1u << 16), 0, load);
-                    for (std::int64_t zz = z0; zz < z1; ++zz)
-                        for (std::int64_t yy = y0; yy < y1; ++yy) {
-                            const auto from = ((zz - atZ) * tileHeight + (yy - atY)) * tileWidth * pixel + (x0 - atX) * pixel + s0 * std::int64_t(itemsize);
-                            std::memcpy(target(zz, yy), tile.data.get() + from, run);
-                        }
+                for (std::int64_t x = bounds[3].first / tileWidth; x <= (bounds[3].second - 1) / tileWidth; ++x) segments.push_back({sample, z, y, x});
+    const std::int64_t pixel = std::int64_t(pageSamples * itemsize);
+    const std::int64_t s0 = bounds[4].first, s1 = bounds[4].second;
+    const auto run = [&](std::int64_t x0, std::int64_t x1) { return std::size_t(x1 - x0) * std::size_t(s1 - s0) * itemsize; };
+    const auto target = [&](const Segment& g, std::int64_t zz, std::int64_t yy, std::int64_t x0) {
+        return out.data.get() + (g.sample - bounds[0].first) * outStrides[0] + (zz - bounds[1].first) * outStrides[1] +
+               (yy - bounds[2].first) * outStrides[2] + (x0 - bounds[3].first) * outStrides[3];
+    };
+    const auto indexOf = [&](const Segment& g) { return std::uint32_t(((g.sample * nz + g.z) * ny + g.y) * nx + g.x); };
+    const auto rowsIn = [&](const Segment& g) { return layout.tiled ? tileHeight : std::min(tileHeight, layout.height - g.y * tileHeight); };
+    // Overlap of a segment and the region: z, y, x ranges; empty when z0 >= z1.
+    const auto overlap = [&](const Segment& g) {
+        const std::int64_t atZ = g.z * tileDepth, atY = g.y * tileHeight, atX = g.x * tileWidth;
+        return std::array<std::int64_t, 6>{std::max(bounds[1].first, atZ), std::min(bounds[1].second, atZ + tileDepth), std::max(bounds[2].first, atY),
+                                           std::min(bounds[2].second, atY + rowsIn(g)), std::max(bounds[3].first, atX), std::min(bounds[3].second, atX + tileWidth)};
+    };
+    // A segment decoded through `handle`; the encoded bytes read are added to `encoded`.
+    const auto decode = [&](TIFF* handle, const Segment& g, std::size_t& encoded) {
+        const auto segment = indexOf(g);
+        const auto stored = TIFFIsTiled(handle) ? TIFFTileSize64(handle) : TIFFStripSize64(handle);
+        std::vector<std::uint8_t> packed;
+        const bool bits = layout.bits == 1;
+        const std::int64_t rowsHere = rowsIn(g);
+        Block block = Block::allocate({tileDepth, rowsHere, tileWidth, std::int64_t(pageSamples)}, info_.dtype);
+        void* into = block.data.get();
+        std::size_t capacity = block.nbytes;
+        if (bits) {
+            packed.resize(std::size_t(stored));
+            into = packed.data();
+            capacity = packed.size();
+        }
+        const auto decoded = TIFFIsTiled(handle) ? TIFFReadEncodedTile(handle, segment, into, tmsize_t(capacity)) : TIFFReadEncodedStrip(handle, segment, into, tmsize_t(capacity));
+        if (decoded < 0) bad("TIFF codec " + std::to_string(layout.compression) + ": cannot decode segment " + std::to_string(segment));
+        encoded += std::size_t(TIFFGetStrileByteCount(handle, segment));
+        if (bits) {
+            const auto rowBytes = std::size_t(tileWidth + 7) / 8;
+            const bool whiteZero = layout.photometric == PHOTOMETRIC_MINISWHITE;
+            for (std::int64_t r = 0; r < rowsHere; ++r)
+                for (std::int64_t c = 0; c < tileWidth; ++c) {
+                    const auto byte = packed[std::size_t(r) * rowBytes + std::size_t(c) / 8];
+                    const bool bit = (byte >> (7 - c % 8)) & 1;
+                    block.data[std::size_t(r * tileWidth + c)] = bit != whiteZero;
                 }
+        }
+        return block;
+    };
+    // A decoded segment's overlap into the region.
+    const auto place = [&](const Segment& g, const std::uint8_t* data) {
+        const auto [z0, z1, y0, y1, x0, x1] = overlap(g);
+        const std::int64_t atZ = g.z * tileDepth, atY = g.y * tileHeight, atX = g.x * tileWidth;
+        for (std::int64_t zz = z0; zz < z1; ++zz)
+            for (std::int64_t yy = y0; yy < y1; ++yy) {
+                const auto from = ((zz - atZ) * tileHeight + (yy - atY)) * tileWidth * pixel + (x0 - atX) * pixel + s0 * std::int64_t(itemsize);
+                std::memcpy(target(g, zz, yy, x0), data + from, run(x0, x1));
+            }
+    };
+    for (const auto& g : segments) {
+        const auto segment = indexOf(g);
+        if (!TIFFGetStrileByteCount(tif, segment) || !TIFFGetStrileOffset(tif, segment)) bad("TIFF page " + std::to_string(pageIndex) + " segment " + std::to_string(segment) + " is missing");
+    }
+    // Many compressed segments: decoded side by side, each worker through its own handle, straight into the region
+    // (a whole-image read uses each segment once, so not through the decoded cache).
+    if (!raw && layout.bits != 1 && segments.size() >= 16) {
+        const std::size_t parts = std::min<std::size_t>(segments.size(), codecPool().size() + 1);
+        std::atomic<std::size_t> encoded{0};
+        codecPool().parallel_for(parts, [&](std::size_t part) {
+            auto own = openTiffHandle(opened.fd, location_);
+            if (!TIFFSetSubDirectory(own.get(), tiff_->pages[std::size_t(pageIndex)])) throw ImageFormatError(location_ + ": cannot read a TIFF directory");
+            if (layout.compression == COMPRESSION_JPEG && layout.photometric == PHOTOMETRIC_YCBCR) TIFFSetField(own.get(), TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
+            std::size_t mine = 0;
+            for (std::size_t k = part; k < segments.size(); k += parts) {
+                const auto& g = segments[k];
+                const auto o = overlap(g);
+                if (o[0] >= o[1] || o[2] >= o[3] || o[4] >= o[5]) continue;
+                const Block block = decode(own.get(), g, mine);
+                place(g, block.data.get());
+            }
+            encoded += mine;
+        });
+        bytesRead_ += encoded;
+        return out;
+    }
+    for (const auto& g : segments) {
+        const auto [z0, z1, y0, y1, x0, x1] = overlap(g);
+        if (z0 >= z1 || y0 >= y1 || x0 >= x1) continue;
+        const auto segment = indexOf(g);
+        const auto offset = TIFFGetStrileOffset(tif, segment);
+        const auto count = TIFFGetStrileByteCount(tif, segment);
+        if (raw) {
+            const std::int64_t atZ = g.z * tileDepth, atY = g.y * tileHeight, atX = g.x * tileWidth;
+            for (std::int64_t zz = z0; zz < z1; ++zz)
+                for (std::int64_t yy = y0; yy < y1; ++yy) {
+                    const std::int64_t at = std::int64_t(offset) + ((zz - atZ) * tileHeight + (yy - atY)) * tileWidth * pixel + (x0 - atX) * pixel + s0 * std::int64_t(itemsize);
+                    auto* to = target(g, zz, yy, x0);
+                    if (platform::pread(opened.fd, to, run(x0, x1), at) != std::int64_t(run(x0, x1))) bad("truncated TIFF segment");
+                    if (swapped) swapElements(to, run(x0, x1), itemsize);
+                    bytesRead_ += run(x0, x1);
+                }
+            continue;
+        }
+        const auto key = token_ + "|tiff|" + std::to_string(info_.series) + "|" + std::to_string(info_.level) + "|" + std::to_string(pageIndex) + "|" + std::to_string(segment);
+        std::size_t encoded = 0;
+        auto [tile, lease] = cache.use(key, 8 * segmentBytes + std::size_t(count) + (1u << 16), 0, [&] { return decode(tif, g, encoded); });
+        bytesRead_ += encoded;
+        place(g, tile.data.get());
+    }
     return out;
 }
 } // namespace vcr::sources
