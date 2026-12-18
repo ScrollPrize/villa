@@ -296,6 +296,11 @@ void Projector::expand_adjoint(const float* y, float* x, std::span<const float> 
                                const CoarseBackground* background) const {
     impl_->backproject(y, x, gain, add, background);
 }
+kernel::Rays kernel::GaussianAccess::rays(const Projector& p) {
+    if (p.uses_fourier() || p.xy_bin() != 1 || p.grid().slab_origins.size() > 1)
+        throw Error("Gaussians require an unbinned ray plan on one contiguous grid");
+    return p.impl_->rays;
+}
 Device Projector::device() const { return impl_->device; }
 const Grid& Projector::grid() const { return impl_->coordinates; }
 std::size_t Projector::pixels() const { return impl_->pixels; }

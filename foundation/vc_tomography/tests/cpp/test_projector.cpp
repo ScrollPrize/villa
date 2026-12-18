@@ -8,6 +8,7 @@
 #include "common/projector_core.hpp"
 #include "common/projector_plan.hpp"
 #include "vc_tomography/projection_matching.hpp"
+#include "vc_tomography/gaussians.hpp"
 
 // A second exposure repeats the first. With four samples of length 1/2,
 // A A^T is the identity, giving a closed-form weighted ridge prediction.
@@ -41,6 +42,18 @@ static bool repeated_exposure() {
     // Fit two disagreeing measurements with the same rays. Pixel and scan
     // weights give A x = (2 * obs + 0.5 * other) / (2 + 0.5 + 1.5).
     const Projector first(a, restored, grid, train), second(a, restored, grid, test);
+    // A fixed Gaussian shape has a linear response in the peak. Reconstruct
+    // its amplitude from a zero seed and two independent weighted scans.
+    Gaussian blob[] = {{{1., 1., 1., 0., 1., .35, 2., -.2, 0., 1.}}};
+    const auto lines = project_gaussians(first, blob);
+    const auto voxels = gaussian_volume(grid, blob);
+    if (voxels[4] != 1 || lines.size() != train.pixels() || !(lines[0] > 0)) return false;
+    const JointScan gaussian_scans[] = {{first, lines, weights}, {second, lines}};
+    blob[0].v[0] = 0.;
+    GaussianOptions fixed;
+    fixed.position_limit = fixed.shape_limit = 0;
+    const auto fit = fit_gaussians(gaussian_scans, blob, fixed);
+    if (std::abs(fit.components[0].v[0] - 1.) > 1.e-6 || fit.cost > 1.e-10) return false;
     const float other[] = {6, 5, 4, 3, 2, 1};
     // Two distinct frames on identical rays have a sufficient statistic:
     // their average and a precision of two, even with a nonzero ridge.

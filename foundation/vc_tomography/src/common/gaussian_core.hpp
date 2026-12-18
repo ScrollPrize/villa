@@ -1,0 +1,206 @@
+#pragma once
+#include "common/projector_core.hpp"
+#include "vc_tomography/gaussians.hpp"
+
+namespace vc_tomography::projection::kernel::gauss {
+
+constexpr double sqrt_tau = 2.5066282746310005024;
+
+struct Vector {
+    double x, y, z;
+    HR_HD Vector operator-(Vector b) const { return {x - b.x, y - b.y, z - b.z}; }
+    HR_HD Vector operator*(double a) const { return {a * x, a * y, a * z}; }
+    HR_HD double dot(Vector b) const { return x * b.x + y * b.y + z * b.z; }
+    HR_HD double norm2() const { return dot(*this); }
+    HR_HD Vector cross(Vector b) const { return {y*b.z-z*b.y, z*b.x-x*b.z, x*b.y-y*b.x}; }
+};
+
+HR_HD Vector vec(const double* a) { return {a[0], a[1], a[2]}; }
+
+struct Component {
+    Gaussian g;
+    double inverse[6]; // triangular L^-1
+    HR_HD Vector whiten(Vector b) const {
+        const auto* m = inverse;
+        return {m[0]*b.x, m[1]*b.x + m[2]*b.y, m[3]*b.x + m[4]*b.y + m[5]*b.z};
+    }
+    HR_HD double radius(Vector axis) const {
+        const auto* l = g.v + 4;
+        const Vector t{l[0]*axis.x + l[1]*axis.y + l[3]*axis.z, l[2]*axis.y + l[4]*axis.z, l[5]*axis.z};
+        return ::sqrt(t.norm2());
+    }
+};
+
+// Work in each instantaneous detector's (column, row, depth) basis.
+// The calibrated ray has coordinates (u*(1-k*t), v*(1-k*t), t).
+// Bound the support in this frame before evaluating the actual distorted
+// rays. The bounds are conservative even for a non-monotone detector map.
+struct Frame {
+    Vector u, v, t;
+    double shift_lo, shift_hi, v_lo, v_hi;
+};
+struct Prepare {
+    Rays rays;
+    Frame* frames;
+    HR_HD void operator()(std::size_t i) const {
+        const Row& row = rays.rows[i];
+        const auto a = vec(row.dx), b = vec(row.dy), c = vec(row.d);
+        const double det = a.dot(b.cross(c));
+        Frame f{};
+        if (::fabs(det) > 1.e-12 * ::sqrt(a.norm2() * b.norm2() * c.norm2())) {
+            f.u = b.cross(c) * (1 / det);
+            f.v = c.cross(a) * (1 / det);
+            f.t = a.cross(b) * (1 / det);
+            for (int j = 0; j < rays.cols; ++j) {
+                // Polynomial distortion and the sub-column quadrature
+                // indices are exactly those used by subray().
+                for (int k = 0; k < rays.across; ++k) {
+                    const double x = j + ((k + .5) / rays.across - .5);
+                    const auto o = detector_offset(rays, row, ::fma(x, rays.step, row.col));
+                    const double shift = j - o.u / rays.step;
+                    if (j == 0 && k == 0) {
+                        f.shift_lo = f.shift_hi = shift;
+                        f.v_lo = f.v_hi = o.v;
+                    }
+                    f.shift_lo = ::fmin(f.shift_lo, shift);
+                    f.shift_hi = ::fmax(f.shift_hi, shift);
+                    f.v_lo = ::fmin(f.v_lo, o.v);
+                    f.v_hi = ::fmax(f.v_hi, o.v);
+                }
+            }
+        }
+        frames[i] = f;
+    }
+};
+
+struct Range { int begin, end; };
+HR_HD Range clipped(double lo, double hi, int n) {
+    return {int(::fmax(0., ::fmin(double(n), ::floor(lo)))), int(::fmax(0., ::fmin(double(n), ::ceil(hi) + 1)))};
+}
+
+struct Projection {
+    Rays rays;
+    const Frame* frames;
+    const Component* components;
+    Vector spacing;
+    double length, cutoff;
+    std::size_t rows;
+    Sum* sums;
+    double unit;
+    const double* error;
+
+    HR_HD Range span(const Component& c, std::size_t i, Vector center) const {
+        const Range all{0, rays.cols};
+        if (!cutoff) return all;
+        const Frame& f = frames[i];
+        if (f.t.norm2() == 0) return all;
+        const double k = rays.divergence, den = 1 - k * f.t.dot(center);
+        const double min_den = ::fabs(den) - cutoff * ::fabs(k) * c.radius(f.t);
+        if (min_den <= 0) return all; // support intersects the source plane
+        const double v = f.v.dot(center) / den;
+        // The fractional displacement from v has numerator
+        // (f.v + k*v*f.t) dot (L * offset), for |offset| <= cutoff.
+        const double rv = cutoff * c.radius(f.v - f.t * (-k * v)) / min_den;
+        if (v + rv < f.v_lo - 1.e-7 || v - rv > f.v_hi + 1.e-7) return {};
+        const double u = f.u.dot(center) / den;
+        const double ru = cutoff * c.radius(f.u - f.t * (-k * u)) / min_den;
+        return clipped((u - ru) / rays.step + f.shift_lo, (u + ru) / rays.step + f.shift_hi, rays.cols);
+    }
+
+    // In whitened coordinates the closest point h is perpendicular to
+    // unit direction n. Along the line the normalized density is N(h, nn^T).
+    // Its first and second raw moments suffice for all nine shape/pose
+    // derivatives. Apply L^-T to the accumulated moments once on the host.
+    template <bool Gradient>
+    HR_HD void row(const Component& c, std::size_t i, Gaussian& m) const {
+        const Vector center = vec(c.g.v + 1);
+        const auto range = span(c, i, center - vec(rays.rows[i].p));
+        const auto offset = (i / rays.along) * rays.cols;
+        const int sample = int(i % rays.along) * rays.across;
+        for (int j = range.begin; j < range.end; ++j) {
+            const auto pixel = offset + j;
+            if constexpr (Gradient) if (!error[pixel]) continue;
+            for (int k = 0; k < rays.across; ++k) {
+                const auto r = subray(rays, pixel, sample + k);
+                const auto w = c.whiten(vec(r.p) - center), d = c.whiten(vec(r.d));
+                const double inv = 1. / d.norm2();
+                const Vector h = w - d * (w.dot(d) * inv);
+                const double q = h.norm2();
+                if (cutoff && q > cutoff * cutoff) continue;
+                const Vector step{r.d[0]*spacing.x, r.d[1]*spacing.y, r.d[2]*spacing.z};
+                const double b = length * ::sqrt(step.norm2() * inv) * ::exp(-.5 * q);
+                if constexpr (!Gradient) {
+                    scatter(sums + pixel, c.g.v[0] * b / unit);
+                } else {
+                    const double s = b * error[pixel];
+                    m.v[0] += s;
+                    m.v[1] += s * h.x; m.v[2] += s * h.y; m.v[3] += s * h.z;
+                    m.v[4] += s * (h.x*h.x + d.x*d.x*inv);
+                    m.v[5] += s * (h.y*h.x + d.y*d.x*inv);
+                    m.v[6] += s * (h.y*h.y + d.y*d.y*inv);
+                    m.v[7] += s * (h.z*h.x + d.z*d.x*inv);
+                    m.v[8] += s * (h.z*h.y + d.z*d.y*inv);
+                    m.v[9] += s * (h.z*h.z + d.z*d.z*inv);
+                }
+            }
+        }
+    }
+};
+
+struct Forward {
+    Projection p;
+    HR_HD void operator()(std::size_t i) const {
+        Gaussian unused;
+        p.row<false>(p.components[i / p.rows], i % p.rows, unused);
+    }
+};
+struct Residual {
+    const Sum* sums;
+    double unit;
+    const float *target, *weight;
+    double *error, *partial;
+    std::size_t pixels, lanes;
+    HR_HD void operator()(std::size_t i) const {
+        double cost = 0;
+        for (std::size_t j = i; j < pixels; j += lanes) {
+            const double w = weight ? weight[j] : 1.;
+            const double r = w ? static_cast<long long>(sums[j]) * unit - target[j] : 0.;
+            error[j] = w * r;
+            cost += r * error[j];
+        }
+        partial[i] = .5 * cost;
+    }
+};
+struct Render {
+    const Component* components;
+    int nx, ny, nz;
+    double unit, cutoff;
+    Sum* sums;
+    HR_HD void operator()(std::size_t i) const {
+        const Component& c = components[i];
+        const auto center = vec(c.g.v + 1);
+        const double rx = cutoff * c.radius({1,0,0}), ry = cutoff * c.radius({0,1,0}), rz = cutoff * c.radius({0,0,1});
+        const Range x = cutoff ? clipped(center.x - rx, center.x + rx, nx) : Range{0,nx};
+        const Range y = cutoff ? clipped(center.y - ry, center.y + ry, ny) : Range{0,ny};
+        const Range z = cutoff ? clipped(center.z - rz, center.z + rz, nz) : Range{0,nz};
+        for (int k = z.begin; k < z.end; ++k)
+            for (int j = y.begin; j < y.end; ++j)
+                for (int l = x.begin; l < x.end; ++l) {
+                    const auto delta = Vector{double(l),double(j),double(k)} - center;
+                    const double q = c.whiten(delta).norm2();
+                    if (!cutoff || q <= cutoff*cutoff)
+                        scatter(sums + (std::size_t(k)*ny+j)*nx+l, c.g.v[0] * ::exp(-.5*q) / unit);
+                }
+    }
+};
+
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+namespace cuda {
+void run(Prepare, std::size_t);
+void run(Forward, std::size_t);
+void run(Residual, std::size_t);
+void run(Render, std::size_t);
+void moments(Projection, std::size_t count, int parts, Gaussian*);
+}
+#endif
+}  // namespace vc_tomography::projection::kernel::gauss

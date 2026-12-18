@@ -5,6 +5,7 @@
 #include <nanobind/stl/tuple.h>
 #include "ndarray_utils.hpp"
 #include "vc_tomography/projection_matching.hpp"
+#include "vc_tomography/gaussians.hpp"
 #include "../src/common/staged.hpp"
 
 namespace nb = nanobind;
@@ -14,6 +15,17 @@ using namespace vc_tomography::projection;
 
 namespace {
 using Table = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+std::vector<Gaussian> components(Table table) {
+    py::require(table.shape(1) == 10, "Gaussians require an (n, 10) table of peak, XYZ and lower triangle");
+    std::vector<Gaussian> out(table.shape(0));
+    for (std::size_t i = 0; i < out.size(); ++i) std::copy_n(table.data() + 10*i, 10, out[i].v);
+    return out;
+}
+auto component_table(const std::vector<Gaussian>& g) {
+    auto out = py::new_array_t<double>({g.size(), 10});
+    for (std::size_t i = 0; i < g.size(); ++i) std::copy_n(g[i].v, 10, out.data() + 10*i);
+    return out;
+}
 using MatchingData = std::tuple<const Detector*, py::HostIn, std::optional<py::HostIn>>;
 using PairData = std::tuple<Table, Table, Table>;
 std::vector<View> views(Table table) {
@@ -118,6 +130,14 @@ void bind_projector(nb::module_& m) {
         .def_prop_ro("uses_fourier", [](const Operator& op) { return op.plan.uses_fourier(); })
         .def_prop_ro("xy_bin", [](const Operator& op) { return op.plan.xy_bin(); })
         .def("forward", [](const Operator& op, py::HostIn x) { return op.apply(x, false, false); }, "volume"_a)
+        .def("forward_gaussians", [](const Operator& op, Table table, double cutoff) {
+            std::vector<float> out;
+            {
+                nb::gil_scoped_release release;
+                out = project_gaussians(op.plan, components(table), cutoff);
+            }
+            return array(std::move(out), op.sinogram);
+        }, "components"_a, "cutoff"_a = 6.)
         .def("transmission", [](const Operator& op, py::HostIn x) { return op.apply(x, false, true); }, "volume"_a)
         .def("predict", [](const Operator& op, py::HostIn x) {
             py::require(py::shape_of(x) == op.volume, "projector: input shape does not match plan");
@@ -147,6 +167,40 @@ void bind_projector(nb::module_& m) {
         py::require(!scans.empty(), "projector: expected at least one scan");
         return scans;
     };
+    m.def("projection_gaussian_volume", [](const Grid& grid, Table table, const std::string& dev, double cutoff) {
+        std::vector<float> out;
+        {
+            nb::gil_scoped_release release;
+            out = gaussian_volume(grid, components(table), parse_device(dev, true), cutoff);
+        }
+        return array(std::move(out), shape(grid));
+    });
+    m.def("projection_gaussian_loss", [blocks](const std::vector<Scan>& inputs, Table table, double cutoff) {
+        const auto scans = blocks(inputs);
+        GaussianLoss result;
+        {
+            nb::gil_scoped_release release;
+            result = gaussian_loss(scans, components(table), cutoff);
+        }
+        return nb::make_tuple(result.cost, component_table(result.gradient));
+    });
+    m.def("projection_fit_gaussians", [blocks](const std::vector<Scan>& inputs, Table table, int iterations,
+        double cutoff, double position, double shape, double peak, bool positive) {
+        const auto scans = blocks(inputs);
+        GaussianResult result;
+        {
+            nb::gil_scoped_release release;
+            result = fit_gaussians(scans, components(table), {iterations, cutoff, position, shape, peak, positive});
+        }
+        nb::dict out;
+        out["components"] = component_table(result.components);
+        out["cost"] = result.cost;
+        out["initial_cost"] = result.initial_cost;
+        out["iterations"] = result.iterations;
+        out["evaluations"] = result.evaluations;
+        out["termination"] = result.termination;
+        return out;
+    });
     using Tables = std::vector<std::vector<float>>;
     using Output = nb::ndarray<nb::numpy, float, nb::c_contig, nb::device::cpu>;
     using Background = std::tuple<std::optional<std::size_t>, Grid, py::HostIn, double, std::array<int, 2>, bool, int>;

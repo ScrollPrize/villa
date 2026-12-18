@@ -12,6 +12,8 @@ The [3D projector](docs/projector.md) predicts individual detector measurements 
 Its matched transpose supports iterative volume reconstruction, bounded geometry refinement and prediction
 tests on withheld frames, from both C++ and Python. The [joint reconstruction API](docs/projector.md#reconstruct-a-shared-volume-from-different-scans)
 fits one volume to registered scans with different detector pitches, trajectories and weights.
+For a compact continuous model, [fit anisotropic 3D Gaussians](docs/projector.md#fit-a-continuous-gaussian-volume)
+directly to calibrated measurements and check the fit on excluded exposures.
 For nearly parallel beams, opt into [Fourier projection](docs/projector.md#fourier-projection-for-nearly-parallel-beams)
 or [a calibrated single-pass estimate](docs/projector.md#a-calibrated-single-pass-estimate).
 The direct estimator can [balance two scans by prediction error](docs/projector.md#balance-the-two-scans-by-prediction-error),

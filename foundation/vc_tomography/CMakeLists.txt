@@ -135,7 +135,7 @@ endif()
 if(VC_TOMOGRAPHY_WITH_CUDA)
   file(GLOB VC_TOMOGRAPHY_CUDA_SOURCES CONFIGURE_DEPENDS src/cuda/*.cu)
   # Only the volume projector includes vc_reader's C++20 sampling primitives on-device.
-  set(VC_TOMOGRAPHY_PROJECTORS src/cuda/projector.cu src/cuda/projector_fourier.cu)
+  set(VC_TOMOGRAPHY_PROJECTORS src/cuda/projector.cu src/cuda/projector_fourier.cu src/cuda/gaussians.cu)
   foreach(projector IN LISTS VC_TOMOGRAPHY_PROJECTORS)
     list(REMOVE_ITEM VC_TOMOGRAPHY_CUDA_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${projector}")
   endforeach()

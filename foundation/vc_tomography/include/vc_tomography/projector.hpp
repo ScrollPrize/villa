@@ -113,7 +113,7 @@ AcquisitionData from_calibration(const std::string& calibration_json, const std:
 std::string geometry_json(const Acquisition&, const Geometry&);
 Geometry parse_geometry(const Acquisition&, const std::string& text);
 
-namespace kernel { class Stacked; }
+namespace kernel { class Stacked; struct GaussianAccess; }
 struct CoarseBackground;
 
 // Reusable plan. Pointers are contiguous float32 arrays on the plan's device.
@@ -158,6 +158,7 @@ class Projector {
 
   private:
     friend class kernel::Stacked;
+    friend struct kernel::GaussianAccess;
     // Fuse expansion into the sum in a multi-pitch solve.
     void expand_adjoint(const float*, float*, std::span<const float>, bool add, const CoarseBackground*) const;
     struct Impl;

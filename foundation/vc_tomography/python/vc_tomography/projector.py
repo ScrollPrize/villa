@@ -297,6 +297,44 @@ def fit_projection_gains(sparse_gram, dense_gram, *, sparse_weight=None, regular
                                       sparse_weight, regularization, dense_limit)
 
 
+def gaussian_volume(grid, components, *, device="auto", cutoff=6.):
+    """Sample a continuous attenuation model at the voxel centres of grid.
+
+    Each row contains peak, x, y, z, Lxx, Lyx, Lyy, Lzx, Lzy, Lzz.
+    The centre and Cholesky factor L use voxel indices, with covariance
+    L @ L.T and positive diagonal. Use plan.forward_gaussians(components)
+    for analytic line integrals. Both calls skip contributions beyond
+    cutoff standard deviations. Zero disables truncation.
+    """
+    return _core.projection_gaussian_volume(grid, np.ascontiguousarray(components, dtype=np.float64), device, cutoff)
+
+
+def gaussian_loss(scans, components, *, cutoff=6.):
+    """Return half the weighted sum of squared line errors and its (n, 10) gradient.
+
+    Use JointScan inputs with unbinned ray plans. The derivative treats
+    the active set at the cutoff as fixed. Use cutoff=0 for smooth checks.
+    """
+    return _core.projection_gaussian_loss(list(scans), np.ascontiguousarray(components, dtype=np.float64), cutoff)
+
+
+def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2., shape_limit=1.,
+                  peak_scale=1., positive=False):
+    """Fit an anisotropic Gaussian mixture directly to one or more JointScan inputs.
+
+    Use the component layout in gaussian_volume and registered, unbinned ray
+    plans. The fixed component count and initial positions are supplied by
+    the caller. position_limit bounds motion along each initial local axis
+    in standard deviations. shape_limit bounds local log scales and shears.
+    Set either limit to zero to freeze that group. Signed peaks use a step
+    scale of peak_scale. For nonnegative attenuation use positive=True with
+    positive seeds. Returns components, initial_cost, cost, iterations,
+    evaluations and termination from a limited-memory BFGS solve.
+    """
+    return _core.projection_fit_gaussians(list(scans), np.ascontiguousarray(initial, dtype=np.float64),
+                                          iterations, cutoff, position_limit, shape_limit, peak_scale, positive)
+
+
 def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None):
     """Estimate one volume from JointScan inputs using weighted CGLS.
 

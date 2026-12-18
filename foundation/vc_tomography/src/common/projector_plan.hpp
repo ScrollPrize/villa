@@ -5,6 +5,9 @@
 #include "vc_tomography/projector.hpp"
 
 namespace vc_tomography::projection::kernel {
+struct GaussianAccess {
+    static Rays rays(const Projector&);
+};
 // Half-open range of knots used to interpolate one exposure time.
 struct KnotRange {
     std::size_t first, end;

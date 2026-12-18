@@ -366,6 +366,71 @@ The returned `training_rms` and per-input `scan_rms` exclude the ridge penalty.
 For validation, reserve entire exposures before calibration, registration and
 reconstruction, then forward project the solution into separate held-out plans.
 
+### Fit a continuous Gaussian volume
+
+The experimental API in `vc_tomography/gaussians.hpp` and
+`vc_tomography.projector` fits a fixed number of anisotropic components on
+the CPU or CUDA. Use the same registered `JointScan` inputs as for CGLS.
+Each plan must use a contiguous grid and the calibrated ray operator with
+`xy_bin=1`. Detector sampling, exposure integration and the helical
+trajectory are shared with the voxel projector.
+
+Each row of the float64 component table represents one `projection::Gaussian`.
+The ten entries are peak attenuation, centre X, Y, Z and the lower triangle
+of a Cholesky factor L in the order xx, yx, yy, zx, zy, zz. Coordinates and
+lengths use continuous voxel indices. Each plan maps these indices into that
+scan's frame. The covariance is `L @ L.T`. All three diagonal entries must
+be positive. Changing the off-diagonal entries lets the ellipsoid rotate.
+
+```python
+import numpy as np
+from vc_tomography import projector as P
+
+def fit_region(grid, train_scans, held_plan, xyz, peak, device):
+    # Supply approximate centres and positive peak attenuations from
+    # training data. Start with axis-aligned widths in voxel units.
+    seed = np.zeros((len(xyz), 10), dtype=np.float64)
+    seed[:, 0] = peak
+    seed[:, 1:4] = xyz
+    seed[:, [4, 6, 9]] = [2., 2., 1.5]
+    result = P.fit_gaussians(train_scans, seed, positive=True,
+                             position_limit=1.5, shape_limit=.7, iterations=15)
+    g = result["components"]
+    predicted = held_plan.forward_gaussians(g)
+    sampled = P.gaussian_volume(grid, g, device=device)
+    return result, predicted, sampled
+```
+
+For a local fit, first subtract the fixed exterior from each measurement.
+Add its prediction back when scoring a complete detector reading. For a
+correction to an entire starting volume, subtract its projections instead
+and use signed peaks (the default). Set `peak_scale` to the expected size
+of a change in attenuation. The fit uses limited-memory BFGS on half the
+weighted sum of squared line residuals. The returned costs use the original
+measurement weights. Check the termination status and compare predictions
+on excluded angles before increasing the number of components or steps.
+
+The centre update is L times a shift bounded by `position_limit` along each
+initial local axis. The new factor is L times a lower triangular matrix with
+log diagonal and shear entries bounded by `shape_limit` (0 through 10).
+Zero freezes that parameter group. With `positive=True`, the peak is the
+positive initial value times a squared factor, so it can reach zero.
+
+`project_gaussians` integrates the continuous density analytically. For a
+ray with intercept p and direction d, let w and u be the whitened offset
+`solve(L, p - centre)` and direction `solve(L, d)`. The integral equals the
+peak times `sqrt(2*pi) * exp(-||h||²/2) / ||u||`, scaled by the physical
+path length per ray parameter. Here h is the part of w perpendicular to u.
+The first and second moments of the density on that line give the centre
+and shape derivatives returned by `gaussian_loss`.
+
+Components extend outside the rendering box. Allow a margin around a
+local fit. Projecting a sampled volume can differ because of clipping and
+voxel interpolation. By default the integration skips lines more than six
+standard deviations from a centre. Rendering uses the corresponding point
+cutoff. Set `cutoff=0` for untruncated reference calculations and derivative
+checks. Without a cutoff every component visits every ray or voxel.
+
 ### Fourier projection for nearly parallel beams
 
 The default projector traces individual rays. On a wide, shallow slab the cost
