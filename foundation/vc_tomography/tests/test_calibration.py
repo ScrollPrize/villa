@@ -445,6 +445,13 @@ def test_session_reads_and_measures(tmp_path, monkeypatch):
         stored = f["/entry_0000/instrument/det3/data"][:]
     frames = np.array([3, 17, 39], dtype=np.int64)
     assert np.array_equal(s.read_rows(0, 2, frames, 5, 20), stored[frames, 5:25])
+    starts = np.array([8, 1, 28], dtype=np.int32)
+    strips = s.read_rows(0, 2, frames, starts, 20)
+    np.testing.assert_array_equal(strips, np.stack([stored[i, r:r+20] for i, r in zip(frames, starts)]))
+    with pytest.raises(ValueError, match="one first row"):
+        s.read_rows(0, 2, frames, starts[:2], 20)
+    with pytest.raises(ValueError, match="row count"):
+        s.read_rows(0, 2, frames, 0, -2)
     dark, gain = s.dark(0), s.gain(0)
     assert dark.shape == gain.shape == (48, 80) and 290 <= dark.mean() <= 340 and gain.mean() > 19000
     p = s.line_integrals(0, 2, frames, np.array([5, 5, 6], dtype=np.int32), 20, 8, 32)

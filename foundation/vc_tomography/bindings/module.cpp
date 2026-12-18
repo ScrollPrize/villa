@@ -5,6 +5,7 @@
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/shared_ptr.h>
+#include <nanobind/stl/unique_ptr.h>
 
 #include "vc_tomography/fourier.hpp"
 #include "vc_tomography/ghbp.hpp"
@@ -28,6 +29,7 @@
 #include "vc_tomography/remote.hpp"
 #include "vc_tomography/calibration/scan.hpp"
 #include "vc_tomography/calibration/intensity.hpp"
+#include "vc_tomography/calibration/strip_filter.hpp"
 #include "conversions.hpp"
 #include "../src/common/staged.hpp"
 
@@ -242,7 +244,16 @@ class PyFourierFilter {
         return out;
     }
 
-    PyFourierFilter(const FourierFilterSpec& s, const std::string& device) : device_(parse_device(device)), impl_(make_fourier_filter(device_, s)) {}
+    PyFourierFilter(const FourierFilterSpec& s, const std::string& device)
+        : device_(parse_device(device, true)), impl_(make_fourier_filter(device_, s)) {}
+    std::unique_ptr<calibration::StripFilter> for_detector(HostIn dark, HostIn gain, int margin) const {
+        require(dark.ndim() == 2 && dark.shape(1) == std::size_t(impl_->spec().w) &&
+                gain.ndim() == 2 && shape_of(gain) == shape_of(dark),
+                "expected matching (detector rows, strip width) dark and gain arrays");
+        nb::gil_scoped_release nogil;
+        return std::make_unique<calibration::StripFilter>(impl_->spec(),
+            std::span(dark.data(), dark.size()), std::span(gain.data(), gain.size()), margin, device_);
+    }
     nb::dict info() const {
         const auto& s = impl_->spec();
         nb::dict d;
@@ -1298,12 +1309,50 @@ NB_MODULE(_core, m) {
           },
           "rows"_a, "degree"_a, "device"_a = "cpu", "the transpose of bspline_prefilter: the coefficients' gradient -> the samples'");
 
+    using RawStrips = nb::ndarray<const std::uint16_t, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
+    using StripRows = nb::ndarray<const std::int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+    nb::class_<calibration::StripFilter>(m, "StripFilter",
+        "Full-width detector strips with dark, gain and FFT plans retained on the filter device.")
+        .def("apply", [](calibration::StripFilter& filter, RawStrips raw, StripRows rows,
+                         std::optional<HostIn> scale, float level, std::optional<HostIn> offset) {
+            const auto n = raw.shape(0), w = std::size_t(filter.width());
+            require(raw.shape(1) == std::size_t(filter.height()) && raw.shape(2) == w && rows.size() == n,
+                    "expected (frames, height, width) raw strips and one first row per frame");
+            require(!scale || (scale->ndim() == 1 && scale->size() == n), "expected one scale per frame");
+            require(!offset || (offset->ndim() == 2 && offset->shape(0) == n && offset->shape(1) == w),
+                    "expected (frames, width) column offsets");
+            auto out = new_array({n, std::size_t(filter.output_height()), w});
+            const auto values = [](const auto& a) {
+                return a ? std::span<const float>(a->data(), a->size()) : std::span<const float>{};
+            };
+            {
+                nb::gil_scoped_release nogil;
+                filter.apply({raw.data(), raw.size()}, {rows.data(), n}, {out.data(), out.size()},
+                             values(scale), level, values(offset));
+            }
+            return out;
+        }, "raw"_a.noconvert(), "row0"_a, "scale"_a = nb::none(), "level"_a = 0.f, "column_offset"_a = nb::none(),
+        "Flat-correct uint16 strips at row0, multiply by per-frame scale, filter, crop, take -log, subtract level and column offsets.");
+
     nb::class_<PyFourierFilter>(m, "FourierFilter",
         "Padded real FFT filter: pad -> rfft (2D, or 1D per row) -> * filter -> irfft -> crop")
         .def(nb::init<int, int, int, int, int, int, int, const std::string&, HostIn, const std::string&>(),
              "ndim"_a, "h"_a, "w"_a, "ph"_a, "pw"_a, "pad_top"_a, "pad_left"_a, "mode"_a, "filter"_a,
              "device"_a = "cpu")
+        .def_static("from_chain", [](nb::object chain, int h, int w, int margin, int det_rows, int det_cols,
+                                     double energy, double distance, double pixel, const std::string& device, bool legacy) {
+            require(h > 0 && w > 0 && margin >= -1, "expected positive dimensions and margin >= -1");
+            const FilterPipeline pipeline(chain_from(chain), {energy, distance, pixel, det_rows, det_cols, legacy});
+            require(pipeline.single_fourier(), "expected one fused intensity Fourier step");
+            return PyFourierFilter(pipeline.step_spec(0, h, w, margin), device);
+        }, "chain"_a, "h"_a, "w"_a, "margin"_a = -1, "det_rows"_a = 0, "det_cols"_a = 0,
+           "energy_kev"_a = 0., "distance_m"_a = 0., "pixel_size_m"_a = 0., "device"_a = "cpu",
+           "legacy_reference"_a = false,
+           "Prepare one intensity Fourier step for repeated stacks of shape (..., h, w). "
+           "Use the full detector dimensions in det_rows, det_cols. A margin of -1 selects the chain's support.")
         .def("apply", &PyFourierFilter::apply, "stack"_a)
+        .def("for_detector", &PyFourierFilter::for_detector, "dark"_a, "gain"_a, "margin"_a = 0,
+             "Prepare a StripFilter with full detector maps and a post-filter crop at both row edges.")
         .def_prop_ro("info", &PyFourierFilter::info);
 
     m.def("projection_response",

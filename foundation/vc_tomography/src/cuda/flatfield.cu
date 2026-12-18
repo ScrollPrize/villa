@@ -1,8 +1,12 @@
 #include "../common/flatfield_core.hpp"
+#include "../common/strip_filter.hpp"
 #include "cuda_utils.cuh"
 #include "vc_tomography/kernels.hpp"
 
 namespace vc_tomography::cuda {
+
+void filter_strip(flatfield_core::NormalizeStrip op, std::size_t n) { each(n, op); }
+void filter_strip(flatfield_core::LogStrip op, std::size_t n) { each(n, op); }
 
 namespace {
 __global__ void flatfield_kernel(const float* __restrict__ raw, const float* __restrict__ dark,

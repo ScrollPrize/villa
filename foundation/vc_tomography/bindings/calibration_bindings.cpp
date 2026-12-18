@@ -191,18 +191,17 @@ struct PySession {
         return d;
     }
 
-    nb::ndarray<nb::numpy, std::uint16_t> read_rows(int scan, int index, FrameList frames, int row0, int nrows) {
+    nb::ndarray<nb::numpy, std::uint16_t> read_rows(int scan, int index, FrameList frames, const std::int32_t* row0, int nrows) {
         Frames& f = s->frames(scan);
         const std::size_t n = frames.shape(0), cols = static_cast<std::size_t>(f.cols());
-        std::vector<std::int32_t> r0(n, row0);
-        auto* data = new std::uint16_t[std::max<std::size_t>(1, n * static_cast<std::size_t>(nrows) * cols)];
-        nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::uint16_t*>(p); });
+        if (!cols || nrows < 0 || (nrows && n > std::numeric_limits<std::size_t>::max() / cols / nrows))
+            throw Error("calibration session: invalid row count");
+        auto data = vc_tomography::py::new_array_t<std::uint16_t>({n, static_cast<std::size_t>(nrows), cols});
         {
             nb::gil_scoped_release nogil;
-            f.read_rows(index, frames.data(), r0.data(), n, nrows, data);
+            if (nrows && n) f.read_rows(index, frames.data(), row0, n, nrows, data.data());
         }
-        const std::size_t shape[3] = {n, static_cast<std::size_t>(nrows), cols};
-        return nb::ndarray<nb::numpy, std::uint16_t>(data, 3, shape, owner);
+        return data;
     }
     // -ln((raw - dark) / mean flat) of rows [row0[i], row0[i] + nrows) x columns [col0, col0 + ncols) of the frames
     nb::ndarray<nb::numpy, float> line_integrals_of(int scan, int index, FrameList frames, RowList row0, int nrows, int col0, int ncols, bool flip) {
@@ -422,7 +421,14 @@ void bind_calibration(nb::module_& m) {
         .def("set_read_ahead", [](PySession& p, int threads) { p.s->set_read_ahead(threads); }, "threads"_a,
              "Workers per scan that decode the frames of coming comparisons ahead (compressed frames; 0: none; default a third of the machine's threads).")
         .def("cache_counts", &PySession::cache_counts, "Chunks of compressed frames taken from the cache and decoded so far: {'hits', 'decoded'}.")
-        .def("read_rows", &PySession::read_rows, "scan"_a, "stretch"_a, "frames"_a, "row0"_a, "nrows"_a, "Raw values (n, nrows, cols) of rows [row0, row0 + nrows) of the frames.")
+        .def("read_rows", [](PySession& p, int scan, int stretch, FrameList frames, int row0, int nrows) {
+            const std::vector<std::int32_t> starts(frames.shape(0), row0);
+            return p.read_rows(scan, stretch, frames, starts.data(), nrows);
+        }, "scan"_a, "stretch"_a, "frames"_a, "row0"_a, "nrows"_a, "Raw values (n, nrows, cols) starting at a common row.")
+        .def("read_rows", [](PySession& p, int scan, int stretch, FrameList frames, RowList row0, int nrows) {
+            if (row0.shape(0) != frames.shape(0)) throw Error("calibration session: one first row per frame");
+            return p.read_rows(scan, stretch, frames, row0.data(), nrows);
+        }, "scan"_a, "stretch"_a, "frames"_a, "row0"_a, "nrows"_a, "Raw values (n, nrows, cols) starting at row0[i] in each frame.")
         .def("line_integrals", &PySession::line_integrals_of, "scan"_a, "stretch"_a, "frames"_a, "row0"_a, "nrows"_a, "col0"_a, "ncols"_a, "flip"_a = false,
              "-ln((raw - dark) / mean flat), (n, nrows, ncols): rows [row0[i], row0[i] + nrows) of frame i (0 outside the detector), columns reversed if flip.")
         .def("set_detector_map", &PySession::set_map, "i"_a, "j"_a, "eu"_a, "ev"_a, "c0"_a = 0.0, "cs"_a = 1.0, "v0"_a = 0.0, "vs"_a = 1.0, "scan"_a = -1,

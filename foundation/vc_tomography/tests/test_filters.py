@@ -10,6 +10,19 @@ from helpers import cuda_only
 PH = dict(energy_kev=116.0, distance_m=1.19, pixel_size_m=8.64e-6, det_rows=1200, det_cols=2528)
 
 
+@pytest.mark.parametrize("device", vc_tomography.devices())
+def test_reuse_fourier_step_over_detector_strips(device):
+    cfg = {**PH, "det_rows": 112, "det_cols": 192}
+    chain = [{"type": "paganin", "delta_beta": 1000}, {"type": "unsharp", "sigma": 1.2, "coeff": 4}]
+    stack = np.random.default_rng(124).random((5, 80, 192), dtype="f")
+    plan = vc_tomography.FourierFilter.from_chain(chain, 80, 192, 18, device=device, **cfg)
+    for x in (stack, stack[2:], stack):
+        expected = vc_tomography.apply_filters(x, chain, 18, device=device, **cfg)
+        np.testing.assert_array_equal(plan.apply(x), expected)
+    with pytest.raises(ValueError, match="one fused"):
+        vc_tomography.FourierFilter.from_chain(chain + [{"type": "median", "radius": 2}], 80, 192, **cfg)
+
+
 def test_compile_fusion_and_margins():
     pu = [{"type": "paganin", "delta_beta": 1000}, {"type": "unsharp", "sigma": 1.2, "coeff": 4}]
     assert vc_tomography.filter_describe(pu, **PH) == "fft[paganin*unsharp]@intensity m31"   # supports add up

@@ -8,6 +8,7 @@
 #include <map>
 
 #include "vc_tomography/raw_reader.hpp"
+#include "common/flatfield_core.hpp"
 
 namespace vc_tomography::calibration {
 
@@ -256,7 +257,7 @@ void line_integrals(const FlatField& ff, const std::uint16_t* raw, const std::in
             const float* dark = ff.dark.data() + static_cast<std::size_t>(row) * ff.cols + col0;
             const float* gain = ff.gain.data() + static_cast<std::size_t>(row) * ff.cols + col0;
             for (int c = 0; c < ncols; ++c) {
-                const float t = std::max(1e-6f, (static_cast<float>(src[c]) - dark[c]) / gain[c]);
+                const float t = flatfield_core::transmission(src[c], dark[c], gain[c], 1.e-6f);
                 dst[flip_cols ? ncols - 1 - c : c] = -std::log(t);
             }
         }
