@@ -18,6 +18,8 @@
 //   seam_holes    true: a seam line that cuts samples away from the surfaces' ends (a hole of the stitched surface) is no error (false)
 //   seam_cache    a folder of the seams' results, each keyed by what it is computed from: a seam found there is read,
 //                 not computed again; one computed is written there (WindingStitchOptions::seamCache; none)
+//   flat_map_cache   a folder of the sections' maps, keyed by the seams (seam_cache needed) and the options they come
+//                 of: found there they are read, else written there (WindingStitchOptions::flatMapCache; none)
 //   flat_cell, flat_start   the nodes of the map's finest grid and of the grid it starts on, voxels apart (4 and 128
 //              points)
 //   flat_steps, flat_surface_steps, flat_rate, flat_surface_rate, flat_smooth   WindingStitchOptions::flatSteps,
@@ -82,8 +84,8 @@ int run(const Json& cfg)
             const auto grid = vcr::tifxyz::read((at / "surface").string());
             steps[k] = 1 / grid.metadata().scale[0];
             s.surface.rows = grid.rows(); s.surface.columns = grid.cols();
-            s.surface.xyz = grid.xyz();
-            s.surface.valid = grid.valid();
+            s.surface.xyz.assign(grid.xyz().begin(), grid.xyz().end());
+            s.surface.valid.assign(grid.valid().begin(), grid.valid().end());
             if (s.surface.rows != s.rows[1] - s.rows[0] + 1 || s.surface.columns != s.columns[1] - s.columns[0] + 1) throw std::runtime_error("section " + std::to_string(s.number) + ": its surface is not of its rows and columns");
             // A section with a hole is not worked with, wherever the hole is (the end cut would take some away).
             if (const auto holes = vc::geometry::windingSurfaceHoles(s.surface.rows, s.surface.columns, s.surface.valid); holes.points)
@@ -132,6 +134,7 @@ int run(const Json& cfg)
     stitch.smooth = cfg.value("seam_smooth", stitch.smooth * step) / step;
     stitch.seamHoles = cfg.value("seam_holes", false);
     stitch.seamCache = cfg.value("seam_cache", std::string());
+    stitch.flatMapCache = cfg.value("flat_map_cache", std::string());
     stitch.seamGap = std::int64_t(std::llround(cfg.value("seam_gap", double(stitch.seamGap) * step) / step));
     stitch.device = cfg.value("device", -1); stitch.workers = workers;
     stitch.flatCell = std::max<int64_t>(1, int64_t(std::llround(cfg.value("flat_cell", double(stitch.flatCell) * step) / step)));
@@ -139,7 +142,7 @@ int run(const Json& cfg)
     stitch.flatSteps = cfg.value("flat_steps", stitch.flatSteps); stitch.flatSurfaceSteps = cfg.value("flat_surface_steps", stitch.flatSurfaceSteps);
     stitch.flatRate = cfg.value("flat_rate", stitch.flatRate); stitch.flatSurfaceRate = cfg.value("flat_surface_rate", stitch.flatSurfaceRate); stitch.flatSmooth = cfg.value("flat_smooth", stitch.flatSmooth);
     const auto points = [&](const char* key, std::int64_t& value) { value = std::int64_t(std::llround(cfg.value(key, double(value) * step) / step)); };
-    points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.flatCutSeam = cfg.value("flat_cut_seam", true); stitch.flatSpill = cfg.value("flat_spill_devices", std::vector<int>{}); stitch.tell = tell;
+    points("flat_piece", stitch.flatPiece); points("flat_overlap", stitch.flatOverlap); points("flat_coarse", stitch.flatCoarse); stitch.flatRounds = cfg.value("flat_rounds", stitch.flatRounds); stitch.flatCutSeam = cfg.value("flat_cut_seam", true); stitch.flatSpill = cfg.value("flat_spill_devices", std::vector<int>{}); stitch.flatPlanOnly = cfg.value("flat_plan_only", false); stitch.tell = tell;
     vc::geometry::WindingStitchReport stitched;
     Json seams = Json::array();
     // The seams' report, pictures and values: written also when the flattening fails (the seams are what it failed on).
@@ -157,19 +160,7 @@ int run(const Json& cfg)
                                   " or more voxels apart (most " + std::to_string(seam.costlyMost) + " voxels), between " + std::to_string(double(seam.costlyRows[0]) * step) + " and " + std::to_string(double(seam.costlyRows[1]) * step) + " voxels down section " + std::to_string(sections[k].number));
         if (seam.tight > 0) tell("WARNING: seam " + std::to_string(sections[k].number) + "|" + std::to_string(sections[k + 1].number) + ": " + std::to_string(seam.tight) + " samples have no room for the share's margin (an end of each section within it), between " +
                                  std::to_string(double(seam.tightRows[0]) * step) + " and " + std::to_string(double(seam.tightRows[1]) * step) + " voxels down section " + std::to_string(sections[k].number));
-        std::vector<uint8_t> picture(std::size_t(3 * seam.rows * seam.columns));
-        for (int64_t r = 0; r < seam.rows; ++r) for (int64_t c = 0; c < seam.columns; ++c) {
-            const auto n = std::size_t(r * seam.columns + c);
-            const float apart = seam.apartAt[n], share = seam.shareAt[n];
-            const auto far = uint8_t(std::clamp(255 * double(apart) / 32, 0., 255.));
-            const bool line = apart >= 0 && ((c + 1 < seam.columns && seam.apartAt[n + 1] >= 0 && (share < .5f) != (seam.shareAt[n + 1] < .5f)) ||
-                                             (r + 1 < seam.rows && seam.apartAt[n + std::size_t(seam.columns)] >= 0 && (share < .5f) != (seam.shareAt[n + std::size_t(seam.columns)] < .5f)));
-            const std::array<uint8_t, 3> colour = seam.cutAt[n] ? std::array<uint8_t, 3>{255, 0, 255} : apart == -1 ? std::array<uint8_t, 3>{40, 60, 150} : apart == -2 ? std::array<uint8_t, 3>{40, 130, 60} : apart < 0 ? std::array<uint8_t, 3>{50, 50, 50} :
-                                                 line ? std::array<uint8_t, 3>{0, 255, 255} : share > 0 && share < 1 ? std::array<uint8_t, 3>{255, uint8_t(255 - far), 0} : std::array<uint8_t, 3>{far, far, far};
-            for (std::size_t x = 0; x < 3; ++x) picture[3 * n + x] = colour[x];
-        }
-        vcr::sources::writeImage(out / ("seam_" + std::to_string(sections[k].number) + "_" + std::to_string(sections[k + 1].number) + ".png"), {picture.data(), "|u1", int(seam.rows), int(seam.columns), 3}, 90);
-        // The picture's values: seam_<a>_<b>_<rows>x<columns>.f32, three planes of float32 row by row: the distance
+        // The seam's values (local/unwrap/plot_seam.py draws them): seam_<a>_<b>_<rows>x<columns>.f32, three planes of float32 row by row: the distance
         // (voxels; -1 the first surface alone, -2 the second alone, other negatives neither), the second surface's
         // share, 1 where cut.
         {

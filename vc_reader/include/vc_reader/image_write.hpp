@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,4 +71,11 @@ void writeTiff(const std::filesystem::path& path, const void* data, const std::s
 inline void writeTiff(const std::filesystem::path& path, ImageView image, const TiffOptions& options = {}) {
     writeTiff(path,image.data,image.dtype,image.rows,image.cols,image.channels,options);
 }
+
+// One uncompressed single-channel BigTIFF image of rows x cols in tiles of `tile` (rows, columns; multiples of 16), each
+// made by `fill(row, col, out)` (the tile from that row and column on, row by row, tile[0] x tile[1] values; zeros
+// beyond the image are the caller's) and written in place by `workers` threads at once. False where this platform
+// has no positioned writes or is not little-endian (nothing written: use TiffWriter).
+bool writeTiledTiff(const std::filesystem::path& path, const std::string& dtype, std::int64_t rows, std::int64_t cols, std::array<int, 2> tile,
+                    const std::function<void(std::int64_t, std::int64_t, std::uint8_t*)>& fill, std::size_t workers);
 }  // namespace vcr::sources

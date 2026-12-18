@@ -78,9 +78,16 @@ std::vector<SeamOutcome> StitchCuda::fit(const std::vector<SeamStrip>& seams, co
     return out;
 }
 
+std::size_t cudaDeviceBytes(int device)
+{
+    cudaDeviceProp p{};
+    check(cudaGetDeviceProperties(&p, device), "cudaGetDeviceProperties");
+    return p.totalGlobalMem;
+}
+
 SeamGrid StitchCuda::flatten(std::vector<FlatSection> sections, const std::vector<std::vector<float>>& shift, const std::vector<std::vector<float>>& share,
-                             const std::vector<std::vector<float>>& meet, const std::vector<std::vector<float>>& cut, SeamGrid flat, const FlatOptions& options, std::vector<FlatStage>& stages, std::vector<FlatMapChecked>& checked,
-                             const std::function<void(const std::string&)>& tell, std::vector<float>& xyz, std::vector<uint8_t>& valid,
+                             const std::vector<std::vector<float>>& meet, const std::vector<std::vector<float>>& cut, const std::vector<std::vector<float>>& keep, SeamGrid flat, const FlatOptions& options, std::vector<FlatStage>& stages, std::vector<FlatMapChecked>& checked,
+                             const std::function<void(const std::string&)>& tell, FlatPoints& xyz, FlatSources& valid,
                              const std::function<void(const FlatSamples&, int)>& cutSeam) const
 {
     check(cudaSetDevice(device_), "cudaSetDevice");
@@ -94,6 +101,7 @@ SeamGrid StitchCuda::flatten(std::vector<FlatSection> sections, const std::vecto
         seams.push_back(backend.upload(share[k])); sections[k].share = seams.back().data();
         seams.push_back(backend.upload(meet[k])); sections[k].meet = seams.back().data();
         seams.push_back(backend.upload(cut[k])); sections[k].cut = seams.back().data();
+        seams.push_back(backend.upload(keep[k])); sections[k].keep = seams.back().data();
     }
     std::function<void(const FlatSamples&, int)> cutHere;
     if (cutSeam) cutHere = [&](const FlatSamples& samples, int reason) {

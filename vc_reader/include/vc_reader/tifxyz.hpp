@@ -196,10 +196,14 @@ struct WriteOptions {
     bool mask = true;  // write mask.tif (255 valid, 0 invalid)
     bool overwrite = false;
     std::optional<double> pixelUm;  // the TIFFs' resolution tags (micrometres per pixel); none without
+    std::size_t workers = 0;  // threads for x, y, z and the mask (written at once, tiles made in parallel); 0: the hardware's
 };
 // Writes the directory through a temporary beside it. An existing `path` raises unless
 // `overwrite`, which publishes new files with rollback while retaining sibling artifacts. Metadata carries the extent of the valid
 // vertices (zeros without any). A surface without a UUID gets one, kept on `surface`.
 void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options = {});
+// The same of a grid of rows x cols vertices at `xyz` (three floats each) without a Surface: a vertex is valid where
+// `valid` says so and it is finite; the others are written as -1. A metadata without a UUID gets one.
+void write(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, const float* xyz, const std::uint8_t* valid, Metadata& metadata, const WriteOptions& options = {});
 
 }  // namespace vcr::tifxyz

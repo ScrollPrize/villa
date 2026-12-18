@@ -159,7 +159,7 @@ struct SeamOutcome { std::vector<double> shift, apart, share; double plain[2] = 
 
 template<class B> SeamOutcome fitSeam(B& backend, const SeamSamples& a, const SeamSamples& b, const SeamStrip& seam, const SeamOptions& options)
 {
-    Pyramid<B> shift(backend, {FlattenGrid{seam.strip.rows, seam.strip.columns}}, 1);
+    Pyramid<B> shift(backend, std::vector<FlattenGrid>{{seam.strip.rows, seam.strip.columns}}, 1);
     shift.integrate(0);
     const double first = options.smooth * options.smooth, second = first * first;
     shift.descend(0, options.steps, options.rate, true, [&] { backend.each(shift[0].nodes, SeamSlope{a, b, seam, shift[0].places.data(), options.step, first, second, shift[0].slope.data()}); }, 64);
@@ -197,6 +197,9 @@ inline void seamShared(const SeamSamples& a, const SeamSamples& b, const SeamStr
 // The version of the seams' results (fitSeam, seamShared, seamShare and what they take) in the seam cache
 // (WindingStitchOptions::seamCache): raised with every change of what they compute, so that no older result is read.
 constexpr std::uint64_t seamCacheVersion = 1;
+// Of the lines alone (seamShare and the room kept for the next seam, seamKeepAway): raised with every change of
+// those, so that the fits stay read.
+constexpr std::uint64_t seamLineVersion = 2;
 // Samples around a sample only one surface has within which the other's share is gone (seamShare).
 constexpr int64_t seamMargin = 2;
 // The seam line (seamShare; local/seam_line_task.md has the design). Half widths in samples.
@@ -398,6 +401,41 @@ inline int64_t seamLargestPart(SeamGrid grid, const double* apart, std::vector<i
         ++parts;
     }
     return start;
+}
+// The four steps down or across.
+constexpr int64_t seamSteps4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+// The room a seam keeps for the next one, on that seam's first surface: per sample of the surface (every `stride`-th
+// point, `keep`'s grid, its column 0 at point column `from`) how far the nearest sample of the next seam's shared
+// part is (`sampled`, its grid; its column 0 at point column `origin`; `apart`: its fit's, seamShared; the largest
+// part that hangs together, the one its line is searched on), by a path over the surface's placed samples (steps of
+// `stride` points down or across: Manhattan); points. Not reached: infinity. The seam search (stitchWindingSurfaces:
+// seamGap), the part of a section held for its next seam and the check that the two seams' parts do not meet
+// (flattenSections) all measure by this (flatKept).
+inline std::vector<float> seamKeepAway(const SeamSamples& on, SeamGrid keep, int64_t from, int64_t stride, SeamGrid sampled, int64_t origin, const double* apart)
+{
+    const int64_t N = keep.rows * keep.columns;
+    std::vector<float> to(size_t(N), std::numeric_limits<float>::infinity());
+    std::vector<int32_t> part;
+    const int64_t largest = seamLargestPart(sampled, apart, part);
+    if (largest < 0) return to;
+    std::vector<int64_t> front;
+    for (int64_t i = 0; i < sampled.rows; ++i) for (int64_t j = 0; j < sampled.columns; ++j) {
+        if (part[size_t(i * sampled.columns + j)] != part[size_t(largest)]) continue;
+        const int64_t c = (origin + j * stride - from) / stride;
+        if (i >= keep.rows || c < 0 || c >= keep.columns) continue;
+        to[size_t(i * keep.columns + c)] = 0; front.push_back(i * keep.columns + c);
+    }
+    const auto placed = [&](int64_t i, int64_t c) { return on.valid[size_t(i * stride * on.grid.columns + from + c * stride)] != 0; };
+    for (size_t q = 0; q < front.size(); ++q) {
+        const int64_t n = front[q], i = n / keep.columns, c = n % keep.columns;
+        const float next = to[size_t(n)] + float(stride);
+        for (const auto& d : seamSteps4) {
+            const int64_t a = i + d[0], b = c + d[1];
+            if (a < 0 || a >= keep.rows || b < 0 || b >= keep.columns || !(next < to[size_t(a * keep.columns + b)]) || !placed(a, b)) continue;
+            to[size_t(a * keep.columns + b)] = next; front.push_back(a * keep.columns + b);
+        }
+    }
+    return to;
 }
 
 // The share from `out.apart`: a seam line, its width, and what is cut for it (`out.cut`; -3 in `out.apart` then).

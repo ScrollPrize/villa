@@ -11,6 +11,7 @@
 // the third across them. Its nodes are those over the base where the sheet is taken to be (`valid`), as far to
 // either side as the slab is thick, and the sheets lie flat in it; the samples elsewhere are left out.
 #include "vc_object_store/geometry/WindingField.hpp"
+#include "vc_object_store/geometry/LeftAsIs.hpp"
 #include <array>
 #include <functional>
 #include <span>
@@ -220,7 +221,8 @@ WindingSurface solveWindingBand(std::span<const double> xyz, std::span<const dou
                                 const WindingBandOptions& band, const WindingBandHooks& hooks = {}, WindingField* field = nullptr);
 
 // A surface in single precision (as tifxyz holds it): rows x columns x 3, and which points are placed.
-struct WindingSection { std::int64_t rows = 0, columns = 0; std::vector<float> xyz; std::vector<std::uint8_t> valid; };
+// Its arrays leave new values as they come on a resize (LeftAsIs): whoever sizes them writes every value.
+struct WindingSection { std::int64_t rows = 0, columns = 0; std::vector<float, LeftAsIs<float>> xyz; std::vector<std::uint8_t, LeftAsIs<std::uint8_t>> valid; };
 
 // The parts at a surface's first and last rows that the fibers do not hold, cut off (their points no longer placed).
 // `reach`: the support (windingFieldReach) of every `stride`-th point of the surface, `rows` x `columns` of them, not
@@ -273,7 +275,7 @@ struct WindingStitchOptions {
     std::int64_t stride = 4, pad = 128;
     int seamSteps = 300;
     double seamRate = .02, smooth = 16;
-    int64_t seamGap = 64;    // points a seam's band stays before the first point the next section shares with the one after it (the next seam's room; the section's map goes from one seam to the other over it)
+    int64_t seamGap = 64;    // points a seam's band stays off the part the next section shares with the one after it, by a path over the next section's points (the next seam's room; the section's map goes from one seam to the other over it)
     bool seamHoles = false;  // a seam line may cut samples away from the surfaces' ends (holes of the stitched surface): no error
     std::int64_t flatCell = 4, flatStart = 128;
     int flatSteps = 800, flatSurfaceSteps = 200;
@@ -287,12 +289,19 @@ struct WindingStitchOptions {
     bool flatCutSeam = true;
     // Other GPUs for the output's map's whole-frame arrays, read over the link between the GPUs (FlatOptions::spill).
     std::vector<int> flatSpill;
+    // Stop after the memory plan of the flattening (told before the sections' maps; an array too large for its device is
+    // an error there in any case).
+    bool flatPlanOnly = false;
     int device = -1;
     // A folder of the seams' results (`fit_<key>.seam`: a seam's shift and distances; `line_<key>.seam`: also its line,
     // share and cuts), each keyed by what it is computed from (its surfaces' points, their overlap, the options and
     // the seam code's version, seamCacheVersion): a seam found there is read, not computed again; one computed is
     // written there. Empty: none.
     std::string seamCache;
+    // A folder of the sections' maps (`maps_<key>.flat`, flattenSections' fit of them and the seams' samples it
+    // cut), keyed by the seams' lines' keys (seamCache: needed) and the options the maps come of: found there they
+    // are read, else written there once fitted. Of the same sections, seams and options alone. Empty: none.
+    std::string flatMapCache;
     std::size_t workers = 32;
     std::function<void(const std::string&)> tell;
 };

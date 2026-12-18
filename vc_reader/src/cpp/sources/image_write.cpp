@@ -7,6 +7,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstring>
+#include <exception>
+#include <thread>
+#include <fcntl.h>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -261,6 +267,76 @@ void writeTiff(const std::filesystem::path& path, const void* data, const std::s
     const std::size_t page = std::size_t(rows) * std::size_t(cols) * std::size_t(channels) * sampleOf(dtype).bits / 8;
     for (std::int64_t i = 0; i < options.pages; ++i) writer.writePage(static_cast<const std::uint8_t*>(data) + std::size_t(i) * page);
     writer.finish();
+}
+
+
+bool writeTiledTiff(const std::filesystem::path& path, const std::string& dtype, std::int64_t rows, std::int64_t cols, std::array<int, 2> tile,
+                    const std::function<void(std::int64_t, std::int64_t, std::uint8_t*)>& fill, std::size_t workers)
+{
+#ifdef _WIN32
+    return false;
+#else
+    if constexpr (std::endian::native != std::endian::little) return false;
+    const Sample sample = sampleOf(dtype);
+    if (rows <= 0 || cols <= 0 || tile[0] < 16 || tile[1] < 16 || tile[0] % 16 || tile[1] % 16) throw std::invalid_argument("writeTiledTiff needs positive rows and columns and tiles of multiples of 16");
+    const std::uint64_t th = std::uint64_t(tile[0]), tw = std::uint64_t(tile[1]), down = (std::uint64_t(rows) + th - 1) / th, across = (std::uint64_t(cols) + tw - 1) / tw, tiles = down * across;
+    const std::uint64_t bytes = th * tw * sample.bits / 8, header = 16, data = header, ifd = data + tiles * bytes;
+    // BigTIFF: the header, the tiles in order, the directory (its entries sorted by tag), the tiles' offsets and byte counts.
+    struct Entry { std::uint16_t tag, type; std::uint64_t count, value; };
+    const std::uint16_t SHORT = 3, LONG = 4, LONG8 = 16;
+    const std::uint64_t entries = 12, arrays = ifd + 8 + entries * 20 + 8;
+    const Entry list[entries] = {{256, LONG, 1, std::uint64_t(cols)}, {257, LONG, 1, std::uint64_t(rows)}, {258, SHORT, 1, sample.bits}, {259, SHORT, 1, COMPRESSION_NONE},
+                                 {262, SHORT, 1, PHOTOMETRIC_MINISBLACK}, {277, SHORT, 1, 1}, {284, SHORT, 1, PLANARCONFIG_CONTIG}, {322, LONG, 1, tw}, {323, LONG, 1, th},
+                                 {324, LONG8, tiles, arrays}, {325, LONG8, tiles, arrays + 8 * tiles}, {339, SHORT, 1, sample.format}};
+    std::vector<std::uint8_t> tail(std::size_t(arrays - ifd + 16 * tiles), 0);
+    std::uint8_t* at = tail.data();
+    const auto put = [&](std::uint64_t v, int n) { std::memcpy(at, &v, std::size_t(n)); at += n; };
+    put(entries, 8);
+    for (const auto& e : list) { put(e.tag, 2); put(e.type, 2); put(e.count, 8); put(e.value, 8); }
+    put(0, 8);
+    for (std::uint64_t i = 0; i < tiles; ++i) put(data + i * bytes, 8);
+    for (std::uint64_t i = 0; i < tiles; ++i) put(bytes, 8);
+    const std::uint8_t head[16] = {'I', 'I', 43, 0, 8, 0, 0, 0, std::uint8_t(ifd), std::uint8_t(ifd >> 8), std::uint8_t(ifd >> 16), std::uint8_t(ifd >> 24), std::uint8_t(ifd >> 32), std::uint8_t(ifd >> 40), std::uint8_t(ifd >> 48), std::uint8_t(ifd >> 56)};
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    const auto temporary = utf8Path(temporary_path(utf8String(path)));
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) throw std::runtime_error("cannot create " + utf8String(temporary));
+    const auto place = [&](const void* from, std::uint64_t size, std::uint64_t offset) {
+        const auto* p = static_cast<const std::uint8_t*>(from);
+        while (size) {
+            const ssize_t done = ::pwrite(fd, p, std::size_t(size), off_t(offset));
+            if (done <= 0) throw std::runtime_error("writing " + utf8String(temporary) + " failed");
+            p += done; size -= std::uint64_t(done); offset += std::uint64_t(done);
+        }
+    };
+    try {
+        place(head, header, 0);
+        place(tail.data(), tail.size(), ifd);
+        std::atomic<std::uint64_t> next{0};
+        const std::size_t count = std::max<std::size_t>(1, std::min<std::size_t>(workers, tiles));
+        std::vector<std::exception_ptr> errors(count);
+        std::vector<std::thread> threads;
+        for (std::size_t w = 0; w < count; ++w) threads.emplace_back([&, w] {
+            try {
+                std::vector<std::uint8_t> buffer(bytes);
+                for (std::uint64_t i; (i = next++) < tiles;) {
+                    fill(std::int64_t(i / across * th), std::int64_t(i % across * tw), buffer.data());
+                    place(buffer.data(), bytes, data + i * bytes);
+                }
+            } catch (...) { errors[w] = std::current_exception(); next = tiles; }
+        });
+        for (auto& t : threads) t.join();
+        for (const auto& e : errors) if (e) std::rethrow_exception(e);
+        if (::close(fd)) throw std::runtime_error("writing " + utf8String(temporary) + " failed");
+    } catch (...) {
+        ::close(fd);
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw;
+    }
+    vcr::files::replaceFile(temporary, path);
+    return true;
+#endif
 }
 
 }  // namespace vcr::sources

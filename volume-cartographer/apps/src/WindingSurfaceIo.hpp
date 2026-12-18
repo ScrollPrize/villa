@@ -1,6 +1,7 @@
 #pragma once
 // Winding surfaces as tifxyz, their edge statistics and their CT render (shared by the winding apps).
 
+#include <type_traits>
 #include <vc_object_store/ParallelFor.hpp>
 #include <vc_object_store/geometry/WindingSlab.hpp>
 #include <vc_reader/grid.hpp>
@@ -26,16 +27,22 @@ template<class S> void writeSurface(const std::filesystem::path& path, const S& 
 {
     vcr::tifxyz::Metadata metadata;
     metadata.scale = {1 / step, 1 / step};
+    vcr::tifxyz::WriteOptions options;
+    options.overwrite = true;
+    options.compression = "none";
+    options.workers = workers;
+    // Points in single precision already: written as they are (invalid ones as -1), without a copy.
+    if constexpr (std::is_same_v<typename decltype(s.xyz)::value_type, float>) {
+        vcr::tifxyz::write(path, s.rows, s.columns, s.xyz.data(), s.valid.data(), metadata, options);
+        return;
+    }
     std::vector<float> xyz(s.xyz.size());
     const std::size_t rows = std::size_t(s.rows), columns = std::size_t(s.columns);
     vc::objects::parallelFor(rows, workers, [&](std::size_t r) {
         for (std::size_t i = r * columns; i < (r + 1) * columns; ++i)
             for (int a = 0; a < 3; ++a) xyz[3 * i + a] = s.valid[i] ? float(s.xyz[3 * i + a]) : -1.f;
     });
-    vcr::tifxyz::Surface grid(s.rows, s.columns, std::move(xyz), s.valid, metadata);
-    vcr::tifxyz::WriteOptions options;
-    options.overwrite = true;
-    options.compression = "none";
+    vcr::tifxyz::Surface grid(s.rows, s.columns, std::move(xyz), std::vector<std::uint8_t>(s.valid.begin(), s.valid.end()), metadata);
     vcr::tifxyz::write(path, grid, options);
 }
 

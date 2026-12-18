@@ -26,7 +26,7 @@ public:
         int current = 0;
         check(cudaGetDevice(&current), "cudaGetDevice");
         check(cudaSetDevice(device), "cudaSetDevice");
-        check(cudaMalloc(&data_, std::max<size_t>(1, count) * sizeof(T)), "cudaMalloc (another device)");
+        check(cudaMalloc(&data_, std::max<size_t>(1, count) * sizeof(T)), ("cudaMalloc of " + std::to_string(std::max<size_t>(1, count) * sizeof(T)) + " bytes on device " + std::to_string(device)).c_str());
         check(cudaMemset(data_, 0, std::max<size_t>(1, count) * sizeof(T)), "cudaMemset");
         check(cudaDeviceSynchronize(), "cudaMemset");
         check(cudaSetDevice(current), "cudaSetDevice");
@@ -109,7 +109,7 @@ struct CudaBackend {
         spilled[i] += size_t(count) * sizeof(T);
         return Array<T>(size_t(count), spill[i]);
     }
-    template<class T> Array<T> upload(const std::vector<T>& host) const {
+    template<class T, class A> Array<T> upload(const std::vector<T, A>& host) const {
         Array<T> out(host.size());
         if (!host.empty()) check(cudaMemcpy(out.data(), host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
         return out;
