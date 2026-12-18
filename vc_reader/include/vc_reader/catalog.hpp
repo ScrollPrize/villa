@@ -61,6 +61,36 @@ struct OpenDataCreation {
     std::optional<OpenDataReference> derivedFrom;
 };
 
+// One node of a parsed catalog document, read-only. Copies share the document instead of
+// copying the node: every sample, volume, segment, artifact, origin and access root keeps its
+// own record, and the Open Data catalog is ~70 MB of JSON, so deep copies kept it ~5 times.
+class CatalogJson {
+public:
+    CatalogJson() noexcept : CatalogJson(emptyObject(), *emptyObject()) {}
+    // Owns a copy of `value` (an entity built by hand, or JSON from elsewhere).
+    CatalogJson(nlohmann::json value) // NOLINT(google-explicit-constructor)
+        : document_(std::make_shared<const nlohmann::json>(std::move(value))), node_(document_.get()) {}
+    // `node` must be inside *document.
+    CatalogJson(std::shared_ptr<const nlohmann::json> document, const nlohmann::json& node) noexcept
+        : document_(std::move(document)), node_(&node) {}
+
+    [[nodiscard]] const nlohmann::json& get() const noexcept { return *node_; }
+    operator const nlohmann::json&() const noexcept { return *node_; } // NOLINT(google-explicit-constructor)
+    const nlohmann::json& operator*() const noexcept { return *node_; }
+    const nlohmann::json* operator->() const noexcept { return node_; }
+    friend bool operator==(const CatalogJson& a, const CatalogJson& b) { return a.node_ == b.node_ || *a.node_ == *b.node_; }
+
+private:
+    static const std::shared_ptr<const nlohmann::json>& emptyObject()
+    {
+        static const auto empty = std::make_shared<const nlohmann::json>(nlohmann::json::object());
+        return empty;
+    }
+    std::shared_ptr<const nlohmann::json> document_;
+    const nlohmann::json* node_;
+};
+inline void to_json(nlohmann::json& out, const CatalogJson& value) { out = value.get(); }
+
 // An axis-aligned box in a volume's voxels (x, y, z).
 struct OpenDataBounds {
     std::array<double, 3> low{0, 0, 0};
@@ -73,7 +103,7 @@ struct OpenDataAccessRoot {
     std::string url;
     std::string usage;
     nlohmann::json properties = nlohmann::json::object();
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 };
 
 struct OpenDataOrigin {
@@ -82,7 +112,7 @@ struct OpenDataOrigin {
     std::string copySourcePath;
     std::vector<OpenDataAccessRoot> accessRoots;
     nlohmann::json properties = nlohmann::json::object();
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 
     // This location under each of its access roots.
     [[nodiscard]] std::vector<std::string> urls() const;
@@ -94,8 +124,8 @@ struct OpenDataArtifact {
     std::vector<OpenDataOrigin> origins;
     nlohmann::json parameters = nlohmann::json::object();
     nlohmann::json properties = nlohmann::json::object();
-    nlohmann::json creationInfo = nlohmann::json::object();
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson creationInfo;
+    CatalogJson raw;
 
     // Exact typed parameters used by coordinate-bearing catalog artifacts.
     // levelParameterPresent distinguishes a missing value from malformed or
@@ -159,13 +189,13 @@ struct OpenDataVolumeTransform {
     std::string toVolumeId;
     Affine matrix = Affine::identity();
     std::string derivationPath;
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 };
 
 struct OpenDataVolumeTransformGroup {
     std::string fromVolumeId;
     std::vector<OpenDataVolumeTransform> transforms;
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 };
 
 struct OpenDataScan {
@@ -183,7 +213,7 @@ struct OpenDataScan {
     std::string name;
     nlohmann::json properties = nlohmann::json::object();
     std::vector<OpenDataArtifact> artifacts;
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 };
 
 // properties.superseded_by: the volume that replaces this one.
@@ -228,7 +258,7 @@ struct OpenDataVolume {
     std::string createdAt;
     nlohmann::json properties = nlohmann::json::object();
     std::vector<OpenDataArtifact> artifacts;
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 };
 
 // properties.volume_coverage[volume]: where a segment lies in a volume.
@@ -263,7 +293,7 @@ struct OpenDataSegment {
     std::optional<OpenDataTifxyzInfo> originalTifxyz;
     nlohmann::json properties = nlohmann::json::object();
     std::vector<OpenDataArtifact> artifacts;
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 
     [[nodiscard]] bool hasInkDetection() const;
     [[nodiscard]] bool hasLayersZarr() const;
@@ -316,7 +346,7 @@ struct OpenDataSample {
     std::vector<OpenDataVolume> volumes;
     std::vector<OpenDataSegment> segments;
     std::vector<OpenDataVolumeTransformGroup> volumeTransforms;
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 
     [[nodiscard]] std::size_t scanCount() const noexcept;
     [[nodiscard]] std::size_t volumeCount() const noexcept;
@@ -366,7 +396,7 @@ struct OpenDataModel {
     std::string task;
     std::string architecture;
     nlohmann::json properties = nlohmann::json::object();
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 };
 
 // What an opened volume shows: a catalog volume of a sample at a pyramid level.
@@ -397,7 +427,7 @@ struct OpenDataManifest {
     std::string manifestUrl;
     std::vector<OpenDataSample> samples;
     std::vector<OpenDataModel> models;
-    nlohmann::json raw = nlohmann::json::object();
+    CatalogJson raw;
 
     [[nodiscard]] const OpenDataSample* findSample(std::string_view id) const noexcept;
     // The catalog volume a remote zarr shows when opened at pyramid

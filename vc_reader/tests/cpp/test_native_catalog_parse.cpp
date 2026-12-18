@@ -326,6 +326,20 @@ int main()
         require(openDataHttpsUrl("/a/local/path") == std::nullopt, "no public form of a local path");
         require(openDataHttpsUrl("https://example.com/a") == std::optional<std::string>("https://example.com/a"), "https stays");
 
+        // Records are views into the one parsed document: neither a copy of the manifest nor
+        // an entity keeps its own copy of the catalog JSON.
+        const auto copy = manifest;
+        require(&copy.raw.get() == &manifest.raw.get(), "a copied manifest shares its document");
+        require(&sample->raw.get() == &manifest.raw->at("samples").at(sample->id), "sample record is the document's");
+        require(&vol1->raw.get() == &manifest.raw->at("samples").at(sample->id).at("volumes").at("vol1"),
+                "volume record is the document's");
+        require(&vol1->artifacts.front().raw.get() == &vol1->raw->at("data").at(0), "artifact record is the document's");
+        require(vol1->artifacts.front().raw == copy.samples.front().volumes.front().artifacts.front().raw, "records compare");
+        OpenDataArtifact byHand;
+        byHand.raw = nlohmann::json{{"type", "zarr"}};
+        require(byHand.raw->at("type") == "zarr" && nlohmann::json(byHand.raw) == nlohmann::json{{"type", "zarr"}},
+                "plain JSON is still assignable");
+
         // Only published keys are read.
         const auto aliases = parseOpenDataManifest(R"({"metadata": {"samples": {"s": {}}}})");
         require(aliases.samples.empty(), "no metadata wrapper");

@@ -299,7 +299,7 @@ NB_MODULE(_catalog, m) {
     auto origin = nb::class_<OpenDataOrigin>(m, "Origin");
     origin.def_ro("path", &OpenDataOrigin::path)
         .def_prop_ro("access_roots", [](const OpenDataOrigin& o) { return tupleOf(o.accessRoots); })
-        .def_prop_ro("copy_info", [](const OpenDataOrigin& o) { return o.raw.contains("copy_info") ? pyJson(o.raw["copy_info"]) : nb::none(); })
+        .def_prop_ro("copy_info", [](const OpenDataOrigin& o) { return o.raw->contains("copy_info") ? pyJson(o.raw->at("copy_info")) : nb::none(); })
         .def("urls", [](const OpenDataOrigin& o) { return tupleOf(o.urls()); });
     metadata(origin);
     auto artifact = nb::class_<OpenDataArtifact>(m, "Artifact");
@@ -323,7 +323,7 @@ NB_MODULE(_catalog, m) {
         .def_prop_ro("usage", [](const OpenDataArtifact& a) { return tupleOf(a.usage()); }, "Distinct access classes of the artifact's roots.")
         .def_prop_ro("parameters", [](const OpenDataArtifact& a) { return pyJson(a.parameters); })
         .def_prop_ro("properties", [](const OpenDataArtifact& a) { return pyJson(a.properties); })
-        .def_prop_ro("creation_info", [](const OpenDataArtifact& a) { return a.creationInfo.empty() ? nb::none() : pyJson(a.creationInfo); })
+        .def_prop_ro("creation_info", [](const OpenDataArtifact& a) { return a.creationInfo->empty() ? nb::none() : pyJson(a.creationInfo); })
         .def_static("from_json", [](nb::handle entry) { return parseCatalogArtifacts(nlohmann::json::array({toJson(entry, false)})).at(0); })
         .def("__repr__", [](const OpenDataArtifact& a) {
             std::string text = "Artifact('" + a.type + "'";

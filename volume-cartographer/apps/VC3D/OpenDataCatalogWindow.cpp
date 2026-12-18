@@ -269,8 +269,8 @@ QString representationParameters(const vcr::catalog::OpenDataArtifact& artifact)
 {
     nlohmann::json details = artifact.parameters;
     if (!details.is_object()) details = nlohmann::json::object();
-    if (!artifact.creationInfo.empty())
-        details["creation_info"] = artifact.creationInfo;
+    if (!artifact.creationInfo->empty())
+        details["creation_info"] = artifact.creationInfo.get();
     return details.empty() ? QStringLiteral("—") : qstr(details.dump());
 }
 
