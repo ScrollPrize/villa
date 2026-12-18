@@ -288,3 +288,44 @@ def test_a_downloaded_catalog_loads_when_its_cache_cannot_be_written(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_catalog_download_retries_after_a_partial_transfer(tmp_path):
+    import http.server, threading
+    from pathlib import Path
+
+    body = (Path(__file__).resolve().parent / 'fixtures/training/catalog.json').read_bytes()
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            if len(requests) == 1:
+                # Close mid-body, as a dropped connection to the 20 MB
+                # published catalog does: curl reports a partial file.
+                self.wfile.write(body[:len(body) // 2])
+                self.wfile.flush()
+                self.close_connection = True
+                self.connection.close()
+            else:
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        c = Catalog.load(f'http://127.0.0.1:{server.server_port}/catalog.json',
+                         cache_dir=tmp_path / 'cache')
+        assert c.samples['PHerc0009B'].id == 'PHerc0009B'
+        assert len(requests) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
