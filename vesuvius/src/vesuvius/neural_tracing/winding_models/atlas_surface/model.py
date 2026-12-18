@@ -16,19 +16,20 @@ Architecture (100% standardized to `(z, y, x)` channel and coordinate order):
 """
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
+from vc_reader import transforms as vc_transforms
 
 from dinovol_2.model.backbone import build_backbone
 from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
     BACKBONE,
     Block,
     base_backbone_weights,
-    standardise,
 )
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     ConvGNSiLU3d,
@@ -43,6 +44,62 @@ from vesuvius.neural_tracing.winding_models.triton_kernels import (
 )
 
 DECODER_WIDTHS = (256, 128, 64, 32)
+CT_NORM_MODES = ("zscore_nonzero", "zscore", "zscore_masked", "robust", "robust_masked")
+DEFAULT_CT_NORM = "zscore_nonzero"
+
+
+@functools.lru_cache(maxsize=16)
+def _vc_normalize_op(mode: str, eps: float):
+    if mode == "zscore_nonzero":
+        return vc_transforms.Normalize("zscore", nonzero=True, eps=eps), False
+    if mode == "zscore":
+        return vc_transforms.Normalize("zscore", nonzero=False, eps=eps), False
+    if mode == "zscore_masked":
+        return vc_transforms.Normalize("zscore", nonzero=False, masked=True, eps=eps), True
+    if mode == "robust":
+        return vc_transforms.Normalize("robust"), False
+    if mode == "robust_masked":
+        return vc_transforms.Normalize("robust", masked=True), True
+    raise ValueError(f"Unsupported ct_norm={mode!r}; expected one of {CT_NORM_MODES}")
+
+
+@functools.lru_cache(maxsize=4)
+def _vc_masked_targets():
+    return {
+        "image": vc_transforms.Image(valid="valid", refill=False),
+        "valid": vc_transforms.ValidMask(),
+    }
+
+
+@torch.compiler.disable
+def normalize_ct(
+    ct: torch.Tensor,
+    mode: str = DEFAULT_CT_NORM,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Normalize raw `(B, Z, Y, X)` or `(B, 1, Z, Y, X)` CT via `vc_reader.transforms.Normalize`.
+
+    Supports `uint8`, `uint16`, and floating-point CT tensors on CPU or CUDA identically
+    between training, validation, and full-volume inference.
+    """
+    x = ct[:, None] if ct.ndim == 4 else ct
+    if x.ndim != 5:
+        raise ValueError(f"Expected 4D (B,Z,Y,X) or 5D (B,1,Z,Y,X) CT tensor, got shape {tuple(ct.shape)}")
+    op, use_mask = _vc_normalize_op(str(mode), float(eps))
+    if x.shape[0] == 0:
+        return x.detach().float().contiguous()
+    with torch.no_grad():
+        x_in = x.detach()
+        if x_in.dtype not in (torch.uint8, torch.float32, torch.float64):
+            x_in = x_in.float()
+        x_in = x_in.contiguous()
+        if use_mask:
+            valid = (x_in > 0).contiguous()
+            out = op.batch({"image": x_in, "valid": valid}, targets=_vc_masked_targets())["image"]
+        else:
+            out = op.batch(x_in)
+        return out.float() if out.dtype != torch.float32 else out
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +579,8 @@ class PooledPhasorHead(nn.Module):
         s = df // g
         step_cells = max(1, g // 4)
         ct_fg_raw = ct_raw[:, None] if ct_raw.ndim == 4 else ct_raw
+        if ct_fg_raw.dtype not in (torch.uint8, torch.float32):
+            ct_fg_raw = ct_fg_raw.float()
 
         with torch.amp.autocast(device_type=feat.device.type, enabled=False):
             if (df, hf, wf) == (d, h, w):
@@ -621,9 +680,13 @@ class AtlasV9Model(nn.Module):
         vit_attention_mode: str = "full",
         freeze_down_projection: bool = False,
         decoder_96_only: bool = False,
+        ct_norm: str = DEFAULT_CT_NORM,
     ):
         super().__init__()
         self.grad_checkpointing = bool(grad_checkpointing)
+        if str(ct_norm) not in CT_NORM_MODES:
+            raise ValueError(f"Unsupported ct_norm={ct_norm!r}; expected one of {CT_NORM_MODES}")
+        self.ct_norm = str(ct_norm)
         if type(pooled_phasor_grid) is not int or pooled_phasor_grid < 0:
             raise ValueError("pooled_phasor_grid must be 0 or an even integer >= 4")
         if pooled_phasor_grid and (pooled_phasor_grid < 4 or pooled_phasor_grid % 2):
@@ -745,20 +808,33 @@ class AtlasV9Model(nn.Module):
         return [g for g in groups if g["params"]]
 
     def forward(self, ct: torch.Tensor, *, phase_only: bool = False) -> dict[str, torch.Tensor]:
-        """Forward pass on `ct: (B, Z, Y, X)` or `(B, 1, Z, Y, X)` (sides divisible by 8).
+        """Forward pass on raw `ct: (B, Z, Y, X)` or `(B, 1, Z, Y, X)` (sides divisible by 8).
 
         With phase_only=True, return just phi_96 (skips 192³ decoder stage and heads).
         """
-        x = standardise(ct)
-        b, _, d, h, w = x.shape
-        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
+        d, h, w = ct.shape[-3:]
+        feat_side = d // 2 if self.decoder_96_only else d
         if self.pooled_phasor_grid and (
-            d != h or h != w or d < 2 * self.pooled_phasor_grid or d % self.pooled_phasor_grid
+            d != h or h != w or feat_side < self.pooled_phasor_grid or feat_side % self.pooled_phasor_grid
         ):
             raise ValueError(
-                f"pooled_phasor_grid={self.pooled_phasor_grid} needs a cubic input of side >= "
-                f"{2 * self.pooled_phasor_grid} divisible by {self.pooled_phasor_grid}"
+                f"pooled_phasor_grid={self.pooled_phasor_grid} needs a cubic input with feat_side={feat_side} >= "
+                f"{self.pooled_phasor_grid} divisible by {self.pooled_phasor_grid}"
             )
+        x_dec, skips, (y_24, y_48, y_96, feat) = self.decode(ct, phase_only=phase_only)
+        x = x_dec
+        return self._heads_forward(ct, x, x_dec, skips, y_24, y_48, y_96, feat, phase_only)
+
+    def decode(
+        self, ct: torch.Tensor, *, phase_only: bool = False
+    ) -> tuple[torch.Tensor, list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]]:
+        """Trunk and decoder: the normalised input, the conv encoder's skips and the decoder features
+        `(y_24, y_48, y_96, feat)` at 1/8, 1/4, 1/2 and full resolution (`feat` is None when the 192³ stage is skipped)."""
+        x = normalize_ct(ct, mode=self.ct_norm)
+        if self._channels_last_3d and x.is_cuda:
+            x = x.contiguous(memory_format=torch.channels_last_3d)
+        b, _, d, h, w = x.shape
+        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
 
         features = self.backbone.forward_features(x)
         tokens = (
@@ -777,10 +853,10 @@ class AtlasV9Model(nn.Module):
             ]
             x_dec = x.contiguous(memory_format=torch.channels_last_3d)
 
-        y_24, y_48, y_96, feat = self.decoder(
-            x_dec, tokens, skips, use_ckpt=use_ckpt, phase_only=phase_only
-        )
+        return x_dec, skips, self.decoder(x_dec, tokens, skips, use_ckpt=use_ckpt, phase_only=phase_only)
 
+    def _heads_forward(self, ct, x, x_dec, skips, y_24, y_48, y_96, feat, phase_only: bool) -> dict[str, torch.Tensor]:
+        d, h, w = x.shape[2:]
         head_feat = y_96 if self.decoder_96_only else feat
         if not phase_only and head_feat is not None:
             if self.decoder_96_only:
