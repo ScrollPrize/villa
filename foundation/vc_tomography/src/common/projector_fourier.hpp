@@ -16,7 +16,10 @@ std::vector<float> sample_gain(std::span<const float> gain, std::size_t bins);
 struct Direction {
     double c, s, h;
     float ax, ay;
+    double shear_u = 0, shear_l = 0;
+    float exponent = 0, slope = 0, curvature = 0;
 };
+constexpr int radial_rate = 4;
 
 constexpr int fractions = 16384;
 struct Weight { float value, slope, curvature; };
@@ -70,6 +73,8 @@ struct Layout {
     const float* window;
     const Weight* table;
     const Extent* reach;
+    double sigma_z = 0;
+    float area = 0;
 };
 
 // Pad with the voxel at floor(N/2) at the FFT origin. Undo the spatial
@@ -125,14 +130,18 @@ struct RowExtent {
                 hi = ::fmax(hi, ::fmax(l, h));
             }
         }
-        out[row] = {int(::floor(::fmax(0., lo))), int(::ceil(::fmin(grid.shape[2] - 1., hi)))};
+        // check_row bounds the shear correction to the axial distance
+        // by a factor of 1.5. Include the full six-sigma neighbourhood.
+        const double margin = 9 * p.sigma_z;
+        out[row] = {int(::floor(::fmax(0., lo - margin))),
+                    int(::ceil(::fmin(grid.shape[2] - 1., hi + margin)))};
     }
 };
 
 // Each calibrated subray intersects the three transverse planes at its
 // own column and height. Scatter and gather use the same two tent weights.
 // The 1/nu here normalizes the unscaled 1D inverse FFT in the forward path.
-template <bool Transpose>
+template <bool Transpose, bool Gaussian = false>
 struct DetectorOp {
     Layout p;
     Lattice grid;
@@ -163,7 +172,32 @@ struct DetectorOp {
             const double scale = grid.unit * ::sqrt(norm2) * ::fabs(beam.inv) / (double(samples) * p.nu);
             for (int m = -1; m <= 1; ++m) {
                 const double t = beam.parameter(m * a.h);
-                const double dz = ::fabs(::fma(t, r.d[2], r.p[2]) - z);
+                const double lag = ::fma(t, r.d[2], r.p[2]) - z;
+                if constexpr (Gaussian) {
+                    // In each conditional XY slice the centre moves by
+                    // shear * dz. Intersect the resulting tilted planes.
+                    const double inv = 1 / (1 - a.shear_l * beam.inv * r.d[2]);
+                    const double dz = lag * inv;
+                    const double q = dz / p.sigma_z;
+                    if (::fabs(q) > 6) continue;
+                    const double u = radial_rate * (::fma(t, du, u0) + (a.shear_l * beam.inv * du - a.shear_u) * dz);
+                    if (!(::fabs(u) < p.nu * .5 - 2)) continue;
+                    const int j = int(::floor(u));
+                    const double f = u - j;
+                    const double w = scale * inv * ::expf(float(-.5*q*q));
+                    const std::size_t start = (std::size_t(group) * 3 + (m + 1)) * p.nu;
+                    // Cubic interpolation of the oversampled polar line.
+                    const double weights[4] = {-f*(1-f)*(2-f)/6, (1+f)*(1-f)*(2-f)/2,
+                                                (1+f)*f*(2-f)/2, -(1+f)*f*(1-f)/6};
+                    for (int n = 0; n < 4; ++n) {
+                        const int x = j + n - 1;
+                        const auto at = start + (x < 0 ? x + p.nu : x);
+                        if constexpr (Transpose) scatter(sums + at, (w * input[i] / unit) * weights[n]);
+                        else total += w * weights[n] * input[at];
+                    }
+                    continue;
+                }
+                const double dz = ::fabs(lag);
                 if (!(dz < 1)) continue;
                 const double u = ::fma(t, du, u0);
                 if (!(::fabs(u) < p.nu * .5 - 1)) continue;
@@ -206,11 +240,35 @@ struct FourierOp {
     Sum* sums;
     double unit;
 
+    // Apply the Gaussian and its first two longitudinal derivatives
+    // once per frequency. In reverse mode transpose the product rule.
+    HR_HD void envelope(const Direction& d, float f, Complex& a, Complex& b, Complex& c) const {
+        const float g = p.area * ::expf(d.exponent * f * f);
+        const float s = d.slope * f, t = s*s + d.curvature;
+        if constexpr (Transpose) {
+            a = {g*(a.re+s*b.re+t*c.re), g*(a.im+s*b.im+t*c.im)};
+            b = {g*(b.re+2*s*c.re), g*(b.im+2*s*c.im)};
+            c = {g*c.re, g*c.im};
+        } else {
+            c = {g*(c.re+2*s*b.re+t*a.re), g*(c.im+2*s*b.im+t*a.im)};
+            b = {g*(b.re+s*a.re), g*(b.im+s*a.im)};
+            a = {g*a.re, g*a.im};
+        }
+    }
+
     HR_HD void operator()(std::size_t index) const {
         const int width = p.nu / 2 + 1, k = index % width, group = index / width;
         const auto& d = p.dir[group];
         const double freq = double(k) / p.nu;
-        const Axis<Taps> x(freq * (p.mx * d.c), p.table), y(freq * (p.my * d.s), p.table);
+        double fx = freq * (p.mx * d.c), fy = freq * (p.my * d.s);
+        if (!Parallel && p.area) {
+            // The strength spectrum is periodic. Only the Gaussian
+            // envelope uses the unwrapped physical frequency.
+            const double u = freq * radial_rate * d.c, v = freq * radial_rate * d.s;
+            fx = (u - ::floor(u + .5)) * p.mx;
+            fy = (v - ::floor(v + .5)) * p.my;
+        }
+        const Axis<Taps> x(fx, p.table), y(fy, p.table);
         const auto base = std::size_t(group) * (3 * width) + k;
         const bool real = k == 0 || k == width - 1;
         Complex a{}, b{}, c{};
@@ -223,6 +281,7 @@ struct FourierOp {
             const auto l = input[base], r = input[base + 2 * width];
             b = {.5f * (r.im - l.im), .5f * (l.re - r.re)};
             c = {a.re - .5f * (l.re + r.re), a.im - .5f * (l.im + r.im)};
+            if (p.area) envelope(d, float(freq * radial_rate), a, b, c);
         }
         for (int i = 0; i < Taps; ++i) {
             const int row = y.start + i;
@@ -266,6 +325,7 @@ struct FourierOp {
             }
         }
         if constexpr (!Transpose) {
+            if (p.area) envelope(d, float(freq * radial_rate), a, b, c);
             output[base] = {.5f * (-c.re + b.im), real ? 0.f : .5f * (-c.im - b.re)};
             output[base + width] = {a.re + c.re, real ? 0.f : a.im + c.im};
             output[base + 2 * width] = {.5f * (-c.re - b.im), real ? 0.f : .5f * (-c.im + b.re)};
@@ -286,7 +346,7 @@ struct Plan {
                        int x0, int y0, int nx, int ny) = 0;
 };
 std::unique_ptr<Plan> make(const Lattice&, const Rays&, int rows, const std::vector<int>&, Device, int taps,
-                           bool bidirectional);
+                           bool bidirectional, const std::vector<double>& gaussian);
 std::unique_ptr<Plan> make_slice(int columns, int views, Device, int taps, int nx, int ny,
                                  int canvas, double pixel_step);
 }  // namespace vc_tomography::projection::kernel::spectral

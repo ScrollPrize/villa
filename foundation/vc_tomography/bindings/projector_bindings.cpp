@@ -65,8 +65,8 @@ struct Operator {
     std::vector<std::size_t> volume, sinogram;
 
     Operator(const Acquisition& a, const std::string& text, const Grid& g, const Detector& d, const std::string& dev,
-             int bin, const std::vector<int>& groups, int taps, bool bidirectional)
-        : plan(a, parse_geometry(a, text), g, d, parse_device(dev, true), bin, groups, taps, bidirectional),
+             int bin, const std::vector<int>& groups, int taps, bool bidirectional, const std::vector<double>& gaussian)
+        : plan(a, parse_geometry(a, text), g, d, parse_device(dev, true), bin, groups, taps, bidirectional, gaussian),
           volume(shape(g)), sinogram(shape(d)) {}
 
     py::HostOut apply(py::HostIn in, bool adjoint, bool transmission, std::span<const float> gain = {}) const {
@@ -122,9 +122,10 @@ void bind_projector(nb::module_& m) {
 
     nb::class_<Operator>(m, "VolumeProjector")
         .def(nb::init<const Acquisition&, const std::string&, const Grid&, const Detector&, const std::string&, int,
-                      const std::vector<int>&, int, bool>(),
+                      const std::vector<int>&, int, bool, const std::vector<double>&>(),
              "acquisition"_a, "parameters"_a, "grid"_a, "detector"_a, "device"_a, "xy_bin"_a = 1,
              "fourier_groups"_a = std::vector<int>{}, "fourier_taps"_a = 6, "fourier_bidirectional"_a = false,
+             "fourier_gaussian"_a = std::vector<double>{},
              nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("device", [](const Operator& op) { return device_name(op.plan.device()); })
         .def_prop_ro("uses_fourier", [](const Operator& op) { return op.plan.uses_fourier(); })

@@ -596,6 +596,48 @@ tracing if divergence or tilt is appreciable. Discretization and the radial
 Nyquist cutoff change the response near sharp edges. Validate predictions
 with the original ray operator at the measured, excluded detector locations.
 
+#### Fourier projection of Gaussians with a common shape
+
+Pass `fourier_gaussian` to project a regular 3D grid of **peak strengths**.
+The grid origin is the first centre. Spacing is the centre separation.
+The six numbers are the lower triangular factor of the covariance in
+grid index units in the same order as the last six component columns of
+`gaussian_volume`. In C++ pass this vector after `fourier_bidirectional`.
+
+```python
+plan = P.Projector(acq, geometry, centres, detector, device=device,
+                   fourier_groups=groups.tolist(),
+                   fourier_gaussian=(.7, 0., .7, 0., 0., .6375))
+prediction = plan.forward(peaks)
+gradient = plan.adjoint(prediction - measured)
+fit = P.joint_reconstruct([P.JointScan(plan, measured)],
+                          initial_volume=peaks, iterations=3)
+fitted_peaks = fit["volume"]
+```
+
+Keep the same centre indexing and shape in every registered plan used by
+the joint solve. The adjoint acts on strengths only. To allow each centre
+and its orientation to change independently use `fit_gaussians` with ray
+plans. To check the Fourier approximation, pass the same peaks, XYZ indices
+and factor to `forward_gaussians` on a ray plan for the centre grid.
+
+The projector conditions each 3D Gaussian on height. At fixed height its
+transverse centre shifts linearly with height and its conditional XY
+covariance S stays constant. The transverse transform of one plane of
+centres is the FFT of its strengths times
+`2π sqrt(det S) exp(-2π² fᵀ S f)` for a frequency vector f in cycles per
+grid step. The product rule supplies both depth derivatives. The detector
+evaluates the shifted planes and axial Gaussian on each calibrated ray.
+This avoids expanding the strengths into a fine voxel array.
+
+Use `xy_bin=1`. Conditional XY standard deviations along both principal
+axes must be at least 0.45 grid steps. The plan samples each radial line
+at four points per grid step using the periodic strength spectrum,
+interpolates it cubically, and truncates axial support at six standard
+deviations. Gaussian tails extend beyond the outermost centres. Check
+the approximation on the intended geometry, especially for narrow axial
+widths or large changes in height along a ray.
+
 ### Fourier backprojection of a dense starting slice
 
 After gathering rows for a physical sample height with `slice_rows`, a

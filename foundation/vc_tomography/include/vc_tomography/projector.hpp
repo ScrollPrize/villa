@@ -133,9 +133,11 @@ class Projector {
     // Six taps per axis use 1.5x padding. Four taps with 1.375x padding
     // trades interpolation accuracy for a smaller grid and fewer scatters.
     // Keep the default ray operator for transmission and independent scoring.
+    // Optional shared Gaussian lower factor (xx,yx,yy,zx,zy,zz) in grid
+    // index units. Input values become peak strengths on the centre grid.
     Projector(const Acquisition&, const Geometry&, const Grid&, const Detector&, Device = Device::CPU,
               int xy_bin = 1, const std::vector<int>& fourier_groups = {}, int fourier_taps = 6,
-              bool fourier_bidirectional = false);
+              bool fourier_bidirectional = false, const std::vector<double>& fourier_gaussian = {});
     ~Projector();
     Projector(const Projector&) = delete;
     Projector& operator=(const Projector&) = delete;

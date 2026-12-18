@@ -122,6 +122,35 @@ def test_gaussian_quadrature_gradient_and_mask(device):
 
 
 @pytest.mark.parametrize("device", tomo.devices())
+def test_shared_fourier_gaussian(device):
+    ac, geom = complex_geometry()
+    v = P.Grid((6, 13, 16), (-23., 19., -1.), spacing=(3., -3., 3.2), length_unit=.037)
+    d = P.Detector(views(range(0, 64, 7)), (16, 44), samples=(1, 2, 2), exposure=[.52, .43])
+    groups = list(range(len(d.views)))
+    shape = [.82, -.31, .9, .34, -.25, .7]
+    op = P.Projector(ac, geom, v, d, device=device, fourier_groups=groups, fourier_gaussian=shape)
+    rng = np.random.default_rng(43)
+    x = np.zeros(v.shape, dtype="f")
+    x.flat[rng.choice(x.size, 57, replace=False)] = rng.normal(size=57)
+    x[0, 0, 0] = 1
+    xyz = np.argwhere(x)[:, ::-1]
+    g = np.column_stack((x[x != 0], xyz, np.tile(shape, (len(xyz), 1))))
+    direct = P.Projector(ac, geom, v, d, device=device).forward_gaussians(g, 0)
+    y = op.forward(x)
+    np.testing.assert_array_equal(y, op.forward(x))
+    assert np.linalg.norm(y-direct) < .002 * np.linalg.norm(direct)
+    r = rng.normal(size=y.shape).astype("f")
+    dx = op.adjoint(r)
+    np.testing.assert_array_equal(dx, op.adjoint(r))
+    assert np.vdot(x.astype("d"), dx) == pytest.approx(np.vdot(y.astype("d"), r), abs=2.e-5, rel=2.e-5)
+    for bad in ([1.], [1, 0, 1, 0, 0, 0], [.1, 0, 1, 0, 0, 1], [1, 0, 1, np.nan, 0, 1]):
+        with pytest.raises(ValueError, match="fourier_gaussian"):
+            P.Projector(ac, geom, v, d, device=device, fourier_groups=groups, fourier_gaussian=bad)
+    with pytest.raises(ValueError, match="fourier_gaussian"):
+        P.Projector(ac, geom, v, d, device=device, fourier_gaussian=shape)
+
+
+@pytest.mark.parametrize("device", tomo.devices())
 def test_sampled_mixture_with_ray_and_fourier_plans(device):
     ac, geom = complex_geometry()
     v = P.Grid((11, 32, 40), (-19., 16., .5), spacing=(1., -1., 1.), length_unit=.037)

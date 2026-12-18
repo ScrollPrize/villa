@@ -87,7 +87,10 @@ void check_row(const Rays& rays, const Row& row, const Direction& a, int sign) {
         const auto v = line(rays, row, col);
         const double dl = sign * (a.c * v.d[1] - a.s * v.d[0]);
         const double du = a.c * v.d[0] + a.s * v.d[1];
-        return std::isfinite(dl) && dl > margin && a.h * (std::hypot(du, v.d[2]) + margin) <= 2 * (dl - margin);
+        const double drift = std::abs(a.shear_l) * (std::abs(v.d[2]) + margin);
+        const double slope = std::hypot(du - a.shear_u * v.d[2], v.d[2]) + (1 + std::abs(a.shear_u)) * margin;
+        return std::isfinite(dl) && dl > margin && 2 * drift <= dl - margin &&
+               a.h * slope <= 2 * (dl - margin - drift);
     };
     if (inside(first, bend) && inside(last, bend)) return;
     // The conservative bound is inconclusive. Test the actual quadrature.
@@ -159,12 +162,36 @@ std::unique_ptr<Plan> make_slice(int columns, int views, Device device, int taps
 }
 
 std::unique_ptr<Plan> make(const Lattice& g, const Rays& rays, int rows, const std::vector<int>& groups, Device device,
-                           int taps, bool bidirectional) {
+                           int taps, bool bidirectional, const std::vector<double>& gaussian) {
     if (g.slab_offsets) throw Error("projector: Fourier mode requires a contiguous slab");
     Geometry f;
     auto& p = f.layout;
     const int nx = g.shape[0], ny = g.shape[1];
-    p.nu = even_size(std::hypot(nx,ny) + 16);
+    double xx = 0, xy = 0, yy = 0, sx = 0, sy = 0;
+    double length = std::hypot(nx,ny) + 16;
+    if (!gaussian.empty()) {
+        const auto& l = gaussian;
+        if (l.size() != 6 || !(l[0] > 0 && l[2] > 0 && l[5] > 0) ||
+            !std::all_of(l.begin(), l.end(), [](double x) { return std::isfinite(x); }))
+            throw Error("projector: fourier_gaussian requires a finite lower factor with positive diagonal");
+        // Condition on height. The XY density at dz has a fixed covariance
+        // S, a translated centre (sx,sy)*dz and a scalar axial envelope.
+        p.sigma_z = std::hypot(l[3], l[4], l[5]);
+        const double z2 = p.sigma_z * p.sigma_z;
+        sx = l[0] * l[3] / z2;
+        sy = (l[1] * l[3] + l[2] * l[4]) / z2;
+        xx = l[0]*l[0] - sx*sx*z2;
+        xy = l[0]*l[1] - sx*sy*z2;
+        yy = l[1]*l[1] + l[2]*l[2] - sy*sy*z2;
+        const double major = .5 * (xx + yy + std::hypot(xx - yy, 2*xy));
+        const double det_root = l[0] * l[2] * l[5] / p.sigma_z;
+        if (!(det_root >= .45 * std::sqrt(major) && major > 0 && std::isfinite(major) && std::isfinite(z2)))
+            throw Error("projector: fourier_gaussian requires conditional XY widths of at least 0.45 grid steps");
+        length = radial_rate * (length + 12 * std::sqrt(major));
+        // The radial inverse transform has a step of 1/radial_rate.
+        p.area = float(radial_rate * 2 * pi * det_root);
+    }
+    p.nu = even_size(length);
     p.rows = rows;
     for (int id : groups) {
         if (id < 0 || std::size_t(id) >= groups.size() || id >= INT_MAX / 3)
@@ -191,7 +218,7 @@ std::unique_ptr<Plan> make(const Lattice& g, const Rays& rays, int rows, const s
         q.s -= v.d[0] / length;
         sizes[groups[i]] += std::size_t(rows) * rays.cols;
     }
-    double derivative = 0;
+    double derivative = 0, envelope_bound = 1;
     for (auto& q : f.directions) {
         const double length = std::hypot(q.c,q.s);
         if (!(length > 0 && std::isfinite(length))) throw Error("projector: empty or degenerate Fourier group");
@@ -200,6 +227,18 @@ std::unique_ptr<Plan> make(const Lattice& g, const Rays& rays, int rows, const s
         q.h = .4 * (std::abs(q.s) * nx + std::abs(q.c) * ny);
         q.ax = float(-q.s * p.mx / (2 * pi * q.h));
         q.ay = float(q.c * p.my / (2 * pi * q.h));
+        if (p.area) {
+            q.shear_u = q.c*sx + q.s*sy;
+            q.shear_l = q.c*sy - q.s*sx;
+            const double uu = q.c*q.c*xx + 2*q.c*q.s*xy + q.s*q.s*yy;
+            const double ul = q.c*q.s*(yy-xx) + (q.c*q.c-q.s*q.s)*xy;
+            const double ll = q.s*q.s*xx - 2*q.c*q.s*xy + q.c*q.c*yy;
+            q.exponent = float(-2*pi*pi*uu);
+            q.slope = float(-2*pi*ul/q.h);
+            q.curvature = float(-ll/(q.h*q.h));
+            const double b = .5 * radial_rate * std::abs(q.slope);
+            envelope_bound = std::max(envelope_bound, 1 + 2*b + b*b + std::abs(q.curvature));
+        }
         derivative = std::max(derivative, double(std::abs(q.ax) + std::abs(q.ay)));
     }
     for (std::size_t i = 0; i < groups.size() * stride; ++i)
@@ -209,6 +248,12 @@ std::unique_ptr<Plan> make(const Lattice& g, const Rays& rays, int rows, const s
     const double spacing = std::hypot(g.spacing[0], g.spacing[1], g.spacing[2]);
     f.detector_bound = g.unit * spacing * step_bound / p.nu * *std::max_element(sizes.begin(),sizes.end());
     f.spectral_bound = bound * (1 + derivative + 2 * derivative * derivative);
+    if (p.area) {
+        // Allow for tilted depth planes and repeated visits to the
+        // periodic coefficient spectrum on each oversampled line.
+        f.detector_bound *= 2 * (1 + std::abs(sx) + std::abs(sy));
+        f.spectral_bound *= (2 * radial_rate + 1) * p.area * envelope_bound;
+    }
     return build(g,f,device);
 }
 }  // namespace vc_tomography::projection::kernel::spectral

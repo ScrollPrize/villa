@@ -189,7 +189,7 @@ def pair_offsets(acq, geometry, pairs: RayPairs):
 
 
 def Projector(acq, geometry, grid, detector, *, device="auto", xy_bin=1, fourier_groups=(), fourier_taps=6,
-              fourier_bidirectional=False):
+              fourier_bidirectional=False, fourier_gaussian=()):
     """Reusable CPU or CUDA plan with forward, adjoint and transmission methods.
 
     Both operators take contiguous float32 arrays. Volume is (z, y, x) and
@@ -204,10 +204,12 @@ def Projector(acq, geometry, grid, detector, *, device="auto", xy_bin=1, fourier
     nearly antiparallel rays may use the same line. Their detector samples,
     row timing and helical heights stay independent. Six taps per axis use 1.5x
     padding. Set fourier_taps=4 for a less accurate interpolation on a
-    1.375x padded grid. Use the ray projector for independent prediction.
+    1.375x padded grid. With fourier_gaussian=(xx,yx,yy,zx,zy,zz), grid
+    values are Gaussian peaks, all with that Cholesky factor in grid
+    index units. Use a separate ray plan for independent prediction.
     """
     return _core.VolumeProjector(acquisition(acq), _text(geometry), grid, detector, device, xy_bin, fourier_groups,
-                                 fourier_taps, fourier_bidirectional)
+                                 fourier_taps, fourier_bidirectional, fourier_gaussian)
 
 
 def split_backprojection_filter(gain, width, *, detector_pitch, voxel_pitch, knee, factors=()):

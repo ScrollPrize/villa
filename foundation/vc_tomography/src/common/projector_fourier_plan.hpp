@@ -173,10 +173,12 @@ class Engine final : public Plan {
                 image->forward(real.data(), cartesian.data());
                 regrid<false>(frequencies);
                 lines->inverse(polar.data(), real.data());
-                backend.run(pixels, DetectorOp<false>{p, grid, rays, z, real.data(), out, nullptr, 0});
+                if (p.area) backend.run(pixels, DetectorOp<false,true>{p, grid, rays, z, real.data(), out, nullptr, 0});
+                else backend.run(pixels, DetectorOp<false>{p, grid, rays, z, real.data(), out, nullptr, 0});
             } else {
                 sums.zero(samples);
-                backend.run(pixels, DetectorOp<true>{p, grid, rays, z, in, nullptr, sums.data(), scale});
+                if (p.area) backend.run(pixels, DetectorOp<true,true>{p, grid, rays, z, in, nullptr, sums.data(), scale});
+                else backend.run(pixels, DetectorOp<true>{p, grid, rays, z, in, nullptr, sums.data(), scale});
                 backend.convert(sums.data(), real.data(), samples, scale);
                 lines->forward(real.data(), polar.data());
                 if (!gain.empty())

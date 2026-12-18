@@ -202,12 +202,14 @@ struct Projector::Impl {
     std::mutex scratch;
 
     Impl(const Acquisition& acq, const Geometry& g, Grid lattice, const Detector& d, Device dev, int xy_bin,
-         const std::vector<int>& groups, int taps, bool bidirectional)
+         const std::vector<int>& groups, int taps, bool bidirectional, const std::vector<double>& gaussian)
         : device(dev), coordinates(lattice), offsets(dev), voxels(lattice.voxels()), pixels(d.pixels()),
           bin(xy_bin), views(d.views.size()), rows(dev), sums(dev), coarse(dev) {
         if (dev == Device::CUDA && !cuda_available()) throw Error("projector: CUDA unavailable");
         if (taps != 6 && (taps != 4 || groups.empty()))
             throw Error("projector: fourier_taps must be 6, or 4 with nonempty fourier_groups");
+        if (!gaussian.empty() && (groups.empty() || xy_bin != 1))
+            throw Error("projector: fourier_gaussian requires Fourier groups and xy_bin=1");
         if (bidirectional && groups.empty())
             throw Error("projector: fourier_bidirectional requires nonempty fourier_groups");
         if (xy_bin < 1 || lattice.shape[1] % xy_bin || lattice.shape[2] % xy_bin)
@@ -227,7 +229,7 @@ struct Projector::Impl {
         rays = kernel::prepare(acq, g, lattice, d, host);
         if (!groups.empty()) {
             if (groups.size() != d.views.size()) throw Error("projector: expected one Fourier group per view");
-            spectral = kernel::spectral::make(grid, rays, d.rows, groups, dev, taps, bidirectional);
+            spectral = kernel::spectral::make(grid, rays, d.rows, groups, dev, taps, bidirectional, gaussian);
         }
         rows.put(host.data(), host.size());
         rays.rows = rows.data();
@@ -279,8 +281,8 @@ struct Projector::Impl {
 };
 
 Projector::Projector(const Acquisition& a, const Geometry& g, const Grid& grid, const Detector& d, Device dev,
-                     int xy_bin, const std::vector<int>& groups, int taps, bool bidirectional)
-    : impl_(std::make_unique<Impl>(a, g, grid, d, dev, xy_bin, groups, taps, bidirectional)) {}
+                     int xy_bin, const std::vector<int>& groups, int taps, bool bidirectional, const std::vector<double>& gaussian)
+    : impl_(std::make_unique<Impl>(a, g, grid, d, dev, xy_bin, groups, taps, bidirectional, gaussian)) {}
 Projector::~Projector() = default;
 void Projector::forward(const float* x, float* y) const { impl_->predict(x, y, nullptr); }
 void Projector::transmission(const float* x, float* y) const { impl_->predict(x, nullptr, y); }
