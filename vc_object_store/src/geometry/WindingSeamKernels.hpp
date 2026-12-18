@@ -208,6 +208,10 @@ constexpr int64_t seamUsualHalf = 32;
 constexpr int64_t seamWidest = 128;
 // The search's nodes are on every seamPace-th sample; a step is 2 seamPace samples down or across.
 constexpr int64_t seamPace = 4;
+// How fast the band's half width may change along the line: samples of half width a sample of the line.
+constexpr double seamWidthSlope = .5;
+// How much more than a band of half width 1 a place of the line without room for a band costs.
+constexpr double seamNoRoom = 1000;
 // A change of direction (one of 16) costs this many samples of the usual band's length, a change of the width to
 // the next value seamWiden of them; a cut toward a side, and a sample of the shared area's border left on the wrong
 // side, seamSideCut times a cut toward the top or the bottom.
@@ -261,7 +265,8 @@ struct SeamGround {
     // mean of apart^2 + floor^2 over the band times the slope of the share's step (0.6 / half width). The band is as
     // wide as the place is clear with the margin (`got`: that half width: the band drawn around the place then keeps
     // the margin from every sample of one surface alone, in every direction); without room for a half width of 1,
-    // or off the samples placed in both, what a band of half width 1 costs and more.
+    // or off the samples placed in both, seamNoRoom times what a band of half width 1 costs and more (no band there:
+    // the surfaces' samples meet unblended, to be avoided wherever the line can go elsewhere).
     double band(double row, double column, double nr, double nc, double half, double* got = nullptr) const
     {
         Across a;
@@ -270,7 +275,7 @@ struct SeamGround {
         const bool on = at(int64_t(std::floor(row + .5)), int64_t(std::floor(column + .5))) == 1;
         const double fits = on ? std::min(half, double(clear[int64_t(std::floor(row + .5)) * C + int64_t(std::floor(column + .5))]) - double(seamMargin)) : 0.;
         if (got) *got = std::max(fits, 0.);
-        if (fits < 1) return (a.both[0] > 0 ? a.sum[0] : 100 * floor2) * .6 * (2 - std::max(fits, 0.) + (on ? 0. : 8.));
+        if (fits < 1) return seamNoRoom * (a.both[0] > 0 ? a.sum[0] : 100 * floor2) * .6 * (2 - std::max(fits, 0.) + (on ? 0. : 8.));
         const int64_t whole = int64_t(fits);
         return a.sum[whole] / a.both[whole] * .6 / fits;
     }
@@ -584,31 +589,47 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
         if (line.size() == 1) { const int t = int(last / W % 16); line.insert(line.begin(), {line[0].row - double(seamPace * seamWays[t][0]), line[0].column - double(seamPace * seamWays[t][1]), line[0].half}); }
         out.cost[0] = least;
     }
+    // The band as it is blended: the line as points half a sample apart (`Dense`: each the middle of a half-sample
+    // part of a piece, `from` to `to` along it), each with the half width used there: the line's own, as far as the
+    // place has room for it (SeamGround::band), and changing along the line by at most seamWidthSlope a sample
+    // (lowered where it would change faster). The cost, the ends taken back and the share all take this one band.
+    struct Dense { double row, column, tr, tc, half, length; int64_t piece; double from, to; };
+    const auto denseOf = [&](const std::vector<Point>& of, int64_t from, int64_t to) {
+        std::vector<Dense> out;
+        for (int64_t k = std::max<int64_t>(0, from); k < std::min<int64_t>(int64_t(of.size()) - 1, to); ++k) {
+            const Point& a = of[size_t(k)]; const Point& b = of[size_t(k + 1)];
+            const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
+            if (!(far > 1e-9)) continue;
+            const int64_t steps = std::max<int64_t>(1, int64_t(std::ceil(2 * far)));
+            for (int64_t m = 0; m < steps; ++m) {
+                const double at = (double(m) + .5) / double(steps);
+                Dense d{a.row + at * dr, a.column + at * dc, dr / far, dc / far, 0, far / double(steps), k, double(m) / double(steps), double(m + 1) / double(steps)};
+                ground.band(d.row, d.column, -d.tc, d.tr, a.half + at * (b.half - a.half), &d.half);
+                out.push_back(d);
+            }
+        }
+        const auto apartAlong = [&](size_t m) { return std::hypot(out[m].row - out[m - 1].row, out[m].column - out[m - 1].column); };
+        for (size_t m = 1; m < out.size(); ++m) out[m].half = std::min(out[m].half, out[m - 1].half + seamWidthSlope * apartAlong(m));
+        for (size_t m = out.size(); m-- > 1;) out[m - 1].half = std::min(out[m - 1].half, out[m].half + seamWidthSlope * apartAlong(m));
+        return out;
+    };
     // The descent on the points between the ends and on their half widths (the ends keep their place and their half
     // width: the cuts beyond them are as the search priced them).
     int64_t P = int64_t(line.size());
-    const auto piece = [&](const Point& a, const Point& b) {
-        const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
-        if (!(far > 1e-9)) return 0.;
-        const int64_t steps = std::max<int64_t>(1, int64_t(std::ceil(far)));
-        double sum = 0;
-        for (int64_t m = 0; m < steps; ++m) { const double at = (double(m) + .5) / double(steps); sum += ground.band(a.row + at * dr, a.column + at * dc, -dc / far, dr / far, a.half + at * (b.half - a.half)) * far / double(steps); }
-        return sum + seamWiden * usual * 6.25 * std::pow((b.half - a.half) / (.5 * (a.half + b.half)), 2);
-    };
     const auto bend = [&](const std::vector<Point>& of, int64_t k) {
         if (k < 1 || k + 1 >= P) return 0.;
         const double r = of[size_t(k - 1)].row - 2 * of[size_t(k)].row + of[size_t(k + 1)].row, c = of[size_t(k - 1)].column - 2 * of[size_t(k)].column + of[size_t(k + 1)].column;
         const double before = std::hypot(of[size_t(k)].row - of[size_t(k - 1)].row, of[size_t(k)].column - of[size_t(k - 1)].column), after = std::hypot(of[size_t(k + 1)].row - of[size_t(k)].row, of[size_t(k + 1)].column - of[size_t(k)].column);
         return usual * seamTurn / 16 * (r * r + c * c) + usual * (after - before) * (after - before);
     };
-    // The band drawn around a corner beyond both pieces' cross-sections (the samples nearer the corner than its half
-    // width, past the first piece's end and before the second's start): each sample as a cross-section counts it,
-    // (apart^2 + floor^2) * 0.3 / half^2 (a piece's cross-sections give each sample of its band that), and one that
-    // is not placed in both as a band without room does.
-    const auto corner = [&](const std::vector<Point>& of, int64_t k) {
+    // The band drawn around corner k beyond both pieces' cross-sections (the samples nearer the corner than its half
+    // width h, past the first piece's end and before the second's start): each sample as a cross-section counts it,
+    // (apart^2 + floor^2) * 0.3 / h^2 (a piece's cross-sections give each sample of its band that), and one that is
+    // not placed in both as a band without room does.
+    const auto corner = [&](const std::vector<Point>& of, int64_t k, double h) {
         if (k < 1 || k + 1 >= P) return 0.;
         const Point& a = of[size_t(k - 1)]; const Point& v = of[size_t(k)]; const Point& b = of[size_t(k + 1)];
-        const double l0 = std::hypot(v.row - a.row, v.column - a.column), l1 = std::hypot(b.row - v.row, b.column - v.column), h = v.half;
+        const double l0 = std::hypot(v.row - a.row, v.column - a.column), l1 = std::hypot(b.row - v.row, b.column - v.column);
         if (!(l0 > 1e-9) || !(l1 > 1e-9) || !(h > 0)) return 0.;
         const double r0 = (v.row - a.row) / l0, c0 = (v.column - a.column) / l0, r1 = (b.row - v.row) / l1, c1 = (b.column - v.column) / l1;
         double sum = 0;
@@ -622,17 +643,45 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
             }
         return sum;
     };
-    const auto near = [&](const std::vector<Point>& of, int64_t k) {
+    // The pieces `a` to `b` (before) widened by `ahead` samples of the line on both sides (within P - 1 pieces).
+    const auto widened = [&](const std::vector<Point>& of, int64_t a, int64_t b, double ahead) {
+        a = std::max<int64_t>(0, a); b = std::min(P - 1, b);
+        for (double l = 0; a > 0 && l < ahead; --a) l += std::hypot(of[size_t(a)].row - of[size_t(a - 1)].row, of[size_t(a)].column - of[size_t(a - 1)].column);
+        for (double l = 0; b < P - 1 && l < ahead; ++b) l += std::hypot(of[size_t(b + 1)].row - of[size_t(b)].row, of[size_t(b + 1)].column - of[size_t(b)].column);
+        return std::array<int64_t, 2>{a, b};
+    };
+    // What pieces `a` to `b` (before) cost: their band as blended (its half widths from `ahead` samples of the line
+    // more on both sides, as far as the slope limit carries a change), per unit of length (SeamGround::band), their
+    // corners' fans at the half width there, and their change of the line's own half width.
+    const auto cost = [&](const std::vector<Point>& of, int64_t a, int64_t b, double ahead) {
+        const auto [lo, hi] = widened(of, a, b, ahead);
+        const std::vector<Dense> d = denseOf(of, lo, hi);
         double sum = 0;
-        for (int64_t m = std::max<int64_t>(0, k - 1); m <= std::min(P - 1, k + 1); ++m) sum += bend(of, m) + corner(of, m);
-        if (k > 0) sum += piece(of[size_t(k - 1)], of[size_t(k)]);
-        if (k + 1 < P) sum += piece(of[size_t(k)], of[size_t(k + 1)]);
+        for (size_t m = 0; m < d.size(); ++m) {
+            if (d[m].piece < a || d[m].piece >= b) continue;
+            sum += ground.band(d[m].row, d[m].column, -d[m].tc, d[m].tr, d[m].half) * d[m].length;
+            if (m > 0 && d[m - 1].piece + 1 == d[m].piece && d[m - 1].piece >= a) sum += corner(of, d[m].piece, std::min(d[m - 1].half, d[m].half));
+        }
+        for (int64_t k = std::max<int64_t>(0, a); k < std::min(P - 1, b); ++k)
+            sum += seamWiden * usual * 6.25 * std::pow((of[size_t(k + 1)].half - of[size_t(k)].half) / (.5 * (of[size_t(k)].half + of[size_t(k + 1)].half)), 2);
         return sum;
+    };
+    // The points of the band of the two pieces at point k without room for it (a half width under 1).
+    const auto roomless = [&](const std::vector<Point>& of, int64_t k) {
+        int64_t count = 0;
+        for (const Dense& d : denseOf(of, k - 1, k + 1)) count += !(d.half >= 1);
+        return count;
+    };
+    const auto near = [&](const std::vector<Point>& of, int64_t k, double ahead) {
+        double sum = 0;
+        for (int64_t m = std::max<int64_t>(0, k - 1); m <= std::min(P - 1, k + 1); ++m) sum += bend(of, m);
+        const auto [a, b] = widened(of, k - 1, k + 1, ahead);
+        return sum + cost(of, a, b, ahead);
     };
     const auto whole = [&](const std::vector<Point>& of) {
         double sum = 0;
-        for (int64_t k = 0; k < P; ++k) sum += bend(of, k) + corner(of, k) + (k + 1 < P ? piece(of[size_t(k)], of[size_t(k + 1)]) : 0.);
-        return sum;
+        for (int64_t k = 0; k < P; ++k) sum += bend(of, k);
+        return sum + cost(of, 0, P - 1, 0);
     };
     {
         std::vector<Point> at = line, best = line;
@@ -640,73 +689,64 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
         const double started = whole(line);
         double least = started;
         for (int step = 1; step <= 120; ++step) {
+            // How far along the line a change of a point's band can carry (the slope limit from the widest).
+            double widest = 0;
+            for (const Point& p : at) widest = std::max(widest, p.half);
+            const double ahead = (widest + 1) / seamWidthSlope + 1;
             for (int64_t k = 0; k < P; ++k) for (int x = 0; x < 3; ++x) {
                 slope[size_t(3 * k + x)] = 0;
                 if (k == 0 || k == P - 1) continue;
                 Point& p = at[size_t(k)];
                 double& value = x == 0 ? p.row : x == 1 ? p.column : p.half;
                 const double kept = value;
-                value = kept + 1; const double up = near(at, k);
-                value = kept - 1; const double down = near(at, k);
+                value = kept + 1; const double up = near(at, k, ahead);
+                value = kept - 1; const double down = near(at, k, ahead);
                 value = kept;
                 slope[size_t(3 * k + x)] = .5 * (up - down);
             }
-            for (int64_t k = 0; k < P; ++k) for (int x = 0; x < 3; ++x) {
-                const size_t u = size_t(3 * k + x);
-                mean[u] = .9 * mean[u] + .1 * slope[u]; spread[u] = .999 * spread[u] + .001 * slope[u] * slope[u];
-                const double move = .25 * (mean[u] / (1 - std::pow(.9, step))) / (std::sqrt(spread[u] / (1 - std::pow(.999, step))) + 1e-12 * usual);
-                Point& p = at[size_t(k)];
-                if (x == 0) p.row -= move; else if (x == 1) p.column -= move; else p.half = std::clamp(p.half - 4 * move, 1., double(seamWidest));
+            for (int64_t k = 0; k < P; ++k) {
+                // A move that leaves more of the band of the point's pieces without room (a half width under 1 there:
+                // no band, the two surfaces' samples meeting unblended) is not taken: such a line is no seam.
+                const Point kept = at[size_t(k)];
+                const int64_t before = k > 0 && k + 1 < P ? roomless(at, k) : 0;
+                for (int x = 0; x < 3; ++x) {
+                    const size_t u = size_t(3 * k + x);
+                    mean[u] = .9 * mean[u] + .1 * slope[u]; spread[u] = .999 * spread[u] + .001 * slope[u] * slope[u];
+                    const double move = .25 * (mean[u] / (1 - std::pow(.9, step))) / (std::sqrt(spread[u] / (1 - std::pow(.999, step))) + 1e-12 * usual);
+                    Point& p = at[size_t(k)];
+                    if (x == 0) p.row -= move; else if (x == 1) p.column -= move; else p.half = std::clamp(p.half - 4 * move, 1., double(seamWidest));
+                }
+                if (k > 0 && k + 1 < P && roomless(at, k) > before) at[size_t(k)] = kept;
             }
             if (step % 10 == 0) if (const double now = whole(at); now < least) { least = now; best = at; }
         }
         line = best;
         out.cost[1] = out.cost[0] - started + least;
     }
-    {   // The ends taken back (seamCutWorse).
-        struct Unit { size_t piece; double from, to, cost; };
-        std::vector<Unit> along;
-        for (size_t k = 0; k + 1 < line.size(); ++k) {
-            const Point& a = line[k]; const Point& b = line[k + 1];
-            const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
-            if (!(far > 1e-9)) continue;
-            const int64_t steps = std::max<int64_t>(1, int64_t(std::ceil(far)));
-            for (int64_t m = 0; m < steps; ++m) { const double at = (double(m) + .5) / double(steps); along.push_back({k, double(m) / double(steps), double(m + 1) / double(steps), ground.band(a.row + at * dr, a.column + at * dc, -dc / far, dr / far, a.half + at * (b.half - a.half))}); }
-        }
+    {   // The ends taken back (seamCutWorse), by the band as blended.
+        const std::vector<Dense> along = denseOf(line, 0, P - 1);
         if (along.size() > 2) {
-            std::vector<double> sorted;
-            for (const Unit& u : along) sorted.push_back(u.cost);
+            std::vector<double> costs(along.size());
+            for (size_t m = 0; m < along.size(); ++m) costs[m] = ground.band(along[m].row, along[m].column, -along[m].tc, along[m].tr, along[m].half);
+            std::vector<double> sorted = costs;
             std::nth_element(sorted.begin(), sorted.begin() + ptrdiff_t(sorted.size() / 2), sorted.end());
             const double most = seamCutWorse * sorted[sorted.size() / 2];
             size_t first = 0, last = along.size() - 1;
-            while (first < last && along[first].cost > most) ++first;
-            while (last > first && along[last].cost > most) --last;
+            while (first < last && costs[first] > most) ++first;
+            while (last > first && costs[last] > most) --last;
             if (first > 0 || last + 1 < along.size()) {
-                const auto point = [&](size_t k, double at) { const Point& a = line[k]; const Point& b = line[k + 1]; return Point{a.row + at * (b.row - a.row), a.column + at * (b.column - a.column), a.half + at * (b.half - a.half)}; };
+                const auto point = [&](int64_t k, double at) { const Point& a = line[size_t(k)]; const Point& b = line[size_t(k + 1)]; return Point{a.row + at * (b.row - a.row), a.column + at * (b.column - a.column), a.half + at * (b.half - a.half)}; };
                 std::vector<Point> kept{point(along[first].piece, along[first].from)};
-                for (size_t k = along[first].piece + 1; k <= along[last].piece; ++k) kept.push_back(line[k]);
+                for (int64_t k = along[first].piece + 1; k <= along[last].piece; ++k) kept.push_back(line[size_t(k)]);
                 kept.push_back(point(along[last].piece, along[last].to));
                 line = std::move(kept);
                 P = int64_t(line.size());
             }
         }
     }
-    // The line as points half a sample apart, with the half width the place has room for; then every sample's side
-    // (by the nearest point of the line gone on straight beyond its ends) and, in the band, its distance.
-    struct Dense { double row, column, tr, tc, half; };
-    std::vector<Dense> dense;
-    for (int64_t k = 0; k + 1 < P; ++k) {
-        const Point& a = line[size_t(k)]; const Point& b = line[size_t(k + 1)];
-        const double dr = b.row - a.row, dc = b.column - a.column, far = std::hypot(dr, dc);
-        if (!(far > 1e-9)) continue;
-        const int64_t steps = std::max<int64_t>(1, int64_t(std::ceil(2 * far)));
-        for (int64_t m = 0; m < steps + (k + 2 == P); ++m) {
-            const double at = double(m) / double(steps);
-            Dense d{a.row + at * dr, a.column + at * dc, dr / far, dc / far, 0};
-            ground.band(d.row, d.column, -d.tc, d.tr, a.half + at * (b.half - a.half), &d.half);
-            dense.push_back(d);
-        }
-    }
+    // The band as blended; then every sample's side (by the nearest point of the line gone on straight beyond its
+    // ends) and, in the band, its distance.
+    const std::vector<Dense> dense = denseOf(line, 0, P - 1);
     if (dense.size() < 2) fail("the seam line has no length", int64_t(line[0].row));
     out.line.clear();
     for (const Point& p : line) out.line.insert(out.line.end(), {p.row, p.column, p.half});
