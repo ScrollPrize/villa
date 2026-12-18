@@ -344,6 +344,22 @@ def fit_gaussians(scans, initial, *, iterations=20, cutoff=6., position_limit=2.
                                           cached_float, sampled)
 
 
+def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge=0., ramp_limit=1.,
+                                 initial_volume=None, log=None):
+    """Fit signed strengths on a fixed, overlapping 3D Gaussian lattice.
+
+    Pitch is a positive integer in grid voxels. The Gaussian standard
+    deviation is width times pitch in each axis (0.25 <= width <= 0.8).
+    The initial volume is mapped into the lattice before fitting. The
+    ridge acts on changes in the locally orthogonalized coordinates.
+    Scans, weights and returned fields follow joint_reconstruct.
+    """
+    if pitch is None:
+        raise ValueError("pitch must be a positive integer")
+    return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit,
+                                              initial_volume, log, pitch, width)
+
+
 def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None):
     """Estimate one volume from JointScan inputs using weighted CGLS.
 

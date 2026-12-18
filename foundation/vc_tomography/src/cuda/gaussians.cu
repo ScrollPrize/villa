@@ -7,6 +7,7 @@ void run(Cache f, std::size_t n) { each(n, f); }
 void run(Prepare f, std::size_t n) { each(n, f); }
 void run(Forward f, std::size_t n) { each(n, f); }
 void run(Residual f, std::size_t n) { each(n, f); }
+void run(LatticePass f, std::size_t n) { each(n, f); }
 void run(Render f, std::size_t n) { each(n, f); }
 
 // Each block owns one component and a disjoint subset of its detector

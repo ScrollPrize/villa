@@ -271,7 +271,8 @@ void bind_projector(nb::module_& m) {
     }, "sparse_gram"_a, "dense_gram"_a, "sparse_weight"_a.none(), "regularization"_a,
        "dense_limit"_a = nb::none());
     m.def("projection_joint_reconstruct", [blocks](const std::vector<Scan>& inputs, int iterations, double ridge, double limit,
-            const std::optional<py::HostIn>& initial, const std::optional<py::LogFn>& log) {
+            const std::optional<py::HostIn>& initial, const std::optional<py::LogFn>& log,
+            const std::optional<int>& pitch, double width) {
         const auto scans = blocks(inputs);
         const auto dims = shape(scans.front().plan.grid());
         JointOptions options{iterations, ridge, limit, {}, py::python_log(log)};
@@ -282,14 +283,16 @@ void bind_projector(nb::module_& m) {
         JointResult result;
         {
             nb::gil_scoped_release release;
-            result = joint_reconstruct(scans, options);
+            result = pitch ? gaussian_lattice_reconstruct(scans, *pitch, width, options)
+                           : joint_reconstruct(scans, options);
         }
         nb::dict out;
         out["volume"] = array(std::move(result.volume), dims);
         out["training_rms"] = result.training_rms;
         out["scan_rms"] = result.scan_rms;
         return out;
-    }, "scans"_a, "iterations"_a, "ridge"_a, "ramp_limit"_a, "initial_volume"_a, "log"_a);
+    }, "scans"_a, "iterations"_a, "ridge"_a, "ramp_limit"_a, "initial_volume"_a, "log"_a,
+       "pitch"_a = nb::none(), "width"_a = .6);
 
     m.def("projection_rays", [](const Acquisition& a, const std::string& text, Table table) {
         const auto v = views(table);

@@ -181,3 +181,77 @@ def test_gaussian_validation():
             P.fit_gaussians([P.JointScan(op, y)], g, **bad)
     with pytest.raises(ValueError, match="unbinned"):
         P.Projector(ac, geom, grid(), d, device="cpu", fourier_groups=[0, 1]).forward_gaussians(g)
+
+
+def lattice_basis(size, pitch):
+    centers = np.arange(0, size, pitch)
+    centers = centers + .5 * (size - 1 - centers[-1])
+    t = (np.arange(size)[:, None] - centers) / (.6 * pitch)
+    q, _ = np.linalg.qr(np.where(abs(t) <= 6., np.exp(-.5*t*t), 0.))
+    return q
+
+
+@pytest.mark.parametrize("device", tomo.devices())
+@pytest.mark.parametrize("pitch", [1, 2, 6])
+def test_lattice_step_matches_full_orthogonal_projection(device, pitch):
+    # Independent dense basis on small axes, including partial edge cells.
+    ac, geom = complex_geometry()
+    v = P.Grid((13, 15, 16), (-8., 7., 1.), spacing=(1., -1., 1.), length_unit=.037)
+    d = P.Detector(views([1, 8, 23, 32, 45]), (16, 44))
+    plan = P.Projector(ac, geom, v, d, device=device)
+    rng = np.random.default_rng(887)
+    x = rng.normal(size=v.shape).astype("f")
+    y = rng.normal(size=d.shape).astype("f")
+    weights = rng.uniform(.01, 1., d.shape).astype("f")
+    scans = [P.JointScan(plan, y, weights)]
+    result = P.gaussian_lattice_reconstruct(scans, pitch, initial_volume=x, iterations=1, ridge=.03)
+
+    def project(a):
+        for axis, size in enumerate(a.shape):
+            q = lattice_basis(size, pitch)
+            a = np.moveaxis(np.tensordot(q @ q.T, a, (1, axis)), 0, axis)
+        return a.astype("f")
+
+    initial = project(x)
+    residual = y - plan.forward(initial)
+    grad = project(plan.adjoint(weights * residual))
+    norm2 = np.sum(grad.astype("d")**2)
+    step = norm2 / (np.sum(weights * plan.forward(grad).astype("d")**2) + .03*norm2)
+    np.testing.assert_allclose(result["volume"], initial + step*grad, atol=4.e-6, rtol=2.e-6)
+    rms = np.sqrt(np.average((y - plan.forward(result["volume"]))**2, weights=weights))
+    assert result["training_rms"] == pytest.approx(rms, rel=1.e-6)
+    for args in [(0, .6), (2, np.nan), (-1, .6), (1, 0.)]:
+        with pytest.raises(ValueError):
+            P.gaussian_lattice_reconstruct(scans, *args)
+
+
+def test_lattice_full_depth_with_mixed_plans():
+    ac, geom = complex_geometry()
+    v = P.Grid((15, 39, 42), (-20., 19., 0.), spacing=(1., -1., 1.), length_unit=.037)
+    d = P.Detector(views([2, 10, 19, 25, 39, 44, 50, 57]), (16, 44))
+    rng = np.random.default_rng(127)
+    truth = rng.normal(size=v.shape).astype("f")
+    y = rng.normal(size=d.shape).astype("f")
+    w = np.ones_like(y)
+    w[:, 2] = 0
+    y[:, 2] = np.nan
+    reference = None
+    for device in tomo.devices():
+        ray = P.Projector(ac, geom, v, d, device=device)
+        fourier = P.Projector(ac, geom, v, d, device=device, fourier_groups=list(range(len(d.views))))
+        scans = [P.JointScan(ray, y, w, .5), P.JointScan(fourier, fourier.forward(truth))]
+        result = P.gaussian_lattice_reconstruct(scans, 2, iterations=3, ramp_limit=4)
+        volume = result["volume"]
+        for i, scan in enumerate(scans):
+            diff = scan.plan.forward(volume) - scan.values
+            assert result["scan_rms"][i] == pytest.approx(np.sqrt(np.nanmean(diff**2)), rel=1.e-5)
+        if reference is None:
+            reference = volume
+        else:
+            np.testing.assert_allclose(volume, reference, atol=3.e-5, rtol=2.e-5)
+        # More than 16 centres along X and Y exercise the local basis
+        # change. Check the full output still lies in each Gaussian span.
+        for axis, size in enumerate(v.shape):
+            q = lattice_basis(size, 2)
+            values = np.moveaxis(volume, axis, 0).reshape(size, -1)
+            np.testing.assert_allclose(q @ (q.T @ values), values, atol=3.e-6, rtol=2.e-6)

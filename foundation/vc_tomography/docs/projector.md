@@ -483,6 +483,48 @@ exposures. `held_ray_plan.forward_gaussians` gives a separate check of the
 continuous model. The sampled path does not use the subray cache, so
 combining it with `cached_float=True` raises an error.
 
+#### Linear reconstruction on a fixed 3D Gaussian lattice
+
+Use `projection::gaussian_lattice_reconstruct(scans, pitch, width, options)`
+or the Python function below to fit signed amplitudes on a regular lattice.
+This uses the same weighted CGLS, detector masks and registered scan plans
+as `joint_reconstruct`. It returns a full sampled volume and detector RMS
+values. Each forward pass synthesizes one shared 3D density, and the
+transpose accumulates evidence from all scans before mapping it back to
+the lattice. The analytic line integrator is separate.
+
+```python
+fit = P.gaussian_lattice_reconstruct(train_scans, pitch=2, width=.6,
+                                       initial_volume=start, iterations=3,
+                                       ramp_limit=512, ridge=.00016)
+predicted = held_ray_plan.forward(fit["volume"])
+```
+
+For an axis of length N there are `ceil(N / pitch)` centres, spaced by
+the integer pitch with equal margins at each end. The standard deviation
+on each axis is `width * pitch` in voxels, with supported widths from
+0.25 to 0.8. The sampled Gaussian is truncated at six standard deviations
+per axis and clipped to the grid. Include a margin for boundary effects.
+The method requires a contiguous grid, with no independent axial slabs.
+
+To limit ill-conditioning from overlap, each one-dimensional basis vector
+is orthogonalized against up to 16 preceding Gaussian columns and normalized.
+This triangular change of coordinates preserves the span. The three
+separable passes and their transposes use the same stored weights.
+The starting coefficients are the transpose applied to `initial_volume`
+(zero by default). This approximates a least-squares projection when the
+basis is only locally orthogonal. The ridge penalizes coefficient changes
+and the ramp acts on the coefficient grid. The entire returned field is
+in the Gaussian span, including when a starting volume is supplied.
+
+Pitch 1 gives as many unknowns as voxels. For a full-rank sampled basis,
+any voxel field can then be represented. Changing the coordinates alone
+does not increase resolution. The ramp in coefficient coordinates can
+change finite-step results, particularly when the object touches the
+transverse boundaries. For a unit-pitch equivalence check, pad the
+field and set `ramp_limit=1`. Coarser pitches shrink the coefficient
+arrays but still require projection and backprojection on the full grid.
+
 ### Fourier projection for nearly parallel beams
 
 The default projector traces individual rays. On a wide, shallow slab the cost

@@ -78,6 +78,12 @@ static bool repeated_exposure() {
     const JointScan scans[] = {{first, obs, weights}, {second, other, {}, .5}};
     const auto joint = joint_reconstruct(scans, {.iterations = 1, .ridge = 1.5});
     if (joint.volume.size() != grid.voxels() || joint.scan_rms.size() != 2) return false;
+    // With a centre at every voxel the sampled lattice spans this entire
+    // grid. In orthonormal coordinates the weighted ridge step is unchanged.
+    const auto lattice = gaussian_lattice_reconstruct(scans, 1, .6, opt);
+    if (lattice.volume.size() != joint.volume.size() || lattice.scan_rms.size() != 2) return false;
+    for (std::size_t i = 0; i < joint.volume.size(); ++i)
+        if (std::abs(lattice.volume[i] - joint.volume[i]) > 1.e-6) return false;
     std::vector<float> prediction(test.pixels());
     second.forward(joint.volume.data(), prediction.data());
     for (std::size_t i = 0; i < prediction.size(); ++i)

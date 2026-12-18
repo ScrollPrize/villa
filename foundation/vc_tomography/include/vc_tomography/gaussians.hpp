@@ -23,6 +23,12 @@ struct GaussianLoss {
 GaussianLoss gaussian_loss(std::span<const JointScan>, std::span<const Gaussian>, double cutoff = 6,
                            bool cached_float = false, bool sampled = false);
 
+// Fit signed amplitudes of a regular 3D Gaussian lattice through the
+// sampled plans. Width is sigma in units of pitch. Project initial_volume
+// into the lattice, and return the fitted density on the original grid.
+JointResult gaussian_lattice_reconstruct(std::span<const JointScan>, int pitch, double width,
+                                         const JointOptions& = {});
+
 struct GaussianOptions {
     int iterations = 20;
     double cutoff = 6;

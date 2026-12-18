@@ -268,8 +268,32 @@ struct Render {
     }
 };
 
+// One separable pass. Both directions gather in increasing axis order,
+// including at the truncated volume edges.
+struct Stencil {
+    std::size_t offset;
+    int first, count;
+};
+struct LatticePass {
+    const Stencil* rows;
+    const float *weights, *input;
+    float* output;
+    std::size_t stride;
+    int from, to;
+    HR_HD void operator()(std::size_t i) const {
+        const auto line = i / stride;
+        const auto row = rows[line % to];
+        const auto start = (line / to * from + row.first) * stride + i % stride;
+        float y = 0;
+        for (int j = 0; j < row.count; ++j)
+            y += weights[row.offset+j] * input[start+j*stride];
+        output[i] = y;
+    }
+};
+
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
+void run(LatticePass, std::size_t);
 void run(Prepare, std::size_t);
 void run(Cache, std::size_t);
 void run(Forward, std::size_t);
