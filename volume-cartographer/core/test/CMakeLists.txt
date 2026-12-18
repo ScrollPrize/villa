@@ -459,6 +459,7 @@ vc_add_test(NAME test_normal_constraint_grid_change
 set_tests_properties(test_normal_constraint_grid_change PROPERTIES TIMEOUT 30)
 
 vc_add_test(NAME test_surface_query_set)
+vc_add_test(NAME test_interpolated_surface_index)
 
 
 
