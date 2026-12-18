@@ -18,6 +18,8 @@
 //   band_share     a tile counts when its median column offset has its side's overall sign and lies within this share
 //                  of the side's overall median (0.25); the pairs of other bands are not kept
 //   device         CUDA device of the pairing solve (required)
+//   band_vertices  the whole pipeline runs in column bands of at most this many vertices, halos included (500000000)
+//   band_halo      columns read either side of a band's core; partner reach plus tile_margin must fit (6144)
 //   tile_vertices  GPU work in column tiles of at most this many vertices, halos included (500000000)
 //   tile_margin    columns of a tile past its partner reach, and of the blend between solve tiles (512)
 //   pairing        SheetPairingOptions: stride, levels, steps, tolerance, check_every, rate, side, normal, smooth, fold, fold_floor, inverse
@@ -32,7 +34,7 @@
 //   write_offsets  also write the solved offsets (false)
 //
 // Writes <out>/surface (x/y/z/mask as read, half_in.tif, half_out.tif: float32 voxels, -1 at invalid vertices; unreliable.tif: uint8 bits, see below),
-// <out>/offsets_<rows>x<cols>.f32 (4 float32 per vertex: +n column, row, -n column, row offsets of the solved pairing,
+// (several bands: band<k>_ prefixed per band files) <out>/offsets_<rows>x<cols>.f32 (4 float32 per vertex: +n column, row, -n column, row offsets of the solved pairing,
 // NaN at invalid vertices; only with write_offsets: true), seeds_<n>.f32 and report.json.
 #include <vc_object_store/ParallelFor.hpp>
 #include <vc_object_store/geometry/GridNormals.hpp>
@@ -253,24 +255,17 @@ double quantile(std::vector<double> v, double q)
     return v[k];
 }
 
-int run(const Json& cfg)
+// One column band: the grid's `window` (the band's core columns [core0, core1) of it and their halo), the whole
+// pipeline on it, the core's columns written at column `at` of `writer`. Files of the band are named with `prefix`.
+// A partner reach (columns) above `maxReach` throws: the halo would not hold the core's partners.
+struct BandResult { Json report; std::string inward; };
+BandResult processBand(const Json& cfg, vcr::tifxyz::Reader& reader, const vcr::tifxyz::Metadata& metadata, double spacing,
+                       const std::array<int64_t, 4>& window, int64_t core0, int64_t core1, double maxReach,
+                       vcr::tifxyz::BandWriter& writer, int64_t at0, const std::string& prefix,
+                       const std::function<void(const std::string&)>& tell)
 {
-    const auto started = std::chrono::steady_clock::now();
-    const auto tell = [&](const std::string& what) { std::cerr << "[" << int64_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()) << " s] " << what << std::endl; };
     const std::filesystem::path out = cfg.at("out").get<std::string>();
-    std::filesystem::create_directories(out);
     const std::size_t workers = cfg.value("workers", std::size_t{32});
-
-    // The grid is held whole in memory anyway: no cap on the decode scratch (stitched grids are single-strip TIFFs).
-    vcr::sources::SourceReader::Settings readSettings;
-    readSettings.maxDecodeBytes = std::numeric_limits<std::size_t>::max();
-    vcr::tifxyz::Reader reader(cfg.at("input").get<std::string>(), true, readSettings);
-    const auto metadata = reader.metadata();
-    if (std::abs(metadata.scale[0] - metadata.scale[1]) > 1e-9 * metadata.scale[0]) throw std::runtime_error("the grid's row and column scales differ");
-    const double spacing = 1 / metadata.scale[0];  // voxels between neighbouring vertices
-    const auto shape = reader.shape();
-    std::array<int64_t, 4> window{0, 0, shape[0], shape[1]};
-    if (cfg.contains("window")) window = cfg.at("window").get<std::array<int64_t, 4>>();
     auto coords = reader.window(window);
     const int64_t rows = coords.rows, cols = coords.cols;
     vcr::tifxyz::Surface surface(rows, cols, std::move(coords.xyz), std::move(coords.valid), metadata);
@@ -455,7 +450,7 @@ int run(const Json& cfg)
     // seeds_<n>.f32: n records of 9 float32: column, row, side (+1/-1 along the normal), hit column, hit row,
     // distance (voxels), angle between the normals (degrees), gate flags (1 hit, 2 angle, 4 back, 8 offset),
     // turn-centre sign (+1: the turn's centre along +normal, 0 not known). Grid positions are in the window.
-    std::ofstream(out / ("seeds_" + std::to_string(seeds.size()) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(seeds.data()), std::streamsize(seeds.size() * sizeof(Seed)));
+    std::ofstream(out / (prefix + "seeds_" + std::to_string(seeds.size()) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(seeds.data()), std::streamsize(seeds.size() * sizeof(Seed)));
 
     // Start values: per side, the kept seeds' offsets on the seed lattice, push-pull filled, bilinear to every vertex.
     const int64_t sr = (rows + stride - 1) / stride, sc = (cols + stride - 1) / stride;
@@ -579,6 +574,8 @@ int run(const Json& cfg)
         });
         for (const float m : most) partnerReach = std::max(partnerReach, m);
     }
+    if (partnerReach > maxReach)
+        throw std::runtime_error("partner reach " + std::to_string(partnerReach) + " columns does not fit band_halo less tile_margin (" + std::to_string(maxReach) + ")");
     const int64_t halo = int64_t(std::ceil(partnerReach)) + margin;
     const auto pairTiles = tilesFor(halo + mo.dilate);
     report["tiles"] = {{"tile_vertices", tileVertices}, {"reach_columns", partnerReach}, {"halo_columns", halo + mo.dilate}, {"count", pairTiles.size()}};
@@ -846,20 +843,87 @@ int run(const Json& cfg)
             for (std::size_t i = r * std::size_t(cols); i < (r + 1) * std::size_t(cols); ++i)
                 for (int s2 = 0; s2 < 2; ++s2) for (int q = 0; q < 2; ++q) raw[4 * i + std::size_t(2 * s2 + q)] = solvable[i] ? offsets[std::size_t(s2)][2 * i + std::size_t(q)] : NAN;
         });
-        std::ofstream(out / ("offsets_" + std::to_string(rows) + "x" + std::to_string(cols) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size() * sizeof(float)));
+        std::ofstream(out / (prefix + "offsets_" + std::to_string(rows) + "x" + std::to_string(cols) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size() * sizeof(float)));
     }
     // unreliable.tif: bit 1 in side unreliable (touching / crossing / off turn / fold, before dilation), bit 2 out side
     // unreliable, bit 4 in side without partner, bit 8 out side without partner, bit 16 sheets crossing (either side),
     // bit 32 partner off the normal (either side), bit 64 h outlier against its local median (either side), bit 128 a
     // mid-surface folds there (either side, before dilation).
+    {
+        const bool whole = core0 == 0 && core1 == cols;
+        const auto part = [&](const auto& full, int k) { return whole ? full : columnsOf(full, rows, cols, k, core0, core1, workers); };
+        const auto xyz = part(surface.xyz(), 3);
+        const auto ok = part(surface.valid(), 1);
+        const auto hi = part(halfIn, 1), ho = part(halfOut, 1);
+        const auto mk = part(mask, 1);
+        writer.writeColumns(at0, core1 - core0, xyz.data(), ok.data(), {hi.data(), ho.data(), mk.data()});
+    }
+    report["core_columns"] = {core0, core1};
+    tell("written columns " + std::to_string(at0) + " to " + std::to_string(at0 + core1 - core0));
+    return {report, report["inward"]["inward_side"].get<std::string>()};
+}
+
+int run(const Json& cfg)
+{
+    const auto started = std::chrono::steady_clock::now();
+    const std::function<void(const std::string&)> tell = [&](const std::string& what) {
+        std::cerr << "[" << int64_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()) << " s] " << what << std::endl;
+    };
+    const std::filesystem::path out = cfg.at("out").get<std::string>();
+    std::filesystem::create_directories(out);
+
+    // Bands hold at most band_vertices: no cap on the decode scratch beyond them (stitched grids may be single-strip TIFFs).
+    vcr::sources::SourceReader::Settings readSettings;
+    readSettings.maxDecodeBytes = std::numeric_limits<std::size_t>::max();
+    vcr::tifxyz::Reader reader(cfg.at("input").get<std::string>(), true, readSettings);
+    const auto metadata = reader.metadata();
+    if (std::abs(metadata.scale[0] - metadata.scale[1]) > 1e-9 * metadata.scale[0]) throw std::runtime_error("the grid's row and column scales differ");
+    const double spacing = 1 / metadata.scale[0];  // voxels between neighbouring vertices
+    const auto shape = reader.shape();
+    std::array<int64_t, 4> region{0, 0, shape[0], shape[1]};
+    if (cfg.contains("window")) region = cfg.at("window").get<std::array<int64_t, 4>>();
+    const int64_t rows = region[2], cols = region[3];
+
+    // unreliable.tif: bit 1 in side unreliable (touching / crossing / off turn / fold, before dilation), bit 2 out side
+    // unreliable, bit 4 in side without partner, bit 8 out side without partner, bit 16 sheets crossing (either side),
+    // bit 32 partner off the normal (either side), bit 64 h outlier against its local median (either side), bit 128 a
+    // mid-surface folds there (either side, before dilation).
     vcr::tifxyz::WriteOptions wo;
-    wo.channels = {{"half_in", halfIn.data(), "<f4", rows, cols, 1}, {"half_out", halfOut.data(), "<f4", rows, cols, 1}, {"unreliable", mask.data(), "|u1", rows, cols, 1}};
     wo.overwrite = true;
     wo.compression = "none";  // as the spiral fit writes its channels; faster to write and read
-    vcr::tifxyz::write(out / "surface", surface, wo);
+    vcr::tifxyz::BandWriter writer(out / "surface", rows, cols, metadata,
+                                   {{"half_in", nullptr, "<f4", rows, cols, 1}, {"half_out", nullptr, "<f4", rows, cols, 1}, {"unreliable", nullptr, "|u1", rows, cols, 1}}, wo);
+
+    // Column bands: cores of whole output tiles, each read with band_halo columns either side; a region within
+    // band_vertices is one band.
+    const int64_t bandVertices = cfg.value("band_vertices", int64_t{500000000}), bandHalo = cfg.value("band_halo", int64_t{6144});
+    const int64_t margin = cfg.value("tile_margin", int64_t{512});
+    std::vector<std::pair<int64_t, int64_t>> cores;
+    if (rows * cols <= bandVertices) {
+        cores = {{0, cols}};
+    } else {
+        const int64_t T = writer.tile(), core = (bandVertices / rows - 2 * bandHalo) / T * T;
+        if (core < T) throw std::runtime_error("band_vertices " + std::to_string(bandVertices) + " too small for " + std::to_string(rows) + " rows and band_halo " + std::to_string(bandHalo));
+        for (int64_t c0 = 0; c0 < cols; c0 += core) cores.push_back({c0, std::min(cols, c0 + core)});
+    }
+    Json bands = Json::array();
+    std::string inward;
+    for (std::size_t k = 0; k < cores.size(); ++k) {
+        const auto [c0, c1] = cores[k];
+        const bool one = cores.size() == 1;
+        const int64_t a = one ? 0 : std::max<int64_t>(0, c0 - bandHalo), b = one ? cols : std::min(cols, c1 + bandHalo);
+        tell("band " + std::to_string(k + 1) + "/" + std::to_string(cores.size()) + ": columns " + std::to_string(c0) + " to " + std::to_string(c1) + " (read " + std::to_string(a) + " to " + std::to_string(b) + ")");
+        const auto result = processBand(cfg, reader, metadata, spacing, {region[0], region[1] + a, rows, b - a}, c0 - a, c1 - a,
+                                        one ? std::numeric_limits<double>::infinity() : double(bandHalo - margin), writer, c0,
+                                        one ? std::string() : "band" + std::to_string(k) + "_", tell);
+        if (k && result.inward != inward) throw std::runtime_error("band " + std::to_string(k) + " finds the inward side " + result.inward + ", the bands before " + inward);
+        inward = result.inward;
+        bands.push_back(result.report);
+    }
+    writer.finish();
     tell("written " + (out / "surface").string());
-    std::ofstream(out / "report.json") << report.dump(1) << "\n";
-    // Everything is written: leave without freeing the grids (hundreds of GB on whole scrolls).
+    std::ofstream(out / "report.json") << Json{{"window", region}, {"inward_side", inward}, {"bands", bands}}.dump(1) << "\n";
+    // Everything is written: leave without freeing.
     std::cout.flush();
     std::cerr.flush();
     std::_Exit(0);

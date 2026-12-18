@@ -516,14 +516,11 @@ std::vector<Entry> list(const std::string& folder, bool recursive, const std::op
     return out;
 }
 
-void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options)
+namespace {
+// A staging directory beside `path`, created, for a write published by files::publishDirectory.
+std::filesystem::path stagingDirectory(const std::filesystem::path& path)
 {
     namespace fs = std::filesystem;
-    std::lock_guard<std::recursive_mutex> lock(files::directoryMutex(path));
-    files::recoverDirectory(path);
-    if (fs::exists(path) && !options.overwrite) throw fs::filesystem_error("tifxyz directory already exists", path, std::make_error_code(std::errc::file_exists));
-    auto& metadata = surface.metadata();
-    if (metadata.uuid.empty()) metadata.uuid = newUuid();
     const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
     fs::create_directories(parent);
     static std::atomic<unsigned long long> sequence{0};
@@ -537,18 +534,54 @@ void write(const std::filesystem::path& path, Surface& surface, const WriteOptio
 #endif
         ) + "." + std::to_string(stamp) + "." + std::to_string(sequence++));
     if (!fs::create_directory(temporary)) throw std::runtime_error("cannot create tifxyz staging directory");
+    return temporary;
+}
+void checkChannels(const std::vector<Channel>& channels, bool needData)
+{
+    for (const auto& channel : channels)
+        if (channel.name.empty() || channel.name == "." || channel.name == ".." ||
+            channel.name.find_first_of("/\\") != std::string::npos ||
+            channel.name == "x" || channel.name == "y" || channel.name == "z" || (needData && !channel.data))
+            throw std::invalid_argument("invalid tifxyz channel name or buffer");
+}
+sources::TiffOptions tiffOf(const WriteOptions& options)
+{
+    sources::TiffOptions tiff;
+    tiff.compression = options.compression;
+    tiff.pixelUm = options.pixelUm;
+    if (options.tile) tiff.tile = std::array<int, 2>{*options.tile, *options.tile};
+    return tiff;
+}
+sources::TiffOptions channelTiff(sources::TiffOptions tiff, const Channel& channel)
+{
+    if (channel.components == 2 || channel.components > 4) tiff.compression = "lzw";
+    return tiff;
+}
+void writeMetadata(const std::filesystem::path& directory, const Metadata& metadata, const std::optional<Bounds>& bounds)
+{
+    const auto box = bounds.value_or(Bounds{0, 0, 0, 0, 0, 0});
+    json document = metadata.document();
+    document["bbox"] = {{box[0], box[1], box[2]}, {box[3], box[4], box[5]}};
+    if (!document.contains("type")) document["type"] = "seg";
+    if (!document.contains("format")) document["format"] = "tifxyz";
+    zarr::atomicWrite(directory / "meta.json", document.dump(2) + "\n");
+}
+}  // namespace
+
+void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options)
+{
+    namespace fs = std::filesystem;
+    std::lock_guard<std::recursive_mutex> lock(files::directoryMutex(path));
+    files::recoverDirectory(path);
+    if (fs::exists(path) && !options.overwrite) throw fs::filesystem_error("tifxyz directory already exists", path, std::make_error_code(std::errc::file_exists));
+    auto& metadata = surface.metadata();
+    if (metadata.uuid.empty()) metadata.uuid = newUuid();
+    checkChannels(options.channels, true);
+    const auto temporary = stagingDirectory(path);
     try {
-        sources::TiffOptions tiff;
-        tiff.compression = options.compression;
-        tiff.pixelUm = options.pixelUm;
-        if (options.tile) tiff.tile = std::array<int, 2>{*options.tile, *options.tile};
+        const auto tiff = tiffOf(options);
         const auto rows = surface.rows(), cols = surface.cols();
         const auto cells = std::size_t(rows) * std::size_t(cols);
-        for (const auto& channel : options.channels)
-            if (channel.name.empty() || channel.name == "." || channel.name == ".." ||
-                channel.name.find_first_of("/\\") != std::string::npos ||
-                channel.name == "x" || channel.name == "y" || channel.name == "z" || !channel.data)
-                throw std::invalid_argument("invalid tifxyz channel name or buffer");
         // Every image is its own file: x, y, z, the mask and the channels are encoded side by side.
         std::vector<std::function<void()>> images;
         const char* names[3]{"x.tif", "y.tif", "z.tif"};
@@ -558,12 +591,7 @@ void write(const std::filesystem::path& path, Surface& surface, const WriteOptio
                 for (std::size_t i = 0; i < cells; ++i) component[i] = surface.xyz()[i * 3 + a];
                 sources::writeTiff(temporary / names[a], component.data(), "<f4", rows, cols, 1, tiff);
             });
-        const auto box = surface.bounds().value_or(Bounds{0, 0, 0, 0, 0, 0});
-        json document = metadata.document();
-        document["bbox"] = {{box[0], box[1], box[2]}, {box[3], box[4], box[5]}};
-        if (!document.contains("type")) document["type"] = "seg";
-        if (!document.contains("format")) document["format"] = "tifxyz";
-        zarr::atomicWrite(temporary / "meta.json", document.dump(2) + "\n");
+        writeMetadata(temporary, metadata, surface.bounds());
         if (options.mask)
             images.push_back([&] {
                 std::vector<std::uint8_t> mask(cells);
@@ -572,10 +600,8 @@ void write(const std::filesystem::path& path, Surface& surface, const WriteOptio
             });
         for (const auto& channel : options.channels)
             images.push_back([&] {
-                auto settings = tiff;
-                if (channel.components == 2 || channel.components > 4) settings.compression = "lzw";
                 sources::writeTiff(temporary / utf8Path(channel.name + ".tif"), channel.data, channel.dtype,
-                    channel.rows, channel.cols, channel.components, settings);
+                    channel.rows, channel.cols, channel.components, channelTiff(tiff, channel));
             });
         ThreadPool pool(images.size() - 1);
         pool.parallel_for(images.size(), [&](std::size_t k) { images[k](); });
@@ -583,6 +609,120 @@ void write(const std::filesystem::path& path, Surface& surface, const WriteOptio
     } catch (...) {
         std::error_code ignored;
         fs::remove_all(temporary, ignored);
+        throw;
+    }
+}
+
+struct BandWriter::State {
+    std::filesystem::path path, temporary;
+    std::int64_t rows = 0, cols = 0;
+    Metadata metadata;
+    std::vector<Channel> channels;
+    WriteOptions options;
+    // x, y, z, the mask when written, then the channels.
+    std::vector<std::unique_ptr<sources::TiffWriter>> images;
+    std::int64_t tile = 0;
+    std::optional<Bounds> bounds;
+    bool finished = false;
+};
+
+BandWriter::BandWriter(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, Metadata metadata, std::vector<Channel> channels, const WriteOptions& options)
+    : state_(std::make_unique<State>())
+{
+    namespace fs = std::filesystem;
+    auto& s = *state_;
+    std::lock_guard<std::recursive_mutex> lock(files::directoryMutex(path));
+    files::recoverDirectory(path);
+    if (fs::exists(path) && !options.overwrite) throw fs::filesystem_error("tifxyz directory already exists", path, std::make_error_code(std::errc::file_exists));
+    if (!options.tile) throw std::invalid_argument("a tifxyz written in bands needs tiles");
+    checkChannels(channels, false);
+    for (const auto& channel : channels)
+        if (channel.rows != rows || channel.cols != cols || channel.components < 1) throw std::invalid_argument("tifxyz band channel " + channel.name + " is not of the grid's shape");
+    s.path = path; s.rows = rows; s.cols = cols; s.metadata = std::move(metadata); s.channels = std::move(channels); s.options = options;
+    if (s.metadata.uuid.empty()) s.metadata.uuid = newUuid();
+    s.temporary = stagingDirectory(path);
+    try {
+        const auto tiff = tiffOf(options);
+        for (const char* name : {"x.tif", "y.tif", "z.tif"}) s.images.push_back(std::make_unique<sources::TiffWriter>(s.temporary / name, "<f4", rows, cols, 1, tiff));
+        if (options.mask) s.images.push_back(std::make_unique<sources::TiffWriter>(s.temporary / "mask.tif", "|u1", rows, cols, 1, tiff));
+        for (const auto& channel : s.channels)
+            s.images.push_back(std::make_unique<sources::TiffWriter>(s.temporary / utf8Path(channel.name + ".tif"), channel.dtype, rows, cols, channel.components, channelTiff(tiff, channel)));
+        const auto t = s.images.front()->tile();
+        if (t[0] != t[1]) throw std::logic_error("tifxyz band tiles are not square");
+        s.tile = t[1];
+    } catch (...) {
+        s.images.clear();
+        std::error_code ignored;
+        fs::remove_all(s.temporary, ignored);
+        throw;
+    }
+}
+
+BandWriter::~BandWriter()
+{
+    if (!state_ || state_->finished) return;
+    for (auto& image : state_->images) image->abandon();
+    state_->images.clear();
+    std::error_code ignored;
+    std::filesystem::remove_all(state_->temporary, ignored);
+}
+
+std::int64_t BandWriter::tile() const { return state_->tile; }
+
+void BandWriter::writeColumns(std::int64_t col, std::int64_t width, const float* xyz, const std::uint8_t* valid, const std::vector<const void*>& channels)
+{
+    auto& s = *state_;
+    if (s.finished) throw std::logic_error("tifxyz BandWriter is finished");
+    if (col < 0 || width <= 0 || col + width > s.cols || col % s.tile || (width % s.tile && col + width != s.cols))
+        throw std::invalid_argument("tifxyz band columns are outside the grid or not whole tiles");
+    if (channels.size() != s.channels.size()) throw std::invalid_argument("tifxyz band needs one buffer per channel");
+    for (std::int64_t r = 0; r < s.rows; ++r)
+        for (std::int64_t c = 0; c < width; ++c) {
+            const auto i = std::size_t(r * width + c);
+            if (!valid[i]) continue;
+            const float* p = xyz + 3 * i;
+            if (!s.bounds) s.bounds = Bounds{p[0], p[1], p[2], p[0], p[1], p[2]};
+            auto& b = *s.bounds;
+            for (int a = 0; a < 3; ++a) { b[std::size_t(a)] = std::min(b[std::size_t(a)], double(p[a])); b[std::size_t(a) + 3] = std::max(b[std::size_t(a) + 3], double(p[a])); }
+        }
+    const std::int64_t T = s.tile;
+    const std::size_t images = s.images.size(), firstChannel = s.options.mask ? 4 : 3;
+    ThreadPool pool(images - 1);
+    pool.parallel_for(images, [&](std::size_t k) {
+        auto& writer = *s.images[k];
+        const auto shape = writer.shape();
+        const std::size_t item = parseDtype(writer.dtype()).itemsize * std::size_t(shape[2]);
+        std::vector<std::uint8_t> tile(std::size_t(T * T) * item);
+        for (std::int64_t r0 = 0; r0 < s.rows; r0 += T)
+            for (std::int64_t c0 = 0; c0 < width; c0 += T) {
+                const std::int64_t tr = std::min(T, s.rows - r0), tc = std::min(T, width - c0);
+                for (std::int64_t r = 0; r < tr; ++r)
+                    for (std::int64_t c = 0; c < tc; ++c) {
+                        const auto i = std::size_t((r0 + r) * width + c0 + c);
+                        auto* to = tile.data() + std::size_t(r * tc + c) * item;
+                        if (k < 3) std::memcpy(to, xyz + 3 * i + k, sizeof(float));
+                        else if (k == 3 && s.options.mask) *to = valid[i] ? 255 : 0;
+                        else std::memcpy(to, static_cast<const std::uint8_t*>(channels[k - firstChannel]) + i * item, item);
+                    }
+                writer.writeTile(r0, col + c0, tile.data(), tr, tc);
+            }
+    });
+}
+
+void BandWriter::finish()
+{
+    auto& s = *state_;
+    if (s.finished) throw std::logic_error("tifxyz BandWriter is finished");
+    std::lock_guard<std::recursive_mutex> lock(files::directoryMutex(s.path));
+    try {
+        for (auto& image : s.images) image->finish();
+        writeMetadata(s.temporary, s.metadata, s.bounds);
+        files::publishDirectory(s.temporary, s.path, s.options.overwrite);
+        s.finished = true;
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(s.temporary, ignored);
+        s.finished = true;
         throw;
     }
 }

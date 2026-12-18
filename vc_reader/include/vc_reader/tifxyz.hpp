@@ -202,4 +202,24 @@ struct WriteOptions {
 // vertices (zeros without any). A surface without a UUID gets one, kept on `surface`.
 void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options = {});
 
+// A tifxyz written in column bands, for grids larger than memory: each band's columns, rows x width row-major (xyz
+// interleaved, one valid byte, each channel as declared), go into whole TIFF tiles, so a band starts at a multiple of
+// tile() columns and spans a multiple of it unless it ends the grid. Channels: name, dtype, components (rows / cols
+// of the Channel are the grid's, data unused). finish() writes meta.json (box of the valid vertices) and publishes as
+// write() does; a writer destroyed unfinished leaves nothing.
+class BandWriter {
+public:
+    BandWriter(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, Metadata metadata, std::vector<Channel> channels, const WriteOptions& options = {});
+    ~BandWriter();
+    BandWriter(const BandWriter&) = delete;
+    BandWriter& operator=(const BandWriter&) = delete;
+    [[nodiscard]] std::int64_t tile() const;
+    void writeColumns(std::int64_t col, std::int64_t width, const float* xyz, const std::uint8_t* valid, const std::vector<const void*>& channels);
+    void finish();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 }  // namespace vcr::tifxyz
