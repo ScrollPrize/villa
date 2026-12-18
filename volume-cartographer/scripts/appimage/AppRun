@@ -48,6 +48,24 @@ Each tool can also be run by symlinking the AppImage to its name, e.g.
 EOF
 }
 
+report_missing_host_libs() { # newline-separated sonames
+    cat >&2 <<EOF
+$BIN: cannot start, this system lacks shared libraries that the AppImage
+expects the host to provide:
+$(printf '%s\n' "$1" | sed 's/^/  /')
+The command-line tools need them too, even without a display. On Debian/Ubuntu,
+as root (or with sudo):
+  apt-get update && apt-get install -y --no-install-recommends \\
+    libglvnd0 libegl1 libglx0 libopengl0 libgl1 \\
+    libx11-6 libx11-xcb1 libxcb1 libice6 libsm6 \\
+    libfontconfig1 libfreetype6 libharfbuzz0b \\
+    libexpat1 zlib1g libuuid1 libcom-err2 libgmp10 libgpg-error0 \\
+    ca-certificates
+Other distributions: see "Prerequisites" in
+https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/scripts/appimage/README.md
+EOF
+}
+
 BIN=""
 if [ "$invoked" != "AppRun" ] && [ "$invoked" != "vc" ] && [ -x "$HERE/usr/bin/$invoked" ]; then
     # (b) argv0 names a bundled tool.
@@ -90,6 +108,18 @@ if [ -e "$LOADER" ]; then
     # loader, which fails unless the host glibc is the same version. Bundled
     # tools started from the GUI go through this loader (apps/VC3D/ToolProcess).
     export GCONV_PATH="$LIBDIR/gconv"
+    # The GL/X11/font libraries are left to the host (see README.md,
+    # "Prerequisites"), and every tool links them through Qt6::Gui. On a
+    # headless server or minimal container they are often absent, and the
+    # loader would stop with a bare "error while loading shared libraries".
+    # List what is missing and say how to install it (#2153). Fails open: if
+    # the trace itself fails, the tool is started as before.
+    missing="$(LD_TRACE_LOADED_OBJECTS=1 "$LOADER" --library-path "$LIBDIR" \
+                   "$HERE/usr/bin/$BIN" 2>/dev/null | awk '/=> not found/ {print $1}' | sort -u)"
+    if [ -n "$missing" ]; then
+        report_missing_host_libs "$missing"
+        exit 127
+    fi
     exec "$LOADER" --library-path "$LIBDIR" "$HERE/usr/bin/$BIN" "$@"
 else
     exec "$HERE/usr/bin/$BIN" "$@"
