@@ -484,6 +484,9 @@ def build_branch(local: Fiber, local_index: int, target: Fiber, target_index: in
     return entry
 
 
+BRANCH_KEYS = ('branches', 'adjacent_branches')
+
+
 def plan_edits(fibers: dict[str, Fiber], links: list[PlannedLink], *, pending: bool, others=None):
     """Return {basename: new json document} for every file that must change."""
     new_points: dict[str, set[int]] = {}
@@ -511,18 +514,20 @@ def plan_edits(fibers: dict[str, Fiber], links: list[PlannedLink], *, pending: b
     for name, (controls, index_map, _) in promoted.items():
         d = doc(name)
         d['control_points'] = controls
-        for br in d.get('branches') or []:
-            br['control_point_index'] = index_map[int(br['control_point_index'])]
+        for key in BRANCH_KEYS:
+            for br in d.get(key) or []:
+                br['control_point_index'] = index_map[int(br['control_point_index'])]
     for name, data in sources.items():
         targets = {os.path.basename(br.get('branch_file') or '')
-                   for br in data.get('branches') or []}
+                   for key in BRANCH_KEYS for br in data.get(key) or []}
         if not targets & set(promoted):
             continue
-        for entry in doc(name)['branches']:
-            target = os.path.basename(entry.get('branch_file') or '')
-            if target in promoted:
-                index_map = promoted[target][1]
-                entry['branch_control_point_index'] = index_map[int(entry['branch_control_point_index'])]
+        for key in BRANCH_KEYS:
+            for entry in doc(name).get(key) or []:
+                target = os.path.basename(entry.get('branch_file') or '')
+                if target in promoted:
+                    index_map = promoted[target][1]
+                    entry['branch_control_point_index'] = index_map[int(entry['branch_control_point_index'])]
 
     for link in links:
         v, h = fibers[link.vertical], fibers[link.horizontal]
@@ -560,7 +565,7 @@ def verify_documents(docs: dict[str, dict], fibers: dict[str, Fiber], others=Non
             problems.append(f'{name}: a control point is not a line point')
         if not np.all(np.diff(idx) > 0):
             problems.append(f'{name}: control points are not an ordered subset of line_points')
-        for br in d.get('branches') or []:
+        for br in [br for key in BRANCH_KEYS for br in d.get(key) or []]:
             target = all_docs.get(os.path.basename(br['branch_file']))
             if target is None:
                 problems.append(f'{name}: branch target {br["branch_file"]} not loaded')

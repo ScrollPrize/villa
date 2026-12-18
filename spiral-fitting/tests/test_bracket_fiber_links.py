@@ -240,6 +240,22 @@ def test_apply_renumbers_the_link_of_a_fiber_with_one_control_point(dataset):
     assert len(o['control_points']) == 1
 
 
+def test_apply_renumbers_adjacent_links(dataset):
+    paths = [dataset / 'fibers' / n for n in ('test_20260101T000000000_000007.json', 'other.json')]
+    for path in paths:
+        d = json.load(open(path))
+        d['adjacent_branches'] = d.pop('branches')
+        with open(path, 'wt') as fp:
+            json.dump(d, fp)
+
+    _run(dataset, '--apply', '--backup-dir', str(dataset / 'bak'))
+
+    v, o = (json.load(open(path)) for path in paths)
+    last_v = len(v['control_points']) - 1
+    assert v['adjacent_branches'][0]['control_point_index'] == last_v
+    assert o['adjacent_branches'][0]['branch_control_point_index'] == last_v
+
+
 def test_links_inside_a_gap_span_are_dropped_before_promotion():
     """VC3D refuses control points inside a gap span (format v4: the span
     descriptor carries the `gap` tag); the bracket tool must not promote a
