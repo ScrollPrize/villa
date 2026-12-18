@@ -218,6 +218,11 @@ constexpr int seamWays[16][2] = {{2, 0}, {2, 1}, {2, 2}, {1, 2}, {0, 2}, {-1, 2}
 constexpr int64_t seamHalves[] = {2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
 constexpr int64_t seamHalvesCount = int64_t(sizeof(seamHalves) / sizeof(seamHalves[0]));
 
+// What a turn of the search (one of its 16 directions) adds for the band drawn around the corner beyond both
+// cross-sections: a sector of that angle and half width `half`, each sample at the cross-section's mean as a
+// cross-section counts it ((apart^2 + floor^2) * 0.3 / half^2), from that cross-section's cost per unit of length
+// (`cost`: mean * 0.6 / half).
+inline double seamFan(double cost, double half) { return cost * half / .6 * .5 * (3.141592653589793 / 8) * .3; }
 // The samples of a seam as the line sees them, and a band's cross-section on them.
 struct SeamGround {
     int64_t R = 0, C = 0; const double* apart = nullptr; double floor2 = 1;
@@ -560,9 +565,12 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
                         halves[widen + 1][m > seamPace] += double(costs[size_t((at * 8 + to % 8) * W + v)]) * .5 * length[to];
                     }
                 }
+                // A turn's fan: the band drawn around the corner beyond both cross-sections, a sector of the turn's angle
+                // and the half width (seamFan), at the cross-section's mean there.
+                const double fan = turn ? seamFan(double(costs[size_t((n * 8 + to % 8) * W + w)]), double(seamHalves[w])) : 0.;
                 for (int widen = -1; widen <= 1; ++widen) {
                     if (!fits[widen + 1]) continue;
-                    const double step = sum + halves[1][0] + halves[widen + 1][1] + (turn ? seamTurn * usual : 0.) + (widen ? seamWiden * usual : 0.);
+                    const double step = sum + halves[1][0] + halves[widen + 1][1] + fan + (turn ? seamTurn * usual : 0.) + (widen ? seamWiden * usual : 0.);
                     const int64_t next = ((i * LC + j) * 16 + to) * W + w + widen;
                     if (step < total[size_t(next)]) { total[size_t(next)] = step; came[size_t(next)] = s; queue.push({step, int32_t(next)}); }
                 }
@@ -593,16 +601,37 @@ inline void seamShare(SeamGrid grid, SeamOutcome& out, bool holes = false)
         const double before = std::hypot(of[size_t(k)].row - of[size_t(k - 1)].row, of[size_t(k)].column - of[size_t(k - 1)].column), after = std::hypot(of[size_t(k + 1)].row - of[size_t(k)].row, of[size_t(k + 1)].column - of[size_t(k)].column);
         return usual * seamTurn / 16 * (r * r + c * c) + usual * (after - before) * (after - before);
     };
+    // The band drawn around a corner beyond both pieces' cross-sections (the samples nearer the corner than its half
+    // width, past the first piece's end and before the second's start): each sample as a cross-section counts it,
+    // (apart^2 + floor^2) * 0.3 / half^2 (a piece's cross-sections give each sample of its band that), and one that
+    // is not placed in both as a band without room does.
+    const auto corner = [&](const std::vector<Point>& of, int64_t k) {
+        if (k < 1 || k + 1 >= P) return 0.;
+        const Point& a = of[size_t(k - 1)]; const Point& v = of[size_t(k)]; const Point& b = of[size_t(k + 1)];
+        const double l0 = std::hypot(v.row - a.row, v.column - a.column), l1 = std::hypot(b.row - v.row, b.column - v.column), h = v.half;
+        if (!(l0 > 1e-9) || !(l1 > 1e-9) || !(h > 0)) return 0.;
+        const double r0 = (v.row - a.row) / l0, c0 = (v.column - a.column) / l0, r1 = (b.row - v.row) / l1, c1 = (b.column - v.column) / l1;
+        double sum = 0;
+        for (int64_t i = int64_t(std::floor(v.row - h)); i <= int64_t(std::ceil(v.row + h)); ++i)
+            for (int64_t j = int64_t(std::floor(v.column - h)); j <= int64_t(std::ceil(v.column + h)); ++j) {
+                const double dr = double(i) - v.row, dc = double(j) - v.column;
+                if (dr * dr + dc * dc >= h * h || dr * r0 + dc * c0 <= 0 || dr * r1 + dc * c1 >= 0) continue;
+                const int what = ground.at(i, j);
+                const double e = what == 1 ? apart[size_t(i * C + j)] : 0.;
+                sum += (what == 1 ? e * e + ground.floor2 : 100 * ground.floor2) * .3 / (h * h);
+            }
+        return sum;
+    };
     const auto near = [&](const std::vector<Point>& of, int64_t k) {
         double sum = 0;
-        for (int64_t m = std::max<int64_t>(0, k - 1); m <= std::min(P - 1, k + 1); ++m) sum += bend(of, m);
+        for (int64_t m = std::max<int64_t>(0, k - 1); m <= std::min(P - 1, k + 1); ++m) sum += bend(of, m) + corner(of, m);
         if (k > 0) sum += piece(of[size_t(k - 1)], of[size_t(k)]);
         if (k + 1 < P) sum += piece(of[size_t(k)], of[size_t(k + 1)]);
         return sum;
     };
     const auto whole = [&](const std::vector<Point>& of) {
         double sum = 0;
-        for (int64_t k = 0; k < P; ++k) sum += bend(of, k) + (k + 1 < P ? piece(of[size_t(k)], of[size_t(k + 1)]) : 0.);
+        for (int64_t k = 0; k < P; ++k) sum += bend(of, k) + corner(of, k) + (k + 1 < P ? piece(of[size_t(k)], of[size_t(k + 1)]) : 0.);
         return sum;
     };
     {
