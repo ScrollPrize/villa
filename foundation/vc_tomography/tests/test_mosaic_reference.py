@@ -97,6 +97,26 @@ def test_a_reference_gives_the_rays_no_tile_recorded(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_fine_output_keeps_the_axis_with_a_wider_reference(device):
+    # With a non-integral scale and an odd half-width, rounding the margin
+    # separately from the two half-widths can move the axis by one pixel.
+    options = dict(half=259, bp_interp="fourier6", clip_to_tiles=False)
+    native = _canvas(device, REFERENCE, **options)
+    fine = _canvas(device, REFERENCE, output_pixel_size_m=PIXEL_M * .4, **options)
+    assert fine.sinogram_size == native.sinogram_size > native.size
+    assert fine.half == 647
+
+    def centre(c, step):
+        h = c.half
+        return c.slice(0, roi=(h - 50 * step, h + 50 * step + 1,
+                               h - 36 * step, h + 36 * step + 1))[::step, ::step]
+
+    a = centre(native, 2)
+    b = centre(fine, 5)
+    assert np.linalg.norm(b - a) < 2e-5 * np.linalg.norm(a)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_a_gain_alone_and_a_given_air(device):
     # a reference that reads the sample through a gain only, its air value given: the relation without the curve
     c = _canvas(device, dict(REFERENCE, curve=False, air=AIR), rows=_reference_rows(curve=0.0))

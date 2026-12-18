@@ -40,13 +40,23 @@ nb::dict debug_dict(const CanvasDebug& d, std::size_t n_angles, std::size_t widt
 void bind_mosaic(nb::module_& m) {
     nb::class_<MosaicCanvas>(m, "MosaicCanvas",
                              "A mosaic's tiles in full-width filtered backprojection (vc_tomography::MosaicCanvas, vc_tomography/mosaic.hpp):\n"
-                             "tiles: (rot_center, ax, ay, cols) of each, the axis' column in its rows and where the axis passes through the canvas.")
+                             "tiles: (rot_center, ax, ay, cols) of each, the axis' column in its rows and where the axis passes through the canvas.\n"
+                             "bp_interp='fourier4' or 'fourier6' selects approximate parallel Fourier gridding of the filtered rows. "
+                             "These options ignore bp_oversample and use a full canvas FFT even for a crop. "
+                             "Use 'fourier4_roi' or 'fourier6_roi' for a smaller, recentered transform with different gridding error. "
+                             "For Fourier modes, output_pixel_size_m selects a finer grid. The input half and all tile coordinates "
+                             "remain in detector pixels. size, half on the returned object and slice ROIs use output pixels. "
+                             "Optional ramp_gain multiplies the ramp by a table of gains from DC to detector Nyquist.")
         .def("__init__",
              [](MosaicCanvas* self, int n_angles, const std::vector<std::array<double, 4>>& tiles, double pixel_size_m, const std::string& device, int half, int taper, bool levels,
-                int level_step, const std::string& bp_interp, int bp_oversample, const std::string& ramp_filter_name, const std::vector<float>& ramp_filter_par, int anchor, bool rebin_angles, const std::vector<std::vector<float>>& fans, const std::string& rebin_kernel, const std::vector<double>& exposure_gates, double exposure_fade, const nb::object& reference, bool quadratic_overlap) {
+                int level_step, const std::string& bp_interp, int bp_oversample, const std::string& ramp_filter_name, const std::vector<float>& ramp_filter_par, int anchor, bool rebin_angles, const std::vector<std::vector<float>>& fans, const std::string& rebin_kernel, const std::vector<double>& exposure_gates, double exposure_fade, const nb::object& reference, bool quadratic_overlap, bool clip_to_tiles,
+                const std::vector<float>& ramp_gain, double output_pixel_size_m) {
                  CanvasConfig c;
                  c.device = parse_device(device);
                  c.quadratic_overlap = quadratic_overlap;
+                 c.clip_to_tiles = clip_to_tiles;
+                 c.ramp_gain = ramp_gain;
+                 c.output_pixel_size_m = output_pixel_size_m;
                  c.n_angles = n_angles, c.half = half, c.pixel_size_m = pixel_size_m, c.taper = taper, c.levels = levels, c.level_step = level_step;
                  c.bp_interp = bp_interp, c.bp_oversample = bp_oversample, c.ramp_filter_name = ramp_filter_name, c.ramp_filter_par = ramp_filter_par, c.anchor = anchor;
                  std::vector<CanvasTile> t;
@@ -84,7 +94,8 @@ void bind_mosaic(nb::module_& m) {
                  new (self) MosaicCanvas(c, std::move(t));
              },
              "n_angles"_a, "tiles"_a, "pixel_size_m"_a, "device"_a = "cpu", "half"_a = 0, "taper"_a = 0, "levels"_a = true, "level_step"_a = 25, "bp_interp"_a = "bspline3",
-             "bp_oversample"_a = 2, "ramp_filter_name"_a = "ramlak", "ramp_filter_par"_a = std::vector<float>{}, "anchor"_a = 0, "rebin_angles"_a = true, "fans"_a = std::vector<std::vector<float>>{}, "rebin_kernel"_a = "exposure", "exposure_gates"_a = std::vector<double>{}, "exposure_fade"_a = 600., "reference"_a = nb::none(), "quadratic_overlap"_a = true)
+             "bp_oversample"_a = 2, "ramp_filter_name"_a = "ramlak", "ramp_filter_par"_a = std::vector<float>{}, "anchor"_a = 0, "rebin_angles"_a = true, "fans"_a = std::vector<std::vector<float>>{}, "rebin_kernel"_a = "exposure", "exposure_gates"_a = std::vector<double>{}, "exposure_fade"_a = 600., "reference"_a = nb::none(), "quadratic_overlap"_a = true, "clip_to_tiles"_a = true,
+             "ramp_gain"_a = std::vector<float>{}, "output_pixel_size_m"_a = 0.)
         .def_prop_ro("size", &MosaicCanvas::size, "pixels a side")
         .def_prop_ro("exposure_weighted", &MosaicCanvas::exposure_weighted)
         .def_prop_ro("half", &MosaicCanvas::half, "the middle pixel: the anchor's rotation axis")
@@ -145,7 +156,7 @@ void bind_mosaic(nb::module_& m) {
                  return out;
              },
              "y"_a, "what relates the reference's values to the tiles' in slice y (once made): tile + level = gain (h - air) + curve (h - air)^2")
-        .def_prop_ro("sinogram_size", &MosaicCanvas::sinogram_size, "columns of the sinogram (size, or with a reference what its field reaches)")
+        .def_prop_ro("sinogram_size", &MosaicCanvas::sinogram_size, "columns at detector pitch, including any wider reference")
         .def("slice",
              [](MosaicCanvas& c, int y, std::optional<std::array<int, 4>> roi, bool debug) -> nb::object {
                  const std::optional<SliceRoi> r = roi_of(roi);

@@ -188,9 +188,13 @@ struct CanvasReference {
 struct CanvasConfig {
     Device device = Device::CPU;
     int n_angles = 0;        // the rows of every tile's sinogram: the bins of one turn (even)
-    int half = 0;            // the canvas has 2 half + 1 pixels a side (0: what the tiles reach)
+    int half = 0;            // half field in detector pixels (0: what the tiles reach)
     double pixel_size_m = 0;
-    // the exact backprojector and the ramp's window, as ReconConfig has them
+    // Pixel-driven backprojection and the ramp's window, as in ReconConfig.
+    // MosaicCanvas also accepts "fourier4" and "fourier6". These grid
+    // the filtered rows in frequency space and ignore bp_oversample.
+    // Append "_roi" to recenter the Fourier grid on the requested rectangle.
+    // The smaller grid changes the interpolation error near its boundaries.
     std::string bp_interp = "bspline3";
     int bp_oversample = 2;
     std::string ramp_filter_name = "ramlak";
@@ -207,6 +211,16 @@ struct CanvasConfig {
     std::string rebin_kernel = "exposure";  // two_pass, linear, lanczos3, measured or exposure
     double exposure_fade = 600;  // coverage-disc taper in canvas pixels
     CanvasReference reference;   // cols 0: none. Measured and exposure modes.
+    // Disable only for an unmasked estimate, e.g. before reprojecting
+    // material that extends outside the tiles' fully covered discs.
+    bool clip_to_tiles = true;
+    // Optional multiplier of the configured ramp response, sampled uniformly
+    // from DC to the detector Nyquist frequency. Empty preserves the ramp.
+    std::vector<float> ramp_gain;
+    // Fourier output pitch in metres. Zero keeps the detector pitch. A finer
+    // grid samples the same filtered rows directly, centered on the axis.
+    // Tile geometry, half and exposure_fade stay in detector pixels.
+    double output_pixel_size_m = 0;
 };
 // What relates a reference's values to the tiles' in a slice: tile + level = gain (h - air) + curve (h - air)^2.
 // residual: the rms of what the solve leaves on the rays compared; rays: how many
@@ -235,9 +249,9 @@ class MosaicCanvas {
     MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles);
     ~MosaicCanvas();
     int size() const;        // pixels a side
-    int sinogram_size() const;   // columns of the sinogram: size(), or with a reference what its field reaches
+    int sinogram_size() const;   // columns at detector pitch, including any wider reference
     bool exposure_weighted() const;  // true when the requested mode has gates for all tiles
-    int half() const;
+    int half() const;        // index of the rotation axis in output pixels
     const CanvasConfig& config() const;
     // a chunk of n_slices slices: empty sums
     void begin(int n_slices);

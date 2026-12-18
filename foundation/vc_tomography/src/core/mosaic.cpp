@@ -21,6 +21,7 @@
 #include "fbp_rows.hpp"
 #include "common/overlap.hpp"
 #include "common/interp_core.hpp"
+#include "common/projector_fourier.hpp"
 #include "io/json.hpp"
 #include "io/json_values.hpp"
 #include "io/paths.hpp"
@@ -60,9 +61,10 @@ struct MosaicCanvas::Impl {
     explicit Impl(Device d) : G(d), W(d), ws(d), ww(d), gain(d), frac(d), pad(d), filt(d), up(d), img(d), first(d), source_views(d), bin_lower(d), column_offsets(d), measured_bins(d), brackets(d), poses(d), fans(d), targets(d), opposite(d), discs(d), ordinary(d), regional_weights(d), regional_image(d), RS(d), RW(d), ref_views(d), ref_fan(d) {}
     CanvasConfig cfg;
     std::vector<CanvasTile> tiles;
-    // size, half: of the sinogram (with a reference as wide as its field reaches); out_size, out_half: of the canvas,
-    // which sits `margin` columns inside the sinogram
-    int NG = 0, size = 0, half = 0, out_size = 0, out_half = 0, margin = 0, n = 0, stride = 0, n_slices = 0;
+    // The sinogram may include a wider reference. grid_half and out_half
+    // are the padded and requested half fields in output pixels.
+    int NG = 0, size = 0, half = 0, out_size = 0, out_half = 0, grid_half = 0, n = 0, stride = 0, n_slices = 0;
+    double pixel_step = 1;  // output pitch in detector bins
     std::vector<double> ref_part;    // per slice: the parts of the reference's rows added so far (1 when whole)
     std::vector<double> ref_air;
     // the tiles' rows are kept until the slice is made: to compare them with each other, or with a reference
@@ -88,6 +90,9 @@ struct MosaicCanvas::Impl {
     std::unique_ptr<FourierFilter> ramp;
     BackprojectParams bp;
     int degree = 0;
+    int fourier_taps = 0, fourier_width = 0, fourier_height = 0;
+    bool fourier_roi = false;
+    std::unique_ptr<projection::kernel::spectral::Plan> fourier;
     std::vector<int> sub;            // the angles compared for the levels
     struct Kept {                    // of one tile in one slice, until the slice is made
         bool have = false;
@@ -128,7 +133,12 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
     Impl& I = *impl_;
     if (tiles.empty()) throw Error("mosaic canvas: no tiles");
     if (config.n_angles < 2) throw Error("mosaic canvas: a turn needs at least two angles");
-    if (!(config.pixel_size_m > 0)) throw Error("mosaic canvas: no pixel size");
+    if (!(std::isfinite(config.pixel_size_m) && config.pixel_size_m > 0)) throw Error("mosaic canvas: no pixel size");
+    if (config.output_pixel_size_m != 0) {
+        I.pixel_step = config.output_pixel_size_m / config.pixel_size_m;
+        if (!(I.pixel_step > 0 && I.pixel_step <= 1))
+            throw Error("mosaic canvas: output_pixel_size_m must be positive and no larger than the detector pitch");
+    }
     if (config.bp_oversample < 1 || config.bp_oversample > 8) throw Error("bp_oversample must be 1..8");
     if (config.anchor < 0 || config.anchor >= static_cast<int>(tiles.size())) throw Error("mosaic canvas: the anchor is not one of the tiles");
     if (config.rebin_kernel != "two_pass" && config.rebin_kernel != "linear" && config.rebin_kernel != "lanczos3" && config.rebin_kernel != "measured" && config.rebin_kernel != "exposure")
@@ -169,11 +179,13 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
     }
     I.tiles = std::move(tiles);
     I.NG = I.cfg.n_angles;
-    I.out_half = I.cfg.half > 0 ? I.cfg.half : static_cast<int>(std::ceil(reach)) + 1;
-    I.cfg.half = I.out_half;
+    if (I.cfg.half <= 0) I.cfg.half = static_cast<int>(std::ceil(reach)) + 1;
+    I.half = std::max(I.cfg.half, ref.cols ? static_cast<int>(std::ceil(ref_reach)) + 1 : 0);
+    if (I.half / I.pixel_step > (std::numeric_limits<int>::max() - 1) / 2)
+        throw Error("mosaic canvas: output grid is too large");
+    I.grid_half = static_cast<int>(std::floor(I.half / I.pixel_step));
+    I.out_half = static_cast<int>(std::floor(I.cfg.half / I.pixel_step));
     I.out_size = 2 * I.out_half + 1;
-    I.half = std::max(I.out_half, ref.cols ? static_cast<int>(std::ceil(ref_reach)) + 1 : 0);
-    I.margin = I.half - I.out_half;
     I.size = 2 * I.half + 1;
     I.stride = shift_row_stride(I.n);
     // the weight's fall at either end of a tile's rows
@@ -188,7 +200,15 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
     I.rg = ramp_geometry(I.size, I.NG, static_cast<float>(I.half), 1, false, I.measured());
     I.rg_half = I.rg;
     I.rg_half.n_proj = I.NG / 2;
-    I.ramp = make_fourier_filter(I.cfg.device, ramp_filter_spec(I.rg, ramp_scale(I.NG, false), I.cfg.ramp_filter_name, I.cfg.ramp_filter_par));
+    auto ramp = ramp_filter_spec(I.rg, ramp_scale(I.NG, false), I.cfg.ramp_filter_name, I.cfg.ramp_filter_par);
+    if (!I.cfg.ramp_gain.empty()) {
+        const auto gain = projection::kernel::spectral::sample_gain(I.cfg.ramp_gain, ramp.filter.size());
+        for (std::size_t k = 0; k < gain.size(); ++k) {
+            ramp.filter[k] *= gain[k];
+            if (!std::isfinite(ramp.filter[k])) throw Error("mosaic canvas: ramp gain overflow");
+        }
+    }
+    I.ramp = make_fourier_filter(I.cfg.device, ramp);
     if (I.cfg.rebin_angles && I.cfg.rebin_kernel == "exposure" && I.tiles.size() > 1 &&
         std::all_of(I.tiles.begin(), I.tiles.end(), [](const CanvasTile& t) { return t.exposure_gate_rad > 0; })) {
         if (!(I.cfg.exposure_fade > 0)) throw Error("mosaic canvas: expected a positive regional taper");
@@ -200,9 +220,15 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
     I.bp.center = static_cast<float>(I.half);
     I.bp.scale = static_cast<float>(1.0 / (I.cfg.pixel_size_m * 1e2));
     I.bp.clip_outer_circle = false;
-    I.bp.interp = interp_from_name(I.cfg.bp_interp);
-    I.bp.u_scale = static_cast<float>(I.cfg.bp_oversample);
-    I.degree = interp_core::spline_degree(I.bp.interp);
+    I.fourier_roi = I.cfg.bp_interp == "fourier4_roi" || I.cfg.bp_interp == "fourier6_roi";
+    if (I.fourier_roi || I.cfg.bp_interp == "fourier4" || I.cfg.bp_interp == "fourier6") {
+        I.fourier_taps = I.cfg.bp_interp.starts_with("fourier4") ? 4 : 6;
+    } else {
+        if (I.pixel_step != 1) throw Error("mosaic canvas: a finer output pitch requires a Fourier backprojector");
+        I.bp.interp = interp_from_name(I.cfg.bp_interp);
+        I.bp.u_scale = static_cast<float>(I.cfg.bp_oversample);
+        I.degree = interp_core::spline_degree(I.bp.interp);
+    }
     for (int g = 0; g < I.NG; g += std::max(1, I.cfg.level_step)) I.sub.push_back(g);
 }
 
@@ -1016,7 +1042,9 @@ void MosaicCanvas::Impl::filter(int y, float* Gy, float* Wy, Array<float>& filte
     const std::size_t all = static_cast<std::size_t>(NG) * size, bp_samples = static_cast<std::size_t>(bp_views) * size;
     pad.ensure(static_cast<std::size_t>(NG) * rg.npad);
     filtered.ensure(bp_samples);
-    up.ensure(bp_samples * os);
+    // The measured path also uses this workspace for the unscaled support.
+    if (!fourier_taps) up.ensure(bp_samples * os);
+    else if (measured()) up.ensure(bp_samples);
     if (measured()) {
         opposite.put(M.opposite.data(), NG);
         float* completed = filtered.data();
@@ -1074,6 +1102,18 @@ void MosaicCanvas::Impl::project(int y, SliceRoi R, const float* filtered, Array
     const int bp_views = static_cast<int>(M.angles.size()), os = cfg.bp_oversample;
     const int ny = R.y1 - R.y0, nx = R.x1 - R.x0;
     image.ensure(static_cast<std::size_t>(ny) * nx);
+    if (fourier_taps) {
+        const int side = 2 * grid_half + 1;
+        const int w = fourier_roi ? nx : side, h = fourier_roi ? ny : side;
+        if (!fourier || w != fourier_width || h != fourier_height) {
+            fourier.reset();
+            fourier = projection::kernel::spectral::make_slice(size, bp_views, cfg.device, fourier_taps, w, h, side, pixel_step);
+            fourier_width = w;
+            fourier_height = h;
+        }
+        fourier->slice(M.angles, filtered, bp.scale, image.data(), R.x0, R.y0, nx, ny);
+        return;
+    }
     BackprojectParams bp = this->bp;
     bp.x0 = R.x0, bp.y0 = R.y0;
     const float* rows = detail::fbp_rows(cfg.device, filtered, up.data(), bp_views, size, os, degree);
@@ -1089,13 +1129,13 @@ void MosaicCanvas::Impl::exposure_regions(int y, SliceRoi output) {
     for (std::size_t k = 0; k < tiles.size(); ++k) {
         if (!aligned[k].have) continue;
         const auto& t = tiles[k];
-        const double radius = std::max(t.rot_center, t.cols - 1 - t.rot_center);
-        const double x = half + t.ax, y0 = half + t.ay;
+        const double radius = std::max(t.rot_center, t.cols - 1 - t.rot_center) / pixel_step;
+        const double x = grid_half + t.ax / pixel_step, y0 = grid_half + t.ay / pixel_step;
         const double dx = std::clamp(x, double(output.x0), double(output.x1 - 1)) - x;
         const double dy = std::clamp(y0, double(output.y0), double(output.y1 - 1)) - y0;
         if (dx * dx + dy * dy >= radius * radius) continue;
         focuses.push_back(k);
-        footprints.push_back({x, y0, radius, std::min(radius, cfg.exposure_fade)});
+        footprints.push_back({x, y0, radius, std::min(radius, cfg.exposure_fade / pixel_step)});
         regions.push_back({std::max(output.x0, int(std::ceil(x - radius))), std::min(output.x1, int(std::floor(x + radius)) + 1),
                            std::max(output.y0, int(std::ceil(y0 - radius))), std::min(output.y1, int(std::floor(y0 + radius)) + 1)});
     }
@@ -1165,27 +1205,30 @@ void MosaicCanvas::slice(int y, float* out, const SliceRoi* roi, CanvasDebug* de
     Impl& I = *impl_;
     if (y < 0 || y >= I.n_slices) throw Error("mosaic canvas: no such slice");
     if (!I.made[static_cast<std::size_t>(y)].done) I.make(y);
-    const int size = I.out_size, m = I.margin;
+    const int size = I.out_size, m = I.grid_half - I.out_half;
     const SliceRoi whole{0, size, 0, size};
     const SliceRoi asked = roi ? *roi : whole;
     if (!(0 <= asked.x0 && asked.x0 < asked.x1 && asked.x1 <= size && 0 <= asked.y0 && asked.y0 < asked.y1 && asked.y1 <= size)) throw Error("mosaic canvas: the region is not inside the canvas");
-    const SliceRoi R{asked.x0 + m, asked.x1 + m, asked.y0 + m, asked.y1 + m};   // in the sinogram's pixels
+    const SliceRoi R{asked.x0 + m, asked.x1 + m, asked.y0 + m, asked.y1 + m};   // in the padded output grid
     const int ny = R.y1 - R.y0, nx = R.x1 - R.x0;
     auto& baseline = I.highpass ? I.ordinary : I.filt;
     I.filter(y, I.slice_of(I.G, y), I.slice_of(I.W, y), baseline, debug);
     I.project(y, R, baseline.data(), I.img);
     if (I.highpass) I.exposure_regions(y, R);
     I.img.get(out, static_cast<std::size_t>(ny) * nx);
+    if (!I.cfg.clip_to_tiles) return;
     // nothing is reconstructed outside the tiles' discs (from each axis to the far end of its rows)
 #pragma omp parallel for schedule(static)
     for (int r = 0; r < ny; ++r) {
         std::vector<std::pair<int, int>> spans;
-        const double Y = R.y0 + r - I.half;
+        const double Y = R.y0 + r - I.grid_half;
         for (const CanvasTile& t : I.tiles) {
-            const double radius = std::max(t.rot_center, t.cols - 1 - t.rot_center), dy = Y - t.ay;
+            const double radius = std::max(t.rot_center, t.cols - 1 - t.rot_center) / I.pixel_step;
+            const double dy = Y - t.ay / I.pixel_step;
             if (std::fabs(dy) > radius) continue;
             const double w = std::sqrt(radius * radius - dy * dy);
-            spans.emplace_back(static_cast<int>(std::ceil(I.half + t.ax - w)) - R.x0, static_cast<int>(std::floor(I.half + t.ax + w)) + 1 - R.x0);
+            const double center = I.grid_half + t.ax / I.pixel_step;
+            spans.emplace_back(static_cast<int>(std::ceil(center - w)) - R.x0, static_cast<int>(std::floor(center + w)) + 1 - R.x0);
         }
         std::sort(spans.begin(), spans.end());
         float* row = out + static_cast<std::size_t>(r) * nx;
@@ -1618,7 +1661,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     // GB10) has no memory of its own: its working set is taken from the host's budget with the host arrays, and its
     // reported free memory (which counts the page cache as used) is not consulted.
     {
-        const std::size_t size = static_cast<std::size_t>(I.canvas->sinogram_size()), image = static_cast<std::size_t>(I.canvas->size());
+        const std::size_t size = static_cast<std::size_t>(I.canvas->sinogram_size());
         const std::size_t ng = static_cast<std::size_t>(I.n_angles);
         const std::size_t sino_bytes = sizeof(float) * ng * size;
         const std::size_t gpu_per_slice = (I.ref ? 4 : 2) * sino_bytes;  // G + W accumulators, and the reference's two
@@ -1648,6 +1691,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         if (I.options.device == Device::CPU) host_per_slice += gpu_per_slice;
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         if (I.options.device == Device::CUDA) {
+            const std::size_t image = static_cast<std::size_t>(I.canvas->size());
             const RampGeometry rg = ramp_geometry(static_cast<int>(size), I.n_angles, static_cast<float>((size - 1) / 2), 1, false, measured_angles);
             const std::size_t pad_bytes = sizeof(float) * ng * static_cast<std::size_t>(rg.npad);
             const std::size_t up_bytes = sino_bytes * static_cast<std::size_t>(std::max(1, c.bp_oversample));

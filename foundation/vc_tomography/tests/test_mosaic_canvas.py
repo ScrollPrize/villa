@@ -36,6 +36,20 @@ def _canvas(device, levels=LEVELS, **kw):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_unmasked_estimate_retains_partial_coverage_for_projection(device):
+    clipped = _canvas(device)
+    other = _canvas(device, clip_to_tiles=False)
+    h = clipped.half
+    roi = (h - 170, h - 110, h - 20, h + 20)
+    a, b = clipped.slice(0, roi=roi), other.slice(0, roi=roi)
+    y, x = np.mgrid[-20:20, -170:-110]
+    covered = np.logical_or.reduce([np.hypot(x - ax, y - ay) <= RC for ax, ay in TILES])
+    assert not a[~covered].any()
+    assert np.isfinite(b).all() and b[~covered].any()
+    np.testing.assert_array_equal(a[covered], b[covered])
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_the_tiles_of_a_mosaic_give_one_slice(device):
     c = _canvas(device)
     assert c.size == 2 * c.half + 1 and c.half == 262          # what the tiles reach: 120 px to the furthest axis, 140 px of its rows, a pixel to spare
@@ -61,6 +75,129 @@ def test_the_tiles_of_a_mosaic_give_one_slice(device):
     roi = (100, 230, 180, 300)
     part, same = c.slice(0, roi=roi), img[roi[2]:roi[3], roi[0]:roi[1]]
     assert np.array_equal(part, same) if device == "cpu" else np.abs(part - same).max() < 1e-7 * img.max()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("interp,limit", [("fourier4", 0.0011), ("fourier6", 0.0003)])
+def test_fourier_canvas_keeps_the_filtered_views_and_crop(device, interp, limit):
+    ref = _canvas(device, clip_to_tiles=False).slice(0, debug=True)
+    c = _canvas(device, bp_interp=interp, clip_to_tiles=False)
+    got = c.slice(0, debug=True)
+    for field in ("angles", "filtered"):
+        np.testing.assert_array_equal(got[field], ref[field])
+    # Five off-axis Gaussians and a center reference test the orientation
+    # and spatial scale across the whole canvas, including its exterior.
+    x, y = got["slice"], ref["slice"]
+    assert np.linalg.norm(x - y) < limit * np.linalg.norm(y)
+    for x0, x1, y0, y1 in [(83, 208, 297, 401), (346, 487, 208, 319), (0, 13, 517, 525)]:
+        actual = c.slice(0, roi=(x0, x1, y0, y1))
+        np.testing.assert_array_equal(actual, x[y0:y1, x0:x1])
+    np.testing.assert_array_equal(c.slice(0), x)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("interp,limit", [("fourier4", .003), ("fourier6", .00005)])
+def test_fourier_canvas_recentered_rectangles(device, interp, limit):
+    reference = _canvas(device, bp_interp=interp, clip_to_tiles=False).slice(0, debug=True)
+    full = reference["slice"]
+    canvas = _canvas(device, bp_interp=interp + "_roi", clip_to_tiles=False)
+    # Move the same grid to different origins, change its size, and return
+    # to the first rectangle. Include a corner and a one-pixel result.
+    boxes = [(83, 208, 297, 401), (148, 273, 74, 178), (346, 487, 208, 319),
+             (148, 422, 138, 392), (0, 13, 517, 525), (272, 273, 242, 243)]
+    for x0, x1, y0, y1 in boxes + boxes[:1]:
+        result = canvas.slice(0, roi=(x0, x1, y0, y1), debug=True)
+        for field in ("filtered", "angles"):
+            np.testing.assert_array_equal(reference[field], result[field])
+        got, expected = result["slice"], full[y0:y1, x0:x1]
+        assert got.shape == expected.shape
+        assert np.linalg.norm(got - expected) < limit * np.linalg.norm(full)
+        if expected.max() > 1:
+            assert np.argmax(got) == np.argmax(expected)
+    np.testing.assert_array_equal(canvas.slice(0), full)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_finer_fourier_grid_preserves_detector_rows_and_density(device):
+    options = dict(bp_interp="fourier6", clip_to_tiles=False)
+    native = _canvas(device, **options)
+    fine = _canvas(device, **options, output_pixel_size_m=PIXEL_M / 2)
+    assert fine.sinogram_size == native.sinogram_size == native.size
+    assert fine.half == 2 * native.half and fine.size == 2 * fine.half + 1
+    a, b = native.slice(0, debug=True), fine.slice(0, debug=True)
+    for field in ("sino", "angles", "weights", "filtered"):
+        np.testing.assert_array_equal(a[field], b[field])
+    error = b["slice"][::2, ::2] - a["slice"]
+    assert np.linalg.norm(error) < 2e-5 * np.linalg.norm(a["slice"])
+    np.testing.assert_array_equal(fine.slice(0, roi=(225, 365, 537, 642)), b["slice"][537:642, 225:365])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("interp", ["fourier4_roi", "fourier6_roi"])
+def test_finer_fourier_off_axis_centres_and_clip(device, interp):
+    step = 4.0 / 8.139
+    canvas = _canvas(device, bp_interp=interp, output_pixel_size_m=step * PIXEL_M)
+    h = canvas.half
+    assert h == int(262 / step)
+    for x, y, amplitude, sigma in BLOBS:
+        i, j = h + round(x / step), h + round(y / step)
+        box = canvas.slice(0, roi=(i - 16, i + 16, j - 14, j + 14))
+        assert np.unravel_index(box.argmax(), box.shape) == (14, 16)
+        density = amplitude / (sigma * np.sqrt(2 * np.pi)) / (PIXEL_M * 100)
+        assert box.max() == pytest.approx(density, rel=.01)
+    exterior = canvas.slice(0, roi=(0, 29, 0, 32))
+    assert not exterior.any()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_finer_fourier_exposure_regions_follow_pixel_pitch(device):
+    tiles = [(24, -9, 2, 41), (24, 9, -3, 41)]
+    angles = (-2 * np.pi * np.arange(48) / 48).astype("f")
+    signals = np.random.default_rng(4930).normal(size=(2, 48, 41)).astype("f")
+
+    def render(pitch):
+        c = _core.MosaicCanvas(48, tiles, PIXEL_M, device=device, levels=False, taper=4,
+                               exposure_gates=[.09, .13], exposure_fade=7., bp_interp="fourier6",
+                               output_pixel_size_m=pitch)
+        assert c.exposure_weighted
+        c.begin(1)
+        for k, signal in enumerate(signals):
+            c.add(k, 0, signal, np.ones_like(signal), angles)
+        return c.slice(0)
+
+    native, fine = render(0.), render(PIXEL_M / 2)
+    assert np.linalg.norm(fine[::2, ::2] - native) < 2e-5 * np.linalg.norm(native)
+
+
+@pytest.mark.parametrize("pitch", [-1., np.nan, np.inf, 2 * PIXEL_M, 1e-300])
+def test_invalid_fourier_output_pitch(pitch):
+    with pytest.raises(ValueError, match="output"):
+        _canvas("cpu", bp_interp="fourier6", output_pixel_size_m=pitch)
+
+
+def test_finer_grid_requires_fourier():
+    with pytest.raises(ValueError, match="Fourier"):
+        _canvas("cpu", bp_interp="linear", output_pixel_size_m=PIXEL_M / 2)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_mosaic_ramp_gain_splits_the_measured_lines(device):
+    def filtered(gain):
+        c = _canvas(device, bp_interp="fourier6_roi", ramp_gain=gain)
+        return c.slice(0, roi=(148, 422, 138, 392), debug=True)
+    original = filtered([])
+    low = filtered([1., .5, 0.])
+    high = filtered([0., 1.])
+    for q in (low, high):
+        np.testing.assert_array_equal(q["sino"], original["sino"])
+        np.testing.assert_array_equal(q["angles"], original["angles"])
+    for field in ("filtered", "slice"):
+        ref = original[field]
+        assert np.linalg.norm(high[field]) > .01 * np.linalg.norm(ref)
+        assert np.linalg.norm(low[field] + high[field] - ref) < 2.e-6 * np.linalg.norm(ref)
+    for gain in ([1.], [0., np.nan], [np.inf, 0.]):
+        with pytest.raises(ValueError, match="finite Fourier gains"):
+            filtered(gain)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -266,13 +403,14 @@ def test_lanczos_retains_angular_modulation_and_exact_views(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_measured_grid_preserves_each_half_and_normalizes_the_full_turn(device):
+@pytest.mark.parametrize("interp", ["linear", "fourier4", "fourier6"])
+def test_measured_grid_preserves_each_half_and_normalizes_the_full_turn(device, interp):
     n, cols = 50, 17
     phase = 2 * np.pi * np.arange(n) / n
     angles = (phase + 0.018 * np.sin(phase)).astype("f")
     c = _core.MosaicCanvas(n, [(8, 0, 0, cols)] * 2, PIXEL_M, device=device,
                            rebin_angles=True, rebin_kernel="measured", levels=False,
-                           ramp_filter_name="none", bp_interp="linear", bp_oversample=1)
+                           ramp_filter_name="none", bp_interp=interp, bp_oversample=1)
     c.begin(2)
     for y in range(2):
         for sign in (-1, 1):
