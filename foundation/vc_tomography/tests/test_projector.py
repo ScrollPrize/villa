@@ -823,6 +823,23 @@ def test_disjoint_slabs_match_zero_filled_volume(device, dz):
     np.testing.assert_allclose(op.forward(x), truth.forward(dense), atol=1e-7)
     np.testing.assert_allclose(op.adjoint(y), truth.adjoint(y)[which], atol=1e-7)
     np.testing.assert_allclose(op.transmission(x), truth.transmission(dense), atol=1e-7)
+    with pytest.raises(ValueError, match="contiguous"):
+        P.joint_reconstruct([P.JointScan(op, y)], gram_steps=3)
+
+
+def test_gram_depth_limit_applies_to_unknowns():
+    a = acquisition(3, 9, 8)
+    d = P.Detector([[0, 0, 0, 0, 0]], (3, 9))
+    grid = P.Grid((65, 5, 9), (-4., -2., -30.))
+    op = P.Projector(a, dict(scans=[dict(axis=4.)]), grid, d, device="cpu")
+    data = [P.JointScan(op, np.ones(d.shape, dtype="f"))]
+    with pytest.raises(ValueError, match="64 depth layers"):
+        P.joint_reconstruct(data, iterations=1, gram_steps=3)
+    with pytest.raises(ValueError, match="64 depth layers"):
+        P.gaussian_lattice_reconstruct(data, 1, iterations=1, gram_steps=3)
+    # The two-voxel lattice has just 33 active layers.
+    result = P.gaussian_lattice_reconstruct(data, 2, iterations=1, gram_steps=3)
+    assert np.isfinite(result["volume"]).all()
 
 
 def test_slab_positions_must_describe_disjoint_volumes():
@@ -1501,7 +1518,8 @@ def test_projector_xy_bin_uses_block_centres_and_exact_mean_transpose(device):
 
 
 @pytest.mark.parametrize("device", tomo.devices())
-def test_joint_helix_different_pitches_match_stacked_least_squares(device):
+@pytest.mark.parametrize("gram_steps", [0, 6])
+def test_joint_helix_different_pitches_match_stacked_least_squares(device, gram_steps):
     rng = np.random.default_rng(4201)
     shape = (2, 4, 5)
     prior = rng.normal(size=shape).astype('f')
@@ -1531,13 +1549,50 @@ def test_joint_helix_different_pitches_match_stacked_least_squares(device):
         w = np.r_[np.full(blocks[0].values.size, gain), weights.ravel()]
         lhs = matrix.T * w
         expected = np.linalg.solve(lhs @ matrix + 4 * np.eye(n), lhs @ y + 4 * prior.ravel())
-        result = P.joint_reconstruct(blocks, initial_volume=prior, iterations=55, ridge=4., ramp_limit=3.)
+        result = P.joint_reconstruct(blocks, initial_volume=prior, iterations=55, ridge=4., ramp_limit=3.,
+                                     gram_steps=gram_steps)
         np.testing.assert_allclose(result["volume"].ravel(), expected, atol=3e-6, rtol=2e-5)
         err = np.square(matrix @ expected - y)
         assert result["training_rms"] == pytest.approx(np.sqrt(np.average(err, weights=w)), abs=2e-6)
         k = blocks[0].values.size
         by_scan = [np.sqrt(np.average(err[i], weights=w[i])) for i in (slice(k), slice(k, None))]
         np.testing.assert_allclose(result["scan_rms"], by_scan, atol=2e-6)
+
+
+@pytest.mark.parametrize("tiles", [(1, 1), (2, 3)])
+def test_joint_gram_binned_fourier_slab(tiles):
+    ac = acquisition(12, 48, 24)
+    ac["scans"][0]["stretches"][0]["rows"] = -.08 * np.arange(24)
+    geo = dict(scans=[dict(axis=23.5)], row_time=.001, divergence=.0001)
+    grid = P.Grid((5, 18, 30), (-15., 9., 2.), spacing=(1., -1., 1.))
+    d = P.Detector([[0, 0, i, 3, 0] for i in range(24)], (5, 48), samples=(2, 2, 1))
+    rng = np.random.default_rng(6200)
+    data = rng.normal(size=d.shape).astype("f")
+    weights = rng.uniform(.2, 2., size=d.shape).astype("f")
+    weights[:, :, 23:26] = 0
+    reference = None
+    for device in tomo.devices():
+        scans = []
+        for b in [1, 3]:
+            plan = P.Projector(ac, geo, grid, d, device=device, xy_bin=b, fourier_groups=list(range(24)))
+            scans.append(P.JointScan(plan, data, weights, 1./b))
+
+        def solve(n):
+            return P.joint_reconstruct(scans, iterations=2, ridge=.03, ramp_limit=16, gram_steps=n,
+                                       gram_tiles=tiles)["volume"]
+
+        plain = solve(0)
+        np.testing.assert_array_equal(plain, solve(1))
+        accelerated = solve(6)
+        assert not np.allclose(plain, accelerated)
+        if reference is None:
+            reference = accelerated
+        else:
+            np.testing.assert_allclose(accelerated, reference, rtol=3.e-5, atol=2.e-5)
+        if tiles == (1, 1):
+            for invalid in [(0, 1), (2, 31)]:
+                with pytest.raises(ValueError, match="Gram"):
+                    P.joint_reconstruct(scans, gram_steps=5, gram_tiles=invalid)
 
 
 @pytest.mark.parametrize("device", tomo.devices())

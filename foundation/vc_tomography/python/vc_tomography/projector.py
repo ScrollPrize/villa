@@ -356,7 +356,8 @@ def gaussian_lattice_grid(grid, pitch):
 
 
 def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge=0., ramp_limit=1.,
-                                 initial_volume=None, log=None, output_grid=None):
+                                 initial_volume=None, log=None, output_grid=None, gram_steps=0, gram_rank=3,
+                                 gram_tiles=(1, 1)):
     """Fit signed strengths on a fixed, overlapping 3D Gaussian lattice.
 
     Pitch is a positive integer in grid voxels. The Gaussian standard
@@ -367,15 +368,22 @@ def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge
     with fourier_gaussian=(width, 0, width, 0, 0, width) and pass the
     original first scan grid as output_grid. The starting and returned
     volumes both use this original grid. Otherwise use voxel plans.
+    With gram_steps > 1, approximate that many inner steps with a fixed
+    Fourier preconditioner coupling the Gaussian layers. gram_rank limits
+    the number of shared spatial filters. gram_tiles=(ny, nx) selects
+    overlapping local models. iterations still counts full
+    projection/backprojection pairs with the supplied plans.
     Scans, weights and returned fields follow joint_reconstruct.
     """
     if pitch is None:
         raise ValueError("pitch must be a positive integer")
     return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit,
-                                              initial_volume, log, pitch, width, output_grid)
+                                              initial_volume, log, pitch, width, output_grid, gram_steps, gram_rank,
+                                              gram_tiles)
 
 
-def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None):
+def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None,
+                      gram_steps=0, gram_rank=3, gram_tiles=(1, 1)):
     """Estimate one volume from JointScan inputs using weighted CGLS.
 
     Each plan maps the same voxel indices into its own acquisition coordinates.
@@ -387,9 +395,15 @@ def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_
     A zero pixel weight excludes even a non-finite observation. Ridge penalizes
     differences from initial_volume (default zero). A ramp_limit above one
     enables the transverse preconditioner on the first plan's grid.
+    For a contiguous voxel slab, gram_steps > 1 folds that many approximate
+    local steps into one fixed depth-coupled preconditioner per iteration.
+    gram_rank limits its number of shared XY filters. gram_tiles=(ny, nx)
+    uses overlapping local models across the field. Each outer step still
+    uses the specified plans to update the measured residual.
     Returns volume, weighted training_rms and one scan_rms per input.
     """
-    return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit, initial_volume, log)
+    return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit, initial_volume, log,
+                                              gram_steps=gram_steps, gram_rank=gram_rank, gram_tiles=gram_tiles)
 
 
 def refine(acq, geometry, grid, train, measurements, *, bounds, held_out=None, weights=None,

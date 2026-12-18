@@ -274,11 +274,12 @@ void bind_projector(nb::module_& m) {
     m.def("projection_gaussian_lattice_grid", &gaussian_lattice_grid, "grid"_a, "pitch"_a);
     m.def("projection_joint_reconstruct", [blocks](const std::vector<Scan>& inputs, int iterations, double ridge, double limit,
             const std::optional<py::HostIn>& initial, const std::optional<py::LogFn>& log,
-            const std::optional<int>& pitch, double width, const Grid* output_grid) {
+            const std::optional<int>& pitch, double width, const Grid* output_grid, int gram_steps, int gram_rank,
+            const std::array<int, 2>& gram_tiles) {
         const auto scans = blocks(inputs);
         py::require(!output_grid || pitch, "output_grid requires a Gaussian lattice");
         const auto dims = shape(output_grid ? *output_grid : scans.front().plan.grid());
-        JointOptions options{iterations, ridge, limit, {}, py::python_log(log)};
+        JointOptions options{iterations, ridge, limit, {}, py::python_log(log), {gram_steps, gram_rank, gram_tiles}};
         if (initial) {
             py::require(py::shape_of(*initial) == dims, "projector: wrong initial volume shape");
             options.initial_volume = {initial->data(), initial->size()};
@@ -295,7 +296,8 @@ void bind_projector(nb::module_& m) {
         out["scan_rms"] = result.scan_rms;
         return out;
     }, "scans"_a, "iterations"_a, "ridge"_a, "ramp_limit"_a, "initial_volume"_a, "log"_a,
-       "pitch"_a = nb::none(), "width"_a = .6, "output_grid"_a = nb::none());
+       "pitch"_a = nb::none(), "width"_a = .6, "output_grid"_a = nb::none(),
+       "gram_steps"_a = 0, "gram_rank"_a = 3, "gram_tiles"_a = std::array<int, 2>{1, 1});
 
     m.def("projection_rays", [](const Acquisition& a, const std::string& text, Table table) {
         const auto v = views(table);

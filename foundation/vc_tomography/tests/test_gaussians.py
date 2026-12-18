@@ -268,6 +268,8 @@ def test_continuous_lattice_solve(device):
     y = rng.normal(size=d.shape).astype("f")
     weights = rng.uniform(.01, 1., d.shape).astype("f")
     scans = [P.JointScan(plan, y, weights)]
+    with pytest.raises(ValueError, match="Gram filtering requires voxel plans"):
+        P.joint_reconstruct(scans, gram_steps=3)
     result = P.gaussian_lattice_reconstruct(scans, pitch, initial_volume=x, iterations=1,
                                             ridge=.03, output_grid=full)
 
@@ -330,7 +332,8 @@ def test_lattice_step_matches_full_orthogonal_projection(device, pitch):
             P.gaussian_lattice_reconstruct(scans, *args)
 
 
-def test_lattice_full_depth_with_mixed_plans():
+@pytest.mark.parametrize("gram_steps", [0, 6])
+def test_lattice_full_depth_with_mixed_plans(gram_steps):
     ac, geom = complex_geometry()
     v = P.Grid((15, 39, 42), (-20., 19., 0.), spacing=(1., -1., 1.), length_unit=.037)
     d = P.Detector(views([2, 10, 19, 25, 39, 44, 50, 57]), (16, 44))
@@ -345,7 +348,7 @@ def test_lattice_full_depth_with_mixed_plans():
         ray = P.Projector(ac, geom, v, d, device=device)
         fourier = P.Projector(ac, geom, v, d, device=device, fourier_groups=list(range(len(d.views))))
         scans = [P.JointScan(ray, y, w, .5), P.JointScan(fourier, fourier.forward(truth))]
-        result = P.gaussian_lattice_reconstruct(scans, 2, iterations=3, ramp_limit=4)
+        result = P.gaussian_lattice_reconstruct(scans, 2, iterations=3, ramp_limit=4, gram_steps=gram_steps)
         volume = result["volume"]
         for i, scan in enumerate(scans):
             diff = scan.plan.forward(volume) - scan.values
@@ -360,3 +363,66 @@ def test_lattice_full_depth_with_mixed_plans():
             q = lattice_basis(size, 2)
             values = np.moveaxis(volume, axis, 0).reshape(size, -1)
             np.testing.assert_allclose(q @ (q.T @ values), values, atol=3.e-6, rtol=2.e-6)
+
+
+@pytest.mark.parametrize("continuous,tiles", [(False, (1, 1)), (False, (2, 3)), (True, (2, 3))])
+def test_gram_steps_use_measured_line_search(continuous, tiles):
+    ac, geom = complex_geometry()
+    v = P.Grid((11, 19, 23), (-11., 9., 2.), spacing=(1., -1., 1.), length_unit=.037)
+    d = P.Detector(views([1, 8, 12, 18, 23, 32, 44, 45, 58]), (16, 44),
+                   samples=(1, 2, 2), exposure=[.9, .7])
+    rng = np.random.default_rng(185)
+    y = rng.normal(size=d.shape).astype("f")
+    weights = rng.uniform(.1, 1., d.shape).astype("f")
+    weights[2] = 0
+    y[2] = np.nan
+    pitch = 2
+    grid = P.gaussian_lattice_grid(v, pitch) if continuous else v
+    spec = dict(fourier_groups=list(range(len(d.views))), fourier_gaussian=(.6, 0, .6, 0, 0, .6))
+    ridge = .005
+    reference = None
+    for device in tomo.devices():
+        plan = P.Projector(ac, geom, grid, d, device=device, **(spec if continuous else {}))
+        scans = [P.JointScan(plan, y, weights, 1.2)]
+
+        def solve(steps, outer=1, rank=3):
+            return P.gaussian_lattice_reconstruct(scans, pitch, iterations=outer, ridge=ridge, ramp_limit=14,
+                                                  gram_tiles=tiles, gram_steps=steps, gram_rank=rank,
+                                                  output_grid=v if continuous else None)
+
+        plain = solve(0)["volume"]
+        np.testing.assert_array_equal(plain, solve(1)["volume"])
+        result = solve(7)
+        x = result["volume"]
+        np.testing.assert_array_equal(x, solve(7)["volume"])
+        assert not np.allclose(x, plain)
+        if reference is None:
+            reference = x
+        else:
+            np.testing.assert_allclose(x, reference, rtol=2.e-5, atol=3.e-5)
+
+        def predicted(a):
+            if continuous:
+                for axis, size in enumerate(v.shape):
+                    inverse = np.linalg.pinv(lattice_columns(size, pitch))
+                    a = np.moveaxis(np.tensordot(inverse, a, (1, axis)), 0, axis)
+            return plan.forward(a.astype("f")).astype("d")
+
+        # The synthesized columns are orthonormal on these short axes.
+        # At the optimum along the proposed direction d/dt L(t*x) = 0.
+        z = predicted(x)
+        w = weights.astype("d") * 1.2
+        obs = np.nan_to_num(y).astype("d")
+        linear = np.sum(z * w * obs)
+        quadratic = np.sum(z * w * z) + ridge * np.sum(x.astype("d")**2)
+        assert linear > 0 and quadratic == pytest.approx(linear, rel=3.e-6)
+        assert result["training_rms"] == pytest.approx(np.sqrt(np.average((z - obs)**2, weights=w)), rel=1.e-6)
+
+        def cost(a):
+            return np.sum(w * (predicted(a) - obs)**2) + ridge * np.sum(a.astype("d")**2)
+
+        assert cost(solve(7, 3)["volume"]) < cost(x) < np.sum(w * obs**2)
+        assert np.isfinite(solve(7, rank=1)["volume"]).all()
+        for steps, rank in [(-1, 3), (2, 0)]:
+            with pytest.raises(ValueError, match="Gram"):
+                solve(steps, rank=rank)

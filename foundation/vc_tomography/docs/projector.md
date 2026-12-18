@@ -536,6 +536,57 @@ transverse boundaries. For a unit-pitch equivalence check, pad the
 field and set `ramp_limit=1`. With voxel plans coarser pitches shrink
 the coefficient arrays but projection still uses the full grid.
 
+#### Local Gram preconditioning for helical slabs
+
+`joint_reconstruct` on voxel plans and `gaussian_lattice_reconstruct` on
+sampled or continuous lattices can use a depth-coupled preconditioner.
+In C++, set `JointOptions::gram` to
+`{.steps = 6, .rank = 3, .tiles = {2, 3}}`. The corresponding Python
+options work on CPU and CUDA.
+
+```python
+options = dict(iterations=2, ridge=.00016, ramp_limit=880,
+               gram_steps=6, gram_rank=3, gram_tiles=(2, 3))
+voxel = P.joint_reconstruct(train_scans, **options)
+sampled = P.gaussian_lattice_reconstruct(train_scans, 2, .6, **options)
+```
+
+Each outer iteration uses the supplied projectors for the weighted
+transpose, forward projection, step length and residual update. A nonzero
+start also requires its initial projection. The Gram model only changes
+the search direction. It is fixed for the duration of a solve. Values of
+`gram_steps` equal to zero (default) or one select the original solver.
+
+For each local model the solver traces the calibrated detector rows past
+the tile centre. It retains the height and signed column scale of each
+exposure sample. Different turns can have different heights. Products of
+the projected profiles include cross terms from averaging subrays before
+squaring. In transverse Fourier space the overlap of two Gaussian profiles
+becomes a product of their transforms, with a phase from the offset.
+The approximation bins the directions and offsets, models the Gaussian
+power shared between lattice aliases and estimates when the angular
+spacing exceeds the Fourier width of one ray chord.
+
+At each frequency, let H denote the resulting small normal matrix across
+depth, including ridge, and p the ordinary capped ramp. The filter is
+`p sum(j=0..m-1) (I - p H / L)^j`, where m is `gram_steps` and L bounds
+the local sampled spectrum of p H. Evaluating this polynomial at setup
+costs no extra measured projection pairs. The solver compresses the
+response into at most `gram_rank` shared XY filters (default three)
+times symmetric depth matrices and applies a positive diagonal safeguard.
+An overlap uses the same window on entry and exit, with squared weights
+summing to one. FFT scratch is reused across planes and tiles.
+
+`gram_tiles=(ny, nx)` defaults to `(1, 1)`. Counts must fit the coefficient
+grid. Use a contiguous slab with at most 64 coefficient layers. A voxel
+solve has one layer per slice. The dense setup table scales quadratically
+in the layer count. More tiles trade additional setup and overlap for a
+closer local approximation to changing illumination and tilt. Sharp masks,
+truncation, sparse angular coverage and rapid motion can all degrade the
+approximation. Compare against the ordinary solver with a matched ramp,
+and check the unfiltered volume on excluded detector exposures. Iteration
+counts, the ramp cap and the example parameters depend on the acquisition.
+
 #### Continuous lattice solve with Fourier plans
 
 For nearly parallel beams the shared-shape Fourier operator can project
