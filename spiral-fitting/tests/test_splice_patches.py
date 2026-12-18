@@ -82,3 +82,27 @@ def test_patch_batches_are_the_patches_load_fit_inputs_materializes(tmp_path, wo
         assert torch.equal(merged[uuid].valid_quad_mask, patch.valid_quad_mask)
         assert np.array_equal(merged[uuid]._sampling_valid_quad_mask_np,
                               patch._sampling_valid_quad_mask_np)
+
+
+def test_patch_batches_read_the_configured_position(tmp_path):
+    """object_store_input_position pins the batches at an earlier position
+    of the store (as it pins a fit's inputs); a patch added since is not
+    read."""
+    pytest.importorskip('vc_object_store')
+    import object_store_inputs as osi
+    from object_store_fixture import fit_config, put_patch, write_walk_store
+    from vc_object_store import ObjectStore
+    path = write_walk_store(tmp_path / 'patches.vcobj')
+    with ObjectStore.open(str(path), read_only=True) as db:
+        status = db.status()
+    position = {'store': str(status['store']), 'generation': str(status['generation']),
+                'commit_sequence': int(status['commit_sequence'])}
+    with ObjectStore.open(str(path), author='editor') as db:
+        put_patch(db, np.full((4, 4, 3), 20.0) + np.arange(4)[:, None, None], (0.25, 0.25),
+                  name='late')
+    config = fit_config(path, input_use_verified_patches=True)
+    assert len(osi.PatchBatches(config, batch_size=10)) == 4
+    pinned = osi.PatchBatches(dict(config, object_store_input_position=position), batch_size=10)
+    assert len(pinned) == 3
+    assert pinned.pins.position.commit_sequence == position['commit_sequence']
+    assert sum(len(patches) for patches, _ in pinned) == 3

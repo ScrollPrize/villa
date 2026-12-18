@@ -16,8 +16,8 @@ changed. The patches may come from a different store than the fit's
 (--object-store) and may be selected by tag (--patch-tags, as
 object_store_patch_tags); they must declare the fit's volume.
 
-The selection is pinned once at the store's head, then read, evaluated and
-spliced --batch-size patches at a time (object_store_inputs.PatchBatches,
+The selection is pinned once at the store's head (or --patch-position), then
+read, evaluated and spliced --batch-size patches at a time (object_store_inputs.PatchBatches,
 satisfaction_metrics.splice_patch_batches), with --workers processes
 materializing batches ahead of the evaluation, so the number of patches is
 not bounded by memory. The outputs are those of one pass over all of them (a
@@ -44,6 +44,9 @@ def build_parser():
     parser.add_argument('--run-tag', default=None)
     parser.add_argument('--patch-tags', nargs='+', default=None,
                         help='also select the active patches carrying any of these tags')
+    parser.add_argument('--patch-position', default=None,
+                        help='read the patch store at this position (JSON {store, generation, '
+                             'commit_sequence}, as splice_inputs.json records it) instead of its head')
     parser.add_argument('--batch-size', type=int, default=20000,
                         help='patches read, evaluated and spliced at a time')
     parser.add_argument('--workers', type=int, default=1,
@@ -51,15 +54,17 @@ def build_parser():
     return parser
 
 
-def splice_config(checkpoint_config, object_store=None, patch_tags=None):
+def splice_config(checkpoint_config, object_store=None, patch_tags=None, position=None):
     """The checkpoint's configuration with the patches switched on: the
-    store and tags given, the fit volume inferred from the selected
-    objects, and the changed surface selection allowed on resume."""
+    store, tags and store position given (else the store's head), the fit
+    volume inferred from the selected objects, and the changed surface
+    selection allowed on resume."""
     from config import Config
     config = Config().as_dict()
     config.update(checkpoint_config)
     config.update({'input_use_verified_patches': True, 'input_disable_patches': False,
-                   'fit_volume_uuid': None, 'object_store_allow_changed_inputs': True})
+                   'fit_volume_uuid': None, 'object_store_allow_changed_inputs': True,
+                   'object_store_input_position': position})
     if object_store is not None:
         config['object_store_location'] = object_store
     if patch_tags is not None:
@@ -96,7 +101,8 @@ def main(argv=None):
         config = fitted_config(checkpoint['resolved_config'])
     except ValueError as error:
         parser.error(str(error))
-    patch_config = splice_config(checkpoint['resolved_config'], args.object_store, args.patch_tags)
+    patch_config = splice_config(checkpoint['resolved_config'], args.object_store, args.patch_tags,
+                                 json.loads(args.patch_position) if args.patch_position else None)
     del checkpoint
     scroll_spec, input_paths = load_input_manifest(args.inputs, cache_directory=args.cache)
     input_paths = replace(input_paths, cache_directory=args.cache)

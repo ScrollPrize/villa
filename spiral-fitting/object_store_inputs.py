@@ -1491,8 +1491,9 @@ def _limit_worker_threads():
 
 
 class PatchBatches:
-    """The patches a configuration selects, pinned once at the store's head
-    and materialized batch by batch, for consumers that never hold them all
+    """The patches a configuration selects, pinned once (at the store's head,
+    or at object_store_input_position, as load_fit_inputs pins a fit's) and
+    materialized batch by batch, for consumers that never hold them all
     (splice_patches.py).
 
     Iterating yields ``(patches, counts)`` (materialize_patches' results)
@@ -1507,11 +1508,8 @@ class PatchBatches:
         self.config = dict(config)
         self.batch_size = int(batch_size)
         self.workers = int(workers)
-        request = _patches_only(request_from_config(self.config))
-        with open_store(self.config, cache_directory=cache_directory) as store:
-            prepared = prepare_position(store, request)
-        self.pins = prepared.pins
-        self.lines = prepared.lines
+        _, self.lines, self.pins = _startup_phase(
+            self.config, _patches_only(request_from_config(self.config)), cache_directory)
 
     @property
     def uuids(self):
