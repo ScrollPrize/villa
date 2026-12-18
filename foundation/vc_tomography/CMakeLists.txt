@@ -6,7 +6,7 @@ option(VC_TOMOGRAPHY_PYTHON "Build the nanobind Python module" ON)
 set(VC_TOMOGRAPHY_CUDA "AUTO" CACHE STRING "Build CUDA kernels: ON, OFF or AUTO")
 set_property(CACHE VC_TOMOGRAPHY_CUDA PROPERTY STRINGS ON OFF AUTO)
 
-set(CMAKE_CXX_STANDARD 20)  # (as vc_reader is); CUDA code stays C++17
+set(CMAKE_CXX_STANDARD 20)  # as vc_reader is, including the 3D projector's CUDA code
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -134,7 +134,18 @@ endif()
 
 if(VC_TOMOGRAPHY_WITH_CUDA)
   file(GLOB VC_TOMOGRAPHY_CUDA_SOURCES CONFIGURE_DEPENDS src/cuda/*.cu)
-  target_sources(vc_tomography PRIVATE ${VC_TOMOGRAPHY_CUDA_SOURCES})
+  # Only the volume projector includes vc_reader's C++20 sampling primitives on-device.
+  set(VC_TOMOGRAPHY_PROJECTORS src/cuda/projector.cu src/cuda/projector_fourier.cu)
+  foreach(projector IN LISTS VC_TOMOGRAPHY_PROJECTORS)
+    list(REMOVE_ITEM VC_TOMOGRAPHY_CUDA_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${projector}")
+  endforeach()
+  add_library(vc_tomography_projector_cuda OBJECT ${VC_TOMOGRAPHY_PROJECTORS})
+  target_include_directories(vc_tomography_projector_cuda PRIVATE include src)
+  target_link_libraries(vc_tomography_projector_cuda PRIVATE vc_reader::reader CUDA::cudart)
+  target_compile_options(vc_tomography_projector_cuda PRIVATE -O3 -lineinfo)
+  target_compile_definitions(vc_tomography_projector_cuda PRIVATE VC_TOMOGRAPHY_WITH_CUDA=1)
+  set_target_properties(vc_tomography_projector_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+  target_sources(vc_tomography PRIVATE ${VC_TOMOGRAPHY_CUDA_SOURCES} $<TARGET_OBJECTS:vc_tomography_projector_cuda>)
   target_compile_definitions(vc_tomography PUBLIC VC_TOMOGRAPHY_WITH_CUDA=1)
   target_compile_options(vc_tomography PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo --extended-lambda>)
   set_target_properties(vc_tomography PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)

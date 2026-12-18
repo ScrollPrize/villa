@@ -17,6 +17,7 @@ Required:
 Optional:
 
 - CUDA toolkit. Built when `nvcc` is on `PATH` (`VC_TOMOGRAPHY_CUDA=AUTO`, the default); `ON` or `OFF` forces it.
+  The 3D projector requires a CUDA compiler with C++20 support for vc_reader's sampling functions.
   Code is compiled for the build machine's GPU; set `-DCMAKE_CUDA_ARCHITECTURES=...` to change that.
 - OpenJPEG 2.5 or newer (`apt install libopenjp2-7-dev`, `brew install openjpeg`), to read frames stored as
   JPEG 2000. Without it such scans are refused. Turn off with `-DVC_TOMOGRAPHY_OPENJPEG=OFF`.
