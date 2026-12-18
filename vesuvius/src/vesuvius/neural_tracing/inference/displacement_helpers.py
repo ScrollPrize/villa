@@ -7,7 +7,7 @@ import torch
 
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.neural_tracing.inference.displacement_tta import run_model_tta
-from vesuvius.neural_tracing.nets.models import load_checkpoint, resolve_checkpoint_path
+from vesuvius.neural_tracing.nets.models import load_checkpoint, resolve_checkpoint_path, torch_load_mapped
 
 
 def _positive_finite_float_or_none(value):
@@ -181,7 +181,7 @@ def load_checkpoint_config(checkpoint_path):
     if checkpoint_path is None:
         raise RuntimeError("checkpoint_path not set; provide a trained rowcol_cond checkpoint.")
     resolved_path = resolve_checkpoint_path(checkpoint_path)
-    checkpoint = torch.load(resolved_path, map_location="cpu", weights_only=False)
+    checkpoint = torch_load_mapped(resolved_path)
     model_config = checkpoint.get("config")
     if model_config is None:
         raise RuntimeError(f"'config' not found in checkpoint: {resolved_path}")
