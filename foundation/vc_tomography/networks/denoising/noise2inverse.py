@@ -27,6 +27,7 @@ projections, whose noise is half of what it was trained on). Run with vc_tomogra
 run_to_uint8.
 """
 import argparse
+import contextlib
 import sys
 import time
 from pathlib import Path
@@ -41,6 +42,25 @@ import torch.nn.functional as F
 SLAB, KEEP, HALO_Z = 64, 48, 8
 SCALE = 10.0     # the slices are per cm (standard deviation about 0.07): the network works on 10 times that
 AMP = {"fp16": torch.float16, "bf16": torch.bfloat16}   # half precision of the convolutions (bf16: fp32's range, 8 bits)
+
+
+def pick_device(name="auto"):
+    """the device named, or for `auto` the first of CUDA, an Apple GPU (MPS) and the CPU that this machine has"""
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def amp(dev, dtype):
+    """the convolutions in half precision on a GPU (CUDA, or an Apple GPU, where fp16 is 2.6 times faster than single
+    precision on a 16 x 128 x 128 block); on the CPU in single precision (half precision there is many times slower)"""
+    if dev.type in ("cuda", "mps"):
+        return torch.autocast(dev.type, dtype=dtype)
+    return contextlib.nullcontext()
 
 
 def block(cin, cout):
@@ -97,7 +117,7 @@ def run_tiled(net, v, tile=256, halo=48):
     assert z % m == 0 and (tile + 2 * halo) % m == 0
     p = F.pad(v[None, None], (halo, halo, halo, halo, 0, 0), mode="reflect")[0, 0]
     out = torch.empty_like(v)
-    with torch.no_grad(), torch.autocast("cuda", dtype=AMP[net.amp]):
+    with torch.no_grad(), amp(dev, AMP[net.amp]):
         for y in range(0, ny, tile):
             for x in range(0, nx, tile):
                 h, w = min(tile, ny - y), min(tile, nx - x)
@@ -117,7 +137,7 @@ def slab_to_uint8(net, vol, k0, k1, lo, hi, dev, tile=256, halo=48):
     stays on the host)"""
     ny, nx = vol.shape[1:]
     out = np.empty((k1 - k0, ny, nx), np.uint8)
-    with torch.no_grad(), torch.autocast("cuda", dtype=AMP[net.amp]):
+    with torch.no_grad(), amp(dev, AMP[net.amp]):
         for y in range(0, ny, tile):
             for x in range(0, nx, tile):
                 h, w = min(tile, ny - y), min(tile, nx - x)
@@ -159,7 +179,7 @@ def run_to_uint8(net, vol, lo, hi, dev, log=None):
 
 
 def train(a):
-    dev = torch.device("cuda")
+    dev = pick_device(a.device)
     torch.manual_seed(0)
     np.random.seed(0)
     slabs = []
@@ -183,7 +203,9 @@ def train(a):
     if a.watch:
         u, v, _, _ = pair(a.watch)
         watch = tuple(torch.from_numpy(x[:, 384:640, 384:640].copy()).to(dev) for x in (u, v))
-    net = UNet3d(a.width, a.scales).to(dev).to(memory_format=torch.channels_last_3d)
+    # (channels last: faster convolutions on CUDA; on an Apple GPU slower, 0.49 s against 0.35 s for a 16 x 128 x 128 block)
+    layout = torch.channels_last_3d if dev.type == "cuda" else torch.contiguous_format
+    net = UNet3d(a.width, a.scales).to(dev).to(memory_format=layout)
     net.amp = a.amp
     if a.init:   # start from a trained network of the same size (another scan's)
         net.load_state_dict(load_net(a.init, dev).state_dict())
@@ -191,7 +213,7 @@ def train(a):
         print("starting from %s" % a.init, flush=True)
     print("network: %d parameters" % sum(p.numel() for p in net.parameters()), flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=0.0)
-    scaler = torch.amp.GradScaler("cuda", enabled=a.amp == "fp16")   # (bf16 has the range of single precision: nothing to scale)
+    scaler = torch.amp.GradScaler(dev.type, enabled=a.amp == "fp16" and dev.type != "cpu")   # (bf16 has the range of single precision: nothing to scale; the CPU trains in single precision)
     pz, pp, bs = a.patch_z, a.patch, a.batch
     budget = a.minutes * 60.0
     t0, step, run, skipped = time.time(), 0, None, 0
@@ -216,9 +238,9 @@ def train(a):
                 x, y = x.transpose(1, 2), y.transpose(1, 2)
             xs.append(x)
             ys.append(y)
-        x = (torch.stack(xs).to(dev)[:, None] * SCALE).contiguous(memory_format=torch.channels_last_3d)
+        x = (torch.stack(xs).to(dev)[:, None] * SCALE).contiguous(memory_format=layout)
         y = torch.stack(ys).to(dev)[:, None] * SCALE
-        with torch.autocast("cuda", dtype=AMP[a.amp]):
+        with amp(dev, AMP[a.amp]):
             loss = F.mse_loss(net(x).float(), y)
         opt.zero_grad(set_to_none=True)
         if torch.isfinite(loss):
@@ -257,7 +279,7 @@ def train(a):
 
 
 def apply(a):
-    dev = torch.device("cuda")
+    dev = pick_device(a.device)
     net = load_net(a.model, dev)
     z = np.load(a.block)
     t = time.time()
@@ -279,7 +301,7 @@ def apply(a):
 def slices(a):
     """the network on `full` of a slab, some of its slices written as TIFF (float32, and uint8 in the window given)"""
     import tifffile
-    dev = torch.device("cuda")
+    dev = pick_device(a.device)
     net = load_net(a.model, dev)
     z = np.load(a.block)
     v = torch.from_numpy(z[a.key])
@@ -329,6 +351,8 @@ def main():
     q.add_argument("--name", required=True)
     q.add_argument("--slices", type=int, nargs="+", required=True, help="places in the slab (0: its first height)")
     q.add_argument("--window", type=float, nargs=2, required=True, help="the uint8 files' window (per cm)")
+    for s in (t, p, q):
+        s.add_argument("--device", default="auto", help="cuda, mps, cpu, or auto: the first of these that the machine has")
     a = ap.parse_args()
     return {"train": train, "apply": apply, "slices": slices}[a.cmd](a)
 

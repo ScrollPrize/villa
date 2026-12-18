@@ -1,5 +1,5 @@
-"""networks/denoising: the network's tiling, slabs and runs of slices. Needs PyTorch (`uv sync --extra denoise`; skipped
-without it); on the host, small sizes."""
+"""networks/denoising: the network's tiling, slabs and runs of slices, and its device. Needs PyTorch (`uv sync --extra
+denoise`; skipped without it); on the host (and on CUDA or an Apple GPU where there is one), small sizes."""
 import importlib.util
 from pathlib import Path
 
@@ -102,3 +102,79 @@ def test_saved_network_loads_with_its_size_and_the_first_models_layer_names(tmp_
     torch.save(dict(state=state, width=4), tmp_path / "old.pt")
     with torch.no_grad():
         assert torch.equal(n2i.load_net(tmp_path / "old.pt", torch.device("cpu"))(x), want)
+
+
+def devices():
+    """the devices the network can run on here: the CPU, and CUDA or an Apple GPU where there is one"""
+    out = ["cpu"]
+    if torch.cuda.is_available():
+        out.append("cuda")
+    if torch.backends.mps.is_available():
+        out.append("mps")
+    return out
+
+
+def test_auto_device_is_cuda_then_an_apple_gpu_then_the_cpu(monkeypatch):
+    for cuda, mps, want in ((True, True, "cuda"), (False, True, "mps"), (False, False, "cpu")):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
+        assert n2i.pick_device("auto").type == want
+    assert n2i.pick_device("cpu").type == "cpu"
+
+
+def test_the_cpu_runs_in_single_precision():
+    # (half precision on the CPU is many times slower; a GPU runs the precision the network was trained in)
+    net = random_net()
+    assert net.amp == "bf16"
+    x = torch.randn(1, 1, 8, 16, 16)
+    with torch.no_grad():
+        want = net(x)
+        with n2i.amp(torch.device("cpu"), n2i.AMP[net.amp]):
+            got = net(x)
+    assert got.dtype == torch.float32 and torch.equal(got, want)
+
+
+def save_slab(path, seed, n=(8, 64, 64)):
+    """a slab as reconstruct_block.py writes it: a sample and, in its halves, independent noise"""
+    rng = np.random.default_rng(seed)
+    sample = rng.normal(0, 0.05, n).astype(np.float32)
+    even, odd = (sample + rng.normal(0, 0.02, n).astype(np.float32) for _ in range(2))
+    np.savez(path, even=even, odd=odd, full=(even + odd) / 2, heights=np.arange(n[0]), roi=np.array([0, n[2], 0, n[1]]),
+             filters="none", backprojector="test")
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_train_and_apply_on_each_device(dev, tmp_path, monkeypatch):
+    """train, apply and slices run on the device asked for (on a machine without CUDA they used to stop at the first
+    line: the device was always `cuda`)"""
+    save_slab(tmp_path / "a.npz", 0)
+    save_slab(tmp_path / "t.npz", 1)
+
+    def run(*args):
+        monkeypatch.setattr("sys.argv", ["noise2inverse.py", *map(str, args)])
+        n2i.main()
+
+    run("train", "--slabs", tmp_path / "a.npz", "--out", tmp_path / "net", "--width", 4, "--scales", 2, "--patch", 16,
+        "--patch_z", 8, "--batch", 2, "--minutes", 0.02, "--report", 10 ** 9, "--device", dev)
+    saved = torch.load(tmp_path / "net" / "model.pt", map_location="cpu")
+    assert saved["steps"] > 0 and all(torch.isfinite(v).all() for v in saved["state"].values())
+    run("apply", "--model", tmp_path / "net" / "model.pt", "--block", tmp_path / "t.npz", "--out", tmp_path / "out.npz",
+        "--device", dev)
+    out = np.load(tmp_path / "out.npz")
+    assert out["even"].shape == (8, 64, 64) and np.isfinite(out["full_direct"]).all()
+    run("slices", "--model", tmp_path / "net" / "model.pt", "--block", tmp_path / "t.npz", "--out", tmp_path / "tif",
+        "--name", "t", "--slices", 0, "--window", -0.2, 0.2, "--device", dev)
+    assert (tmp_path / "tif" / "h+0000_t_uint8.tif").exists()
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no Apple GPU")
+def test_apple_gpu_agrees_with_the_cpu():
+    # the GPU in the network's half precision (fp16 here) against the CPU in single precision
+    net = random_net(seed=2)
+    net.amp = "fp16"
+    v = torch.randn(8, 80, 72)
+    cpu = n2i.run_tiled(net, v, tile=32, halo=16)
+    gpu = n2i.run_tiled(net.to("mps"), v.to("mps"), tile=32, halo=16).cpu()
+    change = float((cpu - v).abs().max())
+    assert change > 0.01
+    assert float((gpu - cpu).abs().max()) < 1e-2 * change

@@ -26,6 +26,10 @@ uv sync --python 3.12 --extra test --extra denoise
 
 Every script runs in this one environment.
 
+`train`, `apply` and `slices` run on CUDA, an Apple GPU (MPS) or the CPU: `--device auto` (the default) takes the
+first of these that the machine has. A GPU runs the convolutions in the network's half precision (`--amp`); the CPU
+runs them in single precision. `masked_volume.py` reconstructs on CUDA and needs it.
+
 ## 1. Make training pairs
 
 A pair is two reconstructions of the same slices with independent noise. There are two ways to make one.
