@@ -40,7 +40,7 @@ def main(argv=None):
                            help=f'relative tolerance for --resolution (default {DEFAULT_RESOLUTION_REL_TOL})')
             p.add_argument('--resolve', action='store_true', help='verify candidates against storage headers')
     args = parser.parse_args(argv)
-try:
+    try:
         if getattr(args, 'resolve', False) and args.resolution is None:
             raise ValueError('--resolve requires --resolution')
         if getattr(args, 'rel_tol', None) is not None and args.resolution is None:
