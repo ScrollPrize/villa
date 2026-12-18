@@ -6,7 +6,7 @@ from vc_reader import images
 import numpy as np
 import torch
 
-from common import load_unet, unet_infer_tiled
+from common import default_inference_device, load_unet, unet_infer_tiled
 
 
 def _list_tiff_files(in_dir: Path) -> List[Path]:
@@ -82,9 +82,7 @@ def batch_unet_tiled_infer(
 	out_dir = out_dir.resolve()
 	_ensure_out_dir(out_dir)
 
-	if device is None:
-		device = "cuda" if torch.cuda.is_available() else "cpu"
-	torch_device = torch.device(device)
+	torch_device = default_inference_device() if device is None else torch.device(device)
 
 	model = load_unet(
 		device=torch_device,
@@ -169,7 +167,7 @@ def main() -> None:
 		"--device",
 		type=str,
 		default=None,
-		help='Device string for inference, e.g. "cuda" or "cpu". Defaults to CUDA if available.',
+		help='Device string for inference, e.g. "cuda", "mps" or "cpu". Defaults to CUDA, else MPS, else CPU.',
 	)
 	parser.add_argument(
 		"--img-step",

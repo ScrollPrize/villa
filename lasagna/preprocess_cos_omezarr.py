@@ -133,9 +133,9 @@ except ImportError:
 	)
 
 try:
-	from common import load_unet, unet_infer_tiled
+	from common import default_inference_device, load_unet, unet_infer_tiled
 except ImportError:
-	from lasagna.common import load_unet, unet_infer_tiled
+	from lasagna.common import default_inference_device, load_unet, unet_infer_tiled
 
 
 def _crop_xyzwhd_bounds(*, shape_zyx: tuple[int, int, int], crop_xyzwhd: tuple[int, int, int, int, int, int] | None) -> tuple[int, int, int, int, int, int]:
@@ -421,9 +421,7 @@ def run_preprocess(
 	out_offsets[plane_dim0] = _ds_index(crop_ranges[plane_dim0][0], scaledown)
 	out_offsets[plane_dim1] = _ds_index(crop_ranges[plane_dim1][0], scaledown)
 
-	if device is None:
-		device = "cuda" if torch.cuda.is_available() else "cpu"
-	torch_device = torch.device(device)
+	torch_device = default_inference_device() if device is None else torch.device(device)
 
 	model = load_unet(
 		device=torch_device,
@@ -2495,7 +2493,7 @@ def main(argv: list[str] | None = None) -> int:
 			"\n"
 			"─── predict3d mode ───────────────────────────────────────────────\n"
 			"3D UNet single-pass inference → cos/grad_mag/nx/ny zarr.\n"
-			"Uses CUDA by default when available.\n"
+			"Uses CUDA by default when available, else Apple's MPS.\n"
 			"  preprocess_cos_omezarr.py predict3d [options]\n"
 			"\n"
 			"  --input PATH          Input zarr array (3D ZYX). Required.\n"
@@ -2507,7 +2505,7 @@ def main(argv: list[str] | None = None) -> int:
 			"  --scaledown N         Output downsample factor (default: 4).\n"
 			"  --crop X Y Z W H D   Crop region in absolute input coordinates.\n"
 			"  --pred-dt PATH        Prediction zarr for distance-to-surface channel.\n"
-			"  --device DEV          Device, e.g. cuda or cpu (default: cuda if available).\n"
+			"  --device DEV          Device: cuda, mps or cpu (default: cuda, else mps, else cpu).\n"
 			"  --chunk-z N           Output zarr chunk size along Z (default: 32).\n"
 			"  --chunk-yx N          Output zarr chunk size for Y and X (default: 32).\n"
 			"  --edt-chunk-depth N   EDT chunk depth in Z (default: 256).\n"
@@ -2518,7 +2516,7 @@ def main(argv: list[str] | None = None) -> int:
 	p.add_argument("--input", required=True, help="Input OME-Zarr array path (must be Z,Y,X array).")
 	p.add_argument("--output", required=True, help="Output OME-Zarr group path.")
 	p.add_argument("--unet-checkpoint", required=True, help="UNet checkpoint path (.pt).")
-	p.add_argument("--device", default=None, help='Device, e.g. "cuda" or "cpu" (default: cuda if available).')
+	p.add_argument("--device", default=None, help='Device, e.g. "cuda", "mps" or "cpu" (default: cuda, else mps, else cpu).')
 	p.add_argument("--axis", choices=["z", "y", "x"], default="z",
 		help="Dimension to slice along.")
 	p.add_argument("--crop", "--crop-xyzwhd", dest="crop_xyzwhd", type=int, nargs=6, default=None,
