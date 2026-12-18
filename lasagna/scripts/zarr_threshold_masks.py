@@ -10,23 +10,38 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
-from vc_reader import images
-from vc_reader.reader import ZarrGroup, ZarrReader, ZarrWriter, open_group, open_node, open_zarr
 import torch
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
 
 _LASAGNA_DIR = Path(__file__).resolve().parents[1]
 if str(_LASAGNA_DIR) not in sys.path:
     sys.path.insert(0, str(_LASAGNA_DIR))
 
-from lasagna_volume import LASAGNA_VOLUME_VERSION, LasagnaVolume
-from omezarr_pyramid import (
-    build_normal_omezarr_pyramid,
-    build_scalar_omezarr_pyramid,
-    clear_coarser_levels,
-    print_progress as _print_progress,
-)
+try:
+    from vc_reader import images
+    from vc_reader.reader import ZarrGroup, ZarrReader, ZarrWriter, open_group, open_node, open_zarr
+    from lasagna_volume import LASAGNA_VOLUME_VERSION, LasagnaVolume
+    from omezarr_pyramid import (
+        build_normal_omezarr_pyramid,
+        build_scalar_omezarr_pyramid,
+        clear_coarser_levels,
+        print_progress as _print_progress,
+    )
+except ImportError:
+    images = None  # type: ignore[assignment]
+    ZarrGroup = ZarrReader = ZarrWriter = None  # type: ignore[assignment,misc]
+    open_group = open_node = open_zarr = None  # type: ignore[assignment]
+    LASAGNA_VOLUME_VERSION = 2
+    LasagnaVolume = None  # type: ignore[assignment,misc]
+    build_normal_omezarr_pyramid = build_scalar_omezarr_pyramid = clear_coarser_levels = None  # type: ignore[assignment]
+
+    def _print_progress(*, prefix: str, done: int, total: int, t0: float) -> None:
+        return None
 
 
 def _parse_z_range(value: str) -> tuple[int, int]:
@@ -261,6 +276,42 @@ def _shift_slices(
     return tuple(dst), tuple(src)
 
 
+def _axis_shift_slices(
+    ndim: int,
+    axis: int,
+    delta: int,
+) -> tuple[tuple[slice, ...], tuple[slice, ...]]:
+    lo = [slice(None)] * ndim
+    hi = [slice(None)] * ndim
+    lo[axis] = slice(0, -delta)
+    hi[axis] = slice(delta, None)
+    return tuple(lo), tuple(hi)
+
+
+def _dilate_1d_uint8_with_scratch(
+    cur: torch.Tensor,
+    nxt: torch.Tensor,
+    *,
+    axis: int,
+    radius: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    size = int(cur.shape[axis])
+    if radius <= 0 or size <= 1 or cur.numel() == 0:
+        return cur, nxt
+    covered = 0
+    ndim = cur.ndim
+    while covered < radius:
+        delta = min(covered + 1, radius - covered)
+        nxt.copy_(cur)
+        if delta < size:
+            sl_lo, sl_hi = _axis_shift_slices(ndim, axis, delta)
+            torch.maximum(nxt[sl_hi], cur[sl_lo], out=nxt[sl_hi])
+            torch.maximum(nxt[sl_lo], cur[sl_hi], out=nxt[sl_lo])
+        cur, nxt = nxt, cur
+        covered += delta
+    return cur, nxt
+
+
 def _uint8_dilate_aniso(
     image: torch.Tensor,
     iterations: int,
@@ -282,20 +333,24 @@ def _uint8_dilate_aniso(
     if radius_z == 0 and radius_y == 0 and radius_x == 0:
         return image
 
-    x = image
-    offsets = [
-        (dz, dy, dx)
-        for dz in range(-radius_z, radius_z + 1)
-        for dy in range(-radius_y, radius_y + 1)
-        for dx in range(-radius_x, radius_x + 1)
-    ]
-    for _ in range(iterations):
-        out = torch.zeros_like(x)
-        for dz, dy, dx in offsets:
-            dst, src = _shift_slices(x.ndim, dz, dy, dx)
-            out[dst] = torch.maximum(out[dst], x[src])
-        x = out
-    return x
+    cur = image.clone()
+    if cur.numel() == 0:
+        return cur
+    nxt = torch.empty_like(cur)
+    ndim = cur.ndim
+    for axis, total_radius in (
+        (ndim - 3, iterations * radius_z),
+        (ndim - 2, iterations * radius_y),
+        (ndim - 1, iterations * radius_x),
+    ):
+        if total_radius > 0:
+            cur, nxt = _dilate_1d_uint8_with_scratch(
+                cur,
+                nxt,
+                axis=axis,
+                radius=total_radius,
+            )
+    return cur
 
 
 def _uint8_dilate(image: torch.Tensor, iterations: int, radius: int = 1) -> torch.Tensor:
@@ -397,19 +452,81 @@ def _build_mask(
     grow_z_iterations = max(0, int(grow_z_iterations))
     grow_xy_iterations = max(0, int(grow_xy_iterations))
     grow_steps = max(grow_z_iterations, grow_xy_iterations)
-    for i in range(grow_steps):
-        rz = 1 if i < grow_z_iterations else 0
-        rxy = 1 if i < grow_xy_iterations else 0
-        expanded = _uint8_dilate_aniso(
-            mask,
-            iterations=1,
-            radius_z=rz,
-            radius_y=rxy,
-            radius_x=rxy,
-        )
-        new_mask = expanded & (1 - mask)
-        mask = mask | (new_mask & low_value)
-        del expanded, new_mask
+    m3 = mask[0, 0]
+    low3 = low_value[0, 0]
+    if grow_steps > 0 and m3.numel() > 0:
+        Z, Y, X = (int(m3.shape[0]), int(m3.shape[1]), int(m3.shape[2]))
+        frontier = m3.clone()
+        z_any = frontier.any(dim=(1, 2))
+        if bool(z_any.any()):
+            y_any = frontier.any(dim=(0, 2))
+            x_any = frontier.any(dim=(0, 1))
+            z_idx = torch.where(z_any)[0]
+            y_idx = torch.where(y_any)[0]
+            x_idx = torch.where(x_any)[0]
+            fz0, fz1 = int(z_idx[0]), int(z_idx[-1]) + 1
+            fy0, fy1 = int(y_idx[0]), int(y_idx[-1]) + 1
+            fx0, fx1 = int(x_idx[0]), int(x_idx[-1]) + 1
+            buf_a = torch.empty_like(m3)
+            buf_b = torch.empty_like(m3)
+
+            for i in range(grow_steps):
+                rz = 1 if i < grow_z_iterations else 0
+                rxy = 1 if i < grow_xy_iterations else 0
+                bz0 = max(0, fz0 - rz)
+                bz1 = min(Z, fz1 + rz)
+                by0 = max(0, fy0 - rxy)
+                by1 = min(Y, fy1 + rxy)
+                bx0 = max(0, fx0 - rxy)
+                bx1 = min(X, fx1 + rxy)
+                sub = (slice(bz0, bz1), slice(by0, by1), slice(bx0, bx1))
+
+                src_sub = frontier[sub]
+                cur_sub = buf_a[sub]
+                tmp_sub = buf_b[sub]
+                cur_sub.copy_(src_sub)
+
+                if rxy > 0 and (bx1 - bx0) > 1:
+                    tmp_sub.copy_(cur_sub)
+                    torch.maximum(tmp_sub[:, :, 1:], cur_sub[:, :, :-1], out=tmp_sub[:, :, 1:])
+                    torch.maximum(tmp_sub[:, :, :-1], cur_sub[:, :, 1:], out=tmp_sub[:, :, :-1])
+                    cur_sub, tmp_sub = tmp_sub, cur_sub
+
+                if rxy > 0 and (by1 - by0) > 1:
+                    tmp_sub.copy_(cur_sub)
+                    torch.maximum(tmp_sub[:, 1:, :], cur_sub[:, :-1, :], out=tmp_sub[:, 1:, :])
+                    torch.maximum(tmp_sub[:, :-1, :], cur_sub[:, 1:, :], out=tmp_sub[:, :-1, :])
+                    cur_sub, tmp_sub = tmp_sub, cur_sub
+
+                if rz > 0 and (bz1 - bz0) > 1:
+                    tmp_sub.copy_(cur_sub)
+                    torch.maximum(tmp_sub[1:, :, :], cur_sub[:-1, :, :], out=tmp_sub[1:, :, :])
+                    torch.maximum(tmp_sub[:-1, :, :], cur_sub[1:, :, :], out=tmp_sub[:-1, :, :])
+                    cur_sub, tmp_sub = tmp_sub, cur_sub
+
+                torch.bitwise_and(cur_sub, low3[sub], out=cur_sub)
+                m_sub = m3[sub]
+                torch.gt(cur_sub, m_sub, out=tmp_sub)
+                torch.bitwise_or(m_sub, tmp_sub, out=m_sub)
+                src_sub.copy_(tmp_sub)
+
+                z_any_sub = src_sub.any(dim=(1, 2))
+                if not bool(z_any_sub.any()):
+                    break
+                y_any_sub = src_sub.any(dim=(0, 2))
+                x_any_sub = src_sub.any(dim=(0, 1))
+                z_idx = torch.where(z_any_sub)[0]
+                y_idx = torch.where(y_any_sub)[0]
+                x_idx = torch.where(x_any_sub)[0]
+                fz0 = bz0 + int(z_idx[0])
+                fz1 = bz0 + int(z_idx[-1]) + 1
+                fy0 = by0 + int(y_idx[0])
+                fy1 = by0 + int(y_idx[-1]) + 1
+                fx0 = bx0 + int(x_idx[0])
+                fx1 = bx0 + int(x_idx[-1]) + 1
+            del buf_a, buf_b, src_sub, cur_sub, tmp_sub, m_sub
+        del frontier
+    del m3, low3
 
     mask = _uint8_dilate_aniso(
         mask,
