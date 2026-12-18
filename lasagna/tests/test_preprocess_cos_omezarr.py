@@ -2409,5 +2409,33 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				server.server_close()
 
 
+class ValidateLocalOutputTests(unittest.TestCase):
+	def test_rejects_output_that_would_replace_an_input(self):
+		from preprocess_cos_omezarr import _validate_local_output
+
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			volume = root / "scan" / "volume.zarr"
+			volume.mkdir(parents=True)
+			(root / "link.zarr").symlink_to(volume, target_is_directory=True)
+			for output in (volume, root / "link.zarr", root / "scan", root):
+				with self.subTest(output=str(output)):
+					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+						_validate_local_output(str(output), str(volume))
+
+	def test_allows_separate_or_missing_outputs(self):
+		from preprocess_cos_omezarr import _validate_local_output
+
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			volume = root / "scan" / "volume.zarr"
+			volume.mkdir(parents=True)
+			other = root / "out" / "cos.zarr"
+			other.mkdir(parents=True)
+			_validate_local_output(str(other), str(volume))
+			_validate_local_output(str(root / "missing.zarr"), str(volume), None)
+			_validate_local_output(str(other), "s3://bucket/volume.zarr")
+
+
 if __name__ == "__main__":
 	unittest.main()

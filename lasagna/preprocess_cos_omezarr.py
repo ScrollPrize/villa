@@ -40,6 +40,7 @@ except ImportError:
 import torch
 import vc_reader
 from vc_reader.reader import ZarrWriter, create_group, open_zarr
+from vc_reader.reader.auth import is_remote
 
 try:
 	from input_level import (
@@ -354,6 +355,25 @@ def _pyrdown2d(arr: np.ndarray, *, factor: int) -> np.ndarray:
 	return out
 
 
+def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
+	if is_remote(os.fspath(output_path)):
+		return
+	try:
+		destination_stat = Path(output_path).stat()
+	except FileNotFoundError:
+		return
+
+	for input_path in input_paths:
+		if input_path is None or is_remote(os.fspath(input_path)):
+			continue
+		source = Path(input_path).resolve()
+		# Overwrite can remove an ancestor. Compare filesystem identity for case aliases.
+		if source.exists() and any(
+			os.path.samestat(path.stat(), destination_stat) for path in (source, *source.parents)
+		):
+			raise ValueError(f"output {output_path} would overwrite the input {input_path}")
+
+
 def run_preprocess(
 	*,
 	input_path: str,
@@ -370,6 +390,7 @@ def run_preprocess(
 	chunk_yx: int,
 	measure_cuda_timings: bool = False,
 ) -> None:
+	_validate_local_output(output_path, input_path)
 	a_in = open_zarr(input_path)
 	sh = tuple(int(v) for v in a_in.shape)
 	if len(sh) != 3:
@@ -2377,6 +2398,7 @@ def run_integrate_directions(
 
 	Output channels: [cos, grad_mag, nx, ny] (pred_dt appended if given)
 	"""
+	_validate_local_output(output_path, z_volume_path, y_volume_path, x_volume_path, pred_dt_path)
 	z_vol = open_zarr(z_volume_path)
 	z_shape = tuple(int(v) for v in z_vol.shape)
 	if len(z_shape) != 4 or z_shape[0] != 5:
