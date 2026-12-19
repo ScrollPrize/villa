@@ -6,11 +6,56 @@
 #include <random>
 #include <vector>
 #include "common/projector_core.hpp"
+#include "common/gaussian_profile.hpp"
 #include "common/projector_plan.hpp"
 #include "core/gaussian_gram.hpp"
 #include "vc_tomography/projection_matching.hpp"
 #include "vc_tomography/gaussians.hpp"
 #include "vc_tomography/detector_response.hpp"
+
+static bool check_gaussian_derivatives(vc_tomography::projection::kernel::Ray ray) {
+    using namespace vc_tomography::projection;
+    using namespace kernel::gauss;
+    const Component c{{{-.36, 6.8, 4.9, 7.2, 1., .25, 2., -.125, .375, .5}},
+                      {1., -.125, .5, .34375, -.375, 2.}};
+    const Vector spacing{1.2, -.75, 1.65};
+    kernel::Differential f{};
+    Gaussian object{};
+    differentiate_line(c, ray, spacing, .17*sqrt_tau, 0., f, object);
+    const auto value = [&](int j, double step) {
+        auto g = c.g;
+        auto r = ray;
+        if (j < 3) r.p[j] += step;
+        else if (j < 6) r.d[j-3] += step;
+        else if (j == 6) g.v[0] += step;
+        else {
+            // u or B has one nonzero entry. Move by L*u or L*B.
+            constexpr int row[] = {0, 1, 2, 0, 1, 1, 2, 2, 2};
+            constexpr int col[] = {-1, -1, -1, 0, 0, 1, 0, 1, 2};
+            const auto at = [](int i, int k) { return 4+i*(i+1)/2+k; };
+            const int a = row[j-7], b = col[j-7];
+            for (int i = a; i < 3; ++i) g.v[b < 0 ? 1+i : at(i,b)] += c.g.v[at(i,a)]*step;
+        }
+        const auto solve = [&](Vector v) {
+            const double x = v.x/g.v[4], y = (v.y-g.v[5]*x)/g.v[6];
+            return Vector{x, y, (v.z-g.v[7]*x-g.v[8]*y)/g.v[9]};
+        };
+        const Vector p = solve(vec(r.p) - vec(g.v+1)), d = solve(vec(r.d));
+        const Vector ds{spacing.x*r.d[0], spacing.y*r.d[1], spacing.z*r.d[2]};
+        const double q = p.norm2() - p.dot(d)*p.dot(d)/d.norm2();
+        return g.v[0]*.17*sqrt_tau*std::sqrt(ds.norm2()/d.norm2())*std::exp(-.5*q);
+    };
+    if (std::abs(f.value - value(0,0)) > 1.e-13) return false;
+    for (int j = 0; j < 16; ++j) {
+        const double diff = (value(j, 1.e-6) - value(j, -1.e-6)) / 2.e-6;
+        const double deriv = j < 3 ? f.gradient.p[j] : j < 6 ? f.gradient.d[j-3] : object.v[j-6];
+        if (std::abs(diff - deriv) > 1.e-8) {
+            std::cerr << "Gaussian derivative " << j << " analytic " << deriv << " numeric " << diff << '\n';
+            return false;
+        }
+    }
+    return true;
+}
 
 static bool check_profile_in_place() {
     using namespace vc_tomography;
@@ -260,6 +305,7 @@ int main() {
         for (double sign : {-1., 1.}) {
             kernel::Ray r{{6.38, 4.27, 7.53}, {0.229, -0.437, 0.15}};
             r.d[axis] = sign * 1.031;
+            if (!check_gaussian_derivatives(r)) return 1;
             kernel::Differential d;
             kernel::Differentiate{g, &r, x.data(), &d}(0);
             const auto project = [&](kernel::Ray ray) {

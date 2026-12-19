@@ -1,5 +1,6 @@
 #include "cuda_utils.cuh"
 #include "common/gaussian_core.hpp"
+#include "common/gaussian_profile.hpp"
 #include "common/gaussian_gram.hpp"
 
 namespace vc_tomography::projection::kernel::gauss::gram::cuda {
@@ -14,6 +15,7 @@ void run(Mix f, std::size_t n) { each(n, f); }
 namespace vc_tomography::projection::kernel::gauss::cuda {
 using vc_tomography::cuda::each;
 void run(Cache f, std::size_t n) { each(n, f); }
+void run(Profile f, std::size_t n) { each(n, f); }
 // Use a warp per row to evaluate distortion and build the site cache.
 static __global__ void prepare(Prepare p, std::size_t n) {
     const int lane = threadIdx.x % 32;

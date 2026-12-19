@@ -4,6 +4,11 @@
 #include <Eigen/Core>
 
 namespace vc_tomography::projection::kernel::gauss {
+// Optional warm start in the original fit coordinates. Retaining the
+// original seed keeps position and shape limits fixed over geometry trials.
+GaussianResult fit(std::span<const JointScan>, std::span<const Gaussian>, const GaussianOptions&,
+                   std::vector<double>& parameters);
+
 using Matrix = Eigen::Matrix3d;
 using Point = Eigen::Vector3d;
 using detail::Array;

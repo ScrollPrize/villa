@@ -4,6 +4,8 @@
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/tuple.h>
 #include "ndarray_utils.hpp"
+#include "fit_summary.hpp"
+#include "vc_tomography/gaussian_calibration.hpp"
 #include "vc_tomography/projection_matching.hpp"
 #include "vc_tomography/gaussians.hpp"
 #include "../src/common/staged.hpp"
@@ -52,6 +54,13 @@ std::vector<RayPair> pairs(const PairData& data) {
 
 std::vector<std::size_t> shape(const Detector& d) { return {d.views.size(), std::size_t(d.rows), std::size_t(d.cols)}; }
 std::vector<std::size_t> shape(const Grid& g) { return {g.shape.begin(), g.shape.end()}; }
+
+Measurements measurements(const MatchingData& data) {
+    const auto& [d, values, w] = data;
+    py::require(d && py::shape_of(values) == shape(*d), "projector: wrong matching data shape");
+    if (w) py::require(py::shape_of(*w) == shape(*d), "projector: wrong matching weight shape");
+    return {*d, values.data(), w ? w->data() : nullptr};
+}
 
 nb::object array(std::vector<float>&& values, const std::vector<std::size_t>& dims) {
     if (values.empty()) return nb::none();
@@ -382,6 +391,81 @@ void bind_projector(nb::module_& m) {
         return nb::make_tuple(std::move(data.acquisition), py::json_loads(parameters), data.exposure);
     }, "calibration"_a, "masters"_a);
 
+    using RegionInput = std::tuple<const Grid*, Table, MatchingData, MatchingData, MatchingData,
+                                   const Detector*, std::optional<py::HostIn>>;
+    using BeamInput = std::tuple<int, int, Table, std::vector<double>, double>;
+    m.def("projection_refine_gaussians", [](const Acquisition& a, const std::string& text,
+            const std::vector<RegionInput>& inputs, const std::map<std::string, double>& bounds,
+            int cycles, int iterations, double cutoff, double position, double shape_limit, double peak,
+            bool positive, double prior, double minimum_gain, const std::optional<BeamInput>& beam,
+            const std::string& device, const std::optional<py::LogFn>& log) {
+        GaussianCalibrationOptions options{bounds, {iterations, cutoff, position, shape_limit, peak, positive},
+                                            cycles, prior, minimum_gain, {}, py::python_log(log)};
+        if (beam) {
+            const auto& [stretch, first, x, centres, raster] = *beam;
+            py::require(x.shape(1) == centres.size(), "beam phase: need one centre per band");
+            options.beam = BeamTrace{stretch, first, {x.data(), x.size()}, centres, raster};
+        }
+        std::vector<std::vector<Gaussian>> seeds;
+        std::vector<GaussianRegion> regions;
+        for (const auto& [grid, table, train, matching, validation, held, background] : inputs) {
+            py::require(grid, "projector: missing Gaussian region grid");
+            auto& seed = seeds.emplace_back(components(table));
+            std::span<const float> volume;
+            if (background) {
+                py::require(py::shape_of(*background) == shape(*grid), "projector: wrong background shape");
+                volume = {background->data(), background->size()};
+            }
+            regions.push_back({*grid, seed, measurements(train), measurements(matching),
+                               measurements(validation), held, volume});
+        }
+        GaussianCalibrationResult result;
+        std::string parameters;
+        {
+            nb::gil_scoped_release release;
+            result = refine_gaussians(a, parse_geometry(a, text), regions, options, parse_device(device, true));
+            parameters = geometry_json(a, result.geometry);
+        }
+        nb::dict out;
+        out["geometry"] = py::json_loads(parameters);
+        out["accepted"] = result.accepted;
+        out["changes"] = result.changes;
+        out["candidate_changes"] = result.candidate_changes;
+        out["clock"] = nb::none();
+        if (result.clock) out["clock"] = beam_phase_dict(*result.clock);
+        nb::list steps, models;
+        for (const auto& s : result.steps) {
+            nb::dict step;
+            step["before"] = s.matching_before;
+            step["after"] = s.matching_after;
+            step["trials"] = s.trials;
+            step["geometry_rank"] = s.geometry_rank;
+            step["surviving"] = s.surviving;
+            step["object_rank"] = s.object_rank;
+            steps.append(step);
+        }
+        for (std::size_t i = 0; i < regions.size(); ++i) {
+            auto& r = result.regions[i];
+            const auto* d = regions[i].held_out;
+            const auto dims = d ? shape(*d) : std::vector<std::size_t>{};
+            nb::dict region;
+            region["initial_components"] = component_table(r.initial_components);
+            region["components"] = component_table(r.components);
+            region["initial_prediction"] = array(std::move(r.initial_prediction), dims);
+            region["prediction"] = array(std::move(r.prediction), dims);
+            region["validation_before"] = r.validation_before;
+            region["validation_candidate"] = r.validation_candidate;
+            region["initial_iterations"] = r.initial_iterations;
+            region["total_iterations"] = r.total_iterations;
+            models.append(region);
+        }
+        out["steps"] = steps;
+        out["regions"] = models;
+        return out;
+    }, "acquisition"_a, "parameters"_a, "regions"_a, "bounds"_a, "cycles"_a, "iterations"_a, "cutoff"_a,
+       "position_limit"_a, "shape_limit"_a, "peak_scale"_a, "positive"_a, "prior"_a, "minimum_gain"_a,
+       "beam"_a.none(), "device"_a, "log"_a.none());
+
     m.def("projection_refine", [](const Acquisition& a, const std::string& text, const Grid& grid,
             const Detector& train, py::HostIn obs, const std::optional<py::HostIn>& weights, const Detector* held,
             const std::map<std::string, double>& bounds, int cycles, int iterations, int matching_steps,
@@ -401,12 +485,7 @@ void bind_projector(nb::module_& m) {
         const Detector empty;
         const Detector& test = held ? *held : empty;
         std::optional<Measurements> match;
-        if (matching) {
-            const auto& [d, values, w] = *matching;
-            py::require(d && py::shape_of(values) == shape(*d), "projector: wrong matching data shape");
-            if (w) py::require(py::shape_of(*w) == shape(*d), "projector: wrong matching weight shape");
-            match.emplace(Measurements{*d, values.data(), w ? w->data() : nullptr});
-        }
+        if (matching) match.emplace(measurements(*matching));
         MatchResult result;
         std::string parameters;
         {

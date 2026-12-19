@@ -24,6 +24,26 @@ class Measurements(NamedTuple):
     weights: np.ndarray | None = None
 
 
+class GaussianRegion(NamedTuple):
+    """Local 3D object fitted from independent roles within a single acquisition."""
+    grid: Grid
+    initial: np.ndarray
+    train: Measurements
+    matching: Measurements
+    validation: Measurements
+    held_out: _core.ProjectionDetector | None = None
+    background: np.ndarray | None = None
+
+
+class BeamTrace(NamedTuple):
+    """Consecutive log air levels [frame, band] and zero-based stored row centres."""
+    stretch: int
+    first: int
+    levels: np.ndarray
+    centres: list[float]
+    raster_s: float
+
+
 class JointScan(NamedTuple):
     """Training line integrals and optional per-pixel and per-scan weights."""
     plan: _core.VolumeProjector
@@ -430,6 +450,35 @@ def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_
     return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit, initial_volume, log,
                                               gram_steps=gram_steps, gram_rank=gram_rank, gram_tiles=gram_tiles,
                                               checkpoint_steps=checkpoint_steps, checkpoint=checkpoint)
+
+
+def refine_gaussians(acq, geometry, regions, *, bounds, cycles=6, iterations=80, cutoff=6.,
+                     position_limit=2., shape_limit=1., peak_scale=1., positive=False, prior=.01,
+                     minimum_gain=0., beam: BeamTrace | None = None, device="auto", log=None):
+    """Refine one geometry over multiple GaussianRegion objects of the same scan.
+
+    Use small anisotropic mixtures in fit_gaussians format. The optional fixed
+    voxel background is reprojected on every trial. Seeds, background, initial
+    calibration and preprocessing must be independent of validation and test.
+    Every crop of an exposure must have the same role across all regions.
+
+    Each trial refits the objects on train. Matching selects geometry steps
+    accounting for the response of the objects. A single final candidate
+    needs strictly more than minimum_gain fractional RMS improvement on
+    validation in every region. Rejection restores both the input geometry
+    and its object fits. Only detector coordinates are accepted for held_out.
+
+    Bounds are total displacements in projector units. The shutter delay and
+    encoder rates are fixed. Supply a separate BeamTrace and acquisition
+    period_s to estimate timing first. Its frames cannot have any other role.
+    For a timing-only proposal, use bounds={} and cycles=0 with a beam trace.
+    """
+    regions = [b._replace(initial=np.ascontiguousarray(b.initial, dtype=np.float64)) for b in regions]
+    if beam is not None:
+        beam = beam._replace(levels=np.ascontiguousarray(beam.levels, dtype=np.float64))
+    return _core.projection_refine_gaussians(acquisition(acq), _text(geometry), regions, bounds, cycles,
+                                             iterations, cutoff, position_limit, shape_limit, peak_scale,
+                                             positive, prior, minimum_gain, beam, device, log)
 
 
 def refine(acq, geometry, grid, train, measurements, *, bounds, held_out=None, weights=None,

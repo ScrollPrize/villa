@@ -326,6 +326,12 @@ GaussianLoss gaussian_loss(std::span<const JointScan> scans, std::span<const Gau
 }
 GaussianResult fit_gaussians(std::span<const JointScan> scans, std::span<const Gaussian> initial,
                              const GaussianOptions& opt) {
+    std::vector<double> parameters;
+    return gauss::fit(scans, initial, opt, parameters);
+}
+
+GaussianResult kernel::gauss::fit(std::span<const JointScan> scans, std::span<const Gaussian> initial,
+                                   const GaussianOptions& opt, std::vector<double>& x) {
     kernel::check_scans(scans);
     gauss::check(initial, opt.cutoff);
     opt.checkpoints.validate(opt.iterations);
@@ -341,7 +347,8 @@ GaussianResult fit_gaussians(std::span<const JointScan> scans, std::span<const G
     opts.max_lbfgs_rank = 10;
     opts.max_num_iterations = opt.iterations;
     opts.function_tolerance = 1.e-10;
-    std::vector<double> x(fit->NumParameters(), 0.);
+    if (x.empty()) x.resize(fit->NumParameters());
+    if (x.size() != std::size_t(fit->NumParameters())) throw Error("wrong Gaussian warm start size");
     if (opt.checkpoints.visit) {
         fit->accepted = x.data();
         opts.update_state_every_iteration = true;
