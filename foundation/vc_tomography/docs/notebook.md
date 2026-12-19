@@ -1,0 +1,164 @@
+# Experiment notebooks
+
+Use one folder per hypothesis. The viewer reads Jupyter v4 files, Markdown and images from disk.
+It displays saved code and outputs without a kernel. Save in your editor or Jupyter to refresh an
+open page. The service binds to the IPv4 loopback address and has no write or execution endpoint.
+
+## Run
+
+Use a [build](build.md) with Python bindings and the `notebook` extra. The optional packages
+are only needed to serve pages. Both commands also work with `vc_tomography_notebook`.
+
+```sh
+python -m vc_tomography.notebook ./study --check
+python -m vc_tomography.notebook ./study --port 8624
+```
+
+Open [the index](http://127.0.0.1:8624/notebook). The reader links to the comparison viewer and
+back to the selected experiment. The server polls for saved changes while the page is visible.
+Any explicitly registered extension runs with access to the same local server. Use a dedicated
+study directory containing only files you intend to share with the browser.
+
+## Organize a study
+
+```text
+study/
+  NOTEBOOK.ipynb
+  notes/                         supporting Markdown and notebooks
+  scripts/                       shared source linked from cells
+  experiments/
+    2026-01-04_1400_filter/
+      experiment.ipynb
+      images/                    quantitative slices or standalone illustrations
+      previews/                  windowed PNGs for embedding in prose
+      results/                   CSV and JSON, including optional comparison definitions
+      data/                      private inputs, excluded from discovery
+```
+
+Link the experiment from the top notebook with a relative Markdown link such as
+`[Filter comparison](experiments/2026-01-04_1400_filter/experiment.ipynb)`.
+State the question, conditions, inputs and interpretation. Introduce each code cell with its
+purpose, preserve its output, and link the CSV or JSON used in the analysis. The reader supports
+syntax highlighting, tables, raster attachments, text, errors and saved plots. Raw HTML and
+JavaScript outputs cannot run. For inline images, use relative links to PNGs.
+
+A single directory with an `.ipynb`, `.md` or just images works too. Preferred page names in
+order are `NOTEBOOK.ipynb`, `experiment.ipynb`, other notebooks, `README.md` and other Markdown.
+With no comparison metadata, the viewer groups images by parent directory and sorts file names
+lexically. Use a numeric prefix for the tab order. Preview folders never add tabs. Hidden files
+and symlinks are skipped. Use a link to a file in `scripts/` to display its source as plain text.
+
+## Image policy
+
+Keep the measurement and the display window separate. The shared writer creates parent
+directories and publishes a completed file atomically.
+
+| Purpose | Format | Contract |
+| --- | --- | --- |
+| Quantitative 2D slice | `.tif` or `.tiff` | One grayscale plane. Preserve the original integer or floating-point dtype. Lossless Zstd with Deflate fallback when Zstd is unavailable. Use a horizontal predictor for integers and a floating-point predictor for floats. |
+| Display or figure | `.png` | Explicit uint8 gray, gray with alpha, RGB or RGBA. Use a shared, documented window for images under comparison. |
+| Original inputs | `data/` | Keep original files and acquisition metadata intact. No publication rules apply here. |
+
+```python
+from pathlib import Path
+import numpy as np
+from vc_reader import images
+from vc_tomography import notebook
+
+folder = Path("study/experiments/2026-01-04_1400_filter")
+plane = np.linspace(-0.1, 0.3, 512 * 512, dtype=np.float32).reshape(512, 512)
+target = folder / "images" / "01-input.tif"
+notebook.save_image(target, plane, pixel_um=8.139)
+notebook.check_image(target)
+decoded = images.read(target)
+assert decoded.shape == plane.shape and decoded.dtype == plane.dtype
+assert decoded.tobytes() == plane.tobytes()
+
+# Use the same physical range for every display image in this comparison.
+from vc_tomography import to_uint8
+preview = to_uint8(plane, -0.1, 0.3)
+notebook.save_image(folder / "previews" / "input.png", preview)
+notebook.validate(folder)
+```
+
+Call `notebook.validate(folder)` before publishing a staged experiment. Use `--check` on the
+full study to catch duplicate IDs, invalid image headers, invalid comparisons or missing image
+paths. The viewer applies the same image policy during discovery and on file access. Checks
+read headers. To verify numerical fidelity, compare the decoded samples to the source as above.
+The viewer requests bounded TIFF regions through vc_reader and applies the display window
+in the browser. The TIFF download preserves the original sample values.
+
+The native API in [notebook.hpp](../include/vc_tomography/notebook.hpp) provides
+`vc_tomography::notebook::discover`, `write_image` and `check_image`. Pass a contiguous CPU buffer
+and a NumPy typestr such as `"<f4"` or `"<u2"`. These call the shared vc_reader codecs.
+Rebuild an older external vc_reader if it lacks the predictor options.
+
+## Specify the comparison
+
+The optional `metadata.vc_tomography` object on an experiment notebook controls the menu and
+tabs. A date with an explicit UTC offset keeps the experiment in place when the file is edited.
+Otherwise the viewer uses the last modification time. Each experiment ID must be unique.
+
+```json
+{
+  "id": "filter",
+  "title": "Filter comparison",
+  "date": "2026-01-04T14:00:00-06:00",
+  "question": "Does filtering preserve the same edges?",
+  "comparisons": [
+    {
+      "id": "slices",
+      "label": "Input and filtered slice",
+      "window": {"level": 0.1, "width": 0.4, "unit": "cm⁻¹"},
+      "regions": [{"id": "edge", "name": "Edge", "box": [256, 256, 128, 128]}],
+      "images": [
+        {"src": "images/01-input.tif", "label": "Input", "ct": {"pitch": 8.139}},
+        {"src": "images/02-filtered.tif", "label": "Filtered", "ct": {"pitch": 8.139}}
+      ]
+    }
+  ]
+}
+```
+
+The example assumes both slices have been saved. Alternatively, put the comparison body
+(`images`, `window`, `regions`, optional `table` and `extensions`) in `results/slices.json` and
+use `{"id":"slices","label":"Input and filtered slice","source":"results/slices.json"}`.
+All image paths are relative to the experiment directory. The optional `original` field selects
+a separate download, for example the original TIFF behind a PNG. The optional `start` field
+selects a one-based tab. A region's box is center x, center y, width and height in comparison
+coordinates. By default one unit is one pixel. For registered grids use `size: [width, height]`
+and per-image `ct.origin` (top-left x and y), `ct.ratio` (comparison units per pixel) and
+`ct.pitch` (µm per pixel). The index notebook can set `home` to an experiment ID and
+`start` to `"viewer"` to open its images at `/`. The index always remains at `/notebook`.
+
+## CT controls and extensions
+
+Drag to pan, scroll or pinch to zoom, press **0** to fit, **1–9** or the arrow keys to switch
+images, **R** to reset the window and **F** to toggle fullscreen. The camera and window persist
+across tabs. PNGs show their saved window. Native TIFFs use level and width. A prepared CT
+texture set can also supply display sharpening (**S**) and aligned, native or raw variants.
+Use `--textures DIR` only with an existing cache of display textures and tiles.
+
+Register a trusted ES module with `--extension marks=./marks.js`. Enable it per comparison
+with `"extensions": {"marks": {"color": "#ffbb44"}}`. The file path comes from the command
+line. A notebook can only select an already registered module.
+
+```js
+export function mount(api, config) {
+    let visible = true;
+    const toggle = document.createElement('button');
+    toggle.textContent = 'Toggle center';
+    toggle.onclick = () => { visible = !visible; api.redraw(); };
+    api.controls.append(toggle);
+    api.onDraw((ctx, {frame}) => {
+        if (!visible) return;
+        ctx.fillStyle = config.color;
+        ctx.fillRect(frame.w / 2 - 2, frame.h / 2 - 2, 4, 4);
+    });
+}
+```
+
+The extension receives `controls`, `panel`, `canvas`, `regions`, `state()`, `redraw()`,
+`choose(zeroBasedIndex)`, `selectRegion(id)` and `replaceImage(index, image)`.
+Use `onChange(state => …)`, `onDraw((ctx, state) => …)` and `onKey((key, state) => …)`
+to follow the viewer. Return true from a key handler to consume the key.

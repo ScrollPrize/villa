@@ -10,6 +10,10 @@ performance must be prioritized for anything implemented in this repository. the
 - before adding anything to this package, first ensure that nothing which closely matches this behavior already exists. prefer to extend existing implementations than to create duplicates which only differ slightly
 - build times can be quite slow. you should use incremental builds during development (ie: `ninja -C build/release`), we do not need to create a new build dir for every single change 
 
+### Experiment image outputs
+- Use the [notebook image policy](docs/notebook.md) for published experiment images. Write native single-channel slices with `vc_tomography::notebook::write_image` or `vc_tomography.notebook.save_image` as losslessly compressed TIFFs at the original precision. Use explicitly windowed uint8 PNGs for previews. Keep raw inputs in `data/` unchanged.
+- Run `python -m vc_tomography.notebook ROOT --check` before publishing an experiment. When numerical fidelity matters, compare the decoded samples with the input as well.
+
 ### c++ first, python binds
 - for the most part, code should be implemented in c++ and available to c++ callers, and python binds that code. new functionality goes into c++ first.
 

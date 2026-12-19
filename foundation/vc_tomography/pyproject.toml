@@ -11,11 +11,13 @@ dependencies = ["numpy>=1.24", "h5py>=3.8", "tifffile", "vc-reader"]
 
 [project.scripts]
 vc_tomography_download_projections = "vc_tomography.download_projections:main"
+vc_tomography_notebook = "vc_tomography.notebook:main"
 
 [project.optional-dependencies]
 test = ["pytest", "hdf5plugin"]
 denoise = ["torch>=2.12,<3"]
 remote = ["paramiko"]
+notebook = ["markdown-it-py>=3", "pygments>=2.16"]
 
 [tool.uv.sources]
 vc-reader = { path = "../../vc_reader" }

@@ -17,6 +17,33 @@ def test_write_tiff_values(tmp_path, dtype, compression):
     assert np.array_equal(images.read(tmp_path / 'a.tif'), image)
 
 
+@pytest.mark.parametrize('dtype', ['u1', 'i2', 'u2', 'i4', 'f4', 'f8'])
+@pytest.mark.parametrize('compression', ['deflate-predictor', 'zstd-predictor'])
+@pytest.mark.parametrize('tile', [None, (32, 32)])
+def test_predictor_keeps_bits_and_input(tmp_path, dtype, compression, tile):
+    shape = (67, 51)
+    image = np.frombuffer(np.random.default_rng(19).bytes(np.prod(shape) * np.dtype(dtype).itemsize),
+                          dtype=dtype).reshape(shape).copy()
+    original = image.tobytes()
+    image.setflags(write=False)
+    path = tmp_path / 'predict.tif'
+    images.write_tiff(path, image, compression=compression, tile=tile)
+    assert image.tobytes() == original
+    with tifffile.TiffFile(path) as t:
+        assert t.pages[0].predictor == (3 if dtype.startswith('f') else 2)
+    assert images.read(path).tobytes() == original
+
+
+def test_predictor_protects_full_tile(tmp_path):
+    path = tmp_path / 'tile.tif'
+    image = np.arange(32 * 32, dtype=np.uint16).reshape(32, 32)
+    original = image.copy()
+    with images.TiffWriter(path, image.shape, image.dtype, compression='zstd-predictor', tile=image.shape) as writer:
+        writer.write_tile(0, 0, image)
+    np.testing.assert_array_equal(image, original)
+    np.testing.assert_array_equal(images.read(path), original)
+
+
 def test_write_tiff_channels_pages_and_refusals(tmp_path):
     rgb = np.arange(30, dtype=np.uint8).reshape(2, 5, 3)
     images.write_tiff(tmp_path / 'c.tif', rgb)

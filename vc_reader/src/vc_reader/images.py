@@ -56,7 +56,9 @@ def write_tiff(path, image, *, compression='none', tile=None, pages=None):
 
     Unless ``pages`` says, a third axis of up to 4 is channels, of more is pages, and a fourth means both.
 
-    ``compression``: none, lzw, deflate, packbits, zstd. ``tile``: rows and columns, rounded down to
+    ``compression``: none, lzw, deflate, packbits, zstd, deflate-predictor or zstd-predictor.
+    The predictor is lossless horizontal differencing for integers and floating-point prediction for floats.
+    ``tile``: rows and columns, rounded down to
     a multiple of 16 and capped to the image; without it, strips of about 256 KiB. 3 or 4 channels are RGB(A), else min-is-black.
     """
     _reader._write_tiff(path, image, compression or 'none', tile, pages)

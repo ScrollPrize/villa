@@ -10,11 +10,14 @@ Required:
 - CMake 3.24 or newer and a C++20 compiler
 - Ceres 2.2 or newer, built with EigenSparse (`apt install libceres-dev`, `brew install ceres-solver`;
   `-DCeres_DIR=...` for a separate installation)
-- FFTW3 (float and double), HDF5 (C library), SQLite 3.24 or newer, OpenMP, pkg-config
+- FFTW3 (float and double), HDF5 (C library), SQLite 3.24 or newer, libtiff, OpenMP, pkg-config
 - vc_reader's own dependencies (it is built with vc_tomography)
 - Python 3.10 or newer
 
 Optional:
+
+- The `notebook` extra provides Markdown and syntax highlighting for the [experiment viewer](notebook.md).
+  For notebook TIFF output, use the sibling vc_reader or a build supporting the Zstd and Deflate predictor options.
 
 - CUDA toolkit. Built when `nvcc` is on `PATH` (`VC_TOMOGRAPHY_CUDA=AUTO`, the default); `ON` or `OFF` forces it.
   The 3D projector requires a CUDA compiler with C++20 support for vc_reader's sampling functions.

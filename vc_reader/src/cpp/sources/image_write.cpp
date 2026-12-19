@@ -33,8 +33,12 @@ Sample sampleOf(const std::string& dtype)
 }
 std::uint16_t compressionOf(const std::string& name)
 {
-    const std::uint16_t scheme = name == "none" ? COMPRESSION_NONE : name == "lzw" ? COMPRESSION_LZW : name == "deflate" ? COMPRESSION_ADOBE_DEFLATE : name == "packbits" ? COMPRESSION_PACKBITS : name == "zstd" ? COMPRESSION_ZSTD : 0;
-    if (!scheme) throw std::invalid_argument("TiffWriter compression must be none, lzw, deflate, packbits or zstd, got " + name);
+    const std::uint16_t scheme = name == "none" ? COMPRESSION_NONE :
+                                 name == "lzw" ? COMPRESSION_LZW :
+                                 name == "deflate" || name == "deflate-predictor" ? COMPRESSION_ADOBE_DEFLATE :
+                                 name == "packbits" ? COMPRESSION_PACKBITS :
+                                 name == "zstd" || name == "zstd-predictor" ? COMPRESSION_ZSTD : 0;
+    if (!scheme) throw std::invalid_argument("TiffWriter compression must be none, lzw, deflate, deflate-predictor, packbits, zstd or zstd-predictor, got " + name);
     if (!TIFFIsCODECConfigured(scheme)) throw std::runtime_error("this libtiff cannot write " + name);
     return scheme;
 }
@@ -52,6 +56,7 @@ struct TiffWriter::State {
     std::uint16_t compression = COMPRESSION_NONE;
     std::int64_t rows = 0, cols = 0, channels = 1;
     TiffOptions options;
+    bool predict = false;
     std::size_t pixel = 0;
     std::array<int, 2> tile{};
     std::int64_t pagesWritten = 0;
@@ -67,7 +72,11 @@ struct TiffWriter::State {
         TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, std::uint16_t(channels));
         TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, sample.bits);
         TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, sample.format);
-        TIFFSetField(t, TIFFTAG_COMPRESSION, compression);
+        if (!TIFFSetField(t, TIFFTAG_COMPRESSION, compression))
+            throw std::runtime_error("cannot set TIFF compression");
+        if (predict && !TIFFSetField(t, TIFFTAG_PREDICTOR,
+                                     sample.format == SAMPLEFORMAT_IEEEFP ? PREDICTOR_FLOATINGPOINT : PREDICTOR_HORIZONTAL))
+            throw std::runtime_error("cannot set TIFF predictor");
         TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
         TIFFSetField(t, TIFFTAG_PHOTOMETRIC, channels >= 3 ? PHOTOMETRIC_RGB : PHOTOMETRIC_MINISBLACK);
         if (channels == 2 || channels == 4) {
@@ -107,10 +116,17 @@ struct TiffWriter::State {
         const std::size_t line = std::size_t(cols) * pixel;
         const auto perStrip = std::clamp<std::int64_t>(std::int64_t(kStripBytes / line), 1, rows);
         TIFFSetField(tif.get(), TIFFTAG_ROWSPERSTRIP, std::uint32_t(perStrip));
-        std::vector<std::uint8_t> zeros(data ? 0 : std::size_t(perStrip) * line);
+        // libtiff predictors can difference a caller's buffer in place. Never
+        // pass const input directly, even for full strips or explicit tiles.
+        std::vector<std::uint8_t> scratch(!data || predict ? std::size_t(perStrip) * line : 0);
         for (std::int64_t r = 0; r < rows; r += perStrip) {
             const auto height = std::min(perStrip, rows - r);
-            auto* from = data ? const_cast<std::uint8_t*>(data) + std::size_t(r) * line : zeros.data();
+            auto* from = scratch.data();
+            if (data) {
+                const auto* src = data + std::size_t(r) * line;
+                if (predict) std::copy_n(src, std::size_t(height) * line, from);
+                else from = const_cast<std::uint8_t*>(src);
+            }
             if (TIFFWriteEncodedStrip(tif.get(), std::uint32_t(r / perStrip), from, tmsize_t(std::size_t(height) * line)) < 0)
                 throw std::runtime_error("writing a TIFF image failed");
         }
@@ -130,6 +146,7 @@ TiffWriter::TiffWriter(std::filesystem::path path, const std::string& dtype, std
     s.sample = sampleOf(dtype);
     s.dtype = dtype;
     s.compression = compressionOf(options.compression);
+    s.predict = options.compression == "zstd-predictor" || options.compression == "deflate-predictor";
     if (rows <= 0 || cols <= 0 || channels <= 0 || rows >= (1LL << 31) || cols >= (1LL << 31) || channels > 4)
         throw std::invalid_argument("TiffWriter needs positive rows and columns and up to 4 channels");
     if (options.pages <= 0) throw std::invalid_argument("TiffWriter needs at least one page");
@@ -151,7 +168,12 @@ TiffWriter::TiffWriter(std::filesystem::path path, const std::string& dtype, std
     s.tif.reset(TIFFOpen(s.temporary.c_str(), bytes >= (1ULL << 31) ? "w8" : "w"));
 #endif
     if (!s.tif) throw std::runtime_error("cannot create " + utf8String(s.temporary));
-    s.tags();
+    try {
+        s.tags();
+    } catch (...) {
+        abandon();
+        throw;
+    }
 }
 
 TiffWriter::~TiffWriter()
@@ -219,7 +241,7 @@ void TiffWriter::writeTile(std::int64_t row, std::int64_t col, const void* data,
     }
     const auto index = std::size_t(row / s.tile[0]) * std::size_t((s.cols + s.tile[1] - 1) / s.tile[1]) + std::size_t(col / s.tile[1]);
     if (s.written[index]) throw std::logic_error("TiffWriter tile written twice");
-    if (rows == s.tile[0] && cols == s.tile[1]) {
+    if (!s.predict && rows == s.tile[0] && cols == s.tile[1]) {
         s.encodeTile(row, col, static_cast<const std::uint8_t*>(data));
     } else {
         std::vector<std::uint8_t> tile(std::size_t(s.tile[0]) * std::size_t(s.tile[1]) * s.pixel);
@@ -234,7 +256,7 @@ void TiffWriter::finish()
     auto& s = *state_;
     if (!s.tif) throw std::logic_error("TiffWriter is finished");
     if (s.tiling) {
-        const std::vector<std::uint8_t> zeros(std::size_t(s.tile[0]) * std::size_t(s.tile[1]) * s.pixel);
+        std::vector<std::uint8_t> zeros(std::size_t(s.tile[0]) * std::size_t(s.tile[1]) * s.pixel);
         const auto across = std::size_t((s.cols + s.tile[1] - 1) / s.tile[1]);
         for (std::size_t i = 0; i < s.written.size(); ++i)
             if (!s.written[i]) s.encodeTile(std::int64_t(i / across) * s.tile[0], std::int64_t(i % across) * s.tile[1], zeros.data());

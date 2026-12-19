@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Experiment notebook</title>
+  <link rel="icon" href="/web/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/web/style.css">
+  <script type="module" src="/web/app.js"></script>
+</head>
+<body>
+<header>
+  <a id="home" href="/notebook"><img src="/web/mark.svg" alt="" width="32" height="32">
+    <span><small id="brand">Tomography</small>Notebook</span></a>
+  <label id="experimentField">Experiment<select id="experiment"></select></label>
+  <label id="comparisonField" hidden>Comparison<select id="comparison"></select></label>
+  <a id="switch" class="button primary" hidden></a>
+</header>
+<div id="notice" role="alert" hidden></div>
+<main id="reader" hidden>
+  <aside>
+    <div id="outline"><div id="live">Saved notebook</div>
+      <nav id="headings" aria-label="On this page"></nav>
+      <a id="download" class="button" download>Download notebook</a>
+      <div id="related"></div>
+    </div>
+  </aside>
+  <article>
+    <input id="search" type="search" aria-label="Filter experiments" placeholder="Find a question, method or specimen…" hidden>
+    <div id="matches" hidden></div>
+    <div id="document"></div>
+    <div id="directory"></div>
+  </article>
+</main>
+<main id="viewer" hidden>
+  <div class="question"><h1 id="question"></h1><span id="published"></span></div>
+  <section id="workspace">
+    <div id="tabs" role="tablist" aria-label="Images"></div>
+    <div id="controls">
+      <label id="regionField">Region<select id="region" aria-label="Region"></select></label>
+      <label id="modeField" hidden>Display<select id="mode" aria-label="Display mode"></select></label>
+      <label class="scale" id="levelField">Level<input id="level" type="range"><output for="level"></output></label>
+      <label class="scale" id="widthField">Width<input id="width" type="range"><output for="width"></output></label>
+      <label class="scale" id="sharpField" hidden>Sharpness<input id="sharp" type="range" min="0" max="100" step="1"><output for="sharp"></output></label>
+      <button id="reset" title="Restore display settings (R)">Reset</button>
+      <div id="extra"></div>
+      <div class="zoom">
+        <button id="zoomOut" aria-label="Zoom out">−</button>
+        <button id="fit" title="Fit whole field (0)">Fit</button>
+        <button id="zoomIn" aria-label="Zoom in">+</button>
+        <button id="full" title="Full screen (F)" aria-label="Full screen">⛶</button>
+      </div>
+    </div>
+    <div id="stage">
+      <canvas id="slice" tabindex="0" role="img" aria-label="Slice comparison"></canvas>
+      <span id="progress" role="status">Loading image…</span>
+      <span id="resolution"></span>
+      <span id="measure" hidden></span>
+    </div>
+    <div id="bar"><strong id="imageLabel"></strong><span id="info"></span>
+      <span id="coords"></span><a id="original" download>Image ↓</a>
+    </div>
+  </section>
+  <div id="details">
+    <div><p id="caption"></p><p id="guide"></p></div>
+    <span>Wheel to zoom · Drag to pan · Number keys to switch · 0 to fit</span>
+  </div>
+  <section id="extension"></section>
+  <section id="results"></section>
+</main>
+</body>
+</html>

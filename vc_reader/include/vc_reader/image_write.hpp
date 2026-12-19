@@ -22,7 +22,7 @@ std::vector<std::uint8_t> encodeJpeg(ImageView image, int quality = 95);
 void writeImage(const std::filesystem::path& path, ImageView image, int jpegQuality = 95);
 
 struct TiffOptions {
-    std::string compression = "none";  // none, lzw, deflate, packbits, zstd
+    std::string compression = "none";  // none, lzw, deflate, packbits, zstd, deflate-predictor, zstd-predictor
     // Rows and columns of a tile, rounded down to a multiple of 16; a whole page's are capped to the image.
     // None: strips of about 256 KiB.
     std::optional<std::array<int, 2>> tile;

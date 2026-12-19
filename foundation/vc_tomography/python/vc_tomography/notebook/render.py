@@ -1,0 +1,200 @@
+"""Render saved notebook data. No kernel, JavaScript output or raw notebook HTML."""
+
+from __future__ import annotations
+
+import base64
+from html import escape
+from html.parser import HTMLParser
+import json
+from pathlib import PurePosixPath
+import posixpath
+import re
+from urllib.parse import unquote, urlsplit, quote
+
+from .catalog import asset, read_notebook, revision
+
+
+def _text(value):
+    return "".join(value) if isinstance(value, list) else str(value)
+
+
+def _pre(value):
+    text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", _text(value))
+    return "<pre>" + escape(text) + "</pre>"
+
+
+class _Table(HTMLParser):
+    """Keep text and table structure from e.g. pandas. Drop every attribute."""
+    tags = {"table", "thead", "tbody", "tfoot", "th", "td", "tr", "b", "strong", "i", "em", "p", "pre", "code"}
+    skip = {"script", "style", "iframe", "object"}
+
+    def __init__(self):
+        super().__init__()
+        self.result = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.skip:
+            self.hidden += 1
+        elif tag in self.tags and not self.hidden:
+            self.result.append(f"<{tag}>")
+
+    def handle_endtag(self, tag):
+        if tag in self.skip:
+            self.hidden = max(0, self.hidden - 1)
+        elif tag in self.tags and not self.hidden:
+            self.result.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.result.append(escape(data))
+
+
+def _inline_image(mime, value):
+    try:
+        payload = "".join(_text(value).split())
+        base64.b64decode(payload, validate=True)
+    except ValueError:
+        return ""
+    return f"data:{mime};base64,{payload}"
+
+
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
+
+
+class Document:
+    def __init__(self, library, name):
+        from markdown_it import MarkdownIt
+        from pygments import highlight
+        from pygments.formatters import HtmlFormatter
+        from pygments.lexers import get_lexer_by_name
+        from pygments.util import ClassNotFound
+
+        self.library, self.name = library, name
+        self.toc = []
+        self.ids = set()
+        self.attachments = {}
+        self.lang = "python"
+
+        def source(text, language, *_):
+            try:
+                lexer = get_lexer_by_name(language or "text")
+                return highlight(text, lexer, HtmlFormatter(nowrap=True))
+            except ClassNotFound:
+                return escape(text)
+
+        self.source = source
+        self.md = MarkdownIt("commonmark", {"html": False, "highlight": source}).enable(["table", "strikethrough"])
+
+    def link(self, url, image):
+        parsed = urlsplit(url)
+        if parsed.scheme == "attachment" and image:
+            for mime, data in self.attachments.get(unquote(parsed.path), {}).items():
+                if mime in IMAGE_TYPES:
+                    return _inline_image(mime, data)
+            return ""
+        if parsed.scheme or parsed.netloc:
+            if not image and parsed.scheme in ("http", "https", "mailto"):
+                return url
+            if image and any(url.startswith("data:" + mime + ";base64,") for mime in IMAGE_TYPES):
+                return url
+            return ""
+        if not parsed.path:
+            return url
+        if parsed.path in ("/view", "/notebook") or parsed.path.startswith("/experiment/"):
+            return url if not image else ""
+        rel = posixpath.normpath(posixpath.join(posixpath.dirname(self.name), unquote(parsed.path)))
+        if rel.startswith(("/", "../")) or "\\" in rel:
+            return ""
+        suffix = "#" + parsed.fragment if parsed.fragment else ""
+        if not image:
+            if rel == self.library.index["page"]:
+                return "/notebook" + suffix
+            for entry in self.library.entries.values():
+                if rel == entry["page"]:
+                    return "/experiment/" + quote(entry["id"], safe="") + suffix
+            if PurePosixPath(rel).suffix.lower() in (".md", ".ipynb"):
+                return "/read/" + quote(rel) + suffix
+        return "/files/" + quote(rel) + suffix
+
+    def markdown(self, text):
+        tokens = self.md.parse(text)
+        for i, token in enumerate(tokens):
+            if token.type == "heading_open":
+                title = tokens[i + 1].content
+                slug = re.sub(r"[^\w-]+", "-", title.lower()).strip("-") or "section"
+                key = slug
+                n = 1
+                while key in self.ids:
+                    key = f"{slug}-{n}"
+                    n += 1
+                self.ids.add(key)
+                token.attrSet("id", key)
+                if token.tag in ("h2", "h3"):
+                    self.toc.append(dict(title=title, id=key, level=token.tag))
+            for child in token.children or ():
+                if child.type == "image":
+                    child.attrSet("src", self.link(child.attrGet("src"), True))
+                    child.attrSet("loading", "lazy")
+                elif child.type == "link_open":
+                    child.attrSet("href", self.link(child.attrGet("href"), False))
+                    child.attrSet("rel", "noreferrer")
+        return self.md.renderer.render(tokens, self.md.options, {})
+
+    def output(self, item):
+        if item.get("output_type") == "stream":
+            return _pre(item.get("text", ""))
+        if item.get("output_type") == "error":
+            return _pre("\n".join(item.get("traceback") or [item.get("evalue", "Error")]))
+        data = item.get("data", {})
+        for mime in IMAGE_TYPES:
+            if mime in data:
+                src = _inline_image(mime, data[mime])
+                if src:
+                    return f'<img src="{src}" loading="lazy" alt="Saved cell output">'
+        if "text/markdown" in data:
+            return self.markdown(_text(data["text/markdown"]))
+        if "text/html" in data:
+            table = _Table()
+            table.feed(_text(data["text/html"]))
+            table.close()
+            if "".join(table.result).strip():
+                return "".join(table.result)
+        if "application/json" in data:
+            return _pre(json.dumps(data["application/json"], ensure_ascii=False, indent=2))
+        return _pre(data.get("text/plain", "Interactive output omitted"))
+
+    def cell(self, cell, i):
+        text = _text(cell.get("source", ""))
+        kind = cell["cell_type"]
+        self.attachments = cell.get("attachments", {})
+        if kind == "markdown":
+            content = self.markdown(text)
+        elif kind == "code":
+            count = cell.get("execution_count")
+            label = f"In [{count}]" if isinstance(count, int) else "In [ ]"
+            lang = cell.get("metadata", {}).get("vscode", {}).get("languageId", self.lang)
+            code = self.source(text, lang)
+            content = (f'<div class="input"><span class="prompt">{label}</span>'
+                       f'<pre><code>{code}</code></pre></div>')
+            for item in cell.get("outputs", []):
+                content += f'<div class="output">{self.output(item)}</div>'
+        else:
+            content = _pre(text)
+        key = escape(str(cell.get("id", i)))
+        return f'<section class="cell {kind}" data-cell="{key}">{content}</section>'
+
+    def render(self):
+        if self.name not in self.library.pages:
+            raise FileNotFoundError(self.name)
+        path = asset(self.library.root, self.name)
+        version = revision(path)
+        if path.suffix.lower() == ".ipynb":
+            book = read_notebook(path)
+            meta = book.get("metadata", {})
+            self.lang = meta.get("language_info", {}).get("name") or meta.get("kernelspec", {}).get("language") or "python"
+            cells = book["cells"]
+        else:
+            cells = [dict(cell_type="markdown", source=path.read_text(encoding="utf-8"))]
+        content = "\n".join(self.cell(cell, i) for i, cell in enumerate(cells))
+        return dict(html=content, toc=self.toc, version=version, path=self.name, count=len(cells))
