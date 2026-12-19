@@ -159,7 +159,10 @@ def find_segment_patches(
             has_validation = bool(validation_patch.size and np.any(validation_patch))
             if has_training and has_validation:
                 has_training = bool(
-                    np.any(np.asarray(supervision_patch) & ~np.asarray(validation_patch))
+                    np.any(
+                        (np.asarray(supervision_patch) > 0)
+                        & ~(np.asarray(validation_patch) > 0)
+                    )
                 )
         if has_validation:
             held_out.append(
