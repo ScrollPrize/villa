@@ -16,7 +16,9 @@ from vc_reader.reader import ZarrWriter, create_group, open_group
 
 from vesuvius.ink_detection.config import InkConfig, NormalizationConfig
 from vesuvius.ink_detection.inference.infer import (
+    Block,
     ChunkAccumulator,
+    FlatBlockDataset,
     FlatPatchReader,
     choose_pyramid_array,
     compute_chunk_contribution_counts,
@@ -189,6 +191,38 @@ def test_flat_axes_layers_reverse_and_short_depth_padding(tmp_path):
         output_depth=6,
         direction="reverse",
     ).tolist() == [5, 4, 3, 2, 1, 0]
+
+
+def test_flat_robust_normalization_ignores_reader_padding():
+    # Training normalizes the source slices and leaves padding zero; inference
+    # must not let the reader's padding change the robust statistics.
+    real_HWZ = np.arange(2 * 3 * 3, dtype=np.float32).reshape(2, 3, 3) + 100.0
+
+    class _PaddedReader:
+        output_depth_start = 1
+        layer_indices = np.arange(3)
+
+        def read(self, y0, x0, out_h, out_w):
+            padded = np.zeros((out_h, out_w, 5), dtype=np.float32)
+            padded[:2, :3, 1:4] = real_HWZ
+            return padded
+
+    dataset = FlatBlockDataset(
+        reader=_PaddedReader(),
+        blocks=[Block(0, 0, 2, 3)],
+        patch_size=4,
+        preprocessing="tifxyz_robust",
+    )
+    image_CZYX, metadata = dataset[0]
+    patch_ZYX = image_CZYX[0].numpy()
+
+    expected = normalize_flat_patch(np.moveaxis(real_HWZ, -1, 0), "tifxyz_robust")
+    np.testing.assert_allclose(patch_ZYX[1:4, :2, :3], expected, rtol=0, atol=1e-6)
+    assert not patch_ZYX[0].any()
+    assert not patch_ZYX[4].any()
+    assert not patch_ZYX[:, 2:].any()
+    assert not patch_ZYX[:, :, 3:].any()
+    assert metadata.tolist() == [0, 0, 2, 3, 1]
 
 
 def test_discarded_layer_window_warns_and_falls_back(caplog):
