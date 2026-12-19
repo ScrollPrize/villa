@@ -128,6 +128,25 @@ HR_HD void accumulate_moments(M& m, S s, Vec<T> h, Vec<T> d, T inv) {
     m.v[9] += s * (h.z*h.z + d.z*d.z*inv);
 }
 
+// Closest point, direction and variance along a whitened ray. The closest
+// point occurs at depth -along on the original (unnormalized) line.
+template<class T> struct LineMoments {
+    Vec<T> h, d;
+    T inv, along, value;
+};
+template<class T>
+HR_HD LineMoments<T> line_moments(const Component& c, Vec<T> offset, Vec<T> direction, T step2, double cutoff) {
+    const auto w = c.whiten(offset), d = c.whiten(direction);
+    const T inv = T(1) / d.norm2(), along = w.dot(d) * inv;
+    const auto h = w - d * along;
+    const T q = h.norm2();
+    if (cutoff && q > T(cutoff * cutoff)) return {};
+    T value;
+    if constexpr (sizeof(T) == sizeof(float)) value = ::sqrtf(step2 * inv) * ::expf(-.5f * q);
+    else value = ::sqrt(step2 * inv) * ::exp(-.5 * q);
+    return {h, d, inv, along, value};
+}
+
 struct Projection {
     Rays rays;
     const Frame* frames;
@@ -167,19 +186,13 @@ struct Projection {
     template <bool Gradient, class T>
     HR_HD void add(const Component& c, std::size_t pixel, Gaussian& m, Vec<T> offset,
                    Vec<T> direction, T step2) const {
-        const auto w = c.whiten(offset), d = c.whiten(direction);
-        const T inv = T(1) / d.norm2();
-        const auto h = w - d * (w.dot(d) * inv);
-        const T q = h.norm2();
-        if (cutoff && q > T(cutoff * cutoff)) return;
-        T value;
-        if constexpr (sizeof(T) == sizeof(float)) value = ::sqrtf(step2 * inv) * ::expf(-.5f * q);
-        else value = ::sqrt(step2 * inv) * ::exp(-.5 * q);
-        const double b = length * value;
+        const auto line = line_moments(c, offset, direction, step2, cutoff);
+        if (!line.value) return;
+        const double b = length * line.value;
         if constexpr (!Gradient) {
             scatter(sums + pixel, c.g.v[0] * b / unit);
         } else {
-            accumulate_moments(m, b * error[pixel], h, d, inv);
+            accumulate_moments(m, b * error[pixel], line.h, line.d, line.inv);
         }
     }
 

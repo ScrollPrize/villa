@@ -7,8 +7,7 @@
 #include <set>
 #include <tuple>
 #include <Eigen/Dense>
-#include "calibration/geometry_controls.hpp"
-#include "common/projector_plan.hpp"
+#include "core/matching_controls.hpp"
 #include "core/projector_cgls.hpp"
 #include "cpu/each.hpp"
 
@@ -54,49 +53,6 @@ namespace {
 using Eigen::MatrixXd;
 using Eigen::VectorXd;
 using vc_tomography::cpu::each;
-
-struct Controls {
-    const Acquisition& acq;
-    const Geometry& start;
-    const MatchOptions& opt;
-    VectorXd offset;  // in units of each parameter's bound
-
-    std::map<std::string, double> changes(const VectorXd& x) const {
-        auto out = opt.bounds;
-        int i = 0;
-        for (auto& [name, bound] : out) bound *= x[i++];
-        return out;
-    }
-    Geometry at(const VectorXd& x) const {
-        auto updates = changes(x);
-        Geometry g = start;
-        g.divergence = divergence_of(acq, start);
-        const auto apply = [&](const std::string& name, double& v) {
-            auto it = updates.find(name);
-            if (it != updates.end()) {
-                v += it->second;
-                updates.erase(it);
-            }
-        };
-        apply("divergence", g.divergence);
-        if (g.magnification.empty()) g.magnification.assign(acq.scans.size(), 1.);
-        for (std::size_t i = 0; i < g.magnification.size(); ++i)
-            if (i != std::size_t(acq.anchor)) apply("scan" + std::to_string(i) + ".magnification", g.magnification[i]);
-        for (std::size_t i = 0; i < g.motion.size(); ++i) {
-            const auto prefix = "motion." + std::to_string(i);
-            apply(prefix + ".column", g.motion[i].column);
-            apply(prefix + ".row", g.motion[i].row);
-            apply(prefix + ".angle", g.motion[i].angle);
-            apply(prefix + ".roll", g.motion[i].roll);
-            apply(prefix + ".log_magnification", g.motion[i].log_magnification);
-            apply(prefix + ".radial", g.motion[i].radial);
-            apply(prefix + ".decenter_x", g.motion[i].decenter_x);
-            apply(prefix + ".decenter_y", g.motion[i].decenter_y);
-        }
-        g.parameters = gc::offset_parameters(acq, start.parameters, updates);
-        return g;
-    }
-};
 
 // One stratified draw over all positive-weight pixels. The subset is fixed
 // for the whole fit. Build rows only for those detector rows it touches.
@@ -144,6 +100,8 @@ struct Sample {
         }
     }
 };
+
+}  // namespace
 
 // Minimize the damped quadratic inside the total displacement bounds.
 // Clipping the unconstrained answer can give the wrong step in every
@@ -209,15 +167,16 @@ VectorXd bounded_step(const MatrixXd& normal, const VectorXd& rhs, const VectorX
     return step;
 }
 
+namespace {
 class Matcher {
   public:
-    Matcher(Controls& controls, const Grid& grid, const Sample& sample, Device dev)
-        : c(controls), grid(grid), sample(sample), device(dev), offsets(dev), packed(lattice(grid, offsets)), rays(dev), derivatives(dev),
+    Matcher(Controls& controls, const MatchOptions& options, const Grid& grid, const Sample& sample, Device dev)
+        : c(controls), opt(options), grid(grid), sample(sample), device(dev), offsets(dev), packed(lattice(grid, offsets)), rays(dev), derivatives(dev),
           n(sample.observed.size()), sub(sample.detector.row_samples * sample.detector.col_samples * sample.detector.time_samples) {
         if (sample.pixels.size() > PTRDIFF_MAX / sizeof(Differential) / sub ||
-            n + 2 * c.opt.pairs.size() > PTRDIFF_MAX / sizeof(double) / c.opt.bounds.size())
+            n + 2 * opt.pairs.size() > PTRDIFF_MAX / sizeof(double) / opt.bounds.size())
             throw Error("projector: oversized matching problem");
-        if (!c.opt.pairs.empty()) pair_weight = sample.weight.sum() * c.opt.pair_scale * c.opt.pair_scale / c.opt.pairs.size();
+        if (!opt.pairs.empty()) pair_weight = sample.weight.sum() * opt.pair_scale * opt.pair_scale / opt.pairs.size();
         host.resize(sample.pixels.size() * sub);
         result.resize(host.size());
         derivatives.ensure(host.size());
@@ -230,7 +189,7 @@ class Matcher {
         const auto current = c.at(x);
         VectorXd residual = evaluate(current, volume);
         const double cost = loss(residual);
-        if (penalty < 0) penalty = c.opt.prior * c.opt.prior * cost;
+        if (penalty < 0) penalty = opt.prior * opt.prior * cost;
         out.before = out.after = std::sqrt(cost / sample.weight.sum());
         out.pair_before = out.pair_after = pair_rms(residual);
         if (cost == 0) return out;
@@ -254,13 +213,10 @@ class Matcher {
                     const auto a = subray(minus, sample.pixels[index], k);
                     const auto b = subray(plus, sample.pixels[index], k);
                     const auto& grad = result[index * sub + k].gradient;
-                    double v = 0;
-                    for (int m = 0; m < 3; ++m)
-                        v += (b.p[m] - a.p[m]) * grad.p[m] + (b.d[m] - a.d[m]) * grad.d[m];
-                    return v;
+                    return line_change(a, b, grad);
                 }) / (2 * h);
             });
-            const auto l = pair_offsets(c.acq, gl, c.opt.pairs), r = pair_offsets(c.acq, gr, c.opt.pairs);
+            const auto l = pair_offsets(c.acq, gl, opt.pairs), r = pair_offsets(c.acq, gr, opt.pairs);
             for (std::size_t i = 0; i < l.size(); ++i) {
                 const int j = owner[n + i];
                 if (j < 0) continue;
@@ -309,6 +265,7 @@ class Matcher {
 
   private:
     Controls& c;
+    const MatchOptions& opt;
     const Grid& grid;
     const Sample& sample;
     Device device;
@@ -330,10 +287,10 @@ class Matcher {
     // the usual two evaluations give the same central differences.
     template <class F>
     void difference_groups(const Geometry& g, MatrixXd& jacobian, F evaluate_group) const {
-        std::vector<int> owner(n + c.opt.pairs.size());
+        std::vector<int> owner(n + opt.pairs.size());
         std::vector<std::pair<int, std::size_t>> pending;
         int col = 0;
-        for (const auto& [name, bound] : c.opt.bounds) {
+        for (const auto& [name, bound] : opt.bounds) {
             if (name.starts_with("motion.")) {
                 // Controls::at has already checked the full name and index.
                 pending.emplace_back(col, std::stoul(name.substr(7)));
@@ -358,12 +315,12 @@ class Matcher {
             for (auto k = first; k < end; ++k) affected[k].push_back(i);
         };
         for (std::size_t i = 0; i < n; ++i) {
-            const auto pixel = sample.pixels[c.opt.column_lag ? 2 * i : i];
+            const auto pixel = sample.pixels[opt.column_lag ? 2 * i : i];
             include(sample.detector.views[pixel / sample.detector.cols], i);
         }
-        for (std::size_t i = 0; i < c.opt.pairs.size(); ++i) {
-            include(c.opt.pairs[i].a, n + i);
-            include(c.opt.pairs[i].b, n + i);
+        for (std::size_t i = 0; i < opt.pairs.size(); ++i) {
+            include(opt.pairs[i].a, n + i);
+            include(opt.pairs[i].b, n + i);
         }
         while (!pending.empty()) {
             std::fill(owner.begin(), owner.end(), -1);
@@ -388,7 +345,7 @@ class Matcher {
             for (int k = 0; k < sub; ++k) sum += value(index, k);
             return sum / sub;
         };
-        return c.opt.column_lag ? average(2 * i) - average(2 * i + 1) : average(i);
+        return opt.column_lag ? average(2 * i) - average(2 * i + 1) : average(i);
     }
 
     VectorXd evaluate(const Geometry& g, const float* volume) {
@@ -399,7 +356,7 @@ class Matcher {
         rays.put(host.data(), host.size());
         VC_TOMOGRAPHY_ON(device, differentiate, Differentiate{packed, rays.data(), volume, derivatives.data()}, host.size());
         derivatives.get(result.data(), host.size());
-        const auto offsets = pair_offsets(c.acq, g, c.opt.pairs);
+        const auto offsets = pair_offsets(c.acq, g, opt.pairs);
         VectorXd residual(n + 2 * offsets.size());
         each(n, [&](std::size_t i) {
             residual[i] = combine(i, [&](std::size_t index, int k) {
@@ -413,7 +370,7 @@ class Matcher {
     }
 
     double pair_rms(const VectorXd& residual) const {
-        const auto count = c.opt.pairs.size();
+        const auto count = opt.pairs.size();
         return count ? std::sqrt(residual.tail(2 * count).squaredNorm() / count) : 0;
     }
 
@@ -424,11 +381,11 @@ class Matcher {
             total += weight * (outlier ? h * (2 * r - h) : r * r);
             if (weights) weights->segment(i, components).setConstant(outlier ? weight * h / r : weight);
         };
-        for (std::size_t i = 0; i < n; ++i) add(i, std::abs(residual[i]), c.opt.huber, sample.weight[i], 1);
+        for (std::size_t i = 0; i < n; ++i) add(i, std::abs(residual[i]), opt.huber, sample.weight[i], 1);
         // A single robust weight for both components preserves the direction
         // of a pair residual. Its influence is independent of the sample count.
         for (std::size_t i = n; i < std::size_t(residual.size()); i += 2) {
-            add(i, residual.segment<2>(i).norm(), c.opt.pair_huber, pair_weight, 2);
+            add(i, residual.segment<2>(i).norm(), opt.pair_huber, pair_weight, 2);
         }
         return total;
     }
@@ -489,7 +446,7 @@ MatchResult refine(const Acquisition& acq, const Geometry& start, const Grid& gr
     const auto eligible = matching ? validate(match).second : count;
     if (opt.cycles && !eligible) throw Error("projector: no positive-weight pairs at this column_lag");
     MatchResult out;
-    kernel::Controls controls{acq, start, opt, Eigen::VectorXd::Zero(opt.bounds.size())};
+    kernel::Controls controls{acq, start, opt.bounds, Eigen::VectorXd::Zero(opt.bounds.size())};
     out.geometry = controls.at(controls.offset);
     const auto predict = [&](const float* volume, std::vector<float>& intensity) {
         std::vector<float> y;
@@ -514,7 +471,7 @@ MatchResult refine(const Acquisition& acq, const Geometry& start, const Grid& gr
     if (opt.cycles) {
         out.samples = std::min(opt.samples, eligible);
         sample.emplace(match.detector, match.values, match.weights, eligible, out.samples, opt.column_lag);
-        matcher.emplace(controls, grid, *sample, dev);
+        matcher.emplace(controls, opt, grid, *sample, dev);
     }
     const auto update = [&](const float* volume, int cycle) {
         bool changed = false;
