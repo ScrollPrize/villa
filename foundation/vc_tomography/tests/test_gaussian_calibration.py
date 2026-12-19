@@ -65,10 +65,12 @@ bounds = {"scan0.axis": .5, "motion.1.row": .5}
 
 
 @pytest.mark.parametrize("device", tomo.devices())
-def test_coupled_helical_fit_across_heights(device):
+@pytest.mark.parametrize("lag", [0, 4])
+def test_coupled_helical_fit_across_heights(device, lag):
     ac, start, true = helix()
     blocks, targets = zip(*(region(ac, true, r) for r in (0, 32)))
-    out = P.refine_gaussians(ac, start, blocks, bounds=bounds, positive=True, cutoff=0., device=device)
+    out = P.refine_gaussians(ac, start, blocks, bounds=bounds, positive=True, cutoff=0., device=device,
+                             column_lag=lag)
     assert out["accepted"]
     assert out["changes"] == pytest.approx({"scan0.axis": .25, "motion.1.row": -.25}, abs=.003)
     assert out["geometry"]["row_time"] == start["row_time"]
@@ -78,10 +80,46 @@ def test_coupled_helical_fit_across_heights(device):
     assert step["after"] < .25 * step["before"]
     for r, b, y in zip(out["regions"], blocks, targets):
         assert r["validation_candidate"] < .25 * r["validation_before"]
+        if lag:
+            assert r["difference_candidate"] < .3 * r["difference_before"]
         assert np.linalg.norm(r["prediction"]-y) < .25 * np.linalg.norm(r["initial_prediction"]-y)
         assert np.percentile(ray_errors(ac, true, out["geometry"], b.held_out.views), 95) < .005
         plan = P.Projector(ac, out["geometry"], b.grid, b.held_out, device=device)
         np.testing.assert_array_equal(r["prediction"], plan.forward_gaussians(r["components"], 0.))
+
+
+@pytest.mark.parametrize("device", tomo.devices())
+def test_masked_differences_match_weighted_linear_fit(device):
+    ac, start, true = helix()
+    b, _ = region(ac, true, 0)
+    lag = 5
+    out = P.refine_gaussians(ac, start, [b], bounds=bounds, cycles=1, column_lag=lag,
+                             position_limit=0., shape_limit=0., cutoff=0., device=device)
+    r = out["regions"][0]
+
+    def system(m, k):
+        # Fix all but the peaks. Form an independent weighted design for
+        # within-row differences, excluding either end of a masked pair.
+        basis = b.initial.copy()
+        basis[:, 0] = 1.
+        x = np.stack([analytic(ac, start, b.grid, m.detector, [g]) for g in basis], axis=-1)
+        y = m.values.astype(float)
+        w = m.weights.astype(float)
+        if k:
+            x = x[:, :, k:] - x[:, :, :-k]
+            y = y[:, :, k:] - y[:, :, :-k]
+            l, h = w[:, :, :-k], w[:, :, k:]
+            w = l*h/np.where(l+h > 0., l+h, 1.)
+        keep = w > 0.
+        root = np.sqrt(w[keep])
+        return x[keep]*root[:, None], y[keep]*root, w.sum()
+
+    x, y, _ = system(b.train, lag)
+    peaks = np.linalg.lstsq(x, y, rcond=None)[0]
+    np.testing.assert_allclose(r["initial_components"][:, 0], peaks, rtol=2.e-6)
+    for k, key in [(0, "validation_before"), (lag, "difference_before")]:
+        x, y, weight = system(b.validation, k)
+        assert r[key] == pytest.approx(np.linalg.norm(x @ peaks - y)/np.sqrt(weight), rel=2.e-6)
 
 
 @pytest.mark.parametrize("device", tomo.devices())
@@ -138,6 +176,12 @@ def test_gaussian_calibration_isolation_and_constraints():
         run((c._replace(background=np.zeros((2, 2, 2), "f")),))
     with pytest.raises(Exception, match="positive-weight"):
         run((b._replace(validation=b.validation._replace(weights=b.validation.weights*0)),))
+    with pytest.raises(Exception, match="column_lag"):
+        run(column_lag=44)
+    alternate = np.zeros_like(b.train.weights)
+    alternate[:, :, ::2] = 1.
+    with pytest.raises(Exception, match="positive-weight"):
+        run((b._replace(train=P.Measurements(b.train.detector, np.zeros_like(alternate), alternate)),), column_lag=1)
     with pytest.raises(Exception, match="one scan"):
         P.refine_gaussians(*complex_geometry(), [b], bounds=bounds, device="cpu")
 
@@ -158,6 +202,19 @@ def test_beam_clock_uses_independent_exposures_and_stays_locked():
     assert out["geometry"]["row_time"] == pytest.approx(true["row_time"], abs=1.e-6)
     assert out["changes"]["row_time"] == pytest.approx(.006, abs=1.e-6)
     assert out["changes"]["scan0.axis"] == pytest.approx(.25, abs=.004)
+
+    def clock_only(g):
+        return P.refine_gaussians(ac, g, [b], bounds={}, cycles=0, beam=beam, positive=True, device="cpu")
+
+    earlier = dict(true, row_time=start["row_time"])
+    fixed = clock_only(earlier)
+    assert fixed["accepted"] and not fixed["steps"]
+    assert fixed["changes"] == pytest.approx({"row_time": .006}, abs=1.e-6)
+    same_clock = clock_only(fixed["geometry"])
+    region_fit, = same_clock["regions"]
+    assert not same_clock["accepted"] and same_clock["changes"] == {"row_time": 0.}
+    assert region_fit["total_iterations"] == region_fit["initial_iterations"]
+    np.testing.assert_array_equal(region_fit["prediction"], region_fit["initial_prediction"])
     for invalid, message in [(beam._replace(first=1), "outside recorded stretch"),
                              (beam._replace(levels=levels*0), "beam phase failed")]:
         with pytest.raises(Exception, match=message):

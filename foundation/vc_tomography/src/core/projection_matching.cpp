@@ -8,6 +8,7 @@
 #include <tuple>
 #include <Eigen/Dense>
 #include "core/matching_controls.hpp"
+#include "common/measurement_weight.hpp"
 #include "core/projector_cgls.hpp"
 #include "cpu/each.hpp"
 
@@ -88,12 +89,10 @@ struct Sample {
             const auto pixel = (detector.views.size() - 1) * d.cols + i % d.cols;
             pixels.push_back(pixel);
             observed[taken] = b[i];
-            weight[taken] = w ? w[i] : 1.;
+            weight[taken] = measurement_weight(w, i, lag);
             if (lag) {
                 pixels.push_back(pixel + lag);
                 observed[taken] -= b[i + lag];
-                // Independent observations, so their variances add.
-                weight[taken] = w ? 1. / (1. / w[i] + 1. / w[i + lag]) : .5;
             }
             if (++taken == count) break;
             next = pick(taken);

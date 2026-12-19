@@ -27,12 +27,18 @@ struct State {
     double cost = 0;
 };
 
+struct Scores {
+    double lines = 0, differences = 0;
+    double objective(int lag) const { return lag ? differences : lines; }
+};
+
 struct Region {
     const GaussianRegion& data;
     const float* background;  // device address, resident across all trials
     const Acquisition& acq;
     Device device;
     const GaussianOptions& opt;
+    int lag;
 
     void add_background(const Projector& plan, std::span<float> y, int sign) const {
         if (!background) return;
@@ -52,7 +58,7 @@ struct Region {
             target = residual;
         }
         const JointScan scan{plan, target, {t.weights, t.weights ? n : 0}};
-        auto result = fit({&scan, 1}, data.initial, opt, model.coordinates);
+        auto result = fit({&scan, 1}, data.initial, opt, model.coordinates, lag);
         model.components = std::move(result.components);
         return result.iterations;
     }
@@ -62,16 +68,24 @@ struct Region {
         add_background(plan, y, 1);
         return y;
     }
-    double loss(const Geometry& g, const Model& model, const Measurements& m) const {
+    Scores loss(const Geometry& g, const Model& model, const Measurements& m) const {
         const auto y = predict(g, model, m.detector);
-        double cost = 0;
+        Scores cost;
         for (std::size_t i = 0; i < y.size(); ++i) {
             const double w = m.weights ? m.weights[i] : 1.;
             if (!w) continue;
             const double diff = double(y[i]) - m.values[i];
-            cost += w * diff * diff;
+            cost.lines += w * diff * diff;
+            if (lag && i % m.detector.cols < std::size_t(m.detector.cols-lag)) {
+                const double pair = measurement_weight(m.weights, i, lag);
+                if (pair) {
+                    const double delta = diff - (double(y[i+lag]) - m.values[i+lag]);
+                    cost.differences += pair * delta * delta;
+                }
+            }
         }
-        if (!std::isfinite(cost)) throw Error("Gaussian calibration: non-finite prediction error");
+        if (!std::isfinite(cost.lines) || !std::isfinite(cost.differences))
+            throw Error("Gaussian calibration: non-finite prediction error");
         return cost;
     }
 };
@@ -101,7 +115,9 @@ void jacobian(const Region& b, const Geometry& g, const Model& model, const Meas
     const auto& grid = b.data.grid;
     const auto n = d.pixels(), p = changes.sides.size(), q = 10 * model.components.size();
     const int samples = d.col_samples * d.row_samples * d.time_samples;
-    const auto tile = std::clamp<std::size_t>((1 << 22) / (q+p+1+7ULL*samples), 1, 32768);
+    const auto budget = std::clamp<std::size_t>((1 << 22) / (q+p+1+7ULL*samples), 1, 32768);
+    // For a difference objective keep both endpoints in the same tile.
+    const auto tile = b.lag ? std::max<std::size_t>(1, budget/d.cols)*d.cols : budget;
     Projector plan(b.acq, g, grid, d, b.device);
     Mixture mix(b.device);
     mix.set(model.components);
@@ -131,10 +147,6 @@ void jacobian(const Region& b, const Geometry& g, const Model& model, const Meas
         derivatives.resize(count * samples);
         lines.get(derivatives.data(), derivatives.size());
         objects.get(x.data(), count * q);
-        for (std::size_t j = 0; j < q; j += 10) {
-            if (b.opt.position_limit == 0) x.middleCols(j+1, 3).setZero();
-            if (b.opt.shape_limit == 0) x.middleCols(j+4, 6).setZero();
-        }
         // Prepare only detector rows touched by this tile. Preserve the
         // original within-pixel timing even at a partial first or last row.
         window.views.clear();
@@ -158,14 +170,55 @@ void jacobian(const Region& b, const Geometry& g, const Model& model, const Meas
         for (std::size_t i = 0; i < count; ++i) {
             double v = 0;
             for (int k = 0; k < samples; ++k) v += derivatives[i*samples+k].value;
-            weights[i] = m.weights ? std::sqrt(double(m.weights[first+i])) : 1.;
-            y(i, p) = weights[i] ? m.values[first+i] - v / samples : 0.;
+            const auto at = first+i;
+            weights[i] = at % d.cols < std::size_t(d.cols-b.lag) ?
+                std::sqrt(measurement_weight(m.weights, at, b.lag)) : 0.;
+            y(i, p) = !m.weights || m.weights[at] ? m.values[at] - v / samples : 0.;
+        }
+        if (b.lag) {
+            const auto difference = [&](MatrixXd& z) {
+                for (Eigen::Index j = 0; j < z.cols(); ++j)
+                    for (std::size_t i = 0; i+b.lag < count; ++i)
+                        if (weights[i]) z(i, j) -= z(i+b.lag, j);
+            };
+            difference(x);
+            difference(y);
         }
         x.array().colwise() *= weights.array();
         y.array().colwise() *= weights.array();
         if (!x.allFinite() || !y.allFinite()) throw Error("Gaussian calibration: non-finite Jacobian");
         consume(x, y);
     }
+}
+
+// Convert the local moments to the same coordinates as the nonlinear
+// object fit. Scale by the sensitivity at the centre of the parameter box
+// so normalizing does not undo the vanishing slope at an active bound.
+MatrixXd tangent(const Region& b, const Model& m, const MatrixXd& gram) {
+    MatrixXd result = MatrixXd::Zero(gram.rows(), gram.cols());
+    for (std::size_t j = 0; j < m.components.size(); ++j) {
+        const auto* seed = b.data.initial[j].v;
+        const Matrix current = lower(m.components[j].v+4);
+        const Matrix frame = current.triangularView<Eigen::Lower>().solve(lower(seed+4)).transpose();
+        auto block = result.block<10,10>(10*j, 10*j);
+        const auto local = gram.block<10,10>(10*j, 10*j).selfadjointView<Eigen::Lower>();
+        Eigen::Matrix<double,10,10> reference;
+        for (int k = 0; k < 10; ++k) {
+            Gaussian unit{}, zero{};
+            unit.v[k] = 1.;
+            double row[10];
+            fit_gradient(b.opt, seed, m.coordinates.data()+10*j, frame, unit.v, row);
+            block.row(k) = Eigen::Map<const Eigen::RowVector<double,10>>(row);
+            fit_gradient(b.opt, seed, zero.v, frame, unit.v, row);
+            reference.row(k) = Eigen::Map<const Eigen::RowVector<double,10>>(row);
+        }
+        for (int k = 0; k < 10; ++k) {
+            const double scale = reference.col(k).dot(local * reference.col(k));
+            if (scale > 0.) block.col(k) /= std::sqrt(scale);
+            else block.col(k).setZero();
+        }
+    }
+    return result;
 }
 
 // On reconstruction exposures solve X_A R ~= [D_A, r_A], with X the
@@ -189,8 +242,8 @@ VectorXd direction(const Controls& c, std::span<const Region> regions, const Sta
         });
         // Use a scaled pseudoinverse. An unseen or frozen component, or
         // two coincident components, must not make the whole fit singular.
-        const VectorXd scale = gram.diagonal().cwiseMax(1.e-100).cwiseSqrt().cwiseInverse();
-        gram = scale.asDiagonal() * gram * scale.asDiagonal();
+        const MatrixXd transform = tangent(b, m, gram);
+        gram = transform.transpose() * (gram.selfadjointView<Eigen::Lower>() * transform);
         Eigen::SelfAdjointEigenSolver<MatrixXd> eig(gram);
         if (eig.info() != Eigen::Success) throw Error("Gaussian calibration: object eigensolve failed");
         const auto& values = eig.eigenvalues();
@@ -198,7 +251,7 @@ VectorXd direction(const Controls& c, std::span<const Region> regions, const Sta
         report.object_rank.push_back(rank);
         MatrixXd response = MatrixXd::Zero(q, p+1);
         if (rank) {
-            const MatrixXd basis = scale.asDiagonal() * eig.eigenvectors().rightCols(rank);
+            const MatrixXd basis = transform * eig.eigenvectors().rightCols(rank);
             response.noalias() = basis * (values.tail(rank).cwiseInverse().asDiagonal() * (basis.transpose()*rhs));
         }
         jacobian(b, state.geometry, m, b.data.matching, changes, [&](const MatrixXd& x, MatrixXd& y) {
@@ -238,16 +291,19 @@ struct Split {
         check_detector(acq, d);
         for (const auto& v : d.views) claim(v.stretch, v.frame, role);
     }
-    double check(const Acquisition& acq, const Measurements& m, Role role) {
+    Scores check(const Acquisition& acq, const Measurements& m, Role role, int lag) {
         add(acq, m.detector, role);
+        if (lag < 0 || lag >= m.detector.cols) throw Error("Gaussian calibration: invalid column_lag");
         if (!m.values) throw Error("Gaussian calibration: missing measurements");
-        double sum = 0;
+        Scores sum;
         for (std::size_t i = 0, n = m.detector.pixels(); i < n; ++i) {
             const auto weight = m.weights ? m.weights[i] : 1.f;
             check_measurement(m.values[i], weight);
-            sum += weight;
+            sum.lines += weight;
+            if (lag && i % m.detector.cols < std::size_t(m.detector.cols-lag))
+                sum.differences += measurement_weight(m.weights, i, lag);
         }
-        if (!sum) throw Error("Gaussian calibration: no positive-weight measurements");
+        if (!sum.objective(lag)) throw Error("Gaussian calibration: no positive-weight measurements or pairs");
         return sum;
     }
     calibration::BeamPhase time(const Acquisition& acq, const BeamTrace& t) {
@@ -303,16 +359,16 @@ GaussianCalibrationResult refine_gaussians(const Acquisition& acq, const Geometr
     out.regions.resize(input.size());
     Split split;
     double weight = 0;
-    std::vector<double> validation_weight;
+    std::vector<Scores> validation_weight;
     std::vector<Region> regions;
     std::map<std::pair<const float*, std::size_t>, detail::Array<float>> volumes;
     for (const auto& r : input) {
         check(r.initial, opt.object.cutoff);
         if (r.grid.slab_origins.size() > 1) throw Error("Gaussian calibration requires one contiguous grid per region");
         kernel::check_initial(r.background, r.grid.voxels());
-        split.check(acq, r.train, Split::train);
-        weight += split.check(acq, r.matching, Split::matching);
-        validation_weight.push_back(split.check(acq, r.validation, Split::validation));
+        split.check(acq, r.train, Split::train, opt.column_lag);
+        weight += split.check(acq, r.matching, Split::matching, opt.column_lag).objective(opt.column_lag);
+        validation_weight.push_back(split.check(acq, r.validation, Split::validation, opt.column_lag));
         if (r.held_out) split.add(acq, *r.held_out, Split::held);
         const float* volume = r.background.empty() ? nullptr : r.background.data();
         if (volume && dev != Device::CPU) {
@@ -320,7 +376,7 @@ GaussianCalibrationResult refine_gaussians(const Acquisition& acq, const Geometr
             if (fresh) it->second.put(volume, r.background.size());
             volume = it->second.data();
         }
-        regions.push_back({r, volume, acq, dev, opt.object});
+        regions.push_back({r, volume, acq, dev, opt.object, opt.column_lag});
     }
     Geometry anchored = start;
     if (opt.beam) {
@@ -338,13 +394,16 @@ GaussianCalibrationResult refine_gaussians(const Acquisition& acq, const Geometr
             if (warm) model.coordinates = warm->models[i].coordinates;
             const int iterations = regions[i].refit(g, model);
             out.regions[i].total_iterations += iterations;
-            s.cost += regions[i].loss(g, model, input[i].matching);
+            s.cost += regions[i].loss(g, model, input[i].matching).objective(opt.column_lag);
         }
         return s;
     };
     const State baseline = solve(start, nullptr);
     for (auto& r : out.regions) r.initial_iterations = r.total_iterations;
-    State current = opt.beam ? solve(anchored, nullptr) : baseline;
+    // Some callers already constructed their training volume at exactly
+    // this independent clock estimate. Do not fit that same model twice.
+    const double input_delay = calibration::geometry_calibration::row_time_of(acq, start.parameters);
+    State current = opt.beam && anchored.parameters.row_time != input_delay ? solve(anchored, nullptr) : baseline;
     const double penalty = opt.prior * opt.prior * current.cost;
     for (int cycle = 0; cycle < opt.cycles && current.cost > 0; ++cycle) {
         auto& info = out.steps.emplace_back();
@@ -381,17 +440,23 @@ GaussianCalibrationResult refine_gaussians(const Acquisition& acq, const Geometr
     for (std::size_t i = 0; i < input.size(); ++i) {
         auto& r = out.regions[i];
         const auto error = [&](const State& s) {
-            return std::sqrt(regions[i].loss(s.geometry, s.models[i], input[i].validation) / validation_weight[i]);
+            const auto cost = regions[i].loss(s.geometry, s.models[i], input[i].validation);
+            const auto sum = validation_weight[i];
+            return Scores{std::sqrt(cost.lines / sum.lines),
+                          opt.column_lag ? std::sqrt(cost.differences / sum.differences) : 0.};
         };
-        r.validation_before = error(baseline);
-        r.validation_candidate = error(current);
+        const auto before = error(baseline), proposed = error(current);
+        r.validation_before = before.lines;
+        r.validation_candidate = proposed.lines;
+        r.difference_before = before.differences;
+        r.difference_candidate = proposed.differences;
         if (!(r.validation_candidate < (1.-opt.minimum_gain)*r.validation_before)) out.accepted = false;
+        if (opt.column_lag && !(r.difference_candidate < (1.-opt.minimum_gain)*r.difference_before)) out.accepted = false;
     }
     const State& selected = out.accepted ? current : baseline;
     out.geometry = selected.geometry;
     out.candidate_changes = controls.changes(x);
-    if (opt.beam) out.candidate_changes["row_time"] = anchored.parameters.row_time -
-        calibration::geometry_calibration::row_time_of(acq, start.parameters);
+    if (opt.beam) out.candidate_changes["row_time"] = anchored.parameters.row_time - input_delay;
     out.changes = out.candidate_changes;
     if (!out.accepted) for (auto& [key, value] : out.changes) value = 0;
     for (std::size_t i = 0; i < input.size(); ++i) {

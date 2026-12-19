@@ -32,6 +32,9 @@ struct GaussianCalibrationOptions {
     double minimum_gain = 0;  // require strictly greater fractional RMS reduction in every region
     std::optional<BeamTrace> beam;
     calibration::geometry_calibration::Log log;
+    // Positive lag fits within-row differences in both reconstruction and
+    // matching. Validation must improve on both lines and their differences.
+    int column_lag = 0;
 };
 
 struct GaussianCalibrationStep {
@@ -45,6 +48,7 @@ struct GaussianRegionResult {
     std::vector<Gaussian> initial_components, components;  // refitted at input and selected geometry
     std::vector<float> initial_prediction, prediction;      // only for held_out
     double validation_before = 0, validation_candidate = 0;
+    double difference_before = 0, difference_candidate = 0;  // validation, when column_lag > 0
     int initial_iterations = 0, total_iterations = 0;      // includes all backtracking trials
 };
 

@@ -79,6 +79,7 @@ void run(Forward f, std::size_t n) {
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
 }
 void run(Residual f, std::size_t n) { each(n, f); }
+void run(DifferenceResidual f, std::size_t n) { each(n, f); }
 void run(LatticePass f, std::size_t n) { each(n, f); }
 void run(Render f, std::size_t n) { each(n, f); }
 

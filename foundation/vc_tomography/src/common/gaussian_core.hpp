@@ -1,5 +1,6 @@
 #pragma once
 #include "common/projector_core.hpp"
+#include "common/measurement_weight.hpp"
 #include "vc_tomography/gaussians.hpp"
 
 namespace vc_tomography::projection::kernel::gauss {
@@ -300,6 +301,32 @@ struct Residual {
         partial[i] = .5 * cost;
     }
 };
+// A detector difference contributes to the derivatives of both endpoints.
+// Gather each pixel's two terms locally so the adjoint needs no atomics.
+struct DifferenceResidual {
+    Residual r;
+    int cols, lag;
+    HR_HD double edge(std::size_t j, double& cost) const {
+        const double w = measurement_weight(r.weight, j, lag);
+        if (!w) return 0.;
+        const double a = static_cast<long long>(r.sums[j]) * r.unit - r.target[j];
+        const double b = static_cast<long long>(r.sums[j+lag]) * r.unit - r.target[j+lag];
+        const double wr = w * (a-b);
+        cost += wr * (a-b);
+        return wr;
+    }
+    HR_HD void operator()(std::size_t i) const {
+        double cost = 0;
+        for (std::size_t j = i; j < r.pixels; j += r.lanes) {
+            const int col = int(j % cols);
+            double unused = 0;
+            const double right = col < cols-lag ? edge(j, cost) : 0.;
+            const double left = col >= lag ? edge(j-lag, unused) : 0.;
+            r.error[j] = right - left;
+        }
+        r.partial[i] = .5 * cost;
+    }
+};
 struct Render {
     const Component* components;
     int nx, ny, nz;
@@ -369,6 +396,7 @@ void run(Prepare, std::size_t);
 void run(Cache, std::size_t);
 void run(Forward, std::size_t);
 void run(Residual, std::size_t);
+void run(DifferenceResidual, std::size_t);
 void run(Render, std::size_t);
 void moments(Projection, std::size_t count, int parts, Gaussian*);
 }

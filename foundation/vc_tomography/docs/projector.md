@@ -1522,6 +1522,95 @@ symmetry. Check the sensitivity by perturbing the geometry and refitting the
 object on reconstruction views before comparing predictions on matching views.
 Keep a separate group of exposures out of both operations for the final score.
 
+### Refine a single scan using small 3D Gaussian models
+
+Use `projection::refine_gaussians` from
+[gaussian_calibration.hpp](../include/vc_tomography/gaussian_calibration.hpp)
+or `projector.refine_gaussians` to share one geometry across local object
+fits at different heights. This is an optional calibration step. It leaves
+the acquisition and supplied geometry unchanged. Choose a few compact
+features per region. The dense object system has ten coordinates per
+Gaussian and its factorization cost grows cubically with that count.
+
+Each region predicts line integrals from a small anisotropic mixture in
+the same coordinates as `fit_gaussians`. An optional fixed voxel volume
+can account for other material on each ray. The projector traces it again
+at each trial geometry. Use signed components for corrections to that
+background. Use `positive=True` and positive seeds to fit isolated positive
+features. For a truncated detector or a narrow slab, check how much of
+each ray can be explained by the model before interpreting a shift.
+
+Split by **exposure**, including all crops of each frame across all heights.
+A frame can contribute to several regions in the same role. The solver
+rejects conflicting roles for the same stretch and frame.
+
+| Input | Use |
+| --- | --- |
+| `train` | Fit the peak, centre and shape of each Gaussian. Build the starting estimates and optional background from these exposures only. |
+| `matching` | Choose geometry steps and backtracking lengths. |
+| `validation` | Compare the input fit to the single final proposal. |
+| `held_out` | Supply only a detector. Score the two returned predictions externally on untouched measurements. |
+| `beam` | Optionally estimate the shutter using a separate consecutive trace of log air levels from this scan. |
+
+The caller must also keep validation and held-out exposures out of any
+earlier geometry fit, feature selection and preprocessing estimates.
+Provide the actual encoder course for each stretch. Both ends of a
+motion curve have fixed angle and lift. Axial scale, the linear vertical
+detector scale and row timing cannot be freed in `bounds`. These restrictions
+remove rate freedoms without establishing the absolute accuracy of the
+supplied trajectory.
+
+~~~python
+from vc_tomography import projector as P
+
+def calibrate(acq, geometry, samples, beam=None, device="auto"):
+    regions = [
+        P.GaussianRegion(grid, seeds, train, matching, validation,
+                         held_out=test_detector, background=volume)
+        for grid, seeds, train, matching, validation, test_detector, volume in samples
+    ]
+    return P.refine_gaussians(
+        acq, geometry, regions, beam=beam,
+        bounds={"scan0.axis": 0.25, "stage.axis_twice_cos": 0.2,
+                "stage.axis_twice_sin": 0.2},
+        cycles=6, iterations=80, column_lag=4, device=device)
+~~~
+
+Here `train`, `matching` and `validation` are `P.Measurements`.
+The bounds are total displacements in the native units of each control.
+The example uses detector pixels. Set `beam=P.BeamTrace(stretch, first,
+levels, centres, raster_s)` for independently measured timing with a
+known pulse interval and a recorded `period_s`. A trace that fails the
+[phase checks](calibration.md#row-time) raises an error. Omitting it
+leaves the input timing in effect. Use `bounds={}` and `cycles=0` with
+a trace to test only the timing change.
+
+Each geometry cycle estimates how refitting the object would change
+the predicted measurements. Let $X$ and $D$ be the Jacobians with
+respect to object and geometry, and let $r$ be measured minus predicted.
+For each region the solver estimates the response
+$R = X_{\mathrm{train}}^+[D_{\mathrm{train}},r_{\mathrm{train}}]$
+by weighted least squares. It stacks the reduced systems
+$[D_{\mathrm{matching}},r_{\mathrm{matching}}]-X_{\mathrm{matching}}R$
+across heights. The object Jacobian includes the bounded fit parameterization.
+A deficient geometry rank stops the step before applying the prior.
+The solver refits the objects on training data for each actual trial and
+requires the penalized matching error to decrease. The `iterations` budget
+applies to each object fit, including backtracking trials.
+
+By default the objective uses the measured lines. Positive `column_lag`
+fits differences that many horizontal samples apart within a detector
+window. A pair with positive inverse variances $a,b$ gets weight
+$ab/(a+b)$. Masking either endpoint excludes the pair.
+Every region's validation RMS must fall by more than the fractional
+`minimum_gain` (default zero) on the lines and, if enabled, the differences.
+On rejection, `geometry`, `components` and `prediction` revert to the
+starting calibration and its training fit. Inspect `candidate_changes`,
+the ranks and `surviving` derivative norm ratios to diagnose a proposal.
+A large ratio or an improvement on held-out measurements alone cannot
+certify physical positioning. Check recovery of known perturbations
+and repeatability on independent regions too.
+
 ## Run a held-out experiment from files
 
 From the project directory with the Python package on the import path, run

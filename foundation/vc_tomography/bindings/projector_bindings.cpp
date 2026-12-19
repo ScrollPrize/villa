@@ -397,10 +397,10 @@ void bind_projector(nb::module_& m) {
     m.def("projection_refine_gaussians", [](const Acquisition& a, const std::string& text,
             const std::vector<RegionInput>& inputs, const std::map<std::string, double>& bounds,
             int cycles, int iterations, double cutoff, double position, double shape_limit, double peak,
-            bool positive, double prior, double minimum_gain, const std::optional<BeamInput>& beam,
+            bool positive, double prior, double minimum_gain, int column_lag, const std::optional<BeamInput>& beam,
             const std::string& device, const std::optional<py::LogFn>& log) {
         GaussianCalibrationOptions options{bounds, {iterations, cutoff, position, shape_limit, peak, positive},
-                                            cycles, prior, minimum_gain, {}, py::python_log(log)};
+                                            cycles, prior, minimum_gain, {}, py::python_log(log), column_lag};
         if (beam) {
             const auto& [stretch, first, x, centres, raster] = *beam;
             py::require(x.shape(1) == centres.size(), "beam phase: need one centre per band");
@@ -455,6 +455,10 @@ void bind_projector(nb::module_& m) {
             region["prediction"] = array(std::move(r.prediction), dims);
             region["validation_before"] = r.validation_before;
             region["validation_candidate"] = r.validation_candidate;
+            if (column_lag) {
+                region["difference_before"] = r.difference_before;
+                region["difference_candidate"] = r.difference_candidate;
+            }
             region["initial_iterations"] = r.initial_iterations;
             region["total_iterations"] = r.total_iterations;
             models.append(region);
@@ -464,7 +468,7 @@ void bind_projector(nb::module_& m) {
         return out;
     }, "acquisition"_a, "parameters"_a, "regions"_a, "bounds"_a, "cycles"_a, "iterations"_a, "cutoff"_a,
        "position_limit"_a, "shape_limit"_a, "peak_scale"_a, "positive"_a, "prior"_a, "minimum_gain"_a,
-       "beam"_a.none(), "device"_a, "log"_a.none());
+       "column_lag"_a, "beam"_a.none(), "device"_a, "log"_a.none());
 
     m.def("projection_refine", [](const Acquisition& a, const std::string& text, const Grid& grid,
             const Detector& train, py::HostIn obs, const std::optional<py::HostIn>& weights, const Detector* held,

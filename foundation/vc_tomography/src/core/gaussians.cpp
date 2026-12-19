@@ -130,7 +130,8 @@ class Block {
             VC_TOMOGRAPHY_ON(device, run, Prepare{p.rays, frames.data(), sites.data(), p.spacing}, p.rows);
         }
     }
-    void load(const JointScan& scan) {
+    void load(const JointScan& scan, int column_lag) {
+        lag = column_lag;
         const bool weighted = !scan.weights.empty() || scan.weight != 1;
         target.ensure(pixels);
         if (weighted) weight.ensure(pixels);
@@ -156,7 +157,8 @@ class Block {
         const std::size_t lanes = std::min<std::size_t>(16384, pixels);
         partial.ensure(lanes);
         Residual f{p.sums, p.unit, target.data(), weight.data(), error.data(), partial.data(), pixels, lanes};
-        VC_TOMOGRAPHY_ON(device, run, f, lanes);
+        if (lag) VC_TOMOGRAPHY_ON(device, run, DifferenceResidual{f, p.rays.cols, lag}, lanes);
+        else VC_TOMOGRAPHY_ON(device, run, f, lanes);
         if (!gradient.empty()) {
             const auto n = gradient.size();
             const bool tiled = p.sites && n >= 128 && device == Device::CUDA;
@@ -176,6 +178,7 @@ class Block {
     Device device;
     std::size_t pixels;
     Projection p{};
+    int lag = 0;
     double bound;
     Array<Frame> frames{device};
     Array<Site> sites{device};
@@ -190,7 +193,7 @@ class Block {
 
 class Objective {
   public:
-    Objective(std::span<const JointScan> scans, double cutoff, bool cached_float, bool sampled, bool footprint)
+    Objective(std::span<const JointScan> scans, double cutoff, bool cached_float, bool sampled, bool footprint, int lag = 0)
         : mix(scans.front().plan.device()) {
         if (sampled) {
             if (footprint) throw Error("footprint cannot be combined with sampled Gaussian fitting");
@@ -200,7 +203,7 @@ class Objective {
         }
         for (const auto& scan : scans) {
             auto& b = blocks.emplace_back(std::make_unique<Block>(scan.plan, cutoff, cached_float, footprint));
-            b->load(scan);
+            b->load(scan, lag);
         }
     }
     double evaluate(std::span<const Gaussian> components, std::span<Gaussian> gradient) {
@@ -222,8 +225,8 @@ class Objective {
 // and keeps every line-search trial positive definite.
 class Fit final : public ceres::FirstOrderFunction, public ceres::IterationCallback {
   public:
-    Fit(std::span<const JointScan> scans, std::span<const Gaussian> seed, const GaussianOptions& o)
-        : initial(seed), opt(o), objective(scans, o.cutoff, o.cached_float, o.sampled, o.footprint), g(seed.size()), gradient(seed.size()) {}
+    Fit(std::span<const JointScan> scans, std::span<const Gaussian> seed, const GaussianOptions& o, int lag)
+        : initial(seed), opt(o), objective(scans, o.cutoff, o.cached_float, o.sampled, o.footprint, lag), g(seed.size()), gradient(seed.size()) {}
     int NumParameters() const override { return int(10 * initial.size()); }
     // The last trial evaluated by a line search need not be the accepted
     // point. Read the state that Ceres explicitly published for this step.
@@ -269,14 +272,7 @@ class Fit final : public ceres::FirstOrderFunction, public ceres::IterationCallb
             const auto* b = initial[i].v;
             const auto* a = gradient[i].v;
             const Matrix t = lower(b + 4).transpose();
-            deriv[0] = a[0] * (opt.positive ? b[0]*(1 + .5*x[0]) : opt.peak_scale);
-            Eigen::Map<Point>(deriv + 1) = t * Eigen::Map<const Point>(a + 1);
-            pack(deriv + 4, t * lower(a + 4));
-            for (int j = 1; j < 10; ++j) {
-                const double f = std::tanh(x[j]);
-                deriv[j] *= (j < 4 ? opt.position_limit : opt.shape_limit) * (1 - f*f);
-                if (j == 4 || j == 6 || j == 9) deriv[j] *= std::exp(opt.shape_limit * f);
-            }
+            fit_gradient(opt, b, x, t, a, deriv);
             for (int j = 0; j < 10; ++j) deriv[j] *= scale;
         }
         return std::isfinite(*cost);
@@ -331,7 +327,7 @@ GaussianResult fit_gaussians(std::span<const JointScan> scans, std::span<const G
 }
 
 GaussianResult kernel::gauss::fit(std::span<const JointScan> scans, std::span<const Gaussian> initial,
-                                   const GaussianOptions& opt, std::vector<double>& x) {
+                                   const GaussianOptions& opt, std::vector<double>& x, int column_lag) {
     kernel::check_scans(scans);
     gauss::check(initial, opt.cutoff);
     opt.checkpoints.validate(opt.iterations);
@@ -340,7 +336,7 @@ GaussianResult kernel::gauss::fit(std::span<const JointScan> scans, std::span<co
         throw Error("invalid Gaussian fitting options");
     if (opt.positive)
         for (const auto& g : initial) if (g.v[0] <= 0) throw Error("positive Gaussian fit needs positive peaks");
-    auto* fit = new gauss::Fit(scans, initial, opt);
+    auto* fit = new gauss::Fit(scans, initial, opt, column_lag);
     ceres::GradientProblem problem(fit);
     auto opts = calibration::fitting::gradient_options();
     opts.line_search_direction_type = ceres::LBFGS;

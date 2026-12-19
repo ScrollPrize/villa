@@ -454,7 +454,7 @@ def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_
 
 def refine_gaussians(acq, geometry, regions, *, bounds, cycles=6, iterations=80, cutoff=6.,
                      position_limit=2., shape_limit=1., peak_scale=1., positive=False, prior=.01,
-                     minimum_gain=0., beam: BeamTrace | None = None, device="auto", log=None):
+                     minimum_gain=0., column_lag=0, beam: BeamTrace | None = None, device="auto", log=None):
     """Refine one geometry over multiple GaussianRegion objects of the same scan.
 
     Use small anisotropic mixtures in fit_gaussians format. The optional fixed
@@ -472,13 +472,16 @@ def refine_gaussians(acq, geometry, regions, *, bounds, cycles=6, iterations=80,
     encoder rates are fixed. Supply a separate BeamTrace and acquisition
     period_s to estimate timing first. Its frames cannot have any other role.
     For a timing-only proposal, use bounds={} and cycles=0 with a beam trace.
+    A positive column_lag fits within-row differences separated by that many
+    samples. Both the original lines and their differences must then improve
+    on validation at every height. Either endpoint can mask a difference.
     """
     regions = [b._replace(initial=np.ascontiguousarray(b.initial, dtype=np.float64)) for b in regions]
     if beam is not None:
         beam = beam._replace(levels=np.ascontiguousarray(beam.levels, dtype=np.float64))
     return _core.projection_refine_gaussians(acquisition(acq), _text(geometry), regions, bounds, cycles,
                                              iterations, cutoff, position_limit, shape_limit, peak_scale,
-                                             positive, prior, minimum_gain, beam, device, log)
+                                             positive, prior, minimum_gain, column_lag, beam, device, log)
 
 
 def refine(acq, geometry, grid, train, measurements, *, bounds, held_out=None, weights=None,

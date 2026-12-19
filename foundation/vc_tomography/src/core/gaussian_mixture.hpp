@@ -7,7 +7,7 @@ namespace vc_tomography::projection::kernel::gauss {
 // Optional warm start in the original fit coordinates. Retaining the
 // original seed keeps position and shape limits fixed over geometry trials.
 GaussianResult fit(std::span<const JointScan>, std::span<const Gaussian>, const GaussianOptions&,
-                   std::vector<double>& parameters);
+                   std::vector<double>& parameters, int column_lag = 0);
 
 using Matrix = Eigen::Matrix3d;
 using Point = Eigen::Vector3d;
@@ -21,6 +21,20 @@ inline Matrix lower(const double* l) {
 inline void pack(double* l, const Matrix& a) {
     l[0] = a(0,0); l[1] = a(1,0); l[2] = a(1,1);
     l[3] = a(2,0); l[4] = a(2,1); l[5] = a(2,2);
+}
+
+// Chain a gradient back to the bounded fit coordinates. The frame is
+// L0^T for raw component coordinates, or (L^-1 L0)^T for local moments.
+inline void fit_gradient(const GaussianOptions& opt, const double* b, const double* x,
+                         const Matrix& t, const double* a, double* deriv) {
+    deriv[0] = a[0] * (opt.positive ? b[0]*(1 + .5*x[0]) : opt.peak_scale);
+    Eigen::Map<Point>(deriv + 1) = t * Eigen::Map<const Point>(a + 1);
+    pack(deriv + 4, t * lower(a + 4));
+    for (int j = 1; j < 10; ++j) {
+        const double f = std::tanh(x[j]);
+        deriv[j] *= (j < 4 ? opt.position_limit : opt.shape_limit) * (1 - f*f);
+        if (j == 4 || j == 6 || j == 9) deriv[j] *= std::exp(opt.shape_limit * f);
+    }
 }
 
 inline void check(std::span<const Gaussian> components, double cutoff) {
