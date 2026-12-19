@@ -442,9 +442,11 @@ endif()
 
 vc_add_test(NAME test_normalgridtools)
 
-# Live S3: PHerc 0139 catalog/object-store identity. Soft-skips when offline;
+# Live S3: PHerc 0139 catalog/object-store identity and the catalog rule for
+# Open Data volumes (PHerc 0332). Soft-skips when offline;
 # VC_TEST_REQUIRE_NETWORK=1 turns that into a failure.
 vc_add_test(NAME test_volume_live_s3
+    LIBS doctest::doctest vc_core vc_lasagna
     INCLUDES ${PROJECT_SOURCE_DIR}/apps/VC3D)
 set_property(TEST test_volume_live_s3 APPEND PROPERTY LABELS network)
 

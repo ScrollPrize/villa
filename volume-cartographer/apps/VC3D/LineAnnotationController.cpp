@@ -21,6 +21,7 @@
 #include "CState.hpp"
 #include "FiberNameDisplay.hpp"
 #include "FiberSaveBatchTracker.hpp"
+#include "OpenDataCatalogGate.hpp"
 #include "OpenDataLasagna.hpp"
 #include "FiberLineGeometry.hpp"
 #include "FiberMapAutoLink.hpp"
@@ -2697,8 +2698,17 @@ void LineAnnotationController::connectSessionEditing(LineAnnotationDialog* dialo
                 session.optimizedLineBeforeModeChange = session.optimizedLine;
                 session.branchesBeforeModeChange = session.branches;
                 session.fiberOptimizationMode = mode;
-                if (ensureDatasetForSession(session))
+                // The dataset prompts yield; a store update may discard the pane.
+                const auto owned = pane->session;
+                const auto paneOwnsSession = [&] {
+                    pane = paneForSurface(surfaceName);
+                    return pane && pane->session == owned;
+                };
+                if (ensureDatasetForSession(session) && paneOwnsSession())
                     startFiberModeOptimization(session, true, std::nullopt, true);
+                if (!paneOwnsSession()) {
+                    return;
+                }
                 if (session.taskState != LineAnnotationSession::TaskState::Running) {
                     session.fiberOptimizationMode =
                         session.fiberOptimizationModeBeforeTask;
@@ -8902,11 +8912,53 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
                 resolved, options);
             (void)vc::fiber_tracer::resolveFiberPredictionTraceScales(
                 openedDataset.manifest());
+            // Open Data volumes are named by the project's catalog, else a
+            // refreshed cache, else one loaded here (Retry when that fails).
+            auto catalog = vpkg->catalog();
             std::vector<VolumePkg::PreparedVolumeAttachment> volumes;
-            for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(
-                     openedDataset, selected)) {
-                volumes.push_back(std::move(prepared));
+            const auto prepare = [&] {
+                volumes.clear();
+                for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(
+                         openedDataset, selected, catalog.get())) {
+                    volumes.push_back(std::move(prepared));
+                }
+            };
+            try {
+                prepare();
+            } catch (const vc::project::CatalogLookupError& error) {
+                // The Retry prompt runs an event loop: a store update may close
+                // this session's pane, or the project may change, meanwhile.
+                // Only a session a pane owns may wait on it; holding it keeps it
+                // alive, and it is used afterwards only if its pane still holds it.
+                std::shared_ptr<LineAnnotationSession> owned;
+                for (const auto& pane : _panes)
+                    if (pane.session.get() == &session) owned = pane.session;
+                const auto generation = _packageGeneration;
+                const auto sequence = _attachmentSequence;
+                QString loadError;
+                const auto loaded = vc3d::opendata::catalogForOpenDataLocations(
+                    _parentWidget, tr("Fiber Inference Dataset"), {error.location()}, catalog,
+                    !headless && owned, &loadError);
+                const bool sessionOpen = std::any_of(_panes.begin(), _panes.end(), [&](const auto& pane) {
+                    return owned && pane.session == owned;
+                });
+                if ((stillValid && !stillValid()) || !_state || _state->vpkg() != vpkg ||
+                    _packageGeneration != generation || _attachmentSequence != sequence ||
+                    (owned && !sessionOpen)) {
+                    return false;
+                }
+                if (!loaded) {
+                    // A user who saw the Retry prompt cancelled it.
+                    if (headless || !owned) showError(loadError, headless);
+                    return false;
+                }
+                catalog = *loaded;
+                prepare();
             }
+            if (std::any_of(volumes.begin(), volumes.end(), [](const auto& volume) {
+                    return vc::project::isOpenDataBucketLocation(volume.location);
+                }))
+                vpkg->adoptCatalog(catalog);
             const auto result = vpkg->attachPreparedLasagnaDataset(
                 selected, {}, true, volumes);
             if (result == VolumePkg::AttachLasagnaResult::VolumeIdConflict) {

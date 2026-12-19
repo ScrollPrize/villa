@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,6 +66,38 @@ std::optional<vcr::catalog::OpenDataVolumeView> catalogVolumeView(const vcr::cat
 // catalog volume's ID at every level and the voxel size of the opened grid.
 // Empty for other locations.
 nlohmann::json catalogVolumeMetadata(const vcr::catalog::OpenDataManifest*, const std::string& location);
+
+// Volumes in the Open Data bucket are named by the catalog, so one opens or
+// attaches only once the catalog lists it: as a volume's own zarr, a dataset
+// derived from it, or a store inside such a dataset (a Lasagna group).
+// True for locations under the bucket root, in any of its spellings
+// (s3://vesuvius-challenge-open-data/ and its https:// endpoints).
+[[nodiscard]] bool isOpenDataBucketLocation(const std::string& location);
+
+enum class CatalogLookupFailure {
+    CatalogUnavailable,  // no catalog was loaded
+    NotInCatalog,        // the catalog has no entry for the location
+};
+
+// An Open Data volume whose catalog entry could not be found. It is thrown
+// before anything opens or a project entry changes.
+class CatalogLookupError : public std::runtime_error
+{
+public:
+    CatalogLookupError(CatalogLookupFailure failure, std::string location);
+    [[nodiscard]] CatalogLookupFailure failure() const noexcept { return failure_; }
+    [[nodiscard]] const std::string& location() const noexcept { return location_; }
+
+private:
+    CatalogLookupFailure failure_;
+    std::string location_;
+};
+
+// Throws CatalogLookupError when `location` is in the Open Data bucket and
+// `catalog` is missing or has no entry for it; other locations pass.
+void requireCatalogEntry(const vcr::catalog::OpenDataManifest* catalog, const std::string& location);
+// Whether requireCatalogEntry passes, without throwing.
+[[nodiscard]] bool catalogNames(const vcr::catalog::OpenDataManifest* catalog, const std::string& location);
 
 // The open volume's voxels in the store: those of the volume objects made on it
 // are kept in (the catalog volume it shows, so every working level and derived
@@ -189,6 +222,27 @@ public:
 
     // The catalog the package was loaded with (LoadOptions::catalog).
     [[nodiscard]] const std::shared_ptr<const vcr::catalog::OpenDataManifest>& catalog() const { return opts_.catalog; }
+    // Gives the package `catalog` to name the Open Data volumes about to be
+    // attached: its first catalog, or a newer one (a refresh) that lists them.
+    // Every open volume keeps its frame (annotationVolume): throws, keeping the
+    // current catalog, when `catalog` would name an open remote volume
+    // otherwise than the current one does; reopening the project resolves it.
+    // Returns catalog().
+    const std::shared_ptr<const vcr::catalog::OpenDataManifest>& adoptCatalog(
+        std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog);
+    // Volume entries in the Open Data bucket: those that open only with the catalog.
+    [[nodiscard]] std::vector<std::string> openDataVolumeLocations() const;
+    // Open Data volumes the last resolution left unopened because their catalog
+    // entry was not found; their project entries are unchanged.
+    struct UnopenedOpenDataVolume {
+        std::string location;
+        vc::project::CatalogLookupFailure failure;
+        std::string message;
+    };
+    [[nodiscard]] const std::vector<UnopenedOpenDataVolume>& unopenedOpenDataVolumes() const
+    {
+        return unopenedOpenDataVolumes_;
+    }
     // What a loaded remote volume shows in that catalog; nullopt for other volumes.
     [[nodiscard]] std::optional<vcr::catalog::OpenDataVolumeView> catalogView(const std::string& volumeId) const;
     // An overlay samples in the base volume's voxels; refused only when the
@@ -222,9 +276,14 @@ private:
     std::map<std::string, std::shared_ptr<Volume>> loadedVolumes_;
     std::map<std::string, std::vector<std::string>> volumeTagsByID_;
     std::vector<std::filesystem::path> resolvedNormalGridPaths_;
+    std::vector<UnopenedOpenDataVolume> unopenedOpenDataVolumes_;
 
     void resolveAll();
     void resolveVolumeEntry(const vc::project::Entry& e);
+    void recordUnopened(const vc::project::CatalogLookupError& error);
+    // An attachment's Open Data volume must be listed by the package's
+    // catalog and carry the ID that catalog gives it.
+    void requireCatalogNaming(const std::string& location, const Volume& volume) const;
     bool registerVolumeViews(const std::shared_ptr<Volume>& volume, const vc::project::Entry& entry,
                              bool replace = false);
     void resolveNormalGridEntry(const vc::project::Entry& e);

@@ -36,10 +36,13 @@ struct OpenDataLasagnaPreparation {
 // selection optionally restricts the volumes and representations prepared;
 // nullptr prepares everything. Data chunks stay lazy (vc_reader's file cache
 // persists them).
+// Open Data volumes are named by `catalog` (vc::project::requireCatalogEntry);
+// a dataset it does not name is not prepared and not replaced.
 [[nodiscard]] OpenDataLasagnaPreparation prepareOpenDataLasagna(
     const vcr::catalog::OpenDataSample& sample,
     const std::filesystem::path& remoteCacheRoot,
-    const OpenDataResourceSelection* selection = nullptr);
+    const OpenDataResourceSelection* selection = nullptr,
+    const vcr::catalog::OpenDataManifest* catalog = nullptr);
 
 // Attaches the prepared datasets and removes the project's other cached copies
 // of the same artifacts (superseded or failed downloads). Returns the number

@@ -49,6 +49,18 @@ vc_register_ctest(catalog_project_dialog test_catalog_project_dialog)
 set_tests_properties(catalog_project_dialog PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
+add_executable(test_open_data_catalog_gate
+    test_open_data_catalog_gate.cpp
+    ../OpenDataCatalogGate.cpp)
+set_target_properties(test_open_data_catalog_gate PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+target_include_directories(test_open_data_catalog_gate PRIVATE ${PROJECT_SOURCE_DIR}/apps/VC3D)
+target_link_libraries(test_open_data_catalog_gate PRIVATE Qt6::Core Qt6::Concurrent Qt6::Widgets Qt6::Test vc_core)
+add_test(NAME open_data_catalog_gate COMMAND test_open_data_catalog_gate)
+vc_register_test_target(test_open_data_catalog_gate)
+vc_register_ctest(open_data_catalog_gate test_open_data_catalog_gate)
+set_tests_properties(open_data_catalog_gate PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
 
 add_executable(test_settings_filter
     test_settings_filter.cpp

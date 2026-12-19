@@ -35,11 +35,14 @@ std::string attachmentLocationForGroup(const LasagnaChannelGroup& group)
 }
 
 std::shared_ptr<Volume> openRegularVolumeForGroup(
-    const LasagnaChannelGroup& group)
+    const LasagnaChannelGroup& group,
+    const vcr::catalog::OpenDataManifest* catalog)
 {
     const std::string location = attachmentLocationForGroup(group);
+    vc::project::requireCatalogEntry(catalog, location);
     if (group.isRemote())
-        return Volume::NewFromUrl(location, {}, group.discoverAwsCredentials);
+        return Volume::NewFromUrl(location, vc::project::catalogVolumeMetadata(catalog, location),
+                                  group.discoverAwsCredentials);
     return Volume::New(std::filesystem::path(location));
 }
 
@@ -63,7 +66,8 @@ std::vector<std::string> lasagnaProjectVolumeTags(
 
 std::vector<PreparedLasagnaProjectVolume> prepareLasagnaProjectVolumes(
     const LasagnaDataset& dataset,
-    std::string manifestLocation)
+    std::string manifestLocation,
+    const vcr::catalog::OpenDataManifest* catalog)
 {
     const auto& manifest = dataset.manifest();
     if (manifestLocation.empty()) {
@@ -93,7 +97,7 @@ std::vector<PreparedLasagnaProjectVolume> prepareLasagnaProjectVolumes(
             continue;
         }
 
-        auto volume = openRegularVolumeForGroup(group);
+        auto volume = openRegularVolumeForGroup(group, catalog);
         const auto channels = volume->channelCount() ? group.channels : std::vector<std::string>{};
         if (volume->channelCount() && *volume->channelCount() != static_cast<std::int64_t>(channels.size()))
             throw std::runtime_error("manifest channel count does not match " + location);
