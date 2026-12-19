@@ -1490,6 +1490,38 @@ difference evaluations. The support check includes the full range of row times a
 offsets, and both endpoints of each matched pair. Each residual in such a group sees at
 most one perturbed parameter. The normal equations still include all requested parameters.
 
+### Separate row timing from helical drift
+
+When refining a single helix, keep the long-term rotation and lift rates tied to
+the encoder record, or constrain the row delay independently using evidence such
+as [beam dips during a refill](calibration.md#row-time). A fixed central motion knot alone
+still allows a linear change of rate on either side. A narrow band following a
+slice gives especially little information for separating row timing from motion.
+Include well-separated detector rows in the same exposures and share the motion
+across those rows.
+
+An ideal helix illustrates why a good prediction on unseen angles can coexist
+with a distorted object. Assume horizontal parallel rays, constant angular and
+lift rates $\omega$ and $v$, and a linear shutter with delay $\tau$ in frame
+periods per row. Measure frame time $f$, detector row $r$ and object height $z$
+relative to their respective centres. In detector pixels and radians,
+
+$$
+t=f+\tau r,\qquad z=r-vt,\qquad \theta=\omega t.
+$$
+
+Changing the delay to $\tau+\delta$ and multiplying **both** rates by
+$s=1/(1+v\delta)$ yields $z'=sz$ and $\theta'=\theta+\omega s\delta z$.
+Stretch the object axially by $s$ and rotate each original transverse section
+by $\omega s\delta z$. Every new line integral then equals the original one
+because the mapping within each section is a rigid rotation. The equality holds
+at every exposure sample, including all held-out angles.
+
+Beam divergence, detector distortion and nonuniform motion can break this
+symmetry. Check the sensitivity by perturbing the geometry and refitting the
+object on reconstruction views before comparing predictions on matching views.
+Keep a separate group of exposures out of both operations for the final score.
+
 ## Run a held-out experiment from files
 
 From the project directory with the Python package on the import path, run

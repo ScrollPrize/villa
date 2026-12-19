@@ -740,6 +740,39 @@ def test_matched_rays_compare_in_a_common_depth_plane():
         P.pair_offsets(ac, g, P.RayPairs(a, b, [np.nan, 0.]))
 
 
+@pytest.mark.parametrize("lift,delay_change", [(.19, .008), (-.17, -.011)])
+def test_linear_helix_timing_and_rate_change_can_twist_the_object(lift, delay_change):
+    ac = acquisition()
+    mid_frame = (ac["per_turn"] - 1) / 2
+    mid_row = (ac["rows"] - 1) / 2
+    course = ac["scans"][0]["stretches"][0]
+    course["rows"] = lift * (np.arange(ac["per_turn"]) - mid_frame)
+    omega = 2 * np.pi / ac["per_turn"]
+    g = dict(scans=[dict(axis=21.5)], row_time=-.012, divergence=0.)
+    views = [[0, 0, f, r, c] for f in range(1, ac["per_turn"] - 1, 3)
+             for r in (0, 6.25, ac["rows"] - 1) for c in (3., 31.5)]
+
+    # Two points fix each line. The rotation is rigid within every horizontal section.
+    def points(geometry):
+        origin, direction = P.rays(ac, geometry, views).transpose(1, 0, 2)
+        return np.concatenate([origin - 12 * direction, origin + 12 * direction])
+
+    original = points(g)
+    changed = dict(g, row_time=g["row_time"] + delay_change)
+    assert np.max(np.abs(points(changed) - original)) > .01
+    scale = 1 / (1 + lift * delay_change)
+    changed["motion"] = [
+        dict(scan=0, stretch=0, frame=f, angle=(scale - 1) * omega * (f - mid_frame),
+             row=(scale - 1) * lift * (f - mid_frame)) for f in (0, ac["per_turn"] - 1)
+    ]
+    x, y, z = original.T
+    twist = omega * scale * delay_change * (z - mid_row)
+    expected = np.column_stack([x * np.cos(twist) - y * np.sin(twist),
+                                x * np.sin(twist) + y * np.cos(twist),
+                                mid_row + scale * (z - mid_row)])
+    np.testing.assert_allclose(points(changed), expected, atol=1.e-11, rtol=0.)
+
+
 @pytest.mark.parametrize("device", tomo.devices())
 def test_helical_opposite_views_require_different_detector_rows(device):
     ac = acquisition(40, 29, 32)
