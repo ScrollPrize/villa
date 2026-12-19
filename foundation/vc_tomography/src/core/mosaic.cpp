@@ -80,6 +80,9 @@ struct MosaicCanvas::Impl {
     Array<CanvasTarget> targets;
     Array<CanvasOpposite> opposite;
     Array<CanvasDisc> discs;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+    cuda::DeviceBuffer<cuda::CanvasGap> clip_gaps;
+#endif
     Array<float> ordinary, regional_weights, regional_image;
     Array<float> RS, RW;             // (n_slices, NG, size): the reference's weight x value and weight on the canvas' rays
     Array<ReferenceView> ref_views;
@@ -125,8 +128,9 @@ struct MosaicCanvas::Impl {
     void match_overlaps(int y);
     void make(int y);
     void filter(int y, float* sums, float* weights, Array<float>& filtered, CanvasDebug* debug);
-    void project(int y, SliceRoi region, const float* filtered, Array<float>& image);
-    void exposure_regions(int y, SliceRoi region);
+    void project(int y, SliceRoi region, const float* filtered, float* image);
+    void render(int y, const SliceRoi* roi, CanvasDebug* debug, float* out, std::optional<std::size_t> device_count);
+    void exposure_regions(int y, SliceRoi region, float* result);
 };
 
 MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) : impl_(std::make_unique<Impl>(config.device)) {
@@ -234,6 +238,7 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
 
 MosaicCanvas::~MosaicCanvas() = default;
 int MosaicCanvas::size() const { return impl_->out_size; }
+int MosaicCanvas::tile_columns() const { return impl_->n; }
 int MosaicCanvas::sinogram_size() const { return impl_->size; }
 bool MosaicCanvas::exposure_weighted() const { return bool(impl_->highpass); }
 int MosaicCanvas::half() const { return impl_->out_half; }
@@ -1097,11 +1102,10 @@ void MosaicCanvas::Impl::filter(int y, float* Gy, float* Wy, Array<float>& filte
     }
 }
 
-void MosaicCanvas::Impl::project(int y, SliceRoi R, const float* filtered, Array<float>& image) {
+void MosaicCanvas::Impl::project(int y, SliceRoi R, const float* filtered, float* image) {
     const Made& M = made[y];
     const int bp_views = static_cast<int>(M.angles.size()), os = cfg.bp_oversample;
     const int ny = R.y1 - R.y0, nx = R.x1 - R.x0;
-    image.ensure(static_cast<std::size_t>(ny) * nx);
     if (fourier_taps) {
         const int side = 2 * grid_half + 1;
         const int w = fourier_roi ? nx : side, h = fourier_roi ? ny : side;
@@ -1111,16 +1115,16 @@ void MosaicCanvas::Impl::project(int y, SliceRoi R, const float* filtered, Array
             fourier_width = w;
             fourier_height = h;
         }
-        fourier->slice(M.angles, filtered, bp.scale, image.data(), R.x0, R.y0, nx, ny);
+        fourier->slice(M.angles, filtered, bp.scale, image, R.x0, R.y0, nx, ny);
         return;
     }
     BackprojectParams bp = this->bp;
     bp.x0 = R.x0, bp.y0 = R.y0;
     const float* rows = detail::fbp_rows(cfg.device, filtered, up.data(), bp_views, size, os, degree);
-    VC_TOMOGRAPHY_ON(cfg.device, backproject, rows, M.angles.data(), image.data(), bp_views, size * os, ny, nx, bp);
+    VC_TOMOGRAPHY_ON(cfg.device, backproject, rows, M.angles.data(), image, bp_views, size * os, ny, nx, bp);
 }
 
-void MosaicCanvas::Impl::exposure_regions(int y, SliceRoi output) {
+void MosaicCanvas::Impl::exposure_regions(int y, SliceRoi output, float* result) {
     const Made& M = made[y];
     const auto& aligned = kept[y];
     std::vector<CanvasDisc> footprints;
@@ -1144,10 +1148,10 @@ void MosaicCanvas::Impl::exposure_regions(int y, SliceRoi output) {
     const auto blend = [&](int focus, SliceRoi region, const float* image) {
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         if (cfg.device == Device::CUDA)
-            cuda::blend_region(discs.data(), footprints.size(), focus, region, output, image, img.data());
+            cuda::blend_region(discs.data(), footprints.size(), focus, region, output, image, result);
         else
 #endif
-            cpu::blend_region(discs.data(), footprints.size(), focus, region, output, image, img.data());
+            cpu::blend_region(discs.data(), footprints.size(), focus, region, output, image, result);
     };
     blend(-1, output, nullptr);
     const std::size_t samples = std::size_t(NG) * size;
@@ -1196,28 +1200,49 @@ void MosaicCanvas::Impl::exposure_regions(int y, SliceRoi output) {
             highpass->apply(rows, rows, std::min(64, NG - r));
         }
         add(1.f);
-        project(y, regions[i], filt.data(), regional_image);
+        const auto& region = regions[i];
+        regional_image.ensure(std::size_t(region.x1-region.x0) * (region.y1-region.y0));
+        project(y, region, filt.data(), regional_image.data());
         blend(int(i), regions[i], regional_image.data());
     }
 }
 
 void MosaicCanvas::slice(int y, float* out, const SliceRoi* roi, CanvasDebug* debug) {
-    Impl& I = *impl_;
+    impl_->render(y, roi, debug, out, std::nullopt);
+}
+
+void MosaicCanvas::slice_into(int y, float* out, std::size_t count, const SliceRoi* roi) {
+    impl_->render(y, roi, nullptr, out, count);
+}
+
+void MosaicCanvas::Impl::render(int y, const SliceRoi* roi, CanvasDebug* debug, float* out,
+                                std::optional<std::size_t> device_count) {
+    Impl& I = *this;
     if (y < 0 || y >= I.n_slices) throw Error("mosaic canvas: no such slice");
-    if (!I.made[static_cast<std::size_t>(y)].done) I.make(y);
     const int size = I.out_size, m = I.grid_half - I.out_half;
     const SliceRoi whole{0, size, 0, size};
     const SliceRoi asked = roi ? *roi : whole;
     if (!(0 <= asked.x0 && asked.x0 < asked.x1 && asked.x1 <= size && 0 <= asked.y0 && asked.y0 < asked.y1 && asked.y1 <= size)) throw Error("mosaic canvas: the region is not inside the canvas");
     const SliceRoi R{asked.x0 + m, asked.x1 + m, asked.y0 + m, asked.y1 + m};   // in the padded output grid
     const int ny = R.y1 - R.y0, nx = R.x1 - R.x0;
+    const auto count = std::size_t(ny) * nx;
+    if (!out || (device_count && *device_count != count)) throw Error("mosaic canvas: wrong slice output size");
+    if (!I.made[static_cast<std::size_t>(y)].done) I.make(y);
+    const bool download = !device_count && I.cfg.device != Device::CPU;
+    if (download) I.img.ensure(count);
+    float* target = download ? I.img.data() : out;
     auto& baseline = I.highpass ? I.ordinary : I.filt;
     I.filter(y, I.slice_of(I.G, y), I.slice_of(I.W, y), baseline, debug);
-    I.project(y, R, baseline.data(), I.img);
-    if (I.highpass) I.exposure_regions(y, R);
-    I.img.get(out, static_cast<std::size_t>(ny) * nx);
+    I.project(y, R, baseline.data(), target);
+    if (I.highpass) I.exposure_regions(y, R, target);
+    if (download) I.img.get(out, count);
     if (!I.cfg.clip_to_tiles) return;
-    // nothing is reconstructed outside the tiles' discs (from each axis to the far end of its rows)
+    // Compute the same integer boundaries on the host for either destination.
+    // Each row has at most one more gap than the number of covering discs.
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+    const std::size_t stride = I.tiles.size() + 1;
+    std::vector<cuda::CanvasGap> gaps(device_count && I.cfg.device == Device::CUDA ? ny * stride : 0);
+#endif
 #pragma omp parallel for schedule(static)
     for (int r = 0; r < ny; ++r) {
         std::vector<std::pair<int, int>> spans;
@@ -1232,14 +1257,32 @@ void MosaicCanvas::slice(int y, float* out, const SliceRoi* roi, CanvasDebug* de
         }
         std::sort(spans.begin(), spans.end());
         float* row = out + static_cast<std::size_t>(r) * nx;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+        std::size_t index = r * stride;
+#endif
+        const auto clear = [&](int lo, int hi) {
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+            if (!gaps.empty()) {
+                gaps[index++] = {lo, hi};
+                return;
+            }
+#endif
+            std::fill(row + lo, row + hi, 0.f);
+        };
         int x = 0;
         for (const auto& [a, b] : spans) {
-            if (a > x) std::fill(row + x, row + std::min(a, nx), 0.f);
+            if (a > x) clear(x, std::min(a, nx));
             x = std::max(x, std::min(b, nx));
             if (x >= nx) break;
         }
-        if (x < nx) std::fill(row + std::max(x, 0), row + nx, 0.f);
+        if (x < nx) clear(x, nx);
     }
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+    if (!gaps.empty()) {
+        I.clip_gaps.upload(gaps.data(), gaps.size());
+        cuda::clear_canvas_gaps(out, ny, nx, I.clip_gaps.data(), stride);
+    }
+#endif
 }
 
 const std::vector<double>& MosaicCanvas::levels(int y) const {

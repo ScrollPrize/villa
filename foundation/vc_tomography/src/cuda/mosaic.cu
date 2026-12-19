@@ -7,6 +7,28 @@
 
 namespace vc_tomography::cuda {
 
+namespace {
+struct ClearGaps {
+    float* out;
+    int cols;
+    const CanvasGap* gaps;
+    std::size_t stride;
+    __device__ void operator()(std::size_t i) const {
+        const auto row = i / 256;
+        for (std::size_t j = 0; j < stride; ++j) {
+            const auto gap = gaps[row * stride + j];
+            if (gap.hi == 0) break;
+            for (auto x = gap.lo + i % 256; x < std::size_t(gap.hi); x += 256)
+                out[row * cols + x] = 0.f;
+        }
+    }
+};
+}  // namespace
+
+void clear_canvas_gaps(float* out, int rows, int cols, const CanvasGap* gaps, std::size_t stride) {
+    each(std::size_t(rows) * 256, ClearGaps{out, cols, gaps, stride});
+}
+
 void apply_tile_matches(int rows, overlap::ApplyTileMatches op) {
     each(static_cast<std::size_t>(rows) * op.n, op, nullptr);
 }

@@ -10,6 +10,20 @@ from .geometry import acquisition, _text
 
 Grid = _core.ProjectionGrid
 
+# Persistent, sampled Gaussian reconstruction and update groups.
+GaussianField = _core.GaussianField
+GaussianLattice = _core.GaussianLattice
+GaussianBatch = _core.GaussianBatch
+GaussianCheckpoint = _core.GaussianCheckpoint
+GaussianProjection = _core.GaussianProjection
+GaussianDetectorLoss = _core.GaussianDetectorLoss
+GaussianOptimizer = _core.GaussianOptimizer
+GAUSSIAN_AMPLITUDE = _core.GAUSSIAN_AMPLITUDE
+GAUSSIAN_POSITION = _core.GAUSSIAN_POSITION
+GAUSSIAN_COVARIANCE = _core.GAUSSIAN_COVARIANCE
+GAUSSIAN_GEOMETRY = _core.GAUSSIAN_GEOMETRY
+GAUSSIAN_ALL = _core.GAUSSIAN_ALL
+
 
 class AcquisitionData(NamedTuple):
     acquisition: _core.GeometryAcquisition
@@ -152,6 +166,17 @@ def slice_rows(acq, geometry, detector, measurements, heights, *, reference_xy=(
                                                  measurements, heights, reference_xy, device))
 
 
+def slice_rows_into(acq, geometry, detector, measurements, heights, values, weights, *, reference_xy=(0., 0.)):
+    """Gather like slice_rows into two (height, view, column) arrays.
+
+    All three arrays must be disjoint, C-contiguous float32 arrays, all on
+    the CPU or all on the current CUDA device. Return the small (height,
+    view) angle table on the host for MosaicCanvas.add_view_angles and add.
+    """
+    return _core.projection_slice_rows_into(acquisition(acq), _text(geometry), detector,
+                                            measurements, heights, reference_xy, values, weights)
+
+
 def predict_opposed(acq, geometry, target, source, data, *, tile=(16, 64),
                     position_tolerance=.01, angle_tolerance=.01, device="auto"):
     """Predict native target windows from opposed exposures in the same scan.
@@ -283,6 +308,10 @@ def Projector(acq, geometry, grid, detector, *, device="auto", xy_bin=1, fourier
     data is (view, row, col). Transmission averages exp(-line integral).
     Adjoint is the transpose of forward, the average of the line integrals.
     predict returns (forward, transmission) in one traversal.
+    forward_into(volume, out), adjoint_into(integrals, out) and
+    filtered_backproject_into(integrals, out, gain) use caller-owned,
+    nonoverlapping buffers on the plan device. CUDA calls synchronize
+    at the boundary. The gain is a sequence of host values.
     With xy_bin=b, project means of b by b transverse blocks. The adjoint
     distributes back to the fine grid. Both transverse sizes must divide by b.
     Nonempty fourier_groups selects an approximate Fourier-slice forward and

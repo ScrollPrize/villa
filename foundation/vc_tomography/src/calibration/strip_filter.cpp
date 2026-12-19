@@ -46,6 +46,7 @@ StripFilter::StripFilter(const FourierFilterSpec& s, std::span<const float> dark
     impl_->gain.put(gain.data(), gain.size());
 }
 StripFilter::~StripFilter() = default;
+Device StripFilter::device() const { return impl_->device; }
 int StripFilter::width() const { return impl_->fft->spec().w; }
 int StripFilter::height() const { return impl_->fft->spec().h; }
 int StripFilter::output_height() const { return height() - 2 * impl_->margin; }
@@ -53,6 +54,18 @@ int StripFilter::output_height() const { return height() - 2 * impl_->margin; }
 void StripFilter::apply(std::span<const std::uint16_t> raw, std::span<const std::int32_t> row0,
                         std::span<float> out, std::span<const float> scale, float level,
                         std::span<const float> column_offset) {
+    run(raw, row0, out, scale, level, column_offset, Device::CPU);
+}
+
+void StripFilter::apply_into(std::span<const std::uint16_t> raw, std::span<const std::int32_t> row0,
+                             std::span<float> out, std::span<const float> scale, float level,
+                             std::span<const float> column_offset) {
+    run(raw, row0, out, scale, level, column_offset, device());
+}
+
+void StripFilter::run(std::span<const std::uint16_t> raw, std::span<const std::int32_t> row0,
+                      std::span<float> out, std::span<const float> scale, float level,
+                      std::span<const float> column_offset, Device destination) {
     auto& p = *impl_;
     const auto n = row0.size();
     const int h = height(), w = width(), keep = output_height();
@@ -67,12 +80,14 @@ void StripFilter::apply(std::span<const std::uint16_t> raw, std::span<const std:
         !std::all_of(column_offset.begin(), column_offset.end(), [](float v) { return std::isfinite(v); }))
         throw Error("strip filter: expected finite offsets");
     if (!n) return;
-    if (!column_offset.empty() && block_spectra_core::overlaps(column_offset.data(), column_offset.size_bytes(),
-                                                               out.data(), out.size_bytes()))
+    if (destination == Device::CPU && !column_offset.empty() &&
+        block_spectra_core::overlaps(column_offset.data(), column_offset.size_bytes(),
+                                     out.data(), out.size_bytes()))
         throw Error("strip filter: column offsets overlap the output");
     p.work.ensure(raw.size());
     auto* dst = out.data();
-    if (p.device == Device::CUDA) {
+    const bool download = p.device != destination;
+    if (download) {
         p.result.ensure(out.size());
         dst = p.result.data();
     }
@@ -83,7 +98,7 @@ void StripFilter::apply(std::span<const std::uint16_t> raw, std::span<const std:
     const flatfield_core::LogStrip log{p.work.data(), p.stage(column_offset, p.offset), dst,
                                        w, w * keep, w * p.margin, level};
     VC_TOMOGRAPHY_ON(p.device, filter_strip, log, out.size());
-    if (p.device == Device::CUDA) p.result.get(out.data(), out.size());
+    if (download) p.result.get(out.data(), out.size());
 }
 
 }  // namespace vc_tomography::calibration

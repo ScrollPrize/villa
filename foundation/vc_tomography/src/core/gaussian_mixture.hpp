@@ -12,6 +12,7 @@ GaussianResult fit(std::span<const JointScan>, std::span<const Gaussian>, const 
 using Matrix = Eigen::Matrix3d;
 using Point = Eigen::Vector3d;
 using detail::Array;
+void convert(Device device, const Sum* sums, float* out, std::size_t size, double unit);
 
 inline Matrix lower(const double* l) {
     Matrix a;

@@ -8,6 +8,7 @@
 
 #include "../src/common/staged.hpp"
 #include "conversions.hpp"
+#include "device_arrays.hpp"
 #include "vc_tomography/mosaic.hpp"
 
 namespace nb = nanobind;
@@ -17,12 +18,22 @@ using namespace vc_tomography::py;
 
 namespace {
 
+using InputRows = nb::ndarray<const float, nb::ndim<2>, nb::c_contig>;
+using OutputSlice = nb::ndarray<float, nb::ndim<2>, nb::c_contig>;
 using Rows = nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using Angles = nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
 std::optional<SliceRoi> roi_of(const std::optional<std::array<int, 4>>& roi) {
     if (!roi) return std::nullopt;
     return SliceRoi{(*roi)[0], (*roi)[1], (*roi)[2], (*roi)[3]};   // (x0, x1, y0, y1)
+}
+
+std::vector<std::size_t> slice_shape(const MosaicCanvas& c, const std::optional<SliceRoi>& roi) {
+    const int size = c.size();
+    const auto r = roi.value_or(SliceRoi{0, size, 0, size});
+    require(0 <= r.x0 && r.x0 < r.x1 && r.x1 <= size && 0 <= r.y0 && r.y0 < r.y1 && r.y1 <= size,
+            "mosaic canvas: the region is not inside the canvas");
+    return {std::size_t(r.y1-r.y0), std::size_t(r.x1-r.x0)};
 }
 
 nb::dict debug_dict(const CanvasDebug& d, std::size_t n_angles, std::size_t width) {
@@ -105,12 +116,22 @@ void bind_mosaic(nb::module_& m) {
                  c.add_view_angles(y, a.data());
              }, "y"_a, "angles"_a)
         .def("add",
-             [](MosaicCanvas& c, int tile, int y, Rows rows, Rows weights, Angles angles) {
+             [](MosaicCanvas& c, int tile, int y, InputRows rows, InputRows weights, Angles angles) {
                  const std::size_t n = rows.size();
                  require(weights.shape(0) == rows.shape(0) && weights.shape(1) == rows.shape(1), "add: rows and weights of one shape");
                  require(static_cast<int>(rows.shape(0)) == c.config().n_angles && angles.shape(0) == rows.shape(0), "add: a row and an angle per angle of the turn");
+                 require(rows.shape(1) == std::size_t(c.tile_columns()), "add: wrong number of tile columns");
+                 require(same_device(rows, weights), "add: rows and weights must be on the same device");
                  nb::gil_scoped_release nogil;
-                 staged(c.config().device, [&](const float* r, const float* w) { c.add(tile, y, r, w, angles.data()); }, to_device(rows.data(), n), to_device(weights.data(), n));
+                 const auto device = location(rows);
+                 if (device == Device::CPU) {
+                     staged(c.config().device, [&](const float* r, const float* w) { c.add(tile, y, r, w, angles.data()); },
+                            to_device(rows.data(), n), to_device(weights.data(), n));
+                 } else {
+                     require(device == c.config().device, "add: CUDA rows require a CUDA canvas");
+                     c.add(tile, y, rows.data(), weights.data(), angles.data());
+                     finish_device(device);
+                 }
              },
              "tile"_a, "y"_a, "rows"_a, "weights"_a, "angles"_a,
              "tile's rows of slice y: (n_angles, cols) -log values, their measured weights, and the angle of every row [rad] (u = x cos a + y sin a + rot_center)")
@@ -160,8 +181,7 @@ void bind_mosaic(nb::module_& m) {
         .def("slice",
              [](MosaicCanvas& c, int y, std::optional<std::array<int, 4>> roi, bool debug) -> nb::object {
                  const std::optional<SliceRoi> r = roi_of(roi);
-                 const std::size_t ny = r ? r->y1 - r->y0 : c.size(), nx = r ? r->x1 - r->x0 : c.size();
-                 auto out = new_array({ny, nx});
+                 auto out = new_array(slice_shape(c, r));
                  CanvasDebug d;
                  {
                      nb::gil_scoped_release nogil;
@@ -175,6 +195,17 @@ void bind_mosaic(nb::module_& m) {
              "y"_a, "roi"_a = nb::none(), "debug"_a = false,
              "slice y of the chunk -> (y1 - y0, x1 - x0) float32 [1 / cm], roi = (x0, x1, y0, y1); debug: a dict with the slice, the sinogram as filtered, its weights, "
              "the ordinary filtered rows and their angles")
+        .def("slice_into",
+             [](MosaicCanvas& c, int y, OutputSlice out, std::optional<std::array<int, 4>> roi) {
+                 const auto r = roi_of(roi);
+                 const auto dims = slice_shape(c, r);
+                 require(out.shape(0) == dims[0] && out.shape(1) == dims[1], "slice_into: wrong output shape");
+                 nb::gil_scoped_release nogil;
+                 require(location(out) == c.config().device, "slice_into: output must be on the canvas device");
+                 c.slice_into(y, out.data(), out.size(), r ? &*r : nullptr);
+                 finish_device(c.config().device);
+             }, "y"_a, "out"_a.noconvert(), "roi"_a = nb::none(),
+             "Write slice y directly to a contiguous (height, width) float32 array on the canvas device.")
         .def("levels", [](const MosaicCanvas& c, int y) { return c.levels(y); }, "y"_a, "every tile's level in slice y (once made)")
         .def("angle_spread", &MosaicCanvas::angle_spread, "y"_a, "the largest difference of a tile's angle from the angle its bin is backprojected at [bins]");
 

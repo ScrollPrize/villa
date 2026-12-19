@@ -57,6 +57,8 @@ def keep_darks_flats(scan, cache_dir, dark, flats):
     mean dark, each flat series' mean at the nominal ring current) kept in cache_dir as reduced_darks_flats keeps the
     scan's own, so that every step given that cache_dir (geometry calibration, reconstruction, mosaic) uses them and
     never reads the scan's dark and flat frames. dark (rows, cols), flats (n_series, rows, cols).
+    A local mirror may omit raw dark/flat files. Changing its master or supplying a missing file
+    invalidates the cached reduction.
     (vc_tomography::calibration::keep_darks_flats)"""
     import numpy as np
     _core.keep_darks_flats(scan, str(cache_dir), np.ascontiguousarray(dark, np.float32), np.ascontiguousarray(flats, np.float32))

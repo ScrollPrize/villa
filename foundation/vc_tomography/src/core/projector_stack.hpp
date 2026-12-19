@@ -12,7 +12,7 @@ class Stacked {
     void forward(const float* x, float* y) const {
         for (const auto& scan : scans) {
             scan.plan.forward(x, y);
-            y += scan.values.size();
+            y += scan.plan.pixels();
         }
     }
     void add_residual(const ResidualPass& pass, const float* error, float* x) const {
@@ -34,7 +34,7 @@ class Stacked {
                 scan.plan.filtered_backproject(y, dst, gain);
                 if (i) VC_TOMOGRAPHY_ON(device, add_scaled, x, dst, 1.f, voxels);
             }
-            y += scan.values.size();
+            y += scan.plan.pixels();
         }
         if (background && !background->scan)
             expand_background(device, scans.front().plan.grid(), 1, nullptr, x, true, *background);

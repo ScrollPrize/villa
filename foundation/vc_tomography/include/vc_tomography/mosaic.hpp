@@ -144,6 +144,9 @@ void place_reference(const float* ref_s, const float* ref_w, float air, float ga
 }  // namespace cpu
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
+// Sorted, disjoint half-open gaps outside the coverage discs, by row.
+struct CanvasGap { int lo, hi; };
+void clear_canvas_gaps(float* out, int rows, int cols, const CanvasGap* gaps, std::size_t stride);
 void place_exposure(const float* signal, const float* weight, const std::int32_t* first, const float* quality, float level,
                     int rows, int n, int stride, float* sums, float* support, int width, void* stream = nullptr);
 void blend_region(const CanvasDisc* discs, int count, int focus, SliceRoi region, SliceRoi output,
@@ -249,6 +252,7 @@ class MosaicCanvas {
     MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles);
     ~MosaicCanvas();
     int size() const;        // pixels a side
+    int tile_columns() const;     // input columns, common to all tiles
     int sinogram_size() const;   // columns at detector pitch, including any wider reference
     bool exposure_weighted() const;  // true when the requested mode has gates for all tiles
     int half() const;        // index of the rotation axis in output pixels
@@ -269,6 +273,9 @@ class MosaicCanvas {
     // slice y of the chunk -> out (y1 - y0, x1 - x0) (host), 0 outside the tiles' discs; roi null: the whole canvas.
     // Once a slice is asked for, nothing more is added to it.
     void slice(int y, float* out, const SliceRoi* roi = nullptr, CanvasDebug* debug = nullptr);
+    // Same slice directly into a contiguous (height, width) array on the
+    // canvas device. The output is borrowed only for this call.
+    void slice_into(int y, float* out, std::size_t count, const SliceRoi* roi = nullptr);
     // of slice y, once made: every tile's level, and the largest difference of a tile's angle of a bin from the
     // angle the bin is backprojected at [bins]
     const std::vector<double>& levels(int y) const;

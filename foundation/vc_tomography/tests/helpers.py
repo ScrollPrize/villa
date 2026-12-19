@@ -6,6 +6,27 @@ import vc_tomography
 cuda_only = pytest.mark.skipif(not vc_tomography.cuda_available(), reason="no CUDA")
 
 
+def native_arrays(device):
+    """Use NumPy on the host and an optional DLPack consumer on the device."""
+    import numpy as np
+
+    if device == "cpu":
+        array = np.asarray
+        host = np.asarray
+    else:
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("no CUDA tensor consumer")
+
+        def array(x):
+            return torch.as_tensor(x, device=device)
+
+        def host(x):
+            return x.cpu().numpy()
+
+    return array, host
+
+
 def find_tool(name):
     """The path of one of vc_tomography's executables: beside the built _core module (or up to two folders above
     it), else on PATH; None when it is not built."""

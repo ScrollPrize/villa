@@ -530,6 +530,10 @@ calibration.keep_darks_flats(scan, "CAL", dark, flats)   # (rows, cols) and (ser
 
 The arrays must have the scan's frame shape and one flat per flat series of the scan. The file records the scan's
 dark and flat files as they are when it is kept, so open the scan at the location the runs will read.
+For local detector-band mirrors without the raw dark or flat files, keep the supplied arrays against the
+mirror's master. The cache key includes the state of that master and the missing file paths. Changing the
+master or restoring a missing file invalidates the entry. A reduction cached before removing the raw files
+cannot be reused after their removal.
 
 ## Checking the acquisition record
 

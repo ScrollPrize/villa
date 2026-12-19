@@ -33,11 +33,10 @@ struct Table {
 
 class Axis {
   public:
-    Axis(Device dev, int n, int pitch, double width, std::size_t stride, std::size_t lines, bool shared,
-         std::vector<float>* axial)
+    Axis(Device dev, int n, int pitch, double sigma, std::size_t stride, std::size_t lines, bool shared,
+         std::vector<float>* axial, bool direct = false)
         : device(dev), fine(n), coarse(1 + (n-1)/pitch), stride(stride), lines(lines),
           up(dev), down(dev), peaks(dev), transpose_peaks(dev) {
-        const double sigma = pitch * width;
         const double offset = .5 * (n-1 - (coarse-1)*pitch);
         if (axial) axial->resize(std::size_t(shared ? coarse : n) * coarse);
         std::vector<std::vector<float>> columns(coarse), rows(n);
@@ -48,7 +47,7 @@ class Axis {
             // Remove the projection onto the preceding 16 overlapping
             // columns, then normalize. This triangular change of basis
             // preserves the Gaussian span and avoids a dense global QR.
-            const int left = std::max(0, i-16), m = i-left+1;
+            const int left = direct ? i : std::max(0, i-16), m = i-left+1;
             const int lo = int(std::max(0., std::ceil(offset + left*pitch - 6*sigma)));
             const int hi = int(std::min(double(n-1), std::floor(offset + i*pitch + 6*sigma)));
             Eigen::MatrixXd b(hi-lo+1, m);
@@ -59,10 +58,15 @@ class Axis {
                     b(k-lo,j) = std::abs(t) > 6 ? 0 : std::exp(-.5*t*t);
                 }
             }
-            Eigen::LLT<Eigen::MatrixXd> chol(b.transpose()*b);
-            if (chol.info() != Eigen::Success) throw Error("singular Gaussian lattice");
-            const Eigen::VectorXd amplitudes = chol.matrixU().solve(Eigen::VectorXd::Unit(m,m-1));
-            const Eigen::VectorXd q = b * amplitudes;
+            Eigen::VectorXd amplitudes, q;
+            if (direct) {
+                q = b.col(0);
+            } else {
+                Eigen::LLT<Eigen::MatrixXd> chol(b.transpose()*b);
+                if (chol.info() != Eigen::Success) throw Error("singular Gaussian lattice");
+                amplitudes = chol.matrixU().solve(Eigen::VectorXd::Unit(m,m-1));
+                q = b * amplitudes;
+            }
             if (shared) {
                 // q = B * amplitudes. The Fourier operator already applies
                 // B analytically, so only mix the nearby peaks here.
@@ -122,7 +126,7 @@ class Lattice {
         for (int i = 0; i < 3; ++i) {
             std::size_t stride = 1;
             for (int j = i+1; j < 3; ++j) stride *= grid.shape[j];
-            axes.emplace_back(scans.front().plan.device(), shape[i], pitch, width, stride, outer*stride, shared,
+            axes.emplace_back(scans.front().plan.device(), shape[i], pitch, pitch*width, stride, outer*stride, shared,
                               i == 0 ? axial : nullptr);
             outer *= shape[i];
         }
@@ -164,18 +168,85 @@ class Lattice {
 }  // namespace kernel::gauss
 
 Grid gaussian_lattice_grid(const Grid& full, int pitch) {
+    return gaussian_lattice_grid(full, {pitch, pitch, pitch});
+}
+
+Grid gaussian_lattice_grid(const Grid& full, std::array<int, 3> pitch_xyz) {
     full.voxels();
-    if (pitch < 1 || full.slab_origins.size() > 1)
+    if (*std::min_element(pitch_xyz.begin(), pitch_xyz.end()) < 1 || full.slab_origins.size() > 1)
         throw Error("Gaussian lattice requires positive pitch and a contiguous grid");
     Grid grid{full.shape, full.origin, full.spacing, full.length_unit, {}};
     for (int i = 0; i < 3; ++i) {
-        const int n = full.shape[2-i];
+        const int n = full.shape[2-i], pitch = pitch_xyz[i];
         grid.shape[2-i] = 1+(n-1)/pitch;
         grid.origin[i] += .5 * ((n-1)%pitch) * grid.spacing[i];
         grid.spacing[i] *= pitch;
     }
     grid.voxels();
     return grid;
+}
+
+struct GaussianLattice::Impl {
+    Grid full, centres;
+    Device device;
+    std::vector<kernel::gauss::Axis> axes;
+    detail::Array<float> first, second;
+    std::size_t first_size = 0;
+    bool transpose_via_output = false;
+
+    Impl(const Grid& g, std::array<int, 3> pitch, std::array<double, 3> sigma, Device dev)
+        : full(g), centres(gaussian_lattice_grid(g, pitch)), device(dev), first(dev), second(dev) {
+        if (dev != Device::CPU && (dev != Device::CUDA || !cuda_available()))
+            throw Error("Gaussian lattice device unavailable");
+        for (double s : sigma)
+            if (!(s > 0 && std::isfinite(6*s))) throw Error("expected positive finite Gaussian lattice sigma");
+        // Expand the most subsampled axis last. With XY pitch 1 and Z pitch 2
+        // both intermediate arrays then stay on the smaller centre grid.
+        std::array<int, 3> order{0, 1, 2};
+        std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return pitch[2-i] < pitch[2-j]; });
+        auto shape = centres.shape;
+        auto size = centres.voxels();
+        axes.reserve(3);
+        for (int i : order) {
+            std::size_t stride = 1;
+            for (int j = i+1; j < 3; ++j) stride *= shape[j];
+            const auto lines = size / shape[i];
+            axes.emplace_back(dev, full.shape[i], pitch[2-i], sigma[2-i], stride, lines, false, nullptr, true);
+            size = lines * full.shape[i];
+            shape[i] = full.shape[i];
+            if (axes.size() == 1) first_size = size;
+            if (axes.size() == 2) {
+                second.ensure(size);
+                transpose_via_output = size == centres.voxels();
+            }
+        }
+    }
+};
+
+GaussianLattice::GaussianLattice(const Grid& grid, std::array<int, 3> pitch, std::array<double, 3> sigma, Device device)
+    : impl_(std::make_unique<Impl>(grid, pitch, sigma, device)) {}
+GaussianLattice::~GaussianLattice() = default;
+const Grid& GaussianLattice::grid() const { return impl_->full; }
+const Grid& GaussianLattice::centres() const { return impl_->centres; }
+Device GaussianLattice::device() const { return impl_->device; }
+
+void GaussianLattice::render_into(const float* peaks, float* density) {
+    auto& p = *impl_;
+    p.axes[0].apply(peaks, density, false);
+    p.axes[1].apply(density, p.second.data(), false);
+    p.axes[2].apply(p.second.data(), density, false);
+}
+
+void GaussianLattice::adjoint_into(const float* density, float* peaks) {
+    auto& p = *impl_;
+    // When only the last pass expands the grid, the output fits the
+    // first transpose result. This saves a full peak array at unit pitch.
+    if (!p.transpose_via_output) p.first.ensure(p.first_size);
+    auto* a = p.transpose_via_output ? peaks : p.second.data();
+    auto* b = p.transpose_via_output ? p.second.data() : p.first.data();
+    p.axes[2].apply(density, a, true);
+    p.axes[1].apply(a, b, true);
+    p.axes[0].apply(b, peaks, true);
 }
 
 JointResult gaussian_lattice_reconstruct(std::span<const JointScan> scans, int pitch, double width,

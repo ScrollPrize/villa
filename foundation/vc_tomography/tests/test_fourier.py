@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 import vc_tomography
+from helpers import native_arrays
 
 MODES = {"zero": "constant", "edge": "edge", "reflect": "reflect", "symmetric": "symmetric", "wrap": "wrap"}
 
@@ -72,6 +73,31 @@ def test_filter_raw_helical_strips(device, ndim, margin):
     np.testing.assert_allclose(plain, -np.log(op.apply(t[:1])[:, margin:h-margin]), rtol=2.e-6, atol=2.e-6)
     np.testing.assert_array_equal(got, calibrated.apply(raw, starts, scale, .021, columns))
     assert calibrated.apply(raw[:0], starts[:0]).shape == (0, h - 2*margin, w)
+
+
+def test_strip_filter_into(device):
+    array, host = native_arrays(device)
+    f = vc_tomography.FourierFilter(2, 4, 6, 4, 6, 0, 0, "edge", np.ones(16, "f"), device=device)
+    plan = f.for_detector(np.zeros((8, 6), "f"), np.ones((8, 6), "f") * 100, 1)
+    raw = np.arange(1, 49, dtype=np.uint16).reshape(2, 4, 6)
+    rows, scale = np.array([1, 3], "i"), np.array([1.2, .85], "f")
+    columns = np.arange(12, dtype="f").reshape(2, 6) / 50
+    expected = plan.apply(raw, rows, scale, .02, columns)
+    out = array(np.full_like(expected, np.nan))
+    plan.apply_into(raw, rows, out, scale, .02, columns)
+    np.testing.assert_array_equal(host(out), expected)
+    plan.apply_into(raw[:1], rows[:1], out[:1])
+    np.testing.assert_array_equal(host(out[:1]), plan.apply(raw[:1], rows[:1]))
+    with pytest.raises(ValueError, match="shape"):
+        plan.apply_into(raw, rows, out[:1])
+    with pytest.raises(TypeError):
+        plan.apply_into(raw, rows, array(expected.astype("d")))
+    if device == "cuda":
+        with pytest.raises(ValueError, match="filter device"):
+            plan.apply_into(raw, rows, expected)
+    else:
+        with pytest.raises(ValueError, match="overlap"):
+            plan.apply_into(raw, rows, out, column_offset=out.reshape(4, 6)[:2])
 
 
 def test_strip_filter_validation(device):

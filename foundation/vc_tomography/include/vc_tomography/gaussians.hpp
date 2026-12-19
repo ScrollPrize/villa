@@ -26,6 +26,31 @@ GaussianLoss gaussian_loss(std::span<const JointScan>, std::span<const Gaussian>
 
 // Centre a lattice of the given integer pitch on the input voxel grid.
 Grid gaussian_lattice_grid(const Grid&, int pitch);
+Grid gaussian_lattice_grid(const Grid&, std::array<int, 3> pitch_xyz);
+
+// Fixed, axis-aligned Gaussian peaks in voxel coordinates. Unlike the
+// preconditioned solve below, coefficients are actual peak attenuations.
+// Each sampled 1D factor is truncated at six standard deviations.
+class GaussianLattice {
+  public:
+    GaussianLattice(const Grid&, std::array<int, 3> pitch_xyz, std::array<double, 3> sigma_xyz,
+                    Device = Device::CPU);
+    ~GaussianLattice();
+    GaussianLattice(const GaussianLattice&) = delete;
+    GaussianLattice& operator=(const GaussianLattice&) = delete;
+
+    const Grid& grid() const;
+    const Grid& centres() const;
+    Device device() const;
+    // Contiguous, disjoint arrays on the plan device. Peaks have the
+    // centres() shape, densities have the grid() shape. Reuses workspace.
+    void render_into(const float* peaks, float* density);
+    void adjoint_into(const float* density, float* peaks);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // Width is sigma in units of pitch. By default use sampled plans on
 // the volume grid. For shared Fourier Gaussians, supply plans on the

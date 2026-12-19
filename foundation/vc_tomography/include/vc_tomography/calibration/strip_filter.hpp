@@ -8,7 +8,8 @@ namespace vc_tomography::calibration {
 
 // Filter full-width raw strips following a helical trajectory. Keeps the
 // detector calibration, FFT plans and work buffers on the selected device.
-// All public arrays are contiguous and in host memory. Reuse sequentially.
+// Arrays are contiguous. Inputs and the result of apply are in host memory.
+// Use apply_into to keep the output on the filter device. Reuse sequentially.
 class StripFilter {
   public:
     // Dark and gain (flat minus dark) are full detector maps in row-major
@@ -16,6 +17,7 @@ class StripFilter {
     StripFilter(const FourierFilterSpec& intensity, std::span<const float> dark,
                 std::span<const float> gain, int margin, Device device);
     ~StripFilter();
+    Device device() const;
     int width() const;
     int height() const;
     int output_height() const;
@@ -30,7 +32,15 @@ class StripFilter {
                std::span<float> out, std::span<const float> scale = {},
                float level = 0.f, std::span<const float> column_offset = {});
 
+    // Same inputs as apply. The output is allocated by the caller on device().
+    void apply_into(std::span<const std::uint16_t> raw, std::span<const std::int32_t> row0,
+                    std::span<float> out, std::span<const float> scale = {},
+                    float level = 0.f, std::span<const float> column_offset = {});
+
   private:
+    void run(std::span<const std::uint16_t> raw, std::span<const std::int32_t> row0,
+             std::span<float> out, std::span<const float> scale, float level,
+             std::span<const float> column_offset, Device destination);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -168,7 +168,8 @@ DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, c
 // Darks and flats reduced elsewhere as reduce_darks_flats reduces them (ESRF's ETF dark.h5 and flats.h5: the mean
 // dark, and each flat series' mean at the nominal ring current) kept in cache_dir as reduced_darks_flats keeps the
 // scan's own, so that the scan's dark and flat frames are never read. Refused unless they are of the scan's frame size
-// and of as many flat series as the scan has.
+// and of as many flat series as the scan has. A local mirror may omit the raw dark/flat files. In that case
+// changing the master or adding one of those files invalidates the supplied reduction.
 void keep_darks_flats(const Scan& scan, const std::string& cache_dir, const DarksFlats& reduced);
 
 // Where a scan lies in the merged frame: its column 0 at merged column shift_x - x_readjustment, its rows

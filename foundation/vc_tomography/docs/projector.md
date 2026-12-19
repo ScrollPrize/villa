@@ -325,8 +325,14 @@ void predict(const p::AcquisitionData& data, const p::Grid& grid, p::View sighti
 
 `p::from_calibration(json_text, masters)` creates the acquisition data. A plan takes CPU pointers by
 default. With `vc_tomography::Device::CUDA` it takes device pointers. Use distinct contiguous float32
-input and output buffers. Reuse a plan for repeated projections with fixed geometry. The Python wrapper
-accepts host NumPy arrays and stages CUDA transfers. Native `refine`, `joint_reconstruct` and `score` take host arrays on both
+input and output buffers. Reuse a plan for repeated projections with fixed geometry. Python
+`forward`, `adjoint` and `filtered_backproject` accept host NumPy arrays and stage CUDA transfers.
+For resident optimization loops, `plan.forward_into(volume, out)`, `plan.adjoint_into(integrals, out)`
+and `plan.filtered_backproject_into(integrals, out, gain)` take two nonoverlapping, contiguous
+float32 arrays on the plan's device. The output must be writable. Use ZYX for volumes and
+(view, row, column) for detector arrays. CUDA inputs and outputs support DLPack tensors on the
+current CUDA device. Calls synchronize at the Python boundary. Supply a host gain sequence for
+Fourier filtering. Native `refine`, `joint_reconstruct` and `score` take host arrays on both
 backends. The CGLS iteration keeps its volume and detector buffers on the selected device.
 
 ## Fast slice estimate for a 3D solve
@@ -381,6 +387,35 @@ partially constrained. Check that the ROI includes the material along the rays.
 For several heights, gather all rows in one call and reuse the canvas. Bound
 host and device memory by gathering batches of exposures.
 
+### Keep projection rows and FBP on the same device
+
+For iterative reconstruction, allocate contiguous float32 arrays for the measured
+windows, row values, row weights and image. Use disjoint buffers on one device.
+`P.slice_rows_into` returns the small angle table as a host NumPy array. A CUDA
+canvas accepts rows and weights directly on the current CUDA device, or stages
+both from host memory. `slice_into` requires an output on the canvas device.
+For example, with one detector tile, a matching canvas, and a contiguous
+`(len(heights), y1-y0, x1-x0)` output stack, use the same allocations for
+successive slabs.
+
+```python
+# values and weights have shape (len(heights), n_views, detector_cols)
+angles = P.slice_rows_into(acq, g, detector, lines, heights, values, weights,
+                           reference_xy=reference_xy)
+for j, angle in enumerate(angles):
+    canvas.begin(1)
+    canvas.add_view_angles(0, angle)
+    canvas.add(0, 0, values[j], weights[j], angle)
+    canvas.slice_into(0, stack[j], roi=roi)
+```
+
+The Python bindings accept CPU arrays or CUDA tensors via DLPack and synchronize
+external CUDA arrays at the call boundaries. The native calls are
+`p::slice_rows_into`, `MosaicCanvas::add` and `MosaicCanvas::slice_into`.
+Pass the output element count to the latter. C++ callers own the buffers and
+must respect the default CUDA stream. Use the ordinary `slice` call for host
+output and sinogram diagnostics.
+
 For repeated Paganin filtering of strips, reuse the native `FilterPipeline` and a
 `make_fourier_filter` built from its `step_spec`. In Python,
 `FourierFilter.from_chain(chain, h, w, margin, **context, device=device)`
@@ -416,6 +451,11 @@ in log space. All corrections must be in the original detector order.
 Taking the logarithm only at the end can change floating-point rounding.
 The C++ entry point is `calibration::StripFilter` in
 `vc_tomography/calibration/strip_filter.hpp`. Reuse each plan sequentially.
+Use `strips.apply_into(raw, starts, lines, scale=frame_scale, level=level)`
+or `StripFilter::apply_into` to write into a contiguous float32 array of that
+output shape on the filter device. Raw input, start rows, scales and offsets
+stay on the host. When passing these lines to `slice_rows_into`, account for
+the cropped margins in the detector windows.
 
 If a coarse solve estimates an additive correction to a fine FBP, use
 `vc_tomography.add_resampled(correction, m, volume, interp="linear", device=device)` to
@@ -610,6 +650,45 @@ precision. This mode requires a positive cutoff and is mutually exclusive
 with `cached_float` and `sampled`. For widely dispersed components compare
 against `cached_float` on the target workload.
 
+#### Fixed Gaussian peaks and their gradients
+
+For amplitude-only updates on a regular grid, `GaussianLattice` uses three
+one-dimensional passes. The input contains one float32 peak per site.
+Centres and widths stay fixed, so the plan stores one set of weights per
+axis and reuses scratch space on the chosen device. Keep a mask separately
+to constrain which peaks the optimizer updates.
+
+```python
+import numpy as np
+from vc_tomography import projector as P
+
+def lattice_gradient(grid, peak, d_density):
+    lattice = P.GaussianLattice(grid, pitch=(1, 1, 2), sigma=(.6, .6, 1.2), device="cpu")
+    assert peak.shape == tuple(lattice.centres.shape)
+    density = np.empty(grid.shape, dtype=np.float32)
+    d_peak = np.empty_like(peak)
+    lattice.render_into(peak, density)
+    lattice.adjoint_into(d_density, d_peak)
+    return density, d_peak
+```
+
+Pitch and standard deviations are XYZ triples in voxels. The lattice is
+centred as in `gaussian_lattice_grid`. The coefficients are unnormalized
+peak attenuations and may be signed. Each axis is truncated at six standard
+deviations with no renormalization at boundaries. The adjoint uses the
+transpose of those same sampled weights. This separable float32 convention
+can differ slightly from a `GaussianField` with spherical support and
+fixed-point summation. The linear reconstruction solver below uses its own
+change of basis.
+
+Both arrays must be disjoint, contiguous float32 arrays in ZYX order on
+the plan device. For CUDA, pass device arrays supporting DLPack. Reuse the
+plan across updates. To fit projections, use `Projector.forward_into` on
+the rendered density, differentiate a detector loss, then use
+`Projector.adjoint_into` followed by `GaussianLattice.adjoint_into`.
+The same operations are available in C++ in
+[gaussians.hpp](../include/vc_tomography/gaussians.hpp).
+
 #### Fitting through a sampled 3D volume
 
 For large component counts, set `GaussianOptions::sampled` or pass
@@ -635,6 +714,257 @@ field of interest. Check the result with an independent ray plan on held
 exposures. `held_ray_plan.forward_gaussians` gives a separate check of the
 continuous model. The sampled path does not use the subray cache, so
 combining it with `cached_float=True` raises an error.
+
+#### Persistent sampled Gaussian fields
+
+Use [GaussianField and GaussianBatch](../include/vc_tomography/gaussian_field.hpp)
+to keep a sampled model, its derivatives, and the optimizer history on one
+device. The field can render and differentiate a volume or a projection
+without any measurements. A batch adds measured data and a choice of loss.
+It stages the measurements and effective weights once. Calibrated voxel ray
+and Fourier plans can share a field if their grid shapes and devices match.
+Each plan supplies its own registration. Use a contiguous grid and omit
+`fourier_gaussian` on the plans, since the field already renders the Gaussians.
+
+The entire field is the sum of terms
+`peak * exp(-0.5 * ||solve(L, xyz - centre)||²)`, sampled at voxel centres
+with the chosen cutoff. Peaks have units of attenuation. For positive
+components the untruncated model is a scaled Gaussian mixture, with each
+component's integrated mass proportional to `peak * det(L)`. The model
+does not enforce unit total mass. Signed peaks also allow cancellation.
+
+```python
+import numpy as np
+from vc_tomography import projector as P
+
+def update_slab(grid, fbp, scans, refine):
+    field = P.GaussianField.from_volume(
+        grid, fbp, pitch=(2, 2, 3), sigma=(1.2, 1.2, 1.8),
+        threshold=.02, positive=True, average_z=False, device=scans[0].plan.device,
+    )
+    batch = P.GaussianBatch(scans)
+    # refine receives the current component count and returns a Boolean row mask.
+    mask = np.full(len(field), P.GAUSSIAN_AMPLITUDE, dtype=np.uint8)
+    mask[refine(len(field))] = P.GAUSSIAN_ALL
+    field.set_trainable(mask)
+
+    optimizer = P.GaussianOptimizer("adam", amplitude=.001, position=.01,
+                                    covariance=.004, positive=True)
+    schedule = [P.GAUSSIAN_AMPLITUDE, P.GAUSSIAN_GEOMETRY] * 2
+    history = batch.optimize(field, optimizer, schedule)
+    return field.render(), history
+```
+
+The pitch and standard deviations are in XYZ voxel units. Thresholds and
+amplitude rates depend on the attenuation units. The values above illustrate
+the API. Choose the schedule and rates on separate validation measurements.
+Each entry takes one gradient step. History contains **pre-update** costs,
+including the initial cost. There is no line search or convergence claim.
+Call `batch.differentiate(field)` to evaluate the returned iterate.
+
+**Initialization.** Pass an arbitrary float64 component table to
+`P.GaussianField(grid, components, device=...)`, or use `from_volume` with a
+float32 ZYX volume. The latter centres each axis as in
+`gaussian_lattice_grid(grid, pitch)`. It averages voxel centres in each
+half-open cell, clipped at grid boundaries. With `average_z=False` it uses
+one nearest plane, breaking ties toward the lower index. Keep cells with
+absolute mean above `threshold`, or only positive means above the threshold
+when `positive=True`. Each peak equals that mean times the cell volume
+divided by `(2*pi)**1.5 * sigma_x * sigma_y * sigma_z`. This normalization
+accounts for overlap in the interior. It is an initialization, without an
+additive background or an exact interpolation guarantee. Rows follow ZYX
+order. At least one component must remain.
+
+**Derivatives.** The default batch objective is half the weighted sum of
+squared line residuals. A callable can replace it on each call. The callable
+receives the prediction, target and effective weights for one scan in
+detector shape. Missing weights are `None`. Return a finite scalar and its
+contiguous float32 derivative with respect to the prediction. Combine
+scan contributions by summation. A custom objective is responsible for
+masking the target before arithmetic wherever the weight is zero.
+
+```python
+def cpu_objective(prediction, target, weights):
+    w = 1. if weights is None else weights
+    error = np.where(w > 0, prediction.astype("d") - target, 0.)
+    return .5 * (w * error**2).sum(), (w * error).astype("f")
+
+def one_step(batch, field, optimizer, objective):
+    cost = batch.differentiate(field, loss=objective, groups=P.GAUSSIAN_ALL)
+    field.step(optimizer)
+    return cost
+```
+
+Python receives borrowed NumPy views on CPU and DLPack objects on CUDA.
+Treat them as read-only for the duration of the callback. Consume each
+CUDA argument once, for example with `torch.utils.dlpack.from_dlpack`.
+Return the derivative on the same GPU. External Python array operations
+synchronize at the call boundary. The native loss avoids that callback.
+In C++, supply a `GaussianObjective` which returns the scalar and writes
+to `GaussianPrediction::derivative` on the plan's device when that pointer
+is non-null. Keep the C++ projector plans alive for the lifetime of the
+batch and its saved projections. Python retains the plans automatically.
+
+**Repeating a loss experiment.** Keep the field and batch alive between
+trials. `batch.project(field)` and `batch.project_volume(volume)` each
+return a `GaussianProjection` with its own float32 predictions. It keeps
+the original predictions even when the field changes. Calling `score`
+touches only detector data. A Python callback may return just a scalar
+when scoring. A C++ scoring callback receives a null derivative pointer.
+For a loss derivative, `adjoint_into` evaluates the loss and backprojects
+without rerendering. Use the corresponding field state for its pullback.
+
+```python
+def compare_losses(field, batch, image_derivative, work, objectives):
+    # work is a separate contiguous float32 volume on the field device.
+    # image_derivative is used only to evaluate candidate directions.
+    start = field.snapshot()
+    predictions = batch.project(field)
+    field.backward_volume(image_derivative)
+    reference = field.snapshot(include_gradient=True)
+    trials = []
+    try:
+        for loss in objectives:
+            field.restore(start)
+            value = predictions.adjoint_into(work, loss=loss)
+            field.backward_volume(work)
+            alignment = field.compare_gradient(reference, positive=True)
+            branch = field.snapshot(include_gradient=True)
+            for rate in (.0001, .0005):
+                field.restore(branch)
+                field.step(P.GaussianOptimizer("sgd", amplitude=rate, positive=True))
+                trials.append((rate, value, batch.project(field).score(loss), alignment))
+        return trials
+    finally:
+        field.restore(start)
+
+mixed = P.GaussianDetectorLoss(line=.015, differences=[(1, .5), (4, 1.)])
+robust = P.GaussianDetectorLoss(line=1., huber=.002)
+```
+
+`GaussianDetectorLoss` uses double arithmetic for the residuals and cost
+and writes a float32 cotangent. The point term applies `line` times the
+pixel weight to the penalty on `prediction - target + offset`. Each
+`(lag, coefficient)` applies the coefficient times the smaller endpoint
+weight to a difference of unshifted residuals within the same detector
+row. Zero weights mask both points and incident edges. Up to eight
+positive difference weights are supported. Lags must fit every scan.
+The default penalty is half the squared residual. For a positive `huber`
+threshold it becomes linear beyond that magnitude, with continuous slope.
+Weights and thresholds are nonnegative and at least one term must be active.
+
+A `GaussianCheckpoint` preserves parameters, trainable masks, row order,
+and Adam moments and ages. Restore on the original field, even after a
+topology change. A plain snapshot discards pending gradients on restore.
+Use `snapshot(include_gradient=True)` after differentiation to branch
+from the same gradient as well. Restoring rewinds only the field. The
+caller controls the optimizer settings, schedule, and any external state
+such as a separately rendered background.
+
+`compare_gradient` requires a fresh gradient and a gradient checkpoint
+from the same state, including the same masks. It returns a dictionary
+for each of `amplitude`, `position` and `covariance`, containing `dot`,
+`norm`, `reference_norm`, `max_abs`, and `cosine` (undefined as `None`
+for a zero norm). C++ returns dot products, squared norms and maximum
+magnitudes in this order of groups. With `positive=True` or an explicit
+`min_diagonal`, the calculation zeros components of the proposed descent
+direction that point out of bounds at an active constraint. A positive
+dot product predicts a first-order reduction of reference error for
+small gradient descent steps in the group's native coordinates. Check
+actual updates separately, especially for Adam.
+
+For a fixed lattice, pass a rendered density to
+`batch.differentiate_volume_into(volume, out, loss=...)`, then apply
+`lattice.adjoint_into(out, peak_gradient)`. The batch finishes projection
+before writing the volume derivative, so that first call can reuse the
+input as its output. Keep the lattice input and output disjoint.
+
+The batch and its projections share scratch. Use them serially on the
+same device. Check `nbytes` on snapshots and predictions for the storage
+owned by each saved state. Drop unused handles to release that memory.
+These objects are in-process branch points. A component table alone does
+not capture optimizer history.
+
+For other objectives, `field.forward(plan)` and `field.render()` provide
+independent predictions. Call `field.backward(plan, d_prediction)` or
+`field.backward_volume(d_volume)` to replace the gradient with the
+corresponding vector-Jacobian product. Both take an optional `groups`
+mask. `field.gradients()` reports the masked derivatives in the same layout
+as `field.components()`. A step consumes the current gradient. A mask change
+or a topology edit invalidates it. Compute a fresh gradient before stepping.
+
+The Python accessors return host snapshots. The methods `render_into(out)`,
+`forward_into(plan, out)`, `components_into(out)` and `gradients_into(out)`
+write to caller-owned contiguous arrays on the field device. Volumes and
+projections use float32. Component and gradient tables use float64 with
+shape `(len(field), 10)`. CUDA arrays can also supply the starting volume,
+training mask and backward derivatives. C++ uses device pointers for
+rendering and derivatives. Use fields, batches and their plans serially
+with the same current CUDA device.
+
+**Updates.** An update intersects the scheduled groups with each row of
+`field.trainable()` and the nonzero learning rates. Masks are contiguous
+uint8 arrays. Zero freezes a component while retaining all of its density.
+Combine `GAUSSIAN_AMPLITUDE` (1), `GAUSSIAN_POSITION` (2), and
+`GAUSSIAN_COVARIANCE` (4) by bitwise OR. `GAUSSIAN_GEOMETRY` is 6 and
+`GAUSSIAN_ALL` is 7. Every row starts fully trainable.
+
+Use `"sgd"` for a direct gradient step or `"adam"` for bias-corrected Adam.
+Specify group rates or supply ten individual `rates` in component order.
+Give at least one scheduled coordinate a positive rate on each step. Updates
+act on the peak, XYZ and the six entries of L. Updated diagonal entries are
+bounded below by `min_diagonal`. The optimizer's `positive=True` projects
+updated amplitudes onto the nonnegative half-line. Use positive seeds as well
+for a nonnegative field throughout. Adam stores independent moments and
+step counts for each updated coordinate. Frozen entries keep their history.
+Changing the method or Adam decay constants resets the history, as does
+`field.reset_optimizer()`. Changing rates alone preserves it.
+
+**Caching a fixed background.** When zero-mask rows will stay frozen,
+`n = field.extract_frozen_into(background)` renders just those rows into
+a contiguous float32 volume on the field device and removes them from
+the field. It returns the number removed. Surviving rows keep their order,
+masks and optimizer history. Refresh external row indices and gradients
+after removal. To restore the full image, add the background to subsequent
+renders. For a linear projector, add its projection to the prediction
+before evaluating the loss. Only the active field needs a backward pass.
+
+The frozen contribution is accumulated directly with the original field's
+fixed-point scale. Subtracting two float32 renders can lose a weak peak
+under a stronger one. Adding the two independently rendered fields can
+still differ slightly from a single render due to rounding. A field with
+no frozen rows writes zeros. Extraction rejects an entirely frozen field
+because it would have no survivors. Keep the original field if you need
+to reactivate removed components.
+
+**Adaptive edits.** Between steps call
+`field.adapt(prune_below=..., split_above=..., merge_within=..., max_components=...)`.
+Every criterion is optional and disabled by default. Only fully trainable
+rows are eligible. The operation first removes absolute peaks below the
+threshold, then splits rows whose longest column of L exceeds the split
+threshold. Remaining same-sign nonzero peaks can merge when they are mutual
+nearest neighbours within the distance threshold. Ties use input row order.
+Both lengths are in voxels. The result reports counts of pruned rows, split
+parents and merged pairs. Empty results and edits exceeding a nonzero cap
+are rejected. Survivors keep their order, masks and optimizer history.
+Children and merged rows start with fresh history. Refresh external row
+indices after edits.
+
+A split offsets the two children along the chosen column by
+`±displacement` times that column and contracts it by
+`sqrt(1 - displacement**2)`. Splits and merges match mass, mean and
+covariance of the continuous untruncated mixture. Sampling and clipping
+can change those moments. To retain a fixed component count, omit edits.
+
+The field uses double-precision Gaussian parameters and the same fixed-point
+voxel accumulation as the sampled renderer. Repeated grid footprints share
+a table while they remain aligned. For moving ellipsoids, short Z runs
+can reuse the ratio between successive Gaussian values, re-evaluating
+the exponential in double precision at least every 16 samples. Cutoff
+membership is evaluated at voxel centres. The evaluation and summation
+order can differ from `gaussian_volume`, particularly in derivatives.
+Use the direct renderer and `gaussian_loss(..., sampled=True)` for
+independent checks.
 
 #### Choose a stopping point on validation exposures
 

@@ -3,31 +3,18 @@
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/tuple.h>
-#include "ndarray_utils.hpp"
+#include "projector_common.hpp"
 #include "fit_summary.hpp"
 #include "vc_tomography/gaussian_calibration.hpp"
 #include "vc_tomography/projection_matching.hpp"
-#include "vc_tomography/gaussians.hpp"
-#include "../src/common/staged.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
 using namespace vc_tomography;
 using namespace vc_tomography::projection;
+using namespace vc_tomography::projection::bindings;
 
 namespace {
-using Table = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
-std::vector<Gaussian> components(Table table) {
-    py::require(table.shape(1) == 10, "Gaussians require an (n, 10) table of peak, XYZ and lower triangle");
-    std::vector<Gaussian> out(table.shape(0));
-    for (std::size_t i = 0; i < out.size(); ++i) std::copy_n(table.data() + 10*i, 10, out[i].v);
-    return out;
-}
-auto component_table(std::span<const Gaussian> g) {
-    auto out = py::new_array_t<double>({g.size(), 10});
-    for (std::size_t i = 0; i < g.size(); ++i) std::copy_n(g[i].v, 10, out.data() + 10*i);
-    return out;
-}
 using MatchingData = std::tuple<const Detector*, py::HostIn, std::optional<py::HostIn>>;
 using PairData = std::tuple<Table, Table, Table>;
 std::vector<View> views(Table table) {
@@ -51,9 +38,6 @@ std::vector<RayPair> pairs(const PairData& data) {
     for (std::size_t i = 0; i < out.size(); ++i) out[i] = {a[i], b[i], {xy(i, 0), xy(i, 1)}};
     return out;
 }
-
-std::vector<std::size_t> shape(const Detector& d) { return {d.views.size(), std::size_t(d.rows), std::size_t(d.cols)}; }
-std::vector<std::size_t> shape(const Grid& g) { return {g.shape.begin(), g.shape.end()}; }
 
 Measurements measurements(const MatchingData& data) {
     const auto& [d, values, w] = data;
@@ -85,27 +69,6 @@ IterationCheckpoints<Snapshot> checkpoints(const std::vector<int>& steps, const 
     return result;
 }
 
-struct Operator {
-    Projector plan;
-    std::vector<std::size_t> volume, sinogram;
-
-    Operator(const Acquisition& a, const std::string& text, const Grid& g, const Detector& d, const std::string& dev,
-             int bin, const std::vector<int>& groups, int taps, bool bidirectional, const std::vector<double>& gaussian)
-        : plan(a, parse_geometry(a, text), g, d, parse_device(dev, true), bin, groups, taps, bidirectional, gaussian),
-          volume(shape(g)), sinogram(shape(d)) {}
-
-    py::HostOut apply(py::HostIn in, bool adjoint, bool transmission, std::span<const float> gain = {}) const {
-        py::require(py::shape_of(in) == (adjoint ? sinogram : volume), "projector: input shape does not match plan");
-        auto out = py::new_array(adjoint ? volume : sinogram);
-        nb::gil_scoped_release release;
-        staged(plan.device(), [&](const float* src, float* dst) {
-            if (adjoint) plan.filtered_backproject(src, dst, gain);
-            else if (transmission) plan.transmission(src, dst);
-            else plan.forward(src, dst);
-        }, to_device(in.data(), in.size()), from_device(out.data(), out.size()));
-        return out;
-    }
-};
 }  // namespace
 
 void bind_projector(nb::module_& m) {
@@ -156,6 +119,9 @@ void bind_projector(nb::module_& m) {
         .def_prop_ro("uses_fourier", [](const Operator& op) { return op.plan.uses_fourier(); })
         .def_prop_ro("xy_bin", [](const Operator& op) { return op.plan.xy_bin(); })
         .def("forward", [](const Operator& op, py::HostIn x) { return op.apply(x, false, false); }, "volume"_a)
+        .def("forward_into", [](const Operator& op, Operator::Input x, Operator::Output y) {
+            op.apply_into(x, y, false);
+        }, "volume"_a.noconvert(), "out"_a.noconvert())
         .def("forward_gaussians", [](const Operator& op, Table table, double cutoff, bool cached_float, bool footprint) {
             std::vector<float> out;
             {
@@ -177,22 +143,17 @@ void bind_projector(nb::module_& m) {
             return nb::make_tuple(lines, intensity);
         }, "volume"_a)
         .def("adjoint", [](const Operator& op, py::HostIn y) { return op.apply(y, true, false); }, "integrals"_a)
+        .def("adjoint_into", [](const Operator& op, Operator::Input y, Operator::Output x) {
+            op.apply_into(y, x, true);
+        }, "integrals"_a.noconvert(), "out"_a.noconvert())
+        .def("filtered_backproject_into", [](const Operator& op, Operator::Input y, Operator::Output x,
+                                               const std::vector<float>& gain) {
+            op.apply_into(y, x, true, gain);
+        }, "integrals"_a.noconvert(), "out"_a.noconvert(), "gain"_a)
         .def("filtered_backproject", [](const Operator& op, py::HostIn y, const std::vector<float>& g) {
             return op.apply(y, true, false, g);
         }, "integrals"_a, "gain"_a);
 
-    using Scan = std::tuple<const Operator*, py::HostIn, std::optional<py::HostIn>, double>;
-    const auto blocks = [](const std::vector<Scan>& inputs) {
-        std::vector<JointScan> scans;
-        for (const auto& [op, values, weights, weight] : inputs) {
-            py::require(op && py::shape_of(values) == op->sinogram, "projector: wrong joint measurement shape");
-            if (weights) py::require(py::shape_of(*weights) == op->sinogram, "projector: wrong joint weight shape");
-            scans.push_back({op->plan, {values.data(), values.size()},
-                             weights ? std::span<const float>(weights->data(), weights->size()) : std::span<const float>{}, weight});
-        }
-        py::require(!scans.empty(), "projector: expected at least one scan");
-        return scans;
-    };
     m.def("projection_gaussian_volume", [](const Grid& grid, Table table, const std::string& dev, double cutoff) {
         std::vector<float> out;
         {
@@ -201,7 +162,7 @@ void bind_projector(nb::module_& m) {
         }
         return array(std::move(out), shape(grid));
     });
-    m.def("projection_gaussian_loss", [blocks](const std::vector<Scan>& inputs, Table table, double cutoff,
+    m.def("projection_gaussian_loss", [](const std::vector<Scan>& inputs, Table table, double cutoff,
                                                bool cached_float, bool sampled, bool footprint) {
         const auto scans = blocks(inputs);
         GaussianLoss result;
@@ -211,7 +172,7 @@ void bind_projector(nb::module_& m) {
         }
         return nb::make_tuple(result.cost, component_table(result.gradient));
     });
-    m.def("projection_fit_gaussians", [blocks](const std::vector<Scan>& inputs, Table table, int iterations,
+    m.def("projection_fit_gaussians", [](const std::vector<Scan>& inputs, Table table, int iterations,
         double cutoff, double position, double shape, double peak, bool positive, bool cached_float, bool sampled, bool footprint,
         const std::vector<int>& steps, const nb::object& callback) {
         const auto scans = blocks(inputs);
@@ -237,7 +198,7 @@ void bind_projector(nb::module_& m) {
     using Output = nb::ndarray<nb::numpy, float, nb::c_contig, nb::device::cpu>;
     using Background = std::tuple<std::optional<std::size_t>, Grid, py::HostIn, double, std::array<int, 2>, bool, int>;
     using Update = std::tuple<std::size_t, std::vector<float>, std::vector<float>, int>;
-    m.def("projection_joint_backproject", [blocks](const std::vector<Scan>& inputs, const Tables& gains,
+    m.def("projection_joint_backproject", [](const std::vector<Scan>& inputs, const Tables& gains,
                                                     const Tables& weights, std::optional<Output> out,
                                                     const std::optional<Background>& background,
                                                     const std::optional<Update>& residual, const Tables& detector_gains) {
@@ -264,7 +225,7 @@ void bind_projector(nb::module_& m) {
         return result;
     }, "scans"_a, "gains"_a, "view_weights"_a, "out"_a.noconvert() = nb::none(), "background"_a = nb::none(),
        "residual"_a = nb::none(), "detector_gains"_a = Tables{});
-    m.def("projection_fit_backprojection", [blocks](const std::vector<Scan>& inputs, py::HostIn ref,
+    m.def("projection_fit_backprojection", [](const std::vector<Scan>& inputs, py::HostIn ref,
             const std::vector<std::array<int, 3>>& patches, int side, int updates, double regularization) {
         const auto scans = blocks(inputs);
         py::require(py::shape_of(ref) == shape(scans.front().plan.grid()), "projector: wrong reference shape");
@@ -300,8 +261,10 @@ void bind_projector(nb::module_& m) {
         return out;
     }, "sparse_gram"_a, "dense_gram"_a, "sparse_weight"_a.none(), "regularization"_a,
        "dense_limit"_a = nb::none());
-    m.def("projection_gaussian_lattice_grid", &gaussian_lattice_grid, "grid"_a, "pitch"_a);
-    m.def("projection_joint_reconstruct", [blocks](const std::vector<Scan>& inputs, int iterations, double ridge, double limit,
+    m.def("projection_gaussian_lattice_grid", nb::overload_cast<const Grid&, int>(&gaussian_lattice_grid), "grid"_a, "pitch"_a);
+    m.def("projection_gaussian_lattice_grid", nb::overload_cast<const Grid&, std::array<int, 3>>(&gaussian_lattice_grid),
+          "grid"_a, "pitch"_a);
+    m.def("projection_joint_reconstruct", [](const std::vector<Scan>& inputs, int iterations, double ridge, double limit,
             const std::optional<py::HostIn>& initial, const std::optional<py::LogFn>& log,
             const std::optional<int>& pitch, double width, const Grid* output_grid, int gram_steps, int gram_rank,
             const std::array<int, 2>& gram_tiles, const std::vector<int>& steps, const nb::object& callback) {
@@ -370,6 +333,27 @@ void bind_projector(nb::module_& m) {
         return nb::make_tuple(array(std::move(rows.values), dims), array(std::move(rows.weights), dims),
                               array(std::move(rows.angles), {heights.size(), d.views.size()}));
     }, "acquisition"_a, "parameters"_a, "detector"_a, "measurements"_a, "heights"_a, "reference_xy"_a, "device"_a);
+
+    m.def("projection_slice_rows_into", [](const Acquisition& a, const std::string& text, const Detector& d,
+            Operator::Input obs, const std::vector<double>& heights, std::array<double, 2> xy,
+            Operator::Output values, Operator::Output weights) {
+        require_shape(obs, shape(d), "projector: wrong detector measurement shape");
+        const std::vector<std::size_t> dims{heights.size(), d.views.size(), std::size_t(d.cols)};
+        require_shape(values, dims, "projector: wrong slice values shape");
+        require_shape(weights, dims, "projector: wrong slice weights shape");
+        py::require(py::same_device(obs, values) && py::same_device(obs, weights),
+                    "projector: slice arrays must be on the same device");
+        std::vector<float> angles;
+        {
+            nb::gil_scoped_release release;
+            const auto device = location(obs);
+            angles = slice_rows_into(a, parse_geometry(a, text), d, {obs.data(), obs.size()}, heights, xy,
+                                     {values.data(), values.size()}, {weights.data(), weights.size()}, device);
+            py::finish_device(device);
+        }
+        return array(std::move(angles), {heights.size(), d.views.size()});
+    }, "acquisition"_a, "parameters"_a, "detector"_a, "measurements"_a.noconvert(), "heights"_a,
+       "reference_xy"_a, "values"_a.noconvert(), "weights"_a.noconvert());
 
     m.def("projection_predict_opposed", [](const Acquisition& a, const std::string& text, const Detector& target,
             const Detector& source, py::HostIn data, std::array<int,2> tile, double position, double angle,

@@ -1,6 +1,6 @@
 #include "vc_tomography/gaussians.hpp"
 #include "core/gaussian_mixture.hpp"
-#include "core/projector_stack.hpp"
+#include "core/gaussian_scans.hpp"
 #include "calibration/ceres_support.hpp"
 #include "cpu/each.hpp"
 #include <ceres/gradient_problem.h>
@@ -21,7 +21,7 @@ void moments(Projection p, std::size_t count, int parts, Gaussian* out) {
 }
 }  // namespace cpu
 
-static void convert(Device device, const Sum* sums, float* out, std::size_t size, double unit) {
+void convert(Device device, const Sum* sums, float* out, std::size_t size, double unit) {
     if (device == Device::CPU) kernel::cpu::fixed_to_float(sums, out, size, unit);
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
     else kernel::cuda::fixed_to_float(sums, out, size, unit);
@@ -43,31 +43,17 @@ static Render sample(const Grid& grid, Mixture& m, Array<Sum>& sums, double cuto
 // For large fields, differentiate through one sampled volume shared by
 // the plans. Reuse the voxel solver's forward and transpose, then visit
 // only the voxels inside each component's support for its derivatives.
-class Sampled {
+class Sampled : private SampledScans {
   public:
     Sampled(std::span<const JointScan> scans, double limit)
-        : device(scans.front().plan.device()), grid(scans.front().plan.grid()), plan(scans),
-          cutoff(limit), pixels(check_scans(scans)), lanes(std::min<std::size_t>(16384, pixels)), costs(lanes) {
-        for (const auto& s : scans)
-            if (s.plan.grid().slab_origins.size() > 1) throw Error("sampled Gaussians require a contiguous grid");
+        : SampledScans(scans), cutoff(limit), costs(lanes) {
         volume.ensure(grid.voxels());
-        target.ensure(pixels);
-        prediction.ensure(pixels);
-        partial.ensure(lanes);
-        put_scans(scans, pixels, [&](std::size_t i, const float* y, const float* w, std::size_t n) {
-            target.put_at(i, y, n);
-            if (w) {
-                if (!i) weight.ensure(pixels);
-                weight.put_at(i, w, n);
-            }
-        });
     }
     double evaluate(Mixture& m, std::span<Gaussian> gradient) {
         auto render = sample(grid, m, sums, cutoff);
         convert(device, sums.data(), volume.data(), grid.voxels(), render.unit);
         plan.forward(volume.data(), prediction.data());
-        Residual residual{nullptr, 0, target.data(), weight.data(), nullptr, partial.data(), pixels, lanes, prediction.data()};
-        VC_TOMOGRAPHY_ON(device, run, residual, lanes);
+        VC_TOMOGRAPHY_ON(device, run, residual(), lanes);
         if (!gradient.empty()) {
             plan.adjoint(prediction.data(), volume.data());
             moments.ensure(gradient.size());
@@ -82,16 +68,11 @@ class Sampled {
         return std::accumulate(costs.begin(), costs.end(), 0.);
     }
   private:
-    Device device;
-    const Grid& grid;
-    Stacked plan;
     double cutoff;
-    std::size_t pixels, lanes;
     std::vector<double> costs;
     std::vector<Gaussian> values;
     Array<Sum> sums{device};
-    Array<float> volume{device}, target{device}, weight{device}, prediction{device};
-    Array<double> partial{device};
+    Array<float> volume{device};
     Array<Gaussian> moments{device};
 };
 

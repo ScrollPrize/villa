@@ -2,6 +2,8 @@
 given from elsewhere (ESRF's ETF dark.h5 / flats.h5) kept as the scan's own, then used by the intensity calibration
 and the geometry calibration's session instead of the scan's dark and flat frames, so that one cache_dir reads them
 once for every step."""
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -52,6 +54,31 @@ def test_kept_darks_flats_are_read_back(tmp_path):
     again = calibration.reduced_darks_flats(bliss.open_scan(main.master), str(cache), lines.append)
     assert any("made again" in line for line in lines)
     np.testing.assert_array_equal(again[0], calibration.reduce_darks_flats(main)[0])
+
+
+def test_supplied_calibration_for_a_local_band_mirror(tmp_path):
+    scan, _ = _pair(tmp_path)
+    cache = str(tmp_path / "c")
+    original = calibration.reduced_darks_flats(scan, cache)
+    raw = Path(scan.darks.files[0])
+    away = raw.rename(raw.with_suffix(".away"))
+    # Removing a source must never turn the earlier reduction into a valid mirror entry.
+    with pytest.raises(ValueError):
+        calibration.reduced_darks_flats(scan, cache)
+    given = _given(ROWS, COLS, 2)
+    calibration.keep_darks_flats(scan, cache, *given)
+    got = calibration.reduced_darks_flats(bliss.open_scan(scan.master), cache)
+    for a, b in zip(got, given):
+        np.testing.assert_array_equal(a, b)
+
+    with h5py.File(scan.master, "a") as h:
+        h.attrs["changed"] = np.arange(100)
+    with pytest.raises(ValueError):
+        calibration.reduced_darks_flats(scan, cache)
+    calibration.keep_darks_flats(scan, cache, *given)
+    away.rename(raw)
+    for a, b in zip(calibration.reduced_darks_flats(scan, cache), original):
+        np.testing.assert_array_equal(a, b)
 
 
 def test_kept_darks_flats_of_another_shape_are_refused(tmp_path):

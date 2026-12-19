@@ -7,6 +7,7 @@ import pytest
 
 import vc_tomography as tomo
 from vc_tomography import geometry as G, projector as P
+from helpers import native_arrays
 
 
 def acquisition(rows=16, cols=44, frames=64):
@@ -94,6 +95,43 @@ def test_slice_rows_follow_helical_position_and_residual_motion(device):
     assert np.all(result.weights[:2, :, :-1] == 1)
     assert not result.weights[:, :, -1].any()
     assert not result.weights[2].any() and not result.values[2].any()
+
+
+def test_slice_rows_into_uses_caller_storage(device):
+    array, host = native_arrays(device)
+    ac = acquisition()
+    g = dict(scans=[dict(axis=22.)], row_time=.001, divergence=0.)
+    det = P.Detector([[0, 0, i, 4, 1] for i in (0, 12, 25)], (6, 40))
+    data = np.random.default_rng(1482).uniform(size=det.shape).astype("f")
+    data[0, 1, 12] = np.nan
+    heights, xy = [5.25, 6., 15.], (3., -1.)
+    expected = P.slice_rows(ac, g, det, data, heights, reference_xy=xy, device=device)
+    obs = array(data)
+    buf = array(np.full((2, *expected.values.shape), np.nan, dtype="f"))
+    def gather(v, w, x=obs):
+        return P.slice_rows_into(ac, g, det, x, heights, v, w, reference_xy=xy)
+    angles = gather(buf[0], buf[1])
+    np.testing.assert_array_equal(angles, expected.angles)
+    np.testing.assert_array_equal(host(buf[0]), expected.values)
+    np.testing.assert_array_equal(host(buf[1]), expected.weights)
+    with pytest.raises(ValueError, match="shape"):
+        gather(buf[0, :-1], buf[1])
+    with pytest.raises(ValueError, match="shape"):
+        gather(buf[0], buf[1], obs[:2])
+    with pytest.raises(ValueError, match="overlap"):
+        gather(buf[0], buf[0])
+    shifted = buf.reshape(-1)[1:1+expected.values.size].reshape(expected.values.shape)
+    with pytest.raises(ValueError, match="overlap"):
+        gather(buf[0], shifted)
+    with pytest.raises(ValueError, match="overlap"):
+        gather(buf[0], buf[1], buf.reshape(det.shape))
+    with pytest.raises(TypeError):
+        gather(array(expected.values.astype("d")), buf[1])
+    with pytest.raises(TypeError):
+        gather(buf[0], buf[1, :, :, ::2])
+    if device == "cuda":
+        with pytest.raises(ValueError, match="same device"):
+            gather(buf[0], expected.weights)
 
 
 @pytest.mark.parametrize("device", tomo.devices())

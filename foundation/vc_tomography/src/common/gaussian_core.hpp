@@ -336,12 +336,11 @@ struct Render {
     Gaussian* moments = nullptr;
 
     HR_HD void operator()(std::size_t i) const {
-        if (moments) visit<true>(i);
-        else visit<false>(i);
+        if (moments) moments[i] = visit<true>(components[i]);
+        else visit<false>(components[i]);
     }
-    template<bool Gradient>
-    HR_HD void visit(std::size_t i) const {
-        const Component& c = components[i];
+    template<bool Gradient, bool PeakOnly = false>
+    HR_HD Gaussian visit(const Component& c) const {
         Gaussian m{};
         const auto center = vec(c.g.v + 1);
         const double rx = cutoff * c.radius({1,0,0}), ry = cutoff * c.radius({0,1,0}), rz = cutoff * c.radius({0,0,1});
@@ -357,12 +356,13 @@ struct Render {
                     if (cutoff && !(q <= cutoff*cutoff)) continue;
                     const auto at = (std::size_t(k)*ny+j)*nx+l;
                     const double value = ::exp(-.5*q);
-                    if constexpr (Gradient)
+                    if constexpr (PeakOnly) m.v[0] += value * derivative[at];
+                    else if constexpr (Gradient)
                         accumulate_moments(m, value * derivative[at], local, Vector{}, 0.);
                     else
                         scatter(sums + at, c.g.v[0] * value / unit);
                 }
-        if constexpr (Gradient) moments[i] = m;
+        return m;
     }
 };
 

@@ -6,6 +6,7 @@
 #include "common/projector_plan.hpp"
 #include "common/projector_fourier.hpp"
 #include "common/device_array.hpp"
+#include "common/block_spectra_core.hpp"
 #include "common/staged.hpp"
 
 namespace vc_tomography::projection {
@@ -119,9 +120,9 @@ GroupedResiduals group_residuals(const Acquisition& a, const Geometry& g, const 
     return result;
 }
 
-SliceRows slice_rows(const Acquisition& acq, const Geometry& g, const Detector& detector,
-                     const float* samples, const std::vector<double>& heights,
-                     std::array<double, 2> xy, Device device) {
+namespace {
+std::size_t slice_count(const Acquisition& acq, const Geometry& g, const Detector& detector,
+                        const float* samples, const std::vector<double>& heights, std::array<double, 2> xy) {
     using namespace kernel;
     check_geometry(acq, g);
     check_detector(acq, detector);
@@ -132,16 +133,21 @@ SliceRows slice_rows(const Acquisition& acq, const Geometry& g, const Detector& 
         detector.col_samples != 1 || detector.row_samples != 1 || detector.time_samples != 1)
         throw Error("projector: slice rows require native windows of at least 2 by 2 with midpoint sampling");
     const auto views = detector.views.size();
-    const int h = detector.rows, w = detector.cols;
-    if (heights.size() > PTRDIFF_MAX / views / std::max(sizeof(SlicePlane), sizeof(float) * w))
+    if (heights.size() > PTRDIFF_MAX / views / std::max(sizeof(SlicePlane), sizeof(float) * detector.cols))
         throw Error("projector: too many slice samples");
+    return views * heights.size() * detector.cols;
+}
+
+std::vector<float> gather_rows(const Acquisition& acq, const Geometry& g, const Detector& detector,
+                               const float* samples, const std::vector<double>& heights, std::array<double, 2> xy,
+                               float* values, float* weights, Device device) {
+    using namespace kernel;
+    const auto views = detector.views.size();
+    const int h = detector.rows, w = detector.cols;
     std::vector<Row> rows;
     auto rays = prepare(acq, g, Grid{}, detector, rows);
     std::vector<SlicePlane> planes(views * heights.size());
-    SliceRows result;
-    result.angles.resize(planes.size());
-    result.values.resize(planes.size() * w);
-    result.weights.resize(planes.size() * w);
+    std::vector<float> angles(planes.size());
     vc_tomography::cpu::each(planes.size(), [&](std::size_t k) {
         const auto v = k % views;
         const auto& sight = detector.views[v];
@@ -174,18 +180,46 @@ SliceRows slice_rows(const Acquisition& acq, const Geometry& g, const Detector& 
             p.first_row = std::clamp(p.first_row + (p.height - z), 0., h - 1.);
         }
         p.first_column = sight.col - q.axis - q.d[0] * p.c - q.d[1] * p.s;
-        result.angles[k] = static_cast<float>(std::atan2(-p.s, p.c));
+        angles[k] = static_cast<float>(std::atan2(-p.s, p.c));
     });
     for (const auto& p : planes)
         if (p.c == 0 && p.s == 0) throw Error("projector: slice needs a transverse beam direction");
-    staged(device, [&](const Row* r, const SlicePlane* hplanes, const float* data, float* y, float* wgt) {
+    staged(device, [&](const Row* r, const SlicePlane* hplanes) {
         rays.rows = r;
-        const SliceGather f{rays, hplanes, data, y, wgt, views, h};
-        VC_TOMOGRAPHY_ON(device, run, f, result.values.size());
-    }, to_device(rows.data(), rows.size()), to_device(planes.data(), planes.size()),
-       to_device(samples, detector.pixels()), from_device(result.values.data(), result.values.size()),
-       from_device(result.weights.data(), result.weights.size()));
+        const SliceGather f{rays, hplanes, samples, values, weights, views, h};
+        VC_TOMOGRAPHY_ON(device, run, f, planes.size() * w);
+    }, to_device(rows.data(), rows.size()), to_device(planes.data(), planes.size()));
+    return angles;
+}
+}  // namespace
+
+SliceRows slice_rows(const Acquisition& acq, const Geometry& g, const Detector& detector,
+                     const float* samples, const std::vector<double>& heights,
+                     std::array<double, 2> xy, Device device) {
+    const auto count = slice_count(acq, g, detector, samples, heights, xy);
+    SliceRows result;
+    result.values.resize(count);
+    result.weights.resize(count);
+    staged(device, [&](const float* data, float* values, float* weights) {
+        result.angles = gather_rows(acq, g, detector, data, heights, xy, values, weights, device);
+    }, to_device(samples, detector.pixels()), from_device(result.values.data(), count),
+       from_device(result.weights.data(), count));
     return result;
+}
+
+std::vector<float> slice_rows_into(const Acquisition& acq, const Geometry& g, const Detector& detector,
+                                   std::span<const float> samples, const std::vector<double>& heights,
+                                   std::array<double, 2> xy, std::span<float> values, std::span<float> weights,
+                                   Device device) {
+    const auto count = slice_count(acq, g, detector, samples.data(), heights, xy);
+    if (samples.size() != detector.pixels() || values.size() != count || weights.size() != count)
+        throw Error("projector: wrong slice gather array size");
+    const auto overlap = [](std::span<const float> a, std::span<const float> b) {
+        return block_spectra_core::overlaps(a.data(), a.size_bytes(), b.data(), b.size_bytes());
+    };
+    if (overlap(samples, values) || overlap(samples, weights) || overlap(values, weights))
+        throw Error("projector: slice gather arrays must not overlap");
+    return gather_rows(acq, g, detector, samples.data(), heights, xy, values.data(), weights.data(), device);
 }
 
 struct Projector::Impl {

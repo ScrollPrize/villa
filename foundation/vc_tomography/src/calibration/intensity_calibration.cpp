@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -137,13 +138,25 @@ DetectorBlur blur_of(const Json& cal) {
     return b;
 }
 
-std::string darks_flats_fingerprint(const Scan& scan) {
+std::string darks_flats_fingerprint(const Scan& scan, std::exception_ptr* missing = nullptr) {
     vcr::Sha256 h;
     h.update("vc_tomography_darks_flats_v" + std::to_string(kIntensityCalibrationVersion) + "|" + std::to_string(scan.rows) + "," + std::to_string(scan.cols));
     std::vector<const FrameList*> lists = {&scan.darks};
     for (const FrameList& f : scan.flats) lists.push_back(&f);
     for (const FrameList* r : lists) {
-        for (std::int32_t k : std::set<std::int32_t>(r->file_index.begin(), r->file_index.end())) h.update(file_state(r->files.at(static_cast<std::size_t>(k))));
+        for (std::int32_t k : std::set<std::int32_t>(r->file_index.begin(), r->file_index.end())) {
+            const auto& file = r->files.at(static_cast<std::size_t>(k));
+            try {
+                h.update(file_state(file));
+            } catch (const Error&) {
+                // A local row mirror can have the master and externally reduced darks/flats
+                // without their raw frames. Bind that case to the master and each absent path.
+                std::error_code ec;
+                if (io::source::remote(file) || std::filesystem::status(file, ec).type() != std::filesystem::file_type::not_found) throw;
+                if (missing && !*missing) *missing = std::current_exception();
+                h.update("|missing-local-frame|" + file_state(scan.master) + "|" + file + "|");
+            }
+        }
         hash_values(h, r->file_index);
         hash_values(h, r->frame_index);
     }
@@ -206,7 +219,8 @@ bool replace_occluded_flats(DarksFlats& d, const std::string& label, const std::
 
 DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, const Log& log, const std::function<void(std::size_t)>& progress) {
     if (cache_dir.empty()) return reduce_darks_flats(scan, progress);
-    const std::string fp = darks_flats_fingerprint(scan);
+    std::exception_ptr missing;
+    const std::string fp = darks_flats_fingerprint(scan, &missing);
     const std::string path = join(cache_dir, "darks_flats_" + scan.name + ".bin");
     if (exists(path)) {
         try {
@@ -224,6 +238,7 @@ DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, c
         }
         say(log, "darks and flats in " + path + ": of other files, made again");
     }
+    if (missing) std::rethrow_exception(missing);  // no matching external reduction, cannot reduce absent frames
     DarksFlats out = reduce_darks_flats(scan, progress);
     make_dirs(cache_dir);
     const std::size_t r = static_cast<std::size_t>(out.rows), c = static_cast<std::size_t>(out.cols);

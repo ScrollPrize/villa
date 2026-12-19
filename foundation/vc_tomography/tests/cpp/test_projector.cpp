@@ -11,6 +11,7 @@
 #include "core/gaussian_gram.hpp"
 #include "vc_tomography/projection_matching.hpp"
 #include "vc_tomography/gaussians.hpp"
+#include "vc_tomography/gaussian_field.hpp"
 #include "vc_tomography/detector_response.hpp"
 
 static bool check_gaussian_derivatives(vc_tomography::projection::kernel::Ray ray) {
@@ -180,12 +181,62 @@ static bool repeated_exposure() {
     fixed.sampled = true;
     const auto sampled_fit = fit_gaussians(sampled_scans, blob, fixed);
     if (std::abs(sampled_fit.components[0].v[0] - 1.) > 1.e-6 || sampled_fit.cost > 1.e-10) return false;
+
+    // A normalized one-dimensional quadratic has unit curvature. One
+    // SGD step on the amplitude recovers the generating Gaussian.
+    GaussianField field(grid, blob);
+    GaussianBatch batch(sampled_scans);
+    GaussianOptimizer optimizer;
+    optimizer.method = GaussianOptimizer::Method::SGD;
+    optimizer.rates[0] = 1;
+    const std::uint8_t schedule[]{GaussianAmplitude};
+    const auto saved = field.snapshot();
+    const auto cache = batch.project(field);
+    const auto initial_cost = cache.score();
+    if (saved.size() != 1 || cache.bytes() != first.pixels()*sizeof(float) || !(initial_cost > 0)) return false;
+    const auto costs = batch.optimize(field, optimizer, schedule, [](const GaussianPrediction& p) {
+        double ss = 0, norm = 0;
+        for (std::size_t i = 0; i < p.plan.pixels(); ++i) {
+            const double e = p.prediction[i] - p.target[i];
+            norm += double(p.target[i])*p.target[i];
+            ss += e*e;
+        }
+        for (std::size_t i = 0; i < p.plan.pixels(); ++i)
+            p.derivative[i] = float((p.prediction[i] - p.target[i])/norm);
+        return .5*ss/norm;
+    });
+    if (costs.size() != 1 || costs[0] != .5 || std::abs(field.components()[0].v[0]-1.) > 1.e-6) return false;
+    if (batch.differentiate(field) > 1.e-10) return false;
+    if (cache.score() != initial_cost || batch.project(field).score() > 1.e-10) return false;
+    field.restore(saved);
+    std::vector<float> cotangent(grid.voxels());
+    if (field.components()[0].v[0] != 0 || cache.adjoint_into(cotangent.data()) != initial_cost) return false;
+    field.backward_volume(cotangent.data());
+    const double cached_gradient = field.gradients()[0].v[0];
+    if (batch.differentiate(field) != initial_cost || field.gradients()[0].v[0] != cached_gradient) return false;
+    // A tiny fixed peak is lost if two independently rounded renders
+    // are subtracted. It must survive direct extraction.
+    Gaussian overlapping[]{blob[0], blob[0]};
+    overlapping[0].v[0] = 1.;
+    overlapping[1].v[0] = 1.e-10;
+    GaussianField movable(grid, overlapping);
+    const std::uint8_t masks[]{GaussianPosition, 0};
+    movable.set_trainable(masks);
+    std::vector<float> background(grid.voxels());
+    if (movable.extract_frozen_into(background.data()) != 1 || movable.size() != 1 ||
+        movable.trainable()[0] != GaussianPosition || std::abs(background[4]-1.e-10) > 1.e-16 ||
+        movable.render()[4] != 1.) return false;
     const float other[] = {6, 5, 4, 3, 2, 1};
     // Two distinct frames on identical rays have a sufficient statistic:
     // their average and a precision of two, even with a nonzero ridge.
     const Detector both{{{0, 0, 0}, {0, 0, 1}}, 2, 3};
     std::vector<float> residuals(std::begin(obs), std::end(obs));
     residuals.insert(residuals.end(), std::begin(other), std::end(other));
+    const std::vector<double> heights{0., .25};
+    const auto gathered = slice_rows(a, restored, both, residuals.data(), heights, {});
+    std::vector<float> values(gathered.values.size()), confidence(values.size());
+    const auto angles = slice_rows_into(a, restored, both, residuals, heights, {}, values, confidence);
+    if (angles != gathered.angles || values != gathered.values || confidence != gathered.weights) return false;
     const auto grouped = group_residuals(a, restored, both, residuals, 2, 0., 0.);
     if (grouped.detector.views.size() != 1 || grouped.detector.views[0].frame != 0 ||
         grouped.values != std::vector<float>(6, 3.5f) || grouped.weights != std::vector<float>(6, 2.f)) return false;
@@ -213,6 +264,15 @@ static bool repeated_exposure() {
     const Grid wide{{2, 8, 8}, {-2, -4, 0}, {1, 1, 1}, .5};
     const auto centres = gaussian_lattice_grid(wide, 2);
     if (centres.shape != std::array<int, 3>{1, 4, 4} || centres.origin[0] != -1.5) return false;
+    GaussianLattice peaks(wide, {2, 2, 2}, {1.2, 1.2, .8});
+    std::vector<float> amplitudes(centres.voxels()), rendered(wide.voxels()), gradient(centres.voxels());
+    amplitudes[0] = 1;
+    peaks.render_into(amplitudes.data(), rendered.data());
+    if (std::abs(rendered[0] - std::exp(-.125 * (2/1.44 + 1/.64))) > 1.e-6) return false;
+    peaks.adjoint_into(rendered.data(), gradient.data());
+    double power = 0;
+    for (auto v : rendered) power += double(v)*v;
+    if (std::abs(gradient[0] - power) > 1.e-6*power) return false;
     const Projector shared(a, restored, centres, train, vc_tomography::Device::CPU,
                            1, {0}, 6, false, {.6, 0, .6, 0, 0, .6});
     const JointScan continuous[] = {{shared, obs, weights}};

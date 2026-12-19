@@ -7,6 +7,7 @@ import pytest
 
 import vc_tomography
 from vc_tomography import _core
+from helpers import native_arrays
 
 NG, COLS, RC, PIXEL_M = 720, 160, 140.0, 1e-5
 TILES = [(0.0, 0.0), (120.0, 0.0), (-60.0, 104.0), (-60.0, -104.0), (60.0, 104.0)]       # where each tile's axis passes through the canvas
@@ -33,6 +34,51 @@ def _canvas(device, levels=LEVELS, **kw):
     for k, ((ax, ay), level) in enumerate(zip(TILES, levels)):
         c.add(k, 0, _rows(ax, ay, level), np.ones((NG, COLS), np.float32), ANGLES)
     return c
+
+
+@pytest.mark.parametrize("clip", [False, True])
+def test_canvas_device_rows_and_direct_output(device, clip):
+    array, host = native_arrays(device)
+    # Both outside margins, plus a gap between the two discs on some rows.
+    tiles = [(-150., 0.), (150., 0.)]
+    c = _core.MosaicCanvas(NG, [(RC, x, y, COLS) for x, y in tiles], PIXEL_M, device=device,
+                           levels=False, rebin_kernel="measured", clip_to_tiles=clip, bp_interp="fourier6")
+    rows = [_rows(x, y) for x, y in tiles]
+    w = np.ones_like(rows[0])
+    roi = (2, c.size - 5, 15, c.size - 10)
+    def feed(convert):
+        c.begin(1)
+        for _ in tiles:
+            c.add_view_angles(0, ANGLES)
+        for k, values in enumerate(rows):
+            c.add(k, 0, convert(values), convert(w), ANGLES)
+
+    feed(np.asarray)
+    expected = c.slice(0, roi=roi)
+    feed(array)
+    out = array(np.full_like(expected, np.nan))
+    with pytest.raises(ValueError, match="shape"):
+        c.slice_into(0, out[:-1], roi=roi)
+    with pytest.raises(ValueError, match="inside"):
+        c.slice_into(0, out, roi=(3, -2, 4, 9))
+    with pytest.raises(TypeError):
+        c.slice_into(0, array(expected.astype("d")), roi=roi)
+    with pytest.raises(TypeError):
+        c.slice_into(0, out[:, ::2], roi=roi)
+    if device == "cuda":
+        with pytest.raises(ValueError, match="canvas device"):
+            c.slice_into(0, expected, roi=roi)
+    c.slice_into(0, out, roi=roi)
+    np.testing.assert_array_equal(host(out), expected)
+    full = array(np.empty((c.size, c.size), dtype="f"))
+    c.slice_into(0, full)
+    np.testing.assert_array_equal(host(full), c.slice(0))
+    c.begin(1)
+    with pytest.raises(ValueError, match="tile columns"):
+        c.add(0, 0, rows[0][:, :-1].copy(), w[:, :-1].copy(), ANGLES)
+    if device == "cuda":
+        with pytest.raises(ValueError, match="same device"):
+            c.add(0, 0, array(rows[0]), w, ANGLES)
 
 
 @pytest.mark.parametrize("device", DEVICES)

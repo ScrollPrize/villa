@@ -85,6 +85,12 @@ struct SliceRows {
 SliceRows slice_rows(const Acquisition&, const Geometry&, const Detector&, const float* measurements,
                      const std::vector<double>& heights, std::array<double, 2> reference_xy,
                      Device = Device::CPU);
+// Same gather with disjoint contiguous arrays on the selected device. Only
+// the angles [height, view] return to the host for MosaicCanvas::add.
+std::vector<float> slice_rows_into(const Acquisition&, const Geometry&, const Detector&,
+                                   std::span<const float> measurements, const std::vector<double>& heights,
+                                   std::array<double, 2> reference_xy, std::span<float> values,
+                                   std::span<float> weights, Device = Device::CPU);
 
 // Approximate a coarse correction from equal-variance, unmasked residuals.
 // Compute each residual at its own original pose before calling this routine.

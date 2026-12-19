@@ -14,6 +14,9 @@ tests on withheld frames, from both C++ and Python. The [joint reconstruction AP
 fits one volume to registered scans with different detector pitches, trajectories and weights.
 For a compact continuous model, [fit anisotropic 3D Gaussians](docs/projector.md#fit-a-continuous-gaussian-volume)
 directly to calibrated measurements and check the fit on excluded exposures.
+The [persistent Gaussian field](docs/projector.md#persistent-sampled-gaussian-fields)
+keeps parameters and optimizer state on the CPU or GPU across updates. It accepts
+custom loss gradients and supports independent amplitude and geometry updates.
 For nearly parallel beams, opt into [Fourier projection](docs/projector.md#fourier-projection-for-nearly-parallel-beams)
 or [a calibrated single-pass estimate](docs/projector.md#a-calibrated-single-pass-estimate).
 The direct estimator can [balance two scans by prediction error](docs/projector.md#balance-the-two-scans-by-prediction-error),

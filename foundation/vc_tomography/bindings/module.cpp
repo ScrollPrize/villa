@@ -32,6 +32,7 @@
 #include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/calibration/strip_filter.hpp"
 #include "conversions.hpp"
+#include "device_arrays.hpp"
 #include "../src/common/staged.hpp"
 
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
@@ -1105,6 +1106,7 @@ void bind_calibration(nb::module_& m);  // bindings/calibration_bindings.cpp
 void bind_projection(nb::module_& m);  // bindings/projection_bindings.cpp
 void bind_projection_cache(nb::module_& m);
 void bind_projector(nb::module_& m);
+void bind_gaussian_field(nb::module_& m);
 void bind_geometry(nb::module_& m);  // bindings/geometry_bindings.cpp
 void bind_geometry_calibration(nb::module_& m);  // bindings/geometry_calibration_bindings.cpp
 void bind_scan(nb::module_& m);  // bindings/scan_bindings.cpp
@@ -1124,6 +1126,7 @@ NB_MODULE(_core, m) {
     bind_geometry(m);
     bind_geometry_calibration(m);
     bind_projector(m);
+    bind_gaussian_field(m);
     bind_scan(m);
     bind_surface(m);
     bind_mosaic(m);
@@ -1320,28 +1323,49 @@ NB_MODULE(_core, m) {
 
     using RawStrips = nb::ndarray<const std::uint16_t, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
     using StripRows = nb::ndarray<const std::int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+    using StripOutput = nb::ndarray<float, nb::ndim<3>, nb::c_contig>;
+    const auto process_strips = [](calibration::StripFilter& filter, RawStrips raw, StripRows rows,
+                                   std::optional<HostIn> scale, float level, std::optional<HostIn> offset,
+                                   std::optional<StripOutput> out) {
+        const auto n = raw.shape(0), w = std::size_t(filter.width()), h = std::size_t(filter.output_height());
+        require(raw.shape(1) == std::size_t(filter.height()) && raw.shape(2) == w && rows.size() == n,
+                "expected (frames, height, width) raw strips and one first row per frame");
+        require(!scale || (scale->ndim() == 1 && scale->size() == n), "expected one scale per frame");
+        require(!offset || (offset->ndim() == 2 && offset->shape(0) == n && offset->shape(1) == w),
+                "expected (frames, width) column offsets");
+        require(!out || (out->shape(0) == n && out->shape(1) == h && out->shape(2) == w),
+                "strip filter: wrong output shape");
+        const auto values = [](const auto& a) {
+            return a ? std::span<const float>(a->data(), a->size()) : std::span<const float>{};
+        };
+        HostOut host;
+        if (!out) host = new_array({n, h, w});
+        nb::gil_scoped_release nogil;
+        if (out) {
+            require(location(*out) == filter.device(), "strip filter: output must be on the filter device");
+            filter.apply_into({raw.data(), raw.size()}, {rows.data(), n}, {out->data(), out->size()},
+                              values(scale), level, values(offset));
+            finish_device(filter.device());
+        } else {
+            filter.apply({raw.data(), raw.size()}, {rows.data(), n}, {host.data(), host.size()},
+                         values(scale), level, values(offset));
+        }
+        return host;
+    };
     nb::class_<calibration::StripFilter>(m, "StripFilter",
         "Full-width detector strips with dark, gain and FFT plans retained on the filter device.")
-        .def("apply", [](calibration::StripFilter& filter, RawStrips raw, StripRows rows,
-                         std::optional<HostIn> scale, float level, std::optional<HostIn> offset) {
-            const auto n = raw.shape(0), w = std::size_t(filter.width());
-            require(raw.shape(1) == std::size_t(filter.height()) && raw.shape(2) == w && rows.size() == n,
-                    "expected (frames, height, width) raw strips and one first row per frame");
-            require(!scale || (scale->ndim() == 1 && scale->size() == n), "expected one scale per frame");
-            require(!offset || (offset->ndim() == 2 && offset->shape(0) == n && offset->shape(1) == w),
-                    "expected (frames, width) column offsets");
-            auto out = new_array({n, std::size_t(filter.output_height()), w});
-            const auto values = [](const auto& a) {
-                return a ? std::span<const float>(a->data(), a->size()) : std::span<const float>{};
-            };
-            {
-                nb::gil_scoped_release nogil;
-                filter.apply({raw.data(), raw.size()}, {rows.data(), n}, {out.data(), out.size()},
-                             values(scale), level, values(offset));
-            }
-            return out;
+        .def("apply", [process_strips](calibration::StripFilter& filter, RawStrips raw, StripRows rows,
+                                       std::optional<HostIn> scale, float level, std::optional<HostIn> offset) {
+            return process_strips(filter, raw, rows, scale, level, offset, std::nullopt);
         }, "raw"_a.noconvert(), "row0"_a, "scale"_a = nb::none(), "level"_a = 0.f, "column_offset"_a = nb::none(),
-        "Flat-correct uint16 strips at row0, multiply by per-frame scale, filter, crop, take -log, subtract level and column offsets.");
+        "Flat-correct uint16 strips at row0, multiply by per-frame scale, filter, crop, take -log, subtract level and column offsets.")
+        .def("apply_into", [process_strips](calibration::StripFilter& filter, RawStrips raw, StripRows rows,
+                                            StripOutput out, std::optional<HostIn> scale, float level,
+                                            std::optional<HostIn> offset) {
+            process_strips(filter, raw, rows, scale, level, offset, out);
+        }, "raw"_a.noconvert(), "row0"_a, "out"_a.noconvert(), "scale"_a = nb::none(), "level"_a = 0.f,
+           "column_offset"_a = nb::none(),
+        "Like apply, writing into a contiguous float32 array on the filter device. Inputs remain on the host.");
 
     nb::class_<PyFourierFilter>(m, "FourierFilter",
         "Padded real FFT filter: pad -> rfft (2D, or 1D per row) -> * filter -> irfft -> crop")
