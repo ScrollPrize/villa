@@ -43,6 +43,26 @@ SPLICING_METRICS_CONFIG = {
     'satisfaction_distance_tolerance': 12.0,
     'satisfied_patch_quad_fraction': 0.90,
 }
+# The splicing profile's thresholds (splicing_overrides, e.g. splice_patches.py's
+# --splice-* options) may replace any of these; the rest stay
+# SPLICING_METRICS_CONFIG's, then metrics_config's. Besides the thresholds,
+# 'splice_satisfied_quads_only' (default off) restricts the splice to the
+# satisfied quads of the patches it uses: no spliced vertex then lies further
+# than the radius tolerance (in windings) from its target winding.
+SPLICING_THRESHOLD_KEYS = tuple(metrics_config) + ('splice_satisfied_quads_only',)
+
+
+def splicing_thresholds(splicing_overrides=None):
+    """The splicing profile's settings: SPLICING_METRICS_CONFIG (overrides
+    of metrics_config) and splice_satisfied_quads_only (False), with
+    ``splicing_overrides`` (SPLICING_THRESHOLD_KEYS) replacing entries."""
+    overrides = dict(splicing_overrides or {})
+    unknown = sorted(set(overrides) - set(SPLICING_THRESHOLD_KEYS))
+    if unknown:
+        raise ValueError(f'unknown splicing thresholds {unknown}')
+    return {**SPLICING_METRICS_CONFIG, 'splice_satisfied_quads_only': False, **overrides}
+
+
 PATCH_EVALUATION_CHUNK_SIZE = 65536
 
 
@@ -53,6 +73,10 @@ class PatchSatisfactionProfile:
     total_areas: torch.Tensor
     boundary_satisfied_patches: torch.Tensor
     packed_satisfied_quads: torch.Tensor
+    # The packed quads the splice may write of the patches it uses (None:
+    # all of them); the splicing profile's satisfied quads under
+    # splice_satisfied_quads_only.
+    splice_quads: torch.Tensor | None = None
 
 
 @dataclass
@@ -75,6 +99,11 @@ class PatchSatisfactionEvaluation:
     forward_batches: int
     inverse_batches: int
     elapsed_seconds: float
+    # Per quad centre: the spiral-space and scan-space residuals the
+    # profiles threshold (fit voxels; the spiral one is |shifted radius -
+    # target|, in units of dr_per_winding times dr).
+    spiral_residual: torch.Tensor | None = None
+    scan_residual: torch.Tensor | None = None
 
     def dense_masks(self, profile='strict'):
         """Materialize legacy per-patch dense masks only for PNG/callers."""
@@ -193,9 +222,11 @@ def _evaluate_patch_satisfaction_packed(
     *,
     quad_device,
     include_splicing=True,
+    splicing_overrides=None,
     verbose=False,
 ):
     started = time.perf_counter()
+    splicing_profile_thresholds = splicing_thresholds(splicing_overrides)
     device = dr_per_winding.device
     dr = dr_per_winding.detach()
     native_atlas = patch_atlas.satisfaction_atlas(z_begin, z_end)
@@ -322,7 +353,9 @@ def _evaluate_patch_satisfaction_packed(
 
     profiles = {'strict': build_profile({})}
     if include_splicing:
-        profiles['splicing'] = build_profile(SPLICING_METRICS_CONFIG)
+        profiles['splicing'] = build_profile(splicing_profile_thresholds)
+        if splicing_profile_thresholds['splice_satisfied_quads_only']:
+            profiles['splicing'].splice_quads = profiles['splicing'].packed_satisfied_quads
 
     patch_extents = [(None, None)] * patch_count
     patch_min = patch_max = None
@@ -354,7 +387,8 @@ def _evaluate_patch_satisfaction_packed(
         profiles, offsets, patch_indices_cpu, quad_ijs, quad_shapes, corners,
         boundary_cpu, center_spiral, theta, target_raw,
         target_winding, patch_extents, patch_min, patch_max,
-        forward_batches, inverse_batches, elapsed)
+        forward_batches, inverse_batches, elapsed,
+        spiral_residual=spiral_residual, scan_residual=scan_residual)
 
 
 def get_patch_satisfied_areas(
@@ -736,14 +770,15 @@ class StreamedSplice:
 
 @torch.inference_mode()
 def splice_patch_batches(patch_batches, slice_to_spiral_transform, dr_per_winding, cfg,
-                         z_begin, z_end, *, num_windings, progress=None):
+                         z_begin, z_end, *, num_windings, progress=None, splicing_overrides=None):
     """Evaluate (evaluate_patch_satisfaction_packed, both profiles) and
     splice (save_mesh's splice) the patches of ``patch_batches`` (an
     iterable of ``(patches, counts)``) one batch at a time into the export
     grid of windings 0 .. ``num_windings`` - 1, built first. Only one batch
     is resident at a time. Every patch's results are those of a single
     pass, and so is the grid: in both, a cell several patches cover takes
-    the last in patch order. Returns a StreamedSplice."""
+    the last in patch order. ``splicing_overrides`` replace thresholds of
+    the splicing profile (splicing_thresholds). Returns a StreamedSplice."""
     started = time.perf_counter()
     device = dr_per_winding.device
     grid = build_mesh_grid(slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_end,
@@ -768,7 +803,8 @@ def splice_patch_batches(patch_batches, slice_to_spiral_transform, dr_per_windin
         atlas = _ListPatchAtlas(patch_list, device)
         evaluation = evaluate_patch_satisfaction_packed(
             slice_to_spiral_transform, dr_per_winding, patch_list, atlas,
-            z_begin, z_end, include_splicing=True, verbose=True)
+            z_begin, z_end, include_splicing=True, splicing_overrides=splicing_overrides,
+            verbose=True)
         strict = evaluation.profiles['strict']
         patch_ids.extend(patches.keys())
         results['satisfied_patches'].append(strict.satisfied_patches)
@@ -832,6 +868,7 @@ def save_overlay_and_print_satisfaction(
     fiber_windings=None,
     extra_summary=None,
     patch_batches=None,
+    splicing_overrides=None,
 ):
     """The end-of-stage patch (and track) satisfaction pass and its outputs.
 
@@ -844,6 +881,9 @@ def save_overlay_and_print_satisfaction(
     one batch at a time (splice_patch_batches), so no step holds them all.
     The outputs are those of one pass over the same patches, except the PNG
     overlay, which needs every patch at once and is skipped.
+
+    ``splicing_overrides`` replace thresholds of the splicing profile (the
+    patches the mesh splice uses; splicing_thresholds).
     """
     streamed = None
     if patch_batches is None:
@@ -853,7 +893,8 @@ def save_overlay_and_print_satisfaction(
                 detail=f'{len(patches_list):,} patches')
         patch_evaluation = evaluate_patch_satisfaction_packed(
             slice_to_spiral_transform, dr_per_winding, patches_list, patch_atlas,
-            z_begin, z_end, include_splicing=True, verbose=True,
+            z_begin, z_end, include_splicing=True, splicing_overrides=splicing_overrides,
+            verbose=True,
         )
         strict_profile = patch_evaluation.profiles['strict']
         satisfied_patches = strict_profile.satisfied_patches
@@ -867,7 +908,8 @@ def save_overlay_and_print_satisfaction(
     else:
         streamed = splice_patch_batches(
             patch_batches, slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_end,
-            num_windings=_streamed_grid_windings(cfg), progress=progress)
+            num_windings=_streamed_grid_windings(cfg), progress=progress,
+            splicing_overrides=splicing_overrides)
         satisfied_patches = streamed.satisfied_patches
         satisfied_areas = streamed.satisfied_areas
         total_areas = streamed.total_areas

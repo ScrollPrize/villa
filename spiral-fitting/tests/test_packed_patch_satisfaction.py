@@ -137,6 +137,37 @@ def test_strict_and_splicing_share_transform_residuals():
     assert evaluation.profiles['splicing'].satisfied_patches.item()
 
 
+def test_splicing_overrides_replace_the_splicing_thresholds_only():
+    """A quad 0.47 windings off its target fails the strict profile (0.45)
+    and passes the default splicing one (0.495); splicing_overrides move the
+    splicing profile's tolerance alone, and the evaluation keeps the
+    residuals it thresholds."""
+    from satisfaction_metrics import SPLICING_METRICS_CONFIG, splicing_thresholds
+    patch = patch_from_centres([[spiral_point(.2, 3.47)]])
+
+    def evaluate(overrides):
+        return evaluate_patch_satisfaction_packed(
+            CountingIdentityTransform(), torch.tensor(10.0), [patch],
+            _ListPatchAtlas([patch], torch.device('cpu')), -1, 1,
+            include_splicing=True, splicing_overrides=overrides)
+    default = evaluate(None)
+    assert default.spiral_residual.tolist() == pytest.approx([4.7], abs=1e-3)
+    assert default.scan_residual.tolist() == pytest.approx([4.7], abs=1e-3)
+    tight = evaluate({'satisfaction_radius_tolerance': 0.46})
+    loose_scan = evaluate({'satisfaction_distance_tolerance': 4.0})
+    for evaluation, splicing in ((default, True), (tight, False), (loose_scan, False)):
+        assert not evaluation.profiles['strict'].satisfied_patches.item()
+        assert evaluation.profiles['splicing'].satisfied_patches.item() is splicing
+    assert default.profiles['splicing'].splice_quads is None
+    assert splicing_thresholds() == {**SPLICING_METRICS_CONFIG, 'splice_satisfied_quads_only': False}
+    assert splicing_thresholds({'satisfied_patch_quad_fraction': 0.5}) == {
+        **SPLICING_METRICS_CONFIG, 'satisfied_patch_quad_fraction': 0.5, 'splice_satisfied_quads_only': False}
+    gated = evaluate({'splice_satisfied_quads_only': True})
+    assert torch.equal(gated.profiles['splicing'].splice_quads, gated.profiles['splicing'].packed_satisfied_quads)
+    with pytest.raises(ValueError):
+        splicing_thresholds({'satisfaction_radius': 0.5})
+
+
 def test_90k_one_quad_patches_use_point_chunks_not_patch_calls():
     patch = patch_from_centres([[spiral_point(.2, 3)]])
     patch_count = 90_000

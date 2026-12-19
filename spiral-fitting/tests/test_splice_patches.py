@@ -38,12 +38,29 @@ def test_patches_are_spliced_into_a_patch_free_fits_outputs(tmp_path, monkeypatc
     # The fit loads no patch; the splice pass reads the store's one in a batch.
     assert 'loaded 0 patches' in log
     assert 'splicing 1 patches' in log and 'patch batch 0: 1 patches' in log
-    assert json.loads((out / 'splice_inputs.json').read_text())['selected_patches'] == 1
+    recorded = json.loads((out / 'splice_inputs.json').read_text())
+    assert recorded['selected_patches'] == 1
+    from satisfaction_metrics import SPLICING_METRICS_CONFIG
+    assert recorded['splicing_thresholds'] == {**SPLICING_METRICS_CONFIG, 'splice_satisfied_quads_only': False}
     meshes = [name for root, dirs, _ in os.walk(out) for name in dirs if '_spliced' in name]
     assert meshes
     after = load_checkpoint_cpu(str(out / 'checkpoint_fitted.ckpt'))['spiral_and_transform']
     for key, value in before.items():
         assert torch.equal(after[key], value), key
+
+
+def test_splice_threshold_options_override_the_splicing_profile():
+    import splice_patches
+    parser = splice_patches.build_parser()
+    required = ['--checkpoint', 'c', '--inputs', 'i', '--cache', 'd', '--out-dir', 'o']
+    assert splice_patches.splicing_overrides(parser.parse_args(required)) == {}
+    args = parser.parse_args(required + ['--splice-radius-tolerance', '0.6', '--splice-quad-fraction', '0.8',
+                                         '--splice-distance-tolerance', '18', '--splice-boundary-fraction', '0.85'])
+    assert splice_patches.splicing_overrides(args) == {
+        'satisfaction_radius_tolerance': 0.6, 'satisfied_patch_quad_fraction': 0.8,
+        'satisfaction_distance_tolerance': 18.0, 'boundary_satisfied_patch_quad_fraction': 0.85}
+    gated = parser.parse_args(required + ['--splice-satisfied-quads-only'])
+    assert splice_patches.splicing_overrides(gated) == {'splice_satisfied_quads_only': True}
 
 
 def test_a_fit_with_patches_is_refused():

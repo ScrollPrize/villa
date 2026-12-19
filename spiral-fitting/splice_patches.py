@@ -2,7 +2,9 @@
 
     python splice_patches.py --checkpoint run/checkpoint_fitted.ckpt --inputs spiral-inputs.json \\
         --cache CACHE --object-store patches.vcobj --out-dir NEW [--patch-tags TAG ...] \\
-        [--batch-size N] [--workers W]
+        [--batch-size N] [--workers W] [--splice-radius-tolerance R] \\
+        [--splice-distance-tolerance D] [--splice-quad-fraction F] [--splice-boundary-fraction B] \\
+        [--splice-satisfied-quads-only]
 
 A fit trained without patches (input_use_verified_patches off, e.g. the
 fibers-only fit, or a checkpoint pin_gap_table.py wrote from one) exports
@@ -23,7 +25,20 @@ materializing batches ahead of the evaluation, so the number of patches is
 not bounded by memory. The outputs are those of one pass over all of them (a
 grid cell several patches cover takes the last in UUID order either way),
 except the PNG overlay, which is not written. ``splice_inputs.json`` in the run directory
-records the patch store, its pinned position and the selection.
+records the patch store, its pinned position, the selection and the
+splicing thresholds.
+
+A patch is spliced when it passes the splicing profile
+(spiral_helpers.splice_eligible_patches): at least --splice-quad-fraction of
+its quads in the z ROI, or --splice-boundary-fraction of its boundary quads,
+are satisfied; a quad (its centre) is satisfied when its shifted radius is
+within --splice-radius-tolerance windings of the patch's target winding and
+within --splice-distance-tolerance fit voxels (scan space) of the target
+winding's point. Unset options keep the defaults
+(satisfaction_metrics.SPLICING_METRICS_CONFIG, then metrics_config). The
+splice writes every quad of a patch it uses, or with
+--splice-satisfied-quads-only only its satisfied quads, so no spliced vertex
+moves more than the radius tolerance across the windings.
 """
 import argparse
 import json
@@ -51,7 +66,33 @@ def build_parser():
                         help='patches read, evaluated and spliced at a time')
     parser.add_argument('--workers', type=int, default=1,
                         help='processes materializing patch batches ahead of the evaluation')
+    for option, key, meaning in SPLICE_THRESHOLD_OPTIONS:
+        parser.add_argument(option, type=float, default=None, dest=key,
+                            help=f'splicing profile: {meaning} (default: SPLICING_METRICS_CONFIG / metrics_config)')
+    parser.add_argument('--splice-satisfied-quads-only', action='store_true', default=None,
+                        dest='splice_satisfied_quads_only',
+                        help="splice only the satisfied quads of the patches used (default: all their quads)")
     return parser
+
+
+# splice_patches.py options replacing the splicing profile's thresholds
+# (satisfaction_metrics.splicing_thresholds), keyed as metrics_config.
+SPLICE_THRESHOLD_OPTIONS = (
+    ('--splice-radius-tolerance', 'satisfaction_radius_tolerance',
+     "a quad's largest shifted-radius distance to the target winding, in windings"),
+    ('--splice-distance-tolerance', 'satisfaction_distance_tolerance',
+     "a quad's largest scan-space distance to the target winding's point, in fit voxels"),
+    ('--splice-quad-fraction', 'satisfied_patch_quad_fraction',
+     "the least fraction of a patch's z-ROI quads satisfied"),
+    ('--splice-boundary-fraction', 'boundary_satisfied_patch_quad_fraction',
+     "the least fraction of a patch's boundary quads satisfied (else)"),
+)
+
+
+def splicing_overrides(args):
+    """The splicing thresholds the command line sets."""
+    keys = [key for _, key, _ in SPLICE_THRESHOLD_OPTIONS] + ['splice_satisfied_quads_only']
+    return {key: getattr(args, key) for key in keys if getattr(args, key) is not None}
 
 
 def splice_config(checkpoint_config, object_store=None, patch_tags=None, position=None):
@@ -85,42 +126,58 @@ def fitted_config(checkpoint_config):
     return config
 
 
-def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def load_finished_fit(checkpoint_path, inputs, cache, out_dir, run_tag=None, object_store=None,
+                      patch_tags=None, patch_position=None):
+    """The finished patch-free fit of ``checkpoint_path`` loaded for its
+    end-of-fit outputs into run directory ``out_dir`` (a FitContext with its
+    device state built), and the configuration selecting the store's patches
+    for it (splice_config, declaring the fit's volume). Raises ValueError for
+    a checkpoint fitted with patches or with training steps left."""
     from checkpoint_io import load_checkpoint_cpu
     from checkpoint_migrations import tolerate_checkpoint_config
     from config import FitConfig
     from fit_session import load_input_manifest
     from fit_spiral import FitContext
-    from object_store_inputs import PatchBatches
 
-    started = time.perf_counter()
-    checkpoint, _ = tolerate_checkpoint_config(load_checkpoint_cpu(args.checkpoint))
-    try:
-        config = fitted_config(checkpoint['resolved_config'])
-    except ValueError as error:
-        parser.error(str(error))
-    patch_config = splice_config(checkpoint['resolved_config'], args.object_store, args.patch_tags,
-                                 json.loads(args.patch_position) if args.patch_position else None)
+    checkpoint, _ = tolerate_checkpoint_config(load_checkpoint_cpu(checkpoint_path))
+    config = fitted_config(checkpoint['resolved_config'])
+    patch_config = splice_config(checkpoint['resolved_config'], object_store, patch_tags, patch_position)
     del checkpoint
-    scroll_spec, input_paths = load_input_manifest(args.inputs, cache_directory=args.cache)
-    input_paths = replace(input_paths, cache_directory=args.cache)
+    scroll_spec, input_paths = load_input_manifest(inputs, cache_directory=cache)
+    input_paths = replace(input_paths, cache_directory=cache)
     ctx = FitContext(FitConfig(config), scroll=scroll_spec, paths=input_paths,
-                     resume_path=args.checkpoint, run_dir=args.out_dir, run_tag=args.run_tag,
-                     cache_dir=args.cache)
+                     resume_path=checkpoint_path, run_dir=out_dir, run_tag=run_tag,
+                     cache_dir=cache)
     ctx.check_cuda_ready()
     ctx.load_host_inputs()
     ctx.prepare_output()
     ctx.build_device_state()
     if ctx.num_training_steps != ctx.start_iteration:
-        parser.error('the checkpoint has training steps left: splice a finished fit')
-    print(f'loaded in {time.perf_counter() - started:.0f}s', flush=True)
-
+        raise ValueError('the checkpoint has training steps left: splice a finished fit')
     # The patches must declare the fit's volume (its own inputs' volume).
     fit_volume = (ctx.object_store_inputs.manifest or {}).get('volume_uuid') or config['fit_volume_uuid']
     if fit_volume:
         patch_config['fit_volume_uuid'] = fit_volume
+    return ctx, patch_config
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    from object_store_inputs import PatchBatches
+    from satisfaction_metrics import splicing_thresholds
+
+    started = time.perf_counter()
+    overrides = splicing_overrides(args)
+    thresholds = splicing_thresholds(overrides)
+    try:
+        ctx, patch_config = load_finished_fit(
+            args.checkpoint, args.inputs, args.cache, args.out_dir, args.run_tag, args.object_store,
+            args.patch_tags, json.loads(args.patch_position) if args.patch_position else None)
+    except ValueError as error:
+        parser.error(str(error))
+    print(f'loaded in {time.perf_counter() - started:.0f}s', flush=True)
+
     batches = PatchBatches(patch_config, batch_size=args.batch_size, workers=args.workers,
                            cache_directory=args.cache)
     for line in batches.lines:
@@ -133,8 +190,10 @@ def main(argv=None):
                    'patch_tags': patch_config['object_store_patch_tags'],
                    'patch_uuids': patch_config['object_store_patch_uuids'],
                    'fit_volume_uuid': patch_config['fit_volume_uuid'],
-                   'selected_patches': len(batches)}, f, indent=2)
-    ctx.write_final_outputs('fitted', patch_batches=batches)
+                   'selected_patches': len(batches),
+                   'splicing_thresholds': thresholds}, f, indent=2)
+    print(f'splicing thresholds: {thresholds}', flush=True)
+    ctx.write_final_outputs('fitted', patch_batches=batches, splicing_overrides=overrides)
     print(f'done in {time.perf_counter() - started:.0f}s', flush=True)
     return 0
 

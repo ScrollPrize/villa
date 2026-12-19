@@ -346,3 +346,40 @@ def test_a_cell_hit_more_than_once_takes_the_last_hit():
     assert hit.sum() > 10
     assert torch.allclose(grid[hit], torch.tensor(count - 1.0))
     assert (grid[~hit] == -1).all()
+
+
+def test_splice_satisfied_quads_only_writes_only_the_satisfied_quads():
+    """A patch 0.2 windings off the model over its lower rows and 0.6 over
+    its upper ones (its target winding 11 from the centre column's median):
+    with the quad fraction lowered to 0.5 the splice uses it; by default it
+    writes all its quads, the upper ones nearer winding 12 than 11, and with
+    splice_satisfied_quads_only only the lower ones (within the 0.495
+    tolerance; the satisfied quad straddling the step reaches the upper
+    rows' radius at its upper edge, z = 20)."""
+    thetas = [0.1 * step for step in range(1, 12)]
+    zs = [4.0 * step for step in range(10)]
+    lower = patch_on_spiral(11.2, thetas, zs)
+    upper = patch_on_spiral(11.6, thetas, zs)
+    zyxs = torch.where(torch.tensor(zs)[:, None, None] < 18, lower.zyxs, upper.zyxs)
+    patch = SimpleNamespace(zyxs=zyxs, valid_quad_mask=lower.valid_quad_mask, area=lower.area)
+    patches = [patch]
+    atlas = _ListPatchAtlas(patches, torch.device("cpu"))
+
+    def offsets(overrides):
+        evaluation = evaluate_patch_satisfaction_packed(
+            IdentityTransform(), torch.tensor(DR), patches, atlas, 0, 40,
+            include_splicing=True, splicing_overrides=overrides)
+        assert evaluation.profiles["splicing"].satisfied_patches.item()
+        plain = export(patches, None, atlas)
+        spliced = export(patches, evaluation, atlas)
+        changed = (plain[11] != spliced[11]).any(axis=-1)
+        spliced_radii, _ = radii(spliced[11][changed])
+        plain_radii, _ = radii(plain[11][changed])
+        return (spliced_radii - plain_radii) / DR, torch.as_tensor(spliced[11][changed][:, 0])
+
+    every, every_z = offsets({"satisfied_patch_quad_fraction": 0.5})
+    satisfied, satisfied_z = offsets({"satisfied_patch_quad_fraction": 0.5,
+                                      "splice_satisfied_quads_only": True})
+    assert (every_z[every > 0.55] > 21).any()
+    assert satisfied.max() < 0.61 and (satisfied_z[satisfied > 0.55] <= 20.01).all()
+    assert satisfied_z.max() <= 20.01 and 0 < satisfied.numel() < every.numel()

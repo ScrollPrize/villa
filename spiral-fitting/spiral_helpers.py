@@ -687,7 +687,8 @@ def _build_spliced_overlay(
 ):
     """Overwrite ``scroll_zyxs`` with patch geometry wherever a patch that
     passes the splicing profile covers the grid (``written``, an optional
-    flat bool tensor over its cells, is set where it did).
+    flat bool tensor over its cells, is set where it did); only its quads the
+    profile's ``splice_quads`` marks, if set (splice_satisfied_quads_only).
 
     ``scroll_zyxs`` is ``[z, theta, 3]`` over the windings
     ``first_winding .. first_winding + len(num_thetas_by_winding) - 1``
@@ -715,6 +716,9 @@ def _build_spliced_overlay(
     eligible = (eligible_patches[packed_patch_indices]
                 & (target_winding_cpu >= first_winding)
                 & (target_winding_cpu < num_windings))
+    splice_quads = patch_evaluation.profiles['splicing'].splice_quads
+    if splice_quads is not None:
+        eligible &= splice_quads.cpu()
     eligible_indices = torch.where(eligible)[0]
     if eligible_indices.numel() == 0:
         print('splice rasterization: 0 eligible quads, 0 vertex batches, 0.00s')
