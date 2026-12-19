@@ -1469,3 +1469,140 @@ def test_full_3d_merges_intersecting_segment_supervision(tmp_path, monkeypatch):
     expected_labels[1, 2, 2] = 1
     np.testing.assert_array_equal(supervision, expected_supervision)
     np.testing.assert_array_equal(labels, expected_labels)
+
+
+def _label_zarr(path: Path, generation: str | None) -> Path:
+    import json
+
+    path.mkdir()
+    attrs = {} if generation is None else {"vc3d_label_generation": generation}
+    (path / ".zattrs").write_text(json.dumps(attrs))
+    return path
+
+
+def test_discovery_refuses_label_zarrs_from_different_vc3d_saves(tmp_path):
+    segment_dir = tmp_path / "segment-a"
+    segment_dir.mkdir()
+    _label_zarr(segment_dir / "segment-a_inklabels.zarr", "save-1")
+    supervision = _label_zarr(segment_dir / "segment-a_supervision_mask.zarr", "save-2")
+    with pytest.raises(ValueError, match="different VC3D saves"):
+        discover_segment_labels(_segment(_config(tmp_path), tmp_path))
+    with pytest.raises(ValueError, match="different VC3D saves"):
+        discover_segment_labels(_segment(_config(tmp_path, label_version="v1"), tmp_path))
+
+    (supervision / ".zattrs").write_text('{"vc3d_label_generation": "save-1"}')
+    discovered = discover_segment_labels(_segment(_config(tmp_path), tmp_path))
+    assert discovered.supervision_mask == supervision
+
+
+def test_label_zarrs_without_vc3d_generation_still_pair(tmp_path):
+    segment_dir = tmp_path / "segment-a"
+    segment_dir.mkdir()
+    _label_zarr(segment_dir / "segment-a_inklabels.zarr", None)
+    _label_zarr(segment_dir / "segment-a_supervision_mask.zarr", None)
+    discovered = discover_segment_labels(_segment(_config(tmp_path), tmp_path))
+    assert discovered.inklabels == segment_dir / "segment-a_inklabels.zarr"
+
+
+def _vc3d_zarr(path: Path, generation: str, kinds: list[str]) -> Path:
+    path.mkdir()
+    (path / ".zattrs").write_text(
+        json.dumps({"vc3d_label_generation": generation, "vc3d_label_kinds": kinds})
+    )
+    return path
+
+
+def test_discovery_refuses_a_vc3d_version_published_partway(tmp_path):
+    # v2's ink Zarr is in place but its supervision mask is not (yet): the
+    # greatest version of each kind would pair v2 ink with v1 supervision.
+    segment_dir = tmp_path / "segment-a"
+    segment_dir.mkdir()
+    both = ["inklabels", "supervision_mask"]
+    _vc3d_zarr(segment_dir / "segment-a_inklabels.zarr", "save-1", both)
+    _vc3d_zarr(segment_dir / "segment-a_supervision_mask.zarr", "save-1", both)
+    _vc3d_zarr(segment_dir / "segment-a_inklabels_v2.zarr", "save-2", both)
+    with pytest.raises(ValueError, match="different VC3D saves"):
+        discover_segment_labels(_segment(_config(tmp_path), tmp_path))
+    # The same with v1 converted from ordinary TIFFs.
+    for name in ("segment-a_inklabels.zarr", "segment-a_supervision_mask.zarr"):
+        (segment_dir / name / ".zattrs").write_text("{}")
+    with pytest.raises(ValueError, match="different VC3D saves"):
+        discover_segment_labels(_segment(_config(tmp_path), tmp_path))
+
+    # Once v2 is complete it is used.
+    supervision = _vc3d_zarr(
+        segment_dir / "segment-a_supervision_mask_v2.zarr", "save-2", both
+    )
+    discovered = discover_segment_labels(_segment(_config(tmp_path), tmp_path))
+    assert discovered.supervision_mask == supervision
+
+
+def test_discovery_refuses_a_vc3d_set_missing_one_of_its_masks(tmp_path):
+    segment_dir = tmp_path / "segment-a"
+    segment_dir.mkdir()
+    kinds = ["inklabels", "supervision_mask", "validation_mask"]
+    _vc3d_zarr(segment_dir / "segment-a_inklabels_v2.zarr", "save-2", kinds)
+    _vc3d_zarr(segment_dir / "segment-a_supervision_mask_v2.zarr", "save-2", kinds)
+    # A pinned version does not train without the save's validation mask.
+    with pytest.raises(ValueError, match="validation_mask"):
+        discover_segment_labels(_segment(_config(tmp_path, label_version="v2"), tmp_path))
+    with pytest.raises(ValueError, match="validation_mask"):
+        discover_segment_labels(_segment(_config(tmp_path), tmp_path))
+
+    validation = _vc3d_zarr(
+        segment_dir / "segment-a_validation_mask_v2.zarr", "save-2", kinds
+    )
+    discovered = discover_segment_labels(
+        _segment(_config(tmp_path, label_version="v2"), tmp_path)
+    )
+    assert discovered.validation_mask == validation
+
+
+def test_discovery_accepts_a_v1_vc3d_export_with_its_validation_mask(tmp_path):
+    segment_dir = tmp_path / "segment-a"
+    segment_dir.mkdir()
+    kinds = ["inklabels", "supervision_mask", "validation_mask"]
+    for kind in kinds:
+        _vc3d_zarr(segment_dir / f"segment-a_{kind}.zarr", "save-1", kinds)
+    for config in (_config(tmp_path), _config(tmp_path, label_version="v1")):
+        discovered = discover_segment_labels(_segment(config, tmp_path))
+        assert discovered.validation_mask == segment_dir / "segment-a_validation_mask.zarr"
+
+
+def _two_version_segment(tmp_path: Path, versions=(1, 2)) -> Path:
+    segment_dir = tmp_path / "segment-a"
+    segment_dir.mkdir()
+    for version in versions:
+        suffix = "" if version == 1 else f"_v{version}"
+        for kind in ("inklabels", "supervision_mask"):
+            (segment_dir / f"segment-a_{kind}{suffix}.zarr").mkdir()
+    return segment_dir
+
+
+def _dataset_row(tmp_path: Path, **row) -> list[dict]:
+    return [{"segments_path": str(tmp_path), "volume_scale": 0, **row}]
+
+
+def test_dataset_label_version_selects_that_version(tmp_path):
+    segment_dir = _two_version_segment(tmp_path)
+    config = _config(tmp_path, datasets=_dataset_row(tmp_path, label_version="v1"))
+    assert config.datasets[0].label_version == "v1"
+    discovered = discover_segment_labels(_segment(config, tmp_path))
+    assert discovered.inklabels == segment_dir / "segment-a_inklabels.zarr"
+
+
+def test_dataset_label_version_overrides_top_level(tmp_path):
+    segment_dir = _two_version_segment(tmp_path, versions=(1,))
+    config = _config(
+        tmp_path, label_version="v2", datasets=_dataset_row(tmp_path, label_version="v1")
+    )
+    discovered = discover_segment_labels(_segment(config, tmp_path))
+    assert discovered.supervision_mask == segment_dir / "segment-a_supervision_mask.zarr"
+
+
+def test_dataset_without_label_version_inherits_top_level(tmp_path):
+    segment_dir = _two_version_segment(tmp_path)
+    config = _config(tmp_path, label_version="v1")
+    assert config.datasets[0].label_version is None
+    discovered = discover_segment_labels(_segment(config, tmp_path))
+    assert discovered.inklabels == segment_dir / "segment-a_inklabels.zarr"

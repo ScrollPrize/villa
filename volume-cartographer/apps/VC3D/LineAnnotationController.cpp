@@ -13,6 +13,7 @@
 #include "ObjectStoreArtifacts.hpp"
 #include <vc_object_store/geometry/Geometry.hpp>
 #include "LineAnnotationController.hpp"
+#include "VolumePointWrites.hpp"
 #include "DataActivity.hpp"
 #include <QTemporaryDir>
 #include <vc_reader/zarr.hpp>
@@ -4704,22 +4705,22 @@ void LineAnnotationController::addFiberToPointCollection(uint64_t fiberId)
                                               : QString::fromStdString(stored->editorError));
         return;
     }
-    const StoredFiber& display = *stored;
-    const std::string name = col->generateNewCollectionName("fiber");
-    const uint64_t collectionId = col->addCollection(name);
-
-    CollectionMetadata meta;
-    meta.absolute_winding_number = false;
-    col->setCollectionMetadata(collectionId, meta);
-
     std::vector<cv::Vec3f> points;
     points.reserve(stored->controlPoints.size());
-    for (const auto& cp : display.controlPoints) {
+    for (const auto& cp : stored->controlPoints) {
         points.emplace_back(static_cast<float>(cp[0]),
                             static_cast<float>(cp[1]),
                             static_cast<float>(cp[2]));
     }
-    col->addPoints(name, points);
+
+    // The points are in the open volume's voxels: the write refuses while the
+    // collections in memory are still the previous volume's.
+    CollectionMetadata meta;
+    meta.absolute_winding_number = false;
+    QString error;
+    if (!vc3d::addVolumePointCollection(*_state, *col, "fiber", meta, points, &error)) {
+        showError(error);
+    }
 }
 
 void LineAnnotationController::addFibersToPointCollections(std::vector<uint64_t> fiberIds)

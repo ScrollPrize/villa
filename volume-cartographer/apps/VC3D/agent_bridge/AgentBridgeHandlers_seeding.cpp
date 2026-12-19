@@ -268,6 +268,13 @@ QJsonObject AgentBridgeServer::handleSeedingAnalyzePaths(const QJsonValue&)
         data["detail"] = "seeding widget is not available";
         throw AgentBridgeError{-32010, "Seeding widget unavailable", data};
     }
+    // The peaks are in the open volume's voxels; the collections in memory
+    // may still be the previous volume's while its edits wait to be saved.
+    if (!state->pointCollectionsCurrent()) {
+        QJsonObject data;
+        data["detail"] = "the previous volume's point edits are not saved yet; retry later";
+        throw AgentBridgeError{-32010, "Point collections are not the open volume's", data};
+    }
     // Synchronous, in-process compute (no QProcess, no nested event loop): runs
     // to completion before returning, so this is a plain synchronous RPC rather
     // than a job. Requires paths drawn in the widget.

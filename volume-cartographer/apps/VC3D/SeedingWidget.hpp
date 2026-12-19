@@ -109,8 +109,11 @@ private:
     void computeDistanceTransform();
     std::vector<float> sampleIntensities(const Volume& volume, const std::vector<cv::Vec3f>& points) const;
     void updateModeUI();
-    void analyzePaths();
-    void findPeaksAlongPath(const ViewerOverlayControllerBase::PathPrimitive& path);
+    // Replaces 'seeding_peaks' with the peaks along the drawn paths. Refuses,
+    // leaving the collection as it was, while the collections in memory are
+    // still the previous volume's (see VolumePointWrites.hpp); error says why.
+    bool analyzePaths(QString* error = nullptr);
+    void findPeaksAlongPath(const ViewerOverlayControllerBase::PathPrimitive& path, std::vector<cv::Vec3f>& peaks);
     void startDrawing(cv::Vec3f startPoint);
     void addPointToPath(cv::Vec3f point);
     void finalizePath();

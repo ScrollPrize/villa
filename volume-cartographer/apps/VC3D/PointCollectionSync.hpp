@@ -39,6 +39,18 @@ public:
     {
         return uuids_.contains(collectionId) ? attachment_ : std::nullopt;
     }
+    // Whether the collections in memory are those of the open volume and the
+    // store point collections are routed to. False after the volume changed
+    // while the previous volume's pending edits could not be written: its
+    // collections stay loaded (and the write is retried), so points placed in
+    // the new volume's voxels must wait until the reload succeeds.
+    bool current() const;
+    // The store the collections in memory are kept in; nullopt when none is.
+    const std::optional<vc::objects::AttachmentIdentity>& loadedStore() const { return attachment_; }
+
+signals:
+    // The collections in memory were replaced, or current() changed.
+    void loadedChanged();
 
 private:
     void reload();
@@ -49,6 +61,8 @@ private:
 
     CState* state_;
     QTimer debounce_;
+    // Retries a reload that could not write the outgoing collections.
+    QTimer retry_;
     // What the loaded collections belong to, and the voxels they are in.
     std::optional<vc::objects::AttachmentIdentity> attachment_;
     vc::objects::VolumeVoxels volume_;

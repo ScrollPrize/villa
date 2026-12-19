@@ -549,6 +549,8 @@ class DatasetSource:
         default_factory=_FrozenMapping
     )
     split: DatasetSplit = "train"
+    # Overrides the top-level label_version for this dataset when set.
+    label_version: str | None = None
 
     @classmethod
     def from_mapping(cls, value: Any, *, index: int) -> "DatasetSource":
@@ -589,6 +591,11 @@ class DatasetSource:
                 name=f"datasets[{index}].sampling_representation_keys",
             ),
             split=_dataset_split(value.get("split", "train"), index=index),
+            label_version=(
+                None
+                if value.get("label_version") in (None, "")
+                else str(value["label_version"]).strip()
+            ),
         )
 
 

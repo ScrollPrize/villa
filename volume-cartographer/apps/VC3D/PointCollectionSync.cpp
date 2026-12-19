@@ -17,6 +17,8 @@ namespace vc3d {
 namespace {
 // Edits arriving within this window are written in one transaction.
 constexpr int kDebounceMs = 500;
+// A reload whose outgoing write failed is tried again after this long.
+constexpr int kRetryMs = 5000;
 // The kind of the store objects collections live in.
 constexpr const char* kKind = "point_collection";
 }
@@ -26,6 +28,11 @@ PointCollectionSync::PointCollectionSync(CState* state) : QObject(state), state_
     debounce_.setSingleShot(true);
     debounce_.setInterval(kDebounceMs);
     connect(&debounce_, &QTimer::timeout, this, &PointCollectionSync::flush);
+    retry_.setSingleShot(true);
+    retry_.setInterval(kRetryMs);
+    connect(&retry_, &QTimer::timeout, this, [this] {
+        if (!current()) reload();
+    });
     auto* points = state_->pointCollection();
     connect(points, &VCCollection::collectionsAdded, this, [this](const std::vector<uint64_t>& ids) {
         for (const auto id : ids) markChanged(id);
@@ -134,6 +141,7 @@ bool PointCollectionSync::flush()
 void PointCollectionSync::unload()
 {
     if (!flush()) return;
+    retry_.stop();
     attachment_.reset();
     volume_ = {};
     uuids_.clear();
@@ -141,11 +149,33 @@ void PointCollectionSync::unload()
     installing_ = true;
     state_->pointCollection()->replaceUnanchoredCollections({});
     installing_ = false;
+    emit loadedChanged();
+}
+
+bool PointCollectionSync::current() const
+{
+    // What reload() would load now.
+    const auto& volume = state_->annotationVolume();
+    const auto attachment = volume ? state_->storeFor(kKind) : std::nullopt;
+    const vc::objects::VolumeVoxels voxels =
+        volume ? static_cast<const vc::objects::VolumeVoxels&>(*volume) : vc::objects::VolumeVoxels{};
+    return attachment_ == attachment && volume_ == voxels;
 }
 
 void PointCollectionSync::reload()
 {
-    if (!flush()) return;
+    if (!flush()) {
+        // The collections in memory stay those the pending edits belong to;
+        // when they are no longer the open volume's, try again later.
+        if (!current()) {
+            Logger()->warn("Point collections: the previous volume's edits are not saved; point edits wait "
+                           "until they are");
+            retry_.start();
+            emit loadedChanged();
+        }
+        return;
+    }
+    retry_.stop();
     const auto attachment = state_->storeFor("point_collection");
     const auto& volume = state_->annotationVolume();
     std::vector<vc::objects::AttachedCollection> stored;
@@ -189,6 +219,7 @@ void PointCollectionSync::reload()
         if (const auto found = ids.find(uuid); found != ids.end()) points->setCollectionWindingsLinked(found->second, otherIds);
     }
     installing_ = false;
+    emit loadedChanged();
 }
 
 void PointCollectionSync::onStoreEvent(const vc::objects::StoreSessionEvent& event)
