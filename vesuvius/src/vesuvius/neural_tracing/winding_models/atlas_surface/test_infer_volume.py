@@ -13,6 +13,7 @@ import torch.nn as nn
 from vc_reader import tifxyz as vc_tifxyz
 from vc_reader.reader import ZarrWriter, create_group, open_zarr
 from vesuvius.neural_tracing.winding_models.atlas_surface import infer_volume as IV
+from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     DEFAULT_CT_NORM,
     AtlasV9Model,
@@ -193,7 +194,7 @@ class _AnalyticScrollModel(nn.Module):
         }
 
 
-def _make_synthetic_zarr_volume(root: Path, vol_shape: tuple[int, int, int]):
+def _make_synthetic_zarr_volume(root: Path, vol_shape: tuple[int, int, int], z_tilt: float = 0.0):
     d, h, w = vol_shape
     zz, yy, xx = np.meshgrid(
         np.arange(d, dtype=np.float32),
@@ -208,6 +209,8 @@ def _make_synthetic_zarr_volume(root: Path, vol_shape: tuple[int, int, int]):
 
     # Smooth curved phase field across the whole volume (~6 wraps)
     phi_true = (0.12 * xx + 0.04 * yy + 0.35 * np.sin(yy / 14.0) + 0.15 * np.cos(zz / 18.0)).astype(np.float32)
+    if z_tilt:
+        phi_true = (phi_true + np.float32(z_tilt) * zz).astype(np.float32)
     # Narrow band peaking on integer wraps (so plenty of fg voxels have band_p < 0.05 -> tests unmasked Q/phase!)
     band_true = np.exp(-0.5 * ((np.sin(math.pi * phi_true) / 0.18) ** 2)).astype(np.float32)
 
@@ -628,8 +631,8 @@ def test_infer_volume_sheet_graph_phase_runs_end_to_end(tmp_path):
         out_dir=out_sg,
         model_override=model,
         volume_scale=0,
-        side=32,
-        overlap=8,
+        side=48,
+        overlap=22,
         chunk_size=16,
         gpus=None,
         batch_size=2,
@@ -650,8 +653,9 @@ def test_infer_volume_sheet_graph_phase_runs_end_to_end(tmp_path):
         ((56, 58, 60), (20, 0, 0, 56, 58, 60)),  # even sizes, Z box thinner than a tile
         ((55, 57, 59), (20, 0, 0, 55, 57, 59)),  # odd sizes, same clip
         ((56, 58, 60), (54, 0, 0, 56, 58, 60)),  # two voxels at the scan end: the thinnest tiles
+        ((55, 57, 59), (54, 0, 0, 55, 57, 59)),  # one voxel at an odd scan end: only the last half-res plane
     ],
-    ids=["even", "odd", "thin"],
+    ids=["even", "odd", "thin", "odd_end"],
 )
 def test_infer_volume_sheet_graph_phase_clipped_tile_matches_blender(tmp_path, vol_shape, bbox):
     """A bbox clipping the last tile must not crash Stage 3; phase covers what the blender does."""
@@ -678,16 +682,60 @@ def test_infer_volume_sheet_graph_phase_clipped_tile_matches_blender(tmp_path, v
     blend, graph = out["bl"], out["sg"]
     assert graph.shape == blend.shape and np.isfinite(graph).all()
     assert not np.any((graph != 0) & (blend == 0))
-    if vol_shape[0] % 2:
-        # Known and not changed here: at an odd scan end Stage 3 leaves the last half-res plane
-        # empty, as on main. Compare the rest.
-        assert np.count_nonzero(blend[-1]) > 0 and np.count_nonzero(graph[-1]) == 0
-        blend, graph = blend[:-1, :-1, :-1], graph[:-1, :-1, :-1]
+    # Stage 3 covers the grid inference allocates, the last half-res plane of an odd scan included.
+    assert np.count_nonzero(graph[-1]) >= 0.95 * np.count_nonzero(blend[-1]) > 0
     assert np.count_nonzero(graph) >= 0.95 * np.count_nonzero(blend) > 0
     # Every Z plane of the clipped box, the last tile's included, carries phase.
     nb, ng = np.count_nonzero(blend, axis=(1, 2)), np.count_nonzero(graph, axis=(1, 2))
     low = np.nonzero(ng < 0.95 * nb)[0]
     assert low.size == 0, f"Z planes {low.tolist()} graph {ng[low]} blend {nb[low]}"
+def test_infer_volume_sheet_graph_phase_thin_tiles_keep_integer_winding_offset(tmp_path):
+    """Thin clipped tiles (66-70 band samples each) must still have their phase aligned to the ridges."""
+    vol_shape, bbox = (56, 58, 60), (54, 0, 0, 56, 58, 60)
+    zpath, ct, _fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, vol_shape, z_tilt=0.08)
+    model = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
+    IV.run_volume_inference(
+        volume=str(zpath), out_dir=tmp_path / "sg", model_override=model, volume_scale=0, side=48, overlap=22,
+        chunk_size=16, gpus=None, batch_size=2, emit_tifxyz=False, sheet_graph_phase=True, overwrite=True,
+        bbox_zyx=bbox,
+    )
+    graph = np.asarray(open_zarr(str(tmp_path / "sg" / "fields.zarr/phase"))[:])
+    d, h, w = (v // 2 for v in vol_shape)
+    phi_half = phi_true[: 2 * d, : 2 * h, : 2 * w].reshape(d, 2, h, 2, w, 2).mean(axis=(1, 3, 5))
+    m = graph[:d, :h, :w] != 0
+    assert m.sum() > 200
+    offs = []
+    for s in (1.0, -1.0):
+        r = graph[:d, :h, :w][m].astype(np.float64) - s * phi_half[m]
+        offs.append(float(np.median(np.abs(r - np.round(r)))))
+    # Before the fix the bot measured 0.250 cycles here; the blender gives 0.0002.
+    assert min(offs) < 0.02, offs
+
+
+@pytest.mark.parametrize("side,overlap", [(32, 8), (48, 20)])
+def test_sheet_graph_phase_refuses_overlaps_without_shared_samples_before_inference(tmp_path, side, overlap):
+    """Overlaps that the 5-sample border trim eats leave gaps or no overlap edges: refuse up front."""
+    zpath, ct, _fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, (55, 57, 59))
+    model = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
+    calls = []
+    model.forward = lambda x, _f=model.forward: calls.append(1) or _f(x)
+    with pytest.raises(ValueError, match="sheet_graph_phase needs overlap >= 22"):
+        IV.run_volume_inference(
+            volume=str(zpath), out_dir=tmp_path / "sg", model_override=model, volume_scale=0, side=side,
+            overlap=overlap, chunk_size=16, gpus=None, batch_size=2, emit_tifxyz=False, sheet_graph_phase=True,
+            overwrite=True,
+        )
+    assert not calls and not (tmp_path / "sg").exists()
+    # The standalone rebuild refuses the same tiling before touching its destination.
+    dest = tmp_path / "phase.zarr"
+    with pytest.raises(ValueError, match="sheet_graph_phase needs overlap >= 22"):
+        SGS.reconstruct_sheet_graph_phase_zarr(
+            [], {"signs": {}, "active_tile_ids": []}, tmp_path, None, dest, vol_shape=(55, 57, 59), side=side,
+            overlap=overlap, work_dir=tmp_path / "wd",
+        )
+    assert not dest.exists()
+
+
 def test_diffeo_phase_sync_stencil_kernels_cpu_and_triton():
     """Verify exact equivalence of diffeo_phase_sync stencil kernels on CPU (and Triton CUDA if available)."""
     import torch
@@ -860,3 +908,296 @@ def test_normalize_ct_and_infer_training_parity(tmp_path):
 
 
 
+
+
+
+# --- Rebuilding into an existing phase array (PORTV2) ---------------------------------------------------------
+
+
+def _sheet_graph_cli_fixture(tmp_path, vol_shape, chunk_size, **infer_kw):
+    """Infer (blender, scratch kept) on the analytic scroll, then stage the tiles the sheet_graph_sync CLI reads."""
+    import shutil
+
+    zpath, ct, fg, phi, band, Q = _make_synthetic_zarr_volume(tmp_path, vol_shape)
+    inf = tmp_path / "inf"
+    IV.run_volume_inference(
+        volume=str(zpath), out_dir=inf, model_override=_AnalyticScrollModel(ct, phi, band, Q), volume_scale=0,
+        side=48, overlap=22, chunk_size=chunk_size, gpus=None, batch_size=2, emit_tifxyz=False,
+        sheet_graph_phase=False, overwrite=True, keep_scratch=True, **infer_kw,
+    )
+    shutil.copytree(inf / "scratch" / "phase_tiles", inf / "phase_tiles_saved")
+    return inf
+
+
+def _run_sheet_graph_cli(monkeypatch, inf, *extra):
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    monkeypatch.setattr("sys.argv", ["sheet_graph_sync", "--infer-dir", str(inf), "--work-dir", str(inf / "work"), *extra])
+    SGS.main()
+
+
+class _WrappedWriter:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __getitem__(self, key):
+        return self._inner[key]
+
+    def __setitem__(self, key, value):
+        self._inner[key] = value
+
+
+class _WriterThatWaitsForItsPeer(_WrappedWriter):
+    """Holds a Step-5 row writer at its first write until the other row's writer arrives, so parallel rows overlap."""
+
+    def __init__(self, inner, barrier):
+        super().__init__(inner)
+        self._barrier, self._waited = barrier, False
+
+    def __setitem__(self, key, value):
+        import threading
+
+        if not self._waited:
+            self._waited = True
+            try:
+                self._barrier.wait(timeout=5)
+            except threading.BrokenBarrierError:  # rows written one at a time never meet
+                pass
+        self._inner[key] = value
+
+
+class _WriterThatFailsOnRow(_WrappedWriter):
+    """Every write that starts at plane `z0` fails as a full disk would."""
+
+    def __init__(self, inner, z0):
+        super().__init__(inner)
+        self._z0 = z0
+
+    def __setitem__(self, key, value):
+        if key[0].start == self._z0:
+            raise OSError(28, "No space left on device")
+        self._inner[key] = value
+
+
+def _writer_class(make):
+    return type("WrappedZarrWriter", (), {
+        "open": staticmethod(lambda path, **kw: make(ZarrWriter.open(path, **kw))),
+        "create": staticmethod(ZarrWriter.create),
+    })
+
+
+_SPIRAL_VOL, _SPIRAL_SIDE, _SPIRAL_OVERLAP = (192, 300, 300), 192, 38
+
+
+def _spiral_phase_tiles(tmp_path):
+    """Saved phase tiles of a spiral on a narrow ring, so whole 32-cubes inside the tiles have phase zero."""
+    vol, side, overlap = _SPIRAL_VOL, _SPIRAL_SIDE, _SPIRAL_OVERLAP
+    specs = IV.build_tile_specs(vol, (0, 0, 0) + vol, side=side, stride=side - overlap, chunk_size=128)
+    h, w = vol[1] // 2, vol[2] // 2
+    cy, cx = h / 2 + 0.3, w / 2 - 0.2
+    tdir = tmp_path / "tiles"
+    tdir.mkdir()
+    for sp in specs:
+        (oz, oy, ox), _ = IV._half_tile_geom(sp)
+        zz, yy, xx = np.meshgrid(np.arange(96) + oz, np.arange(96) + oy, np.arange(96) + ox, indexing="ij")
+        r = np.hypot(yy - cy, xx - cx)
+        th = np.mod(np.arctan2(yy - cy, xx - cx), 2.0 * math.pi)
+        u = (-r / 7.0 + th / (2.0 * math.pi) + 0.01 * zz / 96).astype(np.float32)
+        band = np.exp(-0.5 * (np.sin(math.pi * u) / 0.25) ** 2)
+        fg = (r >= 8) & (r <= 40)
+        IV._save_phase_tile(tdir / f"t{sp.idx:07d}.bin", u, (band * 255).astype(np.uint8), fg)
+    return specs, tdir
+
+
+def _spiral_rebuild(tmp_path, specs, tdir, out, chunk_size=32, workers=1):
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    _spiral_rebuild.n = getattr(_spiral_rebuild, "n", 0) + 1
+    SGS.reconstruct_sheet_graph_phase_zarr(
+        specs, {"signs": {}, "active_tile_ids": []}, tdir, None, out, vol_shape=_SPIRAL_VOL, side=_SPIRAL_SIDE,
+        overlap=_SPIRAL_OVERLAP, chunk_size=chunk_size, workers=workers, work_dir=tmp_path / f"wd{_spiral_rebuild.n}",
+    )
+    return np.asarray(open_zarr(str(out))[:])
+
+
+def _half_boxes(specs, shape, shrink):
+    """Union of the tiles' half-resolution boxes, shrunk by `shrink` on every face (inside every inner box)."""
+    m = np.zeros(shape, bool)
+    for sp in specs:
+        o, vs = IV._half_tile_geom(sp)
+        m[tuple(slice(o[a] + shrink, min(o[a] + vs[a] - shrink, shape[a])) for a in range(3))] = True
+    return m
+
+
+def _existing(path, shape, fill, dtype="float32", chunks=(32, 32, 32)):
+    ZarrWriter.create(str(path), shape=shape, chunks=chunks, dtype=dtype, version=2)
+    ZarrWriter.open(str(path))[:, :, :] = np.full(shape, fill, dtype)
+
+
+def _top_and_rest(specs):
+    top = [sp for sp in specs if IV._half_tile_geom(sp)[0][1] == 0]
+    rest = [sp for sp in specs if IV._half_tile_geom(sp)[0][1] != 0]
+    assert top and rest
+    return top, rest
+
+
+def test_rebuild_into_stale_array_replaces_the_rebuilt_tiles_and_nothing_else(tmp_path):
+    # Step 5 skipped all-zero chunks, so old phase survived there inside the rebuilt tiles.
+    specs, tdir = _spiral_phase_tiles(tmp_path)
+    top, _ = _top_and_rest(specs)
+    fresh = _spiral_rebuild(tmp_path, top, tdir, tmp_path / "fresh.zarr")
+    inside, touched = _half_boxes(top, fresh.shape, 5), _half_boxes(top, fresh.shape, 0)
+    zero_cubes = sum(
+        1 for z in range(0, fresh.shape[0], 32) for y in range(0, fresh.shape[1], 32) for x in range(0, fresh.shape[2], 32)
+        if inside[z:z + 32, y:y + 32, x:x + 32].any() and not fresh[z:z + 32, y:y + 32, x:x + 32].any()
+    )
+    assert zero_cubes > 0 and np.count_nonzero(fresh) > 0 and (~touched).any()
+    for chunks in [(32, 32, 32), (128, 128, 128)]:
+        existing = tmp_path / f"existing{chunks[0]}.zarr"
+        _existing(existing, fresh.shape, 7.0, chunks=chunks)
+        for _ in range(2):
+            got = _spiral_rebuild(tmp_path, top, tdir, existing)
+            assert int(np.count_nonzero(got[inside] != fresh[inside])) == 0, "old phase kept inside the rebuilt tiles"
+            assert np.all(got[~touched] == 7.0), "phase outside the rebuilt tiles was changed"
+            assert np.all((got == fresh) | (got == 7.0))
+
+
+def test_rebuild_of_box_b_into_an_array_holding_box_a_keeps_all_of_a(tmp_path):
+    specs, tdir = _spiral_phase_tiles(tmp_path)
+    top, rest = _top_and_rest(specs)
+    fresh_a = _spiral_rebuild(tmp_path, top, tdir, tmp_path / "a.zarr")
+    fresh_b = _spiral_rebuild(tmp_path, rest, tdir, tmp_path / "b.zarr")
+    inside_b, touched_b = _half_boxes(rest, fresh_a.shape, 5), _half_boxes(rest, fresh_a.shape, 0)
+    assert np.count_nonzero(fresh_a[~touched_b]) > 0 and np.count_nonzero(fresh_a[inside_b] != fresh_b[inside_b]) > 0
+    existing = tmp_path / "ab.zarr"
+    _existing(existing, fresh_a.shape, 0.0)
+    ZarrWriter.open(str(existing))[:, :, :] = fresh_a
+    got = _spiral_rebuild(tmp_path, rest, tdir, existing)
+    assert int(np.count_nonzero(got[~touched_b] != fresh_a[~touched_b])) == 0, "box A lost outside box B"
+    assert int(np.count_nonzero(got[inside_b] != fresh_b[inside_b])) == 0
+    assert np.all((got == fresh_a) | (got == fresh_b))
+
+
+@pytest.mark.parametrize("shards", [(64, 64, 64), (96, 64, 64)])
+def test_rebuild_into_a_sharded_array_with_workers_writes_rows_that_share_a_shard_serially(tmp_path, capsys, shards):
+    # The serial check read the inner chunk (32), not the shard, so rows sharing a shard raced (stale phase, lost .tmp).
+    specs, tdir = _spiral_phase_tiles(tmp_path)
+    top, _ = _top_and_rest(specs)
+    fresh = _spiral_rebuild(tmp_path, top, tdir, tmp_path / "fresh.zarr")
+    inside, touched = _half_boxes(top, fresh.shape, 5), _half_boxes(top, fresh.shape, 0)
+    existing = tmp_path / "sharded.zarr"
+    ZarrWriter.create(str(existing), shape=fresh.shape, chunks=(32, 32, 32), dtype="float32", version=3, shards=shards)
+    ZarrWriter.open(str(existing))[:, :, :] = np.full(fresh.shape, 5.0, np.float32)
+    capsys.readouterr()
+    got = _spiral_rebuild(tmp_path, top, tdir, existing, workers=4)
+    assert f"stored z-block {shards[0]} is not a divisor of 32: writing rows serially" in capsys.readouterr().out
+    assert int(np.count_nonzero(got[inside] != fresh[inside])) == 0, "old phase kept inside the rebuilt tiles"
+    assert np.all(got[~touched] == 5.0)
+    assert np.all((got == fresh) | (got == 5.0))
+
+
+def test_rebuild_refuses_a_full_resolution_array_and_leaves_it_whole(tmp_path):
+    specs, tdir = _spiral_phase_tiles(tmp_path)
+    top, _ = _top_and_rest(specs)
+    full = tmp_path / "full.zarr"
+    _existing(full, _SPIRAL_VOL, 5.0, chunks=(64, 64, 64))
+    with pytest.raises(ValueError, match="refusing to write into it"):
+        _spiral_rebuild(tmp_path, top, tdir, full)
+    assert np.all(np.asarray(open_zarr(str(full))[:]) == 5.0)
+
+
+def test_rebuild_that_fails_in_one_row_leaves_that_row_as_it_was(tmp_path, monkeypatch):
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    specs, tdir = _spiral_phase_tiles(tmp_path)
+    top, _ = _top_and_rest(specs)
+    fresh = _spiral_rebuild(tmp_path, top, tdir, tmp_path / "fresh.zarr")
+    assert np.count_nonzero(fresh[32:64] != 7.0) > 0
+    existing = tmp_path / "existing.zarr"
+    _existing(existing, fresh.shape, 7.0)
+    monkeypatch.setattr(SGS, "ZarrWriter", _writer_class(lambda w: _WriterThatFailsOnRow(w, 32)))
+    with pytest.raises(OSError, match="No space left"):
+        _spiral_rebuild(tmp_path, top, tdir, existing)
+    monkeypatch.setattr(SGS, "ZarrWriter", ZarrWriter)
+    got = np.asarray(open_zarr(str(existing))[:])
+    assert np.all(got[32:64] == 7.0), f"{np.count_nonzero(got[32:64] != 7.0)} samples of the failed row changed"
+    assert np.all((got == fresh) | (got == 7.0))
+    print(f"rows after the failed row: {np.count_nonzero(got[64:] != 7.0)} of {got[64:].size} samples rewritten")
+
+
+def test_rebuild_into_a_float16_array_runs(tmp_path):
+    specs, tdir = _spiral_phase_tiles(tmp_path)
+    top, _ = _top_and_rest(specs)
+    fresh = _spiral_rebuild(tmp_path, top, tdir, tmp_path / "fresh.zarr").astype(np.float16)
+    inside, touched = _half_boxes(top, fresh.shape, 5), _half_boxes(top, fresh.shape, 0)
+    existing = tmp_path / "existing16.zarr"
+    _existing(existing, fresh.shape, 7.0, dtype="float16")
+    got = _spiral_rebuild(tmp_path, top, tdir, existing)
+    assert got.dtype == np.float16
+    assert int(np.count_nonzero(got[inside] != fresh[inside])) == 0
+    assert np.all(got[~touched] == 7.0)
+
+
+def test_sheet_graph_sync_cli_rebuild_in_place_with_other_chunk_layout(tmp_path, monkeypatch):
+    # Infer chunk 256 -> half-res phase (150, 28, 30) stored as one 256-plane chunk, while the CLI rebuilds in
+    # 128-plane rows. Parallel rows read-modify-writing that one chunk would lose a whole row of planes.
+    import multiprocessing as mp
+
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    inf = _sheet_graph_cli_fixture(tmp_path, (300, 56, 60), chunk_size=256)
+    fresh = tmp_path / "fresh.zarr"
+    _run_sheet_graph_cli(monkeypatch, inf, "--workers", "2", "--out-phase-zarr", str(fresh))
+    want = np.asarray(open_zarr(str(fresh))[:])
+    nz = want != 0
+    assert np.count_nonzero(want[:128]) > 0 and np.count_nonzero(want[128:]) > 0
+
+    existing = inf / "fields.zarr" / "phase"
+    for _ in range(2):
+        ZarrWriter.open(str(existing))[:, :, :] = np.full(want.shape, 7.0, np.float32)
+        barrier = mp.get_context("fork").Barrier(2)  # inherited by the forked row workers
+        monkeypatch.setattr(SGS, "ZarrWriter", _writer_class(lambda w: _WriterThatWaitsForItsPeer(w, barrier)))
+        _run_sheet_graph_cli(monkeypatch, inf, "--workers", "2")
+        monkeypatch.setattr(SGS, "ZarrWriter", ZarrWriter)
+        got = np.asarray(open_zarr(str(existing))[:])
+        assert int(np.count_nonzero(got[nz] != want[nz])) == 0
+        assert np.all((got == want) | (got == 7.0))
+
+
+def test_sheet_graph_sync_cli_covers_an_odd_scan_end_and_fits_an_older_floor_shaped_array(tmp_path, monkeypatch):
+    # Inference allocates ceil(size/2) half-res planes; the rebuild must fill the last one too, and an array an
+    # older rebuild made at floor(size/2) must still take the rebuild inside its own bounds.
+    vol_shape = (55, 57, 59)
+    inf = _sheet_graph_cli_fixture(tmp_path, vol_shape, chunk_size=16)
+    up = tuple((v + 1) // 2 for v in vol_shape)
+    dn = tuple(v // 2 for v in vol_shape)
+    fresh = tmp_path / "fresh.zarr"
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(fresh))
+    want = np.asarray(open_zarr(str(fresh))[:])
+    blend = np.asarray(open_zarr(str(inf / "fields.zarr" / "phase"))[:])
+    assert want.shape == up == blend.shape
+    assert np.count_nonzero(want[-1]) >= 0.95 * np.count_nonzero(blend[-1]) > 0
+    older = tmp_path / "older.zarr"
+    _existing(older, dn, 7.0, chunks=(16, 16, 16))
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(older))
+    got = np.asarray(open_zarr(str(older))[:])
+    assert got.shape == dn
+    crop = want[: dn[0], : dn[1], : dn[2]]
+    nz = crop != 0
+    assert int(np.count_nonzero(got[nz] != crop[nz])) == 0 and np.all((got == crop) | (got == 7.0))
+
+
+def test_sheet_graph_sync_cli_rebuilds_a_float16_phase_in_place(tmp_path, monkeypatch):
+    inf = _sheet_graph_cli_fixture(tmp_path, (104, 56, 60), chunk_size=128, phase_dtype="float16")
+    fresh = tmp_path / "fresh.zarr"
+    _run_sheet_graph_cli(monkeypatch, inf, "--workers", "2", "--out-phase-zarr", str(fresh))
+    want = np.asarray(open_zarr(str(fresh))[:]).astype(np.float16)
+    existing = inf / "fields.zarr" / "phase"
+    assert np.asarray(open_zarr(str(existing))[:]).dtype == np.float16
+    _run_sheet_graph_cli(monkeypatch, inf, "--workers", "2")
+    got = np.asarray(open_zarr(str(existing))[:])
+    nz = want != 0
+    assert np.count_nonzero(nz) > 0 and int(np.count_nonzero(got[nz] != want[nz])) == 0

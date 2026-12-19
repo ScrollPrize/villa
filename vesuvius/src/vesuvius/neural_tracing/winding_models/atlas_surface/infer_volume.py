@@ -2179,6 +2179,10 @@ def run_volume_inference(
         raise ValueError(f"overlap must be in [4, {side // 2 - 1}], got {overlap}")
     if (side - overlap) % 2 != 0:
         raise ValueError(f"stride (side - overlap = {side - overlap}) must be even for exact 96^3 phase sync")
+    if sheet_graph_phase and q_phase_half_res:
+        from .sheet_graph_sync import check_sheet_graph_overlap
+
+        check_sheet_graph_overlap(side, overlap)
     if q_dtype not in ("float16", "int8", "float32"):
         raise ValueError(f"Unsupported q_dtype={q_dtype!r}")
     if phase_dtype not in ("float32", "float16"):

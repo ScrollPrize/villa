@@ -45,7 +45,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from scipy.sparse.csgraph import breadth_first_order, maximum_flow
 
-from vc_reader.reader import ZarrWriter, compress_bytes, decompress_bytes, open_zarr
+from vc_reader.reader import ObjectStore, ZarrWriter, compress_bytes, decompress_bytes, open_zarr
 
 _CACHE_TILE_MAGIC = b"SGT1"
 _CACHE_CODEC = {"id": "blosc", "cname": "zstd", "clevel": 1, "shuffle": 1}
@@ -119,6 +119,25 @@ def compute_tile_q_align(
     return np.clip(dot, 0.0, 1.0).astype(np.float32)
 
 
+SHEET_GRAPH_BORDER_TRIM = 5
+
+
+def check_sheet_graph_overlap(side: int, overlap: int, border_trim: int = SHEET_GRAPH_BORDER_TRIM) -> None:
+    """Refuse tilings whose half-res overlap keeps no shared samples after the border trim.
+
+    Each tile drops `border_trim` half-res samples on every facing edge, so two neighbours share
+    `overlap // 2 - 2 * border_trim` samples. Below one the graph has gaps or no overlap edges.
+    """
+    shared = int(overlap) // 2 - 2 * int(border_trim)
+    if shared < 1:
+        need = 2 * (2 * int(border_trim) + 1)
+        raise ValueError(
+            f"sheet_graph_phase needs overlap >= {need} (half-res overlap {int(overlap) // 2} minus a "
+            f"{int(border_trim)}-sample trim on each facing edge leaves {shared} shared samples); "
+            f"got side={int(side)}, overlap={int(overlap)}"
+        )
+
+
 def tile_ridge_frac(
     u_raw: np.ndarray,
     band: np.ndarray,
@@ -127,14 +146,30 @@ def tile_ridge_frac(
     border_trim: int = 5,
 ) -> float:
     """Circular mean phase shift placing integer levels `u == k` onto `band` peaks."""
+    return _tile_ridge_frac_ok(u_raw, band, fg, q_align, border_trim)[0]
+
+
+def _tile_ridge_frac_ok(
+    u_raw: np.ndarray,
+    band: np.ndarray,
+    fg: np.ndarray,
+    q_align: np.ndarray,
+    border_trim: int = 5,
+) -> tuple[float, bool]:
+    """`tile_ridge_frac` plus whether the shift could be established (False: no shift applied).
+
+    The sample minimum is 80, lowered for small (clipped) tiles to 1/16 of their voxels but
+    never below 16; the resultant-length gate below still refuses an unsupported shift.
+    """
     d, h, w = u_raw.shape
+    n_min = max(16, min(80, (d * h * w) // 16))
     b = min(border_trim, d // 4, h // 4, w // 4)
     sl = (slice(b, d - b), slice(b, h - b), slice(b, w - b))
     sel = fg[sl] & (band[sl] > 0.45) & (q_align[sl] > 0.70)
-    if int(sel.sum()) < 80:
+    if int(sel.sum()) < n_min:
         sel = fg & (band > 0.45)
-        if int(sel.sum()) < 80:
-            return 0.0
+        if int(sel.sum()) < n_min:
+            return 0.0, False
         wt = (band[sel] ** 2).astype(np.float64)
         ang = (2.0 * math.pi) * u_raw[sel].astype(np.float64)
     else:
@@ -143,8 +178,8 @@ def tile_ridge_frac(
     re = float(np.dot(wt, np.cos(ang)))
     im = float(np.dot(wt, np.sin(ang)))
     if math.hypot(re, im) / max(1e-9, float(wt.sum())) < 0.15:
-        return 0.0
-    return float(-math.atan2(im, re) / (2.0 * math.pi))
+        return 0.0, False
+    return float(-math.atan2(im, re) / (2.0 * math.pi)), True
 
 
 def _save_cache_tile(path: Path, u_sub: np.ndarray, qa_sub: np.ndarray, nid_sub: np.ndarray) -> None:
@@ -678,7 +713,8 @@ def _worker_step1_extract(items: list[tuple[int, tuple[int, int, int], tuple[int
         else:
             q5_tile = None
         qa_full = compute_tile_q_align(u_full, q5_tile)
-        u_full = u_full + tile_ridge_frac(u_full, band96, fg96, qa_full, border_trim=b_trim)
+        rfrac, r_ok = _tile_ridge_frac_ok(u_full, band96, fg96, qa_full, border_trim=b_trim)
+        u_full = u_full + rfrac
 
         sl = (slice(iz0 - oz, iz1 - oz), slice(iy0 - oy, iy1 - oy), slice(ix0 - ox, ix1 - ox))
         u_sub = u_full[sl].copy()
@@ -714,7 +750,7 @@ def _worker_step1_extract(items: list[tuple[int, tuple[int, int, int], tuple[int
         if lnid == 0:
             continue
         _save_cache_tile(cache_tiles_dir / f"t{tid:07d}.sgt", u_sub, qa_sub, nid_sub)
-        results.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, l_edges))
+        results.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, l_edges, r_ok))
     return results
 
 
@@ -922,6 +958,17 @@ def _worker_afv_band_attach(rows_chunk: list[tuple[int, str]]):
     return out_stars
 
 
+def _stored_z_block(phase_zarr_path: Path) -> int:
+    """Z extent of one stored object: the shard of a sharded v3 array, else the chunk."""
+    raw = ObjectStore(str(phase_zarr_path)).read("zarr.json")
+    if raw is not None:
+        # A sharded v3 array stores whole shards: its chunk_grid is the shard, `chunks` the inner chunk.
+        shape = json.loads(raw).get("chunk_grid", {}).get("configuration", {}).get("chunk_shape")
+        if shape:
+            return int(shape[0])
+    return int(ZarrWriter.open(str(phase_zarr_path)).chunks[0])
+
+
 def _worker_step5_write_zchunk(cz: int) -> int:
     """Reconstruct and write one full Z-chunk row `[cz*cs, min(D, (cz+1)*cs))` directly into ZarrWriter."""
     cs: int = _F_CTX["chunk_size"]
@@ -937,6 +984,7 @@ def _worker_step5_write_zchunk(cz: int) -> int:
     W_n: np.ndarray = _F_CTX["W_n"]
     n_trust: np.ndarray = _F_CTX["n_trust"]
     btiles = _F_CTX["zchunk_tiles"][cz]
+    dest_was_new: bool = _F_CTX.get("dest_was_new", True)
     if not btiles:
         return 0
 
@@ -959,6 +1007,8 @@ def _worker_step5_write_zchunk(cz: int) -> int:
             dh, dw = y1_s - y0_s, x1_s - x0_s
             pb = np.zeros((db, dh, dw), dtype=np.float32)
             wb = np.zeros((db, dh, dw), dtype=np.float32)
+            # Voxels this rebuild owns: the inner boxes of its tiles, empty ones included.
+            cov = None if dest_was_new else np.zeros((db, dh, dw), dtype=bool)
             # Load intersecting tile crops once into local list for both passes
             loaded = []
             for tm in sub_tiles:
@@ -968,6 +1018,8 @@ def _worker_step5_write_zchunk(cz: int) -> int:
                 ox0, ox1 = max(ix0, x0_s), min(ix1, x1_s)
                 if oz0 >= oz1 or oy0 >= oy1 or ox0 >= ox1:
                     continue
+                if cov is not None:
+                    cov[oz0 - za_b:oz1 - za_b, oy0 - y0_s:oy1 - y0_s, ox0 - x0_s:ox1 - x0_s] = True
                 u_t, q_t, n_t = _load_cache_tile(cache_tiles_dir / f"t{tid:07d}.sgt")
                 sl_t = (slice(oz0 - iz0, oz1 - iz0), slice(oy0 - iy0, oy1 - iy0), slice(ox0 - ix0, ox1 - ix0))
                 n1 = n_t[sl_t]
@@ -990,7 +1042,7 @@ def _worker_step5_write_zchunk(cz: int) -> int:
                 pb[sl_b] = np.where(bt, pt, pb[sl_b])
                 loaded.append((sl_b, m, pt, sc))
 
-            if not loaded:
+            if not loaded and (cov is None or not cov.any()):
                 continue
             pn = np.zeros((db, dh, dw), dtype=np.float32)
             wd = np.zeros((db, dh, dw), dtype=np.float32)
@@ -1009,9 +1061,21 @@ def _worker_step5_write_zchunk(cz: int) -> int:
                 for cx0 in range(0, dw, cs):
                     cx1 = min(dw, cx0 + cs)
                     chunk = out[:, cy0:cy1, cx0:cx1]
-                    if np.any(chunk != 0):
-                        z_phase[za_b:zb_b, y0_s + cy0 : y0_s + cy1, x0_s + cx0 : x0_s + cx1] = chunk
-                        n_written += 1
+                    region = (slice(za_b, zb_b), slice(y0_s + cy0, y0_s + cy1), slice(x0_s + cx0, x0_s + cx1))
+                    if cov is not None:
+                        # Existing destination: zeros are written too (an all-zero chunk is removed),
+                        # so no stale chunk survives inside the rebuilt tiles; voxels outside them stay.
+                        cov_c = cov[:, cy0:cy1, cx0:cx1]
+                        if not cov_c.any():
+                            continue
+                        old = np.asarray(z_phase[region])
+                        chunk = np.where(cov_c, chunk, old).astype(old.dtype)
+                        if np.array_equal(chunk, old, equal_nan=True):
+                            continue
+                    elif not np.any(chunk != 0):
+                        continue
+                    z_phase[region] = chunk
+                    n_written += 1
     return n_written
 
 
@@ -1039,9 +1103,22 @@ def reconstruct_sheet_graph_phase_zarr(
     from .infer_volume import _eval_umbilicus_at_z, _half_tile_geom
 
     t0 = time.perf_counter()
-    D, H, W = (int(vol_shape[0]) // 2, int(vol_shape[1]) // 2, int(vol_shape[2]) // 2)
-    out_shape = (D, H, W)
+    check_sheet_graph_overlap(side, overlap, border_trim)
+    # Cover the grid inference allocates (ceil of half the volume). An existing destination of the
+    # older floor shape is still accepted and written within its own bounds.
+    half_dn = tuple(int(v) // 2 for v in vol_shape)
+    half_up = tuple((int(v) + 1) // 2 for v in vol_shape)
+    out_shape = half_up
     ov_half = max(4, int(overlap) // 2)
+    if (phase_zarr_path / ".zarray").is_file() or (phase_zarr_path / "zarr.json").is_file():
+        ex_shape = tuple(int(v) for v in ZarrWriter.open(str(phase_zarr_path)).shape)
+        if len(ex_shape) != 3 or any(e not in (o, u) for e, o, u in zip(ex_shape, half_dn, half_up)):
+            raise ValueError(
+                f"{phase_zarr_path} has shape {ex_shape}, but the half-resolution phase for volume "
+                f"{tuple(vol_shape)} is {half_up}; refusing to write into it"
+            )
+        out_shape = ex_shape
+    D, H, W = out_shape
     stride_half = max(1, (int(side) - int(overlap)) // 2)
 
     umb_use = umbilicus_yx if umbilicus_yx is not None else sync.get("umbilicus_curve")
@@ -1129,9 +1206,12 @@ def reconstruct_sheet_graph_phase_zarr(
         tiles_meta: list[tuple[Any, ...]] = []
         intra_edges: list[tuple[int, int, int, float, int]] = []
         nid_cnt = 0
+        ridge_unaligned: list[int] = []
         for res_list in _run_pool(_worker_step1_extract, item_chunks):
             for res in res_list:
-                tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, ledges = res
+                tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, ledges, r_ok = res
+                if not r_ok:
+                    ridge_unaligned.append(int(tid))
                 for u_i, v_i, d_i, w_i, tp_i in ledges:
                     intra_edges.append((u_i + nid_cnt, v_i + nid_cnt, d_i, w_i, tp_i))
                 tiles_meta.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, nid_cnt, lnid))
@@ -1142,6 +1222,12 @@ def reconstruct_sheet_graph_phase_zarr(
             f"{len(intra_edges):,} intra-tile edges in {time.perf_counter()-t1:.1f}s",
             flush=True,
         )
+        if ridge_unaligned:
+            print(
+                f"[SheetGraph Step 1] WARNING: {len(ridge_unaligned):,} tiles kept a fractional winding offset "
+                f"(too few band samples to align phase to the ridges), e.g. tile ids {sorted(ridge_unaligned)[:8]}",
+                flush=True,
+            )
 
         # ---- STEP 2: O(N) spatial-grid overlap sheet matching ----
         t2 = time.perf_counter()
@@ -1344,7 +1430,8 @@ def reconstruct_sheet_graph_phase_zarr(
 
         # ---- STEP 5: Stream 128-slice Z-chunks directly into fields.zarr/phase ----
         t5 = time.perf_counter()
-        if not (phase_zarr_path / ".zarray").is_file() and not (phase_zarr_path / "zarr.json").is_file():
+        dest_was_new = not (phase_zarr_path / ".zarray").is_file() and not (phase_zarr_path / "zarr.json").is_file()
+        if dest_was_new:
             ZarrWriter.create(
                 str(phase_zarr_path),
                 shape=out_shape,
@@ -1369,8 +1456,14 @@ def reconstruct_sheet_graph_phase_zarr(
             "W_n": W_n,
             "n_trust": n_trust,
             "zchunk_tiles": zchunk_tiles,
+            "dest_was_new": dest_was_new,
         })
         recon_workers = min(n_w, 16)  # ~1.2 GB/worker -> <= 19 GB peak RAM
+        stored_z = _stored_z_block(phase_zarr_path)
+        if n_cz > 1 and int(chunk_size) % stored_z != 0:
+            # Two rows would read-modify-write the same stored chunk or shard at once.
+            print(f"[SheetGraph Step 5] stored z-block {stored_z} is not a divisor of {chunk_size}: writing rows serially", flush=True)
+            recon_workers = 1
         total_chunks = 0
         if recon_workers == 1 or ctx is None:
             with concurrent.futures.ThreadPoolExecutor(max_workers=recon_workers) as ex:
@@ -1386,6 +1479,7 @@ def reconstruct_sheet_graph_phase_zarr(
                         print(f"[SheetGraph Step 5] {bi}/{n_cz} Z-chunk rows written ({total_chunks:,} chunks | {time.perf_counter()-t5:.1f}s)", flush=True)
 
         solve_stats["written_chunks"] = int(total_chunks)
+        solve_stats["ridge_unaligned_tiles"] = len(ridge_unaligned)
         solve_stats["recon_s"] = float(time.perf_counter() - t5)
         solve_stats["total_s"] = float(time.perf_counter() - t0)
         print(f"[SheetGraph DONE] Wrote {total_chunks:,} chunks to {phase_zarr_path} in {solve_stats['total_s']:.1f}s", flush=True)
