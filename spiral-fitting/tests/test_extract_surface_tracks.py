@@ -363,6 +363,15 @@ def test_gpus_with_cpu_backend_is_rejected(capsys):
     assert '--gpus applies to the GPU backend only' in capsys.readouterr().err
 
 
+def test_slab_workers_outside_linux_is_rejected(monkeypatch, capsys):
+    # The workers are forked, so the guard rejects every other platform.
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    with pytest.raises(SystemExit):
+        est.parse_args(['--predictions', 'p.zarr', '--out', 't.dbm', '--backend', 'cpu',
+                        '--slab-workers', '2'])
+    assert '--slab-workers > 1 needs Linux' in capsys.readouterr().err
+
+
 def test_import_and_parse_args_stay_lazy():
     # A GPU-only install has no Kimimaro: importing the script and parsing its arguments must
     # not import the CPU backend's packages (or vesuvius and PyTorch). A fresh interpreter,
