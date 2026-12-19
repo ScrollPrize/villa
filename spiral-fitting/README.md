@@ -751,6 +751,60 @@ layouts, pass `--umbilicus /path/to/umbilicus.json`. Use `--lasagna-dir` if
 the Lasagna repository is not in its standard sibling or `~/villa` location.
 An existing output path is never overwritten.
 
+## Snapping exported windings onto papyrus
+
+A fit can place a winding at the right radius on average while it runs between
+two papyrus sheets locally. `snap_windings.py` moves each node of exported
+windings (`meshes/fitted/wNNN_spliced`) along its normal onto the nearest
+predicted papyrus surface, and writes a per-winding check to
+`snap_report.json`:
+
+```sh
+python snap_windings.py \
+    --windings RUN/meshes/fitted \
+    --surface-pred https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0125/representations/predictions/surfaces/20250821151825-surface-20260413222639-surface-m7-L0-th0.2.zarr/0 \
+    --out RUN/meshes/snapped --select w020_spliced,w040_spliced
+```
+
+The snap samples the uint8 surface prediction along each node's normal
+(`--reach`, default ±8 voxels), averages those profiles over a Gaussian
+neighborhood of nodes (`--sigma`, default 2 cells) to choose which sheet the
+neighborhood is on, then puts each node on its own crossing of that sheet.
+Nodes with no sheet in reach keep a smoothed offset and are counted in
+`found`. Only node positions change; the grid, its size and `meta.json` keep
+their layout (`meta.json` gains a `snap` entry).
+
+The report gives, per winding, the on-sheet fraction (a predicted sheet within
+2 voxels of points sampled about 5 voxels apart) for the surface pushed 0..12
+voxels along its normal, before and after the snap. A surface on a sheet peaks
+at 0 and drops about half a sheet spacing away. It also gives the 25th
+percentile of that fraction in ~100-voxel bins along the winding, and the
+connected regions that moved inward or outward. Two large regions of opposite
+sign mean the winding now follows two sheets; read them as separate surfaces.
+A winding is `accepted` when the on-sheet fraction is at least 0.70, at least
+0.35 above its value 6 voxels away, and the worst-quarter bin is at least 0.60.
+These thresholds were set on a segment grown on a known sheet (PHerc0125, 0.74,
+0.45 and 0.70) before they were applied to snapped windings.
+
+These checks use the prediction the snap targets, so also check the CT. On a
+PHerc0125 fit (z 9600-10400, windings 20, 30, 40, 50, 60, 800 tiles of
+128 × 128 pixels), rendered intensity across the surface (mean of layers 12-16
+minus layers 6-8 and 19-21) rose by 4.8 gray levels (95 % block-bootstrap CI
+4.1-5.5) after snapping. Snapping the same windings onto the prediction
+displaced by about 47 voxels (a null control) gave 0.6 (CI -0.0-1.3). The
+on-sheet fraction went from 0.36-0.75 to 0.85-0.91.
+
+Unsnapped windings can also mislead ink screening. On those windings,
+reader-v3's forward/reverse ink-fraction ratio was 4-6 on three of five
+(about the ratio of real ink on PHerc0846B), and 0.7-2.3 after snapping, with
+no text in either. A surface between sheets sees papyrus on one side only.
+Snap before screening, or do not read that asymmetry as ink.
+
+`lasagna-offset-ct-snap` (Lasagna, #2620) solves the related problem for
+Lasagna Offset fits by snapping onto ridges of the CT itself and checking the
+air gap crossed. This step works on spiral-fit exports and targets the
+surface prediction.
+
 ## Hover descriptions (descriptions.json)
 
 The text VC3D shows when hovering a Spiral tab control or a setting in the
