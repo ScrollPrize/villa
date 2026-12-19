@@ -1,4 +1,5 @@
 #include "agent_bridge/AgentBridgeServer.hpp"
+#include <limits>
 
 namespace Params = AgentBridgeParams;
 namespace Mcp = AgentBridgeMcpTools;
@@ -76,6 +77,9 @@ void AgentBridgeServer::registerEditingHandlers()
         },
         [this](const QJsonValue& p) { return handleSegmentationGrow(p); });
 
+    auto rngSeed = Params::optionalInteger(QStringLiteral("rngSeed"));
+    rngSeed.minimum = 0;
+    rngSeed.maximum = std::numeric_limits<quint32>::max();
     registerMethod(
         {
             .name = QStringLiteral("segmentation.grow_surface_from_seed"),
@@ -95,6 +99,7 @@ void AgentBridgeServer::registerEditingHandlers()
                     100000),
                 nonNegativeNumber(QStringLiteral("minAreaCm"), 0.002),
                 Params::optionalString(QStringLiteral("outputTag"), QStringLiteral("paths")),
+                rngSeed,
             },
             .errors = {
                 -32602, -32000, -32001, -32004, -32005, -32006, -32007,

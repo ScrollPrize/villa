@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional, TypedDict
+from typing import Annotated, Any, Literal, Optional, TypedDict
 
 from mcp.server.fastmcp import Context
+from pydantic import Field
 
 from ..core import mcp, _call, _wait_for_job, _strip_none
 
@@ -146,6 +147,7 @@ async def vc3d_grow_surface_from_seed(
     output_tag: str = "paths",
     wait: bool = False,
     ctx: Optional[Context] = None,
+    rng_seed: Optional[Annotated[int, Field(strict=True, ge=0, le=4294967295)]] = None,
 ) -> dict[str, Any]:
     """Create a new surface by growing it from a 3D seed point
     (headless GrowPatch). Async: returns a jobId; the new surface's UUID is the
@@ -156,11 +158,23 @@ async def vc3d_grow_surface_from_seed(
     iterations: 1..100000, default 200 ("generations" in the underlying tool).
     min_area_cm: minimum surface area in cm^2, >= 0.
     output_tag: tag of the new surface (default "paths").
+    rng_seed: optional integer 0..4294967295. Reuse it to repeat a GrowPatch
+    run with the same starting point, inputs, build, and settings.
     wait: if true (MCP-server-side only), block until the job finishes
     (30-minute cap) and return the terminal job.status inline.
     """
+    method = "segmentation.grow_surface_from_seed"
+    if rng_seed is not None:
+        # Older bridges accept and ignore undeclared params, so check first.
+        described = await _call("rpc.describe", {"prefix": method})
+        params = described.get("methods", {}).get(method, {}).get("params", {})
+        if "rngSeed" not in params.get("properties", {}):
+            raise RuntimeError(
+                "The connected VC3D does not support rng_seed. "
+                "Upgrade VC3D or omit rng_seed for automatic seeding."
+            )
     result = await _call(
-        "segmentation.grow_surface_from_seed",
+        method,
         _strip_none(
             {
                 "seed": seed,
@@ -168,6 +182,7 @@ async def vc3d_grow_surface_from_seed(
                 "iterations": iterations,
                 "minAreaCm": min_area_cm,
                 "outputTag": output_tag,
+                "rngSeed": rng_seed,
             }
         ),
     )

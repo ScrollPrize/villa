@@ -98,17 +98,20 @@ TEST_CASE("vc_grow_seg_from_seed grows into and resumes from an object store")
     { auto store = ObjectStore::create(dir / "objects.vcobj", options); }
     std::ofstream(dir / "params.json") << nlohmann::json{{"generations", 6}, {"thread_limit", 1}, {"min_area_cm", 0}}.dump();
     const std::string base = std::string("\"") + tool + "\" --volume \"" + (dir / "volume.zarr").string() +
-        "\" --params \"" + (dir / "params.json").string() + "\" --rng-seed 1 --seed 64 64 64";
+        "\" --params \"" + (dir / "params.json").string() + "\" --seed 64 64 64";
     const std::string common = base + " --store \"" + (dir / "objects.vcobj").string() + "\" --volume-uuid test-volume --tag paths";
 
-    const auto grown = run(common, dir / "grow.log");
-    const auto resumed = run(common + " --surface " + grown, dir / "resume.log");
-    REQUIRE(std::system((base + " --target-dir \"" + (dir / "files").string() + "\" --segment-name grown > \"" +
+    // Unsigned option parsing used to turn -1 into the maximum seed.
+    REQUIRE(std::system((common + " --rng-seed -1 > \"" + (dir / "invalid.log").string() + "\" 2>&1").c_str()) != 0);
+    const auto grown = run(common + " --rng-seed 0", dir / "grow.log");
+    const auto resumed = run(common + " --surface " + grown + " --rng-seed 4294967295", dir / "resume.log");
+    const auto automatic = run(common + " --surface " + grown, dir / "automatic.log");
+    REQUIRE(std::system((base + " --rng-seed 0 --target-dir \"" + (dir / "files").string() + "\" --segment-name grown > \"" +
                          (dir / "files.log").string() + "\" 2>&1").c_str()) == 0);
 
     auto store = ObjectStore::open(dir / "objects.vcobj", options);
     auto txn = store.read();
-    for (const auto& uuid : {grown, resumed}) {
+    for (const auto& uuid : {grown, resumed, automatic}) {
         const auto object = store.objectByUuid(txn, uuid);
         REQUIRE(object.has_value());
         CHECK(object->kind == "surface");
@@ -116,10 +119,15 @@ TEST_CASE("vc_grow_seg_from_seed grows into and resumes from an object store")
         const auto meta = nlohmann::json::parse(object->meta);
         CHECK(meta.at("coordinates").at("volume_uuid") == "test-volume");
         CHECK(meta.at("provenance").at("tool") == "vc_grow_seg_from_seed");
+        if (uuid == automatic)
+            CHECK_FALSE(meta.contains("vc_gsfs_rng_seed"));
+        else
+            CHECK(meta.at("vc_gsfs_rng_seed") == (uuid == grown ? 0u : 4294967295u));
         CHECK(load_quad_from_store(vc::objects::LocalStoreReader(store, txn), uuid)->countValidPoints() > 4);
     }
     const auto stored = load_quad_from_store(vc::objects::LocalStoreReader(store, txn), grown);
     const auto files = load_quad_from_tifxyz(dir / "files");
+    CHECK(files->meta.at("vc_gsfs_rng_seed") == 0);
     REQUIRE(stored->rawPointsPtr()->size() == files->rawPointsPtr()->size());
     auto inFileFormat = stored->rawPointsPtr()->clone();
     for (auto& point : inFileFormat)
@@ -148,7 +156,7 @@ TEST_CASE("A neighbor copy projects and refines in one run and creates one surfa
 
     const auto grown = run(common + " --params \"" + (dir / "grow.json").string() + "\" --rng-seed 1 --seed 64 64 40",
                            dir / "grow.log");
-    const auto copied = run(common + " --params \"" + (dir / "copy.json").string() + "\" --surface " + grown,
+    const auto copied = run(common + " --params \"" + (dir / "copy.json").string() + "\" --surface " + grown + " --rng-seed 0",
                             dir / "copy.log");
 
     auto store = ObjectStore::open(dir / "objects.vcobj", options);
@@ -157,6 +165,7 @@ TEST_CASE("A neighbor copy projects and refines in one run and creates one surfa
     const auto meta = nlohmann::json::parse(store.objectByUuid(txn, copied)->meta);
     CHECK(meta.at("provenance").at("sources") == nlohmann::json::array({grown}));
     CHECK(meta.at("vc_gsfs_mode") == "resume");  // the projection was refined in the same run
+    CHECK(meta.at("vc_gsfs_rng_seed") == 0);
     // The source's vertices outside this small volume are invalid, which leaves one quad to copy.
     CHECK(load_quad_from_store(vc::objects::LocalStoreReader(store, txn), copied)->countValidPoints() >= 4);
     std::error_code ignored;

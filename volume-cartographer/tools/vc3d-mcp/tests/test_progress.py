@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from mcp.server.fastmcp.exceptions import ToolError
+
 from tests.support import FakeAgentBridgeServer
 from vc3d_mcp import core
 from vc3d_mcp.bridge_client import (
@@ -214,6 +216,43 @@ class WaitAndProgressTest(unittest.IsolatedAsyncioTestCase):
         await self.fake_server.stop()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
+    async def test_growpatch_optional_random_seed(self) -> None:
+        seed = {"x": 5144, "y": 5123, "z": 8632}
+        for value in (0, 4294967295, None):
+            arguments: dict[str, object] = {"seed": seed}
+            if value is not None:
+                arguments["rng_seed"] = value
+            await core.mcp.call_tool("vc3d_grow_surface_from_seed", arguments)
+            request = self.fake_server.received_requests[-1]
+            self.assertEqual(request["method"], "segmentation.grow_surface_from_seed")
+            self.assertEqual(request["params"]["seed"], seed)
+            if value is None:
+                self.assertNotIn("rngSeed", request["params"])
+            else:
+                self.assertEqual(request["params"]["rngSeed"], value)
+
+        self.fake_server.grow_rng_seed_supported = False
+        for value in (0, 42):
+            self.fake_server.received_requests.clear()
+            with self.assertRaisesRegex(ToolError, "does not support rng_seed"):
+                await core.mcp.call_tool(
+                    "vc3d_grow_surface_from_seed", {"seed": seed, "rng_seed": value}
+                )
+            self.assertEqual(
+                [r["method"] for r in self.fake_server.received_requests], ["rpc.describe"]
+            )
+            self.assertEqual(
+                self.fake_server.received_requests[0]["params"],
+                {"prefix": "segmentation.grow_surface_from_seed"},
+            )
+        self.fake_server.received_requests.clear()
+        await core.mcp.call_tool("vc3d_grow_surface_from_seed", {"seed": seed})
+        self.assertEqual(
+            [r["method"] for r in self.fake_server.received_requests],
+            ["segmentation.grow_surface_from_seed"],
+        )
+        self.assertNotIn("rngSeed", self.fake_server.received_requests[-1]["params"])
+
     async def test_run_trace_no_wait_returns_job_id(self) -> None:
         result = await vc3d_run_trace("seg-1", wait=False)
         self.assertEqual(result["jobId"], "job-5")
@@ -393,6 +432,16 @@ class ToolSchemaTest(unittest.IsolatedAsyncioTestCase):
 
     # Assert the exact registered count so schema drift (added/removed tools) is caught.
     EXPECTED_TOOL_COUNT = 111
+
+    async def test_growpatch_rejects_invalid_random_seeds_before_dispatch(self) -> None:
+        seed = {"x": 5144, "y": 5123, "z": 8632}
+        with mock.patch("vc3d_mcp.tools.segmentation._call", return_value={"jobId": "job"}) as call:
+            for value in (False, True, "42", 3.5, -1, 4294967296):
+                with self.subTest(value=value), self.assertRaisesRegex(ToolError, "rng_seed"):
+                    await core.mcp.call_tool(
+                        "vc3d_grow_surface_from_seed", {"seed": seed, "rng_seed": value}
+                    )
+            call.assert_not_called()
 
     async def test_tool_surface_and_schemas(self) -> None:
         tools = await core.mcp.list_tools()

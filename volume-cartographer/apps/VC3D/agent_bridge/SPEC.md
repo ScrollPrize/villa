@@ -396,6 +396,9 @@ surface's store UUID. Methods on segments need an open project and volume (-3200
 - `segmentation.grow_surface_from_seed`, tracing, rendering, and reoptimization
   use the existing command-runner lifecycle and never open the interactive
   console or parameter dialogs.
+- `segmentation.grow_surface_from_seed` accepts an optional `rngSeed` (MCP
+  `rng_seed`) from 0 to 4294967295. This sets GrowPatch's random seed
+  independently of the required XYZ point. Omit it for the usual behavior.
 
 ### Points
 

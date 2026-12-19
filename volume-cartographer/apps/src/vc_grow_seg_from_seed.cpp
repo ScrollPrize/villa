@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
@@ -171,7 +172,7 @@ static int run_main(int argc, char *argv[])
     Json params;
     PointCollections corrections;
     std::string segment_name;
-    std::optional<unsigned int> rng_seed;
+    std::optional<std::uint32_t> rng_seed;
     // Store mode: surfaces come from and go to an object store instead of tifxyz directories.
     std::filesystem::path store_path;
     std::string surface_uuid;
@@ -201,7 +202,7 @@ static int run_main(int argc, char *argv[])
             ("inpaint", "perform automatic inpainting on all detected holes.")
             ("resume-opt", po::value<std::string>(), "Resume optimization option (skip, local, global)")
             ("segment-name", po::value<std::string>(), "Output segment name (uses target-dir directly instead of creating subfolder)")
-            ("rng-seed", po::value<unsigned int>(), "Seed every random choice of the run (seed search, expansion order and the offsets GrowPatch "
+            ("rng-seed", po::value<std::int64_t>(), "Seed every random choice of the run with an integer from 0 to 4294967295 (seed search, expansion order and the offsets GrowPatch "
                                                     "adds to new points), so the same inputs give the same surface. Without it the clock is used.");
         StoreToolOptions::add(desc, "Object store holding input and output surfaces; "
                                     "--surface is the stored surface to resume from or to project",
@@ -303,7 +304,13 @@ static int run_main(int argc, char *argv[])
         }
 
         if (vm.count("rng-seed")) {
-            rng_seed = vm["rng-seed"].as<unsigned int>();
+            // Parsing directly as unsigned lets Boost wrap negative inputs.
+            const auto value = vm["rng-seed"].as<std::int64_t>();
+            if (value < 0 || value > std::numeric_limits<std::uint32_t>::max()) {
+                std::cerr << "ERROR: --rng-seed must be between 0 and 4294967295" << std::endl;
+                return EXIT_FAILURE;
+            }
+            rng_seed = static_cast<std::uint32_t>(value);
             // GrowPatch reads this once, the first time it draws an offset.
 #ifdef _WIN32
             _putenv_s("VC_GROWPATCH_RNG_SEED", std::to_string(*rng_seed).c_str());
@@ -684,6 +691,7 @@ static int run_main(int argc, char *argv[])
     meta_params["vc_gsfs_params"] = params;
     meta_params["vc_gsfs_mode"] = mode;
     meta_params["vc_gsfs_version"] = "dev";
+    if (rng_seed) meta_params["vc_gsfs_rng_seed"] = *rng_seed;
     add_target_context(meta_params, vol_path);
     if (mode == "expansion")
         meta_params["seed_overlap"] = count_overlap;
@@ -1490,17 +1498,9 @@ static int run_main(int argc, char *argv[])
         std::string uuid_local = neighbor_prefix + time_str();
         std::filesystem::path out_dir = tgt_dir / uuid_local;
 
-        // Meta
-        Json neighbor_meta;
-        neighbor_meta["source"] = "vc_grow_seg_from_seed";
-        neighbor_meta["vc_gsfs_params"] = params;
-        neighbor_meta["vc_gsfs_mode"] = mode;
-        neighbor_meta["vc_gsfs_version"] = "dev";
-        add_target_context(neighbor_meta, vol_path);
-
-        out_surf->meta = neighbor_meta;
+        out_surf->meta = meta_params;
         if (!params.contains("refine")) {
-            if (store) publish(*out_surf, uuid_local, neighbor_meta, {surface_uuid});
+            if (store) publish(*out_surf, uuid_local, meta_params, {surface_uuid});
             else out_surf->saveAsNew(out_dir, true);
             return EXIT_SUCCESS;
         }
@@ -1517,12 +1517,9 @@ static int run_main(int argc, char *argv[])
             if (!vc::geometry::validSurfacePoint(p)) p = invalid_marker;
         if (const int threads = refine.value("thread_limit", 0); threads > 0) omp_set_num_threads(threads);
 
-        Json refine_meta;
-        refine_meta["source"] = "vc_grow_seg_from_seed";
+        Json refine_meta = meta_params;
         refine_meta["vc_gsfs_params"] = refine;
         refine_meta["vc_gsfs_mode"] = std::string("resume");
-        refine_meta["vc_gsfs_version"] = "dev";
-        add_target_context(refine_meta, vol_path);
         std::unique_ptr<QuadSurface> refined;
         try {
             refined.reset(tracer(tracing_volume, 1.0, {0, 0, 0}, refine, voxelsize,
