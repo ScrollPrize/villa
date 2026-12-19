@@ -1,0 +1,56 @@
+{
+  "passed": true,
+  "samples": [
+    {
+      "disk_free_bytes": 630773260288,
+      "load_1m": 3.935546875,
+      "maximum_load_1m": 9.0,
+      "mem_available_bytes": 31284953088,
+      "minimum_disk_free_bytes": 3758096384,
+      "minimum_mem_available_bytes": 4294967296,
+      "online_cpus": 8,
+      "passed": true,
+      "phase": "precreate",
+      "timestamp_utc": "2026-12-14T02:47:48Z",
+      "v8_matching_processes": [],
+      "v8_open_handles": []
+    },
+    {
+      "disk_free_bytes": 629755400192,
+      "load_1m": 3.720703125,
+      "maximum_load_1m": 9.0,
+      "mem_available_bytes": 31084122112,
+      "minimum_disk_free_bytes": 1755365376,
+      "minimum_mem_available_bytes": 4294967296,
+      "online_cpus": 8,
+      "passed": true,
+      "phase": "pre_renderer",
+      "timestamp_utc": "2026-12-14T02:54:09Z",
+      "v8_matching_processes": [],
+      "v8_open_handles": []
+    },
+    {
+      "disk_free_bytes": 629610553344,
+      "load_1m": 4.5439453125,
+      "maximum_load_1m": 9.0,
+      "mem_available_bytes": 30853644288,
+      "minimum_disk_free_bytes": 1610612736,
+      "minimum_mem_available_bytes": 4294967296,
+      "online_cpus": 8,
+      "passed": true,
+      "phase": "post_renderer",
+      "timestamp_utc": "2026-12-14T02:54:10Z",
+      "v8_matching_processes": [],
+      "v8_open_handles": []
+    }
+  ],
+  "schema": "savage-pherc1203-render-resource-audit/v1",
+  "v8_receipt_dev": 2048,
+  "v8_receipt_fd_held_through_prelaunch": true,
+  "v8_receipt_ino": 651812,
+  "v8_receipt_mode": "0444",
+  "v8_receipt_path": "build/amended-gate-v3/V8_RESOURCE_QUIESCENCE_TILE89.json",
+  "v8_receipt_sha256": "d5477710a216283000bbf36c2f5570d7fbdb48968bb5ee7be3647bb405042b3d",
+  "v8_receipt_size": 3809,
+  "v8_resume_authorized": false
+}

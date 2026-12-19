@@ -1,0 +1,10 @@
+  tile 206/285 (72%)  205.8 tiles/s  0m01s  eta 0m00s  tile 285/285 (100%)  214.7 tiles/s  0m01s  eta 0m00s
+Chunk cache: 15.7 GB, half the memory available to this process (31.3 GB). Pass --cache-gb to change it.
+zarr dataset size for group 0 [18977 6844 6844 ]
+Source dtype: uint8
+chunk shape [128 128 128 ]
+Voxel size (command line): 9.362 micrometer
+Surface interpolation: bicubic
+Rendering: build/assets/canonical_crop_v5.tifxyz -> runs/pherc1203_v5_authorized_run/output/surface_31_v5.zarr (zarr)
+ds_level=0 ds_scale=1 sA=1 Pg=1 render_scale=1
+rendering 2380x1880 at scale 1 crop [2380×1880 from (0,0)]

@@ -1,0 +1,652 @@
+{
+  "all_hostile_blocked": true,
+  "baseline_passed": true,
+  "executor_contract_sha256": "3fbf7e5759fe67491a8ec5cbfa5dd9382d407da50e7c5e3048ff422ca75b5f1f",
+  "hostile_blocked": 70,
+  "hostile_cases": 70,
+  "network_guard_binary_sha256": "14b6d4950aa3b477c76f5d84be5d3b50c6b8f1516d207d829896008f47c6d824",
+  "network_guard_source_sha256": "f5d93a3e65f3726f67715b2885d134b2fe49fd2918c94f2cab93ed0b6ff659c3",
+  "pixel_or_array_libraries_imported": false,
+  "real_target_files_opened": 0,
+  "results": [
+    {
+      "blocked": true,
+      "case": "missing_output_chunk",
+      "fatal_codes": [
+        "OUTPUT_EXACT_FILE_ROSTER",
+        "OUTPUT_PADDED_CHUNK_BYTES_TOTAL",
+        "RENDER_BINDS_OUTPUT_TREE",
+        "FINAL_OUTPUT_EXACT_FILE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "extra_output_file",
+      "fatal_codes": [
+        "OUTPUT_EXACT_FILE_ROSTER",
+        "RENDER_BINDS_OUTPUT_TREE",
+        "FINAL_OUTPUT_EXACT_FILE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "truncated_output_chunk",
+      "fatal_codes": [
+        "OUTPUT_EXACT_PADDED_CHUNK_SIZES",
+        "OUTPUT_PADDED_CHUNK_BYTES_TOTAL",
+        "RENDER_BINDS_OUTPUT_TREE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "symlink_output_chunk",
+      "fatal_codes": [
+        "OUTPUT_TREE_SAFE_NODES",
+        "OUTPUT_EXACT_FILE_ROSTER",
+        "OUTPUT_PADDED_CHUNK_BYTES_TOTAL",
+        "RENDER_BINDS_OUTPUT_TREE",
+        "FINAL_OUTPUT_TREE_SAFE_NODES",
+        "FINAL_OUTPUT_EXACT_FILE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "substituted_output_chunk",
+      "fatal_codes": [
+        "RENDER_BINDS_OUTPUT_TREE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "missing_source_chunk",
+      "fatal_codes": [
+        "SOURCE_EXACT_FILE_ROSTER",
+        "SOURCE_LOCAL_CHUNK_BYTES_TOTAL",
+        "RENDER_BINDS_SOURCE_TREE",
+        "FINAL_SOURCE_EXACT_FILE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "extra_source_file",
+      "fatal_codes": [
+        "SOURCE_EXACT_FILE_ROSTER",
+        "RENDER_BINDS_SOURCE_TREE",
+        "FINAL_SOURCE_EXACT_FILE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "truncated_source_chunk",
+      "fatal_codes": [
+        "SOURCE_OBJECT_LOCAL_SIZE",
+        "SOURCE_OBJECT_SHA256",
+        "SOURCE_OBJECT_MD5_ETAG",
+        "SOURCE_LOCAL_CHUNK_BYTES_TOTAL",
+        "PREFETCH_SOURCE_TREE_HASH",
+        "RENDER_BINDS_SOURCE_TREE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "substituted_source_chunk",
+      "fatal_codes": [
+        "SOURCE_OBJECT_SHA256",
+        "SOURCE_OBJECT_MD5_ETAG",
+        "PREFETCH_SOURCE_TREE_HASH",
+        "RENDER_BINDS_SOURCE_TREE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "symlink_source_chunk",
+      "fatal_codes": [
+        "SOURCE_TREE_SAFE_NODES",
+        "SOURCE_EXACT_FILE_ROSTER",
+        "SOURCE_LOCAL_CHUNK_BYTES_TOTAL",
+        "RENDER_BINDS_SOURCE_TREE",
+        "FINAL_SOURCE_TREE_SAFE_NODES",
+        "FINAL_SOURCE_EXACT_FILE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "hardlink_source_chunk",
+      "fatal_codes": [
+        "SOURCE_TREE_SAFE_NODES",
+        "SOURCE_OBJECT_SHA256",
+        "SOURCE_OBJECT_MD5_ETAG",
+        "RENDER_BINDS_SOURCE_TREE",
+        "FINAL_SOURCE_TREE_SAFE_NODES"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "zarray_shape_substitution",
+      "fatal_codes": [
+        "OUTPUT_ZARRAY_EXACT",
+        "RENDER_BINDS_OUTPUT_TREE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "zarray_compressor_substitution",
+      "fatal_codes": [
+        "OUTPUT_ZARRAY_EXACT",
+        "RENDER_BINDS_OUTPUT_TREE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "zattrs_canvas_substitution",
+      "fatal_codes": [
+        "OUTPUT_ZATTRS_CANVAS",
+        "RENDER_BINDS_OUTPUT_TREE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "render_nonzero_exit",
+      "fatal_codes": [
+        "RENDER_EXIT_ZERO"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "render_resume",
+      "fatal_codes": [
+        "RENDER_RESUME_FALSE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "render_not_fresh",
+      "fatal_codes": [
+        "RENDER_FRESH_OUTPUT"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "render_visual_inspection",
+      "fatal_codes": [
+        "RENDER_VISUAL_INSPECTION_FALSE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "render_inference",
+      "fatal_codes": [
+        "RENDER_INK_INFERENCE_FALSE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "renderer_log_substitution",
+      "fatal_codes": [
+        "RENDER_LOG_HASH",
+        "RENDER_LOG_IDENTITY_FINAL",
+        "RENDER_LOG_CANVAS"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "network_success",
+      "fatal_codes": [
+        "NETWORK_ZERO_SUCCESSFUL_CONNECTIONS",
+        "RENDER_NETWORK_AUDIT_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "network_guard_not_enforced",
+      "fatal_codes": [
+        "NETWORK_GUARD_ENFORCED",
+        "RENDER_NETWORK_AUDIT_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "network_namespace_true",
+      "fatal_codes": [
+        "NETWORK_NAMESPACE_EXACT_FALSE",
+        "RENDER_NETWORK_AUDIT_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "coherent_network_log_denial",
+      "fatal_codes": [
+        "NETWORK_GUARD_LOG_ONLY_LOAD_MARKERS",
+        "NETWORK_GUARD_LOG_IDENTITY_FINAL"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_allowlist_binding",
+      "fatal_codes": [
+        "RENDER_BINDS_ALLOWLIST"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_roster_binding",
+      "fatal_codes": [
+        "PREFETCH_BINDS_SOURCE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_violation_binding",
+      "fatal_codes": [
+        "RENDER_BINDS_VIOLATION"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_source_path",
+      "fatal_codes": [
+        "RENDER_EXACT_SOURCE_PATH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_output_path",
+      "fatal_codes": [
+        "RENDER_EXACT_OUTPUT_PATH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_renderer_binary_hash",
+      "fatal_codes": [
+        "RENDER_BINARY_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_renderer_command",
+      "fatal_codes": [
+        "RENDER_EXACT_COMMAND"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "wrong_bwrap_hash",
+      "fatal_codes": [
+        "RENDER_BWRAP_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "sandbox_command_reordered",
+      "fatal_codes": [
+        "RENDER_EXACT_SANDBOX_COMMAND"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "sandbox_command_extra_writable_bind",
+      "fatal_codes": [
+        "RENDER_EXACT_SANDBOX_COMMAND"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "runtime_manifest_wrong_binding",
+      "fatal_codes": [
+        "RENDER_RUNTIME_MANIFEST_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "runtime_preflight_coherent_nonpass",
+      "fatal_codes": [
+        "RUNTIME_PREFLIGHT_EXACT_PASS_REPORT",
+        "RUNTIME_PRE_POST_BYTE_SEMANTICS_IDENTICAL"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "runtime_postflight_coherent_tree_drift",
+      "fatal_codes": [
+        "RUNTIME_POSTFLIGHT_EXACT_PASS_REPORT",
+        "RUNTIME_PRE_POST_BYTE_SEMANTICS_IDENTICAL"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "runtime_validator_substitution",
+      "fatal_codes": [
+        "RUNTIME_VALIDATOR_HASH",
+        "FINAL_RUNTIME_VALIDATOR_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "runtime_bundle_substitution",
+      "fatal_codes": [
+        "RUNTIME_BUNDLE_MANIFEST_HASH",
+        "RUNTIME_BUNDLE_MANIFEST_JSON",
+        "RUNTIME_BUNDLE_SCHEMA",
+        "RUNTIME_BUNDLE_STATUS",
+        "RUNTIME_BUNDLE_MANIFEST_PATH",
+        "RUNTIME_BUNDLE_MANIFEST_HASH",
+        "RUNTIME_BUNDLE_APPDIR_COUNT",
+        "RUNTIME_BUNDLE_TREE_HASH",
+        "RUNTIME_BUNDLE_EXTERNAL_COUNT",
+        "RUNTIME_BUNDLE_BWRAP_HASH",
+        "FINAL_RUNTIME_BUNDLE_MANIFEST_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "v8_receipt_substitution",
+      "fatal_codes": [
+        "V8_QUIESCENCE_RECEIPT_HASH",
+        "V8_QUIESCENCE_RECEIPT_JSON",
+        "V8_QUIESCENCE_SCHEMA",
+        "V8_QUIESCENCE_STATUS",
+        "V8_QUIESCENCE_NO_ACTIVE_WORKER",
+        "V8_QUIESCENCE_CHECKPOINT_89_CLEAN",
+        "V8_QUIESCENCE_RESUME_FORBIDDEN",
+        "V8_QUIESCENCE_TARGET_NEUTRAL",
+        "FINAL_V8_QUIESCENCE_RECEIPT_HASH"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "resource_low_memory_coherent",
+      "fatal_codes": [
+        "RESOURCE_SAMPLE_1_MEM_PASS"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "resource_high_load_coherent",
+      "fatal_codes": [
+        "RESOURCE_SAMPLE_1_LOAD_PASS"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "resource_low_disk_coherent",
+      "fatal_codes": [
+        "RESOURCE_SAMPLE_1_DISK_PASS"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "resource_v8_process_coherent",
+      "fatal_codes": [
+        "RESOURCE_SAMPLE_1_NO_V8_PROCESS"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "resource_resume_authorized_coherent",
+      "fatal_codes": [
+        "RESOURCE_V8_RESUME_FALSE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "process_timeout_coherent",
+      "fatal_codes": [
+        "PROCESS_TIMEOUT_CONTRACT"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "process_survivor_coherent",
+      "fatal_codes": [
+        "PROCESS_GROUP_QUIESCENT"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "process_escaped_descendant_coherent",
+      "fatal_codes": [
+        "PROCESS_DESCENDANTS_QUIESCENT"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "process_open_handle_coherent",
+      "fatal_codes": [
+        "PROCESS_NO_OUTPUT_HANDLES"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "process_pgid_mismatch_coherent",
+      "fatal_codes": [
+        "PROCESS_BWRAP_OWN_GROUP"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "process_renderer_pid_mismatch_coherent",
+      "fatal_codes": [
+        "NETWORK_RENDERER_PID_IS_AUDITED_RENDERER_CHILD"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "sandbox_tmp_extra_file",
+      "fatal_codes": [
+        "SANDBOX_TMP_EMPTY",
+        "FINAL_SANDBOX_TMP_EMPTY"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "sandbox_tmp_writable",
+      "fatal_codes": [
+        "SANDBOX_TMP_READ_ONLY",
+        "FINAL_SANDBOX_TMP_READ_ONLY"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "renderer_log_identity_drift",
+      "fatal_codes": [
+        "RENDER_LOG_IDENTITY_FINAL"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "guard_log_identity_drift",
+      "fatal_codes": [
+        "NETWORK_GUARD_LOG_IDENTITY_FINAL"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "writable_output_chunk",
+      "fatal_codes": [
+        "OUTPUT_TREE_SAFE_NODES",
+        "RENDER_BINDS_OUTPUT_TREE",
+        "FINAL_OUTPUT_TREE_SAFE_NODES"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "extra_top_level_file",
+      "fatal_codes": [
+        "RUN_ROOT_EXACT_ROSTER",
+        "FINAL_RUN_ROOT_EXACT_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "render_receipt_extra_key",
+      "fatal_codes": [
+        "RENDER_RECEIPT_EXACT_KEYS"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "render_receipt_symlink",
+      "fatal_codes": [
+        "RENDER_RECEIPT_REGULAR",
+        "RENDER_RECEIPT_NO_SYMLINK",
+        "RENDER_RECEIPT_READ_ONLY",
+        "RENDER_RECEIPT_JSON",
+        "RENDER_RECEIPT_EXACT_KEYS",
+        "RENDER_SCHEMA",
+        "RENDER_COMPLETED",
+        "RENDER_EXIT_ZERO",
+        "RENDER_FRESH_OUTPUT",
+        "RENDER_RESUME_FALSE",
+        "RENDER_VISUAL_INSPECTION_FALSE",
+        "RENDER_INK_INFERENCE_FALSE",
+        "RENDER_TARGET_PIXELS_VIEWED_FALSE",
+        "RENDER_EXACT_RUN_ROOT",
+        "RENDER_EXACT_SOURCE_PATH",
+        "RENDER_EXACT_OUTPUT_PATH",
+        "RENDER_BINDS_ALLOWLIST",
+        "RENDER_BINDS_SOURCE_ROSTER",
+        "RENDER_BINDS_VIOLATION",
+        "RENDER_BINDS_SOURCE_TREE",
+        "RENDER_BINDS_OUTPUT_TREE",
+        "RENDER_LAUNCHER_PATH",
+        "RENDER_LAUNCHER_HASH",
+        "RENDER_BINARY_PATH",
+        "RENDER_BINARY_HASH",
+        "RENDER_SURFACE_PATH",
+        "RENDER_SURFACE_HASH",
+        "RENDER_NETWORK_GUARD_PATH",
+        "RENDER_NETWORK_GUARD_HASH",
+        "RENDER_EXACT_COMMAND",
+        "RENDER_BWRAP_PATH",
+        "RENDER_BWRAP_HASH",
+        "RENDER_EXACT_SANDBOX_COMMAND",
+        "RENDER_SANDBOX_TMP_PATH",
+        "RENDER_SANDBOX_TMP_EMPTY",
+        "RENDER_RUNTIME_MANIFEST_PATH",
+        "RENDER_RUNTIME_MANIFEST_HASH",
+        "RENDER_RUNTIME_VALIDATOR_PATH",
+        "RENDER_RUNTIME_VALIDATOR_HASH",
+        "RENDER_RUNTIME_BUNDLE_PATH",
+        "RENDER_RUNTIME_BUNDLE_HASH",
+        "RENDER_RUNTIME_TREE_HASH",
+        "RENDER_RUNTIME_PREFLIGHT_PATH",
+        "RENDER_RUNTIME_POSTFLIGHT_PATH",
+        "RENDER_RESOURCE_AUDIT_PATH",
+        "RENDER_PROCESS_AUDIT_PATH",
+        "RENDER_RUNTIME_PREFLIGHT_HASH",
+        "RENDER_RUNTIME_POSTFLIGHT_HASH",
+        "RENDER_RESOURCE_AUDIT_HASH",
+        "RENDER_PROCESS_AUDIT_HASH",
+        "RENDER_LOG_EXACT_PATH",
+        "RENDER_NETWORK_AUDIT_PATH",
+        "RENDER_CONTRACT_EXACT",
+        "RENDER_LOG_HASH",
+        "RENDER_LOG_IDENTITY_OBJECT",
+        "NETWORK_GUARD_LOG_IDENTITY_OBJECT",
+        "RENDER_NETWORK_AUDIT_HASH",
+        "FINAL_RENDER_RECEIPT_REGULAR",
+        "FINAL_RENDER_RECEIPT_NO_SYMLINK",
+        "FINAL_RENDER_RECEIPT_READ_ONLY"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "allowlist_file_substitution",
+      "fatal_codes": [
+        "ALLOWLIST_HASH",
+        "ALLOWLIST_JSON",
+        "ALLOWLIST_SCHEMA",
+        "ALLOWLIST_STATUS",
+        "ALLOWLIST_SOURCE_COUNT",
+        "ALLOWLIST_ROSTER_HASH",
+        "ALLOWLIST_OBJECT_COUNT",
+        "ALLOWLIST_UNIQUE_KEYS",
+        "ALLOWLIST_RECOMPUTED_ROSTER_HASH",
+        "ALLOWLIST_METADATA_ROSTER",
+        "SOURCE_EXACT_FILE_ROSTER",
+        "PREFETCH_OBJECT_EXACT_KEYSET",
+        "SOURCE_LOCAL_CHUNK_BYTES_TOTAL",
+        "PREFETCH_METADATA_EXACT_ROSTER",
+        "RENDER_BINDS_SOURCE_TREE",
+        "FINAL_ALLOWLIST_HASH",
+        "FINAL_SOURCE_EXACT_FILE_ROSTER"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "writable_surface_file",
+      "fatal_codes": [
+        "SURFACE_TREE_SAFE_NODES",
+        "FINAL_SURFACE_TREE_SAFE_NODES"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "writable_surface_directory",
+      "fatal_codes": [
+        "SURFACE_TREE_READ_ONLY"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "forbidden_old_path_reference",
+      "fatal_codes": [
+        "RENDER_LOG_EXACT_PATH",
+        "NO_FORBIDDEN_OLD_PATH_REFERENCE"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "report_preexisting_regular",
+      "fatal_codes": [
+        "FileExistsError"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "report_preexisting_symlink",
+      "fatal_codes": [
+        "FileExistsError"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "report_preexisting_hardlink",
+      "fatal_codes": [
+        "FileExistsError"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "report_symlink_parent",
+      "fatal_codes": [
+        "ValueError"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "report_parent_swap_after_dirfd_open",
+      "fatal_codes": [
+        "RuntimeError"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "report_outside_workspace",
+      "fatal_codes": [
+        "ValueError"
+      ]
+    },
+    {
+      "blocked": true,
+      "case": "report_concurrent_race_exactly_one_creator",
+      "fatal_codes": [
+        "O_EXCL"
+      ]
+    }
+  ],
+  "schema": "savage-pherc1203-postrender-hostile-tests/v2",
+  "test_sha256": "1fe95bd64567475521642e46b6d6a3266092e3dce393ce4bb5f9ed3b3ef2c3ff",
+  "validator_sha256": "3ea6bb02ecb51dd6832736adc160127b40109ccc106cc1c7639f922b511fa37a"
+}
