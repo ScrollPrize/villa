@@ -192,6 +192,9 @@ def main() -> None:
     if is_ddp:
         dist.init_process_group(backend=str(cfg["lite_ddp_backend"]), timeout=datetime.timedelta(minutes=30))
         device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', '0')) % torch.cuda.device_count()}")
+        # Collectives on Python objects (the validation records) use the process's current device, so it has to be
+        # this process's own GPU: left at the default, every process uses GPU 0 and the gather never returns.
+        torch.cuda.set_device(device)
     else:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     on_cuda = device.type == "cuda"

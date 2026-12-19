@@ -876,14 +876,20 @@ class ConvGNSiLUConv3d(nn.Sequential):
         super().__init__(*args)
         self.fp32_out = bool(fp32_out)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = self[0](x)
+    def hidden(self, x: torch.Tensor) -> torch.Tensor:
+        """silu(GroupNorm(conv(x))): the input of the output conv."""
         gn = self[1]
-        y = group_norm_3d(y, gn.num_groups, gn.weight, gn.bias, gn.eps, apply_silu=True)
+        return group_norm_3d(self[0](x), gn.num_groups, gn.weight, gn.bias, gn.eps, apply_silu=True)
+
+    def project(self, y: torch.Tensor) -> torch.Tensor:
+        """The output conv, in fp32 with `fp32_out`."""
         if self.fp32_out:
             with torch.amp.autocast(device_type=y.device.type, enabled=False):
                 return self[3](y.float())
         return self[3](y)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.project(self.hidden(x))
 
 
 def convert_conv3d_to_channels_last_3d(module: nn.Module) -> None:
@@ -2337,3 +2343,311 @@ def patch_fast_vit_attention(backbone: nn.Module, mode: str = "full") -> int:
         patched += 1
     return patched
 
+
+
+# ---------------------------------------------------------------------------
+# Channels-last 3x3x3 convolution for few channels (dilated, stride 1, "same" padding)
+#    cuDNN runs these 16-channel 192³ layers (SheetSnapHead) far below tensor-core speed. Forward: one tl.dot per tap
+#    and 16-channel input chunk over a tile of voxels; input gradient: the same kernel with flipped, transposed weights;
+#    weight gradient: per-tap reductions over voxel chunks. bf16 in, fp32 accumulation, bf16 out (as cuDNN under
+#    autocast); only the summation order differs from F.conv3d.
+# ---------------------------------------------------------------------------
+
+_CONV_CK = 16  # channel chunk = tl.dot K / N granularity
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _conv333_cl_fwd_kernel(
+        X_ptr, W_ptr, B_ptr, Y_ptr,
+        NV, D, H, Wd,
+        CIN: tl.constexpr, NCK: tl.constexpr, COUT: tl.constexpr, COUT_P: tl.constexpr,
+        DIL: tl.constexpr, HAS_BIAS: tl.constexpr, BLOCK_M: tl.constexpr,
+    ):
+        CK: tl.constexpr = 16
+        pid = tl.program_id(0)
+        v = pid.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        vm = v < NV
+        xi = v % Wd
+        t = v // Wd
+        yi = t % H
+        zi = (t // H) % D
+        co = tl.arange(0, COUT_P)
+        ck = tl.arange(0, CK)
+        acc = tl.zeros((BLOCK_M, COUT_P), dtype=tl.float32)
+        for kz in tl.static_range(3):
+            zz = zi + (kz - 1) * DIL
+            mz = vm & (zz >= 0) & (zz < D)
+            for ky in tl.static_range(3):
+                yy = yi + (ky - 1) * DIL
+                myz = mz & (yy >= 0) & (yy < H)
+                for kx in tl.static_range(3):
+                    xx = xi + (kx - 1) * DIL
+                    m = myz & (xx >= 0) & (xx < Wd)
+                    nb = v + ((kz - 1) * DIL * H + (ky - 1) * DIL) * Wd + (kx - 1) * DIL
+                    tap = (kz * 3 + ky) * 3 + kx
+                    for c in tl.static_range(NCK):
+                        ci = c * CK + ck
+                        a = tl.load(X_ptr + nb[:, None] * CIN + ci[None, :],
+                                    mask=m[:, None] & (ci[None, :] < CIN), other=0.0)
+                        w = tl.load(W_ptr + ((tap * NCK + c) * CK + ck)[:, None] * COUT_P + co[None, :])
+                        acc += tl.dot(a, w)
+        if HAS_BIAS:
+            acc += tl.load(B_ptr + co, mask=co < COUT, other=0.0).to(tl.float32)[None, :]
+        tl.store(Y_ptr + v[:, None] * COUT + co[None, :], acc.to(Y_ptr.dtype.element_ty),
+                 mask=vm[:, None] & (co[None, :] < COUT))
+
+    @triton.jit
+    def _conv333_cl_wgrad_kernel(
+        X_ptr, G_ptr, P_ptr,
+        NROWS, D, H, Wd, ROWS,
+        CIN: tl.constexpr, NCK: tl.constexpr, COUT: tl.constexpr, COUT_P: tl.constexpr,
+        DIL: tl.constexpr, BLOCK_X: tl.constexpr, TAPS: tl.constexpr,
+    ):
+        """P[chunk, tap, c, co, k] = sum over the voxels of `ROWS` x-rows of G[v, co] * X[v + offset(tap), c*16 + k],
+        for `TAPS` taps per program: one load of G per tile feeds a (COUT_P x 16*TAPS) tensor-core product. Rows are
+        walked in contiguous x-runs, so z/y bounds are per-row scalars and addresses 32-bit offsets from the row."""
+        CK: tl.constexpr = 16
+        NCOL: tl.constexpr = 16 * TAPS
+        pid_r = tl.program_id(0)
+        grp = tl.program_id(1)
+        c = tl.program_id(2)
+        j = tl.arange(0, NCOL)
+        tap = grp * TAPS + j // CK
+        tap_ok = tap < 27
+        kk = j % CK
+        ci = c * CK + kk
+        col_ok = tap_ok & (ci < CIN)
+        dz = (tap // 9 - 1) * DIL
+        dy = ((tap // 3) % 3 - 1) * DIL
+        dx = (tap % 3 - 1) * DIL
+        col_off = ((dz * H + dy) * Wd + dx) * CIN + ci
+        co = tl.arange(0, COUT_P)
+        xs0 = tl.arange(0, BLOCK_X)
+        acc = tl.zeros((COUT_P, NCOL), dtype=tl.float32)
+        for rr in range(0, ROWS):
+            r = pid_r * ROWS + rr
+            r_ok = r < NROWS
+            yi = r % H
+            zi = (r // H) % D
+            zz = zi + dz
+            yy = yi + dy
+            colv = col_ok & r_ok & (zz >= 0) & (zz < D) & (yy >= 0) & (yy < H)
+            x_row = X_ptr + r.to(tl.int64) * Wd * CIN
+            g_row = G_ptr + r.to(tl.int64) * Wd * COUT
+            for x0 in range(0, Wd, BLOCK_X):
+                xs = x0 + xs0
+                xm = (xs < Wd) & r_ok
+                xn = xs[:, None] + dx[None, :]
+                m = colv[None, :] & xm[:, None] & (xn >= 0) & (xn < Wd)
+                a = tl.load(x_row + xs[:, None] * CIN + col_off[None, :], mask=m, other=0.0)
+                g = tl.load(g_row + xs[:, None] * COUT + co[None, :], mask=xm[:, None] & (co[None, :] < COUT),
+                            other=0.0)
+                acc += tl.dot(tl.trans(g), a)
+        out = P_ptr + (pid_r.to(tl.int64) * 27 + tap[None, :]) * (NCK * COUT_P * CK) + c * (COUT_P * CK)
+        tl.store(out + co[:, None] * CK + kk[None, :], acc, mask=tap_ok[None, :] & (co[:, None] < COUT_P))
+
+
+def _conv333_pack(weight: torch.Tensor, cin: int, cout: int) -> torch.Tensor:
+    """(Cout, Cin, 3, 3, 3) -> (27, NCK*16, Cout_p) bf16, zero padded, tap-major, as the forward kernel reads it."""
+    nck = -(-cin // _CONV_CK)
+    cout_p = max(16, triton.next_power_of_2(cout))
+    w = weight.to(torch.bfloat16).permute(2, 3, 4, 1, 0).reshape(27, cin, cout)
+    packed = torch.zeros((27, nck * _CONV_CK, cout_p), device=weight.device, dtype=torch.bfloat16)
+    packed[:, :cin, :cout] = w
+    return packed
+
+
+def _conv333_launch(x: torch.Tensor, w_packed: torch.Tensor, bias: torch.Tensor | None, cin: int, cout: int,
+                    dilation: int) -> torch.Tensor:
+    n, _, d, h, wd = x.shape
+    nv = n * d * h * wd
+    y = torch.empty((n, cout, d, h, wd), device=x.device, dtype=torch.bfloat16, memory_format=torch.channels_last_3d)
+    cout_p = w_packed.shape[2]
+    block_m = 128
+    _conv333_cl_fwd_kernel[(triton.cdiv(nv, block_m),)](
+        x, w_packed, bias if bias is not None else w_packed, y, nv, d, h, wd,
+        CIN=cin, NCK=w_packed.shape[1] // _CONV_CK, COUT=cout, COUT_P=cout_p, DIL=int(dilation),
+        HAS_BIAS=bias is not None, BLOCK_M=block_m, num_warps=4, num_stages=2,
+    )
+    return y
+
+
+def _conv333_cl_input(x: torch.Tensor) -> torch.Tensor:
+    return x.to(torch.bfloat16).contiguous(memory_format=torch.channels_last_3d)
+
+
+@torch.library.custom_op("winding_atlas::conv333_cl_fwd", mutates_args=())
+def _conv333_cl_fwd_op(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dilation: int) -> torch.Tensor:
+    cout, cin = int(weight.shape[0]), int(weight.shape[1])
+    return _conv333_launch(_conv333_cl_input(x), _conv333_pack(weight, cin, cout), bias.float(), cin, cout, dilation)
+
+
+@_conv333_cl_fwd_op.register_fake
+def _conv333_cl_fwd_fake(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dilation: int) -> torch.Tensor:
+    n, _, d, h, w = x.shape
+    return torch.empty((n, int(weight.shape[0]), d, h, w), device=x.device, dtype=torch.bfloat16,
+                       memory_format=torch.channels_last_3d)
+
+
+@torch.library.custom_op("winding_atlas::conv333_cl_bwd", mutates_args=())
+def _conv333_cl_bwd_op(
+    grad_y: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, dilation: int, n_grad_in: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(grad of the first `n_grad_in` input channels, grad weight, grad bias)."""
+    cout, cin = int(weight.shape[0]), int(weight.shape[1])
+    g = _conv333_cl_input(grad_y)
+    xb = _conv333_cl_input(x)
+    n, _, d, h, wd = xb.shape
+    nv = n * d * h * wd
+    # Input gradient: a convolution of grad_y with the flipped kernel, input and output channels swapped.
+    w_t = weight[:, :n_grad_in].flip(2, 3, 4).transpose(0, 1)
+    gx = _conv333_launch(g, _conv333_pack(w_t, cout, n_grad_in), None, cout, n_grad_in, dilation)
+    # Weight gradient.
+    nck = -(-cin // _CONV_CK)
+    cout_p = max(16, triton.next_power_of_2(cout))
+    nrows = n * d * h
+    rows = 32
+    nchunks = triton.cdiv(nrows, rows)
+    part = torch.empty((nchunks, 27, nck, cout_p, _CONV_CK), device=x.device, dtype=torch.float32)
+    taps = 8
+    _conv333_cl_wgrad_kernel[(nchunks, triton.cdiv(27, taps), nck)](
+        xb, g, part, nrows, d, h, wd, rows,
+        CIN=cin, NCK=nck, COUT=cout, COUT_P=cout_p, DIL=int(dilation), BLOCK_X=64, TAPS=taps,
+        num_warps=4, num_stages=2,
+    )
+    gw = part.sum(0)  # (27, nck, cout_p, 16)
+    gw = gw.permute(2, 1, 3, 0).reshape(cout_p, nck * _CONV_CK, 27)[:cout, :cin]
+    gw = torch.empty_like(weight).copy_(gw.reshape(cout, cin, 3, 3, 3))  # the weight's dtype and memory format
+    gb = g.sum(dim=(0, 2, 3, 4), dtype=torch.float32)
+    return gx, gw, gb
+
+
+@_conv333_cl_bwd_op.register_fake
+def _conv333_cl_bwd_fake(grad_y, x, weight, dilation, n_grad_in):
+    n, _, d, h, w = x.shape
+    gx = torch.empty((n, int(n_grad_in), d, h, w), device=x.device, dtype=torch.bfloat16,
+                     memory_format=torch.channels_last_3d)
+    return gx, torch.empty_like(weight), torch.empty((int(weight.shape[0]),), device=x.device, dtype=torch.float32)
+
+
+def _conv333_setup_ctx(ctx, inputs, output):
+    x, weight, bias, dilation = inputs
+    ctx.save_for_backward(x, weight)
+    ctx.dilation = int(dilation)
+    ctx.x_dtype = x.dtype
+    ctx.bias_dtype = bias.dtype
+
+
+def _conv333_bwd_dispatch(ctx, grad_y):
+    x, weight = ctx.saved_tensors
+    n_grad = int(weight.shape[1]) if ctx.needs_input_grad[0] else 0
+    if n_grad == 0:
+        n_grad = 1  # keeps shapes static; the result is dropped
+    gx, gw, gb = _conv333_cl_bwd_op(grad_y, x, weight, ctx.dilation, n_grad)
+    gx = gx.to(ctx.x_dtype) if ctx.needs_input_grad[0] else None
+    return gx, gw, gb.to(ctx.bias_dtype), None
+
+
+_conv333_cl_fwd_op.register_autograd(_conv333_bwd_dispatch, setup_context=_conv333_setup_ctx)
+
+
+def conv333_cl(x: torch.Tensor, conv: nn.Conv3d) -> torch.Tensor:
+    """`conv(x)` for a 3x3x3, stride-1, "same"-padded (padding = dilation) nn.Conv3d with few channels, through the
+    channels-last Triton kernels on CUDA (bf16 out, as under autocast); F.conv3d elsewhere."""
+    dil = int(conv.dilation[0])
+    if not (HAS_TRITON and x.is_cuda and x.ndim == 5):
+        return conv(x)
+    bias = conv.bias if conv.bias is not None else torch.zeros(conv.out_channels, device=x.device)
+    return _conv333_cl_fwd_op(x, conv.weight, bias, dil)
+
+
+# ---------------------------------------------------------------------------
+# 10) Zero-sync 26-connected-component small-piece filter on CUDA
+#     Replaces `int(lab.max()) + 1` + `gl[line]` (`aten::nonzero`) + `bincount`
+#     with two tiny Triton passes (0 CUDA syncs, 100% exact).
+# ---------------------------------------------------------------------------
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _cc_count_kernel(
+        Lab_ptr,
+        Counts_ptr,
+        N_TOTAL,
+        VOL_SIZE,
+        STRIDE,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        m = offs < N_TOTAL
+        lab = tl.load(Lab_ptr + offs, mask=m, other=0).to(tl.int64)
+        b = offs // VOL_SIZE
+        fg = m & (lab > 0) & (lab < STRIDE)
+        tl.atomic_add(Counts_ptr + b * STRIDE + lab, 1, mask=fg)
+
+    @triton.jit
+    def _cc_filter_kernel(
+        Lab_ptr,
+        Counts_ptr,
+        Keep_ptr,
+        Small_ptr,
+        N_TOTAL,
+        VOL_SIZE,
+        STRIDE,
+        MIN_VOXELS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        m = offs < N_TOTAL
+        lab = tl.load(Lab_ptr + offs, mask=m, other=0).to(tl.int64)
+        b = offs // VOL_SIZE
+        fg = m & (lab > 0)
+        c_idx = b * STRIDE + tl.where(lab < STRIDE, lab, 0)
+        cnt = tl.load(Counts_ptr + c_idx, mask=fg & (lab < STRIDE), other=MIN_VOXELS)
+        is_small = fg & (cnt < MIN_VOXELS)
+        is_keep = fg & (cnt >= MIN_VOXELS)
+        tl.store(Keep_ptr + offs, is_keep, mask=m)
+        tl.store(Small_ptr + offs, is_small, mask=m)
+
+
+@torch.no_grad()
+def filter_small_cc_3d(lab: torch.Tensor, min_voxels: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Filter 26-connected components smaller than `min_voxels` with zero GPU->CPU syncs.
+
+    `lab`: `(N, D, H, W)` integer tensor where 0 is background and `1..K_b` are contiguous
+    26-connected component IDs per volume (e.g. `vc_reader.transforms.ConnectedComponents(26)`).
+    Returns `(keep_line, small)` bool tensors of shape `(N, D, H, W)`.
+    """
+    n, d, h, w = (int(v) for v in lab.shape)
+    mv = int(min_voxels)
+    if mv <= 1:
+        fg = lab > 0
+        return fg, torch.zeros_like(fg)
+    if HAS_TRITON and lab.is_cuda:
+        lab_c = lab.contiguous()
+        # Any two distinct 26-connected components cannot share a 2x2x2 cell, so
+        # K_b <= ceil(D/2)*ceil(H/2)*ceil(W/2) is an exact mathematical upper bound.
+        stride = ((d + 1) // 2) * ((h + 1) // 2) * ((w + 1) // 2) + 1
+        vol_size = d * h * w
+        n_total = n * vol_size
+        counts = torch.zeros((n, stride), dtype=torch.int32, device=lab.device)
+        keep = torch.empty((n, d, h, w), dtype=torch.bool, device=lab.device)
+        small = torch.empty((n, d, h, w), dtype=torch.bool, device=lab.device)
+        block = 1024
+        grid = (triton.cdiv(n_total, block),)
+        _cc_count_kernel[grid](lab_c, counts, n_total, vol_size, stride, BLOCK=block, num_warps=4)
+        _cc_filter_kernel[grid](
+            lab_c, counts, keep, small, n_total, vol_size, stride, MIN_VOXELS=mv, BLOCK=block, num_warps=4
+        )
+        return keep, small
+
+    line = lab > 0
+    lab_l = lab.long()
+    stride = int(lab_l.max()) + 1
+    gl = lab_l + torch.arange(n, device=lab.device).view(n, 1, 1, 1) * stride
+    size = torch.bincount(gl[line], minlength=n * stride)
+    small = line & (size[gl] < mv)
+    return line & ~small, small

@@ -18,6 +18,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.train import load_v9_c
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     HAS_TRITON,
     VALID_VIT_ATTENTION_MODES,
+    conv333_cl,
     group_norm_3d,
     phasor_demod_pool_3d,
     sample_grouped_3d_fast,
@@ -255,3 +256,93 @@ def test_huber_bisect_tensor_sign_no_graph_break():
     out_c = fn(ph, mk, ids, torch.tensor(-1.0, device="cuda", dtype=torch.float32), w)
     ref_c = solve_huber_offset_masked_fast(ph, mk, ids, -1.0, beta=0.1, sheet_weights=w)
     assert torch.allclose(out_c, ref_c, atol=1e-6)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("cin,cout,dil", [(35, 16, 1), (16, 16, 2), (16, 16, 16), (32, 32, 1)])
+def test_conv333_cl_matches_conv3d(cin, cout, dil):
+    """Forward, input, weight and bias gradients of the channels-last Triton 3x3x3 convolution against cuDNN under
+    bf16 autocast, on a non-cubic crop (bf16 rounding is the only expected difference)."""
+    torch.manual_seed(0)
+    cl = torch.channels_last_3d
+    shape = (2, cin, 20, 24, 28)
+    conv_ref = torch.nn.Conv3d(cin, cout, 3, padding=dil, dilation=dil).cuda()
+    conv_new = torch.nn.Conv3d(cin, cout, 3, padding=dil, dilation=dil).cuda()
+    conv_new.load_state_dict(conv_ref.state_dict())
+    x0 = torch.randn(shape, device="cuda", dtype=torch.bfloat16).contiguous(memory_format=cl)
+    g = torch.randn((2, cout, 20, 24, 28), device="cuda", dtype=torch.bfloat16).contiguous(memory_format=cl)
+    out = {}
+    for name, conv, fn in (("ref", conv_ref, lambda x: conv_ref(x)), ("new", conv_new, lambda x: conv333_cl(x, conv_new))):
+        x = x0.clone().requires_grad_(True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = fn(x)
+        y.backward(g)
+        out[name] = (y.float(), x.grad.float(), conv.weight.grad.float(), conv.bias.grad.float())
+    for a, b in zip(out["new"], out["ref"]):
+        assert a.shape == b.shape
+        assert ((a - b).abs().max() / b.abs().max()).item() < 2e-2
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+def test_snap_head_triton_matches_cudnn():
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import SheetSnapHead
+
+    torch.manual_seed(0)
+    cl = torch.channels_last_3d
+    ref = SheetSnapHead(32, width=16, max_turns=0.3, extra_dilations=(8, 16)).cuda()
+    torch.nn.init.normal_(ref.out_proj.weight, std=0.05)
+    new = SheetSnapHead(32, width=16, max_turns=0.3, extra_dilations=(8, 16), triton=True).cuda()
+    new.load_state_dict(ref.state_dict())
+    feat = torch.randn(1, 32, 24, 24, 24, device="cuda", dtype=torch.bfloat16).contiguous(memory_format=cl)
+    phi = torch.rand(1, 1, 24, 24, 24, device="cuda")
+    bp = torch.rand(1, 1, 24, 24, 24, device="cuda")
+    outs = []
+    for head in (ref, new):
+        f = feat.clone().requires_grad_(True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            o = head(f, phi, bp)
+        o.float().square().mean().backward()
+        outs.append((o.float(), f.grad.float(), head.far.weight.grad.float()))
+    for a, b in zip(*outs):
+        assert ((a - b).abs().max() / b.abs().max()).item() < 3e-2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_compiled_checkpoint_rope_grads_match_eager():
+    """Regression: torch.compile + checkpoint(use_reentrant=False) must preserve exact RoPE radii/angles grads."""
+    from torch.utils.checkpoint import checkpoint
+
+    from dinovol_2.model.backbone import build_backbone
+    from dinovol_2.model.dinov2_eva import _save_attention_context
+    from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import BACKBONE
+
+    torch.manual_seed(0)
+    bb = build_backbone(dict(BACKBONE, depth=1, grad_checkpointing=True)).cuda().eval()
+    blk = bb.blocks[0]
+    if blk.gamma_1 is not None:
+        blk.gamma_1.data.fill_(1.0)
+    coords = bb._get_shared_per_block_rope_coords((8, 8, 8))
+    x0 = torch.randn(2, 512 + bb.num_prefix_tokens, 480, device="cuda", dtype=torch.bfloat16) * 2.0 + 1.0
+
+    def grads(fn):
+        blk.zero_grad(set_to_none=True)
+        x = x0.clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = fn(x)
+        y.float().square().mean().backward()
+        return (
+            blk.rope_embed.radii.grad.float().clone(),
+            blk.rope_embed.angles.grad.float().clone(),
+            blk.attn.qkv.weight.grad.float().clone(),
+        )
+
+    ref = grads(lambda x: blk(x, rope_coords=coords))
+    compiled_fn = torch.compile(
+        lambda x: checkpoint(blk, x, rope_coords=coords, use_reentrant=False, context_fn=_save_attention_context)
+    )
+    got = grads(compiled_fn)
+    for name, a, b in zip(("radii", "angles", "qkv"), got, ref):
+        assert b.norm().item() > 1e-4, f"{name} ref grad unexpectedly tiny: {b.norm().item()}"
+        cos = torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()
+        rel_norm = abs(a.norm().item() - b.norm().item()) / max(b.norm().item(), 1e-8)
+        assert cos > 0.999 and rel_norm < 0.02, f"{name}: cos={cos:.5f}, rel_norm={rel_norm:.4f}"
