@@ -133,3 +133,79 @@ def test_opposed_spectrum_against_independent_windowed_fft(device, rows, cols):
     obs[0, 5, 5] = np.nan
     with pytest.raises(ValueError, match="finite"):
         P.opposed_bins(obs, aligned, device=device)
+
+
+@pytest.mark.parametrize("device", tomo.devices())
+def test_fit_stage_from_opposed_gaussian_measurements(device):
+    acq, original, _, _ = helix(256)
+    truth = dict(original, stage=dict(axis_twice=[.13, -.09], height_once=[-.08, .11]))
+    frames = np.arange(6, 120, 6)
+    views = np.c_[frames*0, frames*0, frames, frames*0+20, frames*0+16]
+    target = P.Detector(views, (24, 32))
+    source = P.Detector(views+[0, 0, 128, 2, -8], (36, 48))
+    stack = np.repeat(source.views, 9, axis=0)
+    stack[:, 2] += np.tile(np.arange(-4, 5), len(frames))
+    grid = P.Grid((64, 64, 64), (-31.5, -31.5, 0.))
+    features = np.array([[.16, 24., 31., 27., 1.3, .3, 1.4, .2, .4, 1.6],
+                         [.13, 34., 28., 31., 1.4, .0, 1.5, -.4, -.2, 1.2],
+                         [.08, 35., 36., 25., 1.4, .1, 1.4, 0., .3, 1.8]])
+
+    def measured(d):
+        plan = P.Projector(acq, truth, grid, d, device=device)
+        return plan.forward_gaussians(features, 0.)
+
+    def aligned(g):
+        return P.predict_opposed(acq, g, target, source, data, device=device)["prediction"]
+
+    y = measured(target)
+    data = measured(P.Detector(stack, (36, 48))).reshape(len(frames), 9, 36, 48)
+    initial = P.score(target, aligned(original), y, margin=2, device=device)
+    fit = P.fit_opposed_stage(acq, original, target, source, initial["shifts"], initial["accepted"], limit=.25)
+    assert fit["used"] == len(frames) and not fit["at_limit"]
+    assert fit["rms_after"] < .1*fit["rms_before"]
+    for key in ("axis_twice", "height_once"):
+        np.testing.assert_allclose(fit["geometry"]["stage"][key], truth["stage"][key], atol=.005)
+    final = P.score(target, aligned(fit["geometry"]), y)
+    assert final["rms"] < .05*initial["rms"]
+
+
+def test_opposed_stage_uses_row_clock_bounds_masks_and_angular_rank():
+    acq, g, target, source = helix(128, sign=-1)
+    g["row_time"] = -.035
+    g["stage"] = dict(axis_twice=[-.1, .04], height_once=[.02, .03])
+    course = acq["scans"][0]["stretches"][0]["angle_deg"]
+    course += .3*np.sin(np.arange(128)/11.)
+
+    def phase(d):
+        v = d.views
+        t = v[:, 2] + g["row_time"]*(v[:, 3]+(d.shape[1]-64)*.5)
+        return np.deg2rad(np.interp(t, np.arange(128), course))
+
+    a, b = phase(target), phase(source)
+    dy = .11*(np.cos(a)-np.cos(b)) - .07*(np.sin(a)-np.sin(b))
+    dx = .17*(np.cos(2*a)+np.cos(2*b)) + .09*(np.sin(2*a)+np.sin(2*b))
+    shifts = np.c_[dy, dx]
+    shifts[1] = np.nan
+
+    def fit(ok=(True, False, True), limit=.25, **kw):
+        return P.fit_opposed_stage(acq, g, target, source, shifts, ok, limit=limit, **kw)
+
+    out = fit()
+    assert out["used"] == 2 and out["rms_after"] < 1.e-12
+    np.testing.assert_allclose(out["geometry"]["stage"]["height_once"], [.13, -.04], atol=1.e-12)
+    np.testing.assert_allclose(out["geometry"]["stage"]["axis_twice"], [.07, .13], atol=1.e-12)
+    assert g["stage"]["axis_twice"] == [-.1, .04]
+    short = fit(limit=.05)
+    assert short["at_limit"] and max(map(abs, short["changes"].values())) <= .05
+    with pytest.raises(ValueError, match="angular coverage"):
+        fit([False, False, True])
+    with pytest.raises(ValueError, match="non-finite"):
+        fit([True, True, True])
+    with pytest.raises(ValueError, match="no accepted"):
+        fit([False]*3)
+    with pytest.raises(ValueError, match="invalid"):
+        fit(huber=0.)
+    with pytest.raises(ValueError, match="accepted mask"):
+        fit([True, False])
+    with pytest.raises(ValueError, match="opposing"):
+        P.fit_opposed_stage(acq, g, target, target, shifts, [True, False, True], limit=.25)

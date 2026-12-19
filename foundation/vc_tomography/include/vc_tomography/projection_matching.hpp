@@ -272,6 +272,23 @@ struct PositionError {
     double correlation = 0;
     bool accepted = false;
 };
+
+struct OpposedStageFit {
+    Geometry geometry;  // candidate only, validate on independent measurements
+    std::map<std::string, double> changes;
+    std::size_t used = 0;
+    double rms_before = 0, rms_after = 0;  // training shift lengths in the linear model
+    bool at_limit = false;
+};
+
+// Fit the first vertical and second horizontal harmonics of stage motion
+// from phase-corrected opposing predictions on training exposures. Use
+// score(..., margin >= 2).positions in target order. Rejected registrations
+// are ignored. Both the component limit and radial Huber threshold use pixels.
+OpposedStageFit fit_opposed_stage(const Acquisition&, const Geometry&, const Detector& target,
+                                  const Detector& source, std::span<const PositionError> positions,
+                                  double limit, double huber = .25, int iterations = 10);
+
 // Gradient and negative Hessian of the gradient-image correlation at zero
 // displacement, in detector pixel coordinates (row, col, rr, rc, cc).
 // Add these across the desired windows BEFORE locating the common peak.

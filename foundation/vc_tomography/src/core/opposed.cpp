@@ -3,6 +3,8 @@
 #include "common/projector_fourier_plan.hpp"
 #include "common/projector_plan.hpp"
 #include "common/staged.hpp"
+#include "core/exposure_pose.hpp"
+#include "core/matching_controls.hpp"
 #include "cpu/each.hpp"
 #include <Eigen/LU>
 #include <cmath>
@@ -212,6 +214,17 @@ struct LocalMap {
             if (!std::isfinite(v)) throw Error("predict_opposed: non-finite source interpolation");
     }
 };
+
+void check_windows(const Acquisition& acq, const Geometry& g, const Detector& target, const Detector& source) {
+    check_geometry(acq, g);
+    check_detector(acq, target);
+    check_detector(acq, source);
+    if (acq.scans.size() != 1 || target.views.size() != source.views.size())
+        throw Error("opposed views: expected one source block per target in a single scan");
+    for (auto* d : {&source, &target})
+        if (d->col_step != 1 || d->row_step != 1 || d->row_samples != 1 || d->col_samples != 1 || d->time_samples != 1)
+            throw Error("opposed views: use unbinned native detector positions");
+}
 }  // namespace
 }  // namespace kernel::opposed
 
@@ -219,14 +232,7 @@ OpposedPrediction predict_opposed(const Acquisition& acq, const Geometry& g, con
                                   const Detector& source, int frames, std::span<const float> values,
                                   const OpposedOptions& opt, Device dev) {
     if (dev == Device::CUDA && !cuda_available()) throw Error("projector: CUDA unavailable");
-    kernel::check_geometry(acq, g);
-    kernel::check_detector(acq, target);
-    kernel::check_detector(acq, source);
-    if (acq.scans.size() != 1 || target.views.size() != source.views.size())
-        throw Error("predict_opposed: expected one source block per target in a single scan");
-    for (auto* d : {&source, &target})
-        if (d->col_step != 1 || d->row_step != 1 || d->row_samples != 1 || d->col_samples != 1 || d->time_samples != 1)
-            throw Error("predict_opposed: use unbinned native detector positions");
+    kernel::opposed::check_windows(acq, g, target, source);
     if (frames < 7 || frames % 2 == 0 || source.pixels() > PTRDIFF_MAX / sizeof(float) / frames ||
         values.size() != source.pixels()*frames)
         throw Error("predict_opposed: expected an odd stack of at least seven source frames per view");
@@ -247,6 +253,73 @@ OpposedPrediction predict_opposed(const Acquisition& acq, const Geometry& g, con
     kernel::opposed::LocalMap map{acq, g, target, source, opt, frames, (target.rows-1)/opt.tile_rows+1,
                                   (target.cols-1)/opt.tile_cols+1};
     map.gather(dev, values, result);
+    return result;
+}
+
+OpposedStageFit fit_opposed_stage(const Acquisition& acq, const Geometry& g, const Detector& target,
+                                  const Detector& source, std::span<const PositionError> positions,
+                                  double limit, double huber, int iterations) {
+    kernel::opposed::check_windows(acq, g, target, source);
+    if (positions.size() != target.views.size()) throw Error("opposed stage: expected one shift per target");
+    if (!(limit > 0 && std::isfinite(limit) && huber > 0 && std::isfinite(huber)) || iterations < 1)
+        throw Error("opposed stage: invalid limit, Huber threshold or iteration count");
+
+    const auto angle = [&](const Detector& d, std::size_t i) {
+        const auto& v = d.views[i];
+        return kernel::exposure_pose(acq, g, v, v.row+.5*(d.rows-1), 0.).angle;
+    };
+    // Columns follow the sorted order of Controls. Reversing the source
+    // flips its column displacement and preserves its row displacement.
+    const std::map<std::string, double> bounds{
+        {"stage.axis_twice_cos", limit}, {"stage.axis_twice_sin", limit},
+        {"stage.height_once_cos", limit}, {"stage.height_once_sin", limit}};
+    struct Observation {
+        Eigen::Matrix<double, 2, 4> design;
+        Eigen::Vector2d shift;
+    };
+    std::vector<Observation> rows;
+    rows.reserve(positions.size());
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        if (!positions[i].accepted) continue;
+        const double a = angle(target, i), b = angle(source, i);
+        if (!(std::cos(a-b) < 0)) throw Error("opposed stage: expected opposing views");
+        auto& r = rows.emplace_back();
+        r.shift << positions[i].row, positions[i].col;
+        if (!r.shift.allFinite()) throw Error("opposed stage: non-finite accepted shift");
+        r.design << 0., 0., std::cos(a)-std::cos(b), std::sin(a)-std::sin(b),
+                    std::cos(2*a)+std::cos(2*b), std::sin(2*a)+std::sin(2*b), 0., 0.;
+    }
+    if (rows.empty()) throw Error("opposed stage: no accepted registrations");
+    const Eigen::Vector4d zero = Eigen::Vector4d::Zero();
+    Eigen::Vector4d x = zero;
+    for (int it = 0; it < iterations; ++it) {
+        Eigen::Matrix4d normal = Eigen::Matrix4d::Zero();
+        Eigen::Vector4d rhs = zero;
+        for (const auto& r : rows) {
+            const double length = (r.shift - r.design*x).norm();
+            const double weight = length > huber ? huber/length : 1.;
+            normal.noalias() += weight*r.design.transpose()*r.design;
+            rhs.noalias() += weight*r.design.transpose()*r.shift;
+        }
+        Eigen::FullPivLU<Eigen::Matrix4d> lu(normal);
+        if (!lu.isInvertible() || !(lu.rcond() > 1.e-10))
+            throw Error("opposed stage: insufficient angular coverage");
+        // Solve for the entire correction on each robust reweighting.
+        x = limit*kernel::bounded_step(normal, rhs/limit, zero);
+    }
+    const kernel::Controls controls{acq, g, bounds, x/limit};
+    OpposedStageFit result;
+    result.geometry = controls.at(controls.offset);
+    kernel::check_geometry(acq, result.geometry);
+    result.changes = controls.changes(controls.offset);
+    result.at_limit = controls.offset.lpNorm<Eigen::Infinity>() >= 1.-1.e-12;
+    result.used = rows.size();
+    for (const auto& r : rows) {
+        result.rms_before += r.shift.squaredNorm();
+        result.rms_after += (r.shift - r.design*x).squaredNorm();
+    }
+    result.rms_before = std::sqrt(result.rms_before/result.used);
+    result.rms_after = std::sqrt(result.rms_after/result.used);
     return result;
 }
 

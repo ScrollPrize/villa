@@ -201,6 +201,46 @@ response, apply the phase twice to an aligned opposed prediction and once to an
 object prediction. Use the phase alone for the opposed check, as the measured
 source already includes propagation and detector blur.
 
+### Checking periodic motion after phase correction
+
+A small pooled phase residual can hide shifts that reverse with rotation angle.
+Measure individual registrations and check their signed offsets by angle and height.
+For training windows with approximately opposing beams and small detector distortion,
+`projection::fit_opposed_stage` proposes a correction to the shared stage motion.
+It leaves the constant axis position, encoder rates, row clock and detector response
+fixed. The proposal uses a first-order model in native detector pixels.
+
+At the centre row of each window let `a` and `b` be the target and source angles
+at their respective shutter times. For the source use the middle frame of its stack.
+The predicted displacement in rows is the **difference** of the vertical stage
+displacements at `a` and `b`. The displacement in columns is the **sum** of horizontal
+axis movements because the source was reversed. The fit uses sine and cosine of the
+angle for height and twice the angle for the horizontal axis. A radial Huber weight
+acts on each registration. A single angle or other rank-deficient coverage cannot
+determine all four coefficients.
+
+```python
+def stage_candidate(acq, geometry, target, source, blocks, observed, phase, physical):
+    # Use training pairs only. phase comes from fit_phase above.
+    pred = P.predict_opposed(acq, geometry, target, source, blocks)["prediction"]
+    camera = dict(physical, distance_m=0., delta_beta=0.)
+    op = P.detector_response(pred.shape[-2:], **camera, **phase)
+    aligned = op.apply(op.apply(pred))
+    stat = P.score(target, aligned, observed, margin=2, min_correlation=.5)
+    return P.fit_opposed_stage(acq, geometry, target, source, stat["shifts"],
+                               stat["accepted"], limit=.25, huber=.25)
+```
+
+The C++ function takes the `positions` member of `PredictionScore`. Only accepted
+registrations enter the small host solve. `limit` bounds each coefficient change
+in pixels, and `at_limit` flags a constrained solution. `rms_before` and `rms_after`
+describe training shifts under the linear approximation. Evaluate `geometry` by
+running the full ray mapping again on reserved pairs. Include different heights,
+report the registration success count, compare shift magnitudes on common matches
+and score unregistered intensities on **all** targets. A stage harmonic can absorb
+other errors over a limited range of the helix. Check transfer before applying it
+beyond the fitted range.
+
 ### Varying the phase across one detector
 
 Use `phase_profile` in place of `column_phase` when the residual phase varies with column.

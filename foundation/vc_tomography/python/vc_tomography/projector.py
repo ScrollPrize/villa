@@ -174,6 +174,24 @@ def predict_opposed(acq, geometry, target, source, data, *, tile=(16, 64),
                                             tile, position_tolerance, angle_tolerance, device)
 
 
+def fit_opposed_stage(acq, geometry, target, source, shifts, accepted, *, limit, huber=.25, iterations=10):
+    """Propose periodic stage corrections from training-only opposed registrations.
+
+    Pass the native windows used by predict_opposed and the shifts and
+    accepted arrays from score(..., margin=2) after correcting detector
+    phase. Shifts are (row, column) from prediction to observation.
+    Fit the two vertical once-per-turn and two horizontal twice-per-turn
+    coefficients. Limit bounds each change in pixels. The Huber threshold
+    is on 2D shift length. RMS values describe the linearized training
+    residual. Validate the candidate geometry by re-predicting independent
+    exposures before use, especially at heights outside the fit.
+    """
+    return _core.projection_fit_opposed_stage(acquisition(acq), _text(geometry), target, source,
+                                               np.ascontiguousarray(shifts, dtype=np.float64),
+                                               np.ascontiguousarray(accepted, dtype=bool),
+                                               limit, huber, iterations)
+
+
 def opposed_bins(observed, aligned, *, frequency=(.015, .26), min_coherence=.2, device="auto"):
     """Accumulate training spectra for fit_column_phase from paired intensity windows.
 

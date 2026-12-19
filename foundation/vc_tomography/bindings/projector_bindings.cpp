@@ -393,6 +393,34 @@ void bind_projector(nb::module_& m) {
     }, "acquisition"_a, "parameters"_a, "target"_a, "source"_a, "data"_a, "tile"_a,
        "position_tolerance"_a, "angle_tolerance"_a, "device"_a);
 
+    using Mask = nb::ndarray<const bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+    m.def("projection_fit_opposed_stage", [](const Acquisition& a, const std::string& text,
+            const Detector& target, const Detector& source, Table shifts, Mask accepted,
+            double limit, double huber, int iterations) {
+        const auto n = target.views.size();
+        py::require(shifts.shape(0) == n && shifts.shape(1) == 2 && accepted.shape(0) == n,
+                    "opposed stage: expected (views, 2) shifts and (views,) accepted mask");
+        OpposedStageFit fit;
+        std::string parameters;
+        {
+            nb::gil_scoped_release release;
+            std::vector<PositionError> positions(n);
+            for (std::size_t i = 0; i < n; ++i)
+                positions[i] = {shifts(i,0), shifts(i,1), 0., accepted(i)};
+            fit = fit_opposed_stage(a, parse_geometry(a, text), target, source, positions, limit, huber, iterations);
+            parameters = geometry_json(a, fit.geometry);
+        }
+        nb::dict result;
+        result["geometry"] = py::json_loads(parameters);
+        result["changes"] = fit.changes;
+        result["used"] = fit.used;
+        result["rms_before"] = fit.rms_before;
+        result["rms_after"] = fit.rms_after;
+        result["at_limit"] = fit.at_limit;
+        return result;
+    }, "acquisition"_a, "parameters"_a, "target"_a, "source"_a, "shifts"_a, "accepted"_a,
+       "limit"_a, "huber"_a, "iterations"_a);
+
     m.def("projection_opposed_bins", [](py::HostIn observed, py::HostIn aligned, std::array<double,2> frequency,
                                         double min_coherence, const std::string& device) {
         py::require(observed.ndim() == 3 && py::shape_of(observed) == py::shape_of(aligned) &&
