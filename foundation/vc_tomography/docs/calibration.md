@@ -333,6 +333,34 @@ Trajectory and registration errors can bias the estimate. The spread describes v
 matches that can share frames. The uncertainty of the median may differ.
 See `row_time.measured` for the source, patch count, spread and delay.
 
+For a separate check that uses only periodic beam fluctuations, supply log levels
+in unobstructed bands of **one scan** to `calibration::fit_beam_phase` in
+`vc_tomography/calibration/refill.hpp` or its Python binding. Take consecutive
+frames, keep all bands at the same columns, and use the pulse interval from
+this recording. The centres are zero-based indices on the original stored
+detector. For split readout, keep each band within one half.
+
+```python
+from vc_tomography.geometry import fit_beam_phase
+
+clock = fit_beam_phase(log_levels, band_centres, n_rows, period_s, raster_s,
+                       rows_from_middle=False)
+if clock["usable"]:
+    fixed_row_time = clock["delay_s"] / period_s  # frames per row for the projector
+```
+
+The fit removes a linear trend by centring first differences and measures
+phase at up to 64 harmonics strictly below Nyquist. Each harmonic has its
+own unknown complex amplitude. The common time slope maximizes coherent
+power within one frame of readout. The full series and both halves must all
+peak inside that interval, explain at least half the spectral power across
+bands, and have mean harmonic power at least three times the white noise
+level estimated from total variation energy. Band centres must span at least
+half the readout and the two delays must agree to 0.05 frame across it.
+These are screening heuristics. Check sensitivity to the pulse interval,
+partial illumination and aliasing. Agreement across halves cannot exclude
+common bias. This opt-in estimator leaves the default calibration unchanged.
+
 The sign gives the reading direction. Values are per stored row even with `--reduce` or `--bin`.
 To override the measurement, use `--row-time-us US` or `--set row_time_us=US` on the reconstruction command.
 Joint calibration compares stretches acquired in the same rotation direction with a common frame period.

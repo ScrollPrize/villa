@@ -488,6 +488,23 @@ void bind_calibration(nb::module_& m) {
        "function_tolerance"_a = 1e-7, "gradient_tolerance"_a = 1e-12, "parameter_tolerance"_a = 1e-12,
        "Ceres scalar Huber fit of y = A x; duplicate entries add. Fixed indices have explicit values; unused columns are frozen. "
        "Returns parameters, y - prediction, final sqrt robust weights, rank and Ceres diagnostics; check usable before using a fit.");
+    m.def("calibration_fit_beam_phase", [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> x,
+                                          const std::vector<double>& centres, int rows, double period, double raster, bool middle) {
+        if (x.shape(1) != centres.size()) throw nb::value_error("beam phase: need one centre per band");
+        BeamPhase fit;
+        { nb::gil_scoped_release release; fit = fit_beam_phase({x.data(), x.size()}, centres, rows, period, raster, middle); }
+        nb::dict d;
+        d["delay_s"] = fit.delay_s;
+        d["early_s"] = fit.early_s;
+        d["late_s"] = fit.late_s;
+        d["disagreement_frames"] = fit.disagreement_frames;
+        d["usable"] = fit.usable;
+        d["coherence"] = fit.coherence;
+        d["power_ratio"] = fit.power_ratio;
+        d["frequency_hz"] = nb::cast(fit.frequency_hz);
+        d["harmonic_delay_s"] = nb::cast(fit.harmonic_delay_s);
+        return d;
+    }, "levels"_a, "centres"_a, "n_rows"_a, "period_s"_a, "raster_s"_a, "rows_from_middle"_a = false);
     m.def("calibration_fit_refill_shots", [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> x,
                                              double T, double E, int pre, bool rows_from_middle) {
         RefillSolution s;

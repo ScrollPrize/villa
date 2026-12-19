@@ -1,9 +1,24 @@
 #pragma once
 #include <cmath>
 #include <limits>
+#include <span>
 #include "vc_tomography/calibration/solve.hpp"
 
 namespace vc_tomography::calibration {
+// Relative phases of periodic beam fluctuations in unobscured detector bands.
+// delay_s is signed seconds per stored row. The two halves are independent
+// checks of repeatability, not confidence bounds on the common estimate.
+struct BeamPhase {
+    double delay_s = 0, coherence = 0, power_ratio = 0;
+    double early_s = 0, late_s = 0, disagreement_frames = 0;
+    bool usable = false;
+    std::vector<double> frequency_hz, harmonic_delay_s;
+};
+// Row-major log levels [consecutive frames, bands]. centres are stored
+// detector row indices, raster_s is the period of the pulse train.
+BeamPhase fit_beam_phase(std::span<const double> levels, std::span<const double> centres,
+                         int n_rows, double period_s, double raster_s, bool rows_from_middle = false);
+
 struct RefillSolution : FitSummary {
     // Signed seconds/row, positive decay [s], first shot offset [s], raster [s],
     // four spatial amplitude coefficients, then one amplitude per shot.

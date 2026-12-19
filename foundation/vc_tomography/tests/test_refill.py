@@ -2,7 +2,43 @@
 import numpy as np
 import pytest
 from vc_tomography import _core
-from vc_tomography.geometry import fit_refill_shots
+from vc_tomography.geometry import fit_beam_phase, fit_refill_shots
+
+
+@pytest.mark.parametrize("middle", [False, True])
+@pytest.mark.parametrize("sign", [-1, 0, 1])
+def test_beam_phase_without_assumed_waveform(sign, middle):
+    rows, period, raster = 1024, .02, .25
+    centres = np.arange(15.5, rows, 32)
+    r = centres - .5*(rows-1)
+    delay = sign * period * (.76 if not middle else 1.52) / rows
+    t = np.arange(2401)[:, None]*period + delay*(np.abs(r) if middle else r)
+    phase = 2*np.pi*t/raster
+    levels = (np.sin(phase+.1) + .5*np.cos(3*phase) - .3*np.sin(6*phase-1.7)
+              + .0005*r + .01*t + np.random.default_rng(45).normal(0, .04, t.shape))
+    fit = fit_beam_phase(levels, centres, rows, period, raster, middle)
+    assert fit["usable"] and fit["coherence"] > .99
+    for key in ("delay_s", "early_s", "late_s"):
+        assert abs(fit[key] - delay) * rows / period < .01
+    assert fit["frequency_hz"] == [4, 8, 12, 16, 20, 24]
+    assert len(fit["harmonic_delay_s"]) == 6
+    if sign:
+        levels[1200:] = levels[1200:, ::-1] if not middle else 0
+        assert not fit_beam_phase(levels, centres, rows, period, raster, middle)["usable"]
+
+
+def test_beam_phase_requires_signal_and_support():
+    rows = np.arange(32)
+    def fit(x, centres=rows, raster=.25):
+        return fit_beam_phase(x, centres, len(rows), .02, raster)
+    x = np.random.default_rng(182).normal(size=(500, len(rows)))
+    assert not fit(x)["usable"]
+    assert not fit(x*0)["usable"]
+    assert not fit(np.sin(np.arange(500)[:, None]*.16*np.pi + rows[:10]*.01), rows[:10])["usable"]
+    for bad in (lambda: fit(x, rows[1:]), lambda: fit(x, rows-1), lambda: fit(x, raster=.04),
+                lambda: fit(x[:4]), lambda: fit(x*np.nan), lambda: fit(x, rows*0)):
+        with pytest.raises(Exception, match="beam phase"):
+            bad()
 
 
 def refill(sign=1, missing=False, noise=2e-5, shots=18, from_middle=False, readout=.6):

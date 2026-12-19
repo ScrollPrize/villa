@@ -71,6 +71,21 @@ def map_displacement(m, c, v):
     return eu.reshape(c.shape)[()], ev.reshape(c.shape)[()]
 
 
+def fit_beam_phase(levels, centres, n_rows, period_s, raster_s, rows_from_middle=False):
+    """Infer signed seconds per row from periodic beam fluctuations in this scan.
+
+    Pass log intensities for consecutive frames by unobstructed band, each
+    band's zero-based centre in stored rows, the full detector height, frame
+    period and pulse repetition interval. For centre-out readout keep each
+    band on one side of the centre. Check usable, early_s and late_s before
+    using delay_s / period_s as a fixed projector row_time. This is a
+    repeatability check, not a bound on systematic timing error.
+    """
+    from . import _core
+    return _core.calibration_fit_beam_phase(np.ascontiguousarray(levels, dtype=np.float64),
+                                            list(centres), n_rows, period_s, raster_s, rows_from_middle)
+
+
 def fit_refill_shots(x, n_rows, T, E, pre, rows_from_middle=False):
     """Fit exposure-integrated beam dips in C++; return parameters and Ceres diagnostics.
     Insufficient shots, invalid noise and unusable fits return None. Unavailable
