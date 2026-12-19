@@ -938,6 +938,8 @@ def run_block_inference(
     tta_axes: Sequence[int],
     tta_batch_size: int | None,
     roi_bounds: tuple[int, int, int, int] | None = None,
+    compact_reader_cpu: bool = False,
+    fused_reader_mps: bool = False,
 ) -> None:
     """Forward nonempty flat patches and feed their weighted probabilities."""
 
@@ -947,7 +949,22 @@ def run_block_inference(
         if device.type == "cuda"
         else nullcontext()
     )
-    with torch.inference_mode(), autocast:
+    reader_context = nullcontext()
+    if compact_reader_cpu and fused_reader_mps:
+        raise ValueError("Select only one Reader V3 backend")
+    if compact_reader_cpu:
+        from vesuvius.ink_detection.inference.compact_reader_cpu import compact_reader
+
+        if device.type != "cpu" or not isinstance(model, TargetModel):
+            raise ValueError("Expected a single Reader V3 model on CPU")
+        reader_context = compact_reader(model)
+    elif fused_reader_mps:
+        from vesuvius.ink_detection.inference.fused_reader_mps import fused_reader
+
+        if device.type != "mps" or tta_axes:
+            raise ValueError("Use MPS without mirror TTA for fused Reader V3")
+        reader_context = fused_reader(model)
+    with torch.inference_mode(), autocast, reader_context:
         for images_BCZYX, metadata in loader:
             # The dataset records occupancy on raw patches; normalized all-zero
             # input is not a valid signal for this skip.
@@ -1442,6 +1459,8 @@ def infer_single_zarr(
                 tta_axes=tta_axes,
                 tta_batch_size=args.tta_batch_size,
                 roi_bounds=roi_bounds,
+                compact_reader_cpu=getattr(args, "compact_reader_cpu", False),
+                fused_reader_mps=getattr(args, "fused_reader_mps", False),
             )
             accumulator.flush_remaining()
         else:
@@ -1720,7 +1739,34 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--compile-mode", default="reduce-overhead")
     parser.add_argument("--no-compile", dest="compile_model", action="store_false")
     parser.set_defaults(compile_model=True)
+    parser.add_argument(
+        "--compact-reader-cpu",
+        action="store_true",
+        help="Run Reader V3 in smaller blocks on CPU. Requires --no-compile.",
+    )
+    parser.add_argument(
+        "--fused-reader-mps",
+        action="store_true",
+        help="Experimental Reader V3 pooling on macOS (arm64) with PyTorch 2.15.0. "
+        "Requires --device mps --no-compile and 17 x 384 x 384 tiles.",
+    )
     args = parser.parse_args(argv)
+    if args.fused_reader_mps:
+        from vesuvius.ink_detection.inference.fused_reader_mps import validate_options
+
+        if args.compact_reader_cpu:
+            parser.error("Select only one Reader V3 backend")
+        try:
+            validate_options(args)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.compact_reader_cpu:
+        from vesuvius.ink_detection.inference.compact_reader_cpu import validate_options
+
+        try:
+            validate_options(args)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if args.prefetch_factor <= 0:
@@ -1751,6 +1797,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if hasattr(torch, "set_float32_matmul_precision"):
         torch.set_float32_matmul_precision("high")
     configured = configure_model(args)
+    if args.fused_reader_mps and (configured.input_depth, configured.patch_size) != (17, 384):
+        raise ValueError("--fused-reader-mps requires 17 x 384 x 384 tiles")
     prepared_model, device = prepare_model_for_inference(
         configured.model,
         gpu_ids=args.gpu_ids,
