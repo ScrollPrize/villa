@@ -10,6 +10,28 @@
 #include "core/gaussian_gram.hpp"
 #include "vc_tomography/projection_matching.hpp"
 #include "vc_tomography/gaussians.hpp"
+#include "vc_tomography/detector_response.hpp"
+
+static bool check_profile_in_place() {
+    using namespace vc_tomography;
+    const FilterContext c{76., 0., 2.4e-6, 15, 80};
+    const FilterParams p{{{"delta_beta", "0"}}};
+    DetectorResponseField field(c, p, {{2., "1:-0.21:0:0"}, {50., "1:0.12:0:0"}}, Device::CPU, 0., 7);
+    std::vector<float> x(3 * c.det_rows * c.det_cols), y(x.size());
+    x[300] = 1.f;
+    x[1802] = .3f;
+    field.apply(x, y);
+    if (x == y) return false;
+    field.apply(x, x);
+    if (x != y) return false;
+    x.pop_back();
+    try {
+        field.apply(x, x);
+    } catch (const Error&) {
+        return true;
+    }
+    return false;
+}
 
 static bool check_gram(const vc_tomography::projection::Acquisition& a,
                        const vc_tomography::projection::Geometry& restored,
@@ -207,6 +229,7 @@ static bool repeated_exposure() {
 
 int main() {
     using namespace vc_tomography::projection;
+    if (!check_profile_in_place()) return 1;
     // Squared errors (g - 3)^2 and (g - 1)^2 meet at g = 2.
     const std::array<double, 4> sparse{9, -3, -3, 1}, dense{1, -1, -1, 1};
     const auto mix = fit_projection_gains(sparse, dense, {}, .1);

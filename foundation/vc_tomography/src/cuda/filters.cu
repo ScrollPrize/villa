@@ -1,7 +1,11 @@
 #include "cuda_utils.cuh"
+#include "../common/response_columns.hpp"
 #include "vc_tomography/filters.hpp"
 
 namespace vc_tomography::cuda {
+
+void filter_columns(response::Gather op, std::size_t rows) { each(rows * op.width, op); }
+void filter_columns(response::Blend op, std::size_t rows) { each(rows * op.width, op); }
 
 namespace {
 template <int R>

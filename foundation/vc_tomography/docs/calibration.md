@@ -116,6 +116,17 @@ the number of distortion modes fitted.
 An explicit `--order 3` selects the previous cubic fit. `--radial-map` and `--share-detector-with`
 keep their usual meanings.
 
+For calibration confined to one acquisition, supply only its master and leave detector
+sharing and external reference registration disabled. An opposing view in a helix samples
+a different detector row at the same object height. Use both measured poses and row times
+when matching these views. Retain the reported rank and uncertainty diagnostics.
+
+The command above does not reserve test exposures. For an independent prediction check,
+make the split before fitting, including any frames used for initialization or interpolation.
+See [predicting unseen exposures](projector.md#reconstruct-refine-and-predict-unseen-exposures)
+and [column-dependent phase](projector.md#varying-the-phase-across-one-detector).
+Evaluate independently acquired surface models only after freezing the scan-derived geometry.
+
 #### BM18 helical pair
 
 ```bash

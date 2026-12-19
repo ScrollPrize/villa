@@ -172,6 +172,53 @@ Jacobian before and after optimization. Include vertical as well as horizontal f
 The bounded problem can have local minima. Check performance on a separate validation set
 before fixing parameters for a held-out comparison.
 
+### Varying the phase across one detector
+
+Use `phase_profile` in place of `column_phase` when the residual phase varies with column.
+Each knot pairs a strictly increasing column coordinate in the original detector image
+with a lobe string in the format above. The first pixel centre has coordinate zero.
+For a cropped input, set `first_column` to the original coordinate of its leftmost pixel.
+The following values illustrate the interface. Fit each acquisition independently.
+
+```python
+from vc_tomography import projector as P
+
+profile = [(159.5, "1:-0.2:0:0/0.4:1.2:1.7:0.8"),
+           (479.5, "1:-0.1:0:0/0.3:1.0:1.5:0.8")]
+options = dict(energy_kev=76., distance_m=0., pixel_size_m=8e-6, delta_beta=0.,
+               phase_profile=profile, first_column=64, phase_halo=48)
+predict = P.detector_response((64, 512), **options)
+correct = P.detector_response((64, 512), reverse_phase=True, **options)
+# Frames have shape (..., 64, 512) and dtype float32.
+predicted_intensity = predict.apply(simulated_intensity)
+corrected_intensity = correct.apply(measured_intensity)
+```
+
+In C++, include `vc_tomography/detector_response.hpp` and construct a
+`vc_tomography::DetectorResponseField` with a `FilterContext`, shared `FilterParams`,
+a vector of `PhaseKnot` pairs and a `Device`. Both backends take contiguous host spans
+of complete frames in `apply(input, output)`. The spans may be identical. Reuse a plan
+across calls and keep one plan per concurrent call.
+
+The operator linearly blends the filtered **intensities** at the two enclosing knots
+and holds the nearest response outside the profile. Each local FFT includes up to
+`phase_halo` extra real columns on each side before symmetric FFT padding. Compare with
+`phase_halo` equal to the input width when selecting a margin. Include real margins
+at the edges of a crop as well. A constant profile uses one full-width filter.
+
+`reverse_phase=True` conjugates the phase of each filter. This is an approximate
+correction for a spatially varying response. It keeps any propagation and blur gains,
+so use zero distance, zero blur and no MTF table for a phase-only correction. Check
+positivity before taking a logarithm. For a reconstruction test, correct training
+intensities in native detector coordinates, reconstruct and apply the forward response
+to simulated intensities. Keep the withheld measured intensities unchanged.
+
+An opposed pair constrains the **sum** of the two local phases after horizontal reversal.
+When pooling mirror-related columns, assigning the mean to both sides is a symmetry
+assumption. Check it against unused angles and heights of the same helix. Record residuals
+by detector region as well as the pooled score. This test alone cannot separate a common
+phase ramp from an axis error or recover the difference between the two phases.
+
 ## Native interface
 
 ```cpp
@@ -1255,8 +1302,12 @@ detector errors for each acquisition, since improving one can worsen the other.
 ## Reconstruct, refine and predict unseen exposures
 
 Split **whole exposures** before computing any geometry or intensity correction from projection pixels.
-Use a separate calibration acquisition, or exclude test frames and the support of any registration
-patches that touch them. With several tiles, consider withholding the corresponding angles in every tile.
+For a single-scan test, start from that acquisition's metadata and its own training exposures.
+Exclude all test frames and the support of any registration or interpolation that touches them
+from axis initialization, row timing, map and response fits, reconstruction and refinement.
+Keep any reference volume, pose or detector model learned from another scan out of that process.
+For an evaluation across independently calibrated tiles, consider withholding the corresponding
+angles in every tile.
 Keep a validation set for selecting bounds, iteration counts, preprocessing and voxel size. Only after
 those choices are frozen should the final test images be read.
 

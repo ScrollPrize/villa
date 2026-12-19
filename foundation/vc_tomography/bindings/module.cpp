@@ -10,6 +10,7 @@
 #include "vc_tomography/fourier.hpp"
 #include "vc_tomography/ghbp.hpp"
 #include "vc_tomography/filters.hpp"
+#include "vc_tomography/detector_response.hpp"
 #include "vc_tomography/tomo.hpp"
 #include <nanobind/stl/function.h>
 #include "vc_tomography/sino.hpp"
@@ -272,6 +273,12 @@ std::string to_text(nb::handle v) {
     if (nb::isinstance<nb::bool_>(v)) return nb::cast<bool>(v) ? "1" : "0";
     if (nb::isinstance<nb::str>(v)) return nb::cast<std::string>(v);
     return nb::cast<std::string>(nb::str(v));
+}
+
+FilterParams response_params(nb::dict params) {
+    FilterParams p;
+    for (auto [key, value] : params) p.values[nb::cast<std::string>(key)] = to_text(value);
+    return p;
 }
 
 // [{"type": "paganin", "delta_beta": 1000}, ...]
@@ -1357,11 +1364,32 @@ NB_MODULE(_core, m) {
              "Prepare a StripFilter with full detector maps and a post-filter crop at both row edges.")
         .def_prop_ro("info", &PyFourierFilter::info);
 
+    nb::class_<DetectorResponseField>(m, "DetectorResponseField")
+        .def("apply", [](DetectorResponseField& field, HostIn stack) {
+            require(stack.ndim() >= 2 && stack.shape(stack.ndim()-2) == std::size_t(field.rows()) &&
+                        stack.shape(stack.ndim()-1) == std::size_t(field.cols()),
+                    "detector response: stack must end in the configured (rows, columns)");
+            auto out = new_array(shape_of(stack));
+            {
+                nb::gil_scoped_release nogil;
+                field.apply({stack.data(), stack.size()}, {out.data(), out.size()});
+            }
+            return out;
+        }, "stack"_a.noconvert());
+    m.def("projection_response_field",
+          [](int h, int w, double energy, double distance, double pixel, nb::dict params, int padding,
+             const std::string& device, const std::vector<PhaseKnot>& knots, double first, int halo, bool reverse) {
+              const auto p = response_params(params);
+              const FilterContext context{energy, distance, pixel, h, w};
+              nb::gil_scoped_release nogil;
+              return std::make_unique<DetectorResponseField>(context, p, knots, parse_device(device, true),
+                                                              first, halo, padding, reverse);
+          });
+
     m.def("projection_response",
           [](int h, int w, double energy, double distance, double pixel, nb::dict params, int padding,
              const std::string& device) {
-              FilterParams p;
-              for (auto [key, value] : params) p.values[nb::cast<std::string>(key)] = to_text(value);
+              const auto p = response_params(params);
               nb::gil_scoped_release nogil;
               return PyFourierFilter(detector_response_spec({energy, distance, pixel, h, w}, p, padding), device);
           });

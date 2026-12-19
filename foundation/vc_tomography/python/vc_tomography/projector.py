@@ -147,7 +147,8 @@ def fit_column_phase(bins, *, start, lower, upper):
 
 
 def detector_response(shape, *, energy_kev, distance_m, pixel_size_m, delta_beta, sigma=0., mtf=None,
-                      column_phase=None, phase_cutoff=None, padding=16, device="auto"):
+                      column_phase=None, phase_cutoff=None, padding=16, device="auto",
+                      phase_profile=None, first_column=0., phase_halo=48, reverse_phase=False):
     """Reusable first-order phase contrast and detector blur on native transmission windows.
 
     Call .apply(transmission) on float32 windows of shape (..., rows, columns).
@@ -157,6 +158,14 @@ def detector_response(shape, *, energy_kev, distance_m, pixel_size_m, delta_beta
     Phase tapers from phase_cutoff (default 0.3 cycles/pixel) to zero at Nyquist.
     The response assumes a single material and a common propagation distance.
     Symmetric padding extends the window, so include real margins for edge measurements.
+
+    For position-dependent phase, supply phase_profile as increasing (stored column,
+    column_phase) pairs. Set first_column to the detector column of the window's
+    first pixel. The response interpolates filtered intensities and holds each end
+    constant outside the profile. phase_halo supplies extra real columns for each
+    local FFT. Set it to the window width for a full-width reference calculation.
+    reverse_phase conjugates each phase for approximate correction. It retains the
+    propagation and blur gains, so use zero distance and sigma for phase alone.
     """
     params = dict(delta_beta=delta_beta, sigma=sigma)
     if mtf is not None:
@@ -166,6 +175,12 @@ def detector_response(shape, *, energy_kev, distance_m, pixel_size_m, delta_beta
     if phase_cutoff is not None:
         params["phase_cutoff"] = phase_cutoff
     h, w = shape
+    if phase_profile is not None:
+        return _core.projection_response_field(h, w, energy_kev, distance_m, pixel_size_m, params,
+                                               padding, device, list(phase_profile), first_column,
+                                               phase_halo, reverse_phase)
+    if first_column != 0 or phase_halo != 48 or reverse_phase:
+        raise ValueError("first_column, phase_halo and reverse_phase require phase_profile")
     return _core.projection_response(h, w, energy_kev, distance_m, pixel_size_m, params, padding, device)
 
 

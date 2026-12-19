@@ -466,6 +466,64 @@ def test_invalid_detector_phase(params):
         P.detector_response((16, 32), energy_kev=76., distance_m=0., pixel_size_m=2.4e-6, delta_beta=0., **params)
 
 
+@pytest.mark.parametrize("device", tomo.devices())
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("halo", [9, 200])
+def test_detector_phase_profile(device, reverse, halo):
+    h, w = 15, 103
+    rng = np.random.default_rng(273)
+    x = rng.uniform(.4, 1.1, (2, 3, h, w)).astype("f")
+    settings = dict(energy_kev=76., distance_m=.2, pixel_size_m=8e-6, delta_beta=600.,
+                    sigma=.8, padding=7, phase_cutoff=.26)
+    offsets = [-.22, .42, -.36]
+    columns = [101.5, 143., 193.125]
+
+    def phase(dx):
+        return f"1:{dx}:0:0/.33:{dx*.5}:1.4:.7"
+
+    profile = list(zip(columns, map(phase, offsets)))
+    op = P.detector_response((h, w), **settings, phase_profile=profile, first_column=100,
+                             reverse_phase=reverse, phase_halo=halo, device=device)
+    # Evaluate each constant response independently on its real support.
+    expected = np.zeros_like(x, dtype="d")
+    for i, dx in enumerate(offsets):
+        weight = np.interp(np.arange(w) + 100., columns, np.eye(3)[i])
+        support = np.flatnonzero(weight)
+        lo, hi = max(0, support[0] - halo), min(w, support[-1] + 1 + halo)
+        local = P.detector_response((h, hi-lo), **settings, column_phase=phase(-dx if reverse else dx),
+                                    device="cpu")
+        y = local.apply(np.ascontiguousarray(x[..., lo:hi]))
+        expected[..., lo:hi] += y * weight[lo:hi]
+    np.testing.assert_allclose(op.apply(x), expected, atol=4.e-6, rtol=2.e-6)
+    np.testing.assert_allclose(op.apply(x[0, 0]), expected[0, 0], atol=4.e-6, rtol=2.e-6)
+    with pytest.raises(ValueError, match="configured"):
+        op.apply(x.reshape(6, w, h))
+
+
+@pytest.mark.parametrize("device", tomo.devices())
+def test_phase_profile_endpoints_and_constant_response(device):
+    a, b = "1:0.4:0:0", "1:-0.2:0:0"
+    x = np.random.default_rng(8).normal(size=(4, 14, 74)).astype("f")
+    kw = dict(energy_kev=76., distance_m=0., pixel_size_m=2.4e-6, delta_beta=0., device=device)
+    ref = P.detector_response(x.shape[1:], **kw, column_phase=a).apply(x)
+    for knots in [[(12, a)], [(8, a), (30, a), (60, a)], [(-50, b), (-22, a)], [(75, a), (110, b)]]:
+        op = P.detector_response(x.shape[1:], **kw, phase_profile=knots, phase_halo=0)
+        np.testing.assert_array_equal(op.apply(x), ref)
+        assert op.apply(x[:0]).shape == x[:0].shape
+
+
+def test_phase_profile_rejects_invalid_configuration():
+    a = "1:0.4:0:0"
+    kw = dict(energy_kev=76., distance_m=0., pixel_size_m=2.4e-6, delta_beta=0., device="cpu")
+    for cfg in [dict(phase_profile=[]), dict(phase_profile=[(0, a), (0, a)]),
+                dict(phase_profile=[(1, a), (0, a)]), dict(phase_profile=[(np.nan, a)]),
+                dict(phase_profile=[(1, a)], first_column=np.inf), dict(phase_profile=[(2, a)], phase_halo=-1),
+                dict(column_phase=a, phase_profile=[(1, a)]), dict(phase_profile=[(-8, "bad"), (-3, a)]),
+                dict(reverse_phase=True), dict(first_column=1), dict(phase_halo=6)]:
+        with pytest.raises(ValueError):
+            P.detector_response((10, 40), **kw, **cfg)
+
+
 def test_detector_response_rejects_invalid_physics():
     kw = dict(pixel_size_m=2.396e-6, distance_m=.25, energy_kev=76., delta_beta=1000.)
     for change in (dict(energy_kev=0.), dict(distance_m=-1.), dict(padding=0), dict(delta_beta=np.nan),
