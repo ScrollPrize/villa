@@ -2,7 +2,26 @@ find_package(Threads REQUIRED)
 find_package(CURL 7.65 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(BLOSC REQUIRED IMPORTED_TARGET blosc)
-pkg_check_modules(BLOSC2 REQUIRED IMPORTED_TARGET blosc2>=2.13)
+# On Windows, Blosc2's own CMake package is used when it is installed. MSYS2's blosc2 3.9
+# pkg-config file defines no prefix to relocate, so pkgconf reports its include directory
+# as the MSYS path /ucrt64/include, which a native Windows CMake cannot open.
+set(VC_READER_BLOSC2_CMAKE_PACKAGE OFF)
+if(WIN32)
+    find_package(Blosc2 CONFIG QUIET)
+    if(TARGET Blosc2::blosc2_shared)
+        # Static-only installs define a placeholder shared target with no exported configurations.
+        get_target_property(_vc_reader_blosc2_configs Blosc2::blosc2_shared IMPORTED_CONFIGURATIONS)
+        if(_vc_reader_blosc2_configs AND Blosc2_VERSION VERSION_GREATER_EQUAL 2.13)
+            set(VC_READER_BLOSC2_CMAKE_PACKAGE ON)
+        endif()
+    endif()
+endif()
+if(VC_READER_BLOSC2_CMAKE_PACKAGE)
+    set(_vc_reader_blosc2 Blosc2::blosc2_shared)
+else()
+    pkg_check_modules(BLOSC2 REQUIRED IMPORTED_TARGET blosc2>=2.13)
+    set(_vc_reader_blosc2 PkgConfig::BLOSC2)
+endif()
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
 find_package(SQLite3 3.24 REQUIRED)
@@ -90,7 +109,7 @@ target_compile_features(vc_reader_native PUBLIC cxx_std_20)
 target_include_directories(vc_reader_native PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../include>
     $<INSTALL_INTERFACE:include>)
-target_link_libraries(vc_reader_native PUBLIC vc_reader::thinning vc_reader::headers CURL::libcurl PkgConfig::BLOSC PkgConfig::BLOSC2 PkgConfig::ZSTD PkgConfig::LZ4
+target_link_libraries(vc_reader_native PUBLIC vc_reader::thinning vc_reader::headers CURL::libcurl PkgConfig::BLOSC ${_vc_reader_blosc2} PkgConfig::ZSTD PkgConfig::LZ4
     SQLite::SQLite3 vc_delta3d::vc_delta3d ZLIB::ZLIB vc_reader::volcomp vc_reader::sftp Threads::Threads nlohmann_json::nlohmann_json
     PRIVATE vc_reader::catalog TIFF::TIFF PNG::PNG JPEG::JPEG)
 
