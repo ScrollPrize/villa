@@ -1,0 +1,86 @@
+{
+  "schema": "savage-v8in-pherc0841-resource-quiescence/1",
+  "status": "PAUSED_DURABLE_CHECKPOINT_NO_ACTIVE_WORKER",
+  "timestamp_utc": "2026-11-27T09:21:31Z",
+  "controller_session": {
+    "exit_code": 130,
+    "pause_boundary": "immediately after atomic ascending_replay tile 24 commit (overall validated pair 89) and before the next worker launch",
+    "controller_active": false,
+    "worker_subprocess_active": false,
+    "model_process_active": false,
+    "final_controller_receipt_exists": false
+  },
+  "checkpoint": {
+    "attempt_root": "/workspace/scratch/66c951800dcb/recovery_run/independent_confirmation/v8_ph841_holdout/sharded_attempt_v1",
+    "completed_validated_pairs": 89,
+    "artifact_files": 178,
+    "pass_counts": {
+      "ascending": 32,
+      "descending": 32,
+      "ascending_replay": 25,
+      "descending_replay": 0
+    },
+    "last_completed": {
+      "pass_name": "ascending_replay",
+      "tile_index": 24,
+      "output_file_sha256": "64c445958e3811c92b534edf2570db7cb01783e912b4e190e00fc389ef7bbf36",
+      "receipt_sha256": "6337b5117453bc39e59db0b213366d9090c3b1c60c2a46a9dea2d1fa5164d5ee"
+    },
+    "tree_manifest_sha256": "6bb4a48e42d1c5fd7be999c903d5487dfa5d9d5181d82deaa968cd2583842d36",
+    "validated_row_chain_sha256": "957bea3510d40f986b4da2708a5af77133ac4175943f93f5c26e7cc9257ccba5",
+    "maximum_worker_rss_kib": 2299120,
+    "orphan_pairs": 0,
+    "temporary_or_preview_files": 0,
+    "unexpected_files": 0,
+    "partial_outputs_accepted_as_evidence": false
+  },
+  "artifact_state": {
+    "producer_freeze_sha256": "cc9deb81ac749984ad9629d5f6d4b18d82c3cd6617a6d38e7609abd413f9c9db",
+    "worker_sha256": "24bbfbab3855fddaca1f2f4f591ea521c4e4e897ddc197aaaa17e47966b783ca",
+    "controller_sha256": "4c368919b13eba7894316b5a7792d2b3144a58758e3311df4c4a52996ba587b7",
+    "aggregator_sha256": "532f72c3ac976a68356705168e05f013d27c4cb1bbdfa7e644754a3d976a9ab1",
+    "independent_verifier_sha256": "1febd361fe2d3a860cd2f2355ae07a966a4cc24e3e509b122b45676f0472a955",
+    "plan_sha256": "16bd2b459c80b1ce27fc8a5cd8bfd8763b86e1350d7236099b625751b405e078",
+    "render_sha256": "de5f3d8444a4824cbf477a26442e89e107da5506d4a05b8a2387453f3ea2b294",
+    "render_verification_sha256": "998296fa5ef56995b7d9f745d060d01c7fbed2c6479b38ddb9cfc78046313ccb",
+    "weight_sha256": "3b94548d7f9ba9f99bc4b0ad8cafcec6d42585c06304e1bd11e47b5d0f88c4cd",
+    "weight_provenance_sha256": "825652e48d1fa4a6845e5046eb467880b399e5911e76d07819add1e72844896f"
+  },
+  "quiescence_evidence": {
+    "unified_execution_session_closed": true,
+    "session_exit_code": 130,
+    "weight_fuser_pids": [],
+    "weight_open_handles_detected": false,
+    "checkpoint_tree_revalidated_after_exit": true,
+    "checkpoint_files_modified_during_quiescence_validation": false
+  },
+  "resource_snapshot": {
+    "memory_total_bytes": 10451427328,
+    "memory_available_bytes": 4659527680,
+    "minimum_render_gate_available_bytes": 4294967296,
+    "memory_gate_passed": true,
+    "load_1m": 1.88,
+    "maximum_render_gate_load_1m": 9.0,
+    "load_gate_passed": true
+  },
+  "resume_policy": {
+    "resume_authorized_now": false,
+    "required_release": "explicit post-render release from root or PHerc1203 pipeline gate",
+    "resume_action": "rehash producer freeze and code, revalidate all 89 exact pairs, require frozen memory/load preflight, then continue at ascending_replay tile 25 without overwrite or recomputation"
+  },
+  "target_access": {
+    "attempted": false,
+    "bytes_read": 0,
+    "rendered": false,
+    "inference_run": false
+  },
+  "spend_usd": 0.0,
+  "claim_boundaries": {
+    "heldout_control_complete": false,
+    "quality_metrics_computed": false,
+    "heldout_gate_passed": false,
+    "target_evidence": false,
+    "submission_ready": false,
+    "automated_letter_claim": false
+  }
+}

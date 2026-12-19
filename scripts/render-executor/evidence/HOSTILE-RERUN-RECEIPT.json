@@ -1,0 +1,17 @@
+{
+  "schema": "pherc1203-hostile-rerun-receipt/v1",
+  "validator": "validate_postrender_opaque_v2amended.py",
+  "validator_sha256": "3e1c4c2b77feefec42d082144e2c1ccfe9f9563133705a6dcdafccfe9c9d5a4d",
+  "test": "test_postrender_hostile_v2amended.py (minimal adaptation of test_postrender_hostile.py: module name, validator filename references, executor-contract filename reference)",
+  "baseline_passed": true,
+  "hostile_cases": 70,
+  "hostile_blocked": 70,
+  "all_hostile_blocked": true,
+  "real_target_files_opened": 0,
+  "pixel_or_array_libraries_imported": false,
+  "executor_contract_sha256": "3fbf7e5759fe67491a8ec5cbfa5dd9382d407da50e7c5e3048ff422ca75b5f1f",
+  "full_receipt_sha256_in_run_dir": "dc335fbfad09dd9b0b98a6020876c527e8d33c44a6c7e5846d6dbafcea46273d",
+  "run_method": "Suite is fully synthetic (build_fixture creates fake workspaces under a temp dir; no real assets needed, no target files opened). Run in a /tmp copy of the amended-gate files as the unprivileged user 'nobody' with system python3, exit 0, output: baseline PASS, hostile 70/70 BLOCKED.",
+  "root_caveat": "Run as root (this VM's agent user), BOTH the original suite against the original validator AND the re-bound suite fail the baseline with exactly ['BWRAP_CURRENT_USER_CANNOT_WRITE','FINAL_BWRAP_CURRENT_USER_CANNOT_WRITE'] \u2014 root can write /usr/bin/bwrap regardless of mode bits. Identical failure on the unmodified original proves this is an environment (uid=0) artifact, not a rebinding regression. As an unprivileged user the re-bound baseline passes.",
+  "cases_ran": "all 70 hostile cases + baseline (synthetic fixtures only)"
+}

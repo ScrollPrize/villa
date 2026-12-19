@@ -1,0 +1,21 @@
+{
+  "completed_utc": "2026-12-14T02:54:10Z",
+  "denied_inet_attempts": 0,
+  "environment_ld_preload": "/root/scrolls/pherc1203-render-2026-12-09/build/amended-gate-v3/deny_inet_network.so",
+  "guard_enforced": true,
+  "guard_log_path": "runs/pherc1203_v5_authorized_run/network_guard.log",
+  "guard_log_sha256": "45b2bcad6de031fdabf9b0bff80921dddf475b240ca61fcd1a1a195cff207b74",
+  "guard_so_path": "build/amended-gate-v3/deny_inet_network.so",
+  "guard_so_sha256": "14b6d4950aa3b477c76f5d84be5d3b50c6b8f1516d207d829896008f47c6d824",
+  "loaded_pids": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "network_namespace": false,
+  "renderer_pid": 2,
+  "schema": "savage-render-network-audit/v1",
+  "started_utc": "2026-12-14T02:54:09Z",
+  "successful_inet_connections": 0
+}
