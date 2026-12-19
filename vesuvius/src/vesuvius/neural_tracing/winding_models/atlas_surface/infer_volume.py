@@ -134,6 +134,9 @@ def load_atlas_checkpoint(
         vit_attention_mode=attn_mode,
         decoder_96_only=bool(cfg.get("decoder_96_only", False)),
         ct_norm=ct_norm,
+        phase_snap_width=int(cfg.get("phase_snap_width", 0)),
+        phase_snap_max_turns=float(cfg.get("phase_snap_max_turns", 0.3)),
+        phase_snap_extra_dilations=tuple(cfg.get("phase_snap_extra_dilations", ())),
     ).to(device)
 
     raw_sd = ck.get("ema_model") if (use_ema and ck.get("ema_model")) else ck.get("model", ck)
@@ -184,6 +187,8 @@ def predict_tile_batch(
     Q = out["Q"].float()  # (B, 5, S, S, S)
     if "base_96" in out and "phasor_delta_96" in out:
         phi_96_ref = (out["base_96"].float() + out["phasor_delta_96"].float())[:, 0]
+        if "snap_192" in out:  # the sheet snap head corrects phi_192 only: carry its correction into the 96^3 phase
+            phi_96_ref = phi_96_ref + torch.nn.functional.avg_pool3d(out["snap_192"].float(), 2, 2)[:, 0]
         phi_192 = out["phi_192"].float()[:, 0] if emit_tifxyz else None
     elif "phi_192" in out:
         phi_192 = out["phi_192"].float()[:, 0]

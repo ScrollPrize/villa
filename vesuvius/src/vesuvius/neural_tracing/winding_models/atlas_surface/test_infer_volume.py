@@ -785,3 +785,25 @@ def test_normalize_ct_and_infer_training_parity(tmp_path):
 
 
 
+
+
+def test_load_atlas_checkpoint_with_sheet_snap_head_and_stored_phase(tmp_path):
+    """A checkpoint with the sheet snap head loads with its head, and the stored 96^3 phase carries the snap correction."""
+    torch.manual_seed(0)
+    cfg = {"side": 32, "pooled_phasor_grid": 8, "pooled_phasor_max_turns": 0.55, "vit_attention_mode": "plane_axial_g3",
+           "channels_last_3d": False, "phase_snap_width": 4, "phase_snap_max_turns": 0.3}
+    net = AtlasV9Model(init_backbone="none", pooled_phasor_grid=8, vit_attention_mode="plane_axial_g3", phase_snap_width=4)
+    torch.nn.init.normal_(net.heads["snap"].out_proj.weight, std=0.5)  # a non-zero correction
+    ckpt_path = tmp_path / "snap.pt"
+    torch.save({"step": 1, "cfg": cfg, "ema_model": net.state_dict()}, ckpt_path)
+
+    model, _ = IV.load_atlas_checkpoint(ckpt_path, torch.device("cpu"))
+    assert "snap" in model.heads
+    ct = np.random.default_rng(0).integers(20, 220, size=(1, 32, 32, 32), dtype=np.uint8)
+    tile = IV.predict_tile_batch(model, ct, torch.device("cpu"), use_bf16=False)
+    with torch.no_grad():
+        out = model(torch.from_numpy(ct)[:, None])
+    snap96 = torch.nn.functional.avg_pool3d(out["snap_192"].float(), 2, 2)[0, 0]
+    pre96 = (out["base_96"].float() + out["phasor_delta_96"].float())[0, 0]
+    assert float(snap96.abs().max()) > 1e-3
+    assert np.allclose(tile["phi_96"][0], (pre96 + snap96).numpy(), atol=1e-5)

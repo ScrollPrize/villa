@@ -34,6 +34,7 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     ConvGNSiLU3d,
     ConvGNSiLUConv3d,
+    conv333_cl,
     convert_conv3d_to_channels_last_3d,
     patch_fast_channel_norm,
     patch_fast_vit_attention,
@@ -106,6 +107,10 @@ def normalize_ct(
 # Shared 5-ch traceless symmetric orientation tensor Q = n n^T - (1/3) I helpers
 # Packing order (100% ZYX): (q_zz, q_yy, q_zy, q_zx, q_yx), with q_xx = -(q_zz + q_yy)
 # ---------------------------------------------------------------------------
+
+
+FIBER_CHANNELS = 12  # P(H) logit, P(V) logit, Q of the H axis (5), Q of the V axis (5)
+FIBER_V2_CHANNELS = 15  # + P(H body) logit, P(V body) logit, P(any fibre centerline) logit
 
 
 def normal_to_Q(n_zyx: torch.Tensor, *, channel_dim: int = 1) -> torch.Tensor:
@@ -389,8 +394,8 @@ def align_phase_circular_3d(
 # ---------------------------------------------------------------------------
 
 
-def _proj1x1(in_ch: int, out_ch: int) -> ConvGNSiLU3d:
-    return ConvGNSiLU3d(nn.Conv3d(in_ch, out_ch, 1, bias=False), nn.GroupNorm(8, out_ch), nn.SiLU())
+def _proj1x1(in_ch: int, out_ch: int, groups: int = 8) -> ConvGNSiLU3d:
+    return ConvGNSiLU3d(nn.Conv3d(in_ch, out_ch, 1, bias=False), nn.GroupNorm(groups, out_ch), nn.SiLU())
 
 
 class PixelShuffle3dBandHead(nn.Module):
@@ -454,9 +459,11 @@ class CleanTrilinearDecoder(nn.Module):
         widths: tuple[int, int, int, int] = DECODER_WIDTHS,
         *,
         decoder_96_only: bool = False,
+        ctx_48: bool = False,
+        ctx_96: bool = False,
     ):
         super().__init__()
-        c3, c2, c1, c0 = widths  # (256, 128, 64, 32)
+        c3, c2, c1, c0 = widths  # (256, 128, 64, 32 or 64)
         self.decoder_96_only = bool(decoder_96_only)
         self.tokens_proj = _proj1x1(480, c3)
         self.bottom1 = Block(c3, c3)
@@ -465,15 +472,19 @@ class CleanTrilinearDecoder(nn.Module):
         self.proj_24 = _proj1x1(c3, c2)
         self.skip2_proj = _proj1x1(128, c2)
         self.block_48 = Block(2 * c2, c2)
+        self.ctx_48 = DilatedResBlock(c2, d1=1, d2=2, zero_init=True) if ctx_48 else None
 
         self.proj_48 = _proj1x1(c2, c1)
         self.skip1_proj = _proj1x1(64, c1)
         self.block_96 = Block(2 * c1, c1)
+        self.ctx_96 = DilatedResBlock(c1, d1=2, d2=4, zero_init=True) if ctx_96 else None
 
         if not self.decoder_96_only:
-            self.proj_96 = _proj1x1(c1, c0)
-            self.skip0_proj = _proj1x1(32 + 1, c0)
-            self.block_192 = Block(2 * c0, c0)
+            # Keep 4 channels per GN group when widening c0 (e.g. 64 -> 16 groups) so 32-ch warm-start merges exact.
+            g0 = c0 // 4 if (c0 > 32 and c0 % 4 == 0) else 8
+            self.proj_96 = _proj1x1(c1, c0, groups=g0)
+            self.skip0_proj = _proj1x1(32 + 1, c0, groups=g0)
+            self.block_192 = Block(2 * c0, c0, groups=g0)
 
     def forward(
         self,
@@ -490,10 +501,13 @@ class CleanTrilinearDecoder(nn.Module):
         up_48 = trilinear_upsample_3d(self.proj_24(y_24), (d // 4, h // 4, w // 4))
         s2 = self.skip2_proj(skips[2])
         y_48 = self.block_48(torch.cat((up_48, s2), dim=1))
+        if self.ctx_48 is not None:
+            y_48 = self.ctx_48(y_48)
 
         def _stage_96(a: torch.Tensor, s1_raw: torch.Tensor) -> torch.Tensor:
             up = trilinear_upsample_3d(self.proj_48(a), (d // 2, h // 2, w // 2))
-            return self.block_96(torch.cat((up, self.skip1_proj(s1_raw)), dim=1))
+            y = self.block_96(torch.cat((up, self.skip1_proj(s1_raw)), dim=1))
+            return self.ctx_96(y) if self.ctx_96 is not None else y
 
         def _stage_192(a: torch.Tensor, s0_raw: torch.Tensor, ct_in: torch.Tensor) -> torch.Tensor:
             up = trilinear_upsample_3d(self.proj_96(a), (d, h, w))
@@ -666,6 +680,158 @@ class PooledPhasorHead(nn.Module):
             return trilinear_upsample_3d(knots_smooth, (d // 2, h // 2, w // 2))
 
 
+class SheetSnapHead(nn.Module):
+    """Full-resolution phase correction that lets each integer level surface follow its own sheet.
+
+    The pooled phasor refinement varies on its `grid`³ lattice (about 12 voxels per cell at 192³), coarser than the
+    sheet spacing, so it cannot bend an integer surface onto one sheet without moving its neighbours. This head sees the
+    192³ decoder features, the current phase as `(cos 2πφ, sin 2πφ)` and the band probability (both detached) through
+    three 3³ convolutions (dilation 1, 2, 4: a 15-voxel window, about one sheet spacing), and returns a correction of at
+    most `max_turns` wraps. Its last layer starts at zero, so a model gains the head without changing its outputs.
+    `extra_dilations` appends further residual 3³ convolutions (e.g. (8, 16) widens the window to 63 voxels).
+    `triton` runs the 3³ convolutions through `triton_kernels.conv333_cl` on CUDA (same weights, ~1.7x faster than
+    cuDNN at 192³ with 16 channels; results differ by bf16 rounding only).
+    """
+
+    def __init__(self, channels: int, width: int = 16, max_turns: float = 0.3, extra_dilations: tuple[int, ...] = (),
+                 triton: bool = False):
+        super().__init__()
+        self.triton = bool(triton)
+        if not (math.isfinite(max_turns) and max_turns > 0):
+            raise ValueError("SheetSnapHead max_turns must be finite and positive")
+        self.max_turns = float(max_turns)
+        self.inp = nn.Conv3d(channels + 3, width, 3, padding=1)
+        self.mid = nn.Conv3d(width, width, 3, padding=2, dilation=2)
+        self.far = nn.Conv3d(width, width, 3, padding=4, dilation=4)
+        if extra_dilations:
+            self.extra = nn.ModuleList(nn.Conv3d(width, width, 3, padding=int(d), dilation=int(d)) for d in extra_dilations)
+        self.out_proj = nn.Conv3d(width, 1, 1)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, feat: torch.Tensor, phi: torch.Tensor, bp: torch.Tensor) -> torch.Tensor:
+        ang = math.tau * phi.detach().float()
+        x = torch.cat([feat, ang.cos().to(feat.dtype), ang.sin().to(feat.dtype), bp.detach().to(feat.dtype)], dim=1)
+        conv = conv333_cl if (self.triton and x.is_cuda) else (lambda t, layer: layer(t))
+        x = F.silu(conv(x, self.inp))
+        x = x + F.silu(conv(x, self.mid))
+        x = x + F.silu(conv(x, self.far))
+        for layer in getattr(self, "extra", ()):
+            x = x + F.silu(conv(x, layer))
+        return self.max_turns * torch.tanh(self.out_proj(x).float())
+
+
+class FiberHead(ConvGNSiLUConv3d):
+    """Fibre head: 3³ conv, GroupNorm + SiLU, then `extra_dilations` residual 3³ convolutions `x + silu(conv(x))`, then
+    the 1x1 output conv (`FIBER_CHANNELS`). Same state_dict keys as the plain `ConvGNSiLUConv3d` head (0, 1, 3), plus
+    `extra.*`. The residual layers start at zero, so a trained head gains them without changing its outputs, and its
+    old parameters come first in `parameters()` (a resumed optimizer state lines up with them)."""
+
+    def __init__(self, channels: int, extra_dilations: tuple[int, ...] = ()):
+        super().__init__(
+            nn.Conv3d(channels, channels, 3, padding=1, bias=False),
+            nn.GroupNorm(8, channels),
+            nn.SiLU(),
+            nn.Conv3d(channels, FIBER_CHANNELS, 1),
+            fp32_out=True,
+        )
+        if extra_dilations:
+            self.extra = nn.ModuleList(
+                nn.Conv3d(channels, channels, 3, padding=int(d), dilation=int(d)) for d in extra_dilations
+            )
+            for layer in self.extra:
+                nn.init.zeros_(layer.weight)
+                nn.init.zeros_(layer.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.hidden(x)
+        for layer in getattr(self, "extra", ()):
+            y = y + F.silu(layer(y))
+        return self.project(y)
+
+
+class DilatedResBlock(nn.Module):
+    """Residual pair of dilated 3³ convolutions with fused GroupNorm+SiLU."""
+
+    def __init__(self, channels: int, d1: int = 2, d2: int = 4, *, zero_init: bool = False):
+        super().__init__()
+        self.c1 = ConvGNSiLU3d(
+            nn.Conv3d(channels, channels, 3, padding=int(d1), dilation=int(d1), bias=False),
+            nn.GroupNorm(8, channels),
+            nn.SiLU(),
+        )
+        self.c2 = ConvGNSiLU3d(
+            nn.Conv3d(channels, channels, 3, padding=int(d2), dilation=int(d2), bias=False),
+            nn.GroupNorm(8, channels),
+            nn.SiLU(),
+        )
+        if zero_init:
+            # Zero GN affine on the second layer -> exact identity residual at step 0 with non-zero grad at step 1.
+            nn.init.zeros_(self.c2[1].weight)
+            nn.init.zeros_(self.c2[1].bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.c2(self.c1(x))
+
+
+class FiberDecoder(nn.Module):
+    """Parallel multi-scale fibre decoder that shares `y_96`, `skip1`, `skip0` and `ct_std` without
+    sharing the 32-ch `block_192` sheet bottleneck.
+
+    Runs a dilated context stage at 96³ (~50+ vx RF at 192³ on top of `skip1`/`y_96`) and fuses with
+    full-resolution `skip0 + ct_std` at 192³ (gradient-checkpointed by default so batch=3 fits in 80 GB).
+    Outputs `FIBER_V2_CHANNELS` (15): H/V centerline logits (0,1), H/V axis Q (2:7, 7:12),
+    H/V dense body logits (12,13), and O_h-invariant any-fibre centerline logit (14).
+    """
+
+    def __init__(
+        self,
+        c1: int = 64,
+        skip1_ch: int = 64,
+        skip0_ch: int = 32,
+        *,
+        width_96: int = 64,
+        width_192: int = 32,
+        out_channels: int = FIBER_V2_CHANNELS,
+        checkpoint_192: bool = True,
+    ):
+        super().__init__()
+        self.checkpoint_192 = bool(checkpoint_192)
+        self.y96_proj = _proj1x1(c1, width_96)
+        self.skip1_proj = _proj1x1(skip1_ch, width_96)
+        self.block_96 = Block(2 * width_96, width_96)
+        self.ctx_96 = DilatedResBlock(width_96, d1=2, d2=4)
+
+        self.proj_96 = _proj1x1(width_96, width_192)
+        self.skip0_proj = _proj1x1(skip0_ch + 1, width_192)
+        self.block_192 = Block(2 * width_192, width_192)
+        self.out_proj = nn.Conv3d(width_192, out_channels, 1)
+        with torch.no_grad():
+            self.out_proj.bias.zero_()
+            for idx in (0, 1, 12, 13, 14):
+                if idx < out_channels:
+                    self.out_proj.bias[idx] = -2.0
+
+    def _stage_192(self, h96: torch.Tensor, skip0: torch.Tensor, ct_std: torch.Tensor) -> torch.Tensor:
+        up = trilinear_upsample_3d(self.proj_96(h96), ct_std.shape[2:])
+        s0 = self.skip0_proj(torch.cat((skip0, ct_std.to(skip0.dtype)), dim=1))
+        h192 = self.block_192(torch.cat((up, s0), dim=1))
+        return self.out_proj(h192)
+
+    def forward(
+        self,
+        y_96: torch.Tensor,
+        skip1: torch.Tensor,
+        skip0: torch.Tensor,
+        ct_std: torch.Tensor,
+    ) -> torch.Tensor:
+        h96 = self.block_96(torch.cat((self.y96_proj(y_96), self.skip1_proj(skip1)), dim=1))
+        h96 = self.ctx_96(h96)
+        if self.checkpoint_192 and torch.is_grad_enabled():
+            return checkpoint(self._stage_192, h96, skip0, ct_std, use_reentrant=False)
+        return self._stage_192(h96, skip0, ct_std)
+
+
 class AtlasV9Model(nn.Module):
     """Full-cube Atlas v14 winding surface model (192³ and slim 96³ decoder variants)."""
 
@@ -677,10 +843,22 @@ class AtlasV9Model(nn.Module):
         pooled_phasor_grid: int = 0,
         pooled_phasor_max_turns: float = 0.55,
         widths: tuple[int, int, int, int] = DECODER_WIDTHS,
+        decoder_ctx_48: bool = False,
+        decoder_ctx_96: bool = False,
+        extra_vit_blocks: int = 0,
         vit_attention_mode: str = "full",
         freeze_down_projection: bool = False,
         decoder_96_only: bool = False,
         ct_norm: str = DEFAULT_CT_NORM,
+        phase_snap_width: int = 0,
+        phase_snap_max_turns: float = 0.3,
+        phase_snap_extra_dilations: tuple[int, ...] = (),
+        phase_snap_triton: bool = False,
+        fiber_head: bool = False,
+        fiber_extra_dilations: tuple[int, ...] = (),
+        fiber_decoder: bool = False,
+        fiber_decoder_checkpoint: bool = True,
+        fiber_out_channels: int = FIBER_CHANNELS,
     ):
         super().__init__()
         self.grad_checkpointing = bool(grad_checkpointing)
@@ -696,17 +874,38 @@ class AtlasV9Model(nn.Module):
         self.widths = tuple(int(v) for v in widths)
         c3, c2, c1, c0 = self.widths
 
-        # Base DINOvol with fused Triton LayerNormNd ("auto")
+        # Base DINOvol with fused Triton LayerNormNd ("auto"), optionally extended with zero-init EvaBlocks.
+        self._base_vit_depth = int(BACKBONE["depth"])
+        self.extra_vit_blocks = int(extra_vit_blocks)
+        if self.extra_vit_blocks < 0:
+            raise ValueError(f"extra_vit_blocks must be >= 0, got {extra_vit_blocks}")
         bb_cfg = dict(
             BACKBONE,
+            depth=self._base_vit_depth + self.extra_vit_blocks,
             deeper_embed_norm_backend="auto",
             grad_checkpointing=self.grad_checkpointing,
         )
         self.backbone = build_backbone(bb_cfg)
         if str(init_backbone).lower() == "dinovol":
-            self.backbone.load_state_dict(base_backbone_weights(), strict=True)
+            if self.extra_vit_blocks == 0:
+                self.backbone.load_state_dict(base_backbone_weights(), strict=True)
+            else:
+                missing, unexpected = self.backbone.load_state_dict(base_backbone_weights(), strict=False)
+                bad_missing = [
+                    k for k in missing
+                    if not (k.startswith("blocks.") and int(k.split(".")[1]) >= self._base_vit_depth)
+                ]
+                if bad_missing or unexpected:
+                    raise RuntimeError(f"Unexpected backbone mismatch: missing={bad_missing}, unexpected={unexpected}")
         elif str(init_backbone).lower() != "none":
             raise ValueError(f"Unsupported init_backbone={init_backbone!r}; expected 'dinovol' or 'none'")
+        if self.extra_vit_blocks > 0:
+            with torch.no_grad():
+                for blk in self.backbone.blocks[self._base_vit_depth :]:
+                    if getattr(blk, "gamma_1", None) is not None:
+                        blk.gamma_1.zero_()
+                    if getattr(blk, "gamma_2", None) is not None:
+                        blk.gamma_2.zero_()
         patch_fused_rms_norm(self.backbone)
         patch_fast_channel_norm(self.backbone)
         self.vit_attention_mode = str(vit_attention_mode).lower().strip()
@@ -730,16 +929,19 @@ class AtlasV9Model(nn.Module):
         self.decoder = CleanTrilinearDecoder(
             widths=self.widths,
             decoder_96_only=self.decoder_96_only,
+            ctx_48=bool(decoder_ctx_48),
+            ctx_96=bool(decoder_ctx_96),
         )
 
         self.heads = nn.ModuleDict()
         head_ch = c1 if self.decoder_96_only else c0
+        q_hid = head_ch if self.decoder_96_only else min(head_ch, 32)
         self.heads["band"] = PixelShuffle3dBandHead(c1) if self.decoder_96_only else nn.Conv3d(c0, 1, 1)
         self.heads["Q"] = ConvGNSiLUConv3d(
-            nn.Conv3d(head_ch, head_ch, 3, padding=1, bias=False),
-            nn.GroupNorm(8, head_ch),
+            nn.Conv3d(head_ch, q_hid, 3, padding=1, bias=False),
+            nn.GroupNorm(8, q_hid),
             nn.SiLU(),
-            nn.Conv3d(head_ch, 5, 1),
+            nn.Conv3d(q_hid, 5, 1),
             fp32_out=True,
         )
         self.heads["phi_24"] = nn.Conv3d(c3, 1, 1, bias=False)
@@ -752,6 +954,40 @@ class AtlasV9Model(nn.Module):
             self.heads["phasor"] = PooledPhasorHead(
                 head_ch, grid=pooled_phasor_grid, max_turns=pooled_phasor_max_turns,
             )
+        if int(phase_snap_width) > 0:
+            if not pooled_phasor_grid or self.decoder_96_only:
+                raise ValueError("phase_snap_width needs pooled_phasor_grid and the 192³ decoder")
+            self.heads["snap"] = SheetSnapHead(
+                head_ch, width=int(phase_snap_width), max_turns=float(phase_snap_max_turns),
+                extra_dilations=tuple(int(d) for d in phase_snap_extra_dilations),
+                triton=bool(phase_snap_triton),
+            )
+
+        if fiber_head:
+            # Fibres: logits of P(horizontal) and P(vertical) fibre, then one traceless axis tensor per family in the
+            # Q layout (5 channels each), plus optional dense body logits (12,13) and any-fibre logit (14).
+            if fiber_decoder:
+                self.heads["fiber"] = FiberDecoder(
+                    c1,
+                    skip1_ch=64,
+                    skip0_ch=32,
+                    width_96=64,
+                    width_192=32,
+                    out_channels=FIBER_V2_CHANNELS,
+                    checkpoint_192=bool(fiber_decoder_checkpoint),
+                )
+            elif not self.decoder_96_only and c0 > 32 and not fiber_extra_dilations:
+                # Unified shared 192³ decoder: lightweight 1x1 projection directly on the shared wide 192³ features.
+                f_out = int(fiber_out_channels)
+                proj = nn.Conv3d(head_ch, f_out, 1)
+                with torch.no_grad():
+                    proj.bias.zero_()
+                    for idx in (0, 1, 12, 13, 14):
+                        if idx < f_out:
+                            proj.bias[idx] = -2.0
+                self.heads["fiber"] = proj
+            else:
+                self.heads["fiber"] = FiberHead(head_ch, tuple(int(d) for d in fiber_extra_dilations))
 
         self._channels_last_3d = False
         self._compiled_forward = None
@@ -774,20 +1010,27 @@ class AtlasV9Model(nn.Module):
         *,
         down_projection_lr: float = 3.0e-5,
         backbone_lr: float = 2.0e-5,
+        extra_backbone_lr: float | None = None,
         decoder_lr: float = 2.0e-4,
         head_lr: float = 3.0e-4,
         localizer_lr: float = 3.0e-4,
+        snap_lr: float = 3.0e-4,
+        fiber_lr: float | None = None,
     ) -> list[dict]:
         """Group trainable parameters by learning rate and clipping domain."""
         dp_params = [p for p in self.backbone.down_projection.parameters() if p.requires_grad]
+        base_d = int(getattr(self, "_base_vit_depth", len(self.backbone.blocks)))
         bb_params = [
-            p for blk in self.backbone.blocks for p in blk.parameters() if p.requires_grad
+            p for blk in self.backbone.blocks[:base_d] for p in blk.parameters() if p.requires_grad
         ] + [p for p in self.backbone.norm.parameters() if p.requires_grad]
+        extra_bb_params = [
+            p for blk in self.backbone.blocks[base_d:] for p in blk.parameters() if p.requires_grad
+        ]
         dec_params = [p for p in self.decoder.parameters() if p.requires_grad]
         head_params = [p for p in self.heads.parameters() if p.requires_grad]
 
         # Sanity invariant: exact disjoint partition of all trainable params
-        grouped_ids = {id(p) for p in (dp_params + bb_params + dec_params + head_params)}
+        grouped_ids = {id(p) for p in (dp_params + bb_params + extra_bb_params + dec_params + head_params)}
         all_req_ids = {id(p) for p in self.parameters() if p.requires_grad}
         assert grouped_ids == all_req_ids, (
             f"Parameter group mismatch: missing={len(all_req_ids - grouped_ids)}, "
@@ -803,8 +1046,25 @@ class AtlasV9Model(nn.Module):
         if self.pooled_phasor_grid:
             refinement = [p for p in self.heads["phasor"].parameters() if p.requires_grad]
             refinement_ids = {id(p) for p in refinement}
-            groups[-1]["params"] = [p for p in head_params if id(p) not in refinement_ids]
+            groups[3]["params"] = [p for p in head_params if id(p) not in refinement_ids]
             groups.append({"name": "refinement", "params": refinement, "lr": float(localizer_lr)})
+        if "snap" in self.heads:
+            snap = [p for p in self.heads["snap"].parameters() if p.requires_grad]
+            snap_ids = {id(p) for p in snap}
+            groups[3]["params"] = [p for p in groups[3]["params"] if id(p) not in snap_ids]
+            groups.append({"name": "snap", "params": snap, "lr": float(snap_lr)})
+        if extra_bb_params:
+            groups.append({
+                "name": "extra_backbone",
+                "params": extra_bb_params,
+                "lr": float(decoder_lr if extra_backbone_lr is None else extra_backbone_lr),
+            })
+        if "fiber" in self.heads:
+            # Own group, so an optimizer state saved without the fibre head still loads into the other groups.
+            fiber = [p for p in self.heads["fiber"].parameters() if p.requires_grad]
+            fiber_ids = {id(p) for p in fiber}
+            groups[3]["params"] = [p for p in groups[3]["params"] if id(p) not in fiber_ids]
+            groups.append({"name": "fiber", "params": fiber, "lr": float(head_lr if fiber_lr is None else fiber_lr)})
         return [g for g in groups if g["params"]]
 
     def forward(self, ct: torch.Tensor, *, phase_only: bool = False) -> dict[str, torch.Tensor]:
@@ -865,6 +1125,14 @@ class AtlasV9Model(nn.Module):
                 band = self.heads["band"](head_feat).float()
             Q_raw = self.heads["Q"](head_feat).float()
             Q = trilinear_upsample_3d(Q_raw, (d, h, w)) if self.decoder_96_only else Q_raw
+            if "fiber" in self.heads:
+                if isinstance(self.heads["fiber"], FiberDecoder):
+                    fiber = self.heads["fiber"](y_96, skips[1], skips[0], x_dec)
+                elif isinstance(self.heads["fiber"], nn.Conv3d):
+                    fiber = self.heads["fiber"](head_feat)
+                else:
+                    fib = self.heads["fiber"](head_feat).float()
+                    fiber = trilinear_upsample_3d(fib, (d, h, w)) if self.decoder_96_only else fib
 
         # Explicit FP32 coarse-to-fine residual phase pyramid (autocast disabled on heads & upsamples)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
@@ -888,6 +1156,8 @@ class AtlasV9Model(nn.Module):
             "delta_phi_96": delta_phi_96,
             "phi_96": phi_96,
         }
+        if "fiber" in self.heads:
+            out["fiber"] = fiber
         if self.pooled_phasor_grid:
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 bp = band.sigmoid().detach()
@@ -900,6 +1170,10 @@ class AtlasV9Model(nn.Module):
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 delta_192 = trilinear_upsample_3d(delta_96, (d, h, w))
                 refined = base_192 + delta_192
+            if "snap" in self.heads:
+                snap_192 = self.heads["snap"](head_feat, refined, bp)
+                out.update(phi_192_pre_snap=refined, snap_192=snap_192)
+                refined = refined + snap_192
             out.update(
                 base_192=base_192,
                 base_96=base_96,

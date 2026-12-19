@@ -1412,3 +1412,166 @@ def test_integer_crossing_slope_loss_targets_flat_integer_crossings():
     x12 = torch.arange(12, dtype=torch.float32)[None, None, None, None, :].expand(1, 1, 12, 12, 12)
     assert float(integer_crossing_slope_loss(0.14 * x12, ct)[0]) == 0.0
     assert float(integer_crossing_slope_loss(0.014 * x12, ct)[0]) > 0.0
+
+
+def test_sheet_snap_head_starts_at_zero_and_sheet_integer_loss():
+    """The snap head leaves a model's outputs unchanged until trained, gets its own LR group, and learns from
+    sheet_integer_loss; the loss is zero for points on one integer and measures their spread otherwise."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import sheet_integer_loss
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model, SheetSnapHead
+
+    torch.manual_seed(0)
+    plain = AtlasV9Model(init_backbone="none", grad_checkpointing=False, pooled_phasor_grid=4)
+    snap = AtlasV9Model(init_backbone="none", grad_checkpointing=False, pooled_phasor_grid=4, phase_snap_width=4)
+    missing = snap.load_state_dict(plain.state_dict(), strict=False).missing_keys
+    assert missing and all(k.startswith("heads.snap.") for k in missing)
+    ct = torch.rand(1, 32, 32, 32) * 255
+    with torch.no_grad():
+        a, b = plain.eval()(ct), snap.eval()(ct)
+    assert torch.equal(a["phi_192"], b["phi_192"]) and torch.equal(b["snap_192"], torch.zeros_like(b["snap_192"]))
+    names = [g["name"] for g in snap.parameter_groups(snap_lr=1e-3)]
+    assert names[-1] == "snap" and "snap" not in [g["name"] for g in plain.parameter_groups()]
+    group_ids = [{id(p) for p in g["params"]} for g in snap.parameter_groups()]
+    assert sum(len(g) for g in group_ids) == len(set().union(*group_ids))      # disjoint
+
+    # loss: one sheet exactly on integer 3 -> 0; a second sheet spread +-0.2 around 5 -> positive, gradient on phi
+    phi = torch.zeros(1, 1, 8, 8, 8)
+    phi[..., :4] = 3.0
+    phi[..., 4:] = 5.0 + torch.linspace(-0.2, 0.2, 8).view(1, 1, 8, 1, 1)
+    phi.requires_grad_(True)
+    pts = torch.stack([torch.stack(torch.meshgrid(torch.arange(8.), torch.arange(8.), torch.full((1,), x), indexing="ij"), -1).view(-1, 3)
+                       for x in (1.0, 6.0)])
+    val = torch.ones(2, 64, dtype=torch.bool)
+    loss, m = sheet_integer_loss(phi, torch.zeros(2, dtype=torch.long), pts, val, coord_shape=(8, 8, 8))
+    one, _ = sheet_integer_loss(phi, torch.zeros(1, dtype=torch.long), pts[:1], val[:1], coord_shape=(8, 8, 8))
+    assert float(one) == 0.0 and float(loss) > 0.0 and 0.05 < float(m["sheet_int_mae"]) < 0.07
+    loss.backward()
+    assert phi.grad[..., 6].abs().sum() > 0 and phi.grad[..., 1].abs().sum() == 0
+
+    # the head can move the phase: one optimizer step on the loss changes its output
+    head = SheetSnapHead(4, width=4)
+    opt = torch.optim.Adam(head.parameters(), lr=1e-2)
+    feat, ph, bp = torch.randn(1, 4, 8, 8, 8), phi.detach(), torch.rand(1, 1, 8, 8, 8)
+    for _ in range(2):
+        opt.zero_grad()
+        l, _ = sheet_integer_loss(ph + head(feat, ph, bp), torch.zeros(2, dtype=torch.long), pts, val, coord_shape=(8, 8, 8))
+        l.backward()
+        opt.step()
+    assert head(feat, ph, bp).abs().max() > 0
+
+
+def test_band_ridge_integer_loss_finds_ridges_and_ignores_off_ridge_phase():
+    """Loss is ~0 when the phase is an integer on the band's ridge planes whatever it does between them, positive when
+    the ridges sit at half-integers; gradients reach only ridge voxels; voxels outside the scroll are ignored."""
+    import math
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import band_ridge_integer_loss
+
+    x = torch.arange(32.0)
+    band = torch.exp(-0.5 * ((x[:, None] - torch.tensor([6.0, 16.0, 26.0])[None]).abs().min(dim=1).values / 1.2) ** 2)
+    band_p = band.view(1, 1, 1, 1, 32).expand(1, 1, 16, 16, 32).contiguous()      # sheets: planes x = 6, 16, 26
+    ct = torch.full((1, 16, 16, 32), 100.0)
+    on = ((x - 6.0) / 10.0).view(1, 1, 1, 1, 32).expand(1, 1, 16, 16, 32).contiguous()   # integers at the ridges
+    half = on + 0.5
+    l_on, m_on = band_ridge_integer_loss(on, band_p, ct)
+    l_half, m_half = band_ridge_integer_loss(half, band_p, ct)
+    assert float(l_on) < 1e-6 and abs(float(m_half["ridge_frac_mae"]) - 0.5) < 1e-4
+    assert abs(float(l_half) - 2.0 / (2 * math.pi ** 2)) < 1e-4
+    assert abs(float(m_on["ridge_share"]) - 3 / 32) < 1e-6        # one voxel plane per sheet
+    phi = (on + 0.2).requires_grad_(True)
+    band_ridge_integer_loss(phi, band_p, ct)[0].backward()
+    touched = phi.grad[0, 0, 0, 0].nonzero().flatten().tolist()
+    assert touched == [6, 16, 26]
+    ct_out = ct.clone()
+    ct_out[..., :20] = 0                                            # only the x = 26 sheet inside the scroll
+    l_in, m_in = band_ridge_integer_loss(on + 0.2, band_p, ct_out)
+    assert abs(float(m_in["ridge_share"]) - 1 / 32) < 1e-6 and float(l_in) > 0
+
+
+def test_snap_slope_loss_allows_shifts_and_penalises_squashing():
+    """A correction constant along the phase gradient (a shift) costs nothing; one that cancels the slope (a staircase
+    snapping the phase to integers) is penalised; gradients reach the correction only."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import snap_slope_loss
+
+    x = torch.arange(32.0)
+    base = (x / 15.0).view(1, 1, 1, 1, 32).expand(1, 1, 8, 8, 32).contiguous()     # 1 wrap per 15 vx along x
+    ct = torch.full((1, 8, 8, 32), 100.0)
+    shift = torch.full_like(base, 0.2) + 0.05 * torch.linspace(-1, 1, 8).view(1, 1, 8, 1, 1)   # varies only across n
+    l_shift, m_shift = snap_slope_loss(shift, base, ct)
+    stair = (base.round() - base)                                                     # cancels the slope between jumps
+    l_stair, m_stair = snap_slope_loss(stair.clone().requires_grad_(True), base, ct)
+    assert float(l_shift) == 0.0 and float(m_shift["snap_slope_viol"]) == 0.0
+    assert float(l_stair) > 0.1 and float(m_stair["snap_slope_viol"]) > 0.5
+    s = stair.clone().requires_grad_(True)
+    b = base.clone().requires_grad_(True)
+    snap_slope_loss(s, b, ct)[0].backward()
+    assert s.grad.abs().sum() > 0 and b.grad is None
+
+
+
+def test_phase_gt_loss_direct_mode_pulls_a_sheet_one_wrap_off_back():
+    """On phi_192 (direct mode) two sheets with known wrap ids 0 and 1 must sit one integer apart: a field that puts
+    them two apart costs, one that puts them one apart (at any integer offset) does not."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import phase_gt_loss
+
+    s = 32
+    pts = torch.zeros(2, 16, 3)
+    pts[0, :, 0], pts[1, :, 0] = 8.0, 20.0
+    pts[:, :, 1] = torch.linspace(4, 27, 16)
+    pts[:, :, 2] = 16.0
+    normals = torch.zeros(2, 16, 3); normals[..., 0] = 1.0
+    valid = torch.ones(2, 16, dtype=torch.bool)
+    cidx, wid = torch.zeros(2, dtype=torch.long), torch.tensor([0, 1])
+
+    def field(k_b):
+        z = torch.arange(s, dtype=torch.float32).view(1, 1, s, 1, 1).expand(1, 1, s, s, s)
+        return 3.0 + k_b * (z - 8.0) / 12.0
+
+    def loss(k_b):
+        phi = field(k_b)
+        out, m = phase_gt_loss(phi, phi, pts, normals, valid, cidx, wid, coord_shape=(s, s, s),
+                               deep_sup_weight=0.0, phi_192=phi)
+        return float(out), float(m["phase_case_a_mae"])
+
+    good, slip = loss(1.0), loss(2.0)
+    assert good[0] < 1e-4 and good[1] < 1e-3
+    assert slip[0] > 0.1 and slip[1] > 0.4
+
+
+def test_sheet_snap_head_extra_dilations_start_at_zero_and_keep_shape():
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import SheetSnapHead
+
+    head = SheetSnapHead(4, width=4, extra_dilations=(8, 16))
+    assert len(head.extra) == 2 and head.extra[1].dilation == (16, 16, 16)
+    feat, phi, bp = torch.randn(1, 4, 20, 20, 20), torch.rand(1, 1, 20, 20, 20), torch.rand(1, 1, 20, 20, 20)
+    out = head(feat, phi, bp)
+    assert out.shape == (1, 1, 20, 20, 20) and out.abs().max() == 0
+    plain = SheetSnapHead(4, width=4)
+    assert not hasattr(plain, "extra")  # checkpoints without the extra layers keep their keys
+
+
+def test_warm_start_adds_zero_wider_reach_layers_to_a_trained_snap_head():
+    """Warm-starting a model whose snap head has extra dilations from a checkpoint whose snap head has none keeps the
+    checkpoint's outputs: the new layers start at zero."""
+    import torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import SheetSnapHead
+    from vesuvius.neural_tracing.winding_models.atlas_surface.train import _warm_start_from_ema
+
+    torch.manual_seed(0)
+
+    class Holder(torch.nn.Module):
+        def __init__(self, extra):
+            super().__init__()
+            self.heads = torch.nn.ModuleDict({"snap": SheetSnapHead(4, width=4, extra_dilations=extra)})
+
+    old, new = Holder(()), Holder((8, 16))
+    torch.nn.init.normal_(old.heads["snap"].out_proj.weight, std=0.5)  # a trained, non-zero head
+    _warm_start_from_ema(new, {"ema_model": old.state_dict()})
+    feat, phi, bp = torch.randn(1, 4, 20, 20, 20), torch.rand(1, 1, 20, 20, 20), torch.rand(1, 1, 20, 20, 20)
+    a, b = old.heads["snap"](feat, phi, bp), new.heads["snap"](feat, phi, bp)
+    assert a.abs().max() > 1e-3 and torch.equal(a, b)
+    assert all((p == 0).all() for p in new.heads["snap"].extra.parameters())

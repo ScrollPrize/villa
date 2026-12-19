@@ -80,12 +80,12 @@ BACKBONE = {
 
 
 class Block(nn.Module):
-    def __init__(self, inputs: int, outputs: int):
+    def __init__(self, inputs: int, outputs: int, groups: int = 8):
         super().__init__()
         self.first = nn.Conv3d(inputs, outputs, 3, padding=1, bias=False)
-        self.norm_first = nn.GroupNorm(8, outputs)
+        self.norm_first = nn.GroupNorm(groups, outputs)
         self.second = nn.Conv3d(outputs, outputs, 3, padding=1, bias=False)
-        self.norm_second = nn.GroupNorm(8, outputs)
+        self.norm_second = nn.GroupNorm(groups, outputs)
         self.skip = nn.Conv3d(inputs, outputs, 1, bias=False) if inputs != outputs else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -21,6 +21,7 @@ from vc_reader.reader import MemoryCache, open_zarr
 from vesuvius.neural_tracing.winding_models.atlas_surface._exact_quad_sdf import (
     compute_exact_quad_sdf_native,
 )
+from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import FiberLabelStore, MISSING as FIBER_MISSING, oh_code_np
 from vesuvius.neural_tracing.winding_models.atlas_surface.hfiber_cache import (
     HFiberCache,
 )
@@ -1234,6 +1235,7 @@ class AtlasV9Dataset(Dataset):
         hfiber_max_fibers: int = 48,
         hfiber_points_per_fiber: int = 48,
         hfiber_min_pts: int = 12,
+        fiber_label_dir: str | None = None,
     ):
         assert split in ("train", "val"), f"Unsupported split={split!r}"
         self.side = int(side if side is not None else index_data.get("side", SIDE))
@@ -1404,6 +1406,37 @@ class AtlasV9Dataset(Dataset):
         self.hfiber_points_per_fiber = int(hfiber_points_per_fiber)
         self.hfiber_min_pts = int(hfiber_min_pts)
         self._hfiber_cache: HFiberCache | None = None
+        self._fiber_label_dir = str(fiber_label_dir) if fiber_label_dir else None
+        self._fiber_store: FiberLabelStore | None = None
+
+    def _fiber_code(self, read, flips, perm, t_norm: np.ndarray | None = None) -> dict:
+        """Dense fibre label crop (see `fiber_labels.py`) in the sample's O_h frame, or nothing without a label dir.
+        The axis components still need `oh_vector_components` with the returned flips and perm after decoding."""
+        if self._fiber_label_dir is None:
+            return {}
+        if self._fiber_store is None:
+            self._fiber_store = FiberLabelStore(self._fiber_label_dir)
+        code = oh_code_np(read(self._fiber_store), flips, perm)
+        out = {
+            "fiber_code": torch.from_numpy(code),
+            "fiber_flips": torch.tensor(tuple(bool(f) for f in flips), dtype=torch.bool),
+            "fiber_perm": torch.tensor(tuple(int(p) for p in perm), dtype=torch.long),
+        }
+        if t_norm is not None:
+            # Exact worker-side `flat_sheet_cubes(..., min_abs_nz=0.7)` (zero GPU work & zero CUDA sync!).
+            # (n/127)^2 > 0.25 <=> sum(n_i^2) > 4032; |n_z|/127 > 0.7 <=> |n_z| >= 89.
+            n0 = t_norm[0].astype(np.int32)
+            n1 = t_norm[1].astype(np.int32)
+            n2 = t_norm[2].astype(np.int32)
+            known = (n0 * n0 + n1 * n1 + n2 * n2) > 4032
+            cnt = int(known.sum())
+            if cnt > 0:
+                z_idx = tuple(int(p) for p in perm).index(0)
+                is_flat = int((known & (np.abs(t_norm[z_idx].astype(np.int16)) >= 89)).sum()) > (0.5 * cnt)
+            else:
+                is_flat = False
+            out["fiber_is_flat"] = torch.tensor(is_flat, dtype=torch.bool)
+        return out
 
     def _get_hfiber_cache(self) -> HFiberCache | None:
         if not self._hfiber_cache_dirs:
@@ -1675,7 +1708,11 @@ class AtlasV9Dataset(Dataset):
             hf_pts, hf_tan, hf_val = self._sample_hfibers(
                 str(item["scroll"]), (bz, by, bx), off, flips1, perm1, rng
             )
+            fiber = self._fiber_code(
+                lambda st: st.read_pseudo(Path(str(item["sheets_path"])).stem, off, self.side), flips1, perm1, t_norm
+            )
             return {
+                **fiber,
                 "ct": torch.from_numpy(ct),
                 "target_band": torch.from_numpy(t_band),
                 "code": torch.from_numpy(t_code),
@@ -1867,7 +1904,11 @@ class AtlasV9Dataset(Dataset):
                 perm1,
                 rng,
             )
+            fiber = self._fiber_code(
+                lambda st: st.read_window(str(self.scrolls[s_idx]["scroll"]), low_zyx, self.side), flips1, perm1, t_norm
+            )
             return {
+                **fiber,
                 "ct": torch.from_numpy(ct),
                 "target_band": torch.from_numpy(t_band),
                 "code": torch.from_numpy(t_code),
@@ -1986,7 +2027,22 @@ def collate_v9_batch(items: list[dict]) -> dict:
         hfiber_val = torch.zeros((0, hf_n_pts), dtype=torch.bool)
         hfiber_cidx = torch.zeros((0,), dtype=torch.long)
 
+    fiber = {}
+    if any("fiber_code" in it for it in items):
+        s = int(ct.shape[-1])
+        fiber = {
+            "fiber_code": torch.stack([
+                it["fiber_code"] if "fiber_code" in it else torch.full((4, s, s, s), FIBER_MISSING, dtype=torch.uint8)
+                for it in items
+            ]),
+            "fiber_flips": torch.stack([it.get("fiber_flips", torch.zeros(3, dtype=torch.bool)) for it in items]),
+            "fiber_perm": torch.stack([it.get("fiber_perm", torch.arange(3)) for it in items]),
+        }
+        if all("fiber_is_flat" in it for it in items):
+            fiber["fiber_is_flat"] = torch.stack([it["fiber_is_flat"] for it in items])
+
     return {
+        **fiber,
         "ct": ct,
         "target_band": target_band,
         "code": code,
