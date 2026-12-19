@@ -745,8 +745,9 @@ def project_labels_and_supervision(
     background_half_thickness: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project mutually exclusive binary foreground/background support."""
-    labels = np.asarray(inklabels_flat) > 0
     supervision = np.asarray(supervision_flat) > 0
+    # Ink outside the supervision (held out or masked) is ignored, never a positive.
+    labels = (np.asarray(inklabels_flat) > 0) & supervision
     background = supervision & ~labels
     labels_native = project_binary_mask_along_normals(
         labels,
