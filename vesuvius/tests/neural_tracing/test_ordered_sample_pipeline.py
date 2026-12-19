@@ -250,6 +250,14 @@ def test_pipeline_detects_unexpected_clean_worker_exit() -> None:
     del processes
 
 
+def test_a_closed_control_pipe_reads_as_no_message() -> None:
+    class _ClosedPipe:
+        def poll(self) -> bool:
+            raise BrokenPipeError(109, "The pipe has been ended")
+
+    assert OrderedTwoStageSamplePipeline._has_control_message(_ClosedPipe()) is False
+
+
 def test_pipeline_early_close_with_saturated_queues_is_idempotent() -> None:
     pipeline = _pipeline(item_count=100, max_in_flight=8)
     time.sleep(0.2)

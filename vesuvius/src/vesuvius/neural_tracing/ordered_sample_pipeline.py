@@ -726,9 +726,22 @@ class OrderedTwoStageSamplePipeline:
             f"{exc_type}: {detail}\n{trace}"
         )
 
+    @staticmethod
+    def _has_control_message(connection) -> bool:
+        """Whether a control pipe has a message to read.
+
+        A worker that exits closes its end of the pipe. POSIX poll() then reports
+        end-of-file (recv raises EOFError), while Windows raises BrokenPipeError
+        from PeekNamedPipe; both mean there is nothing left to read.
+        """
+        try:
+            return connection.poll()
+        except (EOFError, BrokenPipeError):
+            return False
+
     def _read_controls(self) -> None:
         for connection in self.controls:
-            while connection.poll():
+            while self._has_control_message(connection):
                 try:
                     message = connection.recv()
                 except EOFError:
@@ -742,7 +755,7 @@ class OrderedTwoStageSamplePipeline:
         expected = len(self.processes)
         while len(ready) < expected:
             for connection in self.controls:
-                while connection.poll():
+                while self._has_control_message(connection):
                     try:
                         message = connection.recv()
                     except EOFError:
