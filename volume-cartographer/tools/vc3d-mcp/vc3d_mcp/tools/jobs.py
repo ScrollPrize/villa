@@ -6,24 +6,38 @@ from typing import Any, Optional
 
 from mcp.server.fastmcp import Context
 
-from ..core import _call, _strip_none, _wait_for_job, mcp
+from ..core import (
+    JOB_HISTORY_LIMIT,
+    JOB_TAIL_LIMIT,
+    _call,
+    _strip_none,
+    _trim_job_status,
+    _wait_for_job,
+    mcp,
+)
 
 
 @mcp.tool()
 async def vc3d_job_status(
     job_id: Optional[str] = None,
     source: Optional[str] = None,
+    history_limit: Optional[int] = JOB_HISTORY_LIMIT,
+    tail_limit: Optional[int] = JOB_TAIL_LIMIT,
 ) -> dict[str, Any]:
     """Poll a job by id (or the latest job): state, message, console tail.
 
     source: optionally filter the latest job to tool, growth, lasagna, catalog,
     volume, flatten, seeding, autosave, import, or export when job_id is
     omitted. An import job also reports progress {completed, total, detail}.
+    history_limit / tail_limit: keep only the newest N progressHistory entries
+    and consoleTail lines (default 8 and 20; null for all). When entries are
+    left out, progressHistoryOmitted / consoleTailOmitted give the count.
     """
-    return await _call(
+    status = await _call(
         "job.status",
         _strip_none({"jobId": job_id, "source": source}),
     )
+    return _trim_job_status(status, history_limit, tail_limit)
 
 
 @mcp.tool()

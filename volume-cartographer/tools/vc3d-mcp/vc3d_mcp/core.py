@@ -83,6 +83,34 @@ def _strip_none(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v is not None}
 
 
+# job.status replays up to 64 progress updates and 50 console lines, mostly
+# the same text twice. Tool results keep only the newest of each by default so
+# a poll does not fill the caller's context; None keeps everything.
+JOB_HISTORY_LIMIT = 8
+JOB_TAIL_LIMIT = 20
+
+
+def _trim_job_status(
+    status: dict[str, Any],
+    history_limit: Optional[int] = JOB_HISTORY_LIMIT,
+    tail_limit: Optional[int] = JOB_TAIL_LIMIT,
+) -> dict[str, Any]:
+    """Keep the newest `history_limit` progressHistory entries and
+    `tail_limit` consoleTail lines; report how many were left out."""
+    out = dict(status)
+    for key, limit, omitted_key in (
+        ("progressHistory", history_limit, "progressHistoryOmitted"),
+        ("consoleTail", tail_limit, "consoleTailOmitted"),
+    ):
+        items = out.get(key)
+        if limit is None or not isinstance(items, list) or len(items) <= limit:
+            continue
+        limit = max(0, limit)
+        out[key] = items[len(items) - limit:] if limit else []
+        out[omitted_key] = len(items) - limit
+    return out
+
+
 POLL_INTERVAL_S = 1.0
 PROGRESS_REPORT_TIMEOUT_S = 1.0
 
@@ -197,7 +225,7 @@ async def _wait_for_job(
                 seen_tail = list(tail)
 
             if status.get("state") in ("succeeded", "failed"):
-                return {**initial_result, **status}
+                return {**initial_result, **_trim_job_status(status)}
             if loop.time() >= deadline:
                 return {**initial_result, "waitTimedOut": True}
 

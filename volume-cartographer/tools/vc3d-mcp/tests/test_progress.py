@@ -17,7 +17,7 @@ from vc3d_mcp.bridge_client import (
     BridgeClientConfig,
     BridgeConnectionError,
 )
-from vc3d_mcp.tools.jobs import vc3d_wait_job
+from vc3d_mcp.tools.jobs import vc3d_job_status, vc3d_wait_job
 from vc3d_mcp.tools.segmentation import (
     vc3d_grow_segment,
     vc3d_run_trace,
@@ -376,6 +376,54 @@ class WaitAndProgressTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(loop.time() - started_at, 0.15)
         self.assertLessEqual(ctx.calls, 2)
 
+    async def test_job_status_keeps_newest_history_and_tail(self) -> None:
+        started = await vc3d_grow_segment(steps=1, wait=False)
+        await asyncio.sleep(0.1)
+        record = self.fake_server._jobs[started["jobId"]]
+        record["progressHistory"] = [
+            {"jobId": started["jobId"], "seq": seq, "phase": "output",
+             "message": f"line {seq}"}
+            for seq in range(1, 65)
+        ]
+        record["consoleTail"] = [f"line {n}" for n in range(1, 51)]
+
+        trimmed = await vc3d_job_status(started["jobId"])
+        self.assertEqual(
+            [u["seq"] for u in trimmed["progressHistory"]], list(range(57, 65))
+        )
+        self.assertEqual(trimmed["progressHistoryOmitted"], 56)
+        self.assertEqual(trimmed["consoleTail"][0], "line 31")
+        self.assertEqual(len(trimmed["consoleTail"]), 20)
+        self.assertEqual(trimmed["consoleTailOmitted"], 30)
+
+        full = await vc3d_job_status(
+            started["jobId"], history_limit=None, tail_limit=None
+        )
+        self.assertEqual(len(full["progressHistory"]), 64)
+        self.assertEqual(len(full["consoleTail"]), 50)
+        self.assertNotIn("progressHistoryOmitted", full)
+
+        none = await vc3d_job_status(started["jobId"], history_limit=0, tail_limit=0)
+        self.assertEqual(none["progressHistory"], [])
+        self.assertEqual(none["consoleTail"], [])
+
+    async def test_wait_result_is_trimmed(self) -> None:
+        started = await vc3d_grow_segment(steps=1, wait=False)
+        await asyncio.sleep(0.1)
+        record = self.fake_server._jobs[started["jobId"]]
+        record["consoleTail"] = [f"line {n}" for n in range(1, 51)]
+        result = await vc3d_wait_job(started["jobId"])
+        self.assertEqual(result["state"], "succeeded")
+        self.assertLessEqual(len(result["consoleTail"]), core.JOB_TAIL_LIMIT)
+        self.assertLessEqual(
+            len(result["progressHistory"]), core.JOB_HISTORY_LIMIT
+        )
+
+    def test_trim_leaves_short_and_foreign_payloads_alone(self) -> None:
+        status = {"state": "running", "consoleTail": ["a"], "progressHistory": []}
+        self.assertEqual(core._trim_job_status(status), status)
+        self.assertEqual(core._trim_job_status({"state": "x"}), {"state": "x"})
+
     async def test_progress_report_cancellation_is_not_swallowed(self) -> None:
         ctx = _FakeCtx(fail=asyncio.CancelledError())
         with self.assertRaises(asyncio.CancelledError):
@@ -392,7 +440,7 @@ class ToolSchemaTest(unittest.IsolatedAsyncioTestCase):
     """Official-SDK schema assertions over the whole registered tool surface."""
 
     # Assert the exact registered count so schema drift (added/removed tools) is caught.
-    EXPECTED_TOOL_COUNT = 111
+    EXPECTED_TOOL_COUNT = 113
 
     async def test_tool_surface_and_schemas(self) -> None:
         tools = await core.mcp.list_tools()

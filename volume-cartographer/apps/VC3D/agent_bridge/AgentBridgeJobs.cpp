@@ -155,9 +155,14 @@ void AgentBridgeServer::subscribeJobSignals()
                     handleToolStarted(message);
                 });
         connect(runner, &CommandLineToolRunner::toolFinished, this,
-                [this](CommandLineToolRunner::Tool, bool success, const QString& message,
-                       const QString& outputPath, bool) {
-                    handleToolFinished(success, message, outputPath);
+                [this, runner](CommandLineToolRunner::Tool, bool success, const QString& message,
+                               const QString& outputPath, bool) {
+                    // GrowPatch from seed runs as a custom command, which has no
+                    // output path; its new surface is in createdSurfaces().
+                    const QString path = outputPath.isEmpty() && success
+                        ? runner->createdSurfaces().join(QLatin1Char('\n'))
+                        : outputPath;
+                    handleToolFinished(success, message, path);
                 });
         connect(runner, &CommandLineToolRunner::consoleOutputReceived, this,
                 [this](const QString& output) { handleConsoleOutput(output); });
