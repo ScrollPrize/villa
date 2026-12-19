@@ -1364,9 +1364,12 @@ class BaseTrainer:
         same_source = False
         if val_dataset is not None:
             try:
+                from vesuvius.models.training.trainers.semi_supervised.two_stream_batch_sampler import (
+                    is_same_data_path,
+                )
                 train_path = getattr(train_dataset, 'data_path', None)
                 val_path = getattr(val_dataset, 'data_path', None)
-                same_source = (train_path is not None and val_path is not None and train_path == val_path)
+                same_source = is_same_data_path(train_path, val_path)
             except Exception:
                 same_source = False
 
@@ -1404,25 +1407,26 @@ class BaseTrainer:
                 print(f"Split: {len(train_fg)} FG + {len(bg_indices)} BG patches for training, {len(val_fg)} FG patches for validation")
         else:
             # Separate validation dataset provided.
-            # Check for patch position overlap to avoid data leakage when volumes are shared.
+            # Exclude training patches whose canonical source region overlaps validation.
+            from vesuvius.models.training.trainers.semi_supervised.two_stream_batch_sampler import (
+                filter_external_val_overlap,
+            )
             val_indices = list(range(len(val_dataset)))
-
-            # Build set of (volume_name, position) tuples from validation patches
-            val_patch_positions = set()
-            for vp in getattr(val_dataset, 'valid_patches', []):
-                name = vp.volume_name or 'default'
-                val_patch_positions.add((name, vp.position))
-
-            # Include training patches that don't have exact position overlap with validation
-            train_indices = []
-            excluded_count = 0
-            for i, vp in enumerate(getattr(train_dataset, 'valid_patches', [])):
-                name = vp.volume_name or 'default'
-                if (name, vp.position) in val_patch_positions:
-                    # Exact same patch position in same volume - exclude to prevent leakage
-                    excluded_count += 1
-                else:
-                    train_indices.append(i)
+            all_train_indices = list(range(len(train_dataset)))
+            require_identity = getattr(self.mgr, 'require_source_identity', False)
+            isolation_report = filter_external_val_overlap(
+                train_dataset,
+                val_dataset,
+                all_train_indices,
+                [],
+                policy='strict',
+                min_labeled=1,
+                min_unlabeled=0,
+                require_source_identity=require_identity,
+            )
+            self.external_val_isolation_report = isolation_report
+            train_indices = isolation_report.kept_labeled_indices
+            excluded_count = len(isolation_report.excluded_labeled_indices)
 
             # Count FG/BG in training indices for weighted sampling
             n_fg_dataset = getattr(train_dataset, 'n_fg', len(train_dataset))
@@ -1432,7 +1436,10 @@ class BaseTrainer:
             if self.mgr.verbose:
                 print(f"Using external validation set: {len(val_indices)} val patches")
                 if excluded_count > 0:
-                    print(f"Excluded {excluded_count} train patches with same position as validation (leakage prevention)")
+                    print(
+                        f"Excluded {excluded_count} train patches overlapping validation "
+                        "source regions (leakage prevention)"
+                    )
                 print(f"Training with {len(train_indices)} patches ({n_train_fg} FG, {n_train_bg} BG)")
 
         # Batch size semantics: in all modes, --batch-size is per-GPU (per process)
