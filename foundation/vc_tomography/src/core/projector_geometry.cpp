@@ -1,4 +1,5 @@
 #include "common/projector_plan.hpp"
+#include "core/exposure_pose.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -74,7 +75,18 @@ double magnification(const Geometry& g, int scan, double log_change) {
     const double base = g.magnification.empty() ? 1. : g.magnification[scan];
     return log_change == 0. ? base : base * std::exp(log_change);
 }
+}  // namespace
 
+kernel::ExposurePose kernel::exposure_pose(const Acquisition& acq, const Geometry& g, const View& v,
+                                            double shutter_row, double time) {
+    const auto& course = acq.scans[v.scan].stretches[v.stretch].course;
+    const gc::Sighting sight{v.scan, v.stretch, double(v.frame), shutter_row, v.col};
+    const double t = gc::exposure_frame(acq, gc::row_time_of(acq, g.parameters), sight, time);
+    const auto m = motion(g.motion, v, t);
+    return {m, gc::model::at_frame(course.angle_deg, t) * rad + m.angle, gc::model::at_frame(course.rows, t)};
+}
+
+namespace {
 // A ray crosses the stage plane at depth zero. The joint model supplies its
 // intercept at the detector centre. Keep both components of the offset from
 // that ray so all the rays of one instant meet at the same 3D source.
@@ -86,12 +98,7 @@ void make_row(const Acquisition& acq, const Geometry& g, const Grid& grid, const
     const auto& p = g.parameters;
     const auto& q = p.scans[v.scan];
     const auto& sc = acq.scans[v.scan];
-    const auto& course = sc.stretches[v.stretch].course;
-    const gc::Sighting sight{v.scan, v.stretch, double(v.frame), shutter_row, v.col};
-    const double t = gc::exposure_frame(acq, gc::row_time_of(acq, p), sight, time);
-    const auto m = motion(g.motion, v, t);
-    const double th = gc::model::at_frame(course.angle_deg, t) * rad + m.angle;
-    const double h = gc::model::at_frame(course.rows, t);
+    const auto [m, th, h] = kernel::exposure_pose(acq, g, v, shutter_row, time);
     const double c = std::cos(th), sn = std::sin(th);
     const gc::model::At at{th, h, sc.mid_height, (acq.rows - 1) * 0.5, (acq.cols - 1) * 0.5};
     const double own[] = {q.axis + m.column, q.axis_slope, q.axial_scale, q.column_scale};
