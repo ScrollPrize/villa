@@ -332,7 +332,7 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
     network, patch = load_network(folder, device)
     mirror = args.mirror
 
-    from .extend.stitch import Stitcher
+    from .extend.stitch import Stitcher, trim_zone
 
     generator = {
         "name": "vesuvius.fiber_spline_generator",
@@ -367,10 +367,13 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
 
     names = {"V": "vertical", "H": "horizontal"}
     count = len(blocks)
+    # The box the zone's blocks read together.
+    reach = (np.maximum(np.asarray(args.origin) - BLOCK_MARGIN, 0),
+             np.minimum(np.asarray(args.origin) + np.asarray(args.size) + BLOCK_MARGIN, shape_xyz))
     black = None
     if args.black_distance > 0:
-        black = ExteriorBlack(np.maximum(np.asarray(args.origin) - BLOCK_MARGIN, 0),
-                              np.minimum(np.asarray(args.origin) + np.asarray(args.size) + BLOCK_MARGIN, shape_xyz))
+        black = ExteriorBlack(*reach)
+    held = []  # every block's splines as fitted, for trim_zone
     with tempfile.TemporaryDirectory(prefix="afv-stitch-") as scratch:
         stitcher = Stitcher(scratch)
         try:
@@ -407,8 +410,10 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
                 del probabilities
                 report.emit("block", index=index, state="stitching")
                 step(0.95, f"joining {len(traces)} fibers to the neighbouring blocks")
-                stitcher.add_block(f"block-{index}", low.tolist(), (high - low).tolist(), traces,
-                                   (np.asarray(origin), np.asarray(origin) + np.asarray(size)))
+                block = (f"block-{index}", low.tolist(), (high - low).tolist(), traces,
+                         (np.asarray(origin), np.asarray(origin) + np.asarray(size)))
+                stitcher.add_block(*block)
+                held.append(block)
                 report.emit("block", index=index, state="stitched")
                 if args.preview_dir is not None:
                     preview = args.preview_dir.expanduser().absolute() / f"preview-{index + 1:04d}.vcobj"
@@ -419,6 +424,7 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
+            expand_progress = None
             if args.extend:
                 (Path(scratch) / "ct").mkdir()
                 ct_support = CTSupport(RegionReader(volume, spill=Path(scratch) / "ct"), shape_xyz)
@@ -454,16 +460,28 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
                             report.emit("block", index=int(block), state="done")
                     report("stitch", f"Extending fibers across gaps · {done} of {total}", done, total)
 
-                traces = stitcher.expand(score, measure, expand_progress)
-            else:
+            def finish(zone: Stitcher, progress=None) -> list[dict[str, Any]]:
+                """The fibers the CLI writes from a stitched zone: extended across gaps when asked, then cleaned."""
+                traces = zone.expand(score, measure, progress) if args.extend else zone.stitched()
+                return clean(traces, args.max_join_angle, args.min_length, black, args.black_distance)
+
+            traces = finish(stitcher, expand_progress)
+            if not args.extend:
                 for index in range(count):
                     report.emit("block", index=index, state="done")
-                traces = stitcher.stitched()
+
+            # Where a block border bends both copies of a fiber, trim the cut ends and stitch the zone again,
+            # keeping the trims only where every fiber written above is still written, after the extension and
+            # the cleanup (trim_zone).
+            report("stitch", "Trimming the ends block borders cut", 0, 1)
+            trimmed = trim_zone(Path(scratch) / "trim", held, reach, finish, traces)
+            del held
+            if trimmed is not None:
+                traces = trimmed
         finally:
             stitcher.close()
 
-    report("stitch", f"Cleaning {len(traces)} fibers", 1, 1)
-    traces = clean(traces, args.max_join_angle, args.min_length, black, args.black_distance)
+    report("stitch", f"Cleaned {len(traces)} fibers", 1, 1)
     report("write", f"Writing {len(traces)} fibers")
     written = write(output, traces)
     return {"output": str(output), "fibers": written["fiber_count"], "points": written["point_count"], "uuid": written["uuid"]}
