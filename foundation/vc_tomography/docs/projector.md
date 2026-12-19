@@ -241,6 +241,24 @@ and score unregistered intensities on **all** targets. A stage harmonic can abso
 other errors over a limited range of the helix. Check transfer before applying it
 beyond the fitted range.
 
+To isolate the effect of motion on reconstruction, compare three models on the same
+validation windows. Use the original calibration, the fitted detector response alone,
+then the same response with the proposed stage terms. Rebuild each volume using only
+the training exposures. Use its corresponding geometry for both reconstruction and
+prediction. Undo detector phase on the training intensities before phase retrieval
+and restore it once on the forecast. Keep filtering, exposure integration, solver
+settings and scoring masks fixed. Reserve whole blocks of adjacent exposures for the
+final test, including all their detector rows. A motion proposal that improves
+opposing registrations can still increase the error of the 3D prediction.
+
+For a horizontal displacement diagnostic, pass the measured and predicted intensity
+windows directly to `opposed_bins`. They already share an orientation. For bins with
+horizontal frequencies `u` in a narrow band and cross spectra `C`, maximize
+`real(sum(C * exp(2πi * u * dx)))` over small shifts `dx` in detector pixels. Positive
+`dx` moves the prediction toward increasing columns. Check coherence, repeat by
+height and angle, and keep the original unshifted forecasts for scoring. Variation
+with frequency can indicate a response error that a single axis shift cannot absorb.
+
 ### Varying the phase across one detector
 
 Use `phase_profile` in place of `column_phase` when the residual phase varies with column.
@@ -416,6 +434,14 @@ without storing a second full volume. Samples outside the correction grid are ze
 coarse halo if necessary. C++ has `cpu::add_resampled`, `cuda::add_resampled` (device volumes)
 and `cuda::add_resampled_host` in `block_spectra.hpp`. The last stages up to 64 MiB of output at
 a time and uploads the complete input once.
+
+Check axial second differences of the projected transmission when modelling phase
+contrast. Linear interpolation can introduce changes in slope at the coarse planes
+that propagation amplifies in the detector prediction. For a shallow slab where the
+coarse correction represents a slowly varying background, one control is to fit a
+line in physical height to the correction at each coarse XY location before resampling.
+Keep the fine FBP unchanged. Compare both choices on reserved angles. Extending that
+constraint over a thick volume could suppress genuine axial detail.
 
 ## Reconstruct a shared volume from different scans
 
@@ -1848,6 +1874,10 @@ an optical effect.
 * `score` computes unregistered RMS, relative RMS (relative to measured RMS), mean prediction
   minus observation, and per-window RMS on **all** finite inputs. It applies no gain, bias or
   alignment correction. Nonfinite arrays are rejected.
+* To investigate disagreement between raw and detail scores, decompose the squared
+  residual in each window using `mean(r²) = mean(r)² + mean((r - mean(r))²)`.
+  Average both terms with the same weights as the original score. This isolates changes
+  in the predicted mean intensity while retaining that error in the comparison.
 * `margin=0` skips the separate local registration. With `margin >= 2`, each window needs at
   least `3 * margin + 4` rows and columns. The band-passed correlation estimates the displacement
   from prediction to observation, in stored `(row, column)` pixels. Margins are in detector samples.
