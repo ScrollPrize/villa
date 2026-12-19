@@ -826,7 +826,7 @@ def _worker_afv_band_attach(rows_chunk: list[tuple[int, str]]):
     mm_Q = np.memmap(band_dir / "Q.i8", dtype=np.int8, mode="r", shape=(5, db, H, W)) if has_q else None
 
     con = sqlite3.connect(f"file:{afv_path}?mode=ro", uri=True)
-    out_stars: list[tuple[int, list[tuple[int, int, int]]]] = []
+    out_stars: list[tuple[int, int, list[tuple[int, int, int]]]] = []
     for fid, fam in rows_chunk:
         is_v = 1 if fam == "V" else 0
         blobs = con.execute(
@@ -909,7 +909,7 @@ def _worker_afv_band_attach(rows_chunk: list[tuple[int, str]]):
                     rec[(pv, cv_i)] = rec.get((pv, cv_i), 0) + 1
                 kept = [(pk, ck, min(c, 25)) for (pk, ck), c in rec.items() if c >= 3]
                 if len(kept) >= 2:
-                    out_stars.append((is_v, kept))
+                    out_stars.append((int(fid), is_v, kept))
     con.close()
     return out_stars
 
@@ -1121,13 +1121,14 @@ def reconstruct_sheet_graph_phase_zarr(
         tiles_meta: list[tuple[Any, ...]] = []
         intra_edges: list[tuple[int, int, int, float, int]] = []
         nid_cnt = 0
-        for res_list in _run_pool(_worker_step1_extract, item_chunks):
-            for res in res_list:
-                tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, ledges = res
-                for u_i, v_i, d_i, w_i, tp_i in ledges:
-                    intra_edges.append((u_i + nid_cnt, v_i + nid_cnt, d_i, w_i, tp_i))
-                tiles_meta.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, nid_cnt, lnid))
-                nid_cnt += lnid
+        # Node ids follow tile-id order, not pool order (which depends on the worker count).
+        step1_res = sorted((r for rl in _run_pool(_worker_step1_extract, item_chunks) for r in rl), key=lambda r: r[0])
+        for res in step1_res:
+            tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, ledges = res
+            for u_i, v_i, d_i, w_i, tp_i in ledges:
+                intra_edges.append((u_i + nid_cnt, v_i + nid_cnt, d_i, w_i, tp_i))
+            tiles_meta.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, nid_cnt, lnid))
+            nid_cnt += lnid
         N = nid_cnt
         # Writers break score ties by the first tile seen, so they take tiles in tile-id order,
         # not in pool order (which depends on the worker count).
@@ -1211,7 +1212,7 @@ def reconstruct_sheet_graph_phase_zarr(
                 if not btiles:
                     continue
                 frows = con0.execute(
-                    "SELECT id, family FROM fibers WHERE max_z >= ? AND min_z <= ? AND length >= 2000",
+                    "SELECT id, family FROM fibers WHERE max_z >= ? AND min_z <= ? AND length >= 2000 ORDER BY id",
                     (float(za_b * 8), float(zb_b * 8)),
                 ).fetchall()
                 if not frows:
@@ -1244,16 +1245,21 @@ def reconstruct_sheet_graph_phase_zarr(
 
                 f_chunks = [frows[k::n_w] for k in range(n_w)]
                 band_stars = 0
-                for chunk_res in _run_pool(_worker_afv_band_attach, f_chunks):
-                    for is_v, kept in chunk_res:
-                        star_isv.append(is_v)
-                        for pk, ck, cnt in kept:
-                            fib_v_l.append(pk)
-                            fib_d_l.append(ck)
-                            fib_w_l.append((40.0 + 50.0 * min(1.0, cnt / 10.0)) if is_v else (50.0 + 60.0 * min(1.0, cnt / 10.0)))
-                            fib_own_l.append(n_fib)
-                        n_fib += 1
-                        band_stars += 1
+                # Stars are numbered in fibre-id order, not pool order (which depends on the
+                # worker count); a fibre's own windows keep their order (the sort is stable).
+                band_res = sorted(
+                    (st for chunk_res in _run_pool(_worker_afv_band_attach, f_chunks) for st in chunk_res),
+                    key=lambda st: st[0],
+                )
+                for _fid, is_v, kept in band_res:
+                    star_isv.append(is_v)
+                    for pk, ck, cnt in kept:
+                        fib_v_l.append(pk)
+                        fib_d_l.append(ck)
+                        fib_w_l.append((40.0 + 50.0 * min(1.0, cnt / 10.0)) if is_v else (50.0 + 60.0 * min(1.0, cnt / 10.0)))
+                        fib_own_l.append(n_fib)
+                    n_fib += 1
+                    band_stars += 1
                 for fn in ("bnid.i32", "bu.i16", "bqa.u8", "bg.i16", "Q.i8"):
                     (band_dir / fn).unlink(missing_ok=True)
                 if bi == 1 or bi % 5 == 0 or bi == len(z_starts):
@@ -1298,6 +1304,16 @@ def reconstruct_sheet_graph_phase_zarr(
         fib_d = np.asarray(fib_d_l, dtype=np.int32)
         fib_w = np.asarray(fib_w_l, dtype=np.float64)
         fib_own = np.asarray(fib_own_l, dtype=np.int32)
+
+        # Edges in node-id order too: the solve breaks weight and degree ties by position.
+        def _by_node(*cols: np.ndarray) -> tuple[np.ndarray, ...]:
+            o = np.lexsort(cols[::-1])
+            return tuple(c[o] for c in cols)
+
+        ov_u, ov_v, ov_w = _by_node(ov_u, ov_v, ov_w)
+        s0_u, s0_v, s0_d, s0_w = _by_node(s0_u, s0_v, s0_d, s0_w)
+        cut_u, cut_v, cut_d, cut_w = _by_node(cut_u, cut_v, cut_d, cut_w)
+        nm_u, nm_v, nm_d, nm_w = _by_node(nm_u, nm_v, nm_d, nm_w)
 
         W_n, _fib_drop, solve_stats = solve_convex_sheet_graph(
             N,

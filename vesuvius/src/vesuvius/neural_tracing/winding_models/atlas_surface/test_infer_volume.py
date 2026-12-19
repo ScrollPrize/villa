@@ -838,3 +838,133 @@ def test_sheet_graph_sync_phase_does_not_depend_on_tile_order(tmp_path, monkeypa
     assert windings[0] == windings[1]
     assert np.count_nonzero(forward) > 0
     assert np.array_equal(forward, backward), f"{np.count_nonzero(forward != backward)} samples differ"
+
+
+def test_sheet_graph_phase_solve_inputs_independent_of_merge_workers(tmp_path, monkeypatch):
+    """The sheet-graph solve must see the same graph, in the same order, for any worker count."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    zpath, ct, fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, (55, 57, 59))
+    got_specs = []
+    real_specs = IV.build_tile_specs
+    monkeypatch.setattr(IV, "build_tile_specs", lambda *a, **k: got_specs.append(real_specs(*a, **k)) or got_specs[-1])
+    out = tmp_path / "out"
+    IV.run_volume_inference(
+        volume=str(zpath),
+        out_dir=out,
+        model_override=_AnalyticScrollModel(ct, phi_true, band_true, Q_true),
+        volume_scale=0,
+        side=32,
+        overlap=8,
+        chunk_size=16,
+        gpus=None,
+        batch_size=2,
+        emit_tifxyz=False,
+        keep_scratch=True,
+        overwrite=True,
+    )
+    sync = json.loads((out / "phase_sync.json").read_text())
+
+    monkeypatch.setattr(SGS, "_mp_context", lambda: None)  # thread pools: same chunking, no fork
+    seen = []
+    real_solve = SGS.solve_convex_sheet_graph
+
+    def spy(n, *args, **kwargs):
+        arrs = [np.array(a, copy=True) for a in args if isinstance(a, np.ndarray)]
+        arrs += [np.array(kwargs[k], copy=True) for k in sorted(kwargs) if isinstance(kwargs[k], np.ndarray)]
+        seen.append((n, arrs))
+        return real_solve(n, *args, **kwargs)
+
+    monkeypatch.setattr(SGS, "solve_convex_sheet_graph", spy)
+    phases = []
+    for nw in (1, 3):
+        ph = tmp_path / f"phase_w{nw}.zarr"
+        SGS.reconstruct_sheet_graph_phase_zarr(
+            got_specs[-1],
+            sync,
+            out / "scratch" / "phase_tiles",
+            out / "fields.zarr" / "Q",
+            ph,
+            vol_shape=(55, 57, 59),
+            side=32,
+            overlap=8,
+            chunk_size=16,
+            work_dir=tmp_path / f"work_w{nw}",
+            workers=nw,
+        )
+        phases.append(np.asarray(open_zarr(str(ph))[:]))
+    assert len(seen) == 2 and seen[0][0] > 1
+    (n1, a1), (n3, a3) = seen
+    assert n1 == n3 and len(a1) == len(a3)
+    for x, y in zip(a1, a3, strict=True):
+        np.testing.assert_array_equal(x, y)
+    np.testing.assert_array_equal(phases[0], phases[1])
+
+
+def test_sheet_graph_sync_fibre_stars_do_not_depend_on_workers(tmp_path, monkeypatch):
+    """Fibre stars must reach the solve in the same order for any worker count."""
+    import sqlite3
+
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    vol, side, overlap = (192, 500, 500), 192, 38
+    specs = IV.build_tile_specs(vol, (0, 0, 0) + vol, side=side, stride=side - overlap, chunk_size=128)
+    h, w = vol[1] // 2, vol[2] // 2
+    cy, cx = h / 2 + 0.3, w / 2 - 0.2
+    tdir = tmp_path / "tiles"
+    tdir.mkdir()
+    for sp in specs:
+        (oz, oy, ox), _ = IV._half_tile_geom(sp)
+        zz, yy, xx = np.meshgrid(
+            np.arange(96) + oz, np.arange(96) + oy, np.arange(96) + ox, indexing="ij"
+        )
+        r = np.hypot(yy - cy, xx - cx)
+        th = np.mod(np.arctan2(yy - cy, xx - cx), 2.0 * math.pi)
+        u = (-r / 7.0 + th / (2.0 * math.pi)).astype(np.float32)
+        band = np.exp(-0.5 * (np.sin(math.pi * u) / 0.25) ** 2)
+        fg = (r >= 8) & (r <= min(h, w) / 2 - 4)
+        IV._save_phase_tile(tdir / f"t{sp.idx:07d}.bin", u, (band * 255).astype(np.uint8), fg)
+
+    # Horizontal fibres lying on sheets (u = -m), each crossing several tiles.
+    afv = tmp_path / "afv.sqlite"
+    con = sqlite3.connect(afv)
+    con.execute("CREATE TABLE fibers (id INTEGER PRIMARY KEY, family TEXT, min_z REAL, max_z REAL, length REAL)")
+    con.execute("CREATE TABLE blocks (fiber_id INTEGER, first_segment INTEGER, points BLOB)")
+    fid = 0
+    for m in range(3, 15):
+        for z in (20.0, 48.0, 76.0):
+            t = np.linspace(0.0, 0.999, 1200)
+            r = 7.0 * (t + m)
+            zl, yl, xl = np.full_like(t, z), cy + r * np.sin(2 * math.pi * t), cx + r * np.cos(2 * math.pi * t)
+            raw = np.stack([xl * 8 + 3.5, yl * 8 + 3.5, zl * 8 + 3.5], axis=-1).astype(np.float64)
+            fid += 1
+            con.execute("INSERT INTO fibers VALUES (?, 'H', ?, ?, 5000.0)", (fid, z * 8 - 8, z * 8 + 8))
+            con.execute("INSERT INTO blocks VALUES (?, 0, ?)", (fid, raw.tobytes()))
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(SGS, "_mp_context", lambda: None)  # thread pools: same chunking, no fork
+    seen = []
+    solve = SGS.solve_convex_sheet_graph
+
+    def spy(*args, **kwargs):
+        seen.append({k: np.array(v, copy=True) for k, v in kwargs.items() if k.startswith("fib_")})
+        seen[-1]["n_fib"] = kwargs["n_fib"]
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(SGS, "solve_convex_sheet_graph", spy)
+    phases = []
+    for nw in (1, 3):
+        out = tmp_path / f"w{nw}.zarr"
+        SGS.reconstruct_sheet_graph_phase_zarr(
+            specs, {"signs": {}, "active_tile_ids": []}, tdir, None, out,
+            vol_shape=vol, side=side, overlap=overlap, workers=nw, work_dir=tmp_path / f"wd{nw}",
+            afv_path=afv,
+        )
+        phases.append(np.asarray(open_zarr(str(out))[:]))
+    s1, s3 = seen
+    assert s1["n_fib"] > 3, s1["n_fib"]
+    assert set(s1) == set(s3)
+    for k in s1:
+        np.testing.assert_array_equal(s1[k], s3[k], err_msg=k)
+    np.testing.assert_array_equal(phases[0], phases[1])
