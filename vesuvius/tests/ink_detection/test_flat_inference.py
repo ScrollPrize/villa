@@ -324,6 +324,15 @@ def test_tiff_export_is_tiled_lzw_truncating_and_replaceable(tmp_path):
     assert np.all(tifffile.imread(output)[0] == 255)
 
 
+def test_low_memory_cpu_selects_eager_cpu_and_rejects_gpu_options():
+    assert not parse_args([]).low_memory_cpu
+    args = parse_args(["--low-memory-cpu"])
+    assert args.device == "cpu" and not args.compile_model
+    for option in (["--device", "mps"], ["--device", "cuda"], ["--gpus", "0"]):
+        with pytest.raises(SystemExit):
+            parse_args(["--low-memory-cpu", *option])
+
+
 def test_cli_aliases_folder_shorthand_and_segment_resolution(tmp_path):
     args = parse_args(
         [
@@ -390,10 +399,12 @@ def test_folder_mode_logs_existing_prediction_and_summary(
     assert "segments_ran=0 segments_skipped=1" in caplog.text
 
 
-def test_cpu_command_checkpoint_to_tiff_timeline(tmp_path, caplog):
-    mapping = config_mapping(
-        "vesuvius_unet_2p5d", depth=3, side=16
-    )
+@pytest.mark.parametrize(("model_type", "mode"), [
+    ("vesuvius_unet_2p5d", "--no-compile"),
+    ("vesuvius_unet_3d_stem_2d", "--low-memory-cpu"),
+])
+def test_cpu_command_checkpoint_to_tiff_timeline(tmp_path, caplog, model_type, mode):
+    mapping = config_mapping(model_type, depth=3, side=16)
     mapping["image_normalization"] = "robust_mad"
     config = InkConfig.from_mapping(mapping)
     model = make_model(config)
@@ -420,7 +431,7 @@ def test_cpu_command_checkpoint_to_tiff_timeline(tmp_path, caplog):
             str(output),
             "--workers",
             "0",
-            "--no-compile",
+            mode,
             "--blend-mode",
             "constant",
         ]
@@ -438,7 +449,7 @@ def test_cpu_command_checkpoint_to_tiff_timeline(tmp_path, caplog):
                 str(output),
                 "--workers",
                 "0",
-                "--no-compile",
+                mode,
                 "--blend-mode",
                 "constant",
                 "--mask-path",
@@ -459,7 +470,7 @@ def test_cpu_command_checkpoint_to_tiff_timeline(tmp_path, caplog):
             str(output),
             "--workers",
             "0",
-            "--no-compile",
+            mode,
             "--blend-mode",
             "constant",
         ]
