@@ -32,6 +32,37 @@ When a correction solves a position at a masked vertex, the saved surface keeps 
 
 ## Useful Parameters
 
+### Keeping reviewed vertices fixed
+
+In the segmentation editor's custom growth parameters or the CLI parameter
+file, list the vertices that must stay put during this correction. For example,
+to protect the four vertices two cells from (25, 17), use
+
+```json
+{"protected_vertices": [[23, 17], [27, 17], [25, 15], [25, 19]]}
+```
+
+Each pair is a zero-based **[column, row]** on the input surface grid, before
+padding. Use a small set of visible vertices you have checked against the scan.
+In a registered volume, X or Y can be negative. GrowPatch treats a coordinate
+of exactly -1 or a nonpositive Z as missing in the output grid.
+The solver can still move the rest of the patch. A nearby fixed vertex can
+limit how closely the patch fits a correction, so check the result in section.
+
+Use the default level-0 GrowPatch solver with point corrections. Missing or
+masked vertices, rewind, Inpaint, resampling, neural growth and cell
+reoptimization are rejected. Omit the field for ordinary correction.
+
+With `"grow_steps": 0` (the editor's Corrections action), a protected
+correction keeps the original grid dimensions and indices. In an active
+editing session, Undo restores the previous geometry and mask.
+
+The editor remembers custom parameters. Clear `protected_vertices` before
+switching surfaces or running a different operation. If you also grow the
+patch with the CLI, add the output `grid_offset` to both the protected
+indices and any `anchor2d` before another correction on that output.
+For example, after an offset of `[5, 2]`, `[23, 17]` becomes `[28, 19]`.
+
 ### config json for vc_grow_seg_from_seed
 - z_min,z_max - limits z range -> useful to solve a long spiral, can be quite thin (just a few quads)
 - "snapshot-interval" - in tifxyz mode (`--target-dir`) saves snapshot_gen_XXX snapshots at the specified interval; store mode writes no snapshots

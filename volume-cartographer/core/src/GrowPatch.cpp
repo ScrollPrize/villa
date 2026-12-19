@@ -648,10 +648,19 @@ private:
 struct TraceData {
     PointCorrection point_correction;
     vc::tracer::SeedAnchor seed_anchor;
+    // Bound once after resume import, before any solves. Like the seed, these
+    // point into the work grid, which stays allocated throughout the trace.
+    std::vector<vc::tracer::SeedAnchor> protected_vertices;
     const vc::core::util::NormalGridVolume *ngv = nullptr;
     cv::Mat_<uchar> allowed_growth_mask;
 
     vcr::Array* raw_volume = nullptr;
+
+    void constrainVertices(ceres::Problem& problem) const
+    {
+        seed_anchor.apply(problem);
+        for (const auto& vertex : protected_vertices) vertex.apply(problem);
+    }
 };
 
 class ReferenceClearanceCost {
@@ -1958,7 +1967,7 @@ static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask,
     options.max_num_iterations = 10000;
     // options.minimizer_progress_to_stdout = true;
     ceres::Solver::Summary summary;
-    trace_data.seed_anchor.apply(problem);
+    trace_data.constrainVertices(problem);
     ceres::Solve(options, &problem, &summary);
 
     // std::cout << "inpaint solve " << summary.BriefReport() << std::endl;
@@ -2074,7 +2083,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     ceres::Solver::Summary summary;
 
-    trace_data.seed_anchor.apply(problem);
+    trace_data.constrainVertices(problem);
     ceres::Solve(options, &problem, &summary);
 
     if (timing) {
@@ -2110,6 +2119,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
     }
     const auto growthMethod = params.value("growth_method", std::string("default"));
+    const bool protect = params.contains("protected_vertices");
+    if (protect && (growthMethod != "default" || !resume_surf || corrections.getAllCollections().empty() ||
+                    scale != 1.0f || params.value("growth_scale", 0) != 0 || params.value("inpaint", false) ||
+                    params.contains("neural_socket") || params.value("cell_reopt_mode", false) ||
+                    params.value("rewind_gen", -1) != -1))
+        throw std::invalid_argument("protected_vertices requires level-0 GrowPatch correction without rewind or Inpaint");
     if (growthMethod != "default") {
         if (growthMethod != "projection" && growthMethod != "streamline")
             throw std::invalid_argument("growth_method must be default, projection or streamline");
@@ -2803,11 +2818,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
     auto create_surface_from_state = [&, &f_timer = *timer]() {
         trace_data.seed_anchor.verify();
-        cv::Rect used_area_safe = used_area;
-        used_area_safe.x -= 2;
-        used_area_safe.y -= 2;
-        used_area_safe.width += 4;
-        used_area_safe.height += 4;
+        for (const auto& vertex : trace_data.protected_vertices) vertex.verify();
+        // A protected correction without growth is an in-place edit. Keep
+        // its indices and dimensions so VC3D can restore the grid on undo.
+        const int border = protect && params.value("grow_steps", -1) == 0 ? 0 : 2;
+        const cv::Rect used_area_safe(used_area.x - border, used_area.y - border,
+                                     used_area.width + 2 * border, used_area.height + 2 * border);
         cv::Mat_<cv::Vec3d> points_crop = trace_params.dpoints(used_area_safe);
         cv::Mat_<uint16_t> generations_crop = generations(used_area_safe);
 
@@ -3047,6 +3063,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             use_growth_scale ? growth_source_size_from_meta(resume_surf->meta) : resume_points.size(),
             use_growth_scale ? (1.0f / static_cast<float>(growth_scale_factor)) : 1.0f);
 
+        if (protect && !trace_data.point_correction.isValid())
+            throw std::invalid_argument("protected_vertices requires a usable point correction");
         if (trace_data.point_correction.isValid()) {
             trace_data.point_correction.init(trace_params.dpoints, resume_area);
 
@@ -3118,6 +3136,34 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                             }
                         }
                     }
+                }
+            }
+
+            if (protect) {
+                if (trace_data.point_correction.all_grid_locs().empty())
+                    throw std::invalid_argument("protected_vertices requires a usable point correction");
+                const auto& cells = params.at("protected_vertices");
+                if (!cells.is_array() || cells.empty())
+                    throw std::invalid_argument("protected_vertices must be a non-empty array of [column, row] pairs");
+                // Correction support may include hidden XYZ. Apply the same
+                // visibility rule as visible_resume_generation before binding.
+                const cv::Mat_<uint8_t> marker = mask.empty()
+                    ? resume_surf->channel("growth_exclusions", SURF_CHANNEL_NORESIZE) : cv::Mat{};
+                for (const auto& cell : cells) {
+                    if (!cell.is_array() || cell.size() != 2 || !cell[0].is_number_integer() ||
+                        !cell[1].is_number_integer() || cell[0] < 0 || cell[0] >= resume_points.cols ||
+                        cell[1] < 0 || cell[1] >= resume_points.rows)
+                        throw std::invalid_argument("protected_vertices needs integer [column, row] pairs in the input grid");
+                    const cv::Point input(cell[0].get<int>(), cell[1].get<int>());
+                    const auto work = input + resume_area.tl();
+                    auto& point = trace_params.dpoints(work);
+                    // A registered input can be visible but fail the output mask in finish_resume_surface.
+                    if ((!mask.empty() && !mask(input)) || (!marker.empty() && marker(input)) ||
+                        !(trace_params.state(work) & STATE_LOC_VALID) || !vc::geometry::validSurfacePoint(point))
+                        throw std::invalid_argument("protected_vertices cannot include masked or missing vertices");
+                    auto& vertex = trace_data.protected_vertices.emplace_back();
+                    vertex.configure({point[0], point[1], point[2]}, false);
+                    vertex.bind(point.val);
                 }
             }
 
@@ -3868,7 +3914,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     problem.SetParameterBlockVariable(&trace_params.dpoints(p)[0]);
 
                     ceres::Solver::Summary summary;
-                    trace_data.seed_anchor.apply(problem);
+                    trace_data.constrainVertices(problem);
                     ceres::Solve(options, &problem, &summary);
 
                     local_optimization(1, p, trace_params, trace_data, gen_loss, true, false);
