@@ -152,6 +152,40 @@ def slice_rows(acq, geometry, detector, measurements, heights, *, reference_xy=(
                                                  measurements, heights, reference_xy, device))
 
 
+def predict_opposed(acq, geometry, target, source, data, *, tile=(16, 64),
+                    position_tolerance=.01, angle_tolerance=.01, device="auto"):
+    """Predict native target windows from opposed exposures in the same scan.
+
+    Each source view gives the middle frame and top-left stored pixel for
+    one block. Data have shape (views, frames, rows, cols) with an odd
+    number of consecutive frames. Keep the source window fixed in detector
+    coordinates across those frames. Give the source extra margins for
+    Lanczos3 and centre it approximately on the matched material height.
+    All target exposures must be absent from every source block.
+
+    The local map uses the actual ray directions and encoder poses at the
+    shutter times. It matches transverse direction and position at the
+    target intercept. Reported maxima over tile probes are position_error
+    in pixels, angle_error in nominal frame angles, and slope_error in
+    pixels per pixel of depth. Check slope_error even if the first two
+    tolerances pass. An opposed ray can differ in vertical tilt.
+    """
+    return _core.projection_predict_opposed(acquisition(acq), _text(geometry), target, source, data,
+                                            tile, position_tolerance, angle_tolerance, device)
+
+
+def opposed_bins(observed, aligned, *, frequency=(.015, .26), min_coherence=.2, device="auto"):
+    """Accumulate training spectra for fit_column_phase from paired intensity windows.
+
+    Supply equally sized (views, rows, cols) stacks in the orientation of
+    observed. Use predict_opposed to align the other stack. The operator
+    removes the Hann-weighted mean, applies a separable Hann taper and
+    sums the cross and power spectra over all views before selecting
+    bins by radial frequency (cycles/pixel) and magnitude coherence.
+    """
+    return _core.projection_opposed_bins(observed, aligned, frequency, min_coherence, device)
+
+
 def fit_column_phase(bins, *, start, lower, upper):
     """Fit a three-lobe detector phase from training-only near-opposite spectra.
 

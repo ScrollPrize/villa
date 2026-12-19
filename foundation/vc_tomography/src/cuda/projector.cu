@@ -1,6 +1,16 @@
 #include "fixed_sum.cuh"
 #include "transpose.cuh"
 #include "common/projector_backend.hpp"
+#include "common/opposed.hpp"
+
+namespace vc_tomography::projection::kernel::opposed::cuda {
+using vc_tomography::cuda::each;
+void run(Gather f, std::size_t n) { each(n, f); }
+void run(WeightedSum f, std::size_t n) { each(n, f); }
+void run(Mean f, std::size_t n) { each(n, f); }
+void run(Taper f, std::size_t n) { each(n, f); }
+void run(CrossSpectrum f, std::size_t n) { each(n, f); }
+}
 
 namespace vc_tomography::projection::kernel::cuda {
 using namespace vc_tomography::cuda;

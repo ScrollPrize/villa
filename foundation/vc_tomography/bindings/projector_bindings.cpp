@@ -371,6 +371,46 @@ void bind_projector(nb::module_& m) {
                               array(std::move(rows.angles), {heights.size(), d.views.size()}));
     }, "acquisition"_a, "parameters"_a, "detector"_a, "measurements"_a, "heights"_a, "reference_xy"_a, "device"_a);
 
+    m.def("projection_predict_opposed", [](const Acquisition& a, const std::string& text, const Detector& target,
+            const Detector& source, py::HostIn data, std::array<int,2> tile, double position, double angle,
+            const std::string& device) {
+        py::require(data.ndim() == 4 && data.shape(0) == source.views.size() && data.shape(1) <= INT_MAX &&
+                    data.shape(2) == std::size_t(source.rows) && data.shape(3) == std::size_t(source.cols),
+                    "predict_opposed: expected source data shaped (views, frames, rows, cols)");
+        OpposedPrediction result;
+        {
+            nb::gil_scoped_release release;
+            result = predict_opposed(a, parse_geometry(a, text), target, source, int(data.shape(1)),
+                                     {data.data(), data.size()}, {tile[0], tile[1], position, angle},
+                                     parse_device(device, true));
+        }
+        nb::dict out;
+        out["prediction"] = array(std::move(result.values), shape(target));
+        out["position_error"] = result.position_error;
+        out["angle_error"] = result.angle_error;
+        out["slope_error"] = result.slope_error;
+        return out;
+    }, "acquisition"_a, "parameters"_a, "target"_a, "source"_a, "data"_a, "tile"_a,
+       "position_tolerance"_a, "angle_tolerance"_a, "device"_a);
+
+    m.def("projection_opposed_bins", [](py::HostIn observed, py::HostIn aligned, std::array<double,2> frequency,
+                                        double min_coherence, const std::string& device) {
+        py::require(observed.ndim() == 3 && py::shape_of(observed) == py::shape_of(aligned) &&
+                    observed.shape(1) <= INT_MAX && observed.shape(2) <= INT_MAX,
+                    "opposed_bins: expected matching (views, rows, cols) arrays");
+        std::vector<calibration::OpposedBin> bins;
+        {
+            nb::gil_scoped_release release;
+            bins = opposed_bins(int(observed.shape(1)), int(observed.shape(2)), {observed.data(), observed.size()},
+                                {aligned.data(), aligned.size()}, frequency[0], frequency[1], min_coherence,
+                                parse_device(device, true));
+        }
+        auto out = py::new_array_t<double>({bins.size(), 6});
+        for (std::size_t i = 0; i < bins.size(); ++i)
+            std::copy_n(bins[i].data(), 6, out.data()+6*i);
+        return out;
+    }, "observed"_a, "aligned"_a, "frequency"_a, "min_coherence"_a, "device"_a);
+
     m.def("projection_pair_offsets", [](const Acquisition& a, const std::string& text, const PairData& data) {
         const auto obs = pairs(data);
         auto out = py::new_array_t<double>({obs.size(), 2});

@@ -140,22 +140,45 @@ offsets by tile pair, angle and spatial frequency before enabling the correction
 reconstruction. An opposing pair measures a two-view separation, and its error cannot in
 general be divided by two to obtain the error of either ray.
 
-The native `calibration::fit_column_phase` in `vc_tomography/calibration/transfer.hpp`
-fits a point lobe and two wider lobes to paired spectra. The first weight is one and the
-first spreads are zero. A common amplitude or symmetric blur cancels in the phase. Select
-the frequencies and bounds for your experiment. The following example takes accumulated
-spectra of equally sized, windowed intensity patches. For each pair, subtract the weighted
-mean, apply the same taper and form `A * conj(B)`. If the expected match in the reversed
-patch is at `(row + dy, column + dx)`, multiply that cross spectrum by
-`exp(-2πi (u dx + v dy))` before summing. The power arrays sum `abs(A)**2` and
-`abs(B)**2` on the same bins. Exclude poorly correlated bands and the column Nyquist bin.
+The C++ functions `projection::predict_opposed` and `projection::opposed_bins` in
+`vc_tomography/projection_matching.hpp` prepare measurements for
+`calibration::fit_column_phase` in `vc_tomography/calibration/transfer.hpp`.
+The ray correspondence calculation runs on the host. The interpolation, taper and
+spectral accumulation support both CPU and CUDA.
+
+Supply two lists of native detector windows from one scan. For each target, choose a
+source frame near the opposing angle and use the encoder height to locate the overlapping
+material. A half turn can move the sampled row by hundreds of pixels. Each source view
+specifies the middle frame of an odd stack of at least seven consecutive frames with the
+same top-left pixel. Allow extra margins for the warp and the six-tap Lanczos kernel.
+No target exposure may appear in any source stack, even in a different window.
+
+The solver uses the recorded poses and row clock to match the horizontal direction and
+the transverse position and height at the target ray's intercept. It interpolates in
+frame, row and column. A local affine approximation is checked at the centre, edge
+midpoints and corners of each tile. The default tolerances are 0.01 pixel for position
+and 0.01 nominal frame angles for direction. Reduce the tile size if this check fails.
+The two rays can still differ in vertical slope. For a horizontal distance `depth` in
+pixels from the intercept plane, inspect `position_error + depth * slope_error` at the
+probes. This estimates a separation under the supplied model. It cannot certify the
+accuracy of the acquisition geometry.
+
+`opposed_bins` takes corresponding stacks of flat-normalized intensities, subtracts
+each patch's Hann-weighted mean and applies a separable Hann taper. It sums
+`A * conj(B)` and the two power spectra over views. The six output columns are
+horizontal and vertical frequency in cycles/pixel, real and imaginary cross spectrum,
+and the two powers. It selects positive horizontal frequencies below Nyquist, a radial
+band and minimum magnitude coherence. The input from `predict_opposed` is already
+aligned and reversed. Use only training exposures for both sides of this fit.
 
 ```python
-def fit_phase(u, v, cross, power_a, power_b):
-    radius = np.hypot(u, v)
-    scale = np.sqrt(power_a * power_b)
-    keep = (u > 0) & (radius >= .015) & (radius <= .26) & (scale > 0) & (abs(cross) >= .2*scale)
-    bins = np.stack([a[keep] for a in (u, v, cross.real, cross.imag, power_a, power_b)], axis=1)
+def fit_phase(acq, geometry, target, source, observed, blocks, depth, tolerance):
+    # observed[view, row, col] and blocks[view, frame, row, col] are float32.
+    aligned = P.predict_opposed(acq, geometry, target, source, blocks)
+    if aligned["position_error"] + depth * aligned["slope_error"] > tolerance:
+        raise ValueError("Opposing beams separate too far inside the object")
+    bins = P.opposed_bins(observed, aligned["prediction"],
+                          frequency=(.015, .26), min_coherence=.2)
     result = P.fit_column_phase(
         bins, start=[-.8, .9, .5, .95, .6, .6, 2.4, 2.5, 3.],
         lower=[-1.25] + [.01, -1.25, .03, .03]*2, upper=[1.25] + [4., 5., 6., 6.]*2,
@@ -165,12 +188,18 @@ def fit_phase(u, v, cross, power_a, power_b):
     return dict(column_phase=result["column_phase"], phase_cutoff=.3)
 ```
 
-The fitted residual is the wrapped phase of the measured cross spectrum relative to
+The fit uses a point lobe with weight one and two wider lobes. Common amplitude
+and symmetric blur cancel in phase. The fitted residual is the wrapped phase of the
+measured cross spectrum relative to
 `H²`, weighted by the square root of cross-spectrum magnitude times coherence, with
 mean squared weight one. `rms` is in radians. The fit checks the rank of the nine-parameter
 Jacobian before and after optimization. Include vertical as well as horizontal frequencies.
 The bounded problem can have local minima. Check performance on a separate validation set
-before fixing parameters for a held-out comparison.
+before fixing parameters for a held-out comparison. Keep evaluation targets out of
+calibration, reconstruction and every source stack across all calls. For a common
+response, apply the phase twice to an aligned opposed prediction and once to an
+object prediction. Use the phase alone for the opposed check, as the measured
+source already includes propagation and detector blur.
 
 ### Varying the phase across one detector
 

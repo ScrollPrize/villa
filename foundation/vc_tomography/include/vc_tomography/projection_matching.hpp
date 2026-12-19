@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include "vc_tomography/calibration/transfer.hpp"
 #include "vc_tomography/common.hpp"
 #include "vc_tomography/projector.hpp"
 
@@ -19,6 +20,35 @@ struct RayPair {
 };
 // B minus A in height and across-beam position, in stored pixels.
 std::vector<std::array<double, 2>> pair_offsets(const Acquisition&, const Geometry&, const std::vector<RayPair>&);
+
+struct OpposedOptions {
+    int tile_rows = 16, tile_cols = 64;
+    double position_tolerance = .01;  // detector pixels at the target intercept
+    double angle_tolerance = .01;     // units of the nominal angle per frame
+};
+struct OpposedPrediction {
+    std::vector<float> values;
+    // Maxima over the centre, corners and edge midpoints of each tile.
+    double position_error = 0, angle_error = 0;
+    double slope_error = 0;  // transverse separation per unit depth, including vertical tilt
+};
+// Predict target windows from opposed measured rays in the same scan.
+// Source values are contiguous [view, frame, row, column]. Each source
+// view identifies the middle frame and the common top-left pixel of its
+// consecutive windows. Target frames must not occur in any source block.
+// Locally match horizontal direction and position on the stage plane,
+// then interpolate the data with Lanczos3, without fitting a target image.
+OpposedPrediction predict_opposed(const Acquisition&, const Geometry&, const Detector& target,
+                                  const Detector& source, int frames, std::span<const float> values,
+                                  const OpposedOptions& = {}, Device = Device::CPU);
+
+// Build inputs for calibration::fit_column_phase from paired native
+// intensities [view, row, column]. The second stack has already been
+// reversed and aligned, e.g. by predict_opposed. Frequencies are radial
+// cycles/pixel. Coherence is the magnitude of the normalized cross spectrum.
+std::vector<calibration::OpposedBin> opposed_bins(int rows, int cols, std::span<const float> observed,
+                                                 std::span<const float> aligned, double low, double high,
+                                                 double min_coherence, Device = Device::CPU);
 
 struct MatchOptions {
     // Only named parameters can move. Each value is the maximum absolute
