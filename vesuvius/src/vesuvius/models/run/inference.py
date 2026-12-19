@@ -320,6 +320,7 @@ class Inferer():
     # Off unless __init__ is given in_memory_blend (class-level so partially built instances work too).
     in_memory_blend = None
     blender = None
+    input_scale = 1.0
 
     def __init__(self,
                  model_path: str = None,
@@ -351,6 +352,7 @@ class Inferer():
                  bbox: [list, tuple] = None,
                  chunk_cache_mb: int = 0,
                  in_memory_blend: dict = None,
+                 input_scale: float = 1.0,
                  ):
         print(f"Initializing Inferer with output_dir: '{output_dir}'")
         if output_dir and not output_dir.strip():
@@ -390,6 +392,9 @@ class Inferer():
         # in_memory_blend['output_path'] instead of to logits_part_*.zarr (see InMemoryBlender).
         self.in_memory_blend = dict(in_memory_blend) if in_memory_blend else None
         self.blender = None
+        # Resample the raw input by this factor before normalization; blend/finalize map the result back
+        # (vesuvius.models.run.input_scale). 1.0 leaves every step as it is without the flag.
+        self.input_scale = float(input_scale)
         self.model_patch_size = None
         self.num_classes = None
 
@@ -431,6 +436,14 @@ class Inferer():
             wait_timeout = self.in_memory_blend.get('wait_timeout', 300)
             if not np.isfinite(wait_timeout) or wait_timeout <= 0:
                 raise ValueError("blend_wait_timeout must be finite and positive.")
+        if self.input_scale != 1.0:
+            from vesuvius.models.run.input_scale import validate_input_scale
+            validate_input_scale(self.input_scale)
+            if self.in_memory_blend is not None:
+                raise ValueError("--input_scale cannot be combined with --blend_in_memory; write the logits and "
+                                 "run vesuvius.blend_and_finalize, which maps the output back to the input grid.")
+            if self.save_softmax:
+                raise ValueError("--input_scale cannot be combined with --save_softmax.")
         # Defer patch size validation until after model loading if not explicitly provided
 
         # --- Output Setup ---
@@ -887,6 +900,7 @@ class Inferer():
                 "np.float16" if self.device.type == "cuda"
                 else "np.float32"
             ),
+            **({'input_scale': self.input_scale} if self.input_scale != 1.0 else {}),
         )
 
         expected_attr_name = 'all_positions'
@@ -1075,6 +1089,11 @@ class Inferer():
                 # Record the requested ROI (global voxel coords, half-open) so the
                 # output is self-describing about which region was processed.
                 self.output_store.attrs['bbox'] = list(self.bbox)
+            if self.input_scale != 1.0:
+                # Patch coordinates and original_volume_shape are on the resampled grid; blend/finalize
+                # read these two to map the result back onto the input grid.
+                self.output_store.attrs['input_scale'] = self.input_scale
+                self.output_store.attrs['input_scale_frame'] = self.dataset.input_scale_frame
             
             # Store multi-task metadata if applicable
             if self.is_multi_task and self.target_info:
@@ -1430,6 +1449,15 @@ def build_parser():
     parser.add_argument('--blend_compression_level', type=int, default=1, choices=range(10),
                         help='With --blend_in_memory: compression level (0-9, 0=none) of the output, '
                              'as blend_and_finalize --compression_level. Default: 1')
+    parser.add_argument('--input_scale', type=float, default=1.0,
+                        help='Resample the raw input by this factor (trilinear, cell-centred) before '
+                             'normalization and inference, e.g. 1.4 to enlarge it. Patches tile the '
+                             'resampled grid (of the --bbox region when given); vesuvius.blend_and_finalize '
+                             'and vesuvius.finalize_outputs map the binary-mode output back onto the input '
+                             'grid, cutting --threshold after that. Not with --blend_in_memory or '
+                             '--save_softmax. Scored against truth at 1.4 only (PHercParis4, level 2); '
+                             'values below 1 are untested and shrink the scan without an anti-aliasing '
+                             'filter. Default: 1.0 (off)')
     return parser
 
 
@@ -1457,6 +1485,16 @@ def main():
         except ValueError as e:
             parser.error(str(e))
         print(f"Restricting inference to bbox (z0,z1,y0,y1,x0,x1): {bbox}")
+
+    if args.input_scale != 1.0:
+        from vesuvius.models.run.input_scale import validate_input_scale
+        try:
+            validate_input_scale(args.input_scale)
+        except ValueError as e:
+            parser.error(str(e))
+        if args.blend_in_memory:
+            parser.error("--input_scale cannot be combined with --blend_in_memory; write the logits and run "
+                         "vesuvius.blend_and_finalize, which maps the output back to the input grid.")
 
     in_memory_blend = None
     if args.blend_in_memory:
@@ -1516,6 +1554,7 @@ def main():
         bbox=bbox,
         chunk_cache_mb=args.chunk_cache_mb,
         in_memory_blend=in_memory_blend,
+        input_scale=args.input_scale,
     )
 
     try:

@@ -62,6 +62,7 @@ class VCDataset(Dataset):
             cache: bool = False,
             cache_size_mb: int = 256,
             io_threads: Optional[int] = None,  # Reader threads; 1 inside DataLoader workers
+            input_scale: float = 1.0,  # Resample the raw input by this factor (see models/run/input_scale.py)
             ):
         """
         Dataset for nnUNet inference over a local or remote Zarr array or OME-Zarr group (level 0).
@@ -95,6 +96,9 @@ class VCDataset(Dataset):
                 Overlapping patches then reuse chunks instead of fetching them again.
                 Requires zarr 3.
             cache_size_mb: Size bound of that cache in megabytes (default 256).
+            input_scale: Resample the raw input by this factor before normalization (1.0 = off). The dataset then
+                reads a resampled view of the bbox (or of the whole volume) and tiles it on its own; patch
+                coordinates are in that resampled frame, which `input_scale_frame` describes.
         """
         self.input_path = input_path
         self.targets = targets
@@ -150,6 +154,13 @@ class VCDataset(Dataset):
             node = node["0"]
             self._array_url += '/0'
         self.reader = node
+        self.input_scale = float(input_scale)
+        self.input_scale_frame = None
+        if self.input_scale != 1.0:
+            from vesuvius.models.run.input_scale import ScaledReader
+            self.reader = ScaledReader(node, self.input_scale, self.bbox)
+            self.input_scale_frame = self.reader.frame()
+            self.bbox = None  # the bbox is the resampled region itself
 
         self.input_shape = tuple(int(n) for n in self.reader.shape)  # Z, Y, X or C, Z, Y, X
         self.input_dtype = self.reader.dtype
@@ -336,6 +347,8 @@ class VCDataset(Dataset):
     def _build_non_empty_mask_from_chunks(self, use_path):
         if not self.skip_empty_patches or not self.all_positions:
             return None
+        if getattr(self, 'input_scale', 1.0) != 1.0:
+            return None  # the chunk index describes the source grid, not the resampled one
         if use_path is None:
             return None
 
