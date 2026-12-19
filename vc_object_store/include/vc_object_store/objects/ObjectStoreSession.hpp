@@ -468,6 +468,12 @@ public:
     // Poll from the application's event loop. Includes external commits and
     // every record kind, tagged by attachment, in order per attachment.
     std::vector<StoreSessionEvent> takeEvents();
+    // Called after each write through this session has ended (submitted
+    // requests, edits and fetched geometry), on the writing thread and without
+    // session locks, so the application can call takeEvents() now rather than
+    // at its next poll. It must not reenter the session; post to the event
+    // loop instead.
+    void setWriteListener(std::function<void()>);
 
     // Editing an object from the version on screen: throws unless the pin is
     // still its current version.
@@ -482,6 +488,8 @@ private:
     std::shared_ptr<Attachment> find(const AttachmentIdentity&) const;
     std::shared_ptr<Attachment> acquire(const AttachmentIdentity&, bool write);
     void release(Attachment&, bool write);
+    // Runs the write listener (setWriteListener) after a write has ended.
+    void wrote();
     void retire(const std::shared_ptr<Attachment>&);
     void observe(Attachment&);
     void startFetching(Attachment&);
@@ -499,6 +507,7 @@ private:
     std::vector<std::shared_ptr<Attachment>> attached_;
     uint64_t generation_ = 0;
     std::vector<StoreSessionEvent> events_;
+    std::function<void()> writeListener_;
     using Drafts = std::map<std::string, std::shared_ptr<const detail::SurfaceDraft>>;
     // Guarded by mutex_; queries take a snapshot.
     Drafts drafts_;
