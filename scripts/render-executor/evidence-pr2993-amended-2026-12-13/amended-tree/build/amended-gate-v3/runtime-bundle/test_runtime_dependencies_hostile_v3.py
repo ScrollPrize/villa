@@ -15,7 +15,7 @@ from typing import Callable
 
 BUNDLE = Path(__file__).resolve().parent
 ROOT = Path(__file__).resolve().parents[3]
-MANIFEST = BUNDLE / "RUNTIME_DEPENDENCY_MANIFEST.json"
+MANIFEST = BUNDLE / "RUNTIME_DEPENDENCY_MANIFEST_V3.json"  # Phase A: was the pre-V3 name; the suite died with FileNotFoundError before running a case
 OUT = BUNDLE / "HOSTILE_TEST_RECEIPT.json"
 
 spec = importlib.util.spec_from_file_location("runtime_gate", BUNDLE / "validate_runtime_dependencies.py")
