@@ -31,8 +31,8 @@ prizes:
     hook: "Detect ink directly in the 3D CT volume, without a segmentation."
   - id: first-letters-2027
     title: "First Letters"
-    amount: 250000
-    cadence: "Max 5 more scrolls · Deadline June 25th, 2027"
+    amount: 200000
+    cadence: "Max 4 more scrolls · Deadline June 25th, 2027"
     href: "/prizes#first-letters-prizes"
     hook: "$50,000 per scroll across the eligible unread scroll volumes: uncover 10 letters within a single 4 cm² area."
   - id: first-title
