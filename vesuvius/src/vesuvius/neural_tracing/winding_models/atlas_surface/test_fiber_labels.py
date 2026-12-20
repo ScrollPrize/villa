@@ -727,7 +727,7 @@ def test_unified_64ch_shared_decoder_exact_merge_and_crosstalk():
     unified = AtlasV9Model(
         init_backbone="none",
         grad_checkpointing=False,
-        widths=(DECODER_WIDTHS[0], DECODER_WIDTHS[1], DECODER_WIDTHS[2], 64),
+        widths=(DECODER_WIDTHS[0], DECODER_WIDTHS[1], 128, 64),
         decoder_ctx_48=True,
         decoder_ctx_96=True,
         extra_vit_blocks=2,
@@ -745,23 +745,44 @@ def test_unified_64ch_shared_decoder_exact_merge_and_crosstalk():
         a = src.eval()(ct)
         b = unified.eval()(ct)
     assert b["fiber"].shape == (1, FIBER_V2_CHANNELS, 32, 32, 32)
-    for k in ("band", "Q", "phi_24_c", "delta_phi_48", "delta_phi_96", "phi_96", "phasor_delta_96", "snap_192", "phi_192"):
+    # Exact step-0 parity for BOTH every winding output AND all 15 fiber channels!
+    for k in (
+        "band", "Q", "phi_24_c", "delta_phi_48", "delta_phi_96",
+        "phi_96", "phasor_delta_96", "snap_192", "phi_192", "fiber",
+    ):
         assert torch.allclose(a[k], b[k], atol=1e-5, rtol=1e-5), (k, float((a[k] - b[k]).abs().max()))
 
-    # Verify full bidirectional sheet <-> fiber crosstalk gradients on step 1!
+    # Verify full bidirectional sheet <-> fiber crosstalk gradients at 96³ & 192³, AND step-1 grads on extra ViT blocks!
     unified.train()
-    unified.zero_grad(set_to_none=True)
+    opt = torch.optim.SGD(unified.parameters(), lr=1e-2)
+    opt.zero_grad(set_to_none=True)
     out = unified(ct)
-    (out["band"].square().mean() + out["phi_192"].square().mean() + out["fiber"].square().mean()).backward()
+    (out["band"].square().mean() + out["phi_96"].square().mean() + out["phi_192"].square().mean() + out["fiber"].square().mean()).backward()
     assert float(unified.heads["band"].weight.grad[:, 32:].abs().sum()) > 0
     assert float(unified.heads["snap"].inp.weight.grad[:, 32:64].abs().sum()) > 0
+    assert float(unified.heads["delta_phi_96"].weight.grad[:, 64:].abs().sum()) > 0
     assert float(unified.heads["fiber"].weight.grad[:, :32].abs().sum()) > 0
+    assert float(unified.decoder.proj_96[0].weight.grad[:32, 64:].abs().sum()) > 0
+    assert float(unified.decoder.proj_96[0].weight.grad[32:, :64].abs().sum()) > 0
+    assert float(unified.decoder.ctx_96.c1[0].weight.grad[64:, :64].abs().sum()) > 0
+    assert float(unified.decoder.ctx_96.c2[1].weight.grad[:64].abs().sum()) > 0
     assert float(unified.decoder.block_192.second.weight.grad[:32, 32:].abs().sum()) > 0
     assert float(unified.decoder.block_192.second.weight.grad[32:, :32].abs().sum()) > 0
     assert float(unified.decoder.ctx_48.c2[1].weight.grad.abs().sum()) > 0
-    assert float(unified.decoder.ctx_96.c2[1].weight.grad.abs().sum()) > 0
-    assert float(unified.backbone.blocks[10].gamma_1.grad.abs().sum()) > 0
-    assert float(unified.backbone.blocks[10].gamma_2.grad.abs().sum()) > 0
+    # Extra ViT blocks wake up immediately on step 1 via zero-init attn.proj / mlp.fc2 (no gamma=0 saddle!)
+    for bi in (10, 11):
+        assert float(unified.backbone.blocks[bi].attn.proj.weight.grad.abs().sum()) > 0
+        assert float(unified.backbone.blocks[bi].mlp.fc2.weight.grad.abs().sum()) > 0
+    opt.step()
+    # On step 2, qkv / fc1 / gamma_1 / gamma_2 all receive non-zero gradients too!
+    opt.zero_grad(set_to_none=True)
+    out2 = unified(ct)
+    (out2["band"].square().mean() + out2["phi_192"].square().mean() + out2["fiber"].square().mean()).backward()
+    for bi in (10, 11):
+        assert float(unified.backbone.blocks[bi].attn.qkv.weight.grad.abs().sum()) > 0
+        assert float(unified.backbone.blocks[bi].mlp.fc1.weight.grad.abs().sum()) > 0
+        assert float(unified.backbone.blocks[bi].gamma_1.grad.abs().sum()) > 0
+        assert float(unified.backbone.blocks[bi].gamma_2.grad.abs().sum()) > 0
 
 
 def test_fiber_sheet_ortho_loss_is_zero_when_orthogonal_and_scale_invariant():

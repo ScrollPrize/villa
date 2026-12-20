@@ -1551,6 +1551,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "extra_vit_blocks": 0,
         "extra_backbone_lr": None,
         "decoder_96_only": False,
+        "decoder_width_96": 64,
         "decoder_width_192": 32,
         "decoder_ctx_48": False,
         "decoder_ctx_96": False,
@@ -1868,105 +1869,172 @@ def _extend_fiber_opt_state(saved: dict, opt: torch.optim.Optimizer) -> dict:
 
 
 def _widen_192_warm_start(model: AtlasV9Model, sd: dict[str, torch.Tensor]) -> None:
-    """Expand a 32-ch 192³ checkpoint into a wider unified `CleanTrilinearDecoder` (e.g. c0=64), optionally
-    block-diagonal-merging a trained `FiberDecoder` into channels `[c_old:c_old+c_fib]`.
+    """Expand a 64/32-ch (96³/192³) checkpoint into a wider unified `CleanTrilinearDecoder` (e.g. c1=128, c0=64),
+    optionally block-diagonal-merging a trained `FiberDecoder` into channels `[c1_old:c1_old+c1_fib]` at 96³ and
+    `[c0_old:c0_old+c0_fib]` at 192³.
 
-    Guarantees bit-for-bit identical winding outputs (`band`, `Q`, `phi_*`, `phasor`, `snap`) on step 0 while
-    giving all heads direct crosstalk across every channel of `block_192` from step 1 onward.
+    Guarantees bit-for-bit identical winding outputs (`band`, `Q`, `phi_*`, `phasor`, `snap`) — and when 96³ is also
+    widened to accommodate `FiberDecoder`'s 96³ branch, bit-for-bit identical 15-ch `fiber` outputs too — on step 0,
+    while giving all heads direct bidirectional crosstalk at both 96³ and 192³ from step 1 onward.
     """
     model_sd = model.state_dict()
     if "decoder.block_192.first.weight" not in sd or "decoder.block_192.first.weight" not in model_sd:
         return
-    c_old = int(sd["decoder.block_192.first.weight"].shape[0])
-    c_new = int(model_sd["decoder.block_192.first.weight"].shape[0])
-    if c_new <= c_old:
+    c1_old = int(sd["decoder.block_96.first.weight"].shape[0])
+    c1_new = int(model.widths[2])
+    c0_old = int(sd["decoder.block_192.first.weight"].shape[0])
+    c0_new = int(model_sd["decoder.block_192.first.weight"].shape[0])
+    if c1_new <= c1_old and c0_new <= c0_old:
         return
-
-    # Keep zero-init decoder.ctx_96 fresh if absent in source checkpoint.
-    for k, v in model_sd.items():
-        if k.startswith("decoder.ctx_96.") and k not in sd:
-            sd[k] = v.clone()
 
     has_fib_dec = (
         "heads.fiber.block_192.first.weight" in sd
         and "heads.fiber.skip0_proj.0.weight" in sd
         and "heads.fiber.out_proj.weight" in sd
     )
-    c_fib = int(sd["heads.fiber.block_192.first.weight"].shape[0]) if has_fib_dec else 0
-    merge_fib = has_fib_dec and (c_old + c_fib <= c_new)
+    has_fib_96 = (
+        has_fib_dec
+        and "heads.fiber.block_96.first.weight" in sd
+        and "heads.fiber.ctx_96.c1.0.weight" in sd
+        and "heads.fiber.proj_96.0.weight" in sd
+    )
+    c1_fib = int(sd["heads.fiber.block_96.first.weight"].shape[0]) if has_fib_96 else 0
+    c0_fib = int(sd["heads.fiber.block_192.first.weight"].shape[0]) if has_fib_dec else 0
+    merge_fib_96 = has_fib_96 and (c1_old + c1_fib <= c1_new) and ("decoder.block_96_ext.first.weight" in model_sd)
+    merge_fib_192 = has_fib_dec and (c0_old + c0_fib <= c0_new)
 
-    # 1) proj_96 (64 -> c_new) & skip0_proj (33 -> c_new): exact copy into [0:c_old]; merge fiber skip0_proj into [c_old:]
-    for base, copy_fib in (("decoder.proj_96", False), ("decoder.skip0_proj", merge_fib)):
-        for suf in ("0.weight", "1.weight", "1.bias"):
-            k = f"{base}.{suf}"
-            dst = model_sd[k].clone()
-            dst[:c_old].copy_(sd[k])
-            if copy_fib:
-                fk = f"heads.fiber.{base.split('.', 1)[1]}.{suf}"
-                dst[c_old : c_old + c_fib].copy_(sd[fk])
-            elif base == "decoder.proj_96" and merge_fib and suf == "1.weight":
-                # Gentle initial scale on unaligned y_96 -> fiber_192 projection; skip0_proj carries step-0 fiber signal.
-                dst[c_old : c_old + c_fib].fill_(0.1)
-            elif base == "decoder.proj_96" and merge_fib and suf == "1.bias":
-                dst[c_old : c_old + c_fib].zero_()
-            sd[k] = dst
+    # 0) Optional 96³ widening (c1_old -> c1_new): transfer FiberDecoder's 96³ branch & block-diagonal-merge ctx_96.
+    if c1_new > c1_old:
+        ext_map = (
+            ("decoder.y96_ext_proj.", "heads.fiber.y96_proj."),
+            ("decoder.skip1_ext_proj.", "heads.fiber.skip1_proj."),
+            ("decoder.block_96_ext.", "heads.fiber.block_96."),
+        )
+        for dst_pref, src_pref in ext_map:
+            for k, v in model_sd.items():
+                if not k.startswith(dst_pref):
+                    continue
+                fk = src_pref + k[len(dst_pref):]
+                sd[k] = sd[fk].clone() if (merge_fib_96 and fk in sd and tuple(sd[fk].shape) == tuple(v.shape)) else v.clone()
+        if "decoder.ctx_96.c1.0.weight" in model_sd:
+            for layer in ("c1", "c2"):
+                kw = f"decoder.ctx_96.{layer}.0.weight"
+                dst_w = torch.zeros_like(model_sd[kw])
+                if kw in sd and tuple(sd[kw].shape[:2]) == (c1_old, c1_old):
+                    dst_w[:c1_old, :c1_old].copy_(sd[kw])
+                else:
+                    dst_w[:c1_old, :c1_old].copy_(model_sd[kw][:c1_old, :c1_old])
+                if merge_fib_96:
+                    dst_w[c1_old : c1_old + c1_fib, c1_old : c1_old + c1_fib].copy_(
+                        sd[f"heads.fiber.ctx_96.{layer}.0.weight"]
+                    )
+                sd[kw] = dst_w
+                for suf in ("1.weight", "1.bias"):
+                    kn = f"decoder.ctx_96.{layer}.{suf}"
+                    dst_n = model_sd[kn].clone()
+                    if kn in sd and int(sd[kn].shape[0]) == c1_old:
+                        dst_n[:c1_old].copy_(sd[kn])
+                    if merge_fib_96:
+                        dst_n[c1_old : c1_old + c1_fib].copy_(sd[f"heads.fiber.ctx_96.{layer}.{suf}"])
+                    sd[kn] = dst_n
+        dp96_k = "heads.delta_phi_96.weight"
+        if dp96_k in sd and dp96_k in model_sd and tuple(sd[dp96_k].shape) != tuple(model_sd[dp96_k].shape):
+            dst_dp = torch.zeros_like(model_sd[dp96_k])
+            dst_dp[:, :c1_old].copy_(sd[dp96_k])
+            sd[dp96_k] = dst_dp
+    else:
+        # Keep zero-init decoder.ctx_96 fresh if absent in source checkpoint.
+        for k, v in model_sd.items():
+            if k.startswith("decoder.ctx_96.") and k not in sd:
+                sd[k] = v.clone()
 
-    # 2) block_192: block-diagonal merge [sheet 0:c_old | fiber c_old:c_old+c_fib], zero off-diagonals
-    for conv_name in ("first", "skip"):
-        k = f"decoder.block_192.{conv_name}.weight"
-        src_d = sd[k]  # (c_old, 2*c_old, ...)
-        dst = torch.zeros_like(model_sd[k]) if merge_fib else model_sd[k].clone()
-        dst[:c_old].zero_()
-        dst[:c_old, :c_old].copy_(src_d[:, :c_old])
-        dst[:c_old, c_new : c_new + c_old].copy_(src_d[:, c_old : 2 * c_old])
-        if merge_fib:
-            src_f = sd[f"heads.fiber.block_192.{conv_name}.weight"]
-            dst[c_old : c_old + c_fib, c_old : c_old + c_fib].copy_(src_f[:, :c_fib])
-            dst[c_old : c_old + c_fib, c_new + c_old : c_new + c_old + c_fib].copy_(src_f[:, c_fib : 2 * c_fib])
+    # 1) proj_96 (c1_new -> c0_new) & skip0_proj (33 -> c0_new)
+    kp = "decoder.proj_96.0.weight"
+    dst_p = torch.zeros_like(model_sd[kp])
+    dst_p[:c0_old, :c1_old].copy_(sd[kp])
+    if merge_fib_96 and merge_fib_192:
+        dst_p[c0_old : c0_old + c0_fib, c1_old : c1_old + c1_fib].copy_(sd["heads.fiber.proj_96.0.weight"])
+    elif merge_fib_192:
+        dst_p[c0_old : c0_old + c0_fib, :c1_old].copy_(model_sd[kp][c0_old : c0_old + c0_fib, :c1_old])
+    sd[kp] = dst_p
+    for suf in ("1.weight", "1.bias"):
+        k = f"decoder.proj_96.{suf}"
+        dst = model_sd[k].clone()
+        dst[:c0_old].copy_(sd[k])
+        if merge_fib_96 and merge_fib_192:
+            dst[c0_old : c0_old + c0_fib].copy_(sd[f"heads.fiber.proj_96.{suf}"])
+        elif merge_fib_192:
+            # Gentle initial scale when FiberDecoder's 96³ branch was not merged.
+            dst[c0_old : c0_old + c0_fib].fill_(0.1 if suf == "1.weight" else 0.0)
         sd[k] = dst
 
-    for norm_name in ("norm_first", "norm_second"):
-        for suf in ("weight", "bias"):
-            k = f"decoder.block_192.{norm_name}.{suf}"
-            dst = model_sd[k].clone()
-            dst[:c_old].copy_(sd[k])
-            if merge_fib:
-                dst[c_old : c_old + c_fib].copy_(sd[f"heads.fiber.block_192.{norm_name}.{suf}"])
+    for suf in ("0.weight", "1.weight", "1.bias"):
+        k = f"decoder.skip0_proj.{suf}"
+        dst = model_sd[k].clone()
+        dst[:c0_old].copy_(sd[k])
+        if merge_fib_192:
+            dst[c0_old : c0_old + c0_fib].copy_(sd[f"heads.fiber.skip0_proj.{suf}"])
+        sd[k] = dst
+
+    # 2) block_192: block-diagonal merge [sheet 0:c0_old | fiber c0_old:c0_old+c0_fib], zero off-diagonals
+    if c0_new > c0_old:
+        for conv_name in ("first", "skip"):
+            k = f"decoder.block_192.{conv_name}.weight"
+            src_d = sd[k]  # (c0_old, 2*c0_old, ...)
+            dst = torch.zeros_like(model_sd[k]) if merge_fib_192 else model_sd[k].clone()
+            dst[:c0_old].zero_()
+            dst[:c0_old, :c0_old].copy_(src_d[:, :c0_old])
+            dst[:c0_old, c0_new : c0_new + c0_old].copy_(src_d[:, c0_old : 2 * c0_old])
+            if merge_fib_192:
+                src_f = sd[f"heads.fiber.block_192.{conv_name}.weight"]
+                dst[c0_old : c0_old + c0_fib, c0_old : c0_old + c0_fib].copy_(src_f[:, :c0_fib])
+                dst[c0_old : c0_old + c0_fib, c0_new + c0_old : c0_new + c0_old + c0_fib].copy_(
+                    src_f[:, c0_fib : 2 * c0_fib]
+                )
             sd[k] = dst
 
-    k2 = "decoder.block_192.second.weight"
-    dst2 = torch.zeros_like(model_sd[k2]) if merge_fib else model_sd[k2].clone()
-    dst2[:c_old].zero_()
-    dst2[:c_old, :c_old].copy_(sd[k2])
-    if merge_fib:
-        dst2[c_old : c_old + c_fib, c_old : c_old + c_fib].copy_(sd["heads.fiber.block_192.second.weight"])
-    sd[k2] = dst2
+        for norm_name in ("norm_first", "norm_second"):
+            for suf in ("weight", "bias"):
+                k = f"decoder.block_192.{norm_name}.{suf}"
+                dst = model_sd[k].clone()
+                dst[:c0_old].copy_(sd[k])
+                if merge_fib_192:
+                    dst[c0_old : c0_old + c0_fib].copy_(sd[f"heads.fiber.block_192.{norm_name}.{suf}"])
+                sd[k] = dst
 
-    # 3) Winding heads reading feat (c_new ch): preserve [0:c_old], zero [c_old:c_new]
-    for hk in ("heads.band.weight", "heads.Q.0.weight", "heads.phasor.ev_proj.weight"):
-        if hk in sd and hk in model_sd and tuple(sd[hk].shape) != tuple(model_sd[hk].shape):
-            dst = torch.zeros_like(model_sd[hk])
-            dst[:, :c_old].copy_(sd[hk])
-            sd[hk] = dst
-    sk = "heads.snap.inp.weight"
-    if sk in sd and sk in model_sd and tuple(sd[sk].shape) != tuple(model_sd[sk].shape):
-        # Input order is cat([feat(0:c_new), cos, sin, bp]) -> move old trailing 3 channels to [c_new:c_new+3].
-        dst = torch.zeros_like(model_sd[sk])
-        dst[:, :c_old].copy_(sd[sk][:, :c_old])
-        dst[:, c_new : c_new + 3].copy_(sd[sk][:, c_old : c_old + 3])
-        sd[sk] = dst
+        k2 = "decoder.block_192.second.weight"
+        dst2 = torch.zeros_like(model_sd[k2]) if merge_fib_192 else model_sd[k2].clone()
+        dst2[:c0_old].zero_()
+        dst2[:c0_old, :c0_old].copy_(sd[k2])
+        if merge_fib_192:
+            dst2[c0_old : c0_old + c0_fib, c0_old : c0_old + c0_fib].copy_(sd["heads.fiber.block_192.second.weight"])
+        sd[k2] = dst2
 
-    # 4) Unified 1x1 fiber head: copy trained FiberDecoder.out_proj into [c_old:c_old+c_fib]
-    if merge_fib and "heads.fiber.weight" in model_sd:
-        w_out = sd["heads.fiber.out_proj.weight"]
-        b_out = sd["heads.fiber.out_proj.bias"]
-        if tuple(b_out.shape) == tuple(model_sd["heads.fiber.bias"].shape):
-            w_dst = torch.zeros_like(model_sd["heads.fiber.weight"])
-            w_dst[:, c_old : c_old + c_fib].copy_(w_out)
-            for fk in [k for k in list(sd) if k.startswith("heads.fiber.")]:
-                sd.pop(fk)
-            sd["heads.fiber.weight"] = w_dst
-            sd["heads.fiber.bias"] = b_out.clone()
+        # 3) Winding heads reading feat (c0_new ch): preserve [0:c0_old], zero [c0_old:c0_new]
+        for hk in ("heads.band.weight", "heads.Q.0.weight", "heads.phasor.ev_proj.weight"):
+            if hk in sd and hk in model_sd and tuple(sd[hk].shape) != tuple(model_sd[hk].shape):
+                dst = torch.zeros_like(model_sd[hk])
+                dst[:, :c0_old].copy_(sd[hk])
+                sd[hk] = dst
+        sk = "heads.snap.inp.weight"
+        if sk in sd and sk in model_sd and tuple(sd[sk].shape) != tuple(model_sd[sk].shape):
+            # Input order is cat([feat(0:c0_new), cos, sin, bp]) -> move old trailing 3 channels to [c0_new:c0_new+3].
+            dst = torch.zeros_like(model_sd[sk])
+            dst[:, :c0_old].copy_(sd[sk][:, :c0_old])
+            dst[:, c0_new : c0_new + 3].copy_(sd[sk][:, c0_old : c0_old + 3])
+            sd[sk] = dst
+
+        # 4) Unified 1x1 fiber head: copy trained FiberDecoder.out_proj into [c0_old:c0_old+c0_fib]
+        if merge_fib_192 and "heads.fiber.weight" in model_sd:
+            w_out = sd["heads.fiber.out_proj.weight"]
+            b_out = sd["heads.fiber.out_proj.bias"]
+            if tuple(b_out.shape) == tuple(model_sd["heads.fiber.bias"].shape):
+                w_dst = torch.zeros_like(model_sd["heads.fiber.weight"])
+                w_dst[:, c0_old : c0_old + c0_fib].copy_(w_out)
+                for fk in [k for k in list(sd) if k.startswith("heads.fiber.")]:
+                    sd.pop(fk)
+                sd["heads.fiber.weight"] = w_dst
+                sd["heads.fiber.bias"] = b_out.clone()
 
 
 def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
@@ -2036,8 +2104,9 @@ def build_v9_model(cfg: dict, *, init_backbone: str, grad_checkpointing: bool) -
         FIBER_V2_CHANNELS,
     )
 
+    c1 = int(cfg.get("decoder_width_96", DECODER_WIDTHS[2]))
     c0 = int(cfg.get("decoder_width_192", DECODER_WIDTHS[3]))
-    widths = (DECODER_WIDTHS[0], DECODER_WIDTHS[1], DECODER_WIDTHS[2], c0)
+    widths = (DECODER_WIDTHS[0], DECODER_WIDTHS[1], c1, c0)
     f_out_cfg = cfg.get("fiber_out_channels")
     if f_out_cfg is not None:
         fiber_out_ch = int(f_out_cfg)
@@ -2627,12 +2696,13 @@ def main() -> None:
                 mv_stats = f"mv={avg['mv_mae']:.3f} " if "mv_mae" in avg else ""
                 band_stats = f"band={avg['band_loss']:.3f} " if "band_loss" in avg else ""
                 q_stats = f"Q={avg['orient_loss']:.3f} " if "orient_loss" in avg else ""
+                ext_gn = f",ext={avg.get('gn_ext',0):.2f}" if "gn_ext" in avg else ""
                 fib_gn = f",fib={avg.get('gn_fib',0):.2f}" if "gn_fib" in avg else ""
                 print(
                     f"[IT {step:6d}] loss={loss_avg:.3f} {band_stats}"
                     f"{q_stats}{phase_stats}{head_stats}{grad_192}"
                     f"{mv_stats}| gn(dec={avg.get('gn_dec',0):.2f},hd={avg.get('gn_hea',0):.2f},"
-                    f"dp={avg.get('gn_dow',0):.2f},bb={avg.get('gn_bac',0):.2f}{fib_gn}) | "
+                    f"dp={avg.get('gn_dow',0):.2f},bb={avg.get('gn_bac',0):.2f}{ext_gn}{fib_gn}) | "
                     f"{crops_s:.2f} crops/s data_max={max_wait.item()/dt:.2f} vram={vram_g:.1f}G",
                     flush=True,
                 )

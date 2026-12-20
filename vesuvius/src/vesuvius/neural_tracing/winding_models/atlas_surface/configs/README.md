@@ -100,13 +100,15 @@ Keys (all off by default):
 - `fiber_any_weight` (0): supervises channel 14 against `max(t_h, t_v)` (strictly O_h- and H/V-swap-invariant).
 - `fiber_ortho_weight` (0): dense O(3)-equivariant orthogonality loss tying predicted sheet normal `Q` to predicted
   H/V fibre axes `Q_h`/`Q_v` (`(n · t)^2 -> 0` via scale-invariant Frobenius cosine) weighted by detached `fg * bp * p_body`.
-- `decoder_width_192` (32), `decoder_ctx_48` (false), `decoder_ctx_96` (false), `fiber_out_channels` (null): unified
-  shared-decoder setup widening `CleanTrilinearDecoder.block_192` (e.g. `64` ch with `GroupNorm(16, 64)`) and adding
-  zero-init dilated residual context blocks at `48³` / `96³` so winding heads and a 1×1 fibre head share all `192³`
-  features directly; `_warm_start_from_ema` block-diagonal-merges `32`-ch decoder + `FiberDecoder` checkpoints with
-  exact step-0 winding preservation.
-- `extra_vit_blocks` (0), `extra_backbone_lr` (null -> `decoder_lr`): appends zero-init (`gamma_1=gamma_2=0`)
-  `EvaBlock`s after the pretrained 10-block ViT in their own `extra_backbone` parameter group.
+- `decoder_width_96` (64), `decoder_width_192` (32), `decoder_ctx_48` (false), `decoder_ctx_96` (false),
+  `fiber_out_channels` (null): unified shared-decoder setup widening `CleanTrilinearDecoder` at `96³` (e.g. `128` ch
+  with `GroupNorm(16, 128)` `ctx_96`) and `192³` (e.g. `64` ch with `GroupNorm(16, 64)` `block_192`) plus zero-init
+  `ctx_48` so winding heads and a 1×1 fibre head share all `96³` and `192³` features directly; `_warm_start_from_ema`
+  block-diagonal-merges `64/32`-ch decoder + `FiberDecoder` checkpoints with exact step-0 parity for both winding and
+  all 15 fibre channels.
+- `extra_vit_blocks` (0), `extra_backbone_lr` (null -> `decoder_lr`): appends identity-init (`attn.proj=0`,
+  `mlp.fc2=0`, `gamma_1=gamma_2=0.25`) `EvaBlock`s after the pretrained 10-block ViT in their own `extra_backbone`
+  parameter group.
 - `grad_clip_norm` (1.0): per-parameter-group L2 gradient clip norm (`0` disables clipping).
 - `--reset-opt` (CLI) / `resume_reset_opt` (false): resume model, EMA, step, and best score with a fresh AdamW optimizer.
 

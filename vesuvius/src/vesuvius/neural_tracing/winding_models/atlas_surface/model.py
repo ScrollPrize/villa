@@ -474,10 +474,25 @@ class CleanTrilinearDecoder(nn.Module):
         self.block_48 = Block(2 * c2, c2)
         self.ctx_48 = DilatedResBlock(c2, d1=1, d2=2, zero_init=True) if ctx_48 else None
 
-        self.proj_48 = _proj1x1(c2, c1)
-        self.skip1_proj = _proj1x1(64, c1)
-        self.block_96 = Block(2 * c1, c1)
-        self.ctx_96 = DilatedResBlock(c1, d1=2, d2=4, zero_init=True) if ctx_96 else None
+        c1_base = min(c1, DECODER_WIDTHS[2])
+        self.proj_48 = _proj1x1(c2, c1_base)
+        self.skip1_proj = _proj1x1(64, c1_base)
+        self.block_96 = Block(2 * c1_base, c1_base)
+        if c1 > c1_base:
+            # Wide 96³ extension (e.g. c1=128 -> c1_ext=64): refines (y_96_base, skip1) into [c1_base:c1]
+            # before the shared c1-ch dilated context block `ctx_96`, matching FiberDecoder's 96³ stage exactly.
+            c1_ext = c1 - c1_base
+            g_ext = c1_ext // 8 if (c1_ext > 64 and c1_ext % 8 == 0) else 8
+            self.y96_ext_proj = _proj1x1(c1_base, c1_ext, groups=g_ext)
+            self.skip1_ext_proj = _proj1x1(64, c1_ext, groups=g_ext)
+            self.block_96_ext = Block(2 * c1_ext, c1_ext, groups=g_ext)
+        else:
+            self.y96_ext_proj = None
+            self.skip1_ext_proj = None
+            self.block_96_ext = None
+        # Keep 8 channels per GN group when widening c1 (e.g. 128 -> 16 groups) so 64-ch warm-start merges exact.
+        g1 = c1 // 8 if (c1 > 64 and c1 % 8 == 0) else 8
+        self.ctx_96 = DilatedResBlock(c1, d1=2, d2=4, groups=g1, zero_init=True) if ctx_96 else None
 
         if not self.decoder_96_only:
             # Keep 4 channels per GN group when widening c0 (e.g. 64 -> 16 groups) so 32-ch warm-start merges exact.
@@ -507,6 +522,11 @@ class CleanTrilinearDecoder(nn.Module):
         def _stage_96(a: torch.Tensor, s1_raw: torch.Tensor) -> torch.Tensor:
             up = trilinear_upsample_3d(self.proj_48(a), (d // 2, h // 2, w // 2))
             y = self.block_96(torch.cat((up, self.skip1_proj(s1_raw)), dim=1))
+            if self.block_96_ext is not None:
+                y_ext = self.block_96_ext(
+                    torch.cat((self.y96_ext_proj(y), self.skip1_ext_proj(s1_raw)), dim=1)
+                )
+                y = torch.cat((y, y_ext), dim=1)
             return self.ctx_96(y) if self.ctx_96 is not None else y
 
         def _stage_192(a: torch.Tensor, s0_raw: torch.Tensor, ct_in: torch.Tensor) -> torch.Tensor:
@@ -753,16 +773,16 @@ class FiberHead(ConvGNSiLUConv3d):
 class DilatedResBlock(nn.Module):
     """Residual pair of dilated 3³ convolutions with fused GroupNorm+SiLU."""
 
-    def __init__(self, channels: int, d1: int = 2, d2: int = 4, *, zero_init: bool = False):
+    def __init__(self, channels: int, d1: int = 2, d2: int = 4, *, groups: int = 8, zero_init: bool = False):
         super().__init__()
         self.c1 = ConvGNSiLU3d(
             nn.Conv3d(channels, channels, 3, padding=int(d1), dilation=int(d1), bias=False),
-            nn.GroupNorm(8, channels),
+            nn.GroupNorm(int(groups), channels),
             nn.SiLU(),
         )
         self.c2 = ConvGNSiLU3d(
             nn.Conv3d(channels, channels, 3, padding=int(d2), dilation=int(d2), bias=False),
-            nn.GroupNorm(8, channels),
+            nn.GroupNorm(int(groups), channels),
             nn.SiLU(),
         )
         if zero_init:
@@ -902,10 +922,18 @@ class AtlasV9Model(nn.Module):
         if self.extra_vit_blocks > 0:
             with torch.no_grad():
                 for blk in self.backbone.blocks[self._base_vit_depth :]:
+                    # Zero-init output projections (keeping non-zero LayerScale gamma=0.25) so the block is exact
+                    # identity at step 0 while giving attn.proj / mlp.fc2 full O(1) gradient on step 1 (no gamma=0 saddle).
+                    blk.attn.proj.weight.zero_()
+                    if blk.attn.proj.bias is not None:
+                        blk.attn.proj.bias.zero_()
+                    blk.mlp.fc2.weight.zero_()
+                    if blk.mlp.fc2.bias is not None:
+                        blk.mlp.fc2.bias.zero_()
                     if getattr(blk, "gamma_1", None) is not None:
-                        blk.gamma_1.zero_()
+                        blk.gamma_1.fill_(0.25)
                     if getattr(blk, "gamma_2", None) is not None:
-                        blk.gamma_2.zero_()
+                        blk.gamma_2.fill_(0.25)
         patch_fused_rms_norm(self.backbone)
         patch_fast_channel_norm(self.backbone)
         self.vit_attention_mode = str(vit_attention_mode).lower().strip()
