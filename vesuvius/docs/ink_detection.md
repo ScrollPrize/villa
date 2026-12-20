@@ -24,6 +24,9 @@ OpenCV and TIFF/Zarr codecs. Positive native-3D label dilation uses
 vc_reader's exact distance transform on the batch's device. The volume-only installation does not include the training
 stack.
 
+On a Radeon RX 7900 XTX, see [optional ROCm kernels for the full-size ink tutorial](rocm_ink.md)
+for FP16 setup, timing commands and numerical checks.
+
 ## Data layout
 
 The published `ink_9um` label tree holds one folder per source family, with
