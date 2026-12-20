@@ -126,6 +126,38 @@ reads the volume with zarr-python and keeps no disk chunk cache (`--volume-cache
 `--volume-chunk-cache-gb` are not used). Without uv's monorepo sources, `vesuvius[models]`
 does not resolve, because `volume-cartographer` is not on PyPI.
 
+### AMD GPUs (ROCm)
+
+Ink detection training and inference run on AMD GPUs with the ROCm build of PyTorch. Tested on a Radeon
+RX 7900 XTX (24 GB) under WSL2, Ubuntu 24.04, ROCm 7.2, `torch 2.12.1+rocm7.2`.
+
+`uv.lock` pins the CUDA build of PyTorch. Install everything else from the lock, then the ROCm wheels on top:
+
+```sh
+EXCLUDE=$(grep -E '^name = "(nvidia-[a-z0-9-]+|cuda-[a-z0-9-]+|triton)"' uv.lock \
+          | sed -E 's/name = "(.*)"/--no-install-package \1/' | sort -u | tr '\n' ' ')
+uv sync --frozen --extra models --no-install-package torch --no-install-package torchvision $EXCLUDE
+uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/rocm7.2 \
+  "torch==2.12.1+rocm7.2" "torchvision==0.27.1+rocm7.2"
+.venv/bin/python -c 'import torch; print(torch.version.hip, torch.cuda.is_available())'
+```
+
+- Give the PyTorch index alone (`--index-url`). With PyPI as an extra index, uv stops at PyPI's `torch`,
+  which has no `+rocm7.2` build, and reports no solution.
+- Run scripts with `uv run --no-sync ...` or `.venv/bin/python -m ...`. A plain `uv run` re-syncs the
+  environment and puts the CUDA wheels back.
+- `vc-reader` builds without CUDA: CMake turns its CUDA parts off when no CUDA compiler is found.
+- Windows: use WSL2. AMD's native Windows ROCm wheels stop at Python 3.12, and `vesuvius` needs 3.14.
+- WSL2: install AMD's `rocdxg` bridge from the same ROCm generation as the wheel (`rocdxg-roct` 1.2.0 for
+  ROCm 7.2; a newer bridge writes past the runtime's buffers), and set `HSA_ENABLE_DXG_DETECTION=1` (without it
+  `torch.cuda.is_available()` is `False`) and `HSA_TOOLS_DISABLE_REGISTER=1` (without it the bundled profiler
+  finds no KFD node and aborts the process at the first GPU call).
+
+On ROCm, large stride-1 3D convolutions are split into depth slabs (see
+`vesuvius.models.utilities.rocm_conv3d`): MIOpen otherwise picks a very slow algorithm for some of them, such
+as the full-resolution decoder convolution of the ink U-Net. Set `VESUVIUS_ROCM_NATIVE_CONV3D=1` to turn this
+off.
+
 ## Data licence
 
 Using the data that `vesuvius` reads means agreeing to these terms:
