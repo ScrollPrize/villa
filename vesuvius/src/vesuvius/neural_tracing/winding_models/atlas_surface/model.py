@@ -794,6 +794,29 @@ class DilatedResBlock(nn.Module):
         return x + self.c2(self.c1(x))
 
 
+class ResidualPhaseHead(nn.Module):
+    """Nonlinear phase readout with exact step-0 1x1 linear warm-start parity.
+
+    Combines the original 1x1 linear projection (`linear`) with a private dilated 3³ residual block (`res_block`)
+    and zero-initialized 1x1 readout (`res_out`). Decouples `phi_24` / `delta_phi_48` from shared decoder feature
+    rotations (`band`, `Q`, `fiber`) while giving full step-1 gradients to `res_out` and step-2 gradients to `res_block`.
+    """
+
+    def __init__(self, channels: int, *, d1: int = 1, d2: int = 2, groups: int = 8, linear_std: float = 0.0):
+        super().__init__()
+        self.linear = nn.Conv3d(channels, 1, 1, bias=False)
+        self.res_block = DilatedResBlock(channels, d1=int(d1), d2=int(d2), groups=int(groups), zero_init=False)
+        self.res_out = nn.Conv3d(channels, 1, 1, bias=False)
+        if linear_std > 0.0:
+            nn.init.normal_(self.linear.weight, mean=0.0, std=float(linear_std))
+        else:
+            nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.res_out.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x) + self.res_out(self.res_block(x))
+
+
 class FiberDecoder(nn.Module):
     """Parallel multi-scale fibre decoder that shares `y_96`, `skip1`, `skip0` and `ct_std` without
     sharing the 32-ch `block_192` sheet bottleneck.
@@ -865,6 +888,7 @@ class AtlasV9Model(nn.Module):
         widths: tuple[int, int, int, int] = DECODER_WIDTHS,
         decoder_ctx_48: bool = False,
         decoder_ctx_96: bool = False,
+        phase_head_res: bool = False,
         extra_vit_blocks: int = 0,
         vit_attention_mode: str = "full",
         freeze_down_projection: bool = False,
@@ -922,8 +946,8 @@ class AtlasV9Model(nn.Module):
         if self.extra_vit_blocks > 0:
             with torch.no_grad():
                 for blk in self.backbone.blocks[self._base_vit_depth :]:
-                    # Zero-init output projections (keeping non-zero LayerScale gamma=0.25) so the block is exact
-                    # identity at step 0 while giving attn.proj / mlp.fc2 full O(1) gradient on step 1 (no gamma=0 saddle).
+                    # Zero-init output projections (keeping LayerScale gamma=1.0) so the block is exact identity at
+                    # step 0 while giving attn.proj / mlp.fc2 full-strength O(1) gradients on step 1 (no gamma=0 saddle).
                     blk.attn.proj.weight.zero_()
                     if blk.attn.proj.bias is not None:
                         blk.attn.proj.bias.zero_()
@@ -931,9 +955,9 @@ class AtlasV9Model(nn.Module):
                     if blk.mlp.fc2.bias is not None:
                         blk.mlp.fc2.bias.zero_()
                     if getattr(blk, "gamma_1", None) is not None:
-                        blk.gamma_1.fill_(0.25)
+                        blk.gamma_1.fill_(1.0)
                     if getattr(blk, "gamma_2", None) is not None:
-                        blk.gamma_2.fill_(0.25)
+                        blk.gamma_2.fill_(1.0)
         patch_fused_rms_norm(self.backbone)
         patch_fast_channel_norm(self.backbone)
         self.vit_attention_mode = str(vit_attention_mode).lower().strip()
@@ -972,11 +996,15 @@ class AtlasV9Model(nn.Module):
             nn.Conv3d(q_hid, 5, 1),
             fp32_out=True,
         )
-        self.heads["phi_24"] = nn.Conv3d(c3, 1, 1, bias=False)
-        self.heads["delta_phi_48"] = nn.Conv3d(c2, 1, 1, bias=False)
+        if phase_head_res:
+            self.heads["phi_24"] = ResidualPhaseHead(c3, d1=1, d2=2, linear_std=0.01)
+            self.heads["delta_phi_48"] = ResidualPhaseHead(c2, d1=1, d2=2, linear_std=0.0)
+        else:
+            self.heads["phi_24"] = nn.Conv3d(c3, 1, 1, bias=False)
+            self.heads["delta_phi_48"] = nn.Conv3d(c2, 1, 1, bias=False)
+            nn.init.normal_(self.heads["phi_24"].weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.heads["delta_phi_48"].weight)
         self.heads["delta_phi_96"] = nn.Conv3d(c1, 1, 1, bias=False)
-        nn.init.normal_(self.heads["phi_24"].weight, mean=0.0, std=0.01)
-        nn.init.zeros_(self.heads["delta_phi_48"].weight)
         nn.init.zeros_(self.heads["delta_phi_96"].weight)
         if pooled_phasor_grid:
             self.heads["phasor"] = PooledPhasorHead(

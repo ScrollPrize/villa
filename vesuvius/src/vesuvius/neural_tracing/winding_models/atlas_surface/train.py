@@ -72,6 +72,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     CT_NORM_MODES,
     DEFAULT_CT_NORM,
     AtlasV9Model,
+    ResidualPhaseHead,
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
     invert_oh_to_vol,
@@ -1555,6 +1556,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "decoder_width_192": 32,
         "decoder_ctx_48": False,
         "decoder_ctx_96": False,
+        "phase_head_res": False,
         "ct_norm": DEFAULT_CT_NORM,
         "index_path": "/scratch/sean/winding_atlas/window_index_192_v9_highz_cert.json",
         "cache_dir": "/scratch/sean/volume_cache",
@@ -2045,6 +2047,14 @@ def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
         sd.update(model.decoder.ctx_48.state_dict(prefix="decoder.ctx_48."))
     if getattr(model.decoder, "ctx_96", None) is not None and not any(k.startswith("decoder.ctx_96.") for k in sd):
         sd.update(model.decoder.ctx_96.state_dict(prefix="decoder.ctx_96."))
+    for ph_name in ("phi_24", "delta_phi_48"):
+        if ph_name in model.heads and isinstance(model.heads[ph_name], ResidualPhaseHead):
+            old_k = f"heads.{ph_name}.weight"
+            lin_k = f"heads.{ph_name}.linear.weight"
+            if old_k in sd and lin_k not in sd:
+                ph_sd = model.heads[ph_name].state_dict(prefix=f"heads.{ph_name}.")
+                ph_sd[lin_k] = sd.pop(old_k).clone()
+                sd.update(ph_sd)
     if int(getattr(model, "extra_vit_blocks", 0)) > 0:
         base_d = int(getattr(model, "_base_vit_depth", 10))
         for bi in range(base_d, len(model.backbone.blocks)):
@@ -2123,6 +2133,7 @@ def build_v9_model(cfg: dict, *, init_backbone: str, grad_checkpointing: bool) -
         widths=widths,
         decoder_ctx_48=bool(cfg.get("decoder_ctx_48", False)),
         decoder_ctx_96=bool(cfg.get("decoder_ctx_96", False)),
+        phase_head_res=bool(cfg.get("phase_head_res", False)),
         extra_vit_blocks=int(cfg.get("extra_vit_blocks", 0)),
         pooled_phasor_grid=cfg["pooled_phasor_grid"],
         pooled_phasor_max_turns=cfg["pooled_phasor_max_turns"],

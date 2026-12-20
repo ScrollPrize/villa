@@ -730,6 +730,7 @@ def test_unified_64ch_shared_decoder_exact_merge_and_crosstalk():
         widths=(DECODER_WIDTHS[0], DECODER_WIDTHS[1], 128, 64),
         decoder_ctx_48=True,
         decoder_ctx_96=True,
+        phase_head_res=True,
         extra_vit_blocks=2,
         pooled_phasor_grid=8,
         phase_snap_width=16,
@@ -769,15 +770,20 @@ def test_unified_64ch_shared_decoder_exact_merge_and_crosstalk():
     assert float(unified.decoder.block_192.second.weight.grad[:32, 32:].abs().sum()) > 0
     assert float(unified.decoder.block_192.second.weight.grad[32:, :32].abs().sum()) > 0
     assert float(unified.decoder.ctx_48.c2[1].weight.grad.abs().sum()) > 0
-    # Extra ViT blocks wake up immediately on step 1 via zero-init attn.proj / mlp.fc2 (no gamma=0 saddle!)
+    # Extra ViT blocks & nonlinear ResidualPhaseHeads wake up immediately on step 1!
+    for ph_name in ("phi_24", "delta_phi_48"):
+        assert float(unified.heads[ph_name].res_out.weight.grad.abs().sum()) > 0
     for bi in (10, 11):
         assert float(unified.backbone.blocks[bi].attn.proj.weight.grad.abs().sum()) > 0
         assert float(unified.backbone.blocks[bi].mlp.fc2.weight.grad.abs().sum()) > 0
     opt.step()
-    # On step 2, qkv / fc1 / gamma_1 / gamma_2 all receive non-zero gradients too!
+    # On step 2, qkv / fc1 / gamma_1 / gamma_2 and ResidualPhaseHead.res_block all receive non-zero gradients too!
     opt.zero_grad(set_to_none=True)
     out2 = unified(ct)
-    (out2["band"].square().mean() + out2["phi_192"].square().mean() + out2["fiber"].square().mean()).backward()
+    (out2["band"].square().mean() + out2["phi_96"].square().mean() + out2["phi_192"].square().mean() + out2["fiber"].square().mean()).backward()
+    for ph_name in ("phi_24", "delta_phi_48"):
+        assert float(unified.heads[ph_name].res_block.c1[0].weight.grad.abs().sum()) > 0
+        assert float(unified.heads[ph_name].res_block.c2[0].weight.grad.abs().sum()) > 0
     for bi in (10, 11):
         assert float(unified.backbone.blocks[bi].attn.qkv.weight.grad.abs().sum()) > 0
         assert float(unified.backbone.blocks[bi].mlp.fc1.weight.grad.abs().sum()) > 0

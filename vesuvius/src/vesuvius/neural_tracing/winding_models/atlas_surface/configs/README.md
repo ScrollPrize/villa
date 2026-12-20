@@ -106,8 +106,11 @@ Keys (all off by default):
   `ctx_48` so winding heads and a 1×1 fibre head share all `96³` and `192³` features directly; `_warm_start_from_ema`
   block-diagonal-merges `64/32`-ch decoder + `FiberDecoder` checkpoints with exact step-0 parity for both winding and
   all 15 fibre channels.
+- `phase_head_res` (false): upgrades `heads["phi_24"]` and `heads["delta_phi_48"]` from bare 1×1 projections to
+  `ResidualPhaseHead` (original 1×1 `linear` + private dilated 3³ `DilatedResBlock` + zero-init 1×1 `res_out`) so
+  global phase decouples from shared decoder rotations with exact step-0 warm-start parity.
 - `extra_vit_blocks` (0), `extra_backbone_lr` (null -> `decoder_lr`): appends identity-init (`attn.proj=0`,
-  `mlp.fc2=0`, `gamma_1=gamma_2=0.25`) `EvaBlock`s after the pretrained 10-block ViT in their own `extra_backbone`
+  `mlp.fc2=0`, `gamma_1=gamma_2=1.0`) `EvaBlock`s after the pretrained 10-block ViT in their own `extra_backbone`
   parameter group.
 - `grad_clip_norm` (1.0): per-parameter-group L2 gradient clip norm (`0` disables clipping).
 - `--reset-opt` (CLI) / `resume_reset_opt` (false): resume model, EMA, step, and best score with a fresh AdamW optimizer.
