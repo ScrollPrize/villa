@@ -13,6 +13,7 @@ from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.exc import TritonMissing
 
 from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
+from vesuvius.ink_detection.models.rocm_ink import enable_rocm_ink_kernels
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.models.utilities.get_accelerator import get_accelerator
 
@@ -269,6 +270,8 @@ def prepare_model_for_inference(
     else:
         device = torch.device("cpu")
 
+    if not compile_enabled and len(requested) <= 1:
+        enable_rocm_ink_kernels(model, device)
     model = model.to(device)
     if len(requested) > 1:
         compile_enabled = False
