@@ -42,6 +42,11 @@ import vc_reader
 from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
 try:
+	from pred_dt_encode import encode_pred_dt
+except ImportError:
+	from lasagna.pred_dt_encode import encode_pred_dt
+
+try:
 	from input_level import (
 		DEFAULT_INPUT_CONNECTIONS,
 		DEFAULT_READ_AHEAD_TILES,
@@ -975,12 +980,11 @@ def _compute_pred_dt_slab(
 		gpu_results = []
 		cp.cuda.get_current_stream().wait_event(h2d_evt)
 		for m_gpu in gpu_binaries:
-			outer_dt = cnd.distance_transform_edt(~m_gpu)
-			inner_dt = cnd.distance_transform_edt(m_gpu)
-			outer_enc = (128 - cp.clip(cp.round(outer_dt), 1, _MAX_DT)).astype(cp.uint8)
-			inner_enc = (127 + cp.clip(cp.round(inner_dt), 1, _MAX_DT)).astype(cp.uint8)
-			gpu_results.append(cp.where(m_gpu, inner_enc, outer_enc))
-			del m_gpu, outer_dt, inner_dt, outer_enc, inner_enc
+			# m_gpu is a uint8 0/1 mask; encode_pred_dt converts it to bool
+			# before inverting it (``~`` on uint8 gives 255/254, see #3069).
+			gpu_results.append(encode_pred_dt(
+				m_gpu, cnd.distance_transform_edt, cp, max_dt=_MAX_DT))
+			del m_gpu
 		del gpu_binaries
 		compute_evt = cp.cuda.get_current_stream().record()
 		_tedt = time.monotonic()
