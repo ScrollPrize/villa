@@ -78,8 +78,10 @@ with tempfile.TemporaryDirectory() as td:
     (md / "meta.json").write_text(json.dumps({"grid_rows": 10, "grid_cols": 10, "cells": 81}))
     (md / "x.tif").write_bytes(b"synthetic"); (md / "y.tif").write_bytes(b"synthetic"); (md / "z.tif").write_bytes(b"synthetic")
     cov = np.zeros((31, 20, 20), dtype=np.uint8); cov[:, :10, :] = 100  # half the pixels uncovered
-    f3 = pi.f3_coverage_audit(cov, md)
-results["F3_coverage"] = {**f3, "detected_gap": f3["render_zero_coverage_pixels"] == 200}
+    # Phase A: coverage comes from the producer's mask channel, not intensity.
+    cov_mask = np.zeros((20, 20), dtype=bool); cov_mask[:10, :] = True
+    f3 = pi.f3_coverage_audit(cov, md, coverage_mask=cov_mask)
+results["F3_coverage"] = {**f3, "detected_gap": f3["coverage_missing_pixels"] == 200 and f3["coverage_fraction"] == 0.5}
 
 receipt = {"schema": "pherc1203-pixel-instrument-fixture-receipt/v1", "results": results,
            "all_detected": all(v.get("detected", v.get("detected_clipping", False)) if isinstance(v, dict) else False for v in results.values())}
