@@ -174,6 +174,70 @@ def journal(contract: dict, name: str, obj) -> None:
         f.write(json.dumps(obj, sort_keys=True) + "\n")
 
 
+# ---------- refuse-before-launch (Phase A, F-06) ----------
+def write_refusal_journal(contract: dict, code: str, detail: str, context: dict) -> Path:
+    """Write-ahead refusal journal: the refusal record is appended and fsynced
+    BEFORE the failure is raised, so a refused launch is recoverable and
+    auditable after the fact (the shipped code's refusal paths were dead ends
+    with no record of what was refused or how to proceed)."""
+    event = {"schema": "savage-pherc1203-refusal-journal/v1",
+             "decision": "REFUSED_BEFORE_LAUNCH",
+             "timestamp_utc": utc(), "code": code, "detail": detail,
+             "recovery": ("The renderer was never launched. Correct the named gate "
+                          "condition, preserve this journal, and start a fresh run "
+                          "from an empty run root; there is no partial render to resume."),
+             **context}
+    p = state_dir(contract) / "refusal_journal.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps(event, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    dfd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return p
+
+
+def refuse_before_launch(contract: dict, code: str, detail: str, context: dict):
+    write_refusal_journal(contract, code, detail, context)
+    fail(code, detail)
+
+
+def prelaunch_gate(contract: dict, sample: dict, expected_source_hash: str,
+                   actual_source_hash: str) -> bool:
+    """The gate that must pass immediately before the render Popen.
+
+    Phase A repair (blocker 3): the shipped cmd_render sampled resources at
+    pre_renderer, only journaled the sample, and launched unconditionally;
+    the staged-source comparison fired only after the render. This gate
+    refuses the launch when (a) the resource sample failed, or (b) the staged
+    source tree no longer matches the prefetch receipt — both BEFORE launch.
+    """
+    if not sample["passed"]:
+        refuse_before_launch(contract, "RESOURCE_GATE_FAILED_PRE_RENDERER",
+                             json.dumps(sample),
+                             {"resource_sample": sample})
+    if actual_source_hash != expected_source_hash:
+        refuse_before_launch(contract, "SOURCE_TREE_DRIFTED_BEFORE_RENDER",
+                             actual_source_hash,
+                             {"expected_source_tree_sha256": expected_source_hash,
+                              "actual_source_tree_sha256": actual_source_hash})
+    return True
+
+
+def compute_source_tree_hash(contract: dict, lay: dict) -> str:
+    pv = load_postvalidator()
+    src_files, src_bad = pv.walk_tree(lay["source_store"])
+    if src_bad:
+        refuse_before_launch(contract, "SOURCE_TREE_UNSAFE_NODES_AT_RENDER",
+                             ";".join(src_bad[:10]),
+                             {"unsafe_source_nodes": src_bad[:10],
+                              "phase": "prelaunch_source_tree_hash"})
+    return pv.opaque_tree_hash(lay["source_store"], src_files, {})
+
+
 # ---------- asset gates ----------
 def verify_asset_gates(contract: dict) -> dict:
     b = contract["bindings"]
@@ -277,6 +341,13 @@ def sample_resource(phase: str, run_root: Path) -> dict:
 # ---------- runtime validator ----------
 def expected_runtime_report(contract: dict) -> dict:
     b = contract["bindings"]
+    # Phase A (F-01): the roster counts are DERIVED from the bound manifest
+    # instead of hand-synced literals (the shipped code hardcoded 922 / 18).
+    # The manifest's sha256 is pinned in the contract bindings and verified by
+    # the validator before this report is compared, so deriving counts from
+    # that same manifest cannot weaken the gate — it removes a drift vector
+    # where a re-issued manifest silently desynced from executor literals.
+    manifest = json.loads((ROOT / contract["paths"]["runtime_dependency_manifest"]).read_text())
     return {
         "schema": "savage-pherc1203-renderer-runtime-dependency-validation/v1",
         "passed": True,
@@ -284,9 +355,9 @@ def expected_runtime_report(contract: dict) -> dict:
         "manifest_sha256": b["runtime_dependency_manifest_sha256"],
         "fatal_codes": [],
         "fatal_count": 0,
-        "appdir_entry_count": 922,
+        "appdir_entry_count": len(manifest["appdir_entries"]),
         "appdir_tree_sha256": b["runtime_appdir_tree_sha256"],
-        "external_runtime_count": 18,
+        "external_runtime_count": len(manifest["external_runtime_entries"]),
         "target_data_boundary": {"target_chunk_bodies_read": 0, "target_pixels_decoded": 0,
                                  "target_pixels_viewed": 0, "renderer_runs": 0, "model_forward_passes": 0},
     }
@@ -516,6 +587,19 @@ def cmd_render(args) -> int:
     journal(contract, "resource_samples.jsonl", pre_sample)
     renderer_cmd = expected_renderer_command(contract, lay)
     sandbox_cmd = expected_sandbox_command(contract, lay)
+    # Phase A refuse-before-launch gate (blocker 3): the resource sample and
+    # the staged-source comparison both gate the Popen below. The shipped
+    # code journaled the sample without checking `passed` and compared the
+    # source tree only after the render; a failed sample or a drifted source
+    # now refuses the launch, with the refusal journaled write-ahead.
+    prefetch_receipt = json.loads(lay["prefetch_receipt"].read_text())
+    actual_source_hash = compute_source_tree_hash(contract, lay)
+    try:
+        prelaunch_gate(contract, pre_sample, prefetch_receipt["source_tree_sha256"],
+                       actual_source_hash)
+    except Fail:
+        os.close(v8_fd)  # gate refused before launch; release the held FD
+        raise
     started = utc()
     host_tree = set()
     vc_inner_pid = None
