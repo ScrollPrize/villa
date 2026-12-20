@@ -15,6 +15,7 @@ from torch._inductor.exc import TritonMissing
 from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.models.utilities.get_accelerator import get_accelerator
+from vesuvius.models.utilities.rocm_conv3d import speed_up_3d_convs_on_rocm
 
 
 LOGGER = logging.getLogger(__name__)
@@ -270,6 +271,7 @@ def prepare_model_for_inference(
         device = torch.device("cpu")
 
     model = model.to(device)
+    speed_up_3d_convs_on_rocm(model, device)
     if len(requested) > 1:
         compile_enabled = False
         model = nn.DataParallel(
