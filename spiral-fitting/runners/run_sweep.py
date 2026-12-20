@@ -170,14 +170,12 @@ def _relay_child_output(
             log.flush()
             if _LIVE_OUTPUT_RE.match(line):
                 with console_lock:
+                    message = f"[{stem}] {line}"
                     try:
-                        console.write(f"[{stem}] {line}")
-                        console.flush()
+                        console.write(message)
                     except UnicodeEncodeError:
-                        # A console that cannot encode the line (a Windows pipe
-                        # using the ANSI code page) must not stop the relay;
-                        # the log above already has the full text.
-                        pass
+                        console.write(message.encode("ascii", "backslashreplace").decode("ascii"))
+                    console.flush()
     finally:
         stream.close()
 
@@ -193,10 +191,6 @@ def _start_child(
     # run_single passes its environment to fit_spiral, so this also makes the
     # fitter's stdout loss records observable immediately through the pipe.
     env["PYTHONUNBUFFERED"] = "1"
-    # The pipe is decoded as UTF-8 below, so the child (and everything it
-    # spawns) must write UTF-8 too. Without this Windows falls back to the ANSI
-    # code page, and every non-ASCII progress line reaches the relay as U+FFFD,
-    # which the log file's own encoding may then refuse to write.
     env["PYTHONIOENCODING"] = "utf-8"
     process = subprocess.Popen(
         command,

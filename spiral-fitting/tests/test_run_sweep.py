@@ -64,19 +64,21 @@ def test_relay_logs_everything_and_echoes_only_live_fit_updates():
 
 
 def test_relay_keeps_the_log_when_the_console_cannot_encode_the_line(tmp_path):
-    source = io.StringIO("PROGRESS Optimizing → 1/2 iterations\n")
+    output = "PROGRESS Optimizing → 1/2 iterations\nstep 2: loss = 0.5\n"
+    source = io.StringIO(output)
     log_path = tmp_path / "child.log"
-    # cp1252 cannot encode the arrow, like a Windows console redirected to a
-    # file; the live echo is best effort, the log is not.
-    console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    buffer = io.BytesIO()
+    console = io.TextIOWrapper(buffer, encoding="cp1252")
 
     with log_path.open("w", encoding="utf-8") as log:
         run_sweep._relay_child_output(
             source, log, "baseline", console, threading.Lock())
 
-    assert log_path.read_text(encoding="utf-8") == (
-        "PROGRESS Optimizing → 1/2 iterations\n"
-    )
+    assert log_path.read_text(encoding="utf-8") == output
+    assert buffer.getvalue().decode("cp1252").splitlines() == [
+        r"[baseline] PROGRESS Optimizing \u2192 1/2 iterations",
+        "[baseline] step 2: loss = 0.5",
+    ]
 
 
 def test_started_child_is_unbuffered_and_final_output_is_drained(tmp_path):
@@ -86,8 +88,6 @@ def test_started_child_is_unbuffered_and_final_output_is_drained(tmp_path):
         sys.executable,
         "-c",
         "import os; "
-        # The arrow is outside the Windows ANSI code page, so the child must be
-        # told to write UTF-8 and the log must be able to store it.
         "print('PROGRESS Optimizing → 1/2 iterations'); "
         "print('step 200: loss = 1.0'); "
         "print('unbuffered=' + os.environ.get('PYTHONUNBUFFERED', ''))",
