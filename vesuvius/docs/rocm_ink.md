@@ -18,7 +18,8 @@ Set a fresh `out_dir` in the tutorial JSON before training.
 VESUVIUS_ROCM_TRITON=1 .venv/bin/python -m vesuvius.ink_detection.training.train configs/ink_tutorial.json
 ```
 
-For inference, use a single GPU, `--no-compile` and an existing tutorial
+To try inference without changing how you train, set the flag only on the
+inference command. Use a single GPU, `--no-compile` and an existing tutorial
 checkpoint. This example writes a 512 × 512 crop with its original patch grid.
 
 ```bash
@@ -112,6 +113,13 @@ loading and TIFF output.
 | Depth slabs | 12.855 / 12.910 / 13.030 | 13.809 / 13.865 / 13.980 | 10.34 / 14.18 |
 | Triton | 3.077 / 3.089 / 3.181 | 3.916 / 4.006 / 4.035 | 6.17 / 7.68 |
 
+For the example Paris 4 crop alone, a separate native PyTorch control
+took 86.45 seconds after one warm-up, compared to 13.98 with slabs and
+4.03 with Triton, including checkpoint loading and TIFF output. The native
+and slab calls both peaked at 10.34 GiB allocated and 14.18 GiB reserved.
+These are whole-call allocator peaks. They do not measure a single layer's
+workspace. The native control covered just that region.
+
 The regions were chosen by mask coverage before comparing predictions.
 For each top-left corner below, pass `--roi row row+512 col col+512` with
 the sums evaluated. Use level 0 and the forward direction.
@@ -125,6 +133,23 @@ the sums evaluated. Use level 0 and the forward direction.
 Of 2,359,296 uint8 scores, 7,917 differed, all by one level. At a threshold
 of 128, 32 pixels changed class. This measures agreement on selected regions.
 It cannot establish improved ink detection or predict performance on other GPUs.
+
+### What happens if the model is trained again?
+
+The close agreement above depends on **holding the weights fixed**. A separate
+1,000-step Triton run saved a checkpoint with the same model and optimizer
+structure. All 1,000 gradient checks completed, with one AMP update skipped
+at index 8. The comparison used an earlier slab run configured for 20,000
+steps. Both step-1,000 checkpoints were evaluated with Triton inference.
+On the six regions from 139 and 1667, pooled Dice at 128 fell from
+0.463 to 0.425 and average precision from 0.407 to 0.376. Recall fell from
+0.594 to 0.450 while precision rose from 0.379 to 0.402.
+
+This is one seed and two different training jobs. The earlier run used a
+local slab prototype. The jobs also differed in validation frequency,
+benchmark logging and gradient check duration. These selected regions are
+highly imbalanced. They cannot isolate the cause of the difference. Check
+held-out performance for your task before relying on newly trained weights.
 
 Data from the [Vesuvius Challenge ink dataset](https://scrollprize.org/data_datasets#ink-labels-2026-07)
 and [CT scans](https://scrollprize.org/data#how-to-cite).
