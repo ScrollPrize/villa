@@ -127,8 +127,8 @@ def test_amp_forward_and_first_derivatives(monkeypatch, kernel, stride, ci, co, 
     torch.manual_seed(42)
     m = nn.Conv3d(ci, co, kernel, stride=stride, padding=kernel // 2, bias=bias).cuda()
     ref = deepcopy(m).cpu().half().double()
-    # Exercise complete kernel tiles at both volume ends and across two samples.
-    shape = (4 * stride, 16 * stride, 64 * stride)
+    # Two 4096-position weight-gradient chunks per sample, including both ends.
+    shape = (4 * stride, 16 * stride, 128 * stride)
     monkeypatch.setitem(rocm._SHAPES, rocm._key(m), shape)
     monkeypatch.setenv("VESUVIUS_ROCM_TRITON", "1")
     assert rocm.enable_rocm_ink_kernels(m, "cuda") == 1
@@ -138,6 +138,11 @@ def test_amp_forward_and_first_derivatives(monkeypatch, kernel, stride, ci, co, 
     grad = torch.randn_like(expected).half()
     expected_grads = torch.autograd.grad(expected, (ref_x, *ref.parameters()), grad.double())
     x = x.cuda().requires_grad_()
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("the supported AMP call fell back to nn.Conv3d.forward")
+
+    monkeypatch.setattr(nn.Conv3d, "forward", unexpected_fallback)
     with torch.autocast("cuda", dtype=torch.float16):
         out = m(input=x)
     assert out.dtype == torch.float16
@@ -145,3 +150,26 @@ def test_amp_forward_and_first_derivatives(monkeypatch, kernel, stride, ci, co, 
     for actual, control in zip((out, *actual_grads), (expected, *expected_grads), strict=True):
         delta = actual.detach().cpu().double() - control.detach()
         assert delta.norm() <= 0.001 * control.detach().norm().clamp(min=1e-6)
+
+
+@pytest.mark.skipif(not rocm._gfx1100(torch.device("cuda")), reason="requires gfx1100 on ROCm")
+def test_inference_tail_batches_and_native_fallback(monkeypatch):
+    pytest.importorskip("triton")
+    torch.manual_seed(42)
+    model = nn.Conv3d(64, 32, 3, padding=1).cuda().half().eval()
+    shape = (4, 16, 64)
+    x = torch.randn(4, 64, *shape, device="cuda", dtype=torch.float16)
+    monkeypatch.setitem(rocm._SHAPES, rocm._key(model), shape)
+    monkeypatch.setenv("VESUVIUS_ROCM_TRITON", "1")
+    assert rocm.enable_rocm_ink_kernels(model, "cuda") == 1
+    with torch.inference_mode():
+        for batch in (4, 1):
+            assert rocm._supports(model, x[:batch])
+            expected = nn.Conv3d.forward(model, x[:batch])
+            actual = model(x[:batch])
+            assert (actual.float() - expected.float()).norm() <= 0.002 * expected.float().norm()
+
+        # The same layer on a smaller patch must call native PyTorch.
+        cropped = x[..., :-1]
+        assert not rocm._supports(model, cropped)
+        torch.testing.assert_close(model(cropped), nn.Conv3d.forward(model, cropped), rtol=0, atol=0)
