@@ -50,14 +50,21 @@ def f1_seam_statistic(render, chunk_y: int = 128, chunk_x: int = 128) -> dict:
             "seam_ratio": boundary / interior_m if interior_m else float("inf"),
             "boundary_y": by, "interior_y": iy, "boundary_x": bx, "interior_x": ix}
 
-def f3_coverage_audit(render_shape, mesh_dir) -> dict:
+def f3_coverage_audit(render_shape, mesh_dir, coverage_mask=None) -> dict:
     """F3 surface tearing: account for mesh cells vs render coverage.
 
     Accepts a tifxyz dir (meta.json with grid dims if present, else counts .tif/.txt
-    entries) and reports mesh cell count, expected render samples per cell under a
-    1-sample-per-cell model, and cells with zero / >=2 coverage given a coverage map
-    derived from nonzero render planes when a render array is supplied via
-    render_shape being an array instead of a shape tuple.
+    entries) and reports mesh cell count and expected render samples per cell under
+    a 1-sample-per-cell model.
+
+    Coverage and intensity are SEPARATE channels (Phase A correction, blocker 4):
+    coverage is read ONLY from `coverage_mask`, a boolean (y, x) mask written by
+    the producer at render time. A covered pixel whose measured intensity is 0 is
+    covered; an uncovered pixel is missing regardless of its stored value. The
+    old behaviour — deriving "coverage" from nonzero intensity, which reports a
+    measured zero as missing coverage — is removed: intensity zeros are reported
+    on their own channel as `render_zero_intensity_pixels`, and when no mask is
+    supplied coverage is reported as UNAVAILABLE rather than guessed from values.
     """
     mesh = Path(mesh_dir); files = sorted(p.name for p in mesh.rglob("*") if p.is_file())
     cells = None
@@ -76,11 +83,25 @@ def f3_coverage_audit(render_shape, mesh_dir) -> dict:
     result = {"mesh_dir": str(mesh), "mesh_files": files, "mesh_cells": cells}
     if isinstance(render_shape, np.ndarray) or (isinstance(render_shape, (str, Path)) and Path(render_shape).exists()):
         a = load_array(render_shape)
-        covered = (np.max(a, axis=0) > 0)
-        result.update({"render_covered_pixels": int(covered.sum()), "render_total_pixels": int(covered.size),
-                       "render_zero_coverage_pixels": int(covered.size - covered.sum())})
+        zero_intensity = (np.max(a, axis=0) == 0)
+        result["render_zero_intensity_pixels"] = int(zero_intensity.sum())
+        result["render_total_pixels"] = int(zero_intensity.size)
+        if coverage_mask is not None:
+            mask = np.asarray(coverage_mask, dtype=bool)
+            if mask.shape != zero_intensity.shape:
+                raise ValueError(f"coverage_mask shape {mask.shape} != render plane shape {zero_intensity.shape}")
+            result.update({"coverage_status": "FROM_PRODUCER_MASK",
+                           "coverage_covered_pixels": int(mask.sum()),
+                           "coverage_missing_pixels": int(mask.size - mask.sum()),
+                           "coverage_fraction": float(mask.mean())})
+        else:
+            result.update({"coverage_status": "UNAVAILABLE_NO_COVERAGE_MASK",
+                           "coverage_covered_pixels": None,
+                           "coverage_missing_pixels": None,
+                           "coverage_fraction": None})
     else:
         result["render_shape"] = list(render_shape)
+        result["coverage_status"] = "UNAVAILABLE_NO_RENDER_ARRAY"
     return result
 
 def f5_rail_mass_and_monotone(render, source=None) -> dict:
@@ -96,11 +117,46 @@ def f5_rail_mass_and_monotone(render, source=None) -> dict:
         s = load_array(source).astype(np.float64)
         n = min(a.size, s.size)
         av = a.ravel()[:n]; sv = s.ravel()[:n]
-        # Spearman via rank correlation (numbers only)
-        ar = np.argsort(np.argsort(av)); sr = np.argsort(np.argsort(sv))
-        out["spearman_render_vs_source"] = float(np.corrcoef(ar, sr)[0, 1])
-        out["pearson_render_vs_source"] = float(np.corrcoef(av, sv)[0, 1])
+        # Spearman = Pearson correlation on MIDRANKS (average ranks for tied
+        # values) — the standard definition and the reference implementations'
+        # default. Phase A correction (blocker 4): the shipped code used
+        # ordinal ranks (argsort of argsort), which assigns distinct ranks to
+        # tied values and biases rho on tie-heavy data. The ordinal figure is
+        # kept for one release under a legacy name so the change is auditable.
+        ar = _midranks(av); sr = _midranks(sv)
+        out["spearman_render_vs_source"] = _pearson(ar, sr)
+        out["spearman_rank_method"] = "midrank_average"
+        ar_ord = np.argsort(np.argsort(av)); sr_ord = np.argsort(np.argsort(sv))
+        out["spearman_render_vs_source_ordinal_legacy"] = _pearson(
+            ar_ord.astype(np.float64), sr_ord.astype(np.float64))
+        out["pearson_render_vs_source"] = _pearson(av, sv)
     return out
+
+
+def _midranks(values: np.ndarray) -> np.ndarray:
+    """Average (1-based) ranks: every tied value receives the mean of the
+    ranks its group spans. Matches scipy.stats.rankdata(method='average')."""
+    v = np.asarray(values, dtype=np.float64).ravel()
+    order = np.argsort(v, kind="mergesort")
+    sorted_v = v[order]
+    ranks = np.empty(v.size, dtype=np.float64)
+    i = 0
+    while i < v.size:
+        j = i + 1
+        while j < v.size and sorted_v[j] == sorted_v[i]:
+            j += 1
+        ranks[order[i:j]] = (i + 1 + j) / 2.0  # mean of ranks i+1 .. j
+        i = j
+    return ranks
+
+
+def _pearson(x: np.ndarray, y: np.ndarray) -> float:
+    """Pearson correlation; NaN when either side is constant (matches the
+    reference Spearman behaviour for an all-tied variable)."""
+    x = np.asarray(x, dtype=np.float64); y = np.asarray(y, dtype=np.float64)
+    if x.size == 0 or np.std(x) == 0.0 or np.std(y) == 0.0:
+        return float("nan")
+    return float(np.corrcoef(x, y)[0, 1])
 
 def f6_interpolation_null(render_a, render_b) -> dict:
     """F6 interpolation null test harness (re-render-free): compare two renders of the
