@@ -34,7 +34,7 @@ def test_recovers_known_normal_shift(tmp_path, shift):
     _write_tifxyz(tmp_path / "t", G)
     _write_tifxyz(tmp_path / "n", G + shift * N)
     Gt, Vt = nwc.load_tifxyz(tmp_path / "t")
-    tree = nwc.densified_tree(*nwc.load_tifxyz(tmp_path / "n"))
+    tree = nwc.surface_mesh(*nwc.load_tifxyz(tmp_path / "n"))
     dist, signed, _ = nwc.neighbour_offsets(Gt, Vt, [tree])
     core = signed[5:-5, 5:-5]
     assert abs(np.median(core) - shift) < 0.5
@@ -45,8 +45,8 @@ def test_spot_verdicts(tmp_path):
     G = _curved_sheet()
     N = nwc.surface_normals(G)
     V = np.ones(G.shape[:2], bool)
-    duplicate = nwc.densified_tree(G + 1.0 * N, V)   # the same sheet traced twice
-    neighbour = nwc.densified_tree(G + 14.0 * N, V)  # a normal adjacent wrap
+    duplicate = nwc.surface_mesh(G + 1.0 * N, V)   # the same sheet traced twice
+    neighbour = nwc.surface_mesh(G + 14.0 * N, V)  # a normal adjacent wrap
     assert nwc.spot_verdict(G, V, duplicate, (30, 40))[3] == "CONTACT"
     assert nwc.spot_verdict(G, V, neighbour, (30, 40))[3] == "STABLE"
 
@@ -100,3 +100,42 @@ def test_batch_dup_share_is_per_pair(tmp_path):
     a = {r["segment"]: r for r in nwc.batch(root, tmp_path / "out", voxel_um=8.0)}["a"]
     assert a["coinc_pct"] > 95
     assert 40 <= a["dup_pct"] <= 70 and a["dup_of"] == "c"
+
+
+def _flat(rows=40, cols=50, step=20.0, tilt=0.0):
+    r, c = np.mgrid[0:rows, 0:cols].astype(np.float64)
+    return np.stack([1000 + c * step, 1000 + r * step, 1000 + tilt * c * step], -1)
+
+
+@pytest.mark.parametrize("gap", [1, 2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("tilt", [0.0, 0.3])
+def test_exact_small_gaps(gap, tilt):
+    """Parallel sheets `gap` vx apart (flat or tilted) read the true gap exactly, so a 4 vx contact threshold is exact."""
+    G = _flat(tilt=tilt)
+    n = np.array([-tilt, 0.0, 1.0]) / np.hypot(tilt, 1.0)
+    V = np.ones(G.shape[:2], bool)
+    core = np.zeros_like(V); core[3:-3, 3:-3] = True
+    d, _, rc = nwc.surface_mesh(G + gap * n, V).query(G[core])
+    assert np.allclose(d, gap, atol=1e-6)
+    assert np.allclose(rc, np.argwhere(core), atol=1e-6)
+
+
+def test_exact_matches_brute_force():
+    rng = np.random.default_rng(1)
+    G = _curved_sheet(rows=30, cols=36)
+    V = rng.random(G.shape[:2]) > 0.08
+    V[10:14, 10:20] = False
+    S = nwc.surface_mesh(G, V)
+    P = G[V][rng.integers(0, V.sum(), 600)] + rng.normal(0, 12, (600, 3))
+    d = S.query(P)[0]
+    A, B, C = (S.X[S.T[:, i]] for i in range(3))
+    Q, _ = nwc._closest_on_triangles(P[:, None, :], A[None], B[None], C[None])
+    brute = np.minimum(np.linalg.norm(Q - P[:, None, :], axis=-1).min(1), np.linalg.norm(S.X[None] - P[:, None, :], axis=-1).min(1))
+    assert np.allclose(d, brute, atol=1e-9)
+
+
+def test_tear_is_not_bridged():
+    G = _flat()
+    G[:, 25:, 2] += 60.0
+    d = nwc.surface_mesh(G, np.ones(G.shape[:2], bool)).query(np.array([1000 + 24.5 * 20, 1000 + 20 * 20, 1030.0]))[0]
+    assert d == pytest.approx(np.hypot(10.0, 30.0), abs=1e-6)
