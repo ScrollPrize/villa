@@ -1,6 +1,7 @@
-"""Large 3D convolutions split into depth slabs on ROCm: identical results, identical modules."""
+"""Numerical and dispatch checks for ROCm depth slabs in ink detection."""
 
 import copy
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -52,15 +53,42 @@ def test_slabs_sized_from_sample_limit(kwargs):
         torch.testing.assert_close(conv3d_by_depth_slabs(conv, x, limit), conv(x), rtol=1e-10, atol=1e-10)
 
 
-def test_depth_slabs_gradients_equal_conv3d():
+@pytest.mark.parametrize("kwargs", CONV_CASES)
+@pytest.mark.parametrize("unbatched", (False, True))
+def test_depth_slabs_gradients_equal_conv3d(kwargs, unbatched):
     torch.manual_seed(0)
-    conv = nn.Conv3d(3, 4, 3, padding=1).double()
-    x = torch.randn(2, 3, 9, 6, 7, dtype=torch.float64, requires_grad=True)
-    g = torch.randn(2, 4, 9, 6, 7, dtype=torch.float64)
-    expected = torch.autograd.grad(conv(x), (x, conv.weight, conv.bias), g)
-    got = torch.autograd.grad(conv3d_by_depth_slabs(conv, x, slabs=3), (x, conv.weight, conv.bias), g)
-    for a, b in zip(got, expected):
-        torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-10)
+    conv = nn.Conv3d(**kwargs).double()
+    x = torch.randn(2, kwargs["in_channels"], 9, 6, 7, dtype=torch.float64).transpose(-1, -2)
+    if unbatched:
+        x = x[0]
+    x.requires_grad_()
+    expected = conv(x)
+    grad = torch.randn_like(expected)
+    inputs = (x, *conv.parameters())
+    baseline = torch.autograd.grad(expected, inputs, grad)
+    # Different gradients on either side of a boundary catch missing halo contributions.
+    for slabs in (2, 4, 9):
+        actual = conv3d_by_depth_slabs(conv, x, slabs=slabs)
+        for a, b in zip(torch.autograd.grad(actual, inputs, grad), baseline, strict=True):
+            torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-10)
+
+
+def test_tutorial_decoder_cutoff_is_per_sample(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    conv = nn.Conv3d(64, 32, 3, padding=1)
+    # Exercise the actual dispatch on CPU without allocating the multi-GiB feature map.
+    x = Mock(device=torch.device("cuda"))
+    x.dim.return_value = 5
+
+    def handles(batch, depth, width=256):
+        x.shape = (batch, 64, depth, width, width)
+        return rocm_conv3d._handles(conv, x, ROCmConv3d.max_sample_elements, ROCmConv3d.slab_sample_elements)
+
+    assert not handles(8, 32)
+    assert handles(1, 33)
+    assert handles(2, 64)
+    assert rocm_conv3d._slab_depth(conv, x, ROCmConv3d.slab_sample_elements) == 6
+    assert not handles(1, 64, 512)  # a single plane plus its halo no longer fits
 
 
 class _Net(nn.Module):
@@ -111,12 +139,13 @@ def test_swap_only_on_rocm(monkeypatch):
 
 
 @requires_rocm
-def test_swapped_conv_on_rocm_matches_native():
+def test_swapped_conv_on_rocm_matches_native(monkeypatch):
     torch.manual_seed(0)
     conv = nn.Conv3d(8, 8, 3, padding=1).cuda()
     x = torch.randn(1, 8, 40, 96, 96, device="cuda")
     expected = conv(x)
-    conv.__class__ = ROCmConv3d
+    monkeypatch.delenv(ENV_KEEP_NATIVE, raising=False)
+    assert speed_up_3d_convs_on_rocm(conv, x.device) == 1
     conv.max_sample_elements = 100_000  # take the slab path on this small input,
     conv.slab_sample_elements = 8 * 12 * 96 * 96  # in four slabs
     torch.testing.assert_close(conv(x), expected, rtol=1e-4, atol=1e-4)

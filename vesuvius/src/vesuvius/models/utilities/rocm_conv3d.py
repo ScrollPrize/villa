@@ -1,26 +1,16 @@
-"""Faster large 3-D convolutions on AMD GPUs (ROCm).
+"""Run large 3-D convolutions on overlapping depth slabs in the ROCm ink U-Net.
 
-MIOpen (ROCm 7.2) can switch to a very slow algorithm for a stride-1 ``nn.Conv3d`` whose input holds more than
-``2**27`` elements per sample (channels x depth x height x width), whatever the batch size. On a Radeon RX 7900
-XTX the switch happens exactly there with 64 and 128 input channels, later with 32 (``32x192^3`` is slow). The
-full-resolution decoder convolution of the ink U-Net (64 -> 32 channels on 64x256x256) takes 10.6 s forward and
-16.5 s backward, about 1 s in all when run on depth slabs.
-:func:`speed_up_3d_convs_on_rocm` changes the class of every eligible ``nn.Conv3d`` in a model, in place, to a
-subclass that does exactly that:
+On an RX 7900 XTX with ROCm 7.2, the full-resolution decoder (64 -> 32
+channels on 64 x 256 x 256) is much slower as one MIOpen call. At this
+width and height the slowdown starts between depths 32 and 33 for the
+64-channel input, even at batch size one. The cutoffs below are empirical.
+The smaller slab target leaves room for MIOpen's workspace.
 
-* inputs above ``MAX_SAMPLE_ELEMENTS`` per sample are split along the output depth into slabs whose input holds
-  about ``SLAB_SAMPLE_ELEMENTS`` per sample; each slab reads a view of the input (no copy) that includes the halo
-  its kernel needs, is convolved with the layer's own padding, and keeps only its own output planes. The fast
-  algorithm MIOpen then picks needs a workspace that grows with the slab, so slabs are kept well under the limit
-  (for that decoder layer: 4.0 GiB peak instead of 8.0 GiB with the largest slabs, at the same speed);
-* smaller inputs, other devices and layers it does not handle (depth stride or dilation other than 1, depth
-  padding not smaller than the depth kernel, non-zero padding modes, string padding) run PyTorch's kernel.
-
-Every output plane is the same sum over the same input voxels as in one convolution, so the forward result is
-unchanged; under autograd the weight and bias gradients are summed over the slabs, which only changes the
-floating-point summation order. The modules keep their class hierarchy (``isinstance(m, nn.Conv3d)`` still holds),
-their parameters and their ``state_dict`` keys, so checkpoints load and save unchanged. Set
-``VESUVIUS_ROCM_NATIVE_CONV3D=1`` to skip the swap.
+Each output plane sees the same input neighbourhood as in a single call.
+Floating-point rounding can differ, particularly when autograd adds weight
+and bias gradients from separate slabs. Changing the class in place keeps
+the original parameter objects, optimizer references and state_dict keys.
+Set VESUVIUS_ROCM_NATIVE_CONV3D=1 to keep native PyTorch on AMD.
 """
 from __future__ import annotations
 
