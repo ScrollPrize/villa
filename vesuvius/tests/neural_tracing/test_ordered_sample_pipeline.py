@@ -4,6 +4,7 @@ import os
 import multiprocessing as mp
 import time
 from dataclasses import dataclass
+from unittest.mock import Mock
 
 import pytest
 
@@ -250,12 +251,22 @@ def test_pipeline_detects_unexpected_clean_worker_exit() -> None:
     del processes
 
 
-def test_a_closed_control_pipe_reads_as_no_message() -> None:
-    class _ClosedPipe:
-        def poll(self) -> bool:
-            raise BrokenPipeError(109, "The pipe has been ended")
+def test_control_pipe_drains_pending_messages_after_worker_exit() -> None:
+    reader, writer = mp.Pipe(duplex=False)
+    message = ("ready", "load", 0, 123)
+    with reader:
+        with writer:
+            writer.send(message)
+        assert list(OrderedTwoStageSamplePipeline._control_messages(reader)) == [message]
 
-    assert OrderedTwoStageSamplePipeline._has_control_message(_ClosedPipe()) is False
+
+@pytest.mark.parametrize("operation", ["poll", "recv"])
+def test_control_pipe_handles_broken_pipe_during_read(operation: str) -> None:
+    connection = Mock()
+    connection.poll.side_effect = [True, False]
+    getattr(connection, operation).side_effect = BrokenPipeError()
+
+    assert list(OrderedTwoStageSamplePipeline._control_messages(connection)) == []
 
 
 def test_pipeline_early_close_with_saturated_queues_is_idempotent() -> None:
