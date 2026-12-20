@@ -363,12 +363,13 @@ def test_gpus_with_cpu_backend_is_rejected(capsys):
     assert '--gpus applies to the GPU backend only' in capsys.readouterr().err
 
 
-def test_slab_workers_outside_linux_is_rejected(monkeypatch, capsys):
-    # The workers are forked, so the guard rejects every other platform.
-    monkeypatch.setattr(sys, 'platform', 'darwin')
-    with pytest.raises(SystemExit):
+@pytest.mark.parametrize('platform', ['darwin', 'win32'])
+def test_slab_workers_outside_linux_is_rejected(monkeypatch, capsys, platform):
+    monkeypatch.setattr(sys, 'platform', platform)
+    with pytest.raises(SystemExit) as excinfo:
         est.parse_args(['--predictions', 'p.zarr', '--out', 't.dbm', '--backend', 'cpu',
                         '--slab-workers', '2'])
+    assert excinfo.value.code == 2
     assert '--slab-workers > 1 needs Linux' in capsys.readouterr().err
 
 
