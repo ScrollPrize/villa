@@ -24,7 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Iterator, Optional, Sequence, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -1358,6 +1358,10 @@ def transfer_array(
             None,
         ]
     ] = None,
+    skip_empty_label_tiles: bool = False,
+    source_occupied_blocks: Optional[Iterable[Tuple[int, int]]] = None,
+    sparse_block_size: int = 512,
+    sparse_max_active_fraction: Optional[float] = 0.60,
 ) -> Tuple[
     Optional[NDArray],
     Optional[NDArray[np.uint8]],
@@ -1384,8 +1388,40 @@ def transfer_array(
     With ``materialize_output=False``, ``tile_callback`` receives
     ``(bounds, labels, validity)`` in row-major order without full output arrays.
     ``rasterizer="auto"`` uses vc_reader with prepared surface geometry.
+
+    With ``skip_empty_label_tiles=True``, target tiles whose entire reachable
+    source UV support falls outside non-``fill_value`` source blocks skip native
+    rasterization and are filled with ``fill_value``. This requires
+    ``fill_seams=False``, ``label_offset_yx=(0.0, 0.0)``, and
+    ``valid_output=None`` / ``distance_output=None``, because skipped tiles
+    omit geometric validity, distances, and ``MappingStats`` counts while
+    keeping every label plane bit-exact.
     """
 
+    if source_occupied_blocks is not None and not skip_empty_label_tiles:
+        raise ValueError(
+            "source_occupied_blocks requires skip_empty_label_tiles=True"
+        )
+    if skip_empty_label_tiles:
+        if fill_seams:
+            raise ValueError(
+                "skip_empty_label_tiles requires fill_seams=False"
+            )
+        if tuple(label_offset_yx) != (0.0, 0.0):
+            raise ValueError(
+                "skip_empty_label_tiles requires label_offset_yx=(0.0, 0.0)"
+            )
+        if valid_output is not None:
+            raise ValueError(
+                "skip_empty_label_tiles omits geometric validity on skipped "
+                "tiles and cannot be used with an explicit valid_output"
+            )
+        if distance_output is not None:
+            raise ValueError(
+                "skip_empty_label_tiles cannot be used with distance_output"
+            )
+
+    caller_supplied_output = output is not None
     label = np.asarray(source_label)
     if label.ndim != 2:
         raise ValueError(f"source label must be 2D; got shape {label.shape}")
@@ -1614,6 +1650,36 @@ def transfer_array(
 
     from .native import NativeRasterizer, resolve_rasterizer
 
+    scheduled_tiles: Optional[set[Tuple[int, int, int, int]]] = None
+    if skip_empty_label_tiles:
+        from .sparse_gate import occupied_label_blocks, plan_nonzero_label_tiles
+
+        occupied_blocks = (
+            occupied_label_blocks(
+                all_labels,
+                block_size=sparse_block_size,
+                fill_value=fill_value,
+            )
+            if source_occupied_blocks is None
+            else source_occupied_blocks
+        )
+        sparse_plan = plan_nonzero_label_tiles(
+            uv_rows,
+            uv_cols,
+            uv_valid,
+            source_stored_shape=source.shape,
+            label_shape=label.shape,
+            output_shape=resolved_shape,
+            occupied_blocks=occupied_blocks,
+            tile_size=tile_size,
+            block_size=sparse_block_size,
+            label_offset_yx=label_offset_yx,
+            fill_seams=fill_seams,
+            max_active_fraction=sparse_max_active_fraction,
+        )
+        if not sparse_plan.used_dense_fallback:
+            scheduled_tiles = set(sparse_plan.tiles)
+
     resolve_rasterizer(rasterizer)
     native_rasterizer = NativeRasterizer(
         target_fields=(target.x, target.y, target.z),
@@ -1649,8 +1715,54 @@ def transfer_array(
         Optional[NDArray[np.uint8]],
     ]:
         row_start, row_end, col_start, col_end = tile
-        native = native_rasterizer.rasterize(tile)
         tile_shape = row_end - row_start, col_end - col_start
+        if scheduled_tiles is not None and tile not in scheduled_tiles:
+            if materialize_output:
+                assert output is not None
+                if caller_supplied_output:
+                    output[row_start:row_end, col_start:col_end] = (
+                        np.asarray(fill_value, dtype=label.dtype).item()
+                    )
+                for extra_label, extra_output in zip(
+                    extra_labels, extra_outputs
+                ):
+                    extra_output[row_start:row_end, col_start:col_end] = (
+                        np.asarray(fill_value, dtype=extra_label.dtype).item()
+                    )
+                return (
+                    tile_shape[0] * tile_shape[1],
+                    0,
+                    np.empty(0, dtype=np.float64),
+                    0,
+                    0,
+                    0,
+                    tile,
+                    None,
+                    None,
+                )
+            empty_labels = [
+                np.full(
+                    tile_shape,
+                    np.asarray(
+                        fill_value, dtype=current_label.dtype
+                    ).item(),
+                    dtype=current_label.dtype,
+                )
+                for current_label in all_labels
+            ]
+            empty_valid = np.zeros(tile_shape, dtype=np.uint8)
+            return (
+                tile_shape[0] * tile_shape[1],
+                0,
+                np.empty(0, dtype=np.float64),
+                0,
+                0,
+                0,
+                tile,
+                empty_labels,
+                empty_valid,
+            )
+        native = native_rasterizer.rasterize(tile)
         if materialize_output:
             assert output is not None
             assert valid_output is not None
