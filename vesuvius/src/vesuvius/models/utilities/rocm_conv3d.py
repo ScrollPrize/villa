@@ -61,8 +61,13 @@ def conv3d_by_depth_slabs(conv: nn.Conv3d, x: torch.Tensor, slab_sample_elements
     return y.squeeze(0) if unbatched else y
 
 
+def _on_rocm_gpu(device: torch.device) -> bool:
+    # ROCm builds of PyTorch also use the "cuda" device type.
+    return device.type == "cuda" and torch.version.hip is not None
+
+
 def _handles(conv: nn.Conv3d, x: torch.Tensor, max_sample_elements: int, slab_sample_elements: int) -> bool:
-    if x.device.type != "cuda" or torch.version.hip is None or x.dim() not in (4, 5):
+    if not _on_rocm_gpu(x.device) or x.dim() not in (4, 5):
         return False
     sample = max(conv.in_channels, conv.out_channels) * x.shape[-3] * x.shape[-2] * x.shape[-1]
     return sample > max_sample_elements and _slab_depth(conv, x, slab_sample_elements) >= 1
@@ -74,15 +79,22 @@ class ROCmConv3d(nn.Conv3d):
     max_sample_elements = MAX_SAMPLE_ELEMENTS
     slab_sample_elements = SLAB_SAMPLE_ELEMENTS
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not _handles(self, x, self.max_sample_elements, self.slab_sample_elements):
-            return super().forward(x)
-        return conv3d_by_depth_slabs(self, x, self.slab_sample_elements)
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if not _handles(self, input, self.max_sample_elements, self.slab_sample_elements):
+            return super().forward(input)
+        return conv3d_by_depth_slabs(self, input, self.slab_sample_elements)
 
 
 def _eligible_conv(m: nn.Module) -> bool:
-    return (type(m) is nn.Conv3d and m.padding_mode == "zeros" and isinstance(m.padding, tuple)
-            and m.stride[0] == 1 and m.dilation[0] == 1 and m.padding[0] < m.kernel_size[0])
+    # Only auto-select the geometry measured on the ink U-Net. In particular,
+    # the plane-size estimate assumes matching input and output spatial sizes.
+    return (
+        type(m) is nn.Conv3d
+        and m.kernel_size == (3, 3, 3)
+        and m.stride == m.dilation == m.padding == (1, 1, 1)
+        and m.groups == 1
+        and m.padding_mode == "zeros"
+    )
 
 
 def speed_up_3d_convs(model: nn.Module) -> int:
@@ -97,7 +109,6 @@ def speed_up_3d_convs(model: nn.Module) -> int:
 
 def speed_up_3d_convs_on_rocm(model: nn.Module, device: torch.device | str) -> int:
     """:func:`speed_up_3d_convs` on a ROCm GPU (unless ``VESUVIUS_ROCM_NATIVE_CONV3D`` is 1), else 0."""
-    if (torch.version.hip is None or torch.device(device).type != "cuda"
-            or os.environ.get(ENV_KEEP_NATIVE) == "1"):
+    if not _on_rocm_gpu(torch.device(device)) or os.environ.get(ENV_KEEP_NATIVE) == "1":
         return 0
     return speed_up_3d_convs(model)

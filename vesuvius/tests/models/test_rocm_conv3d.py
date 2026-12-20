@@ -1,7 +1,6 @@
 """Numerical and dispatch checks for ROCm depth slabs in ink detection."""
 
 import copy
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -33,29 +32,8 @@ CONV_CASES = [
 
 
 @pytest.mark.parametrize("kwargs", CONV_CASES)
-def test_depth_slabs_equal_conv3d(kwargs):
-    torch.manual_seed(0)
-    conv = nn.Conv3d(**kwargs).double()
-    x = torch.randn(2, kwargs["in_channels"], 9, 10, 11, dtype=torch.float64)
-    for slabs in (1, 2, 3, 4, 100):
-        torch.testing.assert_close(conv3d_by_depth_slabs(conv, x, slabs=slabs), conv(x), rtol=1e-10, atol=1e-10)
-        torch.testing.assert_close(conv3d_by_depth_slabs(conv, x[0], slabs=slabs), conv(x[0]), rtol=1e-10, atol=1e-10)
-
-
-@pytest.mark.parametrize("kwargs", CONV_CASES)
-def test_slabs_sized_from_sample_limit(kwargs):
-    torch.manual_seed(0)
-    conv = nn.Conv3d(**kwargs).double()
-    x = torch.randn(2, kwargs["in_channels"], 9, 10, 11, dtype=torch.float64)
-    plane = max(conv.in_channels, conv.out_channels) * 10 * 11
-    for depth in (1, 2, 4):  # output planes per slab
-        limit = plane * (depth + conv.kernel_size[0] - 1)
-        torch.testing.assert_close(conv3d_by_depth_slabs(conv, x, limit), conv(x), rtol=1e-10, atol=1e-10)
-
-
-@pytest.mark.parametrize("kwargs", CONV_CASES)
 @pytest.mark.parametrize("unbatched", (False, True))
-def test_depth_slabs_gradients_equal_conv3d(kwargs, unbatched):
+def test_depth_slabs_outputs_and_gradients(kwargs, unbatched):
     torch.manual_seed(0)
     conv = nn.Conv3d(**kwargs).double()
     x = torch.randn(2, kwargs["in_channels"], 9, 6, 7, dtype=torch.float64).transpose(-1, -2)
@@ -67,85 +45,114 @@ def test_depth_slabs_gradients_equal_conv3d(kwargs, unbatched):
     inputs = (x, *conv.parameters())
     baseline = torch.autograd.grad(expected, inputs, grad)
     # Different gradients on either side of a boundary catch missing halo contributions.
-    for slabs in (2, 4, 9):
-        actual = conv3d_by_depth_slabs(conv, x, slabs=slabs)
+    plane = max(conv.in_channels, conv.out_channels) * x.size(-2) * x.size(-1)
+    for depth in (1, 4, 9):
+        limit = plane * (depth + conv.kernel_size[0] - 1)
+        actual = conv3d_by_depth_slabs(conv, x, limit)
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
         for a, b in zip(torch.autograd.grad(actual, inputs, grad), baseline, strict=True):
             torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-10)
 
 
 def test_tutorial_decoder_cutoff_is_per_sample(monkeypatch):
-    monkeypatch.setattr(torch.version, "hip", "7.2")
-    conv = nn.Conv3d(64, 32, 3, padding=1)
-    # Exercise the actual dispatch on CPU without allocating the multi-GiB feature map.
-    x = Mock(device=torch.device("cuda"))
-    x.dim.return_value = 5
+    # Use real tensor shapes without allocating multi-GiB feature maps.
+    monkeypatch.setattr(rocm_conv3d, "_on_rocm_gpu", lambda device: device.type == "meta")
+    conv = ROCmConv3d(64, 32, 3, padding=1, device="meta")
+    x = torch.empty(8, 64, 64, 256, 256, device="meta")
 
-    def handles(batch, depth, width=256):
-        x.shape = (batch, 64, depth, width, width)
-        return rocm_conv3d._handles(conv, x, ROCmConv3d.max_sample_elements, ROCmConv3d.slab_sample_elements)
+    def handles(tensor):
+        return rocm_conv3d._handles(conv, tensor, conv.max_sample_elements, conv.slab_sample_elements)
 
-    assert not handles(8, 32)
-    assert handles(1, 33)
-    assert handles(2, 64)
-    assert rocm_conv3d._slab_depth(conv, x, ROCmConv3d.slab_sample_elements) == 6
-    assert not handles(1, 64, 512)  # a single plane plus its halo no longer fits
+    assert not handles(x[:, :, :32])
+    assert handles(x[:1, :, :33])
+    assert handles(x[:2])
+    assert rocm_conv3d._slab_depth(conv, x, conv.slab_sample_elements) == 6
+    assert not handles(torch.empty(1, 64, 64, 512, 512, device="meta"))  # no room for a halo
 
 
-class _Net(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.enc = nn.Sequential(nn.Conv3d(2, 4, 3, padding=1), nn.LeakyReLU(), nn.Conv3d(4, 4, 3, padding=1))
-        self.down = nn.Conv3d(4, 4, 3, stride=2, padding=1)
-        self.circular = nn.Conv3d(4, 4, 3, padding=1, padding_mode="circular")
-        self.same = nn.Conv3d(4, 4, 3, padding="same")
-        self.head = nn.Conv3d(4, 1, 1)
-        self.pad_only = nn.Conv3d(1, 1, 1, padding=(1, 0, 0))  # edge planes read only padding: not swapped
+def test_only_dense_shape_preserving_3x3_layers_are_swapped():
+    class CustomConv(nn.Conv3d):
+        pass
 
-    def forward(self, x):
-        x = self.enc(x)
-        y = self.head(self.same(self.circular(x))) + self.head(self.down(x)).mean()
-        return self.pad_only(y)[:, :, 1:-1]
-
-
-def test_swap_keeps_modules_and_results():
-    torch.manual_seed(0)
-    net = _Net()
-    x = torch.randn(1, 2, 8, 8, 8)
-    before = net(x)
-    params, keys = [id(p) for p in net.parameters()], list(net.state_dict())
-    assert speed_up_3d_convs(net) == 3
-    assert all(type(m) is ROCmConv3d for m in (net.enc[0], net.enc[2], net.head))
-    assert all(type(m) is nn.Conv3d for m in (net.down, net.circular, net.same, net.pad_only))
-    assert [id(p) for p in net.parameters()] == params
-    assert list(net.state_dict()) == keys
-    torch.testing.assert_close(net(x), before)  # off ROCm the swapped modules run PyTorch's kernels
-    assert speed_up_3d_convs(net) == 0  # idempotent
-    fresh = _Net()
-    fresh.load_state_dict(net.state_dict())
-    copy.deepcopy(net)
+    net = nn.ModuleList([
+        nn.Conv3d(4, 8, 3, padding=1),
+        nn.Conv3d(4, 1, 1),
+        nn.Conv3d(4, 8, (1, 3, 3), padding=(0, 1, 1)),
+        nn.Conv3d(4, 4, 3, padding=1, stride=(1, 2, 2)),
+        nn.Conv3d(4, 4, 3, padding=1, dilation=(1, 2, 2)),
+        nn.Conv3d(4, 4, 3, padding=1, groups=2),
+        nn.Conv3d(4, 4, 3, padding=1, padding_mode="reflect"),
+        nn.Conv3d(4, 4, 3, padding="same"),
+        nn.Conv3d(4, 4, 3, padding=0),
+        CustomConv(4, 4, 3, padding=1),
+    ])
+    original_types = [type(m) for m in net]
+    assert speed_up_3d_convs(net) == 1
+    assert type(net[0]) is ROCmConv3d
+    assert [type(m) for m in net][1:] == original_types[1:]
+    assert speed_up_3d_convs(net) == 0
 
 
 def test_swap_only_on_rocm(monkeypatch):
-    net = _Net()
-    assert speed_up_3d_convs_on_rocm(net, "cpu") == 0
-    monkeypatch.setattr(rocm_conv3d.torch.version, "hip", None)
+    net = nn.Sequential(nn.Conv3d(2, 4, 3, padding=1))
+    monkeypatch.delenv(ENV_KEEP_NATIVE, raising=False)
+    monkeypatch.setattr(torch.version, "hip", None)
     assert speed_up_3d_convs_on_rocm(net, "cuda") == 0
-    monkeypatch.setattr(rocm_conv3d.torch.version, "hip", "7.2")
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    for device in ("cpu", "mps"):
+        assert speed_up_3d_convs_on_rocm(net, device) == 0
     monkeypatch.setenv(ENV_KEEP_NATIVE, "1")
     assert speed_up_3d_convs_on_rocm(net, "cuda") == 0
     monkeypatch.delenv(ENV_KEEP_NATIVE)
-    assert speed_up_3d_convs_on_rocm(net, "cuda") == 3
-    assert type(net.enc[0]) is ROCmConv3d
+    assert speed_up_3d_convs_on_rocm(net, torch.device("cuda:0")) == 1
+    assert type(net[0]) is ROCmConv3d
 
 
-@requires_rocm
-def test_swapped_conv_on_rocm_matches_native(monkeypatch):
+def test_preserves_keyword_input_and_optimizer_references():
     torch.manual_seed(0)
-    conv = nn.Conv3d(8, 8, 3, padding=1).cuda()
-    x = torch.randn(1, 8, 40, 96, 96, device="cuda")
-    expected = conv(x)
+    conv = nn.Conv3d(3, 5, 3, padding=1)
+    original = copy.deepcopy(conv)
+    optimizer = torch.optim.SGD(conv.parameters(), lr=0.1)
+    assert speed_up_3d_convs(conv) == 1
+    x = torch.randn(2, 3, 5, 6, 7)
+    before = conv(input=x)
+    torch.testing.assert_close(before, original(input=x))
+    before.square().mean().backward()
+    optimizer.step()
+    assert not torch.equal(conv.weight, original.weight)
+    original.load_state_dict(conv.state_dict(), strict=True)
+    torch.testing.assert_close(conv(input=x), original(input=x))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_rocm)])
+def test_slab_dispatch_and_backpropagation(monkeypatch, device):
+    torch.manual_seed(0)
+    conv = nn.Conv3d(8, 8, 3, padding=1).to(device)
+    ref = copy.deepcopy(conv)
+    x = torch.randn(2, 8, 13, 16, 16, device=device, requires_grad=True)
+    expected = ref(x)
+    grad = torch.randn_like(expected)
+    baseline = torch.autograd.grad(expected, (x, *ref.parameters()), grad)
     monkeypatch.delenv(ENV_KEEP_NATIVE, raising=False)
+    if device == "cpu":
+        # Exercise the complete path in CPU-only CI. ROCm uses the real device check.
+        monkeypatch.setattr(rocm_conv3d, "_on_rocm_gpu", lambda _: True)
     assert speed_up_3d_convs_on_rocm(conv, x.device) == 1
-    conv.max_sample_elements = 100_000  # take the slab path on this small input,
-    conv.slab_sample_elements = 8 * 12 * 96 * 96  # in four slabs
-    torch.testing.assert_close(conv(x), expected, rtol=1e-4, atol=1e-4)
+    conv.max_sample_elements = 8 * 12 * 16 * 16
+    conv.slab_sample_elements = 8 * 6 * 16 * 16
+    depths = []
+    native = rocm_conv3d.F.conv3d
+
+    def record(slab, *args, **kwargs):
+        depths.append(slab.shape[-3])
+        return native(slab, *args, **kwargs)
+
+    monkeypatch.setattr(rocm_conv3d.F, "conv3d", record)
+    actual = conv(input=x)
+    assert depths == [5, 6, 6, 2]  # 4, 4, 4, 1 output planes plus neighbours
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    for a, b in zip(torch.autograd.grad(actual, (x, *conv.parameters()), grad), baseline, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-3)
+    depths.clear()
+    conv(x[:, :, :12])
+    assert depths == [12]  # exactly at the cutoff, a single native call
