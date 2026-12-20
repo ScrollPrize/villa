@@ -110,3 +110,4 @@ def speed_up_3d_convs_on_rocm(model: nn.Module, device: torch.device | str) -> i
     if (torch.version.hip is None or torch.device(device).type != "cuda"
             or os.environ.get(ENV_KEEP_NATIVE) == "1"):
         return 0
+    return speed_up_3d_convs(model)
