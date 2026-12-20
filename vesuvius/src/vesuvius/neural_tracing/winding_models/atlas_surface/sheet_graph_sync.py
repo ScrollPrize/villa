@@ -177,7 +177,11 @@ def _tile_ridge_frac_ok(
         ang = (2.0 * math.pi) * u_raw[sl][sel].astype(np.float64)
     re = float(np.dot(wt, np.cos(ang)))
     im = float(np.dot(wt, np.sin(ang)))
-    if math.hypot(re, im) / max(1e-9, float(wt.sum())) < 0.15:
+    r_len = math.hypot(re, im) / max(1e-9, float(wt.sum()))
+    # Rayleigh test (p ~ 0.01): n random phases reach a resultant length of about sqrt(4.6 / n) by
+    # chance, which is well above 0.15 for a minimum-size tile, so the fixed gate alone let noise pass.
+    n_eff = float(wt.sum()) ** 2 / max(1e-12, float(np.dot(wt, wt)))
+    if r_len < max(0.15, math.sqrt(4.6 / max(1.0, n_eff))):
         return 0.0, False
     return float(-math.atan2(im, re) / (2.0 * math.pi)), True
 
@@ -702,6 +706,9 @@ def _worker_step1_extract(items: list[tuple[int, tuple[int, int, int], tuple[int
         ix1 = min(ox + vw - (b_trim if tf[5] else 0), W)
         if iz0 >= iz1 or iy0 >= iy1 or ix0 >= ix1:
             continue
+        # A selected tile that yields no nodes still owns its inner box: the caller must clear
+        # any older phase there instead of leaving it behind (lnid == 0 marks it).
+        empty_rec = (tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, 0, [], True)
 
         phi96, band96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
         # Saved tiles are padded to the full tile size; keep only the valid extent so a tile
@@ -721,6 +728,7 @@ def _worker_step1_extract(items: list[tuple[int, tuple[int, int, int], tuple[int
         qa_sub = qa_full[sl].copy()
         fg_sub = fg96[sl].copy()
         if int(fg_sub.sum()) < 40:
+            results.append(empty_rec)
             continue
 
         sd_sub = np.zeros(u_sub.shape, dtype=np.uint8)
@@ -744,10 +752,12 @@ def _worker_step1_extract(items: list[tuple[int, tuple[int, int, int], tuple[int
                     kz = iz0 + lz
                     fg_sub[lz] &= ((ys_f - uy_arr[kz]) ** 2 + (xs_f - ux_arr[kz]) ** 2) >= 324.0
         if int(fg_sub.sum()) < 40:
+            results.append(empty_rec)
             continue
 
         nid_sub, lnid, l_edges = extract_tile_sheet_branches(u_sub, qa_sub, fg_sub, sd_sub)
         if lnid == 0:
+            results.append(empty_rec)
             continue
         _save_cache_tile(cache_tiles_dir / f"t{tid:07d}.sgt", u_sub, qa_sub, nid_sub)
         results.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, l_edges, r_ok))
@@ -759,6 +769,7 @@ def _worker_step2_overlaps(i_sub: list[int]):
     tiles_meta = _F_CTX["tiles_meta"]
     adj_j = _F_CTX["adj_j"]
     local_ov: dict[tuple[int, int], list[Any]] = {}
+    pair_stats: dict[tuple[int, int], list[int]] = {}
 
     for i in i_sub:
         tm1 = tiles_meta[i]
@@ -780,6 +791,8 @@ def _worker_step2_overlaps(i_sub: list[int]):
                 n2[s2], u2[s2], q2[s2], off2,
                 is_z_overlap=(za1 != za2),
             )
+            shared = int(np.count_nonzero((n1[s1] >= 0) & (n2[s2] >= 0)))
+            pair_stats[(tid1, tid2)] = [shared, len(edges)]
             for u_e, v_e, ew, ci in edges:
                 k_e = (u_e, v_e)
                 rec = local_ov.get(k_e)
@@ -788,7 +801,7 @@ def _worker_step2_overlaps(i_sub: list[int]):
                 else:
                     rec[0] += ew
                     rec[1] += ci
-    return local_ov
+    return local_ov, pair_stats
 
 
 def _worker_afv_band_fill(sub_band: tuple[int, int]):
@@ -1012,7 +1025,7 @@ def _worker_step5_write_zchunk(cz: int) -> int:
             # Load intersecting tile crops once into local list for both passes
             loaded = []
             for tm in sub_tiles:
-                tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, off, _ = tm
+                tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, off, lnid_t = tm
                 oz0, oz1 = max(iz0, za_b), min(iz1, zb_b)
                 oy0, oy1 = max(iy0, y0_s), min(iy1, y1_s)
                 ox0, ox1 = max(ix0, x0_s), min(ix1, x1_s)
@@ -1020,6 +1033,8 @@ def _worker_step5_write_zchunk(cz: int) -> int:
                     continue
                 if cov is not None:
                     cov[oz0 - za_b:oz1 - za_b, oy0 - y0_s:oy1 - y0_s, ox0 - x0_s:ox1 - x0_s] = True
+                if lnid_t == 0:
+                    continue  # no nodes: only the coverage above (stale phase is cleared)
                 u_t, q_t, n_t = _load_cache_tile(cache_tiles_dir / f"t{tid:07d}.sgt")
                 sl_t = (slice(oz0 - iz0, oz1 - iz0), slice(oy0 - iy0, oy1 - iy0), slice(ox0 - ix0, ox1 - ix0))
                 n1 = n_t[sl_t]
@@ -1105,7 +1120,7 @@ def reconstruct_sheet_graph_phase_zarr(
     t0 = time.perf_counter()
     check_sheet_graph_overlap(side, overlap, border_trim)
     # Cover the grid inference allocates (ceil of half the volume). An existing destination of the
-    # older floor shape is still accepted and written within its own bounds.
+    # older floor shape is refused: it cannot hold the last plane and would drop it silently.
     half_dn = tuple(int(v) // 2 for v in vol_shape)
     half_up = tuple((int(v) + 1) // 2 for v in vol_shape)
     out_shape = half_up
@@ -1118,6 +1133,12 @@ def reconstruct_sheet_graph_phase_zarr(
                 f"{tuple(vol_shape)} is {half_up}; refusing to write into it"
             )
         out_shape = ex_shape
+    elif phase_zarr_path.is_dir() and any(phase_zarr_path.iterdir()):
+        raise ValueError(
+            f"{phase_zarr_path} is a non-empty folder (a zarr group or other data), not a phase array; "
+            "refusing to overwrite it. "
+            "Give --out-phase-zarr a path of its own (for example fields.zarr/phase)"
+        )
     D, H, W = out_shape
     stride_half = max(1, (int(side) - int(overlap)) // 2)
 
@@ -1142,6 +1163,18 @@ def reconstruct_sheet_graph_phase_zarr(
     ]
     if not active_specs:
         raise RuntimeError(f"No active phase tiles found in {phase_tile_dir}")
+    if out_shape != half_up:
+        # Older floor-shaped destination: fine for tiles inside it, refused for any tile that reaches the
+        # last plane it cannot hold (that plane would be dropped silently).
+        for sp_i in active_specs:
+            po_f, pvs_f = _half_tile_geom(sp_i)
+            if any(po_f[a] + pvs_f[a] > out_shape[a] for a in range(3)):
+                raise ValueError(
+                    f"{phase_zarr_path} has the older floor shape {out_shape}, but the half-resolution phase "
+                    f"for volume {tuple(vol_shape)} is {half_up} and tile {sp_i.idx} reaches past it: writing "
+                    "would silently drop the last plane. Rebuild into a new --out-phase-zarr, or re-run "
+                    "inference to allocate the full grid"
+                )
 
     # Determine overlapping face flags per tile: ONLY trim faces with an actual active neighbor tile!
     grid_set = {sp_i.grid_zyx for sp_i in active_specs}
@@ -1207,9 +1240,13 @@ def reconstruct_sheet_graph_phase_zarr(
         intra_edges: list[tuple[int, int, int, float, int]] = []
         nid_cnt = 0
         ridge_unaligned: list[int] = []
+        empty_meta: list[tuple[Any, ...]] = []
         for res_list in _run_pool(_worker_step1_extract, item_chunks):
             for res in res_list:
                 tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, lnid, ledges, r_ok = res
+                if lnid == 0:
+                    empty_meta.append((tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, 0, 0))
+                    continue
                 if not r_ok:
                     ridge_unaligned.append(int(tid))
                 for u_i, v_i, d_i, w_i, tp_i in ledges:
@@ -1222,6 +1259,13 @@ def reconstruct_sheet_graph_phase_zarr(
             f"{len(intra_edges):,} intra-tile edges in {time.perf_counter()-t1:.1f}s",
             flush=True,
         )
+        if empty_meta:
+            print(
+                f"[SheetGraph Step 1] WARNING: {len(empty_meta):,} selected tiles produced no sheet nodes "
+                f"(too little foreground), e.g. tile ids {sorted(int(m[0]) for m in empty_meta)[:8]}; "
+                "phase inside their boxes is cleared in an existing destination",
+                flush=True,
+            )
         if ridge_unaligned:
             print(
                 f"[SheetGraph Step 1] WARNING: {len(ridge_unaligned):,} tiles kept a fractional winding offset "
@@ -1262,7 +1306,9 @@ def reconstruct_sheet_graph_phase_zarr(
         _F_CTX["adj_j"] = adj_j
         ov_edges: dict[tuple[int, int], list[Any]] = {}
         i_chunks = [i_keys[k::n_w] for k in range(n_w)]
-        for loc in _run_pool(_worker_step2_overlaps, i_chunks):
+        pair_stats_all: dict[tuple[int, int], list[int]] = {}
+        for loc, pst in _run_pool(_worker_step2_overlaps, i_chunks):
+            pair_stats_all.update(pst)
             for k_e, val in loc.items():
                 rec = ov_edges.get(k_e)
                 if rec is None:
@@ -1271,6 +1317,66 @@ def reconstruct_sheet_graph_phase_zarr(
                     rec[0] += val[0]
                     rec[1] += val[1]
         del _F_CTX["adj_j"], pair_set, grid
+        # A neighbouring pair whose overlap holds sheet nodes on both sides but produced no matching
+        # edge cannot be tied together: the two tiles may sit a winding apart.
+        unmatched_pairs = sorted(k for k, (sh, ne) in pair_stats_all.items() if sh > 0 and ne == 0)
+        unlinked = 0
+        untied_tiles: set[int] = set()
+        if unmatched_pairs:
+            # Tiles that are neighbours (share sheet nodes) form groups; matched pairs link tiles inside a group.
+            # A pair with no direct edge is harmless while the tiles are linked through others.
+            def _groups(pairs):
+                par: dict[int, int] = {}
+
+                def find(a):
+                    par.setdefault(a, a)
+                    while par[a] != a:
+                        par[a] = par[par[a]]
+                        a = par[a]
+                    return a
+
+                for a, b in pairs:
+                    par[find(a)] = find(b)
+                return {a: find(a) for a in list(par)}
+
+            nb = _groups([k for k, (sh, _) in pair_stats_all.items() if sh > 0])
+            mt = _groups([k for k, (sh, ne) in pair_stats_all.items() if sh > 0 and ne > 0])
+            for t_ in nb:
+                mt.setdefault(t_, ("alone", t_))
+            tiles_per_nb: dict[Any, list[Any]] = {}
+            for t_, g_ in nb.items():
+                tiles_per_nb.setdefault(g_, []).append(t_)
+            n_split_groups = 0
+            for members in tiles_per_nb.values():
+                sizes: dict[Any, int] = {}
+                for t_ in members:
+                    sizes[mt[t_]] = sizes.get(mt[t_], 0) + 1
+                if len(sizes) > 1:
+                    n_split_groups += 1
+                    unlinked += len(members) - max(sizes.values())
+                    main_g = max(sizes, key=lambda g_: sizes[g_])
+                    untied_tiles.update(int(t_) for t_ in members if mt[t_] != main_g)
+            n_nb = len(nb)
+            if unlinked:
+                print(
+                    f"[SheetGraph Step 2] WARNING: {unlinked:,} of {n_nb:,} tiles are not tied by any matching edge "
+                    f"to the main block of their neighbours ({len(unmatched_pairs):,} of {len(pair_stats_all):,} "
+                    f"neighbouring pairs share sheet nodes but produced no edge, e.g. pairs {unmatched_pairs[:4]}); "
+                    "their phase is written as 0 (no phase)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[SheetGraph Step 2] note: {len(unmatched_pairs):,} of {len(pair_stats_all):,} neighbouring "
+                    "pairs have no direct matching edge; every tile is still tied to its neighbours through others",
+                    flush=True,
+                )
+            if unlinked * 2 >= n_nb:
+                raise RuntimeError(
+                    f"overlap matching failed: {unlinked} of {n_nb} tiles are not tied to the rest by any edge "
+                    f"({len(unmatched_pairs)} of {len(pair_stats_all)} pairs, no edges); refusing to write an "
+                    "unsynchronized phase. Use a larger --overlap"
+                )
         print(
             f"[SheetGraph Step 2] {n_pairs:,} pairs -> {len(ov_edges):,} pure overlap edges in {time.perf_counter()-t2:.1f}s",
             flush=True,
@@ -1443,7 +1549,10 @@ def reconstruct_sheet_graph_phase_zarr(
 
         n_cz = (D + chunk_size - 1) // chunk_size
         zchunk_tiles: list[list[tuple[Any, ...]]] = [[] for _ in range(n_cz)]
-        for tm in tiles_meta:
+        # Empty tiles only matter for an existing destination (stale phase to clear).
+        # A tile that is not tied to the solved graph never writes phase: it counts as an empty tile.
+        step5_meta = [tm[:14] + (0, 0) if k_ in untied_tiles else tm for k_, tm in enumerate(tiles_meta)]
+        for tm in step5_meta + ([] if dest_was_new else empty_meta):
             cz0 = max(0, tm[8] // chunk_size)
             cz1 = min(n_cz - 1, (tm[9] - 1) // chunk_size)
             for cz in range(cz0, cz1 + 1):
@@ -1480,9 +1589,17 @@ def reconstruct_sheet_graph_phase_zarr(
 
         solve_stats["written_chunks"] = int(total_chunks)
         solve_stats["ridge_unaligned_tiles"] = len(ridge_unaligned)
+        solve_stats["unmatched_neighbor_pairs"] = len(unmatched_pairs)
+        solve_stats["unlinked_tiles"] = unlinked
+        solve_stats["untied_tiles_written_as_zero"] = len(untied_tiles)
+        solve_stats["empty_selected_tiles"] = len(empty_meta)
         solve_stats["recon_s"] = float(time.perf_counter() - t5)
         solve_stats["total_s"] = float(time.perf_counter() - t0)
-        print(f"[SheetGraph DONE] Wrote {total_chunks:,} chunks to {phase_zarr_path} in {solve_stats['total_s']:.1f}s", flush=True)
+        _note = (
+            f" ({unlinked:,} tiles are not tied to their neighbours by any matching edge; see the Step 2 warning)"
+            if unlinked else ""
+        )
+        print(f"[SheetGraph DONE] Wrote {total_chunks:,} chunks to {phase_zarr_path} in {solve_stats['total_s']:.1f}s{_note}", flush=True)
         return solve_stats
     finally:
         _F_CTX.clear()
@@ -1490,8 +1607,50 @@ def reconstruct_sheet_graph_phase_zarr(
             shutil.rmtree(wdir, ignore_errors=True)
 
 
+def _load_tile_specs(infer_dir, summary, sync, chunk_size_arg, vol_shape, bbox, side, stride, cache_dir):
+    """Tile list exactly as inference made it, or refuse before anything is written.
+
+    Tile ids come from a macro-block sort that depends on the inference ``chunk_size``; ids built
+    with another chunk size point at other tiles, so a guess would write phase in wrong places.
+    """
+    from .infer_volume import TileSpec, _probe_coarse_foreground_mask, build_tile_specs
+
+    sp_path = Path(infer_dir) / "tile_specs.json"
+    if sp_path.exists():
+        return [
+            TileSpec(
+                idx=int(d["idx"]),
+                grid_zyx=tuple(int(v) for v in d["grid_zyx"]),
+                origin_zyx=tuple(int(v) for v in d["origin_zyx"]),
+                valid_shape_zyx=tuple(int(v) for v in d["valid_shape_zyx"]),
+            )
+            for d in json.loads(sp_path.read_text())
+        ]
+    rec = summary.get("chunk_size", sync.get("chunk_size"))
+    if rec is None and chunk_size_arg is None:
+        raise SystemExit(
+            f"{infer_dir} has no tile_specs.json and no recorded chunk_size: the tile ids cannot be "
+            "recovered safely. Pass --chunk-size with the value the inference ran with."
+        )
+    if rec is not None and chunk_size_arg is not None and int(rec) != int(chunk_size_arg):
+        raise SystemExit(f"--chunk-size {chunk_size_arg} differs from the recorded {rec}; refusing")
+    cs = int(rec if rec is not None else chunk_size_arg)
+    coarse_fg = _probe_coarse_foreground_mask(
+        summary["volume"],
+        int(summary.get("volume_scale", 2)),
+        vol_shape,
+        bbox,
+        cache_dir=cache_dir,
+        cache_writes=True,
+    )
+    specs = build_tile_specs(vol_shape, bbox, side=side, stride=stride, chunk_size=cs, coarse_fg=coarse_fg)
+    ids = {int(k) for k in sync.get("signs", {})} | {int(i) for i in sync.get("active_tile_ids", [])}
+    if ids and max(ids) >= len(specs):
+        raise SystemExit(f"saved tile id {max(ids)} is outside the {len(specs)} rebuilt tiles; wrong chunk size")
+    return specs
+
+
 def main() -> None:
-    from .infer_volume import _probe_coarse_foreground_mask, build_tile_specs
 
     ap = argparse.ArgumentParser(description="Rebuild fields.zarr/phase via 3-side convex sheet-branch graph sync.")
     ap.add_argument("--infer-dir", type=Path, required=True, help="Directory containing summary.json, phase_sync.json, phase_tiles_saved/, fields.zarr/")
@@ -1503,6 +1662,13 @@ def main() -> None:
     ap.add_argument("--merge-mult", type=float, default=4.5, help="Convex merge penalty multiplier on intra-tile steps")
     ap.add_argument("--gz-range", type=int, nargs=2, default=None, help="Optional [gz_lo, gz_hi] inclusive filter for slab testing")
     ap.add_argument("--keep-work-dir", action="store_true")
+    ap.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Chunk size the inference ran with; only for old outputs that have no tile_specs.json "
+        "or recorded chunk_size (a wrong value gives wrong tile coordinates)",
+    )
     args = ap.parse_args()
 
     summary = json.loads((args.infer_dir / "summary.json").read_text())
@@ -1513,15 +1679,8 @@ def main() -> None:
     stride = int(summary["tile_stride"])
     bbox = tuple(int(v) for v in summary.get("bbox_zyx", [0, 0, 0, vol_shape[0], vol_shape[1], vol_shape[2]]))
 
-    coarse_fg = _probe_coarse_foreground_mask(
-        summary["volume"],
-        int(summary.get("volume_scale", 2)),
-        vol_shape,
-        bbox,
-        cache_dir=args.cache_dir,
-        cache_writes=True,
-    )
-    specs = build_tile_specs(vol_shape, bbox, side=side, stride=stride, chunk_size=128, coarse_fg=coarse_fg)
+    specs = _load_tile_specs(args.infer_dir, summary, sync, args.chunk_size, vol_shape, bbox, side,
+                             stride, args.cache_dir)
     if args.gz_range is not None:
         gz_lo, gz_hi = int(args.gz_range[0]), int(args.gz_range[1])
         specs = [sp_i for sp_i in specs if gz_lo <= sp_i.grid_zyx[0] <= gz_hi]
@@ -1537,7 +1696,7 @@ def main() -> None:
         vol_shape=vol_shape,
         side=side,
         overlap=overlap,
-        chunk_size=128,
+        chunk_size=128,  # write-row size only; tile ids come from _load_tile_specs
         phase_dtype="float32",
         umbilicus_yx=sync.get("umbilicus_curve"),
         afv_path=args.afv_path,

@@ -2499,6 +2499,7 @@ def run_volume_inference(
         "tile_side": int(side),
         "tile_overlap": int(overlap),
         "tile_stride": int(stride),
+        "chunk_size": int(chunk_size),
         "stage1": s1_results,
         "band_merged_chunks": int(n_band_merged),
         "q_merged_chunks": int(n_q_merged),
@@ -2513,6 +2514,21 @@ def run_volume_inference(
         "elapsed_total_s": time.time() - t_all,
     }
     (out_p / "summary.json").write_text(json.dumps(summary, indent=2))
+    # The tile ids depend on chunk_size (macro-block sort), so a later standalone rebuild must
+    # use exactly these tiles, not rebuild them from a guessed chunk size.
+    (out_p / "tile_specs.json").write_text(
+        json.dumps(
+            [
+                {
+                    "idx": int(sp.idx),
+                    "grid_zyx": list(sp.grid_zyx),
+                    "origin_zyx": list(sp.origin_zyx),
+                    "valid_shape_zyx": list(sp.valid_shape_zyx),
+                }
+                for sp in specs
+            ]
+        )
+    )
     print(f"[Atlas Infer DONE] total={summary['elapsed_total_s']:.1f}s -> {out_p}", flush=True)
     return summary
 

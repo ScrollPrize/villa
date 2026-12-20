@@ -1167,9 +1167,9 @@ def test_sheet_graph_sync_cli_rebuild_in_place_with_other_chunk_layout(tmp_path,
         assert np.all((got == want) | (got == 7.0))
 
 
-def test_sheet_graph_sync_cli_covers_an_odd_scan_end_and_fits_an_older_floor_shaped_array(tmp_path, monkeypatch):
-    # Inference allocates ceil(size/2) half-res planes; the rebuild must fill the last one too, and an array an
-    # older rebuild made at floor(size/2) must still take the rebuild inside its own bounds.
+def test_sheet_graph_sync_cli_covers_an_odd_scan_end_and_refuses_an_older_floor_shaped_array(tmp_path, monkeypatch):
+    # Inference allocates ceil(size/2) half-res planes; the rebuild must fill the last one too. An array an
+    # older rebuild made at floor(size/2) cannot hold it, so it is refused untouched instead of losing the plane.
     vol_shape = (55, 57, 59)
     inf = _sheet_graph_cli_fixture(tmp_path, vol_shape, chunk_size=16)
     up = tuple((v + 1) // 2 for v in vol_shape)
@@ -1182,12 +1182,11 @@ def test_sheet_graph_sync_cli_covers_an_odd_scan_end_and_fits_an_older_floor_sha
     assert np.count_nonzero(want[-1]) >= 0.95 * np.count_nonzero(blend[-1]) > 0
     older = tmp_path / "older.zarr"
     _existing(older, dn, 7.0, chunks=(16, 16, 16))
-    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(older))
+    with pytest.raises(ValueError, match="older floor shape"):
+        _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(older))
     got = np.asarray(open_zarr(str(older))[:])
-    assert got.shape == dn
-    crop = want[: dn[0], : dn[1], : dn[2]]
-    nz = crop != 0
-    assert int(np.count_nonzero(got[nz] != crop[nz])) == 0 and np.all((got == crop) | (got == 7.0))
+    assert got.shape == dn and np.all(got == 7.0)
+    print(f"dropped last-plane values avoided: {int(np.count_nonzero(want[-1]))}")
 
 
 def test_sheet_graph_sync_cli_rebuilds_a_float16_phase_in_place(tmp_path, monkeypatch):
@@ -1201,3 +1200,181 @@ def test_sheet_graph_sync_cli_rebuilds_a_float16_phase_in_place(tmp_path, monkey
     got = np.asarray(open_zarr(str(existing))[:])
     nz = want != 0
     assert np.count_nonzero(nz) > 0 and int(np.count_nonzero(got[nz] != want[nz])) == 0
+
+
+def test_standalone_rebuild_uses_the_tiles_inference_made_when_chunk_size_is_not_128(tmp_path, monkeypatch):
+    # Tile ids follow a macro-block sort that depends on --chunk-size; rebuilding them with 128 mislabels tiles.
+    inf = _sheet_graph_cli_fixture(tmp_path, (103, 103, 33), chunk_size=16)
+    fresh = tmp_path / "fresh.zarr"
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(fresh))
+    got = np.asarray(open_zarr(str(fresh))[:])
+    blend = np.asarray(open_zarr(str(inf / "fields.zarr" / "phase"))[:])
+    outside = int(np.count_nonzero((got != 0) & (blend == 0)))
+    print(f"nonzero values outside the original foreground: {outside}")
+    assert np.count_nonzero(got) > 0
+    assert outside == 0
+
+
+def test_standalone_rebuild_refuses_old_output_without_the_tile_list_or_chunk_size(tmp_path, monkeypatch):
+    import json
+
+    inf = _sheet_graph_cli_fixture(tmp_path, (103, 103, 33), chunk_size=16)
+    (inf / "tile_specs.json").unlink(missing_ok=True)
+    s = json.loads((inf / "summary.json").read_text())
+    s.pop("chunk_size", None)
+    (inf / "summary.json").write_text(json.dumps(s))
+    out = tmp_path / "fresh.zarr"
+    with pytest.raises(SystemExit, match="chunk"):
+        _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(out))
+    assert not out.exists()
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(out), "--chunk-size", "16")
+    assert out.exists()
+
+
+def test_in_place_rebuild_clears_phase_of_selected_tiles_that_yield_no_nodes(tmp_path, monkeypatch, capsys):
+    # The saved umbilicus covers the whole small volume, so the selected tile has no foreground left:
+    # a fresh rebuild is empty, and an in-place rebuild must not keep the old phase there silently.
+    import json
+
+    inf = _sheet_graph_cli_fixture(tmp_path, (2, 35, 35), chunk_size=16)
+    sync_p = inf / "phase_sync.json"
+    sync = json.loads(sync_p.read_text())
+    sync["umbilicus_curve"] = [[0.0, 35.0, 35.0], [1.0, 35.0, 35.0]]
+    sync_p.write_text(json.dumps(sync))
+    existing = inf / "fields.zarr" / "phase"
+    before = np.asarray(open_zarr(str(existing))[:])
+    capsys.readouterr()
+    _run_sheet_graph_cli(monkeypatch, inf, "--gz-range", "0", "0")
+    out = capsys.readouterr().out
+    got = np.asarray(open_zarr(str(existing))[:])
+    print(f"before nonzero={np.count_nonzero(before)} in-place nonzero={np.count_nonzero(got)}")
+    assert np.count_nonzero(before) > 0
+    assert np.count_nonzero(got) == 0
+    assert "produced no sheet nodes" in out
+
+
+def test_sheet_graph_sync_refuses_when_no_neighbouring_tile_pair_could_be_matched(tmp_path, monkeypatch, capsys):
+    # Two thin tiles share one half-resolution row after trimming: no matching edge, a winding jump.
+    inf = _sheet_graph_cli_fixture(tmp_path, (56, 96, 48), chunk_size=16, bbox_zyx=(54, 0, 0, 56, 96, 48))
+    out = tmp_path / "fresh.zarr"
+    capsys.readouterr()
+    try:
+        _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(out))
+        result = "finished"
+    except RuntimeError as e:
+        result = f"refused: {e}"
+    text = capsys.readouterr().out
+    print(result)
+    print([ln for ln in text.splitlines() if "Step 2" in ln or "DONE" in ln])
+    assert result.startswith("refused") and "matching failed" in result
+    assert not out.exists()
+
+
+def test_ridge_alignment_gate_rejects_noise_tiles_at_minimum_size_and_keeps_real_ones():
+    from vesuvius.neural_tracing.winding_models.atlas_surface.sheet_graph_sync import _tile_ridge_frac_ok
+
+    rng = np.random.default_rng(0)
+    passes = {}
+    for n in (36, 50, 72, 79, 80):
+        side = 1
+        ok = 0
+        trials = 400
+        for _ in range(trials):
+            u = rng.random((n, 1, 1)).astype(np.float32)
+            ones = np.ones((n, 1, 1), np.float32)
+            _, good = _tile_ridge_frac_ok(u, ones, ones > 0, ones, border_trim=0)
+            ok += int(good)
+        passes[n] = ok / trials
+    print("noise pass share", passes)
+    assert max(passes.values()) < 0.03, passes
+    # a tile whose phases cluster on a ridge (shift 0.2) still aligns
+    n = 60
+    u = (0.2 + 0.02 * rng.standard_normal((n, 1, 1))).astype(np.float32)
+    ones = np.ones((n, 1, 1), np.float32)
+    shift, good = _tile_ridge_frac_ok(u, ones, ones > 0, ones, border_trim=0)
+    assert good and abs(shift + 0.2) < 0.03, (shift, good)
+
+
+def test_sheet_graph_sync_refuses_a_grid_where_most_tiles_have_no_matching_edge(tmp_path, monkeypatch, capsys):
+    # 3x3 thin tiles: neighbours share nodes but no edge forms, so most tiles are not tied to the rest.
+    inf = _sheet_graph_cli_fixture(tmp_path, (56, 96, 96), chunk_size=16, bbox_zyx=(54, 0, 0, 56, 96, 96))
+    out = tmp_path / "fresh.zarr"
+    capsys.readouterr()
+    try:
+        _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(out))
+        result = "finished"
+    except RuntimeError as e:
+        result = f"refused: {e}"
+    text = capsys.readouterr().out
+    print(result)
+    print([ln for ln in text.splitlines() if "Step 2" in ln or "DONE" in ln])
+    assert result.startswith("refused") and "not tied" in result
+    assert not out.exists()
+
+
+def test_sheet_graph_sync_healthy_run_prints_no_matching_warning(tmp_path, monkeypatch, capsys):
+    inf = _sheet_graph_cli_fixture(tmp_path, (104, 56, 60), chunk_size=128)
+    capsys.readouterr()
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(tmp_path / "fresh.zarr"))
+    text = capsys.readouterr().out
+    lines = [ln for ln in text.splitlines() if "Step 2" in ln and ("WARNING" in ln or "note" in ln)]
+    print(lines)
+    assert not any("not tied" in ln for ln in lines)
+
+
+def test_floor_shaped_destination_is_fine_when_the_run_never_reaches_the_last_plane(tmp_path, monkeypatch):
+    vol_shape = (55, 56, 58)
+    inf = _sheet_graph_cli_fixture(tmp_path, vol_shape, chunk_size=16, bbox_zyx=(0, 0, 0, 40, 56, 58))
+    fresh = tmp_path / "fresh.zarr"
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(fresh))
+    want = np.asarray(open_zarr(str(fresh))[:])
+    older = tmp_path / "older.zarr"
+    _existing(older, (27, 28, 29), 7.0, chunks=(16, 16, 16))
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(older))
+    got = np.asarray(open_zarr(str(older))[:])
+    nz = want[:27] != 0
+    print("floor dest written cells:", int(nz.sum()), "mismatch:", int(np.count_nonzero(got[nz] != want[:27][nz])))
+    assert got.shape == (27, 28, 29) and nz.any()
+    assert np.all(got[nz] == want[:27][nz])
+
+
+def test_a_zarr_group_given_as_the_output_is_refused_untouched(tmp_path, monkeypatch):
+    inf = _sheet_graph_cli_fixture(tmp_path, (104, 56, 60), chunk_size=128)
+    grp = tmp_path / "grp.zarr"
+    (grp / "Q").mkdir(parents=True)
+    (grp / ".zgroup").write_text('{"zarr_format": 2}')
+    with pytest.raises(ValueError, match="non-empty folder"):
+        _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(grp))
+    assert (grp / "Q").is_dir() and (grp / ".zgroup").is_file() and not (grp / ".zarray").exists()
+    # a folder that holds other data (here the inference folder itself) is refused untouched too
+    with pytest.raises(ValueError, match="non-empty folder"):
+        _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(inf))
+    assert (inf / "summary.json").is_file() and (inf / "fields.zarr").is_dir()
+
+
+def _untied_slab_case(tmp_path, monkeypatch, capsys, bbox):
+    inf = _sheet_graph_cli_fixture(tmp_path, (56, 96, 96), chunk_size=16, bbox_zyx=bbox)
+    out = tmp_path / "fresh.zarr"
+    capsys.readouterr()
+    _run_sheet_graph_cli(monkeypatch, inf, "--out-phase-zarr", str(out))
+    text = capsys.readouterr().out
+    got = np.asarray(open_zarr(str(out))[:]).astype(np.float64)
+    warn = [ln for ln in text.splitlines() if "WARNING" in ln and "not tied" in ln]
+    return got, warn
+
+
+def test_untied_tiles_never_get_phase_thin_slab_split2(tmp_path, monkeypatch, capsys):
+    # Known answer (line B botplay): 3 of 9 tiles (the y 0..19 band) have no tying edge; before the fix
+    # they were written at arbitrary offsets (4363 of 6024 samples off the blender phase).
+    got, warn = _untied_slab_case(tmp_path, monkeypatch, capsys, (48, 0, 0, 56, 96, 96))
+    assert warn and "3 of 9 tiles" in warn[0]
+    assert np.count_nonzero(got[:, :18, :]) == 0  # only untied tiles cover y < 18
+    assert np.count_nonzero(got[:, 18:, :]) > 0  # tied tiles still written
+
+
+def test_untied_tiles_never_get_phase_thin_slab_split4(tmp_path, monkeypatch, capsys):
+    # Known answer: 2 of 6 tiles (the x 0..19 column) untied; before the fix 741 of 1077 samples were wrong.
+    got, warn = _untied_slab_case(tmp_path, monkeypatch, capsys, (54, 0, 0, 56, 64, 96))
+    assert warn and "2 of 6 tiles" in warn[0]
+    assert np.count_nonzero(got[:, :, :18]) == 0  # only untied tiles cover x < 18
+    assert np.count_nonzero(got[:, :, 18:]) > 0
