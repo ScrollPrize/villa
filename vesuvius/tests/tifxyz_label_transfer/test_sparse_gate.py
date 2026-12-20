@@ -340,7 +340,7 @@ class TransferArraySparseGateTests(unittest.TestCase):
         secondary = np.zeros(label_shape, dtype=np.uint16)
         secondary[100:112, 130:144] = 42
 
-        dense_extra = np.full(output_shape, 99, dtype=np.uint16)
+        dense_extra = np.zeros(output_shape, dtype=np.uint16)
         dense_out, _, _, _ = transfer_array(
             source,
             target,
@@ -352,7 +352,6 @@ class TransferArraySparseGateTests(unittest.TestCase):
             additional_outputs=[dense_extra],
         )
 
-        # Pre-fill outputs with dirty sentinels to verify skipped tiles are cleared.
         sparse_out_buf = np.full(output_shape, 77, dtype=np.uint8)
         sparse_extra_buf = np.full(output_shape, 99, dtype=np.uint16)
         from vesuvius.tifxyz_label_transfer import native as native_mod
@@ -367,7 +366,7 @@ class TransferArraySparseGateTests(unittest.TestCase):
         with mock.patch.object(
             native_mod.NativeRasterizer, "rasterize", spy_rasterize
         ):
-            sparse_out, _, _, _ = transfer_array(
+            sparse_out, sparse_valid, _, sparse_stats = transfer_array(
                 source,
                 target,
                 primary,
@@ -387,6 +386,9 @@ class TransferArraySparseGateTests(unittest.TestCase):
         assert dense_out is not None and sparse_out is not None
         np.testing.assert_array_equal(sparse_out, dense_out)
         np.testing.assert_array_equal(sparse_extra_buf, dense_extra)
+        self.assertIsNone(sparse_valid)
+        self.assertGreater(sparse_stats.skipped_pixels, 0)
+        self.assertIsNone(sparse_stats.as_dict()["mapping_coverage"])
 
     def test_transfer_array_sparse_streaming_preserves_row_major_tiles(self) -> None:
         source = self._wavy_surface(12, 12, seed=3)
@@ -411,9 +413,13 @@ class TransferArraySparseGateTests(unittest.TestCase):
         streamed_bounds: list[tuple[int, int, int, int]] = []
         sparse_tiles: dict[tuple[int, int, int, int], np.ndarray] = {}
 
-        def on_tile(bounds, labels, _validity):
+        skipped_bounds: list[tuple[int, int, int, int]] = []
+
+        def on_tile(bounds, labels, validity):
             streamed_bounds.append(bounds)
             sparse_tiles[bounds] = labels[0].copy()
+            if validity is None:
+                skipped_bounds.append(bounds)
 
         transfer_array(
             source,
@@ -430,6 +436,7 @@ class TransferArraySparseGateTests(unittest.TestCase):
         )
 
         self.assertEqual(streamed_bounds, list(dense_tiles.keys()))
+        self.assertTrue(skipped_bounds)
         for bounds, expected in dense_tiles.items():
             np.testing.assert_array_equal(sparse_tiles[bounds], expected)
 
@@ -438,10 +445,6 @@ class TransferArraySparseGateTests(unittest.TestCase):
         target = self._wavy_surface(6, 6, seed=1)
         primary = np.zeros((32, 32), dtype=np.uint8)
 
-        with self.assertRaises(ValueError):
-            transfer_array(
-                source, target, primary, source_occupied_blocks={(0, 0)}
-            )
         with self.assertRaises(ValueError):
             transfer_array(
                 source,
