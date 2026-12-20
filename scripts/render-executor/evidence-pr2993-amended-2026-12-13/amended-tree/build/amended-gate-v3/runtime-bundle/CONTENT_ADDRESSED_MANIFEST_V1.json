@@ -1,0 +1,127 @@
+{
+  "content_root_sha256": "fac8f7c4a83c1ea645bc7b95f7f2337de8e2b8e510d72fb3f04d85328cdb0602",
+  "entries": [
+    {
+      "path": "BINDINGS-RECEIPT.json",
+      "sha256": "67ed226925d7b298c01c07b8f2803ed76763d0c66275137ca5af3e88bbba72cf",
+      "size": 1822,
+      "type": "file"
+    },
+    {
+      "path": "EXECUTOR_RECEIPT_CONTRACT_V2_AMENDED_V3.json",
+      "sha256": "f3cf5eadcf4534a374d5d74b05e374448f0f093d4a0d987ecd2e71a9b9d18d5a",
+      "size": 4093,
+      "type": "file"
+    },
+    {
+      "path": "REISSUED_ALLOWLIST_DERIVATION.json",
+      "sha256": "167de4c1a9d6509cc61dcce0e1fb1dc4bbe7b0bfdf53b602a060c954d41c99c4",
+      "size": 677,
+      "type": "file"
+    },
+    {
+      "path": "RENDERER_EXACT_CHUNK_ALLOWLIST_V5_REISSUED.json",
+      "sha256": "c2c21fffd1678d03a1947bb7abebb8443d6cdf722c8a735405bfba8915ee02ad",
+      "size": 92833,
+      "type": "file"
+    },
+    {
+      "path": "UNAUTHORIZED_RENDER_AND_READER_VIOLATION_RECEIPT_2026-11-27.json",
+      "sha256": "d183ba4ed02d69011b57a2cbf10c034ff8f0218ceb8e869f98f8adb8f1c6ae3f",
+      "size": 17777,
+      "type": "file"
+    },
+    {
+      "path": "V8_RESOURCE_QUIESCENCE_TILE89.json",
+      "sha256": "d5477710a216283000bbf36c2f5570d7fbdb48968bb5ee7be3647bb405042b3d",
+      "size": 3809,
+      "type": "file"
+    },
+    {
+      "path": "executor_v2_amended.py",
+      "sha256": "c02ac51948a46e586c2f854437a6019c4391be84f4808caa8f5f167667410993",
+      "size": 41135,
+      "type": "file"
+    },
+    {
+      "path": "finalize_bindings.py",
+      "sha256": "a00c2a9a47d6cd6c65674da32c61dd44c755d20f8e3eb68180bf565dba327b73",
+      "size": 12048,
+      "type": "file"
+    },
+    {
+      "path": "reissue_allowlist.py",
+      "sha256": "71d411bb611de41de1ce5dd61b882ead3efa1a50c7e70a651b244aa1ed06fdcd",
+      "size": 5979,
+      "type": "file"
+    },
+    {
+      "path": "runtime-bundle",
+      "type": "directory"
+    },
+    {
+      "path": "runtime-bundle/BUNDLE_MANIFEST_V3.json",
+      "sha256": "2c0bba6a351e5fea774e0e8f0030a389541f4b90b51f754861bb163bb0f681f6",
+      "size": 2066,
+      "type": "file"
+    },
+    {
+      "path": "runtime-bundle/RUNTIME_DEPENDENCY_MANIFEST_V3.json",
+      "sha256": "426f43de1a58154c2c426d3a1a1fb7aa7eb6c1d8e88eee06640a5aad4f42cf66",
+      "size": 209741,
+      "type": "file"
+    },
+    {
+      "path": "runtime-bundle/build_content_addressed_manifest.py",
+      "sha256": "0c9a62920c63734aa1b4fed5ddbe1e115bf4eb23e29b56f20f56676c330d8800",
+      "size": 5720,
+      "type": "file"
+    },
+    {
+      "path": "runtime-bundle/restore_appdir_modes.py",
+      "sha256": "400291c312211f05a86d695341df8a7d44c70874401fdb11283944b332c00269",
+      "size": 2384,
+      "type": "file"
+    },
+    {
+      "path": "runtime-bundle/test_content_addressed_manifest.py",
+      "sha256": "01a960385f75fb35babd33922c16c2719eee5b20b217bd1e1ff425b7542d9078",
+      "size": 3166,
+      "type": "file"
+    },
+    {
+      "path": "runtime-bundle/test_runtime_dependencies_hostile_v3.py",
+      "sha256": "7766a3b1026dc5c7a581af0ac3697ed8f26ae6df8ef2fab677e0c304ce0dfe21",
+      "size": 6367,
+      "type": "file"
+    },
+    {
+      "path": "runtime-bundle/validate_runtime_dependencies.py",
+      "sha256": "6f88673105040e39c91b0daeae1fa37b4161d84cb6db4473bc14c0d135b7db30",
+      "size": 12318,
+      "type": "file"
+    },
+    {
+      "path": "test_refuse_before_launch.py",
+      "sha256": "9288460889aa11b97c04a2fe9f294e2b00b440011eb30d6c46900c74997c7484",
+      "size": 3576,
+      "type": "file"
+    },
+    {
+      "path": "test_roundtrip_contract_v3.py",
+      "sha256": "42a52a188c8d44ec56dea43c6b7bf26c98c74a3fa52604edacfb3ae5ab4f1c57",
+      "size": 7364,
+      "type": "file"
+    },
+    {
+      "path": "validate_postrender_opaque_v2amended_v3.py",
+      "sha256": "3ea6bb02ecb51dd6832736adc160127b40109ccc106cc1c7639f922b511fa37a",
+      "size": 79390,
+      "type": "file"
+    }
+  ],
+  "entry_count": 20,
+  "root_name": "amended-gate-v3",
+  "schema": "savage-pherc1203-content-addressed-manifest/v1",
+  "scope": "PARTIAL: content identity only (relative path + size + sha256). NOT hermetic closure; no fresh-checkout claim; the host-bound RUNTIME_DEPENDENCY_MANIFEST_V3.json remains authoritative for path/device/inode identity on the executing host."
+}
