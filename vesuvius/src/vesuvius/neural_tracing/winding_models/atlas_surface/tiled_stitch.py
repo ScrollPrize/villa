@@ -358,7 +358,7 @@ def _solve_z2_from_edges(
 ) -> tuple[np.ndarray, dict]:
     """Solve global per-tile signs `sigma_i in {+1, -1}` from weighted pairwise sign edges `(i, j, s_ij, w)`."""
     if n <= 1:
-        return np.ones((n,), dtype=np.int8), {"edges": 0, "frustrated": 0, "frustrated_frac": 0.0}
+        return np.ones((n,), dtype=np.int8), {"edges": 0, "frustrated": 0, "frustrated_frac": 0.0, "majority_frac": 1.0}
 
     edges_sorted = sorted(edges, key=lambda e: -e[3])
     parent = list(range(n))
@@ -395,7 +395,7 @@ def _solve_z2_from_edges(
         adj[j].append((i, s_ij, w))
     for _ in range(10):
         flipped = False
-        for i in range(1, n):  # anchor tile 0 sign to +1
+        for i in range(1, n):  # tile 0 stays fixed here, the global flip is chosen below
             score = sum(w * s_ij * int(signs[i]) * int(signs[j]) for j, s_ij, w in adj[i])
             if score < -1e-6:
                 signs[i] = -signs[i]
@@ -403,11 +403,19 @@ def _solve_z2_from_edges(
         if not flipped:
             break
 
+    # The edges fix the signs only up to one global flip, and the solve above takes it from whichever
+    # tile it starts at, so two runs over different crops or tile orders can write opposite phase
+    # orientations. Keep the orientation most tiles already have, which makes it run independent.
+    # majority_frac near 0.5 means the orientation is not well determined.
+    if int(signs.astype(np.int64).sum()) < 0:
+        signs = (-signs).astype(np.int8)
+
     frustrated = sum(1 for i, j, s_ij, _ in edges if int(signs[i]) * int(signs[j]) != s_ij)
     return signs, {
         "edges": len(edges),
         "frustrated": int(frustrated),
         "frustrated_frac": float(frustrated) / max(len(edges), 1),
+        "majority_frac": float((signs > 0).mean()),
     }
 
 

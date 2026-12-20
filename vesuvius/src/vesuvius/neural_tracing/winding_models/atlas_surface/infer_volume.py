@@ -5,7 +5,7 @@ Produces, in the exact voxel coordinate space of the requested input pyramid lev
   - ``fields.zarr/band``  : (D, H, W) uint8 probabilities [0..255], 0 outside genuine CT mask (ct == 0)
   - ``fields.zarr/Q``     : (5, D, H, W) float16 (or int8/float32) traceless symmetric orientation tensor
                             (Q_zz, Q_yy, Q_zy, Q_zx, Q_yx), full unmasked field inside ct > 0
-  - ``fields.zarr/phase`` : (D, H, W) float32 (or float16) globally Z_2 sign-synced & offset-synced
+  - ``fields.zarr/phase`` : (D, H, W) float32 (or float16) globally Z_2 sign-synced (global flip set by the tile majority) & offset-synced
                             continuous phase field, full unmasked field inside ct > 0
   - ``tifxyz/...``        : per-cube structured tifxyz surfaces for every integer wrap phi == k,
                             extracted via fold-safe multi-branch slice-contour tracking with a
