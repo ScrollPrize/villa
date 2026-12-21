@@ -106,6 +106,7 @@ class Document:
         rel = posixpath.normpath(posixpath.join(posixpath.dirname(self.name), unquote(parsed.path)))
         if rel.startswith(("/", "../")) or "\\" in rel:
             return ""
+        rel = self.library.canonical(rel)
         suffix = "#" + parsed.fragment if parsed.fragment else ""
         if not image:
             if rel == self.library.index["page"]:

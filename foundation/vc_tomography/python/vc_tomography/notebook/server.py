@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -24,17 +25,64 @@ DOWNLOAD = {".ipynb", ".csv", ".json"}
 IMAGES = {".png", ".tif", ".tiff"}
 
 
+def _raster_params(params):
+    if "step" in params:
+        step = int(params["step"])
+        x, y = int(params["x"]), int(params["y"])
+        if step not in (1, 2, 4, 8, 16) or x < 0 or y < 0:
+            raise ValueError("invalid tile")
+        return step, x, y
+    return None, 0, 0
+
+
+class _RasterCache:
+    """Thread-safe byte-bounded LRU cache for decoded TIFF overviews and tiles."""
+
+    def __init__(self, max_bytes=2048 << 20):
+        self.max_bytes = max_bytes
+        self._lock = Lock()
+        self._items = OrderedDict()
+        self._bytes = 0
+
+    def get(self, key):
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is not None:
+                self._items.move_to_end(key)
+            return entry
+
+    def put(self, key, value):
+        size = len(value[0])
+        if size > self.max_bytes:
+            return
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= len(old[0])
+            self._items[key] = value
+            self._bytes += size
+            while self._bytes > self.max_bytes and self._items:
+                _, evicted = self._items.popitem(last=False)
+                self._bytes -= len(evicted[0])
+
+
 def _raster(path, params):
-    """Return original sample types. Overview requests decimate in bounded strips."""
+    """Return original sample types. Uses built-in pyramid IFDs when present; otherwise decimates in bounded strips."""
     from vc_reader import images
+    from .. import _core
+
+    step_param, x, y = _raster_params(params)
+    raw, meta = _core.read_notebook_pyramid_raster(str(path), step_param or 0, x, y)
+    if meta.get("used_pyramid"):
+        info = {k: v for k, v in meta.items() if k != "used_pyramid"}
+        return raw, {"X-Raster": json.dumps(info)}
 
     reader = images.open(path)
     try:
         h, w = reader.shape
-        if "step" in params:
-            step = int(params["step"])
-            x, y = int(params["x"]), int(params["y"])
-            if step not in (1, 2, 4, 8, 16) or not (0 <= x < w and 0 <= y < h):
+        if step_param is not None:
+            step = step_param
+            if not (0 <= x < w and 0 <= y < h):
                 raise ValueError("invalid tile")
             extent = (min(512 * step, h - y), min(512 * step, w - x))
         else:
@@ -44,14 +92,24 @@ def _raster(path, params):
             extent = (h, w)
         rows, cols = ((n + step - 1) // step for n in extent)
         out = np.empty((rows, cols), dtype=reader.dtype)
-        # Bound the intermediate read for large tiled TIFFs. Keep native values,
-        # including nonfinite samples. The browser applies the display window.
-        block = max(1, (8 << 20) // (extent[1] * step * out.itemsize))
+        # Bound the intermediate read while aligning decimated strips to 256-row
+        # TIFF tile heights when feasible so compressed tiles are decoded once.
+        row_bytes = extent[1] * step * out.itemsize
+        target_bytes = min(32 << 20, max(8 << 20, extent[1] * min(256, extent[0]) * out.itemsize))
+        block = max(1, target_bytes // max(1, row_bytes))
+        if step > 1 and 256 % step == 0:
+            tile_rows = 256 // step
+            if block >= tile_rows:
+                block = (block // tile_rows) * tile_rows
         for r in range(0, rows, block):
             n = min(block * step, extent[0] - r * step)
             out[r:r + block] = reader.read((y + r * step, x), (n, extent[1]))[::step, ::step]
         info = dict(width=w, height=h, rows=rows, cols=cols, step=step, dtype=out.dtype.str)
-        return memoryview(out).cast("B"), {"X-Raster": json.dumps(info)}
+        if "scale" in meta:
+            info["scale"] = meta["scale"]
+        if "offset" in meta:
+            info["offset"] = meta["offset"]
+        return out.tobytes(), {"X-Raster": json.dumps(info)}
     finally:
         reader.close()
 
@@ -142,20 +200,36 @@ class _Request(BaseHTTPRequestHandler):
         if path == "/api/comparison":
             return self.json(library.comparison(params["experiment"], params["run"]))
         if path in ("/api/page", "/api/revision"):
-            page = params["path"]
+            page = library.canonical(params["path"])
             if page not in library.pages:
                 raise FileNotFoundError(page)
             if path == "/api/revision":
                 return self.json(revision(asset(library.root, page)))
             return self.json(Document(library, page).render())
         if path.startswith("/files/"):
-            name = path[7:]
+            name = library.canonical(path[7:])
             file = asset(library.root, name)
             ext = file.suffix.lower()
             if ext in IMAGES and name in library.files:
                 checked(file)
                 if ext in (".tif", ".tiff") and "raster" in params:
-                    body, headers = _raster(file, params)
+                    st = file.stat()
+                    rev = f"{st.st_mtime_ns:x}-{st.st_size:x}-{st.st_ino:x}"
+                    step_key, x_key, y_key = _raster_params(params)
+                    key = (st.st_dev, rev, step_key, x_key, y_key)
+                    tag = f'"{rev}-{step_key or 0}-{x_key}-{y_key}"'
+                    if self.headers.get("If-None-Match") == tag:
+                        self.send_response(304)
+                        self.send_header("ETag", tag)
+                        self.end_headers()
+                        return
+                    cached = self.server.raster_cache.get(key)
+                    if cached is None:
+                        body, headers = _raster(file, params)
+                        headers = {**headers, "ETag": tag}
+                        self.server.raster_cache.put(key, (body, headers))
+                    else:
+                        body, headers = cached
                     return self.body(body, "application/octet-stream", headers=headers)
                 return self.file(file)
             if ext in DOWNLOAD and (name in library.pages or name in library.files):
@@ -196,6 +270,7 @@ def create_server(root, port, textures, extensions):
     server.textures = textures
     server.extensions = modules
     server.lock = Lock()
+    server.raster_cache = _RasterCache()
     server.updated = monotonic()
     return server
 

@@ -122,6 +122,49 @@ def test_discovery_and_manifest_order(tmp_path):
         notebook.validate(root)
 
 
+def test_families_coexist_with_flat_studies_and_stop_at_experiment_boundaries(tmp_path):
+    archive = tmp_path / "experiments"
+    flat = archive / "flat"
+    family = archive / "voxel-reconstruction"
+    nested = family / "test"
+    book(flat / "experiment.ipynb")
+    book(nested / "experiment.ipynb", metadata={"id": "tv"})
+    gray(nested / "images" / "slice.png")
+    gray(family / "images-only" / "images" / "slice.png")
+    for parent in (flat, nested, archive / "empty"):
+        for name in ("runs", "scripts", "data", ".private"):
+            book(parent / name / "secret.ipynb")
+    (family / "alias").symlink_to(flat)
+    (archive / "hidden-alias").symlink_to(family)
+    book(archive / ".hidden" / "x" / "experiment.ipynb")
+    native = notebook.discover(tmp_path)
+    assert [(e.family, e.directory) for e in native.experiments] == [
+        ("", "experiments/flat"),
+        ("voxel-reconstruction", "experiments/voxel-reconstruction/images-only"),
+        ("voxel-reconstruction", "experiments/voxel-reconstruction/test"),
+    ]
+    index = notebook.validate(tmp_path)
+    assert {f["id"]: (f["title"], f["count"]) for f in index["families"]} == {
+        "": ("Other experiments", 1), "voxel-reconstruction": ("Voxel reconstruction", 2)}
+    assert {e["id"]: e["family"] for e in index["experiments"]} == {
+        "tv": "voxel-reconstruction", "images-only": "voxel-reconstruction", "flat": ""}
+    assert notebook.validate(nested)["families"] == []
+
+
+def test_family_names_disambiguate_default_ids_but_explicit_ids_must_be_unique(tmp_path):
+    from vc_tomography.notebook.catalog import Library
+    for family in ("a", "b"):
+        page = tmp_path / "experiments" / family / "repeat" / "experiment.ipynb"
+        book(page)
+    library = Library(tmp_path)
+    assert set(library.entries) == {"a/repeat", "b/repeat"}
+    assert library.canonical("experiments/repeat/experiment.ipynb") not in library.pages
+    for path in tmp_path.glob("experiments/*/*/experiment.ipynb"):
+        book(path, metadata={"id": "repeat"})
+    with pytest.raises(ValueError, match="duplicate experiment id"):
+        notebook.validate(tmp_path)
+
+
 @contextmanager
 def running(root, **kwargs):
     pytest.importorskip("markdown_it")
@@ -146,6 +189,31 @@ def running(root, **kwargs):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_family_links_and_legacy_flat_bookmarks(tmp_path):
+    name = "experiments/voxel-priors/study"
+    folder = tmp_path / name
+    book(tmp_path / "NOTEBOOK.ipynb", cells=[markdown(
+        "[Current](experiments/voxel-priors/study/experiment.ipynb) "
+        "[Original](experiments/study/experiment.ipynb#results)")])
+    book(folder / "experiment.ipynb", metadata={"id": "tv"}, cells=[
+        markdown("# Study\n[Return](../../../NOTEBOOK.ipynb)\n![Slice](images/slice.png)")])
+    gray(folder / "images/slice.png")
+    gray(folder / "data/slice.png")
+    with running(tmp_path) as get:
+        catalog = json.loads(get("/api/catalog")[1])
+        assert catalog["experiments"][0]["family"] == "voxel-priors"
+        html = json.loads(get("/api/page?path=NOTEBOOK.ipynb")[1])["html"]
+        assert html.count('href="/experiment/tv') == 2 and "/experiment/tv#results" in html
+        page = json.loads(get("/api/page?path=experiments/study/experiment.ipynb")[1])
+        assert 'href="/notebook"' in page["html"]
+        assert get("/files/experiments/study/images/slice.png")[1] == (folder / "images/slice.png").read_bytes()
+        assert get(f"/files/{name}/images/slice.png")[1] == (folder / "images/slice.png").read_bytes()
+        run = json.loads(get("/api/comparison?experiment=tv&run=images")[1])
+        assert run["images"][0]["src"] == f"/files/{name}/images/slice.png"
+        for path in ("data/slice.png", "images/%2e%2e/data/slice.png", "images/.private.png"):
+            get("/files/experiments/study/" + path, 404)
 
 
 def test_render_live_saved_outputs_and_safe_paths(tmp_path):
@@ -212,3 +280,145 @@ def test_standalone_markdown_tiff_and_lazy_tiles(tmp_path):
             assert body == expected.tobytes()
         get(url + "?raster=1&step=0&x=0&y=0", 400)
         get(url + "?raster=1&step=1&x=-1&y=0", 400)
+
+
+def test_raster_cache_and_etag_invalidation(tmp_path, monkeypatch):
+    path = tmp_path / "images" / "cached.tif"
+    first = np.arange(520 * 520, dtype=np.float32).reshape(520, 520)
+    notebook.save_image(path, first)
+    opens = 0
+    real_open = images.open
+
+    def counting_open(p):
+        nonlocal opens
+        opens += 1
+        return real_open(p)
+
+    monkeypatch.setattr(images, "open", counting_open)
+    with running(tmp_path) as get:
+        url = "/files/images/cached.tif?raster=1&step=1&x=0&y=0"
+        h1, b1 = get(url)
+        assert opens == 1
+        assert b1 == first[:512, :512].tobytes()
+        # Second request hits server-side LRU cache without re-opening the TIFF.
+        h2, b2 = get(url)
+        assert opens == 1
+        assert b2 == b1 and h2["ETag"] == h1["ETag"]
+        # Conditional request returns 304 without decoding or resending pixels.
+        get(url, 304, headers={"If-None-Match": h1["ETag"]})
+        assert opens == 1
+        # Updating the TIFF on disk invalidates the cache key and ETag.
+        second = first + 1.0
+        notebook.save_image(path, second)
+        h3, b3 = get(url)
+        assert opens == 2
+        assert h3["ETag"] != h1["ETag"]
+        assert b3 == second[:512, :512].tobytes()
+
+
+def test_hardlink_cross_experiment_raster_cache_sharing(tmp_path, monkeypatch):
+    import os
+
+    exp_a = tmp_path / "experiments" / "a"
+    exp_b = tmp_path / "experiments" / "b"
+    book(exp_a / "experiment.ipynb", metadata={"id": "exp-a"})
+    book(exp_b / "experiment.ipynb", metadata={"id": "exp-b"})
+    src = exp_a / "images" / "dense.tif"
+    dst = exp_b / "images" / "dense.tif"
+    data = np.arange(520 * 520, dtype=np.float32).reshape(520, 520)
+    notebook.save_image(src, data)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.link(src, dst)
+
+    opens = 0
+    real_open = images.open
+
+    def counting_open(p):
+        nonlocal opens
+        opens += 1
+        return real_open(p)
+
+    monkeypatch.setattr(images, "open", counting_open)
+    with running(tmp_path) as get:
+        comp_a = json.loads(get("/api/comparison?experiment=exp-a&run=images")[1])
+        comp_b = json.loads(get("/api/comparison?experiment=exp-b&run=images")[1])
+        key_a = comp_a["images"][0]["cacheKey"]
+        key_b = comp_b["images"][0]["cacheKey"]
+        assert key_a and key_a == key_b
+
+        h1, b1 = get("/files/experiments/a/images/dense.tif?raster=1")
+        assert opens == 1
+        h2, b2 = get("/files/experiments/b/images/dense.tif?raster=1")
+        assert opens == 1
+        assert b2 == b1 and h2["ETag"] == h1["ETag"]
+
+
+def test_catalog_exposes_last_updated_timestamp(tmp_path):
+    import os
+
+    older = tmp_path / "experiments" / "fam" / "older"
+    newer = tmp_path / "experiments" / "fam" / "newer"
+    book(older / "experiment.ipynb", metadata={"id": "exp-older", "date": "2026-01-01T10:00:00Z"})
+    book(newer / "experiment.ipynb", metadata={"id": "exp-newer", "date": "2026-01-05T10:00:00Z"})
+    # Make older's results file have a newer mtime than newer's files
+    (older / "results").mkdir()
+    res = older / "results" / "metrics.csv"
+    res.write_text("a,b\n1,2\n")
+    os.utime(older / "experiment.ipynb", (1_700_000_000, 1_700_000_000))
+    os.utime(newer / "experiment.ipynb", (1_700_000_100, 1_700_000_100))
+    os.utime(res, (1_700_005_000, 1_700_005_000))
+
+    with running(tmp_path) as get:
+        cat = json.loads(get("/api/catalog")[1])
+        by_id = {e["id"]: e for e in cat["experiments"]}
+        assert by_id["exp-older"]["updated"] > by_id["exp-newer"]["updated"]
+        assert by_id["exp-older"]["date"] < by_id["exp-newer"]["date"]
+
+
+def test_uint16_pyramid_tiff_write_check_and_fast_serve(tmp_path):
+    rng = np.random.default_rng(42)
+    src = rng.uniform(-0.05, 0.9, size=(2560, 2560)).astype(np.float32)
+    u16, scale, offset = notebook.to_uint16(src, -0.1, 1.5)
+    path = tmp_path / "images" / "pyr_u16.tif"
+    notebook.save_image(path, u16, pixel_um=2.396, pyramid=True, scale=scale, offset=offset)
+    notebook.check_image(path)
+
+    # Level 0 decoded via vc_reader matches bit-for-bit
+    decoded = images.read(path)
+    assert decoded.dtype == np.uint16 and decoded.shape == u16.shape
+    np.testing.assert_array_equal(decoded, u16)
+    reconstructed = decoded.astype(np.float64) * scale + offset
+    assert float(np.max(np.abs(reconstructed - src))) < scale
+
+    # Verify built-in reduced-resolution overview IFD exists
+    with tifffile.TiffFile(path) as tf:
+        assert len(tf.pages) == 2
+        assert tf.pages[0].shape == (2560, 2560) and int(tf.pages[0].subfiletype) == 0
+        assert tf.pages[1].shape == (1280, 1280) and int(tf.pages[1].subfiletype) == 1
+
+    # Server uses pyramid IFD for overview and passes scale/offset in X-Raster
+    with running(tmp_path) as get:
+        h_ov, b_ov = get("/files/images/pyr_u16.tif?raster=1")
+        info = json.loads(h_ov["X-Raster"])
+        assert info["width"] == 2560 and info["height"] == 2560
+        assert info["step"] == 2 and info["rows"] == 1280 and info["cols"] == 1280
+        assert info["dtype"] == "<u2"
+        assert info["scale"] == pytest.approx(scale, rel=1e-12)
+        assert info["offset"] == pytest.approx(offset, rel=1e-12)
+        ov_arr = np.frombuffer(b_ov, dtype=np.uint16).reshape(1280, 1280)
+        # Box-averaged 2x overview matches uint16 half-away-from-zero mean of 2x2 blocks
+        expected_ov = np.floor(u16.reshape(1280, 2, 1280, 2).mean(axis=(1, 3)) + 0.5).astype(np.uint16)
+        np.testing.assert_array_equal(ov_arr, expected_ov)
+
+        # Native step=1 tile matches exact level-0 pixels
+        h_t1, b_t1 = get("/files/images/pyr_u16.tif?raster=1&step=1&x=512&y=1024")
+        t1 = np.frombuffer(b_t1, dtype=np.uint16).reshape(512, 512)
+        np.testing.assert_array_equal(t1, u16[1024:1536, 512:1024])
+
+    # Unrelated multi-page stack (subfiletype=0 on page 1) is still rejected by check_image
+    bad = tmp_path / "images" / "bad_stack.tif"
+    with tifffile.TiffWriter(bad) as tw:
+        tw.write(u16[:64, :64], compression="deflate", predictor=2, photometric="minisblack")
+        tw.write(u16[:64, :64], compression="deflate", predictor=2, photometric="minisblack")
+    with pytest.raises(ValueError, match="one grayscale slice"):
+        notebook.check_image(bad)

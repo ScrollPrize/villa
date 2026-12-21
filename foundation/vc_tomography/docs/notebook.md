@@ -27,16 +27,36 @@ study/
   notes/                         supporting Markdown and notebooks
   scripts/                       shared source linked from cells
   experiments/
-    2026-01-04_1400_filter/
-      experiment.ipynb
-      images/                    quantitative slices or standalone illustrations
-      previews/                  windowed PNGs for embedding in prose
-      results/                   CSV and JSON, including optional comparison definitions
-      data/                      private inputs, excluded from discovery
+    reconstruction/
+      2026-01-04_1400_filter/
+        experiment.ipynb
+        images/                  quantitative slices or standalone illustrations
+        previews/                windowed PNGs for embedding in prose
+        results/                 CSV and JSON, including optional comparison definitions
+        data/                    private inputs, excluded from discovery
+    calibration/
+      2026-01-05_0930_geometry/
+        experiment.ipynb
 ```
 
+Use `experiments/<family>/<experiment>/` to group studies by family. The folder name supplies
+the family. Keep the family directory itself free of pages and images. Discovery stops at a
+published experiment and never treats its subdirectories as additional experiments. The flat
+`experiments/<experiment>/` layout still works, including alongside family folders.
+
+When families are present, [the index](http://127.0.0.1:8624/notebook) lists the experiments
+within each family, newest first. Search across families or bookmark a filtered view such as
+[`reconstruction`](http://127.0.0.1:8624/notebook?family=reconstruction). Select a title to read
+the notebook, or the comparison count to open its images. **Read index notebook** opens the
+saved top-level document. The family link in a reader or viewer returns to that family.
+
+Set a collection title with `metadata.vc_tomography.title` in `NOTEBOOK.ipynb`. Give each
+experiment a stable `metadata.vc_tomography.id` to keep its reader and comparison URLs when
+moving folders. The server also resolves old flat file links for unique directory names.
+Update relative links and analysis paths in the saved notebooks for use outside the server.
+
 Link the experiment from the top notebook with a relative Markdown link such as
-`[Filter comparison](experiments/2026-01-04_1400_filter/experiment.ipynb)`.
+`[Filter comparison](experiments/reconstruction/2026-01-04_1400_filter/experiment.ipynb)`.
 State the question, conditions, inputs and interpretation. Introduce each code cell with its
 purpose, preserve its output, and link the CSV or JSON used in the analysis. The reader supports
 syntax highlighting, tables, raster attachments, text, errors and saved plots. Raw HTML and
@@ -65,7 +85,7 @@ import numpy as np
 from vc_reader import images
 from vc_tomography import notebook
 
-folder = Path("study/experiments/2026-01-04_1400_filter")
+folder = Path("study/experiments/reconstruction/2026-01-04_1400_filter")
 plane = np.linspace(-0.1, 0.3, 512 * 512, dtype=np.float32).reshape(512, 512)
 target = folder / "images" / "01-input.tif"
 notebook.save_image(target, plane, pixel_um=8.139)

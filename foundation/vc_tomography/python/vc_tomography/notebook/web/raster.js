@@ -71,14 +71,16 @@ async function tiff(url, tile) {
     return {width:meta.cols, height:meta.rows, pixels, meta};
 }
 
-export function autoWindow({pixels}) {
+export function autoWindow({pixels, meta}) {
+    const scale = meta?.scale ?? 1, offset = meta?.offset || 0;
     let min = Infinity, max = -Infinity;
     for (const v of pixels) if (Number.isFinite(v)) {
         if (v < min) min = v;
         if (v > max) max = v;
     }
     if (!(max >= min)) return {level:0, width:1};
-    return {level:(min+max)/2, width:max-min || 1};
+    const pmin = min * scale + offset, pmax = max * scale + offset;
+    return {level:(pmin+pmax)/2, width:pmax-pmin || 1};
 }
 
 export function isTiff(item) {
@@ -87,14 +89,33 @@ export function isTiff(item) {
 
 // Evaluate the same linear window on every registered image, including tiles.
 // For unsigned 16-bit input one lookup table suffices for the whole viewport.
-export function windowLut(tone) {
-    const scale = tone.scale ?? 1, offset = tone.offset || 0;
-    const lo = (tone.level - tone.width/2 - offset) / scale;
-    const width = tone.width / scale;
-    const color = v => 0xff000000 | 0x010101 * clamp(Math.round((v-lo)*255/width), 0, 255);
+function buildLut(level, width, scale, offset) {
+    const lo = (level - width/2 - offset) / scale;
+    const span = width / scale;
+    const color = v => 0xff000000 | 0x010101 * clamp(Math.round((v-lo)*255/span), 0, 255);
     const lut = new Uint32Array(65536);
     for (let i=0; i<lut.length; ++i) lut[i] = color(i);
-    return {lut, color, amount:100 - (tone.sharpness ?? 100)};
+    return {lut, color};
+}
+
+export function windowLut(tone) {
+    const scale = tone.scale ?? 1, offset = tone.offset || 0;
+    const {lut, color} = buildLut(tone.level, tone.width, scale, offset);
+    return {lut, color, amount:100 - (tone.sharpness ?? 100), tone, byScale:new Map()};
+}
+
+function lutForItem(item, window) {
+    const s = item.meta?.scale, o = item.meta?.offset ?? 0;
+    if (s == null && item.meta?.offset == null) return window;
+    const scale = s ?? (window.tone.scale ?? 1);
+    const offset = item.meta?.offset ?? (window.tone.offset || 0);
+    const key = scale + ':' + offset;
+    let cached = window.byScale.get(key);
+    if (!cached) {
+        cached = buildLut(window.tone.level, window.tone.width, scale, offset);
+        window.byScale.set(key, cached);
+    }
+    return cached;
 }
 
 function windowed(item, window) {
@@ -106,7 +127,8 @@ function windowed(item, window) {
         item.image.height = height;
     }
     const ctx = item.image.getContext('2d', {alpha:false});
-    const {lut, color, amount} = window;
+    const {lut, color} = lutForItem(item, window);
+    const {amount} = window;
     const rows = Math.min(height, 128);
     const block = ctx.createImageData(width,rows);
     const rgba = new Uint32Array(block.data.buffer);
@@ -172,7 +194,7 @@ export class Rasters {
 
     end() {
         for (const [key, item] of this.cache) {
-            if (this.cache.size <= 160 && this.bytes <= 384*1024*1024) break;
+            if (this.cache.size <= 600 && this.bytes <= 768*1024*1024) break;
             if (this.used.has(key) || !(item.value || item.error)) continue;
             this.cache.delete(key);
             this.bytes -= item.size || 0;
@@ -183,8 +205,9 @@ export class Rasters {
         const ct = image.ct || {};
         const file = ct.variants?.[mode] || ct.file;
         if (file) return this.fetch(file, () => texture(file, ct), true);
-        if (isTiff(image)) return this.fetch(image.src, () => tiff(image.src), true);
-        return this.fetch(image.src, () => bitmap(image.src), true);
+        const key = image.cacheKey || image.src;
+        if (isTiff(image)) return this.fetch(key, () => tiff(image.src), true);
+        return this.fetch(key, () => bitmap(image.src), true);
     }
 
     draw(ctx, image, source, tone, rect, viewport) {
@@ -215,9 +238,10 @@ export class Rasters {
         for (let j=y0; j<y1; ++j) for (let i=x0; i<x1; ++i) {
             const x = i*side, y = j*side;
             const name = tag => 'wl-tile-' + tag + '-' + step + '-' + i + '-' + j + '.bin';
+            const tileKey = image.cacheKey || image.src;
             const tile = ct.tiles ?
                 this.fetch(name(ct.tiles), () => texture(name(ct.tiles), ct, ct.deltaBase && name(ct.deltaBase))) :
-                this.fetch([image.src,step,x,y].join(':'), () => tiff(image.src, {step,x,y}));
+                this.fetch([tileKey,step,x,y].join(':'), () => tiff(image.src, {step,x,y}));
             if (!tile) continue;
             const l = round(left+x*scale), t = round(top+y*scale);
             const r = round(left+(x+step*tile.width)*scale), b = round(top+(y+step*tile.height)*scale);

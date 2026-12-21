@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -176,25 +176,59 @@ class Library:
         self.files = set()
         top = metadata(self.root / native.page) if native.page else {}
         self.entries = {}
-        for entry in native.experiments:
+        self._moved = {}
+        experiments = native.experiments
+        names = Counter(PurePosixPath(e.directory).name for e in experiments)
+        for entry in experiments:
+            leaf = PurePosixPath(entry.directory).name
+            default_id = leaf or "main"
+            if entry.family:
+                if names[leaf] == 1:
+                    self._moved[leaf] = entry.directory
+                else:
+                    default_id = f"{entry.family}/{leaf}"
             self.pages.update(entry.notes)
             if entry.page:
                 self.pages.add(entry.page)
             self.files.update(entry.images + entry.previews + entry.results)
             try:
-                self._add(entry)
+                self._add(entry, default_id)
             except (ValueError, TypeError, KeyError, OSError, RuntimeError, AttributeError) as error:
                 self.errors.append(f"{entry.directory}: {error}")
         items = sorted(self.entries.values(), key=lambda e: datetime.fromisoformat(e["date"]), reverse=True)
+        counts = Counter(e["family"] for e in items)
+        families = []
+        if any(counts):
+            for key, count in counts.items():
+                title = key.replace("-", " ").replace("_", " ") or "Other experiments"
+                families.append(dict(id=key, title=title[0].upper() + title[1:], count=count))
         self.index = dict(title=top.get("title") or self.root.name, page=native.page, notes=native.notes,
-                          home=top.get("home"), start=top.get("start"), experiments=items, errors=self.errors)
+                          home=top.get("home"), start=top.get("start"), families=families,
+                          experiments=items, errors=self.errors)
 
-    def _add(self, entry):
+    def canonical(self, name):
+        """Keep old flat links to published files when the experiment name is unambiguous."""
+        if self._moved and name.startswith("experiments/") and name not in self.pages and name not in self.files:
+            leaf, _, tail = name[len("experiments/"):].partition("/")
+            if leaf in self._moved:
+                moved = self._moved[leaf] + "/" + tail
+                if moved in self.pages or moved in self.files:
+                    return moved
+        return name
+
+    def _add(self, entry, default_id):
         meta = metadata(self.root / entry.page) if entry.page else {}
-        name = meta.get("id") or Path(entry.directory).name or "main"
+        name = meta.get("id") or default_id
         if not isinstance(name, str) or name in self.entries:
             raise ValueError(f"invalid or duplicate experiment id {name}")
         date = _date(meta.get("date"), entry.modified_ns)
+        updated_ns = entry.modified_ns
+        for rel in (([entry.page] if entry.page else []) + list(entry.results) + list(entry.notes)):
+            try:
+                updated_ns = max(updated_ns, (self.root / rel).stat().st_mtime_ns)
+            except OSError:
+                pass
+        updated = _date(None, updated_ns)
         runs, comparisons = {}, []
         for path in entry.images + entry.previews:
             checked(self.root / path)
@@ -214,8 +248,8 @@ class Library:
                 record["version"] = revision(self.root / rel)
             runs[name, key] = entry, run
             comparisons.append(record)
-        self.entries[name] = dict(id=name, directory=entry.directory, page=entry.page, notes=entry.notes,
-                                  title=meta.get("title") or _name(name), date=date, comparisons=comparisons,
+        self.entries[name] = dict(id=name, family=entry.family, directory=entry.directory, page=entry.page, notes=entry.notes,
+                                  title=meta.get("title") or _name(name), date=date, updated=updated, comparisons=comparisons,
                                   question=meta.get("question", ""), summary=meta.get("summary", ""))
         self.runs.update(runs)
 
@@ -232,10 +266,14 @@ class Library:
             img.setdefault("label", _name(img["src"]))
             for field in ("src", "preview", "original"):
                 if field in img:
-                    rel = checked(asset(directory, img[field])).relative_to(self.root).as_posix()
+                    resolved = checked(asset(directory, img[field]))
+                    rel = resolved.relative_to(self.root).as_posix()
                     if rel not in (entry.previews + entry.images if field == "preview" else entry.images):
                         raise ValueError(f"unlisted {field} file {rel}")
                     img[field] = "/files/" + quote(rel)
+                    if field == "src":
+                        st = resolved.stat()
+                        img["cacheKey"] = f"{st.st_dev:x}-{st.st_ino:x}-{st.st_mtime_ns:x}-{st.st_size:x}"
             images.append(img)
         data["images"] = images
         start = data.get("start", 1)

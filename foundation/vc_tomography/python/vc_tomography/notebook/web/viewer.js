@@ -29,6 +29,8 @@ function measurements(data, summary) {
     text('p', data.caveat);
 }
 
+const sharedCache = new Rasters(() => {});
+
 export async function viewer(data, allowed, experiment, run) {
     const params = new URLSearchParams(location.search);
     const images = data.images, regions = data.regions || [];
@@ -38,7 +40,8 @@ export async function viewer(data, allowed, experiment, run) {
     let region = regions.find(r => r.id === params.get('spot'));
     let mode = 'aligned', frame, defaults, tone, lut, pending, world = data.size;
     const camera = {x:0, y:0, zoom:1};
-    const cache = new Rasters(redraw);
+    const cache = sharedCache;
+    cache.redraw = redraw;
     const pointers = new Map();
     const state = () => ({image:images[index], index, region, mode, tone, camera, frame});
     const change = () => {for (const fn of handlers.change) fn(state());};

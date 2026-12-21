@@ -13,11 +13,36 @@
 <header>
   <a id="home" href="/notebook"><img src="/web/mark.svg" alt="" width="32" height="32">
     <span><small id="brand">Tomography</small>Notebook</span></a>
+  <div id="familyField" hidden>Family<a id="familyLink"></a></div>
   <label id="experimentField">Experiment<select id="experiment"></select></label>
   <label id="comparisonField" hidden>Comparison<select id="comparison"></select></label>
   <a id="switch" class="button primary" hidden></a>
 </header>
 <div id="notice" role="alert" hidden></div>
+<main id="library" hidden>
+  <aside>
+    <h2>Families</h2>
+    <nav id="families" aria-label="Experiment families"></nav>
+    <a id="indexBook" hidden>Read index notebook ↗</a>
+  </aside>
+  <div id="browse">
+    <div class="libraryTop">
+      <div>
+        <h1 id="collection"></h1>
+        <div id="totals" role="status"></div>
+      </div>
+      <div class="libraryControls">
+        <select id="sort" aria-label="Sort experiments">
+          <option value="date">Sort: Date</option>
+          <option value="updated">Sort: Last updated</option>
+          <option value="updated-flat">Sort: Last updated (all flat)</option>
+        </select>
+        <input id="filter" type="search" aria-label="Search experiments" placeholder="Search titles, questions, folders…">
+      </div>
+    </div>
+    <div id="groups"></div>
+  </div>
+</main>
 <main id="reader" hidden>
   <aside>
     <div id="outline"><div id="live">Saved notebook</div>
@@ -27,6 +52,7 @@
     </div>
   </aside>
   <article>
+    <div id="studyPath" hidden></div>
     <input id="search" type="search" aria-label="Filter experiments" placeholder="Find a question, method or specimen…" hidden>
     <div id="matches" hidden></div>
     <div id="document"></div>
