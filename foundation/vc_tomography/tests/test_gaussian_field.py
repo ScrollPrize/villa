@@ -717,6 +717,58 @@ def test_detector_loss_value_gradient_and_row_boundaries(device, line, huber, di
     assert p.score(loss) == pytest.approx(value, rel=1.e-12)
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+def test_detector_lags_and_response_pullback(device, filtered):
+    to, host = native_arrays(device)
+    data = scans(device)
+    field = P.GaussianField(grid(), mixture(), device=device)
+    batch = P.GaussianBatch(data)
+    cached = batch.project(field)
+    original = cached.score()
+    edges = [(1, 0, 2.), (2, 0, 1.), (12, -42, .5), (3, 7, .375), (0, 4, 1.)]
+    base = P.GaussianDetectorLoss(line=.005, offset=.017, differences=[(1, 2.)],
+                                  differences_2d=edges, huber=.008)
+    assert base.differences_2d == edges
+    filt = P.detector_response((13, 43), energy_kev=116., distance_m=0., pixel_size_m=8.64e-6,
+                               delta_beta=0., sigma=.85, column_phase="1:0.65:0:0/0.3:-1.2:1:2",
+                               padding=16, device=device)
+    objective = P.GaussianDetectorResponse(filt, base) if filtered else base
+    cost = 0.
+    expected = np.zeros(grid().shape, "f")
+
+    def huber(x, weight):
+        slope = np.clip(x, -base.huber, base.huber)
+        return np.sum(weight * slope * (x - .5*slope)), weight * slope
+
+    for scan in data:
+        prediction = field.forward(scan.plan)
+        z = filt.apply(prediction) if filtered else prediction
+        r = np.nan_to_num(z.astype("d") - scan.values)
+        w = (scan.weight * scan.weights).astype("d")
+        value, grad = huber(r + base.offset, base.line * w)
+        cost += value
+        for dy, dx, a in [(0, 1, 2.), *edges]:
+            lo = np.s_[:, :13-dy, max(0, -dx):43-max(0, dx)]
+            hi = np.s_[:, dy:, max(0, dx):43-max(0, -dx)]
+            value, edge = huber(r[hi] - r[lo], a * np.minimum(w[lo], w[hi]))
+            cost += value
+            grad[hi] += edge
+            grad[lo] -= edge
+        if filtered:
+            # Independent dot-product check for a complex, non-even response.
+            dual = filt.adjoint(grad.astype("f"))
+            np.testing.assert_allclose(np.sum(grad*z), np.sum(dual.astype("d")*prediction), atol=2.e-6)
+        else:
+            dual = grad.astype("f")
+        expected += scan.plan.adjoint(dual)
+    out = to(np.empty(grid().shape, "f"))
+    assert cached.score(objective) == pytest.approx(cost, rel=2.e-10)
+    assert cached.adjoint_into(out, loss=objective) == pytest.approx(cost, rel=2.e-10)
+    np.testing.assert_allclose(host(out), expected, rtol=2.e-6, atol=3.e-7)
+    assert batch.differentiate(field, loss=objective) == pytest.approx(cost, rel=2.e-10)
+    assert cached.score() == original
+
+
 def test_detector_lags_across_reduction_strides():
     # More than three CPU reduction strides. A masked column must advance
     # the row position too, including when a lane crosses a row boundary.
@@ -732,6 +784,13 @@ def test_detector_lags_across_reduction_strides():
     for lag in (1, 11, 42):
         loss = P.GaussianDetectorLoss(line=0, differences=[(lag, 1.)])
         expected = .5*np.nansum((y[..., lag:]-y[..., :-lag])**2, dtype="d")
+        assert p.score(loss) == expected
+        assert p.adjoint_into(x, loss=loss) == expected
+    for dy, dx in ((1, 0), (11, -4), (12, 42)):
+        loss = P.GaussianDetectorLoss(line=0, differences_2d=[(dy, dx, 1.)])
+        a = y[:, dy:, max(0, dx):43-max(0, -dx)]
+        b = y[:, :13-dy, max(0, -dx):43-max(0, dx)]
+        expected = .5*np.nansum((a-b)**2, dtype="d")
         assert p.score(loss) == expected
         assert p.adjoint_into(x, loss=loss) == expected
 
@@ -764,9 +823,16 @@ def test_detector_loss_validation():
     assert p.score(P.GaussianDetectorLoss()) == p.score()
     for args in (dict(line=-1), dict(huber=-1), dict(offset=np.nan), dict(differences=[(0, 1.)]),
                  dict(differences=[(43, 1.)]), dict(line=0), dict(differences=[(1, -1.)]),
-                 dict(differences=[(1, 1.)]*9)):
+                 dict(differences=[(1, 1.)]*9), dict(differences_2d=[(0, 0, 1.)]),
+                 dict(differences_2d=[(13, 0, 1.)]), dict(differences_2d=[(1, -43, 1.)]),
+                 dict(differences_2d=[(-1, 2, 1.)]), dict(differences_2d=[(1, 0, np.inf)]),
+                 dict(differences=[(1, 1.)]*8, differences_2d=[(1, 0, 1.)])):
         with pytest.raises(ValueError, match="detector|Huber"):
             p.score(P.GaussianDetectorLoss(**args))
+    bad = P.detector_response((14, 43), energy_kev=100., distance_m=0., pixel_size_m=8.e-6,
+                              delta_beta=0., sigma=1., device="cpu")
+    with pytest.raises(ValueError, match="window shape"):
+        p.score(P.GaussianDetectorResponse(bad, P.GaussianDetectorLoss()))
     with pytest.raises(ValueError):
         b.project_volume(x[0])
     with pytest.raises(ValueError):

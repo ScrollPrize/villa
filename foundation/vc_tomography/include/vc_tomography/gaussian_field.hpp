@@ -1,7 +1,9 @@
 #pragma once
 
 #include <functional>
+#include <tuple>
 #include <utility>
+#include "vc_tomography/fourier.hpp"
 #include "vc_tomography/gaussians.hpp"
 
 namespace vc_tomography::projection {
@@ -138,13 +140,26 @@ struct GaussianPrediction {
 };
 using GaussianObjective = std::function<double(const GaussianPrediction&)>;
 
-// Optional point and within-row detector differences of prediction - target.
-// Each (lag, coefficient) uses the lesser endpoint weight. The offset applies
-// only to the point term. A positive Huber threshold replaces half-squares.
+// Differences never cross detector windows. A pair specifies (column lag,
+// coefficient), a triple (row lag, column lag, coefficient). Use the lesser
+// endpoint weight and apply the offset only to the point term.
 struct GaussianDetectorLoss {
     double line = 1, offset = 0, huber = 0;
     std::vector<std::pair<int, double>> differences;
+    std::vector<std::tuple<int, int, double>> differences_2d;
     double operator()(const GaussianPrediction&) const;
+};
+
+// Objective for H A x - y. Each strip gets its own padded 2D transform.
+// The plan and device scratch are shared by copies for serial use.
+class GaussianDetectorResponse {
+  public:
+    GaussianDetectorResponse(Device, const FourierFilterSpec&, GaussianDetectorLoss);
+    double operator()(const GaussianPrediction&) const;
+
+  private:
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
 };
 
 class GaussianProjection;

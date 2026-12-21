@@ -61,6 +61,7 @@ struct Batch {
 GaussianObjective objective(nb::handle self, nb::handle loss) {
     if (loss.is_none()) return {};
     if (nb::isinstance<GaussianDetectorLoss>(loss)) return nb::cast<GaussianDetectorLoss>(loss);
+    if (nb::isinstance<GaussianDetectorResponse>(loss)) return nb::cast<GaussianDetectorResponse>(loss);
     py::require(nb::isinstance<nb::callable>(loss), "expected a callable Gaussian loss");
     return [self, loss](const GaussianPrediction& p) {
         nb::gil_scoped_acquire acquire;
@@ -127,14 +128,17 @@ void bind_gaussian_field(nb::module_& m) {
 
     nb::class_<GaussianDetectorLoss>(m, "GaussianDetectorLoss")
         .def("__init__", [](GaussianDetectorLoss* self, double line, double offset, double huber,
-                            const std::vector<std::pair<int, double>>& differences) {
-            new (self) GaussianDetectorLoss{line, offset, huber, differences};
+                            const std::vector<std::pair<int, double>>& differences,
+                            const std::vector<std::tuple<int, int, double>>& differences_2d) {
+            new (self) GaussianDetectorLoss{line, offset, huber, differences, differences_2d};
         }, nb::kw_only(), "line"_a = 1., "offset"_a = 0., "huber"_a = 0.,
-           "differences"_a = std::vector<std::pair<int, double>>{})
+           "differences"_a = std::vector<std::pair<int, double>>{},
+           "differences_2d"_a = std::vector<std::tuple<int, int, double>>{})
         .def_ro("line", &GaussianDetectorLoss::line)
         .def_ro("offset", &GaussianDetectorLoss::offset)
         .def_ro("huber", &GaussianDetectorLoss::huber)
-        .def_ro("differences", &GaussianDetectorLoss::differences);
+        .def_ro("differences", &GaussianDetectorLoss::differences)
+        .def_ro("differences_2d", &GaussianDetectorLoss::differences_2d);
 
     nb::class_<GaussianOptimizer>(m, "GaussianOptimizer")
         .def("__init__", [](GaussianOptimizer* self, const std::string& method, double amp, double pos, double cov,

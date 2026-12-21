@@ -64,6 +64,8 @@ class FourierFilter {
     virtual std::size_t spectrum_floats() const { throw Error("FourierFilter: no two-stage support"); }
     virtual void forward(const float*, float*, int, void* = nullptr) { throw Error("FourierFilter: no two-stage support"); }
     virtual void inverse(const float*, float*, int, void* = nullptr) { throw Error("FourierFilter: no two-stage support"); }
+    // Transpose of apply, including the extension and crop. Allows in == out.
+    virtual void adjoint(const float*, float*, int, void* = nullptr) { throw Error("FourierFilter: no adjoint support"); }
 
   protected:
     explicit FourierFilter(FourierFilterSpec s) : spec_(std::move(s)) {}

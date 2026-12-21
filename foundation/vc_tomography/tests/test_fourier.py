@@ -36,6 +36,52 @@ def test_fourier_filter_matches_numpy(device, mode, ndim):
     np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("mode", list(MODES))
+@pytest.mark.parametrize("ndim", [1, 2])
+def test_fourier_adjoint_includes_all_padded_samples(device, mode, ndim):
+    # An asymmetric halo spanning multiple periods and an odd padded width.
+    h, w, ph, pw, top, left = 3, 5, 14, 17, 4, 9
+    rng = np.random.default_rng(603)
+    shape = (ph, pw // 2 + 1) if ndim == 2 else (pw // 2 + 1,)
+    filt = rng.uniform(0, 2, shape).astype("f")
+    op = vc_tomography.FourierFilter(ndim, h, w, ph, pw, top, left, mode, filt, device=device)
+    identity = np.eye(h*w).reshape(-1, h, w)
+    transposed = numpy_reference(identity, ndim, ph, pw, top, left, mode, filt).reshape(h*w, h*w)
+    y = rng.normal(size=(4, h, w)).astype("f")
+    expected = (y.reshape(4, -1) @ transposed.T).reshape(y.shape)
+    np.testing.assert_allclose(op.adjoint(y), expected, atol=2.e-6, rtol=3.e-6)
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+def test_short_strip_stack(device, mode):
+    # Exercise both the bulk row contraction and the ordinary 2D transform
+    # on one plan. The real filter need not be even along the vertical axis.
+    rng = np.random.default_rng(229)
+    h, w, ph, pw, top, left = 7, 31, 24, 48, 11, 9
+    x = rng.normal(size=(137, h, w)).astype("f")
+    y = rng.normal(size=x.shape).astype("f")
+    filt = rng.uniform(-1, 1, (ph, pw//2+1)).astype("f")
+    f = vc_tomography.FourierFilter(2, h, w, ph, pw, top, left, mode, filt, device=device)
+    ref = numpy_reference(x.astype("d"), 2, ph, pw, top, left, mode, filt)
+    adj = f.adjoint(y)
+    np.testing.assert_allclose(f.apply(x), ref, atol=2.e-6, rtol=3.e-6)
+    np.testing.assert_allclose(adj[:5], f.adjoint(y[:5]), atol=2.e-6, rtol=3.e-6)
+    np.testing.assert_allclose(np.sum(ref*y), np.sum(x.astype("d")*adj), atol=1.e-4)
+
+
+@pytest.mark.parametrize("rows", [9, 19])
+def test_short_strip_phase_and_blur(device, rows):
+    from vc_tomography import projector as P
+    kw = dict(energy_kev=116., distance_m=0., pixel_size_m=8.64e-6, delta_beta=0.,
+              sigma=.53, column_phase="1:0.65:0:0/0.3:-1.2:1:2", padding=16)
+    shape = rows, 280
+    x = np.random.default_rng(232).normal(size=(131, *shape)).astype("f")
+    op = P.detector_response(shape, **kw, device=device)
+    ref = P.detector_response(shape, **kw, device="cpu")
+    np.testing.assert_allclose(op.apply(x), ref.apply(x), rtol=4.e-6, atol=2.e-6)
+    np.testing.assert_allclose(op.adjoint(x), ref.adjoint(x), rtol=4.e-6, atol=2.e-6)
+
+
 def test_bad_filter_size():
     with pytest.raises(ValueError, match="filter has"):
         vc_tomography.FourierFilter(2, 4, 4, 8, 8, 0, 0, "edge", np.ones(3, np.float32))

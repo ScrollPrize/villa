@@ -147,6 +147,10 @@ struct DetectorTerms {
     int count = 0;
     int lag[capacity]{};
     double coefficient[capacity]{};
+    int rows = 0;
+    int row_lag[capacity]{};
+    std::size_t step[capacity]{};
+    bool vertical = false;
 
     HR_HD double penalty(double x, double scale, double& value) const {
         if (huber > 0 && ::fabs(x) > huber) {
@@ -165,6 +169,7 @@ struct DetectorTerms {
         if (!other) return 0.;
         return penalty(x - residual(k), scale * (other < w ? other : w), cost);
     }
+    template<bool Vertical>
     HR_HD double sum(std::size_t first, std::size_t stride) const {
         double value = 0;
         // Carry the column across a grid-stride loop without a 64-bit
@@ -172,6 +177,8 @@ struct DetectorTerms {
         const auto width = unsigned(cols);
         const auto advance = count ? unsigned(stride % width) : 0u;
         unsigned column = count ? unsigned(first % width) : 0u;
+        const unsigned row_step = Vertical ? unsigned((stride / width) % rows) : 0u;
+        unsigned row = Vertical ? unsigned((first / width) % rows) : 0u;
         for (std::size_t j = first; j < pixels; j += stride) {
             const double w = weight ? weight[j] : 1.;
             double slope = 0;
@@ -181,20 +188,36 @@ struct DetectorTerms {
                 const int col = int(column);
                 for (int t = 0; t < count; ++t) {
                     const int d = lag[t];
-                    if (col < cols-d) slope += edge(j+d, x, w, coefficient[t], value);
-                    if (derivative && col >= d) {
-                        double unused = 0;
-                        slope += edge(j-d, x, w, coefficient[t], unused);
+                    if constexpr (Vertical) {
+                        const int r = row_lag[t];
+                        // The unsigned range checks reject a negative column as
+                        // well as one past the right edge for either sign of d.
+                        if (row < unsigned(rows-r) && column + unsigned(d) < width)
+                            slope += edge(j+step[t], x, w, coefficient[t], value);
+                        if (derivative && row >= unsigned(r) && column - unsigned(d) < width) {
+                            double unused = 0;
+                            slope += edge(j-step[t], x, w, coefficient[t], unused);
+                        }
+                    } else {
+                        if (col < cols-d) slope += edge(j+d, x, w, coefficient[t], value);
+                        if (derivative && col >= d) {
+                            double unused = 0;
+                            slope += edge(j-d, x, w, coefficient[t], unused);
+                        }
                     }
                 }
             }
             if (derivative) derivative[j] = float(slope);
             column += advance;
+            if constexpr (Vertical) {
+                row += row_step + unsigned(column >= width);
+                if (row >= unsigned(rows)) row -= unsigned(rows);
+            }
             if (column >= width) column -= width;
         }
         return value;
     }
-    void operator()(std::size_t i) const { partial[i] = sum(i, lanes); }
+    void operator()(std::size_t i) const { partial[i] = vertical ? sum<true>(i, lanes) : sum<false>(i, lanes); }
 };
 
 struct RenderScatter {

@@ -53,10 +53,27 @@ class FftwFourierFilter final : public FourierFilter {
     }
 
     void apply(const float* in, float* out, int n_frames, void*) override {
+        run<false>(in, out, n_frames);
+    }
+    void adjoint(const float* in, float* out, int n_frames, void*) override {
+        run<true>(in, out, n_frames);
+    }
+
+  private:
+    template<bool Transpose>
+    void run(const float* in, float* out, int n_frames) {
         const auto& p = spec_;
         // unit of work: a whole frame (2D) or one row (1D)
         const std::ptrdiff_t n_items = p.ndim == 2 ? n_frames : static_cast<std::ptrdiff_t>(n_frames) * p.h;
         if (n_items == 0) return;
+        const int out_rows = p.ndim == 2 ? p.h : 1;
+        const int top = p.ndim == 2 ? p.pad_top : 0;
+        const auto mode = Transpose ? PadMode::Zero : p.mode;
+        std::vector<int> rows, cols;
+        if constexpr (Transpose) {
+            rows = fourier_core::fold_map(out_rows, rows_, top, p.mode);
+            cols = fourier_core::fold_map(p.w, p.pw, p.pad_left, p.mode);
+        }
         // A full BM18 detector FFT can require hundreds of MB per worker.
         // Do not allocate idle worker buffers when filtering only one frame.
         const int workers = static_cast<int>(std::min<std::ptrdiff_t>(omp_get_max_threads(), n_items));
@@ -69,7 +86,7 @@ class FftwFourierFilter final : public FourierFilter {
                 float* dst = out + item * static_cast<std::ptrdiff_t>(p.ndim == 2 ? p.h * p.w : p.w);
                 // pad
                 for (int r = 0; r < rows_; ++r) {
-                    const int sr = p.ndim == 2 ? pad_source_index(r - p.pad_top, p.h, p.mode) : 0;
+                    const int sr = p.ndim == 2 ? pad_source_index(r - p.pad_top, p.h, mode) : 0;
                     float* prow = buf.real + static_cast<std::size_t>(r) * p.pw;
                     if (sr < 0) {
                         std::fill(prow, prow + p.pw, 0.f);
@@ -77,27 +94,31 @@ class FftwFourierFilter final : public FourierFilter {
                     }
                     const float* srow = src + static_cast<std::size_t>(sr) * p.w;
                     for (int c = 0; c < p.pw; ++c) {
-                        const int sc = pad_source_index(c - p.pad_left, p.w, p.mode);
+                        const int sc = pad_source_index(c - p.pad_left, p.w, mode);
                         prow[c] = sc < 0 ? 0.f : srow[sc];
                     }
                 }
                 fftwf_execute_dft_r2c(fwd_, buf.real, buf.cplx);
                 const std::size_t nf = rows_ * nc_;
                 const bool complex = !p.filter_imag.empty();
+                const float imag_norm = Transpose ? -norm_ : norm_;
                 for (std::size_t k = 0; k < nf; ++k)
-                    fourier_core::filter_bin(buf.cplx[k][0], buf.cplx[k][1], p.filter[k] * norm_, complex ? p.filter_imag[k] * norm_ : 0.f, complex);
+                    fourier_core::filter_bin(buf.cplx[k][0], buf.cplx[k][1], p.filter[k] * norm_, complex ? p.filter_imag[k] * imag_norm : 0.f, complex);
                 fftwf_execute_dft_c2r(inv_, buf.cplx, buf.real);
-                // crop
-                const int out_rows = p.ndim == 2 ? p.h : 1;
                 for (int r = 0; r < out_rows; ++r) {
-                    const float* prow = buf.real + static_cast<std::size_t>(r + (p.ndim == 2 ? p.pad_top : 0)) * p.pw + p.pad_left;
-                    std::copy(prow, prow + p.w, dst + static_cast<std::size_t>(r) * p.w);
+                    float* line = dst + std::size_t(r) * p.w;
+                    if constexpr (Transpose) {
+                        for (int c = 0; c < p.w; ++c)
+                            line[c] = fourier_core::fold(buf.real, p.pw, rows.data(), cols.data(), r, c);
+                    } else {
+                        const float* prow = buf.real + std::size_t(r + top) * p.pw + p.pad_left;
+                        std::copy(prow, prow + p.w, line);
+                    }
                 }
             }
         }
     }
 
-  private:
     FftwfPlan fwd_, inv_;
     int rows_ = 1;
     std::size_t nc_ = 0;

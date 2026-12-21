@@ -11,14 +11,14 @@ namespace vc_tomography::projection::kernel::gauss::field::cuda {
 namespace {
 constexpr int reduction_width = 256;
 using Reduction = cub::BlockReduce<double, reduction_width, cub::BLOCK_REDUCE_RAKING>;
-template<bool Final>
+template<bool Final, bool Vertical = false>
 __global__ void detector_sum(DetectorTerms op) {
     __shared__ typename Reduction::TempStorage temp;
     double value = 0;
     if constexpr (Final) {
         for (std::size_t j = threadIdx.x; j < op.lanes; j += blockDim.x) value += op.partial[j];
     } else {
-        value = op.sum(blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
+        value = op.sum<Vertical>(blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
     }
     const double sum = Reduction(temp).Sum(value);
     if (!threadIdx.x) op.partial[blockIdx.x] = sum;
@@ -27,7 +27,8 @@ __global__ void detector_sum(DetectorTerms op) {
 
 double detector_loss(DetectorTerms op) {
     op.lanes = std::min(op.lanes, (op.pixels + reduction_width-1) / reduction_width);
-    detector_sum<false><<<unsigned(op.lanes), reduction_width>>>(op);
+    if (op.vertical) detector_sum<false, true><<<unsigned(op.lanes), reduction_width>>>(op);
+    else detector_sum<false><<<unsigned(op.lanes), reduction_width>>>(op);
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
     if (op.lanes > 1) {
         detector_sum<true><<<1, reduction_width>>>(op);

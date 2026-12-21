@@ -3,6 +3,7 @@
 #include "core/gaussian_mixture.hpp"
 #include "core/gaussian_scans.hpp"
 #include "cpu/each.hpp"
+#include <climits>
 
 namespace vc_tomography::projection {
 namespace kernel::gauss::field {
@@ -590,20 +591,56 @@ double GaussianDetectorLoss::operator()(const GaussianPrediction& p) const {
     if (p.scratch.empty()) throw Error("detector loss requires reduction scratch");
     gf::DetectorTerms op{p.prediction, p.target, p.weights, p.derivative, p.scratch.data(),
                          p.plan.pixels(), p.scratch.size(), p.plan.columns(), line, offset, huber};
-    for (const auto& [lag, scale] : differences) {
-        if (lag <= 0 || lag >= op.cols || !gf::finite(scale) || scale < 0)
+    op.rows = int(p.plan.pixels() / p.plan.views() / op.cols);
+    const auto add = [&](int dy, int dx, double scale) {
+        if (dy < 0 || dy >= op.rows || (!dy && dx <= 0) || dx <= -op.cols || dx >= op.cols ||
+            !gf::finite(scale) || scale < 0)
             throw Error("invalid detector lag or weight");
-        if (!scale) continue;
+        if (!scale) return;
         if (op.count == op.capacity) throw Error("expected at most eight detector differences");
-        op.lag[op.count] = lag;
+        op.vertical |= dy != 0;
+        op.row_lag[op.count] = dy;
+        op.lag[op.count] = dx;
+        op.step[op.count] = std::size_t(std::ptrdiff_t(dy) * op.cols + dx);
         op.coefficient[op.count++] = scale;
-    }
+    };
+    for (const auto& [lag, scale] : differences) add(0, lag, scale);
+    for (const auto& [dy, dx, scale] : differences_2d) add(dy, dx, scale);
     if (!line && !op.count) throw Error("expected at least one positive detector weight");
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
     if (p.plan.device() == Device::CUDA) return gf::cuda::detector_loss(op);
 #endif
     vc_tomography::cpu::each(op.lanes, op);
     return std::accumulate(p.scratch.begin(), p.scratch.end(), 0.);
+}
+
+struct GaussianDetectorResponse::Impl {
+    Device device;
+    GaussianDetectorLoss loss;
+    std::unique_ptr<FourierFilter> filter;
+    Array<float> prediction;
+
+    Impl(Device d, const FourierFilterSpec& spec, GaussianDetectorLoss objective)
+        : device(d), loss(std::move(objective)), filter(make_fourier_filter(d, spec)), prediction(d) {}
+};
+
+GaussianDetectorResponse::GaussianDetectorResponse(Device d, const FourierFilterSpec& spec, GaussianDetectorLoss loss) {
+    if (spec.ndim != 2) throw Error("detector response requires a 2D filter");
+    impl_ = std::make_shared<Impl>(d, spec, std::move(loss));
+}
+
+double GaussianDetectorResponse::operator()(const GaussianPrediction& p) const {
+    auto& impl = *impl_;
+    const auto& spec = impl.filter->spec();
+    const auto n = p.plan.views();
+    if (p.plan.device() != impl.device || n > INT_MAX || p.plan.columns() != spec.w ||
+        p.plan.pixels() / n != std::size_t(spec.h) * spec.w)
+        throw Error("detector response must match the projector device and window shape");
+    impl.prediction.ensure(p.plan.pixels());
+    impl.filter->apply(p.prediction, impl.prediction.data(), int(n));
+    const auto cost = impl.loss({p.plan, impl.prediction.data(), p.target, p.weights, p.derivative, p.scratch});
+    if (p.derivative) impl.filter->adjoint(p.derivative, p.derivative, int(n));
+    return cost;
 }
 
 struct GaussianBatch::Impl : gauss::SampledScans {

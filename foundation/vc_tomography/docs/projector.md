@@ -847,11 +847,49 @@ and writes a float32 cotangent. The point term applies `line` times the
 pixel weight to the penalty on `prediction - target + offset`. Each
 `(lag, coefficient)` applies the coefficient times the smaller endpoint
 weight to a difference of unshifted residuals within the same detector
-row. Zero weights mask both points and incident edges. Up to eight
-positive difference weights are supported. Lags must fit every scan.
+row. Use `differences_2d` for `(row_lag, column_lag, coefficient)` triples.
+The row lag must be nonnegative. The column lag can have either sign
+for a positive row lag and must be positive for a zero row lag. Each
+edge is counted once, wholly within one detector window. Zero weights
+mask both points and incident edges. The two lists together support up
+to eight positive difference weights. Lags must fit every scan.
 The default penalty is half the squared residual. For a positive `huber`
 threshold it becomes linear beyond that magnitude, with continuous slope.
 Weights and thresholds are nonnegative and at least one term must be active.
+
+`GaussianDetectorResponse` applies a fixed 2D Fourier filter to the
+prediction before evaluating the detector loss. It leaves the targets,
+weights and cached projections unchanged. Use a filter matching the
+batch device and the window shape of every scan. For example, to model
+blur alone on phase-retrieved line integrals, disable propagation.
+
+```python
+strips = P.GaussianDetectorLoss(
+    line=.005, differences=[(1, 2.), (4, 1.)],
+    differences_2d=[(1, 0, 2.), (2, 0, 1.)], huber=.008)
+response = P.detector_response(
+    (19, 280), energy_kev=100., distance_m=0., pixel_size_m=8.139e-6,
+    delta_beta=0., sigma=.8, padding=16, device=device)
+objective = P.GaussianDetectorResponse(response, strips)
+value = batch.differentiate_volume_into(volume, work, loss=objective)
+```
+
+The transpose first zero-extends the derivative through the crop,
+applies the conjugate transfer and sums halo contributions back into
+their source pixels before backprojection. This includes repeated
+reflections for halos wider than a strip. `FourierFilter.adjoint` exposes
+the same operation on a stack. In C++, construct `GaussianDetectorResponse`
+with the device, a `FourierFilterSpec` and a `GaussianDetectorLoss`.
+The objective reuses device buffers and FFT plans across calls. Use
+separate instances for concurrent evaluations.
+
+For large stacks of short, heavily padded windows, CUDA can precompute
+the vertical transform, padding and crop as a small complex matrix at
+each horizontal frequency. Only the native rows then need FFTs. This
+uses the full filter and the same boundary conditions. Rounding can
+differ slightly from a single-window 2D FFT. If two detector tiles have
+different responses, evaluate them in separate batches and sum their
+objective values and volume derivatives.
 
 A `GaussianCheckpoint` preserves parameters, trainable masks, row order,
 and Adam moments and ages. Restore on the original field, even after a

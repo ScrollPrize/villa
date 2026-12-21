@@ -11,6 +11,7 @@
 #include "vc_tomography/ghbp.hpp"
 #include "vc_tomography/filters.hpp"
 #include "vc_tomography/detector_response.hpp"
+#include "vc_tomography/gaussian_field.hpp"
 #include "vc_tomography/tomo.hpp"
 #include <nanobind/stl/function.h>
 #include "vc_tomography/sino.hpp"
@@ -222,7 +223,13 @@ class PyFourierFilter {
         s.filter.assign(filter.data(), filter.data() + filter.size());
         impl_ = make_fourier_filter(device_, s);
     }
-    HostOut apply(HostIn stack) {
+    HostOut apply(HostIn stack) { return run(stack, false); }
+    HostOut adjoint(HostIn stack) { return run(stack, true); }
+    const FourierFilterSpec& spec() const { return impl_->spec(); }
+    projection::GaussianDetectorResponse response(const projection::GaussianDetectorLoss& loss) const {
+        return {device_, impl_->spec(), loss};
+    }
+    HostOut run(HostIn stack, bool transpose) {
         const auto& s = impl_->spec();
         const std::size_t frame = static_cast<std::size_t>(s.h) * s.w;
         require(stack.size() % frame == 0 && stack.ndim() >= 2 &&
@@ -232,14 +239,18 @@ class PyFourierFilter {
         const int n = static_cast<int>(stack.size() / frame);
         HostOut out = new_array(shape_of(stack));
         nb::gil_scoped_release nogil;
+        const auto transform = [&](const float* src, float* dst) {
+            if (transpose) impl_->adjoint(src, dst, n);
+            else impl_->apply(src, dst, n);
+        };
         if (device_ == Device::CPU) {
-            impl_->apply(stack.data(), data(out), n);
+            transform(stack.data(), data(out));
         }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         else {
             cuda::DeviceBuffer<float> d(stack.size());
             d.upload(stack.data(), stack.size());
-            impl_->apply(d.data(), d.data(), n);
+            transform(d.data(), d.data());
             d.download(data(out));
         }
 #endif
@@ -1388,9 +1399,18 @@ NB_MODULE(_core, m) {
            "Prepare one intensity Fourier step for repeated stacks of shape (..., h, w). "
            "Use the full detector dimensions in det_rows, det_cols. A margin of -1 selects the chain's support.")
         .def("apply", &PyFourierFilter::apply, "stack"_a)
+        .def("adjoint", &PyFourierFilter::adjoint, "stack"_a, "Transpose of apply, including padding and cropping.")
         .def("for_detector", &PyFourierFilter::for_detector, "dark"_a, "gain"_a, "margin"_a = 0,
              "Prepare a StripFilter with full detector maps and a post-filter crop at both row edges.")
         .def_prop_ro("info", &PyFourierFilter::info);
+
+    nb::class_<projection::GaussianDetectorResponse>(m, "GaussianDetectorResponse",
+        "Device-resident detector transform followed by a GaussianDetectorLoss. Use serially.")
+        .def("__init__", [](projection::GaussianDetectorResponse* self, const PyFourierFilter& filter,
+                            const projection::GaussianDetectorLoss& loss) {
+            nb::gil_scoped_release release;
+            new (self) projection::GaussianDetectorResponse(filter.response(loss));
+        }, "filter"_a, "loss"_a);
 
     nb::class_<DetectorResponseField>(m, "DetectorResponseField")
         .def("apply", [](DetectorResponseField& field, HostIn stack) {
