@@ -2460,12 +2460,14 @@ def sheet_integer_loss(
     coord_shape: tuple[int, int, int],
     beta: float = 0.05,
     min_points: int = 8,
+    sheet_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Every labelled point of a sheet on one integer of the phase: Huber(phi(p) - k_s), k_s = round(median phi on s).
 
     `phi (B, 1, D, H, W)` at the label resolution; sheets as in `phase_gt_loss`. Sheets with fewer than `min_points`
-    valid points inside the cube are skipped. Returns the mean over sheets of each sheet's mean point loss, and metrics:
-    `sheet_int_mae` (mean |phi - k_s|) and `sheet_int_within01` (share of points within 0.1 wrap of k_s).
+    valid points inside the cube are skipped. Returns the (optionally `sheet_weights`-weighted) mean over sheets of
+    each sheet's mean point loss, and metrics: `sheet_int_mae` (mean |phi - k_s|) and `sheet_int_within01` (share of
+    points within 0.1 wrap of k_s).
     """
     zero = phi.float().sum() * 0.0
     if int(sheet_pts_zyx.shape[0]) == 0:
@@ -2484,6 +2486,8 @@ def sheet_integer_loss(
     pt = torch.where(a < beta, 0.5 * r * r / beta, a - 0.5 * beta)
     w = ok.float()
     keep_f = keep.float()
+    if sheet_weights is not None:
+        keep_f = keep_f * sheet_weights.to(device=phi.device, dtype=torch.float32).clamp_min(0.0)
     n_kept = keep_f.sum()
     has_kept = n_kept > 0
     per_sheet = (pt * w).sum(dim=1) / w.sum(dim=1).clamp_min(1.0)

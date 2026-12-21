@@ -1779,9 +1779,12 @@ class AtlasV9Dataset(Dataset):
 
             patches = self.scrolls[s_idx]["patches"]
             win_wids = win.get("wrap_ids") or {}
+            ignored_patches = {int(x) for x in (win.get("ignored_patches") or ())}
             patch_records: list[dict] = []
             for p_i in near:
                 p_idx = int(p_i)
+                if p_idx in ignored_patches:
+                    continue
                 try:
                     xyz, valid = self._get_surface(patches[p_idx]["path"])
                 except Exception:

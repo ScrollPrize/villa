@@ -1185,7 +1185,9 @@ class _V9TrainStepModule(nn.Module):
             m_geom["int_slope_loss"] = l_int_slope.detach()
         sheet_int_weight = float(cfg.get("sheet_int_192_weight", 0.0))
         if sheet_int_weight > 0.0 and out.get("phi_192") is not None:
-            l_sheet_int, m_sheet_int = sheet_integer_loss(out["phi_192"], s_cidx, s_pts, s_val, coord_shape=c_shape)
+            l_sheet_int, m_sheet_int = sheet_integer_loss(
+                out["phi_192"], s_cidx, s_pts, s_val, coord_shape=c_shape, sheet_weights=s_weights
+            )
             total = total + sheet_int_weight * l_sheet_int
             m_pgt.update(m_sheet_int)
             m_pgt["sheet_int_loss"] = l_sheet_int.detach()
@@ -1882,7 +1884,11 @@ def _widen_192_warm_start(model: AtlasV9Model, sd: dict[str, torch.Tensor]) -> N
     model_sd = model.state_dict()
     if "decoder.block_192.first.weight" not in sd or "decoder.block_192.first.weight" not in model_sd:
         return
-    c1_old = int(sd["decoder.block_96.first.weight"].shape[0])
+    c1_old = (
+        int(sd["decoder.proj_96.0.weight"].shape[1])
+        if "decoder.proj_96.0.weight" in sd
+        else int(sd["decoder.block_96.first.weight"].shape[0])
+    )
     c1_new = int(model.widths[2])
     c0_old = int(sd["decoder.block_192.first.weight"].shape[0])
     c0_new = int(model_sd["decoder.block_192.first.weight"].shape[0])
