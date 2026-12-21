@@ -89,6 +89,10 @@ _SPILL_CODEC = {"id": "blosc", "cname": "zstd", "clevel": 1, "shuffle": 1}
 _PHASE_TILE_MAGIC = b"AP97"
 _SPILL_FLD_MAGIC = b"AFL1"
 _Q_CHANNEL_NAMES = ("Q_zz", "Q_yy", "Q_zy", "Q_zx", "Q_yx")
+TTA_MODES = ("none", "z_plus_side_2", "axis_up_3")
+DEFAULT_TTA_MODE = "z_plus_side_2"
+_PERM_Y_UP = (1, 2, 0)
+_PERM_X_UP = (2, 0, 1)
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,196 @@ def load_atlas_checkpoint(
     return model, meta
 
 
+def _q5_to_mat(q5: torch.Tensor) -> torch.Tensor:
+    """Unpack `(5, D, H, W)` traceless symmetric `[Q_zz, Q_yy, Q_zy, Q_zx, Q_yx]` to `(3, 3, D, H, W)`."""
+    qzz, qyy, qzy, qzx, qyx = q5[0], q5[1], q5[2], q5[3], q5[4]
+    qxx = -(qzz + qyy)
+    r0 = torch.stack((qzz, qzy, qzx), dim=0)
+    r1 = torch.stack((qzy, qyy, qyx), dim=0)
+    r2 = torch.stack((qzx, qyx, qxx), dim=0)
+    return torch.stack((r0, r1, r2), dim=0)
+
+
+def _mat_to_q5(m: torch.Tensor) -> torch.Tensor:
+    """Pack `(3, 3, D, H, W)` symmetric traceless tensor to `(5, D, H, W)`."""
+    return torch.stack((m[0, 0], m[1, 1], m[0, 1], m[0, 2], m[1, 2]), dim=0)
+
+
+def _apply_perm_3d(x: torch.Tensor, perm: tuple[int, int, int]) -> torch.Tensor:
+    """Permute the trailing 3 spatial axes `(D, H, W)` by `perm`."""
+    lead = x.ndim - 3
+    return x.permute(*range(lead), *(lead + a for a in perm)).contiguous()
+
+
+def _inv_perm_3d(y: torch.Tensor, perm: tuple[int, int, int]) -> torch.Tensor:
+    """Spatial inverse of `_apply_perm_3d`."""
+    inv_p = [0, 0, 0]
+    for new_ax, old_ax in enumerate(perm):
+        inv_p[old_ax] = new_ax
+    lead = y.ndim - 3
+    return y.permute(*range(lead), *(lead + a for a in inv_p)).contiguous()
+
+
+def _inv_q5_perm(q5_g: torch.Tensor, perm: tuple[int, int, int]) -> torch.Tensor:
+    """Invert spatial permutation and tensor conjugation on `(5, D, H, W)` orientation tensor `Q`."""
+    q5_sp = _inv_perm_3d(q5_g.float(), perm)
+    m = _q5_to_mat(q5_sp)
+    r = torch.zeros((3, 3), dtype=torch.float32, device=q5_g.device)
+    for new_ax, old_ax in enumerate(perm):
+        r[new_ax, old_ax] = 1.0
+    m_old = torch.einsum("ai,abzyx,bj->ijzyx", r, m, r)
+    return _mat_to_q5(m_old)
+
+
+def _dominant_normal_from_q(q5: torch.Tensor, bp: torch.Tensor) -> tuple[float, float, float]:
+    """Principal sheet normal `(nz, ny, nx)` from a single tile's `Q` (`5, S, S, S`) and `bp` (`S, S, S`)."""
+    mask = bp > 0.40
+    if int(mask.sum()) < 200:
+        mask = bp > 0.20
+    if int(mask.sum()) < 16:
+        mask = torch.ones_like(bp, dtype=torch.bool)
+    m_mean = _q5_to_mat(q5.float())[:, :, mask].mean(dim=2)
+    _, evecs = torch.linalg.eigh(m_mean)
+    n = evecs[:, -1]
+    return float(n[0].item()), float(n[1].item()), float(n[2].item())
+
+
+def _select_side_perm(q5: torch.Tensor, bp: torch.Tensor) -> tuple[int, int, int]:
+    """Choose the clearest side/edge-on axis (`Y`-up or `X`-up) with smallest `|n|` component."""
+    _, ny, nx = _dominant_normal_from_q(q5, bp)
+    return _PERM_Y_UP if abs(ny) < abs(nx) else _PERM_X_UP
+
+
+def _view_circ_r(phi: torch.Tensor, bp: torch.Tensor) -> float:
+    """Band-weighted circular resultant length `R` of a single tile's `(S, S, S)` phase field."""
+    w = bp.clamp_min(0.0)
+    ws = w.sum().clamp_min(1e-6)
+    ang = 2.0 * math.pi * phi
+    return float(torch.hypot((w * torch.cos(ang)).sum() / ws, (w * torch.sin(ang)).sum() / ws).item())
+
+
+def _align_phase_view_to_ref(
+    phi_v: torch.Tensor,
+    phi_ref: torch.Tensor,
+    mask: torch.Tensor,
+) -> tuple[torch.Tensor, float, float]:
+    """Align sign `s in {+1, -1}` and integer shift `c` of `(S, S, S)` `phi_v` to `phi_ref` on `mask`."""
+    p0 = phi_ref[mask]
+    pv = phi_v[mask]
+    best = (1e9, 1.0, 0.0)
+    for sgn in (1.0, -1.0):
+        df = p0 - sgn * pv
+        c = float(round(float(torch.median(df).item())))
+        err = float(torch.median((df - c).abs()).item())
+        if err < best[0]:
+            best = (err, sgn, c)
+    _, sgn, c = best
+    return sgn * phi_v + c, sgn, c
+
+
+def _fuse_tta_views_single(
+    phis: list[torch.Tensor],
+    bps: list[torch.Tensor],
+    qs: list[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Medoid-anchored voxelwise inlier-consensus TTA fusion for one tile.
+
+    Averages `band_p` and `Q` directly across views, aligns every view's `phi_192` to the
+    highest-consensus (`circ_R` tie-broken) medoid view, and at each voxel averages only the
+    largest integer-consistent cluster (`|phi_v - anchor| < 0.35`) so `k` vs `k+1` crack
+    disagreements never smear into half-wrap `k+0.5` artifacts.
+    """
+    n = len(phis)
+    if n == 1:
+        return bps[0], qs[0], phis[0]
+
+    bp_avg = torch.stack(bps, dim=0).mean(dim=0)
+    q_avg = torch.stack(qs, dim=0).mean(dim=0)
+
+    # Pick medoid view on a subsampled high-band mask + circ_R quality score
+    step = max(1, min(4, int(bp_avg.shape[0]) // 8))
+    m_sub = bp_avg[::step, ::step, ::step] > 0.35
+    if int(m_sub.sum()) < 64:
+        m_sub = torch.ones_like(m_sub, dtype=torch.bool)
+    p_subs = [p[::step, ::step, ::step][m_sub] for p in phis]
+    circ_rs = [_view_circ_r(p, b) for p, b in zip(phis, bps)]
+    scores = []
+    for i in range(n):
+        tot_d = 0.0
+        for j in range(n):
+            if i == j:
+                continue
+            best_d = 1e9
+            for sgn in (1.0, -1.0):
+                df = p_subs[i] - sgn * p_subs[j]
+                c = float(round(float(torch.median(df).item())))
+                d = float((df - c).abs().clamp_max(1.0).mean().item())
+                if d < best_d:
+                    best_d = d
+            tot_d += best_d
+        scores.append(tot_d / max(n - 1, 1) - 0.15 * circ_rs[i])
+    med_idx = int(min(range(n), key=lambda i: scores[i]))
+
+    order = [med_idx] + sorted([i for i in range(n) if i != med_idx], key=lambda i: scores[i])
+    ref_p = phis[med_idx]
+    ref_b = bps[med_idx]
+    al_p: list[torch.Tensor] = []
+    for idx_v in order:
+        if idx_v == med_idx:
+            al_p.append(ref_p)
+        else:
+            m = (ref_b > 0.35) & (bps[idx_v] > 0.35)
+            if int(m.sum()) < 200:
+                m = torch.ones_like(ref_b, dtype=torch.bool)
+            p_al, _, _ = _align_phase_view_to_ref(phis[idx_v], ref_p, m)
+            al_p.append(p_al)
+
+    P = torch.stack(al_p, dim=0)  # (N, S, S, S)
+    best_cnt = torch.full(P.shape[1:], -1, dtype=torch.int32, device=P.device)
+    best_idx = torch.zeros(P.shape[1:], dtype=torch.long, device=P.device)
+    for i in range(n):
+        cnt = ((P - P[i : i + 1]).abs() < 0.35).sum(dim=0, dtype=torch.int32)
+        better = cnt > best_cnt
+        best_cnt = torch.where(better, cnt, best_cnt)
+        best_idx = torch.where(better, torch.full_like(best_idx, i), best_idx)
+
+    anchor = torch.gather(P, 0, best_idx[None])[0]
+    in_f = ((P - anchor[None]).abs() < 0.35).float()
+    phi_fused = (P * in_f).sum(dim=0) / in_f.sum(dim=0).clamp_min(1.0)
+    return bp_avg, q_avg, phi_fused
+
+
+def _extract_view_fields(
+    out: dict[str, torch.Tensor],
+    side: int,
+    *,
+    need_phi_192: bool,
+    align_phi_192: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Decode `(band_p, Q, phi_192, phi_96_ref)` from a single model forward dict."""
+    band_p = out["band"].float().sigmoid()[:, 0]  # (B, S, S, S)
+    Q = out["Q"].float()  # (B, 5, S, S, S)
+    if "base_96" in out and "phasor_delta_96" in out:
+        phi_96_ref = (out["base_96"].float() + out["phasor_delta_96"].float())[:, 0]
+        if "snap_192" in out:  # the sheet snap head corrects phi_192 only: carry its correction into the 96^3 phase
+            phi_96_ref = phi_96_ref + torch.nn.functional.avg_pool3d(out["snap_192"].float(), 2, 2)[:, 0]
+        phi_192 = out["phi_192"].float()[:, 0] if need_phi_192 else None
+    elif "phi_192" in out:
+        phi_192 = out["phi_192"].float()[:, 0]
+        phi_96_ref = torch.nn.functional.avg_pool3d(phi_192[:, None], 2, 2)[:, 0]
+    else:
+        phi_96_raw = out["phi_96"].float()
+        phi_up = trilinear_upsample_3d(phi_96_raw, (side, side, side))
+        phi_al, c_cube, _ = align_phase_circular_3d(phi_up, band_p[:, None])
+        phi_192 = phi_al[:, 0] if need_phi_192 else None
+        phi_96_ref = (phi_96_raw - c_cube.view(-1, 1, 1, 1, 1))[:, 0]
+
+    if align_phi_192 and phi_192 is not None:
+        phi_al, _, _ = align_phase_circular_3d(phi_192[:, None], band_p[:, None])
+        phi_192 = phi_al[:, 0]
+    return band_p, Q, phi_192, phi_96_ref
+
+
 @torch.no_grad()
 def predict_tile_batch(
     model: torch.nn.Module,
@@ -166,12 +360,23 @@ def predict_tile_batch(
     use_bf16: bool = True,
     q_half_res: bool = False,
     emit_tifxyz: bool = True,
+    tta: str = "none",
 ) -> dict[str, np.ndarray | None]:
     """Run Atlas model on `(B, S, S, S)` raw CT batch (`uint8`/`uint16`/`float32`) with GPU-side downsampling.
 
     Normalization is performed identically to training inside `AtlasV9Model.forward` via
     `vc_reader.transforms.Normalize` (no `/255` prescaling or `>> 8` bit truncation).
+
+    `tta` selects test-time augmentation:
+      - ``"none"``: single native view (default for low-level single-pass callers).
+      - ``"z_plus_side_2"``: native `+Z`-up view + whichever of `Y`-up / `X`-up has the smallest
+        predicted sheet-normal component (clearest side/edge-on view), fused with medoid-inlier
+        consensus (default for full-volume inference).
+      - ``"axis_up_3"``: all 3 cyclic axis-up views (`Z`, `Y`, `X`), fused with medoid-inlier consensus.
     """
+    if str(tta) not in TTA_MODES:
+        raise ValueError(f"Unsupported tta={tta!r}; expected one of {TTA_MODES}")
+
     side = int(ct_batch.shape[-1])
     x_raw = torch.from_numpy(np.ascontiguousarray(ct_batch)).to(device=device, non_blocking=True)
     if x_raw.dtype not in (torch.uint8, torch.float32):
@@ -180,25 +385,64 @@ def predict_tile_batch(
     x = x_raw.unsqueeze(1)
 
     amp_enabled = bool(use_bf16 and device.type == "cuda")
-    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-        out = model(x)
-
-    band_p = out["band"].float().sigmoid()[:, 0]  # (B, S, S, S)
-    Q = out["Q"].float()  # (B, 5, S, S, S)
-    if "base_96" in out and "phasor_delta_96" in out:
-        phi_96_ref = (out["base_96"].float() + out["phasor_delta_96"].float())[:, 0]
-        if "snap_192" in out:  # the sheet snap head corrects phi_192 only: carry its correction into the 96^3 phase
-            phi_96_ref = phi_96_ref + torch.nn.functional.avg_pool3d(out["snap_192"].float(), 2, 2)[:, 0]
-        phi_192 = out["phi_192"].float()[:, 0] if emit_tifxyz else None
-    elif "phi_192" in out:
-        phi_192 = out["phi_192"].float()[:, 0]
-        phi_96_ref = torch.nn.functional.avg_pool3d(phi_192[:, None], 2, 2)[:, 0]
+    if tta == "none":
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+            out = model(x)
+        band_p, Q, phi_192, phi_96_ref = _extract_view_fields(
+            out, side, need_phi_192=emit_tifxyz, align_phi_192=False
+        )
     else:
-        phi_96_raw = out["phi_96"].float()
-        phi_up = trilinear_upsample_3d(phi_96_raw, (side, side, side))
-        phi_al, c_cube, _ = align_phase_circular_3d(phi_up, band_p[:, None])
-        phi_192 = phi_al[:, 0] if emit_tifxyz else None
-        phi_96_ref = (phi_96_raw - c_cube.view(-1, 1, 1, 1, 1))[:, 0]
+        bsz = int(x.shape[0])
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+            out0 = model(x)
+        bp0, q0, p192_0, _ = _extract_view_fields(out0, side, need_phi_192=True, align_phi_192=True)
+        assert p192_0 is not None
+
+        if tta == "z_plus_side_2":
+            perms = [_select_side_perm(q0[bi], bp0[bi]) for bi in range(bsz)]
+            x_side = torch.stack([_apply_perm_3d(x[bi], perms[bi]) for bi in range(bsz)], dim=0)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                out1 = model(x_side)
+            bp1, q1, p192_1, _ = _extract_view_fields(out1, side, need_phi_192=True, align_phi_192=True)
+            assert p192_1 is not None
+
+            bp_fused_list, q_fused_list, p192_fused_list = [], [], []
+            for bi in range(bsz):
+                pm = perms[bi]
+                bp_f, q_f, p_f = _fuse_tta_views_single(
+                    [p192_0[bi], _inv_perm_3d(p192_1[bi], pm)],
+                    [bp0[bi], _inv_perm_3d(bp1[bi], pm)],
+                    [q0[bi], _inv_q5_perm(q1[bi], pm)],
+                )
+                bp_fused_list.append(bp_f)
+                q_fused_list.append(q_f)
+                p192_fused_list.append(p_f)
+        else:  # "axis_up_3"
+            x_y = _apply_perm_3d(x, _PERM_Y_UP)
+            x_x = _apply_perm_3d(x, _PERM_X_UP)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                out_y = model(x_y)
+                out_x = model(x_x)
+            bp_y, q_y, p192_y, _ = _extract_view_fields(out_y, side, need_phi_192=True, align_phi_192=True)
+            bp_x, q_x, p192_x, _ = _extract_view_fields(out_x, side, need_phi_192=True, align_phi_192=True)
+            assert p192_y is not None and p192_x is not None
+
+            bp_fused_list, q_fused_list, p192_fused_list = [], [], []
+            for bi in range(bsz):
+                bp_f, q_f, p_f = _fuse_tta_views_single(
+                    [p192_0[bi], _inv_perm_3d(p192_y[bi], _PERM_Y_UP), _inv_perm_3d(p192_x[bi], _PERM_X_UP)],
+                    [bp0[bi], _inv_perm_3d(bp_y[bi], _PERM_Y_UP), _inv_perm_3d(bp_x[bi], _PERM_X_UP)],
+                    [q0[bi], _inv_q5_perm(q_y[bi], _PERM_Y_UP), _inv_q5_perm(q_x[bi], _PERM_X_UP)],
+                )
+                bp_fused_list.append(bp_f)
+                q_fused_list.append(q_f)
+                p192_fused_list.append(p_f)
+
+        band_p = torch.stack(bp_fused_list, dim=0)
+        Q = torch.stack(q_fused_list, dim=0)
+        phi_192_full = torch.stack(p192_fused_list, dim=0)
+        phi_96_ref = torch.nn.functional.avg_pool3d(phi_192_full[:, None], 2, 2)[:, 0]
+        phi_192 = phi_192_full if emit_tifxyz else None
 
     # GPU-side compact projections
     bp_u8 = (band_p * 255.0).round().clamp(0.0, 255.0).to(torch.uint8)
@@ -945,6 +1189,7 @@ def _stage1_worker(
             use_bf16=not bool(cfg["fp32"]),
             q_half_res=q_half_res,
             emit_tifxyz=emit_tifxyz,
+            tta=str(cfg.get("tta", DEFAULT_TTA_MODE)),
         )
         band_u8_b = preds["band_u8"]
         band_96_u8_b = preds["band_96_u8"]
@@ -2157,6 +2402,7 @@ def run_volume_inference(
     use_raw_model: bool = False,
     vit_attention_mode: str | None = None,
     ct_norm: str | None = None,
+    tta: str = DEFAULT_TTA_MODE,
     emit_tifxyz: bool = True,
     tifxyz_step: int = 2,
     tifxyz_min_band: float = 0.25,
@@ -2190,6 +2436,8 @@ def run_volume_inference(
         raise ValueError(f"Unsupported phase_dtype={phase_dtype!r}")
     if ct_norm is not None and str(ct_norm) not in CT_NORM_MODES:
         raise ValueError(f"Unsupported ct_norm={ct_norm!r}; expected one of {CT_NORM_MODES}")
+    if str(tta) not in TTA_MODES:
+        raise ValueError(f"Unsupported tta={tta!r}; expected one of {TTA_MODES}")
 
     t_all = time.time()
     out_p = Path(out_dir)
@@ -2351,6 +2599,7 @@ def run_volume_inference(
         "compile_model": bool(compile_model),
         "vit_attention_mode": vit_attention_mode,
         "ct_norm": ct_norm,
+        "tta": str(tta),
         "fp32": bool(fp32),
         "side": int(side),
         "overlap": int(overlap),
@@ -2500,6 +2749,7 @@ def run_volume_inference(
         "tile_side": int(side),
         "tile_overlap": int(overlap),
         "tile_stride": int(stride),
+        "tta": str(tta),
         "stage1": s1_results,
         "band_merged_chunks": int(n_band_merged),
         "q_merged_chunks": int(n_q_merged),
@@ -2544,6 +2794,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
     p.add_argument("--vit-attention-mode", default=None, help="Override vit_attention_mode from checkpoint cfg")
     p.add_argument("--ct-norm", default=None, choices=CT_NORM_MODES, help="Override vc_reader CT normalization mode from checkpoint cfg")
+    p.add_argument("--tta", default=DEFAULT_TTA_MODE, choices=TTA_MODES, help="Test-time augmentation mode (z_plus_side_2 = default Z-up + clearest side axis up)")
     p.add_argument("--no-tifxyz", action="store_true", help="Skip per-cube tifxyz extraction")
     p.add_argument("--tifxyz-step", type=int, default=2, help="Voxel spacing for tifxyz contour grids (scale=1/step)")
     p.add_argument("--tifxyz-min-band", type=float, default=0.25, help="Minimum mean band prob to emit a tifxyz surface")
@@ -2592,6 +2843,7 @@ def main(argv: list[str] | None = None) -> None:
         use_raw_model=args.use_raw_model,
         vit_attention_mode=args.vit_attention_mode,
         ct_norm=args.ct_norm,
+        tta=args.tta,
         emit_tifxyz=not args.no_tifxyz,
         tifxyz_step=args.tifxyz_step,
         tifxyz_min_band=args.tifxyz_min_band,

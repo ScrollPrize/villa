@@ -120,21 +120,24 @@ class _AnalyticScrollModel(nn.Module):
         self.dummy = nn.Parameter(torch.zeros(1))
         self.tile_call = 0
 
-    def _locate_tile(self, ct_tile: np.ndarray) -> tuple[int, int, int]:
-        # Each non-zero voxel in true_ct encodes a unique hash; locate exact origin cleanly
+    def _locate_tile(self, ct_tile: np.ndarray) -> tuple[int, int, int, tuple[int, int, int]]:
+        # Each non-zero voxel in true_ct encodes a unique hash; locate exact origin & cyclic axis perm cleanly.
         d, h, w = self.true_ct.shape
         s = ct_tile.shape[0]
-        # Find first nonzero voxel inside ct_tile and match against candidate origins
         nz = np.argwhere(ct_tile > 0)
         assert len(nz) > 0
-        # Compare valid subblock against true_ct
-        for oz in range(0, d, 2):
-            for oy in range(0, h, 2):
-                for ox in range(0, w, 2):
-                    vd, vh, vw = min(s, d - oz), min(s, h - oy), min(s, w - ox)
-                    if np.array_equal(ct_tile[:vd, :vh, :vw], self.true_ct[oz:oz+vd, oy:oy+vh, ox:ox+vw]):
-                        if (vd == s or not ct_tile[vd:].any()) and (vh == s or not ct_tile[:, vh:].any()) and (vw == s or not ct_tile[:, :, vw:].any()):
-                            return (oz, oy, ox)
+        for perm in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+            inv_p = [0, 0, 0]
+            for new_ax, old_ax in enumerate(perm):
+                inv_p[old_ax] = new_ax
+            ct_unp = np.transpose(ct_tile, tuple(inv_p)) if perm != (0, 1, 2) else ct_tile
+            for oz in range(0, d, 2):
+                for oy in range(0, h, 2):
+                    for ox in range(0, w, 2):
+                        vd, vh, vw = min(s, d - oz), min(s, h - oy), min(s, w - ox)
+                        if np.array_equal(ct_unp[:vd, :vh, :vw], self.true_ct[oz:oz+vd, oy:oy+vh, ox:ox+vw]):
+                            if (vd == s or not ct_unp[vd:].any()) and (vh == s or not ct_unp[:, vh:].any()) and (vw == s or not ct_unp[:, :, vw:].any()):
+                                return (oz, oy, ox, perm)
         raise RuntimeError("Could not match synthetic tile origin")
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -145,12 +148,11 @@ class _AnalyticScrollModel(nn.Module):
         ct_u8 = ct_raw.astype(np.uint8, copy=False) if ct_raw.dtype == np.uint8 else np.rint(ct_raw).astype(np.uint8)
         bands, qs, b96s, d96s, p192s = [], [], [], [], []
         for bi in range(b):
-            oz, oy, ox = self._locate_tile(ct_u8[bi])
+            oz, oy, ox, perm = self._locate_tile(ct_u8[bi])
             vd, vh, vw = min(s, d - oz), min(s, h - oy), min(s, w - ox)
 
             bp = np.zeros((s, s, s), dtype=np.float32)
             bp[:vd, :vh, :vw] = self.true_band[oz:oz+vd, oy:oy+vh, ox:ox+vw]
-            # Convert prob -> logit safely
             bp_c = np.clip(bp, 1e-4, 1.0 - 1e-4)
             band_logit = np.log(bp_c / (1.0 - bp_c))
 
@@ -159,7 +161,6 @@ class _AnalyticScrollModel(nn.Module):
 
             phi = np.zeros((s, s, s), dtype=np.float32)
             phi[:vd, :vh, :vw] = self.true_phi[oz:oz+vd, oy:oy+vh, ox:ox+vw]
-            # Pad out-of-bounds smoothly by nearest edge so 2x down/up has no boundary jump
             if vd < s:
                 phi[vd:] = phi[vd - 1 : vd]
             if vh < s:
@@ -171,6 +172,19 @@ class _AnalyticScrollModel(nn.Module):
             sign = -1.0 if ((oz // 24 + oy // 24 + ox // 24) % 2 == 1) else 1.0
             offset = 3.7 * (oz // 24) - 2.3 * (oy // 24) + 5.1 * (ox // 24) + 0.35
             phi_tile = sign * phi + offset
+
+            if perm != (0, 1, 2):
+                band_logit = np.transpose(band_logit, perm).copy()
+                phi_tile = np.transpose(phi_tile, perm).copy()
+                # Transform Q tensor into permuted frame: M_new = R M_old R^T
+                qt = torch.from_numpy(q)
+                m_old = IV._q5_to_mat(qt)
+                r = torch.zeros((3, 3), dtype=torch.float32)
+                for new_ax, old_ax in enumerate(perm):
+                    r[new_ax, old_ax] = 1.0
+                m_new = torch.einsum("ia,abzyx,jb->ijzyx", r, m_old, r)
+                q = IV._apply_perm_3d(IV._mat_to_q5(m_new), perm).numpy()
+
             # Downsample to 96-equiv (s2^3) cleanly via box average (exact for linear/smooth fields)
             phi_s2 = phi_tile.reshape(s2, 2, s2, 2, s2, 2).mean(axis=(1, 3, 5))
             phi_up = torch.nn.functional.interpolate(
@@ -807,3 +821,68 @@ def test_load_atlas_checkpoint_with_sheet_snap_head_and_stored_phase(tmp_path):
     pre96 = (out["base_96"].float() + out["phasor_delta_96"].float())[0, 0]
     assert float(snap96.abs().max()) > 1e-3
     assert np.allclose(tile["phi_96"][0], (pre96 + snap96).numpy(), atol=1e-5)
+
+
+def test_default_z_plus_side_2_tta_equivariance_and_crack_consensus(tmp_path):
+    """Verify default CLI/API TTA mode (`z_plus_side_2`), side-axis selection, exact Q conjugation,
+    medoid-inlier rejection of +/-1 wrap crack jumps, and end-to-end tile batch TTA accuracy."""
+    assert IV.DEFAULT_TTA_MODE == "z_plus_side_2"
+    parsed = IV._parse_args(["--volume", "v.zarr", "--ckpt", "c.pt", "--out", "o"])
+    assert parsed.tta == "z_plus_side_2"
+
+    # 1) Exact Q conjugation equivariance under Y-up (1,2,0) and X-up (2,0,1)
+    n = torch.tensor([0.2, 0.85, -0.4873397], dtype=torch.float32)
+    n = n / n.norm()
+    m_true = torch.outer(n, n) - torch.eye(3) / 3.0
+    q5_true = IV._mat_to_q5(m_true[:, :, None, None, None].expand(3, 3, 16, 16, 16))
+    bp_ones = torch.ones((16, 16, 16), dtype=torch.float32)
+    # |ny|=0.85 > |nx|=0.49 -> clearest side axis is X-up (2,0,1)
+    assert IV._select_side_perm(q5_true, bp_ones) == (2, 0, 1)
+    n2 = torch.tensor([0.1, 0.2, 0.9746794], dtype=torch.float32)
+    q5_x = IV._mat_to_q5((torch.outer(n2, n2) - torch.eye(3) / 3.0)[:, :, None, None, None].expand(3, 3, 16, 16, 16))
+    # |ny|=0.2 < |nx|=0.97 -> clearest side axis is Y-up (1,2,0)
+    assert IV._select_side_perm(q5_x, bp_ones) == (1, 2, 0)
+
+    for perm in ((1, 2, 0), (2, 0, 1)):
+        r = torch.zeros((3, 3), dtype=torch.float32)
+        for new_ax, old_ax in enumerate(perm):
+            r[new_ax, old_ax] = 1.0
+        n_g = r @ n
+        q5_g = IV._mat_to_q5((torch.outer(n_g, n_g) - torch.eye(3) / 3.0)[:, :, None, None, None].expand(3, 3, 16, 16, 16))
+        q5_inv = IV._inv_q5_perm(q5_g, perm)
+        assert float((q5_inv - q5_true).abs().max()) < 1e-6
+
+    # 2) Medoid-inlier consensus must NEVER smear a +/-1 wrap jump across a crack into k+0.5!
+    zz, yy, xx = torch.meshgrid(
+        torch.arange(16, dtype=torch.float32),
+        torch.arange(16, dtype=torch.float32),
+        torch.arange(16, dtype=torch.float32),
+        indexing="ij",
+    )
+    phi_clean = 0.25 * xx
+    bp_syn = torch.exp(-0.5 * (torch.sin(math.pi * phi_clean) / 0.20) ** 2)
+    phi_v0 = phi_clean.clone()
+    phi_v1 = phi_clean + 0.01
+    phi_v2 = phi_clean.clone()
+    # View 2 shifts by +1.0 wrap on half the cube (simulating a crack jump)
+    phi_v2[:, :, 8:] += 1.0
+    _, _, phi_fused = IV._fuse_tta_views_single(
+        [phi_v0, phi_v1, phi_v2],
+        [bp_syn, bp_syn, bp_syn],
+        [q5_true, q5_true, q5_true],
+    )
+    # Everywhere (including x>=8 where v2 jumped by +1.0), fused phase must stay locked to consensus (~0.005), NOT +0.33!
+    assert float((phi_fused - phi_clean).abs().max()) < 0.02
+
+    # 3) End-to-end predict_tile_batch with tta="z_plus_side_2" and "axis_up_3" matches analytic ground truth
+    zpath, ct, fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, (32, 32, 32))
+    model = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
+    for mode in ("z_plus_side_2", "axis_up_3"):
+        out = IV.predict_tile_batch(model, ct[None], torch.device("cpu"), use_bf16=False, q_half_res=False, emit_tifxyz=True, tta=mode)
+        assert float(np.abs(out["Q"][0][:, fg] - Q_true[:, fg]).max()) < 1e-4
+        assert float(np.abs(out["band_u8"][0, fg].astype(np.float32) / 255.0 - band_true[fg]).max()) < 0.015
+        p_fg = out["phi_192_f16"][0, fg].astype(np.float32)
+        t_fg = phi_true[fg]
+        sgn = 1.0 if float(np.corrcoef(p_fg, t_fg)[0, 1]) >= 0 else -1.0
+        df = sgn * p_fg - t_fg
+        assert float(np.abs(df - np.median(df)).max()) < 0.05
