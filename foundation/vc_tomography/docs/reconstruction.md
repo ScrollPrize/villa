@@ -102,11 +102,14 @@ and reduced darks and flats in `DIR/cal`. It checks the master, frame count, rem
 options before reuse. `--share-detector-with MASTER` enables a shared cubic map for independent helices.
 Sharpness weighting is `auto` as for a pair: the blur field is measured from the scan's raw flats at full
 resolution, and a weak fit leaves weighting off. With a projection store's flats or reduced or binned frames it is
-off (asked for explicitly there, it is refused). Use `--set exposure_arc=auto` to correct rotational exposure blur.
+off (asked for explicitly there, it is refused). Rotational exposure correction defaults to `auto` in corrected
+mode. It uses the recorded exposure fraction when available and leaves scans without it unchanged.
 Measured views use a symmetric inverse box filter with second differences adjusted for each slice's
 unwrapped angular spacings. The filter leaves a ray unchanged near either endpoint, across missing
 measurements, when a tap has zero support, or when a step differs from nominal by 50% or more.
-This is a local approximation for nearly uniform motion. It can amplify noise. The default is off. Quick slice uses the observable detector map for a single helix.
+This is a local approximation for nearly uniform motion. It can amplify noise. Use `--set exposure_arc=0`
+to disable it, for example when a downstream model already integrates over the exposure.
+Quick slice uses the observable detector map for a single helix.
 Use `--map-order 0` to disable the map or `--map-order 3` for a cubic fit. Quick slice measures row timing
 automatically. Use `--row-time-us` to override it or `--row-time-us 0` to disable correction.
 Measured on a tile of BM18's 1.7 um mosaic (81 400 frames of 1480 x 2528) from
@@ -252,7 +255,7 @@ changed with `--set paganin.delta_beta=500`.
 | `angle_interp` | `views` | `views`: every projection backprojected at its own measured angle. `nearest`: projections binned to one turn. |
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
-| `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. |
+| `exposure_arc` | `auto` | Deconvolve the recorded fraction of a rotation step per exposure, if known. Set a fraction explicitly or use `0` to disable. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. Legacy reference mode keeps this off. |
 | `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam. Set to `0` to disable brightness matching |
 | `quadratic_overlap` | `true` | correct column-dependent transmission differences in helical HA/TA and exposure-weighted mosaic overlaps |
 | `motion_3d` | `true` | estimate residual geometry from the current HA/TA acquisition for measured-view FBP |

@@ -31,6 +31,32 @@ def standalone_tile(tmp_path):
     return master, cal, axis
 
 
+def test_tile_exposure_defaults_to_recorded_fraction(standalone_tile):
+    import h5py
+    import json
+    from vc_tomography import _core
+    from vc_tomography.recon import DEFAULTS, update_params
+
+    master, cal, _ = standalone_tile
+
+    def tile(*settings):
+        params = json.loads(_core.parse_settings(list(settings)))
+        return M.tile_reconstructor(master, cal, "T0", params=params, device="cpu", log=None)[0]
+
+    assert DEFAULTS["exposure_arc"] == "auto"
+    assert tile().info["exposure_arc_bins"] == 0
+    with h5py.File(master, "a") as h:
+        h["1.1/technique/scan/scan_type"] = "CONTINUOUS"
+        h["4.1/measurement/mrsrot_delta"] = np.full(128, 0.9 * 360 / 64)
+        h["4.1/measurement/mrsrot_period"] = np.full(128, 360 / 64)
+    assert tile().info["exposure_arc_bins"] == pytest.approx(.9)
+    assert tile("exposure_arc=0").info["exposure_arc_bins"] == 0
+    assert tile("exposure_arc=0.5").info["exposure_arc_bins"] == pytest.approx(.5)
+    legacy = update_params(DEFAULTS, {"mode": "legacy_reference"})
+    assert legacy["exposure_arc"] == 0
+    assert update_params(legacy, {"mode": "corrected"})["exposure_arc"] == "auto"
+
+
 def test_tile_uses_requested_arc_and_sharpness(standalone_tile):
     master, cal, _ = standalone_tile
     params = dict(angle_interp="nearest", exposure_arc=.85, sharpness_weighting=[.01, 0, 0, .01, 0, 0])

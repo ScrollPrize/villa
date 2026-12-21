@@ -501,7 +501,14 @@ The scans are master files or scan directories, in the order of the geometry cal
   `sharpness_weighting=auto`);
 - the placement of every scan in the merged frame, from the geometry.
 
-It writes `calibration_arrays.bin` and `calibration.json` to `CAL`. Use `CAL` as the reconstruction's
+For `sharpness_weighting=auto`, check `details.detector_blur` in `calibration.json`. The fitted
+coefficients are stored in `measured`. The accepted `field` stays empty unless the fit reduces the
+noise spectrum RMS by more than 3% (`rms_fit < 0.97 * rms_none`) and predicts at least 0.5 pixel
+of horizontal blur at a detector corner. An empty field disables the weighting. Standard FBP uses
+an accepted field to favor sharper measurements of the same ray at high frequencies. The mosaic
+canvas performs its own overlap weighting and skips this step.
+
+Intensity calibration writes `calibration_arrays.bin` and `calibration.json` to `CAL`. Use `CAL` as the reconstruction's
 `--cache_dir`, and put `geometry.json` in the same folder (or pass `--set geometry=FILE`). The cache is keyed
 by a fingerprint of the acquisition; an existing cache of the same acquisition is reused, and only the parts that
 changed are recomputed.

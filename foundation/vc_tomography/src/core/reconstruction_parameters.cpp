@@ -36,7 +36,8 @@ Json reference_chain() {
 }
 
 // the parameters every mode shares the values of, in order (mode, filters and the calibration keys aside)
-Json shared(const char* backprojector, const char* x_interp, const char* z_interp, const char* angle_interp, const char* sharpness_weighting, bool beam_divergence) {
+Json shared(const char* backprojector, const char* x_interp, const char* z_interp, const char* angle_interp,
+            const Json& exposure_arc, const char* sharpness_weighting, bool beam_divergence) {
     return Json::dict()
         .set("margin", whole(-1))
         .set("n_grid", whole(0))
@@ -57,7 +58,7 @@ Json shared(const char* backprojector, const char* x_interp, const char* z_inter
         .set("x_interp", text(x_interp))
         .set("z_interp", text(z_interp))
         .set("angle_interp", text(angle_interp))
-        .set("exposure_arc", num(0.0))
+        .set("exposure_arc", exposure_arc)
         .set("angle_subset", text(""))
         .set("angle_bin", whole(1))
         .set("noise_split", text(""))
@@ -69,13 +70,13 @@ Json shared(const char* backprojector, const char* x_interp, const char* z_inter
 
 Json defaults_json() {
     Json d = Json::dict().set("mode", text("corrected")).set("filters", Json::list());
-    for (auto& kv : shared("fbp", "sinc", "lanczos8", "views", "auto", true).object) d.object.push_back(kv);
+    for (auto& kv : shared("fbp", "sinc", "lanczos8", "views", text("auto"), "auto", true).object) d.object.push_back(kv);
     return d.set("quadratic_overlap", Json::of_bool(true)).set("motion_3d", Json::of_bool(true)).set("geometry", text("")).set("row_time_us", text(""));
 }
 
 Json legacy_json() {
     Json d = Json::dict().set("filters", reference_chain());
-    for (auto& kv : shared("ghbp", "linear", "linear", "linear", "", false).object) d.object.push_back(kv);
+    for (auto& kv : shared("ghbp", "linear", "linear", "linear", num(0.0), "", false).object) d.object.push_back(kv);
     return d.set("quadratic_overlap", Json::of_bool(false)).set("motion_3d", Json::of_bool(false));
 }
 
@@ -324,7 +325,7 @@ std::string mode_conventions(const std::string& mode) {
         .set("angular_gridding", text("angle_interp (views by default: a sinogram row per projection, each at its measured angle; nearest: one bin of one turn, the "
                                       "bin's mean measured angle; ghbp and linear: two-bin splat)"))
         .set("motion_3d", text("validated per-slice geometry from an HA/TA pair's overlap and texture, for measured-view FBP"))
-        .set("exposure_arc", text("off by default; exposure_arc=auto deconvolves the scan's recorded arc along the angle"))
+        .set("exposure_arc", text("auto by default (deconvolve the recorded exposure arc when known), 0 disables correction"))
         .set("beam", text("beam_divergence (on by default): fbp backprojects along the diverging rays of the geometry calibration's fan, in the slice (not along "
                           "the axis); a calibration without a source distance, the other backprojectors and beam_divergence=off: parallel"))
         .text();
@@ -365,7 +366,7 @@ std::string parse_settings(const std::vector<std::string>& items) {
         if (d->is(Json::Bool)) {
             const std::string l = lower(v);
             out.put(k, Json::of_bool(l == "1" || l == "true" || l == "yes" || l == "on"));
-        } else if (d->is(Json::Number) && real_of(v, x)) {
+        } else if ((d->is(Json::Number) || k == "exposure_arc") && real_of(v, x)) {
             if (d->whole && x != std::floor(x)) throw Error("--set " + k + ": a whole number, not '" + v + "'");
             out.put(k, d->whole ? whole(static_cast<long long>(x)) : num(x));
         } else {

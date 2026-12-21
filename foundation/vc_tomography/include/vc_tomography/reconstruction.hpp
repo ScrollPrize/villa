@@ -27,7 +27,7 @@
 //                        FBP runs. ChunkDebug::motion_3d reports the fit used or the reason for fallback.
 //   sharpness_weighting  "auto" (default: the intensity calibration's blur field, none if nothing significant) |
 //                        "off" | "a11:a12:a21:a22:c1:c2"
-//   exposure_arc         0 (default) | "auto" (the scan's recorded fraction) | a fraction
+//   exposure_arc         "auto" (default: recorded fraction, 0 if unknown) | 0 (off) | a fraction
 //                        Measured views use nonperiodic differences at each slice's angular spacings.
 //   beam_divergence      true (default) | false. The geometry calibration states the beam's divergence where the
 //                        record gives the source's distance (its layout's fan). With it the exact backprojector
