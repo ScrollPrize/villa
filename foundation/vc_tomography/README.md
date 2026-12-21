@@ -17,6 +17,8 @@ directly to calibrated measurements and check the fit on excluded exposures.
 The [persistent Gaussian field](docs/projector.md#persistent-sampled-gaussian-fields)
 keeps parameters and optimizer state on the CPU or GPU across updates. It accepts
 custom loss gradients and supports independent amplitude and geometry updates.
+A [directional total-variation penalty](docs/projector.md#smooth-along-sheets-not-across-them) smooths a voxel
+volume along its local layering and only weakly across it.
 For nearly parallel beams, opt into [Fourier projection](docs/projector.md#fourier-projection-for-nearly-parallel-beams)
 or [a calibrated single-pass estimate](docs/projector.md#a-calibrated-single-pass-estimate).
 The direct estimator can [balance two scans by prediction error](docs/projector.md#balance-the-two-scans-by-prediction-error),

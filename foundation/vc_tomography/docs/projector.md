@@ -1136,6 +1136,98 @@ Widths below 0.45 are unsupported in this mode. Oversampled radial lines
 and axial interpolation can cost more than sampled projection on wide
 detectors, so measure throughput on the intended field of view.
 
+### Directional Huber total variation
+
+[DirectionalTV](../include/vc_tomography/directional_tv.hpp) is a Huber total-variation penalty on a voxel
+volume that follows the local layering. It finds the sheet normal at every voxel from the 3D structure tensor,
+then allows a stronger penalty along a sheet than across it. Check gap contrast on independent data because
+uncertain orientations can still smooth across a gap. It runs on the CPU (OpenMP) and on CUDA with the same
+kernels, holds its arrays on one device, and takes device arrays (for example torch CUDA tensors) in place.
+
+```python
+import numpy as np
+from vc_tomography.regularization import DirectionalTV, DirectionalTVWeights
+
+volume = np.random.default_rng(0).random((25, 256, 256), dtype=np.float32)   # z, y, x
+tv = DirectionalTV(volume.shape, device="auto")
+tv.orient(volume, gradient_sigma=0.8, integration_sigma=1.6, floor=1e-5)
+weights = DirectionalTVWeights(tangent=1e-3, normal=1e-4, isotropic=1e-4, huber=2e-3)
+
+value = tv.value(volume, weights)
+gradient = np.empty_like(volume)
+tv.gradient_into(volume, gradient, weights)             # returns the value too
+smoothed = np.empty_like(volume)
+tv.prox_into(volume, smoothed, 1.0, weights, iterations=8, positive=True)
+normals, confidence = tv.orientation()                  # int8 [z, y, x, 3] (127 is one), uint8 (255 is one)
+```
+
+For a direct ray plan with `xy_bin=1`, `plan.normal_projection(w, normals)`
+integrates a float32 voxel weight times the squared cosine between the
+ray and the normal. This uses the same interpolation and detector and
+exposure samples as `plan.forward(w)`. The components point along increasing
+array X, Y and Z indices. The operator normalizes each packed vector,
+treats either sign identically and gives a zero vector zero contribution.
+With zero weights at undefined normals, subtract the result from
+`plan.forward(w)` to get the complementary grazing exposure. The C++
+method uses device-resident pointers on CUDA. Python stages the arrays
+from host memory.
+
+`orient` smooths the volume with a Gaussian of `gradient_sigma` voxels, takes the gradient at the centre of
+every 2 × 2 × 2 cell, averages its six products with a Gaussian of `integration_sigma`, and stores the
+eigenvector of the largest eigenvalue as the normal `n`, with the confidence
+`c = (μ1 − μ2) / (μ1 + μ2 + floor)` of the two largest eigenvalues. `floor` is in squared volume units per
+voxel² and keeps flat, noisy regions at low confidence. The field takes 4 bytes per voxel and is computed in
+blocks of rows; it does not depend on the block size.
+
+The penalty is
+
+```text
+R(u) = Σ voxels ((1 − c)·isotropic + c·normal) · H(|∇u|)  +  Σ cells c · max(tangent − normal, 0) · H(|G − (G·n) n|)
+```
+
+where `∇u` are forward differences, `G` is the gradient at the centre of a cell and `H(t)` is `t²/(2·huber)`
+up to `huber` and `t − huber/2` beyond. Where the field is not confident the penalty falls back to the
+`isotropic` weight. Without a field, or with the three weights equal, it is plain isotropic Huber-TV.
+`difference_scale` in the constructor multiplies the x, y and z differences, for anisotropic voxels.
+
+`gradient_into` gives the gradient to add to a data term's voxel gradient. `prox_into` solves
+`argmin_u ½|u − volume|² + step·R(u)`, optionally with `u ≥ 0`, by accelerated projected gradient steps; it
+needs two more volumes of scratch, which `release_scratch()` returns. Orient once on the starting volume, or
+again as the reconstruction changes; the weights and the field are independent of each other.
+
+On a 25 × 6,528 × 3,456 slab (564 million voxels) on an RTX 5090, `orient` takes 0.34 s, one gradient 0.04 s
+and eight proximal iterations 0.38 s.
+
+#### Use a fixed field during joint reconstruction
+
+Pass both `tv` and `tv_weights` to select accelerated proximal updates on a contiguous voxel slab.
+Create the operator on the same device as the scans and orient it from a training-only volume.
+
+```python
+from vc_tomography import projector as P
+
+tv = DirectionalTV(start.shape, device=train_scans[0].plan.device)
+tv.orient(start, gradient_sigma=.8, integration_sigma=2.5, floor=1e-5)
+fit = P.joint_reconstruct(train_scans, initial_volume=start, iterations=12,
+                          ramp_limit=512, gram_steps=6, gram_rank=3, gram_tiles=(2, 3),
+                          tv=tv, tv_weights=weights, prox_iterations=8, positive=True)
+```
+
+In C++, pass a `projection::JointProximal prox{tv, weights, 8, true}` to
+`projection::joint_reconstruct(scans, options, &prox)`. The caller owns the TV operator.
+Omitting the proximal options preserves unconstrained CGLS. With zero TV weights the proximal
+path retains its own step rule and optional nonnegativity constraint.
+
+At the FISTA extrapolation point `y`, let `g = Aᵀ W (b − A y) − ridge (y − start)` and
+`z = M g`, with M the identity, ramp or local Gram filter. Use the quadratic line minimum
+`α = (gᵀ z) / (‖√W A z‖² + ridge ‖z‖²)` and apply the Euclidean prox to `y + α z` with step
+one. A zero gradient skips the data update. The TV weights specify shrinkage per outer step in
+volume units. Only the data direction is preconditioned, so standard fixed-step FISTA convergence
+guarantees do not apply. Each iteration uses two forward projections and one adjoint. A requested
+checkpoint or the last step reprojects the accepted density for its reported training RMS.
+The prox reuses the filtered direction and, when it holds at least one volume, the detector
+residual as workspaces. Each available workspace saves one volume of temporary storage.
+
 ### Fourier projection for nearly parallel beams
 
 The default projector traces individual rays. On a wide, shallow slab the cost

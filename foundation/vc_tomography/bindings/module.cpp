@@ -1108,6 +1108,7 @@ void bind_projection_cache(nb::module_& m);
 void bind_notebook(nb::module_& m);
 void bind_projector(nb::module_& m);
 void bind_gaussian_field(nb::module_& m);
+void bind_directional_tv(nb::module_& m);  // bindings/directional_tv_bindings.cpp
 void bind_geometry(nb::module_& m);  // bindings/geometry_bindings.cpp
 void bind_geometry_calibration(nb::module_& m);  // bindings/geometry_calibration_bindings.cpp
 void bind_scan(nb::module_& m);  // bindings/scan_bindings.cpp
@@ -1127,6 +1128,7 @@ NB_MODULE(_core, m) {
     bind_notebook(m);
     bind_geometry(m);
     bind_geometry_calibration(m);
+    bind_directional_tv(m);
     bind_projector(m);
     bind_gaussian_field(m);
     bind_scan(m);
