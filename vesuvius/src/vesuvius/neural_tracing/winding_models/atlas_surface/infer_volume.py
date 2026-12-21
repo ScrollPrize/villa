@@ -88,6 +88,8 @@ from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsa
 _SPILL_CODEC = {"id": "blosc", "cname": "zstd", "clevel": 1, "shuffle": 1}
 _PHASE_TILE_MAGIC = b"AP97"
 _SPILL_FLD_MAGIC = b"AFL1"
+_SPILL_PH2_MAGIC = b"AFL2"
+_PHASE_CONSENSUS_TOL = 0.35
 _Q_CHANNEL_NAMES = ("Q_zz", "Q_yy", "Q_zy", "Q_zx", "Q_yx")
 TTA_MODES = ("none", "z_plus_side_2", "axis_up_3")
 DEFAULT_TTA_MODE = "z_plus_side_2"
@@ -639,13 +641,75 @@ def _load_phase_tile(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return p32, (bu8.astype(np.float32) / 255.0), (fu8 > 0)
 
 
+def _accumulate_phase_consensus_2slot(
+    num1: np.ndarray,
+    w1: np.ndarray,
+    num2: np.ndarray,
+    w2: np.ndarray,
+    val: np.ndarray,
+    wt: np.ndarray,
+    *,
+    tol: float = _PHASE_CONSENSUS_TOL,
+) -> None:
+    """Streaming 2-cluster weighted inlier-consensus phase accumulator (in-place).
+
+    Where overlapping tiles agree within `tol` wraps, all weight lands in slot 1 (identical
+    to raised-cosine linear blending). Where tiles split across a crack (`k` vs `k+1`),
+    they accumulate in separate slots so finalization selects the higher-weight cluster
+    instead of smearing into a half-wrap `k+0.5` artifact.
+    """
+    pos = wt > 0.0
+    if not pos.any():
+        return
+    has1 = w1 > 0.0
+    has2 = w2 > 0.0
+    m1 = np.divide(num1, w1, out=np.zeros_like(num1), where=has1)
+    to1 = pos & ((~has1) | (np.abs(val - m1) < tol))
+    rem = pos & (~to1)
+    if to1.any():
+        num1[to1] += val[to1] * wt[to1]
+        w1[to1] += wt[to1]
+    if not rem.any():
+        return
+    m2 = np.divide(num2, w2, out=np.zeros_like(num2), where=has2)
+    to2 = rem & ((~has2) | (np.abs(val - m2) < tol))
+    if to2.any():
+        num2[to2] += val[to2] * wt[to2]
+        w2[to2] += wt[to2]
+    rem3 = rem & (~to2)
+    if rem3.any():
+        rep1 = rem3 & (w1 <= w2) & (wt > w1)
+        rep2 = rem3 & (w2 < w1) & (wt > w2)
+        if rep1.any():
+            num1[rep1] = val[rep1] * wt[rep1]
+            w1[rep1] = wt[rep1]
+        if rep2.any():
+            num2[rep2] = val[rep2] * wt[rep2]
+            w2[rep2] = wt[rep2]
+
+
+def _resolve_phase_consensus_2slot(
+    num1: np.ndarray,
+    w1: np.ndarray,
+    num2: np.ndarray,
+    w2: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select the higher-weight consensus cluster at every voxel."""
+    use2 = w2 > w1
+    if not use2.any():
+        return num1, w1
+    return np.where(use2, num2, num1), np.where(use2, w2, w1)
+
+
 def _save_field_spill(
     path: Path,
     num: np.ndarray,
     w_den: np.ndarray,
     fg_mask: np.ndarray,
+    num2: np.ndarray | None = None,
+    w_den2: np.ndarray | None = None,
 ) -> None:
-    """Write a zstd-compressed partial chunk `(num: (C,D,H,W) or (D,H,W), w_den: (D,H,W), fg: (D,H,W))`."""
+    """Write a zstd-compressed partial chunk `(num, w_den, fg[, num2, w_den2])`."""
     n32 = np.ascontiguousarray(num, dtype=np.float32)
     w32 = np.ascontiguousarray(w_den, dtype=np.float32)
     f8 = np.ascontiguousarray(fg_mask, dtype=np.uint8)
@@ -657,32 +721,61 @@ def _save_field_spill(
     cn = compress_bytes(n32, _SPILL_CODEC, itemsize=4)
     cw = compress_bytes(w32, _SPILL_CODEC, itemsize=4)
     cf = compress_bytes(f8, _SPILL_CODEC, itemsize=1)
-    hdr = struct.pack("<4sIIIIQQQ", _SPILL_FLD_MAGIC, c, d, h, w, len(cn), len(cw), len(cf))
     tmp = path.with_suffix(".tmp")
-    with open(tmp, "wb") as f:
-        f.write(hdr)
-        f.write(cn)
-        f.write(cw)
-        f.write(cf)
+    if num2 is not None and w_den2 is not None:
+        n2_32 = np.ascontiguousarray(num2, dtype=np.float32)
+        w2_32 = np.ascontiguousarray(w_den2, dtype=np.float32)
+        cn2 = compress_bytes(n2_32, _SPILL_CODEC, itemsize=4)
+        cw2 = compress_bytes(w2_32, _SPILL_CODEC, itemsize=4)
+        hdr = struct.pack(
+            "<4sIIIIQQQQQ", _SPILL_PH2_MAGIC, c, d, h, w, len(cn), len(cw), len(cf), len(cn2), len(cw2)
+        )
+        with open(tmp, "wb") as f:
+            f.write(hdr)
+            f.write(cn)
+            f.write(cw)
+            f.write(cf)
+            f.write(cn2)
+            f.write(cw2)
+    else:
+        hdr = struct.pack("<4sIIIIQQQ", _SPILL_FLD_MAGIC, c, d, h, w, len(cn), len(cw), len(cf))
+        with open(tmp, "wb") as f:
+            f.write(hdr)
+            f.write(cn)
+            f.write(cw)
+            f.write(cf)
     os.replace(tmp, path)
 
 
-def _load_field_spill(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _load_field_spill(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     with open(path, "rb") as f:
-        hdr = f.read(44)
-        magic, c, d, h, w, ln, lw, lf = struct.unpack("<4sIIIIQQQ", hdr)
-        if magic != _SPILL_FLD_MAGIC:
+        magic = f.read(4)
+        if magic == _SPILL_FLD_MAGIC:
+            c, d, h, w, ln, lw, lf = struct.unpack("<IIIIQQQ", f.read(40))
+            cn = f.read(ln)
+            cw = f.read(lw)
+            cf = f.read(lf)
+            cn2 = cw2 = None
+        elif magic == _SPILL_PH2_MAGIC:
+            c, d, h, w, ln, lw, lf, ln2, lw2 = struct.unpack("<IIIIQQQQQ", f.read(56))
+            cn = f.read(ln)
+            cw = f.read(lw)
+            cf = f.read(lf)
+            cn2 = f.read(ln2)
+            cw2 = f.read(lw2)
+        else:
             raise RuntimeError(f"Corrupt field spill header in {path}")
-        cn = f.read(ln)
-        cw = f.read(lw)
-        cf = f.read(lf)
     n = d * h * w
     n_elems = (c * n) if c > 0 else n
     n_shape = (c, d, h, w) if c > 0 else (d, h, w)
     n32 = np.frombuffer(decompress_bytes(cn, _SPILL_CODEC, n_elems * 4), dtype=np.float32).reshape(n_shape).copy()
     w32 = np.frombuffer(decompress_bytes(cw, _SPILL_CODEC, n * 4), dtype=np.float32).reshape(d, h, w).copy()
     f8 = np.frombuffer(decompress_bytes(cf, _SPILL_CODEC, n), dtype=np.uint8).reshape(d, h, w) > 0
-    return n32, w32, f8
+    if cn2 is not None and cw2 is not None:
+        n2_32 = np.frombuffer(decompress_bytes(cn2, _SPILL_CODEC, n * 4), dtype=np.float32).reshape(d, h, w).copy()
+        w2_32 = np.frombuffer(decompress_bytes(cw2, _SPILL_CODEC, n * 4), dtype=np.float32).reshape(d, h, w).copy()
+        return n32, w32, f8, n2_32, w2_32
+    return n32, w32, f8, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -775,6 +868,7 @@ class BoundedFieldAccumulator:
         spill_ext: str,
         worker_id: int,
         max_ram_chunks: int = 48,
+        consensus_phase_tol: float | None = None,
     ):
         self.out_shape = out_shape
         self.chunk_size = int(chunk_size)
@@ -786,6 +880,9 @@ class BoundedFieldAccumulator:
         self.spill_ext = str(spill_ext)
         self.worker_id = int(worker_id)
         self.max_ram_chunks = max(1, int(max_ram_chunks))
+        self.consensus_phase_tol = float(consensus_phase_tol) if consensus_phase_tol is not None else None
+        if self.consensus_phase_tol is not None and self.channels != 0:
+            raise ValueError("consensus_phase_tol is only supported for scalar phase fields (channels=0)")
         self._active: OrderedDict[tuple[int, int, int], list[np.ndarray]] = OrderedDict()
         self._spilled_once: set[tuple[int, int, int]] = set()
         self._spill_seq = 0
@@ -796,7 +893,10 @@ class BoundedFieldAccumulator:
         self._spill_seq += 1
         cz, cy, cx = ckey
         out_p = self.spill_dir / f"c_{cz:04d}_{cy:04d}_{cx:04d}.w{self.worker_id}_{self._spill_seq:06d}.{self.spill_ext}"
-        _save_field_spill(out_p, bufs[0], bufs[1], bufs[2])
+        if self.consensus_phase_tol is not None:
+            _save_field_spill(out_p, bufs[0], bufs[1], bufs[2], bufs[3], bufs[4])
+        else:
+            _save_field_spill(out_p, bufs[0], bufs[1], bufs[2])
         self._spilled_once.add(ckey)
         self.n_spills += 1
 
@@ -806,7 +906,11 @@ class BoundedFieldAccumulator:
         if rem <= 0 and ckey in self._active:
             bufs_done = self._active.pop(ckey)
             if (ckey not in self.shared_chunks) and (ckey not in self._spilled_once):
-                self.finalize_fn(ckey, bufs_done[0], bufs_done[1], bufs_done[2])
+                if self.consensus_phase_tol is not None:
+                    p_num, w_den = _resolve_phase_consensus_2slot(bufs_done[0], bufs_done[1], bufs_done[3], bufs_done[4])
+                    self.finalize_fn(ckey, p_num, w_den, bufs_done[2])
+                else:
+                    self.finalize_fn(ckey, bufs_done[0], bufs_done[1], bufs_done[2])
                 self.n_direct_writes += 1
             else:
                 self._spill_chunk(ckey, bufs_done)
@@ -842,11 +946,20 @@ class BoundedFieldAccumulator:
                     ev_key, ev_bufs = self._active.popitem(last=False)
                     self._spill_chunk(ev_key, ev_bufs)
                 nshape = (self.channels, *cshape) if self.channels > 0 else cshape
-                self._active[ckey] = [
-                    np.zeros(nshape, dtype=np.float32),
-                    np.zeros(cshape, dtype=np.float32),
-                    np.zeros(cshape, dtype=bool),
-                ]
+                if self.consensus_phase_tol is not None:
+                    self._active[ckey] = [
+                        np.zeros(cshape, dtype=np.float32),
+                        np.zeros(cshape, dtype=np.float32),
+                        np.zeros(cshape, dtype=bool),
+                        np.zeros(cshape, dtype=np.float32),
+                        np.zeros(cshape, dtype=np.float32),
+                    ]
+                else:
+                    self._active[ckey] = [
+                        np.zeros(nshape, dtype=np.float32),
+                        np.zeros(cshape, dtype=np.float32),
+                        np.zeros(cshape, dtype=bool),
+                    ]
             else:
                 self._active.move_to_end(ckey)
 
@@ -855,11 +968,22 @@ class BoundedFieldAccumulator:
             c_sl = tuple(slice(ov_lo[a] - lo[a], ov_hi[a] - lo[a]) for a in range(3))
 
             wt = w_v[t_sl]
-            if self.channels > 0:
+            if self.consensus_phase_tol is not None:
+                _accumulate_phase_consensus_2slot(
+                    bufs[0][c_sl],
+                    bufs[1][c_sl],
+                    bufs[3][c_sl],
+                    bufs[4][c_sl],
+                    val_v[t_sl],
+                    wt,
+                    tol=self.consensus_phase_tol,
+                )
+            elif self.channels > 0:
                 bufs[0][(slice(None), *c_sl)] += wt[None] * val_v[(slice(None), *t_sl)]
+                bufs[1][c_sl] += wt
             else:
                 bufs[0][c_sl] += wt * val_v[t_sl]
-            bufs[1][c_sl] += wt
+                bufs[1][c_sl] += wt
             bufs[2][c_sl] |= fg_v[t_sl]
             self._finish_if_ready(ckey)
 
@@ -886,12 +1010,24 @@ def _merge_spilled_field_chunks(
 
     def _run_one(item: tuple[tuple[int, int, int], list[Path]]) -> int:
         ckey, plist = item
-        n_acc, w_acc, f_acc = _load_field_spill(plist[0])
+        n_acc, w_acc, f_acc, n2_acc, w2_acc = _load_field_spill(plist[0])
+        is_ph2 = (n2_acc is not None) and (w2_acc is not None)
         for pp in plist[1:]:
-            ni, wi, fi = _load_field_spill(pp)
-            n_acc += ni
-            w_acc += wi
+            ni, wi, fi, n2i, w2i = _load_field_spill(pp)
+            if is_ph2:
+                assert n2_acc is not None and w2_acc is not None
+                m1 = np.divide(ni, wi, out=np.zeros_like(ni), where=(wi > 0.0))
+                _accumulate_phase_consensus_2slot(n_acc, w_acc, n2_acc, w2_acc, m1, wi)
+                if n2i is not None and w2i is not None:
+                    m2 = np.divide(n2i, w2i, out=np.zeros_like(n2i), where=(w2i > 0.0))
+                    _accumulate_phase_consensus_2slot(n_acc, w_acc, n2_acc, w2_acc, m2, w2i)
+            else:
+                n_acc += ni
+                w_acc += wi
             f_acc |= fi
+        if is_ph2:
+            assert n2_acc is not None and w2_acc is not None
+            n_acc, w_acc = _resolve_phase_consensus_2slot(n_acc, w_acc, n2_acc, w2_acc)
         finalize_chunk_fn(ckey, n_acc, w_acc, f_acc)
         for pp in plist:
             try:
@@ -2123,7 +2259,7 @@ def _stage3_blend_zband_worker(
             if cz_lo <= ck[0] < cz_hi:
                 rem[ck] = rem.get(ck, 0) + 1
 
-    bufs: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    bufs: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     n_written = 0
     for tid, po, pvs, sigma, off in tile_records:
         phi96, _, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
@@ -2146,23 +2282,27 @@ def _stage3_blend_zband_worker(
                     np.zeros(cshape, dtype=np.float32),
                     np.zeros(cshape, dtype=np.float32),
                     np.zeros(cshape, dtype=bool),
+                    np.zeros(cshape, dtype=np.float32),
+                    np.zeros(cshape, dtype=np.float32),
                 )
                 bufs[ck] = entry
-            p_num, w_den, fg_m = entry
+            p_num, w_den, fg_m, p_num2, w_den2 = entry
             ov_lo = tuple(max(po[a], lo[a]) for a in range(3))
             ov_hi = tuple(min(po[a] + pvs[a], hi[a]) for a in range(3))
             t_sl = tuple(slice(ov_lo[a] - po[a], ov_hi[a] - po[a]) for a in range(3))
             c_sl = tuple(slice(ov_lo[a] - lo[a], ov_hi[a] - lo[a]) for a in range(3))
             wt_ov = w_tile[t_sl]
-            p_num[c_sl] += p_arr[t_sl] * wt_ov
-            w_den[c_sl] += wt_ov
+            _accumulate_phase_consensus_2slot(
+                p_num[c_sl], w_den[c_sl], p_num2[c_sl], w_den2[c_sl], p_arr[t_sl], wt_ov
+            )
             fg_m[c_sl] |= fg96[t_sl]
 
             rem[ck] -= 1
             if rem[ck] == 0:
-                p_num_f, w_den_f, fg_f = bufs.pop(ck)
+                p_num_f, w_den_f, fg_f, p_num2_f, w_den2_f = bufs.pop(ck)
+                p_res, w_res = _resolve_phase_consensus_2slot(p_num_f, w_den_f, p_num2_f, w_den2_f)
                 _finalize_and_write_phase_chunk(
-                    ck, out_shape, chunk_size, p_num_f, w_den_f, fg_f, None, z_phase, phase_dtype
+                    ck, out_shape, chunk_size, p_res, w_res, fg_f, None, z_phase, phase_dtype
                 )
                 n_written += 1
     return n_written
@@ -2300,6 +2440,7 @@ def run_stage3_blend_phase(
         spill_ext="ph",
         worker_id=0,
         max_ram_chunks=max_ram_chunks,
+        consensus_phase_tol=_PHASE_CONSENSUS_TOL,
     )
 
     for step_i, sp in enumerate(active_specs, 1):

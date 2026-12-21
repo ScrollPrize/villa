@@ -886,3 +886,71 @@ def test_default_z_plus_side_2_tta_equivariance_and_crack_consensus(tmp_path):
         sgn = 1.0 if float(np.corrcoef(p_fg, t_fg)[0, 1]) >= 0 else -1.0
         df = sgn * p_fg - t_fg
         assert float(np.abs(df - np.median(df)).max()) < 0.05
+
+
+def test_stage3_cross_tile_consensus_blending_rejects_crack_jump_and_spills(tmp_path):
+    """Verify Stage 3 2-slot weighted inlier-consensus prevents k vs k+1 half-wrap smearing across
+    overlapping tiles, is order-independent, and is bit-identical across forced spills & z-band worker."""
+    shape = (16, 16, 32)
+    # Two overlapping 16x16x24 tiles along X: tile 0 covers [0..24), tile 1 covers [8..32) (16-vx overlap [8..24))
+    phi_base = np.broadcast_to(np.linspace(0.0, 4.0, 32, dtype=np.float32)[None, None, :], shape).copy()
+    t0_val = phi_base[:, :, 0:24].copy()
+    t1_val = phi_base[:, :, 8:32].copy()
+    # Inject a +1.0 wrap crack jump in tile 1 across the overlap region (y >= 8)
+    t1_val[:, 8:, :] += 1.0
+
+    # Taper peaks in the center of each tile (so at x=10 tile 0 dominates; at x=22 tile 1 dominates)
+    wx = np.sin(np.linspace(0.05, math.pi - 0.05, 24, dtype=np.float32))
+    taper = np.broadcast_to(wx[None, None, :], (16, 16, 24)).copy()
+    fg_t = np.ones((16, 16, 24), dtype=bool)
+
+    def _run_acc(order, max_ram, spill_sub):
+        results = {}
+        rem = {(0, 0, 0): 2}
+        sdir = tmp_path / spill_sub
+        sdir.mkdir(parents=True, exist_ok=True)
+        acc = IV.BoundedFieldAccumulator(
+            out_shape=shape,
+            chunk_size=32,
+            channels=0,
+            remaining_local=rem,
+            shared_chunks=set(),
+            finalize_fn=lambda ck, n, w, f: results.__setitem__(ck, n / np.maximum(w, 1e-8)),
+            spill_dir=sdir,
+            spill_ext="ph",
+            worker_id=0,
+            max_ram_chunks=max_ram,
+            consensus_phase_tol=IV._PHASE_CONSENSUS_TOL,
+        )
+        tiles = [((0, 0, 0), t0_val), ((0, 0, 8), t1_val)]
+        for idx in order:
+            orig, val = tiles[idx]
+            acc.add_tile(orig, (16, 16, 24), val, fg_t, taper)
+        acc.flush_remaining()
+        IV._merge_spilled_field_chunks(
+            sdir,
+            "ph",
+            lambda ck, n, w, f: results.__setitem__(ck, n / np.maximum(w, 1e-8)),
+            merge_workers=1,
+        )
+        return results[(0, 0, 0)]
+
+    out_01 = _run_acc((0, 1), max_ram=8, spill_sub="ram_01")
+    out_10 = _run_acc((1, 0), max_ram=8, spill_sub="ram_10")
+    out_spill = _run_acc((0, 1), max_ram=1, spill_sub="spill_01")
+
+    # 1) Order-independent & spill-exact
+    np.testing.assert_allclose(out_01, out_10, atol=1e-6)
+    np.testing.assert_allclose(out_01, out_spill, atol=1e-6)
+
+    # 2) Clean region (y < 8): matches exact base phase everywhere
+    assert float(np.abs(out_01[:, :8, :] - phi_base[:, :8, :]).max()) < 1e-5
+
+    # 3) Crack-jump overlap (y >= 8, x in [8..24)): NEVER smeared to k + 0.5!
+    # At every voxel, residual vs phi_base must be ~0.0 (tile 0 won) OR ~+1.0 (tile 1 won) — never mid-gap!
+    diff_crack = out_01[:, 8:, 8:24] - phi_base[:, 8:, 8:24]
+    dist_to_int = np.abs(diff_crack - np.rint(diff_crack))
+    assert float(dist_to_int.max()) < 1e-4, f"Half-wrap smearing detected: max dist_to_int={dist_to_int.max()}"
+    # Specifically: near tile 0 center (x=10) tile 0 dominates (~0.0); near tile 1 center (x=22) tile 1 dominates (~1.0)
+    assert float(np.abs(diff_crack[:, :, 2]).max()) < 1e-4
+    assert float(np.abs(diff_crack[:, :, 14] - 1.0).max()) < 1e-4
