@@ -376,37 +376,39 @@ _Z2_CLEAR_LEAD = 3
 _Z2_FIT_TOL = 0.15  # wraps between an overlap sample and the overlap's single offset for one relative sign
 _Z2_FIT_SHARE = 0.8  # overlap weight one relative sign must fit, while the other fits at most 1 minus this
 _Z2_FIT_MIN_WEIGHT = 64.0  # overlap weight (taper times foreground, half-resolution voxels) the fit needs to orient
+_Z2_RADIAL_MIN = 0.25  # mean cosine a cluster's radial vote needs before it joins the cluster to others
 
 
-def _clear_majority(signs: np.ndarray) -> int:
-    """+1 or -1 when the tiles' signs have a clear majority (see _Z2_WEAK_MAJORITY), else 0."""
-    n = len(signs)
-    n_pos = int(np.count_nonzero(np.asarray(signs) > 0))
-    lead = 2 * n_pos - n
-    if n == 0 or abs(lead) < _Z2_CLEAR_LEAD or max(n_pos, n - n_pos) / n < _Z2_WEAK_MAJORITY:
+def _clear_majority(lead: int, n: int) -> int:
+    """+1 or -1 when n tiles whose signs sum to ``lead`` have a clear majority (see _Z2_WEAK_MAJORITY), else 0."""
+    if abs(lead) < _Z2_CLEAR_LEAD or n + abs(lead) < 2 * _Z2_WEAK_MAJORITY * n:
         return 0
     return 1 if lead > 0 else -1
 
 
-def _overlap_fit_sign(pi: np.ndarray, pj: np.ndarray, w: np.ndarray, vote: int = 1) -> tuple[int, int, float]:
-    """Sign, level and offset of an overlap below the sign cutoff, from its phase values.
+def _overlap_fit_sign(
+    pi: np.ndarray, pj: np.ndarray, w: np.ndarray, vote: int = 1
+) -> tuple[int, int, float, float | None]:
+    """Sign, level and offsets of an overlap below the sign cutoff, from its phase values.
 
     For s = +1 and s = -1 one weighted Huber offset is fitted to ``pi - s * pj`` over every weighted voxel of
     the overlap, and s fits when at least _Z2_FIT_SHARE of the weight lies within _Z2_FIT_TOL wraps of its
-    offset. Returns ``(s, level, offset)`` with ``offset`` the one fitted for s:
+    offset. Returns ``(s, level, offset, other)`` with ``offset`` the one fitted for s:
 
     - level 2 when the phase settles s: s fits and the other sign fits at most 1 - _Z2_FIT_SHARE.
-    - level 1 when the gradient vote's sign ``vote`` fits but the phase cannot tell it from the other sign,
-      as across a shallow overlap where the phase hardly changes. s is ``vote``, and the overlap still
-      carries an offset, so the groups it joins stay continuous.
-    - level 0 when the phase fits neither sign, contradicts the vote without settling, or the overlap holds
-      less than _Z2_FIT_MIN_WEIGHT. s is ``vote`` and the overlap orients nothing.
+    - level 1 when a sign fits but the phase cannot rule the other one out, as across a shallow overlap where
+      the phase hardly changes. s is +1, both tiles as the model wrote them, when +1 fits, else -1. When both
+      fit, ``other`` is the offset for -1, so the overlap stays continuous whichever sign its tiles end with.
+    - level 0 when neither sign fits or the overlap holds less than _Z2_FIT_MIN_WEIGHT. s is the sign of the
+      gradient vote, ``vote``, and the overlap orients nothing.
+
+    ``other`` is None unless both signs fit at level 1.
     """
     vote = 1 if vote >= 0 else -1
     w = np.asarray(w, dtype=np.float64)
     total = float(w.sum())
     if total <= 0.0:
-        return vote, 0, 0.0
+        return vote, 0, 0.0, None
     pi = np.asarray(pi, dtype=np.float64)
     pj = np.asarray(pj, dtype=np.float64)
     share, offset = {}, {}
@@ -419,48 +421,55 @@ def _overlap_fit_sign(pi: np.ndarray, pj: np.ndarray, w: np.ndarray, vote: int =
         for t in (1, -1):
             if share[t] >= _Z2_FIT_SHARE and share[-t] <= 1.0 - _Z2_FIT_SHARE:
                 s, level = t, 2
-        if not level and share[vote] >= _Z2_FIT_SHARE:
-            level = 1
-    return s, level, float(offset[s])
+        if not level and max(share.values()) >= _Z2_FIT_SHARE:
+            s, level = (1 if share[1] >= _Z2_FIT_SHARE else -1), 1
+    other = float(offset[-s]) if level == 1 and share[-s] >= _Z2_FIT_SHARE else None
+    return s, level, float(offset[s]), other
 
 
 def _orient_sign_groups(
     signs: np.ndarray,
     components: np.ndarray,
     weak_edges: list[tuple[int, int, int, float, int]] = (),
-    vote=None,
+    radial: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Choose the one flip each group of sign-joined tiles is left with (``components`` labels the groups).
 
-    ``weak_edges`` are the overlaps too weak for a sign edge, ``(i, j, s_ij, w, level)`` (see
-    _overlap_fit_sign): level 2 when the overlap's phase values settle the relative sign s_ij, level 1 when
-    they cannot tell the signs apart but fit s_ij, the gradient vote's sign, as across a shallow overlap.
-    Overlaps of either level join groups into clusters, the settled ones first and each level heaviest
-    first, and each cluster takes one orientation, so every overlap that joins two groups stays consistent
-    with the signs and keeps its offset, and the stitched phase stays continuous across it. An overlap of
-    level 0 never orients a group.
+    Groups are first joined into clusters, by the strongest evidence first:
 
-    A group whose tiles all agree and number at least _Z2_CLEAR_LEAD is never turned: an overlap that would
-    put two such groups in opposite directions joins nothing. A cluster is oriented by the first of
-    these that applies: the direction of such groups in it, its clear tile majority (see _clear_majority),
-    ``vote(mask, signs)`` when given (the radial vote of the masked tiles, negative when their phase grows
-    towards the umbilicus, or None), turning it so its phase grows inward, and last the plain majority of
-    its largest group, which the cluster's other groups follow.
+    1. overlaps of level 2, whose phase values settle the relative sign, heaviest first,
+    2. clear radial votes (_Z2_RADIAL_MIN), so that the phase of their clusters grows the same way around the
+       umbilicus wherever they sit,
+    3. overlaps of level 1, whose phase fits a relative sign but cannot rule out the other one, as across a
+       shallow overlap, heaviest first.
+
+    An overlap never turns two groups of _Z2_CLEAR_LEAD or more tiles against each other when the tiles of each
+    agree. Each cluster then takes one flip: the direction of its clear tile majority (see _clear_majority),
+    else inward by its radial vote (or the way the largest cluster grows), else the direction of such a group
+    in it, else the majority of its largest group.
+
+    ``weak_edges`` are the overlaps too weak for a sign edge, ``(i, j, s_ij, w, level)`` (see
+    _overlap_fit_sign). ``radial`` holds, for each tile, the outward component of its phase gradient as the
+    model wrote it and the weight behind it (see _tile_radial_votes in infer_volume). Their ratio over a
+    cluster is its radial vote, negative when the phase grows towards the umbilicus.
     """
     signs = np.asarray(signs).astype(np.int8, copy=True)
     n = len(signs)
     _, group = np.unique(np.asarray(components), return_inverse=True)
     k = int(group.max()) + 1 if n else 0
-    size = np.bincount(group, minlength=k)
-    lead = np.rint(np.bincount(group, weights=signs.astype(np.float64), minlength=k)).astype(np.int64)
-    first = np.full(k, n, dtype=np.int64)
-    np.minimum.at(first, group, np.arange(n))
-    fixed = (np.abs(lead) == size) & (size >= _Z2_CLEAR_LEAD)
-    # union-find over groups: rel[g] is the flip of g relative to parent[g], need[r] the flip of root r that
-    # the groups of its cluster whose tiles all agree ask for (0 when there are none)
-    parent = list(range(k))
-    rel = [1] * k
-    need = [int(np.sign(lead[g])) if fixed[g] else 0 for g in range(k)]
+
+    def per_group(x: np.ndarray) -> list:
+        return np.bincount(group, weights=x, minlength=k).tolist()
+
+    group_size = [int(x) for x in per_group(np.ones(n))]
+    group_lead = [int(x) for x in per_group(signs)]
+    fixed = [abs(d) == m >= _Z2_CLEAR_LEAD for d, m in zip(group_lead, group_size)]
+    # union-find over groups: rel[g] is the flip of g relative to parent[g], and a root holds its cluster's
+    # sums in its own frame: tiles, tile lead, radial sums and the flip a fixed group asks for (0 for none)
+    parent, rel = list(range(k)), [1] * k
+    tiles, lead = list(group_size), list(group_lead)
+    outward, weight = (per_group(signs * radial[0]), per_group(radial[1])) if radial is not None else ([0.0] * k, [0.0] * k)
+    need = [int(np.sign(d)) if f else 0 for d, f in zip(group_lead, fixed)]
 
     def find(g: int) -> tuple[int, int]:
         f = 1
@@ -469,71 +478,82 @@ def _orient_sign_groups(
             g = parent[g]
         return g, f
 
-    joining = sorted(
-        ((int(level), float(w), int(i), int(j), int(s)) for i, j, s, w, level in weak_edges if level),
-        key=lambda e: (-e[0], -e[1], e[2], e[3]),
-    )
-    joined = 0
-    for _level, _w, i, j, s in joining:
-        ra, fa = find(int(group[i]))
-        rb, fb = find(int(group[j]))
-        if ra == rb:
-            continue
-        # the overlap holds when flip_i * flip_j == s * sigma_i * sigma_j, that is flip_rb == t * flip_ra
-        t = s * int(signs[i]) * int(signs[j]) * fa * fb
-        if need[ra] and need[rb] and need[rb] != t * need[ra]:
-            continue
+    def join(ra: int, rb: int, t: int) -> None:
+        # join the clusters of roots ra and rb with flip_rb == t * flip_ra, the larger one keeps its frame
+        if tiles[ra] < tiles[rb]:
+            ra, rb = rb, ra
         parent[rb], rel[rb] = ra, t
+        tiles[ra] += tiles[rb]
+        lead[ra] += t * lead[rb]
+        outward[ra] += t * outward[rb]
+        weight[ra] += weight[rb]
         need[ra] = need[ra] or t * need[rb]
-        joined += 1
-    gf = [1] * k
-    clusters: dict[int, list[int]] = {}
+
+    def join_overlaps(level: int) -> int:
+        joined = 0
+        edges = [(-float(w), int(i), int(j), int(s)) for i, j, s, w, lv in weak_edges if lv == level]
+        for _, i, j, s in sorted(edges):
+            ra, fa = find(int(group[i]))
+            rb, fb = find(int(group[j]))
+            # the overlap holds when flip_i * flip_j == s * sigma_i * sigma_j
+            t = s * int(signs[i]) * int(signs[j]) * fa * fb
+            if ra != rb and not (need[ra] and need[rb] and need[rb] != t * need[ra]):
+                join(ra, rb, t)
+                joined += 1
+        return joined
+
+    joined = join_overlaps(2)
+    clear = [r for r in range(k) if parent[r] == r and weight[r] > 0.0 and abs(outward[r]) >= _Z2_RADIAL_MIN * weight[r]]
+    clear.sort(key=lambda r: -tiles[r])
+    for r in clear[1:]:
+        join(clear[0], r, 1 if outward[clear[0]] * outward[r] > 0.0 else -1)
+    joined += join_overlaps(1)
+
+    members: dict[int, list[tuple[int, int]]] = {}
     for g in range(k):
-        r, gf[g] = find(g)
-        clusters.setdefault(r, []).append(g)
-    # the signs with every group turned into its cluster's frame
-    framed = (signs * np.asarray(gf, dtype=np.int8)[group]).astype(np.int8)
-    flip = np.zeros(k, dtype=np.int8)
-    rule = ["solver"] * k
-    radial: dict[int, float] = {}
-    for r, gs in clusters.items():
-        mask = np.isin(group, gs)
-        if need[r]:
-            fr = need[r]
-            for g in gs:
-                rule[g] = "tile_majority" if fixed[g] else "overlap"
+        r, f = find(g)
+        members.setdefault(r, []).append((g, f))
+    first = np.full(k, n, dtype=np.int64)
+    np.minimum.at(first, group, np.arange(n))
+
+    def by_size(g: int) -> tuple[int, int]:
+        return group_size[g], -int(first[g])
+
+    flip = np.ones(k, dtype=np.int8)
+    rule = [""] * k
+    votes: dict[int, float] = {}
+    grows = -1.0  # -1 when the largest cluster grows inward, 1 when its tile majority leaves it growing outward
+    for at, r in enumerate(sorted(members, key=lambda r: (-tiles[r], r))):
+        cluster = members[r]
+        fr = _clear_majority(lead[r], tiles[r])
+        if fr:
+            why = "tile_majority"
+        elif weight[r] > 0.0:
+            fr, why = (1 if grows * outward[r] > 0.0 else -1), "umbilicus"
+            votes.update((g, fr * outward[r] / weight[r]) for g, _ in cluster)
         else:
-            c = _clear_majority(framed[mask])
-            v = None if c or vote is None else vote(mask, framed)
-            if c:
-                fr = c
-                for g in gs:
-                    rule[g] = "tile_majority"
-            elif v is not None:
-                fr = -1 if v > 0 else 1
-                for g in gs:
-                    rule[g], radial[g] = "umbilicus", -abs(float(v))
-            else:
-                big = max(gs, key=lambda g: (int(size[g]), -int(first[g])))
-                lb = int(lead[big]) * gf[big]
-                fr = -1 if lb < 0 else 1
-                for g in gs:
-                    rule[g] = "overlap"
-                rule[big] = "tile_majority" if lb else "solver"
-        for g in gs:
-            flip[g] = fr * gf[g]
+            big, f = max(cluster, key=lambda m: by_size(m[0]))
+            fr, why = need[r] or (-1 if group_lead[big] * f < 0 else 1), "overlap"
+        if at == 0 and fr * outward[r] > 0.0:
+            grows = 1.0
+        for g, f in cluster:
+            flip[g], rule[g] = fr * f, why
+        if why == "overlap":
+            for g in [g for g, _ in cluster if fixed[g]] or [big]:
+                rule[g] = "tile_majority" if group_lead[g] else "solver"
     signs = (signs * flip[group]).astype(np.int8)
-    largest = max(range(k), key=lambda g: (int(size[g]), -int(first[g]))) if k else None
     stats: dict = {
-        "orientation_rule": rule[largest] if k else "solver",
+        "orientation_rule": rule[max(range(k), key=by_size)] if k else "solver",
         "groups_by_rule": {r: rule.count(r) for r in sorted(set(rule))},
-        "usable_overlaps": len(joining),
-        "shallow_overlaps": sum(1 for e in joining if e[0] == 1),
-        "joined_overlaps": joined,
+        "clusters": len(members),
+        "settled_overlaps": sum(1 for e in weak_edges if e[4] == 2),
+        "shallow_overlaps": sum(1 for e in weak_edges if e[4] == 1),
+        "joined_by_overlap": joined,
+        "joined_by_umbilicus": max(len(clear) - 1, 0),
     }
-    if radial:
-        stats["umbilicus_groups"] = len(radial)
-        stats["radial_vote"] = radial[max(radial, key=lambda g: (int(size[g]), -int(first[g])))]
+    if votes:
+        stats["umbilicus_groups"] = len(votes)
+        stats["radial_vote"] = votes[max(votes, key=by_size)]
     return signs, stats
 
 
@@ -541,11 +561,10 @@ def _solve_z2_from_edges(
     n: int,
     edges: list[tuple[int, int, int, float]],
     weak_edges: list[tuple[int, int, int, float, int]] = (),
-    vote=None,
 ) -> tuple[np.ndarray, dict]:
     """Solve global per-tile signs `sigma_i in {+1, -1}` from weighted pairwise sign edges `(i, j, s_ij, w)`.
 
-    ``weak_edges`` and ``vote`` go to _orient_sign_groups, which chooses each group's flip.
+    ``weak_edges`` go to _orient_sign_groups, which chooses each group's flip.
     """
     if n <= 1:
         return np.ones((n,), dtype=np.int8), {
@@ -601,7 +620,7 @@ def _solve_z2_from_edges(
     # phase settles their sign and orients each cluster from its own tiles, which makes it run independent.
     # majority_frac near 0.5 means the orientation is not well determined.
     components = _z2_components(n, edges)
-    signs, orient_stats = _orient_sign_groups(signs, components, weak_edges, vote)
+    signs, orient_stats = _orient_sign_groups(signs, components, weak_edges)
 
     frustrated = sum(1 for i, j, s_ij, _ in edges if int(signs[i]) * int(signs[j]) != s_ij)
     return signs, {
@@ -666,7 +685,7 @@ def solve_z2_tile_signs(
         tapers.append(_raised_cosine_taper_3d(phi.shape, margin=taper_margin_96))
 
     edges: list[tuple[int, int, int, float]] = []  # (i, j, s_ij, weight)
-    weak: list[tuple[int, int, int, float, bool]] = []  # overlaps below min_cosine_conf, plus usable
+    weak: list[tuple[int, int, int, float, int]] = []  # overlaps below min_cosine_conf, plus their level
     for i in range(n):
         oi = tuple(int(v) for v in tiles[i]["origin_96_zyx"])
         si_shape = tiles[i]["phi_96"].shape
@@ -707,7 +726,7 @@ def solve_z2_tile_signs(
                 wf = (tapers[i][sl_i] * tapers[j][sl_j]).astype(np.float32)
                 if "fg_96" in tiles[i] and "fg_96" in tiles[j]:
                     wf *= (tiles[i]["fg_96"][sl_i] & tiles[j]["fg_96"][sl_j]).astype(np.float32)
-                s_ij, level, _ = _overlap_fit_sign(tiles[i]["phi_96"][sl_i], tiles[j]["phi_96"][sl_j], wf, s_ij)
+                s_ij, level, _, _ = _overlap_fit_sign(tiles[i]["phi_96"][sl_i], tiles[j]["phi_96"][sl_j], wf, s_ij)
                 weak.append((i, j, s_ij, float(wf.sum()), level))
 
     return _solve_z2_from_edges(n, edges, weak)

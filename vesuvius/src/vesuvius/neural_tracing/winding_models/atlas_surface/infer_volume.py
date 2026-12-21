@@ -1359,57 +1359,43 @@ def _estimate_umbilicus_helmholtz_from_slab_grads(
     return curve
 
 
-# Below this tile majority the Z_2 solve says little about which way the phase should grow.
 # Closer than this (full-res voxels) to the umbilicus the radial direction is not reliable.
 _ORIENT_MIN_RADIUS = 150.0
 
 
-def _radial_phase_vote(
+def _tile_radial_votes(
     active_specs: list[TileSpec],
-    signs_arr: np.ndarray,
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None],
     umbilicus_yx: tuple[float, float] | list[list[float]] | None,
     *,
     side: int,
     g_step: int,
     min_radius: float = _ORIENT_MIN_RADIUS,
-    only: np.ndarray | None = None,
-) -> float | None:
-    """Weighted mean cosine between the sign-synced phase gradient and the outward radial direction.
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Per tile, the outward radial component of its phase gradient as the model wrote it, and its weight.
 
-    Positive when the synced phase grows away from the umbilicus, negative when it grows towards it.
-    None without an umbilicus or without gradient bins at least ``min_radius`` voxels from it.
-    ``only`` (a boolean mask over the tiles) restricts the vote to those tiles.
+    Both are sums over the tile's gradient bins at least ``min_radius`` voxels from the umbilicus, so their
+    ratio is a weighted mean cosine: positive when the phase grows away from the umbilicus, negative when it
+    grows towards it. The weight is 0 for a tile with no such bin. None without an umbilicus.
     """
     if umbilicus_yx is None:
         return None
     bin_full = float(2 * g_step)
-    n_bin = (side // 2) // g_step
-    centres = (np.arange(n_bin, dtype=np.float64) + 0.5) * bin_full
-    num = 0.0
-    den = 0.0
+    centres = (np.arange((side // 2) // g_step, dtype=np.float64) + 0.5) * bin_full
+    outward = np.zeros(len(active_specs), dtype=np.float64)
+    weight = np.zeros(len(active_specs), dtype=np.float64)
     for loc, sp in enumerate(active_specs):
-        if only is not None and not only[loc]:
-            continue
-        g2d = tile_grad_2d[loc]
-        if g2d is None:
-            continue
         umb = _eval_umbilicus_at_z(umbilicus_yx, float(sp.origin_zyx[0]) + 0.5 * side, coord_scale=1.0)
-        if umb is None:
+        if tile_grad_2d[loc] is None or umb is None:
             continue
-        uy, ux, w = g2d
+        uy, ux, w = tile_grad_2d[loc]
         ry = (float(sp.origin_zyx[1]) - umb[0]) + centres[:, None]
         rx = (float(sp.origin_zyx[2]) - umb[1]) + centres[None, :]
         r = np.hypot(ry, rx)
         far = r >= min_radius
-        if not far.any():
-            continue
-        cos_w = (uy * ry + ux * rx) / np.maximum(r, 1e-6)
-        num += float(signs_arr[loc]) * float(cos_w[far].sum())
-        den += float(w[far].sum())
-    if den <= 0.0:
-        return None
-    return num / den
+        outward[loc] = float(((uy * ry + ux * rx) / np.maximum(r, 1e-6))[far].sum())
+        weight[loc] = float(w[far].sum())
+    return outward, weight
 
 
 def _orient_sign_groups_by_umbilicus(
@@ -1424,25 +1410,18 @@ def _orient_sign_groups_by_umbilicus(
     side: int,
     g_step: int,
 ) -> np.ndarray:
-    """Orient each group of sign-joined tiles again, now with the umbilicus vote at hand.
+    """Orient each group of sign-joined tiles again, now with the tiles' radial votes at hand.
 
-    The model's raw phase grows towards the umbilicus on most tiles, so a cluster of groups (groups joined
-    by weak overlaps whose phase settles their sign or fits the gradient vote's sign, see
-    _orient_sign_groups) keeps the direction of its
-    groups whose tiles all agree, else its clear tile majority, and otherwise is turned so its phase grows
-    inward by its own radial vote. Without an umbilicus the signs are returned unchanged.
-    ``z2_stats`` gets the orientation stats of the returned signs.
+    Clusters with a clear radial vote end growing the same way around the umbilicus: the way the tile majority
+    was written when it is clear, else inward, which is how the model writes most tiles (see
+    _orient_sign_groups). Without an umbilicus the signs are returned unchanged. ``z2_stats`` gets the
+    orientation stats of the returned signs.
     """
-    if umbilicus_yx is None:
+    radial = _tile_radial_votes(active_specs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step)
+    if radial is None:
         return signs_arr
-
-    def vote(members: np.ndarray, signs: np.ndarray) -> float | None:
-        return _radial_phase_vote(
-            active_specs, signs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step, only=members
-        )
-
     signs_arr, orient_stats = _orient_sign_groups(
-        signs_arr, _z2_components(len(signs_arr), edges), weak_edges, vote
+        signs_arr, _z2_components(len(signs_arr), edges), weak_edges, radial
     )
     for key in ("umbilicus_groups", "radial_vote"):
         z2_stats.pop(key, None)
@@ -1469,8 +1448,8 @@ def _stage2_zband_worker(
 ) -> tuple[
     list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]],
     list[tuple[int, int, int, float]],
-    list[tuple[int, int, int, int, int, float, float]],
-    list[tuple[int, int, int, float]],
+    list[tuple[int, int, int, int, int, float, float, float | None]],
+    list[tuple[int, int, int, float, int]],
 ]:
     """Process one disjoint Z-slab band in an isolated process (zero GIL contention)."""
     phase_tile_dir = Path(phase_tile_dir_str)
@@ -1506,7 +1485,7 @@ def _stage2_zband_worker(
 
     tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
     loc_z2: list[tuple[int, int, int, float]] = []
-    loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
+    loc_raw: list[tuple[int, int, int, int, int, float, float, float | None]] = []
     loc_weak: list[tuple[int, int, int, float, int]] = []  # overlaps below min_cosine_conf, plus their level
 
     prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -1559,16 +1538,16 @@ def _stage2_zband_worker(
                 pi_s = pi_o.astype(np.float64)
                 pj_s = pj_o.astype(np.float64)
                 w_sub = w_fg
+            other_diff = None
             if conf >= min_cosine_conf:
                 loc_z2.append((li, lj, s_ij, abs(signed_sum)))
                 raw_diff = _weighted_huber_offset(pi_s - float(s_ij) * pj_s, w_sub)
             else:
-                # below the cutoff the gradient vote alone is unreliable: the phase values over the whole
-                # overlap foreground (never the strided sample, which can miss most of it) give the sign the
-                # overlap may join groups with and its offset (see _overlap_fit_sign)
-                s_ij, level, raw_diff = _overlap_fit_sign(pi_o, pj_o, w_fg, s_ij)
+                # below the cutoff the gradient vote is unreliable, so the phase values give the sign and the
+                # offset, over the whole overlap foreground because the strided sample can miss most of it
+                s_ij, level, raw_diff, other_diff = _overlap_fit_sign(pi_o, pj_o, w_fg, s_ij)
                 loc_weak.append((li, lj, s_ij, w_fg_sum, level))
-            loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum))
+            loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum, other_diff))
 
         prev_slab = curr_slab
 
@@ -1639,8 +1618,8 @@ def run_stage2_phase_sync(
     tile_sw = np.zeros(n_act, dtype=np.float64)
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = [None] * n_act  # type: ignore[list-item]
     z2_edges: list[tuple[int, int, int, float]] = []
-    z2_weak: list[tuple[int, int, int, float]] = []
-    raw_pair_edges: list[tuple[int, int, int, int, int, float, float]] = []
+    z2_weak: list[tuple[int, int, int, float, int]] = []
+    raw_pair_edges: list[tuple[int, int, int, int, int, float, float, float | None]] = []
 
     n_z = len(sorted_z_keys)
     n_procs = max(1, min(int(sync_workers), n_z))
@@ -1765,9 +1744,12 @@ def run_stage2_phase_sync(
     n_cut_omitted = 0
     n_frust_omitted = 0
     n_int_snapped = 0
-    for ti, tj, li, lj, s_ij, raw_diff, w_sum in raw_pair_edges:
+    for ti, tj, li, lj, s_ij, raw_diff, w_sum, other_diff in raw_pair_edges:
         si = int(signs_arr[li])
         sj = int(signs_arr[lj])
+        if si * sj != s_ij and other_diff is not None:
+            # a shallow overlap whose phase fits both signs keeps the offset of the sign its tiles ended with
+            s_ij, raw_diff = -s_ij, other_diff
         # Drop sign-frustrated edges so noisy inversions never corrupt offset sync!
         if si * sj != s_ij:
             n_frust_omitted += 1
