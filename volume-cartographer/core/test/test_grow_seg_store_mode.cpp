@@ -580,6 +580,154 @@ TEST_CASE("Coarse Inpaint leaves unsolved off-lattice exclusions masked")
     fs::remove_all(dir, ignored);
 }
 
+TEST_CASE("A correction can hold selected input vertices while its neighbors move")
+{
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-protect-" + util::newUuid());
+    writeSheets(dir, {64});
+    const cv::Point excluded(2, 2), pin(8, 6), moved(7, 6);
+    writeMaskedPlane(dir / "source", excluded);
+    vcr::zarr::OpenOptions options;
+    options.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
+    const auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, options);
+    PointCollections corrections;
+    corrections.addCollection("pull");
+    corrections.addPoint("pull", {48.f, 44.f, 70.f});
+    nlohmann::json params{{"grow_steps", 0}, {"resume_opt", "skip"}, {"correction_weight", 10},
+                          {"thread_limit", 1}, {"min_area_cm", 0}};
+    const auto run = [&](const PointCollections& edits) {
+        auto source = load_quad_from_tifxyz(dir / "source", SURF_LOAD_IGNORE_MASK);
+        return std::unique_ptr<QuadSurface>(tracer(*volume.array, 1.f, {64, 64, 64}, params,
+                                                  1.f, source.get(), {}, {}, edits));
+    };
+    const auto shifted = [](QuadSurface& out, cv::Point cell) {
+        const auto offset = out.meta.at("grid_offset").get<std::vector<int>>();
+        return cell + cv::Point(offset[0], offset[1]);
+    };
+    const auto original = load_quad_from_tifxyz(dir / "source")->pointsForStorage().clone();
+    auto free = run(corrections);
+    REQUIRE(free);
+    CHECK(free->rawPoints()(shifted(*free, pin)) != original(pin));
+    params["protected_vertices"] = {{8, 6}, {6, 6}};
+    auto held = run(corrections);
+    REQUIRE(held);
+    // The editor can undo a correction in place only on the original grid.
+    CHECK(held->rawPoints().size() == original.size());
+    CHECK(shifted(*held, pin) == pin);
+    for (auto cell : {pin, cv::Point(6, 6)})
+        CHECK(held->rawPoints()(shifted(*held, cell)) == original(cell));
+    CHECK(held->rawPoints()(shifted(*held, moved)) != original(moved));
+    CHECK(held->vertexMask()(shifted(*held, excluded)) == 0);
+    CHECK(held->channel("growth_exclusions").at<uint8_t>(shifted(*held, excluded)) == 255);
+    CHECK_THROWS_AS(run(PointCollections{}), std::invalid_argument);
+    params["growth_scale"] = 1;
+    CHECK_THROWS_AS(run(corrections), std::invalid_argument);
+    params.erase("growth_scale");
+    PointCollections outside;
+    const auto id = outside.addCollection("outside");
+    outside.addPoint("outside", {48.f, 44.f, 70.f});
+    outside.setCollectionAnchor2d(id, cv::Vec2f(15, 6));
+    CHECK_THROWS_AS(run(outside), std::invalid_argument);
+    for (const auto& cells : nlohmann::json::parse(
+             "[[], [[1]], [[-1,6]], [[15,6]], [[8,13]], [[8.5,6]], [[2,2]], [[0,0]], [[8,6],[2,2]]]")) {
+        params["protected_vertices"] = cells;
+        CHECK_THROWS_AS(run(corrections), std::invalid_argument);
+    }
+    // Exclusions can retain valid XYZ even without a separate mask channel.
+    QuadSurface marked(original.clone(), {0.25f, 0.25f});
+    cv::Mat_<uint8_t> marker(original.size(), uint8_t(0));
+    marker(excluded) = 255;
+    marked.setChannel("growth_exclusions", marker);
+    marked.setChannel("generations", cv::Mat_<uint16_t>(original.size(), uint16_t(1)));
+    params["protected_vertices"] = {{excluded.x, excluded.y}};
+    CHECK_THROWS_AS(std::unique_ptr<QuadSurface>(tracer(*volume.array, 1.f, {64, 64, 64}, params,
+                                                      1.f, &marked, {}, {}, corrections)), std::invalid_argument);
+    // A registered view can place valid vertices at negative coordinates.
+    cv::Mat_<cv::Vec3f> registered = original.clone();
+    for (auto& point : registered)
+        if (point[0] != -1) point[0] -= 52.5f;
+    QuadSurface view(registered, {0.25f, 0.25f});
+    view.id = "registered";
+    view.setChannel("generations", cv::Mat_<uint16_t>(original.size(), uint16_t(1)));
+    PointCollections pull;
+    pull.addCollection("pull");
+    pull.addPoint("pull", {-4.5f, 44.f, 70.f});
+    params["protected_vertices"] = {{pin.x, pin.y}};
+    std::unique_ptr<QuadSurface> fromView(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, &view, {}, {}, pull));
+    REQUIRE(fromView);
+    CHECK(fromView->rawPoints()(shifted(*fromView, pin)) == registered(pin));
+    CHECK(fromView->vertexMask()(shifted(*fromView, pin)) == 255);
+    // A transform can also give a visible input coordinates that the output
+    // mask would discard. Never report such a vertex as protected.
+    for (const auto& point : {cv::Vec3f(52, -1, 64), cv::Vec3f(52, 44, 0), cv::Vec3f(52, 44, -0.5f)}) {
+        (*view.rawPointsPtr())(pin) = point;
+        view.invalidateCache();
+        CHECK_THROWS_AS(std::unique_ptr<QuadSurface>(tracer(*volume.array, 1.f, {64, 64, 64}, params,
+                                                          1.f, &view, {}, {}, pull)), std::invalid_argument);
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("Protected corrections follow the input grid through growth and store reopen")
+{
+    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
+    REQUIRE(tool);
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-protect-resume-" + util::newUuid());
+    writeSheets(dir, {64});
+    cv::Point excluded(2, 2), pin(8, 6);
+    writeMaskedPlane(dir / "source", excluded);
+    const auto source = load_quad_from_tifxyz(dir / "source");
+    const auto original = source->rawPoints()(pin);
+    int valid = source->countValidPoints();
+    OpenOptions options; options.author = "grow-store-test";
+    const auto dbPath = dir / "objects.vcobj";
+    std::string uuid;
+    {
+        auto store = ObjectStore::create(dbPath, options);
+        const auto report = ingestGeometrySource(store, "surface", dir / "source", {},
+            R"({"volume_uuid":"test-volume","scale_factor":1})");
+        REQUIRE(report.uuids.size() == 1);
+        uuid = report.uuids.front();
+    }
+    auto edit = nlohmann::json::parse(R"({"vc_pointcollections_json_version":"1",
+        "collections":{"1":{"name":"pull","points":{"1":{"p":[48,44,70]}}}}})");
+    const auto command = std::string("\"") + tool + "\" --volume \"" + (dir / "volume.zarr").string() +
+        "\" --params \"" + (dir / "params.json").string() + "\" --store \"" + dbPath.string() +
+        "\" --volume-uuid test-volume --rng-seed 1 --resume-opt skip --correct \"" +
+        (dir / "edit.json").string() + "\" --surface ";
+    for (const auto direction : {"left", "up"}) {
+        edit["collections"]["1"]["anchor2d"] = {pin.x - 1, pin.y};
+        std::ofstream(dir / "edit.json") << edit;
+        const nlohmann::json params{{"grow_steps", 5}, {"growth_directions", {direction}},
+                                    {"thread_limit", 1}, {"min_area_cm", 0}, {"correction_weight", 10},
+                                    {"protected_vertices", {{pin.x, pin.y}}}};
+        std::ofstream(dir / "params.json") << params;
+        uuid = run(command + uuid, dir / (std::string(direction) + ".log"));
+        auto store = ObjectStore::open(dbPath, options);
+        auto txn = store.read();
+        const LocalStoreReader reader(store, txn);
+        const auto selected = reader.currentObject(uuid);
+        REQUIRE(selected && selected->geometryRevision);
+        const auto surface = load_quad_from_store(reader, *selected);
+        const auto offset = surface->meta.at("grid_offset").get<std::vector<int>>();
+        REQUIRE(offset.size() == 2);
+        CHECK(offset[0] != offset[1]);
+        pin += cv::Point(offset[0], offset[1]);
+        excluded += cv::Point(offset[0], offset[1]);
+        const cv::Rect bounds(cv::Point{}, surface->rawPoints().size());
+        REQUIRE(bounds.contains(pin));
+        REQUIRE(bounds.contains(excluded));
+        CHECK(surface->countValidPoints() > valid);
+        valid = surface->countValidPoints();
+        CHECK(surface->rawPoints()(pin) == original);
+        CHECK(surface->vertexMask()(excluded) == 0);
+        CHECK(reader.readGeometryRectangle(*selected->geometryRevision, "growth_exclusions", excluded.y,
+                                           excluded.x, 1, 1) == std::vector<uint8_t>{255});
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
 TEST_CASE("A masked generation survives rewind without limiting later growth")
 {
     const fs::path dir = fs::temp_directory_path() / ("vc-grow-rewind-" + util::newUuid());

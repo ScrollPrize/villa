@@ -9,12 +9,13 @@ namespace vc::tracer {
 // spread to the requested grid spacing. No reference winding labels are used.
 class SeedAnchor {
 public:
-    void configure(const std::array<double, 3>& xyz) {
+    // Resumed vertices may lie at negative coordinates in a registered volume.
+    void configure(const std::array<double, 3>& xyz, bool require_nonnegative = true) {
         if (enabled_) throw std::runtime_error("seed anchor configured twice");
         for (int i = 0; i < 3; ++i) {
             // tifxyz stores float32; use the same coordinate on fresh/resume.
             const float value = static_cast<float>(xyz[i]);
-            if (!std::isfinite(value) || value < 0)
+            if (!std::isfinite(value) || (require_nonnegative && value < 0))
                 throw std::runtime_error("seed anchor must be finite nonnegative XYZ");
             xyz_[i] = value;
         }
