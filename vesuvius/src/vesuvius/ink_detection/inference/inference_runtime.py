@@ -274,8 +274,9 @@ class DirectMLModel(nn.Module):
         # DirectML needs both of these; they are harmless for other providers.
         options.enable_mem_pattern = False
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        # Without enable_fallback=0, ONNX Runtime silently retries on CPU when the provider fails.
         self._session = ort.InferenceSession(
-            buffer.getvalue(), sess_options=options, providers=self.providers
+            buffer.getvalue(), sess_options=options, providers=self.providers, enable_fallback=0
         )
         self._input_shape = tuple(example_BCZYX.shape[1:])
         LOGGER.info(
