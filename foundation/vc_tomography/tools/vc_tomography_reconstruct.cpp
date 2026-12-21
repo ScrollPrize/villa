@@ -408,6 +408,32 @@ struct Run {
         Json u8_attrs = provenance;
         u8_attrs.set("vc_tomography_uint8_window", Json::list().add(Json::of(window[0])).add(Json::of(window[1])));
         if (reference) u8_attrs.set("vc_tomography_reference_volume", reference_description(*reference));
+        const auto t_all = std::chrono::steady_clock::now();
+        // (before the outputs are opened: --overwrite clears an existing store, and a refused run must leave it whole)
+        auto rec = r->reconstructor();
+        std::vector<std::pair<int, int>> chunks;
+        for (int c0 = h0; c0 < h1; c0 += chunk) chunks.emplace_back(c0, std::min(h1, c0 + chunk));
+        std::size_t held_files = 0;
+        if (is_remote(a.text("projections"))) {
+            // what of the remote frames this run reads again in a later chunk is held on disk until then
+            const SliceReconstructor::StreamPlan held = rec->plan(chunks);
+            held_files = held.files;
+            const auto gib = [](std::int64_t b) { return static_cast<double>(b) / (1 << 30); };
+            if (held.files) {
+                char line[400];
+                std::snprintf(line, sizeof line, "streaming: %zu frame files (%.1f GiB) are fetched whole and held while later chunks read them, at most %.1f GiB at once; "
+                              "the rest is read by byte ranges", held.files, gib(held.bytes), gib(held.peak_bytes));
+                say(line);
+                std::error_code ec;
+                fs::create_directories(stream_directory(), ec);
+                const fs::space_info space = fs::space(stream_directory(), ec);
+                if (!ec && static_cast<std::int64_t>(space.available) < held.peak_bytes + (std::int64_t{2} << 30))
+                    fail("the stream directory " + stream_directory() + " has " + std::to_string(space.available >> 30) + " GiB free and the run holds up to " +
+                         std::to_string(held.peak_bytes >> 30) + " GiB of frame files at once: give --stream_dir on a larger disk, or reconstruct fewer slices per run");
+            } else {
+                say("streaming: every frame is read by byte ranges; nothing is held on disk");
+            }
+        }
         std::vector<std::pair<std::string, std::unique_ptr<OmeZarrWriter>>> writers;
         Json outputs = Json::dict();
         const double vox = r->main().pixel_size_m * 1e6;
@@ -449,31 +475,6 @@ struct Run {
         }
         manifest.put("outputs", outputs);
         save_manifest();
-        const auto t_all = std::chrono::steady_clock::now();
-        auto rec = r->reconstructor();
-        std::vector<std::pair<int, int>> chunks;
-        for (int c0 = h0; c0 < h1; c0 += chunk) chunks.emplace_back(c0, std::min(h1, c0 + chunk));
-        std::size_t held_files = 0;
-        if (is_remote(a.text("projections"))) {
-            // what of the remote frames this run reads again in a later chunk is held on disk until then
-            const SliceReconstructor::StreamPlan held = rec->plan(chunks);
-            held_files = held.files;
-            const auto gib = [](std::int64_t b) { return static_cast<double>(b) / (1 << 30); };
-            if (held.files) {
-                char line[400];
-                std::snprintf(line, sizeof line, "streaming: %zu frame files (%.1f GiB) are fetched whole and held while later chunks read them, at most %.1f GiB at once; "
-                              "the rest is read by byte ranges", held.files, gib(held.bytes), gib(held.peak_bytes));
-                say(line);
-                std::error_code ec;
-                fs::create_directories(stream_directory(), ec);
-                const fs::space_info space = fs::space(stream_directory(), ec);
-                if (!ec && static_cast<std::int64_t>(space.available) < held.peak_bytes + (std::int64_t{2} << 30))
-                    fail("the stream directory " + stream_directory() + " has " + std::to_string(space.available >> 30) + " GiB free and the run holds up to " +
-                         std::to_string(held.peak_bytes >> 30) + " GiB of frame files at once: give --stream_dir on a larger disk, or reconstruct fewer slices per run");
-            } else {
-                say("streaming: every frame is read by byte ranges; nothing is held on disk");
-            }
-        }
         // the reference volume's mask of a chunk is read while the chunk before it reconstructs (two buffers in turn)
         const auto read_mask = [&](std::size_t i) {
             return std::async(std::launch::async, [&, i] { return reference->read(chunks[i].first - lo, chunks[i].second - lo, area, static_cast<int>(i % 2)); });
