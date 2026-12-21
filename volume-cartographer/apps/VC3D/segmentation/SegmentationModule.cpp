@@ -983,7 +983,7 @@ void SegmentationModule::handleCorrectionPointAdded(
 
         // Otherwise where the surface (stored, or a draft) lies at the point.
         if (!gridIdx && _viewerManager) {
-            const auto* pts = surface->rawPointsPtr();
+            const auto* pts = std::as_const(*surface).rawPointsPtr();
             if (pts && pts->rows > 0 && pts->cols > 0) {
                 const float tol = std::max(surface->scale()[0] * 64.0f, 512.0f);
                 if (const auto hit = _viewerManager->locate(*surface, worldPos, tol)) {
@@ -1305,7 +1305,7 @@ bool SegmentationModule::applyManualAddTracerPreview(QuadSurface* surface)
 
     const auto& snapshot = _manualAddTool->entrySnapshotPoints();
     const auto& fill = _manualAddTool->fillVertices();
-    const auto* tracedPoints = surface->rawPointsPtr();
+    const auto* tracedPoints = std::as_const(*surface).rawPointsPtr();
     if (snapshot.empty() || fill.empty() || !tracedPoints || tracedPoints->empty()) {
         return false;
     }
@@ -2909,7 +2909,7 @@ bool SegmentationModule::saveSurface(QuadSurface* surface, bool vertices, const 
         if (_saveFuture.isRunning()) {
             _saveFuture.waitForFinished();
         }
-        const auto* points = surface->rawPointsPtr();
+        const auto* points = std::as_const(*surface).rawPointsPtr();
         storeEdit->save(*surface, vertices && points ? cv::Rect(0, 0, points->cols, points->rows) : cv::Rect(), loaded,
                         _state->objectStoreSession()->draftRevision(surface->id), geometryRevision);
         return true;

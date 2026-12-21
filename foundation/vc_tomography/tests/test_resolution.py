@@ -297,7 +297,7 @@ def test_nearest_angle_bins(tmp_path, device, backprojector):
     kw = dict(backprojector=backprojector, tomo_params={"num_iter": "1"} if backprojector == "sirt" else {})
     got = recon(scan, device, angle_interp="nearest", **kw).reconstruct(h, h + 1, debug=True)
     f = angles / (360 / ngrid)
-    bins = np.concatenate([[0], np.cumsum(np.rint(np.diff(f)).astype(int))])     # consecutive projections, consecutive bins
+    bins = np.floor(f - f[0] + 0.5).astype(int)
     assert bins[70] - bins[69] == 2                                               # the missing projection's bin is skipped
     sino, angle, filled = np.zeros(ngrid), np.zeros(ngrid), np.zeros(ngrid, bool)
     for b in range(ngrid):

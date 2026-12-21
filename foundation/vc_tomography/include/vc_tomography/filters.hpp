@@ -151,6 +151,8 @@ void epr_frames(float* frames, int n_frames, int H, int W, const EprParams& p, F
 }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
+// Device memory retained by the median filter on the calling thread.
+std::size_t median_scratch_bytes();
 void median_frames(float* frames, int n_frames, int H, int W, int radius, void* stream = nullptr);
 void epr_frames(float* frames, int n_frames, int H, int W, const EprParams& p, FourierFilter& paganin,
                 void* stream = nullptr);

@@ -93,10 +93,10 @@ def test_open_scan(tmp_path):
     np.testing.assert_array_equal(got, frames[proj])
     s.check_files()
 
-    # the angle at the middle of the exposure: the captured one plus half the arc swept (median step x exposure / period)
+    # the angle at the middle of the exposure: the captured one plus half the arc swept (mean step x exposure / period)
     arc = EXPOSURE / (PERIOD_MS * 1e-3)
     assert s.exposure_arc == arc and s.count_time_s == EXPOSURE
-    np.testing.assert_array_equal(s.angles_deg, angle + 0.5 * arc * np.median(np.diff(angle)))
+    np.testing.assert_array_equal(s.angles_deg, angle + 0.5 * arc * np.mean(np.diff(angle)))
     np.testing.assert_array_equal(s.unwrapped_angles_deg, s.angles_deg)
     np.testing.assert_array_equal(s.flats_unwrapped_angles_deg, s.angles_deg[:1])
 
@@ -119,6 +119,118 @@ def test_a_record_shorter_than_its_frame_file_and_flats_at_both_ends(tmp_path):
     assert s.unwrapped_angles_deg[-1] > 360                                        # a turn and a frame, not wrapped
 
 
+def test_exposure_time_units(tmp_path):
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1")
+    expected = bliss.open_scan(str(master))
+    with h5py.File(master, "r+") as f:
+        inst = f["entry1/instrument"]
+        count = inst["flyScanDetector/count_time"]
+        count[:] *= 1000
+        count.attrs["units"] = "ms"
+        capture = inst["zebraContinuousMoveController/CaptureTime"]
+        capture[:] *= 1000
+        capture.attrs["units"] = "us"
+        del f["entry1/end_time"]
+    scan = bliss.open_scan(str(master))
+    assert scan.count_time_s == pytest.approx(EXPOSURE)
+    assert scan.exposure_arc == pytest.approx(expected.exposure_arc)
+    np.testing.assert_allclose(scan.angles_deg, expected.angles_deg, atol=1e-12, rtol=0)
+
+
+def test_rotation_angle_units(tmp_path):
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1")
+    expected = bliss.open_scan(str(master))
+    with h5py.File(master, "r+") as f:
+        angle = f["entry1/tomo_entry/sample/rotation_angle"]
+        angle[:] = np.deg2rad(angle[:])
+        angle.attrs["units"] = "rad"
+    actual = bliss.open_scan(str(master))
+    np.testing.assert_allclose(actual.unwrapped_angles_deg, expected.unwrapped_angles_deg, atol=1e-12, rtol=0)
+    with h5py.File(master, "r+") as f:
+        f["entry1/tomo_entry/sample/rotation_angle"].attrs["units"] = "mm"
+    with pytest.raises(ValueError, match="rotation_angle units"):
+        bliss.open_scan(str(master))
+
+
+def test_detector_pitches_are_compared_in_physical_units(tmp_path):
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1", supplement=None)
+    with h5py.File(master, "r+") as f:
+        det = f["entry1/tomo_entry/instrument/detector"]
+        det["x_pixel_size"][()] = 8.0
+        det["x_pixel_size"].attrs["units"] = "um"
+        det["y_pixel_size"][()] = .008
+        det["y_pixel_size"].attrs["units"] = "mm"
+    assert bliss.open_scan(str(master)).pixel_size_m == pytest.approx(8e-6)
+    with h5py.File(master, "r+") as f:
+        f["entry1/tomo_entry/instrument/detector/y_pixel_size"][()] = .016
+    with pytest.raises(ValueError, match="square detector pixels"):
+        bliss.open_scan(str(master))
+
+
+def test_geometry_cache_verifies_relocated_masters(tmp_path):
+    import shutil
+    original, *_ = _write(tmp_path / "source", 146079, "sample")
+    moved = tmp_path / "copy" / original.name
+    shutil.copytree(original.parent, moved.parent)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    raw = json.dumps(dict(scans=[str(original)], scan_identities=[
+        dict(sample_name="sample", start_time=bliss.open_scan(str(original)).start_time)]))
+    (cache / "geometry.json").write_text(raw)
+    def lookup():
+        return _core.geometry_calibration_file("", str(cache), [str(moved)], make=lambda *_: "{}")[1]
+    assert lookup() == raw
+    with h5py.File(moved, "r+") as f:
+        f["entry1/start_time"][()] = "2024-07-16T14:54:35.408+01"
+    assert json.loads(lookup()) == {}
+
+
+def test_nxtomo_projection_runs_with_different_periods(tmp_path):
+    master, _, _, proj = _write(tmp_path, 146079, "sample")
+    with h5py.File(master, "r+") as f:
+        inst = f["entry1/instrument"]
+        mid = proj[len(proj) // 2]
+        inst["image_key/image_key"][mid] = 1
+        capture = inst["zebraContinuousMoveController/CaptureTime"]
+        capture[mid + 1:] = capture[mid] + np.arange(1, len(capture) - mid) * (2 * PERIOD_MS)
+    with pytest.raises(ValueError, match="different frame periods"):
+        bliss.open_scan(str(master))
+
+
+def test_quantized_encoder_step(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "N_PROJ", 5001)
+    monkeypatch.setitem(globals(), "STEP", 360. / 5000)
+    master, angles, _, proj = _write(tmp_path, 146079, "sample")
+    angles += 173.
+    with h5py.File(master, "r+") as f:
+        f["entry1/tomo_entry/sample/rotation_angle"][proj] = angles % 360.
+    sess = _core.CalibrationSession([str(master)], 2)
+    assert sess.info(0)["frames_per_turn"] == 5000
+    expected = np.mean(np.diff(angles)) * EXPOSURE / (PERIOD_MS * 1e-3)
+    np.testing.assert_allclose(sess.series(0, 2, "angle_deg"), angles + expected / 2, atol=1e-12)
+
+
+def test_optional_beam_monitor(tmp_path):
+    from vc_tomography.calibration import reduce_darks_flats
+
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1")
+    monitor = "entry1/tomo_entry/control/data"
+    with h5py.File(master, "r+") as f:
+        del f[monitor]
+    scan = bliss.open_scan(str(master))
+    dark, flats = reduce_darks_flats(scan)
+    np.testing.assert_array_equal(dark, 100.)
+    np.testing.assert_array_equal(flats, 4000.)
+    np.testing.assert_array_equal(scan.control_A, .2)
+    for bad in (0., -1., np.nan, np.inf, [200., 201.]):
+        with h5py.File(master, "r+") as f:
+            if monitor in f:
+                del f[monitor]
+            f[monitor] = bad
+        with pytest.raises(ValueError, match="beam monitor"):
+            bliss.open_scan(str(master))
+
+
 def test_the_pixel_size_must_be_given(tmp_path):
     master, *_ = _write(tmp_path, 146079, "sample_r1c1", supplement=None)
     with pytest.raises(ValueError, match="states no pixel size.*vc_tomography_acquisition.json"):
@@ -127,6 +239,19 @@ def test_the_pixel_size_must_be_given(tmp_path):
     (tmp_path / "vc_tomography_acquisition.json").write_text('{"pixel_size_um": 3.24, "source_sample_distance_m": 51, "propagation_distance_m": 0.5}')
     s = bliss.open_scan(str(master))
     assert s.pixel_size_m == 3.24 * 1e-6 and s.distance_m == 0.5 and np.isnan(s.energy_kev)
+
+
+def test_stage_units_before_stacking_and_placement(tmp_path):
+    master, *_ = _write(tmp_path, 120001, "grid", height=38500., in_beam=-8000.,
+                        motors=dict(ss1_y3=-0.005), supplement=dict(pixel_size_um=8., height_stage=["ss1_y1", "ss1_y3"]))
+    with h5py.File(master, "r+") as f:
+        stages = f["entry1/before_scan/ss1"]
+        stages["ss1_y1"].attrs["units"] = "um"
+        stages["ss1_y3"].attrs["units"] = "m"
+        stages["ss1_x"].attrs["units"] = "um"
+    scan = bliss.open_scan(str(master))
+    np.testing.assert_allclose(scan.z_translation_m, .0335)
+    assert scan.y_translation_m == pytest.approx(-.008)
 
 
 def test_a_height_from_stacked_stages(tmp_path):
@@ -143,7 +268,7 @@ def test_a_height_from_stacked_stages(tmp_path):
     # one name still names one motor; a motor the master does not hold, or a list of other things, is an error
     master, *_ = _write(tmp_path / "one", 130052, "s_one", height=23.9927, motors=dict(ss1_y3=13.0008), supplement=dict(pixel_size_um=7.91, height_stage="ss1_y3"))
     np.testing.assert_array_equal(bliss.open_scan(str(master)).z_translation_m, np.full(N_PROJ, 13.0008e-3))
-    for bad, match in ((["ss1_y1", "ss1_y4"], "names ss1_y4, which .* does not record"), (["ss1_y1", 3], "names motors"), ([], "names no motor"), (3, "a motor's name or a list")):
+    for bad, match in (("ss1_y4", "names ss1_y4, which .* does not record"), (["ss1_y1", "ss1_y4"], "names ss1_y4, which .* does not record"), (["ss1_y1", 3], "names motors"), ([], "names no motor"), (3, "a motor's name or a list")):
         (tmp_path / "one" / "vc_tomography_acquisition.json").write_text(json.dumps(dict(pixel_size_um=7.91, height_stage=bad)))
         with pytest.raises(ValueError, match=match):
             bliss.open_scan(str(master))
@@ -236,7 +361,7 @@ def test_the_record_of_a_calibration_session(tmp_path):
     assert [(s["entry"], s["role"], s["n_frames"], s["latched"], s["helical"]) for s in st] == [
         ("darks", "dark", N_DARK, False, False), ("flats", "flat", N_FLAT, False, False), ("projections", "projection", N_PROJ - 1, True, False)]
     assert all(s["on_disk"] == [(0, s["n_frames"])] for s in st)
-    arc = np.median(np.diff(angle)) * EXPOSURE / (PERIOD_MS * 1e-3)
+    arc = np.mean(np.diff(angle[:-1])) * EXPOSURE / (PERIOD_MS * 1e-3)
     np.testing.assert_array_equal(sess.series(0, 2, "angle_deg"), angle[:-1] + 0.5 * arc)
     np.testing.assert_array_equal(sess.series(0, 2, "height_mm"), np.full(N_PROJ - 1, 38.5))
     np.testing.assert_array_equal(sess.series(0, 2, "timer_period"), np.full(N_PROJ - 1, PERIOD_MS * 1e-3))

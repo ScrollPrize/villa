@@ -4,8 +4,8 @@
 // the ring current, per flat series the ring current of each frame and an angle, and the acquisition's scalars in
 // SI units.
 //
-// Everything is derived as the reference conversion derives it (nxtomomill h52nx followed by nx2etf), and agrees
-// with the files that conversion writes bit for bit:
+// Fields follow the reference conversion (nxtomomill h52nx followed by nx2etf).
+// By default BLISS measurement epochs supersede its current estimates:
 //
 //   Scan field                      reference (ETF projections.h5 and flats.h5)
 //   projections (frame p)           projections.h5:/data (a virtual dataset), frame p
@@ -21,8 +21,9 @@
 //   energy_kev, pixel_size_m        globals/beam_energy_kev, x_pixel_size_m
 //
 // The entries of the master are taken in nxtomomill's order (by start time, to the millisecond) and typed by its
-// rules (technique/image_key, else technique/scan_category, else the title). The ring current of a frame is
-// nxtomomill's: every entry from the tomo sequence's start on that records a current gives it at its start time
+// rules (technique/image_key, else technique/scan_category, else the title). With monitor_epochs=true,
+// synchronous currents are used directly and the N.2 monitor is interpolated at N.1 trigger times.
+// Frames without these timestamps and monitor_epochs=false use nxtomomill's estimate: every entry from the tomo sequence's start on that records a current gives it at its start time
 // (one value) or spread evenly from its start time to its end time (several), and each frame, spread likewise over
 // its entry's times, takes the current interpolated linearly between those in time (in nanoseconds since the
 // epoch, as doubles).
@@ -100,13 +101,16 @@ struct Scan {
 // one such scan directory. The master may also be a NeXus scan file with an NXtomo subentry (GDA, Diamond I12:
 // <n>.nxs and its frame file): src/calibration/nxtomo.hpp states what the fields are then, and the supplement
 // file beside the master that gives what such a file does not hold (the pixel size at least).
-Scan open_scan(const std::string& path);
+Scan open_scan(const std::string& path, bool monitor_epochs = true);
+
+// BM18 folders <family>_T<ring>-<position> in name order. Every matching tile must have a master.
+std::vector<std::string> mosaic_masters(const std::string& root, const std::string& family);
 
 // The tomo scans below `root` (the directories D holding D.h5 whose master starts a tomo sequence, and the NeXus
 // NXtomo masters <n>.nxs of a directory; the walk does not enter a scan's directory and goes `max_depth` levels
 // down), sorted by name. Masters that cannot be read
 // as a scan are left out, and, with require_files, so are scans whose detector files are not all on disk.
-std::vector<Scan> discover_scans(const std::string& root, int max_depth = 3, bool require_files = false);
+std::vector<Scan> discover_scans(const std::string& root, int max_depth = 3, bool require_files = false, bool monitor_epochs = true);
 
 // The name of one scan of an extended field of view, "<base>_<kind>[_fc_|_cs_]_NNNN[_NNNN]" with kind HA, TA,
 // TA2 ... TA9 (the rule of night_rail_bm18's analyse_tetra_and_crashes).
@@ -128,7 +132,7 @@ std::optional<TetraName> parse_tetra_name(const std::string& name);
 std::vector<std::vector<int>> group_companions(const std::vector<Scan>& scans);
 
 // The one family among `scans` (throws when there are none or several, or when its members are not compatible):
-// indices of the main scan first, then its companions.
+// indices of the main scan first, then its companions. `scans` of one scan without a family: that scan alone ({0}).
 std::vector<int> pair_companions(const std::vector<Scan>& scans);
 
 }  // namespace vc_tomography::calibration

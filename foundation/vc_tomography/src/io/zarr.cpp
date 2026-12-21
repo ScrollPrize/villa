@@ -8,6 +8,8 @@
 #include <cstring>
 #include <filesystem>
 #include <future>
+#include <limits>
+#include <optional>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -15,6 +17,7 @@
 #include "vc_reader/array.hpp"
 #include "vc_reader/native/thread_pool.hpp"
 #include "vc_reader/zarr_write.hpp"
+#include "io/text_file.hpp"
 
 namespace vc_tomography {
 
@@ -42,6 +45,8 @@ struct OmeZarrWriter::Impl {
     };
     std::map<std::int64_t, Slab> open;
     std::vector<char> stored;   // per z-chunk: its slices are all in and its chunks went to the workers
+    bool in_parts = false;      // OmeZarrOptions::part given
+    std::string attrs_text;     // the group's attributes (a part's record holds them)
     std::future<void> storing;  // the slab whose chunks are being stored
     // chunk buffers, used in turn (all 0 when free)
     std::mutex bm;
@@ -120,6 +125,16 @@ struct OmeZarrWriter::Impl {
 
 namespace {
 
+constexpr const char* kParts = "vc_tomography_parts";
+
+// a level's z-chunks [b, e) whose slices of level 0 lie wholly inside [z0, z1) of a volume of Z slices
+std::array<std::int64_t, 2> chunks_inside(std::int64_t z0, std::int64_t z1, std::int64_t Z, int level, std::int64_t cz, std::int64_t gz) {
+    const std::int64_t span = cz << level;  // level 0's slices under one z-chunk of the level
+    std::int64_t b = (z0 + span - 1) / span, e = z1 >= Z ? gz : z1 / span;
+    if (e < b) e = b;
+    return {std::min(b, gz), std::min(e, gz)};
+}
+
 std::string compressor_id(const std::string& compression) {
     if (compression == "none" || compression == "zlib" || compression == "vc-delta3d") return compression;
     throw Error("OmeZarrWriter: compression must be none, zlib or vc-delta3d, not '" + compression + "'");
@@ -148,17 +163,35 @@ OmeZarrWriter::OmeZarrWriter(const std::string& path, const OmeZarrOptions& opti
     level0.level = options.compression == "zlib" ? options.zlib_level : -1;
     level0.separator = "/";
     level0.delta3dPredictor = options.compression == "vc-delta3d" ? options.delta3d_preset : std::string();
-    if (fs::exists(path)) {
-        if (!options.overwrite) throw Error(path + " exists");
-        fs::remove_all(path);
+    const auto [p0, p1] = options.part;
+    I.in_parts = p0 != 0 || p1 != 0;
+    if (I.in_parts) {
+        if (!(0 <= p0 && p0 < p1 && p1 <= I.shape[0])) throw Error("OmeZarrWriter: the part's slices [" + std::to_string(p0) + ", " + std::to_string(p1) + ") are not in the volume");
+        if (p0 % I.chunks[0] || (p1 % I.chunks[0] && p1 != I.shape[0]))
+            throw Error("OmeZarrWriter: a part starts and ends on a z-chunk of " + std::to_string(I.chunks[0]) + " slices (or the volume's end), not [" + std::to_string(p0) + ", " +
+                        std::to_string(p1) + ")");
     }
-    // (the attributes are written last: a reader finds the group only once its levels exist)
-    I.arrays.push_back(vz::Writer::create(fs::path(path) / "0", level0));
     const int levels = std::max(1, options.levels);
     I.pyramid.levels = levels - 1;
     I.pyramid.threads = static_cast<std::size_t>(std::max(1, options.threads));
     I.pyramid.delta3dPredictor = level0.delta3dPredictor;
-    if (levels > 1) vz::createPyramidLevels(path, level0, I.pyramid);
+    if (I.in_parts && fs::exists(fs::path(path) / "0")) {
+        // another part's store: its arrays must be these (the parts are of one volume)
+        const auto meta = vz::Writer::open(fs::path(path) / "0").meta();
+        if (meta.shape != vcr::Index{I.shape[0], I.shape[1], I.shape[2]} || meta.chunks != vcr::Index{I.chunks[0], I.chunks[1], I.chunks[2]} || meta.dtype != options.dtype)
+            throw Error("OmeZarrWriter: " + path + " holds another volume's arrays than this part's");
+        if (fs::exists(fs::path(path) / kParts / (std::to_string(p0) + "-" + std::to_string(p1) + ".json")) && !options.overwrite)
+            throw Error("OmeZarrWriter: " + path + " already holds part [" + std::to_string(p0) + ", " + std::to_string(p1) + ")");
+    } else {
+        if (fs::exists(path)) {
+            if (!options.overwrite) throw Error(path + " exists");
+            fs::remove_all(path);
+        }
+        // (the attributes are written last: a reader finds the group only once its levels exist)
+        vz::Writer::create(fs::path(path) / "0", level0);
+        if (levels > 1) vz::createPyramidLevels(path, level0, I.pyramid);
+    }
+    I.arrays.push_back(vz::Writer::open(fs::path(path) / "0"));
     for (int l = 0; l < levels; ++l) {
         if (l) I.arrays.push_back(vz::Writer::open(fs::path(path) / std::to_string(l)));
         const vcr::Index& s = I.arrays.back().meta().shape;
@@ -192,7 +225,8 @@ OmeZarrWriter::OmeZarrWriter(const std::string& path, const OmeZarrOptions& opti
         if (!extra.is_object()) throw Error("OmeZarrWriter: attrs_json must be a JSON object");
         for (const auto& [k, v] : extra.items()) attrs[k] = v;
     }
-    vz::createGroup(path, attrs);
+    I.attrs_text = attrs.dump();
+    if (!I.in_parts) vz::createGroup(path, attrs);  // (a part's group is written by assemble_parts)
     I.item = I.arrays[0].meta().itemsize();
     I.chunk_bytes = I.arrays[0].meta().chunkBytes();
     I.stored.assign(static_cast<std::size_t>(I.grid[0]), 0);
@@ -216,6 +250,7 @@ void OmeZarrWriter::block(std::int64_t z, int x0, int y0, int w, int h, const vo
     if (I.closed) throw Error("OmeZarrWriter: closed");
     const std::int64_t cz = I.chunks[0], cy = I.chunks[1], cx = I.chunks[2];
     if (z < 0 || z >= I.shape[0]) throw Error("OmeZarrWriter: slice " + std::to_string(z) + " outside the volume");
+    if (I.in_parts && (z < I.opt.part[0] || z >= I.opt.part[1])) throw Error("OmeZarrWriter: slice " + std::to_string(z) + " outside the part this writer writes");
     const bool empty = w <= 0 || h <= 0;
     if (!empty && (x0 < 0 || y0 < 0 || x0 + static_cast<std::int64_t>(w) > I.shape[2] || y0 + static_cast<std::int64_t>(h) > I.shape[1]))
         throw Error("OmeZarrWriter: block outside the slice");
@@ -272,20 +307,153 @@ void OmeZarrWriter::close(const std::function<std::function<void()>(int, std::in
     for (int l = 1; l < levels(); ++l) {
         const vcr::Index& c = I.arrays[l].meta().chunks;
         const ZarrIndex& s = I.level_shapes[l];
-        const std::int64_t gz = (s[0] + c[0] - 1) / c[0], per_slab = ((s[1] + c[1] - 1) / c[1]) * ((s[2] + c[2] - 1) / c[2]);
+        std::int64_t gz = (s[0] + c[0] - 1) / c[0];
+        const std::int64_t per_slab = ((s[1] + c[1] - 1) / c[1]) * ((s[2] + c[2] - 1) / c[2]);
+        // a part: the level's z-chunks wholly inside its slices (the others are assemble_parts')
+        std::optional<vz::ChunkRange> range;
+        if (I.in_parts) {
+            const auto [b, e] = chunks_inside(I.opt.part[0], I.opt.part[1], I.shape[0], l, c[0], gz);
+            if (b == e) continue;
+            range = vz::ChunkRange{{b, 0, 0}, {e, std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::max()}};
+            gz = e - b;
+        }
         const std::function<void()> step = progress ? progress(l, gz) : std::function<void()>();
         std::mutex pm;
         std::int64_t slabs = 0;
+        std::atomic<std::int64_t> chunks_done{0};
         // (a meter: one step per z-chunk's worth of chunks done, in whatever order the workers finish them)
-        vz::writePyramidLevel(I.path, l, I.pyramid, std::nullopt, [&](std::size_t done, std::size_t) {
+        vz::writePyramidLevel(I.path, l, I.pyramid, range, [&](std::size_t done, std::size_t) {
+            chunks_done = static_cast<std::int64_t>(done);
             if (!step) return;
             std::lock_guard<std::mutex> p(pm);
             while (slabs < gz && static_cast<std::int64_t>(done) >= (slabs + 1) * per_slab) ++slabs, step();
         });
-        const std::int64_t kept = static_cast<std::int64_t>(I.arrays[l].storedChunks().size());
-        I.written += kept;
-        I.skipped += gz * per_slab - kept;
+        if (I.in_parts) {
+            I.written += chunks_done;  // (written or left out as empty: the store may hold other parts' chunks)
+        } else {
+            const std::int64_t kept = static_cast<std::int64_t>(I.arrays[l].storedChunks().size());
+            I.written += kept;
+            I.skipped += gz * per_slab - kept;
+        }
     }
+    if (I.in_parts) {
+        // the record of a part that is in: assemble_parts takes the parts from these
+        const vz::Json record{{"part", {I.opt.part[0], I.opt.part[1]}},
+                              {"shape", {I.shape[0], I.shape[1], I.shape[2]}},
+                              {"delta3d_preset", I.pyramid.delta3dPredictor},
+                              {"attrs", vz::Json::parse(I.attrs_text)}};
+        const fs::path dir = fs::path(I.path) / kParts;
+        fs::create_directories(dir);
+        const fs::path file = dir / (std::to_string(I.opt.part[0]) + "-" + std::to_string(I.opt.part[1]) + ".json");
+        io::write_text_atomic(file.string(), record.dump(1));
+    }
+}
+
+AssembledVolume assemble_parts(const std::string& path, bool allow_gaps, bool plan_only, int threads, const std::function<void(const std::string&)>& log) {
+    const auto say = [&](const std::string& line) {
+        if (log) log(line);
+    };
+    // the parts' records
+    struct Part {
+        std::array<std::int64_t, 2> z;
+        vz::Json attrs;
+        std::string preset;
+    };
+    std::vector<Part> parts;
+    vcr::Index shape;
+    std::error_code ec;
+    for (fs::directory_iterator it(fs::path(path) / kParts, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".json") continue;
+        vz::Json r;
+        try {
+            r = vz::Json::parse(io::read_text(it->path().string()));
+            Part p{{r.at("part").at(0).get<std::int64_t>(), r.at("part").at(1).get<std::int64_t>()}, r.at("attrs"), r.value("delta3d_preset", std::string())};
+            const vcr::Index s = r.at("shape").get<vcr::Index>();
+            if (!parts.empty() && s != shape) throw Error("its volume's shape is not the other parts'");
+            shape = s;
+            parts.push_back(std::move(p));
+        } catch (const Error& e) {
+            throw Error("assemble_parts: " + it->path().string() + ": " + e.what());
+        } catch (const std::exception& e) {
+            throw Error("assemble_parts: " + it->path().string() + " is not a part's record: " + e.what());
+        }
+    }
+    if (parts.empty()) throw Error("assemble_parts: " + path + " holds no parts (" + kParts + "/ of closed writers)");
+    std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.z < b.z; });
+    const auto common = [](vz::Json attrs) {
+        attrs.erase("vc_tomography");
+        return attrs;
+    };
+    AssembledVolume out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        out.parts.push_back(parts[i].z);
+        if (common(parts[i].attrs) != common(parts[0].attrs))
+            throw Error("assemble_parts: parts [" + std::to_string(parts[0].z[0]) + ", " + std::to_string(parts[0].z[1]) + ") and [" + std::to_string(parts[i].z[0]) + ", " +
+                        std::to_string(parts[i].z[1]) + ") are not of one volume: their attributes differ (calibration, window, placement, ...)");
+        if (i && parts[i].z[0] < parts[i - 1].z[1])
+            throw Error("assemble_parts: parts [" + std::to_string(parts[i - 1].z[0]) + ", " + std::to_string(parts[i - 1].z[1]) + ") and [" + std::to_string(parts[i].z[0]) + ", " +
+                        std::to_string(parts[i].z[1]) + ") overlap");
+    }
+    std::int64_t at = 0;
+    for (const Part& p : parts) {
+        if (p.z[0] > at) out.gaps.push_back({at, p.z[0]});
+        at = p.z[1];
+    }
+    if (at < shape[0]) out.gaps.push_back({at, shape[0]});
+    std::string listed;
+    for (const auto& g : out.gaps) listed += " [" + std::to_string(g[0]) + ", " + std::to_string(g[1]) + ")";
+    say(std::to_string(parts.size()) + " parts of " + std::to_string(shape[0]) + " slices" + (out.gaps.empty() ? "" : "; no part holds slices" + listed));
+    if (!out.gaps.empty() && !allow_gaps) throw Error("assemble_parts: no part holds slices" + listed + " of " + path + " (allow_gaps: leave them 0)");
+
+    // the chunks of further levels no single part wrote, level by level
+    const vz::Json& multiscales = parts[0].attrs.at("multiscales").at(0);
+    const int levels = static_cast<int>(multiscales.at("datasets").size());
+    vz::PyramidOptions pyramid;
+    pyramid.levels = levels - 1;
+    pyramid.threads = static_cast<std::size_t>(std::max(1, threads));
+    pyramid.delta3dPredictor = parts[0].preset;  // (vc-delta3d: the encoder's predictor, as the parts' levels)
+    for (int l = 1; l < levels; ++l) {
+        const auto meta = vz::Writer::open(fs::path(path) / std::to_string(l)).meta();
+        const std::int64_t gz = (meta.shape[0] + meta.chunks[0] - 1) / meta.chunks[0];
+        std::vector<char> inside(static_cast<std::size_t>(gz), 0);
+        for (const Part& p : parts) {
+            const auto [b, e] = chunks_inside(p.z[0], p.z[1], shape[0], l, meta.chunks[0], gz);
+            for (std::int64_t iz = b; iz < e; ++iz) inside[static_cast<std::size_t>(iz)] = 1;
+        }
+        std::vector<std::array<std::int64_t, 2>> runs;  // z-chunks [b, e) to write
+        for (std::int64_t iz = 0; iz < gz; ++iz)
+            if (!inside[static_cast<std::size_t>(iz)]) {
+                if (!runs.empty() && runs.back()[1] == iz) ++runs.back()[1];
+                else runs.push_back({iz, iz + 1});
+            }
+        if (runs.empty()) continue;
+        if (!out.first_shared_level) out.first_shared_level = l;
+        if (plan_only) break;
+        std::int64_t n = 0;
+        for (const auto& r : runs) n += r[1] - r[0];
+        say("level " + std::to_string(l) + ": " + std::to_string(n) + " of " + std::to_string(gz) + " z-chunks lie across parts: written from level " + std::to_string(l - 1));
+        for (const auto& r : runs) {
+            std::atomic<std::int64_t> done{0};
+            vz::writePyramidLevel(path, l, pyramid,
+                                  vz::ChunkRange{{r[0], 0, 0}, {r[1], std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::max()}},
+                                  [&](std::size_t d, std::size_t) { done = static_cast<std::int64_t>(d); });
+            out.chunks_written += done;
+        }
+    }
+    if (plan_only) return out;
+
+    // the group: the first part's attributes, with every part's slices and run
+    vz::Json attrs = parts[0].attrs;
+    vz::Json listed_parts = vz::Json::array();
+    for (const Part& p : parts) {
+        vz::Json entry{{"z", {p.z[0], p.z[1]}}};
+        if (p.attrs.contains("vc_tomography")) entry["vc_tomography"] = p.attrs.at("vc_tomography");
+        listed_parts.push_back(std::move(entry));
+    }
+    attrs["vc_tomography_parts"] = std::move(listed_parts);
+    vz::createGroup(path, attrs);
+    say("the group's attributes written: " + path + " is whole");
+    return out;
 }
 
 void OmeZarrWriter::read(int level, std::int64_t z0, std::int64_t z1, void* out) const {

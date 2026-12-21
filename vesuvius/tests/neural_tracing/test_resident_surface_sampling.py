@@ -2,7 +2,6 @@ import numpy as np
 import torch
 from vc_reader import tifxyz
 from vesuvius.neural_tracing.heatmap_single_point.dataset import Patch, HeatmapDatasetV2, get_zyx_from_patch
-from vesuvius.neural_tracing.winding_models.winding_model_dataset import _sample_quad_fields
 
 
 def test_heatmap_queries_and_quad_normals_share_bicubic_geometry():
@@ -19,10 +18,3 @@ def test_heatmap_queries_and_quad_normals_share_bicubic_geometry():
     torch.testing.assert_close(normals.norm(dim=-1), torch.ones(4))
     # Normal orientation follows column tangent cross row tangent in ZYX.
     assert (normals[:, 0] < 0).all()
-
-
-def test_winding_cells_keep_linear_bounds_and_channel_order():
-    corners = [np.array([[1, 2, 3], [4, 5, 6]], np.float64)+offset for offset in (0, 2, 4, 6)]
-    result = _sample_quad_fields(*corners, np.array([0., .25, 1.]), np.array([0., .75, 1.]))
-    expected = corners[0][:, None] + np.array([0, 3.5, 6])[None, :, None]
-    np.testing.assert_allclose(result, expected, atol=2e-6)

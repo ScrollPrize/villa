@@ -89,14 +89,15 @@ ApodisationWidths apodisation_widths(int n_cols, double est_cor_main_offset, dou
                                      double transition_width_horizontal = 1000.0, double transition_width_borders = 50.0);
 
 // Images of the detector (darks, flats, weights: n images of (rows, cols)) as RawReader(reduce=) gives the frames
-// stored as JPEG 2000 in chunks of chunk_rows rows: `reduce` levels of the irreversible (9/7) wavelet's low band,
+// stored as JPEG 2000 in chunks of chunk_rows rows: `reduce` levels of the 9/7 (or reversible 5/3) low band,
 // each chunk of rows an image of its own, sample (j, k) at the stored pixel (j, k) 2^reduce. A flat reduced so
 // divides a frame's fixed pattern out as the full-resolution flat does; a mean of 2^reduce pixels would not. A
 // last chunk that reaches beyond the frame holds zeros there (as the detector software stores it), which change
-// the frame's last two or three reduced rows, here as in the frames. Computed in double.
-// Returns n images of (rows >> reduce, cols halved `reduce` times, rounding up); out_rows, out_cols receive that.
+// the frame's last two or three reduced rows, here as in the frames. Computed in double. The reversible output
+// uses the unsigned count range of the codestream's component bit depth.
+// Returns n images of (rows, cols) halved `reduce` times, rounding up; out_rows, out_cols receive that.
 std::vector<float> at_resolution(const double* images, std::size_t n, int rows, int cols, int reduce, int chunk_rows,
-                                 int* out_rows = nullptr, int* out_cols = nullptr);
+                                 int* out_rows = nullptr, int* out_cols = nullptr, bool reversible = false, int bit_depth = 16);
 
 // Detector images (darks, flats: n images of (rows, cols)) as RawReader(bin=) gives the frames: the mean of every bin of
 // bin x bin pixels (summed in double), the rows and columns beyond the last whole bin left out. Unrounded: a binned
@@ -144,8 +145,11 @@ struct DarksFlats {
     std::vector<float> flats;  // (series, rows, cols)
     std::size_t series() const { return rows && cols ? flats.size() / (static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols)) : 0; }
 };
+// Replace occluded flat series with the open-beam reference and report whether any series changed.
+bool replace_occluded_flats(DarksFlats& d, const std::string& label, const std::string& scan_name, const std::function<void(const std::string&)>& log = nullptr);
 // progress(k): called as k more of the scan's dark and flat frames are done
-DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress = nullptr);
+// last_flats > 0 uses at most that many trailing frames of each flat series.
+DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress = nullptr, std::size_t last_flats = 0);
 // The same kept in cache_dir ("": nothing kept) as darks_flats_<scan>.bin (vc_tomography's array file: io/array_file.hpp),
 // valid for the dark and flat files it was made from (path, size, time of change), the frames taken from them and
 // the flats' ring current. Reducing a scan's 1200 frames takes most of a minute; reading them back a fraction of a second.
