@@ -27,4 +27,18 @@ int inpaintSurfaceHoles(cv::Mat_<cv::Vec3f>& points,
                         double unit = 0.0,
                         int max_iters = 2000);
 
+// Opt-in conservative nonlinear Koiter developable (K=0) + isometric shell
+// inpainting for nonnegative voxel grids (~2 voxels per step).
+// Uses the same invalid-cell convention as inpaintSurfaceHoles (x == -1 or any
+// nonfinite channel), leaves holes open unless isolated by a seven-node
+// observed margin (8-connected, <= 6000 nodes, each extent <= 112), and
+// requires no CT or learned weights. Factors a clamped linear Hessian seed
+// with Eigen, then refines the coupled 3D shell energy with Ceres LM
+// (SPARSE_NORMAL_CHOLESKY, single thread). Rejects a whole component
+// atomically if any new 4-edge is <= 0.001 or > 8 voxels. Returns the number
+// of cells written; no implicit fallback to inpaintSurfaceHoles.
+// Repairs are inferred geometry. Inspect on a copy before accepting a fill.
+int inpaintSurfaceHolesKoiter(cv::Mat_<cv::Vec3f>& points,
+                              int max_iters = 50);
+
 } // namespace vc::core::util
