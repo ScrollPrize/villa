@@ -631,6 +631,44 @@ FIT_SPIRAL_CONFIG_OVERRIDES="$(tr -d '\n' < configs/pherc0332.json)" \
   python fit_spiral.py --inputs spiral-inputs.json --object-store dataset.vcobj --cache cache-dir
 ```
 
+#### Running the chain
+
+`runners/run_chain.sh` runs the whole chain for one scroll from the
+`spiral-fitting/` checkout it lives in: the fit (`FIT_SPIRAL_CONFIG_OVERRIDES`
+= the preset, then `--overrides`), the decaying continuation, the H-only pin,
+the mesh export, `flatten_fast.py --metric` and `chunk_flat.py` (20 cm chunks
+of the flat mesh, voxel size from the manifest's `scroll.voxel_size_um`).
+Source the environment the Python needs first (native libraries) and pass
+its interpreter with `--python` (or `$PY`); the GPUs are
+`CUDA_VISIBLE_DEVICES` (the fit uses `--nproc` of them, the later stages the
+first):
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1,2,3 runners/run_chain.sh --tag s1 --preset pherc0332 \
+  --inputs spiral-inputs.json --object-store winding.vcobj --cache cache-dir \
+  --out-root out --nproc 4 --cpus 0-47 --python .venv/bin/python
+```
+
+Everything goes to `OUT_ROOT/TAG`: `fits/` (the fit run), `runs/TAG_anneal`,
+`runs/TAG_anneal_pin`, `runs/x_TAG_anneal_pin` (meshes; the flat mesh and its
+chunks under `meshes/fitted_x_TAG_anneal_pin/concat/`), the configuration
+the fit was given (`fit_config.json`), one log per stage in `logs/`, and
+`times.log`, each stage's exit code and seconds, ending in `CHAIN DONE` or
+`CHAIN FAILED at <stage>`. For a smoke run, pass a short z window and step
+count in `--overrides` (e.g. `{"z_begin": 1400, "z_end": 1500,
+"optimizer_num_training_steps": 300}`) and fewer `--anneal-steps` (6000) and
+`--pin-direct-steps` (200); `--stop-after fit` (or `STOP_AFTER=fit`) ends
+after the fit, `--from STAGE` restarts at a stage from the outputs already
+there. `--help` lists the rest.
+
+With `--splice-store STORE` the chain also splices the store's patches into
+the pinned fit (`splice_patches.py`, below) and flattens and chunks that
+mesh as well, into `runs/x_TAG_anneal_pin_SUFFIX` (`--splice-suffix`,
+default `patches`). `--splice-args` passes `--splice-*` thresholds or
+`--splice-satisfied-quads-only`; `--splice-batch` and `--splice-workers`
+size the batches. To add a splice to a finished chain, run it again with
+the same arguments plus `--splice-store ... --from splice`.
+
 `pin_gap_table.py` then remaps the finished checkpoint's gap table so each
 winding passes through the solve's fibers (largest component, their integer
 winding labels), and writes a checkpoint in the same format, a
