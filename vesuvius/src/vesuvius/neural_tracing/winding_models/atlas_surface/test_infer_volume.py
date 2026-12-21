@@ -870,7 +870,7 @@ def test_umbilicus_orients_both_groups_a_weak_overlap_joins(raw):
     raw = np.array(raw)
     specs, grads = _ring_tiles(raw)
     edges = [(0, 1, int(raw[0] * raw[1]), 5.0), (1, 2, int(raw[1] * raw[2]), 4.0)]
-    weak = [(2, 3, int(raw[2] * raw[3]), 0.5, 2)]
+    weak = [(2, 3, int(raw[2] * raw[3]), 0.5, True)]
     signs, stats = IV._solve_z2_from_edges(4, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
@@ -887,7 +887,7 @@ def test_noisy_weak_overlap_does_not_turn_groups_the_umbilicus_orients():
     raw = np.array([-1, -1, 1, 1, 1, -1])
     specs, grads = _ring_tiles(raw)
     edges = [(a, b, int(raw[a] * raw[b]), 5.0) for a, b in ((0, 1), (1, 2), (3, 4), (4, 5))]
-    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0, 0)]
+    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0, False)]
     signs, stats = IV._solve_z2_from_edges(6, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
@@ -896,23 +896,23 @@ def test_noisy_weak_overlap_does_not_turn_groups_the_umbilicus_orients():
     assert signs[2] * signs[3] != weak[0][2]
 
 
-@pytest.mark.parametrize("level", [2, 1])
-def test_usable_overlap_keeps_disagreeing_majorities_inward_around_the_umbilicus(level):
+@pytest.mark.parametrize("settled", [True, False])
+def test_usable_overlap_keeps_disagreeing_majorities_inward_around_the_umbilicus(settled):
     # review case: eight ring tiles of one inward ramp, tiles 0 to 2 a group whose tiles all agree and tiles
     # 3 to 7 a group with a clear majority the other way round, joined only by an overlap whose phase
-    # settles its sign or, too shallow to tell the signs apart, fits the gradient vote's sign
+    # settles its sign or not
     raw = np.array([1, 1, 1, 1, -1, -1, -1, -1])
     specs, grads = _ring_tiles(raw)
     pairs = ((0, 1), (1, 2), (3, 4), (4, 5), (5, 6), (6, 7))
     edges = [(a, b, int(raw[a] * raw[b]), 5.0) for a, b in pairs]
-    weak = [(2, 3, int(raw[2] * raw[3]), 3.0, level)]
+    weak = [(2, 3, int(raw[2] * raw[3]), 3.0, settled)]
     signs, stats = IV._solve_z2_from_edges(8, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
     )
     # every tile ends inward and the overlap agrees with the signs, so its offset stays
     assert np.all(signs * raw == 1)
-    assert stats["clusters"] == 1 and stats["joined_by_overlap"] == int(level == 2)
+    assert stats["clusters"] == 1 and stats["joined_by_overlap"] == int(settled)
 
 
 @pytest.mark.parametrize("right", [1, -1])
@@ -921,13 +921,13 @@ def test_usable_overlap_keeps_disagreeing_majorities_inward_around_the_umbilicus
 )
 def test_radial_votes_give_the_sign_across_a_shallow_overlap(raw, right):
     # ring tiles of one inward ramp: tiles 0 to 2 are a group whose tiles agree, the rest a second group, and
-    # the only overlap between them is shallow. Whether the sign it comes with is right (1) or wrong (-1), the
-    # two groups' radial votes align them first.
+    # the phase of the only overlap between them settles nothing. Whether the sign it comes with is right (1)
+    # or wrong (-1), the two groups' clear radial votes align them.
     raw = np.array(raw)
     m = len(raw)
     specs, grads = _ring_tiles(raw)
     edges = [(a, a + 1, int(raw[a] * raw[a + 1]), 5.0) for a in range(m - 1) if a != 2]
-    weak = [(2, 3, right * int(raw[2] * raw[3]), 50.0, 1)]
+    weak = [(2, 3, right * int(raw[2] * raw[3]), 50.0, False)]
     signs, stats = IV._solve_z2_from_edges(m, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
@@ -936,10 +936,21 @@ def test_radial_votes_give_the_sign_across_a_shallow_overlap(raw, right):
     assert stats["joined_by_umbilicus"] == 1 and stats["clusters"] == 1
 
 
-@pytest.mark.parametrize("raw", [[1, 1, 1, 1, 1], [1, 1, 1, -1, -1], [-1, -1, -1, -1, 1, 1, 1, 1]])
-def test_stage2_shallow_overlap_with_a_wrong_vote_stays_aligned_and_continuous(tmp_path, raw):
-    # review case: tiles of one ramp that grows towards a far umbilicus. The ramp runs flat where tiles 2
-    # and 3 overlap, there is no band there, and ripples turn that overlap's gradient vote the wrong way.
+@pytest.mark.parametrize(
+    "raw, umbilicus",
+    [
+        ([1, 1, 1, 1, 1], (96.0, 1e5)),
+        ([1, 1, 1, -1, -1], (96.0, 1e5)),
+        ([-1, -1, -1, -1, 1, 1, 1, 1], (96.0, 1e5)),
+        # both groups' radial votes stay below _Z2_RADIAL_MIN, or there is no umbilicus at all
+        ([1, 1, -1, 1, 1], (-2500.0, 800.0)),
+        ([1, 1, -1, 1, 1], None),
+    ],
+)
+@pytest.mark.parametrize("ripple", [0.016, 0.02])
+def test_stage2_shallow_overlap_stays_aligned_and_continuous(tmp_path, raw, umbilicus, ripple):
+    # review cases: tiles of one ramp. It runs flat where tiles 2 and 3 overlap, there is no band there, and
+    # ripples turn that overlap's gradient vote the wrong way.
     s2, step = 96, 77
     _, yy, xx = np.meshgrid(np.arange(s2), np.arange(s2), np.arange(s2), indexing="ij")
     specs, true = [], []
@@ -949,17 +960,17 @@ def test_stage2_shallow_overlap_with_a_wrong_vote_stays_aligned_and_continuous(t
         phi = 0.15 * (g - flat) + 0.003 * flat + 0.3
         true.append(phi.copy())
         band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
-        ripple = 0.02 * np.sin(0.25 * yy)
+        wave = ripple * np.sin(0.25 * yy)
         if t == 2:
-            phi[:, :, step:] += ripple[:, :, step:]
+            phi[:, :, step:] += wave[:, :, step:]
         if t == 3:
-            phi[:, :, : s2 - step] -= ripple[:, :, : s2 - step]
+            phi[:, :, : s2 - step] -= wave[:, :, : s2 - step]
             band[:, :, : s2 - step] = 0.0
         IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", (s * phi + 1.7 * t).astype(np.float32), band, np.ones(phi.shape, bool))
         specs.append(IV.TileSpec(idx=t, grid_zyx=(0, 0, t), origin_zyx=(0, 0, 2 * step * t), valid_shape_zyx=(192, 192, 192)))
-    out = IV.run_stage2_phase_sync(specs, tmp_path, side=192, overlap=38, umbilicus_yx=(96.0, 1e5), sync_workers=1)
+    out = IV.run_stage2_phase_sync(specs, tmp_path, side=192, overlap=38, umbilicus_yx=umbilicus, sync_workers=1)
     signs = np.array([out["signs"][str(t)] for t in range(len(raw))])
-    assert out["z2_stats"]["components"] == 2 and out["z2_stats"]["shallow_overlaps"] == 1
+    assert out["z2_stats"]["components"] == 2 and out["z2_stats"]["settled_overlaps"] == 0
     assert len(set((signs * np.array(raw)).tolist())) == 1
     # the overlap keeps an offset for the sign its tiles end with, so every tile lands on the same ramp
     assert out["offset_stats"]["frustrated_omitted"] == 0
@@ -1022,6 +1033,6 @@ def test_stage2_fits_a_weak_overlap_on_its_whole_foreground(tmp_path):
     ws = w[::2, ::2, ::2]
     assert ws.sum() < 0.025 * w.sum() and ws.sum() == ws[25].sum()
     # the whole overlap settles the sign both tiles agree on, so all five tiles keep one direction
-    assert [(e[0], e[1], e[2], e[4]) for e in loc_weak] == [(2, 3, 1, 2)]
+    assert [(e[0], e[1], e[2], e[4]) for e in loc_weak] == [(2, 3, 1, True)]
     signs, _ = IV._solve_z2_from_edges(5, loc_z2, loc_weak)
     assert len(set(signs.tolist())) == 1

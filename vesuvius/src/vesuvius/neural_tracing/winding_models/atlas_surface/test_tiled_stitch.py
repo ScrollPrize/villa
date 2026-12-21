@@ -86,7 +86,7 @@ def test_z2_weak_overlap_keeps_a_small_group_aligned(raw, reverse, swap):
     at = [3, 2, 1, 0] if reverse else [0, 1, 2, 3]  # index of each chain tile in the solve
     edges = [(at[0], at[1], int(raw[0] * raw[1]), 5.0), (at[1], at[2], int(raw[1] * raw[2]), 4.0)]
     a, b = (at[3], at[2]) if swap else (at[2], at[3])
-    weak = [(a, b, int(raw[2] * raw[3]), 0.5, 2)]
+    weak = [(a, b, int(raw[2] * raw[3]), 0.5, True)]
     signs, stats = _solve_z2_from_edges(4, edges, weak)
     per_tile = signs[at]
     assert stats["frustrated"] == 0 and stats["components"] == 2
@@ -103,7 +103,7 @@ def test_z2_noisy_weak_overlap_does_not_turn_a_group(group_raw):
     # phase does not settle its sign and which is heavier than every sign edge
     raw = np.array(group_raw + group_raw)
     edges = [(a, b, int(raw[a] * raw[b]), 5.0) for a, b in ((0, 1), (1, 2), (3, 4), (4, 5))]
-    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0, 0)]
+    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0, False)]
     signs, stats = _solve_z2_from_edges(6, edges, weak)
     assert stats["components"] == 2
     # each group keeps the orientation most of its own tiles have, so the noisy overlap disagrees with the
@@ -135,46 +135,26 @@ def test_stitch_aligns_a_tile_joined_by_an_overlap_without_band(raw):
     assert err < 1e-3, f"stitched phase std {err}"
 
 
-@pytest.mark.parametrize("level", [2, 1, 0])
-@pytest.mark.parametrize("reverse", [False, True])
-def test_z2_usable_overlap_keeps_disagreeing_majorities_continuous(reverse, level):
-    # eight tiles of one ramp: tiles 0 to 2 are a group whose tiles all agree, tiles 3 to 7 (+1, -1, -1, -1,
-    # -1) a group with a clear majority the other way round, joined only by an overlap below the sign cutoff
-    raw = np.array([1, 1, 1, 1, -1, -1, -1, -1])
-    at = list(range(8))[::-1] if reverse else list(range(8))  # index of each chain tile in the solve
-    pairs = ((0, 1), (1, 2), (3, 4), (4, 5), (5, 6), (6, 7))
-    edges = [(at[a], at[b], int(raw[a] * raw[b]), 5.0) for a, b in pairs]
-    weak = [(at[2], at[3], int(raw[2] * raw[3]), 3.0, level)]
-    signs, stats = _solve_z2_from_edges(8, edges, weak)
-    per_tile = signs[at] * raw
-    assert stats["components"] == 2 and stats["frustrated"] == 0
-    # the group whose tiles all agree keeps its direction either way
-    assert np.all(per_tile[:3] == 1)
-    if level:
-        # the overlap's phase settles its sign (level 2), or fits the gradient vote's sign and is too shallow
-        # to tell the signs apart (level 1): it joins the groups, one orientation on all eight tiles
-        assert stats["joined_by_overlap"] == 1 and np.all(per_tile == 1)
-        assert stats["groups_by_rule"] == {"overlap": 1, "tile_majority": 1}
-    else:
-        # an overlap that orients nothing joins nothing: the other group keeps its own majority
-        assert stats["joined_by_overlap"] == 0 and np.all(per_tile[3:] == -1)
-
-
-@pytest.mark.parametrize("weak_sign", [1, -1])
-def test_z2_unsettled_overlap_does_not_turn_a_pair_that_agrees(weak_sign):
-    # groups of three and two tiles, all +1, joined only by a heavy overlap whose phase does not settle its
-    # sign: no umbilicus, and two tiles that agree are too few for a clear majority
-    edges = [(0, 1, 1, 5.0), (1, 2, 1, 5.0), (3, 4, 1, 5.0)]
-    weak = [(2, 3, weak_sign, 50.0, 0)]
-    signs, stats = _solve_z2_from_edges(5, edges, weak)
-    assert stats["joined_by_overlap"] == 0
-    assert np.all(signs == 1)
+@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize("raw", [[1, 1, 1, 1, -1, -1, -1, -1], [1, 1, -1, 1, 1], [1, 1, 1, 1, 1], [1, 1, 1, -1, -1]])
+def test_z2_only_a_settled_overlap_changes_the_solve(raw, settled):
+    # one ramp in two groups, tiles 0 to 2 and the rest, joined only by an overlap below the sign cutoff whose
+    # sign is right when the phase settles it and wrong when it does not
+    raw = np.array(raw)
+    edges = [(a, a + 1, int(raw[a] * raw[a + 1]), 5.0) for a in range(len(raw) - 1) if a != 2]
+    s = int(raw[2] * raw[3])
+    signs, stats = _solve_z2_from_edges(len(raw), edges, [(2, 3, s if settled else -s, 50.0, settled)])
+    assert stats["components"] == 2 and stats["clusters"] == 1 and stats["joined_by_overlap"] == int(settled)
+    # the solve roots the groups at tiles 0 and 3: a settled overlap aligns all tiles, any other one leaves the
+    # two groups the way main does, aligned when their first tiles were written alike
+    aligned = len(set((signs * raw).tolist())) == 1
+    assert aligned == (settled or raw[0] == raw[3])
 
 
 def test_z2_overlap_never_turns_two_groups_of_three_that_agree_against_each_other():
     # two groups of three tiles, all +1, joined by a heavy overlap whose phase settles the wrong sign
     edges = [(0, 1, 1, 5.0), (1, 2, 1, 5.0), (3, 4, 1, 5.0), (4, 5, 1, 5.0)]
-    signs, stats = _solve_z2_from_edges(6, edges, [(2, 3, -1, 50.0, 2)])
+    signs, stats = _solve_z2_from_edges(6, edges, [(2, 3, -1, 50.0, True)])
     assert stats["joined_by_overlap"] == 0 and np.all(signs == 1)
 
 
@@ -183,19 +163,21 @@ def test_z2_cluster_takes_the_direction_of_its_pooled_majority():
     # overlap: eleven aligned tiles, in the direction seven of them were written
     raw = np.array([1, 1, 1] + [-1] * 7 + [1])
     edges = [(a, a + 1, int(raw[a] * raw[a + 1]), 5.0) for a in range(10) if a != 2]
-    signs, stats = _solve_z2_from_edges(11, edges, [(2, 3, int(raw[2] * raw[3]), 50.0, 2)])
+    signs, stats = _solve_z2_from_edges(11, edges, [(2, 3, int(raw[2] * raw[3]), 50.0, True)])
     assert stats["joined_by_overlap"] == 1 and stats["clusters"] == 1
     assert np.all(signs * raw == -1)
 
 
-@pytest.mark.parametrize("cosine, sign", [(0.3, 1), (0.2, -1)])
-def test_z2_only_clear_radial_votes_join_groups(cosine, sign):
-    # two groups of two tiles joined by a shallow overlap whose sign would leave them in opposite directions.
-    # Their radial votes align them once both reach _Z2_RADIAL_MIN.
-    signs, comps = np.array([1, -1, 1, -1]), np.array([0, 0, 1, 1])
-    radial = (-cosine * signs.astype(np.float64), np.ones(4))  # every tile grows inward once its sign is applied
-    out, stats = _orient_sign_groups(signs, comps, [(1, 2, 1, 5.0, 1)], radial)
-    assert out[1] * out[2] == -sign and stats["joined_by_umbilicus"] == int(sign > 0)
+@pytest.mark.parametrize("cosine, joins", [(0.3, 1), (0.2, 0)])
+def test_z2_only_clear_radial_votes_change_the_solve(cosine, joins):
+    # two groups of two tiles whose tiles disagree, left opposed by the solve and by an overlap that settles
+    # nothing. Their radial votes align them once both reach _Z2_RADIAL_MIN.
+    signs, comps = np.array([1, -1, -1, 1]), np.array([0, 0, 1, 1])
+    grows = np.array([1, 1, -1, -1])  # every tile of the second group ends up growing the other way
+    radial = (-cosine * grows * signs.astype(np.float64), np.ones(4))
+    out, stats = _orient_sign_groups(signs, comps, [(1, 2, 1, 5.0, False)], radial)
+    assert stats["joined_by_umbilicus"] == joins
+    assert (out[1] * out[2] == signs[1] * signs[2]) == (not joins)
 
 
 def test_z2_weak_radial_vote_follows_the_largest_cluster():
@@ -206,12 +188,21 @@ def test_z2_weak_radial_vote_follows_the_largest_cluster():
     assert out.tolist() == signs.tolist() and stats["joined_by_umbilicus"] == 0
 
 
-@pytest.mark.parametrize("weight, level", [(50.0, 1), (1.0, 2)])
-def test_z2_settled_overlaps_join_first_and_heaviest_first(weight, level):
-    # three groups of two tiles: settled overlaps join groups 0 and 1 and groups 1 and 2, and an overlap between
-    # groups 2 and 0 that is shallow, or settled but lighter, votes against them, so it comes last
+def test_z2_group_turns_with_the_group_it_overlaps():
+    # three groups of two tiles. The solve leaves the second and third aligned and both opposed to the first, a
+    # settled overlap turns the second, and the third turns with it across an overlap that settles nothing.
+    raw = np.array([1, 1, -1, -1, -1, -1])
     edges = [(0, 1, 1, 5.0), (2, 3, 1, 5.0), (4, 5, 1, 5.0)]
-    weak = [(1, 2, 1, 3.0, 2), (3, 4, 1, 3.0, 2), (5, 0, -1, weight, level)]
+    signs, stats = _solve_z2_from_edges(6, edges, [(1, 2, -1, 3.0, True), (3, 4, -1, 50.0, False)])
+    assert stats["joined_by_overlap"] == 1 and stats["clusters"] == 1
+    assert len(set((signs * raw).tolist())) == 1
+
+
+def test_z2_settled_overlaps_join_heaviest_first():
+    # three groups of two tiles: settled overlaps join groups 0 and 1 and groups 1 and 2, and a lighter settled
+    # overlap between groups 2 and 0 votes against them, so it comes last and changes nothing
+    edges = [(0, 1, 1, 5.0), (2, 3, 1, 5.0), (4, 5, 1, 5.0)]
+    weak = [(1, 2, 1, 3.0, True), (3, 4, 1, 3.0, True), (5, 0, -1, 1.0, True)]
     signs, stats = _solve_z2_from_edges(6, edges, weak)
     assert stats["joined_by_overlap"] == 2 and stats["clusters"] == 1
     assert len(set(signs.tolist())) == 1
@@ -277,11 +268,11 @@ def test_stitch_keeps_a_shallow_overlap_between_disagreeing_majorities_continuou
     # overlap without band where the phase is so shallow that it fits both relative signs
     tiles, phi = _ramp_tiles(raw, cut=(3,), flat=3)
     w = np.ones((24, 36, 16), dtype=np.float32)
-    s, level, _, other = _overlap_fit_sign(tiles[2]["phi_96"][:, :, 20:], tiles[3]["phi_96"][:, :, :16], w)
-    assert (s, level) == (1, 1) and other is not None
+    _, settled, _, other = _overlap_fit_sign(tiles[2]["phi_96"][:, :, 20:], tiles[3]["phi_96"][:, :, :16], w)
+    assert not settled and other is not None
     out = stitch_tiles_volume(tiles, taper_margin_96=4)
     st = out["z2_stats"]
-    assert st["components"] == 2 and st["joined_by_overlap"] == 1 and st["shallow_overlaps"] == 1
+    assert st["components"] == 2 and st["settled_overlaps"] == 0
     assert len(set((np.asarray(out["signs"]) * np.array(raw)).tolist())) == 1
     aligned = out["phi_96_aligned"]
     err = min(float(np.std(aligned - phi)), float(np.std(aligned + phi)))
@@ -289,14 +280,15 @@ def test_stitch_keeps_a_shallow_overlap_between_disagreeing_majorities_continuou
 
 
 @pytest.mark.parametrize(
-    "raw", [[1, 1, 1, 1, 1], [-1, -1, -1, -1, -1], [1, 1, 1, 1, -1, -1, -1, -1], [-1, -1, -1, -1, 1, 1, 1, 1]]
+    "raw", [[1, 1, 1, 1, 1], [1, 1, -1, 1, 1], [1, 1, 1, 1, -1, -1, -1, -1], [-1, -1, -1, -1, 1, 1, 1, 1]]
 )
-def test_stitch_shallow_overlap_with_a_wrong_vote_stays_aligned(raw):
-    # review case: tiles of one ramp in two groups, where ripples turn the gradient vote of the shallow overlap
-    # between tiles 2 and 3 the wrong way while its phase fits both signs, so they stay as the model wrote them
-    tiles, phi = _ramp_tiles(raw, cut=(3,), flat=3, ripple=0.02)
+@pytest.mark.parametrize("ripple", [0.0, 0.02])
+def test_stitch_shallow_overlap_stays_aligned_whatever_its_gradient_vote(raw, ripple):
+    # review cases: tiles of one ramp in two groups that the solve aligns, where the phase of the shallow overlap
+    # between tiles 2 and 3 fits both signs and ripples turn its gradient vote the wrong way
+    tiles, phi = _ramp_tiles(raw, cut=(3,), flat=3, ripple=ripple)
     out = stitch_tiles_volume(tiles, taper_margin_96=4)
-    assert out["z2_stats"]["components"] == 2 and out["z2_stats"]["shallow_overlaps"] == 1
+    assert out["z2_stats"]["components"] == 2 and out["z2_stats"]["settled_overlaps"] == 0
     assert len(set((np.asarray(out["signs"]) * np.array(raw)).tolist())) == 1
     aligned = out["phi_96_aligned"]
     err = min(float(np.std(aligned - phi)), float(np.std(aligned + phi)))
@@ -310,33 +302,33 @@ def test_stitch_unsettled_overlap_does_not_turn_a_pair_that_agrees():
     tiles, _ = _ramp_tiles(raw, quiet=(3,))
     a, b = tiles[2], tiles[3]
     w = np.ones((24, 36, 16), dtype=np.float32)
-    assert _overlap_fit_sign(a["phi_96"][:, :, 20:], b["phi_96"][:, :, :16], w)[1] == 0
+    assert not _overlap_fit_sign(a["phi_96"][:, :, 20:], b["phi_96"][:, :, :16], w)[1]
     out = stitch_tiles_volume(tiles, taper_margin_96=4)
     assert out["z2_stats"]["components"] == 2 and out["z2_stats"]["joined_by_overlap"] == 0
     assert np.all(np.asarray(out["signs"]) == 1)
 
 
-def test_overlap_fit_sign_levels_and_offsets():
+def test_overlap_fit_sign_settles_a_sign_and_fits_offsets():
     _, yy, xx = np.meshgrid(np.arange(8), np.arange(16), np.arange(16), indexing="ij")
     ramp = 0.15 * xx + 0.05 * yy
     w = np.ones_like(ramp)
     # a ramp settles its sign whatever the gradient vote says, with the offset for that sign
-    s, level, off, other = _overlap_fit_sign(ramp + 2.0, ramp - 1.3, w, -1)
-    assert (s, level, other) == (1, 2, None) and off == pytest.approx(3.3)
-    assert _overlap_fit_sign(ramp + 2.0, -ramp + 0.7, w, 1)[:2] == (-1, 2)
-    # phase that hardly changes across the overlap fits both signs: it keeps the tiles as the model wrote them
-    # whatever the gradient vote says, and carries an offset for either sign
+    s, settled, off, other = _overlap_fit_sign(ramp + 2.0, ramp - 1.3, w, -1)
+    assert (s, settled, other) == (1, True, None) and off == pytest.approx(3.3)
+    assert _overlap_fit_sign(ramp + 2.0, -ramp + 0.7, w, 1)[:2] == (-1, True)
+    # phase that hardly changes across the overlap fits both signs: nothing is settled and each sign has an offset
     for vote in (1, -1):
-        s, level, off, other = _overlap_fit_sign(0.01 * xx + 2.0, 0.01 * xx, w, vote)
-        assert (s, level) == (1, 1) and (off, other) == pytest.approx((2.0, 2.15), abs=0.01)
-    # a gentle ramp fits one sign and half the weight for the other: it takes the sign that fits
-    for s in (1, -1):
-        assert _overlap_fit_sign(0.02 * xx + 2.0, s * 0.02 * xx, w, -s)[:2] == (s, 1)
-        assert _overlap_fit_sign(0.02 * xx + 2.0, s * 0.02 * xx, w, s)[3] is None
-    # noise fits neither sign, and too little weight orients nothing
+        s, settled, off, other = _overlap_fit_sign(0.01 * xx + 2.0, 0.01 * xx, w, vote)
+        assert (s, settled) == (vote, False)
+        assert (off, other) == pytest.approx((2.0, 2.15) if vote > 0 else (2.15, 2.0), abs=0.01)
+    # a gentle ramp fits +1 and half the weight for -1: not settled, and only +1 has an offset to fall back on
+    assert _overlap_fit_sign(0.02 * xx + 2.0, 0.02 * xx, w, 1)[1:4:2] == (False, None)
+    s, settled, _, other = _overlap_fit_sign(0.02 * xx + 2.0, 0.02 * xx, w, -1)
+    assert (s, settled) == (-1, False) and other == pytest.approx(2.0, abs=0.01)
+    # noise fits neither sign, and too little weight settles nothing
     noise = np.random.default_rng(3).normal(0.0, 1.0, ramp.shape)
-    assert _overlap_fit_sign(ramp, noise, w, 1)[1] == 0
-    assert _overlap_fit_sign(ramp, ramp, np.zeros_like(w), 1)[1] == 0
+    assert _overlap_fit_sign(ramp, noise, w, 1)[1:4:2] == (False, None)
+    assert not _overlap_fit_sign(ramp, ramp, np.zeros_like(w), 1)[1]
     small = np.zeros_like(w)
-    small[0, :4, :4] = 1.0
-    assert _overlap_fit_sign(ramp + 2.0, ramp, small, 1)[1] == 0
+    small[0, 0, :] = 1.0
+    assert not _overlap_fit_sign(ramp + 2.0, ramp, small, 1)[1]

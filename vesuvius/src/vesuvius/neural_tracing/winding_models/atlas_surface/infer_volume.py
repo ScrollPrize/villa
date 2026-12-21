@@ -1402,7 +1402,7 @@ def _orient_sign_groups_by_umbilicus(
     signs_arr: np.ndarray,
     z2_stats: dict[str, Any],
     edges: list[tuple[int, int, int, float]],
-    weak_edges: list[tuple[int, int, int, float, int]],
+    weak_edges: list[tuple[int, int, int, float, bool]],
     active_specs: list[TileSpec],
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None],
     umbilicus_yx: tuple[float, float] | list[list[float]] | None,
@@ -1449,7 +1449,7 @@ def _stage2_zband_worker(
     list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]],
     list[tuple[int, int, int, float]],
     list[tuple[int, int, int, int, int, float, float, float | None]],
-    list[tuple[int, int, int, float, int]],
+    list[tuple[int, int, int, float, bool]],
 ]:
     """Process one disjoint Z-slab band in an isolated process (zero GIL contention)."""
     phase_tile_dir = Path(phase_tile_dir_str)
@@ -1486,7 +1486,7 @@ def _stage2_zband_worker(
     tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
     loc_z2: list[tuple[int, int, int, float]] = []
     loc_raw: list[tuple[int, int, int, int, int, float, float, float | None]] = []
-    loc_weak: list[tuple[int, int, int, float, int]] = []  # overlaps below min_cosine_conf, plus their level
+    loc_weak: list[tuple[int, int, int, float, bool]] = []  # overlaps below min_cosine_conf, plus settled
 
     prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     if prev_z_key is not None:
@@ -1545,8 +1545,8 @@ def _stage2_zband_worker(
             else:
                 # below the cutoff the gradient vote is unreliable, so the phase values give the sign and the
                 # offset, over the whole overlap foreground because the strided sample can miss most of it
-                s_ij, level, raw_diff, other_diff = _overlap_fit_sign(pi_o, pj_o, w_fg, s_ij)
-                loc_weak.append((li, lj, s_ij, w_fg_sum, level))
+                s_ij, settled, raw_diff, other_diff = _overlap_fit_sign(pi_o, pj_o, w_fg, s_ij)
+                loc_weak.append((li, lj, s_ij, w_fg_sum, settled))
             loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum, other_diff))
 
         prev_slab = curr_slab
@@ -1618,7 +1618,7 @@ def run_stage2_phase_sync(
     tile_sw = np.zeros(n_act, dtype=np.float64)
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = [None] * n_act  # type: ignore[list-item]
     z2_edges: list[tuple[int, int, int, float]] = []
-    z2_weak: list[tuple[int, int, int, float, int]] = []
+    z2_weak: list[tuple[int, int, int, float, bool]] = []
     raw_pair_edges: list[tuple[int, int, int, int, int, float, float, float | None]] = []
 
     n_z = len(sorted_z_keys)
@@ -1748,7 +1748,7 @@ def run_stage2_phase_sync(
         si = int(signs_arr[li])
         sj = int(signs_arr[lj])
         if si * sj != s_ij and other_diff is not None:
-            # a shallow overlap whose phase fits both signs keeps the offset of the sign its tiles ended with
+            # an overlap whose phase fits the other sign too keeps the offset of the sign its tiles ended with
             s_ij, raw_diff = -s_ij, other_diff
         # Drop sign-frustrated edges so noisy inversions never corrupt offset sync!
         if si * sj != s_ij:
