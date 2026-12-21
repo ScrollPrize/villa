@@ -561,15 +561,19 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     if (I.options.reduce && I.options.projection_store.empty()) throw Error("frames read reduced are a projection store's: give the store (vc_tomography_projections_zarr, or the downloader's --zarr)");
     I.params = Json::parse(update_parameters(default_parameters(), params.empty() ? "{}" : params));
     std::vector<calibration::Scan> found;
+    bool one_per_folder = !I.options.scans.empty();
     if (I.options.scans.empty()) found = calibration::discover_scans(projections, 3, false, !I.legacy());
     else
         for (const std::string& name : I.options.scans) {  // only the folders named: a session's RAW_DATA holds many acquisitions
             std::vector<calibration::Scan> in = calibration::discover_scans(io::join(projections, name), 3, false, !I.legacy());
             if (in.empty()) throw Error("no scan in " + io::join(projections, name) + " (scans: folders below the projections folder)");
+            one_per_folder = one_per_folder && in.size() == 1;
             for (calibration::Scan& s : in) found.push_back(std::move(s));
         }
+    // folders of one scan each: the family in the order the folders were given (the main scan first), whatever the
+    // scans are named; otherwise the family is found among all their scans by name and geometry
     std::string said;
-    for (const int k : reconstructed_scans(found)) {  // the family: the scan with the axis in its field first
+    for (const int k : one_per_folder ? calibration::given_companions(found) : reconstructed_scans(found)) {  // the family: the scan with the axis in its field first
         I.scans.push_back(std::move(found[static_cast<std::size_t>(k)]));
         said += (said.empty() ? "" : " + ") + I.scans.back().name + " (" + std::to_string(I.scans.back().unwrapped_angles_deg.size()) + (said.empty() ? " projections)" : ")");
     }

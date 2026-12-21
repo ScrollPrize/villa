@@ -165,7 +165,10 @@ class Reconstruction {
         int bin = 1;
         // The folders below `projections` to take the scans from (each searched as `projections` is, for the scans
         // it holds), when `projections` holds more than this acquisition: a beamline's RAW_DATA of one session,
-        // say, with each scan in a folder of its own. Empty: all scans below `projections`.
+        // say, with each scan in a folder of its own. Empty: all scans below `projections`. Folders of one scan each
+        // give the scans' roles by their order, whatever the scans are named: the first the main scan (HA), then the
+        // companions (TA, TA2, ..; calibration::given_companions). A folder of several: the family is found among all
+        // the folders' scans by name and geometry, as without.
         std::vector<std::string> scans;
     };
     // projections: the folder holding the scans' folders (one scan, two, or more: the scan with the rotation axis in

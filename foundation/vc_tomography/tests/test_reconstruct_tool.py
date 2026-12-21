@@ -178,6 +178,31 @@ def test_scans_choose_the_acquisition_in_a_session_folder(tmp_path, acquisition)
     assert p.returncode and "no scan in" in p.stderr and "x_TA" in p.stderr, p.stderr
 
 
+def test_scans_give_the_roles_in_their_order(tmp_path, acquisition):
+    """--scans of folders of one scan each: the family in the order given, the scans' names not parsed (a retake,
+    .._TA_B_0001, which the HA/TA name rule does not take: without --scans there is no family); the same scan's place
+    twice is refused"""
+    N = 100
+    ang = np.arange(6 * N) * 3.6 + 0.3
+    H0 = np.concatenate([np.zeros(N), 0.5 + 150.0 * np.arange(4 * N) / N, np.full(N, 0.5 + 4 * 150.0)])
+    root = tmp_path / "retake"
+    masters = [_write(root, "s_HA", ang, H0, 20.5), _write(root, "s_TA_B", ang, H0 + 0.5, 90.5)]
+    cal = joint_calibration(masters, [(COLS - 1) / 2 + off for off in (20.5, 90.5)], H0, rows=ROWS, cols=COLS, frames_per_turn=N, pixel_um=PIXEL_UM)
+    (tmp_path / "retake.json").write_text(json.dumps(cal, default=float))
+    retake = (root, str(tmp_path / "retake.json"))
+    p = _run(tmp_path, retake, "--fractions", "0.5", "--tag", "unnamed", check=False)
+    assert p.returncode and "expected one HA/TA family, found 0" in p.stderr, p.stderr
+    p = _run(tmp_path, retake, "--fractions", "0.5", "--tag", "given", "--scans", "s_HA", "s_TA_B")
+    assert "scans: s_HA_0001 (600 projections) + s_TA_B_0001 (600)" in p.stdout + p.stderr
+    assert json.loads((tmp_path / "given" / "manifest.json").read_text())["scans"] == ["s_HA_0001", "s_TA_B_0001"]
+    _run(tmp_path, acquisition, "--fractions", "0.5", "--tag", "own")      # the same acquisition, its scans named HA and TA
+    given, own = (tifffile.imread(tmp_path / t / "slice_f0.5000.tiff").astype(np.float64) for t in ("given", "own"))
+    assert np.corrcoef(given.ravel(), own.ravel())[0, 1] > 0.999
+    (root / "again").symlink_to(root / "s_HA", target_is_directory=True)
+    p = _run(tmp_path, retake, "--fractions", "0.5", "--tag", "twice", "--scans", "s_HA", "again", check=False)
+    assert p.returncode and "recorded at the same place" in p.stderr, p.stderr
+
+
 def _run(tmp_path, acquisition, *args, check=True):
     proj, geometry = acquisition
     p = subprocess.run([str(TOOL), str(proj), "--set", f"geometry={geometry}", "--device", "cpu", "--cache_dir", str(tmp_path / "cache"),

@@ -43,7 +43,10 @@
 // line every --fetch_report SECONDS (default 30; 0: none) says what has been fetched.
 // --scans NAME ...: the scans are taken from these folders below PROJECTIONS alone (each searched for the scans it
 // holds), so that PROJECTIONS may hold more than this acquisition: a session's RAW_DATA, each scan in a folder of
-// its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition.
+// its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition. Folders of
+// one scan each are taken in the order given, the first the main scan (HA), then TA, TA2, ..., whatever the scans are
+// named (a retake: --scans HA TA for PHerc0800's .._HA_0001 and .._TA_B_0001); they must be compatible and at
+// different lateral positions.
 // --projection_store STORE.zarr --reduce R: the frames, darks and flats are read from a projection store at its
 // level R (1, 2, 3: a half, a quarter, an eighth of the detector), PROJECTIONS then holding the scans' master files
 // alone; the slices are of those frames (pixels 2^R times the stored ones), and of each scan the frames the
