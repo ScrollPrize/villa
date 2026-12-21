@@ -49,6 +49,7 @@ import argparse
 import itertools
 import json
 import math
+import signal
 import sys
 import time
 from dataclasses import dataclass
@@ -67,6 +68,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, str(_CHECKOUT_ROOT))
 
 from dinovol_2.dataset.volume_reader import open_volume
+from vc_reader._reader import CacheCancellation
 
 __all__ = [
     "LevelSource",
@@ -322,8 +324,10 @@ def staged_sources(
         return occupancy, []
     if scope in ("training", "labels") and mask_filter:
         # These scopes leave out occupancy stores above, but their mask filter
-        # still needs the coarse occupancy levels cached first.
-        occupancy = configured_levels(config, scope="occupancy", samples=samples, cache_dir=cache_dir)
+        # still needs the coarse occupancy levels of the selected stores cached first.
+        masks = {source.mask_path for source in stores}
+        occupancy = [source for source in configured_levels(config, scope="occupancy", samples=samples,
+                                                             cache_dir=cache_dir) if source.path in masks]
     coarse = occupancy if (scope == "all" or mask_filter) else []
     return coarse, stores
 
@@ -669,10 +673,20 @@ def prefetch_level(
         print(f"{desc}: no chunk positions planned", flush=True)
         return stats
 
+    if cancel is None:
+        cancel = CacheCancellation()
+    interrupted = False
+
+    def on_sigint(*_):
+        nonlocal interrupted
+        interrupted = True
+        cancel.cancel()
+
     with plan.source.open(cache_writes=True, compress_cache=bool(compress_cache),
-                          connections=connections) as array:
+                          connections=connections, threads=connections) as array:
         before = array.stats() if hasattr(array, "stats") else {}
         bytes_before = int(before.get("remote_bytes", 0)) if isinstance(before, dict) else 0
+        corrupt_before = int(before.get("corrupt", 0)) if isinstance(before, dict) else 0
         with LogProgress(total=total, desc=desc, unit="chunk", interval=log_interval, log=log) as progress:
             unique = plan.indices()
             while True:
@@ -681,22 +695,25 @@ def prefetch_level(
                     break
                 reported = 0
 
-                def on_progress(resolved, _batch_total, _reported=reported):
+                def on_progress(resolved, _batch_total):
                     nonlocal reported
-                    step = int(resolved) - _reported
+                    step = int(resolved) - reported
                     reported = int(resolved)
                     if step > 0:
                         progress.update(step)
 
+                # A KeyboardInterrupt raised inside the native progress callback would
+                # turn into a chunk failure: Ctrl-C cancels the prefill instead.
+                previous = signal.signal(signal.SIGINT, on_sigint)
                 try:
                     result = array.prefill_chunks(
                         [[int(v) for v in index] for index in batch], cancel=cancel, progress=on_progress
                     )
-                except KeyboardInterrupt as exc:
-                    raise PrefetchCancelled(f"{desc}: interrupted after {stats['chunks']} chunks") from exc
+                finally:
+                    signal.signal(signal.SIGINT, previous)
 
-                if reported < len(batch):
-                    progress.update(len(batch) - reported)
+                if reported < result.resolved_chunks:
+                    progress.update(result.resolved_chunks - reported)
 
                 stats["chunks"] += int(result.resolved_chunks)
                 stats["GETs"] += int(result.fetched_chunks)
@@ -711,12 +728,22 @@ def prefetch_level(
                 if stats["chunks"] >= total or stats["errors"]:
                     progress.update(0)
 
+                if interrupted:
+                    raise PrefetchCancelled(f"{desc}: interrupted after {stats['chunks']} chunks")
                 status = _status_name(result.status)
                 if (status == "Failed" or stats["errors"]
                         or (status not in ("Completed", "Cancelled") and result.message != "completed")):
                     raise PrefetchError(f"{desc}: {result.message}")
                 if status == "Cancelled":
                     raise PrefetchCancelled(f"{desc}: cancelled after {stats['chunks']} chunks")
+                # An undecodable source chunk reads as empty but is neither cached nor marked
+                # absent; a damaged cache entry is refetched. Only the cache can tell them apart.
+                if isinstance(after, dict) and int(after.get("corrupt", 0)) > corrupt_before:
+                    corrupt_before = int(after["corrupt"])
+                    with plan.source.open(cache_writes=False, offline=True) as cached:
+                        check = cached.prefill_chunks([[int(v) for v in index] for index in batch])
+                    if _status_name(check.status) != "Completed":
+                        raise PrefetchError(f"{desc}: chunk did not decode: {after.get('last_corrupt_chunk', '')}")
     return stats
 
 
@@ -840,7 +867,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_log(log, line)
         status = 0
         return status
-    except PrefetchCancelled as exc:
+    except (PrefetchCancelled, KeyboardInterrupt) as exc:
         print(f"Interrupted: {exc}", file=sys.stderr)
         _write_log(log, f"Interrupted: {exc}")
         status = 130
