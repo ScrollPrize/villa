@@ -209,6 +209,106 @@ void writeJitteredObj(const fs::path& path)
             obj << "f " << corner(r + 1, c) << " " << corner(r, c + 1) << " " << corner(r + 1, c + 1) << "\n";
         }
 }
+// A 45 x 45 curved cylinder patch at ~2-voxel spacing with two disjoint
+// interior holes: an eligible 3x3 hole centered at (24, 32) (a stride-4 sample
+// vertex) and a singleton hole at (22, 10) beside a collapsed quad that the
+// Koiter safety guard leaves open strictly inside stride-4 coarse quad (5, 2).
+cv::Vec3f cylinderPoint(int r, int c)
+{
+    constexpr float kRadius = 30.f;
+    const float theta = 2.f * float(c - 22) / kRadius;
+    return {100.f + kRadius * std::sin(theta),
+            100.f + 2.f * r,
+            100.f + kRadius * (1.f - std::cos(theta))};
+}
+
+QuadSurface curvedKoiterMixedHoles()
+{
+    cv::Mat_<cv::Vec3f> points(45, 45);
+    for (int r = 0; r < points.rows; ++r)
+        for (int c = 0; c < points.cols; ++c)
+            points(r, c) = cylinderPoint(r, c);
+    for (int r = 23; r <= 25; ++r)
+        for (int c = 31; c <= 33; ++c)
+            points(r, c) = {-1.f, -1.f, -1.f};
+    points(22, 9) = points(21, 10);
+    points(22, 10) = {-1.f, -1.f, -1.f};
+    return QuadSurface(points, {0.5f, 0.5f});
+}
+}
+
+TEST_CASE("vc_tifxyz2obj --inpaint-koiter fills eligible holes and leaves skipped holes open")
+{
+    Dir dir;
+    curvedKoiterMixedHoles().save(dir.path / "mixed", true);
+    const auto log = dir.path / "native.log";
+    run(tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "mixed") + " " +
+            quoted(dir.path / "native.obj") + " --inpaint-koiter",
+        log);
+    const std::string obj = readFile(dir.path / "native.obj");
+    const auto counts = checkObjRecords(obj, false);
+    CHECK(counts.faces == 2 * (44 * 44 - 4));
+
+    bool found_center = false;
+    cv::Vec3f last_v(0.f, 0.f, 0.f);
+    std::istringstream lines(obj);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("v ", 0) == 0) {
+            REQUIRE(std::sscanf(line.c_str(), "v %f %f %f", &last_v[0], &last_v[1], &last_v[2]) == 3);
+        } else if (line.rfind("vt ", 0) == 0) {
+            float u = 0.f, v = 0.f;
+            REQUIRE(std::sscanf(line.c_str(), "vt %f %f", &u, &v) == 2);
+            if (std::abs(u - 64.f) < 1e-4f && std::abs(v - 48.f) < 1e-4f) {
+                found_center = true;
+                CHECK(cv::norm(last_v - cylinderPoint(24, 32)) < 0.05f);
+            }
+        }
+    }
+    CHECK(found_center);
+
+    const std::string stderr_log = readFile(log);
+    CHECK(stderr_log.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+    CHECK(stderr_log.find("Koiter inpainting left 1 interior hole(s) (1 cell(s)) open") != std::string::npos);
+}
+
+TEST_CASE("vc_tifxyz2obj --inpaint-koiter with --keep runs at native resolution and does not bridge skipped holes")
+{
+    Dir dir;
+    curvedKoiterMixedHoles().save(dir.path / "mixed", true);
+    const auto log = dir.path / "coarse.log";
+    run(tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "mixed") + " " +
+            quoted(dir.path / "coarse.obj") + " --inpaint-koiter --keep=6.25",
+        log);
+    const auto counts = checkObjRecords(readFile(dir.path / "coarse.obj"), false);
+    CHECK(counts.faces == 2 * (11 * 11 - 1));
+
+    const std::string stderr_log = readFile(log);
+    CHECK(stderr_log.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+    CHECK(stderr_log.find("Koiter inpainting left 1 interior hole(s) (1 cell(s)) open") != std::string::npos);
+    CHECK(stderr_log.find("skipped 2 coarse face(s) without full-resolution support") != std::string::npos);
+}
+
+TEST_CASE("vc_tifxyz2obj rejects combining --inpaint and --inpaint-koiter")
+{
+    Dir dir;
+    curvedKoiterMixedHoles().save(dir.path / "mixed", true);
+    const char* combos[] = {"--inpaint --inpaint-koiter", "--inpaint-koiter --inpaint"};
+    for (size_t i = 0; i < std::size(combos); ++i) {
+        const auto output = dir.path / ("conflict_" + std::to_string(i) + ".obj");
+        const auto log = dir.path / ("conflict_" + std::to_string(i) + ".log");
+        const auto command = tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "mixed") + " " +
+                             quoted(output) + " " + combos[i] + " > " + quoted(log) + " 2>&1";
+        CHECK(std::system(command.c_str()) != 0);
+        CHECK(!fs::exists(output));
+        CHECK(readFile(log).find("--inpaint and --inpaint-koiter cannot be combined") != std::string::npos);
+    }
+
+    const auto disabled = dir.path / "disabled.obj";
+    run(tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "mixed") + " " +
+            quoted(disabled) + " --inpaint-koiter --no-inpaint",
+        dir.path / "disabled.log");
+    const auto counts = checkObjRecords(readFile(disabled), false);
+    CHECK(counts.faces == 2 * (44 * 44 - 4 - 16));
 }
 
 TEST_CASE("vc_tifxyz2obj writes a grid's vertices, UVs, normals and faces")
