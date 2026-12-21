@@ -1416,7 +1416,7 @@ def _orient_sign_groups_by_umbilicus(
     signs_arr: np.ndarray,
     z2_stats: dict[str, Any],
     edges: list[tuple[int, int, int, float]],
-    weak_edges: list[tuple[int, int, int, float]],
+    weak_edges: list[tuple[int, int, int, float, int]],
     active_specs: list[TileSpec],
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None],
     umbilicus_yx: tuple[float, float] | list[list[float]] | None,
@@ -1427,7 +1427,8 @@ def _orient_sign_groups_by_umbilicus(
     """Orient each group of sign-joined tiles again, now with the umbilicus vote at hand.
 
     The model's raw phase grows towards the umbilicus on most tiles, so a cluster of groups (groups joined
-    by weak overlaps whose phase settles their sign, see _orient_sign_groups) keeps the direction of its
+    by weak overlaps whose phase settles their sign or fits the gradient vote's sign, see
+    _orient_sign_groups) keeps the direction of its
     groups whose tiles all agree, else its clear tile majority, and otherwise is turned so its phase grows
     inward by its own radial vote. Without an umbilicus the signs are returned unchanged.
     ``z2_stats`` gets the orientation stats of the returned signs.
@@ -1506,7 +1507,7 @@ def _stage2_zband_worker(
     tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
     loc_z2: list[tuple[int, int, int, float]] = []
     loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
-    loc_weak: list[tuple[int, int, int, float, bool]] = []  # overlaps below min_cosine_conf, plus usable
+    loc_weak: list[tuple[int, int, int, float, int]] = []  # overlaps below min_cosine_conf, plus their level
 
     prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     if prev_z_key is not None:
@@ -1560,13 +1561,13 @@ def _stage2_zband_worker(
                 w_sub = w_fg
             if conf >= min_cosine_conf:
                 loc_z2.append((li, lj, s_ij, abs(signed_sum)))
+                raw_diff = _weighted_huber_offset(pi_s - float(s_ij) * pj_s, w_sub)
             else:
-                # below the cutoff the gradient vote is unreliable: the overlap's phase values give its sign
-                # when they settle it, and only then may it join two sign groups
-                fit = _overlap_fit_sign(pi_s, pj_s, w_sub)
-                s_ij = fit or s_ij
-                loc_weak.append((li, lj, s_ij, w_fg_sum, bool(fit)))
-            raw_diff = _weighted_huber_offset(pi_s - float(s_ij) * pj_s, w_sub)
+                # below the cutoff the gradient vote alone is unreliable: the phase values over the whole
+                # overlap foreground (never the strided sample, which can miss most of it) give the sign the
+                # overlap may join groups with and its offset (see _overlap_fit_sign)
+                s_ij, level, raw_diff = _overlap_fit_sign(pi_o, pj_o, w_fg, s_ij)
+                loc_weak.append((li, lj, s_ij, w_fg_sum, level))
             loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum))
 
         prev_slab = curr_slab

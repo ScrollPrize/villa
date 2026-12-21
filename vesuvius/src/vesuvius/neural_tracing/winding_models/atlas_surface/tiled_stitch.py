@@ -375,6 +375,7 @@ _Z2_WEAK_MAJORITY = 0.6
 _Z2_CLEAR_LEAD = 3
 _Z2_FIT_TOL = 0.15  # wraps between an overlap sample and the overlap's single offset for one relative sign
 _Z2_FIT_SHARE = 0.8  # overlap weight one relative sign must fit, while the other fits at most 1 minus this
+_Z2_FIT_MIN_WEIGHT = 64.0  # overlap weight (taper times foreground, half-resolution voxels) the fit needs to orient
 
 
 def _clear_majority(signs: np.ndarray) -> int:
@@ -387,46 +388,60 @@ def _clear_majority(signs: np.ndarray) -> int:
     return 1 if lead > 0 else -1
 
 
-def _overlap_fit_sign(pi: np.ndarray, pj: np.ndarray, w: np.ndarray) -> int:
-    """The relative sign an overlap's phase values settle (+1 or -1), or 0 when they settle none.
+def _overlap_fit_sign(pi: np.ndarray, pj: np.ndarray, w: np.ndarray, vote: int = 1) -> tuple[int, int, float]:
+    """Sign, level and offset of an overlap below the sign cutoff, from its phase values.
 
-    For s = +1 and s = -1 one weighted Huber offset is fitted to ``pi - s * pj``. The overlap settles s when
-    at least _Z2_FIT_SHARE of the weight lies within _Z2_FIT_TOL wraps of that offset and at most
-    1 - _Z2_FIT_SHARE does for the other sign. Phase that hardly changes across the overlap fits both signs
-    and settles nothing, and so does noise.
+    For s = +1 and s = -1 one weighted Huber offset is fitted to ``pi - s * pj`` over every weighted voxel of
+    the overlap, and s fits when at least _Z2_FIT_SHARE of the weight lies within _Z2_FIT_TOL wraps of its
+    offset. Returns ``(s, level, offset)`` with ``offset`` the one fitted for s:
+
+    - level 2 when the phase settles s: s fits and the other sign fits at most 1 - _Z2_FIT_SHARE.
+    - level 1 when the gradient vote's sign ``vote`` fits but the phase cannot tell it from the other sign,
+      as across a shallow overlap where the phase hardly changes. s is ``vote``, and the overlap still
+      carries an offset, so the groups it joins stay continuous.
+    - level 0 when the phase fits neither sign, contradicts the vote without settling, or the overlap holds
+      less than _Z2_FIT_MIN_WEIGHT. s is ``vote`` and the overlap orients nothing.
     """
+    vote = 1 if vote >= 0 else -1
     w = np.asarray(w, dtype=np.float64)
     total = float(w.sum())
     if total <= 0.0:
-        return 0
+        return vote, 0, 0.0
     pi = np.asarray(pi, dtype=np.float64)
     pj = np.asarray(pj, dtype=np.float64)
-    share = {}
+    share, offset = {}, {}
     for s in (1, -1):
         d = pi - s * pj
-        share[s] = float(w[np.abs(d - _weighted_huber_offset(d, w)) <= _Z2_FIT_TOL].sum()) / total
-    for s in (1, -1):
-        if share[s] >= _Z2_FIT_SHARE and share[-s] <= 1.0 - _Z2_FIT_SHARE:
-            return s
-    return 0
+        offset[s] = _weighted_huber_offset(d, w)
+        share[s] = float(w[np.abs(d - offset[s]) <= _Z2_FIT_TOL].sum()) / total
+    s, level = vote, 0
+    if total >= _Z2_FIT_MIN_WEIGHT:
+        for t in (1, -1):
+            if share[t] >= _Z2_FIT_SHARE and share[-t] <= 1.0 - _Z2_FIT_SHARE:
+                s, level = t, 2
+        if not level and share[vote] >= _Z2_FIT_SHARE:
+            level = 1
+    return s, level, float(offset[s])
 
 
 def _orient_sign_groups(
     signs: np.ndarray,
     components: np.ndarray,
-    weak_edges: list[tuple[int, int, int, float, bool]] = (),
+    weak_edges: list[tuple[int, int, int, float, int]] = (),
     vote=None,
 ) -> tuple[np.ndarray, dict]:
     """Choose the one flip each group of sign-joined tiles is left with (``components`` labels the groups).
 
-    ``weak_edges`` are the overlaps too weak for a sign edge, ``(i, j, s_ij, w, usable)``, usable when the
-    overlap's phase values settle the relative sign s_ij (see _overlap_fit_sign). Usable overlaps join
-    groups into clusters, heaviest first, and each cluster takes one orientation, so every usable overlap
-    that joins two groups stays consistent with the signs and keeps its offset. An overlap whose phase
-    settles nothing never orients a group.
+    ``weak_edges`` are the overlaps too weak for a sign edge, ``(i, j, s_ij, w, level)`` (see
+    _overlap_fit_sign): level 2 when the overlap's phase values settle the relative sign s_ij, level 1 when
+    they cannot tell the signs apart but fit s_ij, the gradient vote's sign, as across a shallow overlap.
+    Overlaps of either level join groups into clusters, the settled ones first and each level heaviest
+    first, and each cluster takes one orientation, so every overlap that joins two groups stays consistent
+    with the signs and keeps its offset, and the stitched phase stays continuous across it. An overlap of
+    level 0 never orients a group.
 
-    A group whose tiles all agree and number at least _Z2_CLEAR_LEAD is never turned: a usable overlap that
-    would put two such groups in opposite directions joins nothing. A cluster is oriented by the first of
+    A group whose tiles all agree and number at least _Z2_CLEAR_LEAD is never turned: an overlap that would
+    put two such groups in opposite directions joins nothing. A cluster is oriented by the first of
     these that applies: the direction of such groups in it, its clear tile majority (see _clear_majority),
     ``vote(mask, signs)`` when given (the radial vote of the masked tiles, negative when their phase grows
     towards the umbilicus, or None), turning it so its phase grows inward, and last the plain majority of
@@ -454,12 +469,12 @@ def _orient_sign_groups(
             g = parent[g]
         return g, f
 
-    usable = sorted(
-        ((float(w), int(i), int(j), int(s)) for i, j, s, w, ok in weak_edges if ok),
-        key=lambda e: (-e[0], e[1], e[2]),
+    joining = sorted(
+        ((int(level), float(w), int(i), int(j), int(s)) for i, j, s, w, level in weak_edges if level),
+        key=lambda e: (-e[0], -e[1], e[2], e[3]),
     )
     joined = 0
-    for _w, i, j, s in usable:
+    for _level, _w, i, j, s in joining:
         ra, fa = find(int(group[i]))
         rb, fb = find(int(group[j]))
         if ra == rb:
@@ -512,7 +527,8 @@ def _orient_sign_groups(
     stats: dict = {
         "orientation_rule": rule[largest] if k else "solver",
         "groups_by_rule": {r: rule.count(r) for r in sorted(set(rule))},
-        "usable_overlaps": len(usable),
+        "usable_overlaps": len(joining),
+        "shallow_overlaps": sum(1 for e in joining if e[0] == 1),
         "joined_overlaps": joined,
     }
     if radial:
@@ -524,7 +540,7 @@ def _orient_sign_groups(
 def _solve_z2_from_edges(
     n: int,
     edges: list[tuple[int, int, int, float]],
-    weak_edges: list[tuple[int, int, int, float, bool]] = (),
+    weak_edges: list[tuple[int, int, int, float, int]] = (),
     vote=None,
 ) -> tuple[np.ndarray, dict]:
     """Solve global per-tile signs `sigma_i in {+1, -1}` from weighted pairwise sign edges `(i, j, s_ij, w)`.
@@ -685,13 +701,14 @@ def solve_z2_tile_signs(
             if banded and conf >= float(min_cosine_conf):
                 edges.append((i, j, s_ij, abs(signed_sum)))
             else:
-                # below the cutoff the gradient vote is unreliable: the overlap's phase values give its sign
-                # when they settle it (on the weights the offset sync uses), and only then is it usable
+                # below the cutoff the gradient vote alone is unreliable: the overlap's phase values on the
+                # weights the offset sync uses settle its sign, or keep the vote's sign when they fit it but
+                # cannot tell the signs apart (see _overlap_fit_sign)
                 wf = (tapers[i][sl_i] * tapers[j][sl_j]).astype(np.float32)
                 if "fg_96" in tiles[i] and "fg_96" in tiles[j]:
                     wf *= (tiles[i]["fg_96"][sl_i] & tiles[j]["fg_96"][sl_j]).astype(np.float32)
-                fit = _overlap_fit_sign(tiles[i]["phi_96"][sl_i], tiles[j]["phi_96"][sl_j], wf)
-                weak.append((i, j, fit or s_ij, float(wf.sum()), bool(fit)))
+                s_ij, level, _ = _overlap_fit_sign(tiles[i]["phi_96"][sl_i], tiles[j]["phi_96"][sl_j], wf, s_ij)
+                weak.append((i, j, s_ij, float(wf.sum()), level))
 
     return _solve_z2_from_edges(n, edges, weak)
 

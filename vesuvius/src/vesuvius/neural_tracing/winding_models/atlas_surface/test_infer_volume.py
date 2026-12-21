@@ -867,7 +867,7 @@ def test_umbilicus_orients_both_groups_a_weak_overlap_joins(raw):
     raw = np.array(raw)
     specs, grads = _ring_tiles(raw)
     edges = [(0, 1, int(raw[0] * raw[1]), 5.0), (1, 2, int(raw[1] * raw[2]), 4.0)]
-    weak = [(2, 3, int(raw[2] * raw[3]), 0.5, True)]
+    weak = [(2, 3, int(raw[2] * raw[3]), 0.5, 2)]
     signs, stats = IV._solve_z2_from_edges(4, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
@@ -884,7 +884,7 @@ def test_noisy_weak_overlap_does_not_turn_groups_the_umbilicus_orients():
     raw = np.array([-1, -1, 1, 1, 1, -1])
     specs, grads = _ring_tiles(raw)
     edges = [(a, b, int(raw[a] * raw[b]), 5.0) for a, b in ((0, 1), (1, 2), (3, 4), (4, 5))]
-    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0, False)]
+    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0, 0)]
     signs, stats = IV._solve_z2_from_edges(6, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
@@ -893,15 +893,16 @@ def test_noisy_weak_overlap_does_not_turn_groups_the_umbilicus_orients():
     assert signs[2] * signs[3] != weak[0][2]
 
 
-def test_usable_overlap_keeps_disagreeing_majorities_inward_around_the_umbilicus():
+@pytest.mark.parametrize("level", [2, 1])
+def test_usable_overlap_keeps_disagreeing_majorities_inward_around_the_umbilicus(level):
     # review case: eight ring tiles of one inward ramp, tiles 0 to 2 a group whose tiles all agree and tiles
     # 3 to 7 a group with a clear majority the other way round, joined only by an overlap whose phase
-    # settles its sign
+    # settles its sign or, too shallow to tell the signs apart, fits the gradient vote's sign
     raw = np.array([1, 1, 1, 1, -1, -1, -1, -1])
     specs, grads = _ring_tiles(raw)
     pairs = ((0, 1), (1, 2), (3, 4), (4, 5), (5, 6), (6, 7))
     edges = [(a, b, int(raw[a] * raw[b]), 5.0) for a, b in pairs]
-    weak = [(2, 3, int(raw[2] * raw[3]), 3.0, True)]
+    weak = [(2, 3, int(raw[2] * raw[3]), 3.0, level)]
     signs, stats = IV._solve_z2_from_edges(8, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
@@ -909,3 +910,46 @@ def test_usable_overlap_keeps_disagreeing_majorities_inward_around_the_umbilicus
     # every tile ends inward and the overlap agrees with the signs, so its offset stays
     assert np.all(signs * raw == 1)
     assert stats["joined_overlaps"] == 1
+
+
+def test_stage2_fits_a_weak_overlap_on_its_whole_foreground(tmp_path):
+    # review case: five tiles of one ramp in one Z slab, all with the same sign. Where tiles 2 and 3 overlap
+    # there is foreground only on two thin contacts: a larger one on an odd Z slice where both tiles agree,
+    # and a smaller, steeper one on an even slice where tile 3's phase runs the other way, so the gradient
+    # vote falls below the cutoff and a sample of every second slice sees only the smaller contact
+    s2, step = 96, 77
+    _, yy, xx = np.meshgrid(np.arange(s2), np.arange(s2), np.arange(s2), indexing="ij")
+    for t in range(5):
+        g = (xx + step * t).astype(np.float64)
+        phi = 0.15 * g + 0.3
+        if t in (2, 3):
+            # a steep stretch around the smaller contact, the other way round in tile 3
+            blk = (slice(46, 55), slice(36, 50), slice(step - 2, s2) if t == 2 else slice(0, s2 - step + 2))
+            steep = 0.45 * (g[blk] - 240.0) + 0.37 * (yy[blk] - 43.0) + 36.3
+            phi[blk] = steep if t == 2 else -steep
+        fg = np.ones(phi.shape, dtype=bool)
+        band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
+        if t == 3:
+            fg[:, :, : s2 - step] = False
+            fg[41, 10:86, : s2 - step] = True
+            fg[50, 40:46, : s2 - step] = True
+            band[:, :, : s2 - step] = 0.0
+        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", (phi + 1.7 * t).astype(np.float32), band, fg)
+    ids = list(range(5))
+    _, loc_z2, _, loc_weak = IV._stage2_zband_worker(
+        [0], None, {0: ids}, {0: [(t, t + 1) for t in range(4)]}, {t: (0, 0, step * t) for t in ids},
+        {t: t for t in ids}, str(tmp_path), s2, 38, 0.35, 0.45, 0.25, False, 8, 12,
+    )
+    assert sorted((e[0], e[1]) for e in loc_z2) == [(0, 1), (1, 2), (3, 4)]
+    # a sample of every second voxel along each axis keeps under 2.5 percent of the overlap weight, all of it
+    # on the smaller contact
+    p2 = IV._load_phase_tile(tmp_path / f"t{2:07d}.bin")
+    p3 = IV._load_phase_tile(tmp_path / f"t{3:07d}.bin")
+    taper = IV._raised_cosine_taper_3d((s2, s2, s2), margin=19)
+    w = (p2[2][:, :, step:] & p3[2][:, :, : s2 - step]) * taper[:, :, step:] * taper[:, :, : s2 - step]
+    ws = w[::2, ::2, ::2]
+    assert ws.sum() < 0.025 * w.sum() and ws.sum() == ws[25].sum()
+    # the whole overlap settles the sign both tiles agree on, so all five tiles keep one direction
+    assert [(e[0], e[1], e[2], e[4]) for e in loc_weak] == [(2, 3, 1, 2)]
+    signs, _ = IV._solve_z2_from_edges(5, loc_z2, loc_weak)
+    assert len(set(signs.tolist())) == 1
