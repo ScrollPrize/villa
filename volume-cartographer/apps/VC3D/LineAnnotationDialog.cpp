@@ -189,7 +189,7 @@ std::optional<cv::Vec2f> generatedStripSurfaceCenter(CChunkedVolumeViewer* viewe
     if (!quad || !std::isfinite(linePosition)) {
         return std::nullopt;
     }
-    const auto* points = quad->rawPointsPtr();
+    const auto* points = std::as_const(*quad).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -210,7 +210,7 @@ std::optional<cv::Vec2f> generatedStripSurfaceCenter(CChunkedVolumeViewer* viewe
 // position, so it needs no position map.
 std::optional<float> generatedStripCenterlineSurfaceY(const QuadSurface* quad)
 {
-    const auto* points = quad ? quad->rawPointsPtr() : nullptr;
+    const auto* points = quad ? std::as_const(*quad).rawPointsPtr() : nullptr;
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -235,7 +235,7 @@ double stripCameraLinePosition(const CChunkedVolumeViewer::CameraState& camera,
     if (!quad || !std::isfinite(camera.surfacePtrX) || !std::isfinite(camera.surfacePtrY)) {
         return kNaN;
     }
-    const auto* points = quad->rawPointsPtr();
+    const auto* points = std::as_const(*quad).rawPointsPtr();
     if (!points || points->empty()) {
         return kNaN;
     }
@@ -1560,7 +1560,7 @@ void LineAnnotationDialog::updateFiberDisplayControlsAndGuides()
         }
         QPointF origin;
         if (i == 0 && _generatedViews.lineSurface) {
-            const auto* grid = _generatedViews.lineSurface->rawPointsPtr();
+            const auto* grid = std::as_const(*_generatedViews.lineSurface).rawPointsPtr();
             if (!grid || grid->empty()) continue;
             const auto center = _generatedViews.lineSurface->gridToSurface({0, double(grid->rows / 2)});
             origin = viewer->surfaceCoordsToScene(float(center[0]), float(center[1]));
@@ -2607,7 +2607,7 @@ void LineAnnotationDialog::anchorGeneratedStripSurfacesForUpdate(
             newControls,
             newLineRevision,
             oldPosition);
-        const auto* points = newQuad->rawPointsPtr();
+        const auto* points = std::as_const(*newQuad).rawPointsPtr();
         if (!points || points->empty()) {
             continue;
         }
@@ -6468,7 +6468,7 @@ bool LineAnnotationDialog::handleDirectionDragEvent(QObject* watched, QEvent* ev
             // controller's line, not this strip.
             const auto cpUV=surface->gridToSurface({
                 vc3d::line_annotation::generatedStripControlGridColumn(cp, _generatedViews.stripPositionMap),
-                double(surface->rawPointsPtr()->rows/2)});
+                double(std::as_const(*surface).rawPointsPtr()->rows/2)});
             const double distance=cv::norm(cpUV-cv::Vec2d(uv));
             if (distance<=best) { best=distance; chosen=&cp; chosenUV=cpUV; }
         }
@@ -6477,8 +6477,8 @@ bool LineAnnotationDialog::handleDirectionDragEvent(QObject* watched, QEvent* ev
         if (createControl) {
             chosenUV=cv::Vec2d(uv);
             const auto grid=surface->surfaceToGrid(chosenUV);
-            if (grid[0]<0 || grid[0]>surface->rawPointsPtr()->cols-1 ||
-                grid[1]<0 || grid[1]>surface->rawPointsPtr()->rows-1) return true;
+            if (grid[0]<0 || grid[0]>std::as_const(*surface).rawPointsPtr()->cols-1 ||
+                grid[1]<0 || grid[1]>std::as_const(*surface).rawPointsPtr()->rows-1) return true;
             inserted.linePosition=_generatedViews.stripPositionMap.stripGridColumnToOriginalPosition(grid[0]);
             if (!controlPointPlacementAllowedAt(inserted.linePosition)) return true;
             const cv::Vec2f sampleGrid(grid);

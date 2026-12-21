@@ -5,6 +5,7 @@
 #include <vc_object_store/objects/StoreReader.hpp>
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/tracer/Tracer.hpp"
+#include <utility>
 
 using namespace vc::objects;
 
@@ -121,7 +122,7 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
     settlePending();
     if (geometryRevision && _pin.geometryRevision != geometryRevision)
         throw std::runtime_error("The surface was saved again since this copy was made; reopen it before saving");
-    const auto& points = *surface.rawPointsPtr();
+    const auto& points = *std::as_const(surface).rawPointsPtr();
     auto request = _session->newRequest(_pin.attachment);
     request.generation = _pin.writeGeneration;
     vc::objects::expectObject(request, _pin.reference());

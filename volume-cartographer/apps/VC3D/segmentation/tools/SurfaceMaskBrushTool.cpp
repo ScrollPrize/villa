@@ -237,7 +237,7 @@ std::optional<std::pair<float, float>> SurfaceMaskBrushTool::surfaceToGridPositi
         return std::nullopt;
     }
 
-    const auto* points = _surface->rawPointsPtr();
+    const auto* points = std::as_const(*_surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -263,7 +263,7 @@ void SurfaceMaskBrushTool::paintAt(int centerRow, int centerCol)
         return;
     }
 
-    auto* points = _surface->rawPointsPtr();
+    const auto* points = std::as_const(*_surface).rawPointsPtr();
     if (!points || points->empty()) {
         return;
     }

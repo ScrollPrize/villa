@@ -20,6 +20,7 @@
 #include "vc/tracer/Tracer.hpp"
 #include "vc/ui/VCCollection.hpp"
 #include <vc_object_store/objects/StoreReader.hpp>
+#include <utility>
 
 bool SegmentationModule::prepareEditingDestination(const std::shared_ptr<QuadSurface>& surface)
 {
@@ -488,7 +489,7 @@ void SegmentationModule::offerRecoveredDraft(const QString& objectUuid)
     const auto state = session->draftState(uuid);
     const auto storeEdit = storeEditFor(surface.get());
     if (!contents || !state || !storeEdit) return;
-    const auto* points = surface->rawPointsPtr();
+    const auto* points = std::as_const(*surface).rawPointsPtr();
     const auto pin = storeEdit->pin();
     // The recovered grid must address this surface's grid in the frame it is open in.
     QString mismatch;

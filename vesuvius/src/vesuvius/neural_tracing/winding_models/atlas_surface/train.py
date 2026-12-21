@@ -45,10 +45,14 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     band_and_orient_loss,
     band_and_orient_sums,
     ddp_weighted_means,
+    evaluate_hfiber_cube,
     evaluate_implicit_cube,
+    hfiber_supervision_loss,
+    integer_crossing_slope_loss,
     multiview_consistency_loss,
     phase_crossing_loss,
     phase_geom_reg_loss,
+    phase_geom_reg_sums,
     phase_gt_loss,
     phase_monotonicity_sums,
     phase_refinement,
@@ -56,6 +60,8 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     supervised_band_positive,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+    CT_NORM_MODES,
+    DEFAULT_CT_NORM,
     AtlasV9Model,
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
@@ -80,21 +86,35 @@ def compute_lr_scales(
     backbone_delay: int = 300,
     backbone_ramp: int = 500,
     min_scale: float = 0.05,
+    schedule: str = "cosine",
+    decay_steps: int = 0,
 ) -> tuple[float, float]:
     """Return `(dec_head_scale, bb_dp_scale)` at 1-indexed `step`.
 
-    - `decoder` & `heads`: linear warmup `1..warmup`, then cosine decay to `min_scale`.
-    - `down_projection` & `backbone`: strictly `0.0` during `1..backbone_delay`, linear ramp
-      `0 -> 1` over `backbone_delay+1 .. backbone_delay+backbone_ramp`, then cosine decay.
+    - `schedule="cosine"`: linear warmup, then cosine decay to `min_scale` over the whole run.
+    - `schedule="wsd"`: linear warmup, then constant `1.0` until `total_steps - decay_steps`,
+      then cosine decay to `min_scale` over the final `decay_steps` (`decay_steps=0` stays constant).
     """
     s = max(1, int(step))
     tot = max(1, int(total_steps))
     w = max(1, min(int(warmup), tot))
+    sched = str(schedule)
+    d_steps = max(0, int(decay_steps))
+    decay_start = max(w, tot - d_steps)
+
+    def _post_warmup(cur: int, start: int) -> float:
+        if sched == "wsd":
+            if d_steps <= 0 or cur <= decay_start:
+                return 1.0
+            prog = float(cur - decay_start) / float(max(tot - decay_start, 1))
+        else:
+            prog = float(cur - start) / float(max(tot - start, 1))
+        return float(min_scale) + (1.0 - float(min_scale)) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
     if s <= w:
         dh_scale = float(s) / float(w)
     else:
-        prog = float(s - w) / float(max(tot - w, 1))
-        dh_scale = float(min_scale) + (1.0 - float(min_scale)) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+        dh_scale = _post_warmup(s, w)
 
     delay = max(0, int(backbone_delay))
     ramp = max(1, int(backbone_ramp))
@@ -103,8 +123,7 @@ def compute_lr_scales(
     elif s <= delay + ramp:
         bb_scale = float(s - delay) / float(ramp)
     else:
-        prog_b = float(s - delay - ramp) / float(max(tot - delay - ramp, 1))
-        bb_scale = float(min_scale) + (1.0 - float(min_scale)) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog_b)))
+        bb_scale = _post_warmup(s, delay + ramp)
     return dh_scale, bb_scale
 
 
@@ -694,7 +713,7 @@ class _V9TrainStepModule(nn.Module):
         )
         self._mono_sums = torch.compile(phase_monotonicity_sums) if compile_loss else phase_monotonicity_sums
         self._mono_sums_96 = torch.compile(phase_monotonicity_sums) if compile_loss else phase_monotonicity_sums
-        self._geom_reg_loss = torch.compile(phase_geom_reg_loss) if compile_loss else phase_geom_reg_loss
+        self._geom_reg_sums = torch.compile(phase_geom_reg_sums) if compile_loss else phase_geom_reg_sums
 
     def forward(
         self,
@@ -786,7 +805,7 @@ class _V9TrainStepModule(nn.Module):
             sheet_meta=sheet_meta_all,
         )
 
-        l_geom, m_geom = self._geom_reg_loss(
+        l_geom, m_geom = phase_geom_reg_loss(
             out["phi_96"],
             out.get("delta_phi_48"),
             out.get("delta_phi_96"),
@@ -797,8 +816,13 @@ class _V9TrainStepModule(nn.Module):
             pyr_res_weight=(1 - fine_scale) * cfg["phase_pyr_res_weight"] + fine_scale * cfg["phase_pyr_res_final"],
             tan_weight=float(cfg.get("phase_tan_weight", 0.50)),
             gfloor_weight=float(cfg.get("phase_gfloor_weight", 0.30)),
+            airgap_laplacian_weight=float(cfg.get("phase_airgap_laplacian_weight", 0.0)),
+            macro_mono_weight=float(cfg.get("phase_macro_mono_weight", 0.0)),
+            macro_mono_rel_margin=float(cfg.get("phasor_mono_rel_margin", 0.05)),
+            macro_mono_local_weight=float(cfg.get("phasor_mono_local_weight", 0.005)),
             band_guided_scale=band_guided_scale,
             h_vx=2.0,
+            sums_fn=self._geom_reg_sums,
         )
 
         # Synchronized 1-pair/batch independent-O_h + even-shift frozen ema_model consistency
@@ -857,8 +881,15 @@ class _V9TrainStepModule(nn.Module):
                 s_cidx,
                 s_wid,
                 ct,
+                Q_pred=out["Q"],
+                band_p=band_p,
+                phasor_grid=int(cfg["pooled_phasor_grid"]),
                 d2_weight=float(cfg["phasor_d2_weight"]),
+                airgap_d2_boost=float(cfg.get("phasor_airgap_d2_boost", 3.0)),
+                tan_weight=float(cfg.get("phasor_tan_weight", 0.0)) * float(band_guided_scale),
                 mono_weight=float(cfg["phasor_mono_weight"]),
+                mono_rel_margin=float(cfg.get("phasor_mono_rel_margin", 0.05)),
+                mono_local_weight=float(cfg.get("phasor_mono_local_weight", 0.005)),
                 sheet_weights=s_weights,
                 sheet_meta=sheet_meta_in,
             )
@@ -880,7 +911,7 @@ class _V9TrainStepModule(nn.Module):
         if coarse_mono_weight > 0.0 and "phi_24_c" in out:
             c_margin = float(cfg.get("phase_coarse_mono_margin", 0.015))
             c24_96 = trilinear_upsample_3d(out["phi_24_c"].detach(), out["phi_96"].shape[-3:])
-            ct_96 = torch.nn.functional.avg_pool3d((ct > 0).float()[:, None], 2, 2)[:, 0] > 0.5
+            ct_96 = (-torch.nn.functional.max_pool3d(-((ct > 0).float()[:, None]), 2, 2))[:, 0] > 0.5
             cm96 = ddp_weighted_means(*self._mono_sums_96(
                 c24_96[:, 0], out["phi_96"][:, 0], ct_96, c_margin, h_vx=2.0
             ))
@@ -897,6 +928,49 @@ class _V9TrainStepModule(nn.Module):
                 m_pgt["c_mono192"] = c_mono192.detach()
                 m_pgt["c_rev192"] = c_rev192.detach()
                 total = total + coarse_mono_weight * c_mono192
+        hf_weight = float(cfg.get("hfiber_loss_weight", 0.0))
+        if hf_weight > 0.0:
+            hf_pts = batch.get("hfiber_pts_zyx")
+            if hf_pts is None:
+                hf_pts = torch.zeros((0, 48, 3), dtype=torch.float32)
+                hf_tan = torch.zeros((0, 48, 3), dtype=torch.float32)
+                hf_val = torch.zeros((0, 48), dtype=torch.bool)
+                hf_cidx = torch.zeros((0,), dtype=torch.long)
+            else:
+                hf_tan = batch["hfiber_tangents"]
+                hf_val = batch["hfiber_valid"]
+                hf_cidx = batch["hfiber_cube_idx"]
+            l_hf, m_hf = hfiber_supervision_loss(
+                out["phi_96"],
+                out["band"],
+                out["Q"],
+                hf_pts,
+                hf_tan,
+                hf_val,
+                hf_cidx,
+                coord_shape=c_shape,
+                phi_192=out.get("phi_192"),
+                const_weight=float(cfg.get("hfiber_const_weight", 1.0)),
+                int_weight=float(cfg.get("hfiber_int_weight", 0.5)),
+                int_on_phi96=bool(cfg.get("hfiber_int_on_phi96", False)),
+                band_weight=float(cfg.get("hfiber_band_weight", 0.25)),
+                tan_weight=float(cfg.get("hfiber_tan_weight", 0.25)),
+                beta=float(cfg.get("hfiber_beta", 0.10)),
+            )
+            total = total + hf_weight * l_hf
+            m_pgt.update(m_hf)
+        int_slope_weight = float(cfg.get("phase_int_slope_weight", 0.0))
+        if int_slope_weight > 0.0:
+            # One slope floor where integer levels pass, on the base phase and on the final phase.
+            int_slope_floor = float(cfg.get("phase_int_slope_floor", 0.012))
+            l_int_slope, flat_96 = integer_crossing_slope_loss(out["phi_96"], ct, floor_vx=int_slope_floor)
+            m_geom["int_slope_flat96"] = flat_96
+            if out.get("phi_192") is not None:
+                l_int_slope_192, flat_192 = integer_crossing_slope_loss(out["phi_192"], ct, floor_vx=int_slope_floor)
+                l_int_slope = l_int_slope + l_int_slope_192
+                m_geom["int_slope_flat192"] = flat_192
+            total = total + int_slope_weight * l_int_slope
+            m_geom["int_slope_loss"] = l_int_slope.detach()
         m_all: dict[str, torch.Tensor] = {}
         for md in (m_bo, m_pgt, m_geom, m_mv):
             m_all.update(md)
@@ -1001,6 +1075,18 @@ def run_validation(
             source = batch["val_source"][ci]
             if "phasor_delta_96" in out:
                 cube_m["phasor_rms"] = float(out["phasor_delta_96"][out_i].square().mean().sqrt())
+            if "hfiber_cube_idx" in batch:
+                hf_sel = batch["hfiber_cube_idx"] == ci
+                if bool(hf_sel.any()):
+                    phi_al_hf = _audit_phase(out, out_i, bp_i[None] if bp_i is not None else None)
+                    hf_m = evaluate_hfiber_cube(
+                        phi_al_hf[0],
+                        bp_i,
+                        batch["hfiber_pts_zyx"][hf_sel],
+                        batch["hfiber_valid"][hf_sel],
+                        coord_shape=tuple(int(v) for v in ct_i.shape),
+                    )
+                    cube_m.update(hf_m)
             for key in ("extract_recall", "extract_err", "wrap_count_exact_acc"):
                 cube_m[f"{source}_{key}"] = cube_m[key]
             cube_m[f"{source}_cubes"] = 1.0
@@ -1143,21 +1229,28 @@ def run_validation(
     return res
 
 
-def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
+def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: dict | None = None) -> dict:
+    """Resolve a run config. `extra_defaults` adds keys (with defaults) for a trainer that has settings of its own."""
     defaults = {
         "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v14",
         "resume": "",
         "warm_start": "",
+        "resume_reset_best": False,
         "pooled_phasor_grid": 0,
         "pooled_phasor_max_turns": 0.55,
         "phasor_loss_weight": 1.0,
-        "phasor_d2_weight": 20.0,
-        "phasor_mono_weight": 20.0,
+        "phasor_d2_weight": 1.5,
+        "phasor_airgap_d2_boost": 3.0,
+        "phasor_tan_weight": 0.0,
+        "phasor_mono_weight": 8.0,
+        "phasor_mono_rel_margin": 0.05,
+        "phasor_mono_local_weight": 0.005,
         "localizer_lr": 3.0e-4,
         "init_backbone": "dinovol",
         "vit_attention_mode": "full",
         "freeze_down_projection": False,
         "decoder_96_only": False,
+        "ct_norm": DEFAULT_CT_NORM,
         "index_path": "/scratch/sean/winding_atlas/window_index_192_v9_highz_cert.json",
         "cache_dir": "/scratch/sean/volume_cache",
         "cache_writes": False,
@@ -1179,6 +1272,17 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         "pseudo_scroll_balance_min_count": 0,
         "pseudo_unseen_boost": 2.0,
         "pseudo_enable_code3": True,
+        "hfiber_cache_dirs": [],
+        "hfiber_max_fibers": 48,
+        "hfiber_points_per_fiber": 48,
+        "hfiber_min_pts": 12,
+        "hfiber_loss_weight": 0.0,
+        "hfiber_const_weight": 1.0,
+        "hfiber_int_weight": 0.5,
+        "hfiber_int_on_phi96": False,
+        "hfiber_band_weight": 0.25,
+        "hfiber_tan_weight": 0.25,
+        "hfiber_beta": 0.10,
         "steps": 15000,
         "batch": 2,
         "accum": 1,
@@ -1199,6 +1303,8 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         "decoder_lr": 2.0e-4,
         "head_lr": 3.0e-4,
         "weight_decay": 1.0e-4,
+        "lr_schedule": "cosine",
+        "lr_decay_steps": 0,
         "warmup": 200,
         "trunk_warmup_delay_steps": 0,
         "trunk_warmup_ramp_steps": 500,
@@ -1223,6 +1329,10 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         "phase_coarse_mono_weight": 0.0,
         "phase_coarse_mono_margin": 0.015,
         "phase_d2_weight": 0.15,
+        "phase_airgap_laplacian_weight": 0.0,
+        "phase_macro_mono_weight": 0.0,
+        "phase_int_slope_weight": 0.0,
+        "phase_int_slope_floor": 0.012,
         "phase_pyr_res_weight": 0.02,
         "phase_tan_weight": 0.50,
         "phase_gfloor_weight": 0.30,
@@ -1238,12 +1348,24 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         "ckpt_every": 1000,
         "val_on_start": True,
     }
+    defaults.update(extra_defaults or {})
     if cfg_path is not None:
         user_cfg = json.loads(cfg_path.read_text())
         unknown = sorted(set(user_cfg.keys()) - set(defaults.keys()))
         if unknown:
             raise ValueError(f"Unknown / inert config keys in {cfg_path}: {unknown}")
         defaults.update(user_cfg)
+    if str(defaults["ct_norm"]) not in CT_NORM_MODES:
+        raise ValueError(f"Unsupported ct_norm={defaults['ct_norm']!r}; expected one of {CT_NORM_MODES}")
+    if str(defaults["lr_schedule"]) not in ("cosine", "wsd"):
+        raise ValueError(f"Unsupported lr_schedule={defaults['lr_schedule']!r}; expected 'cosine' or 'wsd'")
+    if int(defaults["lr_decay_steps"]) < 0:
+        raise ValueError("lr_decay_steps must be >= 0")
+    for key in ("phase_airgap_laplacian_weight", "phase_macro_mono_weight", "phase_int_slope_weight"):
+        if not math.isfinite(defaults[key]) or defaults[key] < 0:
+            raise ValueError(f"Invalid {key}")
+    if not (math.isfinite(defaults["phase_int_slope_floor"]) and defaults["phase_int_slope_floor"] > 0):
+        raise ValueError("Invalid phase_int_slope_floor")
     weight, margin = defaults["phase_monotonicity_weight"], defaults["phase_monotonicity_margin"]
     if not (math.isfinite(weight) and weight >= 0 and math.isfinite(margin) and margin > 0):
         raise ValueError("Monotonicity requires a finite nonnegative weight and positive margin")
@@ -1270,7 +1392,17 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
         g = defaults["pooled_phasor_grid"]
         if type(g) is not int or g < 4 or g % 2 or defaults["side"] < 2 * g or defaults["side"] % g:
             raise ValueError(f"pooled_phasor_grid must be an even integer >= 4 dividing side={defaults['side']}")
-        for key in ("localizer_lr", "pooled_phasor_max_turns", "phasor_loss_weight", "phasor_d2_weight", "phasor_mono_weight"):
+        for key in (
+            "localizer_lr",
+            "pooled_phasor_max_turns",
+            "phasor_loss_weight",
+            "phasor_d2_weight",
+            "phasor_airgap_d2_boost",
+            "phasor_tan_weight",
+            "phasor_mono_weight",
+            "phasor_mono_rel_margin",
+            "phasor_mono_local_weight",
+        ):
             if not math.isfinite(defaults[key]) or defaults[key] < 0:
                 raise ValueError(f"Invalid {key}")
         if not defaults["localizer_lr"] or not defaults["pooled_phasor_max_turns"] or not defaults["phasor_loss_weight"]:
@@ -1291,6 +1423,68 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "") -> dict:
     if defaults["resume"] and not Path(defaults["resume"]).is_file():
         raise FileNotFoundError(f"Resume checkpoint does not exist: {defaults['resume']}")
     return defaults
+
+
+def build_train_dataset(cfg: dict, index_data: dict, *, start_step: int = 0, rank: int = 0) -> AtlasV9Dataset:
+    """Training dataset for a resolved config; `start_step` offsets the sample stream so a resumed run continues it."""
+    batch_size = int(cfg["batch"])
+    accum = int(cfg["accum"])
+    sample_offset = start_step * batch_size * accum
+    return AtlasV9Dataset(
+        index_data,
+        "train",
+        cache_dir=str(cfg["cache_dir"]),
+        cache_writes=bool(cfg.get("cache_writes", False)),
+        worker_cache_mb=int(cfg["worker_cache_mb"]),
+        surface_cache_mb=int(cfg["surface_cache_mb"]),
+        side=int(cfg["side"]),
+        jitter_vx=int(cfg["jitter_vx"]),
+        points_per_sheet=int(cfg["points_per_sheet"]),
+        multi_sheet_prob=float(cfg["multi_sheet_prob"]),
+        certified_window_prob=cfg["certified_window_prob"],
+        scroll_balance_alpha=float(cfg["scroll_balance_alpha"]),
+        scroll_balance_min_count=int(cfg["scroll_balance_min_count"]),
+        epoch_length=max((int(cfg["steps"]) - start_step) * batch_size * accum + 256, 10_000),
+        batch_size=batch_size,
+        accum=accum,
+        multiview_every_n_batches=int(cfg["multiview_every_n_batches"]),
+        base_seed=int(cfg["seed"]),
+        rank=rank,
+        sample_offset=sample_offset,
+        densified_manifest=str(cfg["densified_manifest"]) or None,
+        pseudo_manifests=list(cfg["pseudo_manifests"]) if cfg["pseudo_manifests"] else None,
+        pseudo_prob=float(cfg["pseudo_prob"]),
+        pseudo_prob_final=cfg["pseudo_prob_final"],
+        pseudo_anneal_start_step=int(cfg["pseudo_anneal_start_step"]),
+        pseudo_anneal_end_step=int(cfg["pseudo_anneal_end_step"]),
+        pseudo_scroll_balance_alpha=float(cfg["pseudo_scroll_balance_alpha"]),
+        pseudo_scroll_balance_min_count=int(cfg["pseudo_scroll_balance_min_count"]),
+        pseudo_unseen_boost=float(cfg["pseudo_unseen_boost"]),
+        pseudo_enable_code3=bool(cfg["pseudo_enable_code3"]),
+        hfiber_cache_dirs=list(cfg["hfiber_cache_dirs"]) if cfg.get("hfiber_cache_dirs") else None,
+        hfiber_max_fibers=int(cfg.get("hfiber_max_fibers", 48)),
+        hfiber_points_per_fiber=int(cfg.get("hfiber_points_per_fiber", 48)),
+        hfiber_min_pts=int(cfg.get("hfiber_min_pts", 12)),
+    )
+
+
+def build_val_dataset(cfg: dict, index_data: dict) -> AtlasV9Dataset:
+    """Validation dataset for a resolved config (all validation windows, fixed order)."""
+    return AtlasV9Dataset(
+        index_data,
+        "val",
+        cache_dir=str(cfg["cache_dir"]),
+        cache_writes=bool(cfg.get("cache_writes", False)),
+        worker_cache_mb=min(int(cfg["worker_cache_mb"]), 512),
+        surface_cache_mb=int(cfg["surface_cache_mb"]),
+        side=int(cfg["side"]),
+        points_per_sheet=int(cfg["points_per_sheet"]),
+        base_seed=int(cfg["seed"]),
+        hfiber_cache_dirs=list(cfg["hfiber_cache_dirs"]) if cfg.get("hfiber_cache_dirs") else None,
+        hfiber_max_fibers=int(cfg.get("hfiber_max_fibers", 48)),
+        hfiber_points_per_fiber=int(cfg.get("hfiber_points_per_fiber", 48)),
+        hfiber_min_pts=int(cfg.get("hfiber_min_pts", 12)),
+    )
 
 
 def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
@@ -1321,6 +1515,20 @@ def _has_logged_val_step(log_path: Path, step: int, version: int = SELECTION_VER
         except Exception:
             continue
     return False
+
+
+def build_v9_model(cfg: dict, *, init_backbone: str, grad_checkpointing: bool) -> AtlasV9Model:
+    """AtlasV9Model with the architecture settings of a training config (also the `cfg` stored in a checkpoint)."""
+    return AtlasV9Model(
+        init_backbone=init_backbone,
+        pooled_phasor_grid=cfg["pooled_phasor_grid"],
+        pooled_phasor_max_turns=cfg["pooled_phasor_max_turns"],
+        vit_attention_mode=cfg["vit_attention_mode"],
+        freeze_down_projection=bool(cfg["freeze_down_projection"]),
+        decoder_96_only=bool(cfg.get("decoder_96_only", False)),
+        grad_checkpointing=grad_checkpointing,
+        ct_norm=str(cfg["ct_norm"]),
+    )
 
 
 def main() -> None:
@@ -1368,13 +1576,9 @@ def main() -> None:
     has_resume = bool(cfg["resume"])
     warm_start = cfg["warm_start"]
     rebaseline = False
-    model = AtlasV9Model(
+    model = build_v9_model(
+        cfg,
         init_backbone=("none" if has_resume or warm_start else str(cfg["init_backbone"])),
-        pooled_phasor_grid=cfg["pooled_phasor_grid"],
-        pooled_phasor_max_turns=cfg["pooled_phasor_max_turns"],
-        vit_attention_mode=cfg["vit_attention_mode"],
-        freeze_down_projection=bool(cfg["freeze_down_projection"]),
-        decoder_96_only=bool(cfg.get("decoder_96_only", False)),
         grad_checkpointing=bool(cfg["grad_checkpointing"]),
     ).to(device)
     if device.type == "cuda" and bool(cfg.get("channels_last_3d", True)):
@@ -1398,6 +1602,9 @@ def main() -> None:
         sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["model"].items()}
         model.load_state_dict(sd, strict=True)
         best_score, rebaseline = _resume_selection(ck, selection_version)
+        if bool(cfg.get("resume_reset_best", False)):
+            # A resume into a new run directory otherwise inherits the source run's best score.
+            best_score = 999.0
         if rebaseline and any((out_dir / name).exists() for name in ("best.pt", "last.pt")):
             raise FileExistsError(f"Selection changed. Use a new output directory or resume its last.pt: {out_dir}")
         resumed_opt_sd = ck.get("opt")
@@ -1439,6 +1646,8 @@ def main() -> None:
     opt = torch.optim.AdamW(groups, weight_decay=float(cfg["weight_decay"]), fused=torch.cuda.is_available())
     if resumed_opt_sd is not None:
         opt.load_state_dict(resumed_opt_sd)
+        for pg in opt.param_groups:
+            pg["weight_decay"] = float(cfg["weight_decay"])
         resumed_opt_sd = None
 
     wrapper = _V9TrainStepModule(model, compile_loss=use_compile)
@@ -1459,7 +1668,18 @@ def main() -> None:
         version = f"v14 (phasor {cfg['pooled_phasor_grid']}³)" if cfg["pooled_phasor_grid"] else "v14 (pyramid)"
         if cfg.get("decoder_96_only"):
             version += " [96³ slim]"
-        print(f"=== Atlas {version} params (M): {pcounts} | steps={start_step}->{cfg['steps']} ===", flush=True)
+        print(
+            f"=== Atlas {version} params (M): {pcounts} | ct_norm={cfg['ct_norm']} | "
+            f"lr_sched={cfg['lr_schedule']}(decay={cfg['lr_decay_steps']}) | steps={start_step}->{cfg['steps']} ===",
+            flush=True,
+        )
+        if cfg.get("phase_macro_mono_weight", 0.0) or cfg.get("phase_airgap_laplacian_weight", 0.0):
+            print(
+                f"Base air-gap regularizers: macro_mono={cfg['phase_macro_mono_weight']} "
+                f"(rel_margin={cfg['phasor_mono_rel_margin']} local={cfg['phasor_mono_local_weight']}) "
+                f"airgap_lap={cfg['phase_airgap_laplacian_weight']}",
+                flush=True,
+            )
         if not cfg["multiview_loss_weight"] and not cfg["multiview_every_n_batches"]:
             print("Multiview disabled (no paired crops or EMA training passes)", flush=True)
         if cfg["phase_crossing_weight"]:
@@ -1470,46 +1690,16 @@ def main() -> None:
         if cfg["pooled_phasor_grid"]:
             print(
                 f"PooledPhasorHead grid={cfg['pooled_phasor_grid']}³ max_turns={cfg['pooled_phasor_max_turns']} "
-                f"w={cfg['phasor_loss_weight']} d2={cfg['phasor_d2_weight']} mono={cfg['phasor_mono_weight']} "
+                f"w={cfg['phasor_loss_weight']} d2={cfg['phasor_d2_weight']}(gap_boost={cfg['phasor_airgap_d2_boost']}) "
+                f"tan={cfg['phasor_tan_weight']} mono={cfg['phasor_mono_weight']} "
+                f"(rel_margin={cfg['phasor_mono_rel_margin']} local={cfg['phasor_mono_local_weight']}) "
                 f"trunk_delay={cfg['trunk_warmup_delay_steps']} trunk_ramp={cfg['trunk_warmup_ramp_steps']}",
                 flush=True,
             )
 
     batch_size = int(cfg["batch"])
     accum = int(cfg["accum"])
-    sample_offset = start_step * batch_size * accum
-    train_ds = AtlasV9Dataset(
-        index_data,
-        "train",
-        cache_dir=str(cfg["cache_dir"]),
-        cache_writes=bool(cfg.get("cache_writes", False)),
-        worker_cache_mb=int(cfg["worker_cache_mb"]),
-        surface_cache_mb=int(cfg["surface_cache_mb"]),
-        side=int(cfg["side"]),
-        jitter_vx=int(cfg["jitter_vx"]),
-        points_per_sheet=int(cfg["points_per_sheet"]),
-        multi_sheet_prob=float(cfg["multi_sheet_prob"]),
-        certified_window_prob=cfg["certified_window_prob"],
-        scroll_balance_alpha=float(cfg["scroll_balance_alpha"]),
-        scroll_balance_min_count=int(cfg["scroll_balance_min_count"]),
-        epoch_length=max((int(cfg["steps"]) - start_step) * batch_size * accum + 256, 10_000),
-        batch_size=batch_size,
-        accum=accum,
-        multiview_every_n_batches=int(cfg["multiview_every_n_batches"]),
-        base_seed=int(cfg["seed"]),
-        rank=rank,
-        sample_offset=sample_offset,
-        densified_manifest=str(cfg["densified_manifest"]) or None,
-        pseudo_manifests=list(cfg["pseudo_manifests"]) if cfg["pseudo_manifests"] else None,
-        pseudo_prob=float(cfg["pseudo_prob"]),
-        pseudo_prob_final=cfg["pseudo_prob_final"],
-        pseudo_anneal_start_step=int(cfg["pseudo_anneal_start_step"]),
-        pseudo_anneal_end_step=int(cfg["pseudo_anneal_end_step"]),
-        pseudo_scroll_balance_alpha=float(cfg["pseudo_scroll_balance_alpha"]),
-        pseudo_scroll_balance_min_count=int(cfg["pseudo_scroll_balance_min_count"]),
-        pseudo_unseen_boost=float(cfg["pseudo_unseen_boost"]),
-        pseudo_enable_code3=bool(cfg["pseudo_enable_code3"]),
-    )
+    train_ds = build_train_dataset(cfg, index_data, start_step=start_step, rank=rank)
     if is_main and (train_ds._densified_by_win or train_ds._pseudo_items):
         p_scrolls = len({it["scroll"] for it in train_ds._pseudo_items})
         print(
@@ -1534,17 +1724,7 @@ def main() -> None:
         worker_init_fn=_v9_worker_init_fn if int(cfg["workers"]) > 0 else None,
     )
 
-    val_ds_full = AtlasV9Dataset(
-        index_data,
-        "val",
-        cache_dir=str(cfg["cache_dir"]),
-        cache_writes=bool(cfg.get("cache_writes", False)),
-        worker_cache_mb=min(int(cfg["worker_cache_mb"]), 512),
-        surface_cache_mb=int(cfg["surface_cache_mb"]),
-        side=int(cfg["side"]),
-        points_per_sheet=int(cfg["points_per_sheet"]),
-        base_seed=int(cfg["seed"]),
-    )
+    val_ds_full = build_val_dataset(cfg, index_data)
     max_val_cubes = min(len(val_ds_full), int(cfg["val_batches"]) * batch_size)
     if is_ddp:
         # Contiguous shards so rank 0 owns [0..n0) and renders the exact same cube0..cube3 visual audits!
@@ -1576,7 +1756,11 @@ def main() -> None:
         return val_cached_batches
 
     val_compiled_bs = (1, batch_size) if use_compile else ()
-    track_slopes = bool(cfg["phase_monotonicity_weight"])
+    track_slopes = bool(
+        cfg["phase_monotonicity_weight"]
+        or cfg.get("phasor_mono_weight", 0.0)
+        or cfg.get("phase_macro_mono_weight", 0.0)
+    )
     mono_margin = cfg["phase_monotonicity_margin"] if track_slopes else None
 
     log_path = out_dir / "log.jsonl"
@@ -1632,12 +1816,16 @@ def main() -> None:
 
     model.train()
     for step in range(start_step + 1, total_steps + 1):
+        lr_sched = str(cfg.get("lr_schedule", "cosine"))
+        lr_decay = int(cfg.get("lr_decay_steps", 0))
         dh_scale, bb_scale = compute_lr_scales(
             step,
             total_steps,
             warmup=int(cfg["warmup"]),
             backbone_delay=int(cfg["backbone_warmup_delay_steps"]),
             backbone_ramp=int(cfg["backbone_warmup_ramp_steps"]),
+            schedule=lr_sched,
+            decay_steps=lr_decay,
         )
         trunk_delay = int(cfg["trunk_warmup_delay_steps"])
         if trunk_delay > 0:
@@ -1647,6 +1835,8 @@ def main() -> None:
                 warmup=int(cfg["warmup"]),
                 backbone_delay=trunk_delay,
                 backbone_ramp=int(cfg["trunk_warmup_ramp_steps"]),
+                schedule=lr_sched,
+                decay_steps=lr_decay,
             )
         else:
             trunk_scale = dh_scale
@@ -1765,16 +1955,35 @@ def main() -> None:
                         f"grad_phasor={avg.get('gn_phasor', 0):.4g} "
                         f"ph_place={avg.get('phasor_place', float('nan')):.3f} "
                         f"ph_mae={avg.get('phasor_int_mae', float('nan')):.3f} "
-                        f"ph_d2={avg.get('phasor_d2', float('nan')):.5f} "
+                        f"ph_d2={avg.get('phasor_d2', float('nan')):.4f} "
+                        f"ph_tan={avg.get('phasor_tan', float('nan')):.4f} "
                         f"ph_rms={avg.get('phasor_rms', float('nan')):.3f} "
                         f"ph_max={avg.get('phasor_max', float('nan')):.3f} "
+                        f"ph_rev={avg.get('phasor_rev', float('nan')):.3%} "
                     )
-                if track_slopes:
+                if cfg["phase_monotonicity_weight"]:
                     grad_192 += (f"mono192={avg.get('mono192', float('nan')):.4f} "
                                  f"reverse192={avg.get('reverse192', float('nan')):.3%} ")
+                if cfg.get("phase_macro_mono_weight", 0.0):
+                    grad_192 += f"b_rev={avg.get('base_macro_rev', float('nan')):.3%} "
+                if cfg.get("phase_airgap_laplacian_weight", 0.0):
+                    grad_192 += f"lap_gap={avg.get('phase_airgap_lap', float('nan')):.4f} "
+                if cfg.get("phase_int_slope_weight", 0.0):
+                    grad_192 += (
+                        f"islope={avg.get('int_slope_loss', float('nan')):.4f} "
+                        f"flat(96/192)={avg.get('int_slope_flat96', float('nan')):.3%}/"
+                        f"{avg.get('int_slope_flat192', float('nan')):.3%} "
+                    )
                 if cfg.get("phase_coarse_mono_weight", 0.0):
                     grad_192 += (f"c_rev96={avg.get('c_rev96', float('nan')):.3%} "
                                  f"c_rev192={avg.get('c_rev192', float('nan')):.3%} ")
+                if cfg.get("hfiber_loss_weight", 0.0):
+                    grad_192 += (
+                        f"hf(c={avg.get('hfiber_const_loss', 0.0):.3f},"
+                        f"i={avg.get('hfiber_int_loss', 0.0):.3f},"
+                        f"b={avg.get('hfiber_band_loss', 0.0):.3f},"
+                        f"t={avg.get('hfiber_tan_loss', 0.0):.3f}) "
+                    )
                 head_stats = (
                     f"fine_rms={avg.get('fine_rms',0):.5f} "
                     f"phase_grad(24/48/96)={avg.get('gn_phi_24',0):.4g}/{avg.get('gn_delta_phi_48',0):.4g}/{avg.get('gn_delta_phi_96',0):.4g} "

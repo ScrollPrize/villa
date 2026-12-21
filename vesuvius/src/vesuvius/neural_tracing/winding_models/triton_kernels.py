@@ -453,16 +453,16 @@ if HAS_TRITON:
 
         acc_sum = tl.zeros((BLOCK_C,), dtype=tl.float32)
         acc_sq = tl.zeros((BLOCK_C,), dtype=tl.float32)
-        base_b = b * N * C
+        base_b = b.to(tl.int64) * N * C
         for n0 in range(n_start, n_end, BLOCK_N):
-            n_offs = n0 + tl.arange(0, BLOCK_N)
+            n_offs = (n0 + tl.arange(0, BLOCK_N)).to(tl.int64)
             mask = (n_offs[:, None] < n_end) & c_mask[None, :]
-            ptrs = X_ptr + base_b + n_offs[:, None] * C + c_offs[None, :]
+            ptrs = X_ptr + base_b + n_offs[:, None] * C + c_offs[None, :].to(tl.int64)
             x = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
             acc_sum += tl.sum(x, axis=0)
             acc_sq += tl.sum(x * x, axis=0)
 
-        out_off = (b * NUM_BLOCKS + pid_n) * C + c_offs
+        out_off = (b.to(tl.int64) * NUM_BLOCKS + pid_n) * C + c_offs.to(tl.int64)
         tl.store(PSum_ptr + out_off, acc_sum, mask=c_mask)
         tl.store(PSq_ptr + out_off, acc_sq, mask=c_mask)
 
@@ -496,8 +496,8 @@ if HAS_TRITON:
         w = tl.load(W_ptr + c_offs, mask=c_mask, other=1.0).to(tl.float32)
         bias = tl.load(B_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
 
-        base_b = b * N * C
-        ptrs = base_b + n_offs[:, None] * C + c_offs[None, :]
+        base_b = b.to(tl.int64) * N * C
+        ptrs = base_b + n_offs[:, None].to(tl.int64) * C + c_offs[None, :].to(tl.int64)
         x = tl.load(X_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
         y = (x - mean[None, :]) * rstd[None, :] * w[None, :] + bias[None, :]
         if APPLY_SILU:
@@ -542,11 +542,11 @@ if HAS_TRITON:
 
         acc_dw = tl.zeros((BLOCK_C,), dtype=tl.float32)
         acc_db = tl.zeros((BLOCK_C,), dtype=tl.float32)
-        base_b = b * N * C
+        base_b = b.to(tl.int64) * N * C
         for n0 in range(n_start, n_end, BLOCK_N):
-            n_offs = n0 + tl.arange(0, BLOCK_N)
+            n_offs = (n0 + tl.arange(0, BLOCK_N)).to(tl.int64)
             mask = (n_offs[:, None] < n_end) & c_mask[None, :]
-            ptrs = base_b + n_offs[:, None] * C + c_offs[None, :]
+            ptrs = base_b + n_offs[:, None] * C + c_offs[None, :].to(tl.int64)
             dy = tl.load(DY_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
             x = tl.load(X_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
             xhat = (x - mean[None, :]) * rstd[None, :]
@@ -557,7 +557,7 @@ if HAS_TRITON:
             acc_dw += tl.sum(dy * xhat, axis=0)
             acc_db += tl.sum(dy, axis=0)
 
-        out_off = (b * NUM_BLOCKS + pid_n) * C + c_offs
+        out_off = (b.to(tl.int64) * NUM_BLOCKS + pid_n) * C + c_offs.to(tl.int64)
         tl.store(PDW_ptr + out_off, acc_dw, mask=c_mask)
         tl.store(PDB_ptr + out_off, acc_db, mask=c_mask)
 
@@ -598,8 +598,8 @@ if HAS_TRITON:
         db = tl.load(DB_ptr + b * G + g_offs, mask=c_mask, other=0.0)
         inv_m = 1.0 / (N * CG)
 
-        base_b = b * N * C
-        ptrs = base_b + n_offs[:, None] * C + c_offs[None, :]
+        base_b = b.to(tl.int64) * N * C
+        ptrs = base_b + n_offs[:, None].to(tl.int64) * C + c_offs[None, :].to(tl.int64)
         dy = tl.load(DY_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
         x = tl.load(X_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
         xhat = (x - mean[None, :]) * rstd[None, :]
@@ -1288,16 +1288,17 @@ if HAS_TRITON:
         im_f = tl.zeros((BC,), dtype=tl.float32)
 
         tau = 6.283185307179586
+        b64 = b.to(tl.int64)
         for dz in range(S):
             zz = (z0 + dz).to(tl.int64)
             for dy in range(S):
                 yy = (y0 + dy).to(tl.int64)
                 xx = (x0 + dx).to(tl.int64)
 
-                bp_v = tl.load(Bp_ptr + b * sp_b + zz * sp_d + yy * sp_h + xx * sp_w, mask=x_mask, other=0.0).to(tl.float32)
-                ct_v = tl.load(CtStd_ptr + b * sc_b + zz * sc_d + yy * sc_h + xx * sc_w, mask=x_mask, other=0.0).to(tl.float32)
-                raw_v = tl.load(CtRaw_ptr + b * sr_b + zz * sr_d + yy * sr_h + xx * sr_w, mask=x_mask, other=0.0).to(tl.float32)
-                phi_v = tl.load(Base_ptr + b * sb_b + zz * sb_d + yy * sb_h + xx * sb_w, mask=x_mask, other=0.0).to(tl.float32)
+                bp_v = tl.load(Bp_ptr + b64 * sp_b + zz * sp_d + yy * sp_h + xx * sp_w, mask=x_mask, other=0.0).to(tl.float32)
+                ct_v = tl.load(CtStd_ptr + b64 * sc_b + zz * sc_d + yy * sc_h + xx * sc_w, mask=x_mask, other=0.0).to(tl.float32)
+                raw_v = tl.load(CtRaw_ptr + b64 * sr_b + zz * sr_d + yy * sr_h + xx * sr_w, mask=x_mask, other=0.0).to(tl.float32)
+                phi_v = tl.load(Base_ptr + b64 * sb_b + zz * sb_d + yy * sb_h + xx * sb_w, mask=x_mask, other=0.0).to(tl.float32)
 
                 ang = tau * phi_v
                 ca = tl.where(x_mask, tl.cos(ang), 0.0)
@@ -1327,7 +1328,7 @@ if HAS_TRITON:
 
                 f_ptrs = (
                     Feat_ptr
-                    + b * sf_b
+                    + b64 * sf_b
                     + zz * sf_d
                     + yy * sf_h
                     + xx[:, None] * sf_w
@@ -1407,19 +1408,20 @@ if HAS_TRITON:
         g_im = tl.load(DImF_ptr + (b.to(tl.int64) * C + c_i64) * g3 + cell_i, mask=c_mask, other=0.0).to(tl.float32) * inv_vol
 
         tau = 6.283185307179586
+        b64 = b.to(tl.int64)
         for dz in range(S):
             zz = (z0 + dz).to(tl.int64)
             for dy in range(S):
                 yy = (y0 + dy).to(tl.int64)
                 xx = (x0 + dx).to(tl.int64)
-                phi_v = tl.load(Base_ptr + b * sb_b + zz * sb_d + yy * sb_h + xx * sb_w, mask=x_mask, other=0.0).to(tl.float32)
+                phi_v = tl.load(Base_ptr + b64 * sb_b + zz * sb_d + yy * sb_h + xx * sb_w, mask=x_mask, other=0.0).to(tl.float32)
                 ang = tau * phi_v
                 ca = tl.cos(ang)
                 sa = tl.sin(ang)
                 df = ca[:, None] * g_re[None, :] + sa[:, None] * g_im[None, :]
                 f_ptrs = (
                     DFeat_ptr
-                    + b * sf_b
+                    + b64 * sf_b
                     + zz * sf_d
                     + yy * sf_h
                     + xx[:, None] * sf_w
@@ -1791,46 +1793,84 @@ if HAS_TRITON:
         Out_ptr,
         K,
         N,
+        inv_k,
         sign_val,
         inv_beta,
         N_STEPS: tl.constexpr,
         HAS_W: tl.constexpr,
         HAS_SIGN_PTR: tl.constexpr,
+        USE_TILED: tl.constexpr,
         BK: tl.constexpr,
         BN: tl.constexpr,
     ):
         k_offs = tl.arange(0, BK)
-        n_offs = tl.arange(0, BN)
         kmask = k_offs < K
-        nmask = n_offs < N
-        mn = kmask[:, None] & nmask[None, :]
-        offs = k_offs[:, None] * N + n_offs[None, :]
-
-        ph = tl.load(Phases_ptr + offs, mask=mn, other=0.0).to(tl.float32)
-        mk_u8 = tl.load(Mask_ptr + offs, mask=mn, other=0)
-        mk = mn & (mk_u8 != 0)
-        mk_f = tl.where(mk, 1.0, 0.0)
         ids = tl.load(Ids_ptr + k_offs, mask=kmask, other=0.0).to(tl.float32)
         sign = tl.load(Sign_ptr).to(tl.float32) if HAS_SIGN_PTR else sign_val
-
-        vals = sign * ph - ids[:, None]
-        lo = tl.min(tl.where(mk, vals, 1.0e9))
-        hi = tl.max(tl.where(mk, vals, -1.0e9))
-        inv_cnt = 1.0 / tl.maximum(tl.sum(mk_f, axis=1), 1.0)
 
         if HAS_W:
             w = tl.load(W_ptr + k_offs, mask=kmask, other=0.0).to(tl.float32)
             w = w / tl.maximum(tl.sum(w, axis=0), 1.0e-8)
         else:
-            w = tl.where(kmask, 1.0 / tl.maximum(K.to(tl.float32), 1.0), 0.0)
+            w = tl.where(kmask, inv_k, 0.0)
 
-        for _ in tl.static_range(N_STEPS):
-            mid = 0.5 * (lo + hi)
-            s = tl.minimum(tl.maximum((vals - mid) * inv_beta, -1.0), 1.0) * mk_f
-            per_s = tl.sum(s, axis=1) * inv_cnt
-            g = tl.sum(per_s * w, axis=0)
-            lo = tl.where(g > 0.0, mid, lo)
-            hi = tl.where(g > 0.0, hi, mid)
+        if not USE_TILED:
+            n_offs = tl.arange(0, BN)
+            nmask = n_offs < N
+            mn = kmask[:, None] & nmask[None, :]
+            offs = k_offs[:, None] * N + n_offs[None, :]
+
+            ph = tl.load(Phases_ptr + offs, mask=mn, other=0.0).to(tl.float32)
+            mk_u8 = tl.load(Mask_ptr + offs, mask=mn, other=0)
+            mk = mn & (mk_u8 != 0)
+            mk_f = tl.where(mk, 1.0, 0.0)
+
+            vals = sign * ph - ids[:, None]
+            lo = tl.min(tl.where(mk, vals, 1.0e9))
+            hi = tl.max(tl.where(mk, vals, -1.0e9))
+            inv_cnt = 1.0 / tl.maximum(tl.sum(mk_f, axis=1), 1.0)
+
+            for _ in tl.static_range(N_STEPS):
+                mid = 0.5 * (lo + hi)
+                s = tl.minimum(tl.maximum((vals - mid) * inv_beta, -1.0), 1.0) * mk_f
+                per_s = tl.sum(s, axis=1) * inv_cnt
+                g = tl.sum(per_s * w, axis=0)
+                lo = tl.where(g > 0.0, mid, lo)
+                hi = tl.where(g > 0.0, hi, mid)
+        else:
+            # Tiled over N in chunks of BN so P=1024/2048 stays in a single kernel launch!
+            lo = tl.full((), 1.0e9, dtype=tl.float32)
+            hi = tl.full((), -1.0e9, dtype=tl.float32)
+            cnt = tl.zeros((BK,), dtype=tl.float32)
+            for n0 in range(0, N, BN):
+                n_offs = n0 + tl.arange(0, BN)
+                nmask = n_offs < N
+                mn = kmask[:, None] & nmask[None, :]
+                offs = k_offs[:, None] * N + n_offs[None, :]
+                ph = tl.load(Phases_ptr + offs, mask=mn, other=0.0).to(tl.float32)
+                mk = mn & (tl.load(Mask_ptr + offs, mask=mn, other=0) != 0)
+                vals = sign * ph - ids[:, None]
+                lo = tl.minimum(lo, tl.min(tl.where(mk, vals, 1.0e9)))
+                hi = tl.maximum(hi, tl.max(tl.where(mk, vals, -1.0e9)))
+                cnt += tl.sum(tl.where(mk, 1.0, 0.0), axis=1)
+            inv_cnt = 1.0 / tl.maximum(cnt, 1.0)
+
+            for _ in tl.static_range(N_STEPS):
+                mid = 0.5 * (lo + hi)
+                per_s_sum = tl.zeros((BK,), dtype=tl.float32)
+                for n0 in range(0, N, BN):
+                    n_offs = n0 + tl.arange(0, BN)
+                    nmask = n_offs < N
+                    mn = kmask[:, None] & nmask[None, :]
+                    offs = k_offs[:, None] * N + n_offs[None, :]
+                    ph = tl.load(Phases_ptr + offs, mask=mn, other=0.0).to(tl.float32)
+                    mk_f = tl.where(mn & (tl.load(Mask_ptr + offs, mask=mn, other=0) != 0), 1.0, 0.0)
+                    vals = sign * ph - ids[:, None]
+                    s = tl.minimum(tl.maximum((vals - mid) * inv_beta, -1.0), 1.0) * mk_f
+                    per_s_sum += tl.sum(s, axis=1)
+                g = tl.sum(per_s_sum * inv_cnt * w, axis=0)
+                lo = tl.where(g > 0.0, mid, lo)
+                hi = tl.where(g > 0.0, hi, mid)
 
         tl.store(Out_ptr, 0.5 * (lo + hi))
 
@@ -1848,7 +1888,7 @@ def _huber_bisect_masked_op(
 ) -> torch.Tensor:
     k, n = int(phases.shape[0]), int(phases.shape[1])
     bk = max(1, triton.next_power_of_2(k))
-    bn = max(1, triton.next_power_of_2(n))
+    bn = min(256, max(1, triton.next_power_of_2(n))) if n > 512 else max(1, triton.next_power_of_2(n))
     ph_c = phases.detach().float().contiguous()
     mk_c = mask.contiguous()
     ids_c = ids.float().contiguous()
@@ -1859,8 +1899,8 @@ def _huber_bisect_masked_op(
     with torch.cuda.device(phases.device):
         _huber_bisect_kernel[(1,)](
             ph_c, mk_c, ids_c, w_c, s_c, out,
-            k, n, float(sign_val), 1.0 / max(float(beta), 1e-8),
-            int(n_steps), sheet_weights is not None, has_sign_ptr, bk, bn,
+            k, n, 1.0 / float(max(k, 1)), float(sign_val), 1.0 / max(float(beta), 1e-8),
+            int(n_steps), sheet_weights is not None, has_sign_ptr, n > bn, bk, bn,
             num_warps=4,
         )
     return out
@@ -1893,14 +1933,15 @@ def solve_huber_offset_masked_fast(
     """Single-block Triton IRLS Huber bisection on `(K, N)` phases; returns None for fallback.
 
     Accepts either a Python float or a 0-d CUDA tensor for `sign` with zero D2H sync / graph breaks.
+    Supports `K <= 64` and `N <= 2048` (tiling over `N` when `N > 512`).
     """
     if not HAS_TRITON or not phases.is_cuda or phases.ndim != 2:
         return None
     k, n = int(phases.shape[0]), int(phases.shape[1])
-    if k <= 0 or n <= 0 or k > 64 or n > 512:
+    if k <= 0 or n <= 0 or k > 64 or n > 2048:
         return None
     bk = max(1, triton.next_power_of_2(k))
-    bn = max(1, triton.next_power_of_2(n))
+    bn = min(256, max(1, triton.next_power_of_2(n))) if n > 512 else max(1, triton.next_power_of_2(n))
     if bk * bn > 16384:
         return None
     if isinstance(sign, torch.Tensor):
