@@ -81,6 +81,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     _solve_z2_from_edges,
     _tile_overlap_slices,
     _weighted_huber_offset,
+    _z2_components,
     extract_cube_sheet_surfaces,
 )
 from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
@@ -1371,11 +1372,13 @@ def _radial_phase_vote(
     side: int,
     g_step: int,
     min_radius: float = _ORIENT_MIN_RADIUS,
+    only: np.ndarray | None = None,
 ) -> float | None:
     """Weighted mean cosine between the sign-synced phase gradient and the outward radial direction.
 
     Positive when the synced phase grows away from the umbilicus, negative when it grows towards it.
     None without an umbilicus or without gradient bins at least ``min_radius`` voxels from it.
+    ``only`` (a boolean mask over the tiles) restricts the vote to those tiles.
     """
     if umbilicus_yx is None:
         return None
@@ -1385,6 +1388,8 @@ def _radial_phase_vote(
     num = 0.0
     den = 0.0
     for loc, sp in enumerate(active_specs):
+        if only is not None and not only[loc]:
+            continue
         g2d = tile_grad_2d[loc]
         if g2d is None:
             continue
@@ -1415,24 +1420,44 @@ def _orient_weak_majority_by_umbilicus(
     *,
     side: int,
     g_step: int,
+    components: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Take the global flip from the umbilicus when the tile majority is too weak to set it.
+    """Take a tile group's flip from the umbilicus when its tile majority is too weak to set it.
 
     The model's raw phase grows towards the umbilicus on most tiles, so a clear tile majority
     already stores the phase growing inward. With a weak majority the flip is chosen so the phase
-    grows inward by the radial vote instead. ``z2_stats`` records which rule set the flip.
+    grows inward by the radial vote instead. ``components`` labels the groups of tiles the sign
+    edges join (all tiles are one group when it is None). Each group is oriented by its own tiles
+    only, so no group is flipped because of another. ``z2_stats`` records which rule set the flip.
     """
     z2_stats["orientation_rule"] = "tile_majority"
-    if float(z2_stats.get("majority_frac", 1.0)) >= _Z2_WEAK_MAJORITY:
-        return signs_arr
-    vote = _radial_phase_vote(active_specs, signs_arr, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step)
-    if vote is None:
-        return signs_arr
-    if vote > 0.0:
-        signs_arr = (-signs_arr).astype(np.int8)
-        vote = -vote
-    z2_stats["orientation_rule"] = "umbilicus"
-    z2_stats["radial_vote"] = float(vote)
+    signs_arr = np.asarray(signs_arr).astype(np.int8, copy=True)
+    labels = np.zeros(len(signs_arr), dtype=np.int64) if components is None else np.asarray(components)
+    _, group = np.unique(labels, return_inverse=True)
+    n_pos = np.bincount(group, weights=(signs_arr > 0).astype(np.float64))
+    n_tiles = np.bincount(group)
+    n_umbilicus = 0
+    largest = 0
+    for g in range(len(n_tiles)):
+        if float(n_pos[g] / n_tiles[g]) >= _Z2_WEAK_MAJORITY:
+            continue
+        members = group == g
+        vote = _radial_phase_vote(
+            active_specs, signs_arr, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step, only=members
+        )
+        if vote is None:
+            continue
+        if vote > 0.0:
+            signs_arr[members] = -signs_arr[members]
+            vote = -vote
+        n_umbilicus += 1
+        if int(n_tiles[g]) > largest:
+            # with several weak groups the stats keep the vote of the largest one
+            largest = int(n_tiles[g])
+            z2_stats["radial_vote"] = float(vote)
+    if n_umbilicus:
+        z2_stats["orientation_rule"] = "umbilicus"
+        z2_stats["umbilicus_groups"] = n_umbilicus
     return signs_arr
 
 
@@ -1710,7 +1735,8 @@ def run_stage2_phase_sync(
         if umbilicus_yx is not None:
             print(f"[Stage2 umbilicus] Helmholtz 3D curve estimated across {len(umbilicus_yx)} Z-slabs", flush=True)
     signs_arr = _orient_weak_majority_by_umbilicus(
-        signs_arr, z2_stats, active_specs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step
+        signs_arr, z2_stats, active_specs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step,
+        components=_z2_components(n_act, z2_edges),
     )
     del tile_grad_2d
 

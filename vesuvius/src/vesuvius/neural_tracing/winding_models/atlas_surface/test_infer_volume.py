@@ -831,3 +831,28 @@ def test_weak_tile_majority_takes_orientation_from_umbilicus(n_outward, rule):
     else:
         # a clear majority keeps the orientation most tiles came out with
         assert np.all(signs * raw == -1)
+
+
+def test_tile_with_no_usable_overlap_keeps_its_own_orientation():
+    # 50 ring tiles joined in a loop, 29 of them (the solve's first tile too) grow outward, plus one tile
+    # that no overlap joins to the ring and whose phase already grows inward
+    n = 51
+    raw = np.ones(n, dtype=np.int64)
+    raw[0] = -1
+    raw[1 + np.random.default_rng(29).choice(49, 28, replace=False)] = -1
+    specs, grads = _ring_tiles(raw)
+    edges = [(i, (i + 1) % 50, int(raw[i] * raw[(i + 1) % 50]), 1.0) for i in range(50)]
+    signs, stats = IV._solve_z2_from_edges(n, edges)
+    signs = IV._orient_weak_majority_by_umbilicus(
+        signs, stats, specs, grads, (2000.0, 2000.0), side=192, g_step=8,
+        components=IV._z2_components(n, edges),
+    )
+    assert stats["components"] == 2
+    assert stats["orientation_rule"] == "umbilicus"
+    assert stats["radial_vote"] == pytest.approx(-1.0)
+    # the ring is turned inward by its own vote and the lone tile is not flipped with it
+    assert np.all(signs * raw == 1)
+    # an overlap too weak for a sign edge still feeds the offset sync when its sign agrees with the
+    # tiles' signs: the lone tile's overlaps with its ring neighbours do
+    for nb in (49, 0):
+        assert signs[50] * signs[nb] == raw[50] * raw[nb]

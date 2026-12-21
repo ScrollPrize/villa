@@ -352,13 +352,32 @@ def _tile_overlap_slices(
     return si, sj
 
 
+def _z2_components(n: int, edges: list[tuple[int, int, int, float]]) -> np.ndarray:
+    """Label each tile with the connected group of tiles the sign edges `(i, j, s_ij, w)` join it to."""
+    parent = list(range(n))
+
+    def _root(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, j, _s, _w in edges:
+        ri, rj = _root(int(i)), _root(int(j))
+        if ri != rj:
+            parent[rj] = ri
+    return np.array([_root(i) for i in range(n)], dtype=np.int64)
+
+
 def _solve_z2_from_edges(
     n: int,
     edges: list[tuple[int, int, int, float]],
 ) -> tuple[np.ndarray, dict]:
     """Solve global per-tile signs `sigma_i in {+1, -1}` from weighted pairwise sign edges `(i, j, s_ij, w)`."""
     if n <= 1:
-        return np.ones((n,), dtype=np.int8), {"edges": 0, "frustrated": 0, "frustrated_frac": 0.0, "majority_frac": 1.0}
+        return np.ones((n,), dtype=np.int8), {
+            "edges": 0, "frustrated": 0, "frustrated_frac": 0.0, "majority_frac": 1.0, "components": n,
+        }
 
     edges_sorted = sorted(edges, key=lambda e: -e[3])
     parent = list(range(n))
@@ -395,7 +414,7 @@ def _solve_z2_from_edges(
         adj[j].append((i, s_ij, w))
     for _ in range(10):
         flipped = False
-        for i in range(1, n):  # tile 0 stays fixed here, the global flip is chosen below
+        for i in range(1, n):  # tile 0 stays fixed here, each group's flip is chosen below
             score = sum(w * s_ij * int(signs[i]) * int(signs[j]) for j, s_ij, w in adj[i])
             if score < -1e-6:
                 signs[i] = -signs[i]
@@ -403,12 +422,15 @@ def _solve_z2_from_edges(
         if not flipped:
             break
 
-    # The edges fix the signs only up to one global flip, and the solve above takes it from whichever
-    # tile it starts at, so two runs over different crops or tile orders can write opposite phase
-    # orientations. Keep the orientation most tiles already have, which makes it run independent.
-    # majority_frac near 0.5 means the orientation is not well determined.
-    if int(signs.astype(np.int64).sum()) < 0:
-        signs = (-signs).astype(np.int8)
+    # The edges fix the signs only up to one flip per connected group of tiles, and the solve above takes
+    # it from whichever tile the group starts at, so two runs over different crops or tile orders can
+    # write opposite phase orientations. Keep the orientation most tiles of each group already have,
+    # which makes it run independent. Groups no edge joins are oriented on their own, so a tile with no
+    # usable overlap keeps its own orientation. majority_frac near 0.5 means the orientation is not well
+    # determined.
+    _, group = np.unique(_z2_components(n, edges), return_inverse=True)
+    group_sum = np.bincount(group, weights=signs.astype(np.float64))
+    signs = np.where(group_sum[group] < 0, -signs, signs).astype(np.int8)
 
     frustrated = sum(1 for i, j, s_ij, _ in edges if int(signs[i]) * int(signs[j]) != s_ij)
     return signs, {
@@ -416,6 +438,7 @@ def _solve_z2_from_edges(
         "frustrated": int(frustrated),
         "frustrated_frac": float(frustrated) / max(len(edges), 1),
         "majority_frac": float((signs > 0).mean()),
+        "components": int(group.max()) + 1,
     }
 
 

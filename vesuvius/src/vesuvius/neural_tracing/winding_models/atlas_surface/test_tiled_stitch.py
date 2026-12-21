@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import _solve_z2_from_edges
 
@@ -41,3 +42,29 @@ def test_z2_single_tile():
     signs, stats = _solve_z2_from_edges(1, [])
     assert signs.tolist() == [1]
     assert stats["majority_frac"] == 1.0
+
+
+def _consistent_group_edges(tiles, need, rng):
+    """_consistent_edges on one group of tiles: the group's first tile is the root of its solve."""
+    first, rest = tiles[0], tiles[1:]
+    edges = [(first, j, int(need[first] * need[j]), 10.0 - 0.01 * k) for k, j in enumerate(rest)]
+    for a, i in enumerate(rest):
+        for j in rest[a + 1:]:
+            if rng.random() < 0.3:
+                edges.append((i, j, int(need[i] * need[j]), float(rng.random() + 0.1)))
+    return edges
+
+
+@pytest.mark.parametrize("b_starts_flipped", [False, True])
+def test_z2_orients_groups_with_no_edge_between_them_separately(b_starts_flipped):
+    rng = np.random.default_rng(1)
+    need = np.ones(16, dtype=np.int64)  # the sign that gives each tile its group's majority orientation
+    need[[0, 3, 6]] = -1  # group A (tiles 0 to 9), its solve starts at a flipped tile
+    need[10 if b_starts_flipped else 11] = -1  # group B (tiles 10 to 14)
+    # tile 15 has no usable overlap with any other tile
+    edges = _consistent_group_edges(list(range(10)), need, rng) + _consistent_group_edges(list(range(10, 15)), need, rng)
+    signs, stats = _solve_z2_from_edges(16, edges)
+    assert stats["frustrated"] == 0
+    # each group keeps the orientation most of its own tiles have, and the lone tile keeps its own
+    assert np.array_equal(signs, need)
+    assert stats["components"] == 3
