@@ -17,6 +17,7 @@ void run(TransverseMean<false> f, std::size_t count) { each(count, f); }
 void run(TransverseMean<true> f, std::size_t count) { each(count, f); }
 void run(elementwise::WeightedRow f, std::size_t count) { each(count, f); }
 void project(Forward f, std::size_t count) { each(count, f); }
+void project(NormalProjection f, std::size_t count) { each(count, f); }
 void differentiate(Differentiate f, std::size_t count) { each(count, f); }
 
 float maximum_magnitude(const float* input, std::size_t count) {
@@ -36,7 +37,8 @@ void fixed_to_float(const Sum* sums, float* output, std::size_t n, double unit) 
 }
 
 void transpose(Adjoint f, std::size_t count, float* output, std::size_t voxels) {
-    f.unit = scatter_unit(f.grid, count, maximum_magnitude(f.input, count));
+    const auto size = f.elements(count);
+    f.unit = scatter_unit(f.grid, size, maximum_magnitude(f.input, size));
     each(count, f);
     fixed_to_float(f.sums, output, voxels, f.unit);
 }

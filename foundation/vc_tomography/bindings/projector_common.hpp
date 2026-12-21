@@ -78,6 +78,34 @@ struct Operator {
         require_shape(out, adjoint ? volume : sinogram, "projector: output shape does not match plan");
         apply_device(plan.device(), in, out, [&](const float* x, float* y) { run(x, y, adjoint, false, gain); });
     }
+
+    std::vector<std::size_t> sample_shape() const {
+        auto dims = sinogram;
+        dims.insert(dims.begin(), plan.samples());
+        return dims;
+    }
+
+    void sample(const float* src, float* dst, bool adjoint) const {
+        if (adjoint) plan.adjoint_samples(src, dst);
+        else plan.forward_samples(src, dst);
+    }
+
+    py::HostOut samples(py::HostIn in, bool adjoint) const {
+        const auto dims = sample_shape();
+        require_shape(in, adjoint ? dims : volume, "projector: sampled input shape does not match plan");
+        auto out = py::new_array(adjoint ? volume : dims);
+        nb::gil_scoped_release release;
+        staged(plan.device(), [&](const float* src, float* dst) { sample(src, dst, adjoint); },
+               to_device(in.data(), in.size()), from_device(out.data(), out.size()));
+        return out;
+    }
+
+    void samples_into(Input in, Output out, bool adjoint) const {
+        const auto dims = sample_shape();
+        require_shape(in, adjoint ? dims : volume, "projector: sampled input shape does not match plan");
+        require_shape(out, adjoint ? volume : dims, "projector: sampled output shape does not match plan");
+        apply_device(plan.device(), in, out, [&](const float* x, float* y) { sample(x, y, adjoint); });
+    }
 };
 
 using Scan = std::tuple<const Operator*, py::HostIn, std::optional<py::HostIn>, double>;

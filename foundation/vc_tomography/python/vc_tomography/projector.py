@@ -17,6 +17,7 @@ GaussianBatch = _core.GaussianBatch
 GaussianCheckpoint = _core.GaussianCheckpoint
 GaussianProjection = _core.GaussianProjection
 GaussianDetectorLoss = _core.GaussianDetectorLoss
+GaussianDetectorResponse = _core.GaussianDetectorResponse
 GaussianOptimizer = _core.GaussianOptimizer
 GAUSSIAN_AMPLITUDE = _core.GAUSSIAN_AMPLITUDE
 GAUSSIAN_POSITION = _core.GAUSSIAN_POSITION
@@ -243,6 +244,26 @@ def fit_column_phase(bins, *, start, lower, upper):
     return _core.calibration_fit_column_phase(np.ascontiguousarray(bins, dtype=np.float64), start, lower, upper)
 
 
+def fresnel_response(shape, *, energy_kev, distance_m, pixel_size_m, padding=16, device="auto"):
+    """Coherent angular-spectrum intensity and its derivatives for two projected channels.
+
+    Use the exit wave exp(-(absorption + 1j * refraction) / 2). Both inputs
+    are dimensionless line integrals, scaled by 4π / wavelength. For one
+    material, refraction = absorption * delta_beta. The detector samples
+    have square pitch pixel_size_m. A symmetric border of padding pixels
+    on each side is cropped after propagation. Zero padding size gives
+    periodic boundaries.
+
+    apply(a, b) returns intensity, jvp(a, b, da, db) returns the intensity
+    differential and adjoint(a, b, r) returns the two projected gradients.
+    All take float32 arrays with common shape (..., rows, cols). Append
+    caller-owned outputs to apply_into, jvp_into or adjoint_into to keep
+    the buffers on the plan device. All buffers must be C-contiguous.
+    """
+    rows, cols = shape
+    return _core.FresnelResponse(rows, cols, energy_kev, distance_m, pixel_size_m, padding, device)
+
+
 def detector_response(shape, *, energy_kev, distance_m, pixel_size_m, delta_beta, sigma=0., mtf=None,
                       column_phase=None, phase_cutoff=None, padding=16, device="auto",
                       phase_profile=None, first_column=0., phase_halo=48, reverse_phase=False):
@@ -308,6 +329,10 @@ def Projector(acq, geometry, grid, detector, *, device="auto", xy_bin=1, fourier
     data is (view, row, col). Transmission averages exp(-line integral).
     Adjoint is the transpose of forward, the average of the line integrals.
     predict returns (forward, transmission) in one traversal.
+    normal_projection(weights, normals) integrates weights times squared
+    ray-normal cosine on direct rays (xy_bin=1). Pass float32 weights and
+    packed int8 normals (z, y, x, 3) in DirectionalTV.orientation order.
+    Zero normals contribute zero. Both input arrays live on the host.
     forward_into(volume, out), adjoint_into(integrals, out) and
     filtered_backproject_into(integrals, out, gain) use caller-owned,
     nonoverlapping buffers on the plan device. CUDA calls synchronize
@@ -505,8 +530,9 @@ def gaussian_lattice_reconstruct(scans, pitch, width=.6, *, iterations=12, ridge
 
 
 def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_volume=None, log=None,
-                      gram_steps=0, gram_rank=3, gram_tiles=(1, 1), checkpoint=None, checkpoint_steps=()):
-    """Estimate one volume from JointScan inputs using weighted CGLS.
+                      gram_steps=0, gram_rank=3, gram_tiles=(1, 1), checkpoint=None, checkpoint_steps=(),
+                      tv=None, tv_weights=None, prox_iterations=None, positive=None, response=None):
+    """Estimate one volume using weighted CGLS or accelerated proximal steps.
 
     Each plan maps the same voxel indices into its own acquisition coordinates.
     Use the same device and volume shape for all plans. Detector shapes, pitches
@@ -514,6 +540,11 @@ def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_
     before fitting. Exclude validation and test frames from every input.
 
     The scalar weight multiplies per-pixel inverse variances (default one).
+    response is an optional linear FourierFilter, such as detector_response
+    with zero propagation distance. Each detector window must have its shape.
+    Both solvers apply it to every prediction before weighting and use its
+    exact transpose on the weighted residual. Gram filtering models the
+    underlying projector alone.
     A zero pixel weight excludes even a non-finite observation. Ridge penalizes
     differences from initial_volume (default zero). A ramp_limit above one
     enables the transverse preconditioner on the first plan's grid.
@@ -522,6 +553,13 @@ def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_
     gram_rank limits its number of shared XY filters. gram_tiles=(ny, nx)
     uses overlapping local models across the field. Each outer step still
     uses the specified plans to update the measured residual.
+    With a DirectionalTV object and DirectionalTVWeights, each step minimises
+    the quadratic along the preconditioned negative gradient at the FISTA
+    extrapolation point, then applies a unit-step Euclidean TV prox to the
+    full volume. The TV path defaults to prox_iterations=8 and positive=True.
+    Use a contiguous voxel grid and a TV object of the same shape and device.
+    Call tv.orient before the solve to supply a fixed orientation field.
+    The default CGLS path is unconstrained and rejects both TV-only options.
     checkpoint(step, training_rms, volume) receives an independent density
     array including the initial volume. Return False to stop or None to
     continue. checkpoint_steps selects strictly increasing one-based steps.
@@ -530,7 +568,9 @@ def joint_reconstruct(scans, *, iterations=12, ridge=0., ramp_limit=1., initial_
     """
     return _core.projection_joint_reconstruct(list(scans), iterations, ridge, ramp_limit, initial_volume, log,
                                               gram_steps=gram_steps, gram_rank=gram_rank, gram_tiles=gram_tiles,
-                                              checkpoint_steps=checkpoint_steps, checkpoint=checkpoint)
+                                              checkpoint_steps=checkpoint_steps, checkpoint=checkpoint,
+                                              tv=tv, tv_weights=tv_weights, prox_iterations=prox_iterations,
+                                              positive=positive, response=response)
 
 
 def refine_gaussians(acq, geometry, regions, *, bounds, cycles=6, iterations=80, cutoff=6.,

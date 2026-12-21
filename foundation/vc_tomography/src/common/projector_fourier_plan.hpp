@@ -142,8 +142,16 @@ class Engine final : public Plan {
         synthesize<true>(frequencies, bins, std::size_t(nx) * ny,
                          {p, grid.shape[0], grid.shape[1], real.data(), output, false, x0, y0, nx});
     }
+    template <bool Transpose, bool Separate>
+    void detector(std::size_t pixels, Rays rays, int z, const float* in, float* out, double scale) {
+        auto* accum = Transpose ? sums.data() : nullptr;
+        if (p.area)
+            backend.run(pixels, DetectorOp<Transpose, true, Separate>{p, grid, rays, z, in, out, accum, scale, pixels});
+        else
+            backend.run(pixels, DetectorOp<Transpose, false, Separate>{p, grid, rays, z, in, out, accum, scale, pixels});
+    }
     void apply(Rays rays, const float* in, float* out, bool transpose,
-               std::span<const float> gain, bool add) override {
+               std::span<const float> gain, bool add, bool separate) override {
         if (!p.rows) throw Error("projector: parallel slice plan has no detector");
         const int width = p.nu / 2 + 1;
         if (!gain.empty()) {
@@ -152,12 +160,13 @@ class Engine final : public Plan {
             response.put(samples.data(), samples.size());
         }
         const auto pixels = count * rays.cols;
+        const int multiplicity = separate ? rays.across * rays.along : 1;
         const auto plane = grid.stride[2], pad = std::size_t(p.mx) * p.my;
         const auto bins = std::size_t(p.mx / 2 + 1) * p.my;
         const auto samples = std::size_t(p.nu) * (3 * p.groups);
         const auto frequencies = std::size_t(p.nu / 2 + 1) * p.groups;
         if (!p.reach && grid.shape[2] > 2) index_rows(rays);
-        if (p.reach && !transpose) backend.run(pixels, elementwise::Fill{out, 0.f});
+        if (p.reach && !transpose) backend.run(pixels * multiplicity, elementwise::Fill{out, 0.f});
         if (transpose && !add && active.first > 0)
             backend.run(active.first * plane, elementwise::Fill{out, 0.f});
         if (active.last < active.first) return;
@@ -165,7 +174,9 @@ class Engine final : public Plan {
             backend.run((grid.shape[2] - active.last - 1) * plane,
                         elementwise::Fill{out + (active.last + 1) * plane, 0.f});
         allocate(bins, samples, 3 * frequencies, 3 * p.groups, transpose);
-        const double scale = transpose ? unit(in, pixels, detector_bound) : 0;
+        // The unaveraged transpose can scatter the full contribution
+        // from every sample to the same coefficient.
+        const double scale = transpose ? unit(in, pixels * multiplicity, detector_bound * multiplicity) : 0;
         for (int z = active.first; z <= active.last; ++z) {
             if (!transpose) {
                 real.zero(pad);
@@ -173,12 +184,12 @@ class Engine final : public Plan {
                 image->forward(real.data(), cartesian.data());
                 regrid<false>(frequencies);
                 lines->inverse(polar.data(), real.data());
-                if (p.area) backend.run(pixels, DetectorOp<false,true>{p, grid, rays, z, real.data(), out, nullptr, 0});
-                else backend.run(pixels, DetectorOp<false>{p, grid, rays, z, real.data(), out, nullptr, 0});
+                if (separate) detector<false,true>(pixels, rays, z, real.data(), out, 0);
+                else detector<false,false>(pixels, rays, z, real.data(), out, 0);
             } else {
                 sums.zero(samples);
-                if (p.area) backend.run(pixels, DetectorOp<true,true>{p, grid, rays, z, in, nullptr, sums.data(), scale});
-                else backend.run(pixels, DetectorOp<true>{p, grid, rays, z, in, nullptr, sums.data(), scale});
+                if (separate) detector<true,true>(pixels, rays, z, in, nullptr, scale);
+                else detector<true,false>(pixels, rays, z, in, nullptr, scale);
                 backend.convert(sums.data(), real.data(), samples, scale);
                 lines->forward(real.data(), polar.data());
                 if (!gain.empty())

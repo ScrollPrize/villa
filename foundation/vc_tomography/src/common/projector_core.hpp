@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vc_reader/native/sampling_math.hpp>
 #include "common/projector_geometry.hpp"
 
@@ -34,8 +35,8 @@ HR_HD void scatter(Sum* address, double contribution) {
 // fastest index, with bilinear tent weights on the other two (zero exterior).
 // Use the very same weights and physical path length for the transpose.
 // Derivatives need just four additional moments of the two transverse slopes.
-template <int M, bool Adjoint, bool Gradient>
-HR_HD double planes(const Lattice& g, const Ray& r, const float* volume, Sum* sums, double scale, Ray* gradient) {
+template <int M, bool Adjoint, bool Gradient, class Field>
+HR_HD double planes(const Lattice& g, const Ray& r, Field volume, Sum* sums, double scale, Ray* gradient) {
     constexpr int A = (M + 1) % 3, B = (M + 2) % 3;
     const double inv = 1 / r.d[M], da = r.d[A] * inv, db = r.d[B] * inv;
     const double a0 = ::fma(-da, r.p[M], r.p[A]), b0 = ::fma(-db, r.p[M], r.p[B]);
@@ -116,8 +117,8 @@ HR_HD Lattice transposed(Lattice g) {
     return g;
 }
 
-template <bool Adjoint, bool Gradient>
-HR_HD double trace_block(const Lattice& g, const Ray& r, const float* volume, Sum* sums, double scale, Ray* gradient) {
+template <bool Adjoint, bool Gradient, class Field>
+HR_HD double trace_block(const Lattice& g, const Ray& r, Field volume, Sum* sums, double scale, Ray* gradient) {
     if (walks_x(r)) return planes<0, Adjoint, Gradient>(g, r, volume, sums, scale, gradient);
     if (::fabs(r.d[1]) >= ::fabs(r.d[2])) return planes<1, Adjoint, Gradient>(g, r, volume, sums, scale, gradient);
     return planes<2, Adjoint, Gradient>(g, r, volume, sums, scale, gradient);
@@ -154,6 +155,7 @@ struct Forward {
     const float* volume;
     float *integrals, *transmission;
     float* alternate = nullptr;  // optional transposed volume for coalesced reads
+    std::size_t sample_stride = 0;  // zero for integrated predictions
     HR_HD double sample(std::size_t i, int j) const {
         const Ray r = subray(rays, i, j);
         const bool columns = alternate && walks_x(r);
@@ -161,6 +163,11 @@ struct Forward {
     }
     HR_HD void integrate(std::size_t i, const double* samples) const {
         const int n = rays.across * rays.along;
+        if (sample_stride) {
+            for (int j = 0; j < n; ++j)
+                integrals[i + sample_stride * j] = static_cast<float>(samples ? samples[j] : sample(i, j));
+            return;
+        }
         double sum = 0, intensity = 0;
         for (int j = 0; j < n; ++j) {
             const double v = samples ? samples[j] : sample(i, j);
@@ -173,6 +180,46 @@ struct Forward {
     HR_HD void operator()(std::size_t i) const { integrate(i, nullptr); }
 };
 
+// Contract the rank-one tensor at a voxel before Joseph interpolation.
+// This preserves subray direction and avoids six full-sized coefficient grids.
+struct NormalProjection {
+    Lattice grid;
+    Rays rays;
+    const float* weights;
+    const std::int8_t* normals;
+    float* out;
+    struct Field {
+        const float* weights;
+        const std::int8_t* normals;
+        double d[3];
+        HR_HD double operator[](std::size_t i) const {
+            const float w = weights[i];
+            if (w == 0) return 0;
+            const auto* p = normals + 3 * i;
+            const int n2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+            const double dot = d[0] * p[0] + d[1] * p[1] + d[2] * p[2];
+            return n2 ? w * dot * dot / n2 : 0.;
+        }
+    };
+    HR_HD double sample(std::size_t pixel, int index) const {
+        const Ray r = subray(rays, pixel, index);
+        Field field{weights, normals, {}};
+        double n2 = 0;
+        for (int k = 0; k < 3; ++k) {
+            field.d[k] = r.d[k] * ::fabs(grid.spacing[k]);
+            n2 += field.d[k] * field.d[k];
+        }
+        return trace_block<false, false>(grid, r, field, nullptr, 0, nullptr) / n2;
+    }
+    HR_HD void integrate(std::size_t i, const double* samples) const {
+        const int n = rays.across * rays.along;
+        double sum = 0;
+        for (int j = 0; j < n; ++j) sum += samples ? samples[j] : sample(i, j);
+        out[i] = float(sum / n);
+    }
+    HR_HD void operator()(std::size_t i) const { integrate(i, nullptr); }
+};
+
 struct Adjoint {
     Lattice grid;
     Rays rays;
@@ -180,11 +227,17 @@ struct Adjoint {
     Sum* sums;
     double unit;
     enum Pass { All, Columns, Rows } pass = All;
+    std::size_t sample_stride = 0;
+    std::size_t elements(std::size_t pixels) const {
+        return sample_stride ? sample_stride * rays.across * rays.along : pixels;
+    }
     HR_HD void operator()(std::size_t i) const {
-        if (input[i] == 0) return;
+        if (!sample_stride && input[i] == 0) return;
         const int n = rays.across * rays.along;
-        const double scale = input[i] / (unit * n);
+        const double average = sample_stride ? 0 : input[i] / (unit * n);
         for (int j = 0; j < n; ++j) {
+            const double scale = sample_stride ? input[i + sample_stride * j] / unit : average;
+            if (scale == 0) continue;
             const Ray r = subray(rays, i, j);
             if (pass == All || (pass == Columns) == walks_x(r)) trace<true>(grid, r, nullptr, sums, scale);
         }

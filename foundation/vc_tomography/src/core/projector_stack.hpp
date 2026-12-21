@@ -81,9 +81,9 @@ inline std::size_t check_joint(std::span<const JointScan> scans, const JointOpti
     return count;
 }
 
-template<class Plan>
+template<class Run>
 JointResult solve_stack(std::span<const JointScan> scans, std::size_t count, const JointOptions& opt,
-                        const Grid& grid, Plan&& plan, GradientFilter* filter = nullptr) {
+                        const Grid& grid, GradientFilter* filter, Run run) {
     const Device device = scans.front().plan.device();
     Reconstruction solve(device, grid, count, opt.ramp_limit, filter);
     const auto sums = put_scans(scans, count, [&](std::size_t i, const float* y, const float* w, std::size_t n) {
@@ -91,7 +91,7 @@ JointResult solve_stack(std::span<const JointScan> scans, std::size_t count, con
     });
     const double total = std::accumulate(sums.begin(), sums.end(), 0.);
     JointResult result;
-    result.training_rms = solve.solve(plan, opt, total, 0, 0, opt.checkpoints);
+    result.training_rms = run(solve, total);
     std::size_t offset = 0;
     for (std::size_t i = 0; i < scans.size(); ++i) {
         const auto n = scans[i].values.size();

@@ -3,6 +3,7 @@
 // resampling, merging of turns or interpolation between tiles.
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cmath>
 #include <memory>
 #include <span>
@@ -148,6 +149,18 @@ class Projector {
     Projector(const Projector&) = delete;
     Projector& operator=(const Projector&) = delete;
     void forward(const float* volume, float* integrals) const;
+    // Unaveraged quadrature for nonlinear responses on direct or Fourier plans.
+    // Each sample is a full contiguous sinogram. The sample index runs
+    // over (row, time, column) with column varying fastest. The transpose
+    // sums sample contributions with no division by samples().
+    int samples() const;
+    void forward_samples(const float* volume, float* integrals) const;
+    void adjoint_samples(const float* integrals, float* volume) const;
+    // Integrate weights times the squared cosine between each subray and
+    // the supplied normal at each voxel. Normals are interleaved XYZ in
+    // physical units along increasing array indices, as in DirectionalTV.
+    // Zero normals contribute zero. Direct rays on a contiguous grid only.
+    void normal_projection(const float* weights, const std::int8_t* normals, float* integrals) const;
     void transmission(const float* volume, float* relative_intensity) const;
     // Compute both observables in one ray traversal.
     void predict(const float* volume, float* integrals, float* relative_intensity) const;

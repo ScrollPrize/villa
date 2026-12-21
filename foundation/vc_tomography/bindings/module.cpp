@@ -1111,6 +1111,10 @@ class PySliceReconstructor {
 
 }  // namespace
 
+const FourierFilterSpec& detector_filter_spec(nb::handle filter) {
+    return nb::cast<const PyFourierFilter&>(filter).spec();
+}
+
 void bind_intensity(nb::module_& m);  // bindings/intensity_bindings.cpp
 void bind_spectra(nb::module_& m);  // bindings/spectra_bindings.cpp
 void bind_calibration(nb::module_& m);  // bindings/calibration_bindings.cpp
@@ -1118,6 +1122,7 @@ void bind_projection(nb::module_& m);  // bindings/projection_bindings.cpp
 void bind_projection_cache(nb::module_& m);
 void bind_notebook(nb::module_& m);
 void bind_projector(nb::module_& m);
+void bind_fresnel(nb::module_& m);
 void bind_gaussian_field(nb::module_& m);
 void bind_directional_tv(nb::module_& m);  // bindings/directional_tv_bindings.cpp
 void bind_geometry(nb::module_& m);  // bindings/geometry_bindings.cpp
@@ -1141,6 +1146,7 @@ NB_MODULE(_core, m) {
     bind_geometry_calibration(m);
     bind_directional_tv(m);
     bind_projector(m);
+    bind_fresnel(m);
     bind_gaussian_field(m);
     bind_scan(m);
     bind_surface(m);

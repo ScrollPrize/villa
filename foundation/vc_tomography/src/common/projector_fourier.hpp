@@ -141,7 +141,7 @@ struct RowExtent {
 // Each calibrated subray intersects the three transverse planes at its
 // own column and height. Scatter and gather use the same two tent weights.
 // The 1/nu here normalizes the unscaled 1D inverse FFT in the forward path.
-template <bool Transpose, bool Gaussian = false>
+template <bool Transpose, bool Gaussian = false, bool Separate = false>
 struct DetectorOp {
     Layout p;
     Lattice grid;
@@ -151,6 +151,7 @@ struct DetectorOp {
     float* output;
     Sum* sums;
     double unit;
+    std::size_t sample_stride = 0;
 
     HR_HD void operator()(std::size_t i) const {
         const auto row = i / rays.cols;
@@ -160,6 +161,10 @@ struct DetectorOp {
         const int samples = rays.across * rays.along;
         double total = 0;
         for (int k = 0; k < samples; ++k) {
+            // Separate samples share the image and line FFTs. Only the
+            // last gather (or the first scatter of its transpose) changes.
+            const auto pixel = Separate ? i + k * sample_stride : i;
+            if constexpr (Separate) total = 0;
             const Ray r = subray(rays, i, k);
             const double px = r.p[0] - grid.shape[0] / 2, py = r.p[1] - grid.shape[1] / 2;
             const Depth beam(a, grid, r);
@@ -169,7 +174,7 @@ struct DetectorOp {
                 const double v = grid.spacing[j] * r.d[j];
                 norm2 = ::fma(v, v, norm2);
             }
-            const double scale = grid.unit * ::sqrt(norm2) * ::fabs(beam.inv) / (double(samples) * p.nu);
+            const double scale = grid.unit * ::sqrt(norm2) * ::fabs(beam.inv) / (double(Separate ? 1 : samples) * p.nu);
             for (int m = -1; m <= 1; ++m) {
                 const double t = beam.parameter(m * a.h);
                 const double lag = ::fma(t, r.d[2], r.p[2]) - z;
@@ -192,7 +197,7 @@ struct DetectorOp {
                     for (int n = 0; n < 4; ++n) {
                         const int x = j + n - 1;
                         const auto at = start + (x < 0 ? x + p.nu : x);
-                        if constexpr (Transpose) scatter(sums + at, (w * input[i] / unit) * weights[n]);
+                        if constexpr (Transpose) scatter(sums + at, (w * input[pixel] / unit) * weights[n]);
                         else total += w * weights[n] * input[at];
                     }
                     continue;
@@ -208,13 +213,15 @@ struct DetectorOp {
                 const auto second = j == -1 ? start : first + 1;
                 const double w = scale * (1 - dz);
                 if constexpr (Transpose) {
-                    const double v = (w * input[i]) / unit;
+                    const double v = (w * input[pixel]) / unit;
                     scatter(sums + first, v * (1 - f));
                     scatter(sums + second, v * f);
                 } else total += w * ((1 - f) * input[first] + f * input[second]);
             }
+            if constexpr (!Transpose && Separate)
+                output[pixel] = z ? float(output[pixel] + total) : float(total);
         }
-        if constexpr (!Transpose) output[i] = z ? float(output[i] + total) : float(total);
+        if constexpr (!Transpose && !Separate) output[i] = z ? float(output[i] + total) : float(total);
     }
 };
 
@@ -341,7 +348,7 @@ struct Transforms {
 struct Plan {
     virtual ~Plan() = default;
     virtual void apply(Rays, const float*, float*, bool transpose,
-                       std::span<const float> gain = {}, bool add = false) = 0;
+                       std::span<const float> gain = {}, bool add = false, bool separate = false) = 0;
     virtual void slice(std::span<const float> angles, const float* rows, float scale, float* output,
                        int x0, int y0, int nx, int ny) = 0;
 };

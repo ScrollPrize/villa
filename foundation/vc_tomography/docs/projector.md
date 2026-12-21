@@ -92,6 +92,56 @@ the affected edges for individual pixel comparisons. Choose padding and physical
 enough for the spread of the response. With a rolling shutter, applying a spatial filter after
 gate integration approximates propagation across rows sampled at different times.
 
+### Coherent propagation of absorption and refraction
+
+Use `P.fresnel_response` or `projection::FresnelResponse` in
+`vc_tomography/fresnel.hpp` for scalar angular-spectrum propagation. Given a
+refractive index `1 - delta + i beta`, project both fields in the same length
+units as the wavelength. Multiply each line integral by `4 pi / wavelength`.
+This gives dimensionless absorption `a` and refraction `b`. The exit wave
+is `exp(-(a + i b) / 2)`, so at zero distance the intensity is `exp(-a)`.
+
+```python
+wave = P.fresnel_response((64, 512), energy_kev=99., distance_m=1.635,
+                          pixel_size_m=8.139e-6, padding=24, device="auto")
+intensity = wave.apply(a, b)
+d_intensity = wave.jvp(a, b, da, db)
+grad_a, grad_b = wave.adjoint(a, b, intensity - measured)
+```
+
+The adjoint transposes the Jacobian at the supplied fields, including the
+crop and symmetric boundary extension. Backproject each gradient with the
+same projector and include the channel scaling in the chain rule. The
+`apply_into`, `jvp_into` and `adjoint_into` methods take separate caller-owned
+outputs on the plan device. Use contiguous float32 arrays with matching
+trailing detector dimensions. For finite exposure, average intensities
+after propagating each coherent sample. Propagating averaged line integrals
+is an approximation because intensity formation is nonlinear.
+
+Both direct and Fourier plans expose the unaveraged integrals needed for this calculation.
+Fourier plans share the plane transforms across all quadrature points. Each
+point still uses its own detector coordinates and depth interpolation.
+The Fourier approximation is unchanged. Use direct rays for independent scoring.
+The leading dimension of `forward_samples` runs over the quadrature grid,
+in row, time, column order with column changing fastest. The remaining
+dimensions are view, detector row and detector column. Use a subset of views
+per plan if the full sample stack would be too large.
+
+```python
+a = plan.forward_samples(absorption)
+b = plan.forward_samples(refraction)
+predicted = wave.apply(a, b).mean(axis=0)
+residual = (predicted - measured) / plan.samples
+weights = np.broadcast_to(residual, a.shape).copy()
+ga, gb = wave.adjoint(a, b, weights)
+grad_absorption = plan.adjoint_samples(ga)
+grad_refraction = plan.adjoint_samples(gb)
+```
+
+The transpose sums its inputs. The division above accounts for averaging
+over the exposure. Use `forward_samples_into` and `adjoint_samples_into`
+with resident arrays to reuse buffers and avoid device transfers.
+
 ### Calibrating an asymmetric column response
 
 A lateral offset that depends on spatial frequency can bias geometry fits. To test for it,
@@ -491,6 +541,16 @@ single 3D array. Each step projects a search direction into every detector and s
 the weighted backprojections of the residuals. The scans can have different detector
 sizes, frame counts, trajectories, pitches and exposure quadrature. All plans must
 use the same device and describe the same voxel indices in the same order.
+
+For a linear detector response in line-integral space, supply
+`response=filter` to `P.joint_reconstruct` or pass the corresponding
+`FourierFilterSpec` pointer after the proximal options in C++. Each window
+must have the filter shape. The solver uses `R A x` for the prediction and
+`Aᵀ Rᵀ W (R A x - y)` for the data gradient, including the filter's padding
+and crop. This works with CGLS and proximal steps. The optional Gram
+preconditioner still approximates the projector alone. A unit-modulation
+column phase filter can be made with `P.detector_response` using zero
+distance, zero blur and the fitted `column_phase`.
 
 Register the scans before constructing the projectors. For example, suppose the
 voxel centres are 2.396 µm apart along each positive axis, the acquisition axes are

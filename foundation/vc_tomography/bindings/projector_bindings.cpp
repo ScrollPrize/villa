@@ -14,6 +14,8 @@ using namespace vc_tomography;
 using namespace vc_tomography::projection;
 using namespace vc_tomography::projection::bindings;
 
+const FourierFilterSpec& detector_filter_spec(nb::handle filter);
+
 namespace {
 using MatchingData = std::tuple<const Detector*, py::HostIn, std::optional<py::HostIn>>;
 using PairData = std::tuple<Table, Table, Table>;
@@ -118,7 +120,35 @@ void bind_projector(nb::module_& m) {
         .def_prop_ro("device", [](const Operator& op) { return device_name(op.plan.device()); })
         .def_prop_ro("uses_fourier", [](const Operator& op) { return op.plan.uses_fourier(); })
         .def_prop_ro("xy_bin", [](const Operator& op) { return op.plan.xy_bin(); })
+        .def_prop_ro("samples", [](const Operator& op) { return op.plan.samples(); })
+        .def("forward_samples", [](const Operator& op, py::HostIn x) { return op.samples(x, false); },
+             "volume"_a, "Unaveraged lines in (sample, view, row, column) order. Sample order is row, time, column.")
+        .def("adjoint_samples", [](const Operator& op, py::HostIn y) { return op.samples(y, true); },
+             "integrals"_a, "Transpose of forward_samples. Sum without dividing by the number of samples.")
+        .def("forward_samples_into", [](const Operator& op, Operator::Input x, Operator::Output y) {
+            op.samples_into(x, y, false);
+        }, "volume"_a.noconvert(), "out"_a.noconvert())
+        .def("adjoint_samples_into", [](const Operator& op, Operator::Input y, Operator::Output x) {
+            op.samples_into(y, x, true);
+        }, "integrals"_a.noconvert(), "out"_a.noconvert())
         .def("forward", [](const Operator& op, py::HostIn x) { return op.apply(x, false, false); }, "volume"_a)
+        .def("normal_projection", [](const Operator& op, py::HostIn weights,
+                 nb::ndarray<const std::int8_t, nb::c_contig, nb::device::cpu> normals) {
+            auto dims = op.volume;
+            require_shape(weights, dims, "projector: weight volume shape does not match plan");
+            dims.push_back(3);
+            require_shape(normals, dims, "projector: expected normals with shape (depth, height, width, 3)");
+            auto out = py::new_array(op.sinogram);
+            {
+                nb::gil_scoped_release release;
+                staged(op.plan.device(), [&](const float* w, const std::int8_t* n, float* y) {
+                    op.plan.normal_projection(w, n, y);
+                }, to_device(weights.data(), weights.size()), to_device(normals.data(), normals.size()),
+                   from_device(out.data(), out.size()));
+            }
+            return out;
+        }, "weights"_a, "normals"_a.noconvert(),
+           "Integrate weights times squared ray-normal cosine using int8 XYZ normals from DirectionalTV.")
         .def("forward_into", [](const Operator& op, Operator::Input x, Operator::Output y) {
             op.apply_into(x, y, false);
         }, "volume"_a.noconvert(), "out"_a.noconvert())
@@ -267,9 +297,22 @@ void bind_projector(nb::module_& m) {
     m.def("projection_joint_reconstruct", [](const std::vector<Scan>& inputs, int iterations, double ridge, double limit,
             const std::optional<py::HostIn>& initial, const std::optional<py::LogFn>& log,
             const std::optional<int>& pitch, double width, const Grid* output_grid, int gram_steps, int gram_rank,
-            const std::array<int, 2>& gram_tiles, const std::vector<int>& steps, const nb::object& callback) {
+            const std::array<int, 2>& gram_tiles, const std::vector<int>& steps, const nb::object& callback,
+            DirectionalTV* tv, const DirectionalTVWeights* weights, std::optional<int> prox_iterations,
+            std::optional<bool> positive, const nb::object& response) {
         const auto scans = blocks(inputs);
         py::require(!output_grid || pitch, "output_grid requires a Gaussian lattice");
+        py::require(response.is_none() || !pitch, "detector response requires voxel plans");
+        const auto* filter = response.is_none() ? nullptr : &detector_filter_spec(response);
+        py::require(bool(tv) == bool(weights), "supply tv and tv_weights together");
+        py::require(tv || (!prox_iterations && !positive), "prox_iterations and positive require tv");
+        py::require(!tv || !pitch, "TV requires voxel plans");
+        std::optional<JointProximal> prox;
+        if (tv) {
+            prox.emplace(*tv, *weights);
+            if (prox_iterations) prox->iterations = *prox_iterations;
+            if (positive) prox->positive = *positive;
+        }
         const auto dims = shape(output_grid ? *output_grid : scans.front().plan.grid());
         JointOptions options{iterations, ridge, limit, {}, py::python_log(log), {gram_steps, gram_rank, gram_tiles}};
         options.checkpoints = checkpoints<std::vector<float>>(steps, callback, [dims](std::vector<float>&& v) {
@@ -283,7 +326,7 @@ void bind_projector(nb::module_& m) {
         {
             nb::gil_scoped_release release;
             result = pitch ? gaussian_lattice_reconstruct(scans, *pitch, width, options, output_grid)
-                           : joint_reconstruct(scans, options);
+                           : joint_reconstruct(scans, options, prox ? &*prox : nullptr, filter);
         }
         nb::dict out;
         out["volume"] = array(std::move(result.volume), dims);
@@ -293,7 +336,9 @@ void bind_projector(nb::module_& m) {
     }, "scans"_a, "iterations"_a, "ridge"_a, "ramp_limit"_a, "initial_volume"_a, "log"_a,
        "pitch"_a = nb::none(), "width"_a = .6, "output_grid"_a = nb::none(),
        "gram_steps"_a = 0, "gram_rank"_a = 3, "gram_tiles"_a = std::array<int, 2>{1, 1},
-       "checkpoint_steps"_a = std::vector<int>{}, "checkpoint"_a = nb::none());
+       "checkpoint_steps"_a = std::vector<int>{}, "checkpoint"_a = nb::none(),
+       "tv"_a = nb::none(), "tv_weights"_a = nb::none(), "prox_iterations"_a = nb::none(), "positive"_a = nb::none(),
+       "response"_a = nb::none());
 
     m.def("projection_rays", [](const Acquisition& a, const std::string& text, Table table) {
         const auto v = views(table);

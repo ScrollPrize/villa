@@ -7,7 +7,10 @@
 #include <span>
 #include "vc_tomography/calibration/transfer.hpp"
 #include "vc_tomography/common.hpp"
+#include "vc_tomography/directional_tv.hpp"
 #include "vc_tomography/projector.hpp"
+
+namespace vc_tomography { struct FourierFilterSpec; }
 
 namespace vc_tomography::projection {
 
@@ -157,12 +160,29 @@ struct JointResult {
     std::vector<double> scan_rms;  // in input order
 };
 
+// Optional accelerated voxel updates instead of CGLS. Supply a TV operator
+// on the plans' device and grid, already oriented for a directional penalty.
+// The operator retains its field and scratch across calls. The weights are
+// per outer step, in volume units. Zero weights give a projection-only control.
+struct JointProximal {
+    DirectionalTV& tv;
+    DirectionalTVWeights weights;
+    int iterations = 8;  // inner steps of the Euclidean TV prox
+    bool positive = true;
+};
+
 // Joint weighted CGLS with fixed per-scan geometry. Plans may have different
 // detector sizes, origins, sampling pitches, trajectories and quadrature.
 // They must use the same device and refer to the same voxels in index order.
 // The caller is responsible for the inter-scan registration and the split
 // between training and held-out exposures.
-JointResult joint_reconstruct(std::span<const JointScan> scans, const JointOptions& = {});
+// With prox, line-minimise along the preconditioned negative data gradient
+// at the extrapolated density, then apply prox to the full density.
+// An optional linear detector response R models observations as R A x.
+// Apply it separately to each detector window before weighting. All windows
+// must then have the response shape. The Gram preconditioner models A only.
+JointResult joint_reconstruct(std::span<const JointScan> scans, const JointOptions& = {},
+                              const JointProximal* prox = nullptr, const FourierFilterSpec* response = nullptr);
 
 // Optional coarse component of a direct solve. The background and the
 // selected scan's grid share a coordinate system. All observations must

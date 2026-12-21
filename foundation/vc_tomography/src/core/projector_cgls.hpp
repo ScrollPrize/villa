@@ -80,6 +80,8 @@ inline std::unique_ptr<FourierFilter> ramp_preconditioner(Device device, const G
     return make_fourier_filter(device, s);
 }
 
+class Stacked;
+
 // Solve ||sqrt(W) (A x - b)||^2 + ridge ||x||^2 by CGLS. Only a small,
 // fixed-order partial reduction comes back from the device between steps.
 // Solve for a correction to the same starting volume every cycle. In
@@ -94,7 +96,7 @@ class Reconstruction {
         data.ensure(ny);
         gradient.ensure(nx);
         direction.ensure(nx);
-        work.ensure(ny);
+        residual.ensure(ny);
     }
     Reconstruction(Device dev, const Grid& grid, std::size_t pixels, const float* obs, const float* weights, double limit)
         : Reconstruction(dev, grid, pixels, limit) {
@@ -111,16 +113,24 @@ class Reconstruction {
     double rms(std::size_t offset, std::size_t count, double sum_weight) {
         return std::sqrt(squared(residual.data() + offset, w ? w + offset : nullptr, count) / sum_weight);
     }
+    void set_response(const FourierFilterSpec& spec) {
+        response = make_fourier_filter(device, spec);
+        const auto count = ny / (std::size_t(spec.h) * spec.w);
+        if (count > INT_MAX) throw Error("projector: too many detector windows for response");
+        windows = int(count);
+    }
+    double solve_proximal(const Stacked&, const JointOptions&, double sum_weight, const JointProximal&);
     template <class Plan, class Options>
     double solve(Plan&& plan, const Options& opt, double sum_weight, int cycle, int cycles,
                  const IterationCheckpoints<std::vector<float>>& checkpoints = {}) {
         volume.zero(nx);
+        work.ensure(ny);
         residual.copy(data.data(), ny);
         // The direction buffer is free before and after the solve. Reuse
         // it to avoid another full-volume allocation on the device.
         if (!opt.initial_volume.empty()) {
             direction.put(opt.initial_volume.data(), nx);
-            plan.forward(direction.data(), work.data());
+            project(plan, direction.data(), work.data());
             add(residual.data(), work.data(), -1, ny);
         }
         double previous = 0, initial = 0;
@@ -133,14 +143,14 @@ class Reconstruction {
                 VC_TOMOGRAPHY_ON(device, run, elementwise::WeightedRow{rhs, w, work.data()}, ny);
                 rhs = work.data();
             }
+            if (response) {
+                // Preserve the unweighted CGLS residual for the recurrence.
+                response->adjoint(rhs, work.data(), windows);
+                rhs = work.data();
+            }
             plan.adjoint(rhs, gradient.data());
             if (opt.ridge != 0) add(gradient.data(), volume.data(), -opt.ridge, nx);
-            auto* z = gradient.data();
-            if (custom || ramp) {
-                z = filtered.data();
-                if (custom) custom->apply(gradient.data(), z);
-                else ramp->apply(gradient.data(), z, depth);
-            }
+            const auto* z = precondition(gradient.data());
             const double gamma = dot(gradient.data(), z, nullptr, nx);
             if (gamma < 0) throw Error("projector: non-positive preconditioner");
             if (!i) initial = gamma;
@@ -156,7 +166,7 @@ class Reconstruction {
                 direction.copy(z, nx);
             else VC_TOMOGRAPHY_ON(device, run, Direction{direction.data(), z, float(gamma / previous)}, nx);
             previous = gamma;
-            plan.forward(direction.data(), work.data());
+            project(plan, direction.data(), work.data());
             double denominator = squared(work.data(), w, ny);
             if (opt.ridge != 0) denominator += opt.ridge * squared(direction.data(), nullptr, nx);
             if (!(denominator > 0)) throw Error("projector: singular CGLS search direction");
@@ -190,12 +200,24 @@ class Reconstruction {
     std::size_t nx, ny;
     int depth;
     detail::Array<float> volume, gradient, direction, residual, work, data, weight, filtered;
-    std::unique_ptr<FourierFilter> ramp;
+    std::unique_ptr<FourierFilter> ramp, response;
+    int windows = 0;
     GradientFilter* custom;
     const float* w = nullptr;
     detail::Array<double> partial;
     std::vector<double> host;
 
+    template<class Plan>
+    void project(Plan& plan, const float* x, float* y) {
+        plan.forward(x, y);
+        if (response) response->apply(y, y, windows);
+    }
+    const float* precondition(const float* g) {
+        if (custom) custom->apply(g, filtered.data());
+        else if (ramp) ramp->apply(g, filtered.data(), depth);
+        else return g;
+        return filtered.data();
+    }
     void add(float* x, const float* y, double scale, std::size_t n) {
         if (!std::isfinite(float(scale))) throw Error("projector: non-finite CGLS step");
         VC_TOMOGRAPHY_ON(device, add_scaled, x, y, float(scale), n);

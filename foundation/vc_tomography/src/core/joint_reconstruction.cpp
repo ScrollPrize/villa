@@ -1,6 +1,8 @@
 #include "core/projector_stack.hpp"
 #include "core/gaussian_gram.hpp"
 #include "common/block_spectra_core.hpp"
+#include "common/directional_tv_core.hpp"
+#include "cpu/each.hpp"
 #include <optional>
 
 namespace vc_tomography::projection {
@@ -208,17 +210,111 @@ void joint_backproject_into(std::span<const JointScan> scans, std::span<float> o
     if (device != Device::CPU) volume.get(output.data(), n);
 }
 
-JointResult joint_reconstruct(std::span<const JointScan> scans, const JointOptions& opt) {
+double kernel::Reconstruction::solve_proximal(const Stacked& plan, const JointOptions& opt, double sum_weight,
+                                             const JointProximal& prox) {
+    // Keep two accepted densities and an extrapolation point in the CGLS
+    // buffers. The gradient is dead by the time the prox writes its output.
+    auto* current = &volume;
+    auto* next = &gradient;
+    detail::Array<float> prior(device);
+    if (opt.initial_volume.empty()) volume.zero(nx);
+    else {
+        volume.put(opt.initial_volume.data(), nx);
+        if (opt.ridge) prior.copy(volume.data(), nx);
+    }
+    direction.copy(volume.data(), nx);
+    // Unlike CGLS, every step reprojects the extrapolate. Reuse the same
+    // detector allocation for the weighted RHS and the direction projection.
+    auto update_residual = [&](const float* point) {
+        project(plan, point, residual.data());
+        VC_TOMOGRAPHY_ON(device, run, Direction{residual.data(), data.data(), -1.f}, ny);
+    };
+    double t = 1, score = 0;
+    for (int i = 1; i <= opt.iterations; ++i) {
+        auto* y = direction.data();
+        auto* g = next->data();
+        update_residual(y);
+        float* rhs = residual.data();
+        if (w) VC_TOMOGRAPHY_ON(device, run, elementwise::WeightedRow{rhs, w, rhs}, ny);
+        if (response) response->adjoint(rhs, rhs, windows);
+        plan.adjoint(rhs, g);
+        if (opt.ridge) {
+            add(g, y, -opt.ridge, nx);
+            if (!opt.initial_volume.empty()) add(g, prior.data(), opt.ridge, nx);
+        }
+        const float* z = precondition(g);
+        const double gamma = dot(g, z, nullptr, nx);
+        if (gamma < 0) throw Error("projector: non-positive preconditioner");
+        // Even if the data are already fitted, TV and positivity may move x.
+        double alpha = 0;
+        if (gamma > 0) {
+            project(plan, z, residual.data());
+            double curvature = squared(residual.data(), w, ny);
+            if (opt.ridge) curvature += opt.ridge * squared(z, nullptr, nx);
+            if (!(curvature > 0)) throw Error("projector: singular proximal search direction");
+            alpha = gamma / curvature;
+            add(y, z, alpha, nx);
+        }
+        // Neither the filtered gradient nor its projection is live during
+        // the prox. A dense detector stack can hold a second volume too.
+        prox.tv.prox_with_scratch(y, next->data(), 1., prox.weights, prox.iterations, prox.positive,
+                                  (custom || ramp) ? filtered.data() : nullptr, ny >= nx ? residual.data() : nullptr);
+        std::swap(current, next);
+        if (opt.log) opt.log(calibration::fmt("Proximal step %d/%d, data step %.9g", i, opt.iterations, alpha));
+        const bool visit = opt.checkpoints.requested(i);
+        if (visit || i == opt.iterations) {
+            // The line search predicts neither the clamped nor denoised image.
+            update_residual(current->data());
+            score = rms(0, ny, sum_weight);
+            if (visit) {
+                std::vector<float> snapshot(nx);
+                current->get(snapshot.data(), nx);
+                if (!opt.checkpoints.visit(i, score, std::move(snapshot))) break;
+            }
+        }
+        if (i < opt.iterations) {
+            const double next_t = .5 * (1 + std::sqrt(1 + 4 * t * t));
+            directional_tv::Extrapolate step{current->data(), next->data(), y, float((t - 1) / next_t)};
+            if (device == Device::CPU) vc_tomography::cpu::each(nx, step);
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+            else directional_tv::cuda::run(step, nx);
+#endif
+            t = next_t;
+        }
+    }
+    if (current != &volume) volume.copy(current->data(), nx);
+    return score;
+}
+
+JointResult joint_reconstruct(std::span<const JointScan> scans, const JointOptions& opt, const JointProximal* prox,
+                              const FourierFilterSpec* response) {
     const auto count = kernel::check_joint(scans, opt);
     const auto& grid = scans.front().plan.grid();
+    if (response) {
+        for (const auto& s : scans)
+            if (response->w != s.plan.columns() || response->h <= 0 ||
+                std::size_t(response->h) != s.plan.pixels() / s.plan.views() / s.plan.columns())
+                throw Error("projector: detector response shape must match every scan window");
+    }
     std::unique_ptr<kernel::GradientFilter> filter;
-    if (opt.gram.steps > 1) {
+    if (prox) {
+        if (prox->tv.device() != scans.front().plan.device() || prox->tv.shape() != grid.shape)
+            throw Error("projector: TV device and shape must match the voxel plans");
+        if (prox->iterations < 1) throw Error("projector: expected positive TV iteration count");
+    }
+    if (opt.gram.steps > 1 || prox) {
         for (const auto& s : scans)
             if (s.plan.grid().slab_origins.size() > 1 || !kernel::GaussianAccess::factor(s.plan).empty())
-                throw Error("Joint Gram filtering requires voxel plans on a contiguous grid");
-        filter = kernel::gauss::gram_filter(scans, grid, 1, 0, false, {}, opt);
+                throw Error(prox ? "Joint TV requires voxel plans on a contiguous grid"
+                                 : "Joint Gram filtering requires voxel plans on a contiguous grid");
     }
-    return kernel::solve_stack(scans, count, opt, grid, kernel::Stacked(scans), filter.get());
+    if (opt.gram.steps > 1) filter = kernel::gauss::gram_filter(scans, grid, 1, 0, false, {}, opt);
+    return kernel::solve_stack(scans, count, opt, grid, filter.get(), [&](kernel::Reconstruction& solve, double total) {
+        kernel::Stacked plan(scans);
+        if (response) solve.set_response(*response);
+        if (prox) return solve.solve_proximal(plan, opt, total, *prox);
+        return solve.solve(plan, opt, total, 0, 0, opt.checkpoints);
+    });
 }
 
 }  // namespace vc_tomography::projection

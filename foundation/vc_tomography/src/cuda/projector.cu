@@ -39,7 +39,8 @@ static bool use_transpose(const Lattice& g, std::size_t count) {
 // Neighbouring aperture and exposure samples traverse many of the same
 // voxels. Trace them together while those voxels are in cache. Keep one
 // thread per pixel for the original ordered, double-precision integration.
-static __global__ void project_samples(Forward f, std::size_t count) {
+template<class Projection>
+static __global__ void project_samples(Projection f, std::size_t count) {
     __shared__ double values[256];
     double* row = values + threadIdx.y * blockDim.x;
     const std::size_t stride = std::size_t(gridDim.x) * blockDim.y;
@@ -52,6 +53,16 @@ static __global__ void project_samples(Forward f, std::size_t count) {
     }
 }
 
+template<class Projection>
+static void project_batch(Projection f, std::size_t count) {
+    const unsigned samples = f.rays.across * f.rays.along;
+    if (count && samples >= 4 && samples <= 32) {
+        const dim3 block(samples, 256 / samples);
+        project_samples<<<grid_for(count, block.y), block>>>(f, count);
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+    } else each(count, f);
+}
+void project(NormalProjection f, std::size_t count) { project_batch(f, count); }
 void project(Forward f, std::size_t count) {
     // A reconstruction has already allocated the integer sum workspace.
     // Reuse that storage, keeping prediction-only plans allocation-free.
@@ -59,12 +70,7 @@ void project(Forward f, std::size_t count) {
         const auto& n = f.grid.shape;
         transpose_xy(f.volume, f.alternate, n[0], n[1], n[2]);
     } else f.alternate = nullptr;
-    const unsigned samples = f.rays.across * f.rays.along;
-    if (count && samples >= 4 && samples <= 32) {
-        const dim3 block(samples, 256 / samples);
-        project_samples<<<grid_for(count, block.y), block>>>(f, count);
-        VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
-    } else each(count, f);
+    project_batch(f, count);
 }
 void differentiate(Differentiate f, std::size_t count) { each(count, f); }
 
@@ -83,7 +89,8 @@ static void scatter_slabs(Adjoint f, std::size_t count, int planes) {
 void transpose(Adjoint f, std::size_t count, float* output, std::size_t voxels) {
     thread_local DeviceBuffer<unsigned> scratch;
     thread_local ThreadScratch release(scratch);
-    f.unit = scatter_unit(f.grid, count, max_abs(f.input, count, scratch, nullptr));
+    const auto size = f.elements(count);
+    f.unit = scatter_unit(f.grid, size, max_abs(f.input, size, scratch, nullptr));
     const auto& n = f.grid.shape;
     if (n[2] >= 2 && use_transpose(f.grid, count) && reinterpret_cast<std::uintptr_t>(output) % alignof(Sum) == 0) {
         Adjoint columns = f;

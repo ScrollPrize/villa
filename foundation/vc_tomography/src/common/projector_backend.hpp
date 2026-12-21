@@ -177,6 +177,7 @@ void run(TransverseMean<false> f, std::size_t count);
 void run(TransverseMean<true> f, std::size_t count);
 void run(elementwise::WeightedRow f, std::size_t count);
 void project(Forward f, std::size_t count);
+void project(NormalProjection f, std::size_t count);
 void transpose(Adjoint f, std::size_t count, float* output, std::size_t voxels);
 void differentiate(Differentiate f, std::size_t count);
 }
@@ -197,6 +198,7 @@ void run(TransverseMean<false> f, std::size_t count);
 void run(TransverseMean<true> f, std::size_t count);
 void run(elementwise::WeightedRow f, std::size_t count);
 void project(Forward f, std::size_t count);
+void project(NormalProjection f, std::size_t count);
 void transpose(Adjoint f, std::size_t count, float* output, std::size_t voxels);
 void differentiate(Differentiate f, std::size_t count);
 }

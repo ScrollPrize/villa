@@ -304,7 +304,9 @@ JointResult gaussian_lattice_reconstruct(std::span<const JointScan> scans, int p
             return options.checkpoints.visit(step, rms, std::move(values));
         };
     }
-    auto result = kernel::solve_stack(scans, count, opt, grid, plan, filter.get());
+    auto result = kernel::solve_stack(scans, count, opt, grid, filter.get(), [&](kernel::Reconstruction& solve, double total) {
+        return solve.solve(plan, opt, total, 0, 0, opt.checkpoints);
+    });
     expand(result.volume);
     return result;
 }

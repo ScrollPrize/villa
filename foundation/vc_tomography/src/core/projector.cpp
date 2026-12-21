@@ -1,5 +1,6 @@
 #include <mutex>
 #include <algorithm>
+#include <limits>
 #include <numbers>
 #include "cpu/each.hpp"
 #include "common/projector_backend.hpp"
@@ -271,10 +272,16 @@ struct Projector::Impl {
         rays.rows = rows.data();
     }
 
-    void predict(const float* x, float* lines, float* intensity) {
+    std::size_t sample_stride() const {
+        if (pixels > std::numeric_limits<std::size_t>::max() / sizeof(float) / rays.along / rays.across)
+            throw Error("projector: sample array size overflow");
+        return pixels;
+    }
+    void predict(const float* x, float* lines, float* intensity, bool separate = false) {
         if (!x || lines == intensity || x == lines || x == intensity)
             throw Error("projector: expected distinct volume and projection buffers");
         kernel::Forward f{grid, rays, x, lines, intensity};
+        if (separate) f.sample_stride = sample_stride();
         std::unique_lock lock(scratch, std::defer_lock);
         if (device == Device::CUDA || bin > 1 || spectral) lock.lock();
         if (bin > 1) {
@@ -285,15 +292,16 @@ struct Projector::Impl {
         }
         if (spectral) {
             if (intensity) throw Error("projector: use the ray operator for transmission");
-            spectral->apply(rays, f.volume, lines, false);
+            spectral->apply(rays, f.volume, lines, false, {}, false, separate);
             return;
         }
         if (device == Device::CUDA) f.alternate = reinterpret_cast<float*>(sums.data());
         VC_TOMOGRAPHY_ON(device, project, f, pixels);
     }
     void backproject(const float* y, float* x, std::span<const float> gain = {}, bool add = false,
-                     const CoarseBackground* background = nullptr) {
+                     const CoarseBackground* background = nullptr, bool separate = false) {
         if (!x || !y || x == y) throw Error("projector: expected distinct volume and projection buffers");
+        const auto stride = separate ? sample_stride() : 0;
         if (add && bin == 1 && !background && !spectral)
             throw Error("projector: direct accumulation requires a Fourier or binned adjoint");
         if (!spectral && !gain.empty()) throw Error("projector: line filters require Fourier groups");
@@ -302,10 +310,12 @@ struct Projector::Impl {
         const bool expand = bin > 1 || background;
         if (expand) coarse.ensure(voxels);
         auto* dst = expand ? coarse.data() : x;
-        if (spectral) spectral->apply(rays, y, dst, true, gain, add && !expand);
+        if (spectral) spectral->apply(rays, y, dst, true, gain, add && !expand, separate);
         else {
             sums.zero(voxels);
-            VC_TOMOGRAPHY_ON(device, transpose, kernel::Adjoint{grid, rays, y, sums.data(), 0}, pixels, dst, voxels);
+            kernel::Adjoint op{grid, rays, y, sums.data(), 0};
+            op.sample_stride = stride;
+            VC_TOMOGRAPHY_ON(device, transpose, op, pixels, dst, voxels);
         }
         if (background) {
             kernel::expand_background(device, coordinates, bin, dst, x, add, *background);
@@ -321,6 +331,20 @@ Projector::Projector(const Acquisition& a, const Geometry& g, const Grid& grid, 
     : impl_(std::make_unique<Impl>(a, g, grid, d, dev, xy_bin, groups, taps, bidirectional, gaussian)) {}
 Projector::~Projector() = default;
 void Projector::forward(const float* x, float* y) const { impl_->predict(x, y, nullptr); }
+int Projector::samples() const { return impl_->rays.across * impl_->rays.along; }
+void Projector::forward_samples(const float* x, float* y) const { impl_->predict(x, y, nullptr, true); }
+void Projector::adjoint_samples(const float* y, float* x) const {
+    impl_->backproject(y, x, {}, false, nullptr, true);
+}
+void Projector::normal_projection(const float* weights, const std::int8_t* normals, float* y) const {
+    if (!weights || !normals || !y || weights == y || static_cast<const void*>(normals) == y)
+        throw Error("projector: expected weights, normals and a separate output");
+    auto& p = *impl_;
+    if (p.bin != 1 || p.spectral || p.grid.slab_offsets)
+        throw Error("projector: normal projection requires direct rays on one unbinned grid");
+    const kernel::NormalProjection f{p.grid, p.rays, weights, normals, y};
+    VC_TOMOGRAPHY_ON(p.device, project, f, p.pixels);
+}
 void Projector::transmission(const float* x, float* y) const { impl_->predict(x, nullptr, y); }
 void Projector::predict(const float* x, float* lines, float* intensity) const {
     if (!lines || !intensity) throw Error("projector: predict requires both output buffers");
