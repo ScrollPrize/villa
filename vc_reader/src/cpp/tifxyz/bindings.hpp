@@ -109,7 +109,8 @@ inline void bind(nb::module_& m)
         {const auto view=imageView(image);nb::gil_scoped_release release;bytes=sources::encodeJpeg(view,quality);}
         return nb::bytes(bytes.data(),bytes.size());
     }, "image"_a.noconvert(),"quality"_a=95);
-    m.def("_write_tiff", [](const std::filesystem::path& path, nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> image, const std::string& compression, std::optional<std::array<int, 2>> tile, std::optional<bool> stacked) {
+    m.def("_write_tiff", [](const std::filesystem::path& path, nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> image, const std::string& compression, std::optional<std::array<int, 2>> tile, std::optional<bool> stacked,
+                            std::optional<double> pixelUm, const std::string& description, int overviews, std::int64_t overviewSide, std::optional<std::array<int, 2>> overviewTile) {
         // Unasked, a third axis of up to 4 is channels and of more is pages.
         const bool pages = stacked.value_or(image.ndim() == 4 || (image.ndim() == 3 && image.shape(2) > 4));
         const std::size_t at = pages ? 1 : 0;
@@ -118,11 +119,18 @@ inline void bind(nb::module_& m)
         options.compression = compression;
         options.tile = tile;
         if (pages) options.pages = std::int64_t(image.shape(0));
+        options.pixelUm = pixelUm;
+        options.description = description;
+        options.overviews = overviews;
+        options.overviewSide = overviewSide;
+        options.overviewTile = overviewTile;
         const auto channels = image.ndim() == at + 3 ? std::int64_t(image.shape(at + 2)) : 1;
         const auto dtype = typestrOf(image.dtype());
         nb::gil_scoped_release release;
         sources::writeTiff(path, image.data(), dtype, std::int64_t(image.shape(at)), std::int64_t(image.shape(at + 1)), channels, options);
-    }, "path"_a, "image"_a, "compression"_a = "none", "tile"_a = nb::none(), "pages"_a = nb::none());
+    }, "path"_a, "image"_a, "compression"_a = "none", "tile"_a = nb::none(), "pages"_a = nb::none(), "pixel_um"_a = nb::none(),
+       "description"_a = "", "overviews"_a = 0, "overview_side"_a = 0, "overview_tile"_a = nb::none());
+    m.def("_tiff_can_write", &sources::tiffCanWrite, "compression"_a);
 
     using Writer = sources::TiffWriter;
     nb::class_<Writer>(m, "TiffWriter", "One TIFF written by tile or by page through a temporary; as a context manager it finishes, or on an exception abandons.")

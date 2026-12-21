@@ -7,8 +7,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace vcr::sources {
@@ -31,13 +33,17 @@ Sample sampleOf(const std::string& dtype)
     if (dtype == "<f8") return {SAMPLEFORMAT_IEEEFP, 64};
     throw std::invalid_argument("TiffWriter does not support dtype " + dtype);
 }
+std::uint16_t schemeOf(const std::string& name)
+{
+    return name == "none" ? COMPRESSION_NONE :
+           name == "lzw" ? COMPRESSION_LZW :
+           name == "deflate" || name == "deflate-predictor" ? COMPRESSION_ADOBE_DEFLATE :
+           name == "packbits" ? COMPRESSION_PACKBITS :
+           name == "zstd" || name == "zstd-predictor" ? COMPRESSION_ZSTD : 0;
+}
 std::uint16_t compressionOf(const std::string& name)
 {
-    const std::uint16_t scheme = name == "none" ? COMPRESSION_NONE :
-                                 name == "lzw" ? COMPRESSION_LZW :
-                                 name == "deflate" || name == "deflate-predictor" ? COMPRESSION_ADOBE_DEFLATE :
-                                 name == "packbits" ? COMPRESSION_PACKBITS :
-                                 name == "zstd" || name == "zstd-predictor" ? COMPRESSION_ZSTD : 0;
+    const std::uint16_t scheme = schemeOf(name);
     if (!scheme) throw std::invalid_argument("TiffWriter compression must be none, lzw, deflate, deflate-predictor, packbits, zstd or zstd-predictor, got " + name);
     if (!TIFFIsCODECConfigured(scheme)) throw std::runtime_error("this libtiff cannot write " + name);
     return scheme;
@@ -47,6 +53,71 @@ int tileSide(int requested, std::int64_t side)
     return std::max(16, (std::min<int>(requested, int(std::min<std::int64_t>(side, 1 << 30))) / 16) * 16);
 }
 constexpr std::size_t kStripBytes = 256 * 1024;
+
+// The 2 x 2 box mean of rows x cols x channels, sides rounded up: a last odd row or column averages
+// with itself only. Floats average their finite values (all non-finite: the top-left value); integers
+// round half away from zero.
+template <typename T>
+std::vector<std::uint8_t> halve(const void* data, std::int64_t rows, std::int64_t cols, std::int64_t channels)
+{
+    const auto* src = static_cast<const T*>(data);
+    const std::int64_t outRows = (rows + 1) / 2, outCols = (cols + 1) / 2;
+    std::vector<std::uint8_t> bytes(std::size_t(outRows * outCols * channels) * sizeof(T));
+    auto* dst = reinterpret_cast<T*>(bytes.data());
+    for (std::int64_t y = 0; y < outRows; ++y) {
+        const std::int64_t y0 = 2 * y, y1 = std::min(y0 + 1, rows - 1);
+        const T* r0 = src + y0 * cols * channels;
+        const T* r1 = src + y1 * cols * channels;
+        T* out = dst + y * outCols * channels;
+        for (std::int64_t x = 0; x < outCols; ++x) {
+            const std::int64_t x0 = 2 * x, x1 = std::min(x0 + 1, cols - 1);
+            for (std::int64_t c = 0; c < channels; ++c) {
+                const std::int64_t a = x0 * channels + c, b = x1 * channels + c;
+                if constexpr (std::is_floating_point_v<T>) {
+                    double sum = 0.0;
+                    int n = 0;
+                    const auto add = [&](T v) {
+                        if (std::isfinite(double(v))) {
+                            sum += double(v);
+                            ++n;
+                        }
+                    };
+                    add(r0[a]);
+                    if (x1 != x0) add(r0[b]);
+                    if (y1 != y0) {
+                        add(r1[a]);
+                        if (x1 != x0) add(r1[b]);
+                    }
+                    out[x * channels + c] = n ? T(sum / n) : r0[a];
+                } else {
+                    double sum = double(r0[a]);
+                    int n = 1;
+                    if (x1 != x0) { sum += double(r0[b]); ++n; }
+                    if (y1 != y0) {
+                        sum += double(r1[a]); ++n;
+                        if (x1 != x0) { sum += double(r1[b]); ++n; }
+                    }
+                    out[x * channels + c] = T(std::llround(sum / n));
+                }
+            }
+        }
+    }
+    return bytes;
+}
+
+std::vector<std::uint8_t> halve(const std::string& dtype, const void* data, std::int64_t rows, std::int64_t cols, std::int64_t channels)
+{
+    if (dtype == "|u1") return halve<std::uint8_t>(data, rows, cols, channels);
+    if (dtype == "|i1") return halve<std::int8_t>(data, rows, cols, channels);
+    if (dtype == "<u2") return halve<std::uint16_t>(data, rows, cols, channels);
+    if (dtype == "<i2") return halve<std::int16_t>(data, rows, cols, channels);
+    if (dtype == "<u4") return halve<std::uint32_t>(data, rows, cols, channels);
+    if (dtype == "<i4") return halve<std::int32_t>(data, rows, cols, channels);
+    if (dtype == "<f4") return halve<float>(data, rows, cols, channels);
+    if (dtype == "<f8") return halve<double>(data, rows, cols, channels);
+    // A double sum cannot hold every 64-bit integer exactly.
+    throw std::invalid_argument("TIFF overviews do not support dtype " + dtype);
+}
 }  // namespace
 
 struct TiffWriter::State {
@@ -64,11 +135,13 @@ struct TiffWriter::State {
     std::vector<bool> written;  // tiles of the single page
     std::unique_ptr<TIFF, decltype(&TIFFClose)> tif{nullptr, TIFFClose};
 
-    void tags() const
+    void tags() const { tags(rows, cols, true); }
+    // `full`: a page at full resolution, with the resolution tags.
+    void tags(std::int64_t height, std::int64_t width, bool full) const
     {
         TIFF* t = tif.get();
-        TIFFSetField(t, TIFFTAG_IMAGELENGTH, std::uint32_t(rows));
-        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, std::uint32_t(cols));
+        TIFFSetField(t, TIFFTAG_IMAGELENGTH, std::uint32_t(height));
+        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, std::uint32_t(width));
         TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, std::uint16_t(channels));
         TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, sample.bits);
         TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, sample.format);
@@ -83,21 +156,24 @@ struct TiffWriter::State {
             const std::uint16_t extra[1]{EXTRASAMPLE_UNSPECIFIED};
             TIFFSetField(t, TIFFTAG_EXTRASAMPLES, std::uint16_t(1), extra);
         }
-        if (options.pixelUm) {
+        if (!full) TIFFSetField(t, TIFFTAG_SUBFILETYPE, std::uint32_t(FILETYPE_REDUCEDIMAGE));
+        if (full && options.pixelUm) {
             const float perCentimeter = float(10000. / *options.pixelUm);
             TIFFSetField(t, TIFFTAG_RESOLUTIONUNIT, RESUNIT_CENTIMETER);
             TIFFSetField(t, TIFFTAG_XRESOLUTION, perCentimeter);
             TIFFSetField(t, TIFFTAG_YRESOLUTION, perCentimeter);
         }
     }
-    void tileTags() const
+    void tileTags() const { tileTags(tile); }
+    void tileTags(std::array<int, 2> side) const
     {
-        TIFFSetField(tif.get(), TIFFTAG_TILELENGTH, std::uint32_t(tile[0]));
-        TIFFSetField(tif.get(), TIFFTAG_TILEWIDTH, std::uint32_t(tile[1]));
+        TIFFSetField(tif.get(), TIFFTAG_TILELENGTH, std::uint32_t(side[0]));
+        TIFFSetField(tif.get(), TIFFTAG_TILEWIDTH, std::uint32_t(side[1]));
     }
-    void encodeTile(std::int64_t row, std::int64_t col, const std::uint8_t* tiled)
+    void encodeTile(std::int64_t row, std::int64_t col, const std::uint8_t* tiled) { encodeTile(row, col, tiled, tile); }
+    void encodeTile(std::int64_t row, std::int64_t col, const std::uint8_t* tiled, std::array<int, 2> side)
     {
-        if (TIFFWriteEncodedTile(tif.get(), TIFFComputeTile(tif.get(), std::uint32_t(col), std::uint32_t(row), 0, 0), const_cast<std::uint8_t*>(tiled), tmsize_t(std::size_t(tile[0]) * std::size_t(tile[1]) * pixel)) < 0)
+        if (TIFFWriteEncodedTile(tif.get(), TIFFComputeTile(tif.get(), std::uint32_t(col), std::uint32_t(row), 0, 0), const_cast<std::uint8_t*>(tiled), tmsize_t(std::size_t(side[0]) * std::size_t(side[1]) * pixel)) < 0)
             throw std::runtime_error("writing a TIFF image failed");
     }
     void nextPage()
@@ -111,7 +187,8 @@ struct TiffWriter::State {
         }
     }
     // `data` null: zeros.
-    void strips(const std::uint8_t* data) const
+    void strips(const std::uint8_t* data) const { strips(data, rows, cols); }
+    void strips(const std::uint8_t* data, std::int64_t rows, std::int64_t cols) const
     {
         const std::size_t line = std::size_t(cols) * pixel;
         const auto perStrip = std::clamp<std::int64_t>(std::int64_t(kStripBytes / line), 1, rows);
@@ -133,9 +210,25 @@ struct TiffWriter::State {
     }
     void copyTile(std::vector<std::uint8_t>& out, const std::uint8_t* data, std::int64_t lines, std::int64_t width, std::size_t stride) const
     {
+        copyTile(out, data, lines, width, stride, tile);
+    }
+    void copyTile(std::vector<std::uint8_t>& out, const std::uint8_t* data, std::int64_t lines, std::int64_t width, std::size_t stride, std::array<int, 2> side) const
+    {
         std::fill(out.begin(), out.end(), std::uint8_t(0));
         for (std::int64_t y = 0; y < lines; ++y)
-            std::copy_n(data + std::size_t(y) * stride, std::size_t(width) * pixel, out.data() + std::size_t(y) * std::size_t(tile[1]) * pixel);
+            std::copy_n(data + std::size_t(y) * stride, std::size_t(width) * pixel, out.data() + std::size_t(y) * std::size_t(side[1]) * pixel);
+    }
+    // A whole image of height x width in tiles of `side` (already capped to it).
+    void tiles(const std::uint8_t* bytes, std::int64_t height, std::int64_t width, std::array<int, 2> side)
+    {
+        const std::size_t line = std::size_t(width) * pixel;
+        tileTags(side);
+        std::vector<std::uint8_t> buffer(std::size_t(side[0]) * std::size_t(side[1]) * pixel);
+        for (std::int64_t r = 0; r < height; r += side[0])
+            for (std::int64_t c = 0; c < width; c += side[1]) {
+                copyTile(buffer, bytes + std::size_t(r) * line + std::size_t(c) * pixel, std::min<std::int64_t>(side[0], height - r), std::min<std::int64_t>(side[1], width - c), line, side);
+                encodeTile(r, c, buffer.data(), side);
+            }
     }
 };
 
@@ -150,6 +243,7 @@ TiffWriter::TiffWriter(std::filesystem::path path, const std::string& dtype, std
     if (rows <= 0 || cols <= 0 || channels <= 0 || rows >= (1LL << 31) || cols >= (1LL << 31) || channels > 4)
         throw std::invalid_argument("TiffWriter needs positive rows and columns and up to 4 channels");
     if (options.pages <= 0) throw std::invalid_argument("TiffWriter needs at least one page");
+    if (options.overviews < 0 || options.overviewSide < 0) throw std::invalid_argument("TiffWriter overviews and overviewSide cannot be negative");
     s.rows = rows;
     s.cols = cols;
     s.channels = channels;
@@ -160,7 +254,8 @@ TiffWriter::TiffWriter(std::filesystem::path path, const std::string& dtype, std
     s.path = std::move(path);
     if (s.path.has_parent_path()) std::filesystem::create_directories(s.path.parent_path());
     s.temporary = utf8Path(temporary_path(utf8String(s.path)));
-    const auto bytes = std::size_t(s.options.pages) * std::size_t(rows) * std::size_t(cols) * s.pixel;
+    auto bytes = std::size_t(s.options.pages) * std::size_t(rows) * std::size_t(cols) * s.pixel;
+    if (s.options.overviews) bytes += bytes / 3 + 1;  // the reduced pages add at most a third
     // Large output, or compressed output that may not shrink, needs 64-bit offsets.
 #ifdef _WIN32
     s.tif.reset(TIFFOpenW(s.temporary.c_str(), bytes >= (1ULL << 31) ? "w8" : "w"));
@@ -170,6 +265,7 @@ TiffWriter::TiffWriter(std::filesystem::path path, const std::string& dtype, std
     if (!s.tif) throw std::runtime_error("cannot create " + utf8String(s.temporary));
     try {
         s.tags();
+        if (!s.options.description.empty()) TIFFSetField(s.tif.get(), TIFFTAG_IMAGEDESCRIPTION, s.options.description.c_str());
     } catch (...) {
         abandon();
         throw;
@@ -202,16 +298,9 @@ void TiffWriter::writePage(const void* data, const std::string& name)
     s.nextPage();
     if (!name.empty()) TIFFSetField(s.tif.get(), TIFFTAG_PAGENAME, name.c_str());
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    const std::size_t line = std::size_t(s.cols) * s.pixel;
     if (s.options.tile && s.rows >= 16 && s.cols >= 16) {
         s.tile = {tileSide(s.tile[0], s.rows), tileSide(s.tile[1], s.cols)};
-        s.tileTags();
-        std::vector<std::uint8_t> tile(std::size_t(s.tile[0]) * std::size_t(s.tile[1]) * s.pixel);
-        for (std::int64_t r = 0; r < s.rows; r += s.tile[0])
-            for (std::int64_t c = 0; c < s.cols; c += s.tile[1]) {
-                s.copyTile(tile, bytes + std::size_t(r) * line + std::size_t(c) * s.pixel, std::min<std::int64_t>(s.tile[0], s.rows - r), std::min<std::int64_t>(s.tile[1], s.cols - c), line);
-                s.encodeTile(r, c, tile.data());
-            }
+        s.tiles(bytes, s.rows, s.cols, s.tile);
     } else {
         s.strips(bytes);
     }
@@ -251,6 +340,24 @@ void TiffWriter::writeTile(std::int64_t row, std::int64_t col, const void* data,
     s.written[index] = true;
 }
 
+void TiffWriter::writeReducedPage(const void* data, std::int64_t rows, std::int64_t cols)
+{
+    auto& s = *state_;
+    if (!s.tif) throw std::logic_error("TiffWriter is finished");
+    if (s.tiling) throw std::logic_error("TiffWriter writes reduced pages after whole pages only");
+    if (s.pagesWritten != s.options.pages) throw std::logic_error("TiffWriter writes reduced pages after all its pages");
+    if (rows <= 0 || cols <= 0 || rows >= (1LL << 31) || cols >= (1LL << 31)) throw std::invalid_argument("TiffWriter reduced page needs positive rows and columns");
+    if (!TIFFWriteDirectory(s.tif.get())) throw std::runtime_error("writing a TIFF image failed");
+    s.tags(rows, cols, false);
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    if (s.options.tile && rows >= 16 && cols >= 16) {
+        const auto requested = s.options.overviewTile.value_or(*s.options.tile);
+        s.tiles(bytes, rows, cols, {tileSide(requested[0], rows), tileSide(requested[1], cols)});
+    } else {
+        s.strips(bytes, rows, cols);
+    }
+}
+
 void TiffWriter::finish()
 {
     auto& s = *state_;
@@ -277,11 +384,30 @@ void TiffWriter::abandon()
     std::filesystem::remove(s.temporary, ignored);
 }
 
+bool tiffCanWrite(const std::string& compression)
+{
+    const auto scheme = schemeOf(compression);
+    return scheme && TIFFIsCODECConfigured(scheme);
+}
+
 void writeTiff(const std::filesystem::path& path, const void* data, const std::string& dtype, std::int64_t rows, std::int64_t cols, std::int64_t channels, const TiffOptions& options)
 {
+    if (options.overviews && options.pages != 1) throw std::invalid_argument("TIFF overviews need a single page");
+    if (options.overviews && (dtype == "<u8" || dtype == "<i8")) throw std::invalid_argument("TIFF overviews do not support dtype " + dtype);
     TiffWriter writer(path, dtype, rows, cols, channels, options);
     const std::size_t page = std::size_t(rows) * std::size_t(cols) * std::size_t(channels) * sampleOf(dtype).bits / 8;
     for (std::int64_t i = 0; i < options.pages; ++i) writer.writePage(static_cast<const std::uint8_t*>(data) + std::size_t(i) * page);
+    std::vector<std::uint8_t> level;
+    const void* previous = data;
+    for (int k = 0; k < options.overviews; ++k) {
+        auto next = halve(dtype, previous, rows, cols, channels);
+        rows = (rows + 1) / 2;
+        cols = (cols + 1) / 2;
+        level = std::move(next);
+        previous = level.data();
+        writer.writeReducedPage(previous, rows, cols);
+        if (std::max(rows, cols) <= options.overviewSide) break;
+    }
     writer.finish();
 }
 

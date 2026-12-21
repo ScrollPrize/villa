@@ -181,3 +181,80 @@ def test_png_and_jpeg(tmp_path):
     rgb = np.full((16, 16, 3), 200, np.uint8)
     Image.fromarray(rgb).save(tmp_path / 'a.jpg')
     assert images.read(tmp_path / 'a.jpg').shape == (16, 16, 3)
+
+
+def _halved(image):
+    """The reference 2 x 2 box mean: sides rounded up, floats over their finite values, integers half away from zero."""
+    rows, cols = image.shape
+    out = np.empty(((rows + 1) // 2, (cols + 1) // 2), image.dtype)
+    for y in range(out.shape[0]):
+        for x in range(out.shape[1]):
+            block = image[2 * y:2 * y + 2, 2 * x:2 * x + 2].astype(np.float64).ravel()
+            if image.dtype.kind == 'f':
+                finite = block[np.isfinite(block)]
+                out[y, x] = finite.sum() / finite.size if finite.size else image[2 * y, 2 * x]
+            else:
+                mean = block.sum() / block.size
+                out[y, x] = np.sign(mean) * np.floor(abs(mean) + 0.5)
+    return out
+
+
+@pytest.mark.parametrize('dtype', ['u1', 'i1', 'u2', 'i2', 'u4', 'i4', 'f4', 'f8'])
+def test_overviews_are_box_means(tmp_path, dtype):
+    rng = np.random.default_rng(1)
+    dtype = np.dtype(dtype)
+    if dtype.kind == 'f':
+        image = rng.standard_normal((75, 53)).astype(dtype)
+        image[3, 4] = np.nan
+        image[10:12, 20:22] = [[np.inf, -np.inf], [np.nan, np.inf]]  # a block with nothing finite
+    else:
+        info = np.iinfo(dtype)
+        image = rng.integers(info.min, info.max, (75, 53), dtype=dtype, endpoint=True)
+    compression = 'zstd-predictor' if images.tiff_can_write('zstd-predictor') else 'deflate-predictor'
+    path = tmp_path / 'o.tif'
+    images.write_tiff(path, image, compression=compression, tile=(32, 32), description='{"a":1}', overviews=3)
+    pages = images.tiff_pages(path)
+    assert [(p['height'], p['width'], p['reduced']) for p in pages] == [(75, 53, False), (38, 27, True), (19, 14, True), (10, 7, True)]
+    assert [p['description'] for p in pages] == ['{"a":1}', '', '', '']
+    assert {(p['bits'], p['predictor'], p['samples']) for p in pages} == {(dtype.itemsize * 8, 3 if dtype.kind == 'f' else 2, 1)}
+    expected = image
+    for level in range(4):
+        with images.open(path, level=level) as reader:
+            got = reader[...]
+        assert got.dtype == dtype and got.tobytes() == expected.tobytes(), level
+        expected = _halved(expected)
+
+
+def test_overviews_stop_at_side_and_take_their_own_tile(tmp_path):
+    image = np.arange(200 * 80, dtype=np.uint16).reshape(200, 80)
+    path = tmp_path / 's.tif'
+    images.write_tiff(path, image, compression='deflate', tile=(64, 64), overviews=4, overview_side=60, overview_tile=(16, 16))
+    pages = images.tiff_pages(path)
+    assert [(p['height'], p['width']) for p in pages] == [(200, 80), (100, 40), (50, 20)]  # 50 <= 60 is the last
+    with tifffile.TiffFile(path) as f:
+        assert [(p.tilelength, p.tilewidth) for p in f.pages] == [(64, 64), (16, 16), (16, 16)]
+        assert int(f.pages[1].subfiletype) == 1
+    assert not images.tiff_pages(tmp_path / 's.tif')[0]['reduced']
+
+
+def test_overview_refusals_and_codecs(tmp_path):
+    with pytest.raises(ValueError, match='single page'):
+        images.write_tiff(tmp_path / 'a.tif', np.zeros((3, 64, 64), np.uint8), pages=True, overviews=2)
+    with pytest.raises(ValueError, match='dtype'):
+        images.write_tiff(tmp_path / 'b.tif', np.zeros((64, 64), np.int64), overviews=2)
+    with pytest.raises(ValueError, match='negative'):
+        images.write_tiff(tmp_path / 'c.tif', np.zeros((64, 64), np.uint8), overviews=-1)
+    assert images.tiff_can_write('deflate-predictor') and not images.tiff_can_write('nonsense')
+    (tmp_path / 'x.tif').write_bytes(b'not a tiff')
+    with pytest.raises(OSError):
+        images.tiff_pages(tmp_path / 'x.tif')
+
+
+def test_tiff_pages_of_plain_files(tmp_path):
+    images.write_tiff(tmp_path / 'p.tif', np.zeros((3, 20, 30), np.float32), compression='lzw')
+    pages = images.tiff_pages(tmp_path / 'p.tif')
+    assert len(pages) == 3 and not any(p['reduced'] or p['tiled'] for p in pages)
+    assert pages[0] == dict(width=30, height=20, samples=1, bits=32, sample_format=3, compression=5, predictor=1,
+                            photometric=1, tiled=False, reduced=False, codec_available=True, description='')
+    with pytest.raises(Exception):
+        images.open(tmp_path / 'p.tif', level=1)  # pages of a stack are not levels

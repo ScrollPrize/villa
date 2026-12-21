@@ -405,5 +405,16 @@ struct TiffMapping {
     std::string dtype;
 };
 [[nodiscard]] TiffMapping tiffMapping(const std::string& path);
+// Each page (IFD) of a local TIFF in file order, as its header states it; nothing is decoded.
+// Codes are libtiff's (SAMPLEFORMAT_*, COMPRESSION_*, PREDICTOR_*, PHOTOMETRIC_*).
+struct TiffPageHeader {
+    std::int64_t width = 0, height = 0, samples = 1;
+    int bits = 8, sampleFormat = 1, compression = 1, predictor = 1;
+    std::optional<int> photometric;  // none when the tag is absent
+    bool tiled = false, reduced = false;  // reduced: SubfileType says reduced resolution
+    bool codecAvailable = false;  // this libtiff decodes `compression`
+    std::string description;
+};
+[[nodiscard]] std::vector<TiffPageHeader> tiffPages(const std::string& path);
 
 } // namespace vcr::sources

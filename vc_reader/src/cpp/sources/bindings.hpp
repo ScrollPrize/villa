@@ -237,6 +237,31 @@ inline void bind(nb::module_& m)
         const auto mapping = tiffMapping(path);
         return nb::make_tuple(mapping.offset, tupleOf(mapping.shape), mapping.dtype);
     }, "path"_a);
+    m.def("_tiff_pages", [](const std::string& path) {
+        std::vector<TiffPageHeader> pages;
+        {
+            nb::gil_scoped_release release;
+            pages = tiffPages(path);
+        }
+        nb::list out;
+        for (const auto& page : pages) {
+            nb::dict d;
+            d["width"] = page.width;
+            d["height"] = page.height;
+            d["samples"] = page.samples;
+            d["bits"] = page.bits;
+            d["sample_format"] = page.sampleFormat;
+            d["compression"] = page.compression;
+            d["predictor"] = page.predictor;
+            d["photometric"] = page.photometric ? nb::object(nb::int_(*page.photometric)) : nb::none();
+            d["tiled"] = page.tiled;
+            d["reduced"] = page.reduced;
+            d["codec_available"] = page.codecAvailable;
+            d["description"] = page.description;
+            out.append(d);
+        }
+        return out;
+    }, "path"_a);
     nb::class_<SourceReader>(m, "SourceReader")
         .def("__init__", [](SourceReader* self, const Source& source, nb::object options, std::shared_ptr<DecodedCache> cache) {
             SourceReader::Settings settings;

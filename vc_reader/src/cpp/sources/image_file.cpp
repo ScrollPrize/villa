@@ -769,6 +769,37 @@ TiffMapping tiffMapping(const std::string& path)
     return {offsets[0], page.shape(), page.dtype()};
 }
 
+std::vector<TiffPageHeader> tiffPages(const std::string& path)
+{
+#ifdef _WIN32  // TIFFOpen would read the name in the system code page
+    std::unique_ptr<TIFF, decltype(&TIFFClose)> handle(TIFFOpenW(utf8Path(path).c_str(), "r"), TIFFClose);
+#else
+    std::unique_ptr<TIFF, decltype(&TIFFClose)> handle(TIFFOpen(path.c_str(), "r"), TIFFClose);
+#endif
+    if (!handle) throw ImageFormatError(path + ": not a readable TIFF");
+    TIFF* tif = handle.get();
+    std::vector<TiffPageHeader> pages;
+    do {
+        const auto page = readPage(tif);
+        TiffPageHeader out;
+        out.width = page.width;
+        out.height = page.height;
+        out.samples = page.samples;
+        out.bits = page.bits;
+        out.sampleFormat = page.format;
+        out.compression = page.compression;
+        out.tiled = page.tiled;
+        out.reduced = page.reduced;
+        out.description = page.description;
+        out.codecAvailable = TIFFIsCODECConfigured(std::uint16_t(page.compression)) != 0;
+        std::uint16_t u16 = 0;
+        if (TIFFGetField(tif, TIFFTAG_PREDICTOR, &u16)) out.predictor = u16;
+        if (TIFFGetField(tif, TIFFTAG_PHOTOMETRIC, &u16)) out.photometric = u16;
+        pages.push_back(std::move(out));
+    } while (TIFFReadDirectory(tif));
+    return pages;
+}
+
 std::vector<std::int64_t> ImageFile::prefixShape() const
 {
     return std::vector<std::int64_t>(info_.shape.begin(), info_.shape.end() - std::ptrdiff_t(info_.pageShape.size()));
