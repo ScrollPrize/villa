@@ -861,13 +861,13 @@ def test_tile_with_no_usable_overlap_keeps_its_own_orientation():
 
 @pytest.mark.parametrize("raw", [[1, -1, -1, 1], [-1, 1, 1, 1], [1, -1, -1, -1]])
 def test_umbilicus_orients_both_groups_a_weak_overlap_joins(raw):
-    # four tiles in a chain whose last overlap is too weak for a sign edge: tiles 0 to 2 are a group with a
-    # two to one tile majority and tile 3 is a group of its own. Neither majority is clear, so each group
-    # is turned inward by its own vote, and the weak overlap agrees with the signs.
+    # four tiles in a chain whose last overlap is too weak for a sign edge but whose phase settles its sign:
+    # tiles 0 to 2 are a group with a two to one tile majority and tile 3 is a group of its own. The overlap
+    # joins them, the joined majority is not clear, so the radial vote turns both inward.
     raw = np.array(raw)
     specs, grads = _ring_tiles(raw)
     edges = [(0, 1, int(raw[0] * raw[1]), 5.0), (1, 2, int(raw[1] * raw[2]), 4.0)]
-    weak = [(2, 3, int(raw[2] * raw[3]), 0.5)]
+    weak = [(2, 3, int(raw[2] * raw[3]), 0.5, True)]
     signs, stats = IV._solve_z2_from_edges(4, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
@@ -879,15 +879,33 @@ def test_umbilicus_orients_both_groups_a_weak_overlap_joins(raw):
 
 def test_noisy_weak_overlap_does_not_turn_groups_the_umbilicus_orients():
     # two groups of three tiles, one mostly outward and one mostly inward, joined only by one heavy weak
-    # overlap whose sign is wrong: each group is turned inward by its own vote and the noisy overlap
-    # disagrees with the signs, so the offset sync drops it
+    # overlap whose sign is wrong and whose phase settles nothing: each group is turned inward by its own
+    # vote and the noisy overlap disagrees with the signs, so the offset sync drops it
     raw = np.array([-1, -1, 1, 1, 1, -1])
     specs, grads = _ring_tiles(raw)
     edges = [(a, b, int(raw[a] * raw[b]), 5.0) for a, b in ((0, 1), (1, 2), (3, 4), (4, 5))]
-    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0)]
+    weak = [(2, 3, -int(raw[2] * raw[3]), 50.0, False)]
     signs, stats = IV._solve_z2_from_edges(6, edges, weak)
     signs = IV._orient_sign_groups_by_umbilicus(
         signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
     )
     assert np.all(signs * raw == 1)
     assert signs[2] * signs[3] != weak[0][2]
+
+
+def test_usable_overlap_keeps_disagreeing_majorities_inward_around_the_umbilicus():
+    # review case: eight ring tiles of one inward ramp, tiles 0 to 2 a group whose tiles all agree and tiles
+    # 3 to 7 a group with a clear majority the other way round, joined only by an overlap whose phase
+    # settles its sign
+    raw = np.array([1, 1, 1, 1, -1, -1, -1, -1])
+    specs, grads = _ring_tiles(raw)
+    pairs = ((0, 1), (1, 2), (3, 4), (4, 5), (5, 6), (6, 7))
+    edges = [(a, b, int(raw[a] * raw[b]), 5.0) for a, b in pairs]
+    weak = [(2, 3, int(raw[2] * raw[3]), 3.0, True)]
+    signs, stats = IV._solve_z2_from_edges(8, edges, weak)
+    signs = IV._orient_sign_groups_by_umbilicus(
+        signs, stats, edges, weak, specs, grads, (2000.0, 2000.0), side=192, g_step=8
+    )
+    # every tile ends inward and the overlap agrees with the signs, so its offset stays
+    assert np.all(signs * raw == 1)
+    assert stats["joined_overlaps"] == 1

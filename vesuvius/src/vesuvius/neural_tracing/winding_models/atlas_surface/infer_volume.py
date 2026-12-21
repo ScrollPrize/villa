@@ -78,6 +78,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     _raised_cosine_taper_3d,
     _orient_sign_groups,
+    _overlap_fit_sign,
     _segment_crosses_radial_branch_cut,
     _solve_z2_from_edges,
     _tile_overlap_slices,
@@ -1425,10 +1426,10 @@ def _orient_sign_groups_by_umbilicus(
 ) -> np.ndarray:
     """Orient each group of sign-joined tiles again, now with the umbilicus vote at hand.
 
-    The model's raw phase grows towards the umbilicus on most tiles, so a group with a clear tile majority
-    keeps it. A group without one is turned so its phase grows inward by its own radial vote, and only a
-    group with no vote either (no gradient bins far enough from the umbilicus) is oriented through its weak
-    overlaps (see _orient_sign_groups). Without an umbilicus the signs are returned unchanged.
+    The model's raw phase grows towards the umbilicus on most tiles, so a cluster of groups (groups joined
+    by weak overlaps whose phase settles their sign, see _orient_sign_groups) keeps the direction of its
+    groups whose tiles all agree, else its clear tile majority, and otherwise is turned so its phase grows
+    inward by its own radial vote. Without an umbilicus the signs are returned unchanged.
     ``z2_stats`` gets the orientation stats of the returned signs.
     """
     if umbilicus_yx is None:
@@ -1505,7 +1506,7 @@ def _stage2_zband_worker(
     tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
     loc_z2: list[tuple[int, int, int, float]] = []
     loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
-    loc_weak: list[tuple[int, int, int, float]] = []  # overlaps below min_cosine_conf
+    loc_weak: list[tuple[int, int, int, float, bool]] = []  # overlaps below min_cosine_conf, plus usable
 
     prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     if prev_z_key is not None:
@@ -1546,20 +1547,26 @@ def _stage2_zband_worker(
             conf = abs(signed_sum) / max(denom, 1e-8)
             s_ij = 1 if signed_sum >= 0.0 else -1
             li, lj = id_to_local_band[ti], id_to_local_band[tj]
-            if conf >= min_cosine_conf:
-                loc_z2.append((li, lj, s_ij, abs(signed_sum)))
-            else:
-                loc_weak.append((li, lj, s_ij, abs(signed_sum)))
             # Stride large overlaps (>= 16k voxels) by 2x per axis (~22k voxels kept) for 8x faster Huber median
             pi_o = pi96[sl_i]
             pj_o = pj96[sl_j]
             if pi_o.size >= 16384:
-                diff_sub = pi_o[::2, ::2, ::2].astype(np.float64) - float(s_ij) * pj_o[::2, ::2, ::2].astype(np.float64)
+                pi_s = pi_o[::2, ::2, ::2].astype(np.float64)
+                pj_s = pj_o[::2, ::2, ::2].astype(np.float64)
                 w_sub = w_fg[::2, ::2, ::2]
             else:
-                diff_sub = pi_o.astype(np.float64) - float(s_ij) * pj_o.astype(np.float64)
+                pi_s = pi_o.astype(np.float64)
+                pj_s = pj_o.astype(np.float64)
                 w_sub = w_fg
-            raw_diff = _weighted_huber_offset(diff_sub, w_sub)
+            if conf >= min_cosine_conf:
+                loc_z2.append((li, lj, s_ij, abs(signed_sum)))
+            else:
+                # below the cutoff the gradient vote is unreliable: the overlap's phase values give its sign
+                # when they settle it, and only then may it join two sign groups
+                fit = _overlap_fit_sign(pi_s, pj_s, w_sub)
+                s_ij = fit or s_ij
+                loc_weak.append((li, lj, s_ij, w_fg_sum, bool(fit)))
+            raw_diff = _weighted_huber_offset(pi_s - float(s_ij) * pj_s, w_sub)
             loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum))
 
         prev_slab = curr_slab
