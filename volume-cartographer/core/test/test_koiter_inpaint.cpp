@@ -250,6 +250,13 @@ TEST_CASE("Collapsed cells, negative anchors, empty input and size limits")
     p(10, 11)[1] = -1.f;
     CHECK(inpaintSurfaceHolesKoiter(p) == 0);
     CHECK(p(10, 10) == gap);
+    for (int iters : {50, 0}) {
+        auto q = plane();
+        q(20, 19) = q(19, 20); // the filled quad would hold a zero-area face
+        q(20, 20) = gap;
+        CHECK(inpaintSurfaceHolesKoiter(q, iters) == 0);
+        CHECK(q(20, 20) == gap);
+    }
 
     auto big = plane(150, 150);
     big(cv::Rect(10, 10, 80, 76)).setTo(gap);

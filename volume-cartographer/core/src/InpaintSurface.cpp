@@ -1253,6 +1253,39 @@ bool fillKoiterComponent(cv::Mat_<cv::Vec3f> roi,
             if (!(distance > 0.001 && distance <= 8.0)) return false;
         }
     }
+
+    // The mesher emits both triangles of each complete quad; every one the fill
+    // completes must keep the orientation of the surrounding observed surface.
+    auto staged = [&](int r, int c) -> Eigen::Vector3d {
+        const int k = idx(r, c);
+        const cv::Vec3f& v = k >= 0 ? proposal[static_cast<std::size_t>(k)] : roi(r, c);
+        return Eigen::Vector3d(v[0], v[1], v[2]);
+    };
+    Eigen::MatrixXd n_obs = Eigen::MatrixXd::Zero(qH * qW, 3);
+    for (int r = 0; r < qH; ++r) {
+        for (int c = 0; c < qW; ++c) {
+            if (q_mask(r, c)) continue;
+            const Eigen::Vector3d d1 = staged(r + 1, c + 1) - staged(r, c);
+            const Eigen::Vector3d d2 = staged(r + 1, c) - staged(r, c + 1);
+            n_obs.row(r * qW + c) = koiterSafeUnit(d1.cross(d2)).transpose();
+        }
+    }
+    const Eigen::MatrixXd n_sur = koiterHarmonicExtend(q_mask, n_obs, qH, qW);
+    const double min_tri = 1e-4 * h_bar * h_bar;
+    for (int r = 0; r < qH; ++r) {
+        for (int c = 0; c < qW; ++c) {
+            if (!q_mask(r, c)) continue;
+            const Eigen::Vector3d n = koiterSafeUnit(n_sur.row(r * qW + c).transpose());
+            const Eigen::Vector3d p00 = staged(r, c);
+            const Eigen::Vector3d p01 = staged(r, c + 1);
+            const Eigen::Vector3d p10 = staged(r + 1, c);
+            const Eigen::Vector3d p11 = staged(r + 1, c + 1);
+            const double a0 = (p00 - p10).cross(p01 - p10).dot(n);
+            const double a1 = (p01 - p10).cross(p11 - p10).dot(n);
+            if (!(a0 > min_tri && a1 > min_tri)) return false;
+        }
+    }
+
     for (int i = 0; i < count; ++i) {
         roi(cells[i]) = proposal[static_cast<std::size_t>(i)];
     }

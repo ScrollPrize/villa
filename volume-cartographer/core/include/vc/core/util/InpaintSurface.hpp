@@ -35,8 +35,10 @@ int inpaintSurfaceHoles(cv::Mat_<cv::Vec3f>& points,
 // requires no CT or learned weights. Factors a clamped linear Hessian seed
 // with Eigen, then refines the coupled 3D shell energy with Ceres LM
 // (SPARSE_NORMAL_CHOLESKY, single thread). Rejects a whole component
-// atomically if any new 4-edge is <= 0.001 or > 8 voxels. Returns the number
-// of cells written; no implicit fallback to inpaintSurfaceHoles.
+// atomically if any new 4-edge is <= 0.001 or > 8 voxels, or if any mesh
+// triangle it completes collapses or flips against the surrounding surface.
+// Returns the number of cells written; no implicit fallback to
+// inpaintSurfaceHoles.
 // Repairs are inferred geometry. Inspect on a copy before accepting a fill.
 int inpaintSurfaceHolesKoiter(cv::Mat_<cv::Vec3f>& points,
                               int max_iters = 50);
