@@ -2422,6 +2422,13 @@ class ValidateLocalOutputTests(unittest.TestCase):
 				with self.subTest(output=str(output)):
 					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
 						_validate_local_output(str(output), str(volume))
+			run = root / "run.zarr"
+			run.mkdir()
+			(run / "scan.zarr").symlink_to(volume, target_is_directory=True)
+			for input_path in (run / "scan.zarr", run / "sparse_level"):
+				with self.subTest(input=str(input_path)):
+					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+						_validate_local_output(str(run), str(input_path))
 
 	def test_allows_separate_or_missing_outputs(self):
 		from preprocess_cos_omezarr import _validate_local_output

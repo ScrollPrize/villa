@@ -366,12 +366,16 @@ def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
 	for input_path in input_paths:
 		if input_path is None or is_remote(os.fspath(input_path)):
 			continue
-		source = Path(input_path).resolve()
-		# Overwrite can remove an ancestor. Compare filesystem identity for case aliases.
-		if source.exists() and any(
-			os.path.samestat(path.stat(), destination_stat) for path in (source, *source.parents)
-		):
-			raise ValueError(f"output {output_path} would overwrite the input {input_path}")
+		source = Path(input_path).absolute()
+		# Overwrite can remove an ancestor, a symlink on the way, or the group whose consolidated
+		# metadata states the input. Compare filesystem identity for case aliases.
+		for prefix in (source, *source.parents):
+			resolved = prefix.resolve()
+			if any(
+				path.exists() and os.path.samestat(path.stat(), destination_stat)
+				for path in (resolved, *resolved.parents)
+			):
+				raise ValueError(f"output {output_path} would overwrite the input {input_path}")
 
 
 def run_preprocess(
