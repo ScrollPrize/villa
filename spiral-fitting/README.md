@@ -489,7 +489,7 @@ pieces and points), the largest step of `w` and `c`.
 
 One badly violated crossing can tie a mislabelled group of fibers into the
 component held to absolute windings. With `fiber_constraint_cut_turns`
-positive (default 4; null or 0 uses the run's components as they are),
+positive (default null, off; null or 0 uses the run's components as they are),
 `fiber_constraint_cut.py` rebuilds the run's crossings at startup with the
 winding stage's own builder, cuts those the solve violates by more than that
 many turns (`|W_b − W_a − t|`, `t` the crossing's target) and finds the
@@ -596,19 +596,38 @@ per-fiber verdicts (fiber UUID, component, counts, satisfied fraction, target,
 mean signed offset) go to `fiber_satisfied_<suffix>.npz`. With the fiber loss
 off nothing is written.
 
-### Fibers-only fit and gap-table pinning
+### Fibers-only fit and scroll presets
 
-`configs/fibers_only_single_phase.json` is the override set of the fibers-only
-fit of PHerc0332 (no patches, tracks or shell; fiber weight 150 with 64
-points per fiber component per step, the fibers' points thinned to 4 voxels;
-vertical fibers as one-sided barriers behind their sheet; gap table on an
-8-voxel lattice with the winding-surface smoothness penalty at weight 3; one
-phase of 30,000 steps with the high-resolution flow only). The z range,
-volume UUID, winding counts, `shell_outer_winding_idx`, flow bounds and core
-radius in it are that scroll's; the rest is the method.
+The defaults are the fiber-loss method the scroll presets share: fiber
+weight 150 with 4096 components and 64 points per component per step, the
+fibers' points thinned to 4 voxels; vertical fibers 3.5 voxels behind their
+sheet, as one-sided barriers 1 to 8 voxels behind it (pull 0.25); no
+constraint cut; the gap table on an 8-voxel lattice with the winding-surface
+smoothness penalty at weight 3; a 32-voxel B-spline cylindrical flow,
+high-resolution lattice only (its rate ramped from 0.2 to 0.4 from step
+10,000), z step isotropic times 0.22, along-sheet gradient smoothing from
+128 down to 16 voxels over 30,000 steps; the symmetric Dirichlet energy
+capped logarithmically; 45,000 steps.
+
+A preset in `configs/` adds what the defaults leave to the fit: the inputs
+(fibers only: no patches, outer shell or winding inference, dense spacing
+from the gradient magnitude at weight 0, no shell loss), pyramid level 2,
+144,000 regularisation points per step, meshes exported every 5 voxels and
+the track core exclusion (230 voxels), the same in every preset; and what is the scroll's own: the z
+window, fit volume, flow bounds radius, winding spacing and counts, the
+outer winding index and the first exported winding. The presets are also
+VC3D's built-in presets (without the z window, which the run controls own).
+
+| Preset | Scroll and fit |
+| --- | --- |
+| `pherc_paris4` | PHercParis4, fit z 3500-18900 at level 2, 164 windings; drops the seven fibers in `configs/pherc_paris4_exclude_fibers.txt`, which step more than 0.4 turns around the umbilicus between consecutive vertices so that the solve reader refuses the whole load (the path is relative to `spiral-fitting/`, where the chain runs) |
+| `pherc0332` | PHerc0332, fit z 900-8100, 86 windings |
+| `pherc_paris3_lowz` | PHercParis3, the low-z slab the winding solve covers (fit z 1040-1916), 216 windings |
+
+A fit with a preset, by hand:
 
 ```sh
-FIT_SPIRAL_CONFIG_OVERRIDES="$(tr -d '\n' < configs/fibers_only_single_phase.json)" \
+FIT_SPIRAL_CONFIG_OVERRIDES="$(tr -d '\n' < configs/pherc0332.json)" \
   python fit_spiral.py --inputs spiral-inputs.json --object-store dataset.vcobj --cache cache-dir
 ```
 
@@ -643,7 +662,7 @@ fit left there.
 
 The fit is best finished with two `refit_gap_table.py` continuations (see
 below) before pinning. With 16 points per fiber component per step (the
-global default) optimiser jitter is about half of each fiber point's
+default is 64) optimiser jitter is about half of each fiber point's
 residual (residuals 100 steps apart correlate only 0.49); 64 points (about
 17% slower per step) and a decaying learning rate remove it. Each step
 continues the previous one's checkpoint (`...`: `--checkpoint`, `--inputs`,
@@ -1016,7 +1035,8 @@ backwards in reverse order. One stage is the original single-field model.
 ## Flow-gradient conditioning
 
 These optional settings change how the flow lattices are optimized, without
-adding loss terms or changing the model parameterization. The smoothing,
+adding loss terms or changing the model parameterization. Smoothing is on
+by default (see **Fibers-only fit and scroll presets**); the
 lazy-moment and shared-second-moment switches default to off; gradient
 clipping defaults to disabled. The `optimizer_flow_*` settings apply at run
 boundaries and are read every step.
@@ -1038,7 +1058,7 @@ contaminating its neighborhood.
   and renormalized at nonperiodic borders to preserve constant gradients.
 - `optimizer_flow_grad_smoothing_low_res_sigma_voxels` overrides the coarse
   lattice's along-sheet width; 0 uses the same width as the fine lattice. With
-  the default fine spacing of 16 voxels and sixfold coarse spacing, a width of
+  a fine spacing of 16 voxels and sixfold coarse spacing, a width of
   32 voxels is 2 fine cells but only about 0.33 coarse cells. Very small widths
   become identity kernels. The fitter reports effective widths at startup
   when smoothing is enabled. The across-ring width has no separate coarse
@@ -1071,7 +1091,7 @@ contaminating its neighborhood.
   Sampling is deterministic for identical inputs but may miss sparse support.
 - `model_flow_field_low_res_lr_scale` multiplies the scheduled base learning
   rate for the coarse lattice independently of the fine lattice's existing
-  ramp. It defaults to 1; 0 freezes coarse parameter values, including weight
+  ramp. It defaults to 0; 0 freezes coarse parameter values, including weight
   decay, although moments may still update. The fitter reads it every step,
   but the configuration catalog currently classifies it as a model-rebuild
   setting, like the other `model_` learning-rate controls.

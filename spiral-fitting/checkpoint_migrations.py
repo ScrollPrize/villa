@@ -23,7 +23,9 @@ def tolerate_config(stored: Mapping, *, defaults: Mapping):
     """Bring a checkpoint's stored configuration onto the current schema.
 
     Keys the schema no longer has are dropped and keys the checkpoint
-    predates are filled with their current defaults. Every such edit is
+    predates are filled with their defaults: ``defaults``, except that a key
+    in config.PREVIOUS_DEFAULTS takes the default it had before the scroll
+    presets' shared values became the defaults. Every such edit is
     described in the returned notes so the caller can report it. Values are
     then validated against the schema; an invalid one (a retired enum member,
     an out-of-range number) raises ValueError, since no default can say what
@@ -33,7 +35,9 @@ def tolerate_config(stored: Mapping, *, defaults: Mapping):
     here; a checkpoint whose parameters do not fit the live model is still
     refused by the preflight's geometry checks.
     """
-    from config import Config
+    from config import PREVIOUS_DEFAULTS, Config
+    defaults = {**defaults, **{key: value for key, value in PREVIOUS_DEFAULTS.items()
+                               if key in defaults}}
     config = dict(stored)
     notes = []
     unknown = sorted(set(config) - set(defaults))

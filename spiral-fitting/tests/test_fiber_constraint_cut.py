@@ -144,8 +144,8 @@ def test_a_resume_compares_the_cut_threshold_and_components():
 
 def test_the_setting_is_registered_as_a_new_fit_input():
     from config import Config, _PREPARED_INPUT_FIELDS, config_descriptions
-    assert Config().fiber_constraint_cut_turns == 4.0
-    assert Config({'fiber_constraint_cut_turns': None}).fiber_constraint_cut_turns is None
+    assert Config().fiber_constraint_cut_turns is None
+    assert Config({'fiber_constraint_cut_turns': 4.0}).fiber_constraint_cut_turns == 4.0
     assert 'fiber_constraint_cut_turns' in _PREPARED_INPUT_FIELDS
     assert 'fiber_constraint_cut_turns' in config_descriptions()
     with pytest.raises(ValueError):

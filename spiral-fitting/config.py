@@ -9,6 +9,45 @@ from pathlib import Path
 DEFAULT_GAP_EXPANDER_CAPACITY = 144
 
 
+# The defaults of the settings whose default became the value the scroll
+# presets (configs/pherc_*.json) share. checkpoint_migrations fills a key a
+# checkpoint predates from here rather than from today's default, so a
+# checkpoint written before that change resumes as it did then.
+PREVIOUS_DEFAULTS = {
+    "fiber_constraint_cut_turns": 4.0,
+    "fiber_min_point_spacing": 16.0,
+    "fiber_vertical_barrier_enabled": False,
+    "fiber_vertical_barrier_margin_voxels": 0.0,
+    "fiber_vertical_barrier_pull_weight": 0.0,
+    "fiber_vertical_radial_offset_enabled": False,
+    "fiber_vertical_radial_offset_voxels": 4.0,
+    "loss_start_fiber_dt": 25000,
+    "loss_start_patch_dt": 25000,
+    "loss_sym_dirichlet_cap_mode": "hard",
+    "loss_weight_fiber": 5.0,
+    "loss_weight_gap_surface_smoothness": 0.0,
+    "loss_weight_track_radius": 50.0,
+    "model_flow_field_high_res_lr_ramp_start_step": 0,
+    "model_flow_field_high_res_lr_ramp_steps": 1,
+    "model_flow_field_high_res_lr_scale_final": 0.2,
+    "model_flow_field_low_res_lr_scale": 1.0,
+    "model_flow_field_type": "cartesian",
+    "model_flow_voxel_resolution": 16,
+    "model_gap_expander_logit_resolution": 24,
+    "optimizer_flow_grad_smoothing": False,
+    "optimizer_flow_grad_smoothing_initial_sigma_voxels": 0.0,
+    "optimizer_flow_grad_smoothing_schedule_steps": 0,
+    "optimizer_flow_grad_smoothing_sigma_voxels": 32.0,
+    "optimizer_flow_z_step_factor": 1.0,
+    "optimizer_flow_z_step_isotropic": False,
+    "optimizer_num_training_steps": 30000,
+    "patch_sampling_core_radius": 0.0,
+    "patch_sampling_core_weight": 1.0,
+    "sample_count_fiber_ccs": 1024,
+    "sample_count_points_per_fiber_cc": 16,
+}
+
+
 def filter_known_config_keys(values, allowed, *, label, warn=print):
     """Copy client settings, reporting keys absent from the current schema."""
     unknown = sorted(set(values) - set(allowed))
@@ -409,13 +448,13 @@ class Config:
         self.optimizer_learning_rate = 3e-05
         self.optimizer_exp_lr_schedule = True
         self.optimizer_lr_final_factor = 0.3
-        self.optimizer_num_training_steps = 30000
+        self.optimizer_num_training_steps = 45000
         # Flow-lattice gradient conditioning (see descriptions.json and
         # README.md, "Flow-gradient conditioning").
         # All are read live every step, so they apply at a run boundary
-        # without a rebuild. Off by default.
-        self.optimizer_flow_grad_smoothing = False
-        self.optimizer_flow_grad_smoothing_sigma_voxels = 32.0
+        # without a rebuild.
+        self.optimizer_flow_grad_smoothing = True
+        self.optimizer_flow_grad_smoothing_sigma_voxels = 16.0
         self.optimizer_flow_grad_smoothing_across_sigma_voxels = 0.0
         self.optimizer_flow_grad_smoothing_low_res_sigma_voxels = 0.0
         self.optimizer_flow_lazy_moments = False
@@ -435,8 +474,8 @@ class Config:
         # Coarse-to-fine schedule of the along-sheet smoothing width: from the
         # initial width (0 = no schedule) geometrically down to
         # optimizer_flow_grad_smoothing_sigma_voxels at schedule_steps.
-        self.optimizer_flow_grad_smoothing_initial_sigma_voxels = 0.0
-        self.optimizer_flow_grad_smoothing_schedule_steps = 0
+        self.optimizer_flow_grad_smoothing_initial_sigma_voxels = 128.0
+        self.optimizer_flow_grad_smoothing_schedule_steps = 30000
         # Extra Gaussian smoothing of the z-component gradient only, along z,
         # around rings and across rings (0 = off); applied after the regular
         # smoothing, independent of optimizer_flow_grad_smoothing.
@@ -454,17 +493,17 @@ class Config:
         self.model_num_flow_stages = 2
         self.model_flow_bounds_z_margin = 160
         self.model_flow_bounds_radius = 3200
-        self.model_flow_voxel_resolution = 16
-        self.model_flow_field_type = "cartesian"
+        self.model_flow_voxel_resolution = 32
+        self.model_flow_field_type = "bspline_cylindrical"
         self.model_flow_field_high_res_lr_scale_initial = 0.2
-        self.model_flow_field_high_res_lr_scale_final = 0.2
-        self.model_flow_field_high_res_lr_ramp_start_step = 0
-        self.model_flow_field_high_res_lr_ramp_steps = 1
+        self.model_flow_field_high_res_lr_scale_final = 0.4
+        self.model_flow_field_high_res_lr_ramp_start_step = 10000
+        self.model_flow_field_high_res_lr_ramp_steps = 2000
         # Both flow lattices' LRs are optimizer_learning_rate times their
         # scale; the low-resolution one had no scale of its own before.
-        self.model_flow_field_low_res_lr_scale = 1.0
+        self.model_flow_field_low_res_lr_scale = 0.0
         self.model_flow_field_direct_lr = True
-        self.model_gap_expander_logit_resolution = 24
+        self.model_gap_expander_logit_resolution = 8
         # The physical winding estimate and the allocated transform capacity
         # are deliberately separate.  shell_outer_winding_idx is the active
         # hypothesis; num_windings remains the legacy/fallback physical
@@ -496,8 +535,8 @@ class Config:
         self.sample_count_track_points_per_step = 96
         # Fiber CC loss draws: this many components (by their fibers' total
         # weight), then this many (fiber, point) picks in each.
-        self.sample_count_fiber_ccs = 1024
-        self.sample_count_points_per_fiber_cc = 16
+        self.sample_count_fiber_ccs = 4096
+        self.sample_count_points_per_fiber_cc = 64
         # A fiber's weight in those draws is its point count raised to this
         # power (0 = every fiber alike, 1 = every point alike), in [0, 1].
         self.fiber_sampling_length_exponent = 1.0
@@ -516,8 +555,8 @@ class Config:
         # factor} (longest prefix wins, 1 otherwise), times core_weight for
         # patches whose median umbilicus distance is under core_radius.
         self.patch_sampling_name_weights = None
-        self.patch_sampling_core_radius = 0.0
-        self.patch_sampling_core_weight = 1.0
+        self.patch_sampling_core_radius = 230.0
+        self.patch_sampling_core_weight = 0.2
         self.patch_erode_patches = 1
         # Rebuild-scoped supervision-source switches. A false value is a hard
         # participation gate: the source is not loaded, prepared, sampled, or
@@ -533,11 +572,11 @@ class Config:
         self.input_disable_patches = False
         # The winding solve's fiber points in the z window are thinned along
         # each fiber to at least this spacing (fiber_solve_inputs).
-        self.fiber_min_point_spacing = 16.0
+        self.fiber_min_point_spacing = 4.0
         # Crossings of the winding solve it violates by more than this many
         # turns are cut and its components found again
         # (fiber_constraint_cut); None or 0 keeps the run's components.
-        self.fiber_constraint_cut_turns = 4.0
+        self.fiber_constraint_cut_turns = None
         self.fiber_exclude_uuids_path = ""
         # Per-fiber weights of the fiber loss (an .npz, read_fiber_weights);
         # empty: every fiber weighs 1.
@@ -551,8 +590,8 @@ class Config:
         self.fiber_outlier_margin_turns = 10.0
         self.fiber_huber_delta_turns = 1.5
         self.fiber_dt_target_update_interval = 100
-        self.fiber_vertical_radial_offset_enabled = False
-        self.fiber_vertical_radial_offset_voxels = 4.0
+        self.fiber_vertical_radial_offset_enabled = True
+        self.fiber_vertical_radial_offset_voxels = 3.5
         # Vertical fibers as barriers in the fiber loss instead of points held
         # at the offset: no error while a vertical point lies between `margin`
         # and `free` voxels behind (outward of) its sheet; inside the margin
@@ -562,10 +601,10 @@ class Config:
         # free zone ends there at the latest). Other components take their
         # reference from their horizontal points. The metrics keep the
         # offset above.
-        self.fiber_vertical_barrier_enabled = False
-        self.fiber_vertical_barrier_margin_voxels = 0.0
+        self.fiber_vertical_barrier_enabled = True
+        self.fiber_vertical_barrier_margin_voxels = 1.0
         self.fiber_vertical_barrier_free_voxels = 8.0
-        self.fiber_vertical_barrier_pull_weight = 0.0
+        self.fiber_vertical_barrier_pull_weight = 0.25
         self.fiber_rejected_fraction_warn = 0.01
         self.fiber_label_step_mismatch_warn = 0.001
         self.track_min_sample_spacing = 20.0
@@ -589,8 +628,8 @@ class Config:
         self.loss_weight_dense_spacing_density = 12.0
         self.loss_weight_patch_radius = 8.0
         self.loss_weight_patch_dt = 4.0
-        self.loss_weight_track_radius = 50.0
-        self.loss_weight_fiber = 5.0
+        self.loss_weight_track_radius = 20.0
+        self.loss_weight_fiber = 150.0
         self.loss_weight_sym_dirichlet = 10.0
         self.loss_weight_dense_normals = 100.0
         self.loss_weight_fiber_directions = 0.0
@@ -598,7 +637,7 @@ class Config:
         self.loss_weight_umbilicus = 1.25
         self.loss_weight_shell_outer = 1.0
         self.loss_weight_gap_smoothness = 0.0
-        self.loss_weight_gap_surface_smoothness = 0.0
+        self.loss_weight_gap_surface_smoothness = 3.0
         self.loss_gap_surface_smoothness_order = 2
         self.loss_gap_surface_smoothness_space = "table"
         self.sample_count_gap_surface_smoothness_points = 20000
@@ -610,11 +649,11 @@ class Config:
         self.fiber_directions_finite_difference_epsilon = 8.0
         self.model_sym_dirichlet_finite_difference_epsilon = 4.0
         # 'hard': per-sample energy clamped at 100 (no gradient past it); 'log': logarithmic growth past 100.
-        self.loss_sym_dirichlet_cap_mode = "hard"
+        self.loss_sym_dirichlet_cap_mode = "log"
         # Scale the flow field's z-channel optimiser step by (radial flow extent / z flow extent), so a step
         # moves a point the same number of voxels along z as radially whatever the z window.
-        self.optimizer_flow_z_step_isotropic = False
-        self.optimizer_flow_z_step_factor = 1.0
+        self.optimizer_flow_z_step_isotropic = True
+        self.optimizer_flow_z_step_factor = 0.22
         # Targeted dead-zone penalty on extreme flow strain rate (flow_strain.py): mean over random flow-cylinder
         # points of relu(|rate| - threshold)^2, rate = eigenvalues of the symmetric physical velocity gradient
         # per slab ('eig') or d u_z / d z ('zz'), in 1/unit flow time (a rate r held over a slab is a factor exp(r)
@@ -632,8 +671,8 @@ class Config:
         self.loss_flow_strain_hinge_map_epsilon = 0.5
         self.optimizer_weight_decay_gap_expander = 0.01
         self.optimizer_weight_decay_flow_field = 0.0
-        self.loss_start_patch_dt = 25000
-        self.loss_start_fiber_dt = 25000
+        self.loss_start_patch_dt = 20000
+        self.loss_start_fiber_dt = 20000
         self.dt_target_mode = "strip_median"
         self.dt_target_floating_threshold = 0.25
         # Backward-compatible alias. FitContext phase-locks whole-object DT

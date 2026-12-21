@@ -8,12 +8,19 @@ from fiber_cc_loss import vertical_barrier_error
 from tests.test_fiber_satisfaction import DR, FIBERS, fiber_loss, identity, synthetic_solve
 
 
+# The settings these cases are written for (the defaults are the scroll
+# fits' margin 1, pull 0.25 and offset 3.5).
+PLAIN = dict(fiber_vertical_radial_offset_enabled=False,
+             fiber_vertical_barrier_margin_voxels=0.0,
+             fiber_vertical_barrier_pull_weight=0.0)
+
+
 def _config(**overrides):
-    return Config({'fiber_vertical_barrier_enabled': True, **overrides}).as_dict()
+    return Config({'fiber_vertical_barrier_enabled': True, **PLAIN, **overrides}).as_dict()
 
 
-def test_off_by_default_and_validated():
-    assert Config().as_dict()['fiber_vertical_barrier_enabled'] is False
+def test_on_by_default_and_validated():
+    assert Config().as_dict()['fiber_vertical_barrier_enabled'] is True
     with pytest.raises(ValueError):
         Config({'fiber_vertical_barrier_pull_weight': 1.5})
 
@@ -33,6 +40,7 @@ def test_error_is_zero_between_the_margin_and_the_free_distance():
 def _vertical_loss(s, **overrides):
     # One vertical fiber of the largest component at winding offset s from
     # c0 = 3 (the other fibers horizontal and on target), dr = 10.
+    overrides = {'fiber_vertical_barrier_enabled': False, **PLAIN, **overrides}
     fibers = [(0, True, [(3.0 + s, 0.0)] * 3), (0, False, [(3.0, 0.0)] * 3)]
     loss = fiber_loss(synthetic_solve(fibers), sample_count_fiber_ccs=1,
                       sample_count_points_per_fiber_cc=64, **overrides)
@@ -69,7 +77,7 @@ def test_far_zone_ends_at_the_next_sheets_margin_in_tight_windings():
 
 
 def _other_component_loss(fibers, dt_active, **overrides):
-    barrier = dict(fiber_vertical_barrier_enabled=True, **overrides)
+    barrier = dict(fiber_vertical_barrier_enabled=True, **PLAIN, **overrides)
     loss = fiber_loss(synthetic_solve(fibers), **barrier)
     config = Config({'fiber_largest_cc_min_winding': 3, 'sample_count_fiber_ccs': 64,
                      'sample_count_points_per_fiber_cc': 16, **barrier}).as_dict()

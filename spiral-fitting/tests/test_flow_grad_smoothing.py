@@ -161,6 +161,7 @@ def test_field_smooth_grad_scales_width_for_the_low_res_lattice(kind, monkeypatc
 def test_model_converts_voxels_to_cells():
     config = Config().as_dict()
     config.update({
+        'model_flow_field_type': 'cartesian',
         'model_flow_voxel_resolution': 16,
         'model_gap_expander_capacity_windings': 8,
         'model_gap_expander_num_windings': 8,
@@ -584,18 +585,19 @@ def test_shared_second_moment_on_a_vector_is_one_plane():
 
 # -------------------------------------------------------------------- config
 
-def test_new_optimizer_keys_are_run_boundary_and_off_by_default():
+def test_new_optimizer_keys_are_run_boundary_with_their_defaults():
     fields = Config.catalog()['schema']['fields']
     defaults = Config().as_dict()
-    for key in ('optimizer_flow_grad_smoothing', 'optimizer_flow_lazy_moments'):
+    for key, default in (('optimizer_flow_grad_smoothing', True),
+                         ('optimizer_flow_lazy_moments', False)):
         assert fields[key]['type'] == 'boolean'
         assert fields[key]['runtime_impact'] == 'run_boundary'
-        assert defaults[key] is False
+        assert defaults[key] is default
         assert 'description' in fields[key]
     sigma = 'optimizer_flow_grad_smoothing_sigma_voxels'
     assert fields[sigma]['type'] == 'number'
     assert fields[sigma]['runtime_impact'] == 'run_boundary'
-    assert defaults[sigma] == 32.0
+    assert defaults[sigma] == 16.0
     across = 'optimizer_flow_grad_smoothing_across_sigma_voxels'
     assert fields[across]['type'] == 'number'
     assert fields[across]['runtime_impact'] == 'run_boundary'
@@ -618,7 +620,7 @@ def test_new_optimizer_keys_are_run_boundary_and_off_by_default():
     low_res_lr = 'model_flow_field_low_res_lr_scale'
     high_res_lr = 'model_flow_field_high_res_lr_scale_initial'
     assert fields[low_res_lr]['type'] == 'number'
-    assert defaults[low_res_lr] == 1.0
+    assert defaults[low_res_lr] == 0.0
     assert 'description' in fields[low_res_lr]
     assert fields[low_res_lr]['runtime_impact'] == fields[high_res_lr]['runtime_impact']
     assert fields[low_res_lr].get('rebuild_stage') == fields[high_res_lr].get('rebuild_stage')

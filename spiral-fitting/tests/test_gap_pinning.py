@@ -442,7 +442,8 @@ def test_swap_gap_lattice_resamples_registers_and_round_trips(tmp_path):
             config=config)
 
     values = Config().as_dict()
-    values.update({'model_gap_expander_num_windings': 10, 'model_gap_expander_capacity_windings': 10})
+    values.update({'model_gap_expander_num_windings': 10, 'model_gap_expander_capacity_windings': 10,
+                   'model_gap_expander_logit_resolution': 24})
     config = FitConfig(values)
     model = build(config)
     with torch.no_grad():

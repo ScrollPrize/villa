@@ -38,7 +38,7 @@ def test_identity_map_costs_only_the_spirals_own_curvature(norm):
 
 
 def test_a_flow_bump_is_seen_in_slice_space_and_not_in_table_space():
-    model, _ = _model()
+    model, _ = _model(model_flow_field_type='cartesian', model_flow_voxel_resolution=16)
     before = float(_slice(model))
     with torch.no_grad():
         flow = model.flow_field.flows[1]

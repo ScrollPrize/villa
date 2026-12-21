@@ -38,3 +38,11 @@ def test_every_configuration_field_of_a_checkpoint_is_normalised():
     assert all(updated[f] == DEFAULTS for f in ("cfg", "requested_config", "resolved_config"))
     assert notes == ["drops configuration keys the schema no longer has: influence_enabled"]
     assert tolerate_checkpoint_config({"cfg": None}) == ({"cfg": None}, [])
+
+
+def test_keys_a_checkpoint_predates_take_their_previous_defaults():
+    from config import PREVIOUS_DEFAULTS
+    stored = {key: value for key, value in DEFAULTS.items()
+              if key not in PREVIOUS_DEFAULTS}
+    config, _ = tolerate_config(stored, defaults=DEFAULTS)
+    assert config == {**DEFAULTS, **PREVIOUS_DEFAULTS}

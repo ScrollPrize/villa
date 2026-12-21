@@ -1,0 +1,21 @@
+{
+    "z_begin": 900,
+    "z_end": 8100,
+    "fit_volume_uuid": "20251211183505",
+    "model_flow_bounds_radius": 2000,
+    "model_initial_dr_per_winding": 20.0,
+    "model_gap_expander_num_windings": 86,
+    "model_gap_expander_capacity_windings": 86,
+    "shell_outer_winding_idx": 82,
+    "output_first_winding": 2,
+    "input_use_verified_patches": false,
+    "input_use_outer_shell": false,
+    "input_use_winding_inference": false,
+    "dense_spacing_mode": "grad_mag",
+    "loss_weight_dense_spacing": 0.0,
+    "loss_weight_shell_outer": 0.0,
+    "fit_volume_level": 2,
+    "sample_count_regularisation_points": 144000,
+    "track_inner_exclusion_radius": 230.0,
+    "output_step_size": 5
+}
