@@ -458,3 +458,77 @@ def test_real_training_entry_preserves_prepare_sync_and_ema_numerics(
     torch.testing.assert_close(checkpoint["ema_model"]["value"], torch.tensor(0.9))
     assert checkpoint["model"]["counter"].item() == 2
     assert checkpoint["ema_model"]["counter"].item() == 2
+
+
+@pytest.mark.parametrize(
+    ("last_step", "measured_steps"), [(8, 2), (5, None)], ids=["measures", "too-short"]
+)
+def test_resumed_run_benchmark_warms_up_from_the_resumed_step(
+    tmp_path: Path, monkeypatch, capsys, last_step: int, measured_steps: int | None
+):
+    import vesuvius.ink_detection.data.dataset as dataset_module
+    import vesuvius.ink_detection.models.model as model_module
+    import vesuvius.ink_detection.training.losses as losses_module
+    import vesuvius.ink_detection.training.optimizers as optimizers_module
+    import vesuvius.ink_detection.training.samplers as samplers_module
+
+    monkeypatch.setattr(dataset_module, "InkDataset", _SyntheticTrainingDataset)
+    monkeypatch.setattr(
+        model_module, "make_model", lambda config: _SyntheticTrainingModel()
+    )
+    monkeypatch.setattr(
+        losses_module, "create_loss", lambda config: _SyntheticTrainingLoss()
+    )
+    monkeypatch.setattr(
+        optimizers_module,
+        "create_training_optimizer",
+        lambda model, config: torch.optim.SGD(model.parameters(), lr=0.1),
+    )
+    monkeypatch.setattr(
+        samplers_module,
+        "build_sampling_policy",
+        lambda patches, config, batch_size: SimpleNamespace(
+            batch_sampler=None, shuffle=False, sampler=None, generator=None, audit={}
+        ),
+    )
+    summary_path = tmp_path / "benchmark.json"
+
+    def train(num_iterations: int, **overrides) -> int:
+        authored = _training_mapping()
+        authored.update(
+            {
+                "num_iterations": num_iterations,
+                "out_dir": str(tmp_path / "output"),
+                "mixed_precision": "no",
+                "dataloader_workers": 0,
+                "pin_memory": False,
+                "val_every": 99,
+                "save_every": 4,
+                "log_every": 99,
+                **overrides,
+            }
+        )
+        authored["model_config"]["pretrained_backbone"] = "synthetic"
+        config_path = tmp_path / f"training-{num_iterations}.json"
+        config_path.write_text(json.dumps(authored), encoding="utf-8")
+        return train_module._run_training(stage_training_request(config_path))
+
+    assert train(4) == 0
+    assert (
+        train(
+            last_step,
+            checkpoint=str(tmp_path / "output" / "ckpt_000004.pth"),
+            benchmark={
+                "enabled": True,
+                "warmup_steps": 2,
+                "output_path": str(summary_path),
+            },
+        )
+        == 0
+    )
+    if measured_steps is None:
+        assert not summary_path.exists()
+        assert "benchmark skipped" in capsys.readouterr().out
+    else:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert summary["measured_steps"] == measured_steps
