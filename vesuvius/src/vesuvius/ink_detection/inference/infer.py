@@ -34,7 +34,7 @@ from vesuvius.ink_detection.models.checkpoint import (
 )
 from vesuvius.ink_detection.config import InkConfig, NormalizationConfig
 from vesuvius.ink_detection.inference.inference_runtime import (
-    DEVICE_CHOICES,
+    FLAT_DEVICE_CHOICES,
     TargetModel,
     flip_spatial,
     iter_mirror_axes,
@@ -1712,9 +1712,10 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--tta-batch-size", type=int)
     parser.add_argument(
         "--device",
-        choices=DEVICE_CHOICES,
+        choices=FLAT_DEVICE_CHOICES,
         default="auto",
-        help="Device for the model. auto picks CUDA, then MPS, then CPU; --gpus implies CUDA.",
+        help="Device for the model. auto picks CUDA, then MPS, then CPU; --gpus implies CUDA. "
+        "directml (Windows) runs the forward on any DirectX 12 GPU through ONNX Runtime.",
     )
     parser.add_argument("--gpus")
     parser.add_argument("--compile-mode", default="reduce-overhead")

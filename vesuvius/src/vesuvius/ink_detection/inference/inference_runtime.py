@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import itertools
 import logging
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -223,6 +225,104 @@ def maybe_compile_model(
 
 
 DEVICE_CHOICES = ("auto", "cpu", "mps", "cuda")
+# Flat inference only: the forward runs through ONNX Runtime, see DirectMLModel.
+FLAT_DEVICE_CHOICES = (*DEVICE_CHOICES, "directml")
+
+
+class DirectMLModel(nn.Module):
+    """Run the forward on a DirectX 12 GPU through ONNX Runtime's DirectML provider.
+
+    DirectML drives any DirectX 12 adapter on Windows, including AMD and Intel
+    integrated graphics that torch has no device for. The torch model is
+    exported to ONNX on the first batch, because the patch shape is only known
+    then. Inputs and outputs stay CPU tensors, so normalisation, mirror TTA and
+    blending run exactly as they do for ``--device cpu``.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        adapter: int = 0,
+        providers: Sequence[Any] | None = None,
+    ) -> None:
+        super().__init__()
+        self.model = model.eval()
+        self.providers = (
+            list(providers)
+            if providers is not None
+            else [("DmlExecutionProvider", {"device_id": str(int(adapter))})]
+        )
+        self._session: Any = None
+        self._input_shape: tuple[int, ...] | None = None
+
+    def _build_session(self, example_BCZYX: torch.Tensor) -> None:
+        import onnxruntime as ort
+
+        buffer = io.BytesIO()
+        torch.onnx.export(
+            self.model,
+            (example_BCZYX,),
+            buffer,
+            input_names=["image"],
+            output_names=["logits"],
+            dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}},
+            opset_version=17,
+            dynamo=False,
+        )
+        options = ort.SessionOptions()
+        # DirectML needs both of these; they are harmless for other providers.
+        options.enable_mem_pattern = False
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self._session = ort.InferenceSession(
+            buffer.getvalue(), sess_options=options, providers=self.providers
+        )
+        self._input_shape = tuple(example_BCZYX.shape[1:])
+        LOGGER.info(
+            "ONNX Runtime providers in use: %s", ", ".join(self._session.get_providers())
+        )
+
+    def forward(self, image_BCZYX: torch.Tensor) -> torch.Tensor:
+        image_BCZYX = image_BCZYX.detach().to("cpu", torch.float32)
+        if self._session is None:
+            self._build_session(image_BCZYX[:1])
+        if tuple(image_BCZYX.shape[1:]) != self._input_shape:
+            raise ValueError(
+                "--device directml exports the model for one patch shape; got "
+                f"{tuple(image_BCZYX.shape[1:])} after {self._input_shape}"
+            )
+        (logits,) = self._session.run(["logits"], {"image": image_BCZYX.numpy()})
+        return torch.from_numpy(logits)
+
+
+def _prepare_directml_model(model: nn.Module, requested: Sequence[int]) -> nn.Module:
+    if sys.platform != "win32":
+        raise ValueError("--device directml needs Windows; DirectML runs on DirectX 12")
+    if len(requested) > 1:
+        raise ValueError("--device directml runs on one adapter; pass a single index to --gpus")
+    try:
+        import onnx  # noqa: F401  (torch.onnx.export needs it)
+        import onnxruntime as ort
+    except ImportError as error:
+        raise ValueError(
+            "--device directml needs two extra packages: "
+            "uv pip install onnx onnxruntime-directml"
+        ) from error
+    if "DmlExecutionProvider" not in ort.get_available_providers():
+        raise ValueError(
+            "The installed onnxruntime has no DirectML provider; install "
+            "onnxruntime-directml instead of onnxruntime"
+        )
+    adapter = requested[0] if requested else 0
+    model = model.to("cpu").float()
+    members = getattr(model, "members", None)
+    if isinstance(members, nn.ModuleList):
+        # One graph per ensemble member keeps every export under protobuf's 2 GiB limit.
+        model.members = nn.ModuleList(
+            DirectMLModel(member, adapter=adapter) for member in members
+        )
+        return model
+    return DirectMLModel(model, adapter=adapter)
 
 
 def prepare_model_for_inference(
@@ -237,10 +337,12 @@ def prepare_model_for_inference(
 
     requested = tuple(int(device_id) for device_id in gpu_ids)
     compile_enabled = bool(compile_model)
-    if device_type not in DEVICE_CHOICES:
+    if device_type not in FLAT_DEVICE_CHOICES:
         raise ValueError(
-            f"--device must be one of {', '.join(DEVICE_CHOICES)}, got {device_type!r}"
+            f"--device must be one of {', '.join(FLAT_DEVICE_CHOICES)}, got {device_type!r}"
         )
+    if device_type == "directml":
+        return _prepare_directml_model(model, requested), torch.device("cpu")
     if requested and device_type not in ("auto", "cuda"):
         raise ValueError(f"--gpus selects CUDA devices; it cannot be combined with --device {device_type}")
     if requested:
