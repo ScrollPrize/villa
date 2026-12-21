@@ -201,6 +201,144 @@ TEST_CASE("vc_tifxyz2obj --store --inpaint-koiter preserves growth_exclusions")
     CHECK(loaded_excl.at<uint8_t>(34, 10) == 255);
 }
 
+TEST_CASE("vc_tifxyz2obj --store --volume-uuid --inpaint-koiter preserves registered exclusions")
+{
+    Fixture f;
+    VolumeAffine shift;
+    shift(0, 3) = -100.0;
+    shift(1, 3) = -100.0;
+    shift(2, 3) = -100.0;
+
+    auto makePlane = []() {
+        cv::Mat_<cv::Vec3f> points(45, 45);
+        for (int r = 0; r < points.rows; ++r)
+            for (int c = 0; c < points.cols; ++c)
+                points(r, c) = {200.f + 2.f * c, 200.f + 2.f * r, 200.f};
+        return points;
+    };
+
+    auto putSurface = [&](QuadSurface& surface, const std::string& name) {
+        const std::string uuid = util::newUuid();
+        OpenOptions options; options.author = "tool-store-test";
+        auto db = ObjectStore::open(f.store, options);
+        auto txn = db.write();
+        ObjectRecord record;
+        record.uuid = uuid;
+        record.kind = "surface";
+        record.name = name;
+        record.meta = R"({"coordinates":{"volume_uuid":"vol","scale_factor":1}})";
+        db.upsertObject(txn, record);
+        db.putGeometry(txn, uuid, quad_surface_geometry(surface));
+        txn.commit();
+        return uuid;
+    };
+
+    {
+        OpenOptions options; options.author = "tool-store-test";
+        auto db = ObjectStore::open(f.store, options);
+        auto txn = db.write();
+        db.registerVolumeTransform(txn, "vol", "shifted", shift, "test translation");
+        txn.commit();
+    }
+
+    auto countFaces = [](const fs::path& obj) {
+        std::ifstream in(obj);
+        int faces = 0;
+        for (std::string line; std::getline(in, line);)
+            if (line.rfind("f ", 0) == 0) ++faces;
+        return faces;
+    };
+
+    auto artifactFor = [&](const std::string& uuid, const std::string& name) {
+        ObjectStoreSession session;
+        OpenOptions options; options.readOnly = true;
+        const auto attachment = session.attach(f.store, options);
+        const auto file = session.artifactFile(attachment, uuid, name, f.dir / "artifact-cache");
+        REQUIRE(file.has_value());
+        return *file;
+    };
+
+    const auto bin = tool("VC_TIFXYZ2OBJ_BIN");
+
+    // Case A: masked hidden XYZ colliding with (-1, -1, -1) after translation, no growth_exclusions marker.
+    {
+        cv::Mat_<cv::Vec3f> points = makePlane();
+        for (int r = 23; r <= 25; ++r)
+            for (int c = 31; c <= 33; ++c)
+                points(r, c) = {-1.f, -1.f, -1.f};
+        points(10, 10) = {99.f, 99.f, 99.f};
+        cv::Mat1b mask(45, 45, uchar(255));
+        mask(10, 10) = 0;
+        QuadSurface surf(points, {0.5f, 0.5f});
+        surf.setChannel("mask", mask);
+        const std::string uuid = putSurface(surf, "sentinel_collision");
+        const std::string args = "--store \"" + f.store.string() + "\" --surface " + uuid + " --volume-uuid=shifted";
+
+        const auto native_log = run(bin + " " + args + " --name a_native.obj --inpaint-koiter", f.dir / "a-native.log");
+        CHECK(countFaces(artifactFor(uuid, "a_native.obj")) == 2 * (44 * 44 - 4));
+        CHECK(native_log.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+        CHECK(native_log.find("preserved 1 deliberately excluded surface cell(s) (growth_exclusions/mask)") != std::string::npos);
+        CHECK(native_log.find("Koiter inpainting left") == std::string::npos);
+
+        const auto coarse_log = run(bin + " " + args + " --name a_coarse.obj --inpaint-koiter --keep=6.25", f.dir / "a-coarse.log");
+        CHECK(countFaces(artifactFor(uuid, "a_coarse.obj")) == 2 * (11 * 11 - 1));
+        CHECK(coarse_log.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+        CHECK(coarse_log.find("preserved 1 deliberately excluded surface cell(s) (growth_exclusions/mask)") != std::string::npos);
+        CHECK(coarse_log.find("skipped 2 coarse face(s) without full-resolution support") != std::string::npos);
+        CHECK(coarse_log.find("Koiter inpainting left") == std::string::npos);
+    }
+
+    // Case B: marker-only growth_exclusions with valid stored XYZ and no saved mask.
+    {
+        cv::Mat_<cv::Vec3f> points = makePlane();
+        for (int r = 23; r <= 25; ++r)
+            for (int c = 31; c <= 33; ++c)
+                points(r, c) = {-1.f, -1.f, -1.f};
+        cv::Mat1b exclusions(45, 45, uchar(0));
+        exclusions(10, 10) = 255;
+        QuadSurface surf(points, {0.5f, 0.5f});
+        surf.setChannel("growth_exclusions", exclusions);
+        const std::string uuid = putSurface(surf, "marker_only");
+        const std::string args = "--store \"" + f.store.string() + "\" --surface " + uuid + " --volume-uuid=shifted";
+
+        const auto native_log = run(bin + " " + args + " --name b_native.obj --inpaint-koiter", f.dir / "b-native.log");
+        CHECK(countFaces(artifactFor(uuid, "b_native.obj")) == 2 * (44 * 44 - 4));
+        CHECK(native_log.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+        CHECK(native_log.find("preserved 1 deliberately excluded surface cell(s) (growth_exclusions/mask)") != std::string::npos);
+        CHECK(native_log.find("Koiter inpainting left") == std::string::npos);
+
+        const auto coarse_log = run(bin + " " + args + " --name b_coarse.obj --inpaint-koiter --keep=6.25", f.dir / "b-coarse.log");
+        CHECK(countFaces(artifactFor(uuid, "b_coarse.obj")) == 2 * (11 * 11 - 1));
+        CHECK(coarse_log.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+        CHECK(coarse_log.find("preserved 1 deliberately excluded surface cell(s) (growth_exclusions/mask)") != std::string::npos);
+        CHECK(coarse_log.find("skipped 2 coarse face(s) without full-resolution support") != std::string::npos);
+        CHECK(coarse_log.find("Koiter inpainting left") == std::string::npos);
+    }
+
+    // Case C: explicit saved reactivation overrides stale growth_exclusions under --volume-uuid.
+    {
+        cv::Mat_<cv::Vec3f> points = makePlane();
+        points(24, 32) = {-1.f, -1.f, -1.f};
+        cv::Mat1b mask(45, 45, uchar(255));
+        mask(34, 10) = 0;
+        cv::Mat1b exclusions(45, 45, uchar(0));
+        exclusions(10, 10) = 255; // stale on valid reactivated vertex
+        exclusions(24, 32) = 255; // stale on absent-XYZ reactivated vertex
+        exclusions(34, 10) = 255; // still excluded
+        QuadSurface surf(points, {0.5f, 0.5f});
+        surf.setChannel("mask", mask);
+        surf.setChannel("growth_exclusions", exclusions);
+        const std::string uuid = putSurface(surf, "reactivated");
+        const std::string args = "--store \"" + f.store.string() + "\" --surface " + uuid + " --volume-uuid=shifted";
+
+        const auto native_log = run(bin + " " + args + " --name c_native.obj --inpaint-koiter", f.dir / "c-native.log");
+        CHECK(countFaces(artifactFor(uuid, "c_native.obj")) == 2 * (44 * 44 - 4));
+        CHECK(native_log.find("inpainted 1 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+        CHECK(native_log.find("preserved 1 deliberately excluded surface cell(s) (growth_exclusions/mask)") != std::string::npos);
+        CHECK(native_log.find("Koiter inpainting left") == std::string::npos);
+    }
+}
+
 TEST_CASE("vc_tifxyz2obj with --volume-uuid exports through the store's view of the surface")
 {
     Fixture f;

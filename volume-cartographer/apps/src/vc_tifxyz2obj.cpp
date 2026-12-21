@@ -21,6 +21,9 @@
 #include <algorithm>
 #include <string>
 #include <vc_object_store/Uuid.hpp>
+#include <vc_object_store/objects/GeometryCoordinates.hpp>
+#include <vc_object_store/objects/StoreReader.hpp>
+#include <vc_object_store/store/GeometryViews.hpp>
 #include <limits>
 
 
@@ -171,7 +174,9 @@ static bool read_deliberate_exclusions(QuadSurface& surf, DeliberateExclusions& 
             for (int c = 0; c < stored.cols; ++c) {
                 if (!mask.empty() && mask(r, c) != 0) continue;
                 const bool marked = !marker.empty() && marker.at<uint8_t>(r, c) != 0;
-                if (marked || (!mask.empty() && is_valid_point(stored(r, c)))) {
+                const bool has_hidden_xyz = !mask.empty()
+                    && (surf.maskedVertices.get({c, r}).has_value() || is_valid_point(stored(r, c)));
+                if (marked || has_hidden_xyz) {
                     excluded(r, c) = 1;
                     ++out.cells;
                 }
@@ -330,7 +335,7 @@ static cv::Mat_<cv::Vec3f> build_vertex_normals_from_faces(
     return nsum;
 }
 
-static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_fn, bool normalize_uv, bool align_grid, float keep_percent, bool clean_surface, float clean_sigma_k, InpaintMode inpaint_mode)
+static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_fn, bool normalize_uv, bool align_grid, float keep_percent, bool clean_surface, float clean_sigma_k, InpaintMode inpaint_mode, QuadSurface *exclusion_source = nullptr)
 {
     cv::Mat_<cv::Vec3f> points = surf->rawPoints();
     
@@ -375,7 +380,11 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
     InteriorHoles skipped_koiter_holes;
     DeliberateExclusions exclusions;
     if (inpaint_mode == InpaintMode::Koiter) {
-        if (!read_deliberate_exclusions(*surf, exclusions)) {
+        if (!read_deliberate_exclusions(exclusion_source ? *exclusion_source : *surf, exclusions)) {
+            return false;
+        }
+        if (!exclusions.mask.empty() && exclusions.mask.size() != points.size()) {
+            std::cerr << "error: exclusion mask size differs from surface grid\n";
             return false;
         }
         if (exclusions.cells > 0) {
@@ -647,6 +656,7 @@ int main(int argc, char *argv[])
     }
 
     std::unique_ptr<QuadSurface> surf;
+    std::unique_ptr<QuadSurface> exclusion_surf;
     std::filesystem::path obj_path;
     std::unique_ptr<StoreSurfaces> store;
     std::filesystem::path scratch;
@@ -659,7 +669,33 @@ int main(int argc, char *argv[])
         }
         try {
             store = std::make_unique<StoreSurfaces>(store_options->store, "vc_tifxyz2obj");
-            surf = store->load(uuid, true, store_options->volume);
+            if (store_options->volume && inpaint_mode == InpaintMode::Koiter) {
+                const auto& session = store->objects().session();
+                const auto& attachment = store->objects().attachment();
+                std::optional<vc::objects::PinnedObject> pin;
+                bool identity = true;
+                std::optional<vc::objects::CheckVolumeMappingOp> mapping;
+                session->readStore(attachment, [&](const vc::objects::StoreReader& reader, const auto&) {
+                    const auto activeGeneration = reader.status().generation;
+                    const auto head = reader.currentObject(vc::objects::util::canonicalUuid(uuid));
+                    if (!head || !head->geometryRevision) {
+                        throw std::runtime_error("not a stored surface: " + uuid);
+                    }
+                    const auto view = vc::objects::GeometrySnapshot(reader).viewTransformedAt(
+                        *head, store_options->volume->volume, store_options->volume->scale);
+                    identity = view.mapping() == vc::objects::VolumeAffine::identity();
+                    mapping = view.checkMappingOperation();
+                    surf = load_quad_from_store(reader, *head, true, &view);
+                    exclusion_surf = load_quad_from_store(reader, *head, true);
+                    pin = vc::objects::pinOf(attachment, *head, activeGeneration);
+                });
+                store->objects().noteRead(*pin, store_options->volume, identity, mapping);
+                auto loader = store_channel_loader(session, attachment, *pin->geometryRevision);
+                surf->setChannelLoader(loader);
+                exclusion_surf->setChannelLoader(loader);
+            } else {
+                surf = store->load(uuid, true, store_options->volume);
+            }
             // Written here, then published as an artifact of the surface version read.
             scratch = std::filesystem::temp_directory_path() / ("vc_tifxyz2obj-" + vc::objects::util::newUuid());
             std::filesystem::create_directories(scratch);
@@ -680,7 +716,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (!surf_write_obj(surf.get(), obj_path, normalize_uv, align_grid, keep_percent, clean_surface, clean_sigma_k, inpaint_mode)) {
+    if (!surf_write_obj(surf.get(), obj_path, normalize_uv, align_grid, keep_percent, clean_surface, clean_sigma_k, inpaint_mode, exclusion_surf.get())) {
         if (store_options) {
             std::error_code ignored;
             std::filesystem::remove_all(scratch, ignored);
