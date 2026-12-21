@@ -41,7 +41,7 @@ import BeforeAfter from '@site/src/components/BeforeAfter';
 import ChatCallout from '@site/src/components/ChatWidget/ChatCallout';
 
 
-*Last updated: September 6, 2026*
+*Last updated: December 21, 2026*
 
 <ChatCallout prefill="Walk me through the ink detection tutorial" />
 
@@ -110,6 +110,10 @@ Because the labels come from model predictions, the process is designed to avoid
 * Final readings are always reviewed by papyrologists. Machine output is never treated as a substitute for reading.
 
 Now let's train a model. The rest of this tutorial is hands-on: you will set up the training pipeline, download a labeled dataset, train an ink detection model, and run inference on a scroll segment. It is written for Linux (Windows users are advised to use WSL2) and assumes an NVIDIA GPU with a working CUDA installation.
+
+:::info[No NVIDIA GPU?]
+The training steps below need a CUDA GPU, but inference has community CPU-only runners that can apply public ink checkpoints without CUDA: [ink-cpu](https://github.com/litao-kupia/ink-cpu) runs the shared 9 µm models on a normal CPU (no CUDA, no `vc_reader` build), [vesuvius-pipeline](https://github.com/bristleconelab/vesuvius-pipeline) is a CPU-only streamed render → ink → benchmark pipeline, [vesuvius-cpu-reader](https://github.com/jamiejmann/vesuvius-cpu-reader) runs the Reader V3 model on Windows or Linux CPUs, and [vesuvius-lite](https://github.com/archie-fox/vesuvius-lite) provides a CPU/MPS ONNX runner and ink sanity-check CLI. These are independent community projects, not maintained by the Vesuvius Challenge team; check each project's supported checkpoints and input formats.
+:::
 
 ### The dataset
 
@@ -489,12 +493,16 @@ The models live at [`scrollprize/ink_9um`](https://huggingface.co/scrollprize/in
   <figcaption className="mt-0">The hybrid 3D→2D model. A small 3D stem pools the 17-slice patch down to a 2D feature map, and a 2D U-Net predicts ink from that map.</figcaption>
 </figure>
 
-Different checkpoints behave a bit differently on different segments, so it's worth trying a few. Grab one to start:
+Different checkpoints behave a bit differently on different segments, so it's worth trying a few. Grab one to start — a later `seed43` step is the better blind default (see the note below):
 
 ```bash
 uvx --from huggingface_hub hf download scrollprize/ink_9um \
-  hybrid_3d2d-seed42/step-075000.pth --local-dir checkpoints/ink_9um
+  hybrid_3d2d-seed43/step-060000.pth --local-dir checkpoints/ink_9um
 ```
+
+:::warning[Pick a checkpoint by measurement, not by name]
+`seed42/step-075000` is the final checkpoint of the first seed and the natural one to reach for, but on the released held-out masks it is close to the worst choice. Evaluated on the three `_validation_mask.zarr` regions that ship with the `ink_9um` labels (`pherc0139-w016`, `pherc0814-46527`, `pherc1667-w029`), it scores **0.6796 balanced accuracy / 0.7709 AUC** on `w016` — second from the bottom of the 14 checkpoints — against **0.8194 / 0.9130** for `seed43/step-060000`. The choice of checkpoint moves balanced accuracy on `w016` by up to **0.14**, and the later `seed43` steps sit at the top of the range on two of the three regions, so `seed43`'s later steps are a better blind default. Try several checkpoints rather than one. Source: [DomRusso2/ink9um-dense](https://github.com/DomRusso2/ink9um-dense), which re-scored all 14 released checkpoints per validation region.
+:::
 
 This section runs one of these models on a segment, starting from nothing but its `.tifxyz` surface geometry. That is the first-letters workflow: take a segment of an unread scroll, render it, run the shared models, and look.
 
@@ -553,7 +561,7 @@ The rendered surface volume goes through the same flat inference command as befo
 ```bash
 uv run --extra models python -m vesuvius.ink_detection.inference.infer \
   ink-dataset/pherc0139/w035/w035_9um.zarr \
-  checkpoints/ink_9um/hybrid_3d2d-seed42/step-075000.pth \
+  checkpoints/ink_9um/hybrid_3d2d-seed43/step-060000.pth \
   predictions/w035_9um.tif \
   --overlap 0.5 --blend-mode hann \
   --batch-size 32
@@ -565,6 +573,11 @@ Checkpoints embed their training config, so inference rebuilds the model and its
 
 * **The models are sensitive to depth offsets.** If a checkpoint doesn't respond well on your data, the surface may sit at a slightly different depth than the model expects. Try shifting the window with `--layer-start` / `--layer-end`, or average the predictions over a few nearby windows as a simple ensemble. Training jitters the depth window, so the models tolerate small offsets; larger ones can still throw them off.
 * **The background doesn't sit at zero.** With label smoothing 0.5, the training targets are 0.25 for background and 0.75 for ink, so predictions tend to occupy a compressed range. If a prediction looks washed out, you may want to rescale it for display (for example `(p − 0.25) / 0.5`, clipped to [0, 1]).
+
+:::warning[Check the depth direction — and don't trust the in-distribution validation score]
+* **Depth direction matters a lot.** On segments where the correct orientation is known, running the wrong direction cost up to **0.209 AUC** on a held-out segment. A label-free rule — keep the direction whose prediction separates more — picked the better direction in **57 of 70** (segment, checkpoint) cases ([ScrollPrize/villa#1867](https://github.com/ScrollPrize/villa/issues/1867)). When the orientation of your segment is unknown, render or predict both directions and compare them rather than taking the first one.
+* **The three shipped validation masks are on the models' own training scrolls.** Their scores measure in-distribution fit, not transfer to an unread scroll: on PHerc. 0841 (not in the training set) the median held-out AUC of `seed42/step-075000` was 0.693 and no checkpoint exceeded 0.709, on an exposed fragment (PHerc. 0500P2 `500p2a`) every checkpoint was at chance (AUC 0.46–0.50), and in-distribution validation score did not rank the checkpoints on the unseen scroll (Spearman 0.16). Don't choose a checkpoint for a new scroll by its validation score alone; try several seeds/steps and both directions.
+:::
 
 Run both seeds and a few different steps; and when you don't know which way the surface faces, run both directions too (`--direction both`). Here is how the two seeds compare on the w035 render from above:
 
