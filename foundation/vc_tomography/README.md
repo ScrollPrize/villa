@@ -53,7 +53,7 @@ indexed in place. Without a cache, a run keeps temporary frame files only while 
 | `vc_tomography_composite` | Renders max and mean composites along a tifxyz surface, from a reconstructed volume or directly from the projections. |
 | `vc_tomography_download_projections` | Downloads the frames for a slab of a scan, optionally at reduced resolution, optionally straight into a projection store. |
 | `vc_tomography_projections_zarr` | Combines downloaded reduced-resolution copies into one multiscale projection store. |
-| `vc_tomography_notebook` | Checks experiment images and serves saved Jupyter notebooks, Markdown and linked CT comparisons locally. The viewer uses the `notebook` extra. |
+| `vc_tomography_notebook` | The [vc_notebook](../vc_notebook/README.md) viewer and checker (`notebook` extra); same as `vc_notebook`. |
 | `python -m vc_tomography.fetch_band` | Fetches a thin band of slices at full resolution over SFTP, as a sparse mirror of the scans' raw data (only the frame chunks holding the band's rows; of plain, uncompressed frames only those rows). |
 
 `networks/denoising/` holds a Noise2Inverse denoiser for reconstructed volumes (needs the `denoise` extra; see
@@ -66,7 +66,7 @@ measure resolution.
 - [Reconstructing a scan](docs/reconstruction.md)
 - [Calibration and alignment](docs/calibration.md)
 - [3D projection and geometry refinement](docs/projector.md)
-- [Experiment notebooks, CT controls and lossless image storage](docs/notebook.md)
+- [Experiment notebooks, CT controls and lossless image storage](../vc_notebook/README.md) (the `vc_notebook` package)
 - [Denoising](docs/denoising.md)
 - Worked examples, one real scan each, as standalone HTML pages (open them in a browser): [helical pair](docs/explained/helical_pair.html),
   [multi-column scan](docs/explained/multi_column.html), [I12 grid](docs/explained/i12_grid.html), [mosaic](docs/explained/mosaic.html)

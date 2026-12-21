@@ -69,13 +69,12 @@ class _RasterCache:
 def _raster(path, params):
     """Return original sample types. Uses built-in pyramid IFDs when present; otherwise decimates in bounded strips."""
     from vc_reader import images
-    from .. import _core
+    from .images import read_pyramid_raster
 
     step_param, x, y = _raster_params(params)
-    raw, meta = _core.read_notebook_pyramid_raster(str(path), step_param or 0, x, y)
-    if meta.get("used_pyramid"):
-        info = {k: v for k, v in meta.items() if k != "used_pyramid"}
-        return raw, {"X-Raster": json.dumps(info)}
+    samples, meta = read_pyramid_raster(path, step_param or 0, x, y, version=revision(path))
+    if samples is not None:
+        return samples.tobytes(), {"X-Raster": json.dumps(meta)}
 
     reader = images.open(path)
     try:
@@ -127,7 +126,7 @@ class _Server(ThreadingHTTPServer):
 
 
 class _Request(BaseHTTPRequestHandler):
-    server_version = "vc_tomography"
+    server_version = "vc_notebook"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
@@ -256,7 +255,7 @@ def create_server(root, port, textures, extensions):
         import markdown_it  # noqa: F401
         import pygments  # noqa: F401
     except ImportError as exc:
-        raise RuntimeError("The viewer needs the vc_tomography[notebook] extra") from exc
+        raise RuntimeError("The viewer needs markdown-it-py and pygments (dependencies of vc-notebook)") from exc
     library = Library(root)
     textures = Path(textures).resolve(strict=True) if textures else None
     modules = {}

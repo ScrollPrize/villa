@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vc-notebook"
+version = "0.1.0"
+description = "Read-only experiment notebooks with a shared CT comparison viewer"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "vc-reader", "markdown-it-py>=3", "pygments>=2.16"]
+
+[project.optional-dependencies]
+test = ["pytest", "tifffile"]
+
+[project.scripts]
+vc_notebook = "vc_notebook:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vc_notebook = ["web/*"]
+
+[tool.uv.sources]
+vc-reader = { path = "../../vc_reader" }

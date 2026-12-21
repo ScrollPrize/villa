@@ -46,7 +46,6 @@ pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
 pkg_check_modules(FFTW3 REQUIRED IMPORTED_TARGET fftw3)   # double precision: filter construction
 find_library(FFTW3F_OMP_LIB NAMES fftw3f_omp HINTS ${FFTW3F_LIBRARY_DIRS} REQUIRED)
 find_package(HDF5 REQUIRED COMPONENTS C)
-find_package(TIFF REQUIRED)  # Check lossless compression tags without decoding a slice.
 
 # vc_reader's native library (surfaces, volume sampling, image files, Zarr): an installed package, or the sibling
 # checkout built statically into vc_tomography (its Python modules and install rules stay out of vc_tomography's).
@@ -120,9 +119,9 @@ if(VC_TOMOGRAPHY_CPU_ARCH)
 endif()
 target_link_libraries(vc_tomography
   PUBLIC OpenMP::OpenMP_CXX Ceres::ceres
-  PRIVATE PkgConfig::FFTW3F PkgConfig::FFTW3 ${FFTW3F_OMP_LIB} HDF5::HDF5 vc_reader::reader SQLite::SQLite3 TIFF::TIFF)
+  PRIVATE PkgConfig::FFTW3F PkgConfig::FFTW3 ${FFTW3F_OMP_LIB} HDF5::HDF5 vc_reader::reader SQLite::SQLite3)
 # (vc_reader's headers are not written for -Wextra)
-set_source_files_properties(src/io/projection_store.cpp src/io/reference.cpp src/io/zarr.cpp src/io/notebook.cpp PROPERTIES COMPILE_OPTIONS "-Wno-extra;-Wno-missing-field-initializers")
+set_source_files_properties(src/io/projection_store.cpp src/io/reference.cpp src/io/zarr.cpp PROPERTIES COMPILE_OPTIONS "-Wno-extra;-Wno-missing-field-initializers")
 set_source_files_properties(src/io/source.cpp PROPERTIES COMPILE_OPTIONS "-Wno-extra;-Wno-missing-field-initializers")
 if(VC_TOMOGRAPHY_OPENJPEG AND OPENJP2_FOUND)
   target_link_libraries(vc_tomography PRIVATE PkgConfig::OPENJP2)

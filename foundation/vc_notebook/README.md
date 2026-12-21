@@ -1,4 +1,6 @@
-# Experiment notebooks
+# vc_notebook: experiment notebooks
+
+A pure-Python package on [vc_reader](../../vc_reader/README.md), which provides its TIFF and PNG codecs.
 
 Use one folder per hypothesis. The viewer reads Jupyter v4 files, Markdown and images from disk.
 It displays saved code and outputs without a kernel. Save in your editor or Jupyter to refresh an
@@ -6,12 +8,13 @@ open page. The service binds to the IPv4 loopback address and has no write or ex
 
 ## Run
 
-Use a [build](build.md) with Python bindings and the `notebook` extra. The optional packages
-are only needed to serve pages. Both commands also work with `vc_tomography_notebook`.
+Install it beside vc_reader, for example as vc_tomography's `notebook` extra, or with
+`uv pip install -e foundation/vc_notebook`. Both commands also work as `vc_notebook`, and in
+vc_tomography's environment as `python -m vc_tomography.notebook` or `vc_tomography_notebook`.
 
 ```sh
-python -m vc_tomography.notebook ./study --check
-python -m vc_tomography.notebook ./study --port 8624
+python -m vc_notebook ./study --check
+python -m vc_notebook ./study --port 8624
 ```
 
 Open [the index](http://127.0.0.1:8624/notebook). The reader links to the comparison viewer and
@@ -50,7 +53,8 @@ within each family, newest first. Search across families or bookmark a filtered 
 the notebook, or the comparison count to open its images. **Read index notebook** opens the
 saved top-level document. The family link in a reader or viewer returns to that family.
 
-Set a collection title with `metadata.vc_tomography.title` in `NOTEBOOK.ipynb`. Give each
+Set a collection title with `metadata.vc_tomography.title` in `NOTEBOOK.ipynb`. (The metadata
+key keeps the name of the package the viewer started in, so published notebooks stay valid.) Give each
 experiment a stable `metadata.vc_tomography.id` to keep its reader and comparison URLs when
 moving folders. The server also resolves old flat file links for unique directory names.
 Update relative links and analysis paths in the saved notebooks for use outside the server.
@@ -75,7 +79,7 @@ directories and publishes a completed file atomically.
 
 | Purpose | Format | Contract |
 | --- | --- | --- |
-| Quantitative 2D slice | `.tif` or `.tiff` | One grayscale plane. Preserve the original integer or floating-point dtype. Lossless Zstd with Deflate fallback when Zstd is unavailable. Use a horizontal predictor for integers and a floating-point predictor for floats. |
+| Quantitative 2D slice | `.tif` or `.tiff` | One grayscale plane. Preserve the original integer or floating-point dtype. Lossless Zstd with Deflate fallback when Zstd is unavailable. Use a horizontal predictor for integers and a floating-point predictor for floats. Optional reduced-resolution pages (`pyramid=True`) must each halve the one before. |
 | Display or figure | `.png` | Explicit uint8 gray, gray with alpha, RGB or RGBA. Use a shared, documented window for images under comparison. |
 | Original inputs | `data/` | Keep original files and acquisition metadata intact. No publication rules apply here. |
 
@@ -83,7 +87,7 @@ directories and publishes a completed file atomically.
 from pathlib import Path
 import numpy as np
 from vc_reader import images
-from vc_tomography import notebook
+import vc_notebook as notebook
 
 folder = Path("study/experiments/reconstruction/2026-01-04_1400_filter")
 plane = np.linspace(-0.1, 0.3, 512 * 512, dtype=np.float32).reshape(512, 512)
@@ -95,8 +99,7 @@ assert decoded.shape == plane.shape and decoded.dtype == plane.dtype
 assert decoded.tobytes() == plane.tobytes()
 
 # Use the same physical range for every display image in this comparison.
-from vc_tomography import to_uint8
-preview = to_uint8(plane, -0.1, 0.3)
+preview = np.round(np.clip((plane + 0.1) / 0.4, 0, 1) * 255).astype(np.uint8)
 notebook.save_image(folder / "previews" / "input.png", preview)
 notebook.validate(folder)
 ```
@@ -108,10 +111,15 @@ read headers. To verify numerical fidelity, compare the decoded samples to the s
 The viewer requests bounded TIFF regions through vc_reader and applies the display window
 in the browser. The TIFF download preserves the original sample values.
 
-The native API in [notebook.hpp](../include/vc_tomography/notebook.hpp) provides
-`vc_tomography::notebook::discover`, `write_image` and `check_image`. Pass a contiguous CPU buffer
-and a NumPy typestr such as `"<f4"` or `"<u2"`. These call the shared vc_reader codecs.
-Rebuild an older external vc_reader if it lacks the predictor options.
+For large slices, `save_image(..., pyramid=True)` appends 2 x 2 box-averaged reduced-resolution
+pages down to 2048 pixels, which the viewer reads for overviews and coarse tiles. `to_uint16`
+quantizes a float slice explicitly and returns the `scale` and `offset` to record with it; the
+viewer then shows physical units. The calibration is stored in the first page's ImageDescription
+as `{"vc_tomography": {"scale": s, "offset": o}}`.
+
+Writing, header checks and reads go through vc_reader (`images.write_tiff` with `overviews`,
+`images.tiff_pages`, level selection on `images.open`'s source). It needs a vc_reader with those;
+rebuild an older one.
 
 ## Specify the comparison
 

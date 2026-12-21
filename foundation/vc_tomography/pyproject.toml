@@ -17,10 +17,11 @@ vc_tomography_notebook = "vc_tomography.notebook:main"
 test = ["pytest", "hdf5plugin"]
 denoise = ["torch>=2.12,<3"]
 remote = ["paramiko"]
-notebook = ["markdown-it-py>=3", "pygments>=2.16"]
+notebook = ["vc-notebook"]
 
 [tool.uv.sources]
 vc-reader = { path = "../../vc_reader" }
+vc-notebook = { path = "../vc_notebook", editable = true }
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"

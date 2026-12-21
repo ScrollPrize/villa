@@ -12,7 +12,7 @@ import pytest
 import tifffile
 from vc_reader import images
 
-from vc_tomography import notebook
+import vc_notebook as notebook
 
 
 def book(path, *, metadata=None, cells=()):
@@ -114,7 +114,7 @@ def test_discovery_and_manifest_order(tmp_path):
     entries = notebook.validate(root)["experiments"]
     assert [e["id"] for e in entries] == ["sweep", "a"]
     assert len(entries[1]["comparisons"]) == 2
-    from vc_tomography.notebook.catalog import Library
+    from vc_notebook.catalog import Library
     selected = Library(root).comparison("sweep", "two")["images"]
     assert [im["label"] for im in selected] == ["b", "a"]
     (newer / "results/two.json").write_text('{"images":["../a/images/control.png"]}')
@@ -152,7 +152,7 @@ def test_families_coexist_with_flat_studies_and_stop_at_experiment_boundaries(tm
 
 
 def test_family_names_disambiguate_default_ids_but_explicit_ids_must_be_unique(tmp_path):
-    from vc_tomography.notebook.catalog import Library
+    from vc_notebook.catalog import Library
     for family in ("a", "b"):
         page = tmp_path / "experiments" / family / "repeat" / "experiment.ipynb"
         book(page)
