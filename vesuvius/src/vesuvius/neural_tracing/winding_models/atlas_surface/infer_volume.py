@@ -77,6 +77,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     _raised_cosine_taper_3d,
+    _orient_sign_groups,
     _segment_crosses_radial_branch_cut,
     _solve_z2_from_edges,
     _tile_overlap_slices,
@@ -1358,7 +1359,6 @@ def _estimate_umbilicus_helmholtz_from_slab_grads(
 
 
 # Below this tile majority the Z_2 solve says little about which way the phase should grow.
-_Z2_WEAK_MAJORITY = 0.6
 # Closer than this (full-res voxels) to the umbilicus the radial direction is not reliable.
 _ORIENT_MIN_RADIUS = 150.0
 
@@ -1411,53 +1411,40 @@ def _radial_phase_vote(
     return num / den
 
 
-def _orient_weak_majority_by_umbilicus(
+def _orient_sign_groups_by_umbilicus(
     signs_arr: np.ndarray,
     z2_stats: dict[str, Any],
+    edges: list[tuple[int, int, int, float]],
+    weak_edges: list[tuple[int, int, int, float]],
     active_specs: list[TileSpec],
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None],
     umbilicus_yx: tuple[float, float] | list[list[float]] | None,
     *,
     side: int,
     g_step: int,
-    components: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Take a tile group's flip from the umbilicus when its tile majority is too weak to set it.
+    """Orient each group of sign-joined tiles again, now with the umbilicus vote at hand.
 
-    The model's raw phase grows towards the umbilicus on most tiles, so a clear tile majority
-    already stores the phase growing inward. With a weak majority the flip is chosen so the phase
-    grows inward by the radial vote instead. ``components`` labels the groups of tiles the sign
-    edges join (all tiles are one group when it is None). Each group is oriented by its own tiles
-    only, so no group is flipped because of another. ``z2_stats`` records which rule set the flip.
+    The model's raw phase grows towards the umbilicus on most tiles, so a group with a clear tile majority
+    keeps it. A group without one is turned so its phase grows inward by its own radial vote, and only a
+    group with no vote either (no gradient bins far enough from the umbilicus) is oriented through its weak
+    overlaps (see _orient_sign_groups). Without an umbilicus the signs are returned unchanged.
+    ``z2_stats`` gets the orientation stats of the returned signs.
     """
-    z2_stats["orientation_rule"] = "tile_majority"
-    signs_arr = np.asarray(signs_arr).astype(np.int8, copy=True)
-    labels = np.zeros(len(signs_arr), dtype=np.int64) if components is None else np.asarray(components)
-    _, group = np.unique(labels, return_inverse=True)
-    n_pos = np.bincount(group, weights=(signs_arr > 0).astype(np.float64))
-    n_tiles = np.bincount(group)
-    n_umbilicus = 0
-    largest = 0
-    for g in range(len(n_tiles)):
-        if float(n_pos[g] / n_tiles[g]) >= _Z2_WEAK_MAJORITY:
-            continue
-        members = group == g
-        vote = _radial_phase_vote(
-            active_specs, signs_arr, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step, only=members
+    if umbilicus_yx is None:
+        return signs_arr
+
+    def vote(members: np.ndarray, signs: np.ndarray) -> float | None:
+        return _radial_phase_vote(
+            active_specs, signs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step, only=members
         )
-        if vote is None:
-            continue
-        if vote > 0.0:
-            signs_arr[members] = -signs_arr[members]
-            vote = -vote
-        n_umbilicus += 1
-        if int(n_tiles[g]) > largest:
-            # with several weak groups the stats keep the vote of the largest one
-            largest = int(n_tiles[g])
-            z2_stats["radial_vote"] = float(vote)
-    if n_umbilicus:
-        z2_stats["orientation_rule"] = "umbilicus"
-        z2_stats["umbilicus_groups"] = n_umbilicus
+
+    signs_arr, orient_stats = _orient_sign_groups(
+        signs_arr, _z2_components(len(signs_arr), edges), weak_edges, vote
+    )
+    for key in ("umbilicus_groups", "radial_vote"):
+        z2_stats.pop(key, None)
+    z2_stats.update(orient_stats)
     return signs_arr
 
 
@@ -1481,6 +1468,7 @@ def _stage2_zband_worker(
     list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]],
     list[tuple[int, int, int, float]],
     list[tuple[int, int, int, int, int, float, float]],
+    list[tuple[int, int, int, float]],
 ]:
     """Process one disjoint Z-slab band in an isolated process (zero GIL contention)."""
     phase_tile_dir = Path(phase_tile_dir_str)
@@ -1517,6 +1505,7 @@ def _stage2_zband_worker(
     tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
     loc_z2: list[tuple[int, int, int, float]] = []
     loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
+    loc_weak: list[tuple[int, int, int, float]] = []  # overlaps below min_cosine_conf
 
     prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     if prev_z_key is not None:
@@ -1559,6 +1548,8 @@ def _stage2_zband_worker(
             li, lj = id_to_local_band[ti], id_to_local_band[tj]
             if conf >= min_cosine_conf:
                 loc_z2.append((li, lj, s_ij, abs(signed_sum)))
+            else:
+                loc_weak.append((li, lj, s_ij, abs(signed_sum)))
             # Stride large overlaps (>= 16k voxels) by 2x per axis (~22k voxels kept) for 8x faster Huber median
             pi_o = pi96[sl_i]
             pj_o = pj96[sl_j]
@@ -1573,7 +1564,7 @@ def _stage2_zband_worker(
 
         prev_slab = curr_slab
 
-    return tile_stats, loc_z2, loc_raw
+    return tile_stats, loc_z2, loc_raw, loc_weak
 
 
 def run_stage2_phase_sync(
@@ -1640,6 +1631,7 @@ def run_stage2_phase_sync(
     tile_sw = np.zeros(n_act, dtype=np.float64)
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = [None] * n_act  # type: ignore[list-item]
     z2_edges: list[tuple[int, int, int, float]] = []
+    z2_weak: list[tuple[int, int, int, float]] = []
     raw_pair_edges: list[tuple[int, int, int, int, int, float, float]] = []
 
     n_z = len(sorted_z_keys)
@@ -1683,7 +1675,7 @@ def run_stage2_phase_sync(
                 for (b_keys, p_key, b_tids, b_pairs, b_orig, b_loc) in bands
             ]
             for done_i, f in enumerate(concurrent.futures.as_completed(futs), 1):
-                t_stats, lz, lr = f.result()
+                t_stats, lz, lr, lw = f.result()
                 for loc, re_i, im_i, sw_i, g2d in t_stats:
                     tile_re[loc] = re_i
                     tile_im[loc] = im_i
@@ -1691,6 +1683,7 @@ def run_stage2_phase_sync(
                     if g2d is not None:
                         tile_grad_2d[loc] = g2d
                 z2_edges.extend(lz)
+                z2_weak.extend(lw)
                 raw_pair_edges.extend(lr)
                 print(
                     f"[Stage2 read] band {done_i}/{len(bands)} "
@@ -1698,7 +1691,7 @@ def run_stage2_phase_sync(
                     flush=True,
                 )
     else:
-        t_stats, lz, lr = _stage2_zband_worker(
+        t_stats, lz, lr, lw = _stage2_zband_worker(
             sorted_z_keys,
             None,
             slab_tids_all,
@@ -1722,10 +1715,11 @@ def run_stage2_phase_sync(
             if g2d is not None:
                 tile_grad_2d[loc] = g2d
         z2_edges.extend(lz)
+        z2_weak.extend(lw)
         raw_pair_edges.extend(lr)
 
     # Pass 2A: Solve global Z_2 signs
-    signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges)
+    signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges, z2_weak)
 
     # Automatic 2D FFT Helmholtz umbilicus estimation from branch-cut-free sign-synced tile gradients
     if need_auto_umb:
@@ -1734,9 +1728,8 @@ def run_stage2_phase_sync(
         )
         if umbilicus_yx is not None:
             print(f"[Stage2 umbilicus] Helmholtz 3D curve estimated across {len(umbilicus_yx)} Z-slabs", flush=True)
-    signs_arr = _orient_weak_majority_by_umbilicus(
-        signs_arr, z2_stats, active_specs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step,
-        components=_z2_components(n_act, z2_edges),
+    signs_arr = _orient_sign_groups_by_umbilicus(
+        signs_arr, z2_stats, z2_edges, z2_weak, active_specs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step
     )
     del tile_grad_2d
 
