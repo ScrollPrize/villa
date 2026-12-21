@@ -32,6 +32,7 @@ struct CState::WriteRelay {
 #include <QEventLoop>
 #include <QThread>
 #include <future>
+#include <utility>
 #include <vc_reader/sftp.hpp>
 
 #include "vc/core/types/VolumePkg.hpp"
@@ -117,7 +118,7 @@ struct SurfaceFocusPoint {
 
 std::optional<SurfaceFocusPoint> focusPointAtGrid(QuadSurface& surface, int row, int col)
 {
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     if (!points || row < 0 || col < 0 || row >= points->rows || col >= points->cols) {
         return std::nullopt;
     }
@@ -152,7 +153,7 @@ std::optional<SurfaceFocusPoint> focusPointAtGrid(QuadSurface& surface, int row,
 
 std::optional<SurfaceFocusPoint> findSegmentFocusPoint(QuadSurface& surface)
 {
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }

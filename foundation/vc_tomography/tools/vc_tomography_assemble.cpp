@@ -4,10 +4,14 @@
 //   vc_tomography_assemble STORE.zarr [--allow_gaps] [--plan] [--threads N]
 //
 // Writes the coarser levels' chunks that lie across parts, from the level below, then the group's attributes (a
-// reader finds the volume only then). Fails when the parts are not of one volume (calibration, window, options),
-// overlap, or leave slices no part holds (--allow_gaps: those stay 0).
+// reader finds the volume only then), and - for parts written with --metadata_json - metadata.json last, removing the
+// parts' records (vc_tomography_parts/: their content is in metadata.json and the attributes). Sharded levels are
+// written in whole shards. Fails when the parts are not of one volume (calibration, window, options), overlap, or
+// leave slices no part holds (--allow_gaps: those stay 0).
 // --plan: writes nothing; prints the lowest level with chunks across parts. A copy of the store needs only the parts'
-// records (vc_tomography_parts/), the arrays' metadata (*/.zarray) and the levels from that level less one up.
+// records (vc_tomography_parts/), the arrays' metadata (*/.zarray or */zarr.json) and the levels from that level less
+// one up. Parts on multiples of 2048 slices with the atlas shards (docs/reconstruction.md) share levels 6 and 7 only:
+// the copy needs level 5 and up.
 #include <cstdio>
 #include <cstdlib>
 #include <exception>

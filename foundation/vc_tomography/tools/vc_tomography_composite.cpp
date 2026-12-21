@@ -187,7 +187,7 @@ int run(int argc, char** argv) {
     double reach = 0;
     for (double o : layer_offsets(1, start, step, n_layers)) reach = std::max(reach, std::fabs(o));
     const Json common = Json::dict()
-                            .set("created", Json::of(now(command_line::kIso)))
+                            .set("created", Json::of(command_line::now_utc_iso()))
                             .set("surface", Json::of(absolute(surface_path)))
                             .set("surface_uuid", Json::of(surf.metadata().uuid))
                             .set("surface_full_shape", ints({full[0], full[1]}))

@@ -11,6 +11,7 @@
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <utility>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -656,7 +657,7 @@ void SegmentationOverlayController::buildSurfaceOverlapOverlay(
         return;
     }
 
-    const cv::Mat_<cv::Vec3f>* currentPts = currentQuad->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* currentPts = std::as_const(*currentQuad).rawPointsPtr();
     if (!currentPts || currentPts->empty()) {
         return;
     }
