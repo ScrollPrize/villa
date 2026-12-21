@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -190,6 +191,24 @@ def _uses_cuda(model: nn.Module) -> bool:
     return any(parameter.is_cuda for parameter in model.parameters())
 
 
+def _compile_would_crash_probing_cuda(model: nn.Module) -> bool:
+    """True on Windows when torch is a CUDA build and no NVIDIA driver is present.
+
+    Inductor reads ``torch.cuda.current_device()`` for its cache key on every
+    compile, CPU models included. With the CUDA wheels the ``models`` extra
+    installs on Windows, that call is an access violation when there is no
+    NVIDIA driver (an AMD, Intel or CPU-only PC), so the process dies with no
+    Python error and the eager fallback never runs.
+    """
+
+    return (
+        sys.platform == "win32"
+        and torch.version.cuda is not None
+        and not _uses_cuda(model)
+        and not torch.cuda.is_available()
+    )
+
+
 def maybe_compile_model(
     model: nn.Module,
     *,
@@ -208,6 +227,12 @@ def maybe_compile_model(
     compile_fn = getattr(torch, "compile", None)
     if compile_fn is None:
         LOGGER.warning("torch.compile is unavailable; continuing eagerly")
+        return model, False
+    if _compile_would_crash_probing_cuda(model):
+        LOGGER.info(
+            "CUDA build of torch without an NVIDIA driver; skipping torch.compile, "
+            "which would crash the process on Windows"
+        )
         return model, False
     if _uses_cuda(model) and not has_triton():
         # Inductor needs Triton for CUDA kernels. Without it (e.g. native Windows),
