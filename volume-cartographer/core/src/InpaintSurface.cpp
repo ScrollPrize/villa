@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <queue>
+#include <stdexcept>
 #include <vector>
 
 namespace vc::core::util {
@@ -1294,13 +1295,20 @@ bool fillKoiterComponent(cv::Mat_<cv::Vec3f> roi,
 
 } // namespace
 
-int inpaintSurfaceHolesKoiter(cv::Mat_<cv::Vec3f>& points, int max_iters)
+int inpaintSurfaceHolesKoiter(cv::Mat_<cv::Vec3f>& points,
+                              int max_iters,
+                              const cv::Mat1b& excluded_mask)
 {
+    const bool has_excluded = !excluded_mask.empty();
+    if (has_excluded && excluded_mask.size() != points.size()) {
+        throw std::invalid_argument("excluded_mask must match points size");
+    }
     if (points.empty()) return 0;
     cv::Mat1b missing(points.size());
     for (int y = 0; y < points.rows; ++y) {
         for (int x = 0; x < points.cols; ++x) {
-            missing(y, x) = !isValid(points(y, x));
+            missing(y, x) = (!isValid(points(y, x)) || (has_excluded && excluded_mask(y, x) != 0))
+                ? uchar(1) : uchar(0);
         }
     }
 
@@ -1323,6 +1331,7 @@ int inpaintSurfaceHolesKoiter(cv::Mat_<cv::Vec3f>& points, int max_iters)
         if ((guardArea & full) != guardArea) continue;
         const cv::Mat1b guardMask = missing(guardArea);
         if (cv::countNonZero(guardMask) != n) continue;
+        if (has_excluded && cv::countNonZero(excluded_mask(guardArea)) != 0) continue;
 
         bool neg_anchor = false;
         const cv::Mat_<cv::Vec3f> guardRoi = points(guardArea);

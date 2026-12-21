@@ -265,3 +265,30 @@ TEST_CASE("Collapsed cells, negative anchors, empty input and size limits")
     CHECK(inpaintSurfaceHolesKoiter(big) == 0);
     CHECK(cv::norm(big, big_expected, cv::NORM_INF) == 0);
 }
+
+TEST_CASE("Excluded mask preserves deliberate exclusions while filling separate gaps")
+{
+    const Grid expected = plane(45, 45);
+    Grid p = expected.clone();
+    cv::Mat1b excluded(p.size(), uchar(0));
+    for (int y = 23; y <= 25; ++y) {
+        for (int x = 31; x <= 33; ++x) {
+            p(y, x) = gap;
+        }
+    }
+    p(10, 10) = gap;
+    excluded(10, 10) = 255;
+    p(34, 10) = gap;
+    p(34, 11) = gap;
+    excluded(34, 10) = 255;
+
+    CHECK(inpaintSurfaceHolesKoiter(p, 50, excluded) == 9);
+    CHECK(p(10, 10) == gap);
+    CHECK(p(34, 10) == gap);
+    CHECK(p(34, 11) == gap);
+    double max_err = 0.0;
+    for (int y = 23; y <= 25; ++y)
+        for (int x = 31; x <= 33; ++x)
+            max_err = std::max(max_err, cv::norm(cv::Vec3d(p(y, x)) - cv::Vec3d(expected(y, x))));
+    CHECK(max_err < 1e-3);
+}

@@ -143,10 +143,54 @@ struct InteriorHoles {
     cv::Mat1b mask;
 };
 
+struct DeliberateExclusions {
+    int cells = 0;
+    cv::Mat1b mask;
+};
+
+// Matches GrowPatch.cpp's growth_exclusions / mask contract: a non-zero mask
+// entry reactivates the cell and overrides a stale growth_exclusions marker;
+// otherwise a cell is deliberately excluded iff growth_exclusions is non-zero
+// or mask is present and hides a valid stored XYZ sample.
+static bool read_deliberate_exclusions(QuadSurface& surf, DeliberateExclusions& out)
+{
+    out = {};
+    try {
+        const auto mask = surf.vertexMask();
+        const auto marker = surf.channel("growth_exclusions", SURF_CHANNEL_NORESIZE);
+        if (mask.empty() && marker.empty()) return true;
+
+        const auto stored = surf.pointsForStorage();
+        if (!marker.empty() && (marker.size() != stored.size() || marker.type() != CV_8UC1)) {
+            std::cerr << "error: growth_exclusions must be an 8-bit channel at the surface grid resolution\n";
+            return false;
+        }
+
+        cv::Mat1b excluded(stored.size(), uchar(0));
+        for (int r = 0; r < stored.rows; ++r) {
+            for (int c = 0; c < stored.cols; ++c) {
+                if (!mask.empty() && mask(r, c) != 0) continue;
+                const bool marked = !marker.empty() && marker.at<uint8_t>(r, c) != 0;
+                if (marked || (!mask.empty() && is_valid_point(stored(r, c)))) {
+                    excluded(r, c) = 1;
+                    ++out.cells;
+                }
+            }
+        }
+        if (out.cells > 0) out.mask = std::move(excluded);
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << "\n";
+        return false;
+    }
+}
+
 // Finds 8-connected invalid components strictly inside the grid border
 // (matching InpaintSurface.cpp's interior-hole notion so exterior cutouts are
-// not reported as skipped holes).
-static InteriorHoles find_interior_holes(const cv::Mat_<cv::Vec3f>& points)
+// not reported as skipped holes). Pure deliberate exclusions are omitted when
+// excluded_mask is provided so only unexpected/mixed skipped holes warn.
+static InteriorHoles find_interior_holes(const cv::Mat_<cv::Vec3f>& points,
+                                         const cv::Mat1b& excluded_mask = {})
 {
     InteriorHoles result;
     if (points.rows < 3 || points.cols < 3) return result;
@@ -165,8 +209,18 @@ static InteriorHoles find_interior_holes(const cv::Mat_<cv::Vec3f>& points)
 
     cv::Mat labels, stats, centroids;
     const int count = cv::connectedComponentsWithStats(missing, labels, stats, centroids, 8, CV_32S);
+    std::vector<uchar> has_unmarked(static_cast<std::size_t>(count), 0);
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            const int id = labels.at<int>(r, c);
+            if (id > 0 && (excluded_mask.empty() || excluded_mask(r, c) == 0)) {
+                has_unmarked[static_cast<std::size_t>(id)] = 1;
+            }
+        }
+    }
     std::vector<uchar> interior(static_cast<std::size_t>(count), 0);
     for (int i = 1; i < count; ++i) {
+        if (!has_unmarked[static_cast<std::size_t>(i)]) continue;
         const int* s = stats.ptr<int>(i);
         const int left = s[cv::CC_STAT_LEFT];
         const int top = s[cv::CC_STAT_TOP];
@@ -316,16 +370,34 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
     }
     
     // The Koiter (K=0) solver assumes native ~2-voxel grid spacing and rejects
-    // ineligible or unsafe holes atomically, so it runs before --keep.
+    // ineligible, unsafe, or deliberately excluded holes atomically, so it runs
+    // before --keep.
     InteriorHoles skipped_koiter_holes;
+    DeliberateExclusions exclusions;
     if (inpaint_mode == InpaintMode::Koiter) {
-        const int filled = vc::core::util::inpaintSurfaceHolesKoiter(points);
+        if (!read_deliberate_exclusions(*surf, exclusions)) {
+            return false;
+        }
+        if (exclusions.cells > 0) {
+            for (int r = 0; r < points.rows; ++r) {
+                for (int c = 0; c < points.cols; ++c) {
+                    if (exclusions.mask(r, c)) {
+                        points(r, c) = {-1.f, -1.f, -1.f};
+                    }
+                }
+            }
+        }
+        const int filled = vc::core::util::inpaintSurfaceHolesKoiter(points, 50, exclusions.mask);
         if (filled > 0) {
             std::cerr << "warning: inpainted " << filled
                       << " invalid surface cell(s) at native resolution via Koiter (K=0) "
                       << "(inferred geometry; inspect against CT; pass --no-inpaint to disable)\n";
         }
-        skipped_koiter_holes = find_interior_holes(points);
+        if (exclusions.cells > 0) {
+            std::cerr << "warning: preserved " << exclusions.cells
+                      << " deliberately excluded surface cell(s) (growth_exclusions/mask)\n";
+        }
+        skipped_koiter_holes = find_interior_holes(points, exclusions.mask);
         if (skipped_koiter_holes.components > 0) {
             std::cerr << "warning: Koiter inpainting left " << skipped_koiter_holes.components
                       << " interior hole(s) (" << skipped_koiter_holes.cells
@@ -348,12 +420,22 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         // Explicit --inpaint permits inferred geometry after decimation.
         // Ordinary export and --inpaint-koiter may only join vertices that
         // belong to the same full-resolution mesh (post-Koiter for the latter),
-        // and --inpaint-koiter must never bridge a skipped interior hole.
+        // and --inpaint-koiter must never bridge a skipped or excluded hole.
         if (inpaint_mode != InpaintMode::Ceres) {
             components = sampled_components(points, stride);
         }
-        if (inpaint_mode == InpaintMode::Koiter && !skipped_koiter_holes.mask.empty()) {
-            coarse_quad_clear = coarse_quads_without_mask(skipped_koiter_holes.mask, stride);
+        if (inpaint_mode == InpaintMode::Koiter) {
+            cv::Mat1b coarse_blocked;
+            if (!skipped_koiter_holes.mask.empty() && !exclusions.mask.empty()) {
+                cv::bitwise_or(skipped_koiter_holes.mask, exclusions.mask, coarse_blocked);
+            } else if (!skipped_koiter_holes.mask.empty()) {
+                coarse_blocked = skipped_koiter_holes.mask;
+            } else if (!exclusions.mask.empty()) {
+                coarse_blocked = exclusions.mask;
+            }
+            if (!coarse_blocked.empty()) {
+                coarse_quad_clear = coarse_quads_without_mask(coarse_blocked, stride);
+            }
         }
         points = vc::meshing::decimateGrid(points, stride);
         float actual_ratio = float(points.rows * points.cols) / float(rows * cols);

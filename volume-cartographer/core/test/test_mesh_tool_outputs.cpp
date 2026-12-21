@@ -311,6 +311,55 @@ TEST_CASE("vc_tifxyz2obj rejects combining --inpaint and --inpaint-koiter")
     CHECK(counts.faces == 2 * (44 * 44 - 4 - 16));
 }
 
+TEST_CASE("vc_tifxyz2obj --inpaint-koiter preserves growth_exclusions in native and --keep exports")
+{
+    Dir dir;
+    cv::Mat_<cv::Vec3f> points(45, 45);
+    cv::Mat1b mask(45, 45, uchar(255));
+    cv::Mat1b exclusions(45, 45, uchar(0));
+    for (int r = 0; r < points.rows; ++r)
+        for (int c = 0; c < points.cols; ++c)
+            points(r, c) = cylinderPoint(r, c);
+    for (int r = 23; r <= 25; ++r)
+        for (int c = 31; c <= 33; ++c)
+            points(r, c) = {-1.f, -1.f, -1.f};
+    // Absent-XYZ deliberate exclusion inside stride-4 coarse quad (2, 2).
+    points(10, 10) = {-1.f, -1.f, -1.f};
+    mask(10, 10) = 0;
+    exclusions(10, 10) = 255;
+    // Masked stored-XYZ deliberate exclusion inside stride-4 coarse quad (8, 2).
+    mask(34, 10) = 0;
+    exclusions(34, 10) = 255;
+
+    QuadSurface surf(points, {0.5f, 0.5f});
+    surf.setChannel("mask", mask);
+    surf.setChannel("growth_exclusions", exclusions);
+    surf.save(dir.path / "excluded", true);
+
+    const auto native_log = dir.path / "native.log";
+    run(tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "excluded") + " " +
+            quoted(dir.path / "native.obj") + " --inpaint-koiter",
+        native_log);
+    const auto native_counts = checkObjRecords(readFile(dir.path / "native.obj"), false);
+    CHECK(native_counts.faces == 2 * (44 * 44 - 8));
+    const std::string native_err = readFile(native_log);
+    CHECK(native_err.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+    CHECK(native_err.find("preserved 2 deliberately excluded surface cell(s) (growth_exclusions/mask)") != std::string::npos);
+    CHECK(native_err.find("Koiter inpainting left") == std::string::npos);
+
+    const auto coarse_log = dir.path / "coarse.log";
+    run(tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "excluded") + " " +
+            quoted(dir.path / "coarse.obj") + " --inpaint-koiter --keep=6.25",
+        coarse_log);
+    const auto coarse_counts = checkObjRecords(readFile(dir.path / "coarse.obj"), false);
+    CHECK(coarse_counts.faces == 2 * (11 * 11 - 2));
+    const std::string coarse_err = readFile(coarse_log);
+    CHECK(coarse_err.find("inpainted 9 invalid surface cell(s) at native resolution via Koiter (K=0)") != std::string::npos);
+    CHECK(coarse_err.find("preserved 2 deliberately excluded surface cell(s) (growth_exclusions/mask)") != std::string::npos);
+    CHECK(coarse_err.find("skipped 4 coarse face(s) without full-resolution support") != std::string::npos);
+    CHECK(coarse_err.find("Koiter inpainting left") == std::string::npos);
+}
+
 TEST_CASE("vc_tifxyz2obj writes a grid's vertices, UVs, normals and faces")
 {
     Dir dir;

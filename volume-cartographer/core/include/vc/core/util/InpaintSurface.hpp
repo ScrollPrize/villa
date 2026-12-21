@@ -32,15 +32,19 @@ int inpaintSurfaceHoles(cv::Mat_<cv::Vec3f>& points,
 // Uses the same invalid-cell convention as inpaintSurfaceHoles (x == -1 or any
 // nonfinite channel), leaves holes open unless isolated by a seven-node
 // observed margin (8-connected, <= 6000 nodes, each extent <= 112), and
-// requires no CT or learned weights. Factors a clamped linear Hessian seed
-// with Eigen, then refines the coupled 3D shell energy with Ceres LM
-// (SPARSE_NORMAL_CHOLESKY, single thread). Rejects a whole component
-// atomically if any new 4-edge is <= 0.001 or > 8 voxels, or if any mesh
-// triangle it completes collapses or flips against the surrounding surface.
+// requires no CT or learned weights. Any non-zero cell in the optional
+// excluded_mask (when non-empty, must match points.size()) is treated as
+// deliberately excluded: it is never filled, never used as an anchor, and any
+// component containing or guarded by an excluded cell is skipped. Factors a
+// clamped linear Hessian seed with Eigen, then refines the coupled 3D shell
+// energy with Ceres LM (SPARSE_NORMAL_CHOLESKY, single thread). Rejects a whole
+// component atomically if any new 4-edge is <= 0.001 or > 8 voxels, or if any
+// mesh triangle it completes collapses or flips against the surrounding surface.
 // Returns the number of cells written; no implicit fallback to
 // inpaintSurfaceHoles.
 // Repairs are inferred geometry. Inspect on a copy before accepting a fill.
 int inpaintSurfaceHolesKoiter(cv::Mat_<cv::Vec3f>& points,
-                              int max_iters = 50);
+                              int max_iters = 50,
+                              const cv::Mat1b& excluded_mask = {});
 
 } // namespace vc::core::util
