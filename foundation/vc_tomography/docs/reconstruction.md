@@ -282,6 +282,13 @@ chunks read from a remote volume. The reference may have up to 2 % more or fewer
 reconstruction (as when it was made with the recorded rather than the measured helical pitch); its slices are
 then spread evenly over the reconstruction's.
 
+A mask made on a binned preview of the scan (rather than taken from a published volume) is written for this
+option by `vc_tomography.mask_container`: a Zarr group whose level 0 is the full-resolution grid's metadata alone
+(no chunks) and whose level 1 is the mask on the preview's grid, its NGFF scale the bin and its translation the
+preview's place on the full grid (`mask_container.geom`, from the two runs' `manifest.json`: half a voxel in z for
+an even bin, and in y / x when the two grids' sizes call for it). Read it with `--reference_scale 1`: each voxel
+takes the level-1 voxel nearest to it. `mask_container.verify` checks a written container against the reader.
+
 ## Reconstruction parameters
 
 Parameters are set with `--set KEY=VALUE` (repeatable) on the command line, `params={...}` in Python, or the
