@@ -17,6 +17,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -59,10 +60,14 @@ std::string tileName(const std::array<int,3>& k){return std::to_string(k[0])+"_"
 
 // One OS pool for all computational jobs. No task waits for another task.
 // A cache miss registers a continuation and releases its worker immediately.
+// Jobs run oldest tile first (priority = tile sequence, 0 for tile-independent
+// jobs), then by tier, then in submission order, so old tiles finish and close
+// before newer tiles take workers.
 class WorkQueue {
     std::mutex mutex;
     std::condition_variable ready;
-    std::array<std::deque<std::function<void()>>,4> queues;
+    std::map<std::tuple<uint64_t,size_t,uint64_t>,std::function<void()>> queue;
+    uint64_t order=0;
     std::vector<std::thread> threads;
     std::exception_ptr error;
     bool stopping=false;
@@ -71,32 +76,37 @@ public:
     std::array<std::atomic<double>,4> workSeconds{};
     std::array<std::atomic<uint64_t>,4> jobs{};
     std::atomic<int> busy{0};
+    std::atomic<size_t> queued{0};
     explicit WorkQueue(size_t count,std::atomic_bool& stop):cancel(stop) {
         for(size_t i=0;i<count;++i)threads.emplace_back([this]{
             while(true) {
                 std::function<void()> job;size_t tier=0;
                 {
                     std::unique_lock lock(mutex);
-                    ready.wait(lock,[&]{return stopping||std::any_of(queues.begin(),queues.end(),[](auto&q){return !q.empty();});});
+                    ready.wait(lock,[&]{return stopping||!queue.empty();});
                     if(stopping)return;
-                    for(;tier<queues.size()&&queues[tier].empty();++tier){}
-                    job=std::move(queues[tier].front());queues[tier].pop_front();
+                    auto first=queue.begin();tier=std::get<1>(first->first);
+                    job=std::move(first->second);queue.erase(first);--queued;++busy;
                 }
-                if(cancel.load())continue;
-                ++busy;const auto begin=Clock::now();
+                if(cancel.load()){--busy;continue;}
+                const auto begin=Clock::now();
                 try{job();}catch(...){std::lock_guard lock(mutex);if(!error)error=std::current_exception();cancel=true;}
                 workSeconds[tier].fetch_add(seconds(begin));++jobs[tier];--busy;
             }
         });
     }
     ~WorkQueue(){stop();}
-    void push(size_t tier,std::function<void()> job) {
-        {std::lock_guard lock(mutex);if(stopping||cancel.load())return;queues.at(tier).push_back(std::move(job));}
+    size_t size()const{return threads.size();}
+    // Fewer runnable or running jobs than workers: some worker is (about to be) idle.
+    bool starving()const{return queued.load()+size_t(std::max(0,busy.load()))<threads.size();}
+    void push(uint64_t priority,size_t tier,std::function<void()> job) {
+        {std::lock_guard lock(mutex);if(stopping||cancel.load())return;
+            queue.emplace(std::make_tuple(priority,tier,order++),std::move(job));++queued;}
         ready.notify_one();
     }
     void rethrow(){std::lock_guard lock(mutex);if(error)std::rethrow_exception(error);}
     void stop() {
-        {std::lock_guard lock(mutex);stopping=true;for(auto&q:queues)q.clear();}
+        {std::lock_guard lock(mutex);stopping=true;queue.clear();queued=0;}
         ready.notify_all();for(auto&t:threads)if(t.joinable())t.join();
     }
 };
@@ -149,6 +159,7 @@ struct Direction {
 };
 struct Tile {
     std::array<int,3> key;
+    uint64_t sequence=0; // opening order; lower runs first
     std::vector<FiberChunkSeedFit> seeds;
     std::deque<size_t> pending;
     size_t remaining=0;
@@ -180,7 +191,8 @@ class Stream {
     double scale,grid,radius,spread,maximum,tolerance;
     int decisionSteps;
     Vec lo,hi;
-    size_t workers,capacity,seedWorkers,maxOpen,cursor=0,loading=0;
+    size_t workers,capacity,seedWorkers,maxOpen,admitBatch,cursor=0,loading=0;
+    uint64_t nextTile=1;
     WorkQueue pool;
     CTChecks ct;
     FiberVolumeCoverage coverage;
@@ -202,11 +214,17 @@ class Stream {
     Clock::time_point began=Clock::now();
     std::clock_t cpuBegin=std::clock();
 
+    // Open the next tile only when the open tiles cannot keep every worker busy:
+    // all open tiles still loading, or fewer queued and running jobs than workers
+    // while fiber capacity remains. max_open only bounds memory.
+    bool needWork() const { // admission held
+        return open.size()==loading || (active.size()<capacity && pool.starving());
+    }
     void loadMore() { // admission held
-        while(loading<seedWorkers && open.size()<maxOpen && cursor<keys.size()) {
+        while(loading<seedWorkers && open.size()<maxOpen && cursor<keys.size() && needWork()) {
             auto k=keys[cursor++];if(done.count(tileName(k)))continue;
-            auto tile=std::make_shared<Tile>();tile->key=k;open.push_back(tile);++loading;
-            pool.push(2,[this,tile]{
+            auto tile=std::make_shared<Tile>();tile->key=k;tile->sequence=nextTile++;open.push_back(tile);++loading;
+            pool.push(tile->sequence,2,[this,tile]{
                 FiberChunkPaths bounds;bounds.key=tile->key;
                 for(int a=0;a<3;++a){bounds.lo[a]=tile->key[a]*chunks.coreBase-chunks.haloBase;
                     bounds.hi[a]=(tile->key[a]+1)*chunks.coreBase+chunks.haloBase;}
@@ -228,11 +246,11 @@ class Stream {
     }
     void scheduleAdmission(const std::shared_ptr<Tile>& tile) { // admission held
         if(tile->scheduled||tile->pending.empty())return;
-        tile->scheduled=true;pool.push(1,[this,tile]{admit(tile);});
+        tile->scheduled=true;pool.push(tile->sequence,1,[this,tile]{admit(tile);});
     }
     void save(const std::shared_ptr<Tile>& tile) { // admission held; no remaining users
         std::erase(open,tile);
-        pool.push(1,[this,tile]{
+        pool.push(0,1,[this,tile]{
             detail::writeFiberPacked(output/"tiles"/(tileName(tile->key)+".msgpack.zst"),
                 Json{{"version",2},{"attribute_schema_version",1},{"reverse_policy",reversePolicy()},
                     {"coordinate_units","base_voxels"},{"pieces",std::move(tile->pieces)}});
@@ -241,7 +259,7 @@ class Stream {
     }
     void admit(const std::shared_ptr<Tile>& tile) {
         std::unique_lock lock(admission);tile->scheduled=false;
-        for(size_t n=0;n<128&&!tile->pending.empty()&&active.size()<capacity;++n) {
+        for(size_t n=0;n<admitBatch&&!tile->pending.empty()&&active.size()<capacity;++n) {
             const auto index=tile->pending.front();tile->pending.pop_front();const auto& s=tile->seeds[index];
             const Vec p=s.point,dir=s.direction;const double width=s.width*scale;
             bool outside=false;for(int a=0;a<3;++a)outside|=p[a]<lo[a]||p[a]>=hi[a];
@@ -264,7 +282,7 @@ class Stream {
                 d.attributes.widths.push_back(width);d.attributes.normals.push_back({});d.attributes.normalValid.push_back(false);
                 if(trace.replayReverseIntervalBase>0)
                     d.reverse.emplace(trace.replayReverseIntervalBase,trace.replayReverseDelaySteps);
-                pool.push(0,[this,pair,half]{check(pair,half);});
+                pool.push(pair->tile->sequence,0,[this,pair,half]{check(pair,half);});
             }
         }
         if(active.size()<capacity)scheduleAdmission(tile);
@@ -290,7 +308,7 @@ class Stream {
             d.widthMean=c.widthMean*scale;d.widthCount=uint64_t(c.step)+1;
             d.direction=unit(d.points.back()-d.points[d.points.size()-2]);
             if(!verifyReverse(d,false)){end(pair,half);return;}
-            if(c.step%decisionSteps==0){pool.push(0,[this,pair,half]{check(pair,half);});return;}
+            if(c.step%decisionSteps==0){pool.push(pair->tile->sequence,0,[this,pair,half]{check(pair,half);});return;}
         }
         if(d.traceDone) {
             const auto& r=d.cursor->result();d.reason=r.reason;
@@ -304,7 +322,7 @@ class Stream {
             d.widthMean=r.widthSamples?r.widthMean*scale:pair->width;d.widthCount=std::max<uint64_t>(1,r.widthSamples);
             end(pair,half);return;
         }
-        pool.push(2,[this,pair,half]{advance(pair,half);});
+        pool.push(pair->tile->sequence,2,[this,pair,half]{advance(pair,half);});
     }
     void check(const std::shared_ptr<Pair>& pair,int half) {
         auto& d=pair->half[half];const auto p=d.points.back();std::vector<uint8_t> outside;
@@ -318,7 +336,7 @@ class Stream {
         if(d.reason.empty()&&d.outsideStreak>=2)d.reason="outside_ct";
         if(d.reason.empty()&&d.streak>=3)d.reason="owned_or_live";
         if(!d.reason.empty()){end(pair,half);return;}
-        pool.push(2,[this,pair,half]{advance(pair,half);});
+        pool.push(pair->tile->sequence,2,[this,pair,half]{advance(pair,half);});
     }
     bool verifyReverse(Direction& d,bool terminal) {
         if(!d.reverse || d.reverseFinished)return true;
@@ -356,7 +374,7 @@ class Stream {
         verifyReverse(d,true);
         d.cursor.reset();d.pending.clear();
         {std::lock_guard lock(reasonMutex);++reasons[d.reason];}
-        if(pair->unfinished.fetch_sub(1)==1)pool.push(1,[this,pair]{finish(pair);});
+        if(pair->unfinished.fetch_sub(1)==1)pool.push(pair->tile->sequence,1,[this,pair]{finish(pair);});
     }
     // Same 8-base policy samples and linear interpolation used by Python.
     void resample(Direction& d) {
@@ -379,7 +397,7 @@ class Stream {
         finish(pair);
         std::lock_guard lock(publish);
         if(publishQueue.empty())publishing=false;
-        else pool.push(1,[this]{publishNext();});
+        else pool.push(0,1,[this]{publishNext();});
     }
     void finish(const std::shared_ptr<Pair>& pair) {
         auto& fw=pair->half[0];auto& bw=pair->half[1];
@@ -390,7 +408,7 @@ class Stream {
             if(p.size()>=48)ct.sample(p,pair->combinedOutside);
             pair->prepared=true;
             std::lock_guard lock(publish);publishQueue.push_back(pair);
-            if(!publishing){publishing=true;pool.push(1,[this]{publishNext();});}
+            if(!publishing){publishing=true;pool.push(0,1,[this]{publishNext();});}
             return;
         }
         if(p.size()>=48) {
@@ -464,34 +482,75 @@ public:
         decisionSteps(int(std::lround(cfg.value("decision_base",64.)/(t.stepVoxels*scale)))),
         lo(vectorOf(cfg.at("box_base_xyz")[0])),hi(vectorOf(cfg.at("box_base_xyz")[1])),
         workers(cfg.value("workers",size_t{128})),capacity(cfg.value("active_fibers",10*workers)),
-        seedWorkers(cfg.value("seed_workers",size_t{8})),maxOpen(cfg.value("max_open",size_t{32})),
+        seedWorkers(cfg.value("seed_workers",size_t{8})),maxOpen(cfg.value("max_open",size_t{4096})),
+        admitBatch(cfg.value("admit_batch",size_t{16})),
         pool(workers,cancel),ct(cfg.at("ct_locator").get<std::string>(),cfg.value("ct_level",2)),coverage(c.coreBase) {
-        if(workers==0||capacity==0||decisionSteps<1||seedWorkers==0||maxOpen==0||tolerance<=0)
+        if(workers==0||capacity==0||decisionSteps<1||seedWorkers==0||maxOpen==0||admitBatch==0||tolerance<=0)
             throw std::invalid_argument("invalid native stream settings");
         std::filesystem::create_directories(output/"tiles");
-        for(const auto& file:std::filesystem::directory_iterator(output/"tiles")) {
-            const auto name=file.path().filename().string();if(!name.ends_with(".msgpack.zst"))continue;
-            const auto data=detail::readFiberPacked(file.path());
+        restorePages();
+        const auto progress=output/"progress.json";
+        if(std::filesystem::exists(progress)){std::ifstream in(progress);Json old;in>>old;nextFiber=std::max(nextFiber.load(),old.value("next_fiber_id",int64_t{0}));}
+        coverage.flushOwned();
+    }
+    // Restores coverage from written pages. Decoding and validation run in
+    // parallel; pages are applied in sorted name order so resume is deterministic.
+    void restorePages() {
+        struct Piece {int64_t id;double width,length;std::vector<Vec> line;};
+        struct Page {std::string name;std::vector<Piece> pieces;};
+        std::vector<std::filesystem::path> files;
+        for(const auto& file:std::filesystem::directory_iterator(output/"tiles"))
+            if(file.path().filename().string().ends_with(".msgpack.zst"))files.push_back(file.path());
+        std::sort(files.begin(),files.end());
+        const auto read=[&](const std::filesystem::path& path) {
+            const auto data=detail::readFiberPacked(path);
             if(data.value("version",0)!=2 || data.value("attribute_schema_version",0)!=1)
                 throw std::invalid_argument("stream resume requires version 2 recorded fiber attributes; old outputs cannot be reused");
             if(data.value("reverse_policy",Json{})!=reversePolicy())
                 throw std::invalid_argument("stream reverse policy differs or is absent; use a fresh output directory");
+            Page page;const auto name=path.filename().string();page.name=name.substr(0,name.size()-12);
             for(const auto& piece:data.at("pieces")) {
                 validateStreamFiberAttributes(piece);
                 const auto& coverageWidth=piece.at("fiber_attributes").at("coverage_width_reference");
                 if(coverageWidth.at("units")!="base_voxel" || !coverageWidth.at("values").is_number() ||
                    !std::isfinite(coverageWidth.at("values").get<double>()) || coverageWidth.at("values").get<double>()<=0)
                     throw std::invalid_argument("invalid coverage width reference");
-                std::vector<Vec> line;for(const auto& q:piece.at("points_base"))line.push_back(vectorOf(q));
-                const auto id=piece.at("id").get<int64_t>();coverage.addOwned(line,id,coverageWidth.at("values"));
-                nextFiber=std::max(nextFiber.load(),id+1);++pieces;
-                for(size_t i=1;i<line.size();++i)kept.fetch_add(cv::norm(line[i]-line[i-1]));
+                Piece out{piece.at("id").get<int64_t>(),coverageWidth.at("values").get<double>(),0,{}};
+                for(const auto& q:piece.at("points_base"))out.line.push_back(vectorOf(q));
+                for(size_t i=1;i<out.line.size();++i)out.length+=cv::norm(out.line[i]-out.line[i-1]);
+                page.pieces.push_back(std::move(out));
             }
-            done.insert(name.substr(0,name.size()-12));++finishedTiles;
+            return page;
+        };
+        const size_t threads=std::max<size_t>(1,std::min<size_t>(workers,std::thread::hardware_concurrency()));
+        const size_t batch=std::max<size_t>(4096,16*threads);
+        std::vector<Page> pages;const auto started=Clock::now();double applying=0;
+        for(size_t begin=0;begin<files.size();begin+=batch) {
+            const size_t count=std::min(batch,files.size()-begin);
+            pages.assign(count,{});
+            std::atomic<size_t> next{0};std::exception_ptr error;std::mutex errorMutex;
+            std::vector<std::thread> readers;
+            for(size_t t=0;t<std::min(threads,count);++t)readers.emplace_back([&] {
+                for(size_t i;(i=next.fetch_add(1))<count;) {
+                    try {pages[i]=read(files[begin+i]);}
+                    catch(...) {std::lock_guard lock(errorMutex);if(!error)error=std::current_exception();next=count;}
+                }
+            });
+            for(auto& reader:readers)reader.join();
+            if(error)std::rethrow_exception(error);
+            const auto applyStarted=Clock::now();
+            std::vector<FiberVolumeCoverage::OwnedFiber> owned;
+            for(auto& page:pages) {
+                for(auto& piece:page.pieces) {
+                    nextFiber=std::max(nextFiber.load(),piece.id+1);++pieces;kept.fetch_add(piece.length);
+                    if(!piece.line.empty())owned.push_back({std::move(piece.line),piece.id,piece.width});
+                }
+                done.insert(page.name);++finishedTiles;
+            }
+            coverage.addOwnedBulk(owned,threads);
+            applying+=seconds(applyStarted);
         }
-        const auto progress=output/"progress.json";
-        if(std::filesystem::exists(progress)){std::ifstream in(progress);Json old;in>>old;nextFiber=std::max(nextFiber.load(),old.value("next_fiber_id",int64_t{0}));}
-        coverage.flushOwned();
+        if(!files.empty())std::cerr<<"restored "<<files.size()<<" pages in "<<seconds(started)<<" s ("<<applying<<" s applying coverage)"<<std::endl;
     }
     ~Stream(){pool.stop();}
     Json progress(bool complete=false) {
@@ -501,7 +560,7 @@ public:
             {"next_fiber_id",nextFiber.load()},{"wall_seconds",seconds(began)},
             {"cpu_seconds",double(std::clock()-cpuBegin)/CLOCKS_PER_SEC},
             {"workers",workers},{"active_fiber_limit",capacity},{"peak_active_fibers",peakActive.load()},
-            {"busy_workers",pool.busy.load()},{"complete",complete}};
+            {"busy_workers",pool.busy.load()},{"queued_jobs",pool.queued.load()},{"complete",complete}};
         r["reverse_policy"]=reversePolicy();r["reverse_checks"]=reverseChecks.load();
         r["reverse_failed"]=reverseFailed.load();r["reverse_converged"]=reverseConverged.load();
         r["reverse_seconds"]=reverseSeconds.load();r["reverse_travel_base"]=reverseTravel.load();
@@ -516,6 +575,7 @@ public:
         auto last=Clock::now();
         while(finishedTiles.load()<keys.size()&&!cancel.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));pool.rethrow();
+            {std::lock_guard lock(admission);loadMore();}
             if(seconds(last)>=10){progress();last=Clock::now();}
         }
         pool.stop();pool.rethrow();return progress(!cancel.load());

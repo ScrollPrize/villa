@@ -8,6 +8,9 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <atomic>
+#include <exception>
+#include <thread>
 
 namespace vc::fiber_tracer {
 namespace {
@@ -102,13 +105,57 @@ FiberVolumeCoverage::~FiberVolumeCoverage()=default;
 bool FiberVolumeCoverage::compatibleWidth(double a,double b,double tolerance) {
     return tolerance<=0 || !std::isfinite(a)||!std::isfinite(b)||a<=0||b<=0||std::abs(a-b)<=tolerance*b;
 }
-void FiberVolumeCoverage::addOwned(const std::vector<cv::Vec3d>& path,int64_t id,double width) {
-    if(path.empty())return;
-    std::vector<Sample> samples;samples.reserve(path.size());
+namespace {
+void ownedSamples(const std::vector<cv::Vec3d>& path,int64_t id,double width,std::vector<Sample>& samples) {
     for(size_t i=0;i<path.size();++i) {
         const auto t=path.size()==1?cv::Vec3d{}:unit(path[std::min(i+1,path.size()-1)]-path[i?i-1:0]);
         samples.push_back({path[i],t,id,width});
     }
+}
+template<class F> void parallelRange(size_t n,size_t threads,F&& f) {
+    std::atomic<size_t> next{0};std::exception_ptr error;std::mutex mutex;std::vector<std::thread> pool;
+    for(size_t t=0;t<std::max<size_t>(1,std::min(threads,n));++t)pool.emplace_back([&] {
+        for(size_t i;(i=next.fetch_add(1))<n;) {
+            try {f(i);} catch(...) {std::lock_guard lock(mutex);if(!error)error=std::current_exception();next=n;}
+        }
+    });
+    for(auto& thread:pool)thread.join();
+    if(error)std::rethrow_exception(error);
+}
+}
+void FiberVolumeCoverage::addOwnedBulk(const std::vector<OwnedFiber>& fibers,size_t threads) {
+    threads=std::max<size_t>(1,threads);
+    // Contiguous fiber ranges per part keep each bin's sample order equal to fiber order.
+    const size_t parts=std::min(fibers.size(),threads*4);
+    std::vector<std::map<Key,std::vector<Sample>>> partial(parts);
+    parallelRange(parts,threads,[&](size_t part) {
+        std::vector<Sample> samples;
+        for(size_t i=fibers.size()*part/parts;i<fibers.size()*(part+1)/parts;++i) {
+            samples.clear();ownedSamples(fibers[i].path,fibers[i].id,fibers[i].width,samples);
+            for(const auto& s:samples)partial[part][key(s.p,impl_->bin)].push_back(s);
+        }
+    });
+    std::map<Key,std::vector<Sample>> merged;
+    for(auto& part:partial)for(auto& [k,samples]:part) {
+        auto& out=merged[k];out.insert(out.end(),samples.begin(),samples.end());
+    }
+    partial.clear();
+    std::vector<std::pair<Key,std::vector<Sample>>> bins(std::make_move_iterator(merged.begin()),std::make_move_iterator(merged.end()));
+    merged.clear();
+    std::lock_guard write(impl_->writer);
+    impl_->flush();
+    std::vector<Forest> built(bins.size());
+    parallelRange(bins.size(),threads,[&](size_t i) {
+        auto existing=impl_->bins.find(bins[i].first);
+        built[i]=append(existing==impl_->bins.end()?Forest{}:existing->second,std::move(bins[i].second));
+    });
+    std::unique_lock lock(impl_->ownedMutex);
+    for(size_t i=0;i<bins.size();++i)impl_->bins[bins[i].first]=std::move(built[i]);
+}
+void FiberVolumeCoverage::addOwned(const std::vector<cv::Vec3d>& path,int64_t id,double width) {
+    if(path.empty())return;
+    std::vector<Sample> samples;samples.reserve(path.size());
+    ownedSamples(path,id,width,samples);
     std::lock_guard write(impl_->writer);
     auto replacement=append(impl_->recent,std::move(samples));
     {std::unique_lock lock(impl_->ownedMutex);impl_->recent=std::move(replacement);impl_->recentCount+=path.size();}
