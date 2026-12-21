@@ -1,8 +1,9 @@
-"""The shipped Offset preset must let ext_offset move the surface off its start winding.
+"""`offset_step.json` must let ext_offset move the surface off its start winding.
 
-With station_n at 1.0 (0.1 x 10) and ext_offset at 0.001, the normal station term
-outweighed the requested offset a thousand to one, and Offset fits stayed on the start
-winding (#2391). This guards the ratio; the real check is the paired PHerc0139 fit in the PR.
+In `offset.json` station_n (0.1 x 10) outweighs ext_offset (0.001) a thousand to one,
+so Offset fits mostly stay on the start winding (#2391). That weight is kept there because
+it does better where windings are pressed close together; this guards the ratio in the
+opt-in preset. The real check is the paired PHerc0139 fit in PR #2924.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
 	sys.path.insert(0, ROOT)
 
-CONFIG_PATH = Path(ROOT) / "configs" / "offset.json"
+CONFIG_PATH = Path(ROOT) / "configs" / "offset_step.json"
 # ext_offset must be at least this share of station_n in every stage (0.1 measured to step one winding).
 MIN_EXT_OFFSET_SHARE = 0.1
 
