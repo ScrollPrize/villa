@@ -785,3 +785,49 @@ def test_normalize_ct_and_infer_training_parity(tmp_path):
 
 
 
+
+
+def _ring_tiles(raw, *, side=192, radius=600.0, centre=(2000.0, 2000.0), g_step=8):
+    """Tiles on a ring around the umbilicus, binned unit gradients pointing inward where raw is +1."""
+    n_bin = (side // 2) // g_step
+    centres = (np.arange(n_bin) + 0.5) * (2 * g_step)
+    specs, grads = [], []
+    for i, r_i in enumerate(raw):
+        ang = 2.0 * math.pi * i / len(raw)
+        oy = int(round(centre[0] + radius * math.sin(ang) - side / 2))
+        ox = int(round(centre[1] + radius * math.cos(ang) - side / 2))
+        specs.append(IV.TileSpec(idx=i, grid_zyx=(0, 0, i), origin_zyx=(0, oy, ox), valid_shape_zyx=(side, side, side)))
+        ry = oy - centre[0] + centres[:, None]
+        rx = ox - centre[1] + centres[None, :]
+        r = np.hypot(ry, rx)
+        grads.append(((-r_i * ry / r).astype(np.float32), (-r_i * rx / r).astype(np.float32), np.ones((n_bin, n_bin), np.float32)))
+    return specs, grads
+
+
+def test_radial_phase_vote_reads_inward_and_outward_phase():
+    raw = np.ones(16, dtype=np.int64)
+    specs, grads = _ring_tiles(raw)
+    assert IV._radial_phase_vote(specs, raw, grads, (2000.0, 2000.0), side=192, g_step=8) == pytest.approx(-1.0)
+    assert IV._radial_phase_vote(specs, -raw, grads, (2000.0, 2000.0), side=192, g_step=8) == pytest.approx(1.0)
+    assert IV._radial_phase_vote(specs, raw, grads, None, side=192, g_step=8) is None
+    # every bin within min_radius of the umbilicus is skipped
+    assert IV._radial_phase_vote(specs, raw, grads, (2000.0, 2000.0), side=192, g_step=8, min_radius=1000.0) is None
+
+
+@pytest.mark.parametrize("n_outward, rule", [(29, "umbilicus"), (21, "umbilicus"), (40, "tile_majority")])
+def test_weak_tile_majority_takes_orientation_from_umbilicus(n_outward, rule):
+    n = 50
+    raw = np.ones(n, dtype=np.int64)
+    raw[np.random.default_rng(n_outward).choice(n, n_outward, replace=False)] = -1  # tiles whose raw phase grows outward
+    specs, grads = _ring_tiles(raw)
+    edges = [(i, (i + 1) % n, int(raw[i] * raw[(i + 1) % n]), 1.0) for i in range(n)]
+    signs, stats = IV._solve_z2_from_edges(n, edges)
+    signs = IV._orient_weak_majority_by_umbilicus(signs, stats, specs, grads, (2000.0, 2000.0), side=192, g_step=8)
+    assert stats["orientation_rule"] == rule
+    if rule == "umbilicus":
+        # a 0.58 majority, either way round, ends with the phase growing inward on every tile
+        assert np.all(signs * raw == 1)
+        assert stats["radial_vote"] == pytest.approx(-1.0)
+    else:
+        # a clear majority keeps the orientation most tiles came out with
+        assert np.all(signs * raw == -1)

@@ -5,8 +5,9 @@ Produces, in the exact voxel coordinate space of the requested input pyramid lev
   - ``fields.zarr/band``  : (D, H, W) uint8 probabilities [0..255], 0 outside genuine CT mask (ct == 0)
   - ``fields.zarr/Q``     : (5, D, H, W) float16 (or int8/float32) traceless symmetric orientation tensor
                             (Q_zz, Q_yy, Q_zy, Q_zx, Q_yx), full unmasked field inside ct > 0
-  - ``fields.zarr/phase`` : (D, H, W) float32 (or float16) globally Z_2 sign-synced (global flip set by the tile majority) & offset-synced
-                            continuous phase field, full unmasked field inside ct > 0
+  - ``fields.zarr/phase`` : (D, H, W) float32 (or float16) globally Z_2 sign-synced & offset-synced
+                            continuous phase field, full unmasked field inside ct > 0 (the global flip
+                            follows the tile majority, or the umbilicus when that majority is weak)
   - ``tifxyz/...``        : per-cube structured tifxyz surfaces for every integer wrap phi == k,
                             extracted via fold-safe multi-branch slice-contour tracking with a
                             ``band.tif`` confidence channel and ``meta.json`` metadata.
@@ -1355,6 +1356,86 @@ def _estimate_umbilicus_helmholtz_from_slab_grads(
     return curve
 
 
+# Below this tile majority the Z_2 solve says little about which way the phase should grow.
+_Z2_WEAK_MAJORITY = 0.6
+# Closer than this (full-res voxels) to the umbilicus the radial direction is not reliable.
+_ORIENT_MIN_RADIUS = 150.0
+
+
+def _radial_phase_vote(
+    active_specs: list[TileSpec],
+    signs_arr: np.ndarray,
+    tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None],
+    umbilicus_yx: tuple[float, float] | list[list[float]] | None,
+    *,
+    side: int,
+    g_step: int,
+    min_radius: float = _ORIENT_MIN_RADIUS,
+) -> float | None:
+    """Weighted mean cosine between the sign-synced phase gradient and the outward radial direction.
+
+    Positive when the synced phase grows away from the umbilicus, negative when it grows towards it.
+    None without an umbilicus or without gradient bins at least ``min_radius`` voxels from it.
+    """
+    if umbilicus_yx is None:
+        return None
+    bin_full = float(2 * g_step)
+    n_bin = (side // 2) // g_step
+    centres = (np.arange(n_bin, dtype=np.float64) + 0.5) * bin_full
+    num = 0.0
+    den = 0.0
+    for loc, sp in enumerate(active_specs):
+        g2d = tile_grad_2d[loc]
+        if g2d is None:
+            continue
+        umb = _eval_umbilicus_at_z(umbilicus_yx, float(sp.origin_zyx[0]) + 0.5 * side, coord_scale=1.0)
+        if umb is None:
+            continue
+        uy, ux, w = g2d
+        ry = (float(sp.origin_zyx[1]) - umb[0]) + centres[:, None]
+        rx = (float(sp.origin_zyx[2]) - umb[1]) + centres[None, :]
+        r = np.hypot(ry, rx)
+        far = r >= min_radius
+        if not far.any():
+            continue
+        cos_w = (uy * ry + ux * rx) / np.maximum(r, 1e-6)
+        num += float(signs_arr[loc]) * float(cos_w[far].sum())
+        den += float(w[far].sum())
+    if den <= 0.0:
+        return None
+    return num / den
+
+
+def _orient_weak_majority_by_umbilicus(
+    signs_arr: np.ndarray,
+    z2_stats: dict[str, Any],
+    active_specs: list[TileSpec],
+    tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None],
+    umbilicus_yx: tuple[float, float] | list[list[float]] | None,
+    *,
+    side: int,
+    g_step: int,
+) -> np.ndarray:
+    """Take the global flip from the umbilicus when the tile majority is too weak to set it.
+
+    The model's raw phase grows towards the umbilicus on most tiles, so a clear tile majority
+    already stores the phase growing inward. With a weak majority the flip is chosen so the phase
+    grows inward by the radial vote instead. ``z2_stats`` records which rule set the flip.
+    """
+    z2_stats["orientation_rule"] = "tile_majority"
+    if float(z2_stats.get("majority_frac", 1.0)) >= _Z2_WEAK_MAJORITY:
+        return signs_arr
+    vote = _radial_phase_vote(active_specs, signs_arr, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step)
+    if vote is None:
+        return signs_arr
+    if vote > 0.0:
+        signs_arr = (-signs_arr).astype(np.int8)
+        vote = -vote
+    z2_stats["orientation_rule"] = "umbilicus"
+    z2_stats["radial_vote"] = float(vote)
+    return signs_arr
+
+
 def _stage2_zband_worker(
     band_z_keys: list[int],
     prev_z_key: int | None,
@@ -1368,7 +1449,7 @@ def _stage2_zband_worker(
     band_thresh_z2: float,
     align_band_thresh: float,
     min_cosine_conf: float,
-    need_auto_umb: bool,
+    collect_grad_2d: bool,
     g_step: int,
     n_bin: int,
 ) -> tuple[
@@ -1397,7 +1478,7 @@ def _stage2_zband_worker(
         else:
             re_i = im_i = sw_i = 0.0
         g2d = None
-        if need_auto_umb:
+        if collect_grad_2d:
             gm = np.hypot(gy_g, gx_g)
             m_g = fg96 & (bp96 > band_thresh_z2) & (gm > 0.02)
             w_g = np.where(m_g, bp96 * taper_96, 0.0).astype(np.float32)
@@ -1570,7 +1651,7 @@ def run_stage2_phase_sync(
                     band_thresh_z2,
                     align_band_thresh,
                     min_cosine_conf,
-                    need_auto_umb,
+                    True,
                     g_step,
                     n_bin,
                 )
@@ -1605,7 +1686,7 @@ def run_stage2_phase_sync(
             band_thresh_z2,
             align_band_thresh,
             min_cosine_conf,
-            need_auto_umb,
+            True,
             g_step,
             n_bin,
         )
@@ -1628,6 +1709,9 @@ def run_stage2_phase_sync(
         )
         if umbilicus_yx is not None:
             print(f"[Stage2 umbilicus] Helmholtz 3D curve estimated across {len(umbilicus_yx)} Z-slabs", flush=True)
+    signs_arr = _orient_weak_majority_by_umbilicus(
+        signs_arr, z2_stats, active_specs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step
+    )
     del tile_grad_2d
 
     # Per-tile band-ridge fractional phase alignment c_i in [-0.5, 0.5) so sheets sit on exact integers!
