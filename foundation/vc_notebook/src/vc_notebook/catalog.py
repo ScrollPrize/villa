@@ -253,17 +253,34 @@ class Library:
                                   question=meta.get("question", ""), summary=meta.get("summary", ""))
         self.runs.update(runs)
 
-    def comparison(self, name, key):
+    def _comparison(self, name, key):
         entry, run = self.runs[name, key]
         directory = self.root / entry.directory
         if "source" in run:
             data = json.loads(asset(directory, run["source"]).read_text(encoding="utf-8"))
         else:
             data = dict(run)
-        images = []
+        images, explicit_ids, seen_ids = [], set(), set()
         for value in data.get("images", []):
             img = {"src": value} if isinstance(value, str) else dict(value)
-            img.setdefault("label", _name(img["src"]))
+            raw_src = img["src"]
+            img.setdefault("label", _name(raw_src))
+            if "id" in img and img["id"] is not None:
+                img_id = img["id"]
+                if not isinstance(img_id, str) or not re.fullmatch(r"[\w./:-]+", img_id):
+                    raise ValueError(f"invalid image id {img_id!r}")
+                if img_id in seen_ids:
+                    raise ValueError(f"duplicate image id {img_id}")
+                explicit_ids.add(img_id)
+            else:
+                base_id = PurePosixPath(raw_src).stem or "image"
+                img_id = base_id
+                n = 2
+                while img_id in seen_ids:
+                    img_id = f"{base_id}-{n}"
+                    n += 1
+            seen_ids.add(img_id)
+            img["id"] = img_id
             for field in ("src", "preview", "original"):
                 if field in img:
                     resolved = checked(asset(directory, img[field]))
@@ -280,7 +297,10 @@ class Library:
         if not images or type(start) is not int or not 1 <= start <= len(images):
             raise ValueError("expected a nonempty image list with a valid starting tab")
         _check_grid(data)
-        return data
+        return data, explicit_ids
+
+    def comparison(self, name, key):
+        return self._comparison(name, key)[0]
 
     def validate(self, *, textures=None):
         errors = self.errors.copy()
@@ -292,9 +312,32 @@ class Library:
         for page in sorted(self.pages):
             if page.endswith(".ipynb"):
                 metadata(asset(self.root, page))
+        global_ids = {}
+        global_files = {}
         for exp, key in self.runs:
+            where = f"{exp}/{key}"
             try:
-                data = self.comparison(exp, key)
+                data, explicit_ids = self._comparison(exp, key)
+                for image in data["images"]:
+                    if image["id"] in explicit_ids:
+                        iid, lbl, ck = image["id"], image["label"], image.get("cacheKey")
+                        if iid in global_ids:
+                            prev_lbl, prev_where = global_ids[iid]
+                            if prev_lbl != lbl:
+                                raise ValueError(
+                                    f"image id {iid} has conflicting labels: {prev_lbl!r} ({prev_where}) vs {lbl!r} ({where})"
+                                )
+                        else:
+                            global_ids[iid] = (lbl, where)
+                        if ck:
+                            if ck in global_files:
+                                prev_id, prev_lbl, prev_where = global_files[ck]
+                                if prev_id != iid or prev_lbl != lbl:
+                                    raise ValueError(
+                                        f"same file has conflicting image id/label: {prev_id} {prev_lbl!r} ({prev_where}) vs {iid} {lbl!r} ({where})"
+                                    )
+                            else:
+                                global_files[ck] = (iid, lbl, where)
                 if textures is not None:
                     for image in data["images"]:
                         for name in _textures(image.get("ct") or {}):

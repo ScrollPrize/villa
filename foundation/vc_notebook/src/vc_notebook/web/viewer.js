@@ -36,7 +36,9 @@ export async function viewer(data, allowed, experiment, run) {
     const images = data.images, regions = data.regions || [];
     const canvas = $('slice'), ctx = canvas.getContext('2d', {alpha:false});
     const handlers = {draw:[], change:[], key:[]};
-    let index = clamp(Number.parseInt(params.get('tab'),10) || data.start || 1, 1, images.length)-1;
+    const imageParam = params.get('image');
+    const byImage = imageParam ? images.findIndex(im => im.id === imageParam) : -1;
+    let index = byImage >= 0 ? byImage : clamp(Number.parseInt(params.get('tab'),10) || data.start || 1, 1, images.length)-1;
     let region = regions.find(r => r.id === params.get('spot'));
     let mode = 'aligned', frame, defaults, tone, lut, pending, world = data.size;
     const camera = {x:0, y:0, zoom:1};
@@ -45,8 +47,10 @@ export async function viewer(data, allowed, experiment, run) {
     const pointers = new Map();
     const state = () => ({image:images[index], index, region, mode, tone, camera, frame});
     const change = () => {for (const fn of handlers.change) fn(state());};
+    const cleanTabLabel = img => img.id && img.label.startsWith(img.id + ' · ') ? img.label.slice(img.id.length + 3) : img.label;
     const url = () => {
         const q = new URLSearchParams({experiment:experiment.id, run:run.id, tab:index+1});
+        if (images[index]?.id) q.set('image', images[index].id);
         if (region) q.set('spot',region.id);
         history.replaceState(null,'','/view?' + q);
     };
@@ -147,7 +151,7 @@ export async function viewer(data, allowed, experiment, run) {
                     $('tabs').scrollLeft += box.left-parent.left-(parent.width-box.width)/2;
             }
         }
-        $('imageLabel').textContent = (index+1)+' · '+image.label;
+        $('imageLabel').textContent = (index+1) + (image.id ? ' · [' + image.id + '] ' : ' · ') + cleanTabLabel(image);
         $('info').textContent = image.info || '';
         $('caption').textContent = image.caption || '';
         $('original').href = image.original || image.src;
@@ -282,9 +286,17 @@ export async function viewer(data, allowed, experiment, run) {
         for (const [i, image] of images.entries()) {
             const tab = document.createElement('button');
             tab.type = 'button';
-            tab.append(Object.assign(document.createElement('kbd'),{textContent:i+1}),image.label);
+            tab.append(Object.assign(document.createElement('kbd'),{textContent:i+1}));
+            if (image.id) {
+                const badge = document.createElement('span');
+                badge.className = 'imgId';
+                badge.textContent = image.id;
+                tab.append(badge);
+                tab.dataset.imageId = image.id;
+            }
+            tab.append(cleanTabLabel(image));
             tab.setAttribute('role','tab');
-            tab.title = image.info || image.label;
+            tab.title = (image.id ? `[${image.id}] ` : '') + cleanTabLabel(image) + (image.info ? ' · ' + image.info : '');
             tab.onclick = () => choose(i);
             $('tabs').append(tab);
         }

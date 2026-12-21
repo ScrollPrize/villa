@@ -27,10 +27,10 @@ def validate(root, *, textures=None):
     return Library(root).validate(textures=textures)
 
 
-def make_server(root, *, port=8624, textures=None, extensions=None):
+def make_server(root, *, port=8624, textures=None, extensions=None, allow_exec=False, pythons=()):
     """Return a loopback-only HTTP server. Call serve_forever() to start it."""
     from .server import create_server
-    return create_server(root, port, textures, extensions or {})
+    return create_server(root, port, textures, extensions or {}, allow_exec=allow_exec, pythons=pythons)
 
 
 def main():

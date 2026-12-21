@@ -173,10 +173,10 @@ def running(root, **kwargs):
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
 
-        def get(path, status=200, *, headers=None, method="GET"):
-            conn = HTTPConnection(*server.server_address, timeout=5)
+        def get(path, status=200, *, headers=None, method="GET", body=None):
+            conn = HTTPConnection(*server.server_address, timeout=30)
             try:
-                conn.request(method, path, headers=headers or {})
+                conn.request(method, path, body=body, headers=headers or {})
                 response = conn.getresponse()
                 data = response.read()
                 assert response.status == status, (path, response.status, data[:256])
@@ -422,3 +422,158 @@ def test_uint16_pyramid_tiff_write_check_and_fast_serve(tmp_path):
         tw.write(u16[:64, :64], compression="deflate", predictor=2, photometric="minisblack")
     with pytest.raises(ValueError, match="one grayscale slice"):
         notebook.check_image(bad)
+
+
+def test_opt_in_cell_execution_security_and_jupyter_kernel(tmp_path):
+    import re
+    import sys
+
+    page = tmp_path / "experiments" / "exec-demo" / "experiment.ipynb"
+    book(
+        page,
+        metadata={"id": "exec-demo", "title": "Exec demo"},
+        cells=[
+            markdown("# Exec demo"),
+            dict(id="c1", cell_type="code", metadata={}, execution_count=None, outputs=[],
+                 source=["x = 6 * 7\n", "print('hello', x)\n"]),
+            dict(id="c2", cell_type="code", metadata={}, execution_count=None, outputs=[],
+                 source=["x + 1\n"]),
+        ],
+    )
+    (tmp_path / "NOTE.md").write_text("# Plain markdown\n")
+
+    # Default server has execution disabled
+    with running(tmp_path) as get:
+        cat = json.loads(get("/api/catalog")[1])
+        assert cat["execEnabled"] is False
+        assert json.loads(get("/api/envs")[1]) == {"enabled": False, "envs": []}
+        get("/api/exec", 501, method="POST", body=b"{}")
+
+    # With allow_exec=True, enforce CSRF token + Origin + Host and execute stateful cells
+    with running(tmp_path, allow_exec=True, pythons=[f"testpy={sys.executable}"]) as get:
+        cat = json.loads(get("/api/catalog")[1])
+        assert cat["execEnabled"] is True
+        _, html_bytes = get("/experiment/exec-demo")
+        m = re.search(r'<meta name="vc-exec-token" content="([^"]+)">', html_bytes.decode("utf-8"))
+        assert m, "Expected injected CSRF token meta tag"
+        token = m.group(1)
+
+        envs = json.loads(get("/api/envs")[1])
+        assert envs["enabled"] is True and envs["envs"]
+        env_id = envs["envs"][0]["id"]
+
+        rel = "experiments/exec-demo/experiment.ipynb"
+        payload = json.dumps({"path": rel, "cells": [1], "env": env_id, "wait": True}).encode("utf-8")
+
+        # Missing/wrong token or foreign Origin rejected with 403
+        get("/api/exec", 403, method="POST", body=payload, headers={"Content-Type": "application/json"})
+        get("/api/exec", 403, method="POST", body=payload,
+            headers={"Content-Type": "application/json", "X-VC-Token": "wrong"})
+        get("/api/exec", 403, method="POST", body=payload,
+            headers={"Content-Type": "application/json", "X-VC-Token": token, "Origin": "https://evil.example"})
+
+        # Non-notebook file rejected
+        bad_payload = json.dumps({"path": "NOTE.md", "cells": [0], "env": env_id, "wait": True}).encode("utf-8")
+        get("/api/exec", 400, method="POST", body=bad_payload,
+            headers={"Content-Type": "application/json", "X-VC-Token": token})
+
+        # Execute cell 1 then cell 2: state persists across cells
+        hdrs = {"Content-Type": "application/json", "X-VC-Token": token}
+        st1 = json.loads(get("/api/exec", 200, method="POST", body=payload, headers=hdrs)[1])
+        assert st1["running"] is False and st1["error"] is None
+
+        payload2 = json.dumps({"path": rel, "cells": [2], "env": env_id, "wait": True}).encode("utf-8")
+        st2 = json.loads(get("/api/exec", 200, method="POST", body=payload2, headers=hdrs)[1])
+        assert st2["running"] is False and st2["error"] is None
+
+        saved = json.loads(page.read_text(encoding="utf-8"))
+        assert saved["cells"][1]["execution_count"] == 1
+        assert "hello 42" in "".join(saved["cells"][1]["outputs"][0]["text"])
+        assert saved["cells"][2]["execution_count"] == 2
+        res_out = [o for o in saved["cells"][2]["outputs"] if o["output_type"] == "execute_result"]
+        assert res_out and "43" in "".join(res_out[0]["data"]["text/plain"])
+
+        rendered = json.loads(get("/api/page?" + urlencode({"path": rel}))[1])["html"]
+        assert "hello 42" in rendered and "43" in rendered and 'data-cell-index="1"' in rendered
+
+        # Restart kernel resets state so re-running cell 2 raises NameError
+        restart_body = json.dumps({"path": rel}).encode("utf-8")
+        get("/api/restart", 200, method="POST", body=restart_body, headers=hdrs)
+        get("/api/exec", 200, method="POST", body=payload2, headers=hdrs)
+        saved_after = json.loads(page.read_text(encoding="utf-8"))
+        errs = [o for o in saved_after["cells"][2]["outputs"] if o["output_type"] == "error"]
+        assert errs and errs[0]["ename"] == "NameError"
+
+
+def test_image_id_enforcement_and_cross_comparison_consistency(tmp_path):
+    import os
+
+    exp_a = tmp_path / "experiments" / "a"
+    exp_b = tmp_path / "experiments" / "b"
+    img_a = exp_a / "images" / "slice_one.png"
+    img_b = exp_b / "images" / "slice_one.png"
+    gray(img_a)
+    img_b.parent.mkdir(parents=True, exist_ok=True)
+    os.link(img_a, img_b)
+    gray(exp_a / "images" / "slice_two.png")
+
+    # Consistent explicit IDs + matching labels across hardlinked comparisons pass validate()
+    book(exp_a / "experiment.ipynb", metadata={
+        "id": "exp-a",
+        "comparisons": [{"id": "c1", "label": "A", "images": [
+            {"id": "R01", "src": "images/slice_one.png", "label": "Sharp"},
+            {"src": "images/slice_two.png", "label": "Default"},
+        ]}],
+    })
+    book(exp_b / "experiment.ipynb", metadata={
+        "id": "exp-b",
+        "comparisons": [{"id": "c2", "label": "B", "images": [
+            {"id": "R01", "src": "images/slice_one.png", "label": "Sharp"},
+        ]}],
+    })
+    notebook.validate(tmp_path)
+    from vc_notebook.catalog import Library
+    comp = Library(tmp_path).comparison("exp-a", "c1")
+    assert [im["id"] for im in comp["images"]] == ["R01", "slice_two"]
+
+    # Conflicting label for the same explicit ID fails validate()
+    book(exp_b / "experiment.ipynb", metadata={
+        "id": "exp-b",
+        "comparisons": [{"id": "c2", "label": "B", "images": [
+            {"id": "R01", "src": "images/slice_one.png", "label": "Renamed"},
+        ]}],
+    })
+    with pytest.raises(ValueError, match="conflicting labels"):
+        notebook.validate(tmp_path)
+
+    # Conflicting explicit ID for the same hardlinked file fails validate()
+    book(exp_b / "experiment.ipynb", metadata={
+        "id": "exp-b",
+        "comparisons": [{"id": "c2", "label": "B", "images": [
+            {"id": "R99", "src": "images/slice_one.png", "label": "Other"},
+        ]}],
+    })
+    with pytest.raises(ValueError, match="conflicting image id/label"):
+        notebook.validate(tmp_path)
+
+    # Duplicate explicit ID within a single comparison fails validate()
+    book(exp_b / "experiment.ipynb", metadata={"id": "exp-b"})
+    book(exp_a / "experiment.ipynb", metadata={
+        "id": "exp-a",
+        "comparisons": [{"id": "c1", "label": "A", "images": [
+            {"id": "R01", "src": "images/slice_one.png", "label": "One"},
+            {"id": "R01", "src": "images/slice_two.png", "label": "Two"},
+        ]}],
+    })
+    with pytest.raises(ValueError, match="duplicate image id"):
+        notebook.validate(tmp_path)
+
+    # Invalid whitespace ID fails validate()
+    book(exp_a / "experiment.ipynb", metadata={
+        "id": "exp-a",
+        "comparisons": [{"id": "c1", "label": "A", "images": [
+            {"id": "bad id", "src": "images/slice_one.png", "label": "One"},
+        ]}],
+    })
+    with pytest.raises(ValueError, match="invalid image id"):
+        notebook.validate(tmp_path)

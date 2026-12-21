@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 from pathlib import Path
 import re
+import secrets
 import shutil
 from threading import Lock
 from time import monotonic
@@ -124,6 +126,11 @@ class _Server(ThreadingHTTPServer):
                 self.updated = monotonic()
             return self.library
 
+    def server_close(self):
+        if getattr(self, "executor", None) is not None:
+            self.executor.shutdown_all()
+        super().server_close()
+
 
 class _Request(BaseHTTPRequestHandler):
     server_version = "vc_notebook"
@@ -182,6 +189,13 @@ class _Request(BaseHTTPRequestHandler):
         path = unquote(url.path)
         params = {k: v[0] for k, v in parse_qs(url.query, max_num_fields=24).items()}
         if path in ("/", "/view", "/notebook") or path.startswith(("/experiment/", "/read/")):
+            if self.server.executor is not None:
+                html = (WEB / "index.html").read_text(encoding="utf-8").replace(
+                    "</head>",
+                    f'  <meta name="vc-exec-token" content="{self.server.exec_token}">\n</head>',
+                    1,
+                )
+                return self.body(html, "text/html; charset=utf-8")
             return self.file(WEB / "index.html")
         if path.startswith("/web/"):
             return self.file(asset(WEB, path[5:]))
@@ -195,7 +209,19 @@ class _Request(BaseHTTPRequestHandler):
             return self.file(asset(self.server.textures, file))
         library = self.server.snapshot(refresh=path == "/api/catalog")
         if path == "/api/catalog":
-            return self.json(dict(library.index, extensions=list(self.server.extensions)))
+            return self.json(dict(library.index, extensions=list(self.server.extensions),
+                                  execEnabled=self.server.executor is not None))
+        if path == "/api/envs":
+            if self.server.executor is None:
+                return self.json({"enabled": False, "envs": []})
+            return self.json({"enabled": True, "envs": self.server.executor.env_list()})
+        if path == "/api/exec/status":
+            if self.server.executor is None:
+                return self.json({"running": False})
+            page = library.canonical(params["path"])
+            if page not in library.pages:
+                raise FileNotFoundError(page)
+            return self.json(self.server.executor.status(page))
         if path == "/api/comparison":
             return self.json(library.comparison(params["experiment"], params["run"]))
         if path in ("/api/page", "/api/revision"):
@@ -249,8 +275,53 @@ class _Request(BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def do_POST(self):
+        if self.server.executor is None:
+            return self.send_error(501, "Unsupported method ('POST')")
+        try:
+            port = self.server.server_port
+            allowed_hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+            if self.headers.get("Host", "") not in allowed_hosts:
+                return self.body("Loopback hosts only", status=403)
+            origin = self.headers.get("Origin")
+            if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+                return self.body("Loopback origin only", status=403)
+            token = self.headers.get("X-VC-Token", "")
+            if not hmac.compare_digest(token, self.server.exec_token):
+                return self.body("Invalid execution token", status=403)
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > (1 << 20):
+                return self.body("Invalid request size", status=400)
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            url = urlsplit(self.path)
+            path = unquote(url.path)
+            library = self.server.snapshot(refresh=True)
+            rel = library.canonical(str(payload.get("path", "")))
+            if rel not in library.pages:
+                raise FileNotFoundError(rel)
+            if path == "/api/exec":
+                indices = payload.get("cells")
+                if indices is None and "cell" in payload:
+                    indices = [int(payload["cell"])]
+                if not isinstance(indices, list):
+                    raise ValueError("expected cell or cells list")
+                env_id = str(payload.get("env", ""))
+                wait = bool(payload.get("wait", False))
+                return self.json(self.server.executor.run_cells(rel, [int(i) for i in indices], env_id, wait=wait))
+            if path == "/api/interrupt":
+                return self.json(self.server.executor.interrupt(rel))
+            if path == "/api/restart":
+                return self.json(self.server.executor.restart(rel))
+            raise FileNotFoundError
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        except (FileNotFoundError, NotADirectoryError, PermissionError, KeyError):
+            self.body("Not found", status=404)
+        except (TypeError, ValueError, RuntimeError, AttributeError, OSError, json.JSONDecodeError) as exc:
+            self.body(str(exc), status=400)
 
-def create_server(root, port, textures, extensions):
+
+def create_server(root, port, textures, extensions, *, allow_exec=False, pythons=()):
     try:
         import markdown_it  # noqa: F401
         import pygments  # noqa: F401
@@ -271,6 +342,13 @@ def create_server(root, port, textures, extensions):
     server.lock = Lock()
     server.raster_cache = _RasterCache()
     server.updated = monotonic()
+    if allow_exec:
+        from .kernel import ExecutionManager
+        server.executor = ExecutionManager(library.root, pythons)
+        server.exec_token = secrets.token_urlsafe(32)
+    else:
+        server.executor = None
+        server.exec_token = ""
     return server
 
 
@@ -282,6 +360,10 @@ def main():
     parser.add_argument("--textures", type=Path, help="dedicated directory of CT .bin tiles and PNG overlays")
     parser.add_argument("--extension", metavar="NAME=FILE", action="append", default=[],
                         help="explicitly trust a local JavaScript module for custom controls")
+    parser.add_argument("--allow-exec", action="store_true",
+                        help="enable opt-in loopback cell execution via a selected Python/Jupyter environment")
+    parser.add_argument("--python", metavar="[LABEL=]PATH", action="append", default=[],
+                        help="register an extra Python executable in the execution environment selector")
     args = parser.parse_args()
     try:
         if args.check:
@@ -289,8 +371,10 @@ def main():
             library.validate(textures=args.textures)
             print(f"Validated {len(library.entries)} experiments and {len(library.runs)} comparisons.")
             return
-        with create_server(args.root, args.port, args.textures, dict(x.split("=", 1) for x in args.extension)) as server:
-            print(f"Notebook at http://127.0.0.1:{server.server_port}/notebook", flush=True)
+        with create_server(args.root, args.port, args.textures, dict(x.split("=", 1) for x in args.extension),
+                           allow_exec=args.allow_exec, pythons=args.python) as server:
+            mode = " (execution enabled)" if args.allow_exec else ""
+            print(f"Notebook at http://127.0.0.1:{server.server_port}/notebook{mode}", flush=True)
             server.serve_forever()
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))

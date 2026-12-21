@@ -19,7 +19,9 @@ const familyUrl = (id, search = '', sort = '') => {
 };
 const element = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
 const plural = (n, noun) => n + ' ' + noun + (n === 1 ? '' : 's');
+const execToken = document.querySelector('meta[name="vc-exec-token"]')?.content || '';
 let catalog, active, showingViewer, displayed, page, currentRun, version;
+let execEnvs = [], execState = {running:false}, execTimer = null;
 
 function notice(message) {
     $('notice').textContent = message;
@@ -30,6 +32,141 @@ async function request(path, params = {}) {
     const response = await fetch('/api/' + path + '?' + new URLSearchParams(params));
     if (!response.ok) throw Error(await response.text());
     return response.json();
+}
+
+async function postExec(endpoint, payload) {
+    const response = await fetch('/api/' + endpoint, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-VC-Token': execToken},
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw Error(await response.text());
+    return response.json();
+}
+
+function updateExecUI() {
+    const enabled = !!(catalog?.execEnabled && execToken && page?.endsWith('.ipynb'));
+    const box = $('execBox');
+    if (!box) return;
+    box.hidden = !enabled;
+    if (!enabled) return;
+    const running = !!execState.running;
+    const busyCell = running ? execState.cell_index : null;
+    $('runAll').disabled = running || !execEnvs.length;
+    $('stopKernel').hidden = !running;
+    $('restartKernel').disabled = !execEnvs.length;
+    $('envSelect').disabled = running;
+    const status = $('execStatus');
+    status.className = running ? 'running' : (execState.error ? 'error' : '');
+    if (running) {
+        status.textContent = busyCell != null ? `Running cell ${busyCell + 1}…` : 'Starting kernel…';
+    } else if (execState.error) {
+        status.textContent = 'Error: ' + execState.error;
+    } else if (execState.active_env) {
+        const env = execEnvs.find(e => e.id === execState.active_env);
+        status.textContent = env ? 'Kernel ready · ' + env.kind : 'Kernel ready';
+    } else {
+        status.textContent = execEnvs.length ? 'Kernel idle' : 'No Python env found';
+    }
+    for (const sec of $('document').querySelectorAll('section.cell.code')) {
+        const idx = Number(sec.dataset.cellIndex);
+        const isThis = running && busyCell === idx;
+        sec.classList.toggle('running', isThis);
+        const btn = sec.querySelector('.cellRun');
+        if (btn) {
+            btn.disabled = running || !execEnvs.length;
+            btn.textContent = isThis ? 'Running…' : '▶ Run';
+        }
+    }
+}
+
+function wireCellRunButtons() {
+    if (!(catalog?.execEnabled && execToken && page?.endsWith('.ipynb'))) return;
+    for (const sec of $('document').querySelectorAll('section.cell.code')) {
+        const input = sec.querySelector('.input');
+        const idx = Number(sec.dataset.cellIndex);
+        if (!input || Number.isNaN(idx) || input.querySelector('.cellRun')) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cellRun';
+        btn.textContent = '▶ Run';
+        btn.title = 'Run this code cell';
+        btn.onclick = () => runCells([idx]);
+        input.append(btn);
+    }
+    updateExecUI();
+}
+
+async function pollExec() {
+    if (execTimer) { clearTimeout(execTimer); execTimer = null; }
+    if (!(catalog?.execEnabled && execToken && page?.endsWith('.ipynb'))) return;
+    try {
+        const wasRunning = !!execState.running;
+        execState = await request('exec/status', {path: page});
+        updateExecUI();
+        const rev = await request('revision', {path: page});
+        if (rev !== version) await renderPage(true);
+        if (execState.running) {
+            execTimer = setTimeout(pollExec, 500);
+        } else if (wasRunning) {
+            // One final refresh to guarantee last output flush is rendered.
+            const finalRev = await request('revision', {path: page});
+            if (finalRev !== version) await renderPage(true);
+        }
+    } catch (e) {
+        notice(e.message);
+    }
+}
+
+async function runCells(indices) {
+    if (!page || !indices.length) return;
+    const env = $('envSelect').value;
+    try {
+        notice('');
+        execState = await postExec('exec', {path: page, cells: indices, env});
+        updateExecUI();
+        pollExec();
+    } catch (e) {
+        notice(e.message);
+    }
+}
+
+async function initExec() {
+    if (!(catalog?.execEnabled && execToken)) return;
+    try {
+        const info = await request('envs');
+        execEnvs = info.envs || [];
+        const sel = $('envSelect');
+        sel.replaceChildren(...execEnvs.map(e => {
+            const opt = new Option(e.label, e.id);
+            opt.title = e.python;
+            return opt;
+        }));
+        const saved = localStorage.getItem('vc_notebook_env');
+        if (saved && execEnvs.some(e => e.id === saved)) sel.value = saved;
+        else if (execEnvs.length) sel.value = execEnvs[0].id;
+        sel.onchange = () => localStorage.setItem('vc_notebook_env', sel.value);
+        $('runAll').onclick = () => {
+            const indices = [...$('document').querySelectorAll('section.cell.code')]
+                .map(s => Number(s.dataset.cellIndex))
+                .filter(n => !Number.isNaN(n));
+            runCells(indices);
+        };
+        $('stopKernel').onclick = async () => {
+            try {
+                execState = await postExec('interrupt', {path: page});
+                updateExecUI();
+            } catch (e) { notice(e.message); }
+        };
+        $('restartKernel').onclick = async () => {
+            try {
+                execState = await postExec('restart', {path: page});
+                updateExecUI();
+            } catch (e) { notice(e.message); }
+        };
+    } catch (e) {
+        notice(e.message);
+    }
 }
 
 function menu() {
@@ -263,6 +400,7 @@ async function renderPage(refresh = false) {
         }
         $('download').textContent = 'Download ' + page.split('.').pop() + ' ↓';
         $('download').href = assetLink(page);
+        wireCellRunButtons();
     } else {
         const h1 = document.createElement('h1');
         h1.textContent = active?.title || catalog.title;
@@ -384,7 +522,9 @@ async function start() {
         browse();
         displayed = true;
     } else {
+        await initExec();
         await renderPage();
+        if (catalog?.execEnabled && execToken && page?.endsWith('.ipynb')) pollExec();
     }
     setTimeout(followSaves, 2500);
 }

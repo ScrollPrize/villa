@@ -17,6 +17,19 @@ python -m vc_notebook ./study --check
 python -m vc_notebook ./study --port 8624
 ```
 
+To enable opt-in cell execution in the notebook reader using local Python/Jupyter environments,
+pass `--allow-exec` (and optionally `--python [LABEL=]PATH` for extra interpreters):
+
+```sh
+python -m vc_notebook ./study --port 8624 --allow-exec
+```
+
+Without `--allow-exec`, the server remains strictly read-only (`POST` returns `501`). When enabled,
+the server discovers local `.venv`/`venv` interpreters and registered Jupyter kernelspecs, runs
+environments with `ipykernel` through a full Jupyter kernel (falling back to a stateful Python
+worker otherwise), persists cell outputs atomically back into `.ipynb`, and enforces loopback
+`Host`, loopback `Origin`, and a per-startup CSRF token (`X-VC-Token`).
+
 Open [the index](http://127.0.0.1:8624/notebook). The reader links to the comparison viewer and
 back to the selected experiment. The server polls for saved changes while the page is visible.
 Any explicitly registered extension runs with access to the same local server. Use a dedicated
@@ -151,7 +164,11 @@ Otherwise the viewer uses the last modification time. Each experiment ID must be
 The example assumes both slices have been saved. Alternatively, put the comparison body
 (`images`, `window`, `regions`, optional `table` and `extensions`) in `results/slices.json` and
 use `{"id":"slices","label":"Input and filtered slice","source":"results/slices.json"}`.
-All image paths are relative to the experiment directory. The optional `original` field selects
+All image paths are relative to the experiment directory. Each image may declare a stable `"id"`
+(defaulting to the file stem); `vc_notebook --check` rejects duplicate IDs within a comparison,
+conflicting labels for the same explicit ID across comparisons, and conflicting explicit IDs on
+the same hardlinked file. The viewer shows each image's ID badge on its tab and supports `?image=ID`
+URL links. The optional `original` field selects
 a separate download, for example the original TIFF behind a PNG. The optional `start` field
 selects a one-based tab. A region's box is center x, center y, width and height in comparison
 coordinates. By default one unit is one pixel. For registered grids use `size: [width, height]`

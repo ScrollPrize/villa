@@ -12,6 +12,7 @@ dependencies = ["numpy>=1.24", "vc-reader", "markdown-it-py>=3", "pygments>=2.16
 
 [project.optional-dependencies]
 test = ["pytest", "tifffile"]
+jupyter = ["jupyter_client>=8", "ipykernel>=6"]
 
 [project.scripts]
 vc_notebook = "vc_notebook:main"

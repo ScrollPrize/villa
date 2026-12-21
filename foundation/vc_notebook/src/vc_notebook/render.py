@@ -183,7 +183,7 @@ class Document:
         else:
             content = _pre(text)
         key = escape(str(cell.get("id", i)))
-        return f'<section class="cell {kind}" data-cell="{key}">{content}</section>'
+        return f'<section class="cell {kind}" data-cell="{key}" data-cell-index="{i}">{content}</section>'
 
     def render(self):
         if self.name not in self.library.pages:
