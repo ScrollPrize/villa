@@ -301,3 +301,35 @@ def test_without_an_umbilicus_rays_keep_their_exported_orientation(tmp_path):
 
     torch.testing.assert_close(store.orientation, torch.tensor([1.0, 1.0]))
     assert store.num_inward_rays == 0
+
+
+def test_cpu_cartesian_flow_skips_only_masked_pairs_and_preserves_gradients():
+    from flow_fields import CartesianFlowField
+    from transforms import IntegratedFlowDiffeomorphism
+    from winding_supervision import _transform_pairs
+
+    def run(recording):
+        field = CartesianFlowField((6, 6, 6), spatial_scale_factor=2)
+        with torch.no_grad():
+            field.flows[1].fill_(0.003)
+        flow = IntegratedFlowDiffeomorphism(
+            field, torch.zeros(3), torch.full((3,), 10.), 2, "rk4")
+        transform = torch.distributions.ComposeTransform([flow.inv])
+        points = torch.arange(24).reshape(4, 2, 3).float() / 4
+        points[1, 1, 0] = 6  # upper boundary is excluded, lower included
+        points.requires_grad_()
+        shell = torch.tensor([True, True, False, True])
+        with patch("winding_supervision.diagnostics_enabled", return_value=recording), \
+                patch.object(flow, "_inverse", wraps=flow._inverse) as inverse:
+            out = _transform_pairs(transform, points, shell, 0, 6)
+        valid = out.reshape(4, 2, 3)[[0, 3]]
+        valid.square().sum().backward()
+        field.apply_accumulated_field_grad()
+        return len(inverse.call_args.args[0]), valid, points.grad, *(
+            p.grad for p in field.parameters())
+
+    full, *expected = run(recording=True)
+    packed, *actual = run(recording=False)
+    assert (full, packed) == (8, 4)
+    for a, b in zip(expected, actual, strict=True):
+        assert torch.isfinite(a).all() and torch.equal(a, b)

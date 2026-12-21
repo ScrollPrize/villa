@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from loss_maps import record_loss_samples
+from loss_maps import diagnostics_enabled, record_loss_samples
 from sample_spiral import get_theta_and_radii, unwrap_shifted_radii
 
 
@@ -325,6 +325,41 @@ def _metrics(name, residual, valid):
     return result
 
 
+def _transform_pairs(transform, points, shell_valid, z_begin, z_end):
+    """Skip inverse flow only for pairs the loss will necessarily mask."""
+    x = points.reshape(-1, 3)
+    if (x.device.type != "cpu" or x.dtype != torch.float32
+            or diagnostics_enabled()
+            or type(transform) is not torch.distributions.ComposeTransform):
+        return transform(x)
+
+    z = points[..., 0]
+    in_range = ((z >= float(z_begin)) & (z < float(z_end))).all(dim=-1)
+    keep = (shell_valid & in_range).nonzero(as_tuple=True)[0]
+    # Keep the zero-gradient graph on empty draws. Avoid packing dense draws.
+    if (not len(keep) or len(keep) > 0.75 * len(points)
+            or not torch.isfinite(points).all()):
+        return transform(x)
+
+    from flow_fields import CartesianFlowField
+    from transforms import IntegratedFlowDiffeomorphism
+
+    # The Cartesian flow is pointwise. Keep the gap layer and all reductions
+    # full-sized, in draw order, to preserve FP32 accumulation order.
+    for part in transform.parts:
+        if (type(part.inv) is IntegratedFlowDiffeomorphism
+                and type(part.inv.flow_field) is CartesianFlowField):
+            pairs = x.reshape(-1, 2, 3)
+            moved = part(pairs.index_select(0, keep).flatten(0, 1))
+            # Fill excluded pairs away from the polar singularity.
+            restored = torch.ones_like(pairs)
+            restored.index_copy_(0, keep, moved.view(-1, 2, 3))
+            x = restored.flatten(0, 1)
+        else:
+            x = part(x)
+    return x
+
+
 def get_winding_inference_losses(
     slice_to_spiral_transform,
     dr_per_winding,
@@ -366,8 +401,9 @@ def get_winding_inference_losses(
         shell_map.lookup(all_points)
     shell_pair_valid = (
         shell_valid & (sample_radius <= shell_radius)).all(dim=-1)
-    spiral = slice_to_spiral_transform(
-        all_points.reshape(-1, 3)).reshape(-1, 2, 3)
+    spiral = _transform_pairs(
+        slice_to_spiral_transform, all_points, shell_pair_valid,
+        z_begin, z_end).reshape(-1, 2, 3)
     losses = {}
     metrics = {}
     cursor = 0
