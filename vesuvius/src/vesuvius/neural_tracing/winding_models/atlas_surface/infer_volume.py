@@ -7,7 +7,7 @@ Produces, in the exact voxel coordinate space of the requested input pyramid lev
                             (Q_zz, Q_yy, Q_zy, Q_zx, Q_yx), full unmasked field inside ct > 0
   - ``fields.zarr/phase`` : (D, H, W) float32 (or float16) globally Z_2 sign-synced & offset-synced
                             continuous phase field, full unmasked field inside ct > 0, growing towards the
-                            umbilicus (see _orient_tile_sets)
+                            umbilicus (see _tile_set_flips)
   - ``tifxyz/...``        : per-cube structured tifxyz surfaces for every integer wrap phi == k,
                             extracted via fold-safe multi-branch slice-contour tracking with a
                             ``band.tif`` confidence channel and ``meta.json`` metadata.
@@ -77,11 +77,11 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     _linked_tiles,
-    _orient_tile_sets,
     _raised_cosine_taper_3d,
     _segment_crosses_radial_branch_cut,
     _solve_z2_from_edges,
     _tile_overlap_slices,
+    _tile_set_flips,
     _weighted_huber_offset,
     extract_cube_sheet_surfaces,
 )
@@ -1659,8 +1659,7 @@ def run_stage2_phase_sync(
         raw_pair_edges.extend(lr)
 
     # Pass 2A: Solve global Z_2 signs
-    links = [(e[2], e[3]) for e in raw_pair_edges]
-    signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges, links)
+    signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges)
 
     # Automatic 2D FFT Helmholtz umbilicus estimation from branch-cut-free sign-synced tile gradients
     if need_auto_umb:
@@ -1669,10 +1668,9 @@ def run_stage2_phase_sync(
         )
         if umbilicus_yx is not None:
             print(f"[Stage2 umbilicus] Helmholtz 3D curve estimated across {len(umbilicus_yx)} Z-slabs", flush=True)
+    radial = None
     if umbilicus_yx is not None:
         radial = _tile_radial_votes(active_specs, tile_grad_2d, umbilicus_yx, side=side, g_step=g_step)
-        signs_arr, orient_stats = _orient_tile_sets(signs_arr, _linked_tiles(n_act, links), radial)
-        z2_stats.update(orient_stats)
     del tile_grad_2d
 
     # Per-tile band-ridge fractional phase alignment c_i in [-0.5, 0.5) so sheets sit on exact integers!
@@ -1819,6 +1817,14 @@ def run_stage2_phase_sync(
         f"c_global={c_global:+.4f} circ_R={circ_r:.4f} ({time.time() - t0:.1f}s)",
         flush=True,
     )
+
+    # The solve leaves every set of overlapping tiles free to flip. Only now, with the umbilicus, the branch cut and the
+    # rounding to integers settled, whole sets are reflected, so each set is stored as solved or exactly mirrored.
+    # The writer adds c_global to every offset, hence the 2 c_global.
+    flips, orient_stats = _tile_set_flips(signs_arr, _linked_tiles(n_act, [(e[2], e[3]) for e in raw_pair_edges]), radial)
+    signs_arr = signs_arr * flips
+    offsets_arr = np.where(flips < 0, -offsets_arr - 2.0 * c_global, offsets_arr)
+    z2_stats.update(orient_stats)
 
     return {
         "active_tile_ids": [sp.idx for sp in active_specs],

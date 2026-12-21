@@ -844,3 +844,62 @@ def test_stage2_phase_grows_towards_the_umbilicus(tmp_path, raw, side_x, flat):
         for t in range(len(raw))
     ]
     assert np.ptp(shift) < 0.1, shift
+
+
+def _two_slab_scroll(raw):
+    """Cached 3 by 3 tiles of two far apart Z slabs of a round scroll, tile t written in the direction raw[t]."""
+    s2, step = 96, 77
+    _, yy, xx = np.meshgrid(np.arange(s2), np.arange(s2), np.arange(s2), indexing="ij")
+    specs, tiles = [], []
+    for t, s in enumerate(raw):
+        i, j = divmod(t % 9, 3)
+        phi = 20.0 - 0.12 * np.hypot(yy + step * i - 125.0, xx + step * j - 125.0)
+        tiles.append((phi, s, 0.0))
+        specs.append(((5 * (t // 9), i, j), (1000 * (t // 9), 2 * step * i, 2 * step * j)))
+    return specs, tiles
+
+
+def _two_ramp_rows(raw):
+    """Cached tiles of two far apart rows of three, one ramp each, with the band of each last tile 0.3 wraps off."""
+    s2, step = 96, 77
+    _, yy, xx = np.meshgrid(np.arange(s2), np.arange(s2), np.arange(s2), indexing="ij")
+    specs, tiles = [], []
+    for t, s in enumerate(raw):
+        i = t % 3
+        tiles.append((0.11 * (xx + step * i) + 0.02 * yy + 0.3, s, 0.3 if i == 2 else 0.0))
+        specs.append(((5 * (t // 3), 0, i), (1000 * (t // 3), 0, 2 * step * i)))
+    return specs, tiles
+
+
+@pytest.mark.parametrize(
+    "crop, raw, umbilicus",
+    [
+        (_two_slab_scroll, [1] + [-1] * 8 + [1] * 9, None),
+        (_two_ramp_rows, [1, 1, 1, -1, -1, -1], (96.0, 1e5)),
+        (_two_ramp_rows, [1, 1, 1, 1, -1, 1], (96.0, -1e5)),
+    ],
+)
+def test_stage2_orients_a_set_without_changing_the_solve(tmp_path, monkeypatch, crop, raw, umbilicus):
+    # turning one set must not move the umbilicus estimate, the branch cut or the rounded offsets of any set
+    specs = []
+    for t, ((grid, origin), (phi, s, ridge)) in enumerate(zip(*crop(raw))):
+        band = np.exp(-0.5 * ((phi - ridge - np.round(phi - ridge)) / 0.1) ** 2) * 255.0
+        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", (s * phi + 1.7 * t).astype(np.float32), band, np.ones(phi.shape, bool))
+        specs.append(IV.TileSpec(idx=t, grid_zyx=grid, origin_zyx=origin, valid_shape_zyx=(192, 192, 192)))
+    kw = dict(side=192, overlap=38, umbilicus_yx=umbilicus, sync_workers=1)
+    out = IV.run_stage2_phase_sync(specs, tmp_path, **kw)
+    monkeypatch.setattr(IV, "_tile_set_flips", lambda signs, sets, radial=None: (np.ones(len(signs), np.int8), {}))
+    solved = IV.run_stage2_phase_sync(specs, tmp_path, **kw)
+    assert out["umbilicus_curve"] == solved["umbilicus_curve"] and out["offset_stats"] == solved["offset_stats"]
+
+    def written(sync):
+        # sign and offset the writer applies to each tile
+        ids = [str(t) for t in range(len(raw))]
+        return np.array([sync["signs"][t] for t in ids]), np.array([sync["offsets"][t] + sync["c_global"] for t in ids])
+
+    (signs, offsets), (signs0, offsets0) = written(out), written(solved)
+    flips = (signs * signs0).reshape(2, -1)
+    assert np.all(flips == flips[:, :1])  # one flip per set
+    assert offsets == pytest.approx(signs * signs0 * offsets0, abs=1e-12)
+    # raw is the direction towards the axis for the slabs and along x for the rows, so every tile ends inward
+    assert np.array_equal(signs * np.array(raw), np.full(len(raw), -1 if umbilicus and umbilicus[1] < 0 else 1))

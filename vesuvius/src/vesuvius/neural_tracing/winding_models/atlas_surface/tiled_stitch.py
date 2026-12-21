@@ -352,76 +352,11 @@ def _tile_overlap_slices(
     return si, sj
 
 
-def _overlap_weight(
-    ti: dict, tj: dict, sl_i: tuple[slice, ...], sl_j: tuple[slice, ...], taper_i: np.ndarray, taper_j: np.ndarray
-) -> np.ndarray:
-    """Taper weight of the overlap of two tiles inside both foregrounds. The offset solve uses sums of 4 or more."""
-    w = taper_i[sl_i] * taper_j[sl_j]
-    if "fg_96" in ti and "fg_96" in tj:
-        w = w * (ti["fg_96"][sl_i] & tj["fg_96"][sl_j]).astype(np.float32)
-    return w
-
-
-# Mean cosine between a tile set's phase gradient and the direction away from the umbilicus that decides its flip.
-_ORIENT_MIN_COSINE = 0.25
-
-
-def _linked_tiles(n: int, pairs: list[tuple[int, int]]) -> np.ndarray:
-    """Label per tile of the set it belongs to when the tile ``pairs`` are the links."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    ij = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
-    graph = coo_matrix((np.ones(len(ij)), (ij[:, 0], ij[:, 1])), shape=(n, n))
-    return connected_components(graph, directed=False)[1]
-
-
-def _orient_tile_sets(
-    signs: np.ndarray,
-    sets: np.ndarray,
-    radial: tuple[np.ndarray, np.ndarray] | None = None,
-) -> tuple[np.ndarray, dict]:
-    """Choose the one flip every linked set of tiles (``sets``, see _linked_tiles) is free to take.
-
-    A set turns only as a whole, so the relative signs of its tiles and the offsets between them stay as solved.
-    Its phase is made to grow towards the umbilicus, the way the model writes most tiles, when its radial vote
-    is clear (_ORIENT_MIN_COSINE or more). Otherwise it takes the direction most of its tiles were written in, and
-    a tie keeps the flip of the solve.
-
-    ``radial`` holds, per tile, the outward component of its phase gradient as written and the weight behind it
-    (see _tile_radial_votes in infer_volume). Their ratio over a set is its radial vote.
-    """
-    signs = np.asarray(signs, dtype=np.int8)
-    k = int(sets.max()) + 1 if len(sets) else 0
-    size = np.bincount(sets, minlength=k)
-    lead = np.bincount(sets, weights=signs, minlength=k)
-    flip = np.where(lead < 0, -1, 1)
-    vote = np.zeros(k)
-    if radial is not None:
-        weight = np.bincount(sets, weights=radial[1], minlength=k)
-        vote = np.bincount(sets, weights=signs * radial[0], minlength=k) / np.maximum(weight, 1e-12)
-        flip = np.where(np.abs(vote) >= _ORIENT_MIN_COSINE, np.where(vote > 0, -1, 1), flip)
-    signs = (signs * flip[sets]).astype(np.int8)
-    stats: dict = {"tile_sets": k, "majority_frac": float((signs > 0).mean()) if len(signs) else 1.0}
-    if k:
-        big = int(size.argmax())
-        by_vote = abs(vote[big]) >= _ORIENT_MIN_COSINE
-        stats["orientation_rule"] = "umbilicus" if by_vote else "tile_majority"
-        if radial is not None:
-            stats["radial_vote"] = float(vote[big] * flip[big])
-    return signs, stats
-
-
 def _solve_z2_from_edges(
     n: int,
     edges: list[tuple[int, int, int, float]],
-    links: list[tuple[int, int]] = (),
 ) -> tuple[np.ndarray, dict]:
-    """Solve global per-tile signs `sigma_i in {+1, -1}` from weighted pairwise sign edges `(i, j, s_ij, w)`.
-
-    ``links`` are the tile pairs whose overlap carries an offset, with or without a sign edge. Tiles joined by edges
-    or links are oriented as one set (see _orient_tile_sets).
-    """
+    """Solve global per-tile signs `sigma_i in {+1, -1}` from weighted pairwise sign edges `(i, j, s_ij, w)`."""
     if n <= 1:
         return np.ones((n,), dtype=np.int8), {"edges": 0, "frustrated": 0, "frustrated_frac": 0.0}
 
@@ -468,16 +403,11 @@ def _solve_z2_from_edges(
         if not flipped:
             break
 
-    # The solve leaves one free flip per set of linked tiles and takes it from whichever tile the set starts at, so
-    # without this two runs over different crops or tile orders can write opposite phase directions.
-    signs, orient_stats = _orient_tile_sets(signs, _linked_tiles(n, [e[:2] for e in edges] + list(links)))
-
     frustrated = sum(1 for i, j, s_ij, _ in edges if int(signs[i]) * int(signs[j]) != s_ij)
     return signs, {
         "edges": len(edges),
         "frustrated": int(frustrated),
         "frustrated_frac": float(frustrated) / max(len(edges), 1),
-        **orient_stats,
     }
 
 
@@ -533,7 +463,6 @@ def solve_z2_tile_signs(
         tapers.append(_raised_cosine_taper_3d(phi.shape, margin=taper_margin_96))
 
     edges: list[tuple[int, int, int, float]] = []  # (i, j, s_ij, weight)
-    links: list[tuple[int, int]] = []
     for i in range(n):
         oi = tuple(int(v) for v in tiles[i]["origin_96_zyx"])
         si_shape = tiles[i]["phi_96"].shape
@@ -544,8 +473,6 @@ def solve_z2_tile_signs(
             if ov is None:
                 continue
             sl_i, sl_j = ov
-            if float(_overlap_weight(tiles[i], tiles[j], sl_i, sl_j, tapers[i], tapers[j]).sum()) >= 4.0:
-                links.append((i, j))
             bi = np.asarray(tiles[i]["band_96"][sl_i], dtype=np.float32)
             bj = np.asarray(tiles[j]["band_96"][sl_j], dtype=np.float32)
             w = ((bi > float(band_thresh)) & (bj > float(band_thresh))).astype(np.float32)
@@ -563,7 +490,7 @@ def solve_z2_tile_signs(
                 s_ij = 1 if signed_sum >= 0.0 else -1
                 edges.append((i, j, s_ij, abs(signed_sum)))
 
-    return _solve_z2_from_edges(n, edges, links)
+    return _solve_z2_from_edges(n, edges)
 
 
 def solve_tile_phase_offsets(
@@ -609,7 +536,9 @@ def solve_tile_phase_offsets(
             if ov is None:
                 continue
             sl_i, sl_j = ov
-            w = _overlap_weight(tiles[i], tiles[j], sl_i, sl_j, tapers[i], tapers[j])
+            w = tapers[i][sl_i] * tapers[j][sl_j]
+            if "fg_96" in tiles[i] and "fg_96" in tiles[j]:
+                w = w * (tiles[i]["fg_96"][sl_i] & tiles[j]["fg_96"][sl_j]).astype(np.float32)
             w_sum = float(w.sum())
             if w_sum < 4.0:
                 continue
@@ -650,6 +579,78 @@ def solve_tile_phase_offsets(
     }
 
 
+# Mean cosine between a tile set's phase gradient and the direction away from the umbilicus that decides its flip.
+_ORIENT_MIN_COSINE = 0.25
+
+
+def _linked_tiles(n: int, pairs: list[tuple[int, int]]) -> np.ndarray:
+    """Label per tile of the set it belongs to when the tile ``pairs`` are the links."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    ij = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    graph = coo_matrix((np.ones(len(ij)), (ij[:, 0], ij[:, 1])), shape=(n, n))
+    return connected_components(graph, directed=False)[1]
+
+
+def _tile_set_flips(
+    signs: np.ndarray,
+    sets: np.ndarray,
+    radial: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Flip (+1 or -1) per tile that orients every linked set of tiles (``sets``, see _linked_tiles) as a whole.
+
+    The sign and offset solves leave each set one free flip, which they take from the tile the set starts at. Here the
+    phase of a set is made to grow towards the umbilicus, the way the model writes most tiles, when its radial vote
+    is clear (_ORIENT_MIN_COSINE or more). Otherwise the set takes the direction most of its tiles were written in,
+    and a tie keeps the flip of the solve.
+
+    ``radial`` holds, per tile, the outward component of its phase gradient as written and the weight behind it
+    (see _tile_radial_votes in infer_volume). Their ratio over a set is its radial vote.
+    """
+    k = int(sets.max()) + 1 if len(sets) else 0
+    size = np.bincount(sets, minlength=k)
+    lead = np.bincount(sets, weights=signs, minlength=k)
+    flip = np.where(lead < 0, -1, 1)
+    vote = np.zeros(k)
+    if radial is not None:
+        weight = np.bincount(sets, weights=radial[1], minlength=k)
+        vote = np.bincount(sets, weights=signs * radial[0], minlength=k) / np.maximum(weight, 1e-12)
+        flip = np.where(np.abs(vote) >= _ORIENT_MIN_COSINE, np.where(vote > 0, -1, 1), flip)
+    flips = flip[sets].astype(np.int8)
+    stats: dict = {"tile_sets": k, "majority_frac": float((signs * flips > 0).mean()) if len(signs) else 1.0}
+    if k:
+        big = int(size.argmax())
+        by_vote = abs(vote[big]) >= _ORIENT_MIN_COSINE
+        stats["orientation_rule"] = "umbilicus" if by_vote else "tile_majority"
+        if radial is not None:
+            stats["radial_vote"] = float(vote[big] * flip[big])
+    return flips, stats
+
+
+def _usable_overlaps(tiles: list[dict], *, band_thresh: float, taper_margin_96: int) -> list[tuple[int, int]]:
+    """Pairs of tiles tied by the offset solve (4 or more of tapered joint foreground) or by the sign solve (band)."""
+    tapers = [_raised_cosine_taper_3d(t["phi_96"].shape, margin=taper_margin_96) for t in tiles]
+    pairs = []
+    for i, ti in enumerate(tiles):
+        for j in range(i + 1, len(tiles)):
+            tj = tiles[j]
+            ov = _tile_overlap_slices(
+                tuple(int(v) for v in ti["origin_96_zyx"]), ti["phi_96"].shape,
+                tuple(int(v) for v in tj["origin_96_zyx"]), tj["phi_96"].shape,
+            )
+            if ov is None:
+                continue
+            sl_i, sl_j = ov
+            w = tapers[i][sl_i] * tapers[j][sl_j]
+            if "fg_96" in ti and "fg_96" in tj:
+                band = (ti["band_96"][sl_i] > band_thresh) & (tj["band_96"][sl_j] > band_thresh)
+                w = w * ((ti["fg_96"][sl_i] & tj["fg_96"][sl_j]) | band)
+            if float(w.sum()) >= 4.0:
+                pairs.append((i, j))
+    return pairs
+
+
 def stitch_tiles_volume(
     tiles: list[dict],
     *,
@@ -675,6 +676,11 @@ def stitch_tiles_volume(
         umbilicus_96_yx=umbilicus_96_yx,
         branch_cut_angle_rad=branch_cut_angle_rad,
     )
+    # reflect whole sets of overlapping tiles, so the relative signs and offsets stay the ones just solved
+    links = _usable_overlaps(tiles, band_thresh=band_thresh_z2, taper_margin_96=taper_margin_96)
+    flips, orient_stats = _tile_set_flips(signs, _linked_tiles(len(tiles), links))
+    signs, offsets = signs * flips, offsets * flips
+    z2_stats.update(orient_stats)
 
     mins = np.min([t["origin_96_zyx"] for t in tiles], axis=0).astype(np.int64)
     maxs = np.max(

@@ -1,20 +1,16 @@
 import numpy as np
 import pytest
 
+from vesuvius.neural_tracing.winding_models.atlas_surface import tiled_stitch
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     _linked_tiles,
-    _orient_tile_sets,
     _solve_z2_from_edges,
+    _tile_set_flips,
     stitch_tiles_volume,
 )
 
 
-def _agreeing_edges(raw, pairs, rng):
-    """Sign edges over ``pairs`` that agree with the direction each tile was written in."""
-    return [(int(i), int(j), int(raw[i] * raw[j]), float(rng.random() + 0.1)) for i, j in pairs]
-
-
-def test_z2_orientation_does_not_depend_on_tile_order():
+def test_orientation_does_not_depend_on_tile_order():
     rng = np.random.default_rng(0)
     n = 40
     raw = np.ones(n, dtype=np.int64)
@@ -23,49 +19,29 @@ def test_z2_orientation_does_not_depend_on_tile_order():
     for _ in range(20):
         order = rng.permutation(n)  # tile order[k] of the crop is tile k of the solve
         place = np.argsort(order)
-        signs, stats = _solve_z2_from_edges(n, _agreeing_edges(raw[order], place[pairs], rng))
-        assert stats["frustrated"] == 0
+        edges = [(int(place[i]), int(place[j]), int(raw[i] * raw[j]), float(rng.random() + 0.1)) for i, j in pairs]
+        signs, _ = _solve_z2_from_edges(n, edges)
+        flips, stats = _tile_set_flips(signs, _linked_tiles(n, [e[:2] for e in edges]))
         # every tile ends the way most tiles were written, whichever tile the solve started from
-        assert np.array_equal(signs[place], raw)
+        assert np.array_equal((signs * flips)[place], raw)
         assert stats["majority_frac"] == 0.75 and stats["orientation_rule"] == "tile_majority"
 
 
-def test_z2_single_tile():
-    signs, _ = _solve_z2_from_edges(1, [])
-    assert signs.tolist() == [1]
-
-
-def test_z2_linked_tiles_keep_every_relative_sign_of_the_solve():
-    # random tile graphs with wrong edges and sign groups joined only by overlaps without a sign edge. When all
-    # tiles are linked the solve is free to turn once, so that run holds its relative signs, and any other choice
-    # of links gives the same signs up to one flip per linked set.
-    rng = np.random.default_rng(1)
-    for _ in range(300):
-        n = int(rng.integers(2, 30))
-        raw = rng.choice([-1, 1], n)
-        pairs = np.array([(i, j) for i in range(n) for j in range(i + 1, n) if rng.random() < 1.5 / n]).reshape(-1, 2)
-        edges = [(i, j, s if rng.random() < 0.8 else -s, w) for i, j, s, w in _agreeing_edges(raw, pairs, rng)]
-        solved, _ = _solve_z2_from_edges(n, edges, [(i, i + 1) for i in range(n - 1)])
-        links = [(int(i), int(j)) for i, j in rng.integers(0, n, (int(rng.integers(0, n)), 2)) if i != j]
-        sets = _linked_tiles(n, [e[:2] for e in edges] + links)
-        radial = (rng.normal(size=n), np.full(n, 2.0))
-        for signs in (_solve_z2_from_edges(n, edges, links)[0], _orient_tile_sets(solved, sets, radial)[0]):
-            for k in range(sets.max() + 1):
-                assert len(set((signs * solved)[sets == k].tolist())) == 1
-
-
-def test_z2_tile_with_no_overlap_is_not_turned_with_the_crop():
-    raw = np.array([1, -1, -1, -1, -1, -1])
-    signs, stats = _solve_z2_from_edges(7, _agreeing_edges(raw, [(i, i + 1) for i in range(5)], np.random.default_rng(2)))
-    assert signs.tolist() == [-1, 1, 1, 1, 1, 1, 1] and stats["tile_sets"] == 2
+def test_linked_sets_turn_as_a_whole_and_on_their_own():
+    signs = np.array([1, -1, -1, -1, 1, 1, 1, -1])
+    sets = _linked_tiles(8, [(0, 1), (1, 2), (2, 3), (4, 6), (6, 5)])
+    assert len(set(sets.tolist())) == 3 and len(set(sets[:4].tolist())) == 1 and len(set(sets[4:7].tolist())) == 1
+    flips, stats = _tile_set_flips(signs, sets)
+    assert flips.tolist() == [-1, -1, -1, -1, 1, 1, 1, -1]  # tile 7 overlaps nothing and stays as written
+    assert stats["tile_sets"] == 3
 
 
 @pytest.mark.parametrize("cosine, signs", [(0.3, [-1, -1, 1]), (0.2, [1, 1, -1]), (-0.3, [1, 1, -1])])
-def test_z2_clear_radial_vote_goes_before_the_tile_majority(cosine, signs):
+def test_clear_radial_vote_goes_before_the_tile_majority(cosine, signs):
     # three linked tiles, two written one way and one the other, whose phase grows outward with this mean cosine
     solved = np.array([1, 1, -1])
-    out, stats = _orient_tile_sets(solved, np.zeros(3, dtype=int), (cosine * solved * 5.0, np.full(3, 5.0)))
-    assert out.tolist() == signs
+    flips, stats = _tile_set_flips(solved, np.zeros(3, dtype=int), (cosine * solved * 5.0, np.full(3, 5.0)))
+    assert (solved * flips).tolist() == signs
     assert stats["orientation_rule"] == ("umbilicus" if abs(cosine) >= 0.25 else "tile_majority")
     assert stats["radial_vote"] == pytest.approx(cosine if signs[0] > 0 else -cosine)
 
@@ -100,6 +76,20 @@ def _ramp_tiles(raw, *, cut=(), flat=None, ripple=0.0):
             ph[:, :, side] += s * wave if i == flat - 1 else -s * wave
         tiles.append({"origin_96_zyx": (0, 0, 20 * i), "phi_96": ph, "band_96": bp})
     return tiles, phi
+
+
+def test_stitch_only_mirrors_whole_sets(monkeypatch):
+    # two rows of tiles that do not touch, the first with most of its tiles turned against its first tile
+    a, _ = _ramp_tiles([1, -1, -1, -1])
+    b, _ = _ramp_tiles([1, 1, -1, 1], cut=(2,))
+    for t in b:
+        t["origin_96_zyx"] = (0, 100, t["origin_96_zyx"][2])
+    out = stitch_tiles_volume(a + b, taper_margin_96=4)
+    monkeypatch.setattr(tiled_stitch, "_tile_set_flips", lambda signs, sets, radial=None: (np.ones(len(signs), np.int8), {}))
+    solved = stitch_tiles_volume(a + b, taper_margin_96=4)
+    flips = np.array([-1] * 4 + [1] * 4)
+    assert np.array_equal(out["signs"], solved["signs"] * flips)
+    assert np.array_equal(out["offsets"], solved["offsets"] * flips)
 
 
 @pytest.mark.parametrize("overlap_fg, signs", [(False, [1, -1, 1, 1]), (True, [1, 1, -1, -1])])
