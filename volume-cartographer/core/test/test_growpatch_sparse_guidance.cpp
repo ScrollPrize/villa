@@ -73,7 +73,8 @@ json writeNormalField(const fs::path& root, int size, std::array<std::uint8_t, 3
 }
 
 std::unique_ptr<QuadSurface> runGrow(const fs::path& root, const std::string& name,
-                                     int generations, std::vector<json> fields = {})
+                                     int generations, std::vector<json> fields = {},
+                                     bool sheetLock = false)
 {
     const char* binary = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
     REQUIRE(binary);
@@ -82,6 +83,8 @@ std::unique_ptr<QuadSurface> runGrow(const fs::path& root, const std::string& na
         {"thread_limit", 1}, {"min_area_cm", 0}, {"direction_weight", 3}};
     if (!fields.empty())
         params["direction_fields"] = std::move(fields);
+    if (sheetLock)
+        params["merger_lock_enable"] = true;
     const auto paramsPath = root / (name + ".json");
     REQUIRE((std::ofstream(paramsPath) << params).good());
 
@@ -185,6 +188,26 @@ TEST_CASE("GrowPatch ignores inactive guidance alone and beside an active guide"
         auto inactiveLast = runGrow(root, name + "-last", 5, {active, field});
         checkSameMesh(*guided, *inactiveLast, name + " after active");
     }
+}
+
+TEST_CASE("GrowPatch keeps direction guidance and sheet lock active after seed warmup")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    writeCrossingSheets(root / "volume.zarr");
+    const auto active = writeNormalField(root / "active", kSize, {218, 128, 218});
+    const auto neutral = writeNormalField(root / "neutral", kSize, {128, 128, 128});
+
+    auto locked = runGrow(root, "locked", 8, {}, true);
+    auto guided = runGrow(root, "locked-guided", 8, {active}, true);
+    auto inactive = runGrow(root, "locked-neutral", 8, {neutral}, true);
+    for (auto* surface : {locked.get(), guided.get()}) {
+        const auto& stats = surface->meta.at("merger_lock_stats");
+        CHECK(stats.at("extrap_inits").get<int>() > 0);
+    }
+    checkSameMesh(*locked, *inactive, "neutral field with sheet lock");
+    CHECK(meanNormalAlignment(*guided) > meanNormalAlignment(*locked) + 0.10);
 }
 
 TEST_CASE("GrowPatch finds confidence support reached during the initial solve")

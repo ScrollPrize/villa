@@ -465,6 +465,7 @@ vc_add_test(NAME test_normal_constraint_grid_change
 set_tests_properties(test_normal_constraint_grid_change PROPERTIES TIMEOUT 30)
 
 vc_add_test(NAME test_surface_query_set)
+vc_add_test(NAME test_surface_locator)
 
 
 
@@ -643,3 +644,5 @@ vc_add_test(NAME test_seed_anchor LIBS doctest::doctest Ceres::ceres
 
 vc_add_test(NAME test_sheet_seed)
 vc_add_test(NAME test_foldbridge_walk)
+
+vc_add_test(NAME test_merger_sheet_lock LIBS doctest::doctest vc_tracer)

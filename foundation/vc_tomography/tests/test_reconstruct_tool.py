@@ -93,6 +93,88 @@ def acquisition(tmp_path_factory):
     return root / "projections", str(path)
 
 
+@pytest.fixture(scope="module")
+def lone_scan(tmp_path_factory):
+    """a projections folder of one scan alone (an HA without a TA: its axis in its field), as `acquisition`'s"""
+    root = tmp_path_factory.mktemp("lone")
+    N = 100
+    H = np.concatenate([np.zeros(N), 0.5 + 150.0 * np.arange(4 * N) / N, np.full(N, 0.5 + 4 * 150.0)])
+    master = _write(root / "projections", "s_HA", np.arange(6 * N) * 3.6 + 0.3, H, 20.5)
+    cal = joint_calibration([master], [(COLS - 1) / 2 + 20.5], H, rows=ROWS, cols=COLS, frames_per_turn=N, pixel_um=PIXEL_UM)
+    path = root / "geometry.json"
+    path.write_text(json.dumps(cal, default=float))
+    return root / "projections", str(path)
+
+
+@pytest.fixture(scope="module")
+def short_companion(tmp_path_factory):
+    """`acquisition` with its TA stopped two frames before its end (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames
+    of the HA's 102 000), and its geometry calibration"""
+    root = tmp_path_factory.mktemp("short")
+    N = 100
+    ang = np.arange(6 * N) * 3.6 + 0.3
+    H0 = np.concatenate([np.zeros(N), 0.5 + 150.0 * np.arange(4 * N) / N, np.full(N, 0.5 + 4 * 150.0)])
+    masters = [_write(root / "projections", "s_HA", ang, H0, 20.5), _write(root / "projections", "s_TA", ang[:-2], H0[:-2] + 0.5, 90.5)]
+    cal = joint_calibration(masters, [(COLS - 1) / 2 + off for off in (20.5, 90.5)], H0, rows=ROWS, cols=COLS, frames_per_turn=N,
+                            pixel_um=PIXEL_UM, scan_frames=[6 * N, 6 * N - 2])
+    path = root / "geometry.json"
+    path.write_text(json.dumps(cal, default=float))
+    return root / "projections", str(path)
+
+
+def test_a_companion_stopped_two_frames_early(tmp_path, short_companion, acquisition):
+    """a pair whose TA holds two frames fewer than its HA is reconstructed as the pair recorded whole, where the two
+    frames do not see the slice"""
+    p = _run(tmp_path, short_companion, "--fractions", "0.5", "--tag", "short")
+    assert "scans: s_HA_0001 (600 projections) + s_TA_0001 (598)" in p.stdout + p.stderr
+    vh = json.loads((tmp_path / "short" / "manifest.json").read_text())["slices"][0]["view_height"]
+    short, whole = (HelicalRecon(proj, cache_dir=str(tmp_path / tag), device="cpu", params=dict(geometry=geometry), log=lambda *a: None)
+                    .reconstruct_heights(vh, vh + 1)[0] for tag, (proj, geometry) in (("s", short_companion), ("w", acquisition)))
+    assert short.shape == whole.shape and np.isfinite(short).all() and short.max() > 1
+    np.testing.assert_array_equal(tifffile.imread(tmp_path / "short" / "slice_f0.5000.tiff"), short)
+    assert np.corrcoef(short.ravel(), whole.ravel())[0, 1] > 0.9999
+
+
+def test_a_scan_alone_is_reconstructed(tmp_path, lone_scan, acquisition):
+    """a folder of one scan without companions is that scan alone; the slice is the HA of a pair's, reconstructed alone"""
+    p = _run(tmp_path, lone_scan, "--fractions", "0.5", "--tag", "lone")
+    assert "scans: s_HA_0001 (600 projections)" in p.stdout + p.stderr
+    m = json.loads((tmp_path / "lone" / "manifest.json").read_text())
+    img = tifffile.imread(tmp_path / "lone" / "slice_f0.5000.tiff")
+    assert np.isfinite(img).all() and img.max() > 1
+    proj, geometry = acquisition
+    vh = m["slices"][0]["view_height"]
+    r = HelicalRecon(proj, cache_dir=str(tmp_path / "pair"), device="cpu", params=dict(geometry=geometry, only_scan="HA"), log=lambda *a: None)
+    ha = r.reconstruct_heights(vh, vh + 1)[0]
+    assert ha.shape == img.shape
+    assert np.corrcoef(ha.ravel(), img.ravel())[0, 1] > 0.99
+
+
+def test_scans_choose_the_acquisition_in_a_session_folder(tmp_path, acquisition):
+    """--scans: the acquisition's scan folders below a folder that holds another acquisition too (a session's RAW_DATA);
+    the slice is the one of the acquisition's own folder"""
+    proj, geometry = acquisition
+    raw = tmp_path / "RAW_DATA"
+    raw.mkdir()
+    for name in ("s_HA", "s_TA"):
+        (raw / name).symlink_to(proj / name, target_is_directory=True)
+    N = 100
+    for name, off in (("o_HA", 20.5), ("o_TA", 90.5)):                         # another acquisition: two turns
+        _write(raw, name, np.arange(2 * N) * 3.6 + 0.3, 150.0 * np.arange(2 * N) / N, off)
+    session = (raw, geometry)
+    p = _run(tmp_path, session, "--fractions", "0.5", "--tag", "all", check=False)
+    assert p.returncode and "expected one HA/TA family, found 2" in p.stderr, p.stderr
+    p = _run(tmp_path, session, "--fractions", "0.5", "--tag", "chosen", "--scans", "s_HA", "s_TA")
+    assert "scans: s_HA_0001 (600 projections) + s_TA_0001 (600)" in p.stdout + p.stderr
+    _run(tmp_path, acquisition, "--fractions", "0.5", "--tag", "own")
+    chosen, own = (tifffile.imread(tmp_path / t / "slice_f0.5000.tiff") for t in ("chosen", "own"))
+    np.testing.assert_array_equal(chosen, own)
+    m = json.loads((tmp_path / "chosen" / "manifest.json").read_text())
+    assert m["scans"] == ["s_HA_0001", "s_TA_0001"]
+    p = _run(tmp_path, session, "--fractions", "0.5", "--tag", "none", "--scans", "s_HA", "x_TA", check=False)
+    assert p.returncode and "no scan in" in p.stderr and "x_TA" in p.stderr, p.stderr
+
+
 def _run(tmp_path, acquisition, *args, check=True):
     proj, geometry = acquisition
     p = subprocess.run([str(TOOL), str(proj), "--set", f"geometry={geometry}", "--device", "cpu", "--cache_dir", str(tmp_path / "cache"),
@@ -139,9 +221,9 @@ def test_range_outputs(tmp_path, acquisition, fmt, flags, kinds):
                 N = m["provenance"]["reconstructor"]["grid_size"]
                 np.testing.assert_array_equal(u, _core.to_uint8(f, 0, 0.1, (N, 100, 90)))   # 0 outside the reconstruction disk
     else:
-        import zarr
+        from vc_reader.reader import open_zarr
         for k in kinds:
-            assert zarr.open(str(out / names[k]), mode="r")["0"].shape == (3, 60, 64)
+            assert open_zarr(str(out / names[k] / "0")).shape == (3, 60, 64)
 
 
 def test_binned_frames(tmp_path, acquisition):
@@ -190,6 +272,17 @@ def test_what_is_refused(tmp_path, acquisition):
     assert p.returncode and "exists" in p.stderr
 
 
+def test_a_mosaic_is_not_written_in_parts(tmp_path):
+    """A mosaic's store is written whole by one run: --part_of_z and --scans are refused, not ignored (a geometry with a scan moved
+    on the stage is a mosaic's; the refusal comes before any tile is read)."""
+    geometry = tmp_path / "geometry.json"
+    geometry.write_text(json.dumps({"layout": {"scans": [{"name": "tile_A", "moved_on_stage": False}, {"name": "tile_B", "moved_on_stage": True}]}}))
+    for extra in (["--part_of_z", "0", "8"], ["--scans", "tile_A"]):
+        p = subprocess.run([str(TOOL), str(tmp_path / "projections"), "--set", f"geometry={geometry}", "--device", "cpu", "--z", "0", "4",
+                            *extra, "--out_root", str(tmp_path / "out"), "--tag", "t"],
+                           capture_output=True, text=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+        assert p.returncode and "a mosaic takes no --part_of_z or --scans" in p.stderr, p.stderr[-2000:]
+
 def test_bbox_computes_part_of_the_slice(tmp_path, acquisition):
     _run(tmp_path, acquisition, "--fractions", "0.5", "--tag", "whole")
     _run(tmp_path, acquisition, "--fractions", "0.5", "--bbox", "150", "250", "180", "260", "--tag", "box")
@@ -227,6 +320,39 @@ def test_one_scan_alone(tmp_path, acquisition):
     assert agree("main", "companion") > 0.99 and agree("main", "") > 0.995 and agree("companion", "") > 0.995
     with pytest.raises(ValueError, match="only_scan must be"):
         r.set_params(only_scan="first")
+
+
+def test_a_lone_helix(tmp_path, acquisition):
+    """An acquisition of one scan (a lone helix, or one tile of a mosaic) is reconstructed as a pair is, its family of
+    one, with the same defaults: the tool and the Python API agree, and the slice is that scan's in the pair
+    reconstructed alone (only_scan) on the same grid."""
+    root = tmp_path / "lone"
+    N = 100
+    angles = np.arange(6 * N) * 3.6 + 0.3
+    heights = np.concatenate([np.zeros(N), 0.5 + 150.0 * np.arange(4 * N) / N, np.full(N, 0.5 + 4 * 150.0)])
+    master = _write(root / "projections", "s_HA", angles, heights, 20.5)
+    cal = joint_calibration([master], [(COLS - 1) / 2 + 20.5], heights, rows=ROWS, cols=COLS, frames_per_turn=N, pixel_um=PIXEL_UM)
+    (root / "geometry.json").write_text(json.dumps(cal, default=float))
+    lone = (root / "projections", str(root / "geometry.json"))
+    p = _run(tmp_path, lone, "--fractions", "0.5", "--set", "grid_size=161", "--tag", "f")
+    assert "one scan: rotation axis" in p.stdout + p.stderr
+    m = json.loads((tmp_path / "f" / "manifest.json").read_text())
+    assert m["params"]["sharpness_weighting"] == "auto"                       # the regular defaults
+    r = HelicalRecon(lone[0], cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=lone[1], grid_size=161), log=lambda *a: None)
+    assert r.info["merged_width"] == COLS and r.info["projections"] == [600]
+    h = m["slices"][0]["view_height"]
+    img = r.reconstruct_heights(h, h + 1)[0]
+    np.testing.assert_array_equal(tifffile.imread(tmp_path / "f" / "slice_f0.5000.tiff"), img)
+    with pytest.raises(ValueError, match="no companion"):
+        r._r.companion
+    # the same scan in the pair, alone
+    pair = HelicalRecon(acquisition[0], cache_dir=str(tmp_path / "pair_cache"), device="cpu", params=dict(geometry=acquisition[1], only_scan="main", grid_size=161),
+                        log=lambda *a: None)
+    alone = pair.reconstruct_heights(h, h + 1)[0]
+    yy, xx = np.mgrid[:161, :161] - 80.0
+    inside = np.hypot(yy, xx) < 75
+    assert np.isfinite(img).all() and img.max() > 1
+    assert np.corrcoef(img[inside], alone[inside])[0, 1] > 0.995
 
 
 def test_projections_from_a_remote_location(tmp_path, acquisition):

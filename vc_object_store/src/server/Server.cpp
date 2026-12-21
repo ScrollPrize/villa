@@ -408,7 +408,8 @@ struct ServerState {
 
     ServerState(const std::filesystem::path& path, ServerOptions o)
         : options(std::move(o)), store(openWithLinking(path, options)),
-          staging(stagingDirectory(path, options), options.maxStagedBytes, options.stagingLifetime), acceptor(io)
+          staging(stagingDirectory(path, options), options.maxStagedBytes, options.stagingLifetime),
+          acceptor(net::make_strand(io))
     {
         const tcp::endpoint endpoint(net::ip::make_address(options.listenAddress), options.port);
         acceptor.open(endpoint.protocol());
@@ -449,6 +450,7 @@ struct ServerState {
         }
         return jsonReply(Json{
             {"connections", connections.load()}, {"max_connections", options.maxConnections},
+            {"idle_timeout_s", options.idleTimeout.count()},
             {"queues", {{"writer", writer->queued()}, {"read", readers->queued()}, {"control", control->queued()},
                         {"transfer", transfers->queued()}}},
             {"response_bytes_in_flight", responseBytes.load()},
@@ -1138,7 +1140,7 @@ private:
         header_->header_limit(64 * 1024);
         // Body limits depend on the request; they are set once the header names it.
         header_->body_limit(std::numeric_limits<std::uint64_t>::max());
-        stream_.expires_after(server_.options.requestDeadline);
+        stream_.expires_after(server_.options.idleTimeout);
         http::async_read_header(stream_, buffer_, *header_,
             [self = shared_from_this()](beast::error_code ec, std::size_t) { self->onHeader(ec); });
     }
@@ -1151,15 +1153,17 @@ private:
         // Beast checked Content-Length while parsing the unrestricted header.
         // Lowering body_limit now only bounds chunked bodies.
         if (const auto length = header_->content_length(); length && *length > server_.options.maxCommandBytes)
-            return refuse(http::status::payload_too_large, "request body exceeds the server limit");
+            return refuseCommandSize();
         command_.emplace(std::move(*header_));
         command_->body_limit(server_.options.maxCommandBytes);
+        // The header read's deadline was the idle timeout; the body gets the request's.
+        stream_.expires_after(server_.options.requestDeadline);
         http::async_read(stream_, buffer_, *command_,
             [self = shared_from_this()](beast::error_code ec, std::size_t) { self->onCommand(ec); });
     }
     void onCommand(beast::error_code ec)
     {
-        if (ec == http::error::body_limit) return refuse(http::status::payload_too_large, "request body exceeds the server limit");
+        if (ec == http::error::body_limit) return refuseCommandSize();
         if (ec) return close();
         auto request = command_->release();
         command_.reset();
@@ -1245,6 +1249,12 @@ private:
     }
 
     // Answers without reading the rest of the request, then closes.
+    void refuseCommandSize()
+    {
+        refuse(http::status::payload_too_large, "request body exceeds the server limit of " +
+               std::to_string(server_.options.maxCommandBytes) + " bytes (vc_object_server --max-command-mib)");
+    }
+
     void refuse(http::status status, const std::string& message)
     {
         keepAlive_ = false;
@@ -1291,7 +1301,12 @@ private:
 void ServerState::accept()
 {
     acceptor.async_accept(net::make_strand(io), [this](beast::error_code ec, tcp::socket socket) {
-        if (ec) return; // acceptor closed
+        if (ec) {
+            if (ec == net::error::operation_aborted || !acceptor.is_open()) return;
+            // Out of descriptors, say: retrying at once would spin until connections close.
+            auto retry = std::make_shared<net::steady_timer>(acceptor.get_executor(), std::chrono::milliseconds(100));
+            return retry->async_wait([this, retry](beast::error_code) { accept(); });
+        }
         if (connections.load() >= options.maxConnections) {
             beast::error_code ignored;
             socket.close(ignored);

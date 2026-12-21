@@ -153,6 +153,25 @@ void upsample_rows(const float* in, float* out, int n_rows, int n, int os) {
     }
 }
 
+void upsample_rows_adjoint(const float* in, float* out, int n_rows, int n, int os) {
+    if (os == 1) { std::memcpy(out, in, sizeof(float) * n_rows * n); return; }
+    const int L = upsample_fft_length(n), Lo = L * os, nc = L / 2 + 1, nco = Lo / 2 + 1;
+    std::vector<float> a(L), b(Lo);
+    std::vector<std::complex<float>> A(nc), B(nco);
+    const FftwfPlan fwd = make_fftw_plan([&] { return fftwf_plan_dft_r2c_1d(Lo, b.data(), reinterpret_cast<fftwf_complex*>(B.data()), FFTW_ESTIMATE); });
+    const FftwfPlan inv = make_fftw_plan([&] { return fftwf_plan_dft_c2r_1d(L, reinterpret_cast<fftwf_complex*>(A.data()), a.data(), FFTW_ESTIMATE); });
+    for (int r = 0; r < n_rows; ++r) {
+        std::fill(b.begin(), b.end(), 0.f);
+        std::copy(in + static_cast<std::size_t>(r) * n * os, in + static_cast<std::size_t>(r + 1) * n * os, b.begin());
+        fftwf_execute(fwd);
+        for (int k = 0; k < nc; ++k) A[k] = B[k];   // (the Nyquist bin's halving and the c2r's doubling cancel)
+        if (L % 2 == 0) A[L / 2] = std::complex<float>(A[L / 2].real(), 0.f);   // (an even L's Nyquist bin: its real part alone)
+        fftwf_execute(inv);
+        const float s = 1.f / static_cast<float>(L);
+        for (int i = 0; i < n; ++i) out[static_cast<std::size_t>(r) * n + i] = a[i] * s;
+    }
+}
+
 // rows delayed by `shift` samples in place (sino.hpp): each row's transform in its own storage (r2c in place)
 void shift_rows(float* rows, int n_rows, int n, float shift, const float* shifts) {
     if (n_rows <= 0 || n <= 1) return;
@@ -272,6 +291,15 @@ void bspline_prefilter(const float* in, float* out, int n_rows, int n, int degre
         float* o = out + static_cast<std::size_t>(r) * n;
         if (o != in + static_cast<std::size_t>(r) * n) std::memcpy(o, in + static_cast<std::size_t>(r) * n, n * sizeof(float));
         interp_core::bspline_prefilter_row(o, n, degree);
+    }
+}
+
+void bspline_prefilter_adjoint(const float* in, float* out, int n_rows, int n, int degree) {
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < n_rows; ++r) {
+        float* o = out + static_cast<std::size_t>(r) * n;
+        if (o != in + static_cast<std::size_t>(r) * n) std::memcpy(o, in + static_cast<std::size_t>(r) * n, n * sizeof(float));
+        interp_core::bspline_prefilter_row_adjoint(o, n, degree);
     }
 }
 

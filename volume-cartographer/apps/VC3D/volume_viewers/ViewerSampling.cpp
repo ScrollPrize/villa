@@ -15,6 +15,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace vc3d {
 
@@ -206,7 +207,7 @@ float surfacePixelsPerVoxel(const QuadSurface& surface, const vcr::grid::Raster&
 
 std::shared_ptr<const vcr::grid::Surface> gridSurface(const QuadSurface& surface, const std::array<float, 3>& spacing)
 {
-    const auto* points = surface.rawPointsPtr();
+    const auto* points = std::as_const(surface).rawPointsPtr();
     if (!points || points->empty())
         return nullptr;
     if (spacing == std::array<float, 3>{1, 1, 1})
@@ -219,7 +220,7 @@ std::shared_ptr<const vcr::grid::Surface> gridSurface(const QuadSurface& surface
 
 cv::Rect gridWindowFor(const QuadSurface& surface, const vcr::grid::Raster& raster, int left, int top, int right, int bottom)
 {
-    const auto* points = surface.rawPointsPtr();
+    const auto* points = std::as_const(surface).rawPointsPtr();
     const cv::Rect grid(0, 0, points->cols, points->rows);
     const auto span = [](double origin, double step, int before, int size, int after, int limit) {
         const double a = origin - before * step, b = origin + (size + after) * step;

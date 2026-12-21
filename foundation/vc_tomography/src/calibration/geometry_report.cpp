@@ -6,6 +6,7 @@
 
 #include "calibration/geometry_model.hpp"
 #include "calibration/util.hpp"
+#include "calibration/view_timing.hpp"
 #include "vc_tomography/calibration/geometry_calibration.hpp"
 #include "io/json.hpp"
 
@@ -52,6 +53,7 @@ Json pair_of(const double* v) { return Json::list().add(num(v[0])).add(num(v[1])
 
 ScanReport::ScanReport() {
     for (int j = 0; j < 3; ++j) mean[j] = left[j] = once[j][0] = once[j][1] = twice[j][0] = twice[j][1] = kNaN;
+    turn_row_time = turn_median_abs_frames = turn_timing_mismatch_frames = kNaN;
     row_time = rows_apart = departure = departure_between_views = height_slope = height_slope_error = from_anchor = pitch = pitch_phase_deg = kNaN;
 }
 
@@ -132,6 +134,21 @@ GeometryReport report(const Acquisition& acq, const GeometrySolution& solution, 
         const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
         const ScanParameters& sp = solution.parameters.scans[static_cast<std::size_t>(k)];
         ScanReport& r = out.scans[static_cast<std::size_t>(k)];
+        // A full turn compares the same ray direction, without mirroring the detector.
+        // Reject small timing baselines, including pairs equidistant from a split readout.
+        ViewTiming turns;
+        for (std::size_t i = 0; i < comparisons.size(); ++i) {
+            const auto& c = comparisons[i];
+            if (c.kind != "turn" || c.opposite || c.a.scan != k || c.b.scan != k || c.a.stretch != c.b.stretch) continue;
+            turns.add(acq, c, solution.residual[i][0]);
+        }
+        if (turns.enough()) {
+            r.turn_patches = turns.corrections.size();
+            const double correction = turns.correction();
+            r.turn_row_time = row_time - correction;
+            r.turn_median_abs_frames = median_of(turns.errors);
+            r.turn_timing_mismatch_frames = std::fabs(correction) * median_of(turns.distances);
+        }
         // the scan's opposite views: of its helix, or of the stretch that has the most
         std::vector<std::size_t> per_stretch(sc.stretches.size(), 0);
         for (const Comparison& c : comparisons)
@@ -152,7 +169,8 @@ GeometryReport report(const Acquisition& acq, const GeometrySolution& solution, 
             for (std::size_t f = 0; f < departure.size(); ++f) departure[f] = st.course.rows[f] - (line.intercept + line.slope * static_cast<double>(f));
             if (std::isfinite(line.slope)) r.departure = rms_of(std::vector<double>(departure.begin() + st.first, departure.begin() + st.end));
 
-            std::vector<double> th, res[3], between, timing, apart;
+            std::vector<double> th, res[3], between, apart;
+            ViewTiming timing;
             for (std::size_t i = 0; i < comparisons.size(); ++i) {
                 const Comparison& c = comparisons[i];
                 if (!(c.opposite && c.a.scan == k && c.b.scan == k && c.a.stretch == r.stretch && c.b.stretch == r.stretch)) continue;
@@ -160,8 +178,7 @@ GeometryReport report(const Acquisition& acq, const GeometrySolution& solution, 
                 for (int j = 0; j < 3; ++j) res[j].push_back(solution.residual[i][static_cast<std::size_t>(j)]);
                 between.push_back(model::at_frame(departure, exposure_frame(acq, row_time, c.b)) - model::at_frame(departure, exposure_frame(acq, row_time, c.a)));
                 apart.push_back(c.b.row - c.a.row);
-                const double rows = timing_rows(acq, c.b.row) - timing_rows(acq, c.a.row);  // the rows the timing counts between the views
-                if (std::fabs(rows) >= 16) timing.push_back(solution.residual[i][0] / rows);
+                timing.add(acq, c, solution.residual[i][0]);
             }
             r.n = th.size();
             std::vector<double> one(r.n, 1.0), c1(r.n), s1(r.n), c2(r.n), s2(r.n);
@@ -174,7 +191,7 @@ GeometryReport report(const Acquisition& acq, const GeometrySolution& solution, 
                 r.left[j] = rms_of(left);
             }
             r.rows_apart = median_of(apart);
-            if (timing.size() >= 8) r.row_time = row_time - median_of(timing);
+            if (timing.enough()) r.row_time = row_time - timing.correction();
             // whose the record's departure from the line is: the rows left against its difference between the views
             if (std::isfinite(r.departure)) {
                 r.departure_between_views = sd_of(between);
@@ -265,6 +282,12 @@ std::string report_json(const Acquisition& acq, const GeometryReport& r) {
             views.set("height_slope", num(s.height_slope)).set("height_slope_error", num(s.height_slope_error));
             d.set("opposite_views", views);
         }
+        if (s.turn_patches)
+            d.set("full_turn", Json::dict().set("n", Json::whole_number(static_cast<long long>(s.turn_patches)))
+                                   .set("row_time_frames_per_row", num(s.turn_row_time))
+                                   .set("row_time_seconds_per_row", num(acq.period_s > 0 ? s.turn_row_time * acq.period_s : kNaN))
+                                   .set("median_abs_frames", num(s.turn_median_abs_frames))
+                                   .set("timing_mismatch_frames", num(s.turn_timing_mismatch_frames)));
         if (std::isfinite(s.from_anchor)) d.set("from_anchor_px", num(s.from_anchor)).set("pitch_at_least_rad", num(s.pitch)).set("pitch_phase_less_direction_deg", num(s.pitch_phase_deg));
         scans.add(d);
     }

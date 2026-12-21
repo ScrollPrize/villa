@@ -89,9 +89,11 @@ void bind_scan(nb::module_& m) {
                    std::to_string(s.flats.size()) + " flat series, frames " + std::to_string(s.rows) + " x " + std::to_string(s.cols) + ">";
         });
 
-    m.def("open_scan", &hc::open_scan, "path"_a, nb::call_guard<nb::gil_scoped_release>(),
+    m.def("open_scan", &hc::open_scan, "path"_a, "monitor_epochs"_a = true, nb::call_guard<nb::gil_scoped_release>(),
           "A BLISS tomo scan: `path` is the master file, its scan directory <name>_0001, or a directory holding one such scan");
-    m.def("discover_scans", &hc::discover_scans, "root"_a, "max_depth"_a = 3, "require_files"_a = false, nb::call_guard<nb::gil_scoped_release>(),
+    m.def("mosaic_masters", &hc::mosaic_masters, "root"_a, "family"_a, nb::call_guard<nb::gil_scoped_release>(),
+          "BM18 masters in <family>_T<ring>-<position> folders, sorted by folder name.");
+    m.def("discover_scans", &hc::discover_scans, "root"_a, "max_depth"_a = 3, "require_files"_a = false, "monitor_epochs"_a = true, nb::call_guard<nb::gil_scoped_release>(),
           "The tomo scans below `root`, sorted by name (masters that cannot be read as a scan are left out)");
     m.def(
         "parse_tetra_name",
@@ -122,8 +124,8 @@ void bind_scan(nb::module_& m) {
             nb::list companions;
             for (std::size_t k = 1; k < g.size(); ++k) companions.append(scans[static_cast<std::size_t>(g[k])]);
             nb::dict d;
-            d["main"] = scans[static_cast<std::size_t>(g[0])], d["companion"] = companions[0], d["companions"] = companions;
+            d["main"] = scans[static_cast<std::size_t>(g[0])], d["companion"] = companions.size() ? nb::object(companions[0]) : nb::none(), d["companions"] = companions;
             return d;
         },
-        "scans"_a, "The one family of an extended field of view among `scans`: {main, companion, companions}");
+        "scans"_a, "The one family of an extended field of view among `scans`: {main, companion, companions}; a scan alone: companion None");
 }
