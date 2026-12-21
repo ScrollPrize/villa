@@ -68,7 +68,7 @@ void SessionDrafts::forgetRecovered(const std::string& objectUuid)
 
 bool SessionDrafts::canRestoreSurface(QuadSurface& surface, const vc::geometry::Surface& draft)
 {
-    const auto* grid = surface.rawPointsPtr();
+    const auto* grid = std::as_const(surface).rawPointsPtr();
     if (!grid) return false;
     if (grid->rows == draft.rows && grid->cols == draft.columns) return true;
     // Like Apply, refuse resized grids while component column ranges cannot follow them.

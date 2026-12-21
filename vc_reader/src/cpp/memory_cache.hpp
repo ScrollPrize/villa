@@ -140,6 +140,15 @@ public:
         return {true, value->chunk};
     }
 
+    // Whether the key is cached (a chunk or "missing"), without counting a hit
+    // or miss or refreshing its recency.
+    bool contains(const std::string& key)
+    {
+        auto& shard = shard_for(key);
+        TimedLock lock(*this, shard.mutex, shard.profile.get);
+        return shard.entries.peek(key) != nullptr;
+    }
+
     void put(const std::string& key, ChunkPtr value)
     {
         if (!maintenance_.load(std::memory_order_relaxed)) refresh_if_due();

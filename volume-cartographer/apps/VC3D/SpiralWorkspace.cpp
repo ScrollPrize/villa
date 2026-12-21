@@ -81,6 +81,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 class SpiralLineDraftOverlay final : public ViewerOverlayControllerBase
 {
@@ -155,7 +156,7 @@ QImage maskOverlayToSurface(
 {
     if (image.isNull() || !surface) return {};
     image = image.convertToFormat(QImage::Format_ARGB32);
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->cols != image.width() || points->rows != image.height())
         return {};
     for (int row = 0; row < points->rows; ++row) {

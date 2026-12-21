@@ -47,6 +47,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <utility>
 #include <source_location>
 #include <unordered_map>
 
@@ -158,7 +159,7 @@ SafeFocusProjection validateSafeFocusProjection(
         return result;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     if (!points || points->cols < 2 || points->rows < 2) {
         result.reason = "missing_surface_points";
         return result;
@@ -903,7 +904,7 @@ void CChunkedVolumeViewer::onSurfaceChangedImpl(const std::string& name, const s
         auto* quad = dynamic_cast<QuadSurface*>(surf.get());
         try {
             quad->ensureLoaded();
-            if (const cv::Mat_<cv::Vec3f>* points = quad->rawPointsPtr();
+            if (const cv::Mat_<cv::Vec3f>* points = std::as_const(*quad).rawPointsPtr();
                 points && !points->empty()) {
                 // Surface-UV (nominal) bounds of the grid: gridToSurface maps
                 // grid -> grid/scale - center.
@@ -1835,7 +1836,7 @@ std::optional<CChunkedVolumeViewer::PendingRenderJob> CChunkedVolumeViewer::capt
         if (!_gridSurface || _gridSurfaceFor != quad || (needed & _gridWindow) != needed) {
             // Room to pan in, unless the next edit will replace it anyway.
             const cv::Size room = _geometryDirty ? cv::Size(0, 0) : cv::Size(needed.width / 4, needed.height / 4);
-            const auto* points = quad->rawPointsPtr();
+            const auto* points = std::as_const(*quad).rawPointsPtr();
             const cv::Rect grid(0, 0, points->cols, points->rows);
             _gridWindow = (needed.empty() ? cv::Rect(0, 0, 2, 2)
                                           : cv::Rect(needed.x - room.width, needed.y - room.height,
@@ -2623,7 +2624,7 @@ void CChunkedVolumeViewer::resetViewForCurrentContent()
     } else if (auto* quad = dynamic_cast<QuadSurface*>(surf.get())) {
         try {
             quad->ensureLoaded();
-            if (const cv::Mat_<cv::Vec3f>* points = quad->rawPointsPtr();
+            if (const cv::Mat_<cv::Vec3f>* points = std::as_const(*quad).rawPointsPtr();
                 points && !points->empty()) {
                 // Surface-UV (nominal) bounds of the grid: gridToSurface maps
                 // grid -> grid/scale - center.
