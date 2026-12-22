@@ -151,9 +151,13 @@ set(VC_CLI_TARGETS
     vc_obj2tifxyz_legacy
     vc_fiber_trace_metric vc_cache_root vc_fiber_bake_annotations vc_fiber_cache vc_winding_map vc_winding_unwrap vc_winding_stitch vc_fiber_constraints
     vc_fiber_neighbours vc_fiber_sign vc_fiber_surface_contacts vc_scaffold_solve vc_winding_handedness vc_winding_surface
+    vc_fold_slices vc_fold_crossing_cache vc_tifxyz_half_thickness
 
     vc_gen_normalgrids vc_gen_umbilicus vc_ngrids
     vc_thinning)
+if(TARGET vc_fold_planes)
+    list(APPEND VC_CLI_TARGETS vc_fold_planes)
+endif()
 if(VC_BUILD_FIBERLETS)
     list(APPEND VC_CLI_TARGETS vc_fiberlets)
 endif()
