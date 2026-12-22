@@ -16,7 +16,7 @@ option(VC_OBJECT_STORE_BUILD_TESTS "Build object-store C++ regression tests" ${P
 option(VC_OBJECT_STORE_BUILD_BENCHMARKS "Build prepared-input storage diagnostics" OFF)
 option(VC_OBJECT_STORE_SHARED "Build the runtime libraries as shared libraries" OFF)
 option(VC_OBJECT_STORE_BUILD_SERVER "Build vc_object_server (Boost.Beast/Asio)" ON)
-option(VC_OBJECT_STORE_WITH_LEMON "Build the LEMON min-cost-flow winding solver (needs liblemon-dev)" ON)
+option(VC_OBJECT_STORE_WITH_LEMON "Build the LEMON min-cost-flow winding solver when liblemon-dev is installed" ON)
 # CUDA: crossing-feature pooling (FiberCrossingStream) and the winding field solve; on where a CUDA compiler is found.
 include(CheckLanguage)
 check_language(CUDA)
@@ -81,7 +81,10 @@ if(VC_OBJECT_STORE_WITH_LEMON)
         find_path(LEMON_INCLUDE_DIRS lemon/network_simplex.h)
     endif()
     if(NOT LEMON_INCLUDE_DIRS OR NOT EXISTS "${LEMON_INCLUDE_DIRS}/lemon/network_simplex.h")
-        message(FATAL_ERROR "LEMON headers not found: install liblemon-dev (or set VC_OBJECT_STORE_WITH_LEMON=OFF)")
+        # Not packaged everywhere (macOS, MSYS2): the library then builds without the solver, and asking for
+        # it fails at run time with a message that names this option.
+        message(WARNING "LEMON headers not found (liblemon-dev): building without the LEMON min-cost-flow winding solver")
+        set(VC_OBJECT_STORE_WITH_LEMON OFF)
     endif()
 endif()
 set(VC_OBJECT_STORE_DETECTORS_OPENMP OFF)
