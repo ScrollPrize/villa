@@ -15,7 +15,7 @@ from threading import Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
-from .catalog import asset, read_notebook
+from .catalog import asset, edit_notebook, read_notebook
 
 
 def _has_ipykernel(python_exe: str) -> bool:
@@ -456,19 +456,17 @@ class ExecutionManager:
         return env, sess
 
     def _write_cell_result(self, nb_path: Path, key, exec_count: int | None, outputs: list[dict], ran: dict | None = None) -> None:
-        book = read_notebook(nb_path)
-        cell = _find(book, key)
-        if cell is None:
-            return
-        cell["execution_count"] = exec_count
-        cell["outputs"] = outputs
-        if ran:
-            cell.setdefault("metadata", {})["vc_notebook"] = ran
-        else:
-            cell.get("metadata", {}).pop("vc_notebook", None)
-        tmp = nb_path.with_suffix(nb_path.suffix + ".exec.tmp")
-        tmp.write_text(json.dumps(book, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, nb_path)
+        def change(book):
+            cell = _find(book, key)
+            if cell is None:
+                return
+            cell["execution_count"] = exec_count
+            cell["outputs"] = outputs
+            if ran:
+                cell.setdefault("metadata", {})["vc_notebook"] = ran
+            else:
+                cell.get("metadata", {}).pop("vc_notebook", None)
+        edit_notebook(nb_path, change)
 
     def run_cells(self, rel_path: str, cell_indices: list[int], env_id: str, wait: bool = False, on_cell=None) -> dict:
         nb_path = asset(self.root, rel_path)

@@ -48,7 +48,7 @@ header:has(#comparisonField:not([hidden])){column-gap:16px}
 #totals div,#studyPath{user-select:all}
 #studyPath{color:var(--muted);font:12px/1.6 var(--mono);margin-bottom:12px}
 .libraryControls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:flex-end;flex:1;min-width:260px}
-#sort{font-size:13px;padding:10px 10px;background:var(--panel);color:var(--text)}
+#sort,#state{font-size:13px;padding:10px 10px;background:var(--panel);color:var(--text)}
 #filter{font-size:14px;cursor:text;padding:11px 14px;width:min(100%,320px);background:var(--panel)}
 #groups{overflow-wrap:anywhere}
 #groups h2{display:flex;align-items:baseline;gap:12px;font-size:20px;letter-spacing:-.018em;font-weight:600;margin:34px 0 9px}
@@ -57,12 +57,23 @@ header:has(#comparisonField:not([hidden])){column-gap:16px}
 .study{display:grid;align-items:baseline;grid-template-columns:93px minmax(0,1fr) 126px;gap:16px;border-top:1px solid var(--edge);padding:17px 8px}
 .study time span{display:block}
 .study a{text-decoration:none}
-.study div a{color:var(--text);font-size:16px;font-weight:570;letter-spacing:-.01em}
+.studyBody a{color:var(--text);font-size:16px;font-weight:570;letter-spacing:-.01em}
 .study p{margin-top:4px;color:#b0bfcc;font-size:14px;line-height:1.6}
-.study>a,.study small{text-align:right;font-size:13px;white-space:nowrap}
+.studySide{display:grid;justify-items:end;align-content:start;gap:7px}
+.studySide a,.study small{text-align:right;font-size:13px;white-space:nowrap}
 .study small{color:var(--muted)}
 #hiddenField{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:9px;color:var(--muted);font-size:13px;cursor:pointer}
 #hiddenField input{margin:0}
+.state{display:inline-block;width:auto;padding:1px 8px;border:1px solid;border-radius:4px;background:var(--panel);font-size:12px;font-weight:650;line-height:1.5}
+select.state{cursor:pointer}
+select.state option{background:var(--panel);color:var(--text)}
+.state.active{color:#8edbc2;background:#173a30}
+.state.paused{color:#f0c38b;background:#3b2a12}
+.state.completed{color:#91c5ff;background:#162d45}
+.state.archived{color:#a4b1be;background:#262e36}
+.state.abandoned{color:#ff9d94;background:#3c1b19}
+.state.unset{color:#74818d;border-style:dashed;border-color:#46525d;font-weight:500}
+#studyState{margin:-4px 0 12px}
 .tag{display:inline-block;margin-left:9px;padding:1px 8px;border-radius:4px;background:#3a4550;color:#fff;font-size:12px;font-weight:650}
 .tag.red{background:#c62f2f}
 .tag.amber{background:#8f5a00}
@@ -232,7 +243,8 @@ pre :is(.o,.p){color:#9aacba}
  #reader{grid-template-columns:170px minmax(0,1fr);padding:26px 20px}
  #library{grid-template-columns:203px minmax(0,1fr);gap:26px;padding:30px 20px}
  .study{grid-template-columns:1fr auto;gap:8px}
- .study div{grid-column:1/-1;grid-row:1}
+ .studyBody{grid-column:1/-1;grid-row:1}
+ .studySide{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px 10px}
  .study time span{display:inline;margin-left:8px}
  #details>span{display:none}
  #controls{gap:8px}
@@ -273,7 +285,7 @@ pre :is(.o,.p){color:#9aacba}
  #familyLink{font-size:13px;line-height:1.5}
  .libraryTop{align-items:stretch;flex-direction:column;gap:14px}
  .libraryControls{justify-content:stretch}
- #sort,#filter{width:100%;font-size:16px}
+ #sort,#state,#filter{width:100%;font-size:16px}
  .study{padding:15px 0}
  #groups h2{margin-top:22px}
  #comparisonField{flex-basis:100%;display:flex;align-items:center;font-size:10px}

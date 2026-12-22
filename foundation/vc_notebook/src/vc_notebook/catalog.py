@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from urllib.parse import quote
 
 from . import check_image, discover
@@ -44,6 +45,19 @@ def read_notebook(path):
         if not isinstance(cell, dict) or cell.get("cell_type") not in ("code", "markdown", "raw"):
             raise ValueError(f"Invalid notebook cell in {path.name}")
     return book
+
+
+_editing = Lock()
+
+
+def edit_notebook(path, change):
+    """Read a notebook, let change(book) alter it, and replace the file at once. One edit at a time in this process."""
+    with _editing:
+        book = read_notebook(path)
+        change(book)
+        tmp = path.with_suffix(path.suffix + ".edit.tmp")
+        tmp.write_text(json.dumps(book, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
 
 
 @lru_cache(maxsize=256)
@@ -171,6 +185,32 @@ def _runs(entry, meta):
         groups[str(name.parent)].append(name.as_posix())
     return [dict(id=key, label="Images" if key in (".", "images") else key.removeprefix("images/"),
                  images=images, window=meta.get("window", {})) for key, images in groups.items()]
+
+
+STATES = ("active", "paused", "completed", "archived", "abandoned")
+
+
+def _state(meta):
+    state = meta.get("state", "")
+    if state and state not in STATES:
+        raise ValueError(f"unknown state {state!r}: use " + ", ".join(STATES))
+    return state
+
+
+def set_state(path, state):
+    """Write an experiment's state to its notebook; an empty one removes it. The file keeps its date: the work has not changed."""
+    _state({"state": state})
+    if path.suffix.lower() != ".ipynb":
+        raise ValueError("Only an experiment with a notebook can hold a state")
+
+    def change(book):
+        meta = book.setdefault("metadata", {}).setdefault("vc_tomography", {})
+        meta.pop("state", None)
+        if state:
+            meta["state"] = state
+    before = path.stat()
+    edit_notebook(path, change)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
 TAG_COLORS = ("gray", "red", "amber", "green", "blue")
@@ -342,7 +382,7 @@ class Library:
             comparisons.append(record)
         self.entries[name] = dict(id=name, family=entry.family, directory=entry.directory, page=entry.page, notes=entry.notes,
                                   title=meta.get("title") or _name(name), date=date, updated=updated, comparisons=comparisons,
-                                  question=meta.get("question", ""), summary=meta.get("summary", ""), tags=_tags(meta))
+                                  question=meta.get("question", ""), summary=meta.get("summary", ""), tags=_tags(meta), state=_state(meta))
         self.runs.update(runs)
 
     def _referenced(self, ref, loaded):

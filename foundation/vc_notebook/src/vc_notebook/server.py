@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import numpy as np
 
 from .blind import Ballots
-from .catalog import Library, asset, checked, revision
+from .catalog import Library, asset, checked, revision, set_state
 from .render import Document
 
 WEB = Path(__file__).with_name("web")
@@ -331,6 +331,14 @@ class _Request(BaseHTTPRequestHandler):
             if self.server.executor is None:
                 raise FileNotFoundError
             library = self.server.snapshot(refresh=True)
+            if path == "/api/state":
+                entry = library.entries[payload["experiment"]]
+                if not entry["page"]:
+                    raise ValueError("Only an experiment with a notebook can hold a state")
+                set_state(asset(library.root, entry["page"]), str(payload["state"]))
+                with self.server.lock:
+                    self.server.updated = float("-inf")      # the next catalog must show it
+                return self.json({"state": payload["state"]})
             rel = library.canonical(str(payload.get("path", "")))
             if rel not in library.pages:
                 raise FileNotFoundError(rel)

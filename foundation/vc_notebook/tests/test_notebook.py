@@ -4,6 +4,7 @@ import base64
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
+import re
 import shutil
 import subprocess
 from threading import Thread
@@ -68,6 +69,39 @@ def test_experiment_tags(tmp_path):
         tagged(tags=bad)
         with pytest.raises(ValueError, match=message):
             notebook.validate(tmp_path)
+
+
+def test_experiment_state_is_shown_checked_and_changed(tmp_path):
+    book(tmp_path / "NOTEBOOK.ipynb", cells=[markdown("# Study")])
+    page = tmp_path / "experiments" / "sample" / "experiment.ipynb"
+    book(page, metadata={"id": "sample", "title": "Sample", "state": "active"}, cells=[markdown("# Sample")])
+    (tmp_path / "experiments" / "plain").mkdir()
+    (tmp_path / "experiments" / "plain" / "README.md").write_text("# Plain\n")
+    state = lambda get: {e["id"]: e["state"] for e in json.loads(get("/api/catalog")[1])["experiments"]}
+    send = lambda experiment, value: json.dumps({"experiment": experiment, "state": value}).encode()
+
+    with running(tmp_path) as get:
+        assert state(get) == {"sample": "active", "plain": ""}
+        get("/api/state", 501, method="POST", body=send("sample", "paused"))
+
+    with running(tmp_path, allow_exec=True) as get:
+        token = re.search(r'vc-exec-token" content="([^"]+)"', get("/notebook")[1].decode())[1]
+        headers = {"Content-Type": "application/json", "X-VC-Token": token}
+        get("/api/state", 403, method="POST", body=send("sample", "paused"), headers={"Content-Type": "application/json"})
+        written = page.stat().st_mtime_ns
+        get("/api/state", 200, method="POST", body=send("sample", "paused"), headers=headers)
+        assert state(get)["sample"] == "paused" and page.stat().st_mtime_ns == written
+        saved = json.loads(page.read_text())
+        assert saved["metadata"]["vc_tomography"] == {"id": "sample", "title": "Sample", "state": "paused"} and len(saved["cells"]) == 1
+        get("/api/state", 400, method="POST", body=send("sample", "asleep"), headers=headers)
+        get("/api/state", 400, method="POST", body=send("plain", "active"), headers=headers)
+        get("/api/state", 404, method="POST", body=send("missing", "active"), headers=headers)
+        get("/api/state", 200, method="POST", body=send("sample", ""), headers=headers)
+        assert state(get)["sample"] == "" and "state" not in json.loads(page.read_text())["metadata"]["vc_tomography"]
+
+    book(page, metadata={"id": "sample", "state": "asleep"}, cells=[markdown("# Sample")])
+    with pytest.raises(ValueError, match="unknown state"):
+        notebook.validate(tmp_path)
 
 
 def gray(path):

@@ -187,6 +187,12 @@ Writing, header checks and reads go through vc_reader (`images.write_tiff` with 
 `images.tiff_pages`, level selection on `images.open`'s source). It needs a vc_reader with those;
 rebuild an older one.
 
+### Mark the state of an experiment
+
+`metadata.vc_tomography.state` is `active`, `paused`, `completed`, `archived` or `abandoned`. The experiments page shows it next
+to the title and filters by it. A server started with `--allow-exec` also changes it: choose a state on the experiments page or
+at the top of the experiment, and it is written to the notebook.
+
 ### Tag an experiment
 
 `metadata.vc_tomography.tags` on an experiment notebook puts tags next to its title on the experiments page.

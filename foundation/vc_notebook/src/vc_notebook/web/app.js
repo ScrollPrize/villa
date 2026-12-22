@@ -12,12 +12,14 @@ const date = s => s.slice(0, 16).replace('T', ' ');
 const format = e => date(e.date) + '  ·  ' + e.title;
 const pageLink = page => at('/read/' + page.split('/').map(encodeURIComponent).join('/'));
 const assetLink = page => (saved ? 'content/files/' : '/files/') + page.split('/').map(encodeURIComponent).join('/');
+let stateFilter = query.get('state') || '';
 const familyUrl = (id, search = '', sort = '', section = '') => {
     const params = new URLSearchParams();
     if (section) params.set('section', section);
     if (id != null) params.set('family', id);
     if (search) params.set('q', search);
     if (sort && sort !== 'date') params.set('sort', sort);
+    if (stateFilter) params.set('state', stateFilter);
     return at('/notebook' + (params.size ? '?' + params : ''));
 };
 const element = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
@@ -237,6 +239,41 @@ let showHidden = false;
 try { showHidden = localStorage.getItem('vc_notebook_show_hidden') === 'yes'; } catch { /* Storage may be blocked. */ }
 const listed = e => showHidden || !hiding(e).length;
 
+// The state of the work on an experiment. Only a server that may run cells may also write one to a notebook.
+const STATES = ['active', 'paused', 'completed', 'archived', 'abandoned'];
+const capital = s => s[0].toUpperCase() + s.slice(1);
+const inState = e => !stateFilter || (stateFilter === 'none' ? !e.state : e.state === stateFilter);
+
+function stateBadge(e, changed) {
+    if (e.state === undefined) return null;      // a server started before states existed
+    if (!(catalog.execEnabled && execToken && e.page?.endsWith('.ipynb')))
+        return e.state ? Object.assign(element('span', capital(e.state)), {className: 'state ' + e.state}) : null;
+    const select = document.createElement('select');
+    const show = () => { select.className = 'state ' + (e.state || 'unset'); select.value = e.state || ''; };
+    select.add(new Option('No state', ''));
+    for (const s of STATES) select.add(new Option(capital(s), s));
+    select.setAttribute('aria-label', 'State of ' + e.title);
+    select.onchange = async () => {
+        try {
+            notice('');
+            await postExec('state', {experiment: e.id, state: select.value});
+            e.state = select.value;
+            changed?.();
+        } catch (error) { notice(error.message); }
+        show();
+    };
+    show();
+    return select;
+}
+
+function stateChoice(entries) {
+    $('state').hidden = !entries.some(e => e.state !== undefined);
+    const select = $('state'), n = s => entries.filter(e => (e.state || 'none') === s).length;
+    select.replaceChildren(new Option(`All states (${entries.length})`, ''),
+        ...STATES.map(s => new Option(`${capital(s)} (${n(s)})`, s)), new Option(`No state (${n('none')})`, 'none'));
+    select.value = stateFilter;
+}
+
 function hiddenChoice(entries) {
     const hidden = entries.filter(e => hiding(e).length);
     const labels = [...new Set(hidden.flatMap(e => hiding(e).map(t => t.label)))];
@@ -255,6 +292,7 @@ function studyRow(e, sortMode = 'date', showFamily = false) {
     when.title = e.updated ? `Created ${date(e.date)} · Updated ${date(e.updated)}` : date(e.date);
     when.append(element('span', time));
     const body = document.createElement('div');
+    body.className = 'studyBody';
     const run = e.comparisons[0];
     const title = link(e.title, e.page || !run ? expUrl(e) : viewUrl(e,run));
     title.title = e.directory + '/';
@@ -271,11 +309,16 @@ function studyRow(e, sortMode = 'date', showFamily = false) {
     for (const t of e.tags || []) if (t.note) body.append(Object.assign(element('p', t.note), {className: 'tagNote ' + t.color}));
     if (e.question) body.append(element('p', e.question));
     row.append(when, body);
+    const side = document.createElement('div');
+    side.className = 'studySide';
     if (run) {
         const images = link(plural(e.comparisons.length, 'comparison') + ' ↗', viewUrl(e,run));
         images.setAttribute('aria-label', 'Compare images for ' + e.title);
-        row.append(images);
-    } else row.append(element('small', 'Notebook only'));
+        side.append(images);
+    } else side.append(element('small', 'Notebook only'));
+    const state = stateBadge(e, browse);
+    if (state) side.append(state);
+    row.append(side);
     return row;
 }
 
@@ -286,7 +329,7 @@ function browse() {
     $('conclusionsTab').href = familyUrl(selected?.id, search, sortMode, 'conclusions');
     const byKey = e => Date.parse((sortMode === 'updated' || sortMode === 'updated-flat') ? (e.updated || e.date) : e.date) || 0;
     const matches = [...matching(search)].sort((a, b) => byKey(b) - byKey(a));
-    const entries = matches.filter(listed);
+    const entries = matches.filter(e => listed(e) && inState(e));
     const inFamily = (e, fid) => e.family === fid || (fid && e.family.startsWith(fid + '/'));
     const directGroups = new Map(catalog.families.map(f => [f.id, []]));
     const subtreeGroups = new Map(catalog.families.map(f => [f.id, []]));
@@ -299,6 +342,7 @@ function browse() {
     const visible = selected ? (subtreeGroups.get(selected.id) || []) : entries;
     const here = matches.filter(e => !selected || inFamily(e, selected.id));
     hiddenChoice(here);
+    stateChoice(here.filter(listed));
     const count = visible.reduce((sum,e) => sum + e.comparisons.length, 0);
     $('collection').textContent = selected?.title || 'All experiments';
     $('totals').textContent = plural(visible.length, 'experiment') + ' · ' + plural(count, 'comparison');
@@ -368,7 +412,7 @@ function browse() {
         }
     }
     if (!visible.length) {
-        root.append(element('p', here.length ? 'Every experiment here is hidden by its tag. ' : 'No experiments match this search. '), link('Clear filters', familyUrl(undefined, '', sortMode)));
+        root.append(element('p', here.some(listed) ? 'No experiment here has this state. ' : here.length ? 'Every experiment here is hidden by its tag. ' : 'No experiments match this search. '), link('Clear filters', '/notebook'));
     }
 }
 
@@ -478,6 +522,9 @@ async function renderPage(refresh = false) {
     $('reader').hidden = false;
     $('studyPath').hidden = !active?.family;
     if (active?.family) $('studyPath').textContent = active.directory + '/';
+    const state = active && page === active.page && stateBadge(active);
+    $('studyState').hidden = !state;
+    $('studyState').replaceChildren(...(state ? [state] : []));
     $('headings').replaceChildren();
     $('download').hidden = !page;
     $('live').textContent = file ? (page.endsWith('.ipynb') ? file.count + ' saved cells' : 'Markdown') : 'Index';
@@ -652,6 +699,11 @@ async function start() {
             };
         }
         $('filter').oninput = () => {
+            history.replaceState(null, '', familyUrl(query.get('family'), $('filter').value, $('sort')?.value || 'date'));
+            browse();
+        };
+        $('state').onchange = () => {
+            stateFilter = $('state').value;
             history.replaceState(null, '', familyUrl(query.get('family'), $('filter').value, $('sort')?.value || 'date'));
             browse();
         };
