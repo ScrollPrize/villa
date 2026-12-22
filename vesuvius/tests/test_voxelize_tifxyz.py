@@ -138,16 +138,18 @@ def assert_pyramid(root, expected):
     for level in range(voxelizer.PYRAMID_LEVELS):
         step = 2**level
         store = ZarrWriter.open(str(root / str(level)), auth=None)
+        assert store.dtype == expected.dtype
         np.testing.assert_array_equal(open_zarr(root / str(level))[:], expected[::step, ::step, ::step])
         for index in store.stored_chunks():
             region = tuple(slice(i * c, (i + 1) * c) for i, c in zip(index, store.chunks))
             assert np.any(expected[::step, ::step, ::step][region[:3]]), (level, index)
 
 
-@pytest.mark.parametrize('chunk_size', [0, 4])
+@pytest.mark.parametrize('dtype', ['uint16', 'uint8'])
+@pytest.mark.parametrize('chunk_size', [0, 4, 64])  # 64: cubic chunks larger than the volume
 @pytest.mark.parametrize('workers', [1, 4])
 @pytest.mark.parametrize('z', [0, 40])  # first and last slice of an odd-sized volume
-def test_pyramid_stores_only_occupied_chunks(tmp_path, monkeypatch, z, workers, chunk_size):
+def test_pyramid_stores_only_occupied_chunks(tmp_path, monkeypatch, z, workers, chunk_size, dtype):
     row, col = np.mgrid[:5, :5].astype(np.float32)
     for name, depth in (('a', z), ('b', abs(z - 6))):  # two meshes, two z bands
         xyz = np.stack((col + 2, row + 2, np.full_like(row, depth)), axis=-1)
@@ -155,9 +157,9 @@ def test_pyramid_stores_only_occupied_chunks(tmp_path, monkeypatch, z, workers, 
     output = tmp_path / 'labels'
     monkeypatch.setattr(sys, 'argv', [
         'voxelize_objs', str(tmp_path / 'surfaces'), '--spatial-shape', '41', '33', '21',
-        '--output_path', str(output), '--num_workers', str(workers), '--chunk_size', str(chunk_size)])
+        '--output_path', str(output), '--num_workers', str(workers), '--chunk_size', str(chunk_size), '--label-dtype', dtype])
     voxelizer.main()
-    expected = np.zeros((41, 33, 21), np.uint16)
+    expected = np.zeros((41, 33, 21), dtype)
     expected[z, 2:7, 2:7] = 1
     expected[abs(z - 6), 2:7, 2:7] = 2
     assert_pyramid(output, expected)
