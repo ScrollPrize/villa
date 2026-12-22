@@ -1,6 +1,4 @@
 #include "LineAnnotationDialog.hpp"
-#include <QGuiApplication>
-#include <QMetaMethod>
 #include "fibers3d/Fiber3DPanel.hpp"
 #include "elements/PaneBorder.hpp"
 #include "elements/SpinBoxFit.hpp"
@@ -22,7 +20,6 @@
 #include "vc/core/util/QuadSurface.hpp"
 
 #include <QAbstractItemView>
-#include <QCheckBox>
 #include <QAbstractSpinBox>
 #include <QAction>
 #include <QApplication>
@@ -524,26 +521,18 @@ public:
     // map the dialog's line positions (the current-position marker, clicks
     // on the bar) to fractions (see GeneratedOverviewAnchor); empty means the
     // plain proportional layout.
-    // Line ranges as fractions: drawn dimmed, and the approved / stale
-    // stretches (a thin underline).
-    struct RangeFractions {
-        std::vector<std::pair<double, double>> dimmed, approved, stale;
-    };
-
     void setLineData(size_t linePointCount,
                      std::vector<ControlDot> dots,
                      std::vector<std::pair<double, double>> gapFractionRanges,
                      std::vector<std::pair<double, double>> damagedFractionRanges,
                      std::vector<vc3d::line_annotation::GeneratedOverviewAnchor> positionAnchors,
                      std::vector<double> cumulativeArcLength,
-                     double totalArcLength,
-                     RangeFractions ranges = {})
+                     double totalArcLength)
     {
         _linePointCount = linePointCount;
         _dots = std::move(dots);
         _gapFractionRanges = std::move(gapFractionRanges);
         _damagedFractionRanges = std::move(damagedFractionRanges);
-        _ranges = std::move(ranges);
         _anchors = std::move(positionAnchors);
         _cumulativeArcLength = std::move(cumulativeArcLength);
         _totalArcLength = totalArcLength;
@@ -635,23 +624,6 @@ protected:
             painter.setPen(basePen);
             painter.drawLine(QPointF(cursorX, midY), QPointF(lineEndX, midY));
         }
-        // Dimmed ranges: the baseline at half intensity over whatever
-        // style lies there.
-        painter.setPen(QPen(QColor(0, 0, 0, 140), 3.0));
-        for (const auto& [first, second] : _ranges.dimmed) {
-            if (std::isfinite(first) && std::isfinite(second) && second > first)
-                painter.drawLine(QPointF(xForFraction(first), midY), QPointF(xForFraction(second), midY));
-        }
-        // Approved (green) and stale (amber) stretches: an underline.
-        const auto underline = [&](const std::vector<std::pair<double, double>>& ranges, const QColor& color) {
-            painter.setPen(QPen(color, 2.0));
-            for (const auto& [first, second] : ranges) {
-                if (std::isfinite(first) && std::isfinite(second) && second > first)
-                    painter.drawLine(QPointF(xForFraction(first), midY + 5.0), QPointF(xForFraction(second), midY + 5.0));
-            }
-        };
-        underline(_ranges.approved, QColor(60, 220, 110));
-        underline(_ranges.stale, QColor(255, 180, 40));
 
         if (std::isfinite(_currentPosition)) {
             painter.setPen(QPen(_currentColor, 2.0));
@@ -731,7 +703,6 @@ private:
     double _totalArcLength = 0.0;
     std::vector<std::pair<double, double>> _gapFractionRanges;
     std::vector<std::pair<double, double>> _damagedFractionRanges;
-    RangeFractions _ranges;
     double _currentPosition = std::numeric_limits<double>::quiet_NaN();
     QColor _currentColor{0, 245, 255};
 };
@@ -1236,63 +1207,6 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
     _enableEditingButton->hide();
     buttonLayout->addWidget(_enableEditingButton);
     connect(_enableEditingButton, &QPushButton::clicked, this, &LineAnnotationDialog::editingRequested);
-    // Approval window: a stretch between two arbitrary points of the line and
-    // its state, once for the geometry and once for the normals.
-    _approvalPanel = new QWidget(buttonRow);
-    _approvalPanel->setObjectName(QStringLiteral("lineAnnotationApprovalPanel"));
-    {
-        auto* layout = new QHBoxLayout(_approvalPanel);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(4);
-        const auto bound = [&](const QString& text, const QString& tip, const char* name, int which) {
-            auto* button = new QPushButton(text, _approvalPanel);
-            button->setObjectName(QLatin1String(name));
-            button->setToolTip(tip);
-            layout->addWidget(button);
-            connect(button, &QPushButton::clicked, this, [this, which]() {
-                emit approvalSelectionBoundRequested(which, _currentLinePosition);
-            });
-        };
-        bound(tr("Start here"), tr("The stretch starts at the current position of the line."),
-              "lineAnnotationApprovalStart", 0);
-        bound(tr("End here"), tr("The stretch ends at the current position of the line."),
-              "lineAnnotationApprovalEnd", 1);
-        bound(tr("Whole fiber"), tr("The stretch is the whole annotated line."), "lineAnnotationApprovalWhole", 2);
-        const auto state = [&](const QString& label, const char* name, int aspect) {
-            layout->addWidget(new QLabel(label, _approvalPanel));
-            auto* combo = new QComboBox(_approvalPanel);
-            combo->setObjectName(QLatin1String(name));
-            combo->addItems({tr("undefined"), tr("approved"), tr("broken")});
-            combo->setToolTip(tr("State of the selected stretch. Approved: the solver uses it as shown. Broken: the "
-                                 "solver removes it. Stored at once."));
-            layout->addWidget(combo);
-            connect(combo, qOverload<int>(&QComboBox::activated), this, [this, aspect](int index) {
-                emit approvalStateRequested(aspect, index);
-            });
-            return combo;
-        };
-        _approvalGeometryCombo = state(tr("Geometry:"), "lineAnnotationApprovalGeometry", 0);
-        _approvalNormalsCombo = state(tr("Normals:"), "lineAnnotationApprovalNormals", 1);
-        _approvalLabel = new QLabel(_approvalPanel);
-        _approvalLabel->setObjectName(QStringLiteral("lineAnnotationApprovalLabel"));
-        layout->addWidget(_approvalLabel);
-        _approvalStopButton = new QPushButton(tr("Stop iterative"), _approvalPanel);
-        _approvalStopButton->setObjectName(QStringLiteral("lineAnnotationApprovalStopIterative"));
-        _approvalStopButton->setToolTip(tr("Stop iterative annotation and close this window; closing it otherwise "
-                                           "(Esc) opens the next stretch."));
-        _approvalStopButton->hide();
-        layout->addWidget(_approvalStopButton);
-        connect(_approvalStopButton, &QPushButton::clicked, this, [this]() {
-            // Stopped first, so that the closing window opens nothing.
-            emit iterativeStopRequested();
-            close();
-        });
-    }
-    // A row of its own under the tool row, which has no room left for it.
-    static_cast<QHBoxLayout*>(_approvalPanel->layout())->addStretch(1);
-    _approvalPanel->layout()->setContentsMargins(6, 2, 6, 2);
-    _approvalPanel->hide();
-    _layout->insertWidget(0, _approvalPanel, 0);
     _fiberNameLabel = new QLabel(buttonRow);
     _fiberNameLabel->setObjectName(QStringLiteral("lineAnnotationFiberNameLabel"));
     _fiberNameLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -1591,9 +1505,7 @@ void LineAnnotationDialog::updateFiberDisplayControlsAndGuides()
         const QSignalBlocker blocker(_controlAngleSpin);
         const double angle = _angleControlIndex
             ? _generatedViews.controlAngleOffsetsDegrees[*_angleControlIndex] * _displayTangentSign : 0;
-        // In the approval window the angle of a normal point is set here;
-        // the controller refuses it on a control point of the fiber.
-        const bool angleEditable = _angleControlIndex.has_value() && (!_readOnly || _approvalMode);
+        const bool angleEditable = _angleControlIndex.has_value() && !_readOnly;
         if (_controlAngleSpin->isEnabled() != angleEditable)
             _controlAngleSpin->setEnabled(angleEditable);
         if (std::abs(_controlAngleSpin->value() - angle) >= 0.005) _controlAngleSpin->setValue(angle);
@@ -2032,34 +1944,6 @@ void LineAnnotationDialog::setLineSolveActivity(bool running, bool pending)
     const bool changed = _lineSolveRunning != running || _lineSolvePending != pending;
     _lineSolveRunning = running;
     _lineSolvePending = pending;
-    // Say so while an edit's re-trace is running or queued: the strips keep
-    // their old geometry until it lands, and without this an edit looks lost.
-    if (auto* content = centralWidget()) {
-        if (!_lineSolveNotice) {
-            auto* notice = new QLabel(content);
-            notice->setObjectName(QStringLiteral("lineAnnotationLineSolveNotice"));
-            notice->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-            notice->setAttribute(Qt::WA_StyledBackground, true);
-            notice->setAlignment(Qt::AlignCenter);
-            notice->setStyleSheet(QStringLiteral(
-                "#lineAnnotationLineSolveNotice { background-color: rgba(200, 120, 20, 220); color: white;"
-                " font-weight: 600; border-radius: 4px; padding: 4px 14px; }"));
-            notice->hide();
-            _lineSolveNotice = notice;
-        }
-        auto* notice = static_cast<QLabel*>(_lineSolveNotice.data());
-        if (running || pending) {
-            notice->setText(running && pending ? tr("Re-tracing after your edit… more edits queued. Your edits are kept; the strips update when it lands.")
-                            : running ? tr("Re-tracing after your edit… Your edit is kept; the strips update when it lands.")
-                                      : tr("Edit queued for re-tracing… Your edit is kept; the strips update when it lands."));
-            notice->adjustSize();
-            notice->move(std::max(0, (content->width() - notice->width()) / 2), 40);
-            notice->show();
-            notice->raise();
-        } else {
-            notice->hide();
-        }
-    }
     _paneActivity.setSolveRunning(running);
     updatePaneBorders();
     // Every geometry publish arrives BEFORE the controller's report on it
@@ -2370,19 +2254,6 @@ void LineAnnotationDialog::setFiberTags(const std::vector<std::string>& knownTag
     _tagRowLayout->addWidget(addButton);
 }
 
-void LineAnnotationDialog::setLineRangeDisplay(const LineRangeDisplay& ranges)
-{
-    const bool changed = ranges.dimmed != _lineRanges.dimmed || ranges.approved != _lineRanges.approved ||
-                         ranges.stale != _lineRanges.stale;
-    _lineRanges = ranges;
-    _generatedViews.dimmedLineRanges = ranges.dimmed;
-    if (changed && _hasGeneratedViews) {
-        rebuildGeneratedOverlays();
-        _overviewLayoutDirty = true;
-        updateOverviewBar();
-    }
-}
-
 void LineAnnotationDialog::setCloseAfterFinalizationAllowed(bool allowed)
 {
     _closeAfterFinalizationAllowed = allowed;
@@ -2400,354 +2271,6 @@ void LineAnnotationDialog::setReadOnly(bool readOnly, bool canEdit)
     }
     _fiberWidthSpin->setEnabled(!readOnly);
     if (_controlAngleSpin && readOnly) _controlAngleSpin->setEnabled(false);
-}
-
-void LineAnnotationDialog::setApprovalMode(bool approval)
-{
-    _approvalMode = approval;
-    _approvalPanel->setVisible(approval);
-    if (!approval) return;
-    // No way from here into editing the fiber; the width is shown only (the
-    // cross view's edge handles need one).
-    _enableEditingButton->hide();
-    // Tags belong to the fiber, which is not edited here.
-    _tagRowWidget->hide();
-    _fiberWidthSpin->setEnabled(true);
-    _fiberWidthSpin->setToolTip(tr("Shown width in this window only; it is not saved to the fiber."));
-    // The side strip pans up and down here (see where the strips are built).
-    if (_stripViewers.size() > 1 && _stripViewers[1]) _stripViewers[1]->setPinnedSurfaceY(std::nullopt);
-}
-
-void LineAnnotationDialog::showLinePosition(double linePosition)
-{
-    if (!_hasGeneratedViews) return;
-    setCurrentLinePosition(linePosition);
-    centerStripsOnLinePosition(linePosition, true);
-}
-
-void LineAnnotationDialog::showLineRange(double from, double to)
-{
-    if (!_hasGeneratedViews || !(to > from)) return;
-    const double middle = 0.5 * (from + to);
-    setCurrentLinePosition(middle);
-    // The strips share position and zoom: the range fills them, centred.
-    for (const auto& stripViewer : _stripViewers) {
-        if (!stripViewer) continue;
-        auto camera = stripViewer->cameraState();
-        if (const auto scale = generatedStripScaleForLinePositionRange(
-                stripViewer, std::optional<std::pair<double, double>>(std::pair{from, to}),
-                &_generatedViews.stripPositionMap))
-            camera.scale = *scale;
-        stripViewer->applyCameraState(camera);
-    }
-    centerStripsOnLinePosition(middle, true);
-}
-
-void LineAnnotationDialog::setApprovalDisplay(const ApprovalDisplay& display)
-{
-    _approvalDisplay = display;
-    const auto show = [](QComboBox* combo, int state) {
-        const QSignalBlocker blocker(combo);
-        combo->setCurrentIndex(state);  // -1: mixed, shown empty
-    };
-    show(_approvalGeometryCombo, display.geometryState);
-    show(_approvalNormalsCombo, display.normalsState);
-    _approvalGeometryCombo->setEnabled(display.selection.has_value());
-    _approvalNormalsCombo->setEnabled(display.selection.has_value());
-    QString text = display.selection
-        ? tr("stretch %1 to %2").arg(display.selection->first, 0, 'f', 0).arg(display.selection->second, 0, 'f', 0)
-        : tr("no stretch selected");
-    text += tr(" · %1 normal points").arg(display.normalPoints);
-    if (!display.stale.empty()) text += tr(" · %1 stale").arg(display.stale.size());
-    _approvalLabel->setText(text);
-    _approvalStopButton->setVisible(display.iterative);
-    if (!display.costs.isEmpty() && !_approvalCostDock) {
-        auto* dock = new QDockWidget(tr("Costs"), this);
-        dock->setObjectName(QStringLiteral("lineAnnotationApprovalCostDock"));
-        dock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
-        _approvalCostLabel = new QLabel(dock);
-        _approvalCostLabel->setObjectName(QStringLiteral("lineAnnotationApprovalCosts"));
-        _approvalCostLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        _approvalCostLabel->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-        _approvalCostLabel->setMargin(6);
-        dock->setWidget(_approvalCostLabel);
-        addDockWidget(Qt::LeftDockWidgetArea, dock);
-        // Above the Fibers 3D dock, in its column.
-        if (_fibers3DDock && dockWidgetArea(_fibers3DDock) == Qt::LeftDockWidgetArea)
-            splitDockWidget(dock, _fibers3DDock, Qt::Vertical);
-        _approvalCostDock = dock;
-    }
-    if (_approvalCostDock) {
-        _approvalCostLabel->setText(display.costs);
-        _approvalCostDock->setVisible(!display.costs.isEmpty());
-    }
-    const QString frame = QStringLiteral("QComboBox { border: 2px solid %1; }")
-                              .arg(vc3d::line_annotation::approvalMarkedColor().name());
-    _approvalGeometryCombo->setStyleSheet(display.markGeometry ? frame : QString());
-    _approvalNormalsCombo->setStyleSheet(display.markNormals ? frame : QString());
-    // On the overview bar: approved geometry, broken (as stale is drawn) and
-    // everything outside the selected stretch dimmed.
-    LineRangeDisplay ranges;
-    ranges.approved = display.approvedGeometry;
-    ranges.stale = display.broken;
-    if (display.selection && !_generatedViews.linePoints.empty()) {
-        const double last = double(_generatedViews.linePoints.size() - 1);
-        if (display.selection->first > 0) ranges.dimmed.emplace_back(0.0, display.selection->first);
-        if (display.selection->second < last) ranges.dimmed.emplace_back(display.selection->second, last);
-    }
-    setLineRangeDisplay(ranges);
-    rebuildApprovalCrossingBar();
-    // The crossings are circled in the cut views too.
-    if (_hasGeneratedViews && !_closing) rebuildGeneratedDynamicOverlays();
-}
-
-namespace {
-// Draws the lines from the neighbour dropdowns to the crossing points; mouse
-// events pass through to the strip.
-class ApprovalCrossingLines : public QWidget
-{
-public:
-    explicit ApprovalCrossingLines(QWidget* parent) : QWidget(parent)
-    {
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-        setAttribute(Qt::WA_NoSystemBackground);
-    }
-    struct Line {
-        QPoint from, to;
-        bool cycle = false;
-    };
-    std::vector<Line> lines;
-
-protected:
-    void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setBrush(Qt::NoBrush);
-        // The cycle's relations last, so nothing is drawn over them.
-        for (const bool cycle : {false, true}) {
-            painter.setPen(cycle ? QPen(vc3d::line_annotation::approvalMarkedColor(), 4.0) : QPen(QColor(255, 214, 64, 220), 1.5));
-            const int radius = cycle ? 8 : 4;
-            for (const auto& line : lines) {
-                if (line.cycle != cycle) continue;
-                painter.drawLine(line.from, line.to);
-                painter.drawEllipse(line.to, radius, radius);
-            }
-        }
-    }
-};
-} // namespace
-
-// One box per crossing (the unsigned separation estimate, a mark when the
-// normals do not say which fiber lies outside, and the state) and a small
-// button with the same choices for where boxes would overlap.
-void LineAnnotationDialog::rebuildApprovalCrossingBar()
-{
-    for (auto& box : _approvalCrossingBoxes) {
-        if (box.full) box.full->deleteLater();
-        if (box.compact) box.compact->deleteLater();
-    }
-    _approvalCrossingBoxes.clear();
-    auto* viewer = _stripViewers.size() > 1 ? _stripViewers[1].data() : nullptr;
-    if (!_approvalMode || !viewer) return;
-    if (!_approvalCrossingBar || _approvalCrossingBar->parentWidget() != viewer) {
-        if (_approvalCrossingBar) _approvalCrossingBar->deleteLater();
-        _approvalCrossingBar = new ApprovalCrossingLines(viewer);
-        _approvalCrossingBar->setObjectName(QStringLiteral("lineAnnotationApprovalCrossingBar"));
-        viewer->installEventFilter(this);
-        _approvalCrossingBar->show();
-    }
-    const QStringList states{tr("undefined"), tr("direct"), tr("distant")};
-    for (size_t i = 0; i < _approvalDisplay.crossings.size(); ++i) {
-        const auto& crossing = _approvalDisplay.crossings[i];
-        const int state = std::clamp(crossing.state, 0, 2);
-        const QString estimate = crossing.estimateHalves > 0
-            ? QStringLiteral("±%1").arg(crossing.estimateHalves / 2.0, 0, 'f', 1)
-            : QStringLiteral("±?");
-        const QString cycleFrame = QStringLiteral("border: 2px solid %1;").arg(vc3d::line_annotation::approvalMarkedColor().name());
-        if (crossing.marker) {
-            // A relation of the cycle that is no crossing: a named mark.
-            auto* mark = new QLabel(tr("%1 %2").arg(crossing.kind, crossing.other), viewer);
-            mark->setAutoFillBackground(true);
-            mark->setMargin(2);
-            mark->setStyleSheet(QStringLiteral("QLabel { %1 font-weight: bold; background: palette(window); }")
-                                    .arg(cycleFrame));
-            mark->setToolTip(tr("Relation of the opened cycle with fiber %1: %2. It has no neighbour state to set.")
-                                 .arg(crossing.other, crossing.kind));
-            mark->setObjectName(QStringLiteral("approvalCycleMark"));
-            mark->setProperty("relationKind", crossing.kind);
-            mark->adjustSize();
-            mark->hide();
-            auto* small = new QLabel(crossing.kind.left(1), viewer);
-            small->setAutoFillBackground(true);
-            small->setMargin(2);
-            small->setStyleSheet(mark->styleSheet());
-            small->setToolTip(mark->toolTip());
-            small->adjustSize();
-            small->hide();
-            _approvalCrossingBoxes.push_back({mark, small});
-            continue;
-        }
-        QString tip = crossing.cycle ? tr("Relation of the opened cycle.\n") : QString();
-        tip += tr("Crossing with fiber %1.\n").arg(crossing.other);
-        if (crossing.windingCost > 0)
-            tip += tr("Its winding steps cost %1 in the solve (its sign bound not counted).\n")
-                       .arg(crossing.windingCost, 0, 'f', 3);
-        tip += crossing.estimateHalves > 0
-            ? tr("Measured separation: %1 windings (0.5 is a direct neighbour, 1.5 one sheet over; "
-                 "it does not say which fiber lies outside).\n").arg(estimate)
-            : tr("No separation was measured here.\n");
-        if (!crossing.signKnown)
-            tip += tr("The normals do not say which of the two fibers lies outside: a direct neighbour "
-                      "states nothing in the solve until they do.\n");
-        tip += tr("State: %1.\n").arg(states[state]);
-        tip += tr("direct: the two fibers lie on neighbouring sheets.\n"
-                  "distant: farther apart. The estimate is kept if it says so too; otherwise the "
-                  "distance is dropped and only the side stays, moved one sheet out.");
-        const auto request = [this, index = int(i)](int chosen) {
-            emit approvalCrossingStateRequested(index, chosen);
-        };
-
-        auto* full = new QWidget(viewer);
-        full->setAutoFillBackground(true);
-        full->setCursor(Qt::ArrowCursor);
-        auto* layout = new QHBoxLayout(full);
-        layout->setContentsMargins(3, 1, 3, 1);
-        layout->setSpacing(3);
-        QString text = crossing.signKnown ? estimate : tr("%1 sign ?").arg(estimate);
-        if (crossing.windingCost > 0) text += tr(" · cost %1").arg(crossing.windingCost, 0, 'f', 2);
-        auto* label = new QLabel(text, full);
-        if (!crossing.signKnown) label->setStyleSheet(QStringLiteral("color: #d99a2b;"));
-        layout->addWidget(label);
-        auto* combo = new QComboBox(full);
-        combo->addItems(states);
-        combo->setCurrentIndex(state);
-        combo->setFocusPolicy(Qt::NoFocus);
-        layout->addWidget(combo);
-        full->setToolTip(tip);
-        connect(combo, &QComboBox::activated, this, request);
-        if (crossing.cycle) {
-            full->setObjectName(QStringLiteral("approvalCycleCrossing"));
-            full->setAttribute(Qt::WA_StyledBackground);
-            full->setStyleSheet(QStringLiteral("#approvalCycleCrossing { %1 background: palette(window); } "
-                                               "#approvalCycleCrossing > QLabel { font-weight: bold; }")
-                                    .arg(cycleFrame));
-            layout->setContentsMargins(5, 3, 5, 3);
-        }
-        full->adjustSize();
-        full->hide();
-
-        // The same choices behind a small button: "?" undefined, "d" direct, "D" distant.
-        auto* compact = new QToolButton(viewer);
-        compact->setText(state == 0 ? QStringLiteral("?") : state == 1 ? QStringLiteral("d") : QStringLiteral("D"));
-        compact->setPopupMode(QToolButton::InstantPopup);
-        compact->setCursor(Qt::ArrowCursor);
-        compact->setFocusPolicy(Qt::NoFocus);
-        compact->setToolTip(tip);
-        if (crossing.cycle)
-            compact->setStyleSheet(QStringLiteral("QToolButton { %1 font-weight: bold; padding: 2px 5px; }")
-                                       .arg(cycleFrame));
-        auto* menu = new QMenu(compact);
-        // The measured estimate as a heading, then the state to choose.
-        auto* heading = menu->addAction(crossing.signKnown ? tr("estimate %1").arg(estimate)
-                                                           : tr("estimate %1, sign ?").arg(estimate));
-        heading->setEnabled(false);
-        menu->addSeparator();
-        for (int choice = 0; choice < states.size(); ++choice) {
-            auto* action = menu->addAction(states[choice]);
-            action->setCheckable(true);
-            action->setChecked(choice == state);
-            connect(action, &QAction::triggered, this, [request, choice]() { request(choice); });
-        }
-        compact->setMenu(menu);
-        compact->adjustSize();
-        compact->hide();
-        _approvalCrossingBoxes.push_back({full, compact});
-    }
-    layoutApprovalCrossingBar();
-}
-
-void LineAnnotationDialog::layoutApprovalCrossingBar()
-{
-    auto* bar = static_cast<ApprovalCrossingLines*>(_approvalCrossingBar.data());
-    if (!bar) {
-        // The strips were rebuilt and took the boxes with them.
-        if (_approvalMode && !_approvalDisplay.crossings.empty() && _stripViewers.size() > 1 && _stripViewers[1])
-            rebuildApprovalCrossingBar();
-        return;
-    }
-    if (!bar->parentWidget()) return;
-    auto* parent = bar->parentWidget();
-    bar->setGeometry(parent->rect());
-    bar->lines.clear();
-    auto* viewer = _stripViewers.size() > 1 ? _stripViewers[1].data() : nullptr;
-    auto* view = viewer ? viewer->graphicsView() : nullptr;
-    auto* quad = viewer ? dynamic_cast<QuadSurface*>(viewer->currentSurface()) : nullptr;
-    const bool ready = view && quad && _hasGeneratedViews && viewer == parent;
-    const auto toParent = [&](const QPointF& scene) {
-        return parent->mapFromGlobal(view->viewport()->mapToGlobal(view->mapFromScene(scene)));
-    };
-    const QRect area = ready ? QRect(parent->mapFromGlobal(view->viewport()->mapToGlobal(QPoint(0, 0))),
-                                     view->viewport()->size())
-                             : QRect();
-    // Per edge (0 top, 1 bottom) and row: the right end of what is placed.
-    std::array<std::vector<int>, 2> rowEnd;
-    const size_t count = std::min(_approvalCrossingBoxes.size(), _approvalDisplay.crossings.size());
-    for (size_t i = 0; i < count; ++i) {
-        if (auto* full = _approvalCrossingBoxes[i].full.data()) full->hide();
-        if (auto* compact = _approvalCrossingBoxes[i].compact.data()) compact->hide();
-    }
-    // The opened cycle's relations take their places first: where boxes
-    // would overlap, it is another crossing that shrinks to the button.
-    for (const bool cyclePass : {true, false})
-    for (size_t i = 0; ready && i < count; ++i) {
-        const auto& crossing = _approvalDisplay.crossings[i];
-        if (crossing.cycle != cyclePass) continue;
-        auto* full = _approvalCrossingBoxes[i].full.data();
-        auto* compact = _approvalCrossingBoxes[i].compact.data();
-        if (!full || !compact) continue;
-        const QPoint onLine = toParent(vc3d::line_annotation::generatedStripLinePositionToScene(
-            viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap));
-        if (onLine.x() < area.left() || onLine.x() > area.right()) continue;
-        // The other fiber's crossing point in this strip decides the edge. It
-        // is placed in this crossing's cross-section: its offset across the
-        // strip there. A search for the nearest strip point instead finds
-        // anything for a point off the strip, the fiber itself included.
-        QPoint target = onLine;
-        if (std::isfinite(crossing.otherPoint[0]))
-            if (const auto scene = vc3d::line_annotation::generatedStripCrossSectionPointToScene(
-                    viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap, crossing.otherPoint))
-                target = toParent(*scene);
-        const int edge = target.y() > onLine.y() ? 1 : 0;
-        // The dropdown where it fits beside what is placed on its edge, the
-        // small button otherwise; the button moves to a further row if needed.
-        const auto place = [&](QWidget* widget, bool anyRow) {
-            const QSize size = widget->sizeHint();
-            const int left = std::clamp(onLine.x() - size.width() / 2, area.left(),
-                                        std::max(area.left(), area.right() - size.width()));
-            auto& rows = rowEnd[size_t(edge)];
-            for (size_t row = 0; row < (anyRow ? rows.size() + 1 : std::max<size_t>(rows.size(), 1)); ++row) {
-                if (row < rows.size() && left < rows[row] + 2) {
-                    if (!anyRow) return false;
-                    continue;
-                }
-                if (row > 0 && !anyRow) return false;
-                if (row >= rows.size()) rows.resize(row + 1, area.left() - 10);
-                const int step = int(row) * (size.height() + 2);
-                const int top = edge == 0 ? area.top() + 2 + step : area.bottom() - 2 - size.height() - step;
-                widget->setGeometry(left, top, size.width(), size.height());
-                widget->show();
-                widget->raise();
-                rows[row] = left + size.width();
-                bar->lines.push_back({QPoint(left + size.width() / 2, edge == 0 ? top + size.height() : top),
-                                      target, crossing.cycle});
-                return true;
-            }
-            return false;
-        };
-        if (!place(full, false)) place(compact, true);
-    }
-    bar->update();
 }
 
 void LineAnnotationDialog::setWorkspaceEmbedded(bool embedded)
@@ -3054,8 +2577,7 @@ void LineAnnotationDialog::anchorGeneratedStripSurfacesForUpdate(
     // The new strips' centre row is where each camera stays pinned (the row
     // layout is normally unchanged, so this is a no-op most of the time).
     for (size_t i = 0; i < newQuads.size(); ++i) {
-        // (The approval window's side strip pans freely and is never pinned.)
-        if (_stripViewers[i] && newQuads[i] && !(_approvalMode && i == 1)) {
+        if (_stripViewers[i] && newQuads[i]) {
             _stripViewers[i]->setPinnedSurfaceY(generatedStripCenterlineSurfaceY(newQuads[i]));
         }
     }
@@ -3125,7 +2647,7 @@ bool LineAnnotationDialog::setGeneratedLineViews(
     GeneratedViews views,
     const CChunkedVolumeViewer::CameraState& camera)
 {
-    cancelCrossSectionDrag(tr("the views were rebuilt while it was pending"));
+    cancelCrossSectionDrag();
     if (!_viewerManager || !_layout || views.linePoints.empty() ||
         views.lineUpVectors.size() != views.linePoints.size() ||
         !views.lineSurface || !views.lineSideSlice ||
@@ -3165,7 +2687,6 @@ bool LineAnnotationDialog::setGeneratedLineViews(
         const double previousLinePosition = _currentLinePosition;
         const float previousDisplayTangentSign = _displayTangentSign;
         _generatedViews = std::move(views);
-        _generatedViews.dimmedLineRanges = _lineRanges.dimmed;
         invalidateStripContextIndex();
         noteDisplayedLineControls();
         _displayTangentSign = vc3d::line_annotation::generatedDisplayTangentSign(
@@ -3226,7 +2747,6 @@ bool LineAnnotationDialog::setGeneratedLineViews(
             !updateSidePlaneSurface(_generatedViews.sideCutSurface.get(),
                                     _currentLinePosition)) {
             _generatedViews = _heldGeneratedViews;
-            _generatedViews.dimmedLineRanges = _lineRanges.dimmed;
             invalidateStripContextIndex();
             // The held controls may be a provisional publish; the line-space
             // bookkeeping is restored from its own snapshot.
@@ -3436,7 +2956,6 @@ bool LineAnnotationDialog::setGeneratedLineViews(
     _generatedTopWidget = nullptr;
 
     _generatedViews = views;
-    _generatedViews.dimmedLineRanges = _lineRanges.dimmed;
     invalidateStripContextIndex();
     // Freshly built views (a new fiber, or panes rebuilt from scratch): the
     // settled layout, if any, belonged to the previous geometry.
@@ -3635,7 +3154,7 @@ bool LineAnnotationDialog::setGeneratedLineViews(
                                                   QPoint globalPos) {
         forwardOverviewControlContextMenu(linePosition, globalPos);
     };
-    _layout->insertWidget(2, overviewBar, 0);
+    _layout->insertWidget(1, overviewBar, 0);
     _generatedContainers.push_back(overviewBar);
     _overviewBar = overviewBar;
 
@@ -3687,13 +3206,8 @@ bool LineAnnotationDialog::setGeneratedLineViews(
         }
         // The fiber line stays on the strip's vertical centre: pans move the
         // strip along the line only and zooms are anchored on the centre row.
-        // Except the side strip of the approval window: the fibers crossing
-        // above and below the line have to be reachable, so it pans freely.
-        if (_approvalMode && stripIndex == 1)
-            viewer->setPinnedSurfaceY(std::nullopt);
-        else
-            viewer->setPinnedSurfaceY(generatedStripCenterlineSurfaceY(
-                dynamic_cast<QuadSurface*>(viewer->currentSurface())));
+        viewer->setPinnedSurfaceY(generatedStripCenterlineSurfaceY(
+            dynamic_cast<QuadSurface*>(viewer->currentSurface())));
         viewer->applyCameraState(stripCamera);
         bindPaneInteractions(surfaceName, viewer, false);
         connect(viewer,
@@ -3768,7 +3282,6 @@ bool LineAnnotationDialog::setGeneratedLineViews(
         _generatedOverlayRefreshConnections.push_back(
             viewer->connectOverlaysUpdated(this, [this, viewer]() {
                 syncLinkedStripCamera(viewer);
-                layoutApprovalCrossingBar();
                 // The hover glow is NOT re-resolved here: the markers it sits
                 // on move only with the coalesced static rebuild (16 ms) or
                 // the pan tick's translation, and both refresh it themselves,
@@ -3953,12 +3466,6 @@ LineAnnotationDialog::showGeneratedControlPointContextMenu(
     options.mergeWithCandidateEnabled = mergeCandidateState.enabled;
     options.mergeWithCandidateLabel = mergeCandidateState.label;
     options.newLinkedToCandidateLabel = newLinkedToCandidateState.label;
-    if (_approvalMode) {
-        // The stretch of the fiber map's approval list nearest the click.
-        options.windowActions.emplace_back(tr("Open this stretch"), [this, linePosition]() {
-            emit approvalSelectionBoundRequested(3, linePosition);
-        });
-    }
     options.fiberDisplayNameForId = std::move(fiberDisplayNameForId);
     options.branchLinkDirection = branchLinkDirectionForViewer(viewer, linePosition);
     options.deleteControlPoint = [this, surfaceName](double selectedLinePosition,
@@ -4266,24 +3773,7 @@ vc3d::line_annotation::GeneratedOverlay LineAnnotationDialog::sideCutOverlayFor(
                     control.linePosition > highPosition);
         });
     }
-    overlay.constraintCrossings = constraintCrossingsNear(_sideCutViewer, views.sideCutSurface.get());
     return overlay;
-}
-
-std::vector<LineAnnotationDialog::GeneratedOverlay::ConstraintCrossingMarker> LineAnnotationDialog::constraintCrossingsNear(
-    CChunkedVolumeViewer* viewer, PlaneSurface* plane) const
-{
-    std::vector<GeneratedOverlay::ConstraintCrossingMarker> out;
-    if (!_approvalMode || !plane || !viewer || _approvalDisplay.crossings.empty()) return out;
-    const auto threshold = vc3d::line_annotation::generatedCrossSliceControlPointDistanceThreshold(viewer);
-    if (!threshold) return out;
-    for (const auto& crossing : _approvalDisplay.crossings) {
-        if (!finitePoint(crossing.otherPoint)) continue;
-        const float distance = plane->pointDist(crossing.otherPoint);
-        if (std::isfinite(distance) && std::abs(distance) <= *threshold)
-            out.push_back({crossing.otherPoint, crossing.cycle});
-    }
-    return out;
 }
 
 std::optional<std::pair<double, uint64_t>> LineAnnotationDialog::nearestVisibleLinePosition(
@@ -4392,8 +3882,7 @@ void LineAnnotationDialog::setCurrentLinePosition(double position,
     if (!currentChanged) {
         return;
     }
-    cancelCrossSectionDrag(tr("the current line position changed from %1 to %2 while it was pending (the cut follows "
-                              "the mouse over the strips, an arrow pan, or a navigation)").arg(_currentLinePosition).arg(position));
+    cancelCrossSectionDrag();
     if (currentChanged && _generatedViews.currentCutSurface) {
         _currentCutNormalOffsetVx = 0.0;
         _currentCutStraightAheadActive = false;
@@ -5625,7 +5114,7 @@ void LineAnnotationDialog::updateStaticStripOverlaysForPan()
 
 void LineAnnotationDialog::clearFastGeneratedOverlayItemRefs()
 {
-    cancelCrossSectionDrag(tr("the views' overlay items were replaced while it was pending"));
+    cancelCrossSectionDrag();
     _crossSectionDragPreview = nullptr;
     _fiberGuides = {};
     _fastStripOverlayItems.clear();
@@ -5975,8 +5464,6 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
         !_fastCurrentCutOverlayItems.breakRings ||
         !_fastCurrentCutOverlayItems.fiberIntersections ||
         !_fastCurrentCutOverlayItems.linkCandidateFiberIntersections ||
-        !_fastCurrentCutOverlayItems.constraintCrossings ||
-        !_fastCurrentCutOverlayItems.markedConstraintCrossings ||
         std::any_of(_fastCurrentCutOverlayItems.branchLinkFiberIntersections.begin(),
                     _fastCurrentCutOverlayItems.branchLinkFiberIntersections.end(),
                     [](const QGraphicsPathItem* item) { return !item; }) ||
@@ -6108,16 +5595,6 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
             linkCandidateFiberIntersectionPen);
         _fastCurrentCutOverlayItems.linkCandidateFiberIntersections->setBrush(Qt::NoBrush);
         _fastCurrentCutOverlayItems.linkCandidateFiberIntersections->setZValue(168.5);
-        _fastCurrentCutOverlayItems.constraintCrossings = new QGraphicsPathItem();
-        _fastCurrentCutOverlayItems.constraintCrossings->setPen(fiberIntersectionPen);
-        _fastCurrentCutOverlayItems.constraintCrossings->setBrush(Qt::NoBrush);
-        _fastCurrentCutOverlayItems.constraintCrossings->setZValue(168.6);
-        QPen markedConstraintCrossingPen(vc3d::line_annotation::approvalMarkedColor());
-        markedConstraintCrossingPen.setWidthF(2.5);
-        _fastCurrentCutOverlayItems.markedConstraintCrossings = new QGraphicsPathItem();
-        _fastCurrentCutOverlayItems.markedConstraintCrossings->setPen(markedConstraintCrossingPen);
-        _fastCurrentCutOverlayItems.markedConstraintCrossings->setBrush(Qt::NoBrush);
-        _fastCurrentCutOverlayItems.markedConstraintCrossings->setZValue(168.7);
 
         // Linked-fiber X markers and their connectors, one item per link
         // state so each wears its control point's colour.
@@ -6174,9 +5651,7 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
             _fastCurrentCutOverlayItems.kollesisRings,
             _fastCurrentCutOverlayItems.breakRings,
             _fastCurrentCutOverlayItems.fiberIntersections,
-            _fastCurrentCutOverlayItems.linkCandidateFiberIntersections,
-            _fastCurrentCutOverlayItems.constraintCrossings,
-            _fastCurrentCutOverlayItems.markedConstraintCrossings};
+            _fastCurrentCutOverlayItems.linkCandidateFiberIntersections};
         for (auto* item : _fastCurrentCutOverlayItems.branchLinkFiberIntersections) {
             groupItems.push_back(item);
         }
@@ -6447,17 +5922,6 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
     _fastCurrentCutOverlayItems.fiberIntersections->setPath(fiberIntersectionPath);
     _fastCurrentCutOverlayItems.linkCandidateFiberIntersections->setPath(
         linkCandidateFiberIntersectionPath);
-    {
-        QPainterPath plain, marked;
-        for (const auto& crossing : constraintCrossingsNear(viewer, currentCutPlane)) {
-            const QPointF scenePoint = viewer->volumeToScene(crossing.point);
-            if (!std::isfinite(scenePoint.x()) || !std::isfinite(scenePoint.y())) continue;
-            const qreal radius = crossing.marked ? 9.0 : 7.0;
-            (crossing.marked ? marked : plain).addEllipse(scenePoint, radius, radius);
-        }
-        _fastCurrentCutOverlayItems.constraintCrossings->setPath(plain);
-        _fastCurrentCutOverlayItems.markedConstraintCrossings->setPath(marked);
-    }
     for (size_t state = 0; state < FastCurrentCutOverlayItems::kLinkStateCount; ++state) {
         _fastCurrentCutOverlayItems.branchLinkFiberIntersections[state]->setPath(
             branchLinkFiberIntersectionPaths[state]);
@@ -6555,6 +6019,55 @@ cv::Vec3f LineAnnotationDialog::interpolatedLineUp(double linePosition, const cv
     return normalizedOrNan(up);
 }
 
+cv::Vec3f LineAnnotationDialog::interpolatedOrientedNormal(double linePosition) const
+{
+    const cv::Vec3f nan{std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN()};
+    const auto& normals = _generatedViews.hasManualDisplayNormals && !_generatedViews.displayLineNormals.empty()
+        ? _generatedViews.displayLineNormals : _generatedViews.lineNormals;
+    if (normals.empty() || !std::isfinite(linePosition)) {
+        return nan;
+    }
+
+    const double position = std::clamp(
+        linePosition, 0.0, static_cast<double>(normals.size() - 1));
+    const int lower = static_cast<int>(std::floor(position));
+    const int upper = std::min<int>(lower + 1, static_cast<int>(normals.size()) - 1);
+    const cv::Vec3f lowerNormal = normals[static_cast<size_t>(lower)];
+    cv::Vec3f upperNormal = normals[static_cast<size_t>(upper)];
+    if (!finitePoint(lowerNormal) || !finitePoint(upperNormal) ||
+        cv::norm(lowerNormal) <= 1.0e-6f ||
+        cv::norm(upperNormal) <= 1.0e-6f) {
+        return nan;
+    }
+    if (lowerNormal.dot(upperNormal) < 0.0f) {
+        upperNormal = -upperNormal;
+    }
+
+    const float t = static_cast<float>(position - static_cast<double>(lower));
+    return normalizedOrNan(lowerNormal * (1.0f - t) + upperNormal * t);
+}
+
+cv::Vec3f LineAnnotationDialog::interpolatedLineNormal(double linePosition,
+                                                       const cv::Vec3f& tangent) const
+{
+    const cv::Vec3f nan{std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN()};
+    cv::Vec3f up = interpolatedOrientedNormal(linePosition);
+    if (!finitePoint(up)) {
+        return nan;
+    }
+    up -= tangent * up.dot(tangent);
+    // A tiny projection means the sheet normal runs nearly along the tangent
+    // (extreme bend): the direction is unstable, so let the caller fall back.
+    if (cv::norm(up) <= 0.1f) {
+        return nan;
+    }
+    return normalizedOrNan(up);
+}
+
 bool LineAnnotationDialog::updatePlaneSurface(PlaneSurface* plane, double linePosition) const
 {
     if (!plane) {
@@ -6562,10 +6075,16 @@ bool LineAnnotationDialog::updatePlaneSurface(PlaneSurface* plane, double linePo
     }
     const cv::Vec3f origin = interpolatedLinePoint(linePosition);
     const cv::Vec3f tangent = interpolatedLineTangent(linePosition);
-    // The cut's up is the strip's own normal at this line position (the
-    // normal of the ribbon the strip views draw), and nothing else: the strip
-    // and its cuts are one frame, so they cannot disagree.
-    const cv::Vec3f upHint = interpolatedLineUp(linePosition, tangent);
+    // Display up for the cut: the sampled sheet normal, sign-oriented away
+    // from the scroll center (with the scene's y-down rendering this shows
+    // the sheet horizontal with the fiber's center-facing surface at the top
+    // of the view) -- and the orientation is a pure function of the line
+    // position. The transported line up remains the fallback where samples
+    // are missing or, at extreme bends, nearly parallel to the tangent.
+    cv::Vec3f upHint = interpolatedLineNormal(linePosition, tangent);
+    if (!finitePoint(upHint)) {
+        upHint = interpolatedLineUp(linePosition, tangent);
+    }
     if (!finitePoint(origin) || !finitePoint(tangent) || !finitePoint(upHint) ||
         cv::norm(tangent) <= 1.0e-6f ||
         cv::norm(upHint) <= 1.0e-6f) {
@@ -6600,15 +6119,18 @@ bool LineAnnotationDialog::updateSidePlaneSurface(PlaneSurface* plane, double li
         return false;
     }
     // The side cut is the current cut's frame rotated a quarter turn: the
-    // plane spanned by the line tangent and the strip's normal, viewed with
-    // the fiber vertical. A windowed PCA fit of
+    // plane spanned by the line tangent and the (away-from-center oriented)
+    // sheet normal, viewed with the fiber vertical. A windowed PCA fit of
     // the line was used here before, but its plane tumbles where the fiber's
     // cross-fiber wander is nearly isotropic (no well-defined local fiber
     // plane); the sheet frame is always defined and keeps both cut views
     // consistent. normal = sheetNormal x tangent puts the stored sheet
     // normal on the view's x axis, so the direction shown at the top of the
     // current cut (toward the scroll center) points screen-left.
-    const cv::Vec3f sheetNormal = interpolatedLineUp(linePosition, tangent);
+    cv::Vec3f sheetNormal = interpolatedLineNormal(linePosition, tangent);
+    if (!finitePoint(sheetNormal)) {
+        sheetNormal = interpolatedLineUp(linePosition, tangent);
+    }
     if (!finitePoint(sheetNormal) || cv::norm(sheetNormal) <= 1.0e-6f) {
         return false;
     }
@@ -6665,7 +6187,7 @@ bool LineAnnotationDialog::event(QEvent* event)
 
 void LineAnnotationDialog::stopArrowPanForFocusLoss()
 {
-    cancelCrossSectionDrag(tr("the annotation window lost focus or was deactivated while it was pending"));
+    cancelCrossSectionDrag();
     // The key-up goes to whichever window took focus (Alt-Tab mid-hold), and
     // an inactive window must not keep rendering a pan at all: braking into
     // the next target can mean minutes of four-pane rendering at low speeds
@@ -6677,7 +6199,7 @@ void LineAnnotationDialog::stopArrowPanForFocusLoss()
 
 void LineAnnotationDialog::hideEvent(QHideEvent* event)
 {
-    cancelCrossSectionDrag(tr("the annotation window was hidden while it was pending"));
+    cancelCrossSectionDrag();
     QMainWindow::hideEvent(event);
     // Hiding the workspace in place (an embedding tab switch) fires no
     // activation change, and the key-up then goes elsewhere; a pan running in
@@ -6741,7 +6263,7 @@ bool LineAnnotationDialog::handleKeyPress(QKeyEvent* event)
         return false;
     }
     if (_crossSectionDrag) {
-        if (event->key() == Qt::Key_Escape) cancelCrossSectionDrag(tr("Escape was pressed"));
+        if (event->key() == Qt::Key_Escape) cancelCrossSectionDrag();
         event->accept();
         return true;
     }
@@ -6830,7 +6352,6 @@ bool LineAnnotationDialog::handleKeyRelease(QKeyEvent* event)
         return false;
     }
     if (_crossSectionDrag && event->key() == Qt::Key_Shift && !event->isAutoRepeat()) {
-        Logger()->info("Line annotation cross drag: Shift key-up received; mouse still down {}", _crossSectionDrag->mouseDown);
         // If the mouse is still down, its release will finish the last stroke.
         if (!_crossSectionDrag->mouseDown) finishCrossSectionDrag();
         event->accept();
@@ -6871,20 +6392,10 @@ bool LineAnnotationDialog::handleKeyRelease(QKeyEvent* event)
     return true;
 }
 
-void LineAnnotationDialog::cancelCrossSectionDrag(const QString& discardedBecause)
+void LineAnnotationDialog::cancelCrossSectionDrag()
 {
     cancelDirectionDrag();
     const bool wasDragging = _crossSectionDrag.has_value();
-    // A stroke the user made (committed to the preview, or still held) that
-    // is thrown away is said, with the reason.
-    if (wasDragging && !discardedBecause.isEmpty() &&
-        (_crossSectionDrag->changed || (_crossSectionDrag->mouseDown && _crossSectionDrag->moved))) {
-        Logger()->warn("Line annotation cross drag: discarded ({}); changed {} normalChanged {} mouseDown {}",
-                       discardedBecause.toStdString(), _crossSectionDrag->changed, _crossSectionDrag->normalChanged,
-                       _crossSectionDrag->mouseDown);
-        emit editGestureRefused(tr("The Shift-drag in the cross view"), tr("the pending drag was discarded because %1").arg(discardedBecause));
-    }
-    if (_crossSectionCommitPoll) _crossSectionCommitPoll->stop();
     _crossSectionDrag.reset();
     if (auto* item = dynamic_cast<QGraphicsPathItem*>(_crossSectionDragPreview.data()))
         item->hide();
@@ -6899,34 +6410,16 @@ void LineAnnotationDialog::cancelCrossSectionDrag(const QString& discardedBecaus
     }
 }
 
-void LineAnnotationDialog::reportUnreceivedEditCommit(const QString& gesture, const QMetaMethod& commitSignal)
-{
-    if (_editCommitReceived) return;
-    const bool connected = isSignalConnected(commitSignal);
-    Logger()->warn("Line annotation: {} was committed but not received ({})", gesture.toStdString(),
-                   connected ? "the receiver did not acknowledge it" : "nothing is connected to the commit");
-    emit editGestureRefused(gesture, connected
-        ? tr("it was committed, but its receiver did not take it over")
-        : tr("it was committed, but nothing is connected to receive it (the window is not set up for editing)"));
-}
-
 void LineAnnotationDialog::finishCrossSectionDrag()
 {
     if (!_crossSectionDrag) return;
     const auto edit = *_crossSectionDrag;
-    Logger()->info("Line annotation cross drag: commit; changed {} normalChanged {} handle {} width {} line position {}",
-                   edit.changed, edit.normalChanged, edit.handle, edit.width, edit.linePosition);
     cancelCrossSectionDrag();
-    if (!edit.changed)
-        emit editGestureRefused(tr("The Shift-drag in the cross view"), tr("no stroke of it changed the cross-section (the mouse did not move, or every stroke was discarded)"));
     if (edit.changed) {
         const uint64_t token = recordPendingPlacement(cv::Vec3f(edit.center), edit.linePosition);
-        _editCommitReceived = false;
         emit crossSectionDragFinished(_generatedViews.currentCutName, cv::Vec3f(edit.center),
             edit.linePosition, cv::Vec3f(edit.lineAnchor), cv::Vec3f(edit.normal), edit.normalChanged);
         retirePendingPlacement(token);
-        reportUnreceivedEditCommit(tr("The Shift-drag in the cross view"),
-                                   QMetaMethod::fromSignal(&LineAnnotationDialog::crossSectionDragFinished));
     }
 }
 
@@ -6962,15 +6455,6 @@ bool LineAnnotationDialog::handleDirectionDragEvent(QObject* watched, QEvent* ev
     const QPointF scene=view->mapToScene(mouse->pos());
     if (event->type()==QEvent::MouseButtonPress) {
         if (mouse->button()!=Qt::LeftButton || mouse->modifiers()!=Qt::ShiftModifier) return false;
-        // A read-only window has none of its edit signals connected.
-        if (_readOnly) {
-            emit editGestureRefused(tr("The direction drag in the strip"),
-                                    _approvalMode
-                                        ? tr("the approval window changes normals only, never the fiber's geometry")
-                                        : tr("this fiber is open read only; click \"Enable editing\" first (or check "
-                                             "\"Open fibers editable\" in the menu)"));
-            return true;
-        }
         if (_optimizationInputBlocked || !_hasGeneratedViews) return true;
         auto surface=strip==0 ? _generatedViews.lineSurface : _generatedViews.lineSideSlice;
         if (!surface) return true;
@@ -7045,18 +6529,13 @@ bool LineAnnotationDialog::handleDirectionDragEvent(QObject* watched, QEvent* ev
         const auto completed=drag;
         cancelDirectionDrag();
         if (result) {
-            _editCommitReceived = false;
             if (completed.createControl) {
                 const uint64_t token = recordPendingPlacement(completed.point, completed.linePosition);
                 emit controlDirectionCreated(completed.point, completed.linePosition,
                                              completed.lineAnchor, cv::Vec3f(*result));
                 retirePendingPlacement(token);
-                reportUnreceivedEditCommit(tr("The direction drag in the strip"),
-                                           QMetaMethod::fromSignal(&LineAnnotationDialog::controlDirectionCreated));
             } else {
                 emit controlDirectionChanged(index,cv::Vec3f(*result));
-                reportUnreceivedEditCommit(tr("The direction drag in the strip"),
-                                           QMetaMethod::fromSignal(&LineAnnotationDialog::controlDirectionChanged));
             }
         }
     }
@@ -7084,23 +6563,9 @@ bool LineAnnotationDialog::handleCrossSectionDragEvent(QObject* watched, QEvent*
         if (_crossSectionDrag && _crossSectionDrag->mouseDown) return true;
         if (mouse->button() != Qt::LeftButton || mouse->modifiers() != Qt::ShiftModifier)
             return _crossSectionDrag.has_value();
-        // A read-only window has none of its edit signals connected: the
-        // gesture would preview and then go nowhere.
-        if (_readOnly && !_approvalMode) {
-            emit editGestureRefused(tr("The Shift-drag in the cross view"), tr("this fiber is open read only; click \"Enable editing\" first (or check "
-                                            "\"Open fibers editable\" in the menu)"));
-            return true;
-        }
         if (!_hasGeneratedViews || _optimizationInputBlocked ||
-            !controlPointPlacementAllowedAt(_currentLinePosition) || !_generatedViews.currentCutSurface) {
-            emit editGestureRefused(tr("The Shift-drag in the cross view"), 
-                !_hasGeneratedViews ? tr("the views are not built yet")
-                : _optimizationInputBlocked ? tr("input is blocked while the line is being optimized")
-                : !_generatedViews.currentCutSurface ? tr("there is no cross-section plane at this position")
-                : tr("no control point may be placed at line position %1 (beyond a kollesis termination, inside a "
-                     "gap, or further than the extrapolation distance from every control point)").arg(_currentLinePosition));
+            !controlPointPlacementAllowedAt(_currentLinePosition) || !_generatedViews.currentCutSurface)
             return true;
-        }
         cancelArrowPan();
         CrossSectionDrag drag = _crossSectionDrag.value_or(CrossSectionDrag{});
         _lineUpdatePending = false;
@@ -7122,7 +6587,7 @@ bool LineAnnotationDialog::handleCrossSectionDragEvent(QObject* watched, QEvent*
         const QPointF y = viewer->surfaceCoordsToScene(0, 1) - zero;
         bool invertible = false;
         const auto inverse = QTransform(x.x(), x.y(), y.x(), y.y(), 0, 0).inverted(&invertible);
-        if (!invertible) { emit editGestureRefused(tr("The Shift-drag in the cross view"), tr("the cross view's scene transform cannot be inverted")); return true; }
+        if (!invertible) return true;
         // The image plane stays fixed between strokes, even though the preview
         // axis/normal have rotated. Convert the mouse with that original plane.
         const cv::Vec3d planeX = _generatedViews.currentCutSurface->basisX();
@@ -7130,17 +6595,10 @@ bool LineAnnotationDialog::handleCrossSectionDragEvent(QObject* watched, QEvent*
         drag.sceneX = planeX * inverse.m11() + planeY * inverse.m12();
         drag.sceneY = planeX * inverse.m21() + planeY * inverse.m22();
         if (!std::isfinite(cv::norm(drag.center)) || !std::isfinite(cv::norm(drag.sceneX)) ||
-            !std::isfinite(cv::norm(drag.sceneY))) {
-            emit editGestureRefused(tr("The Shift-drag in the cross view"), tr("the line point or the cross-section plane at this position is not finite"));
-            return true;
-        }
+            !std::isfinite(cv::norm(drag.sceneY))) return true;
         double best = std::numeric_limits<double>::infinity();
-        // The approval window turns the normal only: the centre is no handle.
-        // Without a shown width there are no edges either: the drag then
-        // turns a line through the line point (handle 2).
         for (int handle : {0, -1, 1}) {
             if (handle && drag.width <= 0) continue;
-            if (!handle && _approvalMode && drag.width > 0) continue;
             const cv::Vec3d point = drag.center + drag.axis * (handle * drag.width / 2);
             const QPointF screen = view->viewportTransform().map(viewer->volumeToScene(cv::Vec3f(point)));
             const QPointF distance = screen - mouse->position();
@@ -7151,9 +6609,6 @@ bool LineAnnotationDialog::handleCrossSectionDragEvent(QObject* watched, QEvent*
                 drag.edgeScene = viewer->volumeToScene(cv::Vec3f(point));
             }
         }
-        if (_approvalMode && drag.width <= 0) drag.handle = 2;
-        Logger()->info("Line annotation cross drag: stroke started; handle {} (0 centre, -1/+1 edges, 2 free line) width {} line position {}",
-                       drag.handle, drag.width, drag.linePosition);
         _crossSectionDrag = drag;
         updateFiberDisplayControlsAndGuides();
         view->setFocus(Qt::MouseFocusReason);
@@ -7166,71 +6621,20 @@ bool LineAnnotationDialog::handleCrossSectionDragEvent(QObject* watched, QEvent*
     const QPointF movement = scene - drag.pressScene;
     if (std::hypot(movement.x(), movement.y()) > 1e-6) drag.moved = true;
     const QPointF offset = scene - (drag.handle ? drag.edgeScene : drag.pressScene);
-    auto result = vc::fiber_tracer::dragFiberWidth(drag.center, drag.normal, drag.axis,
+    const auto result = vc::fiber_tracer::dragFiberWidth(drag.center, drag.normal, drag.axis,
         drag.planeNormal, drag.width, drag.handle, drag.sceneX * offset.x() + drag.sceneY * offset.y());
-    if (drag.handle == 2) {
-        // The line through the line point and the mouse is the fiber's axis
-        // across; the normal is perpendicular to it in the cut plane. Both
-        // keep the side they had, so a drag never turns the normal over.
-        result.reset();
-        const QPointF fromCentre = scene - viewer->volumeToScene(cv::Vec3f(drag.center));
-        const cv::Vec3d direction = drag.sceneX * fromCentre.x() + drag.sceneY * fromCentre.y();
-        const double length = cv::norm(direction);
-        if (length > 1e-9 && std::isfinite(length)) {
-            cv::Vec3d axis = direction / length;
-            if (axis.dot(drag.axis) < 0) axis = -axis;
-            cv::Vec3d normal = drag.planeNormal.cross(axis);
-            const double normalLength = cv::norm(normal);
-            if (normalLength > 1e-9) {
-                normal /= normalLength;
-                if (normal.dot(drag.normal) < 0) normal = -normal;
-                result = vc::fiber_tracer::FiberWidthDragResult{drag.center, normal, axis, 0.0};
-            }
-        }
-    }
-    // The approval window turns the normal about the line point: the centre
-    // and the width stay as they are.
-    if (result && _approvalMode) {
-        result->center = drag.center;
-        result->width = drag.width;
-    }
     if (event->type() == QEvent::MouseButtonRelease) {
-        Logger()->info("Line annotation cross drag: stroke released; handle {} width {} moved {} applied {} shift still held {}",
-                       drag.handle, drag.width, drag.moved, bool(result), mouse->modifiers().testFlag(Qt::ShiftModifier));
-        if (!result && drag.moved)
-            emit editGestureRefused(tr("The Shift-drag in the cross view"), drag.handle != 0
-                ? tr("this stroke gives no direction (the dragged edge was dropped on the opposite edge); it was discarded")
-                : tr("this stroke could not be applied to the cross-section; it was discarded"));
         if (result && drag.moved) {
             drag.center = result->center;
             drag.normal = result->normal;
             drag.axis = result->edgeAxis;
             drag.changed = true;
-            drag.normalChanged = drag.normalChanged || drag.handle != 0;  // also the free line (2)
+            drag.normalChanged = drag.normalChanged || drag.handle != 0;
         }
         drag.mouseDown = false;
         if (QWidget::mouseGrabber() == view->viewport()) view->viewport()->releaseMouse();
         if (!mouse->modifiers().testFlag(Qt::ShiftModifier)) finishCrossSectionDrag();
-        else {
-            drawCrossSectionDragPreview({drag.center, drag.normal, drag.axis, drag.width});
-            // Shift is still held: the key-up commits. It can be delivered
-            // to another widget, so the keyboard itself is watched as well.
-            if (!_crossSectionCommitPoll) {
-                _crossSectionCommitPoll = new QTimer(this);
-                _crossSectionCommitPoll->setInterval(100);
-                connect(_crossSectionCommitPoll, &QTimer::timeout, this, [this] {
-                    if (!_crossSectionDrag || _crossSectionDrag->mouseDown) return;
-                    if (QGuiApplication::queryKeyboardModifiers().testFlag(Qt::ShiftModifier)) return;
-                    auto* focus = QApplication::focusWidget();
-                    Logger()->warn("Line annotation cross drag: Shift is up but its key-up did not reach the annotation window "
-                                   "(focus widget: {} '{}'); committing the pending drag",
-                                   focus ? focus->metaObject()->className() : "none",
-                                   focus ? focus->objectName().toStdString() : std::string());
-                    finishCrossSectionDrag();
-                });
-            }
-            _crossSectionCommitPoll->start();
-        }
+        else drawCrossSectionDragPreview({drag.center, drag.normal, drag.axis, drag.width});
         return true;
     }
     if (!result) {
@@ -7263,22 +6667,9 @@ void LineAnnotationDialog::drawCrossSectionDragPreview(const vc::fiber_tracer::F
         view->viewportTransform().m11(), view->viewportTransform().m12()));
     const QPointF left = viewer->volumeToScene(cv::Vec3f(result->center - result->edgeAxis * (result->width / 2)));
     const QPointF right = viewer->volumeToScene(cv::Vec3f(result->center + result->edgeAxis * (result->width / 2)));
-    if (!(result->width > 0)) {
-        // No width: one line across the whole view at the angle, no handles.
-        const QPointF centre = viewer->volumeToScene(cv::Vec3f(result->center));
-        const QPointF along = viewer->volumeToScene(cv::Vec3f(result->center + result->edgeAxis)) - centre;
-        const double unit = std::hypot(along.x(), along.y());
-        const QRectF visible = view->mapToScene(view->viewport()->rect()).boundingRect();
-        if (unit > 1e-12) {
-            const QPointF reach = along * (std::hypot(visible.width(), visible.height()) / unit);
-            path.moveTo(centre - reach); path.lineTo(centre + reach);
-        }
-        path.addEllipse(centre, radius, radius);
-    } else {
-        path.moveTo(left); path.lineTo(right);
-        for (const auto& point : {left, viewer->volumeToScene(cv::Vec3f(result->center)), right})
-            path.addEllipse(point, radius, radius);
-    }
+    path.moveTo(left); path.lineTo(right);
+    for (const auto& point : {left, viewer->volumeToScene(cv::Vec3f(result->center)), right})
+        path.addEllipse(point, radius, radius);
     if (result->width > 0 && _showFiberWidthAction->isChecked()) {
         const QPointF center = viewer->volumeToScene(cv::Vec3f(result->center));
         const QPointF normal = viewer->volumeToScene(cv::Vec3f(result->center + result->normal)) - center;
@@ -7322,10 +6713,6 @@ bool LineAnnotationDialog::eventFilter(QObject* watched, QEvent* event)
     if (handleCrossSectionDragEvent(watched, event)) return true;
     if (watched == _fiberNameLabel && event->type() == QEvent::Resize) {
         updateFiberNameLabel();
-    }
-    if (_approvalCrossingBar && watched == _approvalCrossingBar->parentWidget() &&
-        event->type() == QEvent::Resize) {
-        layoutApprovalCrossingBar();
     }
     if (_pauseIndicator && watched == _pauseIndicator->parentWidget() &&
         event->type() == QEvent::Resize) {
@@ -7478,31 +6865,13 @@ void LineAnnotationDialog::rebuildOverviewBarLayout()
         }
         dots.push_back(dot);
     }
-    // The displayed line ranges, in the same fractions as the current marker.
-    LineAnnotationOverviewBar::RangeFractions rangeFractions;
-    const auto toFractions = [&](const std::vector<std::pair<double, double>>& ranges) {
-        std::vector<std::pair<double, double>> result;
-        for (const auto& [first, second] : ranges) {
-            const auto fractionOf = [&](double position) {
-                return vc3d::line_annotation::generatedOverviewFraction(
-                    positionAnchors, vc3d::line_annotation::generatedArcLengthAt(cumulativeArcLength, position),
-                    totalArcLength);
-            };
-            result.emplace_back(fractionOf(first), fractionOf(second));
-        }
-        return result;
-    };
-    rangeFractions.dimmed = toFractions(_lineRanges.dimmed);
-    rangeFractions.approved = toFractions(_lineRanges.approved);
-    rangeFractions.stale = toFractions(_lineRanges.stale);
     bar->setLineData(_generatedViews.linePoints.size(),
                      std::move(dots),
                      std::move(gapPieces),
                      std::move(damagedPieces),
                      positionAnchors,
                      cumulativeArcLength,
-                     totalArcLength,
-                     std::move(rangeFractions));
+                     totalArcLength);
 }
 
 void LineAnnotationDialog::updateOverviewBar()

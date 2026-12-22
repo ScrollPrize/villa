@@ -240,24 +240,6 @@ interpolated display normal before insertion, rather than adding a zero-offset
 knot. Existing CP replacements keep their stored normal; explicit edge-drag
 normals take precedence. Uncorrected regions remain unset and follow Lasagna.
 
-**Reviewing against a scaffold solve.** A stretch opened from the scaffold
-approval list (a normal flip suspect, an accused stretch, a constraint's piece)
-is shown with the normals the selected solve used, not with the sampled sheet
-normals: the strip normal the run solved at each point of the fiber's annotated
-line, with the run's whole-fiber sign, turned away from the scroll centre. This
-is not a setting. Those normals are the baseline of every session of that fiber
-from then on - the views, the cut frames and the interpolation of manual
-display normals between control points all start from them - so a flip of the
-solver's normal is visible as a flip of the view, and a manual normal is an
-offset against what the solver believed. Each line point takes the normal of
-the nearest point of the line the run read, so the baseline survives edits of
-the session's line; it is the run's, and does not follow the edits until the
-scaffold is solved again. A solve that stored no normals for the fiber as it is
-now (a links-only run, or a fiber edited since) leaves the annotation on its
-own normals and says so in the map's status line
-(`ScaffoldSolveController::runFiberNormals`,
-`LineAnnotationController::setSolverLineNormals`).
-
 In the upper-left cross view, Shift-left-drag selects the closest of the
 center and two nominal width edges (not the tolerance boundaries), in screen
 space. Moving the center translates it without editing its normal or width.
@@ -470,9 +452,7 @@ The length of a fiber is the arc length of its line between its first and
 last control point, in the annotation frame (voxels). The open tails the
 optimizer extrapolates past the end control points (the extrapolation
 distance, on both sides) are not counted: they are not annotated fiber, and
-they would swamp a short fiber. This is the store-wide rule for every
-consumer, not only the length: see `vc::geometry::annotatedLineRange` in
-vc_object_store's `typed-geometry.md`. It is shown in centimetres when the
+they would swamp a short fiber. It is shown in centimetres when the
 reference frame's voxel size is known (`CState::referenceVoxelSizeUm()`,
 the reference volume's metadata) and in voxels otherwise; the unit
 is never guessed. Centimetres show two decimals everywhere. The shared
@@ -1057,31 +1037,6 @@ Transfer readers accept only version 4 with explicit UUIDs. Tracing annotations
 are optional for typed geometry; when present, descriptors and their diagnostics
 are validated. A descriptor on the final control point is invalid. Evaluation
 that depends on trace provenance requires the per-span descriptors.
-
-## Fiber approval
-
-A fiber is approved in the approval window, the line annotation window in
-approval mode ([fiber_approval_workflow.md](fiber_approval_workflow.md)). The
-approval is a layer stored beside the fiber
-(`vc_object_store/docs/fiber-approval.md`); the fiber is never changed there.
-
-- The window is opened from the Fiber Map on the selected scaffold solve,
-  whose normals are its baseline (`openFiberApproval`, the bridge's
-  `fiber.open_approval`). The session is read-only and has no "Enable
-  editing".
-- A **stretch** between two arbitrary line positions carries a state per
-  aspect: undefined, approved or broken, once for the geometry and once for
-  the normals (`fiber.approval_edit`).
-- A **normal point** is a control point of the window only, tagged
-  `normal_point`. It is placed like a control point or by a Shift-drag in the
-  cross view and deleted like a control point. The correction it states is
-  interpolated between normal points on top of the solve's normals.
-- Every change writes a new generation of the layer together with the
-  normals the views show. The overview bar underlines approved geometry green
-  and broken stretches amber and dims the line outside the selected stretch.
-- Editing a fiber invalidates its approvals where its line points change.
-  "Enable editing" on a fiber that carries approvals asks first.
-- Closing the window with changes makes the Fiber Map solve again.
 
 ## Database persistence
 

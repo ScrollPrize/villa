@@ -1,7 +1,5 @@
 #pragma once
 
-#include "LineAnnotationFiberSegments.hpp"
-#include "LineAnnotationStoredFiber.hpp"
 #include <QMainWindow>
 #include <QColor>
 #include <QElapsedTimer>
@@ -41,7 +39,6 @@ class QGraphicsRectItem;
 class QGraphicsSimpleTextItem;
 class QLabel;
 class QPushButton;
-class QCheckBox;
 class QPlainTextEdit;
 class QMdiArea;
 class QMdiSubWindow;
@@ -115,10 +112,6 @@ public:
         QGraphicsPathItem* breakRings = nullptr;
         QGraphicsPathItem* fiberIntersections = nullptr;
         QGraphicsPathItem* linkCandidateFiberIntersections = nullptr;
-        // An approval window's crossings of the solve (constraintCrossingsNear):
-        // circles, the marked ones in the approval colour.
-        QGraphicsPathItem* constraintCrossings = nullptr;
-        QGraphicsPathItem* markedConstraintCrossings = nullptr;
         // One item per link state (kLinkStateCount, indexed by
         // linkStateIndex): the projected X of a linked fiber and the
         // connector from the local control point, both in that state's colour.
@@ -250,33 +243,10 @@ public:
     void setFiberTags(const std::vector<std::string>& knownTags,
                       const std::vector<std::string>& activeTags,
                       bool enabled);
-    // Line ranges (line positions) marked on the overview bar: drawn dimmed
-    // (also in the strips and cuts), and underlined as approved or stale.
-    struct LineRangeDisplay {
-        std::vector<std::pair<double, double>> dimmed, approved, stale;
-    };
-    void setLineRangeDisplay(const LineRangeDisplay& ranges);
     void setCloseAfterFinalizationAllowed(bool allowed);
     // A stored fiber opens read-only with an Enable editing button (disabled
     // when canEdit is false); the fiber settings are locked meanwhile.
     void setReadOnly(bool readOnly, bool canEdit = true);
-    // The approval window: the fiber stays read only, but normal points can
-    // be set (the cross view's Shift-drag, a control point placement) and
-    // stretches given a state. Call after setReadOnly(true).
-    void setApprovalMode(bool approval);
-    [[nodiscard]] bool approvalMode() const { return _approvalMode; }
-    // Move the views to a position on the line (the cut there, the strips centred on it).
-    void showLinePosition(double linePosition);
-    // Show a range of the line: the strips zoomed onto it and centred, the cut at its middle.
-    void showLineRange(double from, double to);
-    // Line points of the line the views show; 0 without views.
-    [[nodiscard]] size_t generatedLinePointCount() const { return _hasGeneratedViews ? _generatedViews.linePoints.size() : 0; }
-    using ApprovalDisplay = vc3d::line_annotation::ApprovalDisplay;
-    void setApprovalDisplay(const ApprovalDisplay& display);
-    [[nodiscard]] const ApprovalDisplay& approvalDisplay() const { return _approvalDisplay; }
-    // Called by the receiver of an edit commit (crossSectionDragFinished,
-    // controlDirectionCreated, controlDirectionChanged) as it takes it over.
-    void acknowledgeEditCommit() { _editCommitReceived = true; }
     // Menu texts and the Fiber model combo label from the fiber-follow settings.
     void updateFiberFollowMenu();
     void setModelOnlySession(bool enabled);
@@ -298,10 +268,6 @@ signals:
     void crossSectionDragFinished(const std::string& surfaceName, cv::Vec3f point,
                                   double linePosition, cv::Vec3f lineAnchor,
                                   cv::Vec3f normal, bool edge);
-    // An edit gesture the user made that is not applied: which gesture, and
-    // why. Connected for every window (read-only ones too), so no edit is
-    // ever dropped without saying so.
-    void editGestureRefused(const QString& gesture, const QString& reason);
     void paneClosed(const std::string& surfaceName);
     void lineSeedRequested(const std::string& surfaceName, cv::Vec3f volumePoint, QPointF scenePoint);
     // lineAnchor: the 3D point of linePosition on the DISPLAYED line, so the
@@ -381,18 +347,6 @@ signals:
     void fiberFollowSettingsChanged();
     void fiberFollowConfidenceChanged();
     void fiberTagChangeRequested(const QString& tag, bool enabled);
-    // Approval window. bound: 0 the stretch starts, 1 ends at the line
-    // position; 2 selects the whole annotated line; 3 the stretch of the
-    // fiber map's approval list nearest the line position.
-    void approvalSelectionBoundRequested(int bound, double linePosition);
-    // aspect: 0 geometry, 1 normals; state: 0 undefined, 1 approved, 2 broken.
-    void approvalStateRequested(int aspect, int state);
-    // A crossing's neighbour state (ApprovalDisplay::Crossing::state), by its
-    // index in the display's crossings.
-    void approvalCrossingStateRequested(int index, int state);
-    // "Stop iterative" in an iterative annotation window; the window closes
-    // after it.
-    void iterativeStopRequested();
     void closeFinalizationRequested(QCloseEvent* event);
     void reoptimizationModeChanged(LineAnnotationDialog::ReoptimizationMode mode);
     void fiberOptimizationModeChanged(
@@ -452,10 +406,6 @@ private:
         const GeneratedViews& views,
         const vc3d::line_annotation::GeneratedControlPointLinePositionIndex& controlIndex,
         double linePosition) const;
-    // An approval window's crossings of the solve whose other fiber lies near
-    // a cut plane (as near as the X markers drawn there).
-    [[nodiscard]] std::vector<GeneratedOverlay::ConstraintCrossingMarker> constraintCrossingsNear(
-        CChunkedVolumeViewer* viewer, PlaneSurface* plane) const;
     // Coalesced entry point for the mouse-follow path: stores the latest line position and
     // applies it at most once per ~render tick via _lineUpdateTimer, so a burst of mouse-move
     // events collapses into a single (potentially O(N)) plane/overlay rebuild instead of one
@@ -605,9 +555,14 @@ private:
                                    PlaneSurface* plane) const;
     cv::Vec3f interpolatedLinePoint(double linePosition) const;
     cv::Vec3f interpolatedLineTangent(double linePosition) const;
-    // The strip's own normal at a line position (GeneratedViews::lineUpVectors),
-    // perpendicular to the tangent: the one up direction of every cut view.
     cv::Vec3f interpolatedLineUp(double linePosition, const cv::Vec3f& tangent) const;
+    // Interpolated sampled sheet normal (oriented away from the scroll
+    // center, see GeneratedViews::lineNormals). NaN when samples are missing.
+    cv::Vec3f interpolatedOrientedNormal(double linePosition) const;
+    // The same normal projected perpendicular to the tangent. NaN when the
+    // projection is unstable (normal nearly parallel to the tangent, i.e.
+    // extreme bends).
+    cv::Vec3f interpolatedLineNormal(double linePosition, const cv::Vec3f& tangent) const;
     bool updatePlaneSurface(PlaneSurface* plane, double linePosition) const;
     bool updateSidePlaneSurface(PlaneSurface* plane, double linePosition) const;
     bool handleKeyPress(QKeyEvent* event);
@@ -709,21 +664,8 @@ private:
     QPointer<QObject> _directionPreview;
     bool handleDirectionDragEvent(QObject* watched, QEvent* event);
     void cancelDirectionDrag();
-    // `discardedBecause`: why a drag is thrown away rather than committed. A
-    // stroke the user made is then reported (crossSectionDragRefused), never
-    // dropped in silence; empty for the commit path and for "nothing pending".
-    // Receipt of an edit commit: the receiver acknowledges while the commit
-    // signal is being delivered; a commit nobody acknowledged is reported.
-    bool _editCommitReceived = false;
-    // Shown while an edit's re-trace is running or queued (setLineSolveActivity).
-    QPointer<QWidget> _lineSolveNotice;
-    void reportUnreceivedEditCommit(const QString& gesture, const class QMetaMethod& commitSignal);
-    void cancelCrossSectionDrag(const QString& discardedBecause = {});
+    void cancelCrossSectionDrag();
     void finishCrossSectionDrag();
-    // The Shift key-up that commits a pending cross-view drag can go to
-    // another widget; while a stroke is pending this timer looks at the
-    // keyboard itself and commits once Shift is up.
-    QTimer* _crossSectionCommitPoll = nullptr;
     void drawCrossSectionDragPreview(const vc::fiber_tracer::FiberWidthDragResult& result);
     void updateFiberDisplayControlsAndGuides();
     void updateFiberWidthCursor(CChunkedVolumeViewer* viewer, std::optional<QPointF> scenePoint);
@@ -738,31 +680,7 @@ private:
     QSpinBox* _maxControlPointExtrapolationDistanceSpin = nullptr;
     QLabel* _fiberNameLabel = nullptr;
     QPushButton* _enableEditingButton = nullptr;
-    LineRangeDisplay _lineRanges;
     bool _readOnly = false;
-    bool _approvalMode = false;
-    QWidget* _approvalPanel = nullptr;
-    QLabel* _approvalLabel = nullptr;
-    // The approval window's costs (ApprovalDisplay::costs), in a dock of its
-    // own above the Fibers 3D dock; made with the first costs shown.
-    QPointer<QDockWidget> _approvalCostDock;
-    QLabel* _approvalCostLabel = nullptr;
-    QComboBox* _approvalGeometryCombo = nullptr;
-    QComboBox* _approvalNormalsCombo = nullptr;
-    QPushButton* _approvalStopButton = nullptr;
-    ApprovalDisplay _approvalDisplay;
-    // The neighbour dropdowns: one per crossing along the top or bottom edge
-    // of the side strip (the side the other fiber crosses on), moved with the
-    // strips' camera; a small button where two dropdowns would overlap. The
-    // bar draws a line from each to the other fiber's crossing point.
-    QPointer<QWidget> _approvalCrossingBar;
-    struct ApprovalCrossingBox {
-        QPointer<QWidget> full;
-        QPointer<QWidget> compact;
-    };
-    std::vector<ApprovalCrossingBox> _approvalCrossingBoxes;
-    void rebuildApprovalCrossingBar();
-    void layoutApprovalCrossingBar();
     QPointer<QLabel> _optimizationStatusLabel;
     bool _optimizationStatusOptimized = false;
     QWidget* _fiberTraceStatus = nullptr;

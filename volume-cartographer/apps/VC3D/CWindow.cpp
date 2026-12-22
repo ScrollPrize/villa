@@ -12,7 +12,6 @@
 #include <vc_object_store/objects/GeometryCoordinates.hpp>
 #include <vc_object_store/objects/VolumeTransforms.hpp>
 #include "vc/core/util/RemoteUrl.hpp"
-#include "vc/lasagna/ProjectVolumes.hpp"
 
 #include "StatusDockPanelHost.hpp"
 
@@ -916,14 +915,6 @@ CWindow::CWindow(size_t cacheSizeGB) :
     if (auto* tabBar = _workspaceTabs->tabBar()) {
         tabBar->setTabButton(fiberMapIndex, QTabBar::RightSide, nullptr);
     }
-    connect(_fiberMapWorkspace, &FiberMapWorkspace::dockLayoutChanged, this, &CWindow::scheduleWindowStateSave);
-    connect(_fiberMapWorkspace, &FiberMapWorkspace::openFiberApprovalRequested,
-            this, [this](uint64_t fiberId, QString runUuid, double lineFrom, double lineTo, int controlFrom, int controlTo) {
-                if (_fiberWidget) _fiberWidget->selectFiber(fiberId);
-                if (_lineAnnotationController)
-                    _lineAnnotationController->openFiberApproval(fiberId, runUuid.toStdString(), lineFrom, lineTo,
-                                                                 controlFrom, controlTo, {});
-            });
     connect(_fiberMapWorkspace, &FiberMapWorkspace::openFiberAtControlPointRequested,
             this, [this](uint64_t fiberId, int controlPointIndex) {
                 if (_fiberWidget) {
@@ -1323,17 +1314,6 @@ CWindow::CWindow(size_t cacheSizeGB) :
             if (!restoredState) {
                 Logger()->warn("Failed to restore main window state; clearing saved state");
                 geometry.remove(vc3d::settings::window::STATE);
-                geometry.sync();
-            }
-        }
-        // The Fiber Map's own docks. A failure here is not the main window's:
-        // only this key is dropped, and the map opens with its default docks.
-        const QByteArray savedFiberMapState =
-            geometry.value(vc3d::settings::window::FIBER_MAP_STATE).toByteArray();
-        if (!savedFiberMapState.isEmpty()) {
-            if (!_fiberMapWorkspace || !_fiberMapWorkspace->restoreState(savedFiberMapState)) {
-                Logger()->warn("Failed to restore the Fiber Map dock layout; clearing it");
-                geometry.remove(vc3d::settings::window::FIBER_MAP_STATE);
                 geometry.sync();
             }
         }
@@ -2590,9 +2570,7 @@ void CWindow::openLineAnnotationWorkspace(LineAnnotationDialog* dialog, const QS
         escapeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(escapeShortcut, &QShortcut::activated, dialog, &QWidget::close);
         QWidget* tabWidget = dialog;
-        // An approval window is opened from the fiber map and closes back to it.
-        const bool backToFiberMap = dialog->approvalMode();
-        connect(dialog, &QObject::destroyed, this, [this, tabWidget, backToFiberMap]() {
+        connect(dialog, &QObject::destroyed, this, [this, tabWidget]() {
             if (_destroyingWindow) {
                 return;
             }
@@ -2604,10 +2582,7 @@ void CWindow::openLineAnnotationWorkspace(LineAnnotationDialog* dialog, const QS
                     const bool wasCurrent = _workspaceTabs->currentIndex() == i;
                     _workspaceTabs->removeTab(i);
                     if (wasCurrent) {
-                        const int fiberMap = backToFiberMap && _fiberMapWorkspace
-                            ? _workspaceTabs->indexOf(_fiberMapWorkspace) : -1;
-                        if (fiberMap >= 0) _workspaceTabs->setCurrentIndex(fiberMap);
-                        else switchToMainWorkspace();
+                        switchToMainWorkspace();
                     }
                     break;
                 }
@@ -3377,28 +3352,6 @@ void CWindow::CreateWidgets(void)
                         widget->setKnownTags(tags);
                         widget->setNextPageAvailable(morePages);
                     });
-                    // The fiber map lists the same fibers before it has a
-                    // layout: the store knows them, Update only places them.
-                    if (_fiberMapWorkspace) {
-                        std::vector<FiberMapWorkspace::StoreFiberRow> listed;
-                        listed.reserve(rows.size());
-                        for (const auto& row : rows) {
-                            FiberMapWorkspace::StoreFiberRow listedRow;
-                            listedRow.id = _lineAnnotationController->fiberIdForUuid(row.record.uuid);
-                            listedRow.label = _lineAnnotationController->fiberDisplayName(listedRow.id);
-                            if (const auto& fiber = row.record.fiber) {
-                                // The store's family is a word ("horizontal");
-                                // the map's column is its initial.
-                                listedRow.hvTag = fiber->family.empty()
-                                    ? '?'
-                                    : char(std::toupper(static_cast<unsigned char>(fiber->family.front())));
-                                listedRow.lengthVx = row.record.volumeLength.value_or(fiber->length);
-                            }
-                            listedRow.links = row.links;
-                            listed.push_back(std::move(listedRow));
-                        }
-                        _fiberMapWorkspace->setStoreFibers(std::move(listed));
-                    }
                 });
         connect(collection, &FiberCollectionController::fiberRevealed, this,
                 [withFiberWidget, catalogEntry](const FiberCollectionController::CatalogRow& row) {
@@ -4049,9 +4002,6 @@ void CWindow::saveWindowState()
     settings.setValue(vc3d::settings::window::GEOMETRY, saveGeometry());
     if (_segmentWorkspaceWindow) {
         settings.setValue(vc3d::settings::window::STATE, _segmentWorkspaceWindow->saveState());
-    }
-    if (_fiberMapWorkspace) {
-        settings.setValue(vc3d::settings::window::FIBER_MAP_STATE, _fiberMapWorkspace->saveState());
     }
     if (_workspaceTabs) {
         settings.setValue(WORKSPACE_TAB_SETTING, _workspaceTabs->currentIndex());

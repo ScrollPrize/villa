@@ -890,7 +890,7 @@ Three docks (`FiberMapScaffoldSolve.hpp`, with the Qt-free ranking in
   rows, with their approval state: those are what has to be approved before
   the constraint can be, and a double-click on one opens its fiber in the
   approval window on that stretch
-  ([fiber_approval_workflow.md](fiber_approval_workflow.md)). The same goes for a
+  (the fiber approval workflow). The same goes for a
   stretch row. Selecting any row selects its fibers on the map and draws the
   spans it names - for a constraint, both covering pieces, which is how a
   crossing is found on the map at all - and brings them into view, zooming out

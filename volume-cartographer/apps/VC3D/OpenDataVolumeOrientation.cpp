@@ -1,7 +1,5 @@
 #include "OpenDataVolumeOrientation.hpp"
 
-#include <stdexcept>
-
 #include "vc/core/types/VolumePkg.hpp"
 
 namespace vc3d::opendata {
@@ -9,21 +7,6 @@ namespace vc3d::opendata {
 std::optional<int> windingChiralityOf(const vcr::catalog::OpenDataOrientation& orientation)
 {
     return vcr::catalog::windingHandedness(orientation);
-}
-
-WindingSense statedWindingSense(std::optional<int> umbilicusHandedness,
-                                const std::optional<CatalogVolumeSense>& catalog)
-{
-    if (umbilicusHandedness) {
-        if (*umbilicusHandedness != 1 && *umbilicusHandedness != -1)
-            throw std::runtime_error("the umbilicus' winding_handedness must be +1 or -1");
-        return {*umbilicusHandedness, false};
-    }
-    if (catalog)
-        if (const auto sense = windingChiralityOf(catalog->orientation)) return {*sense, true};
-    throw std::runtime_error(
-        "the winding sense is unknown: the umbilicus states no winding_handedness and the catalog "
-        "does not orient this volume. Set winding_handedness (+1 or -1) on the umbilicus.");
 }
 
 std::optional<CatalogVolumeSense> catalogVolumeSense(const VolumePkg& pkg, const std::string& volumeId)
