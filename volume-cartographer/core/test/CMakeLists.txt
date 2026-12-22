@@ -293,6 +293,8 @@ vc_add_test(NAME test_fiber_cache LIBS doctest::doctest vc_fiber_graph_solve)
 # The native constraint-store regression shares the app's import adapter.
 # Register it after the common test-target helpers are available.
 if(TARGET test_fiber_normal_publication)
+    # The app directory keeps it out of its default build; with tests on it belongs to it.
+    set_target_properties(test_fiber_normal_publication PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME test_fiber_normal_publication COMMAND test_fiber_normal_publication)
     vc_register_test_target(test_fiber_normal_publication)
     vc_register_ctest(test_fiber_normal_publication test_fiber_normal_publication)

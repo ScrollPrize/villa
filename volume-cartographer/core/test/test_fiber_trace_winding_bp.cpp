@@ -13,6 +13,9 @@
 #include "vc/fiber_tracer/PolylineGeometry.hpp"
 #include "vc/core/util/OrderedBatchQueue.hpp"
 #include <future>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <mutex>
 #include <array>
 
@@ -4711,7 +4714,8 @@ TEST_CASE("Parallel winding BP preserves serial marginals")
     CHECK(parallel.posteriorMeanWinding == serial.posteriorMeanWinding);
     CHECK(parallel.mapProbability == serial.mapProbability);
 #ifdef _OPENMP
-    CHECK(parallel.effectiveWorkers == 4);
+    // The solver never exceeds the OpenMP runtime's thread limit (OMP_NUM_THREADS).
+    CHECK(parallel.effectiveWorkers == static_cast<std::size_t>(std::min(4, omp_get_max_threads())));
 #else
     CHECK(parallel.effectiveWorkers == 1);
 #endif
@@ -6117,7 +6121,8 @@ TEST_CASE("Interleaved winding preserves serial and parallel marginals")
     CHECK(parallel.phaseMagnitude == serial.phaseMagnitude);
     CHECK(parallel.measurementScale == serial.measurementScale);
 #ifdef _OPENMP
-    CHECK(parallel.effectiveWorkers == 4);
+    // The solver never exceeds the OpenMP runtime's thread limit (OMP_NUM_THREADS).
+    CHECK(parallel.effectiveWorkers == static_cast<std::size_t>(std::min(4, omp_get_max_threads())));
 #else
     CHECK(parallel.effectiveWorkers == 1);
 #endif
