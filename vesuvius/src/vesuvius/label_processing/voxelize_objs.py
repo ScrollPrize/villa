@@ -48,6 +48,15 @@ def _write_tif_slice(output_dir, slice_index, slice_data, digits, compression):
     images.write_tiff(filename, slice_data, compression=compression)
 
 
+def _halve(surface, shape):
+    """The voxels of the next level that a surface touches, each with its first normal and frame."""
+    ids, normals, frames = surface
+    z, y, x = np.unravel_index(ids, shape)
+    half = tuple((size + 1) // 2 for size in shape)
+    ids, first = np.unique(np.ravel_multi_index((z // 2, y // 2, x // 2), half), return_index=True)
+    return ids, normals[first] if len(normals) else normals, frames[first] if len(frames) else frames
+
+
 def _write_occupied_tiles(zslice, state):
     """Write the chunks that surfaces touch in one slice, and in the levels that keep it.
 
@@ -571,6 +580,9 @@ def main():
     parser.add_argument("--max_edge", type=float, default=0.0,
                         help="Leave out grid cells with an edge longer than this many output voxels, "
                              "which join vertices across a gap. 0 keeps every cell (default: 0).")
+    parser.add_argument("--label_levels", default="decimated", choices=["decimated", "touched"],
+                        help="Coarser levels keep every second voxel (decimated, default), which breaks a thin "
+                             "sheet apart, or every voxel the surface touches (touched, not with --chunk_size).")
     parser.add_argument("--chunk_size", type=int, default=0,
                         help="Override chunk edge length for Zarr datasets (use 0 for auto)")
     parser.add_argument("--label-dtype", default="uint16",
@@ -672,6 +684,9 @@ def main():
             print("ERROR: surface frame dtype cannot exceed 16 bits per component.")
             sys.exit(1)
 
+    if args.label_levels == "touched" and args.chunk_size > 0:
+        parser.error("--label_levels touched needs the default chunks")
+
     # Use the provided number of workers.
     N_PROCESSES = args.num_workers
     if N_PROCESSES < 1:
@@ -727,7 +742,9 @@ def main():
     for surface_path in surface_paths:
         filled += _voxels_per_slice(surface_path, transform_info, args.spatial_shape)
     slab_of_slice = (np.cumsum(filled) // SLAB_VOXELS).astype(np.int64)
-    limits = [0, *(np.flatnonzero(np.diff(slab_of_slice)) + 1).tolist(), z_dim]
+    # Slabs start at slices that every level keeps, so no coarse voxel is shared by two.
+    step = 2 ** (PYRAMID_LEVELS - 1)
+    limits = sorted({0, z_dim, *(np.flatnonzero(np.diff(slab_of_slice)) // step * step).tolist()})
     slabs = list(zip(limits[:-1], limits[1:]))
     if len(slabs) > 1:
         print(f"About {filled.sum():.2g} voxels: working in {len(slabs)} slabs of slices.")
@@ -946,7 +963,7 @@ def main():
         "include_surface_frame": bool(args.output_surface_frame),
         # With one-slice chunks every level is written slice by slice; z chunks are disjoint.
         # Cubic chunks span slices, so there only level 0 is, before it is rechunked.
-        "levels": levels if args.chunk_size <= 0 else levels[:1],
+        "levels": levels if args.chunk_size <= 0 and args.label_levels == "decimated" else levels[:1],
         "label_store_path": out_path,
         "format": args.format,
         "label_dtype": label_dtype,
@@ -964,6 +981,14 @@ def main():
                 for _ in tqdm(executor.map(_process_zslice, z_slices),
                               total=len(z_slices), desc="Slices processed"):
                     pass
+                if args.label_levels == "touched" and args.format == "zarr" and args.chunk_size <= 0:
+                    shape = tuple(args.spatial_shape)
+                    for level in range(1, num_levels):
+                        surfaces = list(executor.map(_halve, surfaces, repeat(shape)))
+                        shape = tuple((size + 1) // 2 for size in shape)
+                        _set_slice_state({**slice_state, "surfaces": surfaces, "levels": levels[level:level + 1],
+                                          "h": shape[1], "w": shape[2]})
+                        list(executor.map(_process_zslice, np.unique(z_slices >> level)))
             written_slices.update(z_slices.tolist())
             _set_slice_state({})
             del surfaces

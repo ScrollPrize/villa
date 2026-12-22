@@ -247,19 +247,19 @@ def test_every_level_is_a_decimation_of_level_zero(tmp_path, monkeypatch, chunk_
             np.testing.assert_array_equal(np.asarray(open_zarr(output / str(level))[:]), previous)
 
 
-@pytest.mark.parametrize('fmt', ['zarr', 'tifs'])
-def test_slabs_of_slices_change_nothing(tmp_path, monkeypatch, capsys, fmt):
+@pytest.mark.parametrize('fmt,levels', [('zarr', 'decimated'), ('zarr', 'touched'), ('tifs', 'decimated')])
+def test_slabs_of_slices_change_nothing(tmp_path, monkeypatch, capsys, fmt, levels):
     row, col = np.mgrid[:12, :12].astype(np.float32)
     for index in range(2):
-        xyz = np.stack((col + 2, 6 + np.sin(row) + 3 * index, 2 * row + 1), axis=-1)
+        xyz = np.stack((col + 2, 6 + np.sin(row) + 3 * index, 9 * row + 1), axis=-1)
         tifxyz.write(tmp_path / 'in' / str(index), tifxyz.Surface(xyz), tile=16)
     results = []
     for slab_voxels in (2**26, 60):
         monkeypatch.setattr(voxelizer, 'SLAB_VOXELS', slab_voxels)
         output = tmp_path / f'out-{slab_voxels}'
         monkeypatch.setattr(sys, 'argv', [
-            'voxelize', str(tmp_path / 'in'), '--spatial-shape', '30', '15', '16', '--num_workers', '2',
-            '--format', fmt, '--output_path', str(output)])
+            'voxelize', str(tmp_path / 'in'), '--spatial-shape', '110', '15', '16', '--num_workers', '2',
+            '--format', fmt, '--label_levels', levels, '--output_path', str(output)])
         voxelizer.main()
         results.append({path.relative_to(output).as_posix(): path.read_bytes()
                         for path in output.rglob('*') if path.is_file()})
@@ -289,3 +289,19 @@ def test_tiles_outside_the_volume_are_not_sampled(tmp_path, monkeypatch):
     slices = whole // (shape[1] * shape[2])
     np.testing.assert_array_equal(ids, whole[(slices >= 990) & (slices < 1010)])
     assert len(calls) < 8
+
+
+def test_touched_levels_keep_every_voxel_of_the_sheet(tmp_path, monkeypatch):
+    row, col = np.mgrid[:12, :12].astype(np.float32)
+    xyz = np.stack((col + 2, 5 + 0.3 * row, 5 * row + 1), axis=-1)
+    tifxyz.write(tmp_path / 'in' / 'a', tifxyz.Surface(xyz), tile=16)
+    output = tmp_path / 'out.zarr'
+    monkeypatch.setattr(sys, 'argv', [
+        'voxelize', str(tmp_path / 'in'), '--spatial-shape', '64', '16', '32', '--num_workers', '2',
+        '--label_levels', 'touched', '--output_path', str(output)])
+    voxelizer.main()
+    expected = np.asarray(open_zarr(output / '0')[:])
+    for level in range(1, 4):
+        z, y, x = (size // 2 for size in expected.shape)
+        expected = expected.reshape(z, 2, y, 2, x, 2).max(axis=(1, 3, 5))
+        np.testing.assert_array_equal(np.asarray(open_zarr(output / str(level))[:]), expected)
