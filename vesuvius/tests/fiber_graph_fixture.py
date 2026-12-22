@@ -40,7 +40,7 @@ def measured_store(root, events, *, workers=2, packed=True, isolated_ids=(), fie
         compact=dict(edge_uuid=uuid.UUID(edge_uuid).bytes,arc_a=encode_fiber_arc(aa),arc_b=encode_fiber_arc(ab),
                      normal_a=encode_fiber_direction(na),normal_b=encode_fiber_direction(nb),
                      connector=encode_fiber_direction(((np.asarray(pb)-pa) if a<b else (np.asarray(pa)-pb)).tolist()),
-                     winding_distance=encode_fiber_winding(fields['parallel_las_winding'] if parallel else fields['las_winding']),extra=None)
+                     winding_distance=encode_fiber_winding(fields['parallel_las_winding'] if parallel else fields['las_winding']),angle=b'\x00',extra=None)  # angle unknown (code 0)
         if compact['winding_distance'] is None:continue
         # New-format overrides can deliberately provide malformed compact values
         # to test reader validation; legacy input conveniences above are not stored.

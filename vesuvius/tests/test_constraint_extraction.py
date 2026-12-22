@@ -10,7 +10,7 @@ from vesuvius.neural_tracing.fiber_trace_3d.constraint_extraction import run_nat
 from vesuvius.neural_tracing.tracers.shared.annotations.fiber_store import fiber_catalog, open_store, fiber_source_version
 
 
-def test_existing_store_constraint_export(tmp_path):
+def test_existing_store_constraint_export(tmp_path, vc3d_cache):
     names = ('VC_CONSTRAINT_TEST_FIBERS', 'VC_CONSTRAINT_TEST_NORMALS',
              'VC_CONSTRAINT_TEST_PROVENANCE', 'VC_CONSTRAINT_TEST_BINARY')
     if not all(os.environ.get(name) for name in names):
@@ -24,7 +24,7 @@ def test_existing_store_constraint_export(tmp_path):
     row = [(bbox[k]+bbox[k+3])/2 for k in range(3)]
     config = dict(fibers=str(fibers), coordinate_space=f"{source['sample_id']}/{source['volume_id']}",
                   normal_manifest=str(normals), normal_provenance=str(provenance),
-                  remote_cache=str(tmp_path / 'cache'), output=str(tmp_path / 'export.json'),
+                  output=str(tmp_path / 'export.json'),
                   database=str(tmp_path / 'constraints.sqlite'), threads=4, repetitions=1,
                   minimum_xyz=[value-128 for value in row], maximum_xyz=[value+128 for value in row])
     path = tmp_path / 'config.json'

@@ -261,12 +261,46 @@ void bindFiberWinding(nb::module_& module){
              "a"_a,"b"_a,"arc_a"_a,"arc_b"_a,"directions"_a=nb::none(),"workers"_a=32)
         .def("fixed_target_columns",&windingTargets<double>,"owners"_a,"labels"_a.noconvert(),
              "a"_a,"b"_a,"arc_a"_a,"arc_b"_a,"directions"_a=nb::none(),"workers"_a=32)
+        .def("crossing_sides",[](const PyPackedWindingGeometry& self,WindingI64 a,WindingI64 b,WindingI64 family,
+            WindingI64 signs,WindingArc arcA,WindingArc arcB,WindingArc distance,WindingXYZ connector,WindingXYZ normalA,
+            WindingXYZ normalB,double offset,size_t workers){
+            const size_t n=a.shape(0);
+            if(b.shape(0)!=n||arcA.shape(0)!=n||arcB.shape(0)!=n||distance.shape(0)!=n||connector.shape(0)!=n||
+               normalA.shape(0)!=n||normalB.shape(0)!=n||connector.shape(1)!=3||normalA.shape(1)!=3||normalB.shape(1)!=3)
+                throw std::invalid_argument("crossing_sides columns differ in length");
+            std::vector<int64_t> transport(n),plus(n),minus(n);std::vector<int8_t> orderA(n),orderB(n);std::vector<uint8_t> decidable(n);
+            {nb::gil_scoped_release release;
+                vc::objects::parallelFor((n+65535)/65536,std::max<size_t>(1,workers),[&](size_t task){
+                    for(size_t k=task*65536;k<std::min(n,(task+1)*65536);++k){
+                        const auto arc=[](const WindingArc& v,size_t i){return v.data()[i*size_t(v.stride(0))];};
+                        const auto xyz=[](const WindingXYZ& v,size_t i){return vc::geometry::Point{v.data()[3*i],v.data()[3*i+1],v.data()[3*i+2]};};
+                        vc::geometry::WindingEvent e;e.a=a.data()[k];e.b=b.data()[k];
+                        e.familyA=family.data()[e.a];e.familyB=family.data()[e.b];e.signA=signs.data()[e.a];e.signB=signs.data()[e.b];
+                        e.arcA=arc(arcA,k);e.arcB=arc(arcB,k);e.distance=arc(distance,k);
+                        e.connector=xyz(connector,k);e.normalA=xyz(normalA,k);e.normalB=xyz(normalB,k);
+                        e.perpendicularOffset=offset;
+                        const auto r=vc::geometry::windingCrossingSides(self.geometry,e);
+                        transport[k]=r.transport;plus[k]=r.plus;minus[k]=r.minus;orderA[k]=r.orderA;orderB[k]=r.orderB;decidable[k]=r.decidable;
+                    }
+                });}
+            nb::dict out;
+            const auto column=[](auto&& values){using T=typename std::decay_t<decltype(values)>::value_type;
+                auto* raw=new std::vector<T>(std::move(values));
+                nb::capsule owner(raw,[](void* q)noexcept{delete static_cast<std::vector<T>*>(q);});
+                return nb::ndarray<T,nb::numpy,nb::ndim<1>>(raw->data(),{raw->size()},owner);};
+            out["transport"]=column(std::move(transport));out["plus"]=column(std::move(plus));out["minus"]=column(std::move(minus));
+            out["order_a"]=column(std::move(orderA));out["order_b"]=column(std::move(orderB));out["decidable"]=column(std::move(decidable));
+            return out;
+        },"a"_a,"b"_a,"family"_a,"signs"_a,"arc_a"_a,"arc_b"_a,"distance"_a,"connector"_a,"normal_a"_a,"normal_b"_a,
+          "perpendicular_offset"_a=.5,"workers"_a=32,
+          "Per raw perpendicular crossing (a, b: catalog indices) each side's own order, the integer steps for either "
+          "order and the seam transport (FiberWindingGraph.hpp windingCrossingSides).")
         .def("prepare_winding_graph",[](const PyPackedWindingGeometry& self,WindingIndexView a,WindingIndexView b,
             WindingI64 graphToCatalog,WindingI64 family,WindingI64 signs,WindingArc arcA,WindingArc arcB,
             WindingArc distance,WindingFlag parallel,WindingXYZ normalA,WindingXYZ normalB,WindingXYZ connector,
             WindingFlag validA,WindingFlag validB,WindingFlag validConnector,
             std::optional<nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu>> crossingFindings,
-            std::optional<WindingF64> crossingAlternative,std::optional<WindingFlag> farther,
+            std::optional<WindingF64> crossingAlternative,std::optional<WindingFlag> farther,std::optional<WindingF64> atLeast,
             double scale,double offset,double parallelWeight,double perpendicularWeight,
             double dotWeightPower,bool dampByWindingDistance,double signWeight,bool enclosures,bool eventTargets,
             std::array<double,4> calibration,bool calibrateFartherOnly,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
@@ -288,6 +322,10 @@ void bindFiberWinding(nb::module_& module){
                 input.crossingAlternative=windingSpan(*crossingAlternative);
             }
             if(farther)input.farther=windingSpan(*farther);
+            if(atLeast){
+                if(!(signWeight>0))throw std::invalid_argument("at_least needs a sign weight (its bounds are one-sided constraints)");
+                input.atLeast=windingSpan(*atLeast);
+            }
             vc::geometry::FiberWindingGraphOptions options;
             options.windingScale=scale;options.perpendicularOffset=offset;
             options.perpendicularWeight=perpendicularWeight;options.parallelWeight=parallelWeight;
@@ -364,7 +402,7 @@ void bindFiberWinding(nb::module_& module){
         },"i"_a,"j"_a,"graph_to_catalog"_a,"family"_a,"normal_sign"_a,"arc_a"_a,"arc_b"_a,
           "distance"_a,"parallel"_a,"normal_a"_a,"normal_b"_a,"connector"_a,
           "valid_a"_a,"valid_b"_a,"valid_connector"_a,
-          "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),"farther"_a=nb::none(),
+          "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),"farther"_a=nb::none(),"at_least"_a=nb::none(),
           "lasagna_winding_scale"_a=1.,"perpendicular_offset"_a=.5,"parallel_weight"_a=1.,"perpendicular_weight"_a=1.,
           "dot_weight_power"_a=0.,"damp_by_winding_distance"_a=false,"sign_weight"_a=0.,
           "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"calibrate_farther_only"_a=false,"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)

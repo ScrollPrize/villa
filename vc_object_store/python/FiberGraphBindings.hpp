@@ -35,6 +35,7 @@ nb::dict fiberGraphColumnsToPy(vo::FiberGraphColumns columns,size_t workers)
     result["has_crossing_findings"]=raw->hasCrossingFindings;
     result["crossing_findings"]=nb::ndarray<const uint8_t,nb::numpy,nb::ndim<1>>(raw->crossingFindings.get(),{raw->events},owner);
     result["crossing_alternative"]=nb::ndarray<const double,nb::numpy,nb::ndim<1>>(raw->crossingAlternative.get(),{raw->events},owner);
+    result["angle"]=nb::ndarray<const double,nb::numpy,nb::ndim<1>>(raw->angle.get(),{raw->events},owner);
     result["parallel"]=nb::ndarray<const uint8_t,nb::numpy,nb::ndim<1>>(raw->parallel.get(),{raw->events},owner);
     result["valid_a"]=nb::ndarray<const uint8_t,nb::numpy,nb::ndim<1>>(raw->validA.get(),{raw->events},owner);
     result["valid_b"]=nb::ndarray<const uint8_t,nb::numpy,nb::ndim<1>>(raw->validB.get(),{raw->events},owner);

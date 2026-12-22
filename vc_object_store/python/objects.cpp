@@ -9,6 +9,7 @@
 #include "FiberWindingBindings.hpp"
 #include "FiberUvEventBindings.hpp"
 #include "FiberUvExportBindings.hpp"
+#include "FiberGraphRegionBindings.hpp"
 #include "FiberAxialBindings.hpp"
 #include "TypedGeometryBindings.hpp"
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
@@ -1219,6 +1220,7 @@ NB_MODULE(_native, m)
     bindFiberWinding(m);
     bindFiberUvEvents(m);
     bindFiberUvExport(m);
+    bindFiberGraphRegion(m);
     bindFiberAxial(m);
     bindGeometryRegion(m);
     bindHostedStore(m);

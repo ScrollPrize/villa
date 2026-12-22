@@ -13,6 +13,7 @@
 // normal dataset (`winding.manifest`), whose grad_mag winding density is the
 // measure; without one the relations keep no separation and witness
 // enclosures only.
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include "vc/fiber_tracer/FiberStripStore.hpp"
 #include "vc/fiber_graph/ScaffoldCache.hpp"
 #include <vc_object_store/objects/FieldCrossingStore.hpp>
@@ -504,14 +505,14 @@ int run(const std::string& configPath)
             const auto section = cfg.value("caches", Json::object());
             vcr::cache::ProcessCacheSettings settings;
             if (section.contains("memory_bytes")) settings.memoryBytes = section.at("memory_bytes").get<std::size_t>();
-            if (section.contains("remote_cache")) settings.diskRoot = section.at("remote_cache").get<std::string>();
+            if (section.contains("remote_cache")) vc::settings::rejectCacheRootSetting("caches.remote_cache");
             vcr::cache::configureProcessCaches(settings);
             for (const char* name : {"winding", "prediction"})
                 for (const char* key : {"cache_bytes", "remote_cache"})
                     if (cfg.value(name, Json::object()).contains(key))
                         throw std::invalid_argument(std::string(name) + "." + key +
                                                     " is not a setting: the run has one cache, caches.memory_bytes "
-                                                    "and caches.remote_cache");
+                                                    "under the global VC3D cache root");
         }
         if (eventOptions->measureWindingDistances) {
             const auto section = cfg.value("winding", Json::object());

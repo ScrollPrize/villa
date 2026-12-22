@@ -1,6 +1,7 @@
 #pragma once
 #include "vc_object_store/objects/FiberGraphSolveExtension.hpp"
 #include <filesystem>
+#include <functional>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -61,11 +62,26 @@ struct StripRows {
     std::vector<ExtensionRow> fibers, strips;
 };
 StripRows stripRows(const std::string& runUuid, double cellSize, std::span<const StripFiberSamples> fibers);
+// The same for `shards` parallel writers, built on `workers` threads: every fiber row (one writer's), and the strip
+// rows in `shards` consecutive ranges of cell keys of about equal size, each sorted by key.
+struct StripShardRows {
+    std::vector<ExtensionRow> fibers;
+    std::vector<std::vector<ExtensionRow>> strips;
+};
+StripShardRows stripShardRows(const std::string& runUuid, double cellSize, std::span<const StripFiberSamples> fibers,
+                              size_t shards, size_t workers);
 
 // Cell key of a point (Morton code of the cell indices, 21 bits per axis, offset so
 // that negative cells work), and the cell indices a key stands for.
 int64_t stripCellKey(const std::array<double, 3>& point, double cellSize);
 std::array<int64_t, 3> stripCellIndices(int64_t key);
+
+// One fiber row of a run: its UUID, sample spacing and sample count.
+struct StripFiberIndex {
+    StripFiberUuid fiber{};
+    double spacing = 0.;
+    size_t count = 0;
+};
 
 class StripSampleReader {
 public:
@@ -81,6 +97,13 @@ public:
     [[nodiscard]] std::optional<StripFiberSamples> samples(const StripFiberUuid&) const;
     [[nodiscard]] std::optional<StripFiberSamples> samples(uint32_t ordinal) const;
     [[nodiscard]] std::vector<std::optional<StripFiberSamples>> samples(std::span<const StripFiberUuid> fibers) const;
+    // Every fiber row of the run in ordinal order, read by ordinal ranges on `workers` connections (also sets fibers()).
+    [[nodiscard]] std::vector<StripFiberIndex> index(std::size_t workers = 1) const;
+    // Every stretch of the run, read by ranges of cells on `workers` connections and decoded into a buffer reused per
+    // worker: sink(ordinal, first sample, samples, weights or empty) runs concurrently, once per stretch; the spans are
+    // valid during the call only.
+    using StretchSink = std::function<void(uint32_t ordinal, uint32_t first, std::span<const StripSample>, std::span<const float>)>;
+    void forEachStretch(std::size_t workers, const StretchSink& sink) const;
     // The whole run in one scan, held in its stored form; samples() then decodes from memory.
     void preload();
     // The samples in every cell within `radius` of one of `points` (a cell-level
@@ -100,6 +123,9 @@ public:
 
 private:
     std::vector<std::pair<int64_t, int64_t>> cellRanges(std::span<const std::array<double, 3>> points, double radius) const;
+    // all()'s ranges of cell keys for `workers` readers.
+    std::vector<std::pair<int64_t, int64_t>> wholeRanges(std::size_t workers) const;
+    [[nodiscard]] size_t fiberCount() const;
     const ObjectCollection& store_;
     const CollectionTxn& txn_;
     std::string run_;

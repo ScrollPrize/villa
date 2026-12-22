@@ -14,7 +14,7 @@ from vc_object_store import CollectionReader, fiber_graph_solve_table, fiber_gra
 PREFIX = 'ext_fiber_graph_solve_'
 CACHE_FORMAT = 3
 CACHE_COLUMNS = ('ids','uuid_bytes','lengths','event_ids','edge_uuid_bytes','i','j','arc_a','arc_b',
-                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector')
+                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector','angle')
 
 
 def configure_solver_sqlite(config):
@@ -42,8 +42,8 @@ def workflow_volume(config):
             table=next((t for t in store.extension_tables() if t['name']==PREFIX+'constraints'),None)
         if table is None:raise ValueError('Store has no fiber constraint measurements')
         frame=table['provisioning'].get('coordinate_space')
-        if table['format_version']!=4 or not frame:
-            raise ValueError('Compact format-4 measurements must name their coordinate space; convert older inputs explicitly')
+        if table['format_version'] not in (4,5) or not frame:
+            raise ValueError('Compact format-4 or -5 measurements must name their coordinate space; convert older inputs explicitly')
         measured=frame.rsplit('/',1)[-1]
         if volume is not None and volume!=measured:
             raise ValueError('Working volume differs from constraint measurement frame')
@@ -207,13 +207,14 @@ class _BinaryUuids:
 
 class FiberGraph:
     """One immutable graph snapshot, joined by UUID in C++, decoded once."""
-    def __init__(self, path, workers=32, progress=False):
+    def __init__(self, path, workers=32, progress=False, fibers=None):
+        """`fibers` ([N,16] uint8 UUIDs, optional): the graph of those fibers only (a region's, fiber_graph_region)."""
         with CollectionReader(str(path)) as store:
             self.source = store.source
             tables = store.extension_tables()
             self.tables = {t['name']: t for t in tables}
             self.measurement_info = self.tables[PREFIX+'constraints']
-            data = store.fiber_graph_columns(workers,progress)
+            data = store.fiber_graph_columns(workers,progress,fibers)
         # Constant column adaptation only. Native code resolves selected nodes,
         # maps lengths, decodes measurements and joins binary UUID endpoints.
         self.ids=data['fiber_uuid_ascii'].view('S36').reshape(-1).astype('U36')
@@ -229,6 +230,8 @@ class FiberGraph:
         # recorded it with the constraints (vc_object_store geometry/FiberCrossingFilter.hpp).
         self.has_crossing_findings=bool(data['has_crossing_findings'])
         self.crossing_findings=data['crossing_findings'];self.crossing_alternative=data['crossing_alternative']
+        # The acute angle between the fibres' tangents at each crossing (degrees); NaN in stores without it.
+        self.angle=data['angle']
 
     @property
     def fiber_a(self):return _IndexedFiberIds(self.ids,self.i)
@@ -278,6 +281,22 @@ class FiberGraph:
         result.measurement_info=info['measurement_info'];result.tables={PREFIX+'constraints':result.measurement_info}
         for name in info['columns']:
             setattr(result, name, np.load(root/(name+'.npy'), mmap_mode='r', allow_pickle=False))
+        return result
+
+    def subset(self, fibers, events):
+        """The graph of the fibres and crossings two boolean masks select (every selected crossing's fibres must be
+        selected), endpoints renumbered; in memory."""
+        fibers=np.asarray(fibers,bool);events=np.asarray(events,bool)
+        if len(fibers)!=len(self.ids) or len(events)!=len(self.event_ids):raise ValueError('Subset masks differ from the graph')
+        if not (fibers[self.i[events]].all() and fibers[self.j[events]].all()):raise ValueError('Subset crossing outside its fibres')
+        result=object.__new__(type(self));result.__dict__.update(self.__dict__)
+        renumber=np.cumsum(fibers)-1
+        for name in ('ids','uuid_bytes','lengths'):setattr(result,name,np.ascontiguousarray(np.asarray(getattr(self,name))[fibers]))
+        result.i=renumber[self.i[events]].astype(self.i.dtype);result.j=renumber[self.j[events]].astype(self.j.dtype)
+        for name in ('event_ids','edge_uuid_bytes','arc_a','arc_b','normal_a','normal_b','connector','distance','parallel',
+                     'valid_a','valid_b','valid_connector','crossing_findings','crossing_alternative','angle'):
+            value=getattr(self,name,None)
+            if value is not None and len(value)==len(events):setattr(result,name,np.ascontiguousarray(np.asarray(value)[events]))
         return result
 
     def indices(self, ids):

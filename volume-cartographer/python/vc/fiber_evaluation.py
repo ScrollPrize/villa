@@ -205,10 +205,12 @@ def evaluate(config, *, base_directory=".", control=None, progress=None):
     source_identity = cfg["source_identity"]
     if not isinstance(source_identity, str) or not source_identity:
         raise ValueError("source_identity must identify immutable prediction/normal data")
-    # One memory budget and one remote cache root for the process: every
-    # dataset below is linked to them when it is opened.
-    ft.configure_caches(memory_bytes=cfg.get("cache_bytes"),
-        remote_cache_root=location(cfg["remote_cache_root"]) if cfg.get("remote_cache_root") else None)
+    # One memory budget for the process; remote data is cached under the global
+    # VC3D cache root (VC3D cache.json), never a per-run directory.
+    if "remote_cache_root" in cfg:
+        raise ValueError("remote_cache_root is not a setting: remote data is cached under the global VC3D cache "
+                         "root (VC3D cache.json), shared by every tool so it is never duplicated")
+    ft.configure_caches(memory_bytes=cfg.get("cache_bytes"))
     field = ft.open_prediction_field(location(cfg["prediction_manifest"]),
         scaledown_power=cfg.get("scaledown_power", 0), enable_width=cfg.get("enable_width", False))
     normals = (ft.open_normal_sampler(location(cfg["normal_manifest"]), field.trace_to_base_scale)

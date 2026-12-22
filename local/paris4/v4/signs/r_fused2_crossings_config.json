@@ -1,0 +1,40 @@
+{
+ "graph_store": "r_fused2_sign.vcobj",
+ "winding": {
+  "optimizer": "irls",
+  "classification": "run",
+  "normal_sign": "run",
+  "umbilicus": "/home/hendrik/villa_super/features/wgraph-lemon/local/paris4/umbilicus_paris4.vc_umbilicus.json",
+  "weights": {
+   "parallel": 0.1,
+   "perpendicular": 1.0,
+   "sign": 3.0,
+   "enclosure": 0.0,
+   "manual": 0.0
+  },
+  "normal_dot_weight_power": 2,
+  "winding_distance_weight": "inverse_square",
+  "devices": "4",
+  "gpu_manager": {
+   "exclusive": false,
+   "vram_bytes_per_gpu": 34359738368,
+   "socket": "/home/hendrik/.local/run/villa-gpu-manager-wgraph/manager.sock",
+   "cpu_cores": 16
+  },
+  "workers": 32,
+  "crossing_filter": false,
+  "region": [
+   0,
+   0,
+   18500,
+   40000,
+   40000,
+   19500
+  ]
+ },
+ "solves": {
+  "fused2": "r_fused2_winding.vcobj"
+ },
+ "output": "r_fused2_crossings.json",
+ "workers": 32
+}

@@ -287,3 +287,26 @@ def test_farther_only_calibration_leaves_the_other_rows_as_stated():
     changed=[r for r in plain if plain[r]!=shifted[r]]
     assert changed and all(farther[r] for r in changed)
     assert len([r for r in plain if plain[r]!=every[r]])>len(changed)
+
+
+def test_at_least_states_the_floor_one_sided_at_the_floor_weight():
+    """A row without a distance but with an open class's floor (at_least) states a one-sided bound: the arcs a
+    crossing at that separation would give, each one-sided, at the weight a crossing at the floor has (|dot|^power,
+    min(1, 1/floor^2)). The row's own sign constraint is unchanged; at_least needs a sign weight."""
+    paths,native,data,mapping,family,signs=fixture()
+    floor=4.5;nan=np.full(len(data.i),np.nan)
+    common=(data.i,data.j,mapping,family,signs,data.arc_a,data.arc_b)
+    rest=(data.parallel,data.normal_a,data.normal_b,data.connector,data.valid_a,data.valid_b,data.valid_connector)
+    kw=dict(workers=2,constraint_batch=97,read_batch=19,sign_weight=3.,dot_weight_power=2.,damp_by_winding_distance=True)
+    signs_of=lambda r:{(int(x),int(y),int(s),int(t)):float(w) for x,y,s,t,w in
+                       zip(r['sign_a'],r['sign_b'],r['sign_side'],r['sign_target'],r['sign_weight'])}
+    plain=signs_of(native.prepare_winding_graph(*common,nan,*rest,**kw))
+    bounded=signs_of(native.prepare_winding_graph(*common,nan,*rest,at_least=np.full(len(data.i),floor),**kw))
+    at_floor=native.prepare_winding_graph(*common,np.full(len(data.i),floor),*rest,**kw)
+    extra={k:w-plain.get(k,0.) for k,w in bounded.items() if w-plain.get(k,0.)>1e-12}
+    assert all(bounded[k]>=w-1e-12 for k,w in plain.items())  # the own sign constraints stay
+    assert extra and sum(extra.values())==pytest.approx(float(np.sum(at_floor['weight'])))
+    arcs={(int(a),int(b),int(t)) for a,b,t in zip(at_floor['a'],at_floor['b'],at_floor['target'])}
+    assert {(a,b,t) for a,b,_,t in extra}<=arcs
+    with pytest.raises(ValueError,match='sign weight'):
+        native.prepare_winding_graph(*common,nan,*rest,at_least=np.full(len(data.i),floor),workers=1)

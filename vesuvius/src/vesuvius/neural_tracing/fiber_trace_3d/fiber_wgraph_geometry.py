@@ -94,7 +94,7 @@ def constraint_distances(config,graph,counts=None):
 
 def override_columns(config,graph,counts=None):
     """``constraint_distances`` and, per row, whether the override classes it "farther" (its ``farther``
-    column, or ``predicted == 2`` of a classifier result): those keep their measured distance, which the
+    column; a classifier's predicted class is never read as one): those keep their measured distance, which the
     native assembly floors at the class (two steps beyond the adjacent one). None without an override."""
     if not config.get('distance_override'):return graph.distance,None
     override=np.load(config['distance_override'])
@@ -105,12 +105,31 @@ def override_columns(config,graph,counts=None):
     distance=np.full(len(graph.distance),np.nan);distance[rows]=values
     farther=np.zeros(len(graph.distance),bool)
     if 'farther' in override.files:farther[rows]=np.asarray(override['farther'],bool)
-    elif 'predicted' in override.files:farther[rows]=np.asarray(override['predicted'])==2
     # "Farther" keeps its measured distance, floored at its class by the native assembly (the approved use).
     distance[farther]=np.asarray(graph.distance,np.float64)[farther]
     if counts is not None:counts['distance_override']=dict(rows=int(len(rows)),with_distance=int(np.isfinite(values).sum()),
                                                             farther=int(farther.sum()))
     return distance,farther
+
+
+def override_at_least(config,graph,counts=None):
+    """With ``at_least_bounds``: the ``at_least`` column of the ``distance_override`` per graph row (turns, in the
+    distance's convention; NaN: none) - a classifier's open last class ("k or more"), whose row has no distance. Each
+    such row states a one-sided bound at that floor on the side its normals give, weighted like a crossing at the floor
+    (type weight, |dot|^power, min(1, 1/floor^2) with inverse_square damping); its own sign constraint is unchanged.
+    None without the option."""
+    if not config.get('at_least_bounds'):return None
+    if not config.get('distance_override'):raise ValueError('at_least_bounds needs a distance_override with an at_least column')
+    override=np.load(config['distance_override'])
+    if 'at_least' not in override.files:raise ValueError('at_least_bounds: the distance_override has no at_least column')
+    rows=np.asarray(override['row'],np.int64);floor=np.asarray(override['at_least'],np.float64)
+    if len(floor)!=len(rows):raise ValueError('distance_override at_least must have one value per row')
+    if (floor<0).any() or np.isinf(floor).any():raise ValueError('distance_override at_least must be NaN or finite and >= 0')
+    if (np.isfinite(floor)&np.isfinite(np.asarray(override['distance'],np.float64))).any():
+        raise ValueError('distance_override: a row with at_least states no distance')
+    out=np.full(len(graph.distance),np.nan);out[rows]=floor
+    if counts is not None:counts.setdefault('distance_override',{})['at_least']=int(np.isfinite(floor).sum())
+    return out
 
 
 def scaffold_reference_settings(config):
@@ -122,6 +141,10 @@ def scaffold_reference_settings(config):
     component is used. ``file_weights`` states the perpendicular / parallel / sign weights the dump
     was written with (default 1 / 0 / 100), so its rows can be re-weighted with this stage's own.
 
+    ``weights`` (optional) gives the scaffold's cross constraints their own type weights (``perpendicular``,
+    ``parallel``, ``sign``; a type left out keeps this stage's weight), e.g. to hold the volume to the scaffold
+    more strongly than to its own crossings.
+
     ``pieces`` (optional) lets the scaffold float in pieces: each piece is one node of the solve, rigid
     in itself at the windings ``windings`` gives its fibers, and placed by its own cross constraints.
     It is a windings JSON of the same fibers whose ``component`` groups them (a scaffold solved on its
@@ -131,7 +154,7 @@ def scaffold_reference_settings(config):
     if reference is None:return None
     if config.get('fixed_object') is not None:
         raise ValueError('scaffold_reference and fixed_object are two ways of fixing the scaffold; use one')
-    unknown=set(reference)-{'constraints','windings','file_weights','pieces'}
+    unknown=set(reference)-{'constraints','windings','file_weights','weights','pieces'}
     if unknown:raise ValueError('Unknown scaffold_reference settings: '+', '.join(sorted(unknown)))
     for key in ('constraints','windings'):
         if not isinstance(reference.get(key),str) or not reference[key]:
@@ -140,7 +163,38 @@ def scaffold_reference_settings(config):
     pieces=reference.get('pieces')
     if pieces is not None and (not isinstance(pieces,str) or not pieces):
         raise ValueError('scaffold_reference pieces is a windings JSON path or "fibers"')
-    return dict(constraints=reference['constraints'],windings=reference['windings'],file_weights=weights,pieces=pieces)
+    own=dict(reference.get('weights') or {})
+    bad=set(own)-{'perpendicular','parallel','sign'}
+    if bad:raise ValueError('Unknown scaffold_reference weights: '+', '.join(sorted(bad)))
+    if any(not isinstance(v,(int,float)) or v<0 for v in own.values()):
+        raise ValueError('scaffold_reference weights must be non-negative numbers')
+    return dict(constraints=reference['constraints'],windings=reference['windings'],file_weights=weights,weights=own,pieces=pieces)
+
+
+def read_scaffold_reference(reference):
+    """The scaffold side of a ``scaffold_reference``: the cross-constraint rows of ``constraints`` (the
+    ``field_comparison`` dump of ``vc_scaffold_solve``, 11 float64 columns: scaffold fiber, volume fiber, kind
+    (SCAFFOLD_REFERENCE_KINDS), target, weight, winding distance, placed, step, residual, two arcs), the volume
+    fiber ids its column 1 indexes, the scaffold's windings, and each scaffold fiber's piece: -1 outside the
+    scaffold's largest component, pieces numbered from the one with the most fibers (the origin of the
+    scaffold's numbering)."""
+    constraints=Path(reference['constraints'])
+    names=json.loads(Path(str(constraints)+'.json').read_text())
+    solved=json.loads(Path(reference['windings']).read_text())
+    if list(solved['ids'])!=list(names['scaffold']):raise ValueError('scaffold_reference: the windings and the constraints name different scaffold fibers')
+    winding=np.asarray(solved['selected_winding'],np.int64);component=np.asarray(solved['component'],np.int64)
+    largest=np.bincount(component-component.min()).argmax()+component.min()
+    group=np.zeros(len(winding),np.int64)
+    if reference.get('pieces')=='fibers':group=np.arange(len(winding))
+    elif reference.get('pieces'):
+        grouped=json.loads(Path(reference['pieces']).read_text())
+        if list(grouped['ids'])!=list(solved['ids']):raise ValueError('scaffold_reference: pieces and windings name different scaffold fibers')
+        group=np.asarray(grouped['component'],np.int64)
+    labels,inverse,size=np.unique(group[component==largest],return_inverse=True,return_counts=True)
+    rank=np.empty(len(labels),np.int64);rank[np.argsort(-size,kind='stable')]=np.arange(len(labels))
+    piece=np.full(len(winding),-1,np.int64);piece[component==largest]=rank[inverse]
+    return dict(rows=np.fromfile(constraints).reshape(-1,11),volume=list(names['volume']),scaffold=list(solved['ids']),
+                winding=winding,piece=piece,pieces=int(len(labels)))
 
 
 def scaffold_reference_arcs(reference,ids,weights):
@@ -151,37 +205,22 @@ def scaffold_reference_arcs(reference,ids,weights):
     The scaffold is solved: fiber s sits at winding w_s, so "volume fiber v is t windings from s"
     states the step from the node of s to v as w_s + t, an equation or one-sided as the crossing
     is. The evidence of each crossing stays; its type weight becomes this stage's."""
-    constraints=Path(reference['constraints'])
-    names=json.loads(Path(str(constraints)+'.json').read_text())
-    solved=json.loads(Path(reference['windings']).read_text())
-    if list(solved['ids'])!=list(names['scaffold']):raise ValueError('scaffold_reference: the windings and the constraints name different scaffold fibers')
-    winding=np.asarray(solved['selected_winding'],np.int64);component=np.asarray(solved['component'],np.int64)
-    largest=np.bincount(component-component.min()).argmax()+component.min()
-    rows=np.fromfile(constraints).reshape(-1,11)
+    scaffold_side=read_scaffold_reference(reference)
+    rows,winding,piece=scaffold_side['rows'],scaffold_side['winding'],scaffold_side['piece']
     scaffold=rows[:,0].astype(np.int64);kind=rows[:,2].astype(np.int64)
     position={str(fiber):index for index,fiber in enumerate(np.asarray(ids).tolist())}
-    node=np.array([position.get(fiber,-1) for fiber in names['volume']],np.int64)[rows[:,1].astype(np.int64)]
-    K=SCAFFOLD_REFERENCE_KINDS;written=reference['file_weights']
+    node=np.array([position.get(fiber,-1) for fiber in scaffold_side['volume']],np.int64)[rows[:,1].astype(np.int64)]
+    K=SCAFFOLD_REFERENCE_KINDS;written=reference['file_weights'];weights={**weights,**reference.get('weights',{})}
     scale=np.zeros(len(rows))
     for name,code,type_weight in (('perpendicular',K['perpendicular'],weights['perpendicular']),('parallel',K['parallel'],weights['parallel']),
                                   ('sign',K['sign_at_least'],weights['sign']),('sign',K['sign_at_most'],weights['sign'])):
         if written[name]>0:scale[kind==code]=type_weight/written[name]
-    use=(component[scaffold]==largest)&(node>=0)&(scale>0)
+    use=(piece[scaffold]>=0)&(node>=0)&(scale>0)
     side=np.where(kind==K['sign_at_least'],1,np.where(kind==K['sign_at_most'],-1,0))
-    report=dict(scaffold_fibers=int((component==largest).sum()),constraints=int(len(rows)),used=int(use.sum()),
+    report=dict(scaffold_fibers=int((piece>=0).sum()),constraints=int(len(rows)),used=int(use.sum()),
                 equations=int((use&(side==0)).sum()),sign_constraints=int((use&(side!=0)).sum()),
-                volume_fibers=int(len(np.unique(node[use]))),outside_graph=int((node<0).sum()))
-    group=np.zeros(len(winding),np.int64)
-    if reference.get('pieces')=='fibers':group=np.arange(len(winding))
-    elif reference.get('pieces'):
-        grouped=json.loads(Path(reference['pieces']).read_text())
-        if list(grouped['ids'])!=list(solved['ids']):raise ValueError('scaffold_reference: pieces and windings name different scaffold fibers')
-        group=np.asarray(grouped['component'],np.int64)
-    # Pieces numbered from the one with the most fibers (the origin of the scaffold's numbering).
-    labels,inverse,size=np.unique(group[component==largest],return_inverse=True,return_counts=True)
-    rank=np.empty(len(labels),np.int64);rank[np.argsort(-size,kind='stable')]=np.arange(len(labels))
-    piece=np.full(len(winding),-1,np.int64);piece[component==largest]=rank[inverse]
-    report.update(nodes=int(len(labels)),piece=piece.tolist())
+                volume_fibers=int(len(np.unique(node[use]))),outside_graph=int((node<0).sum()),
+                nodes=scaffold_side['pieces'],piece=piece.tolist())
     return dict(a=len(ids)+piece[scaffold[use]],b=node[use],target=(winding[scaffold]+rows[:,3].astype(np.int64))[use],
                 weight=(rows[:,4]*scale)[use],side=side[use]),report
 
@@ -313,7 +352,9 @@ def _read_winding_inputs(config,input_source,selected,*,stage,modes=None):
     config=dict(config,classification_run_uuid=selected['classification'],normal_sign_run_uuid=selected['normal_sign'])
     timings={};phase=time.monotonic()
     prior_source=None
-    if selected['classification'] is None and selected['normal_sign'] is not None:
+    # The graph is the one the signs were solved on: the normal-sign run's input (a store over the extraction
+    # whose normals may differ, e.g. a normals-only pass), else the classification's extraction.
+    if selected['normal_sign'] is not None:
         rows=[row for row in _run_inputs(config['database'],selected['normal_sign']) if row['role']=='input_0']
         if len(rows)!=1:raise ValueError('Normal-sign run must pin its geometry input')
         prior_source=dict(store_uuid=_uuid(rows[0]['store_uuid']),generation=_uuid(rows[0]['generation_uuid']),
@@ -329,7 +370,7 @@ def _read_winding_inputs(config,input_source,selected,*,stage,modes=None):
     timings['native_graph_read']=time.monotonic()-phase;phase=time.monotonic()
     tag_counts=None
     if selected['classification'] is not None:
-        classified=_fiber_columns(config['database'],selected['classification'],ids,required=('family','enabled'),exact=True)
+        classified=_fiber_columns(config['database'],selected['classification'],ids,required=('family','enabled'),exact=not config.get('region'))
         family=classified['family'];enabled=classified['enabled']
         if modes['classification']=='run+record':
             # A tagged fiber keeps its tag and stays in the solve; the rest is
@@ -345,7 +386,7 @@ def _read_winding_inputs(config,input_source,selected,*,stage,modes=None):
         family,tag_counts=fiber_families_from_record(base,ids,modes['record_family'])
         enabled=(family>=0).astype(np.int64);family=np.where(family>=0,family,2)
     if selected['normal_sign'] is not None:
-        signs=_fiber_columns(config['database'],selected['normal_sign'],ids,required=('normal_sign',),exact=True)
+        signs=_fiber_columns(config['database'],selected['normal_sign'],ids,required=('normal_sign',),exact=not config.get('region'))
         normal_sign=signs['normal_sign']
     else:
         normal_sign=np.ones(len(ids),np.int64)
@@ -483,6 +524,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
     from .fiber_packed_priors import _geometry
     weights=settings['weights'];parts=[];counts={}
     distance,farther=(None,None) if graph is None else override_columns(config,graph,counts)  # no graph: manual links alone
+    at_least=None if graph is None else override_at_least(config,graph,counts)
     def part(a,b,target,weight,side=None):
         a=np.asarray(a,np.int64)
         parts.append(dict(a=a,b=np.asarray(b,np.int64),target=np.asarray(target,np.int64),weight=np.asarray(weight,np.float64),
@@ -502,6 +544,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
             graph.normal_a,graph.normal_b,graph.connector,graph.valid_a,graph.valid_b,graph.valid_connector,
             crossing_findings=findings,crossing_alternative=alternative,
             farther=None if farther is None else np.ascontiguousarray(farther),
+            at_least=None if at_least is None else np.ascontiguousarray(at_least),
             lasagna_winding_scale=float(config.get('lasagna_winding_scale',1.)),
             perpendicular_offset=float(config.get('perpendicular_offset',.5)),
             parallel_weight=weights['parallel'],perpendicular_weight=weights['perpendicular'],
@@ -574,7 +617,7 @@ def _flat_settings(settings,counts,config):
     if settings['optimizer']=='lemon':
         flat.update(lemon_capacity_scale=int(settings['lemon']['capacity_scale']))
     else:
-        flat.update({k:config.get(k,v) for k,v in dict(irls=15,cg=500,eps=.05,prior_weight=1e-6,max_node_update=.05).items()})
+        flat.update({k:config.get(k,v) for k,v in dict(irls=15,cg_tolerance=1e-4,eps=.05,prior_weight=1e-6).items()})
     if settings['manual_links'] is not None:
         flat.update(manual_include_auto=bool(settings['manual_links']['include_auto']))
     for group,values in counts.items():
@@ -638,15 +681,15 @@ def _solve_winding_direct(config):
         # The solver states a one-sided constraint as "step at least the target": an at-most one is
         # the same constraint read from b to a.
         most=g['side']<0
+        removed=sorted({'cg','max_node_update'}&set(config))
+        if removed:raise ValueError('Removed winding settings: '+', '.join(removed)+'; the CG runs until every node is within cg_tolerance')
         solver_stats={}
         x,_=solve_l1(n,np.where(most,g['b'],g['a']),np.where(most,g['a'],g['b']),np.where(most,-g['target'],g['target']),
             g['weight'],np.zeros(n),
             config.get('prior_weight',1e-6),dev='cuda',irls=config.get('irls',15),
-            cg_iters=config.get('cg',500),eps=config.get('eps',.05),log=lambda x:print(x,flush=True),
-            ineq=g['side']!=0 if g['side'].any() else None,
-            max_node_update=config.get('max_node_update',.05),stats=solver_stats)
-        counts['irls']=dict(largest_node_update=solver_stats['largest_node_update'],
-                            largest_solution_range=solver_stats['largest_solution_range'])
+            cg_tolerance=float(config.get('cg_tolerance',1e-4)),eps=config.get('eps',.05),log=lambda x:print(x,flush=True),
+            ineq=g['side']!=0 if g['side'].any() else None,stats=solver_stats)
+        counts['irls']={k:solver_stats[k] for k in ('largest_node_update','largest_solution_range','largest_cg_iterations','total_cg_iterations')}
         if not np.isfinite(x).all():raise RuntimeError('IRLS returned nonfinite winding potentials')
         labels=round_components(x,component)
         residual=arc_residual(x[g['b']]-x[g['a']],g['target'],g['side'])

@@ -1,4 +1,5 @@
 #include "FiberConstraintExtraction.hpp"
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include "FiberConstraintConfig.hpp"
 #include "FiberConstraintGeometry.hpp"
 #include "FiberGeometryStageBenchmark.hpp"
@@ -8,6 +9,7 @@
 #include <vc_object_store/geometry/ArrayBytes.hpp>
 #include "FiberConstraintDatabase.hpp"
 #include "FiberConstraintChunks.hpp"
+#include "FiberConstraintStripNormals.hpp"
 #include "FiberConstraintParallelism.hpp"
 #include "FiberNormalSamplingBenchmark.hpp"
 #include "FiberConstraintSources.hpp"
@@ -77,6 +79,10 @@ vc::fiber_tracer::FiberTraceConstraintConfig extractionOptions(
     options.localPerpendicularProjectionIterations=cfg.value("perpendicular_iterations",16u);
     options.pairOwnedGeometry=cfg.value("pair_owned_geometry",false);
     options.localMinimumSeeds=cfg.value("local_minimum_seeds",false);
+    // 45: every crossing is parallel or perpendicular; consumers filter on the
+    // stored angle (the stages' angle_band). Below 45 drops the band between.
+    options.localAngularToleranceDegrees=cfg.value("angular_tolerance_degrees",45.);
+    options.localParallelSpacingBaseVoxels=cfg.value("parallel_spacing_base_voxels",0.);
     return options;
 }
 
@@ -210,7 +216,7 @@ int runFiberConstraintExtraction(int argc, char** argv)
         if(cacheMode=="auto") caches.memoryAvailableFraction=cfg.value("normal_cache_fraction",0.5);
         else if(cacheMode!="fixed") throw std::invalid_argument("normal_cache_mode must be fixed or auto");
         else if(cfg.contains("normal_cache_bytes")) caches.memoryBytes=cfg.at("normal_cache_bytes").get<std::size_t>();
-        caches.diskRoot=cfg.at("remote_cache").get<std::string>();
+        if(cfg.contains("remote_cache"))vc::settings::rejectCacheRootSetting("remote_cache");  // the global VC3D cache root
         vcr::cache::configureProcessCaches(caches);
     }
     auto normalInput=openFiberConstraintSource(cfg,"normal",scan,open);
@@ -800,7 +806,8 @@ int runFiberConstraintExtraction(int argc, char** argv)
             {"parallel_span",options.localParallelSpanBaseVoxels},{"maximum_distance",options.maximumDistanceBaseVoxels},
             {"integration_step",options.windingIntegrationStepBaseVoxels},{"maximum_windings",options.maximumWindingDistance},
             {"reciprocal_tolerance",options.localReciprocalToleranceBaseVoxels},
-            {"angular_tolerance",options.localAngularToleranceDegrees},{"distance_tolerance",options.localDistanceTolerance},
+            {"angular_tolerance",options.localAngularToleranceDegrees},
+            {"parallel_spacing",options.localParallelSpacingBaseVoxels},{"distance_tolerance",options.localDistanceTolerance},
             {"refinement_rounds",options.localRefinementRounds},{"normalize_evidence",options.localNormalizeEvidence}}},
         {"normal_spacing_base",spacing},{"runs",Json::array()}};
     if(windingInput) {
@@ -858,6 +865,43 @@ int runFiberConstraintExtraction(int argc, char** argv)
             std::cout<<"axial features complete fibers="<<lines.size()<<" seconds="<<seconds(started)<<std::endl;
             return 0;
         }
+    }
+    if(cfg.contains("renormal_database")) {
+        // Normals-only pass: the crossings of renormal_database (an extraction, or a store over one) keep their
+        // rows and arcs; their normals are swept again from this config's normal_source (strip normals for
+        // geometry/fused, with neighbour_normals and normal_anchors as in an extraction) for the loaded fibers.
+        // Out: `database` (the rewritten rows over renormal_database) and normal_prior_output.
+        if(repetitions!=1||cfg.contains("compare_database")||cfg.contains("orient_database"))
+            throw std::invalid_argument("renormal_database is one normals-only pass");
+        const auto axis=loadAxis();
+        const auto source=cfg.value("normal_source",std::string("lasagna"));
+        requireRenormalFindings(cfg.at("renormal_database").get<std::string>(),crossingFindingsEnabled(cfg));  // before the strip solve
+        std::optional<ExtractionStripNormals> strips;
+        if(source=="geometry"||source=="fused"){
+            strips=solveExtractionStripNormals(cfg,ids,lines,normals,presence?&*presence:nullptr,size_t(threads));
+            result["strip_normals"]=strips->metadata;
+            std::cout<<"strip normals "<<strips->metadata.dump()<<std::endl;
+        }
+        // crossing_findings: the crossings' normal-surface findings again, from the new strip normals.
+        std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> crossingSamples;
+        std::optional<FiberConstraintDatabaseOptions> findings;
+        if(crossingFindingsEnabled(cfg)){
+            if(!strips)throw std::invalid_argument("crossing_findings needs solved strip normals (a strip normal source)");
+            std::vector<vc::fiber_tracer::PolylineArcGeometry> geometries(lines.size());
+            cv::parallel_for_(cv::Range(0,int(lines.size())),[&](const cv::Range& range){
+                for(int i=range.start;i<range.end;++i)geometries[size_t(i)]=vc::fiber_tracer::makePolylineArcGeometry(lines[size_t(i)].pointsBaseXYZ);
+            });
+            crossingSamples=extractionStripSamples(*strips,strips->strips,geometries,cfg.value("strip_samples_spacing",16.));
+            findings=fiberConstraintDatabaseOptions(cfg);configureCrossingFindings(cfg,*findings,&crossingSamples);
+        }
+        result["renormal"]=renormalFiberConstraintDatabase(cfg.at("renormal_database").get<std::string>(),
+            cfg.at("database").get<std::string>(),cfg.at("normal_prior_output").get<std::string>(),ids,lines,normals,
+            strips?&strips->strips:nullptr,threads,cfg.value("normal_sample_spacing",spacing),result,axis,
+            findings?&*findings:nullptr);
+        result["wall_seconds"]=seconds(started);
+        vcr::zarr::atomicWrite(output,result.dump(2)+"\n");
+        std::cout<<"renormal complete "<<result["renormal"].dump()<<std::endl;
+        return 0;
     }
     if(cfg.contains("orient_database")) {
         if(repetitions!=1 || cfg.contains("compare_database"))

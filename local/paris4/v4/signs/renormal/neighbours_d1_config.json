@@ -1,0 +1,6 @@
+{
+ "database": "/home/hendrik/villa_super/features/wgraph-lemon/local/paris4/v4/signs/r_d1_sign.vcobj",
+ "result_store": "/home/hendrik/villa_super/features/wgraph-lemon/local/paris4/v4/signs/renormal/neighbours_d1.vcobj",
+ "folds": {"path": "/data/shared/hendrik/PHercParis4-folds-2026-12-15/folds.zarr/fold", "dilate": 1},
+ "workers": 32
+}

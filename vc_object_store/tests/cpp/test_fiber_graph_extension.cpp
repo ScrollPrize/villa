@@ -95,7 +95,8 @@ void definitionsAndValidation()
     require(Json::parse(constraints.provisioning) == Json({{"fiber_source_uuid", sourceUuid}, {"constraint_count", 1},
                 {"length_units", "base_voxels"}, {"winding_units", "turns"}, {"endpoint_order", "canonical"},
                 {"arc_encoding","float32-le"},{"direction_encoding","lasagna-xy-u8-hemisphere-i8"},
-                {"connector_direction","a_to_b"},{"winding_scale",16},{"winding_code_offset",1},{"winding_invalid_code",0}}),
+                {"connector_direction","a_to_b"},{"winding_scale",16},{"winding_code_offset",1},{"winding_invalid_code",0},
+                {"angle_units","degrees"},{"angle_scale",2},{"angle_code_offset",1},{"angle_invalid_code",0}}),
             "constraint provenance identifies its fiber source, not an invented constraint file UUID");
     for (const auto kind : tables) {
         const auto spec = fiberGraphSolveTable(kind);

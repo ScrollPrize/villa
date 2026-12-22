@@ -181,7 +181,7 @@ vc_object_extensions --db objects.vcobj --author NAME --drop TABLE [--drop TABLE
 
 The shared extension family is `ext_fiber_graph_solve`. Import definitions and row builders are in [`objects/FiberImportExtension.hpp`](../include/vc_object_store/objects/FiberImportExtension.hpp); workflow-result definitions are in [`objects/FiberGraphSolveExtension.hpp`](../include/vc_object_store/objects/FiberGraphSolveExtension.hpp). These are optional typed tables, not additional core-schema columns. Importers create only the applicable source/constraint tables; merely requesting a solver-table definition creates nothing. This supplies storage for workflows without changing or rerunning any solver algorithm.
 
-Formats are table-specific. Source and workflow-result tables use format 1. Native extraction and AFC import publish compact constraint format 4 on core schema 22. The numerical graph reader rejects earlier measurement formats explicitly; a core-schema conversion preserves unknown extension tables but does not reinterpret their payloads.
+Formats are table-specific. Source and workflow-result tables use format 1. Native extraction and AFC import publish compact constraint format 5 on core schema 22 (format 4, without the `angle` column, is still read). The numerical graph reader rejects earlier measurement formats explicitly; a core-schema conversion preserves unknown extension tables but does not reinterpret their payloads.
 
 ### Imported observations
 

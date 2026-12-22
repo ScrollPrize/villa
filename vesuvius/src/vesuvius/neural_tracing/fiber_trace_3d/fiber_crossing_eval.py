@@ -130,6 +130,68 @@ def evaluate(events, winding, component, focus=(), largest_component_only=True):
     return report
 
 
+def raw_sign_report(events, winding, component, offset=.5, workers=32, largest_component_only=True):
+    """Signs on the raw perpendicular crossings (both normals and the connector valid, both fibers in the graph's
+    H/V catalog; no crossing filter, no sign-based selection):
+
+    * ``agreement``: whether the two signed normals point the same way (s_a n_a . s_b n_b > 0), as a share of the
+      crossings and weighted by |n_a . n_b|;
+    * ``sides``: each side's signed normal alone states which side the other fiber lies on; with the measured
+      separation that order gives one integer step (FiberWindingGraph.hpp windingCrossingSides). A side is met
+      when the solve's w_b - w_a is closer to the step of its own order than to the other order's. Checked: a
+      side with an order (normal not too oblique to the connector), a separation whose two steps differ, both
+      fibers placed (in the largest component).
+    """
+    from .fiber_packed_priors import _geometry
+    graph, paths, ids = events['graph'], events['paths'], events['ids']
+    index = np.asarray(paths.graph_index, np.int64)
+    a, b = index[np.asarray(graph.i)], index[np.asarray(graph.j)]
+    raw = (~np.asarray(graph.parallel, bool) & np.asarray(graph.valid_a, bool) & np.asarray(graph.valid_b, bool)
+           & np.asarray(graph.valid_connector, bool) & (a >= 0) & (b >= 0))
+    a, b = a[raw], b[raw]
+    sign = np.asarray(events['sign'], np.int64)
+    na, nb = np.asarray(graph.normal_a)[raw], np.asarray(graph.normal_b)[raw]
+    dot = np.sum(na * nb, 1); wrong = dot * sign[a] * sign[b] < 0
+    weight = np.abs(dot)
+    agreement = dict(crossings=int(raw.sum()), disagree_percent=float(100 * wrong.mean()) if len(wrong) else None,
+                     weighted_disagree_percent=float(100 * weight[wrong].sum() / max(weight.sum(), 1e-12)))
+    sides = _geometry(paths).crossing_sides(
+        np.ascontiguousarray(a), np.ascontiguousarray(b), np.ascontiguousarray(events['family'], dtype=np.int64),
+        np.ascontiguousarray(sign), np.ascontiguousarray(np.asarray(graph.arc_a, np.float64)[raw]),
+        np.ascontiguousarray(np.asarray(graph.arc_b, np.float64)[raw]),
+        np.ascontiguousarray(np.asarray(graph.distance, np.float64)[raw]),
+        np.ascontiguousarray(np.asarray(graph.connector, np.float64)[raw]), np.ascontiguousarray(na, dtype=np.float64),
+        np.ascontiguousarray(nb, dtype=np.float64), float(offset), int(workers))
+    placed = np.array([u in winding for u in ids])
+    main = placed.copy()
+    if largest_component_only and component:
+        labels = np.array([component.get(u, -1) for u in ids])
+        values, counts = np.unique(labels[placed], return_counts=True)
+        if len(values):main = placed & (labels == values[np.argmax(counts)])
+    turns = np.array([winding.get(u, 0) for u in ids], np.float64)
+    step = turns[b] - turns[a]
+    plus = sides['transport'] + sides['plus']; minus = sides['transport'] + sides['minus']
+    usable = np.asarray(sides['decidable'], bool) & main[a] & main[b]
+    report = dict(agreement=agreement, sides={})
+    met_by = np.zeros(len(a), np.int64); checked_by = np.zeros(len(a), np.int64)
+    for name in ('a', 'b'):
+        order = np.asarray(sides['order_' + name], np.int64)
+        checked = usable & (order != 0)
+        own = np.where(order > 0, plus, minus); other = np.where(order > 0, minus, plus)
+        d_own, d_other = np.abs(step - own), np.abs(step - other)
+        met = checked & (d_own < d_other); tie = checked & (d_own == d_other)
+        met_by += met; checked_by += checked
+        report['sides'][name] = dict(checked=int(checked.sum()), checked_percent=float(100 * checked.mean()) if len(a) else None,
+                                     met_percent=float(100 * met.sum() / max(checked.sum(), 1)),
+                                     tie_percent=float(100 * tie.sum() / max(checked.sum(), 1)))
+    both = checked_by == 2
+    report['sides']['both_checked'] = dict(crossings=int(both.sum()),
+                                           both_met_percent=float(100 * (met_by[both] == 2).mean()) if both.any() else None,
+                                           one_met_percent=float(100 * (met_by[both] == 1).mean()) if both.any() else None,
+                                           none_met_percent=float(100 * (met_by[both] == 0).mean()) if both.any() else None)
+    return report
+
+
 def tables(report, title='crossings'):
     """The summary table, then the expanded per-winding one."""
     head = ('| crossings | unrounded mean | unrounded median | rounded median | rounded exact % |')
@@ -165,6 +227,10 @@ def run(settings):
         component = {str(u): int(k) for u, k in zip(columns['ids'], columns['component'])}
         out[label] = evaluate(events, winding, component, focus=focus,
                               largest_component_only=settings.get('largest_component_only', True))
+        out[label]['raw_signs'] = raw_sign_report(events, winding, component,
+                                                  offset=float(config.get('perpendicular_offset', .5)),
+                                                  workers=settings.get('workers', 32),
+                                                  largest_component_only=settings.get('largest_component_only', True))
     if settings.get('output'):
         Path(settings['output']).write_text(json.dumps(out, indent=1))
     return out

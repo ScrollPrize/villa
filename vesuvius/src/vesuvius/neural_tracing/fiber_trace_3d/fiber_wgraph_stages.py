@@ -140,11 +140,35 @@ def _graph(config, base):
     """Read native owned columns directly; solver inputs never pass via files."""
     started=time.monotonic()
     print(json.dumps(dict(stage='native_graph_read_started')),flush=True)
-    graph=FiberGraph(base,workers=int(config.get('workers',32)),progress=True)
+    from .fiber_graph_region import region_box,region_graph
+    box=region_box(config)
+    # region: the graph of a box only, filtered at the read (fiber_graph_region); sign, winding and the crossing
+    # eval all read through here.
+    graph=(region_graph(config,base,box) if box is not None
+           else FiberGraph(base,workers=int(config.get('workers',32)),progress=True))
     read_seconds=time.monotonic()-started
     print(json.dumps(dict(stage='native_graph_read_complete',seconds=read_seconds,
                           fibers=len(graph.ids),constraints=len(graph.event_ids))),flush=True)
-    return graph
+    return _angle_band(config,graph)
+
+
+ANGLE_BAND=(30.,60.)
+
+
+def _angle_band(config, graph):
+    """Drop the crossings whose stored angle (degrees between the fibres' tangents) lies strictly inside
+    ``angle_band`` (default 30-60: the band the extraction dropped before it stored the angle; null keeps every
+    row). Rows without an angle (stores before format 5) are kept. Every stage reading through `_graph` sees the
+    same rows, so row positions (classifier listings, distance overrides) agree between stages of one config."""
+    band=config.get('angle_band',ANGLE_BAND)
+    if band is None:return graph
+    low,high=map(float,band)
+    if not 0<=low<=high<=90:raise ValueError('angle_band must be [low, high] degrees within 0-90')
+    angle=getattr(graph,'angle',None)
+    drop=np.zeros(len(graph.event_ids),bool) if angle is None else (np.asarray(angle)>low)&(np.asarray(angle)<high)
+    print(json.dumps(dict(stage='angle_band',band=[low,high],dropped=int(drop.sum()),
+                          without_angle=0 if angle is None else int(np.isnan(np.asarray(angle)).sum()))),flush=True)
+    return graph.subset(np.ones(len(graph.ids),bool),~drop) if drop.any() else graph
 
 
 def _solver_config(config, root):
@@ -265,6 +289,14 @@ def _run_direct_stage(stage, config):
         prior=json.loads(Path(config['priors']).read_text())
         base=_base_database(config,prior['source_store'])
         graph=_graph(config,base)
+        from . import fiber_graph_region as region
+        box=region.region_box(config);fold_report=None
+        if box is not None:
+            # A region solve: the region graph's fibres (fiber_graph_region), the priors and runs looked up by id.
+            at=np.searchsorted(np.asarray(prior['source_ids'],dtype=str),graph.ids)
+            prior=dict(prior,source_ids=np.asarray(prior['source_ids'],dtype=str)[at],
+                       agreement=np.asarray(prior['agreement'],np.float32)[at])
+            if not np.array_equal(prior['source_ids'],graph.ids):raise ValueError('Priors do not cover the region graph')
         classifications=None
         if config.get('classification','run')=='record':
             # Stored annotation tags select the H/V fibers; no classification run is pinned.
@@ -275,7 +307,7 @@ def _run_direct_stage(stage, config):
             print(json.dumps(dict(stage='sign_record_family',record_family=tag_counts)),flush=True)
         elif config.get('classification','run')=='run':
             selected=_selected_run(config['database'],'classification',config.get('input_run_uuid'))
-            classifications=_fiber_columns(config['database'],selected,graph.ids,required=('enabled',),exact=True)
+            classifications=_fiber_columns(config['database'],selected,graph.ids,required=('enabled',),exact=box is None)
             keep=np.asarray(classifications['enabled'],np.float32)
         else:raise ValueError('classification must be run or record')
         if not np.isin(keep,[0,1]).all():raise ValueError('Classification enabled mask is not binary')
@@ -283,6 +315,11 @@ def _run_direct_stage(stage, config):
         settings.update(database=str(base),fixed_keep=True)
         data,stats=normal.prepare(settings,graph=graph,return_arrays=True,prior=prior)
         data['keep']=keep
+        if box is None and (config.get('folds') or config.get('consensus_output')):
+            region.attach_points(graph,base,int(config.get('workers',32)))
+        if config.get('folds'):
+            scale,fold_report=region.fold_scale(config,box,graph.points)
+            data['scale']=scale[region.rows_of(graph,data['event_ids'])].astype(np.float32)
         expected_ids=graph.ids
         first_pass=None
         if settings.get('crossing_filter'):
@@ -295,11 +332,18 @@ def _run_direct_stage(stage, config):
             signs=np.where(keep>.5,first['normal_sign'],0)
             data,stats=normal.prepare(settings,graph=graph,return_arrays=True,prior=prior,signs=signs)
             data['keep']=keep
+            if config.get('folds'):data['scale']=scale[region.rows_of(graph,data['event_ids'])].astype(np.float32)
             print(json.dumps(dict(stage='sign_second_pass',crossing_filter_dropped=stats['crossing_filter_dropped'],
                                   crossing_filter_replaced=stats['crossing_filter_replaced'])),flush=True)
-        del graph,prior,classifications
+        del prior,classifications
         summary,saved=solve_stage(settings,'normal_sign',data=data,stats=stats,return_solution=True)
         if first_pass is not None:summary=dict(summary,first_pass=first_pass)
+        if box is not None:summary=dict(summary,region=box)
+        if fold_report is not None:summary=dict(summary,folds=fold_report)
+        if config.get('consensus_output'):
+            summary=dict(summary,consensus=region.write_consensus(config,graph,data,saved))
+            print(json.dumps(dict(stage='sign_consensus',**summary['consensus'])),flush=True)
+        del graph
         if not np.array_equal(saved['broken'],keep<=.5):raise RuntimeError('Sign alignment changed classification')
         ids=saved['ids']
         if not np.array_equal(ids,expected_ids):raise ValueError('Normal-sign output fiber identities differ')

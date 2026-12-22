@@ -8,6 +8,11 @@
 // of given signs (FiberSignSupport.hpp) and solves nothing; with
 // `winding_cut_input` the local cut of whole fibers over given weighted links;
 // with `winding_core_input` the weakly held groups of those links (fiberCoreGroups).
+//
+// Sparse data only (the scaffold's few hundred fibers): the sign solve refuses a graph of more than
+// `max_fibers` (default 100000) fibers. Full-volume and crop sign solves are the production GPU stage
+// (`python -m vesuvius.wgraph sign`, vesuvius/docs/wgraph.md), which also has region, fold weighting and the
+// sign consensus view.
 #include "vc/fiber_tracer/FiberNormalSign.hpp"
 #include "vc/fiber_tracer/FiberSignSupport.hpp"
 
@@ -402,6 +407,12 @@ int run(const std::string& configPath)
     const auto columns =
         vc::objects::readFiberGraphColumns(store, txn, cfg.value("workers", std::size_t{32}));
 
+    const std::size_t maxFibers = cfg.value("max_fibers", std::size_t{100000});
+    if (columns.nodes > maxFibers)
+        throw std::invalid_argument("vc_fiber_sign solves sparse graphs only (the scaffold): this store has " +
+                                    std::to_string(columns.nodes) + " fibers, more than max_fibers " +
+                                    std::to_string(maxFibers) +
+                                    "; use the production GPU sign stage, python -m vesuvius.wgraph sign");
     std::vector<std::string> ids(columns.nodes);
     for (std::size_t v = 0; v < columns.nodes; ++v) ids[v] = vc::objects::fiberGraphUuid(columns.fiberUuids[v]);
 
