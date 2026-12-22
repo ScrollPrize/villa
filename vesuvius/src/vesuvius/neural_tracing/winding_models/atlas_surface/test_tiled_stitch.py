@@ -78,29 +78,58 @@ def _ramp_tiles(raw, *, cut=(), flat=None, ripple=0.0):
     return tiles, phi
 
 
+def _as_solved(monkeypatch, tiles):
+    """The stitch without the last step that mirrors whole sets."""
+    with monkeypatch.context() as m:
+        m.setattr(tiled_stitch, "_tile_set_flips", lambda signs, sets, radial=None: (np.ones(len(signs), np.int8), {}))
+        return stitch_tiles_volume(tiles, taper_margin_96=4)
+
+
 def test_stitch_only_mirrors_whole_sets(monkeypatch):
-    # two rows of tiles that do not touch, the first with most of its tiles turned against its first tile
-    a, _ = _ramp_tiles([1, -1, -1, -1])
-    b, _ = _ramp_tiles([1, 1, -1, 1], cut=(2,))
-    for t in b:
-        t["origin_96_zyx"] = (0, 100, t["origin_96_zyx"][2])
-    out = stitch_tiles_volume(a + b, taper_margin_96=4)
-    monkeypatch.setattr(tiled_stitch, "_tile_set_flips", lambda signs, sets, radial=None: (np.ones(len(signs), np.int8), {}))
-    solved = stitch_tiles_volume(a + b, taper_margin_96=4)
+    # two rows of tiles that do not touch, the first with most of its tiles turned against its first tile, both with
+    # their band ridges 0.2 wraps off the integers. The alignment puts every ridge on an integer and mirroring one row
+    # must leave them there.
+    raws = [1, -1, -1, -1], [1, 1, -1, 1]
+    tiles = []
+    for r, raw in enumerate(raws):
+        row, phi = _ramp_tiles(raw)
+        for i, (t, s) in enumerate(zip(row, raw)):
+            t["origin_96_zyx"] = (0, 100 * r, 20 * i)
+            t["phi_96"] = (s * (phi[:, :, 20 * i : 20 * i + 36] + 0.2)).astype(np.float32)
+        tiles += row
+    out, solved = stitch_tiles_volume(tiles, taper_margin_96=4), _as_solved(monkeypatch, tiles)
+    assert solved["c_global"] == pytest.approx(0.2, abs=0.01) and out["c_global"] == solved["c_global"]
+    for r, flip in enumerate((-1, 1)):
+        row = np.s_[:, 100 * r : 100 * r + 36]
+        assert np.array_equal(out["phi_96_aligned"][row], flip * solved["phi_96_aligned"][row])
+        assert np.abs(out["phi_96_aligned"][row] - flip * phi).max() < 0.02
+    assert out["phi_96_raw"] - out["c_global"] == pytest.approx(out["phi_96_aligned"], abs=1e-5)
     flips = np.array([-1] * 4 + [1] * 4)
     assert np.array_equal(out["signs"], solved["signs"] * flips)
-    assert np.array_equal(out["offsets"], solved["offsets"] * flips)
+    assert out["offsets"] - out["c_global"] == pytest.approx(flips * (solved["offsets"] - out["c_global"]))
 
 
-@pytest.mark.parametrize("overlap_fg, signs", [(False, [1, -1, 1, 1]), (True, [1, 1, -1, -1])])
-def test_stitch_links_only_tiles_with_a_usable_overlap(overlap_fg, signs):
-    # tile 0 overlaps tile 1 without a band. Without foreground there either, no offset ties it to the others, so it
-    # stays as written while they turn to the way most of them were written.
-    tiles, _ = _ramp_tiles([1, 1, -1, -1], cut=(1,))
-    for t in tiles:
+@pytest.mark.parametrize(
+    "shared, shift, turned", [("none", 0, False), ("thin", 0, True), ("thin", 3, False), ("full", 3, True)]
+)
+def test_stitch_links_tiles_that_stay_continuous(monkeypatch, shared, shift, turned):
+    # Tile 0 overlaps tile 1 without a band, so no sign edge ties it to the others, which turn to the way most of them
+    # were written. It turns with them when the offset solve joins them, or when the overlap holds a few voxels of
+    # foreground where the solved phases already meet. Otherwise it stays as written.
+    raw = [1, 1, -1, -1, -1]
+    tiles, phi = _ramp_tiles(raw, cut=(1,))
+    for i, (t, s) in enumerate(zip(tiles, raw)):
+        t["phi_96"] = (s * phi[:, :, 20 * i : 20 * i + 36] + shift * (i == 0)).astype(np.float32)
         t["fg_96"] = np.ones(t["phi_96"].shape, bool)
-    tiles[0]["fg_96"][:, :, 20:] = overlap_fg
-    assert stitch_tiles_volume(tiles, taper_margin_96=4)["signs"].tolist() == signs
+    for t, x in ((tiles[0], 20), (tiles[1], 0)):
+        t["fg_96"][:, :, x : x + 16] = shared == "full"
+        t["fg_96"][12, 14:17, x + 8] = shared != "none"
+    out, solved = stitch_tiles_volume(tiles, taper_margin_96=4), _as_solved(monkeypatch, tiles)
+    assert solved["signs"].tolist() == raw
+    assert out["signs"].tolist() == [-1 if turned else 1, -1, 1, 1, 1]
+    first, rest = np.s_[:, :, :20], np.s_[:, :, 36:]
+    assert np.array_equal(out["phi_96_aligned"][first], solved["phi_96_aligned"][first] * (-1 if turned else 1))
+    assert np.array_equal(out["phi_96_aligned"][rest], -solved["phi_96_aligned"][rest])
 
 
 @pytest.mark.parametrize("raw", [[1, 1, 1, 1, 1], [1, 1, -1, 1, 1], [-1, 1, -1, -1, 1], [1, 1, 1, 1, -1, -1, -1, -1]])

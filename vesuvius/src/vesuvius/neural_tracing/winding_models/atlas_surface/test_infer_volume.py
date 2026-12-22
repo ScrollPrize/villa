@@ -814,11 +814,12 @@ def test_tile_radial_votes_read_inward_and_outward_phase():
 
 @pytest.mark.parametrize("raw", [[1, 1, 1, 1, 1], [1, 1, -1, 1, 1], [-1, 1, -1, -1, 1], [-1, 1, -1, -1, -1]])
 @pytest.mark.parametrize("side_x", [1e5, -1e5])
-@pytest.mark.parametrize("flat", [False, True])
-def test_stage2_phase_grows_towards_the_umbilicus(tmp_path, raw, side_x, flat):
+@pytest.mark.parametrize("flat, noise", [(False, 0.0), (True, 0.0), (True, 1.0)])
+def test_stage2_phase_grows_towards_the_umbilicus(tmp_path, raw, side_x, flat, noise):
     # cached tiles of one ramp, each written in either direction. Whatever tile the solve starts from, the stored
     # phase grows towards the umbilicus, and signs and offsets put every tile on the same ramp. With flat the
-    # overlap of tiles 2 and 3 has next to no slope and no band, so it gives no sign edge and only links the halves.
+    # overlap of tiles 2 and 3 has next to no slope and no band, so it gives no sign edge and only links the halves,
+    # also when noise a wrap high hides that their phases meet there.
     s2, step = 96, 77
     _, yy, xx = np.meshgrid(np.arange(s2), np.arange(s2), np.arange(s2), indexing="ij")
     specs, ramps = [], []
@@ -828,7 +829,8 @@ def test_stage2_phase_grows_towards_the_umbilicus(tmp_path, raw, side_x, flat):
         ramps.append(phi)
         band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
         if flat and t in (2, 3):
-            phi = phi + 0.016 * np.sin(0.25 * yy) * ((g >= 3 * step) & (g < 2 * step + s2)) * (1 if t == 2 else -1)
+            wave = 0.016 * np.sin(0.25 * yy) * (1 if t == 2 else -1) + noise * np.random.default_rng(t).normal(size=phi.shape)
+            phi = phi + wave * ((g >= 3 * step) & (g < 2 * step + s2))
         if flat and t == 3:
             band[:, :, : s2 - step] = 0.0
         IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", (s * phi + 1.7 * t).astype(np.float32), band, np.ones(phi.shape, bool))
@@ -903,3 +905,41 @@ def test_stage2_orients_a_set_without_changing_the_solve(tmp_path, monkeypatch, 
     assert offsets == pytest.approx(signs * signs0 * offsets0, abs=1e-12)
     # raw is the direction towards the axis for the slabs and along x for the rows, so every tile ends inward
     assert np.array_equal(signs * np.array(raw), np.full(len(raw), -1 if umbilicus and umbilicus[1] < 0 else 1))
+
+
+@pytest.mark.parametrize("raw", [[1, -1, -1, 1], [1, -1, -1, -1, 1]])
+@pytest.mark.parametrize("shift", [0, 3])
+def test_stage2_keeps_a_thin_contact_as_solved(tmp_path, monkeypatch, raw, shift):
+    # Tiles of one ramp whose last tile shares only a bar of foreground one voxel wide with its neighbour, too little
+    # for the solve but blended by the writer. When the solved phases meet there the last tile turns with the others.
+    # When they are three wraps apart there is nothing to keep, and it stays as the model wrote it.
+    s2, step, last = 96, 77, len(raw) - 1
+    ramp = 0.125 * np.broadcast_to(np.arange(s2 + step * last), (s2, s2, s2 + step * last))
+    specs = []
+    for t, s in enumerate(raw):
+        phi = ramp[:, :, step * t : step * t + s2]
+        band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
+        fg = np.ones(phi.shape, bool)
+        for x in [step] * (t == last - 1) + [0] * (t == last):
+            fg[:, :, x : x + s2 - step] = False
+            fg[48, 48, x : x + s2 - step] = True
+        phi = np.where(fg, s * phi + {last - 1: 5, last: shift}.get(t, 0), 40.0)
+        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", phi.astype(np.float32), band, fg)
+        specs.append(IV.TileSpec(idx=t, grid_zyx=(0, 0, t), origin_zyx=(0, 0, 2 * step * t), valid_shape_zyx=(192, 192, 192)))
+    # an umbilicus along y says nothing about a ramp along x, so the tile majority decides
+    kw = dict(side=192, overlap=38, umbilicus_yx=(1e5, 96.0), sync_workers=1)
+    out = IV.run_stage2_phase_sync(specs, tmp_path, **kw)
+    monkeypatch.setattr(IV, "_tile_set_flips", lambda signs, sets, radial=None: (np.ones(len(signs), np.int8), {}))
+    solved = IV.run_stage2_phase_sync(specs, tmp_path, **kw)
+
+    def written(sync, t, x):
+        phi = IV._load_phase_tile(tmp_path / f"t{t:07d}.bin")[0][48, 48, x : x + s2 - step]
+        return sync["signs"][str(t)] * phi + sync["offsets"][str(t)] + sync["c_global"]
+
+    assert out["z2_stats"]["orientation_rule"] == "tile_majority" and out["z2_stats"]["tile_sets"] == (1 if shift == 0 else 2)
+    step_out = written(out, last - 1, step) - written(out, last, 0)
+    step_solved = written(solved, last - 1, step) - written(solved, last, 0)
+    if shift == 0:
+        assert np.abs(step_solved).max() < 0.02 and np.abs(step_out).max() < 0.02
+    else:
+        assert np.abs(step_solved).min() > 2.9 and out["signs"][str(last)] == raw[last]
