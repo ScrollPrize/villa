@@ -2400,12 +2400,14 @@ def optimize(
 			orient_min_det=float(stage_args.get("flatten_orient_min_det", 1.0e-2)),
 			order_margin=float(stage_args.get("flatten_order_margin", 0.05)),
 			edge_step_global_scale=float(stage_args.get("flatten_edge_step_global_scale", 1.0)),
+			edge_step_error=str(stage_args.get("flatten_edge_step_error", "absolute")),
 			diagnostics=_flatten_diagnostics,
 		)
 		if _need_term("flatten_edge_step", stage_eff) > 0 and not is_cyl_shelling_stage:
 			print(
 				f"[optimizer] {label}: flatten_edge_step_global_scale="
-				f"{float(stage_args.get('flatten_edge_step_global_scale', 1.0)):g}",
+				f"{float(stage_args.get('flatten_edge_step_global_scale', 1.0)):g} "
+				f"flatten_edge_step_error={stage_args.get('flatten_edge_step_error', 'absolute')}",
 				flush=True,
 			)
 		_compile_flatten = _truthy(os.environ.get(

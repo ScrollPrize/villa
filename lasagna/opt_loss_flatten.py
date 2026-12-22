@@ -9,6 +9,8 @@ _sdir_eps = 1.0e-8
 _orient_min_det = 1.0e-2
 _order_margin = 0.05
 _edge_step_global_scale = 1.0
+_EDGE_STEP_ERRORS = ("absolute", "relative")
+_edge_step_error = "absolute"
 _diagnostics_enabled = True
 _last_stats: dict[str, float] = {}
 _prev_point_mask: torch.Tensor | None = None
@@ -30,10 +32,11 @@ def configure(
 	orient_min_det: float | None = None,
 	order_margin: float | None = None,
 	edge_step_global_scale: float | None = None,
+	edge_step_error: str | None = None,
 	diagnostics: bool = True,
 	reset_history: bool = True,
 ) -> None:
-	global _sdir_eps, _orient_min_det, _order_margin, _edge_step_global_scale
+	global _sdir_eps, _orient_min_det, _order_margin, _edge_step_global_scale, _edge_step_error
 	global _diagnostics_enabled, _last_stats, _prev_point_mask
 	if sdir_eps is not None:
 		_sdir_eps = max(1.0e-12, float(sdir_eps))
@@ -43,10 +46,36 @@ def configure(
 		_order_margin = max(0.0, float(order_margin))
 	if edge_step_global_scale is not None:
 		_edge_step_global_scale = max(0.0, float(edge_step_global_scale))
+	if edge_step_error is not None:
+		_edge_step_error = _normalize_edge_step_error(edge_step_error)
 	_diagnostics_enabled = bool(diagnostics)
 	if reset_history or not _diagnostics_enabled:
 		_last_stats = {}
 		_prev_point_mask = None
+
+
+def _normalize_edge_step_error(value: object) -> str:
+	name = str(value).strip().lower()
+	if name not in _EDGE_STEP_ERRORS:
+		raise ValueError(f"flatten_edge_step_error must be one of {_EDGE_STEP_ERRORS}, got {value!r}")
+	return name
+
+
+def _edge_step_residual(uv_len: torch.Tensor, target: torch.Tensor, relative: bool) -> torch.Tensor:
+	"""Per-edge flatten_edge_step error before masking.
+
+	``absolute``: (uv_len - target)^2, so an edge counts by the square of its
+	length misfit and the few very long source edges dominate the mean.
+	``relative``: (uv_len / target - 1)^2, so every edge counts by its relative
+	length misfit, independent of its physical length.
+	"""
+	if relative:
+		# Edges with a zero-length source are masked by the callers; keep their
+		# (discarded) error finite so it cannot put NaN into the gradient.
+		err = uv_len / torch.where(target > 0.0, target, torch.ones_like(target)) - 1.0
+	else:
+		err = uv_len - target
+	return torch.nan_to_num(err.square(), nan=0.0, posinf=1.0e12, neginf=0.0)
 
 
 def configure_compile(
@@ -368,6 +397,7 @@ def _flatten_forward_combined_core(
 	order_margin: float,
 	use_edge_step: bool,
 	edge_step_global_scale: float,
+	edge_step_relative: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 	"""Combined diagnostics-free forward flatten objective.
 
@@ -450,6 +480,7 @@ def _flatten_forward_combined_core(
 			cell_valid,
 			domain_step,
 			edge_step_global_scale,
+			edge_step_relative,
 		)
 
 	avg_mask_f = avg_mask.to(dtype=uv.dtype)
@@ -519,6 +550,7 @@ def _flatten_edge_step_core(
 	cell_valid: torch.Tensor,
 	domain_step: torch.Tensor,
 	global_scale: float,
+	relative: bool = False,
 ) -> torch.Tensor:
 	"""Match each local UV edge length to its measured physical source length."""
 	step = domain_step.to(device=uv.device, dtype=uv.dtype).clamp_min(1.0e-12)
@@ -558,7 +590,7 @@ def _flatten_edge_step_core(
 		uv_len = torch.linalg.vector_norm(delta_uv, dim=-1)
 		phys_len = torch.linalg.vector_norm(delta_xyz, dim=-1)
 		target = (phys_len / step) * target_scale
-		lm = torch.nan_to_num((uv_len - target).square(), nan=0.0, posinf=1.0e12, neginf=0.0)
+		lm = _edge_step_residual(uv_len, target, relative)
 		ok = (
 			mask
 			& torch.isfinite(uv_len)
@@ -714,6 +746,7 @@ def flatten_combined_loss_parts(
 		float(_order_margin),
 		step_loss == "edge",
 		float(_edge_step_global_scale),
+		_edge_step_error == "relative",
 	)
 
 
@@ -938,6 +971,7 @@ def flatten_edge_step_loss(
 		cell_valid.to(device=uv.device, dtype=torch.bool),
 		domain_step,
 		float(_edge_step_global_scale),
+		_edge_step_error == "relative",
 	)
 	if not _diagnostics_enabled:
 		return loss, (), ()
@@ -976,7 +1010,7 @@ def flatten_edge_step_loss(
 			),
 			step.new_tensor(1.0),
 		).clamp_min(1.0e-12)
-		lm = torch.nan_to_num((uv_len - (phys_len / step) * target_scale).square(), nan=0.0, posinf=1.0e12, neginf=0.0)
+		lm = _edge_step_residual(uv_len, (phys_len / step) * target_scale, _edge_step_error == "relative")
 		ok = mask & torch.isfinite(uv_len) & torch.isfinite(phys_len) & (phys_len > 0.0)
 		maps.append(lm.unsqueeze(0).unsqueeze(1))
 		masks.append(ok.to(dtype=uv.dtype).unsqueeze(0).unsqueeze(1))

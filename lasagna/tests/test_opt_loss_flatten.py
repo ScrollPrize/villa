@@ -641,11 +641,17 @@ class FlattenLossTest(unittest.TestCase):
 		device: torch.device,
 		backend: str | None,
 		step_loss: str = "map",
+		edge_step_error: str = "absolute",
 	) -> None:
 		weights = torch.tensor([1.0, 0.1, 1.0, 10.0], device=device, dtype=torch.float32)
 
 		def _evaluate(*, combined: bool) -> tuple[torch.Tensor, list[torch.Tensor]]:
-			opt_loss_flatten.configure(orient_min_det=1.1, diagnostics=False, reset_history=True)
+			opt_loss_flatten.configure(
+				orient_min_det=1.1,
+				edge_step_error=edge_step_error,
+				diagnostics=False,
+				reset_history=True,
+			)
 			opt_loss_flatten.configure_compile(enabled=combined, backend=backend)
 			mdl = _make_flatten_model(
 				_flat_grid(8, 9),
@@ -685,7 +691,12 @@ class FlattenLossTest(unittest.TestCase):
 			for combined_grad, eager_grad in zip(combined_grads, eager_grads, strict=True):
 				self.assertTrue(torch.allclose(combined_grad, eager_grad, rtol=1.0e-5, atol=1.0e-6))
 		finally:
-			opt_loss_flatten.configure(diagnostics=True, orient_min_det=0.0, reset_history=True)
+			opt_loss_flatten.configure(
+				diagnostics=True,
+				orient_min_det=0.0,
+				edge_step_error="absolute",
+				reset_history=True,
+			)
 			opt_loss_flatten.configure_compile(enabled=False)
 
 	def test_combined_forward_flatten_loss_matches_individual_losses_and_gradients(self) -> None:
@@ -699,6 +710,14 @@ class FlattenLossTest(unittest.TestCase):
 			device=torch.device("cpu"),
 			backend="eager",
 			step_loss="edge",
+		)
+
+	def test_combined_forward_relative_edge_step_loss_matches_individual_losses_and_gradients(self) -> None:
+		self._assert_combined_forward_flatten_loss_matches_individual_losses_and_gradients(
+			device=torch.device("cpu"),
+			backend="eager",
+			step_loss="edge",
+			edge_step_error="relative",
 		)
 
 	@unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
@@ -799,6 +818,37 @@ class FlattenLossTest(unittest.TestCase):
 		finally:
 			opt_loss_flatten.configure(diagnostics=True, orient_min_det=0.0, reset_history=True)
 			opt_loss_flatten.configure_compile(enabled=False)
+
+	def test_optimizer_applies_edge_step_error_stage_arg(self) -> None:
+		mdl = _make_flatten_model(_flat_grid(6, 7), mesh_step=1, flatten_direction="forward")
+		stages = optimizer.load_stages_cfg({
+			"args": {"model-init": "flatten"},
+			"base": {"flatten_sdir": 1.0, "flatten_edge_step": 0.1},
+			"stages": [{
+				"name": "flatten",
+				"steps": 1,
+				"lr": 0.0,
+				"params": ["map_flatten_ms"],
+				"args": {
+					"flatten_edge_step_error": "relative",
+					"flatten_diagnostics": False,
+					"flatten_max_update": 0.0,
+					"status_interval": 0,
+				},
+			}],
+		})
+		try:
+			optimizer.optimize(
+				model=mdl,
+				data=fit._dummy_flatten_data(),
+				stages=stages,
+				snapshot_interval=0,
+				snapshot_fn=lambda **_kw: None,
+				progress_fn=lambda **_kw: None,
+			)
+			self.assertEqual(opt_loss_flatten._edge_step_error, "relative")
+		finally:
+			opt_loss_flatten.configure(diagnostics=True, edge_step_error="absolute", reset_history=True)
 
 	def test_requested_output_step_overrides_measured_source_step(self) -> None:
 		mdl = _make_flatten_model(_flat_grid(5, 5, sx=3.0, sy=3.0), mesh_step=20)
@@ -970,6 +1020,48 @@ class FlattenLossTest(unittest.TestCase):
 			+ diag_count * 2.0 * (uv_scale - target_scale) ** 2
 		) / (edge_count + diag_count)
 		self.assertAlmostEqual(float(loss.detach()), expected, places=5)
+
+	def test_edge_step_relative_error_limits_long_source_edge_influence(self) -> None:
+		# One source row interval is 4x the nominal 20 (a tear); the UV map is the
+		# uniform grid, so only that interval's row edges and its cells' diagonals
+		# misfit. Global scale 0 keeps every target at physical length / step.
+		xyz = _flat_grid(4, 3, sx=20.0, sy=20.0)
+		xyz[2:, :, 1] += 60.0
+		mdl = _make_flatten_model(
+			xyz,
+			mesh_step=20,
+			flatten_direction="forward",
+			flatten_output_step=20.0,
+			flatten_output_margin=0.0,
+		)
+		map_yx = torch.empty(4, 3, 2, dtype=torch.float32)
+		map_yx[..., 0] = torch.arange(4, dtype=torch.float32).view(4, 1)
+		map_yx[..., 1] = torch.arange(3, dtype=torch.float32).view(1, 3)
+		_set_flatten_map(mdl, map_yx)
+		res = mdl(fit._dummy_flatten_data(), needs=fit_model.ModelForwardNeeds(flatten=True))
+
+		edge_count = 3 * 3 + 4 * 2 + 2 * 3 * 2
+		diag_uv, diag_target = 2.0 ** 0.5, 17.0 ** 0.5
+		expected = {
+			"absolute": (3 * (1.0 - 4.0) ** 2 + 4 * (diag_uv - diag_target) ** 2) / edge_count,
+			"relative": (3 * (1.0 / 4.0 - 1.0) ** 2 + 4 * (diag_uv / diag_target - 1.0) ** 2) / edge_count,
+		}
+		losses = {}
+		try:
+			for error, value in expected.items():
+				opt_loss_flatten.configure(edge_step_global_scale=0.0, edge_step_error=error, reset_history=True)
+				loss, _lms, _masks = opt_loss_flatten.flatten_edge_step_loss(res=res)
+				self.assertAlmostEqual(float(loss.detach()), value, places=5)
+				losses[error] = float(loss.detach())
+		finally:
+			opt_loss_flatten.configure(edge_step_global_scale=1.0, edge_step_error="absolute", reset_history=True)
+		# The tear's squared misfit no longer scales with its physical length.
+		self.assertLess(losses["relative"] * 10.0, losses["absolute"])
+
+	def test_edge_step_error_rejects_unknown_name(self) -> None:
+		with self.assertRaises(ValueError):
+			opt_loss_flatten.configure(edge_step_error="huber", reset_history=True)
+		self.assertEqual(opt_loss_flatten._edge_step_error, "absolute")
 
 	def test_edge_step_regularizer_masks_invalid_vertices(self) -> None:
 		xyz = _flat_grid(2, 2, sx=20.0, sy=20.0)
