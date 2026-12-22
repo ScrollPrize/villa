@@ -5,6 +5,7 @@ import os
 import shutil
 from pathlib import Path
 import logging
+from functools import partial
 from itertools import repeat, product
 from vc_reader.reader import ZarrWriter, create_group, open_zarr, write_pyramid_level
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -23,10 +24,10 @@ default_workers = max(1, multiprocessing.cpu_count() // 2)
 
 PYRAMID_LEVELS = 6
 PYRAMID_MEMORY_BYTES = 2**30
+MERGE_VOXELS = 2**22
 
 # Shared immutable voxel data and output handles for slice worker threads.
 _SLICE_STATE = {}
-_SLICE_DATASETS = {}
 _DOWNSAMPLE_STATE = {}
 _DOWNSAMPLE_DATASETS = {}
 
@@ -349,12 +350,53 @@ def _nearest_in_tile(xyz, depth, height, width):
     return ids[:found][order], distances[:found][order], rows[:found][order]
 
 
+def _sampling_blocks(grid, max_edge=0.0):
+    """Blocks of cells to sample, as (first row, first column, rows, columns, steps per cell),
+    with the number of stretched cells and of cells left out.
+
+    Quarter-voxel spacing needs four steps per voxel of the longest edge. One density for the
+    whole surface is fine while its edges are alike. A few edges that jump across a gap would
+    make it thousands of times too dense everywhere, so then every block gets its own.
+    Cells with an edge longer than ``max_edge`` voxels are left out when it is positive.
+    """
+    lengths = [np.linalg.norm(np.diff(grid, axis=axis), axis=-1) for axis in (0, 1)]
+    cells = np.stack([np.fmax(lengths[0][:, :-1], lengths[0][:, 1:]),
+                      np.fmax(lengths[1][:-1], lengths[1][1:])])
+    # A missing vertex at one corner leaves the opposite edges of the cell finite.
+    finite = [length[np.isfinite(length)] for length in lengths]
+    longest = [float(length.max()) if length.size else 0.0 for length in finite]
+    steps = [max(1, int(math.ceil(length * 4))) for length in longest]
+    edges = np.concatenate(finite)
+    typical = float(np.median(edges)) if edges.size else 0.0
+    rows, cols = cells.shape[1:]
+    if not (0 < max_edge < max(longest)) and max(longest) <= 8 * max(typical, 1.0):
+        return [(0, 0, rows, cols, steps[0], steps[1])], 0, 0
+    cells = np.nan_to_num(cells)
+    left_out = np.zeros((rows, cols), dtype=bool)
+    if max_edge > 0:
+        left_out = cells.max(axis=0) > max_edge
+    blocks = []
+    for row in range(0, rows, 8):
+        for col in range(0, cols, 8):
+            block = cells[:, row:row + 8, col:col + 8]
+            alike = block.max() <= 8 * max(typical, 1.0) and not left_out[row:row + 8, col:col + 8].any()
+            size = 8 if alike else 1
+            for r in range(row, min(row + 8, rows), size):
+                for c in range(col, min(col + 8, cols), size):
+                    part = cells[:, r:min(r + size, row + 8), c:min(c + size, col + 8)]
+                    if part.max() > 0 and not (size == 1 and left_out[r, c]):
+                        blocks.append((r, c, *part.shape[1:],
+                                       *(max(1, int(math.ceil(float(p.max()) * 4))) for p in part)))
+    stretched = int((cells.max(axis=0) > 8 * max(typical, 1.0)).sum())
+    return blocks, stretched, int(left_out.sum())
+
+
 def process_surface(surface_path, include_normals, include_surface_frame,
-                    transform_info, spatial_shape, map_tiles=map):
+                    transform_info, spatial_shape, map_tiles=map, max_edge=0.0):
     """Sample bicubic patches into sparse voxels, without constructing a mesh.
 
     Sample each stored axis at quarter-voxel spacing estimated from its longest
-    transformed grid edge. This is point-based coverage, not an exact voxel/patch
+    transformed grid edge, or block by block when a few edges are far longer. This is point-based coverage, not an exact voxel/patch
     intersection test. UV metadata scale does not rescale XYZ coordinate values.
     Each voxel keeps its nearest sample (stable ties); optional directions come
     from that same bicubic patch. Work on at most 256 x 256 queries at a time;
@@ -372,18 +414,16 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     # when an affine translates the sentinel into the output volume.
     grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
     grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
-    subdivisions = []
-    for axis in (0, 1):
-        lengths = np.linalg.norm(np.diff(grid, axis=axis), axis=-1)
-        finite = lengths[np.isfinite(lengths)]
-        longest = float(finite.max()) if finite.size else 0.0
-        subdivisions.append(max(1, int(math.ceil(longest * 4))))
-    counts = [(n - 1) * steps + 1 for n, steps in zip(surface.shape, subdivisions)]
+    blocks, stretched, left_out = _sampling_blocks(grid, max_edge)
+    if stretched:
+        print(f"{surface_path}: {stretched} cells have edges over 8 times the median and may join "
+              f"vertices across a gap; --max_edge left out {left_out}", flush=True)
+
     def sample_tile(start):
-        row_start, col_start = start
+        (row, col, rows, cols, row_steps, col_steps), row_start, col_start = start
         rows, cols = np.meshgrid(
-            np.arange(row_start, min(row_start + 256, counts[0]), dtype=np.float32) / subdivisions[0],
-            np.arange(col_start, min(col_start + 256, counts[1]), dtype=np.float32) / subdivisions[1],
+            np.arange(row_start, min(row_start + 256, rows * row_steps + 1), dtype=np.float32) / row_steps + row,
+            np.arange(col_start, min(col_start + 256, cols * col_steps + 1), dtype=np.float32) / col_steps + col,
             indexing="ij",
         )
         sampled = surface.points_at(rows, cols, interpolation="bicubic", tangents=need_frame)
@@ -405,19 +445,36 @@ def process_surface(surface_path, include_normals, include_surface_frame,
                 frame = np.stack((tangent, bitangent, normal), axis=1)
         return ids, distances, normal, frame
 
-    starts = list(product(range(0, counts[0], 256), range(0, counts[1], 256)))
+    starts = ((block, row_start, col_start) for block in blocks
+              for row_start in range(0, block[2] * block[4] + 1, 256)
+              for col_start in range(0, block[3] * block[5] + 1, 256))
     parts = [part for part in map_tiles(sample_tile, starts) if part is not None]
     if not parts:
         return empty
-    ids_parts, distance_parts, normal_parts, frame_parts = zip(*parts)
-    ids = np.concatenate(ids_parts)
-    take = _nearest_samples(ids, np.concatenate(distance_parts))
-    normals = np.concatenate(normal_parts)[take] if need_frame else empty[1]
-    frames = np.concatenate(frame_parts)[take] if include_surface_frame else empty[2]
+
+    # Merge one range of voxel ids at a time: the working memory of a merge is many times
+    # its result, and every tile is already sorted.
+    total = sum(len(part[0]) for part in parts)
+    some_ids = np.sort(np.concatenate([part[0][::64] for part in parts]))
+    limits = np.unique(some_ids[::max(1, len(some_ids) * MERGE_VOXELS // total)][1:])
+    cuts = [np.r_[0, np.searchsorted(part[0], limits), len(part[0])] for part in parts]
+
+    def merge(index):
+        pieces = [[array[cut[index]:cut[index + 1]] if array is not None else None for array in part]
+                  for part, cut in zip(parts, cuts) if cut[index] < cut[index + 1]]
+        if not pieces:
+            return empty
+        ids, distances, normals, frames = (
+            np.concatenate(arrays) if arrays[0] is not None else None for arrays in zip(*pieces))
+        take = _nearest_samples(ids, distances)
+        return (ids[take], normals[take] if normals is not None else empty[1],
+                frames[take] if frames is not None else empty[2])
+
+    ids, normals, frames = map(np.concatenate, zip(*map_tiles(merge, range(len(limits) + 1))))
     if need_frame and (not np.isfinite(normals).all() or
                        np.any(np.linalg.norm(normals, axis=1) < 1e-12)):
         raise ValueError(f"Degenerate surface normal in {surface_path}; check the surface and affine.")
-    return ids[take], normals, frames
+    return ids, normals, frames
 
 
 def process_slice(zslice, state):
@@ -474,6 +531,9 @@ def main():
                         help="Number of workers to use (default: half of CPU count)")
     parser.add_argument("--recursive", action="store_true",
                         help="Search recursively for tifxyz directories below the input folder")
+    parser.add_argument("--max_edge", type=float, default=0.0,
+                        help="Leave out grid cells with an edge longer than this many output voxels, "
+                             "which join vertices across a gap. 0 keeps every cell (default: 0).")
     parser.add_argument("--chunk_size", type=int, default=0,
                         help="Override chunk edge length for Zarr datasets (use 0 for auto)")
     parser.add_argument("--label-dtype", default="uint16",
@@ -633,7 +693,8 @@ def main():
         surfaces = list(tqdm(executor.map(
             process_surface, surface_paths, repeat(args.output_normals),
             repeat(args.output_surface_frame), repeat(transform_info), repeat(args.spatial_shape),
-            repeat(tile_executor.map),
+            # Bounded: a large surface has millions of tiles, too many to queue at once.
+            repeat(partial(tile_executor.map, buffersize=4 * N_PROCESSES)), repeat(args.max_edge),
         ), total=len(surface_paths), desc="Surfaces sampled"))
     occupied = [ids for ids, _, _ in surfaces if len(ids)]
     if occupied:
@@ -842,10 +903,6 @@ def main():
         # Cubic chunks span slices, so there only level 0 is, before it is rechunked.
         "levels": levels if args.chunk_size <= 0 else levels[:1],
         "label_store_path": out_path,
-        "normals_store_path": normals_out_path,
-        "normals_dtype": normals_dtype,
-        "surface_frame_store_path": surface_frame_out_path,
-        "surface_frame_dtype": surface_frame_dtype,
         "format": args.format,
         "label_dtype": label_dtype,
         "tif_slice_digits": max(5, len(str(z_dim - 1))) if z_dim > 0 else 1,
