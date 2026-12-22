@@ -2,9 +2,10 @@
 #include "geometry/FiberCacheFile.hpp"
 #include "vc_object_store/ParallelFor.hpp"
 
-#include <vc_reader/native/platform_io.hpp>
-
+#ifndef _WIN32
 #include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -16,7 +17,18 @@ namespace fiber_cache {
 
 std::size_t align(std::size_t value, std::size_t to) { return (value + to - 1) / to * to; }
 
-File::File(const std::filesystem::path& path) : path_(path.string()), fd_(vcr::platform::open_file(path, O_RDONLY)) {}
+#ifdef _WIN32
+// No pread there: every read opens the file for itself, so reads from several threads stay independent.
+File::File(const std::filesystem::path& path) : path_(path.string()), fd_(std::ifstream(path, std::ios::binary) ? 0 : -1) {}
+File::~File() = default;
+void File::read(void* to, std::size_t bytes, uint64_t at) const
+{
+    std::ifstream in(path_, std::ios::binary);
+    in.seekg(std::streamoff(at));
+    if (!in.read(static_cast<char*>(to), std::streamsize(bytes))) throw std::runtime_error("fiber cache: cannot read " + path_);
+}
+#else
+File::File(const std::filesystem::path& path) : path_(path.string()), fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {}
 File::~File()
 {
     if (fd_ >= 0) ::close(fd_);
@@ -25,11 +37,12 @@ void File::read(void* to, std::size_t bytes, uint64_t at) const
 {
     auto* out = static_cast<char*>(to);
     while (bytes) {
-        const auto got = vcr::platform::pread(fd_, out, bytes, int64_t(at));
+        const auto got = ::pread(fd_, out, bytes, off_t(at));
         if (got <= 0) throw std::runtime_error("fiber cache: cannot read " + path_);
         out += got; bytes -= std::size_t(got); at += uint64_t(got);
     }
 }
+#endif
 void File::readParallel(void* to, std::size_t bytes, uint64_t at, std::size_t workers) const
 {
     const std::size_t parts = std::max<std::size_t>(1, std::min(workers, (bytes + kReadPiece - 1) / kReadPiece));

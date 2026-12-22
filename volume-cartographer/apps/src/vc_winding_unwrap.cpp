@@ -89,6 +89,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <numeric>
@@ -197,7 +198,13 @@ int run(const Json& cfg)
                 int64_t id, number; float w;
                 auto got = std::from_chars(at, end, id);
                 if (got.ec == std::errc() && got.ptr < end) got = std::from_chars(got.ptr + 1, end, number);
-                if (got.ec == std::errc() && got.ptr < end) got = std::from_chars(got.ptr + 1, end, w);
+                if (got.ec == std::errc() && got.ptr < end) {
+                    // strtof, not from_chars: Apple's libc++ has no floating-point from_chars before macOS 26.
+                    // `text` is NUL-terminated, so the parse stops inside it.
+                    char* after = nullptr;
+                    w = std::strtof(got.ptr + 1, &after);
+                    got = {after, after == got.ptr + 1 ? std::errc::invalid_argument : std::errc()};
+                }
                 if (got.ec != std::errc() || id < 0) { bad[part] = 1; return; }
                 read[part].push_back({id, w}); at = got.ptr;
             }
