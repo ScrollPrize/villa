@@ -20,6 +20,69 @@ The captures below were made with an earlier build using sample `PHerc0800`, seg
   - `VC_NORMAL_GRID_RANGE_READS=1` (streamed stores, off by default) reads each slice a part at a time instead of downloading it whole: a trace fetches only the regions it reaches (in the patches measured, a fifth to a half of the bytes whole files take on PHerc1447, and about 3% on PHercParis4). What was fetched is kept beside where the whole file would go, as one `<slice>.grid.ranges` file holding just those bytes, and a later run reads it back instead of fetching again. A store that does not answer range requests, or gives no ETag that names exact bytes (a weak `W/` ETag, or an `sftp://` store, whose files are known only by size and modification time), is downloaded whole, as without the option. A trace reads each slice at one version: the first time it reads a slice it notes its ETag (or, read whole, its content), and every later read of that slice, by any of its readers and after it was evicted from memory, is of that version. When that cannot be done (a region fails to arrive after a retry, the slice changed on the server, or a slice read whole fails to download), the failure is reported and nothing derived from it is published: GrowPatch (growing, or `--inpaint` solving a hole) does not save the patch, since its normals would be missing or of two versions (a read that fails only while `--inpaint` scores a finished fill's support keeps the fill, its support flags withheld as `not_scored`), and `vc_gen_umbilicus` and `vc_ngrids --fit-normals` exit with an error without writing their output (`vc_ngrids --vis-ply`, which reads every path in its crop, reads slices whole, as without the option); a slice is never read whole in its place partway through. A slice that is not on the server is an empty region, as without the option. A new trace reads the slice as it is then. What range-read slices hold in memory is kept under `VC_NORMAL_GRID_RANGE_MEMORY_BYTES` (default 1 GiB, for all of them in the process) by dropping the oldest ones nothing is using (a dropped slice is read back from its `.ranges` file); below that, results are the same as reading slices whole. One reader at a time, in any process, owns a `.ranges` file (a lock on one byte of the directory's `.owners.lock`) and is the only one to read or write it; another reader of that slice keeps what it fetches in memory. The files count against the remote cache's disk budget and free-space floor: a new or rewritten one is reserved before it is written, as downloads are, an append's growth is reserved until it is written and charged (and counted once when another process rebuilds the cache's index meanwhile), one left half-written by an interrupted run is removed or charged as left at the next start, and the cache does not evict a file while it is owned. `VC_NORMAL_GRID_RANGE_STATS=1` prints what was fetched when the run ends. Not available on Windows, where slices are always read whole.
 - you must have an existing surface in the open project, or create one using the seeding widget
 
+**Filling small holes on the command line**
+
+When an Inpaint result drifts away from the traced edges of a hole, try a second
+run with `"inpaint_rim_consensus": true` in the parameters file. Save it separately
+and compare both surfaces against the scan. Use the native grid (`growth_scale`
+zero) and set `normal_grid_path` to a streamed store or a local store with
+`xy`, `xz` and `yz` directories. Slice spacing must be positive and at most
+two volume voxels to resolve the one-voxel support threshold.
+
+```sh
+vc_grow_seg_from_seed -v prediction.zarr -p params.json \
+    --resume input.tifxyz --resume-opt skip --inpaint \
+    -t refined.tifxyz --segment-name refined
+```
+
+This experimental pass is off by default. It checks each newly filled vertex
+against cubic curves fitted to the traced edges along the row, column and both
+diagonals. Each span must cross at most 16 filled cells and have two traced
+vertices at each end. All four estimates must agree on which way to move along
+the local normal. The move is half the smallest suggested distance, capped at
+four voxels and scaled by the fraction of the 5 × 5 neighborhood occupied by
+weak or unsupported fills. The tracer then scores support on the resulting
+geometry. Original vertices stay fixed. A proposed move that would make a
+valid tifxyz vertex unreadable on reload is skipped.
+
+The edges can give a misleading estimate near a fold. A correction can increase
+the error, and agreement alone cannot establish that the fill stayed on the
+same sheet.
+
+**Using a second trace over a hole**
+
+If another trace covers the missing area, run the command above with
+`"inpaint_reference_path": "/path/to/other.tifxyz"` in the parameters file.
+Leave `inpaint_rim_consensus` off. Both surfaces must use the same scan,
+origin, axis order and voxel resolution. Grid rows and columns need not match.
+There is no automatic registration or check of sheet identity. Use a single
+surface per input and inspect the overlap on the scan first. The same native
+grid and normal grid requirements apply to both options. A requested grid
+level must exist.
+
+For each newly filled four-connected hole the tracer looks for a closed
+eight-neighbour rim. At least 80% of that rim must meet the other trace
+within four voxels along the local normal. The tracer searches 16 voxels
+in both directions at every filled vertex. There must be a single
+intersection and its distance must be at most eight voxels. Both
+ways of triangulating the reference must give depths within two voxels of
+each other and normals aligned within 30 degrees, allowing either winding.
+The rim matches and the interior must lie on the same connected set of
+reference quads. Quads with an edge longer than 40 voxels are ignored.
+
+The tracer moves only the filled vertices, by 75% of the mean depth along
+the normal, at most six voxels. If a check fails or a move risks turning
+over an adjacent triangle, the entire hole keeps the standard fill. Check
+`inpaint_reference` in the output `meta.json` for accepted and skipped holes
+and the number of vertices moved. The `large_disagreements` count identifies
+holes skipped at the eight-voxel check. For every skipped hole, `review`
+gives its zero-based top-left `row` and `column`, bounding box dimensions
+in grid cells, filled cell count and reason. Use these coordinates to
+inspect a `large_disagreement` or an otherwise `unverified` match.
+Support is scored on the final geometry.
+Keep the standard result for comparison. Nearby layers can pass these
+geometric checks, so verify the result against the CT slices and fibres.
+
 **methods**
 
 there are two main ways to influence growth of a segmentation:

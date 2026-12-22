@@ -55,10 +55,15 @@ namespace vc::core::util {
         // cannot save anything for.
         enum class Reads { AsConfigured, Whole };
 
+        // Strict readers require coherent level and spacing metadata and all
+        // local plane directories at the selected level. Slices may be sparse.
+        enum class Validation { Default, Strict };
+
         explicit NormalGridVolume(const std::string& path);
         NormalGridVolume(const std::string& path, int level);
         NormalGridVolume(const std::string& path, Reads reads);
         NormalGridVolume(const std::string& path, int level, Reads reads);
+        NormalGridVolume(const std::string& path, int level, Reads reads, Validation validation);
         ~NormalGridVolume();
         NormalGridVolume(NormalGridVolume&&) noexcept;
         NormalGridVolume& operator=(NormalGridVolume&&) noexcept;

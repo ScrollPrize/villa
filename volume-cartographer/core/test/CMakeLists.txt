@@ -343,6 +343,7 @@ vc_add_test(NAME test_post_process SOURCES test_post_process.cpp
 vc_add_test(NAME test_surface_meshing)
 vc_add_test(NAME test_mesh_scale_convention)
 vc_add_test(NAME test_inpaint_surface LIBS doctest::doctest vc_inpaint)
+vc_add_test(NAME test_inpaint_rim_consensus)
 
 # These spawn the built command-line tools, so they only exist in
 # configurations that build the apps -- the test shards configure with

@@ -497,28 +497,215 @@ TEST_CASE("Inpaint retains solved coordinates and clears repaired exclusions")
     fs::remove_all(dir, ignored);
 }
 
-#ifndef _WIN32  // range reads, served by the POSIX loopback server
-TEST_CASE("Inpaint keeps its fill when only support scoring meets a failed range read")
+TEST_CASE("Inpaint rim consensus checks the normal grid before solving a hole")
 {
-    // Range reads on a streamed store whose slices the fill needs are absent
-    // (no normals there, not a failure), and whose xy slice 67, three voxels
-    // from the sheet, fails: only support scoring, which looks up to the weak
-    // distance (4 voxels) away, reads it, after the fill is final. The fill is
-    // kept with its flags withheld (not_scored), as main keeps it when scoring
-    // cannot read a slice; a failure the solve meets is what stops a patch.
+    const auto dir = fs::temp_directory_path() / ("vc-inpaint-rim-" + util::newUuid());
+    writeSheets(dir, {64});
+    writeMaskedPlane(dir / "source", {8, 8}, 84.f, {21, 21});
+    auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, {});
+    const auto grid = dir / "grids";
+    fs::create_directories(grid);
+    const nlohmann::json params{{"generations", 3}, {"inpaint", true}, {"resume_opt", "skip"},
+                                {"inpaint_rim_consensus", true}, {"normal_grid_path", grid.string()},
+                                {"thread_limit", 1}, {"min_area_cm", 0}};
+    const auto solve = [&](int spacing) {
+        std::ofstream(grid / "metadata.json") << nlohmann::json{{"sparse-volume", spacing}};
+        auto source = load_quad_from_tifxyz(dir / "source");
+        return std::unique_ptr<QuadSurface>(
+            tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
+    };
+    CHECK_THROWS_AS(solve(1), std::invalid_argument);
+    std::ofstream(grid / vc::core::util::kNormalGridsRemoteMarker) << R"({"url":""})";
+    CHECK_THROWS_AS(solve(1), std::invalid_argument);
+    for (const char* plane : {"xy", "xz", "yz"}) fs::create_directories(grid / plane);
+    for (int spacing : {-1, 0, 3}) CHECK_THROWS_AS(solve(spacing), std::invalid_argument);
+    // Missing individual slices in a sparse grid are allowed.
+    auto result = solve(2);
+    REQUIRE(result);
+    CHECK(result->meta.at(INPAINT_SUPPORT_CHANNEL).at("filled_cells") == 1);
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("Inpaint refinements validate the selected normal-grid pyramid level")
+{
+    using nlohmann::json;
+    const auto dir = fs::temp_directory_path() / ("vc-inpaint-pyramid-" + util::newUuid());
+    writeSheets(dir, {64});
+    writeMaskedPlane(dir / "source", {8, 8}, 84.f, {21, 21});
+    auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, {});
+    const auto grid = dir / "grids";
+    for (const char* plane : {"xy", "xz", "yz"}) fs::create_directories(grid / plane / "0");
+    const json root{{"format", "normal-grid-multiscale"}, {"min-level", 0}, {"max-level", 1}};
+    const json level{{"sparse-volume", 1}, {"derived-scale", 2}, {"derived-level", 1}};
+    std::ofstream(grid / "metadata.json") << root;
+    std::ofstream(grid / "metadata.level1.json") << level;
+    json params{{"generations", 3}, {"inpaint", true}, {"resume_opt", "skip"},
+                {"inpaint_rim_consensus", true}, {"normal_grid_path", grid.string()},
+                {"normal_grid_level", 1}, {"thread_limit", 1}, {"min_area_cm", 0}};
+    const auto solve = [&] {
+        auto source = load_quad_from_tifxyz(dir / "source");
+        return std::unique_ptr<QuadSurface>(
+            tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
+    };
+    // Level zero is complete but one plane of the requested level is absent.
+    for (const char* plane : {"xy", "xz"}) fs::create_directories(grid / plane / "1");
+    CHECK_THROWS_WITH_AS(solve(), doctest::Contains("normal-grid directory"), std::invalid_argument);
+    fs::create_directories(grid / "yz" / "1");
+    auto result = solve();
+    REQUIRE(result);
+    CHECK(result->meta.at(INPAINT_SUPPORT_CHANNEL).at("filled_cells") == 1);
+    for (const auto& value : json::array({-1, 0, 1.5, 4294967297ULL})) {
+        auto bad = level;
+        bad["sparse-volume"] = value;
+        std::ofstream(grid / "metadata.level1.json") << bad;
+        CHECK_THROWS_WITH_AS(solve(), doctest::Contains("sparse-volume"), std::invalid_argument);
+    }
+    for (const char* key : {"derived-scale", "derived-level"}) {
+        auto bad = level;
+        bad[key] = 0;
+        std::ofstream(grid / "metadata.level1.json") << bad;
+        CHECK_THROWS_WITH_AS(solve(), doctest::Contains(key), std::invalid_argument);
+    }
+    std::ofstream(grid / "metadata.level1.json") << level;
+    params["normal_grid_level"] = 1.5;
+    CHECK_THROWS_WITH_AS(solve(), doctest::Contains("normal-grid level"), std::invalid_argument);
+    // Level 1 is complete, but it cannot satisfy an explicit request for level 2.
+    params["normal_grid_level"] = 2;
+    CHECK_THROWS_WITH_AS(solve(), doctest::Contains("requested normal-grid level"), std::invalid_argument);
+    params["normal_grid_level"] = 1;
+    for (int minLevel : {-1, 2, 32}) {
+        auto bad = root;
+        bad["min-level"] = minLevel;
+        std::ofstream(grid / "metadata.json") << bad;
+        CHECK_THROWS_AS(solve(), std::invalid_argument);
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("Reference Inpaint uses the visible grid and scores the saved positions")
+{
+    using nlohmann::json;
+    const auto dir = fs::temp_directory_path() / ("vc-inpaint-ref-" + util::newUuid());
+    writeSheets(dir, {64});
+    const cv::Point hole(10,8);
+    writeMaskedPlane(dir / "source", hole, 84.f, {21,21});
+    auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, {});
+    const auto grid = dir / "grids";
+    for (const char* plane : {"xy", "xz", "yz"}) fs::create_directories(grid / plane);
+    std::ofstream(grid / "metadata.json") << R"({"sparse-volume":1})";
+    vc::core::util::GridStore xz(cv::Rect(0, 0, 128, 128), 16);
+    xz.add({cv::Point(56,67), cv::Point(60,67), cv::Point(64,67)});
+    xz.save((grid / "xz" / "000052.grid").string());
+    const auto solve = [&](const json& options) {
+        auto source = load_quad_from_tifxyz(dir / "source");
+        return std::unique_ptr<QuadSurface>(
+            tracer(*volume.array, 1.f, {64,64,64}, options, 1.f, source.get()));
+    };
+    json params{{"generations",3}, {"inpaint",true}, {"resume_opt","skip"},
+                {"normal_grid_path",grid.string()}, {"thread_limit",1}, {"min_area_cm",0}};
+    auto baseline = solve(params);
+    REQUIRE(baseline);
+    CHECK_FALSE(baseline->meta.contains("inpaint_reference"));
+    CHECK(baseline->meta.at(INPAINT_SUPPORT_CHANNEL).at("weak_cells") == 1);
+    params["inpaint_reference_path"] = (dir / "source").string();
+    auto masked = solve(params);
+    REQUIRE(masked);
+    CHECK(masked->meta.at("inpaint_reference").at("skipped_holes") == 1);
+    const auto& review = masked->meta.at("inpaint_reference").at("review");
+    REQUIRE(review.size() == 1);
+    CHECK(review.at(0).at("row") == hole.y);
+    CHECK(review.at(0).at("column") == hole.x);
+    CHECK(review.at(0).at("filled_cells") == 1);
+    CHECK(review.at(0).at("reason") == "unverified");
+    CHECK(masked->rawPointsPtr()->at<cv::Vec3f>(hole) == baseline->rawPointsPtr()->at<cv::Vec3f>(hole));
+    cv::Mat_<cv::Vec3f> points(21,21);
+    for (int r = 0; r < points.rows; ++r)
+        for (int c = 0; c < points.cols; ++c)
+            points(r,c) = {float(20+4*c),float(20+4*r),67.f};
+    QuadSurface reference(points, {.25f,.25f});
+    reference.save(dir / "reference", true);
+    params["inpaint_reference_path"] = (dir / "reference").string();
+    // A single-scale store cannot satisfy an explicit request for level 1.
+    params["normal_grid_scale"] = 1;
+    CHECK_THROWS_WITH_AS(solve(params), doctest::Contains("requested normal-grid level"), std::invalid_argument);
+    params.erase("normal_grid_scale");
+    auto result = solve(params);
+    REQUIRE(result);
+    CHECK(result->meta.at("inpaint_reference").at("accepted_holes") == 1);
+    CHECK(result->meta.at("inpaint_reference").at("moved_cells") == 1);
+    CHECK(result->meta.at("inpaint_reference").at("review").empty());
+    CHECK(result->rawPointsPtr()->at<cv::Vec3f>(hole)[2] == doctest::Approx(66.25).epsilon(.001));
+    CHECK(result->vertexMask()(hole) == 255);
+    CHECK(result->meta.at(INPAINT_SUPPORT_CHANNEL).at("supported_cells") == 1);
+    // Older traces may carry a growth exclusion without a vertex mask.
+    QuadSurface excluded(points, {.25f,.25f});
+    cv::Mat_<uchar> marker(points.size(), uchar(0));
+    marker(hole) = 255;
+    excluded.setChannel("growth_exclusions", marker);
+    excluded.save(dir / "excluded", true);
+    REQUIRE_FALSE(fs::exists(dir / "excluded" / "mask.tif"));
+    params["inpaint_reference_path"] = (dir / "excluded").string();
+    auto skipped = solve(params);
+    REQUIRE(skipped);
+    CHECK(skipped->meta.at("inpaint_reference").at("skipped_holes") == 1);
+    CHECK(skipped->rawPointsPtr()->at<cv::Vec3f>(hole) == baseline->rawPointsPtr()->at<cv::Vec3f>(hole));
+    params["inpaint_reference_path"] = (dir / "reference").string();
+    // The column seam has no gap in XYZ. Never infer quads across it.
+    auto splitSource = load_quad_from_tifxyz(dir / "source");
+    splitSource->setComponents({{0, 10}, {10, 21}});
+    const auto solveSplit = [&] {
+        return std::unique_ptr<QuadSurface>(
+            tracer(*volume.array, 1.f, {64,64,64}, params, 1.f, splitSource.get()));
+    };
+    CHECK_THROWS_WITH_AS(solveSplit(), doctest::Contains("disconnected resume"), std::invalid_argument);
+    params.erase("inpaint_reference_path");
+    params["inpaint_rim_consensus"] = true;
+    CHECK_THROWS_WITH_AS(solveSplit(), doctest::Contains("disconnected resume"), std::invalid_argument);
+    params.erase("inpaint_rim_consensus");
+    reference.meta["components"] = {{0, 10}, {10, 21}};
+    reference.save(dir / "split", true);
+    params["inpaint_reference_path"] = (dir / "split").string();
+    CHECK_THROWS_WITH_AS(solve(params), doctest::Contains("disconnected reference"), std::invalid_argument);
+    params["inpaint_reference_path"] = (dir / "reference").string();
+    params["inpaint_rim_consensus"] = true;
+    CHECK_THROWS_AS(solve(params), std::invalid_argument);
+    params.erase("inpaint_rim_consensus");
+    params["growth_scale"] = 1;
+    CHECK_THROWS_AS(solve(params), std::invalid_argument);
+    params["growth_scale"] = 0;
+    for (const auto& value : json::array({nullptr, 3, "", false})) {
+        params["inpaint_reference_path"] = value;
+        CHECK_THROWS_AS(solve(params), std::invalid_argument);
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+#ifndef _WIN32  // streamed grids served by the POSIX loopback server
+TEST_CASE("Inpaint distinguishes failed normal-grid reads during solving and scoring")
+{
+    bool failSolve = false;
+    SUBCASE("Reference Inpaint rejects a failed whole-slice download during the solve") { failSolve = true; }
+    SUBCASE("Inpaint keeps its fill when only support scoring meets a failed range read") {}
+    // The solver queries XZ through the hole at y=52. Only the final support
+    // pass needs XY at z=67, three voxels from the sheet. Other slices are
+    // absent (404), which is normal in a sparse store.
+    const char* failedSlice = failSolve ? "/ng/xz/000052.grid" : "/ng/xy/000067.grid";
     const fs::path dir = fs::temp_directory_path() / ("vc-grow-inpaint-scoring-" + util::newUuid());
     writeSheets(dir, {64});
     const cv::Point hole(8, 8);
     writeMaskedPlane(dir / "source", hole, 84.f, {21, 21});
     fs::create_directories(dir / "ng-store");
     std::ofstream(dir / "ng-store" / "metadata.json") << R"({"sparse-volume": 1, "spiral-step": 20.0})";
+    std::atomic<int> refused{0};
     vc::test::LoopbackHttpServer server;
     server.sendETags();
     server.serveDirectory(dir / "ng-store", "/ng");
-    std::atomic<int> refused{0};
     server.setHandler([&](const vc::test::LoopbackHttpServer::Request& request)
                           -> std::optional<vc::test::LoopbackHttpServer::Response> {
-        if (request.path != "/ng/xy/000067.grid") return std::nullopt;
+        if (request.path != failedSlice) return std::nullopt;
         ++refused;
         return vc::test::LoopbackHttpServer::Response{503, "down", {}, false};
     });
@@ -529,24 +716,36 @@ TEST_CASE("Inpaint keeps its fill when only support scoring meets a failed range
     fs::create_directories(dir / "config");
     std::ofstream(dir / "config" / "VC3D.ini") << "[perf]\nremote_cache_min_free_gib=0\n";
     setenv("VC3D_CONFIG_DIR", (dir / "config").c_str(), 1);
-    setenv("VC_NORMAL_GRID_RANGE_READS", "1", 1);
+    setenv("VC_NORMAL_GRID_RANGE_READS", failSolve ? "0" : "1", 1);
 
     auto source = load_quad_from_tifxyz(dir / "source");
     vcr::zarr::OpenOptions openOptions;
     openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
     auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, openOptions);
-    const nlohmann::json params{{"generations", 3}, {"inpaint", true}, {"resume_opt", "skip"},
-                                {"thread_limit", 1}, {"min_area_cm", 0},
-                                {"normal_grid_path", marker.string()}};
+    nlohmann::json params{{"generations", 3}, {"inpaint", true}, {"resume_opt", "skip"},
+                          {"thread_limit", 1}, {"min_area_cm", 0},
+                          {"normal_grid_path", marker.string()}};
+    const auto solve = [&] {
+        return std::unique_ptr<QuadSurface>(
+            tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
+    };
     std::unique_ptr<QuadSurface> result;
-    CHECK_NOTHROW(result.reset(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get())));
+    if (failSolve) {
+        params["inpaint_reference_path"] = (dir / "source").string();
+        CHECK_THROWS_WITH_AS(solve(), doctest::Contains("inpaint_reference_path could not read normal grids"),
+                             std::runtime_error);
+    } else {
+        CHECK_NOTHROW(result = solve());
+    }
     unsetenv("VC_NORMAL_GRID_RANGE_READS");
-    REQUIRE(result);
-    CHECK(refused > 0);  // scoring did ask for it
-    CHECK(vc::geometry::validSurfacePoint(result->rawPointsPtr()->at<cv::Vec3f>(hole)));
-    REQUIRE(result->meta.contains(INPAINT_SUPPORT_CHANNEL));
-    CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("status", "") == "not_scored");
-    CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("reason", "").find("slice 67") != std::string::npos);
+    CHECK(refused > 0);
+    if (!failSolve) {
+        REQUIRE(result);
+        CHECK(vc::geometry::validSurfacePoint(result->rawPointsPtr()->at<cv::Vec3f>(hole)));
+        REQUIRE(result->meta.contains(INPAINT_SUPPORT_CHANNEL));
+        CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("status", "") == "not_scored");
+        CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("reason", "").find("slice 67") != std::string::npos);
+    }
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
