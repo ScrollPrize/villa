@@ -101,7 +101,7 @@ class Document:
             return ""
         if not parsed.path:
             return url
-        if parsed.path in ("/view", "/notebook") or parsed.path.startswith("/experiment/"):
+        if parsed.path in ("/view", "/notebook", "/blind") or parsed.path.startswith("/experiment/"):
             return url if not image else ""
         rel = posixpath.normpath(posixpath.join(posixpath.dirname(self.name), unquote(parsed.path)))
         if rel.startswith(("/", "../")) or "\\" in rel:

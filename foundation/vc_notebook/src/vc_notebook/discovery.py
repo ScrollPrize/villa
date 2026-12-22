@@ -132,8 +132,9 @@ class _Scan:
             if e.page or e.images or e.previews or e.notes:
                 e.family = family
                 out.append(e)
-            elif not family:
-                self.studies(child.path, out, child.name)
+            else:
+                sub = f"{family}/{child.name}" if family else child.name
+                self.studies(child.path, out, sub)
 
 
 def discover(root) -> Catalog:

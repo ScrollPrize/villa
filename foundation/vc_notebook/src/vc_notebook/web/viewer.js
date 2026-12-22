@@ -1,9 +1,10 @@
+import {saved, at, here} from './site.js';
 import {Rasters, isTiff, autoWindow, windowLut} from './raster.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a,Math.min(b,v));
 
-function measurements(data, summary) {
+export function measurements(data, summary) {
     const root = $('results'), table = data.table;
     function text(tag,value) {
         if (value) root.append(Object.assign(document.createElement(tag), {textContent:value}));
@@ -27,32 +28,36 @@ function measurements(data, summary) {
     }
     text('p', data.description);
     text('p', data.caveat);
+    text('p', data.note);
 }
 
 const sharedCache = new Rasters(() => {});
 
 export async function viewer(data, allowed, experiment, run) {
-    const params = new URLSearchParams(location.search);
+    const params = new URLSearchParams(here.search);
     const images = data.images, regions = data.regions || [];
     const canvas = $('slice'), ctx = canvas.getContext('2d', {alpha:false});
+    const scratch = data.blind && new OffscreenCanvas(1,1).getContext('2d');
     const handlers = {draw:[], change:[], key:[]};
     const imageParam = params.get('image');
     const byImage = imageParam ? images.findIndex(im => im.id === imageParam) : -1;
     let index = byImage >= 0 ? byImage : clamp(Number.parseInt(params.get('tab'),10) || data.start || 1, 1, images.length)-1;
     let region = regions.find(r => r.id === params.get('spot'));
-    let mode = 'aligned', frame, defaults, tone, lut, pending, world = data.size;
+    let mode = 'aligned', frame, defaults, tone, lut, pending, upcoming, world = data.size;
     const camera = {x:0, y:0, zoom:1};
     const cache = sharedCache;
     cache.redraw = redraw;
     const pointers = new Map();
-    const state = () => ({image:images[index], index, region, mode, tone, camera, frame});
+    const state = () => ({image:images[index], index, region, mode, tone, camera, frame,
+                          ready:!cache.missing && !cache.error});
     const change = () => {for (const fn of handlers.change) fn(state());};
     const cleanTabLabel = img => img.id && img.label.startsWith(img.id + ' · ') ? img.label.slice(img.id.length + 3) : img.label;
     const url = () => {
+        if (data.blind) return;
         const q = new URLSearchParams({experiment:experiment.id, run:run.id, tab:index+1});
         if (images[index]?.id) q.set('image', images[index].id);
         if (region) q.set('spot',region.id);
-        history.replaceState(null,'','/view?' + q);
+        history.replaceState(null,'',at('/view?' + q));
     };
     function redraw() {
         if (!pending) pending = requestAnimationFrame(draw);
@@ -64,11 +69,15 @@ export async function viewer(data, allowed, experiment, run) {
         return {w, h, dpr, fit:world ? Math.min(w/world[0], h/world[1]) : 1};
     }
 
+    function aim(target) {
+        const {w,h,fit} = viewport();
+        const [x,y,width,height] = target?.box || [world[0]/2,world[1]/2,...world];
+        return {x, y, zoom: Math.min(w/width,h/height)/fit};
+    }
+
     function focus() {
         if (!world) return;
-        const {w,h,fit} = viewport();
-        const [x,y,width,height] = region?.box || [world[0]/2,world[1]/2,...world];
-        Object.assign(camera, {x, y, zoom: Math.min(w/width,h/height)/fit});
+        Object.assign(camera, aim(region));
         redraw();
     }
 
@@ -154,6 +163,7 @@ export async function viewer(data, allowed, experiment, run) {
         $('imageLabel').textContent = (index+1) + (image.id ? ' · [' + image.id + '] ' : ' · ') + cleanTabLabel(image);
         $('info').textContent = image.info || '';
         $('caption').textContent = image.caption || '';
+        $('original').hidden = !!saved && isTiff(image);
         $('original').href = image.original || image.src;
         $('original').textContent = /\.tiff?$/i.test($('original').href) ? 'TIFF ↓' : 'PNG ↓';
         canvas.setAttribute('aria-label', image.label + (image.info ? ' · '+image.info : ''));
@@ -167,6 +177,17 @@ export async function viewer(data, allowed, experiment, run) {
         $('progress').textContent = text;
         $('progress').hidden = !text;
         $('progress').classList.toggle('error',error);
+    }
+
+    // Where an image of the given overview sits on the canvas for a camera.
+    function place(image, source, view, camera) {
+        const grid = image.ct || {}, [ox,oy] = grid.origin || [0,0], ratio = grid.ratio || 1;
+        const iw = grid.width || source.meta?.width || source.width;
+        const ih = grid.height || source.meta?.height || source.height;
+        const scale = view.fit*camera.zoom;
+        const left = view.w/2-camera.x*scale, top = view.h/2-camera.y*scale;
+        return {left, top, scale, rect:{left:left+ox*scale, top:top+oy*scale, scale:scale*ratio,
+                                        width:iw*scale*ratio, height:ih*scale*ratio}};
     }
 
     function draw() {
@@ -198,21 +219,33 @@ export async function viewer(data, allowed, experiment, run) {
             world = [iw,ih];
             focus();
         }
-        const scale = viewport().fit*camera.zoom;
-        const ratio = grid.ratio || 1, [ox,oy] = grid.origin || [0,0];
-        const left = w/2-camera.x*scale, top = h/2-camera.y*scale;
-        const rect = {left:left+ox*scale, top:top+oy*scale, scale:scale*ratio,
-                      width:iw*scale*ratio, height:ih*scale*ratio};
+        view.fit = viewport().fit;
+        const {left, top, scale, rect} = place(image, source, view, camera);
         frame = {left, top, scale, rect, ...view};
         const detail = cache.draw(ctx,image,source,lut,rect,view);
+        // A blind pair is loaded together: neither its order nor its load time may show.
+        if (data.blind) for (const other of images) {
+            const overview = other !== image && cache.overview(other,mode);
+            if (overview?.pixels && !tone) setupTone(autoWindow(overview));
+            if (overview) cache.draw(scratch,other,overview,lut,place(other,overview,view,camera).rect,view);
+        }
         for (const fn of handlers.draw) {
             ctx.save();
             fn(ctx, state());
             ctx.restore();
         }
+        const {missing, error} = cache;
+        if (upcoming && !missing && !error) {
+            for (const next of upcoming.images) {
+                const overview = cache.overview(next,mode);
+                if (overview) cache.draw(scratch,next,overview,lut,place(next,overview,view,aim(upcoming.region)).rect,view);
+            }
+            if (!cache.missing) upcoming = null;
+            Object.assign(cache, {missing, error});
+        }
         cache.end();
-        $('resolution').textContent = (grid.pitch ? grid.pitch + ' µm · ' : '') +
-            (cache.missing ? 'Resolving ' + cache.missing + '…' : detail);
+        $('resolution').textContent = (grid.pitch && !data.blind ? grid.pitch + ' µm · ' : '') +
+            (cache.missing ? 'Resolving ' + cache.missing + '…' : data.blind ? '' : detail);
         $('fit').textContent = Math.round(camera.zoom*100)+'%';
         $('fit').setAttribute('aria-label','Fit whole field');
         if (grid.pitch) {
@@ -322,25 +355,32 @@ export async function viewer(data, allowed, experiment, run) {
     });
 
     if (data.window?.width) setupTone(data.window);
-    measurements(data,experiment.summary);
+    if (!data.blind) measurements(data,experiment.summary);
     tabs();
+    const api = {
+        controls:$('extra'), panel:$('extension'), canvas, state, redraw, choose, selectRegion, regions,
+        onDraw:fn => handlers.draw.push(fn), onChange:fn => handlers.change.push(fn),
+        onKey:fn => handlers.key.push(fn),
+        replaceImage(i, image) {
+            images[i] = image;
+            tabs();
+            choose(i);
+        },
+        // Load images for a region once the ones on screen are complete.
+        preload(images, id) {
+            upcoming = {images, region:regions.find(r => r.id === id)};
+            redraw();
+        }
+    };
     // Notebook metadata may configure an explicitly registered module. It can
     // never supply a path, code string or arbitrary import URL.
     for (const [name, config] of Object.entries(data.extensions || {})) {
         if (!allowed.includes(name)) continue;
         const extension = await import('/extensions/'+encodeURIComponent(name));
-        await extension.mount({
-            controls:$('extra'), panel:$('extension'), canvas, state, redraw, choose, selectRegion, regions,
-            onDraw:fn => handlers.draw.push(fn), onChange:fn => handlers.change.push(fn),
-            onKey:fn => handlers.key.push(fn),
-            replaceImage(i, image) {
-                images[i] = image;
-                tabs();
-                choose(i);
-            }
-        },config);
+        await extension.mount(api,config);
     }
     new ResizeObserver(redraw).observe(canvas);
     selectRegion(region?.id || '');
     choose(index);
+    return api;
 }

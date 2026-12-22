@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import numpy as np
 
+from .blind import Ballots
 from .catalog import Library, asset, checked, revision
 from .render import Document
 
@@ -68,15 +69,20 @@ class _RasterCache:
                 self._bytes -= len(evicted[0])
 
 
-def _raster(path, params):
-    """Return original sample types. Uses built-in pyramid IFDs when present; otherwise decimates in bounded strips."""
+def _raster(path, params, averaged=False):
+    """Return original sample types. Uses built-in pyramid IFDs when present; otherwise averages like
+    them when asked, or decimates in bounded strips."""
     from vc_reader import images
-    from .images import read_pyramid_raster
+    from .images import read_averaged_raster, read_pyramid_raster
 
     step_param, x, y = _raster_params(params)
     samples, meta = read_pyramid_raster(path, step_param or 0, x, y, version=revision(path))
     if samples is not None:
         return samples.tobytes(), {"X-Raster": json.dumps(meta)}
+
+    if averaged:
+        samples, info = read_averaged_raster(path, step_param or 0, x, y)
+        return samples.tobytes(), {"X-Raster": json.dumps({**info, **meta})}
 
     reader = images.open(path)
     try:
@@ -181,15 +187,41 @@ class _Request(BaseHTTPRequestHandler):
                 f.seek(0)
                 shutil.copyfileobj(f, self.wfile, 256 * 1024)
 
+    def image(self, file, params, averaged=False):
+        """A published image: its file, or a bounded raster of a TIFF."""
+        checked(file)
+        if file.suffix.lower() in (".tif", ".tiff") and "raster" in params:
+            st = file.stat()
+            rev = f"{st.st_mtime_ns:x}-{st.st_size:x}-{st.st_ino:x}"
+            step_key, x_key, y_key = _raster_params(params)
+            key = (st.st_dev, rev, step_key, x_key, y_key, averaged)
+            tag = f'"{rev}-{step_key or 0}-{x_key}-{y_key}{"-a" if averaged else ""}"'
+            if self.headers.get("If-None-Match") == tag:
+                self.send_response(304)
+                self.send_header("ETag", tag)
+                self.end_headers()
+                return
+            cached = self.server.raster_cache.get(key)
+            if cached is None:
+                body, headers = _raster(file, params, averaged)
+                headers = {**headers, "ETag": tag}
+                self.server.raster_cache.put(key, (body, headers))
+            else:
+                body, headers = cached
+            return self.body(body, "application/octet-stream", headers=headers)
+        return self.file(file)
+
     def handle_request(self):
         port = self.server.server_port
         if self.headers.get("Host", "") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
             return self.body("Loopback hosts only", status=403)
         url = urlsplit(self.path)
         path = unquote(url.path)
-        params = {k: v[0] for k, v in parse_qs(url.query, max_num_fields=24).items()}
-        if path in ("/", "/view", "/notebook") or path.startswith(("/experiment/", "/read/")):
-            if self.server.executor is not None:
+        query = parse_qs(url.query, max_num_fields=256)
+        params = {k: v[0] for k, v in query.items()}
+        ballots = self.server.ballots
+        if path in ("/", "/view", "/notebook") or (path == "/blind" and ballots) or path.startswith(("/experiment/", "/read/")):
+            if self.server.exec_token:
                 html = (WEB / "index.html").read_text(encoding="utf-8").replace(
                     "</head>",
                     f'  <meta name="vc-exec-token" content="{self.server.exec_token}">\n</head>',
@@ -210,7 +242,18 @@ class _Request(BaseHTTPRequestHandler):
         library = self.server.snapshot(refresh=path == "/api/catalog")
         if path == "/api/catalog":
             return self.json(dict(library.index, extensions=list(self.server.extensions),
-                                  execEnabled=self.server.executor is not None))
+                                  execEnabled=self.server.executor is not None, blindEnabled=ballots is not None))
+        if path in ("/api/blind", "/api/blind/results") and ballots:
+            run = params["experiment"], params["run"]
+            if path == "/api/blind":
+                return self.json(ballots.trial(library, *run, query.get("image", ()), query.get("spot", ()),
+                                               after=params.get("after")))
+            return self.json(ballots.results(library, *run, query.get("image", ())))
+        if path.startswith("/blind/image/") and ballots:
+            name = ballots.files[path[13:]]
+            if name not in library.files:
+                raise FileNotFoundError(name)
+            return self.image(asset(library.root, name), params, averaged=True)
         if path == "/api/envs":
             if self.server.executor is None:
                 return self.json({"enabled": False, "envs": []})
@@ -236,27 +279,7 @@ class _Request(BaseHTTPRequestHandler):
             file = asset(library.root, name)
             ext = file.suffix.lower()
             if ext in IMAGES and name in library.files:
-                checked(file)
-                if ext in (".tif", ".tiff") and "raster" in params:
-                    st = file.stat()
-                    rev = f"{st.st_mtime_ns:x}-{st.st_size:x}-{st.st_ino:x}"
-                    step_key, x_key, y_key = _raster_params(params)
-                    key = (st.st_dev, rev, step_key, x_key, y_key)
-                    tag = f'"{rev}-{step_key or 0}-{x_key}-{y_key}"'
-                    if self.headers.get("If-None-Match") == tag:
-                        self.send_response(304)
-                        self.send_header("ETag", tag)
-                        self.end_headers()
-                        return
-                    cached = self.server.raster_cache.get(key)
-                    if cached is None:
-                        body, headers = _raster(file, params)
-                        headers = {**headers, "ETag": tag}
-                        self.server.raster_cache.put(key, (body, headers))
-                    else:
-                        body, headers = cached
-                    return self.body(body, "application/octet-stream", headers=headers)
-                return self.file(file)
+                return self.image(file, params)
             if ext in DOWNLOAD and (name in library.pages or name in library.files):
                 return self.file(file, download=True)
             if name in library.pages or (ext in TEXT and name.startswith("scripts/")):
@@ -276,7 +299,7 @@ class _Request(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
-        if self.server.executor is None:
+        if self.server.executor is None and self.server.ballots is None:
             return self.send_error(501, "Unsupported method ('POST')")
         try:
             port = self.server.server_port
@@ -295,6 +318,18 @@ class _Request(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
             url = urlsplit(self.path)
             path = unquote(url.path)
+            if path == "/api/blind/vote" and self.server.ballots:
+                return self.json(self.server.ballots.vote(payload["trial"], payload["choice"], payload.get("region")))
+            if path == "/api/blind/undo" and self.server.ballots:
+                library = self.server.snapshot(refresh=False)
+                return self.json(self.server.ballots.undo(
+                    library, payload["experiment"], payload["run"],
+                    payload.get("images", ()), payload.get("regions", ()),
+                ))
+            if path == "/api/blind/cut" and self.server.ballots:
+                return self.json(self.server.ballots.cut(payload["trial"], restore=payload.get("restore", False)))
+            if self.server.executor is None:
+                raise FileNotFoundError
             library = self.server.snapshot(refresh=True)
             rel = library.canonical(str(payload.get("path", "")))
             if rel not in library.pages:
@@ -321,7 +356,7 @@ class _Request(BaseHTTPRequestHandler):
             self.body(str(exc), status=400)
 
 
-def create_server(root, port, textures, extensions, *, allow_exec=False, pythons=()):
+def create_server(root, port, textures, extensions, *, allow_exec=False, pythons=(), votes=None):
     try:
         import markdown_it  # noqa: F401
         import pygments  # noqa: F401
@@ -341,14 +376,14 @@ def create_server(root, port, textures, extensions, *, allow_exec=False, pythons
     server.extensions = modules
     server.lock = Lock()
     server.raster_cache = _RasterCache()
+    server.ballots = Ballots(votes) if votes else None
     server.updated = monotonic()
     if allow_exec:
         from .kernel import ExecutionManager
         server.executor = ExecutionManager(library.root, pythons)
-        server.exec_token = secrets.token_urlsafe(32)
     else:
         server.executor = None
-        server.exec_token = ""
+    server.exec_token = secrets.token_urlsafe(32) if allow_exec or votes else ""
     return server
 
 
@@ -364,15 +399,37 @@ def main():
                         help="enable opt-in loopback cell execution via a selected Python/Jupyter environment")
     parser.add_argument("--python", metavar="[LABEL=]PATH", action="append", default=[],
                         help="register an extra Python executable in the execution environment selector")
+    parser.add_argument("--votes", metavar="DIR", type=Path,
+                        help="enable blind voting and append the votes to CSV files in this directory")
+    parser.add_argument("--export", metavar="DIR", type=Path,
+                        help="write the study to a new folder whose index.html opens in a browser without a server, then exit")
+    parser.add_argument("--family", action="append", default=[], help="with --export: only this family (repeatable)")
+    parser.add_argument("--experiment", action="append", default=[], help="with --export: only this experiment ID (repeatable)")
+    parser.add_argument("--step", type=float, default=0.0005, help="with --export: rounding of TIFF values (default 0.0005)")
     args = parser.parse_args()
     try:
+        if args.export:
+            from .export import export
+            r = export(args.root, args.export, families=args.family, experiments=args.experiment, step=args.step,
+                       report=lambda text: print(text, flush=True))
+            print(f"{args.export}/index.html: {r['pages']} pages, {r['comparisons']} comparisons, {r['images']} TIFFs, "
+                  f"{r['files']} files, {r['bytes'] / 1e9:.2f} GB (the TIFFs were {r['original_bytes'] / 1e9:.2f} GB)")
+            for error in r["errors"]:
+                print("Left out:", error)
+            if r["dropped"]:
+                print(f"{len(r['dropped'])} links to files outside the export are now plain text.")
+            if r["private"]:
+                print("Check before sharing; the text names:")
+                for text, where in r["private"].items():
+                    print(f"  {text}  in {where[0]}" + (f" and {len(where) - 1} more" if len(where) > 1 else ""))
+            return
         if args.check:
             library = Library(args.root)
             library.validate(textures=args.textures)
             print(f"Validated {len(library.entries)} experiments and {len(library.runs)} comparisons.")
             return
         with create_server(args.root, args.port, args.textures, dict(x.split("=", 1) for x in args.extension),
-                           allow_exec=args.allow_exec, pythons=args.python) as server:
+                           allow_exec=args.allow_exec, pythons=args.python, votes=args.votes) as server:
             mode = " (execution enabled)" if args.allow_exec else ""
             print(f"Notebook at http://127.0.0.1:{server.server_port}/notebook{mode}", flush=True)
             server.serve_forever()

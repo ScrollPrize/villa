@@ -1,5 +1,7 @@
 // Image transport and display. The cache retains the original samples so that
 // moving a slider never requires downloading or decoding a source file again.
+import {saved} from './site.js';
+
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const textureUrl = file => '/textures/' + encodeURIComponent(file);
 
@@ -63,6 +65,7 @@ const arrays = {'|u1':Uint8Array, '|i1':Int8Array, '<u2':Uint16Array, '<i2':Int1
                 '<u4':Uint32Array, '<i4':Int32Array, '<f4':Float32Array, '<f8':Float64Array};
 
 async function tiff(url, tile) {
+    if (saved) return saved.raster(url, tile);
     const response = await get(url + '?raster=1' + (tile ? '&' + new URLSearchParams(tile) : ''));
     const meta = JSON.parse(response.headers.get('X-Raster'));
     if (!arrays[meta.dtype]) throw Error('Unsupported display type ' + meta.dtype);

@@ -258,3 +258,16 @@ def test_tiff_pages_of_plain_files(tmp_path):
                             photometric=1, tiled=False, reduced=False, codec_available=True, description='')
     with pytest.raises(Exception):
         images.open(tmp_path / 'p.tif', level=1)  # pages of a stack are not levels
+
+
+@pytest.mark.parametrize('bigtiff', [False, True])
+@pytest.mark.parametrize('byteorder', ['<', '>'])
+def test_reads_the_pixel_size_of_classic_and_big_tiffs(tmp_path, bigtiff, byteorder):
+    image = np.arange(64 * 48, dtype=np.uint16).reshape(64, 48)
+    path = tmp_path / 'a.tif'
+    tifffile.imwrite(path, image, bigtiff=bigtiff, byteorder=byteorder, resolution=(4000, 5000), resolutionunit='CENTIMETER')
+    assert tifffile.TiffFile(path).is_bigtiff == bigtiff
+    assert np.array_equal(images.read(path), image)
+    with images.open(path) as reader:
+        rows = reader.resolved.storage_from_array.matrix
+        assert (rows[0][0], rows[1][1]) == pytest.approx((2.5, 2.))

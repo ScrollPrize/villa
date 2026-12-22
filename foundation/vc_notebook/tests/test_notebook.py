@@ -4,6 +4,8 @@ import base64
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
+import shutil
+import subprocess
 from threading import Thread
 from urllib.parse import urlencode
 
@@ -577,3 +579,375 @@ def test_image_id_enforcement_and_cross_comparison_consistency(tmp_path):
     })
     with pytest.raises(ValueError, match="invalid image id"):
         notebook.validate(tmp_path)
+
+
+def two_pages(root):
+    """Page `a` publishes two slices; page `b` publishes one and borrows both of them."""
+    for name in ("one", "two"):
+        gray(root / "experiments/a/images" / f"{name}.png")
+    gray(root / "experiments/b/images/one.png")
+    book(root / "experiments/a/experiment.ipynb", metadata={"id": "a", "comparisons": [
+        {"id": "main", "images": [{"src": "images/one.png", "label": "Secret one", "info": "FRC 0.9"},
+                                  {"src": "images/two.png", "label": "Secret two", "ct": {"pitch": 2.4}}]}]})
+
+    def ref(image):
+        return {"ref": {"experiment": "a", "run": "main", "image": image}}
+
+    comparison = {"id": "mix", "images": ["images/one.png", ref("one"), {**ref("two"), "label": "Renamed"}],
+                  "regions": [{"id": "all", "box": [32, 16, 64, 32]}, {"id": "edge", "box": [8, 8, 8, 8]}],
+                  "blind": {"question": "Which is sharper?", "regions": ["edge"]}}
+    book(root / "experiments/b/experiment.ipynb", metadata={"id": "b", "comparisons": [comparison]},
+         cells=[markdown("[Vote](/blind?experiment=b&run=mix)")])
+    return comparison
+
+
+def test_comparison_references_images_of_other_pages(tmp_path):
+    from vc_notebook.catalog import Library
+    comparison = two_pages(tmp_path)
+    notebook.validate(tmp_path)
+    shown = Library(tmp_path).comparison("b", "mix")["images"]
+    assert [i["id"] for i in shown] == ["one", "one-2", "two"]
+    assert [i["label"] for i in shown] == ["one", "Secret one", "Renamed"]
+    assert [i["src"] for i in shown] == ["/files/experiments/" + p for p in (
+        "b/images/one.png", "a/images/one.png", "a/images/two.png")]
+    assert shown[2]["ct"] == {"pitch": 2.4}
+
+    def broken(match, **change):
+        book(tmp_path / "experiments/b/experiment.ipynb", metadata={"id": "b", "comparisons": [{**comparison, **change}]})
+        with pytest.raises(ValueError, match=match):
+            notebook.validate(tmp_path)
+
+    broken("publishes no image", images=[{"ref": {"experiment": "a", "run": "main", "image": "none"}}])
+    broken("unknown comparison", images=[{"ref": {"experiment": "c", "run": "main", "image": "one"}}])
+    # A reference to a reference is refused, also when it is the comparison's own.
+    broken("publishes no image", images=["images/one.png", {"ref": {"experiment": "b", "run": "mix", "image": "x"}, "id": "x"}])
+    broken("either a ref", images=[{"src": "images/one.png", "ref": {"experiment": "a", "run": "main", "image": "one"}}])
+    broken("unknown blind regions", blind={"regions": ["none"]})
+
+
+def test_blind_votes_hide_identities_balance_pairs_and_persist(tmp_path):
+    import csv
+    import re
+
+    root, votes = tmp_path / "study", tmp_path / "votes"
+    two_pages(root)
+    before = sorted(p for p in root.rglob("*"))
+    query = "?experiment=b&run=mix"
+    with running(root) as get:
+        assert json.loads(get("/api/catalog")[1])["blindEnabled"] is False
+        get("/blind" + query, 404)
+        get("/api/blind" + query, 404)
+        get("/api/blind/vote", 501, method="POST", body=b"{}")
+    with running(root, votes=votes) as get:
+        token = re.search(rb'vc-exec-token" content="([^"]+)"', get("/blind" + query)[1])[1].decode()
+        page = json.loads(get("/api/page?path=experiments/b/experiment.ipynb")[1])
+        assert 'href="/blind?experiment=b&amp;run=mix"' in page["html"]
+
+        def cast(trial, choice, status=200, region="edge", headers={"X-VC-Token": token}):
+            body = json.dumps(dict(trial=trial, choice=choice, region=region)).encode()
+            return get("/api/blind/vote", status, method="POST", body=body, headers=headers)
+
+        for n in range(6):
+            _, body = get("/api/blind" + query)
+            assert not re.search(rb'Secret|Renamed|images/|"one|"two|FRC', body)
+            trial = json.loads(body)
+            assert trial["question"] == "Which is sharper?" and trial["region"] == "edge"
+            assert trial["progress"] == dict(votes=n, pairs=3, round=n // 3 + 1, done=n % 3, losing=0, cut=0)
+            assert all(get(i["src"])[1].startswith(b"\x89PNG") for i in trial["images"])
+            cast(trial["trial"], n % 3)
+            cast(trial["trial"], 1, 404)  # one vote per trial
+        trial = json.loads(get("/api/blind" + query + "&image=one&image=two&spot=all")[1])
+        assert trial["progress"]["pairs"] == 1 and trial["region"] == "all"
+        cast(trial["trial"], 1, 403, headers={})
+        cast(trial["trial"], 3, 400)
+        cast(trial["trial"], 1, 400, region="edge")
+        cast(trial["trial"], 1, region=None)
+        get("/api/blind" + query + "&image=one", 400)
+        get("/api/blind" + query + "&image=one&image=none", 400)
+        get("/blind/image/unknown.png", 404)
+        # Votes alone do not enable execution.
+        get("/api/exec", 404, method="POST", body=b'{"path":"experiments/b/experiment.ipynb","cells":[0]}',
+            headers={"X-VC-Token": token})
+        results = json.loads(get("/api/blind/results" + query)[1])
+    rows = list(csv.DictReader((votes / "b--mix.csv").open(newline="")))
+    assert len(rows) == 7 and [bool(r["winner"]) for r in rows] == [False, True, True] * 2 + [True]
+    assert {r["region"] for r in rows[:6]} == {"edge"} and rows[6]["region"] == ""
+    assert (results["votes"], results["decided"]) == (7, 5)
+    assert results["first"] == sum(r["winner"] == r["image_1"] for r in rows)
+    for image in results["images"]:
+        mine = [r for r in rows if image["id"] in (r["image_1"], r["image_2"])]
+        assert image["votes"] == len(mine) and image["wins"] == sum(r["winner"] == image["id"] for r in mine)
+    assert {i["label"] for i in results["images"]} == {"one", "Secret one", "Renamed"}
+    assert before == sorted(p for p in root.rglob("*"))
+    # Votes outlive the server.
+    with running(root, votes=votes) as get:
+        assert json.loads(get("/api/blind" + query)[1])["progress"]["votes"] == 7
+
+
+def test_blind_vote_cuts_consistent_losers_and_draws_ahead(tmp_path):
+    from vc_notebook.blind import Ballots, losing
+    from vc_notebook.catalog import Library
+
+    assert [next(n for n in range(1, 40) if losing(k, n - k)) for k in range(3)] == [5, 8, 11]
+    names = ["a", "b", "c", "bad"]
+    for name in names:
+        gray(tmp_path / "study/images" / f"{name}.png")
+    library = Library(tmp_path / "study")
+    vote = library.index["experiments"][0]["id"], "images"
+    ballots = Ballots(tmp_path / "votes")
+
+    def judge(trial):
+        _, _, first, second, *_ = ballots.trials[trial["trial"]]
+        choice = 0 if "bad" not in (first, second) else 1 if second == "bad" else 2
+        return {first, second}, ballots.vote(trial["trial"], choice, None)
+
+    # The pair drawn ahead is never the one on screen, and voting in between keeps rounds complete.
+    trial, seen = ballots.trial(library, *vote), []
+    for n in range(12):
+        ahead = ballots.trial(library, *vote, after=trial["trial"])
+        pair, progress = judge(trial)
+        seen.append(frozenset(pair))
+        assert progress["votes"] == n + 1
+        trial = ahead
+    assert len(set(seen[:6])) == len(set(seen[6:])) == 6
+    assert progress["losing"] == 1 and progress["cut"] == 0
+    progress = ballots.cut(trial["trial"])
+    assert (progress["losing"], progress["cut"], progress["pairs"], progress["votes"]) == (0, 1, 3, 12)
+    ballots = Ballots(tmp_path / "votes")  # a cut outlives the server
+    for _ in range(6):
+        trial = ballots.trial(library, *vote)
+        assert "bad" not in judge(trial)[0]
+    results = ballots.results(library, *vote)
+    assert results["images"][-1]["id"] == "bad" and [i["cut"] for i in results["images"]] == [False] * 3 + [True]
+    trial = ballots.trial(library, *vote, images=["a", "bad"])  # an explicit link to a cut image still works
+    assert trial["progress"]["pairs"] == 1
+    assert ballots.cut(ballots.trial(library, *vote)["trial"], restore=True)["pairs"] == 6
+
+
+@pytest.mark.parametrize("dtype", ["uint16", "float32"])
+def test_blind_rasters_without_a_pyramid_match_one(tmp_path, dtype):
+    study = tmp_path / "study"
+    data = np.random.default_rng(3).uniform(0, 60000, (3611, 3357)).astype(dtype)
+    if dtype == "float32":
+        data[100:103, 200:205] = np.nan
+    notebook.save_image(study / "images/flat.tif", data)
+    notebook.save_image(study / "images/pyramid.tif", data, pyramid=True)
+    with running(study, votes=tmp_path / "votes") as get:
+        name = json.loads(get("/api/catalog")[1])["experiments"][0]["id"]
+        trial = json.loads(get("/api/blind?" + urlencode(dict(experiment=name, run="images")))[1])
+        for tail in ("", "&step=1&x=512&y=512", "&step=2&x=3072&y=3072", "&step=2&x=0&y=0"):
+            (h1, one), (h2, two) = [get(i["src"] + "?raster=1" + tail) for i in trial["images"]]
+            a, b = [json.loads(h["X-Raster"]) for h in (h1, h2)]
+            assert {k: a[k] for k in ("rows", "cols", "step", "dtype")} == {k: b[k] for k in ("rows", "cols", "step", "dtype")}
+            one, two = [np.frombuffer(v, dtype=dtype).reshape(a["rows"], a["cols"]) for v in (one, two)]
+            np.testing.assert_allclose(one, two, rtol=1e-6)
+
+
+def test_large_tiffs_need_tiles_and_reduced_pages(tmp_path):
+    data = np.zeros((40, 4097), dtype=np.uint16)
+    good, flat, strips = [tmp_path / "images" / f"{n}.tif" for n in ("good", "flat", "strips")]
+    notebook.save_image(good, data)
+    with tifffile.TiffFile(good) as f:
+        assert f.pages[0].is_tiled and len(f.pages) > 1
+    notebook.save_image(tmp_path / "images/small.tif", data[:, :4096], pyramid=False)
+    notebook.validate(tmp_path)
+    with pytest.raises(ValueError, match="reduced-resolution"):
+        notebook.save_image(flat, data, pyramid=False)
+    images.write_tiff(flat, data, compression="deflate-predictor", tile=(256, 256))
+    with pytest.raises(ValueError, match="needs reduced-resolution pages: images/flat.tif"):
+        notebook.validate(tmp_path)
+    with running(tmp_path) as get:  # still shown
+        assert json.loads(get("/api/catalog")[1])["errors"] == []
+        get("/files/images/flat.tif?raster=1")
+    flat.unlink()
+    images.write_tiff(strips, data, compression="deflate-predictor")
+    with pytest.raises(ValueError, match="must be tiled"):
+        notebook.validate(tmp_path)
+
+
+def exported_script(path):
+    """The arguments of a vcData call, read as a browser reads them."""
+    text = path.read_bytes()
+    assert text.startswith(b"vcData(") and text.endswith(b'");\n')
+    head, data = text[7:-4].rsplit(b',"', 1) if path.parent.parent.name == "images" else (text[7:-6], b"")
+    return json.loads(b"[" + head + b"]"), data
+
+
+def shareable(root):
+    rng = np.random.default_rng(4)
+    ct = rng.normal(0.1, 0.02, (1100, 4200)).astype("f4")
+    ct[5, 7], ct[600, 700], ct[0, 0] = np.nan, 900, -900
+    raw = np.clip(ct, 0, 0.3)
+    small = (ct[:300, :200] * 1e-8).astype("f4")
+    labels = rng.integers(0, 2**16, (40, 30), dtype="u2")
+    for family, name in (("one", "a"), ("two", "b")):
+        folder = root / "experiments" / family / f"2026-12-21_1000_{name}"
+        for image, values in dict(ct=ct, raw=raw, small=small, labels=labels).items():
+            (folder / "images").mkdir(parents=True, exist_ok=True)
+            notebook.save_image(folder / "images" / f"{image}.tif", values)
+        window = dict(level=0.1, width=0.2, unit="cm⁻¹")
+        runs = [dict(id=i, label=i, images=[dict(id=i, label=i, src=f"images/{i}.tif")], window=window | w)
+                for i, w in dict(ct={}, small=dict(width=1e-9, level=0), labels=dict(width=9, level=5)).items()]
+        book(folder / "notebook.ipynb", metadata=dict(id=name, title=name, comparisons=runs), cells=[
+            markdown("[own](/view?experiment=a&run=ct) [other](/experiment/b) [tif](images/ct.tif) in /home/someone/x"),
+            dict(id="c", cell_type="code", metadata={}, source="print('shown code')", outputs=[], execution_count=1)])
+    return dict(ct=ct, small=small, labels=labels)
+
+
+def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
+    from vc_notebook.export import export
+    study, out = tmp_path / "study", tmp_path / "share"
+    shareable(study)
+    before = {p: p.read_bytes() for p in study.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="no family 'three'; choose from one, two"):
+        export(study, out, families=["three"])
+    with pytest.raises(ValueError, match="outside the study"):
+        export(study, study / "share")
+    r = export(study, out, families=["one"], workers=2)
+    assert before == {p: p.read_bytes() for p in study.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="not empty"):
+        export(study, out)
+    assert (r["pages"], r["comparisons"], r["images"]) == (1, 3, 3)
+    assert "/home/someone" in r["private"] and "/experiment/b" in r["dropped"]
+    (_, index), _ = exported_script(out / "content/data/catalog.js")
+    assert [e["id"] for e in index["catalog"]["experiments"]] == ["a"] and index["home"] == "/experiment/a"
+    (_, page), _ = exported_script(out / "content/data/page-0.js")
+    assert "shown code" in page["html"] and 'href="#/view?experiment=a&amp;run=ct"' in page["html"]
+    assert "/experiment/b" not in page["html"] and ".tif&quot;" not in page["html"]
+    steps = {p["names"][0].rsplit("/", 1)[1]: p["step"] for p in json.loads((out / "content/data/images.json").read_text())}
+    assert steps == {"ct.tif": pytest.approx(0.2 / 500), "small.tif": pytest.approx(1e-9 / 500), "labels.tif": 1}
+    html = (out / "index.html").read_text()
+    assert 'type="module"' not in html and '"/' not in html
+    assert not [p for p in out.rglob("*") if p.suffix in (".tif", ".npy")]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_exported_pixels_decode_in_the_page(tmp_path):
+    from vc_notebook.export import export
+    source = shareable(tmp_path / "study")
+    out = tmp_path / "share"
+    export(tmp_path / "study", out, experiments=["a"], workers=2)
+    script = tmp_path / "read.cjs"
+    script.write_text(r"""
+const fs = require('fs'), path = require('path'), vm = require('vm'), [,, root, out] = process.argv;
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.location = {protocol:'file:'};
+const run = file => vm.runInThisContext(new TextDecoder('windows-1252').decode(fs.readFileSync(path.join(root, file))));
+globalThis.document = {addEventListener() {}, createElement:() => ({remove() {}}),
+                       head:{append(s) {run(decodeURIComponent(s.src)); s.onload();}}};
+run('content/app/static.js');
+run('content/data/catalog.js');
+new vm.Script(fs.readFileSync(path.join(root, 'content/app/app.js'), 'utf8'));
+(async () => {
+    for (const id of ['ct', 'small', 'labels']) {
+        const data = await vcStatic.request('comparison', {experiment:'a', run:id}), src = data.images[0].src;
+        const {width, height} = data.rasters[src];
+        for (const step of [1, 2, 0]) for (let y = 0; y < (step ? height : 1); y += 512*(step || 1)) for (let x = 0; x < (step ? width : 1); x += 512*(step || 1)) {
+            const p = await vcStatic.raster(src, step ? {step, x, y} : null);
+            fs.appendFileSync(`${out}/index.jsonl`, JSON.stringify({id, step:p.meta.step, y, x, rows:p.height, cols:p.width, scale:p.meta.scale,
+                values:Buffer.from(Float64Array.from(p.pixels, v => v*p.meta.scale).buffer).toString('base64')}) + '\n');
+        }
+    }
+})();
+""", encoding="utf-8")
+    values = tmp_path / "values"
+    values.mkdir()
+    subprocess.run(["node", str(script), str(out), str(values)], check=True, timeout=20)
+    reads = [json.loads(line) for line in (values / "index.jsonl").read_text().splitlines()]
+    assert {(r["id"], r["step"]) for r in reads} >= {("ct", 1), ("ct", 2), ("ct", 4), ("small", 1), ("labels", 1)}
+    for r in reads:
+        s = r["step"]
+        want = source[r["id"]][r["y"]:r["y"] + r["rows"] * s, r["x"]:r["x"] + r["cols"] * s].astype("f8")
+        while s > 1:
+            s //= 2
+            want = np.pad(want, [(0, n % 2) for n in want.shape], mode="edge")
+            want = np.nanmean([want[::2, ::2], want[1::2, ::2], want[::2, 1::2], want[1::2, 1::2]], axis=0)
+        got = np.frombuffer(base64.b64decode(r["values"])).reshape(r["rows"], r["cols"])
+        assert got.shape == want.shape
+        limit = 0 if r["id"] == "labels" and r["step"] == 1 else r["scale"] * 0.501
+        np.testing.assert_allclose(got, want, rtol=1e-6, atol=limit, equal_nan=True)
+
+
+def test_blind_undo_reopens_previous_pair(tmp_path):
+    import re
+
+    study, votes = tmp_path / "study", tmp_path / "votes"
+    exp = study / "experiments" / "cmp"
+    gray(exp / "images" / "a.png")
+    gray(exp / "images" / "b.png")
+    book(exp / "experiment.ipynb", metadata={
+        "id": "cmp",
+        "comparisons": [{
+            "id": "pair",
+            "label": "Pair",
+            "regions": [{"id": "r1", "name": "R1", "box": [16, 16, 16, 16]}],
+            "images": [
+                {"id": "A", "src": "images/a.png", "label": "A"},
+                {"id": "B", "src": "images/b.png", "label": "B"},
+            ],
+        }],
+    })
+    with running(study, votes=votes) as get:
+        _, html = get("/blind?experiment=cmp&run=pair")
+        token = re.search(r'<meta name="vc-exec-token" content="([^"]+)">', html.decode()).group(1)
+        hdrs = {"Content-Type": "application/json", "X-VC-Token": token}
+
+        # Undo with no votes fails cleanly with 400
+        undo_body = json.dumps({"experiment": "cmp", "run": "pair"}).encode()
+        get("/api/blind/undo", 400, method="POST", body=undo_body, headers=hdrs)
+
+        # Draw trial, vote for 1, then undo and re-vote for 2
+        t1 = json.loads(get("/api/blind?experiment=cmp&run=pair")[1])
+        p1 = json.loads(get("/api/blind/vote", 200, method="POST",
+                            body=json.dumps({"trial": t1["trial"], "choice": 1, "region": "r1"}).encode(), headers=hdrs)[1])
+        assert p1["votes"] == 1
+
+        prev = json.loads(get("/api/blind/undo", 200, method="POST", body=undo_body, headers=hdrs)[1])
+        assert prev["progress"]["votes"] == 0
+        assert prev["region"] == "r1"
+        assert [im["src"] for im in prev["images"]] == [im["src"] for im in t1["images"]]
+
+        p2 = json.loads(get("/api/blind/vote", 200, method="POST",
+                            body=json.dumps({"trial": prev["trial"], "choice": 2, "region": "r1"}).encode(), headers=hdrs)[1])
+        assert p2["votes"] == 1
+        res = json.loads(get("/api/blind/results?experiment=cmp&run=pair")[1])
+        assert res["votes"] == 1 and res["first"] == 0
+
+
+def test_nested_subfamilies(tmp_path):
+    study = tmp_path / "study"
+    s1 = study / "experiments" / "sparse-2p4um" / "strided" / "exp-strided"
+    s2 = study / "experiments" / "sparse-2p4um" / "pooled" / "exp-pooled"
+    other = study / "experiments" / "calibration" / "exp-cal"
+    for d, eid, title in [
+        (s1, "exp-strided", "Strided Study"),
+        (s2, "exp-pooled", "Pooled Study"),
+        (other, "exp-cal", "Cal Study"),
+    ]:
+        gray(d / "images" / "a.png")
+        book(d / "experiment.ipynb", metadata={"id": eid, "title": title, "date": "2026-12-22T12:00:00-06:00"})
+
+    from vc_notebook.catalog import Library
+    from vc_notebook.export import export as export_study
+
+    lib = Library(study)
+    assert not lib.errors
+    by_id = {e["id"]: e for e in lib.index["experiments"]}
+    assert by_id["exp-strided"]["family"] == "sparse-2p4um/strided"
+    assert by_id["exp-pooled"]["family"] == "sparse-2p4um/pooled"
+    assert by_id["exp-cal"]["family"] == "calibration"
+
+    fams = {f["id"]: f for f in lib.index["families"]}
+    assert fams["sparse-2p4um"]["count"] == 2
+    assert fams["sparse-2p4um"]["depth"] == 0
+    assert fams["sparse-2p4um/strided"]["parent"] == "sparse-2p4um"
+    assert fams["sparse-2p4um/strided"]["depth"] == 1
+    assert fams["sparse-2p4um/strided"]["count"] == 1
+    assert fams["sparse-2p4um/pooled"]["parent"] == "sparse-2p4um"
+    assert fams["sparse-2p4um/pooled"]["count"] == 1
+
+    out = tmp_path / "export"
+    export_study(study, out, families=["sparse-2p4um"])
+    cat_js = (out / "content" / "data" / "catalog.js").read_text()
+    assert "exp-strided" in cat_js and "exp-pooled" in cat_js and "exp-cal" not in cat_js

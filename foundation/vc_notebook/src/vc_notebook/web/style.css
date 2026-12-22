@@ -30,6 +30,7 @@ header select{font-size:14px;color:#edf2f6;text-transform:none;letter-spacing:0;
 #library aside h2{color:var(--muted);font-size:12px;letter-spacing:.09em;text-transform:uppercase;margin:6px 12px 14px}
 #families{display:grid;gap:4px}
 #families a{display:flex;align-items:center;justify-content:space-between;gap:12px;overflow-wrap:anywhere;padding:10px 12px;border-radius:6px;text-decoration:none;color:#cdd5dd;font-weight:500}
+#families a.subfamily{font-size:13px;padding-top:7px;padding-bottom:7px;color:#aebbc8;font-weight:450}
 #families a:hover,.study:hover{background:#171d23}
 #families a[aria-current]{background:#1c3834;color:#acf0d8}
 #families span,#groups h2 span,#totals,.study time{color:var(--muted);font:12px/1.6 var(--mono);font-variant-numeric:tabular-nums}
@@ -95,6 +96,19 @@ kbd{font:12px var(--mono);background:#11161b;padding:3px 6px;border-radius:4px;c
 #workspace.expanded{position:fixed;inset:0;z-index:10}
 #controls label:has(select){max-width:100%}
 #workspace:is(:fullscreen,.expanded) #stage{flex:1;height:auto}
+#blind{align-self:flex-end}
+#ballot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border-top:1px solid var(--edge)}
+#ballot [role=status]{flex:1;min-width:190px;font-weight:550}
+#ballot button{padding:9px 20px}
+#ballot button:disabled{opacity:.45;cursor:default}
+#resolution:empty{display:none}
+#ballot button kbd{margin-right:7px}
+#cuts{flex-basis:100%;display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px}
+#cuts button{padding:4px 11px}
+.blind #tabs kbd{display:none}
+#ballotProgress{flex:1;min-width:190px;text-align:right;color:var(--muted);font:12px var(--mono)}
+.blind :is(#bar,#published){display:none}
+.blind #extension{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:13px}
 #details{padding:10px 0 18px;align-items:baseline}
 #details p{font-size:13px;line-height:1.65;max-width:900px}
 #details>span{font-size:12px;text-align:right}

@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 from . import check_image, discover
+from .images import check_large
 
 
 def asset(root: Path, relative: str) -> Path:
@@ -127,6 +128,16 @@ def _check_grid(data):
                 raise ValueError("a tiled CT grid needs integer width and height")
 
 
+def _check_blind(data):
+    settings = data.get("blind", {})
+    if not isinstance(settings.get("question", ""), str):
+        raise ValueError("a blind question must be text")
+    for field in ("images", "regions"):
+        unknown = set(settings.get(field, [])) - {x["id"] for x in data.get(field, [])}
+        if unknown:
+            raise ValueError(f"unknown blind {field}: {', '.join(sorted(unknown))}")
+
+
 def _textures(grid):
     """Yield the overview, optional companion files, and every addressable CT tile."""
     def plane(file):
@@ -196,12 +207,48 @@ class Library:
             except (ValueError, TypeError, KeyError, OSError, RuntimeError, AttributeError) as error:
                 self.errors.append(f"{entry.directory}: {error}")
         items = sorted(self.entries.values(), key=lambda e: datetime.fromisoformat(e["date"]), reverse=True)
-        counts = Counter(e["family"] for e in items)
+        direct_counts = Counter(e["family"] for e in items)
         families = []
-        if any(counts):
-            for key, count in counts.items():
-                title = key.replace("-", " ").replace("_", " ") or "Other experiments"
-                families.append(dict(id=key, title=title[0].upper() + title[1:], count=count))
+        if any(direct_counts):
+            total_counts = Counter()
+            for key, count in direct_counts.items():
+                if not key:
+                    total_counts[""] += count
+                    continue
+                parts = key.split("/")
+                for i in range(1, len(parts) + 1):
+                    total_counts["/".join(parts[:i])] += count
+
+            def _fmt_part(part: str) -> str:
+                text = part.replace("-", " ").replace("_", " ").strip()
+                return (text[0].upper() + text[1:]) if text else "Other experiments"
+
+            # Order hierarchically: parents before children, preserving newest-first discovery order among siblings
+            children_by_parent = defaultdict(list)
+            for key in total_counts:
+                if not key:
+                    children_by_parent[None].append("")
+                else:
+                    parent = key.rsplit("/", 1)[0] if "/" in key else ""
+                    if parent not in children_by_parent[None] and parent == "":
+                        pass
+                    children_by_parent[parent if parent else None].append(key)
+
+            def _emit_family(parent_key, depth):
+                for key in children_by_parent.get(parent_key, []):
+                    if not key:
+                        families.append(dict(id="", title="Other experiments", shortTitle="Other experiments",
+                                             parent="", depth=0, count=total_counts[""], directCount=direct_counts[""]))
+                        continue
+                    parts = key.split("/")
+                    short = _fmt_part(parts[-1])
+                    title = " / ".join(_fmt_part(p) for p in parts)
+                    parent = "/".join(parts[:-1])
+                    families.append(dict(id=key, title=title, shortTitle=short, parent=parent,
+                                         depth=depth, count=total_counts[key], directCount=direct_counts.get(key, 0)))
+                    _emit_family(key, depth + 1)
+
+            _emit_family(None, 0)
         self.index = dict(title=top.get("title") or self.root.name, page=native.page, notes=native.notes,
                           home=top.get("home"), start=top.get("start"), families=families,
                           experiments=items, errors=self.errors)
@@ -253,18 +300,33 @@ class Library:
                                   question=meta.get("question", ""), summary=meta.get("summary", ""))
         self.runs.update(runs)
 
-    def _comparison(self, name, key):
+    def _referenced(self, ref, loaded):
+        """An image published by another comparison. References do not chain, so they cannot loop."""
+        source = ref["experiment"], ref["run"]
+        if source not in self.runs:
+            raise ValueError(f"unknown comparison {source[0]}/{source[1]}")
+        if source not in loaded:
+            loaded[source] = {i["id"]: i for i in self._comparison(*source, references=False)[0]["images"]}
+        if ref["image"] not in loaded[source]:
+            raise ValueError(f"{source[0]}/{source[1]} publishes no image {ref['image']} of its own")
+        return loaded[source][ref["image"]]
+
+    def _comparison(self, name, key, *, references=True):
         entry, run = self.runs[name, key]
         directory = self.root / entry.directory
         if "source" in run:
             data = json.loads(asset(directory, run["source"]).read_text(encoding="utf-8"))
         else:
             data = dict(run)
-        images, explicit_ids, seen_ids = [], set(), set()
+        images, explicit_ids, seen_ids, loaded = [], set(), set(), {}
         for value in data.get("images", []):
             img = {"src": value} if isinstance(value, str) else dict(value)
-            raw_src = img["src"]
-            img.setdefault("label", _name(raw_src))
+            ref = img.pop("ref", None)
+            if ref is not None and {"src", "preview", "original"} & img.keys():
+                raise ValueError("an image has either a ref or files of its own")
+            raw_src = img["src"] if ref is None else ref["image"]
+            if ref is None:
+                img.setdefault("label", _name(raw_src))
             if "id" in img and img["id"] is not None:
                 img_id = img["id"]
                 if not isinstance(img_id, str) or not re.fullmatch(r"[\w./:-]+", img_id):
@@ -273,7 +335,7 @@ class Library:
                     raise ValueError(f"duplicate image id {img_id}")
                 explicit_ids.add(img_id)
             else:
-                base_id = PurePosixPath(raw_src).stem or "image"
+                base_id = (PurePosixPath(raw_src).stem or "image") if ref is None else raw_src
                 img_id = base_id
                 n = 2
                 while img_id in seen_ids:
@@ -281,6 +343,10 @@ class Library:
                     n += 1
             seen_ids.add(img_id)
             img["id"] = img_id
+            if ref is not None:
+                if references:
+                    images.append({**self._referenced(ref, loaded), **img})
+                continue
             for field in ("src", "preview", "original"):
                 if field in img:
                     resolved = checked(asset(directory, img[field]))
@@ -293,10 +359,13 @@ class Library:
                         img["cacheKey"] = f"{st.st_dev:x}-{st.st_ino:x}-{st.st_mtime_ns:x}-{st.st_size:x}"
             images.append(img)
         data["images"] = images
+        if not references:
+            return data, explicit_ids
         start = data.get("start", 1)
         if not images or type(start) is not int or not 1 <= start <= len(images):
             raise ValueError("expected a nonempty image list with a valid starting tab")
         _check_grid(data)
+        _check_blind(data)
         return data, explicit_ids
 
     def comparison(self, name, key):
@@ -312,6 +381,16 @@ class Library:
         for page in sorted(self.pages):
             if page.endswith(".ipynb"):
                 metadata(asset(self.root, page))
+        slow = defaultdict(list)
+        for name in sorted(self.files):
+            if name.lower().endswith((".tif", ".tiff")):
+                try:
+                    check_large(asset(self.root, name))
+                except (ValueError, OSError) as error:
+                    slow[name.rpartition("/images/")[0], str(error)].append(name)
+        for (folder, error), names in slow.items():
+            errors.append(f"{folder or self.root.name}: {error}: {names[0]}" +
+                          (f" and {len(names) - 1} more" if len(names) > 1 else ""))
         global_ids = {}
         global_files = {}
         for exp, key in self.runs:

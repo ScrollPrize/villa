@@ -1,21 +1,23 @@
+import {saved, at, here} from './site.js';
 import {viewer} from './viewer.js';
 
 const $ = id => document.getElementById(id);
-const query = new URLSearchParams(location.search);
-const route = decodeURIComponent(location.pathname);
+const query = new URLSearchParams(here.search);
+const route = decodeURIComponent(here.pathname);
 const link = (text, url) => Object.assign(document.createElement('a'), {textContent:text, href:url});
-const expUrl = e => '/experiment/' + encodeURIComponent(e.id);
-const viewUrl = (e, r) => '/view?' + new URLSearchParams({experiment:e.id, run:r.id});
+const expUrl = e => at('/experiment/' + encodeURIComponent(e.id));
+const viewUrl = (e, r) => at('/view?' + new URLSearchParams({experiment:e.id, run:r.id}));
+const blindUrl = (e, r) => '/blind?' + new URLSearchParams({experiment:e.id, run:r.id});
 const date = s => s.slice(0, 16).replace('T', ' ');
 const format = e => date(e.date) + '  ·  ' + e.title;
-const pageLink = page => '/read/' + page.split('/').map(encodeURIComponent).join('/');
-const assetLink = page => '/files/' + page.split('/').map(encodeURIComponent).join('/');
+const pageLink = page => at('/read/' + page.split('/').map(encodeURIComponent).join('/'));
+const assetLink = page => (saved ? 'content/files/' : '/files/') + page.split('/').map(encodeURIComponent).join('/');
 const familyUrl = (id, search = '', sort = '') => {
     const params = new URLSearchParams();
     if (id != null) params.set('family', id);
     if (search) params.set('q', search);
     if (sort && sort !== 'date') params.set('sort', sort);
-    return '/notebook' + (params.size ? '?' + params : '');
+    return at('/notebook' + (params.size ? '?' + params : ''));
 };
 const element = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
 const plural = (n, noun) => n + ' ' + noun + (n === 1 ? '' : 's');
@@ -29,6 +31,7 @@ function notice(message) {
 }
 
 async function request(path, params = {}) {
+    if (saved) return saved.request(path, params);
     const response = await fetch('/api/' + path + '?' + new URLSearchParams(params));
     if (!response.ok) throw Error(await response.text());
     return response.json();
@@ -178,18 +181,19 @@ function menu() {
     if (catalog.families?.length) {
         const groups = new Map();
         for (const family of catalog.families) {
-            const group = document.createElement('optgroup');
-            group.label = family.title;
-            groups.set(family.id, group);
-            select.append(group);
             if (family.id === active?.family) {
                 $('familyLink').textContent = family.title;
                 $('familyLink').href = familyUrl(family.id);
                 $('familyField').hidden = false;
             }
+            if (!catalog.experiments.some(e => e.family === family.id)) continue;
+            const group = document.createElement('optgroup');
+            group.label = family.title;
+            groups.set(family.id, group);
+            select.append(group);
         }
         for (const e of catalog.experiments) {
-            groups.get(e.family).append(new Option(e.title + '  ·  ' + date(e.date), e.id));
+            groups.get(e.family)?.append(new Option(e.title + '  ·  ' + date(e.date), e.id));
         }
     } else {
         for (const e of catalog.experiments) select.add(new Option(format(e), e.id));
@@ -202,6 +206,13 @@ function menu() {
         const run = e.comparisons[0];
         location.assign((showingViewer || !e.page) && run ? viewUrl(e, run) : expUrl(e));
     };
+    if (route === '/blind') {
+        $('experimentField').hidden = $('familyField').hidden = true;
+        $('switch').hidden = false;
+        $('switch').textContent = 'Leave blind vote ↗';
+        $('switch').href = viewUrl(active, currentRun);
+        return;
+    }
     if (!active) return;
     const runs = active.comparisons;
     const toggle = $('switch');
@@ -216,6 +227,8 @@ function menu() {
     $('comparison').replaceChildren(...runs.map(r => new Option(r.label, r.id)));
     $('comparison').value = currentRun.id;
     $('comparison').onchange = () => location.assign(viewUrl(active, {id:$('comparison').value}));
+    $('blind').hidden = !catalog.blindEnabled;
+    $('blind').href = blindUrl(active, currentRun);
     toggle.hidden = !active.page;
     toggle.textContent = 'Read experiment ↗';
     toggle.href = expUrl(active) + '?' + new URLSearchParams({run:currentRun.id});
@@ -269,9 +282,16 @@ function browse() {
     const sortMode = $('sort')?.value || 'date';
     const byKey = e => Date.parse((sortMode === 'updated' || sortMode === 'updated-flat') ? (e.updated || e.date) : e.date) || 0;
     const entries = [...matching(search)].sort((a, b) => byKey(b) - byKey(a));
-    const groups = new Map(catalog.families.map(f => [f.id, []]));
-    for (const e of entries) groups.get(e.family).push(e);
-    const visible = selected ? groups.get(selected.id) : entries;
+    const inFamily = (e, fid) => e.family === fid || (fid && e.family.startsWith(fid + '/'));
+    const directGroups = new Map(catalog.families.map(f => [f.id, []]));
+    const subtreeGroups = new Map(catalog.families.map(f => [f.id, []]));
+    for (const e of entries) {
+        directGroups.get(e.family)?.push(e);
+        for (const f of catalog.families) {
+            if (inFamily(e, f.id)) subtreeGroups.get(f.id).push(e);
+        }
+    }
+    const visible = selected ? (subtreeGroups.get(selected.id) || []) : entries;
     const count = visible.reduce((sum,e) => sum + e.comparisons.length, 0);
     $('collection').textContent = selected?.title || 'All experiments';
     $('totals').textContent = plural(visible.length, 'experiment') + ' · ' + plural(count, 'comparison');
@@ -282,34 +302,58 @@ function browse() {
     const nav = $('families'), root = $('groups');
     nav.replaceChildren();
     root.replaceChildren();
-    function choice(id, title, n) {
+    function choice(id, title, n, depth = 0) {
         const a = link(title, familyUrl(id, search, sortMode));
+        if (depth > 0) {
+            a.className = 'subfamily';
+            a.style.paddingLeft = (12 + depth * 16) + 'px';
+        }
         a.append(element('span', n));
         if (id === selected?.id) a.setAttribute('aria-current', 'page');
         nav.append(a);
     }
-    const orderedFamilies = sortMode === 'updated'
-        ? [...catalog.families].sort((a, b) => {
-            const la = groups.get(a.id)[0], lb = groups.get(b.id)[0];
-            return (lb ? byKey(lb) : 0) - (la ? byKey(la) : 0);
-        })
-        : catalog.families;
-    choice(undefined, 'All families', entries.length);
+    // Hierarchical order: sort siblings at each level by latest update when sortMode === 'updated'
+    function orderHierarchy(parentId = '') {
+        const kids = catalog.families.filter(f => (f.parent || '') === parentId && (parentId !== '' || f.depth === 0));
+        if (sortMode === 'updated') {
+            kids.sort((a, b) => {
+                const la = subtreeGroups.get(a.id)?.[0], lb = subtreeGroups.get(b.id)?.[0];
+                return (lb ? byKey(lb) : 0) - (la ? byKey(la) : 0);
+            });
+        }
+        const out = [];
+        for (const k of kids) {
+            out.push(k);
+            if (k.id) out.push(...orderHierarchy(k.id));
+        }
+        return out;
+    }
+    const orderedFamilies = orderHierarchy('');
+    choice(undefined, 'All families', entries.length, 0);
     for (const family of orderedFamilies) {
-        choice(family.id, family.title, groups.get(family.id).length);
+        choice(family.id, family.depth > 0 ? (family.shortTitle || family.title) : family.title, (subtreeGroups.get(family.id) || []).length, family.depth || 0);
     }
     if (!selected && sortMode === 'updated-flat') {
         const section = document.createElement('section');
         for (const e of entries) section.append(studyRow(e, sortMode, true));
         if (entries.length) root.append(section);
     } else {
-        for (const family of orderedFamilies) {
-            const items = groups.get(family.id);
-            if (!items.length || (selected && selected !== family)) continue;
+        const sectionsToShow = orderedFamilies.filter(family => {
+            const items = directGroups.get(family.id) || [];
+            if (!items.length) return false;
+            if (!selected) return true;
+            return family.id === selected.id || (selected.id && family.id.startsWith(selected.id + '/'));
+        });
+        const showHeadings = !selected || sectionsToShow.length > 1 || (sectionsToShow[0]?.id !== selected.id);
+        for (const family of sectionsToShow) {
+            const items = directGroups.get(family.id) || [];
             const section = document.createElement('section');
-            if (!selected) {
+            if (showHeadings) {
                 const heading = document.createElement('h2');
-                heading.append(link(family.title, familyUrl(family.id, search, sortMode)), element('span', items.length));
+                const label = selected && family.id.startsWith(selected.id + '/')
+                    ? family.title.slice(selected.title.length).replace(/^\s*\/\s*/, '')
+                    : family.title;
+                heading.append(link(label || family.title, familyUrl(family.id, search, sortMode)), element('span', items.length));
                 section.append(heading);
             }
             for (const e of items) section.append(studyRow(e, sortMode, false));
@@ -325,7 +369,7 @@ function directory() {
     const root = $('directory');
     root.replaceChildren();
     if (active && page === active.page) return;
-    const existing = new Set([...$('document').querySelectorAll('a')].map(a => a.pathname));
+    const existing = new Set([...$('document').querySelectorAll('a')].map(a => a.getAttribute('href')));
     const missing = catalog.experiments.filter(e => !existing.has(expUrl(e)));
     if (!missing.length) return;
     const title = document.createElement('h2');
@@ -383,7 +427,7 @@ async function renderPage(refresh = false) {
         doc.innerHTML = file.html;
         for (const a of doc.querySelectorAll('a')) {
             // Notebook links should also work on a different local preview port.
-            if (a.hostname === '127.0.0.1' && a.port === '8624' && ['/view','/notebook'].includes(a.pathname))
+            if (a.hostname === '127.0.0.1' && a.port === '8624' && ['/view','/notebook','/blind'].includes(a.pathname))
                 a.href = a.pathname + a.search + a.hash;
         }
         for (const table of doc.querySelectorAll('table')) {
@@ -432,12 +476,13 @@ async function renderPage(refresh = false) {
         const next = [...doc.children].find(el => el.dataset.cell === old.dataset.cell);
         if (next) window.scrollBy(0, next.getBoundingClientRect().top - top);
         $('live').textContent += ' · updated';
-    } else if (location.hash) {
-        $(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
+    } else if (here.hash) {
+        $(decodeURIComponent(here.hash.slice(1)))?.scrollIntoView();
     }
 }
 
 async function followSaves() {
+    if (saved) return;
     if (!document.hidden && displayed) {
         try {
             const latest = await request('catalog');
@@ -488,12 +533,21 @@ async function start() {
     showingViewer = route === '/view' || (route === '/' && (id || catalog.start === 'viewer' ||
                     (!grouped && !catalog.page && !selected?.page && selected?.comparisons.length)));
     if (route.startsWith('/read/')) page = route.slice(6);
-    else if (route.startsWith('/experiment/') || showingViewer || single) active = selected;
+    else if (route.startsWith('/experiment/') || route === '/blind' || showingViewer || single) active = selected;
     if (active) {
         currentRun = active.comparisons.find(r => r.id === query.get('run')) || active.comparisons[0];
         page = active.page;
     } else if (!grouped) page ??= catalog.page;
     if (!currentRun) showingViewer = false;
+    if (route === '/blind') {
+        const chosen = active?.comparisons.find(r => r.id === query.get('run'));
+        if (!id || !chosen) throw Error('A blind vote link needs an experiment and one of its comparisons.');
+        menu();
+        $('viewer').hidden = false;
+        document.title = 'Blind vote · ' + catalog.title;
+        const {blind} = await import('./blind.js');
+        return blind(query, active, chosen, {request, post:postExec, notice});
+    }
     menu();
     if (showingViewer) {
         page = null;

@@ -4,7 +4,7 @@ A pure-Python package on [vc_reader](../../vc_reader/README.md), which provides 
 
 Use one folder per hypothesis. The viewer reads Jupyter v4 files, Markdown and images from disk.
 It displays saved code and outputs without a kernel. Save in your editor or Jupyter to refresh an
-open page. The service binds to the IPv4 loopback address and has no write or execution endpoint.
+open page. The service binds to the IPv4 loopback address and has no write or execution endpoint by default.
 
 ## Run
 
@@ -24,7 +24,8 @@ pass `--allow-exec` (and optionally `--python [LABEL=]PATH` for extra interprete
 python -m vc_notebook ./study --port 8624 --allow-exec
 ```
 
-Without `--allow-exec`, the server remains strictly read-only (`POST` returns `501`). When enabled,
+Without `--allow-exec` or `--votes` (see [Blind voting](#blind-voting)), the server remains strictly
+read-only (`POST` returns `501`). With `--allow-exec`,
 the server discovers local `.venv`/`venv` interpreters and registered Jupyter kernelspecs, runs
 environments with `ipykernel` through a full Jupyter kernel (falling back to a stateful Python
 worker otherwise), persists cell outputs atomically back into `.ipynb`, and enforces loopback
@@ -124,7 +125,11 @@ read headers. To verify numerical fidelity, compare the decoded samples to the s
 The viewer requests bounded TIFF regions through vc_reader and applies the display window
 in the browser. The TIFF download preserves the original sample values.
 
-For large slices, `save_image(..., pyramid=True)` appends 2 x 2 box-averaged reduced-resolution
+TIFFs over 4096 pixels on a side must be tiled and have reduced-resolution pages. `save_image` writes
+both by itself and refuses `pyramid=False`; `--check` reports files from other writers that lack them.
+The viewer still shows such files, slowly.
+
+For smaller slices, `save_image(..., pyramid=True)` appends 2 x 2 box-averaged reduced-resolution
 pages down to 2048 pixels, which the viewer reads for overviews and coarse tiles. `to_uint16`
 quantizes a float slice explicitly and returns the `scale` and `offset` to record with it; the
 viewer then shows physical units. The calibration is stored in the first page's ImageDescription
@@ -175,6 +180,83 @@ coordinates. By default one unit is one pixel. For registered grids use `size: [
 and per-image `ct.origin` (top-left x and y), `ct.ratio` (comparison units per pixel) and
 `ct.pitch` (µm per pixel). The index notebook can set `home` to an experiment ID and
 `start` to `"viewer"` to open its images at `/`. The index always remains at `/notebook`.
+
+### Images from other pages
+
+An image can be a reference to one that another comparison publishes. Nothing is copied. It keeps
+that image's label, `ct` grid and other fields unless the entry sets its own:
+
+```json
+{"ref": {"experiment": "filter", "run": "slices", "image": "02-filtered"}, "label": "Filtered"}
+```
+
+`image` is the image's ID (by default its file stem). The window, `size` and regions are those of the
+comparison that holds the reference. A reference must name an image that the other comparison
+publishes from its own files, not a further reference.
+
+## Blind voting
+
+`--votes DIR` turns any comparison into a blind test and stores the votes in `DIR`, which should lie
+outside the study. The study itself is never written.
+
+```sh
+python -m vc_notebook ./study --port 8624 --votes ./study_votes
+```
+
+Use **Blind vote** in the comparison viewer, or link to a vote from any page:
+
+```md
+[Vote on the slices](/blind?experiment=filter&run=slices)
+[Only these two, at the edge](/blind?experiment=filter&run=slices&image=01-input&image=02-filtered&spot=edge)
+```
+
+Repeat `image` and `spot` to limit the images and regions. To vote on images of several pages, make
+a comparison of references. A comparison can set its own defaults, all optional:
+
+```json
+"blind": {"question": "Which slice is sharper?", "images": ["01-input", "02-filtered"], "regions": ["edge"]}
+```
+
+Each vote shows two images as 1 and 2, in random order, at the same position, zoom and window.
+Press **Space** to switch (or click a tab), **1** or **2** to vote and **S** to skip a pair you can't
+tell apart, which is stored as no preference. Voting opens once both images are loaded and seen, and
+the next pair loads meanwhile. TIFFs without reduced-resolution pages are averaged on the fly, so that
+they look like the others when zoomed out. The server draws among the pairs with
+the fewest votes, so every pair is judged once per round, and rotates the regions of each pair.
+Names, captions and file paths stay on the server. **Show results** reveals them, with each image's
+score and the tally of each pair. Texture file names in `ct` and the file type are not disguised.
+
+The page says when images keep losing and offers to cut them, without naming them. An image qualifies
+when a fair coin would do as badly at most 1 time in 20, over its decided votes against the images
+still in: no win in 5, 1 in 8, 2 in 11 and so on. Cut images are listed in
+`DIR/<experiment>--<run>.cut.json` and marked in the results; their votes are kept, and **Bring them
+back** returns them. At least two images always remain.
+
+Votes are appended to `DIR/<experiment>--<run>.csv` with the columns `time`, `image_1`, `image_2`,
+`winner` (empty for no preference) and `region` (empty for the whole slice), by image ID. Delete both
+files to start over, for example after replacing an image under the same ID.
+
+## Export to share
+
+`--export DIR` writes the study to a new folder. The recipient opens `DIR/index.html` in a browser;
+no server or installation is needed. The folder shows notebooks with their code and saved outputs and
+the comparison viewer. Cells cannot run and there is no blind voting.
+
+```sh
+python -m vc_notebook ./study --export ./share                          # the whole study
+python -m vc_notebook ./study --export ./share --family sparse-2p4um    # one family; repeatable
+python -m vc_notebook ./study --export ./share --experiment my-id       # one experiment; repeatable
+```
+
+The study is only read. TIFF values are rounded to steps of 0.0005 in their physical unit (`--step`),
+or to 1/500 of the narrowest display window of an image where that is finer; unscaled integers stay
+exact. Each error is at most half a step, and the viewer's text states the steps. PNGs are copied
+unchanged. `content/data/images.json` lists each image's step and the SHA-256 of its original.
+
+Only published files, scripts linked from exported pages and the pages themselves are included. Links
+to anything else become plain text, and prepared `--textures` are left out. The command ends with a
+list of home folders, e-mail addresses and private network addresses found in the exported text; it does
+not remove them. The page needs a browser from 2023 or later.
 
 ## CT controls and extensions
 

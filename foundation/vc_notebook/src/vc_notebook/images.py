@@ -2,7 +2,7 @@
 
 Quantitative slices are single-channel TIFFs at their original dtype, losslessly compressed (Zstd,
 or Deflate where this libtiff lacks Zstd) with the predictor for their sample type, in 512 x 512
-tiles. With ``pyramid=True`` reduced-resolution pages follow: 2 x 2 box means in 256 x 256 tiles,
+tiles. With ``pyramid=True``, and always over 4096 pixels, reduced-resolution pages follow: 2 x 2 box means in 256 x 256 tiles,
 down to the first whose longer side is at most 2048 pixels (at most 4, so steps up to 16).
 Previews are explicit uint8 PNGs. A linear physical calibration is kept in the first page's
 ImageDescription as ``{"vc_tomography": {"scale": s, "offset": o}}``; the key name is that of the
@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import numpy as np
@@ -22,6 +23,7 @@ from vc_reader import write_image as _write_png
 
 TILE = (512, 512)
 OVERVIEW_TILE = (256, 256)
+LARGE = 4096  # longest side in pixels above which a TIFF must have tiles and reduced-resolution pages
 OVERVIEW_SIDE = 2048
 OVERVIEWS = 4  # steps 2, 4, 8, 16
 _CALIBRATION = "vc_tomography"
@@ -51,7 +53,7 @@ def _typestr(dtype):
     return "<" + text[1:] if text[0] == "=" else text
 
 
-def save_image(path, image, *, pixel_um=None, pyramid=False, scale=None, offset=None):
+def save_image(path, image, *, pixel_um=None, pyramid=None, scale=None, offset=None):
     """Atomically save an original grayscale TIFF or an explicit uint8 PNG preview.
 
     Samples are never rescaled, clamped or cast. Input must be a CPU array.
@@ -90,6 +92,10 @@ def save_image(path, image, *, pixel_um=None, pyramid=False, scale=None, offset=
     calibrated = scale is not None or offset is not None
     if (pyramid or calibrated) and _typestr(image.dtype) not in _OVERVIEW_DTYPES:
         raise ValueError(f"unsupported TIFF dtype: {image.dtype.str}")
+    if max(rows, cols) > LARGE:
+        if pyramid is False:
+            raise ValueError(f"a TIFF over {LARGE} px needs reduced-resolution pages; leave pyramid unset")
+        pyramid = _typestr(image.dtype) in _OVERVIEW_DTYPES
     description = ""
     if calibrated:
         fields = {k: float(v) for k, v in (("scale", scale), ("offset", offset)) if v is not None}
@@ -164,6 +170,21 @@ def check_image(path):
         previous = page
 
 
+def check_large(path):
+    """Raise ValueError if a TIFF over ``LARGE`` pixels is not tiled or has no reduced-resolution pages.
+
+    Such a file still displays, but every zoomed-out view decodes all of it.
+    """
+    pages = _pages(os.fspath(path))
+    first = pages[0]
+    if max(first["width"], first["height"]) <= LARGE:
+        return
+    if not first["tiled"]:
+        raise ValueError(f"a TIFF over {LARGE} px must be tiled")
+    if len(pages) == 1 and _DTYPES.get((first["sample_format"], first["bits"])) in _OVERVIEW_DTYPES:
+        raise ValueError(f"a TIFF over {LARGE} px needs reduced-resolution pages")
+
+
 def _calibration(description):
     """scale (positive) and offset recorded under the calibration key, each only when finite."""
     out = {}
@@ -179,6 +200,11 @@ def _calibration(description):
             if math.isfinite(value) and (key != "scale" or value > 0):
                 out[key] = value
     return out
+
+
+def read_calibration(path):
+    """The recorded ``scale`` and ``offset`` of a TIFF, if any."""
+    return _calibration(_pages(os.fspath(path))[0]["description"])
 
 
 @lru_cache(maxsize=4096)
@@ -248,3 +274,51 @@ def read_pyramid_raster(path, step=0, x=0, y=0, *, version=""):
         window = out
     info.update(width=w0, height=h0, rows=rows, cols=cols, step=step, dtype=layout["dtype"])
     return np.ascontiguousarray(window), info
+
+
+def _halve(a):
+    """2 x 2 box average, rounded like the overviews vc_reader writes."""
+    a = np.pad(a, [(0, n % 2) for n in a.shape], mode="edge")
+    corners = (np.s_[::2, ::2], np.s_[1::2, ::2], np.s_[::2, 1::2], np.s_[1::2, 1::2])
+    if a.dtype.kind != "f":
+        wide = a.astype(np.float64)
+        return np.floor(sum(wide[c] for c in corners) / 4 + 0.5).astype(a.dtype)
+    finite = np.isfinite(a)
+    if finite.all():
+        return sum(a[c] for c in corners) / 4
+    a = np.where(finite, a, 0)
+    with np.errstate(invalid="ignore"):
+        return (sum(a[c] for c in corners) / sum(finite[c].astype(a.dtype) for c in corners)).astype(a.dtype)
+
+
+def read_averaged_raster(path, step=0, x=0, y=0):
+    """The rasters of ``read_pyramid_raster`` for a TIFF without reduced pages, averaged on the fly.
+
+    Reads the whole area at full resolution, in parallel blocks.
+    """
+    path = os.fspath(path)
+    source = vcr_images.open(path)
+    h, w = source.shape
+    if step == 0:
+        step, x, y = 1, 0, 0
+        while max(w, h) > 2048 * step:
+            step *= 2
+        y1, x1 = h, w
+    else:
+        if not (0 <= x < w and 0 <= y < h):
+            raise ValueError("invalid tile")
+        y1, x1 = min(h, y + 512 * step), min(w, x + 512 * step)
+    out = np.empty((-(-(y1 - y) // step), -(-(x1 - x) // step)), dtype=source.dtype)
+    side = max(2048, step)
+
+    def block(corner):
+        r, c = corner
+        part = vcr_images.open(path)[r:min(y1, r + side), c:min(x1, c + side)]
+        for _ in range(step.bit_length() - 1):
+            part = _halve(part)
+        i, j = (r - y) // step, (c - x) // step
+        out[i:i + part.shape[0], j:j + part.shape[1]] = part
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        list(pool.map(block, [(r, c) for r in range(y, y1, side) for c in range(x, x1, side)]))
+    return out, dict(width=w, height=h, rows=out.shape[0], cols=out.shape[1], step=step, dtype=out.dtype.str)
