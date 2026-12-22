@@ -1261,7 +1261,13 @@ def _run_training(request: TrainingRequest) -> int:
             write_sampling_audit(step + 1)
 
     accelerator.wait_for_everyone()
+    benchmark_output_path = Path(
+        config.benchmark.output_path or config.out_dir / "benchmark_summary.json"
+    )
     if config.benchmark.enabled and benchmark_measured_steps == 0:
+        # Remove an earlier run's summary so it is not read as this run's result.
+        if accelerator.is_main_process:
+            benchmark_output_path.unlink(missing_ok=True)
         accelerator.print(
             f"benchmark skipped: no steps left to measure after "
             f"{config.benchmark.warmup_steps} warmup steps from step {start_step}"
@@ -1293,14 +1299,10 @@ def _run_training(request: TrainingRequest) -> int:
             }
         )
         if accelerator.is_main_process:
-            output_path = (
-                config.benchmark.output_path
-                or config.out_dir / "benchmark_summary.json"
-            )
-            with Path(output_path).open("w", encoding="utf-8") as stream:
+            with benchmark_output_path.open("w", encoding="utf-8") as stream:
                 json.dump(summary, stream, indent=2, sort_keys=True)
                 stream.write("\n")
-            accelerator.print(f"benchmark_summary={output_path}")
+            accelerator.print(f"benchmark_summary={benchmark_output_path}")
     return 0
 
 

@@ -514,6 +514,7 @@ def test_resumed_run_benchmark_warms_up_from_the_resumed_step(
         return train_module._run_training(stage_training_request(config_path))
 
     assert train(4) == 0
+    summary_path.write_text("stale", encoding="utf-8")
     assert (
         train(
             last_step,
