@@ -48,15 +48,6 @@ def _write_tif_slice(output_dir, slice_index, slice_data, digits, compression):
     images.write_tiff(filename, slice_data, compression=compression)
 
 
-def _halve(surface, shape):
-    """The voxels of the next level that a surface touches, each with its first normal and frame."""
-    ids, normals, frames = surface
-    z, y, x = np.unravel_index(ids, shape)
-    half = tuple((size + 1) // 2 for size in shape)
-    ids, first = np.unique(np.ravel_multi_index((z // 2, y // 2, x // 2), half), return_index=True)
-    return ids, normals[first] if len(normals) else normals, frames[first] if len(frames) else frames
-
-
 def _write_occupied_tiles(zslice, state):
     """Write the chunks that surfaces touch in one slice, and in the levels that keep it.
 
@@ -342,7 +333,8 @@ def _nearest_in_tile(xyz, depth, height, width, z_start, z_stop):
                 and np.float64(z) < depth - 0.5):
             continue
         i, j, k = int(np.floor(x + half)), int(np.floor(y + half)), int(np.floor(z + half))
-        if not z_start <= k < z_stop:
+        # The sum can round up to the volume edge in float32.
+        if i >= width or j >= height or not z_start <= k < min(z_stop, depth):
             continue
         dx, dy, dz = np.float64(x) - i, np.float64(y) - j, np.float64(z) - k
         distance = dx * dx + dy * dy + dz * dz
@@ -369,14 +361,13 @@ def _block_reduce(values, reduce, size=8):
     return values
 
 
-def _sampling_blocks(grid, max_edge=0.0, low=None, high=None):
+def _sampling_blocks(grid, low=None, high=None):
     """Blocks of cells to sample, as (first row, first column, rows, columns, steps per cell),
-    with the number of stretched cells and of cells left out.
+    with the number of stretched cells.
 
     Quarter-voxel spacing needs four steps per voxel of the longest edge. One density for the
     whole surface is fine while its edges are alike. A few long edges make it far too dense
     everywhere else, so every block gets its own when that saves most of the samples.
-    Cells with an edge longer than ``max_edge`` voxels are left out when it is positive.
     Blocks that cannot reach the box from ``low`` to ``high`` (XYZ) are dropped.
     """
     rows, cols = grid.shape[0] - 1, grid.shape[1] - 1
@@ -396,12 +387,12 @@ def _sampling_blocks(grid, max_edge=0.0, low=None, high=None):
     # Samples needed block by block, with stretched blocks cell by cell.
     by_block = np.where(np.maximum(*peaks) <= limit, 64 * np.ceil(peaks[0] * 4) * np.ceil(peaks[1] * 4),
                         _block_reduce(np.ceil(cells[0] * 4) * np.ceil(cells[1] * 4), np.add)).sum()
-    if not (0 < max_edge < max(longest)) and rows * cols * steps[0] * steps[1] <= 8 * by_block:
-        return [(0, 0, rows, cols, *steps)], 0, 0
+    occupied = np.maximum(*peaks) > 0  # blocks of missing vertices cost nothing either way
+    if 64 * int(occupied.sum()) * steps[0] * steps[1] <= 8 * by_block:
+        return [(0, 0, rows, cols, *steps)], 0
 
     cell_longest = np.maximum(*cells)
-    left_out = cell_longest > max_edge if max_edge > 0 else np.zeros((rows, cols), dtype=bool)
-    keep = np.maximum(*peaks) > 0
+    keep = occupied
     if low is not None:
         # Vertices of the block and of the blocks around it hold every bicubic control point.
         mins = _block_reduce(np.where(np.isfinite(grid), grid, np.inf), np.minimum)
@@ -415,7 +406,7 @@ def _sampling_blocks(grid, max_edge=0.0, low=None, high=None):
             margin = (near_high - near_low) / 2 + 1
             reaches = ((near_high + margin >= low) & (near_low - margin <= high)).all(axis=-1)
         keep &= reaches[:keep.shape[0], :keep.shape[1]]
-    alike = (np.maximum(*peaks) <= limit) & ~_block_reduce(left_out, np.logical_or)
+    alike = np.maximum(*peaks) <= limit
     blocks = []
     for r, c in np.argwhere(keep & alike).tolist():
         blocks.append((8 * r, 8 * c, min(8, rows - 8 * r), min(8, cols - 8 * c),
@@ -423,10 +414,10 @@ def _sampling_blocks(grid, max_edge=0.0, low=None, high=None):
     for r, c in np.argwhere(keep & ~alike).tolist():
         for row in range(8 * r, min(8 * r + 8, rows)):
             for col in range(8 * c, min(8 * c + 8, cols)):
-                if cell_longest[row, col] > 0 and not left_out[row, col]:
+                if cell_longest[row, col] > 0:
                     blocks.append((row, col, 1, 1, *(max(1, int(math.ceil(float(edges[row, col]) * 4)))
                                                      for edges in cells)))
-    return blocks, int((cell_longest > limit).sum()), int(left_out.sum())
+    return blocks, int((cell_longest > limit).sum())
 
 
 def _voxels_per_slice(surface_path, transform_info, spatial_shape):
@@ -449,13 +440,13 @@ def _voxels_per_slice(surface_path, transform_info, spatial_shape):
 
 
 def process_surface(surface_path, include_normals, include_surface_frame,
-                    transform_info, spatial_shape, map_tiles=map, max_edge=0.0,
-                    z_range=None):
+                    transform_info, spatial_shape, map_tiles=map, z_range=None):
     """Sample bicubic patches into sparse voxels, without constructing a mesh.
 
     Sample each stored axis at quarter-voxel spacing estimated from its longest
-    transformed grid edge, or block by block when a few long edges would dominate the cost. This is point-based coverage, not an exact voxel/patch
-    intersection test. UV metadata scale does not rescale XYZ coordinate values.
+    transformed grid edge, or block by block when a few long edges would dominate
+    the cost. This is point-based coverage, not an exact voxel/patch intersection
+    test. UV metadata scale does not rescale XYZ coordinate values.
     Each voxel keeps its nearest sample (stable ties); optional directions come
     from that same bicubic patch. Work on at most 256 x 256 queries at a time;
     ``map_tiles`` may run those tiles in parallel but must keep their order.
@@ -474,11 +465,10 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     # when an affine translates the sentinel into the output volume.
     grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
     grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
-    blocks, stretched, left_out = _sampling_blocks(
-        grid, max_edge, (0, 0, z_start), (shape[2], shape[1], z_stop))
+    blocks, stretched = _sampling_blocks(grid, (0, 0, z_start), (shape[2], shape[1], z_stop))
     if stretched and z_start == 0:
         print(f"{surface_path}: {stretched} cells have edges over 8 times the median and may join "
-              f"vertices across a gap; --max_edge left out {left_out}", flush=True)
+              "vertices across a gap", flush=True)
 
     def outside(first_row, last_row, first_col, last_col):
         # The bicubic patch stays near the vertices of its cells and their neighbours.
@@ -617,12 +607,6 @@ def main():
                         help="Number of workers to use (default: half of CPU count)")
     parser.add_argument("--recursive", action="store_true",
                         help="Search recursively for tifxyz directories below the input folder")
-    parser.add_argument("--max_edge", type=float, default=0.0,
-                        help="Leave out grid cells with an edge longer than this many output voxels, "
-                             "which join vertices across a gap. 0 keeps every cell (default: 0).")
-    parser.add_argument("--label_levels", default="decimated", choices=["decimated", "touched"],
-                        help="Coarser levels keep every second voxel (decimated, default), which breaks a thin "
-                             "sheet apart, or every voxel the surface touches (touched, not with --chunk_size).")
     parser.add_argument("--chunk_size", type=int, default=0,
                         help="Override chunk edge length for Zarr datasets (use 0 for auto)")
     parser.add_argument("--label-dtype", default="uint16",
@@ -724,9 +708,6 @@ def main():
             print("ERROR: surface frame dtype cannot exceed 16 bits per component.")
             sys.exit(1)
 
-    if args.label_levels == "touched" and args.chunk_size > 0:
-        parser.error("--label_levels touched needs the default chunks")
-
     # Use the provided number of workers.
     N_PROCESSES = args.num_workers
     if N_PROCESSES < 1:
@@ -799,8 +780,7 @@ def main():
                 process_surface, surface_paths, repeat(args.output_normals),
                 repeat(args.output_surface_frame), repeat(transform_info), repeat(args.spatial_shape),
                 # Bounded: a large surface has millions of tiles, too many to queue at once.
-                repeat(partial(tile_executor.map, buffersize=4 * N_PROCESSES)), repeat(args.max_edge),
-                repeat(z_range),
+                repeat(partial(tile_executor.map, buffersize=4 * N_PROCESSES)), repeat(z_range),
             ), total=len(surface_paths), desc="Surfaces sampled"))
         occupied = [ids for ids, _, _ in surfaces if len(ids)]
         if not occupied:
@@ -1003,7 +983,7 @@ def main():
         "include_surface_frame": bool(args.output_surface_frame),
         # With one-slice chunks every level is written slice by slice; z chunks are disjoint.
         # Cubic chunks span slices, so there only level 0 is, before it is rechunked.
-        "levels": levels if args.chunk_size <= 0 and args.label_levels == "decimated" else levels[:1],
+        "levels": levels if args.chunk_size <= 0 else levels[:1],
         "label_store_path": out_path,
         "format": args.format,
         "label_dtype": label_dtype,
@@ -1021,14 +1001,6 @@ def main():
                 for _ in tqdm(executor.map(_process_zslice, z_slices),
                               total=len(z_slices), desc="Slices processed"):
                     pass
-                if args.label_levels == "touched" and args.format == "zarr" and args.chunk_size <= 0:
-                    shape = tuple(args.spatial_shape)
-                    for level in range(1, num_levels):
-                        surfaces = list(executor.map(_halve, surfaces, repeat(shape)))
-                        shape = tuple((size + 1) // 2 for size in shape)
-                        _set_slice_state({**slice_state, "surfaces": surfaces, "levels": levels[level:level + 1],
-                                          "h": shape[1], "w": shape[2]})
-                        list(executor.map(_process_zslice, np.unique(z_slices >> level)))
             written_slices.update(z_slices.tolist())
             _set_slice_state({})
             del surfaces

@@ -180,7 +180,7 @@ def test_chunks_too_large_for_the_native_writer_still_downsample(tmp_path, monke
     monkeypatch.setattr(voxelizer, 'write_pyramid_level', None)
     monkeypatch.setattr(sys, 'argv', [
         'voxelize_objs', str(tmp_path / 'surfaces'), '--spatial-shape', '41', '33', '21',
-        '--output_path', str(output), '--num_workers', '1'])
+        '--output_path', str(output), '--num_workers', '1', '--chunk_size', '4'])
     voxelizer.main()
     expected = np.zeros((41, 33, 21), np.uint16)
     expected[3, 2:7, 2:7] = 1
@@ -198,10 +198,10 @@ def write_plane_with_gap(path, gap):
 def test_a_few_long_edges_do_not_set_the_density_everywhere(tmp_path, capsys):
     path = write_plane_with_gap(tmp_path / 'gap', 200)
     grid = tifxyz.read(path).xyz.copy()
-    blocks, stretched, left_out = voxelizer._sampling_blocks(grid)
+    blocks, stretched = voxelizer._sampling_blocks(grid)
     samples = sum((rows * a + 1) * (cols * b + 1) for _, _, rows, cols, a, b in blocks)
     assert samples < 39 * 201 * 4 * 19 * 4 / 20
-    assert (stretched, left_out) == (19, 0)
+    assert stretched == 19
 
     shape = (5, 25, 260)
     ids, _, _ = voxelizer.process_surface(path, False, False, None, shape)
@@ -210,14 +210,27 @@ def test_a_few_long_edges_do_not_set_the_density_everywhere(tmp_path, capsys):
     np.testing.assert_array_equal(ids, np.flatnonzero(expected))
     assert '19 cells have edges over 8 times the median' in capsys.readouterr().out
 
-    ids, _, _ = voxelizer.process_surface(path, False, False, None, shape, max_edge=50)
-    expected[2, 2:22, 22:222] = False
-    np.testing.assert_array_equal(ids, np.flatnonzero(expected))
-
 
 def test_alike_edges_keep_one_density(tmp_path):
     grid = tifxyz.read(write_surface(tmp_path / 'curved', curved=True)).xyz.copy()
     assert len(voxelizer._sampling_blocks(grid)[0]) == 1
+    padded = np.full((80, 80, 3), np.nan, dtype=np.float32)  # mostly missing vertices, no long edge
+    padded[40:40 + grid.shape[0], 40:40 + grid.shape[1]] = grid
+    assert len(voxelizer._sampling_blocks(padded)[0]) == 1
+
+
+def test_a_surface_collapsed_to_a_point_keeps_its_voxel(tmp_path):
+    path = tmp_path / 'point'
+    tifxyz.write(path, tifxyz.Surface(np.full((3, 3, 3), 2, dtype=np.float32)), tile=16)
+    ids, _, _ = voxelizer.process_surface(path, False, False, None, (5, 5, 5))
+    assert ids.tolist() == [2 * 25 + 2 * 5 + 2]
+
+
+def test_samples_that_round_up_to_the_volume_edge_are_dropped():
+    edge = np.nextafter(np.float32(0.5), np.float32(0))
+    xyz = np.array([[edge, 2, 2], [0, 1, 1]], dtype=np.float32)
+    ids, _, rows = voxelizer._nearest_in_tile(xyz, 3, 3, 1, 0, 3)
+    assert ids.tolist() == [4] and rows.tolist() == [1]
 
 
 def test_merging_in_ranges_changes_nothing(tmp_path, monkeypatch):
@@ -247,8 +260,8 @@ def test_every_level_is_a_decimation_of_level_zero(tmp_path, monkeypatch, chunk_
             np.testing.assert_array_equal(np.asarray(open_zarr(output / str(level))[:]), previous)
 
 
-@pytest.mark.parametrize('fmt,levels', [('zarr', 'decimated'), ('zarr', 'touched'), ('tifs', 'decimated')])
-def test_slabs_of_slices_change_nothing(tmp_path, monkeypatch, capsys, fmt, levels):
+@pytest.mark.parametrize('fmt', ['zarr', 'tifs'])
+def test_slabs_of_slices_change_nothing(tmp_path, monkeypatch, capsys, fmt):
     row, col = np.mgrid[:12, :12].astype(np.float32)
     for index in range(2):
         xyz = np.stack((col + 2, 6 + np.sin(row) + 3 * index, 9 * row + 1), axis=-1)
@@ -259,7 +272,7 @@ def test_slabs_of_slices_change_nothing(tmp_path, monkeypatch, capsys, fmt, leve
         output = tmp_path / f'out-{slab_voxels}'
         monkeypatch.setattr(sys, 'argv', [
             'voxelize', str(tmp_path / 'in'), '--spatial-shape', '110', '15', '16', '--num_workers', '2',
-            '--format', fmt, '--label_levels', levels, '--output_path', str(output)])
+            '--format', fmt, '--output_path', str(output)])
         voxelizer.main()
         results.append({path.relative_to(output).as_posix(): path.read_bytes()
                         for path in output.rglob('*') if path.is_file()})
@@ -289,19 +302,3 @@ def test_tiles_outside_the_volume_are_not_sampled(tmp_path, monkeypatch):
     slices = whole // (shape[1] * shape[2])
     np.testing.assert_array_equal(ids, whole[(slices >= 990) & (slices < 1010)])
     assert len(calls) < 8
-
-
-def test_touched_levels_keep_every_voxel_of_the_sheet(tmp_path, monkeypatch):
-    row, col = np.mgrid[:12, :12].astype(np.float32)
-    xyz = np.stack((col + 2, 5 + 0.3 * row, 5 * row + 1), axis=-1)
-    tifxyz.write(tmp_path / 'in' / 'a', tifxyz.Surface(xyz), tile=16)
-    output = tmp_path / 'out.zarr'
-    monkeypatch.setattr(sys, 'argv', [
-        'voxelize', str(tmp_path / 'in'), '--spatial-shape', '64', '16', '32', '--num_workers', '2',
-        '--label_levels', 'touched', '--output_path', str(output)])
-    voxelizer.main()
-    expected = np.asarray(open_zarr(output / '0')[:])
-    for level in range(1, 4):
-        z, y, x = (size // 2 for size in expected.shape)
-        expected = expected.reshape(z, 2, y, 2, x, 2).max(axis=(1, 3, 5))
-        np.testing.assert_array_equal(np.asarray(open_zarr(output / str(level))[:]), expected)
