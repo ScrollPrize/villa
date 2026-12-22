@@ -260,6 +260,19 @@ def test_reference_volume_masks_the_uint8_output(tmp_path, acquisition):
         plain = tifffile.imread(tmp_path / "plain" / "uint8" / f"z{z:05d}.tif")
         np.testing.assert_array_equal(tifffile.imread(tmp_path / "masked" / "uint8" / f"z{z:05d}.tif"), np.where(ref[z, 90:150, 100:164], plain, 0))
     assert json.loads((tmp_path / "masked" / "manifest.json").read_text())["reference_volume"]["level_shape"] == [nz, N, N]
+    _run(tmp_path, acquisition, *args, "--uint8_only", "--reference_volume", str(tmp_path / "ref.zarr"), "--u8_kept_min", "1", "--tag", "floor")
+    zeros = 0
+    for z in (100, 101, 102):
+        plain, keep = tifffile.imread(tmp_path / "plain" / "uint8" / f"z{z:05d}.tif"), ref[z, 90:150, 100:164] > 0
+        zeros += int((plain[keep] == 0).sum())
+        np.testing.assert_array_equal(tifffile.imread(tmp_path / "floor" / "uint8" / f"z{z:05d}.tif"), np.where(keep, np.maximum(plain, 1), 0))
+    assert zeros        # (or this tests nothing)
+    assert json.loads((tmp_path / "floor" / "manifest.json").read_text())["uint8_kept_min"] == 1
+    p = _run(tmp_path, acquisition, *args, "--uint8_only", "--u8_kept_min", "1", "--tag", "nomask", check=False)
+    assert p.returncode and "--reference_volume" in p.stderr
+    p = _run(tmp_path, acquisition, *args, "--uint8_only", "--reference_volume", str(tmp_path / "ref.zarr"), "--u8_kept_min", "1", "--bbox", "110", "120",
+             "100", "110", "--tag", "box", check=False)
+    assert p.returncode and "--bbox" in p.stderr
     p = _run(tmp_path, acquisition, *args, "--reference_volume", str(tmp_path / "ref.zarr"), "--tag", "float", check=False)
     assert p.returncode and "--uint8" in p.stderr
 
@@ -272,7 +285,14 @@ def test_the_atlas_layout_whole_and_in_parts(tmp_path, acquisition):
     assemble = find_tool("vc_tomography_assemble")
     if assemble is None:
         pytest.skip("vc_tomography_assemble is not built")
-    common = ["--roi", "100", "164", "90", "150", "--chunk", "4", "--uint8_only", "--u8_window", "0", "0.1", "--u8_compression", "none",
+    r = HelicalRecon(acquisition[0], cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=acquisition[1]), log=lambda *a: None)
+    ref = np.zeros((r.hi - r.lo, r.info["grid_size"], r.info["grid_size"]), np.uint8)
+    ref[:, 96:145, 104:160] = 1                                                   # masked, the kept voxels at least 1
+    w = _core.OmeZarrWriter(str(tmp_path / "ref.zarr"), ref.shape, np.uint8, chunks=(32, 64, 64))
+    w.write(0, ref)
+    w.close()
+    common = ["--reference_volume", str(tmp_path / "ref.zarr"), "--u8_kept_min", "1",
+              "--roi", "100", "164", "90", "150", "--chunk", "4", "--uint8_only", "--u8_window", "0", "0.1", "--u8_compression", "none",
               "--zarr_chunks", "4", "4", "4", "--levels", "3"]
     # level 0's shards are 8 slices, level 1's and 2's hold 16 of level 0: parts of 16 slices leave only level 2 to assemble
     atlas = ["--zarr_version", "3", "--zarr_shards", "8", "8", "4", "--zarr_name", "/", "--ngff_translation", "pooling", "--metadata_json"]
@@ -292,6 +312,9 @@ def test_the_atlas_layout_whole_and_in_parts(tmp_path, acquisition):
         metadata = json.loads((store / "metadata.json").read_text())
         assert set(metadata) == {"voxel_size_um", "vc_tomography_record"} and metadata["voxel_size_um"] == pytest.approx(PIXEL_UM)
         assert not (store / "vc_tomography_parts").exists()
+        # (what a 0 means is said in the volume itself, assembled or not)
+        assert metadata["vc_tomography_record"]["vc_tomography_uint8_kept_min"] == 1
+        assert json.loads((store / "zarr.json").read_text())["attributes"]["vc_tomography_uint8_kept_min"] == 1
         for level, shard in enumerate([8, 8, 4]):
             meta = json.loads((store / str(level) / "zarr.json").read_text())
             assert meta["chunk_grid"]["configuration"]["chunk_shape"] == [shard] * 3
@@ -300,7 +323,9 @@ def test_the_atlas_layout_whole_and_in_parts(tmp_path, acquisition):
             a, b = ZarrReader.open(str(store), level=level), ZarrReader.open(str(v2), level=level)
             assert tuple(a.shape) == tuple(b.shape) == (32 >> level, 60 >> level, 64 >> level)
             np.testing.assert_array_equal(np.asarray(a[0:a.shape[0]]), np.asarray(b[0:b.shape[0]]), err_msg=f"{store.name} level {level}")
-    assert np.asarray(ZarrReader.open(str(v2), level=0)[0:32]).any()               # (the synthetic sample is in the window)
+    voxels = np.asarray(ZarrReader.open(str(v2), level=0)[0:32])
+    assert voxels.max() > 1                                                        # (the synthetic sample is in the window)
+    np.testing.assert_array_equal(voxels == 0, ref[64:96, 90:150, 100:164] == 0)
     p = _run(tmp_path, acquisition, "--z", "68", "80", "--part_of_z", "64", "96", *common, *atlas, "--tag", "off", check=False)
     assert p.returncode and "shard" in p.stderr, p.stderr[-2000:]               # a part starts on level 0's shards
 

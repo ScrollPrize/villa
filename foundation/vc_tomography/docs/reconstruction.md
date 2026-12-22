@@ -282,6 +282,11 @@ chunks read from a remote volume. The reference may have up to 2 % more or fewer
 reconstruction (as when it was made with the recorded rather than the measured helical pitch); its slices are
 then spread evenly over the reconstruction's.
 
+Values at or below the window's lower end are 0 too, so by default a 0 does not say whether a voxel was masked out.
+`--u8_kept_min 1` gives every kept voxel at least the value 1: at level 0 a 0 then means masked out (or outside the
+reconstruction disk) and nothing else, which is why the option is refused together with `--bbox`. The coarser levels average blocks, so a block that is partly masked can still
+round to 0.
+
 A mask made on a binned preview of the scan (rather than taken from a published volume) is written for this
 option by `vc_tomography.mask_container`: a Zarr group whose level 0 is the full-resolution grid's metadata alone
 (no chunks) and whose level 1 is the mask on the preview's grid, its NGFF scale the bin and its translation the

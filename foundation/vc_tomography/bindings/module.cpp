@@ -59,7 +59,7 @@ struct PyOutputMask {
 
 nb::ndarray<nb::numpy, std::uint8_t> to_uint8_py(HostIn img, double lo, double hi,
                                                  std::optional<std::array<int, 3>> disk, const std::string& device,
-                                                 nb::object mask) {
+                                                 nb::object mask, int kept_min) {
     require(img.ndim() >= (disk ? 2 : 1), "img must be (..., ny, nx)");
     require(hi > lo, "the window needs hi > lo");
     const std::size_t ny = img.ndim() >= 2 ? img.shape(img.ndim() - 2) : 1, nx = img.shape(img.ndim() - 1), plane = ny * nx;
@@ -67,6 +67,8 @@ nb::ndarray<nb::numpy, std::uint8_t> to_uint8_py(HostIn img, double lo, double h
     Uint8Window w;
     w.lo = lo;
     w.hi = hi;
+    require(kept_min >= 0 && kept_min <= 255, "kept_min must be 0..255");
+    w.kept_min = static_cast<std::uint8_t>(kept_min);
     if (disk) { w.disk_n = (*disk)[0]; w.x0 = (*disk)[1]; w.y0 = (*disk)[2]; }
     // the mask: an array of img's shape, or an OutputMask over the frames (possibly coarser)
     OutputMask k;
@@ -954,7 +956,7 @@ class PySliceReconstructor {
                            std::optional<std::array<int, 2>> next, std::optional<std::tuple<double, double, bool>> uint8,
                            bool float32, ProgressBar* progress, nb::object mask,
                            std::optional<std::array<int, 4>> region, OmeZarrWriter* float32_to, OmeZarrWriter* uint8_to,
-                           std::int64_t z_to) {
+                           std::int64_t z_to, int uint8_kept_min) {
         const int N = impl_->grid_size();
         SliceRoi r{0, N, 0, N};
         if (roi) r = SliceRoi{(*roi)[0], (*roi)[1], (*roi)[2], (*roi)[3]};
@@ -996,6 +998,8 @@ class PySliceReconstructor {
             o.u8_lo = std::get<0>(*uint8);
             o.u8_hi = std::get<1>(*uint8);
             o.u8_zero_outside = std::get<2>(*uint8);
+            require(uint8_kept_min >= 0 && uint8_kept_min <= 255, "uint8_kept_min must be 0..255");
+            o.u8_kept_min = static_cast<std::uint8_t>(uint8_kept_min);
         }
         if (region) {
             require((*region)[0] < (*region)[1] && (*region)[2] < (*region)[3], "region (x0, x1, y0, y1) is empty");
@@ -1539,6 +1543,7 @@ NB_MODULE(_core, m) {
              "timing"_a = false, "roi"_a = nb::none(), "next"_a = nb::none(), "uint8"_a = nb::none(), "float32"_a = true,
              nb::arg("progress").none() = nb::none(), "mask"_a = nb::none(), "region"_a = nb::none(),
              nb::arg("float32_to").none() = nb::none(), nb::arg("uint8_to").none() = nb::none(), "z_to"_a = 0,
+             "uint8_kept_min"_a = 0,
              "slices for view heights [h_lo, h_hi) -> (n, N, N), or (n, y1 - y0, x1 - x0) with roi=(x0, x1, y0, y1); "
              "uint8=(lo, hi, zero_outside): also the uint8 slices of that window (to_uint8; 0 outside the "
              "reconstruction disk with zero_outside), converted on the device with CUDA -> (float32, uint8), or the "
@@ -1547,7 +1552,7 @@ NB_MODULE(_core, m) {
              "per-stage 'seconds' (GPU synchronised per stage); next=(h_lo, h_hi): the chunk that will follow, read "
              "in the background (CUDA); progress: a ProgressBar advanced by one per slice; mask: the uint8 slices are 0 "
              "where it is 0: a uint8 array of the output's shape, or an OutputMask (possibly coarser, e.g. "
-             "ReferenceMask.read); region=(x0, x1, y0, y1): only these pixels of the slice are computed, the rest of "
+             "ReferenceMask.read), and at least uint8_kept_min in every other pixel that is computed; region=(x0, x1, y0, y1): only these pixels of the slice are computed, the rest of "
              "the output is 0. With uint8 slices alone, only the pixels within the bounds of what the mask keeps are "
              "computed (the others are 0 either way); the pixels computed are those of a whole-slice run. "
              "float32_to / uint8_to: an OmeZarrWriter that takes the float32 / uint8 slices as slices [z_to, z_to + n) of "
@@ -1845,10 +1850,12 @@ NB_MODULE(_core, m) {
              "file_index"_a, "frame_index"_a, "n_threads"_a = 0);
     m.def("minus_log", &minus_log_py, "x"_a, "clip_min"_a = 1e-6f, "clip_max"_a = 10.f, "device"_a = "cpu");
     m.def("to_uint8", &to_uint8_py, "img"_a, "lo"_a, "hi"_a, "disk"_a = nb::none(), "device"_a = "cpu", "mask"_a = nb::none(),
+          "kept_min"_a = 0,
           "(..., ny, nx) float32 -> uint8: rint(clip((img - lo) / (hi - lo), 0, 1) * 255) in float32, NaN -> 0. "
           "disk=(n, x0, y0): the frames are the ROI at (x0, y0) of (n, n) slices, 0 outside their reconstruction disk "
           "(x - c)^2 + (y - c)^2 > (n // 2)^2, c = (n - 1) / 2; mask: the result is 0 where it is 0: a uint8 array of "
-          "img's shape, or an OutputMask over the frames (possibly coarser)");
+          "img's shape, or an OutputMask over the frames (possibly coarser); every other pixel is at least kept_min, "
+          "NaN too (with 1, a 0 is a pixel that was masked out and nothing else)");
 
     nb::class_<PyOutputMask>(m, "OutputMask",
                              "A mask of a chunk's uint8 slices, possibly coarser than them: output voxel (s, y, x) is 0 "

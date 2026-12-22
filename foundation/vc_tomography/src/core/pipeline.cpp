@@ -2316,6 +2316,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
         Uint8Window w;
         w.lo = out.u8_lo;
         w.hi = out.u8_hi;
+        w.kept_min = out.u8_kept_min;
         if (out.u8_zero_outside) { w.disk_n = N; w.x0 = computed.x0; w.y0 = computed.y0; }
         if (mask_data) {
             w.mask = mask_data;

@@ -172,7 +172,8 @@ class HelicalRecon:
         return SliceInfo(*self._r.slice_info(float(fraction)))
 
     def reconstruct_heights(self, h_lo: int, h_hi: int, debug=False, timing=False, roi=None, next=None, uint8=None,
-                            float32=True, progress=None, mask=None, region=None, float32_to=None, uint8_to=None, z_to=0):
+                            float32=True, progress=None, mask=None, region=None, float32_to=None, uint8_to=None, z_to=0,
+                            uint8_kept_min=0):
         """Slices [h_lo, h_hi) -> (n, N, N), or (n, y1 - y0, x1 - x0) with roi = (x0, x1, y0, y1).
         next = (h_lo, h_hi): the chunk the caller will ask for next; its raw data is read while this one computes
         (CUDA).
@@ -181,6 +182,7 @@ class HelicalRecon:
         progress: a vc_tomography.ProgressBar advanced by one per slice, its postfix the step in hand.
         mask: the uint8 slices are 0 where it is 0: a uint8 array of the output's shape, or a vc_tomography OutputMask
         (possibly coarser: ReferenceMask.read, the mask of a masked reference volume).
+        uint8_kept_min: the least value of the uint8 pixels that are kept (with 1, a 0 is masked out and nothing else).
         region = (x0, x1, y0, y1): only these pixels of the slice are computed; the rest of the output is 0. With
         uint8 slices alone and a mask, only the pixels within the bounds of what the mask keeps are computed.
         float32_to / uint8_to: an OmeZarrWriter that takes the float32 / uint8 slices as slices [z_to, z_to + n) of its
@@ -191,7 +193,8 @@ class HelicalRecon:
                      bool(uint8[2] if len(uint8) > 2 else self.params["clip_outer_circle"]))
         return self.rec.reconstruct(int(h_lo), int(h_hi), debug, timing, None if roi is None else tuple(map(int, roi)),
                                     None if next is None else (int(next[0]), int(next[1])), uint8, float32, progress, mask,
-                                    None if region is None else tuple(map(int, region)), float32_to, uint8_to, int(z_to))
+                                    None if region is None else tuple(map(int, region)), float32_to, uint8_to, int(z_to),
+                                    int(uint8_kept_min))
 
     def reconstruct_fractions(self, fractions):
         out = []

@@ -208,7 +208,7 @@ struct OutputMask {
 // e.g. an OmeZarrWriter) that take each slice as the block of it that was computed, so that no whole slice is built:
 // slice y of the chunk is the sink's slice sink_z + y, the block in the coordinates of the ROI. The uint8 version is
 // to_uint8 (kernels.hpp) of each slice with the window [u8_lo, u8_hi], 0 outside the reconstruction disk with
-// u8_zero_outside and where u8_mask is 0; on CUDA it is converted on the device, so a uint8-only chunk downloads
+// u8_zero_outside and where u8_mask is 0, elsewhere at least u8_kept_min; on CUDA it is converted on the device, so a uint8-only chunk downloads
 // one byte per pixel.
 // Only the pixels that are needed are backprojected: those of `region` (slice coordinates; the rest of the output is
 // 0), and with uint8 slices alone, those within the bounds of what u8_mask keeps, and for the exact backprojector
@@ -223,6 +223,7 @@ struct SliceOutput {
     std::int64_t sink_z = 0;
     double u8_lo = 0.0, u8_hi = 1.0;
     bool u8_zero_outside = false;
+    std::uint8_t u8_kept_min = 0;
     OutputMask u8_mask;
     std::optional<SliceRoi> region;
 };

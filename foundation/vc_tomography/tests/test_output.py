@@ -42,6 +42,18 @@ def test_to_uint8_with_a_coarser_mask(device):
         got = _core.to_uint8(img, 0.0, 1.0, (64, 5, 9), device, OutputMask(mask, scale, offset))      # with the disk
         np.testing.assert_array_equal(got, np.where(coarse_lookup(mask, img.shape, scale, offset),
                                                     numpy_uint8(img, 0.0, 1.0, (64, 5, 9)), 0))
+        # kept pixels get at least kept_min, the others stay 0
+        want = np.where(coarse_lookup(mask, img.shape, scale, offset), np.maximum(numpy_uint8(img, 0.3, 0.8), 1), 0)
+        got = _core.to_uint8(img, 0.3, 0.8, device=device, mask=OutputMask(mask, scale, offset), kept_min=1)
+        np.testing.assert_array_equal(got, want)
+    disk = (64, 5, 9)
+    inside = numpy_uint8(np.ones_like(img), 0.0, 1.0, disk) > 0
+    np.testing.assert_array_equal(_core.to_uint8(img, 0.3, 0.8, disk, device, kept_min=7),
+                                  np.where(inside, np.maximum(numpy_uint8(img, 0.3, 0.8), 7), 0))
+    nan = np.full((4, 5), np.nan, np.float32)
+    assert (_core.to_uint8(nan, 0.0, 1.0, device=device) == 0).all() and (_core.to_uint8(nan, 0.0, 1.0, device=device, kept_min=1) == 1).all()
+    with pytest.raises(ValueError, match="kept_min"):
+        _core.to_uint8(img, 0.0, 1.0, kept_min=256)
     with pytest.raises(ValueError, match="scale < 1"):
         OutputMask(mask, (0, 1, 1))
 
@@ -197,6 +209,9 @@ def test_reconstruct_only_the_pixels_needed(tmp_path, device, backprojector):
                 want = np.where(kept, whole_u8[crop], 0)
                 got = r.reconstruct(h0, h1, roi=roi, uint8=(*window, True), float32=False, mask=OutputMask(coarse, scale, offset))
                 np.testing.assert_array_equal(got, want)
+                got = r.reconstruct(h0, h1, roi=roi, uint8=(*window, False), float32=False, mask=OutputMask(coarse, scale, offset),
+                                    uint8_kept_min=1)
+                np.testing.assert_array_equal(got, np.where(kept, np.maximum(numpy_uint8(whole[crop], *window), 1), 0))
                 f, u = r.reconstruct(h0, h1, roi=roi, uint8=(*window, True), mask=OutputMask(coarse, scale, offset))
                 np.testing.assert_array_equal(u, want)
                 np.testing.assert_array_equal(f, whole[crop])                       # float slices are whole
