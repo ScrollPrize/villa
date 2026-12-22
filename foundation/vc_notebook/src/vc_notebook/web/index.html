@@ -13,13 +13,20 @@
 <header>
   <a id="home" href="/notebook"><img src="/web/mark.svg" alt="" width="32" height="32">
     <span><small id="brand">Tomography</small>Notebook</span></a>
+  <nav id="studyNav" aria-label="Notebook sections">
+    <a id="conclusionsTab" href="/notebook?section=conclusions">Conclusions</a>
+    <a id="experimentsTab" href="/notebook">Experiments</a>
+  </nav>
   <div id="familyField" hidden>Family<a id="familyLink"></a></div>
-  <label id="experimentField">Experiment<select id="experiment"></select></label>
   <label id="comparisonField" hidden>Comparison<select id="comparison"></select></label>
   <a id="switch" class="button primary" hidden></a>
   <a id="blind" class="button" title="Compare the images in random pairs without their names" hidden>Blind vote ↗</a>
 </header>
 <div id="notice" role="alert" hidden></div>
+<main id="conclusions" hidden>
+  <h1>Conclusions</h1>
+  <p>No conclusions published yet.</p>
+</main>
 <main id="library" hidden>
   <aside>
     <h2>Families</h2>

@@ -334,7 +334,7 @@ class _Export:
         for name in ("style.css", "mark.svg", "static.js"):
             shutil.copyfile(WEB / name, app / name)
         (app / "app.js").write_text(bundle_scripts(), encoding="utf-8")
-        page = (WEB / "index.html").read_text(encoding="utf-8").replace('"/web/', '"content/app/').replace('href="/notebook"', 'href="#/notebook"')
+        page = (WEB / "index.html").read_text(encoding="utf-8").replace('"/web/', '"content/app/').replace('href="/notebook', 'href="#/notebook')
         page, n = re.subn(r'<script type="module" src="[^"]*"></script>', '<script src="content/app/static.js"></script>\n'
                           '  <script src="content/data/catalog.js"></script>\n  <script src="content/app/app.js" defer></script>', page)
         if n != 1:

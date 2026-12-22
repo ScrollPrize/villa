@@ -12,8 +12,9 @@ const date = s => s.slice(0, 16).replace('T', ' ');
 const format = e => date(e.date) + '  ·  ' + e.title;
 const pageLink = page => at('/read/' + page.split('/').map(encodeURIComponent).join('/'));
 const assetLink = page => (saved ? 'content/files/' : '/files/') + page.split('/').map(encodeURIComponent).join('/');
-const familyUrl = (id, search = '', sort = '') => {
+const familyUrl = (id, search = '', sort = '', section = '') => {
     const params = new URLSearchParams();
+    if (section) params.set('section', section);
     if (id != null) params.set('family', id);
     if (search) params.set('q', search);
     if (sort && sort !== 'date') params.set('sort', sort);
@@ -174,40 +175,14 @@ async function initExec() {
 
 function menu() {
     $('brand').textContent = catalog.title;
-    const select = $('experiment');
-    select.replaceChildren();
-    if (!active) select.add(new Option('Choose an experiment…', ''));
-    $('familyField').hidden = true;
-    if (catalog.families?.length) {
-        const groups = new Map();
-        for (const family of catalog.families) {
-            if (family.id === active?.family) {
-                $('familyLink').textContent = family.title;
-                $('familyLink').href = familyUrl(family.id);
-                $('familyField').hidden = false;
-            }
-            if (!catalog.experiments.some(e => e.family === family.id)) continue;
-            const group = document.createElement('optgroup');
-            group.label = family.title;
-            groups.set(family.id, group);
-            select.append(group);
-        }
-        for (const e of catalog.experiments) {
-            groups.get(e.family)?.append(new Option(e.title + '  ·  ' + date(e.date), e.id));
-        }
-    } else {
-        for (const e of catalog.experiments) select.add(new Option(format(e), e.id));
+    const family = catalog.families?.find(f => f.id === active?.family);
+    $('familyField').hidden = !family;
+    if (family) {
+        $('familyLink').textContent = family.title;
+        $('familyLink').href = familyUrl(family.id);
     }
-    select.value = active?.id || '';
-    $('experimentField').hidden = !catalog.experiments.length;
-    select.onchange = () => {
-        const e = catalog.experiments.find(study => study.id === select.value);
-        if (!e) return;
-        const run = e.comparisons[0];
-        location.assign((showingViewer || !e.page) && run ? viewUrl(e, run) : expUrl(e));
-    };
     if (route === '/blind') {
-        $('experimentField').hidden = $('familyField').hidden = true;
+        $('studyNav').hidden = $('familyField').hidden = true;
         $('switch').hidden = false;
         $('switch').textContent = 'Leave blind vote ↗';
         $('switch').href = viewUrl(active, currentRun);
@@ -280,6 +255,7 @@ function browse() {
     const selected = catalog.families.find(f => f.id === query.get('family'));
     const search = $('filter').value;
     const sortMode = $('sort')?.value || 'date';
+    $('conclusionsTab').href = familyUrl(selected?.id, search, sortMode, 'conclusions');
     const byKey = e => Date.parse((sortMode === 'updated' || sortMode === 'updated-flat') ? (e.updated || e.date) : e.date) || 0;
     const entries = [...matching(search)].sort((a, b) => byKey(b) - byKey(a));
     const inFamily = (e, fid) => e.family === fid || (fid && e.family.startsWith(fid + '/'));
@@ -525,6 +501,15 @@ async function followSaves() {
 async function start() {
     catalog = await request('catalog');
     notice(catalog.errors.join('\n'));
+    const conclusions = route === '/notebook' && query.get('section') === 'conclusions';
+    $(conclusions ? 'conclusionsTab' : 'experimentsTab').setAttribute('aria-current', 'page');
+    if (conclusions) {
+        $('brand').textContent = catalog.title;
+        $('experimentsTab').href = familyUrl(query.get('family'), query.get('q'), query.get('sort'));
+        $('conclusions').hidden = false;
+        document.title = 'Conclusions · ' + catalog.title;
+        return;
+    }
     const id = route.startsWith('/experiment/') ? route.slice(12) : query.get('experiment');
     const selected = catalog.experiments.find(e => e.id === (id || catalog.home)) || catalog.experiments[0];
     if (id && selected?.id !== id) throw Error('Experiment unavailable. ' + catalog.errors.join('\n'));
@@ -561,11 +546,22 @@ async function start() {
     } else if (grouped && !active && !page) {
         $('library').hidden = false;
         $('filter').value = query.get('q') || '';
-        const initSort = query.get('sort') || 'date';
-        if ($('sort')) {
-            $('sort').value = ['date', 'updated', 'updated-flat'].includes(initSort) ? initSort : 'date';
-            $('sort').onchange = () => {
-                history.replaceState(null, '', familyUrl(query.get('family'), $('filter').value, $('sort').value));
+        const sort = $('sort');
+        if (sort) {
+            const key = 'vc_notebook_sort';
+            const valid = value => [...sort.options].some(option => option.value === value);
+            const preferredSort = () => {
+                try {
+                    const value = localStorage.getItem(key);
+                    if (valid(value)) return value;
+                } catch { /* Storage may be blocked, especially for offline exports. */ }
+                return 'date';
+            };
+            const requested = query.get('sort');
+            sort.value = valid(requested) ? requested : preferredSort();
+            sort.onchange = () => {
+                try { localStorage.setItem(key, sort.value); } catch { /* Keep URL sorting available. */ }
+                history.replaceState(null, '', familyUrl(query.get('family'), $('filter').value, sort.value));
                 browse();
             };
         }

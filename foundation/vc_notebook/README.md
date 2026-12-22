@@ -80,6 +80,7 @@ purpose, preserve its output, and link the CSV or JSON used in the analysis. The
 syntax highlighting, tables, raster attachments, text, errors and saved plots. Raw HTML and
 JavaScript outputs cannot run. For inline images, use relative links to PNGs.
 
+
 A single directory with an `.ipynb`, `.md` or just images works too. Preferred page names in
 order are `NOTEBOOK.ipynb`, `experiment.ipynb`, other notebooks, `README.md` and other Markdown.
 With no comparison metadata, the viewer groups images by parent directory and sorts file names
@@ -138,6 +139,7 @@ as `{"vc_tomography": {"scale": s, "offset": o}}`.
 Writing, header checks and reads go through vc_reader (`images.write_tiff` with `overviews`,
 `images.tiff_pages`, level selection on `images.open`'s source). It needs a vc_reader with those;
 rebuild an older one.
+
 
 ## Specify the comparison
 

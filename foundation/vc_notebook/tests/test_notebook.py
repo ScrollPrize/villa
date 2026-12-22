@@ -27,6 +27,8 @@ def markdown(source):
     return dict(id="heading", cell_type="markdown", metadata={}, source=source)
 
 
+
+
 def gray(path):
     image = np.arange(32 * 64, dtype=np.uint8).reshape(32, 64)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -818,6 +820,8 @@ def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
     assert steps == {"ct.tif": pytest.approx(0.2 / 500), "small.tif": pytest.approx(1e-9 / 500), "labels.tif": 1}
     html = (out / "index.html").read_text()
     assert 'type="module"' not in html and '"/' not in html
+    assert 'href="#/notebook?section=conclusions">Conclusions</a>' in html
+    assert 'href="#/notebook">Experiments</a>' in html
     assert not [p for p in out.rglob("*") if p.suffix in (".tif", ".npy")]
 
 

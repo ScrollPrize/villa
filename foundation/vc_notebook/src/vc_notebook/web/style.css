@@ -19,7 +19,13 @@ header label,#familyField{display:grid;gap:4px;min-width:0;color:var(--muted);fo
 header select{font-size:14px;color:#edf2f6;text-transform:none;letter-spacing:0;font-weight:500;min-width:0;width:100%}
 #familyField{max-width:21%}
 #familyLink{font-size:14px;font-weight:550;text-transform:none;letter-spacing:0;line-height:35px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#experimentField{flex:1.35;max-width:640px}
+#studyNav{display:flex;align-self:stretch;gap:4px}
+#studyNav a{display:flex;align-items:center;justify-content:center;padding:9px 16px;border-radius:6px;color:var(--muted);font-weight:600;text-decoration:none}
+#studyNav a:hover{background:var(--panel);color:var(--text)}
+#studyNav a[aria-current]{background:#1c3834;color:var(--accent)}
+#conclusions{max-width:1320px;margin:auto;padding:44px clamp(16px,3vw,36px)}
+#conclusions p{margin-top:12px;color:var(--muted)}
+header:has(#comparisonField:not([hidden])){column-gap:16px}
 #comparisonField{flex:1;max-width:470px}
 #switch{align-self:flex-end;margin-left:auto}
 .primary{border-color:#395b54;background:#1b3531;color:var(--accent)}
@@ -37,7 +43,7 @@ header select{font-size:14px;color:#edf2f6;text-transform:none;letter-spacing:0;
 #families a[aria-current] span{color:var(--accent)}
 #indexBook{display:block;margin:20px 12px;padding-top:18px;border-top:1px solid var(--edge);font-size:13px;text-decoration:none}
 .libraryTop{display:flex;gap:20px;align-items:center;justify-content:space-between;margin-bottom:22px}
-#collection{font-size:clamp(27px,2.6vw,36px);letter-spacing:-.035em;font-weight:620;line-height:1.24;overflow-wrap:anywhere}
+#collection,#conclusions h1{font-size:clamp(27px,2.6vw,36px);letter-spacing:-.035em;font-weight:620;line-height:1.24;overflow-wrap:anywhere}
 #totals{margin-top:6px;overflow-wrap:anywhere}
 #totals div,#studyPath{user-select:all}
 #studyPath{color:var(--muted);font:12px/1.6 var(--mono);margin-bottom:12px}
@@ -187,9 +193,15 @@ pre :is(.s,.s1,.s2,.sd,.se,.sa,.si,.sh){color:#a0daba}
 pre :is(.nf,.nb,.nc,.nn,.nd,.fm){color:#91c5ff}
 pre :is(.mi,.mf,.mh,.il,.m){color:#f0c38b}
 pre :is(.o,.p){color:#9aacba}
+@media(min-width:821px) and (max-width:1200px){
+ header:has(#comparisonField:not([hidden])){display:grid;grid-template-columns:auto 1fr auto auto;row-gap:8px}
+ header:has(#comparisonField:not([hidden])) #familyField{grid-area:2/1;max-width:210px}
+ #comparisonField{grid-area:2/2/3/-1;max-width:none}
+}
 @media(max-width:1050px){
  header{padding:12px 16px;gap:12px}
  #brand{max-width:140px!important}
+ #studyNav a{padding-inline:10px}
  #reader{grid-template-columns:170px minmax(0,1fr);padding:26px 20px}
  #library{grid-template-columns:203px minmax(0,1fr);gap:26px;padding:30px 20px}
  .study{grid-template-columns:1fr auto;gap:8px}
@@ -202,14 +214,13 @@ pre :is(.o,.p){color:#9aacba}
 @media(max-width:820px){
  header{flex-wrap:wrap;gap:9px 14px}
  #switch{align-self:center;font-size:13px}
- #experimentField,#comparisonField{order:3;flex:1 1 45%;max-width:none}
+ #comparisonField{order:3;flex:1 1 45%;max-width:none}
  #familyField{max-width:40%;display:flex;align-items:center;gap:8px}
  #library{display:block;padding:18px 16px 64px}
  #library aside{position:static;max-height:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:24px}
  #families{display:flex;flex-wrap:wrap;order:3;flex-basis:100%;gap:5px}
  #families a{background:var(--panel);font-size:13px;gap:8px;padding:7px 9px}
  #library aside h2,#indexBook{margin:0;border:none;padding:0}
- #experimentField:has(+[hidden]){flex-basis:100%}
  #viewer{padding:0 9px 28px}
  #reader{display:block;padding:16px}
  #outline{position:static;display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:22px}
@@ -229,6 +240,8 @@ pre :is(.o,.p){color:#9aacba}
  pre,code{font-size:12px}
 }
 @media(max-width:570px){
+ #studyNav{order:1;flex-basis:100%}
+ #studyNav a{flex:1}
  #familyField{order:2;flex-basis:100%;max-width:100%}
  #familyLink{font-size:13px;line-height:1.5}
  .libraryTop{align-items:stretch;flex-direction:column;gap:14px}
@@ -236,7 +249,7 @@ pre :is(.o,.p){color:#9aacba}
  #sort,#filter{width:100%;font-size:16px}
  .study{padding:15px 0}
  #groups h2{margin-top:22px}
- #experimentField,#comparisonField{flex-basis:100%;display:flex;align-items:center;font-size:10px}
+ #comparisonField{flex-basis:100%;display:flex;align-items:center;font-size:10px}
  header label select{flex:1;font-size:12px}
  #home small{font-size:10px}
  .question{padding:9px 4px}
