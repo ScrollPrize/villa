@@ -154,7 +154,10 @@ near = labelled[np.argmin(((labelled - seed[::-1]) ** 2).sum(1))]
 patch = np.argwhere(pieces == pieces[tuple(near)])
 patch = patch[((patch - near) ** 2).sum(1) <= radius**2].astype(float)
 center = patch.mean(0)
-v, u, _ = np.linalg.svd(patch - center, full_matrices=False)[2]  # the two in-sheet directions
+_, s, vt = np.linalg.svd(patch - center, full_matrices=False)
+if len(s) < 3 or s[1] < 0.1 * s[0]:
+    raise SystemExit(f"the labels nearest seed {seed} do not span a sheet; choose another seed")
+v, u = vt[:2]  # the two in-sheet directions
 t = np.arange(-size / 2, size / 2 + 1, step)
 plane = center + t[:, None, None] * v + t[None, :, None] * u
 
@@ -183,7 +186,7 @@ Choose `seed` and `size` so that the plane stays inside the label volume.
 ```
 
 ```bash
-python make_plane.py
+python make_plane.py && \
 python lasagna/fit.py labels_fit.json \
     --input normals.lasagna.json \
     --winding-volume winding.zarr \
@@ -200,8 +203,13 @@ python lasagna/fit.py labels_fit.json \
 2. **winding** (1000 steps) adds the `winding_vol` loss, which pulls the sheet to one whole winding
    number. `winding_offset_autocrop` picks the number closest to where the sheet already is.
 
-The winding numbers come from connected components, so they only mean something when each sheet is one
-component. If the labels are broken into many pieces, drop the `winding` stage and `--winding-volume`.
+Step 1 numbers the components by chaining each to its nearest unused one, so the numbers follow the
+sheets only when each sheet is exactly one component. Its `--step` must equal Step 2's, because the fit
+samples the winding volume on the grid of `normals.zarr`.
+
+To fit without winding numbers, skip Step 1, drop the `winding` stage and leave out `--winding-volume`.
+Do this when the labels are one connected piece (Step 1 stops with `need at least 2 components`) or
+when the sheets are broken into many pieces.
 
 The result is `work/fit_output/model.pt`, which the refit in Step 2 can start from, and a tifxyz surface
 in `work/fit_output/tifxyz/`.
