@@ -1395,6 +1395,34 @@ def _tile_radial_votes(
     return outward, weight
 
 
+def _foreground_touches(
+    fg_i: np.ndarray,
+    orig_i: tuple[int, int, int],
+    fg_j: np.ndarray,
+    orig_j: tuple[int, int, int],
+) -> bool:
+    """Whether a foreground voxel of tile i and one of tile j are the same or next to each other (26 neighbors)."""
+    # only voxels in the overlap grown by one voxel can meet, for tiles that just touch that is one layer of each
+    lo = tuple(max(orig_i[a], orig_j[a]) - 1 for a in range(3))
+    hi = tuple(min(orig_i[a] + fg_i.shape[a], orig_j[a] + fg_j.shape[a]) + 1 for a in range(3))
+    if any(hi[a] <= lo[a] for a in range(3)):
+        return False
+    near = []
+    for fg, orig in ((fg_i, orig_i), (fg_j, orig_j)):
+        win = np.zeros(tuple(hi[a] - lo[a] for a in range(3)), dtype=bool)
+        sl = _tile_overlap_slices(lo, win.shape, orig, fg.shape, min_size=1)
+        if sl is not None:
+            win[sl[0]] = fg[sl[1]]
+        if not win.any():
+            return False
+        near.append(win)
+    grown = np.pad(near[0], 1)
+    grown = grown[:-2] | grown[1:-1] | grown[2:]
+    grown = grown[:, :-2] | grown[:, 1:-1] | grown[:, 2:]
+    grown = grown[:, :, :-2] | grown[:, :, 1:-1] | grown[:, :, 2:]
+    return bool((grown & near[1]).any())
+
+
 def _stage2_zband_worker(
     band_z_keys: list[int],
     prev_z_key: int | None,
@@ -1415,6 +1443,7 @@ def _stage2_zband_worker(
     list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]],
     list[tuple[int, int, int, float]],
     list[tuple[int, int, int, int, int, float, float]],
+    list[tuple[int, int]],
 ]:
     """Process one disjoint Z-slab band in an isolated process (zero GIL contention)."""
     phase_tile_dir = Path(phase_tile_dir_str)
@@ -1451,6 +1480,7 @@ def _stage2_zband_worker(
     tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
     loc_z2: list[tuple[int, int, int, float]] = []
     loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
+    loc_touch: list[tuple[int, int]] = []  # pairs without an edge whose foregrounds meet
 
     prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     if prev_z_key is not None:
@@ -1468,16 +1498,18 @@ def _stage2_zband_worker(
 
         window_cache = {**prev_slab, **curr_slab}
         for ti, tj in slab_pairs_map.get(gz_k, ()):
-            ov = _tile_overlap_slices(orig96_band[ti], (s2, s2, s2), orig96_band[tj], (s2, s2, s2))
-            if ov is None:
-                continue
-            sl_i, sl_j = ov
             pi96, bi, fgi, gi = window_cache[ti]
             pj96, bj, fgj, gj = window_cache[tj]
-            tap_w = taper_96[sl_i] * taper_96[sl_j]
-            w_fg = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
-            w_fg_sum = float(w_fg.sum())
-            if w_fg_sum < 4.0:
+            ov = _tile_overlap_slices(orig96_band[ti], (s2, s2, s2), orig96_band[tj], (s2, s2, s2))
+            if ov is not None:
+                sl_i, sl_j = ov
+                tap_w = taper_96[sl_i] * taper_96[sl_j]
+                w_fg = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
+                w_fg_sum = float(w_fg.sum())
+            if ov is None or w_fg_sum < 4.0:
+                # too little for an edge, but the writer still joins the two tiles where their foregrounds meet
+                if _foreground_touches(fgi, orig96_band[ti], fgj, orig96_band[tj]):
+                    loc_touch.append((id_to_local_band[ti], id_to_local_band[tj]))
                 continue
             w_z2 = ((bi[sl_i] > band_thresh_z2) & (bj[sl_j] > band_thresh_z2) & fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
             if float(w_z2.sum()) < 4.0:
@@ -1507,7 +1539,7 @@ def _stage2_zband_worker(
 
         prev_slab = curr_slab
 
-    return tile_stats, loc_z2, loc_raw
+    return tile_stats, loc_z2, loc_raw, loc_touch
 
 
 def run_stage2_phase_sync(
@@ -1575,6 +1607,7 @@ def run_stage2_phase_sync(
     tile_grad_2d: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = [None] * n_act  # type: ignore[list-item]
     z2_edges: list[tuple[int, int, int, float]] = []
     raw_pair_edges: list[tuple[int, int, int, int, int, float, float]] = []
+    touching: list[tuple[int, int]] = []
 
     n_z = len(sorted_z_keys)
     n_procs = max(1, min(int(sync_workers), n_z))
@@ -1617,7 +1650,7 @@ def run_stage2_phase_sync(
                 for (b_keys, p_key, b_tids, b_pairs, b_orig, b_loc) in bands
             ]
             for done_i, f in enumerate(concurrent.futures.as_completed(futs), 1):
-                t_stats, lz, lr = f.result()
+                t_stats, lz, lr, lt = f.result()
                 for loc, re_i, im_i, sw_i, g2d in t_stats:
                     tile_re[loc] = re_i
                     tile_im[loc] = im_i
@@ -1626,13 +1659,14 @@ def run_stage2_phase_sync(
                         tile_grad_2d[loc] = g2d
                 z2_edges.extend(lz)
                 raw_pair_edges.extend(lr)
+                touching.extend(lt)
                 print(
                     f"[Stage2 read] band {done_i}/{len(bands)} "
                     f"z2_edges={len(z2_edges):,} raw_edges={len(raw_pair_edges):,} ({time.time() - t0:.1f}s)",
                     flush=True,
                 )
     else:
-        t_stats, lz, lr = _stage2_zband_worker(
+        t_stats, lz, lr, lt = _stage2_zband_worker(
             sorted_z_keys,
             None,
             slab_tids_all,
@@ -1657,6 +1691,7 @@ def run_stage2_phase_sync(
                 tile_grad_2d[loc] = g2d
         z2_edges.extend(lz)
         raw_pair_edges.extend(lr)
+        touching.extend(lt)
 
     # Pass 2A: Solve global Z_2 signs
     signs_arr, z2_stats = _solve_z2_from_edges(n_act, z2_edges)
@@ -1822,20 +1857,8 @@ def run_stage2_phase_sync(
     # rounding to integers settled, whole sets are reflected, so each set is stored as solved or exactly mirrored.
     # The writer also joins tiles whose overlap is too thin for the solve, so two tiles stay in one set as soon as they
     # share a foreground voxel or have two that touch.
-    from scipy.ndimage import binary_dilation
-
     solved_signs = signs_arr
-    links = [(e[2], e[3]) for e in raw_pair_edges]
-    sets = _linked_tiles(n_act, links)
-    for ti, tj in pairs_global:
-        li, lj = id_to_local[ti], id_to_local[tj]
-        if sets[li] == sets[lj]:
-            continue
-        fgi, fgj = (_load_phase_tile(phase_tile_dir / f"t{t:07d}.bin")[2] for t in (ti, tj))
-        fgi = binary_dilation(np.pad(fgi, 1), np.ones((3, 3, 3), dtype=bool))  # the voxels of tile i and all next to them
-        ov = _tile_overlap_slices(tuple(v - 1 for v in orig96[ti]), fgi.shape, orig96[tj], fgj.shape, min_size=1)
-        if ov is not None and (fgi[ov[0]] & fgj[ov[1]]).any():
-            links.append((li, lj))
+    links = [(e[2], e[3]) for e in raw_pair_edges] + touching
     flips, orient_stats = _tile_set_flips(signs_arr, _linked_tiles(n_act, links), radial)
     # the writer adds c_global to every offset, hence the 2 c_global
     signs_arr = signs_arr * flips

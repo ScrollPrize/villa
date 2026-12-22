@@ -964,6 +964,56 @@ def test_stage2_turns_tiles_that_touch_together(tmp_path, overlap, sets):
     assert list(out["signs"].values()) == ([1, 1, 1] if sets == 1 else [1, -1, 1])
 
 
+def test_stage2_reads_every_tile_once(tmp_path, monkeypatch):
+    # A grid whose overlaps are too narrow for the solve. Every pair is checked for contact, with the tiles the pass over
+    # the pairs already holds.
+    phi = 0.1 * np.broadcast_to(np.arange(96), (96, 96, 96)).astype(np.float32)
+    band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
+    specs, read = [], []
+    for t, g in enumerate(np.ndindex(2, 2, 2)):
+        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", (-1) ** t * phi, band, np.ones(phi.shape, bool))
+        specs.append(IV.TileSpec(idx=t, grid_zyx=g, origin_zyx=tuple(188 * v for v in g), valid_shape_zyx=(192, 192, 192)))
+    load = IV._load_phase_tile
+    monkeypatch.setattr(IV, "_load_phase_tile", lambda path: read.append(path.name) or load(path))
+    out = IV.run_stage2_phase_sync(specs, tmp_path, side=192, overlap=4, umbilicus_yx=(96.0, 1e5), sync_workers=1)
+    assert out["z2_stats"]["edges"] == 0 and out["z2_stats"]["tile_sets"] == 1
+    assert sorted(read) == [f"t{t:07d}.bin" for t in range(8)]
+
+
+def test_stage2_workers_find_the_same_contacts(tmp_path):
+    # 64 small tiles in four slabs, enough for one process per slab. Their overlaps are too narrow for the solve, a pair
+    # across two slabs belongs to one worker only, and every contact has to come back from it.
+    rng = np.random.default_rng(3)
+    phi = 0.1 * np.broadcast_to(np.arange(24), (24, 24, 24)).astype(np.float32)
+    band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
+    specs = []
+    for t, g in enumerate(np.ndindex(4, 4, 4)):
+        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", rng.choice([-1, 1]) * phi, band, np.ones(phi.shape, bool))
+        specs.append(IV.TileSpec(idx=t, grid_zyx=g, origin_zyx=tuple(44 * v for v in g), valid_shape_zyx=(48, 48, 48)))
+    one, four = (
+        IV.run_stage2_phase_sync(specs, tmp_path, side=48, overlap=4, umbilicus_yx=(24.0, 1e5), sync_workers=n) for n in (1, 4)
+    )
+    assert one["z2_stats"]["edges"] == 0 and one["z2_stats"]["tile_sets"] == four["z2_stats"]["tile_sets"] == 1
+    assert one["signs"] == four["signs"] and one["offsets"] == four["offsets"]
+
+
+@pytest.mark.parametrize("gap, meets", [((0, 0, 1), True), ((1, 1, 1), True), ((0, 0, 0), True), ((0, 0, 2), False), ((2, 1, 0), False)])
+@pytest.mark.parametrize("origin", [(0, 0, 0), (0, 0, 6), (6, 6, 6), (-3, 5, 7)])
+def test_foreground_touches(gap, meets, origin):
+    # one foreground voxel in each of two tiles of 8 voxels, the second tile at origin, the voxels gap apart
+    n = 0
+    for v in np.ndindex(8, 8, 8):
+        w = tuple(v[a] + gap[a] - origin[a] for a in range(3))
+        if min(w) < 0 or max(w) > 7:
+            continue
+        i, j = np.zeros((2, 8, 8, 8), bool)
+        i[v] = j[w] = True
+        assert IV._foreground_touches(i, (0, 0, 0), j, origin) == meets
+        assert IV._foreground_touches(j, origin, i, (0, 0, 0)) == meets
+        n += 1
+    assert n
+
+
 def test_sheet_graph_keeps_the_signs_of_the_solve(tmp_path, monkeypatch):
     # A row of tiles along y with the sheets across x, and one verso fiber along y that lies 0.4138 wraps before its sheet.
     # The graph moves the fiber along the growing phase, so with the turned signs it would miss that sheet.
