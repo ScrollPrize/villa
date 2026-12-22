@@ -94,6 +94,11 @@ def _write_occupied_tiles(zslice, state):
                 tile = np.zeros((shape[0] * shape[1], *value.shape[1:]), dtype=dataset.dtype)
                 tile[inside] = value[group]
                 if tile.any():
+                    # A complete chunk needs no fill buffer or region copy.
+                    if (1, *shape, *value.shape[1:]) == dataset.chunks:
+                        key = (z >> level, y0 // tile_h, x0 // tile_w) + (0,) * (value.ndim - 1)
+                        dataset.write_chunk(key, tile.reshape(dataset.chunks))
+                        continue
                     dataset[z >> level, y0:y0 + shape[0], x0:x0 + shape[1]] = (
                         tile.reshape(*shape, *value.shape[1:]))
 
