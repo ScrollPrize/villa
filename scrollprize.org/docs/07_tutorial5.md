@@ -179,13 +179,10 @@ uv sync --extra models
 uv run --extra models python -c "import torch; print(torch.__version__, '| cuda:', torch.cuda.is_available())"
 ```
 
-:::tip[Windows (WSL2)]
-The pipeline runs in WSL2; this setup was checked on Ubuntu 24.04 in WSL2 with a 6 GB RTX 4050 Laptop GPU. Three things differ from a Linux workstation:
-
-* **Native packages.** `uv sync --extra models` compiles `vc_reader`, `vc_object_store` and `volume-cartographer` from source. Install the native packages listed in the [Python CI workflow](https://github.com/ScrollPrize/villa/blob/main/.github/workflows/test-vesuvius.yml) first, including `libssl-dev` and `libsqlite3-dev`: a fresh WSL Ubuntu image lacks most of them.
-* **Memory while compiling.** WSL gets half of the host's RAM by default, and uv compiles those packages in parallel, each with several compile jobs. With 16 GB in WSL that ran out of memory and WSL stopped responding; `UV_CONCURRENT_BUILDS=1 CMAKE_BUILD_PARALLEL_LEVEL=6 uv sync --extra models` builds one package at a time.
-* **The Windows `PATH`.** WSL appends the Windows `PATH` (`/mnt/c/...`) to the Linux one, and CMake looks through those folders over the slow Windows file share: a `volume-cartographer` configure step sat blocked there for minutes. Build with a Linux-only `PATH`, or set `appendWindowsPath = false` under `[interop]` in `/etc/wsl.conf`.
+:::tip[Windows (WSL2): CMake stuck on the Windows PATH]
+WSL appends the Windows `PATH` (`/mnt/c/...`) to the Linux one, and CMake looks through those folders over the slow Windows file share. During `uv sync --extra models` on Ubuntu 24.04 in WSL2, a `volume-cartographer` configure step sat blocked there for more than 7 minutes. Build with a Linux-only `PATH`, or set `appendWindowsPath = false` under `[interop]` in `/etc/wsl.conf` and restart WSL (`wsl --shutdown`).
 :::
+
 
 ### Training
 
