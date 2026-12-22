@@ -1,4 +1,4 @@
-// foldslices <sign store> <ct root> <ct level> <out dir> <name> <mode> <x,y,z | random:<seed>>
+// vc_fold_slices <sign store> <ct root> <ct level> <out dir> <name> <mode> <x,y,z | random:<seed>>
 // A labelling image for painting fold annotations: one CT slice through the centre, sampled from CT level <ct level>
 // (2^level voxels per px). random:<seed>: a uniform random point of the volume box with CT > 0 there and >= 5000 strip
 // samples within 1000 voxels (redrawn otherwise, at most 200 draws).
@@ -9,7 +9,7 @@
 // Out: <name>.tif, 8-bit grey pages ct (JPEG) | fold | nofold | undefined (LZW; black, to paint white), cropped to the
 // scroll (CT > 0). <name>.json: the plane, voxel (x y z) of pixel (col, row) = origin + col * px * u + row * px * v,
 // level-0 voxels.
-#include "common.hpp"
+#include "FoldToolCommon.hpp"
 #include <nlohmann/json.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <omp.h>
@@ -21,11 +21,11 @@
 int main(int argc, char** argv)
 {
     if (argc != 8) {
-        std::cerr << "usage: foldslices store ct_root ct_level out_dir name z|fit<sigma> x,y,z|random:<seed>\n";
+        std::cerr << "usage: vc_fold_slices store ct_root ct_level out_dir name z|fit<sigma> x,y,z|random:<seed>\n";
         return 2;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    omp_set_num_threads(32);
+    omp_set_num_threads(std::min(32, omp_get_max_threads()));
     const std::string store = argv[1], ctRoot = argv[2], out = argv[4], name = argv[5], mode = argv[6];
     const int level = std::stoi(argv[3]);
     const double PX = double(1 << level);

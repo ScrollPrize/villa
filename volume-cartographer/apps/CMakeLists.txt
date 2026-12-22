@@ -11,6 +11,22 @@ if(VC_BUILD_FIBERLETS OR VC_BUILD_APPS OR VC_BUILD_PYTHON)
     target_link_libraries(vc_fiber_constraints PRIVATE vc_fiber_tracer vc_lasagna vc_object_store::vc_objects OpenSSL::Crypto)
     add_executable(vc_fiber_sign src/vc_fiber_sign.cpp)
     target_link_libraries(vc_fiber_sign PRIVATE vc_fiber_tracer vc_object_store::vc_objects nlohmann_json::nlohmann_json)
+    # Fold labelling: slices to paint fold traces on, the crossing connector cache, and fold planes fitted to the traces
+    # (dinovol/dinovol_2/folds/README.md).
+    find_package(TIFF REQUIRED)
+    add_executable(vc_fold_slices src/vc_fold_slices.cpp)
+    target_link_libraries(vc_fold_slices PRIVATE vc_fiber_tracer vc_object_store::vc_objects vc_reader::reader
+        nlohmann_json::nlohmann_json opencv_core opencv_imgproc opencv_imgcodecs TIFF::TIFF OpenMP::OpenMP_CXX)
+    add_executable(vc_fold_crossing_cache src/vc_fold_crossing_cache.cpp)
+    target_link_libraries(vc_fold_crossing_cache PRIVATE vc_fiber_tracer vc_object_store::vc_objects vc_reader::reader
+        opencv_core opencv_imgproc TIFF::TIFF)
+    if(Ceres_VERSION VERSION_GREATER_EQUAL 2.1)  # manifolds (SphereManifold)
+        add_executable(vc_fold_planes src/vc_fold_planes.cpp)
+        target_link_libraries(vc_fold_planes PRIVATE vc_fiber_tracer vc_object_store::vc_objects vc_reader::reader
+            nlohmann_json::nlohmann_json opencv_core opencv_imgproc opencv_imgcodecs TIFF::TIFF Ceres::ceres OpenMP::OpenMP_CXX)
+    else()
+        message(STATUS "vc_fold_planes is not built: it needs Ceres >= 2.1, found ${Ceres_VERSION}")
+    endif()
     add_executable(vc_scaffold_solve src/vc_scaffold_solve.cpp)
     target_link_libraries(vc_scaffold_solve PRIVATE vc_fiber_graph_solve nlohmann_json::nlohmann_json)
     add_executable(vc_winding_surface src/vc_winding_surface.cpp)

@@ -1,15 +1,25 @@
-"""export.py <export dir> <commit> <slice name>...: the training export of the fold fits in limbs/ (foldplanes with the
-curve / limbs models; previews by ../../clusterab/brokenslice/brokenslice.py into limbs/<name>_model*).
-Per slice <export>/slices/<name>/: fold_planes.tsv (foldplanes' table), fold_planes3.tsv (the three-plane model,
-../../clusterab/brokenslice/foldmodel.planes3_rows, arc = RC = 250), fold_planes.obj, fit.log, fold_planes_preview.jpg
-(foldplanes' panels), model_preview.jpg (derived curve / limbs), model_planes3_preview.jpg (the three-plane model drawn
-from its parameters), model_layers.tif (ct | broken_h | fit | planes3 layers). Root: the combined fold_planes.tsv,
-fold_planes3.tsv (leading column slice) and fold_planes.obj (groups <slice>/traceN). slice.json, annotation.tif,
-slice_ct.jpg from ../slices, slice_planes/ = foldplanes' slice OBJs in limbs/."""
-import sys,os,shutil,numpy as np
-sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'../../clusterab/brokenslice'))
-import foldmodel
-E,commit,names=sys.argv[1],sys.argv[2],sys.argv[3:];H=os.path.dirname(os.path.abspath(__file__));L=H+'/limbs';ARC=250.
+"""The training export of fold fits: fold_label_export.py <fit dir> <slices dir> <export dir> <commit> <slice name>...
+
+<fit dir>: the vc_fold_planes outputs (curve / limbs models) and the fold_slice_render previews <name>_model* of each
+slice; <slices dir>: the vc_fold_slices outputs with the painted <name>.tif.
+Per slice <export>/slices/<name>/: fold_planes.tsv (vc_fold_planes' table), fold_planes3.tsv (the three-plane model,
+fold_model_geometry.planes3_rows, arc = RC = 250), fold_planes.obj, fit.log, fold_planes_preview.jpg (vc_fold_planes'
+panels), model_preview.jpg (derived curve / limbs), model_planes3_preview.jpg (the three-plane model drawn from its
+parameters), model_layers.tif (the fold_slice_render layers), slice.json, annotation.tif, slice_ct.jpg, and
+slice_planes/ = vc_fold_planes' slice OBJs. Root: the combined fold_planes.tsv, fold_planes3.tsv (leading column
+slice; read by fold_probe.load_planes) and fold_planes.obj (groups <slice>/traceN).
+"""
+import os
+import shutil
+import sys
+
+import numpy as np
+
+from dinovol_2.folds import fold_model_geometry as foldmodel
+
+if len(sys.argv) < 6:
+    raise SystemExit(__doc__.split('\n\n')[0])
+L,SL,E,commit,names=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4],sys.argv[5:];ARC=250.
 cols3=['trace','row','col','x','y','z','ev_x','ev_y','ev_z','observed','peak','close_x','close_y','close_z',
        'na_x','na_y','na_z','pa_x','pa_y','pa_z','nb_x','nb_y','nb_z','pb_x','pb_y','pb_z']
 allt,all3,objs=[],[],[]
@@ -20,7 +30,7 @@ for n in names:
     shutil.copy(f'{L}/run_{n}.log',d+'/fit.log');shutil.copy(f'{L}/{n}_planes.jpg',d+'/fold_planes_preview.jpg')
     shutil.copy(f'{L}/{n}_model.jpg',d+'/model_preview.jpg');shutil.copy(f'{L}/{n}_model_planes3.jpg',d+'/model_planes3_preview.jpg')
     shutil.copy(f'{L}/{n}_model.tif',d+'/model_layers.tif')
-    shutil.copy(f'{H}/../slices/{n}.json',d+'/slice.json');shutil.copy(f'{H}/../slices/{n}.tif',d+'/annotation.tif');shutil.copy(f'{H}/../slices/{n}.jpg',d+'/slice_ct.jpg')
+    shutil.copy(f'{SL}/{n}.json',d+'/slice.json');shutil.copy(f'{SL}/{n}.tif',d+'/annotation.tif');shutil.copy(f'{SL}/{n}.jpg',d+'/slice_ct.jpg')
     for f in os.listdir(L):
         if f.startswith(n+'_slice_'):shutil.copy(f'{L}/{f}',d+'/slice_planes/'+f.replace(n+'_',''))
     rows=[]

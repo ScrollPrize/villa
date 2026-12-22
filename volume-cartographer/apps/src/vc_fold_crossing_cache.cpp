@@ -1,9 +1,9 @@
-// crosscache <constraints store> <out.bin>
+// vc_fold_crossing_cache <constraints store> <out.bin>
 // One-time local cache of the measured H-V crossings of an extraction: every perpendicular graph event with a valid
 // connector (base point b - base point a: the sheet normal at the crossing, sign meaningless).
 // Out (VCXCON01): magic, u64 count, then per crossing fibre a's uuid (16 bytes), arc on fibre a (float, base voxels),
 // connector xyz (3 floats). The position is fibre a's strip point at that arc (joined by the consumer).
-#include "common.hpp"
+#include "FoldToolCommon.hpp"
 #include <vc_object_store/objects/FiberConstraintGraph.hpp>
 #include <vc_object_store/objects/ObjectCollection.hpp>
 #include <fstream>
@@ -12,7 +12,7 @@
 int main(int argc, char** argv)
 {
     if (argc != 3) {
-        std::cerr << "usage: crosscache constraints.vcobj out.bin\n";
+        std::cerr << "usage: vc_fold_crossing_cache constraints.vcobj out.bin\n";
         return 2;
     }
     const auto t0 = std::chrono::steady_clock::now();

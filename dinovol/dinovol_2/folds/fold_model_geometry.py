@@ -1,5 +1,6 @@
-"""foldmodel.py: per-vertex fold geometry of a foldplanes tsv row (steps 4/5 columns), shared by brokenslice.py.
-D = 0.4 arc: the fixed offset of the limbs from the fold plane (arc = the curve window RC of foldplanes, 250).
+"""Per-vertex fold geometry of a vc_fold_planes tsv row (its steps 4/5 columns), shared by fold_slice_render and
+fold_label_export.
+D = 0.4 arc: the fixed offset of the limbs from the fold plane (arc = the curve window RC of vc_fold_planes, 250).
 derived(q, arc): the fitted model as 3D polylines (model 0: arc of radius rho = D + max(0, -hinge_c) around the hinge
   line H = X + hinge_c close over [phi_a, phi_b], limbs from its ends max(0, hinge_c) + arc long; model 1: per side the
   line through X -+ D e_v along that limb's sheet tangent, +-arc, clipped to |s| >= D/2).
@@ -69,7 +70,7 @@ def planes3(q,arc,fit=False):
     return dict(a_a=np.degrees(x[0]),a_b=np.degrees(x[1]),peak=x[2]+D if curve else np.nan,observed=int(curve),resid=float(np.mean(res(x))),lines=lines)
 
 def planes3_rows(P,arc):
-    """The three-plane model of every row of a foldplanes tsv in closed form (what planes3 fits; exact where the vertex
+    """The three-plane model of every row of a vc_fold_planes tsv in closed form (what planes3 fits; exact where the vertex
     lies between the limbs, i.e. the fit test): curve rows (model 0): a_A = phi_a, a_B = phi_b in the frame (close, e_v),
     limb normal n = cos(a) close + sin(a) e_v, limb plane through H + D n (H = X + hinge_c close: tangent to the circle of
     radius D around the hinge line), peak = hinge_c + D along close; limbs rows (model 1): the angles theta_a / theta_b

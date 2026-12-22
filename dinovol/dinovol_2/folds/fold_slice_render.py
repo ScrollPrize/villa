@@ -1,41 +1,53 @@
-"""brokenslice.py <slice json> <slice ct jpg> <out prefix> [slab] [spiral dir] [every] [planes tsv] [row step] [arc]: the A/B 'high' group (gen2 free solve winding >= 58,
-../objexport/groups.txt), H-tagged fibres only (family 0 of the classification run in v3/pass2/signs.vcobj), as their
-strip polylines (../objexport/fibres_high.obj, cut to the A/B box), projected along the slice normal onto the slice:
-segments with both ends within +-slab voxels (default 512) of the plane. Out: <prefix>.tif (all pages RGB(A) so GIMP opens each as a layer (a grey or YCbCr page hides the others / shifts colours): ct true RGB JPEG (quality 80; tifffile's default stores YCbCr, which GIMP shows in odd colours), broken_h
-RGBA LZW, red fibres on transparent) and <prefix>.jpg (CT with the fibres in red).
-spiral dir (optional): a winding map run of fiber-surface-recon (field.f32 + field.json: spiral coordinate on a 64-voxel
-grid), sampled trilinearly at every slice pixel; page spiral = its lines at every <every>-th integer value (default 1),
-RGBA (transparent off the lines), each line coloured by its value (tab10 without its red, 9-colour cycle), 2 px; also in the jpg under
-the fibres.
-planes tsv (optional, ../../folds/planes/<slice>_planes.tsv, with the foldplanes model columns): per <row step>-th
-(default 4) col-0 vertex (the vertices on the slice), with <arc> = the curve window RC of foldplanes (250): page fit = the
-derived model (foldmodel.derived: curve yellow, limbs cyan), page planes3 = the three-plane model drawn from its
-parameters (foldmodel.planes3, closed form, magenta; parameters and the mean point distance to the derived curve in
-<out>_planes3.tsv, the drawing alone in <out>_planes3.jpg). Vertex as a dot."""
-import sys,json,numpy as np,cv2,tifffile
-from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_stages import _selected_run,_fiber_columns
-D='/home/hendrik/villa_super/features/wgraph-lemon/local/paris4'
-S=json.load(open(sys.argv[1]));ct=cv2.imread(sys.argv[2],cv2.IMREAD_GRAYSCALE);out=sys.argv[3]
-slab=float(sys.argv[4]) if len(sys.argv)>4 else 512.
-spiral=sys.argv[5] if len(sys.argv)>5 and sys.argv[5]!='-' else None;every=int(sys.argv[6]) if len(sys.argv)>6 else 1
-planes=sys.argv[7] if len(sys.argv)>7 else None;rstep=int(sys.argv[8]) if len(sys.argv)>8 else 4;arc=float(sys.argv[9]) if len(sys.argv)>9 else 400.
-groups={l.split()[0]:l.split()[2] for l in open(f'{D}/v4/clusterab/objexport/groups.txt')}
-high=np.array(sorted(u for u,g in groups.items() if g=='high'))
-st=f'{D}/v3/pass2/signs.vcobj'
-fam=_fiber_columns(st,_selected_run(st,'classification',None),high,required=('family',))['family']
-hset={u[:8] for u,f in zip(high,fam) if f==0}
-print(f'high group: {len(high)} fibres, H-tagged {100*len(hset)/len(high):.1f} %')
+"""Draw fibres, a winding map and fitted fold models on a fold labelling slice (vc_fold_slices).
+
+Out: <prefix>.tif (all pages RGB(A), so GIMP opens each as a layer; a grey or YCbCr page hides the others or shifts
+colours): ``ct`` true RGB JPEG (quality 80), then the pages below; and <prefix>.jpg (the CT with everything drawn on it).
+
+--fibres: an OBJ of polylines (one ``o`` per fibre, ``v x y z`` in level-0 voxels), projected along the slice normal onto
+the slice: segments with both ends within +-slab voxels of the plane. Page ``fibres`` (red on transparent).
+--spiral: a winding map directory (field.f32 + field.json: the winding coordinate on a regular grid), sampled trilinearly
+at every slice pixel; page ``spiral`` = its lines at every <every>-th integer value, each line coloured by its value
+(tab10 without its red, 9-colour cycle), 2 px.
+--planes: a vc_fold_planes table (<slice>_planes.tsv, with the model columns): per <row-step>-th col-0 vertex (the
+vertices on the slice), with <arc> = the curve window RC of vc_fold_planes: page ``fit`` = the derived model
+(fold_model_geometry.derived: curve yellow, limbs cyan), page ``planes3`` = the three-plane model drawn from its
+parameters (fold_model_geometry.planes3, closed form, magenta; parameters and the mean point distance to the derived
+curve in <prefix>_planes3.tsv, the drawing alone in <prefix>_planes3.jpg). Vertex as a dot.
+"""
+import argparse
+import json
+
+import cv2
+import numpy as np
+import tifffile
+
+from dinovol_2.folds import fold_model_geometry as foldmodel
+
+p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+p.add_argument('slice_json', help='<name>.json of vc_fold_slices')
+p.add_argument('slice_ct', help='the slice CT image (<name>.jpg)')
+p.add_argument('out', help='output prefix')
+p.add_argument('--fibres', help='OBJ of fibre polylines')
+p.add_argument('--slab', type=float, default=512., help='fibre half slab, voxels')
+p.add_argument('--spiral', help='winding map directory')
+p.add_argument('--every', type=int, default=1, help='winding lines at every n-th integer value')
+p.add_argument('--planes', help='vc_fold_planes table')
+p.add_argument('--row-step', type=int, default=4)
+p.add_argument('--arc', type=float, default=250., help='curve window RC of vc_fold_planes, voxels')
+args = p.parse_args()
+S=json.load(open(args.slice_json));ct=cv2.imread(args.slice_ct,cv2.IMREAD_GRAYSCALE);out=args.out
+slab=args.slab;spiral=args.spiral;every=args.every;planes=args.planes;rstep=args.row_step;arc=args.arc
 o=np.array(S['origin']);u=np.array(S['u']);v=np.array(S['v']);n=np.array(S['normal']);px=S['voxels_per_px']
-mask=np.zeros_like(ct);pieces=[];cur=None
-for line in open(f'{D}/v4/clusterab/objexport/fibres_high.obj'):
-    if line.startswith('o '):cur=[] if line[2:10] in hset else None;pieces.append(cur) if cur is not None else None
-    elif line.startswith('v ') and cur is not None:cur.append([float(t) for t in line.split()[1:4]])
+mask=np.zeros_like(ct);pieces=[]
+for line in open(args.fibres) if args.fibres else ():
+    if line.startswith('o '):pieces.append([])
+    elif line.startswith('v ') and pieces:pieces[-1].append([float(t) for t in line.split()[1:4]])
 hit=0
 for p in pieces:
     p=np.array(p)-o;d=p@n;c=np.stack([p@u,p@v],1)/px;ok=np.abs(d)<=slab;seg=ok[1:]&ok[:-1]
     hit+=seg.any()
     for a,b in zip(c[:-1][seg],c[1:][seg]):cv2.line(mask,tuple(np.round(a).astype(int)),tuple(np.round(b).astype(int)),255,2)
-print(f'H pieces with a segment within +-{slab:.0f} voxels of the slice: {hit} of {len(pieces)} ({100*hit/max(1,len(pieces)):.1f} %), '
+if args.fibres:print(f'fibres with a segment within +-{slab:.0f} voxels of the slice: {hit} of {len(pieces)} ({100*hit/max(1,len(pieces)):.1f} %), '
       f'mask covers {100*np.mean(mask>0):.2f} % of the slice')
 lines=None
 if spiral:
@@ -57,7 +69,6 @@ if spiral:
     print(f'spiral {spiral}: value on the slice p1 / p99 {np.nanpercentile(val,1):.1f} / {np.nanpercentile(val,99):.1f}, lines every {every}')
 fit=None;fit3=None
 if planes:
-    import foldmodel
     P=np.genfromtxt(planes,names=True);P=P[(P['col']==0)&(P['row']%rstep==0)]
     fit=np.zeros(ct.shape+(4,),np.uint8);fit3=np.zeros(ct.shape+(4,),np.uint8);Y=(255,230,0,255);C=(0,230,255,255);M=(255,0,255,255)
     pj=lambda A:np.round(np.stack([(A-o)@u,(A-o)@v],-1)/px).astype(np.int32).reshape(-1,1,2)
@@ -77,7 +88,7 @@ if planes:
     print(f'fit: {len(P)} col-0 vertices (every {rstep}th row): curve {100*np.mean(P["model"]==0):.0f} %, limbs {100*np.mean(P["model"]==1):.0f} %; '
           f'three-plane model vs derived curve, mean point distance (voxels) p50/p90/max: curve {np.percentile(R[R[:,5]==1,6],[50,90,100]).round(1)}, limbs {np.percentile(R[R[:,5]==0,6],[50,90,100]).round(1) if (R[:,5]==0).any() else "-"}')
 red=np.zeros(ct.shape+(4,),np.uint8);red[mask>0]=(255,0,0,255)
-pages=[('ct',np.repeat(ct[...,None],3,2),'jpeg'),('broken_h',red,'lzw')]+[(nm,im,'lzw') for nm,im in (('spiral',lines),('fit',fit),('planes3',fit3)) if im is not None]
+pages=[('ct',np.repeat(ct[...,None],3,2),'jpeg')]+[(nm,im,'lzw') for nm,im in (('fibres',red if args.fibres else None),('spiral',lines),('fit',fit),('planes3',fit3)) if im is not None]
 with tifffile.TiffWriter(out+'.tif') as tw:  # all pages RGB(A), GIMP-style page tags: GIMP opens every page as a layer
     for k,(nm,im,cp) in enumerate(pages):
         tw.write(im,photometric='rgb',compression=cp,compressionargs={'level':80,'outcolorspace':'RGB'} if cp=='jpeg' else None,extrasamples=[2] if im.shape[2]==4 else None,subfiletype=2,metadata=None,

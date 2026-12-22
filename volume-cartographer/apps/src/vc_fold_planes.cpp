@@ -1,9 +1,9 @@
-// foldplanes <strip store> <crossings.bin> <slice json> <annotated tif> <out dir> [R] [extent]   |   ... <out dir> slices
-// (strip store: only its strip points are read; crossings.bin: crosscache)
+// vc_fold_planes <strip store> <crossings.bin> <slice json> <annotated tif> <out dir> [R] [extent]   |   ... <out dir> slices
+// (strip store: only its strip points are read; crossings.bin: vc_fold_crossing_cache)
 // ("slices": only the <name>_slice_* planes, no fit)
 // Fold planes (axial surfaces) as meshes from hand-painted fold traces: every connected component of the tif's "fold"
 // page (> 127, 8-connected) is one fold; its painted line is where the fold's axial surface cuts the slice.
-// Turn model (TASK.md): frame e_v (axial surface normal), e_t (hinge axis), e_c = e_v x e_t (the sheet normal at the
+// Turn model: frame e_v (axial surface normal), e_t (hinge axis), e_c = e_v x e_t (the sheet normal at the
 // hinge). A sample at signed distance s = (x - X).e_v from the axial surface has the model normal (a line, unsigned)
 //   n(s) = cos th e_c + sin th e_v,  th = Theta (T(s) - 1/2),
 //   T(s) = (G(s + L/2) - G(s - L/2) + L) / (2L),  G(x) = x erf(x/w) + w/sqrt(pi) exp(-x^2/w^2)
@@ -64,7 +64,7 @@
 // .obj/.mtl/.jpg (the CT planes at -512, 0, +512 voxels along the slice normal as textured quads),
 // <name>_planes.jpg: CT at -512, -256, 0, +256, +512 voxels along the slice normal around the folds with the mesh cut by each plane (yellow
 // |Theta| 0 -> red 180 deg; grey = a corner without data), painted trace outlined cyan on the 0 panel.
-#include "common.hpp"
+#include "FoldToolCommon.hpp"
 #include <ceres/ceres.h>
 #include <nlohmann/json.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -496,11 +496,11 @@ std::string pcts(std::vector<V> v, std::initializer_list<int> ps)
 int main(int argc, char** argv)
 {
     if (argc < 6 || argc > 8) {
-        std::cerr << "usage: foldplanes store crossings.bin slice.json annotated.tif out_dir [R] [extent] | slices\n";
+        std::cerr << "usage: vc_fold_planes store crossings.bin slice.json annotated.tif out_dir [R] [extent] | slices\n";
         return 2;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    omp_set_num_threads(32);
+    omp_set_num_threads(std::min(32, omp_get_max_threads()));
     const std::string store = argv[1], crossPath = argv[2], jsonPath = argv[3], tifPath = argv[4], out = argv[5];
     const bool slicesOnly = argc == 7 && std::string(argv[6]) == "slices";
     const double R = argc > 6 && !slicesOnly ? std::stod(argv[6]) : 500, EXT = argc > 7 ? std::stod(argv[7]) : 1024;
