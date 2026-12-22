@@ -55,21 +55,19 @@
 <main id="reader" hidden>
   <aside>
     <div id="outline"><div id="live">Saved notebook</div>
-      <div id="execBox" hidden>
-        <label>Python env<select id="envSelect" aria-label="Python environment"></select></label>
-        <div class="execActions">
-          <button id="runAll" class="primary" title="Run all code cells">▶ Run all</button>
-          <button id="stopKernel" hidden title="Interrupt running cell">■ Stop</button>
-          <button id="restartKernel" title="Restart kernel">↻ Restart</button>
-        </div>
-        <div id="execStatus"></div>
-      </div>
       <nav id="headings" aria-label="On this page"></nav>
       <a id="download" class="button" download>Download notebook</a>
       <div id="related"></div>
     </div>
   </aside>
   <article>
+    <div id="execBox" hidden>
+      <label>Python env<select id="envSelect" aria-label="Python environment"></select></label>
+      <button id="runAll" class="primary" title="Run all code cells">▶ Run all</button>
+      <button id="stopKernel" hidden title="Interrupt running cell">■ Stop</button>
+      <button id="restartKernel" title="Restart kernel">↻ Restart</button>
+      <div id="execStatus" role="status"></div>
+    </div>
     <div id="studyPath" hidden></div>
     <input id="search" type="search" aria-label="Filter experiments" placeholder="Find a question, method or specimen…" hidden>
     <div id="matches" hidden></div>

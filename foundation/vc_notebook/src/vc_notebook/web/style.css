@@ -148,14 +148,14 @@ tr:hover td{background:#18222a}
 #reader{max-width:1290px;margin:auto;display:grid;grid-template-columns:235px minmax(0,1fr);gap:clamp(26px,5vw,84px);padding:38px 36px 90px}
 #outline{position:sticky;top:26px;max-height:calc(100dvh - 52px);overflow:auto;scrollbar-width:thin}
 #live{font:12px var(--mono);color:var(--accent);margin:0 0 16px}
-#execBox{margin:0 0 18px;padding:10px;background:var(--panel);border:1px solid var(--edge);border-radius:8px;display:grid;gap:8px}
-#execBox label{display:grid;gap:4px;color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase;font-weight:650}
-#envSelect{width:100%;font-size:12px;padding:5px 7px;text-transform:none;letter-spacing:0;font-weight:500}
-.execActions{display:flex;gap:6px;flex-wrap:wrap}
-.execActions button{flex:1 1 auto;font-size:12px;padding:5px 8px}
+#execBox{position:sticky;top:0;z-index:5;margin:0 0 24px;padding:8px 12px;background:var(--panel);border:1px solid var(--edge);border-radius:3px;box-shadow:0 6px 14px #0006;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#execBox[hidden]{display:none}
+#execBox label{display:flex;align-items:center;gap:9px;flex:0 1 auto;min-width:0;color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase;font-weight:650;white-space:nowrap}
+#envSelect{font-size:13px;min-width:0;max-width:330px;text-transform:none;letter-spacing:0}
+#execBox button{font-size:12px;padding:5px 11px;border-radius:3px;white-space:nowrap}
 #stopKernel{border-color:#6e3a32;background:#3a1d19;color:#ffb4a2}
 #stopKernel:hover{background:#522721;border-color:#9e5347}
-#execStatus{font:11.5px/1.4 var(--mono);color:var(--muted);min-height:1.2em;overflow-wrap:anywhere}
+#execStatus{flex:1 1 160px;text-align:right;font:12px/1.4 var(--mono);color:var(--muted);overflow-wrap:anywhere}
 #execStatus.running{color:var(--accent)}
 #execStatus.error{color:#ffb4a2}
 #headings,#related{display:grid;gap:12px;line-height:1.4}
@@ -201,6 +201,12 @@ article .code,.markdown>pre,.cell.raw{margin:20px 0;background:#0d1116;border:1p
 .ran.stale{color:#e8b960}
 .cellRun:hover:not(:disabled){background:#1f3836;border-color:#539382;color:#fff}
 .cellRun:disabled{opacity:.5;cursor:default}
+/* A wheel at the running cell, at the closed sections around it and in the environment bar */
+.code.running .prompt::after,.notebookSection.busy>summary::after,#execStatus.running::before{content:"";display:inline-block;box-sizing:border-box;width:13px;height:13px;margin-left:10px;border:2px solid #8edbc240;border-top-color:var(--accent);border-radius:50%;vertical-align:-2px;animation:spin .9s linear infinite;animation-delay:var(--spin,0s)}
+#execStatus.running::before{margin:0 8px 0 0}
+@keyframes spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){.code.running .prompt::after,.notebookSection.busy>summary::after,#execStatus.running::before{animation-duration:4s}}
+article:has(#execBox:not([hidden])) :is(h2,h3,summary){scroll-margin-top:72px}
 article .code.running{border-color:var(--accent);box-shadow:0 0 0 1px #8edbc244}
 .output{background:#151c23;border-top:1px solid #313b46;color:#d5e7ec}
 .output pre{max-height:510px}

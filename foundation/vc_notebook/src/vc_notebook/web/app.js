@@ -75,14 +75,17 @@ function updateExecUI() {
     for (const sec of $('document').querySelectorAll('section.cell.code')) {
         const idx = Number(sec.dataset.cellIndex);
         const isThis = running && busyCell === idx;
+        // A page redrawn with new output continues the wheel where the old one was.
+        if (isThis && !sec.classList.contains('running')) $('reader').style.setProperty('--spin', `-${Date.now() % 900}ms`);
         sec.classList.toggle('running', isThis);
         const btn = sec.querySelector('.cellRun');
         if (btn) {
             btn.disabled = running || !execEnvs.length;
-            btn.textContent = isThis ? 'Running…' : '▶ Run';
             sec.querySelector('.cellRunFrom').disabled = btn.disabled;
         }
     }
+    for (const section of $('document').querySelectorAll('.notebookSection'))
+        section.classList.toggle('busy', !!section.querySelector('.code.running'));
 }
 
 function wireCellRunButtons() {

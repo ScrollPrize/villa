@@ -33,7 +33,8 @@ python -m vc_notebook ./study --allow-exec --python "GPU=ssh://me@gpubox/home/me
 The path may name a script that sets up variables and ends in `exec python "$@"`. The machine needs Python and a
 login without a password. Cells start in its home directory, and the notebook and its outputs stay here.
 
-Each code cell has **Run** and **From here**. Output appears while the cell runs, **Stop** interrupts the cell and
+The environment bar stays above the page as it scrolls. Each code cell has **Run** and **From here**, and a wheel
+turns at the running cell and at the closed sections around it. Output appears while the cell runs, **Stop** interrupts the cell and
 keeps the variables, and **Restart** ends the kernel. Below the source the reader shows where the cell ran, when and
 for how long, and marks a cell that was edited since. To run a whole notebook in a new kernel without a browser:
 
