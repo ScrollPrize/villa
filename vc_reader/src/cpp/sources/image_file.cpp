@@ -1069,22 +1069,25 @@ Block ImageFile::region(std::int64_t pageIndex, const std::vector<PageSlice>& sl
     // (a whole-image read uses each segment once, so not through the decoded cache).
     if (!raw && layout.bits != 1 && segments.size() >= 16) {
         const std::size_t parts = std::min<std::size_t>(segments.size(), bulkPool().size() + 1);
-        std::atomic<std::size_t> encoded{0};
+        std::atomic<std::size_t> encoded{0}, blocks{0};
         bulkPool().parallel_for(parts, [&](std::size_t part) {
             auto own = openTiffHandle(opened.fd, location_);
             if (!TIFFSetSubDirectory(own.get(), tiff_->pages[std::size_t(pageIndex)])) throw ImageFormatError(location_ + ": cannot read a TIFF directory");
             if (layout.compression == COMPRESSION_JPEG && layout.photometric == PHOTOMETRIC_YCBCR) TIFFSetField(own.get(), TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
-            std::size_t mine = 0;
+            std::size_t mine = 0, done = 0;
             for (std::size_t k = part; k < segments.size(); k += parts) {
                 const auto& g = segments[k];
                 const auto o = overlap(g);
                 if (o[0] >= o[1] || o[2] >= o[3] || o[4] >= o[5]) continue;
                 const Block block = decode(own.get(), g, mine);
                 place(g, block.data.get());
+                ++done;
             }
             encoded += mine;
+            blocks += done;
         });
         bytesRead_ += encoded;
+        cache.decoded(blocks);
         return out;
     }
     for (const auto& g : segments) {
