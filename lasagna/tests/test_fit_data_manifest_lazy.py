@@ -223,6 +223,41 @@ class FitDataManifestLazyTests(unittest.TestCase):
 			self.assertEqual(params["scaledown"], 4.0)
 			self.assertEqual(params["volume_extent_fullres"], (32, 48, 64))
 
+	def test_legacy_manifest_open_error_names_the_group_error(self) -> None:
+		# A manifest without base_shape_zyx opens a zarr to infer the extent. When the
+		# array's channel layout does not match the manifest (written with --no-pred-dt,
+		# read with a manifest naming pred_dt), the last line must carry the layout message.
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = _write_manifest(
+				root,
+				groups={
+					"surface": {
+						"zarr": "normals.zarr",
+						"scaledown": 0,
+						"channels": ["cos", "grad_mag", "nx", "ny", "pred_dt"],
+					},
+				},
+				umbilicus_json=None,
+			)
+			d = json.loads(manifest.read_text(encoding="utf-8"))
+			del d["base_shape_zyx"]
+			manifest.write_text(json.dumps(d) + "\n", encoding="utf-8")
+
+			class _Arr:
+				shape = (5, 8, 8, 8)
+				attrs = {"preprocess_params": {"channels": ["cos", "grad_mag", "nx", "ny", "normal_valid"]}}
+
+			with mock.patch.object(fit_data, "open_zarr", return_value=_Arr()):
+				with self.assertRaises(ValueError) as cm:
+					fit_data.get_preprocessed_params(str(manifest))
+
+			cause = cm.exception.__cause__
+			self.assertIsNotNone(cause)
+			self.assertIn("could not open any zarr group", str(cm.exception))
+			self.assertIn("written with channels", str(cause))
+			self.assertIn(str(cause), str(cm.exception))
+
 	def test_opened_zarr_shape_is_checked_against_manifest(self) -> None:
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
