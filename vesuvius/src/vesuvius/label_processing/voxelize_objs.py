@@ -362,7 +362,14 @@ def _nearest_in_tile(xyz, depth, height, width, z_start, z_stop):
     return ids[:found][order], distances[:found][order], rows[:found][order]
 
 
-def _sampling_blocks(grid, max_edge=0.0):
+def _block_reduce(values, reduce, size=8):
+    """Reduce the two leading axes of ``values`` over blocks of ``size`` rows and columns."""
+    for axis in (0, 1):
+        values = reduce.reduceat(values, np.arange(0, values.shape[axis], size), axis=axis)
+    return values
+
+
+def _sampling_blocks(grid, max_edge=0.0, low=None, high=None):
     """Blocks of cells to sample, as (first row, first column, rows, columns, steps per cell),
     with the number of stretched cells and of cells left out.
 
@@ -370,37 +377,52 @@ def _sampling_blocks(grid, max_edge=0.0):
     whole surface is fine while its edges are alike. A few edges that jump across a gap would
     make it thousands of times too dense everywhere, so then every block gets its own.
     Cells with an edge longer than ``max_edge`` voxels are left out when it is positive.
+    Blocks that cannot reach the box from ``low`` to ``high`` (XYZ) are dropped.
     """
-    lengths = [np.linalg.norm(np.diff(grid, axis=axis), axis=-1) for axis in (0, 1)]
-    cells = np.stack([np.fmax(lengths[0][:, :-1], lengths[0][:, 1:]),
-                      np.fmax(lengths[1][:-1], lengths[1][1:])])
-    # A missing vertex at one corner leaves the opposite edges of the cell finite.
-    finite = [length[np.isfinite(length)] for length in lengths]
-    longest = [float(length.max()) if length.size else 0.0 for length in finite]
-    steps = [max(1, int(math.ceil(length * 4))) for length in longest]
-    edges = np.concatenate(finite)
-    typical = float(np.median(edges)) if edges.size else 0.0
-    rows, cols = cells.shape[1:]
-    if not (0 < max_edge < max(longest)) and max(longest) <= 8 * max(typical, 1.0):
-        return [(0, 0, rows, cols, steps[0], steps[1])], 0, 0
-    cells = np.nan_to_num(cells)
-    left_out = np.zeros((rows, cols), dtype=bool)
-    if max_edge > 0:
-        left_out = cells.max(axis=0) > max_edge
+    rows, cols = grid.shape[0] - 1, grid.shape[1] - 1
+    cells, longest, some_edges = [], [], []
+    for axis in (0, 1):
+        length = np.linalg.norm(np.diff(grid, axis=axis), axis=-1)
+        length[~np.isfinite(length)] = 0  # a missing vertex leaves the opposite edges finite
+        longest.append(float(length.max()))
+        some = length[::max(1, length.shape[0] // 2048), ::max(1, length.shape[1] // 2048)]
+        some_edges.append(some[some > 0])
+        cells.append(np.maximum(length[:, :-1], length[:, 1:]) if axis == 0
+                     else np.maximum(length[:-1], length[1:]))
+    some_edges = np.concatenate(some_edges)
+    limit = 8 * max(float(np.median(some_edges)) if some_edges.size else 0.0, 1.0)
+    if not (0 < max_edge < max(longest)) and max(longest) <= limit:
+        return [(0, 0, rows, cols, *(max(1, int(math.ceil(length * 4))) for length in longest))], 0, 0
+
+    cell_longest = np.maximum(*cells)
+    left_out = cell_longest > max_edge if max_edge > 0 else np.zeros((rows, cols), dtype=bool)
+    peaks = [_block_reduce(edges, np.maximum) for edges in cells]
+    keep = np.maximum(*peaks) > 0
+    if low is not None:
+        # Vertices of the block and of the blocks around it hold every bicubic control point.
+        mins = _block_reduce(np.where(np.isfinite(grid), grid, np.inf), np.minimum)
+        maxs = _block_reduce(np.where(np.isfinite(grid), grid, -np.inf), np.maximum)
+        padding = ((1, 1), (1, 1), (0, 0))
+        mins, maxs = np.pad(mins, padding, constant_values=np.inf), np.pad(maxs, padding, constant_values=-np.inf)
+        shifts = [np.s_[a:mins.shape[0] - 2 + a, b:mins.shape[1] - 2 + b] for a in range(3) for b in range(3)]
+        near_low = np.minimum.reduce([mins[shift] for shift in shifts])
+        near_high = np.maximum.reduce([maxs[shift] for shift in shifts])
+        with np.errstate(invalid="ignore"):
+            margin = (near_high - near_low) / 2 + 1
+            reaches = ((near_high + margin >= low) & (near_low - margin <= high)).all(axis=-1)
+        keep &= reaches[:keep.shape[0], :keep.shape[1]]
+    alike = (np.maximum(*peaks) <= limit) & ~_block_reduce(left_out, np.logical_or)
     blocks = []
-    for row in range(0, rows, 8):
-        for col in range(0, cols, 8):
-            block = cells[:, row:row + 8, col:col + 8]
-            alike = block.max() <= 8 * max(typical, 1.0) and not left_out[row:row + 8, col:col + 8].any()
-            size = 8 if alike else 1
-            for r in range(row, min(row + 8, rows), size):
-                for c in range(col, min(col + 8, cols), size):
-                    part = cells[:, r:min(r + size, row + 8), c:min(c + size, col + 8)]
-                    if part.max() > 0 and not (size == 1 and left_out[r, c]):
-                        blocks.append((r, c, *part.shape[1:],
-                                       *(max(1, int(math.ceil(float(p.max()) * 4))) for p in part)))
-    stretched = int((cells.max(axis=0) > 8 * max(typical, 1.0)).sum())
-    return blocks, stretched, int(left_out.sum())
+    for r, c in np.argwhere(keep & alike).tolist():
+        blocks.append((8 * r, 8 * c, min(8, rows - 8 * r), min(8, cols - 8 * c),
+                       *(max(1, int(math.ceil(float(peak[r, c]) * 4))) for peak in peaks)))
+    for r, c in np.argwhere(keep & ~alike).tolist():
+        for row in range(8 * r, min(8 * r + 8, rows)):
+            for col in range(8 * c, min(8 * c + 8, cols)):
+                if cell_longest[row, col] > 0 and not left_out[row, col]:
+                    blocks.append((row, col, 1, 1, *(max(1, int(math.ceil(float(edges[row, col]) * 4)))
+                                                     for edges in cells)))
+    return blocks, int((cell_longest > limit).sum()), int(left_out.sum())
 
 
 def _voxels_per_slice(surface_path, transform_info, spatial_shape):
@@ -411,10 +433,15 @@ def _voxels_per_slice(surface_path, transform_info, spatial_shape):
     grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
     if min(surface.shape) < 2:
         return np.zeros(depth)
-    area = np.linalg.norm(np.cross(grid[1:, 1:] - grid[:-1, :-1], grid[1:, :-1] - grid[:-1, 1:]), axis=-1) / 2
-    x, y, z = np.moveaxis((grid[1:, 1:] + grid[:-1, :-1]) / 2, -1, 0)
-    inside = (x >= 0) & (x < width) & (y >= 0) & (y < height) & (z >= 0) & (z < depth) & np.isfinite(area)
-    return np.bincount(z[inside].astype(np.int64), weights=area[inside], minlength=depth)
+    filled = np.zeros(depth)
+    for row in range(0, len(grid) - 1, 64):  # a whole-scroll surface has tens of millions of cells
+        part = grid[row:row + 65]
+        area = np.linalg.norm(np.cross(part[1:, 1:] - part[:-1, :-1], part[1:, :-1] - part[:-1, 1:]), axis=-1) / 2
+        x, y, z = np.moveaxis((part[1:, 1:] + part[:-1, :-1]) / 2, -1, 0)
+        inside = ((x >= 0) & (x < width) & (y >= 0) & (y < height) & (z >= 0) & (z < depth)
+                  & np.isfinite(area))
+        filled += np.bincount(z[inside].astype(np.int64), weights=area[inside], minlength=depth)
+    return filled
 
 
 def process_surface(surface_path, include_normals, include_surface_frame,
@@ -443,7 +470,8 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     # when an affine translates the sentinel into the output volume.
     grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
     grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
-    blocks, stretched, left_out = _sampling_blocks(grid, max_edge)
+    blocks, stretched, left_out = _sampling_blocks(
+        grid, max_edge, (0, 0, z_start), (shape[2], shape[1], z_stop))
     if stretched and z_start == 0:
         print(f"{surface_path}: {stretched} cells have edges over 8 times the median and may join "
               f"vertices across a gap; --max_edge left out {left_out}", flush=True)
@@ -462,8 +490,8 @@ def process_surface(surface_path, include_normals, include_surface_frame,
 
     def sample_tile(start):
         (row, col, rows, cols, row_steps, col_steps), row_start, col_start = start
-        if outside(row + row_start / row_steps, row + (row_start + 255) / row_steps,
-                   col + col_start / col_steps, col + (col_start + 255) / col_steps):
+        if outside(row + row_start / row_steps, row + min(rows, (row_start + 255) / row_steps),
+                   col + col_start / col_steps, col + min(cols, (col_start + 255) / col_steps)):
             return None
         rows, cols = np.meshgrid(
             np.arange(row_start, min(row_start + 256, rows * row_steps + 1), dtype=np.float32) / row_steps + row,
@@ -489,12 +517,20 @@ def process_surface(surface_path, include_normals, include_surface_frame,
                 frame = np.stack((tangent, bitangent, normal), axis=1)
         return ids, distances, normal, frame
 
-    blocks = [block for block in blocks
-              if not outside(block[0], block[0] + block[2], block[1], block[1] + block[3])]
-    starts = ((block, row_start, col_start) for block in blocks
-              for row_start in range(0, block[2] * block[4] + 1, 256)
-              for col_start in range(0, block[3] * block[5] + 1, 256))
-    parts = [part for part in map_tiles(sample_tile, starts) if part is not None]
+    def tile_starts():
+        for block in blocks:
+            row, col, rows, cols, row_steps, col_steps = block
+            # Groups of tiles first: most of a large surface can lie outside.
+            for group_row in range(0, rows * row_steps + 1, 4096):
+                for group_col in range(0, cols * col_steps + 1, 4096):
+                    if outside(row + group_row / row_steps, row + min(rows, (group_row + 4095) / row_steps),
+                               col + group_col / col_steps, col + min(cols, (group_col + 4095) / col_steps)):
+                        continue
+                    for row_start in range(group_row, min(group_row + 4096, rows * row_steps + 1), 256):
+                        for col_start in range(group_col, min(group_col + 4096, cols * col_steps + 1), 256):
+                            yield block, row_start, col_start
+
+    parts = [part for part in map_tiles(sample_tile, tile_starts()) if part is not None]
     if not parts:
         return empty
 
