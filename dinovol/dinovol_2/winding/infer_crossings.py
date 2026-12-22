@@ -50,8 +50,9 @@ class Classifier:
                 raise SystemExit(f'{run}: heads {tuple(saved["heads"])} differ from the crossings\' {heads}')
             self.class_names = tuple(saved['classes'])
             self.masks, self.models = trained_heads(saved, device)
-            features = json.loads((Path(saved['settings']['features'][0]) / 'settings.json').read_text())
-            self.kind, self.window = 'pools', features['window']
+            stated = saved['settings']['features']  # re-saved weights list their feature directories
+            features = json.loads((Path(stated[0] if isinstance(stated, list) else stated) / 'settings.json').read_text())
+            self.kind, self.window, self.embedding = 'pools', features['window'], features['embedding']
         else:
             from dinovol_2.winding.train_stream import trained_model
             s, self.model = trained_model(run, len(heads), len(classes), device)
@@ -175,7 +176,8 @@ def main(argv=None):
                           classified=int(done), predicted={c: int((predicted == k).sum()) for k, c in enumerate(CLASSES)},
                           seconds_open=round(opened - started, 1), seconds_stream=round(seconds, 1),
                           crossings_per_second=round(done / max(seconds, 1e-9)),
-                          seconds_waiting_for_features=round(waiting, 1), seconds_classifying=round(gpu, 1))), flush=True)
+                          seconds_waiting_for_features=round(waiting, 1), seconds_classifying=round(gpu, 1),
+                          stream_device_seconds=[round(x, 1) for x in getattr(stream, "device_seconds", ())])), flush=True)
 
 
 if __name__ == '__main__':
