@@ -173,6 +173,26 @@ def _runs(entry, meta):
                  images=images, window=meta.get("window", {})) for key, images in groups.items()]
 
 
+def _summary_error(path):
+    """Check the visible first Markdown cell, excluding later sections and code."""
+    if path.suffix.lower() == ".ipynb":
+        cells = read_notebook(path)["cells"]
+        first = cells[0] if cells else {}
+        text = "".join(first.get("source", "")) if first.get("cell_type") == "markdown" else ""
+    else:
+        text = path.read_text(encoding="utf-8")
+    lines = iter(text.splitlines())
+    heading = next((line for line in lines if line.strip() and not line.startswith("# ")), "")
+    if heading.strip() != "## Summary":
+        return "expected ## Summary after the optional title"
+    fields = ("Hypothesis", "Measurement", "Result", "Interpretation")
+    for field in fields:
+        line = next((line for line in lines if line.strip()), "")
+        label = f"**{field}.**"
+        if not line.startswith(label) or not line[len(label):].strip():
+            return f"expected a nonempty {field} paragraph in ## Summary"
+
+
 class Library:
     """A snapshot. Large comparison data and pixel buffers are loaded on demand."""
 
@@ -186,6 +206,7 @@ class Library:
         self.runs = {}
         self.files = set()
         top = metadata(self.root / native.page) if native.page else {}
+        self.require_summary = top.get("require_summary") is True
         self.entries = {}
         self._moved = {}
         experiments = native.experiments
@@ -379,7 +400,11 @@ class Library:
             with os.scandir(textures) as entries:
                 available = {f.name for f in entries if not f.name.startswith(".") and f.is_file(follow_symlinks=False)}
         for page in sorted(self.pages):
-            if page.endswith(".ipynb"):
+            if self.require_summary:
+                error = _summary_error(asset(self.root, page))
+                if error:
+                    errors.append(f"{page}: {error}")
+            elif page.endswith(".ipynb"):
                 metadata(asset(self.root, page))
         slow = defaultdict(list)
         for name in sorted(self.files):

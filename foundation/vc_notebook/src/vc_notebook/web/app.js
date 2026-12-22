@@ -376,6 +376,58 @@ function filterIndex() {
     }
 }
 
+// Keep code inputs and outputs together. Markdown files arrive as one cell,
+// so first split at rendered headings (never at text inside code fences).
+function foldSections(doc, expanded) {
+    if (doc.querySelector('.markdown > h2')?.id !== 'summary') return;
+    for (const cell of doc.querySelectorAll(':scope > .markdown')) {
+        let part = cell;
+        for (const node of [...cell.childNodes]) {
+            if (node.matches?.('h2:not(#summary), h3') && node !== cell.firstElementChild) {
+                const next = cell.cloneNode(false);
+                next.dataset.cell = cell.dataset.cell + '-' + node.id;
+                part.after(next);
+                part = next;
+            }
+            if (part !== cell) part.append(node);
+        }
+    }
+    let section, group;
+    for (const cell of [...doc.children]) {
+        const heading = cell.matches('.markdown') && cell.firstElementChild;
+        if (heading && heading.matches('h2:not(#summary), h3')) {
+            const details = document.createElement('details');
+            details.className = 'notebookSection';
+            details.dataset.cell = cell.dataset.cell;
+            details.open = expanded.has(heading.id);
+            const summary = document.createElement('summary');
+            summary.append(heading);
+            details.append(summary);
+            if (heading.tagName === 'H2') section = null;
+            if (section) section.append(details);
+            else cell.before(details);
+            if (heading.tagName === 'H2') section = details;
+            group = details;
+        }
+        if (group) group.append(cell);
+    }
+}
+
+function revealHeading(hash) {
+    const target = $(decodeURIComponent(hash.slice(1)));
+    if (!target || !$('document').contains(target)) return;
+    for (let d = target.closest('details'); d; d = d.parentElement.closest('details')) d.open = true;
+    return target;
+}
+
+// Open ancestors before the browser (or the offline reader) follows a
+// fragment, including repeated clicks on the currently selected heading.
+document.addEventListener('click', event => {
+    const href = event.target.closest('a')?.getAttribute('href');
+    if (href?.startsWith('#') && !href.startsWith('#/')) revealHeading(href);
+}, true);
+if (!saved) window.addEventListener('hashchange', () => revealHeading(location.hash)?.scrollIntoView());
+
 async function renderPage(refresh = false) {
     const doc = $('document');
     const old = [...doc.children].find(el => el.getBoundingClientRect().bottom >= 0);
@@ -400,7 +452,9 @@ async function renderPage(refresh = false) {
     $('live').textContent = file ? (page.endsWith('.ipynb') ? file.count + ' saved cells' : 'Markdown') : 'Index';
     if (file) {
         // The server escapes code, disables raw HTML, and sanitizes rich outputs.
+        const expanded = new Set([...doc.querySelectorAll('details[open] > summary > [id]')].map(h => h.id));
         doc.innerHTML = file.html;
+        foldSections(doc, expanded);
         for (const a of doc.querySelectorAll('a')) {
             // Notebook links should also work on a different local preview port.
             if (a.hostname === '127.0.0.1' && a.port === '8624' && ['/view','/notebook','/blind'].includes(a.pathname))
@@ -414,6 +468,7 @@ async function renderPage(refresh = false) {
             if (table.querySelector('img')) table.className = 'plates';
         }
         for (const heading of file.toc) {
+            if (heading.level === 'h3' && $(heading.id)?.closest('.notebookSection')) continue;
             const a = link(heading.title, '#' + heading.id);
             a.className = heading.level;
             $('headings').append(a);
@@ -453,7 +508,7 @@ async function renderPage(refresh = false) {
         if (next) window.scrollBy(0, next.getBoundingClientRect().top - top);
         $('live').textContent += ' · updated';
     } else if (here.hash) {
-        $(decodeURIComponent(here.hash.slice(1)))?.scrollIntoView();
+        revealHeading(here.hash)?.scrollIntoView();
     }
 }
 

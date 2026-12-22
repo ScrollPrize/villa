@@ -27,6 +27,27 @@ def markdown(source):
     return dict(id="heading", cell_type="markdown", metadata={}, source=source)
 
 
+def test_required_study_summaries(tmp_path):
+    fields = ["Hypothesis", "Measurement", "Result", "Interpretation"]
+    text = "# Study\n\n## Summary\n\n" + "\n\n".join(f"**{f}.** Some text." for f in fields)
+    book(tmp_path / "NOTEBOOK.ipynb", metadata={"require_summary": True}, cells=[markdown(text)])
+    page = tmp_path / "experiments" / "sample" / "experiment.ipynb"
+    book(page, cells=[markdown(text.splitlines(True))])
+    note = tmp_path / "notes" / "example.md"
+    note.parent.mkdir()
+    note.write_text(text)
+    notebook.validate(tmp_path)
+    for field in fields:
+        empty = text.replace(f"**{field}.** Some text.", f"**{field}.** ")
+        book(page, cells=[markdown(empty), markdown("## Details\n" + text)])
+        with pytest.raises(ValueError, match="experiment.ipynb.*" + field):
+            notebook.validate(tmp_path)
+    book(page, cells=[markdown(text)])
+    note.write_text("# No summary")
+    with pytest.raises(ValueError, match="example.md.*Summary"):
+        notebook.validate(tmp_path)
+
+
 
 
 def gray(path):

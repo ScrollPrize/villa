@@ -160,6 +160,12 @@ article{min-width:0;font-size:16px;line-height:1.7;overflow-wrap:anywhere}
 article h1{font-size:clamp(26px,2.5vw,38px);font-weight:620;line-height:1.2;letter-spacing:-.035em;margin-bottom:18px}
 article h2{font-size:23px;letter-spacing:-.025em;line-height:1.32;margin:35px 0 12px;scroll-margin:18px}
 article h3{font-size:18px;margin:24px 0 10px;scroll-margin:18px}
+article .notebookSection{border-top:1px solid var(--edge)}
+article .notebookSection summary{padding:13px 4px;cursor:pointer;color:var(--accent)}
+article .notebookSection summary:hover{background:var(--panel)}
+article .notebookSection summary :is(h2,h3){display:inline;margin:0 0 0 6px;color:var(--text);font-size:18px}
+article .notebookSection summary h3{font-size:16px;font-weight:550}
+article .notebookSection .notebookSection{margin-left:14px}
 article p,article ol,article ul{margin:12px 0;color:#cdd5dd;max-width:90ch}
 article li{margin-bottom:8px}
 article li>p{margin:0}

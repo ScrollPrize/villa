@@ -80,6 +80,32 @@ purpose, preserve its output, and link the CSV or JSON used in the analysis. The
 syntax highlighting, tables, raster attachments, text, errors and saved plots. Raw HTML and
 JavaScript outputs cannot run. For inline images, use relative links to PNGs.
 
+To show only a summary when a notebook opens, make `## Summary` the first level-two heading.
+Start each later section with `##` at the beginning of a Markdown cell. Use `###` at the
+start of a cell for a nested section. The reader collapses these groups, including their
+code and outputs. Heading links open the relevant groups. An open page keeps its expanded
+sections when the notebook is saved. The same headings work within a Markdown file.
+
+Set `metadata.vc_tomography.require_summary` to `true` in the study's top notebook to require
+a four-part summary on every published page, including the index and Markdown notes.
+`--check` then requires the following opening in the first Markdown cell or file.
+The title is optional. Write each field on one source line and separate paragraphs with blank lines.
+
+```markdown
+# Experiment title
+
+## Summary
+
+**Hypothesis.** State the prediction and why it matters.
+
+**Measurement.** Identify the comparison, reference, metric and any decision threshold.
+
+**Result.** Report what changed and by how much.
+
+**Interpretation.** Explain whether the evidence supports the hypothesis and what remains uncertain.
+```
+
+For an unfinished test, state which results are missing and what cannot yet be concluded.
 
 A single directory with an `.ipynb`, `.md` or just images works too. Preferred page names in
 order are `NOTEBOOK.ipynb`, `experiment.ipynb`, other notebooks, `README.md` and other Markdown.
