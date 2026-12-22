@@ -640,7 +640,7 @@ def stitch_tiles_volume(
 ) -> dict[str, object]:
     """End-to-end tiled stitching: Z_2 sign-sync -> continuous offset sync -> taper blend -> ONE global align.
 
-    Last, whole sets of overlapping tiles are mirrored to the direction most of their tiles were written in.
+    Last, whole sets of connected tiles are mirrored to the direction most of their tiles were written in.
 
     Each tile dict contains `origin_96_zyx`, `phi_96`, `band_96`, and optional `Q_96` `(5, D, H, W)`.
     Returns stitched `phi_96_aligned`, `band_96`, optional `Q_96`, `origin_96_zyx`, `signs`, `offsets`, and stats.
@@ -656,13 +656,13 @@ def stitch_tiles_volume(
         umbilicus_96_yx=umbilicus_96_yx,
         branch_cut_angle_rad=branch_cut_angle_rad,
     )
-    # The blend mixes every voxel of an overlap, so tiles that overlap at all have to turn together
+    # Every voxel of a tile is written, so tiles that overlap or only touch have to turn together
     boxes = [(tuple(int(v) for v in t["origin_96_zyx"]), t["phi_96"].shape) for t in tiles]
     links = [
         (i, j)
         for i in range(len(tiles))
         for j in range(i + 1, len(tiles))
-        if _tile_overlap_slices(*boxes[i], *boxes[j], min_size=1) is not None
+        if _tile_overlap_slices(*boxes[i], *boxes[j], min_size=0) is not None
     ]
     flips, orient_stats = _tile_set_flips(signs, _linked_tiles(len(tiles), links))
     z2_stats.update(orient_stats)

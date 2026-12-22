@@ -118,15 +118,15 @@ def _reblend(tiles, out):
         w = tiled_stitch._raised_cosine_taper_3d(t["phi_96"].shape, margin=4) + 1e-4
         num[box] += w * (s * t["phi_96"] + o)
         den[box] += w
-    return num / den - out["c_global"]
+    return num / np.maximum(den, 1e-12) - out["c_global"]
 
 
 @pytest.mark.parametrize("shift", [0, 3])
-@pytest.mark.parametrize("move, turned", [(0, True), (-14, True), (-16, False)])
-def test_stitch_turns_overlapping_tiles_together(monkeypatch, shift, move, turned):
+@pytest.mark.parametrize("move, turned", [(0, True), (-14, True), (-16, True), (-17, False)])
+def test_stitch_turns_connected_tiles_together(monkeypatch, shift, move, turned):
     # Tile 0 shares neither band nor foreground with tile 1, so nothing in the solve ties it to the others, which turn to
-    # the way most of them were written. The blend still mixes the voxels of their overlap, 16 wide or moved to 2, so
-    # tile 0 turns with them whether their phases agree there or not. Without an overlap it stays as written.
+    # the way most of them were written. The output still joins them, over an overlap 16 or 2 voxels wide or where their
+    # faces touch, so tile 0 turns with them whether their phases agree there or not. Behind a gap it stays as written.
     raw = [1, 1, -1, -1, -1]
     tiles, _ = _ramp_tiles(raw, cut=(1,))
     tiles[0]["phi_96"] = tiles[0]["phi_96"] + np.float32(shift)
@@ -139,7 +139,7 @@ def test_stitch_turns_overlapping_tiles_together(monkeypatch, shift, move, turne
     assert out["signs"].tolist() == [-1 if turned else 1, -1, 1, 1, 1]
     flip = np.full(out["phi_96_aligned"].shape, -1)
     if not turned:
-        flip[:, :, :36] = 1
+        flip[:, :, : 20 - move] = 1
     assert np.array_equal(out["phi_96_aligned"], flip * solved["phi_96_aligned"])
     assert _reblend(tiles, out) == pytest.approx(out["phi_96_aligned"], abs=1e-4)
 

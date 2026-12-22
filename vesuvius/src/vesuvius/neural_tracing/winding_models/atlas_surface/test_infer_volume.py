@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 from pathlib import Path
 
 import numpy as np
@@ -948,14 +949,59 @@ def test_stage2_turns_tiles_with_a_thin_contact_together(tmp_path, monkeypatch, 
         assert np.abs(written(out, t) - flip * written(solved, t)).max() < 1e-5
 
 
-def test_stage2_turns_tiles_together_across_a_narrow_overlap(tmp_path):
-    # the overlap is 2 voxels at half resolution, less than the solve looks at, but the writer blends it
+@pytest.mark.parametrize("overlap, sets", [(4, 1), (0, 1), (-2, 3)])
+def test_stage2_turns_tiles_that_touch_together(tmp_path, overlap, sets):
+    # Tiles that overlap by 2 voxels at half resolution, less than the solve looks at, that only touch, or that leave a gap
+    # of one voxel. The writer joins the first two, so there the tiles have to turn together.
     phi = 0.1 * np.broadcast_to(np.arange(96), (96, 96, 96)).astype(np.float32)
     band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
     specs = []
     for t, s in enumerate([1, -1, 1]):
         IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", s * phi, band, np.ones(phi.shape, bool))
-        specs.append(IV.TileSpec(idx=t, grid_zyx=(0, 0, t), origin_zyx=(0, 0, 188 * t), valid_shape_zyx=(192, 192, 192)))
-    out = IV.run_stage2_phase_sync(specs, tmp_path, side=192, overlap=4, umbilicus_yx=(96.0, 1e5), sync_workers=1)
-    assert out["z2_stats"]["edges"] == 0 and out["z2_stats"]["tile_sets"] == 1
-    assert len(set(out["signs"].values())) == 1
+        specs.append(IV.TileSpec(idx=t, grid_zyx=(0, 0, t), origin_zyx=(0, 0, (192 - overlap) * t), valid_shape_zyx=(192, 192, 192)))
+    out = IV.run_stage2_phase_sync(specs, tmp_path, side=192, overlap=overlap, umbilicus_yx=(96.0, 1e5), sync_workers=1)
+    assert out["z2_stats"]["edges"] == 0 and out["z2_stats"]["tile_sets"] == sets
+    assert list(out["signs"].values()) == ([1, 1, 1] if sets == 1 else [1, -1, 1])
+
+
+def test_sheet_graph_keeps_the_signs_of_the_solve(tmp_path, monkeypatch):
+    # A row of tiles along y with the sheets across x, and one verso fiber along y that lies 0.4138 wraps before its sheet.
+    # The graph moves the fiber along the growing phase, so with the turned signs it would miss that sheet.
+    from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_sync as SGS
+
+    s2, step, raw = 96, 77, [1, -1, -1, -1]
+    (tmp_path / "tiles").mkdir()
+    phi = 0.1 * np.broadcast_to(np.arange(s2), (s2, s2, s2)).astype(np.float32)
+    band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.12) ** 2) * 255.0
+    specs = []
+    for t, s in enumerate(raw):
+        IV._save_phase_tile(tmp_path / "tiles" / f"t{t:07d}.bin", s * phi, band, np.ones(phi.shape, bool))
+        specs.append(IV.TileSpec(idx=t, grid_zyx=(0, t, 0), origin_zyx=(0, 2 * step * t, 0), valid_shape_zyx=(192, 192, 192)))
+    shape = (192, 192 + 2 * step * 3, 192)
+    q = np.zeros((5, *(v // 2 for v in shape)), dtype=np.int8)
+    q[:2] = -42  # the normal points along x
+    ZarrWriter.create(str(tmp_path / "Q"), shape=q.shape, chunks=q.shape, dtype="int8", version=2, overwrite=True)[:] = q
+    y = np.arange(8, q.shape[2] - 8, 0.5)
+    fiber = 8.0 * np.stack([np.full(y.shape, 40 - 4.138), y, np.full(y.shape, 48.0)], axis=-1) + 3.5  # x, y, z at scale 0
+    con = sqlite3.connect(tmp_path / "fibers.afv")
+    con.execute("CREATE TABLE fibers (id INTEGER, family TEXT, min_z REAL, max_z REAL, length REAL)")
+    con.execute("CREATE TABLE blocks (fiber_id INTEGER, first_segment INTEGER, points BLOB)")
+    con.execute("INSERT INTO fibers VALUES (1, 'V', ?, ?, 2500.0)", (fiber[0, 2], fiber[0, 2]))
+    con.execute("INSERT INTO blocks VALUES (1, 0, ?)", (fiber.astype(np.float64).tobytes(),))
+    con.commit()
+    con.close()
+
+    def run(name):
+        sync = IV.run_stage2_phase_sync(specs, tmp_path / "tiles", side=192, overlap=38, umbilicus_yx=(1e5, 96.0), sync_workers=1)
+        stats = SGS.reconstruct_sheet_graph_phase_zarr(
+            specs, sync, tmp_path / "tiles", tmp_path / "Q", tmp_path / name, vol_shape=shape, side=192, overlap=38,
+            umbilicus_yx=(1e5, 96.0), afv_path=tmp_path / "fibers.afv", work_dir=tmp_path / f"{name}_work", workers=1,
+        )
+        return sync, stats, np.asarray(open_zarr(str(tmp_path / name))[:])
+
+    sync, stats, phase = run("turned")
+    assert list(sync["signs"].values()) == [-1, 1, 1, 1] and list(sync["solved_signs"].values()) == raw
+    monkeypatch.setattr(IV, "_tile_set_flips", lambda signs, sets, radial=None: (np.ones(len(signs), np.int8), {}))
+    _, stats_solved, phase_solved = run("solved")
+    assert stats["afv_V_stars"] == stats_solved["afv_V_stars"] > 0
+    assert np.ptp(phase) > 8 and np.array_equal(phase, phase_solved)
