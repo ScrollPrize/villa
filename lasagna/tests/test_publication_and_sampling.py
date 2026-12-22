@@ -21,6 +21,10 @@ from lasagna import snap_offset_surface as cli
 from test_offset_ct_snap import world, args, grid, gap_fit, block, ORG
 from test_review_contract import SECRETS
 
+# The child processes are started by path, so they must not depend on pytest's working directory.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CLI_SCRIPT = str(REPO_ROOT / 'lasagna' / 'snap_offset_surface.py')
+
 
 def test_real_http_error_body_does_not_echo_credentials(world):
     requests = []
@@ -41,7 +45,7 @@ def test_real_http_error_body_does_not_echo_credentials(world):
     try:
         remote = (f'http://user:{SECRETS[1]}@127.0.0.1:{server.server_port}/'
                   f'{SECRETS[3]}?token={SECRETS[0]}#{SECRETS[2]}')
-        child = subprocess.Popen([sys.executable, '-B', 'lasagna/snap_offset_surface.py',
+        child = subprocess.Popen([sys.executable, '-B', CLI_SCRIPT,
                                   *args(world, ct=remote)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = child.communicate(timeout=20)
         assert child.returncode == 3 and requests
@@ -77,7 +81,7 @@ def test_real_http_success_keeps_private_locator_out_of_all_shareable_outputs(wo
     child = None
     try:
         remote = f'http://user:{SECRETS[1]}@127.0.0.1:{server.server_port}/{SECRETS[3]}?token={SECRETS[0]}#{SECRETS[2]}'
-        child = subprocess.Popen([sys.executable,'-B','lasagna/snap_offset_surface.py',*args(world,ct=remote)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        child = subprocess.Popen([sys.executable,'-B',CLI_SCRIPT,*args(world,ct=remote)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         stdout,stderr = child.communicate(timeout=20)
         assert child.returncode==0 and requests, stderr.decode()
         out = world['tmp']/'out.tifxyz'
@@ -128,7 +132,7 @@ else:
 cli.write_surface(Path(destination),*small_output())
 '''
     env = os.environ.copy()
-    python_paths = ['lasagna/tests', 'lasagna', '.']
+    python_paths = [str(REPO_ROOT / 'lasagna' / 'tests'), str(REPO_ROOT / 'lasagna'), str(REPO_ROOT)]
     if env.get('PYTHONPATH'):
         python_paths.append(env['PYTHONPATH'])
     env['PYTHONPATH'] = os.pathsep.join(python_paths)
