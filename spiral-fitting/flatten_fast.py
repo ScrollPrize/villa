@@ -20,6 +20,11 @@ output geometry is never taken from a decimated mesh. A level of 1 solves at ful
     drift by itself. aniso starts from one median row step and one median column step; grid is lasagna's own
     start (grid index x mean edge, one scale for rows and columns).
 
+  * --config defaults to lasagna/configs/flatten_fast_nofilter_nosnap_reledge.json: the edge term scores each
+    edge by its relative error (flatten_edge_step_error = relative) and the periodic UV renorm is off, so the
+    long row intervals at tears do not dominate the solve on tall meshes. flatten_fast_nofilter_nosnap.json is
+    the former default (absolute edge error, renorm every 500 steps).
+
   * the concat's half_in / half_out channels (half_thickness.py), when it has them, are carried to the output:
     interpolated with the rasteriser's xyz weights over valid (!= -1) source values only, -1 where none.
 
@@ -40,6 +45,7 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LASAGNA = os.path.normpath(os.path.join(HERE, '..', 'lasagna'))
+DEFAULT_CONFIG = os.path.join(LASAGNA, 'configs', 'flatten_fast_nofilter_nosnap_reledge.json')
 for p in (HERE, LASAGNA):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -309,7 +315,7 @@ def main():
     ap.add_argument('out', nargs='?', default=None, help='default CONCAT_flat')
     ap.add_argument('--levels', default='8,4,2', help='comma list of decimation factors, coarse to fine')
     ap.add_argument('--steps-scale', default='1,0.5,0.3', help='comma list (one per level) scaling the stage steps')
-    ap.add_argument('--config', default=os.path.join(LASAGNA, 'configs', 'flatten_fast_nofilter_nosnap.json'))
+    ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--configs', default=None, help='comma list of per-level configs (overrides --config)')
     ap.add_argument('--init', choices=('grid', 'aniso', 'profile'), default='profile')
     ap.add_argument('--device', default='cuda')

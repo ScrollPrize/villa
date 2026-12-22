@@ -37,3 +37,12 @@ def test_interval_without_valid_edges_takes_the_median():
     rs, cc = flatten_fast.edge_profiles(xyz, valid)
     assert not cc.isnan().any() and cc[19] == cc[20]
     assert abs(float(cc[5]) - float(cs[5])) < 1e-4
+
+
+def test_default_config_uses_the_relative_edge_error_without_renorm():
+    import json
+    with open(flatten_fast.DEFAULT_CONFIG) as fh:
+        cfg = json.load(fh)
+    for stage in cfg['stages']:
+        assert stage['args']['flatten_edge_step_error'] == 'relative'
+        assert 'flatten_renorm_interval' not in stage['args']
