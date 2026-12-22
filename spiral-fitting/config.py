@@ -18,6 +18,82 @@ def filter_known_config_keys(values, allowed, *, label, warn=print):
     return {key: value for key, value in values.items() if key in allowed}
 
 
+def validate_flow_coarse_scale_factor(value) -> int:
+    """Require a strict positive integer for model_flow_coarse_scale_factor."""
+    if type(value) is not int:
+        raise ValueError(
+            "Invalid value for model_flow_coarse_scale_factor: "
+            f"expected positive integer, got {value!r}"
+        )
+    if value < 1:
+        raise ValueError(
+            "Out-of-range value for model_flow_coarse_scale_factor: "
+            f"must be >= 1, got {value}"
+        )
+    return value
+
+
+def validate_flow_lattice_config(
+    config,
+    *,
+    z_begin: int,
+    z_end: int,
+    require_direct_lr: bool = False,
+) -> None:
+    """Validate model_flow_coarse_scale_factor and the resulting flow lattice shape.
+
+    Refuses invalid coarse scale factors and Cartesian flow geometries whose
+    coarse lattice would collapse to zero cells (or fewer than two cells when
+    direct-LR Triton sampling is explicitly forced). One-cell Cartesian coarse
+    axes stay accepted when upsampled sampling is available so existing CPU
+    and MPS checkpoints remain loadable.
+    """
+    factor = validate_flow_coarse_scale_factor(
+        config.get("model_flow_coarse_scale_factor", 6)
+    )
+    if config.get("model_flow_field_type", "cartesian") != "cartesian":
+        return
+    fine_res = config.get("model_flow_voxel_resolution", 16)
+    z_margin = config.get("model_flow_bounds_z_margin", 160)
+    radius = config.get("model_flow_bounds_radius", 3200)
+    if (
+        isinstance(fine_res, bool)
+        or not isinstance(fine_res, (int, float))
+        or not math.isfinite(fine_res)
+        or fine_res <= 0
+    ):
+        return
+    if (
+        isinstance(z_margin, bool)
+        or not isinstance(z_margin, (int, float))
+        or not math.isfinite(z_margin)
+        or isinstance(radius, bool)
+        or not isinstance(radius, (int, float))
+        or not math.isfinite(radius)
+    ):
+        return
+    span_z = int(z_end) - int(z_begin) + 2 * int(z_margin)
+    span_yx = 2 * int(radius)
+    hr_shape = (
+        int(span_z // fine_res),
+        int(span_yx // fine_res),
+        int(span_yx // fine_res),
+    )
+    lr_shape = tuple(s // factor for s in hr_shape)
+    min_coarse = 2 if require_direct_lr else 1
+    if any(s < min_coarse for s in lr_shape):
+        if require_direct_lr:
+            raise ValueError(
+                f"model_flow_coarse_scale_factor={factor} produces Cartesian coarse "
+                f"lattice shape {lr_shape} from fine shape {hr_shape}, but "
+                "FIT_SPIRAL_DIRECT_LR=1 requires at least 2 cells per axis"
+            )
+        raise ValueError(
+            f"model_flow_coarse_scale_factor={factor} is too large for Cartesian fine "
+            f"lattice shape {hr_shape} (coarse shape {lr_shape} has a zero-sized axis)"
+        )
+
+
 _ENUMS = {
     "model_flow_integration_solver": ["rk4"],
     "model_flow_field_type": ["cartesian", "cylindrical", "bspline", "bspline_cylindrical"],
@@ -413,6 +489,7 @@ def _field_spec(key, default):
                     "pcl_link_window_points",
                     "pcl_link_window_min_points",
                     "pcl_patch_overlap_max_pairs",
+                    "model_flow_coarse_scale_factor",
                 } else 0),
             maximum=(1_000_000 if key == "output_num_slices_for_visualization"
                      else 16 if key == "fit_volume_level"

@@ -41,7 +41,8 @@ from ddp_helpers import (
     process_context,
 )
 from config import (CHECKPOINT_MODEL_SHAPE_KEYS, OBJECT_STORE_PCL_KEYS,
-                    Config, FitConfig, SHELL_ATLAS_KEYS)
+                    Config, FitConfig, SHELL_ATLAS_KEYS,
+                    validate_flow_lattice_config)
 from checkpoint_migrations import (expand_gap_checkpoint_capacity,
                                    tolerate_checkpoint_config)
 from devices import fit_device
@@ -2413,6 +2414,13 @@ class FitContext:
                         'checkpoint range, or train from scratch with the wider range.'
                     )
 
+        validate_flow_lattice_config(
+            self.config,
+            z_begin=self.model_z_begin,
+            z_end=self.model_z_end,
+            require_direct_lr=os.environ.get('FIT_SPIRAL_DIRECT_LR') == '1',
+        )
+
         self.flow_field_radius = self.config['model_flow_bounds_radius']
         self.flow_min_corner_spiral_zyx = torch.tensor(
             [self.model_z_begin - self.config['model_flow_bounds_z_margin'], -self.flow_field_radius, -self.flow_field_radius], dtype=torch.int64,
@@ -4519,6 +4527,17 @@ if __name__ == '__main__':
         config['object_store_location'] = cli_args.object_store
         config['object_store_author'] = cli_args.object_store_author
         config['object_store_link_timeout_s'] = cli_args.object_store_link_timeout
+        try:
+            config = Config(config).as_dict()
+            if not os.environ.get('FIT_SPIRAL_RESUME_PATH'):
+                validate_flow_lattice_config(
+                    config,
+                    z_begin=config['z_begin'],
+                    z_end=config['z_end'],
+                    require_direct_lr=os.environ.get('FIT_SPIRAL_DIRECT_LR') == '1',
+                )
+        except ValueError as exc:
+            raise SystemExit(f'Invalid spiral configuration: {exc}') from exc
         # Report missing required inputs before building anything.
         input_errors = validate_fit_inputs(
             input_paths, config, missing={
