@@ -117,6 +117,15 @@ def test_flow_lattice_validation_short_windows_and_legacy_cpu_checkpoint():
     }
     validate_flow_lattice_config(legacy_64, z_begin=0, z_end=64, require_direct_lr=False)
 
+    # A one-cell fine axis has no second tap for the eager backward pass.
+    with pytest.raises(ValueError, match="fine lattice"):
+        validate_flow_lattice_config(
+            {**base, "model_flow_bounds_z_margin": 0, "model_flow_voxel_resolution": 64,
+             "model_flow_coarse_scale_factor": 1},
+            z_begin=0,
+            z_end=100,
+        )
+
 
 def test_merge_session_config_rejects_invalid_coarse_factor_before_build():
     for bad in (0, -3, 8.5, True):
@@ -230,17 +239,19 @@ def test_headless_cli_refuses_fractional_zero_and_zero_cell_coarse_factor(tmp_pa
     from test_input_manifest import write_manifest
 
     manifest = write_manifest(tmp_path / "inputs")
-    for overrides in (
-        {"model_flow_coarse_scale_factor": 8.5},
-        {"model_flow_coarse_scale_factor": 0},
-        {
+    resume = {"FIT_SPIRAL_RESUME_PATH": str(tmp_path / "run.ckpt")}
+    for overrides, extra_env in (
+        ({"model_flow_coarse_scale_factor": 8.5}, {}),
+        ({"model_flow_coarse_scale_factor": 8.5}, resume),
+        ({"model_flow_coarse_scale_factor": 0}, {}),
+        ({
             "z_begin": 0,
             "z_end": 100,
             "model_flow_field_type": "cartesian",
             "model_flow_bounds_z_margin": 160,
             "model_flow_voxel_resolution": 20,
             "model_flow_coarse_scale_factor": 32,
-        },
+        }, {}),
     ):
         result = subprocess.run(
             [
@@ -261,6 +272,7 @@ def test_headless_cli_refuses_fractional_zero_and_zero_cell_coarse_factor(tmp_pa
                 **os.environ,
                 "WANDB_MODE": "disabled",
                 "FIT_SPIRAL_CONFIG_OVERRIDES": json.dumps(overrides),
+                **extra_env,
             },
         )
         assert result.returncode != 0
@@ -326,6 +338,33 @@ def test_service_model_rebuild_refuses_invalid_coarse_factor_without_dropping_li
         assert state.session is live_session
         assert state.session._context is live_context
         assert live_context.config["model_flow_coarse_scale_factor"] == 8
+    finally:
+        state.close()
+
+
+def test_service_validates_checkpoint_lattice_on_its_model_domain(
+    store_path, tmp_path, cpu, device_stubs
+):
+    pytest.importorskip("vc_object_store")
+    import spiral_service
+    from cpu_service import request, service_state, settle
+    from service_project import with_project
+
+    geometry = dict(model_flow_bounds_z_margin=32, model_flow_voxel_resolution=20)
+    state = service_state(spiral_service.bind_object_store(store_path, "svc"), tmp_path)
+    try:
+        state.initialize(with_project(request(**geometry)))
+        assert settle(state)["state"] == "Idle"
+        # Saved from the window [0, 32) of a model over [0, 64): six fine z
+        # cells on the model domain, four on the window.
+        cfg = {**Config().as_dict(), **request(**geometry)["run"]["config"],
+               "z_begin": 0, "z_end": 32}
+        checkpoint = tmp_path / "output" / "narrow.ckpt"
+        torch.save({"cfg": cfg, "z_begin": 0, "z_end": 64}, checkpoint)
+        resume = with_project(request(**geometry))
+        resume["run"].update(z_begin=0, z_end=32)
+        resume["paths"] = {"checkpoint": str(checkpoint)}
+        state._prepare_session_request(resume)
     finally:
         state.close()
 

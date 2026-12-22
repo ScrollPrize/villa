@@ -1358,16 +1358,24 @@ class ServiceState:
                     "checkpoint", "z_range",
                     "run.config.model_flow_coarse_scale_factor")
                 for e in errors):
-            ckpt_cfg, _, ckpt_z_range, _ = self._checkpoint_durable_cfg(
-                paths.checkpoint)
+            ckpt_cfg, *_ = self._checkpoint_durable_cfg(paths.checkpoint)
+            from checkpoint_io import load_checkpoint_cpu
+            try:
+                payload = load_checkpoint_cpu(paths.checkpoint)
+            except Exception:
+                payload = None
+            # The model is built on the checkpoint's own domain (FitContext),
+            # not on the optimisation window its cfg records.
+            model_z_begin, model_z_end = (
+                (payload["z_begin"], payload["z_end"])
+                if isinstance(payload, dict) and "z_begin" in payload
+                else (validation_run.z_begin, validation_run.z_end))
+            del payload
             defaults = Config().as_dict()
             base_cfg = ckpt_cfg if ckpt_cfg is not None else defaults
             known = filter_known_config_keys(
                 validation_run.config, defaults,
                 label="advanced config", warn=lambda _: None)
-            model_z_begin, model_z_end = (
-                ckpt_z_range if ckpt_z_range is not None
-                else (validation_run.z_begin, validation_run.z_end))
             try:
                 validate_flow_lattice_config(
                     {**base_cfg, **known},

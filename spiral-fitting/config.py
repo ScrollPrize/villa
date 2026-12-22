@@ -79,6 +79,11 @@ def validate_flow_lattice_config(
         int(span_yx // fine_res),
         int(span_yx // fine_res),
     )
+    if any(s < 2 for s in hr_shape):
+        raise ValueError(
+            f"Cartesian fine lattice shape {hr_shape} needs at least 2 cells "
+            "per axis for the sampler's backward pass"
+        )
     lr_shape = tuple(s // factor for s in hr_shape)
     min_coarse = 2 if require_direct_lr else 1
     if any(s < min_coarse for s in lr_shape):

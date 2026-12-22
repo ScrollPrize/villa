@@ -42,6 +42,7 @@ from ddp_helpers import (
 )
 from config import (CHECKPOINT_MODEL_SHAPE_KEYS, OBJECT_STORE_PCL_KEYS,
                     Config, FitConfig, SHELL_ATLAS_KEYS,
+                    validate_flow_coarse_scale_factor,
                     validate_flow_lattice_config)
 from checkpoint_migrations import (expand_gap_checkpoint_capacity,
                                    tolerate_checkpoint_config)
@@ -4528,8 +4529,11 @@ if __name__ == '__main__':
         config['object_store_author'] = cli_args.object_store_author
         config['object_store_link_timeout_s'] = cli_args.object_store_link_timeout
         try:
-            config = Config(config).as_dict()
-            if not os.environ.get('FIT_SPIRAL_RESUME_PATH'):
+            if os.environ.get('FIT_SPIRAL_RESUME_PATH'):
+                # The checkpoint's domain sizes a resumed lattice.
+                validate_flow_coarse_scale_factor(
+                    config['model_flow_coarse_scale_factor'])
+            else:
                 validate_flow_lattice_config(
                     config,
                     z_begin=config['z_begin'],
