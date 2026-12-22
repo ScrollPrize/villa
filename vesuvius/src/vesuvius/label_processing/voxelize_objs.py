@@ -11,6 +11,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import multiprocessing
 import sys
 import argparse
+from numba import njit
 from tqdm import tqdm  # Progress bar
 
 from vc_reader.affine import Affine
@@ -69,39 +70,6 @@ def _get_worker_datasets():
     return labels_ds, normals_ds, frame_ds
 
 
-def _write_sparse_slice(dataset, slice_index, slice_data):
-    """
-    Write a single z slice into a chunked zarr dataset while skipping all-zero chunks.
-    Falls back to direct assignment if chunking along z is not 1 voxel.
-    """
-    if dataset is None or slice_data.size == 0:
-        return
-
-    chunks = dataset.chunks
-    if not chunks or chunks[0] != 1:
-        dataset[slice_index, ...] = slice_data
-        return
-
-    # Ensure we iterate over chunk-aligned windows across the remaining axes.
-    data_shape = slice_data.shape
-    axis_ranges = []
-    for axis, dim in enumerate(data_shape):
-        chunk_extent = chunks[axis + 1] if axis + 1 < len(chunks) else dim
-        axis_ranges.append(range(0, dim, chunk_extent))
-
-    for offsets in product(*axis_ranges):
-        slices = []
-        for axis, start in enumerate(offsets):
-            chunk_extent = chunks[axis + 1] if axis + 1 < len(chunks) else data_shape[axis]
-            stop = min(start + chunk_extent, data_shape[axis])
-            slices.append(slice(start, stop))
-        slices_tuple = tuple(slices)
-        tile = slice_data[slices_tuple]
-        if not np.any(tile):
-            continue
-        dataset[(slice_index,) + slices_tuple] = tile
-
-
 def _write_tif_slice(output_dir, slice_index, slice_data, digits, compression):
     from vc_reader import images
 
@@ -110,57 +78,41 @@ def _write_tif_slice(output_dir, slice_index, slice_data, digits, compression):
     images.write_tiff(filename, slice_data, compression=compression)
 
 
-def _write_slice_output_worker(zslice, label_img, normals_img, frame_img):
-    state = _SLICE_STATE
-    slice_index = int(zslice)
-    volume_depth = state.get("volume_depth")
-    if volume_depth is not None and (slice_index < 0 or slice_index >= volume_depth):
-        raise ValueError(
-            f"Requested slice index {slice_index} is outside the allocated z range "
-            f"[0, {volume_depth - 1}]."
-        )
-
-    fmt = state.get("format", "zarr")
-    if fmt == "zarr":
-        labels_ds, normals_ds, frame_ds = _get_worker_datasets()
-        if labels_ds is None:
-            raise RuntimeError("Label dataset is not available for zarr output.")
-        label_data = np.ascontiguousarray(label_img, dtype=labels_ds.dtype)
-        _write_sparse_slice(labels_ds, slice_index, label_data)
-
-        if (
-            state.get("write_normals", False)
-            and normals_img is not None
-            and normals_img.size
-            and normals_ds is not None
-        ):
-            normals_data = np.ascontiguousarray(
-                normals_img.astype(state["normals_dtype"], copy=False)
-            )
-            _write_sparse_slice(normals_ds, slice_index, normals_data)
-
-        if (
-            state.get("include_surface_frame", False)
-            and frame_ds is not None
-            and frame_img is not None
-            and frame_img.size
-        ):
-            frame_data = np.ascontiguousarray(
-                frame_img.astype(state["surface_frame_dtype"], copy=False)
-            )
-            _write_sparse_slice(frame_ds, slice_index, frame_data)
-    elif fmt == "tifs":
-        label_dtype = state.get("label_dtype", np.uint16)
-        label_data = np.ascontiguousarray(label_img, dtype=label_dtype)
-        _write_tif_slice(
-            state["label_store_path"],
-            slice_index,
-            label_data,
-            state.get("tif_slice_digits", 5),
-            state.get("tif_compression", "deflate"),
-        )
-    else:
-        raise ValueError(f"Unsupported output format '{fmt}'.")
+def _write_occupied_tiles(zslice, state):
+    """Write the chunks of one slice that surfaces touch, without building the whole slice."""
+    h, w = state["h"], state["w"]
+    datasets = _get_worker_datasets()
+    tile_h, tile_w = datasets[0].chunks[1:3]
+    start, stop = int(zslice) * h * w, (int(zslice) + 1) * h * w
+    spans = [(ids, *np.searchsorted(ids, (start, stop)), normals, frames)
+             for ids, normals, frames in state["surfaces"]]
+    pixels = np.concatenate([ids[lo:hi] - start for ids, lo, hi, _, _ in spans])
+    if not len(pixels):
+        return
+    labels = np.repeat(np.arange(1, len(spans) + 1, dtype=state["label_dtype"]),
+                       [hi - lo for _, lo, hi, _, _ in spans])
+    values = [labels]
+    if datasets[1] is not None or datasets[2] is not None:
+        # Same rule as process_slice: in overlaps the last surface wins.
+        values.append(np.concatenate([normals[lo:hi] for _, lo, hi, normals, _ in spans])
+                      if datasets[1] is not None else None)
+        values.append(np.concatenate([frames[lo:hi] for _, lo, hi, _, frames in spans])
+                      if datasets[2] is not None else None)
+    y, x = np.divmod(pixels, w)
+    tiles = y // tile_h * (w // tile_w + 1) + x // tile_w
+    order = np.argsort(tiles, kind="stable")
+    for group in np.split(order, np.flatnonzero(np.diff(tiles[order])) + 1):
+        y0 = int(y[group[0]]) // tile_h * tile_h
+        x0 = int(x[group[0]]) // tile_w * tile_w
+        shape = (min(tile_h, h - y0), min(tile_w, w - x0))
+        inside = (y[group] - y0) * shape[1] + x[group] - x0
+        for dataset, value in zip(datasets, values):
+            if value is None:
+                continue
+            tile = np.zeros((shape[0] * shape[1], *value.shape[1:]), dtype=dataset.dtype)
+            tile[inside] = value[group]
+            if tile.any():
+                dataset[int(zslice), y0:y0 + shape[0], x0:x0 + shape[1]] = tile.reshape(*shape, *value.shape[1:])
 
 
 def _process_zslice(zslice):
@@ -168,9 +120,12 @@ def _process_zslice(zslice):
     if not state:
         raise RuntimeError("Slice processing state is not initialized in the worker.")
 
-    _, label_img, normals_img, frame_img = process_slice(zslice, state)
-
-    _write_slice_output_worker(zslice, label_img, normals_img, frame_img)
+    if state["format"] == "zarr":
+        _write_occupied_tiles(zslice, state)
+    else:
+        _, label_img, _, _ = process_slice(zslice, state)
+        _write_tif_slice(state["label_store_path"], int(zslice), label_img,
+                         state["tif_slice_digits"], state["tif_compression"])
     return zslice
 
 
@@ -361,20 +316,68 @@ def _unit_vectors(vectors):
 
 
 def _nearest_samples(ids, distances):
-    # Stable ties keep the first sample in deterministic tile/query order.
-    order = np.lexsort((distances, ids))
-    return order[np.r_[True, ids[order][1:] != ids[order][:-1]]]
+    """Rows of the nearest sample of every voxel, in voxel order; ties keep the first."""
+    # The ids arrive as sorted runs, which a stable sort merges much faster than lexsort.
+    order = np.argsort(ids, kind="stable")
+    ids, distances = ids[order], distances[order]
+    starts = np.flatnonzero(np.r_[True, ids[1:] != ids[:-1]])
+    voxel = np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, len(ids)]))
+    nearest = np.flatnonzero(distances == np.minimum.reduceat(distances, starts)[voxel])
+    voxel = voxel[nearest]
+    return order[nearest[np.r_[True, voxel[1:] != voxel[:-1]]]]
+
+
+@njit(cache=True, nogil=True)
+def _nearest_in_tile(xyz, depth, height, width):
+    """Voxel id, squared distance and row of the sample nearest to each voxel center.
+
+    One pass over the samples with a hash table, in voxel order; ties keep the first
+    sample. Samples outside the volume, or not finite, are dropped.
+    """
+    bits = 4
+    while (1 << bits) < 2 * len(xyz):
+        bits += 1
+    slots = np.full(1 << bits, -1, dtype=np.int64)
+    ids = np.empty(len(xyz), dtype=np.int64)
+    distances = np.empty(len(xyz), dtype=np.float64)
+    rows = np.empty(len(xyz), dtype=np.int64)
+    found = 0
+    half = np.float32(0.5)
+    for row in range(len(xyz)):
+        x, y, z = xyz[row, 0], xyz[row, 1], xyz[row, 2]
+        if not (x >= 0 and y >= 0 and z >= 0
+                and np.float64(x) < width - 0.5 and np.float64(y) < height - 0.5
+                and np.float64(z) < depth - 0.5):
+            continue
+        i, j, k = int(np.floor(x + half)), int(np.floor(y + half)), int(np.floor(z + half))
+        dx, dy, dz = np.float64(x) - i, np.float64(y) - j, np.float64(z) - k
+        distance = dx * dx + dy * dy + dz * dz
+        voxel = (k * height + j) * width + i
+        slot = (np.uint64(voxel) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(64 - bits)
+        slot = np.int64(slot)
+        while slots[slot] >= 0 and ids[slots[slot]] != voxel:
+            slot = (slot + 1) & ((1 << bits) - 1)
+        entry = slots[slot]
+        if entry < 0:
+            entry = slots[slot] = found
+            found += 1
+        elif distance >= distances[entry]:
+            continue
+        ids[entry], distances[entry], rows[entry] = voxel, distance, row
+    order = np.argsort(ids[:found])
+    return ids[:found][order], distances[:found][order], rows[:found][order]
 
 
 def process_surface(surface_path, include_normals, include_surface_frame,
-                    transform_info, spatial_shape):
+                    transform_info, spatial_shape, map_tiles=map):
     """Sample bicubic patches into sparse voxels, without constructing a mesh.
 
     Sample each stored axis at quarter-voxel spacing estimated from its longest
     transformed grid edge. This is point-based coverage, not an exact voxel/patch
     intersection test. UV metadata scale does not rescale XYZ coordinate values.
     Each voxel keeps its nearest sample (stable ties); optional directions come
-    from that same bicubic patch. Work on at most 256 x 256 queries at a time.
+    from that same bicubic patch. Work on at most 256 x 256 queries at a time;
+    ``map_tiles`` may run those tiles in parallel but must keep their order.
     """
     surface = tifxyz.read(surface_path)
     shape = tuple(spatial_shape)
@@ -395,41 +398,37 @@ def process_surface(surface_path, include_normals, include_surface_frame,
         longest = float(finite.max()) if finite.size else 0.0
         subdivisions.append(max(1, int(math.ceil(longest * 4))))
     counts = [(n - 1) * steps + 1 for n, steps in zip(surface.shape, subdivisions)]
-    ids_parts, distance_parts, normal_parts, frame_parts = [], [], [], []
-    for row_start in range(0, counts[0], 256):
-        for col_start in range(0, counts[1], 256):
-            rows, cols = np.meshgrid(
-                np.arange(row_start, min(row_start + 256, counts[0]), dtype=np.float32) / subdivisions[0],
-                np.arange(col_start, min(col_start + 256, counts[1]), dtype=np.float32) / subdivisions[1],
-                indexing="ij",
-            )
-            sampled = surface.points_at(rows, cols, interpolation="bicubic", tangents=need_frame)
-            xyz, valid = sampled[:2]
-            xyz = _map_geometry(xyz[valid], transform_info)
-            # Reject out-of-volume samples rather than flattening the surface
-            # onto the volume boundary by clamping its control points.
-            inside = np.isfinite(xyz).all(axis=1) & (xyz >= 0).all(axis=1)
-            inside &= (xyz < np.asarray(shape[::-1]) - 0.5).all(axis=1)
-            xyz = xyz[inside]
-            if not len(xyz):
-                continue
-            ijk = np.floor(xyz + 0.5).astype(np.int64)
-            ids = np.ravel_multi_index(ijk[:, ::-1].T, shape)
-            distances = np.sum((xyz - ijk) ** 2, axis=1)
-            take = _nearest_samples(ids, distances)
-            ids_parts.append(ids[take])
-            distance_parts.append(distances[take])
-            if need_frame:
-                du = _map_geometry(sampled[2][valid][inside][take], transform_info, vectors=True)
-                dv = _map_geometry(sampled[3][valid][inside][take], transform_info, vectors=True)
-                normal = _unit_vectors(np.cross(du, dv))
-                normal_parts.append(normal)
-                if include_surface_frame:
-                    tangent = _unit_vectors(du)
-                    bitangent = _unit_vectors(np.cross(normal, tangent))
-                    frame_parts.append(np.stack((tangent, bitangent, normal), axis=1))
-    if not ids_parts:
+    def sample_tile(start):
+        row_start, col_start = start
+        rows, cols = np.meshgrid(
+            np.arange(row_start, min(row_start + 256, counts[0]), dtype=np.float32) / subdivisions[0],
+            np.arange(col_start, min(col_start + 256, counts[1]), dtype=np.float32) / subdivisions[1],
+            indexing="ij",
+        )
+        sampled = surface.points_at(rows, cols, interpolation="bicubic", tangents=need_frame)
+        xyz, valid = sampled[:2]
+        xyz = _map_geometry(xyz[valid], transform_info)
+        # Reject out-of-volume samples rather than flattening the surface
+        # onto the volume boundary by clamping its control points.
+        ids, distances, take = _nearest_in_tile(np.ascontiguousarray(xyz), *shape)
+        if not len(ids):
+            return None
+        normal = frame = None
+        if need_frame:
+            du = _map_geometry(sampled[2][valid][take], transform_info, vectors=True)
+            dv = _map_geometry(sampled[3][valid][take], transform_info, vectors=True)
+            normal = _unit_vectors(np.cross(du, dv))
+            if include_surface_frame:
+                tangent = _unit_vectors(du)
+                bitangent = _unit_vectors(np.cross(normal, tangent))
+                frame = np.stack((tangent, bitangent, normal), axis=1)
+        return ids, distances, normal, frame
+
+    starts = list(product(range(0, counts[0], 256), range(0, counts[1], 256)))
+    parts = [part for part in map_tiles(sample_tile, starts) if part is not None]
+    if not parts:
         return empty
+    ids_parts, distance_parts, normal_parts, frame_parts = zip(*parts)
     ids = np.concatenate(ids_parts)
     take = _nearest_samples(ids, np.concatenate(distance_parts))
     normals = np.concatenate(normal_parts)[take] if need_frame else empty[1]
@@ -647,10 +646,13 @@ def main():
     print(f"Found {len(surface_paths)} surfaces to process")
     # Native surface sampling releases the GIL; threads also avoid copying the
     # sparse results through process pipes and work with every start method.
-    with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
+    # Tiles have their own pool, so that one large surface also uses every worker.
+    with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor, \
+            ThreadPoolExecutor(max_workers=N_PROCESSES) as tile_executor:
         surfaces = list(tqdm(executor.map(
             process_surface, surface_paths, repeat(args.output_normals),
             repeat(args.output_surface_frame), repeat(transform_info), repeat(args.spatial_shape),
+            repeat(tile_executor.map),
         ), total=len(surface_paths), desc="Surfaces sampled"))
     occupied = [ids for ids, _, _ in surfaces if len(ids)]
     if occupied:
