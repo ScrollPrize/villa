@@ -83,6 +83,7 @@ struct ReconConfig {
     std::string angle_interp = "nearest";
     // continuous rotation: fraction of the angular step between projections swept during one exposure (0: none, or
     // step scans). > 0: that box blur along the angle is deconvolved in every sinogram (sino.hpp angular_fir).
+    // At most 1, or with angle_subsets = N at most N (views of a simulated faster scan: fast_scan.hpp).
     // With views the filter uses measured angular spacings and only complete nonperiodic neighbourhoods.
     double exposure_arc = 0;
     // Rolling shutter: the detector's rows are read one after another while the sample turns, so the angle of a

@@ -798,7 +798,9 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     }
     if (I.cfg.exposure_arc != 0) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode has no exposure arc correction");
-        if (!(I.cfg.exposure_arc > 0 && I.cfg.exposure_arc <= 1)) throw Error("exposure_arc must be in [0, 1]");
+        // (every angle_subsets-th view of a scan whose views are longer than a recorded step: at most from one to the next)
+        if (!(I.cfg.exposure_arc > 0 && I.cfg.exposure_arc <= I.cfg.angle_subsets))
+            throw Error("exposure_arc must be in [0, " + std::to_string(I.cfg.angle_subsets) + "] recorded steps");
         I.arc_bins = ((I.cfg.angle_bin - 1) + I.cfg.exposure_arc) * I.recorded_step * I.n_grid / 360.0;
         I.arc_taps = arc_deblur_taps(I.arc_bins);
     }

@@ -387,6 +387,11 @@ def test_exposure_arc_in_the_pipeline(tmp_path, device):
     for bad in (dict(exposure_arc=1.5), dict(exposure_arc=0.5, legacy_reference=True)):
         with pytest.raises(Exception, match="exposure"):
             recon(scan, device, backprojector="fbp", **bad)
+    # every second view, each two recorded steps long: a longer arc than the recorded step can be, up to the views' distance
+    every_second = dict(backprojector="fbp", angle_subsets=2, n_grid=32)
+    assert recon(scan, device, exposure_arc=1.8, **every_second).info["exposure_arc_bins"] == pytest.approx(1.8 * recon(scan, device, exposure_arc=1, **every_second).info["exposure_arc_bins"])
+    with pytest.raises(Exception, match="exposure_arc"):
+        recon(scan, device, exposure_arc=2.1, **every_second)
 
 
 @pytest.mark.parametrize("backprojector", ["fbp", "ghbp"])
