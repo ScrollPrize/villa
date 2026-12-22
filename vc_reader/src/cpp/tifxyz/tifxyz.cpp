@@ -617,12 +617,10 @@ void writeMetadata(const std::filesystem::path& directory, const Metadata& metad
 }
 }  // namespace
 
-void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options)
-{
-    write(path, surface.rows(), surface.cols(), surface.xyz().data(), surface.valid().data(), surface.metadata(), options);
-}
-
-void write(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, const float* xyz, const std::uint8_t* given, Metadata& metadata, const WriteOptions& options)
+namespace {
+// The grid's directory. `asStored`: the coordinates as they are at `xyz` (a Surface keeps those of its hidden
+// vertices); else those of the vertices not valid are written as -1.
+void writeGrid(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, const float* xyz, const std::uint8_t* given, Metadata& metadata, const WriteOptions& options, bool asStored)
 {
     namespace fs = std::filesystem;
     if (rows <= 0 || cols <= 0 || rows >= (1LL << 30) || cols >= (1LL << 30)) throw std::invalid_argument("tifxyz grid must have positive rows and columns");
@@ -644,7 +642,7 @@ void write(const std::filesystem::path& path, std::int64_t rows, std::int64_t co
         const auto valid = [&](std::size_t i) { const float* p = xyz + i * 3; return given[i] && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]); };
         const auto value = [&](std::size_t f, std::size_t i, std::uint8_t* to) {
             const bool in = valid(i);
-            if (f < 3) { const float v = in ? xyz[i * 3 + f] : -1.f; std::memcpy(to, &v, sizeof(float)); } else *to = in ? 255 : 0;
+            if (f < 3) { const float v = in || asStored ? xyz[i * 3 + f] : -1.f; std::memcpy(to, &v, sizeof(float)); } else *to = in ? 255 : 0;
         };
         std::vector<std::exception_ptr> errors(files + options.channels.size());
         std::vector<std::thread> threads;
@@ -708,6 +706,17 @@ void write(const std::filesystem::path& path, std::int64_t rows, std::int64_t co
         fs::remove_all(temporary, ignored);
         throw;
     }
+}
+}  // namespace
+
+void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options)
+{
+    writeGrid(path, surface.rows(), surface.cols(), surface.xyz().data(), surface.valid().data(), surface.metadata(), options, true);
+}
+
+void write(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, const float* xyz, const std::uint8_t* given, Metadata& metadata, const WriteOptions& options)
+{
+    writeGrid(path, rows, cols, xyz, given, metadata, options, false);
 }
 
 struct BandWriter::State {

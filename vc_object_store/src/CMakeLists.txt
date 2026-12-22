@@ -47,13 +47,20 @@ if(VC_OBJECT_STORE_WITH_CUDA)
     add_library(vc_winding_field_cuda STATIC geometry/WindingFieldCuda.cu geometry/WindingMapCuda.cu geometry/WindingFieldSelect.cu geometry/FiberCacheCuda.cu geometry/SheetPairingCuda.cu)
     set_target_properties(vc_winding_field_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
     target_include_directories(vc_winding_field_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include")
-    # The fiber cache's device loader (FiberCacheCuda.cu) reads through vc_geometry's fiber_cache: a static cycle,
-    # so static links repeat vc_geometry after this whole archive.
-    target_link_libraries(vc_winding_field_cuda PRIVATE CUDA::cudart vc_geometry)
-    # A plain static link (consumers get it as link-only after vc_geometry, and the cycle above repeats vc_geometry
-    # after it): a whole archive put FiberCacheCuda.o into every link, also those that never load a fiber cache, and
-    # its fiber_cache references then had no vc_geometry after it.
-    target_link_libraries(vc_geometry PRIVATE vc_winding_field_cuda)
+    target_link_libraries(vc_winding_field_cuda PRIVATE CUDA::cudart)
+    if(VC_OBJECT_STORE_SHARED)
+        # Whole archive: the fiber cache's device loader is called only from outside vc_geometry, and the shared
+        # library resolves its fiber_cache references itself (CMake allows no cycle through a shared library).
+        target_link_libraries(vc_geometry PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,vc_winding_field_cuda>")
+    else()
+        # The fiber cache's device loader (FiberCacheCuda.cu) reads through vc_geometry's fiber_cache: a static
+        # cycle, so static links repeat vc_geometry after this whole archive.
+        target_link_libraries(vc_winding_field_cuda PRIVATE vc_geometry)
+        # A plain static link (consumers get it as link-only after vc_geometry, and the cycle above repeats
+        # vc_geometry after it): a whole archive put FiberCacheCuda.o into every link, also those that never load a
+        # fiber cache, and its fiber_cache references then had no vc_geometry after it.
+        target_link_libraries(vc_geometry PRIVATE vc_winding_field_cuda)
+    endif()
     target_compile_definitions(vc_geometry PRIVATE VC_OBJECT_STORE_HAS_CUDA=1)
 endif()
 
