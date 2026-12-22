@@ -25,6 +25,7 @@ default_workers = max(1, multiprocessing.cpu_count() // 2)
 PYRAMID_LEVELS = 6
 PYRAMID_MEMORY_BYTES = 2**30
 MERGE_VOXELS = 2**22
+SLAB_VOXELS = 2**26
 
 # Shared immutable voxel data and output handles for slice worker threads.
 _SLICE_STATE = {}
@@ -310,11 +311,11 @@ def _nearest_samples(ids, distances):
 
 
 @njit(cache=True, nogil=True)
-def _nearest_in_tile(xyz, depth, height, width):
+def _nearest_in_tile(xyz, depth, height, width, z_start, z_stop):
     """Voxel id, squared distance and row of the sample nearest to each voxel center.
 
     One pass over the samples with a hash table, in voxel order; ties keep the first
-    sample. Samples outside the volume, or not finite, are dropped.
+    sample. Samples outside the volume or the z range, or not finite, are dropped.
     """
     bits = 4
     while (1 << bits) < 2 * len(xyz):
@@ -332,6 +333,8 @@ def _nearest_in_tile(xyz, depth, height, width):
                 and np.float64(z) < depth - 0.5):
             continue
         i, j, k = int(np.floor(x + half)), int(np.floor(y + half)), int(np.floor(z + half))
+        if not z_start <= k < z_stop:
+            continue
         dx, dy, dz = np.float64(x) - i, np.float64(y) - j, np.float64(z) - k
         distance = dx * dx + dy * dy + dz * dz
         voxel = (k * height + j) * width + i
@@ -391,8 +394,23 @@ def _sampling_blocks(grid, max_edge=0.0):
     return blocks, stretched, int(left_out.sum())
 
 
+def _voxels_per_slice(surface_path, transform_info, spatial_shape):
+    """Rough count of the voxels a surface fills in each slice, from the area of its cells."""
+    surface = tifxyz.read(surface_path)
+    depth, height, width = spatial_shape
+    grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
+    grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
+    if min(surface.shape) < 2:
+        return np.zeros(depth)
+    area = np.linalg.norm(np.cross(grid[1:, 1:] - grid[:-1, :-1], grid[1:, :-1] - grid[:-1, 1:]), axis=-1) / 2
+    x, y, z = np.moveaxis((grid[1:, 1:] + grid[:-1, :-1]) / 2, -1, 0)
+    inside = (x >= 0) & (x < width) & (y >= 0) & (y < height) & (z >= 0) & (z < depth) & np.isfinite(area)
+    return np.bincount(z[inside].astype(np.int64), weights=area[inside], minlength=depth)
+
+
 def process_surface(surface_path, include_normals, include_surface_frame,
-                    transform_info, spatial_shape, map_tiles=map, max_edge=0.0):
+                    transform_info, spatial_shape, map_tiles=map, max_edge=0.0,
+                    z_range=None):
     """Sample bicubic patches into sparse voxels, without constructing a mesh.
 
     Sample each stored axis at quarter-voxel spacing estimated from its longest
@@ -401,9 +419,11 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     Each voxel keeps its nearest sample (stable ties); optional directions come
     from that same bicubic patch. Work on at most 256 x 256 queries at a time;
     ``map_tiles`` may run those tiles in parallel but must keep their order.
+    ``z_range`` limits the result to some slices of the volume.
     """
     surface = tifxyz.read(surface_path)
     shape = tuple(spatial_shape)
+    z_start, z_stop = z_range or (0, shape[0])
     need_frame = include_normals or include_surface_frame
     empty = (np.empty(0, np.int64), np.empty((0, 3), np.float32),
              np.empty((0, 3, 3), np.float32))
@@ -415,12 +435,27 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
     grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
     blocks, stretched, left_out = _sampling_blocks(grid, max_edge)
-    if stretched:
+    if stretched and z_start == 0:
         print(f"{surface_path}: {stretched} cells have edges over 8 times the median and may join "
               f"vertices across a gap; --max_edge left out {left_out}", flush=True)
 
+    def outside(first_row, last_row, first_col, last_col):
+        # The bicubic patch stays near the vertices of its cells and their neighbours.
+        nearby = grid[max(0, int(first_row) - 1):int(last_row) + 3,
+                      max(0, int(first_col) - 1):int(last_col) + 3].reshape(-1, 3)
+        nearby = nearby[np.isfinite(nearby[:, 0])]
+        if not len(nearby):
+            return True
+        low, high = nearby.min(axis=0), nearby.max(axis=0)
+        margin = (high - low) / 2 + 1
+        return bool((high + margin < (0, 0, z_start)).any() or
+                    (low - margin > (shape[2], shape[1], z_stop)).any())
+
     def sample_tile(start):
         (row, col, rows, cols, row_steps, col_steps), row_start, col_start = start
+        if outside(row + row_start / row_steps, row + (row_start + 255) / row_steps,
+                   col + col_start / col_steps, col + (col_start + 255) / col_steps):
+            return None
         rows, cols = np.meshgrid(
             np.arange(row_start, min(row_start + 256, rows * row_steps + 1), dtype=np.float32) / row_steps + row,
             np.arange(col_start, min(col_start + 256, cols * col_steps + 1), dtype=np.float32) / col_steps + col,
@@ -431,7 +466,7 @@ def process_surface(surface_path, include_normals, include_surface_frame,
         xyz = _map_geometry(xyz[valid], transform_info)
         # Reject out-of-volume samples rather than flattening the surface
         # onto the volume boundary by clamping its control points.
-        ids, distances, take = _nearest_in_tile(np.ascontiguousarray(xyz), *shape)
+        ids, distances, take = _nearest_in_tile(np.ascontiguousarray(xyz), *shape, z_start, z_stop)
         if not len(ids):
             return None
         normal = frame = None
@@ -445,6 +480,8 @@ def process_surface(surface_path, include_normals, include_surface_frame,
                 frame = np.stack((tangent, bitangent, normal), axis=1)
         return ids, distances, normal, frame
 
+    blocks = [block for block in blocks
+              if not outside(block[0], block[0] + block[2], block[1], block[1] + block[3])]
     starts = ((block, row_start, col_start) for block in blocks
               for row_start in range(0, block[2] * block[4] + 1, 256)
               for col_start in range(0, block[3] * block[5] + 1, 256))
@@ -685,25 +722,35 @@ def main():
     if len(surface_paths) > np.iinfo(label_dtype).max:
         parser.error(f"label dtype {label_dtype} cannot represent {len(surface_paths)} surfaces")
     print(f"Found {len(surface_paths)} surfaces to process")
-    # Native surface sampling releases the GIL; threads also avoid copying the
-    # sparse results through process pipes and work with every start method.
-    # Tiles have their own pool, so that one large surface also uses every worker.
-    with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor, \
-            ThreadPoolExecutor(max_workers=N_PROCESSES) as tile_executor:
-        surfaces = list(tqdm(executor.map(
-            process_surface, surface_paths, repeat(args.output_normals),
-            repeat(args.output_surface_frame), repeat(transform_info), repeat(args.spatial_shape),
-            # Bounded: a large surface has millions of tiles, too many to queue at once.
-            repeat(partial(tile_executor.map, buffersize=4 * N_PROCESSES)), repeat(args.max_edge),
-        ), total=len(surface_paths), desc="Surfaces sampled"))
-    occupied = [ids for ids, _, _ in surfaces if len(ids)]
-    if occupied:
+    # Surfaces that fill more voxels than fit in memory are done in slabs of slices.
+    filled = np.zeros(z_dim)
+    for surface_path in surface_paths:
+        filled += _voxels_per_slice(surface_path, transform_info, args.spatial_shape)
+    slab_of_slice = (np.cumsum(filled) // SLAB_VOXELS).astype(np.int64)
+    limits = [0, *(np.flatnonzero(np.diff(slab_of_slice)) + 1).tolist(), z_dim]
+    slabs = list(zip(limits[:-1], limits[1:]))
+    if len(slabs) > 1:
+        print(f"About {filled.sum():.2g} voxels: working in {len(slabs)} slabs of slices.")
+
+    def sample_surfaces(z_range):
+        # Native surface sampling releases the GIL; threads also avoid copying the
+        # sparse results through process pipes and work with every start method.
+        # Tiles have their own pool, so that one large surface also uses every worker.
+        with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor, \
+                ThreadPoolExecutor(max_workers=N_PROCESSES) as tile_executor:
+            surfaces = list(tqdm(executor.map(
+                process_surface, surface_paths, repeat(args.output_normals),
+                repeat(args.output_surface_frame), repeat(transform_info), repeat(args.spatial_shape),
+                # Bounded: a large surface has millions of tiles, too many to queue at once.
+                repeat(partial(tile_executor.map, buffersize=4 * N_PROCESSES)), repeat(args.max_edge),
+                repeat(z_range),
+            ), total=len(surface_paths), desc="Surfaces sampled"))
+        occupied = [ids for ids, _, _ in surfaces if len(ids)]
+        if not occupied:
+            return surfaces, np.empty(0, dtype=np.int64)
         z_min = min(int(ids[0] // (h * w)) for ids in occupied)
         z_max = max(int(ids[-1] // (h * w)) for ids in occupied)
-        z_slices = np.arange(z_min, z_max + 1)
-    else:
-        z_slices = np.empty(0, dtype=np.int64)
-    print(f"Processing {len(z_slices)} slices with surface bounds.")
+        return surfaces, np.arange(z_min, z_max + 1)
 
     num_levels = PYRAMID_LEVELS
     codec = {"cname": "zstd", "level": 3, "shuffle": 2}
@@ -886,14 +933,12 @@ def main():
             }
         ]
 
-
     levels = [
         (labels, normals_datasets[level] if normals_datasets else None,
          surface_frame_datasets[level] if surface_frame_datasets else None)
         for level, labels in enumerate(label_datasets)
     ]
     slice_state = {
-        "surfaces": surfaces,
         "w": w,
         "h": h,
         "include_normals": bool(args.output_normals or args.output_surface_frame),
@@ -909,22 +954,25 @@ def main():
         "tif_compression": "deflate",
     }
 
-    _set_slice_state(slice_state)
+    written_slices = set()
     try:
-        if N_PROCESSES > 1:
+        for z_range in slabs:
+            surfaces, z_slices = sample_surfaces(z_range)
+            print(f"Processing {len(z_slices)} slices with surface bounds.")
+            _set_slice_state({**slice_state, "surfaces": surfaces})
             with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
                 for _ in tqdm(executor.map(_process_zslice, z_slices),
                               total=len(z_slices), desc="Slices processed"):
                     pass
-        else:
-            for z in tqdm(z_slices, desc="Slices processed"):
-                _process_zslice(z)
+            written_slices.update(z_slices.tolist())
+            _set_slice_state({})
+            del surfaces
     finally:
         _set_slice_state({})
 
     # A TIFF stack needs a file per slice; absent Zarr chunks already read as zero.
     if args.format == "tifs":
-        missing_slices = sorted(set(range(z_dim)) - set(z_slices.tolist()))
+        missing_slices = sorted(set(range(z_dim)) - written_slices)
         if missing_slices:
             print(f"Writing {len(missing_slices)} empty slices outside the surface bounds.")
             zero_label = np.zeros((h, w), dtype=label_dtype)

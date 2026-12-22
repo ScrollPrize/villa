@@ -245,3 +245,47 @@ def test_every_level_is_a_decimation_of_level_zero(tmp_path, monkeypatch, chunk_
         for level in range(1, voxelizer.PYRAMID_LEVELS):
             previous = previous[::2, ::2, ::2]
             np.testing.assert_array_equal(np.asarray(open_zarr(output / str(level))[:]), previous)
+
+
+@pytest.mark.parametrize('fmt', ['zarr', 'tifs'])
+def test_slabs_of_slices_change_nothing(tmp_path, monkeypatch, capsys, fmt):
+    row, col = np.mgrid[:12, :12].astype(np.float32)
+    for index in range(2):
+        xyz = np.stack((col + 2, 6 + np.sin(row) + 3 * index, 2 * row + 1), axis=-1)
+        tifxyz.write(tmp_path / 'in' / str(index), tifxyz.Surface(xyz), tile=16)
+    results = []
+    for slab_voxels in (2**26, 60):
+        monkeypatch.setattr(voxelizer, 'SLAB_VOXELS', slab_voxels)
+        output = tmp_path / f'out-{slab_voxels}'
+        monkeypatch.setattr(sys, 'argv', [
+            'voxelize', str(tmp_path / 'in'), '--spatial-shape', '30', '15', '16', '--num_workers', '2',
+            '--format', fmt, '--output_path', str(output)])
+        voxelizer.main()
+        results.append({path.relative_to(output).as_posix(): path.read_bytes()
+                        for path in output.rglob('*') if path.is_file()})
+    assert 'slabs of slices' in capsys.readouterr().out
+    assert len(results[0]) > 6
+    assert results[0] == results[1]
+
+
+def test_tiles_outside_the_volume_are_not_sampled(tmp_path, monkeypatch):
+    row, col = np.mgrid[:200, :8].astype(np.float32)
+    xyz = np.stack((col + 2, np.full_like(row, 5), 10 * row), axis=-1)
+    path = tmp_path / 'long'
+    tifxyz.write(path, tifxyz.Surface(xyz), tile=16)
+    shape = (2000, 10, 12)
+    whole, _, _ = voxelizer.process_surface(path, False, False, None, shape)
+    surface, calls = tifxyz.read(path), []
+
+    class Counted:
+        xyz, valid, shape = surface.xyz, surface.valid, surface.shape
+
+        def points_at(self, rows, cols, **kwargs):
+            calls.append(rows.size)
+            return surface.points_at(rows, cols, **kwargs)
+
+    monkeypatch.setattr(voxelizer.tifxyz, 'read', lambda _: Counted())
+    ids, _, _ = voxelizer.process_surface(path, False, False, None, shape, z_range=(990, 1010))
+    slices = whole // (shape[1] * shape[2])
+    np.testing.assert_array_equal(ids, whole[(slices >= 990) & (slices < 1010)])
+    assert len(calls) < 8
